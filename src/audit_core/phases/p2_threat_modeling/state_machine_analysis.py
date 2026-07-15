@@ -284,21 +284,27 @@ def _discover_state_vars(
         # inside a function body is a local (e.g. `Status s = Status.Active;`),
         # not a contract state variable, and must not be discovered as one. The
         # non-initialized form keeps its historical match-anywhere behavior.
-        func_matches = list(_RE_FUNCTION.finditer(text))
-        func_spans = [
-            (
-                fm.start(),
-                func_matches[i + 1].start() if i + 1 < len(func_matches) else len(text),
-            )
-            for i, fm in enumerate(func_matches)
-        ]
+        # True function BODY spans (brace-enclosed), not [func.start, next_func.start):
+        # the latter also covers code declared *between* a function's closing brace
+        # and the next function, so an initialized state var declared after a
+        # function would be misclassified as a local and dropped. Bodyless
+        # (interface/abstract) declarations contribute no span.
+        func_bodies: list[tuple[int, int]] = []
+        for fm in _RE_FUNCTION.finditer(text):
+            brace = text.find("{", fm.end())
+            semi = text.find(";", fm.end())
+            if brace == -1 or (semi != -1 and semi < brace):
+                continue
+            body_start = brace + 1
+            body_end = body_start + len(_modifier_body(text, body_start))
+            func_bodies.append((body_start, body_end))
 
         for m in _RE_STATE_VAR.finditer(text):
             type_name = m.group(1)
             var_name = m.group(2)
             if type_name in enum_names:
                 has_init = m.group(3) is not None
-                if has_init and any(s <= m.start() < e for s, e in func_spans):
+                if has_init and any(s <= m.start() < e for s, e in func_bodies):
                     continue
                 enclosing = ""
                 for cpos, cname in contracts_pos:
@@ -762,14 +768,16 @@ def _analyze_temporal_ordering(
 ) -> list[StateMachineRisk]:
     """A5: block.timestamp in transition functions (temporal manipulation risk)."""
     risks: list[StateMachineRisk] = []
-    # Key on (file, function) so a same-named function in another contract/file
-    # (e.g. two `settle()`s) doesn't get cross-attributed a timestamp flag.
+    # Key on (contract, function) so two same-named functions in different
+    # contracts — even within the SAME .sol file — don't cross-attribute a
+    # timestamp flag ((file, function) collides for two contracts in one file).
     ts_funcs = {
-        (t.get("file", ""), t["function"]) for t in transitions_raw if t.get("hasTimestamp")
+        (t.get("contract", ""), t["function"])
+        for t in transitions_raw if t.get("hasTimestamp")
     }
     for sm in machines:
         for t in sm.transitions:
-            if (t.file, t.function) in ts_funcs:
+            if (sm.contract, t.function) in ts_funcs:
                 risks.append(StateMachineRisk(
                     category="temporal-ordering",
                     severity="low",
@@ -790,14 +798,16 @@ def _analyze_cross_contract_coupling(
 ) -> list[StateMachineRisk]:
     """A6: External calls in state-transition functions."""
     risks: list[StateMachineRisk] = []
-    # Key on (file, function) so a same-named function in another contract/file
-    # doesn't get cross-attributed an external-call flag.
+    # Key on (contract, function) so two same-named functions in different
+    # contracts — even within the SAME .sol file — don't cross-attribute an
+    # external-call flag.
     ext_funcs = {
-        (t.get("file", ""), t["function"]) for t in transitions_raw if t.get("hasExternalCall")
+        (t.get("contract", ""), t["function"])
+        for t in transitions_raw if t.get("hasExternalCall")
     }
     for sm in machines:
         for t in sm.transitions:
-            if (t.file, t.function) in ext_funcs:
+            if (sm.contract, t.function) in ext_funcs:
                 risks.append(StateMachineRisk(
                     category="cross-contract-coupling",
                     severity="medium",

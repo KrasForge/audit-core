@@ -1012,3 +1012,13 @@ class TestSorobanVerbFragmentFallback:
 
 
 
+
+
+def test_extract_invariants_null_actor_name_no_crash():
+    """Regression (#1821 re-review): an actor with a null name must degrade, not
+    crash on name.lower() in the auth-invariant loop."""
+    from audit_core.phases.p2_threat_modeling.spec_reconstruction import (
+        _extract_invariants,
+    )
+    actors = {"actors": [{"name": None, "powers": ["pause"]}]}
+    _extract_invariants({}, {}, actors, {})  # must not raise

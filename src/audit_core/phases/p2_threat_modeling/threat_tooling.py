@@ -779,7 +779,7 @@ def run_medusa_check(
     if config_file:
         info_lines.append(f"Config: {config_file}")
         try:
-            info_lines.append(config_file.read_text())
+            info_lines.append(config_file.read_text(errors="replace"))
         except OSError:
             pass
     info_lines.append(f"Has property functions: {has_properties}")
@@ -822,7 +822,7 @@ def run_ityfuzz_check(
     if config_file:
         info_lines.append(f"Config: {config_file}")
         try:
-            info_lines.append(config_file.read_text())
+            info_lines.append(config_file.read_text(errors="replace"))
         except OSError:
             pass
     info_lines.append(f"Solidity source available: {has_sol}")

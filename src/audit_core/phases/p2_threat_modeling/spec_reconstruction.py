@@ -607,7 +607,7 @@ def _extract_soroban_invariants(
     # the Solidity twin): N powers must yield N distinct, id-keyable invariants
     # rather than N entries sharing one actor-name-only id.
     for actor in actors.get("actors", []):
-        name = actor.get("name", "")
+        name = actor.get("name") or ""
         powers = actor.get("powers", [])
         name_slug = name.lower().replace(" ", "-")
         for power in powers[:3]:
@@ -931,7 +931,7 @@ def _extract_invariants(
     # downstream consumers (invariant_harness id-dedup, Scribble/Certora/Halmos
     # id lists) key by id, so a name-only id would collapse them into one.
     for actor in actors.get("actors", []):
-        name = actor.get("name", "")
+        name = actor.get("name") or ""
         powers = actor.get("powers", [])
         name_slug = name.lower().replace(" ", "-")
         for power in powers[:3]:

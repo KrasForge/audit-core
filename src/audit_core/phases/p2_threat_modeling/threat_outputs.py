@@ -255,7 +255,7 @@ def _generate_accumulation_hypotheses(
             testStrategy="simulate N small donations + withdrawals, track share price drift",
         ))
 
-    env_assumptions = existing_tm.get("environmentAssumptions", [])
+    env_assumptions = existing_tm.get("environmentAssumptions") or []
     for ea in env_assumptions:
         assumption = ea.get("assumption", "") if isinstance(ea, dict) else ""
         if "interest" in assumption.lower() or "accrual" in assumption.lower():
@@ -321,9 +321,9 @@ def run_threat_outputs(
     privilege_matrix = _build_privilege_matrix(actors)
     _log(f"privilege matrix: {len(privilege_matrix)} entries")
 
-    risk_clusters = existing_tm.get("riskClusters", [])
-    bug_classes = existing_tm.get("topBugClasses", [])
-    drift_findings = existing_tm.get("specDriftFindings", [])
+    risk_clusters = existing_tm.get("riskClusters") or []
+    bug_classes = existing_tm.get("topBugClasses") or []
+    drift_findings = existing_tm.get("specDriftFindings") or []
 
     hypotheses = _generate_hypotheses(risk_clusters, bug_classes, drift_findings)
 

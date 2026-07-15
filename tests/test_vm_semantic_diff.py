@@ -624,3 +624,21 @@ class TestCategoryCoverage:
         p = ChainSemanticProfile()
         for fn in _CATEGORY_FIELD.values():
             assert hasattr(p, fn), f"ChainSemanticProfile missing field {fn}"
+
+
+def test_render_vm_semantic_diff_uses_real_mismatch_fields():
+    """Regression (#1844 re-review): the renderer read stale field names
+    (sourceValue/destValue/risk/note) yielding empty cells; it must read the
+    model's real fields (sourceEnv/destEnv/riskScore/difference)."""
+    from audit_core.render import render
+    data = {
+        "source": {"chain": "ethereum"}, "dest": {"chain": "solana"},
+        "mismatches": [{
+            "category": "integer-model", "sourceEnv": "checked-256",
+            "destEnv": "wrapping-64", "riskScore": 7.5,
+            "difference": "overflow semantics differ",
+        }],
+    }
+    md = render("vm-semantic-diff.json", data)
+    assert "checked-256" in md and "wrapping-64" in md
+    assert "overflow semantics differ" in md and "7.5" in md

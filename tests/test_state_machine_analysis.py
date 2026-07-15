@@ -583,10 +583,19 @@ class TestAnalyzeTemporalOrdering:
                 StateMachineTransition(fromState="A", toState="B", function="f"),
             ],
         )
-        raw = [{"function": "f", "hasTimestamp": True}]
+        raw = [{"contract": "X", "function": "f", "hasTimestamp": True}]
         risks = _analyze_temporal_ordering([sm], raw)
         assert len(risks) == 1
         assert risks[0].category == "temporal-ordering"
+
+    def test_same_name_function_in_other_contract_not_cross_attributed(self):
+        # Two contracts in one file each with a `f`; only Y's f has a timestamp.
+        sm_x = StateMachine(enumName="S", enumMembers=["A", "B"], stateVariable="s",
+                            contract="X", file="a.sol",
+                            transitions=[StateMachineTransition(fromState="A", toState="B", function="f")])
+        raw = [{"contract": "Y", "function": "f", "file": "a.sol", "hasTimestamp": True}]
+        risks = _analyze_temporal_ordering([sm_x], raw)
+        assert risks == []  # X.f must not inherit Y.f's timestamp flag
 
 
 # ── Analysis A6: Cross-contract coupling ───────────────────────────────────
@@ -603,10 +612,18 @@ class TestAnalyzeCrossContractCoupling:
                 StateMachineTransition(fromState="A", toState="B", function="f"),
             ],
         )
-        raw = [{"function": "f", "hasExternalCall": True}]
+        raw = [{"contract": "X", "function": "f", "hasExternalCall": True}]
         risks = _analyze_cross_contract_coupling([sm], raw)
         assert len(risks) == 1
         assert risks[0].category == "cross-contract-coupling"
+
+    def test_same_name_function_in_other_contract_not_cross_attributed(self):
+        sm_x = StateMachine(enumName="S", enumMembers=["A", "B"], stateVariable="s",
+                            contract="X", file="a.sol",
+                            transitions=[StateMachineTransition(fromState="A", toState="B", function="f")])
+        raw = [{"contract": "Y", "function": "f", "file": "a.sol", "hasExternalCall": True}]
+        risks = _analyze_cross_contract_coupling([sm_x], raw)
+        assert risks == []  # X.f must not inherit Y.f's external-call flag
 
 
 # ── Mermaid diagram ────────────────────────────────────────────────────────

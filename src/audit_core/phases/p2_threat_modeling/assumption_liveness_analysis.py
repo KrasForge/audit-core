@@ -67,7 +67,7 @@ _IMPACT_KEYWORDS: dict[str, list[str]] = {
 # with \b…\b so only the standalone word (and its common inflections) matches.
 # Stem keywords (e.g. "expir", "manipulat", "archiv") stay plain substrings. (#1834)
 _WORD_ANCHORED: dict[str, re.Pattern[str]] = {
-    "dead": re.compile(r"\bdead\b"),
+    "dead": re.compile(r"\bdead(?:lock(?:ed|s|ing)?|man)?\b"),
     "locked": re.compile(r"\block(ed|s)?\b"),
     "log": re.compile(r"\blog(s|ged|ging|ger)?\b"),
     "event": re.compile(r"\bevent(s)?\b"),

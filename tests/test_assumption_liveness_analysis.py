@@ -943,3 +943,15 @@ class TestExpensiveRecovery:
         report = analyze_assumption_liveness(inp)
         sc = [s for s in report.scenarios if s.id == "expensive-recovery-path"]
         assert sc[0].recoveryPath.permissionless is False
+
+
+def test_classify_impact_deadlock_compounds_are_liveness_failures():
+    """Regression (#1834 re-review): the \bdead\b anchoring dropped the compound
+    liveness terms the pre-fix substring caught; deadlock/deadman must classify as
+    liveness-failure, while 'deadline' must NOT."""
+    from audit_core.phases.p2_threat_modeling.assumption_liveness_analysis import (
+        _classify_impact,
+    )
+    assert _classify_impact("The contract is deadlocked") == "liveness-failure"
+    assert _classify_impact("a deadman switch guards it") == "liveness-failure"
+    assert _classify_impact("swap must run before the deadline") != "liveness-failure"

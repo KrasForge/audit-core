@@ -598,3 +598,15 @@ class TestScorePrivilegeMatrixRisk:
         ]
         assert sm_hypos
         assert any("reopen" in h.get("hypothesis", "") for h in sm_hypos)
+
+
+def test_run_threat_outputs_null_nested_fields_no_crash(tmp_path):
+    """Regression (#1837 re-review): present-but-null threat-model fields
+    (environmentAssumptions/riskClusters/topBugClasses/specDriftFindings) must
+    degrade to empty, not raise TypeError."""
+    from audit_core.phases.p2_threat_modeling.threat_outputs import run_threat_outputs
+    tm = {
+        "environmentAssumptions": None, "riskClusters": None,
+        "topBugClasses": None, "specDriftFindings": None,
+    }
+    run_threat_outputs(tmp_path, {}, tm, output_dir=tmp_path)  # must not raise

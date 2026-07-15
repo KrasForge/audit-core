@@ -962,6 +962,13 @@ def _blank_block_comments(content: str) -> str:
     ``startswith("*")`` skip, which was blind to real ``*``-led continuation
     lines (e.g. a multiplication split across lines) and dropped real calls.
     (#1825)
+
+    Accepted limitation (matches ``fork_delta``'s regex-based comment handling):
+    the ``/\\* … *\\/`` match is not string-/line-comment-aware, so a literal
+    ``/*`` appearing inside a string literal or after a ``//`` — with a later
+    ``*/`` — can blank a real read that lies between them. This is a rare,
+    pathological source shape; the phase degrades to a missed dependency (a
+    false negative), never a crash.
     """
     def _blank(m: re.Match[str]) -> str:
         return "".join("\n" if ch == "\n" else " " for ch in m.group(0))
