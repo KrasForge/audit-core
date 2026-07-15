@@ -35,6 +35,7 @@ from audit_core.phases.p1_fingerprinting.value_flow_scan import (
     SAFE_CAST_PATTERN,
     SELF_BALANCE_PATTERN,
     SLIPPAGE_PATTERN,
+    SOROBAN_PANIC_VALUE_PATTERN,
     TOKEN_TRANSFER_PATTERN,
     TOTAL_SUPPLY_INVARIANT_PATTERN,
     TWAP_CALL_PATTERN,
@@ -49,6 +50,7 @@ from audit_core.phases.p1_fingerprinting.value_flow_scan import (
     _build_oracle_risks,
     _build_return_value_assumptions,
     _build_rounding_strategy,
+    _build_signature_semantics,
     _build_token_compatibility_matrix,
     _build_token_surface,
     _build_value_custody,
@@ -57,7 +59,9 @@ from audit_core.phases.p1_fingerprinting.value_flow_scan import (
     _scan_approval_exposure,
     _scan_file,
     _scan_return_value_assumptions,
+    _scan_rs_value_flow,
     _scan_token_compatibility,
+    _strip_rs_test_modules,
     run_value_flow_scan,
 )
 
@@ -2587,3 +2591,201 @@ contract Strategy {
             skip_tools=True,
         )
         assert result.approvalExposure == []
+
+
+# ── #1763 regression tests ─────────────────────────────────────────────────
+
+
+def _redos_approval_worker(payload: str) -> None:
+    """Module-level (picklable) worker: run the approval scan on *payload*."""
+    from audit_core.phases.p1_fingerprinting.value_flow_scan import (
+        _scan_approval_exposure,
+    )
+    _scan_approval_exposure(payload, "X.sol")
+
+
+def test_approval_pattern_no_redos_on_unbalanced_amount():
+    # #1763 HIGH: an unbalanced/unclosed approve( amount must not trigger
+    # catastrophic-backtracking ReDoS that hangs the whole Phase-1 scan. Run in
+    # a child process so a regression fails the assertion instead of hanging the
+    # suite; the old `(?:[^()]+|\([^)]*\))+` amount group is exponential here.
+    import multiprocessing
+
+    payload = (
+        "contract C { function f() external { token.approve(spender, "
+        + "a" * 40 + "\n} }"  # NB: no closing ')' for the approve amount
+    )
+    ctx = multiprocessing.get_context("fork")
+    proc = ctx.Process(target=_redos_approval_worker, args=(payload,))
+    proc.start()
+    proc.join(timeout=10)
+    hung = proc.is_alive()
+    if hung:
+        proc.terminate()
+        proc.join()
+    assert not hung, "approval-exposure scan hung — catastrophic-backtracking ReDoS"
+
+
+def test_approval_pattern_still_parses_wellformed_amount():
+    # #1763 HIGH: the ReDoS-safe (unrolled) amount subpattern must keep parsing
+    # well-formed approvals identically, including nested parens in the amount.
+    entries = _scan_approval_exposure(
+        "contract C { function f() external {\n"
+        "    asset.approve(pool, type(uint256).max);\n"
+        "    token.approve(router, computeAmount(x));\n"
+        "} }",
+        "X.sol",
+    )
+    by_spender = {e.spender: e for e in entries}
+    assert by_spender["pool"].amount == "type(uint256).max"
+    # single level of nesting in the amount is still captured intact
+    assert by_spender["router"].amount == "computeAmount(x)"
+
+
+def test_malleability_aggregate_not_flagged_for_oz_ecdsa(tmp_path):
+    # #1763 MEDIUM: a contract using only OZ ECDSA.recover (safe API), with the
+    # guard tokens out of scope, must NOT get a spurious HIGH malleabilityRisk in
+    # the cross-file aggregate — only raw builtin ecrecover does (regression #905).
+    sol = tmp_path / "Verifier.sol"
+    sol.write_text(
+        """
+pragma solidity ^0.8.0;
+import "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
+contract Verifier {
+    function check(bytes32 h, bytes memory sig) external pure returns (address) {
+        return ECDSA.recover(h, sig);
+    }
+}
+"""
+    )
+    result = _scan_file(sol, "Verifier.sol")
+    assert result.has_ecrecover is True        # broad flag still set
+    assert result.has_raw_ecrecover is False   # but no raw builtin ecrecover
+    sig = _build_signature_semantics([result])
+    assert sig.malleabilityRisks == []
+
+
+def test_malleability_aggregate_flagged_for_raw_ecrecover(tmp_path):
+    # #1763 MEDIUM: raw builtin ecrecover without a malleability guard is still
+    # flagged HIGH in the cross-file aggregate.
+    sol = tmp_path / "Raw.sol"
+    sol.write_text(
+        """
+pragma solidity ^0.8.0;
+contract Raw {
+    function check(bytes32 h, uint8 v, bytes32 r, bytes32 s) external pure returns (address) {
+        return ecrecover(h, v, r, s);
+    }
+}
+"""
+    )
+    result = _scan_file(sol, "Raw.sol")
+    assert result.has_raw_ecrecover is True
+    sig = _build_signature_semantics([result])
+    high = [e for e in sig.malleabilityRisks if e.risk == "high"]
+    assert high
+
+
+def test_scan_file_huge_magic_number_no_crash(tmp_path):
+    # #1763 MEDIUM: a >= 4300-digit decimal literal must not raise ValueError
+    # (int-str conversion limit) and abort the scan.
+    sol = tmp_path / "Big.sol"
+    sol.write_text(
+        "pragma solidity ^0.8.0;\n"
+        "contract Big {\n"
+        "    uint256 constant HUGE = " + ("9" * 4500) + ";\n"
+        "}\n"
+    )
+    result = _scan_file(sol, "Big.sol")  # must not raise
+    assert isinstance(result, _FileScanResult)
+
+
+def test_scan_file_huge_twap_window_no_crash(tmp_path):
+    # #1763 MEDIUM: a huge literal inside observe(...) must not crash int().
+    sol = tmp_path / "Twap.sol"
+    sol.write_text(
+        "pragma solidity ^0.8.0;\n"
+        "contract Twap {\n"
+        "    function p(address pool) external view {\n"
+        "        IUniswapV3Pool(pool).observe(" + ("7" * 4500) + ");\n"
+        "    }\n"
+        "}\n"
+    )
+    result = _scan_file(sol, "Twap.sol")  # must not raise
+    assert result.twap_short_windows == []  # a huge window is not "short"
+
+
+def test_strip_rs_test_modules_keeps_trailing_production():
+    # #1763 LOW: production code AFTER a #[cfg(test)] module must be retained —
+    # the greedy DOTALL strip deleted from the first test module to EOF.
+    src = (
+        "pub fn deposit() {}\n"
+        "#[cfg(test)]\n"
+        "mod tests {\n"
+        "    fn helper() { let _ = 1; }\n"
+        "}\n"
+        "pub fn withdraw() {}\n"
+    )
+    stripped = _strip_rs_test_modules(src)
+    assert "deposit" in stripped
+    assert "withdraw" in stripped     # trailing production retained
+    assert "helper" not in stripped   # test body removed
+
+
+def test_scan_rs_value_flow_keeps_trailing_production(tmp_path):
+    # #1763 LOW: value functions defined after a test module must still be found.
+    rs = tmp_path / "lib.rs"
+    rs.write_text(
+        "pub fn deposit() {}\n"
+        "#[cfg(test)]\n"
+        "mod tests {\n"
+        "    fn t() { let _ = 1; }\n"
+        "}\n"
+        "pub fn withdraw() {}\n"
+    )
+    result = _scan_rs_value_flow(rs, "lib.rs")
+    assert "deposit" in result.value_functions
+    assert "withdraw" in result.value_functions
+
+
+def test_scan_file_immutable_aggregators_counted(tmp_path):
+    # #1763 LOW: `AggregatorV3Interface immutable X` must capture the var name,
+    # not the `immutable` keyword — two immutable feeds → aggregator_count >= 2.
+    sol = tmp_path / "Oracle.sol"
+    sol.write_text(
+        """
+pragma solidity ^0.8.0;
+contract Oracle {
+    AggregatorV3Interface public immutable ethFeed;
+    AggregatorV3Interface immutable btcFeed;
+    function p() external view {
+        ethFeed.latestRoundData();
+        btcFeed.latestRoundData();
+    }
+}
+"""
+    )
+    result = _scan_file(sol, "Oracle.sol")
+    assert result.aggregator_count >= 2
+
+
+def test_soroban_panic_value_pattern_matches():
+    # #1763 LOW: the trailing \b made this never match; it must now catch
+    # panic!/unwrap()/expect( so panic_count is no longer a dead metric.
+    assert SOROBAN_PANIC_VALUE_PATTERN.search('panic!("boom")')
+    assert SOROBAN_PANIC_VALUE_PATTERN.search("let x = opt.unwrap();")
+    assert SOROBAN_PANIC_VALUE_PATTERN.search('let y = res.expect("msg");')
+
+
+def test_scan_rs_value_flow_counts_panics(tmp_path):
+    # #1763 LOW: panic_count must reflect real panic/unwrap/expect usage.
+    rs = tmp_path / "lib.rs"
+    rs.write_text(
+        "pub fn withdraw() {\n"
+        "    let a = opt.unwrap();\n"
+        '    let b = res.expect("x");\n'
+        '    panic!("boom");\n'
+        "}\n"
+    )
+    result = _scan_rs_value_flow(rs, "lib.rs")
+    assert result.panic_count >= 3

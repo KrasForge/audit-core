@@ -268,6 +268,89 @@ class TestRunSkeleton:
         assert "```solidity" in md
         assert "function deposit(" in md
 
+    def test_declarations_ignore_comments_and_strings(self, tmp_path):
+        # Declaration keywords in comments / string literals must NOT be reported
+        # as real declarations — only `helper` and `Real` are actually declared.
+        src = (
+            "// interface Foo\n"
+            "/// @notice see contract Bandit\n"
+            "library helper { function h() internal {} }\n"
+            "contract Real {\n"
+            '    string s = "library Ghost";\n'
+            "}\n"
+        )
+        (tmp_path / "R.sol").write_text(src)
+        data = run_skeleton(tmp_path)
+        f = next(x for x in data["files"] if x["path"] == "R.sol")
+        assert f["contracts"] == ["helper", "Real"]
+
+    def test_functions_counts_only_elided_bodies(self, tmp_path):
+        # Two bodyless interface stubs + a function-type state variable + one real
+        # function → only the real body is elided, so functions == 1 (not 4).
+        src = (
+            "interface IStub {\n"
+            "    function a(uint256 x) external returns (bool);\n"
+            "    function b() external;\n"
+            "}\n"
+            "contract C {\n"
+            "    function(uint256) external fnptr;\n"
+            "    function real() external returns (uint256) {\n"
+            "        return 1;\n"
+            "    }\n"
+            "}\n"
+        )
+        (tmp_path / "C.sol").write_text(src)
+        data = run_skeleton(tmp_path)
+        f = next(x for x in data["files"] if x["path"] == "C.sol")
+        assert f["functions"] == 1
+
+    def test_uppercase_hint_dir_excluded(self, tmp_path):
+        # `_SKIP_HINTS` match must be case-insensitive: a capitalised `Mocks/`
+        # directory is still recognised as out-of-scope test scaffolding.
+        (tmp_path / "Mocks").mkdir()
+        (tmp_path / "Mocks" / "M.sol").write_text(_SRC)
+        (tmp_path / "Real.sol").write_text(_SRC)
+        data = run_skeleton(tmp_path)
+        assert {f["path"] for f in data["files"]} == {"Real.sol"}
+
+    def test_scope_inscope_outofscope_honored(self, tmp_path):
+        # An explicit engagement scope narrows the file set by path prefix.
+        (tmp_path / "a").mkdir()
+        (tmp_path / "a" / "A.sol").write_text(_SRC)
+        (tmp_path / "b").mkdir()
+        (tmp_path / "b" / "B.sol").write_text(_SRC)
+        # outOfScope prefix drops b/
+        drop_b = run_skeleton(tmp_path, {"outOfScope": ["b/"]})
+        assert {f["path"] for f in drop_b["files"]} == {"a/A.sol"}
+        # inScope prefix keeps only a/
+        keep_a = run_skeleton(tmp_path, {"inScope": ["a/"]})
+        assert {f["path"] for f in keep_a["files"]} == {"a/A.sol"}
+        # no scope → both files present (unchanged default behaviour)
+        both = run_skeleton(tmp_path)
+        assert {f["path"] for f in both["files"]} == {"a/A.sol", "b/B.sol"}
+
+    def test_walk_discovers_nested_and_prunes_deps(self, tmp_path):
+        # Nested in-scope files are found; a `node_modules/` dep tree is pruned.
+        (tmp_path / "src" / "deep").mkdir(parents=True)
+        (tmp_path / "src" / "deep" / "D.sol").write_text(_SRC)
+        (tmp_path / "node_modules" / "pkg").mkdir(parents=True)
+        (tmp_path / "node_modules" / "pkg" / "P.sol").write_text(
+            "contract Pkg { function p() public {} }")
+        data = run_skeleton(tmp_path)
+        assert {f["path"] for f in data["files"]} == {"src/deep/D.sol"}
+
+
+def test_blank_noncode_preserves_escaped_newline():
+    from audit_core.phases.p1_fingerprinting.skeleton import _blank_noncode
+
+    # A line-continuation `\<newline>` inside a string: the backslash is blanked
+    # but the newline itself must be preserved (blanking is newline-preserving).
+    src = 'a = "x\\\ny";\n'
+    out = _blank_noncode(src)
+    assert len(out) == len(src)                      # length preserved
+    assert out.count("\n") == src.count("\n") == 2   # both newlines kept
+    assert out[src.index("\n")] == "\n"              # the in-string newline stays
+
 
 def test_cli_writes_skeleton(tmp_path, monkeypatch):
     import sys

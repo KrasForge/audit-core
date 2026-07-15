@@ -49,6 +49,10 @@ def run_return_value_assumptions(
     Returns a dict ready for JSON serialisation::
 
         {"returnValueAssumptions": [...], "summary": {...}}
+
+    ``output_dir`` is accepted for signature parity with the CLI/MCP wrapper
+    (which owns artifact writing); this in-memory scan writes nothing and so
+    ignores it.
     """
     from audit_core.phases.p1_fingerprinting.value_flow_scan import (
         _collect_source_files,
@@ -114,6 +118,10 @@ def run_token_compatibility_matrix(
     Returns a dict ready for JSON serialisation::
 
         {"tokenCompatibilityMatrix": [...], "summary": {...}}
+
+    ``output_dir`` is accepted for signature parity with the CLI/MCP wrapper
+    (which owns artifact writing); this in-memory scan writes nothing and so
+    ignores it.
     """
     from audit_core.phases.p1_fingerprinting.value_flow_scan import (
         _collect_source_files,
@@ -190,6 +198,10 @@ def run_read_only_reentrancy_scan(
     Returns a dict ready for JSON serialisation::
 
         {"readOnlyReentrancy": [...], "summary": {...}}
+
+    ``output_dir`` is accepted for signature parity with the CLI/MCP wrapper
+    (which owns artifact writing); this in-memory scan writes nothing and so
+    ignores it.
     """
     from audit_core.phases.p1_fingerprinting.graph_analysis import (
         _scan_read_only_reentrancy,
@@ -253,6 +265,10 @@ def run_permit2_scan(
     Returns a dict ready for JSON serialisation::
 
         {"permit2Usage": [...], "summary": {...}}
+
+    ``output_dir`` is accepted for signature parity with the CLI/MCP wrapper
+    (which owns artifact writing); this in-memory scan writes nothing and so
+    ignores it.
     """
     from audit_core.phases.p1_fingerprinting.value_flow_scan import (
         _collect_source_files,
@@ -319,6 +335,10 @@ def run_composability_scan(
     token-compatibility matrix, read-only reentrancy, Permit2 usage, integration
     version packs), the ERC-compliance diff, and reentrancy-lock-scope into one
     ``composability.json``-shaped dict with a rolled-up summary.
+
+    ``output_dir`` is accepted for signature parity with the CLI/MCP wrapper
+    (which owns artifact writing) and forwarded to the sub-scans; none of them
+    write here, so it is effectively unused.
     """
     from audit_core.phases.p1_fingerprinting.integration_version_packs import (
         run_integration_packs_scan,
@@ -417,7 +437,14 @@ def find_manipulation_sensitive_arithmetic(
     """
     _SENSITIVE = {"arithmetic", "control-flow"}
     _RISKY = {"medium", "high"}
-    assumptions: list[dict] = composability.get("returnValueAssumptions", [])
+    # This helper consumes the *individual-scan* shape, where the key holds a
+    # plain list of assumption dicts. If handed the aggregate shape — where
+    # run_composability_scan nests {"returnValueAssumptions": [...], "summary":
+    # {...}} under the same key — degrade to an empty result instead of
+    # iterating dict keys and crashing on `str.get`. (#1818)
+    assumptions = composability.get("returnValueAssumptions", [])
+    if not isinstance(assumptions, list):
+        assumptions = []
     custody_files: set[str] = set(
         value_flow.get("valueCustody", {}).get("direct", [])
     )
@@ -462,7 +489,13 @@ def find_token_compatibility_gaps(
         }
     """
     _DANGEROUS = ("feeOnTransfer", "rebasing", "erc777Callback")
-    matrix: list[dict] = token_compat.get("tokenCompatibilityMatrix", [])
+    # Individual-scan shape: the key holds a plain list. Guard against the
+    # aggregate shape (a nested {"tokenCompatibilityMatrix": [...], "summary":
+    # {...}} dict under the same key) so we degrade to empty rather than
+    # iterating dict keys and crashing on `str.get`. (#1818)
+    matrix = token_compat.get("tokenCompatibilityMatrix", [])
+    if not isinstance(matrix, list):
+        matrix = []
     custody_files: set[str] = set(
         value_flow.get("valueCustody", {}).get("direct", [])
     )
@@ -559,7 +592,11 @@ def score_ro_reentrancy_exposure(
             if (dk := _dep_key(d)) and dk in haystack
         ]
         has_match = bool(matched)
-        if len(matched) >= 2:
+        # Count distinct risk *families*, not raw dep names: `uniswap-v2` and
+        # `uniswap-v3` both key to "uniswap" (one risk family), so two versions
+        # of a single protocol must not escalate a view to "critical" — only
+        # two genuinely different families do. (#1818)
+        if len({_dep_key(d) for d in matched}) >= 2:
             risk = "critical"
         elif has_match:
             risk = "high"

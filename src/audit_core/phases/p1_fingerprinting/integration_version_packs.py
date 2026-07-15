@@ -23,6 +23,11 @@ from audit_core.runner import log
 
 PHASE = "1.2.6"
 
+# Cap on how many hazards the runner serialises into the artifact array. The
+# ``summary`` counts still describe the *full* set and flag ``truncated`` so a
+# consumer can reconcile ``len(array)`` against ``summary.total``. (#1832)
+_HAZARD_CAP = 200
+
 
 def _log(msg: str) -> None:
     log(PHASE, msg)
@@ -182,6 +187,11 @@ def _enclosing_function_body(text: str, pos: int) -> str:
     pick up a ``function`` token that starts exactly at *pos*. Falls back to a
     ±window slice when no function boundary is found, so a guard search is scoped
     to a single function rather than the whole file.
+
+    A bodiless interface/abstract declaration (``function foo(...) external;``)
+    has no body of its own, so brace-matching from the *next* ``{`` would jump
+    into an unrelated later function — also falls back to the ±window in that
+    case so the guard is never read from the wrong body. (#1832)
     """
     start = text.rfind("function", 0, pos + 8)
     if start == -1:
@@ -189,6 +199,11 @@ def _enclosing_function_body(text: str, pos: int) -> str:
     brace = text.find("{", start)
     if brace == -1:
         return text[start:pos + 300]
+    # A terminating ``;`` before the next ``{`` marks a bodiless declaration:
+    # the brace we found belongs to a later function, not this one. (#1832)
+    semi = text.find(";", start)
+    if semi != -1 and semi < brace:
+        return text[max(0, pos - 300):pos + 300]
     depth, i = 0, brace
     while i < len(text):
         if text[i] == "{":
@@ -244,6 +259,17 @@ def scan_integration_hazards(
                 trigger = re.compile(hz["trigger"], re.MULTILINE)
                 guard_re = re.compile(hz["guard"])
                 for tm in trigger.finditer(cleaned):
+                    # A ``function <name>`` trigger that lands on a bodiless
+                    # interface/abstract declaration (``function foo(...) external;``)
+                    # is an ABI declaration, not an implementation: it carries no
+                    # hazard and its guard would be misread from a later function's
+                    # body. Skip it. Method-call triggers (``.slot0(``) never start
+                    # with ``function`` and are unaffected. (#1832)
+                    if tm.group(0).startswith("function"):
+                        next_brace = cleaned.find("{", tm.start())
+                        next_semi = cleaned.find(";", tm.start())
+                        if next_semi != -1 and (next_brace == -1 or next_semi < next_brace):
+                            continue
                     line_no = cleaned.count("\n", 0, tm.start()) + 1
                     key = (rel, pack["version"], line_no, hz["hazard"])
                     if key in seen:
@@ -283,13 +309,20 @@ def run_integration_packs_scan(
     """Standalone runner → dict ready for JSON serialisation."""
     hazards = scan_integration_hazards(repo, scope)
     protocols = sorted({f"{h.protocol}-{h.version}" for h in hazards})
+    emitted = hazards[:_HAZARD_CAP]
     return {
-        "integrationHazards": [asdict(h) for h in hazards[:200]],
+        "integrationHazards": [asdict(h) for h in emitted],
         "summary": {
+            # Counts describe the full hazard set; the array is capped at
+            # _HAZARD_CAP. ``returned``/``truncated`` let a consumer reconcile
+            # ``len(array)`` against ``total`` instead of reading the difference
+            # as a bug. (#1832)
             "total": len(hazards),
             "critical": sum(1 for h in hazards if h.risk == "critical"),
             "high": sum(1 for h in hazards if h.risk == "high"),
             "unguarded": sum(1 for h in hazards if not h.guardFound),
+            "returned": len(emitted),
+            "truncated": len(hazards) > _HAZARD_CAP,
             "protocols": protocols,
         },
     }

@@ -18,6 +18,7 @@ from audit_core.phases.p1_fingerprinting.doc_recon import (
     _git_contributor_count,
     _git_recent_changes,
     _scan_todo_fixme_hack,
+    _scan_todo_fixme_hack_rs,
     run_doc_recon,
 )
 
@@ -225,6 +226,46 @@ def test_scan_contracts_dir(tmp_path: Path) -> None:
     assert len(hits) == 1
 
 
+def test_scan_src_exists_but_holds_no_sol_falls_through(tmp_path: Path) -> None:
+    # Hybrid/Hardhat repo: src/ is a TS/JS tree with zero .sol files, and the
+    # contracts live under contracts/. The scan must not stop at src/ merely
+    # because it exists — it should fall through to the dir with the .sol.
+    _write(tmp_path / "src" / "index.ts", "// TODO: not solidity\n")
+    _write(tmp_path / "contracts" / "Vault.sol", "// TODO: real marker\n")
+    hits = _scan_todo_fixme_hack(tmp_path)
+    assert len(hits) == 1
+    assert "Vault.sol" in hits[0]
+
+
+def test_scan_first_sol_dir_still_wins(tmp_path: Path) -> None:
+    # When src/ does hold .sol, it wins and contracts/ is not also scanned
+    # (behaviour preserved for well-formed repos).
+    _write(tmp_path / "src" / "A.sol", "// TODO: src marker\n")
+    _write(tmp_path / "contracts" / "B.sol", "// TODO: contracts marker\n")
+    hits = _scan_todo_fixme_hack(tmp_path)
+    assert len(hits) == 1
+    assert "A.sol" in hits[0]
+
+
+def test_scan_rs_src_exists_but_holds_no_rs_falls_through(tmp_path: Path) -> None:
+    # Rust variant of the same bug: src/ exists with no .rs, contracts/ has it.
+    _write(tmp_path / "src" / "readme.txt", "// TODO: not rust\n")
+    _write(tmp_path / "contracts" / "lib.rs", "// TODO: real marker\n")
+    hits = _scan_todo_fixme_hack_rs(tmp_path)
+    assert len(hits) == 1
+    assert "lib.rs" in hits[0]
+
+
+def test_scan_rs_target_only_dir_does_not_block(tmp_path: Path) -> None:
+    # src/ contains .rs only under a build-artefact target/ dir (which is
+    # skipped) — that must not count as "yielded" and block the real source.
+    _write(tmp_path / "src" / "target" / "gen.rs", "// TODO: generated\n")
+    _write(tmp_path / "contracts" / "lib.rs", "// TODO: real marker\n")
+    hits = _scan_todo_fixme_hack_rs(tmp_path)
+    assert len(hits) == 1
+    assert "lib.rs" in hits[0]
+
+
 # ── git helpers (mocked) ──────────────────────────────────────────────────
 
 
@@ -359,6 +400,40 @@ def test_run_doc_recon_immunefi_bounty(tmp_path: Path) -> None:
     (tmp_path / ".immunefi").mkdir()
     result = run_doc_recon(tmp_path, {}, {}, output_dir=tmp_path / "out")
     assert result.activeBountyProgram is True
+
+
+def test_run_doc_recon_collects_docs(tmp_path: Path) -> None:
+    # _collect_docs must actually be wired into the orchestrator: the README
+    # content is concatenated, persisted to raw/, and its availability surfaced
+    # into recon.notes for consumers of recon.json.
+    _write(tmp_path / "README.md", "# Proj\nLinear vesting over 12 months.")
+    result = run_doc_recon(tmp_path, {}, {}, output_dir=tmp_path / "out")
+    raw = tmp_path / "out" / "raw" / "collected-docs.txt"
+    assert raw.exists()
+    assert "Linear vesting" in raw.read_text()
+    assert "collected-docs.txt" in result.notes
+
+
+def test_run_doc_recon_no_docs_leaves_notes_empty(tmp_path: Path) -> None:
+    # An empty target collects no docs and has no changelog → notes stays "".
+    result = run_doc_recon(tmp_path, {}, {}, output_dir=tmp_path / "out")
+    assert result.notes == ""
+
+
+def test_run_doc_recon_git_cliff_reaches_recon(tmp_path: Path) -> None:
+    # _run_git_cliff's return value must not be discarded: the changelog is both
+    # persisted to raw/git-cliff.txt and surfaced into recon.notes.
+    (tmp_path / ".git").mkdir()
+    _write(tmp_path / "src" / "V.sol", "// TODO: check\n")
+    import subprocess
+    with patch(f"{MOD}.run") as m, patch(f"{MOD}.which") as w:
+        m.return_value = subprocess.CompletedProcess(
+            [], 0, stdout="## v1.0.0\n- feat: add vault\n- fix: rounding\n", stderr="",
+        )
+        w.return_value = True  # git-cliff present
+        result = run_doc_recon(tmp_path, {}, {}, output_dir=tmp_path / "out")
+    assert (tmp_path / "out" / "raw" / "git-cliff.txt").exists()
+    assert "changelog" in result.notes
 
 
 

@@ -11,8 +11,11 @@ from audit_core.models import StorageMapEntry, Visualizations
 from audit_core.phases.p1_fingerprinting.storage_layout_viz import (
     _contract_names_from_files,
     _detect_framework,
+    _extract_enum_variants,
     _find_source_root,
     _is_upgradeable,
+    _parse_storage_json,
+    _scope_contract_names,
     _scope_contracts,
     detect_erc7201_collisions,
     diff_storage_layouts,
@@ -566,3 +569,219 @@ class TestErc7201:
         report = diff_storage_layouts({"storage": []}, head)
         assert report.namespaceCollisions
         assert report.safe is False
+
+
+# ── #1776 HIGH: canonical "append + shrink __gap" upgrade must be safe ──────
+
+
+class TestAppendAndShrinkGapSafe:
+    def test_append_var_and_shrink_gap_is_safe(self):
+        # The standard OZ upgrade: insert a variable and shrink the __gap by the
+        # same number of slots. The gap moves slot 5 -> 6 and its array length
+        # drops 50 -> 49; that legitimate change must NOT be reported as a
+        # critical slot collision (regression for #1776).
+        base = {"storage": [
+            {"slot": "5", "label": "__gap",
+             "type": "t_array(t_uint256)50_storage", "contract": "C", "offset": 0},
+        ]}
+        head = {"storage": [
+            {"slot": "5", "label": "newVar", "type": "t_uint256",
+             "contract": "C", "offset": 0},
+            {"slot": "6", "label": "__gap",
+             "type": "t_array(t_uint256)49_storage", "contract": "C", "offset": 0},
+        ]}
+        report = diff_storage_layouts(base, head)
+        # No critical/high diff must be emitted for the gap resize.
+        assert all(d.risk not in ("high", "critical") for d in report.diffs)
+        assert report.newSlotCollisions == []
+        assert report.gapUndersized == []
+        assert report.safe is True
+
+    def test_gap_resize_never_type_changed(self):
+        # Even when only the gap's array length changes, that is not a
+        # type-changed collision.
+        base = {"storage": [
+            {"slot": "0", "label": "owner", "type": "t_address",
+             "contract": "C", "offset": 0},
+            {"slot": "1", "label": "__gap",
+             "type": "t_array(t_uint256)50_storage", "contract": "C", "offset": 0},
+        ]}
+        head = {"storage": [
+            {"slot": "0", "label": "owner", "type": "t_address",
+             "contract": "C", "offset": 0},
+            {"slot": "1", "label": "a", "type": "t_uint256",
+             "contract": "C", "offset": 0},
+            {"slot": "2", "label": "__gap",
+             "type": "t_array(t_uint256)49_storage", "contract": "C", "offset": 0},
+        ]}
+        report = diff_storage_layouts(base, head)
+        assert not any(d.change == "type-changed" for d in report.diffs)
+        assert report.safe is True
+
+
+# ── #1776 MEDIUM: bare storage array must not crash _parse_storage_json ─────
+
+
+class TestParseStorageJsonList:
+    def test_top_level_list_does_not_crash(self):
+        raw = [
+            {"slot": "0", "label": "owner", "type": "t_address", "offset": 0},
+            {"slot": "1", "label": "bal", "type": "t_uint256", "offset": 0},
+        ]
+        entries = _parse_storage_json(raw)
+        assert [e["label"] for e in entries] == ["owner", "bal"]
+
+    def test_diff_accepts_bare_arrays(self):
+        # diff_storage_layouts has no try/except around parsing, so a bare
+        # array (which the docstring says some tools emit) must be handled.
+        base = [{"slot": "0", "label": "owner", "type": "t_address", "offset": 0}]
+        head = [
+            {"slot": "0", "label": "owner", "type": "t_address", "offset": 0},
+            {"slot": "1", "label": "added", "type": "t_uint256", "offset": 0},
+        ]
+        report = diff_storage_layouts(base, head)
+        assert [d.change for d in report.diffs] == ["added"]
+
+    def test_malformed_shapes_degrade(self):
+        assert _parse_storage_json("not-a-layout") == []
+        assert _parse_storage_json(None) == []
+        # Non-dict items inside the array are skipped, not fatal.
+        assert _parse_storage_json(["junk", {"slot": "0", "label": "x"}]) == [
+            {"slot": "0", "label": "x", "type": "", "offset": 0, "contract": ""},
+        ]
+
+
+# ── #1776 MEDIUM: scoped inScope paths must map to contract names ───────────
+
+
+class TestScopeContractNames:
+    def test_sol_path_mapped_to_stem(self, tmp_path):
+        _make_sol(tmp_path, "contracts/Vault.sol")
+        names = _scope_contract_names(
+            {"inScope": ["contracts/Vault.sol"]}, tmp_path,
+        )
+        assert names == ["Vault"]
+
+    def test_sol_path_parses_declared_name(self, tmp_path):
+        f = tmp_path / "contracts" / "Token.sol"
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text("pragma solidity ^0.8.0;\ncontract MyToken {}\n")
+        names = _scope_contract_names(
+            {"inScope": ["contracts/Token.sol"]}, tmp_path,
+        )
+        assert names == ["MyToken"]
+
+    def test_missing_file_falls_back_to_stem(self, tmp_path):
+        names = _scope_contract_names(
+            {"inScope": ["contracts/Ghost.sol"]}, tmp_path,
+        )
+        assert names == ["Ghost"]
+
+    def test_bare_names_pass_through(self, tmp_path):
+        assert _scope_contract_names(
+            {"target": {"contracts": ["Vault"]}}, tmp_path,
+        ) == ["Vault"]
+
+    def test_orchestrator_passes_name_not_path(self, tmp_path):
+        # End-to-end: a scoped .sol path must reach sol2uml as a contract
+        # *name*, not the raw path (which finds no contract -> zero maps).
+        f = tmp_path / "contracts" / "Vault.sol"
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text("pragma solidity ^0.8.0;\ncontract Vault {}\n")
+        out = tmp_path / "out"
+        seen: list[str] = []
+
+        def side_effect(cmd, cwd, timeout):
+            if "-c" in cmd:
+                seen.append(cmd[cmd.index("-c") + 1])
+            return _ok()
+
+        with patch(f"{MOD}.which", return_value=True), \
+                patch(f"{MOD}.run", side_effect=side_effect):
+            run_storage_layout_viz(
+                tmp_path,
+                scope={"inScope": ["contracts/Vault.sol"]},
+                environment={"framework": "foundry"},
+                fingerprint={}, existing_viz={}, output_dir=out,
+            )
+        assert seen == ["Vault"]
+
+
+# ── #1776 LOW: gap adequacy is size-aware and bidirectional ────────────────
+
+
+class TestGapAdequacySizeAware:
+    def test_over_shrink_flagged(self):
+        # Appending one slot but shrinking the gap by two shrinks the layout —
+        # downstream inherited slots shift up. The old one-directional check
+        # (shrink < added) missed this.
+        base = _layout([
+            {"slot": "0", "label": "owner", "type": "t_address"},
+            {"slot": "1", "label": "__gap", "type": _GAP.format(50)},
+        ])
+        head = _layout([
+            {"slot": "0", "label": "owner", "type": "t_address"},
+            {"slot": "1", "label": "a", "type": "t_uint256"},
+            {"slot": "2", "label": "__gap", "type": _GAP.format(48)},
+        ])
+        report = diff_storage_layouts(base, head)
+        assert report.gapUndersized, "over-shrink should be reported"
+        assert "shrinks" in report.gapUndersized[0]
+        assert report.safe is False
+
+    def test_packed_vars_not_false_undersized(self):
+        # Two uint128s appended pack into ONE slot, so the gap only needs to
+        # shrink by one. Counting each added diff as a slot (the old behaviour)
+        # would falsely demand a shrink of two.
+        base = _layout([
+            {"slot": "0", "label": "owner", "type": "t_address"},
+            {"slot": "1", "label": "__gap", "type": _GAP.format(50)},
+        ])
+        # Both uint128s live on slot 1 (packed); the gap therefore starts at
+        # slot 2 — one slot consumed, not two.
+        head = _layout([
+            {"slot": "0", "label": "owner", "type": "t_address"},
+            {"slot": "1", "label": "a", "type": "t_uint128"},
+            {"slot": "1", "label": "b", "type": "t_uint128"},
+            {"slot": "2", "label": "__gap", "type": _GAP.format(49)},
+        ])
+        report = diff_storage_layouts(base, head)
+        assert report.gapUndersized == []
+
+    def test_multislot_struct_shortfall_flagged(self):
+        # A struct occupying three slots is a single added diff, but the gap
+        # must shrink by three. Shrinking by only one is undersized — the naive
+        # one-diff-per-slot count would have missed the shortfall.
+        base = _layout([
+            {"slot": "0", "label": "owner", "type": "t_address"},
+            {"slot": "1", "label": "__gap", "type": _GAP.format(50)},
+        ])
+        head = _layout([
+            {"slot": "0", "label": "owner", "type": "t_address"},
+            {"slot": "1", "label": "s", "type": "t_struct(Big)"},
+            {"slot": "4", "label": "__gap", "type": _GAP.format(49)},
+        ])
+        report = diff_storage_layouts(base, head)
+        assert report.gapUndersized, "struct shortfall should be reported"
+        assert "3 slot(s) added" in report.gapUndersized[0]
+        assert report.safe is False
+
+
+# ── #1776 LOW: single-line Rust enum variant extraction ────────────────────
+
+
+class TestExtractEnumVariants:
+    def test_single_line_enum_splits_on_commas(self):
+        text = "enum FooKey { A, B, C }"
+        start = text.index("{") + 1
+        assert _extract_enum_variants(text, start) == ["A", "B", "C"]
+
+    def test_multiline_enum_still_works(self):
+        text = "enum DataKey {\n    Owner,\n    Balance(Address),\n    Total,\n}"
+        start = text.index("{") + 1
+        assert _extract_enum_variants(text, start) == ["Owner", "Balance", "Total"]
+
+    def test_tuple_commas_do_not_leak_types(self):
+        text = "enum K { A(u32, u64), B }"
+        start = text.index("{") + 1
+        assert _extract_enum_variants(text, start) == ["A", "B"]

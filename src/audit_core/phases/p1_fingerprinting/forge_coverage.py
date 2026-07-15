@@ -10,6 +10,8 @@ identify untested critical paths and privileged functions.
 
 from __future__ import annotations
 
+import contextlib
+import os
 import re
 from pathlib import Path
 
@@ -21,6 +23,51 @@ PHASE = "1.5.1"
 
 def _log(msg: str) -> None:
     log(PHASE, msg)
+
+
+# ── untrusted-code sandbox: scrubbed subprocess environment ─────────────────
+
+# ``forge coverage`` compiles and RUNS the target repo's Foundry test suite,
+# and a hostile suite can execute arbitrary commands via ``vm.ffi`` when
+# ``ffi=true``. ``runner.run`` hands every child the full parent environment
+# (``{**os.environ, ...}``), which by later phases holds secrets — RPC URLs,
+# Etherscan keys, deployer mnemonics. We therefore run forge under a minimal
+# allowlist of system-essential variables only, so untrusted build/test code
+# sees nothing sensitive. (#1827)
+_ENV_ALLOWLIST = frozenset({
+    # process / toolchain discovery
+    "PATH", "PATHEXT", "HOME", "TMPDIR", "TMP", "TEMP",
+    # user / session identity (harmless; some tools read them)
+    "USER", "LOGNAME", "SHELL", "TERM", "TZ",
+    # locale
+    "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE",
+    # XDG base dirs (foundry / solc caches live here or under HOME)
+    "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME",
+    # Windows essentials
+    "SYSTEMROOT", "SystemRoot", "WINDIR", "COMSPEC", "USERPROFILE",
+})
+
+
+@contextlib.contextmanager
+def _scrubbed_environ():
+    """Temporarily restrict ``os.environ`` to :data:`_ENV_ALLOWLIST`.
+
+    Wrapped around the ``forge coverage`` invocations so the untrusted repo's
+    build/test code (which can shell out via ``vm.ffi``) never sees the parent
+    environment's secrets. Because ``runner.run`` merges ``os.environ`` into the
+    child env, narrowing ``os.environ`` for the duration of the run is what
+    actually scrubs what forge inherits. The full environment is restored on
+    exit, including if the run raises. (#1827)
+    """
+    saved = dict(os.environ)
+    try:
+        for key in list(os.environ):
+            if key not in _ENV_ALLOWLIST:
+                del os.environ[key]
+        yield
+    finally:
+        os.environ.clear()
+        os.environ.update(saved)
 
 
 # ── forge coverage parsing ──────────────────────────────────────────────────
@@ -37,6 +84,12 @@ _COV_LINE = re.compile(
 
 # Columns: file | lines% | stmts% | branch% | funcs%
 
+# Denominators of the ``(hit/total)`` cell counts, in column order. Used to spot
+# a branchless file — forge renders its branch cell as ``0.00% (0/0)`` — so the
+# summary/fallback path can emit the same ``-1`` sentinel the LCOV path uses
+# instead of a literal ``0%``. (#1827)
+_COV_FRACTION = re.compile(r"\(\s*\d+\s*/\s*(\d+)\s*\)")
+
 
 def parse_forge_coverage(output: str) -> list[dict]:
     """Parse ``forge coverage --report summary`` into per-file records.
@@ -46,12 +99,30 @@ def parse_forge_coverage(output: str) -> list[dict]:
     """
     records: list[dict] = []
     for m in _COV_LINE.finditer(output):
+        try:
+            line = float(m.group(2))
+            statement = float(m.group(3))
+            branch = float(m.group(4))
+            function = float(m.group(5))
+        except ValueError:
+            # The ``[\d.]+`` cell pattern can match a lone "." or "1.2.3" on
+            # garbled / adversarial output that still fits the row shape;
+            # float() would then raise and abort the phase — skip the row. (#1827)
+            continue
+        # A branchless file forge renders as ``0.00% (0/0)``; treat it as N/A
+        # with the same ``-1`` sentinel the LCOV path uses (see
+        # parse_lcov_to_records) so it isn't misclassified as low branch
+        # coverage. Only apply when all four cell fractions parsed cleanly, so
+        # the branch denominator (column index 2) is unambiguous. (#1827)
+        denoms = [int(d) for d in _COV_FRACTION.findall(m.group(0))]
+        if len(denoms) == 4 and denoms[2] == 0:
+            branch = -1.0
         records.append({
             "file": m.group(1),
-            "line": float(m.group(2)),
-            "statement": float(m.group(3)),
-            "branch": float(m.group(4)),
-            "function": float(m.group(5)),
+            "line": line,
+            "statement": statement,
+            "branch": branch,
+            "function": function,
         })
     return records
 
@@ -316,11 +387,15 @@ def run_forge_coverage(
     if not skip_tools and which("forge"):
         # Primary: LCOV structured output
         _log("running forge coverage --report lcov")
-        lcov_result = run(
-            ["forge", "coverage", "--report", "lcov"],
-            cwd=repo,
-            timeout=600,
-        )
+        # forge compiles + runs the untrusted repo suite (which can shell out
+        # via vm.ffi), so run it under a scrubbed environment that hides the
+        # parent process's secrets. (#1827)
+        with _scrubbed_environ():
+            lcov_result = run(
+                ["forge", "coverage", "--report", "lcov"],
+                cwd=repo,
+                timeout=600,
+            )
         lcov_path = repo / "lcov.info"
         if lcov_result.returncode == 0 and lcov_path.exists():
             lcov_content = lcov_path.read_text(errors="replace")
@@ -331,11 +406,12 @@ def run_forge_coverage(
         # Fallback: summary table (regex-based)
         if not records:
             _log("running forge coverage --report summary (fallback)")
-            result = run(
-                ["forge", "coverage", "--report", "summary"],
-                cwd=repo,
-                timeout=600,
-            )
+            with _scrubbed_environ():
+                result = run(
+                    ["forge", "coverage", "--report", "summary"],
+                    cwd=repo,
+                    timeout=600,
+                )
             save_raw(output_dir, "forge-coverage-summary", result.stdout)
             if result.stderr:
                 save_raw(output_dir, "forge-coverage-summary-stderr", result.stderr)

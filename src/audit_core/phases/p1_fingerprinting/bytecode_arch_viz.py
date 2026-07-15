@@ -9,6 +9,8 @@ CFGs and decompilations. Used when source is unavailable.
 
 from __future__ import annotations
 
+import json
+import re
 from pathlib import Path
 
 from audit_core.models import CfgEntry, DecompilationEntry, Visualizations
@@ -16,9 +18,25 @@ from audit_core.runner import log, run, save_raw, which
 
 PHASE = "1.7.3"
 
+#: A canonical ``0x``-prefixed 20-byte hex EVM address. The ``address`` comes
+#: from (semi-trusted) ``scope.json`` and is interpolated into artifact
+#: filenames; ``Path.relative_to`` only resolves lexically, so a crafted value
+#: such as ``"../../x"`` would otherwise let a tool write outside the output
+#: directory. Validate before using an address in a path. (#1823)
+_ADDRESS_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
+
 
 def _log(msg: str) -> None:
     log(PHASE, msg)
+
+
+def _valid_address(address: object) -> bool:
+    """True when *address* is a canonical ``0x``-prefixed 20-byte hex string.
+
+    Guards every path built from an address so a crafted value can't escape the
+    visualization directory (path traversal).
+    """
+    return isinstance(address, str) and bool(_ADDRESS_RE.match(address))
 
 
 # ── helpers ─────────────────────────────────────────────────────────────────
@@ -101,6 +119,10 @@ def run_evm_cfg_builder(
         _log("evm-cfg-builder not found, skipping")
         return None
 
+    if not _valid_address(address):
+        _log(f"evm-cfg-builder: invalid address, skipping: {address!r}")
+        return None
+
     target = str(bytecode_path) if bytecode_path else address
     out_file = output_dir / f"evm-cfg-{address}.dot"
 
@@ -148,6 +170,10 @@ def run_ethersolve(
         _log("ethersolve not found, skipping")
         return None
 
+    if not _valid_address(address):
+        _log(f"ethersolve: invalid address, skipping: {address!r}")
+        return None
+
     target = str(bytecode_path) if bytecode_path else address
     out_file = output_dir / f"ethersolve-{address}.json"
 
@@ -172,6 +198,36 @@ def run_ethersolve(
     return None
 
 
+#: Prefixes of ``analyzeHeadless`` progress-log lines. Ghidra prints its
+#: INFO/WARN analysis log to stdout even when ``EVMDecompile.py`` recovers no
+#: source, so these lines must never be mistaken for decompiled C. (#1823)
+_GHIDRA_LOG_RE = re.compile(
+    r"^\s*(?:INFO|WARN|WARNING|ERROR|DEBUG|TRACE|FATAL"
+    r"|analyzeHeadless|HEADLESS|REPORT:)\b"
+)
+
+
+def _decompilation_from_stdout(stdout: str) -> str:
+    """Extract genuine decompiled C from ``analyzeHeadless`` stdout, or ``""``.
+
+    ``analyzeHeadless`` writes its INFO/WARN progress log to stdout regardless of
+    whether the post-script produced any decompilation. Strip those log lines and
+    only accept what remains when it still carries a C-like token — mirroring the
+    ``"digraph"`` marker gate in :func:`run_evm_cfg_builder` — so pure log noise
+    is never recorded as recovered source. (#1823)
+    """
+    if not stdout:
+        return ""
+    code_lines = [
+        line for line in stdout.splitlines()
+        if line.strip() and not _GHIDRA_LOG_RE.match(line)
+    ]
+    code = "\n".join(code_lines).strip()
+    if code and any(token in code for token in ("{", "}", ";")):
+        return code
+    return ""
+
+
 def run_ghidra_evm(
     repo: Path,
     output_dir: Path,
@@ -181,6 +237,10 @@ def run_ghidra_evm(
     """Run ``ghidra-evm`` for CFG + decompilation."""
     if not which("analyzeHeadless"):
         _log("ghidra (analyzeHeadless) not found, skipping")
+        return None, None
+
+    if not _valid_address(address):
+        _log(f"ghidra-evm: invalid address, skipping: {address!r}")
         return None, None
 
     target = str(bytecode_path) if bytecode_path else address
@@ -208,10 +268,12 @@ def run_ghidra_evm(
     cfg_file = output_dir / f"ghidra-cfg-{address}.dot"
     decomp_file = output_dir / f"ghidra-decomp-{address}.c"
 
-    if result.stdout.strip():
-        # Save decompilation output
-        decomp_file.parent.mkdir(parents=True, exist_ok=True)
-        decomp_file.write_text(result.stdout)
+    # Decompilation: prefer the file the ``EVMDecompile.py`` post-script writes
+    # (parallel to the CFG file handled below). ``analyzeHeadless`` prints its
+    # INFO/WARN progress log to stdout even when nothing is decompiled, so only
+    # fall back to stdout when it carries a genuine decompilation marker — never
+    # record raw headless log noise as recovered source. (#1823)
+    if decomp_file.exists() and decomp_file.stat().st_size > 0:
         decomp_entry = DecompilationEntry(
             tool="ghidra-evm",
             address=address,
@@ -219,6 +281,18 @@ def run_ghidra_evm(
             path=str(decomp_file.relative_to(output_dir)),
         )
         _log(f"ghidra-evm decompilation for {address}")
+    else:
+        recovered = _decompilation_from_stdout(result.stdout)
+        if recovered:
+            decomp_file.parent.mkdir(parents=True, exist_ok=True)
+            decomp_file.write_text(recovered)
+            decomp_entry = DecompilationEntry(
+                tool="ghidra-evm",
+                address=address,
+                format="c",
+                path=str(decomp_file.relative_to(output_dir)),
+            )
+            _log(f"ghidra-evm decompilation for {address}")
 
     if cfg_file.exists() and cfg_file.stat().st_size > 0:
         cfg_entry = CfgEntry(
@@ -244,6 +318,10 @@ def run_ethersplay_disasm(
     """Run ``ethersplay`` (Binary Ninja) for disassembly output."""
     if not which("ethersplay"):
         _log("ethersplay not found, skipping")
+        return None
+
+    if not _valid_address(address):
+        _log(f"ethersplay: invalid address, skipping: {address!r}")
         return None
 
     target = str(bytecode_path) if bytecode_path else address
@@ -302,6 +380,24 @@ def find_bytecode_file(repo: Path, address: str) -> Path | None:
     return None
 
 
+# ── labeling ─────────────────────────────────────────────────────────────────
+
+def _write_cfg_labels(viz_dir: Path, label_index: dict[str, dict]) -> Path | None:
+    """Persist the recovered selector/proxy labels used to annotate the CFGs.
+
+    The bytecode CFG/decompilation artifacts are raw (``0x…`` selectors, no
+    names). This sidecar maps each recovered selector to its function name and
+    records the proxy pattern per address, so the graphs produced by the tool
+    runners can be read back with meaningful labels. Returns the written path, or
+    ``None`` when there is nothing to label. (#1823)
+    """
+    if not label_index:
+        return None
+    labels_file = viz_dir / "cfg-labels.json"
+    labels_file.write_text(json.dumps(label_index, indent=2, sort_keys=True))
+    return labels_file
+
+
 # ── orchestrator ────────────────────────────────────────────────────────────
 
 def run_bytecode_arch_viz(
@@ -331,10 +427,19 @@ def run_bytecode_arch_viz(
 
     cfgs: list[CfgEntry] = []
     decompilations: list[DecompilationEntry] = []
+    # address → {proxyPattern, selectors} used to label the raw CFGs. (#1823)
+    label_index: dict[str, dict] = {}
 
     if not skip_tools and addresses:
         for addr_info in addresses:
             addr = addr_info["address"]
+            # ``addr`` comes from (semi-trusted) scope.json and is interpolated
+            # into artifact filenames below; skip anything that isn't a canonical
+            # address before it can escape ``viz_dir``. (#1823)
+            if not _valid_address(addr):
+                _log(f"skipping malformed address: {addr!r}")
+                continue
+
             bytecode_file = find_bytecode_file(repo, addr)
 
             if bytecode_file:
@@ -363,10 +468,23 @@ def run_bytecode_arch_viz(
             disasm_entry = run_ethersplay_disasm(repo, viz_dir, addr, bytecode_file)
             if disasm_entry:
                 decompilations.append(disasm_entry)
+
+            # Enrichment: recovered selector→name mapping + proxy pattern, so the
+            # raw CFGs above can be read with meaningful labels. (#1823)
+            selectors = _extract_recovered_selectors(fingerprint, addr)
+            if selectors or proxy_pattern:
+                label_index[addr] = {
+                    "proxyPattern": proxy_pattern,
+                    "selectors": selectors,
+                }
     elif skip_tools:
         _log("skip-tools: all external tools skipped")
     else:
         _log("no addresses to analyse")
+
+    labels_file = _write_cfg_labels(viz_dir, label_index)
+    if labels_file:
+        _log(f"wrote CFG labels for {len(label_index)} address(es): {labels_file.name}")
 
     # Build result, preserving existing viz fields
     result = Visualizations(cfgs=cfgs, decompilations=decompilations)
@@ -379,6 +497,7 @@ def run_bytecode_arch_viz(
                 setattr(result, key, val)
 
     # Raw summary
+    labelled_selectors = sum(len(v["selectors"]) for v in label_index.values())
     lines = [
         "=== Phase 1.7.3 — Bytecode-Side Architecture Visualization ===",
         "",
@@ -386,6 +505,7 @@ def run_bytecode_arch_viz(
         f"Proxy pattern: {proxy_pattern or '(none)'}",
         f"CFGs generated: {len(cfgs)}",
         f"Decompilations generated: {len(decompilations)}",
+        f"Selectors labelled: {labelled_selectors}",
         "",
     ]
     sections: list[tuple[str, list]] = [("CFGs", cfgs), ("Decompilations", decompilations)]

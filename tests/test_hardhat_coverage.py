@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import subprocess
 
+import audit_core.phases.p1_fingerprinting.hardhat_coverage as hc
 from audit_core.models import CoverageAnalysis
 from audit_core.phases.p1_fingerprinting.hardhat_coverage import (
     parse_hardhat_coverage,
@@ -334,3 +336,217 @@ File         | % Stmts | % Branch | % Funcs | % Lines |
         assert len(records) == 1
         assert records[0]["file"] == "contracts/X.sol"
         assert records[0]["statement"] == 50.0
+
+
+# ── #1830: malformed / wrong-type coverage JSON degrades, never raises ───────
+
+# A well-typed dict document parses; a valid-JSON *but wrong-shape* document
+# (list, scalar) previously hit ``data.items()`` and raised AttributeError,
+# aborting the phase instead of degrading to zero records.
+
+
+class TestParseHardhatJSONMalformed:
+    def _write(self, tmp_path, obj):
+        p = tmp_path / "coverage-final.json"
+        p.write_text(json.dumps(obj))
+        return p
+
+    def test_empty_list_document(self, tmp_path):
+        assert parse_hardhat_coverage_json(self._write(tmp_path, [])) == []
+
+    def test_nonempty_list_document(self, tmp_path):
+        # Would have raised AttributeError on [...].items() before the fix.
+        assert parse_hardhat_coverage_json(
+            self._write(tmp_path, [{"s": {}}, 42])
+        ) == []
+
+    def test_scalar_document(self, tmp_path):
+        assert parse_hardhat_coverage_json(self._write(tmp_path, "nope")) == []
+        assert parse_hardhat_coverage_json(self._write(tmp_path, 7)) == []
+
+    def test_null_document(self, tmp_path):
+        assert parse_hardhat_coverage_json(self._write(tmp_path, None)) == []
+
+    def test_nondict_entry_is_skipped(self, tmp_path):
+        cov = {
+            "contracts/Bad.sol": ["not", "a", "dict"],
+            "contracts/Good.sol": {
+                "s": {"0": 1, "1": 0}, "b": {}, "f": {"0": 1},
+            },
+        }
+        records = parse_hardhat_coverage_json(self._write(tmp_path, cov))
+        assert [r["file"] for r in records] == ["contracts/Good.sol"]
+        assert records[0]["statement"] == 50.0
+
+    def test_null_and_wrong_type_maps(self, tmp_path):
+        # s null, b a string, f a list — all coerced away rather than raising.
+        cov = {"contracts/Weird.sol": {"s": None, "b": "nope", "f": [1, 2]}}
+        records = parse_hardhat_coverage_json(self._write(tmp_path, cov))
+        assert len(records) == 1
+        r = records[0]
+        assert r["statement"] == 0.0
+        assert r["branch"] == -1.0  # no branches → N/A sentinel
+        assert r["function"] == 0.0
+
+    def test_nonnumeric_and_nonlist_values(self, tmp_path):
+        # A statement counter that is a string, a branch value that is an int
+        # (not the expected list) — must not raise TypeError.
+        cov = {"contracts/Junk.sol": {"s": {"0": "x", "1": 3}, "b": {"0": 5}, "f": {}}}
+        records = parse_hardhat_coverage_json(self._write(tmp_path, cov))
+        assert len(records) == 1
+        # only "1": 3 counts as hit out of 2 statements
+        assert records[0]["statement"] == 50.0
+        assert records[0]["branch"] == -1.0  # "0": 5 isn't a list → no branches
+
+
+# ── #1830: nested directory prefixes keep every parent ───────────────────────
+
+# Istanbul can nest directory rows by indentation (segment-per-level) instead of
+# printing the full relative path on one row. The old single-closest-prefix scan
+# dropped every parent but the nearest, so contracts/libraries/Math.sol became
+# libraries/Math.sol and the coverage cross-reference silently failed to match.
+
+SAMPLE_NESTED_INDENT_OUTPUT = """\
+------------------|---------|----------|---------|---------|---
+File              | % Stmts | % Branch | % Funcs | % Lines |
+------------------|---------|----------|---------|---------|---
+ contracts/       |         |          |         |         |
+  libraries/      |         |          |         |         |
+   Math.sol       |      90 |       80 |     100 |      85 | 42
+  Vault.sol       |     100 |      100 |     100 |     100 |
+------------------|---------|----------|---------|---------|---
+"""
+
+# A reporter that indents nested rows but repeats the full path on them must not
+# get the parent concatenated twice (contracts/contracts/nested/…).
+SAMPLE_NESTED_FULLPATH_OUTPUT = """\
+--------------------|---------|----------|---------|---------|---
+File                | % Stmts | % Branch | % Funcs | % Lines |
+--------------------|---------|----------|---------|---------|---
+ contracts/         |         |          |         |         |
+  contracts/nested/ |         |          |         |         |
+   Deep.sol         |     100 |      100 |     100 |     100 |
+--------------------|---------|----------|---------|---------|---
+"""
+
+
+class TestNestedDirPrefix:
+    def test_nested_indent_keeps_all_parents(self):
+        records = parse_hardhat_coverage(SAMPLE_NESTED_INDENT_OUTPUT)
+        files = [r["file"] for r in records]
+        assert "contracts/libraries/Math.sol" in files
+        assert "contracts/Vault.sol" in files
+        # regression: the grandparent must not be dropped
+        assert "libraries/Math.sol" not in files
+
+    def test_nested_indent_percentages(self):
+        records = parse_hardhat_coverage(SAMPLE_NESTED_INDENT_OUTPUT)
+        math = next(r for r in records if r["file"].endswith("Math.sol"))
+        assert math["file"] == "contracts/libraries/Math.sol"
+        assert math["statement"] == 90.0
+
+    def test_sibling_after_subdir_pops_back(self):
+        """A file after a subdir block belongs to the parent, not the subdir."""
+        records = parse_hardhat_coverage(SAMPLE_NESTED_INDENT_OUTPUT)
+        vault = next(r for r in records if r["file"].endswith("Vault.sol"))
+        assert vault["file"] == "contracts/Vault.sol"
+
+    def test_full_path_deeper_indent_not_doubled(self):
+        records = parse_hardhat_coverage(SAMPLE_NESTED_FULLPATH_OUTPUT)
+        files = [r["file"] for r in records]
+        assert "contracts/nested/Deep.sol" in files
+        assert "contracts/contracts/nested/Deep.sol" not in files
+
+
+# ── #1830: untrusted hardhat.config.js is run with a scrubbed env ────────────
+
+# Loading hardhat.config.js and running the suite executes arbitrary JS from the
+# target. The coverage run must (a) pass --no-install so nothing is fetched from
+# the network, and (b) hand the child only an allowlist of operational variables
+# so a malicious config cannot read the auditor's secrets from os.environ.
+
+
+class TestScrubbedEnv:
+    def test_secrets_excluded_allowlist_kept(self, monkeypatch):
+        monkeypatch.setenv("PATH", "/usr/bin:/bin")
+        monkeypatch.setenv("HOME", "/home/auditor")
+        monkeypatch.setenv("PRIVATE_KEY", "0xdeadbeef")
+        monkeypatch.setenv("ALCHEMY_API_KEY", "supersecret")
+        monkeypatch.setenv("MNEMONIC", "test test test junk")
+        monkeypatch.setenv("ETH_RPC_URL", "https://mainnet.example/v2/key")
+
+        env = hc._scrubbed_env()
+
+        # Operational, non-secret variables survive.
+        assert env.get("PATH") == "/usr/bin:/bin"
+        assert env.get("HOME") == "/home/auditor"
+        # Secrets are withheld entirely.
+        for secret_key in ("PRIVATE_KEY", "ALCHEMY_API_KEY", "MNEMONIC", "ETH_RPC_URL"):
+            assert secret_key not in env
+        # No secret value leaks under any key.
+        for secret_val in ("0xdeadbeef", "supersecret", "test test test junk",
+                           "https://mainnet.example/v2/key"):
+            assert secret_val not in env.values()
+
+
+class TestScrubbedCoverageRun:
+    def _fake_run(self, captured, returncode=1):
+        def fake(cmd, **kwargs):
+            captured["cmd"] = cmd
+            captured["env"] = kwargs.get("env")
+            captured["cwd"] = kwargs.get("cwd")
+            return subprocess.CompletedProcess(
+                cmd, returncode=returncode, stdout="", stderr="",
+            )
+        return fake
+
+    def test_no_install_and_scrubbed_env(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(hc, "which", lambda _: True)
+        monkeypatch.setenv("PATH", "/usr/bin:/bin")
+        monkeypatch.setenv("ETH_RPC_URL", "https://secret.example/key")
+
+        captured: dict = {}
+        monkeypatch.setattr(hc.subprocess, "run", self._fake_run(captured))
+
+        run_hardhat_coverage(
+            tmp_path, scope={}, fingerprint={}, attack_surface={}, actors={},
+        )
+
+        assert captured["cmd"] == ["npx", "--no-install", "hardhat", "coverage"]
+        assert "--no-install" in captured["cmd"]
+        env = captured["env"]
+        assert env is not None
+        # secret withheld from the untrusted child
+        assert "ETH_RPC_URL" not in env
+        assert "https://secret.example/key" not in env.values()
+        # operational var kept so npx/node can still run
+        assert env.get("PATH") == "/usr/bin:/bin"
+
+    def test_timeout_degrades_to_124(self, tmp_path, monkeypatch):
+        def fake(cmd, **kwargs):
+            raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout", 0))
+        monkeypatch.setattr(hc.subprocess, "run", fake)
+        result = hc._run_hardhat_coverage(tmp_path, timeout=5)
+        assert result.returncode == 124
+
+    def test_missing_binary_degrades_to_127(self, tmp_path, monkeypatch):
+        def fake(cmd, **kwargs):
+            raise FileNotFoundError("npx")
+        monkeypatch.setattr(hc.subprocess, "run", fake)
+        result = hc._run_hardhat_coverage(tmp_path, timeout=5)
+        assert result.returncode == 127
+
+    def test_scrubbed_run_survives_hostile_config(self, tmp_path, monkeypatch):
+        """A config that would exfiltrate env still yields a graceful result."""
+        monkeypatch.setattr(hc, "which", lambda _: True)
+        monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "leakme")
+
+        seen: dict = {}
+        monkeypatch.setattr(hc.subprocess, "run", self._fake_run(seen, returncode=1))
+
+        result = run_hardhat_coverage(
+            tmp_path, scope={}, fingerprint={}, attack_surface={}, actors={},
+        )
+        assert isinstance(result, CoverageAnalysis)
+        assert "AWS_SECRET_ACCESS_KEY" not in seen["env"]
+        assert "leakme" not in seen["env"].values()

@@ -87,8 +87,45 @@ _ROUNDUP_IDIOMS = (
     r"|Rounding\.(?:Ceil|Up)\b"
     r"|mulDiv[^;{}]*Rounding\.(?:Ceil|Up)"
     # manual ceil: (a * b + denom - 1) / denom, where denom is a var or call().
-    r"|\+\s*[\w.]+(?:\(\s*\))?\s*-\s*1\b"
+    # The `- 1` MUST be followed by a division (optionally past a `)`); requiring
+    # that division context stops ordinary `a + b - 1` index math from being
+    # mistaken for a ceil idiom → false fail/high. (#1814)
+    r"|\+\s*[\w.]+(?:\(\s*\))?\s*-\s*1\b\s*\)*\s*/"
 )
+
+
+def _fn_bodies(source: str, name: str) -> list[str]:
+    """Return the brace-balanced body text of every ``function <name>`` definition.
+
+    Scans from each declaration to its body's opening ``{`` (bailing on a
+    ``;``-terminated interface declaration that has no body), then matches braces
+    to the closing ``}`` so nested blocks — a zero-supply guard, a loop — stay
+    *inside* the returned body. A ``NAME[^}]*`` scope instead stops at the first
+    inner ``}``, hiding any operation behind a nested block. Malformed/unbalanced
+    source simply yields no body for that declaration (no crash). (#1814)
+    """
+    bodies: list[str] = []
+    n = len(source)
+    for m in re.finditer(rf"\bfunction\s+{re.escape(name)}\b", source):
+        i = m.end()
+        # advance to the body's opening brace; a ';' first means it has no body
+        while i < n and source[i] not in "{;":
+            i += 1
+        if i >= n or source[i] == ";":
+            continue
+        depth = 0
+        start = i
+        while i < n:
+            ch = source[i]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    bodies.append(source[start:i + 1])
+                    break
+            i += 1
+    return bodies
 
 
 def _check_erc4626_rounding(source: str, contract: str) -> list[ErcComplianceCheck]:
@@ -97,11 +134,13 @@ def _check_erc4626_rounding(source: str, contract: str) -> list[ErcComplianceChe
 
     # convertToShares should round DOWN (favor vault)
     if re.search(r"\bconvertToShares\b", source):
-        # Any round-up idiom inside convertToShares favours the depositor.
-        has_roundup_in_shares = bool(re.search(
-            rf"convertToShares[^}}]*(?:{_ROUNDUP_IDIOMS})",
-            source, re.DOTALL,
-        ))
+        # Any round-up idiom inside convertToShares favours the depositor. Search
+        # the full brace-balanced body so an idiom hidden behind a nested block
+        # (e.g. the standard zero-supply guard) is still found. (#1814)
+        has_roundup_in_shares = any(
+            re.search(rf"(?:{_ROUNDUP_IDIOMS})", body)
+            for body in _fn_bodies(source, "convertToShares")
+        )
         checks.append(ErcComplianceCheck(
             checkId="ERC4626-ROUND-01",
             ercStandard="ERC-4626",
@@ -116,10 +155,10 @@ def _check_erc4626_rounding(source: str, contract: str) -> list[ErcComplianceChe
 
     # convertToAssets should round DOWN (favor vault)
     if re.search(r"\bconvertToAssets\b", source):
-        has_roundup_in_assets = bool(re.search(
-            rf"convertToAssets[^}}]*(?:{_ROUNDUP_IDIOMS})",
-            source, re.DOTALL,
-        ))
+        has_roundup_in_assets = any(
+            re.search(rf"(?:{_ROUNDUP_IDIOMS})", body)
+            for body in _fn_bodies(source, "convertToAssets")
+        )
         checks.append(ErcComplianceCheck(
             checkId="ERC4626-ROUND-02",
             ercStandard="ERC-4626",
@@ -157,7 +196,11 @@ def _check_erc2612_replay(source: str, contract: str) -> list[ErcComplianceCheck
     """Check ERC-2612 permit replay protection."""
     checks: list[ErcComplianceCheck] = []
 
-    has_nonce_increment = bool(re.search(r"nonces\[.*\]\s*\+\+|_useNonce", source))
+    # Accept both `nonces[o]++` and `nonces[o] += 1` (and OZ's `_useNonce`); the
+    # `+= 1` form was previously missed → false ERC2612-NONCE-01 fail/critical. (#1814)
+    has_nonce_increment = bool(
+        re.search(r"nonces\[.*\]\s*(?:\+\+|\+=\s*1)|_useNonce", source)
+    )
     has_deadline_check = bool(re.search(r"block\.timestamp\s*[><=].*deadline|deadline.*block\.timestamp", source))
     has_chain_id = bool(re.search(r"block\.chainid|DOMAIN_SEPARATOR", source))
 
@@ -204,11 +247,16 @@ def _check_erc4337_validation(source: str, contract: str) -> list[ErcComplianceC
     """Check ERC-4337 account validation rules."""
     checks: list[ErcComplianceCheck] = []
 
-    # validateUserOp must not use forbidden opcodes
-    has_forbidden = bool(re.search(
-        r"validateUserOp[^}]*(block\.(timestamp|number|coinbase)|tx\.origin|gasleft|blockhash)",
-        source, re.DOTALL,
-    ))
+    # validateUserOp must not use forbidden opcodes. Search the full brace-balanced
+    # body so a forbidden opcode behind a nested block is still caught, rather than
+    # stopping at the first inner `}`. (#1814)
+    has_forbidden = any(
+        re.search(
+            r"block\.(?:timestamp|number|coinbase)|tx\.origin|gasleft|blockhash",
+            body,
+        )
+        for body in _fn_bodies(source, "validateUserOp")
+    )
     checks.append(ErcComplianceCheck(
         checkId="ERC4337-VALIDATE-01",
         ercStandard="ERC-4337",
@@ -244,9 +292,12 @@ def _check_erc1155_batch(source: str, contract: str) -> list[ErcComplianceCheck]
     """Check ERC-1155 batch invariants."""
     checks: list[ErcComplianceCheck] = []
 
-    # safeBatchTransferFrom should check ids.length == amounts.length
+    # safeBatchTransferFrom should check ids.length == amounts.length. Match the
+    # length-vs-length equality form specifically (either operand order, `==` or a
+    # `!=`-revert guard); a bare `require(ids.length > 0)` is NOT this invariant and
+    # must still fail rather than be accepted as one. (#1814)
     has_length_check = bool(re.search(
-        r"ids\.length\s*==\s*amounts\.length|require\([^)]*length",
+        r"\w+\.length\s*[=!]=\s*\w+\.length",
         source,
     ))
     if re.search(r"\bsafeBatchTransferFrom\b", source):
@@ -410,6 +461,16 @@ def _check_erc721_conformance(source: str, contract: str) -> list[ErcComplianceC
     return checks
 
 
+def _inherits_base(source: str) -> bool:
+    """True if any contract in the source declares an inheritance (``is``) clause.
+
+    Per-file analysis can't resolve base contracts, so ``contract Foo is ERC721``
+    means the required selectors/events may simply be inherited (the common
+    OpenZeppelin case) rather than genuinely absent. (#1814)
+    """
+    return bool(re.search(r"\bcontract\s+\w+\s+is\b[^{;]*\{", source))
+
+
 def build_erc_conformance(
     standard: str, source: str, contract: str,
 ) -> ErcConformance | None:
@@ -438,6 +499,28 @@ def build_erc_conformance(
             deviations.append(
                 "safeTransferFrom does not call onERC721Received receiver hook"
             )
+
+    # A base contract (e.g. `is ERC721`) likely provides the absent selectors/
+    # events; per-file analysis can't resolve inheritance, so don't assert
+    # non-conformance from their absence alone (the false-positive OpenZeppelin
+    # case). Only behavioural deviations in code actually present here are
+    # load-bearing when the contract inherits. (#1814)
+    if _inherits_base(source) and (missing_selectors or missing_events):
+        return ErcConformance(
+            ercStandard=standard,
+            contract=contract,
+            conformant=not deviations,
+            missingSelectors=[],
+            missingEvents=[],
+            deviations=deviations,
+            detail=(
+                "inherits base contract(s); missing selectors/events likely "
+                "provided by an unresolved base — "
+                + ("behavioural deviations detected in overriding code"
+                   if deviations else
+                   "no behavioural deviations in overriding code")
+            ),
+        )
 
     conformant = not (missing_selectors or missing_events or deviations)
     return ErcConformance(

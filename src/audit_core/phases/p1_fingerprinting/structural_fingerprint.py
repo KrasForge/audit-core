@@ -163,6 +163,12 @@ def build_cfg(
 
     Returns (CfgSummary, blocks) where each block is
     {"start": int, "end": int, "succs": [int, ...]}.
+
+    Consumption caveat: only the immediate ``PUSH <target>; JUMP/JUMPI`` form is
+    resolved (see :func:`_resolve_push_target`). Internal-function bodies reached
+    via dynamic jumps (target computed on the stack) have no resolvable edge, so
+    ``unreachableBlocks`` and ``backEdges`` are conservative over-estimates on
+    real contracts — a fidelity limit, not an arithmetic defect. (#1777)
     """
     if not instructions:
         return CfgSummary(), []
@@ -574,7 +580,13 @@ def _extract_addresses(scope: dict) -> list[dict]:
     """Extract address entries from scope.json chains[] structure."""
     entries: list[dict] = []
     chains = scope.get("chains", [])
+    if not isinstance(chains, list):
+        return entries
     for chain in chains:
+        # Skip non-dict chain entries — a malformed scope.json (e.g. ``chains``
+        # holding a bare string) must degrade, not raise AttributeError. (#1777)
+        if not isinstance(chain, dict):
+            continue
         chain_id = chain.get("chainId", 0)
         addrs = chain.get("addresses", {})
         if isinstance(addrs, dict):
@@ -618,13 +630,13 @@ def _find_foundry_artifacts(repo: Path) -> list[Path]:
     return sorted(artifacts)
 
 
-def extract_bytecode_from_foundry_artifact(artifact_path: Path) -> str:
-    """Extract deployed bytecode from a Foundry build artifact."""
-    try:
-        data = json.loads(artifact_path.read_text())
-    except (json.JSONDecodeError, OSError):
-        return ""
+def _bytecode_from_artifact_data(data: dict) -> str:
+    """Pull the deployed (or, failing that, creation) bytecode object out of an
+    already-parsed Foundry artifact dict.
 
+    Factored out of :func:`extract_bytecode_from_foundry_artifact` so the
+    orchestrator can reuse a single parse of each artifact. (#1777)
+    """
     # Foundry: deployedBytecode.object or bytecode.object
     deployed = data.get("deployedBytecode", {})
     if isinstance(deployed, dict):
@@ -639,6 +651,35 @@ def extract_bytecode_from_foundry_artifact(artifact_path: Path) -> str:
             return obj
 
     return ""
+
+
+def _is_empty_bytecode(bytecode: str) -> bool:
+    """True when ``bytecode`` is empty or just a ``0x`` prefix.
+
+    Interfaces, abstract contracts, and libraries compile to a literal ``"0x"``
+    object; that string is truthy, so a plain ``if not bytecode`` check does not
+    skip it and an empty-CFG fingerprint gets emitted for every one of them
+    (result-list noise). (#1777)
+    """
+    stripped = bytecode.strip()
+    if stripped.startswith(("0x", "0X")):
+        stripped = stripped[2:]
+    return stripped == ""
+
+
+def extract_bytecode_from_foundry_artifact(artifact_path: Path) -> str:
+    """Extract deployed bytecode from a Foundry build artifact."""
+    try:
+        data = json.loads(artifact_path.read_text())
+    except (json.JSONDecodeError, UnicodeDecodeError, OSError):
+        # UnicodeDecodeError (a ValueError) escapes strict-UTF-8 read_text on a
+        # non-UTF-8 file; catch it so the phase degrades, not aborts. (#1777)
+        return ""
+
+    if not isinstance(data, dict):
+        return ""
+
+    return _bytecode_from_artifact_data(data)
 
 
 # ── confidence scoring ─────────────────────────────────────────────────────
@@ -793,8 +834,21 @@ def run_structural_fingerprint(
         artifact_lines: list[str] = []
 
         for art in foundry_artifacts:
-            bytecode = extract_bytecode_from_foundry_artifact(art)
-            if not bytecode:
+            # Parse each artifact once and reuse the dict for both bytecode and
+            # ABI extraction — the old path read/parsed the JSON twice. (#1777)
+            try:
+                data = json.loads(art.read_text())
+            except (json.JSONDecodeError, UnicodeDecodeError, OSError):
+                # UnicodeDecodeError (a ValueError) from a non-UTF-8 file would
+                # otherwise escape and abort the whole phase. (#1777)
+                continue
+            if not isinstance(data, dict):
+                continue
+
+            bytecode = _bytecode_from_artifact_data(data)
+            # Interfaces/abstract contracts/libraries compile to a "0x" object —
+            # skip them rather than emitting an empty-CFG fingerprint. (#1777)
+            if _is_empty_bytecode(bytecode):
                 continue
 
             try:
@@ -802,28 +856,31 @@ def run_structural_fingerprint(
             except ValueError:
                 rel = art.name
 
-            # Get ABI from the same artifact for labelling
+            # Get ABI from the same parsed artifact for labelling.
             art_abi: list[dict] = []
-            try:
-                data = json.loads(art.read_text())
-                abi = data.get("abi", [])
-                if isinstance(abi, list):
-                    for item in abi:
-                        if item.get("type") == "function":
-                            pnames = ",".join(
-                                inp.get("type", "")
-                                for inp in item.get("inputs", [])
-                            )
-                            sig = f"{item.get('name', '')}({pnames})"
-                            # Store the real 4-byte selector, not the signature
-                            # text — otherwise detect_function_boundaries never
-                            # matches the PUSH4 dispatch selectors. (#912)
-                            art_abi.append({
-                                "selector": function_selector(sig),
-                                "name": item.get("name", ""),
-                            })
-            except (json.JSONDecodeError, OSError):
-                pass
+            abi = data.get("abi", [])
+            if isinstance(abi, list):
+                for item in abi:
+                    # Skip non-dict ABI entries — a malformed artifact must
+                    # degrade, not raise AttributeError. (#1777)
+                    if not isinstance(item, dict) or item.get("type") != "function":
+                        continue
+                    inputs = item.get("inputs", [])
+                    if not isinstance(inputs, list):
+                        inputs = []
+                    pnames = ",".join(
+                        inp.get("type", "")
+                        for inp in inputs
+                        if isinstance(inp, dict)
+                    )
+                    sig = f"{item.get('name', '')}({pnames})"
+                    # Store the real 4-byte selector, not the signature
+                    # text — otherwise detect_function_boundaries never
+                    # matches the PUSH4 dispatch selectors. (#912)
+                    art_abi.append({
+                        "selector": function_selector(sig),
+                        "name": item.get("name", ""),
+                    })
 
             sf = StructuralFingerprint(notes=rel)
             safe_label = rel.replace("/", "_").replace("\\", "_")

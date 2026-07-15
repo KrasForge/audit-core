@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 from audit_core.models import CoverageAnalysis, CoverageBranchEntry
 from audit_core.phases.p1_fingerprinting.forge_coverage import (
     check_adversarial_tests,
@@ -648,3 +650,137 @@ class TestEdgeCases:
         assert len(low) == 1
         assert low[0].statement == 90.0
         assert low[0].branch == 15.0
+
+
+# ── summary-fallback robustness (#1827) ─────────────────────────────────────
+
+
+class TestSummaryBranchless:
+    """LOW #1827: the summary fallback must emit the -1 sentinel for a
+    branchless `0.00% (0/0)` cell, matching the LCOV path — not a literal 0%."""
+
+    def test_branchless_summary_gets_sentinel(self):
+        output = (
+            "| File          | % Lines       | % Statements  | % Branches   | % Funcs      |\n"
+            "|---------------|---------------|---------------|--------------|--------------|\n"
+            "| src/Iface.sol | 100.00% (2/2) | 100.00% (2/2) | 0.00% (0/0)  | 100.00% (1/1)|\n"
+        )
+        records = parse_forge_coverage(output)
+        assert len(records) == 1
+        assert records[0]["branch"] == -1.0  # (0/0) → N/A sentinel, not 0.0
+
+    def test_branchless_summary_not_low_branch(self):
+        output = (
+            "| src/Iface.sol | 100.00% (2/2) | 100.00% (2/2) "
+            "| 0.00% (0/0) | 100.00% (1/1) |"
+        )
+        records = parse_forge_coverage(output)
+        low = classify_low_branch(records)
+        assert low == []  # branchless file is N/A, not low-branch
+
+    def test_real_branch_zero_still_literal_and_flagged(self):
+        # A file that HAS branches but exercises none — (0/8) — must keep a
+        # literal 0.0 branch % and still be flagged as low-branch.
+        output = (
+            "| src/V.sol | 90.00% (9/10) | 88.00% (8/9) "
+            "| 0.00% (0/8) | 80.00% (4/5) |"
+        )
+        records = parse_forge_coverage(output)
+        assert records[0]["branch"] == 0.0
+        low = classify_low_branch(records)
+        assert [e.contract for e in low] == ["src/V.sol"]
+
+
+class TestSummaryGarbledRow:
+    """LOW #1827: an unguarded float() on a `[\\d.]+` cell that isn't a valid
+    float (a lone '.' or '1.2.3') must skip the row, not abort the phase."""
+
+    def test_lone_dot_row_skipped_not_crash(self):
+        output = (
+            "| src/Bad.sol  | .% (0/0)      | 50.00% (1/2)  | 25.00% (1/4) | 100.00% (1/1)|\n"
+            "| src/Good.sol | 80.00% (4/5)  | 75.00% (3/4)  | 60.00% (3/5) | 100.00% (2/2)|\n"
+        )
+        records = parse_forge_coverage(output)  # must not raise ValueError
+        files = [r["file"] for r in records]
+        assert "src/Bad.sol" not in files   # garbled row skipped
+        assert "src/Good.sol" in files       # valid row still parsed
+
+    def test_multidot_row_skipped_not_crash(self):
+        output = "| src/X.sol | 1.2.3% (1/2) | 50.00% (1/2) | 25.00% (1/4) | 100.00% (1/1) |"
+        records = parse_forge_coverage(output)  # must not raise ValueError
+        assert records == []
+
+
+# ── scrubbed subprocess environment (#1827, MEDIUM) ─────────────────────────
+
+
+class TestScrubbedEnv:
+    """MEDIUM #1827: forge coverage compiles/runs the untrusted repo suite
+    (vm.ffi), so it must NOT inherit the parent env's secrets."""
+
+    def test_forge_runs_with_scrubbed_env(self, tmp_path, monkeypatch):
+        import subprocess
+
+        import audit_core.phases.p1_fingerprinting.forge_coverage as fc
+
+        # Seed the parent env with secrets a hostile repo must never see.
+        monkeypatch.setenv("SECRET_RPC_URL", "https://mainnet.example/APIKEY")
+        monkeypatch.setenv("ETHERSCAN_API_KEY", "supersecret")
+        monkeypatch.setenv("MNEMONIC", "test test test junk")
+        monkeypatch.setattr(fc, "which", lambda _: True)
+
+        seen_envs: list[dict] = []
+
+        def fake_run(cmd, cwd, timeout=600, env=None):
+            # runner.run reads os.environ at call time; capture what forge
+            # would inherit.
+            seen_envs.append(dict(os.environ))
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="", stderr="")
+
+        monkeypatch.setattr(fc, "run", fake_run)
+
+        result = run_forge_coverage(
+            tmp_path, scope={}, fingerprint={}, attack_surface={}, actors={},
+        )
+        assert isinstance(result, CoverageAnalysis)
+        assert seen_envs, "forge should have been invoked"
+        for env in seen_envs:
+            assert "SECRET_RPC_URL" not in env
+            assert "ETHERSCAN_API_KEY" not in env
+            assert "MNEMONIC" not in env
+            assert "PATH" in env  # toolchain discovery still works
+
+    def test_environ_restored_after_run(self, tmp_path, monkeypatch):
+        import subprocess
+
+        import audit_core.phases.p1_fingerprinting.forge_coverage as fc
+
+        monkeypatch.setenv("SECRET_RPC_URL", "https://secret")
+        monkeypatch.setattr(fc, "which", lambda _: True)
+        monkeypatch.setattr(
+            fc, "run",
+            lambda *a, **k: subprocess.CompletedProcess(
+                a[0] if a else [], returncode=1, stdout="", stderr="",
+            ),
+        )
+        run_forge_coverage(
+            tmp_path, scope={}, fingerprint={}, attack_surface={}, actors={},
+        )
+        # Full environment restored afterwards, secret included.
+        assert os.environ.get("SECRET_RPC_URL") == "https://secret"
+
+    def test_scrubbed_environ_context_restores_on_exception(self, monkeypatch):
+        from audit_core.phases.p1_fingerprinting.forge_coverage import (
+            _scrubbed_environ,
+        )
+
+        monkeypatch.setenv("SECRET_RPC_URL", "x")
+        try:
+            with _scrubbed_environ():
+                assert "SECRET_RPC_URL" not in os.environ
+                assert "PATH" in os.environ
+                raise ValueError("boom")
+        except ValueError:
+            pass
+        # restored even though the body raised
+        assert os.environ.get("SECRET_RPC_URL") == "x"

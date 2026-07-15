@@ -11,7 +11,7 @@ against existing pipeline artifacts.
 from __future__ import annotations
 
 import re
-from collections import defaultdict
+from collections import defaultdict, deque
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -82,16 +82,31 @@ def _log(msg: str) -> None:
 
 
 def parse_dot(content: str) -> list[tuple[str, str]]:
-    """Extract ``(source, target)`` edge tuples from DOT content."""
+    """Extract ``(source, target)`` edge tuples from DOT content.
+
+    Handles chained edge statements (``A -> B -> C``) by pairing consecutive
+    nodes so both ``(A, B)`` and ``(B, C)`` are emitted — a plain non-overlapping
+    ``re.findall`` consumed ``A -> B`` and dropped every subsequent hop, which
+    understated fan-out / reachability. Quoted and unquoted node names are both
+    supported; a ``->`` inside a quoted string is not treated as an edge.
+    """
     edges: list[tuple[str, str]] = []
-    # Quoted nodes: "A" -> "B"
-    edges.extend(re.findall(r'"([^"]+)"\s*->\s*"([^"]+)"', content))
-    # Unquoted nodes: A -> B  (but not inside quotes)
-    for src, tgt in re.findall(
-        r'(?<!")\b([\w][\w.]*)\s*->\s*([\w][\w.]*)(?!")', content
-    ):
-        if (src, tgt) not in edges:
+    seen: set[tuple[str, str]] = set()
+
+    def _add(src: str, tgt: str) -> None:
+        if (src, tgt) not in seen:
+            seen.add((src, tgt))
             edges.append((src, tgt))
+
+    # A node token is a quoted string ("A.b") or an unquoted identifier (A.b).
+    _node = r'(?:"[^"]+"|[\w][\w.]*)'
+    _chain_re = re.compile(_node + r'(?:\s*->\s*' + _node + r')+')
+    _node_re = re.compile(_node)
+    for chain in _chain_re.finditer(content):
+        raw = _node_re.findall(chain.group(0))
+        nodes = [n[1:-1] if n.startswith('"') else n for n in raw]
+        for src, tgt in zip(nodes, nodes[1:], strict=False):
+            _add(src, tgt)
     return edges
 
 
@@ -343,8 +358,6 @@ def compute_centrality_scores(
         rng = random.Random(len(all_nodes))
         sources = rng.sample(all_nodes, min(200, len(all_nodes)))
 
-    from collections import deque
-
     for s in sources:
         # BFS from s
         stack: list[str] = []
@@ -489,11 +502,11 @@ def bfs_reachable(
 ) -> tuple[set[str], int]:
     """BFS from *start*. Returns ``(reachable_set, max_depth)``."""
     visited: set[str] = set()
-    queue: list[tuple[str, int]] = [(start, 0)]
+    queue: deque[tuple[str, int]] = deque([(start, 0)])
     visited.add(start)
     max_depth = 0
     while queue:
-        node, depth = queue.pop(0)
+        node, depth = queue.popleft()
         if depth > max_depth:
             max_depth = depth
         for neighbor in adj.get(node, []):
@@ -518,10 +531,10 @@ def longest_path_dag(adj: dict[str, list[str]]) -> int:
         if n not in in_deg:
             in_deg[n] = 0
 
-    queue = [n for n in adj if in_deg[n] == 0]
+    queue: deque[str] = deque(n for n in adj if in_deg[n] == 0)
     order: list[str] = []
     while queue:
-        node = queue.pop(0)
+        node = queue.popleft()
         order.append(node)
         for neighbor in adj.get(node, []):
             in_deg[neighbor] -= 1
@@ -587,11 +600,11 @@ def find_diamonds(
         for p in parents:
             # Collect all ancestors reachable from this parent
             ancestors: dict[str, list[list[str]]] = {}
-            queue: list[tuple[str, list[str]]] = [(p, [node, p])]
+            queue: deque[tuple[str, list[str]]] = deque([(p, [node, p])])
             visited: set[str] = {p}
             ancestors[p] = [[node, p]]
             while queue:
-                current, path = queue.pop(0)
+                current, path = queue.popleft()
                 for grandparent in children_of.get(current, []):
                     new_path = path + [grandparent]
                     if grandparent not in ancestors:
@@ -856,10 +869,10 @@ def extract_inheritance_facts(
     for leaf in leaves:
         # Walk upward collecting ancestors
         ancestors: list[str] = []
-        queue = [leaf]
+        queue: deque[str] = deque([leaf])
         visited: set[str] = set()
         while queue:
-            n = queue.pop(0)
+            n = queue.popleft()
             if n in visited:
                 continue
             visited.add(n)
@@ -1096,6 +1109,30 @@ _VALUE_SINK_PATTERNS = re.compile(
 )
 
 
+def _reconstruct_taint_chain(
+    pred: dict[str, str], sink: str, source: str
+) -> list[str]:
+    """Rebuild the ``sink → … → source`` dependency path from *pred*.
+
+    *pred* maps each visited variable to the neighbour it was discovered from
+    (which is one hop closer to *sink*), so walking it from *source* yields the
+    concrete path for this branch — unlike a single BFS-visitation accumulator,
+    which interleaves unrelated branches and is not a real path.
+    """
+    path = [source]
+    cur = source
+    limit = len(pred) + 2  # cycle guard (pred should be acyclic, but be safe)
+    steps = 0
+    while cur != sink and cur in pred and steps < limit:
+        cur = pred[cur]
+        path.append(cur)
+        steps += 1
+    if path[-1] != sink:
+        path.append(sink)
+    path.reverse()  # → sink, …, source (sink-first, as the field is rendered)
+    return path
+
+
 def _xref_dfg_value_flow(
     dfg_facts: list[DfgFact],
     value_flow: dict,
@@ -1150,17 +1187,21 @@ def _xref_dfg_value_flow(
             if not _VALUE_SINK_PATTERNS.search(variable):
                 continue
 
-            # BFS backwards through dependency chain
+            # BFS backwards through dependency chain. Track each variable's
+            # predecessor (the neighbour it was reached from) so the emitted
+            # taintChain is the real sink→source path, not the BFS-visitation
+            # order (which interleaved every branch into one bogus "path").
             visited: set[str] = set()
-            queue = list(deps)
-            chain: list[str] = [variable]
+            queue: deque[str] = deque(deps)
+            pred: dict[str, str] = {}
+            for d in deps:
+                pred.setdefault(d, variable)
 
             while queue:
-                dep = queue.pop(0)
+                dep = queue.popleft()
                 if dep in visited:
                     continue
                 visited.add(dep)
-                chain.append(dep)
 
                 # Check if this dependency is a taint source
                 if dep in _TAINT_SOURCES or dep.startswith("_"):
@@ -1175,7 +1216,7 @@ def _xref_dfg_value_flow(
                             function=function,
                             sinkVariable=variable,
                             taintSource=dep,
-                            taintChain=list(chain),
+                            taintChain=_reconstruct_taint_chain(pred, variable, dep),
                             valueFlowType=vf_type,
                             risk=_assess_taint_risk(vf_type, dep),
                             note=f"{dep} flows into {variable} in {contract}.{function}",
@@ -1185,6 +1226,7 @@ def _xref_dfg_value_flow(
                 if dep in var_deps:
                     for upstream in var_deps[dep]:
                         if upstream not in visited:
+                            pred.setdefault(upstream, dep)
                             queue.append(upstream)
 
     return results
@@ -1615,12 +1657,50 @@ def _extract_brace_block(text: str, start: int) -> str:
 
 
 def _strip_comments(text: str) -> str:
-    """Remove single-line and multi-line comments from Solidity source."""
-    # Remove multi-line comments
-    text = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
-    # Remove single-line comments
-    text = re.sub(r"//[^\n]*", "", text)
-    return text
+    """Remove single-line and multi-line comments from Solidity source.
+
+    String and character literals are respected: a ``//`` or ``/* */`` sitting
+    inside a ``"..."`` / ``'...'`` literal (e.g. a URL like ``"http://x"``) is
+    NOT treated as a comment. The plain-regex version stripped those, corrupting
+    the literal and any state-write / external-call token scanning around it.
+    Newlines are preserved so downstream line-based scanners keep their offsets.
+    """
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    in_str: str | None = None  # active quote char while inside a literal
+    while i < n:
+        ch = text[i]
+        if in_str is not None:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(text[i + 1])  # keep the escaped char verbatim
+                i += 2
+                continue
+            if ch == in_str:
+                in_str = None
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            in_str = ch
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            nl = text.find("\n", i)
+            if nl == -1:
+                break  # comment runs to EOF
+            i = nl  # keep the newline itself
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            end = text.find("*/", i + 2)
+            if end == -1:
+                break  # unterminated block comment runs to EOF
+            i = end + 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
 
 
 def _parse_contract_functions(
@@ -1683,9 +1763,13 @@ def _parse_contract_functions(
                     var_name = wm.group(1)
                     if var_name not in state_vars:
                         continue
-                    # Skip declarations (uint, address, etc.)
+                    # Skip local declarations (uint, address, etc.). The word
+                    # boundary is load-bearing: without it `intBalance = x`,
+                    # `addressBook = y`, `uintTotal += 1` (writes to real state
+                    # vars) were mistaken for declarations and dropped. Sized
+                    # types (`uint256`, `bytes32`) keep matching via the digits.
                     if re.match(
-                        r"^\s*(?:uint|int|address|bool|bytes|string|mapping)",
+                        r"^\s*(?:u?int\d*|address|bool|bytes\d*|string|mapping)\b",
                         stripped,
                     ):
                         continue
@@ -2124,8 +2208,14 @@ def _dirty_state_at(
         for wm in _RE_STATE_WRITE.finditer(stripped):
             var = wm.group(1)
             if var in state_vars and var not in dirty:
-                # Skip local variable declarations
-                if re.match(r"^\s*(?:uint|int|address|bool|bytes|string|mapping)", stripped):
+                # Skip local variable declarations. The trailing word boundary
+                # keeps identifiers like `intBalance` / `addressBook` (real
+                # state writes) from being mistaken for a `int` / `address`
+                # declaration; sized types still match via the digits.
+                if re.match(
+                    r"^\s*(?:u?int\d*|address|bool|bytes\d*|string|mapping)\b",
+                    stripped,
+                ):
                     continue
                 dirty.append(var)
     return dirty
@@ -2296,7 +2386,7 @@ def extract_trait_hierarchy(diagram: MermaidClassDiagram) -> TraitHierarchyFacts
         parent_to_children[parent].append(child)
 
     # Initialize roots at depth 0
-    queue = list(roots)
+    queue: deque[str] = deque(roots)
     for r in roots:
         depth[r] = 0
     # Also set depth 0 for traits with no supertrait edges at all
@@ -2305,8 +2395,18 @@ def extract_trait_hierarchy(diagram: MermaidClassDiagram) -> TraitHierarchyFacts
             depth[t] = 0
             queue.append(t)
 
+    # "Longer path wins" relaxation. parse_mermaid_class_diagram does no cycle
+    # rejection, so a supertrait cycle (A→B→A) reachable from a root would grow
+    # depth unboundedly and hang the whole phase. A simple path can't be longer
+    # than the node count, so cap relaxation there and stop propagating past it —
+    # the acyclic (well-formed) case is unaffected (its depths never reach the
+    # cap), and cyclic input now terminates instead of spinning. The sibling
+    # `_resolve` helpers guard cycles the same way. (#930)
+    max_depth = len(all_traits)
     while queue:
-        node = queue.pop(0)
+        node = queue.popleft()
+        if depth[node] >= max_depth:
+            continue  # cycle guard — depth cannot exceed the node count
         for child in parent_to_children.get(node, []):
             new_depth = depth[node] + 1
             if child not in depth or new_depth > depth[child]:
@@ -2920,8 +3020,11 @@ def _extract_scope_contracts(scope: dict) -> set[str]:
         in_scope = []
     for c in in_scope:
         if isinstance(c, str) and c:
-            # Could be a path like "src/Vault.sol" — extract stem
-            name = Path(c).stem if "/" in c else c
+            # Could be a path ("src/Vault.sol") or a bare filename ("Vault.sol")
+            # — always take the stem so it equals nodes' `_contract_of` value
+            # ("Vault"). The old slash-gated form left ".sol" on slash-less
+            # entries, so they never matched and were misclassified out-of-scope.
+            name = Path(c).stem
             contracts.add(name)
     return contracts
 
@@ -3081,7 +3184,14 @@ def run_graph_analysis(
             warnings.append(w)
             _log(w)
             continue
-        blocks = parse_dot_blocks(path.read_text(errors="replace"))
+        try:
+            cfg_content = path.read_text(errors="replace")
+        except OSError:
+            # path.exists() was True but the read failed (directory named
+            # foo.dot, permission-denied, …). No-op this file like the DFG loop
+            # below rather than crashing the whole phase.
+            continue
+        blocks = parse_dot_blocks(cfg_content)
         for name, edges in blocks.items():
             # Prefix block nodes with function name
             key = name or rel_path
@@ -3139,6 +3249,10 @@ def run_graph_analysis(
         _fn_call_re = re.compile(r"\b(\w+)\s*\(")
         _exclude_dirs = {"node_modules", "lib", "test", "tests", "artifacts",
                          "typechain-types", "cache", "script", "scripts"}
+        # Track seen edges in a set for O(1) dedup — a large Hardhat repo emits
+        # tens of thousands of call tokens, and membership-testing a growing
+        # list (the previous approach) was quadratic and stalled the phase.
+        seen_edges: set[tuple[str, str]] = set()
         for sol in sol_files:
             parts = set(sol.relative_to(repo).parts)
             if parts & _exclude_dirs:
@@ -3166,9 +3280,20 @@ def run_graph_analysis(
                                       "keccak256", "abi", "msg", "block", "tx",
                                       "address", "uint256", "bool", "bytes32"):
                             continue
-                        target = callee if callee in declared else callee
-                        edge = (current_fn, f"{contract}.{target}")
-                        if edge not in all_call_edges:
+                        # A callee declared in this file is an in-contract call
+                        # ({contract}.callee); one that isn't is treated as a
+                        # cross-contract/external call (External.callee) so the
+                        # downstream external-call and cross-contract-chain
+                        # detection actually fires. The old `callee if callee in
+                        # declared else callee` ternary was a no-op that labeled
+                        # every call intra-contract and suppressed both.
+                        if callee in declared:
+                            target = f"{contract}.{callee}"
+                        else:
+                            target = f"External.{callee}"
+                        edge = (current_fn, target)
+                        if edge not in seen_edges:
+                            seen_edges.add(edge)
                             all_call_edges.append(edge)
 
         if all_call_edges:
@@ -3327,9 +3452,18 @@ def _graph_custody_labels(value_flow: dict) -> set[str]:
 
 
 def _label_matches(label: str, candidates: set[str]) -> bool:
-    """True if *label* matches any candidate by stem/suffix."""
+    """True if *label* matches any candidate by stem/suffix.
+
+    Empty *label* / candidate short-circuit to no-match: ``"".endswith(c)`` and
+    ``c.endswith("")`` are always True, so an empty contract label otherwise
+    spuriously matched every custody candidate (``inCustody=True`` for nothing).
+    """
+    if not label:
+        return False
     lbl_stem = label.split(".")[-1].lower()
     for c in candidates:
+        if not c:
+            continue
         c_stem = c.split(".")[-1].lower()
         if lbl_stem == c_stem or label.endswith(c) or c.endswith(label):
             return True

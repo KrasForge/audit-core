@@ -9,11 +9,14 @@ to its known bug families → populates fingerprint.dependencies[]
 from __future__ import annotations
 
 import json
+import os
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from audit_core.models import Dependency
+from audit_core.redact import redact
 from audit_core.runner import log, run, save_raw, which
 
 PHASE = "1.2.4"
@@ -411,6 +414,57 @@ def _scan_file(path: Path, rel: str) -> _FileScanResult:
 
 _SOURCE_DIRS = ("src", "contracts", "solidity", "protocol")
 
+# ── pruned, symlink-safe file walk ──────────────────────────────────────────
+# ``Path.rglob`` follows directory symlinks (a cycle can hang the scan) and
+# descends every tree — including large vendored/build dirs (``node_modules``,
+# Foundry ``lib``, Rust ``target``) that hold no in-scope source and are only
+# discarded afterwards. Walk with ``os.walk`` instead: ``followlinks=False``
+# stops a symlink loop, and pruning the excluded directory names in place means
+# those trees are never descended.
+
+# Pruned at any depth: vendored JS deps, Rust build output, and VCS metadata —
+# none can hold in-scope source.
+_ALWAYS_PRUNE_DIRS = frozenset({"node_modules", "target", ".git", ".hg", ".svn"})
+
+# For the .sol sweep, also prune (at any depth) the test/mock/script dirs that
+# ``_collect_source_files`` already discards — pruning them is result-identical
+# but avoids descending the tree. Foundry's ``lib/`` is pruned at the repo root
+# only (a nested ``lib/`` may hold real library contracts).
+_SOL_PRUNE_DIRS = _ALWAYS_PRUNE_DIRS | {
+    "test", "tests", "mock", "mocks", "script", "scripts",
+}
+
+
+def _walk_files(
+    root: Path,
+    *,
+    suffix: str = "",
+    name: str = "",
+    prune: frozenset[str] = _ALWAYS_PRUNE_DIRS,
+    prune_top: frozenset[str] = frozenset(),
+) -> Iterator[Path]:
+    """Yield files under *root*, pruning excluded dirs; never follows symlinks.
+
+    Directory names in *prune* are pruned from the walk at any depth, and names
+    in *prune_top* are pruned at the repo root only. ``followlinks=False`` keeps
+    a directory-symlink cycle from hanging the scan. Matches by exact file
+    *name* (e.g. ``Cargo.toml``) or by *suffix* (e.g. ``.sol``); yields every
+    file when neither is given.
+    """
+    root_str = os.fspath(root)
+    for dirpath, dirnames, filenames in os.walk(root_str, followlinks=False):
+        at_root = dirpath == root_str
+        dirnames[:] = [
+            d for d in dirnames
+            if d not in prune and not (at_root and d in prune_top)
+        ]
+        for fn in filenames:
+            if name and fn != name:
+                continue
+            if suffix and not fn.endswith(suffix):
+                continue
+            yield Path(dirpath) / fn
+
 
 def _find_source_root(repo: Path) -> Path:
     for d in _SOURCE_DIRS:
@@ -422,7 +476,12 @@ def _find_source_root(repo: Path) -> Path:
 
 def _collect_source_files(repo: Path) -> list[Path]:
     """Collect source .sol files, excluding tests and deps."""
-    all_sol = list(repo.rglob("*.sol"))
+    all_sol = list(
+        _walk_files(
+            repo, suffix=".sol",
+            prune=_SOL_PRUNE_DIRS, prune_top=frozenset({"lib"}),
+        )
+    )
     dep_dirs = [repo / d for d in ("lib", "node_modules") if (repo / d).is_dir()]
     test_dirs = [repo / d for d in ("test", "tests") if (repo / d).is_dir()]
 
@@ -677,13 +736,16 @@ def _run_dep_audit(repo: Path, output_dir: Path | None) -> None:
             r = run(["npm", "audit", "--json"], cwd=repo, timeout=120)
             raw = (r.stdout or "") + (r.stderr or "")
             if raw.strip():
-                save_raw(output_dir, "npm-audit", raw)
+                # On registry-auth failure these tools can echo a configured
+                # credential-bearing private-registry URL into stderr — redact
+                # before persisting (this artifact feeds outward-facing output).
+                save_raw(output_dir, "npm-audit", redact(raw))
         elif which("yarn"):
             _log("yarn audit")
             r = run(["yarn", "audit", "--json"], cwd=repo, timeout=120)
             raw = (r.stdout or "") + (r.stderr or "")
             if raw.strip():
-                save_raw(output_dir, "yarn-audit", raw)
+                save_raw(output_dir, "yarn-audit", redact(raw))
 
     # Vendored lib/ submodule advisories (Foundry) — offline cross-reference
     lib_hits = _scan_lib_advisories(repo)
@@ -714,8 +776,10 @@ def run_dependency_scan(
     """
     Execute Pass 4 Dependency Scan and return list of Dependencies.
     """
-    # Detect Soroban from scope or fingerprint
-    fw = (scope.get("target", {}).get("framework") or "").lower()
+    # Detect Soroban from scope or fingerprint. ``target`` may be present-but-
+    # null (``{"target": null}``), so guard with ``or {}`` — a bare
+    # ``.get("target", {})`` default applies only when the key is absent.
+    fw = ((scope.get("target") or {}).get("framework") or "").lower()
     if not fw:
         fw = (fingerprint.get("framework") or "").lower()
     is_soroban = "soroban" in fw
@@ -905,29 +969,65 @@ _SOROBAN_DEP_DEFS: list[_DepDef] = [
 
 # ── Cargo.toml dependency extraction ────────────────────────────────────────
 
-_CARGO_DEP_SECTION = re.compile(
-    r"^\[(?:dependencies|dev-dependencies|build-dependencies)(?:\.[^\]]+)?\]",
-    re.MULTILINE,
-)
+# A TOML table header — captures the (possibly dotted) table path, e.g.
+# ``dependencies``, ``dependencies.soroban-sdk``, ``dev-dependencies``,
+# ``target.'cfg(unix)'.dependencies``. The captured path is split on ``.`` to
+# locate the ``dependencies`` segment and any following ``<name>`` sub-table.
+_CARGO_SECTION_RE = re.compile(r"^\[\s*([^\]]+?)\s*\]")
 
 _CARGO_DEP_LINE = re.compile(
     r'^(\w[\w-]*)\s*=', re.MULTILINE,
 )
 
 
+def _strip_toml_key(seg: str) -> str:
+    """Strip surrounding TOML quoting from one dotted-key segment."""
+    seg = seg.strip()
+    if len(seg) >= 2 and seg[0] in "\"'" and seg[-1] == seg[0]:
+        return seg[1:-1]
+    return seg
+
+
 def _parse_cargo_deps(cargo_text: str) -> list[str]:
-    """Extract dependency names from Cargo.toml text (non-dev only)."""
+    """Extract dependency names from Cargo.toml text (non-dev/build only).
+
+    Handles both Cargo dependency-declaration forms:
+
+    * the table form — a bare ``[dependencies]`` header followed by
+      ``name = ...`` lines, where each key is a dependency name; and
+    * the sub-table form — ``[dependencies.<name>]``, where the *header* names
+      the dependency and the body keys (``version``/``features``/``git``/…) must
+      NOT be harvested as dependency names.
+
+    ``dev-dependencies`` / ``build-dependencies`` (including their sub-table and
+    ``target.*``-scoped variants) are excluded either way.
+    """
     deps: list[str] = []
-    in_deps = False
-    in_dev = False
+    in_deps_table = False  # currently inside a bare ``[dependencies]`` table
     for line in cargo_text.splitlines():
         stripped = line.strip()
         if stripped.startswith("["):
-            section = stripped.lower()
-            in_deps = "dependencies" in section and "dev-" not in section and "build-" not in section
-            in_dev = "dev-dependencies" in section
+            in_deps_table = False
+            m = _CARGO_SECTION_RE.match(stripped)
+            if not m:
+                continue
+            segments = [_strip_toml_key(s) for s in m.group(1).split(".")]
+            # Exact-segment match excludes ``dev-dependencies`` /
+            # ``build-dependencies`` (and their ``target.*`` variants).
+            if "dependencies" not in segments:
+                continue
+            sub = segments[segments.index("dependencies") + 1:]
+            if sub:
+                # ``[dependencies.<name>]`` sub-table: the header names the dep;
+                # its body keys are left un-harvested (``in_deps_table`` False).
+                name = sub[0]
+                if name:
+                    deps.append(name)
+            else:
+                # Bare ``[dependencies]`` table: harvest its keys below.
+                in_deps_table = True
             continue
-        if in_deps and not in_dev:
+        if in_deps_table:
             m = _CARGO_DEP_LINE.match(stripped)
             if m:
                 deps.append(m.group(1))
@@ -937,7 +1037,7 @@ def _parse_cargo_deps(cargo_text: str) -> list[str]:
 def _scan_cargo_deps(repo: Path) -> list[str]:
     """Collect all dependency names from Cargo.toml files in the repo."""
     all_deps: list[str] = []
-    for cargo in repo.rglob("Cargo.toml"):
+    for cargo in _walk_files(repo, name="Cargo.toml"):
         if "target" in cargo.relative_to(repo).parts:
             continue
         try:
@@ -948,10 +1048,37 @@ def _scan_cargo_deps(repo: Path) -> list[str]:
     return sorted(set(all_deps))
 
 
+# ── Rust crate-reference extraction ─────────────────────────────────────────
+# The Soroban dep patterns are bare crate tokens (``serde``, ``digest``,
+# ``uint``, …). Searching a whole ``.rs`` file for ``\bword\b`` flags any
+# incidental identifier — ``let digest = hash(x);`` would pull in sha2/sha3, and
+# a variable named ``serde``/``uint`` would invent a phantom dependency. Restrict
+# the match to genuine crate references: ``use`` / ``extern crate`` declarations
+# and path-qualified usages (``crate::Item``), which is where a dependency
+# actually shows up.
+_RS_USE_RE = re.compile(r"^[ \t]*(?:pub\s+)?use\s+([^;]+)", re.MULTILINE)
+_RS_EXTERN_CRATE_RE = re.compile(r"^[ \t]*extern\s+crate\s+([\w:]+)", re.MULTILINE)
+_RS_PATH_QUALIFIED_RE = re.compile(r"\b([A-Za-z_]\w*)\s*::")
+
+
+def _rs_crate_references(text: str) -> str:
+    """Return only crate-reference evidence from a ``.rs`` file.
+
+    Concatenates the bodies of ``use`` / ``extern crate`` declarations and every
+    path-qualified prefix (``foo::``) so a dependency pattern matches a real
+    crate reference rather than an incidental identifier in a comment or a local
+    variable.
+    """
+    parts: list[str] = []
+    for pat in (_RS_USE_RE, _RS_EXTERN_CRATE_RE, _RS_PATH_QUALIFIED_RE):
+        parts.extend(m.group(1) for m in pat.finditer(text))
+    return "\n".join(parts)
+
+
 def _scan_rs_source_deps(repo: Path) -> list[str]:
     """Scan .rs files for Soroban dependency usage patterns."""
     found: list[str] = []
-    for rs_file in repo.rglob("*.rs"):
+    for rs_file in _walk_files(repo, suffix=".rs"):
         parts = rs_file.relative_to(repo).parts
         if "target" in parts:
             continue
@@ -960,8 +1087,12 @@ def _scan_rs_source_deps(repo: Path) -> list[str]:
         except OSError:
             continue
         rel = str(rs_file.relative_to(repo))
+        # Match against crate-reference evidence only (use / extern crate /
+        # ``foo::``), not the raw file, to avoid phantom deps from incidental
+        # identifiers.
+        refs = _rs_crate_references(text)
         for dep_def in _SOROBAN_DEP_DEFS:
-            if dep_def.pattern.search(text):
+            if dep_def.pattern.search(refs):
                 entry = f"{dep_def.name}|{rel}"
                 if entry not in found:
                     found.append(entry)
@@ -977,7 +1108,9 @@ def _run_cargo_audit(repo: Path, output_dir: Path | None) -> None:
     r = run(["cargo", "audit", "--json"], cwd=repo, timeout=120)
     raw = (r.stdout or "") + (r.stderr or "")
     if raw.strip():
-        save_raw(output_dir, "cargo-audit", raw)
+        # Redact any credential-bearing private-registry URL the tool may echo
+        # (e.g. on a registry-auth failure) before persisting the artifact.
+        save_raw(output_dir, "cargo-audit", redact(raw))
 
 
 def _run_soroban_dependency_scan(

@@ -63,9 +63,14 @@ _UUPS_SELECTORS = {
 
 def extract_abi_from_foundry_artifact(artifact_path: Path) -> list[dict]:
     """Extract the ABI array from a Foundry build artefact JSON."""
+    # Files under out/ are attacker-plantable: a non-UTF8 payload raises
+    # UnicodeDecodeError from read_text() and a top-level JSON array (e.g. [])
+    # makes data.get() an AttributeError — both must degrade, not crash. (#1796)
     try:
         data = json.loads(artifact_path.read_text())
-    except (json.JSONDecodeError, OSError):
+    except (json.JSONDecodeError, OSError, UnicodeDecodeError):
+        return []
+    if not isinstance(data, dict):
         return []
     abi = data.get("abi")
     if isinstance(abi, list):
@@ -78,9 +83,14 @@ def extract_abi_from_foundry_artifact(artifact_path: Path) -> list[dict]:
 
 def extract_abi_from_hardhat_artifact(artifact_path: Path) -> list[dict]:
     """Extract the ABI array from a Hardhat build artefact JSON."""
+    # Same defensive posture as the Foundry reader: a non-UTF8 file
+    # (UnicodeDecodeError) or a non-object top-level JSON must degrade to []
+    # rather than escape the except and crash run_abi_fingerprint. (#1796)
     try:
         data = json.loads(artifact_path.read_text())
-    except (json.JSONDecodeError, OSError):
+    except (json.JSONDecodeError, OSError, UnicodeDecodeError):
+        return []
+    if not isinstance(data, dict):
         return []
     abi = data.get("abi")
     if isinstance(abi, list):
@@ -91,40 +101,70 @@ def extract_abi_from_hardhat_artifact(artifact_path: Path) -> list[dict]:
 # ── ABI → AbiEntry conversion ─────────────────────────────────────────────
 
 
-def _selector_from_signature(sig: str) -> str:
-    """Compute the 4-byte selector hex from a text signature.
+def _canonical_type(param: dict) -> str:
+    """Return the canonical type string for a single ABI parameter.
 
-    Uses keccak256 via ``cast sig`` if available, otherwise returns ''.
+    Expands ``tuple`` / ``tuple[]`` / ``tuple[N]`` into their parenthesised
+    component types (recursively, for nested tuples) so the derived selector /
+    topic0 matches the real on-chain value. Joining the raw ``type`` strings
+    instead emits the literal word ``tuple`` — e.g. ``swap(tuple)`` or
+    ``diamondCut(tuple[],address,bytes)`` — which hashes to the wrong 4-byte
+    selector and corrupts the selector-keyed dedup / proxy intersection. (#1796)
     """
-    # We pre-compute offline for known sigs later; this is a helper.
-    return ""
+    typ = param.get("type", "")
+    if isinstance(typ, str) and typ.startswith("tuple"):
+        components = param.get("components")
+        if not isinstance(components, list):
+            components = []
+        inner = ",".join(
+            _canonical_type(c) for c in components if isinstance(c, dict)
+        )
+        suffix = typ[len("tuple"):]  # "" | "[]" | "[N]"
+        return f"({inner}){suffix}"
+    return typ if isinstance(typ, str) else ""
 
 
 def abi_to_entries(abi: list[dict], source: str) -> list[AbiEntry]:
     """Convert a standard Solidity ABI array to a list of AbiEntry."""
     entries: list[AbiEntry] = []
     for item in abi:
+        # ABI arrays from non-authoritative sources (Heimdall, hand-crafted)
+        # can carry non-dict members / null "inputs" / bare-string params;
+        # normalise defensively instead of crashing the phase. (#1796)
+        if not isinstance(item, dict):
+            continue
         typ = item.get("type", "function")
         if typ not in ("function", "event", "error", "receive", "fallback"):
             continue
 
         name = item.get("name", "")
+        raw_inputs = item.get("inputs")
+        if not isinstance(raw_inputs, list):
+            raw_inputs = []
+        raw_outputs = item.get("outputs")
+        if not isinstance(raw_outputs, list):
+            raw_outputs = []
         inputs = [
             {"name": inp.get("name", ""), "type": inp.get("type", "")}
-            for inp in item.get("inputs", [])
+            for inp in raw_inputs
+            if isinstance(inp, dict)
         ]
         outputs = [
             {"name": out.get("name", ""), "type": out.get("type", "")}
-            for out in item.get("outputs", [])
+            for out in raw_outputs
+            if isinstance(out, dict)
         ]
         mutability = item.get("stateMutability", "")
 
         # Build the canonical text signature. Indexed params still count toward
-        # an event's canonical signature, so all input types are included.
+        # an event's canonical signature, so all input types are included; tuple
+        # params are expanded to their component types (see _canonical_type).
         sig_text = ""
         topic0 = ""
         if name and typ in ("function", "event", "error"):
-            param_types = ",".join(inp.get("type", "") for inp in item.get("inputs", []))
+            param_types = ",".join(
+                _canonical_type(inp) for inp in raw_inputs if isinstance(inp, dict)
+            )
             canonical = f"{name}({param_types})"
             if typ == "function":
                 # Store the real 4-byte selector (8 hex chars) so proxy-pattern
@@ -378,36 +418,6 @@ def _run_heimdall_abi(bytecode_hex: str, repo: Path) -> list[AbiEntry]:
     return []
 
 
-# ── solc ABI extraction ───────────────────────────────────────────────────
-
-
-def _extract_abi_solc(sol_file: Path, repo: Path) -> list[dict]:
-    """Extract ABI from a Solidity file using solc --abi."""
-    result = run(
-        ["solc", "--abi", str(sol_file)],
-        cwd=repo,
-        timeout=30,
-    )
-    if result.returncode != 0 or not result.stdout:
-        return []
-
-    # solc --abi output format:
-    # ======= path/File.sol:ContractName =======
-    # Contract JSON ABI
-    # [{"type":"function",...},...]
-    abis: list[dict] = []
-    for line in result.stdout.strip().splitlines():
-        line = line.strip()
-        if line.startswith("["):
-            try:
-                abi = json.loads(line)
-                if isinstance(abi, list):
-                    abis.extend(abi)
-            except json.JSONDecodeError:
-                pass
-    return abis
-
-
 # ── file finders ───────────────────────────────────────────────────────────
 
 
@@ -440,22 +450,38 @@ def _find_hardhat_artifacts(repo: Path) -> list[Path]:
 
 
 def _extract_addresses(scope: dict) -> list[dict]:
-    """Extract address entries from scope.json chains[] structure."""
+    """Extract address entries from scope.json chains[] structure.
+
+    Each entry also carries the chain's ``rpcUrl`` (``scope.chains[].rpcUrl``,
+    the same field the p0 provenance/deployment steps read) so the on-chain
+    bytecode sub-layer can actually fetch code — the ``Environment`` model has
+    no ``rpcEndpoints`` field, so that key was always empty. (#1796)
+    """
     entries: list[dict] = []
     chains = scope.get("chains", [])
     for chain in chains:
+        if not isinstance(chain, dict):
+            continue
         chain_id = chain.get("chainId", 0)
+        rpc_url = chain.get("rpcUrl", "") or ""
         addrs = chain.get("addresses", {})
         if isinstance(addrs, dict):
             for name, addr in addrs.items():
                 if isinstance(addr, str) and addr:
                     entries.append(
-                        {"address": addr, "chainId": chain_id, "name": name}
+                        {
+                            "address": addr,
+                            "chainId": chain_id,
+                            "name": name,
+                            "rpcUrl": rpc_url,
+                        }
                     )
         elif isinstance(addrs, list):
             for addr in addrs:
                 if isinstance(addr, str) and addr:
-                    entries.append({"address": addr, "chainId": chain_id})
+                    entries.append(
+                        {"address": addr, "chainId": chain_id, "rpcUrl": rpc_url}
+                    )
     return entries
 
 
@@ -535,6 +561,9 @@ def run_abi_fingerprint(
     _log("starting ABI fingerprinting")
 
     results: list[AbiFingerprint] = []
+    # RPC comes from scope.chains[].rpcUrl (see _extract_addresses); the legacy
+    # environment["rpcEndpoints"] key — never populated on the Environment model
+    # — is kept only as a backward-compatible fallback. (#1796)
     rpc_endpoints = environment.get("rpcEndpoints", [])
     default_rpc = rpc_endpoints[0] if rpc_endpoints else ""
     has_cast = not skip_tools and which("cast")
@@ -564,10 +593,12 @@ def run_abi_fingerprint(
             sel_entries = selectors_to_abi_entries(addr_sfs)
             all_entries.extend(sel_entries)
 
-        # Fetch bytecode
+        # Fetch bytecode — prefer this chain's own rpcUrl from scope.json,
+        # falling back to the legacy environment endpoint. (#1796)
         bytecode = ""
-        if has_cast and default_rpc:
-            bytecode = _fetch_bytecode_cast(address, default_rpc, repo)
+        rpc_url = entry.get("rpcUrl") or default_rpc
+        if has_cast and rpc_url:
+            bytecode = _fetch_bytecode_cast(address, rpc_url, repo)
 
         if bytecode:
             # Bytecode-to-ABI inference tools

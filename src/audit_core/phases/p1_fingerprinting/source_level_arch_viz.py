@@ -62,6 +62,53 @@ def _scope_contracts(scope: dict) -> list[str]:
     return contracts
 
 
+# Vendored-dependency / build-output directories that are out-of-scope noise
+# for a graph.  Keeping them off the surya argv both avoids graphing
+# dependencies and stops a repo-root fallback from pushing every ``lib/`` /
+# ``node_modules`` file onto the command line (which can exceed ``ARG_MAX``,
+# making the runner fail with returncode 127 and silently produce no graph).
+# (#1768)
+_SKIP_DIRS = frozenset({
+    "node_modules", "lib", "out", "artifacts", "cache", ".git", "coverage",
+    "typechain", "typechain-types", "broadcast", "target",
+})
+
+
+def _in_scope_sol_files(repo: Path, source_root: Path) -> list[Path]:
+    """``*.sol`` under *source_root*, minus vendored-dependency / build-output
+    directories (see :data:`_SKIP_DIRS`).
+
+    Filtering these keeps out-of-scope dependencies out of the call/inheritance
+    graphs and, when ``find_source_root`` has fallen back to *repo*, keeps the
+    file list off the argv small enough to stay under ``ARG_MAX``. (#1768)
+    """
+    files: list[Path] = []
+    for f in source_root.rglob("*.sol"):
+        try:
+            parts = f.relative_to(repo).parts
+        except ValueError:
+            parts = f.parts
+        if _SKIP_DIRS.intersection(parts):
+            continue
+        files.append(f)
+    return files
+
+
+def _rel_out_stem(path: Path, repo: Path) -> str:
+    """Collision-free output stem for a per-file diagram.
+
+    Derives the name from *path* relative to *repo* with separators flattened
+    to ``_`` (``src/v1/Vault.sol`` → ``src_v1_Vault``), so two in-scope files
+    sharing a basename in different directories no longer clobber each other's
+    output.  Falls back to the bare stem when *path* is outside *repo*. (#1768)
+    """
+    try:
+        rel = path.relative_to(repo)
+    except ValueError:
+        return path.stem
+    return "_".join(rel.with_suffix("").parts)
+
+
 # ── tool runners ────────────────────────────────────────────────────────────
 
 def run_sol2uml_class(
@@ -104,7 +151,7 @@ def run_surya_graph(
         _log("surya not found, skipping call graph")
         return None
 
-    sol_files = list(source_root.rglob("*.sol"))
+    sol_files = _in_scope_sol_files(repo, source_root)
     if not sol_files:
         _log("no .sol files for surya graph")
         return None
@@ -141,7 +188,7 @@ def run_surya_inheritance(
         _log("surya not found, skipping inheritance graph")
         return None
 
-    sol_files = list(source_root.rglob("*.sol"))
+    sol_files = _in_scope_sol_files(repo, source_root)
     if not sol_files:
         _log("no .sol files for surya inheritance")
         return None
@@ -262,7 +309,7 @@ def run_solgraph(
 
     entries: list[VisualizationEntry] = []
     for sol in sol_files:
-        out_file = output_dir / "solgraph" / f"{sol.stem}.dot"
+        out_file = output_dir / "solgraph" / f"{_rel_out_stem(sol, repo)}.dot"
         out_file.parent.mkdir(parents=True, exist_ok=True)
 
         result = run(["solgraph", str(sol)], cwd=repo, timeout=60)
@@ -296,7 +343,7 @@ def run_sol2seq(
 
     entries: list[VisualizationEntry] = []
     for sol in sol_files:
-        out_file = output_dir / "sol2seq" / f"{sol.stem}.mmd"
+        out_file = output_dir / "sol2seq" / f"{_rel_out_stem(sol, repo)}.mmd"
         out_file.parent.mkdir(parents=True, exist_ok=True)
 
         result = run(["sol2seq", str(sol)], cwd=repo, timeout=60)
@@ -344,7 +391,7 @@ def run_forge_flatten(
     for sol in sol_files:
         if not sol.exists():
             continue
-        out_file = flat_dir / f"{sol.stem}.flat.sol"
+        out_file = flat_dir / f"{_rel_out_stem(sol, repo)}.flat.sol"
         result = run(
             ["forge", "flatten", str(sol), "--output", str(out_file)],
             cwd=repo,
@@ -422,6 +469,29 @@ def _pascal_to_snake(name: str) -> str:
     s = _re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name)
     s = _re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", s)
     return s.lower()
+
+
+_MERMAID_ID_UNSAFE = re.compile(r"[^A-Za-z0-9_]")
+
+
+def _mermaid_node_id(name: str) -> str:
+    """Sanitize an arbitrary module name into a Mermaid-safe node id
+    (``[A-Za-z0-9_]`` only), so a file stem like ``a"]`` or ``my mod`` cannot
+    produce a malformed/injected diagram.  Empty results fall back to ``node``.
+    (#1768)
+    """
+    ident = _MERMAID_ID_UNSAFE.sub("_", name)
+    return ident or "node"
+
+
+def _mermaid_label(text: str) -> str:
+    """Escape a string for use inside a Mermaid quoted node label.
+
+    Mermaid renders HTML entities inside quoted labels, so a literal ``"`` must
+    be replaced with ``#quot;`` — otherwise a stem containing ``"`` would close
+    the label early and corrupt the diagram. (#1768)
+    """
+    return text.replace('"', "#quot;")
 
 
 def _generate_soroban_mermaid_call_graph(repo: Path, files: list[Path]) -> str:
@@ -508,14 +578,14 @@ def _generate_soroban_mermaid_call_graph(repo: Path, files: list[Path]) -> str:
     lines = ["flowchart TD"]
     seen_nodes: set[str] = set()
     for src, dst in sorted(set(edges)):
-        src_id = src.replace("-", "_")
-        dst_id = dst.replace("-", "_")
+        src_id = _mermaid_node_id(src)
+        dst_id = _mermaid_node_id(dst)
         if src_id not in seen_nodes:
-            lines.append(f'    {src_id}["{src}"]')
+            lines.append(f'    {src_id}["{_mermaid_label(src)}"]')
             seen_nodes.add(src_id)
         if dst_id not in seen_nodes:
             label = dst if dst != "invoke_contract" else "invoke_contract (low-level)"
-            lines.append(f'    {dst_id}["{label}"]')
+            lines.append(f'    {dst_id}["{_mermaid_label(label)}"]')
             seen_nodes.add(dst_id)
         lines.append(f"    {src_id} --> {dst_id}")
 
@@ -687,7 +757,7 @@ def _run_soroban_arch_viz(
             call_graphs.append(VisualizationEntry(
                 tool="cargo-call-stack",
                 scope="all-targets",
-                path=str(out_path.relative_to(repo) if output_dir else out_path),
+                path=str(out_path.relative_to(output_dir) if output_dir else out_path),
                 format="dot",
             ))
             _log("cargo-call-stack: generated DOT call graph")

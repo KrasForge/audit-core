@@ -226,3 +226,215 @@ soroban-sdk = "21.0.0"
         env = run_environment_setup(tmp_path, {}, {})
     assert env.framework == "soroban"
     assert "cargo not found" in env.notes
+
+
+# ── #1800: untrusted-build safety ───────────────────────────────────────────
+
+import subprocess  # noqa: E402
+from unittest.mock import MagicMock, patch  # noqa: E402
+
+_ES = "audit_core.phases.p1_fingerprinting.environment_setup"
+
+
+def _fake_run(responses: dict):
+    """Build a stand-in for ``run`` that dispatches on the joined command."""
+
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, cwd, timeout=600, env=None):
+        calls.append(list(cmd))
+        key = " ".join(cmd)
+        for prefix, (rc, out, err) in responses.items():
+            if key.startswith(prefix):
+                return subprocess.CompletedProcess(cmd, rc, stdout=out, stderr=err)
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    fake_run.calls = calls  # type: ignore[attr-defined]
+    return fake_run
+
+
+def test_untrusted_build_disabled_by_default(tmp_path: Path) -> None:
+    # #1800 HIGH: with no explicit opt-in, no build/test tool is executed and a
+    # warning note is recorded — the target's code never runs on the host.
+    (tmp_path / "foundry.toml").write_text("[profile.default]")
+    mock_run = MagicMock()
+    with patch.dict(
+        "os.environ", {"AUDIT_CORE_ALLOW_UNTRUSTED_BUILD": ""}
+    ), patch(f"{_ES}.which", return_value=True), patch(f"{_ES}.run", mock_run):
+        env = run_environment_setup(tmp_path, {}, {})
+    assert mock_run.call_count == 0
+    assert "DISABLED" in env.notes
+    assert env.buildSuccess is False
+
+
+def test_untrusted_build_scrubs_env_and_disables_ffi(tmp_path: Path) -> None:
+    # #1800 HIGH: when the operator opts in, the build subprocess sees a
+    # minimized environment (auditor secrets withheld) with forge FFI forced off,
+    # and the full environment is restored afterwards.
+    (tmp_path / "foundry.toml").write_text("[profile.default]\nffi = true")
+    seen: dict[str, object] = {}
+
+    def spy_run(cmd, cwd, timeout=600, env=None):
+        import os as _os
+        seen["secret"] = _os.environ.get("MY_SECRET_TOKEN")
+        seen["ffi"] = _os.environ.get("FOUNDRY_FFI")
+        seen["path_present"] = "PATH" in _os.environ
+        return subprocess.CompletedProcess(cmd, 0, stdout="{}", stderr="")
+
+    with patch.dict(
+        "os.environ",
+        {"AUDIT_CORE_ALLOW_UNTRUSTED_BUILD": "1", "MY_SECRET_TOKEN": "shh-secret"},
+    ), patch(f"{_ES}.which", return_value=True), patch(f"{_ES}.run", spy_run):
+        run_environment_setup(
+            tmp_path, {}, {}, skip_tests=True, skip_coverage=True
+        )
+        import os as _os
+        assert _os.environ["MY_SECRET_TOKEN"] == "shh-secret"  # restored
+
+    assert seen["secret"] is None            # secret withheld from the build
+    assert seen["ffi"] == "false"            # forge FFI forced off
+    assert seen["path_present"] is True      # PATH kept so tools resolve
+
+
+def test_hardhat_install_uses_ignore_scripts(tmp_path: Path) -> None:
+    # #1800 HIGH: hardhat installs must pass --ignore-scripts so a malicious
+    # package's postinstall lifecycle script does not execute.
+    (tmp_path / "hardhat.config.js").write_text("module.exports = {}")
+    (tmp_path / "package.json").write_text('{"devDependencies": {"hardhat": "^2"}}')
+    fake = _fake_run({})
+    with patch.dict(
+        "os.environ", {"AUDIT_CORE_ALLOW_UNTRUSTED_BUILD": "1"}
+    ), patch(f"{_ES}.which", return_value=True), patch(f"{_ES}.run", fake):
+        run_environment_setup(
+            tmp_path, {}, {}, skip_tests=True, skip_coverage=True
+        )
+    assert ["npm", "install", "--ignore-scripts"] in fake.calls
+
+
+def test_raw_output_redacted_before_save(tmp_path: Path) -> None:
+    # #1800 INFO: a secret echoed by the build must be redacted before the raw
+    # capture is persisted to disk.
+    (tmp_path / "foundry.toml").write_text("[profile.default]")
+    out_dir = tmp_path / "out"
+    secret = "0x" + "deadbeef" * 8  # 64-hex → private-key shape
+    fake = _fake_run({"forge build": (0, f"leaking key {secret}", "")})
+    with patch.dict(
+        "os.environ", {"AUDIT_CORE_ALLOW_UNTRUSTED_BUILD": "1"}
+    ), patch(f"{_ES}.which", return_value=True), patch(f"{_ES}.run", fake):
+        run_environment_setup(
+            tmp_path, {}, {}, output_dir=out_dir,
+            skip_tests=True, skip_coverage=True,
+        )
+    raw = (out_dir / "raw" / "forge-build.txt").read_text()
+    assert "[REDACTED]" in raw
+    assert "deadbeef" * 8 not in raw
+
+
+def test_mixed_build_success_requires_both(tmp_path: Path) -> None:
+    # #1800 MEDIUM: for a mixed repo, a Foundry build failure must NOT be masked
+    # by a successful Hardhat compile (previously Hardhat overwrote the flag).
+    (tmp_path / "foundry.toml").write_text("[profile.default]")
+    (tmp_path / "hardhat.config.js").write_text("module.exports = {}")
+    fake = _fake_run({
+        "forge build": (1, "", "compilation error"),
+        "npx hardhat compile": (0, "Compiled 3 files", ""),
+    })
+    with patch.dict(
+        "os.environ", {"AUDIT_CORE_ALLOW_UNTRUSTED_BUILD": "1"}
+    ), patch(f"{_ES}.which", return_value=True), patch(f"{_ES}.run", fake):
+        env = run_environment_setup(
+            tmp_path, {}, {}, skip_tests=True, skip_coverage=True
+        )
+    assert env.framework == "mixed"
+    assert env.buildSuccess is False
+
+
+def test_mixed_test_counts_accumulate(tmp_path: Path) -> None:
+    # #1800 MEDIUM: a mixed repo sums Foundry + Hardhat test tallies rather than
+    # letting the second run overwrite the first.
+    (tmp_path / "foundry.toml").write_text("[profile.default]")
+    (tmp_path / "hardhat.config.js").write_text("module.exports = {}")
+    fake = _fake_run({
+        "forge test": (0, "Suite result: ok. 3 passed; 0 failed; 0 skipped; in 1s", ""),
+        "npx hardhat test": (0, "5 passing\n1 failing\n", ""),
+    })
+    with patch.dict(
+        "os.environ", {"AUDIT_CORE_ALLOW_UNTRUSTED_BUILD": "1"}
+    ), patch(f"{_ES}.which", return_value=True), patch(f"{_ES}.run", fake):
+        env = run_environment_setup(
+            tmp_path, {}, {}, skip_coverage=True
+        )
+    assert env.testResults.passed == 8   # 3 (foundry) + 5 (hardhat)
+    assert env.testResults.failed == 1   # 0 + 1
+
+
+# ── #1800: detect_framework robustness ──────────────────────────────────────
+
+
+def test_detect_framework_null_dependencies(tmp_path: Path) -> None:
+    # #1800 MEDIUM: `"dependencies": null` must not crash (TypeError on {**None}).
+    (tmp_path / "package.json").write_text(
+        '{"dependencies": null, "devDependencies": {"hardhat": "^2.0.0"}}'
+    )
+    assert detect_framework(tmp_path, "") == "hardhat"
+
+
+def test_detect_framework_non_utf8_package_json(tmp_path: Path) -> None:
+    # #1800 MEDIUM: a non-UTF8 byte must degrade to "unknown", not raise
+    # UnicodeDecodeError (not caught by the old (JSONDecodeError, OSError) except).
+    (tmp_path / "package.json").write_bytes(b'\xff\xfe{"dependencies": {}}')
+    assert detect_framework(tmp_path, "") == "unknown"
+
+
+def test_detect_framework_non_object_package_json(tmp_path: Path) -> None:
+    # #1800 MEDIUM: a valid-but-non-object top level must not raise AttributeError.
+    (tmp_path / "package.json").write_text('"just a string"')
+    assert detect_framework(tmp_path, "") == "unknown"
+
+
+def test_extract_hardhat_settings_survives_bad_build_info(tmp_path: Path) -> None:
+    # #1800 LOW: a null `input` and a non-UTF8 build-info file must be skipped
+    # gracefully (previously AttributeError / UnicodeDecodeError escaped).
+    from audit_core.phases.p1_fingerprinting.environment_setup import (
+        _extract_hardhat_compiler_settings,
+    )
+
+    bi = tmp_path / "artifacts" / "build-info"
+    bi.mkdir(parents=True)
+    (bi / "a-null-input.json").write_text(
+        '{"input": null, "solcVersion": "0.8.20+commit.abc"}'
+    )
+    (bi / "b-bad-utf8.json").write_bytes(b'\xff\xfe not json')
+
+    env = Environment(framework="hardhat")
+    _extract_hardhat_compiler_settings(env, tmp_path)  # must not raise
+    assert "0.8.20" in env.compilerVersions
+
+
+def test_evm_source_files_rejects_out_of_repo(tmp_path: Path) -> None:
+    # #1800 LOW: an inScope entry that escapes the repo (../secret.sol) must be
+    # dropped, not read into the chain checks.
+    from audit_core.phases.p1_fingerprinting.environment_setup import (
+        _evm_source_files,
+    )
+
+    repo = tmp_path / "repo"
+    _write(repo / "src" / "A.sol", "contract A {}")
+    (tmp_path / "secret.sol").write_text("contract Secret {}")  # outside repo
+
+    scope = {"inScope": ["../secret.sol", "src/A.sol"]}
+    files = _evm_source_files(repo, scope)
+    assert files == [repo / "src" / "A.sol"]
+    assert not any("secret.sol" in str(p) for p in files)
+
+
+def test_node_version_fallback_numeric_sort() -> None:
+    # #1800 LOW: node versions must sort numerically (v20 > v8), not lexically.
+    from audit_core.phases.p1_fingerprinting.environment_setup import (
+        _node_version_key,
+    )
+
+    dirs = [Path("v8.17.0"), Path("v20.5.0"), Path("v10.0.0"), Path("nonversion")]
+    ordered = sorted(dirs, key=_node_version_key, reverse=True)
+    assert [d.name for d in ordered[:3]] == ["v20.5.0", "v10.0.0", "v8.17.0"]
+    assert ordered[-1].name == "nonversion"

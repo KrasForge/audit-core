@@ -46,6 +46,10 @@ BYTECODE_EXPERIMENTAL = (
     "0041"
 )
 
+# map(1): {"solc": bytes("0.8.0-ci")} — non-release (nightly) solc encodes the
+# version as a UTF-8 string, not 3 bytes.  footer len = 0x000f (15 bytes).
+BYTECODE_NIGHTLY = "6080" "a164736f6c6348302e382e302d6369" "000f"
+
 
 # ── CBOR decoding tests ────────────────────────────────────────────────────
 
@@ -105,6 +109,11 @@ class TestCborDecoding:
     def test_bzzr1_hash_content(self):
         cbor = decode_cbor_metadata(BYTECODE_BZZR1)
         assert "cd" in cbor.bzzr1Hash
+
+    def test_decode_nightly_version_string(self):
+        # Non-3-byte solc field is a version *string*, not a hex blob.
+        cbor = decode_cbor_metadata(BYTECODE_NIGHTLY)
+        assert cbor.solcVersion == "0.8.0-ci"
 
 
 # ── Foundry artifact parsing ──────────────────────────────────────────────
@@ -180,6 +189,52 @@ class TestFoundryArtifact:
         fp = parse_foundry_artifact(tmp_path / "nonexistent.json")
         assert fp.compilerVersion == ""
 
+    def test_parse_null_optimizer(self, tmp_path):
+        # present-but-null optimizer must not AttributeError
+        meta = {
+            "compiler": {"version": "0.8.20"},
+            "language": "Solidity",
+            "settings": {"evmVersion": "paris", "optimizer": None},
+        }
+        art = _make_foundry_artifact(tmp_path, "NullOpt", meta)
+        fp = parse_foundry_artifact(art)
+        assert fp.compilerVersion == "0.8.20"
+        assert fp.evmVersion == "paris"
+        assert fp.optimizer.enabled is False
+        assert fp.optimizer.runs == 0
+
+    def test_parse_null_settings(self, tmp_path):
+        # present-but-null settings must not AttributeError
+        meta = {
+            "compiler": {"version": "0.8.20"},
+            "language": "Solidity",
+            "settings": None,
+        }
+        art = _make_foundry_artifact(tmp_path, "NullSettings", meta)
+        fp = parse_foundry_artifact(art)
+        assert fp.compilerVersion == "0.8.20"
+        assert fp.evmVersion == ""
+        assert fp.optimizer.runs == 0
+
+    def test_parse_null_compiler_and_metadata(self, tmp_path):
+        # present-but-null compiler and settings.metadata must not AttributeError
+        meta = {
+            "compiler": None,
+            "language": "Solidity",
+            "settings": {"metadata": None},
+        }
+        art = _make_foundry_artifact(tmp_path, "NullCompiler", meta)
+        fp = parse_foundry_artifact(art)
+        assert fp.compilerVersion == ""
+        assert fp.metadataHashType == ""
+
+    def test_parse_non_utf8_bytes(self, tmp_path):
+        # a non-UTF-8 byte must degrade to empty, not raise UnicodeDecodeError
+        art = tmp_path / "binary.json"
+        art.write_bytes(b"\xff\xfe\x00 not valid utf-8")
+        fp = parse_foundry_artifact(art)
+        assert fp.compilerVersion == ""
+
 
 # ── Hardhat build-info parsing ────────────────────────────────────────────
 
@@ -251,6 +306,72 @@ class TestHardhatBuildInfo:
     def test_parse_invalid_json(self, tmp_path):
         path = tmp_path / "bad.json"
         path.write_text("nope")
+        fps = parse_hardhat_build_info(path)
+        assert fps == []
+
+    def test_parse_null_input(self, tmp_path):
+        # present-but-null input must not AttributeError
+        data = {"solcVersion": "0.8.20", "input": None}
+        path = _make_hardhat_build_info(tmp_path, "nullinput", data)
+        fps = parse_hardhat_build_info(path)
+        assert len(fps) == 1
+        assert fps[0].compilerVersion == "0.8.20"
+        assert fps[0].evmVersion == ""
+
+    def test_parse_null_optimizer(self, tmp_path):
+        # present-but-null optimizer must not AttributeError
+        data = {
+            "solcVersion": "0.8.20",
+            "input": {"settings": {"evmVersion": "paris", "optimizer": None}},
+            "output": {"contracts": {"contracts/A.sol": {"A": {}}}},
+        }
+        path = _make_hardhat_build_info(tmp_path, "nullopt", data)
+        fps = parse_hardhat_build_info(path)
+        assert len(fps) == 1
+        assert fps[0].optimizer.enabled is False
+        assert fps[0].optimizer.runs == 0
+
+    def test_parse_null_output(self, tmp_path):
+        # present-but-null output must not AttributeError
+        data = {
+            "solcVersion": "0.8.20",
+            "input": {"settings": {"evmVersion": "paris"}},
+            "output": None,
+        }
+        path = _make_hardhat_build_info(tmp_path, "nulloutput", data)
+        fps = parse_hardhat_build_info(path)
+        assert len(fps) == 1
+        assert fps[0].compilerVersion == "0.8.20"
+
+    def test_parse_null_contracts_map(self, tmp_path):
+        # present-but-null output.contracts must not AttributeError
+        data = {
+            "solcVersion": "0.8.20",
+            "input": {"settings": {"evmVersion": "paris"}},
+            "output": {"contracts": None},
+        }
+        path = _make_hardhat_build_info(tmp_path, "nullcmap", data)
+        fps = parse_hardhat_build_info(path)
+        assert len(fps) == 1
+        assert fps[0].compilerVersion == "0.8.20"
+
+    def test_parse_null_file_contract_entry(self, tmp_path):
+        # a per-file contract map that is null must be skipped, not TypeError
+        data = {
+            "solcVersion": "0.8.20",
+            "input": {"settings": {"evmVersion": "paris"}},
+            "output": {"contracts": {"contracts/A.sol": None}},
+        }
+        path = _make_hardhat_build_info(tmp_path, "nullfilemap", data)
+        fps = parse_hardhat_build_info(path)
+        # null file map yields no per-contract entry → single input-settings entry
+        assert len(fps) == 1
+        assert fps[0].compilerVersion == "0.8.20"
+
+    def test_parse_non_utf8_bytes(self, tmp_path):
+        # a non-UTF-8 byte must degrade to empty, not raise UnicodeDecodeError
+        path = tmp_path / "binary.json"
+        path.write_bytes(b"\xff\xfe\x00 not valid utf-8")
         fps = parse_hardhat_build_info(path)
         assert fps == []
 

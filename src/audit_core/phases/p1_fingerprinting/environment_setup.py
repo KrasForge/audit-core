@@ -6,12 +6,14 @@ Detects framework, builds, runs tests, collects coverage → environment.json
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
 from pathlib import Path
 
 from audit_core.models import Environment, Optimizer
+from audit_core.redact import redact
 from audit_core.runner import log, run, save_raw, which
 
 PHASE = "1.1"
@@ -50,16 +52,22 @@ def detect_framework(repo: Path, scope_framework: str) -> str:
 
     pkg = repo / "package.json"
     if pkg.exists():
+        # ``errors="replace"`` so a non-UTF8 byte can't raise UnicodeDecodeError;
+        # ``isinstance`` guards so a non-object top level or a ``"dependencies":
+        # null`` value degrades to "unknown" instead of a TypeError. (#1800)
         try:
-            data = json.loads(pkg.read_text())
+            data = json.loads(pkg.read_text(errors="replace"))
+        except (json.JSONDecodeError, OSError, ValueError):
+            data = None
+        if isinstance(data, dict):
+            deps = data.get("dependencies")
+            dev = data.get("devDependencies")
             all_deps = {
-                **data.get("dependencies", {}),
-                **data.get("devDependencies", {}),
+                **(deps if isinstance(deps, dict) else {}),
+                **(dev if isinstance(dev, dict) else {}),
             }
             if "hardhat" in all_deps:
                 return "hardhat"
-        except (json.JSONDecodeError, OSError):
-            pass
 
     return "unknown"
 
@@ -159,9 +167,13 @@ def _foundry_test(env: Environment, repo: Path) -> str:
         passed += int(mp.group(1)) if mp else 0
         failed += int(mf.group(1)) if mf else 0
         skipped += int(ms.group(1)) if ms else 0
-    env.testResults.passed = passed
-    env.testResults.failed = failed
-    env.testResults.skipped = skipped
+    # Accumulate (``+=``) rather than assign so a mixed Foundry+Hardhat repo sums
+    # both toolchains' tallies instead of the second run overwriting the first.
+    # For a single-framework repo the counters start at 0, so this is unchanged.
+    # (#1800)
+    env.testResults.passed += passed
+    env.testResults.failed += failed
+    env.testResults.skipped += skipped
 
     for m_fail in re.finditer(r"\[FAIL[^\]]*\]\s+(\S+)", combined):
         env.testResults.brokenTests.append(m_fail.group(1))
@@ -224,45 +236,57 @@ def _detect_pkg_manager(repo: Path) -> str:
 
 def _hardhat_install(repo: Path) -> None:
     mgr = _detect_pkg_manager(repo)
-    _log(f"{mgr} install")
-    run([mgr, "install"], cwd=repo, timeout=300)
+    _log(f"{mgr} install --ignore-scripts")
+    # --ignore-scripts blocks the target's (untrusted) pre/post-install lifecycle
+    # scripts — a common arbitrary-code-execution vector via a malicious
+    # package.json or any transitive dependency. npm/yarn/pnpm all honour it.
+    # (#1800)
+    run([mgr, "install", "--ignore-scripts"], cwd=repo, timeout=300)
 
 
 def _extract_hardhat_compiler_settings(env: Environment, repo: Path) -> None:
     build_info = repo / "artifacts" / "build-info"
     if build_info.is_dir():
         for bi_file in sorted(build_info.glob("*.json"))[:3]:
+            # ``errors="replace"`` (non-UTF8 build-info) + ``isinstance`` guards
+            # (a null / non-object ``input`` or ``settings``) so a malformed
+            # build-info file is skipped rather than raising past the except. (#1800)
             try:
-                data = json.loads(bi_file.read_text())
-                input_cfg = data.get("input", {})
-                settings = input_cfg.get("settings", {})
-                opt = settings.get("optimizer", {})
+                data = json.loads(bi_file.read_text(errors="replace"))
+            except (json.JSONDecodeError, OSError, ValueError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            input_cfg = data.get("input")
+            settings = input_cfg.get("settings") if isinstance(input_cfg, dict) else None
+            if isinstance(settings, dict):
+                opt = settings.get("optimizer")
+                if not isinstance(opt, dict):
+                    opt = {}
                 env.optimizer.enabled = opt.get("enabled", False)
                 env.optimizer.runs = opt.get("runs", 200)
                 env.viaIR = settings.get("viaIR", False)
 
-                solc_ver = data.get("solcVersion") or data.get(
-                    "solcLongVersion", ""
-                )
-                if solc_ver and solc_ver not in env.compilerVersions:
-                    env.compilerVersions.append(solc_ver.split("+")[0])
-            except (json.JSONDecodeError, OSError):
-                continue
+            solc_ver = data.get("solcVersion") or data.get("solcLongVersion", "")
+            if isinstance(solc_ver, str) and solc_ver and solc_ver not in env.compilerVersions:
+                env.compilerVersions.append(solc_ver.split("+")[0])
 
     if not env.compilerVersions:
         for ext in ("js", "ts", "cjs", "mjs"):
             cfg_file = repo / f"hardhat.config.{ext}"
             if cfg_file.exists():
+                # ``errors="replace"`` so a non-UTF8 config can't raise
+                # UnicodeDecodeError past the ``except OSError``. (#1800)
                 try:
-                    text = cfg_file.read_text()
-                    for m in re.finditer(
-                        r"""version\s*:\s*["'](\d+\.\d+\.\d+)["']""", text
-                    ):
-                        ver = m.group(1)
-                        if ver not in env.compilerVersions:
-                            env.compilerVersions.append(ver)
+                    text = cfg_file.read_text(errors="replace")
                 except OSError:
-                    pass
+                    continue
+                for m in re.finditer(
+                    r"""version\s*:\s*["'](\d+\.\d+\.\d+)["']""", text
+                ):
+                    ver = m.group(1)
+                    if ver not in env.compilerVersions:
+                        env.compilerVersions.append(ver)
 
 
 def _hardhat_build(env: Environment, repo: Path) -> str:
@@ -291,9 +315,12 @@ def _hardhat_test(env: Environment, repo: Path) -> str:
     m_fail = re.search(r"(\d+)\s+failing", combined)
     m_pend = re.search(r"(\d+)\s+pending", combined)
 
-    env.testResults.passed = int(m_pass.group(1)) if m_pass else 0
-    env.testResults.failed = int(m_fail.group(1)) if m_fail else 0
-    env.testResults.skipped = int(m_pend.group(1)) if m_pend else 0
+    # Accumulate (``+=``) so a mixed repo sums Foundry + Hardhat tallies rather
+    # than Hardhat overwriting Foundry's counts. Counters start at 0 for a
+    # single-framework repo, so this is unchanged there. (#1800)
+    env.testResults.passed += int(m_pass.group(1)) if m_pass else 0
+    env.testResults.failed += int(m_fail.group(1)) if m_fail else 0
+    env.testResults.skipped += int(m_pend.group(1)) if m_pend else 0
 
     for m_name in re.finditer(r"^\s+\d+\)\s+(.+)$", combined, re.MULTILINE):
         env.testResults.brokenTests.append(m_name.group(1).strip())
@@ -527,13 +554,29 @@ def _solc_emits_push0(versions: list[str]) -> bool:
     return False
 
 
+def _within(child: Path, parent: Path) -> bool:
+    """True when *child* resolves to a path inside *parent* (blocks ``../``
+    traversal and symlink escapes from an untrusted scope). (#1800)"""
+    try:
+        return child.resolve().is_relative_to(parent.resolve())
+    except (OSError, ValueError):
+        return False
+
+
 def _evm_source_files(repo: Path, scope: dict) -> list[Path]:
     in_scope = scope.get("inScope", [])
     if in_scope:
-        return [
-            repo / f for f in in_scope
-            if str(f).endswith(".sol") and (repo / f).is_file()
-        ]
+        # scope.inScope may be untrusted; keep every entry contained under repo
+        # so an ``../../etc/hosts`` entry can't be read into the chain checks.
+        # (#1800)
+        out: list[Path] = []
+        for f in in_scope:
+            if not str(f).endswith(".sol"):
+                continue
+            cand = repo / f
+            if _within(cand, repo) and cand.is_file():
+                out.append(cand)
+        return out
     files: list[Path] = []
     for d in ("src", "contracts", "solidity", "protocol"):
         sub = repo / d
@@ -597,6 +640,75 @@ def _chain_checks(env: Environment, repo: Path, scope: dict) -> None:
         cc.push0Risk = True
 
 
+# ── untrusted-build safety ──────────────────────────────────────────────────
+# Building/testing the target executes ITS build, test, and dependency scripts
+# on this host — arbitrary code execution with the auditor's environment
+# (`forge test`/`vm.ffi`, `npm` postinstall, `hardhat.config.js`, `build.rs`).
+# The build is therefore gated behind explicit operator consent and, once
+# allowed, runs with a minimized/secret-free environment and forge FFI off.
+# (#1800)
+
+def _untrusted_build_allowed() -> bool:
+    """Whether the operator explicitly opted into building/testing the untrusted
+    target. Off by default; enabled via ``AUDIT_CORE_ALLOW_UNTRUSTED_BUILD``
+    (ideally inside a container/VM/unprivileged sandbox)."""
+    return os.environ.get(
+        "AUDIT_CORE_ALLOW_UNTRUSTED_BUILD", ""
+    ).strip().lower() in ("1", "true", "on", "yes", "allow")
+
+
+# Variables a build toolchain genuinely needs. Everything else in os.environ
+# (ETHERSCAN/GITHUB tokens, private RPC URLs, seed mnemonics, …) is withheld
+# from the untrusted build. run() (runner.py) merges over os.environ, so the
+# only way to *minimize* what a child sees is to narrow os.environ itself for
+# the duration of the executing steps.
+_ENV_KEEP = frozenset({
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "PWD", "TERM",
+    "TMPDIR", "TMP", "TEMP", "TZ", "LANG", "LANGUAGE",
+    # TLS trust stores so dependency downloads can verify certificates
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "CURL_CA_BUNDLE",
+    "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS",
+    # toolchain install roots / caches (locations, not secrets)
+    "FOUNDRY_DIR", "RUSTUP_HOME", "CARGO_HOME", "RUSTUP_TOOLCHAIN",
+    "NVM_DIR", "FNM_DIR", "VOLTA_HOME", "NPM_CONFIG_PREFIX", "NODE_PATH",
+    "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
+})
+# Locale variables (LC_ALL, LC_CTYPE, …) are safe and affect tool output.
+_ENV_KEEP_PREFIX = ("LC_",)
+
+
+def _env_is_safe(name: str) -> bool:
+    return name in _ENV_KEEP or name.startswith(_ENV_KEEP_PREFIX)
+
+
+@contextlib.contextmanager
+def _scrubbed_environ():
+    """Temporarily narrow os.environ to a minimal, secret-free build environment
+    (forge cheatcode FFI forced off, overriding any ``ffi = true`` in the
+    target's foundry.toml), restoring the full environment afterwards. (#1800)"""
+    saved = dict(os.environ)
+    minimal = {k: v for k, v in saved.items() if _env_is_safe(k)}
+    minimal["FOUNDRY_FFI"] = "false"
+    try:
+        os.environ.clear()
+        os.environ.update(minimal)
+        yield
+    finally:
+        os.environ.clear()
+        os.environ.update(saved)
+
+
+def _node_version_key(entry: Path) -> tuple[int, int, int]:
+    """Numeric sort key for a node install dir like ``v20.5.0`` so v20 outranks
+    v8 — a lexicographic ``sorted`` ranked ``v8.17.0`` above ``v20.5.0`` and
+    prepended a stale major to PATH. Non-version names sort last. (#1800)"""
+    m = re.match(r"v?(\d+)\.(\d+)\.(\d+)", entry.name)
+    if not m:
+        return (-1, -1, -1)
+    a, b, c = (int(x) for x in m.groups())
+    return (a, b, c)
+
+
 # ── orchestration ───────────────────────────────────────────────────────────
 
 def run_environment_setup(
@@ -652,7 +764,10 @@ def run_environment_setup(
                     _node_found = True
                     break
             else:
-                versions = sorted(node_mgr_dir.iterdir(), reverse=True)
+                # Sort node versions numerically (v20 > v8), not lexically. (#1800)
+                versions = sorted(
+                    node_mgr_dir.iterdir(), key=_node_version_key, reverse=True
+                )
                 for ver_dir in versions:
                     bin_dir = ver_dir / "bin"
                     if (bin_dir / "npx").exists():
@@ -673,42 +788,74 @@ def run_environment_setup(
         )
         is_soroban = False
 
-    # install dependencies
-    if is_foundry:
-        _foundry_install(repo)
-    if is_hardhat:
-        _hardhat_install(repo)
+    # Building/testing the target executes its (untrusted) build, test, and
+    # dependency scripts on this host. Gate it behind explicit operator consent
+    # (default off) and, when allowed, run every tool with a minimized/secret-
+    # free environment and forge FFI disabled. Raw captures are redacted before
+    # they touch disk. (#1800)
+    want_build = is_foundry or is_hardhat or is_soroban
+    if want_build and not _untrusted_build_allowed():
+        env.notes += (
+            "Untrusted-build execution is DISABLED (default). Building/testing "
+            "the target runs its build, test, and dependency (postinstall) "
+            "scripts on this host with your environment — arbitrary code "
+            "execution. Set AUDIT_CORE_ALLOW_UNTRUSTED_BUILD=1 to opt in, "
+            "ideally inside a container/VM/unprivileged sandbox.\n"
+        )
+    elif want_build:
+        with _scrubbed_environ():
+            # install dependencies (npm lifecycle scripts suppressed)
+            if is_foundry:
+                _foundry_install(repo)
+            if is_hardhat:
+                _hardhat_install(repo)
 
-    # build
-    if is_soroban:
-        save_raw(output_dir, "soroban-build", _soroban_build(env, repo))
-        _extract_soroban_compiler_settings(env, repo)
-    if is_foundry:
-        save_raw(output_dir, "forge-build", _foundry_build(env, repo))
-        _extract_foundry_compiler_settings(env, repo)
-    if is_hardhat:
-        save_raw(output_dir, "hardhat-compile", _hardhat_build(env, repo))
-        _extract_hardhat_compiler_settings(env, repo)
-        if env.framework == "mixed" and not env.buildSuccess:
-            env.buildSuccess = False
+            # build — track each toolchain's result so a mixed repo's
+            # buildSuccess reflects ALL toolchains, not just the last. (#1800)
+            soroban_ok = foundry_ok = hardhat_ok = None
+            if is_soroban:
+                save_raw(output_dir, "soroban-build",
+                         redact(_soroban_build(env, repo)))
+                soroban_ok = env.buildSuccess
+                _extract_soroban_compiler_settings(env, repo)
+            if is_foundry:
+                save_raw(output_dir, "forge-build",
+                         redact(_foundry_build(env, repo)))
+                foundry_ok = env.buildSuccess
+                _extract_foundry_compiler_settings(env, repo)
+            if is_hardhat:
+                save_raw(output_dir, "hardhat-compile",
+                         redact(_hardhat_build(env, repo)))
+                hardhat_ok = env.buildSuccess
+                _extract_hardhat_compiler_settings(env, repo)
+            oks = [ok for ok in (soroban_ok, foundry_ok, hardhat_ok)
+                   if ok is not None]
+            if oks:
+                env.buildSuccess = all(oks)
 
-    # tests
-    if not skip_tests:
-        if is_soroban:
-            save_raw(output_dir, "cargo-test", _soroban_test(env, repo))
-        if is_foundry:
-            save_raw(output_dir, "forge-test", _foundry_test(env, repo))
-        if is_hardhat:
-            save_raw(output_dir, "hardhat-test", _hardhat_test(env, repo))
+            # tests
+            if not skip_tests:
+                if is_soroban:
+                    save_raw(output_dir, "cargo-test",
+                             redact(_soroban_test(env, repo)))
+                if is_foundry:
+                    save_raw(output_dir, "forge-test",
+                             redact(_foundry_test(env, repo)))
+                if is_hardhat:
+                    save_raw(output_dir, "hardhat-test",
+                             redact(_hardhat_test(env, repo)))
 
-    # coverage
-    if not skip_coverage:
-        if is_soroban:
-            save_raw(output_dir, "cargo-tarpaulin", _soroban_coverage(env, repo))
-        elif is_foundry:
-            save_raw(output_dir, "forge-coverage", _foundry_coverage(env, repo))
-        elif is_hardhat:
-            save_raw(output_dir, "hardhat-coverage", _hardhat_coverage(env, repo))
+            # coverage
+            if not skip_coverage:
+                if is_soroban:
+                    save_raw(output_dir, "cargo-tarpaulin",
+                             redact(_soroban_coverage(env, repo)))
+                elif is_foundry:
+                    save_raw(output_dir, "forge-coverage",
+                             redact(_foundry_coverage(env, repo)))
+                elif is_hardhat:
+                    save_raw(output_dir, "hardhat-coverage",
+                             redact(_hardhat_coverage(env, repo)))
 
     # submodule notes
     submodules = provenance.get("submodules", [])
