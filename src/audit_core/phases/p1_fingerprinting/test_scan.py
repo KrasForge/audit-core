@@ -322,10 +322,20 @@ def _normalize_zero_coverage(
     basename so the returned paths line up with ``scope.contracts``. (#1808)"""
     if not scope_contracts:
         return sorted(set(zero_coverage))
-    by_base: dict[str, str] = {}
+    scope_set = set(scope_contracts)
+    # basename → scope path, but only for basenames that are UNIQUE within scope;
+    # an ambiguous basename (``src/v1/Vault.sol`` vs ``src/v2/Vault.sol``) must not
+    # silently misattribute a zero-coverage report to the wrong directory. (#1808)
+    base_counts: dict[str, int] = {}
     for c in scope_contracts:
-        by_base.setdefault(Path(c).name, c)
-    normalized = [by_base.get(Path(z).name, z) for z in zero_coverage]
+        base_counts[Path(c).name] = base_counts.get(Path(c).name, 0) + 1
+    by_base = {Path(c).name: c for c in scope_contracts if base_counts[Path(c).name] == 1}
+    normalized: list[str] = []
+    for z in zero_coverage:
+        if z in scope_set:                       # exact path match wins
+            normalized.append(z)
+        else:                                    # else unique-basename map, or keep as-is
+            normalized.append(by_base.get(Path(z).name, z))
     return sorted(set(normalized))
 
 

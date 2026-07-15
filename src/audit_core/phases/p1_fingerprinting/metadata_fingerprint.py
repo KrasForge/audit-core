@@ -231,6 +231,8 @@ def parse_foundry_artifact(artifact_path: Path) -> ContractMetadataFingerprint:
         data = json.loads(artifact_path.read_text())
     except (json.JSONDecodeError, UnicodeDecodeError, OSError):
         return fp
+    if not isinstance(data, dict):
+        return fp
 
     # rawMetadata is a JSON string
     raw_meta = data.get("rawMetadata") or data.get("metadata")
@@ -238,6 +240,9 @@ def parse_foundry_artifact(artifact_path: Path) -> ContractMetadataFingerprint:
         try:
             meta = json.loads(raw_meta)
         except json.JSONDecodeError:
+            meta = {}
+        # a scalar rawMetadata (e.g. "123") parses to a non-dict — coerce to {}
+        if not isinstance(meta, dict):
             meta = {}
     elif isinstance(raw_meta, dict):
         meta = raw_meta
@@ -274,6 +279,8 @@ def parse_hardhat_build_info(build_info_path: Path) -> list[ContractMetadataFing
     try:
         data = json.loads(build_info_path.read_text())
     except (json.JSONDecodeError, UnicodeDecodeError, OSError):
+        return results
+    if not isinstance(data, dict):
         return results
 
     solc_version = data.get("solcVersion", "")

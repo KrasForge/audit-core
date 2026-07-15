@@ -163,28 +163,31 @@ def _setup_fixture(tmp_path: Path) -> Path:
     return tmp_path
 
 
-def test_run_match_with_baked_regeneration(tmp_path: Path, monkeypatch) -> None:
+def test_run_records_both_fingerprints_no_false_match(tmp_path: Path, monkeypatch) -> None:
+    # regeneratedVkHash (VK JSON canonical hash) and deployedVkHash (verifier
+    # constants hash) are different domains and can never be byte-equal even for a
+    # genuine match, so the offline path records both as independent fingerprints
+    # and reports vkMatch as "unknown" rather than a spurious verdict. (#1835 re-review)
     _setup_fixture(tmp_path)
     monkeypatch.setattr(zkp, "toolchain_available", lambda **_: True)
-    # Regeneration yields exactly the deployed verifier's VK hash → match.
-    deployed = deployed_vk_hash(_VERIFIER_SOL)
-    monkeypatch.setattr(zkp, "_regenerate_vk", lambda *a, **k: deployed)
+    monkeypatch.setattr(zkp, "_regenerate_vk", lambda *a, **k: "a" * 64)
     monkeypatch.setattr(zkp, "_verify_ceremony", lambda *a, **k: True)
     monkeypatch.setattr(zkp, "_find_zkey", lambda *a, **k: tmp_path / "final.zkey")
 
     prov = run_zk_provenance(tmp_path)
 
     assert prov.degraded is False
-    assert prov.regeneratedVkHash == deployed
-    assert prov.deployedVkHash == deployed
-    assert prov.vkMatch is True
+    assert prov.regeneratedVkHash == "a" * 64
+    assert prov.deployedVkHash != "unknown"
+    assert prov.vkMatch == "unknown"      # not a false mismatch, not a false match
     assert prov.ceremonyVerified is True
 
 
-def test_run_injected_mismatch(tmp_path: Path, monkeypatch) -> None:
+def test_run_reproduced_vk_does_not_emit_false_mismatch(tmp_path: Path, monkeypatch) -> None:
+    # Even when the regenerated hash differs from the deployed one, the cross-domain
+    # comparison must not be reported as a MISMATCH (the pre-fix false negative).
     _setup_fixture(tmp_path)
     monkeypatch.setattr(zkp, "toolchain_available", lambda **_: True)
-    # Regeneration yields a DIFFERENT key than the deployed verifier → mismatch.
     monkeypatch.setattr(zkp, "_regenerate_vk", lambda *a, **k: "0" * 64)
     monkeypatch.setattr(zkp, "_verify_ceremony", lambda *a, **k: True)
     monkeypatch.setattr(zkp, "_find_zkey", lambda *a, **k: tmp_path / "final.zkey")
@@ -192,7 +195,7 @@ def test_run_injected_mismatch(tmp_path: Path, monkeypatch) -> None:
     prov = run_zk_provenance(tmp_path)
 
     assert prov.degraded is False
-    assert prov.vkMatch is False
+    assert prov.vkMatch == "unknown"      # was a false `False` before the fix
     assert prov.regeneratedVkHash != prov.deployedVkHash
 
 
@@ -318,8 +321,9 @@ def test_run_uses_toolchain_to_reproduce_vk_end_to_end(tmp_path: Path, monkeypat
 
     assert prov.degraded is False
     assert prov.regeneratedVkHash != "unknown"
-    # deployed key differs from the faked circuit VK → a real, non-unknown verdict.
-    assert prov.vkMatch is False
+    # both fingerprints are recorded; the cross-domain comparison is reported as
+    # "unknown" (not a spurious mismatch). (#1835 re-review)
+    assert prov.vkMatch == "unknown"
 
 
 # ── _verify_ceremony: "ZKey Ok" marker is load-bearing (LOW-MED #1835) ───────

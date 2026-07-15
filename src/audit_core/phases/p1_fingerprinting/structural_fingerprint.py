@@ -637,17 +637,19 @@ def _bytecode_from_artifact_data(data: dict) -> str:
     Factored out of :func:`extract_bytecode_from_foundry_artifact` so the
     orchestrator can reuse a single parse of each artifact. (#1777)
     """
-    # Foundry: deployedBytecode.object or bytecode.object
+    # Foundry: deployedBytecode.object or bytecode.object. Require a str so a
+    # malformed artifact with a non-string ``object`` (e.g. a number/list) is
+    # treated as absent rather than returned into disassemble()/_is_empty_bytecode.
     deployed = data.get("deployedBytecode", {})
     if isinstance(deployed, dict):
         obj = deployed.get("object", "")
-        if obj:
+        if isinstance(obj, str) and obj:
             return obj
 
     bytecode = data.get("bytecode", {})
     if isinstance(bytecode, dict):
         obj = bytecode.get("object", "")
-        if obj:
+        if isinstance(obj, str) and obj:
             return obj
 
     return ""

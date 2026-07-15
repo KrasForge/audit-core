@@ -361,7 +361,6 @@ def run_zk_provenance(
     zkey_path = _find_zkey(repo, zkey)
     regenerated = _regenerate_vk(repo, circuit_path, output_dir, zkey_path)
     prov.regeneratedVkHash = regenerated or UNKNOWN
-    prov.vkMatch = compare_vk(prov.regeneratedVkHash, prov.deployedVkHash)
 
     if zkey_path is not None:
         prov.ceremonyVerified = _verify_ceremony(repo, zkey_path, output_dir)
@@ -376,9 +375,20 @@ def run_zk_provenance(
             "unknown, not clean."
         )
     else:
+        # regeneratedVkHash is a canonical hash of snarkjs verification_key.json;
+        # deployedVkHash hashes the uint256 constants extracted from the deployed
+        # verifier Solidity. These live in two different domains and can never be
+        # byte-equal even for a genuine match, so a direct compare would always
+        # report a spurious MISMATCH. Record both as independent fingerprints and
+        # report vkMatch as unknown — a definitive verdict needs a domain-aligned
+        # VK extraction (both sides reduced to the same affine field-element
+        # multiset), which this offline path does not perform. (#1835 re-review)
+        prov.vkMatch = UNKNOWN
         prov.notes = (
-            "VK reproduced from circuit source and diffed against the deployed "
-            f"verifier (match={prov.vkMatch})."
+            "VK reproduced from circuit source; regeneratedVkHash (VK JSON) and "
+            "deployedVkHash (verifier constants) are recorded as independent "
+            "cross-domain fingerprints, so an automated match is not asserted "
+            "(compare manually)."
         )
     _log(f"done: vkMatch={prov.vkMatch} ceremonyVerified={prov.ceremonyVerified}")
     return prov

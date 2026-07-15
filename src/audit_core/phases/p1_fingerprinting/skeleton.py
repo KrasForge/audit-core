@@ -304,9 +304,12 @@ def run_skeleton(repo: Path, scope: dict | None = None) -> dict:
         orig_lines += o_lines
         skel_lines += s_lines
         # ``functions`` = the number of member bodies actually elided (each renders
-        # as ``{ /* … */ }``); bodyless interface/trait stubs and function-type
-        # state variables keep their ``;`` and are never elided, so they don't count.
-        n_funcs = skel.count("{ /*")
+        # as ``{ /* N lines */ }`` or ``{ /* … */ }``); bodyless interface/trait
+        # stubs and function-type state variables keep their ``;`` and are never
+        # elided, so they don't count. Match the exact rendered marker rather than
+        # the ``{ /*`` prefix, which a retained struct/enum whose body opens with a
+        # block comment would otherwise inflate.
+        n_funcs = len(re.findall(r"\{ /\* (?:\d+ lines|…) \*/ \}", skel))
         files.append({
             "path": rel.as_posix(),
             "contracts": _declarations(src, lang),

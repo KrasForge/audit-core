@@ -357,17 +357,32 @@ def _extract_enum_variants(text: str, start: int) -> list[str]:
                 break
         body_chars.append(ch)
         i += 1
-    body = "".join(body_chars)
+    body = "\n".join(line.split("//")[0] for line in "".join(body_chars).splitlines())
+    # Split on *top-level* commas only, so a comma inside a tuple/struct payload
+    # (``A(u32, u64, u128)`` / ``B { a: T, b: U }``) is not mistaken for a variant
+    # separator — otherwise the interior fields leak as spurious variants.
+    segments: list[str] = []
+    buf: list[str] = []
+    nest = 0
+    for ch in body:
+        if ch in "([{":
+            nest += 1
+        elif ch in ")]}":
+            nest = max(0, nest - 1)
+        if ch == "," and nest == 0:
+            segments.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+    segments.append("".join(buf))
     variants: list[str] = []
-    for line in body.splitlines():
-        line = line.split("//")[0]
-        for segment in line.split(","):
-            segment = segment.strip()
-            if not segment or segment.startswith("#"):
-                continue
-            name = segment.split("(")[0].split("{")[0].strip()
-            if name and name.isidentifier():
-                variants.append(name)
+    for segment in segments:
+        segment = segment.strip()
+        if not segment or segment.startswith("#"):
+            continue
+        name = segment.split("(")[0].split("{")[0].strip()
+        if name and name.isidentifier():
+            variants.append(name)
     return variants
 
 

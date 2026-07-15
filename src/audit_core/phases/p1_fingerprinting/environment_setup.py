@@ -672,6 +672,11 @@ _ENV_KEEP = frozenset({
     "FOUNDRY_DIR", "RUSTUP_HOME", "CARGO_HOME", "RUSTUP_TOOLCHAIN",
     "NVM_DIR", "FNM_DIR", "VOLTA_HOME", "NPM_CONFIG_PREFIX", "NODE_PATH",
     "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
+    # proxy / ssh-agent so dependency fetch still works behind a corporate proxy
+    # or for git+ssh deps when the operator has opted into the untrusted build;
+    # these are connectivity locations (a socket path / proxy host), not keys.
+    "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
+    "http_proxy", "https_proxy", "no_proxy", "SSH_AUTH_SOCK",
 })
 # Locale variables (LC_ALL, LC_CTYPE, …) are safe and affect tool output.
 _ENV_KEEP_PREFIX = ("LC_",)

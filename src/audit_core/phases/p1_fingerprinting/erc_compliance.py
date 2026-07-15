@@ -467,8 +467,47 @@ def _inherits_base(source: str) -> bool:
     Per-file analysis can't resolve base contracts, so ``contract Foo is ERC721``
     means the required selectors/events may simply be inherited (the common
     OpenZeppelin case) rather than genuinely absent. (#1814)
+
+    But inheriting *only* non-interface mixins (Ownable/Pausable/AccessControl/…)
+    cannot supply a token's selectors/events, so those must not excuse an absent
+    interface — otherwise ``contract T is Ownable`` with no transfer/Transfer is
+    falsely reported conformant. We therefore require at least one base that is
+    not a known mixin (a base that *could* be the standard's implementation).
     """
-    return bool(re.search(r"\bcontract\s+\w+\s+is\b[^{;]*\{", source))
+    return any(not _is_mixin_base(b) for b in _base_names(source))
+
+
+# OZ (and common) mixins that add roles/guards/upgradeability but never provide
+# a token's ERC-20/721/1155 selectors or events. The ``Upgradeable`` suffix is
+# stripped before lookup so the upgradeable variants match too.
+_KNOWN_MIXIN_BASES = frozenset({
+    "ownable", "ownable2step", "pausable", "accesscontrol",
+    "accesscontrolenumerable", "accesscontroldefaultadminrules",
+    "reentrancyguard", "reentrancyguardtransient", "context", "initializable",
+    "uupsupgradeable", "erc1967upgrade", "multicall", "multicallable",
+    "eip712", "nonces", "erc2771context", "erc165", "erc165storage",
+    "votes", "timelockcontroller", "pullpayment", "escrow",
+})
+
+
+def _is_mixin_base(name: str) -> bool:
+    return name.lower().removesuffix("upgradeable") in _KNOWN_MIXIN_BASES
+
+
+def _base_names(source: str) -> list[str]:
+    """Extract the inherited base contract names from every ``contract X is …``
+    clause (constructor args stripped, ``A.B`` reduced to ``B``)."""
+    names: list[str] = []
+    for m in re.finditer(r"\bcontract\s+\w+\s+is\b([^{;]*)\{", source):
+        clause = re.sub(r"\([^)]*\)", "", m.group(1))  # drop constructor args
+        for part in clause.split(","):
+            part = part.strip()
+            if not part:
+                continue
+            ident = part.split()[0].split(".")[-1]
+            if ident:
+                names.append(ident)
+    return names
 
 
 def build_erc_conformance(

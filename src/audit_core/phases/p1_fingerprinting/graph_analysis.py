@@ -98,15 +98,23 @@ def parse_dot(content: str) -> list[tuple[str, str]]:
             seen.add((src, tgt))
             edges.append((src, tgt))
 
-    # A node token is a quoted string ("A.b") or an unquoted identifier (A.b).
-    _node = r'(?:"[^"]+"|[\w][\w.]*)'
-    _chain_re = re.compile(_node + r'(?:\s*->\s*' + _node + r')+')
-    _node_re = re.compile(_node)
-    for chain in _chain_re.finditer(content):
-        raw = _node_re.findall(chain.group(0))
-        nodes = [n[1:-1] if n.startswith('"') else n for n in raw]
-        for src, tgt in zip(nodes, nodes[1:], strict=False):
-            _add(src, tgt)
+    # Tokenize as a stream of atomic tokens: a quoted string is matched whole
+    # (so a ``->`` inside quotes is consumed and never re-scanned), then arrows,
+    # then unquoted identifiers. A regex ``finditer`` over a chain pattern would
+    # restart *inside* a quoted label containing `` -> `` and emit a phantom edge.
+    _token_re = re.compile(r'"[^"]+"|->|[\w][\w.]*')
+    prev: str | None = None
+    pending_arrow = False
+    for m in _token_re.finditer(content):
+        tok = m.group(0)
+        if tok == "->":
+            pending_arrow = True
+            continue
+        node = tok[1:-1] if tok[0] == '"' else tok
+        if prev is not None and pending_arrow:
+            _add(prev, node)
+        prev = node
+        pending_arrow = False
     return edges
 
 

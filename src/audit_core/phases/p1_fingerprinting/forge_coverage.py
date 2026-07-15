@@ -295,10 +295,12 @@ def find_untested_critical_paths(
         elif target in low_branch_set:
             critical.append(f"{target} (low branch coverage, high-priority target)")
 
-    # From lifecycle — untested lifecycle transitions
+    # From lifecycle — untested lifecycle transitions. Post-#1766 the source
+    # paths live in ``files`` (entryFunctions holds function names); fall back to
+    # entryFunctions for the pre-#1766 artifact shape.
     for lc in attack_surface.get("lifecycle", []):
         state = lc.get("state", "")
-        for fn_path in lc.get("entryFunctions", []):
+        for fn_path in (lc.get("files") or lc.get("entryFunctions", [])):
             if fn_path in uncovered_set:
                 critical.append(f"{state} lifecycle ({fn_path}, zero coverage)")
 

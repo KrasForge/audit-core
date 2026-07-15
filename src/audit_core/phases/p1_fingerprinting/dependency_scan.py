@@ -430,7 +430,11 @@ _ALWAYS_PRUNE_DIRS = frozenset({"node_modules", "target", ".git", ".hg", ".svn"}
 # ``_collect_source_files`` already discards — pruning them is result-identical
 # but avoids descending the tree. Foundry's ``lib/`` is pruned at the repo root
 # only (a nested ``lib/`` may hold real library contracts).
-_SOL_PRUNE_DIRS = _ALWAYS_PRUNE_DIRS | {
+# ``target`` is a Rust/Cargo build-dir concept that never holds ``.sol``; a repo
+# with a developer-named ``target/`` source dir may legitimately hold in-scope
+# Solidity, so it is excluded from the .sol prune set (the Rust/.rs sweeps keep
+# their own ``target`` guard).
+_SOL_PRUNE_DIRS = (_ALWAYS_PRUNE_DIRS - {"target"}) | {
     "test", "tests", "mock", "mocks", "script", "scripts",
 }
 
