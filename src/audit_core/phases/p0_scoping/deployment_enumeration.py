@@ -58,7 +58,7 @@ _ADDR_WORD_RE = re.compile(r"0x0{24}([a-fA-F0-9]{40})")
 # Common EVM chain-id → canonical name, so broadcast artifacts (which record a
 # numeric chainId) group under the same chain the client named in scope.
 _CHAIN_NAMES: dict[str, str] = {
-    "1": "ethereum", "10": "optimism", "56": "bnb", "100": "gnosis",
+    "1": "ethereum", "10": "optimism", "56": "bsc", "100": "gnosis",
     "137": "polygon", "8453": "base", "42161": "arbitrum",
     "43114": "avalanche", "534352": "scroll", "324": "zksync",
     "59144": "linea", "11155111": "sepolia",

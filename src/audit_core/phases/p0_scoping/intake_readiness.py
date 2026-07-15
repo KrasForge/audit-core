@@ -166,6 +166,13 @@ def _has_spec(repo: Path) -> bool:
     for pat in _SPEC_GLOBS:
         if any(repo.glob(pat)) or any(repo.glob(f"**/{pat}")):
             return True
+    # A top-level markdown whose name reads like a spec (Architecture.md,
+    # Design.md, Protocol.md …) counts too — the case-sensitive globs above only
+    # catch ``spec*``/``SPEC*``/``whitepaper*``, so apply the same semantic,
+    # case-insensitive name match used for docs/ to the repo root as well.
+    for md in repo.glob("*.md"):
+        if md.is_file() and _SPEC_DOC_NAME_RE.search(md.stem):
+            return True
     docs = repo / "docs"
     if docs.is_dir():
         for md in _walk_suffix(docs, ".md"):
@@ -291,12 +298,13 @@ _TAG_RE = re.compile(r"(?:^|[\-_/])v?\d+(?:[.\-]\w+)*$")
 def _locked_commit(scope: dict) -> bool:
     target = _as_dict(_as_dict(scope).get("target"))
     commit = _as_str(target.get("commit")).strip().lower()
-    if not commit or commit in _MOVING_REFS:
-        return False
-    # A real SHA (7..64 hex) or an explicit tag — in the commit field or the
-    # branch field — counts as locked.
-    if _SHA_RE.fullmatch(commit) or _TAG_RE.search(commit):
-        return True
+    # A real SHA (7..64 hex) or an explicit tag in the commit field locks it.
+    if commit and commit not in _MOVING_REFS:
+        if _SHA_RE.fullmatch(commit) or _TAG_RE.search(commit):
+            return True
+    # Otherwise fall back to the branch field — a version/release tag there pins
+    # an exact revision just as a SHA does, and must be honoured even when the
+    # commit field is empty or holds a moving ref (main/master/HEAD/latest).
     branch = _as_str(target.get("branch")).strip().lower()
     return bool(_TAG_RE.search(branch))
 

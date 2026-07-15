@@ -174,3 +174,26 @@ def test_render_segment_column_labeled_review_days() -> None:
     est.segments = [EffortSegment(name="core", nsloc=100, auditorDays=0.2)]
     md = render("effort-estimate.json", est.to_dict())
     assert "Review-days" in md  # segment column header, hyphenated
+
+
+# ── regression: no-fingerprint empty pre-scan must not false-PASS (phase-0 review) ──
+
+
+def test_empty_prescan_no_fingerprint_with_window_is_unknown(tmp_path: Path) -> None:
+    # inScope paths that don't resolve AND no Phase-1 fingerprint → 0 review-days.
+    # With a real engagement window the gate previously PASSed on 0 calendar-days
+    # (a self-contradictory green-light); it must now be "unknown".
+    scope = {
+        "inScope": ["src/DoesNotExist.sol"],
+        "engagement": {"startDate": "2026-07-01", "endDate": "2026-07-30"},
+    }
+    est = run_effort_estimate(tmp_path, scope)
+    assert est.reviewDaysTotal == 0
+    assert est.coverageGate == "unknown"
+    assert any("no reviewable code" in lev for lev in est.levers)
+
+
+def test_empty_prescan_no_scope_files_no_window_stays_unknown(tmp_path: Path) -> None:
+    # Genuinely empty scope with no window → unknown (unchanged behavior).
+    est = run_effort_estimate(tmp_path, {"inScope": []})
+    assert est.coverageGate == "unknown"

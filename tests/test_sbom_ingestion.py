@@ -318,3 +318,20 @@ def test_submodule_status_raw_output_persisted(
     assert "lib/oz" in saved.read_text()
     # The SHA is still parsed into the pin (behaviour unchanged).
     assert any(p.version == "1234abcd" for p in pins)
+
+
+# ── regression: partial numeric npm versions float (phase-0 review) ──────────
+
+
+def test_partial_npm_version_flagged_unpinned(tmp_path: Path) -> None:
+    # npm treats "1" as >=1.0.0 <2.0.0 and "1.2" as >=1.2.0 <1.3.0 — both float,
+    # so they must be reported unpinned, not silently recorded as exact pins.
+    _write(tmp_path / "package.json",
+           '{"dependencies": {"foo": "1", "bar": "1.2", "baz": "1.2.3"}}')
+    pins, unpinned = parse_package_json(tmp_path)
+    unpinned_names = {u.name for u in unpinned}
+    assert "foo" in unpinned_names
+    assert "bar" in unpinned_names
+    # a full major.minor.patch is a genuine pin and must NOT be flagged
+    assert "baz" not in unpinned_names
+    assert "baz" in {p.name for p in pins}

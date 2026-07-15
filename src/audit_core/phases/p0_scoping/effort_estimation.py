@@ -428,7 +428,28 @@ def run_effort_estimate(
         overhead=overhead,
     )
 
-    if est.coverageGate == "unknown":
+    # A zero-work "pass" is a self-contradictory false green-light: when the
+    # pre-scan resolved no reviewable code AND no Phase 1 fingerprint supplied a
+    # count, calendar-days is 0 and the gate PASSes against any window even
+    # though the scope declares files we simply failed to measure. Force the gate
+    # to "unknown" so the engagement isn't silently cleared (mirrors the
+    # fingerprint-path guard, #1745).
+    if (est.coverageGate == "pass" and est.nslocTotal <= 0
+            and est.nslocSource != "fingerprint"):
+        declared = [s for s in (scope.get("inScope") or []) if isinstance(s, str)]
+        if declared:
+            est.coverageGate = "unknown"
+            est.levers.append(
+                f"pre-scan resolved no reviewable code although scope declares "
+                f"{len(declared)} in-scope path(s) and no Phase 1 fingerprint was "
+                f"supplied — cannot gate coverage; resolve the scope paths or run "
+                f"Phase 1 first"
+            )
+
+    if est.coverageGate == "unknown" and est.windowBusinessDays <= 0:
+        # "unknown" specifically because no engagement window was set (the
+        # zero-work case above sets "unknown" while a window exists and carries
+        # its own explanatory lever, so don't mislabel it here).
         est.levers.append(
             "no engagement window — set engagement.startDate/endDate to gate")
     elif est.coverageGate == "fail":

@@ -91,9 +91,13 @@ def verify_commit(repo: Path, expected_commit: str) -> tuple[bool, str]:
     if result.returncode != 0:
         return False, ""
     actual = result.stdout.strip()
-    if not expected_commit:
+    expected = expected_commit.strip()
+    if not expected:
         return False, actual  # no expectation → nothing was verified
-    verified = actual.lower().startswith(expected_commit.lower())
+    # ``actual`` is stripped above; strip ``expected`` too so a pinned commit
+    # carrying trailing whitespace/newline in scope.json doesn't break the
+    # prefix match and raise a false "unverified" against a HEAD that matches.
+    verified = actual.lower().startswith(expected.lower())
     return verified, actual
 
 
@@ -104,8 +108,8 @@ def _commit_status(expected_commit: str, actual: str, verified: bool) -> str:
     ``verified`` when a pinned commit matched HEAD, ``unverified`` when a commit
     was expected but could not be confirmed (mismatch, or HEAD unresolved). (#1750)
     """
-    if not expected_commit:
-        return "not-checked"
+    if not expected_commit.strip():
+        return "not-checked"  # no (or whitespace-only) pin → nothing to check
     if not actual:
         return "unverified"  # expected a commit but git could not resolve HEAD
     return "verified" if verified else "unverified"
@@ -309,7 +313,11 @@ def _find_soroban_workspace(repo: Path) -> Path:
     """Locate the Cargo workspace root containing soroban-sdk."""
     for cargo in repo.rglob("Cargo.toml"):
         rel = str(cargo.relative_to(repo))
-        if any(part in rel for part in ("target/", ".cargo/", "node_modules/")):
+        # Component match (not substring) so a legitimate member dir whose name
+        # merely ends in one of these (e.g. ``build-target/``) isn't skipped and
+        # the workspace root mis-resolved to ``repo``.
+        parts = {p.lower() for p in Path(rel).parts}
+        if parts & {"target", ".cargo", "node_modules"}:
             continue
         try:
             text = cargo.read_text(errors="replace")
@@ -378,8 +386,11 @@ def verify_deployed_bytecode(
                 return False, "stellar-cli not found — cannot verify on-chain WASM"
             fetched = True
             for label, addr in addrs.items():
+                # The address comes from untrusted scope.json; pass it as an
+                # attached ``--id=<value>`` so a token like ``--help`` can't be
+                # parsed as a separate flag — mirrors the EVM ``cast code`` path.
                 result = _run(
-                    ["stellar", "contract", "info", "--id", str(addr)],
+                    ["stellar", "contract", "info", f"--id={addr}"],
                     cwd=repo, timeout=30,
                 )
                 if result.returncode != 0 or not result.stdout.strip():

@@ -41,8 +41,11 @@ _PROTOCOL_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
         re.IGNORECASE,
     )),
     ("lending", re.compile(
-        r"ILendingPool|IPool|borrow|repay|liquidat|collateral|healthFactor"
-        r"|CDP|debtToken|aToken|cToken|comptroller",
+        # ``IPool(?!Manager)`` so Aave's ``IPool``/``IPoolAddressesProvider``
+        # still hit, but Uniswap-v4 ``IPoolManager`` (an AMM, matched below)
+        # does not spuriously accrue lending hits.
+        r"ILendingPool|IPool(?!Manager)|borrow|repay|liquidat|collateral"
+        r"|healthFactor|CDP|debtToken|aToken|cToken|comptroller",
         re.IGNORECASE,
     )),
     ("aggregator-router", re.compile(
@@ -260,7 +263,11 @@ def detect_selection_criteria(repo: Path, scope: dict) -> SelectionCriteria:
     files = _resolve_source_files(repo, scope)
     zk_pat = re.compile(
         r"Verifier|snark|plonk|groth16|circom|zk[_-]?proof"
-        r"|FixedPoint|WAD|RAY|mulDiv|PRBMath|SignedMath|FullMath",
+        # WAD/RAY are short all-caps fixed-point unit names; anchor them on word
+        # boundaries so the ``ray`` inside the ubiquitous word ``array`` (and
+        # ``wad`` inside e.g. ``downward``) can't force a false ``zkOrMathHeavy``
+        # — which doubles the effort estimate downstream.
+        r"|FixedPoint|\bWAD\b|\bRAY\b|mulDiv|PRBMath|SignedMath|FullMath",
         re.IGNORECASE,
     )
     for f in files:

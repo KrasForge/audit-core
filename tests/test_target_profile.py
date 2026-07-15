@@ -460,3 +460,39 @@ def test_render_scope() -> None:
     assert "UUPS" in md
     assert "src/A.sol" in md
     assert "no flash loans" in md
+
+
+# ── regression: short unit-name regexes must not substring-match (phase-0 review) ──
+
+
+def test_zk_math_heavy_not_triggered_by_array(tmp_path: Path) -> None:
+    # The ``RAY`` fixed-point unit is anchored on word boundaries, so the ``ray``
+    # inside the ubiquitous word ``array`` must NOT force a false zkOrMathHeavy
+    # (which doubles the effort estimate downstream).
+    _write(tmp_path / "src" / "Plain.sol",
+           "contract C { uint256[] memory array; function f() public {} }")
+    crit = detect_selection_criteria(tmp_path, {"inScope": ["src/Plain.sol"]})
+    assert crit.zkOrMathHeavy is False
+
+
+def test_zk_math_heavy_still_detects_ray_constant(tmp_path: Path) -> None:
+    _write(tmp_path / "src" / "Math.sol",
+           "contract C { uint256 constant RAY = 1e27; }")
+    crit = detect_selection_criteria(tmp_path, {"inScope": ["src/Math.sol"]})
+    assert crit.zkOrMathHeavy is True
+
+
+def test_pool_manager_not_classified_as_lending(tmp_path: Path) -> None:
+    # Uniswap-v4 ``IPoolManager`` is an AMM, not lending — the ``IPool`` lending
+    # signal must not substring-match it.
+    _write(tmp_path / "src" / "Hook.sol",
+           "import {IPoolManager} from 'v4-core/IPoolManager.sol';\n"
+           "contract H { IPoolManager pm; function beforeSwap() external {} }")
+    assert detect_protocol_type(tmp_path, {"inScope": ["src/Hook.sol"]}) == "amm"
+
+
+def test_aave_ipool_still_classified_as_lending(tmp_path: Path) -> None:
+    _write(tmp_path / "src" / "Lend.sol",
+           "import {IPool} from 'aave/IPool.sol';\n"
+           "contract L { IPool pool; function borrow() external {} }")
+    assert detect_protocol_type(tmp_path, {"inScope": ["src/Lend.sol"]}) == "lending"
