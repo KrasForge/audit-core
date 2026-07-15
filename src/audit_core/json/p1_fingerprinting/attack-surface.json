@@ -16,6 +16,9 @@
   "encodingRisks": [
     { "pattern": "", "files": [] }
   ],
+  "livenessDeps": [
+    { "actor": "", "files": [], "impact": "" }
+  ],
   "attackSurface": [
     { "target": "", "priority": "", "rationale": "" }
   ],

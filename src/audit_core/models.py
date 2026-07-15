@@ -1109,6 +1109,19 @@ class TimingDependency:
 
 
 @dataclass
+class LivenessDependency:
+    """Q15: an off-chain actor the protocol depends on being *alive* (and acting
+    honestly-in-time) for correctness or solvency — keepers, liquidators,
+    relayers, oracle updaters, the L2 sequencer, guardians, epoch crankers.
+
+    Distinct from Q3 trust boundaries ("who is trusted to be honest") — this is
+    "who is trusted to be *available*", and what breaks if they are not."""
+    actor: str = ""
+    files: list[str] = field(default_factory=list)
+    impact: str = ""
+
+
+@dataclass
 class ErrorHandlingIssue:
     pattern: str = ""
     files: list[str] = field(default_factory=list)
@@ -1152,6 +1165,7 @@ class AttackSurface(_Artefact):
     invariants: list[str] = field(default_factory=list)
     errorHandling: list[ErrorHandlingIssue] = field(default_factory=list)
     encodingRisks: list[EncodingRisk] = field(default_factory=list)
+    livenessDeps: list[LivenessDependency] = field(default_factory=list)
     attackSurface: list[AttackSurfaceEntry] = field(default_factory=list)
     testCoverage: CoverageAnalysis = field(default_factory=CoverageAnalysis)
     questionsAnswered: int = 0
