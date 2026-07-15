@@ -119,6 +119,32 @@ def _tuple_elem_name(elem: str) -> str:
     return toks[-1] if toks else ""
 
 
+def _field_value(text: str, start: int) -> str:
+    """Value of a ``field:`` struct entry beginning at offset *start*.
+
+    ``_MIN_OUT_FIELD_RE``'s value group (``[^,)}\\n]+``) stops at the first
+    ``)``/``,``, so a value that nests them — ``amountOutMinimum: max(1,
+    quoter.quoteExactInputSingle(qp))`` — is truncated to ``max(1`` and its spot
+    read is lost. This scan is paren/bracket-aware: it consumes balanced
+    ``()``/``[]``/``{}`` and only ends at a **top-level** ``,``, ``)``, ``}`` or
+    newline, so the whole field value (including a spot read past an inner comma)
+    is returned. For a flat value it matches the regex exactly.
+    """
+    depth, j, n = 0, start, len(text)
+    while j < n:
+        c = text[j]
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            if depth == 0:
+                break
+            depth -= 1
+        elif depth == 0 and c in ",\n":
+            break
+        j += 1
+    return text[start:j]
+
+
 @dataclass(frozen=True)
 class SlippageIssue:
     """A swap whose minimum-out bound is derived from a manipulable spot read."""
@@ -266,7 +292,10 @@ def _bound_is_spoofable(
     read — a user parameter, a stored config, an oracle-anchored value — return
     ``False``. An inline spot read, a local variable that resolves to a
     spot-derived assignment in ``[lo, hi)``, or a call to a local helper that
-    reads a spot source, returns ``True``.
+    reads a spot source, returns ``True``. An inline *arithmetic* bound with no
+    call (``amtIn * r1 / r0`` used directly at the sink) is resolved the same
+    way the named-local ``minOut = amtIn * r1 / r0`` form is — each identifier
+    it reads is checked for a spot source.
     """
     expr = expr.strip()
     if not expr or expr == "0":
@@ -283,6 +312,15 @@ def _bound_is_spoofable(
         # minOut = amountIn * a / r0``) or a forwarding helper. Oracle-anchored
         # chains resolve to a non-spot source and stay quiet.
         return _rhs_is_spot(rhs, text, lo, hi, funcs, 1, {m.group(1)})
+    # Inline arithmetic bound: not a call and not a plain handle, so neither
+    # branch above resolves it — ``swapExactTokensForTokens(amtIn, amtIn * r1 /
+    # r0, ...)`` with ``(uint112 r0, uint112 r1,) = pair.getReserves()`` sits
+    # directly at the sink. It is spot-derived exactly as the named-local
+    # ``minOut = amtIn * r1 / r0`` form is, so run each identifier it reads
+    # through the same one-hop resolver (an oracle-anchored arithmetic bound
+    # resolves to a non-spot source and stays quiet).
+    if "(" not in expr:
+        return _rhs_is_spot(expr, text, lo, hi, funcs, 0, set())
     return False
 
 
@@ -332,7 +370,10 @@ def find_slippage_issues(sources: list[tuple[str, str]]) -> list[SlippageIssue]:
 
         # Named minimum-out struct fields (Uniswap V3-style params).
         for m in _MIN_OUT_FIELD_RE.finditer(text):
-            field, value = m.group(1), m.group(2)
+            # Re-extract the value paren-aware from the group-2 offset: the regex
+            # value group truncates at the first ``)``/``,``, dropping a spot
+            # read nested past an inner comma (``max(1, quoteExactInput(qp))``).
+            field, value = m.group(1), _field_value(text, m.start(2))
             func_start = max(text.rfind("function", 0, m.start()), 0)
             line = _line_of(text, m.start())
             if (line, "field") in seen:

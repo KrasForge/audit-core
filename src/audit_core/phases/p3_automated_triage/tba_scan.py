@@ -24,6 +24,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from ._solparse import strip_noncode
+
 # ERC-6551 scope markers (the registry / account interfaces and the canonical
 # `token()` accessor that returns (chainId, tokenContract, tokenId)).
 _TBA_RE = re.compile(
@@ -102,7 +104,19 @@ def _func_bodies(text: str) -> list[tuple[str, str, int]]:
 def find_tba_issues(sources: list[tuple[str, str]]) -> list[TbaIssue]:
     """Flag ERC-6551 token-bound-account hazards in TBA files."""
     issues: list[TbaIssue] = []
-    for path, text in sources:
+    for path, raw in sources:
+        # Strip comments / string literals before matching so a scope marker,
+        # owner/signer-check token, or outbound-call token parked in a comment or
+        # string cannot flip a substring/regex test — either hiding a real finding
+        # (a `// ownerOf(tokenId)` note satisfying `"ownerOf" not in body` and
+        # suppressing tba-cached-owner / tba-signer-no-owner-check, or a commented
+        # `onlyOwner` / `require(msg.sender == owner)` satisfying _OWNER_CHECK_RE
+        # and suppressing tba-execute-unauthorized) or inventing one (a `.call{`
+        # in a comment tripping _CALL_OUT_RE). It also keeps a brace inside a
+        # comment/string from desyncing the _func_bodies brace matcher.
+        # strip_noncode blanks each span to same-length spaces, so every offset —
+        # and hence the line math below — stays correct.
+        text = strip_noncode(raw)
         if not _TBA_RE.search(text):
             continue
 

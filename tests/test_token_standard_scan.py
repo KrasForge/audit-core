@@ -294,3 +294,154 @@ def test_mcp_tool_folds(tmp_path):
     out = tmp_path / "out"
     payload = asyncio.run(token_standard_scan(str(repo), str(out)))
     assert any(r["tool"] == "token-standard-scan" for r in payload["runs"])
+
+
+# -- regression: comment/string stripping (ERC-6909 classification) ----------
+
+def _issues(src: str):
+    return find_token_standard_issues([("C.sol", src)])
+
+
+# Bad (operator-only), but a comment mentions "allowance". Without stripping,
+# the raw substring test sets has_allowance=True and mis-classifies this as
+# erc6909-allowance-not-spent instead of the true erc6909-operator-only-auth.
+BAD_6909_OPERATOR_ONLY_ALLOWANCE_COMMENT = """
+contract Claim6909Cmt {
+    mapping(address => mapping(address => bool)) public isOperator;
+    mapping(address => mapping(uint256 => uint256)) public balanceOf;
+    function setOperator(address op, bool ok) external { isOperator[msg.sender][op] = ok; }
+    function transferFrom(address sender, address receiver, uint256 id, uint256 amount)
+        public returns (bool)
+    {
+        // this operator model deliberately ignores any per-id allowance
+        require(msg.sender == sender || isOperator[sender][msg.sender], "not authorized");
+        balanceOf[sender][id] -= amount;
+        balanceOf[receiver][id] += amount;
+        return true;
+    }
+}
+"""
+
+
+def test_erc6909_comment_allowance_does_not_flip_classification():
+    shapes = {i.shape for i in _issues(BAD_6909_OPERATOR_ONLY_ALLOWANCE_COMMENT)}
+    # The comment's "allowance" must be stripped: the true shape is operator-only.
+    assert "erc6909-operator-only-auth" in shapes
+    assert "erc6909-allowance-not-spent" not in shapes
+
+
+# -- regression: multi-line signature line accuracy (ERC-2981 payout) --------
+
+# The royaltyInfo call is on source line 10; a multi-line signature separates it
+# from the `function` keyword on line 4. The reported line must span the sig.
+MULTILINE_PAYOUT = """
+contract MarketMultiline {
+    address public seller;
+    function buyWithRoyalty(
+        address nft,
+        uint256 tokenId,
+        uint256 salePrice
+    ) external payable {
+        (address receiver, uint256 royaltyAmount) =
+            IERC2981(nft).royaltyInfo(tokenId, salePrice);
+        payable(receiver).transfer(royaltyAmount);
+        payable(seller).transfer(salePrice - royaltyAmount);
+    }
+}
+"""
+
+
+def test_erc2981_payout_line_spans_multiline_signature():
+    payout = [i for i in _issues(MULTILINE_PAYOUT)
+              if i.shape == "erc2981-royalty-payout-unbounded"]
+    assert len(payout) == 1
+    assert payout[0].line == 10
+
+
+# -- regression: _BOUND_RE only counts a bound on the royalty amount ---------
+
+# An unrelated `<=` (a deadline guard) must not suppress the unbounded payout.
+BAD_2981_PAYOUT_UNRELATED_BOUND = """
+contract MarketDeadline {
+    address public seller;
+    function buy(address nft, uint256 tokenId, uint256 salePrice, uint256 deadline)
+        external payable
+    {
+        require(block.timestamp <= deadline, "expired");
+        (address receiver, uint256 royaltyAmount) =
+            IERC2981(nft).royaltyInfo(tokenId, salePrice);
+        payable(receiver).transfer(royaltyAmount);
+        payable(seller).transfer(salePrice - royaltyAmount);
+    }
+}
+"""
+
+
+def test_erc2981_unrelated_bound_still_flags_payout():
+    assert "erc2981-royalty-payout-unbounded" in _shapes(
+        BAD_2981_PAYOUT_UNRELATED_BOUND)
+
+
+# -- regression: custom modifier is recognised as an owner gate (ERC-4907) ---
+
+# setUser gates via a custom `onlyManager` modifier (no body-level owner check).
+# The old owner-gate regex only searched the body, so this false-positived.
+GOOD_4907_CUSTOM_MODIFIER = """
+contract Rental4907CustomMod {
+    struct UserInfo { address user; uint64 expires; }
+    mapping(uint256 => UserInfo) internal _users;
+    address public manager;
+    modifier onlyManager() {
+        require(msg.sender == manager, "not manager");
+        _;
+    }
+    function userOf(uint256 tokenId) public view returns (address) {
+        if (uint256(_users[tokenId].expires) >= block.timestamp) {
+            return _users[tokenId].user;
+        }
+        return address(0);
+    }
+    function setUser(uint256 tokenId, address user, uint64 expires)
+        public
+        onlyManager
+    {
+        UserInfo storage info = _users[tokenId];
+        info.user = user;
+        info.expires = expires;
+    }
+}
+"""
+
+
+def test_erc4907_custom_modifier_gate_quiet():
+    shapes = _shapes(GOOD_4907_CUSTOM_MODIFIER)
+    assert "erc4907-setuser-no-owner-gate" not in shapes
+    assert shapes == set()
+
+
+# A bare `override` (not a real gate) must NOT suppress the missing-gate finding.
+BAD_4907_SETUSER_OVERRIDE_ONLY = """
+contract Rental4907Override {
+    struct UserInfo { address user; uint64 expires; }
+    mapping(uint256 => UserInfo) internal _users;
+    function userOf(uint256 tokenId) public view returns (address) {
+        if (uint256(_users[tokenId].expires) >= block.timestamp) {
+            return _users[tokenId].user;
+        }
+        return address(0);
+    }
+    function setUser(uint256 tokenId, address user, uint64 expires)
+        public
+        override(IERC4907)
+    {
+        UserInfo storage info = _users[tokenId];
+        info.user = user;
+        info.expires = expires;
+    }
+}
+"""
+
+
+def test_erc4907_override_only_still_flags_missing_gate():
+    assert "erc4907-setuser-no-owner-gate" in _shapes(
+        BAD_4907_SETUSER_OVERRIDE_ONLY)

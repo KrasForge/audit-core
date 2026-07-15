@@ -29,6 +29,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from ._solparse import strip_noncode
+
 _FUNC_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
 
 # Per-standard scoping surfaces.
@@ -50,7 +52,16 @@ _ROYALTY_CALL_RE = re.compile(r"\.\s*royaltyInfo\s*\(")
 _PAYOUT_RE = re.compile(
     r"\.transfer\s*\(|\.safeTransfer\s*\(|\.safeTransferFrom\s*\("
     r"|\.call\s*\{\s*value|_transfer\s*\(")
-_BOUND_RE = re.compile(r"<=|\bmin\s*\(|Math\.min")
+# A cap that actually bounds the royalty payout: a ``<=`` comparison whose
+# operand names the price / royalty / amount, or a ``min()`` clamp. A bare
+# ``<=`` elsewhere in the function (a deadline guard, a loop bound) must not be
+# read as bounding the payout, or the unbounded-payout hazard is silently
+# suppressed by an unrelated comparison.
+_BOUND_RE = re.compile(
+    r"(?:royalt|price|amount)\w*\s*<="
+    r"|<=\s*\w*(?:price|royalt|amount)"
+    r"|\bmin\s*\(|Math\.min",
+    re.IGNORECASE)
 
 # ERC-4907 expiry / authorization surfaces.
 _EXPIRES_RE = re.compile(r"expires")
@@ -141,12 +152,55 @@ def _param_names(sig: str) -> list[str]:
     return names
 
 
+# Solidity function-header keywords that are *not* access-control modifiers.
+_NON_MODIFIER_KW = frozenset({
+    "public", "private", "external", "internal",
+    "view", "pure", "payable", "virtual", "override",
+})
+
+
+def _has_modifier_gate(sig: str) -> bool:
+    """True when the function header carries a modifier that could gate the
+    caller — a known owner/approval modifier *or* any custom (user-defined)
+    modifier such as ``onlyManager`` / ``onlyTokenOwner(tokenId)``.
+
+    Visibility / state-mutability / ``virtual`` / ``override`` keywords and the
+    ``returns`` clause are not modifiers, so a plain
+    ``function setUser(...) public`` is still treated as ungated.
+    """
+    lp = sig.find("(")
+    if lp == -1:
+        return False
+    depth, rp = 0, -1
+    for i in range(lp, len(sig)):
+        if sig[i] == "(":
+            depth += 1
+        elif sig[i] == ")":
+            depth -= 1
+            if depth == 0:
+                rp = i
+                break
+    if rp == -1:
+        return False
+    tail = sig[rp + 1:]
+    rm = re.search(r"\breturns\b", tail)
+    if rm is not None:
+        tail = tail[:rm.start()]
+    # Strip modifier / ``override(...)`` argument lists so their operands are not
+    # read as modifier names; any remaining non-keyword identifier is a modifier.
+    tail = re.sub(r"\([^()]*\)", " ", tail)
+    return any(
+        ident not in _NON_MODIFIER_KW
+        for ident in re.findall(r"[A-Za-z_]\w*", tail))
+
+
 def find_token_standard_issues(
     sources: list[tuple[str, str]],
 ) -> list[TokenStandardIssue]:
     """Flag ERC-6909 / ERC-2981 / ERC-4907 hazards."""
     issues: list[TokenStandardIssue] = []
     for path, text in sources:
+        text = strip_noncode(text)  # blank comments/strings; offsets preserved
         has_6909 = bool(_ERC6909_RE.search(text))
         has_2981 = bool(_ERC2981_RE.search(text))
         has_4907 = bool(_ERC4907_RE.search(text))
@@ -200,11 +254,11 @@ def find_token_standard_issues(
                     and _ROYALTY_CALL_RE.search(inner) \
                     and _PAYOUT_RE.search(inner) \
                     and not _BOUND_RE.search(inner):
-                mc = _ROYALTY_CALL_RE.search(inner)
+                mc = _ROYALTY_CALL_RE.search(body)
                 assert mc is not None  # guarded by the search() in the if above
                 issues.append(TokenStandardIssue(
                     "erc2981-royalty-payout-unbounded", path,
-                    line + inner.count("\n", 0, mc.start()),
+                    line + body.count("\n", 0, mc.start()),
                     "royaltyInfo(...)",
                     f"{name} reads royaltyInfo and pays out the returned "
                     "royaltyAmount without bounding it (no royaltyAmount <= "
@@ -225,7 +279,8 @@ def find_token_standard_issues(
                     "expires < block.timestamp"))
 
             if has_4907 and name == "setUser" \
-                    and not _OWNER_GATE_RE.search(inner):
+                    and not _OWNER_GATE_RE.search(inner) \
+                    and not _has_modifier_gate(sig):
                 issues.append(TokenStandardIssue(
                     "erc4907-setuser-no-owner-gate", path, line,
                     "function setUser",

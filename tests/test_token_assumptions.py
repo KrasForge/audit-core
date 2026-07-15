@@ -188,6 +188,86 @@ class TestCommentAndStringStripping:
             "function f() external { IERC20(t).transfer(to, amount); }")
 
 
+class TestIfGuardBeforeCall:
+    # #1896: `\bif\s*\(` in _CONSUMED_RE also suppressed a guard *before* the
+    # call, whose boolean return is still discarded.
+    def test_guard_before_call_flags(self):
+        # `if (cond) token.transfer(...);` -- the return is still ignored.
+        assert "unchecked-transfer" in _shapes(
+            "function f() external { if (amount > 0) IERC20(t).transfer(to, amount); }")
+
+    def test_guard_before_call_flags_no_braces(self):
+        assert "unchecked-transfer" in _shapes(
+            "function f() external { if (ok) IERC20(t).transferFrom(a, b, amount); }")
+
+    def test_call_inside_condition_still_quiet(self):
+        # Over-correction guard: `if (!token.transfer(...))` genuinely consumes
+        # the return in the condition and must stay quiet.
+        assert "unchecked-transfer" not in _shapes(
+            "function f() external { if (!IERC20(t).transfer(to, amount)) revert(); }")
+
+    def test_multiline_condition_check_still_quiet(self):
+        src = """
+        function f() external {
+            if (
+                !IERC20(t).transfer(to, amount)
+            ) revert();
+        }
+        """
+        assert "unchecked-transfer" not in _shapes(src)
+
+
+class TestMultiLineTransfer:
+    # #1896: _TRANSFER_RE needed the 2-arg comma on the same line, so a transfer
+    # whose arguments wrap across lines was missed.
+    def test_multiline_transfer_flags(self):
+        src = """
+        function f() external {
+            IERC20(t).transfer(
+                to,
+                amount
+            );
+        }
+        """
+        assert "unchecked-transfer" in _shapes(src)
+
+    def test_multiline_ether_send_not_flagged(self):
+        # Over-detection guard: a 1-arg ether send spanning lines is not ERC20.
+        src = """
+        function f() external {
+            payable(to).transfer(
+                amount
+            );
+        }
+        """
+        assert "unchecked-transfer" not in _shapes(src)
+
+    def test_multiline_require_wrapped_is_quiet(self):
+        # The statement-window consume check must see a `require(` opened on an
+        # earlier line of the same statement.
+        src = """
+        function f() external {
+            require(
+                IERC20(t).transfer(to, amount),
+                "fail"
+            );
+        }
+        """
+        assert "unchecked-transfer" not in _shapes(src)
+
+    def test_multiline_assigned_return_is_quiet(self):
+        src = """
+        function f() external {
+            bool ok = IERC20(t).transfer(
+                to,
+                amount
+            );
+            require(ok, "f");
+        }
+        """
+        assert "unchecked-transfer" not in _shapes(src)
+
+
 def test_issue_to_dict_shape():
     issue = find_token_issues([("T.sol", "function f() external { IERC20(t).transfer(a, b); }")])[0]
     assert set(issue.to_dict()) == {"shape", "file", "line", "snippet", "rationale"}

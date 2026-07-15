@@ -11,13 +11,18 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from ._solparse import strip_noncode
+
 _FUNC_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
 _SAFE_HOOK_RE = re.compile(
     r"\b(?:_safeMint|safeMint|_safeTransfer|safeTransferFrom)\s*\(")
-# A state mutation: mapping/array index write or a compound assignment.
-_STATE_WRITE_RE = re.compile(r"[-+]=|\w+\s*\[[^\]]*\]\s*=(?!=)")
+# A state mutation: mapping/array index write, a compound assignment, or an
+# increment/decrement / counter bump (`id++`, `--x`, `counter.increment()`).
+_STATE_WRITE_RE = re.compile(
+    r"[-+]=|\+\+|--|\.increment\s*\(|\w+\s*\[[^\]]*\]\s*=(?!=)")
 _NONREENTRANT_RE = re.compile(r"nonReentrant", re.IGNORECASE)
-_LENGTH_EQ_RE = re.compile(r"\.length\s*==|==\s*\w+\.length")
+# A length-equality guard in either the `==` assertion or the `!=` revert form.
+_LENGTH_EQ_RE = re.compile(r"\.length\s*[!=]=|[!=]=\s*\w+\.length")
 _IDS_RE = re.compile(r"\bids\b")
 _AMOUNTS_RE = re.compile(r"\bamounts\b|\bvalues\b")
 
@@ -86,6 +91,12 @@ def find_nft_issues(sources: list[tuple[str, str]]) -> list[NftIssue]:
     """Flag safe-mint reentrancy and unchecked ERC1155 batch arrays."""
     issues: list[NftIssue] = []
     for path, text in sources:
+        # Blank comments/strings before parsing so a `.length ==` guard token, a
+        # state write, or a `function NAME(` header that lives only in a comment
+        # (or a string literal) is not mistaken for live code. strip_noncode
+        # replaces each span with same-length spaces and keeps newlines, so every
+        # offset -- and hence the line numbers _functions reports -- is unchanged.
+        text = strip_noncode(text)
         for f in _functions(text):
             # 1. safe mint / transfer with a state write after the hook call
             hook = _SAFE_HOOK_RE.search(f.body)

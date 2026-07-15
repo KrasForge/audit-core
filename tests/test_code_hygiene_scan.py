@@ -148,6 +148,107 @@ def test_scan_findings_all_low_severity():
     assert all(f.description.startswith("[code-hygiene ") for f in findings)
 
 
+# ── #1857 — string-aware stripping (FP + FN) and ternary / dead-code fixes ───
+
+def test_magic_number_inside_string_not_flagged():
+    """FP: a number inside a require/revert reason string is not a magic number.
+
+    The old string-unaware stripper left string literals intact, so ``10000``
+    inside ``"min 10000 tokens"`` was flagged. String-aware ``strip_noncode``
+    blanks the literal first.
+    """
+    src = (
+        "contract C {\n"
+        "    function f(uint256 a) external {\n"
+        '        require(a >= 1, "min 10000 tokens");\n'
+        "    }\n"
+        "}\n"
+    )
+    # only number outside a string is the single-digit ``1`` (not magic)
+    assert find_magic_number_issues([("C.sol", src)]) == []
+
+
+def test_hardcoded_address_inside_string_not_flagged():
+    """FP: an address literal embedded in a revert/log string is not live code."""
+    src = (
+        "contract C {\n"
+        "    function f() external pure {\n"
+        '        revert("bad addr 0x1111111111111111111111111111111111111111");\n'
+        "    }\n"
+        "}\n"
+    )
+    shapes = {i.shape for i in find_magic_number_issues([("C.sol", src)])}
+    assert "code-hygiene-hardcoded-address" not in shapes
+
+
+def test_string_embedded_comment_markers_do_not_hide_code():
+    """FN: ``/*`` and ``*/`` in two different string literals must not span and
+    blank the real code between them.
+
+    The old two-pass stripper ran a raw block-comment regex first, so the ``/*``
+    in one string and the ``*/`` in another spanned the ``1000000`` on the line
+    between and dropped it. Single-pass string-aware stripping blanks each string
+    literal on its own, leaving the magic number visible.
+    """
+    src = (
+        "contract C {\n"
+        '    string a = "/*";\n'
+        "    uint256 big = 1000000;\n"
+        '    string b = "*/";\n'
+        "}\n"
+    )
+    snippets = {i.snippet for i in find_magic_number_issues([("C.sol", src)])}
+    assert "1000000" in snippets
+
+
+def test_identifier_embedded_digits_not_magic():
+    """A digit run inside an identifier (``uint256`` / ``uint2048`` / ``bytes32``)
+    is never a magic number — the ``\\b`` anchor already excludes it, which is why
+    the removed adjacency guard was dead code."""
+    src = (
+        "contract S {\n"
+        "    function f(uint256 x, uint2048 y, bytes32 h) external pure {\n"
+        "        uint256 z = uint256(x) + uint2048(y);\n"
+        "        bytes32 k = keccak256(abi.encode(h));\n"
+        "    }\n"
+        "}\n"
+    )
+    assert find_magic_number_issues([("C.sol", src)]) == []
+
+
+def test_ternary_branches_not_double_counted():
+    """FP: ``++`` in mutually-exclusive then / else branches is not a double side
+    effect — only one branch runs."""
+    src = (
+        "contract T {\n"
+        "    uint256[] a;\n"
+        "    uint256[] b;\n"
+        "    function f(uint256 i, bool cond) external {\n"
+        "        uint256 x = cond ? a[i++] : b[i++];\n"
+        "    }\n"
+        "}\n"
+    )
+    assert find_eval_order_issues([("C.sol", src)]) == []
+
+
+def test_ternary_same_branch_still_flagged():
+    """A genuine double side effect *within one* ternary branch is still caught —
+    the branch-splitting must not suppress real order-dependence."""
+    src = (
+        "contract T {\n"
+        "    uint256[] a;\n"
+        "    function f(uint256 i, bool cond) external {\n"
+        "        uint256 x = cond ? a[i++] + a[i++] : 0;\n"
+        "    }\n"
+        "}\n"
+    )
+    issues = find_eval_order_issues([("C.sol", src)])
+    assert len(issues) == 1
+    assert issues[0].shape == "code-hygiene-eval-order"
+    # the hazard is on the 4th line (the ternary statement)
+    assert issues[0].line == 4
+
+
 # ── part (a) — normalization of wrapped-tool lints ───────────────────────────
 
 def _wrapped_runs() -> list[StaticAnalysisRun]:

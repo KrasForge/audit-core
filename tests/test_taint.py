@@ -11,6 +11,8 @@ from audit_core.phases.p3_automated_triage.taint import (
     Sink,
     TaintEngine,
     TaintSource,
+    _lhs_names,
+    _statements,
     any_param,
     arithmetic_sink,
     call_arg_sink,
@@ -384,3 +386,162 @@ def test_member_call_external_call_sink():
     }
     """
     assert reaches_any([("R.sol", member_src)], param("amountIn"), external_call_sink())
+
+
+# ── #1856: accuracy-gap regressions ─────────────────────────────────────────
+
+
+def test_lhs_names_array_typed_declaration():
+    # #1856: an array/bytes-typed local decl must taint the *variable*, not the
+    # leading type keyword (previously `uint256[] memory data` -> "uint256").
+    assert _lhs_names("uint256[] memory data") == ["data"]
+    assert _lhs_names("bytes memory raw") == ["raw"]
+    assert _lhs_names("address[] storage addrs") == ["addrs"]
+    # Unchanged for the existing shapes.
+    assert _lhs_names("uint256 x") == ["x"]
+    assert _lhs_names("x") == ["x"]
+    assert _lhs_names("bal[msg.sender]") == ["bal"]     # indexed lvalue -> base
+    assert _lhs_names("foo.bar") == ["foo"]             # member lvalue  -> base
+
+
+def test_array_typed_decl_taint_reaches_sink():
+    # End-to-end: taint threaded through an array-typed declaration reaches the
+    # external call (would be a false negative before the _lhs_names fix).
+    src = """
+    contract C {
+        function f(uint256 amount) external {
+            uint256[] memory data = new uint256[](amount);
+            (bool ok,) = msg.sender.call{value: data[0]}("");
+        }
+    }
+    """
+    assert reaches_any([("C.sol", src)], param("amount"), external_call_sink())
+
+
+def test_statements_flatten_nested_blocks():
+    # #1856: assignments/sinks inside `{}` blocks are surfaced as their own
+    # statements; a call-option brace (`.call{...}(`) stays inline.
+    body = '{ if (c) { x = 1; } (bool ok,) = a.call{value: x}(""); }'
+    stmts = _statements(body)
+    assert "if (c)" in stmts
+    assert "x = 1" in stmts
+    assert any(s.startswith("(bool ok,)") and ".call" in s for s in stmts)
+
+
+def test_nested_if_block_assignment_propagates_taint():
+    # #1856: an assignment inside an if-block must propagate taint to a sink
+    # placed *after* the block. The trailing tuple call must not be swallowed
+    # into the block either (statement-block vs call-option discrimination).
+    src = """
+    contract C {
+        function f(uint256 amount) external {
+            uint256 net;
+            if (amount > 0) {
+                net = amount;
+            }
+            (bool ok,) = msg.sender.call{value: net}("");
+        }
+    }
+    """
+    assert reaches_any([("C.sol", src)], param("amount"), external_call_sink())
+
+
+def test_unchecked_block_assignment_propagates_taint():
+    # #1856: same for an `unchecked { }` block (keyword ends in a word char, so
+    # it must still be recognised as a statement block, not a call-option brace).
+    src = """
+    contract C {
+        uint256 public total;
+        function f(uint256 amount) external {
+            uint256 net;
+            unchecked { net = amount + 1; }
+            total = net;
+        }
+    }
+    """
+    assert reaches_any([("C.sol", src)], param("amount"), state_write_sink())
+
+
+def test_string_literal_brace_does_not_truncate_body():
+    # #1856: a `}` inside a string literal must not desync brace matching and
+    # truncate the parsed body (which would drop the real external-call sink).
+    src = """
+    contract C {
+        event Log(string s);
+        function f(uint256 amount) external {
+            emit Log("}");
+            (bool ok,) = msg.sender.call{value: amount}("");
+        }
+    }
+    """
+    assert reaches_any([("C.sol", src)], param("amount"), external_call_sink())
+
+
+def test_call_token_inside_string_is_not_a_sink():
+    # #1856: a `.call(` appearing only inside a string literal must not be
+    # mistaken for an external call (false positive).
+    src = """
+    contract C {
+        event Info(string s, uint256 v);
+        function f(uint256 amount) external {
+            emit Info("target.call(value)", amount);
+        }
+    }
+    """
+    assert reaches([("C.sol", src)], param("amount"), external_call_sink()) == []
+
+
+def test_library_member_call_not_external_sink():
+    # #1856: internal `using for` library / SafeCast member calls are not
+    # external-call sinks and must not produce a taint path.
+    src = """
+    contract C {
+        function f(uint256 amount) external {
+            uint128 x = amount.toUint128();
+            uint256 y = amount.add(1);
+        }
+    }
+    """
+    assert reaches([("C.sol", src)], param("amount"), external_call_sink()) == []
+
+
+def test_real_member_call_still_external_after_lib_filter():
+    # A genuine high-level external call is still detected even when a library
+    # member call sits in the same function (the filter is selective).
+    src = """
+    contract C {
+        function f(uint256 amount) external {
+            uint128 x = amount.toUint128();
+            pool.swap(x, amount);
+        }
+    }
+    """
+    assert reaches_any([("C.sol", src)], param("amount"), external_call_sink())
+
+
+def test_sink_line_accounts_for_multiline_signature():
+    # #1856: the sink line is computed from the body's `{` line, not the
+    # `function` keyword line — so a multi-line signature no longer undercounts.
+    src = (
+        "contract C {\n"                                          # 1
+        "    function f(\n"                                       # 2 (function kw)
+        "        uint256 amount,\n"                               # 3
+        "        address to\n"                                    # 4
+        "    ) external {\n"                                      # 5 (opening `{`)
+        "        (bool ok,) = to.call{value: amount}(\"\");\n"    # 6 (sink)
+        "    }\n"                                                 # 7
+        "}\n"                                                     # 8
+    )
+    paths = reaches([("C.sol", src)], param("amount"), external_call_sink())
+    assert len(paths) == 1
+    assert paths[0].sink_line == 6
+
+
+def test_propagation_is_memoized_and_result_preserving():
+    # #1856: fixpoints are memoized; repeated queries return identical results
+    # and the cache is populated (no behavioural change, just reuse).
+    eng = TaintEngine([("B.sol", _INTER_TWO_HOP)])
+    first = eng.reaches(param("amt"), external_call_sink())
+    assert eng._prop_cache  # cache populated after a query
+    second = eng.reaches(param("amt"), external_call_sink())
+    assert [str(p) for p in first] == [str(p) for p in second]

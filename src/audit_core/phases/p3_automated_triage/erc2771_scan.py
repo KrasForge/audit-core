@@ -30,6 +30,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from ._solparse import strip_noncode
+
 _FUNC_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
 
 # Only scan files that touch the ERC-2771 surface: a forwarder concept, or an
@@ -65,6 +67,17 @@ _DECL_PREFIX_RE = re.compile(
     r"\s+(?:memory\s+|storage\s+|calldata\s+)?$")
 
 _OVERRIDE_FN = ("_msgSender", "_msgData")
+
+# Initialiser names. On an upgradeable contract the trusted forwarder is set in
+# the initialiser (there is no constructor), so an `initialize()`-only set is the
+# effectively-immutable-after-init pattern, not a live post-deploy setter — it is
+# treated as acceptable, mirroring how a constructor set stays quiet. (#1887)
+_INIT_NAMES = ("initialize", "init", "setup", "__init", "reinitialize")
+
+
+def _is_initializer(name: str) -> bool:
+    """True if *name* looks like an upgradeable-contract initialiser."""
+    return any(name.lower().startswith(n) for n in _INIT_NAMES)
 
 
 @dataclass(frozen=True)
@@ -114,7 +127,14 @@ def _func_units(text: str) -> list[tuple[str, str, int]]:
 def find_erc2771_issues(sources: list[tuple[str, str]]) -> list[Erc2771Issue]:
     """Flag ERC-2771 trusted-forwarder context-spoofing hazards."""
     issues: list[Erc2771Issue] = []
-    for path, text in sources:
+    for path, raw in sources:
+        # Strip comments + string literals before matching so a forwarder
+        # assignment, a `msg.sender ==` gate, or an ERC-2771 scope marker parked
+        # in a comment/string is not mistaken for live code (e.g. a
+        # `// forwarder = x` note wrongly firing the High
+        # `erc2771-mutable-forwarder`). Offsets are preserved, so every reported
+        # line stays correct. (#1887)
+        text = strip_noncode(raw)
         if not _SCOPE_RE.search(text):
             continue
 
@@ -142,8 +162,12 @@ def find_erc2771_issues(sources: list[tuple[str, str]]) -> list[Erc2771Issue]:
             # 2. Settable/over-trusted forwarder: a non-constructor function
             #    assigns the trusted-forwarder address (constructors are not
             #    matched by _FUNC_RE, so an `immutable` set only in the
-            #    constructor stays quiet).
-            for am in _FORWARDER_ASSIGN_RE.finditer(body):
+            #    constructor stays quiet). An initialiser set on an upgradeable
+            #    contract is the effectively-immutable-after-init pattern, not a
+            #    live post-deploy setter, so it is likewise treated as acceptable
+            #    and does not fire this shape. (#1887)
+            for am in (() if _is_initializer(name)
+                       else _FORWARDER_ASSIGN_RE.finditer(body)):
                 if _DECL_PREFIX_RE.search(body[max(0, am.start(1) - 60):
                                                am.start(1)]):
                     continue  # a local declaration, not a state write

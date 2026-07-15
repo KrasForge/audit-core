@@ -20,6 +20,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from ._solparse import strip_noncode
+
 _XCHAIN_RE = re.compile(
     r"lzReceive|LayerZero|\bOApp\b|\bOFT\b|sgReceive|ccipReceive|srcEid|"
     r"srcChainId|trustedRemote|parseAndVerifyVM|parseVM|IWormhole|"
@@ -150,7 +152,14 @@ def _functions(text: str) -> list[_Func]:
 def find_bridge_issues(sources: list[tuple[str, str]]) -> list[BridgeIssue]:
     """Flag unverified remotes and blocking receives in cross-chain code."""
     issues: list[BridgeIssue] = []
-    for path, text in sources:
+    for path, raw in sources:
+        # Strip comments and string literals before matching (every sibling
+        # scanner does this via _solparse). Without it a check token parked in a
+        # comment ("// TODO: add trustedRemote check") satisfies the auth regexes
+        # and suppresses the High cross-chain findings, and a try/nonblocking
+        # token in a comment defeats the file-wide isolation check. strip_noncode
+        # blanks noncode while preserving offsets, so f.line stays correct.
+        text = strip_noncode(raw)
         if not _XCHAIN_RE.search(text):
             continue
         isolated = bool(_ISOLATION_RE.search(text))

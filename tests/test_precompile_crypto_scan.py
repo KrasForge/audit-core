@@ -30,16 +30,23 @@ contract PairingVerifier {
 """
 
 # Bad: the pairing result is never required to equal 1 — an ecPairing outcome of
-# 0 is not reverted.
+# 0 is not reverted. The pairing marker lives in real code (a `pairingProd`
+# helper), not a comment, so the detector still sees it once comments are
+# stripped.
 BAD_BN254_PAIRING = """
 contract PairingOnly {
     function check(uint256[24] calldata input) external view returns (bool r) {
+        bool success;
+        uint256 out;
         assembly {
-            // ecPairing precompile
-            let success := staticcall(sub(gas(), 2000), 8, input, 0x300, 0x00, 0x20)
-            if iszero(success) { revert(0, 0) }
-            r := mload(0x00)
+            success := staticcall(sub(gas(), 2000), 8, input, 0x300, 0x00, 0x20)
+            out := mload(0x00)
         }
+        require(success, "call failed");
+        r = pairingProd(out);
+    }
+    function pairingProd(uint256 out) internal pure returns (bool) {
+        return out > 0;
     }
 }
 """
@@ -54,6 +61,34 @@ contract PointConsumer {
         assembly {
             let success := staticcall(sub(gas(), 2000), 6, input, 0x80, 0x00, 0x40)
             if iszero(success) { revert(0, 0) }
+        }
+    }
+}
+"""
+
+# Bad: a BN254 precompile reached through a *named* constant in the address slot
+# (`staticcall(gas(), PAIRING_PRECOMPILE, ...)`) whose success flag is discarded.
+# The old numeric-only target regex missed the named-constant shape (#1900 FN).
+BAD_BN254_NAMED_PRECOMPILE = """
+contract PairingNamed {
+    uint256 private constant PAIRING_PRECOMPILE = 0x08;
+    function verify(uint256[24] calldata input) external view returns (bool r) {
+        assembly {
+            pop(staticcall(gas(), PAIRING_PRECOMPILE, input, 0x300, 0x00, 0x20))
+            r := mload(0x00)
+        }
+    }
+}
+"""
+
+# Bad: the same, using the finding's literal `ECPAIRING` constant name.
+BAD_BN254_ECPAIRING_CONST = """
+contract PairingEc {
+    uint256 private constant ECPAIRING = 8;
+    function verify(uint256[24] calldata input) external view returns (bool r) {
+        assembly {
+            pop(staticcall(gas(), ECPAIRING, input, 0x300, 0x00, 0x20))
+            r := mload(0x00)
         }
     }
 }
@@ -114,28 +149,28 @@ contract AppSafe {
 
 # ── BLS12-381 (EIP-2537) ────────────────────────────────────────────────────
 
+# The BLS marker (`blsVerify` / `blsPubkey`) lives in real code, not a comment,
+# so the detector still recognises the BLS surface after comment stripping.
 BAD_BLS = """
 contract BlsRegistry {
-    // BLS12-381 aggregate pubkey registration
-    function register(bytes calldata pubkey, bytes calldata sig) external {
-        _store(pubkey);
+    function register(bytes calldata blsPubkey, bytes calldata sig) external {
+        require(blsVerify(blsPubkey, sig), "bad sig");
     }
-    function _store(bytes memory p) internal {}
+    function blsVerify(bytes memory p, bytes memory s) internal returns (bool) {}
 }
 """
 
 GOOD_BLS = """
 contract BlsRegistrySafe {
-    // BLS12-381 aggregate pubkey registration
-    function register(bytes calldata pubkey, bytes calldata popSig) external {
-        require(_subgroupCheck(pubkey), "not in subgroup");
-        require(_verifyProofOfPossession(pubkey, popSig), "no PoP");
-        _store(pubkey);
+    function register(bytes calldata blsPubkey, bytes calldata popSig) external {
+        require(_subgroupCheck(blsPubkey), "not in subgroup");
+        require(_verifyProofOfPossession(blsPubkey, popSig), "no PoP");
+        require(blsVerify(blsPubkey, popSig), "bad sig");
     }
     function _subgroupCheck(bytes memory p) internal returns (bool) {}
     function _verifyProofOfPossession(bytes memory p, bytes memory s)
         internal returns (bool) {}
-    function _store(bytes memory p) internal {}
+    function blsVerify(bytes memory p, bytes memory s) internal returns (bool) {}
 }
 """
 
@@ -281,6 +316,20 @@ contract Token {
 }
 """
 
+# The only `verifyProof(` token lives inside a NatSpec comment, and the contract
+# has a `claim` spend function with no nullifier. Without comment stripping this
+# fabricates both `verifyproof-return-ignored` and `zk-proof-no-nullifier`
+# (#1900). After stripping, the comment is blanked and the file is quiet.
+COMMENT_ONLY_VERIFYPROOF = """
+contract Rewards {
+    /// @dev off-chain, the registry.verifyProof(proof, root) gate runs first
+    function claim(uint256 amount) external {
+        _pay(msg.sender, amount);
+    }
+    function _pay(address to, uint256 a) internal {}
+}
+"""
+
 
 def _shapes(src: str) -> set[str]:
     return {i.shape for i in find_precompile_crypto_issues([("C.sol", src)])}
@@ -299,6 +348,19 @@ def test_bn254_pairing_not_enforced_flagged():
 
 def test_bn254_point_not_validated_flagged():
     assert "bn254-point-not-validated" in _shapes(BAD_BN254_POINT)
+
+
+def test_bn254_named_precompile_success_flagged():
+    # A precompile reached via a named constant (`PAIRING_PRECOMPILE`) in the
+    # address slot must still trip the unchecked-success shape (#1900 FN).
+    assert "bn254-unchecked-precompile-success" in _shapes(
+        BAD_BN254_NAMED_PRECOMPILE)
+
+
+def test_bn254_ecpairing_named_constant_flagged():
+    # The finding's literal `ECPAIRING` example.
+    assert "bn254-unchecked-precompile-success" in _shapes(
+        BAD_BN254_ECPAIRING_CONST)
 
 
 def test_good_bn254_quiet():
@@ -369,6 +431,15 @@ def test_good_zk_quiet():
 
 def test_non_crypto_ignored():
     assert _shapes(NOT_CRYPTO) == set()
+
+
+# ── comment / string stripping (no false positives from NatSpec) ─────────────
+
+
+def test_verifyproof_in_comment_not_flagged():
+    # A `verifyProof(` that appears only inside a NatSpec comment must not
+    # fabricate `verifyproof-return-ignored` nor `zk-proof-no-nullifier` (#1900).
+    assert _shapes(COMMENT_ONLY_VERIFYPROOF) == set()
 
 
 # ── CLI + MCP wiring ────────────────────────────────────────────────────────

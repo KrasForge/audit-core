@@ -216,3 +216,129 @@ def test_cli_writes_static_analysis(tmp_path, monkeypatch):
     dets = {f["detector"] for f in run["findings"]}
     assert f"{BUG_CLASS}-36.6" in dets
     assert f"{BUG_CLASS}-36.3" in dets
+
+
+# ── regression: blank line detaches the NatSpec block (#1858) ────────────────
+
+# A NatSpec block separated from the declaration by a blank line must NOT count
+# as present — the blank line breaks the block. (The old ``.rstrip()`` swallowed
+# the blank line, so the guard was unreachable and 36.6 was suppressed.)
+BLANK_LINE_NATSPEC = """
+pragma solidity 0.8.20;
+contract A {
+    /// @notice Deposit tokens.
+
+    function deposit(uint256 amount) external {
+        x += amount;
+    }
+}
+"""
+
+
+def test_natspec_blank_line_detaches_block():
+    findings = natspec_findings([("A.sol", BLANK_LINE_NATSPEC)])
+    assert _detectors(findings) == {f"{BUG_CLASS}-36.6"}
+    assert "deposit" in findings[0].description
+
+
+# ── regression: comment / string stripping (#1858) ───────────────────────────
+
+# A ``function`` keyword inside a comment is not a real declaration — no phantom
+# 36.6. The real ``clear`` carries a NatSpec, so the file is clean.
+PHANTOM_IN_COMMENT = """
+pragma solidity 0.8.20;
+contract A {
+    uint256 n;
+    // helper note: unlike function reset() the public path keeps history
+    /// @notice Clear the counter.
+    function clear() external {
+        n = 0;
+    }
+}
+"""
+
+
+def test_natspec_ignores_function_keyword_in_comment():
+    findings = natspec_findings([("A.sol", PHANTOM_IN_COMMENT)])
+    assert findings == []
+    # the phantom `function reset()` inside the comment is never flagged
+    assert not any("reset" in f.description for f in findings)
+
+
+# A dangerous token inside a body comment is not a real use — no phantom 36.5.
+COMMENT_DELEGATECALL = """
+pragma solidity 0.8.20;
+contract B {
+    /// @notice safe transfer
+    function pay(address to) external {
+        // we deliberately avoid .delegatecall() here for safety
+        payable(to).transfer(1);
+    }
+}
+"""
+
+
+def test_construct_ignores_dangerous_token_in_comment():
+    assert construct_findings([("B.sol", COMMENT_DELEGATECALL)]) == []
+
+
+# A ``}`` inside a string literal must not truncate the brace-matched body, or a
+# dangerous construct after the string is missed.
+STRING_BRACE_BODY = """
+pragma solidity 0.8.20;
+contract C {
+    /// @notice does a thing
+    function f() external returns (uint256 x) {
+        string memory s = "oops }";
+        assembly { x := mload(0x40) }
+    }
+}
+"""
+
+
+def test_construct_string_brace_does_not_truncate_body():
+    findings = construct_findings([("C.sol", STRING_BRACE_BODY)])
+    assert _detectors(findings) == {f"{BUG_CLASS}-36.5"}
+    assert "inline assembly" in findings[0].description
+
+
+# ── regression: construct-adjacent documentation only (#1858) ────────────────
+
+# A @custom note that is not adjacent to the assembly block no longer documents
+# it — the assembly is still flagged even though the (unrelated) delegatecall
+# annotation lives in the same function body.
+UNRELATED_NOTE = """
+pragma solidity 0.8.20;
+contract G {
+    /// @notice upgradeable proxy
+    function exec(address impl, bytes calldata data) external {
+        // @custom:oz-upgrades-unsafe-allow delegatecall
+        (bool ok, ) = impl.delegatecall(data);
+        assembly { sstore(0, ok) }
+    }
+}
+"""
+
+
+def test_construct_unrelated_note_does_not_document_other_construct():
+    findings = construct_findings([("G.sol", UNRELATED_NOTE)])
+    assert _detectors(findings) == {f"{BUG_CLASS}-36.5"}
+    assert "inline assembly" in findings[0].description
+    assert "exec" in findings[0].description
+
+
+# A @dev note in the comment line directly above a construct still documents it.
+ADJACENT_NOTE = """
+pragma solidity 0.8.20;
+contract H {
+    /// @notice proxy exec
+    function exec(address impl, bytes calldata data) external {
+        // @dev delegatecall into a trusted, immutable implementation
+        (bool ok, ) = impl.delegatecall(data);
+    }
+}
+"""
+
+
+def test_construct_adjacent_note_documents():
+    assert construct_findings([("H.sol", ADJACENT_NOTE)]) == []

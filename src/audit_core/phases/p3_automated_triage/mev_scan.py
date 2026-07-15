@@ -11,7 +11,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from ._solparse import line_of as _line_of
+from ._solparse import line_of as _line_of, strip_noncode
 
 # Router / AMM calls that carry a minimum-out and a deadline.
 _SWAP_RE = re.compile(
@@ -64,6 +64,23 @@ class MevIssue:
         }
 
 
+def _preceding_word(text: str, pos: int) -> str:
+    """Identifier / keyword immediately before *pos*, skipping any whitespace.
+
+    Used to recognise a swap-like function *definition* (``function  swapFoo(``)
+    regardless of how much whitespace — spaces, tabs, newlines, or a stripped-out
+    comment — separates the ``function`` keyword from the name. A fixed-width
+    pre-window is defeated by a wide gap; walking back past whitespace is not.
+    """
+    j = pos - 1
+    while j >= 0 and text[j].isspace():
+        j -= 1
+    end = j + 1
+    while j >= 0 and (text[j].isalnum() or text[j] == "_"):
+        j -= 1
+    return text[j + 1:end]
+
+
 def _match_paren(text: str, open_pos: int) -> int:
     depth, j = 0, open_pos
     while j < len(text):
@@ -98,11 +115,16 @@ def _split_top_level(args: str) -> list[str]:
 def find_mev_issues(sources: list[tuple[str, str]]) -> list[MevIssue]:
     """Flag zero minimum-out swaps and block.timestamp deadlines."""
     issues: list[MevIssue] = []
-    for path, text in sources:
+    for path, raw in sources:
+        # Blank comments and string literals (offsets preserved) so a swap call,
+        # a `minOut: 0`, or a `deadline: block.timestamp` written inside a comment
+        # or a string literal is not mistaken for live code. (#1866)
+        text = strip_noncode(raw)
         for m in _SWAP_RE.finditer(text):
-            # skip the function *definition* of a swap-like name
-            pre = text[max(0, m.start() - 12):m.start()]
-            if "function" in pre:
+            # skip the function *definition* of a swap-like name; look back past
+            # arbitrary whitespace to the preceding token rather than a fixed
+            # pre-window that a wide gap between `function` and the name defeats.
+            if _preceding_word(text, m.start()) == "function":
                 continue
             paren = text.find("(", m.end() - 1)
             close = _match_paren(text, paren)

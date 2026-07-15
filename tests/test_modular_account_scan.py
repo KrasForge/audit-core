@@ -150,6 +150,108 @@ contract Token {
 }
 """
 
+# Comment-parked guard: the ONLY `msg.sender ==` is inside a comment, so
+# _INSTALL_GUARD_RE must not treat it as a real gate — `unguarded-module-install`
+# must still fire. A real moduleTypeId check keeps `missing-module-type-check`
+# quiet, so the guard is the only variable. (#1884)
+COMMENT_GUARD_ACCOUNT = """
+contract CommentGuardAccount {
+    mapping(bytes4 => address) public validators;
+
+    function installModule(uint256 moduleTypeId, address module, bytes calldata initData)
+        external
+    {
+        // caller must be owner: require(msg.sender == owner)
+        require(moduleTypeId == 1, "wrong type");
+        validators[bytes4(initData)] = module;
+    }
+}
+"""
+
+# Comment-parked type check: `supportsInterface` / `moduleTypeId` appear only in a
+# comment, so `missing-module-type-check` must still fire. A real owner gate keeps
+# `unguarded-module-install` quiet. (#1884)
+COMMENT_TYPE_ACCOUNT = """
+contract CommentTypeAccount {
+    mapping(bytes4 => address) public validators;
+    address public owner;
+
+    function installModule(uint256 moduleTypeId, address module, bytes calldata initData)
+        external
+    {
+        require(msg.sender == owner, "not owner");
+        // validate type: check moduleTypeId and call supportsInterface
+        validators[bytes4(initData)] = module;
+    }
+}
+"""
+
+# A `}` inside a string literal in the install body must not truncate the
+# brace-matched function body: the real owner gate and moduleTypeId check that
+# follow the string must still be seen, so the account stays quiet. Before
+# stripping, the string `}` closes the body early and both guards are lost,
+# producing two false positives. (#1884)
+STRING_BRACE_ACCOUNT = """
+contract StringBraceAccount {
+    mapping(bytes4 => address) public validators;
+    address public owner;
+
+    function installModule(uint256 moduleTypeId, address module, bytes calldata initData)
+        external
+    {
+        require(bytes(initData).length > 0, "bad } brace in message");
+        require(msg.sender == owner, "not owner");
+        require(moduleTypeId == 1, "wrong type");
+        validators[bytes4(initData)] = module;
+    }
+}
+"""
+
+# Comment-parked route guard: the `require(validator != address(0))` lives only in
+# a comment, so `validator-selector-bypass` must still fire. The install is fully
+# gated + type-checked so it contributes nothing. (#1884)
+COMMENT_ROUTE_ACCOUNT = """
+contract CommentRouteAccount {
+    mapping(bytes4 => address) public validators;
+
+    function installModule(uint256 moduleTypeId, address module, bytes calldata initData)
+        external
+        onlyOwner
+    {
+        require(moduleTypeId == 1, "wrong type");
+        validators[bytes4(initData)] = module;
+    }
+
+    function validateUserOp(bytes32 userOpHash, bytes calldata sig)
+        external
+        returns (uint256)
+    {
+        // TODO: require(validator != address(0))
+        address validator = validators[msg.sig];
+        return IValidator(validator).validateUserOp(userOpHash, sig);
+    }
+}
+"""
+
+# Comment-parked namespace markers: `erc7201` / `StorageSlot` appear only in a
+# comment while the module actually writes fixed low slots, so
+# `unnamespaced-module-storage` must still fire. (#1884)
+COMMENT_NAMESPACE_MODULE = """
+contract CommentNamespaceModule is IValidator {
+    // uses erc7201 namespaced storage via StorageSlot (aspirational, not real)
+    uint256 public counter;
+    mapping(address => bool) public enabled;
+
+    function onInstall(bytes calldata data) external {
+        enabled[msg.sender] = true;
+    }
+
+    function isModuleType(uint256 moduleTypeId) external pure returns (bool) {
+        return moduleTypeId == 1;
+    }
+}
+"""
+
 
 def _shapes(src: str) -> set[str]:
     return {i.shape for i in find_modular_account_issues([("M.sol", src)])}
@@ -187,6 +289,33 @@ def test_good_module_quiet():
 
 def test_non_modular_ignored():
     assert _shapes(NOT_MODULAR) == set()
+
+
+def test_comment_guard_does_not_suppress_unguarded_install():
+    # `msg.sender ==` only in a comment must not count as a real gate. (#1884)
+    assert _shapes(COMMENT_GUARD_ACCOUNT) == {"unguarded-module-install"}
+
+
+def test_comment_type_check_does_not_suppress_missing_type():
+    # `supportsInterface` / `moduleTypeId` only in a comment must not count. (#1884)
+    assert _shapes(COMMENT_TYPE_ACCOUNT) == {"missing-module-type-check"}
+
+
+def test_string_brace_does_not_truncate_body():
+    # A `}` inside a string literal must not truncate the function body and hide
+    # the real owner gate + moduleTypeId check that follow it. (#1884)
+    assert _shapes(STRING_BRACE_ACCOUNT) == set()
+
+
+def test_comment_route_guard_does_not_suppress_selector_bypass():
+    # A route guard parked in a comment must not suppress the bypass finding. (#1884)
+    assert _shapes(COMMENT_ROUTE_ACCOUNT) == {"validator-selector-bypass"}
+
+
+def test_comment_namespace_marker_does_not_suppress_storage():
+    # `erc7201` / `StorageSlot` only in a comment must not mark a fixed-slot module
+    # as namespaced; `unnamespaced-module-storage` must still fire. (#1884)
+    assert "unnamespaced-module-storage" in _shapes(COMMENT_NAMESPACE_MODULE)
 
 
 def _repo(tmp_path: Path) -> Path:

@@ -49,6 +49,19 @@ _VRF_BASE = "VRFConsumerBase"
 # Enclosing contract declaration (captures the ``is Base1, Base2`` clause).
 _CONTRACT_RE = re.compile(r"\b(?:abstract\s+)?contract\s+\w+([^{;]*)\{")
 _VISIBILITY_RE = re.compile(r"\b(external|public)\b")
+# ``msg.sender`` counts as a coordinator gate only when it participates in a
+# comparison or sits inside a ``require`` / ``if`` condition — merely logging it
+# (``emit Filled(msg.sender, ...)``) or passing it as an argument is not a check.
+_SENDER_CMP_RE = re.compile(r"msg\.sender\s*(?:==|!=)|(?:==|!=)\s*msg\.sender")
+_REQUIRE_IF_RE = re.compile(r"\b(?:require|if)\s*\(")
+# Evidence of a single-outstanding-request consumer: the id returned by
+# ``requestRandomWords`` / ``requestRandomness`` is stored in a scalar state
+# variable and the contract keeps no request-id-keyed mapping. Only one request
+# can be in flight, so the callback need not re-bind on ``requestId``.
+_SCALAR_REQUEST_STORE_RE = re.compile(
+    r"\b\w+\s*=\s*[^;=]*\brequestRandom(?:Words|ness)\s*\(")
+_REQUEST_KEYED_MAPPING_RE = re.compile(
+    r"\bmapping\s*\(\s*(?:uint\d*|bytes32)\s*=>")
 
 
 @dataclass(frozen=True)
@@ -96,6 +109,45 @@ def _enclosing_bases(text: str, pos: int) -> str:
     return bases
 
 
+def _enclosing_contract_src(text: str, pos: int) -> str:
+    """Body source of the contract enclosing *pos* (``""`` if none)."""
+    decl = None
+    for m in _CONTRACT_RE.finditer(text):
+        if m.start() < pos:
+            decl = m
+        else:
+            break
+    if decl is None:
+        return ""
+    brace = decl.end() - 1  # ``_CONTRACT_RE`` matches through the opening ``{``
+    return text[brace + 1:_match_brace(text, brace)]
+
+
+def _sender_is_gated(body: str) -> bool:
+    """True if ``msg.sender`` is used as an auth gate — in a comparison, or inside
+    a ``require`` / ``if`` condition — rather than merely logged or passed along."""
+    if "msg.sender" not in body:
+        return False
+    if _SENDER_CMP_RE.search(body):
+        return True
+    for m in _REQUIRE_IF_RE.finditer(body):
+        lparen = body.find("(", m.end() - 1)
+        rparen = _match_paren(body, lparen)
+        if "msg.sender" in body[lparen + 1:rparen]:
+            return True
+    return False
+
+
+def _tracks_single_request(contract_src: str) -> bool:
+    """True if the enclosing contract is a single-outstanding-request consumer:
+    it stores the VRF request id in a scalar state variable and keeps no
+    request-id-keyed mapping, so ignoring the callback's ``requestId`` binds the
+    fulfillment implicitly (only one request can ever be in flight)."""
+    if _REQUEST_KEYED_MAPPING_RE.search(contract_src):
+        return False  # tracks multiple requests by id -> must re-bind on requestId
+    return bool(_SCALAR_REQUEST_STORE_RE.search(contract_src))
+
+
 def _first_param_name(params: str) -> str | None:
     """Name of the first parameter (the request id), or ``None`` if unnamed.
 
@@ -133,7 +185,7 @@ def find_vrf_issues(sources: list[tuple[str, str]]) -> list[VrfIssue]:
             inherits_base = _VRF_BASE in _enclosing_bases(text, m.start())
             external = bool(_VISIBILITY_RE.search(signature))
             has_coord_mod = "oordinator" in signature  # only[VRF]Coordinator
-            checks_sender = "msg.sender" in body
+            checks_sender = _sender_is_gated(body)
             if external and not inherits_base and not has_coord_mod and not checks_sender:
                 issues.append(VrfIssue(
                     "unauthenticated-vrf-callback", path, line, f"{name}(...)",
@@ -144,8 +196,13 @@ def find_vrf_issues(sources: list[tuple[str, str]]) -> list[VrfIssue]:
 
             # (2) unbound request id: the first parameter (requestId) is dropped
             # or never used, so the fulfillment is not tied to a pending request.
+            # A single-outstanding-request consumer (scalar request-id store, no
+            # request-keyed mapping) binds implicitly, so it is not flagged.
             pname = _first_param_name(params)
-            if pname is None or not re.search(rf"\b{re.escape(pname)}\b", body):
+            uses_request_id = pname is not None and bool(
+                re.search(rf"\b{re.escape(pname)}\b", body))
+            if not uses_request_id and not _tracks_single_request(
+                    _enclosing_contract_src(text, m.start())):
                 issues.append(VrfIssue(
                     "unchecked-vrf-request-id", path, line, f"{name}(...)",
                     f"{name} does not use its requestId to bind the fulfillment to "

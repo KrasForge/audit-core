@@ -23,6 +23,8 @@ from audit_core.models import (
     StaticAnalysisRun,
 )
 
+from ._solparse import strip_noncode
+
 # An external call that can hand control to an attacker before state settles.
 # Includes the interface-cast form `IVault(v).withdraw()` so the offline (no
 # call-graph) path matches the graph-backed one. (#1026)
@@ -33,6 +35,9 @@ _EXTERNAL_CALL_RE = re.compile(
 # Mutability keyword as a whole word — `mods` includes the returns(...) clause, so
 # a substring test misreads a mutating `returns (uint256 preview)` as view. (#1062)
 _VIEW_PURE_RE = re.compile(r"\bview\b|\bpure\b")
+# Visibility as whole words too — a substring test treats a return named
+# `publicKeyHash` on an `internal` helper as `public` (externally reachable). (#1854)
+_REACHABLE_RE = re.compile(r"\bexternal\b|\bpublic\b")
 
 _FUNC_RE = re.compile(r"\bfunction\s+(\w+)\s*\(", re.MULTILINE)
 
@@ -177,6 +182,26 @@ def _makes_external_call(func: _Func, facts: GraphFacts | None) -> bool:
     return bool(_EXTERNAL_CALL_RE.search(func.body))
 
 
+def _write_re(var: str) -> str:
+    """Regex source matching an assignment to — or mutation of — state var *var*.
+
+    A plain ``=``/``+=`` test misses the write shapes that clear or bump state
+    after an external call, so a CEI violation via `delete bal[msg.sender]`,
+    `count++`, or `arr.pop()` was invisible to both detectors. This covers, in
+    addition to plain and compound assignment (`= += -= *= /= %= &= |= ^= <<=
+    >>=`): pre/post increment/decrement (`++`/`--`), `delete`, dynamic-array
+    `.push`/`.pop`, and struct-member writes (`pos.debt = …`). (#1854)
+    """
+    v = re.escape(var)
+    return (
+        rf"\bdelete\s+{v}\b"                                      # delete v / delete v[k]
+        rf"|(?:\+\+|--)\s*{v}\b"                                  # ++v / --v
+        rf"|\b{v}\b\s*(?:\[[^\]]*\])?\s*\.\s*(?:push|pop)\s*\("   # v.push( / v.pop(
+        rf"|\b{v}\b\s*(?:\[[^\]]*\])?(?:\s*\.\s*\w+(?:\s*\[[^\]]*\])?)*"
+        rf"\s*(?:=(?!=)|[-+*/%&|^]=|<<=|>>=|\+\+|--)"             # v[.member] <write-op>
+    )
+
+
 def _writes_after_external_call(
     func: _Func, state_vars: set[str], facts: GraphFacts | None,
 ) -> set[str]:
@@ -194,7 +219,7 @@ def _writes_after_external_call(
         return set()
     dirty: set[str] = set()
     for var in state_vars:
-        if re.search(rf"\b{re.escape(var)}\b\s*(?:\[[^\]]*\])?\s*(?:=(?!=)|[-+*/]=)", tail):
+        if re.search(_write_re(var), tail):
             dirty.add(var)
     return dirty
 
@@ -213,6 +238,10 @@ def find_read_only_reentrancy(
     """
     findings: list[ReentrancyFinding] = []
     for path, text in sources:
+        # Strip comments/strings so a `.call{` in a comment or a `"use .call()"`
+        # literal can't fake an external call, and commented declarations can't
+        # leak into `_state_vars`. Offsets are preserved, so `f.line` is exact. (#1854)
+        text = strip_noncode(text)
         state_vars = _state_vars(text)
         if not state_vars:
             continue
@@ -227,7 +256,10 @@ def find_read_only_reentrancy(
                 dirty.setdefault(var, f.name)
 
         for f in funcs:
-            if not _is_view(f):
+            # Only externally reachable (public/external) view getters can be read
+            # by an integrating protocol mid-callback; internal/private helpers
+            # aren't a read-only reentrancy surface. (#1854)
+            if not _is_view(f) or not _is_reachable(f):
                 continue
             for var in sorted(state_vars):
                 if var in dirty and re.search(rf"\b{re.escape(var)}\b", f.body):
@@ -246,7 +278,9 @@ _GUARD_RE = re.compile(r"nonreentrant|noreentrant", re.IGNORECASE)
 
 
 def _is_reachable(func: _Func) -> bool:
-    return "external" in func.mods or "public" in func.mods
+    # Whole words: a return named `publicKeyHash` on an `internal` helper must not
+    # read as `public`/`external`, matching how `_is_view` was tightened. (#1854)
+    return bool(_REACHABLE_RE.search(func.mods))
 
 
 def _is_guarded(func: _Func) -> bool:
@@ -254,8 +288,7 @@ def _is_guarded(func: _Func) -> bool:
 
 
 def _writes(body: str, var: str) -> bool:
-    return bool(re.search(
-        rf"\b{re.escape(var)}\b\s*(?:\[[^\]]*\])?\s*(?:=(?!=)|[-+*/]=)", body))
+    return bool(re.search(_write_re(var), body))
 
 
 def find_cross_function_reentrancy(
@@ -270,6 +303,9 @@ def find_cross_function_reentrancy(
     """
     findings: list[ReentrancyFinding] = []
     for path, text in sources:
+        # Strip comments/strings before any regex matching (see the read-only
+        # detector) so commented calls/writes don't create phantom pairs. (#1854)
+        text = strip_noncode(text)
         state_vars = _state_vars(text)
         if not state_vars:
             continue
@@ -280,7 +316,10 @@ def find_cross_function_reentrancy(
         for a in reachable:
             if not _makes_external_call(a, facts):
                 continue
-            a_writes = {v for v in state_vars if _writes(a.body, v)}
+            # Only vars written *after* the external call are the CEI hazard; a
+            # strict-CEI function that writes before its trailing call is safe and
+            # must not pair up (mirrors the read-only detector's gate). (#1854)
+            a_writes = _writes_after_external_call(a, state_vars, facts)
             for var in sorted(a_writes):
                 for b in reachable:
                     if b.name == a.name or not _writes(b.body, var):

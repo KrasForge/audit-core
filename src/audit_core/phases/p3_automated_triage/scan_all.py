@@ -9,6 +9,7 @@ static-analyzer wrappers are run separately, not here.
 
 from __future__ import annotations
 
+import logging
 from dataclasses import asdict
 from importlib import import_module
 from pathlib import Path
@@ -18,6 +19,8 @@ from audit_core.models import (
     StaticAnalysisFinding,
     StaticAnalysisRun,
 )
+
+_logger = logging.getLogger(__name__)
 
 _BASE = "audit_core.phases.p3_automated_triage."
 
@@ -107,11 +110,23 @@ def registered_tools() -> list[str]:
 def run_findings(
     sources: list[tuple[str, str]],
 ) -> list[tuple[str, list[StaticAnalysisFinding]]]:
-    """Run every registered pass over pre-gathered sources."""
+    """Run every registered pass over pre-gathered sources.
+
+    Each pass is isolated: honouring the graceful-degradation contract, a pass
+    that raises (a bad import, or an internal crash on a malformed source) is
+    logged and degrades to an empty run rather than aborting the whole
+    aggregate, so the remaining passes still contribute their findings and the
+    one-entry-per-pass shape is preserved.
+    """
     results: list[tuple[str, list[StaticAnalysisFinding]]] = []
     for tool, mod, fn in _PASSES:
-        func = getattr(import_module(_BASE + mod), fn)
-        results.append((tool, func(sources)))
+        try:
+            func = getattr(import_module(_BASE + mod), fn)
+            findings = func(sources)
+        except Exception as exc:  # noqa: BLE001 - one bad pass must not sink the rest
+            _logger.warning("[scan-all] pass %s failed, skipping: %s", tool, exc)
+            findings = []
+        results.append((tool, findings))
     return results
 
 

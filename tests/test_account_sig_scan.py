@@ -53,11 +53,15 @@ contract GoodAccount {
 }
 """
 
-# Good: same EntryPoint verifier, but supports ERC-6492 (0x6492 wrapper).
+# Good: same EntryPoint verifier, but supports ERC-6492 (0x6492 wrapper). The
+# marker lives in real code (the detection suffix constant), not just a comment,
+# so it survives comment stripping.
 GOOD_6492 = """
 contract GoodVerifier {
     IEntryPoint public entryPoint;
-    // Supports the ERC-6492 0x6492 wrapper for counterfactual signers.
+    // ERC-6492 detection suffix for counterfactual signers.
+    bytes32 constant ERC6492_SUFFIX =
+        0x6492649264926492649264926492649264926492649264926492649264926492;
     function checkOrder(address signer, bytes32 hash, bytes calldata sig)
         external view
     {
@@ -73,6 +77,39 @@ contract GoodVerifier {
 NOT_SIG = """
 contract Token {
     function transfer(address to, uint256 a) external { bal[to] += a; }
+}
+"""
+
+# Bad: recovers over the raw hash with no binding; a comment merely *mentions*
+# the binding tokens (address(this) / DOMAIN_SEPARATOR / block.chainid) while the
+# code binds nothing. The comment must not suppress the cross-account-replay
+# finding (false negative before comment stripping).
+COMMENT_BINDING = """
+contract CommentBoundAccount {
+    address owner;
+    function isValidSignature(bytes32 hash, bytes calldata sig)
+        external view returns (bytes4)
+    {
+        // TODO: bind to DOMAIN_SEPARATOR / address(this) / block.chainid here.
+        if (ECDSA.recover(hash, sig) == owner) return 0x1626ba7e;
+        return 0xffffffff;
+    }
+}
+"""
+
+# Not a finding: no signature recovery at all (an approval map is consulted). A
+# stale comment mentions ECDSA.recover( , which must not fabricate the recover
+# signal (false positive before comment stripping).
+COMMENT_RECOVER = """
+contract StubAccount {
+    mapping(bytes32 => bool) approved;
+    function isValidSignature(bytes32 hash, bytes calldata sig)
+        external view returns (bytes4)
+    {
+        // Legacy path used ECDSA.recover(hash, sig); now uses an approval map.
+        if (approved[hash]) return 0x1626ba7e;
+        return 0xffffffff;
+    }
 }
 """
 
@@ -99,6 +136,16 @@ def test_erc6492_supported_quiet():
 
 def test_non_sig_ignored():
     assert _shapes(NOT_SIG) == set()
+
+
+def test_comment_domain_binding_does_not_suppress_replay():
+    # Binding tokens sitting only in a comment must not mask the raw-hash recover.
+    assert "sig-7739-cross-account-replay" in _shapes(COMMENT_BINDING)
+
+
+def test_comment_recover_does_not_fabricate():
+    # A ".recover(" reference living only in a comment must not raise a finding.
+    assert _shapes(COMMENT_RECOVER) == set()
 
 
 def _repo(tmp_path: Path) -> Path:

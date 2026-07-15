@@ -101,10 +101,14 @@ class TestRunSlitherCfg:
     def test_success(self, _w, mock_run, tmp_path):
         out_dir = tmp_path / "viz"
         out_dir.mkdir()
-        # Simulate slither writing .dot files
-        (tmp_path / "Token.transfer.dot").write_text("digraph { entry -> body }")
-        (tmp_path / "Token.approve.dot").write_text("digraph { entry -> check }")
-        mock_run.return_value = _fake_run_ok("printed cfg")
+
+        # Simulate slither writing .dot files into its cwd during the run.
+        def _side_effect(cmd, cwd, timeout):
+            (Path(cwd) / "Token.transfer.dot").write_text("digraph { entry -> body }")
+            (Path(cwd) / "Token.approve.dot").write_text("digraph { entry -> check }")
+            return _fake_run_ok("printed cfg")
+
+        mock_run.side_effect = _side_effect
 
         entries = run_slither_cfg(tmp_path, out_dir)
         assert len(entries) == 2
@@ -112,11 +116,45 @@ class TestRunSlitherCfg:
         assert all(e.format == "dot" for e in entries)
         # Files copied to cfg/ subdir
         assert (out_dir / "cfg").is_dir()
+        # Generated .dot files cleaned up from the repo root (#1861)
+        assert list(tmp_path.glob("*.dot")) == []
+
+    @patch(f"{_MOD}.run")
+    @patch(f"{_MOD}.which", return_value=True)
+    def test_ignores_preexisting_dot(self, _w, mock_run, tmp_path):
+        """Stale/pre-existing .dot files must not be attributed to slither. (#1861)"""
+        out_dir = tmp_path / "viz"
+        out_dir.mkdir()
+        stale = tmp_path / "stale.dot"
+        stale.write_text("digraph { pre existing }")
+
+        def _side_effect(cmd, cwd, timeout):
+            (Path(cwd) / "Token.transfer.dot").write_text("digraph { entry -> body }")
+            return _fake_run_ok("printed cfg")
+
+        mock_run.side_effect = _side_effect
+
+        entries = run_slither_cfg(tmp_path, out_dir)
+        # Only the newly-generated .dot is captured, not the stale one.
+        assert len(entries) == 1
+        assert entries[0].address == "Token.transfer"
+        # Stale file left untouched; generated file cleaned up.
+        assert stale.exists()
+        assert not (tmp_path / "Token.transfer.dot").exists()
 
     @patch(f"{_MOD}.run", return_value=_fake_run_empty())
     @patch(f"{_MOD}.which", return_value=True)
     def test_no_dot_files(self, _w, _r, tmp_path):
         assert run_slither_cfg(tmp_path, tmp_path) == []
+
+    @patch(f"{_MOD}.run", return_value=_fake_run_empty())
+    @patch(f"{_MOD}.which", return_value=True)
+    def test_preexisting_dot_only_produces_no_entries(self, _w, _r, tmp_path):
+        """A run that generates nothing must not emit entries for stale .dot. (#1861)"""
+        (tmp_path / "stale.dot").write_text("digraph { pre existing }")
+        assert run_slither_cfg(tmp_path, tmp_path) == []
+        # The stale file is left as-is (not deleted, not misattributed).
+        assert (tmp_path / "stale.dot").exists()
 
 
 # ── orchestrator ────────────────────────────────────────────────────────────
@@ -293,6 +331,27 @@ class TestRunVizArchExtraction:
         dumped = json.dumps(d)
         loaded = json.loads(dumped)
         assert loaded["callGraphs"] == []
+
+    def test_output_dir_none_writes_summary(self, tmp_path):
+        """output_dir=None writes the summary under repo/raw, not a silent no-op. (#1861)"""
+        _make_sol(tmp_path)
+        run_viz_arch_extraction(
+            tmp_path, scope={}, existing_viz={},
+            output_dir=None, skip_tools=True,
+        )
+        raw = tmp_path / "raw" / "phase-3.1.4-summary.txt"
+        assert raw.exists()
+        assert "Phase 3.1.4" in raw.read_text()
+
+    def test_output_dir_none_viz_dir_not_double_nested(self, tmp_path):
+        """output_dir=None resolves the viz dir to repo/visualizations. (#1861)"""
+        _make_sol(tmp_path)
+        run_viz_arch_extraction(
+            tmp_path, scope={}, existing_viz={},
+            output_dir=None, skip_tools=True,
+        )
+        assert (tmp_path / "visualizations").is_dir()
+        assert not (tmp_path / "visualizations" / "visualizations").exists()
 
 
 # ── Soroban / Rust helpers ──────────────────────────────────────────────────
@@ -528,3 +587,46 @@ class TestRunVizArchExtractionSoroban:
         raw = out / "raw" / "phase-3.1.4-summary.txt"
         assert raw.exists()
         assert "Phase 3.1.4" in raw.read_text()
+
+    def test_soroban_output_dir_none_no_double_nest(self, tmp_path):
+        """output_dir=None must land Soroban artifacts in repo/visualizations,
+        not repo/visualizations/visualizations. (#1861)"""
+        _make_rs(tmp_path)
+        with patch(f"{_MOD}._collect_rs_source_files_viz",
+                   return_value=[tmp_path / "lib.rs"]), \
+             patch(f"{_MOD}._generate_soroban_mermaid_call_graph",
+                   return_value="graph LR\n  A --> B"), \
+             patch(f"{_MOD}._generate_soroban_mermaid_trait_diagram",
+                   return_value=""), \
+             patch(f"{_MOD}.which", return_value=False):
+            result = run_viz_arch_extraction(
+                tmp_path, scope={}, existing_viz={},
+                output_dir=None, skip_tools=False,
+                fingerprint={"framework": "soroban"},
+            )
+        # Artifact lands in repo/visualizations, not doubly nested.
+        assert (tmp_path / "visualizations" / "soroban-call-graph.mmd").exists()
+        assert not (tmp_path / "visualizations" / "visualizations").exists()
+        # Summary is written (save_raw base is repo, not None).
+        assert (tmp_path / "raw" / "phase-3.1.4-summary.txt").exists()
+        # And the entry's recorded path is relative to the base (repo).
+        assert len(result.callGraphs) == 1
+        assert result.callGraphs[0].path == "visualizations/soroban-call-graph.mmd"
+
+    def test_soroban_helpers_receive_base_not_viz_dir(self, tmp_path):
+        """The Soroban helpers must be handed the output base, so they append
+        their own visualizations/ exactly once. (#1861)"""
+        _make_rs(tmp_path)
+        out = tmp_path / "out"
+        with patch(f"{_MOD}.run_soroban_call_graph", return_value=[]) as mock_cg, \
+             patch(f"{_MOD}.run_soroban_trait_diagram", return_value=None) as mock_td, \
+             patch(f"{_MOD}.run_soroban_cargo_tree", return_value=None) as mock_ct:
+            run_viz_arch_extraction(
+                tmp_path, scope={}, existing_viz={},
+                output_dir=out, skip_tools=False,
+                fingerprint={"framework": "soroban"},
+            )
+        # Base handed to helpers is `out`, not `out/visualizations`.
+        assert mock_cg.call_args.args[1] == out
+        assert mock_td.call_args.args[1] == out
+        assert mock_ct.call_args.args[1] == out

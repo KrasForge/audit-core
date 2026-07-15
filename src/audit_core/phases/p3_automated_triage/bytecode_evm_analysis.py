@@ -25,6 +25,9 @@ from audit_core.models import (
     StaticAnalysisFinding,
     StaticAnalysisRun,
 )
+from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
+    _normalize_severity,
+)
 from audit_core.runner import log, run, save_raw, which
 
 PHASE = "3.1.3"
@@ -69,7 +72,10 @@ def _collect_bytecodes(
         for jf in artifacts_dir.rglob("*.json"):
             try:
                 data = json.loads(jf.read_text())
-            except (json.JSONDecodeError, OSError):
+            except (json.JSONDecodeError, OSError, ValueError, UnicodeDecodeError):
+                # ValueError/UnicodeDecodeError: a non-UTF-8 ``.json`` file makes
+                # ``read_text()`` raise before ``json.loads`` — skip the one bad
+                # file rather than aborting the whole collection.
                 continue
             bc = ""
             if isinstance(data, dict):
@@ -121,9 +127,11 @@ def _parse_heimdall_output(raw: str, label: str) -> list[StaticAnalysisFinding]:
 
     # Extract warning/error lines
     for m in _HEIMDALL_ISSUE_RE.finditer(raw):
+        raw_sev = m.group("severity")
         findings.append(StaticAnalysisFinding(
             detector="heimdall-decompile",
-            severity=m.group("severity"),
+            severity=_normalize_severity("heimdall", raw_sev),
+            rawSeverity=raw_sev,
             file=label,
             line=0,
             description=m.group("desc").strip()[:500],
@@ -198,17 +206,28 @@ def _parse_mythril_json(raw: str) -> list[StaticAnalysisFinding]:
     findings: list[StaticAnalysisFinding] = []
     try:
         data = json.loads(raw)
-    except (json.JSONDecodeError, TypeError):
+    except (json.JSONDecodeError, ValueError, TypeError):
         return findings
 
-    issues = data if isinstance(data, list) else data.get("issues", [])
+    # A valid-but-non-container JSON (``null`` → ``None``, a bare number/string)
+    # has no ``issues`` and cannot be iterated as findings — degrade gracefully.
+    if isinstance(data, list):
+        issues = data
+    elif isinstance(data, dict):
+        issues = data.get("issues", [])
+    else:
+        return findings
     for issue in issues:
+        if not isinstance(issue, dict):
+            continue
+        raw_sev = issue.get("severity", "")
         findings.append(StaticAnalysisFinding(
             detector=issue.get("title", ""),
-            severity=issue.get("severity", ""),
+            severity=_normalize_severity("mythril", raw_sev),
+            rawSeverity=raw_sev,
             file=issue.get("filename", ""),
             line=issue.get("lineno", 0),
-            description=issue.get("description", "")[:500],
+            description=str(issue.get("description") or "")[:500],
             confidence="",
         ))
     return findings
@@ -938,6 +957,11 @@ def _parse_ethpector_output(raw: str, label: str) -> list[StaticAnalysisFinding]
     except (json.JSONDecodeError, ValueError):
         return findings
 
+    # A valid-but-non-dict payload (``null`` → ``None``, ``[]`` → ``list``) has no
+    # ``.get`` — guard it rather than raising on ``None.get`` / ``list.get``.
+    if not isinstance(data, dict):
+        return findings
+
     # Contract classification
     classification = data.get("classification", data.get("type", ""))
     if classification:
@@ -1053,10 +1077,11 @@ _OPCODE_NAMES: dict[int, str] = {
     0x40: "BLOCKHASH", 0x41: "COINBASE", 0x42: "TIMESTAMP", 0x43: "NUMBER",
     0x44: "PREVRANDAO", 0x45: "GASLIMIT", 0x46: "CHAINID",
     0x47: "SELFBALANCE", 0x48: "BASEFEE",
+    0x49: "BLOBHASH", 0x4a: "BLOBBASEFEE",           # Cancun (EIP-4844/7516)
     0x50: "POP", 0x51: "MLOAD", 0x52: "MSTORE", 0x53: "MSTORE8",
     0x54: "SLOAD", 0x55: "SSTORE", 0x56: "JUMP", 0x57: "JUMPI",
     0x58: "PC", 0x59: "MSIZE", 0x5a: "GAS", 0x5b: "JUMPDEST",
-    0x5c: "TLOAD", 0x5d: "TSTORE", 0x5f: "PUSH0",
+    0x5c: "TLOAD", 0x5d: "TSTORE", 0x5e: "MCOPY", 0x5f: "PUSH0",
     0xf0: "CREATE", 0xf1: "CALL", 0xf2: "CALLCODE", 0xf3: "RETURN",
     0xf4: "DELEGATECALL", 0xf5: "CREATE2",
     0xfa: "STATICCALL", 0xfd: "REVERT", 0xfe: "INVALID", 0xff: "SELFDESTRUCT",
@@ -1240,8 +1265,43 @@ def run_opcode_frequency_analysis(
 # ── bytecode similarity / library detection (pure Python) ──────────────────
 
 
+#: Hex-encoded ASCII of the CBOR text-string keys Solidity uses in its metadata
+#: footer (``ipfs``/``bzzr0``/``bzzr1``/``solc``). A CBOR length prefix precedes
+#: each key, so we match these as substrings of the candidate region.
+_CBOR_KEY_MARKERS: tuple[str, ...] = (
+    "69706673",    # "ipfs"
+    "627a7a7230",  # "bzzr0"
+    "627a7a7231",  # "bzzr1"
+    "736f6c63",    # "solc"
+)
+
+
+def _looks_like_cbor_metadata(meta_region: str) -> bool:
+    """Whether *meta_region* (hex) plausibly is a Solidity CBOR metadata footer.
+
+    The genuine footer is a CBOR map, so its first byte is a map header
+    (``0xa1``..``0xa3`` for a 1–3 pair map); as a fallback we also accept a region
+    that carries one of the known text-string keys (``ipfs``/``bzzr0``/``solc``).
+    """
+    if len(meta_region) < 2:
+        return False
+    if meta_region[:2].lower() in ("a1", "a2", "a3"):
+        return True
+    low = meta_region.lower()
+    return any(marker in low for marker in _CBOR_KEY_MARKERS)
+
+
 def _strip_metadata(hex_bc: str) -> str:
-    """Strip Solidity CBOR metadata suffix from hex bytecode."""
+    """Strip the Solidity CBOR metadata suffix from hex bytecode.
+
+    The trailing 2 bytes are only a metadata length when a CBOR footer actually
+    exists. Bytecode without one — Vyper, ``solc --no-cbor-metadata``, Huff /
+    hand-written, or init/creation bytecode — carries genuine code in those last
+    bytes, and a small nonzero value there would otherwise strip real opcodes
+    (dropping a trailing SELFDESTRUCT/DELEGATECALL/JUMPDEST from every downstream
+    code walker). So we validate the pointed-at region as CBOR before stripping
+    and otherwise return the bytecode unchanged. (#1848)
+    """
     bc = _clean_hex(hex_bc)
     if len(bc) < 4:
         return bc
@@ -1251,7 +1311,9 @@ def _strip_metadata(hex_bc: str) -> str:
     except ValueError:
         return bc
     if 0 < meta_len < len(bc) - 4:
-        return bc[:-(meta_len + 4)]
+        meta_region = bc[-(meta_len + 4):-4]
+        if _looks_like_cbor_metadata(meta_region):
+            return bc[:-(meta_len + 4)]
     return bc
 
 
@@ -1539,6 +1601,12 @@ def _extract_dispatcher_selectors(opcodes: list[int], raw_bc: bytes) -> list[dic
     # A PUSH4 is only a dispatcher selector once an EQ compares it — otherwise
     # ERC-165 interface IDs / magic constants are mis-read as selectors. (#1040)
     selector_has_eq = False
+    # Value of the most recent PUSH immediate, tracked during the forward scan.
+    # The dispatch jump target is the PUSHn right before the JUMPI; reading it
+    # forward (where opcode boundaries are already known) avoids the old backward
+    # byte-scan, which mistook a data byte in the 0x60–0x7f range for a PUSH
+    # opcode and left the target unresolved (a payable false-negative). (#1848)
+    last_push_val = -1
 
     # Build an approx PC → opcode index map for PUSH-skipped bytes
     # We need the *actual* byte positions to correlate PUSH4 immediates
@@ -1563,27 +1631,9 @@ def _extract_dispatcher_selectors(opcodes: list[int], raw_bc: bytes) -> list[dic
 
         if op == 0x57 and last_selector and selector_has_eq \
                 and last_selector not in seen_selectors:
-            # JUMPI — branch target
-            # The PUSH immediately before JUMPI holds the target JUMPDEST
-            # Try to read it from the two bytes before this opcode
-            target = -1
-            # Look back up to 5 bytes for a PUSHn immediate
-            for back in range(1, 6):
-                prev_pos = byte_pos - back
-                if prev_pos < 0:
-                    break
-                prev_op = bc[prev_pos]
-                if 0x60 <= prev_op <= 0x7f:
-                    push_size = prev_op - 0x5f
-                    if prev_pos + push_size < byte_pos:
-                        try:
-                            target = int.from_bytes(
-                                bc[prev_pos + 1: prev_pos + 1 + push_size],
-                                "big",
-                            )
-                        except ValueError:
-                            pass
-                    break
+            # JUMPI — the PUSHn immediately before holds the target JUMPDEST,
+            # captured forward as ``last_push_val`` (-1 when indeterminate).
+            target = last_push_val
 
             # Payability: follow the branch target and look for the non-payable
             # CALLVALUE/ISZERO/REVERT guard there. When the target can't be
@@ -1598,26 +1648,18 @@ def _extract_dispatcher_selectors(opcodes: list[int], raw_bc: bytes) -> list[dic
             })
             last_selector = None
             selector_has_eq = False
+            last_push_val = -1
 
-        # Advance ptr, skipping PUSH immediates
+        # Advance ptr, recording the PUSH immediate and skipping it
         if 0x60 <= op <= 0x7f:
-            byte_pos += op - 0x5f  # skip immediates
+            push_size = op - 0x5f
+            imm = bc[byte_pos + 1: byte_pos + 1 + push_size]
+            if len(imm) == push_size:
+                last_push_val = int.from_bytes(imm, "big")
+            byte_pos += push_size  # skip immediates
         byte_pos += 1
 
     return entries
-
-
-def _check_fallback_receive(opcodes: list[int]) -> dict:
-    """Return basic info about fallback/receive handler presence."""
-    opset = set(opcodes)
-    has_callvalue = 0x34 in opset
-    has_revert = 0xfd in opset
-    # Heuristic: if a very small contract only has STOP/REVERT after dispatch
-    # it has no payable fallback
-    return {
-        "hasCallvalue": has_callvalue,
-        "hasRevert": has_revert,
-    }
 
 
 def run_dispatcher_topology_analysis(
@@ -2373,11 +2415,12 @@ _OPCODE_GAS: dict[int, int] = {
     0x3b: 100, 0x3c: 100, 0x3f: 100,               # EXTCODESIZE EXTCODECOPY EXTCODEHASH
     0x40: 20, 0x41: 2, 0x42: 2, 0x43: 2,           # BLOCKHASH COINBASE TIMESTAMP NUMBER
     0x44: 2, 0x45: 2, 0x46: 2, 0x47: 5, 0x48: 2,  # PREVRANDAO GASLIMIT CHAINID SELFBALANCE BASEFEE
+    0x49: 3, 0x4a: 2,                              # BLOBHASH BLOBBASEFEE (Cancun)
     0x50: 2, 0x51: 3, 0x52: 3, 0x53: 3,            # POP MLOAD MSTORE MSTORE8
     0x54: 100, 0x55: 20000,                         # SLOAD SSTORE (cold; worst-case)
     0x56: 8, 0x57: 10, 0x58: 2, 0x59: 2, 0x5a: 2, # JUMP JUMPI PC MSIZE GAS
     0x5b: 1,    # JUMPDEST
-    0x5c: 100, 0x5d: 100,                           # TLOAD TSTORE
+    0x5c: 100, 0x5d: 100, 0x5e: 3,                  # TLOAD TSTORE MCOPY (base)
     0x5f: 2,    # PUSH0
     0xf0: 32000, 0xf1: 100, 0xf2: 100,             # CREATE CALL CALLCODE (base)
     0xf3: 0, 0xf4: 100, 0xf5: 32000,               # RETURN DELEGATECALL CREATE2
@@ -2718,11 +2761,13 @@ def run_bytecode_evm_analysis(
         # no run at all, which is distinct from a clean 0-finding scan. (#1038)
         _log("ethersolve unavailable (needs java + $ETHERSOLVE_JAR) — skipping")
 
-    # ── WhatsABI (via npx) ──────────────────────────────────────────────
-    if which("npx"):
+    # ── WhatsABI (npm install + node shim) ──────────────────────────────
+    # run_whatsabi drives `npm install` + a `node` shim (WhatsABI has no CLI
+    # bin), so gate on those binaries — not `npx`, which the runner never uses.
+    if which("npm") and which("node"):
         runs.append(run_whatsabi(bytecodes, repo, output_dir=output_dir))
     else:
-        _log("npx not found — skipping whatsabi")
+        _log("npm+node not found — skipping whatsabi")
 
     # ── EVMole ──────────────────────────────────────────────────────────
     if which("evmole"):
@@ -3226,9 +3271,11 @@ def find_dead_code_in_custody(
     if not custody:
         return []
 
+    # Only ``jumpdest-dead-code`` is emitted by a producer; the reachability
+    # walker never emits a ``jumpdest-unreachable`` detector, so listing it here
+    # matched nothing.
     _DEAD_CODE_DETECTORS: frozenset[str] = frozenset({
         "jumpdest-dead-code",
-        "jumpdest-unreachable",
     })
 
     results: list[dict] = []

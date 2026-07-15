@@ -24,6 +24,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from ._solparse import strip_noncode
+
 _FUNC_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
 
 _SCOPE_RE = re.compile(
@@ -98,7 +100,17 @@ def _func_bodies(text: str) -> list[tuple[str, str, int]]:
 def find_erc3009_issues(sources: list[tuple[str, str]]) -> list[Erc3009Issue]:
     """Flag ERC-3009 authorization-transfer hazards."""
     issues: list[Erc3009Issue] = []
-    for path, text in sources:
+    for path, raw in sources:
+        # Strip comments / string literals before matching so an ERC-3009 token
+        # parked in a comment or string cannot flip an absence test — a NatSpec
+        # like "the authorization is now valid" satisfying _VALIDITY_RE and
+        # suppressing erc3009-missing-validity-window, or a `// authorizationState`
+        # / `nonces[` note satisfying _NONCE_CONSUME_RE and suppressing
+        # erc3009-auth-not-consumed (both false negatives), while keeping the
+        # intended `now` alias / nonce-consume tokens when they are real code.
+        # strip_noncode blanks each span to same-length spaces, so every offset —
+        # and hence the line math below — stays correct.
+        text = strip_noncode(raw)
         if not _SCOPE_RE.search(text):
             continue
 

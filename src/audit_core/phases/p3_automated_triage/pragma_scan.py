@@ -10,7 +10,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from ._solparse import line_of as _line_of
+from ._solparse import line_of as _line_of, strip_noncode
 
 _PRAGMA_RE = re.compile(r"pragma\s+solidity\s+([^;]+);")
 _CARET_RE = re.compile(r"\^")
@@ -271,7 +271,14 @@ def find_miscompilation_issues(
 ) -> list[MiscompIssue]:
     """Flag SOL-ID compiler miscompilations (source pattern AND forbidden version)."""
     issues: list[MiscompIssue] = []
-    for path, text in sources:
+    for path, raw in sources:
+        # Blank comments/strings before matching: an advisory trigger pattern
+        # (``ecrecover(``, ``assembly``, ``.push(`` ...) — or even a ``pragma``
+        # line — that appears only inside a comment or string literal must not
+        # combine with a real pragma to raise a high-confidence miscompilation
+        # finding. strip_noncode replaces each span with same-length spaces, so
+        # every offset (and hence every _line_of result) is unchanged.
+        text = strip_noncode(raw)
         pragmas = [
             (m, rng)
             for m in _PRAGMA_RE.finditer(text)

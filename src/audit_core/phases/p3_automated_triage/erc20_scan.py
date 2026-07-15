@@ -17,7 +17,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from ._solparse import line_of as _line_of
+from ._solparse import line_of as _line_of, strip_noncode
 from .account_compat_scan import is_erc721_approve_line, is_erc721_transfer_line
 
 # A bare statement whose first token is the call itself: preceded by a statement
@@ -79,6 +79,12 @@ def find_erc20_issues(sources: list[tuple[str, str]]) -> list[ERC20Issue]:
     """Flag bare ERC20 calls whose boolean return value is discarded."""
     issues: list[ERC20Issue] = []
     for path, text in sources:
+        # Blank comments/strings before matching so a bare call sitting inside a
+        # /* ... */ block (whose newline start satisfies the (?:^|[;{}]) boundary)
+        # or a string literal is not flagged. strip_noncode replaces each span with
+        # same-length spaces and keeps newlines, so every offset -- and hence every
+        # _line_of result -- is unchanged; a drop-in for the raw text.
+        text = strip_noncode(text)
         for m in _BARE_CALL_RE.finditer(text):
             method = m.group("method")
             if _top_level_args(m.group("args")) != _ERC20_ARITY[method]:

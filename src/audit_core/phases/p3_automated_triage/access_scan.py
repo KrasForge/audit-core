@@ -11,6 +11,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from ._solparse import strip_noncode
+
 _FUNC_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
 _INIT_NAME_RE = re.compile(r"^(?:initialize|initialise|__?init)", re.IGNORECASE)
 _INITIALIZER_GUARD_RE = re.compile(
@@ -175,6 +177,12 @@ def find_access_issues(sources: list[tuple[str, str]]) -> list[AccessIssue]:
     """Flag unprotected initializers, tx.origin auth, and unguarded setters."""
     issues: list[AccessIssue] = []
     for path, text in sources:
+        # Blank comments/strings before parsing so a `function NAME(` header, a
+        # `tx.origin ==` token, or a privileged-state write that lives only in a
+        # comment (or a string literal) is not mistaken for live code. strip_noncode
+        # replaces each span with same-length spaces and keeps newlines, so every
+        # offset -- and hence the line numbers _functions reports -- is unchanged.
+        text = strip_noncode(text)
         funcs = _functions(text)
         state_vars = _state_vars(text, funcs)
         for f in funcs:

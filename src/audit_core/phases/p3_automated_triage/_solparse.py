@@ -22,11 +22,18 @@ def line_of(text: str, pos: int) -> int:
 # comments) so a ``//`` or ``/*`` *inside* a string never starts a comment, and a
 # quote inside a comment never starts a string. Escaped quotes (``\"`` / ``\'``)
 # are consumed by the ``\\.`` branch so they do not terminate the literal early.
+#
+# Each delimited span also accepts end-of-input as a closing delimiter
+# (``(?:\*/|$)`` / ``(?:"|$)`` / ``(?:'|$)``), so an *unterminated* comment or
+# string that runs to EOF — common in partial / non-compiling input such as a
+# diff hunk — is still blanked rather than surviving as apparent live code. The
+# real closer is listed first in each alternation, so well-formed input is
+# unaffected. ``$`` is zero-width, so length preservation (below) is unchanged.
 _NONCODE_RE = re.compile(
-    r"/\*.*?\*/"                 # /* block comment */ (may span lines)
-    r"|//[^\n]*"                 # // line comment
-    r'|"(?:\\.|[^"\\\n])*"'      # "double-quoted string literal"
-    r"|'(?:\\.|[^'\\\n])*'",     # 'single-quoted char / string literal'
+    r"/\*.*?(?:\*/|$)"              # /* block comment */ (may span lines; EOF-tolerant)
+    r"|//[^\n]*"                    # // line comment
+    r'|"(?:\\.|[^"\\\n])*(?:"|$)'   # "double-quoted string literal" (EOF-tolerant)
+    r"|'(?:\\.|[^'\\\n])*(?:'|$)",  # 'single-quoted char / string literal' (EOF-tolerant)
     re.DOTALL,
 )
 

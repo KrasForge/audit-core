@@ -29,6 +29,9 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from ._solparse import line_of as _line_of
+from ._solparse import strip_noncode
+
 _FUNC_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
 
 # The file uses transient storage at all.
@@ -98,6 +101,14 @@ def _split_top_comma(args: str) -> list[str]:
 
 
 def _func_bodies(text: str) -> list[tuple[str, str, int]]:
+    """Each function's (name, body-including-braces, absolute char offset of the
+    body's opening `{`).
+
+    The brace offset — not the `function`-keyword line — anchors finding lines:
+    ``_line_of(text, brace + body_offset)`` is exact even when the signature spans
+    several lines, whereas adding ``body.count("\\n", ...)`` to the keyword line
+    silently drops the newlines between the keyword and the `{`.
+    """
     out: list[tuple[str, str, int]] = []
     for m in _FUNC_RE.finditer(text):
         brace = text.find("{", m.end())
@@ -113,8 +124,7 @@ def _func_bodies(text: str) -> list[tuple[str, str, int]]:
                 if depth == 0:
                     break
             j += 1
-        out.append((m.group(1), text[brace:j + 1],
-                    text.count("\n", 0, m.start()) + 1))
+        out.append((m.group(1), text[brace:j + 1], brace))
     return out
 
 
@@ -135,10 +145,27 @@ def find_transient_issues(sources: list[tuple[str, str]]) -> list[TransientIssue
     """Flag transient-storage (EIP-1153) not-cleared-on-exit / double-count shapes."""
     issues: list[TransientIssue] = []
     for path, text in sources:
+        # Strip comments / string literals first so a `// tstore(slot, 0)` cannot
+        # register a phantom clear (a false negative that suppresses a real leak)
+        # and a `// tstore(slot, 1)` cannot register a phantom set (a false
+        # positive). strip_noncode preserves every offset, so line math is intact.
+        text = strip_noncode(text)
         if not _SCOPE_RE.search(text):
             continue
 
-        for name, body, line in _func_bodies(text):
+        # A `tstore(slot, 0)` anywhere in the file — including a sibling modifier
+        # or an internal `_clearLock()` helper, which are not scanned as
+        # `function` bodies — resets the slot before the tx ends. Collect those
+        # file-wide clears so the per-function pass does not flag a lock whose
+        # reset simply lives in a different body (the transient-lock modifier
+        # pattern).
+        file_cleared: set[str] = {
+            re.sub(r"\s+", "", slot)
+            for slot, value, _off in _tstores(text)
+            if value == "0"
+        }
+
+        for name, body, brace in _func_bodies(text):
             writes = _tstores(body)
             if not writes:
                 continue
@@ -156,11 +183,15 @@ def find_transient_issues(sources: list[tuple[str, str]]) -> list[TransientIssue
             for key, spos in set_pos.items():
                 is_auth = bool(_AUTH_NAME_RE.search(key) or _AUTH_NAME_RE.search(name))
                 if key not in clear_pos:
+                    # Cleared in a sibling modifier / helper (not this body) — the
+                    # slot is reset before the tx ends, so this is not a leak.
+                    if key in file_cleared:
+                        continue
                     # Set but never cleared → survives to the end of the tx.
                     if is_auth:
                         issues.append(TransientIssue(
                             "transient-approval-survives-tx", path,
-                            line + body.count("\n", 0, spos),
+                            _line_of(text, brace + spos),
                             f"tstore({key}, ...)",
                             f"{name} sets a transient approval/auth flag "
                             f"(tstore into {key}) but never zeroes it; EIP-1153 "
@@ -172,7 +203,7 @@ def find_transient_issues(sources: list[tuple[str, str]]) -> list[TransientIssue
                     else:
                         issues.append(TransientIssue(
                             "transient-lock-not-cleared", path,
-                            line + body.count("\n", 0, spos),
+                            _line_of(text, brace + spos),
                             f"tstore({key}, ...)",
                             f"{name} sets a transient lock/flag (tstore into "
                             f"{key}) but no matching tstore({key}, 0) resets it on "
@@ -188,7 +219,7 @@ def find_transient_issues(sources: list[tuple[str, str]]) -> list[TransientIssue
                 if cpos > spos and _RETURN_RE.search(body[spos:cpos]) and not is_auth:
                     issues.append(TransientIssue(
                         "transient-lock-cleared-on-partial-exit", path,
-                        line + body.count("\n", 0, spos),
+                        _line_of(text, brace + spos),
                         f"tstore({key}, ...)",
                         f"{name} resets its transient lock ({key}) only at the "
                         "end, but an early `return` sits between the set and the "

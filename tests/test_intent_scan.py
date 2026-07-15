@@ -136,6 +136,112 @@ def test_non_intent_ignored():
     assert _shapes(NOT_INTENT) == set()
 
 
+# --- #1909: comment suppression, helper indirection, dead is_open branch ---
+
+# Bad: the fill's ONLY order-binding reference (resolveOrder / order.recipient)
+# lives in a comment; the live body never binds the filler bytes. The comment
+# must not read as real order validation and suppress the finding.
+COMMENT_ORDER_BINDING = """
+contract CommentSettler is IDestinationSettler {
+    mapping(bytes32 => bytes) public stored;
+    function fill(bytes32 orderId, bytes calldata originData, bytes calldata fillerData)
+        external
+    {
+        // real code should call resolveOrder(orderId) and check order.recipient
+        stored[orderId] = fillerData;
+    }
+}
+"""
+
+# Bad: the deadline check lives only in a comment; the live body never enforces
+# expiry. The commented block.timestamp / fillDeadline must not fake enforcement.
+COMMENT_DEADLINE = """
+struct OrderData { address token; uint32 fillDeadline; }
+contract DeadlineSettler is IDestinationSettler {
+    mapping(bytes32 => bytes) public stored;
+    function fill(bytes32 orderId, bytes calldata originData, bytes calldata fillerData)
+        external
+    {
+        // TODO enforce require(block.timestamp <= fillDeadline, "expired");
+        stored[orderId] = fillerData;
+    }
+}
+"""
+
+# Good: order binding routed through a helper (`_bindToOrder`) with no literal
+# order token at the call site, and repayment paid after binding — the helper
+# indirection must not read as unvalidated / filler-controlled.
+HELPER_ORDER_BINDING = """
+contract HelperSettler is IDestinationSettler {
+    function fill(bytes32 orderId, bytes calldata originData, bytes calldata fillerData)
+        external
+    {
+        _bindToOrder(orderId, originData, fillerData);
+        address to = abi.decode(fillerData, (address));
+        IERC20(token).safeTransfer(to, amount);
+    }
+    function _bindToOrder(bytes32 id, bytes calldata a, bytes calldata b) internal {}
+}
+"""
+
+# Good: expiry enforced through a helper (`_notExpired`) — no literal deadline /
+# block.timestamp token in the body — must not read as a missing-deadline hazard.
+HELPER_DEADLINE = """
+struct OrderData { uint32 fillDeadline; }
+contract ExpirySettler is IDestinationSettler {
+    mapping(bytes32 => bytes) public stored;
+    function fill(bytes32 orderId, bytes calldata originData, bytes calldata fillerData)
+        external
+    {
+        require(_notExpired(orderId), "expired");
+        _bindToOrder(orderId, originData);
+        stored[orderId] = fillerData;
+    }
+    function _bindToOrder(bytes32 id, bytes calldata d) internal {}
+    function _notExpired(bytes32 id) internal view returns (bool) {}
+}
+"""
+
+# An open/resolve flow that references originData in its body but enforces no
+# deadline: detector 3 is scoped to fill only, so this must stay quiet (the old
+# `is_open` disjunct is gone).
+OPEN_WITH_ORIGIN_DATA = """
+struct OrderData { uint32 openDeadline; }
+contract OpenSettler is IOriginSettler {
+    mapping(bytes32 => bytes) public stored;
+    function resolve(bytes32 orderId, bytes calldata originData) external {
+        stored[orderId] = originData;
+    }
+}
+"""
+
+
+def test_comment_only_order_binding_does_not_suppress_filler_data():
+    # #1909: order-binding tokens inside a comment must not suppress the finding.
+    assert "unvalidated-filler-data" in _shapes(COMMENT_ORDER_BINDING)
+
+
+def test_comment_only_deadline_does_not_suppress_missing_deadline():
+    # #1909: a deadline check that exists only in a comment is not enforcement.
+    assert "missing-deadline-enforcement" in _shapes(COMMENT_DEADLINE)
+
+
+def test_helper_order_binding_not_flagged():
+    # #1909: order binding via a helper call is real validation — no FP.
+    assert _shapes(HELPER_ORDER_BINDING) == set()
+
+
+def test_helper_deadline_enforcement_not_flagged():
+    # #1909: expiry via a helper (`_notExpired`) is enforcement — no deadline FP.
+    assert "missing-deadline-enforcement" not in _shapes(HELPER_DEADLINE)
+
+
+def test_open_flow_with_origin_data_not_flagged_for_deadline():
+    # #1909: detector 3 is scoped to fill; an open/resolve body with originData
+    # but no deadline must not raise missing-deadline-enforcement.
+    assert "missing-deadline-enforcement" not in _shapes(OPEN_WITH_ORIGIN_DATA)
+
+
 def _repo(tmp_path: Path) -> Path:
     repo = tmp_path / "repo"
     (repo / "src").mkdir(parents=True)

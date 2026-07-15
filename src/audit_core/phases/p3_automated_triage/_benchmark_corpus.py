@@ -123,6 +123,7 @@ contract C {
     _c("context_immutable_upgradeable", """
 contract C is Initializable {
     address public immutable owner;
+    uint256 public balance;
     function initialize(address o) external initializer { owner = o; }
 }
 """, "immutable-in-upgradeable", "missing-disable-initializers",

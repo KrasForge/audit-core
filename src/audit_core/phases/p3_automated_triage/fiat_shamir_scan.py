@@ -41,7 +41,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from ._solparse import line_of as _line_of
+from ._solparse import line_of as _line_of, strip_noncode
 
 # -- Proving-system surface --------------------------------------------------
 # Fiat-Shamir systems (PLONK / Halo2 / Nova / Bulletproofs). Groth16 is
@@ -52,8 +52,6 @@ _FS_SYSTEM_RE = re.compile(
     r"plonk|halo\s?2|bulletproof|inner[_\s]?product|relaxedr1cs|folding"
     r"|\bnova\b",
     re.IGNORECASE)
-# Groth16 markers — used only to make the "no Fiat-Shamir" skip explicit.
-_GROTH16_RE = re.compile(r"Groth\s?16|groth16", re.IGNORECASE)
 # A challenge / transcript concept anywhere in the verifier.
 _CHALLENGE_RE = re.compile(
     r"challenge|transcript|squeeze|fiat[-_\s]?shamir", re.IGNORECASE)
@@ -75,6 +73,17 @@ _COMMITMENT_FIELD_RE = re.compile(
     r"(?:uint256\[2\]|uint256\[2\]\s+memory|G1Point|G2Point|G1Affine|G2Affine)"
     r"\s+(\w+)\s*;")
 _STRUCT_RE = re.compile(r"\bstruct\s+(\w+)\s*\{")
+# The dominant snarkjs-generated PLONK / Halo2 verifier has NO proof struct: it
+# passes every commitment as one flat ``uint256[N] calldata _proof`` array (N a
+# multiple of the coordinates-per-point, i.e. > 2). Treat that whole array as a
+# single commitment surface so the transcript-absorption check has something to
+# bind against instead of silently seeing ``commitments == []``.
+_FLAT_PROOF_RE = re.compile(
+    r"\buint256\s*\[\s*(\d+)\s*\]\s+(?:calldata|memory)\s+(\w+)")
+# A proof decoded into individual affine coordinates: a ``uint256 Ax, uint256 Ay``
+# (or ``A_x`` / ``A_y``) pair is one G1 commitment. Captured as base / separator /
+# axis so an x- and a y-coordinate sharing a base can be paired.
+_COORD_RE = re.compile(r"\buint256\s+(\w*?)(_?)([xXyY])\b")
 
 # The public-input surface (the token this verifier uses for its public inputs).
 _PUBINPUT_RE = re.compile(
@@ -147,9 +156,23 @@ def _functions(text: str) -> list[_Func]:
 
 
 def _commitment_names(text: str) -> list[str]:
-    """The prover commitment / round-message names declared on a proof struct
-    (its curve-point fields), in declaration order, de-duplicated."""
+    """The prover commitment / round-message names whose absorption into the
+    transcript must be checked, in declaration order, de-duplicated. Three
+    shapes are recognised:
+
+    * curve-point fields on a proof struct (``uint256[2] A`` / ``G1Point A``);
+    * the dominant snarkjs flat proof array (``uint256[24] calldata _proof``,
+      no struct at all) — the whole array as one commitment surface; and
+    * a proof decoded into individual ``uint256 Ax, Ay`` affine-coordinate
+      scalars — one commitment per x/y pair, represented by its x-coordinate.
+    """
     names: list[str] = []
+
+    def _add(name: str) -> None:
+        if name and name not in names:
+            names.append(name)
+
+    # (a) curve-point fields declared on a proof struct.
     for sm in _STRUCT_RE.finditer(text):
         brace = text.find("{", sm.end() - 1)
         if brace == -1:
@@ -157,9 +180,27 @@ def _commitment_names(text: str) -> list[str]:
         end = _match_brace(text, brace)
         body = text[brace + 1:end]
         for fm in _COMMITMENT_FIELD_RE.finditer(body):
-            name = fm.group(1)
-            if name not in names:
-                names.append(name)
+            _add(fm.group(1))
+
+    # (b) flat snarkjs proof array ``uint256[N] calldata _proof`` (N > 2, a
+    #     multi-point proof with a proof-like name) — one commitment surface.
+    for fm in _FLAT_PROOF_RE.finditer(text):
+        if int(fm.group(1)) > 2 and "proof" in fm.group(2).lower():
+            _add(fm.group(2))
+
+    # (c) a proof decoded into ``uint256 Ax, Ay`` affine coordinates: one G1
+    #     commitment per base declaring BOTH an x- and a y-coordinate, keyed by
+    #     the x-coordinate scalar (a concrete token the transcript would absorb).
+    coords: dict[str, dict[str, str]] = {}
+    for cm in _COORD_RE.finditer(text):
+        base, sep, axis = cm.group(1), cm.group(2), cm.group(3)
+        if not base:
+            continue
+        coords.setdefault(base, {})[axis.lower()] = base + sep + axis
+    for axes in coords.values():
+        if "x" in axes and "y" in axes:
+            _add(axes["x"])
+
     return names
 
 
@@ -183,7 +224,13 @@ def find_fiat_shamir_issues(
 ) -> list[FiatShamirIssue]:
     """Flag Fiat-Shamir transcript-completeness hazards on verifier surfaces."""
     issues: list[FiatShamirIssue] = []
-    for path, text in sources:
+    for path, raw in sources:
+        # Blank comments + string literals (offsets preserved) before any
+        # matching, so a proving-system / challenge token that appears only in a
+        # NatSpec header (e.g. a Groth16 file whose comment mentions "PLONK-style
+        # Fiat-Shamir challenge") cannot fabricate a finding. Siblings
+        # (precompile-crypto / vrf) strip the same way.
+        text = strip_noncode(raw)
         # -- proving-system gate: a Fiat-Shamir system + a challenge concept.
         #    A Groth16-only verifier has neither → no finding. ---------------
         if not (_FS_SYSTEM_RE.search(text) and _CHALLENGE_RE.search(text)):

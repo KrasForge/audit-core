@@ -12,6 +12,7 @@ import re
 from dataclasses import dataclass
 
 from ._solparse import line_of as _line_of
+from ._solparse import strip_noncode
 
 _LOOP_RE = re.compile(r"\b(for|while)\b\s*\(")
 _MSG_VALUE_RE = re.compile(r"\bmsg\.value\b")
@@ -19,9 +20,21 @@ _MSG_VALUE_RE = re.compile(r"\bmsg\.value\b")
 _PAYABLE_FN_RE = re.compile(r"\bfunction\s+\w+\s*\([^;{}]*\)[^;{}]*\bpayable\b")
 _RECEIVE_RE = re.compile(r"\breceive\s*\(\s*\)\s*external\s+payable")
 _FALLBACK_PAYABLE_RE = re.compile(r"\bfallback\s*\([^)]*\)[^;{}]*\bpayable\b")
-# Sends ETH out.
+# Sends ETH out. Beyond the high-level `.transfer` / `.send` / `.call{value:…}`
+# and `selfdestruct`, a contract can also pay ETH out via the inline-assembly
+# `call` / `callcode` opcode (value is the 3rd argument — a bare `call(` not
+# preceded by a member `.`, which also skips `staticcall` / `delegatecall`) or a
+# library helper (SafeTransferLib.safeTransferETH & friends, OpenZeppelin
+# Address.sendValue / functionCallWithValue). Missing these egress paths would
+# falsely report the contract as locking ether.
 _ETH_OUT_RE = re.compile(
-    r"\.\s*transfer\s*\(|\.\s*send\s*\(|\.\s*call\s*\{[^}]*value|selfdestruct\s*\(")
+    r"\.\s*transfer\s*\("
+    r"|\.\s*send\s*\("
+    r"|\.\s*call\s*\{[^}]*value"
+    r"|selfdestruct\s*\("
+    r"|(?<!\.)\bcall(?:code)?\s*\("
+    r"|(?:safeTransferETH|forceSafeTransferETH|safeTransferAllETH"
+    r"|sendValue|functionCallWithValue)\s*\(")
 
 
 @dataclass(frozen=True)
@@ -82,7 +95,13 @@ def _accepts_eth(text: str) -> bool:
 def find_ethvalue_issues(sources: list[tuple[str, str]]) -> list[EthValueIssue]:
     """Flag msg.value used in loops and contracts that lock ether."""
     issues: list[EthValueIssue] = []
-    for path, text in sources:
+    for path, raw in sources:
+        # Match on comment/string-stripped source so a `for` / `{` / `msg.value`
+        # / `.transfer(` that lives only inside a comment or string literal can
+        # neither fabricate nor suppress a finding, and a string brace cannot
+        # desync the loop-body brace matcher. strip_noncode preserves length and
+        # newlines, so every offset and `_line_of` result is unchanged.
+        text = strip_noncode(raw)
         spans = _loop_body_spans(text)
         for m in _MSG_VALUE_RE.finditer(text):
             if any(a <= m.start() <= b for a, b in spans):

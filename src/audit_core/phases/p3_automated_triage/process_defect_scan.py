@@ -34,7 +34,7 @@ from audit_core.models import (
     StaticAnalysisRun,
 )
 
-from ._solparse import line_of as _line_of
+from ._solparse import line_of as _line_of, strip_noncode
 
 # Canonical taxonomy bug-class ID (reserved in bug-class-taxonomy.md).
 BUG_CLASS = "process-defect"
@@ -178,7 +178,12 @@ def _natspec_block_above(text: str, decl_start: int) -> str:
     block (a plain ``/* … */`` block only when it carries a NatSpec tag). Any
     non-comment or blank line directly above the declaration breaks the block.
     """
-    lines = text[:decl_start].rstrip().splitlines()
+    # Strip only the declaration line's own leading indentation (spaces / tabs),
+    # never the trailing newline(s): a plain ``.rstrip()`` would swallow an
+    # intervening blank line, making the "blank line breaks the block" guard
+    # below unreachable (a NatSpec detached by a blank line would count as
+    # present).
+    lines = text[:decl_start].rstrip(" \t").splitlines()
     j = len(lines) - 1
     if j < 0 or lines[j].strip() == "":
         return ""
@@ -216,12 +221,18 @@ def natspec_findings(
 ) -> list[StaticAnalysisFinding]:
     """Flag public / external functions and events carrying no NatSpec → 36.6."""
     out: list[StaticAnalysisFinding] = []
-    for path, text in sources:
+    for path, raw in sources:
+        # Match over comment/string-stripped source so a ``function``/``event``
+        # keyword *inside* a comment or string (e.g. a NatSpec ``@dev unlike
+        # function reset()…``) is not mistaken for a real declaration. Offsets
+        # are preserved, so ``raw`` is still the reference for the NatSpec block
+        # directly above the declaration.
+        text = strip_noncode(raw, strings=True)
         for m in _FUNC_RE.finditer(text):
             header = _header(text, m.start())
             if not _VISIBILITY_RE.search(header):
                 continue
-            if _has_natspec_above(text, m.start()):
+            if _has_natspec_above(raw, m.start()):
                 continue
             out.append(_finding(
                 "36.6",
@@ -230,7 +241,7 @@ def natspec_findings(
                 file=path, line=_line_of(text, m.start()),
             ))
         for m in _EVENT_RE.finditer(text):
-            if _has_natspec_above(text, m.start()):
+            if _has_natspec_above(raw, m.start()):
                 continue
             out.append(_finding(
                 "36.6",
@@ -255,9 +266,15 @@ _DANGEROUS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 
-def _function_spans(text: str) -> list[tuple[int, str, str]]:
-    """Return ``(decl_start, name, body)`` for every function with a body."""
-    spans: list[tuple[int, str, str]] = []
+def _function_spans(text: str) -> list[tuple[int, str, int, str]]:
+    """Return ``(decl_start, name, body_start, body)`` for every function body.
+
+    *text* must be comment/string-stripped (see ``construct_findings``) so a
+    ``}`` inside a string literal cannot prematurely close the brace match and
+    truncate the body. ``body_start`` is the offset of the opening ``{`` so the
+    caller can map a match inside *body* back to an absolute source position.
+    """
+    spans: list[tuple[int, str, int, str]] = []
     for m in _FUNC_RE.finditer(text):
         brace = text.find("{", m.end())
         semi = text.find(";", m.end())
@@ -272,7 +289,7 @@ def _function_spans(text: str) -> list[tuple[int, str, str]]:
                 if depth == 0:
                     break
             j += 1
-        spans.append((m.start(), m.group(1), text[brace:j + 1]))
+        spans.append((m.start(), m.group(1), brace, text[brace:j + 1]))
     return spans
 
 
@@ -280,11 +297,44 @@ def _function_spans(text: str) -> list[tuple[int, str, str]]:
 # implementation note (@dev / @custom), not merely a user-facing @notice.
 _SPECIAL_USE_RE = re.compile(r"@dev|@custom")
 
+# A source line that is (the continuation of) a comment — used to walk the run
+# of comment lines directly above a construct when checking for an adjacent note.
+_COMMENT_LINE_RE = re.compile(r"^\s*(?://|/\*|\*)")
 
-def _construct_documented(text: str, decl_start: int, body: str) -> bool:
-    """A construct is documented if a @dev/@custom note explains its special use."""
-    doc = _natspec_block_above(text, decl_start) + " " + body
-    return bool(_SPECIAL_USE_RE.search(doc))
+
+def _note_adjacent(raw: str, pos: int) -> bool:
+    """True when a @dev/@custom note is *construct-adjacent* to offset *pos*.
+
+    Adjacent means on the construct's own line (a trailing ``// @dev …``) or in
+    the contiguous run of comment lines immediately above it. A note elsewhere in
+    the body does not count — that is what let an unrelated inline annotation
+    document the whole function.
+    """
+    lines = raw.splitlines()
+    idx = raw.count("\n", 0, pos)  # 0-based line index of the construct
+    if idx >= len(lines):
+        return False
+    if _SPECIAL_USE_RE.search(lines[idx]):
+        return True
+    k = idx - 1
+    while k >= 0 and _COMMENT_LINE_RE.match(lines[k]):
+        if _SPECIAL_USE_RE.search(lines[k]):
+            return True
+        k -= 1
+    return False
+
+
+def _construct_documented(raw: str, decl_start: int, construct_pos: int) -> bool:
+    """A construct is documented only if a @dev/@custom note explains its special
+    use *construct-adjacently*: in the NatSpec block directly above the function,
+    or in a comment on the construct's own line / the lines immediately above it.
+
+    A note anywhere else in the body no longer suppresses the finding, so an
+    unrelated inline annotation cannot mark an unrelated construct as documented.
+    """
+    if _SPECIAL_USE_RE.search(_natspec_block_above(raw, decl_start)):
+        return True
+    return _note_adjacent(raw, construct_pos)
 
 
 def construct_findings(
@@ -292,14 +342,22 @@ def construct_findings(
 ) -> list[StaticAnalysisFinding]:
     """Flag dangerous constructs used without the documentation they warrant → 36.5."""
     out: list[StaticAnalysisFinding] = []
-    for path, text in sources:
-        for decl_start, name, body in _function_spans(text):
-            if _construct_documented(text, decl_start, body):
-                continue
-            hit = next(
-                (label for label, rx in _DANGEROUS if rx.search(body)), None
-            )
+    for path, raw in sources:
+        # Detect over comment/string-stripped source so a dangerous token inside
+        # a comment/string (``// we avoid .delegatecall()``) is not a false hit
+        # and a ``}`` in a string cannot truncate the body; keep ``raw`` for the
+        # documentation check, whose evidence lives in comments.
+        text = strip_noncode(raw, strings=True)
+        for decl_start, name, body_start, body in _function_spans(text):
+            hit, hit_pos = None, -1
+            for label, rx in _DANGEROUS:
+                m = rx.search(body)
+                if m is not None:
+                    hit, hit_pos = label, body_start + m.start()
+                    break
             if hit is None:
+                continue
+            if _construct_documented(raw, decl_start, hit_pos):
                 continue
             out.append(_finding(
                 "36.5",

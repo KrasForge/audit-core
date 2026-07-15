@@ -23,6 +23,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from ._solparse import strip_noncode
+
 _FUNC_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
 
 _SCOPE_RE = re.compile(
@@ -49,7 +51,13 @@ _INSTALL_FN = ("installModule", "_installModule", "installValidator",
 _TRANSIENT_APPROVE_RE = re.compile(r"temporaryApprove|transientApprove|ERC-?7674")
 _CALL_OUT_RE = re.compile(
     r"\.call\s*\{|\.call\s*\(|transferFrom\s*\(|safeTransferFrom\s*\(")
-_CLEAR_RE = re.compile(r",\s*0\s*\)|_clearTransient|_clearTemporary")
+# A clear zeroes the *transient approval* — the same transient-approve call with a
+# 0 amount (``temporaryApprove(spender, 0)``) or an explicit clear helper. Tying it
+# to the approve identifier avoids reading any unrelated ``foo(x, 0)`` call as a
+# clear (which would suppress a real live-approval callout).
+_CLEAR_RE = re.compile(
+    r"(?:temporaryApprove|transientApprove)\s*\([^;{}]*,\s*0\s*\)"
+    r"|_clearTransient|_clearTemporary")
 
 
 @dataclass(frozen=True)
@@ -99,6 +107,12 @@ def find_aa_ext_issues(sources: list[tuple[str, str]]) -> list[AaExtIssue]:
     """Flag ERC-7710/7715/7484/7674 smart-account extension hazards."""
     issues: list[AaExtIssue] = []
     for path, text in sources:
+        # Strip comments / string literals first so a caveat / registry-check /
+        # clear token that appears only in a comment cannot suppress the matching
+        # finding (a false negative). strip_noncode blanks each span to spaces of
+        # the same length, so every offset — and hence the line math below — is
+        # unchanged.
+        text = strip_noncode(text)
         if not _SCOPE_RE.search(text):
             continue
         has_registry = bool(_REGISTRY_SCOPE_RE.search(text))

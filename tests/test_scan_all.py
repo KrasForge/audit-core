@@ -137,3 +137,66 @@ def test_fold_preserves_existing_runs():
         {"tool": "slither", "command": "", "pathFilters": [], "findings": []}]}
     data = fold_into_static_analysis(existing, run_findings([("Bad.sol", MULTI)]))
     assert any(r["tool"] == "slither" for r in data["runs"])
+
+
+# --- per-pass error isolation (#1862) -------------------------------------
+
+
+def test_one_raising_pass_does_not_abort_the_aggregate(monkeypatch):
+    """A single pass that raises must degrade to an empty run, not sink the
+    whole aggregate: every other pass still runs and the one-entry-per-pass
+    shape is preserved."""
+    import audit_core.phases.p3_automated_triage.scan_all as scan_all
+
+    # Point the very first pass at a module/function that blows up on call,
+    # leaving the rest of _PASSES untouched.
+    boom_tool = scan_all._PASSES[0][0]
+
+    def _boom(_sources):
+        raise RuntimeError("detonate")
+
+    real_import = scan_all.import_module
+
+    def fake_import(name):
+        mod = real_import(name)
+        if name.endswith(scan_all._PASSES[0][1]):
+            class _Shim:
+                scan_findings = staticmethod(_boom)
+                token_findings = staticmethod(_boom)
+                signature_findings = staticmethod(_boom)
+            return _Shim
+        return mod
+
+    monkeypatch.setattr(scan_all, "import_module", fake_import)
+
+    results = scan_all.run_findings([("Bad.sol", MULTI)])
+
+    # Same number of entries, same tool set — nothing dropped.
+    assert len(results) == len(registered_tools())
+    assert {t for t, _ in results} == set(registered_tools())
+    # The detonating pass degraded to an empty run...
+    by_tool = dict(results)
+    assert by_tool[boom_tool] == []
+    # ...while an unrelated pass still produced its findings.
+    assert any(f.detector == "weak-randomness" for f in by_tool["randomness-scan"])
+
+
+def test_import_failure_of_one_pass_is_isolated(monkeypatch):
+    """An ImportError raised while resolving a pass's module is contained the
+    same way a runtime crash is."""
+    import audit_core.phases.p3_automated_triage.scan_all as scan_all
+
+    boom_tool = scan_all._PASSES[0][0]
+    boom_mod = scan_all._PASSES[0][1]
+    real_import = scan_all.import_module
+
+    def fake_import(name):
+        if name.endswith(boom_mod):
+            raise ImportError("no such module")
+        return real_import(name)
+
+    monkeypatch.setattr(scan_all, "import_module", fake_import)
+
+    results = dict(scan_all.run_findings([("Bad.sol", MULTI)]))
+    assert results[boom_tool] == []
+    assert set(results) == set(registered_tools())

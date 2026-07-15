@@ -94,11 +94,14 @@ def _in_scope_rs_files(repo, scope: dict) -> list[str]:
 def run_slither_printers(
     repo, *, output_dir=None,
 ):
-    """Run ``slither --print human-summary,vars-and-auth`` and parse output.
+    """Run ``slither --print vars-and-auth`` and parse the output.
 
     Returns a dict with:
       - ``unguarded_writes``: list of ``{"function", "file"}``
-      - ``high_complexity``:  list of ``{"function", "file"}``
+      - ``high_complexity``:  always ``[]`` — kept for return-shape parity with
+        :func:`scan_soroban_unguarded_writes`.  The ``--print human-summary``
+        run that used to populate it was removed: its output was never consumed
+        anywhere downstream and cost a full ~300 s Slither invocation per audit.
     """
 
     from audit_core.runner import run, which
@@ -134,30 +137,12 @@ def run_slither_printers(
                     "file": el.get("source_mapping", {}).get("filename_relative", ""),
                 })
 
-    # ── human-summary ───────────────────────────────────────────────
-    cmd_hs = ["slither", ".", "--print", "human-summary", "--json", "-"]
-    _log("slither --print human-summary")
-    res2 = run(cmd_hs, cwd=repo, timeout=300)
-    combined2 = (res2.stdout or "") + "\n" + (res2.stderr or "")
-    _save(output_dir, "slither-human-summary", combined2)
+    # NOTE: the ``--print human-summary`` invocation was intentionally removed.
+    # Its parsed ``high_complexity`` output was never consumed downstream, so the
+    # extra ~300 s Slither run was pure waste.  ``high_complexity`` stays in the
+    # returned shape (always empty) for parity with the Soroban scanner.
 
-    try:
-        data2 = _json.loads(res2.stdout or "{}")
-    except (_json.JSONDecodeError, TypeError):
-        data2 = {}
-
-    printers2 = data2.get("results", {}).get("printers", [])
-    for printer in printers2:
-        for el in printer.get("elements", []):
-            # Look for high complexity markers
-            name_value = el.get("name", "")
-            if "complex" in name_value.lower():
-                result_data["high_complexity"].append({
-                    "function": name_value,
-                    "file": el.get("source_mapping", {}).get("filename_relative", ""),
-                })
-
-    total = len(result_data["unguarded_writes"]) + len(result_data["high_complexity"])
+    total = len(result_data["unguarded_writes"])
     _log(f"slither printers: {total} enrichment entries")
 
     return result_data
@@ -273,7 +258,9 @@ def match_risk_cluster(
                 terms.append(str(item).lower())
         for term in terms:
             term = term.strip()
-            if len(term) > 3 and term in combined:
+            # Whole-word match so a term like "mint" does not hit "minting" and
+            # common short words don't auto-promote every finding. (#1048)
+            if len(term) > 3 and _word_in(term, combined):
                 return name
     return ""
 
@@ -326,6 +313,28 @@ def _entry_point_stem(ep: str) -> str:
     return stripped.lower()
 
 
+# Directory segments that mark a source file as a mock/test artifact.  A finding
+# living under one of these must not drive production review-priority boosts.
+_MOCK_TEST_SEGMENTS: frozenset[str] = frozenset({
+    "mock", "mocks", "test", "tests", "testing",
+})
+
+
+def _is_mock_or_test_file(path: str) -> bool:
+    """True when *path* sits under a mock/test directory.
+
+    Used to keep mock findings out of the review-priority ``file_index``:
+    ``mock/Token.sol`` and ``core/Token.sol`` share the basename stem ``token``,
+    so without this a mock finding would inflate the production entry point's
+    boost. (#1361)
+    """
+    norm = str(path).replace("\\", "/").lower()
+    # Directory components only — a production file merely *named* test.sol in
+    # src/ is not excluded, but anything under a mock/test dir is.
+    directories = norm.split("/")[:-1]
+    return any(seg in _MOCK_TEST_SEGMENTS for seg in directories)
+
+
 def match_top_risk_contract(
     file: str,
     top_risk_contracts: list[dict],
@@ -345,17 +354,23 @@ def match_critical_function(
     file: str,
     review_queue: list[dict],
 ) -> bool:
-    """Return True if the file is in the review queue."""
+    """Return True if the file is in the review queue.
+
+    Compares the file's extension-stripped basename stem against each
+    ``entryPoint``'s resolved stem for *case-insensitive equality*.  The old
+    case-sensitive bidirectional substring both over-matched (``Token`` promoted
+    any ``MyToken.sol``) and under-matched (a lowercase ``vault`` never hit
+    ``src/Vault.sol``). (#1048/#1043)
+    """
+    file_stem = _basename_stem(file)
+    if not file_stem:
+        return False
     for entry in review_queue:
         # ReviewQueueEntry exposes ``entryPoint`` (a path, a Contract.func
         # ref, or a tagged string) — not file/contract.
         ep = entry.get("entryPoint", "")
-        candidates = [ep]
-        if "." in ep and "/" not in ep:
-            candidates.append(ep.split(".", 1)[0])
-        for cand in candidates:
-            if cand and (cand in file or file in cand):
-                return True
+        if ep and _entry_point_stem(ep) == file_stem:
+            return True
     return False
 
 
@@ -470,18 +485,20 @@ def match_invariant(
         return ""
     combined = f"{detector} {reason} {file}".lower()
     for category in ("accounting", "authorization", "lifecycle", "economic"):
-        for inv in invariants.get(category, []):
-            inv_desc = inv.get("description", "").lower()
-            related = inv.get("related", [])
+        # A JSON `null` category value (or null description/related below)
+        # defeats the ``.get(k, default)`` default, so coerce each shape. (#1847)
+        for inv in (invariants.get(category) or []):
+            inv_desc = (inv.get("description") or "").lower()
+            related = inv.get("related") or []
             # Match by related keywords
             for rel in related:
-                if rel.lower() in combined:
-                    return inv.get("description", "")
+                if rel and str(rel).lower() in combined:
+                    return inv.get("description") or ""
             # Match by description tokens
             tokens = [t for t in inv_desc.split() if len(t) > 4]
             matches = sum(1 for t in tokens if t in combined)
             if matches >= 2:
-                return inv.get("description", "")
+                return inv.get("description") or ""
     return ""
 
 
@@ -565,9 +582,9 @@ def match_privilege_matrix(
         actor = entry.get("actor", "")
         if not func:
             continue
-        func_lower = func.lower()
-        # Match function name in the combined string
-        if func_lower in combined:
+        # Match the function name as a whole word so "mint" does not hit
+        # "minting" and short names don't auto-promote every finding. (#1048)
+        if _word_in(func, combined):
             impact_parts: list[str] = []
             if entry.get("canSteal"):
                 impact_parts.append("canSteal")
@@ -821,9 +838,13 @@ def run_cross_referencing(
         or attack_surface.get("topRiskContracts")
         or []
     )
+    # A JSON `null` testCoverage (or null zeroCoverage) defeats the
+    # ``.get(k, default)`` default and would crash the whole cross-reference, so
+    # coerce each level with ``or {}`` / ``or []``. (#1847)
     zero_coverage = (
-        attack_surface.get("testCoverage", {}).get("zeroCoverage", [])
-        or fingerprint.get("testCoverage", {}).get("zeroCoverage", [])
+        (attack_surface.get("testCoverage") or {}).get("zeroCoverage")
+        or (fingerprint.get("testCoverage") or {}).get("zeroCoverage")
+        or []
     )
     hypotheses = threat_model.get("hypotheses", [])
     invariants_data = invariants if invariants is not None else threat_model.get("invariants", {})
@@ -1020,6 +1041,10 @@ def run_cross_referencing(
     ] + newly_dismissed
 
     # ── extra review targets: add top-risk contracts not yet tracked ────
+    # Dedup by extension-stripped basename stem, not exact string: tracked_files
+    # holds full paths (``src/Vault.sol``) while a top-risk ``contract`` is often
+    # a bare name or basename (``Vault`` / ``Vault.sol``), so exact membership
+    # let the same source unit through as a duplicate target. (#1039)
     tracked_files = set()
     for c in all_confirmed:
         tracked_files.add(c.file)
@@ -1029,6 +1054,7 @@ def run_cross_referencing(
         f = e.get("file", e if isinstance(e, str) else "")
         if f:
             tracked_files.add(f)
+    tracked_stems: set[str] = {_basename_stem(f) for f in tracked_files if f}
 
     extra_review: list[ExtraReviewTarget] = [
         ExtraReviewTarget(**e) for e in existing_extra
@@ -1036,13 +1062,18 @@ def run_cross_referencing(
     for trc in top_risk_contracts:
         contract = trc.get("target") or trc.get("contract", "")
         trc_reason = trc.get("rationale") or trc.get("reason", "")
-        if contract and contract not in tracked_files:
-            extra_review.append(ExtraReviewTarget(
-                file=contract,
-                function="",
-                reason=f"top-risk contract: {trc_reason}" if trc_reason else "top-risk contract",
-            ))
-            tracked_files.add(contract)
+        if not contract:
+            continue
+        stem = _basename_stem(contract)
+        if stem and stem in tracked_stems:
+            continue
+        extra_review.append(ExtraReviewTarget(
+            file=contract,
+            function="",
+            reason=f"top-risk contract: {trc_reason}" if trc_reason else "top-risk contract",
+        ))
+        if stem:
+            tracked_stems.add(stem)
 
     # ── build result ────────────────────────────────────────────────────
     notes = existing_notes
@@ -1200,15 +1231,20 @@ def find_invariants_threatened_by_triage(
         inv_id = inv.get("id", "")
         description = inv.get("description", "")
         category = inv.get("category", "")
-        related: list[str] = inv.get("related", [])
+        # A JSON `null` `related` defeats the ``.get(k, default)`` default. (#1847)
+        related: list[str] = inv.get("related") or []
 
         threatening: list[dict] = []
         for lead in confirmed:
-            lead_file = lead.get("file", "").lower()
+            # Null file / reason / matchesRiskCluster likewise defeat the
+            # defaults and would crash the concatenation / .lower(). (#1847)
+            lead_file = (lead.get("file") or "").lower()
             lead_reason = (
-                lead.get("reason", "") + " " + lead.get("matchesRiskCluster", "")
+                (lead.get("reason") or "") + " " + (lead.get("matchesRiskCluster") or "")
             ).lower()
             for func in related:
+                if not func:
+                    continue
                 # Whole-word match so related fn "mint" does not hit "mintable"
                 # (or a file like "Minting.sol"). (#1048)
                 if _word_in(func, lead_file) or _word_in(func, lead_reason):
@@ -1307,20 +1343,41 @@ def score_attack_tree_leaf_coverage(threat_model: dict, triage: dict) -> dict:
         covered_leaves: list[str] = []
         uncovered_leaves: list[str] = []
         for leaf in leaves:
-            # Match on meaningful words (> 4 chars) to avoid stop-word noise
-            significant = [w for w in leaf.lower().split() if len(w) > 4]
-            if significant and any(w in confirmed_text for w in significant):
+            # Require ≥2 distinct significant words (> 4 chars) to hit — the same
+            # threshold match_attack_tree uses.  A single shared word ("price")
+            # is too weak to call an attack path "covered"; counting it as
+            # covered would drop a genuine blind spot out of uncoveredLeaves,
+            # i.e. a blind-spot detector that hides blind spots. (#1847)
+            significant = {w for w in leaf.lower().split() if len(w) > 4}
+            hits = sum(1 for w in significant if w in confirmed_text)
+            if hits >= 2:
                 covered_leaves.append(leaf)
             else:
                 uncovered_leaves.append(leaf)
 
-        result[tree_id] = {
+        # Disambiguate duplicate tree ids so a second tree sharing an id doesn't
+        # silently overwrite the first. (#1847)
+        key = tree_id
+        if key in result:
+            suffix = 2
+            while f"{key}#{suffix}" in result:
+                suffix += 1
+            key = f"{key}#{suffix}"
+        result[key] = {
             "totalLeaves": len(leaves),
             "covered": len(covered_leaves),
             "uncoveredLeaves": uncovered_leaves,
         }
 
     return result
+
+
+# Ceiling used to invert the threat-model ``priority`` scale.  That scale is
+# "lower = higher priority" (1=critical, 2=high, 3=medium; never above single
+# digits — see review_planning._classify_entry_point), so ``_PRIORITY_CEILING -
+# priority`` turns it into "higher = more urgent" before the Phase-3 boosts are
+# added, matching the ``reverse=True`` sort. (#1847)
+_PRIORITY_CEILING = 100
 
 
 def synthesize_review_priority_queue(
@@ -1339,6 +1396,11 @@ def synthesize_review_priority_queue(
     - +1  per high-confidence KEX match whose bugClass keyword appears in the
           entry's reason/access-control text (capped at +2)
 
+    ``basePriority`` is the raw threat-model priority ("lower = higher
+    priority"); ``finalPriority`` inverts that scale (``_PRIORITY_CEILING -
+    base``) and then adds the boosts, so a higher ``finalPriority`` is more
+    urgent — consistent with the ``reverse=True`` sort. (#1847)
+
     Returns a list sorted by ``finalPriority`` descending::
 
         {
@@ -1353,11 +1415,14 @@ def synthesize_review_priority_queue(
 
     # Index: extension-stripped basename stem → list[confirmed lead].  Keyed on
     # the same stem an entryPoint resolves to, so "Vault.withdraw" reaches leads
-    # in "src/Vault.sol". (#1043)
+    # in "src/Vault.sol". (#1043)  Leads under a mock/test directory are skipped
+    # so a mock file sharing a basename with a production contract
+    # (mock/Token.sol vs core/Token.sol) can't inflate the production
+    # entry-point boost. (#1361)
     file_index: dict[str, list[dict]] = {}
     for lead in confirmed:
         f = lead.get("file", "")
-        if f:
+        if f and not _is_mock_or_test_file(f):
             file_index.setdefault(_basename_stem(f), []).append(lead)
 
     zero_cov_stems: set[str] = {_basename_stem(f) for f in zero_cov}
@@ -1384,7 +1449,9 @@ def synthesize_review_priority_queue(
         # Confirmed lead boost
         if ep_leads:
             boost.append(f"+2 confirmed lead in entry-point file ({len(ep_leads)} finding(s))")
-            lead_bonus = min(len(ep_leads) - 1, 1)  # one extra point, capped
+            # +1 per additional confirmed lead, capped at +3 (per docstring). The
+            # old cap of +1 left heavily-flagged entry points under-differentiated. (#1847)
+            lead_bonus = min(len(ep_leads) - 1, 3)
             if lead_bonus:
                 boost.append(f"+{lead_bonus} additional confirmed lead(s)")
         else:
@@ -1416,7 +1483,11 @@ def synthesize_review_priority_queue(
             "callChain": entry.get("callChain", []),
             "accessControl": entry.get("accessControl", ""),
             "basePriority": base,
-            "finalPriority": base + total_boost,
+            # Invert the "lower = higher priority" base scale before adding the
+            # boosts — otherwise a critical entry (priority=1, no evidence) got
+            # finalPriority=1 and sank to the bottom under reverse=True, while a
+            # medium entry (priority=3) with a couple boosts rose to the top. (#1847)
+            "finalPriority": (_PRIORITY_CEILING - base) + total_boost,
             "boostReasons": boost,
         })
 
@@ -1439,17 +1510,19 @@ def find_unvalidated_hypotheses(
         {"hypothesis": str, "riskCluster": str, "testStrategy": str}
     """
     hypotheses: list[dict] = threat_model.get("hypotheses", [])
-    confirmed: list[dict] = triage.get("confirmedLeads", [])
-    dismissed: list[dict] = triage.get("dismissed", [])
+    # Null confirmedLeads / dismissed (and their null string fields below)
+    # defeat the ``.get(k, default)`` defaults — coerce each shape. (#1847)
+    confirmed: list[dict] = triage.get("confirmedLeads") or []
+    dismissed: list[dict] = triage.get("dismissed") or []
 
     # Collect all cluster names that have any triage coverage
     covered_clusters: set[str] = set()
     for lead in confirmed:
-        rc = lead.get("matchesRiskCluster", "").strip()
+        rc = (lead.get("matchesRiskCluster") or "").strip()
         if rc:
             covered_clusters.add(rc.lower())
     for item in dismissed:
-        rc = item.get("dismissalReason", "").strip().lower()
+        rc = (item.get("dismissalReason") or "").strip().lower()
         # Dismissed items don't carry matchesRiskCluster; test against reason text
         if rc:
             covered_clusters.add(rc[:40])  # partial key to allow fuzzy hit below
@@ -1566,7 +1639,9 @@ def build_audit_synopsis(
     """
     confirmed: list[dict] = triage.get("confirmedLeads", [])
     suspicious: list[dict] = triage.get("suspicious", [])
-    dismissed: list[dict] = triage.get("dismissed", []) + triage.get("dismissedItems", [])
+    # Null dismissed / dismissedItems defeat the ``.get(k, default)`` default and
+    # would crash the concatenation, so coerce each to a list. (#1847)
+    dismissed: list[dict] = (triage.get("dismissed") or []) + (triage.get("dismissedItems") or [])
 
     # Cluster coverage
     clusters: list[dict] = threat_model.get("riskClusters", [])

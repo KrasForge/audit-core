@@ -19,6 +19,11 @@ from audit_core.models import (
     StaticAnalysisFinding,
     StaticAnalysisRun,
 )
+from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
+    _as_dict,
+    _as_str,
+    _normalize_severity,
+)
 from audit_core.runner import log, run, save_raw, which
 
 PHASE = "3.1.2"
@@ -95,17 +100,20 @@ def parse_sarif(raw: str) -> list[StaticAnalysisFinding]:
 
             # Severity: result level, else rule default level, else security-severity.
             level = result.get("level")
+            dc_level = _as_dict(rule.get("defaultConfiguration")).get("level")
             severity = _SARIF_LEVEL_MAP.get(level) if level else None
             if severity is None:
-                dc_level = rule.get("defaultConfiguration", {}).get("level")
                 severity = _SARIF_LEVEL_MAP.get(dc_level) if dc_level else None
             if severity is None:
                 severity = (_severity_from_score(rule.get("properties"))
                             or _severity_from_score(result.get("properties")))
             if severity is None:
                 severity = "Medium"
+            # #1030 traceability: retain the native SARIF level label (result
+            # level, else the rule's default). Score-only results have no label.
+            raw_sev = _as_str(level) or _as_str(dc_level)
 
-            message = result.get("message", {}).get("text", "")
+            message = _as_str(_as_dict(result.get("message")).get("text"))
             file_path = ""
             line_no = 0
             locations = result.get("locations", [])
@@ -116,6 +124,7 @@ def parse_sarif(raw: str) -> list[StaticAnalysisFinding]:
             findings.append(StaticAnalysisFinding(
                 detector=rule_id or tool_name,
                 severity=severity,
+                rawSeverity=raw_sev,
                 file=file_path,
                 line=line_no,
                 description=message[:500],
@@ -151,7 +160,7 @@ CATEGORY_TRIGGERS: dict[str, set[str]] = {
     },
     "signature": {
         "permit", "meta-tx", "gasless", "eip712", "eip2612",
-        "signature-replay", "signature-mallability", "ecrecover",
+        "signature-replay", "signature-malleability", "ecrecover",
     },
     "zk": {
         "zk", "zk-snark", "zk-stark", "plonk", "groth16", "circom",
@@ -328,13 +337,21 @@ def _parse_semgrep_json(raw: str) -> list[StaticAnalysisFinding]:
     except (json.JSONDecodeError, TypeError):
         return findings
 
-    for r in data.get("results", []):
+    if not isinstance(data, dict):
+        return findings
+
+    for r in data.get("results") or []:
+        if not isinstance(r, dict):
+            continue
+        extra = _as_dict(r.get("extra"))
+        raw_sev = extra.get("severity", "")
         findings.append(StaticAnalysisFinding(
             detector=r.get("check_id", ""),
-            severity=r.get("extra", {}).get("severity", ""),
+            severity=_normalize_severity("semgrep", raw_sev),
+            rawSeverity=raw_sev,
             file=r.get("path", ""),
-            line=r.get("start", {}).get("line", 0),
-            description=r.get("extra", {}).get("message", "")[:500],
+            line=_as_dict(r.get("start")).get("line", 0),
+            description=_as_str(extra.get("message"))[:500],
             confidence="",
         ))
     return findings
@@ -379,26 +396,30 @@ def _parse_slither_json(raw: str) -> list[StaticAnalysisFinding]:
         return findings
 
     if isinstance(data, dict):
-        detectors = data.get("results", {}).get("detectors", [])
+        detectors = _as_dict(data.get("results")).get("detectors") or []
     elif isinstance(data, list):
         detectors = data
     else:
         return findings
 
     for det in detectors:
-        desc = det.get("description", "").strip()
-        elements = det.get("elements", [])
+        if not isinstance(det, dict):
+            continue
+        desc = _as_str(det.get("description")).strip()
+        elements = det.get("elements") or []
         src_file = ""
         src_line = 0
         if elements:
-            src_map = elements[0].get("source_mapping", {})
+            src_map = _as_dict(elements[0].get("source_mapping") if isinstance(elements[0], dict) else None)
             src_file = src_map.get("filename_relative", "")
-            lines = src_map.get("lines", [])
+            lines = src_map.get("lines") or []
             if lines:
                 src_line = lines[0]
+        raw_sev = det.get("impact", "")
         findings.append(StaticAnalysisFinding(
             detector=det.get("check", ""),
-            severity=det.get("impact", ""),
+            severity=_normalize_severity("slither", raw_sev),
+            rawSeverity=raw_sev,
             file=src_file,
             line=src_line,
             description=desc[:500],

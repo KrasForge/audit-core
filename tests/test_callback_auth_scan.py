@@ -249,6 +249,103 @@ contract Vault {
 """
 
 
+# ── per-contract scoping (regression: #1877) ───────────────────────────────
+#
+# Two contracts in one file. contract Attacked's onFlashLoan delegates its caller
+# check to a same-named helper _auth() that is EMPTY here; contract Other defines
+# a _auth() that does check msg.sender. With file-wide def resolution the two
+# bodies concatenate and Other's guard is wrongly credited to Attacked, hiding the
+# vulnerability. Scoped per contract, Attacked's callback reads as unguarded.
+TWO_CONTRACT_HELPER_COLLISION = """
+contract Attacked {
+    function onFlashLoan(address initiator, address token, uint256 amount, uint256 fee, bytes calldata data) external returns (bytes32) {
+        _auth();
+        _execute(data);
+        return keccak256("ERC3156FlashBorrower.onFlashLoan");
+    }
+    function _auth() internal {}
+    function _execute(bytes calldata) internal {}
+}
+contract Other {
+    address lender;
+    function _auth() internal view { require(msg.sender == lender, "bad lender"); }
+}
+"""
+
+# Same collision, but delegated to a custom-named modifier (not an only*Pool name
+# the regex credits by convention). Attacked's authGate is a no-op; Other's checks
+# msg.sender. Scoped resolution must not credit Other's guard to Attacked.
+TWO_CONTRACT_MODIFIER_COLLISION = """
+contract Attacked {
+    modifier authGate() { _; }
+    function onFlashLoan(address initiator, address token, uint256 amount, uint256 fee, bytes calldata data) external authGate returns (bytes32) {
+        _execute(data);
+        return keccak256("ERC3156FlashBorrower.onFlashLoan");
+    }
+    function _execute(bytes calldata) internal {}
+}
+contract Other {
+    address lender;
+    modifier authGate() { require(msg.sender == lender); _; }
+}
+"""
+
+# The callback's OWN contract holds the real guard (helper + initiator bound); a
+# different contract has a same-named but empty _auth(). Scoping must still find
+# the enclosing contract's genuine guard, so the file stays silent.
+TWO_CONTRACT_OWN_GUARD_WINS = """
+contract Guarded {
+    address lender;
+    function _auth() internal view { require(msg.sender == lender, "bad lender"); }
+    function onFlashLoan(address initiator, address token, uint256 amount, uint256 fee, bytes calldata data) external returns (bytes32) {
+        _auth();
+        require(initiator == address(this), "bad initiator");
+        _execute(data);
+        return keccak256("ERC3156FlashBorrower.onFlashLoan");
+    }
+    function _execute(bytes calldata) internal {}
+}
+contract Decoy {
+    function _auth() internal {}
+}
+"""
+
+# A guard delegated to a same-file LIBRARY helper runs in the caller's msg.sender
+# context and is legitimately credited from any contract (the documented same-file
+# behaviour). Per-contract scoping must keep library defs ambient, not drop them.
+LIBRARY_SHARED_GUARD = """
+library Auth {
+    function check(address expected) internal view { require(msg.sender == expected, "not pool"); }
+}
+contract Router {
+    address pool;
+    function uniswapV3SwapCallback(int256 amount0Delta, int256 amount1Delta, bytes calldata data) external {
+        Auth.check(pool);
+        _pay(data);
+    }
+    function _pay(bytes calldata) internal {}
+}
+"""
+
+# Two independent, unguarded callbacks in two contracts: both must be flagged,
+# with distinct file-relative line numbers (validates per-region line remap).
+TWO_INDEPENDENT_CALLBACKS = """
+contract One {
+    function onFlashLoan(address initiator, address token, uint256 amount, uint256 fee, bytes calldata data) external returns (bytes32) {
+        _e(data);
+        return keccak256("ERC3156FlashBorrower.onFlashLoan");
+    }
+    function _e(bytes calldata) internal {}
+}
+contract Two {
+    function uniswapV2Call(address sender, uint256 amount0, uint256 amount1, bytes calldata data) external {
+        _f(data);
+    }
+    function _f(bytes calldata) internal {}
+}
+"""
+
+
 def _shapes(src: str) -> set[str]:
     return {i.shape for i in find_callback_auth_issues([("T.sol", src)])}
 
@@ -351,6 +448,47 @@ class TestFindingMetadata:
         assert set(issue.to_dict()) == {
             "shape", "file", "line", "snippet", "rationale"}
         assert issue.snippet == "function executeOperation"
+
+
+class TestPerContractScoping:
+    def test_helper_collision_does_not_cross_credit_guard(self):
+        # Other.<_auth> checks msg.sender; Attacked.<_auth> does not. The guard
+        # must not leak across the contract boundary, so Attacked's callback is
+        # flagged as unauthenticated (not silently credited / demoted to the
+        # initiator finding).
+        assert _shapes(TWO_CONTRACT_HELPER_COLLISION) == {
+            "unauthenticated-callback"}
+
+    def test_helper_collision_is_single_unauthenticated_finding(self):
+        issues = find_callback_auth_issues(
+            [("T.sol", TWO_CONTRACT_HELPER_COLLISION)])
+        assert len(issues) == 1
+        assert issues[0].shape == "unauthenticated-callback"
+
+    def test_modifier_collision_does_not_cross_credit_guard(self):
+        assert _shapes(TWO_CONTRACT_MODIFIER_COLLISION) == {
+            "unauthenticated-callback"}
+
+    def test_own_contract_guard_still_resolves(self):
+        # The enclosing contract's genuine helper guard (and inline initiator
+        # bind) must still be found despite a same-named decoy elsewhere.
+        assert find_callback_auth_issues(
+            [("T.sol", TWO_CONTRACT_OWN_GUARD_WINS)]) == []
+
+    def test_same_file_library_guard_still_ambient(self):
+        # A library helper runs in the caller's msg.sender context, so its guard
+        # is credited from any contract even under per-contract scoping.
+        assert find_callback_auth_issues(
+            [("T.sol", LIBRARY_SHARED_GUARD)]) == []
+
+    def test_two_contracts_each_flagged_with_distinct_lines(self):
+        issues = find_callback_auth_issues(
+            [("T.sol", TWO_INDEPENDENT_CALLBACKS)])
+        assert len(issues) == 2
+        assert {i.shape for i in issues} == {"unauthenticated-callback"}
+        assert all(i.line > 0 for i in issues)
+        # Reported in file order with distinct, ascending line numbers.
+        assert issues[0].line < issues[1].line
 
 
 class TestFold:

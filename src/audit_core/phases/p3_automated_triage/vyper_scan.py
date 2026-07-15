@@ -33,6 +33,9 @@ _BAD_VERSIONS = {"0.2.15", "0.2.16", "0.3.0"}
 # Any version-range operator makes the pin floating.
 _FLOATING_RE = re.compile(r"[\^~<>*]|,")
 _PINNED_RE = re.compile(r"v?(\d+\.\d+\.\d+)$")
+# The reentrancy-lock guard whose miscompilation motivates the `_BAD_VERSIONS`
+# family; its presence is what makes the advisory load-bearing for a contract.
+_NONREENTRANT_RE = re.compile(r"@nonreentrant\b")
 
 # Directories whose sources are vendored or test-only, not the audited target.
 _SKIP_DIRS = {
@@ -50,6 +53,7 @@ class VyperIssue:
     line: int
     snippet: str
     rationale: str
+    confidence: str = ""   # per-issue confidence override; "" -> use _META
 
     def to_dict(self) -> dict:
         return {
@@ -58,6 +62,7 @@ class VyperIssue:
             "line": self.line,
             "snippet": self.snippet,
             "rationale": self.rationale,
+            "confidence": self.confidence,
         }
 
 
@@ -71,10 +76,20 @@ def _pinned_version(spec: str) -> str | None:
     return m.group(1) if m else None
 
 
+def _uses_nonreentrant(text: str) -> bool:
+    """Whether the source actually applies a ``@nonreentrant`` lock decorator,
+    ignoring mentions inside ``#`` line comments (Vyper's comment syntax)."""
+    for raw in text.splitlines():
+        if _NONREENTRANT_RE.search(raw.split("#", 1)[0]):
+            return True
+    return False
+
+
 def find_vyper_issues(sources: list[tuple[str, str]]) -> list[VyperIssue]:
     """Flag advisory-affected and floating Vyper version pragmas."""
     issues: list[VyperIssue] = []
     for path, text in sources:
+        has_lock = _uses_nonreentrant(text)
         for i, raw in enumerate(text.splitlines(), 1):
             m = _VERSION_RE.search(raw)
             if not m:
@@ -83,13 +98,31 @@ def find_vyper_issues(sources: list[tuple[str, str]]) -> list[VyperIssue]:
             pinned = _pinned_version(spec)
             if pinned is not None:
                 if pinned in _BAD_VERSIONS:
+                    # The `_BAD_VERSIONS` family is flagged for the @nonreentrant
+                    # reentrancy-lock miscompilation. Only blame that specific bug
+                    # (at high confidence) when the contract actually applies the
+                    # guard; otherwise state the advisory without over-claiming and
+                    # lower confidence, since the load-bearing exposure is absent.
+                    if has_lock:
+                        rationale = (
+                            f"Vyper {pinned} carries a known codegen advisory (the "
+                            "@nonreentrant reentrancy-lock miscompilation, 0.2.15-0.3.0, "
+                            "behind the July-2023 Curve exploit); this contract's "
+                            "source-correct @nonreentrant guard may not hold in "
+                            "bytecode — pin an advisory-clean version")
+                        conf = "high"
+                    else:
+                        rationale = (
+                            f"Vyper {pinned} is in the advisory range whose "
+                            "load-bearing bug is the @nonreentrant reentrancy-lock "
+                            "miscompilation (0.2.15-0.3.0, July-2023 Curve exploit); "
+                            "this contract declares no @nonreentrant guard, so that "
+                            "specific exposure does not apply, but the pinned version "
+                            "still carries the advisory — pin an advisory-clean version")
+                        conf = "medium"
                     issues.append(VyperIssue(
                         "vyper-known-bad-version", path, i, raw.strip()[:80],
-                        f"Vyper {pinned} carries a known codegen advisory (the "
-                        "@nonreentrant reentrancy-lock miscompilation, 0.2.15-0.3.0, "
-                        "behind the July-2023 Curve exploit); a source-correct guard "
-                        "may not hold in bytecode — pin an advisory-clean version",
-                    ))
+                        rationale, conf))
             elif _FLOATING_RE.search(spec):
                 issues.append(VyperIssue(
                     "vyper-floating-version", path, i, raw.strip()[:80],
@@ -137,7 +170,8 @@ def scan_findings(sources: list[tuple[str, str]]) -> list[StaticAnalysisFinding]
         sev, conf = _META.get(issue.shape, ("low", "medium"))
         out.append(StaticAnalysisFinding(
             detector=issue.shape, severity=sev, file=issue.file, line=issue.line,
-            description=f"[{_TAG}] {issue.rationale}", confidence=conf))
+            description=f"[{_TAG}] {issue.rationale}",
+            confidence=issue.confidence or conf))
     return out
 
 

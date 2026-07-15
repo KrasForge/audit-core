@@ -7,11 +7,17 @@ import json
 import pytest
 
 from audit_core.models import (
+    ConfirmedLead,
+    SuspiciousItem,
     Triage,
 )
 from audit_core.phases.p3_automated_triage.fp_classification import (
+    _guard_modifier_in,
     _is_access_control_detector,
     _is_upgrade_detector,
+    _match_text,
+    _reports_missing_guard,
+    _unused_return_is_safe,
     classify_context_fp,
     classify_flow_spec_fp,
     classify_static_fp,
@@ -153,12 +159,40 @@ class TestClassifyContextFP:
         assert r is None  # No auth model → can't dismiss
 
     def test_access_control_with_auth_model_actor_match(self):
+        # #1850: a `missing-auth` / `unprotected` detector reports the ABSENCE of
+        # a guard — the actor name "admin" appearing in the text (because the
+        # detector/reason names the admin function) is NOT evidence it is
+        # guarded. It must NOT be dismissed as "admin-guarded".
         ctx = extract_context(
             {}, {"authModel": "Ownable", "actors": [{"name": "Admin"}]}
         )
         r = classify_context_fp("missing-auth", "src/V.sol", "admin function unprotected", ctx)
+        assert r is None
+
+    def test_access_control_actor_guard_needs_modifier_evidence(self):
+        # #1850: a non-missing AC detector IS dismissed when the finding text
+        # carries explicit guard-modifier evidence naming an actor.
+        ctx = extract_context(
+            {}, {"authModel": "roles", "actors": [{"name": "Admin"}]}
+        )
+        r = classify_context_fp(
+            "centralization-risk", "src/V.sol",
+            "setFee restricted to admin via onlyAdmin modifier", ctx,
+        )
         assert r is not None
         assert "admin" in r.lower()
+
+    def test_access_control_actor_name_alone_not_enough(self):
+        # #1850: an actor name in the text without any guard-modifier token is
+        # too weak to dismiss even a non-missing AC detector.
+        ctx = extract_context(
+            {}, {"authModel": "roles", "actors": [{"name": "Admin"}]}
+        )
+        r = classify_context_fp(
+            "centralization-risk", "src/V.sol",
+            "admin can drain funds with no guard", ctx,
+        )
+        assert r is None
 
     def test_access_control_with_ownable(self):
         ctx = extract_context({}, {"authModel": "Ownable"})
@@ -346,16 +380,33 @@ class TestRunFPClassification:
         assert len(result.dismissed) == 0
 
     def test_dismiss_access_control_with_auth(self, tmp_path):
+        # #1850: dismissal now requires positive guard evidence, so the finding
+        # text names an actual onlyOwner guard (not just an actor name).
         triage = _triage_dict(
             suspicious=[_suspicious(
-                detector="missing-auth", file="src/V.sol",
-                reason="admin function unprotected",
+                detector="centralization-risk", file="src/V.sol",
+                reason="admin setter guarded by onlyOwner modifier",
             )],
         )
         actors = {"authModel": "Ownable", "actors": [{"name": "Admin"}]}
         result = run_fp_classification(triage, {}, actors, output_dir=tmp_path)
         assert len(result.suspicious) == 0
         assert len(result.dismissed) == 1
+
+    def test_keep_unprotected_admin_finding(self, tmp_path):
+        # #1850: an `unprotected-admin-function` finding must survive even when
+        # an actor is literally named "admin" — dismissing it would invert the
+        # finding's meaning.
+        triage = _triage_dict(
+            suspicious=[_suspicious(
+                detector="unprotected-admin-function", file="src/V.sol",
+                reason="admin function has no access control",
+            )],
+        )
+        actors = {"authModel": "Ownable", "actors": [{"name": "Admin"}]}
+        result = run_fp_classification(triage, {}, actors, output_dir=tmp_path)
+        assert len(result.suspicious) == 1
+        assert len(result.dismissed) == 0
 
     def test_keep_access_control_without_auth(self, tmp_path):
         triage = _triage_dict(
@@ -457,7 +508,8 @@ class TestRunFPClassification:
                 _suspicious(detector="naming-convention", reason="not camelCase"),
                 _suspicious(detector="arbitrary-send-eth", reason="sends ETH unchecked"),
                 _suspicious(detector="solc-version", reason="version pragma"),
-                _suspicious(detector="missing-auth", reason="admin unprotected"),
+                _suspicious(detector="centralization-risk",
+                            reason="admin setter guarded by onlyOwner"),
                 _suspicious(detector="initializer-missing", reason="no init"),
             ],
             dismissed=[_dismissed(detector="old-fp", reason="previous")],
@@ -468,7 +520,7 @@ class TestRunFPClassification:
 
         # naming-convention → dismissed (static FP)
         # solc-version → dismissed (static FP)
-        # missing-auth → dismissed (context: admin actor + auth model)
+        # centralization-risk → dismissed (context: onlyOwner guard evidence)
         # initializer-missing → dismissed (context: not upgradeable)
         # upgrade-issue confirmed → demoted (context: not upgradeable, no cluster)
         # arbitrary-send-eth → stays suspicious (no FP match)
@@ -485,7 +537,7 @@ class TestRunFPClassification:
         dismissed_dets = [d.detector for d in result.dismissed]
         assert "naming-convention" in dismissed_dets
         assert "solc-version" in dismissed_dets
-        assert "missing-auth" in dismissed_dets
+        assert "centralization-risk" in dismissed_dets
         assert "initializer-missing" in dismissed_dets
         assert "upgrade-issue" in dismissed_dets
         assert "old-fp" in dismissed_dets
@@ -925,3 +977,261 @@ class TestRunFPClassificationSoroban:
         # Solidity rule set doesn't have clippy rules → not dismissed
         assert len(result.suspicious) == 1
         assert len(result.dismissed) == 0
+
+
+# ── #1850: flow-spec over-suppression (file path + weak overlap) ───────────
+
+
+class TestFlowSpecOverSuppression:
+    def test_edge_case_ignores_file_path(self):
+        # #1850: a real arithmetic-overflow in SharedVault.sol must not be
+        # dismissed just because the file path shares "vault"/"shared" tokens
+        # with a documented edge case. Only detector+reason are matched.
+        flow_specs = [{
+            "flow": "deposit",
+            "edgeCases": ["shared vault handles overflow near maximum supply"],
+            "preconditions": [],
+        }]
+        r = classify_flow_spec_fp(
+            "arithmetic-overflow", "contracts/SharedVault.sol",
+            "unchecked overflow in deposit accounting",
+            [], flow_specs,
+        )
+        assert r is None
+
+    def test_edge_case_two_token_overlap_not_enough(self):
+        # #1850: the old threshold of 2 overlapping tokens was too weak; a
+        # 2-token coincidental overlap must no longer dismiss.
+        flow_specs = [{
+            "flow": "borrow",
+            "edgeCases": ["collateral ratio precision loss during liquidation"],
+            "preconditions": [],
+        }]
+        r = classify_flow_spec_fp(
+            "division-before-multiply", "Lending.sol",
+            "precision loss in collateral math",  # overlaps: precision, collateral
+            [], flow_specs,
+        )
+        assert r is None
+
+    def test_edge_case_three_token_overlap_still_dismisses(self):
+        # A genuine 3+ token overlap from detector+reason still dismisses.
+        flow_specs = [{
+            "flow": "liquidation",
+            "edgeCases": ["collateral ratio precision loss triggers liquidation"],
+            "preconditions": [],
+        }]
+        r = classify_flow_spec_fp(
+            "division-before-multiply", "Lending.sol",
+            "collateral ratio precision loss triggers forced liquidation",
+            [], flow_specs,
+        )
+        assert r is not None
+        assert "edge case" in r.lower()
+
+    def test_precondition_still_matches_from_reason(self):
+        # Real precondition overlap (3 tokens from the reason) still dismisses.
+        flow_specs = [{
+            "flow": "borrow",
+            "edgeCases": [],
+            "preconditions": ["caller must provide sufficient collateral before borrowing"],
+        }]
+        r = classify_flow_spec_fp(
+            "missing-check", "Lending.sol",
+            "missing check on collateral before borrowing",
+            [], flow_specs,
+        )
+        assert r is not None
+        assert "precondition" in r.lower()
+
+
+# ── #1850: access-control inversion (missing-guard detectors) ──────────────
+
+
+class TestReportsMissingGuard:
+    @pytest.mark.parametrize("det", [
+        "unprotected-admin-function", "missing-auth", "missing-access-control",
+        "unguarded-write", "no-auth-setter", "unauthenticated-call",
+        "missing_auth_check",
+    ])
+    def test_missing_guard_detectors(self, det):
+        assert _reports_missing_guard(det) is True
+
+    @pytest.mark.parametrize("det", [
+        "centralization-risk", "admin-privilege", "reentrancy-eth",
+        "authorization-model",
+    ])
+    def test_non_missing_guard_detectors(self, det):
+        assert _reports_missing_guard(det) is False
+
+
+class TestGuardModifierIn:
+    @pytest.mark.parametrize("text", [
+        "guarded by onlyowner", "uses onlyadmin modifier", "hasrole check",
+        "require_auth called", "restricted to governance",
+    ])
+    def test_positive_guard_evidence(self, text):
+        assert _guard_modifier_in(text) is True
+
+    @pytest.mark.parametrize("text", [
+        "admin can call this", "no access control", "sends eth to owner",
+    ])
+    def test_no_guard_evidence(self, text):
+        assert _guard_modifier_in(text) is False
+
+    def test_unprotected_admin_not_dismissed_context(self):
+        # #1850: end-to-end — unprotected-admin + actor "admin" must survive.
+        ctx = extract_context(
+            {}, {"authModel": "ownable", "actors": [{"name": "admin"}]},
+        )
+        r = classify_context_fp(
+            "unprotected-admin-function", "src/V.sol",
+            "admin function is unprotected", ctx,
+        )
+        assert r is None
+
+
+# ── #1850: unused-return blanket suppression ───────────────────────────────
+
+
+class TestUnusedReturnGate:
+    def test_unchecked_transfer_kept(self):
+        # #1850: an unchecked token.transfer() return is a real bug — not dismissed.
+        r = classify_static_fp(
+            "unused-return", "src/Vault.sol",
+            "return value of token.transfer() is ignored",
+        )
+        assert r is None
+
+    def test_unchecked_approve_kept(self):
+        r = classify_static_fp(
+            "unused-return", "src/Vault.sol",
+            "return of approve() dropped",
+        )
+        assert r is None
+
+    def test_informational_unused_return_dismissed(self):
+        r = classify_static_fp(
+            "unused-return", "src/Vault.sol",
+            "informational: return of internal helper ignored",
+        )
+        assert r is not None
+        assert "known-safe" in r.lower() or "unused return" in r.lower()
+
+    def test_safe_erc20_unused_return_dismissed(self):
+        r = classify_static_fp(
+            "unused-return", "src/Vault.sol",
+            "return of safeTransfer ignored (SafeERC20 reverts on failure)",
+        )
+        assert r is not None
+
+    def test_non_value_move_unused_return_dismissed(self):
+        # No value-moving call named and no dangerous callee → treated as safe.
+        r = classify_static_fp(
+            "unused-return", "src/Vault.sol",
+            "known-safe helper return ignored",
+        )
+        assert r is not None
+
+    def test_unused_return_is_safe_helper(self):
+        assert _unused_return_is_safe("informational finding") is True
+        assert _unused_return_is_safe("token.transfer return ignored") is False
+        assert _unused_return_is_safe("safetransfer reverts on failure") is True
+
+    def test_orchestrator_keeps_unchecked_transfer(self, tmp_path):
+        triage = _triage_dict(suspicious=[_suspicious(
+            detector="unused-return", file="src/Vault.sol",
+            reason="return value of token.transfer() ignored",
+        )])
+        result = run_fp_classification(triage, {}, {}, output_dir=tmp_path)
+        assert len(result.suspicious) == 1
+        assert len(result.dismissed) == 0
+
+
+# ── #1850: null-value crash guards ─────────────────────────────────────────
+
+
+class TestNullContextGuards:
+    def test_null_auth_model(self):
+        ctx = extract_context({}, {"authModel": None})
+        assert ctx["authModel"] == ""
+        assert ctx["has_access_control"] is False
+
+    def test_null_upgrade_model(self):
+        ctx = extract_context({"upgradeModel": None}, {})
+        assert ctx["upgradeModel"] == ""
+        assert ctx["is_upgradeable"] is False
+
+    def test_null_composition_model(self):
+        ctx = extract_context({"compositionModel": None}, {})
+        assert ctx["compositionModel"] == ""
+
+    def test_all_null_together(self):
+        fp = {"upgradeModel": None, "compositionModel": None, "framework": None}
+        actors = {"authModel": None}
+        ctx = extract_context(fp, actors)  # must not raise
+        assert ctx["authModel"] == ""
+        assert ctx["is_soroban"] is False
+
+    def test_run_with_null_models(self, tmp_path):
+        triage = _triage_dict(suspicious=[_suspicious(detector="reentrancy-eth")])
+        fp = {"upgradeModel": None, "compositionModel": None}
+        actors = {"authModel": None}
+        result = run_fp_classification(triage, fp, actors, output_dir=tmp_path)
+        assert isinstance(result, Triage)
+
+
+# ── #1850: transient-storage description crash guard ───────────────────────
+
+
+class TestTransientStorageGuard:
+    def test_unusual_pattern_dict_without_description(self, tmp_path):
+        # #1850: a dict entry lacking a "description" key must not crash.
+        fp = {"unusualPatterns": [{"kind": "tstore-usage"}]}
+        ctx = extract_context(fp, {})  # must not raise
+        assert ctx["uses_transient_storage"] is False
+
+    def test_unusual_pattern_null_description(self, tmp_path):
+        fp = {"unusualPatterns": [{"description": None}]}
+        ctx = extract_context(fp, {})  # must not raise
+        assert ctx["uses_transient_storage"] is False
+
+    def test_unusual_pattern_description_matches(self):
+        fp = {"unusualPatterns": [{"description": "uses tstore for reentrancy guard"}]}
+        ctx = extract_context(fp, {})
+        assert ctx["uses_transient_storage"] is True
+
+    def test_unusual_pattern_plain_string(self):
+        fp = {"unusualPatterns": ["transient storage detected"]}
+        ctx = extract_context(fp, {})
+        assert ctx["uses_transient_storage"] is True
+
+
+# ── #1850: _match_text folds description fields ────────────────────────────
+
+
+class TestMatchText:
+    def test_folds_reason_category_llmreasoning(self):
+        item = SuspiciousItem(
+            detector="d", reason="high/medium finding",
+            category="reentrancy", llmReasoning="on a view function",
+        )
+        text = _match_text(item)
+        assert "high/medium finding" in text
+        assert "reentrancy" in text
+        assert "view function" in text
+
+    def test_handles_none_fields(self):
+        item = ConfirmedLead(reason="r", category="", llmReasoning="")
+        assert _match_text(item) == "r"
+
+    def test_orchestrator_uses_folded_text(self, tmp_path):
+        # A reentrancy finding whose description ("view function") survives only
+        # in llmReasoning is now reachable by the ("reentrancy","view") rule.
+        triage = _triage_dict(suspicious=[{
+            "detector": "reentrancy", "file": "src/V.sol", "line": 1,
+            "reason": "high/medium finding", "llmReasoning": "on a view function",
+        }])
+        result = run_fp_classification(triage, {}, {}, output_dir=tmp_path)
+        assert len(result.dismissed) == 1
+        assert "view" in result.dismissed[0].dismissalReason.lower()

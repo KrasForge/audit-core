@@ -22,6 +22,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from ._solparse import strip_noncode
+
 _FUNC_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
 
 # Scope: the file implements ERC-1271, or references the 6492 / 7739 surface.
@@ -105,7 +107,13 @@ def find_account_sig_issues(
 ) -> list[AccountSigIssue]:
     """Flag ERC-6492 / ERC-7739 smart-account signature hazards."""
     issues: list[AccountSigIssue] = []
-    for path, text in sources:
+    for path, raw in sources:
+        # Strip comments + string literals before matching so a token parked in a
+        # comment can neither fake account-domain binding (e.g. "address(this)" /
+        # "DOMAIN_SEPARATOR" / "block.chainid" in a comment suppressing the 7739
+        # replay finding) nor fabricate the ".recover(" recovery signal. Offsets
+        # are preserved, so every reported line stays correct.
+        text = strip_noncode(raw)
         if not (_SCOPE_RE.search(text) or _EXT_1271_RE.search(text)):
             continue
         implements_1271 = "function isValidSignature" in text

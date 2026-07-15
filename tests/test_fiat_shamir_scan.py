@@ -195,6 +195,128 @@ contract Token {
 """
 
 
+# ── snarkjs flat proof array (no Proof struct), complete transcript ──────────
+# The dominant snarkjs-generated verifier shape: the proof is one flat
+# ``uint256[24] calldata _proof`` array, and the transcript absorbs it.
+FLAT_PROOF_GOOD = """
+contract PlonkVerifier {
+    uint256 constant Q =
+        21888242871839275222246405745257275088548364400416034343698204186575808495617;
+    // snarkjs flat proof: 24 field elements, no Proof struct at all.
+    function verifyProof(uint256[24] calldata _proof, uint256[] calldata _pubSignals)
+        public view returns (bool)
+    {
+        (uint256 beta, uint256 gamma) = deriveChallenges(_proof, _pubSignals);
+        return _check(_proof, _pubSignals, beta, gamma);
+    }
+    // Fiat-Shamir transcript
+    function deriveChallenges(uint256[24] calldata _proof, uint256[] calldata _pubSignals)
+        internal pure returns (uint256 beta, uint256 gamma)
+    {
+        // absorb every public input and every proof commitment
+        beta = uint256(keccak256(abi.encodePacked(_pubSignals, _proof))) % Q;
+        gamma = uint256(keccak256(abi.encodePacked(beta))) % Q;
+    }
+    function _check(uint256[24] calldata p, uint256[] calldata s, uint256 b, uint256 g)
+        internal pure returns (bool) { return true; }
+}
+"""
+
+# ── Bad: flat proof array never absorbed into the transcript ─────────────────
+# Only the public inputs are hashed; the flat ``_proof`` commitments are omitted.
+# Before the flat-array fix this passed silently (commitments == []).
+FLAT_PROOF_OMITTED = """
+contract PlonkVerifier {
+    uint256 constant Q =
+        21888242871839275222246405745257275088548364400416034343698204186575808495617;
+    function verifyProof(uint256[24] calldata _proof, uint256[] calldata _pubSignals)
+        public view returns (bool)
+    {
+        (uint256 beta, uint256 gamma) = deriveChallenges(_proof, _pubSignals);
+        return _check(_proof, _pubSignals, beta, gamma);
+    }
+    // Fiat-Shamir transcript — BUG: the flat proof is never absorbed.
+    function deriveChallenges(uint256[24] calldata _proof, uint256[] calldata _pubSignals)
+        internal pure returns (uint256 beta, uint256 gamma)
+    {
+        beta = uint256(keccak256(abi.encodePacked(_pubSignals))) % Q;
+        gamma = uint256(keccak256(abi.encodePacked(beta))) % Q;
+    }
+    function _check(uint256[24] calldata p, uint256[] calldata s, uint256 b, uint256 g)
+        internal pure returns (bool) { return true; }
+}
+"""
+
+# ── Proof decoded into individual affine coordinates, complete transcript ────
+# No Proof struct and no flat array: each commitment is a ``uint256 Ax, Ay``
+# scalar pair. Every coordinate is absorbed → quiet.
+COORD_GOOD = """
+contract PlonkVerifier {
+    uint256 constant Q =
+        21888242871839275222246405745257275088548364400416034343698204186575808495617;
+    function verifyProof(
+        uint256 Ax, uint256 Ay, uint256 Bx, uint256 By,
+        uint256[] calldata publicInputs
+    ) external pure returns (bool) {
+        uint256 c = deriveChallenge(Ax, Ay, Bx, By, publicInputs);
+        return _check(c);
+    }
+    // Fiat-Shamir transcript
+    function deriveChallenge(
+        uint256 Ax, uint256 Ay, uint256 Bx, uint256 By,
+        uint256[] calldata publicInputs
+    ) internal pure returns (uint256 beta) {
+        beta = uint256(keccak256(abi.encodePacked(publicInputs, Ax, Ay, Bx, By))) % Q;
+    }
+    function _check(uint256 b) internal pure returns (bool) { return true; }
+}
+"""
+
+# ── Bad: a coordinate-pair commitment (B) omitted from the transcript ────────
+COORD_OMITTED = """
+contract PlonkVerifier {
+    uint256 constant Q =
+        21888242871839275222246405745257275088548364400416034343698204186575808495617;
+    function verifyProof(
+        uint256 Ax, uint256 Ay, uint256 Bx, uint256 By,
+        uint256[] calldata publicInputs
+    ) external pure returns (bool) {
+        uint256 c = deriveChallenge(Ax, Ay, Bx, By, publicInputs);
+        return _check(c);
+    }
+    // Fiat-Shamir transcript — BUG: commitment B (Bx, By) is never absorbed.
+    function deriveChallenge(
+        uint256 Ax, uint256 Ay, uint256 Bx, uint256 By,
+        uint256[] calldata publicInputs
+    ) internal pure returns (uint256 beta) {
+        beta = uint256(keccak256(abi.encodePacked(publicInputs, Ax, Ay))) % Q;
+    }
+    function _check(uint256 b) internal pure returns (bool) { return true; }
+}
+"""
+
+# ── Groth16 verifier with a MISLEADING header comment ────────────────────────
+# The code is a plain pairing verifier with no Fiat-Shamir surface; only the
+# NatSpec comment mentions "PLONK-style Fiat-Shamir challenge". Comment stripping
+# must keep the proving-system gate from firing.
+GROTH16_MISLEADING_COMMENT = """
+// A classic Groth16 pairing verifier. NOTE: this deliberately does NOT use a
+// PLONK-style Fiat-Shamir challenge transcript — challenges live in the setup.
+contract PairingVerifier {
+    function verifyProof(
+        uint256[2] calldata a, uint256[2][2] calldata b, uint256[2] calldata c,
+        uint256[] calldata input
+    ) public view returns (bool) {
+        return _pairing(a, b, c, input);
+    }
+    function _pairing(
+        uint256[2] calldata a, uint256[2][2] calldata b, uint256[2] calldata c,
+        uint256[] calldata input
+    ) internal view returns (bool) { return true; }
+}
+"""
+
+
 def _shapes(src: str) -> set[str]:
     return {i.shape for i in find_fiat_shamir_issues([("C.sol", src)])}
 
@@ -243,6 +365,61 @@ def test_unreconstructable_is_not_incomplete():
 
 def test_non_fs_ignored():
     assert _shapes(NOT_FS) == set()
+
+
+# ── Flat snarkjs proof array (Medium false-negative fix) ─────────────────────
+
+
+def test_flat_proof_complete_quiet():
+    # A flat ``uint256[24] _proof`` that IS absorbed stays quiet (no false
+    # positive from the new flat-array commitment surface).
+    assert _shapes(FLAT_PROOF_GOOD) == set()
+
+
+def test_flat_proof_omitted_commitment_flagged():
+    # Regression: before the fix the flat-array shape yielded commitments == []
+    # and the omitted proof was missed entirely.
+    issues = find_fiat_shamir_issues([("C.sol", FLAT_PROOF_OMITTED)])
+    incomplete = [
+        i for i in issues if i.shape == "fiat-shamir-incomplete-transcript"]
+    assert incomplete
+    assert any("_proof" in i.rationale for i in incomplete)
+
+
+# ── Coordinate-pair (uint256 Ax, Ay) commitments (Medium false-negative fix) ─
+
+
+def test_coord_pairs_complete_quiet():
+    assert _shapes(COORD_GOOD) == set()
+
+
+def test_coord_pair_omitted_commitment_flagged():
+    issues = find_fiat_shamir_issues([("C.sol", COORD_OMITTED)])
+    incomplete = [
+        i for i in issues if i.shape == "fiat-shamir-incomplete-transcript"]
+    assert incomplete
+    assert any("`Bx`" in i.rationale for i in incomplete)
+    # The absorbed commitment A must not be reported.
+    assert not any("`Ax`" in i.rationale for i in incomplete)
+
+
+# ── Comment stripping (Low false-positive fix) ───────────────────────────────
+
+
+def test_misleading_groth16_comment_no_finding():
+    # A Groth16 pairing verifier whose NatSpec merely *mentions* a "PLONK-style
+    # Fiat-Shamir challenge" must not trip the proving-system gate — comments are
+    # stripped before matching.
+    assert _shapes(GROTH16_MISLEADING_COMMENT) == set()
+
+
+# ── Dead-code removal (nit) ──────────────────────────────────────────────────
+
+
+def test_groth16_re_dead_constant_removed():
+    from audit_core.phases.p3_automated_triage import fiat_shamir_scan as m
+
+    assert not hasattr(m, "_GROTH16_RE")
 
 
 # ── CLI + MCP wiring ────────────────────────────────────────────────────────

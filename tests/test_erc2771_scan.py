@@ -108,6 +108,67 @@ contract Token {
 }
 """
 
+# FP guard: a `forwarder = ...` sitting only in a line comment / block comment /
+# string literal is NOT live code and must not fire erc2771-mutable-forwarder.
+# The forwarder itself is immutable (set only in the constructor). (#1887)
+COMMENTED_FORWARDER_ASSIGN = """
+contract Relayed is ERC2771Context {
+    address public immutable trustedForwarder;
+
+    constructor(address f) {
+        trustedForwarder = f;
+    }
+
+    function doThing() external {
+        // forwarder = attacker; historical note, not a real setter
+        /* also trustedForwarder = badGuy; in an old draft */
+        require(true, "trustedForwarder = spoofed");
+    }
+}
+"""
+
+# FP guard: a `msg.sender ==` gate that lives only inside a comment must not,
+# together with a real `_msgSender()`, fire erc2771-mixed-identity. (#1887)
+COMMENTED_MSGSENDER_AUTH = """
+contract Vault is ERC2771Context {
+    address public owner;
+
+    function withdraw() external {
+        // was: require(msg.sender == owner) — now uses the meta-tx sender
+        require(_msgSender() == owner, "not owner");
+    }
+}
+"""
+
+# Acceptable: an upgradeable contract has no constructor and sets the trusted
+# forwarder in its initialiser — the effectively-immutable-after-init pattern,
+# not a live post-deploy setter, so no erc2771-mutable-forwarder. (#1887)
+INITIALIZER_FORWARDER_SET = """
+contract Relayed is ERC2771Context {
+    address public trustedForwarder;
+
+    function initialize(address f) external initializer {
+        trustedForwarder = f;
+    }
+
+    function isTrustedForwarder(address f) public view returns (bool) {
+        return f == trustedForwarder;
+    }
+}
+"""
+
+# Still bad even with the initialiser carve-out: a plainly-named setter that is
+# not an initialiser must still fire erc2771-mutable-forwarder. (#1887)
+NON_INIT_SETTER = """
+contract Relayed is ERC2771Context {
+    address public trustedForwarder;
+
+    function setForwarder(address f) external {
+        trustedForwarder = f;
+    }
+}
+"""
+
 
 def _shapes(src: str) -> set[str]:
     return {i.shape for i in find_erc2771_issues([("C.sol", src)])}
@@ -149,6 +210,33 @@ def test_istrustedforwarder_arg_not_mixed_identity():
 
 def test_non_2771_ignored():
     assert _shapes(NOT_2771) == set()
+
+
+def test_commented_forwarder_assign_not_flagged():
+    # A `forwarder = ...` living only in a comment or a string literal is not a
+    # state write — strip_noncode must keep it from firing the High
+    # erc2771-mutable-forwarder. (#1887)
+    assert "erc2771-mutable-forwarder" not in _shapes(COMMENTED_FORWARDER_ASSIGN)
+    # And the file raises nothing at all (the real forwarder is immutable).
+    assert _shapes(COMMENTED_FORWARDER_ASSIGN) == set()
+
+
+def test_commented_msgsender_auth_not_mixed_identity():
+    # A `msg.sender ==` gate that survives only in a comment must not combine
+    # with a real _msgSender() to fake an erc2771-mixed-identity finding. (#1887)
+    assert "erc2771-mixed-identity" not in _shapes(COMMENTED_MSGSENDER_AUTH)
+
+
+def test_initializer_forwarder_set_not_flagged():
+    # Setting the forwarder in an upgradeable contract's initialiser is the
+    # effectively-immutable-after-init pattern, not a live setter. (#1887)
+    assert "erc2771-mutable-forwarder" not in _shapes(INITIALIZER_FORWARDER_SET)
+
+
+def test_non_initializer_setter_still_flagged():
+    # The initialiser carve-out must not suppress an ordinary post-deploy
+    # setter — that remains the real erc2771-mutable-forwarder hazard. (#1887)
+    assert "erc2771-mutable-forwarder" in _shapes(NON_INIT_SETTER)
 
 
 def _repo(tmp_path: Path) -> Path:

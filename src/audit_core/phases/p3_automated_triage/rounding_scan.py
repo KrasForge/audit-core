@@ -227,8 +227,11 @@ def classify_rounding(source_text: str, file: str = "") -> list[RoundingIssue]:
 
 # Division before multiplication: `a / b * c` loses precision the mul cannot
 # recover. The `/` operand must start with a word char so `a / (b * c)` (a single
-# division) is not mistaken for it.
-_DIVMUL_RE = re.compile(r"/\s*[A-Za-z0-9_.\[\]]+\s*\*")
+# division) is not mistaken for it. The trailing `(?!\*)` excludes the `**`
+# exponent operator (which binds tighter than `/`), so the ubiquitous
+# `x / 10 ** 18` / `amt / 10 ** decimals` scale idiom - a single division by a
+# constant, no precision loss - is not misread as divide-before-multiply. (#1867)
+_DIVMUL_RE = re.compile(r"/\s*[A-Za-z0-9_.\[\]]+\s*\*(?!\*)")
 _UNCHECKED_RE = re.compile(r"\bunchecked\s*\{")
 _SUB_RE = re.compile(r"[\w)\]]\s*-\s*[\w(]")
 # A first-deposit branch (share price is undefined when supply is zero).
@@ -312,7 +315,11 @@ def find_precision_shapes(source_text: str, file: str = "") -> list[PrecisionIss
     for m in _UNCHECKED_RE.finditer(source_text):
         end = _match_brace(source_text, m.end() - 1)
         block = source_text[m.end():end]
-        if _DIV_RE.search(block) and _SUB_RE.search(block):
+        # Require a single statement to mix division and subtraction; an
+        # unrelated division and subtraction sitting in different statements of
+        # the same unchecked block is not the "sub after div" shape. (#1867)
+        if any(_DIV_RE.search(stmt) and _SUB_RE.search(stmt)
+               for stmt in block.split(";")):
             issues.append(PrecisionIssue(
                 "unchecked-sub-after-div", file, _line_of(source_text, m.start()),
                 source_text[m.start():m.start() + 80].replace("\n", " ").strip(),
@@ -338,8 +345,8 @@ def find_precision_shapes(source_text: str, file: str = "") -> list[PrecisionIss
             ))
 
     # 4. Round-trip conversion within one function can gain on rounding.
+    lines = source_text.splitlines()
     for start, end_line, name in _function_spans(source_text):
-        lines = source_text.splitlines()
         body = "\n".join(lines[start - 1:end_line])
         if "convertToShares(" in body and "convertToAssets(" in body:
             issues.append(PrecisionIssue(

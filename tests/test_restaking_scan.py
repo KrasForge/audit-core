@@ -152,6 +152,90 @@ contract Plain {
 }
 """
 
+# #1893 — false positive: a `slash` whose only `/` is inside a `//` line comment
+# (no real division) must NOT be flagged. The old `"/" in body` test fired here.
+SLASH_COMMENT_ONLY = """
+contract SlasherComment is IStrategyManager {
+    mapping(address => uint256) public operatorShares;
+    function slash(address operator, uint256 amount) external {
+        operatorShares[operator] -= amount; // socialized loss / haircut
+    }
+}
+"""
+
+# #1893 — false positive: an `undelegate` whose only `/` is in a comment.
+DELEGATION_COMMENT_ONLY = """
+contract DelegationComment is IDelegationManager {
+    mapping(address => uint256) public delegatedShares;
+    function undelegate(address staker) external {
+        // move shares back to the staker w/o touching the rate
+        delegatedShares[staker] = 0;
+    }
+}
+"""
+
+# #1893 — real division survives a same-body comment: still flagged.
+SLASH_COMMENT_AND_DIVISION = """
+contract SlasherBoth is IStrategyManager {
+    mapping(address => uint256) public operatorShares;
+    function slash(address operator, uint256 bips) external {
+        // apply the slashing haircut
+        uint256 loss = operatorShares[operator] * bips / 10000;
+        operatorShares[operator] -= loss;
+    }
+}
+"""
+
+# #1893 — false negative: exchange rate built from *cached state vars* whose
+# names are not the literal totalUnderlying()/totalShares() calls.
+RATE_CACHED_STATE = """
+contract LRTCached is IStrategyManager {
+    uint256 public reserveUnderlying;
+    uint256 public issuedShares;
+    function exchangeRate() public view returns (uint256) {
+        return reserveUnderlying * 1e18 / issuedShares;
+    }
+}
+"""
+
+# #1893 — false negative: a bare `require(rate > 0)` non-zero sanity check is not
+# a depeg guard; the finding must still fire.
+DEPEG_SPURIOUS_REQUIRE = """
+contract LendingSpurious is IStrategyManager {
+    IWstETH wstETH;
+    function collateralValue(uint256 amount) public view returns (uint256) {
+        uint256 rate = wstETH.stEthPerToken();
+        require(rate > 0, "zero rate");
+        return amount * rate / 1e18;
+    }
+}
+"""
+
+# #1893 — false negative: a stray `peg` token is not a depeg guard.
+DEPEG_BARE_PEG = """
+contract LendingPeg is IStrategyManager {
+    IWstETH wstETH;
+    uint256 peg;
+    function collateralValue(uint256 amount) public view returns (uint256) {
+        return amount * wstETH.getRate() / 1e18;
+    }
+}
+"""
+
+# #1893 — genuine inline bound guard (no min/maxRate names) still quiets.
+DEPEG_INLINE_BOUND = """
+contract LendingInlineBound is IStrategyManager {
+    IWstETH wstETH;
+    uint256 rateFloor;
+    uint256 rateCeil;
+    function collateralValue(uint256 amount) public view returns (uint256) {
+        uint256 rate = wstETH.getRate();
+        require(rate >= rateFloor && rate <= rateCeil, "depeg");
+        return amount * rate / 1e18;
+    }
+}
+"""
+
 
 def _shapes(src: str) -> set[str]:
     return {i.shape for i in find_restaking_issues([("R.sol", src)])}
@@ -204,6 +288,45 @@ def test_collateral_depeg_guarded_quiet():
 
 def test_non_restaking_ignored():
     assert _shapes(NOT_RESTAKING) == set()
+
+
+# ── #1893: comment-strip removes the `"/" in body` false positives ────
+
+
+def test_slash_comment_only_slash_quiet():
+    # A `/` living only in a `//` comment is not real division; no fire.
+    assert "slashing-accounting" not in _shapes(SLASH_COMMENT_ONLY)
+
+
+def test_undelegate_comment_only_slash_quiet():
+    assert "delegation-share-math" not in _shapes(DELEGATION_COMMENT_ONLY)
+
+
+def test_slash_real_division_with_comment_still_flagged():
+    # Real division must still be caught even alongside an unrelated comment.
+    assert "slashing-accounting" in _shapes(SLASH_COMMENT_AND_DIVISION)
+
+
+# ── #1893: exchange-rate donation catches cached-state-var rates ───────
+
+
+def test_exchange_rate_cached_state_vars_flagged():
+    assert "exchange-rate-donation" in _shapes(RATE_CACHED_STATE)
+
+
+# ── #1893: depeg guard tightened (fewer false negatives) ──────────────
+
+
+def test_depeg_spurious_require_not_a_guard():
+    assert "collateral-depeg" in _shapes(DEPEG_SPURIOUS_REQUIRE)
+
+
+def test_depeg_bare_peg_not_a_guard():
+    assert "collateral-depeg" in _shapes(DEPEG_BARE_PEG)
+
+
+def test_depeg_inline_bound_still_quiet():
+    assert "collateral-depeg" not in _shapes(DEPEG_INLINE_BOUND)
 
 
 # ── fingerprint recognition (p1) ──────────────────────────────────────

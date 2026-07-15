@@ -1,9 +1,15 @@
 """Phase 3 - Storage and memory-safety pass.
 
 Two storage footguns: deleting a whole mapping (a silent no-op that leaves every
-entry in place) and an uninitialized storage pointer (a struct-typed storage
-local with no initializer, which aliases slot zero and corrupts state).
+entry in place) and an uninitialized storage pointer (a struct- or array-typed
+storage local with no initializer, which aliases slot zero and corrupts state).
 Source-level pass, folds into triage.
+
+Note: the uninitialized-storage-pointer shape is a **compile error since Solidity
+0.5.0**, so on modern (>=0.5.0) code it essentially never appears and the detector
+is effectively inert; it stays for legacy (pre-0.5.0) targets. The pointer regex
+covers both struct-typed (`Foo storage x;`) and array-typed (`uint256[] storage
+x;`) locals.
 """
 
 from __future__ import annotations
@@ -19,8 +25,12 @@ _MAPPING_DECL_RE = re.compile(
     r"\bmapping\s*\([^;{}]*\)\s*(?:public|private|internal)?\s*(\w+)\s*;")
 # delete on a whole variable (no index): `delete foo;`, not `delete foo[k];`.
 _DELETE_RE = re.compile(r"\bdelete\s+(\w+)\s*;")
-# a struct-typed storage local with no initializer: `Foo storage x;`.
-_UNINIT_PTR_RE = re.compile(r"\b([A-Za-z_]\w*)\s+storage\s+(\w+)\s*;")
+# a struct- or array-typed storage local with no initializer: `Foo storage x;`
+# or `uint256[] storage x;`. Legacy-only: an uninitialized storage pointer has
+# been a compile error since Solidity 0.5.0, so this fires only on pre-0.5.0 code.
+# The base type may carry array brackets (`[]`, `[N]`, and nested forms).
+_UNINIT_PTR_RE = re.compile(
+    r"\b([A-Za-z_]\w*(?:\s*\[[^\]]*\])*)\s+storage\s+(\w+)\s*;")
 
 
 @dataclass(frozen=True)

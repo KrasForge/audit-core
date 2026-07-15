@@ -119,6 +119,114 @@ def _shapes(src: str) -> set[str]:
     return {i.shape for i in find_safe_module_issues([("C.sol", src)])}
 
 
+def _issues(src: str, shape: str | None = None):
+    out = find_safe_module_issues([("C.sol", src)])
+    return [i for i in out if shape is None or i.shape == shape]
+
+
+# -- comment / string stripping (Medium FN) ----------------------------------
+
+# A comment mentioning `onlyOwner` / `msg.sender ==` inside an *ungated* module
+# body must not register a phantom caller gate that suppresses the finding.
+COMMENT_GATED_MODULE = """
+contract SpendModule {
+    ISafe public safe;
+    function pay(address to, uint256 value) external {
+        // gate note: only onlyOwner should call, i.e. msg.sender == owner (TODO)
+        safe.execTransactionFromModule(to, value, "", Enum.Operation.Call);
+    }
+}
+"""
+
+# A `}` inside a string literal must not desync the brace-matched function walk
+# and truncate the body before the value-moving call.
+STRING_BRACE_MODULE = """
+contract SpendModule {
+    function pay(address to, uint256 value) external {
+        bytes memory data = "}";
+        safe.execTransactionFromModule(to, value, data, Enum.Operation.Call);
+    }
+}
+"""
+
+# A *real* in-body gate (live code, not a comment) must still suppress — the
+# stripper blanks comments/strings only, never live source.
+INBODY_GATED_MODULE = """
+contract SpendModuleGated {
+    ISafe public safe;
+    address public owner;
+    function pay(address to, uint256 value) external {
+        require(msg.sender == owner, "not owner");
+        safe.execTransactionFromModule(to, value, "", Enum.Operation.Call);
+    }
+}
+"""
+
+
+def test_comment_mentioning_gate_does_not_suppress_module():
+    # Before the strip: `_AUTH_GUARD_RE` matches `onlyOwner` / `msg.sender ==`
+    # inside the comment and marks the function gated → false negative.
+    assert "safe-module-unguarded" in _shapes(COMMENT_GATED_MODULE)
+
+
+def test_string_brace_does_not_desync_function_walk():
+    # Before the strip: the `}` in "}" prematurely closes the body brace-match,
+    # dropping the execTransactionFromModule call → false negative.
+    assert "safe-module-unguarded" in _shapes(STRING_BRACE_MODULE)
+
+
+def test_real_inbody_gate_still_quiet():
+    # The stripper must not blank live `msg.sender == owner` code.
+    assert _shapes(INBODY_GATED_MODULE) == set()
+
+
+# -- multi-line-signature line accuracy (Low) --------------------------------
+
+# The value-moving call sits on line 9; a naive `f.line + body.count("\n", ...)`
+# under-counts by the 4-line signature span and reports line 5.
+MULTILINE_MODULE = """
+contract SpendModule {
+    ISafe public safe;
+    function pay(
+        address to,
+        uint256 value,
+        bytes calldata data
+    ) external {
+        safe.execTransactionFromModule(to, value, data, Enum.Operation.Call);
+    }
+}
+"""
+
+# The `.enableModule(...)` wrapper call sits on line 7.
+MULTILINE_ENABLE_WRAPPER = """
+contract Installer {
+    ISafe public safe;
+    function install(
+        address module
+    ) external {
+        safe.enableModule(module);
+    }
+}
+"""
+
+
+def test_module_finding_line_survives_multiline_signature():
+    (issue,) = _issues(MULTILINE_MODULE, "safe-module-unguarded")
+    assert issue.line == 9
+
+
+def test_enablemodule_wrapper_line_survives_multiline_signature():
+    (issue,) = _issues(MULTILINE_ENABLE_WRAPPER, "safe-enablemodule-unguarded")
+    assert issue.line == 7
+
+
+def test_guard_brick_line_points_at_unconditional_revert():
+    # `revert("frozen")` is on line 10 of BAD_GUARD_BRICK; the signature spans
+    # lines 3-8, which a keyword-relative body newline count would drop.
+    (issue,) = _issues(BAD_GUARD_BRICK, "safe-guard-brick")
+    assert issue.line == 10
+
+
 def test_unguarded_module_flagged():
     assert "safe-module-unguarded" in _shapes(BAD_MODULE)
 

@@ -33,11 +33,15 @@ periphery ``CallbackValidation.verifyCallback`` helper (which does the
 ``msg.sender == pool`` check internally). Flash-loan callbacks that pass (2) but
 never bind the ``initiator`` get the lower-severity initiator finding instead.
 
-A caller check delegated to a **local** helper or custom modifier is resolved:
-the callback's applied-modifier and called-helper bodies are inlined (they run
-in the same ``msg.sender`` context) before the guard regexes run, so
+A caller check delegated to a helper or custom modifier is resolved: the
+callback's applied-modifier and called-helper bodies are inlined (they run in
+the same ``msg.sender`` context) before the guard regexes run, so
 ``_checkCaller();`` or an ``onlyTrustedSource`` modifier whose body compares
-``msg.sender`` no longer reads as unguarded.
+``msg.sender`` no longer reads as unguarded. Resolution is **scoped to the
+callback's own contract** (plus ambient library / file-level free functions,
+which also run in the caller's ``msg.sender`` context) — a same-named helper or
+modifier defined in a *different* contract in the same file is not credited, so a
+guard never crosses a contract boundary.
 
 A guard reached only through a ``this.foo()`` self-call is **not** credited: the
 self-call runs with ``msg.sender == address(this)``, so such a check does not
@@ -45,11 +49,12 @@ authenticate the original caller — the callback reads as unguarded (correctly)
 
 Known v1 blind spots (documented, not bugs): a guard delegated to a helper or
 library defined in an **imported** file whose source is not in the analysed set
-(a helper/modifier/library in the *same* file is inlined; the named
-``CallbackValidation`` periphery helper is special-cased); and the *semantic*
-correctness of a guard — that it checks against the **right** pool / lender
-address, not merely *some* address, and with the right comparator — stays manual
-review.
+(a helper / modifier in the callback's *own* contract, and a library or
+file-level free function anywhere in the same file, are inlined; a guard
+*inherited* from a base contract is not; the named ``CallbackValidation``
+periphery helper is special-cased); and the *semantic* correctness of a guard —
+that it checks against the **right** pool / lender address, not merely *some*
+address, and with the right comparator — stays manual review.
 """
 
 from __future__ import annotations
@@ -78,6 +83,12 @@ _CALL_TOK_RE = re.compile(r"\b(\w+)\s*\(")
 # caller check reached only through it does not authenticate the callback's
 # original caller and must not be inlined as a guard.
 _THIS_PREFIX_RE = re.compile(r"\bthis\s*\.\s*$")
+# A contract-like construct header. Guard resolution is scoped to the construct
+# that *contains* a callback (so a same-named helper / modifier in a different
+# contract in the same file is never credited to it); ``library`` bodies and
+# file-level free functions stay ambient — they run in the caller's
+# ``msg.sender`` context, so their guard is real from any contract.
+_SCOPE_RE = re.compile(r"\b(?:abstract\s+)?(contract|library|interface)\s+\w+")
 
 # Flash-loan receiver callbacks that carry an ``initiator`` the receiver must
 # bind to itself (ERC-3156 onFlashLoan, Aave executeOperation).
@@ -200,6 +211,60 @@ def _all_defs(text: str) -> dict[str, str]:
     return defs
 
 
+def _scope_spans(text: str) -> list[tuple[str, int, int]]:
+    """``(kind, body_start, body_end)`` for each top-level contract / library /
+    interface, where ``body_start`` is the offset just after the opening ``{`` and
+    ``body_end`` the offset of the matching ``}``.
+
+    Guard resolution is scoped per contract using these spans so a helper /
+    modifier of the same name in a *different* contract is not cross-credited.
+    Constructs do not nest in Solidity, so a header whose start falls inside an
+    already-captured body is a stray keyword and is skipped; an unbalanced body
+    (truncated source) is dropped and left to the whole-file fallback.
+    """
+    spans: list[tuple[str, int, int]] = []
+    last_end = 0
+    for m in _SCOPE_RE.finditer(text):
+        if m.start() < last_end:
+            continue
+        brace = text.find("{", m.end())
+        if brace == -1:
+            continue
+        depth, j = 0, brace
+        while j < len(text):
+            if text[j] == "{":
+                depth += 1
+            elif text[j] == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            j += 1
+        if depth != 0:
+            continue
+        spans.append((m.group(1), brace + 1, j))
+        last_end = j + 1
+    return spans
+
+
+def _ambient_defs(text: str, spans: list[tuple[str, int, int]]) -> dict[str, str]:
+    """``name -> body`` for the *ambient* scope: library definitions plus
+    file-level free functions, both of which run in the caller's ``msg.sender``
+    context and so may legitimately hold a callback's guard from any contract.
+
+    Every non-``library`` construct body is blanked to spaces (newlines kept, so
+    offsets are preserved) before the definitions are collected, which drops
+    contract / interface members — those are resolved per contract instead.
+    """
+    masked = list(text)
+    for kind, start, end in spans:
+        if kind == "library":
+            continue
+        for i in range(start, end):
+            if masked[i] != "\n":
+                masked[i] = " "
+    return _all_defs("".join(masked))
+
+
 def _local_calls(text: str, defs: dict[str, str]) -> list[str]:
     """Names of local functions called in *text*, excluding ``this.foo()``.
 
@@ -267,25 +332,41 @@ def find_callback_auth_issues(
         text = strip_noncode(raw)  # blank comments/strings; offsets preserved
         if not _CALLBACK_RE.search(text):
             continue
-        defs = _all_defs(text)
-        for name, body, line in _func_bodies(text):
-            if name not in _ALL_CBS:
-                continue
-            # Inline the applied modifiers' and called helpers' bodies so a
-            # delegated guard reads the same as an inline one.
-            guarded = _guard_text(body, defs)
-            if not _CALLER_GUARD_RE.search(guarded):
-                rationale = (
-                    _DEX_RATIONALE if name in _DEX_CBS else _FLASHLOAN_RATIONALE
-                ).format(name=name)
-                issues.append(CallbackAuthIssue(
-                    "unauthenticated-callback", path, line,
-                    f"function {name}", rationale))
-            elif name in _FLASHLOAN_INITIATOR_CBS \
-                    and not _INITIATOR_GUARD_RE.search(guarded):
-                issues.append(CallbackAuthIssue(
-                    "unverified-flashloan-initiator", path, line,
-                    f"function {name}", _INITIATOR_RATIONALE.format(name=name)))
+        spans = _scope_spans(text)
+        # Each contract is scanned as its own scope: a callback resolves a
+        # delegated guard against its own members plus the ambient (library /
+        # free-function) defs, so a same-named helper in another contract cannot
+        # be cross-credited. If no contract header parses (unusual / truncated
+        # source), fall back to the whole file as one scope with file-wide defs.
+        regions = [(s, e) for kind, s, e in spans if kind == "contract"]
+        if regions:
+            ambient = _ambient_defs(text, spans)
+        else:
+            regions = [(0, len(text))]
+            ambient = {}
+        for body_start, body_end in regions:
+            region = text[body_start:body_end]
+            defs = {**ambient, **_all_defs(region)}
+            base_line = _line_of(text, body_start)
+            for name, body, local_line in _func_bodies(region):
+                if name not in _ALL_CBS:
+                    continue
+                line = base_line + local_line - 1  # region offset -> file line
+                # Inline the applied modifiers' and called helpers' bodies so a
+                # delegated guard reads the same as an inline one.
+                guarded = _guard_text(body, defs)
+                if not _CALLER_GUARD_RE.search(guarded):
+                    rationale = (
+                        _DEX_RATIONALE if name in _DEX_CBS else _FLASHLOAN_RATIONALE
+                    ).format(name=name)
+                    issues.append(CallbackAuthIssue(
+                        "unauthenticated-callback", path, line,
+                        f"function {name}", rationale))
+                elif name in _FLASHLOAN_INITIATOR_CBS \
+                        and not _INITIATOR_GUARD_RE.search(guarded):
+                    issues.append(CallbackAuthIssue(
+                        "unverified-flashloan-initiator", path, line,
+                        f"function {name}", _INITIATOR_RATIONALE.format(name=name)))
     return issues
 
 

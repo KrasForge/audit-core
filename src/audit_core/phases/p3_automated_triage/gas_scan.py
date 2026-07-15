@@ -85,14 +85,18 @@ def find_gas_issues(sources: list[tuple[str, str]]) -> list[GasIssue]:
                 "2300 gas; a smart-contract recipient can no longer receive after "
                 "the gas repricings, use a checked call{value} with the pull pattern"))
 
-        # 2. Unbounded returndata copy from a low-level call (per line).
-        for i, line in enumerate(text.splitlines(), 1):
-            if _RETURNDATA_RE.search(line):
-                issues.append(GasIssue(
-                    "unbounded-returndata-copy", path, i, line.strip()[:120],
-                    "returndata from a low-level call is copied into memory; a "
-                    "callee can return huge data to inflate the copy and grief the "
-                    "caller, bound the returndata or use excessivelySafeCall"))
+        # 2. Unbounded returndata copy from a low-level call. Match over the
+        #    whole body (not one splitlines() line at a time) so a capture split
+        #    across lines — `(bool ok, bytes memory ret) =\n    addr.call("");` —
+        #    is still caught; the regex's \s+ / [^;]* already span newlines.
+        for m in _RETURNDATA_RE.finditer(text):
+            snippet = re.sub(r"\s+", " ", m.group(0)).strip()[:120]
+            issues.append(GasIssue(
+                "unbounded-returndata-copy", path, _line_of(text, m.start()),
+                snippet,
+                "returndata from a low-level call is copied into memory; a "
+                "callee can return huge data to inflate the copy and grief the "
+                "caller, bound the returndata or use excessivelySafeCall"))
     return issues
 
 

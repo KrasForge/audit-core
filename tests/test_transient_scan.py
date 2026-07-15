@@ -82,6 +82,84 @@ contract C {
 }
 """
 
+# Good: the lock is set in `claim` but reset by a shared internal `_clearLock`
+# helper. The reset lives in a *different* body, so a per-function view wrongly
+# reads it as never-cleared (the High false positive).
+CROSS_FUNCTION_HELPER_CLEAR = """
+contract C {
+    uint256 constant LOCK_SLOT = 0x1;
+    function claim() external {
+        assembly { tstore(LOCK_SLOT, 1) }
+        _doWork();
+        _clearLock();
+    }
+    function _clearLock() internal {
+        assembly { tstore(LOCK_SLOT, 0) }
+    }
+}
+"""
+
+# Good: the classic transient-reentrancy modifier — `claim` sets the lock, the
+# `unlockAtEnd` modifier zeroes it after the body runs. Modifiers are not scanned
+# as `function` bodies, so the clear must be picked up file-wide.
+MODIFIER_CLEAR = """
+contract C {
+    uint256 constant LOCK_SLOT = 0x7;
+    modifier unlockAtEnd() {
+        _;
+        assembly { tstore(LOCK_SLOT, 0) }
+    }
+    function claim() external unlockAtEnd {
+        assembly { tstore(LOCK_SLOT, 1) }
+        _doWork();
+    }
+}
+"""
+
+# Bad, but the only "clear" is inside a comment — it does not actually reset the
+# lock, so the not-cleared finding must still fire (comment must not create a
+# phantom clear / false negative).
+COMMENTED_CLEAR = """
+contract C {
+    uint256 constant LOCK_SLOT = 0x1;
+    function claim() external {
+        assembly { tstore(LOCK_SLOT, 1) }
+        // tstore(LOCK_SLOT, 0)   <- commented out, does NOT clear
+        _doWork();
+    }
+}
+"""
+
+# Good: the live lock is set and cleared; a commented-out `tstore(GHOST_SLOT, 1)`
+# must not register as a phantom set (false positive).
+COMMENTED_SET = """
+contract C {
+    uint256 constant LOCK_SLOT = 0x1;
+    function safeClaim() external {
+        assembly { tstore(LOCK_SLOT, 1) }
+        _doWork();
+        assembly { tstore(LOCK_SLOT, 0) }
+        // tstore(GHOST_SLOT, 1)   <- commented out, NOT a real set
+    }
+}
+"""
+
+# Bad: a never-cleared lock whose function has a signature spanning several lines
+# — the reported line must anchor to the `tstore`, not shift up the signature.
+MULTILINE_SIG = """
+contract C {
+    uint256 constant LOCK_SLOT = 0x1;
+    function claim(
+        address a,
+        uint256 b,
+        uint256 c
+    ) external {
+        assembly { tstore(LOCK_SLOT, 1) }
+        _doWork();
+    }
+}
+"""
+
 
 def _shapes(src: str) -> set[str]:
     return {i.shape for i in find_transient_issues([("C.sol", src)])}
@@ -114,6 +192,40 @@ def test_non_transient_ignored():
 def test_lock_not_cleared_not_double_flagged_as_approval():
     # A plain lock must not also raise the approval-survives shape.
     assert _shapes(BAD_LOCK_NOT_CLEARED) == {"transient-lock-not-cleared"}
+
+
+def test_cross_function_helper_clear_not_flagged():
+    # The reset lives in a sibling `_clearLock()` helper — per-function analysis
+    # must not report the lock as never-cleared (High false positive).
+    assert _shapes(CROSS_FUNCTION_HELPER_CLEAR) == set()
+
+
+def test_modifier_clear_not_flagged():
+    # A transient-reentrancy modifier zeroes the lock after the body; the file-wide
+    # clear must suppress the not-cleared finding.
+    assert _shapes(MODIFIER_CLEAR) == set()
+
+
+def test_commented_clear_still_flagged():
+    # A `// tstore(slot, 0)` in a comment is not a real clear — the lock is still
+    # never reset, so the not-cleared finding must fire (no phantom clear / FN).
+    assert "transient-lock-not-cleared" in _shapes(COMMENTED_CLEAR)
+
+
+def test_commented_set_not_flagged():
+    # A commented-out `tstore(GHOST_SLOT, 1)` must not be read as a live set; the
+    # live lock is set and cleared, so nothing should fire (no phantom set / FP).
+    assert _shapes(COMMENTED_SET) == set()
+
+
+def test_multiline_signature_line_accuracy():
+    # The reported line must anchor to the `tstore`, not undercount the newlines
+    # of a multi-line signature.
+    issues = find_transient_issues([("C.sol", MULTILINE_SIG)])
+    issue = next(i for i in issues if i.shape == "transient-lock-not-cleared")
+    expected = MULTILINE_SIG.count(
+        "\n", 0, MULTILINE_SIG.index("tstore(LOCK_SLOT, 1)")) + 1
+    assert issue.line == expected
 
 
 def _repo(tmp_path: Path) -> Path:

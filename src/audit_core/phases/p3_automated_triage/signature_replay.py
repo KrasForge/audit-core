@@ -19,7 +19,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from ._solparse import line_of as _line_of
+from ._solparse import line_of as _line_of, strip_noncode
 
 _ECRECOVER_RE = re.compile(r"\becrecover\s*\(")
 _CHAINID_RE = re.compile(
@@ -27,10 +27,10 @@ _CHAINID_RE = re.compile(
 _NONCE_RE = re.compile(r"\bnonce", re.IGNORECASE)
 _DEADLINE_RE = re.compile(r"\bdeadline\b|\bexpir\w*\b|\bvalidUntil\b", re.IGNORECASE)
 _FUNC_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
-# A direct comparison of the recovered signer to an expected value, and any
-# address(0) guard: either makes the ecrecover result validated.
-_ECRECOVER_CMP_RE = re.compile(
-    r"ecrecover\s*\([^;()]*\)\s*(?:==|!=)|(?:==|!=)\s*ecrecover")
+# Any address(0) guard makes the ecrecover result validated. The direct ==/!=
+# comparison of the recovered signer is matched by ``_ecrecover_compared`` below,
+# which skips the call's arguments with balanced-paren matching so a nested call
+# in the digest position does not defeat the receiver match.
 _ZERO_ADDR_RE = re.compile(r"address\(0\)|address\(0x0\)")
 # DOMAIN_SEPARATOR cached as immutable/constant, and the OZ-style rebuild guard.
 _CACHED_DS_RE = re.compile(
@@ -64,6 +64,21 @@ _SIG_AS_KEY_RE = re.compile(
     r"\b\w*(?:used|seen|executed|processed|consumed|invalidated|"
     r"cancell?ed|revoked|spent|replay)\w*\s*\[[^\]]*" + _SIG_KEY_TOKEN + r"[^\]]*\]"
     r"|\b\w+\s*\[\s*keccak256\s*\([^\]]*" + _SIG_KEY_TOKEN + r"[^\]]*\]")
+# The same replay key, but built from the *raw* signature components ``(r, s, v)``
+# instead of a ``signature``/``sig`` token — e.g. ``used[keccak256(abi.encode
+# Packed(r, s, v))]``. Malleability lives in ``(s, v)``, so require all three as
+# standalone identifiers inside the key to keep the signal specific (this is what
+# distinguishes a raw-component signature key from an unrelated mapping index).
+_RSV_LOOKAHEAD = (
+    r"(?=[^\]]*(?<![A-Za-z0-9_])r(?![A-Za-z0-9_]))"
+    r"(?=[^\]]*(?<![A-Za-z0-9_])s(?![A-Za-z0-9_]))"
+    r"(?=[^\]]*(?<![A-Za-z0-9_])v(?![A-Za-z0-9_]))"
+)
+_SIG_RAW_KEY_RE = re.compile(
+    r"(?i)"
+    r"\b\w*(?:used|seen|executed|processed|consumed|invalidated|"
+    r"cancell?ed|revoked|spent|replay)\w*\s*\[" + _RSV_LOOKAHEAD + r"[^\]]*\]"
+    r"|\b\w+\s*\[\s*keccak256\s*\(" + _RSV_LOOKAHEAD + r"[^\]]*\]")
 
 
 @dataclass(frozen=True)
@@ -89,11 +104,42 @@ class SignatureIssue:
 
 
 _ECRECOVER_ASSIGN_RE = re.compile(r"(\w+)\s*=\s*ecrecover\s*\(")
+_RETURN_ECRECOVER_RE = re.compile(r"\breturn\s+ecrecover\s*\(")
+# internal/private visibility marks a helper rather than a reachable entry point.
+_INTERNAL_VIS_RE = re.compile(r"\b(?:internal|private)\b")
+
+
+def _skip_balanced(text: str, open_idx: int) -> int:
+    """Index just past the ``)`` matching the ``(`` at *open_idx* (-1 if none)."""
+    depth = 0
+    for j in range(open_idx, len(text)):
+        c = text[j]
+        if c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if depth == 0:
+                return j + 1
+    return -1
+
+
+def _ecrecover_compared(body: str) -> bool:
+    """True when an ``ecrecover(...)`` result is directly compared with ==/!=.
+
+    The call's arguments are skipped with balanced-paren matching, so a nested
+    call in the digest position — ``ecrecover(keccak256(...), v, r, s) == signer``
+    — does not break the receiver match the way a paren-free regex does.
+    """
+    for m in _ECRECOVER_RE.finditer(body):
+        end = _skip_balanced(body, m.end() - 1)
+        if end != -1 and re.match(r"\s*(?:==|!=)", body[end:end + 6]):
+            return True
+    return bool(re.search(r"(?:==|!=)\s*ecrecover\b", body))
 
 
 def _ecrecover_validated(body: str) -> bool:
     """True when the recovered signer is compared or zero-checked."""
-    if _ECRECOVER_CMP_RE.search(body) or _ZERO_ADDR_RE.search(body):
+    if _ecrecover_compared(body) or _ZERO_ADDR_RE.search(body):
         return True
     # `address rec = ecrecover(...); require(rec == owner);`
     for m in _ECRECOVER_ASSIGN_RE.finditer(body):
@@ -103,13 +149,58 @@ def _ecrecover_validated(body: str) -> bool:
     return False
 
 
-def _func_bodies(text: str) -> list[tuple[str, str, int]]:
-    out: list[tuple[str, str, int]] = []
+def _returns_recovered(body: str) -> bool:
+    """True when the function's ecrecover result flows into its return value."""
+    if _RETURN_ECRECOVER_RE.search(body):
+        return True
+    for m in _ECRECOVER_ASSIGN_RE.finditer(body):
+        var = re.escape(m.group(1))
+        if re.search(rf"\breturn\b[^;{{}}]*\b{var}\b", body):
+            return True
+    return False
+
+
+def _call_result_compared(name: str, text: str) -> bool:
+    """True when a call ``name(...)`` has its result compared with ==/!= at any
+    call site — i.e. the caller validates the recovered signer."""
+    esc = re.escape(name)
+    for m in re.finditer(rf"\b{esc}\s*\(", text):
+        end = _skip_balanced(text, m.end() - 1)
+        if end != -1 and re.match(r"\s*(?:==|!=)", text[end:end + 6]):
+            return True
+    if re.search(rf"(?:==|!=)\s*{esc}\s*\(", text):
+        return True
+    # `address rec = _recover(...); require(rec == owner);`
+    for m in re.finditer(rf"(\w+)\s*=\s*{esc}\s*\(", text):
+        var = re.escape(m.group(1))
+        if re.search(rf"\b{var}\b\s*(?:==|!=)|(?:==|!=)\s*\b{var}\b", text):
+            return True
+    return False
+
+
+def _is_internal(header: str) -> bool:
+    """True when the function header declares ``internal``/``private`` visibility.
+
+    Defaults to False (treat as a reachable entry point) for a header with no
+    visibility keyword, so behaviour is unchanged for anything unclassifiable.
+    """
+    return bool(_INTERNAL_VIS_RE.search(header))
+
+
+def _func_bodies(text: str) -> list[tuple[str, str, int, str]]:
+    """``(name, body, 1-based line, header)`` for each function definition.
+
+    ``header`` is the text between the parameter-list ``(`` and the body ``{`` —
+    it carries the visibility / mutability / returns clause, so a caller can tell
+    a public entry point from an internal helper.
+    """
+    out: list[tuple[str, str, int, str]] = []
     for m in _FUNC_RE.finditer(text):
         brace = text.find("{", m.end())
         semi = text.find(";", m.end())
         if brace == -1 or (semi != -1 and semi < brace):
             continue
+        header = text[m.end():brace]
         depth, j = 0, brace
         while j < len(text):
             if text[j] == "{":
@@ -119,26 +210,48 @@ def _func_bodies(text: str) -> list[tuple[str, str, int]]:
                 if depth == 0:
                     break
             j += 1
-        out.append((m.group(1), text[brace:j + 1], text.count("\n", 0, m.start()) + 1))
+        out.append(
+            (m.group(1), text[brace:j + 1], text.count("\n", 0, m.start()) + 1, header))
     return out
 
 
 def find_signature_issues(sources: list[tuple[str, str]]) -> list[SignatureIssue]:
     """Flag signature-verifying functions missing chainId, nonce, or deadline."""
     issues: list[SignatureIssue] = []
-    for path, text in sources:
+    for path, raw in sources:
+        # Blank comments so a bare ``ecrecover`` (or ``nonce`` / ``deadline``)
+        # mention inside a comment can neither fabricate nor mask a finding. Keep
+        # string literals (``strings=False``) so an EIP-712 TYPEHASH string still
+        # reads as evidence; strip_noncode preserves length/offsets, so every
+        # reported line stays correct.
+        text = strip_noncode(raw, strings=False)
         # chainId is usually in a DOMAIN_SEPARATOR built elsewhere, so check
         # file-wide; nonce and deadline are consumed in the verifying function.
         has_chainid = bool(_CHAINID_RE.search(text))
-        for name, body, line in _func_bodies(text):
+        for name, body, line, header in _func_bodies(text):
             if not _ECRECOVER_RE.search(body):
                 continue
+            # An internal recover-helper — one whose only job is to return the
+            # ecrecover result, with that return compared against an expected
+            # signer at a call site — is not itself the unchecked/replayable
+            # entry: the nonce, deadline and signer check live in the public
+            # caller, so the body-local checks here would be false positives. The
+            # ubiquitous ``function _recover(...) internal returns(address){
+            # return ecrecover(...); }`` helper is exactly this shape. chainId is
+            # a file-wide property and still applies below.
+            validated_helper = (
+                _is_internal(header)
+                and _returns_recovered(body)
+                and _call_result_compared(name, text)
+            )
             if not has_chainid:
                 issues.append(SignatureIssue(
                     "missing-chainid", path, line, f"function {name}",
                     "signed digest omits the chain id; the signature is replayable "
                     "across forks and chains",
                 ))
+            if validated_helper:
+                continue
             if not _NONCE_RE.search(body):
                 issues.append(SignatureIssue(
                     "missing-nonce", path, line, f"function {name}",
@@ -170,12 +283,12 @@ def find_signature_issues(sources: list[tuple[str, str]]) -> list[SignatureIssue
 
         # File-level: signature malleability (SWC-117). ecrecover accepts a
         # second valid (s, v) for the same message, so when the signature (or its
-        # keccak hash) is the anti-replay key and no low-s bound is enforced, a
-        # reshaped signature keys differently and replays. Gated on all three so a
-        # nonce- or message-hash-keyed guard, or one with an explicit s-bound / OZ
-        # ECDSA, stays silent.
+        # keccak hash, or its raw (r, s, v) components) is the anti-replay key and
+        # no low-s bound is enforced, a reshaped signature keys differently and
+        # replays. Gated on all three so a nonce- or message-hash-keyed guard, or
+        # one with an explicit s-bound / OZ ECDSA, stays silent.
         if _ECRECOVER_RE.search(text) and not _LOW_S_GUARD_RE.search(text):
-            key = _SIG_AS_KEY_RE.search(text)
+            key = _SIG_AS_KEY_RE.search(text) or _SIG_RAW_KEY_RE.search(text)
             if key:
                 issues.append(SignatureIssue(
                     "malleable-signature-replay-key", path,

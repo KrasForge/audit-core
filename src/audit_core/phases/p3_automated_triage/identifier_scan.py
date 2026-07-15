@@ -6,10 +6,14 @@ Two ways a name deceives the reader:
   parameter wins name resolution inside the body, so ``owner = owner`` assigns
   the parameter to itself and the storage slot never changes. Solidity warns on
   this, so it is a low-confidence prompt for code where the warning was ignored.
-- a token that mixes Latin with Cyrillic or Greek letters. Since Solidity
-  identifiers are ASCII, the surface is mostly string literals and comments,
-  where a homoglyph (a Cyrillic ``a`` that looks Latin) can forge a role string
-  or mislead review.
+- a token that carries a homoglyph: a non-Latin code point that renders as a
+  Latin letter (a Cyrillic ``a`` that looks Latin, a fullwidth ``\uff21``, ...). Since
+  Solidity identifiers are ASCII, the surface is mostly string literals and
+  comments, where such a code point can forge a role string or mislead review.
+  A token is only flagged when *every* non-ASCII letter it holds is a Latin
+  lookalike \u2014 a fully substituted forgery such as an all-Cyrillic ``\u0440\u0430y\u043eut`` is
+  caught, while genuine foreign text or maths notation (``\u03b2value``, ``\u03c3x``) is
+  not.
 
 Source-level pass, folds into triage.
 """
@@ -28,12 +32,70 @@ from ._solparse import line_of as _line_of
 _STATE_VAR_RE = re.compile(
     r"\b(?:public|private|internal)\s+"
     r"(?:constant\s+|immutable\s+)?(\w+)\s*[;=]")
-# A function or constructor header and its parameter list.
-_FUNC_RE = re.compile(r"\b(?:function\s+\w+|constructor)\s*\(([^)]*)\)")
-# Letters from Latin, Greek (U+0370-03FF) and Cyrillic (U+0400-04FF) blocks.
-_WORD_RE = re.compile(r"[A-Za-z\u0370-\u03ff\u0400-\u04ff]{2,}")
-_LATIN_RE = re.compile(r"[A-Za-z]")
-_CYR_GREEK_RE = re.compile(r"[\u0370-\u03ff\u0400-\u04ff]")
+# A function or constructor header, up to and including the opening ``(`` of its
+# parameter list. The list itself is walked with a balanced-paren scan (see
+# ``_matching_paren``) rather than captured here, so a function-type parameter's
+# own parentheses do not truncate it.
+_FUNC_RE = re.compile(r"\b(?:function\s+\w+|constructor)\s*\(")
+# A run of letters from any script that carries a Latin lookalike: ASCII Latin,
+# Greek, Cyrillic (+ supplement), Armenian, Cherokee and the fullwidth Latin
+# forms. The blocks are wide so a fully substituted token is captured whole; the
+# per-code-point confusables table below decides what is actually flagged.
+_WORD_RE = re.compile(
+    "[A-Za-z"
+    "\u0370-\u03ff"                 # Greek and Coptic
+    "\u0400-\u052f"                 # Cyrillic + Cyrillic Supplement
+    "\u0531-\u0587"                 # Armenian
+    "\u13a0-\u13fd"                 # Cherokee
+    "\uff21-\uff3a\uff41-\uff5a"    # Fullwidth Latin letters
+    "]{2,}")
+
+
+def _build_confusables() -> dict[str, str]:
+    """Map each supported non-Latin code point to the Latin letter it mimics.
+
+    A curated Latin-lookalike table rather than a whole-script rule: Cyrillic /
+    Greek letters that are visually distinct from every Latin letter (the Greek
+    maths staples ``\u03b2`` / ``\u03c3`` / ``\u03b3`` ...) are deliberately absent so they are
+    never mistaken for a forgery.
+    """
+    table: dict[str, str] = {}
+    # Cyrillic letters that render as a Latin letter.
+    table.update({
+        "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p",
+        "\u0441": "c", "\u0443": "y", "\u0445": "x", "\u0455": "s",
+        "\u0456": "i", "\u0458": "j", "\u043a": "k", "\u043c": "m",
+        "\u04bb": "h", "\u0501": "d", "\u051b": "q", "\u051d": "w",
+        "\u0410": "A", "\u0412": "B", "\u0415": "E", "\u041a": "K",
+        "\u041c": "M", "\u041d": "H", "\u041e": "O", "\u0420": "P",
+        "\u0421": "C", "\u0422": "T", "\u0423": "Y", "\u0425": "X",
+        "\u0405": "S", "\u0406": "I", "\u0408": "J",
+    })
+    # Greek: the capital homoglyphs plus lowercase omicron. Distinct Greek used
+    # as maths notation (beta, sigma, ...) is intentionally excluded.
+    table.update({
+        "\u0391": "A", "\u0392": "B", "\u0395": "E", "\u0396": "Z",
+        "\u0397": "H", "\u0399": "I", "\u039a": "K", "\u039c": "M",
+        "\u039d": "N", "\u039f": "O", "\u03a1": "P", "\u03a4": "T",
+        "\u03a5": "Y", "\u03a7": "X", "\u03bf": "o",
+    })
+    # Armenian small letters that resemble a Latin letter.
+    table.update({
+        "\u0585": "o", "\u0578": "n", "\u057d": "u", "\u0570": "h",
+    })
+    # Cherokee letters that resemble a Latin capital.
+    table.update({
+        "\u13aa": "A", "\u13f4": "B", "\u13a1": "R", "\u13de": "L",
+    })
+    # Fullwidth Latin letters (U+FF21.. / U+FF41..) map one-to-one onto ASCII.
+    for i in range(26):
+        table[chr(0xff21 + i)] = chr(ord("A") + i)
+        table[chr(0xff41 + i)] = chr(ord("a") + i)
+    return table
+
+
+# Non-Latin code points that render as a Latin letter, keyed to that letter.
+_CONFUSABLES = _build_confusables()
 
 
 @dataclass(frozen=True)
@@ -62,34 +124,100 @@ def _param_name(param: str) -> str | None:
     return names[-1] if names else None
 
 
+def _matching_paren(text: str, open_idx: int) -> int:
+    """Index of the ``)`` matching the ``(`` at *open_idx*.
+
+    Returns ``len(text)`` when the parenthesis is never closed (unterminated /
+    non-compiling input), so the caller degrades to "the rest of the source"
+    rather than crashing.
+    """
+    depth = 0
+    for i in range(open_idx, len(text)):
+        c = text[i]
+        if c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if depth == 0:
+                return i
+    return len(text)
+
+
+def _split_top_level(params: str) -> list[str]:
+    """Split a parameter list on the commas that separate parameters.
+
+    Commas nested inside a parameter's own brackets — a function-type
+    parameter's ``(uint a, uint b)`` signature, an array size expression — are at
+    depth > 0 and do not split, so each returned span is one whole parameter.
+    """
+    parts: list[str] = []
+    depth = 0
+    start = 0
+    for i, c in enumerate(params):
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            depth -= 1
+        elif c == "," and depth == 0:
+            parts.append(params[start:i])
+            start = i + 1
+    parts.append(params[start:])
+    return parts
+
+
+def _homoglyph_of(word: str) -> str | None:
+    """The first Latin-lookalike code point in *word*, or None.
+
+    Only returns a value when *every* non-ASCII letter in *word* is a Latin
+    lookalike from ``_CONFUSABLES`` — i.e. the token is a plausible forgery of an
+    ASCII word (an all-Cyrillic ``раyоut``, a fullwidth ``ＡＤＭＩＮ``). A token that
+    also carries a genuinely foreign letter (real Cyrillic prose, a Greek maths
+    symbol such as ``β`` / ``σ``) renders visibly non-Latin and is left alone.
+    """
+    first: str | None = None
+    for c in word:
+        if c.isascii():
+            continue
+        if c not in _CONFUSABLES:
+            return None  # a genuinely foreign letter — not a forgery
+        if first is None:
+            first = c
+    return first
+
+
 def find_identifier_issues(
     sources: list[tuple[str, str]],
 ) -> list[IdentifierIssue]:
-    """Flag parameters shadowing state variables and mixed-script tokens."""
+    """Flag parameters shadowing state variables and homoglyph tokens."""
     issues: list[IdentifierIssue] = []
     for path, text in sources:
         state_vars = set(_STATE_VAR_RE.findall(text))
 
         for m in _FUNC_RE.finditer(text):
             line = _line_of(text, m.start())
-            for param in m.group(1).split(","):
+            open_idx = m.end() - 1
+            close_idx = _matching_paren(text, open_idx)
+            snippet = text[m.start():min(close_idx + 1, len(text))].strip()[:120]
+            for param in _split_top_level(text[open_idx + 1:close_idx]):
                 name = _param_name(param)
                 if name and name in state_vars:
                     issues.append(IdentifierIssue(
-                        "state-variable-shadowing", path, line,
-                        m.group(0).strip()[:120],
+                        "state-variable-shadowing", path, line, snippet,
                         f"parameter '{name}' shadows a state variable; an "
                         "assignment inside the body updates the parameter, not "
                         "storage, rename the parameter"))
 
         for m in _WORD_RE.finditer(text):
             word = m.group(0)
-            if _LATIN_RE.search(word) and _CYR_GREEK_RE.search(word):
+            bad = _homoglyph_of(word)
+            if bad is not None:
                 issues.append(IdentifierIssue(
                     "confusable-homoglyph", path, _line_of(text, m.start()),
                     word,
-                    "token mixes Latin with Cyrillic / Greek letters; a homoglyph "
-                    "can forge a role string or mislead review, use ASCII"))
+                    f"token contains '{bad}' (U+{ord(bad):04X}), a non-Latin "
+                    f"code point that renders as Latin '{_CONFUSABLES[bad]}'; a "
+                    "homoglyph can forge a role string or mislead review, use "
+                    "ASCII"))
     return issues
 
 

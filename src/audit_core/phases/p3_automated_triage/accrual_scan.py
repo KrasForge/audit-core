@@ -100,6 +100,25 @@ def _match_paren(text: str, open_pos: int) -> int:
     return len(text) - 1
 
 
+def _sync_sentinel(sig: str) -> str:
+    """The signature's modifier region — everything after the parameter list.
+
+    When a helper body is spliced into its caller (``_inline_calls``) only the
+    body travels, so a **sync modifier carried on the helper's own signature**
+    (``function _deposit(...) internal updatePool { ... }``) would be dropped and
+    ``_is_synced`` would wrongly see no sync — a false positive on a wrapper that
+    delegates to a helper that *does* sync via its modifier. Prepending this
+    region to the inlined body keeps that modifier's sync token ahead of the
+    spliced mutation, so the sync-before-mutate check stays correct. Only the
+    post-parameter region is returned, so parameter names never leak into the
+    match; the region carries no assignment, so it cannot introduce a mutation.
+    """
+    open_paren = sig.find("(")
+    if open_paren < 0:
+        return ""
+    return sig[_match_paren(sig, open_paren) + 1:] + " "
+
+
 def _inline_calls(
     body: str, bodies: dict[str, str], sync_re: re.Pattern[str],
 ) -> str:
@@ -114,8 +133,11 @@ def _inline_calls(
 
     Calls to the **sync routine** are left as tokens (not inlined), so a sync
     that happens via a call — directly or inside another helper — is still seen
-    by ``_is_synced``. Recursion / cycles are bounded by inlining each helper
-    name at most once; a helper called again keeps its (harmless) call token.
+    by ``_is_synced``. A sync carried as a **modifier** on the spliced helper's
+    signature survives too, because ``bodies`` prepends each helper's modifier
+    region (see ``_sync_sentinel``) to its body. Recursion / cycles are bounded
+    by inlining each helper name at most once; a helper called again keeps its
+    (harmless) call token.
     """
     visited: set[str] = set()
     while True:
@@ -268,7 +290,12 @@ def find_accrual_issues(sources: list[tuple[str, str]]) -> list[AccrualIssue]:
             continue
         funcs = _functions(text)
         # name -> body without the outer braces, for cross-function inlining.
-        bodies = {name: body[1:-1] for name, _sig, body, _line in funcs}
+        # The signature's modifier region is prepended so a sync modifier carried
+        # on the helper (not just a sync call in its body) survives the splice.
+        bodies = {
+            name: _sync_sentinel(sig) + body[1:-1]
+            for name, sig, body, _line in funcs
+        }
         for name, sig, body, line in funcs:
             if _VIEW_RE.search(sig):
                 continue

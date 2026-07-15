@@ -12,17 +12,29 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from ._solparse import line_of as _line_of
+from ._solparse import line_of as _line_of, strip_noncode
 
 _FUNC_RE = re.compile(r"\b(?:function\s+(\w+)|(constructor))\s*\(")
 _SETTER_NAME_RE = re.compile(
     r"^(?:set|update|change|initialize|initialise|__?init|configure|register|add)",
     re.IGNORECASE)
-_ADDR_PARAM_RE = re.compile(r"\baddress\b(?:\s+payable)?\s+(\w+)")
+# An address parameter: allow an array marker (``address[] validators``) and an
+# optional data location (``memory`` / ``calldata`` / ``storage``) between the
+# type and the name, so reference-type address params are not missed.
+_ADDR_PARAM_RE = re.compile(
+    r"\baddress\b(?:\s+payable)?(?:\s*\[\s*\])?"
+    r"(?:\s+(?:memory|calldata|storage))?\s+(\w+)")
 _ZERO_ADDR_RE = re.compile(r"address\(0\)|address\(0x0\)")
+# ``approve`` and its allowance-setting relatives -- OZ SafeERC20 ``safeApprove``
+# / ``forceApprove``, the internal ``_approve``, and the ``token.approve`` method
+# form. A leading-word-boundary lookbehind (``(?<!\w)`` rather than ``\b``) so a
+# ``safe`` / ``force`` / ``_`` prefix or a ``.`` receiver does not defeat the
+# match, and IGNORECASE so ``safeApprove``'s capital ``A`` still matches.
 _INF_APPROVE_RE = re.compile(
-    r"\bapprove\s*\([^;]*(?:type\s*\(\s*uint256\s*\)\s*\.\s*max|"
-    r"2\s*\*\*\s*256|uint256\s*\(\s*-\s*1\s*\))")
+    r"(?<!\w)(?:safe|force)?_?approve\s*\([^;]*"
+    r"(?:type\s*\(\s*uint256\s*\)\s*\.\s*max|"
+    r"2\s*\*\*\s*256|uint256\s*\(\s*-\s*1\s*\))",
+    re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -91,15 +103,42 @@ def _reachable(f: _Func) -> bool:
     return f.name == "constructor" or "external" in f.mods or "public" in f.mods
 
 
+def _param_guarded(f: _Func, param: str) -> bool:
+    """True when *param*'s zero-address check is delegated off the inline body.
+
+    The body scan only sees an inline ``address(0)`` guard; two idioms put the
+    check elsewhere and must not be reported as a missing check: a guard
+    **modifier** that takes the parameter (``setFeed(address feed) nonZero(feed)``),
+    or a body that hands the parameter to an **internal helper**
+    (``_setFeed(feed)``) instead of storing it here -- the helper owns the guard.
+    A helper that runs *beside* a direct store (``feed = feed_; _afterSet(feed_);``)
+    is only a hook, so it is not treated as delegation.
+    """
+    name = re.escape(param)
+    if re.search(rf"\b{name}\b", f.mods):
+        return True  # threaded through a modifier / base-constructor call
+    passed_to_helper = re.search(rf"\b_\w+\s*\([^;{{}}]*\b{name}\b", f.body)
+    stored_here = re.search(rf"(?<![=!<>])=(?![=>])\s*[^;{{}}]*\b{name}\b", f.body)
+    return bool(passed_to_helper and not stored_here)
+
+
 def find_validation_issues(sources: list[tuple[str, str]]) -> list[ValidationIssue]:
     """Flag unchecked address inputs and unbounded approvals."""
     issues: list[ValidationIssue] = []
-    for path, text in sources:
+    for path, raw in sources:
+        # Blank comments/strings first: an ``address(0)`` guard that lives only
+        # in a comment must not mask a genuinely missing check, and an
+        # ``approve(`` / ``function`` token inside a comment or string must not
+        # read as live code. strip_noncode replaces each span with same-length
+        # spaces (newlines kept), so every offset -- and the line numbers
+        # _functions / _line_of report -- is unchanged.
+        text = strip_noncode(raw)
         for f in _functions(text):
             is_setter = f.name == "constructor" or _SETTER_NAME_RE.match(f.name)
             addr_params = _ADDR_PARAM_RE.findall(f.params)
             if (is_setter and _reachable(f) and addr_params
-                    and not _ZERO_ADDR_RE.search(f.body)):
+                    and not _ZERO_ADDR_RE.search(f.body)
+                    and not _param_guarded(f, addr_params[0])):
                 issues.append(ValidationIssue(
                     "missing-zero-address-check", path, f.line,
                     f"{'constructor' if f.name == 'constructor' else 'function ' + f.name}",
