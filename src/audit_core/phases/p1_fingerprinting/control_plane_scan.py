@@ -149,12 +149,20 @@ ECRECOVER_ZERO_CHECK_PATTERN = re.compile(
     re.MULTILINE,
 )
 
-# Function with modifier — capture function name + modifiers on same/next line
-FUNC_WITH_MOD_PATTERN = re.compile(
-    r"function\s+(\w+)\s*\([^)]*\)\s*(?:external|public|internal|private)?"
-    r"[^{;]*?(\b(?:" + "|".join(re.escape(m) for m in MODIFIER_ACTORS) + r")\b)"
-    r"[^{;]*[{;]",
+# Function header — capture the function name and the text between the parameter
+# list and the body opener (visibility + modifiers + returns). We then scan that
+# header for EVERY recognized access modifier, not just the first: the old
+# single-capture pattern used a non-greedy reach to the first MODIFIER_ACTORS
+# token, so `function f() external whenNotPaused onlyOwner {…}` captured only
+# `whenNotPaused` (→ the skipped `_pauser` actor) and the real `onlyOwner`
+# privilege was dropped — the guarded function vanished from the access-control
+# map. (#917)
+FUNC_HEADER_PATTERN = re.compile(
+    r"function\s+(\w+)\s*\([^)]*\)([^{;]*)[{;]",
     re.MULTILINE | re.DOTALL,
+)
+_MODIFIER_TOKEN_PATTERN = re.compile(
+    r"\b(?:" + "|".join(re.escape(m) for m in MODIFIER_ACTORS) + r")\b"
 )
 
 # Function guarded by a *project-specific* `onlyX` modifier that isn't in
@@ -332,9 +340,17 @@ def _scan_file(path: Path, rel: str) -> _FileScanResult:
     if ROLE_MGMT_PATTERN.search(text):
         result.role_mgmt_present = True
 
-    # Guarded functions (function name → modifier)
-    for m in FUNC_WITH_MOD_PATTERN.finditer(text):
-        result.guarded_functions.append((m.group(1), m.group(2)))
+    # Guarded functions (function name → modifier). Capture ALL access modifiers
+    # in the header so a real modifier isn't lost behind a leading whenNotPaused.
+    for m in FUNC_HEADER_PATTERN.finditer(text):
+        fname = m.group(1)
+        header = m.group(2)
+        seen_mods: set[str] = set()
+        for mm in _MODIFIER_TOKEN_PATTERN.finditer(header):
+            mod = mm.group(0)
+            if mod not in seen_mods:
+                seen_mods.add(mod)
+                result.guarded_functions.append((fname, mod))
 
     # Role-specific guarded functions: onlyRole(<ROLE>) → (func, ROLE) (#941)
     for m in FUNC_WITH_ROLE_PATTERN.finditer(text):

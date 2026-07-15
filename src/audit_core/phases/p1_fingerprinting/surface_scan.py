@@ -154,7 +154,13 @@ def _classify_sol_files(
             test_files.append(f)
         elif any(p in ("test", "tests", "mock", "mocks") for p in parts):
             test_files.append(f)
-        elif f.name.endswith(".t.sol") or f.name.startswith("Test"):
+        elif (f.name.endswith(".t.sol") or f.name.endswith("Test.sol")
+              or f.name.endswith("Tests.sol")):
+            # Suffix-based, not a bare "Test" prefix: startswith("Test") swept up
+            # production contracts like TestnetBridge.sol / TestableVault.sol /
+            # TestToken.sol, dropping them from the fingerprint scope and
+            # under-reporting the attack surface. Misclassifying a test as source
+            # is the safe direction; dropping a real contract is not. (#916)
             test_files.append(f)
         # Script files (forge scripts)
         elif "script" in parts or "scripts" in parts:

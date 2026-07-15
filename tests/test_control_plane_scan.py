@@ -1055,3 +1055,19 @@ def test_soroban_routing_substring_and_source_fields(tmp_path):
         environment={}, skip_tools=True,
     )
     assert "require_auth" in r3.authModel.lower()
+
+
+def test_real_modifier_captured_after_whennotpaused(tmp_path):
+    # `whenNotPaused onlyOwner` must still credit onlyOwner — the old single-
+    # capture regex stopped at whenNotPaused (the skipped _pauser) and dropped
+    # the real access modifier, hiding the privileged function. (#917)
+    sol = tmp_path / "C.sol"
+    sol.write_text(
+        "pragma solidity ^0.8.0;\n"
+        "contract C {\n"
+        "  function setFeeRate(uint256 x) external whenNotPaused onlyOwner "
+        "{ fee = x; }\n"
+        "}\n"
+    )
+    result = _scan_file(sol, "C.sol")
+    assert ("setFeeRate", "onlyOwner") in result.guarded_functions

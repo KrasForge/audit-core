@@ -1662,6 +1662,10 @@ class ReadOnlyReentrancyEntry:
     )
     risk: str = ""
     note: str = ""
+    # Repo-relative source file the surface was found in, so scope filtering can
+    # match on the file path (like the sibling composability detectors) instead
+    # of guessing from the contract name.
+    sourceFile: str = ""
 
 
 @dataclass

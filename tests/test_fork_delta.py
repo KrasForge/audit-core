@@ -143,3 +143,18 @@ def test_canonical_params_maps_user_defined_types():
     # Backward compatible: without a udts map, elementary aliases still resolve
     # and user-defined names are left untouched.
     assert _canonical_params("uint x, IERC20 t") == "uint256,IERC20"
+
+
+def test_gather_sources_survives_skip_named_parent_dir(tmp_path):
+    # Repo checked out under a parent dir named "test"/"lib"/"out" must NOT make
+    # every in-scope source match _SKIP_DIRS — the skip check is repo-relative.
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+    repo = tmp_path / "test" / "proj"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "A.sol").write_text("contract A { function f() external {} }")
+    (repo / "src" / "lib" / "Dep.sol").parent.mkdir(parents=True)
+    (repo / "src" / "lib" / "Dep.sol").write_text("contract Dep {}")
+    out = gather_sources(repo)
+    names = {rel for rel, _ in out}
+    assert "src/A.sol" in names            # in-scope source kept
+    assert "src/lib/Dep.sol" not in names  # real in-repo lib/ still skipped

@@ -528,8 +528,13 @@ REPLAY_PROTECTION_PATTERN = re.compile(
 # return value is consumed in the surrounding context.
 
 # Pattern: object.method(args) — captures the receiver + method name.
+# The optional non-capturing ``(...)`` after the leading identifier matches the
+# dominant Solidity idiom ``Interface(addr).method(...)`` (and ``foo().bar()``);
+# without it a cast/call receiver ending in ``)`` never matched, so the most
+# common token-egress form ``IERC20(token).transfer(...)`` was silently skipped.
+# Group indices are unchanged (1 = leading identifier, 2 = method).
 _EXT_CALL_PATTERN = re.compile(
-    r"(\b\w+)\.(\w+)\s*\(", re.MULTILINE
+    r"(\b\w+)(?:\s*\([^()]*\))?\.(\w+)\s*\(", re.MULTILINE
 )
 
 # Methods whose return values are commonly discarded unsafely.
@@ -625,9 +630,13 @@ def _scan_return_value_assumptions(
             receiver = m.group(1)
             method = m.group(2)
 
-            # Skip self-calls (this, super) and type casts / constructors
+            # Skip self-calls (this, super) and type casts / constructors.
+            # ``payable`` and ``address`` casts denote native-ETH sends
+            # (``payable(x).transfer(amt)`` reverts on failure) — not an ERC-20
+            # transfer whose bool return could be silently dropped — so exclude
+            # them to avoid a false "return not checked" on the cast idiom.
             if receiver in ("this", "super", "abi", "type", "address",
-                            "uint256", "uint128", "uint64", "bytes32",
+                            "payable", "uint256", "uint128", "uint64", "bytes32",
                             "keccak256", "msg", "block", "tx"):
                 continue
             # Skip common non-external patterns
@@ -894,7 +903,10 @@ def _build_token_compatibility_matrix(
 # Matches: token.approve(spender, amount)  /  token.safeApprove(...)  etc.
 # Uses a non-greedy approach + allows nested parens in the amount arg.
 _APPROVAL_CALL_PATTERN = re.compile(
-    r"(\w+)\.(approve|safeApprove|forceApprove|increaseAllowance)"
+    # Optional non-capturing ``(...)`` matches the cast idiom
+    # ``IERC20(token).forceApprove(spender, max)`` — the bare-identifier form
+    # missed every infinite approval written that way. Group indices unchanged.
+    r"(\w+)(?:\s*\([^()]*\))?\.(approve|safeApprove|forceApprove|increaseAllowance)"
     r"\s*\(\s*"
     r"([^,)]+)"        # spender (first arg — no commas or parens)
     r"(?:\s*,\s*"

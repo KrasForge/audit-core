@@ -448,3 +448,40 @@ def test_inheriting_only_a_mixin_does_not_excuse_missing_interface():
     real_base = "contract MyToken is ERC20 { }"
     c2 = build_erc_conformance("ERC-20", real_base, "MyToken")
     assert c2 is not None and c2.conformant and not c2.missingSelectors
+
+
+# ── regression (phase-1 review): ERC-4626 round-up idiom coverage ────────────
+
+def test_erc4626_mulwadup_in_convert_to_shares_flagged() -> None:
+    # solmate/solady mulWadUp/divWadUp/fullMulDivUp round UP (favor depositor) —
+    # the round-up detector missed them, reporting the vault compliant. (#915)
+    from audit_core.phases.p1_fingerprinting.erc_compliance import (
+        _check_erc4626_rounding,
+    )
+    for helper in ("mulWadUp", "divWadUp", "fullMulDivUp"):
+        src = (
+            "contract V {\n"
+            "  function convertToShares(uint256 a) public view returns (uint256){\n"
+            f"    return a.{helper}(totalSupply, totalAssets);\n"
+            "  }\n"
+            "}\n"
+        )
+        checks = _check_erc4626_rounding(src, "V")
+        rnd = [c for c in checks if c.checkId == "ERC4626-ROUND-01"]
+        assert rnd and rnd[0].status == "fail", f"{helper} not flagged"
+
+
+def test_erc4626_rounding_down_still_passes() -> None:
+    from audit_core.phases.p1_fingerprinting.erc_compliance import (
+        _check_erc4626_rounding,
+    )
+    src = (
+        "contract V {\n"
+        "  function convertToShares(uint256 a) public view returns (uint256){\n"
+        "    return a * totalSupply / totalAssets;\n"
+        "  }\n"
+        "}\n"
+    )
+    checks = _check_erc4626_rounding(src, "V")
+    rnd = [c for c in checks if c.checkId == "ERC4626-ROUND-01"]
+    assert rnd and rnd[0].status == "pass"
