@@ -172,7 +172,40 @@ def classify_fix(diff_text: str) -> str:
     return "logic-rewrite"
 
 
-_TEST_PATH_RE = re.compile(r"(^|/)(test|tests|t/)", re.IGNORECASE)
+# Match test *directories* (test/ tests/ t/) as whole path segments and Foundry
+# test files (Foo.t.sol) — anchored so a production contract whose name merely
+# starts with "test" (e.g. src/TestnetGateway.sol) is NOT misread as a test and
+# stripped from the 9B production diff (#1770 regression: the old
+# ``(test|tests|t/)`` matched "test"/"tests" as a bare prefix).
+_TEST_PATH_RE = re.compile(r"(^|/)(tests?|t)/|\.t\.sol$", re.IGNORECASE)
+
+
+def _production_diff(diff_text: str) -> str:
+    """Return *diff_text* with every test-file hunk removed.
+
+    The 9B fix classifiers (:func:`classify_fix`, :func:`scan_regression`,
+    :func:`scan_fix_induced`, :func:`classify_fix_vs_mitigation`) must reason
+    about the *production* change only. A fix commit routinely bundles the fix
+    with its tests, so a ``.call()`` added in a test, or the extra test/doc
+    lines skewing the added/removed ratio, would otherwise read as a fix-induced
+    regression or mis-categorise the fix (#1770). Test files are matched by
+    :data:`_TEST_PATH_RE`. Works on full ``git show`` output (blocks open with
+    ``diff --git``) and on bare ``+++ b/<file>`` fragments.
+    """
+    kept: list[str] = []
+    include = True  # header-less preamble (rare) defaults to kept
+    for line in diff_text.splitlines():
+        gm = re.match(r"^diff --git a/\S+ b/(\S+)", line)
+        pm = re.match(r"^\+\+\+ b/(.+)$", line)
+        if gm:
+            include = not _TEST_PATH_RE.search(gm.group(1).strip())
+        elif pm:
+            f = pm.group(1).strip()
+            if f != "/dev/null":
+                include = not _TEST_PATH_RE.search(f)
+        if include:
+            kept.append(line)
+    return "\n".join(kept)
 
 
 def detect_suspicious(
@@ -352,7 +385,12 @@ def diff_scoped_rescan(
     """
     if skip_tools:  # offline-first: no detector subprocesses.
         return [], ""
-    touched = [f for f in _touched_files(diff_text) if f.endswith(".sol")]
+    # Production .sol only: a fix's own added test files must not surface their
+    # detector hits as fix-induced regressions (#1770).
+    touched = [
+        f for f in _touched_files(diff_text)
+        if f.endswith(".sol") and not _TEST_PATH_RE.search(f)
+    ]
     if not touched:
         return [], ""
 
@@ -383,8 +421,12 @@ def diff_scoped_rescan(
         for f in findings:
             if f.file not in touched_set:
                 continue
-            file_added = added.get(f.file)
-            if file_added and f.line not in file_added:
+            # Keep a finding only when it lands on a line the diff actually
+            # ADDED. A touched file with no added lines (pure removal / rename)
+            # is absent from *added*, so it maps to the empty set and every
+            # finding in it is dropped — matching the "kept when on an added
+            # line" contract instead of surfacing pre-existing findings (#1765).
+            if f.line not in added.get(f.file, set()):
                 continue
             hits.append(
                 f"{f.detector} {f.file}:{f.line} {f.description}"[:200]
@@ -433,7 +475,14 @@ def review_single_fix(
     files = _touched_files(diff_text)
     review.filesTouched = files
 
-    review.fixCategory = classify_fix(diff_text)
+    # 9B fix classification / regression heuristics reason about the production
+    # change only; test + unrelated-file hunks in the same commit would skew the
+    # add/remove ratio and surface test-only external calls as regressions
+    # (#1770). detect_suspicious keeps the full diff on purpose — it must still
+    # see deleted-test hunks.
+    prod_diff = _production_diff(diff_text)
+
+    review.fixCategory = classify_fix(prod_diff)
     review.suspicious, review.suspiciousReasons = detect_suspicious(
         diff_text, files, finding,
     )
@@ -441,7 +490,7 @@ def review_single_fix(
         review.newExternalCalls,
         review.newStorageVars,
         review.newPrivilegedPaths,
-    ) = scan_regression(diff_text)
+    ) = scan_regression(prod_diff)
 
     # Proxies: any new storage var risks breaking the storage layout.
     if upgradeable and review.newStorageVars:
@@ -452,7 +501,7 @@ def review_single_fix(
     )
     review.incompleteFix = bool(review.incompleteFixLocations)
 
-    review.fixInducedHits = scan_fix_induced(diff_text)
+    review.fixInducedHits = scan_fix_induced(prod_diff)
     review.diffScopedFindings, rescan_note = diff_scoped_rescan(
         repo, diff_text, skip_tools=skip_tools,
     )
@@ -461,7 +510,7 @@ def review_single_fix(
             f"{review.notes}; {rescan_note}" if review.notes else rescan_note
         )
     review.classification = classify_fix_vs_mitigation(
-        review.fixCategory, diff_text,
+        review.fixCategory, prod_diff,
     )
     return review
 

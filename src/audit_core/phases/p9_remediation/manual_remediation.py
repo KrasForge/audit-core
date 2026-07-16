@@ -84,6 +84,10 @@ def _review_from_dict(d: dict) -> RemediationReview:
         regressionRiskNotes=list(d.get("regressionRiskNotes") or []),
         incompleteFixes=list(d.get("incompleteFixes") or []),
         notes=d.get("notes", ""),
+        # Carry the 9B degraded flag through, else the embedded review in
+        # remediation.json always reads False even when 9B had nothing to
+        # review (#1279 / #1769 reconciliation).
+        degraded=bool(d.get("degraded", False)),
     )
     review.reviews = [
         FixDiffReview(**{
@@ -157,7 +161,6 @@ def _verdicts_by_id(overlay: dict | None) -> dict[str, dict]:
 def derive_statuses(
     remediation: dict,
     review: RemediationReview,
-    findings: dict,
     overrides: dict | None = None,
     rootcause_verdicts: dict | None = None,
 ) -> list[RemediationStatus]:
@@ -186,14 +189,29 @@ def derive_statuses(
         fix = fixes.get(fid, {})
         rv = review_map.get(fid)
 
-        if fid in overrides:
+        override = overrides.get(fid)
+        if isinstance(override, dict):
             statuses.append(RemediationStatus(
                 findingId=fid,
-                status=overrides[fid].get("status", ""),
-                verdict=overrides[fid].get("verdict", ""),
-                note=overrides[fid].get("note", ""),
+                status=override.get("status", ""),
+                verdict=override.get("verdict", ""),
+                note=override.get("note", ""),
             ))
             continue
+        if override is not None:
+            # Malformed override — a non-dict value (e.g. {"F-1": "fixed"} instead
+            # of {"F-1": {"status": "fixed"}}). ``status-overrides.json`` is
+            # auditor-authored, so a shape slip must honour the graceful-degradation
+            # contract (warn + carry on), not abort the terminal phase with an
+            # AttributeError from ``.get`` on a str/list. Ignore the bad override:
+            # if the finding is known only via it, drop it; if it also has a real
+            # fix/review, fall through to normal derivation. (#1767)
+            _log(
+                f"ignoring non-dict status override for {fid!r} "
+                f"({type(override).__name__})"
+            )
+            if fid not in fixes and fid not in review_map:
+                continue
 
         # Normalise any legacy documented spellings (doc 9.5, pre-#1230) to the
         # code vocabulary so a remediation.json hand-edited against the old doc
@@ -367,7 +385,7 @@ def run_manual_remediation(
     residual_owner = (engagement.get("client") or "").strip()
 
     rem.statuses = derive_statuses(
-        remediation, review, findings, overrides=status_overrides,
+        remediation, review, overrides=status_overrides,
         rootcause_verdicts=rootcause_verdicts,
     )
     rem.residualRisks = derive_residual_risks(

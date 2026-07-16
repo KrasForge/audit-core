@@ -19,9 +19,9 @@ For each finding:
 4. **Re-test**: where a PoC existed, confirm it no longer reproduces on the fix-branch.
 
 ## Rules
-- "The PoC no longer works" is necessary, not sufficient — verify the root cause, or mark the fix incomplete.
+- "The PoC no longer works" is necessary, not sufficient — verify the root cause, or mark the fix `partial`.
 - Treat the fix diff as fresh, unaudited code — a fix can introduce a worse bug than it closed.
-- Be explicit per finding: **fixed / incomplete-fix / regressed / not-addressed**, with the diff evidence.
+- Be explicit per finding, using the statuses `remediation.json` actually emits (`RemediationStatus` / `derive_statuses`): **fixed / partial / mitigated / acknowledged / disputed** — `partial` = an incomplete or regressed fix (root cause not fully closed, or the re-run PoC still lands / the regression suite fails); `mitigated` = a compensating control, not a root-cause fix; `acknowledged` = no fix found or accepted as-is; `disputed` = a contested finding. Back each with the diff evidence.
 
 ## Output
 Per-finding remediation status with the commit/diff evidence, any new issues the fixes introduce, and upgrade-safety concerns. If the target is deploying, hand off to `/monitor`.

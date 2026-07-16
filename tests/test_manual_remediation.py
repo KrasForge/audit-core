@@ -22,7 +22,7 @@ def test_derive_statuses_fixed() -> None:
         {"findingId": "H-01", "status": "fix-identified", "rootCauseAddressed": True},
     ]}
     from audit_core.models import RemediationReview
-    statuses = derive_statuses(remediation, RemediationReview(), {})
+    statuses = derive_statuses(remediation, RemediationReview())
     assert statuses[0].status == "fixed"
     assert statuses[0].verdict == "accept"
 
@@ -36,7 +36,7 @@ def test_rootcause_verdict_hint_appends_note_without_changing_status() -> None:
     from audit_core.models import RemediationReview
     overlay = {"verdicts": [{"findingId": "H-01", "rootCauseVerdict": "symptom-only",
                              "rootCauseRationale": "guards entry, not invariant"}]}
-    statuses = derive_statuses(remediation, RemediationReview(), {},
+    statuses = derive_statuses(remediation, RemediationReview(),
                                rootcause_verdicts=overlay)
     assert statuses[0].status == "fixed"       # unchanged
     assert statuses[0].verdict == "accept"     # unchanged
@@ -50,7 +50,7 @@ def test_rootcause_verdict_fixed_adds_no_note() -> None:
     ]}
     from audit_core.models import RemediationReview
     overlay = {"verdicts": [{"findingId": "H-01", "rootCauseVerdict": "fixed-root-cause"}]}
-    statuses = derive_statuses(remediation, RemediationReview(), {},
+    statuses = derive_statuses(remediation, RemediationReview(),
                                rootcause_verdicts=overlay)
     assert statuses[0].note == ""  # a clean verdict adds no hint
 
@@ -58,7 +58,7 @@ def test_rootcause_verdict_fixed_adds_no_note() -> None:
 def test_derive_statuses_acknowledged() -> None:
     remediation = {"fixes": [{"findingId": "H-01", "status": "no-fix-found"}]}
     from audit_core.models import RemediationReview
-    statuses = derive_statuses(remediation, RemediationReview(), {})
+    statuses = derive_statuses(remediation, RemediationReview())
     assert statuses[0].status == "acknowledged"
     # #1220: an unreviewed / no-fix finding must NOT auto-accept.
     assert statuses[0].verdict == ""
@@ -71,7 +71,7 @@ def test_derive_statuses_poc_still_works_not_fixed() -> None:
         "rootCauseAddressed": True, "pocResult": "exploit-still-works",
     }]}
     from audit_core.models import RemediationReview
-    statuses = derive_statuses(remediation, RemediationReview(), {})
+    statuses = derive_statuses(remediation, RemediationReview())
     assert statuses[0].status == "partial"
     assert statuses[0].verdict == "reject"
     assert "exploit-still-works" in statuses[0].note
@@ -85,7 +85,7 @@ def test_derive_statuses_regression_fail_not_fixed() -> None:
         "regressionResult": "fail",
     }]}
     from audit_core.models import RemediationReview
-    statuses = derive_statuses(remediation, RemediationReview(), {})
+    statuses = derive_statuses(remediation, RemediationReview())
     assert statuses[0].status == "partial"
     assert statuses[0].verdict == "reject"
 
@@ -97,7 +97,7 @@ def test_derive_statuses_poc_neutralised_is_fixed() -> None:
         "regressionResult": "pass",
     }]}
     from audit_core.models import RemediationReview
-    statuses = derive_statuses(remediation, RemediationReview(), {})
+    statuses = derive_statuses(remediation, RemediationReview())
     assert statuses[0].status == "fixed"
     assert statuses[0].verdict == "accept"
 
@@ -111,7 +111,7 @@ def test_derive_statuses_honours_documented_verified_status() -> None:
     # "verified" already asserts a complete, root-caused fix.
     from audit_core.models import RemediationReview
     remediation = {"fixes": [{"findingId": "H-01", "status": "verified"}]}
-    statuses = derive_statuses(remediation, RemediationReview(), {})
+    statuses = derive_statuses(remediation, RemediationReview())
     assert statuses[0].status == "fixed"
     assert statuses[0].verdict == "accept"
 
@@ -131,7 +131,7 @@ def test_derive_statuses_documented_vocabulary_mapped_not_demoted() -> None:
             "findingId": "H-01", "status": doc_status,
             "rootCauseAddressed": True,
         }]}
-        statuses = derive_statuses(remediation, RemediationReview(), {})
+        statuses = derive_statuses(remediation, RemediationReview())
         assert statuses[0].status == expected, (doc_status, statuses[0].status)
 
 
@@ -144,7 +144,7 @@ def test_derive_statuses_documented_poc_still_passes_refutes() -> None:
         "findingId": "H-01", "status": "verified", "rootCauseAddressed": True,
         "pocResult": "still-passes",
     }]}
-    statuses = derive_statuses(remediation, RemediationReview(), {})
+    statuses = derive_statuses(remediation, RemediationReview())
     assert statuses[0].status == "partial"
     assert statuses[0].verdict == "reject"
 
@@ -155,7 +155,7 @@ def test_derive_statuses_fix_referenced_still_acknowledged() -> None:
     # is not in the legacy map and still resolves to "acknowledged".
     from audit_core.models import RemediationReview
     remediation = {"fixes": [{"findingId": "H-01", "status": "fix-referenced"}]}
-    statuses = derive_statuses(remediation, RemediationReview(), {})
+    statuses = derive_statuses(remediation, RemediationReview())
     assert statuses[0].status == "acknowledged"
 
 
@@ -233,7 +233,7 @@ def test_override_only_id_is_emitted() -> None:
     # #1228: an override for a finding not in fixes/review is still emitted.
     from audit_core.models import RemediationReview
     statuses = derive_statuses(
-        {}, RemediationReview(), {},
+        {}, RemediationReview(),
         overrides={"X-99": {"status": "disputed", "verdict": "reject", "note": "n"}},
     )
     by_id = {s.findingId: s for s in statuses}
@@ -242,14 +242,70 @@ def test_override_only_id_is_emitted() -> None:
     assert by_id["X-99"].verdict == "reject"
 
 
-def test_signoff_blocked_by_reject(tmp_path: Path) -> None:
-    # #1229: a rejected fix blocks sign-off even with an auditor name supplied.
+def test_signoff_blocked_by_reject_only(tmp_path: Path) -> None:
+    # #1229 / #1774: a rejected fix alone blocks sign-off, even with an auditor
+    # name supplied. Isolate `has_reject`: the finding is Low severity, so its
+    # residual risk cannot also trip `open_high_risk` — the reject is the only
+    # blocker under test.
+    remediation = {"fixes": [{"findingId": "L-01", "status": "fix-identified"}]}
+    rv = run_semi_automated_remediation(tmp_path, remediation)
+    result = run_manual_remediation(
+        tmp_path, remediation, rv.to_dict(),
+        findings={"findings": [{"id": "L-01", "title": "bug", "severity": "Low"}]},
+        auditor="alice",
+        status_overrides={"L-01": {"status": "disputed", "verdict": "reject"}},
+    )
+    assert result.signoff.signed is False
+
+
+def test_signoff_blocked_by_open_high_residual(tmp_path: Path) -> None:
+    # #1229 / #1774: an open high/critical residual risk alone blocks sign-off,
+    # even when the fix was *accepted* (no reject). Isolate `open_high_risk`: a
+    # mitigated+accept status on a High finding is not skipped from the residual
+    # register, and its verdict is "accept", so `has_reject` stays False — the
+    # residual risk is the only blocker under test.
     remediation = {"fixes": [{"findingId": "H-01", "status": "fix-identified"}]}
     rv = run_semi_automated_remediation(tmp_path, remediation)
     result = run_manual_remediation(
         tmp_path, remediation, rv.to_dict(),
         findings={"findings": [{"id": "H-01", "title": "bug", "severity": "High"}]},
         auditor="alice",
-        status_overrides={"H-01": {"status": "disputed", "verdict": "reject"}},
+        status_overrides={"H-01": {"status": "mitigated", "verdict": "accept"}},
     )
     assert result.signoff.signed is False
+
+
+def test_derive_statuses_non_dict_override_ignored() -> None:
+    # #1767: a malformed status override — a non-dict value, e.g. {"F-1": "fixed"}
+    # instead of {"F-1": {"status": "fixed"}} — must not crash derive_statuses.
+    # ``status-overrides.json`` is auditor-authored, so a shape slip has to honour
+    # the graceful-degradation contract (ignore + carry on), not abort the
+    # terminal phase with an AttributeError from `.get` on a str/list.
+    from audit_core.models import RemediationReview
+    remediation = {"fixes": [
+        {"findingId": "H-01", "status": "fix-identified", "rootCauseAddressed": True},
+    ]}
+    # H-01 has a real fix, so its malformed override is ignored and it falls
+    # through to normal derivation ("fixed"). X-99 is known only via a malformed
+    # override, so it is dropped rather than emitted from a value we can't read.
+    statuses = derive_statuses(
+        remediation, RemediationReview(),
+        overrides={"H-01": "fixed", "X-99": ["reject"]},
+    )
+    by_id = {s.findingId: s for s in statuses}
+    assert by_id["H-01"].status == "fixed"
+    assert by_id["H-01"].verdict == "accept"
+    assert "X-99" not in by_id
+
+
+def test_derive_statuses_works_without_findings_arg() -> None:
+    # #1767: the dead `findings` parameter was removed (finding title/severity is
+    # consumed only in derive_residual_risks). derive_statuses derives per-finding
+    # status from the remediation/review alone and needs no findings argument.
+    from audit_core.models import RemediationReview
+    remediation = {"fixes": [
+        {"findingId": "H-01", "status": "fix-identified", "rootCauseAddressed": True},
+    ]}
+    statuses = derive_statuses(remediation, RemediationReview())
+    assert statuses[0].status == "fixed"
+    assert statuses[0].verdict == "accept"

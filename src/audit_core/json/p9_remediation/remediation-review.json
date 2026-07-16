@@ -13,6 +13,7 @@
       "incompleteFix": false,
       "incompleteFixLocations": [],
       "fixInducedHits": [],
+      "diffScopedFindings": [],
       "classification": "",
       "notes": ""
     }

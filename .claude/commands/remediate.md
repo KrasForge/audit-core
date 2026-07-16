@@ -12,4 +12,4 @@ Run Phase 9 remediation verification for the target using the **audit-core** MCP
 2. `remediation_review` — per-finding review of whether the fix is adequate and complete.
 3. `remediation_finalize` — per-finding sign-off → terminal `remediation.json`.
 
-Read `remediation.json`. Report each finding's status (**fixed / incomplete-fix / regressed / not-addressed**) with the commit/diff evidence, plus any upgrade-safety concerns the fix introduces. If the target is deployed, recommend `/monitor`.
+Read `remediation.json`. Report each finding's status — **fixed / partial / mitigated / acknowledged / disputed** (the vocabulary `remediation.json` emits; `partial` covers an incomplete or regressed fix, `mitigated` a compensating control, `acknowledged` a fix not found / accepted as-is, `disputed` a contested finding) — with the commit/diff evidence, plus any upgrade-safety concerns the fix introduces. If the target is deployed, recommend `/monitor`.

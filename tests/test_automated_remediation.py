@@ -22,6 +22,8 @@ from unittest.mock import patch
 
 from audit_core.phases.p9_remediation.automated_remediation import (
     _check_bytecode_match,
+    _load_prior_review,
+    run_automated_remediation,
     verify_deployment,
     verify_fixes,
 )
@@ -177,7 +179,6 @@ def test_comment_only_mention_is_not_fix_identified(tmp_path: Path) -> None:
     assert len(result) == 1
     v = result[0]
     assert v.status == "fix-referenced"
-    assert v.status != "fix-identified"
     assert v.rootCauseAddressed is False
 
 
@@ -258,8 +259,8 @@ def test_no_referencing_commit_is_no_fix_found(tmp_path: Path) -> None:
 # evidence; unverified operator claims are recorded under ``operatorAsserted``.
 
 
-def test_operator_asserted_flags_not_reported_as_verified(tmp_path: Path) -> None:
-    """Operator flags alone (no on-chain evidence) are asserted, not verified."""
+def test_operator_flags_not_promoted_to_verified_fields(tmp_path: Path) -> None:
+    """Operator flags alone (no on-chain evidence) do not populate verified fields."""
     info = {
         "proxyWiring": "UUPS",
         "initializerCalled": True,
@@ -271,7 +272,17 @@ def test_operator_asserted_flags_not_reported_as_verified(tmp_path: Path) -> Non
     assert dv.initializerCalled is False
     assert dv.parametersCorrect is False
     assert dv.proxyWiring == ""
-    # The raw claims survive, but clearly quarantined as unverified.
+
+
+def test_operator_flags_quarantined_under_operator_asserted(tmp_path: Path) -> None:
+    """Unverified operator claims survive, quarantined under ``operatorAsserted``."""
+    info = {
+        "proxyWiring": "UUPS",
+        "initializerCalled": True,
+        "parametersCorrect": True,
+    }
+    dv = verify_deployment(tmp_path, info, skip_tools=True)
+
     assert dv.operatorAsserted == {
         "proxyWiring": "UUPS",
         "initializerCalled": True,
@@ -312,3 +323,150 @@ def test_onchain_initializer_false_stays_unverified(tmp_path: Path) -> None:
 
     assert dv.initializerCalled is False
     assert dv.operatorAsserted.get("initializerCalled") is True
+
+
+# ── #1764 — 9A must read the real 9B review from remediation-review.json ────
+#
+# In the canonical remediation_check → remediation_review → remediation_finalize
+# flow, 9B writes its per-fix storage-layout verdict only to the standalone
+# ``remediation-review.json``; the embedded ``review`` block the 9A caller passes
+# as ``prior_review`` stays empty until 9C. Without reading the standalone file
+# ``fixes[].storageLayoutSafe`` kept its ``True`` default even for a fix 9B
+# flagged unsafe. ``run_automated_remediation`` must resolve the on-disk review
+# (via ``_load_prior_review``) so the verdict lands on ``fixes[]`` in one pass.
+
+
+def _one_finding() -> dict:
+    """A single finding whose id the review below flags unsafe."""
+    return {"findings": [{"id": "F-1", "file": "src/Vault.sol", "line": 8}]}
+
+
+def _write_review(output_dir: Path, text: str) -> None:
+    """Write raw *text* to ``remediation-review.json`` under *output_dir*."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    (output_dir / "remediation-review.json").write_text(text)
+
+
+def _fix_for(rem, finding_id: str):
+    """Return the FixVerification for *finding_id* from a Remediation result."""
+    return next(f for f in rem.fixes if f.findingId == finding_id)
+
+
+def test_disk_review_flags_fix_unsafe_after_run(tmp_path: Path) -> None:
+    """A remediation-review.json flagging a fix unsafe lands on fixes[] after 9A."""
+    output_dir = tmp_path / "p9_remediation"
+    _write_review(
+        output_dir,
+        json.dumps({"reviews": [{"findingId": "F-1", "storageLayoutSafe": False}]}),
+    )
+
+    rem = run_automated_remediation(
+        tmp_path, _one_finding(), output_dir=output_dir, skip_tools=True,
+    )
+
+    assert _fix_for(rem, "F-1").storageLayoutSafe is False
+
+
+def test_no_review_file_keeps_safe_default(tmp_path: Path) -> None:
+    """With no remediation-review.json on disk the safe ``True`` default stands."""
+    output_dir = tmp_path / "p9_remediation"
+    output_dir.mkdir()
+
+    rem = run_automated_remediation(
+        tmp_path, _one_finding(), output_dir=output_dir, skip_tools=True,
+    )
+
+    assert _fix_for(rem, "F-1").storageLayoutSafe is True
+
+
+def test_empty_review_file_keeps_safe_default(tmp_path: Path) -> None:
+    """A remediation-review.json with an empty ``reviews`` keeps the safe default."""
+    output_dir = tmp_path / "p9_remediation"
+    _write_review(output_dir, json.dumps({"reviews": []}))
+
+    rem = run_automated_remediation(
+        tmp_path, _one_finding(), output_dir=output_dir, skip_tools=True,
+    )
+
+    assert _fix_for(rem, "F-1").storageLayoutSafe is True
+
+
+def test_corrupt_review_file_keeps_safe_default_no_crash(tmp_path: Path) -> None:
+    """A corrupt remediation-review.json degrades to the safe default, no crash."""
+    output_dir = tmp_path / "p9_remediation"
+    _write_review(output_dir, "{ this is not valid json")
+
+    rem = run_automated_remediation(
+        tmp_path, _one_finding(), output_dir=output_dir, skip_tools=True,
+    )
+
+    assert _fix_for(rem, "F-1").storageLayoutSafe is True
+
+
+def test_embedded_prior_review_used_when_no_disk_file(tmp_path: Path) -> None:
+    """With no disk file, an explicit ``prior_review`` fallback still applies."""
+    output_dir = tmp_path / "p9_remediation"
+    output_dir.mkdir()
+    prior = {"reviews": [{"findingId": "F-1", "storageLayoutSafe": False}]}
+
+    rem = run_automated_remediation(
+        tmp_path, _one_finding(),
+        output_dir=output_dir, prior_review=prior, skip_tools=True,
+    )
+
+    assert _fix_for(rem, "F-1").storageLayoutSafe is False
+
+
+def test_disk_review_overrides_embedded_prior_review(tmp_path: Path) -> None:
+    """The on-disk 9B review is preferred over the (empty) embedded review."""
+    output_dir = tmp_path / "p9_remediation"
+    _write_review(
+        output_dir,
+        json.dumps({"reviews": [{"findingId": "F-1", "storageLayoutSafe": False}]}),
+    )
+    # The empty embedded review the 9A caller passes in the canonical flow.
+    rem = run_automated_remediation(
+        tmp_path, _one_finding(),
+        output_dir=output_dir, prior_review={"reviews": []}, skip_tools=True,
+    )
+
+    assert _fix_for(rem, "F-1").storageLayoutSafe is False
+
+
+# ── #1764 — _load_prior_review helper resolution ───────────────────────────
+
+
+def test_load_prior_review_prefers_disk_when_reviews_truthy(tmp_path: Path) -> None:
+    """A remediation-review.json with truthy ``reviews`` is returned over fallback."""
+    _write_review(
+        tmp_path,
+        json.dumps({"reviews": [{"findingId": "F-1", "storageLayoutSafe": False}]}),
+    )
+    loaded = _load_prior_review(tmp_path, {"reviews": []})
+    assert loaded == {"reviews": [{"findingId": "F-1", "storageLayoutSafe": False}]}
+
+
+def test_load_prior_review_falls_back_when_file_missing(tmp_path: Path) -> None:
+    """A missing remediation-review.json degrades to the passed fallback."""
+    fallback = {"reviews": [{"findingId": "F-1", "storageLayoutSafe": False}]}
+    assert _load_prior_review(tmp_path, fallback) is fallback
+
+
+def test_load_prior_review_falls_back_when_reviews_empty(tmp_path: Path) -> None:
+    """An empty ``reviews`` on disk is not truthy, so the fallback is used."""
+    _write_review(tmp_path, json.dumps({"reviews": []}))
+    fallback = {"reviews": [{"findingId": "F-1"}]}
+    assert _load_prior_review(tmp_path, fallback) is fallback
+
+
+def test_load_prior_review_falls_back_when_corrupt(tmp_path: Path) -> None:
+    """A corrupt file degrades to the fallback without raising."""
+    _write_review(tmp_path, "not json at all")
+    fallback = {"reviews": [{"findingId": "F-1"}]}
+    assert _load_prior_review(tmp_path, fallback) is fallback
+
+
+def test_load_prior_review_none_output_dir_returns_fallback() -> None:
+    """A ``None`` output_dir cannot read disk, so the fallback is returned."""
+    fallback = {"reviews": [{"findingId": "F-1"}]}
+    assert _load_prior_review(None, fallback) is fallback

@@ -5,12 +5,18 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from audit_core.models import FixDiffReview, RemediationReview
+from audit_core.models import (
+    FixDiffReview,
+    RemediationReview,
+    StaticAnalysisFinding,
+)
 from audit_core.phases.p9_remediation.semi_automated_remediation import (
+    _production_diff,
     classify_fix,
     classify_fix_vs_mitigation,
     detect_incomplete_fix,
     detect_suspicious,
+    diff_scoped_rescan,
     run_semi_automated_remediation,
     scan_fix_induced,
     scan_regression,
@@ -146,15 +152,22 @@ def test_detect_incomplete_fix_p4_finding_recovers_category() -> None:
     assert "src/A.sol" not in locs  # the fixed file is excluded
 
 
-def test_detect_incomplete_fix_p3_triage_buckets() -> None:
+def test_detect_incomplete_fix_from_confirmed_leads_bucket() -> None:
     # #1218: p3 triage.json uses confirmedLeads/suspicious with category+file.
     finding = {"impactCategory": "reentrancy", "file": "src/A.sol"}
     triage = {
         "confirmedLeads": [{"category": "reentrancy", "file": "src/C.sol"}],
-        "suspicious": [{"category": "reentrancy", "file": "src/D.sol"}],
     }
     locs = detect_incomplete_fix(finding, triage, ["src/A.sol"])
     assert "src/C.sol" in locs
+
+
+def test_detect_incomplete_fix_from_suspicious_bucket() -> None:
+    finding = {"impactCategory": "reentrancy", "file": "src/A.sol"}
+    triage = {
+        "suspicious": [{"category": "reentrancy", "file": "src/D.sol"}],
+    }
+    locs = detect_incomplete_fix(finding, triage, ["src/A.sol"])
     assert "src/D.sol" in locs
 
 
@@ -163,8 +176,11 @@ def test_scan_fix_induced_delegatecall() -> None:
     assert "delegatecall-introduced" in scan_fix_induced(diff)
 
 
-def test_classify_fix_vs_mitigation() -> None:
+def test_classify_removal_is_root_cause_fix() -> None:
     assert classify_fix_vs_mitigation("removal", "") == "fix"
+
+
+def test_classify_guard_with_pause_marker_is_mitigation() -> None:
     diff = "+++ b/src/V.sol\n+        whenNotPaused\n"
     assert classify_fix_vs_mitigation("guard-added", diff) == "mitigation"
 
@@ -256,14 +272,18 @@ def test_run_serialisable(tmp_path: Path) -> None:
 # ── #1279 degradation provenance (p9B) ─────────────────────────────────────
 
 
-def test_degraded_when_remediation_missing_or_empty() -> None:
-    # Missing/empty remediation.json → no fixes to review → degraded (unknown),
-    # not a "clean review".
+def test_degraded_when_remediation_missing() -> None:
+    # Missing remediation.json → no fixes to review → degraded (unknown), not a
+    # "clean review".
     rv = run_semi_automated_remediation(Path("/tmp"), {})
     assert rv.reviews == []
     assert rv.degraded is True
-    rv2 = run_semi_automated_remediation(Path("/tmp"), {"fixes": []})
-    assert rv2.degraded is True
+
+
+def test_degraded_when_fixes_list_empty() -> None:
+    # An explicit empty fixes list is equally "nothing reviewed".
+    rv = run_semi_automated_remediation(Path("/tmp"), {"fixes": []})
+    assert rv.degraded is True
 
 
 def test_not_degraded_when_fixes_present(tmp_path: Path) -> None:
@@ -276,3 +296,247 @@ def test_not_degraded_when_fixes_present(tmp_path: Path) -> None:
     assert len(rv.reviews) == 1
     assert rv.degraded is False
     assert rv.to_dict()["degraded"] is False
+
+
+# ── #1770 production-file scoping of the 9B classifiers ────────────────────
+
+_MODULE = "audit_core.phases.p9_remediation.semi_automated_remediation"
+_RUN_FINDINGS = "audit_core.phases.p3_automated_triage.scan_all.run_findings"
+
+# A single fix commit that bundles the one-line source fix WITH its test; the
+# test adds an external `.call()` that must not read as a fix-induced regression.
+_MIXED_FIX_AND_TEST_DIFF = """\
+diff --git a/src/Vault.sol b/src/Vault.sol
+--- a/src/Vault.sol
++++ b/src/Vault.sol
+@@ -10,3 +10,4 @@
+     function withdraw(uint a) external {
++        require(a <= bal, "insufficient");
+         bal -= a;
+     }
+diff --git a/test/Vault.t.sol b/test/Vault.t.sol
+--- a/test/Vault.t.sol
++++ b/test/Vault.t.sol
+@@ -1,2 +1,3 @@
+ contract VaultTest {
++        (bool ok, ) = target.call{value: 1}("");
+     }
+"""
+
+# A change that lives ENTIRELY in a test file (additions only).
+_TEST_ONLY_ADD_DIFF = """\
+diff --git a/test/Vault.t.sol b/test/Vault.t.sol
+--- a/test/Vault.t.sol
++++ b/test/Vault.t.sol
+@@ -1,2 +1,4 @@
+ contract VaultTest {
+     function testPull() public {
++        (bool ok, ) = target.call{value: 1}("");
++        require(ok);
+     }
+"""
+
+
+def test_production_diff_keeps_source_hunk() -> None:
+    prod = _production_diff(_MIXED_FIX_AND_TEST_DIFF)
+    assert "require(a <= bal" in prod
+
+
+def test_production_diff_strips_test_hunk() -> None:
+    prod = _production_diff(_MIXED_FIX_AND_TEST_DIFF)
+    assert "target.call{value: 1}" not in prod
+
+
+# A production contract whose name merely STARTS WITH "test" must not be
+# mistaken for a test file and stripped (#1770 regression: the old
+# `(test|tests|t/)` regex matched "test"/"tests" as a bare prefix).
+_PROD_NAMED_LIKE_TEST_DIFF = """\
+diff --git a/src/TestnetGateway.sol b/src/TestnetGateway.sol
+--- a/src/TestnetGateway.sol
++++ b/src/TestnetGateway.sol
+@@
+-    function setFee(uint f) external {
++    function setFee(uint f) external onlyOwner {
+         fee = f;
+     }
+"""
+
+# A Foundry test file (Foo.t.sol) NOT under a test/ directory — the old regex
+# missed the `.t.sol` suffix, so its lines leaked into the production diff.
+_FOUNDRY_SUFFIX_TEST_DIFF = """\
+diff --git a/src/Vault.sol b/src/Vault.sol
+--- a/src/Vault.sol
++++ b/src/Vault.sol
+@@ -10,3 +10,4 @@
+     function withdraw(uint a) external {
++        require(a <= bal, "insufficient");
+         bal -= a;
+     }
+diff --git a/src/Vault.t.sol b/src/Vault.t.sol
+--- a/src/Vault.t.sol
++++ b/src/Vault.t.sol
+@@ -1,2 +1,3 @@
+ contract VaultTest {
++        (bool ok, ) = target.call{value: 1}("");
+     }
+"""
+
+
+def test_production_diff_keeps_file_named_like_test() -> None:
+    # src/TestnetGateway.sol is production — its hunk must survive.
+    prod = _production_diff(_PROD_NAMED_LIKE_TEST_DIFF)
+    assert "external onlyOwner" in prod
+
+
+def test_file_named_like_test_still_classified() -> None:
+    # The classifier must still see the production change (not "unknown").
+    prod = _production_diff(_PROD_NAMED_LIKE_TEST_DIFF)
+    assert classify_fix(prod) == "access-tightened"
+
+
+def test_production_diff_strips_foundry_suffix_test() -> None:
+    # A Foo.t.sol test hunk must be stripped even without a test/ directory.
+    prod = _production_diff(_FOUNDRY_SUFFIX_TEST_DIFF)
+    assert "target.call{value: 1}" not in prod
+
+
+def test_production_diff_keeps_source_beside_foundry_suffix_test() -> None:
+    # ...while the sibling production hunk survives.
+    prod = _production_diff(_FOUNDRY_SUFFIX_TEST_DIFF)
+    assert "require(a <= bal" in prod
+
+
+def test_mixed_commit_test_call_not_reported_as_new_external_call(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    # #1770: the `.call()` added in the bundled test must not surface as a
+    # fix-induced external call.
+    remediation = {"fixes": [{"findingId": "H-01", "commitHash": "abc"}]}
+    monkeypatch.setattr(
+        f"{_MODULE}._fix_diff",
+        lambda repo, commit, *, skip_tools=False: _MIXED_FIX_AND_TEST_DIFF,
+    )
+    rv = run_semi_automated_remediation(tmp_path, remediation)
+    assert rv.reviews[0].newExternalCalls == []
+
+
+def test_mixed_commit_classified_by_production_change(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    # #1770: the added/removed ratio must reflect the production change only, so
+    # a one-line guard + a large test hunk still classifies as guard-added.
+    remediation = {"fixes": [{"findingId": "H-01", "commitHash": "abc"}]}
+    monkeypatch.setattr(
+        f"{_MODULE}._fix_diff",
+        lambda repo, commit, *, skip_tools=False: _MIXED_FIX_AND_TEST_DIFF,
+    )
+    rv = run_semi_automated_remediation(tmp_path, remediation)
+    assert rv.reviews[0].fixCategory == "guard-added"
+
+
+def test_test_only_change_not_flagged_as_new_external_call(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    # #1770: a fix confined to a test file yields no regression notes.
+    remediation = {"fixes": [{"findingId": "H-01", "commitHash": "abc"}]}
+    monkeypatch.setattr(
+        f"{_MODULE}._fix_diff",
+        lambda repo, commit, *, skip_tools=False: _TEST_ONLY_ADD_DIFF,
+    )
+    rv = run_semi_automated_remediation(tmp_path, remediation)
+    assert rv.reviews[0].newExternalCalls == []
+    assert rv.regressionRiskNotes == []
+
+
+def test_test_only_change_not_classified_as_code_fix(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    # #1770: with no production hunk, there is nothing to categorise.
+    remediation = {"fixes": [{"findingId": "H-01", "commitHash": "abc"}]}
+    monkeypatch.setattr(
+        f"{_MODULE}._fix_diff",
+        lambda repo, commit, *, skip_tools=False: _TEST_ONLY_ADD_DIFF,
+    )
+    rv = run_semi_automated_remediation(tmp_path, remediation)
+    assert rv.reviews[0].fixCategory == "unknown"
+
+
+# ── #1765 diff_scoped_rescan added-line contract ──────────────────────────
+
+# A hunk that ADDS one line; its new-file line 10 is the only added line.
+_RESCAN_ADD_DIFF = """\
+diff --git a/src/Vault.sol b/src/Vault.sol
+--- a/src/Vault.sol
++++ b/src/Vault.sol
+@@ -8,3 +8,4 @@
+ contract Vault {
+     function pull(address t) external {
++        (bool ok, ) = t.call{value: 1}("");
+     }
+"""
+
+# A hunk that only REMOVES lines from a touched .sol — no added lines at all.
+_RESCAN_REMOVAL_ONLY_DIFF = """\
+diff --git a/src/Vault.sol b/src/Vault.sol
+--- a/src/Vault.sol
++++ b/src/Vault.sol
+@@ -8,4 +8,2 @@
+ contract Vault {
+     function pull(address t) external {
+-        (bool ok, ) = t.call{value: 1}("");
+-        require(ok);
+     }
+"""
+
+
+def _write_vault(tmp_path: Path) -> None:
+    src = tmp_path / "src"
+    src.mkdir(parents=True, exist_ok=True)
+    (src / "Vault.sol").write_text(
+        'contract Vault {\n'
+        '    function pull(address t) external {\n'
+        '        (bool ok, ) = t.call{value: 1}("");\n'
+        '    }\n'
+        '}\n'
+    )
+
+
+def test_diff_scoped_rescan_keeps_finding_on_added_line(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    _write_vault(tmp_path)
+    finding = StaticAnalysisFinding(
+        detector="lowlevel-call", file="src/Vault.sol", line=10,
+        description="unchecked low-level call",
+    )
+    monkeypatch.setattr(_RUN_FINDINGS, lambda sources: [("scan", [finding])])
+    hits, _note = diff_scoped_rescan(tmp_path, _RESCAN_ADD_DIFF)
+    assert len(hits) == 1
+
+
+def test_diff_scoped_rescan_drops_finding_on_context_line(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    _write_vault(tmp_path)
+    finding = StaticAnalysisFinding(
+        detector="lowlevel-call", file="src/Vault.sol", line=9,
+        description="sits on a context line, not an added one",
+    )
+    monkeypatch.setattr(_RUN_FINDINGS, lambda sources: [("scan", [finding])])
+    hits, _note = diff_scoped_rescan(tmp_path, _RESCAN_ADD_DIFF)
+    assert hits == []
+
+
+def test_diff_scoped_rescan_drops_finding_in_removal_only_file(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    # #1765: a touched .sol with only removed lines is absent from the added-line
+    # map; its pre-existing findings must NOT surface as diff-scoped hits.
+    _write_vault(tmp_path)
+    finding = StaticAnalysisFinding(
+        detector="lowlevel-call", file="src/Vault.sol", line=3,
+        description="pre-existing, unrelated to the removal",
+    )
+    monkeypatch.setattr(_RUN_FINDINGS, lambda sources: [("scan", [finding])])
+    hits, _note = diff_scoped_rescan(tmp_path, _RESCAN_REMOVAL_ONLY_DIFF)
+    assert hits == []
