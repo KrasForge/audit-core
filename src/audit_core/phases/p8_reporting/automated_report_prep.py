@@ -38,6 +38,19 @@ def _log(msg: str) -> None:
     log(PHASE, msg)
 
 
+def _engagement(scope: dict) -> dict:
+    """Return ``scope['engagement']`` as a dict, or ``{}``.
+
+    A truthy non-dict ``engagement`` (e.g. ``{"engagement": "code4rena"}``)
+    would make ``(scope.get("engagement") or {}).get(...)`` raise; guard it the
+    same way the ``target`` handling already does. (#1781)
+    """
+    if not isinstance(scope, dict):
+        return {}
+    eng = scope.get("engagement")
+    return eng if isinstance(eng, dict) else {}
+
+
 # ── 8A.1  Report Skeleton Generation ────────────────────────────────────
 
 
@@ -45,8 +58,16 @@ def generate_report_skeleton(
     scope: dict,
     fingerprint: dict,
     test_results: dict,
+    *,
+    report_date: str | None = None,
 ) -> ReportMeta:
-    """8A.1 — Build the report meta block from upstream JSON data."""
+    """8A.1 — Build the report meta block from upstream JSON data.
+
+    ``report_date`` is threaded through so the stamped date is deterministic and
+    testable; when omitted it defaults to today's date (previous behaviour).
+    Passing an injected value keeps a re-run of the same engagement byte-stable
+    rather than embedding a fresh wall-clock ``now()`` each run. (#1781)
+    """
     target = scope.get("target") or {}
 
     # Commit hash
@@ -60,7 +81,7 @@ def generate_report_skeleton(
 
     # Platform
     platform = (
-        (scope.get("engagement") or {}).get("platform")
+        _engagement(scope).get("platform")
         or scope.get("platform") or ""
     ).strip()
 
@@ -120,7 +141,7 @@ def generate_report_skeleton(
         platform=platform,
         scope=scope_desc,
         auditor="",
-        date=date.today().isoformat(),
+        date=report_date or date.today().isoformat(),
         toolsUsed=tools,
         methodology=methodology,
         coverageLimitations=coverage_limitations,
@@ -258,8 +279,13 @@ def prefill_finding_templates(
             findingId=fid,
             sourceId=f.get("sourceId", ""),
             # Carry the vulnerability class so 8C can derive CWE/SWC tags
-            # (8A.6) without re-inferring from prose. (#1208)
-            classification=f.get("classification", ""),
+            # (8A.6) without re-inferring from prose. (#1208) A p7
+            # `TriagedFinding` carries the canonical class in `impactCategory`
+            # (it has no `classification`), so fall back to it — otherwise the
+            # enum is dropped here and the CWE/SWC tags come out blank. (#1780)
+            classification=(
+                f.get("classification") or f.get("impactCategory") or ""
+            ),
             # Carry the cross-tier merge provenance so the report shows one
             # finding backed by the union of static/manual/dynamic evidence and
             # never re-lists the collapsed duplicates. (#1305)
@@ -290,7 +316,7 @@ _DEFAULT_TEMPLATE = "markdown-generic"
 def select_platform_template(scope: dict) -> str:
     """8A.4 — Select report format template based on platform."""
     platform = (
-        (scope.get("engagement") or {}).get("platform")
+        _engagement(scope).get("platform")
         or scope.get("platform") or ""
     ).lower().strip()
     template = _PLATFORM_TEMPLATES.get(platform, "")
@@ -416,6 +442,7 @@ def run_automated_report_prep(
     validated_findings: dict,
     *,
     output_dir: Path | None = None,
+    report_date: str | None = None,
 ) -> ReportPrep:
     """Phase 8A orchestrator — run all automated report prep modules.
 
@@ -465,7 +492,9 @@ def run_automated_report_prep(
 
     # 8A.1
     _log("── 8A.1 Report Skeleton Generation ──")
-    meta = generate_report_skeleton(scope, fingerprint, test_results)
+    meta = generate_report_skeleton(
+        scope, fingerprint, test_results, report_date=report_date,
+    )
 
     # 8A.2
     _log("── 8A.2 Finding ID Assignment ──")

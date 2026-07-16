@@ -47,6 +47,18 @@ def _parse_date(value: str) -> date | None:
         return None
 
 
+def _safe_int(value: object, default: int = 0) -> int:
+    """Coerce *value* to ``int``, degrading to *default* on bad input.
+
+    Engagement terms are external JSON: a non-numeric ``embargoDays`` (e.g.
+    ``"30d"``) must not crash the pass — it degrades to *default* (#1786).
+    """
+    try:
+        return int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
+
+
 # Per-finding disclosure tracks (doc 8.6 §6.4). "private-live" is the
 # private-first posture for a finding exploitable on a deployed / value-holding
 # target; "embargoed" is a coordinated hold with an agreed window; "coordinated"
@@ -126,7 +138,7 @@ def run_disclosure_embargo(
     findings = (triaged or {}).get("findings") or []
     terms = (engagement_terms or {}).get("disclosure") or {}
     terms_policy = (terms.get("policy") or "coordinated").strip() or "coordinated"
-    terms_embargo = int(terms.get("embargoDays") or 0)
+    terms_embargo = _safe_int(terms.get("embargoDays"))
     security_contact = (terms.get("securityContact") or "").strip()
     pub_rights = (terms.get("publicationRights") or "").strip()
 
@@ -206,8 +218,22 @@ def run_disclosure_embargo(
     if terms_policy == "immediate":
         ready, rationale = True, "policy is immediate disclosure — no embargo"
     elif rd is None or td is None:
+        # Distinguish "not supplied" from "supplied but unparseable" so a
+        # malformed date isn't silently swallowed into a generic hint (#1786).
+        problems: list[str] = []
+        for label, raw, parsed in (
+            ("report-date", report_date, rd), ("today", today, td),
+        ):
+            if (raw or "").strip():
+                if parsed is None:
+                    problems.append(
+                        f"{label} {raw.strip()!r} is not a valid ISO date "
+                        f"(YYYY-MM-DD)"
+                    )
+            else:
+                problems.append(f"missing --{label}")
         ready, rationale = False, (
-            "supply --report-date and --today to evaluate the public-release gate"
+            "cannot evaluate the public-release gate: " + "; ".join(problems)
         )
     else:
         public_release = rd + timedelta(days=public_release_day)
@@ -247,10 +273,80 @@ def run_disclosure_embargo(
         safeHarborTemplate=safe_harbor_template(policy),
         escalation=escalation,
     )
-    # NOTE (#1207): each FindingEmbargo above now carries the per-finding
-    # disclosure primitives doc 8.6 mandates — chosen track, embargo window,
-    # public-on date, and (for private-live) the safe-harbor reference. Merging
-    # these into report.json.findings[].disclosure is a separate report-assembly
-    # step; do it where report.json is written and coordinate with the 8C
-    # overwrite fix (#1195) so the block is not clobbered.
+    # Each FindingEmbargo above carries the per-finding disclosure primitives
+    # doc 8.6 mandates — chosen track, embargo window, public-on date, and (for
+    # private-live) the safe-harbor reference. ``merge_embargo_into_report``
+    # below folds them into report.json.findings[].disclosure. (#1207)
     return plan.to_dict()
+
+
+# Fields of the per-finding disclosure block carried into report.json. Keyed by
+# the report-json key → the FindingEmbargo field it reads.
+_DISCLOSURE_FIELDS: dict[str, str] = {
+    "track": "track",
+    "embargoDays": "embargoDays",
+    "publicOn": "publicOn",
+    "safeHarbor": "safeHarbor",
+}
+
+# Finding-id keys tried, in order, when matching a report finding to an embargo
+# block: the report id (H-01), then the upstream candidate id, then the source
+# id — the embargo's ``findingId`` is derived from the triaged finding's id,
+# which report findings carry forward as ``findingId`` / ``sourceId``. (#1281)
+_FINDING_ID_KEYS: tuple[str, ...] = ("id", "findingId", "sourceId")
+
+
+def merge_embargo_into_report(report: dict | None, plan: dict | None) -> dict | None:
+    """Fold the per-finding embargo block into ``report.json`` findings (#1207).
+
+    Phase 8.6 computes a per-finding embargo block — ``track`` / ``embargoDays``
+    / ``publicOn`` / ``safeHarbor`` — in the standalone ``DisclosurePlan``
+    artifact, but the report-assembly pass never read it, so
+    ``report.json.findings[].disclosure`` was never populated: a consumer
+    reading only ``report.json`` saw no per-finding disclosure track. This
+    overlays each finding's block onto the matching ``report["findings"]`` entry,
+    keyed by finding id (report ``id`` → upstream ``findingId`` → ``sourceId``),
+    and returns *report* (mutated in place, returned for convenience).
+
+    Run it on the assembled report dict **after** ``merge_report`` (#1195) so the
+    auditor's prose is untouched and the derived block is not clobbered on a
+    re-run; setting the block is idempotent. Absent / malformed inputs
+    (``None``, non-dict, non-list findings/embargoes) degrade to a no-op and
+    never raise.
+    """
+    if not isinstance(report, dict) or not isinstance(plan, dict):
+        return report
+    embargoes = plan.get("embargoes")
+    if not isinstance(embargoes, list):
+        return report
+
+    by_id: dict[str, dict] = {}
+    for e in embargoes:
+        if not isinstance(e, dict):
+            continue
+        fid = str(e.get("findingId", "")).strip()
+        if fid:
+            by_id.setdefault(fid, e)
+    if not by_id:
+        return report
+
+    findings = report.get("findings")
+    if not isinstance(findings, list):
+        return report
+
+    for f in findings:
+        if not isinstance(f, dict):
+            continue
+        block = None
+        for key in _FINDING_ID_KEYS:
+            fid = str(f.get(key, "")).strip()
+            if fid and fid in by_id:
+                block = by_id[fid]
+                break
+        if block is None:
+            continue
+        f["disclosure"] = {
+            out_key: block.get(src_key, "")
+            for out_key, src_key in _DISCLOSURE_FIELDS.items()
+        }
+    return report

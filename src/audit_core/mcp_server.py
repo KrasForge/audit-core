@@ -3712,6 +3712,9 @@ async def report_write(
     ctx: Context | None = None,
 ) -> dict:
     """Phase 8C — Report writing: exec summary, polished findings, platform format, disputes."""
+    from audit_core.phases.p8_reporting.disclosure_embargo import (
+        merge_embargo_into_report,
+    )
     from audit_core.phases.p8_reporting.manual_report_writing import (
         merge_report,
         run_manual_report_writing,
@@ -3738,6 +3741,10 @@ async def report_write(
     # merge over any existing report.json so a re-run preserves auditor prose (#1195)
     existing_rw = _upstream(o, "p8_reporting", "report.json")
     merged_rw = merge_report(existing_rw or None, result.to_dict())
+    # fold the Phase-8.6 per-finding embargo block into report.json findings (#1786/#1207)
+    merged_rw = merge_embargo_into_report(
+        merged_rw, _upstream(o, "p8_reporting", "disclosure.json") or None
+    )
     return await _write_and_return(p8 / "report.json", merged_rw, ctx)
 
 

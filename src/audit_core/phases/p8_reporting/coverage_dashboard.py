@@ -72,6 +72,24 @@ def _as_list(v: object) -> list:
     return v if isinstance(v, list) else []
 
 
+def _as_int(v: object, default: int = 0) -> int:
+    """Coerce ``v`` to ``int``, degrading to ``default`` on null/non-numeric.
+
+    Guards the ``int(...)`` folds in :func:`_invariant_summary` so a malformed
+    count (e.g. a non-numeric string) degrades gracefully instead of raising.
+    """
+    if isinstance(v, bool):
+        return int(v)
+    if isinstance(v, (int, float)):
+        return int(v)
+    if isinstance(v, str):
+        try:
+            return int(v.strip())
+        except ValueError:
+            return default
+    return default
+
+
 class _Acc:
     """Per-contract accumulator built up while scanning the artefacts."""
 
@@ -166,9 +184,14 @@ def _scan_mutation(
         acc = contracts.setdefault(key, _Acc(key))
         acc.mutationTested = True
 
+    # A mutation score is only meaningful when mutants were actually generated
+    # and run. Guard on the mutant count regardless of the score's numeric type
+    # so a float ``0.0`` with zero mutants is reported as "not measured" (None)
+    # rather than a misleading real-looking 0% score. A ``0.0`` with mutants
+    # actually run *is* a real measurement (0% killed) and is kept.
     score = mutation_results.get("mutationScore")
     if not isinstance(score, (int, float)) or (
-        isinstance(score, int) and mutation_results.get("totalMutants", 0) == 0
+        mutation_results.get("totalMutants", 0) == 0
     ):
         score = None
     if score is None:
@@ -203,7 +226,7 @@ def _invariant_summary(
     descriptive = _as_list(m.get("descriptiveOnly"))
     checked_count = m.get("machineCheckedCount")
     descriptive_count = m.get("descriptiveOnlyCount")
-    summ.total = int(m.get("total") or 0) or (len(checked) + len(descriptive))
+    summ.total = _as_int(m.get("total")) or (len(checked) + len(descriptive))
     summ.machineCheckedCount = (
         int(checked_count) if isinstance(checked_count, int) else len(checked)
     )
@@ -213,11 +236,11 @@ def _invariant_summary(
     )
     ic = monitoring.get("invariantCoverage")
     if isinstance(ic, dict):
-        summ.monitored = int(ic.get("monitored") or 0)
+        summ.monitored = _as_int(ic.get("monitored"))
         # When no machine-checked manifest was supplied, fall back to the p10
         # invariant→monitor matrix total so the count is not silently zero.
         if summ.total == 0:
-            summ.total = int(ic.get("total") or 0)
+            summ.total = _as_int(ic.get("total"))
     return summ
 
 

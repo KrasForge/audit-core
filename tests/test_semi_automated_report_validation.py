@@ -200,6 +200,28 @@ class TestCheckHardening:
         cats = [fl.category for fl in flags]
         assert "unquantified-impact" not in cats
 
+    def test_unquantified_impact_unit_substring_still_flagged(self):
+        # #1784: the unit literals are word-boundary anchored, so a substring
+        # like "eth" inside "method" or "wei" inside "weight" must NOT count as
+        # a quantified value — the impact is still flagged as unquantified.
+        for impact in (
+            "changes the method behavior",
+            "shifts the weight of the pool",
+            "the tokenized wrapper is affected",  # "token" inside "tokenized"
+        ):
+            f = {**COMPLETE_FINDING, "impact": impact}
+            cats = [fl.category for fl in check_hardening([f])]
+            assert "unquantified-impact" in cats, impact
+
+    def test_quantified_impact_unit_word_no_flag(self):
+        # A genuine unit *word* still counts as quantified (no regression).
+        for impact in ("Attacker drains ETH from the pool",
+                       "Protocol loses 5 wei per call",
+                       "50 tokens are stuck"):
+            f = {**COMPLETE_FINDING, "impact": impact}
+            cats = [fl.category for fl in check_hardening([f])]
+            assert "unquantified-impact" not in cats, impact
+
     def test_missing_poc(self):
         f = {**COMPLETE_FINDING, "poc": ""}
         flags = check_hardening([f])
@@ -473,6 +495,32 @@ class TestCheckPlatformCompliance:
         poc_issues = [i for i in issues if "PoC" in i]
         assert len(poc_issues) == 0
 
+    def test_high_critical_poc_enforced_for_high(self):
+        # #1784: the gated PoC requirement IS enforced for High/Critical.
+        f = {**INCOMPLETE_FINDING, "severity": "High", "poc": ""}
+        results = check_platform_compliance([f], SAMPLE_SCOPE_C4)
+        poc_issues = [i for i in results[0].issues if "PoC" in i]
+        assert len(poc_issues) == 1
+
+    def test_severity_gating_uses_explicit_flag_not_message_text(self):
+        # #1784: gating is driven by an explicit per-requirement boolean, not by
+        # sniffing the literal "High/Critical" out of the human-readable message.
+        from audit_core.phases.p8_reporting.semi_automated_report_validation import (
+            _PLATFORM_REQUIREMENTS,
+        )
+
+        for reqs in _PLATFORM_REQUIREMENTS.values():
+            for entry in reqs:
+                assert len(entry) == 3, entry
+                field_key, msg, high_critical_only = entry
+                assert isinstance(field_key, str)
+                assert isinstance(msg, str)
+                assert isinstance(high_critical_only, bool)
+                # Only PoC requirements are gated to High/Critical; the flag no
+                # longer has to agree with any wording in the message.
+                if high_critical_only:
+                    assert field_key == "poc", entry
+
     def test_multiple_findings(self):
         results = check_platform_compliance(SAMPLE_PRE_FILLED, SAMPLE_SCOPE_C4)
         assert len(results) == len(SAMPLE_PRE_FILLED)
@@ -661,6 +709,109 @@ class TestPrepareDisputeMaterial:
         }
         results = prepare_dispute_material([f], {"findings": []})
         assert len(results[0].likelyCounterarguments) > 0
+
+    def test_dispute_triggers_word_boundary(self):
+        # #1784: triggers match on word boundaries, so substrings must NOT fire.
+        # "ownership" ⊅ owner, "hooked" ⊅ hook, "kudos" ⊅ dos — none of these
+        # words should attach any dispute counterarguments.
+        f = {
+            "assignedId": "WB-01",
+            "title": "Ownership metadata is hooked and gives kudos",
+            "rootCause": "",
+            "attackScenario": "",
+            "impact": "",
+        }
+        results = prepare_dispute_material([f], {"findings": []})
+        assert results[0].likelyCounterarguments == []
+        assert results[0].rebuttalTemplates == []
+
+    def test_dispute_trigger_word_boundary_positive_control(self):
+        # The whole word "owner" still fires the privileged-actor pattern.
+        f = {
+            "assignedId": "WB-02",
+            "title": "The owner can drain the vault",
+            "rootCause": "",
+            "attackScenario": "",
+            "impact": "",
+        }
+        results = prepare_dispute_material([f], {"findings": []})
+        assert len(results[0].likelyCounterarguments) > 0
+
+    def test_truncation_inflection_triggers_rounding(self):
+        # #1784: the former "truncat" stem is spelled out as inflections, so a
+        # finding mentioning only truncation (no "rounding"/"precision") still
+        # fires the rounding dispute pattern.
+        f = {
+            "assignedId": "TR-01",
+            "title": "Amount is truncated during share division",
+            "rootCause": "integer division truncates the remainder",
+            "attackScenario": "",
+            "impact": "",
+        }
+        results = prepare_dispute_material([f], {"findings": []})
+        counters = results[0].likelyCounterarguments
+        assert len(counters) > 0
+        assert any("dust" in c.lower() or "negligible" in c.lower()
+                   or "division" in c.lower() for c in counters)
+
+    def test_truncating_ing_inflection_triggers_rounding(self):
+        # The whole-word matcher's plural suffix does NOT cover "-ing", so
+        # "truncating" is listed explicitly among the rounding triggers — a
+        # finding saying only "truncating" must still fire rounding.
+        f = {
+            "assignedId": "TR-02",
+            "title": "Integer division is truncating the remainder",
+            "rootCause": "",
+            "attackScenario": "",
+            "impact": "",
+        }
+        results = prepare_dispute_material([f], {"findings": []})
+        counters = results[0].likelyCounterarguments
+        assert len(counters) > 0
+        assert any("dust" in c.lower() or "negligible" in c.lower()
+                   or "division" in c.lower() for c in counters)
+
+    def test_plural_triggers_still_fire(self):
+        # The whole-word matcher tolerates a plural/inflected suffix, so plural
+        # references the old substring match caught still attach the right
+        # dispute pattern. (trigger -> category in the current _DISPUTE_PATTERNS)
+        cases = [
+            # ("owners" -> owner -> privileged-actor)
+            ("Compromised owners can seize funds", "trust"),
+            # ("oracles" -> oracle -> oracle pattern)
+            ("Multiple oracles report divergent prices", "capital"),
+            # ("callbacks" -> callback -> reentrancy)
+            ("Unchecked callbacks re-enter withdraw", "checks-effects"),
+            # ("external calls" -> external call -> reentrancy)
+            ("Several external calls before state settles", "reentrancy"),
+            # ("reverts" -> revert -> dos)
+            ("A batch reverts and blocks the whole queue", "temporary"),
+        ]
+        for title, needle in cases:
+            f = {
+                "assignedId": "PL-01", "title": title,
+                "rootCause": "", "attackScenario": "", "impact": "",
+            }
+            res = prepare_dispute_material([f], {"findings": []})[0]
+            joined = " ".join(
+                res.likelyCounterarguments + res.rebuttalTemplates
+            ).lower()
+            assert res.likelyCounterarguments, title
+            assert needle in joined, (title, needle)
+
+    def test_plural_suffix_does_not_reintroduce_false_positives(self):
+        # The plural suffix must not undo the #1784 boundary fix: ownership /
+        # hooked / kudos still attach nothing.
+        f = {
+            "assignedId": "WB-03",
+            "title": "Ownership metadata is hooked and gives kudos",
+            "rootCause": "",
+            "attackScenario": "",
+            "impact": "",
+        }
+        res = prepare_dispute_material([f], {"findings": []})[0]
+        assert res.likelyCounterarguments == []
+        assert res.rebuttalTemplates == []
 
 
 # ── Orchestrator Tests ───────────────────────────────────────────────────

@@ -288,7 +288,40 @@ class TestComposeExecutiveSummary:
         )
         assert "High" in summary
         assert "Medium" in summary
-        assert "4 finding" in summary
+        # Count comes from the 3 assembled (preFilled) findings, NOT the 4 raw
+        # triaged ones (the extra informational was deduped/merged away). (#1782)
+        assert "3 finding" in summary
+
+    def test_count_reflects_assembled_not_raw_triaged(self):
+        # #1782: SAMPLE triaged carries 4 findings (incl. an informational that
+        # never made it into preFilled); the assembled report body has 3, so the
+        # headline count must say 3 — not the raw triaged 4.
+        _, summary, _ = compose_executive_summary(
+            SAMPLE_REPORT_PREP, SAMPLE_TRIAGED_FINDINGS,
+            SAMPLE_FINGERPRINT, SAMPLE_THREAT_MODEL,
+        )
+        assert "3 finding" in summary
+        assert "4 finding" not in summary
+
+    def test_severity_distribution_tracks_prefilled(self):
+        # #1782: both the total and the severity breakdown are computed over the
+        # assembled preFilled set; deduped-away triaged items don't inflate them.
+        prep = {"preFilled": [
+            {"assignedId": "H-01", "severity": "High"},
+            {"assignedId": "H-02", "severity": "High"},
+        ]}
+        triaged = {"findings": [
+            {"id": "H-01", "severity": "High"},
+            {"id": "H-02", "severity": "High"},
+            {"id": "M-01", "severity": "Medium"},
+            {"id": "L-01", "severity": "Low"},
+        ]}
+        _, summary, _ = compose_executive_summary(prep, triaged, {}, {})
+        assert "2 finding" in summary
+        assert "2 High" in summary
+        # the two deduped-away triaged items must not leak into the headline
+        assert "Medium" not in summary
+        assert "Low" not in summary
 
     def test_summary_contains_risk_themes(self):
         _, summary, _ = compose_executive_summary(
@@ -1145,3 +1178,71 @@ class TestMergeReport:
         rebuilt = {"executiveSummary": "s", "findings": [{"id": "H-01", "title": "t"}]}
         once = merge_report(None, rebuilt)
         assert merge_report(once, rebuilt) == once
+
+    def test_structured_fields_track_rebuild(self):
+        # #1782: a re-run's corrected structured fields (severity/confidence/cwe/
+        # swc/status) overwrite the stale on-disk values instead of freezing, while
+        # the auditor's prose is still preserved.
+        existing = {"findings": [{
+            "id": "H-01",
+            "severity": "High", "confidence": "high",
+            "cwe": "CWE-000", "swc": "SWC-000", "status": "open",
+            "recommendation": "Auditor-written fix guidance.",
+        }]}
+        rebuilt = {"findings": [{
+            "id": "H-01",
+            "severity": "Medium", "confidence": "medium",
+            "cwe": "CWE-841", "swc": "SWC-107", "status": "confirmed",
+            "recommendation": "TODO",
+        }]}
+        f = merge_report(existing, rebuilt)["findings"][0]
+        assert f["severity"] == "Medium"
+        assert f["confidence"] == "medium"
+        assert f["cwe"] == "CWE-841"
+        assert f["swc"] == "SWC-107"
+        assert f["status"] == "confirmed"
+        # prose still wins for the auditor
+        assert f["recommendation"] == "Auditor-written fix guidance."
+
+    def test_structured_field_falls_back_when_rebuild_blank(self):
+        # #1782: tracking the rebuild must not destroy an existing structured value
+        # the rebuild happened to leave blank.
+        existing = {"findings": [{"id": "H-01", "cwe": "CWE-841", "status": "confirmed"}]}
+        rebuilt = {"findings": [{"id": "H-01", "cwe": "", "status": ""}]}
+        f = merge_report(existing, rebuilt)["findings"][0]
+        assert f["cwe"] == "CWE-841"
+        assert f["status"] == "confirmed"
+
+    def test_prose_field_preserved_over_rebuild(self):
+        # #1782 (regression guard): prose fields still keep the auditor's non-blank
+        # edit even when the rebuild supplies its own value.
+        existing = {"findings": [{
+            "id": "H-01",
+            "rootCause": "Auditor root-cause prose.",
+            "impact": "Auditor impact prose.",
+        }]}
+        rebuilt = {"findings": [{
+            "id": "H-01",
+            "rootCause": "Auto-generated stub.",
+            "impact": "Auto-generated stub.",
+        }]}
+        f = merge_report(existing, rebuilt)["findings"][0]
+        assert f["rootCause"] == "Auditor root-cause prose."
+        assert f["impact"] == "Auditor impact prose."
+
+    def test_hand_set_dispute_status_preserved_with_notes(self):
+        # #1195/#1782: polish_findings always rebuilds disputeStatus to the
+        # constant default "none" (never an upstream correction), so an auditor's
+        # hand-set "disputed" must be preserved alongside its paired disputeNotes
+        # prose — otherwise the status/notes pair goes internally contradictory.
+        existing = {"findings": [{
+            "id": "H-01",
+            "disputeStatus": "disputed",
+            "disputeNotes": "Client says trusted-admin, out of scope.",
+        }]}
+        rebuilt = {"findings": [{
+            "id": "H-01", "disputeStatus": "none", "disputeNotes": "",
+        }]}
+        f = merge_report(existing, rebuilt)["findings"][0]
+        assert f["disputeStatus"] == "disputed"
+        assert f["disputeNotes"] == "Client says trusted-admin, out of scope."

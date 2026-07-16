@@ -188,6 +188,33 @@ class TestGenerateReportSkeleton:
         meta = generate_report_skeleton(scope, {}, {})
         assert meta.scope == "MyProject"
 
+    def test_engagement_dict_platform(self):
+        scope = {"engagement": {"platform": "sherlock"}}
+        meta = generate_report_skeleton(scope, {}, {})
+        assert meta.platform == "sherlock"
+
+    def test_engagement_non_dict_does_not_crash(self):
+        # #1781: a truthy non-dict `engagement` must not raise; falls back to
+        # the top-level `platform`.
+        scope = {"engagement": "code4rena", "platform": "immunefi"}
+        meta = generate_report_skeleton(scope, {}, {})
+        assert meta.platform == "immunefi"
+
+    def test_engagement_non_dict_no_platform(self):
+        scope = {"engagement": "code4rena"}
+        meta = generate_report_skeleton(scope, {}, {})
+        assert meta.platform == ""
+
+    def test_report_date_injectable(self):
+        # #1781: an injected date makes the stamp deterministic/testable.
+        meta = generate_report_skeleton({}, {}, {}, report_date="2024-01-15")
+        assert meta.date == "2024-01-15"
+
+    def test_report_date_defaults_to_today(self):
+        # Omitted → previous behaviour (today's date).
+        meta = generate_report_skeleton({}, {}, {})
+        assert meta.date == date.today().isoformat()
+
 
 # ── 8A.2  Finding ID Assignment ──────────────────────────────────────────
 
@@ -345,6 +372,28 @@ class TestPrefillFindingTemplates:
         assert pf.findingId == "VF-001"
         assert pf.sourceId == "F-001"
 
+    def test_carries_impact_category_as_classification(self):
+        # #1780: a p7 TriagedFinding carries the canonical class in
+        # `impactCategory` (no `classification`); it must be carried forward so
+        # 8C can derive CWE/SWC tags. Previously dropped → blank tags.
+        findings = [{"findingId": "F-1", "title": "Stale oracle",
+                     "severity": "Medium", "impactCategory": "oracle-abuse"}]
+        result = prefill_finding_templates(findings, [])
+        assert result[0].classification == "oracle-abuse"
+
+    def test_classification_precedence_over_impact_category(self):
+        # An explicit `classification` still wins over `impactCategory`.
+        findings = [{"findingId": "F-1", "title": "Bug",
+                     "classification": "reentrancy",
+                     "impactCategory": "oracle-abuse"}]
+        result = prefill_finding_templates(findings, [])
+        assert result[0].classification == "reentrancy"
+
+    def test_no_class_at_all_is_blank(self):
+        findings = [{"findingId": "F-1", "title": "Bug"}]
+        result = prefill_finding_templates(findings, [])
+        assert result[0].classification == ""
+
 
 # ── 8A.4  Platform Template Selection ────────────────────────────────────
 
@@ -380,6 +429,23 @@ class TestSelectPlatformTemplate:
 
     def test_case_insensitive(self):
         assert select_platform_template({"platform": "Code4rena"}) == "markdown-c4"
+
+    def test_engagement_dict_platform(self):
+        assert select_platform_template(
+            {"engagement": {"platform": "cantina"}}
+        ) == "markdown-cantina"
+
+    def test_engagement_non_dict_does_not_crash(self):
+        # #1781: a truthy non-dict `engagement` must not raise; falls back to
+        # the top-level `platform`.
+        assert select_platform_template(
+            {"engagement": "sherlock", "platform": "immunefi"}
+        ) == "impact-first-immunefi"
+
+    def test_engagement_non_dict_defaults_generic(self):
+        assert select_platform_template(
+            {"engagement": "sherlock"}
+        ) == "markdown-generic"
 
 
 # ── 8A.5  Submission Pre-Sort ────────────────────────────────────────────
@@ -580,6 +646,38 @@ class TestRunAutomatedReportPrep:
         )
         f001_count = sum(1 for m in result.findingIds if m.findingId == "F-001")
         assert f001_count == 1
+
+    def test_report_date_threaded(self, tmp_path: Path):
+        # #1781: the orchestrator threads an injected report date into the meta.
+        result = run_automated_report_prep(
+            tmp_path, SAMPLE_TRIAGED_FINDINGS, SAMPLE_SCOPE,
+            SAMPLE_FINGERPRINT, SAMPLE_THREAT_MODEL,
+            SAMPLE_TEST_RESULTS, SAMPLE_VALIDATED_FINDINGS,
+            report_date="2024-06-01",
+        )
+        assert result.meta.date == "2024-06-01"
+
+    def test_engagement_non_dict_full_pipeline(self, tmp_path: Path):
+        # A non-dict engagement must not abort 8A skeleton / template selection.
+        scope = {"engagement": "code4rena", "platform": "code4rena",
+                 "target": {"name": "P"}}
+        result = run_automated_report_prep(
+            tmp_path, {"findings": []}, scope, {}, {}, {}, {},
+        )
+        assert result.meta.platform == "code4rena"
+        assert result.platformTemplate == "markdown-c4"
+
+    def test_impact_category_carried_end_to_end(self, tmp_path: Path):
+        # #1780: impactCategory on a TriagedFinding survives into preFilled.
+        triaged = {"findings": [
+            {"findingId": "F-1", "title": "Stale oracle", "severity": "Medium",
+             "impactCategory": "oracle-abuse"},
+        ]}
+        result = run_automated_report_prep(
+            tmp_path, triaged, {}, {}, {}, {}, {},
+        )
+        pf = next(p for p in result.preFilled if p.title == "Stale oracle")
+        assert pf.classification == "oracle-abuse"
 
     def test_low_value_flagged_in_presort(self, tmp_path: Path):
         findings = {
