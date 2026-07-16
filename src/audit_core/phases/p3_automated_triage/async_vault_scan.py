@@ -133,9 +133,26 @@ def find_async_vault_issues(
         if not _ASYNC_RE.search(text):
             continue
 
-        overrides_convert = bool(_CONVERT_OVERRIDE_RE.search(text))
+        # Decide whether a *call* to convertToShares/convertToAssets counts as
+        # live pricing in this file. A local override may fix the rate at
+        # request time (reading a stored per-request rate), so a call to it is
+        # not by itself live pricing → downgrade to _LIVE_GLOBAL_RE. But an
+        # override whose own body reads a live global (totalAssets()/
+        # totalSupply()) *is* live pricing, so a claim that delegates to it must
+        # still fire. Only downgrade when an override with a body exists AND no
+        # override body reads a live global; otherwise keep _LIVE_PRICE_RE.
+        # (A file-wide "any override present" flag over-suppressed: a
+        # live-reading override silently hid every price-at-claim finding.)
+        bodies = _func_bodies(text)
+        suppress_convert_calls = False
+        if _CONVERT_OVERRIDE_RE.search(text):
+            _override_bodies = [
+                b for n, b, _ in bodies
+                if n in ("convertToShares", "convertToAssets")]
+            suppress_convert_calls = bool(_override_bodies) and not any(
+                _LIVE_GLOBAL_RE.search(b) for b in _override_bodies)
 
-        for name, body, line in _func_bodies(text):
+        for name, body, line in bodies:
             # 1. Claim pays out from claimable without zeroing it.
             if name in _CLAIM_FNS and _CLAIMABLE_RE.search(body) \
                     and _PAYOUT_RE.search(body) \
@@ -176,12 +193,15 @@ def find_async_vault_issues(
             # 4. Claim priced with the live rate, not the request-time rate.
             # Advisory-grade: a vault that overrides convertToShares/Assets can
             # fix the rate at request time inside the override, so a call to it
-            # is not by itself live pricing. When the file defines such an
-            # override, only a live *global* read (totalAssets/totalSupply) —
-            # which cannot be made request-time — still counts.
+            # is not by itself live pricing. When the file defines such a
+            # *request-time* override, only a live *global* read
+            # (totalAssets/totalSupply) — which cannot be made request-time —
+            # still counts. But if the override itself reads a live global,
+            # `suppress_convert_calls` is false and a call to it still fires.
             if name in ("deposit", "mint", "redeem", "withdraw") \
                     and _CLAIMABLE_RE.search(body):
-                price_re = _LIVE_GLOBAL_RE if overrides_convert else _LIVE_PRICE_RE
+                price_re = (_LIVE_GLOBAL_RE if suppress_convert_calls
+                            else _LIVE_PRICE_RE)
                 ml = price_re.search(body)
                 if ml is not None:
                     issues.append(AsyncVaultIssue(

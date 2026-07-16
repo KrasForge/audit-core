@@ -197,8 +197,18 @@ def _commitment_names(text: str) -> list[str]:
         if not base:
             continue
         coords.setdefault(base, {})[axis.lower()] = base + sep + axis
-    for axes in coords.values():
-        if "x" in axes and "y" in axes:
+    for base, axes in coords.items():
+        # Only a base that *signals* a prover commitment counts: a conventional
+        # commitment label (uppercase-led, e.g. A / B / C / Z / T1 / W) or a
+        # commitment-signaling word. This mirrors branch (b)'s ``"proof" in
+        # name`` guard and excludes EC-scratch helper coordinates (``px`` /
+        # ``ax``) and generator / VK points (``gX``) — lowercase, non-signalling
+        # bases the transcript would never absorb — so they don't fabricate a
+        # false incomplete-transcript finding.
+        if "x" in axes and "y" in axes and (
+            base.lstrip("_")[:1].isupper()
+            or re.search(r"proof|comm|commit|round|wire|witness|poly", base, re.I)
+        ):
             _add(axes["x"])
 
     return names

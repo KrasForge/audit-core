@@ -21,9 +21,14 @@ from ._solparse import strip_noncode
 # A narrowing cast uintN(<ident...>) / intN(<ident...>) of a non-literal value.
 # The operand must start with a letter/underscore so uint8(1) and constants are
 # not flagged. The SafeCast form .toUintN( has a capital U and does not match.
-# The operand identifier is captured whole (not just its first char) so a
-# provably non-narrowing cast can be filtered out by _operand_width below.
-_DOWNCAST_RE = re.compile(r"\b(u?int)(\d{1,3})\s*\(\s*([A-Za-z_]\w*)")
+# The operand identifier is captured whole (group 3) so a provably non-narrowing
+# cast can be filtered out by _operand_width below. Crucially it is captured in a
+# *lookahead* rather than consumed: for a nested cast such as uint128(uint64(big))
+# the outer match must not eat the inner ``uint64`` token, or finditer would
+# resume past it and never scan the inner cast -- silently dropping a genuine
+# uint64(big) downcast. With the lookahead the outer cast is still filtered as
+# re-widening while finditer next visits ``uint64(big)`` at its own position.
+_DOWNCAST_RE = re.compile(r"\b(u?int)(\d{1,3})\s*\(\s*(?=([A-Za-z_]\w*))")
 
 # Integer variable / parameter / state-field declarations, used to resolve an
 # operand's declared width. A bare `uint`/`int` (no digit suffix) is 256 bits.

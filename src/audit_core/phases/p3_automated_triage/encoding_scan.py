@@ -232,26 +232,50 @@ def _needs_hashing(typ: str) -> bool:
     return _ELEMENTARY_RE.fullmatch(typ) is None
 
 
-def _member_prehashed(arg: str, text: str) -> bool:
+def _enclosing_body(funcs: list[_Func], pos: int) -> str:
+    """Body text of the function/modifier/constructor enclosing *pos* (or "").
+
+    Bodies don't overlap, so the first (and only) function whose absolute body
+    span ``[brace, brace + len(body))`` contains *pos* is the scope; a position
+    outside every body (e.g. a contract-level ``abi.encode`` in a constant
+    initialiser) has no local scope and yields an empty string.
+    """
+    for f in funcs:
+        if f.brace <= pos < f.brace + len(f.body):
+            return f.body
+    return ""
+
+
+def _member_prehashed(arg: str, scope: str) -> bool:
     """True if *arg* already carries the member's hash rather than a raw value.
 
     Accepts an inline ``keccak256(...)``, a named hash helper
     (``_hashAsset(...)`` / ``hashStruct(...)`` / ``_hashTypedDataV4(...)``) and a
-    bare identifier declared ``bytes32`` (a precomputed local hash) — so the
+    bare identifier bound to a hash **inside the enclosing function** — a local
+    declared ``bytes32 <ident> = keccak256(...)`` / ``= _hashFoo(...)`` — so the
     canonical ``abi.encode(TYPEHASH, _hashAsset(order.asset), amountHash)`` shape
     is not a false ``eip712-dynamic-member-unhashed`` hit.
+
+    The bytes32-local acceptance is scoped to *scope* (the enclosing function
+    body, not the whole file) and requires the local to actually be *assigned* a
+    hash: an unrelated ``bytes32`` declaration elsewhere in the file — or a
+    same-named ``bytes32`` local in a different function — no longer suppresses a
+    genuine raw-member finding (e.g. a ``bytes memory data`` parameter passed
+    straight into ``abi.encode``).
     """
     if "keccak256" in arg or _HASH_HELPER_RE.search(arg) is not None:
         return True
     ident = arg.strip()
     return bool(re.fullmatch(r"\w+", ident)) and re.search(
-        rf"\bbytes32\b\s*(?:memory|calldata|storage)?\s+{re.escape(ident)}\b",
-        text) is not None
+        rf"\bbytes32\b\s+{re.escape(ident)}\s*=\s*"
+        r"(?:keccak256|[\w.]*[Hh]ash\w*)\s*\(",
+        scope) is not None
 
 
 def _eip712_issues(path: str, text: str) -> list[EncodingIssue]:
     """Flag EIP-712 typehash/struct-hash mismatches and unhashed members."""
     issues: list[EncodingIssue] = []
+    funcs = _functions(text)
     const_map: dict[str, tuple[str, list[tuple[str, str]]]] = {}
     const_pos: dict[str, int] = {}
     for m in _TYPEHASH_ASSIGN_RE.finditer(text):
@@ -298,6 +322,7 @@ def _eip712_issues(path: str, text: str) -> list[EncodingIssue]:
             continue
         data = args[1:]
         line = _line_of(text, em.start())
+        scope = _enclosing_body(funcs, em.start())
         if len(members) != len(data):
             issues.append(EncodingIssue(
                 "eip712-typehash-struct-mismatch", path, line,
@@ -308,7 +333,7 @@ def _eip712_issues(path: str, text: str) -> list[EncodingIssue]:
                     "message accept another (signature-replay)")))
         for i, (typ, fname) in enumerate(members):
             if i < len(data) and _needs_hashing(typ) \
-                    and not _member_prehashed(data[i], text):
+                    and not _member_prehashed(data[i], scope):
                 issues.append(EncodingIssue(
                     "eip712-dynamic-member-unhashed", path, line,
                     "abi.encode(TYPEHASH, ...)", (

@@ -131,6 +131,26 @@ contract C {
     assert "missing-erc1271-support" not in _shapes(src)
 
 
+def test_low_level_selector_string_erc1271_path_suppresses():
+    # A real EIP-1271 fallback reached via a low-level call names the method only
+    # inside the selector string literal. String literals are stripped for the
+    # ecrecover/transferFrom signals, but the EIP-1271 suppression check must run
+    # against a strings-preserved variant so this legitimate fallback suppresses.
+    src = '''
+contract C {
+    function auth(bytes32 h, bytes memory sig, address o) external view {
+        address signer = ecrecover(h, uint8(sig[64]), bytes32(0), bytes32(0));
+        if (signer != o) {
+            (bool ok, bytes memory ret) = o.staticcall(
+                abi.encodeWithSignature("isValidSignature(bytes32,bytes)", h, sig));
+            require(ok && bytes4(ret) == 0x1626ba7e, "bad");
+        }
+    }
+}
+'''
+    assert "missing-erc1271-support" not in _shapes(src)
+
+
 # -- missing-erc1271-support: per-file dedup ---------------------------------
 
 def test_multiple_ecrecover_calls_dedup_to_one_finding():

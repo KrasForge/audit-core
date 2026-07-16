@@ -108,12 +108,19 @@ def find_account_sig_issues(
     """Flag ERC-6492 / ERC-7739 smart-account signature hazards."""
     issues: list[AccountSigIssue] = []
     for path, raw in sources:
-        # Strip comments + string literals before matching so a token parked in a
-        # comment can neither fake account-domain binding (e.g. "address(this)" /
-        # "DOMAIN_SEPARATOR" / "block.chainid" in a comment suppressing the 7739
-        # replay finding) nor fabricate the ".recover(" recovery signal. Offsets
-        # are preserved, so every reported line stays correct.
-        text = strip_noncode(raw)
+        # Strip comments (but KEEP string literals) before matching. Blanking
+        # comments stops a token parked in a comment from either faking
+        # account-domain binding (e.g. "address(this)" / "DOMAIN_SEPARATOR" /
+        # "block.chainid" in a comment suppressing the 7739 replay finding) or
+        # fabricating the ".recover(" recovery signal. String literals are kept
+        # (strings=False) because the ERC-7739 defensive rehash passes its
+        # EIP-712 type descriptor ("TypedDataSign(...)" / "PersonalSign(...)") as
+        # a *string argument*, and _DOMAIN_BIND_RE / _SCOPE_RE key off those
+        # TypedDataSign/PersonalSign markers — blanking the literal would erase
+        # the very binding evidence and fake a cross-account-replay finding.
+        # Consistent with encoding_scan / signature_replay, which read type
+        # strings the same way. Offsets are preserved, so lines stay correct.
+        text = strip_noncode(raw, strings=False)
         if not (_SCOPE_RE.search(text) or _EXT_1271_RE.search(text)):
             continue
         implements_1271 = "function isValidSignature" in text

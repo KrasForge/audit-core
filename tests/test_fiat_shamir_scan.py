@@ -403,6 +403,81 @@ def test_coord_pair_omitted_commitment_flagged():
     assert not any("`Ax`" in i.rationale for i in incomplete)
 
 
+# ── Scratch / generator coordinates must NOT be read as commitments ──────────
+# A reconstructable PLONK verifier whose real commitments (struct A, B) and
+# public inputs ARE absorbed, but which also has EC-helper scratch coordinates
+# (``px``/``py``, ``gX``/``gY``, ``rx``/``ry``) that are naturally never part of
+# the transcript. Branch (c) originally keyed ANY same-base uint256 x/y pair as a
+# prover commitment, so these lowercase, non-signalling scratch/generator coords
+# fabricated false ``fiat-shamir-incomplete-transcript`` findings. The complete
+# transcript must stay quiet.
+SCRATCH_COORDS = """
+contract PlonkVerifier {
+    uint256 constant Q =
+        21888242871839275222246405745257275088548364400416034343698204186575808495617;
+    struct Proof {
+        uint256[2] A;
+        uint256[2] B;
+    }
+    function verifyProof(Proof calldata proof, uint256[] calldata publicInputs)
+        external view returns (bool)
+    {
+        uint256 beta = deriveChallenge(proof, publicInputs);
+        return _check(proof, beta);
+    }
+    // Fiat-Shamir transcript — absorbs every public input and commitment A, B.
+    function deriveChallenge(Proof calldata proof, uint256[] calldata publicInputs)
+        internal pure returns (uint256 beta)
+    {
+        beta = uint256(keccak256(abi.encodePacked(publicInputs, proof.A, proof.B))) % Q;
+    }
+    // EC point-add scratch: px/py, gX (generator) are working coordinates, NOT
+    // transcript values — must not be mistaken for prover commitments.
+    function _ecAdd(uint256 px, uint256 py, uint256 gX, uint256 gY)
+        internal pure returns (uint256 rx, uint256 ry)
+    {
+        rx = addmod(px, gX, Q);
+        ry = addmod(py, gY, Q);
+    }
+    function _check(Proof calldata p, uint256 b) internal pure returns (bool) {
+        return true;
+    }
+}
+"""
+
+
+def test_scratch_coords_not_flagged_as_commitments():
+    # Regression: EC-helper scratch coords (px/py, rx/ry) and generator points
+    # (gX/gY) are lowercase, non-signalling bases; branch (c) must not treat them
+    # as prover commitments, so a complete transcript stays quiet.
+    shapes = _shapes(SCRATCH_COORDS)
+    assert "fiat-shamir-incomplete-transcript" not in shapes
+    assert shapes == set()
+
+
+def test_scratch_coords_absent_from_commitment_names():
+    # Direct assertion on the commitment enumeration: only the real struct
+    # commitments A, B survive — px / gX / rx are filtered out.
+    from audit_core.phases.p3_automated_triage.fiat_shamir_scan import (
+        _commitment_names,
+    )
+    from audit_core.phases.p3_automated_triage._solparse import strip_noncode
+
+    names = _commitment_names(strip_noncode(SCRATCH_COORDS))
+    assert "A" in names and "B" in names
+    assert not any(n in {"px", "gX", "rx"} for n in names)
+
+
+def test_coord_pair_commitment_still_detected_after_scratch_fix():
+    # Guard the ORIGINAL branch-(c) fix: a genuine uppercase-led coordinate-pair
+    # commitment (B) omitted from the transcript must still be flagged even though
+    # scratch coords are now filtered.
+    issues = find_fiat_shamir_issues([("C.sol", COORD_OMITTED)])
+    incomplete = [
+        i for i in issues if i.shape == "fiat-shamir-incomplete-transcript"]
+    assert any("`Bx`" in i.rationale for i in incomplete)
+
+
 # ── Comment stripping (Low false-positive fix) ───────────────────────────────
 
 

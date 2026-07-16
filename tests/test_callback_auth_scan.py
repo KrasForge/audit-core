@@ -346,6 +346,110 @@ contract Two {
 """
 
 
+# ── inherited (same-file base contract) guards (regression) ─────────────────
+#
+# Commit 9eac137 scoped guard resolution to the callback's OWN contract body,
+# which dropped every member the contract *inherits* from a same-file base
+# contract. A guard delegated to a base-defined custom modifier or internal
+# helper therefore stopped being inlined and the callback read as unguarded — a
+# fix-introduced false positive. Guard resolution must follow the ``is Base``
+# clause into same-file base contracts (but still not into unrelated siblings).
+
+# Caller authority delegated to a CUSTOM-named modifier (not an only*Pool name
+# the regex credits by convention) defined in a same-file BASE contract; the
+# derived callback applies it and binds the initiator inline. Must stay silent.
+INHERITED_MODIFIER_GUARD = """
+contract FlashBase {
+    address internal lender;
+    modifier enforceCaller() { require(msg.sender == lender, "bad lender"); _; }
+}
+contract Borrower is FlashBase {
+    function onFlashLoan(address initiator, address token, uint256 amount, uint256 fee, bytes calldata data) external enforceCaller returns (bytes32) {
+        require(initiator == address(this), "bad initiator");
+        return keccak256("ERC3156FlashBorrower.onFlashLoan");
+    }
+}
+"""
+
+# Caller guard delegated to an internal helper defined in a same-file BASE
+# contract; initiator bound inline. Both run in the callback's msg.sender
+# context via inheritance — must stay silent.
+INHERITED_HELPER_GUARD = """
+contract AuthBase {
+    address internal lender;
+    function _checkCaller() internal view { require(msg.sender == lender, "bad lender"); }
+}
+contract Borrower is AuthBase {
+    function onFlashLoan(address initiator, address token, uint256 amount, uint256 fee, bytes calldata data) external returns (bytes32) {
+        _checkCaller();
+        require(initiator == address(this), "bad initiator");
+        _execute(data);
+        return keccak256("ERC3156FlashBorrower.onFlashLoan");
+    }
+    function _execute(bytes calldata) internal {}
+}
+"""
+
+# Inherited caller guard authenticates the caller, but the initiator is left
+# unbound -> the caller finding is suppressed (proving the inherited guard is
+# recognised) while the lower-severity initiator finding remains.
+INHERITED_HELPER_CALLER_NO_INITIATOR = """
+contract AuthBase {
+    address internal lender;
+    function _checkCaller() internal view { require(msg.sender == lender, "bad lender"); }
+}
+contract Borrower is AuthBase {
+    function onFlashLoan(address initiator, address token, uint256 amount, uint256 fee, bytes calldata data) external returns (bytes32) {
+        _checkCaller();
+        _execute(data);
+        return keccak256("ERC3156FlashBorrower.onFlashLoan");
+    }
+    function _execute(bytes calldata) internal {}
+}
+"""
+
+# Multiple bases, one carrying a constructor-argument group in the inheritance
+# clause (``is Ownable(address(0)), VaultBase``). The guard lives in VaultBase's
+# custom-named modifier; parsing must strip the parenthesised args, still resolve
+# VaultBase as a base, and inline its guard. Must stay silent.
+INHERITED_MULTIBASE_CTOR_ARGS = """
+contract Ownable {
+    address internal _owner;
+    constructor(address o) { _owner = o; }
+}
+contract VaultBase {
+    address internal vaultAddr;
+    modifier fromVault() { require(msg.sender == vaultAddr); _; }
+}
+contract Receiver is Ownable(address(0)), VaultBase {
+    function receiveFlashLoan(IERC20[] memory tokens, uint256[] memory amounts, uint256[] memory feeAmounts, bytes memory userData) external fromVault {
+        _run(userData);
+    }
+    function _run(bytes memory) internal {}
+}
+"""
+
+# The guarded helper lives in a contract the callback's contract does NOT inherit
+# (a sibling, not a base). The derived contract even defines its own EMPTY
+# _auth(). The sibling's guard must NOT be credited across the non-inheritance
+# boundary, so the callback is still flagged (original per-contract-scoping fix).
+SIBLING_GUARD_NOT_INHERITED = """
+contract Vault {
+    address internal src;
+    function _auth() internal view { require(msg.sender == src, "bad"); }
+}
+contract Receiver {
+    function _auth() internal {}
+    function onFlashLoan(address initiator, address token, uint256 amount, uint256 fee, bytes calldata data) external returns (bytes32) {
+        _auth();
+        _e(data);
+        return keccak256("ERC3156FlashBorrower.onFlashLoan");
+    }
+    function _e(bytes calldata) internal {}
+}
+"""
+
+
 def _shapes(src: str) -> set[str]:
     return {i.shape for i in find_callback_auth_issues([("T.sol", src)])}
 
@@ -489,6 +593,34 @@ class TestPerContractScoping:
         assert all(i.line > 0 for i in issues)
         # Reported in file order with distinct, ascending line numbers.
         assert issues[0].line < issues[1].line
+
+
+class TestInheritedGuards:
+    def test_inherited_modifier_guard_is_silent(self):
+        # Custom-named modifier defined in a same-file base contract; without
+        # inheritance resolution the callback reads as unguarded (false positive).
+        assert find_callback_auth_issues(
+            [("T.sol", INHERITED_MODIFIER_GUARD)]) == []
+
+    def test_inherited_helper_guard_is_silent(self):
+        assert find_callback_auth_issues(
+            [("T.sol", INHERITED_HELPER_GUARD)]) == []
+
+    def test_inherited_caller_guard_still_flags_missing_initiator(self):
+        # The inherited caller guard suppresses the caller finding; the unbound
+        # initiator still yields the lower-severity finding.
+        assert _shapes(INHERITED_HELPER_CALLER_NO_INITIATOR) == {
+            "unverified-flashloan-initiator"}
+
+    def test_inherited_guard_across_multiple_bases_with_ctor_args(self):
+        assert find_callback_auth_issues(
+            [("T.sol", INHERITED_MULTIBASE_CTOR_ARGS)]) == []
+
+    def test_sibling_guard_not_inherited_still_flags(self):
+        # A guard in a non-base sibling must not cross the contract boundary, so
+        # the callback (whose own _auth is empty) is still flagged. Locks the
+        # original per-contract-scoping fix against the base-parsing change.
+        assert _shapes(SIBLING_GUARD_NOT_INHERITED) == {"unauthenticated-callback"}
 
 
 class TestFold:

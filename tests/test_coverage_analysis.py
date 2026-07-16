@@ -1240,3 +1240,53 @@ class TestFindUncoveredCustody:
         coverage = {"zeroCoverage": ["test/MockVault.sol"]}
         value_flow = {"valueCustody": {"direct": ["test/MockVault.sol"], "accountingOnly": []}}
         assert find_uncovered_custody_contracts(coverage, value_flow) == []
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# #1852 follow-up: `_is_production_path` must anchor test/tests/script on `/`
+# boundaries — the bare substring test wrongly classified `latest/` /
+# `greatest/` / `attest/` / `contest/` as `test/` dirs and silently dropped the
+# production files under them.
+# ═══════════════════════════════════════════════════════════════════════════
+
+from audit_core.phases.p3_automated_triage.coverage_analysis import (
+    _is_production_path,
+)
+
+
+class TestIsProductionPathSegmentAnchored:
+    @pytest.mark.parametrize("path", [
+        "src/latest/Vault.sol",
+        "src/greatest/Pool.sol",
+        "contracts/attest/Attestor.sol",
+        "src/contest/Contest.sol",
+    ])
+    def test_latest_style_dirs_are_production(self, path):
+        # A directory that merely *contains* the letters "test" is not a test
+        # dir; the file under it is production and must be kept.
+        assert _is_production_path(path) is True
+
+    @pytest.mark.parametrize("path", [
+        "test/VaultTest.sol",
+        "tests/PoolTest.sol",
+        "script/Deploy.sol",
+        "src/mocks/MockToken.sol",
+        "src/MockToken.sol",
+    ])
+    def test_real_non_production_still_excluded(self, path):
+        # Guard the ORIGINAL #1852 fix: genuine test/mock/script paths stay
+        # excluded after the segment-anchoring change.
+        assert _is_production_path(path) is False
+
+    def test_classify_zero_keeps_latest_dir_file(self):
+        # Exact reproduction: a zero-coverage production file under a `latest/`
+        # directory must not be dropped from the zero-coverage list.
+        records = [{"file": "src/latest/Vault.sol", "line": 0.0,
+                    "statement": 0.0, "branch": 0.0, "function": 0.0}]
+        assert classify_zero_coverage(records) == ["src/latest/Vault.sol"]
+
+    def test_prioritise_keeps_latest_dir_file(self):
+        # And it must still surface as a review target rather than being
+        # silently filtered as non-production.
+        targets = prioritise_review_targets(["src/latest/Vault.sol"], [], {})
+        assert [t["file"] for t in targets] == ["src/latest/Vault.sol"]

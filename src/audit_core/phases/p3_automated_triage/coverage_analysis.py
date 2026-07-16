@@ -34,12 +34,27 @@ def _log(msg: str) -> None:
 # sources. Those are not review blind spots, so they must be excluded from the
 # zero-coverage / low-branch / happy-path lists (and their summary counts)
 # rather than inflating them. (#1852)
-_NON_PRODUCTION_SEGMENTS = ("script/", "test/", "tests/", "mock", "Mock")
+# Directory names (matched on ``/`` boundaries, case-insensitively) that mark a
+# non-production tree. Anchoring on path segments — rather than the old bare
+# substring test — is what stops ``latest/``, ``greatest/``, ``attest/``,
+# ``contest/`` from being mistaken for a ``test/`` directory and silently
+# dropping the production files under them. (#1852)
+_NON_PRODUCTION_DIRS = frozenset({"script", "scripts", "test", "tests"})
 
 
 def _is_production_path(path: str) -> bool:
-    """Whether *path* is a production source file (not a test/mock/script)."""
-    return not any(seg in path for seg in _NON_PRODUCTION_SEGMENTS)
+    """Whether *path* is a production source file (not a test/mock/script).
+
+    Directory names are matched on ``/`` boundaries so that ``latest/`` /
+    ``greatest/`` / ``attest/`` / ``contest/`` are no longer mistaken for a
+    ``test/`` directory. ``mock`` is still matched as a substring of any
+    segment (directory or filename) so ``mocks/``, ``__mocks__/`` and
+    ``MockToken.sol`` remain excluded. (#1852)
+    """
+    segs = path.split("/")
+    if any(d.lower() in _NON_PRODUCTION_DIRS for d in segs[:-1]):
+        return False
+    return not any("mock" in s.lower() for s in segs)
 
 
 # ── forge coverage parsing ──────────────────────────────────────────────────

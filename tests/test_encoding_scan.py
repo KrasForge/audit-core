@@ -80,6 +80,59 @@ def test_raw_dynamic_member_still_flagged():
     assert "eip712-dynamic-member-unhashed" in _shapes(EIP712_RAW_MEMBER)
 
 
+# --- bytes32-local acceptance must be function-scoped AND hash-verified ------
+
+# A raw `bytes memory data` parameter passed straight into `abi.encode`, while an
+# UNRELATED `bytes32 data` local lives in another function. The bytes32-local
+# acceptance used to do a file-wide, hash-unverified search, so that stray
+# declaration wrongly marked the member pre-hashed and hid the real finding.
+EIP712_RAW_MEMBER_SHADOWED_BY_OTHER_FUNC = """
+contract Voter712 {
+    bytes32 constant VOTE_TYPEHASH =
+        keccak256("Vote(address voter,bytes data)");
+    function hashVote(address voter, bytes memory data)
+        internal pure returns (bytes32) {
+        return keccak256(abi.encode(VOTE_TYPEHASH, voter, data));
+    }
+    function digest() internal pure returns (bytes32) {
+        bytes32 data = keccak256("salt");
+        return data;
+    }
+}
+"""
+
+# A `bytes32` local in the SAME function as the encode, but NOT assigned a hash
+# (a plain cast) — it does not pre-hash the dynamic member, so the raw-member
+# finding must still fire (the acceptance requires an actual keccak/hash bind).
+EIP712_BYTES32_LOCAL_NOT_HASH = """
+contract Mailer712X {
+    bytes32 constant MAIL_TYPEHASH =
+        keccak256("Mail(address from,string contents)");
+    function hash(address from, string memory name) internal pure returns (bytes32) {
+        bytes32 c = bytes32(uint256(123));
+        return keccak256(abi.encode(MAIL_TYPEHASH, from, c));
+    }
+}
+"""
+
+
+def test_raw_member_not_hidden_by_bytes32_in_other_function():
+    # `data` is a raw `bytes memory` parameter in hashVote(); an unrelated
+    # `bytes32 data = keccak256(...)` local in digest() must NOT suppress the
+    # genuine finding — the bytes32-local acceptance is scoped to the enclosing
+    # function, not the whole file (was a file-wide false negative).
+    assert "eip712-dynamic-member-unhashed" in _shapes(
+        EIP712_RAW_MEMBER_SHADOWED_BY_OTHER_FUNC)
+
+
+def test_bytes32_local_not_assigned_hash_still_flagged():
+    # `c` is a bytes32 local in the same function but bound to a plain cast, not
+    # a keccak/hash result — it does not pre-hash the `string` member, so the
+    # raw-member finding must still fire (acceptance is hash-verified).
+    assert "eip712-dynamic-member-unhashed" in _shapes(
+        EIP712_BYTES32_LOCAL_NOT_HASH)
+
+
 # --- #1905 finding 2: collision line under a multi-line signature -----------
 
 MULTILINE_SIG = """

@@ -70,19 +70,49 @@ _POST_MUT_RE = re.compile(r"([A-Za-z_]\w*)\s*(?:\+\+|--)")
 def _ternary_segments(stmt: str) -> list[tuple[int, str]]:
     """Split a statement into ternary-branch segments (offset-in-``stmt``, text).
 
-    ``?`` and ``:`` delimit the condition / then / else regions of a
-    ``cond ? then : else`` expression. The ``then`` and ``else`` branches are
-    mutually exclusive — only one executes — so a side effect on the same var in
-    two different branches (``cond ? a[i++] : b[i++]``) must **not** be counted
-    together. Each returned segment carries its start offset within *stmt* so the
-    reported line stays exact. A statement with no ternary yields a single
-    segment identical to the input.
+    A ``cond ? then : else`` expression has three regions, delimited by the ``?``
+    (condition | then) and its matching ``:`` (then | else). The ``then`` and
+    ``else`` branches are mutually exclusive — only one executes — so a side
+    effect on the same var in two different branches (``cond ? a[i++] : b[i++]``)
+    must **not** be counted together; splitting there keeps them apart.
+
+    Only *ternary* colons may split. A ``:`` that pairs with a preceding unmatched
+    ``?`` at the same bracket depth closes a ternary; every other colon —
+    Solidity named-call-argument / struct-initializer syntax (``g({a: x, b: y})``)
+    or a calldata-slice (``data[4:8]``) — is left in place. Splitting on those
+    would scatter a single argument list's side effects into separate segments and
+    hide a real double side effect (``g({a: i++, b: i++})``).
+
+    Each returned segment carries its start offset within *stmt* so the reported
+    line stays exact. A statement with no ternary yields a single segment
+    identical to the input.
     """
+    # Offsets of the delimiters that actually bound ternary regions: every ``?``
+    # (only ever a ternary in Solidity) and only those ``:`` that close a still-
+    # open ``?`` at the same bracket depth.
+    cut_points: list[int] = []
+    depth = 0                     # ()/[]/{} nesting depth
+    open_q: list[int] = []        # bracket depths of unmatched ``?``s
+    for i, ch in enumerate(stmt):
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            if depth > 0:
+                depth -= 1
+        elif ch == "?":
+            open_q.append(depth)
+            cut_points.append(i)
+        elif ch == ":":
+            if open_q and open_q[-1] == depth:
+                open_q.pop()
+                cut_points.append(i)
+            # otherwise a non-ternary colon (named arg / slice) — do not split
+
     segments: list[tuple[int, str]] = []
     start = 0
-    for m in re.finditer(r"[?:]", stmt):
-        segments.append((start, stmt[start:m.start()]))
-        start = m.end()
+    for cut in cut_points:
+        segments.append((start, stmt[start:cut]))
+        start = cut + 1
     segments.append((start, stmt[start:]))
     return segments
 

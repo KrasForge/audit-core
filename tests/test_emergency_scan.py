@@ -196,6 +196,56 @@ class TestAuthGuardRefinement:
         """
         assert "unprotected-pause" not in _shapes(src)
 
+    def test_reversed_msg_sender_equality_in_require_still_credited(self):
+        # #1502: the `owner == msg.sender` ordering, enforced in a require, is a
+        # real caller check and must keep the pause quiet.
+        src = """
+        contract C {
+            address owner;
+            function pause() external {
+                require(owner == msg.sender);
+                _pause();
+            }
+            function unpause() external onlyOwner { _unpause(); }
+        }
+        """
+        assert "unprotected-pause" not in _shapes(src)
+
+    def test_nonenforcing_msg_sender_equality_not_credited(self):
+        # #1502: a `msg.sender == owner` equality assigned to a bool and never
+        # enforced is NOT authorization -- `_pause()` runs unconditionally, so
+        # anyone can halt the protocol. The equality must be enforced inside a
+        # require() (or an if-revert `!=` shape) to count.
+        src = """
+        contract C {
+            address owner;
+            function pause() external {
+                bool isOwner = msg.sender == owner;
+                if (isOwner) {}
+                _pause();
+            }
+            function unpause() external onlyOwner { _unpause(); }
+        }
+        """
+        assert "unprotected-pause" in _shapes(src)
+
+    def test_msg_sender_equality_outside_require_not_credited(self):
+        # #1502: the equality living in a separate statement from the require
+        # (the require guards something unrelated) must not be credited across
+        # the `;` boundary.
+        src = """
+        contract C {
+            address owner;
+            function pause() external {
+                require(block.timestamp > 0);
+                bool isOwner = msg.sender == owner;
+                _pause();
+            }
+            function unpause() external onlyOwner { _unpause(); }
+        }
+        """
+        assert "unprotected-pause" in _shapes(src)
+
     def test_role_check_still_credited(self):
         src = """
         contract C {

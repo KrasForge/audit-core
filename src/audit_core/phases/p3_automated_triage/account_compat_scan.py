@@ -112,8 +112,16 @@ def find_account_compat_issues(
         # add an EIP-1271 ``isValidSignature`` path -- resolves every ecrecover
         # call at once, so N identical per-call findings would be pure noise.
         # Anchor to the first ecrecover occurrence.
+        # Detect ecrecover against the fully-stripped ``text`` (strings blanked)
+        # so a string-parked ``ecrecover(`` cannot fabricate the finding. But run
+        # the EIP-1271 suppression check against a strings-*preserved* variant:
+        # a real low-level fallback names the method only inside a selector string
+        # (``abi.encodeWithSignature("isValidSignature(bytes32,bytes)", h, sig)``),
+        # which the fully-stripped text would erase, causing a false positive.
+        # Comments are still stripped here, so a comment-only mention (or a bare
+        # ``EIP-1271`` token) still cannot suppress.
         m = _ECRECOVER.search(text)
-        if m and not _ERC1271.search(text):
+        if m and not _ERC1271.search(strip_noncode(raw, strings=False)):
             lineno = _line_of(text, m.start())
             snip = raw_lines[lineno - 1].strip()[:120] \
                 if lineno <= len(raw_lines) else ""

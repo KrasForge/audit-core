@@ -113,6 +113,39 @@ contract StubAccount {
 }
 """
 
+# Good: proper ERC-7739 defensive rehash. The account rebinds the hash by nesting
+# it under an EIP-712 type descriptor passed as a *string literal argument*
+# ("PersonalSign(bytes prefixed)"). _DOMAIN_BIND_RE keys off the PersonalSign /
+# TypedDataSign markers, which live only inside that string literal — so the
+# literal must survive comment stripping or the pass fakes a cross-account-replay
+# finding over code that actually binds the signature. (regression: strings=False)
+NESTED_REHASH_BOUND = """
+contract NestedRehashAccount {
+    address owner;
+    function isValidSignature(bytes32 hash, bytes calldata sig)
+        external view returns (bytes4)
+    {
+        bytes32 digest = _nestedRehash(hash, "PersonalSign(bytes prefixed)");
+        if (ECDSA.recover(digest, sig) == owner) return 0x1626ba7e;
+        return 0xffffffff;
+    }
+}
+"""
+
+# Good: same, using the TypedDataSign type descriptor as the string argument.
+TYPEDDATASIGN_REHASH_BOUND = """
+contract TypedRehashAccount {
+    address owner;
+    function isValidSignature(bytes32 hash, bytes calldata sig)
+        external view returns (bytes4)
+    {
+        bytes32 digest = _rehash(hash, "TypedDataSign(Contents contents)");
+        if (ECDSA.recover(digest, sig) == owner) return 0x1626ba7e;
+        return 0xffffffff;
+    }
+}
+"""
+
 
 def _shapes(src: str) -> set[str]:
     return {i.shape for i in find_account_sig_issues([("S.sol", src)])}
@@ -146,6 +179,19 @@ def test_comment_domain_binding_does_not_suppress_replay():
 def test_comment_recover_does_not_fabricate():
     # A ".recover(" reference living only in a comment must not raise a finding.
     assert _shapes(COMMENT_RECOVER) == set()
+
+
+def test_nested_rehash_string_binding_quiet():
+    # The ERC-7739 defensive rehash writes its EIP-712 type descriptor as a
+    # string-literal argument ("PersonalSign(...)"). That literal is the only
+    # account-binding evidence, so it must survive comment stripping — otherwise
+    # the pass fakes a cross-account-replay finding over correctly bound code.
+    assert _shapes(NESTED_REHASH_BOUND) == set()
+
+
+def test_typeddatasign_string_binding_quiet():
+    # Same, for the TypedDataSign type descriptor passed as a string argument.
+    assert _shapes(TYPEDDATASIGN_REHASH_BOUND) == set()
 
 
 def _repo(tmp_path: Path) -> Path:

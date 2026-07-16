@@ -1059,21 +1059,31 @@ def run_cross_referencing(
     extra_review: list[ExtraReviewTarget] = [
         ExtraReviewTarget(**e) for e in existing_extra
     ]
+    # Newly-added top-risk targets dedup against each other by *full path*, not
+    # stem: two distinct source units that merely share a basename
+    # (``core/Vault.sol`` vs ``periphery/Vault.sol``) must both survive. Folding
+    # each added stem back into ``tracked_stems`` collapsed them into one. (#1039)
+    added_top_risk_paths: set[str] = set()
     for trc in top_risk_contracts:
         contract = trc.get("target") or trc.get("contract", "")
         trc_reason = trc.get("rationale") or trc.get("reason", "")
         if not contract:
             continue
+        # Suppress against confirmed / suspicious / existing-extra by stem: those
+        # hold full paths while a top-risk ``contract`` is often a bare name or
+        # basename, so exact membership would let the same unit through. (#1039)
         stem = _basename_stem(contract)
         if stem and stem in tracked_stems:
+            continue
+        # Only skip an *exact-path* repeat among the newly-added top-risk targets.
+        if contract in added_top_risk_paths:
             continue
         extra_review.append(ExtraReviewTarget(
             file=contract,
             function="",
             reason=f"top-risk contract: {trc_reason}" if trc_reason else "top-risk contract",
         ))
-        if stem:
-            tracked_stems.add(stem)
+        added_top_risk_paths.add(contract)
 
     # ── build result ────────────────────────────────────────────────────
     notes = existing_notes

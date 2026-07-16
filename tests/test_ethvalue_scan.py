@@ -211,6 +211,30 @@ contract Sink {
 }
 """
 
+# The inline-assembly `call` opcode is present but its value (3rd) argument is a
+# literal 0, so NO ether leaves — the contract still locks ether. The ETH-out set
+# must be value-aware: a value-agnostic bare `call(` match (commit 9eac137)
+# wrongly treated this as an egress path and suppressed the finding.
+ASSEMBLY_CALL_ZERO_VALUE_NOT_EGRESS = """
+contract Sink {
+    receive() external payable {}
+    function ping(address t) external {
+        assembly { let ok := call(gas(), t, 0, 0, 0, 0, 0) }
+    }
+}
+"""
+
+# A function literally *named* `call` is not an ETH egress path. Matching a bare
+# `call(` token wrongly suppressed the locked-ether finding; the value-aware
+# ETH-out set (which needs gas, addr, then a non-zero value arg — three
+# comma-separated args) must not be fooled by a single-arg `call`-named function.
+FUNCTION_NAMED_CALL_NOT_EGRESS = """
+contract Sink {
+    receive() external payable {}
+    function call(uint256 x) external {}
+}
+"""
+
 
 def test_locked_ether_flagged():
     assert "locked-ether" in _shapes(LOCKED_ETHER)
@@ -249,6 +273,19 @@ def test_staticcall_opcode_is_not_egress():
 def test_valueless_high_level_call_is_not_egress():
     # `t.call("")` sends no value, so ether is still locked.
     assert "locked-ether" in _shapes(VALUELESS_HIGH_LEVEL_CALL)
+
+
+def test_zero_value_assembly_call_is_not_egress():
+    # `call(gas(), t, 0, ...)` forwards a literal-0 value, so no ether leaves and
+    # the contract still locks ether (guards the value-agnostic `call(` regression
+    # from commit 9eac137 that suppressed the finding).
+    assert "locked-ether" in _shapes(ASSEMBLY_CALL_ZERO_VALUE_NOT_EGRESS)
+
+
+def test_function_named_call_is_not_egress():
+    # A function *named* `call` is not an ETH egress; a bare `call(` token match
+    # wrongly suppressed the finding.
+    assert "locked-ether" in _shapes(FUNCTION_NAMED_CALL_NOT_EGRESS)
 
 
 # ── static-analysis output ──────────────────────────────────────────────────

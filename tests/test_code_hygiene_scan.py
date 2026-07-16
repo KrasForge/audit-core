@@ -249,6 +249,45 @@ def test_ternary_same_branch_still_flagged():
     assert issues[0].line == 4
 
 
+def test_named_argument_colon_does_not_split_statement():
+    """FN: named-argument / struct-initializer colons must not split a statement.
+
+    ``_ternary_segments`` split on *every* ``:``, so a named-argument call
+    ``g({a: i++, b: i++})`` was cut at its ``a:`` / ``b:`` separators and the two
+    ``i++`` landed in different segments — each looked like a single, innocent
+    side effect and the real double side effect (argument evaluation order is
+    unspecified) went unreported. Only ternary ``?:`` pairs may split, so the
+    whole argument list is analysed together and the hazard is flagged."""
+    src = (
+        "contract C {\n"
+        "    function f(uint256 i) external {\n"
+        "        g({a: i++, b: i++});\n"
+        "    }\n"
+        "    function g(uint256 a, uint256 b) internal {}\n"
+        "}\n"
+    )
+    issues = find_eval_order_issues([("C.sol", src)])
+    assert len(issues) == 1
+    assert issues[0].shape == "code-hygiene-eval-order"
+    # the double-increment statement is on line 3
+    assert issues[0].line == 3
+
+
+def test_named_argument_single_side_effect_stays_quiet():
+    """The colon-split fix must not over-flag: a named-argument list with only one
+    side effect (``i`` mutated once, every other arg an independent read) is not
+    evaluation-order dependent and stays quiet."""
+    src = (
+        "contract C {\n"
+        "    function f(uint256 i, uint256 j) external {\n"
+        "        g({a: i++, b: j});\n"
+        "    }\n"
+        "    function g(uint256 a, uint256 b) internal {}\n"
+        "}\n"
+    )
+    assert find_eval_order_issues([("C.sol", src)]) == []
+
+
 # ── part (a) — normalization of wrapped-tool lints ───────────────────────────
 
 def _wrapped_runs() -> list[StaticAnalysisRun]:

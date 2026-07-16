@@ -162,6 +162,40 @@ contract V is IERC7540 {
 }
 """
 
+# A convertToShares override whose OWN body reads a live global
+# (totalSupply()/totalAssets()) is itself live pricing. A claim that delegates
+# to it must still raise `price-at-claim`. The pre-fix file-wide "any override
+# present" flag downgraded every claim to a global-only regex, so a claim that
+# only *calls* convertToShares (with the live reads hidden inside the override)
+# produced ZERO findings — a fix-introduced false negative.
+LIVE_OVERRIDE = """
+contract V is IERC7540 {
+    mapping(address => uint256) claimableDepositRequest;
+    function convertToShares(uint256 a) public view returns (uint256) {
+        return a * totalSupply() / totalAssets();
+    }
+    function deposit(uint256 assets, address controller) public returns (uint256 shares) {
+        require(msg.sender == controller);
+        claimableDepositRequest[controller] -= assets;
+        shares = convertToShares(claimableDepositRequest[controller]);
+        _mint(controller, shares);
+    }
+}
+"""
+
+# Isolation control (B): the same totalSupply()/totalAssets() pricing inlined
+# directly into the claim body (no override anywhere) must fire — the plain
+# live-pricing baseline.
+LIVE_INLINE = """
+contract V is IERC7540 {
+    mapping(address => uint256) claimableDepositRequest;
+    function deposit(uint256 assets, address controller) public returns (uint256 shares) {
+        require(msg.sender == controller);
+        shares = claimableDepositRequest[controller] * totalSupply() / totalAssets();
+    }
+}
+"""
+
 # An `isOperator` token that lives only in a comment must not be mistaken for a
 # real authorization check — the claim below has no actual auth.
 COMMENT_AUTH = """
@@ -198,6 +232,22 @@ def test_price_at_claim_live_global_still_flags_when_overridden():
     # totalSupply()/totalAssets() cannot be overridden to a request-time rate, so
     # they remain a live-pricing signal even when convertTo* is overridden.
     assert "price-at-claim" in _shapes(OVERRIDE_BUT_GLOBAL)
+
+
+def test_price_at_claim_fires_when_override_reads_live_global():
+    # #1894 regression: an override whose own body reads totalSupply()/
+    # totalAssets() is itself live pricing, so a claim that delegates to it must
+    # still fire. The pre-fix file-wide override flag downgraded to a global-only
+    # regex on the (globals-free) claim body and produced ZERO findings — a
+    # fix-introduced false negative. The suppression must key on whether the
+    # override body reads a live global, not merely on the override's presence.
+    assert "price-at-claim" in _shapes(LIVE_OVERRIDE)
+
+
+def test_price_at_claim_inline_live_pricing_baseline():
+    # Isolation control (B): the same live pricing inlined into the claim body
+    # (no override) is the plain baseline and must always fire.
+    assert "price-at-claim" in _shapes(LIVE_INLINE)
 
 
 def test_price_at_claim_is_advisory_confidence():

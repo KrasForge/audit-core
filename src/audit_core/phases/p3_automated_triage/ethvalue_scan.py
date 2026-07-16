@@ -22,17 +22,23 @@ _RECEIVE_RE = re.compile(r"\breceive\s*\(\s*\)\s*external\s+payable")
 _FALLBACK_PAYABLE_RE = re.compile(r"\bfallback\s*\([^)]*\)[^;{}]*\bpayable\b")
 # Sends ETH out. Beyond the high-level `.transfer` / `.send` / `.call{value:…}`
 # and `selfdestruct`, a contract can also pay ETH out via the inline-assembly
-# `call` / `callcode` opcode (value is the 3rd argument — a bare `call(` not
-# preceded by a member `.`, which also skips `staticcall` / `delegatecall`) or a
-# library helper (SafeTransferLib.safeTransferETH & friends, OpenZeppelin
-# Address.sendValue / functionCallWithValue). Missing these egress paths would
-# falsely report the contract as locking ether.
+# `call` / `callcode` opcode or a library helper (SafeTransferLib.safeTransferETH
+# & friends, OpenZeppelin Address.sendValue / functionCallWithValue). Missing
+# these egress paths would falsely report the contract as locking ether.
+#
+# The opcode alternation is *value-aware*: `call`/`callcode` forwards ether only
+# when its 3rd (value) argument is non-zero, so we require the two preceding
+# comma-separated args (gas, addr) and reject a literal `0` value. This keeps a
+# zero-value `call(gas(), to, 0, …)` (no ether moves) and a plain function
+# *named* `call(x)` (a single, non-value arg) from masquerading as egress, while
+# `(?<![.\w])` still skips a member `.call` and the `staticcall`/`delegatecall`
+# opcodes, none of which are a bare value-forwarding `call`.
 _ETH_OUT_RE = re.compile(
     r"\.\s*transfer\s*\("
     r"|\.\s*send\s*\("
     r"|\.\s*call\s*\{[^}]*value"
     r"|selfdestruct\s*\("
-    r"|(?<!\.)\bcall(?:code)?\s*\("
+    r"|(?<![.\w])call(?:code)?\s*\(\s*[^,]+,\s*[^,]+,(?!\s*0[\s,)])"
     r"|(?:safeTransferETH|forceSafeTransferETH|safeTransferAllETH"
     r"|sendValue|functionCallWithValue)\s*\(")
 

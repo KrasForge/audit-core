@@ -51,8 +51,51 @@ def test_named_uint64var_operand_quiet():
 
 
 def test_nested_widening_cast_quiet():
-    # uint128(uint64(v)) re-widens the inner cast; the outer cast is not a downcast.
-    assert _shapes("uint128 x = uint128(uint64(v));") == set()
+    # uint128(uint64(v)) re-widens: the outer cast is not a downcast, and with v
+    # declared uint64 the inner uint64(v) is same-width -- so the line stays quiet.
+    src = (
+        "contract C {\n"
+        "    uint64 v;\n"
+        "    function f() external { uint128 x = uint128(uint64(v)); }\n"
+        "}\n"
+    )
+    assert _shapes(src) == set()
+
+
+def test_nested_inner_downcast_of_wide_var_flags():
+    # Regression: in uint128(uint64(big)) the *inner* uint64 cast truncates a
+    # uint256 down to 64 bits. The whole-token operand capture consumed `uint64`,
+    # so finditer skipped past the inner cast and it went unreported (0 findings);
+    # the non-consuming lookahead re-scans it. The outer uint128 cast stays
+    # suppressed as re-widening -> exactly one finding (the inner), not two.
+    src = (
+        "contract C {\n"
+        "    uint256 big;\n"
+        "    function f() external { uint128 y = uint128(uint64(big)); }\n"
+        "}\n"
+    )
+    assert _shapes(src) == {"unsafe-downcast"}
+    assert _count(src) == 1
+
+
+def test_nested_inner_downcast_signed_variant_flags():
+    # Same defect for the signed int128(int64(big)) form.
+    src = (
+        "contract C {\n"
+        "    int256 big;\n"
+        "    function f() external { int128 y = int128(int64(big)); }\n"
+        "}\n"
+    )
+    assert _shapes(src) == {"unsafe-downcast"}
+    assert _count(src) == 1
+
+
+def test_nested_inner_cast_unresolved_operand_flags():
+    # Policy consistency (cf. test_unresolved_operand_still_flags): an inner cast
+    # whose operand width is unresolved is reported just like a top-level one, now
+    # that the inner cast is actually visited. Previously the consumed `uint64`
+    # token hid this narrowing cast entirely.
+    assert "unsafe-downcast" in _shapes("uint128 x = uint128(uint64(v));")
 
 
 def test_same_width_declared_operand_quiet():

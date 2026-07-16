@@ -30,17 +30,19 @@ _PAUSE_NAME_RE = re.compile(
     re.IGNORECASE)
 _PAUSE_EFFECT_RE = re.compile(r"\b_pause\s*\(|\bpaused\s*=\s*true\b|\b_paused\s*=\s*true\b")
 # A real caller check: an `onlyX` auth modifier / role-check helper, an equality
-# against msg.sender (require the caller to BE a principal), or a `!=` against a
-# *privileged* principal. A bare msg.sender read in a require -- a balance check
-# (`balances[msg.sender] >= x`) -- is NOT authorization, and neither is the mere
-# word `authorized`. (#1023)
+# against msg.sender *enforced inside a require()* (require the caller to BE a
+# principal), or a `!=` against a *privileged* principal (the if-revert shape).
+# A bare msg.sender read in a require -- a balance check
+# (`balances[msg.sender] >= x`) -- is NOT authorization, and neither is a
+# non-enforcing `bool isOwner = msg.sender == owner` whose result is never acted
+# on, nor the mere word `authorized`. (#1023, #1502)
 _PRIV_PRINCIPAL = (
     r"owner|admin|governance|governor|guardian|pauser|operator|controller"
     r"|manager|authoriz|role")
 _AUTH_GUARD_RE = re.compile(
     r"onlyOwner|onlyRole|onlyAdmin|onlyGovernance|onlyGuardian|onlyPauser|"
     r"onlyAuthorized|hasRole|_checkRole|_checkOwner|"
-    r"msg\.sender\s*==|==\s*msg\.sender|"
+    r"require\s*\([^;{]*(?:msg\.sender\s*==|==\s*msg\.sender)|"
     rf"msg\.sender\s*!=\s*[\w.]*(?:{_PRIV_PRINCIPAL})|"
     rf"(?:{_PRIV_PRINCIPAL})[\w.]*\s*!=\s*msg\.sender",
     re.IGNORECASE)

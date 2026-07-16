@@ -469,6 +469,44 @@ class TestRunCrossReferencing:
         extra_files = [e.file for e in result.extraReviewTargets]
         assert "src/Vault.sol" not in extra_files
 
+    def test_extra_review_distinct_paths_same_basename(self, tmp_path):
+        """Two distinct top-risk source units that merely share a basename stem
+        must BOTH become extra review targets — dedup among newly-added
+        top-risk targets is by full path, not stem. (#1039 regression)"""
+        triage = _triage_dict()
+        as_data = {"attackSurface": [
+            {"target": "core/Vault.sol", "rationale": "core vault"},
+            {"target": "periphery/Vault.sol", "rationale": "periphery vault"},
+        ]}
+        result = run_cross_referencing(triage, {}, as_data, {}, output_dir=tmp_path)
+        files = [e.file for e in result.extraReviewTargets]
+        assert "core/Vault.sol" in files
+        assert "periphery/Vault.sol" in files
+        assert len(result.extraReviewTargets) == 2
+
+    def test_extra_review_exact_path_repeat_deduped(self, tmp_path):
+        """An identical top-risk path listed twice collapses to one target."""
+        triage = _triage_dict()
+        as_data = {"attackSurface": [
+            {"target": "core/Vault.sol", "rationale": "a"},
+            {"target": "core/Vault.sol", "rationale": "b"},
+        ]}
+        result = run_cross_referencing(triage, {}, as_data, {}, output_dir=tmp_path)
+        files = [e.file for e in result.extraReviewTargets]
+        assert files.count("core/Vault.sol") == 1
+
+    def test_extra_review_bare_name_deduped_against_confirmed(self, tmp_path):
+        """Original #1039 fix preserved: a bare-name top-risk contract still
+        dedups against a confirmed lead's full path by basename stem."""
+        triage = _triage_dict(
+            confirmed=[_confirmed(file="src/Vault.sol")],
+        )
+        as_data = {"topRiskContracts": [{"contract": "Vault", "reason": "holds funds"}]}
+        result = run_cross_referencing(triage, {}, as_data, {}, output_dir=tmp_path)
+        extra_files = [e.file for e in result.extraReviewTargets]
+        assert "Vault" not in extra_files
+        assert result.extraReviewTargets == []
+
     def test_existing_extra_carried_forward(self, tmp_path):
         triage = _triage_dict(
             extra=[{"file": "src/Old.sol", "function": "foo", "reason": "existing"}],

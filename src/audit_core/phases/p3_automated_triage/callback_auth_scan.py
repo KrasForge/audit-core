@@ -38,10 +38,12 @@ callback's applied-modifier and called-helper bodies are inlined (they run in
 the same ``msg.sender`` context) before the guard regexes run, so
 ``_checkCaller();`` or an ``onlyTrustedSource`` modifier whose body compares
 ``msg.sender`` no longer reads as unguarded. Resolution is **scoped to the
-callback's own contract** (plus ambient library / file-level free functions,
-which also run in the caller's ``msg.sender`` context) — a same-named helper or
-modifier defined in a *different* contract in the same file is not credited, so a
-guard never crosses a contract boundary.
+callback's own contract** — its own members, the members it *inherits* from its
+same-file base contracts (parsed from the ``is Base1, Base2`` clause), and
+ambient library / file-level free functions, which also run in the caller's
+``msg.sender`` context. A same-named helper or modifier defined in an *unrelated*
+contract in the same file (not a base the callback's contract inherits) is not
+credited, so a guard never crosses a non-inheritance contract boundary.
 
 A guard reached only through a ``this.foo()`` self-call is **not** credited: the
 self-call runs with ``msg.sender == address(this)``, so such a check does not
@@ -49,10 +51,11 @@ authenticate the original caller — the callback reads as unguarded (correctly)
 
 Known v1 blind spots (documented, not bugs): a guard delegated to a helper or
 library defined in an **imported** file whose source is not in the analysed set
-(a helper / modifier in the callback's *own* contract, and a library or
-file-level free function anywhere in the same file, are inlined; a guard
-*inherited* from a base contract is not; the named ``CallbackValidation``
-periphery helper is special-cased); and the *semantic* correctness of a guard —
+(a helper / modifier in the callback's *own* contract or in a **same-file base
+contract** it inherits, and a library or file-level free function anywhere in the
+same file, are inlined; a guard inherited from a base contract whose source is in
+an imported, unanalysed file is not; the named ``CallbackValidation`` periphery
+helper is special-cased); and the *semantic* correctness of a guard —
 that it checks against the **right** pool / lender address, not merely *some*
 address, and with the right comparator — stays manual review.
 """
@@ -84,11 +87,17 @@ _CALL_TOK_RE = re.compile(r"\b(\w+)\s*\(")
 # original caller and must not be inlined as a guard.
 _THIS_PREFIX_RE = re.compile(r"\bthis\s*\.\s*$")
 # A contract-like construct header. Guard resolution is scoped to the construct
-# that *contains* a callback (so a same-named helper / modifier in a different
+# that *contains* a callback (so a same-named helper / modifier in an *unrelated*
 # contract in the same file is never credited to it); ``library`` bodies and
 # file-level free functions stay ambient — they run in the caller's
-# ``msg.sender`` context, so their guard is real from any contract.
-_SCOPE_RE = re.compile(r"\b(?:abstract\s+)?(contract|library|interface)\s+\w+")
+# ``msg.sender`` context, so their guard is real from any contract. The name is
+# captured so a contract's ``is Base1, Base2`` clause can be resolved to its
+# same-file base contracts, whose inherited members *are* credited.
+_SCOPE_RE = re.compile(
+    r"\b(?:abstract\s+)?(contract|library|interface)\s+(\w+)")
+# Base-contract identifiers in an ``is Base1, Base2(arg)`` inheritance clause.
+_IS_KW_RE = re.compile(r"\bis\b")
+_IDENT_RE = re.compile(r"[A-Za-z_$]\w*")
 
 # Flash-loan receiver callbacks that carry an ``initiator`` the receiver must
 # bind to itself (ERC-3156 onFlashLoan, Aave executeOperation).
@@ -211,18 +220,55 @@ def _all_defs(text: str) -> dict[str, str]:
     return defs
 
 
-def _scope_spans(text: str) -> list[tuple[str, int, int]]:
-    """``(kind, body_start, body_end)`` for each top-level contract / library /
-    interface, where ``body_start`` is the offset just after the opening ``{`` and
-    ``body_end`` the offset of the matching ``}``.
+def _strip_parens(s: str) -> str:
+    """Drop every parenthesised group (constructor-argument lists in an
+    inheritance clause) so their identifiers aren't mistaken for base names and
+    their commas don't split the base list."""
+    out: list[str] = []
+    depth = 0
+    for ch in s:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            if depth > 0:
+                depth -= 1
+        elif depth == 0:
+            out.append(ch)
+    return "".join(out)
+
+
+def _parse_bases(header: str) -> list[str]:
+    """Base-contract names from a contract header's ``is Base1, Base2(arg)``
+    clause. *header* is the text between the contract name and its opening brace;
+    an empty list means no inheritance clause.
+    """
+    m = _IS_KW_RE.search(header)
+    if not m:
+        return []
+    bases: list[str] = []
+    for part in _strip_parens(header[m.end():]).split(","):
+        ids = _IDENT_RE.findall(part)
+        if ids:
+            bases.append(ids[0])
+    return bases
+
+
+def _scope_spans(text: str) -> list[tuple[str, str, list[str], int, int]]:
+    """``(kind, name, bases, body_start, body_end)`` for each top-level contract /
+    library / interface, where ``body_start`` is the offset just after the opening
+    ``{``, ``body_end`` the offset of the matching ``}``, and ``bases`` the names
+    in the header's ``is ...`` inheritance clause (empty for library / interface
+    or a contract with no bases).
 
     Guard resolution is scoped per contract using these spans so a helper /
-    modifier of the same name in a *different* contract is not cross-credited.
-    Constructs do not nest in Solidity, so a header whose start falls inside an
-    already-captured body is a stray keyword and is skipped; an unbalanced body
-    (truncated source) is dropped and left to the whole-file fallback.
+    modifier of the same name in an *unrelated* contract is not cross-credited;
+    the ``bases`` let a contract still pull in members it *inherits* from a
+    same-file base contract. Constructs do not nest in Solidity, so a header whose
+    start falls inside an already-captured body is a stray keyword and is skipped;
+    an unbalanced body (truncated source) is dropped and left to the whole-file
+    fallback.
     """
-    spans: list[tuple[str, int, int]] = []
+    spans: list[tuple[str, str, list[str], int, int]] = []
     last_end = 0
     for m in _SCOPE_RE.finditer(text):
         if m.start() < last_end:
@@ -230,6 +276,7 @@ def _scope_spans(text: str) -> list[tuple[str, int, int]]:
         brace = text.find("{", m.end())
         if brace == -1:
             continue
+        bases = _parse_bases(text[m.end():brace]) if m.group(1) == "contract" else []
         depth, j = 0, brace
         while j < len(text):
             if text[j] == "{":
@@ -241,12 +288,14 @@ def _scope_spans(text: str) -> list[tuple[str, int, int]]:
             j += 1
         if depth != 0:
             continue
-        spans.append((m.group(1), brace + 1, j))
+        spans.append((m.group(1), m.group(2), bases, brace + 1, j))
         last_end = j + 1
     return spans
 
 
-def _ambient_defs(text: str, spans: list[tuple[str, int, int]]) -> dict[str, str]:
+def _ambient_defs(
+    text: str, spans: list[tuple[str, str, list[str], int, int]],
+) -> dict[str, str]:
     """``name -> body`` for the *ambient* scope: library definitions plus
     file-level free functions, both of which run in the caller's ``msg.sender``
     context and so may legitimately hold a callback's guard from any contract.
@@ -256,13 +305,40 @@ def _ambient_defs(text: str, spans: list[tuple[str, int, int]]) -> dict[str, str
     contract / interface members — those are resolved per contract instead.
     """
     masked = list(text)
-    for kind, start, end in spans:
+    for kind, _name, _bases, start, end in spans:
         if kind == "library":
             continue
         for i in range(start, end):
             if masked[i] != "\n":
                 masked[i] = " "
     return _all_defs("".join(masked))
+
+
+def _inherited_defs(
+    name: str, base_map: dict[str, list[str]], own_defs: dict[str, dict[str, str]],
+) -> dict[str, str]:
+    """``name -> body`` for a contract's own members merged with those it inherits
+    from its transitive **same-file** base contracts, so a guard delegated to an
+    inherited modifier / helper is inlined. Bases outside the analysed file (not
+    in ``own_defs``) are skipped — a documented blind spot. A derived contract's
+    own definition overrides a same-named base member (Solidity override
+    semantics), so the empty override of a guarded base helper reads as unguarded.
+    """
+    seen: set[str] = set()
+    order: list[str] = []
+    stack = [name]
+    while stack:
+        n = stack.pop()
+        if n in seen or n not in own_defs:
+            continue
+        seen.add(n)
+        order.append(n)
+        stack.extend(base_map.get(n, ()))
+    merged: dict[str, str] = {}
+    # Merge bases first, the contract itself last, so own defs win on collision.
+    for n in reversed(order):
+        merged.update(own_defs[n])
+    return merged
 
 
 def _local_calls(text: str, defs: dict[str, str]) -> list[str]:
@@ -334,19 +410,30 @@ def find_callback_auth_issues(
             continue
         spans = _scope_spans(text)
         # Each contract is scanned as its own scope: a callback resolves a
-        # delegated guard against its own members plus the ambient (library /
-        # free-function) defs, so a same-named helper in another contract cannot
-        # be cross-credited. If no contract header parses (unusual / truncated
-        # source), fall back to the whole file as one scope with file-wide defs.
-        regions = [(s, e) for kind, s, e in spans if kind == "contract"]
-        if regions:
+        # delegated guard against its own members, the members it *inherits* from
+        # its same-file base contracts, and the ambient (library / free-function)
+        # defs — so a same-named helper in an *unrelated* contract cannot be
+        # cross-credited, while an inherited modifier / helper still is. If no
+        # contract header parses (unusual / truncated source), fall back to the
+        # whole file as one scope with file-wide defs.
+        contracts = [(name, bases, s, e)
+                     for kind, name, bases, s, e in spans if kind == "contract"]
+        if contracts:
             ambient = _ambient_defs(text, spans)
+            base_map = {name: bases for name, bases, _s, _e in contracts}
+            own_defs = {name: _all_defs(text[s:e])
+                        for name, _bases, s, e in contracts}
+            regions = [(name, s, e) for name, _bases, s, e in contracts]
         else:
-            regions = [(0, len(text))]
             ambient = {}
-        for body_start, body_end in regions:
+            base_map = {}
+            own_defs = {}
+            regions = [(None, 0, len(text))]
+        for cname, body_start, body_end in regions:
             region = text[body_start:body_end]
-            defs = {**ambient, **_all_defs(region)}
+            local = (_inherited_defs(cname, base_map, own_defs)
+                     if cname is not None else _all_defs(region))
+            defs = {**ambient, **local}
             base_line = _line_of(text, body_start)
             for name, body, local_line in _func_bodies(region):
                 if name not in _ALL_CBS:
