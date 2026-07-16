@@ -607,6 +607,47 @@ async def value_flow_scan(
 
 
 @mcp.tool()
+async def value_flow_completeness(
+    repo: str,
+    output_dir: str | None = None,
+    skip_tools: bool = False,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 1.2.4 — Negative-space value-flow analysis: what should move but can't.
+
+    Code-reading and detectors find what is *present*; this finds what should be
+    present but isn't — the missing-mechanism class that leaves no trace (LEND
+    H-2, a `protocolReward` credited with no withdrawal). Builds a value-flow
+    graph over value-holding storage across the whole in-scope source, enumerates
+    each node's inflows vs outflows, and flags: a sink credited with no reachable
+    drain anywhere (cross-contract), a toggle lock set but never cleared, and a
+    private value mapping written but never read (mis-keyed dead write). Consumes
+    expected-policies.json (#1979) to suppress deliberate sinks (burn/donation).
+    A map/artifact, not a static-analysis finding (the p3 stuck_value_scan owns the
+    line-level finding), so no double-report. Writes
+    p1_fingerprinting/value-flow-completeness.json. (#1980)
+    """
+    from audit_core.phases.p1_fingerprinting.value_flow_completeness import (
+        run_value_flow_completeness,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p1 = o / "p1_fingerprinting"
+    scope = _upstream(o, "p0_scoping", "scope.json")
+    expected_policies = _upstream(o, "p2_threat_modeling", "expected-policies.json")
+    result = run_value_flow_completeness(
+        r,
+        scope=scope or None,
+        expected_policies=expected_policies or None,
+        output_dir=p1,
+        skip_tools=skip_tools,
+    )
+    return await _write_and_return(
+        p1 / "value-flow-completeness.json", result, ctx,
+    )
+
+
+@mcp.tool()
 async def fork_delta(
     repo: str,
     output_dir: str | None = None,
@@ -4322,6 +4363,7 @@ _ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
     "skeleton.json": ("p1_fingerprinting", "Signature-level source skeleton (function bodies elided)"),
     "actors.json": ("p1_fingerprinting", "Actors: privileged roles, auth model"),
     "value-flow.json": ("p1_fingerprinting", "Value flow: token surface, custody, fees, MEV"),
+    "value-flow-completeness.json": ("p1_fingerprinting", "Value-flow completeness (negative-space): sinks with no drain, locks never cleared, write-only mappings — the missing-mechanism class (#1980)"),
     "attack-surface.json": ("p1_fingerprinting", "Attack surface: dependencies, lifecycle, coverage"),
     "recon.json": ("p1_fingerprinting", "Recon: past audits, exploits, spec-drift, git history"),
     "threat-model.json": ("p2_threat_modeling", "Threat model: trust boundaries, risk clusters, hypotheses"),

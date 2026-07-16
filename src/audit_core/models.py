@@ -1119,6 +1119,45 @@ class ValueFlow(_Artefact):
     signatureSemantics: SignatureSemantics = field(default_factory=SignatureSemantics)
 
 
+# ── value-flow-completeness.json ────────────────────────────────────────────
+#
+# Negative-space (missing-mechanism) analysis: the defect is the *absence* of a
+# required mechanism. Every other pass reads the code that exists; there is
+# nothing to read for an absent payout function, so a value sink with no drain
+# leaves no trace. This artefact builds a value-flow graph over value-holding
+# storage, enumerates each node's inflows vs outflows across the whole contract
+# set, and flags the gaps — a sink with no drain, a lock set but never cleared, a
+# value mapping written but never read. The intent signal from expected-policies
+# (#1979) suppresses deliberate sinks (burn / permanent donation). (#1980)
+
+
+@dataclass
+class NegativeSpaceFinding:
+    id: str = ""
+    # sink-no-drain | lock-never-cleared | write-only-mapping
+    template: str = ""
+    node: str = ""            # the value-holding storage variable
+    contract: str = ""
+    file: str = ""
+    line: int = 0
+    inflows: list[str] = field(default_factory=list)   # file:function that credit it
+    outflows: list[str] = field(default_factory=list)  # file:function that drain it
+    severity: str = "medium"
+    confidence: str = "low"
+    intentSuppressed: bool = False   # a policy marks this an intentional sink
+    rationale: str = ""
+
+
+@dataclass
+class ValueFlowCompleteness(_Artefact):
+    status: str = "run"
+    nodesAnalyzed: int = 0
+    findingCount: int = 0
+    findings: list[NegativeSpaceFinding] = field(default_factory=list)
+    suppressed: list[NegativeSpaceFinding] = field(default_factory=list)
+    notes: str = ""
+
+
 # ── attack-surface.json ────────────────────────────────────────────────────
 
 @dataclass

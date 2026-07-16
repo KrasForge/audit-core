@@ -4,7 +4,7 @@
 
 Call `set_phase("p1")` first. **Run every tool below whose precondition the target meets** — route by what p1 fingerprinting and the p2 threat model found (protocol category, ERCs, upgrade model, cross-chain/bridge surface, oracle/AMM usage). A tool is left unrun only when it is genuinely **N/A** for the target (record why) or its external binary is **absent** (it no-ops with a `skippedReason`). Close the phase by reconciling **run / N/A / skipped**. Lead: `fingerprint-analyst` · command: `/fingerprint`.
 
-## MCP tools (30)
+## MCP tools (31)
 
 - [ ] `abi_fingerprint` — Phase 1.3.3 — ABI-level fingerprinting for known vulnerability patterns.
 - [ ] `bytecode_arch_viz` — Phase 1.7.3 — Bytecode-level CFGs and decompilation.
@@ -34,6 +34,7 @@ Call `set_phase("p1")` first. **Run every tool below whose precondition the targ
 - [ ] `surface_scan` — Phase 1.2.1 — Protocol category, scope, ERCs, nSLOC, inheritance.
 - [ ] `test_scan` — Phase 1.2.5 — Existing test suite analysis, coverage baseline.
 - [ ] `token_compatibility_matrix` — Phase 1.2.6 — Per-function token weird-behaviour compatibility matrix.
+- [ ] `value_flow_completeness` — Phase 1.2.4 — Negative-space value-flow analysis: what should move but can't.
 - [ ] `value_flow_scan` — Phase 1.2.3 — Token surface, custody, fees, MEV exposure.
 - [ ] `zk_provenance` — Phase 1.9 — ZK verifier-key / ceremony provenance (taxonomy 16.6).
 

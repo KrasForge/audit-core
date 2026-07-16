@@ -922,6 +922,43 @@ def _cmd_value_flow_scan(args: argparse.Namespace) -> None:
     _emit(out_path, vf.to_dict(), markdown=getattr(args, "markdown", False))
 
 
+def _cmd_value_flow_completeness(args: argparse.Namespace) -> None:
+    from audit_core.phases.p1_fingerprinting.value_flow_completeness import (
+        run_value_flow_completeness,
+    )
+
+    repo = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    output_dir = args.output_dir
+    if output_dir is None:
+        output_dir = repo / DEFAULT_OUTPUT_DIR
+    output_dir = output_dir.resolve()
+
+    scope = _load_json(
+        args.scope, output_dir / "p0_scoping" / "scope.json",
+        repo / "scope.json", "scope.json",
+    )
+    expected_policies = _load_json(
+        args.expected_policies,
+        output_dir / "p2_threat_modeling" / "expected-policies.json",
+        None, "expected-policies.json",
+    )
+    p1 = output_dir / "p1_fingerprinting"
+    result = run_value_flow_completeness(
+        repo,
+        scope=scope or None,
+        expected_policies=expected_policies or None,
+        output_dir=p1,
+        skip_tools=getattr(args, "skip_tools", False),
+    )
+    p1.mkdir(parents=True, exist_ok=True)
+    _emit(
+        p1 / "value-flow-completeness.json", result,
+        markdown=getattr(args, "markdown", False),
+    )
+
+
 def _cmd_fork_delta(args: argparse.Namespace) -> None:
     from audit_core.phases.p1_fingerprinting.fork_delta import (
         boost_files_from_artefacts,
@@ -6070,6 +6107,26 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help="Skip external tools (slither call-graph)",
     )
     p_vf.set_defaults(func=_cmd_value_flow_scan)
+
+    # ── 1.2.4 value-flow-completeness ───────────────────────────────────
+    p_vfc = sub.add_parser(
+        "value-flow-completeness",
+        aliases=["vfc"],
+        help="Phase 1.2.4 — negative-space value-flow: sinks with no drain, "
+             "locks never cleared, write-only mappings → value-flow-completeness.json",
+    )
+    p_vfc.add_argument("repo", type=Path, help="Path to the target repository")
+    p_vfc.add_argument("--scope", type=Path, default=None)
+    p_vfc.add_argument(
+        "--expected-policies", type=Path, default=None, dest="expected_policies",
+    )
+    p_vfc.add_argument("--markdown", action="store_true")
+    p_vfc.add_argument("--skip-tools", action="store_true", dest="skip_tools")
+    p_vfc.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_vfc.set_defaults(func=_cmd_value_flow_completeness)
 
     # ── 1.3.6 fork-delta ────────────────────────────────────────────────
     p_fd = sub.add_parser(

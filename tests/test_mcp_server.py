@@ -60,7 +60,8 @@ def test_all_tools_registered() -> None:
         "effort_estimate", "deployment_set", "sbom",
         "engagement_terms", "intake",
         "environment_setup", "skeleton", "surface_scan", "control_plane_scan",
-        "value_flow_scan", "dependency_scan", "test_scan", "doc_recon",
+        "value_flow_scan", "value_flow_completeness",
+        "dependency_scan", "test_scan", "doc_recon",
         "metadata_fingerprint", "selector_fingerprint", "abi_fingerprint",
         "structural_fingerprint", "similarity_fingerprint",
         "fork_delta",
@@ -199,7 +200,7 @@ def test_artifact_map_completeness() -> None:
     assert "incentive-simulation.json" in _ARTIFACT_MAP
     assert "adversary-hypotheses.json" in _ARTIFACT_MAP
     assert "skeleton.json" in _ARTIFACT_MAP
-    assert len(_ARTIFACT_MAP) == 76
+    assert len(_ARTIFACT_MAP) == 77
 
 
 def test_read_artifact_unknown() -> None:
@@ -761,7 +762,7 @@ def test_list_artifacts_tool(tmp_path: Path) -> None:
         loop.close()
         data = json.loads(result[0].text)
         assert "artifacts" in data
-        assert len(data["artifacts"]) == 76
+        assert len(data["artifacts"]) == 77
         # All should show exists=False on empty dir
         assert all(a["exists"] is False for a in data["artifacts"])
         # Check structure
