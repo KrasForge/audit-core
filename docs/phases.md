@@ -62,6 +62,19 @@ terse-return env vars, and the `.mcp.json` knobs are catalogued in
 - **Graceful degradation is the contract.** Every tool no-ops with a `skippedReason` when
   its external binary is absent. A skipped tool is normal — surface it and keep going;
   run `/doctor` (`tools_report`) first to set expectations.
+- **Run the full applicable surface each phase (completeness).** Within a phase, do **not**
+  cherry-pick the load-bearing tools named by the slash command — run *every* tool the phase
+  exposes that **applies to this target**, then account for the rest. The command names only
+  the load-bearing few; the full set is the phase's tool table below (and `set_phase("pN")` +
+  `list_tool_groups` enumerate it live). "Applies" = the tool's precondition holds for the
+  target — route by what p1 fingerprinting and the p2 threat model found (protocol category,
+  ERCs/token standards, upgrade model, cross-chain/bridge surface, oracle/AMM usage, …). For
+  **p3**, `scan_all` runs every source-level scanner at once — prefer it over hand-picking a
+  handful. A tool is legitimately *not* run only when (a) it is genuinely N/A for the target
+  (record why), or (b) its external binary is absent (it no-ops with a `skippedReason` — the
+  degradation contract, not a choice). **Close each phase by reconciling its surface:** tools
+  run, tools N/A (with reason), tools skipped (missing binary) — so "didn't run" is always a
+  recorded decision, never an oversight.
 - **Subagents keep the main thread lean.** Each phase has a **lead** that fans out to
   **domain specialists** (in parallel where independent) and synthesizes their output in
   its own isolated context, returning a concise result. The slash commands delegate to

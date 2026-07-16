@@ -30,4 +30,6 @@ Fan out to the Phase 2 specialists (in parallel), then synthesize into the threa
 - `invariant-deriver` — the concrete, checkable properties
 - `attack-tree-builder` — objectives → paths → leaf preconditions
 
+**Completeness:** run the core p2 tools plus **every conditional lane the fingerprint triggers** (cross-chain/messaging, state-machine, config-interaction — see the p2 table in `docs/phases.md`), not just the base set. A lane is skipped only when its surface is genuinely absent from the target (record which and why). Reconcile run / N/A / skipped before you synthesize.
+
 The full Phase 2 playbook is in `docs/phases.md`.

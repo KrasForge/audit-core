@@ -88,10 +88,22 @@ slash commands intentionally name only the load-bearing tools.
 ## Working with the tool surface
 
 - **195 MCP tools + 197 core CLI subcommands** (plus per-ecosystem pack
-  subcommands; 350 counting packs). Don't enumerate them — pick by phase.
+  subcommands; 350 counting packs). Pick the *phase* by where you are, then within
+  that phase run the **full applicable surface** — don't hand-pick a favourite few.
   Every source-level detector is a `*_scan` MCP tool / `*-scan` CLI subcommand
   that folds into `p3_automated_triage/static-analysis.json`; `scan_all` runs
   them all at once.
+- **Completeness contract — run every tool that applies, each phase.** The slash
+  commands and the tables above name only the *load-bearing* tools; each phase
+  exposes more. Enumerate a phase's full set with `set_phase("pN")` +
+  `list_tool_groups` (and the phase's tool table in `docs/phases.md`) and run
+  **every tool whose precondition the target meets** — route by protocol category,
+  ERCs/token standards, upgrade model, cross-chain/bridge surface, oracle/AMM
+  usage (what p1/p2 found). For p3 that means `scan_all`, not a hand-picked subset.
+  A tool is left unrun only if it is genuinely N/A (record why) or its binary is
+  absent (auto-`skippedReason`). Close each phase by reconciling its surface —
+  run / N/A / skipped — so a tool that didn't run is a recorded decision, not an
+  oversight. Each lead subagent owns this contract for its phase.
 - **Phase gating (keep the surface small).** The MCP server tags every tool by
   phase; call **`set_phase("p3")`** (or `p0`..`p10`, `core`, `all`) to narrow the
   visible set to the phase you're in — p3 drops from ~61 tools to ~16, and the
