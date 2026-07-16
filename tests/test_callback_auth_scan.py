@@ -249,6 +249,207 @@ contract Vault {
 """
 
 
+# ── per-contract scoping (regression: #1877) ───────────────────────────────
+#
+# Two contracts in one file. contract Attacked's onFlashLoan delegates its caller
+# check to a same-named helper _auth() that is EMPTY here; contract Other defines
+# a _auth() that does check msg.sender. With file-wide def resolution the two
+# bodies concatenate and Other's guard is wrongly credited to Attacked, hiding the
+# vulnerability. Scoped per contract, Attacked's callback reads as unguarded.
+TWO_CONTRACT_HELPER_COLLISION = """
+contract Attacked {
+    function onFlashLoan(address initiator, address token, uint256 amount, uint256 fee, bytes calldata data) external returns (bytes32) {
+        _auth();
+        _execute(data);
+        return keccak256("ERC3156FlashBorrower.onFlashLoan");
+    }
+    function _auth() internal {}
+    function _execute(bytes calldata) internal {}
+}
+contract Other {
+    address lender;
+    function _auth() internal view { require(msg.sender == lender, "bad lender"); }
+}
+"""
+
+# Same collision, but delegated to a custom-named modifier (not an only*Pool name
+# the regex credits by convention). Attacked's authGate is a no-op; Other's checks
+# msg.sender. Scoped resolution must not credit Other's guard to Attacked.
+TWO_CONTRACT_MODIFIER_COLLISION = """
+contract Attacked {
+    modifier authGate() { _; }
+    function onFlashLoan(address initiator, address token, uint256 amount, uint256 fee, bytes calldata data) external authGate returns (bytes32) {
+        _execute(data);
+        return keccak256("ERC3156FlashBorrower.onFlashLoan");
+    }
+    function _execute(bytes calldata) internal {}
+}
+contract Other {
+    address lender;
+    modifier authGate() { require(msg.sender == lender); _; }
+}
+"""
+
+# The callback's OWN contract holds the real guard (helper + initiator bound); a
+# different contract has a same-named but empty _auth(). Scoping must still find
+# the enclosing contract's genuine guard, so the file stays silent.
+TWO_CONTRACT_OWN_GUARD_WINS = """
+contract Guarded {
+    address lender;
+    function _auth() internal view { require(msg.sender == lender, "bad lender"); }
+    function onFlashLoan(address initiator, address token, uint256 amount, uint256 fee, bytes calldata data) external returns (bytes32) {
+        _auth();
+        require(initiator == address(this), "bad initiator");
+        _execute(data);
+        return keccak256("ERC3156FlashBorrower.onFlashLoan");
+    }
+    function _execute(bytes calldata) internal {}
+}
+contract Decoy {
+    function _auth() internal {}
+}
+"""
+
+# A guard delegated to a same-file LIBRARY helper runs in the caller's msg.sender
+# context and is legitimately credited from any contract (the documented same-file
+# behaviour). Per-contract scoping must keep library defs ambient, not drop them.
+LIBRARY_SHARED_GUARD = """
+library Auth {
+    function check(address expected) internal view { require(msg.sender == expected, "not pool"); }
+}
+contract Router {
+    address pool;
+    function uniswapV3SwapCallback(int256 amount0Delta, int256 amount1Delta, bytes calldata data) external {
+        Auth.check(pool);
+        _pay(data);
+    }
+    function _pay(bytes calldata) internal {}
+}
+"""
+
+# Two independent, unguarded callbacks in two contracts: both must be flagged,
+# with distinct file-relative line numbers (validates per-region line remap).
+TWO_INDEPENDENT_CALLBACKS = """
+contract One {
+    function onFlashLoan(address initiator, address token, uint256 amount, uint256 fee, bytes calldata data) external returns (bytes32) {
+        _e(data);
+        return keccak256("ERC3156FlashBorrower.onFlashLoan");
+    }
+    function _e(bytes calldata) internal {}
+}
+contract Two {
+    function uniswapV2Call(address sender, uint256 amount0, uint256 amount1, bytes calldata data) external {
+        _f(data);
+    }
+    function _f(bytes calldata) internal {}
+}
+"""
+
+
+# ── inherited (same-file base contract) guards (regression) ─────────────────
+#
+# Commit 9eac137 scoped guard resolution to the callback's OWN contract body,
+# which dropped every member the contract *inherits* from a same-file base
+# contract. A guard delegated to a base-defined custom modifier or internal
+# helper therefore stopped being inlined and the callback read as unguarded — a
+# fix-introduced false positive. Guard resolution must follow the ``is Base``
+# clause into same-file base contracts (but still not into unrelated siblings).
+
+# Caller authority delegated to a CUSTOM-named modifier (not an only*Pool name
+# the regex credits by convention) defined in a same-file BASE contract; the
+# derived callback applies it and binds the initiator inline. Must stay silent.
+INHERITED_MODIFIER_GUARD = """
+contract FlashBase {
+    address internal lender;
+    modifier enforceCaller() { require(msg.sender == lender, "bad lender"); _; }
+}
+contract Borrower is FlashBase {
+    function onFlashLoan(address initiator, address token, uint256 amount, uint256 fee, bytes calldata data) external enforceCaller returns (bytes32) {
+        require(initiator == address(this), "bad initiator");
+        return keccak256("ERC3156FlashBorrower.onFlashLoan");
+    }
+}
+"""
+
+# Caller guard delegated to an internal helper defined in a same-file BASE
+# contract; initiator bound inline. Both run in the callback's msg.sender
+# context via inheritance — must stay silent.
+INHERITED_HELPER_GUARD = """
+contract AuthBase {
+    address internal lender;
+    function _checkCaller() internal view { require(msg.sender == lender, "bad lender"); }
+}
+contract Borrower is AuthBase {
+    function onFlashLoan(address initiator, address token, uint256 amount, uint256 fee, bytes calldata data) external returns (bytes32) {
+        _checkCaller();
+        require(initiator == address(this), "bad initiator");
+        _execute(data);
+        return keccak256("ERC3156FlashBorrower.onFlashLoan");
+    }
+    function _execute(bytes calldata) internal {}
+}
+"""
+
+# Inherited caller guard authenticates the caller, but the initiator is left
+# unbound -> the caller finding is suppressed (proving the inherited guard is
+# recognised) while the lower-severity initiator finding remains.
+INHERITED_HELPER_CALLER_NO_INITIATOR = """
+contract AuthBase {
+    address internal lender;
+    function _checkCaller() internal view { require(msg.sender == lender, "bad lender"); }
+}
+contract Borrower is AuthBase {
+    function onFlashLoan(address initiator, address token, uint256 amount, uint256 fee, bytes calldata data) external returns (bytes32) {
+        _checkCaller();
+        _execute(data);
+        return keccak256("ERC3156FlashBorrower.onFlashLoan");
+    }
+    function _execute(bytes calldata) internal {}
+}
+"""
+
+# Multiple bases, one carrying a constructor-argument group in the inheritance
+# clause (``is Ownable(address(0)), VaultBase``). The guard lives in VaultBase's
+# custom-named modifier; parsing must strip the parenthesised args, still resolve
+# VaultBase as a base, and inline its guard. Must stay silent.
+INHERITED_MULTIBASE_CTOR_ARGS = """
+contract Ownable {
+    address internal _owner;
+    constructor(address o) { _owner = o; }
+}
+contract VaultBase {
+    address internal vaultAddr;
+    modifier fromVault() { require(msg.sender == vaultAddr); _; }
+}
+contract Receiver is Ownable(address(0)), VaultBase {
+    function receiveFlashLoan(IERC20[] memory tokens, uint256[] memory amounts, uint256[] memory feeAmounts, bytes memory userData) external fromVault {
+        _run(userData);
+    }
+    function _run(bytes memory) internal {}
+}
+"""
+
+# The guarded helper lives in a contract the callback's contract does NOT inherit
+# (a sibling, not a base). The derived contract even defines its own EMPTY
+# _auth(). The sibling's guard must NOT be credited across the non-inheritance
+# boundary, so the callback is still flagged (original per-contract-scoping fix).
+SIBLING_GUARD_NOT_INHERITED = """
+contract Vault {
+    address internal src;
+    function _auth() internal view { require(msg.sender == src, "bad"); }
+}
+contract Receiver {
+    function _auth() internal {}
+    function onFlashLoan(address initiator, address token, uint256 amount, uint256 fee, bytes calldata data) external returns (bytes32) {
+        _auth();
+        _e(data);
+        return keccak256("ERC3156FlashBorrower.onFlashLoan");
+    }
+    function _e(bytes calldata) internal {}
+}
+"""
+
+
 def _shapes(src: str) -> set[str]:
     return {i.shape for i in find_callback_auth_issues([("T.sol", src)])}
 
@@ -351,6 +552,75 @@ class TestFindingMetadata:
         assert set(issue.to_dict()) == {
             "shape", "file", "line", "snippet", "rationale"}
         assert issue.snippet == "function executeOperation"
+
+
+class TestPerContractScoping:
+    def test_helper_collision_does_not_cross_credit_guard(self):
+        # Other.<_auth> checks msg.sender; Attacked.<_auth> does not. The guard
+        # must not leak across the contract boundary, so Attacked's callback is
+        # flagged as unauthenticated (not silently credited / demoted to the
+        # initiator finding).
+        assert _shapes(TWO_CONTRACT_HELPER_COLLISION) == {
+            "unauthenticated-callback"}
+
+    def test_helper_collision_is_single_unauthenticated_finding(self):
+        issues = find_callback_auth_issues(
+            [("T.sol", TWO_CONTRACT_HELPER_COLLISION)])
+        assert len(issues) == 1
+        assert issues[0].shape == "unauthenticated-callback"
+
+    def test_modifier_collision_does_not_cross_credit_guard(self):
+        assert _shapes(TWO_CONTRACT_MODIFIER_COLLISION) == {
+            "unauthenticated-callback"}
+
+    def test_own_contract_guard_still_resolves(self):
+        # The enclosing contract's genuine helper guard (and inline initiator
+        # bind) must still be found despite a same-named decoy elsewhere.
+        assert find_callback_auth_issues(
+            [("T.sol", TWO_CONTRACT_OWN_GUARD_WINS)]) == []
+
+    def test_same_file_library_guard_still_ambient(self):
+        # A library helper runs in the caller's msg.sender context, so its guard
+        # is credited from any contract even under per-contract scoping.
+        assert find_callback_auth_issues(
+            [("T.sol", LIBRARY_SHARED_GUARD)]) == []
+
+    def test_two_contracts_each_flagged_with_distinct_lines(self):
+        issues = find_callback_auth_issues(
+            [("T.sol", TWO_INDEPENDENT_CALLBACKS)])
+        assert len(issues) == 2
+        assert {i.shape for i in issues} == {"unauthenticated-callback"}
+        assert all(i.line > 0 for i in issues)
+        # Reported in file order with distinct, ascending line numbers.
+        assert issues[0].line < issues[1].line
+
+
+class TestInheritedGuards:
+    def test_inherited_modifier_guard_is_silent(self):
+        # Custom-named modifier defined in a same-file base contract; without
+        # inheritance resolution the callback reads as unguarded (false positive).
+        assert find_callback_auth_issues(
+            [("T.sol", INHERITED_MODIFIER_GUARD)]) == []
+
+    def test_inherited_helper_guard_is_silent(self):
+        assert find_callback_auth_issues(
+            [("T.sol", INHERITED_HELPER_GUARD)]) == []
+
+    def test_inherited_caller_guard_still_flags_missing_initiator(self):
+        # The inherited caller guard suppresses the caller finding; the unbound
+        # initiator still yields the lower-severity finding.
+        assert _shapes(INHERITED_HELPER_CALLER_NO_INITIATOR) == {
+            "unverified-flashloan-initiator"}
+
+    def test_inherited_guard_across_multiple_bases_with_ctor_args(self):
+        assert find_callback_auth_issues(
+            [("T.sol", INHERITED_MULTIBASE_CTOR_ARGS)]) == []
+
+    def test_sibling_guard_not_inherited_still_flags(self):
+        # A guard in a non-base sibling must not cross the contract boundary, so
+        # the callback (whose own _auth is empty) is still flagged. Locks the
+        # original per-contract-scoping fix against the base-parsing change.
+        assert _shapes(SIBLING_GUARD_NOT_INHERITED) == {"unauthenticated-callback"}
 
 
 class TestFold:

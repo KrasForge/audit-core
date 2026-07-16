@@ -11,6 +11,7 @@ variable, V3 struct field); the negatives pin the idioms that must stay quiet
 from __future__ import annotations
 
 from audit_core.phases.p3_automated_triage.slippage_scan import (
+    _field_value,
     find_slippage_issues,
     fold_into_static_analysis,
     scan_findings,
@@ -197,8 +198,52 @@ contract Trader {
 }
 """
 
+# Inline arithmetic bound used DIRECTLY at the sink (no named local): the
+# ``minOut = amtIn * r1 / r0`` case is already covered via a local, but the
+# equivalent ``swapExactTokensForTokens(amtIn, amtIn * r1 / r0, ...)`` inline
+# form was dropped by the ident-gate — an arithmetic expression is not a plain
+# handle. Each identifier it reads must be resolved just like the named form.
+INLINE_RESERVES_ARITH = """
+contract Trader {
+    function go(uint256 amountIn) external {
+        (uint112 r0, uint112 r1,) = pair.getReserves();
+        router.swapExactTokensForTokens(amountIn, amountIn * r1 / r0, path, to, dl);
+    }
+}
+"""
+
+# Inline arithmetic bound that reads a chained spot local — the second hop must
+# still resolve when the arithmetic sits inline at the sink.
+INLINE_ARITH_CHAINED = """
+contract Trader {
+    function go(uint256 amtIn) external {
+        (uint112 r0, uint112 r1,) = pair.getReserves();
+        uint256 a = r1;
+        router.swapExactTokensForTokens(amtIn, amtIn * a / r0, path, to, dl);
+    }
+}
+"""
+
+# V3 named struct field whose value nests a top-level comma
+# (``max(1, quoter.quoteExactInputSingle(qp))``). The value-group regex used to
+# truncate at the inner comma to ``max(1``, losing the spot read; the
+# paren-aware value extractor now captures the whole field value.
+FIELD_SPOT_AFTER_COMMA = """
+contract Trader3 {
+    function go(uint256 amtIn) external {
+        swapRouter.exactInputSingle(ISwapRouter.ExactInputSingleParams({
+            tokenIn: a, tokenOut: b, fee: 3000, recipient: msg.sender, deadline: block.timestamp,
+            amountIn: amtIn, amountOutMinimum: max(1, quoter.quoteExactInputSingle(qp)), sqrtPriceLimitX96: 0
+        }));
+    }
+}
+"""
+
 POSITIVES = {
     "inline-getAmountsOut": INLINE_GETAMOUNTSOUT,
+    "inline-reserves-arith": INLINE_RESERVES_ARITH,
+    "inline-arith-chained": INLINE_ARITH_CHAINED,
+    "field-spot-after-comma": FIELD_SPOT_AFTER_COMMA,
     "resolved-previewRedeem": RESOLVED_PREVIEW_REDEEM,
     "inline-haircut-on-spot": INLINE_HAIRCUT_ON_SPOT,
     "v3-struct-convertToAssets": V3_STRUCT_CONVERT_TO_ASSETS,
@@ -349,8 +394,38 @@ contract SafeTrader {
 }
 """
 
+# The inline-arithmetic resolver must keep the oracle exclusion: an inline
+# ``amtIn * px / 1e8`` bound whose ``px`` comes from an oracle read (no cast, so
+# no parens to route it through the call branch) must stay quiet — it reads no
+# spot source.
+INLINE_ORACLE_ARITH = """
+contract SafeTrader {
+    AggregatorV3Interface feed;
+    function go(uint256 amountIn) external {
+        (, int256 px,,,) = feed.latestRoundData();
+        router.swapExactTokensForTokens(amountIn, amountIn * px / 1e8, path, to, dl);
+    }
+}
+"""
+
+# A named struct field whose value nests a top-level comma but reads only an
+# oracle / caller value must stay quiet even though the value is now captured
+# whole (paren-aware) rather than truncated.
+FIELD_ORACLE_AFTER_COMMA = """
+contract Trader3 {
+    function go(uint256 amtIn, uint256 floor) external {
+        swapRouter.exactInputSingle(ISwapRouter.ExactInputSingleParams({
+            tokenIn: a, tokenOut: b, fee: 3000, recipient: msg.sender, deadline: block.timestamp,
+            amountIn: amtIn, amountOutMinimum: max(floor, oracle.latestAnswer()), sqrtPriceLimitX96: 0
+        }));
+    }
+}
+"""
+
 NEGATIVES = {
     "param-minout": PARAM_MINOUT,
+    "inline-oracle-arith": INLINE_ORACLE_ARITH,
+    "field-oracle-after-comma": FIELD_ORACLE_AFTER_COMMA,
     "oracle-anchored": ORACLE_ANCHORED,
     "literal-zero": LITERAL_ZERO,
     "vault-defines-preview-only": VAULT_DEFINES_PREVIEW_ONLY,
@@ -381,12 +456,43 @@ class TestPositives:
         assert f.description.startswith("[mev-ordering]")
         assert f.line > 0
 
+    def test_inline_arithmetic_reserve_bound_flagged(self):
+        # Regression (#1865): an inline arithmetic bound at the sink
+        # (``amountIn * r1 / r0`` over a destructured reserve) was dropped by the
+        # ident-gate; the named-local form was already caught. It must now fire.
+        issues = find_slippage_issues([("t.sol", INLINE_RESERVES_ARITH)])
+        assert len(issues) == 1
+        assert issues[0].shape == "spoofable-slippage"
+
+    def test_inline_arithmetic_resolves_a_chained_local(self):
+        # The inline branch resolves transitively (a = r1; r1 from getReserves).
+        issues = find_slippage_issues([("t.sol", INLINE_ARITH_CHAINED)])
+        assert len(issues) == 1
+
+    def test_field_value_nested_comma_not_truncated(self):
+        # Regression (#1865 nit): ``amountOutMinimum: max(1, quote(...))`` had its
+        # value truncated at the inner comma to ``max(1``, hiding the spot read.
+        issues = find_slippage_issues([("t.sol", FIELD_SPOT_AFTER_COMMA)])
+        assert len(issues) == 1
+        assert issues[0].snippet.startswith("amountOutMinimum")
+
 
 class TestNegatives:
     def test_none_fire(self):
         for label, src in NEGATIVES.items():
             issues = find_slippage_issues([(f"{label}.sol", src)])
             assert issues == [], f"{label}: false positive {issues}"
+
+    def test_inline_oracle_arithmetic_stays_quiet(self):
+        # The inline-arithmetic resolver must not lose the oracle exclusion: an
+        # inline ``amtIn * px / 1e8`` bound whose ``px`` is an oracle read reads
+        # no spot source and must stay quiet.
+        assert find_slippage_issues([("t.sol", INLINE_ORACLE_ARITH)]) == []
+
+    def test_field_nested_comma_oracle_bound_stays_quiet(self):
+        # Paren-aware value capture must not over-fire: a field value that nests a
+        # top-level comma but reads only an oracle/caller value stays quiet.
+        assert find_slippage_issues([("t.sol", FIELD_ORACLE_AFTER_COMMA)]) == []
 
     def test_spot_read_in_a_comment_or_string_is_ignored(self):
         # strip_noncode blanks comments/strings, so a spot call named only in a
@@ -415,3 +521,21 @@ class TestFold:
         base = fold_into_static_analysis(None, scan_findings([("t.sol", INLINE_GETAMOUNTSOUT)]))
         merged = fold_into_static_analysis(base, scan_findings([("u.sol", RESOLVED_SLOT0)]))
         assert sum(1 for r in merged["runs"] if r["tool"] == "slippage-scan") == 2
+
+
+class TestFieldValue:
+    """Paren-aware struct-field value extraction (#1865 nit at :73)."""
+
+    def test_flat_value_matches_up_to_delimiter(self):
+        # A flat value ends at the first top-level ``,``/``)``/``}``/newline.
+        assert _field_value("minOut, next: 1", 0) == "minOut"
+        assert _field_value("amountOut)", 0) == "amountOut"
+
+    def test_nested_comma_and_parens_captured_whole(self):
+        # The whole value is returned even though it nests a comma and parens.
+        src = "max(1, quote(qp)), sqrtPriceLimitX96: 0"
+        assert _field_value(src, 0) == "max(1, quote(qp))"
+
+    def test_stops_at_struct_close_brace(self):
+        assert _field_value("vault.convertToAssets(shares)}", 0) == (
+            "vault.convertToAssets(shares)")

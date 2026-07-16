@@ -11,6 +11,9 @@ from audit_core.models import (
     Triage,
 )
 from audit_core.phases.p3_automated_triage.cross_referencing import (
+    _PRIORITY_CEILING,
+    _basename_stem,
+    build_audit_synopsis,
     CrossRefResult,
     cross_reference_item,
     custom_rule_dismisses,
@@ -26,6 +29,7 @@ from audit_core.phases.p3_automated_triage.cross_referencing import (
     match_risk_cluster,
     match_top_risk_contract,
     run_cross_referencing,
+    run_slither_printers,
     score_attack_tree_leaf_coverage,
     synthesize_review_priority_queue,
 )
@@ -464,6 +468,44 @@ class TestRunCrossReferencing:
         result = run_cross_referencing(triage, {}, as_data, {}, output_dir=tmp_path)
         extra_files = [e.file for e in result.extraReviewTargets]
         assert "src/Vault.sol" not in extra_files
+
+    def test_extra_review_distinct_paths_same_basename(self, tmp_path):
+        """Two distinct top-risk source units that merely share a basename stem
+        must BOTH become extra review targets — dedup among newly-added
+        top-risk targets is by full path, not stem. (#1039 regression)"""
+        triage = _triage_dict()
+        as_data = {"attackSurface": [
+            {"target": "core/Vault.sol", "rationale": "core vault"},
+            {"target": "periphery/Vault.sol", "rationale": "periphery vault"},
+        ]}
+        result = run_cross_referencing(triage, {}, as_data, {}, output_dir=tmp_path)
+        files = [e.file for e in result.extraReviewTargets]
+        assert "core/Vault.sol" in files
+        assert "periphery/Vault.sol" in files
+        assert len(result.extraReviewTargets) == 2
+
+    def test_extra_review_exact_path_repeat_deduped(self, tmp_path):
+        """An identical top-risk path listed twice collapses to one target."""
+        triage = _triage_dict()
+        as_data = {"attackSurface": [
+            {"target": "core/Vault.sol", "rationale": "a"},
+            {"target": "core/Vault.sol", "rationale": "b"},
+        ]}
+        result = run_cross_referencing(triage, {}, as_data, {}, output_dir=tmp_path)
+        files = [e.file for e in result.extraReviewTargets]
+        assert files.count("core/Vault.sol") == 1
+
+    def test_extra_review_bare_name_deduped_against_confirmed(self, tmp_path):
+        """Original #1039 fix preserved: a bare-name top-risk contract still
+        dedups against a confirmed lead's full path by basename stem."""
+        triage = _triage_dict(
+            confirmed=[_confirmed(file="src/Vault.sol")],
+        )
+        as_data = {"topRiskContracts": [{"contract": "Vault", "reason": "holds funds"}]}
+        result = run_cross_referencing(triage, {}, as_data, {}, output_dir=tmp_path)
+        extra_files = [e.file for e in result.extraReviewTargets]
+        assert "Vault" not in extra_files
+        assert result.extraReviewTargets == []
 
     def test_existing_extra_carried_forward(self, tmp_path):
         triage = _triage_dict(
@@ -1340,7 +1382,9 @@ class TestSynthesizeReviewPriorityQueue:
         out = synthesize_review_priority_queue(tm, triage, {}, {})
         assert len(out) == 1
         entry = out[0]
-        assert entry["finalPriority"] == 7  # base 5 + 2 confirmed-lead boost
+        # finalPriority inverts the base scale then adds the +2 lead boost. (#1847)
+        assert entry["finalPriority"] == _PRIORITY_CEILING - 5 + 2
+        assert entry["basePriority"] == 5
         assert any("confirmed lead" in b for b in entry["boostReasons"])
 
     def test_path_entrypoint_zero_coverage_boost(self):
@@ -1350,7 +1394,8 @@ class TestSynthesizeReviewPriorityQueue:
         ]}
         coverage = {"zeroCoverage": ["contracts/Vault.sol"]}
         out = synthesize_review_priority_queue(tm, triage={}, coverage=coverage, kex={})
-        assert out[0]["finalPriority"] == 5  # base 3 + 2 zero-coverage
+        # inverted base (100-3) + 2 zero-coverage boost. (#1847)
+        assert out[0]["finalPriority"] == _PRIORITY_CEILING - 3 + 2
         assert any("zero-coverage" in b for b in out[0]["boostReasons"])
 
     def test_unrelated_entrypoint_not_boosted(self):
@@ -1363,7 +1408,8 @@ class TestSynthesizeReviewPriorityQueue:
              "matchesRiskCluster": ""},
         ]}
         out = synthesize_review_priority_queue(tm, triage, {}, {})
-        assert out[0]["finalPriority"] == 1
+        # No boost → just the inverted base. (#1847)
+        assert out[0]["finalPriority"] == _PRIORITY_CEILING - 1
 
 
 # ── Soroban / Rust helpers ─────────────────────────────────────────────────
@@ -1567,3 +1613,255 @@ class TestRunCrossReferencingSoroban:
             repo=tmp_path, output_dir=tmp_path, skip_tools=False,
         )
         mock_slither.assert_called_once()
+
+
+# ── Issue #1847 regression tests ────────────────────────────────────────────
+#
+# Covers: review-priority scale inversion (High), match_critical_function
+# over/under-match (Medium), attack-tree leaf coverage ≥2-hit + duplicate-id
+# (Medium), lead_bonus cap (Medium), null-defeats-.get crash guards (Medium),
+# extra-review stem dedup (Low), dropped human-summary Slither run (Low), and
+# whole-word matching in match_risk_cluster / match_privilege_matrix (Low).
+
+
+class TestPriorityQueueScaleInversion:
+    """High · finalPriority must not invert the threat-model priority scale."""
+
+    def test_critical_no_evidence_outranks_medium_no_evidence(self):
+        """Critical (priority=1) outranks medium (priority=3) with no evidence.
+
+        Threat-model priority is "lower = higher priority"; before the fix the
+        raw base fed a reverse=True sort so the medium entry surfaced on top.
+        """
+        tm = {"reviewQueue": [
+            {"entryPoint": "Medium.foo", "priority": 3, "accessControl": ""},
+            {"entryPoint": "Critical.bar", "priority": 1, "accessControl": ""},
+        ]}
+        out = synthesize_review_priority_queue(tm, {"confirmedLeads": []}, {}, {})
+        assert out[0]["entryPoint"] == "Critical.bar"
+        assert out[0]["finalPriority"] > out[1]["finalPriority"]
+        # basePriority stays the raw threat-model value.
+        assert out[0]["basePriority"] == 1
+        assert out[1]["basePriority"] == 3
+
+    def test_boost_still_raises_final_priority(self):
+        """A confirmed-lead boost raises finalPriority by +2 over the same
+        entry with no evidence, and basePriority is untouched."""
+        tm = {"reviewQueue": [
+            {"entryPoint": "Vault.withdraw", "priority": 2, "accessControl": ""},
+        ]}
+        triage = {"confirmedLeads": [
+            {"detector": "reentrancy-eth", "file": "src/Vault.sol", "line": 1,
+             "reason": "r", "matchesRiskCluster": ""},
+        ]}
+        boosted = synthesize_review_priority_queue(tm, triage, {}, {})[0]
+        plain = synthesize_review_priority_queue(tm, {"confirmedLeads": []}, {}, {})[0]
+        assert boosted["finalPriority"] == plain["finalPriority"] + 2
+        assert boosted["basePriority"] == 2
+        assert any("confirmed lead" in b for b in boosted["boostReasons"])
+
+    def test_lead_bonus_capped_at_three(self):
+        """+1 per additional confirmed lead, capped at +3 (docstring) — not +1."""
+        leads = [
+            {"detector": f"d{i}", "file": "src/Vault.sol", "line": i,
+             "reason": "r", "matchesRiskCluster": ""}
+            for i in range(5)  # 5 leads → +2 base + min(4, 3) = +3 additional
+        ]
+        tm = {"reviewQueue": [
+            {"entryPoint": "Vault.withdraw", "priority": 2, "accessControl": ""},
+        ]}
+        out = synthesize_review_priority_queue(tm, {"confirmedLeads": leads}, {}, {})[0]
+        plain = synthesize_review_priority_queue(tm, {"confirmedLeads": []}, {}, {})[0]
+        # +2 (has lead) + 3 (capped additional) = +5 total
+        assert out["finalPriority"] == plain["finalPriority"] + 5
+        assert any("+3 additional" in b for b in out["boostReasons"])
+
+    def test_mock_lead_does_not_inflate_production_boost(self):
+        """A lead under a mock/ dir must not boost a production entry point that
+        merely shares its basename stem (mock/Token.sol vs core/Token.sol)."""
+        tm = {"reviewQueue": [
+            {"entryPoint": "core/Token.sol", "priority": 2, "accessControl": ""},
+        ]}
+        triage = {"confirmedLeads": [
+            {"detector": "x", "file": "src/mock/Token.sol", "line": 1,
+             "reason": "r", "matchesRiskCluster": ""},
+        ]}
+        out = synthesize_review_priority_queue(tm, triage, {}, {})[0]
+        # No production lead → no confirmed-lead boost.
+        assert out["boostReasons"] == []
+        assert out["finalPriority"] == _PRIORITY_CEILING - 2
+
+
+class TestMatchCriticalFunctionStemEquality:
+    """Medium · match_critical_function must use case-insensitive stem equality."""
+
+    def test_no_substring_overmatch(self):
+        """entryPoint "Token.sol" must not match "src/MyToken.sol" (#1048)."""
+        rq = [{"entryPoint": "Token.sol"}]
+        assert match_critical_function("src/MyToken.sol", rq) is False
+        assert match_critical_function("src/Token.sol", rq) is True
+
+    def test_lowercase_entrypoint_matches(self):
+        """A lowercase entryPoint still matches its file (#1043)."""
+        rq = [{"entryPoint": "vault"}]
+        assert match_critical_function("src/Vault.sol", rq) is True
+
+    def test_contract_dot_function_matches_file(self):
+        """A Contract.func entryPoint resolves to the contract file stem."""
+        rq = [{"entryPoint": "Vault.withdraw"}]
+        assert match_critical_function("src/Vault.sol", rq) is True
+        assert match_critical_function("src/Other.sol", rq) is False
+
+
+class TestLeafCoverageMath:
+    """Medium · coverage requires ≥2 hits and disambiguates duplicate ids."""
+
+    def test_single_word_hit_not_covered(self):
+        """One shared significant word is too weak to mark a leaf covered."""
+        tm = {"attackTrees": [
+            {"id": "t", "protocolType": "vault", "root": {
+                "goal": "root", "type": "OR", "children": [
+                    {"goal": "Manipulate oracle price feed", "type": "LEAF",
+                     "children": []},
+                ]}},
+        ]}
+        # Confirmed text shares only "price" with the leaf.
+        triage = {"confirmedLeads": [
+            {"reason": "price rounding error", "detector": "rounding",
+             "file": "src/Math.sol", "matchesRiskCluster": ""},
+        ]}
+        cov = score_attack_tree_leaf_coverage(tm, triage)
+        assert cov["t"]["covered"] == 0
+        assert "Manipulate oracle price feed" in cov["t"]["uncoveredLeaves"]
+
+    def test_two_word_hit_still_covered(self):
+        """Two shared significant words → covered (parity with match_attack_tree)."""
+        tm = {"attackTrees": [
+            {"id": "t", "protocolType": "vault", "root": {
+                "goal": "root", "type": "OR", "children": [
+                    {"goal": "Manipulate oracle price feed", "type": "LEAF",
+                     "children": []},
+                ]}},
+        ]}
+        triage = {"confirmedLeads": [
+            {"reason": "oracle price manipulation", "detector": "oracle",
+             "file": "src/Feed.sol", "matchesRiskCluster": ""},
+        ]}
+        cov = score_attack_tree_leaf_coverage(tm, triage)
+        assert cov["t"]["covered"] == 1
+
+    def test_duplicate_tree_ids_disambiguated(self):
+        """Two trees sharing an id must both survive, not overwrite each other."""
+        tm = {"attackTrees": [
+            {"id": "dup", "root": {"goal": "r", "type": "OR", "children": [
+                {"goal": "alpha alpha", "type": "LEAF", "children": []}]}},
+            {"id": "dup", "root": {"goal": "r", "type": "OR", "children": [
+                {"goal": "beta beta", "type": "LEAF", "children": []},
+                {"goal": "gamma gamma", "type": "LEAF", "children": []}]}},
+        ]}
+        cov = score_attack_tree_leaf_coverage(tm, {"confirmedLeads": []})
+        assert len(cov) == 2
+        total = sum(v["totalLeaves"] for v in cov.values())
+        assert total == 3
+
+
+class TestNullShapeCrashGuards:
+    """Medium · JSON null values must not crash the cross-reference."""
+
+    def test_null_test_coverage_does_not_crash(self, tmp_path):
+        triage = _triage_dict(suspicious=[_suspicious(file="src/A.sol")])
+        result = run_cross_referencing(
+            triage, {}, {"testCoverage": None}, {"testCoverage": None},
+            output_dir=tmp_path, skip_tools=True,
+        )
+        assert isinstance(result, Triage)
+        assert len(result.suspicious) == 1
+
+    def test_match_invariant_null_related_no_crash(self):
+        inv = {"accounting": [
+            {"description": "total supply equals sum of balances", "related": None},
+        ]}
+        # Related is null → description-token path still matches, no crash.
+        result = match_invariant("x", "f.sol", "total supply mismatch balances", inv)
+        assert result == "total supply equals sum of balances"
+
+    def test_match_invariant_null_category_no_crash(self):
+        assert match_invariant("x", "f.sol", "r", {"accounting": None}) == ""
+
+    def test_find_invariants_null_lead_fields_no_crash(self):
+        invariants = {"accounting": [
+            {"id": "ACC-1", "description": "d", "category": "accounting",
+             "related": ["mint"]},
+        ]}
+        triage = {"confirmedLeads": [
+            {"detector": "x", "file": None, "line": 1, "reason": None,
+             "matchesRiskCluster": None},
+        ]}
+        assert find_invariants_threatened_by_triage(invariants, triage) == []
+
+    def test_build_synopsis_null_dismissed_no_crash(self):
+        triage = {"confirmedLeads": [], "suspicious": [],
+                  "dismissed": None, "dismissedItems": None}
+        syn = build_audit_synopsis({}, {}, triage, {}, {})
+        assert syn["dismissedCount"] == 0
+
+
+class TestExtraReviewStemDedup:
+    """Low · dedup extra-review targets by basename stem, not exact string."""
+
+    def test_dedup_by_stem(self, tmp_path):
+        """A top-risk contract already tracked by full path is not re-added."""
+        triage = _triage_dict(confirmed=[_confirmed(file="src/Vault.sol")])
+        as_data = {"topRiskContracts": [{"contract": "Vault.sol", "reason": "x"}]}
+        result = run_cross_referencing(triage, {}, as_data, {}, output_dir=tmp_path)
+        extra_files = [e.file for e in result.extraReviewTargets]
+        assert "Vault.sol" not in extra_files
+
+    def test_untracked_still_added(self, tmp_path):
+        triage = _triage_dict()
+        as_data = {"topRiskContracts": [{"contract": "Vault.sol", "reason": "x"}]}
+        result = run_cross_referencing(triage, {}, as_data, {}, output_dir=tmp_path)
+        assert _basename_stem("Vault.sol") in {
+            _basename_stem(e.file) for e in result.extraReviewTargets
+        }
+
+
+class TestSlitherPrintersSingleInvocation:
+    """Low · the never-consumed human-summary Slither run is gone."""
+
+    @patch("audit_core.runner.save_raw")
+    @patch("audit_core.runner.run")
+    @patch("audit_core.runner.which")
+    def test_only_vars_and_auth_invoked(self, mock_which, mock_run, mock_save):
+        import types
+        mock_which.return_value = "/usr/bin/slither"
+        mock_run.return_value = types.SimpleNamespace(stdout="{}", stderr="")
+        data = run_slither_printers("repo")
+        assert mock_run.call_count == 1
+        called_cmd = mock_run.call_args_list[0].args[0]
+        assert "vars-and-auth" in called_cmd
+        assert "human-summary" not in called_cmd
+        assert data == {"unguarded_writes": [], "high_complexity": []}
+
+
+class TestWholeWordMatching:
+    """Low · match_risk_cluster / match_privilege_matrix match whole words."""
+
+    def test_risk_cluster_whole_word(self):
+        clusters = [{"name": "Supply", "description": "mint controls supply",
+                     "risks": [], "relatedBoundaries": []}]
+        # "minting" is not a whole-word "mint" (and "supply" isn't present).
+        assert match_risk_cluster(
+            "x", "src/Minting.sol", "minting schedule", clusters) == ""
+        # A whole-word "mint" still matches.
+        assert match_risk_cluster(
+            "x", "src/Token.sol", "mint has no cap", clusters) == "Supply"
+
+    def test_privilege_matrix_whole_word(self):
+        matrix = [{"actor": "owner", "function": "mint", "canSteal": True,
+                   "canFreeze": False, "canBrick": False}]
+        assert match_privilege_matrix(
+            "x", "src/T.sol", "minting is unrestricted", matrix) == ""
+        result = match_privilege_matrix(
+            "x", "src/T.sol", "mint lacks access control", matrix)
+        assert "mint" in result

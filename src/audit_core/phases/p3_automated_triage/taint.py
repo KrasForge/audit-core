@@ -55,6 +55,8 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from ._solparse import strip_noncode
+
 # ── source model ────────────────────────────────────────────────────────────
 
 _FUNC_RE = re.compile(r"\bfunction\s+(\w+)\s*\(", re.MULTILINE)
@@ -86,6 +88,43 @@ _ARITH_RE = re.compile(r"[+\-*/%]|<<|>>")
 # Assignment operators (``=`` but not ``==``/``>=``/``<=``/``!=``, plus ``+=`` etc.)
 _ASSIGN_OP_RE = re.compile(r"(?:\+|-|\*|/|%|\||&|\^|<<|>>)?=(?!=)")
 
+# Method names that are (almost) always internal ``using for`` library helpers
+# (SafeCast casts, fixed-point / math libs), not external calls. The high-level
+# member-call alt of _EXTERNAL_CALL_RE would otherwise flag ``x.add(y)`` /
+# ``amount.toUint128()`` as external-call sinks — a false positive. (#1856)
+_LIB_MEMBER_METHODS = frozenset({
+    "add", "sub", "mul", "div", "mod", "min", "max", "abs", "sqrt", "pow",
+    "average", "ceilDiv", "mulDiv", "mulWad", "divWad", "clamp",
+    "wadMul", "wadDiv", "rayMul", "rayDiv", "wadToRay", "rayToWad",
+    "toUint", "toInt", "toUint256", "toUint128", "toUint120", "toUint112",
+    "toUint96", "toUint64", "toUint48", "toUint32", "toUint24", "toUint16",
+    "toUint8", "toInt256", "toInt128", "toInt64", "toInt32", "toInt16",
+    "toInt8", "toBytes32", "toBytes", "toString",
+})
+
+# Recognises (and extracts the method name of) the high-level member-call alt of
+# _EXTERNAL_CALL_RE (``recv.method{opts}(``) from a raw match — used to filter
+# out internal library calls. Low-level (``.call``), free (``safeTransfer``) and
+# interface-cast (``IPool(x).swap``) matches do not fullmatch this shape.
+_MEMBER_CALL_ALT_RE = re.compile(
+    r"[a-z_]\w*\s*\.\s*([a-z_]\w*)\s*(?:\{[^}]*\})?\s*\(")
+
+
+def _is_external_call(stmt: str) -> bool:
+    """Whether *stmt* makes an external call.
+
+    A low-level (``.call`` / ``.transfer``), free (``safeTransfer``) or
+    interface-cast (``IPool(x).swap``) form is always external. A high-level
+    member call is external *unless* its method is a known internal ``using for``
+    library helper (``x.add(y)`` / ``amount.toUint128()``). (#1856)
+    """
+    for m in _EXTERNAL_CALL_RE.finditer(stmt):
+        mc = _MEMBER_CALL_ALT_RE.fullmatch(m.group(0))
+        if mc is not None and mc.group(1) in _LIB_MEMBER_METHODS:
+            continue  # internal library call, not a sink
+        return True
+    return False
+
 
 @dataclass(frozen=True)
 class Param:
@@ -106,6 +145,7 @@ class Function:
     return_names: tuple[str, ...]
     mods: str          # tokens between the ) and the { (visibility/mutability)
     body: str          # including the surrounding braces
+    body_line: int = 0  # 1-based line of the opening `{` (for sink line math)
 
     @property
     def param_names(self) -> tuple[str, ...]:
@@ -126,12 +166,6 @@ class Call:
 
     callee: str
     args: tuple[str, ...]
-
-
-def _strip_comments(text: str) -> str:
-    text = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
-    text = re.sub(r"//[^\n]*", "", text)
-    return text
 
 
 def _match_paren(text: str, open_pos: int) -> int:
@@ -213,11 +247,14 @@ def _return_names(mods: str) -> tuple[str, ...]:
 def parse_functions(text: str, file: str = "") -> list[Function]:
     """Parse a Solidity source string into :class:`Function` records.
 
-    Comment-stripped, brace-matched bodies — the same model the other p3 passes
-    use. Function declarations without a body (interfaces, ``;``-terminated) are
-    skipped.
+    Comment/string-stripped, brace-matched bodies — the same model the other p3
+    passes use. ``strip_noncode`` blanks comments *and* string literals to
+    same-length spaces (offsets/line numbers preserved), so a ``{`` / ``(`` or a
+    call-like token inside a string cannot desync brace matching or masquerade as
+    a sink. Function declarations without a body (interfaces, ``;``-terminated)
+    are skipped.
     """
-    text = _strip_comments(text)
+    text = strip_noncode(text, strings=True)
     funcs: list[Function] = []
     for m in _FUNC_RE.finditer(text):
         paren = text.find("(", m.end() - 1)
@@ -239,6 +276,7 @@ def parse_functions(text: str, file: str = "") -> list[Function]:
             return_names=_return_names(mods),
             mods=mods,
             body=text[brace:end + 1],
+            body_line=text.count("\n", 0, brace) + 1,
         ))
     return funcs
 
@@ -247,13 +285,80 @@ def parse_functions(text: str, file: str = "") -> list[Function]:
 
 
 def _statements(body: str) -> list[str]:
-    """Split a function body into ``;``-terminated statements (top level only)."""
+    """Flatten a function body into its constituent statements.
+
+    Descends into nested ``{}`` blocks (``if`` / ``for`` / ``while`` /
+    ``unchecked`` / bare blocks) so an assignment or a sink *inside* a block is
+    surfaced as its own statement — otherwise ``if (c) { x = t; } y = 2;`` would
+    merge into one statement (the ``;`` after ``x = t`` is brace-nested) and the
+    block-local ``x = t`` assignment would never propagate taint (#1856). A
+    call-option / creation brace (``.call{value: v}(...)`` / ``new C{salt: s}(``)
+    is *not* a statement block, so it is kept inline. Inline ``assembly { ... }``
+    bodies are Yul, not Solidity statements, so they are stepped over rather than
+    recursed into.
+    """
     inner = body.strip()
     if inner.startswith("{"):
-        inner = inner[1:]
-    if inner.endswith("}"):
-        inner = inner[:-1]
-    return _split_top_level(inner, ";")
+        close = _match_brace(inner, 0)
+        inner = inner[1:close]
+    return _split_statements(inner)
+
+
+# Keywords whose block is a *statement* block even though the keyword ends in a
+# word char (so ``unchecked { } (a,b)=..`` is not mistaken for a call-option
+# ``name{ }(`` brace).
+_BLOCK_KEYWORDS = frozenset({"unchecked", "else", "do", "try", "catch"})
+
+
+def _split_statements(text: str) -> list[str]:
+    """Split *text* into statements, recursing into nested ``{}`` blocks."""
+    out: list[str] = []
+    depth, start, i, n = 0, 0, 0, len(text)
+    while i < n:
+        ch = text[i]
+        if ch in "([":
+            depth += 1
+        elif ch in ")]":
+            depth -= 1
+        elif ch == "{" and depth == 0:
+            close = _match_brace(text, i)
+            header = text[start:i].strip()
+            # A call-option / creation brace (``recv.call{...}(`` / ``new C{..}(``)
+            # attaches to a name and is followed by an args ``(``. A statement
+            # block's header ends in ``)`` (if/for/while), a block keyword
+            # (unchecked/else/…), or nothing (bare block) — those must recurse.
+            after = text[close + 1:].lstrip()
+            trailing = re.search(r"\w+$", header)
+            is_option_brace = (
+                after[:1] == "("
+                and trailing is not None
+                and trailing.group(0) not in _BLOCK_KEYWORDS
+            )
+            if is_option_brace:
+                i = close + 1  # keep inline; stays part of the current statement
+                continue
+            if header:
+                out.append(header)
+            if not _is_assembly_header(header):
+                out.extend(_split_statements(text[i + 1:close]))
+            i = close + 1
+            start = i
+            continue
+        elif ch == ";" and depth == 0:
+            stmt = text[start:i].strip()
+            if stmt:
+                out.append(stmt)
+            start = i + 1
+        i += 1
+    tail = text[start:].strip()
+    if tail:
+        out.append(tail)
+    return out
+
+
+def _is_assembly_header(header: str) -> bool:
+    """Whether a block header opens an inline ``assembly`` block (Yul body)."""
+    return re.search(r"(?:^|\W)assembly\s*(?:\([^)]*\))?\s*$", header) is not None
 
 
 def _lhs_names(lhs: str) -> list[str]:
@@ -272,13 +377,30 @@ def _lhs_names(lhs: str) -> list[str]:
             if n:
                 names.append(n)
         return names
-    # Strip an index/member suffix: base of bal[..] or foo.bar is the first id.
+    # Distinguish a declaration (`<type> [location] name`, with genuine
+    # whitespace between its type/location/name) from an indexed / member lvalue
+    # (`positions[id].amount`, `bal[i]`, which has none). Gate on the ORIGINAL
+    # lhs's whitespace — NOT a debracketed copy: removing `[id]` fabricates a
+    # space (`positions .amount`) that would be miscounted as a two-token
+    # declaration, dropping the base name `positions` for the member `amount`
+    # and breaking taint into struct-in-mapping writes. (#1856 regression)
+    if len(lhs.split()) >= 2:
+        # A declaration — the name is the last identifier, even for array/bytes
+        # types (`uint256[] memory data` -> ``data``, not the ``uint256`` type
+        # keyword). Strip bracket spans first so a sized/array type does not
+        # contribute a dimension token. (#1856)
+        debr = lhs
+        while True:
+            stripped = re.sub(r"\[[^\[\]]*\]", " ", debr)
+            if stripped == debr:
+                break
+            debr = stripped
+        ids = re.findall(r"\w+", debr)
+        return [ids[-1]] if ids else []
+    # A plain / indexed / member lvalue (`x`, `bal[i]`, `foo.bar`) — taint the
+    # base identifier.
     base = re.match(r"\s*([A-Za-z_]\w*)", lhs)
-    if not base:
-        return []
-    # A declaration ``uint256 x`` — the *name* is the last identifier.
-    ids = re.findall(r"\w+", lhs.split("[")[0].split(".")[0])
-    return [ids[-1]] if ids else [base.group(1)]
+    return [base.group(1)] if base else []
 
 
 def _assignments(body: str) -> list[tuple[list[str], str]]:
@@ -467,7 +589,7 @@ _SKIP_DECL = (
 
 def _state_vars(text: str) -> set[str]:
     """Best-effort contract-level state variable names (declaration depth 1)."""
-    text = _strip_comments(text)
+    text = strip_noncode(text, strings=True)
     names: set[str] = set()
     depth = 0
     for line in text.splitlines():
@@ -499,6 +621,12 @@ class TaintEngine:
     _by_name: dict[str, list[Function]] = field(default_factory=dict, init=False)
     _state_by_file: dict[str, set[str]] = field(default_factory=dict, init=False)
     _known: frozenset[str] = field(default_factory=frozenset, init=False)
+    # Fixpoint memoization: (fn, frozenset(seeds), ret_depth) -> tainted set /
+    # (name, frozenset(seeds), ret_depth) -> bool. Results are pure functions of
+    # the immutable parsed model, so caching them avoids recomputing the same
+    # fixpoint across overlapping inter-procedural queries. (#1856)
+    _prop_cache: dict = field(default_factory=dict, init=False)
+    _ret_cache: dict = field(default_factory=dict, init=False)
 
     def __post_init__(self) -> None:
         for path, text in self.sources:
@@ -532,6 +660,10 @@ class TaintEngine:
         taint carried by an internal call's *return value*
         (``x = helper(taintedArg)`` taints ``x`` when ``helper`` returns taint).
         """
+        key = (fn, frozenset(seeds), ret_depth)
+        cached = self._prop_cache.get(key)
+        if cached is not None:
+            return set(cached)  # copy — callers must not mutate the cached set
         tainted = set(seeds)
         assigns = _assignments(fn.body)
         changed = True
@@ -554,6 +686,7 @@ class TaintEngine:
                                 if n and n not in tainted:
                                     tainted.add(n)
                                     changed = True
+        self._prop_cache[key] = frozenset(tainted)
         return tainted
 
     def _seed_params(self, call: Call, tainted: set[str]) -> set[str]:
@@ -570,15 +703,22 @@ class TaintEngine:
 
     def _returns_taint(self, name: str, seeds: set[str], ret_depth: int) -> bool:
         """Whether calling *name* with *seeds* tainted yields a tainted return."""
+        key = (name, frozenset(seeds), ret_depth)
+        if key in self._ret_cache:
+            return self._ret_cache[key]
+        result = False
         for fn in self._by_name.get(name, []):
             tainted = self._propagate(fn, seeds, ret_depth)
             for stmt in _statements(fn.body):
                 rm = re.match(r"\s*return\b(.*)", stmt)
                 if rm and _uses_any(rm.group(1), tainted):
-                    return True
-            if any(rn in tainted for rn in fn.return_names):
-                return True
-        return False
+                    result = True
+                    break
+            if result or any(rn in tainted for rn in fn.return_names):
+                result = True
+                break
+        self._ret_cache[key] = result
+        return result
 
     # -- sink detection -------------------------------------------------------
 
@@ -587,13 +727,20 @@ class TaintEngine:
     ) -> tuple[int, str] | None:
         """First tainted-consuming sink statement in *fn*: ``(line, detail)``."""
         state = self._state_by_file.get(fn.file, set())
-        base_line = fn.line
+        # `_statements` yields statements in source order, so a monotonically
+        # advancing cursor locates each one at/after the previous match — this
+        # avoids resolving to an *earlier* statement that shares a text prefix.
+        cursor = 0
         for stmt in _statements(fn.body):
+            needle = stmt.split("\n", 1)[0].strip()[:40]
+            off = fn.body.find(needle, cursor) if needle else -1
+            if off >= 0:
+                cursor = off + max(len(needle), 1)
             if sink.pattern and not re.search(sink.pattern, stmt):
                 continue
             detail = None
             if sink.kind == "external_call":
-                if _EXTERNAL_CALL_RE.search(stmt) and _uses_any(stmt, tainted):
+                if _is_external_call(stmt) and _uses_any(stmt, tainted):
                     detail = "tainted value flows to an external call"
             elif sink.kind == "state_write":
                 for names, rhs in _assignments(stmt + ";"):
@@ -608,9 +755,10 @@ class TaintEngine:
                 if _uses_any(stmt, tainted):
                     detail = "tainted value passed to matched call"
             if detail is not None:
-                # Approximate line: function line + statement offset in body.
-                off = fn.body.find(stmt.split("\n")[0].strip()[:40])
-                line = base_line + (fn.body.count("\n", 0, off) if off > 0 else 0)
+                # Line = opening-brace line (correct even for multi-line
+                # signatures) + newlines from the `{` to this statement.
+                line = fn.body_line + (
+                    fn.body.count("\n", 0, off) if off >= 0 else 0)
                 return line, detail
         return None
 

@@ -58,6 +58,10 @@ _EXEMPT_NAME_RE = re.compile(
     r"__\w+_init", re.IGNORECASE)
 _EXTERNAL_RE = re.compile(r"\b(?:external|public)\b")
 _VIEW_RE = re.compile(r"\b(?:view|pure)\b")
+# An intra-file call to a bare (non-method) identifier, e.g. an internal helper
+# ``_withdraw(...)``. Method calls (``token.transfer(...)``) are excluded via the
+# lookbehind so we only resolve delegation to functions defined in this source.
+_CALL_RE = re.compile(r"(?<!\.)\b(\w+)\s*\(")
 
 
 @dataclass(frozen=True)
@@ -124,6 +128,51 @@ def _is_paused_guarded(f: _Func) -> bool:
     return bool(_PAUSE_MOD_RE.search(f.mods) or _PAUSE_BODY_RE.search(f.body))
 
 
+def _call_chain(f: _Func, by_name: dict[str, list[_Func]]) -> list[_Func]:
+    """``f`` plus every same-file function it transitively calls.
+
+    Value moves, pause checks and access-control checks are frequently
+    delegated to an internal helper (``withdraw`` -> ``_withdraw``); walking the
+    intra-file call graph lets the per-function checks see through that
+    delegation instead of inspecting only the immediate body. Cycles (mutual /
+    self recursion) terminate via ``seen``, keyed by function name.
+    """
+    chain: list[_Func] = []
+    seen: set[str] = {f.name}
+    stack: list[_Func] = [f]
+    while stack:
+        g = stack.pop()
+        chain.append(g)
+        for name in _CALL_RE.findall(g.body):
+            if name in seen:
+                continue
+            callees = by_name.get(name)
+            if not callees:
+                continue
+            seen.add(name)
+            stack.extend(callees)
+    return chain
+
+
+def _chain_moves_value(chain: list[_Func]) -> bool:
+    return any(_VALUE_MOVE_RE.search(g.body) for g in chain)
+
+
+def _chain_paused_guarded(chain: list[_Func]) -> bool:
+    # Path-sensitive: the chain is pause-covered only when EVERY value-moving
+    # function in it is itself guarded. A pause guard on a non-value helper must
+    # not suppress an unguarded value-moving entrypoint. (re-review of #1878)
+    return all(
+        _PAUSE_MOD_RE.search(g.mods) or _PAUSE_BODY_RE.search(g.body)
+        for g in chain if _VALUE_MOVE_RE.search(g.body))
+
+
+def _chain_privileged(chain: list[_Func]) -> bool:
+    return all(
+        _AUTH_MOD_RE.search(g.mods) or _AUTH_BODY_RE.search(g.body)
+        for g in chain if _VALUE_MOVE_RE.search(g.body))
+
+
 def find_pause_coverage_issues(
     sources: list[tuple[str, str]],
 ) -> list[PauseCoverageIssue]:
@@ -136,14 +185,23 @@ def find_pause_coverage_issues(
         # flag an *inconsistency* with the author's own convention.
         if not any(_is_paused_guarded(f) for f in funcs):
             continue
+        # Resolve intra-file delegation so a value move / pause check / auth
+        # check reached through an internal helper is attributed to its caller;
+        # a bare ``withdraw()`` that hands the transfer to ``_withdraw()`` is
+        # still a value path, and a helper that carries the pause/auth guard
+        # still protects it.
+        by_name: dict[str, list[_Func]] = {}
+        for f in funcs:
+            by_name.setdefault(f.name, []).append(f)
         for f in funcs:
             if not _EXTERNAL_RE.search(f.mods) or _VIEW_RE.search(f.mods):
                 continue
-            if not _VALUE_MOVE_RE.search(f.body):
+            chain = _call_chain(f, by_name)
+            if not _chain_moves_value(chain):
                 continue
-            if _is_paused_guarded(f):
+            if _chain_paused_guarded(chain):
                 continue
-            if _AUTH_MOD_RE.search(f.mods) or _AUTH_BODY_RE.search(f.body):
+            if _chain_privileged(chain):
                 continue  # admin path — meant to run while paused
             if _EXEMPT_NAME_RE.search(f.name):
                 continue

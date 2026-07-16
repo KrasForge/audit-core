@@ -12,6 +12,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from ._solparse import strip_noncode
+
 _GOV_RE = re.compile(r"\bproposal\b|\bProposal\b|castVote|Governor|governor")
 _BALANCE_RE = re.compile(r"\bbalanceOf\s*\(")
 _SNAPSHOT_RE = re.compile(
@@ -23,7 +25,12 @@ _VOTE_NAME_RE = re.compile(
 _VOTE_BODY_RE = re.compile(r"proposalId|\bsupport\b|\bweight\b|\bvotes\b", re.IGNORECASE)
 _EXEC_NAME_RE = re.compile(r"^_?execute", re.IGNORECASE)
 _LOWLEVEL_CALL_RE = re.compile(r"\.\s*(?:call|delegatecall)\s*[({]")
-_EXECUTED_RE = re.compile(r"executed", re.IGNORECASE)
+# An actual *write* to an `executed` flag (`executed = true`, `p.executed = true`,
+# `proposals[id].executed = true`) — the only thing that guards against re-running a
+# proposal. A negative lookahead excludes the `==` comparison (a read/guard), and the
+# `\bexecuted\b` boundary means the near-universal OZ `ProposalExecuted` event name
+# (or a doc-comment mentioning "executed") is not mistaken for the guard.
+_EXECUTED_WRITE_RE = re.compile(r"\bexecuted\b\s*=(?!=)", re.IGNORECASE)
 _FUNC_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
 
 
@@ -70,14 +77,20 @@ def _func_bodies(text: str) -> list[tuple[str, str, int]]:
 def find_governance_issues(sources: list[tuple[str, str]]) -> list[GovernanceIssue]:
     """Flag live-balance voting and unguarded proposal execution."""
     issues: list[GovernanceIssue] = []
-    for path, text in sources:
+    for path, raw in sources:
+        # Blank comments / string literals (byte offsets and line numbers preserved)
+        # so a `proposal` / `balanceOf` mention in a comment or string can't trip the
+        # scope / detector regexes, and an "already executed" doc-comment can't
+        # masquerade as an executed-flag write.
+        text = strip_noncode(raw)
         if not _GOV_RE.search(text):
             continue
-        has_snapshot = bool(_SNAPSHOT_RE.search(text))
 
         for name, body, line in _func_bodies(text):
-            # 1. live-balance voting power
-            if (not has_snapshot and _BALANCE_RE.search(body)
+            # 1. live-balance voting power. The past-snapshot check is scoped to *this
+            # function's* body: a snapshot read elsewhere in the file must not clear a
+            # sibling function that reads a live balanceOf for voting weight.
+            if (not _SNAPSHOT_RE.search(body) and _BALANCE_RE.search(body)
                     and (_VOTE_NAME_RE.search(name) or _VOTE_BODY_RE.search(body))):
                 issues.append(GovernanceIssue(
                     "live-balance-voting", path, line, f"function {name}",
@@ -85,9 +98,12 @@ def find_governance_issues(sources: list[tuple[str, str]]) -> list[GovernanceIss
                     "an attacker can flash-loan the token, vote, and repay in one "
                     "transaction, use getPastVotes at the proposal snapshot"))
 
-            # 2. proposal execution with no executed flag
+            # 2. proposal execution with no executed-flag write. Require an actual
+            # write to the executed flag in this function's body; the OZ
+            # `ProposalExecuted` event name (or any comment) is not a guard, so it no
+            # longer suppresses a genuinely double-executable path.
             if (_EXEC_NAME_RE.match(name) and _LOWLEVEL_CALL_RE.search(body)
-                    and not _EXECUTED_RE.search(body) and not _EXECUTED_RE.search(text)):
+                    and not _EXECUTED_WRITE_RE.search(body)):
                 issues.append(GovernanceIssue(
                     "proposal-double-execution", path, line, f"function {name}",
                     "runs proposal actions with a low-level call but never marks the "

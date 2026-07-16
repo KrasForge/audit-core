@@ -21,7 +21,10 @@ from dataclasses import dataclass
 from ._solparse import line_of as _line_of
 from ._solparse import strip_noncode
 
-_FUNC_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
+# Definition headers whose bodies the collision scan visits: functions plus
+# constructors and modifiers — an `abi.encodePacked` hash can live in any of
+# them, not only a named `function`.
+_FUNC_RE = re.compile(r"\b(?:function\s+\w+|constructor|modifier\s+\w+)\b")
 _KECCAK_PACKED_RE = re.compile(r"keccak256\s*\(\s*abi\.encodePacked\s*\(")
 # Dynamic-typed parameters: string / bytes (not bytesNN) / arrays.
 _STR_BYTES_PARAM_RE = re.compile(
@@ -32,6 +35,22 @@ _CODESIZE_RE = re.compile(r"\bextcodesize\s*\(|\.\s*code\s*\.\s*length|\bisContr
 # `bytes` value or cast. A fixed-width bytesNN (bytes32, ...) is NOT dynamic and
 # must not count toward a packed-encoding collision. (#1063)
 _DYNAMIC_EXPR_RE = re.compile(r'"|\bstring\b|\bbytes\b(?!\d)')
+# A `hex"…"` / `hex'…'` byte literal is a fixed-width `bytesN` constant (e.g. the
+# 2-byte `hex"1901"` EIP-712 prefix), not a dynamic value — strip it before the
+# dynamic-token test so its quote does not miscount as a `string`/`bytes` operand
+# in the canonical `abi.encodePacked(hex"1901", domainSeparator, structHash)`.
+_HEX_LITERAL_RE = re.compile(r"""\bhex(?:"[0-9a-fA-F_]*"|'[0-9a-fA-F_]*')""")
+# A leading function / method call in an argument expression (`getName()`,
+# `token.symbol()`): its return type is unknown at the source level, so it may
+# pack an ambiguous-width (dynamic) value and must count toward a collision.
+_CALL_RE = re.compile(r"([A-Za-z_$][\w$]*)\s*\(")
+# Calls that are NOT dynamic: elementary type casts (`address`, `uint256`,
+# `bytes32`, ...) and fixed-width builtins (hashes / `ecrecover` / `blockhash`)
+# all yield a single fixed-width word, so packing them is unambiguous — keep the
+# `bytes32(...)`-cast case quiet the same way `_DYNAMIC_EXPR_RE` does. (#1063)
+_FIXED_CALL_RE = re.compile(
+    r"(?:address|payable|bool|u?int\d*|bytes\d+"
+    r"|keccak256|sha256|ripemd160|ecrecover|blockhash|addmod|mulmod)")
 
 # -- EIP-712 struct hashing (taxonomy 9.13–9.15) ----------------------------
 # An EIP-712 type string literal: a type name immediately followed by a
@@ -45,6 +64,11 @@ _ABI_ENCODE_RE = re.compile(r"\babi\.encode\s*\(")
 _STRUCT_RE = re.compile(r"\bstruct\s+(\w+)\s*\{([^}]*)\}")
 # An elementary EIP-712 value type — hashed inline, never keccak-wrapped.
 _ELEMENTARY_RE = re.compile(r"(?:address|bool|u?int\d*|bytes\d+)$")
+# A named hash helper applied to a member, e.g. `_hashAsset(order.asset)`,
+# `hashStruct(...)`, `_hashTypedDataV4(...)`. The canonical OZ / Seaport pattern
+# pre-hashes a dynamic / nested member through such a helper (or a cached local)
+# rather than an inline `keccak256`, so it must not be flagged as encoded raw.
+_HASH_HELPER_RE = re.compile(r"[Hh]ash\w*\s*\(")
 # A cached domain separator declared `immutable` (name follows the keyword).
 _IMMUTABLE_DOMAIN_RE = re.compile(
     r"\bimmutable\b[^;=]{0,48}(?:DOMAIN_SEPARATOR|omainSeparator)")
@@ -90,7 +114,8 @@ class EncodingIssue:
 class _Func:
     dynamic: frozenset[str]
     body: str
-    start: int
+    start: int      # absolute offset of the definition keyword
+    brace: int      # absolute offset of the body's opening `{`
 
 
 def _match(text: str, open_pos: int, opener: str, closer: str) -> int:
@@ -126,23 +151,37 @@ def _split_top_level(args: str) -> list[str]:
 def _functions(text: str) -> list[_Func]:
     funcs: list[_Func] = []
     for m in _FUNC_RE.finditer(text):
-        paren = text.find("(", m.end() - 1)
-        close = _match(text, paren, "(", ")")
-        brace = text.find("{", close)
-        semi = text.find(";", close)
+        paren = text.find("(", m.end())
+        brace = text.find("{", m.end())
+        # A modifier may omit its parameter list (`modifier x { ... }`); only
+        # treat the parenthesised span as params when it precedes the body brace.
+        if paren != -1 and (brace == -1 or paren < brace):
+            close = _match(text, paren, "(", ")")
+            brace = text.find("{", close)
+            semi = text.find(";", close)
+            params = text[paren + 1:close]
+        else:
+            semi = text.find(";", m.end())
+            params = ""
         if brace == -1 or (semi != -1 and semi < brace):
             continue
         end = _match(text, brace, "{", "}")
-        params = text[paren + 1:close]
         dyn = set(_STR_BYTES_PARAM_RE.findall(params)) | set(
             _ARRAY_PARAM_RE.findall(params))
-        funcs.append(_Func(frozenset(dyn), text[brace:end + 1], m.start()))
+        funcs.append(_Func(frozenset(dyn), text[brace:end + 1], m.start(), brace))
     return funcs
 
 
 def _dynamic_arg(arg: str, dynamic: frozenset[str]) -> bool:
-    return (_DYNAMIC_EXPR_RE.search(arg) is not None or "[" in arg
-            or arg in dynamic)
+    arg = _HEX_LITERAL_RE.sub("", arg)  # fixed-width byte literal, not dynamic
+    if (_DYNAMIC_EXPR_RE.search(arg) is not None or "[" in arg
+            or arg in dynamic):
+        return True
+    # A call of unknown return type (`getName()`, `token.symbol()`) may pack a
+    # dynamic value; an elementary cast / fixed-width builtin (`bytes32(x)`,
+    # `keccak256(x)`) is a single fixed word and stays quiet.
+    cm = _CALL_RE.search(arg)
+    return cm is not None and _FIXED_CALL_RE.fullmatch(cm.group(1)) is None
 
 
 def _typehash_members(typestring: str) -> tuple[str, list[tuple[str, str]]]:
@@ -193,9 +232,50 @@ def _needs_hashing(typ: str) -> bool:
     return _ELEMENTARY_RE.fullmatch(typ) is None
 
 
+def _enclosing_body(funcs: list[_Func], pos: int) -> str:
+    """Body text of the function/modifier/constructor enclosing *pos* (or "").
+
+    Bodies don't overlap, so the first (and only) function whose absolute body
+    span ``[brace, brace + len(body))`` contains *pos* is the scope; a position
+    outside every body (e.g. a contract-level ``abi.encode`` in a constant
+    initialiser) has no local scope and yields an empty string.
+    """
+    for f in funcs:
+        if f.brace <= pos < f.brace + len(f.body):
+            return f.body
+    return ""
+
+
+def _member_prehashed(arg: str, scope: str) -> bool:
+    """True if *arg* already carries the member's hash rather than a raw value.
+
+    Accepts an inline ``keccak256(...)``, a named hash helper
+    (``_hashAsset(...)`` / ``hashStruct(...)`` / ``_hashTypedDataV4(...)``) and a
+    bare identifier bound to a hash **inside the enclosing function** — a local
+    declared ``bytes32 <ident> = keccak256(...)`` / ``= _hashFoo(...)`` — so the
+    canonical ``abi.encode(TYPEHASH, _hashAsset(order.asset), amountHash)`` shape
+    is not a false ``eip712-dynamic-member-unhashed`` hit.
+
+    The bytes32-local acceptance is scoped to *scope* (the enclosing function
+    body, not the whole file) and requires the local to actually be *assigned* a
+    hash: an unrelated ``bytes32`` declaration elsewhere in the file — or a
+    same-named ``bytes32`` local in a different function — no longer suppresses a
+    genuine raw-member finding (e.g. a ``bytes memory data`` parameter passed
+    straight into ``abi.encode``).
+    """
+    if "keccak256" in arg or _HASH_HELPER_RE.search(arg) is not None:
+        return True
+    ident = arg.strip()
+    return bool(re.fullmatch(r"\w+", ident)) and re.search(
+        rf"\bbytes32\b\s+{re.escape(ident)}\s*=\s*"
+        r"(?:keccak256|[\w.]*[Hh]ash\w*)\s*\(",
+        scope) is not None
+
+
 def _eip712_issues(path: str, text: str) -> list[EncodingIssue]:
     """Flag EIP-712 typehash/struct-hash mismatches and unhashed members."""
     issues: list[EncodingIssue] = []
+    funcs = _functions(text)
     const_map: dict[str, tuple[str, list[tuple[str, str]]]] = {}
     const_pos: dict[str, int] = {}
     for m in _TYPEHASH_ASSIGN_RE.finditer(text):
@@ -242,6 +322,7 @@ def _eip712_issues(path: str, text: str) -> list[EncodingIssue]:
             continue
         data = args[1:]
         line = _line_of(text, em.start())
+        scope = _enclosing_body(funcs, em.start())
         if len(members) != len(data):
             issues.append(EncodingIssue(
                 "eip712-typehash-struct-mismatch", path, line,
@@ -252,7 +333,7 @@ def _eip712_issues(path: str, text: str) -> list[EncodingIssue]:
                     "message accept another (signature-replay)")))
         for i, (typ, fname) in enumerate(members):
             if i < len(data) and _needs_hashing(typ) \
-                    and "keccak256" not in data[i]:
+                    and not _member_prehashed(data[i], scope):
                 issues.append(EncodingIssue(
                     "eip712-dynamic-member-unhashed", path, line,
                     "abi.encode(TYPEHASH, ...)", (
@@ -308,7 +389,7 @@ def find_encoding_issues(sources: list[tuple[str, str]]) -> list[EncodingIssue]:
                 if sum(1 for a in args if _dynamic_arg(a, f.dynamic)) >= 2:
                     issues.append(EncodingIssue(
                         "encodepacked-collision", path,
-                        _line_of(text, f.start) + f.body.count("\n", 0, km.start()),
+                        _line_of(text, f.brace + km.start()),
                         "keccak256(abi.encodePacked(...))",
                         "hashing two or more dynamic values with abi.encodePacked; "
                         "the packed encoding is ambiguous so different inputs can "

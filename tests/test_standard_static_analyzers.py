@@ -33,12 +33,15 @@ from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
     _in_scope_rs_files,
     _in_scope_sol_files,
     _normalize_severity,
+    _parse_4naly3er_md,
     _parse_aderyn_json,
+    _parse_c4udit_text,
     _parse_cargo_audit_json,
     _parse_cargo_clippy_json,
     _parse_functions,
     _parse_mythril_json,
     _parse_olympix_json,
+    _parse_pyrometer_text,
     _parse_semgrep_json,
     _parse_slither_json,
     _parse_solhint_json,
@@ -47,6 +50,8 @@ from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
     _parse_wake_text,
     _strip_comments,
     run_aderyn,
+    run_cargo_audit,
+    run_cargo_clippy,
     run_mythril,
     run_semgrep,
     run_semgrep_custom,
@@ -1135,7 +1140,10 @@ class TestRunStandardStaticAnalyzers:
         hygiene = [r for r in result.runs if r.tool == "code-hygiene"]
         assert len(hygiene) == 1
         assert [f.detector for f in hygiene[0].findings] == ["code-hygiene-dead-code"]
-        assert all(f.severity == "low" for f in hygiene[0].findings)
+        # This module re-normalizes the appended hygiene run onto the canonical
+        # Title-case ladder, so the lowercase "low" the normalizer emits must
+        # surface as "Low" in this module's output.
+        assert all(f.severity == "Low" for f in hygiene[0].findings)
 
     def test_all_tools_available(self, tmp_path: Path):
         _write(tmp_path / "src" / "V.sol", "contract V {}")
@@ -2431,7 +2439,10 @@ class TestParseCargoClippyJson:
         result = _parse_cargo_clippy_json(line)
         assert len(result) == 1
         assert result[0].detector == "clippy::needless_return"
-        assert result[0].severity == "Medium"
+        # A clippy *warning* is a lint → Low (not Medium); the native rustc
+        # level is preserved on rawSeverity for #1030 traceability.
+        assert result[0].severity == "Low"
+        assert result[0].rawSeverity == "warning"
         assert result[0].file == "src/lib.rs"
         assert result[0].line == 42
 
@@ -2718,5 +2729,332 @@ class TestOrchestratorSorobanDispatch:
 
 
 LLM_MOD = MOD
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Issue #1849 regression tests
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+# ── #1849: _RE_STATE_WRITE must not treat `==` as an assignment ────────────
+
+EQUALITY_GUARD_SOL = """\
+pragma solidity ^0.8.0;
+contract Claimer {
+    address owner;
+    uint256 public amount;
+
+    function claim() external {
+        require(owner == msg.sender);
+        payable(msg.sender).transfer(amount);
+    }
+}
+"""
+
+
+class TestStateWriteEqualityFalsePositive:
+    def test_equality_not_treated_as_write(self):
+        src = _strip_comments(EQUALITY_GUARD_SOL)
+        _cname, cbody = _extract_contract_blocks(src)[0]
+        claim = [f for f in _parse_functions(cbody) if f["name"] == "claim"][0]
+        # `owner == msg.sender` is a read-only guard, not a state write.
+        assert "owner" not in claim["state_writes"]
+
+    def test_no_phantom_reentrancy_from_equality_guard(self):
+        src = _strip_comments(EQUALITY_GUARD_SOL)
+        cname, cbody = _extract_contract_blocks(src)[0]
+        funcs = _parse_functions(cbody)
+        for f in funcs:
+            f["contract"] = cname
+        vulns = _detect_unguarded_external_calls(funcs)
+        # Before the fix: a phantom Critical unguarded-external-call on claim().
+        assert [v for v in vulns if "claim" in v.function] == []
+
+    def test_real_assignment_still_detected(self):
+        # The lookahead only blocks `==`; a genuine `=` remains a write.
+        src = _strip_comments(
+            "contract W { uint256 x; function f() external { x = 5; } }")
+        _cname, cbody = _extract_contract_blocks(src)[0]
+        f = [fn for fn in _parse_functions(cbody) if fn["name"] == "f"][0]
+        assert "x" in f["state_writes"]
+
+
+# ── #1849: _RE_FUNC_SIG must accept parameterized modifiers / overrides ────
+
+PARAM_MODIFIER_SOL = """\
+pragma solidity ^0.8.0;
+contract Access {
+    mapping(address => uint256) public balances;
+
+    function pull(uint256 amt) external onlyRole(ADMIN_ROLE) {
+        balances[msg.sender] -= amt;
+        payable(msg.sender).transfer(amt);
+    }
+}
+"""
+
+OVERRIDE_MODIFIER_SOL = """\
+pragma solidity ^0.8.0;
+contract Multi is IA, IB {
+    uint256 public total;
+
+    function bump() external override(IA, IB) {
+        total += 1;
+    }
+}
+"""
+
+
+class TestFuncSigParameterizedQualifiers:
+    def test_parameterized_modifier_visible(self):
+        src = _strip_comments(PARAM_MODIFIER_SOL)
+        _cname, cbody = _extract_contract_blocks(src)[0]
+        names = {f["name"] for f in _parse_functions(cbody)}
+        # Before the fix, `onlyRole(ADMIN_ROLE)` made the whole signature fail
+        # to match, hiding the function from the reentrancy-lock analysis.
+        assert "pull" in names
+
+    def test_parameterized_override_visible(self):
+        src = _strip_comments(OVERRIDE_MODIFIER_SOL)
+        _cname, cbody = _extract_contract_blocks(src)[0]
+        names = {f["name"] for f in _parse_functions(cbody)}
+        assert "bump" in names
+
+    def test_unguarded_external_in_param_modifier_now_caught(self):
+        src = _strip_comments(PARAM_MODIFIER_SOL)
+        cname, cbody = _extract_contract_blocks(src)[0]
+        funcs = _parse_functions(cbody)
+        for f in funcs:
+            f["contract"] = cname
+        vulns = _detect_unguarded_external_calls(funcs)
+        assert any("pull" in v.function for v in vulns)
+
+
+# ── #1849: run_solhint must scan the resolved in-scope files ───────────────
+
+
+class TestRunSolhintScope:
+    def test_uses_in_scope_files(self, tmp_path: Path):
+        captured: dict = {}
+
+        def fake_run(cmd, **kw):
+            captured["cmd"] = list(cmd)
+            return _FakeResult(stdout="[]")
+
+        with patch(f"{MOD}.run", side_effect=fake_run):
+            run_solhint(tmp_path, ["src/A.sol", "src/B.sol"], output_dir=tmp_path)
+        assert "src/A.sol" in captured["cmd"]
+        assert "src/B.sol" in captured["cmd"]
+        assert "contracts/**/*.sol" not in captured["cmd"]
+
+    def test_falls_back_to_glob_without_files(self, tmp_path: Path):
+        captured: dict = {}
+
+        def fake_run(cmd, **kw):
+            captured["cmd"] = list(cmd)
+            return _FakeResult(stdout="[]")
+
+        with patch(f"{MOD}.run", side_effect=fake_run):
+            run_solhint(tmp_path, output_dir=tmp_path)
+        assert "contracts/**/*.sol" in captured["cmd"]
+
+    def test_orchestrator_passes_in_scope_files(self, tmp_path: Path):
+        _write(tmp_path / "src" / "V.sol", "contract V {}")
+        captured: dict = {"solhint": None}
+
+        def fake_which(name):
+            return name == "solhint"
+
+        def fake_run(cmd, **kw):
+            if cmd and cmd[0] == "solhint":
+                captured["solhint"] = list(cmd)
+            return _FakeResult(stdout="[]")
+
+        with patch(f"{MOD}.which", side_effect=fake_which), \
+             patch(f"{MOD}.run", side_effect=fake_run):
+            run_standard_static_analyzers(
+                tmp_path, {}, {}, {}, {}, output_dir=tmp_path)
+        assert captured["solhint"] is not None
+        assert "src/V.sol" in captured["solhint"]
+
+
+# ── #1849: non-zero exit + parseable findings is a clean run, not an error ─
+
+
+class TestSubprocessStatusOnFindings:
+    def test_solhint_nonzero_with_findings_is_ok(self, tmp_path: Path):
+        out = json.dumps([{"filePath": "src/T.sol", "messages": [
+            {"line": 5, "severity": 2, "message": "m", "ruleId": "r"}]}])
+        with patch(f"{MOD}.run",
+                   return_value=_FakeResult(stdout=out, returncode=1)):
+            result = run_solhint(tmp_path, ["src/T.sol"], output_dir=tmp_path)
+        assert result.findings
+        assert result.status == "ok"
+        assert result.returnCode == 1
+
+    def test_solhint_nonzero_no_output_is_error(self, tmp_path: Path):
+        with patch(f"{MOD}.run", return_value=_FakeResult(
+                stdout="", stderr="bad config", returncode=1)):
+            result = run_solhint(tmp_path, ["src/T.sol"], output_dir=tmp_path)
+        assert result.findings == []
+        assert result.status == "error"
+
+    def test_mythril_nonzero_with_findings_is_ok(self, tmp_path: Path):
+        out = json.dumps({"issues": [
+            {"title": "X", "severity": "High", "filename": "a.sol",
+             "lineno": 1, "description": "d"}]})
+        with patch(f"{MOD}.run",
+                   return_value=_FakeResult(stdout=out, returncode=1)):
+            result = run_mythril(tmp_path, ["src/A.sol"], output_dir=tmp_path)
+        assert result.findings
+        assert result.status == "ok"
+
+    def test_cargo_audit_nonzero_with_findings_is_ok(self, tmp_path: Path):
+        raw = json.dumps({"vulnerabilities": {"list": [
+            {"advisory": {"id": "RUSTSEC-2021-001", "title": "v",
+                          "severity": "high"},
+             "package": {"name": "foo", "version": "1.0.0"}}]}})
+        with patch(f"{MOD}.run",
+                   return_value=_FakeResult(stdout=raw, returncode=1)):
+            result = run_cargo_audit(tmp_path, output_dir=tmp_path)
+        assert result.findings
+        assert result.status == "ok"
+
+
+# ── #1849: rawSeverity carries the tool's *native* label (#1030) ───────────
+
+
+class TestRawSeverityNativeLabels:
+    def test_4naly3er_native_tag(self):
+        md = "## [M-01] A medium issue\n\n- Found in src/A.sol:10\n"
+        findings = _parse_4naly3er_md(md)
+        assert findings
+        assert findings[0].rawSeverity == "M"      # native tag, not "Medium"
+        assert findings[0].severity == "Medium"
+
+    def test_c4udit_native_label(self):
+        findings = _parse_c4udit_text("[LOW] src/A.sol:5 a low finding")
+        assert findings
+        assert findings[0].rawSeverity == "LOW"    # native tag, not "Low"
+        assert findings[0].severity == "Low"
+
+    def test_pyrometer_native_label(self):
+        findings = _parse_pyrometer_text("warn: src/A.sol:12 possible overflow")
+        assert findings
+        assert findings[0].rawSeverity == "warn"   # native label, not "Medium"
+        assert findings[0].severity == "Medium"
+
+    def test_clippy_native_level(self):
+        line = json.dumps({"reason": "compiler-message", "message": {
+            "level": "warning", "code": {"code": "clippy::x"}, "message": "m",
+            "spans": [{"file_name": "src/lib.rs", "line_start": 1,
+                       "is_primary": True}]}})
+        findings = _parse_cargo_clippy_json(line)
+        assert findings[0].rawSeverity == "warning"
+        assert findings[0].severity == "Low"
+
+
+# ── #1849: clippy warm-cache re-run needs a cargo clean first ──────────────
+
+
+class TestRunCargoClippyClean:
+    def test_runs_cargo_clean_before_clippy(self, tmp_path: Path):
+        calls: list = []
+
+        def fake_run(cmd, **kw):
+            calls.append(list(cmd))
+            return _FakeResult(stdout="")
+
+        with patch(f"{MOD}.run", side_effect=fake_run):
+            run_cargo_clippy(tmp_path, output_dir=tmp_path)
+
+        clean_idx = next(
+            (i for i, c in enumerate(calls) if c[:2] == ["cargo", "clean"]), None)
+        clippy_idx = next(
+            (i for i, c in enumerate(calls) if c[:2] == ["cargo", "clippy"]), None)
+        assert clean_idx is not None
+        assert clippy_idx is not None
+        assert clean_idx < clippy_idx
+
+
+# ── #1849: _in_scope_sol_files excludes by path segment, not substring ─────
+
+
+class TestInScopeSolFilesSegmentExclusion:
+    def test_does_not_exclude_src_mylib(self, tmp_path: Path):
+        _write(tmp_path / "src" / "mylib" / "Token.sol", "contract Token {}")
+        # "src/mylib/Token.sol" contains the substring "lib/" but "lib" is not a
+        # path segment, so it must be kept.
+        assert _in_scope_sol_files(tmp_path, {}) == ["src/mylib/Token.sol"]
+
+    def test_still_excludes_real_lib_dir(self, tmp_path: Path):
+        _write(tmp_path / "src" / "Vault.sol", "contract Vault {}")
+        _write(tmp_path / "lib" / "oz" / "ERC20.sol", "contract ERC20 {}")
+        assert _in_scope_sol_files(tmp_path, {}) == ["src/Vault.sol"]
+
+    def test_does_not_exclude_contest_dir(self, tmp_path: Path):
+        # "contest/" ends with the substring "test/" but is not a `test` segment.
+        _write(tmp_path / "contest" / "A.sol", "contract A {}")
+        assert _in_scope_sol_files(tmp_path, {}) == ["contest/A.sol"]
+
+
+# ── #1849: cargo audit must surface RUSTSEC warnings, not only vulns ───────
+
+
+class TestCargoAuditWarnings:
+    def test_parses_rustsec_warnings(self):
+        raw = json.dumps({
+            "vulnerabilities": {"list": []},
+            "warnings": {
+                "unmaintained": [
+                    {"kind": "unmaintained",
+                     "package": {"name": "ansi_term", "version": "0.12.1"},
+                     "advisory": {"id": "RUSTSEC-2021-0139",
+                                  "title": "ansi_term is unmaintained"}}
+                ],
+                "yanked": [
+                    {"kind": "yanked",
+                     "package": {"name": "foo", "version": "1.2.3"}}
+                ],
+            },
+        })
+        result = _parse_cargo_audit_json(raw)
+        ids = {f.detector for f in result}
+        assert "RUSTSEC-2021-0139" in ids
+        assert len(result) == 2
+        unmaint = [f for f in result if f.detector == "RUSTSEC-2021-0139"][0]
+        assert unmaint.severity == "Low"
+        assert unmaint.rawSeverity == "unmaintained"
+        yanked = [f for f in result if "foo" in f.file][0]
+        assert yanked.severity == "Low"
+
+    def test_warnings_without_vulns_key(self):
+        raw = json.dumps({"warnings": {"unsound": [
+            {"kind": "unsound", "package": {"name": "bar", "version": "0.1.0"}}]}})
+        result = _parse_cargo_audit_json(raw)
+        assert len(result) == 1
+        assert result[0].severity == "Low"
+
+
+# ── #1849: wake parser tolerates ANSI colour + leading indentation ─────────
+
+
+class TestWakeRobustness:
+    def test_parses_ansi_colored_line(self):
+        line = "\x1b[33mWarning:\x1b[0m reentrancy src/V.sol:42 desc"
+        findings = _parse_wake_text(line)
+        assert len(findings) == 1
+        assert findings[0].detector == "reentrancy"
+        assert findings[0].file == "src/V.sol"
+
+    def test_parses_indented_line(self):
+        findings = _parse_wake_text("    Warning: reentrancy src/V.sol:42 desc")
+        assert len(findings) == 1
+        assert findings[0].detector == "reentrancy"
+
+    def test_plain_line_still_parses(self):
+        findings = _parse_wake_text("Info: unused-return src/T.sol:10 x")
+        assert len(findings) == 1
+        assert findings[0].severity == "Low"
 
 

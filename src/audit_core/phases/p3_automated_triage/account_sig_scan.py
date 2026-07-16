@@ -22,6 +22,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from ._solparse import strip_noncode
+
 _FUNC_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
 
 # Scope: the file implements ERC-1271, or references the 6492 / 7739 surface.
@@ -105,7 +107,20 @@ def find_account_sig_issues(
 ) -> list[AccountSigIssue]:
     """Flag ERC-6492 / ERC-7739 smart-account signature hazards."""
     issues: list[AccountSigIssue] = []
-    for path, text in sources:
+    for path, raw in sources:
+        # Strip comments (but KEEP string literals) before matching. Blanking
+        # comments stops a token parked in a comment from either faking
+        # account-domain binding (e.g. "address(this)" / "DOMAIN_SEPARATOR" /
+        # "block.chainid" in a comment suppressing the 7739 replay finding) or
+        # fabricating the ".recover(" recovery signal. String literals are kept
+        # (strings=False) because the ERC-7739 defensive rehash passes its
+        # EIP-712 type descriptor ("TypedDataSign(...)" / "PersonalSign(...)") as
+        # a *string argument*, and _DOMAIN_BIND_RE / _SCOPE_RE key off those
+        # TypedDataSign/PersonalSign markers — blanking the literal would erase
+        # the very binding evidence and fake a cross-account-replay finding.
+        # Consistent with encoding_scan / signature_replay, which read type
+        # strings the same way. Offsets are preserved, so lines stay correct.
+        text = strip_noncode(raw, strings=False)
         if not (_SCOPE_RE.search(text) or _EXT_1271_RE.search(text)):
             continue
         implements_1271 = "function isValidSignature" in text

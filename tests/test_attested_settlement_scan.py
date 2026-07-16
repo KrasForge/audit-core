@@ -188,6 +188,116 @@ def test_immutable_root_claim_no_false_replay():
         BAD_CLAIM_REDIRECT)
 
 
+# --- comment / string stripping (no strip_noncode → false neg/pos) ----------
+
+# Bad: still an instant, timelock-free root swap — the only "delay"/"queue"
+# tokens live in a comment and a revert string, so a raw-body match would
+# wrongly suppress the High attested-root-swappable-no-timelock finding.
+BAD_ROOT_TIMELOCK_WORD_IN_COMMENT = """
+contract Airdrop {
+    bytes32 public merkleRoot;
+    address public owner;
+    function setMerkleRoot(bytes32 newRoot) external {
+        require(msg.sender == owner, "not owner");
+        // no delay / queue / timelock here, the swap is immediate
+        merkleRoot = newRoot;
+    }
+}
+"""
+
+BAD_ROOT_TIMELOCK_WORD_IN_STRING = """
+contract Airdrop {
+    bytes32 public merkleRoot;
+    address public owner;
+    function setMerkleRoot(bytes32 newRoot) external {
+        require(msg.sender == owner, "queue the root via governance first");
+        merkleRoot = newRoot;
+    }
+}
+"""
+
+# Bad: an ungated sweep whose only "deadline" token is a TODO comment — a
+# raw-body match would wrongly suppress attested-sweep-no-deadline.
+BAD_SWEEP_DEADLINE_WORD_IN_COMMENT = """
+contract Payout {
+    bytes32 public merkleRoot;
+    IERC20 public token;
+    address public treasury;
+    function sweepUnclaimed() external {
+        // TODO: add a deadline / claimWindow gate before mainnet
+        token.transfer(treasury, token.balanceOf(address(this)));
+    }
+}
+"""
+
+# Bad: mutable root + index-only nullifier (a real replay), but a comment
+# mentions `claimed[root][index]`; a raw-body match on the root-scoped-nullifier
+# pattern would wrongly suppress attested-claim-replayable-nullifier.
+BAD_NULLIFIER_ROOT_SCOPE_IN_COMMENT = """
+contract RewardDistributor {
+    bytes32 public merkleRoot;
+    address public owner;
+    IERC20 public token;
+    mapping(uint256 => bool) public claimed;
+    function setMerkleRoot(bytes32 newRoot) external {
+        require(msg.sender == owner);
+        merkleRoot = newRoot;
+    }
+    function claim(
+        uint256 index, address account, uint256 amount, bytes32[] calldata proof
+    ) external {
+        require(!claimed[index], "claimed");
+        bytes32 leaf = keccak256(abi.encodePacked(index, account, amount));
+        require(MerkleProof.verify(proof, merkleRoot, leaf), "bad proof");
+        // future: scope to claimed[root][index] so a root swap resets replay
+        claimed[index] = true;
+        token.transfer(account, amount);
+    }
+}
+"""
+
+# Good: a setter that never assigns the live root — the only `root =` is in a
+# comment. A raw-body match on the root-assign pattern would misfire a High.
+COMMENTED_ROOT_ASSIGN_NO_SWAP = """
+contract Proposer {
+    bytes32 public merkleRoot;
+    event RootProposed(bytes32 r);
+    function commitRoot(bytes32 newRoot) external {
+        // this does not set the live root = it only proposes it off-chain
+        emit RootProposed(newRoot);
+    }
+}
+"""
+
+
+def test_comment_timelock_word_does_not_suppress_root_swap():
+    # "delay"/"queue" inside a comment must not hide the High root-swap finding.
+    assert "attested-root-swappable-no-timelock" in _shapes(
+        BAD_ROOT_TIMELOCK_WORD_IN_COMMENT)
+
+
+def test_string_timelock_word_does_not_suppress_root_swap():
+    # "queue" inside a revert string must not hide the High root-swap finding.
+    assert "attested-root-swappable-no-timelock" in _shapes(
+        BAD_ROOT_TIMELOCK_WORD_IN_STRING)
+
+
+def test_comment_deadline_word_does_not_suppress_sweep():
+    assert "attested-sweep-no-deadline" in _shapes(
+        BAD_SWEEP_DEADLINE_WORD_IN_COMMENT)
+
+
+def test_comment_root_scope_does_not_suppress_replay():
+    assert "attested-claim-replayable-nullifier" in _shapes(
+        BAD_NULLIFIER_ROOT_SCOPE_IN_COMMENT)
+
+
+def test_commented_root_assign_no_false_root_swap():
+    # A `root =` that lives only in a comment must not trip the root-swap High.
+    assert "attested-root-swappable-no-timelock" not in _shapes(
+        COMMENTED_ROOT_ASSIGN_NO_SWAP)
+
+
 def _repo(tmp_path: Path) -> Path:
     repo = tmp_path / "repo"
     (repo / "src").mkdir(parents=True)

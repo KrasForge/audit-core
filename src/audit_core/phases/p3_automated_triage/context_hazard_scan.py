@@ -19,7 +19,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from ._solparse import line_of as _line_of
+from ._solparse import line_of as _line_of, strip_noncode
 
 # An immutable state variable declaration; the name after the keyword is captured.
 _IMMUTABLE_RE = re.compile(r"\bimmutable\s+(\w+)")
@@ -67,7 +67,13 @@ def find_context_hazard_issues(
 ) -> list[ContextHazardIssue]:
     """Flag immutables in upgradeable contracts and gas-price-dependent logic."""
     issues: list[ContextHazardIssue] = []
-    for path, text in sources:
+    for path, raw in sources:
+        # Strip comments and string literals so an `immutable`, `tx.gasprice`, or
+        # upgradeable-marker token mentioned only in a comment/string is not matched
+        # as live code (e.g. `// do not gate on tx.gasprice` or `// immutable owner`).
+        # strip_noncode blanks each span to same-length spaces, so line_of / _snippet
+        # offsets are preserved. (#1875)
+        text = strip_noncode(raw)
         if _UPGRADEABLE_RE.search(text):
             for m in _IMMUTABLE_RE.finditer(text):
                 issues.append(ContextHazardIssue(

@@ -53,11 +53,15 @@ contract GoodAccount {
 }
 """
 
-# Good: same EntryPoint verifier, but supports ERC-6492 (0x6492 wrapper).
+# Good: same EntryPoint verifier, but supports ERC-6492 (0x6492 wrapper). The
+# marker lives in real code (the detection suffix constant), not just a comment,
+# so it survives comment stripping.
 GOOD_6492 = """
 contract GoodVerifier {
     IEntryPoint public entryPoint;
-    // Supports the ERC-6492 0x6492 wrapper for counterfactual signers.
+    // ERC-6492 detection suffix for counterfactual signers.
+    bytes32 constant ERC6492_SUFFIX =
+        0x6492649264926492649264926492649264926492649264926492649264926492;
     function checkOrder(address signer, bytes32 hash, bytes calldata sig)
         external view
     {
@@ -73,6 +77,72 @@ contract GoodVerifier {
 NOT_SIG = """
 contract Token {
     function transfer(address to, uint256 a) external { bal[to] += a; }
+}
+"""
+
+# Bad: recovers over the raw hash with no binding; a comment merely *mentions*
+# the binding tokens (address(this) / DOMAIN_SEPARATOR / block.chainid) while the
+# code binds nothing. The comment must not suppress the cross-account-replay
+# finding (false negative before comment stripping).
+COMMENT_BINDING = """
+contract CommentBoundAccount {
+    address owner;
+    function isValidSignature(bytes32 hash, bytes calldata sig)
+        external view returns (bytes4)
+    {
+        // TODO: bind to DOMAIN_SEPARATOR / address(this) / block.chainid here.
+        if (ECDSA.recover(hash, sig) == owner) return 0x1626ba7e;
+        return 0xffffffff;
+    }
+}
+"""
+
+# Not a finding: no signature recovery at all (an approval map is consulted). A
+# stale comment mentions ECDSA.recover( , which must not fabricate the recover
+# signal (false positive before comment stripping).
+COMMENT_RECOVER = """
+contract StubAccount {
+    mapping(bytes32 => bool) approved;
+    function isValidSignature(bytes32 hash, bytes calldata sig)
+        external view returns (bytes4)
+    {
+        // Legacy path used ECDSA.recover(hash, sig); now uses an approval map.
+        if (approved[hash]) return 0x1626ba7e;
+        return 0xffffffff;
+    }
+}
+"""
+
+# Good: proper ERC-7739 defensive rehash. The account rebinds the hash by nesting
+# it under an EIP-712 type descriptor passed as a *string literal argument*
+# ("PersonalSign(bytes prefixed)"). _DOMAIN_BIND_RE keys off the PersonalSign /
+# TypedDataSign markers, which live only inside that string literal — so the
+# literal must survive comment stripping or the pass fakes a cross-account-replay
+# finding over code that actually binds the signature. (regression: strings=False)
+NESTED_REHASH_BOUND = """
+contract NestedRehashAccount {
+    address owner;
+    function isValidSignature(bytes32 hash, bytes calldata sig)
+        external view returns (bytes4)
+    {
+        bytes32 digest = _nestedRehash(hash, "PersonalSign(bytes prefixed)");
+        if (ECDSA.recover(digest, sig) == owner) return 0x1626ba7e;
+        return 0xffffffff;
+    }
+}
+"""
+
+# Good: same, using the TypedDataSign type descriptor as the string argument.
+TYPEDDATASIGN_REHASH_BOUND = """
+contract TypedRehashAccount {
+    address owner;
+    function isValidSignature(bytes32 hash, bytes calldata sig)
+        external view returns (bytes4)
+    {
+        bytes32 digest = _rehash(hash, "TypedDataSign(Contents contents)");
+        if (ECDSA.recover(digest, sig) == owner) return 0x1626ba7e;
+        return 0xffffffff;
+    }
 }
 """
 
@@ -99,6 +169,29 @@ def test_erc6492_supported_quiet():
 
 def test_non_sig_ignored():
     assert _shapes(NOT_SIG) == set()
+
+
+def test_comment_domain_binding_does_not_suppress_replay():
+    # Binding tokens sitting only in a comment must not mask the raw-hash recover.
+    assert "sig-7739-cross-account-replay" in _shapes(COMMENT_BINDING)
+
+
+def test_comment_recover_does_not_fabricate():
+    # A ".recover(" reference living only in a comment must not raise a finding.
+    assert _shapes(COMMENT_RECOVER) == set()
+
+
+def test_nested_rehash_string_binding_quiet():
+    # The ERC-7739 defensive rehash writes its EIP-712 type descriptor as a
+    # string-literal argument ("PersonalSign(...)"). That literal is the only
+    # account-binding evidence, so it must survive comment stripping — otherwise
+    # the pass fakes a cross-account-replay finding over correctly bound code.
+    assert _shapes(NESTED_REHASH_BOUND) == set()
+
+
+def test_typeddatasign_string_binding_quiet():
+    # Same, for the TypedDataSign type descriptor passed as a string argument.
+    assert _shapes(TYPEDDATASIGN_REHASH_BOUND) == set()
 
 
 def _repo(tmp_path: Path) -> Path:

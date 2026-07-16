@@ -149,6 +149,89 @@ contract Sneaky {
         assert "unauthenticated-vrf-callback" in dets
 
 
+# ── finding: msg.sender must be a real gate, not merely logged (FN) ──────────
+
+# A hand-rolled external callback that only *logs* msg.sender (no require / if /
+# comparison) is unauthenticated: anyone can call it with forged random words.
+# ``requestId`` is used, so only the auth shape is at issue here.
+SENDER_ONLY_LOGGED = """
+contract Logger {
+    uint256 public result;
+    event Filled(address by, uint256 word);
+    function fulfillRandomWords(uint256 requestId, uint256[] memory w) external {
+        emit Filled(msg.sender, w[0]);
+        result = w[requestId % w.length];
+    }
+}
+"""
+
+# An ``if``-style coordinator gate must still be recognised as a real check.
+SENDER_IF_GATE = """
+contract IfGate {
+    address coordinator;
+    uint256 result;
+    function fulfillRandomWords(uint256 requestId, uint256[] memory w) external {
+        if (msg.sender != coordinator) revert();
+        result = w[requestId % w.length];
+    }
+}
+"""
+
+# ── finding: single-outstanding-request consumer is not unbound (FP) ─────────
+
+# Stores the request id in a scalar and gates re-requests, so only one request is
+# ever in flight; ignoring the callback's requestId is safe -> must NOT flag.
+SINGLE_OUTSTANDING = """
+contract Coinflip is VRFConsumerBaseV2 {
+    uint256 public s_requestId;
+    uint256 public result;
+    function flip() external {
+        require(s_requestId == 0, "pending");
+        s_requestId = COORDINATOR.requestRandomWords(keyHash, subId, 3, 200000, 1);
+    }
+    function fulfillRandomWords(uint256 requestId, uint256[] memory rw) internal override {
+        result = rw[0];
+        s_requestId = 0;
+    }
+}
+"""
+
+# Tracks multiple requests in a request-id-keyed mapping but the callback drops
+# requestId -> a stale/duplicate fulfillment is applied blindly -> must flag.
+MULTI_REQUEST_UNBOUND = """
+contract MultiRaffle is VRFConsumerBaseV2 {
+    mapping(uint256 => address) public players;
+    address public winner;
+    function fulfillRandomWords(uint256 requestId, uint256[] memory rw) internal override {
+        winner = address(uint160(rw[0]));
+    }
+}
+"""
+
+
+class TestSenderGate:
+    def test_sender_only_logged_still_flags(self):
+        # Logging msg.sender is not an auth gate; the callback stays forgeable.
+        dets = {f.detector for f in scan_findings([("g.sol", SENDER_ONLY_LOGGED)])}
+        assert dets == {"unauthenticated-vrf-callback"}
+
+    def test_if_style_gate_is_silent(self):
+        # An ``if (msg.sender != coordinator) revert`` gate is a real check.
+        assert find_vrf_issues([("i.sol", SENDER_IF_GATE)]) == []
+
+
+class TestSingleOutstanding:
+    def test_single_outstanding_consumer_not_flagged(self):
+        dets = {f.detector for f in scan_findings([("c.sol", SINGLE_OUTSTANDING)])}
+        assert "unchecked-vrf-request-id" not in dets
+        assert dets == set()
+
+    def test_multi_request_mapping_still_flagged(self):
+        # A request table means the callback MUST re-bind on requestId.
+        dets = {f.detector for f in scan_findings([("m.sol", MULTI_REQUEST_UNBOUND)])}
+        assert dets == {"unchecked-vrf-request-id"}
+
+
 class TestFold:
     def test_fold_appends_a_run(self):
         data = fold_into_static_analysis(None, scan_findings([("r.sol", UNAUTH_CALLBACK)]))

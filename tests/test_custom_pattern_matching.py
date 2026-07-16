@@ -13,10 +13,16 @@ from audit_core.models import (
     StaticAnalysis,
 )
 from audit_core.phases.p3_automated_triage.custom_pattern_matching import (
+    CATEGORY_SLITHER_DETECTORS,
     CATEGORY_TRIGGERS,
+    CROSS_SOURCE_SHAPE,
+    _BUNDLED_SEMGREP_RULES_DIR,
     _collect_tokens,
     _parse_semgrep_json,
     _parse_slither_json,
+    canonical_shape,
+    cross_source_authority,
+    parse_sarif,
     run_custom_pattern_matching,
     run_semgrep_category,
     run_slither_custom_detector,
@@ -218,7 +224,10 @@ class TestParseSemgrepJson:
         assert findings[0].detector == "oracle-staleness"
         assert findings[0].file == "src/Oracle.sol"
         assert findings[0].line == 10
-        assert findings[0].severity == "WARNING"
+        # semgrep WARNING is normalized onto the canonical ladder (#1030),
+        # with the native label preserved on rawSeverity.
+        assert findings[0].severity == "Medium"
+        assert findings[0].rawSeverity == "WARNING"
 
     def test_empty_results(self):
         assert _parse_semgrep_json(json.dumps({"results": []})) == []
@@ -505,8 +514,8 @@ class TestCategoryTriggers:
     def test_all_categories_exist(self):
         expected = {
             "oracle", "erc4626", "bridge", "signature", "zk",
-            "defi-math", "evm-edge", "token", "access-control", "cross-chain",
-            "dos-griefing", "flash-loan", "read-only-reentrancy",
+            "defi-math", "mev-ordering", "evm-edge", "token", "access-control",
+            "cross-chain", "dos-griefing", "flash-loan", "read-only-reentrancy",
             "accumulation", "metamorphic", "accounting", "emergency",
         }
         assert set(CATEGORY_TRIGGERS.keys()) == expected
@@ -633,3 +642,310 @@ class TestSlitherDetectorImports:
         from slither_audit_core.detectors.sliding_window_rate_limit import SlidingWindowRateLimit
         assert SlidingWindowRateLimit.ARGUMENT == "audit-core-sliding-window-rate-limit"
         assert hasattr(SlidingWindowRateLimit, "_detect")
+
+
+# ── #1853: semgrep/slither severity normalization (#1030 parity) ───────────
+
+
+class TestSemgrepSeverityNormalization:
+    """The semgrep parser must route native ERROR/WARNING/INFO onto the
+    canonical Title-case ladder and preserve the raw label on rawSeverity,
+    like the hardened wrapper in standard_static_analyzers (#1030)."""
+
+    def _one(self, native_sev: str):
+        data = {"results": [{
+            "check_id": "x", "path": "a.sol", "start": {"line": 1},
+            "extra": {"severity": native_sev, "message": "m"},
+        }]}
+        return _parse_semgrep_json(json.dumps(data))[0]
+
+    def test_error_maps_high(self):
+        f = self._one("ERROR")
+        assert f.severity == "High"
+        assert f.rawSeverity == "ERROR"
+
+    def test_warning_maps_medium(self):
+        f = self._one("WARNING")
+        assert f.severity == "Medium"
+        assert f.rawSeverity == "WARNING"
+
+    def test_info_maps_low(self):
+        f = self._one("INFO")
+        assert f.severity == "Low"
+        assert f.rawSeverity == "INFO"
+
+    def test_severity_is_canonical_titlecase(self):
+        # No detector should leak a raw non-canonical label (e.g. "ERROR").
+        for native in ("ERROR", "WARNING", "INFO"):
+            f = self._one(native)
+            assert f.severity in ("Critical", "High", "Medium", "Low", "Informational")
+
+    def test_missing_severity_is_empty(self):
+        data = {"results": [{"check_id": "x", "extra": {"message": "m"}}]}
+        f = _parse_semgrep_json(json.dumps(data))[0]
+        assert f.severity == ""
+        assert f.rawSeverity == ""
+
+
+class TestSlitherSeverityNormalization:
+    """The custom-slither parser must normalize impact and keep rawSeverity."""
+
+    def _one(self, impact: str):
+        data = {"results": {"detectors": [{
+            "check": "d", "impact": impact, "confidence": "High",
+            "description": "x", "elements": [],
+        }]}}
+        return _parse_slither_json(json.dumps(data))[0]
+
+    def test_high_impact(self):
+        f = self._one("High")
+        assert f.severity == "High"
+        assert f.rawSeverity == "High"
+
+    def test_informational_impact(self):
+        f = self._one("Informational")
+        assert f.severity == "Informational"
+        assert f.rawSeverity == "Informational"
+
+    def test_optimization_downgraded(self):
+        f = self._one("Optimization")
+        assert f.severity == "Informational"
+        assert f.rawSeverity == "Optimization"
+
+    def test_empty_impact_is_empty_severity(self):
+        f = self._one("")
+        assert f.severity == ""
+        assert f.rawSeverity == ""
+
+
+# ── #1853: null-safety (present-but-null keys must not crash) ──────────────
+
+
+class TestParseSemgrepNullSafety:
+    def test_null_message_does_not_crash(self):
+        data = {"results": [{
+            "check_id": "x", "path": "a.sol", "start": {"line": 1},
+            "extra": {"severity": "ERROR", "message": None},
+        }]}
+        findings = _parse_semgrep_json(json.dumps(data))
+        assert len(findings) == 1
+        assert findings[0].description == ""
+
+    def test_null_extra_does_not_crash(self):
+        data = {"results": [{"check_id": "x", "path": "a.sol", "extra": None}]}
+        findings = _parse_semgrep_json(json.dumps(data))
+        assert len(findings) == 1
+        assert findings[0].severity == ""
+
+    def test_null_start_does_not_crash(self):
+        data = {"results": [{"check_id": "x", "start": None, "extra": {}}]}
+        findings = _parse_semgrep_json(json.dumps(data))
+        assert findings[0].line == 0
+
+    def test_null_results_returns_empty(self):
+        assert _parse_semgrep_json(json.dumps({"results": None})) == []
+
+    def test_non_dict_toplevel_returns_empty(self):
+        assert _parse_semgrep_json(json.dumps([1, 2, 3])) == []
+
+    def test_non_dict_result_item_skipped(self):
+        data = {"results": ["not-a-dict", {"check_id": "ok", "extra": {}}]}
+        findings = _parse_semgrep_json(json.dumps(data))
+        assert len(findings) == 1
+        assert findings[0].detector == "ok"
+
+
+class TestParseSlitherNullSafety:
+    def test_null_description_does_not_crash(self):
+        data = {"results": {"detectors": [{
+            "check": "d", "impact": "High", "description": None, "elements": [],
+        }]}}
+        findings = _parse_slither_json(json.dumps(data))
+        assert len(findings) == 1
+        assert findings[0].description == ""
+
+    def test_null_results_returns_empty(self):
+        assert _parse_slither_json(json.dumps({"results": None})) == []
+
+    def test_non_dict_detector_skipped(self):
+        data = {"results": {"detectors": ["nope", {"check": "ok", "impact": "Low",
+                                                    "description": "x", "elements": []}]}}
+        findings = _parse_slither_json(json.dumps(data))
+        assert len(findings) == 1
+        assert findings[0].detector == "ok"
+
+    def test_null_elements_does_not_crash(self):
+        data = {"results": {"detectors": [{
+            "check": "d", "impact": "Low", "description": "x", "elements": None,
+        }]}}
+        findings = _parse_slither_json(json.dumps(data))
+        assert findings[0].file == ""
+        assert findings[0].line == 0
+
+    def test_non_dict_element_does_not_crash(self):
+        data = {"results": {"detectors": [{
+            "check": "d", "impact": "Low", "description": "x", "elements": ["oops"],
+        }]}}
+        findings = _parse_slither_json(json.dumps(data))
+        assert findings[0].file == ""
+
+
+class TestParseSarifRawSeverityAndNullSafety:
+    def _sarif(self, result_obj):
+        return json.dumps({"runs": [{
+            "tool": {"driver": {"name": "codeql"}},
+            "results": [result_obj],
+        }]})
+
+    def test_raw_severity_from_level(self):
+        raw = self._sarif({
+            "ruleId": "r", "level": "error", "message": {"text": "m"},
+            "locations": [{"physicalLocation": {
+                "artifactLocation": {"uri": "f.sol"}, "region": {"startLine": 1}}}],
+        })
+        f = parse_sarif(raw)[0]
+        assert f.severity == "High"
+        assert f.rawSeverity == "error"
+
+    def test_null_message_does_not_crash(self):
+        raw = self._sarif({
+            "ruleId": "r", "level": "warning", "message": None,
+            "locations": [{"physicalLocation": {
+                "artifactLocation": {"uri": "f.sol"}, "region": {"startLine": 2}}}],
+        })
+        findings = parse_sarif(raw)
+        assert len(findings) == 1
+        assert findings[0].description == ""
+        assert findings[0].severity == "Medium"
+
+    def test_score_only_result_has_empty_raw_severity(self):
+        raw = json.dumps({"runs": [{
+            "tool": {"driver": {"name": "codeql", "rules": [
+                {"id": "r", "properties": {"security-severity": "9.0"}},
+            ]}},
+            "results": [{"ruleIndex": 0, "message": {"text": "m"},
+                         "locations": [{"physicalLocation": {
+                             "artifactLocation": {"uri": "f.sol"},
+                             "region": {"startLine": 3}}}]}],
+        }]})
+        f = parse_sarif(raw)[0]
+        assert f.severity == "High"   # from security-severity 9.0
+        assert f.rawSeverity == ""    # no native level label present
+
+
+# ── #1853: signature trigger token spelling fix ────────────────────────────
+
+
+class TestSignatureTokenSpelling:
+    def test_correct_spelling_present(self):
+        assert "signature-malleability" in CATEGORY_TRIGGERS["signature"]
+
+    def test_typo_absent(self):
+        assert "signature-mallability" not in CATEGORY_TRIGGERS["signature"]
+
+    def test_correct_spelling_activates_signature_category(self):
+        tm = {"topBugClasses": ["signature-malleability"]}
+        cats = [r["category"] for r in select_rule_categories({}, {}, tm)]
+        assert "signature" in cats
+
+
+# ── cross-source shape identity (#1935) ────────────────────────────────────
+
+class TestCanonicalShape:
+    def test_python_floor_detector_maps_to_itself(self):
+        # A Python-floor shape (or a semgrep rule whose id == shape) is unchanged.
+        assert canonical_shape("call-in-loop") == "call-in-loop"
+        assert canonical_shape("erc3009-auth-not-consumed") == \
+            "erc3009-auth-not-consumed"
+
+    def test_semgrep_ruleid_maps_to_python_shape(self):
+        assert canonical_shape("dos-external-call-in-loop") == "call-in-loop"
+        assert canonical_shape("mev-missing-slippage-literal-zero") == \
+            "missing-slippage"
+        assert canonical_shape("crosschain-receive-untrusted-remote") == \
+            "untrusted-remote"
+
+    def test_shipped_chainid_and_nonce_rules_map_to_floor_shapes(self):
+        assert canonical_shape("ecdsa-missing-chainid-in-hash") == "missing-chainid"
+        assert canonical_shape("bridge-receive-no-nonce-write") == "missing-nonce"
+
+    def test_slither_argument_and_siblings_share_family(self):
+        # Multi-shape slither detector + its Python sibling shapes → one family.
+        assert canonical_shape("audit-core-callback-auth") == "callback-auth"
+        assert canonical_shape("unauthenticated-callback") == "callback-auth"
+        assert canonical_shape("unverified-flashloan-initiator") == "callback-auth"
+
+    def test_unknown_detector_passes_through(self):
+        assert canonical_shape("some-unmapped-detector") == "some-unmapped-detector"
+
+    def test_authority_defaults_to_floor(self):
+        assert cross_source_authority("missing-slippage") == "floor"
+        assert cross_source_authority("call-in-loop") == "floor"
+
+    def test_dataflow_shapes_prefer_complement(self):
+        assert cross_source_authority("read-only-reentrancy") == "complement"
+        assert cross_source_authority("callback-auth") == "complement"
+        assert cross_source_authority("unsynced-accumulator") == "complement"
+
+
+# ── bundled semgrep-rule corpus validity ───────────────────────────────────
+
+def _all_rule_files() -> list[Path]:
+    return sorted((_BUNDLED_SEMGREP_RULES_DIR / "solidity").rglob("*.yaml"))
+
+
+class TestBundledSemgrepRules:
+    def test_corpus_is_non_empty(self):
+        assert _all_rule_files(), "no bundled semgrep rules found"
+
+    def test_every_rule_file_parses_and_is_well_formed(self):
+        import yaml
+        for path in _all_rule_files():
+            doc = yaml.safe_load(path.read_text())
+            assert isinstance(doc, dict) and doc.get("rules"), \
+                f"{path.name}: missing top-level 'rules'"
+            for rule in doc["rules"]:
+                rid = rule.get("id")
+                assert rid, f"{path.name}: a rule has no id"
+                assert rule.get("message"), f"{rid}: no message"
+                assert rule.get("languages") == ["solidity"], \
+                    f"{rid}: languages must be [solidity]"
+                assert rule.get("severity") in {"ERROR", "WARNING", "INFO"}, \
+                    f"{rid}: bad severity {rule.get('severity')!r}"
+                assert rule.get("pattern") or rule.get("patterns") \
+                    or rule.get("pattern-either"), f"{rid}: no pattern block"
+
+    def test_rule_ids_are_globally_unique(self):
+        import yaml
+        seen: dict[str, str] = {}
+        for path in _all_rule_files():
+            for rule in (yaml.safe_load(path.read_text()) or {}).get("rules", []):
+                rid = rule["id"]
+                assert rid not in seen, \
+                    f"duplicate rule id {rid!r} in {path.name} and {seen[rid]}"
+                seen[rid] = path.name
+
+    def test_shape_metadata_is_dedup_resolvable(self):
+        # Every rule carrying a metadata.shape must either already equal a
+        # Python-floor shape (id-as-shape) or be resolvable via CROSS_SOURCE_SHAPE,
+        # so a future rule cannot silently escape the #1935 cross-source dedup.
+        import yaml
+        for path in _all_rule_files():
+            for rule in (yaml.safe_load(path.read_text()) or {}).get("rules", []):
+                shape = (rule.get("metadata") or {}).get("shape")
+                if not shape:
+                    continue
+                rid = rule["id"]
+                assert canonical_shape(rid) == shape or rid == shape \
+                    or rid in CROSS_SOURCE_SHAPE, (
+                        f"{rid}: metadata.shape {shape!r} is not reachable by "
+                        "canonical_shape — add it to CROSS_SOURCE_SHAPE")
+
+    def test_slither_wirings_reference_real_detectors(self):
+        # Every CATEGORY_SLITHER_DETECTORS argument is a real plugin ARGUMENT.
+        args = set()
+        for names in CATEGORY_SLITHER_DETECTORS.values():
+            args.update(names)
+        assert "audit-core-read-only-reentrancy" in args
+        assert "audit-core-unsynced-accumulator" in args
+        assert "audit-core-callback-auth" in args

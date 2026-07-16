@@ -28,6 +28,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from ._solparse import strip_noncode
+
 _FUNC_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
 
 _SCOPE_RE = re.compile(
@@ -128,7 +130,8 @@ def _matching_paren(text: str, open_idx: int) -> int:
 def find_permit_issues(sources: list[tuple[str, str]]) -> list[PermitIssue]:
     """Flag Permit2 / EIP-2612 permit hazards."""
     issues: list[PermitIssue] = []
-    for path, text in sources:
+    for path, raw in sources:
+        text = strip_noncode(raw)  # blank comments/strings; offsets preserved
         if not _SCOPE_RE.search(text):
             continue
 

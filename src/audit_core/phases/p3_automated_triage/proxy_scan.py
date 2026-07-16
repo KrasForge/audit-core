@@ -11,7 +11,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from ._solparse import line_of as _line_of
+from ._solparse import line_of as _line_of, strip_noncode
 
 _UPGRADEABLE_RE = re.compile(r"\bInitializable\b|\binitializer\b|\breinitializer\b")
 _DISABLE_RE = re.compile(r"_disableInitializers\s*\(")
@@ -26,20 +26,31 @@ _DELEGATECALL_MEMBER_RE = re.compile(
 # so it is not preceded by `.` (that is the member form). (#1068)
 _DELEGATECALL_ASM_RE = re.compile(
     r"(?<![.\w])delegatecall\s*\(\s*[^,()]*(?:\([^()]*\))?[^,()]*,\s*(\w+)")
-# A contract that declares at least one state variable (rough).
+# A contract that declares at least one state variable (rough). A `constant` or
+# `immutable` declaration occupies no proxy storage, so it is not a storage slot
+# a later version can collide with — the negative lookahead skips those. (#1871)
 _STATE_VAR_RE = re.compile(
     r"^\s*(?:mapping\s*\(|address\b|uint\d*\b|int\d*\b|bool\b|bytes\d*\b|string\b)"
+    r"(?![^;{}()]*\b(?:constant|immutable)\b)"
     r"[^;{}()]*\b\w+\s*(?:=|;)", re.MULTILINE)
 # A concrete _authorizeUpgrade override (UUPS): captures the modifier / return
 # section between the parameter list and the opening brace. An abstract
 # declaration ending in `;` has no `{` and does not match.
 _AUTHORIZE_UPGRADE_RE = re.compile(
     r"function\s+_authorizeUpgrade\s*\([^)]*\)([^{;]*)\{")
-# An access guard, in the modifier section or the body.
+# A real access guard, in the modifier section or the body. Deliberately does
+# *not* accept a bare `require(` or a *lone* `msg.sender` / `_msgSender()`: a body
+# such as `require(n != address(0), "zero")` or `emit E(msg.sender, n)` proves no
+# authorization, so those would wave a wide-open upgrade through. We accept an
+# `only*` modifier, an OZ `_check*`/`hasRole` call, the `owner()` getter, or a
+# `msg.sender`/`_msgSender()` *comparison* (`msg.sender == admin`) — the sender
+# used as a bare argument is not a check. (#1871)
 _UPGRADE_GUARD_RE = re.compile(
     r"onlyOwner|only\w*Owner|onlyRole|onlyGovernance|onlyGovernor|onlyAdmin"
-    r"|onlyAuthorized|onlyProxy|onlyGuardian|require\s*\(|_checkOwner|_checkRole"
-    r"|hasRole|msg\s*\.\s*sender|_msgSender\s*\(\s*\)|owner\s*\(\s*\)")
+    r"|onlyAuthorized|onlyProxy|onlyGuardian|_checkOwner|_checkRole"
+    r"|hasRole|owner\s*\(\s*\)"
+    r"|(?:msg\s*\.\s*sender|_msgSender\s*\(\s*\))\s*(?:==|!=)"
+    r"|(?:==|!=)\s*(?:msg\s*\.\s*sender|_msgSender\s*\(\s*\))")
 
 
 @dataclass(frozen=True)
@@ -89,7 +100,11 @@ def _brace_body(text: str, open_brace: int) -> str:
 def find_proxy_issues(sources: list[tuple[str, str]]) -> list[ProxyIssue]:
     """Flag disable-initializers, arbitrary delegatecall, and missing storage gaps."""
     issues: list[ProxyIssue] = []
-    for path, text in sources:
+    for path, raw in sources:
+        # Strip comments and string literals so a `delegatecall`, `Initializable`,
+        # `immutable`, or state-var token mentioned only in a comment/string is not
+        # matched as live code. line_of offsets are preserved. (#1871)
+        text = strip_noncode(raw)
         upgradeable = _UPGRADEABLE_RE.search(text)
 
         if upgradeable and not _DISABLE_RE.search(text):

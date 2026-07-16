@@ -10,17 +10,41 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from ._solparse import line_of as _line_of
+from ._solparse import line_of as _line_of, strip_noncode
 
 _FUNC_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
 _PAUSE_CALL_RE = re.compile(r"\b_pause\s*\(")
 _UNPAUSE_RE = re.compile(r"\bunpause\b|\b_unpause\b", re.IGNORECASE)
-_PAUSE_NAME_RE = re.compile(r"^(?:pause|emergencyStop|emergencyPause|freeze|halt)$",
-                            re.IGNORECASE)
+# Common pause entry points, not just the bare verbs: `setPaused`, `stop`,
+# `emergencyShutdown` and `pauseContract` are pause surfaces too. Each branch is
+# anchored so a substring like `stopLoss` or `emergencyWithdraw` is not swept in;
+# the finding is still gated on the body actually applying a pause effect.
+_PAUSE_NAME_RE = re.compile(
+    r"^(?:"
+    r"pause\w*"                                          # pause, pauseContract
+    r"|set_?paused\w*"                                   # setPaused, set_paused
+    r"|emergency(?:stop|pause|shutdown|halt|freeze)\w*"  # emergencyStop / -Shutdown
+    r"|freeze\w*|halt\w*|shutdown\w*"                    # freeze, halt, shutdown
+    r"|stop"                                             # exact stop
+    r")$",
+    re.IGNORECASE)
 _PAUSE_EFFECT_RE = re.compile(r"\b_pause\s*\(|\bpaused\s*=\s*true\b|\b_paused\s*=\s*true\b")
+# A real caller check: an `onlyX` auth modifier / role-check helper, an equality
+# against msg.sender *enforced inside a require()* (require the caller to BE a
+# principal), or a `!=` against a *privileged* principal (the if-revert shape).
+# A bare msg.sender read in a require -- a balance check
+# (`balances[msg.sender] >= x`) -- is NOT authorization, and neither is a
+# non-enforcing `bool isOwner = msg.sender == owner` whose result is never acted
+# on, nor the mere word `authorized`. (#1023, #1502)
+_PRIV_PRINCIPAL = (
+    r"owner|admin|governance|governor|guardian|pauser|operator|controller"
+    r"|manager|authoriz|role")
 _AUTH_GUARD_RE = re.compile(
     r"onlyOwner|onlyRole|onlyAdmin|onlyGovernance|onlyGuardian|onlyPauser|"
-    r"hasRole|_checkRole|_checkOwner|require\s*\([^;{]*msg\.sender|authorized",
+    r"onlyAuthorized|hasRole|_checkRole|_checkOwner|"
+    r"require\s*\([^;{]*(?:msg\.sender\s*==|==\s*msg\.sender)|"
+    rf"msg\.sender\s*!=\s*[\w.]*(?:{_PRIV_PRINCIPAL})|"
+    rf"(?:{_PRIV_PRINCIPAL})[\w.]*\s*!=\s*msg\.sender",
     re.IGNORECASE)
 
 
@@ -92,6 +116,15 @@ def find_emergency_issues(sources: list[tuple[str, str]]) -> list[EmergencyIssue
     """Flag one-way pauses and unauthorised pause entry points."""
     issues: list[EmergencyIssue] = []
     for path, text in sources:
+        # Blank comments/strings before matching so a `_pause()` call, an
+        # `unpause` mention, or an `authorized` guard word that lives only in a
+        # comment (or a string literal) is not mistaken for live code: otherwise
+        # a commented `_pause()` false-positives `pause-without-unpause`, and a
+        # commented `unpause`/`authorized` false-negatives a real one-way or
+        # unprotected pause. strip_noncode replaces each span with same-length
+        # spaces and keeps newlines, so every offset -- and hence the line
+        # numbers reported -- is unchanged.
+        text = strip_noncode(text)
         pause = _PAUSE_CALL_RE.search(text)
         if pause and not _UNPAUSE_RE.search(text):
             issues.append(EmergencyIssue(

@@ -11,13 +11,39 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from ._solparse import strip_noncode
+
 _FUNC_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
 _SAFE_HOOK_RE = re.compile(
     r"\b(?:_safeMint|safeMint|_safeTransfer|safeTransferFrom)\s*\(")
-# A state mutation: mapping/array index write or a compound assignment.
-_STATE_WRITE_RE = re.compile(r"[-+]=|\w+\s*\[[^\]]*\]\s*=(?!=)")
+# A state mutation: mapping/array index write, a compound assignment, or an
+# increment/decrement / counter bump (`id++`, `--x`, `counter.increment()`).
+_STATE_WRITE_RE = re.compile(
+    r"[-+]=|\+\+|--|\.increment\s*\(|\w+\s*\[[^\]]*\]\s*=(?!=)")
+
+
+def _call_args_end(body: str, open_paren: int) -> int:
+    """Index just past the ``)`` closing the call whose ``(`` is at *open_paren*
+    (or ``len(body)`` when unbalanced) — used to skip a call's own arguments."""
+    depth = 0
+    for i in range(open_paren, len(body)):
+        c = body[i]
+        if c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+    return len(body)
 _NONREENTRANT_RE = re.compile(r"nonReentrant", re.IGNORECASE)
-_LENGTH_EQ_RE = re.compile(r"\.length\s*==|==\s*\w+\.length")
+# A length-equality guard in either the `==` assertion or the `!=` revert form.
+# For the `!=` form the other operand must NOT be a numeric literal: a paired
+# length compare (`ids.length != amounts.length`, or `n != amounts.length` where
+# `n` holds a length) is a genuine guard, but `ids.length != 0` is an emptiness
+# check and must not count as one and hide a missing length check. (re #1892)
+_LENGTH_EQ_RE = re.compile(
+    r"\.length\s*==|==\s*\w+\.length"
+    r"|\.length\s*!=\s*[A-Za-z_]|!=\s*\w+\.length")
 _IDS_RE = re.compile(r"\bids\b")
 _AMOUNTS_RE = re.compile(r"\bamounts\b|\bvalues\b")
 
@@ -86,11 +112,23 @@ def find_nft_issues(sources: list[tuple[str, str]]) -> list[NftIssue]:
     """Flag safe-mint reentrancy and unchecked ERC1155 batch arrays."""
     issues: list[NftIssue] = []
     for path, text in sources:
+        # Blank comments/strings before parsing so a `.length ==` guard token, a
+        # state write, or a `function NAME(` header that lives only in a comment
+        # (or a string literal) is not mistaken for live code. strip_noncode
+        # replaces each span with same-length spaces and keeps newlines, so every
+        # offset -- and hence the line numbers _functions reports -- is unchanged.
+        text = strip_noncode(text)
         for f in _functions(text):
             # 1. safe mint / transfer with a state write after the hook call
             hook = _SAFE_HOOK_RE.search(f.body)
+            # Search for the post-hook write from AFTER the call's own argument
+            # list — hook.end() lands just inside `_safeMint(`, so an increment
+            # in the args (`_safeMint(to, nextId++)`) is evaluated BEFORE the
+            # call and is not a write-after-hook; counting it was a false
+            # positive on the canonical inline-counter mint. (re-review of #1892)
             if (hook and not _NONREENTRANT_RE.search(f.mods)
-                    and _STATE_WRITE_RE.search(f.body, hook.end())):
+                    and _STATE_WRITE_RE.search(
+                        f.body, _call_args_end(f.body, hook.end() - 1))):
                 issues.append(NftIssue(
                     "erc721-safemint-reentrancy", path, f.line, f"function {f.name}",
                     "state is written after a safe mint / transfer; the "

@@ -572,3 +572,124 @@ class TestCategoryConfidenceInReport:
         stats = compute_stats(t)
         report = generate_summary_report(t, stats)
         assert "confidence" not in report.lower() or "0.0" not in report
+
+
+# ── validate_triage robustness (null / non-list values) ────────────────────
+
+
+class TestValidateTriageRobustness:
+    """Regression: validate_triage must flag malformed input, not crash on it."""
+
+    def test_null_confirmed_list_does_not_crash(self):
+        # Present-but-null key: triage.get(key, []) returns None -> enumerate(None)
+        # previously raised TypeError on exactly the malformed input we flag.
+        t = {"confirmedLeads": None, "suspicious": [], "dismissed": [], "extraReviewTargets": []}
+        warnings = validate_triage(t)
+        assert any("confirmedLeads is not a list" in w for w in warnings)
+
+    def test_all_null_lists_do_not_crash(self):
+        t = {"confirmedLeads": None, "suspicious": None, "dismissed": None, "extraReviewTargets": None}
+        warnings = validate_triage(t)
+        # each null key flagged as "not a list", none of the iteration loops crash
+        assert sum("is not a list" in w for w in warnings) == 4
+
+    def test_scalar_list_value_does_not_crash(self):
+        # A non-iterable scalar (int) would blow up enumerate() before the fix.
+        t = {"confirmedLeads": 5, "suspicious": [], "dismissed": [], "extraReviewTargets": []}
+        warnings = validate_triage(t)
+        assert any("confirmedLeads is not a list" in w for w in warnings)
+
+    def test_null_dismissed_and_extra_do_not_crash(self):
+        t = {"confirmedLeads": [], "suspicious": [], "dismissed": None, "extraReviewTargets": None}
+        warnings = validate_triage(t)
+        assert any("dismissed is not a list" in w for w in warnings)
+        assert any("extraReviewTargets is not a list" in w for w in warnings)
+
+
+# ── run_triage_output reconstruction robustness ─────────────────────────────
+
+
+class TestRunTriageOutputRobustness:
+    """Regression: reconstruction survives null lists, version drift, junk items."""
+
+    def test_null_lists_reconstruct_empty(self, tmp_path):
+        # ConfirmedLead(**c) for c in triage.get(...,[]) previously crashed when
+        # a key was present-but-null. Should degrade to empty lists instead.
+        triage = {"confirmedLeads": None, "suspicious": None,
+                  "dismissed": None, "extraReviewTargets": None, "notes": ""}
+        result = run_triage_output(triage, output_dir=tmp_path)
+        assert isinstance(result, Triage)
+        assert result.confirmedLeads == []
+        assert result.suspicious == []
+        assert result.dismissed == []
+        assert result.extraReviewTargets == []
+
+    def test_unknown_field_is_dropped(self, tmp_path):
+        # Version drift: a persisted lead carries a field the dataclass no longer
+        # declares. Splatting it raised TypeError before the field filter.
+        lead = _confirmed(detector="reent", file="src/V.sol", reason="r")
+        lead["someRemovedField"] = "legacy"
+        lead["anotherUnknown"] = 123
+        triage = _triage_dict(confirmed=[lead])
+        result = run_triage_output(triage, output_dir=tmp_path)
+        assert len(result.confirmedLeads) == 1
+        assert result.confirmedLeads[0].detector == "reent"
+        assert result.confirmedLeads[0].reason == "r"
+
+    def test_unknown_field_dropped_across_all_categories(self, tmp_path):
+        triage = _triage_dict(
+            confirmed=[{**_confirmed(), "ghost": 1}],
+            suspicious=[{**_suspicious(), "ghost": 2}],
+            dismissed=[{**_dismissed(), "ghost": 3}],
+            extra=[{**_extra(), "ghost": 4}],
+        )
+        result = run_triage_output(triage, output_dir=tmp_path)
+        assert len(result.confirmedLeads) == 1
+        assert len(result.suspicious) == 1
+        assert len(result.dismissed) == 1
+        assert len(result.extraReviewTargets) == 1
+
+    def test_non_dict_items_are_skipped(self, tmp_path):
+        # A junk (None / scalar) element in a list must be skipped, not splatted.
+        triage = {
+            "confirmedLeads": [None, _confirmed(detector="a", file="f.sol", reason="r"), 42],
+            "suspicious": [],
+            "dismissed": [],
+            "extraReviewTargets": [],
+            "notes": "",
+        }
+        result = run_triage_output(triage, output_dir=tmp_path)
+        assert len(result.confirmedLeads) == 1
+        assert result.confirmedLeads[0].detector == "a"
+
+
+# ── build_review_queue_additions context folding ────────────────────────────
+
+
+class TestBuildReviewQueueContext:
+    """Regression: secondary leads in one file keep their context (nit #1851)."""
+
+    def test_multiple_leads_same_file_fold_context(self):
+        t = _triage_obj(
+            confirmed=[
+                _confirmed(file="src/V.sol", line=10, reason="reentrancy in withdraw"),
+                _confirmed(file="src/V.sol", line=20, reason="missing access control"),
+            ],
+        )
+        additions = build_review_queue_additions(t)
+        # still one entry per file
+        assert len(additions) == 1
+        entry = additions[0]
+        # entryPoint stays anchored at the first lead (backward compatible)
+        assert entry["entryPoint"] == "src/V.sol:10"
+        # but the second lead's context is preserved, not dropped
+        assert "reentrancy in withdraw" in entry["reason"]
+        assert "missing access control" in entry["reason"]
+        assert "line 20" in entry["reason"]
+
+    def test_single_lead_reason_unchanged(self):
+        t = _triage_obj(
+            confirmed=[_confirmed(file="src/V.sol", line=42, reason="only lead")],
+        )
+        additions = build_review_queue_additions(t)
+        assert additions[0]["reason"] == "only lead"

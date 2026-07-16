@@ -227,8 +227,16 @@ def classify_rounding(source_text: str, file: str = "") -> list[RoundingIssue]:
 
 # Division before multiplication: `a / b * c` loses precision the mul cannot
 # recover. The `/` operand must start with a word char so `a / (b * c)` (a single
-# division) is not mistaken for it.
-_DIVMUL_RE = re.compile(r"/\s*[A-Za-z0-9_.\[\]]+\s*\*")
+# division) is not mistaken for it. The trailing `(?!\*)` excludes the `**`
+# exponent operator (which binds tighter than `/`), so the ubiquitous
+# `x / 10 ** 18` / `amt / 10 ** decimals` scale idiom - a single division by a
+# constant, no precision loss - is not misread as divide-before-multiply. (#1867)
+# An optional `** exponent` inside the divisor is tolerated so `amount / 10 ** 18
+# * price` (a real divide-before-multiply once the scaling denominator is applied)
+# is still caught, while the bare `amount / 10 ** 18` idiom stays quiet.
+# (re-review of #1867)
+_DIVMUL_RE = re.compile(
+    r"/\s*[A-Za-z0-9_.\[\]]+(?:\s*\*\*\s*[A-Za-z0-9_.\[\]]+)?\s*\*(?!\*)")
 _UNCHECKED_RE = re.compile(r"\bunchecked\s*\{")
 _SUB_RE = re.compile(r"[\w)\]]\s*-\s*[\w(]")
 # A first-deposit branch (share price is undefined when supply is zero).
@@ -312,7 +320,27 @@ def find_precision_shapes(source_text: str, file: str = "") -> list[PrecisionIss
     for m in _UNCHECKED_RE.finditer(source_text):
         end = _match_brace(source_text, m.end() - 1)
         block = source_text[m.end():end]
-        if _DIV_RE.search(block) and _SUB_RE.search(block):
+        # Require a single statement to mix division and subtraction; an
+        # unrelated division and subtraction sitting in different statements of
+        # the same unchecked block is not the "sub after div" shape. (#1867)
+        stmts = block.split(";")
+        # Flag the same-statement mix, OR a cross-statement data-flow link: a
+        # variable assigned from a division that later feeds a subtraction
+        # (`uint q = a/b; z = q-1;`). Requiring the data-flow link keeps the
+        # #1867 fix (an UNRELATED div and sub in different statements stays
+        # quiet) while recovering the genuine cross-statement shape. (re-review)
+        linked = False
+        for si, stmt in enumerate(stmts):
+            dm = re.search(r"\b(\w+)\s*=(?!=)[^;]*/(?!/)", stmt)
+            if not dm:
+                continue
+            v = re.escape(dm.group(1))
+            if any(re.search(rf"\b{v}\b\s*-|-\s*\b{v}\b", nxt)
+                   for nxt in stmts[si + 1:]):
+                linked = True
+                break
+        if linked or any(_DIV_RE.search(stmt) and _SUB_RE.search(stmt)
+                         for stmt in stmts):
             issues.append(PrecisionIssue(
                 "unchecked-sub-after-div", file, _line_of(source_text, m.start()),
                 source_text[m.start():m.start() + 80].replace("\n", " ").strip(),
@@ -338,8 +366,8 @@ def find_precision_shapes(source_text: str, file: str = "") -> list[PrecisionIss
             ))
 
     # 4. Round-trip conversion within one function can gain on rounding.
+    lines = source_text.splitlines()
     for start, end_line, name in _function_spans(source_text):
-        lines = source_text.splitlines()
         body = "\n".join(lines[start - 1:end_line])
         if "convertToShares(" in body and "convertToAssets(" in body:
             issues.append(PrecisionIssue(

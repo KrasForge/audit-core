@@ -15,13 +15,20 @@ from ._solparse import line_of as _line_of
 from ._solparse import strip_noncode
 from .account_compat_scan import is_erc721_approve_line, is_erc721_transfer_line
 
-# transferFrom (3 args) or transfer with two args (an ERC20 transfer, not the
-# 1-arg address.transfer ether send).
-_TRANSFER_RE = re.compile(r"\.transferFrom\s*\(|\.transfer\s*\([^;)]*,")
+# A ``.transferFrom(...)`` (always a 3-arg move) or a ``.transfer(...)`` call.
+# The 1-arg ``address.transfer(amount)`` ether send is filtered out later by the
+# two-argument test (``_has_top_level_comma``), which -- unlike the old same-line
+# ``,`` regex -- still holds when the comma sits on a later line of a multi-line
+# call.
+_TRANSFER_CALL_RE = re.compile(r"\.transfer(From)?\s*\(")
 _SAFE_RE = re.compile(r"safeTransfer")
 # The return value is consumed (checked or stored) rather than discarded.
+# ``if`` is handled separately (see ``_return_consumed``): it consumes the return
+# only when the call is inside the condition (``if (!token.transfer(...))``), not
+# when it merely guards a discarding call (``if (x > 0) token.transfer(...)``).
 _CONSUMED_RE = re.compile(
-    r"\brequire\s*\(|\bassert\s*\(|\breturn\b|\bif\s*\(|\bbool\b|=(?![=])")
+    r"\brequire\s*\(|\bassert\s*\(|\breturn\b|\bbool\b|(?<![=<>!])=(?![=])")
+_IF_RE = re.compile(r"\bif\s*\(")
 _FUNC_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
 _CREDIT_RE = re.compile(r"\+=\s*\w")
 # Raw ERC20 approve (not the SafeERC20 wrappers, which contain no ".approve").
@@ -80,21 +87,88 @@ def _func_bodies(text: str) -> list[tuple[str, str, int]]:
     return out
 
 
+def _match_paren(text: str, open_idx: int) -> int:
+    """Index of the ``)`` that matches the ``(`` at *open_idx*, or -1 if the
+    parentheses never balance (malformed / truncated source)."""
+    depth = 0
+    for k in range(open_idx, len(text)):
+        c = text[k]
+        if c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if depth == 0:
+                return k
+    return -1
+
+
+def _has_top_level_comma(args: str) -> bool:
+    """True if *args* (a call's parenthesised argument text) holds a comma at the
+    outermost nesting level -- i.e. the call passes two or more arguments. Used to
+    tell a 2-arg ERC20 ``transfer(to, amount)`` from the 1-arg ether send, and it
+    works whether the comma is on the opening line or a continuation line."""
+    depth = 0
+    for c in args:
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            depth -= 1
+        elif c == "," and depth == 0:
+            return True
+    return False
+
+
+def _return_consumed(text: str, call_start: int, call_close: int) -> bool:
+    """Whether the transfer's boolean return is consumed (checked or stored) on
+    its statement. ``require``/``assert``/``return``/``bool``/assignment consume;
+    an ``if`` consumes only when the call sits *inside* the condition -- a guard
+    such as ``if (x > 0) token.transfer(...)`` still discards the return."""
+    stmt_start = max(text.rfind(";", 0, call_start),
+                     text.rfind("{", 0, call_start),
+                     text.rfind("}", 0, call_start)) + 1
+    if _CONSUMED_RE.search(text, stmt_start, call_close + 1):
+        return True
+    for m in _IF_RE.finditer(text, stmt_start, call_start):
+        cond_close = _match_paren(text, m.end() - 1)
+        # The call is checked only when it lies before the condition's closing
+        # paren; an unbalanced condition (malformed source) is treated as a check.
+        if cond_close == -1 or call_start < cond_close:
+            return True
+    return False
+
+
 def find_token_issues(sources: list[tuple[str, str]]) -> list[TokenIssue]:
     """Flag unchecked token transfers and fee-on-transfer accounting."""
     issues: list[TokenIssue] = []
     for path, text in sources:
         text = strip_noncode(text)
-        # 1. Unchecked / missing-return transfer (per line).
-        for i, line in enumerate(text.splitlines(), 1):
-            if _SAFE_RE.search(line) or not _TRANSFER_RE.search(line):
+        # 1. Unchecked / missing-return transfer. Scan the whole (stripped) text
+        #    -- not line by line -- so a call whose argument list spans several
+        #    lines is still caught; report on the line the call opens, at most one
+        #    finding per line.
+        lines = text.splitlines()
+        seen_lines: set[int] = set()
+        for m in _TRANSFER_CALL_RE.finditer(text):
+            call_open = m.end() - 1
+            call_close = _match_paren(text, call_open)
+            if call_close == -1:
+                continue  # unbalanced parens (malformed / truncated source)
+            is_from = m.group(1) is not None
+            if not is_from and not _has_top_level_comma(text[call_open + 1:call_close]):
+                continue  # 1-arg address.transfer(amount) is an ether send
+            lineno = _line_of(text, m.start())
+            line = lines[lineno - 1] if lineno <= len(lines) else ""
+            if _SAFE_RE.search(line):
                 continue
             if is_erc721_transfer_line(line):
                 continue  # ERC721 transferFrom returns void: no boolean to check
-            if _CONSUMED_RE.search(line):
+            if _return_consumed(text, m.start(), call_close):
                 continue
+            if lineno in seen_lines:
+                continue
+            seen_lines.add(lineno)
             issues.append(TokenIssue(
-                "unchecked-transfer", path, i, line.strip()[:120],
+                "unchecked-transfer", path, lineno, line.strip()[:120],
                 "raw transfer return ignored; a missing-return token (e.g. USDT) "
                 "fails silently, use SafeERC20",
             ))

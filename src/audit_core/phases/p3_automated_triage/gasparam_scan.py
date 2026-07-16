@@ -18,9 +18,15 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from ._solparse import line_of as _line_of
+from ._solparse import strip_noncode
+
 # A hardcoded gas amount forwarded to a low-level call: modern brace form on
 # call / staticcall / delegatecall, and the legacy `.gas(N)` modifier. Only a
-# numeric literal is matched; `gas: gasleft()` or `gas: minGas` is not.
+# numeric literal is matched; `gas: gasleft()` or `gas: minGas` is not. The
+# `[^}]*` before `gas` matches newlines too, so the brace body may span lines
+# (`x.call{\n  gas: N\n}`) — provided the pattern is run over the whole file
+# rather than line-by-line.
 _BRACE_GAS_RE = re.compile(
     r"\.\s*(?:call|delegatecall|staticcall)\s*\{[^}]*\bgas\s*:\s*(\d[\d_]*)")
 _LEGACY_GAS_RE = re.compile(r"\.\s*gas\s*\(\s*(\d[\d_]*)\s*\)")
@@ -54,22 +60,40 @@ class GasParamIssue:
 
 
 def find_gasparam_issues(sources: list[tuple[str, str]]) -> list[GasParamIssue]:
-    """Flag hardcoded call-gas literals and gas-dependent branches."""
+    """Flag hardcoded call-gas literals and gas-dependent branches.
+
+    Matching runs over comment/string-stripped source (via ``strip_noncode``) so
+    a ``gas:`` literal or a ``gasleft()`` comparison that lives only inside a
+    ``//`` / ``/* */`` comment or a string literal is not mistaken for live code.
+    It also runs over the whole file rather than line-by-line, so a brace call
+    whose ``gas:`` sits on a different line from ``.call{`` is still caught.
+    """
+    hardcoded_rationale = (
+        "a hardcoded gas amount forwarded to a low-level call breaks "
+        "the callee after an opcode gas-cost repricing; forward all "
+        "remaining gas or make the limit configurable")
+    gasleft_rationale = (
+        "gasleft() gates control flow; the caller sets the supplied "
+        "gas precisely, so the branch is attacker-controlled and "
+        "interacts with the 63/64 forwarding rule")
     issues: list[GasParamIssue] = []
     for path, text in sources:
-        for lineno, line in enumerate(text.splitlines(), start=1):
-            if _BRACE_GAS_RE.search(line) or _LEGACY_GAS_RE.search(line):
+        code = strip_noncode(text)
+        lines = text.splitlines()
+        for pattern in (_BRACE_GAS_RE, _LEGACY_GAS_RE):
+            for m in pattern.finditer(code):
+                lineno = _line_of(code, m.start())
+                snippet = (lines[lineno - 1].strip()
+                           if lineno - 1 < len(lines) else m.group(0).strip())
                 issues.append(GasParamIssue(
-                    "hardcoded-call-gas", path, lineno, line.strip(),
-                    "a hardcoded gas amount forwarded to a low-level call breaks "
-                    "the callee after an opcode gas-cost repricing; forward all "
-                    "remaining gas or make the limit configurable"))
-            if _GASLEFT_CMP_RE.search(line):
-                issues.append(GasParamIssue(
-                    "gasleft-branch", path, lineno, line.strip(),
-                    "gasleft() gates control flow; the caller sets the supplied "
-                    "gas precisely, so the branch is attacker-controlled and "
-                    "interacts with the 63/64 forwarding rule"))
+                    "hardcoded-call-gas", path, lineno, snippet,
+                    hardcoded_rationale))
+        for m in _GASLEFT_CMP_RE.finditer(code):
+            lineno = _line_of(code, m.start())
+            snippet = (lines[lineno - 1].strip()
+                       if lineno - 1 < len(lines) else m.group(0).strip())
+            issues.append(GasParamIssue(
+                "gasleft-branch", path, lineno, snippet, gasleft_rationale))
     return issues
 
 

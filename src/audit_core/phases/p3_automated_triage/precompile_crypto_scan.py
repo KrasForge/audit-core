@@ -38,7 +38,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from ._solparse import line_of as _line_of
+from ._solparse import line_of as _line_of, strip_noncode
 
 # -- BN254 (alt_bn128) surface -----------------------------------------------
 # Named precompile helpers, and unmistakable BN254 markers (the field prime, the
@@ -49,11 +49,16 @@ _BN254_MARKER_RE = re.compile(
     r"|2188824287183927522224640574525727508", re.IGNORECASE)
 # A staticcall whose *target* is a BN254 precompile: an explicit
 # address(0x06/07/08).staticcall, a hex precompile address anywhere in a
-# staticcall, or the snarkjs `staticcall(sub(gas(), N), 8, ...)` decimal shape.
+# staticcall, the snarkjs `staticcall(sub(gas(), N), 8, ...)` decimal shape, or a
+# precompile reached through a *named* BN254 constant in the address slot
+# (`staticcall(gas(), ECPAIRING, ...)`) — a numeric literal is not required.
 _PRECOMPILE_TARGET_RE = re.compile(
     r"address\s*\(\s*0x0*[678]\s*\)\s*\.\s*staticcall"
     r"|staticcall\s*\([^;{}]*?\b0x0*[678]\b"
-    r"|staticcall\s*\(\s*(?:sub\s*\(\s*)?gas\s*\(\s*\)[^;{}]*?,\s*0*[678]\s*[,)]",
+    r"|staticcall\s*\(\s*(?:sub\s*\(\s*)?gas\s*\(\s*\)[^;{}]*?,\s*0*[678]\s*[,)]"
+    r"|staticcall\s*\(\s*(?:sub\s*\(\s*)?gas\s*\(\s*\)[^;{}]*?,\s*"
+    r"(?:EC_?(?:PAIRING|ADD|MUL)|(?:BN254|BN128|ALT_BN128)[A-Z0-9_]*"
+    r"|[A-Z0-9_]*PAIRING[A-Z0-9_]*)\s*,",
     re.IGNORECASE)
 # The staticcall success flag is actually consulted.
 _SUCCESS_CHECK_RE = re.compile(
@@ -175,7 +180,13 @@ def find_precompile_crypto_issues(
 ) -> list[PrecompileCryptoIssue]:
     """Flag missing guards around crypto precompiles / on-chain verifiers."""
     issues: list[PrecompileCryptoIssue] = []
-    for path, text in sources:
+    for path, raw in sources:
+        # Blank comments + string literals (offsets preserved) before running the
+        # code-shape detectors, so a `.verifyProof(` / `nullifier` / precompile
+        # token that appears only inside a NatSpec comment or a string does not
+        # fabricate a guard-absence finding. Siblings (vrf / randomness /
+        # encoding) strip the same way.
+        text = strip_noncode(raw)
         # -- BN254 -----------------------------------------------------------
         precompile = _PRECOMPILE_TARGET_RE.search(text)
         bn_present = bool(

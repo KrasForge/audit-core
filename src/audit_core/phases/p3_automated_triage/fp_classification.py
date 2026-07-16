@@ -14,9 +14,14 @@ with a reason.  Every dismissal must have a documented reason.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from audit_core import chains
+from audit_core.phases.p3_automated_triage.triage_output import (
+    _as_list,
+    _coerce_fields,
+)
 from audit_core.models import (
     ConfirmedLead,
     DismissedItem,
@@ -100,6 +105,46 @@ _TEST_PATH_SEGMENTS = (
     "_test.rs",
 )
 
+# Minimum number of >4-char token overlaps required before a finding is dismissed
+# as "matching a documented edge case / precondition". The old threshold of 2 —
+# combined with the file path being in the match text — dismissed a real
+# arithmetic-overflow in SharedVault.sol because "overflow"+"vault" overlapped a
+# spec sentence. Match only detector+reason and require a stronger overlap. (#1850)
+_FLOW_SPEC_MIN_OVERLAP = 3
+
+# Detector-name markers that assert a guard is ABSENT. A finding from such a
+# detector must never be dismissed as "guarded" — that inverts its meaning. (#1850)
+_MISSING_GUARD_MARKERS = (
+    "unprotected", "unguarded", "missing-auth", "missing_auth",
+    "missing-access", "no-auth", "without-auth", "no-access-control",
+    "unauthenticated", "unrestricted",
+)
+
+# Explicit access-control modifier / guard tokens — positive evidence that a
+# function really IS guarded. An actor name alone is not, because the detector
+# often names the unprotected function (e.g. "admin-setter-unprotected"). (#1850)
+_GUARD_MODIFIER_TOKENS = (
+    "onlyowner", "onlyadmin", "onlygov", "onlygovernance", "onlyrole",
+    "onlyoperator", "onlymanager", "onlyminter", "onlyauthorized",
+    "onlyguardian", "onlyself", "onlywhitelisted", "onlytrusted",
+    "hasrole", "checkrole", "_checkrole", "requiresauth", "require_auth",
+    "modifier only", "access-control modifier", "restricted to",
+)
+
+# unused-return fires on both real bugs (an unchecked ERC-20 transfer/approve
+# whose boolean return is dropped) and genuine non-issues (a bool ignored on a
+# trusted / SafeERC20 callee, or an informational finding). Only dismiss on a
+# positive safe/informational signal — a blanket dismissal silences a real
+# unchecked ``token.transfer()``. (#1850)
+_UNUSED_RETURN_SAFE_SIGNALS = (
+    "informational", "low severity", "low-severity", "known-safe",
+    "known safe", "safeerc20", "safe erc20", "safe transfer", "safetransfer",
+    "reverts on failure", "trusted internal", "view call", "pure call",
+)
+_UNUSED_RETURN_VALUE_MOVE = (
+    "transfer", "transferfrom", "approve", ".send(", " send(",
+)
+
 
 # ── context extractors ────────────────────────────────────────────────────
 
@@ -111,7 +156,9 @@ def _has_transient_storage(fingerprint: dict) -> bool:
         return True
     unusual = fingerprint.get("unusualPatterns", [])
     for pat in unusual:
-        desc = pat.get("description", pat) if isinstance(pat, dict) else str(pat)
+        # A dict entry without a "description" key (or with a null one) must not
+        # crash: default to "" and coerce, never fall back to the dict itself. (#1850)
+        desc = str(pat.get("description") or "") if isinstance(pat, dict) else str(pat)
         if "tstore" in desc.lower() or "tload" in desc.lower() or "transient" in desc.lower():
             return True
     return False
@@ -154,9 +201,12 @@ def extract_context(
     - ``is_upgradeable``: bool
     - ``actor_names``: set of lowercased actor names/roles
     """
-    auth_model = actors.get("authModel", "").lower().strip()
-    upgrade_model = fingerprint.get("upgradeModel", "").lower().strip()
-    composition_model = fingerprint.get("compositionModel", "").lower().strip()
+    # A present-but-null value (``{"authModel": null}``) returns None from
+    # ``.get(key, "")`` — the default only applies when the key is ABSENT — so
+    # guard with ``or ""`` before ``.lower()`` (as line ~167 already does). (#1850)
+    auth_model = (actors.get("authModel") or "").lower().strip()
+    upgrade_model = (fingerprint.get("upgradeModel") or "").lower().strip()
+    composition_model = (fingerprint.get("compositionModel") or "").lower().strip()
 
     actor_names: set[str] = set()
     for a in actors.get("actors", []):
@@ -201,7 +251,18 @@ def classify_static_fp(
     for det_pattern, ctx_pattern, fp_reason in rules:
         if det_pattern and det_pattern not in det_lower:
             continue
-        if ctx_pattern and ctx_pattern not in combined:
+        # unused-return has an empty context pattern, so it would blanket-dismiss
+        # EVERY unused-return item — including a real unchecked token.transfer().
+        # Only treat it as a documented FP on a known-safe / informational
+        # callee. (#1850)
+        if det_pattern == "unused-return" and not _unused_return_is_safe(combined):
+            continue
+        # Match the context token on WORD BOUNDARIES, not as a raw substring: a
+        # rule keyed on "view" must not fire because the reasoning text contains
+        # "review"/"overview"/"preview", which would silently dismiss a real
+        # reentrancy-eth finding. (re-review of #1846)
+        if ctx_pattern and not re.search(
+                rf"\b{re.escape(ctx_pattern)}\b", combined):
             continue
         return fp_reason
     return None
@@ -230,17 +291,33 @@ def classify_context_fp(
     # on admin/owner functions are likely FPs because they're guarded.
     if context.get("has_access_control"):
         auth = context["authModel"]
-        if _is_access_control_detector(det_lower):
-            # Check if the finding is about a function that's likely guarded
-            for actor in context.get("actor_names", set()):
-                if actor in combined:
-                    return (
-                        f"Access control finding on {actor}-guarded function "
-                        f"— auth model is '{auth}'"
-                    )
-            # OnlyOwner pattern
-            if "onlyowner" in combined or "ownable" in combined:
+        # A detector that reports the ABSENCE of a guard (unprotected /
+        # missing-* / unguarded) asserts the function is NOT guarded; an actor
+        # name or path token is not evidence to the contrary. Dismissing such a
+        # finding as "guarded" inverts its meaning, so skip these entirely — e.g.
+        # ``unprotected-admin-function`` with an actor named ``admin`` must NOT
+        # be dismissed as "admin-guarded". (#1850)
+        if _is_access_control_detector(det_lower) and not _reports_missing_guard(det_lower):
+            # OnlyOwner / Ownable is explicit positive guard evidence — but only
+            # when it is not NEGATED: reasoning that says the function is
+            # "missing onlyOwner" / "unprotected" is describing the bug, not a
+            # guard, and must not be read as guard evidence. (re-review of #1850)
+            if (("onlyowner" in combined or "ownable" in combined)
+                    and not any(neg in combined for neg in (
+                        "no onlyowner", "missing onlyowner", "without onlyowner",
+                        "not restricted", "unprotected", "lacks", "no ownable"))):
                 return f"Access control finding with Ownable guard — auth model is '{auth}'"
+            # An actor name alone is too weak (the detector often names the
+            # unprotected function). Require an explicit access-control modifier
+            # token as positive evidence the function really is guarded before
+            # attributing the guard to a named actor. (#1850)
+            if _guard_modifier_in(combined):
+                for actor in context.get("actor_names", set()):
+                    if actor in combined:
+                        return (
+                            f"Access control finding on {actor}-guarded function "
+                            f"— auth model is '{auth}'"
+                        )
 
     # ── upgrade-related findings in non-upgradeable contracts ──────────
     if context.get("upgradeModel") and not context.get("is_upgradeable"):
@@ -338,7 +415,12 @@ def classify_flow_spec_fp(
     Returns a dismissal reason or None.
     """
     det_lower = detector.lower()
-    combined = f"{detector} {reason} {file}".lower()
+    # Match detector + description only — NOT the file path. Including `file`
+    # let a documented edge case dismiss a real finding whenever the path
+    # happened to share tokens with the spec sentence (e.g. an
+    # arithmetic-overflow in SharedVault.sol dismissed via "overflow"+"vault"
+    # overlap). (#1850)
+    combined = f"{detector} {reason}".lower()
 
     # ── trace specs: external calls / risks already documented ────────
     for ts in trace_specs:
@@ -373,7 +455,7 @@ def classify_flow_spec_fp(
                 continue
             edge_tokens = [t for t in edge.split() if len(t) > 4]
             hits = sum(1 for t in edge_tokens if t in combined)
-            if hits >= 2:
+            if hits >= _FLOW_SPEC_MIN_OVERLAP:
                 return (
                     f"Finding matches documented edge case in flow spec "
                     f"'{fs.get('flow', '')}' — {edge[:80]}"
@@ -385,7 +467,7 @@ def classify_flow_spec_fp(
                 continue
             pre_tokens = [t for t in pre.split() if len(t) > 4]
             hits = sum(1 for t in pre_tokens if t in combined)
-            if hits >= 2:
+            if hits >= _FLOW_SPEC_MIN_OVERLAP:
                 return (
                     f"Finding matches documented precondition in flow spec "
                     f"'{fs.get('flow', '')}' — {pre[:80]}"
@@ -404,6 +486,40 @@ def _is_access_control_detector(detector: str) -> bool:
     return any(kw in detector for kw in keywords)
 
 
+def _reports_missing_guard(detector: str) -> bool:
+    """True when the detector NAME asserts a guard is absent (unprotected /
+    missing-* / unguarded).
+
+    Such a finding claims the function is NOT guarded, so it must never be
+    dismissed as "guarded" — that would invert its meaning. (#1850)
+    """
+    if detector.startswith("missing-") or detector.startswith("missing_"):
+        return True
+    return any(marker in detector for marker in _MISSING_GUARD_MARKERS)
+
+
+def _guard_modifier_in(text: str) -> bool:
+    """True when the finding text names an explicit access-control modifier /
+    guard token — positive evidence the function is actually guarded. (#1850)
+    """
+    return any(tok in text for tok in _GUARD_MODIFIER_TOKENS)
+
+
+def _unused_return_is_safe(combined: str) -> bool:
+    """Decide whether an ``unused-return`` finding is a documented FP.
+
+    Only when the finding text carries a positive safe/informational signal, or
+    the ignored return is not from an ERC-20 value move. An unchecked
+    ``token.transfer()`` / ``approve()`` boolean return is a real bug and must
+    stay suspicious. (#1850)
+    """
+    has_safe_signal = any(s in combined for s in _UNUSED_RETURN_SAFE_SIGNALS)
+    moves_value = any(c in combined for c in _UNUSED_RETURN_VALUE_MOVE)
+    if moves_value and not has_safe_signal:
+        return False
+    return has_safe_signal
+
+
 def _is_upgrade_detector(detector: str) -> bool:
     """Check if a detector is related to upgradeability."""
     keywords = (
@@ -419,6 +535,26 @@ def is_test_file(file_path: str) -> bool:
 
 
 # ── orchestrator ───────────────────────────────────────────────────────────
+
+def _match_text(item) -> str:
+    """Text the FP rules should match a triage item against.
+
+    The bare triage ``reason`` is frequently a generic severity label
+    ("high/medium finding"), so the description-gated rules (``view``,
+    ``nonreentrant``, ``enum``, ``constructor``, ``wasm``, ``require_auth`` …)
+    would be unreachable if we matched ``reason`` alone. Fold in the item's own
+    ``category`` and ``llmReasoning`` so whatever description survived is
+    actually used rather than dropped. The finding's full description is lost
+    upstream (it never reaches ``SuspiciousItem``); the complete fix is to
+    propagate it there — see SHARED-EDITS. (#1850)
+    """
+    parts = (
+        getattr(item, "reason", "") or "",
+        getattr(item, "category", "") or "",
+        getattr(item, "llmReasoning", "") or "",
+    )
+    return " ".join(p for p in parts if p)
+
 
 def run_fp_classification(
     triage: dict,
@@ -451,17 +587,25 @@ def run_fp_classification(
     flow_specs = tm.get("flowSpecs", [])
 
     # ── load existing triage ────────────────────────────────────────────
+    # Reconstruct defensively — a persisted triage.json may carry a present-but-
+    # null list, a non-dict item, or a version-drift field. Mirror the guards the
+    # sibling run_triage_output already applies so this CLI subcommand does not
+    # crash where the other one degrades cleanly. (re-review of #1851)
     confirmed_in = [
-        ConfirmedLead(**c) for c in triage.get("confirmedLeads", [])
+        ConfirmedLead(**_coerce_fields(ConfirmedLead, c))
+        for c in _as_list(triage.get("confirmedLeads")) if isinstance(c, dict)
     ]
     suspicious_in = [
-        SuspiciousItem(**s) for s in triage.get("suspicious", [])
+        SuspiciousItem(**_coerce_fields(SuspiciousItem, s))
+        for s in _as_list(triage.get("suspicious")) if isinstance(s, dict)
     ]
     dismissed_in = [
-        DismissedItem(**d) for d in triage.get("dismissed", [])
+        DismissedItem(**_coerce_fields(DismissedItem, d))
+        for d in _as_list(triage.get("dismissed")) if isinstance(d, dict)
     ]
     extra_in = [
-        ExtraReviewTarget(**e) for e in triage.get("extraReviewTargets", [])
+        ExtraReviewTarget(**_coerce_fields(ExtraReviewTarget, e))
+        for e in _as_list(triage.get("extraReviewTargets")) if isinstance(e, dict)
     ]
     notes_in = triage.get("notes", "")
 
@@ -482,9 +626,14 @@ def run_fp_classification(
             dismissed_count += 1
             continue
 
+        # Fold the item's description fields into the text the rules match, so
+        # the description-gated rules aren't dead against the generic triage
+        # reason. (#1850)
+        s_text = _match_text(s)
+
         # 2. Static FP rules
         fp_reason = classify_static_fp(
-            s.detector, s.file, s.reason,
+            s.detector, s.file, s_text,
             is_soroban=context.get("is_soroban", False),
         )
         if fp_reason:
@@ -496,7 +645,7 @@ def run_fp_classification(
             continue
 
         # 3. Context-aware FP rules
-        ctx_reason = classify_context_fp(s.detector, s.file, s.reason, context)
+        ctx_reason = classify_context_fp(s.detector, s.file, s_text, context)
         if ctx_reason:
             new_dismissed.append(DismissedItem(
                 detector=s.detector, file=s.file, line=s.line,
@@ -507,7 +656,7 @@ def run_fp_classification(
 
         # 4. Trace/flow spec FP rules
         flow_reason = classify_flow_spec_fp(
-            s.detector, s.file, s.reason, trace_specs, flow_specs,
+            s.detector, s.file, s_text, trace_specs, flow_specs,
         )
         if flow_reason:
             new_dismissed.append(DismissedItem(
@@ -524,7 +673,7 @@ def run_fp_classification(
     demoted_count = 0
 
     for c in confirmed_in:
-        ctx_reason = classify_context_fp(c.detector, c.file, c.reason, context)
+        ctx_reason = classify_context_fp(c.detector, c.file, _match_text(c), context)
         if ctx_reason:
             # Only demote if the sole reason was something that's now a FP
             # If it has a risk cluster match, keep it confirmed

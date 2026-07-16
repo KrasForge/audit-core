@@ -31,6 +31,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from ._solparse import strip_noncode
+
 _FUNC_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
 
 # Only files that actually implement an attested-settlement / Merkle-distributor
@@ -133,7 +135,8 @@ def find_attested_settlement_issues(
 ) -> list[AttestedSettlementIssue]:
     """Flag off-chain-attested reward-settlement hazards."""
     issues: list[AttestedSettlementIssue] = []
-    for path, text in sources:
+    for path, raw in sources:
+        text = strip_noncode(raw)  # blank comments/strings; offsets preserved
         if not _SCOPE_RE.search(text):
             continue
 

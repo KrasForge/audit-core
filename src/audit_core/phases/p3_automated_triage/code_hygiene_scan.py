@@ -30,22 +30,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from ._solparse import line_of as _line_of
-
-# ── shared lexical helpers ──────────────────────────────────────────────────
-
-_LINE_COMMENT_RE = re.compile(r"//[^\n]*")
-_BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
-
-
-def _strip_comments(text: str) -> str:
-    """Blank out comments while preserving newline offsets (line numbers)."""
-    def _blank(m: re.Match[str]) -> str:
-        return re.sub(r"[^\n]", " ", m.group(0))
-
-    text = _BLOCK_COMMENT_RE.sub(_blank, text)
-    text = _LINE_COMMENT_RE.sub(_blank, text)
-    return text
+from ._solparse import line_of as _line_of, strip_noncode
 
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -82,6 +67,56 @@ _PRE_MUT_RE = re.compile(r"(?:\+\+|--)\s*([A-Za-z_]\w*)")
 _POST_MUT_RE = re.compile(r"([A-Za-z_]\w*)\s*(?:\+\+|--)")
 
 
+def _ternary_segments(stmt: str) -> list[tuple[int, str]]:
+    """Split a statement into ternary-branch segments (offset-in-``stmt``, text).
+
+    A ``cond ? then : else`` expression has three regions, delimited by the ``?``
+    (condition | then) and its matching ``:`` (then | else). The ``then`` and
+    ``else`` branches are mutually exclusive — only one executes — so a side
+    effect on the same var in two different branches (``cond ? a[i++] : b[i++]``)
+    must **not** be counted together; splitting there keeps them apart.
+
+    Only *ternary* colons may split. A ``:`` that pairs with a preceding unmatched
+    ``?`` at the same bracket depth closes a ternary; every other colon —
+    Solidity named-call-argument / struct-initializer syntax (``g({a: x, b: y})``)
+    or a calldata-slice (``data[4:8]``) — is left in place. Splitting on those
+    would scatter a single argument list's side effects into separate segments and
+    hide a real double side effect (``g({a: i++, b: i++})``).
+
+    Each returned segment carries its start offset within *stmt* so the reported
+    line stays exact. A statement with no ternary yields a single segment
+    identical to the input.
+    """
+    # Offsets of the delimiters that actually bound ternary regions: every ``?``
+    # (only ever a ternary in Solidity) and only those ``:`` that close a still-
+    # open ``?`` at the same bracket depth.
+    cut_points: list[int] = []
+    depth = 0                     # ()/[]/{} nesting depth
+    open_q: list[int] = []        # bracket depths of unmatched ``?``s
+    for i, ch in enumerate(stmt):
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            if depth > 0:
+                depth -= 1
+        elif ch == "?":
+            open_q.append(depth)
+            cut_points.append(i)
+        elif ch == ":":
+            if open_q and open_q[-1] == depth:
+                open_q.pop()
+                cut_points.append(i)
+            # otherwise a non-ternary colon (named arg / slice) — do not split
+
+    segments: list[tuple[int, str]] = []
+    start = 0
+    for cut in cut_points:
+        segments.append((start, stmt[start:cut]))
+        start = cut + 1
+    segments.append((start, stmt[start:]))
+    return segments
+
+
 def find_eval_order_issues(sources: list[tuple[str, str]]) -> list[CodeHygieneIssue]:
     """Flag statements whose result depends on unspecified evaluation order.
 
@@ -94,36 +129,44 @@ def find_eval_order_issues(sources: list[tuple[str, str]]) -> list[CodeHygieneIs
     """
     issues: list[CodeHygieneIssue] = []
     for path, raw in sources:
-        text = _strip_comments(raw)
+        text = strip_noncode(raw, strings=True)
         offset = 0
         # Split on ``;`` and on braces so a ``for (...; ...; i++) { ... }`` update
         # clause never merges with the loop body's first statement. Each
         # delimiter is a single char, so the running offset stays exact.
         for chunk in re.split(r"[;{}]", text):
-            stmt = chunk
-            # Which vars are pre/post in/decremented in this statement, and how
-            # many times.
-            muts: dict[str, int] = {}
-            for m in _PRE_MUT_RE.finditer(stmt):
-                muts[m.group(1)] = muts.get(m.group(1), 0) + 1
-            for m in _POST_MUT_RE.finditer(stmt):
-                muts[m.group(1)] = muts.get(m.group(1), 0) + 1
-            for var, n_mut in muts.items():
-                n_occ = len(re.findall(rf"\b{re.escape(var)}\b", stmt))
-                # Double side effect on the same var, or mutated *and* read again.
-                if n_mut >= 2 or (n_mut >= 1 and n_occ > n_mut):
-                    rel = stmt.find(var)
-                    pos = offset + (rel if rel != -1 else 0)
-                    snippet = " ".join(stmt.split())[:80]
-                    issues.append(CodeHygieneIssue(
-                        "code-hygiene-eval-order", "34.3", path,
-                        _line_of(text, pos), snippet,
-                        f"statement mutates `{var}` and relies on the unspecified "
-                        "evaluation order of its side-effecting sub-expressions "
-                        "(sequence-point / argument-evaluation order is not "
-                        "guaranteed across compilers) — split it into separate "
-                        "statements with an explicit order"))
-                    break  # one finding per statement is enough
+            found = False
+            # A ternary's then / else branches are mutually exclusive, so a
+            # ``++`` in each (``cond ? a[i++] : b[i++]``) is not a double side
+            # effect — evaluate each ternary segment on its own.
+            for seg_off, stmt in _ternary_segments(chunk):
+                # Which vars are pre/post in/decremented in this segment, and how
+                # many times.
+                muts: dict[str, int] = {}
+                for m in _PRE_MUT_RE.finditer(stmt):
+                    muts[m.group(1)] = muts.get(m.group(1), 0) + 1
+                for m in _POST_MUT_RE.finditer(stmt):
+                    muts[m.group(1)] = muts.get(m.group(1), 0) + 1
+                for var, n_mut in muts.items():
+                    n_occ = len(re.findall(rf"\b{re.escape(var)}\b", stmt))
+                    # Double side effect on the same var, or mutated *and* read
+                    # again.
+                    if n_mut >= 2 or (n_mut >= 1 and n_occ > n_mut):
+                        rel = stmt.find(var)
+                        pos = offset + seg_off + (rel if rel != -1 else 0)
+                        snippet = " ".join(stmt.split())[:80]
+                        issues.append(CodeHygieneIssue(
+                            "code-hygiene-eval-order", "34.3", path,
+                            _line_of(text, pos), snippet,
+                            f"statement mutates `{var}` and relies on the "
+                            "unspecified evaluation order of its side-effecting "
+                            "sub-expressions (sequence-point / argument-evaluation "
+                            "order is not guaranteed across compilers) — split it "
+                            "into separate statements with an explicit order"))
+                        found = True
+                        break  # one finding per statement is enough
+                if found:
+                    break
             offset += len(chunk) + 1  # + the ';' that split consumed
     return issues
 
@@ -160,7 +203,7 @@ def find_magic_number_issues(
     """
     issues: list[CodeHygieneIssue] = []
     for path, raw in sources:
-        text = _strip_comments(raw)
+        text = strip_noncode(raw, strings=True)
         for lineno, line in enumerate(text.split("\n"), start=1):
             named = _is_named_constant_line(line)
             for m in _ADDRESS_RE.finditer(line):
@@ -175,11 +218,10 @@ def find_magic_number_issues(
             if named:
                 continue
             for m in _MAGIC_NUM_RE.finditer(line):
-                # Skip a digit run that is part of a hex/identifier token
-                # (e.g. the `256` in `uint256`) — require it to stand alone.
-                start = m.start()
-                if start > 0 and (line[start - 1].isalpha() or line[start - 1] == "x"):
-                    continue
+                # ``_MAGIC_NUM_RE`` is ``\b``-anchored and every alternative
+                # starts with a digit, so a digit run embedded in an identifier
+                # (the ``256`` in ``uint256``) can never match — no adjacency
+                # guard is needed here.
                 issues.append(CodeHygieneIssue(
                     "code-hygiene-magic-number", "34.6", path, lineno,
                     m.group(0),

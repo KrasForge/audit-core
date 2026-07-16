@@ -38,7 +38,8 @@ _BIDI = {
 }
 
 # Zero-width and other invisible characters that hide code or forge whitespace
-# and identifiers.
+# and identifiers. Discrete code points; contiguous smuggling blocks (variation
+# selectors, the Tags block) are handled by ``_invisible_name`` below.
 _INVISIBLE = {
     0x200B: "ZERO WIDTH SPACE",
     0x200C: "ZERO WIDTH NON-JOINER",
@@ -49,7 +50,35 @@ _INVISIBLE = {
     0x2028: "LINE SEPARATOR",
     0x2029: "PARAGRAPH SEPARATOR",
     0x180E: "MONGOLIAN VOWEL SEPARATOR",
+    # Invisible math operators: render as nothing yet forge expressions.
+    0x2061: "FUNCTION APPLICATION",
+    0x2062: "INVISIBLE TIMES",
+    0x2063: "INVISIBLE SEPARATOR",
+    0x2064: "INVISIBLE PLUS",
+    # Hangul fillers: zero-width, confusable with / padding of identifiers.
+    0x115F: "HANGUL CHOSEONG FILLER",
+    0x1160: "HANGUL JUNGSEONG FILLER",
+    0x3164: "HANGUL FILLER",
 }
+
+def _invisible_name(cp: int) -> str | None:
+    """Name of a dangerous invisible code point, or ``None`` if it is safe.
+
+    Handles the discrete ``_INVISIBLE`` points plus two contiguous smuggling
+    blocks: the variation selectors (U+FE00-FE0F, an invisible glyph variant on
+    the prior char) and the Tags block (U+E0000-E007F, invisible ASCII-tag
+    smuggling).
+    """
+    name = _INVISIBLE.get(cp)
+    if name is not None:
+        return name
+    if 0xFE00 <= cp <= 0xFE0F:
+        return f"VARIATION SELECTOR-{cp - 0xFE00 + 1}"
+    if 0xE0000 <= cp <= 0xE007F:
+        if 0xE0020 <= cp <= 0xE007E:  # tag mirror of a printable ASCII char
+            return f"TAG {chr(cp - 0xE0000)!r} (ASCII smuggling)"
+        return "TAG (ASCII smuggling)"
+    return None
 
 
 @dataclass(frozen=True)
@@ -95,10 +124,12 @@ def find_unicode_issues(sources: list[tuple[str, str]]) -> list[UnicodeIssue]:
                 line, col = _pos(text, idx)
                 issues.append(UnicodeIssue(
                     "bidi-control-character", path, line, col, cp, _BIDI[cp]))
-            elif cp in _INVISIBLE:
-                line, col = _pos(text, idx)
-                issues.append(UnicodeIssue(
-                    "invisible-character", path, line, col, cp, _INVISIBLE[cp]))
+            else:
+                name = _invisible_name(cp)
+                if name is not None:
+                    line, col = _pos(text, idx)
+                    issues.append(UnicodeIssue(
+                        "invisible-character", path, line, col, cp, name))
     return issues
 
 

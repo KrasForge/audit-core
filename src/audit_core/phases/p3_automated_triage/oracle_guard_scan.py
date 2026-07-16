@@ -11,7 +11,9 @@ covers the two validations it does not:
   while the sequencer is down (or inside its grace period) is unreliable.
 
 Both are file-scoped heuristics: a read site is flagged when the corresponding
-guard token appears nowhere in the same file. Source-level pass, folds into
+guard token appears nowhere in the same file, and each shape is reported at most
+once per file (the guard status is a file-level property, so N reads of the same
+unguarded feed collapse to a single finding). Source-level pass, folds into
 triage.
 """
 
@@ -77,25 +79,28 @@ def find_oracle_guard_issues(
         reads = list(_CHAINLINK_READ.finditer(text))
         if not reads:
             continue
+        # The guard checks below are file-scoped, so every read shares the same
+        # verdict. Report each shape once for the file, anchored at the first
+        # read site, instead of emitting an identical finding per read.
         has_bounds = bool(_BOUND_TOKENS.search(text))
         has_sequencer = bool(_SEQUENCER_TOKENS.search(text))
-        for m in reads:
-            line = _line_of(text, m.start())
-            snip = _snippet(text, m.start())
-            if not has_bounds:
-                issues.append(OracleGuardIssue(
-                    "unchecked-chainlink-bounds", path, line, snip,
-                    "Chainlink answer used with no minAnswer / maxAnswer bound "
-                    "check; a feed pinned to its circuit-breaker bound returns a "
-                    "wrong-but-not-stale price, compare the answer against the "
-                    "aggregator bounds"))
-            if not has_sequencer:
-                issues.append(OracleGuardIssue(
-                    "missing-sequencer-uptime", path, line, snip,
-                    "Chainlink read with no sequencer-uptime feed; on an L2 a "
-                    "price read during sequencer downtime or its grace period is "
-                    "unreliable, check the L2 sequencer feed before using the "
-                    "answer"))
+        first = reads[0]
+        line = _line_of(text, first.start())
+        snip = _snippet(text, first.start())
+        if not has_bounds:
+            issues.append(OracleGuardIssue(
+                "unchecked-chainlink-bounds", path, line, snip,
+                "Chainlink answer used with no minAnswer / maxAnswer bound "
+                "check; a feed pinned to its circuit-breaker bound returns a "
+                "wrong-but-not-stale price, compare the answer against the "
+                "aggregator bounds"))
+        if not has_sequencer:
+            issues.append(OracleGuardIssue(
+                "missing-sequencer-uptime", path, line, snip,
+                "Chainlink read with no sequencer-uptime feed; on an L2 a "
+                "price read during sequencer downtime or its grace period is "
+                "unreliable, check the L2 sequencer feed before using the "
+                "answer"))
     return issues
 
 

@@ -12,6 +12,7 @@ queue.
 from __future__ import annotations
 
 import json
+import os
 import re
 from pathlib import Path
 
@@ -27,35 +28,33 @@ def _log(msg: str) -> None:
     log(PHASE, msg)
 
 
-# ── Rust / Soroban path helpers ─────────────────────────────────────────────
+# ── production-path filtering ───────────────────────────────────────────────
+#
+# Coverage tools report test / mock / script files alongside production
+# sources. Those are not review blind spots, so they must be excluded from the
+# zero-coverage / low-branch / happy-path lists (and their summary counts)
+# rather than inflating them. (#1852)
+# Directory names (matched on ``/`` boundaries, case-insensitively) that mark a
+# non-production tree. Anchoring on path segments — rather than the old bare
+# substring test — is what stops ``latest/``, ``greatest/``, ``attest/``,
+# ``contest/`` from being mistaken for a ``test/`` directory and silently
+# dropping the production files under them. (#1852)
+_NON_PRODUCTION_DIRS = frozenset({"script", "scripts", "test", "tests"})
 
-_RS_SOURCE_DIRS = ("contracts", "crates", "src", "programs")
 
+def _is_production_path(path: str) -> bool:
+    """Whether *path* is a production source file (not a test/mock/script).
 
-def _find_rs_source_root(repo: Path) -> Path:
-    """Return the first conventional Rust source directory found."""
-    for d in _RS_SOURCE_DIRS:
-        candidate = repo / d
-        if candidate.is_dir() and any(candidate.rglob("*.rs")):
-            return candidate
-    return repo
-
-
-def _in_scope_rs_files(repo: Path, scope: dict) -> list[str]:
-    """Return in-scope ``.rs`` file paths (relative to *repo*)."""
-    in_scope: list[str] = scope.get("inScope", [])
-    out_scope: list[str] = scope.get("outOfScope", [])
-    rs_files: list[str] = []
-    for p in repo.rglob("*.rs"):
-        rel = str(p.relative_to(repo))
-        if any(seg in rel for seg in ("target/", "test/", "tests/")):
-            continue
-        if out_scope and any(o in rel for o in out_scope):
-            continue
-        if in_scope and not any(s in rel for s in in_scope):
-            continue
-        rs_files.append(rel)
-    return sorted(rs_files)
+    Directory names are matched on ``/`` boundaries so that ``latest/`` /
+    ``greatest/`` / ``attest/`` / ``contest/`` are no longer mistaken for a
+    ``test/`` directory. ``mock`` is still matched as a substring of any
+    segment (directory or filename) so ``mocks/``, ``__mocks__/`` and
+    ``MockToken.sol`` remain excluded. (#1852)
+    """
+    segs = path.split("/")
+    if any(d.lower() in _NON_PRODUCTION_DIRS for d in segs[:-1]):
+        return False
+    return not any("mock" in s.lower() for s in segs)
 
 
 # ── forge coverage parsing ──────────────────────────────────────────────────
@@ -116,8 +115,16 @@ def parse_hardhat_coverage(output: str) -> list[dict]:
 # ── classification ──────────────────────────────────────────────────────────
 
 def classify_zero_coverage(records: list[dict]) -> list[str]:
-    """Return file paths with 0% line *and* 0% function coverage."""
-    return [r["file"] for r in records if r["line"] == 0.0 and r["function"] == 0.0]
+    """Return file paths with 0% line *and* 0% function coverage.
+
+    Test / mock / script files are excluded — they are not production review
+    blind spots and would otherwise inflate the count. (#1852)
+    """
+    return [
+        r["file"] for r in records
+        if r["line"] == 0.0 and r["function"] == 0.0
+        and _is_production_path(r["file"])
+    ]
 
 
 def _has_branches(r: dict) -> bool:
@@ -143,12 +150,14 @@ def classify_low_branch(
     """Return files with branch coverage below *threshold* (non-zero).
 
     Files with no branch data / no branches are skipped, not treated as 0%. (#1057)
+    Test / mock / script files are excluded from the blind-spot count. (#1852)
     Returns list of ``{"contract", "statement", "branch"}`` dicts.
     """
     entries: list[dict] = []
     for r in records:
         if _has_branches(r) and r["branch"] < threshold \
-                and not (r["line"] == 0.0 and r["function"] == 0.0):
+                and not (r["line"] == 0.0 and r["function"] == 0.0) \
+                and _is_production_path(r["file"]):
             entries.append({
                 "contract": r["file"],
                 "statement": r["statement"],
@@ -195,7 +204,7 @@ def prioritise_review_targets(
             high_targets.add(entry.get("target", ""))
 
     for f in zero_coverage:
-        if f in seen:
+        if f in seen or not _is_production_path(f):
             continue
         seen.add(f)
         if f in high_targets:
@@ -204,7 +213,7 @@ def prioritise_review_targets(
                 "reason": "zero coverage + high-priority attack surface target",
                 "priority": "critical",
             })
-        elif _matches_sensitive_pattern(f):
+        elif _matches_review_sensitive_pattern(f):
             targets.append({
                 "file": f,
                 "reason": "zero coverage + sensitive pattern in filename",
@@ -219,7 +228,7 @@ def prioritise_review_targets(
 
     for entry in low_branch:
         contract = entry["contract"]
-        if contract in seen:
+        if contract in seen or not _is_production_path(contract):
             continue
         seen.add(contract)
         branch = entry["branch"]
@@ -229,7 +238,7 @@ def prioritise_review_targets(
                 "reason": f"low branch coverage ({branch}%) + high-priority target",
                 "priority": "critical",
             })
-        elif _matches_sensitive_pattern(contract):
+        elif _matches_review_sensitive_pattern(contract):
             targets.append({
                 "file": contract,
                 "reason": f"low branch coverage ({branch}%) + sensitive pattern",
@@ -244,7 +253,7 @@ def prioritise_review_targets(
 
     for entry in (happy_path or []):
         fname = entry["file"]
-        if fname in seen:
+        if fname in seen or not _is_production_path(fname):
             continue
         seen.add(fname)
         branch = entry["branch"]
@@ -254,7 +263,7 @@ def prioritise_review_targets(
                 "reason": f"happy-path-only (branch {branch}%) + high-priority target",
                 "priority": "critical",
             })
-        elif _matches_sensitive_pattern(fname):
+        elif _matches_review_sensitive_pattern(fname):
             targets.append({
                 "file": fname,
                 "reason": f"happy-path-only (branch {branch}%) + sensitive pattern",
@@ -282,6 +291,19 @@ def _matches_soroban_sensitive_pattern(filename: str) -> bool:
     return any(p in lower for p in SOROBAN_SENSITIVE_PATTERNS)
 
 
+def _matches_review_sensitive_pattern(filename: str) -> bool:
+    """Sensitive-name check routed by ecosystem.
+
+    Rust / Soroban modules (``*.rs``) use ``SOROBAN_SENSITIVE_PATTERNS`` while
+    everything else uses the Solidity ``SENSITIVE_PATTERNS`` — so Soroban blind
+    spots like ``admin.rs`` / ``auth.rs`` / ``ttl.rs`` / ``upgrade.rs`` are
+    ranked as sensitive (critical when zero-coverage) instead of plain. (#1852)
+    """
+    if filename.endswith(".rs"):
+        return _matches_soroban_sensitive_pattern(filename)
+    return _matches_sensitive_pattern(filename)
+
+
 def identify_happy_path_only(
     records: list[dict],
     statement_threshold: float = 80.0,
@@ -291,12 +313,14 @@ def identify_happy_path_only(
 
     These are "happy-path-only" tested -- statement > *statement_threshold*
     but branch < *branch_threshold*.
+    Test / mock / script files are excluded from the blind-spot count. (#1852)
     Returns ``{"file", "statement", "branch"}`` dicts.
     """
     results: list[dict] = []
     for r in records:
         if _has_branches(r) and r["statement"] > statement_threshold \
-                and r["branch"] < branch_threshold:
+                and r["branch"] < branch_threshold \
+                and _is_production_path(r["file"]):
             results.append({
                 "file": r["file"],
                 "statement": r["statement"],
@@ -466,7 +490,17 @@ def run_gambit(
     if len(sol_files) > max_targets:
         _log(f"WARNING: gambit capped at {max_targets}/{len(sol_files)} files — {len(sol_files) - max_targets} files will NOT be mutation-tested")
 
+    results_file = repo / "gambit_out" / "gambit_results.json"
     for sol in targets:
+        # Clear any stale results from the previous target first: gambit writes
+        # to a fixed path, so a target that fails without regenerating it would
+        # otherwise re-read — and double-count — the previous target's
+        # mutants. (#1852)
+        try:
+            results_file.unlink()
+        except OSError:
+            pass
+
         cmd = ["gambit", "mutate", "--solc", "solc", sol, "--json"]
         _log(f"gambit mutate {sol}")
         result = run(cmd, cwd=repo, timeout=timeout_per_target)
@@ -477,7 +511,6 @@ def run_gambit(
 
         # gambit writes mutants to gambit_out/gambit_results.json, not stdout,
         # so parsing stdout usually yields nothing. (#1019)
-        results_file = repo / "gambit_out" / "gambit_results.json"
         raw = ""
         if results_file.exists():
             raw = results_file.read_text(errors="replace")
@@ -608,6 +641,12 @@ def parse_tarpaulin_json(raw: str) -> list[dict]:
     per_file: dict[str, dict] = {}
     for entry in entries:
         path = entry.get("path", "")
+        # ``cargo tarpaulin --out Json`` emits ``path`` as an array of path
+        # segments; join to a single hashable string. A bare list is truthy and
+        # would otherwise reach ``path not in per_file`` and raise
+        # ``TypeError: unhashable type: 'list'``. (#1852)
+        if isinstance(path, list):
+            path = os.path.join(*path) if path else ""
         if not path:
             continue
         if path not in per_file:
@@ -919,6 +958,10 @@ def run_coverage_analysis(
     zero_cov = classify_zero_coverage(records)
     low_branch = classify_low_branch(records)
     happy_path = identify_happy_path_only(records)
+    # happy-path-only is a refinement of low-branch; keep the two lists disjoint
+    # so the summary counts don't count the same file twice. (#1852)
+    _happy_files = {e["file"] for e in happy_path}
+    low_branch = [e for e in low_branch if e["contract"] not in _happy_files]
     _log(f"zero coverage: {len(zero_cov)} files")
     _log(f"low branch: {len(low_branch)} files")
     _log(f"happy-path-only: {len(happy_path)} files")
@@ -1049,6 +1092,16 @@ def _build_notes(
     return "; ".join(parts)
 
 
+def _same_file(a: str, b: str) -> bool:
+    """Whether two path strings name the same file.
+
+    Equal, or one is a path-suffix of the other at a ``/`` boundary. A bare
+    string-suffix check (``a.endswith(b)``) wrongly matches ``src/MyToken.sol``
+    against ``Token.sol``; anchoring on ``/`` avoids that false positive. (#1852)
+    """
+    return a == b or a.endswith("/" + b) or b.endswith("/" + a)
+
+
 def find_uncovered_custody_contracts(
     coverage: dict,
     value_flow: dict,
@@ -1069,22 +1122,17 @@ def find_uncovered_custody_contracts(
     direct: list[str] = custody.get("direct", [])
     accounting: list[str] = custody.get("accountingOnly", [])
 
-    _SKIP_SEGMENTS = ("script/", "test/", "tests/", "mock", "Mock")
-
-    def _is_production(path: str) -> bool:
-        return not any(seg in path for seg in _SKIP_SEGMENTS)
-
-    prod_zero = [f for f in zero_cov if _is_production(f)]
+    prod_zero = [f for f in zero_cov if _is_production_path(f)]
 
     results: list[dict] = []
     seen: set[str] = set()
     for f in prod_zero:
         if f in seen:
             continue
-        if any(f.endswith(c) or c.endswith(f) for c in direct):
+        if any(_same_file(f, c) for c in direct):
             results.append({"file": f, "custodyType": "direct"})
             seen.add(f)
-        elif any(f.endswith(c) or c.endswith(f) for c in accounting):
+        elif any(_same_file(f, c) for c in accounting):
             results.append({"file": f, "custodyType": "accounting"})
             seen.add(f)
 

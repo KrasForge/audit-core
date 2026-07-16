@@ -29,7 +29,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from ._solparse import line_of as _line_of
+from ._solparse import line_of as _line_of, strip_noncode
 
 # ERC-6900 / ERC-7579 modular-account scope markers.
 _MODULE_RE = re.compile(
@@ -128,7 +128,16 @@ def find_modular_account_issues(
 ) -> list[ModularAccountIssue]:
     """Flag ERC-6900 / ERC-7579 modular smart-account hazards."""
     issues: list[ModularAccountIssue] = []
-    for path, text in sources:
+    for path, raw in sources:
+        # Strip comments + string literals before matching so a guard / type-check
+        # / route-guard / namespace token parked in a comment or string cannot
+        # suppress a finding (e.g. a `// require(msg.sender == owner)` note
+        # satisfying _INSTALL_GUARD_RE and hiding `unguarded-module-install`, or a
+        # commented `supportsInterface` hiding `missing-module-type-check`), and so
+        # a `}` inside a string literal cannot truncate a brace-matched function
+        # body. strip_noncode blanks each span to same-length spaces, so every
+        # offset — and hence the line math below — stays correct. (#1884)
+        text = strip_noncode(raw)
         if not _MODULE_RE.search(text):
             continue
         is_module = bool(_IS_MODULE_RE.search(text))

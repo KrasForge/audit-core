@@ -196,3 +196,142 @@ class TestMalleabilityReplayKey:
         assert f.severity == "high"
         assert f.confidence == "medium"
         assert f.description.startswith("[signature-safety]")
+
+
+# ── internal recover-helper: the caller validates, so the helper is quiet ────
+
+# The ubiquitous pattern: `ecrecover` lives in an internal `_recover` helper, and
+# the public caller spends a nonce, checks the deadline, and compares the return.
+# The nonce/deadline/signer-check are all in the caller, so the helper body must
+# not fabricate missing-nonce / missing-deadline / unchecked-ecrecover.
+INTERNAL_RECOVER_HELPER = """
+contract Vault {
+    mapping(address => uint256) public nonces;
+    bytes32 public DOMAIN_SEPARATOR = keccak256(abi.encode(NAME, block.chainid));
+    function claim(address owner, uint256 deadline, uint8 v, bytes32 r, bytes32 s) external {
+        require(block.timestamp <= deadline, "expired");
+        bytes32 d = keccak256(abi.encode(TYPEHASH, owner, nonces[owner]++, deadline));
+        address rec = _recover(d, v, r, s);
+        require(rec == owner, "bad sig");
+    }
+    function _recover(bytes32 d, uint8 v, bytes32 r, bytes32 s) internal pure returns (address) {
+        return ecrecover(d, v, r, s);
+    }
+}
+"""
+
+# Same helper, but its return is *never* compared anywhere — the recovered signer
+# is used straight as a mapping key. There is no call-site validation, so the
+# unchecked-ecrecover shape must still fire (no over-suppression).
+INTERNAL_RECOVER_UNCHECKED = """
+contract Vault {
+    mapping(address => bool) public credited;
+    bytes32 public DOMAIN_SEPARATOR = keccak256(abi.encode(NAME, block.chainid));
+    function claim(bytes32 d, uint8 v, bytes32 r, bytes32 s) external {
+        address rec = _recover(d, v, r, s);
+        credited[rec] = true;
+    }
+    function _recover(bytes32 d, uint8 v, bytes32 r, bytes32 s) internal pure returns (address) {
+        return ecrecover(d, v, r, s);
+    }
+}
+"""
+
+
+def test_internal_recover_helper_is_quiet():
+    # Every check the helper "misses" is done in the public caller.
+    assert _shapes(INTERNAL_RECOVER_HELPER) == set()
+
+
+def test_internal_recover_helper_not_over_suppressed():
+    # Return never compared at a call site → still an unchecked recover.
+    assert "unchecked-ecrecover" in _shapes(INTERNAL_RECOVER_UNCHECKED)
+
+
+# ── ecrecover compared inline with a nested call in the digest position ──────
+
+# `ecrecover(keccak256(abi.encode(...)), v, r, s) == signer`: the nested
+# `keccak256(` used to break the paren-free receiver match, fabricating an
+# unchecked-ecrecover FP even though the result is clearly compared.
+NESTED_INLINE_COMPARE = """
+contract Auth {
+    mapping(address => uint256) public nonces;
+    bytes32 public DOMAIN_SEPARATOR = keccak256(abi.encode(NAME, block.chainid));
+    function exec(bytes32 h, uint8 v, bytes32 r, bytes32 s, address signer, uint256 deadline)
+        external {
+        require(block.timestamp <= deadline);
+        uint256 n = nonces[signer]++;
+        require(ecrecover(keccak256(abi.encode(h, n)), v, r, s) == signer, "bad");
+    }
+}
+"""
+
+
+def test_nested_inline_ecrecover_compare_is_validated():
+    assert "unchecked-ecrecover" not in _shapes(NESTED_INLINE_COMPARE)
+
+
+def test_nested_inline_ecrecover_compare_fully_quiet():
+    # chainId (file-wide), nonce, deadline and the signer check are all present.
+    assert _shapes(NESTED_INLINE_COMPARE) == set()
+
+
+# ── comment / string stripping ──────────────────────────────────────────────
+
+# A bare `ecrecover(...)` mention inside a comment in an unrelated function must
+# not fabricate missing-chainid / missing-nonce / missing-deadline / unchecked.
+COMMENT_ECRECOVER = """
+contract Token {
+    function transfer(address to, uint256 amount) external {
+        // historically this used ecrecover(digest, v, r, s) for gasless sends
+        balances[to] += amount;
+    }
+}
+"""
+
+
+def test_commented_ecrecover_does_not_fire():
+    assert _shapes(COMMENT_ECRECOVER) == set()
+
+
+# ── malleability keyed on the raw (r, s, v) components ───────────────────────
+
+# The replay key is `keccak256(abi.encodePacked(r, s, v))` — the raw signature
+# components, no `signature`/`sig` token — with no low-s bound: still malleable.
+RAW_RSV_KEY = """
+contract Relayer {
+    address owner;
+    mapping(bytes32 => bool) public usedHash;
+    function execute(bytes32 h, uint8 v, bytes32 r, bytes32 s) external {
+        require(!usedHash[keccak256(abi.encodePacked(r, s, v))], "replay");
+        usedHash[keccak256(abi.encodePacked(r, s, v))] = true;
+        require(ecrecover(h, v, r, s) == owner, "bad sig");
+    }
+}
+"""
+
+
+class TestRawComponentReplayKey:
+    def test_raw_rsv_key_without_low_s_flags(self):
+        assert "malleable-signature-replay-key" in _shapes(RAW_RSV_KEY)
+
+    def test_raw_rsv_key_silenced_by_low_s_bound(self):
+        guarded = RAW_RSV_KEY.replace(
+            '        require(ecrecover(h, v, r, s) == owner, "bad sig");',
+            '        require(uint256(s) <= 0x7FFFFFFF, "high s");\n'
+            '        require(ecrecover(h, v, r, s) == owner, "bad sig");')
+        assert "malleable-signature-replay-key" not in _shapes(guarded)
+
+    def test_message_field_key_without_rsv_is_silent(self):
+        # A digest keyed on message fields whose names merely *contain* r/s/v (but
+        # none standalone) must not be mistaken for a raw-component signature key.
+        src = """
+        contract C {
+            mapping(bytes32 => bool) public usedHashes;
+            function f(bytes32 h, uint8 v, bytes32 r, bytes32 s) external {
+                usedHashes[keccak256(abi.encode(recipient, value, version))] = true;
+                require(ecrecover(h, v, r, s) == owner, "bad");
+            }
+        }
+        """
+        assert "malleable-signature-replay-key" not in _shapes(src)

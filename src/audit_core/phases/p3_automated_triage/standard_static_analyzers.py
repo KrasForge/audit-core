@@ -97,10 +97,20 @@ _SEVERITY_BY_TOOL: dict[str, dict[str, str]] = {
         "medium": "Medium", "low": "Low", "informational": "Informational",
     },
     "c4udit": {"low": "Low", "informational": "Informational"},
-    "cargo-clippy": {"high": "High", "medium": "Medium", "low": "Low"},
+    # clippy speaks the rustc diagnostic ladder (error/warning); a lint
+    # *warning* is a Low finding, an *error* (denied lint / compile failure) is
+    # High. The canonical words are kept too for any pre-mapped callers.
+    "cargo-clippy": {
+        "error": "High", "warning": "Low",
+        "high": "High", "medium": "Medium", "low": "Low",
+    },
     "cargo-audit": {
         "critical": "Critical", "high": "High", "medium": "Medium",
         "low": "Low", "informational": "Informational", "none": "Informational",
+        # RUSTSEC advisory-warning kinds (unmaintained / unsound / yanked /
+        # notice) are not CVSS severities — surface them low-priority.
+        "unmaintained": "Low", "unsound": "Low", "yanked": "Low",
+        "notice": "Informational",
     },
 }
 
@@ -234,12 +244,30 @@ def _parse_slither_json(raw: str) -> list[StaticAnalysisFinding]:
     return findings
 
 
-def _run_meta(result: object) -> dict:
+def _run_meta(
+    result: object,
+    *,
+    success_returncodes: tuple[int, ...] = (0,),
+    parsed_ok: bool = False,
+) -> dict:
     """returnCode / status / error for a :class:`StaticAnalysisRun`, derived from a
     process result. A non-zero exit means the tool errored (e.g. a project that
-    will not compile) — Phase 3.2 must not read that as a clean run. (#1027)"""
+    will not compile) — Phase 3.2 must not read that as a clean run. (#1027)
+
+    Some tools (``solhint`` / ``myth`` / ``cargo audit``) have no ``--no-fail``
+    switch and return a non-zero code precisely *when they find issues*; keying
+    ``status`` off the raw exit alone would file a good run — with real findings
+    — as an error and let Phase 3.2 discard it. Callers therefore pass
+    ``parsed_ok=True`` when the run produced parseable findings (a non-zero exit
+    then reflects issues-found, not a tool failure), and/or ``success_returncodes``
+    to whitelist a tool's known "issues found" exit code. A genuine crash still
+    exits non-zero *without* usable output, so it stays an error."""
     rc = getattr(result, "returncode", None)
-    failed = rc is not None and rc != 0
+    failed = (
+        rc is not None
+        and rc not in success_returncodes
+        and not parsed_ok
+    )
     return {
         "returnCode": rc,
         "status": "error" if failed else "ok",
@@ -409,6 +437,9 @@ def run_aderyn(
 
 # ── wake ───────────────────────────────────────────────────────────────────
 
+# Strip SGR colour codes wake emits when writing to a TTY-like stream.
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+
 _WAKE_LINE_RE = re.compile(
     r"^(?P<severity>Warning|Info|Error):\s*(?P<detector>\S+)\s+"
     r"(?P<file>[^\s:]+):(?P<line>\d+)",
@@ -416,10 +447,15 @@ _WAKE_LINE_RE = re.compile(
 
 
 def _parse_wake_text(raw: str) -> list[StaticAnalysisFinding]:
-    """Parse wake detect text output."""
+    """Parse wake detect text output.
+
+    Real ``wake detect`` output is rich-formatted: colour (ANSI SGR) codes and
+    leading indentation may prefix the ``Warning:``/``Info:``/``Error:`` header,
+    so strip ANSI and left-trim each line before anchoring the match.
+    """
     findings: list[StaticAnalysisFinding] = []
-    for line in raw.splitlines():
-        m = _WAKE_LINE_RE.match(line)
+    for line in _ANSI_RE.sub("", raw).splitlines():
+        m = _WAKE_LINE_RE.match(line.lstrip())
         if m:
             raw_sev = m.group("severity")
             findings.append(StaticAnalysisFinding(
@@ -529,13 +565,22 @@ def _parse_solhint_json(raw: str) -> list[StaticAnalysisFinding]:
 
 def run_solhint(
     repo: Path,
+    sol_files: list[str] | None = None,
     *,
     output_dir: Path | None = None,
 ) -> StaticAnalysisRun:
-    """Run ``solhint --formatter json 'contracts/**/*.sol'`` and parse findings."""
-    cmd = ["solhint", "--formatter", "json", "contracts/**/*.sol"]
+    """Run ``solhint --formatter json`` over the in-scope contracts and parse findings.
 
-    _log("solhint --formatter json contracts/**/*.sol")
+    The resolved in-scope ``.sol`` files are passed explicitly (as slither /
+    mythril do). The old hardcoded ``contracts/**/*.sol`` glob matched zero
+    files on Foundry / ``src/`` layouts, so solhint exited clean and silently
+    contributed nothing; when no in-scope files are supplied it is kept only as
+    a last-resort fallback.
+    """
+    targets = [f for f in (sol_files or []) if f] or ["contracts/**/*.sol"]
+    cmd = ["solhint", "--formatter", "json", *targets]
+
+    _log(f"solhint --formatter json ({len(targets)} target(s))")
     result = run(cmd, cwd=repo)
 
     combined = (result.stdout or "") + "\n" + (result.stderr or "")
@@ -549,8 +594,10 @@ def run_solhint(
 
     _log(f"solhint: {len(findings)} findings")
 
+    # solhint exits non-zero when it finds lint errors (no --no-fail), so a run
+    # that parsed into findings is a clean run, not a tool failure.
     return StaticAnalysisRun(
-        **_run_meta(result),
+        **_run_meta(result, parsed_ok=bool(findings)),
         tool="solhint",
         command=" ".join(cmd),
         pathFilters=[],
@@ -616,7 +663,9 @@ def run_mythril(
             all_findings.extend(_parse_mythril_json(result.stdout))
         _log(f"mythril (on-chain): {len(all_findings)} findings")
         return StaticAnalysisRun(
-            **_run_meta(worst),
+            # myth returns non-zero when it detects issues; a run that produced
+            # findings is not a tool failure.
+            **_run_meta(worst, parsed_ok=bool(all_findings)),
             tool="mythril",
             command="myth analyze -a <address>",
             pathFilters=[],
@@ -644,7 +693,10 @@ def run_mythril(
     _log(f"mythril: {len(all_findings)} findings across {len(targets)} files")
 
     return StaticAnalysisRun(
-        **_run_meta(worst),
+        # myth returns non-zero when it detects issues; a run that produced
+        # findings is not a tool failure. A genuine crash exits non-zero with no
+        # parseable output and still records as an error (#1654).
+        **_run_meta(worst, parsed_ok=bool(all_findings)),
         tool="mythril",
         command="myth analyze <contracts>",
         pathFilters=[],
@@ -736,8 +788,10 @@ def _parse_4naly3er_md(raw: str) -> list[StaticAnalysisFinding]:
         tag = sections[i]
         title = sections[i + 2]
         body = sections[i + 3] if i + 3 < len(sections) else ""
-        raw_sev = _ANALYSER_SEV_MAP.get(tag, "Informational")
-        canon_sev = _normalize_severity("4naly3er", raw_sev)
+        # #1030 traceability: rawSeverity must carry 4naly3er's *native* section
+        # tag (M / L / NC / GAS), not the already-canonicalized bucket.
+        raw_sev = tag
+        canon_sev = _normalize_severity("4naly3er", _ANALYSER_SEV_MAP.get(tag, "Informational"))
         detector = f"4naly3er-{tag}-{sections[i + 1]}"
         for m in _ANALYSER_LOC_RE.finditer(body):
             findings.append(StaticAnalysisFinding(
@@ -777,7 +831,9 @@ def run_4naly3er(
     combined = (result.stdout or "") + "\n" + (result.stderr or "")
     save_raw(output_dir, "4naly3er", combined)
 
-    findings = _parse_4naly3er_md(result.stdout or "")
+    # Parse the combined stream: 4naly3er may write its markdown report to
+    # stderr (or interleave it), so scanning only stdout can miss the report.
+    findings = _parse_4naly3er_md(combined)
     _log(f"4naly3er: {len(findings)} findings")
 
     return StaticAnalysisRun(
@@ -807,11 +863,13 @@ def _parse_c4udit_text(raw: str) -> list[StaticAnalysisFinding]:
     """Parse c4udit text output into findings."""
     findings: list[StaticAnalysisFinding] = []
     for m in _C4UDIT_LINE_RE.finditer(raw):
-        raw_sev = _C4UDIT_SEV_MAP.get(m.group("sev"), "Informational")
+        native_sev = m.group("sev")  # c4udit native tag: GAS / NC / LOW
+        canon_sev = _C4UDIT_SEV_MAP.get(native_sev, "Informational")
         findings.append(StaticAnalysisFinding(
-            detector=f"c4udit-{m.group('sev').lower()}",
-            severity=_normalize_severity("c4udit", raw_sev),
-            rawSeverity=raw_sev,
+            detector=f"c4udit-{native_sev.lower()}",
+            severity=_normalize_severity("c4udit", canon_sev),
+            # #1030 traceability: keep c4udit's native label, not the bucket.
+            rawSeverity=native_sev,
             file=m.group("file"),
             line=int(m.group("line")),
             description=m.group("desc").strip()[:500],
@@ -868,11 +926,13 @@ def _parse_pyrometer_text(raw: str) -> list[StaticAnalysisFinding]:
         start = m.end()
         end = raw.find("\n", start)
         desc = raw[start:end].strip(" :-") if end > start else ""
-        raw_sev = _PYRO_SEV_MAP.get(m.group("severity").lower(), "Low")
+        native_sev = m.group("severity")  # pyrometer native: warn / error / info
+        canon_sev = _PYRO_SEV_MAP.get(native_sev.lower(), "Low")
         findings.append(StaticAnalysisFinding(
             detector="pyrometer",
-            severity=_normalize_severity("pyrometer", raw_sev),
-            rawSeverity=raw_sev,
+            severity=_normalize_severity("pyrometer", canon_sev),
+            # #1030 traceability: keep pyrometer's native label, not the bucket.
+            rawSeverity=native_sev,
             file=m.group("file"),
             line=int(m.group("line")),
             description=desc[:500] if desc else "range analysis finding",
@@ -1048,11 +1108,13 @@ def _parse_cargo_clippy_json(raw: str) -> list[StaticAnalysisFinding]:
             primary = next((s for s in spans if s.get("is_primary")), spans[0])
             src_file = primary.get("file_name", "")
             src_line = primary.get("line_start", 0)
-        sev = "High" if level == "error" else "Medium"
+        # `level` is clippy's native rustc diagnostic label (error / warning):
+        # a warning is a lint (Low), an error is High. Keep the native label on
+        # rawSeverity for #1030 traceability instead of a pre-mapped bucket.
         findings.append(StaticAnalysisFinding(
             detector=detector or f"clippy-{level}",
-            severity=_normalize_severity("cargo-clippy", sev),
-            rawSeverity=sev,
+            severity=_normalize_severity("cargo-clippy", level),
+            rawSeverity=level,
             file=src_file,
             line=src_line,
             description=_as_str(msg.get("message"))[:500],
@@ -1068,6 +1130,14 @@ def run_cargo_clippy(
     manifest_path: Path | None = None,
 ) -> StaticAnalysisRun:
     """Run ``cargo clippy --message-format=json`` and parse findings."""
+    # clippy only emits diagnostics for code it actually (re)compiles, so a warm
+    # target/ cache makes a re-run report zero findings. Clean first to force a
+    # full check. Best-effort — a failed clean must not abort the analysis.
+    clean_cmd = ["cargo", "clean"]
+    if manifest_path:
+        clean_cmd.append(f"--manifest-path={manifest_path}")
+    run(clean_cmd, cwd=repo, timeout=120)
+
     cmd = ["cargo", "clippy", "--message-format=json", "--", "-W", "clippy::all"]
     if manifest_path:
         cmd.insert(2, f"--manifest-path={manifest_path}")
@@ -1118,6 +1188,31 @@ def _parse_cargo_audit_json(raw: str) -> list[StaticAnalysisFinding]:
             confidence="",
         ))
 
+    # RUSTSEC also reports non-vulnerability *warnings* (unmaintained / unsound /
+    # yanked / notice) under a separate top-level ``warnings`` object keyed by
+    # kind; these were dropped entirely. Surface them low-priority.
+    warnings = _as_dict(data.get("warnings"))
+    for kind, items in warnings.items():
+        if not isinstance(items, list):
+            continue
+        for w in items:
+            if not isinstance(w, dict):
+                continue
+            advisory = _as_dict(w.get("advisory"))
+            pkg = _as_dict(w.get("package"))
+            wkind = _as_str(w.get("kind")) or (kind if isinstance(kind, str) else "")
+            adv_id = _as_str(advisory.get("id"))
+            title = _as_str(advisory.get("title")) or f"{wkind or 'advisory'} dependency"
+            findings.append(StaticAnalysisFinding(
+                detector=adv_id or f"cargo-audit-{wkind or 'warning'}",
+                severity=_normalize_severity("cargo-audit", wkind or "low"),
+                rawSeverity=wkind,
+                file=f"Cargo.lock ({pkg.get('name', '')} {pkg.get('version', '')})",
+                line=0,
+                description=title[:500],
+                confidence="",
+            ))
+
     return findings
 
 
@@ -1138,8 +1233,10 @@ def run_cargo_audit(
     findings = _parse_cargo_audit_json(result.stdout or "")
     _log(f"cargo audit: {len(findings)} findings")
 
+    # cargo audit exits non-zero when it finds advisories (no --no-fail), so a
+    # run that parsed into findings is a clean run, not a tool failure.
     return StaticAnalysisRun(
-        **_run_meta(result),
+        **_run_meta(result, parsed_ok=bool(findings)),
         tool="cargo-audit",
         command=" ".join(cmd),
         pathFilters=[],
@@ -1235,8 +1332,10 @@ def _in_scope_sol_files(repo: Path, scope: dict) -> list[str]:
     sol_files: list[str] = []
     for p in repo.rglob("*.sol"):
         rel = str(p.relative_to(repo))
-        # skip test/lib/node_modules
-        if any(seg in rel for seg in ("test/", "lib/", "node_modules/")):
+        # Skip test/lib/node_modules by whole path *segment*: a substring test
+        # (`"lib/" in rel`) wrongly dropped legitimate sources like
+        # `src/mylib/…` whose name merely contains "lib/".
+        if {"test", "lib", "node_modules"} & set(p.relative_to(repo).parts):
             continue
         if out_scope and any(o in rel for o in out_scope):
             continue
@@ -1311,13 +1410,22 @@ _RE_CONTRACT = re.compile(
     r"\bcontract\s+(\w+)\s+(?:is\s+[^{]+)?\{",
 )
 
+# The qualifier tail allows parameterized modifiers / overrides
+# (``onlyRole(ADMIN)``, ``override(IA, IB)``) via the optional ``(...)`` group —
+# a bare ``\w+`` made such a signature fail to match, hiding the function from
+# the reentrancy-lock analysis (missed criticals on AccessControl / multi-
+# inheritance code).
 _RE_FUNC_SIG = re.compile(
     r"\bfunction\s+(\w+)\s*\(([^)]*)\)\s+"
-    r"((?:(?:\w+|returns\s*\([^)]*\))\s*)*)\{",
+    r"((?:(?:\w+(?:\s*\([^)]*\))?|returns\s*\([^)]*\))\s*)*)\{",
 )
 
+# The assignment operator must not swallow the first ``=`` of an equality: the
+# ``=(?!=)`` lookahead stops ``require(owner == msg.sender)`` from registering
+# ``owner`` as a state write (which would raise a phantom-Critical reentrancy on
+# a read-only guard sitting next to a transfer).
 _RE_STATE_WRITE = re.compile(
-    r"\b(\w+)\s*(?:\[[^\]]*\])?\s*(?:=|\+=|-=|\*=|/=)",
+    r"\b(\w+)\s*(?:\[[^\]]*\])?\s*(?:=(?!=)|\+=|-=|\*=|/=)",
 )
 
 _RE_LOCK_OZ_STORAGE = re.compile(
@@ -2154,7 +2262,7 @@ def run_standard_static_analyzers(
             _log("wake not found — skipping")
 
         if which("solhint"):
-            runs.append(run_solhint(repo, output_dir=output_dir))
+            runs.append(run_solhint(repo, sol_files, output_dir=output_dir))
         else:
             _log("solhint not found — skipping")
 
@@ -2207,6 +2315,15 @@ def run_standard_static_analyzers(
         normalize_run as normalize_code_hygiene_run,
     )
     hygiene_run = normalize_code_hygiene_run(runs)
+    # The hygiene normalizer emits a lowercase "low" severity, which violates
+    # this module's canonical Title-case invariant (#1030). Re-normalize the
+    # appended findings so every severity this module returns is canonical,
+    # regardless of the upstream label. (Root-cause fix belongs in
+    # code_hygiene_scan.py, but this keeps our output correct either way.)
+    for f in hygiene_run.findings:
+        canon = _normalize_severity(hygiene_run.tool, f.severity)
+        if canon:
+            f.severity = canon
     if hygiene_run.findings:
         runs.append(hygiene_run)
 

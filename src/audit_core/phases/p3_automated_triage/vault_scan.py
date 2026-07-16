@@ -13,21 +13,37 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from ._solparse import line_of as _line_of
+from ._solparse import line_of as _line_of, strip_noncode
 
 _VAULT_RE = re.compile(r"\bI?ERC4626\b")
 _CONVERT_RE = re.compile(r"convertTo(?:Shares|Assets)\s*\(")
 _TOTAL_ASSETS_RE = re.compile(r"totalAssets\s*\(")
 _FUNC_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
 
-# A share price built from totalSupply / totalAssets (raw division or mulDiv).
+# A share price is built by dividing a "total shares outstanding" quantity by a
+# "total assets under management" quantity (or via ``mulDiv``). Either side may
+# be read live through the ERC20/4626 getters (``totalSupply()`` /
+# ``totalAssets()``) or from a *cached state variable* (``totalShares``,
+# ``_totalSupply``, ``_totalAssets``, ``totalManagedAssets``, …) — a hand-rolled
+# vault frequently caches the totals, so the bare-identifier form is matched as
+# well as the ``()`` call form (the trailing ``()`` is therefore optional).
+_SHARES_TOTAL = r"\b_?total(?:Supply|Shares)\b"
+_ASSETS_TOTAL = r"\b(?:_?total(?:Assets|Managed(?:Assets)?)|storedTotalAssets)\b"
+_CALL_OPT = r"\s*(?:\(\s*\))?"            # optional () — live getter or cached var
+_EXPR_GAP = r"[^;{}]*"                    # stay within one statement
 _SHARE_MATH_RE = re.compile(
-    r"totalSupply\s*\(\s*\)[^;]*/[^;]*totalAssets\s*\(\s*\)"
-    r"|totalAssets\s*\(\s*\)[^;]*/[^;]*totalSupply\s*\(\s*\)"
-    r"|mulDiv\s*\([^;]*totalSupply[^;]*totalAssets"
-    r"|mulDiv\s*\([^;]*totalAssets[^;]*totalSupply")
+    _SHARES_TOTAL + _CALL_OPT + _EXPR_GAP + r"/" + _EXPR_GAP + _ASSETS_TOTAL + _CALL_OPT
+    + r"|" + _ASSETS_TOTAL + _CALL_OPT + _EXPR_GAP + r"/" + _EXPR_GAP + _SHARES_TOTAL + _CALL_OPT
+    + r"|mulDiv\s*\(" + _EXPR_GAP + _SHARES_TOTAL + _EXPR_GAP + _ASSETS_TOTAL
+    + r"|mulDiv\s*\(" + _EXPR_GAP + _ASSETS_TOTAL + _EXPR_GAP + _SHARES_TOTAL)
+# Donation-mitigation markers. Beyond the canonical OZ ``_decimalsOffset()``,
+# accept the singular / CONSTANT_CASE spellings of a decimals-offset exponent
+# (``decimalOffset``, ``DECIMALS_OFFSET``, ``decimals_offset``) so a safe vault
+# that seeds virtual shares through such a name is not mis-flagged.
 _MITIGATION_RE = re.compile(
-    r"_decimalsOffset|decimalsOffset|virtualShares|virtualAssets|deadShares|"
+    r"_?decimals?_?[oO]ffset"
+    r"|DECIMALS?_OFFSET"
+    r"|virtualShares|virtualAssets|deadShares|"
     r"MINIMUM_LIQUIDITY|_mint\s*\(\s*address\s*\(\s*0|10\s*\*\*\s*_?[dD]ecimals")
 # Rounding up, which previewMint / previewWithdraw must do.
 _ROUND_UP_RE = re.compile(
@@ -82,7 +98,12 @@ def _func_bodies(text: str) -> list[tuple[str, str, int]]:
 def find_vault_issues(sources: list[tuple[str, str]]) -> list[VaultIssue]:
     """Flag inflation-attack share math and wrong preview rounding in vaults."""
     issues: list[VaultIssue] = []
-    for path, text in sources:
+    for path, raw in sources:
+        # Blank comments and string literals before matching (offsets preserved).
+        # Now that the *bare* cached-total identifiers are matched, a comment such
+        # as "shares = totalSupply / totalAssets" — or a stray ``/`` inside a
+        # preview body's comment — would otherwise false-match, so strip first.
+        text = strip_noncode(raw)
         if not _is_vault(text):
             continue
 

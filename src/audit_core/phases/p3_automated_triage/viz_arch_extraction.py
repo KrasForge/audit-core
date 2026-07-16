@@ -220,6 +220,11 @@ def run_slither_cfg(
         _log("slither not found, skipping CFG extraction")
         return []
 
+    # Slither writes .dot files into the cwd. Snapshot the pre-existing set so
+    # stale/unrelated .dot files aren't copied and misattributed to slither, and
+    # so the generated files can be cleaned up afterwards. (#1861)
+    before = set(repo.glob("*.dot"))
+
     result = run(
         ["slither", ".", "--print", "cfg"],
         cwd=repo,
@@ -228,8 +233,8 @@ def run_slither_cfg(
     combined = result.stdout + result.stderr
     save_raw(output_dir, "slither-cfg", combined)
 
-    # Slither writes .dot files into the cwd.
-    dot_files = list(repo.glob("*.dot"))
+    # Only the .dot files this run newly created belong to slither's CFG output.
+    dot_files = sorted(set(repo.glob("*.dot")) - before)
     if not dot_files:
         _log("slither cfg produced no .dot files")
         return []
@@ -247,6 +252,12 @@ def run_slither_cfg(
             format="dot",
             path=str(dest.relative_to(output_dir)),
         ))
+        # Don't leave slither's generated .dot files littering the repo root
+        # (and don't let them pollute a later run's snapshot). (#1861)
+        try:
+            dot.unlink()
+        except OSError:
+            pass
 
     _log(f"slither cfg: {len(entries)} dot files extracted")
     return entries
@@ -327,7 +338,13 @@ def run_viz_arch_extraction(
     source_root = find_source_root(repo, scope)
     _log(f"source root: {source_root}")
 
-    viz_dir = output_dir / "visualizations" if output_dir else repo / "visualizations"
+    # Normalise the output base up front so the ``output_dir=None`` default
+    # behaves like ``output_dir=repo`` instead of double-nesting the
+    # visualizations dir (the Soroban helpers append their own
+    # ``visualizations/``) and silently dropping the summary (``save_raw``
+    # no-ops on ``None``). (#1861)
+    base_out = output_dir or repo
+    viz_dir = base_out / "visualizations"
     viz_dir.mkdir(parents=True, exist_ok=True)
 
     # Carry forward existing entries.
@@ -358,22 +375,24 @@ def run_viz_arch_extraction(
         _log("framework=soroban — running Rust/Soroban visualization tools")
 
         # ── Soroban call graphs ─────────────────────────────────────────
+        # The Soroban helpers take the output *base* and append their own
+        # ``visualizations/`` — pass ``base_out``, not ``viz_dir``. (#1861)
         if not _has_tool(call_graphs, "source-parse") and not _has_tool(call_graphs, "cargo-call-stack"):
-            new_cg = run_soroban_call_graph(repo, viz_dir.parent if output_dir else viz_dir)
+            new_cg = run_soroban_call_graph(repo, base_out)
             call_graphs.extend(new_cg)
         else:
             _log("soroban call graph already exists, skipping")
 
         # ── Soroban trait/impl diagram (inheritance equivalent) ─────────
         if not _has_tool(inheritance_graphs, "source-parse"):
-            entry = run_soroban_trait_diagram(repo, viz_dir.parent if output_dir else viz_dir)
+            entry = run_soroban_trait_diagram(repo, base_out)
             if entry:
                 inheritance_graphs.append(entry)
         else:
             _log("soroban trait diagram already exists, skipping")
 
         # ── cargo tree (informational, raw-only) ────────────────────────
-        run_soroban_cargo_tree(repo, viz_dir.parent if output_dir else viz_dir)
+        run_soroban_cargo_tree(repo, base_out)
 
     else:
         # ── Solidity / EVM tools ────────────────────────────────────────
@@ -488,7 +507,7 @@ def run_viz_arch_extraction(
         if not items:
             lines.append("  (none)")
         lines.append("")
-    save_raw(output_dir, "phase-3.1.4-summary", "\n".join(lines))
+    save_raw(base_out, "phase-3.1.4-summary", "\n".join(lines))
 
     _log("done")
     return result

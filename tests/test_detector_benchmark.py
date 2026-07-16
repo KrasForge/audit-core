@@ -6,7 +6,10 @@ import asyncio
 import json
 import sys
 
+import pytest
+
 from audit_core.cli import main
+from audit_core.phases.p3_automated_triage import detector_benchmark as db
 from audit_core.phases.p3_automated_triage.detector_benchmark import (
     BenchmarkCase,
     format_report,
@@ -63,6 +66,48 @@ def test_macro_precision_excludes_no_prediction_shapes():
     assert abs(r.macro_precision - expected) < 1e-9
     # The dead shape's 1.0 would have raised the average had it been included.
     assert r.macro_precision < 1.0
+
+
+def test_micro_precision_zero_on_no_predictions(monkeypatch):
+    # A total detector / import outage: nothing fires anywhere in the corpus,
+    # yet cases carry positive labels. Precision is undefined (tot_tp+tot_fp==0)
+    # and must read 0.0 -- a vacuous 1.0 would hide the outage behind a perfect
+    # score. Recall still drops to 0.0, so the regression stays visible.
+    monkeypatch.setattr(db, "detected_shapes", lambda source, name="Case.sol": set())
+    cases = [
+        BenchmarkCase("a", "contract C {}", frozenset({"weak-randomness"})),
+        BenchmarkCase("b", "contract D {}", frozenset({"reentrancy"})),
+    ]
+    r = run_benchmark(cases)
+    assert r.micro_precision == 0.0
+    assert r.micro_recall == 0.0
+    assert r.micro_f1 == 0.0
+    # The rendered report must not advertise a perfect micro precision either.
+    assert "micro  precision=0.000" in format_report(r)
+
+
+def test_duplicate_case_names_rejected():
+    # ``detected`` is keyed by case name; two cases sharing a name would silently
+    # collide (the second overwrites the first and both are scored against the
+    # survivor). run_benchmark must reject the collision loudly.
+    cases = [
+        BenchmarkCase("dup", "contract A { function f() external { t.transfer(a, b); } }",
+                      frozenset({"unchecked-erc20-transfer"})),
+        BenchmarkCase("dup", "contract B { function f() external {} }", frozenset()),
+        BenchmarkCase("unique", "contract E {}", frozenset()),
+    ]
+    with pytest.raises(ValueError, match="duplicate benchmark case names: dup"):
+        run_benchmark(cases)
+
+
+def test_unique_case_names_accepted():
+    # The duplicate guard must not reject a well-formed (unique-name) corpus.
+    cases = [
+        BenchmarkCase("one", "contract A {}", frozenset()),
+        BenchmarkCase("two", "contract B {}", frozenset()),
+    ]
+    r = run_benchmark(cases)
+    assert r.cases == 2
 
 
 def test_seed_corpus_full_recall():

@@ -108,6 +108,131 @@ contract Token {
 }
 """
 
+# FP guard: a `forwarder = ...` sitting only in a line comment / block comment /
+# string literal is NOT live code and must not fire erc2771-mutable-forwarder.
+# The forwarder itself is immutable (set only in the constructor). (#1887)
+COMMENTED_FORWARDER_ASSIGN = """
+contract Relayed is ERC2771Context {
+    address public immutable trustedForwarder;
+
+    constructor(address f) {
+        trustedForwarder = f;
+    }
+
+    function doThing() external {
+        // forwarder = attacker; historical note, not a real setter
+        /* also trustedForwarder = badGuy; in an old draft */
+        require(true, "trustedForwarder = spoofed");
+    }
+}
+"""
+
+# FP guard: a `msg.sender ==` gate that lives only inside a comment must not,
+# together with a real `_msgSender()`, fire erc2771-mixed-identity. (#1887)
+COMMENTED_MSGSENDER_AUTH = """
+contract Vault is ERC2771Context {
+    address public owner;
+
+    function withdraw() external {
+        // was: require(msg.sender == owner) — now uses the meta-tx sender
+        require(_msgSender() == owner, "not owner");
+    }
+}
+"""
+
+# Acceptable: an upgradeable contract has no constructor and sets the trusted
+# forwarder in its initialiser — the effectively-immutable-after-init pattern,
+# not a live post-deploy setter, so no erc2771-mutable-forwarder. (#1887)
+INITIALIZER_FORWARDER_SET = """
+contract Relayed is ERC2771Context {
+    address public trustedForwarder;
+
+    function initialize(address f) external initializer {
+        trustedForwarder = f;
+    }
+
+    function isTrustedForwarder(address f) public view returns (bool) {
+        return f == trustedForwarder;
+    }
+}
+"""
+
+# Still bad even with the initialiser carve-out: a plainly-named setter that is
+# not an initialiser must still fire erc2771-mutable-forwarder. (#1887)
+NON_INIT_SETTER = """
+contract Relayed is ERC2771Context {
+    address public trustedForwarder;
+
+    function setForwarder(address f) external {
+        trustedForwarder = f;
+    }
+}
+"""
+
+# False-negative regression: the initialiser carve-out must key on an actual
+# one-time-init *modifier*, not the function name. A runtime forwarder setter
+# whose name merely *starts with* an init word — `initForwarder`, `setupRelay`,
+# `initiateSwap` — carries no `initializer` modifier, so it is a live
+# post-deploy setter and must still fire erc2771-mutable-forwarder. The old
+# `startswith`-on-name carve-out swallowed all three (regression).
+INIT_PREFIX_SETTER = """
+contract Relayed is ERC2771Context {
+    address public trustedForwarder;
+
+    function initForwarder(address f) external {
+        trustedForwarder = f;
+    }
+}
+"""
+
+SETUP_PREFIX_SETTER = """
+contract Relayed is ERC2771Context {
+    address public trustedForwarder;
+
+    function setupRelay(address f) external {
+        trustedForwarder = f;
+    }
+}
+"""
+
+INITIATE_PREFIX_SETTER = """
+contract Relayed is ERC2771Context {
+    address public trustedForwarder;
+
+    function initiateSwap(address f) external {
+        trustedForwarder = f;
+    }
+}
+"""
+
+# False-negative regression: an `initialize` with NO `initializer` modifier is
+# *unprotected* — anyone can call it (possibly repeatedly) to reset the
+# forwarder — so it must fire even though its name is exactly an init name. The
+# old carve-out suppressed it purely on the name.
+UNPROTECTED_INITIALIZE_SETTER = """
+contract Relayed is ERC2771Context {
+    address public trustedForwarder;
+
+    function initialize(address f) external {
+        trustedForwarder = f;
+    }
+}
+"""
+
+# Acceptable: an OZ `reinitializer(N)` upgrade hook is a version-gated one-time
+# initializer, not a free post-deploy setter — carve it out even though its name
+# does not look like an initialiser. (Under the old name-only carve-out this
+# legitimate case was wrongly flagged.)
+REINITIALIZER_FORWARDER_SET = """
+contract Relayed is ERC2771Context {
+    address public trustedForwarder;
+
+    function migrateV2(address f) public reinitializer(2) {
+        trustedForwarder = f;
+    }
+}
+"""
+
 
 def _shapes(src: str) -> set[str]:
     return {i.shape for i in find_erc2771_issues([("C.sol", src)])}
@@ -149,6 +274,61 @@ def test_istrustedforwarder_arg_not_mixed_identity():
 
 def test_non_2771_ignored():
     assert _shapes(NOT_2771) == set()
+
+
+def test_commented_forwarder_assign_not_flagged():
+    # A `forwarder = ...` living only in a comment or a string literal is not a
+    # state write — strip_noncode must keep it from firing the High
+    # erc2771-mutable-forwarder. (#1887)
+    assert "erc2771-mutable-forwarder" not in _shapes(COMMENTED_FORWARDER_ASSIGN)
+    # And the file raises nothing at all (the real forwarder is immutable).
+    assert _shapes(COMMENTED_FORWARDER_ASSIGN) == set()
+
+
+def test_commented_msgsender_auth_not_mixed_identity():
+    # A `msg.sender ==` gate that survives only in a comment must not combine
+    # with a real _msgSender() to fake an erc2771-mixed-identity finding. (#1887)
+    assert "erc2771-mixed-identity" not in _shapes(COMMENTED_MSGSENDER_AUTH)
+
+
+def test_initializer_forwarder_set_not_flagged():
+    # Setting the forwarder in an upgradeable contract's initialiser is the
+    # effectively-immutable-after-init pattern, not a live setter. (#1887)
+    assert "erc2771-mutable-forwarder" not in _shapes(INITIALIZER_FORWARDER_SET)
+
+
+def test_non_initializer_setter_still_flagged():
+    # The initialiser carve-out must not suppress an ordinary post-deploy
+    # setter — that remains the real erc2771-mutable-forwarder hazard. (#1887)
+    assert "erc2771-mutable-forwarder" in _shapes(NON_INIT_SETTER)
+
+
+def test_init_prefix_runtime_setter_flagged():
+    # `initForwarder` merely starts with "init" and carries no `initializer`
+    # modifier — it is a live setter, not an initialiser, and must still fire.
+    assert "erc2771-mutable-forwarder" in _shapes(INIT_PREFIX_SETTER)
+
+
+def test_setup_prefix_runtime_setter_flagged():
+    # `setupRelay` starts with "setup" but is not an initialiser.
+    assert "erc2771-mutable-forwarder" in _shapes(SETUP_PREFIX_SETTER)
+
+
+def test_initiate_prefix_runtime_setter_flagged():
+    # `initiateSwap` starts with "init" but is not an initialiser.
+    assert "erc2771-mutable-forwarder" in _shapes(INITIATE_PREFIX_SETTER)
+
+
+def test_unprotected_initialize_setter_still_flagged():
+    # An `initialize` with no `initializer` modifier is unprotected — the carve-
+    # out keys on the modifier, not the name, so this live setter still fires.
+    assert "erc2771-mutable-forwarder" in _shapes(UNPROTECTED_INITIALIZE_SETTER)
+
+
+def test_reinitializer_forwarder_set_not_flagged():
+    # A `reinitializer(N)` upgrade hook is a genuine (version-gated) one-time
+    # initializer and must be carved out even though its name is not init-like.
+    assert "erc2771-mutable-forwarder" not in _shapes(REINITIALIZER_FORWARDER_SET)
 
 
 def _repo(tmp_path: Path) -> Path:

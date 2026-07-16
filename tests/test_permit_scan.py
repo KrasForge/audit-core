@@ -301,3 +301,144 @@ def test_mcp_tool_folds(tmp_path):
     out = tmp_path / "out"
     payload = asyncio.run(permit_scan(str(repo), str(out)))
     assert any(r["tool"] == "permit-scan" for r in payload["runs"])
+
+
+# -- comment / string stripping (no strip_noncode → suppressible findings) -----
+#
+# Each fixture is a genuinely-vulnerable body whose *only* occurrence of the
+# suppressor token lives in a comment or string literal. Without strip_noncode
+# that token satisfies the "already handled" guard and the finding is silently
+# dropped (false negative); after stripping the comment/string is blanked and the
+# finding fires.
+
+# 9.10: the nonce is *not* consumed; `_useUnorderedNonce` appears only in a
+# comment. A raw-text scan would treat the comment as the consume site.
+NONCE_TOKEN_IN_COMMENT = """
+contract Permit2ImplComment {
+    function permitTransferFrom(
+        PermitTransferFrom memory permit,
+        SignatureTransferDetails calldata transferDetails,
+        address owner,
+        bytes calldata signature
+    ) external {
+        // caller must have already called _useUnorderedNonce upstream
+        bytes32 digest = _hashTypedData(permit);
+        require(_recover(digest, signature) == owner, "bad sig");
+        _transfer(owner, transferDetails.to, transferDetails.requestedAmount);
+    }
+}
+"""
+
+# 9.12: the witness is never bound; `witness` appears only in a comment. Nonce is
+# consumed so the 9.10 detector stays quiet and 9.12 is isolated.
+WITNESS_TOKEN_IN_COMMENT = """
+contract Permit2WitnessComment {
+    function permitWitnessTransferFrom(
+        PermitTransferFrom memory permit,
+        SignatureTransferDetails calldata transferDetails,
+        address owner,
+        bytes32 w,
+        string calldata typeStr,
+        bytes calldata signature
+    ) external {
+        _useUnorderedNonce(owner, permit.nonce);
+        // TODO: bind the witness into the digest here
+        bytes32 digest = _hashTypedData(permit);
+        require(_recover(digest, signature) == owner, "bad sig");
+        _transfer(owner, transferDetails.to, transferDetails.requestedAmount);
+    }
+}
+"""
+
+# 9.11: the signed expiration is ignored; `expiration` appears only in a comment.
+EXPIRATION_TOKEN_IN_COMMENT = """
+contract Permit2AllowanceComment {
+    function permit(
+        address owner, PermitSingle calldata permitSingle, bytes calldata signature
+    ) external {
+        _verify(signature, permitSingle);
+        // note: expiration handling is done elsewhere
+        allowance[owner][permitSingle.details.token][permitSingle.spender].amount =
+            permitSingle.details.amount;
+    }
+}
+"""
+
+# 9.30: permit-then-act with no real try/catch; the word `try` appears only in a
+# comment. A raw-text scan would read the comment as a try/catch guard.
+TRY_TOKEN_IN_COMMENT = """
+contract DepositRouterTryComment {
+    function depositWithPermit(
+        address token, address owner, uint256 value,
+        uint256 deadline, uint8 v, bytes32 r, bytes32 s
+    ) external {
+        // wrap in try/catch later (TODO)
+        IERC20Permit(token).permit(owner, address(this), value, deadline, v, r, s);
+        IERC20(token).transferFrom(owner, address(this), value);
+        _credit(owner, value);
+    }
+}
+"""
+
+# 9.30: permit-then-act with no allowance pre-check; `.allowance(` appears only in
+# a comment. A raw-text scan would read the comment as the pre-check.
+ALLOWANCE_TOKEN_IN_COMMENT = """
+contract DepositRouterAllowanceComment {
+    function depositWithPermit(
+        address token, address owner, uint256 value,
+        uint256 deadline, uint8 v, bytes32 r, bytes32 s
+    ) external {
+        // consider IERC20(token).allowance(owner, spender) pre-check
+        IERC20Permit(token).permit(owner, address(this), value, deadline, v, r, s);
+        IERC20(token).transferFrom(owner, address(this), value);
+        _credit(owner, value);
+    }
+}
+"""
+
+# 9.12: the witness is never bound; `witness` appears only inside a revert-string
+# literal — exercises string (not just comment) blanking.
+WITNESS_TOKEN_IN_STRING = """
+contract Permit2WitnessString {
+    function permitWitnessTransferFrom(
+        PermitTransferFrom memory permit,
+        SignatureTransferDetails calldata transferDetails,
+        address owner,
+        bytes32 w,
+        string calldata typeStr,
+        bytes calldata signature
+    ) external {
+        _useUnorderedNonce(owner, permit.nonce);
+        bytes32 digest = _hashTypedData(permit);
+        require(_recover(digest, signature) == owner, "witness bound elsewhere");
+        _transfer(owner, transferDetails.to, transferDetails.requestedAmount);
+    }
+}
+"""
+
+
+def test_nonce_consume_token_in_comment_still_flagged():
+    assert "permit2-sigtransfer-nonce-not-consumed" in _shapes(NONCE_TOKEN_IN_COMMENT)
+
+
+def test_witness_token_in_comment_still_flagged():
+    shapes = _shapes(WITNESS_TOKEN_IN_COMMENT)
+    assert "permit2-witness-unbound" in shapes
+    assert "permit2-sigtransfer-nonce-not-consumed" not in shapes
+
+
+def test_expiration_token_in_comment_still_flagged():
+    assert "permit2-allowance-expiration-ignored" in _shapes(
+        EXPIRATION_TOKEN_IN_COMMENT)
+
+
+def test_try_token_in_comment_still_flagged():
+    assert "permit-frontrun-dos" in _shapes(TRY_TOKEN_IN_COMMENT)
+
+
+def test_allowance_token_in_comment_still_flagged():
+    assert "permit-frontrun-dos" in _shapes(ALLOWANCE_TOKEN_IN_COMMENT)
+
+
+def test_witness_token_in_string_still_flagged():
+    assert "permit2-witness-unbound" in _shapes(WITNESS_TOKEN_IN_STRING)

@@ -1,0 +1,236 @@
+rules:
+  # ── erc3009_scan port: ERC-3009 signed-authorization transfer safety ──
+  #
+  # ERC-3009 (transferWithAuthorization / receiveWithAuthorization) is the
+  # signed-transfer standard USDC and the Circle token family use for gasless
+  # transfers: a holder signs an EIP-712 authorization and *anyone* may submit
+  # it. That "anyone can submit" property plus a random 32-byte nonce and a
+  # validAfter / validBefore window gives it a bug surface distinct from
+  # EIP-2612 permit and Permit2.
+  #
+  # Mirrors src/audit_core/phases/p3_automated_triage/erc3009_scan.py shapes
+  #   erc3009-transferwithauth-frontrunnable (M/M),
+  #   erc3009-auth-not-consumed            (H/M),
+  #   erc3009-missing-validity-window      (M/M).
+  #
+  # Why this is the clean semgrep port: a *receiver-qualified* call
+  # `$X.transferWithAuthorization(...)` inherently matches the CALL, not the
+  # definition, so the Python call-vs-definition disambiguation (`_IMPL_FN`),
+  # the leading-dot member-call regex, the whole-word `\btry\b` textual
+  # try/catch scan (#1071), and the `now` / `block.timestamp` alias handling
+  # (#1076) all collapse into structural matches here.
+  #
+  # Additive, category-gated (semgrep-rules/solidity/signature/), binary-gated
+  # complement — the offline Python pass stays authoritative and no-ops nothing.
+  # The issue names no numeric bug-class; the ERC-3009 signed-authorization
+  # replay family is mapped to 11.1 (Missing replay / nonce protection), the
+  # class of the sibling shipped rule bridge/replay-no-nonce-tracking.yaml that
+  # the erc3009-auth-not-consumed shape overlaps (see #1925 / #1935 dedup).
+
+  # ── 1. integrator submits transferWithAuthorization → front-runnable ──
+  #
+  # A function (NOT the ERC-3009 implementation) that submits a user's
+  # `transferWithAuthorization` is front-runnable: anyone can relay that signed
+  # authorization first, consume the nonce, and make this call revert (a
+  # griefing DoS on every auth-gated deposit). `receiveWithAuthorization`
+  # (which requires msg.sender == to) or a try/catch closes it. The
+  # `$X.` receiver qualifier matches the CALL, never the definition, and
+  # `pattern-not-inside: try { ... } catch { ... }` (#1071) suppresses the
+  # already-guarded relays without any textual `\btry\b` scan.
+  - id: erc3009-transferwithauth-frontrunnable
+    patterns:
+      - pattern: $X.transferWithAuthorization(...)
+      - pattern-not-inside: |
+          try $E returns (...) {
+            ...
+          } catch {
+            ...
+          }
+      - pattern-not-inside: |
+          try $E {
+            ...
+          } catch {
+            ...
+          }
+      - pattern-not-inside: |
+          try $E returns (...) {
+            ...
+          } catch (...) {
+            ...
+          }
+      - pattern-not-inside: |
+          try $E {
+            ...
+          } catch (...) {
+            ...
+          }
+    message: >-
+      Submits a user's `transferWithAuthorization` with no try/catch — anyone
+      can relay that signed authorization, so an attacker front-runs it,
+      consumes the nonce, and this call reverts (griefing DoS). Use
+      `receiveWithAuthorization` (it requires msg.sender == the recipient) or
+      wrap the call in try/catch. [bug-class 11.1]
+    languages: [solidity]
+    severity: WARNING
+    metadata:
+      category: security
+      subcategory: signature
+      shape: erc3009-transferwithauth-frontrunnable
+      bug-class: "11.1"
+      confidence: MEDIUM
+
+  # ── 2. implementation never consumes the authorization nonce → replay ──
+  #
+  # An ERC-3009 implementation (`transferWithAuthorization` /
+  # `receiveWithAuthorization`) that never marks the (authorizer, nonce) used
+  # lets a signed authorization be replayed. `pattern-not` subtracts every
+  # function whose body records / checks the nonce via any of the known
+  # consumption tokens (mirrors erc3009_scan._NONCE_CONSUME_RE).
+  - id: erc3009-auth-not-consumed
+    patterns:
+      - pattern: |
+          function $F(...) ... {
+            ...
+          }
+      - metavariable-regex:
+          metavariable: $F
+          regex: ^(transferWithAuthorization|receiveWithAuthorization)$
+      - pattern-not: |
+          function $F(...) ... {
+            ...
+            _authorizationStates[$A][$N] = $V;
+            ...
+          }
+      - pattern-not: |
+          function $F(...) ... {
+            ...
+            require(!_authorizationStates[$A][$N], ...);
+            ...
+          }
+      - pattern-not: |
+          function $F(...) ... {
+            ...
+            _authStates[$A][$N] = $V;
+            ...
+          }
+      - pattern-not: |
+          function $F(...) ... {
+            ...
+            usedAuthorizations[$K] = $V;
+            ...
+          }
+      - pattern-not: |
+          function $F(...) ... {
+            ...
+            nonces[$A] = $V;
+            ...
+          }
+      - pattern-not: |
+          function $F(...) ... {
+            ...
+            _markAuthorizationAsUsed(...);
+            ...
+          }
+      - pattern-not: |
+          function $F(...) ... {
+            ...
+            _useCheckedNonce(...);
+            ...
+          }
+      - pattern-not: |
+          function $F(...) ... {
+            ...
+            require(!authorizationState(...), ...);
+            ...
+          }
+    message: >-
+      ERC-3009 `$F` does not mark the authorization nonce used (no
+      authorizationState / nonce consumption); the signed authorization can be
+      replayed — record and reject a used (authorizer, nonce) before
+      transferring. [bug-class 11.1]
+    languages: [solidity]
+    severity: ERROR
+    metadata:
+      category: security
+      subcategory: signature
+      shape: erc3009-auth-not-consumed
+      bug-class: "11.1"
+      confidence: MEDIUM
+
+  # ── 3. implementation never enforces the validity window ──────────────
+  #
+  # An ERC-3009 implementation that never compares against `block.timestamp`
+  # (or the `now` alias — canonical USDC FiatTokenV2 on solc 0.6 uses `now`,
+  # #1076) ignores the validAfter / validBefore window, so the authorization is
+  # valid outside its intended window. `pattern-not` subtracts every function
+  # whose body enforces the window with either timestamp token.
+  - id: erc3009-missing-validity-window
+    patterns:
+      - pattern: |
+          function $F(...) ... {
+            ...
+          }
+      - metavariable-regex:
+          metavariable: $F
+          regex: ^(transferWithAuthorization|receiveWithAuthorization)$
+      - pattern-not: |
+          function $F(...) ... {
+            ...
+            require(block.timestamp > $T, ...);
+            ...
+          }
+      - pattern-not: |
+          function $F(...) ... {
+            ...
+            require(block.timestamp < $T, ...);
+            ...
+          }
+      - pattern-not: |
+          function $F(...) ... {
+            ...
+            require($T < block.timestamp, ...);
+            ...
+          }
+      - pattern-not: |
+          function $F(...) ... {
+            ...
+            require($T > block.timestamp, ...);
+            ...
+          }
+      - pattern-not: |
+          function $F(...) ... {
+            ...
+            if (block.timestamp > $T) { ... }
+            ...
+          }
+      - pattern-not: |
+          function $F(...) ... {
+            ...
+            require(now > $T, ...);
+            ...
+          }
+      - pattern-not: |
+          function $F(...) ... {
+            ...
+            require(now < $T, ...);
+            ...
+          }
+      - pattern-not: |
+          function $F(...) ... {
+            ...
+            require($T < now, ...);
+            ...
+          }
+    message: >-
+      ERC-3009 `$F` never checks the `validAfter` / `validBefore` window (no
+      block.timestamp / now comparison); the authorization is valid outside its
+      intended window — require validAfter < block.timestamp < validBefore.
+      [bug-class 11.1]
+    languages: [solidity]
+    severity: WARNING
+    metadata:
+      category: security
+      subcategory: signature
+      shape: erc3009-missing-validity-window
+      bug-class: "11.1"
+      confidence: MEDIUM

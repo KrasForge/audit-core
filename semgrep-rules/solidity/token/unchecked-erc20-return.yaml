@@ -1,0 +1,104 @@
+rules:
+  # ── erc20_scan port: unchecked ERC-20 return value ───────────────────────
+  #
+  # The single most common token-integration bug: a bare
+  # `token.transfer(...)` / `token.transferFrom(...)` / `token.approve(...)`
+  # statement whose boolean return value is discarded. A non-standard token
+  # that returns `false` on failure (rather than reverting) silently fails
+  # while the caller assumes success. The safe forms wrap the call in
+  # `require(...)`, assign the result (`bool ok = ...`), `return` it, or guard
+  # it in an `if (...)` — all of which consume the boolean.
+  #
+  # Mirrors src/audit_core/phases/p3_automated_triage/erc20_scan.py shapes
+  #   unchecked-erc20-transfer (M/M), unchecked-erc20-approve (L/M).
+  #
+  # Why this is the clean semgrep port: a two-argument `$T.transfer($TO,$AMT)`
+  # is *structurally* an ERC-20 call, while the one-argument ETH send
+  # `payable(x).transfer($AMT)` cannot match a two-arg pattern — the whole
+  # `_top_level_args` arity count and the `payable(...)`-cast exclusion of the
+  # Python `_BARE_CALL_RE` collapse into the pattern arity here.
+  #
+  # Additive, category-gated (semgrep-rules/solidity/token/), binary-gated
+  # complement — the offline Python pass stays authoritative and no-ops
+  # nothing. Bug-class 6.3 (Unchecked ERC-20 return value), the class of the
+  # sibling shipped rule bridge/conditional-unchecked-transfer.yaml this
+  # overlaps (see #1925 / #1935 dedup). Also partially covered by stock slither
+  # `unchecked-transfer` / `unused-return` when the code compiles — semgrep is
+  # the offline layer. NOTE: ERC-721 `transferFrom(from,to,tokenId)` /
+  # `approve(to,tokenId)` share the arity and return void; the Python floor's
+  # `is_erc721_*` heuristic (account_compat_scan) is authoritative for that
+  # exclusion, semgrep may over-report on ERC-721 (reconciler dedups on shape).
+
+  # ── 1. bare transfer / transferFrom whose bool return is discarded ───────
+  #
+  # The bare expression-statement form (`$T.transfer($TO,$AMT);`) matches only a
+  # statement whose value IS the call: a `require($T.transfer(...))`,
+  # `bool ok = $T.transfer(...)`, `return $T.transfer(...)`, or
+  # `if (!$T.transfer(...))` is a *different* statement whose expression consumes
+  # the boolean, so it never matches. The `pattern-not` guards restate those safe
+  # consuming forms explicitly so a future edit that broadens the sink is caught.
+  - id: unchecked-erc20-transfer
+    patterns:
+      - pattern-either:
+          - pattern: $T.transfer($TO, $AMT);
+          - pattern: $T.transferFrom($FROM, $TO, $AMT);
+      # require-wrapped is safe (the boolean is consumed by require)
+      - pattern-not: require($T.transfer($TO, $AMT), ...);
+      - pattern-not: require($T.transferFrom($FROM, $TO, $AMT), ...);
+      - pattern-not: require($T.transfer($TO, $AMT));
+      - pattern-not: require($T.transferFrom($FROM, $TO, $AMT));
+      # result-assigned is safe (bool ok = ...)
+      - pattern-not: bool $OK = $T.transfer($TO, $AMT);
+      - pattern-not: bool $OK = $T.transferFrom($FROM, $TO, $AMT);
+      - pattern-not: $OK = $T.transfer($TO, $AMT);
+      - pattern-not: $OK = $T.transferFrom($FROM, $TO, $AMT);
+      # returned is safe
+      - pattern-not: return $T.transfer($TO, $AMT);
+      - pattern-not: return $T.transferFrom($FROM, $TO, $AMT);
+    message: >-
+      Return value of ERC-20 `transfer` / `transferFrom` on `$T` is discarded.
+      A non-standard token that returns `false` on failure (USDT, BNB, …) does
+      not revert, so the transfer silently moves no funds while the caller
+      assumes success. Check the boolean (`require(token.transfer(...))`) or use
+      SafeERC20's `safeTransfer` / `safeTransferFrom`.
+      [bug-class 6.3]
+    languages: [solidity]
+    severity: WARNING
+    metadata:
+      category: security
+      subcategory: token
+      shape: unchecked-erc20-transfer
+      bug-class: "6.3"
+      confidence: MEDIUM
+
+  # ── 2. bare approve whose bool return is discarded ───────────────────────
+  #
+  # Same discard shape for `approve`. Split into its own rule because
+  # erc20_scan classifies it as a distinct shape at lower severity
+  # (L/M → INFO/MEDIUM): a discarded approve that a non-standard token failed
+  # leaves the allowance unset rather than moving funds.
+  - id: unchecked-erc20-approve
+    patterns:
+      - pattern: $T.approve($SPENDER, $AMT);
+      # require-wrapped is safe
+      - pattern-not: require($T.approve($SPENDER, $AMT), ...);
+      - pattern-not: require($T.approve($SPENDER, $AMT));
+      # result-assigned is safe
+      - pattern-not: bool $OK = $T.approve($SPENDER, $AMT);
+      - pattern-not: $OK = $T.approve($SPENDER, $AMT);
+      # returned is safe
+      - pattern-not: return $T.approve($SPENDER, $AMT);
+    message: >-
+      Return value of ERC-20 `approve` on `$T` is discarded. A token that
+      returns `false` on failure (rather than reverting) leaves the allowance
+      unset while the caller assumes it was granted. Check the boolean or use
+      SafeERC20's `forceApprove`.
+      [bug-class 6.3]
+    languages: [solidity]
+    severity: INFO
+    metadata:
+      category: security
+      subcategory: token
+      shape: unchecked-erc20-approve
+      bug-class: "6.3"
+      confidence: MEDIUM

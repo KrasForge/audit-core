@@ -74,6 +74,112 @@ def test_non_xerc20_ignored():
     assert _shapes(NOT_XERC20) == set()
 
 
+# --- regression: the bare `\blimit` alternative / no comment stripping (#1891) --
+
+# A comment mentioning "limit" must NOT be read as real rate-limit consumption
+# (the reproduction from the finding).
+LIMIT_IN_COMMENT = """
+contract CommentXERC20 is IXERC20 {
+    function mint(address to, uint256 amount) external {
+        // supply limit is enforced off-chain
+        _mint(to, amount);
+    }
+}
+"""
+
+# An unrelated identifier that happens to start with "limit" must NOT suppress
+# the finding (the old `\blimit` alternative matched "limitOrder").
+LIMITORDER_IDENT = """
+contract LimitOrderXERC20 is IXERC20 {
+    function mint(address to, uint256 amount) external {
+        uint256 limitOrder = 5;
+        _mint(to, amount);
+    }
+}
+"""
+
+# A revert string mentioning "limit" must NOT suppress the finding.
+LIMIT_REVERT_STRING = """
+contract RevertXERC20 is IXERC20 {
+    function mint(address to, uint256 amount) external {
+        require(amount > 0, "exceeds limit");
+        _mint(to, amount);
+    }
+}
+"""
+
+# A *real* limit-API token appearing only in a comment must NOT credit the
+# function with consuming the per-bridge limit (needs comment stripping).
+LIMIT_TOKEN_IN_COMMENT = """
+contract TodoXERC20 is IXERC20 {
+    function mint(address to, uint256 amount) external {
+        // TODO: call mintingCurrentLimitOf(msg.sender) and decrement it
+        _mint(to, amount);
+    }
+}
+"""
+
+# A real limit-API token appearing only in a string literal must NOT credit the
+# function either (needs string stripping).
+LIMIT_TOKEN_IN_STRING = """
+contract StringXERC20 is IXERC20 {
+    function mint(address to, uint256 amount) external {
+        emit Log("mintingCurrentLimitOf");
+        _mint(to, amount);
+    }
+}
+"""
+
+# An auth token appearing only in a comment must NOT credit the crosschain fn
+# with a caller-authorisation gate (needs comment stripping).
+CROSSCHAIN_AUTH_IN_COMMENT = """
+contract CommentBridgeXERC20 is IXERC20 {
+    function crosschainMint(address to, uint256 amount) external {
+        // onlyBridge should guard this but does not
+        _mint(to, amount);
+    }
+}
+"""
+
+
+def test_limit_in_comment_still_flagged():
+    assert "xerc20-mint-no-rate-limit" in _shapes(LIMIT_IN_COMMENT)
+
+
+def test_limitorder_identifier_still_flagged():
+    assert "xerc20-mint-no-rate-limit" in _shapes(LIMITORDER_IDENT)
+
+
+def test_limit_revert_string_still_flagged():
+    assert "xerc20-mint-no-rate-limit" in _shapes(LIMIT_REVERT_STRING)
+
+
+def test_limit_token_in_comment_not_credited():
+    assert "xerc20-mint-no-rate-limit" in _shapes(LIMIT_TOKEN_IN_COMMENT)
+
+
+def test_limit_token_in_string_not_credited():
+    assert "xerc20-mint-no-rate-limit" in _shapes(LIMIT_TOKEN_IN_STRING)
+
+
+def test_crosschain_auth_in_comment_still_flagged():
+    assert "erc7802-crosschain-unauthorized" in _shapes(CROSSCHAIN_AUTH_IN_COMMENT)
+
+
+def test_real_limit_consumption_still_quiet():
+    # Guard against over-stripping: genuine `mintingCurrentLimitOf` in code still
+    # credits the function.
+    src = """
+    contract RealLimit is IXERC20 {
+        function mint(address to, uint256 amount) external {
+            require(amount <= mintingCurrentLimitOf(msg.sender), "over");
+            _mint(to, amount);
+        }
+    }
+    """
+    assert "xerc20-mint-no-rate-limit" not in _shapes(src)
+
+
 def _repo(tmp_path: Path) -> Path:
     repo = tmp_path / "repo"
     (repo / "src").mkdir(parents=True)

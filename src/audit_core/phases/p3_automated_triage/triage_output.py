@@ -11,6 +11,7 @@ Phase 4 (manual review) and Phase 5 (dynamic testing).
 
 from __future__ import annotations
 
+from dataclasses import fields
 from pathlib import Path
 
 from audit_core.models import (
@@ -29,6 +30,30 @@ def _log(msg: str) -> None:
     log(PHASE, msg)
 
 
+def _as_list(value: object) -> list:
+    """Return *value* if it is a list, else an empty list.
+
+    Guards the validator and the ``Triage`` reconstruction against a
+    present-but-``null`` (or otherwise non-list) key in a persisted
+    ``triage.json``: ``triage.get(key, [])`` returns ``None`` for an explicit
+    ``null`` value, and ``enumerate(None)`` / iterating a scalar would raise
+    ``TypeError`` on exactly the malformed input we exist to flag.
+    """
+    return value if isinstance(value, list) else []
+
+
+def _coerce_fields(cls: type, data: dict) -> dict:
+    """Filter *data* to the keyword arguments *cls* actually declares.
+
+    A persisted ``triage.json`` written by a newer/older build may carry a
+    field the dataclass no longer declares (version drift); splatting it
+    straight into ``cls(**data)`` would raise ``TypeError: unexpected keyword
+    argument``.  Dropping unknown keys keeps reconstruction robust.
+    """
+    known = {f.name for f in fields(cls)}
+    return {k: v for k, v in data.items() if k in known}
+
+
 # ── validation ─────────────────────────────────────────────────────────────
 
 def validate_triage(triage: dict) -> list[str]:
@@ -41,7 +66,7 @@ def validate_triage(triage: dict) -> list[str]:
         elif not isinstance(triage[key], list):
             warnings.append(f"{key} is not a list")
 
-    for i, c in enumerate(triage.get("confirmedLeads", [])):
+    for i, c in enumerate(_as_list(triage.get("confirmedLeads"))):
         if not isinstance(c, dict):
             continue
         if not c.get("detector"):
@@ -51,7 +76,7 @@ def validate_triage(triage: dict) -> list[str]:
         if not c.get("reason"):
             warnings.append(f"confirmedLeads[{i}] missing reason")
 
-    for i, s in enumerate(triage.get("suspicious", [])):
+    for i, s in enumerate(_as_list(triage.get("suspicious"))):
         if not isinstance(s, dict):
             continue
         if not s.get("detector"):
@@ -59,7 +84,7 @@ def validate_triage(triage: dict) -> list[str]:
         if not s.get("file"):
             warnings.append(f"suspicious[{i}] missing file")
 
-    for i, d in enumerate(triage.get("dismissed", [])):
+    for i, d in enumerate(_as_list(triage.get("dismissed"))):
         if not isinstance(d, dict):
             continue
         if not d.get("detector"):
@@ -67,7 +92,7 @@ def validate_triage(triage: dict) -> list[str]:
         if not d.get("dismissalReason"):
             warnings.append(f"dismissed[{i}] missing dismissalReason")
 
-    for i, e in enumerate(triage.get("extraReviewTargets", [])):
+    for i, e in enumerate(_as_list(triage.get("extraReviewTargets"))):
         if not isinstance(e, dict):
             continue
         if not e.get("file"):
@@ -271,20 +296,38 @@ def build_review_queue_additions(triage: Triage) -> list[dict]:
 
     Returns a list of dicts compatible with ``reviewQueue[]`` in
     ``threat-model.json``, ready to be merged by the caller.
+
+    One entry is emitted per file (a reviewer works a whole file at a time),
+    but when several confirmed leads land in the same file their context is
+    folded into that single entry's ``reason`` rather than being silently
+    dropped in favour of only the first lead.
     """
     additions: list[dict] = []
     seen: set[str] = set()
+    confirmed_by_file: dict[str, dict] = {}
 
     for c in triage.confirmedLeads:
         key = c.file
-        if key and key not in seen:
-            additions.append({
+        if not key:
+            continue
+        entry = confirmed_by_file.get(key)
+        if entry is None:
+            entry = {
                 "priority": 1,
                 "entryPoint": f"{c.file}:{c.line}",
                 "reason": c.reason,
                 "source": "triage-confirmed",
-            })
+            }
+            confirmed_by_file[key] = entry
+            additions.append(entry)
             seen.add(key)
+        elif c.reason:
+            # Secondary lead in the same file — keep its context instead of
+            # collapsing it into the first lead's entry and dropping the rest.
+            detail = f"{c.reason} (line {c.line})" if c.line else c.reason
+            entry["reason"] = (
+                f"{entry['reason']}; {detail}" if entry["reason"] else detail
+            )
 
     for e in triage.extraReviewTargets:
         key = e.file
@@ -325,16 +368,24 @@ def run_triage_output(
     # ── reconstruct Triage ──────────────────────────────────────────────
     result = Triage(
         confirmedLeads=[
-            ConfirmedLead(**c) for c in triage.get("confirmedLeads", [])
+            ConfirmedLead(**_coerce_fields(ConfirmedLead, c))
+            for c in _as_list(triage.get("confirmedLeads"))
+            if isinstance(c, dict)
         ],
         suspicious=[
-            SuspiciousItem(**s) for s in triage.get("suspicious", [])
+            SuspiciousItem(**_coerce_fields(SuspiciousItem, s))
+            for s in _as_list(triage.get("suspicious"))
+            if isinstance(s, dict)
         ],
         dismissed=[
-            DismissedItem(**d) for d in triage.get("dismissed", [])
+            DismissedItem(**_coerce_fields(DismissedItem, d))
+            for d in _as_list(triage.get("dismissed"))
+            if isinstance(d, dict)
         ],
         extraReviewTargets=[
-            ExtraReviewTarget(**e) for e in triage.get("extraReviewTargets", [])
+            ExtraReviewTarget(**_coerce_fields(ExtraReviewTarget, e))
+            for e in _as_list(triage.get("extraReviewTargets"))
+            if isinstance(e, dict)
         ],
         notes=triage.get("notes", ""),
     )

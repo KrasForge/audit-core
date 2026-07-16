@@ -267,6 +267,101 @@ def test_non_votes_ignored():
     assert _shapes(NOT_VOTES) == set()
 
 
+# -- #1899 regression: defer-to-votes-aware-super is not a finding -----------
+
+# FP: a thin subclass overrides the OZ v5 `_update` hook but only chains
+# `super._update(...)` (the required `override(ERC20, ERC20Votes)` pattern where
+# `ERC20Votes._update` moves the delegated voting power). It holds a bare
+# `checkpoints` member but implements no move machinery of its own, so the move
+# is legitimately deferred to the parent — must stay quiet.
+SUB_DEFERS_TO_SUPER = """
+contract SubVotes is ERC20, ERC20Votes {
+    mapping(address => uint256) public checkpoints;
+
+    function delegate(address delegatee) public override {
+        super.delegate(delegatee);
+    }
+
+    function _update(address from, address to, uint256 value)
+        internal override(ERC20, ERC20Votes)
+    {
+        super._update(from, to, value);
+    }
+}
+"""
+
+# FP: a thin subclass that inherits ERC20Votes, defines `delegate`, holds a bare
+# `checkpoints` member, and overrides no transfer hook at all — the inherited
+# votes-aware parent supplies the move-on-transfer hook. Must stay quiet.
+SUB_NO_HOOK_INHERITS = """
+contract ThinNoHook is ERC20Votes {
+    mapping(address => uint256) public checkpoints;
+
+    function delegate(address delegatee) public override {
+        super.delegate(delegatee);
+    }
+}
+"""
+
+# Still a bug: the contract implements its own move machinery (`_moveVotingPower`)
+# yet its `_update` hook only chains `super._update` and never calls the move — a
+# real vote-corruption bug, not a deferral. Must stay flagged.
+OWN_MACHINERY_SUPER_ONLY = """
+contract OwnVotes {
+    mapping(address => uint256) public checkpoints;
+    mapping(address => address) private _delegates;
+
+    function delegate(address d) public { _delegates[msg.sender] = d; }
+
+    function _update(address from, address to, uint256 value) internal {
+        super._update(from, to, value);
+    }
+
+    function _moveVotingPower(address s, address d, uint256 a) private {}
+}
+"""
+
+# A correct strict-`>` lookup whose *comment* mentions the wrong `>= blockNumber`
+# comparator. Comment stripping must keep it quiet (no comment-driven FP).
+COMMENT_NONSTRICT = """
+contract CommentGood {
+    struct Checkpoint { uint32 fromBlock; uint224 votes; }
+    function _checkpointsLookup(Checkpoint[] storage ckpts, uint256 blockNumber)
+        private view returns (uint256)
+    {
+        uint256 high = ckpts.length;
+        uint256 low = 0;
+        while (low < high) {
+            uint256 mid = (low + high) / 2;
+            // earlier drafts wrongly used ckpts[mid].fromBlock >= blockNumber
+            if (ckpts[mid].fromBlock > blockNumber) {
+                high = mid;
+            } else {
+                low = mid + 1;
+            }
+        }
+        return high == 0 ? 0 : ckpts[high - 1].votes;
+    }
+}
+"""
+
+
+def test_super_defer_subclass_quiet():
+    assert _shapes(SUB_DEFERS_TO_SUPER) == set()
+
+
+def test_no_hook_inheriting_subclass_quiet():
+    assert _shapes(SUB_NO_HOOK_INHERITS) == set()
+
+
+def test_own_machinery_super_only_still_flagged():
+    assert "delegation-not-moved-on-transfer" in _shapes(OWN_MACHINERY_SUPER_ONLY)
+
+
+def test_comment_nonstrict_comparator_not_flagged():
+    assert _shapes(COMMENT_NONSTRICT) == set()
+
+
 # -- wiring ------------------------------------------------------------------
 
 def _repo(tmp_path: Path) -> Path:

@@ -19,6 +19,10 @@ from audit_core.models import (
     SuspiciousItem,
     Triage,
 )
+from audit_core.phases.p3_automated_triage.custom_pattern_matching import (
+    canonical_shape,
+    cross_source_authority,
+)
 from audit_core.runner import log, save_raw
 
 PHASE = "3.2.1"
@@ -106,13 +110,17 @@ def classify_dasp10(detector: str) -> str:
 # The finding levels are DERIVED from the canonical descending ladder in
 # ``audit_core.exploit_chaining`` (so this table can never drift from it), then
 # inverted into this phase's ascending order; the tool-only severities extend
-# the tail. ``critical`` is intentionally left off — p3 static tools never emit
-# it and it historically fell through to the unknown default. (#1285)
+# the tail. ``critical`` is INCLUDED and derives to rank −1 (most severe): p3
+# static tools do surface it — ``standard_static_analyzers._normalize_severity``
+# maps ``critical``/``crit`` → ``"Critical"`` for any tool, and those runs fold
+# into the same ``static-analysis.json`` this module reads. Leaving it off made a
+# Critical fall through to the unknown default (5), sorting it below even
+# Informational and dropping it on the losing side of a dedup collision.
+# (#1285, #1846)
 _FINDING_CEIL = max(_CANONICAL_RANK.values()) - 1  # high sits at rank 0
 _SEVERITY_ORDER: dict[str, int] = {
     label: _FINDING_CEIL - rank
     for label, rank in _CANONICAL_RANK.items()
-    if label != "critical"
 }
 _SEVERITY_ORDER.update({"optimization": 4, "warning": 2, "error": 0})
 
@@ -235,6 +243,80 @@ def deduplicate_findings(findings: list[dict]) -> list[dict]:
     return list(seen.values())
 
 
+#: How many lines apart two cross-source findings for the same shape may sit and
+#: still be judged the same bug. A semgrep rule anchors to the call/decl line and
+#: the Python pass to a nearby statement, so an exact-line match under-collapses.
+_CROSS_SOURCE_LINE_WINDOW = 3
+
+
+def _source_layer(tool: str) -> str:
+    """Classify a finding's producing tool as the offline ``floor`` or a
+    compile/binary-gated ``complement`` (custom semgrep rule or slither plugin)."""
+    return "complement" if tool.startswith(
+        ("semgrep-custom/", "slither-custom/")) else "floor"
+
+
+def collapse_cross_source_duplicates(findings: list[dict]) -> list[dict]:
+    """Collapse a semgrep/slither complement and its Python-floor twin. (#1935)
+
+    A single root cause is often reported once by a category-gated semgrep rule
+    (or a compile-gated slither plugin) and again by the offline ``*_scan`` pass
+    that owns the same shape. Keyed on ``(file, canonical-shape)`` within a small
+    line window, such a pair is merged into one finding — keeping the
+    authoritative layer for that shape — so triage does not count it twice.
+
+    Only findings from **different tools** are ever merged: two hits from the
+    *same* pass are distinct sites the pass already deduplicated, and are left
+    untouched. Findings whose shape has no cross-source twin pass through.
+    """
+    # Group by (file, canonical shape); each group is a candidate merge cluster.
+    groups: dict[tuple[str, str], list[dict]] = {}
+    order: list[dict] = []
+    for f in findings:
+        shape = canonical_shape(f.get("detector", ""))
+        groups.setdefault((f.get("file", ""), shape), []).append(f)
+        order.append(f)
+
+    dropped: set[int] = set()
+    for (_file, shape), group in groups.items():
+        if len(group) < 2:
+            continue
+        authority = cross_source_authority(shape)
+        # Compare every pair once; drop the loser of a cross-tool, in-window pair.
+        for i in range(len(group)):
+            fi = group[i]
+            if id(fi) in dropped:
+                continue
+            for j in range(i + 1, len(group)):
+                fj = group[j]
+                if id(fj) in dropped:
+                    continue
+                if fi.get("tool", "") == fj.get("tool", ""):
+                    continue  # same pass — distinct sites, never merge
+                if abs(int(fi.get("line", 0)) - int(fj.get("line", 0))) > \
+                        _CROSS_SOURCE_LINE_WINDOW:
+                    continue
+                loser = _cross_source_loser(fi, fj, authority)
+                dropped.add(id(loser))
+                if loser is fi:
+                    break  # fi is gone; move to the next i
+    return [f for f in order if id(f) not in dropped]
+
+
+def _cross_source_loser(a: dict, b: dict, authority: str) -> dict:
+    """Pick which of a cross-source pair to drop: the non-authoritative layer,
+    then (as a tiebreaker) the lower-severity finding, then ``b``."""
+    la, lb = _source_layer(a.get("tool", "")), _source_layer(b.get("tool", ""))
+    if la != lb:
+        # Keep the layer that owns this shape; drop the other.
+        return a if la != authority else b
+    # Same layer (two different complements, or two different floor passes):
+    # keep the higher-severity finding.
+    if _severity_rank(a.get("severity", "")) <= _severity_rank(b.get("severity", "")):
+        return b
+    return a
+
+
 # ── false positive classification ──────────────────────────────────────────
 
 #: Patterns that are likely false positives — (detector_substring, file/context pattern)
@@ -271,8 +353,13 @@ def _match_fp_rule(finding: dict) -> str | None:
     """Return dismissal reason if the finding matches a known FP pattern."""
     detector = finding.get("detector", "").lower()
     description = finding.get("description", "").lower()
-    file_path = finding.get("file", "").lower()
-    combined = f"{detector} {description} {file_path}"
+    # Match the FP context against detector + description ONLY — never the file
+    # path. Folding the path in re-introduced the path-match FP bug (#1016/#1017)
+    # already fixed in ``fp_classification.classify_static_fp``: e.g. a
+    # cross-function reentrancy in ``src/views/Router.sol`` was dismissed as
+    # "reentrancy on a view function" purely because the path contains "view".
+    # (#1846)
+    combined = f"{detector} {description}"
 
     for det_pattern, ctx_pattern, reason in _FP_RULES:
         if det_pattern and det_pattern not in detector:
@@ -333,7 +420,18 @@ def _is_zero_coverage(finding: dict, zero_coverage_files: list[str]) -> bool:
     if not zero_coverage_files:
         return False
     file_path = finding.get("file", "")
-    return any(zc in file_path or file_path in zc for zc in zero_coverage_files)
+    for zc in zero_coverage_files:
+        # zeroCoverage entries may be plain paths or ``{"file": ...}`` dicts —
+        # the caller normalizes the same shape at the confidence-scoring step.
+        # Normalize here too so a dict entry doesn't raise ``TypeError`` on the
+        # ``in`` membership test. (#1846)
+        if isinstance(zc, dict):
+            zc = zc.get("file", "")
+        if not isinstance(zc, str) or not zc:
+            continue
+        if zc in file_path or file_path in zc:
+            return True
+    return False
 
 
 # ── review queue matching ────────────────────────────────────────────────
@@ -423,6 +521,9 @@ def run_triage_workflow(
 
     sorted_findings = sort_findings(raw)
     deduped = deduplicate_findings(sorted_findings)
+    # Cross-source collapse: a semgrep/slither complement and its Python-floor
+    # twin describe one root cause — merge them so triage counts it once. (#1935)
+    deduped = collapse_cross_source_duplicates(deduped)
     _log(f"after dedup: {len(deduped)} (removed {len(raw) - len(deduped)} duplicates)")
 
     # ── DASP-10 tag each finding ────────────────────────────────────────
@@ -445,6 +546,11 @@ def run_triage_workflow(
     suspicious: list[SuspiciousItem] = []
     dismissed: list[DismissedItem] = []
     extra_targets: set[str] = set()
+    # SuspiciousItem has no ``severity`` field, so record each item's real
+    # severity rank here (keyed by object identity) for the confidence-scoring
+    # step below — scoring off the finding's actual severity instead of sniffing
+    # the bundled reason string. (#1846)
+    susp_severity_rank: dict[int, int] = {}
 
     for f in deduped:
         file_path = f.get("file", "")
@@ -505,14 +611,16 @@ def run_triage_workflow(
             reason = "high/medium finding"
             if in_zero_cov:
                 reason += " in zero-coverage area — can't dismiss"
-            suspicious.append(SuspiciousItem(
+            item = SuspiciousItem(
                 detector=f.get("detector", ""),
                 file=file_path,
                 line=f.get("line", 0),
                 reason=reason,
                 category=dasp_category,
                 tool=f.get("tool", ""),
-            ))
+            )
+            suspicious.append(item)
+            susp_severity_rank[id(item)] = sev_rank
         elif fp_reason:
             dismissed.append(DismissedItem(
                 detector=f.get("detector", ""),
@@ -532,14 +640,16 @@ def run_triage_workflow(
             reason = "low severity, no clear FP match"
             if in_zero_cov:
                 reason += " — in zero-coverage area"
-            suspicious.append(SuspiciousItem(
+            item = SuspiciousItem(
                 detector=f.get("detector", ""),
                 file=file_path,
                 line=f.get("line", 0),
                 reason=reason,
                 category=dasp_category,
                 tool=f.get("tool", ""),
-            ))
+            )
+            suspicious.append(item)
+            susp_severity_rank[id(item)] = sev_rank
 
         # Track extra review targets — files not on existing review queue
         if file_path and not _matches_review_queue(file_path, rq_files):
@@ -577,11 +687,15 @@ def run_triage_workflow(
     for s in suspicious:
         conf = 0.3  # base confidence for suspicious items
 
-        # Severity boost: check if reason mentions high/medium
-        reason_lower = s.reason.lower()
-        if "high" in reason_lower:
+        # Severity boost off the finding's REAL severity rank (recorded at
+        # classification time). Sniffing ``s.reason`` for "high"/"medium" was
+        # dead code — every high/medium item carries the literal reason
+        # "high/medium finding", so the "medium" branch never fired and a Medium
+        # scored identically to a High. (#1846)
+        sev_rank_s = susp_severity_rank.get(id(s), 5)
+        if sev_rank_s <= 0:  # high / error / critical(−1)
             conf += 0.3
-        elif "medium" in reason_lower:
+        elif sev_rank_s == 1:  # medium
             conf += 0.15
 
         # In-scope file boost

@@ -266,7 +266,11 @@ def find_lowlevel_issues(sources: list[tuple[str, str]]) -> list[LowLevelIssue]:
                     recv = _receiver(f.body, m.start())
                     if not (recv and recv in f.params):
                         continue
-                    ln = _line_of(text, f.start) + f.body.count("\n", 0, m.start())
+                    # Absolute offset of the match: the body starts at the `{`,
+                    # which sits at f.start + len(f.sig) (f.sig spans the keyword
+                    # up to `{`), so counting from f.start alone would drop the
+                    # newlines of a multi-line signature and under-count the line.
+                    ln = _line_of(text, f.start + len(f.sig) + m.start())
                     issues.append(LowLevelIssue(
                         "arbitrary-call", path, ln, m.group(0).strip(),
                         f"low-level call to a caller-controlled target ({recv}); the "
@@ -297,7 +301,11 @@ def find_lowlevel_issues(sources: list[tuple[str, str]]) -> list[LowLevelIssue]:
                         continue  # must delegatecall *self* (the multicall shape)
                     if not _LOOP_RE.search(f.body[:dm.start()]):
                         continue  # the delegatecall must sit inside a loop
-                    ln = _line_of(text, f.start) + f.body.count("\n", 0, dm.start())
+                    # Absolute offset (brace + dm.start()); f.start + len(f.sig)
+                    # lands on the `{`, so a multi-line signature's newlines are
+                    # kept rather than dropped (they would otherwise be lost by
+                    # counting body newlines from a base line of f.start).
+                    ln = _line_of(text, f.start + len(f.sig) + dm.start())
                     issues.append(LowLevelIssue(
                         "payable-multicall-value-reuse", path, ln,
                         "address(this).delegatecall(...)",

@@ -113,6 +113,47 @@ contract Native7914Safe {
 """
 
 
+# Ordinary ERC20Votes / governance contract: `delegate` and `authorize` are
+# voting / access-control terms, NOT EIP-7702 delegation. The over-broad scope
+# regex used to drag this into 7702 scope and fire a High
+# `unprotected-delegation-init` on its plain `initialize()` plus a
+# `redelegation-storage-collision` on its state vars. With scope gated on real
+# 7702 signals it must be completely quiet. (#1883)
+ERC20_VOTES = """
+contract MyVotesToken {
+    mapping(address => address) private _delegates;
+    address public admin;
+    function initialize(address a) external { admin = a; }
+    function delegate(address delegatee) public {
+        _delegate(msg.sender, delegatee);
+    }
+    function authorizeOperator(address op) external { operators[op] = true; }
+}
+"""
+
+# The broken-EOA idiom appears ONLY inside a comment (and a string literal), so
+# after comment/string stripping it must NOT fire `broken-eoa-check`; there is
+# also no live 7702 marker, so nothing else may fire. (#1883)
+COMMENT_ONLY_EOA = """
+contract Note {
+    // don't use tx.origin == msg.sender or isContract(a) to gate EOAs under 7702
+    string constant DOC = "extcodesize(a) == 0 is not an EOA check";
+    function foo(address a) external { data[a] = 1; }
+}
+"""
+
+# Genuine 7702 scope reached via a real signal (`setCode`) with no `7702`
+# literal — the unguarded initialiser must still fire
+# `unprotected-delegation-init`. (#1883)
+REAL_7702_SIGNAL = """
+contract DelegateTarget {
+    address owner;
+    function setCode(bytes calldata code) external {}
+    function initialize(address o) external { owner = o; }
+}
+"""
+
+
 def _shapes(src: str) -> set[str]:
     return {i.shape for i in find_eip7702_issues([("D.sol", src)])}
 
@@ -159,6 +200,24 @@ def test_erc7914_standing_native_allowance_flagged():
 
 def test_erc7914_bounded_allowance_quiet():
     assert "erc7914-standing-native-allowance" not in _shapes(GOOD_7914)
+
+
+def test_erc20votes_not_pulled_into_7702_scope():
+    # Bare `delegate`/`authorize` must not scope an ordinary voting/AC contract
+    # into 7702; no delegation-init or storage-collision FP may fire. (#1883)
+    assert _shapes(ERC20_VOTES) == set()
+
+
+def test_comment_only_broken_eoa_ignored():
+    # An EOA idiom living only in a comment/string must not fire after
+    # comment+string stripping. (#1883)
+    assert _shapes(COMMENT_ONLY_EOA) == set()
+
+
+def test_real_7702_signal_still_in_scope():
+    # A real 7702 marker (`setCode`) with no `7702` literal must still put the
+    # file in delegation scope so the unguarded init is flagged. (#1883)
+    assert "unprotected-delegation-init" in _shapes(REAL_7702_SIGNAL)
 
 
 def _repo(tmp_path: Path) -> Path:

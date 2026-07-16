@@ -23,6 +23,7 @@ from audit_core.phases.p3_automated_triage.triage_workflow import (
     _matches_risk_cluster,
     _severity_rank,
     _static_analysis_degraded,
+    collapse_cross_source_duplicates,
     deduplicate_findings,
     run_triage_workflow,
     sort_findings,
@@ -312,6 +313,81 @@ class TestDeduplicateFindings:
             _finding(detector="dead-code", file="V.sol", line=10),
         ]
         assert len(deduplicate_findings(findings)) == 2
+
+
+# ── cross-source collapse (#1935) ───────────────────────────────────────────
+
+
+class TestCollapseCrossSource:
+    def test_semgrep_and_python_floor_collapse(self):
+        # A semgrep rule-id maps to the same canonical shape as the Python pass;
+        # within the line window they are one bug → collapse, keep the floor.
+        findings = [
+            _finding(detector="call-in-loop", file="A.sol", line=10,
+                     severity="High", tool="dos-scan"),
+            _finding(detector="dos-external-call-in-loop", file="A.sol", line=11,
+                     severity="High", tool="semgrep-custom/dos-griefing"),
+        ]
+        result = collapse_cross_source_duplicates(findings)
+        assert len(result) == 1
+        assert result[0]["tool"] == "dos-scan"  # floor is authoritative
+
+    def test_distinct_sites_same_pass_not_collapsed(self):
+        # Two hits from the SAME pass are distinct loops — never merged.
+        findings = [
+            _finding(detector="call-in-loop", file="A.sol", line=10, tool="dos-scan"),
+            _finding(detector="call-in-loop", file="A.sol", line=50, tool="dos-scan"),
+        ]
+        assert len(collapse_cross_source_duplicates(findings)) == 2
+
+    def test_outside_window_not_collapsed(self):
+        findings = [
+            _finding(detector="call-in-loop", file="A.sol", line=10, tool="dos-scan"),
+            _finding(detector="dos-external-call-in-loop", file="A.sol", line=20,
+                     tool="semgrep-custom/dos-griefing"),
+        ]
+        assert len(collapse_cross_source_duplicates(findings)) == 2
+
+    def test_different_shape_not_collapsed(self):
+        findings = [
+            _finding(detector="missing-slippage", file="A.sol", line=10,
+                     tool="mev-scan"),
+            _finding(detector="unprotected-deadline", file="A.sol", line=11,
+                     tool="mev-scan"),
+        ]
+        assert len(collapse_cross_source_duplicates(findings)) == 2
+
+    def test_slither_complement_wins_for_dataflow_shape(self):
+        # read-only-reentrancy is a compile-gated slither shape: the plugin's
+        # CFG verdict is authoritative over the offline Python approximation.
+        findings = [
+            _finding(detector="read-only-reentrancy", file="A.sol", line=10,
+                     severity="High", tool="reentrancy-pass"),
+            _finding(detector="audit-core-read-only-reentrancy", file="A.sol",
+                     line=12, severity="High",
+                     tool="slither-custom/audit-core-read-only-reentrancy"),
+        ]
+        result = collapse_cross_source_duplicates(findings)
+        assert len(result) == 1
+        assert result[0]["tool"].startswith("slither-custom/")
+
+    def test_shipped_nonce_rule_maps_to_python_shape(self):
+        # replay-no-nonce-tracking.yaml rule-id → signature_replay missing-nonce.
+        findings = [
+            _finding(detector="missing-nonce", file="A.sol", line=30,
+                     tool="signature-replay"),
+            _finding(detector="bridge-receive-no-nonce-write", file="A.sol",
+                     line=31, tool="semgrep-custom/bridge"),
+        ]
+        assert len(collapse_cross_source_duplicates(findings)) == 1
+
+    def test_no_false_collapse_across_files(self):
+        findings = [
+            _finding(detector="call-in-loop", file="A.sol", line=10, tool="dos-scan"),
+            _finding(detector="dos-external-call-in-loop", file="B.sol", line=10,
+                     tool="semgrep-custom/dos-griefing"),
+        ]
+        assert len(collapse_cross_source_duplicates(findings)) == 2
 
 
 # ── false positive patterns ────────────────────────────────────────────────
@@ -930,6 +1006,215 @@ class TestLlmReasoningField:
         assert ConfirmedLead().llmReasoning == ""
         assert SuspiciousItem().llmReasoning == ""
         assert DismissedItem().llmReasoning == ""
+
+
+# ── #1846 critical severity is ranked most-severe ──────────────────────────
+
+
+class TestCriticalSeverityRank:
+    """#1846: ``critical`` must be the MOST severe rank, not fall through to the
+    unknown default (which is *less* severe than Informational)."""
+
+    @pytest.mark.parametrize("sev", ["Critical", "critical", "CRITICAL", " Critical "])
+    def test_critical_ranks_most_severe(self, sev):
+        # Critical derives to rank −1 — below High (0) and far below the unknown
+        # default (5) it used to land on.
+        assert _severity_rank(sev) == -1
+        assert _severity_rank(sev) < _severity_rank("High")
+        assert _severity_rank(sev) < _severity_rank("Informational")
+        assert _severity_rank(sev) < _severity_rank("unknown")
+
+    def test_sort_puts_critical_first(self):
+        findings = [
+            _finding(severity="Informational"),
+            _finding(severity="Critical"),
+            _finding(severity="High"),
+        ]
+        sevs = [f["severity"] for f in sort_findings(findings)]
+        assert sevs == ["Critical", "High", "Informational"]
+
+    def test_dedup_keeps_critical_over_high(self):
+        # #1846: on a (file, line, DASP-category) collision the Critical must win,
+        # not be silently discarded in favour of a colliding High.
+        findings = [
+            _finding(detector="reentrancy", file="V.sol", line=10, severity="High"),
+            _finding(detector="reentrancy-eth", file="V.sol", line=10, severity="Critical"),
+        ]
+        result = deduplicate_findings(findings)
+        assert len(result) == 1
+        assert result[0]["severity"] == "Critical"
+
+    def test_dedup_keeps_critical_when_seen_first(self):
+        # Order-independent: Critical wins whether it is seen first or second.
+        findings = [
+            _finding(detector="reentrancy-eth", file="V.sol", line=10, severity="Critical"),
+            _finding(detector="reentrancy", file="V.sol", line=10, severity="High"),
+        ]
+        result = deduplicate_findings(findings)
+        assert len(result) == 1
+        assert result[0]["severity"] == "Critical"
+
+    def test_orchestrator_critical_is_suspicious_not_low(self, tmp_path):
+        # A Critical with no cluster match is a high/medium-grade suspicious lead,
+        # NOT triaged as "low severity, no clear FP match" (the pre-fix behaviour
+        # when Critical fell through to rank 5).
+        sa = _static_analysis(
+            _run("slither", [
+                {"detector": "arbitrary-send-eth", "severity": "Critical",
+                 "file": "src/Vault.sol", "line": 10, "description": "sends eth"},
+            ])
+        )
+        result = run_triage_workflow(sa, {}, {}, {}, output_dir=tmp_path)
+        assert len(result.suspicious) == 1
+        assert "high/medium" in result.suspicious[0].reason
+        assert "low severity" not in result.suspicious[0].reason
+
+
+# ── #1846 FP context must not match the file path ───────────────────────────
+
+
+class TestFpRuleNoPathMatch:
+    """#1846: the FP context pattern must match detector+description ONLY, never
+    the file path (re-introduced the path-match bug #1016/#1017)."""
+
+    def test_reentrancy_in_views_dir_not_dismissed(self):
+        # A real cross-function reentrancy under ``src/views/`` must NOT be
+        # dismissed as "reentrancy on a view function" just because the path
+        # contains "view".
+        reason = _match_fp_rule({
+            "detector": "reentrancy-eth",
+            "description": "cross-function reentrancy",
+            "file": "src/views/Router.sol",
+        })
+        assert reason is None
+
+    def test_reentrancy_in_nonreentrant_dir_not_dismissed(self):
+        # Likewise a path segment "nonReentrant" must not trigger the guard rule.
+        reason = _match_fp_rule({
+            "detector": "reentrancy-eth",
+            "description": "external call before state update",
+            "file": "src/nonReentrant/Pool.sol",
+        })
+        assert reason is None
+
+    def test_view_in_description_still_matches(self):
+        # The rule still fires when "view" is a genuine description token.
+        reason = _match_fp_rule({
+            "detector": "reentrancy-eth",
+            "description": "reentrancy on view function",
+            "file": "src/Pool.sol",
+        })
+        assert reason is not None
+        assert "view" in reason.lower()
+
+    def test_orchestrator_view_path_reentrancy_not_dismissed(self, tmp_path):
+        sa = _static_analysis(
+            _run("slither", [
+                {"detector": "reentrancy-eth", "severity": "Low",
+                 "file": "src/views/Router.sol", "line": 7,
+                 "description": "cross-function reentrancy"},
+            ])
+        )
+        result = run_triage_workflow(sa, {}, {}, {}, output_dir=tmp_path)
+        # Not dismissed as a view-function FP — surfaces as a suspicious lead.
+        assert not any(
+            "view function" in d.dismissalReason for d in result.dismissed
+        )
+        assert any(s.detector == "reentrancy-eth" for s in result.suspicious)
+
+
+# ── #1846 confidence scored off real severity (dead medium branch) ──────────
+
+
+class TestConfidenceSeverityScoring:
+    """#1846: suspicious confidence must reflect the finding's REAL severity, so
+    a Medium scores below a High (the old reason-string sniff scored both 0.6)."""
+
+    def _susp_by_detector(self, result, detector):
+        return next(s for s in result.suspicious if s.detector == detector)
+
+    def test_medium_scores_below_high(self, tmp_path):
+        sa = _static_analysis(
+            _run("slither", [
+                {"detector": "arbitrary-send", "severity": "High",
+                 "file": "src/A.sol", "line": 1, "description": "sends eth"},
+                {"detector": "unchecked-call", "severity": "Medium",
+                 "file": "src/B.sol", "line": 2, "description": "unchecked"},
+            ])
+        )
+        result = run_triage_workflow(sa, {}, {}, {}, output_dir=tmp_path)
+        high = self._susp_by_detector(result, "arbitrary-send")
+        med = self._susp_by_detector(result, "unchecked-call")
+        # High: 0.3 base + 0.3 severity; Medium: 0.3 base + 0.15 severity.
+        assert high.confidence == pytest.approx(0.6)
+        assert med.confidence == pytest.approx(0.45)
+        assert med.confidence < high.confidence
+
+    def test_low_severity_gets_no_severity_boost(self, tmp_path):
+        sa = _static_analysis(
+            _run("slither", [
+                {"detector": "arbitrary-send", "severity": "Low",
+                 "file": "src/A.sol", "line": 1, "description": "x"},
+            ])
+        )
+        result = run_triage_workflow(sa, {}, {}, {}, output_dir=tmp_path)
+        assert len(result.suspicious) == 1
+        # Low → base confidence only, no severity boost.
+        assert result.suspicious[0].confidence == pytest.approx(0.3)
+
+    def test_critical_gets_top_severity_boost(self, tmp_path):
+        sa = _static_analysis(
+            _run("slither", [
+                {"detector": "arbitrary-send-eth", "severity": "Critical",
+                 "file": "src/A.sol", "line": 1, "description": "sends eth"},
+            ])
+        )
+        result = run_triage_workflow(sa, {}, {}, {}, output_dir=tmp_path)
+        assert len(result.suspicious) == 1
+        # Critical (rank −1) gets the same top +0.3 boost as High.
+        assert result.suspicious[0].confidence == pytest.approx(0.6)
+
+
+# ── #1846 zero-coverage dict entries must not crash ─────────────────────────
+
+
+class TestZeroCoverageDictEntries:
+    """#1846: ``_is_zero_coverage`` must tolerate ``{"file": ...}`` dict entries
+    (the caller normalizes the same shape) instead of raising ``TypeError``."""
+
+    def test_dict_entry_match(self):
+        assert _is_zero_coverage(
+            {"file": "src/A.sol"}, [{"file": "src/A.sol"}]
+        ) is True
+
+    def test_dict_entry_no_match(self):
+        assert _is_zero_coverage(
+            {"file": "src/A.sol"}, [{"file": "src/Other.sol"}]
+        ) is False
+
+    def test_mixed_dict_and_str_entries(self):
+        assert _is_zero_coverage(
+            {"file": "src/B.sol"}, [{"file": "src/A.sol"}, "src/B.sol"]
+        ) is True
+
+    def test_dict_entry_missing_file_key_is_skipped(self):
+        # A dict with no "file" key normalizes to "" and is skipped — no crash,
+        # and it does not match everything.
+        assert _is_zero_coverage({"file": "src/A.sol"}, [{}]) is False
+
+    def test_orchestrator_zero_coverage_dict_entries(self, tmp_path):
+        # Regression: the classification loop calls _is_zero_coverage with the raw
+        # (possibly dict-shaped) zeroCoverage list — must not crash.
+        sa = _static_analysis(
+            _run("slither", [
+                {"detector": "arbitrary-send", "severity": "High",
+                 "file": "src/A.sol", "line": 1, "description": "x"},
+            ])
+        )
+        as_data = {"testCoverage": {"zeroCoverage": [{"file": "src/A.sol"}]}}
+        result = run_triage_workflow(sa, {}, {}, as_data, output_dir=tmp_path)
+        assert len(result.suspicious) == 1
+        assert "zero-coverage" in result.suspicious[0].reason
 
 
 # ── #1279 degradation provenance (p3 → p4) ─────────────────────────────────

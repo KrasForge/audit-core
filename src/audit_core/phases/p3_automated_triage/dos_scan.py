@@ -12,7 +12,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from ._solparse import line_of as _line_of
+from ._solparse import line_of as _line_of, strip_noncode
 
 _LOOP_RE = re.compile(r"\b(for|while)\b\s*\(")
 # `Type[] name;` at statement end: state-array declarations. A local with a
@@ -112,7 +112,16 @@ def _enclosing(spans: list[tuple[int, int]], pos: int) -> tuple[int, int] | None
 def find_dos_issues(sources: list[tuple[str, str]]) -> list[DosIssue]:
     """Flag unbounded state-array loops and external calls inside loops."""
     issues: list[DosIssue] = []
-    for path, text in sources:
+    for path, raw in sources:
+        # Match on comment/string-stripped source so a `for` / `while` / a
+        # `.transfer(` / a `Type[] name;` decl that lives only inside a comment
+        # or a string literal can neither fabricate a finding (a commented
+        # `recipient.transfer(1)` inside a loop body wrongly emitting
+        # `call-in-loop`, a commented-out state-array decl skewing
+        # `unbounded-loop`) nor let a string brace desync the loop-body brace
+        # matcher. strip_noncode blanks each span to same-length spaces, so
+        # every offset and `_line_of` result is unchanged.
+        text = strip_noncode(raw)
         state_arrays = set(_STATE_ARRAY_RE.findall(text))
         loops = _loops(text)
         fspans = _func_bodies(text)

@@ -37,6 +37,9 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from ._solparse import line_of as _line_of
+from ._solparse import strip_noncode
+
 _FUNC_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
 
 # Only scan files that touch the Safe module / guard surface.
@@ -101,7 +104,8 @@ class _Func:
     name: str
     mods: str   # text between the parameter list and the body's opening brace
     body: str   # the body, braces included
-    line: int
+    line: int   # 1-based line of the `function` keyword
+    brace: int  # absolute char offset of the body's opening `{`
 
 
 def _functions(text: str) -> list[_Func]:
@@ -134,7 +138,7 @@ def _functions(text: str) -> list[_Func]:
                     break
             k += 1
         funcs.append(_Func(m.group(1), mods, text[brace:k + 1],
-                           text.count("\n", 0, m.start()) + 1))
+                           text.count("\n", 0, m.start()) + 1, brace))
     return funcs
 
 
@@ -192,6 +196,13 @@ def find_safe_module_issues(
     that a delegatecall batch bypasses or that can brick the Safe."""
     issues: list[SafeModuleIssue] = []
     for path, text in sources:
+        # Strip comments / string literals first so a comment or string that
+        # merely mentions `onlyOwner` / `authorized` / `msg.sender ==` cannot
+        # register a phantom caller gate (a false negative that suppresses a real
+        # `safe-module-unguarded` / `safe-enablemodule-unguarded`), and a `}`
+        # inside a string cannot desync the brace-matched `_functions` walk.
+        # strip_noncode preserves every offset, so the line math stays exact.
+        text = strip_noncode(text)
         if not _SCOPE_RE.search(text):
             continue
 
@@ -205,7 +216,7 @@ def find_safe_module_issues(
                 if em is not None:
                     issues.append(SafeModuleIssue(
                         "safe-module-unguarded", path,
-                        f.line + f.body.count("\n", 0, em.start()),
+                        _line_of(text, f.brace + em.start()),
                         f"function {f.name}",
                         f"{f.name} routes a value-moving "
                         "`execTransactionFromModule` with no owner / self / role "
@@ -222,7 +233,7 @@ def find_safe_module_issues(
                 cm = _ENABLE_MODULE_CALL_RE.search(f.body)
                 if is_def or cm is not None:
                     ln = f.line if is_def else \
-                        f.line + f.body.count("\n", 0, cm.start())  # type: ignore[union-attr]
+                        _line_of(text, f.brace + cm.start())  # type: ignore[union-attr]
                     issues.append(SafeModuleIssue(
                         "safe-enablemodule-unguarded", path, ln,
                         f"function {f.name}",
@@ -253,7 +264,7 @@ def find_safe_module_issues(
                 if rv != -1:
                     issues.append(SafeModuleIssue(
                         "safe-guard-brick", path,
-                        f.line + f.body.count("\n", 0, rv),
+                        _line_of(text, f.brace + rv),
                         f"function {f.name}",
                         f"{f.name} can revert unconditionally; because removing or "
                         "replacing a guard also routes through `execTransaction` "

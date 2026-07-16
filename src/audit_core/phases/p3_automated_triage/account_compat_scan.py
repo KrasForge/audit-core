@@ -18,7 +18,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from ._solparse import line_of as _line_of
+from ._solparse import line_of as _line_of, strip_noncode
 
 # A plain (unsafe) transferFrom call. ``safeTransferFrom`` does not match because
 # the method name after the dot is not ``transferFrom``.
@@ -56,10 +56,13 @@ def is_erc721_approve_line(line: str) -> bool:
     non-zero-to-non-zero revert, allowance front-running) do not apply."""
     return bool(_APPROVE_CALL.search(line) and _has_erc721_signal(line))
 
-# Signature recovery, and the tokens that show an EIP-1271 path is present.
+# Signature recovery, and the real code references that prove an EIP-1271
+# ``isValidSignature`` path is present. A bare "1271" / "EIP-1271" token is
+# deliberately not enough: a stray textual mention must not suppress the finding
+# -- it has to be an actual ``isValidSignature`` / ``SignatureChecker`` reference
+# in live code.
 _ECRECOVER = re.compile(r"\becrecover\s*\(")
-_ERC1271 = re.compile(
-    r"isValidSignature|SignatureChecker|\bEIP-?1271\b|\b1271\b", re.IGNORECASE)
+_ERC1271 = re.compile(r"isValidSignature|SignatureChecker", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -87,25 +90,46 @@ def find_account_compat_issues(
 ) -> list[AccountCompatIssue]:
     """Flag unsafe NFT transfers and ecrecover-only signature auth."""
     issues: list[AccountCompatIssue] = []
-    for path, text in sources:
+    for path, raw in sources:
+        # Strip comments + string literals before matching so a token parked in a
+        # comment/string neither fabricates an ``ecrecover`` / ``transferFrom``
+        # signal nor fakes an EIP-1271 path. ``strip_noncode`` preserves offsets
+        # character-for-character, so every reported line index still lines up with
+        # the raw source used for the human-readable snippet.
+        text = strip_noncode(raw)
+        raw_lines = raw.splitlines()
         for lineno, line in enumerate(text.splitlines(), start=1):
             if is_erc721_transfer_line(line):
+                snip = raw_lines[lineno - 1].strip()[:120] \
+                    if lineno <= len(raw_lines) else ""
                 issues.append(AccountCompatIssue(
-                    "unsafe-erc721-transfer", path, lineno, line.strip()[:120],
+                    "unsafe-erc721-transfer", path, lineno, snip,
                     "NFT moved with transferFrom, not safeTransferFrom; it skips "
                     "the onERC721Received hook, so a token sent to a contract that "
                     "cannot receive it is locked, use safeTransferFrom"))
 
-        if _ECRECOVER.search(text) and not _ERC1271.search(text):
-            lines = text.splitlines()
-            for m in _ECRECOVER.finditer(text):
-                lineno = _line_of(text, m.start())
-                snip = lines[lineno - 1].strip()[:120] if lineno <= len(lines) else ""
-                issues.append(AccountCompatIssue(
-                    "missing-erc1271-support", path, lineno, snip,
-                    "signature verified only with ecrecover and no EIP-1271 path; "
-                    "ecrecover recovers an EOA, so a smart-contract wallet cannot "
-                    "authorize, add an isValidSignature (EIP-1271) fallback"))
+        # ecrecover-only signature auth: at most one finding per file. The fix --
+        # add an EIP-1271 ``isValidSignature`` path -- resolves every ecrecover
+        # call at once, so N identical per-call findings would be pure noise.
+        # Anchor to the first ecrecover occurrence.
+        # Detect ecrecover against the fully-stripped ``text`` (strings blanked)
+        # so a string-parked ``ecrecover(`` cannot fabricate the finding. But run
+        # the EIP-1271 suppression check against a strings-*preserved* variant:
+        # a real low-level fallback names the method only inside a selector string
+        # (``abi.encodeWithSignature("isValidSignature(bytes32,bytes)", h, sig)``),
+        # which the fully-stripped text would erase, causing a false positive.
+        # Comments are still stripped here, so a comment-only mention (or a bare
+        # ``EIP-1271`` token) still cannot suppress.
+        m = _ECRECOVER.search(text)
+        if m and not _ERC1271.search(strip_noncode(raw, strings=False)):
+            lineno = _line_of(text, m.start())
+            snip = raw_lines[lineno - 1].strip()[:120] \
+                if lineno <= len(raw_lines) else ""
+            issues.append(AccountCompatIssue(
+                "missing-erc1271-support", path, lineno, snip,
+                "signature verified only with ecrecover and no EIP-1271 path; "
+                "ecrecover recovers an EOA, so a smart-contract wallet cannot "
+                "authorize, add an isValidSignature (EIP-1271) fallback"))
     return issues
 
 

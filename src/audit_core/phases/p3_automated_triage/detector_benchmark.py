@@ -100,6 +100,13 @@ def _f1(precision: float, recall: float) -> float:
 def run_benchmark(cases: list[BenchmarkCase] | None = None) -> BenchmarkResult:
     """Score every detector shape over the corpus."""
     corpus = cases if cases is not None else CORPUS
+    # ``detected`` is keyed by case name; duplicate names would silently collide
+    # (a later case would overwrite an earlier one's detections and both would
+    # then be scored against the survivor). Reject them loudly instead.
+    names = [c.name for c in corpus]
+    if len(names) != len(set(names)):
+        dupes = sorted({n for n in names if names.count(n) > 1})
+        raise ValueError(f"duplicate benchmark case names: {', '.join(dupes)}")
     detected = {c.name: detected_shapes(c.source, c.name) for c in corpus}
 
     shapes: set[str] = set()
@@ -127,7 +134,13 @@ def run_benchmark(cases: list[BenchmarkCase] | None = None) -> BenchmarkResult:
         tot_fp += fp
         tot_fn += fn
 
-    micro_p = tot_tp / (tot_tp + tot_fp) if (tot_tp + tot_fp) else 1.0
+    # Zero predictions (a total detector / import outage) leaves precision
+    # undefined; report 0.0 rather than a vacuous 1.0 so the outage stays
+    # visible instead of printing a perfect score. This mirrors the macro rule
+    # below (p_shapes excludes no-prediction shapes). Recall already reads 0.0
+    # in an outage because the corpus still carries positive labels; its 1.0
+    # fallback only applies to a label-free corpus (symmetric with macro_r).
+    micro_p = tot_tp / (tot_tp + tot_fp) if (tot_tp + tot_fp) else 0.0
     micro_r = tot_tp / (tot_tp + tot_fn) if (tot_tp + tot_fn) else 1.0
     # A shape that made no prediction (tp+fp==0) has a placeholder precision of
     # 1.0; averaging that in makes macro precision read perfect while the

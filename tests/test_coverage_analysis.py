@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from pathlib import Path
 from unittest.mock import patch
@@ -556,16 +557,16 @@ class TestHappyPathThresholds:
 # ═══════════════════════════════════════════════════════════════════════════
 
 from audit_core.phases.p3_automated_triage.coverage_analysis import (
-    _find_rs_source_root,
-    _in_scope_rs_files,
     _matches_soroban_sensitive_pattern,
     _parse_cargo_mutants_json,
     _parse_gambit_json,
     compute_mutation_score,
+    find_uncovered_custody_contracts,
     parse_tarpaulin_json,
     run_cargo_mutants,
     run_cargo_tarpaulin,
     run_forge_snapshot,
+    run_gambit,
 )
 
 MOD = "audit_core.phases.p3_automated_triage.coverage_analysis"
@@ -587,52 +588,6 @@ class TestRunForgeSnapshot:
 def _write(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content)
-
-
-# ── Rust path helpers ──────────────────────────────────────────────────────
-
-
-class TestFindRsSourceRoot:
-    def test_contracts_dir(self, tmp_path: Path):
-        d = tmp_path / "contracts"
-        d.mkdir()
-        (d / "lib.rs").write_text("fn main() {}")
-        assert _find_rs_source_root(tmp_path) == d
-
-    def test_src_dir(self, tmp_path: Path):
-        d = tmp_path / "src"
-        d.mkdir()
-        (d / "lib.rs").write_text("fn main() {}")
-        assert _find_rs_source_root(tmp_path) == d
-
-    def test_fallback(self, tmp_path: Path):
-        assert _find_rs_source_root(tmp_path) == tmp_path
-
-
-class TestInScopeRsFiles:
-    def test_basic(self, tmp_path: Path):
-        _write(tmp_path / "src" / "lib.rs", "pub fn transfer() {}")
-        result = _in_scope_rs_files(tmp_path, {})
-        assert len(result) == 1
-        assert "src/lib.rs" in result[0]
-
-    def test_excludes_target(self, tmp_path: Path):
-        _write(tmp_path / "src" / "lib.rs", "")
-        _write(tmp_path / "target" / "debug" / "build.rs", "")
-        result = _in_scope_rs_files(tmp_path, {})
-        assert len(result) == 1
-
-    def test_excludes_tests(self, tmp_path: Path):
-        _write(tmp_path / "src" / "lib.rs", "")
-        _write(tmp_path / "tests" / "test_lib.rs", "")
-        result = _in_scope_rs_files(tmp_path, {})
-        assert all("tests/" not in f for f in result)
-
-    def test_out_of_scope(self, tmp_path: Path):
-        _write(tmp_path / "src" / "lib.rs", "")
-        _write(tmp_path / "src" / "vendor.rs", "")
-        result = _in_scope_rs_files(tmp_path, {"outOfScope": ["vendor"]})
-        assert len(result) == 1
 
 
 # ── Soroban sensitive patterns ─────────────────────────────────────────────
@@ -1065,3 +1020,273 @@ class TestRunCoverageAnalysisSoroban:
         j = json.dumps(result)
         loaded = json.loads(j)
         assert loaded["tool"] == "cargo-tarpaulin"
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# #1852 regression tests
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+class TestParseTarpaulinArrayPath:
+    """#1852: `cargo tarpaulin --out Json` emits `path` as an array of segments.
+
+    A list is unhashable, so the old ``path not in per_file`` raised
+    ``TypeError: unhashable type: 'list'`` and aborted the Rust coverage phase.
+    """
+
+    def test_array_path_does_not_crash(self):
+        raw = json.dumps([{"files": [
+            {"path": ["src", "lib.rs"], "covered": 8, "coverable": 10},
+        ]}])
+        records = parse_tarpaulin_json(raw)
+        assert len(records) == 1
+        assert records[0]["file"] == os.path.join("src", "lib.rs")
+        assert records[0]["line"] == 80.0
+
+    def test_absolute_array_path(self):
+        raw = json.dumps([{"files": [
+            {"path": ["/", "home", "user", "src", "admin.rs"],
+             "covered": 0, "coverable": 5},
+        ]}])
+        records = parse_tarpaulin_json(raw)
+        assert len(records) == 1
+        assert records[0]["file"] == os.path.join(
+            "/", "home", "user", "src", "admin.rs")
+        assert records[0]["line"] == 0.0
+
+    def test_empty_array_path_skipped(self):
+        raw = json.dumps([{"files": [
+            {"path": [], "covered": 1, "coverable": 2},
+        ]}])
+        assert parse_tarpaulin_json(raw) == []
+
+    def test_string_path_still_works(self):
+        # String paths (older tarpaulin / the bundled fixture) still parse.
+        records = parse_tarpaulin_json(TARPAULIN_SAMPLE)
+        assert len(records) == 3
+
+
+class TestSorobanSensitiveWiring:
+    """#1852: Soroban-sensitive `.rs` files must be routed through the Soroban
+    pattern set so admin/auth/ttl/upgrade rank critical, not plain high."""
+
+    def test_admin_rs_zero_coverage_is_critical(self):
+        targets = prioritise_review_targets(["src/admin.rs"], [], {})
+        assert targets[0]["priority"] == "critical"
+        assert "sensitive pattern" in targets[0]["reason"]
+
+    @pytest.mark.parametrize("fname", [
+        "src/auth.rs", "src/ttl.rs", "src/upgrade.rs", "src/storage.rs",
+    ])
+    def test_soroban_sensitive_files_critical(self, fname):
+        targets = prioritise_review_targets([fname], [], {})
+        assert targets[0]["priority"] == "critical"
+
+    def test_non_sensitive_rs_stays_high(self):
+        targets = prioritise_review_targets(["src/utils.rs"], [], {})
+        assert targets[0]["priority"] == "high"
+
+    def test_solidity_uses_solidity_patterns(self):
+        # `admin` is NOT a Solidity sensitive pattern → a .sol admin file stays
+        # high, proving the routing is by extension, not a merged set.
+        targets = prioritise_review_targets(["src/Admin.sol"], [], {})
+        assert targets[0]["priority"] == "high"
+
+    @patch(f"{MOD}.run")
+    @patch(f"{MOD}.which", return_value="/usr/bin/cargo")
+    def test_admin_rs_critical_in_orchestrator(self, mock_which, mock_run, tmp_path):
+        mock_run.return_value = _completed(stdout="", rc=0)
+        (tmp_path / "tarpaulin-report.json").write_text(TARPAULIN_SAMPLE)
+        result = run_coverage_analysis(
+            tmp_path, {"framework": "soroban"}, {}, output_dir=tmp_path)
+        admin = [t for t in result["reviewTargets"] if t["file"] == "src/admin.rs"]
+        assert admin and admin[0]["priority"] == "critical"
+
+
+class TestExcludeTestMockPaths:
+    """#1852: test/mock/script files are not production blind spots and must not
+    inflate the zero-coverage / low-branch / happy-path counts or targets."""
+
+    def test_classify_zero_excludes_test_and_mock(self):
+        records = [
+            {"file": "src/Vault.sol", "line": 0.0, "statement": 0.0,
+             "branch": 0.0, "function": 0.0},
+            {"file": "test/VaultTest.sol", "line": 0.0, "statement": 0.0,
+             "branch": 0.0, "function": 0.0},
+            {"file": "src/mocks/MockToken.sol", "line": 0.0, "statement": 0.0,
+             "branch": 0.0, "function": 0.0},
+        ]
+        assert classify_zero_coverage(records) == ["src/Vault.sol"]
+
+    def test_classify_low_branch_excludes_test(self):
+        records = [
+            {"file": "src/Pool.sol", "line": 90.0, "function": 90.0,
+             "branch": 20.0, "statement": 90.0, "hasBranch": True},
+            {"file": "test/PoolTest.sol", "line": 90.0, "function": 90.0,
+             "branch": 20.0, "statement": 90.0, "hasBranch": True},
+        ]
+        assert [e["contract"] for e in classify_low_branch(records)] == ["src/Pool.sol"]
+
+    def test_happy_path_excludes_mock(self):
+        records = [
+            {"file": "src/Pool.sol", "line": 90.0, "statement": 90.0,
+             "branch": 20.0, "function": 90.0},
+            {"file": "src/mocks/MockPool.sol", "line": 90.0, "statement": 90.0,
+             "branch": 20.0, "function": 90.0},
+        ]
+        assert [e["file"] for e in identify_happy_path_only(records)] == ["src/Pool.sol"]
+
+    def test_prioritise_skips_test_paths(self):
+        targets = prioritise_review_targets(
+            ["test/Foo.sol", "script/Deploy.sol", "src/Vault.sol"], [], {})
+        files = [t["file"] for t in targets]
+        assert files == ["src/Vault.sol"]
+
+    @patch(f"{MOD}.run")
+    @patch(f"{MOD}.which", return_value=True)
+    def test_orchestrator_counts_not_inflated(self, mock_which, mock_run, tmp_path):
+        sample = (
+            "| src/Vault.sol   | 0.00% (0/5) | 0.00% (0/5) | 0.00% (0/2) | 0.00% (0/2) |\n"
+            "| test/VaultT.sol | 0.00% (0/5) | 0.00% (0/5) | 0.00% (0/2) | 0.00% (0/2) |\n"
+        )
+        mock_run.return_value = _completed(stdout=sample)
+        result = run_coverage_analysis(tmp_path, {}, {}, output_dir=tmp_path)
+        assert result["zeroCoverage"] == ["src/Vault.sol"]
+        assert result["summary"]["zeroCoverageCount"] == 1
+
+
+class TestLowBranchHappyPathDisjoint:
+    """#1852: happy-path-only is a subset of low-branch; the two output lists and
+    their summary counts must not double-count the same file."""
+
+    @patch(f"{MOD}.run")
+    @patch(f"{MOD}.which", return_value=True)
+    def test_no_double_count(self, mock_which, mock_run, tmp_path):
+        # src/Pool.sol: stmt 95%, branch 20% → both low-branch (<50) and
+        # happy-path-only (stmt>80, branch<40).
+        sample = ("| src/Pool.sol | 95.00% (19/20) | 95.00% (19/20) "
+                  "| 20.00% (1/5) | 100.00% (2/2) |")
+        mock_run.return_value = _completed(stdout=sample)
+        result = run_coverage_analysis(tmp_path, {}, {}, output_dir=tmp_path)
+
+        low_files = {e["contract"] for e in result["lowBranchCoverage"]}
+        happy_files = {e["file"] for e in result["happyPathOnly"]}
+        assert low_files.isdisjoint(happy_files)
+        assert "src/Pool.sol" in happy_files
+        assert "src/Pool.sol" not in low_files
+        assert result["summary"]["lowBranchCount"] == 0
+        assert result["summary"]["happyPathOnlyCount"] == 1
+
+
+class TestGambitStaleResults:
+    """#1852: gambit writes to a fixed gambit_out/gambit_results.json; a later
+    target that fails without regenerating it must not re-count the previous
+    target's mutants."""
+
+    def test_failed_second_run_does_not_recount(self, tmp_path):
+        gambit_dir = tmp_path / "gambit_out"
+        results = gambit_dir / "gambit_results.json"
+        first = json.dumps([{"file": "A.sol", "line": 1, "name": "AOR"}])
+
+        calls = {"n": 0}
+
+        def side_effect(cmd, cwd, timeout=300):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                gambit_dir.mkdir(parents=True, exist_ok=True)
+                results.write_text(first)
+            # second call simulates a failed run: results.json is NOT rewritten
+            return _completed(stdout="", rc=0)
+
+        with patch(f"{MOD}.run", side_effect=side_effect):
+            result = run_gambit(tmp_path, ["A.sol", "B.sol"], output_dir=tmp_path)
+        assert result["mutantsGenerated"] == 1
+
+
+class TestFindUncoveredCustody:
+    """#1852: custody intersection must anchor on `/` boundaries — a bare
+    string-suffix match reports unrelated files (MyToken.sol vs Token.sol)."""
+
+    def test_no_false_positive_on_suffix(self):
+        coverage = {"zeroCoverage": ["src/MyToken.sol"]}
+        value_flow = {"valueCustody": {"direct": ["Token.sol"], "accountingOnly": []}}
+        assert find_uncovered_custody_contracts(coverage, value_flow) == []
+
+    def test_matches_real_subpath(self):
+        coverage = {"zeroCoverage": ["src/vault/Token.sol"]}
+        value_flow = {"valueCustody": {"direct": ["Token.sol"], "accountingOnly": []}}
+        assert find_uncovered_custody_contracts(coverage, value_flow) == [
+            {"file": "src/vault/Token.sol", "custodyType": "direct"}]
+
+    def test_exact_match(self):
+        coverage = {"zeroCoverage": ["src/Vault.sol"]}
+        value_flow = {"valueCustody": {"direct": ["src/Vault.sol"], "accountingOnly": []}}
+        assert find_uncovered_custody_contracts(coverage, value_flow) == [
+            {"file": "src/Vault.sol", "custodyType": "direct"}]
+
+    def test_reverse_subpath(self):
+        coverage = {"zeroCoverage": ["Token.sol"]}
+        value_flow = {"valueCustody": {"direct": ["src/Token.sol"], "accountingOnly": []}}
+        assert find_uncovered_custody_contracts(coverage, value_flow) == [
+            {"file": "Token.sol", "custodyType": "direct"}]
+
+    def test_accounting_custody(self):
+        coverage = {"zeroCoverage": ["src/Ledger.sol"]}
+        value_flow = {"valueCustody": {"direct": [], "accountingOnly": ["Ledger.sol"]}}
+        assert find_uncovered_custody_contracts(coverage, value_flow) == [
+            {"file": "src/Ledger.sol", "custodyType": "accounting"}]
+
+    def test_excludes_test_paths(self):
+        coverage = {"zeroCoverage": ["test/MockVault.sol"]}
+        value_flow = {"valueCustody": {"direct": ["test/MockVault.sol"], "accountingOnly": []}}
+        assert find_uncovered_custody_contracts(coverage, value_flow) == []
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# #1852 follow-up: `_is_production_path` must anchor test/tests/script on `/`
+# boundaries — the bare substring test wrongly classified `latest/` /
+# `greatest/` / `attest/` / `contest/` as `test/` dirs and silently dropped the
+# production files under them.
+# ═══════════════════════════════════════════════════════════════════════════
+
+from audit_core.phases.p3_automated_triage.coverage_analysis import (
+    _is_production_path,
+)
+
+
+class TestIsProductionPathSegmentAnchored:
+    @pytest.mark.parametrize("path", [
+        "src/latest/Vault.sol",
+        "src/greatest/Pool.sol",
+        "contracts/attest/Attestor.sol",
+        "src/contest/Contest.sol",
+    ])
+    def test_latest_style_dirs_are_production(self, path):
+        # A directory that merely *contains* the letters "test" is not a test
+        # dir; the file under it is production and must be kept.
+        assert _is_production_path(path) is True
+
+    @pytest.mark.parametrize("path", [
+        "test/VaultTest.sol",
+        "tests/PoolTest.sol",
+        "script/Deploy.sol",
+        "src/mocks/MockToken.sol",
+        "src/MockToken.sol",
+    ])
+    def test_real_non_production_still_excluded(self, path):
+        # Guard the ORIGINAL #1852 fix: genuine test/mock/script paths stay
+        # excluded after the segment-anchoring change.
+        assert _is_production_path(path) is False
+
+    def test_classify_zero_keeps_latest_dir_file(self):
+        # Exact reproduction: a zero-coverage production file under a `latest/`
+        # directory must not be dropped from the zero-coverage list.
+        records = [{"file": "src/latest/Vault.sol", "line": 0.0,
+                    "statement": 0.0, "branch": 0.0, "function": 0.0}]
+        assert classify_zero_coverage(records) == ["src/latest/Vault.sol"]
+
+    def test_prioritise_keeps_latest_dir_file(self):
+        # And it must still surface as a review target rather than being
+        # silently filtered as non-production.
+        targets = prioritise_review_targets(["src/latest/Vault.sol"], [], {})
+        assert [t["file"] for t in targets] == ["src/latest/Vault.sol"]

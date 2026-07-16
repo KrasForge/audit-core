@@ -135,3 +135,82 @@ def test_mcp_tool_folds(tmp_path):
     out = tmp_path / "out"
     payload = asyncio.run(tba_scan(str(repo), str(out)))
     assert any(r["tool"] == "tba-scan" for r in payload["runs"])
+
+
+# -- regression: tokens in comments must not suppress / invent findings ---------
+
+# owner() returns cached state; a comment mentions ownerOf. Previously the raw
+# `"ownerOf" not in body` substring test saw the comment token and suppressed
+# tba-cached-owner (a false negative); it must now still fire.
+OWNER_OF_IN_COMMENT = """
+contract CommentOwner is IERC6551Account {
+    address public cachedOwner;
+
+    function owner() public view returns (address) {
+        // live holder is IERC721(tokenContract).ownerOf(tokenId), TODO wire it
+        return cachedOwner;
+    }
+}
+"""
+
+# isValidSignature returns the magic value; a comment mentions ownerOf. Previously
+# the comment token satisfied `"ownerOf" not in body` = False and suppressed
+# tba-signer-no-owner-check; it must now still fire.
+SIGNER_OWNER_OF_IN_COMMENT = """
+contract CommentSigner is IERC6551Account {
+    function isValidSignature(bytes32 hash, bytes calldata sig)
+        external view returns (bytes4)
+    {
+        // should bind to ownerOf(tokenId) but does not yet
+        return 0x1626ba7e;
+    }
+}
+"""
+
+# execute makes an arbitrary call with no real owner gate; a commented-out
+# `onlyOwner` note previously satisfied _OWNER_CHECK_RE and suppressed
+# tba-execute-unauthorized. It must now still fire.
+ONLY_OWNER_IN_COMMENT = """
+contract CommentGate is IERC6551Account {
+    function execute(address to, uint256 value, bytes calldata data)
+        external payable returns (bytes memory result)
+    {
+        // require(msg.sender == owner()) / onlyOwner gate goes here — MISSING
+        (bool ok, bytes memory r) = to.call{value: value}(data);
+        require(ok);
+        return r;
+    }
+}
+"""
+
+# execute makes no outbound call at all, but a comment contains `.call{`.
+# Previously _CALL_OUT_RE matched the comment token and (with no owner check)
+# invented a tba-execute-unauthorized false positive; it must now stay quiet.
+CALL_IN_COMMENT = """
+contract CommentCall is IERC6551Account {
+    event Noted(address to);
+
+    function execute(address to, uint256 value, bytes calldata data)
+        external
+    {
+        // a real account would do to.call{value: value}(data) here
+        emit Noted(to);
+    }
+}
+"""
+
+
+def test_cached_owner_comment_ownerof_does_not_suppress():
+    assert "tba-cached-owner" in _shapes(OWNER_OF_IN_COMMENT)
+
+
+def test_signer_comment_ownerof_does_not_suppress():
+    assert "tba-signer-no-owner-check" in _shapes(SIGNER_OWNER_OF_IN_COMMENT)
+
+
+def test_execute_comment_owner_gate_does_not_suppress():
+    assert "tba-execute-unauthorized" in _shapes(ONLY_OWNER_IN_COMMENT)
+
+
+def test_execute_comment_call_not_a_false_positive():
+    assert "tba-execute-unauthorized" not in _shapes(CALL_IN_COMMENT)

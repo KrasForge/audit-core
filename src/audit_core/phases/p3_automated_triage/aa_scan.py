@@ -32,7 +32,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from ._solparse import line_of as _line_of
+from ._solparse import line_of as _line_of, strip_noncode
 
 _AA_RE = re.compile(
     r"ERC-?4337|\bEntryPoint\b|UserOperation|PackedUserOperation|validateUserOp"
@@ -52,10 +52,14 @@ _ENTRY_FN_NAMES = (
 # A real per-user spend / allowlist / budget gate inside a paymaster validation
 # body. NOT a bare require( / > / < / revert — the canonical unbounded
 # VerifyingPaymaster always has a require(sig…)/validUntil> compare, so gating on
-# those suppressed the very case this detector targets. (#1024)
+# those suppressed the very case this detector targets. (#1024) The bare words
+# ``budget`` / ``limit`` are likewise excluded: an unrelated local ``limit`` /
+# ``budget`` mention is not a spend gate and was wrongly suppressing
+# paymaster-drain. Real gates read as ``spendingCap`` / ``dailyLimit`` / ``perUser``
+# (or a ``maxCost`` bound / allowlist), which stay below.
 _SPONSOR_GATE_RE = re.compile(
     r"allowlist|allowList|whitelist|isAllowed|sponsor(?:ed|ship)?"
-    r"|maxCost\s*<=|<=\s*maxCost|\bbudget\b|\blimit\b|spendingCap|dailyLimit"
+    r"|maxCost\s*<=|<=\s*maxCost|spendingCap|dailyLimit"
     r"|perUser")
 # Banned environment reads during validation (ERC-7562).
 _BANNED_ENV_RE = re.compile(
@@ -138,7 +142,13 @@ def _func_bodies(text: str) -> list[tuple[str, str, int]]:
 def find_aa_issues(sources: list[tuple[str, str]]) -> list[AaIssue]:
     """Flag ERC-4337 account/paymaster hazards in AA files."""
     issues: list[AaIssue] = []
-    for path, text in sources:
+    for path, raw in sources:
+        # Strip comments + string literals before matching so a keyword parked in
+        # a comment can neither fake a guard (e.g. "msg.sender == entryPoint" in a
+        # comment suppressing missing-entrypoint-check) nor fake a banned-env read,
+        # and a "}" inside a string literal cannot truncate a brace-matched body.
+        # Offsets are preserved, so every reported line stays correct.
+        text = strip_noncode(raw)
         if not _AA_RE.search(text):
             continue
 

@@ -26,6 +26,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from ._solparse import strip_noncode
+
 _ASYNC_RE = re.compile(
     r"ERC-?7540|IERC7540|requestDeposit|requestRedeem|claimableDepositRequest"
     r"|claimableRedeemRequest|pendingDepositRequest|pendingRedeemRequest")
@@ -49,12 +51,25 @@ _AUTH_RE = re.compile(
     r"isOperator|msg\.sender\s*==\s*(?:owner|controller|_owner|_controller)"
     r"|require\s*\(\s*(?:controller|owner|msg\.sender)"
     r"|_spendAllowance|onlyOwner|_checkOperator|authorized")
-_OWNER_PARAM_RE = re.compile(r"\b(?:address\s+(?:controller|owner|receiver)"
+# A ``receiver`` is a payout recipient, not an owner operand — depositing to any
+# receiver needs no authorization — so it is deliberately excluded here; keying
+# on ``controller`` / ``owner`` only avoids false positives on compliant ERC-4626
+# / ERC-7540 vaults whose 2-arg ``deposit(assets, receiver)`` is mandatory.
+_OWNER_PARAM_RE = re.compile(r"\b(?:address\s+(?:controller|owner)"
                              r"|controller|owner)\b")
 # Live pricing during a claim.
 _LIVE_PRICE_RE = re.compile(
     r"convertToShares\s*\(|convertToAssets\s*\(|totalAssets\s*\(\s*\)"
     r"|totalSupply\s*\(\s*\)")
+# A live *global* read (vault-wide assets/supply). Unlike ``convertToShares`` /
+# ``convertToAssets``, these cannot be overridden to return a request-time rate,
+# so they remain a live-pricing signal even when the vault customises conversion.
+_LIVE_GLOBAL_RE = re.compile(r"totalAssets\s*\(\s*\)|totalSupply\s*\(\s*\)")
+# The file defines its own conversion override — a compliant ERC-7540 vault may
+# override ``convertToShares`` / ``convertToAssets`` to read the rate fixed at
+# request time, so a call to it is not by itself live pricing.
+_CONVERT_OVERRIDE_RE = re.compile(
+    r"\bfunction\s+convertTo(?:Shares|Assets)\s*\(")
 
 
 @dataclass(frozen=True)
@@ -110,11 +125,34 @@ def find_async_vault_issues(
 ) -> list[AsyncVaultIssue]:
     """Flag ERC-7540 async-vault hazards."""
     issues: list[AsyncVaultIssue] = []
-    for path, text in sources:
+    for path, raw in sources:
+        # Blank comments and string literals before matching (offsets preserved)
+        # so an ``isOperator`` / ``owner`` token inside a comment cannot masquerade
+        # as an authorization check, and a keyword in a string cannot false-match.
+        text = strip_noncode(raw)
         if not _ASYNC_RE.search(text):
             continue
 
-        for name, body, line in _func_bodies(text):
+        # Decide whether a *call* to convertToShares/convertToAssets counts as
+        # live pricing in this file. A local override may fix the rate at
+        # request time (reading a stored per-request rate), so a call to it is
+        # not by itself live pricing → downgrade to _LIVE_GLOBAL_RE. But an
+        # override whose own body reads a live global (totalAssets()/
+        # totalSupply()) *is* live pricing, so a claim that delegates to it must
+        # still fire. Only downgrade when an override with a body exists AND no
+        # override body reads a live global; otherwise keep _LIVE_PRICE_RE.
+        # (A file-wide "any override present" flag over-suppressed: a
+        # live-reading override silently hid every price-at-claim finding.)
+        bodies = _func_bodies(text)
+        suppress_convert_calls = False
+        if _CONVERT_OVERRIDE_RE.search(text):
+            _override_bodies = [
+                b for n, b, _ in bodies
+                if n in ("convertToShares", "convertToAssets")]
+            suppress_convert_calls = bool(_override_bodies) and not any(
+                _LIVE_GLOBAL_RE.search(b) for b in _override_bodies)
+
+        for name, body, line in bodies:
             # 1. Claim pays out from claimable without zeroing it.
             if name in _CLAIM_FNS and _CLAIMABLE_RE.search(body) \
                     and _PAYOUT_RE.search(body) \
@@ -153,19 +191,27 @@ def find_async_vault_issues(
                     "same request, inflating what can be withdrawn"))
 
             # 4. Claim priced with the live rate, not the request-time rate.
+            # Advisory-grade: a vault that overrides convertToShares/Assets can
+            # fix the rate at request time inside the override, so a call to it
+            # is not by itself live pricing. When the file defines such a
+            # *request-time* override, only a live *global* read
+            # (totalAssets/totalSupply) — which cannot be made request-time —
+            # still counts. But if the override itself reads a live global,
+            # `suppress_convert_calls` is false and a call to it still fires.
             if name in ("deposit", "mint", "redeem", "withdraw") \
-                    and _CLAIMABLE_RE.search(body) \
-                    and _LIVE_PRICE_RE.search(body):
-                ml = _LIVE_PRICE_RE.search(body)
-                assert ml is not None  # guarded by the search() in the if above
-                issues.append(AsyncVaultIssue(
-                    "price-at-claim", path,
-                    line + body.count("\n", 0, ml.start()),
-                    ml.group(0).strip(),
-                    f"{name} converts a claimable request at the live rate "
-                    f"({ml.group(0).strip()}) instead of the rate fixed when the "
-                    "request was made; the price can be manipulated in the "
-                    "window between request and claim"))
+                    and _CLAIMABLE_RE.search(body):
+                price_re = (_LIVE_GLOBAL_RE if suppress_convert_calls
+                            else _LIVE_PRICE_RE)
+                ml = price_re.search(body)
+                if ml is not None:
+                    issues.append(AsyncVaultIssue(
+                        "price-at-claim", path,
+                        line + body.count("\n", 0, ml.start()),
+                        ml.group(0).strip(),
+                        f"{name} converts a claimable request at the live rate "
+                        f"({ml.group(0).strip()}) instead of the rate fixed when "
+                        "the request was made; the price can be manipulated in "
+                        "the window between request and claim"))
     return issues
 
 
@@ -185,7 +231,9 @@ _META = {
     "double-claim": ("high", "medium"),
     "unauthorized-controller": ("high", "medium"),
     "pending-claimable-accounting": ("medium", "low"),
-    "price-at-claim": ("medium", "medium"),
+    # Advisory-grade: a legitimately-overridden convertToShares can read the
+    # request-time rate, so this shape is low-confidence (see _CONVERT_OVERRIDE_RE).
+    "price-at-claim": ("medium", "low"),
 }
 
 

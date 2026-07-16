@@ -28,6 +28,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from ._solparse import strip_noncode
+
 # ERC-7683 order / settlement scope markers.
 _INTENT_RE = re.compile(
     r"ERC-?7683|CrossChainOrder|ResolvedCrossChainOrder|GaslessCrossChainOrder"
@@ -40,16 +42,20 @@ _FUNC_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
 _FILL_FN = ("fill", "fillOrder", "fillOrderOutputs")
 _SETTLE_FN = ("settle", "settleOrders", "finalize", "finalizeOrder", "handle",
               "receiveMessage")
-_OPEN_FN = ("open", "openFor", "resolve", "resolveFor")
 
 # Order-validation markers: a fill that carries any of these binds the filler
 # bytes to the resolved order rather than trusting them blindly. A bare require /
 # revert / keccak is NOT order binding (an unrelated `require(msg.sender ==
 # filler)` must not count), so require a real order-binding token. (#1070)
+# Binding is also recognised when it is routed through a helper call —
+# `_bindToOrder(...)`, `_validateOrderData(...)`, `verifyOrderProof(...)` — where
+# the literal order token lives inside the helper and not at the call site. (#1909)
 _ORDER_VALIDATION_RE = re.compile(
     r"resolvedOrder|ResolvedCrossChainOrder|\b_?resolve\w*\s*\("
     r"|orderId\s*==|==\s*orderId|verifyOrder|_validateOrder|_checkOrder"
-    r"|orderHash|originDataHash|ORDER_TYPEHASH|\border\s*\.")
+    r"|orderHash|originDataHash|ORDER_TYPEHASH|\border\s*\."
+    r"|\b_?bind\w*\s*\("
+    r"|\b_?(?:validate|verify|check|assert)\w*[Oo]rder\w*\s*\(")
 
 # Replay / source binding on a settlement: a consumed-order map, a nonce, or a
 # chain/order id check.
@@ -69,8 +75,10 @@ _FILLER_INPUT_RE = re.compile(r"fillerData|originData")
 _VALUE_OUT_RE = re.compile(
     r"\.transfer\s*\(|safeTransfer\s*\(|\.call\s*\{\s*value|sendValue\s*\(")
 
-# Deadline enforcement (either the field name or a timestamp comparison).
-_DEADLINE_RE = re.compile(r"[Dd]eadline|block\.timestamp")
+# Deadline enforcement: the field name, a timestamp comparison, or an expiry
+# check routed through a helper (`_notExpired(...)`, `require(!isExpired(...))`)
+# that keeps the literal deadline token out of the caller body. (#1909)
+_DEADLINE_RE = re.compile(r"[Dd]eadline|block\.timestamp|[Ee]xpir")
 
 
 @dataclass(frozen=True)
@@ -119,7 +127,14 @@ def _func_bodies(text: str) -> list[tuple[str, str, int]]:
 def find_intent_issues(sources: list[tuple[str, str]]) -> list[IntentIssue]:
     """Flag ERC-7683 cross-chain intent settlement hazards in intent files."""
     issues: list[IntentIssue] = []
-    for path, text in sources:
+    for path, raw in sources:
+        # Blank comments and string literals before matching so an order-binding /
+        # replay / deadline token that appears only in a comment (e.g.
+        # `// TODO check against order.recipient`) is not read as real enforcement
+        # and does not suppress a finding — nor a keyword hidden in a comment fake
+        # one. strip_noncode replaces each span with same-length spaces, so every
+        # offset — and hence every reported line — is unchanged. (#1909)
+        text = strip_noncode(raw)
         if not _INTENT_RE.search(text):
             continue
         models_deadline = bool(re.search(r"fillDeadline|openDeadline", text))
@@ -127,7 +142,6 @@ def find_intent_issues(sources: list[tuple[str, str]]) -> list[IntentIssue]:
         for name, body, line in _func_bodies(text):
             is_fill = name in _FILL_FN
             is_settle = name in _SETTLE_FN
-            is_open = name in _OPEN_FN
 
             # 1. fill consumes filler-supplied bytes with no order validation.
             if is_fill and _FILLER_INPUT_RE.search(body) \
@@ -153,8 +167,10 @@ def find_intent_issues(sources: list[tuple[str, str]]) -> list[IntentIssue]:
                     "consumed-order map); a valid attestation can be replayed or "
                     "bound to the wrong order"))
 
-            # 3. fill/open flow models a deadline it never enforces.
-            if (is_fill or is_open) and models_deadline \
+            # 3. fill flow models a deadline it never enforces. Scoped to fill:
+            #    an open/resolve function never carries the filler bytes this arm
+            #    requires, so an `is_open` disjunct here would be dead. (#1909)
+            if is_fill and models_deadline \
                     and _FILLER_INPUT_RE.search(body) \
                     and not _DEADLINE_RE.search(body):
                 issues.append(IntentIssue(

@@ -228,3 +228,99 @@ def test_owner_gate_is_not_entrypoint_check():
         }
     }"""
     assert "missing-entrypoint-check" in _shapes(a)
+
+
+# -- #1880: comment/string stripping ----------------------------------------
+
+
+def test_commented_entrypoint_guard_not_credited():
+    # A guard token that appears only in a comment must NOT satisfy the
+    # EntryPoint check — the function is unguarded and must be flagged.
+    src = """contract A {
+        function validateUserOp(bytes calldata op, bytes32 h, uint256 m)
+            external returns (uint256) {
+            // caller must be msg.sender == entryPoint
+            return 0;
+        }
+    }"""
+    assert "missing-entrypoint-check" in _shapes(src)
+
+
+def test_commented_banned_env_not_flagged():
+    # A banned-env token that appears only in a comment must NOT raise
+    # validation-storage-access (the code performs no such read).
+    src = """contract A {
+        function validateUserOp(bytes calldata op, bytes32 h, uint256 m)
+            external returns (uint256) {
+            _requireFromEntryPoint();
+            // do not read block.timestamp during validation
+            return 0;
+        }
+    }"""
+    assert "validation-storage-access" not in _shapes(src)
+
+
+def test_brace_in_string_does_not_truncate_body():
+    # A "}" inside a string literal must not close the brace-matched body early;
+    # the real _requireFromEntryPoint() guard after it must still be seen.
+    src = """contract A {
+        function validateUserOp(bytes calldata op, bytes32 h, uint256 m)
+            external returns (uint256) {
+            bytes memory sep = "}";
+            _requireFromEntryPoint();
+            return 0;
+        }
+    }"""
+    assert "missing-entrypoint-check" not in _shapes(src)
+
+
+def test_string_literal_banned_env_not_flagged():
+    # block.timestamp inside a string literal is not a live read.
+    src = """contract A {
+        function validateUserOp(bytes calldata op, bytes32 h, uint256 m)
+            external returns (uint256) {
+            _requireFromEntryPoint();
+            emit Log("uses block.timestamp");
+            return 0;
+        }
+    }"""
+    assert "validation-storage-access" not in _shapes(src)
+
+
+# -- #1880 (Low): _SPONSOR_GATE_RE broad-token false negative -----------------
+
+
+def test_unrelated_limit_no_longer_suppresses_paymaster_drain():
+    # A bare local ``limit`` mention is not a spend gate and must not suppress
+    # paymaster-drain on an otherwise-unconditional sponsor.
+    src = """contract P {
+        function validatePaymasterUserOp(bytes calldata op, bytes32 h, uint256 maxCost)
+            external returns (bytes memory, uint256) {
+            uint256 limit = op.length;
+            return ("", 0);
+        }
+    }"""
+    assert "paymaster-drain" in _shapes(src)
+
+
+def test_unrelated_budget_no_longer_suppresses_paymaster_drain():
+    src = """contract P {
+        function validatePaymasterUserOp(bytes calldata op, bytes32 h, uint256 maxCost)
+            external returns (bytes memory, uint256) {
+            uint256 budget = op.length;
+            return ("", 0);
+        }
+    }"""
+    assert "paymaster-drain" in _shapes(src)
+
+
+def test_real_spend_gate_still_suppresses_paymaster_drain():
+    # The narrower, meaningful gate tokens must still be honoured.
+    src = """contract P {
+        function validatePaymasterUserOp(bytes calldata op, bytes32 h, uint256 maxCost)
+            external returns (bytes memory, uint256) {
+            require(maxCost <= spendingCap, "cap");
+            return ("", 0);
+        }
+    }"""
+    assert "paymaster-drain" not in _shapes(src)

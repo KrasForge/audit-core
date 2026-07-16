@@ -20,7 +20,10 @@ from audit_core.phases.p3_automated_triage.bytecode_evm_analysis import (
     _collect_bytecodes,
     _disassemble_opcodes,
     _extract_dispatcher_selectors,
+    _looks_like_cbor_metadata,
+    _opcode_name,
     _parse_ethersolve_output,
+    _parse_ethpector_output,
     _parse_evm_cfg_output,
     _parse_heimdall_output,
     _parse_mythril_json,
@@ -28,7 +31,9 @@ from audit_core.phases.p3_automated_triage.bytecode_evm_analysis import (
     _resolve_ethersolve_jar,
     _selectors_from_bytecode,
     _sstore_slots_from_bytecode,
+    _strip_metadata,
     _worst_case_gas_path,
+    find_dead_code_in_custody,
     run_bytecode_evm_analysis,
     run_bytecode_upgrade_diff,
     run_dispatcher_topology_analysis,
@@ -74,10 +79,10 @@ class TestCleanHex:
 
 class TestCodeHex:
     def test_strips_cbor_metadata_footer(self):
-        # code "00" (STOP) + metadata "5b5b" (two 0x5b bytes) + 2-byte length
-        # "0002"; _strip_metadata reads the trailing length and removes both the
-        # metadata and the length bytes, leaving only the code.
-        assert _code_hex("005b5b0002") == "00"
+        # code "00" (STOP) + a valid CBOR footer region "a15b" (0xa1 map header +
+        # a 0x5b byte) + 2-byte length "0002"; _strip_metadata validates the
+        # region as CBOR, then removes both it and the length bytes → only code.
+        assert _code_hex("00a15b0002") == "00"
 
     def test_leaves_code_without_valid_footer(self):
         # The trailing 2 bytes do not encode a valid interior length → unchanged.
@@ -189,8 +194,11 @@ class TestParseHeimdallOutput:
         output = "Warning: unresolved jump destination"
         findings = _parse_heimdall_output(output, "Vault")
         assert len(findings) >= 1
-        found_warning = [f for f in findings if f.severity == "Warning"]
+        # The raw "Warning" label is normalized to the canonical "Medium" ladder,
+        # while the original label is retained on rawSeverity. (#1848)
+        found_warning = [f for f in findings if f.rawSeverity == "Warning"]
         assert len(found_warning) == 1
+        assert found_warning[0].severity == "Medium"
         assert found_warning[0].file == "Vault"
 
     def test_delegatecall(self):
@@ -1041,9 +1049,10 @@ class TestRunJumpdestDeadCodeAnalysis:
     def test_metadata_jumpdest_not_phantom_dead_code(self, tmp_path: Path):
         # #1039: a 0x5b that lives only in the trailing CBOR metadata footer must
         # not be disassembled as a phantom unreachable JUMPDEST. Code is a single
-        # STOP; the two 0x5b bytes are metadata, and the "0002" length lets
-        # _code_hex strip them before reachability analysis.
-        bc_hex = "00" + "5b5b" + "0002"
+        # STOP; the footer region "a15b" is a valid CBOR map header (0xa1) plus a
+        # 0x5b byte, and the "0002" length lets _code_hex strip it before
+        # reachability analysis. (#1848 requires the region to validate as CBOR.)
+        bc_hex = "00" + "a15b" + "0002"
         bc = [{"label": "M", "bytecode": bc_hex}]
         result = run_jumpdest_dead_code_analysis(bc, tmp_path, output_dir=tmp_path)
         detectors = [f.detector for f in result.findings]
@@ -1490,3 +1499,237 @@ class TestOrchestratorEthersolveGate:
             )
 
         assert "ethersolve" not in {r.tool for r in result.runs}
+
+
+# ── _strip_metadata: only strip a validated CBOR footer (#1848) ────────────
+
+
+class TestLooksLikeCborMetadata:
+    def test_map_header_a1_a3(self):
+        assert _looks_like_cbor_metadata("a1")
+        assert _looks_like_cbor_metadata("a2ff")
+        assert _looks_like_cbor_metadata("a30011")
+
+    def test_solc_marker(self):
+        # region carrying the "solc" text-string key (hex 736f6c63)
+        assert _looks_like_cbor_metadata("6b736f6c6343000811")
+
+    def test_ipfs_marker(self):
+        assert _looks_like_cbor_metadata("6469706673ff")
+
+    def test_plain_code_is_not_cbor(self):
+        # ADD/SELFDESTRUCT bytes are not a CBOR map header nor a known key.
+        assert not _looks_like_cbor_metadata("01ff")
+        assert not _looks_like_cbor_metadata("5b5b")
+
+    def test_too_short(self):
+        assert not _looks_like_cbor_metadata("")
+        assert not _looks_like_cbor_metadata("a")
+
+
+class TestStripMetadataCborValidation:
+    def test_metadataless_trailing_code_not_truncated(self):
+        # #1848: bytecode without a CBOR footer (Vyper / --no-cbor-metadata / Huff
+        # / init code) whose last 2 bytes happen to decode to a small interior
+        # length must be returned UNCHANGED — the old code stripped "6001ff0002"
+        # down to "6001", dropping the SELFDESTRUCT (0xff) and trailing bytes.
+        assert _strip_metadata("6001ff0002") == "6001ff0002"
+
+    def test_strips_valid_cbor_map_header(self):
+        # region "a10102" begins with a 0xa1 CBOR map header → genuine footer.
+        assert _strip_metadata("60ffa101020003") == "60ff"
+
+    def test_strips_valid_cbor_with_solc_marker(self):
+        # region carries the "solc" key even though (contrived) it does not start
+        # with a map header → still recognised as metadata and stripped.
+        bc = "6080" + "65" + "736f6c6343000811" + "0009"
+        assert _strip_metadata(bc) == "6080"
+
+    def test_realistic_solc_footer_stripped(self):
+        # A realistic solc footer: a2 map(2) { "ipfs": <34 bytes>, "solc": <ver> }.
+        region = ("a2" "64" "69706673" "5822" + "11" * 34
+                  + "64" "736f6c63" "43" "000811")
+        length = f"{len(region) // 2:04x}"
+        code = "6080604052"
+        assert _strip_metadata(code + region + length) == code
+
+    def test_short_bytecode_unchanged(self):
+        assert _strip_metadata("00") == "00"
+
+    def test_non_hex_length_unchanged(self):
+        # An odd/garbled length cannot parse → return unchanged, never raise.
+        assert _strip_metadata("6001gg") == "6001gg"
+
+
+# ── mythril: severity normalization + rawSeverity + crash guards ───────────
+
+
+class TestParseMythrilSeverityAndGuards:
+    def test_severity_normalized_and_raw_preserved(self):
+        data = {"issues": [{"title": "T", "severity": "High",
+                            "filename": "F", "lineno": 1, "description": "d"}]}
+        f = _parse_mythril_json(json.dumps(data))[0]
+        assert f.severity == "High"
+        assert f.rawSeverity == "High"
+
+    def test_null_json_does_not_crash(self):
+        # json.loads("null") -> None; the parser must not call None.get().
+        assert _parse_mythril_json("null") == []
+
+    def test_number_json_does_not_crash(self):
+        assert _parse_mythril_json("42") == []
+
+    def test_non_dict_issue_skipped(self):
+        assert _parse_mythril_json(json.dumps(["a string", 3])) == []
+
+    def test_null_description_does_not_crash(self):
+        data = {"issues": [{"title": "T", "severity": "Low",
+                            "description": None}]}
+        f = _parse_mythril_json(json.dumps(data))[0]
+        assert f.description == ""
+        assert f.severity == "Low"
+
+
+# ── ethpector: non-dict payload guard (#1848 Low crash) ────────────────────
+
+
+class TestParseEthpectorGuards:
+    def test_null_payload_does_not_crash(self):
+        assert _parse_ethpector_output("null", "L") == []
+
+    def test_list_payload_does_not_crash(self):
+        assert _parse_ethpector_output("[]", "L") == []
+
+    def test_dict_payload_still_parsed(self):
+        findings = _parse_ethpector_output(
+            json.dumps({"classification": "proxy"}), "L"
+        )
+        detectors = [f.detector for f in findings]
+        assert "ethpector-classification" in detectors
+
+
+# ── _collect_bytecodes: non-UTF-8 artifact does not abort collection ───────
+
+
+class TestCollectBytecodesNonUtf8:
+    def test_non_utf8_json_skipped_not_aborting(self, tmp_path: Path):
+        # A .json whose bytes are not valid UTF-8 makes read_text() raise
+        # UnicodeDecodeError; the loop must skip it and still return the good one.
+        bad = tmp_path / "out" / "bad.json"
+        bad.parent.mkdir(parents=True, exist_ok=True)
+        bad.write_bytes(b"\xff\xfe\x00bad")
+        good = {"deployedBytecode": {"object": "0x60806040523480"}}
+        _write(tmp_path / "out" / "Good.json", json.dumps(good))
+        result = _collect_bytecodes(tmp_path, {}, {})
+        labels = {t["label"] for t in result}
+        assert "Good" in labels
+
+
+# ── opcode table: Cancun additions ─────────────────────────────────────────
+
+
+class TestCancunOpcodes:
+    def test_mcopy_blobhash_blobbasefee_named(self):
+        assert _opcode_name(0x5e) == "MCOPY"
+        assert _opcode_name(0x49) == "BLOBHASH"
+        assert _opcode_name(0x4a) == "BLOBBASEFEE"
+
+    def test_still_unknown_for_undefined_opcode(self):
+        # a genuinely undefined opcode still renders as UNKNOWN(...)
+        assert _opcode_name(0x0f).startswith("UNKNOWN(")
+
+    def test_mcopy_does_not_advance_pc(self):
+        # MCOPY (0x5e) is not a PUSH → disassembly treats it as a single opcode.
+        assert _disassemble_opcodes("5e00") == [0x5e, 0x00]
+
+
+# ── dispatcher payability: target with a PUSH-range byte (#1848 nit) ───────
+
+
+class TestDispatcherPayabilityPushRangeDest:
+    def test_dest_low_byte_in_push_range_resolves(self):
+        # Destination 0x0060: its low byte 0x60 sits in the PUSH1..PUSH32 range,
+        # so the old backward byte-scan mistook it for a PUSH1 opcode, left the
+        # target unresolved, and defaulted payable=False. Forward tracking reads
+        # the real PUSH2 immediate → target 0x60, and (no CALLVALUE guard at the
+        # target) payable=True.
+        core = bytes([0x63, 0xa9, 0x05, 0x9c, 0xbb,  # PUSH4 a9059cbb
+                      0x14,                            # EQ
+                      0x61, 0x00, 0x60,               # PUSH2 0x0060
+                      0x57])                           # JUMPI
+        pad = bytes([0x00]) * (0x60 - len(core))
+        body = bytes([0x5b, 0x60, 0x00, 0x35, 0x00])  # JUMPDEST; no CALLVALUE
+        bc = core + pad + body
+        result = _extract_dispatcher_selectors(_disassemble_opcodes(bc.hex()), bc)
+        entry = next(e for e in result if e["selector"] == "a9059cbb")
+        assert entry["jumpdest"] == 0x60
+        assert entry["payable"] is True
+
+
+# ── find_dead_code_in_custody: only real detector names match (#1848 nit) ──
+
+
+class TestFindDeadCodeInCustody:
+    def test_jumpdest_dead_code_matched(self):
+        static_analysis = {"runs": [{"tool": "jumpdest-dead-code", "findings": [{
+            "detector": "jumpdest-dead-code",
+            "severity": "Low",
+            "file": "Vault",
+            "line": 0,
+            "description": "unreachable JUMPDEST at 0x40",
+        }]}]}
+        value_flow = {"valueCustody": {"direct": ["Vault"]}}
+        results = find_dead_code_in_custody(static_analysis, value_flow)
+        assert [r["label"] for r in results] == ["Vault"]
+
+    def test_stale_unreachable_detector_not_matched(self):
+        # "jumpdest-unreachable" is not emitted by any producer and was dropped
+        # from the detector set, so a (hypothetical) finding with that name does
+        # not surface as custody dead code.
+        static_analysis = {"runs": [{"tool": "x", "findings": [{
+            "detector": "jumpdest-unreachable",
+            "severity": "Low",
+            "file": "Vault",
+            "line": 0,
+            "description": "x",
+        }]}]}
+        value_flow = {"valueCustody": {"direct": ["Vault"]}}
+        assert find_dead_code_in_custody(static_analysis, value_flow) == []
+
+
+# ── whatsabi orchestrator gating: npm+node, not npx (#1848 Low) ────────────
+
+
+class TestWhatsabiOrchestratorGating:
+    _SCOPE = {"chains": [{"addresses": [{"address": "0xA", "bytecode": "0x6060"}]}]}
+
+    def test_runs_when_npm_and_node_present_without_npx(self, tmp_path: Path):
+        # npx is deliberately absent; the runner uses npm + node, so whatsabi must
+        # still run.
+        def fake_which(name):
+            return name in ("npm", "node")
+
+        def fake_run(cmd, **kwargs):
+            if cmd and cmd[0] == "npm":
+                return _FakeResult(stdout="added", returncode=0)
+            return _FakeResult(stdout='{"abi": []}', returncode=0)
+
+        with patch(f"{_BMOD}.which", side_effect=fake_which), \
+             patch(f"{_BMOD}.run", side_effect=fake_run):
+            result = run_bytecode_evm_analysis(
+                tmp_path, self._SCOPE, {}, {}, output_dir=tmp_path,
+            )
+        assert "whatsabi" in {r.tool for r in result.runs}
+
+    def test_skipped_when_node_missing_even_if_npx_present(self, tmp_path: Path):
+        # npx present but node absent → the node shim cannot run, so whatsabi is
+        # skipped (the old `which("npx")` gate would have wrongly run it).
+        def fake_which(name):
+            return name in ("npm", "npx")  # no "node"
+
+        with patch(f"{_BMOD}.which", side_effect=fake_which), \
+             patch(f"{_BMOD}.run", return_value=_FakeResult()):
+            result = run_bytecode_evm_analysis(
+                tmp_path, self._SCOPE, {}, {}, output_dir=tmp_path,
+            )
+        assert "whatsabi" not in {r.tool for r in result.runs}

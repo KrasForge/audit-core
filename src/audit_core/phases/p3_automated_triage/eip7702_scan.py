@@ -24,7 +24,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from ._solparse import line_of as _line_of
+from ._solparse import line_of as _line_of, strip_noncode
 
 # Classic "is this an EOA" idioms — all broken by 7702.
 _TXORIGIN_RE = re.compile(r"tx\.origin\s*==\s*msg\.sender")
@@ -33,10 +33,17 @@ _CODELEN_RE = re.compile(r"\.code\.length\s*==\s*0|\.code\.length\s*>\s*0"
                          r"|0\s*==\s*\w+\.code\.length")
 _ISCONTRACT_RE = re.compile(r"\bisContract\s*\(")
 
-# 7702 / delegation scope markers.
+# 7702 / delegation scope markers. Gate on a *real* 7702 signal only. Bare
+# `delegate`/`authorize` are ordinary voting / access-control / upgradeable
+# terms (ERC20Votes, AccessControl, `initialize()`), so matching them dragged
+# unrelated contracts into 7702 scope and fired a spurious High
+# `unprotected-delegation-init` (plus `redelegation-storage-collision`) on their
+# standard initialisers and state vars — they are deliberately NOT scope
+# markers. `delegateDesignation` is kept: it is a 7702-specific identifier that
+# cannot appear in an ordinary contract. (#1883)
 _DELEGATION_RE = re.compile(
-    r"7702|EIP-?7702|0xef0100|SET_CODE_TX|delegat(?:e|ion)|authoriz(?:e|ation)"
-    r"|setCode|delegateDesignation", re.IGNORECASE)
+    r"7702|EIP-?7702|0xef0100|SET_CODE_TX|setCode|delegateDesignation",
+    re.IGNORECASE)
 
 _FUNC_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
 _INIT_NAMES = ("initialize", "init", "setup", "__init", "reinitialize")
@@ -118,7 +125,13 @@ def _func_bodies(text: str) -> list[tuple[str, str, int]]:
 def find_eip7702_issues(sources: list[tuple[str, str]]) -> list[Eip7702Issue]:
     """Flag EIP-7702 delegated-EOA hazards."""
     issues: list[Eip7702Issue] = []
-    for path, text in sources:
+    for path, raw in sources:
+        # Strip comments + string literals before matching so an EOA idiom or a
+        # 7702 marker parked in a comment/string is not mistaken for live code
+        # (e.g. a `// don't use tx.origin == msg.sender` note wrongly firing
+        # `broken-eoa-check`, or `"...7702..."` faking delegation scope). Offsets
+        # are preserved, so every reported line stays correct. (#1883)
+        text = strip_noncode(raw)
         is_delegation = bool(_DELEGATION_RE.search(text))
 
         # 1. Broken is-EOA checks (all four idioms).

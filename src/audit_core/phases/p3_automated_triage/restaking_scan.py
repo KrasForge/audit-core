@@ -32,7 +32,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from ._solparse import line_of as _line_of
+from ._solparse import line_of as _line_of, strip_noncode
 
 # Recognise restaking / LST-LRT files: EigenLayer-style managers, delegation,
 # withdrawal queue, operator/AVS registration, or an LST rate source.
@@ -48,9 +48,12 @@ _FUNC_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
 
 # -- exchange-rate donation / inflation --------------------------------------
 # A rate built from a pooled-underlying total over a shares total (or reverse),
-# by raw division or mulDiv.
-_RATE_NUM = r"(?:totalUnderlying|totalAssets|totalPooledEther|getTotalPooledEther)"
-_RATE_DEN = r"(?:totalShares|totalSupply)"
+# by raw division or mulDiv. Matched by identifier *stem* so a rate assembled
+# from cached state vars (``reserveUnderlying``, ``_totalPooledEther``,
+# ``issuedShares``, ``storedAssets``) is caught, not only the literal
+# ``totalUnderlying``/``totalShares`` call names. (#1893)
+_RATE_NUM = r"(?:\w*[Uu]nderlying|\w*[Pp]ooledEth\w*|\w*[Aa]ssets)"
+_RATE_DEN = r"(?:\w*[Ss]hares|\w*[Ss]upply)"
 _RATE_MATH_RE = re.compile(
     rf"{_RATE_NUM}\s*(?:\(\s*\))?[^;]*/[^;]*{_RATE_DEN}\s*(?:\(\s*\))?"
     rf"|{_RATE_DEN}\s*(?:\(\s*\))?[^;]*/[^;]*{_RATE_NUM}\s*(?:\(\s*\))?"
@@ -65,6 +68,12 @@ _RATE_MITIGATION_RE = re.compile(
 _ROUNDING_RE = re.compile(
     r"mulDiv|mulDivUp|Rounding\.|Math\.(?:Rounding|mulDiv|ceilDiv)|ceilDiv|roundUp"
     r"|roundDown|\bceil\b|\bfloor\b|\+\s*\w+\s*-\s*1")
+
+# A real division operator: a ``/`` that does not start a ``//`` line or ``/*``
+# block comment. Bodies are matched only after strip_noncode has blanked
+# comments/strings, so a ``//`` note no longer counts as division; the negative
+# lookahead keeps the division test unambiguous regardless. (#1893)
+_DIV_RE = re.compile(r"/(?![/*])")
 
 _SLASH_FNS = ("slash", "slashOperator", "slashShares", "recordSlashing",
               "applySlashing", "executeSlashing")
@@ -94,9 +103,16 @@ _MARK_DONE_RE = re.compile(
 _LST_RATE_READ_RE = re.compile(
     r"\.stEthPerToken\s*\(|\.getPooledEthByShares\s*\(|\.getExchangeRate\s*\("
     r"|\.getRate\s*\(|\.pricePerShare\s*\(|\.exchangeRate\s*\(")
+# A genuine depeg / deviation guard. The bare word ``peg`` and any
+# ``require(...rate...)`` were dropped: they silenced the finding on unrelated
+# tokens or bare non-zero sanity checks (``require(rate > 0)``). The require
+# alternative now only counts a rate *bounded* against a named floor/ceiling
+# (``rate >= minRate``, ``lower <= rate``), not merely mentioned. (#1893)
 _DEPEG_GUARD_RE = re.compile(
-    r"depeg|deviation|MAX_DEVIATION|minRate|maxRate|\bpeg\b|priceBound"
-    r"|require\s*\([^;]*\brate\b|staleness|lowerBound|upperBound")
+    r"depeg|deviation|MAX_DEVIATION|minRate|maxRate|priceBound"
+    r"|staleness|lowerBound|upperBound"
+    r"|require\s*\([^;{}]*\brate\w*\b\s*(?:<=?|>=?)\s*[A-Za-z_]"
+    r"|require\s*\([^;{}]*[A-Za-z_]\w*\s*(?:<=?|>=?)\s*\brate\w*\b")
 
 
 @dataclass(frozen=True)
@@ -151,7 +167,15 @@ def find_restaking_issues(
 ) -> list[RestakingIssue]:
     """Flag restaking / LST-LRT hazards in restaking-like files."""
     issues: list[RestakingIssue] = []
-    for path, text in sources:
+    for path, raw in sources:
+        # Strip comments + string literals before matching so a ``//`` note or a
+        # string literal cannot masquerade as code: every ``//`` line comment
+        # contains a ``/``, so the old ``"/" in body`` division test fired on any
+        # commented ``slash``/``undelegate`` body (a false positive), and a
+        # ``"depeg"`` message string could be read as a guard. strip_noncode
+        # blanks each span to same-length spaces, so every offset — and hence the
+        # line math below — stays correct. (#1893)
+        text = strip_noncode(raw)
         if not _is_restaking(text):
             continue
 
@@ -191,25 +215,23 @@ def find_restaking_issues(
                     "draining the strategy"))
 
             # 3. Slashing accounting: loss computed by division, no rounding.
-            if name in _SLASH_FNS and "/" in body \
+            if name in _SLASH_FNS and (slash_div := _DIV_RE.search(body)) \
                     and not _ROUNDING_RE.search(body):
-                slash_div = body.find("/")
                 issues.append(RestakingIssue(
                     "slashing-accounting", path,
-                    line + body.count("\n", 0, slash_div),
+                    line + body.count("\n", 0, slash_div.start()),
                     f"function {name}",
                     f"{name} computes the slashing loss by raw division with no "
                     "explicit rounding; rounding under slashing leaks value or "
                     "fails to socialise the loss cleanly across the pool"))
 
             # 4. Delegation / undelegation share math without explicit rounding.
-            if name in _UNDELEGATE_FNS and "/" in body \
+            if name in _UNDELEGATE_FNS and (share_div := _DIV_RE.search(body)) \
                     and not _ROUNDING_RE.search(body) \
                     and re.search(r"\bshares?\b", body):
-                share_div = body.find("/")
                 issues.append(RestakingIssue(
                     "delegation-share-math", path,
-                    line + body.count("\n", 0, share_div),
+                    line + body.count("\n", 0, share_div.start()),
                     f"function {name}",
                     f"{name} converts delegated shares to underlying with a raw "
                     "division and no explicit rounding direction; rounding in the "

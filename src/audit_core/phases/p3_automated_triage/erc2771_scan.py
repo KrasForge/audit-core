@@ -30,6 +30,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from ._solparse import strip_noncode
+
 _FUNC_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
 
 # Only scan files that touch the ERC-2771 surface: a forwarder concept, or an
@@ -65,6 +67,57 @@ _DECL_PREFIX_RE = re.compile(
     r"\s+(?:memory\s+|storage\s+|calldata\s+)?$")
 
 _OVERRIDE_FN = ("_msgSender", "_msgData")
+
+# On an upgradeable contract the trusted forwarder is set in the initialiser
+# (there is no constructor), so an initialiser set is the
+# effectively-immutable-after-init pattern, not a live post-deploy setter — it is
+# treated as acceptable, mirroring how a constructor set stays quiet. (#1887)
+#
+# The decisive signal for "this runs exactly once" is the OZ Initializable
+# modifier (`initializer`, or `reinitializer(N)`) on the function header — NOT
+# the function's name. The earlier name-prefix carve-out (a `startswith` over
+# `initialize`/`init`/`setup`/...) silently swallowed ordinary runtime setters
+# whose name merely *starts with* an init word (`initForwarder`, `setupRelay`,
+# `initiateSwap`) and, worse, an *unprotected* `initialize()` with no modifier —
+# a public setter anyone can call to reset the forwarder — hiding a real
+# erc2771-mutable-forwarder hazard (a false negative). Requiring the modifier is
+# what keeps those firing while a genuinely-guarded initialiser (whatever its
+# name) stays quiet, preserving the #1887 fix.
+_INIT_MODIFIER_RE = re.compile(r"\b(?:reinitializer|initializer)\b")
+
+
+def _signature_modifiers(unit: str) -> str:
+    """The modifier region of a function *unit* (its full text): the slice
+    between the parameter list's closing ``)`` and the body-opening ``{`` (e.g.
+    ``external initializer``). Isolating it means an ``initializer`` token in a
+    parameter name, the return clause, the body, or the function's own name is
+    never mistaken for the modifier."""
+    open_paren = unit.find("(")
+    if open_paren == -1:
+        return ""
+    depth = 0
+    k = open_paren
+    n = len(unit)
+    while k < n:
+        c = unit[k]
+        if c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if depth == 0:
+                break
+        k += 1
+    brace = unit.find("{", k)
+    return unit[k + 1:brace] if brace != -1 else unit[k + 1:]
+
+
+def _is_initializer(unit: str) -> bool:
+    """True only for a genuine one-time initialiser: the function *unit* carries
+    an OZ ``initializer`` / ``reinitializer`` modifier. A matching *name* alone is
+    deliberately not enough — an unprotected ``initialize`` with no modifier is a
+    live post-deploy setter, and names like ``initiateSwap`` / ``setupRelay``
+    merely start with an init word."""
+    return bool(_INIT_MODIFIER_RE.search(_signature_modifiers(unit)))
 
 
 @dataclass(frozen=True)
@@ -114,7 +167,14 @@ def _func_units(text: str) -> list[tuple[str, str, int]]:
 def find_erc2771_issues(sources: list[tuple[str, str]]) -> list[Erc2771Issue]:
     """Flag ERC-2771 trusted-forwarder context-spoofing hazards."""
     issues: list[Erc2771Issue] = []
-    for path, text in sources:
+    for path, raw in sources:
+        # Strip comments + string literals before matching so a forwarder
+        # assignment, a `msg.sender ==` gate, or an ERC-2771 scope marker parked
+        # in a comment/string is not mistaken for live code (e.g. a
+        # `// forwarder = x` note wrongly firing the High
+        # `erc2771-mutable-forwarder`). Offsets are preserved, so every reported
+        # line stays correct. (#1887)
+        text = strip_noncode(raw)
         if not _SCOPE_RE.search(text):
             continue
 
@@ -142,8 +202,15 @@ def find_erc2771_issues(sources: list[tuple[str, str]]) -> list[Erc2771Issue]:
             # 2. Settable/over-trusted forwarder: a non-constructor function
             #    assigns the trusted-forwarder address (constructors are not
             #    matched by _FUNC_RE, so an `immutable` set only in the
-            #    constructor stays quiet).
-            for am in _FORWARDER_ASSIGN_RE.finditer(body):
+            #    constructor stays quiet). A set inside a genuine one-time
+            #    initialiser — one carrying an OZ `initializer`/`reinitializer`
+            #    modifier — is the effectively-immutable-after-init pattern, not a
+            #    live post-deploy setter, so it is likewise treated as acceptable
+            #    and does not fire this shape. An init-*looking* name with no such
+            #    modifier (an unprotected `initialize`, or a runtime setter like
+            #    `initForwarder`/`setupRelay`) is NOT carved out. (#1887)
+            for am in (() if _is_initializer(body)
+                       else _FORWARDER_ASSIGN_RE.finditer(body)):
                 if _DECL_PREFIX_RE.search(body[max(0, am.start(1) - 60):
                                                am.start(1)]):
                     continue  # a local declaration, not a state write

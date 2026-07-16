@@ -144,6 +144,48 @@ contract FiatTokenV2 {
 """
 
 
+# Bad impl: consumes the nonce but never checks the validity window; a NatSpec
+# comment contains the English word "now", which the raw \bnow\b alias matched —
+# suppressing erc3009-missing-validity-window until comments are stripped. (#1888)
+BAD_IMPL_NOW_IN_COMMENT = """
+contract Token3009NowComment {
+    mapping(address => mapping(bytes32 => bool)) public authorizationState;
+    function transferWithAuthorization(
+        address from, address to, uint256 value,
+        uint256 validAfter, uint256 validBefore, bytes32 nonce,
+        uint8 v, bytes32 r, bytes32 s
+    ) external {
+        // once submitted the authorization is now valid and permanent
+        require(!authorizationState[from][nonce], "auth used");
+        authorizationState[from][nonce] = true;
+        address signer = ecrecover(_digest(from, to, value), v, r, s);
+        require(signer == from, "bad sig");
+        _transfer(from, to, value);
+    }
+}
+"""
+
+# Bad impl: enforces the window but never consumes the nonce; a comment mentions
+# authorizationState / nonces[, which the raw _NONCE_CONSUME_RE matched —
+# suppressing erc3009-auth-not-consumed until comments are stripped. (#1888)
+BAD_IMPL_AUTHSTATE_IN_COMMENT = """
+contract Token3009AuthComment {
+    function transferWithAuthorization(
+        address from, address to, uint256 value,
+        uint256 validAfter, uint256 validBefore, bytes32 nonce,
+        uint8 v, bytes32 r, bytes32 s
+    ) external {
+        // a production token would record authorizationState / nonces[nonce] here
+        require(block.timestamp > validAfter, "not yet valid");
+        require(block.timestamp < validBefore, "expired");
+        address signer = ecrecover(_digest(from, to, value), v, r, s);
+        require(signer == from, "bad sig");
+        _transfer(from, to, value);
+    }
+}
+"""
+
+
 def _shapes(src: str) -> set[str]:
     return {i.shape for i in find_erc3009_issues([("C.sol", src)])}
 
@@ -164,6 +206,24 @@ def test_now_alias_satisfies_validity_window():
     # #1076: USDC (FiatTokenV2, solc 0.6) enforces the window via the `now`
     # alias, not block.timestamp — it must not be flagged as missing.
     assert "erc3009-missing-validity-window" not in _shapes(GOOD_IMPL_NOW)
+
+
+def test_now_in_comment_still_flags_missing_window():
+    # #1888: the English word "now" in a NatSpec comment must not satisfy the
+    # `\bnow\b` validity alias — the impl still never checks the window.
+    shapes = _shapes(BAD_IMPL_NOW_IN_COMMENT)
+    assert "erc3009-missing-validity-window" in shapes
+    # the mapping write is real code, so the nonce IS consumed here.
+    assert "erc3009-auth-not-consumed" not in shapes
+
+
+def test_authstate_in_comment_still_flags_not_consumed():
+    # #1888: a comment mentioning authorizationState / nonces[ must not satisfy
+    # the nonce-consume check — the impl still never records the used auth.
+    shapes = _shapes(BAD_IMPL_AUTHSTATE_IN_COMMENT)
+    assert "erc3009-auth-not-consumed" in shapes
+    # block.timestamp is real code, so the window IS enforced here.
+    assert "erc3009-missing-validity-window" not in shapes
 
 
 def test_good_integrator_quiet():

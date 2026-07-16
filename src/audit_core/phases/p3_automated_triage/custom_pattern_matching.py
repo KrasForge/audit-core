@@ -19,6 +19,11 @@ from audit_core.models import (
     StaticAnalysisFinding,
     StaticAnalysisRun,
 )
+from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
+    _as_dict,
+    _as_str,
+    _normalize_severity,
+)
 from audit_core.runner import log, run, save_raw, which
 
 PHASE = "3.1.2"
@@ -95,17 +100,20 @@ def parse_sarif(raw: str) -> list[StaticAnalysisFinding]:
 
             # Severity: result level, else rule default level, else security-severity.
             level = result.get("level")
+            dc_level = _as_dict(rule.get("defaultConfiguration")).get("level")
             severity = _SARIF_LEVEL_MAP.get(level) if level else None
             if severity is None:
-                dc_level = rule.get("defaultConfiguration", {}).get("level")
                 severity = _SARIF_LEVEL_MAP.get(dc_level) if dc_level else None
             if severity is None:
                 severity = (_severity_from_score(rule.get("properties"))
                             or _severity_from_score(result.get("properties")))
             if severity is None:
                 severity = "Medium"
+            # #1030 traceability: retain the native SARIF level label (result
+            # level, else the rule's default). Score-only results have no label.
+            raw_sev = _as_str(level) or _as_str(dc_level)
 
-            message = result.get("message", {}).get("text", "")
+            message = _as_str(_as_dict(result.get("message")).get("text"))
             file_path = ""
             line_no = 0
             locations = result.get("locations", [])
@@ -116,6 +124,7 @@ def parse_sarif(raw: str) -> list[StaticAnalysisFinding]:
             findings.append(StaticAnalysisFinding(
                 detector=rule_id or tool_name,
                 severity=severity,
+                rawSeverity=raw_sev,
                 file=file_path,
                 line=line_no,
                 description=message[:500],
@@ -151,7 +160,7 @@ CATEGORY_TRIGGERS: dict[str, set[str]] = {
     },
     "signature": {
         "permit", "meta-tx", "gasless", "eip712", "eip2612",
-        "signature-replay", "signature-mallability", "ecrecover",
+        "signature-replay", "signature-malleability", "ecrecover",
     },
     "zk": {
         "zk", "zk-snark", "zk-stark", "plonk", "groth16", "circom",
@@ -161,6 +170,15 @@ CATEGORY_TRIGGERS: dict[str, set[str]] = {
     "defi-math": {
         "amm", "dex", "lending", "yield", "staking",
         "rounding", "precision-loss", "first-depositor",
+    },
+    "mev-ordering": {
+        # fingerprint.category / tags
+        "mev", "mev-ordering", "amm", "dex", "router", "swap",
+        # dependency types
+        "uniswap", "uniswap-v2", "uniswap-v3", "sushiswap", "1inch",
+        # bug classes / families
+        "front-running", "frontrunning", "sandwich", "slippage",
+        "missing-slippage", "unprotected-deadline", "deadline", "ordering",
     },
     "evm-edge": {
         "proxy", "upgradeable", "diamond", "transient-storage",
@@ -223,7 +241,88 @@ CATEGORY_TRIGGERS: dict[str, set[str]] = {
 CATEGORY_SLITHER_DETECTORS: dict[str, list[str]] = {
     "emergency": ["audit-core-dual-path-conflict"],
     "bridge": ["audit-core-sliding-window-rate-limit"],
+    "read-only-reentrancy": ["audit-core-read-only-reentrancy"],
+    "accumulation": ["audit-core-unsynced-accumulator"],
+    "flash-loan": ["audit-core-callback-auth"],
 }
+
+
+# ── cross-source finding identity (#1935 dedup) ────────────────────────────
+#
+# A semgrep rule / custom-slither detector and its offline Python ``*_scan``
+# pass frequently flag the *same* bug at the *same* site. Once both fold into
+# ``static-analysis.json`` they double-emit, and triage/severity then count one
+# root cause several times. The cross-source dedup in ``triage_workflow`` keys on
+# ``(file, line-window, canonical-shape)``; this map resolves a detector's raw
+# name — a semgrep ``check_id`` or a slither ``ARGUMENT`` — onto the canonical
+# *shape* string the Python floor already uses, so the two collapse. A detector
+# whose raw name is already the shape (the Python floor, and the semgrep rules
+# whose ``id`` equals their ``metadata.shape``) needs no entry: it maps to
+# itself. Bug-class is deliberately NOT the key — class ``11.1`` alone covers
+# three unrelated bugs, so only the finer shape is safe to merge on.
+CROSS_SOURCE_SHAPE: dict[str, str] = {
+    # ── mev-ordering semgrep rule-ids → mev_scan shapes ──
+    "mev-missing-slippage-literal-zero": "missing-slippage",
+    "mev-unprotected-deadline": "unprotected-deadline",
+    # ── dos-griefing semgrep → dos_scan ──
+    "dos-external-call-in-loop": "call-in-loop",
+    # ── access-control input-validation semgrep → validation_scan ──
+    # The constructor variant carries a distinct id but the same floor shape.
+    "missing-zero-address-check-constructor": "missing-zero-address-check",
+    # ── bridge crosschain semgrep rule-ids → bridge_scan shapes ──
+    "crosschain-receive-untrusted-remote": "untrusted-remote",
+    "crosschain-blocking-receive-no-isolation": "blocking-receive",
+    "layerzero-v2-unverified-peer": "layerzero-unverified-peer",
+    "ccip-unverified-source": "ccip-unverified-source",
+    "wormhole-unverified-emitter": "wormhole-unverified-emitter",
+    "wormhole-vaa-replay": "wormhole-vaa-replay",
+    "hyperlane-unverified-origin": "hyperlane-unverified-origin",
+    # ── shipped signature-chain-binding rule-ids → signature_replay ──
+    "ecdsa-missing-chainid-in-hash": "missing-chainid",
+    "ecrecover-missing-chainid-in-hash": "missing-chainid",
+    "ecdsa-encodepacked-missing-chainid": "missing-chainid",
+    # ── shipped replay-no-nonce-tracking rule-ids → signature_replay ──
+    "bridge-receive-no-nonce-write": "missing-nonce",
+    "bridge-receive-no-bytes32-nonce-write": "missing-nonce",
+    # ── custom-slither ARGUMENTs → Python-floor shape family ──
+    # A slither detector tags every finding with its ARGUMENT, so a multi-shape
+    # detector maps to one family; the sibling Python shapes map to the same
+    # family so the compile-gated slither finding collapses onto the floor.
+    "audit-core-read-only-reentrancy": "read-only-reentrancy",
+    "audit-core-callback-auth": "callback-auth",
+    "unauthenticated-callback": "callback-auth",
+    "unverified-flashloan-initiator": "callback-auth",
+    "audit-core-unsynced-accumulator": "unsynced-accumulator",
+    "unsynced-reward-accrual": "unsynced-accumulator",
+    "unsynced-interest-accrual": "unsynced-accumulator",
+    "unsynced-reward-claim": "unsynced-accumulator",
+}
+
+#: Which source layer wins when a cross-source pair collapses, keyed by
+#: canonical shape. Default is the offline Python floor (always present, richest
+#: metadata). The compile-gated dataflow shapes prefer the slither complement —
+#: it reasons over a real CFG / call graph, so when the target *does* compile its
+#: verdict is the sounder one. Shapes absent here fall back to ``"floor"``.
+CROSS_SOURCE_AUTHORITY: dict[str, str] = {
+    "read-only-reentrancy": "complement",
+    "callback-auth": "complement",
+    "unsynced-accumulator": "complement",
+}
+
+
+def canonical_shape(detector: str) -> str:
+    """Resolve a detector / semgrep rule-id / slither ARGUMENT to its shape.
+
+    Returns the canonical Python-floor shape when the raw name is a known
+    cross-source complement, else the raw name unchanged (Python-floor detectors
+    and semgrep rules whose id already equals their shape are their own shape).
+    """
+    return CROSS_SOURCE_SHAPE.get(detector, detector)
+
+
+def cross_source_authority(shape: str) -> str:
+    """Return ``"floor"`` or ``"complement"`` — the winning layer for *shape*."""
+    return CROSS_SOURCE_AUTHORITY.get(shape, "floor")
 
 #: Default semgrep rules base directory.
 DEFAULT_SEMGREP_RULES_DIR = os.path.expanduser("~/semgrep-rules")
@@ -328,13 +427,21 @@ def _parse_semgrep_json(raw: str) -> list[StaticAnalysisFinding]:
     except (json.JSONDecodeError, TypeError):
         return findings
 
-    for r in data.get("results", []):
+    if not isinstance(data, dict):
+        return findings
+
+    for r in data.get("results") or []:
+        if not isinstance(r, dict):
+            continue
+        extra = _as_dict(r.get("extra"))
+        raw_sev = extra.get("severity", "")
         findings.append(StaticAnalysisFinding(
             detector=r.get("check_id", ""),
-            severity=r.get("extra", {}).get("severity", ""),
+            severity=_normalize_severity("semgrep", raw_sev),
+            rawSeverity=raw_sev,
             file=r.get("path", ""),
-            line=r.get("start", {}).get("line", 0),
-            description=r.get("extra", {}).get("message", "")[:500],
+            line=_as_dict(r.get("start")).get("line", 0),
+            description=_as_str(extra.get("message"))[:500],
             confidence="",
         ))
     return findings
@@ -379,26 +486,30 @@ def _parse_slither_json(raw: str) -> list[StaticAnalysisFinding]:
         return findings
 
     if isinstance(data, dict):
-        detectors = data.get("results", {}).get("detectors", [])
+        detectors = _as_dict(data.get("results")).get("detectors") or []
     elif isinstance(data, list):
         detectors = data
     else:
         return findings
 
     for det in detectors:
-        desc = det.get("description", "").strip()
-        elements = det.get("elements", [])
+        if not isinstance(det, dict):
+            continue
+        desc = _as_str(det.get("description")).strip()
+        elements = det.get("elements") or []
         src_file = ""
         src_line = 0
         if elements:
-            src_map = elements[0].get("source_mapping", {})
+            src_map = _as_dict(elements[0].get("source_mapping") if isinstance(elements[0], dict) else None)
             src_file = src_map.get("filename_relative", "")
-            lines = src_map.get("lines", [])
+            lines = src_map.get("lines") or []
             if lines:
                 src_line = lines[0]
+        raw_sev = det.get("impact", "")
         findings.append(StaticAnalysisFinding(
             detector=det.get("check", ""),
-            severity=det.get("impact", ""),
+            severity=_normalize_severity("slither", raw_sev),
+            rawSeverity=raw_sev,
             file=src_file,
             line=src_line,
             description=desc[:500],

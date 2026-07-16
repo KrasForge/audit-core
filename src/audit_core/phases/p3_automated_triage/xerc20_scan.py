@@ -20,6 +20,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from ._solparse import strip_noncode
+
 _FUNC_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
 
 # xERC20 / ERC-7802 scope markers.
@@ -31,11 +33,14 @@ _XERC20_RE = re.compile(
 _XERC20_LIMIT_SCOPE_RE = re.compile(
     r"xERC20|ERC-?7281|IXERC20|mintingLimit|burningLimit|mintingCurrentLimitOf")
 
-# Per-bridge rate-limit consumption inside a mint/burn.
+# Per-bridge rate-limit consumption inside a mint/burn. Only the specific
+# xERC20 limit-API tokens count: a bare ``\blimit`` alternative would swallow any
+# unrelated occurrence of "limit" (``gasLimit``, ``limitOrder``, a revert string,
+# a comment) and silently disable the mint-rate-limit check.
 _LIMIT_USE_RE = re.compile(
     r"_useMinterLimits|_useLimits|_useMinterLimit|_useBurnerLimit"
     r"|mintingCurrentLimitOf|burningCurrentLimitOf|currentLimit|usedLimit"
-    r"|mintingMaxLimitOf|_changeMinterLimit|\blimit", re.IGNORECASE)
+    r"|mintingMaxLimitOf|_changeMinterLimit", re.IGNORECASE)
 
 # A caller-authorisation gate.
 _AUTH_RE = re.compile(
@@ -94,6 +99,12 @@ def find_xerc20_issues(sources: list[tuple[str, str]]) -> list[XErc20Issue]:
     """Flag xERC20 / ERC-7802 crosschain-token hazards."""
     issues: list[XErc20Issue] = []
     for path, text in sources:
+        # Strip comments / string literals first so a limit-API or auth token
+        # that appears only in a comment or a revert string cannot suppress the
+        # matching finding (a false negative). strip_noncode blanks each span to
+        # same-length spaces, so every offset — and the line math below — is
+        # unchanged.
+        text = strip_noncode(text)
         if not _XERC20_RE.search(text):
             continue
         is_xerc20 = bool(_XERC20_LIMIT_SCOPE_RE.search(text))

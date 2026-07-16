@@ -299,6 +299,85 @@ contract CErc20 {
 }
 """
 
+# Delegating wrapper where the *helper* carries the sync modifier (not the
+# entry): deposit delegates to _deposit which runs updatePool as a modifier
+# before the balance write. Cross-function inlining must preserve the helper's
+# modifier, so the flow syncs-before-mutates and stays silent.
+HELPER_MODIFIER_REWARD = """
+contract Farm {
+    struct UserInfo { uint256 amount; }
+    mapping(address => UserInfo) public userInfo;
+    uint256 public accRewardPerShare;
+    modifier updatePool() { accRewardPerShare += 1; _; }
+    function deposit(uint256 amt) external { _deposit(amt); }
+    function _deposit(uint256 amt) internal updatePool {
+        userInfo[msg.sender].amount += amt;
+    }
+}
+"""
+
+# Same shape, modifier taking arguments — the sentinel must survive the
+# parenthesised modifier call, not just a bare modifier name.
+HELPER_MODIFIER_REWARD_ARGS = """
+contract StakingRewards {
+    uint256 public rewardPerTokenStored;
+    mapping(address => uint256) private _balances;
+    uint256 private _totalSupply;
+    modifier updateReward(address a) { rewardPerTokenStored = 1; _; }
+    function stake(uint256 amount) external { _stake(amount); }
+    function _stake(uint256 amount) internal updateReward(msg.sender) {
+        _totalSupply = _totalSupply + amount;
+        _balances[msg.sender] = _balances[msg.sender] + amount;
+    }
+}
+"""
+
+# Lending twin: redeem delegates to _redeem which carries the accrueInterest
+# modifier, so the interest index is synced before the balance mutation.
+HELPER_MODIFIER_LEND = """
+contract CErc20 {
+    uint256 public borrowIndex;
+    mapping(address => uint256) public accountTokens;
+    modifier accrueInterest() { borrowIndex += 1; _; }
+    function redeem(uint256 tokens) external { _redeem(tokens); }
+    function _redeem(uint256 tokens) internal accrueInterest {
+        accountTokens[msg.sender] -= tokens;
+    }
+}
+"""
+
+# Claim twin: getReward delegates to a helper that reads the owed amount but
+# carries the updateReward modifier, so the accumulator is synced first.
+HELPER_MODIFIER_CLAIM = """
+contract StakingRewards {
+    uint256 public rewardPerTokenStored;
+    mapping(address => uint256) public rewards;
+    modifier updateReward() { rewardPerTokenStored = 1; _; }
+    function getReward() public { _payReward(); }
+    function _payReward() internal updateReward {
+        uint256 reward = rewards[msg.sender];
+        rewards[msg.sender] = 0;
+    }
+}
+"""
+
+# Guard against the sentinel over-silencing: the helper carries a *non-sync*
+# modifier (nonReentrant) and nothing in the flow ever syncs, so the unsynced
+# mutation must still be flagged.
+HELPER_NONSYNC_MODIFIER_UNSYNCED = """
+contract Farm {
+    struct UserInfo { uint256 amount; }
+    mapping(address => UserInfo) public userInfo;
+    uint256 public accRewardPerShare;
+    function updatePool() public { accRewardPerShare += 1; }
+    modifier nonReentrant() { _; }
+    function deposit(uint256 amt) external { _deposit(amt); }
+    function _deposit(uint256 amt) internal nonReentrant {
+        userInfo[msg.sender].amount += amt;
+    }
+}
+"""
+
 # A plain ERC-20: no accumulator and no sync routine, so the fingerprint gate
 # keeps it silent even though transfer mutates _balances.
 PLAIN_ERC20 = """
@@ -408,6 +487,33 @@ contract MasterChef {
 """
         dets = {f.detector for f in scan_findings([("s.sol", src)])}
         assert dets == {"unsynced-reward-accrual"}
+
+
+class TestHelperCarriesModifier:
+    """Regression: cross-function inlining must not drop a sync *modifier* that
+    lives on the delegated helper's signature (issue: helper-modifier FP)."""
+
+    def test_reward_helper_modifier_is_silent(self):
+        # deposit -> _deposit() internal updatePool: synced via the helper's
+        # modifier; before the fix this false-positived as unsynced-reward-accrual.
+        assert find_accrual_issues([("f.sol", HELPER_MODIFIER_REWARD)]) == []
+
+    def test_reward_helper_modifier_with_args_is_silent(self):
+        assert find_accrual_issues([("s.sol", HELPER_MODIFIER_REWARD_ARGS)]) == []
+
+    def test_lend_helper_modifier_is_silent(self):
+        assert find_accrual_issues([("c.sol", HELPER_MODIFIER_LEND)]) == []
+
+    def test_claim_helper_modifier_is_silent(self):
+        assert find_accrual_issues([("s.sol", HELPER_MODIFIER_CLAIM)]) == []
+
+    def test_nonsync_helper_modifier_still_flags(self):
+        # A non-sync modifier on the helper must NOT silence a genuinely unsynced
+        # mutation — the sentinel is specific to the sync routine.
+        issues = find_accrual_issues([("f.sol", HELPER_NONSYNC_MODIFIER_UNSYNCED)])
+        assert len(issues) == 1
+        assert issues[0].shape == "unsynced-reward-accrual"
+        assert issues[0].snippet == "deposit(...)"
 
 
 class TestFold:

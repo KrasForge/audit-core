@@ -8,7 +8,10 @@ import sys
 from pathlib import Path
 
 from audit_core.cli import main
-from audit_core.phases.p3_automated_triage.vyper_scan import find_vyper_issues
+from audit_core.phases.p3_automated_triage.vyper_scan import (
+    find_vyper_issues,
+    scan_findings,
+)
 
 # Pinned to a version in the @nonreentrant advisory range (0.2.15-0.3.0).
 BAD_VERSION = """# @version 0.3.0
@@ -20,6 +23,24 @@ def withdraw():
 """
 
 BAD_VERSION_PRAGMA = "# pragma version 0.2.16\n"
+
+# Same known-bad pin, but the contract applies NO @nonreentrant guard, so the
+# load-bearing @nonreentrant miscompilation cannot apply to it.
+BAD_VERSION_NO_LOCK = """# @version 0.3.0
+
+@external
+def withdraw():
+    pass
+"""
+
+# A @nonreentrant mention that only lives in a `#` comment is not a real guard.
+BAD_VERSION_LOCK_IN_COMMENT = """# @version 0.3.0
+# TODO: add @nonreentrant("lock") before mainnet
+
+@external
+def withdraw():
+    pass
+"""
 
 # Floating / unpinned version pragmas.
 FLOATING_CARET = "# @version ^0.3.0\n"
@@ -58,6 +79,60 @@ def test_floating_tilde_flagged():
 def test_pinned_clean_quiet():
     assert _shapes(GOOD_PINNED) == set()
     assert _shapes(GOOD_PINNED_NEW) == set()
+
+
+def _known_bad(src: str):
+    return next(
+        i for i in find_vyper_issues([("C.vy", src)])
+        if i.shape == "vyper-known-bad-version")
+
+
+def test_known_bad_with_lock_keeps_high_confidence_and_specific_rationale():
+    # BAD_VERSION applies a real @nonreentrant("lock") guard.
+    issue = _known_bad(BAD_VERSION)
+    assert issue.confidence == "high"
+    assert "@nonreentrant" in issue.rationale
+    # It attributes the exposure to *this* contract's guard.
+    assert "may not hold" in issue.rationale
+
+
+def test_known_bad_without_lock_lowers_confidence():
+    # Regression for #1879: a bad-version pin with no @nonreentrant guard used
+    # to fire at "high" confidence blaming the reentrancy-lock miscompilation.
+    issue = _known_bad(BAD_VERSION_NO_LOCK)
+    assert issue.confidence == "medium"
+
+
+def test_known_bad_without_lock_does_not_overclaim_guard():
+    issue = _known_bad(BAD_VERSION_NO_LOCK)
+    # Must not claim this contract's guard fails when it has no guard.
+    assert "may not hold" not in issue.rationale
+    assert "no @nonreentrant guard" in issue.rationale
+
+
+def test_nonreentrant_only_in_comment_is_not_a_lock():
+    # A @nonreentrant appearing only inside a `#` comment must not upgrade the
+    # advisory to the high-confidence guard-specific rationale.
+    issue = _known_bad(BAD_VERSION_LOCK_IN_COMMENT)
+    assert issue.confidence == "medium"
+    assert "no @nonreentrant guard" in issue.rationale
+
+
+def test_scan_findings_confidence_tracks_lock_presence():
+    with_lock = scan_findings([("A.vy", BAD_VERSION)])
+    without_lock = scan_findings([("B.vy", BAD_VERSION_NO_LOCK)])
+    wl = next(f for f in with_lock if f.detector == "vyper-known-bad-version")
+    wol = next(f for f in without_lock if f.detector == "vyper-known-bad-version")
+    assert wl.confidence == "high"
+    assert wol.confidence == "medium"
+    # Severity is unchanged by the lock gating.
+    assert wl.severity == wol.severity == "medium"
+
+
+def test_floating_confidence_unchanged():
+    findings = scan_findings([("C.vy", FLOATING_CARET)])
+    f = next(x for x in findings if x.detector == "vyper-floating-version")
+    assert f.confidence == "high"
 
 
 def _repo(tmp_path: Path) -> Path:

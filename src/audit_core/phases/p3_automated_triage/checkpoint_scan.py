@@ -23,6 +23,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from ._solparse import strip_noncode
+
 _FUNC_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
 
 # -- 10.6 checkpoint binary-search off-by-one --------------------------------
@@ -67,9 +69,22 @@ _VOTES_SCOPE_RE = re.compile(
 _MOVE_MACHINERY_RE = re.compile(
     r"_moveVotingPower|_moveDelegateVotes|_transferVotingUnits"
     r"|_writeCheckpoint|\bcheckpoints\b")
+# The contract implements votes accounting *itself* — a real move / checkpoint
+# writer, not merely a `checkpoints`-named member (which a thin subclass can hold
+# while deferring the actual move to a votes-aware super). Distinguishes the
+# votes implementer that must move-on-transfer from the subclass that inherits it.
+_OWN_MACHINERY_RE = re.compile(
+    r"_moveVotingPower|_moveDelegateVotes|_transferVotingUnits|_writeCheckpoint")
 # The move-on-transfer call itself.
 _MOVE_CALL_RE = re.compile(
     r"_moveVotingPower|_moveDelegateVotes|_transferVotingUnits")
+# A subclass that defers the vote-move to a votes-aware parent by chaining into
+# `super._update` / `super._afterTokenTransfer` (OZ v5's required
+# `override(ERC20, ERC20Votes)` hook chains to `ERC20Votes._update`, which moves
+# the delegated voting power). Counts as the move only when the file does not
+# implement its own move machinery.
+_SUPER_MOVE_CALL_RE = re.compile(
+    r"\bsuper\s*\.\s*(?:_update|_afterTokenTransfer)\b")
 # A delegation entry point is defined (for the "delegation defined but no hook"
 # case).
 _DELEGATE_DEF_RE = re.compile(r"\bfunction\s+_?delegate(?:BySig)?\s*\(")
@@ -146,13 +161,21 @@ def _binary_search_divergence(body: str) -> str | None:
 def find_checkpoint_issues(sources: list[tuple[str, str]]) -> list[CheckpointIssue]:
     """Flag checkpoint binary-search off-by-ones and unmoved delegation."""
     issues: list[CheckpointIssue] = []
-    for path, text in sources:
+    for path, raw in sources:
+        # Blank comments / string literals (offsets preserved) so a `>= blockNumber`
+        # in a comment can't trip `_NONSTRICT_CMP_RE`, and a `super._update` in a
+        # doc-comment can't masquerade as a real deferral.
+        text = strip_noncode(raw)
         ckpt_scope = bool(_CKPT_SCOPE_RE.search(text))
         votes_scope = bool(_VOTES_SCOPE_RE.search(text))
         if not (ckpt_scope or votes_scope):
             continue
 
         has_machinery = bool(_MOVE_MACHINERY_RE.search(text))
+        # The file implements votes accounting itself (a real move / checkpoint
+        # writer), rather than only holding a `checkpoints`-named member while
+        # deferring the move to a votes-aware super.
+        implements_votes = bool(_OWN_MACHINERY_RE.search(text))
         has_hook_def = bool(_HOOK_DEF_RE.search(text))
 
         for name, body, line in _func_bodies(text):
@@ -169,9 +192,16 @@ def find_checkpoint_issues(sources: list[tuple[str, str]]) -> list[CheckpointIss
                         "upper-lookup (strict `>`, `low = mid + 1`, `high = mid`, "
                         "`high == 0 ? 0 : ...`)"))
 
-            # 10.8a overrides a transfer hook but never moves voting power.
+            # 10.8a overrides a transfer hook but never moves voting power. A thin
+            # subclass whose hook only chains `super._update` /
+            # `super._afterTokenTransfer` defers the move to a votes-aware parent
+            # (unless it implements its own move machinery, in which case the hook
+            # must call it) — that is not a finding.
+            defers_to_super = (bool(_SUPER_MOVE_CALL_RE.search(body))
+                               and not implements_votes)
             if (votes_scope and has_machinery and name in _HOOK_NAMES
-                    and not _MOVE_CALL_RE.search(body)):
+                    and not _MOVE_CALL_RE.search(body)
+                    and not defers_to_super):
                 issues.append(CheckpointIssue(
                     "delegation-not-moved-on-transfer", path, line,
                     f"function {name}",
@@ -182,7 +212,10 @@ def find_checkpoint_issues(sources: list[tuple[str, str]]) -> list[CheckpointIss
                     "delegated voting power on every transfer"))
 
         # 10.8b delegation is defined but there is no move-on-transfer hook at all.
-        if (votes_scope and has_machinery and _DELEGATE_DEF_RE.search(text)
+        # Requires the file to implement its own votes machinery: a thin subclass
+        # that merely holds a `checkpoints` member defers the hook to a votes-aware
+        # parent and is not a finding.
+        if (votes_scope and implements_votes and _DELEGATE_DEF_RE.search(text)
                 and not has_hook_def
                 and not _has_move_in_hook(text)):
             m = _DELEGATE_DEF_RE.search(text)

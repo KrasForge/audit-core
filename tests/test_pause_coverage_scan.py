@@ -158,3 +158,121 @@ class TestFold:
             None, scan_findings([("m.sol", WITHDRAW_UNGUARDED)]))
         run = next(r for r in data["runs"] if r["tool"] == "pause-coverage-scan")
         assert run["findings"]
+
+
+# ── delegated value moves (internal-helper resolution) ─────────────────────
+
+# The public entrypoint holds no ``.transfer`` of its own — it delegates to an
+# internal ``_withdraw`` — so a body-only match misses it (the #1878 nit).
+WITHDRAW_VIA_HELPER = """
+contract Vault {
+    IERC20 token;
+    bool public paused;
+    modifier whenNotPaused() { require(!paused, "paused"); _; }
+    function deposit(uint256 a) external whenNotPaused { token.transferFrom(msg.sender, address(this), a); }
+    function withdraw(address to, uint256 a) external {
+        _withdraw(to, a);
+    }
+    function _withdraw(address to, uint256 a) internal {
+        token.transfer(to, a);
+    }
+}
+"""
+
+# Two hops deep: withdraw -> _withdraw -> _send.
+WITHDRAW_VIA_HELPER_DEPTH2 = """
+contract Vault {
+    IERC20 token;
+    bool public paused;
+    modifier whenNotPaused() { require(!paused, "paused"); _; }
+    function deposit(uint256 a) external whenNotPaused { token.transferFrom(msg.sender, address(this), a); }
+    function withdraw(address to, uint256 a) external { _withdraw(to, a); }
+    function _withdraw(address to, uint256 a) internal { _send(to, a); }
+    function _send(address to, uint256 a) internal { token.transfer(to, a); }
+}
+"""
+
+# Delegated transfer, but the helper itself carries the pause modifier — the
+# path *is* pause-covered, so resolving the chain must stay silent (no new FP).
+WITHDRAW_VIA_GUARDED_HELPER_MOD = """
+contract Vault {
+    IERC20 token;
+    bool public paused;
+    modifier whenNotPaused() { require(!paused, "paused"); _; }
+    function deposit(uint256 a) external whenNotPaused { token.transferFrom(msg.sender, address(this), a); }
+    function withdraw(address to, uint256 a) external { _withdraw(to, a); }
+    function _withdraw(address to, uint256 a) internal whenNotPaused { token.transfer(to, a); }
+}
+"""
+
+# Same, but the helper enforces the pause inline instead of via a modifier.
+WITHDRAW_VIA_GUARDED_HELPER_INLINE = """
+contract Vault {
+    IERC20 token;
+    bool public paused;
+    modifier whenNotPaused() { require(!paused, "paused"); _; }
+    function deposit(uint256 a) external whenNotPaused { token.transferFrom(msg.sender, address(this), a); }
+    function withdraw(address to, uint256 a) external { _withdraw(to, a); }
+    function _withdraw(address to, uint256 a) internal { require(!paused, "p"); token.transfer(to, a); }
+}
+"""
+
+# Delegated transfer through a helper that enforces owner-only — an admin path,
+# so resolving the chain must attribute the auth check and stay silent.
+WITHDRAW_VIA_ADMIN_HELPER = """
+contract Vault {
+    IERC20 token;
+    address owner;
+    bool public paused;
+    modifier whenNotPaused() { require(!paused, "paused"); _; }
+    function deposit(uint256 a) external whenNotPaused { token.transferFrom(msg.sender, address(this), a); }
+    function withdraw(address to, uint256 a) external { _doTransfer(to, a); }
+    function _doTransfer(address to, uint256 a) internal { require(msg.sender == owner); token.transfer(to, a); }
+}
+"""
+
+# Mutually recursive helpers — the chain walk must terminate, not hang.
+MUTUAL_RECURSION = """
+contract Vault {
+    IERC20 token;
+    bool public paused;
+    modifier whenNotPaused() { require(!paused, "paused"); _; }
+    function deposit(uint256 a) external whenNotPaused { token.transferFrom(msg.sender, address(this), a); }
+    function ping(address to, uint256 a) external { pong(to, a); }
+    function pong(address to, uint256 a) internal { if (a > 0) ping2(to, a); token.transfer(to, a); }
+    function ping2(address to, uint256 a) internal { pong(to, a); }
+}
+"""
+
+
+class TestDelegatedValueMoves:
+    def test_transfer_via_internal_helper_flagged(self):
+        # Before the fix the value move hid in ``_withdraw`` and nothing fired.
+        issues = find_pause_coverage_issues([("T.sol", WITHDRAW_VIA_HELPER)])
+        assert {i.shape for i in issues} == {"unpausable-value-path"}
+        # Only the public entrypoint is reported, not the internal helper.
+        assert [i.line for i in issues] and "withdraw" in issues[0].rationale
+        assert len(issues) == 1
+
+    def test_transfer_two_hops_deep_flagged(self):
+        issues = find_pause_coverage_issues(
+            [("T.sol", WITHDRAW_VIA_HELPER_DEPTH2)])
+        assert {i.shape for i in issues} == {"unpausable-value-path"}
+        assert len(issues) == 1
+
+    def test_guarded_helper_modifier_is_silent(self):
+        assert find_pause_coverage_issues(
+            [("T.sol", WITHDRAW_VIA_GUARDED_HELPER_MOD)]) == []
+
+    def test_guarded_helper_inline_is_silent(self):
+        assert find_pause_coverage_issues(
+            [("T.sol", WITHDRAW_VIA_GUARDED_HELPER_INLINE)]) == []
+
+    def test_admin_helper_is_silent(self):
+        assert find_pause_coverage_issues(
+            [("T.sol", WITHDRAW_VIA_ADMIN_HELPER)]) == []
+
+    def test_mutual_recursion_terminates(self):
+        # Regression guard: the chain walk must not loop forever.
+        issues = find_pause_coverage_issues([("T.sol", MUTUAL_RECURSION)])
+        assert {i.shape for i in issues} == {"unpausable-value-path"}
