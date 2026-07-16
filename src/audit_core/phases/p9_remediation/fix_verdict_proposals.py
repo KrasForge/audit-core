@@ -140,6 +140,35 @@ def _normalise(proposals: object) -> dict[str, dict]:
 _VALID_VERDICTS = {"fixed-root-cause", "symptom-only", "new-issue"}
 
 
+def _refuse_to_overwrite(path: Path, text: str, reason: str) -> ValueError:
+    """Back the corrupt overlay up to ``rootcause-verdicts.corrupt.json`` and build a
+    ``ValueError`` refusing to overwrite it.
+
+    The MCP/CLI apply wrappers (``_write_and_return`` / ``_emit``) write this
+    function's *return value* straight back to ``path`` — so merely *returning* a
+    degraded result still lets the caller clobber the corrupt original and discard
+    every previously recorded verdict. Only *raising* aborts that write-back.
+    Backing the bytes up first makes the loss visible and recoverable rather than
+    silent. (#1761; mirrors Phase 4 ``manual_findings._refuse_to_overwrite`` /
+    #1082 / #1923.)
+    """
+    backup = path.with_name("rootcause-verdicts.corrupt.json")
+    try:
+        backup.write_text(text)
+    except OSError:
+        backup = None  # type: ignore[assignment]
+    _log(
+        f"{path.name} is corrupt ({reason}); "
+        + (f"backed it up to {backup.name} and " if backup else "")
+        + "refused to overwrite it"
+    )
+    return ValueError(
+        f"{path} {reason}; "
+        + (f"backed it up to {backup} and " if backup else "")
+        + "refusing to overwrite it. Restore or fix the file, then retry."
+    )
+
+
 def apply_rootcause_verdicts(
     proposals: object,
     *,
@@ -151,6 +180,13 @@ def apply_rootcause_verdicts(
     ``rootcause-verdicts.json`` overlay, never overwriting an existing verdict.
     The overlay is corroborating evidence for the auditor's remediation
     statuses; it does not change the derived accept/reject.
+
+    If the existing overlay is corrupt (invalid JSON, or a valid-but-non-object
+    top level such as a bare ``[]``) this *raises* ``ValueError`` after backing the
+    file up — it never returns a degraded result, because the MCP/CLI wrapper
+    writes this function's return value straight back and would otherwise clobber
+    the corrupt original, losing every prior verdict. Malformed *proposals*
+    (``None``/non-list/non-dict rows) are coerced away and never crash.
     """
     props = _normalise(proposals)
 
@@ -164,26 +200,28 @@ def apply_rootcause_verdicts(
             # Missing / unreadable file — a normal first run starts fresh.
             existing = {}
         else:
+            # A corrupt durable overlay must NOT be silently emptied and
+            # overwritten — that would discard every previously recorded verdict.
+            # Backing it up and RAISING (not merely returning a degraded result)
+            # is the only thing that aborts the caller's unconditional
+            # write-back; see _refuse_to_overwrite. (#1761)
             try:
                 prior = json.loads(raw_overlay)
-            except json.JSONDecodeError:
-                # A corrupt durable overlay must NOT be silently emptied and
-                # overwritten — that would discard every previously recorded
-                # verdict. Preserve it (backed up aside) and degrade without
-                # clobbering the original.
-                backup_path = output_dir / "rootcause-verdicts.corrupt.json"
-                backup_path.write_text(raw_overlay)
-                notes = (
-                    "existing rootcause-verdicts.json is corrupt (not valid "
-                    f"JSON); backed up to {backup_path.name} and refused to "
-                    "overwrite it — recorded no new verdicts. Repair or remove "
-                    "the overlay, then re-run."
+            except json.JSONDecodeError as exc:
+                raise _refuse_to_overwrite(
+                    overlay_path, raw_overlay, f"is not valid JSON ({exc})",
+                ) from exc
+            if not isinstance(prior, dict):
+                raise _refuse_to_overwrite(
+                    overlay_path, raw_overlay,
+                    f"top-level JSON is a {type(prior).__name__}, not an object",
                 )
-                _log(notes)
-                return RootCauseVerdictApplyResult(
-                    verdicts=[], skipped=[], appliedCount=0, notes=notes,
-                ).to_dict()
-            for v in (prior.get("verdicts") or []):
+            prior_verdicts = prior.get("verdicts")
+            if not isinstance(prior_verdicts, list):
+                # A malformed (non-list) ``verdicts`` carries nothing recoverable;
+                # treat it as no prior verdicts rather than crashing on iteration.
+                prior_verdicts = []
+            for v in prior_verdicts:
                 if isinstance(v, dict) and v.get("findingId"):
                     existing[str(v["findingId"])] = v
 

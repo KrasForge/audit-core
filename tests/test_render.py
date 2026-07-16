@@ -705,6 +705,92 @@ class TestRemediation:
         assert "UUPS" in md
         assert "reentrancy-with-value" in md
 
+    def test_9c_statuses_residual_and_signoff(self):
+        # The headline 9C deliverables — per-finding statuses, the residual-risk
+        # register, and the auditor sign-off (incl. fixReviewLetter) — must all
+        # render, plus the folded-in 9B review block.
+        data = {
+            "fixes": [{"findingId": "H-01", "status": "fix-identified",
+                       "rootCauseAddressed": True}],
+            "review": {
+                "reviews": [{
+                    "findingId": "H-02", "fixCategory": "guard-added",
+                    "classification": "mitigation",
+                    "filesTouched": ["src/Vault.sol"],
+                    "storageLayoutSafe": False, "suspicious": True,
+                    "suspiciousReasons": ["adds an unguarded delegatecall"],
+                    "incompleteFix": True,
+                    "incompleteFixLocations": ["Vault.sol:120"],
+                    "fixInducedHits": ["reentrancy@Vault.sol:130"],
+                    "diffScopedFindings": ["arithmetic@Vault.sol:140"],
+                }],
+                "regressionRiskNotes": ["H-02: touches shared accounting path"],
+                "incompleteFixes": ["H-02"],
+                "notes": "one fix rejected on review",
+            },
+            "statuses": [
+                {"findingId": "H-01", "status": "fixed", "verdict": "accept",
+                 "note": ""},
+                {"findingId": "H-02", "status": "partial", "verdict": "reject",
+                 "note": "re-run PoC still succeeds"},
+                {"findingId": "M-01", "status": "acknowledged", "verdict": "",
+                 "note": ""},
+            ],
+            "residualRisks": [{
+                "findingId": "H-02", "description": "Reentrancy on withdraw",
+                "severity": "high", "owner": "Acme", "mitigation": "reject",
+            }],
+            "signoff": {
+                "auditor": "ik", "date": "2026-07", "verifiedCommitRange": "a1b2..c3d4",
+                "fixReviewLetter": "Fix review covered 3 finding(s): 1 acknowledged, "
+                                   "1 fixed, 1 partial.",
+                "signed": False,
+            },
+        }
+        md = _non_empty_md("remediation.json", data)
+        # 9B review folded in
+        assert "Fix-Diff Review (9B)" in md
+        assert "adds an unguarded delegatecall" in md
+        assert "H-02: touches shared accounting path" in md
+        # 9C statuses table + verdicts
+        assert "Remediation Status" in md
+        assert "acknowledged" in md
+        assert "reject" in md
+        # residual-risk register
+        assert "Residual-Risk Register" in md
+        assert "Reentrancy on withdraw" in md
+        # sign-off + fix-review letter
+        assert "Sign-off" in md
+        assert "a1b2..c3d4" in md
+        assert "Fix-Review Letter" in md
+        assert "Fix review covered 3 finding(s)" in md
+
+    def test_review_degraded_note(self):
+        md = _non_empty_md("remediation.json", {"review": {"degraded": True,
+                                                           "reviews": []}})
+        assert "Review degraded" in md
+
+    @pytest.mark.parametrize("data", [
+        None,
+        [],
+        "not-a-dict",
+        42,
+        # nested containers of the wrong type must not crash the renderer
+        {"fixes": "oops", "review": [], "statuses": {"a": 1},
+         "residualRisks": None, "signoff": "nope", "deployment": 7,
+         "operationalReadiness": [], "knowledgeCaptured": "x",
+         "scannerHealth": None},
+        # list members of the wrong type inside otherwise-valid lists
+        {"statuses": ["bad", None, {"findingId": "H-01", "status": "fixed"}],
+         "residualRisks": [3, {"findingId": "H-02"}],
+         "review": {"reviews": ["bad", {"findingId": "H-03"}],
+                    "regressionRiskNotes": [1, "note"]}},
+    ])
+    def test_malformed_input_never_crashes(self, data):
+        md = render("remediation.json", data)
+        assert isinstance(md, str)
+        assert md.lstrip().startswith("# Remediation")
+
 
 # ---------------------------------------------------------------------------
 # Render from empty data still produces valid Markdown

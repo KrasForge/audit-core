@@ -170,6 +170,36 @@ def _apply_storage_layout_safe(
             v.storageLayoutSafe = verdict[v.findingId]
 
 
+def _load_prior_review(
+    output_dir: Path | None,
+    prior_review: dict | None,
+) -> dict | None:
+    """Resolve the real 9B fix-diff review to feed ``_apply_storage_layout_safe``.
+
+    In the canonical ``remediation_check → remediation_review →
+    remediation_finalize`` flow the 9B review is written to a *standalone*
+    ``remediation-review.json`` and is only embedded into ``remediation.json``
+    at 9C. The 9A caller passes the still-empty embedded ``review`` block as
+    ``prior_review``, so on the 9A run the storage-layout transfer never fired
+    and ``fixes[].storageLayoutSafe`` kept its ``True`` default even for a fix
+    9B flagged unsafe. (#1764)
+
+    Prefer the on-disk ``remediation-review.json`` (the real 9B verdict): when
+    it loads to a dict with a truthy ``reviews``, use it; otherwise fall back to
+    the passed ``prior_review``. A missing / unreadable / empty file degrades to
+    the fallback so the safe default still stands.
+    """
+    if output_dir is not None:
+        path = Path(output_dir) / "remediation-review.json"
+        try:
+            loaded = json.loads(path.read_text())
+        except (OSError, ValueError):
+            loaded = None
+        if isinstance(loaded, dict) and loaded.get("reviews"):
+            return loaded
+    return prior_review
+
+
 def _poc_map(validated_findings: dict) -> dict[str, dict]:
     """Map findingId → PoCInfo-shaped dict from validated findings."""
     out: dict[str, dict] = {}
@@ -885,7 +915,11 @@ def run_automated_remediation(
         validated_findings=validated_findings,
         skip_tools=skip_tools,
     )
-    # storageLayoutSafe from the 9B review when a prior one exists (#1231)
+    # storageLayoutSafe from the 9B review when a prior one exists (#1231).
+    # Prefer the real 9B verdict on disk (remediation-review.json) over the
+    # embedded review the caller passes, which is still empty on the 9A run in
+    # the canonical 9A→9B→9C flow. (#1764)
+    prior_review = _load_prior_review(output_dir, prior_review)
     _apply_storage_layout_safe(rem.fixes, prior_review)
     if rem.fixes and output_dir:
         save_raw(output_dir, "fix-verification", json.dumps(

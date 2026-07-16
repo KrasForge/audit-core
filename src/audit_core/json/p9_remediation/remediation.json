@@ -56,13 +56,15 @@
         "incompleteFix": false,
         "incompleteFixLocations": [],
         "fixInducedHits": [],
+        "diffScopedFindings": [],
         "classification": "",
         "notes": ""
       }
     ],
     "regressionRiskNotes": [],
     "incompleteFixes": [],
-    "notes": ""
+    "notes": "",
+    "degraded": false
   },
   "statuses": [
     {

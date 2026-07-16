@@ -2673,9 +2673,22 @@ def _render_report(d: dict) -> str:
 # ---------------------------------------------------------------------------
 
 def _render_remediation(d: dict) -> str:
+    # Null-safe: a missing / malformed artefact must render, not crash. Coerce a
+    # non-dict root to an empty dict and each container to its expected shape, so
+    # every ``.get`` / iteration below is safe even on a hand-corrupted file.
+    if not isinstance(d, dict):
+        d = {}
+
+    def _as_list(v: object) -> list:
+        return v if isinstance(v, list) else []
+
+    def _as_dict(v: object) -> dict:
+        return v if isinstance(v, dict) else {}
+
     parts: list[str] = [_h1("Remediation")]
 
-    fixes = d.get("fixes", [])
+    # 9A — fix verification (re-run each PoC; it must now revert).
+    fixes = [f for f in _as_list(d.get("fixes")) if isinstance(f, dict)]
     if fixes:
         parts.append(_h2(f"Fix Verification ({len(fixes)})"))
         parts.append(_table(
@@ -2686,7 +2699,82 @@ def _render_remediation(d: dict) -> str:
              for f in fixes],
         ))
 
-    deploy = d.get("deployment", {})
+    # 9B — semi-automated fix-diff review, folded in here: the standalone
+    # remediation-review.json carries the same block and is intentionally
+    # embedded-only (no separate renderer in the dispatch table).
+    review = _as_dict(d.get("review"))
+    if review:
+        parts.append(_h2("Fix-Diff Review (9B)"))
+        if review.get("degraded"):
+            parts.append("_Review degraded: no fixes were present to review._")
+        reviews = [r for r in _as_list(review.get("reviews")) if isinstance(r, dict)]
+        if reviews:
+            parts.append(_table(
+                ["Finding ID", "Category", "Classification", "Files",
+                 "Storage-Safe", "Suspicious", "Incomplete"],
+                [[r.get("findingId", ""), r.get("fixCategory", ""),
+                  r.get("classification", ""),
+                  ", ".join(str(x) for x in _as_list(r.get("filesTouched"))[:3]),
+                  "Yes" if r.get("storageLayoutSafe", True) else "No",
+                  "Yes" if r.get("suspicious") else "No",
+                  "Yes" if r.get("incompleteFix") else "No"] for r in reviews],
+            ))
+            for r in reviews:
+                reasons = [str(x) for x in _as_list(r.get("suspiciousReasons"))]
+                locs = [str(x) for x in _as_list(r.get("incompleteFixLocations"))]
+                hits = [str(x) for x in _as_list(r.get("fixInducedHits"))]
+                scoped = [str(x) for x in _as_list(r.get("diffScopedFindings"))]
+                detail: list[str] = []
+                if reasons:
+                    detail.append(f"suspicious: {'; '.join(reasons)}")
+                if locs:
+                    detail.append(f"incomplete at: {', '.join(locs)}")
+                if hits:
+                    detail.append(f"fix-induced detector hits: {', '.join(hits)}")
+                if scoped:
+                    detail.append(f"diff-scoped findings: {', '.join(scoped)}")
+                if detail:
+                    parts.append(f"- **{r.get('findingId', '')}** — " + "; ".join(detail))
+        reg_notes = [str(x) for x in _as_list(review.get("regressionRiskNotes"))]
+        if reg_notes:
+            parts.append("\n**Regression-risk notes:**")
+            parts.append(_list_items(reg_notes))
+        incomplete = [str(x) for x in _as_list(review.get("incompleteFixes"))]
+        if incomplete:
+            parts.append(f"\n**Incomplete fixes:** {', '.join(incomplete)}")
+        if review.get("notes"):
+            parts.append(f"\n_{review['notes']}_")
+
+    # 9C.1 / 9C.2 — per-finding remediation status + accept/reject verdict.
+    statuses = [s for s in _as_list(d.get("statuses")) if isinstance(s, dict)]
+    if statuses:
+        parts.append(_h2(f"Remediation Status ({len(statuses)})"))
+        counts: dict[str, int] = {}
+        for s in statuses:
+            counts[str(s.get("status") or "unknown")] = (
+                counts.get(str(s.get("status") or "unknown"), 0) + 1
+            )
+        summary = ", ".join(f"{n} {k}" for k, n in sorted(counts.items()))
+        if summary:
+            parts.append(f"_{summary}._")
+        parts.append(_table(
+            ["Finding ID", "Status", "Verdict", "Note"],
+            [[s.get("findingId", ""), s.get("status", ""),
+              s.get("verdict", ""), s.get("note", "")] for s in statuses],
+        ))
+
+    # 9C.3 — residual-risk register (what is knowingly left open).
+    residual = [r for r in _as_list(d.get("residualRisks")) if isinstance(r, dict)]
+    if residual:
+        parts.append(_h2(f"Residual-Risk Register ({len(residual)})"))
+        parts.append(_table(
+            ["Finding ID", "Severity", "Description", "Owner", "Mitigation"],
+            [[r.get("findingId", ""), r.get("severity", ""),
+              r.get("description", ""), r.get("owner", ""),
+              r.get("mitigation", "")] for r in residual],
+        ))
+
+    deploy = _as_dict(d.get("deployment"))
     if deploy:
         parts.append(_h2("Deployment Verification"))
         parts.append(f"- **Bytecode Match:** {'Yes' if deploy.get('bytecodeMatch') else 'No'}")
@@ -2700,38 +2788,51 @@ def _render_remediation(d: dict) -> str:
             parts.append(_list_items(
                 [f"{k}: {v}" for k, v in asserted.items()],
             ))
-        links = deploy.get("verificationLinks", [])
+        links = [str(x) for x in _as_list(deploy.get("verificationLinks"))]
         if links:
             parts.append("- Verification links:")
             parts.append(_list_items(links))
 
-    ops = d.get("operationalReadiness", {})
+    ops = _as_dict(d.get("operationalReadiness"))
     if ops:
         parts.append(_h2("Operational Readiness"))
         parts.append(f"- **Key Management:** {ops.get('keyManagement', '')}")
         parts.append(f"- **Multisig Distribution:** {ops.get('multisigDistribution', '')}")
         parts.append(f"- **Emergency Procedures:** {ops.get('emergencyProcedures', '')}")
-        mon = ops.get("monitoring", [])
+        mon = [str(x) for x in _as_list(ops.get("monitoring"))]
         if mon:
             parts.append(f"- **Monitoring:** {', '.join(mon)}")
 
-    kc = d.get("knowledgeCaptured", {})
+    kc = _as_dict(d.get("knowledgeCaptured"))
     if kc:
         parts.append(_h2("Knowledge Captured"))
         for key in ("bugPatterns", "scannerRules", "invariantTemplates",
                      "flowTemplates", "adversarialMocks"):
-            items = kc.get(key, [])
+            items = [str(x) for x in _as_list(kc.get(key))]
             if items:
                 parts.append(f"\n**{key}:**")
                 parts.append(_list_items(items))
 
-    scanner = d.get("scannerHealth", {})
+    scanner = _as_dict(d.get("scannerHealth"))
     if scanner:
         parts.append(_h2("Scanner Health"))
         parts.append(f"- **Total Rules:** {scanner.get('totalRules', 0)}")
         parts.append(f"- **New Rules Added:** {scanner.get('newRulesAdded', 0)}")
         parts.append(f"- **Hit Rate:** {scanner.get('hitRate', '')}")
         parts.append(f"- **FP Rate:** {scanner.get('falsePositiveRate', '')}")
+
+    # 9C.4 / 9C.5 — auditor sign-off + fix-review letter (feeds the p8 addendum).
+    signoff = _as_dict(d.get("signoff"))
+    if signoff:
+        parts.append(_h2("Sign-off"))
+        parts.append(f"- **Auditor:** {signoff.get('auditor', '')}")
+        parts.append(f"- **Date:** {signoff.get('date', '')}")
+        parts.append(f"- **Verified Commit Range:** {signoff.get('verifiedCommitRange', '')}")
+        parts.append(f"- **Signed:** {'Yes' if signoff.get('signed') else 'No'}")
+        letter = signoff.get("fixReviewLetter", "")
+        if letter:
+            parts.append(_h3("Fix-Review Letter"))
+            parts.append(str(letter))
 
     return "\n".join(parts)
 
