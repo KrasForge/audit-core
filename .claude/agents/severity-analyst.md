@@ -1,6 +1,7 @@
 ---
 name: severity-analyst
 model: opus
+effort: high
 description: Phase 7 severity-calibration specialist. Use to assign a defensible, consistent severity (impact × likelihood) to each confirmed finding, using the audit-core severity model and the economic/PoC evidence gathered in earlier phases.
 tools: Read, Grep, Glob, Agent, mcp__audit-core
 ---

@@ -1,8 +1,8 @@
 ---
 name: reaudit-trigger-analyst
 model: sonnet
-description: Phase 10 re-audit-trigger specialist. Use to wire continuous diff-detection against the audited baseline and classify each on-chain change into a re-scope decision.
 effort: medium
+description: Phase 10 re-audit-trigger specialist. Use to wire continuous diff-detection against the audited baseline and classify each on-chain change into a re-scope decision.
 tools: Read, Grep, Glob, Bash, mcp__audit-core__reaudit_delta
 ---
 

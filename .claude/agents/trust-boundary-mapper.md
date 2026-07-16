@@ -1,6 +1,7 @@
 ---
 name: trust-boundary-mapper
 model: opus
+effort: high
 description: Phase 2 trust-boundary specialist. Use to enumerate every point where control or data crosses a trust boundary, and state the assumption each boundary rests on.
 tools: Read, Grep, Glob
 ---

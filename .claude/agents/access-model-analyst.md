@@ -1,6 +1,7 @@
 ---
 name: access-model-analyst
 model: opus
+effort: high
 description: Phase 1 access-control-model specialist. Use to map roles, privileges, and the trusted computing base — who can do what, and which privileged paths touch value or upgrades.
 tools: Read, Grep, Glob
 ---

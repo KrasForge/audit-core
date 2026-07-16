@@ -1,6 +1,7 @@
 ---
 name: threat-modeler
 model: opus
+effort: high
 description: Phase 2 threat-modeling specialist. Use to derive the trust boundaries, protocol invariants, attack trees, and risk-prioritised review lanes that drive the rest of the audit.
 tools: Read, Grep, Glob, Agent, mcp__audit-core
 ---

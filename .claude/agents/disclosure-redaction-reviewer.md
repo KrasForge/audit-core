@@ -1,8 +1,8 @@
 ---
 name: disclosure-redaction-reviewer
 model: sonnet
-description: Phase 8 disclosure & redaction specialist. Use to scrub outward-facing output of secrets and to plan responsible disclosure / embargo before anything leaves the machine.
 effort: medium
+description: Phase 8 disclosure & redaction specialist. Use to scrub outward-facing output of secrets and to plan responsible disclosure / embargo before anything leaves the machine.
 tools: Read, Grep, Glob, Bash, mcp__audit-core__disclosure
 ---
 

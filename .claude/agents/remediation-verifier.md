@@ -1,6 +1,7 @@
 ---
 name: remediation-verifier
 model: opus
+effort: high
 description: Phase 9 remediation specialist. Use to verify that fixes on a fix-branch actually resolve each finding's root cause, introduce no regressions or new bugs, and are upgrade-safe.
 tools: Read, Grep, Glob, Bash, Agent, mcp__audit-core
 ---

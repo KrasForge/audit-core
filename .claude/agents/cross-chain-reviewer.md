@@ -1,6 +1,7 @@
 ---
 name: cross-chain-reviewer
 model: opus
+effort: xhigh
 description: Phase 4 cross-chain, bridge & L2/rollup review lane. Use to hunt bridge/messaging bugs by hand — replay, trusted-remote misconfig, decimals mismatch, unhandled failed messages — and L2-native semantics (address aliasing, cross-domain messenger trust, retryable tickets).
 tools: Read, Grep, Glob, mcp__audit-core__add_finding, mcp__audit-core__add_suspicious_site, mcp__audit-core__promote_to_exploit_candidate, mcp__audit-core__add_untested_invariant
 ---
