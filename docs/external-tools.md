@@ -30,8 +30,13 @@ audit-core tools --json   # structured: {tools[], phaseSummary[], available, tot
 ```
 
 The report groups every tool by category, shows the binary probed on `PATH`,
-the phases that invoke it, and closes with a per-phase `available/total` summary
-and a grand total (`Total: X/66 external tools installed`).
+the phases that invoke it, and — **for every *missing* tool** — a one-line
+`→ install:` hint (empty only for proprietary / license-gated / manual-download
+tools). It closes with a per-phase `available/total` summary and a grand total
+(`Total: X/66 external tools installed`). The install hint is what makes the
+Phase-0 pre-flight *actionable*: it tells you how to un-degrade each gap, not
+just that it exists. In the `--json` / MCP payload the same hint rides each
+tool record as an `install` field.
 
 > **Naming gotcha — `tools` vs `doctor`.** The external-tool availability report
 > is `audit-core **tools**` (CLI) / `tools_report` (MCP) / `/doctor` (slash
@@ -199,22 +204,36 @@ run — they are documented in [detectors.md](detectors.md), not here.
 ## Installing the toolchains
 
 The pipeline runs without any of these, but the bundled installer un-degrades
-the most load-bearing gated paths:
+the most load-bearing gated paths — including the static-analysis, fuzzing, and
+formal toolchains the *later* phases need, which is exactly what the Phase-0
+pre-flight installs:
 
 ```bash
 bash scripts/install-audit-toolchains.sh            # all of the below
-bash scripts/install-audit-toolchains.sh --pip-only # just the Python enrichment
+bash scripts/install-audit-toolchains.sh --analysis # static analysis + fuzzing + formal only
+bash scripts/install-audit-toolchains.sh --pip-only # just the Python (pip) tools
 ```
 
 It is **idempotent** (skips anything already on `PATH`) and **best-effort** (a
 blocked download is reported, not fatal). What each toolchain un-degrades:
 
-| Toolchain | Acquired via | Un-degrades |
-|---|---|---|
-| `nashpy`, `radcad` | pip (`audit-core[sim]`) | Phase 5D equilibrium mixed-strategy enrichment + Phase 6D.7 radCAD economic sweeps (else pure-Python verdict / scaffold-only) |
-| Foundry (`forge`/`anvil`/`cast`) | `foundryup`, else cargo source build | Phase 5D posture-B fork-validation of incentive strategies |
-| `echidna` | GitHub release binary | Property / economic harness fuzzing |
-| `circom` + `snarkjs` | cargo (source) + npm | Phase 1 zk-provenance VK reproduction + ceremony verification (needs **both**) |
+| Toolchain | Phase | Acquired via | Un-degrades |
+|---|---|---|---|
+| `slither` (+ `slither-prop`, `slither-check-erc`) | 1/3/4 | pipx/pip (`slither-analyzer`) | The workhorse static-analysis triage detectors |
+| `myth` (Mythril) | 3 | pipx/pip (`mythril`) | Symbolic-execution triage **and** the formal/symbolic path |
+| `semgrep` | 3 | pipx/pip (`semgrep`) | Pattern-based static analysis |
+| `wake` | 3 | pipx/pip (`eth-wake`) | Python-framework static detectors |
+| `solhint` | 3 | npm (`solhint`) | Solidity security/style lint |
+| `aderyn` | 3 | cargo (`aderyn`) | Rust-based AST static analysis |
+| `halmos` | 2/5 | pipx/pip (`halmos`) | Symbolic formal-verification harnesses |
+| Foundry (`forge`/`anvil`/`cast`) | 1/3/5/6 | `foundryup`, else cargo source build | Compile / invariant-fuzz / fork harness — the runtime backbone (+ posture-B fork-validation) |
+| `echidna` | 2/5 | GitHub release binary | Property / economic harness fuzzing |
+| `medusa` | 2/5 | `go install`, else release | Coverage-guided invariant fuzzing |
+| `nashpy`, `radcad` | 5/6 | pip (`audit-core[sim]`) | Equilibrium mixed-strategy enrichment + radCAD economic sweeps (else pure-Python verdict / scaffold-only) |
+| `circom` + `snarkjs` | 1 | cargo (source) + npm | zk-provenance VK reproduction + ceremony verification (needs **both**) |
+
+Anything the installer doesn't cover (proprietary, licensed, or a niche tool)
+carries its own `→ install:` hint in the `tools_report` / `/doctor` output.
 
 The Python enrichment is also installable directly as the optional extra:
 

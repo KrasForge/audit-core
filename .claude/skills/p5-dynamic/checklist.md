@@ -1,0 +1,42 @@
+# Phase 5 — Dynamic analysis · tool checklist
+
+> **Generated** from the live MCP + external-tool registries by `.claude/skills/_generate_phase_checklists.py`. Do not edit by hand — re-run the generator after changing the tool surface, then commit.
+
+Call `set_phase("p5")` first. **Run every tool below whose precondition the target meets** — route by what p1 fingerprinting and the p2 threat model found (protocol category, ERCs, upgrade model, cross-chain/bridge surface, oracle/AMM usage). A tool is left unrun only when it is genuinely **N/A** for the target (record why) or its external binary is **absent** (it no-ops with a `skippedReason`). Close the phase by reconciling **run / N/A / skipped**. Lead: `dynamic-analyst` · command: `/dynamic`.
+
+## MCP tools (13)
+
+- [ ] `certora_prep` — Phase 5B — Scaffold a Certora CVL spec + conf and run the prover.
+- [ ] `fork_test` — Phase 5.2 — Fork testing.
+- [ ] `formal_verify` — Phase 5B — Run the available EVM formal tools and merge one verdict.
+- [ ] `gas_dos_test` — Phase 5.11 — Dynamic gas & DoS testing.
+- [ ] `gen_invariants` — Phase 5B — Generate a runnable Foundry invariant suite for the protocol.
+- [ ] `halmos_check` — Phase 5B — Generate and run Halmos symbolic property tests for the protocol.
+- [ ] `incentive_sim` — Phase 5D — incentive / agent-strategy simulation (bug class 22).
+- [ ] `mutation_test` — Phase 5.10 — Mutation testing: measure test-suite adequacy.
+- [ ] `scribble_arm` — Phase 5B — Derive Scribble annotations and run scribble --arm.
+- [ ] `smtcheck` — Phase 5B — Run solc's built-in SMTChecker (CHC/BMC) over the sources.
+- [ ] `test_prep` — Phase 5A — Test prep: existing suite analysis, invariant discovery, differential scaffolds.
+- [ ] `test_results` — Phase 5C — Manual dynamic analysis: collect and aggregate test results from all lanes.
+- [ ] `test_workspace` — Phase 5B — Test workspace: handler scaffolds, fuzz campaigns, adversarial mocks.
+
+## External binaries this phase invokes (16)
+
+From `tools_report` / the Phase-0 pre-flight. A missing binary degrades gracefully (its tool records a `skippedReason`); install it to un-degrade.
+
+- [ ] `ape` (Ape) — install: `pipx install eth-ape`
+- [ ] `cargo` (cargo) — install: `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`
+- [ ] `cargo-fuzz` (cargo-fuzz) — install: `cargo install cargo-fuzz`
+- [ ] `certoraRun` (Certora) — install: `pipx install certora-cli   (needs CERTORAKEY)`
+- [ ] `echidna` (Echidna) — install: `bash scripts/install-audit-toolchains.sh`
+- [ ] `forge` (Foundry (forge)) — install: `curl -L https://foundry.paradigm.xyz | bash && foundryup   (or bash scripts/install-audit-toolchains.sh)`
+- [ ] `fuzz-utils` (fuzz-utils) — install: `pipx install fuzz-utils`
+- [ ] `halmos` (Halmos) — install: `pipx install halmos   (or bash scripts/install-audit-toolchains.sh)`
+- [ ] `invcon-plus` (InvCon+)
+- [ ] `invsol` (InvSol)
+- [ ] `kani` (Kani) — install: `cargo install --locked kani-verifier && cargo kani setup`
+- [ ] `medusa` (Medusa) — install: `go install github.com/crytic/medusa@latest   (or bash scripts/install-audit-toolchains.sh)`
+- [ ] `slither-prop` (slither-prop) — install: `pipx install slither-analyzer`
+- [ ] `snforge` (snforge (Starknet)) — install: `curl -L https://raw.githubusercontent.com/foundry-rs/starknet-foundry/master/scripts/install.sh | sh && snfoundryup`
+- [ ] `solc` (solc SMTChecker) — install: `pipx install solc-select && solc-select install 0.8.26 && solc-select use 0.8.26`
+- [ ] `trace2inv` (Trace2Inv)

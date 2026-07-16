@@ -38,4 +38,6 @@ Fan out to the lane reviewers **in parallel** — each owns a distinct bug class
 - `mev-ordering-reviewer` — front-running, sandwich, slippage/deadline
 - `business-logic-reviewer` — protocol-specific spec-vs-impl and edge cases
 
+**Completeness:** dispatch **every** review lane whose surface the target has — don't stop at the top-ranked one. `business-logic-reviewer` applies to every target; the others fire whenever their surface is present (access control, value math, oracle/pricing, callbacks, proxy/upgrade, bridge/messaging, MEV/ordering). Skip a lane only when its surface is genuinely absent, and record which lanes ran vs. were N/A so no bug class silently sits out.
+
 The full Phase 4 playbook is in `docs/phases.md`.

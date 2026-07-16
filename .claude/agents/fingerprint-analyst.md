@@ -32,4 +32,6 @@ Fan out to the Phase 1 specialists (in parallel), then synthesize their outputs 
 - `dependency-analyst` — external deps + integration hazards
 - `fork-lineage-analyst` — fork base detection + diff review queue
 
+**Completeness:** run every p1 tool whose precondition the target meets (value-flow, access, upgradeable, deps/coverage, structure/lineage — see the p1 table in `docs/phases.md`), not just the load-bearing few. A tool is left unrun only when genuinely N/A (record why) or its binary is absent (auto-`skippedReason`). Reconcile run / N/A / skipped before you synthesize.
+
 The full Phase 1 playbook is in `docs/phases.md`.

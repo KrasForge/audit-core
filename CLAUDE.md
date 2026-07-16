@@ -28,7 +28,7 @@ Then use the slash commands:
 | Command | Phase | What it does |
 |---|---|---|
 | `/audit <repo>` | 0–10 | Full adaptive pipeline (delegates to the subagents below) |
-| `/scope <repo>` | 0 | Framework, contracts, upgrade model, provenance |
+| `/scope <repo>` | 0 | Tooling pre-flight, framework, contracts, upgrade model, provenance |
 | `/fingerprint <repo>` | 1 | Framework/ERCs/actors/value-flow + the source `skeleton` |
 | `/threat-model <repo>` | 2 | Trust boundaries, invariants, attack trees, review lanes |
 | `/triage <repo>` | 3 | Run static analyzers + `*-scan` producers, then triage |
@@ -42,6 +42,24 @@ Then use the slash commands:
 
 Each per-phase command starts with `set_phase("pN")` so only that phase's tools
 are visible; `/audit` orchestrates the whole sequence.
+
+**Phase skills carry the completeness checklist.** Each phase is also a **Skill**
+(`.claude/skills/p0-scope` … `p10-monitor`) — thin, auto-triggered on phase intent,
+and shipping a **`checklist.md`**: the *exhaustive* list of that phase's tools (MCP
+tools + the external binaries it invokes, with install hints) so you run the full
+applicable surface, not a hand-picked few, and reconcile **run / N/A / skipped** to
+close the phase. Those checklists are **generated** from the live registry by
+`.claude/skills/_generate_phase_checklists.py` (guarded by
+`tests/test_phase_checklists.py`) — never hand-edited; re-run the generator after
+changing the tool surface. The skill delegates execution to the phase lead and its
+`/command`; consult `checklist.md` when you need the full tool set for a phase.
+
+**Phase 3 is split into subphase skills matching the scan gating.** The parent
+`p3-triage` holds orchestration + `scan_all` + the `p3-scan:core` detectors; the three
+specialized scan sub-groups are their own subphase skills — `p3-triage-erc`
+(`p3-scan:erc`), `p3-triage-aa` (`p3-scan:aa`), `p3-triage-crypto` (`p3-scan:crypto`).
+`scan_all` still runs every detector across all four groups; the subphase skills exist for
+a targeted re-run of one domain (`set_phase("p3-scan:erc")`, …).
 
 **Start every audit from the engagement source.** An audit begins from a
 **bounty competition link** (the contest/bounty page on Cantina / Code4rena /
@@ -88,10 +106,22 @@ slash commands intentionally name only the load-bearing tools.
 ## Working with the tool surface
 
 - **195 MCP tools + 197 core CLI subcommands** (plus per-ecosystem pack
-  subcommands; 350 counting packs). Don't enumerate them — pick by phase.
+  subcommands; 350 counting packs). Pick the *phase* by where you are, then within
+  that phase run the **full applicable surface** — don't hand-pick a favourite few.
   Every source-level detector is a `*_scan` MCP tool / `*-scan` CLI subcommand
   that folds into `p3_automated_triage/static-analysis.json`; `scan_all` runs
   them all at once.
+- **Completeness contract — run every tool that applies, each phase.** The slash
+  commands and the tables above name only the *load-bearing* tools; each phase
+  exposes more. Enumerate a phase's full set with `set_phase("pN")` +
+  `list_tool_groups` (and the phase's tool table in `docs/phases.md`) and run
+  **every tool whose precondition the target meets** — route by protocol category,
+  ERCs/token standards, upgrade model, cross-chain/bridge surface, oracle/AMM
+  usage (what p1/p2 found). For p3 that means `scan_all`, not a hand-picked subset.
+  A tool is left unrun only if it is genuinely N/A (record why) or its binary is
+  absent (auto-`skippedReason`). Close each phase by reconciling its surface —
+  run / N/A / skipped — so a tool that didn't run is a recorded decision, not an
+  oversight. Each lead subagent owns this contract for its phase.
 - **Phase gating (keep the surface small).** The MCP server tags every tool by
   phase; call **`set_phase("p3")`** (or `p0`..`p10`, `core`, `all`) to narrow the
   visible set to the phase you're in — p3 drops from ~61 tools to ~16, and the

@@ -36,6 +36,14 @@ class TestRegistry:
         assert slither.category == "Static analysis"
         assert "p3" in slither.phases
 
+    def test_load_bearing_tools_carry_install_hints(self):
+        # The static-analysis / fuzzing / formal workhorses must tell the
+        # pre-flight how to install them when they are missing.
+        for binary in ("slither", "myth", "semgrep", "forge", "echidna",
+                       "medusa", "halmos"):
+            t = next(t for t in TOOLS if t.binary == binary)
+            assert t.install, f"{binary} is missing an install hint"
+
 
 class TestProbe:
     def test_all_available(self):
@@ -52,7 +60,7 @@ class TestProbe:
     def test_record_shape(self):
         with patch("audit_core.tools_report.which", return_value=False):
             r = probe_tools()[0]
-        assert set(r) == {"name", "binary", "category", "phases", "available"}
+        assert set(r) == {"name", "binary", "category", "phases", "available", "install"}
 
 
 class TestReportDict:
@@ -83,3 +91,13 @@ class TestFormatReport:
         assert "✗" in text
         assert "Per-phase availability:" in text
         assert "external tools installed" in text
+
+    def test_missing_tool_shows_install_hint(self):
+        # Mythril absent → its install hint is surfaced; nothing installed for
+        # slither present means its hint is not shown.
+        def fake_which(binary: str) -> bool:
+            return binary == "slither"
+
+        with patch("audit_core.tools_report.which", side_effect=fake_which):
+            text = format_report()
+        assert "→ install: pipx install mythril" in text

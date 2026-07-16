@@ -1,0 +1,263 @@
+#!/usr/bin/env python3
+"""Generate the per-phase (and p3 subphase) tool `checklist.md` for each skill.
+
+Each phase skill (`.claude/skills/p0-scope/`, …, `.claude/skills/p10-monitor/`)
+carries a `checklist.md`: the **exhaustive** list of that phase's tools so the
+agent runs the full applicable surface, not a hand-picked few. Phase 3 — the one
+fat phase — is additionally split into subphase skills that match the MCP tool
+gating: the parent `p3-triage` holds orchestration + the `p3-scan:core`
+detectors, and three subphase skills mirror the specialized scan sub-groups
+(`p3-scan:erc`, `p3-scan:aa`, `p3-scan:crypto`).
+
+The lists are derived from the live surface — the MCP tool registry (grouped by
+its `_GROUP_MAP` phase gate) and the external-binary registry
+(`audit_core.tools_report.TOOLS`) — so they cannot drift from the code.
+
+This writes only the `checklist.md` files (the curated `SKILL.md` beside each is
+hand-written). Re-run after adding/removing an MCP tool or changing a tool's
+phase gate, then commit — `tests/test_phase_checklists.py` fails CI when a
+committed checklist no longer matches the live surface.
+
+    PYTHONPATH=src python .claude/skills/_generate_phase_checklists.py [--check]
+
+`--check` writes nothing and exits non-zero if any committed checklist is stale.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+_SKILLS_DIR = Path(__file__).resolve().parent
+_REPO_ROOT = _SKILLS_DIR.parents[1]
+
+
+@dataclass(frozen=True)
+class SkillSpec:
+    dirname: str            # skill directory under .claude/skills/
+    title: str              # human title for the checklist header
+    set_phase: str          # argument to set_phase() for this skill
+    lead: str               # phase lead subagent
+    command: str            # driving slash command
+    mcp_groups: tuple[str, ...]  # _GROUP_MAP group ids whose tools this skill lists
+    ext_phase: str | None   # phase key for external-binary lookup ("p3"…) or None
+    kind: str = "phase"     # "phase" | "p3-sub"
+    parent: str | None = None  # parent skill dir (for p3-sub)
+    applies: str = ""       # "applies when" note (p3-sub)
+    scan_group: str = ""    # gated scan group id (p3-sub), for the opt-in note
+
+
+# The 11 phases. p3's parent covers orchestration + the core scanners; the three
+# specialized scan sub-groups become subphase skills (below).
+_PHASES: list[SkillSpec] = [
+    SkillSpec("p0-scope", "Scoping", "p0", "scope-analyst", "/scope", ("p0",), "p0"),
+    SkillSpec("p1-fingerprint", "Fingerprinting", "p1", "fingerprint-analyst",
+              "/fingerprint", ("p1",), "p1"),
+    SkillSpec("p2-threat-model", "Threat modeling", "p2", "threat-modeler",
+              "/threat-model", ("p2",), "p2"),
+    SkillSpec("p3-triage", "Automated triage", "p3", "triage-analyst", "/triage",
+              ("p3", "p3-scan:core"), "p3"),
+    SkillSpec("p4-review", "Manual review", "p4", "manual-reviewer", "/review",
+              ("p4",), "p4"),
+    SkillSpec("p5-dynamic", "Dynamic analysis", "p5", "dynamic-analyst", "/dynamic",
+              ("p5",), "p5"),
+    SkillSpec("p6-exploit", "Exploit development", "p6", "exploit-dev", "/exploit",
+              ("p6",), "p6"),
+    SkillSpec("p7-severity", "Severity triage", "p7", "severity-analyst", "/severity",
+              ("p7",), "p7"),
+    SkillSpec("p8-report", "Reporting", "p8", "report-writer", "/report", ("p8",), "p8"),
+    SkillSpec("p9-remediate", "Remediation", "p9", "remediation-verifier",
+              "/remediate", ("p9",), "p9"),
+    SkillSpec("p10-monitor", "Monitoring", "p10", "monitoring-engineer", "/monitor",
+              ("p10",), "p10"),
+]
+
+# Phase-3 subphase skills — one per specialized p3 scan sub-group. Pure `*_scan`
+# detectors (no external binaries); all run under scan_all in the parent, so a
+# subphase skill is for opting into just its group for a targeted re-run.
+_P3_SUBS: list[SkillSpec] = [
+    SkillSpec(
+        "p3-triage-erc", "Automated triage — ERC & token-standard detectors",
+        "p3-scan:erc", "triage-analyst", "/triage", ("p3-scan:erc",), None,
+        kind="p3-sub", parent="p3-triage", scan_group="p3-scan:erc",
+        applies="the target implements token standards — ERC-20 / permit / EIP-2612 / "
+        "ERC-4626 vaults / NFTs (721/1155) / ERC-3009 / ERC-2771 / xERC20 / token-bound "
+        "accounts / signature flows.",
+    ),
+    SkillSpec(
+        "p3-triage-aa", "Automated triage — account-abstraction detectors",
+        "p3-scan:aa", "triage-analyst", "/triage", ("p3-scan:aa",), None,
+        kind="p3-sub", parent="p3-triage", scan_group="p3-scan:aa",
+        applies="the target touches account abstraction — ERC-4337 accounts/paymasters, "
+        "ERC-6900 / ERC-7579 modular accounts, EIP-7702 delegated EOAs, Safe modules, "
+        "ERC-6492 / ERC-7739 smart-account signatures.",
+    ),
+    SkillSpec(
+        "p3-triage-crypto", "Automated triage — cryptography & cross-chain detectors",
+        "p3-scan:crypto", "triage-analyst", "/triage", ("p3-scan:crypto",), None,
+        kind="p3-sub", parent="p3-triage", scan_group="p3-scan:crypto",
+        applies="the target does on-chain cryptography or cross-domain composition — "
+        "crypto precompiles / ZK verifiers / Fiat-Shamir, cross-chain messaging, "
+        "Uniswap-V4 hooks, restaking, intents, transient storage, Vyper.",
+    ),
+]
+
+SKILLS: list[SkillSpec] = _PHASES + _P3_SUBS
+# Back-compat/introspection: phase-id → spec for the 11 main phases.
+PHASES: dict[str, SkillSpec] = {s.set_phase: s for s in _PHASES}
+
+
+def _load_collect_mcp():
+    """Import ``collect_mcp`` from the hyphenated sync-references generator path."""
+    gen = _SKILLS_DIR / "sync-references" / "generate_references.py"
+    spec = importlib.util.spec_from_file_location("_gen_refs", gen)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.collect_mcp
+
+
+def _mcp_tools_for(grouped: dict, group_ids) -> list[tuple[str, str]]:
+    """(name, one-line desc) for the given gating group ids, sorted by name."""
+    rows: list[tuple[str, str]] = []
+    for grp in group_ids:
+        for name, desc, _params in grouped.get(grp, []):
+            rows.append((name, desc))
+    return sorted(rows)
+
+
+def _external_bins_for(phase: str | None) -> list[tuple[str, str, str]]:
+    """(display name, binary, install hint) for external tools this phase invokes."""
+    if phase is None:
+        return []
+    from audit_core.tools_report import TOOLS
+
+    out = [(t.name, t.binary, t.install) for t in TOOLS if phase in t.phases]
+    return sorted(out, key=lambda r: r[1])
+
+
+def _header_note(spec: SkillSpec) -> list[str]:
+    """The phase-specific note block under the standard preamble."""
+    if spec.kind == "p3-sub":
+        return [
+            f"> **Subphase of `{spec.parent}`.** These are the `{spec.scan_group}` "
+            f"gated detectors. They already run as part of `scan_all` in the parent "
+            f"`{spec.parent}` skill — opt into this group with "
+            f"`set_phase(\"{spec.set_phase}\")` only for a **targeted re-run** of just "
+            f"these detectors. **Applies when** {spec.applies}",
+            "",
+        ]
+    if spec.set_phase == "p3":
+        return [
+            "> **p3 is the one fat phase.** `scan_all` runs *every* `*_scan` detector "
+            "in one shot — across the **core** scanners below **and** the three "
+            "specialized subphase skills (`p3-triage-erc`, `p3-triage-aa`, "
+            "`p3-triage-crypto`). **Default to `scan_all`.** This checklist lists the "
+            "orchestration tools + the `p3-scan:core` detectors; the specialized "
+            "domains are gated into `p3-scan:{erc,aa,crypto}` and detailed in their "
+            "subphase skills. Drop into a single group only for a targeted re-run.",
+            "",
+        ]
+    return []
+
+
+def render_checklist(spec: SkillSpec, grouped: dict) -> str:
+    mcp_tools = _mcp_tools_for(grouped, spec.mcp_groups)
+    bins = _external_bins_for(spec.ext_phase)
+    # "p3-scan:erc" → "3", "p10" → "10", "p3" → "3".
+    phase_num = spec.set_phase.split(":")[0].removeprefix("p").removesuffix("-scan")
+
+    L: list[str] = []
+    label = "subphase" if spec.kind == "p3-sub" else "phase"
+    heading = (
+        f"Phase {phase_num} subphase — {spec.title}"
+        if spec.kind == "p3-sub"
+        else f"Phase {phase_num} — {spec.title}"
+    )
+    L.append(f"# {heading} · tool checklist")
+    L.append("")
+    L.append(
+        "> **Generated** from the live MCP + external-tool registries by "
+        "`.claude/skills/_generate_phase_checklists.py`. Do not edit by hand — "
+        "re-run the generator after changing the tool surface, then commit."
+    )
+    L.append("")
+    L.append(
+        f"Call `set_phase(\"{spec.set_phase}\")` first. **Run every tool below whose "
+        "precondition the target meets** — route by what p1 fingerprinting and the "
+        "p2 threat model found (protocol category, ERCs, upgrade model, "
+        "cross-chain/bridge surface, oracle/AMM usage). A tool is left unrun only "
+        "when it is genuinely **N/A** for the target (record why) or its external "
+        "binary is **absent** (it no-ops with a `skippedReason`). Close the "
+        f"{label} by reconciling **run / N/A / skipped**. Lead: `{spec.lead}` · "
+        f"command: `{spec.command}`."
+    )
+    L.append("")
+    L += _header_note(spec)
+
+    L.append(f"## MCP tools ({len(mcp_tools)})")
+    L.append("")
+    if mcp_tools:
+        for name, desc in mcp_tools:
+            L.append(f"- [ ] `{name}` — {desc}" if desc else f"- [ ] `{name}`")
+    else:
+        L.append("_(none — this phase's work is driven by the lead subagent + core tools)_")
+    L.append("")
+
+    L.append(f"## External binaries this phase invokes ({len(bins)})")
+    L.append("")
+    L.append(
+        "From `tools_report` / the Phase-0 pre-flight. A missing binary degrades "
+        "gracefully (its tool records a `skippedReason`); install it to un-degrade."
+    )
+    L.append("")
+    if bins:
+        for name, binary, hint in bins:
+            tail = f" — install: `{hint}`" if hint else ""
+            L.append(f"- [ ] `{binary}` ({name}){tail}")
+    elif spec.kind == "p3-sub":
+        L.append("_(none — these are pure source-level detectors; no external binary)_")
+    else:
+        L.append("_(none — pure reasoning/reporting phase; no external binary to install)_")
+    L.append("")
+
+    return "\n".join(L).rstrip() + "\n"
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--check", action="store_true",
+                    help="write nothing; exit 1 if any committed checklist is stale")
+    args = ap.parse_args(argv)
+
+    collect_mcp = _load_collect_mcp()
+    _tools, _group_map, grouped = collect_mcp()
+
+    stale: list[str] = []
+    for spec in SKILLS:
+        body = render_checklist(spec, grouped)
+        path = _SKILLS_DIR / spec.dirname / "checklist.md"
+        if args.check:
+            current = path.read_text(encoding="utf-8") if path.exists() else ""
+            if current != body:
+                stale.append(str(path.relative_to(_REPO_ROOT)))
+        else:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(body, encoding="utf-8")
+            print(f"  wrote {path.relative_to(_REPO_ROOT)}")
+
+    if args.check:
+        if stale:
+            print("STALE phase checklists (re-run the generator and commit):",
+                  file=sys.stderr)
+            for s in stale:
+                print(f"  {s}", file=sys.stderr)
+            return 1
+        print("  all phase checklists match the live surface.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

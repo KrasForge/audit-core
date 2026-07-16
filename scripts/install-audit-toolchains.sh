@@ -4,77 +4,94 @@
 # run. Every path is import-/PATH-guarded in code, so audit-core works without
 # any of these — this script just un-degrades them.
 #
-# What each toolchain un-degrades:
-#   nashpy, radcad (pip)      -> equilibrium solver mixed-strategy enrichment
-#                               (Phase 5D) and the radCAD economic sweep runner
-#                               (Phase 6D.7) actually run instead of falling back
-#                               to the pure-Python verdict / scaffold-only.
-#   foundry (forge/anvil)     -> Phase-5D posture-B fork-validation of surfaced
-#                               incentive strategies (forkValidation != unknown).
-#   echidna                   -> the property/economic harnesses can be fuzzed.
-#   circom + snarkjs          -> Phase-1 zk-provenance VK reproduction + ceremony
-#                               verification (needs BOTH; snarkjs alone is not
-#                               enough for the VK-regeneration step).
+# Grouped by the pipeline phase each toolchain serves:
+#   Static analysis (p1/p3/p4): slither, mythril, semgrep, solhint, aderyn, wake
+#                               -> the automated-triage detectors actually run
+#                               instead of no-oping with a skippedReason.
+#   Fuzzing (p2/p5/p6):         foundry (forge/anvil/cast), echidna, medusa
+#                               -> invariant/property fuzzing + fork harness run.
+#   Formal / symbolic (p2/p5):  halmos  (+ mythril above doubles as symbolic)
+#                               -> the formal-verification harnesses run.
+#   Economic sim (p5/p6):       nashpy, radcad (pip) -> equilibrium mixed-strategy
+#                               enrichment + radCAD economic sweeps run.
+#   zk-provenance (p1):         circom + snarkjs -> VK reproduction + ceremony
+#                               verification (needs BOTH).
 #
 # Idempotent: skips anything already on PATH. Best-effort: a blocked download
 # (e.g. a restricted network policy) is reported, not fatal — install what you
-# can and the rest stays gracefully degraded.
+# can and the rest stays gracefully degraded. Re-run after fixing network/PATH.
 #
-# Usage:  bash scripts/install-audit-toolchains.sh [--pip-only]
+# Usage:
+#   bash scripts/install-audit-toolchains.sh              # everything below
+#   bash scripts/install-audit-toolchains.sh --pip-only   # just Python (pip) tools
+#   bash scripts/install-audit-toolchains.sh --analysis   # static+fuzzing+formal only
+#                                                          # (skip sim/zk enrichment)
 set -uo pipefail
 
-only_pip=0
-[ "${1:-}" = "--pip-only" ] && only_pip=1
+mode="all"
+case "${1:-}" in
+  --pip-only)  mode="pip-only" ;;
+  --analysis)  mode="analysis" ;;
+  "")          mode="all" ;;
+  *) echo "unknown option: $1 (use --pip-only | --analysis)"; exit 2 ;;
+esac
 
 ok()   { printf '  \033[32m✓\033[0m %s\n' "$1"; }
 skip() { printf '  \033[33m•\033[0m %s\n' "$1"; }
 warn() { printf '  \033[31m✗\033[0m %s\n' "$1"; }
 have() { command -v "$1" >/dev/null 2>&1; }
 
+# Install a Python-based CLI tool. Prefer pipx (isolated), fall back to pip into
+# the current environment. $1 = binary probed on PATH, $2 = pip/pipx package.
+py_cli() {
+  local bin="$1" pkg="$2"
+  if have "$bin"; then ok "$bin already on PATH"; return 0; fi
+  if have pipx && pipx install "$pkg" >/dev/null 2>&1; then
+    ok "installed $pkg (pipx)"; return 0
+  fi
+  if python -m pip install --quiet "$pkg" >/dev/null 2>&1; then
+    ok "installed $pkg (pip)"; return 0
+  fi
+  warn "failed to install $pkg (network policy? pip/pipx present?) — $bin stays degraded"
+  return 1
+}
+
 echo "== audit-core optional toolchains =="
 
-# 1. Python economic-sim enrichment (pip / PyPI) --------------------------------
-echo "[pip] equilibrium + radCAD enrichment (nashpy, radcad)"
-if python -c "import nashpy, radcad" 2>/dev/null; then
-  ok "nashpy + radcad already importable"
-else
-  if python -m pip install --quiet nashpy radcad; then
+# 1. Static analysis (Phase 1/3/4) --------------------------------------------
+# The automated-triage workhorses. Each is import-/PATH-guarded; missing ones
+# just no-op with a skippedReason, thinning triage.
+echo "[static] slither / mythril / semgrep / wake  (pip)  + solhint (npm) + aderyn (cargo)"
+py_cli slither slither-analyzer   # also provides slither-prop + slither-check-erc (erc20-verifier)
+py_cli myth    mythril            # doubles as the symbolic-execution engine (Formal, below)
+py_cli semgrep semgrep
+py_cli wake    eth-wake
+if have solhint; then ok "solhint already on PATH"
+elif have npm && npm install -g solhint >/dev/null 2>&1; then ok "installed solhint (npm)"
+else warn "solhint not installed (npm present?) — static lint stays degraded"; fi
+if have aderyn; then ok "aderyn already on PATH"
+elif have cargo && cargo install aderyn >/dev/null 2>&1; then ok "installed aderyn (cargo)"
+else skip "aderyn skipped (needs cargo) — Rust-based AST detectors stay degraded"; fi
+
+# 2. Formal / symbolic (Phase 2/5) --------------------------------------------
+echo "[formal] halmos  (pip)   (mythril above covers symbolic execution)"
+py_cli halmos halmos
+
+# 3. Python economic-sim enrichment (pip / PyPI) ------------------------------
+if [ "$mode" != "analysis" ]; then
+  echo "[pip] equilibrium + radCAD enrichment (nashpy, radcad)"
+  if python -c "import nashpy, radcad" 2>/dev/null; then
+    ok "nashpy + radcad already importable"
+  elif python -m pip install --quiet nashpy radcad; then
     ok "installed nashpy + radcad (pip install audit-core[sim])"
   else
     warn "pip install nashpy radcad failed (network policy?)"
   fi
 fi
 
-if [ "$only_pip" = 1 ]; then echo "done (--pip-only)"; exit 0; fi
+if [ "$mode" = "pip-only" ]; then echo "done (--pip-only)"; exit 0; fi
 
-# 2. snarkjs (npm) -------------------------------------------------------------
-echo "[npm] snarkjs (zk-provenance ceremony verify)"
-if have snarkjs; then
-  ok "snarkjs already on PATH ($(snarkjs --version 2>/dev/null | head -1))"
-elif have npm; then
-  if npm install -g snarkjs >/dev/null 2>&1; then ok "installed snarkjs"; else warn "npm install -g snarkjs failed"; fi
-else
-  warn "npm not found — install Node.js to get snarkjs"
-fi
-
-# 3. circom (cargo build from source) -----------------------------------------
-echo "[cargo] circom (zk-provenance VK regeneration)"
-if have circom; then
-  ok "circom already on PATH"
-elif have cargo; then
-  tmp="$(mktemp -d)"
-  if git clone --depth 1 https://github.com/iden3/circom.git "$tmp/circom" >/dev/null 2>&1 \
-     && cargo install --path "$tmp/circom/circom" >/dev/null 2>&1; then
-    ok "built + installed circom"
-  else
-    warn "circom build failed (github reachable? cargo present?)"
-  fi
-  rm -rf "$tmp"
-else
-  warn "cargo not found — install Rust to build circom"
-fi
-
-# 4. Foundry (forge / anvil / cast) -------------------------------------------
+# 4. Fuzzing — Foundry (forge / anvil / cast) ---------------------------------
 # Two acquisition paths, tried in order:
 #   (a) foundryup — the official installer (needs foundry.paradigm.xyz).
 #   (b) cargo build from source (needs github.com + index.crates.io) — the
@@ -84,10 +101,10 @@ fi
 #       an older toolchain.
 # NOTE: either path still needs solc from binaries.soliditylang.org at BUILD
 # time (svm-rs-builds) AND at RUN time (forge compiles the harness). If that
-# host is blocked, forge cannot build or run and posture-B fork-validation
-# stays degraded regardless of which acquisition path succeeds. See
-# docs/external-tools.md ("Required network hosts").
-echo "[foundry] forge/anvil (posture-B fork-validation)"
+# host is blocked, forge cannot build or run and dynamic analysis stays degraded
+# regardless of which acquisition path succeeds. See docs/external-tools.md
+# ("Required network hosts").
+echo "[foundry] forge/anvil/cast (compile + invariant fuzz + fork harness)"
 if have forge; then
   ok "forge already on PATH"
 elif curl -fsSL https://foundry.paradigm.xyz | bash >/dev/null 2>&1 \
@@ -110,7 +127,7 @@ else
   warn "foundry unreachable: foundryup blocked and cargo absent (install Rust to build from source)"
 fi
 
-# 5. Echidna (release binary) --------------------------------------------------
+# 5. Fuzzing — Echidna (release binary) ---------------------------------------
 echo "[release] echidna (property/economic fuzzing)"
 if have echidna; then
   ok "echidna already on PATH"
@@ -125,14 +142,62 @@ else
   rm -f /tmp/echidna.tgz
 fi
 
+# 6. Fuzzing — Medusa (go install / release) ----------------------------------
+echo "[go] medusa (coverage-guided invariant fuzzing)"
+if have medusa; then
+  ok "medusa already on PATH"
+elif have go && go install github.com/crytic/medusa@latest >/dev/null 2>&1 \
+     && { export PATH="$(go env GOPATH)/bin:$PATH"; have medusa; }; then
+  ok "installed medusa (go install; add \$(go env GOPATH)/bin to PATH)"
+else
+  warn "medusa not installed (go toolchain present?) — see crytic/medusa releases"
+fi
+
+if [ "$mode" = "analysis" ]; then
+  echo
+  echo "done (--analysis: static + fuzzing + formal; skipped sim/zk enrichment)"
+else
+  # 7. snarkjs (npm) — zk-provenance ------------------------------------------
+  echo "[npm] snarkjs (zk-provenance ceremony verify)"
+  if have snarkjs; then
+    ok "snarkjs already on PATH ($(snarkjs --version 2>/dev/null | head -1))"
+  elif have npm; then
+    if npm install -g snarkjs >/dev/null 2>&1; then ok "installed snarkjs"; else warn "npm install -g snarkjs failed"; fi
+  else
+    warn "npm not found — install Node.js to get snarkjs"
+  fi
+
+  # 8. circom (cargo build from source) — zk-provenance -----------------------
+  echo "[cargo] circom (zk-provenance VK regeneration)"
+  if have circom; then
+    ok "circom already on PATH"
+  elif have cargo; then
+    tmp="$(mktemp -d)"
+    if git clone --depth 1 https://github.com/iden3/circom.git "$tmp/circom" >/dev/null 2>&1 \
+       && cargo install --path "$tmp/circom/circom" >/dev/null 2>&1; then
+      ok "built + installed circom"
+    else
+      warn "circom build failed (github reachable? cargo present?)"
+    fi
+    rm -rf "$tmp"
+  else
+    warn "cargo not found — install Rust to build circom"
+  fi
+fi
+
 echo
 echo "Summary (PATH now):"
-for t in nashpy:python-mod radcad:python-mod snarkjs circom forge anvil echidna; do
+for t in slither:bin myth:bin semgrep:bin solhint:bin aderyn:bin wake:bin \
+         halmos:bin forge:bin anvil:bin echidna:bin medusa:bin; do
   name="${t%%:*}"
-  if [ "${t##*:}" = "python-mod" ]; then
-    python -c "import $name" 2>/dev/null && ok "$name (python)" || skip "$name (python) — degraded"
-  else
-    have "$name" && ok "$name" || skip "$name — gated path stays degraded"
-  fi
+  have "$name" && ok "$name" || skip "$name — gated path stays degraded"
 done
-echo "audit-core degrades gracefully for anything still missing."
+if [ "$mode" != "analysis" ]; then
+  for t in nashpy radcad; do
+    python -c "import $t" 2>/dev/null && ok "$t (python)" || skip "$t (python) — degraded"
+  done
+  for t in snarkjs circom; do
+    have "$t" && ok "$t" || skip "$t — gated path stays degraded"
+  done
+fi
+echo "audit-core degrades gracefully for anything still missing — re-run tools_report / '/doctor' to confirm."

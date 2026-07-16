@@ -62,6 +62,19 @@ terse-return env vars, and the `.mcp.json` knobs are catalogued in
 - **Graceful degradation is the contract.** Every tool no-ops with a `skippedReason` when
   its external binary is absent. A skipped tool is normal — surface it and keep going;
   run `/doctor` (`tools_report`) first to set expectations.
+- **Run the full applicable surface each phase (completeness).** Within a phase, do **not**
+  cherry-pick the load-bearing tools named by the slash command — run *every* tool the phase
+  exposes that **applies to this target**, then account for the rest. The command names only
+  the load-bearing few; the full set is the phase's tool table below (and `set_phase("pN")` +
+  `list_tool_groups` enumerate it live). "Applies" = the tool's precondition holds for the
+  target — route by what p1 fingerprinting and the p2 threat model found (protocol category,
+  ERCs/token standards, upgrade model, cross-chain/bridge surface, oracle/AMM usage, …). For
+  **p3**, `scan_all` runs every source-level scanner at once — prefer it over hand-picking a
+  handful. A tool is legitimately *not* run only when (a) it is genuinely N/A for the target
+  (record why), or (b) its external binary is absent (it no-ops with a `skippedReason` — the
+  degradation contract, not a choice). **Close each phase by reconciling its surface:** tools
+  run, tools N/A (with reason), tools skipped (missing binary) — so "didn't run" is always a
+  recorded decision, never an oversight.
 - **Subagents keep the main thread lean.** Each phase has a **lead** that fans out to
   **domain specialists** (in parallel where independent) and synthesizes their output in
   its own isolated context, returning a concise result. The slash commands delegate to
@@ -78,12 +91,20 @@ terse-return env vars, and the `.mcp.json` knobs are catalogued in
 **Purpose.** Establish the engagement's ground truth before any analysis: the effective
 in/out-of-scope surface, the upgrade/trust model, provenance integrity, and where effort
 should concentrate. A provenance red flag caps how far the rest of the audit can trust
-the source.
+the source. This phase also runs a **tool-environment pre-flight** — a *report → install →
+re-verify* loop (`tools_report` + `check_external_server_env`, then
+`scripts/install-audit-toolchains.sh`, then `tools_report` again; for a non-EVM target the
+pack's `<pack>-doctor`) — so the tools every *later* phase needs (static analysis, fuzzing,
+formal/symbolic) are actually installed *before* the audit runs, instead of being discovered
+as a silently-degraded phase later.
 
 **Command:** `/scope` (starts `set_phase("p0")`) · **Lead:** `scope-analyst`
 
 | Tool | What it does |
 |---|---|
+| `tools_report` | **Pre-flight** — ✓/✗ table of the ~60 optional external binaries (Slither, Aderyn, Mythril, Semgrep, Foundry, Echidna, Medusa, Halmos, …) grouped by the phase that invokes each, **with a per-tool install hint for what's missing**, so load-bearing gaps are surfaced (and fixable) before analysis begins |
+| `check_external_server_env` | **Pre-flight** — confirms the external data-source MCP servers (Etherscan, GitHub, …) have their required env vars set (missing-key servers simply won't connect) |
+| `scripts/install-audit-toolchains.sh` | **Pre-flight** — bundled installer that un-degrades the load-bearing static-analysis / fuzzing / formal toolchains (idempotent + best-effort); `--analysis` for just those, `--pip-only` for the Python tools |
 | `engagement_source` | Bounty competition link + resolved GitHub repo → `scope.json` (`source` block); auto-detects the platform |
 | `scope_recon` | Framework, contracts, dependencies, upgrade model → `scope.json` |
 | `provenance_check` | Commit integrity, submodule pinning, build reproducibility, deployed-bytecode match → `provenance.json` |
@@ -561,7 +582,7 @@ These aren't tied to a single phase.
 
 | Command | Tool | What it does |
 |---|---|---|
-| `/doctor` | `tools_report` | ✓/✗ table of the ~40 optional external tools (Slither, Aderyn, Mythril, Foundry, Echidna, Medusa, Halmos, Heimdall, sol2uml, semgrep, …), grouped by phase. **Run first** — it tells you how much of each phase will execute vs. degrade. |
+| `/doctor` | `tools_report` | ✓/✗ table of the ~60 optional external tools (Slither, Aderyn, Mythril, Foundry, Echidna, Medusa, Halmos, Heimdall, sol2uml, semgrep, …), grouped by the phase that invokes each, **with a per-tool `→ install:` hint for what's missing**. **Run first** — it tells you how much of each phase will execute vs. degrade, and how to un-degrade it (`bash scripts/install-audit-toolchains.sh`). Phase 0's pre-flight runs this as a report → install → re-verify loop. |
 | `/fork-delta` | `fork_delta` | "The bug lives in the diff." Detect the canonical upstream (Uniswap/Compound/Aave/Solmate/OZ/…), diff comment/whitespace-insensitively, classify each changed hunk, rank by risk → `p1_fingerprinting/fork-delta.json` with a `reviewOrder` queue (`file:startLine-endLine`, highest-risk first). |
 | `/review-diff <repo> <base> [head]` | `review_diff` | PR-native diff review: scan only the `.sol` files the diff touched, widened to their **reverse-import closure**, with the curated `scan_all` set. Tags each finding `onChangedLine` (a CI bot can post it inline) or `dependent` (in a caller pulled in by the closure). Filtered to `severity_min`, redacted → `audit-output/review-diff.json`. Ships as a GitHub Action (`.github/workflows/pr-review.yml` + `scripts/pr_review_comment.py`). |
 | `/sarif` | `export_sarif` | Map `triaged-findings.json` / `static-analysis.json` → SARIF 2.1.0 (`ruleId` = detector/DASP category, `level` = severity, `locations` = file+region) → `audit-output/findings.sarif`. Run **after** `/triage` or `/severity`. |
