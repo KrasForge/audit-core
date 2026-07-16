@@ -47,6 +47,7 @@ mechanism-design space. Offline and deterministic: no paid API, no RNG.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from itertools import product
@@ -117,6 +118,12 @@ class _Template:
     rationale: str
     multi_actor: bool = False     # report the N-actor count, not a single actor
     detail: _Detail | None = None  # deeper-fidelity model builder (#1649), if any
+    # Signals whose supplied value actually *moves the profit delta*; the #1679
+    # evidence gate uses these, not every reported `param_keys`. Empty => the gate
+    # falls back to `param_keys` (they coincide). first-mover-exit sets this to
+    # ``("backingRatio",)`` because nActors is a reported parameter but does not
+    # drive its profit at the default backing (n-independent for n>=2) (#1822).
+    driver_keys: tuple[str, ...] = ()
 
 
 def _search(
@@ -460,7 +467,8 @@ _TEMPLATES: tuple[_Template, ...] = (
         "claimant",
         "under partial backing / illiquidity the rational move is to exit first, "
         "leaving the withdrawal queue / last-out insolvent (22.4)",
-        multi_actor=True, detail=_detail_withdrawal_queue),
+        multi_actor=True, detail=_detail_withdrawal_queue,
+        driver_keys=("backingRatio",)),
     _Template(
         "reflexive-collateral", "22.5", "Reflexivity / death-spiral trigger",
         "attacker",
@@ -572,6 +580,22 @@ def _value_flow_markers(value_flow: dict | None) -> str:
     return " ".join(leaves).lower()
 
 
+def _finite_float(v: object) -> float | None:
+    """Coerce a numeric signal to a finite ``float``, or ``None`` when it is not
+    one. Rejects bools, and — crucially — ``NaN`` / ``inf``: ``json.loads``
+    happily parses ``NaN`` from a params.json, ``isinstance(nan, float)`` is
+    true, and ``int(nan)`` then raises deep in a template, crashing the tool
+    instead of degrading gracefully. Guarding here keeps a malformed signal from
+    escaping the graceful-degradation contract (#1822)."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    try:
+        f = float(v)
+    except (OverflowError, TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
 def _signals(
     fingerprint: dict | None,
     value_flow: dict | None,
@@ -594,9 +618,9 @@ def _signals(
     evidenced: set[str] = set()
     for src in (fingerprint, value_flow, invariants, threat_model):
         for k in _DEFAULTS:
-            v = (src or {}).get(k)
-            if isinstance(v, (int, float)) and not isinstance(v, bool):
-                s[k] = float(v)
+            f = _finite_float((src or {}).get(k))
+            if f is not None:
+                s[k] = f
                 evidenced.add(k)
     # actors.json (a documented 5D input) sets the N-actor count for the
     # multi-agent games; without it every bank-run modelled the default N. (#1140)
@@ -605,9 +629,11 @@ def _signals(
         s["nActors"] = float(len(actor_list))
         evidenced.add("nActors")
     for k, v in (params or {}).items():
-        if k in _DEFAULTS and isinstance(v, (int, float)) and not isinstance(v, bool):
-            s[k] = float(v)
-            evidenced.add(k)
+        if k in _DEFAULTS:
+            f = _finite_float(v)
+            if f is not None:
+                s[k] = f
+                evidenced.add(k)
     return s, evidenced
 
 
@@ -632,6 +658,7 @@ def run_incentive_simulation(
     params: dict | None = None,
     output_dir: Path | None = None,
     horizon: int = _HORIZON,
+    skip_tools: bool = False,
 ) -> dict:
     """Search the templated class-22 strategies against the target's fingerprint
     and payoff signals, surfacing any where honest participation is not the
@@ -639,6 +666,11 @@ def run_incentive_simulation(
 
     Returns an ``IncentiveSimResults`` dict. ``status`` is ``"run"`` when a
     fingerprint was supplied (the search ran) and ``"planned"`` otherwise.
+
+    ``skip_tools`` is forwarded to the posture-B fork validation: when true the
+    harness scaffolds are still written (posture C) but no ``forge``/``echidna``
+    run is attempted, so a caller can avoid the slow, unexpected work of running
+    the toolchain against scaffolds that are not yet target-wired (#1822).
     """
     protocol_type = str((fingerprint or {}).get("category", "")).lower()
     flagged = _class22_rows(threat_model)
@@ -667,7 +699,12 @@ def run_incentive_simulation(
         # the hardcoded default, not a measured input — surface it, but mark it a
         # "default-assumption" so the module does not present a category-driven
         # guess as an evidence-driven finding.
-        evidence_backed = any(k in evidenced for k in tmpl.param_keys)
+        # Gate on the signals that actually move the profit (driver_keys), not
+        # every reported parameter: e.g. nActors is reported for first-mover-exit
+        # but does not drive its profit at the default backing, so an actors.json
+        # that only supplies nActors must not masquerade as evidence (#1822).
+        evidence_keys = tmpl.driver_keys or tmpl.param_keys
+        evidence_backed = any(k in evidenced for k in evidence_keys)
         confidence = "candidate" if evidence_backed else "default-assumption"
         if not evidence_backed:
             default_assumption_rows += 1
@@ -730,6 +767,7 @@ def run_incentive_simulation(
         )
         scaffold_and_validate_strategies(
             result, repo, output_dir=output_dir, target=target,
+            skip_tools=skip_tools,
         )
     return result
 

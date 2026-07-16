@@ -64,7 +64,9 @@ _EXTERNAL_CALL = re.compile(
 # A storage-ish write inside a loop: indexed assignment, .push, or delete.
 _STORAGE_WRITE = re.compile(r"\w+\[[^\]]*\]\s*=(?!=)|\.push\s*\(|\bdelete\s+\w")
 _PUSH = re.compile(r"(\w+)\.push\s*\(")
-_LENGTH_CAP = re.compile(r"require\s*\([^;]*\.length")
+# An explicit numeric *upper* bound (`i < 100`, `i <= 8`) caps the iteration
+# count. `<`/`<=` only — `> 0` is a decreasing loop's lower bound, not a cap.
+_NUMERIC_CAP = re.compile(r"<=?\s*\d+\b")
 _STATE_ARRAY = re.compile(
     r"^\s*[\w.\[\]]+\[\]\s+(?:public|private|internal)?\s*\w+\s*;", re.MULTILINE
 )
@@ -150,7 +152,46 @@ def _paren_content(text: str, open_paren: int) -> str:
     return text[open_paren + 1:]
 
 
+def _matching_paren(text: str, open_paren: int) -> int:
+    """Index of the ``)`` matching the ``(`` at *open_paren* (or ``len(text)``)."""
+    depth = 0
+    for i in range(open_paren, len(text)):
+        if text[i] == "(":
+            depth += 1
+        elif text[i] == ")":
+            depth -= 1
+            if depth == 0:
+                return i
+    return len(text)
+
+
+def _loop_body(text: str, after_paren: int) -> tuple[str, int, int] | None:
+    """Return ``(body, body_start, body_end)`` for the loop whose condition's
+    closing ``)`` is at *after_paren*.
+
+    A braced body (``for (...) { ... }``) is delimited by matching braces. A
+    braceless single-statement body (``for (...) doThing();``) runs to the next
+    ``;`` — grabbing the next ``{`` (an unrelated later block) would miss the
+    real body and misclassify the loop. Returns ``None`` when no body follows."""
+    j = after_paren + 1
+    while j < len(text) and text[j].isspace():
+        j += 1
+    if j >= len(text):
+        return None
+    if text[j] == "{":
+        return _brace_body(text, j)
+    semi = text.find(";", j)
+    if semi == -1:
+        return text[j:], j, len(text)
+    return text[j:semi + 1], j, semi + 1
+
+
 def _growth_class(condition: str, growable: set[str]) -> str:
+    # An explicit numeric upper bound (`i < arr.length && i < 100`) caps the
+    # iteration count regardless of any `.length` term — it never scales with
+    # caller input, so classify it constant before the `.length` heuristic.
+    if _NUMERIC_CAP.search(condition):
+        return "O(1)"
     if ".length" in condition:
         base = re.search(r"(\w+)\.length", condition)
         if base and base.group(1) in growable:
@@ -160,6 +201,16 @@ def _growth_class(condition: str, growable: set[str]) -> str:
     if re.search(r"[<>]=?\s*\d+\b", condition):
         return "O(1)"
     return "O(n)-bounded"
+
+
+def _array_length_capped(text: str, arr: str) -> bool:
+    """True when a ``require(... <arr>.length ...)`` caps *arr* specifically.
+
+    Scoped per-array so a length cap on one array doesn't mask an uncapped
+    sibling in the same file."""
+    return bool(
+        re.search(rf"require\s*\([^;]*\b{re.escape(arr)}\.length", text)
+    )
 
 
 def _scan_file(rel: str, text: str) -> list[GasHotspot]:
@@ -178,8 +229,13 @@ def _scan_file(rel: str, text: str) -> list[GasHotspot]:
     # Loop-based hotspots.
     for lm in _LOOP_RE.finditer(text):
         paren = text.find("(", lm.start())
-        condition = _paren_content(text, paren) if paren != -1 else ""
-        body_info = _brace_body(text, lm.start())
+        if paren == -1:
+            continue
+        close_paren = _matching_paren(text, paren)
+        condition = text[paren + 1:close_paren]
+        # Body starts *after* the condition's `)`, so a braceless loop body is
+        # bounded by the next `;`, not the next `{` (which may be a later block).
+        body_info = _loop_body(text, close_paren)
         if body_info is None:
             continue
         body, open_idx, _close = body_info
@@ -219,9 +275,12 @@ def _scan_file(rel: str, text: str) -> list[GasHotspot]:
             ))
 
     # Uncapped growth: a public/external fn pushes to a state array with no
-    # length cap anywhere in the file.
-    if has_public and not _LENGTH_CAP.search(text):
+    # length cap *on that array* (a `require(...other.length...)` elsewhere must
+    # not suppress a genuinely uncapped array).
+    if has_public:
         for arr in sorted(growable):
+            if _array_length_capped(text, arr):
+                continue
             push_m = re.search(rf"\b{re.escape(arr)}\.push\s*\(", text)
             if push_m is None:
                 continue
@@ -298,6 +357,9 @@ def _load_curves(output_dir: Path | None, block_gas_limit: int) -> list[GasScali
             GasCurvePoint(inputSize=int(p.get("inputSize", 0)), gasUsed=int(p.get("gasUsed", 0)))
             for p in c.get("points", []) if isinstance(p, dict)
         ]
+        # Sort by input size so `crossesLimitAt` is the *minimal* crossing input,
+        # not whichever point the interchange file happened to list first.
+        points.sort(key=lambda p: p.inputSize)
         crosses = 0
         for p in points:
             if p.gasUsed >= gate:

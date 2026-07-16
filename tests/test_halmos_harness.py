@@ -137,6 +137,65 @@ class TestGenerate:
         assert "function check_dup()" in src
         assert "function check_dup_2()" in src
 
+    def test_invariant_id_is_escaped_in_assert_label(self):
+        # A quote in the invariant id must not break out of the Solidity string
+        # literal in the assertTrue label — an unescaped id yields an
+        # uncompilable harness → zero symbolic results (#1819).
+        invs = [Invariant('weird"id', "target.a() >= 0", "")]
+        src = hh.generate_halmos_tests(invs, [], "Vault", "src/Vault.sol")
+        assert 'assertTrue(target.a() >= 0, "weird\\"id");' in src
+        # the raw, label-opening form does not appear
+        assert '"weird"id"' not in src
+
+    def test_sol_str_literal_escapes_specials(self):
+        assert hh._sol_str_literal("plain") == "plain"
+        assert hh._sol_str_literal('a"b') == 'a\\"b'
+        assert hh._sol_str_literal("a\\b") == "a\\\\b"
+        assert hh._sol_str_literal("a\nb\tc\rd") == "a\\nb\\tc\\rd"
+
+    def test_constructor_args_emit_setup_valid_deploy(self):
+        # (#1819 b) A constructor with params cannot deploy as bare `new C()`
+        # (`Wrong argument count`). The halmos setUp must pass setUp-valid
+        # type-default args — an `address` becomes `address(this)`, NOT the
+        # handler-scoped `actor` local — so the symbolic harness compiles.
+        eps = [EntryPoint("go", (), "nonpayable")]
+        src = hh.generate_halmos_tests(
+            [], eps, "Vault", "src/Vault.sol",
+            constructor_params=("address", "uint256"))
+        assert "target = new Vault(address(this), 0);" in src
+        assert "new Vault()" not in src
+        assert "new Vault(actor" not in src
+        # a no-arg constructor is unchanged (backward compatible default).
+        assert "target = new Vault();" in hh.generate_halmos_tests(
+            [], eps, "Vault", "src/Vault.sol")
+
+    def test_enum_param_drives_integer_default_not_address(self):
+        # (#1819 c) An enum param has no Halmos symbolic constructor and falls
+        # back to `_default_value`. Without enum context that yields the
+        # uncompilable `Vote(address(0))`; the driver must thread the enum type
+        # set so it emits the integer cast `Vote(0)` instead.
+        eps = [EntryPoint("cast", ("Vote",), "nonpayable", (), (), (0,), ())]
+        src = hh.generate_halmos_tests([], eps, "Gov", "src/Gov.sol")
+        assert "target.cast(Vote(0))" in src
+        assert "Vote(address(0))" not in src
+
+    def test_udvt_param_drives_wrap_default_not_address(self):
+        # (#1819 c) A user-defined value-type param likewise falls back to
+        # `_default_value`; its zero value is `Price.wrap(0)`, never the
+        # contract-style `Price(address(0))`.
+        eps = [EntryPoint("setPrice", ("Price",), "nonpayable", (), (), (), (0,))]
+        src = hh.generate_halmos_tests([], eps, "P", "src/P.sol")
+        assert "target.setPrice(Price.wrap(0))" in src
+        assert "Price(address(0))" not in src
+
+    def test_symbolic_arg_threads_enum_and_udvt_context(self):
+        # Unit check: `_symbolic_arg` forwards enum/udvt context to
+        # `_default_value` for types Halmos cannot make symbolic. (#1819)
+        assert hh._symbolic_arg("Vote", "l", enums={"Vote"}) == "Vote(0)"
+        assert hh._symbolic_arg("Price", "l", udvts={"Price"}) == "Price.wrap(0)"
+        # no context -> bare contract cast (unchanged legacy behaviour).
+        assert hh._symbolic_arg("Vote", "l") == "Vote(address(0))"
+
 
 # ── parse ──────────────────────────────────────────────────────────────
 
@@ -206,11 +265,47 @@ class TestRun:
         assert res["provenProperties"][0]["tool"] == "halmos"
         assert res["testRuns"][0]["result"] == "pass"
 
+    def test_zero_exit_without_verdict_is_not_ok(self, tmp_path, monkeypatch):
+        # A halmos run that exits 0 with unparseable/empty output proves
+        # nothing; it must not read as a clean run (ok:true) just because the
+        # process returned 0 and named no violations. (#1819)
+        repo = _repo(tmp_path)
+
+        class _Proc:
+            returncode = 0
+            stdout = "halmos 0.1.0\nNothing to run.\n"
+            stderr = ""
+
+        monkeypatch.setattr(hh.shutil, "which", lambda name: "/usr/bin/halmos")
+        monkeypatch.setattr(hh, "run", lambda *a, **k: _Proc())
+        res = hh.run_halmos(repo)
+        assert res["ran"] is True
+        assert res["ok"] is False
+        assert res["provenProperties"] == [] and res["violations"] == []
+        assert "no parseable" in res["skippedReason"]
+
     def test_no_target_degrades(self, tmp_path):
         repo = tmp_path / "empty"
         repo.mkdir()
         res = hh.run_halmos(repo)
         assert res["skippedReason"] == "no suitable target contract found"
+
+    def test_run_threads_constructor_args_into_harness(self, tmp_path):
+        # End-to-end: `run_halmos` must detect the target's constructor params and
+        # deploy `new Vault(address(this))`, not the invalid bare `new Vault()`,
+        # so the written harness compiles for a constructor-arg target. (#1819)
+        repo = tmp_path / "repo"
+        (repo / "src").mkdir(parents=True)
+        (repo / "src" / "Vault.sol").write_text(
+            "pragma solidity ^0.8.13;\n"
+            "contract Vault {\n"
+            "    constructor(address admin) {}\n"
+            "    function deposit(uint256 assets) external returns (uint256) {}\n"
+            "}\n")
+        hh.run_halmos(repo, skip_tools=True)
+        harness = (repo / "test" / "audit-core" / "HalmosChecks.t.sol").read_text()
+        assert "target = new Vault(address(this));" in harness
+        assert "new Vault()" not in harness
 
 
 # ── CLI end-to-end ─────────────────────────────────────────────────────

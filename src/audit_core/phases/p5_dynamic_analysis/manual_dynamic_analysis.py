@@ -41,6 +41,14 @@ PHASE = "5C"
 _TEST_RUNNERS = ("forge", "medusa", "echidna", "halmos")
 _SOROBAN_RUNNERS = ("cargo",)
 
+#: Fuzzer statuses meaning the campaign hit its budget without a verdict —
+#: neither pass nor fail. Recorded as ``_INCONCLUSIVE`` and kept out of the
+#: "tested" set so an unresolved (in-progress) property is not dropped from
+#: untested-invariants.json as if it had been verified. (#1805)
+_INPROGRESS_STATUSES = frozenset({"fuzzing", "in_progress", "inprogress", "running"})
+#: Result value recorded for an in-progress / unresolved run.
+_INCONCLUSIVE = "inconclusive"
+
 
 def _no_test_runner(is_soroban: bool) -> bool:
     """True when none of the expected test-runner binaries are on PATH."""
@@ -60,6 +68,34 @@ def _log(msg: str) -> None:
 
 
 # ── Forge test JSON parser ──────────────────────────────────────────────
+
+
+def _forge_duration_ms(duration: object) -> str:
+    """Render a forge per-test ``duration`` as an ``"<n>ms"`` string.
+
+    Forge ``--json`` emits per-test durations as a ``{"secs": S, "nanos": N}``
+    object; the old ``f"{duration}ms"`` on that truthy dict produced a bogus
+    ``"{'secs': 0, 'nanos': …}ms"`` (#1805). Compute the milliseconds from the
+    object; accept a bare number too, and no-op (``""``) on anything else so a
+    malformed value never crashes or leaks a dict repr.
+    """
+    if isinstance(duration, dict):
+        secs = duration.get("secs") or 0
+        nanos = duration.get("nanos") or 0
+        try:
+            ms = secs * 1000 + nanos / 1_000_000
+        except TypeError:
+            return ""
+        if ms == int(ms):
+            ms = int(ms)
+        return f"{ms}ms"
+    if isinstance(duration, bool):  # guard: bool is an int subclass
+        return ""
+    if isinstance(duration, (int, float)):
+        return f"{duration}ms"
+    if isinstance(duration, str) and duration.strip():
+        return f"{duration}ms"
+    return ""
 
 
 def parse_forge_test_results(raw: str) -> list[SuiteRun]:
@@ -99,8 +135,7 @@ def parse_forge_test_results(raw: str) -> list[SuiteRun]:
 
             method = _infer_method_from_name(name)
             gas = _forge_gas(t)
-            duration_ms = t.get("duration", "")
-            duration_str = f"{duration_ms}ms" if duration_ms else ""
+            duration_str = _forge_duration_ms(t.get("duration"))
 
             counterexample = ""
             ce = t.get("counterexample") or t.get("decoded_logs") or ""
@@ -182,12 +217,18 @@ def parse_echidna_results(raw: str) -> tuple[list[SuiteRun], list[Violation]]:
         # rather than orphaning as a DYN-* entry (#1270).
         finding_id = str(entry.get("findingId") or "")
 
+        # Echidna's TestState `Solved` means the fuzzer FOUND a counterexample —
+        # the property is broken. It must map to `fail` (create a Violation), not
+        # pass; recording it clean marked a fuzzer-found bug as "tested clean" and
+        # dropped it from untested-invariants.json. (#1805)
         result_str = "pass"
-        if status in ("failed", "falsified"):
+        if status in ("failed", "falsified", "solved"):
             result_str = "fail"
         elif status in ("timeout",):
             result_str = "timeout"
-        elif status not in ("passed", "fuzzing", "solved"):
+        elif status in _INPROGRESS_STATUSES:
+            result_str = _INCONCLUSIVE
+        elif status != "passed":
             result_str = "error"
 
         runs.append(SuiteRun(
@@ -252,12 +293,17 @@ def parse_medusa_results(raw: str) -> tuple[list[SuiteRun], list[Violation]]:
         # rather than orphaning as a DYN-* entry (#1270).
         finding_id = str(entry.get("findingId") or "")
 
+        # An in-progress `fuzzing` status is budget-limited, not a verdict: record
+        # it inconclusive (not pass) so it is not counted as a verified property
+        # and dropped from untested-invariants.json. (#1805)
         result_str = "pass"
         if status in ("failed", "falsified"):
             result_str = "fail"
         elif status in ("timeout",):
             result_str = "timeout"
-        elif status not in ("passed", "fuzzing"):
+        elif status in _INPROGRESS_STATUSES:
+            result_str = _INCONCLUSIVE
+        elif status != "passed":
             result_str = "error"
 
         runs.append(SuiteRun(
@@ -375,6 +421,26 @@ _ECHIDNA_INDICATORS = ("echidna",)
 _FORGE_INDICATORS = ("test_results",)
 
 
+def _has_medusa_sequence(entries: list) -> bool:
+    """True if any property-test entry is *structurally* a medusa result.
+
+    Medusa carries its call sequence either as an entry-level ``sequence`` key or
+    as a ``counterexample`` object with a ``sequence`` key. Checking the actual
+    keys — rather than the substring ``"sequence"`` anywhere in the serialized
+    blob — stops an Echidna counterexample that merely *contains* the string
+    "sequence" (a call/arg value) from being misrouted to medusa. (#1805)
+    """
+    for e in entries:
+        if not isinstance(e, dict):
+            continue
+        if "sequence" in e:
+            return True
+        ce = e.get("counterexample")
+        if isinstance(ce, dict) and "sequence" in ce:
+            return True
+    return False
+
+
 def _detect_format(data: dict | list) -> str:
     """Heuristic detection of tool output format."""
     # Check top-level keys first for fast matching
@@ -386,13 +452,14 @@ def _detect_format(data: dict | list) -> str:
     # Array of property-test entries → echidna or medusa. Both tools emit a
     # top-level array of {name, status, counterexample}, so disambiguate before
     # defaulting to echidna: medusa's serialized output carries its own
-    # indicators, and its counterexamples are call `sequence` objects (a quoted
-    # "sequence" key), whereas echidna's are flat call lists.
+    # indicators, and its counterexamples are call `sequence` objects, which we
+    # detect by structural key (not a bare substring) so an echidna
+    # counterexample that merely contains "sequence" is not misrouted.
     if isinstance(data, list) and data:
         sample = data[0] if isinstance(data[0], dict) else {}
         if "name" in sample and "status" in sample:
             blob = json.dumps(data)[:2000].lower()
-            if any(ind in blob for ind in _MEDUSA_INDICATORS) or '"sequence"' in blob:
+            if any(ind in blob for ind in _MEDUSA_INDICATORS) or _has_medusa_sequence(data):
                 return "medusa"
             return "echidna"
     # Also handle {"tests": [...]} wrapper for echidna
@@ -432,14 +499,28 @@ def scan_result_files(directory: Path) -> list[tuple[Path, str]]:
         "attack-surface", "actors", "findings", "test-prep",
         "test-workspace", "exploit", "severity", "report", "remediation",
         "package", "tsconfig", "hardhat.config",
+        # Our own aggregate artefact: every sibling p5 tool folds into
+        # test-results.json (and test-results-summary via save_raw). Skipping it
+        # stops the aggregator re-ingesting its output as a `generic` file on
+        # re-run, which double-counted runs/violations into p7/p8. The
+        # "test-results" substring also matches "test-results-summary". (#1805)
+        "test-results",
     )
+
+    # 5B.2's own generated tool config `medusa.json` is structurally
+    # indistinguishable from a medusa *result* file to _detect_format, so it
+    # gets misdetected as a "medusa" result here. Skip it by EXACT basename —
+    # a substring "medusa" in _SKIP_NAMES would also wrongly drop legitimate
+    # result files like "medusa-results.json". (echidna.yaml is not scanned;
+    # only .json/.txt are, so only medusa.json needs guarding.) (#1810)
+    _SKIP_EXACT = frozenset({"medusa.json"})
 
     # JSON result files (forge, echidna, medusa, generic)
     for path in sorted(directory.rglob("*.json")):
         if not path.is_file():
             continue
         name_lower = path.name.lower()
-        if any(skip in name_lower for skip in _SKIP_NAMES):
+        if name_lower in _SKIP_EXACT or any(skip in name_lower for skip in _SKIP_NAMES):
             continue
         try:
             data = json.loads(path.read_text(errors="replace"))
@@ -454,7 +535,7 @@ def scan_result_files(directory: Path) -> list[tuple[Path, str]]:
         if not path.is_file():
             continue
         name_lower = path.name.lower()
-        if any(skip in name_lower for skip in _SKIP_NAMES):
+        if name_lower in _SKIP_EXACT or any(skip in name_lower for skip in _SKIP_NAMES):
             continue
         try:
             raw = path.read_text(errors="replace")
@@ -558,7 +639,10 @@ def update_findings_with_violations(
     ``findings["findings"]`` is the real top-level list key (``ManualFindings``
     has no ``items``).
     """
-    items = findings.get("findings") or []
+    # Graceful degradation: a malformed non-list `findings` (e.g. a dict) must
+    # not survive the `or []` and later crash `items.append(...)`. (#1805)
+    raw_items = findings.get("findings")
+    items = raw_items if isinstance(raw_items, list) else []
     by_id = {
         str(it.get("id") or "").strip(): it
         for it in items
@@ -570,6 +654,16 @@ def update_findings_with_violations(
         if isinstance(it, dict)
         and (key := (it.get("property", "") or it.get("title", "")).strip().lower())
     }
+    # Seed the DYN-* auto-id counter from the max existing DYN-NNN so a re-run
+    # (or the re-ingest of an earlier artefact) does not collide with or leave
+    # gaps around ids that already exist. (#1805)
+    dyn_max = 0
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        m = re.fullmatch(r"DYN-(\d+)", str(it.get("id") or "").strip())
+        if m:
+            dyn_max = max(dyn_max, int(m.group(1)))
 
     for v in violations:
         fid = (v.findingId or "").strip()
@@ -585,7 +679,11 @@ def update_findings_with_violations(
             continue
 
         # Orphan: no existing finding matched → append a new dynamic entry.
-        new_id = fid or f"DYN-{len(items) + 1:03d}"
+        if fid:
+            new_id = fid
+        else:
+            dyn_max += 1
+            new_id = f"DYN-{dyn_max:03d}"
         entry = {
             "id": new_id,
             "title": v.property,
@@ -615,7 +713,9 @@ def update_untested_invariants(
     ``untested`` is the deserialized ``untested-invariants.json`` (its
     top-level list key is ``invariants``, not ``items``).
     """
-    items = untested.get("invariants") or []
+    # Graceful degradation: coerce a malformed non-list `invariants` to []. (#1805)
+    raw_items = untested.get("invariants")
+    items = raw_items if isinstance(raw_items, list) else []
     tested_lower = {p.strip().lower() for p in tested_properties}
 
     # Remove invariants that were tested
@@ -699,25 +799,36 @@ def carry_forward_workspace(
         ))
         n_campaigns += 1
 
-    # Handler scaffolds — the generated invariant harnesses, one run per scaffold.
+    # Handler scaffolds — the generated invariant harnesses. Emit one run per
+    # invariant, deduped per-invariant against the scanned runs. The old code
+    # compared a comma-joined blob of all a scaffold's invariants against
+    # individual scanned property names, so a multi-invariant scaffold never
+    # matched (already-tested scaffolds re-emitted) and SuiteRun.property was an
+    # unsearchable blob. (#1805)
     n_harnesses = 0
     for s in test_workspace.get("handlerScaffolds") or []:
         if not isinstance(s, dict):
             continue
-        prop_str = ", ".join(
-            i for i in (s.get("invariants") or []) if isinstance(i, str)
-        )
-        if prop_str and prop_str.strip().lower() in scanned_props:
+        contract = str(s.get("contract") or "")
+        status = str(s.get("status") or "generated")
+        scaffold_path = s.get("scaffoldPath", "")
+        invariants = [i for i in (s.get("invariants") or []) if isinstance(i, str)]
+        # Drop invariants a real scanned run already covered; if the scaffold
+        # declared invariants and all are covered, skip it entirely.
+        remaining = [i for i in invariants if i.strip().lower() not in scanned_props]
+        if invariants and not remaining:
             continue
-        extra.append(SuiteRun(
-            method="invariant-fuzz",
-            tool="foundry-invariant",
-            target=str(s.get("contract") or ""),
-            property=prop_str,
-            result=str(s.get("status") or "generated"),
-            notes=f"5B harness scaffold: {s.get('scaffoldPath', '')}",
-        ))
-        n_harnesses += 1
+        # A scaffold with no declared invariants still carries as one placeholder.
+        for inv in remaining or [""]:
+            extra.append(SuiteRun(
+                method="invariant-fuzz",
+                tool="foundry-invariant",
+                target=contract,
+                property=inv,
+                result=status,
+                notes=f"5B harness scaffold: {scaffold_path}",
+            ))
+            n_harnesses += 1
 
     # Invariant triage — properties the auditor selected as test-worthy but that
     # have no executed run yet; seed them as pending so the triage is preserved.
@@ -871,7 +982,13 @@ def run_manual_dynamic_analysis(
 
     # ── Feedback: update untested-invariants.json ───────────────────
     if untested_invariants is not None:
-        tested = {r.property.strip() for r in all_runs if r.property}
+        # An in-progress/inconclusive run is not a verdict, so it must NOT count
+        # as "tested" and drop its property from untested-invariants.json. (#1805)
+        tested = {
+            r.property.strip()
+            for r in all_runs
+            if r.property and r.result != _INCONCLUSIVE
+        }
         if tested or all_proven:
             _log(f"updating untested invariants ({len(tested)} tested)")
             update_untested_invariants(untested_invariants, tested, all_proven)

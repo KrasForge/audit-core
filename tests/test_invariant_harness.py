@@ -11,11 +11,16 @@ a prose description still stubs (it would not compile if asserted verbatim).
 
 from __future__ import annotations
 
+import re
+
 from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
     EntryPoint,
     Invariant,
+    _constructor_params,
     _default_value,
+    _primary_contract,
     extract_entry_points,
+    generate_from_repo,
     generate_handler,
     generate_invariants,
     invariant_coverage,
@@ -27,6 +32,16 @@ from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
 def _suite(artefact: dict) -> str:
     invs = invariants_from_artefacts(artefact)
     return generate_invariants("Vault", "src/Vault.sol", invs)
+
+
+def _setup_body(suite: str) -> str:
+    """The statements inside the generated ``setUp()`` — used to prove the deploy
+    references only identifiers that are in scope there (never the handler-scoped
+    ``actor`` local). (#1819)"""
+    m = re.search(
+        r"function setUp\(\) public virtual \{(.*?)\n    \}", suite, re.DOTALL)
+    assert m, "setUp() not found in generated suite"
+    return m.group(1)
 
 
 def test_checkable_description_becomes_real_assertion():
@@ -262,3 +277,207 @@ def test_handler_emits_and_updates_ghost_accumulators():
 
     # a non-value-flow handler that does take a uint is not treated as a flow.
     assert "try target.setFee(p0) {} catch {}" in h
+
+
+# -- Phase 5 review #1801 regressions ----------------------------------------
+
+
+def test_sub256_uint_param_is_cast_after_bound():
+    # High: `bound()` returns uint256; assigning it straight back into a narrower
+    # `uintN p` is an illegal implicit narrowing that fails the whole handler
+    # build. A sub-256 uint must be cast to its declared width; uint256/uint stay
+    # uncast. (#1801)
+    h = generate_handler(
+        "C", "src/C.sol", [EntryPoint("f", ("uint128", "uint256"), "nonpayable")])
+    assert "p0 = uint128(bound(p0, 0, 1e24));" in h
+    # the uint256 sibling is not needlessly wrapped
+    assert "p1 = bound(p1, 0, 1e24);" in h
+    assert "uint256(bound(p1" not in h
+
+
+def test_overloads_get_unique_handler_names_and_selectors():
+    # High: overloads share a name, so a naive `h_<name>` collides — a duplicate
+    # handler definition and an ambiguous `.selector`. Each overload must get a
+    # distinct handler name, while the driven call keeps the real name (Solidity
+    # resolves the overload by argument types). (#1801)
+    src = """
+    contract Vault {
+        function deposit(uint256 a) external {}
+        function deposit(uint256 a, address to) external {}
+    }
+    """
+    eps = extract_entry_points(src, "Vault")
+    assert [(e.name, e.param_types) for e in eps] == [
+        ("deposit", ("uint256",)),
+        ("deposit", ("uint256", "address")),
+    ]
+    h = generate_handler("Vault", "src/Vault.sol", eps)
+    assert "function h_deposit(" in h
+    assert "function h_deposit_1(" in h
+    assert h.count("function h_deposit(") == 1  # no duplicate definition
+    # the suite wires both distinct selectors
+    s = generate_invariants("Vault", "src/Vault.sol", [], eps)
+    assert "selectors[0] = Handler.h_deposit.selector;" in s
+    assert "selectors[1] = Handler.h_deposit_1.selector;" in s
+
+
+def test_extraction_is_scoped_to_the_chosen_contract_body():
+    # High: un-scoped extraction pulls in interface-only declarations the
+    # concrete contract does not implement, producing handlers that call
+    # non-existent functions. Scoping to the contract body drops them. (#1801)
+    src = """
+    interface IExtra { function ghost(uint256 x) external; }
+    contract C is IExtra {
+        function real(uint256 x) external {}
+    }
+    """
+    scoped = [e.name for e in extract_entry_points(src, "C")]
+    assert scoped == ["real"]  # interface-only `ghost` excluded
+    # contrast: the un-scoped (legacy) call still sees the interface function,
+    # confirming the scoping is what removes it.
+    assert "ghost" in [e.name for e in extract_entry_points(src)]
+
+
+def test_primary_contract_prefers_concrete_over_interface():
+    # Medium: `new IVault()` doesn't compile — the deploy target must be the
+    # first concrete, instantiable contract, not a leading interface. (#1801)
+    assert _primary_contract(
+        "interface IVault {} contract Vault is IVault {}", "X") == "Vault"
+    assert _primary_contract(
+        "library L {} abstract contract A {} contract Impl {}", "X") == "Impl"
+    # with no concrete contract it degrades to the first declaration.
+    assert _primary_contract("interface IOnly {}", "X") == "IOnly"
+
+
+def test_enum_and_udvt_params_get_valid_defaults():
+    # Medium: a bare `T(address(0))` default is invalid for an enum (needs an
+    # integer cast) and a user-defined value type (needs `.wrap`). (#1801)
+    src = """
+    enum Vote { Yes, No }
+    type Price is uint256;
+    contract Gov {
+        function cast(Vote v) external {}
+        function setPrice(Price p) external {}
+    }
+    """
+    eps = extract_entry_points(src, "Gov")
+    by_name = {e.name: e for e in eps}
+    assert by_name["cast"].enum_params == (0,)
+    assert by_name["setPrice"].udvt_params == (0,)
+    h = generate_handler("Gov", "src/Gov.sol", eps)
+    assert "try target.cast(Vote(0)) {} catch {}" in h
+    assert "try target.setPrice(Price.wrap(0)) {} catch {}" in h
+    assert "Vote(address(0))" not in h and "Price(address(0))" not in h
+    # the context-aware defaults, and the unchanged no-context contract cast.
+    assert _default_value("Vote", enums={"Vote"}) == "Vote(0)"
+    assert _default_value("Price", udvts={"Price"}) == "Price.wrap(0)"
+    assert _default_value("Vote") == "Vote(address(0))"
+
+
+def test_prose_with_target_word_but_no_member_access_stays_stub():
+    # Medium: a description with a comparison operator and the *word* "target"
+    # but no real `target.` member access would compile to `assertTrue(<prose>)`.
+    # It must stay a reviewer stub instead. (#1801)
+    artefact = {"authorization": [
+        {"id": "a1", "description": "the admin owns the target >= everyone else"},
+    ]}
+    s = generate_invariants("V", "s", invariants_from_artefacts(artefact))
+    assert "assertTrue(" not in s
+    assert "// TODO: encode invariant:" in s
+    # a genuine target.member expression is still promoted.
+    ok = {"accounting": [{"id": "a2", "description": "target.a() >= target.b()"}]}
+    s2 = generate_invariants("V", "s", invariants_from_artefacts(ok))
+    assert 'assertTrue(target.a() >= target.b(), "a2");' in s2
+
+
+def test_invariant_id_with_quote_or_newline_is_escaped():
+    # Low: `inv.id` falls back to free-form artefact text; a `"`/`\`/newline in
+    # it would break the `assertTrue(expr, "<id>")` label literal. It must be
+    # escaped. (#1801)
+    s = generate_invariants(
+        "V", "s", [Invariant('bad"id\nnext', "target.a() > 0", "d")])
+    assert_line = next(ln for ln in s.splitlines() if "assertTrue" in ln)
+    # the embedded quote is backslash-escaped and the newline flattened to a
+    # space, so the literal stays on one line and closes cleanly.
+    assert r'"bad\"id next"' in assert_line
+    assert "\n" not in assert_line.rstrip("\n")
+
+
+def test_constructor_args_emit_todo_marked_deploy():
+    # High: `new C()` fails to compile for a constructor that takes arguments, so
+    # the deploy passes type-default args under a TODO marker — but they must be
+    # setUp-valid. `_default_value("address")` returns the handler-scoped `actor`
+    # local, which is undeclared in setUp (`new Vault(actor, 0)` →
+    # `Undeclared identifier: actor`); an address ctor arg must be `address(this)`
+    # instead. (#1801, #1819)
+    src = "contract Vault { constructor(address a, uint256 f) {} function go() external {} }"
+    assert _constructor_params(src, "Vault") == ("address", "uint256")
+    s = generate_invariants(
+        "Vault", "s", [], constructor_params=("address", "uint256"))
+    assert "target = new Vault(address(this), 0);" in s
+    assert "2-arg constructor" in s  # TODO marker present
+    # the broken handler-scoped `actor` local never appears in setUp: the deploy
+    # references only in-scope identifiers.
+    assert "new Vault(actor" not in s
+    assert re.search(r"\bactor\b", _setup_body(s)) is None
+    # a no-arg constructor is unchanged.
+    assert "target = new Vault();" in generate_invariants("Vault", "s", [])
+
+
+def test_address_constructor_setup_is_self_consistent():
+    # High: an address constructor param used to deploy as `new Vault(actor)` in
+    # setUp — but `actor` is a local defined only inside handler functions, so the
+    # whole harness failed `forge build` with `Undeclared identifier: actor`. The
+    # setUp must be self-consistent, referencing only names in its own scope. (#1819)
+    s = generate_invariants("Vault", "s", [], constructor_params=("address",))
+    body = _setup_body(s)
+    assert "target = new Vault(address(this));" in body
+    # no undeclared handler-scoped identifier leaks into setUp
+    assert re.search(r"\bactor\b", body) is None
+
+
+def test_state_changing_fn_with_reviewish_modifier_not_dropped():
+    # Low: a substring `"view" in mods` test misclassifies a state-changing
+    # function guarded by a modifier like `reviewGated` (or named `preview*`) as
+    # a view and silently drops it from the fuzz set. Whole-token matching keeps
+    # it. (#1801)
+    src = """
+    contract C {
+        function act(uint256 a) external reviewGated {}
+        function previewThing(uint256 a) public returns (uint256) {}
+        function realView() external view returns (uint256) {}
+    }
+    """
+    muts = {e.name: e.mutability for e in extract_entry_points(src, "C")}
+    assert muts["act"] == "nonpayable"
+    assert muts["previewThing"] == "nonpayable"
+    assert muts["realView"] == "view"  # a genuine view is still detected
+    h = generate_handler("C", "src/C.sol", extract_entry_points(src, "C"))
+    assert "function h_act(" in h  # not dropped from the fuzz set
+    assert "h_realView" not in h  # the real view stays excluded
+
+
+def test_generate_from_repo_end_to_end(tmp_path):
+    # End-to-end: the pick-target path selects the concrete contract, scopes +
+    # dedups its entry points, and deploys a constructor-arg target with a TODO
+    # marker — the composition of the #1801 fixes. (#1801)
+    src = """
+    interface IVault { function deposit(uint256 a) external; }
+    contract Vault is IVault {
+        constructor(address admin) {}
+        function deposit(uint256 a) external {}
+    }
+    """
+    manifest = generate_from_repo(tmp_path, [("src/Vault.sol", src)])
+    assert manifest["contract"] == "Vault"
+    suite = (tmp_path / "test" / "audit-core" / "Invariants.t.sol").read_text()
+    # concrete contract deployed (not the interface), with the constructor arg
+    # supplied (setUp-valid `address(this)`, not the handler-scoped `actor`) and
+    # TODO-flagged. (#1819)
+    assert "target = new Vault(address(this));" in suite
+    assert "1-arg constructor" in suite
+    # setUp references only in-scope identifiers — no undeclared `actor`.
+    assert re.search(r"\bactor\b", _setup_body(suite)) is None
+    handler = (tmp_path / "test" / "audit-core" / "Handler.sol").read_text()
+    # deposit is driven exactly once (interface duplicate deduped).
+    assert handler.count("function h_deposit(") == 1

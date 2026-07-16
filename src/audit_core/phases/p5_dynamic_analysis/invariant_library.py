@@ -16,29 +16,99 @@ from __future__ import annotations
 
 import re
 
-from audit_core.phases.p5_dynamic_analysis.invariant_harness import Invariant
+from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
+    _ACTORS,
+    Invariant,
+    _contract_body,
+    _primary_contract,
+)
 
 
 def _has(source: str, name: str) -> bool:
-    """True when an identifier appears in the source (a getter the target has)."""
+    """True when an identifier appears in the source (a protocol-type *marker*).
+
+    Loose textual match — used only to *classify* a target (an inherited base
+    like ``ERC4626``, an interface name, or a family keyword), never to decide
+    whether ``target.name()`` is callable. Use :func:`_has_getter` for that.
+    """
     return re.search(rf"\b{re.escape(name)}\b", source) is not None
 
 
+_LINE_COMMENT_RE = re.compile(r"//[^\n]*")
+_BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
+
+
+def _strip_comments(source: str) -> str:
+    """Drop ``//`` and ``/* */`` comments so a name mentioned only in prose (a
+    NatSpec ``@return totalDebt`` line) is never mistaken for a real getter."""
+    return _LINE_COMMENT_RE.sub("", _BLOCK_COMMENT_RE.sub(" ", source))
+
+
+def _has_getter(source: str, name: str) -> bool:
+    """True when *name* is a public/external getter callable as ``target.name()``.
+
+    Unlike :func:`_has` (any textual occurrence), this matches only an actual
+    getter *signature* — a ``public``/``external`` function declaration, or a
+    ``public`` state variable whose compiler-generated getter is callable. A
+    NatSpec mention, a name buried in a comment, or an ``internal``/``private``
+    member (``uint256 internal totalDebt;``) no longer qualifies, so a template
+    never emits ``target.totalDebt()`` for a member the contract does not expose
+    — a ``Member not found`` / not-visible error that fails the whole suite
+    build. (#1803)
+
+    The match is scoped to the **deploy target's own body** (the primary
+    contract, mirroring :func:`invariant_harness._primary_contract` /
+    ``_contract_body``) so a getter declared only on a *sibling* contract or
+    interface in the same file — ``interface IExtra{ function totalBorrows()… }``
+    beside a ``contract Market`` that lacks it — does not qualify. Without the
+    scoping the library emitted ``target.totalBorrows()`` for a member the target
+    does not expose, again a ``Member not found`` build failure. (#1819)
+    """
+    scope = _contract_body(source, _primary_contract(source, ""))
+    src = _strip_comments(scope)
+    esc = re.escape(name)
+    # A public/external function: `function <name>(...)` with `public`/`external`
+    # before the signature terminates (`{` body or `;` interface decl).
+    if re.search(r"\bfunction\s+" + esc + r"\s*\([^;{]*\b(?:public|external)\b", src):
+        return True
+    # A public state variable: `... public [constant|immutable] <name> (=|;)`;
+    # the `[^;{}()]*` gap keeps the match inside a single declaration so an
+    # internal var after a public one, or a param inside a body, cannot leak in.
+    return re.search(
+        r"\bpublic\b[^;{}()]*\b" + esc + r"\b\s*(?:=|;)", src) is not None
+
+
+def _actor_holdings(instance: str) -> str:
+    """Sum of the pranked actor set's balances — the holders that actually transact.
+
+    In the generated ``Invariants.t.sol`` an invariant runs as a method of the
+    test contract, so ``address(this)`` is that contract, which never transacts:
+    ``balanceOf(address(this))`` is permanently 0 and a bound like
+    ``balanceOf(address(this)) <= totalSupply()`` collapses to ``0 <= supply`` — a
+    vacuous, unconditional PASS that is still counted as machine-checked and
+    feeds a false verification signal to p6/p8 (#1803). The fuzz suite funds and
+    pranks the shared ``_ACTORS``, so summing their balances measures the accounts
+    that genuinely hold value and lets the bound actually fail.
+    """
+    return " + ".join(f"{instance}.balanceOf(address({a}))" for a in _ACTORS)
+
+
 def _is_erc4626(s: str) -> bool:
-    return _has(s, "ERC4626") or _has(s, "convertToAssets") or _has(s, "convertToShares")
+    return (_has(s, "ERC4626") or _has_getter(s, "convertToAssets")
+            or _has_getter(s, "convertToShares"))
 
 
 def _is_erc20(s: str) -> bool:
-    return _has(s, "ERC20") or (_has(s, "totalSupply") and _has(s, "balanceOf"))
+    return _has(s, "ERC20") or (_has_getter(s, "totalSupply") and _has_getter(s, "balanceOf"))
 
 
 def _is_amm(s: str) -> bool:
-    return _has(s, "reserve0") and _has(s, "reserve1") and _has(s, "kLast")
+    return _has_getter(s, "reserve0") and _has_getter(s, "reserve1") and _has_getter(s, "kLast")
 
 
 def _is_lending(s: str) -> bool:
-    return (_has(s, "totalBorrows") or _has(s, "totalBorrow")) and (
-        _has(s, "totalSupply") or _has(s, "getCash"))
+    return (_has_getter(s, "totalBorrows") or _has_getter(s, "totalBorrow")) and (
+        _has_getter(s, "totalSupply") or _has_getter(s, "getCash"))
 
 
 def _is_restaking(s: str) -> bool:
@@ -102,8 +172,15 @@ def _is_vault_strategy(s: str) -> bool:
 
 
 def _first_present(s: str, names: tuple[str, ...]) -> str | None:
+    """First of *names* that is a real public/external getter, else ``None``.
+
+    Used only to *select a getter to emit*, so it checks a callable signature
+    (not any textual occurrence) — a private/internal member of that name, or one
+    named only in a comment, is skipped rather than emitted as an uncompilable
+    ``target.name()``. (#1803)
+    """
     for n in names:
-        if _has(s, n):
+        if _has_getter(s, n):
             return n
     return None
 
@@ -139,8 +216,10 @@ def library_invariants(source_text: str, instance: str = "target") -> list[Invar
     if (is_4626 or _is_erc20(source_text)) and not is_ve:
         invs.append(Invariant(
             "erc20_balance_within_supply",
-            f"{t}.balanceOf(address(this)) <= {t}.totalSupply()",
-            "no single balance exceeds total supply"))
+            f"{_actor_holdings(t)} <= {t}.totalSupply()",
+            "the funded actors' combined balance never exceeds total supply "
+            "(asserted over the transacting actor set, not the never-transacting "
+            "test contract, so the bound is not vacuously true)"))
 
     if _is_amm(source_text):
         invs.append(Invariant(
@@ -150,12 +229,16 @@ def library_invariants(source_text: str, instance: str = "target") -> list[Invar
             "(fees only grow it)"))
 
     if _is_lending(source_text):
-        supply = "totalSupply" if _has(source_text, "totalSupply") else "getCash"
-        borrows = "totalBorrows" if _has(source_text, "totalBorrows") else "totalBorrow"
-        invs.append(Invariant(
-            "lending_borrows_le_supply",
-            f"{t}.{borrows}() <= {t}.{supply}()",
-            "outstanding borrows do not exceed the supplied principal"))
+        # Pick the getter actually exposed on each side; only emit when both are
+        # real public/external getters, so the fallback name is never called
+        # blindly on a target that lacks it (#1803).
+        supply = _first_present(source_text, ("totalSupply", "getCash"))
+        borrows = _first_present(source_text, ("totalBorrows", "totalBorrow"))
+        if supply and borrows:
+            invs.append(Invariant(
+                "lending_borrows_le_supply",
+                f"{t}.{borrows}() <= {t}.{supply}()",
+                "outstanding borrows do not exceed the supplied principal"))
 
     if _is_restaking(source_text):
         underlying = _first_present(
@@ -163,7 +246,7 @@ def library_invariants(source_text: str, instance: str = "target") -> list[Invar
         shares = _first_present(source_text, ("totalShares", "totalSupply"))
 
         # Total shares are worth no more underlying than the pool actually holds.
-        if _has(source_text, "sharesToUnderlying") and shares and underlying:
+        if _has_getter(source_text, "sharesToUnderlying") and shares and underlying:
             invs.append(Invariant(
                 "restaking_shares_underlying_conservation",
                 f"{t}.sharesToUnderlying({t}.{shares}()) <= {t}.{underlying}()",
@@ -171,7 +254,8 @@ def library_invariants(source_text: str, instance: str = "target") -> list[Invar
                 "restaking pool holds (share/underlying conservation)"))
 
         # An underlying -> shares -> underlying round trip creates no value.
-        if _has(source_text, "sharesToUnderlying") and _has(source_text, "underlyingToShares"):
+        if _has_getter(source_text, "sharesToUnderlying") and _has_getter(
+                source_text, "underlyingToShares"):
             invs.append(Invariant(
                 "restaking_no_free_unstake",
                 f"{t}.underlyingToShares({t}.sharesToUnderlying(1e18)) <= 1e18",
@@ -207,7 +291,7 @@ def library_invariants(source_text: str, instance: str = "target") -> list[Invar
         # The standardized-yield exchange rate never collapses to zero — a
         # fee-on-transfer, rebasing, or negative-yield underlying that zeroes it
         # would under-back PT or brick redemption (30.5).
-        if _has(source_text, "exchangeRate"):
+        if _has_getter(source_text, "exchangeRate"):
             invs.append(Invariant(
                 "yield_sy_exchange_rate_positive",
                 f"{t}.exchangeRate() > 0",
@@ -231,7 +315,7 @@ def library_invariants(source_text: str, instance: str = "target") -> list[Invar
         # free value; bounding each present fee catches it (14.14).
         fee_checks = [
             f"{t}.{fee}() <= 1e18"
-            for fee in ("tin", "tout") if _has(source_text, fee)
+            for fee in ("tin", "tout") if _has_getter(source_text, fee)
         ]
         if fee_checks:
             invs.append(Invariant(
@@ -258,7 +342,7 @@ def library_invariants(source_text: str, instance: str = "target") -> list[Invar
         # Accounting conservation: total assets equal the idle balance plus the sum
         # of debt lent to strategies. A report()/harvest that books unrealised or
         # double-counted profit breaks this equality (14.15).
-        if all(_has(source_text, g)
+        if all(_has_getter(source_text, g)
                for g in ("totalAssets", "totalIdle", "totalDebt")):
             invs.append(Invariant(
                 "vaultstrategy_assets_conservation",
@@ -268,7 +352,7 @@ def library_invariants(source_text: str, instance: str = "target") -> list[Invar
                 "unrealised or double-counted profit breaks this equality"))
         # Debt lent out never exceeds the vault's assets, so a withdrawal can be
         # honoured through the withdrawal queue without stranding strategy debt.
-        if _has(source_text, "totalDebt") and _has(source_text, "totalAssets"):
+        if _has_getter(source_text, "totalDebt") and _has_getter(source_text, "totalAssets"):
             invs.append(Invariant(
                 "vaultstrategy_debt_within_assets",
                 f"{t}.totalDebt() <= {t}.totalAssets()",
@@ -292,8 +376,8 @@ def library_invariants(source_text: str, instance: str = "target") -> list[Invar
         # (Curve's `supply`), the anchor every voting-power figure decays toward.
         base = _first_present(
             source_text, ("supply", "totalLocked", "totalLockedSupply"))
-        has_bal = _has(source_text, "balanceOf")
-        has_ts = _has(source_text, "totalSupply")
+        has_bal = _has_getter(source_text, "balanceOf")
+        has_ts = _has_getter(source_text, "totalSupply")
 
         # (a) Voting-power monotonic decay: a single account's ve-power decays
         # monotonically to zero at unlockTime and never exceeds the locked
@@ -303,10 +387,11 @@ def library_invariants(source_text: str, instance: str = "target") -> list[Invar
         if has_bal and base:
             invs.append(Invariant(
                 "vetoken_voting_power_within_deposit",
-                f"{t}.balanceOf(address(this)) <= {t}.{base}()",
-                "voting power decays monotonically to zero at unlockTime and "
-                "never exceeds the locked deposit (decay stays bounded by the "
-                "locked base)"))
+                f"{_actor_holdings(t)} <= {t}.{base}()",
+                "the funded actors' voting power decays monotonically to zero at "
+                "unlockTime and never exceeds the locked deposit (decay stays "
+                "bounded by the locked base; asserted over the transacting actor "
+                "set, not the never-transacting test contract)"))
 
         # (b) Bias/slope consistency: the global bias equals the sum of user
         # biases, so aggregate voting power never drifts above the locked base
@@ -327,10 +412,11 @@ def library_invariants(source_text: str, instance: str = "target") -> list[Invar
         if has_bal and has_ts:
             invs.append(Invariant(
                 "vetoken_lock_conservation",
-                f"{t}.balanceOf(address(this)) <= {t}.totalSupply()",
-                "a single account's voting power never exceeds the global bias, "
-                "so a re-lock / increase-amount / extend mints no power beyond "
-                "the deposit (lock conservation: amount out == amount in)"))
+                f"{_actor_holdings(t)} <= {t}.totalSupply()",
+                "the funded actors' voting power never exceeds the global bias, "
+                "so a re-lock / increase-amount / extend mints no power beyond the "
+                "deposit (lock conservation: amount out == amount in; asserted over "
+                "the transacting actor set, not the test contract)"))
 
     if _is_router(source_text):
         # A swap router should custody no funds at rest; leftover native ETH is

@@ -20,6 +20,7 @@ import re
 from pathlib import Path
 
 from audit_core import runner
+from audit_core.keccak import keccak256
 from audit_core.models import (
     BoundAddress,
     DynamicAnalysisResults,
@@ -28,6 +29,32 @@ from audit_core.models import (
 )
 
 PHASE = "fork-test"
+
+_ADDR_RE = re.compile(r"\A0x[0-9a-fA-F]{40}\Z")
+
+
+def _checksum_address(addr: str) -> str:
+    """EIP-55-checksum a 20-byte hex address (assumes ``addr`` matches ``_ADDR_RE``)."""
+    body = addr[2:].lower()
+    digest = keccak256(body.encode("ascii")).hex()
+    return "0x" + "".join(
+        ch.upper() if ch.isalpha() and int(digest[i], 16) >= 8 else ch
+        for i, ch in enumerate(body)
+    )
+
+
+def _solidity_address(addr: object) -> str:
+    """Render a bound address as a *compilable* Solidity address literal.
+
+    Solidity rejects a 40-hex-digit literal that fails the EIP-55 checksum, and
+    scope addresses are frequently all-lowercase (from explorers/tooling) — so
+    emitting the raw literal made ``ForkHarness.t.sol`` (and the ``forge build``
+    smoke test) fail to compile. Emit the checksummed form; fall back to
+    ``address(0)`` for anything that isn't a well-formed 20-byte address. (#1816)
+    """
+    if isinstance(addr, str) and _ADDR_RE.match(addr):
+        return _checksum_address(addr)
+    return "address(0)"
 
 _ROLE_HINTS: list[tuple[tuple[str, ...], str]] = [
     (("oracle", "feed", "aggregator", "price", "chainlink"), "oracle"),
@@ -144,7 +171,7 @@ def _harness(bound: list[BoundAddress], scenarios: list[ForkScenario], block: in
     ]
     for b in bound:
         ident = re.sub(r"[^A-Za-z0-9_]", "_", b.name).upper() or "TARGET"
-        addr = b.address if b.address.startswith("0x") else "address(0)"
+        addr = _solidity_address(b.address)
         lines.append(f"    address internal constant {ident} = {addr}; // {b.role}")
     lines += [
         "",

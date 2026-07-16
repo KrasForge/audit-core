@@ -99,9 +99,28 @@ def extract_state_vars(source_text: str) -> list[str]:
 
 
 def _annotation_text(kind: str, ident: str, expr: str) -> str:
-    """Render one ``///`` Scribble annotation line for *kind*/*expr*."""
-    tag = '{:msg "' + ident + '"}'
-    return f"/// #{kind} {tag} {expr};"
+    """Render one ``///`` Scribble annotation line for *kind*/*expr*.
+
+    The whole annotation must stay on a single ``///`` line and the ``{:msg
+    "..."}`` tag is a double-quoted string literal, so both interpolations are
+    sanitized first (#1831). The *ident* has any whitespace runs (incl. ``\\r`` /
+    ``\\n``) collapsed to a single space -- a newline would break the annotation
+    across two physical lines and ``scribble --arm`` would silently drop the
+    property (mirrors the *expr* collapse and the sibling Certora fix) -- and then
+    its ``\\`` and ``"`` escaped -- an unescaped quote would close the tag early
+    and yield a malformed ``{:msg "foo"bar"}``. The *expr* has any newlines
+    collapsed to a single space (a newline would break the annotation across
+    lines) and its ``;`` dropped (a stray ``;`` would terminate the annotation
+    before the trailing one). Without this, ``scribble --arm`` fails to compile
+    the armed contract and the property is silently lost.
+    """
+    safe_ident = (
+        re.sub(r"\s+", " ", str(ident)).strip()
+        .replace("\\", "\\\\").replace('"', '\\"')
+    )
+    safe_expr = re.sub(r"\s+", " ", str(expr).replace(";", " ")).strip()
+    tag = '{:msg "' + safe_ident + '"}'
+    return f"/// #{kind} {tag} {safe_expr};"
 
 
 def _classify(

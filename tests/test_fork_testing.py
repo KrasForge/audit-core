@@ -175,6 +175,52 @@ def test_fold_into_test_results_absent_is_noop():
     assert ft.fold_into_test_results(existing, {}) == existing
 
 
+# ── EIP-55 checksummed harness address literals (#1816) ──────────────────
+
+
+def test_harness_checksums_lowercase_address(tmp_path, monkeypatch):
+    # #1816: an all-lowercase 40-hex-digit literal fails Solidity's EIP-55
+    # checksum, so ForkHarness.t.sol (and the `forge build` smoke test) refuse
+    # to compile. The harness must emit the checksummed form instead.
+    _no_forge(monkeypatch)
+    lower = "0x5f4ec3df9cbd43714fe2740f5e3616155c5b8419"
+    checksummed = "0x5f4eC3Df9cbd43714FE2740f5E3616155c5b8419"
+    scope = {"chains": [{"name": "ethereum", "chainId": 1,
+                         "addresses": {"Feed": lower}}]}
+    out = tmp_path / "out"
+    res = run_fork_testing(scope, value_flow=_VALUE_FLOW, output_dir=out,
+                           skip_tools=True)
+    code = Path(res["harnessScaffoldPath"]).read_text()
+    assert checksummed in code       # emitted checksummed
+    assert lower not in code         # never the raw lowercase literal
+    # and the checksum helper is idempotent on an already-checksummed value
+    assert ft._checksum_address(checksummed) == checksummed
+
+
+def test_solidity_address_falls_back_on_malformed():
+    # Graceful degradation: anything that isn't a well-formed 20-byte address
+    # renders as address(0) rather than an uncompilable literal — and never
+    # crashes on non-str / short / non-hex input.
+    assert ft._solidity_address("0x123") == "address(0)"          # too short
+    assert ft._solidity_address("not-an-address") == "address(0)"
+    assert ft._solidity_address("0x" + "z" * 40) == "address(0)"  # non-hex
+    assert ft._solidity_address(None) == "address(0)"
+    assert ft._solidity_address(12345) == "address(0)"
+
+
+def test_harness_malformed_address_still_scaffolds(tmp_path, monkeypatch):
+    # A garbage scope address must not break the scaffold; it degrades to
+    # address(0) in the emitted constant.
+    _no_forge(monkeypatch)
+    scope = {"chains": [{"name": "ethereum", "chainId": 1,
+                         "addresses": {"Weird": "0xNOPE"}}]}
+    out = tmp_path / "out"
+    res = run_fork_testing(scope, value_flow=_VALUE_FLOW, output_dir=out,
+                           skip_tools=True)
+    code = Path(res["harnessScaffoldPath"]).read_text()
+    assert "address internal constant WEIRD = address(0);" in code
+
+
 def test_cli_fork_test_folds_into_test_results(tmp_path, monkeypatch):
     from audit_core.cli import main
 

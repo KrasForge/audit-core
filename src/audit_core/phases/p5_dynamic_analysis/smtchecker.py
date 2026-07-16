@@ -67,6 +67,12 @@ _SMT_PHRASE_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Positive "proved safe" signature. With ``modelChecker.showProvedSafe`` on,
+# solc emits an *info*-severity diagnostic for each verification condition the
+# SMTChecker discharged (e.g. "CHC: Overflow ... check is safe!"). These are the
+# only sound basis for a "proven" claim -- an *absent* warning is not (#1817).
+_SAFE_PHRASE_RE = re.compile(r"is safe\b|safe!|proved safe|verified safe", re.IGNORECASE)
+
 # solc reports "no SMT solver" a few different ways; any of these means the
 # available compiler cannot actually run the SMTChecker.
 _NO_SMT_RE = re.compile(
@@ -107,6 +113,32 @@ def _target_of(code: str, message: str) -> str:
     return _CODE_TARGET.get(code, "assert")
 
 
+def _safe_target_of(message: str) -> str:
+    """Specific safety target named by a proved-safe message, or ``""`` if none.
+
+    Unlike :func:`_target_of` this never falls back to a default target: a
+    diagnostic that names no concrete safety class -- e.g. solc's proved-safe
+    *summary* line ("N verification condition(s) proved safe!") -- returns ``""``
+    and is skipped, so a summary is never miscounted as a proof of ``assert``.
+    """
+    m = str(message).lower()
+    if "underflow" in m:
+        return "underflow"
+    if "overflow" in m:
+        return "overflow"
+    if "division by zero" in m or "modulo by zero" in m or "divbyzero" in m:
+        return "divByZero"
+    if "out of bounds" in m or "out-of-bounds" in m:
+        return "outOfBounds"
+    if "empty array" in m or "pop()" in m:
+        return "popEmptyArray"
+    if "insufficient funds" in m or "balance" in m:
+        return "balance"
+    if "assert" in m:
+        return "assert"
+    return ""
+
+
 def _engine_of(message: str) -> str:
     """Detect which engine (chc/bmc) reported a diagnostic, if stated."""
     if re.search(r"\bCHC\b", message):
@@ -137,9 +169,25 @@ def _counterexample(message: str) -> str:
     return body[:400]
 
 
+def _is_proved_safe_entry(entry: dict) -> bool:
+    """Whether a solc entry is a positive "proved safe" SMTChecker diagnostic.
+
+    solc emits proved-safe results at *info* severity (never as a warning/error),
+    so a violation is never mistaken for a proof, and vice-versa.
+    """
+    sev = str(entry.get("severity") or "").lower()
+    if sev in ("error", "warning"):
+        return False
+    text = f"{entry.get('message', '')}\n{entry.get('formattedMessage', '')}"
+    return bool(_SAFE_PHRASE_RE.search(text)) and bool(_SMT_PHRASE_RE.search(text))
+
+
 def _is_smt_entry(entry: dict) -> bool:
-    """Whether a solc error/warning entry is an SMTChecker diagnostic."""
+    """Whether a solc error/warning entry is an SMTChecker *violation* diagnostic."""
     if str(entry.get("severity") or "").lower() == "error":
+        return False
+    # A proved-safe (info) diagnostic is a positive result, not a violation.
+    if _is_proved_safe_entry(entry):
         return False
     code = str(entry.get("errorCode") or "")
     if code in _SMT_CODES:
@@ -198,6 +246,23 @@ def _parse_text(text: str) -> list[dict]:
     return findings
 
 
+def _as_solc_json(text_or_json: str | dict) -> dict | None:
+    """Coerce solc output to a Standard-JSON dict, or ``None`` if it is not JSON.
+
+    Tolerant of any input type (never raises): a non-dict / non-str, malformed
+    JSON, or JSON that does not decode to an object all yield ``None``.
+    """
+    if isinstance(text_or_json, dict):
+        return text_or_json
+    if isinstance(text_or_json, str):
+        try:
+            loaded = json.loads(text_or_json)
+        except (json.JSONDecodeError, ValueError):
+            return None
+        return loaded if isinstance(loaded, dict) else None
+    return None
+
+
 def parse_smtchecker_output(text_or_json: str | dict) -> dict:
     """Extract SMTChecker findings from solc Standard-JSON or CLI output.
 
@@ -206,18 +271,10 @@ def parse_smtchecker_output(text_or_json: str | dict) -> dict:
     ``{target, file, line, message, engine, code[, counterexample]}``. A warning
     is treated as an SMTChecker diagnostic when its solc error code is a known
     SMTChecker code or its text carries an SMTChecker phrase signature.
+    Positive *proved-safe* (info) diagnostics are not findings -- see
+    :func:`parse_proven_safe`.
     """
-    data: dict | None = None
-    if isinstance(text_or_json, dict):
-        data = text_or_json
-    else:
-        try:
-            loaded = json.loads(text_or_json)
-            if isinstance(loaded, dict):
-                data = loaded
-        except (json.JSONDecodeError, ValueError):
-            data = None
-
+    data = _as_solc_json(text_or_json)
     findings: list[dict] = []
     if data is not None and isinstance(data.get("errors"), list):
         for entry in data["errors"]:
@@ -229,6 +286,46 @@ def parse_smtchecker_output(text_or_json: str | dict) -> dict:
     return {"findings": findings}
 
 
+# "Info: <msg>" diagnostic line in formatted CLI output (proved-safe results).
+_TEXT_INFO_RE = re.compile(r"^\s*Info:\s*(?P<msg>.*?)\s*$", re.MULTILINE)
+
+
+def parse_proven_safe(text_or_json: str | dict) -> list[str]:
+    """Safety targets solc *positively* reported as proved safe (``showProvedSafe``).
+
+    Symmetric with :func:`parse_smtchecker_output`: instead of violations this
+    extracts the targets the SMTChecker actually *discharged* -- the info-severity
+    "... check is safe!" diagnostics solc emits with ``showProvedSafe`` enabled.
+    These are the only sound basis for a "proven" claim; the mere *absence* of a
+    warning is not, because a class the contract never exercises (no ``.pop()``,
+    no division, ...) trivially produces no warning yet was never solved (#1817).
+
+    Accepts Standard-JSON (dict or text) or plain CLI text. Returns an
+    order-stable, de-duplicated list of target names; tolerant of any input type.
+    """
+    proven: list[str] = []
+    seen: set[str] = set()
+
+    def _add(target: str) -> None:
+        if target and target not in seen:
+            seen.add(target)
+            proven.append(target)
+
+    data = _as_solc_json(text_or_json)
+    if data is not None and isinstance(data.get("errors"), list):
+        for entry in data["errors"]:
+            if isinstance(entry, dict) and _is_proved_safe_entry(entry):
+                text = f"{entry.get('message', '')}\n{entry.get('formattedMessage', '')}"
+                _add(_safe_target_of(text))
+    else:
+        text = text_or_json if isinstance(text_or_json, str) else ""
+        for m in _TEXT_INFO_RE.finditer(text):
+            msg = m.group("msg") or ""
+            if _SAFE_PHRASE_RE.search(msg) and _SMT_PHRASE_RE.search(msg):
+                _add(_safe_target_of(msg))
+    return proven
+
+
 def _has_solc_error(text_or_json: str | dict) -> bool:
     """Whether solc emitted a compile *error* (as opposed to SMTChecker warnings).
 
@@ -237,16 +334,7 @@ def _has_solc_error(text_or_json: str | dict) -> bool:
     ships no remappings — the checker never ran, so an empty findings list is not
     evidence of proof and must not be read as "everything proven". (#1118)
     """
-    data: dict | None = None
-    if isinstance(text_or_json, dict):
-        data = text_or_json
-    elif isinstance(text_or_json, str):
-        try:
-            loaded = json.loads(text_or_json)
-            if isinstance(loaded, dict):
-                data = loaded
-        except (json.JSONDecodeError, ValueError):
-            data = None
+    data = _as_solc_json(text_or_json)
     if data is not None and isinstance(data.get("errors"), list):
         return any(
             isinstance(e, dict) and str(e.get("severity") or "").lower() == "error"
@@ -256,14 +344,41 @@ def _has_solc_error(text_or_json: str | dict) -> bool:
     return bool(re.search(r"^Error:", text, re.MULTILINE))
 
 
-def proven_targets(requested: list[str], findings: list[dict]) -> list[str]:
-    """Requested safety targets that produced no SMTChecker warning.
+def proven_targets(
+    requested: list[str],
+    findings: list[dict],
+    proved_safe: list[str] | None = None,
+) -> list[str]:
+    """Requested safety targets the SMTChecker *positively* proved safe.
 
-    Under an SMT-enabled run, a target with zero warnings has been discharged by
-    the solver, so it counts as a proven property.
+    #1817: the mere absence of a warning is **not** proof. A target the contract
+    never exercises (no ``.pop()``, no division, ...) produces no SMTChecker
+    warning yet was never discharged by the solver, so counting it as proven
+    inflates ``provenProperties`` with vacuous, false-signal entries. A target is
+    therefore reported proven only when solc *positively* proved it safe (i.e. it
+    appears in *proved_safe*, extracted from ``showProvedSafe`` output), it was
+    requested, and it did not also produce a violation.
+
+    When no positive proved-safe signal is available (*proved_safe* is ``None``),
+    nothing is reported proven. Tolerant of malformed inputs (never raises).
     """
-    hit = {str(f.get("target") or "") for f in findings}
-    return [t for t in requested if t not in hit]
+    if proved_safe is None:
+        return []
+    req = list(requested) if isinstance(requested, (list, tuple)) else []
+    safe = {
+        str(t)
+        for t in (proved_safe if isinstance(proved_safe, (list, tuple, set, frozenset)) else [])
+    }
+    violated = {
+        str(f.get("target") or "")
+        for f in (findings if isinstance(findings, (list, tuple)) else [])
+        if isinstance(f, dict)
+    }
+    out: list[str] = []
+    for t in req:
+        if t in safe and t not in violated and t not in out:
+            out.append(t)
+    return out
 
 
 # -- solc invocation ---------------------------------------------------------
@@ -280,11 +395,15 @@ def build_standard_json(
     Keeping every in-scope source in ``sources`` lets solc resolve imports
     between them; ``settings.modelChecker`` turns on the SMTChecker for the
     requested *engine*, safety *targets* and per-query *timeout* (ms; 0 = none).
+    ``showProvedSafe`` makes solc emit a positive diagnostic for every target it
+    discharges, so a target is only ever reported proven on that positive signal
+    rather than on the mere absence of a warning (#1817).
     """
     model_checker: dict = {
         "engine": engine,
         "targets": list(targets),
         "showUnproved": True,
+        "showProvedSafe": True,
     }
     if timeout_ms > 0:
         model_checker["timeout"] = timeout_ms
@@ -431,7 +550,10 @@ def run_smtchecker(
     result["ran"] = True
     parsed = parse_smtchecker_output(stdout_or_out)
     findings = parsed["findings"]
-    proven = proven_targets(targets, findings)
+    # Only targets solc *positively* proved safe count as proven -- an empty
+    # findings list is not, on its own, evidence that anything was discharged.
+    proved_safe = parse_proven_safe(stdout_or_out)
+    proven = proven_targets(targets, findings, proved_safe)
     result["findings"] = findings
     result["violations"] = _to_violations(findings)
     result["provenProperties"] = _to_proven(proven, engine)

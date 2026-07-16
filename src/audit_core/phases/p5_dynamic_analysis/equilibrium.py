@@ -193,11 +193,17 @@ def solve_game(
     col_vals = [rp[i][honest_col] for i in range(n_rows)]
     honest_payoff = col_vals[honest_index]
     best_payoff = max(col_vals)
+    # ``best_deviation`` is the *argmax* over deviating rows (consistent with
+    # ``best_payoff = max(col_vals)``), not merely the first row that beats
+    # honest: when several deviations beat honest, the reported magnitude+label
+    # the consumers read must be the strongest one — the earliest on ties keeps
+    # it deterministic (#1811).
     best_deviation: int | None = None
+    best_dev_payoff = honest_payoff
     for i in range(n_rows):
-        if i != honest_index and _gt(col_vals[i], honest_payoff):
+        if i != honest_index and _gt(col_vals[i], best_dev_payoff):
             best_deviation = i
-            break
+            best_dev_payoff = col_vals[i]
 
     # Weak dominance: honest is a best response in every column.
     honest_dominant = all(

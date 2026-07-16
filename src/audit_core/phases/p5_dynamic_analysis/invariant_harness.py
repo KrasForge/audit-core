@@ -59,14 +59,34 @@ class EntryPoint:
     # (needs a zero-initialised local) from a same-looking contract/interface
     # param (assignable from ``address(0)``). (#1117)
     ref_params: tuple[int, ...] = field(default_factory=tuple)
+    # Indices of parameters whose type is an ``enum`` declared in the source. An
+    # enum is a value type (never in ``ref_params``); its zero default is an
+    # integer cast ``T(0)`` to the first member, not the contract-style
+    # ``T(address(0))`` (which does not compile for an enum). (#1801)
+    enum_params: tuple[int, ...] = field(default_factory=tuple)
+    # Indices of parameters whose type is a user-defined value type
+    # (``type T is <valueType>``); its zero default is ``T.wrap(0)``. (#1801)
+    udvt_params: tuple[int, ...] = field(default_factory=tuple)
 
 
 def _is_fuzzable_uint(t: str) -> bool:
     return bool(_UINT_RE.match(t))
 
 
-def _default_value(t: str) -> str:
-    """A safe default argument for a non-fuzzed parameter type."""
+def _default_value(
+    t: str,
+    *,
+    enums: frozenset[str] | set[str] = frozenset(),
+    udvts: frozenset[str] | set[str] = frozenset(),
+) -> str:
+    """A safe default argument for a non-fuzzed parameter type.
+
+    *enums* / *udvts* name the source's ``enum`` and user-defined-value types, so
+    an enum param defaults to an integer cast ``T(0)`` and a UDVT to ``T.wrap(0)``
+    rather than the contract-style ``T(address(0))`` — invalid for both. With no
+    context (the default) a bare Capitalised token is still treated as a
+    contract/interface. (#1801)
+    """
     if t == "address":
         return "actor"
     if t == "bool":
@@ -79,6 +99,15 @@ def _default_value(t: str) -> str:
         return f"{t}(0)"
     if t.endswith("[]"):
         return f"new {t}(0)"
+    if t in udvts:
+        # User-defined value type (``type T is uint256``): the zero value is
+        # produced with the generated ``.wrap``; a contract/address cast or a
+        # bare ``0`` would not compile. (#1801)
+        return f"{t}.wrap(0)"
+    if t in enums:
+        # Enum: an explicit integer conversion selects the first member; the
+        # contract-style ``T(address(0))`` does not compile for an enum. (#1801)
+        return f"{t}(0)"
     if _USER_TYPE_RE.match(t):
         # A user-defined type token that is not a value keyword above. For an
         # interface/contract param (``setOracle(IOracle)``) a bare ``0`` is not
@@ -131,15 +160,30 @@ def _ghost_update(ep: EntryPoint) -> str:
     return ""
 
 
-def _handler_function(ep: EntryPoint) -> list[str]:
+def _handler_function(ep: EntryPoint, hname: str | None = None) -> list[str]:
+    # The handler function is named ``h_<hname>`` (disambiguated for overloads by
+    # the caller); the driven call still uses the real ``ep.name``, which
+    # Solidity resolves by argument types. (#1801)
+    hname = hname or ep.name
     ref = set(ep.ref_params)
+    enum_types = {
+        ep.param_types[i] for i in ep.enum_params if i < len(ep.param_types)}
+    udvt_types = {
+        ep.param_types[i] for i in ep.udvt_params if i < len(ep.param_types)}
     sig = ["uint256 actorSeed"]
     body = ["address actor = actors[actorSeed % actors.length];"]
     args: list[str] = []
     for i, t in enumerate(ep.param_types):
         if _is_fuzzable_uint(t):
             sig.append(f"{t} p{i}")
-            body.append(f"p{i} = bound(p{i}, 0, {_MAX_UINT_BOUND});")
+            if t in ("uint", "uint256"):
+                body.append(f"p{i} = bound(p{i}, 0, {_MAX_UINT_BOUND});")
+            else:
+                # forge-std ``bound`` returns uint256; assigning that back into a
+                # narrower uintN is an illegal implicit narrowing that fails to
+                # compile the whole handler. Cast the bounded value to the
+                # declared width. (#1801)
+                body.append(f"p{i} = {t}(bound(p{i}, 0, {_MAX_UINT_BOUND}));")
             args.append(f"p{i}")
         elif t == "bool":
             # Fuzz the bool as a handler input instead of pinning it to `true`,
@@ -162,7 +206,7 @@ def _handler_function(ep: EntryPoint) -> list[str]:
             body.append(f"{t} memory _p{i};")
             args.append(f"_p{i}")
         else:
-            args.append(_default_value(t))
+            args.append(_default_value(t, enums=enum_types, udvts=udvt_types))
     body.append("vm.prank(actor);")
     # Wrap the call in try/catch: under a `fail_on_revert = true` invariant
     # config a precondition revert (onlyOwner hit by a pranked actor,
@@ -176,10 +220,33 @@ def _handler_function(ep: EntryPoint) -> list[str]:
     body.append(
         f"try target.{ep.name}({', '.join(args)}) {{{success}}} catch {{}}")
 
-    lines = [f"    function h_{ep.name}({', '.join(sig)}) public {{"]
+    lines = [f"    function h_{hname}({', '.join(sig)}) public {{"]
     lines += [f"        {b}" for b in body]
     lines.append("    }")
     return lines
+
+
+def _unique_handler_names(entry_points: list[EntryPoint]) -> list[str]:
+    """Distinct ``h_<name>`` bases for the driven entry points. (#1801)
+
+    Overloads share a function name (``deposit(uint256)`` +
+    ``deposit(uint256, address)``), so a naive ``h_<name>`` collides — a duplicate
+    handler definition and an ambiguous ``.selector``. Repeats are suffixed with
+    ``_N`` so each handler (and the selector the suite wires) is unique; the
+    underlying ``target.<name>(...)`` call keeps the real overloaded name.
+    """
+    names: list[str] = []
+    used: set[str] = set()
+    counts: dict[str, int] = {}
+    for ep in entry_points:
+        base = ep.name
+        cand = base
+        while cand in used:
+            counts[base] = counts.get(base, 0) + 1
+            cand = f"{base}_{counts[base]}"
+        used.add(cand)
+        names.append(cand)
+    return names
 
 
 def generate_handler(
@@ -219,9 +286,10 @@ def generate_handler(
         *[f"        actors.push(address({a}));" for a in _ACTORS],
         "    }",
     ]
-    for ep in state_changing:
+    handler_names = _unique_handler_names(state_changing)
+    for ep, hname in zip(state_changing, handler_names, strict=True):
         lines.append("")
-        lines += _handler_function(ep)
+        lines += _handler_function(ep, hname)
     lines.append("}")
     return "\n".join(lines) + "\n"
 
@@ -274,6 +342,22 @@ def _ident(name: str) -> str:
     return ident or "unnamed"
 
 
+def _sol_string(s: str) -> str:
+    """Escape *s* for embedding as a double-quoted Solidity string literal.
+
+    ``inv.id`` falls back to free-form artefact text (``name``/``property``); an
+    unescaped ``"``/``\\`` or a newline would break the ``assertTrue(expr, "…")``
+    label literal (a compile error). (#1801)
+    """
+    return (
+        s.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\n", " ")
+        .replace("\r", " ")
+        .replace("\t", " ")
+    )
+
+
 def _invariant_function(inv: Invariant, seen: set[str]) -> list[str]:
     ident = _ident(inv.id)
     base = ident
@@ -288,7 +372,8 @@ def _invariant_function(inv: Invariant, seen: set[str]) -> list[str]:
         lines = [f"    function invariant_{ident}() public view {{"]
         if desc:
             lines.append(f"        // {desc}")
-        lines.append(f'        assertTrue({inv.expression}, "{inv.id}");')
+        lines.append(
+            f'        assertTrue({inv.expression}, "{_sol_string(inv.id)}");')
         lines.append("    }")
     else:
         # No machine-checkable expression yet: emit a stub so the reviewer fills
@@ -307,6 +392,7 @@ def generate_invariants(
     invariants: list[Invariant],
     entry_points: list[EntryPoint] | None = None,
     deal_eth: str = "100 ether",
+    constructor_params: tuple[str, ...] = (),
 ) -> str:
     """Emit ``Invariants.t.sol`` asserting the discovered invariants.
 
@@ -314,12 +400,17 @@ def generate_invariants(
     shared actor set, and (when *entry_points* are given) restricts the fuzzer to
     the handler's state-changing selectors with ``targetSelector``. Each
     invariant that carries a Solidity expression is asserted; expressionless ones
-    become clearly-marked stubs.
+    become clearly-marked stubs. When *constructor_params* are given the deploy
+    passes type-default arguments under a TODO marker, since ``new C()`` fails to
+    compile for a constructor that takes arguments. (#1801)
     """
-    handlers = [
-        ep.name for ep in (entry_points or [])
+    state_changing = [
+        ep for ep in (entry_points or [])
         if ep.mutability not in ("view", "pure")
     ]
+    # Unique handler bases so overloaded entry points wire distinct, unambiguous
+    # selectors (matching :func:`generate_handler`). (#1801)
+    handlers = _unique_handler_names(state_changing)
     imports = [
         'import {Test} from "forge-std/Test.sol";',
         f'import {{{target_contract}}} from "{import_path}";',
@@ -341,7 +432,7 @@ def generate_invariants(
         "    Handler internal handler;",
         "",
         "    function setUp() public virtual {",
-        f"        target = new {target_contract}();",
+        *_deploy_target(target_contract, constructor_params),
         "        handler = new Handler(target);",
     ]
     lines += _setup_wiring(handlers, deal_eth)
@@ -353,6 +444,46 @@ def generate_invariants(
         lines += _invariant_function(inv, seen)
     lines.append("}")
     return "\n".join(lines) + "\n"
+
+
+def _ctor_default_value(t: str) -> str:
+    """A **setUp-valid** default argument for a constructor parameter type. (#1819)
+
+    The handler-context :func:`_default_value` returns ``actor`` for an
+    ``address`` — a local that exists only inside a handler function, never in
+    ``setUp()``. Emitting it in the deploy line produces ``new C(actor)`` in setUp
+    → ``DeclarationError: Undeclared identifier: actor`` and the whole harness
+    fails ``forge build``. In the setUp/deploy context ``address(this)`` is in
+    scope, non-zero, and valid, so an ``address`` param uses it; every other type
+    keeps its :func:`_default_value` default (uint→0, bool→false, and so on),
+    none of which reference a handler-scoped identifier.
+    """
+    if t == "address":
+        return "address(this)"
+    return _default_value(t)
+
+
+def _deploy_target(
+    target_contract: str, constructor_params: tuple[str, ...],
+) -> list[str]:
+    """The ``target = new <C>(...)`` line(s) for setUp. (#1801)
+
+    A constructor with parameters cannot be deployed as ``new C()`` (``Wrong
+    argument count``). Emit type-default arguments so the suite still compiles,
+    flagged with a TODO so the reviewer substitutes realistic values. The args
+    use setUp-valid defaults (:func:`_ctor_default_value`) so setUp references
+    only in-scope identifiers — in particular an ``address`` param becomes
+    ``address(this)`` rather than the handler-scoped ``actor`` local. (#1819)
+    """
+    if not constructor_params:
+        return [f"        target = new {target_contract}();"]
+    args = ", ".join(_ctor_default_value(t) for t in constructor_params)
+    return [
+        f"        // TODO: {target_contract} has a {len(constructor_params)}-arg "
+        "constructor — type-default arguments are used below; replace with "
+        "realistic values.",
+        f"        target = new {target_contract}({args});",
+    ]
 
 
 def _setup_wiring(handlers: list[str], deal_eth: str) -> list[str]:
@@ -450,18 +581,23 @@ def write_harness(
     import_path: str,
     entry_points: list[EntryPoint],
     invariants: list[Invariant],
+    constructor_params: tuple[str, ...] = (),
 ) -> dict:
     """Write ``Handler.sol`` and ``Invariants.t.sol`` under ``test/audit-core/``.
 
     Returns a manifest recording the target, the driven functions, the asserted
     invariants, and the generated file paths (relative to the repo).
+    *constructor_params* (the target's constructor parameter types, when it takes
+    any) are threaded into the deploy line so the suite compiles. (#1801)
     """
     repo = Path(repo)
     (repo / "test" / "audit-core").mkdir(parents=True, exist_ok=True)
     (repo / _HANDLER_REL).write_text(
         generate_handler(target_contract, import_path, entry_points))
     (repo / _SUITE_REL).write_text(
-        generate_invariants(target_contract, import_path, invariants, entry_points))
+        generate_invariants(
+            target_contract, import_path, invariants, entry_points,
+            constructor_params=constructor_params))
     coverage = invariant_coverage(invariants)
     return {
         "contract": target_contract,
@@ -510,6 +646,15 @@ _SRC_FUNC_RE = re.compile(r"function\s+(\w+)\s*\(([^)]*)\)([^{;]*)", re.DOTALL)
 _RETURNS_RE = re.compile(r"\breturns\s*\(([^)]*)\)", re.DOTALL)
 _DECL_RE = re.compile(
     r"\b(?:abstract\s+contract|contract|library|interface)\s+(\w+)")
+# Declaration kind + name, so the concrete-contract selection can prefer a plain
+# ``contract`` over an interface/library/abstract contract. (#1801)
+_DECL_KIND_RE = re.compile(
+    r"\b(abstract\s+contract|contract|library|interface)\s+(\w+)")
+# Source declarations of enums and user-defined value types, whose params need
+# non-contract zero defaults. (#1801)
+_ENUM_RE = re.compile(r"\benum\s+(\w+)")
+_UDVT_RE = re.compile(r"\btype\s+(\w+)\s+is\b")
+_CONSTRUCTOR_RE = re.compile(r"\bconstructor\s*\(([^)]*)\)", re.DOTALL)
 _INV_CATEGORIES = ("accounting", "authorization", "lifecycle", "economic")
 
 
@@ -539,48 +684,134 @@ def _ref_param_indices(params_decl: str) -> tuple[int, ...]:
     return tuple(out)
 
 
-def extract_entry_points(source_text: str) -> list[EntryPoint]:
-    """Extract external/public functions of a contract as entry points."""
+def _has_kw(mods: str, kw: str) -> bool:
+    """Whole-token keyword test over a function's post-``)`` modifier text.
+
+    A substring test misclassifies a state-changing function whose modifier
+    contains a mutability keyword (``reviewGated``/``preview*`` → ``view``,
+    ``publicSale`` → ``public``); matching a whole word avoids that. (#1801)
+    """
+    return re.search(rf"\b{kw}\b", mods) is not None
+
+
+def _contract_body(source_text: str, name: str) -> str:
+    """The brace-delimited body of contract *name*, else the whole source.
+
+    Scopes function extraction to the chosen contract so an inline
+    ``interface I{…} contract C is I{…}`` does not yield duplicate handlers.
+    Best-effort brace matching (mirrors the module's other heuristics). (#1801)
+    """
+    m = re.search(
+        rf"\b(?:abstract\s+contract|contract)\s+{re.escape(name)}\b", source_text)
+    if not m:
+        return source_text
+    start = source_text.find("{", m.end())
+    if start == -1:
+        return source_text
+    depth = 0
+    for i in range(start, len(source_text)):
+        c = source_text[i]
+        if c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return source_text[start + 1:i]
+    return source_text[start + 1:]
+
+
+def _constructor_params(source_text: str, contract: str) -> tuple[str, ...]:
+    """Parameter types of *contract*'s constructor (scoped to its body). (#1801)"""
+    m = _CONSTRUCTOR_RE.search(_contract_body(source_text, contract))
+    return _parse_types(m.group(1)) if m else ()
+
+
+def extract_entry_points(
+    source_text: str, contract: str | None = None,
+) -> list[EntryPoint]:
+    """Extract external/public state-changing functions as entry points.
+
+    When *contract* is given, extraction is scoped to that contract's body (so an
+    inline ``interface I{…} contract C is I{…}`` yields no duplicate handlers).
+    Functions are deduplicated by full signature (name + parameter types), so an
+    overload declared in both a base and the contract is emitted once while
+    genuine overloads (different parameter types) are both kept and later given
+    distinct handler names. (#1801)
+    """
+    scope = _contract_body(source_text, contract) if contract else source_text
+    enums = set(_ENUM_RE.findall(source_text))
+    udvts = set(_UDVT_RE.findall(source_text))
     eps: list[EntryPoint] = []
-    for m in _SRC_FUNC_RE.finditer(source_text):
+    seen: set[tuple[str, tuple[str, ...]]] = set()
+    for m in _SRC_FUNC_RE.finditer(scope):
         name, params, mods = m.group(1), m.group(2), m.group(3)
-        if "external" not in mods and "public" not in mods:
+        if not (_has_kw(mods, "external") or _has_kw(mods, "public")):
             continue
-        if "view" in mods:
+        if _has_kw(mods, "view"):
             mut = "view"
-        elif "pure" in mods:
+        elif _has_kw(mods, "pure"):
             mut = "pure"
-        elif "payable" in mods:
+        elif _has_kw(mods, "payable"):
             mut = "payable"
         else:
             mut = "nonpayable"
         types = _parse_types(params)
+        key = (name, types)
+        if key in seen:
+            continue
+        seen.add(key)
         rm = _RETURNS_RE.search(mods)
         returns = _parse_types(rm.group(1)) if rm else ()
-        eps.append(EntryPoint(name, types, mut, returns, _ref_param_indices(params)))
+        enum_p = tuple(i for i, t in enumerate(types) if t in enums)
+        udvt_p = tuple(i for i, t in enumerate(types) if t in udvts)
+        eps.append(EntryPoint(
+            name, types, mut, returns, _ref_param_indices(params),
+            enum_p, udvt_p))
     return eps
 
 
 def _primary_contract(source_text: str, fallback: str) -> str:
-    m = _DECL_RE.search(source_text)
-    return m.group(1) if m else fallback
+    """Pick the first concrete, instantiable contract in the source.
+
+    Prefers a plain ``contract`` over an ``interface`` / ``library`` /
+    ``abstract contract`` — only a concrete contract can be ``new``-ed in the
+    generated suite, so ``interface IVault{…} contract Vault is IVault{…}`` must
+    resolve to ``Vault``, not ``IVault``. Falls back to the first declaration of
+    any kind (then *fallback*) when no concrete contract is present. (#1801)
+    """
+    first: str | None = None
+    for m in _DECL_KIND_RE.finditer(source_text):
+        kind = m.group(1).split()[0]
+        name = m.group(2)
+        if first is None:
+            first = name
+        if kind == "contract":
+            return name
+    return first or fallback
 
 
 _CHECKABLE_OP_RE = re.compile(r"==|!=|<=|>=|<|>|&&|\|\|")
+# A real member access on the deployed ``target`` (``target.foo``), the only
+# shape that compiles when promoted to an assertion — not just the word
+# "target" appearing in prose. (#1801)
+_TARGET_MEMBER_RE = re.compile(r"\btarget\s*\.\s*[A-Za-z_]")
 
 
 def _looks_checkable(text: str) -> bool:
     """True when *text* is a Solidity boolean expression the suite can assert.
 
-    Requires a comparison/logical operator and a reference to the deployed
-    ``target`` instance, so the promoted assertion is evaluable in the generated
-    ``Invariants`` scope — the same shape the library invariants emit and the
-    only shape known to compile there. Free-form prose ("Only admin can
-    upgrade") references no in-scope symbol and stays a reviewer stub rather than
-    emitting an assertion that would not compile.
+    Requires a comparison/logical operator **and** a real ``target.`` member
+    access, so the promoted assertion is evaluable in the generated ``Invariants``
+    scope — the same shape the library invariants emit and the only shape known
+    to compile there. Free-form prose ("Only admin can upgrade the target") uses
+    the word "target" but no member access, so it stays a reviewer stub rather
+    than emitting an ``assertTrue(…)`` that would not compile. (#1801)
     """
     e = text.strip()
-    return bool(_CHECKABLE_OP_RE.search(e)) and re.search(r"\btarget\b", e) is not None
+    return (
+        bool(_CHECKABLE_OP_RE.search(e))
+        and _TARGET_MEMBER_RE.search(e) is not None
+    )
 
 
 def invariants_from_artefacts(data: dict) -> list[Invariant]:
@@ -659,28 +890,32 @@ def generate_from_repo(
     real assertions even without an ``invariants.json``. Returns the write
     manifest, or an empty manifest when no suitable target is found.
     """
-    best: tuple[str, str, list[EntryPoint]] | None = None
+    best: tuple[str, str, str, list[EntryPoint]] | None = None
     best_count = -1
     for path, text in sources:
-        eps = extract_entry_points(text)
+        # Resolve the concrete contract first, then scope extraction to its body
+        # so interface/base declarations don't inflate the count or duplicate
+        # handlers. (#1801)
         contract = _primary_contract(text, Path(path).stem)
         if target_name and contract != target_name:
             continue
+        eps = extract_entry_points(text, contract)
         state_changing = sum(
             1 for e in eps if e.mutability not in ("view", "pure"))
         if state_changing > best_count:
-            best_count, best = state_changing, (path, text, eps)
+            best_count, best = state_changing, (path, contract, text, eps)
 
     if best is None or best_count <= 0:
         return {"contract": "", "functions": [], "invariants": [],
                 "generatedFiles": [], "scaffoldPath": "", "status": "no-target"}
 
-    path, text, eps = best
-    contract = _primary_contract(text, Path(path).stem)
+    path, contract, text, eps = best
     invariants = invariants_from_artefacts(invariants_data or {})
     if seed_library:
         invariants = _augment_with_library(invariants, text)
-    return write_harness(repo, contract, path, eps, invariants)
+    ctor = _constructor_params(text, contract)
+    return write_harness(
+        repo, contract, path, eps, invariants, constructor_params=ctor)
 
 
 def fold_into_test_results(existing: dict | None, result: dict) -> dict:

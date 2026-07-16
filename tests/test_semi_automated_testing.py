@@ -9,14 +9,18 @@ from unittest.mock import patch
 
 from audit_core.models import HandlerScaffold
 from audit_core.phases.p5_dynamic_analysis.semi_automated_testing import (
+    _DEFAULT_MEDUSA_CONFIG,
     _assign_testing_lane,
+    _baseline_coverage_pct,
     _build_rs_handler_scaffold,
     _collect_invariants_for_contract,
+    _compute_coverage_delta,
     _detect_relevant_mocks,
     _detect_soroban_relevant_mocks,
     _extract_functions_from_abi,
     _infer_campaign_config,
     _invariant_match_key,
+    _one_line,
     _rs_source_files,
     _safe_ident,
     aggregate_results,
@@ -636,6 +640,32 @@ class TestAggregateResults:
         # mismatch no longer inflates the untested set.
         assert agg["untestedInvariants"] == 1
 
+    def test_inconclusive_run_not_counted_as_tested(self, tmp_path):
+        # #1805: a property whose ONLY run is "inconclusive" (the in-progress
+        # status) must NOT count toward testedInvariants nor decrement
+        # untestedInvariants — an unresolved property is not a verified one.
+        # A genuinely passed property alongside it still counts as tested.
+        results = {
+            "testRuns": [
+                {"method": "invariant-fuzz", "property": "prop_verified",
+                 "result": "pass"},
+                {"method": "invariant-fuzz", "property": "prop_pending",
+                 "result": "inconclusive"},
+            ],
+            "violations": [],
+            "provenProperties": [],
+        }
+        (tmp_path / "results.json").write_text(json.dumps(results))
+        prep = {
+            "discoveredInvariants": [
+                {"property": "prop_verified"},   # passed → tested
+                {"property": "prop_pending"},    # inconclusive → still untested
+            ]
+        }
+        agg = aggregate_results(tmp_path, prep)
+        assert agg["testedInvariants"] == 1
+        assert agg["untestedInvariants"] == 1
+
     def test_counts_proven(self, tmp_path):
         results = {
             "testRuns": [{"method": "formal", "property": "p", "result": "pass"}],
@@ -1203,3 +1233,129 @@ class TestRunSemiAutomatedTestingSoroban:
         assert "handlerScaffolds" in d
         assert "fuzzCampaigns" in d
         assert "adversarialMocks" in d
+
+
+# ── Issue #1810 regression tests (3 Medium, 8 Low) ───────────────────────
+
+
+class TestIssue1810Regressions:
+    # -- Medium 1: medusa config must not mutate the module global ----------
+    @patch("audit_core.phases.p5_dynamic_analysis.semi_automated_testing.which")
+    def test_medusa_config_does_not_mutate_module_default(self, mock_which, tmp_path):
+        # A shallow {**_DEFAULT_MEDUSA_CONFIG} shares the nested "fuzzing" dict,
+        # so writing seqLen/testLimit would pollute the module default across
+        # audits in the long-running MCP server. (#1810)
+        mock_which.side_effect = lambda n: n == "medusa"
+        atk = {"asyncBoundaries": [{"pattern": "queue"}]}  # → seqLen 200 / 100k
+        result = configure_fuzz_campaigns(
+            tmp_path, {}, [HandlerScaffold(contract="V")],
+            output_dir=tmp_path, attack_surface=atk,
+        )
+        medusa = next(c for c in result if c.tool == "medusa")
+        assert medusa.config["fuzzing"]["callSequenceLength"] == 200  # this run
+        # the shared module default must be untouched (deepcopy, not shallow)
+        assert _DEFAULT_MEDUSA_CONFIG["fuzzing"]["callSequenceLength"] == 100
+        assert _DEFAULT_MEDUSA_CONFIG["fuzzing"]["testLimit"] == 50000
+
+    # -- Medium 2: _rs_source_files filters on the repo-relative path -------
+    def test_rs_source_files_filter_is_repo_relative(self, tmp_path):
+        # The repo itself lives under a "tests" ancestor; a real source .rs
+        # inside it must still be found. Filtering the absolute path would skip
+        # every .rs file. (#1810)
+        repo = tmp_path / "tests" / "myproject"
+        (repo / "src").mkdir(parents=True)
+        (repo / "src" / "lib.rs").write_text("pub fn f() {}")
+        (repo / "tests").mkdir()
+        (repo / "tests" / "it.rs").write_text("pub fn t() {}")  # still skipped
+        files = _rs_source_files(repo)
+        assert [f.name for f in files] == ["lib.rs"]
+
+    # -- Medium 3: a null description must not crash the phase (None[:30]) --
+    def test_null_description_does_not_crash(self):
+        invs = [{"id": None, "description": None}]
+        # All three invariant-seed sites must degrade gracefully, not raise.
+        assert isinstance(generate_handler_scaffold("V", [], invs), str)
+        assert isinstance(generate_invariant_harness("V", invs), str)
+        assert isinstance(_build_rs_handler_scaffold("c", ["f"], invs), str)
+
+    # -- Low 4: newlines collapsed so // comments stay single-line ----------
+    def test_one_line_collapses_newlines(self):
+        assert _one_line("a\nb\r\nc") == "a b c"
+        assert _one_line(None) == "None"
+
+    def test_multiline_description_stays_on_one_comment_line(self):
+        invs = [{"id": "X", "description": "ok\nmalicious();"}]
+        code = generate_invariant_harness("V", invs)
+        assert "ok malicious();" in code  # collapsed onto one comment line
+        for line in code.splitlines():
+            if "malicious();" in line:
+                assert line.lstrip().startswith("//")  # never bare code
+
+    # -- Low 5: duplicate invariant ids uniquified per contract ------------
+    def test_duplicate_invariant_ids_uniquified_in_harness(self):
+        invs = [{"id": "DUP", "description": "a"}, {"id": "DUP", "description": "b"}]
+        code = generate_invariant_harness("V", invs)
+        assert "invariant_DUP(" in code
+        assert "invariant_DUP_2(" in code
+
+    def test_duplicate_invariant_ids_uniquified_in_handler(self):
+        invs = [{"id": "DUP"}, {"id": "DUP"}]
+        code = generate_handler_scaffold("V", [], invs)
+        assert "invariant_DUP(" in code
+        assert "invariant_DUP_2(" in code
+
+    # -- Low 6: generated invariant must not pass vacuously ----------------
+    def test_harness_invariant_has_failing_placeholder(self):
+        code = generate_invariant_harness("V", [{"id": "X", "description": "d"}])
+        body = code.split("invariant_X()")[1]
+        assert "revert(" in body  # fails until implemented, not a silent pass
+
+    # -- Low 7: raw line counts are not read as percentages ----------------
+    def test_baseline_coverage_rejects_raw_line_count(self):
+        assert _baseline_coverage_pct({"lines": 1523}) is None
+        assert _baseline_coverage_pct({"lines": 80.0}) == 80.0
+        assert _baseline_coverage_pct({"coveragePercent": 95}) == 95
+
+    # -- Low 8: a narrow harness must not imply a coverage regression ------
+    def test_coverage_delta_no_spurious_regression(self):
+        existing = {"coverage": {"lines": 70.0}}
+        delta = _compute_coverage_delta(existing, [30.0])
+        assert delta["before"] == 70.0
+        assert delta["after"] >= 70.0
+        assert delta["delta"] >= 0.0
+
+    # -- Low 9: own config files are not re-counted as results -------------
+    def test_own_config_files_not_counted_as_results(self, tmp_path):
+        from audit_core.models import SuiteRun
+        cfg = tmp_path / "medusa.json"
+        cfg.write_text("{}")
+        with patch(
+            "audit_core.phases.p5_dynamic_analysis.manual_dynamic_analysis"
+            ".scan_result_files",
+            return_value=[(cfg, "medusa")],
+        ), patch(
+            "audit_core.phases.p5_dynamic_analysis.manual_dynamic_analysis"
+            ".collect_results_from_file",
+            return_value=([SuiteRun(method="m", property="x")], [], []),
+        ):
+            agg = aggregate_results(tmp_path, {})
+        assert agg["totalCampaigns"] == 0  # medusa.json config skipped
+
+    # -- Low 10: dead fn_names removed (functional guard) ------------------
+    def test_handler_scaffold_still_lists_functions(self):
+        code = generate_handler_scaffold("Vault", SAMPLE_ABI, [])
+        assert "handler_deposit" in code and "handler_withdraw" in code
+
+    # -- Low 11: name-less contracts get distinct scaffold files ----------
+    def test_unknown_contracts_get_distinct_files(self, tmp_path):
+        # Two contracts with neither name nor address must not collide on
+        # Handler_Unknown.t.sol (which would overwrite the first on disk). (#1810)
+        atk = {"attackSurface": [{"priority": "high"}, {"priority": "low"}]}
+        result = run_handler_scaffolding(
+            tmp_path, {}, {}, output_dir=tmp_path, skip_tools=True,
+            attack_surface=atk,
+        )
+        names = [Path(s.scaffoldPath).name for s in result]
+        assert len(names) == 2
+        assert len(set(names)) == 2  # distinct filenames, no collision
+        assert len(list((tmp_path / "handlers").glob("*.t.sol"))) == 2  # no overwrite

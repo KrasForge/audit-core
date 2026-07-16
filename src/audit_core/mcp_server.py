@@ -2903,6 +2903,7 @@ async def gas_dos_test(
 async def incentive_sim(
     repo: str,
     output_dir: str | None = None,
+    skip_tools: bool = False,
     ctx: Context | None = None,
 ) -> dict:
     """Phase 5D — incentive / agent-strategy simulation (bug class 22).
@@ -2932,6 +2933,7 @@ async def incentive_sim(
         invariants=_upstream(o, "p2_threat_modeling", "invariants.json") or None,
         threat_model=_upstream(o, "p2_threat_modeling", "threat-model.json") or None,
         output_dir=o,
+        skip_tools=skip_tools,
     )
     await _write_and_return(p5 / "incentive-simulation.json", result, ctx)
     existing_tr = _upstream(o, "p5_dynamic_analysis", "test-results.json")

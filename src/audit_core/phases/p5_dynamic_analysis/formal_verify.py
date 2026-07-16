@@ -104,12 +104,27 @@ def _proven_key(prop: dict) -> str:
     return str(prop.get("property") or prop.get("target") or "").strip()
 
 
-def _violation_key(viol: dict) -> tuple[str, str]:
-    """Dedupe key for a violation: (name/target, file)."""
+def _violation_key(viol: dict) -> tuple[str, str, str, str]:
+    """Dedupe key for a violation: (name/target, file, line, message).
+
+    ``line`` and a message/counterexample discriminant are part of the key so
+    two distinct SMTChecker safety targets in the same file -- same ``property``
+    *category* (``"overflow"``, ``"assert"``, ...) but a different ``line`` --
+    are not collapsed into one, under-reporting the merged violation count.
+    Non-dict input yields the empty key ``("", "", "", "")`` so a malformed
+    violation degrades gracefully instead of raising.
+    """
+    if not isinstance(viol, dict):
+        return "", "", "", ""
     name = str(
         viol.get("property") or viol.get("name") or viol.get("target") or ""
     ).strip()
-    return name, str(viol.get("file") or "").strip()
+    file = str(viol.get("file") or "").strip()
+    line = str(viol.get("line") or "").strip()
+    message = str(
+        viol.get("message") or viol.get("counterexample") or viol.get("detail") or ""
+    ).strip()
+    return name, file, line, message
 
 
 def _dedupe_proven(items: list[dict]) -> list[dict]:
@@ -126,13 +141,17 @@ def _dedupe_proven(items: list[dict]) -> list[dict]:
 
 
 def _dedupe_violations(items: list[dict]) -> list[dict]:
-    seen: set[tuple[str, str]] = set()
+    seen: set[tuple[str, str, str, str]] = set()
     out: list[dict] = []
     for item in items:
         key = _violation_key(item)
-        if key in seen:
+        # Mirror :func:`_dedupe_proven`: only dedupe on a non-empty key, so two
+        # location-less / malformed violations are both kept rather than one
+        # silently dropped (the unsafe direction).
+        if any(key) and key in seen:
             continue
-        seen.add(key)
+        if any(key):
+            seen.add(key)
         out.append(item)
     return out
 

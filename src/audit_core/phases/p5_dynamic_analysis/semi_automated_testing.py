@@ -17,6 +17,7 @@ Pass ``fingerprint={"framework": "soroban"}`` to activate Soroban paths.
 
 from __future__ import annotations
 
+import copy
 import json
 import re
 import textwrap
@@ -42,11 +43,21 @@ def _log(msg: str) -> None:
 
 
 def _rs_source_files(repo: Path) -> list[Path]:
-    """Return non-test ``.rs`` files, excluding ``target/``, ``tests/``, ``test/``."""
+    """Return non-test ``.rs`` files, excluding ``target/``, ``tests/``, ``test/``.
+
+    The filter is applied to each path *relative to the repo*. Matching against
+    the absolute ``p.parts`` (callers pass a resolved repo) would skip every
+    ``.rs`` file whenever the checkout itself lives under a ``/…/test/…`` or
+    ``/build/tests/…`` ancestor, silently yielding empty scaffolds. (#1810)
+    """
     result = []
     skip = {"target", "tests", "test"}
     for p in sorted(repo.rglob("*.rs")):
-        if any(part in skip for part in p.parts):
+        try:
+            rel_parts = p.relative_to(repo).parts
+        except ValueError:
+            rel_parts = p.parts
+        if any(part in skip for part in rel_parts):
             continue
         result.append(p)
     return result
@@ -80,6 +91,7 @@ _INVARIANT_CHECK_TEMPLATE_RS = textwrap.dedent("""\
         fn invariant_{inv_name}() {{
             // {inv_description}
             // TODO: implement Soroban invariant assertion
+            unimplemented!("invariant_{inv_name} not implemented");
         }}
 """)
 
@@ -118,6 +130,7 @@ _INVARIANT_CHECK_TEMPLATE = textwrap.dedent("""\
         function invariant_{inv_name}() public view {{
             // {inv_description}
             // TODO: implement assertion
+            revert("invariant_{inv_name} not implemented");
         }}
 """)
 
@@ -150,6 +163,49 @@ def _build_fn_sig(fn: dict) -> str:
 def _safe_ident(name: str) -> str:
     """Sanitise a string to a Solidity identifier."""
     return re.sub(r"[^a-zA-Z0-9_]", "_", name)
+
+
+def _one_line(text: object) -> str:
+    """Collapse a value onto a single line for a ``//`` comment.
+
+    Descriptions and signatures are interpolated into single-line ``//`` comments
+    in the generated harnesses/scaffolds; a raw newline in the value would
+    comment out the code that follows on the same template line and break
+    compilation. (#1810)
+    """
+    return " ".join(str(text).splitlines()).strip()
+
+
+def _invariant_seed(inv: dict) -> str:
+    """Best-effort identifier seed for an invariant.
+
+    Uses the invariant ``id`` when present, else a 30-char prefix of its
+    ``description``. Coerces to ``str`` and tolerates a null/missing description
+    so a ``{"description": null}`` entry can't raise ``None[:30]`` and abort the
+    phase (graceful degradation). (#1810)
+    """
+    ident = inv.get("id")
+    if ident:
+        return str(ident)
+    desc = inv.get("description")
+    return (str(desc) if desc else "")[:30]
+
+
+def _uniquify(name: str, seen: set[str]) -> str:
+    """Return *name*, or ``name_2``/``name_3``/… when already used.
+
+    Duplicate invariant ids (or identical 30-char description prefixes) and
+    same-named/name-less contracts would otherwise emit duplicate
+    ``invariant_<name>()`` definitions or collide on the same scaffold filename.
+    Records the chosen name in *seen*. (#1810)
+    """
+    candidate = name
+    n = 2
+    while candidate in seen:
+        candidate = f"{name}_{n}"
+        n += 1
+    seen.add(candidate)
+    return candidate
 
 
 def _sol_param(inp: dict, index: int) -> str:
@@ -201,21 +257,20 @@ def generate_handler_scaffold(
     """Generate a Solidity handler scaffold for a single contract."""
     funcs = _extract_functions_from_abi(abi)
     handler_blocks = []
-    fn_names = []
     for fn in funcs:
         fn_name = _safe_ident(fn.get("name", "unknown"))
-        fn_sig = _build_fn_sig(fn)
+        fn_sig = _one_line(_build_fn_sig(fn))
         inputs = fn.get("inputs") or []
         params = ", ".join(_sol_param(inp, i) for i, inp in enumerate(inputs))
         handler_blocks.append(
             _HANDLER_FN_TEMPLATE.format(fn_name=fn_name, fn_sig=fn_sig, params=params)
         )
-        fn_names.append(fn_name)
 
     inv_blocks = []
+    seen_inv: set[str] = set()
     for inv in invariant_ids:
-        inv_id = _safe_ident(inv.get("id", "") or inv.get("description", "")[:30])
-        desc = inv.get("description", "")
+        inv_id = _uniquify(_safe_ident(_invariant_seed(inv)), seen_inv)
+        desc = _one_line(inv.get("description", ""))
         inv_blocks.append(
             _INVARIANT_CHECK_TEMPLATE.format(inv_name=inv_id, inv_description=desc)
         )
@@ -273,13 +328,16 @@ def _build_rs_handler_scaffold(
         _HANDLER_FN_TEMPLATE_RS.format(fn_name=_safe_ident(fn), safe_name=safe_name)
         for fn in fn_names
     ]
-    inv_blocks = [
-        _INVARIANT_CHECK_TEMPLATE_RS.format(
-            inv_name=_safe_ident(inv.get("id", "") or inv.get("description", "")[:30]),
-            inv_description=inv.get("description", ""),
+    inv_blocks = []
+    seen_inv: set[str] = set()
+    for inv in invariants:
+        inv_name = _uniquify(_safe_ident(_invariant_seed(inv)), seen_inv)
+        inv_blocks.append(
+            _INVARIANT_CHECK_TEMPLATE_RS.format(
+                inv_name=inv_name,
+                inv_description=_one_line(inv.get("description", "")),
+            )
         )
-        for inv in invariants
-    ]
     return _HANDLER_TEMPLATE_RS.format(
         crate_name=crate_name,
         safe_name=safe_name,
@@ -381,6 +439,7 @@ def run_handler_scaffolding(
             if isinstance(abi_fp, dict) and abi_fp.get("recoveredABI"):
                 top_risk.append(abi_fp)
 
+    seen_names: set[str] = set()
     for contract in top_risk:
         if not isinstance(contract, dict):
             continue
@@ -401,8 +460,12 @@ def run_handler_scaffolding(
         invs = _collect_invariants_for_contract(name, invariants_json)
         inv_descs = [inv.get("description", "") or inv.get("id", "") for inv in invs]
 
-        scaffold_code = generate_handler_scaffold(name, abi, invs)
-        safe_name = _safe_ident(name)
+        # Disambiguate same-named (or name-less "Unknown") contracts so two of
+        # them never collide on the same Handler_<name>.t.sol file — which would
+        # silently overwrite the first scaffold on disk. (#1810)
+        unique_name = _uniquify(name, seen_names)
+        scaffold_code = generate_handler_scaffold(unique_name, abi, invs)
+        safe_name = _safe_ident(unique_name)
         filename = f"Handler_{safe_name}.t.sol"
 
         if output_dir:
@@ -417,7 +480,7 @@ def run_handler_scaffolding(
 
         scaffolds.append(
             HandlerScaffold(
-                contract=name,
+                contract=unique_name,
                 functions=fn_sigs,
                 invariants=inv_descs,
                 scaffoldPath=path_str,
@@ -469,6 +532,9 @@ _INVARIANT_FN_TEMPLATE = textwrap.dedent("""\
             // Category: {category}
             // Confidence: {confidence}
             // TODO: implement assertion
+            // Failing placeholder: an empty body passes vacuously in forge and
+            // would be counted as a tested invariant. Revert until implemented.
+            revert("invariant_{inv_id} not implemented");
         }}
 """)
 
@@ -495,13 +561,14 @@ def generate_invariant_harness(
             )
 
     inv_blocks: list[str] = []
+    seen_inv: set[str] = set()
     for inv in invariants:
-        iid = inv.get("id", "") or inv.get("description", "")[:30]
+        inv_id = _uniquify(_safe_ident(_invariant_seed(inv)), seen_inv)
         inv_blocks.append(_INVARIANT_FN_TEMPLATE.format(
-            inv_id=_safe_ident(iid),
-            description=inv.get("description", ""),
-            category=inv.get("category", "unknown"),
-            confidence=inv.get("confidence", "unknown"),
+            inv_id=inv_id,
+            description=_one_line(inv.get("description", "")),
+            category=_one_line(inv.get("category", "unknown")),
+            confidence=_one_line(inv.get("confidence", "unknown")),
         ))
 
     return _INVARIANT_HARNESS_TEMPLATE.format(
@@ -588,6 +655,11 @@ _DEFAULT_MEDUSA_CONFIG = {
         "corpusDirectory": "medusa-corpus",
     }
 }
+
+# Basenames of the tool configs 5B.2 writes into ``output_dir``. 5B.5's
+# ``aggregate_results`` must not let the generic result scanner re-detect these
+# (medusa.json in particular) as campaign result files and miscount them. (#1810)
+_OWN_CONFIG_BASENAMES = frozenset({"echidna.yaml", "medusa.json"})
 
 
 def _infer_campaign_config(
@@ -716,7 +788,11 @@ def configure_fuzz_campaigns(
 
     # Medusa campaign
     if not skip_tools and which("medusa"):
-        medusa_cfg = {**_DEFAULT_MEDUSA_CONFIG}
+        # deepcopy — a shallow ``{**_DEFAULT_MEDUSA_CONFIG}`` shares the nested
+        # ``fuzzing`` dict, so writing seqLen/testLimit would mutate the module
+        # default and let one audit's config bleed into the next in the
+        # long-running MCP server. (#1810)
+        medusa_cfg = copy.deepcopy(_DEFAULT_MEDUSA_CONFIG)
         medusa_cfg["fuzzing"]["callSequenceLength"] = inferred.get("seqLen", 100)
         medusa_cfg["fuzzing"]["testLimit"] = inferred.get("testLimit", 50000)
 
@@ -1412,11 +1488,26 @@ def _parse_coverage_pct(value: object) -> float | None:
     return None
 
 
+def _is_percentage(key: object, pct: float) -> bool:
+    """Whether a parsed coverage number should be read as a percentage.
+
+    Guards against reading a raw line/statement *count* (e.g. ``"lines": 1523``)
+    as ``1523%`` and poisoning ``coverageDelta``: a value only counts as a
+    percentage when its key explicitly names one (``*Pct``/``*percent``) or the
+    number falls in the ``0-100`` range. (#1810)
+    """
+    if isinstance(key, str) and re.search(r"(pct|percent)$", key.lower()):
+        return True
+    return 0.0 <= pct <= 100.0
+
+
 def _baseline_coverage_pct(coverage: object) -> float | None:
     """Reduce a 5A baseline ``coverage`` dict to a single overall percentage.
 
     Prefers an explicit overall/total/lines-style key; otherwise averages the
-    numeric metric values.  Returns ``None`` when the dict carries no numeric
+    numeric metric values.  Only values that read as percentages are used (a
+    ``*Pct``/``*percent`` key or a number ≤ 100) so a raw line count isn't
+    mistaken for coverage.  Returns ``None`` when the dict carries no numeric
     coverage (the existing 5A parsers leave it empty unless a pre-formatted
     test-prep supplies it).
     """
@@ -1426,12 +1517,13 @@ def _baseline_coverage_pct(coverage: object) -> float | None:
         for key, val in coverage.items():
             if isinstance(key, str) and key.lower() == preferred:
                 pct = _parse_coverage_pct(val)
-                if pct is not None:
+                if pct is not None and _is_percentage(key, pct):
                     return pct
     nums = [
         pct
-        for val in coverage.values()
+        for key, val in coverage.items()
         if (pct := _parse_coverage_pct(val)) is not None
+        and _is_percentage(key, pct)
     ]
     if nums:
         return sum(nums) / len(nums)
@@ -1455,6 +1547,12 @@ def _compute_coverage_delta(
     after = max(run_coverages) if run_coverages else None
     if before is None and after is None:
         return {}
+    # 5C coverage is cumulative on top of the existing suite — the campaign does
+    # not retract the baseline's coverage — so a narrow harness reporting less
+    # than the baseline must not read as a regression. Floor ``after`` at the
+    # baseline when both are known. (#1810)
+    if before is not None and after is not None and after < before:
+        after = before
     delta: dict = {}
     if before is not None:
         delta["before"] = round(before, 4)
@@ -1523,6 +1621,15 @@ def aggregate_results(
 
     # Scan for test result files using the 5C scanner
     detected = scan_result_files(output_dir)
+    # 5B.2 writes its own tool configs (medusa.json / echidna.yaml) into the same
+    # output_dir; the generic result scanner can re-detect medusa.json as a
+    # "medusa result file". Drop our own config basenames so a config is never
+    # miscounted as a campaign result. (#1810)
+    detected = [
+        (path, fmt)
+        for path, fmt in detected
+        if Path(path).name not in _OWN_CONFIG_BASENAMES
+    ]
     tested_keys: set[str] = set()
     run_coverages: list[float] = []
 
@@ -1537,8 +1644,12 @@ def aggregate_results(
             agg["totalViolations"] += len(viols)
             agg["totalProven"] += len(proven)
             for r in runs:
+                # An inconclusive (in-progress / budget-limited) run is not a
+                # verdict, so its property must NOT count toward testedInvariants
+                # or decrement untestedInvariants. Mirror the 5C tested-set
+                # exclusion of `_INCONCLUSIVE` ("inconclusive"). (#1805)
                 key = _invariant_match_key(r.property)
-                if key:
+                if key and r.result != "inconclusive":
                     tested_keys.add(key)
                 pct = _parse_coverage_pct(getattr(r, "coverage", "") or "")
                 if pct is not None:

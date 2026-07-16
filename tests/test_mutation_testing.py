@@ -94,6 +94,40 @@ def test_aor_swaps_operator(tmp_path, monkeypatch):
     assert aor and aor[0]["original"] == "+" and aor[0]["mutated"] == "-"
 
 
+def test_operators_ignore_inline_comments_and_strings(tmp_path, monkeypatch):
+    """Regression for #1826: operator matching must skip inline comments and
+    string literals. A trailing `// note - a > b && keep true` and a
+    `"x + y > z && w false"` literal are not code, so they must not seed AOR /
+    ROR / BOR / LOR / literal-flip mutants (plan over-generation)."""
+    _no_tools(monkeypatch)
+    body = (
+        "contract C {\n"
+        "    function f(uint a, uint b) public pure returns (uint) {\n"
+        "        uint c = a; // note - subtract a > b && later, keep true\n"
+        "        string memory s = \"x + y > z && w false\";\n"
+        "        return c;\n"
+        "    }\n}\n"
+    )
+    repo = _repo(tmp_path, body=body)
+    res = run_mutation_testing(repo, skip_tools=True)
+    # Nothing in the comment or string is code, so no mutant is generated.
+    assert res["totalMutants"] == 0
+    assert res["mutants"] == []
+
+    # Control: the *same* operators in real code still generate mutants, proving
+    # the stripping is targeted and did not break matching.
+    _repo(tmp_path, rel="src/D.sol", body=(
+        "contract D {\n"
+        "    function g(uint a, uint b) public pure returns (uint) {\n"
+        "        return a - b;\n"
+        "    }\n}\n"
+    ))
+    res2 = run_mutation_testing(
+        tmp_path, scope={"inScope": ["src/D.sol"]}, skip_tools=True,
+    )
+    assert any(m["operator"] == "AOR" for m in res2["mutants"])
+
+
 def test_skips_out_of_source_dirs(tmp_path, monkeypatch):
     _no_tools(monkeypatch)
     _repo(tmp_path, rel="src/C.sol")
@@ -250,6 +284,35 @@ def test_run_folds_verdicts_into_score(tmp_path, monkeypatch):
     assert res["mutationScore"] == 0.6667
     assert len(res["survivors"]) == 1
     assert res["survivors"][0]["id"] == "M0003"
+
+
+def test_engine_invoked_by_binary_and_subcommand(tmp_path, monkeypatch):
+    """Regression for #1826: the engine is invoked by its *binary* with an
+    engine-appropriate subcommand — never by its display name, and never a
+    hard-coded `run`. universalmutator's binary is `mutate` (the old
+    `["universalmutator", "run"]` was both a non-existent command and a wrong
+    subcommand); gambit's subcommand is `mutate`, not `run`."""
+    repo = _repo(tmp_path)
+    captured: list = []
+    monkeypatch.setattr(mt.runner, "run", lambda cmd, **k: captured.append(list(cmd)))
+
+    # universalmutator only: binary `mutate`, no `run` subcommand.
+    monkeypatch.setattr(
+        mt.runner, "which", lambda name: name in ("mutate", "forge"),
+    )
+    res = run_mutation_testing(repo, skip_tools=False)
+    assert res["engine"] == "universalmutator"  # display name preserved
+    assert res["toolInvoked"] is True
+    assert captured[-1][0] == "mutate"  # the binary, not the display name
+    assert captured[-1] != ["universalmutator", "run"]
+
+    # gambit only: subcommand is `mutate`, not `run`.
+    captured.clear()
+    monkeypatch.setattr(
+        mt.runner, "which", lambda name: name in ("gambit", "forge"),
+    )
+    run_mutation_testing(repo, skip_tools=False)
+    assert captured[-1] == ["gambit", "mutate"]
 
 
 def test_skip_tools_never_invokes_engine(tmp_path, monkeypatch):

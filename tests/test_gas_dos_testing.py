@@ -273,6 +273,109 @@ def test_artefact_passes_validate(tmp_path, monkeypatch):
     assert bad == []
 
 
+# ── heuristic-precision regressions (#1829) ──────────────────────────────
+
+
+def test_braceless_loop_body_finds_external_call(tmp_path, monkeypatch):
+    # #1829 Low-Medium: a braceless loop body (`for (...) call();`) must be
+    # scanned up to the next `;`, not the next `{` (an unrelated later block).
+    # The external call in the real single-statement body must be detected.
+    _no_tools(monkeypatch)
+    body = (
+        "pragma solidity ^0.8.0;\n"
+        "contract P {\n"
+        "    address[] public recipients;\n"
+        "    function addR(address r) external { recipients.push(r); }\n"
+        "    function payAll() external {\n"
+        "        for (uint256 i = 0; i < recipients.length; i++)\n"
+        "            payable(recipients[i]).transfer(1 ether);\n"
+        "    }\n"
+        "    function noop() external { uint256 x = 1; }\n"
+        "}\n"
+    )
+    res = run_gas_dos_testing(_repo(tmp_path, body=body), skip_tools=True)
+    call_hot = next(
+        (h for h in res["hotspots"] if h["kind"] == "external-call-in-loop"), None
+    )
+    assert call_hot is not None, "braceless external-call-in-loop must be flagged"
+    assert call_hot["severity"] == "high"
+    assert call_hot["function"] == "payAll"
+    assert call_hot["growthClass"] == "O(n)-user"
+
+
+def test_numeric_cap_beats_length_heuristic(tmp_path, monkeypatch):
+    # #1829 Low: a loop `i < arr.length && i < 100` is capped at 100 — a
+    # constant upper bound — and must not be flagged as an unbounded loop.
+    _no_tools(monkeypatch)
+    assert gdt._growth_class(
+        "uint256 i = 0; i < data.length && i < 100; i++", {"data"}
+    ) == "O(1)"
+    body = (
+        "pragma solidity ^0.8.0;\n"
+        "contract Capped {\n"
+        "    uint256[] public data;\n"
+        "    function sum() external view returns (uint256 s) {\n"
+        "        for (uint256 i = 0; i < data.length && i < 100; i++) {\n"
+        "            s += data[i];\n"
+        "        }\n"
+        "    }\n}\n"
+    )
+    res = run_gas_dos_testing(_repo(tmp_path, body=body), skip_tools=True)
+    assert not any(h["kind"] == "unbounded-loop" for h in res["hotspots"])
+    # A decreasing `.length` loop (`i > 0`) still scales with input.
+    assert gdt._growth_class(
+        "uint256 i = data.length; i > 0; i--", {"data"}
+    ) == "O(n)-user"
+
+
+def test_length_cap_is_scoped_per_array(tmp_path, monkeypatch):
+    # #1829 Low: a `require(capped.length ...)` must not suppress the
+    # unbounded-growth hotspot for a *different*, genuinely uncapped array.
+    _no_tools(monkeypatch)
+    body = (
+        "pragma solidity ^0.8.0;\n"
+        "contract Two {\n"
+        "    uint256[] public capped;\n"
+        "    uint256[] public loose;\n"
+        "    function addCapped(uint256 x) external {\n"
+        "        require(capped.length < 10, \"full\");\n"
+        "        capped.push(x);\n"
+        "    }\n"
+        "    function addLoose(uint256 x) external { loose.push(x); }\n"
+        "}\n"
+    )
+    res = run_gas_dos_testing(_repo(tmp_path, body=body), skip_tools=True)
+    growth = [h for h in res["hotspots"] if h["kind"] == "unbounded-growth"]
+    funcs = {h["function"] for h in growth}
+    assert "addLoose" in funcs, "uncapped array must still be flagged"
+    assert "addCapped" not in funcs, "array with its own length cap is suppressed"
+
+
+def test_load_curves_uses_minimal_crossing_input(tmp_path, monkeypatch):
+    # #1829 Low: `crossesLimitAt` must be the smallest input size that crosses
+    # the gate, even when the interchange file lists points out of order.
+    _no_tools(monkeypatch)
+    out = tmp_path / "out"
+    p5 = out / "p5_dynamic_analysis"
+    p5.mkdir(parents=True)
+    (p5 / "gas-curves.json").write_text(json.dumps({
+        "curves": [{
+            "hotspotId": "G0001", "function": "payAll",
+            "points": [
+                {"inputSize": 1024, "gasUsed": 20000000},
+                {"inputSize": 1, "gasUsed": 40000},
+                {"inputSize": 256, "gasUsed": 16000000},
+            ],
+        }]
+    }))
+    res = run_gas_dos_testing(
+        _repo(tmp_path), output_dir=out, skip_tools=True, block_gas_limit=30_000_000,
+    )
+    sr = res["scalingResults"][0]
+    # gate = 15M; sorted, the first point >= 15M is inputSize 256, not 1024.
+    assert sr["crossesLimitAt"] == 256
+
+
 # ── fold into test-results (#1277) ───────────────────────────────────────
 
 

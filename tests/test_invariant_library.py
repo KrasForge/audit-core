@@ -2,7 +2,16 @@
 
 from __future__ import annotations
 
-from audit_core.phases.p5_dynamic_analysis.invariant_library import library_invariants
+from audit_core.phases.p5_dynamic_analysis.invariant_harness import _ACTORS
+from audit_core.phases.p5_dynamic_analysis.invariant_library import (
+    _has_getter,
+    library_invariants,
+)
+
+
+def _holdings(instance: str = "target") -> str:
+    """Rebuild the summed actor-balance expression the library emits (#1803)."""
+    return " + ".join(f"{instance}.balanceOf(address({a}))" for a in _ACTORS)
 
 VAULT = """
 contract Vault is ERC4626 {
@@ -218,15 +227,16 @@ def test_vetoken_emits_decay_bias_and_conservation():
 
 def test_vetoken_expressions_compile_over_target():
     by_id = {i.id: i for i in library_invariants(VETOKEN)}
-    # (a) decay: user voting power is bounded by the locked deposit base.
+    # (a) decay: the funded actors' voting power is bounded by the locked deposit
+    # base — asserted over the transacting actor set, not address(this) (#1803).
     assert (by_id["vetoken_voting_power_within_deposit"].expression
-            == "target.balanceOf(address(this)) <= target.supply()")
+            == f"{_holdings()} <= target.supply()")
     # (b) bias/slope: global bias never drifts above the locked base.
     assert (by_id["vetoken_global_bias_no_drift"].expression
             == "target.totalSupply() <= target.supply()")
-    # (c) conservation: a single account's power never exceeds the global bias.
+    # (c) conservation: the funded actors' power never exceeds the global bias.
     assert (by_id["vetoken_lock_conservation"].expression
-            == "target.balanceOf(address(this)) <= target.totalSupply()")
+            == f"{_holdings()} <= target.totalSupply()")
     for inv in by_id.values():
         assert "target" in inv.expression
 
@@ -254,3 +264,145 @@ def test_plain_governance_token_is_not_treated_as_vetoken():
     # keeps the generic ERC20 bound and emits no ve template.
     ids = _ids(ERC20)
     assert ids == {"erc20_balance_within_supply"}
+
+
+# -- #1803 High: balance invariants assert over a transacting holder ----------
+
+
+def test_balance_invariants_assert_over_funded_actors_not_test_contract():
+    # In the generated Invariants.t.sol an invariant runs as a method of the test
+    # contract, so `balanceOf(address(this))` is always 0 and the bound collapses
+    # to `0 <= supply` — a vacuous PASS still counted as machine-checked. The
+    # balance invariants must instead sum over the funded/pranked actor set so the
+    # bound can actually fail. (#1803)
+    erc20 = next(i for i in library_invariants(ERC20)
+                 if i.id == "erc20_balance_within_supply")
+    assert "address(this)" not in erc20.expression
+    assert erc20.expression == f"{_holdings()} <= target.totalSupply()"
+
+    ve = {i.id: i for i in library_invariants(VETOKEN)}
+    for vid in ("vetoken_voting_power_within_deposit", "vetoken_lock_conservation"):
+        expr = ve[vid].expression
+        assert "address(this)" not in expr
+        # every funded actor is summed into the bound
+        for actor in _ACTORS:
+            assert f"target.balanceOf(address({actor}))" in expr
+
+
+# -- #1803 Medium: only public/external getters are emitted -------------------
+
+# A vault-strategy target whose `totalDebt` exists only as an internal variable
+# (and in a comment): the loose substring `_has` used to emit `target.totalDebt()`
+# → "Member not found" / not visible → the whole suite build fails.
+STRATEGY_INTERNAL_DEBT = """
+// This vault tracks totalDebt across its strategies.
+contract Vault {
+    uint256 internal totalDebt;
+    function totalAssets() public view returns (uint256) { return _a; }
+    function totalIdle() public view returns (uint256) { return _idle; }
+    function withdrawalQueue(uint256 i) external view returns (address) {}
+    function report(uint256 g, uint256 l) external returns (uint256) {}
+}
+"""
+
+# The same target but with `totalDebt` as a real public state variable — its
+# compiler-generated getter IS callable, so conservation must be emitted.
+STRATEGY_PUBLIC_DEBT = """
+contract Vault {
+    uint256 public totalDebt;
+    function totalAssets() public view returns (uint256) { return _a; }
+    function totalIdle() public view returns (uint256) { return _idle; }
+    function withdrawalQueue(uint256 i) external view returns (address) {}
+}
+"""
+
+
+def test_internal_var_is_not_emitted_as_getter():
+    # `uint256 internal totalDebt;` (plus a comment mention) is not a callable
+    # getter, so no emitted invariant may reference target.totalDebt(). (#1803)
+    invs = library_invariants(STRATEGY_INTERNAL_DEBT)
+    for inv in invs:
+        assert "totalDebt" not in inv.expression, inv.id
+    ids = {i.id for i in invs}
+    assert "vaultstrategy_assets_conservation" not in ids
+    assert "vaultstrategy_debt_within_assets" not in ids
+
+
+def test_public_var_getter_is_detected():
+    # Contrapositive: a public state variable's getter is callable, so the same
+    # target with a *public* totalDebt does emit the conservation invariants.
+    ids = _ids(STRATEGY_PUBLIC_DEBT)
+    assert "vaultstrategy_assets_conservation" in ids
+    assert "vaultstrategy_debt_within_assets" in ids
+
+
+def test_has_getter_distinguishes_public_getters_from_noise():
+    # Unit check of the getter predicate: public functions and public state vars
+    # qualify; internal/private members and comment mentions do not. (#1803)
+    src = """
+    // totalDebt is described here in a comment;
+    contract C {
+        uint256 internal totalDebt;
+        uint256 public totalIdle;
+        mapping(address => uint256) public balances;
+        function totalAssets() public view returns (uint256) {}
+        function sharesToUnderlying(uint256 s) external view returns (uint256) {}
+        function _helper() internal returns (uint256) { return totalDebt; }
+        function secret() private view returns (uint256) {}
+    }
+    """
+    assert _has_getter(src, "totalAssets")        # public function
+    assert _has_getter(src, "sharesToUnderlying")  # external function w/ arg
+    assert _has_getter(src, "totalIdle")          # public state variable
+    assert _has_getter(src, "balances")           # public mapping getter
+    assert not _has_getter(src, "totalDebt")       # internal var + comment only
+    assert not _has_getter(src, "_helper")         # internal function
+    assert not _has_getter(src, "secret")          # private function
+
+
+# -- #1819 Med->Full: getter existence is scoped to the TARGET contract --------
+
+# A sibling interface declares `totalBorrows`, but the deploy target `Market`
+# does not — it only has `totalSupply`. The un-scoped `_has_getter` used to match
+# the interface's getter and emit `target.totalBorrows()` for a member Market
+# lacks → "Member not found" → the whole suite build fails.
+SIBLING_INTERFACE = """
+interface IExtra { function totalBorrows() external view returns (uint256); }
+contract Market {
+    function totalSupply() public view returns (uint256) { return _supply; }
+    function borrow(uint256 amt) external {}
+}
+"""
+
+# The same shape but the target itself carries both lending getters (plus an
+# unrelated sibling interface for noise): scoping must not over-suppress a real
+# target getter.
+LENDING_WITH_SIBLING = """
+interface IUnrelated { function somethingElse() external view returns (uint256); }
+contract Market {
+    function totalBorrows() public view returns (uint256) { return _b; }
+    function totalSupply() public view returns (uint256) { return _s; }
+    function borrow(uint256 amt) external {}
+}
+"""
+
+
+def test_sibling_interface_getter_is_not_emitted():
+    # A getter declared only on a SIBLING interface/contract must not drive a
+    # `target.X()` emission — the target (Market) does not expose it. (#1819)
+    invs = library_invariants(SIBLING_INTERFACE)
+    for inv in invs:
+        assert "totalBorrows" not in inv.expression, inv.id
+    assert "lending_borrows_le_supply" not in {i.id for i in invs}
+    # and the predicate itself, scoped to the target body, rejects the sibling
+    # getter while accepting the target's own.
+    assert not _has_getter(SIBLING_INTERFACE, "totalBorrows")  # sibling only
+    assert _has_getter(SIBLING_INTERFACE, "totalSupply")       # on the target
+
+
+def test_target_own_getters_still_emit_with_sibling_present():
+    # Contrapositive: when the target itself exposes both lending getters, the
+    # invariant is still emitted even though an unrelated sibling interface shares
+    # the file — the scoping drops only foreign getters, not real ones. (#1819)
+    ids = _ids(LENDING_WITH_SIBLING)
+    assert "lending_borrows_le_supply" in ids

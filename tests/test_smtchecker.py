@@ -33,7 +33,8 @@ contract Bad {
 }
 """
 
-# solc Standard-JSON output with a single CHC assertion-violation warning.
+# solc Standard-JSON output: one CHC assertion-violation warning, plus positive
+# `showProvedSafe` info diagnostics for the targets solc actually discharged.
 FAIL_JSON = json.dumps({
     "errors": [
         {
@@ -50,11 +51,54 @@ FAIL_JSON = json.dumps({
             ),
             "sourceLocation": {"file": "src/Bad.sol", "start": 100, "end": 120},
         },
+        {
+            "component": "general", "errorCode": "9576", "severity": "info",
+            "message": "CHC: Overflow (resulting value larger than type) "
+                       "check is safe!",
+            "formattedMessage": "Info: CHC: Overflow check is safe!\n"
+                                " --> src/Bad.sol:6:16:\n",
+        },
+        {
+            "component": "general", "errorCode": "9576", "severity": "info",
+            "message": "CHC: Division by zero check is safe!",
+            "formattedMessage": "Info: CHC: Division by zero check is safe!\n"
+                                " --> src/Bad.sol:6:16:\n",
+        },
     ],
 })
 
-# A clean SMT-enabled run: no SMTChecker warnings at all.
-CLEAN_JSON = json.dumps({"errors": []})
+# A clean SMT-enabled run: no warnings, and `showProvedSafe` reports the targets
+# solc positively discharged (the only sound basis for a "proven" claim).
+CLEAN_JSON = json.dumps({
+    "errors": [
+        {
+            "component": "general", "errorCode": "9576", "severity": "info",
+            "message": "CHC: Assertion violation check is safe!",
+            "formattedMessage": "Info: CHC: Assertion violation check is safe!\n"
+                                " --> src/Good.sol:5:9:\n",
+        },
+        {
+            "component": "general", "errorCode": "9576", "severity": "info",
+            "message": "CHC: Overflow (resulting value larger than type) "
+                       "check is safe!",
+            "formattedMessage": "Info: CHC: Overflow check is safe!\n"
+                                " --> src/Good.sol:4:17:\n",
+        },
+        {
+            "component": "general", "errorCode": "9576", "severity": "info",
+            "message": "CHC: Underflow (resulting value less than 0) "
+                       "check is safe!",
+            "formattedMessage": "Info: CHC: Underflow check is safe!\n"
+                                " --> src/Good.sol:4:17:\n",
+        },
+        {
+            "component": "general", "errorCode": "9576", "severity": "info",
+            "message": "CHC: Division by zero check is safe!",
+            "formattedMessage": "Info: CHC: Division by zero check is safe!\n"
+                                " --> src/Good.sol:4:17:\n",
+        },
+    ],
+})
 
 # solc built without z3.
 NO_SMT_TEXT = (
@@ -127,9 +171,21 @@ class TestParse:
         assert parsed["findings"] and parsed["findings"][0]["target"] == "assert"
 
     def test_proven_targets(self):
+        # A target counts as proven only on solc's positive proved-safe signal;
+        # a violated target (assert) drops out even though it was proved-safe
+        # nowhere.
         findings = [{"target": "assert"}]
-        proven = smt.proven_targets(["assert", "overflow", "underflow"], findings)
+        proven = smt.proven_targets(
+            ["assert", "overflow", "underflow"], findings,
+            proved_safe=["assert", "overflow", "underflow"],
+        )
         assert proven == ["overflow", "underflow"]
+
+    def test_proven_targets_require_positive_signal(self):
+        # #1817: without a positive proved-safe signal, absence of a warning is
+        # not proof — nothing is reported proven.
+        assert smt.proven_targets(["assert", "overflow"], []) == []
+        assert smt.proven_targets(["assert", "overflow"], [], proved_safe=None) == []
 
 
 # ── run integration ────────────────────────────────────────────────────
@@ -232,6 +288,100 @@ class TestRun:
         assert mc["engine"] == "chc"
         assert mc["targets"] == ["assert", "overflow"]
         assert mc["timeout"] == 5000
+
+
+# ── #1817: proven only on solc's positive proved-safe signal ───────────
+
+
+class TestProvenSafe:
+    def test_standard_json_enables_show_proved_safe(self):
+        # The positive signal is opt-in via modelChecker.showProvedSafe.
+        sj = smt.build_standard_json(
+            [("src/A.sol", "contract A {}")], "chc", ["assert"], 0,
+        )
+        assert sj["settings"]["modelChecker"]["showProvedSafe"] is True
+
+    def test_vacuous_targets_not_proven(self):
+        # #1817: the contract exercises only assert/overflow; the classes it
+        # never uses (popEmptyArray, divByZero, ...) must NOT be reported proven
+        # just because they produced no warning.
+        proven = smt.proven_targets(
+            list(smt._DEFAULT_TARGETS), [], proved_safe=["assert", "overflow"],
+        )
+        assert set(proven) == {"assert", "overflow"}
+        for absent in ("popEmptyArray", "divByZero", "balance", "outOfBounds"):
+            assert absent not in proven
+
+    def test_violated_target_never_proven(self):
+        # A target both proved-safe somewhere and violated elsewhere is not proven.
+        proven = smt.proven_targets(
+            ["assert", "overflow"], [{"target": "overflow"}],
+            proved_safe=["assert", "overflow"],
+        )
+        assert proven == ["assert"]
+
+    def test_parse_proven_safe_extracts_targets(self):
+        payload = json.dumps({"errors": [
+            {"severity": "info", "errorCode": "9576",
+             "message": "CHC: Overflow (resulting value larger than type) "
+                        "check is safe!",
+             "formattedMessage": "Info: CHC: Overflow check is safe!\n"},
+            {"severity": "info", "errorCode": "9576",
+             "message": "CHC: Assertion violation check is safe!",
+             "formattedMessage": "Info: CHC: Assertion violation check is safe!\n"},
+            # a summary line names no concrete target → must be ignored
+            {"severity": "info", "errorCode": "9576",
+             "message": "CHC: 4 verification condition(s) proved safe!",
+             "formattedMessage": "Info: CHC: 4 verification condition(s) proved "
+                                 "safe!\n"},
+        ]})
+        assert smt.parse_proven_safe(payload) == ["overflow", "assert"]
+
+    def test_parse_proven_safe_text_fallback(self):
+        text = (
+            "Info: CHC: Overflow (resulting value larger than type) "
+            "check is safe!\n"
+            "  --> src/Bad.sol:6:16:\n"
+            "Info: CHC: Underflow check is safe!\n"
+        )
+        assert smt.parse_proven_safe(text) == ["overflow", "underflow"]
+
+    def test_proved_safe_not_counted_as_violation(self):
+        # An info "is safe!" diagnostic is a proof, never a finding/violation.
+        payload = json.dumps({"errors": [
+            {"severity": "info", "errorCode": "9576",
+             "message": "CHC: Overflow check is safe!",
+             "formattedMessage": "Info: CHC: Overflow check is safe!\n"},
+        ]})
+        assert smt.parse_smtchecker_output(payload)["findings"] == []
+
+    def test_clean_run_without_proved_safe_yields_no_proven(self, tmp_path,
+                                                            monkeypatch):
+        # #1817 end-to-end: solc compiled and ran clean but emitted no positive
+        # proved-safe output — provenProperties must be empty, NOT "everything
+        # proven".
+        class _Proc:
+            returncode = 0
+            stdout = json.dumps({"errors": []})
+            stderr = ""
+
+        monkeypatch.setattr(smt.shutil, "which", lambda name: "/usr/bin/solc")
+        monkeypatch.setattr(smt, "_run_solc", lambda *a, **k: _Proc())
+        res = smt.run_smtchecker(_repo(tmp_path))
+        assert res["ran"] is True and res["ok"] is True
+        assert res["violations"] == []
+        assert res["provenProperties"] == []
+        assert res["testRuns"] == []
+
+    def test_graceful_on_bad_input(self):
+        # Never crash on malformed / null / non-str / non-dict input.
+        for bad in (None, 123, [], "not json at all", {"errors": "oops"}):
+            assert smt.parse_proven_safe(bad) == []
+        assert smt.proven_targets(["assert"], None, None) == []
+        assert smt.proven_targets(None, None, proved_safe=["assert"]) == []
+        assert smt.proven_targets(
+            ["assert"], [None, {"target": "assert"}], proved_safe=["assert"],
+        ) == []
 
 
 # ── folding ────────────────────────────────────────────────────────────
