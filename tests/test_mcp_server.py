@@ -93,6 +93,7 @@ def test_all_tools_registered() -> None:
         "vrf_scan", "vault_scan",
         "governance_scan", "bridge_scan", "gas_scan", "validation_scan", "nft_scan",
         "emergency_scan", "pragma_scan", "ethvalue_scan", "storage_scan",
+        "stuck_value_scan",
         "encoding_scan", "erc20_scan", "balance_scan", "gasparam_scan",
         "unicode_scan", "oracle_guard_scan", "account_compat_scan",
         "identifier_scan", "context_hazard_scan",

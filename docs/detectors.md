@@ -267,6 +267,18 @@ when it *defines both* an accumulator identifier and a sync routine. `emergencyW
 internal `_deposit` does the mutation) and the reward-*claim* half (`getReward`
 paying out without settling `rewards[account]`).
 
+**`stuck_value_scan`** — tag `stuck-value`. The *negative-space* "sink with no
+drain" class: value-holding storage (an accrued reward/fee/escrow/owed mapping)
+that is credited (incremented) but has **no reachable outflow** anywhere in the
+contract — no decrement, no `= 0` reset, no `delete`, and no transfer/mint
+statement that spends it — so recoverable value is permanently locked (LEND H-2:
+`protocolReward` accrues but no withdrawal function exists).
+`value-sink-no-drain` (M, low-confidence).
+Deliberately conservative: **any** sign of egress silences the finding, and pure
+rate accumulators (`accRewardPerShare`/`rewardPerToken`/indices) are excluded as
+monotonic-by-design. Because a deliberate burn/donation looks identical without
+an intent signal, findings are emitted low-confidence — "confirm recoverability".
+
 ## Signatures & permits
 
 **`permit_scan`** — tag `permit`. Permit2 + EIP-2612 (relayable bearer signatures).

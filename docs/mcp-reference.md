@@ -226,7 +226,7 @@ a targeted re-run (`set_phase("p3-scan:aa")`) without the other ~55 in the
 prompt. The emitted shapes, severities, and per-detector logic live in
 [detectors](detectors.md) — the names below are the handles.
 
-**`p3-scan:core` (33)** — general Solidity vuln classes:
+**`p3-scan:core` (34)** — general Solidity vuln classes:
 `access_scan`, `accrual_scan`, `arithmetic_scan`, `array_length_scan`,
 `balance_scan`, `bridge_scan`, `callback_auth_scan`, `codeless_call_scan`,
 `context_hazard_scan`, `dos_scan`, `emergency_scan`, `encoding_scan`,
@@ -234,7 +234,8 @@ prompt. The emitted shapes, severities, and per-detector logic live in
 `identifier_scan`, `l2_scan`, `lowlevel_scan`, `mev_scan`, `oracle_guard_scan`,
 `oracle_scan`, `pause_coverage_scan`, `pragma_scan`, `proxy_scan`,
 `randomness_scan`, `rounding_scan`, `selfdestruct_scan`, `slippage_scan`,
-`storage_scan`, `unicode_scan`, `validation_scan`, `vrf_scan`.
+`storage_scan`, `stuck_value_scan`, `unicode_scan`, `validation_scan`,
+`vrf_scan`.
 
 **`p3-scan:erc` (12)** — token / vault / permit / signature standards:
 `async_vault_scan`, `erc20_scan`, `erc2771_scan`, `erc3009_scan`, `nft_scan`,

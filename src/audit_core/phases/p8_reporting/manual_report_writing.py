@@ -435,6 +435,19 @@ def annotate_disputes(
 
 # ── 8C.7  Chained Exploits ───────────────────────────────────────────────
 
+# A genuine capability→impact chain composes a handful of steps (enabler →
+# [pivot] → extractor). A chain much longer than that is almost always the
+# builder concatenating unrelated findings into one sprawling narrative (the LEND
+# run emitted 6-step chains that mostly strung together independent bugs), which
+# inflates the report and lowers signal — cap it. (#1975)
+_MAX_CHAIN_STEPS = 4
+
+
+def _chain_over_length(chain: dict) -> bool:
+    """True when a chain has more steps than a genuine composition plausibly has."""
+    steps = chain.get("steps")
+    return isinstance(steps, list) and len(steps) > _MAX_CHAIN_STEPS
+
 
 def _chain_escalates(chain: dict) -> bool:
     """True when a chain is a real capability→impact escalation, not co-located.
@@ -478,16 +491,31 @@ def build_chained_exploits(exploit_chains: dict | None) -> list[dict]:
     chains = (exploit_chains or {}).get("chains") or []
     if not isinstance(chains, list):
         return []
-    surfaced = [
-        c for c in chains if isinstance(c, dict) and _chain_escalates(c)
-    ]
-    dropped = sum(
+
+    def _keep(c: object) -> bool:
+        return (
+            isinstance(c, dict)
+            and _chain_escalates(c)
+            and not _chain_over_length(c)
+        )
+
+    surfaced = [c for c in chains if _keep(c)]
+    co_located = sum(
         1 for c in chains if isinstance(c, dict) and not _chain_escalates(c)
     )
-    _log(
-        f"folded {len(surfaced)} exploit chain(s) into the report"
-        + (f"; dropped {dropped} non-escalating (co-located) chain(s)" if dropped else "")
+    over_len = sum(
+        1 for c in chains
+        if isinstance(c, dict) and _chain_escalates(c) and _chain_over_length(c)
     )
+    note = f"folded {len(surfaced)} exploit chain(s) into the report"
+    if co_located:
+        note += f"; dropped {co_located} non-escalating (co-located) chain(s)"
+    if over_len:
+        note += (
+            f"; dropped {over_len} over-length chain(s) "
+            f"(> {_MAX_CHAIN_STEPS} steps — likely unrelated findings)"
+        )
+    _log(note)
     return surfaced
 
 

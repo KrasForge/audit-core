@@ -5443,6 +5443,8 @@ _SCAN_SPECS: tuple[tuple[str, tuple[str, ...], str, str, str], ...] = (
      'audit_core.phases.p3_automated_triage.slippage_scan', 'slippage-scan'),
     ('storage-scan', (), 'Phase 3.1.24 — storage / memory safety → static-analysis.json',
      'audit_core.phases.p3_automated_triage.storage_scan', 'storage-scan'),
+    ('stuck-value-scan', (), 'Phase 3.1.58 — value sink with no drain: value-holding storage (accrued reward/fee/escrow mapping) credited (incremented) but with no reachable outflow — no decrement, reset, delete, or transfer that spends it, so recoverable value is permanently locked → static-analysis.json',
+     'audit_core.phases.p3_automated_triage.stuck_value_scan', 'stuck-value-scan'),
     ('tba-scan', (), 'Phase 3.1.42 — ERC-6551 token-bound-account safety → static-analysis.json',
      'audit_core.phases.p3_automated_triage.tba_scan', 'tba-scan'),
     ('token-standard-scan', (), 'Phase 3.1.48 — emerging token-standard safety (ERC-6909 / ERC-2981 / ERC-4907) → static-analysis.json',

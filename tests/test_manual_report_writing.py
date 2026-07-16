@@ -756,6 +756,32 @@ class TestBuildChainedExploits:
         # #1967 regression guard: a genuine capability→impact chain is still folded.
         assert len(build_chained_exploits(SAMPLE_EXPLOIT_CHAINS)) == 1
 
+    def test_over_length_chain_dropped(self):
+        # #1975: a sprawling chain (> 4 steps) that concatenates unrelated findings
+        # is dropped even if it nominally has an enabler + extractor.
+        steps = [{"findingId": f"F-{i}", "role": "enabler"} for i in range(5)]
+        steps.append({"findingId": "F-X", "role": "extractor"})
+        payload = {"chains": [{
+            "id": "CHAIN-06", "title": "6-step sprawl",
+            "steps": steps, "combinedSeverity": "high",
+            "rationale": "chain: an enabler unlocks an extractor — escalated one step",
+        }]}
+        assert build_chained_exploits(payload) == []
+
+    def test_composing_length_chain_kept(self):
+        # a genuine 3-step enabler→pivot→extractor chain is within the cap.
+        payload = {"chains": [{
+            "id": "CHAIN-07", "title": "x",
+            "steps": [
+                {"findingId": "A", "role": "enabler"},
+                {"findingId": "B", "role": "pivot"},
+                {"findingId": "C", "role": "extractor"},
+            ],
+            "combinedSeverity": "high",
+            "rationale": "chain: an enabler unlocks an extractor — escalated one step",
+        }]}
+        assert len(build_chained_exploits(payload)) == 1
+
 
 # ── 8C hygiene — relativize paths + redact before shipping (#1967) ─────────
 

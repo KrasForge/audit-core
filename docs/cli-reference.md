@@ -379,7 +379,8 @@ the detector registry.
 
 **Oracle, MEV & value accounting:**
 `oracle-scan` · `oracle-guard-scan` · `mev-scan` · `slippage-scan` ·
-`balance-scan` · `ethvalue-scan` · `accrual-scan` · `attested-settlement-scan`
+`balance-scan` · `ethvalue-scan` · `accrual-scan` · `attested-settlement-scan` ·
+`stuck-value-scan`
 
 **Storage, EVM semantics & compiler:**
 `storage-scan` · `encoding-scan` · `transient-scan` · `selfdestruct-scan` ·

@@ -1860,6 +1860,8 @@ _SCAN_TOOL_SPECS: tuple[tuple[str, str, str], ...] = (
      'Phase 3.1.23 — ETH value accounting (msg.value in loop, locked ether).'),
     ('storage_scan', 'audit_core.phases.p3_automated_triage.storage_scan',
      'Phase 3.1.24 — Storage / memory safety (delete-mapping no-op, uninitialized pointer).'),
+    ('stuck_value_scan', 'audit_core.phases.p3_automated_triage.stuck_value_scan',
+     'Phase 3.1.58 — Value sink with no drain: value-holding storage credited but with no reachable outflow (no decrement/reset/delete/transfer), so recoverable value is permanently locked. Negative-space bug — the defect is the ABSENT withdrawal. Emitted low-confidence (confirm recoverability vs intentional burn).'),
     ('encoding_scan', 'audit_core.phases.p3_automated_triage.encoding_scan',
      'Phase 3.1.25 — Encoding / assembly safety (encodePacked collision, code-size EOA gate).'),
     ('context_hazard_scan', 'audit_core.phases.p3_automated_triage.context_hazard_scan',
