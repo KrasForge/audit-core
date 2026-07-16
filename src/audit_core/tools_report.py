@@ -22,6 +22,7 @@ class ToolSpec:
     binary: str  # binary probed on PATH
     category: str  # README-aligned category
     phases: tuple[str, ...]  # pipeline phases that invoke it (p0..p9)
+    install: str = ""  # one-line install hint (empty = no scripted path / proprietary)
 
 
 # Ordered phase labels for grouping/summary.
@@ -39,82 +40,147 @@ PHASE_LABELS: dict[str, str] = {
 
 # Registry. Phases are derived from where each binary's ``which(...)`` call
 # lives in the phase modules; category follows the README "External Tools" table.
+# ``install`` is a best-effort one-line hint the pre-flight (Phase 0) and the
+# ``/doctor`` report surface for a *missing* tool. It is intentionally empty for
+# proprietary / license-gated / manual-download tools where no single scripted
+# command exists — an empty hint reads as "no scripted install path" rather than
+# a wrong command. The load-bearing analysis toolchains that
+# ``scripts/install-audit-toolchains.sh`` installs point at that script.
+_INSTALLER = "bash scripts/install-audit-toolchains.sh"
+
 TOOLS: list[ToolSpec] = [
     # ── Static analysis ──────────────────────────────────────────────────
-    ToolSpec("Slither", "slither", "Static analysis", ("p1", "p3", "p4")),
-    ToolSpec("Aderyn", "aderyn", "Static analysis", ("p3",)),
-    ToolSpec("Wake", "wake", "Static analysis", ("p3",)),
-    ToolSpec("Solhint", "solhint", "Static analysis", ("p3",)),
-    ToolSpec("Mythril", "myth", "Static analysis", ("p3",)),
-    ToolSpec("Semgrep", "semgrep", "Static analysis", ("p3",)),
-    ToolSpec("4naly3er", "4naly3er", "Static analysis", ("p3",)),
-    ToolSpec("c4udit", "c4udit", "Static analysis", ("p3",)),
-    ToolSpec("Pyrometer", "pyrometer", "Static analysis", ("p1", "p3")),
-    ToolSpec("Olympix", "olympix", "Static analysis", ("p3",)),
-    ToolSpec("CodeQL", "codeql", "Static analysis", ("p3",)),
+    ToolSpec("Slither", "slither", "Static analysis", ("p1", "p3", "p4"),
+             install=f"pipx install slither-analyzer   (or {_INSTALLER})"),
+    ToolSpec("Aderyn", "aderyn", "Static analysis", ("p3",),
+             install=f"cargo install aderyn   (or {_INSTALLER})"),
+    ToolSpec("Wake", "wake", "Static analysis", ("p3",),
+             install="pipx install eth-wake"),
+    ToolSpec("Solhint", "solhint", "Static analysis", ("p3",),
+             install=f"npm install -g solhint   (or {_INSTALLER})"),
+    ToolSpec("Mythril", "myth", "Static analysis", ("p3",),
+             install=f"pipx install mythril   (or {_INSTALLER})"),
+    ToolSpec("Semgrep", "semgrep", "Static analysis", ("p3",),
+             install=f"pipx install semgrep   (or {_INSTALLER})"),
+    ToolSpec("4naly3er", "4naly3er", "Static analysis", ("p3",),
+             install="git clone https://github.com/Picodes/4naly3er && yarn"),
+    ToolSpec("c4udit", "c4udit", "Static analysis", ("p3",),
+             install="cargo install c4udit"),
+    ToolSpec("Pyrometer", "pyrometer", "Static analysis", ("p1", "p3"),
+             install="cargo install --git https://github.com/nascentxyz/pyrometer"),
+    ToolSpec("Olympix", "olympix", "Static analysis", ("p3",)),  # proprietary
+    ToolSpec("CodeQL", "codeql", "Static analysis", ("p3",),
+             install="download from github.com/github/codeql-cli-binaries"),
     # ── Bytecode ─────────────────────────────────────────────────────────
-    ToolSpec("Heimdall", "heimdall", "Bytecode", ("p1", "p3")),
-    ToolSpec("Panoramix", "panoramix", "Bytecode", ("p3",)),
-    ToolSpec("Ethpector", "ethpector", "Bytecode", ("p1", "p3")),
-    ToolSpec("EVMole", "evmole", "Bytecode", ("p1", "p3")),
-    ToolSpec("evm-cfg-builder", "evm-cfg-builder", "Bytecode", ("p1", "p3")),
-    ToolSpec("Ethersolve", "ethersolve", "Bytecode", ("p1", "p3")),
-    ToolSpec("Erever", "erever", "Bytecode", ("p1",)),
+    ToolSpec("Heimdall", "heimdall", "Bytecode", ("p1", "p3"),
+             install="curl -L http://get.heimdall.rs | bash && bifrost"),
+    ToolSpec("Panoramix", "panoramix", "Bytecode", ("p3",),
+             install="pipx install panoramix-decompiler"),
+    ToolSpec("Ethpector", "ethpector", "Bytecode", ("p1", "p3"),
+             install="pipx install ethpector"),
+    ToolSpec("EVMole", "evmole", "Bytecode", ("p1", "p3"),
+             install="npm install -g evmole"),
+    ToolSpec("evm-cfg-builder", "evm-cfg-builder", "Bytecode", ("p1", "p3"),
+             install="pipx install evm-cfg-builder"),
+    ToolSpec("Ethersolve", "ethersolve", "Bytecode", ("p1", "p3")),  # jar download
+    ToolSpec("Erever", "erever", "Bytecode", ("p1",),
+             install="pipx install erever"),
     # ── Visualization ────────────────────────────────────────────────────
-    ToolSpec("sol2uml", "sol2uml", "Visualization", ("p1",)),
-    ToolSpec("Surya", "surya", "Visualization", ("p1", "p3")),
-    ToolSpec("Solgraph", "solgraph", "Visualization", ("p1",)),
-    ToolSpec("Ethersplay", "ethersplay", "Visualization", ("p1",)),
-    ToolSpec("sol2seq", "sol2seq", "Visualization", ("p1",)),
+    ToolSpec("sol2uml", "sol2uml", "Visualization", ("p1",),
+             install="npm install -g sol2uml"),
+    ToolSpec("Surya", "surya", "Visualization", ("p1", "p3"),
+             install="npm install -g surya"),
+    ToolSpec("Solgraph", "solgraph", "Visualization", ("p1",),
+             install="npm install -g solgraph"),
+    ToolSpec("Ethersplay", "ethersplay", "Visualization", ("p1",)),  # Binary Ninja plugin
+    ToolSpec("sol2seq", "sol2seq", "Visualization", ("p1",),
+             install="pipx install sol2seq"),
     # ── Dynamic / fuzzing ────────────────────────────────────────────────
-    ToolSpec("Foundry (forge)", "forge", "Dynamic", ("p1", "p3", "p5", "p6")),
-    ToolSpec("Echidna", "echidna", "Dynamic", ("p2", "p5")),
-    ToolSpec("Medusa", "medusa", "Dynamic", ("p2", "p5")),
-    ToolSpec("fuzz-utils", "fuzz-utils", "Dynamic", ("p5",)),
-    ToolSpec("ityfuzz", "ityfuzz", "Dynamic", ("p2",)),
-    ToolSpec("slither-prop", "slither-prop", "Dynamic", ("p5",)),
-    ToolSpec("Ape", "ape", "Dynamic", ("p5",)),
-    ToolSpec("InvCon+", "invcon-plus", "Dynamic", ("p5",)),
-    ToolSpec("InvSol", "invsol", "Dynamic", ("p5",)),
-    ToolSpec("Trace2Inv", "trace2inv", "Dynamic", ("p5",)),
+    ToolSpec("Foundry (forge)", "forge", "Dynamic", ("p1", "p3", "p5", "p6"),
+             install=f"curl -L https://foundry.paradigm.xyz | bash && foundryup   (or {_INSTALLER})"),
+    ToolSpec("Echidna", "echidna", "Dynamic", ("p2", "p5"),
+             install=_INSTALLER),
+    ToolSpec("Medusa", "medusa", "Dynamic", ("p2", "p5"),
+             install=f"go install github.com/crytic/medusa@latest   (or {_INSTALLER})"),
+    ToolSpec("fuzz-utils", "fuzz-utils", "Dynamic", ("p5",),
+             install="pipx install fuzz-utils"),
+    ToolSpec("ityfuzz", "ityfuzz", "Dynamic", ("p2",),
+             install="curl -L https://ity.fuzz.land/ | bash && ityfuzzup"),
+    ToolSpec("slither-prop", "slither-prop", "Dynamic", ("p5",),
+             install="pipx install slither-analyzer"),
+    ToolSpec("Ape", "ape", "Dynamic", ("p5",),
+             install="pipx install eth-ape"),
+    ToolSpec("InvCon+", "invcon-plus", "Dynamic", ("p5",)),  # research tool
+    ToolSpec("InvSol", "invsol", "Dynamic", ("p5",)),  # research tool
+    ToolSpec("Trace2Inv", "trace2inv", "Dynamic", ("p5",)),  # research tool
     # ── Formal verification ──────────────────────────────────────────────
-    ToolSpec("Halmos", "halmos", "Formal verification", ("p2", "p5")),
-    ToolSpec("Certora", "certoraRun", "Formal verification", ("p5",)),
-    ToolSpec("Kontrol", "kontrol", "Formal verification", ("p2",)),
-    ToolSpec("Kani", "kani", "Formal verification", ("p5",)),
-    ToolSpec("Scribble", "scribble", "Formal verification", ("p2",)),
-    ToolSpec("solc SMTChecker", "solc", "Formal verification", ("p3", "p5")),
+    ToolSpec("Halmos", "halmos", "Formal verification", ("p2", "p5"),
+             install=f"pipx install halmos   (or {_INSTALLER})"),
+    ToolSpec("Certora", "certoraRun", "Formal verification", ("p5",),
+             install="pipx install certora-cli   (needs CERTORAKEY)"),
+    ToolSpec("Kontrol", "kontrol", "Formal verification", ("p2",),
+             install="kup install kontrol"),
+    ToolSpec("Kani", "kani", "Formal verification", ("p5",),
+             install="cargo install --locked kani-verifier && cargo kani setup"),
+    ToolSpec("Scribble", "scribble", "Formal verification", ("p2",),
+             install="npm install -g eth-scribble"),
+    ToolSpec("solc SMTChecker", "solc", "Formal verification", ("p3", "p5"),
+             install="pipx install solc-select && solc-select install 0.8.26 && solc-select use 0.8.26"),
     # ── Metrics ──────────────────────────────────────────────────────────
-    ToolSpec("tokei", "tokei", "Metrics", ("p1",)),
-    ToolSpec("cloc", "cloc", "Metrics", ("p1",)),
-    ToolSpec("solidity-metrics", "solidity-metrics", "Metrics", ("p1",)),
-    ToolSpec("solidity-code-metrics", "solidity-code-metrics", "Metrics", ("p2",)),
+    ToolSpec("tokei", "tokei", "Metrics", ("p1",),
+             install="cargo install tokei"),
+    ToolSpec("cloc", "cloc", "Metrics", ("p1",),
+             install="npm install -g cloc"),
+    ToolSpec("solidity-metrics", "solidity-metrics", "Metrics", ("p1",),
+             install="npm install -g solidity-code-metrics"),
+    ToolSpec("solidity-code-metrics", "solidity-code-metrics", "Metrics", ("p2",),
+             install="npm install -g solidity-code-metrics"),
     # ── Threat modeling ──────────────────────────────────────────────────
-    ToolSpec("Threagile", "threagile", "Threat modeling", ("p2",)),
-    ToolSpec("Threatspec", "threatspec", "Threat modeling", ("p2",)),
-    ToolSpec("STRIDE-GPT", "stride-gpt", "Threat modeling", ("p2",)),
-    ToolSpec("Horus", "horus", "Threat modeling", ("p2",)),
-    ToolSpec("erc20-verifier", "erc20-verifier", "Threat modeling", ("p2",)),
+    ToolSpec("Threagile", "threagile", "Threat modeling", ("p2",)),  # docker image
+    ToolSpec("Threatspec", "threatspec", "Threat modeling", ("p2",),
+             install="pipx install threatspec"),
+    ToolSpec("STRIDE-GPT", "stride-gpt", "Threat modeling", ("p2",)),  # web app
+    ToolSpec("Horus", "horus", "Threat modeling", ("p2",)),  # research tool
+    ToolSpec("erc20-verifier", "erc20-verifier", "Threat modeling", ("p2",),
+             install="pipx install slither-analyzer   (slither-check-erc)"),
     # ── Coverage / mutation / dependencies ───────────────────────────────
-    ToolSpec("Gambit", "gambit", "Coverage / mutation", ("p3",)),
-    ToolSpec("cargo-tarpaulin", "cargo-tarpaulin", "Coverage / mutation", ("p1",)),
-    ToolSpec("cargo-audit", "cargo-audit", "Dependencies", ("p3", "p4")),
-    ToolSpec("osv-scanner", "osv-scanner", "Dependencies", ("p4",)),
-    ToolSpec("Diffyscan", "diffyscan", "Dependencies", ("p1",)),
+    ToolSpec("Gambit", "gambit", "Coverage / mutation", ("p3",),
+             install="cargo install --git https://github.com/Certora/gambit"),
+    ToolSpec("cargo-tarpaulin", "cargo-tarpaulin", "Coverage / mutation", ("p1",),
+             install="cargo install cargo-tarpaulin"),
+    ToolSpec("cargo-audit", "cargo-audit", "Dependencies", ("p3", "p4"),
+             install="cargo install cargo-audit"),
+    ToolSpec("osv-scanner", "osv-scanner", "Dependencies", ("p4",),
+             install="go install github.com/google/osv-scanner/cmd/osv-scanner@latest"),
+    ToolSpec("Diffyscan", "diffyscan", "Dependencies", ("p1",),
+             install="pipx install diffyscan"),
     # ── Toolchain (EVM + non-EVM packs) ──────────────────────────────────
-    ToolSpec("cast", "cast", "Toolchain", ("p0", "p1", "p9")),
-    ToolSpec("Bulloak", "bulloak", "Toolchain", ("p1", "p2")),
-    ToolSpec("git-cliff", "git-cliff", "Toolchain", ("p1",)),
-    ToolSpec("cargo", "cargo", "Toolchain", ("p0", "p1", "p3", "p5")),
-    ToolSpec("cargo-call-stack", "cargo-call-stack", "Toolchain", ("p1", "p3")),
-    ToolSpec("cargo-fuzz", "cargo-fuzz", "Toolchain", ("p5",)),
-    ToolSpec("Scarb (Cairo)", "scarb", "Toolchain", ("p1",)),
-    ToolSpec("snforge (Starknet)", "snforge", "Toolchain", ("p5",)),
-    ToolSpec("Soroban CLI", "soroban", "Toolchain", ("p1", "p2")),
-    ToolSpec("Stellar CLI", "stellar", "Toolchain", ("p0", "p1")),
-    ToolSpec("Aptos CLI (Move)", "aptos", "Toolchain", ("p1",)),
-    ToolSpec("cargo-contract (ink!)", "cargo-contract", "Toolchain", ("p1",)),
-    ToolSpec("cosmwasm-check", "cosmwasm-check", "Toolchain", ("p1",)),
+    ToolSpec("cast", "cast", "Toolchain", ("p0", "p1", "p9"),
+             install="curl -L https://foundry.paradigm.xyz | bash && foundryup"),
+    ToolSpec("Bulloak", "bulloak", "Toolchain", ("p1", "p2"),
+             install="cargo install bulloak"),
+    ToolSpec("git-cliff", "git-cliff", "Toolchain", ("p1",),
+             install="cargo install git-cliff"),
+    ToolSpec("cargo", "cargo", "Toolchain", ("p0", "p1", "p3", "p5"),
+             install="curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh"),
+    ToolSpec("cargo-call-stack", "cargo-call-stack", "Toolchain", ("p1", "p3"),
+             install="cargo install cargo-call-stack"),
+    ToolSpec("cargo-fuzz", "cargo-fuzz", "Toolchain", ("p5",),
+             install="cargo install cargo-fuzz"),
+    ToolSpec("Scarb (Cairo)", "scarb", "Toolchain", ("p1",),
+             install="curl --proto '=https' --tlsv1.2 -sSf https://docs.swmansion.com/scarb/install.sh | sh"),
+    ToolSpec("snforge (Starknet)", "snforge", "Toolchain", ("p5",),
+             install="curl -L https://raw.githubusercontent.com/foundry-rs/starknet-foundry/master/scripts/install.sh | sh && snfoundryup"),
+    ToolSpec("Soroban CLI", "soroban", "Toolchain", ("p1", "p2"),
+             install="cargo install --locked soroban-cli"),
+    ToolSpec("Stellar CLI", "stellar", "Toolchain", ("p0", "p1"),
+             install="cargo install --locked stellar-cli"),
+    ToolSpec("Aptos CLI (Move)", "aptos", "Toolchain", ("p1",),
+             install="curl -fsSL https://aptos.dev/scripts/install_cli.py | python3"),
+    ToolSpec("cargo-contract (ink!)", "cargo-contract", "Toolchain", ("p1",),
+             install="cargo install --force --locked cargo-contract"),
+    ToolSpec("cosmwasm-check", "cosmwasm-check", "Toolchain", ("p1",),
+             install="cargo install cosmwasm-check"),
 ]
 
 
@@ -128,6 +194,7 @@ def probe_tools(tools: list[ToolSpec] | None = None) -> list[dict]:
             "category": t.category,
             "phases": list(t.phases),
             "available": which(t.binary),
+            "install": t.install,
         }
         for t in registry
     ]
@@ -182,6 +249,10 @@ def format_report(tools: list[ToolSpec] | None = None) -> str:
             mark = "✓" if r["available"] else "✗"
             phases = ",".join(p[1:] for p in r["phases"])  # p3 -> 3
             lines.append(f"  {mark} {r['name']:<24} {r['binary']:<20} phases {phases}")
+            # For a missing tool, show the one-line install hint so the report is
+            # actionable — "how to install what's degraded", not just "what's degraded".
+            if not r["available"] and r.get("install"):
+                lines.append(f"      → install: {r['install']}")
         lines.append("")
 
     # Per-phase summary.

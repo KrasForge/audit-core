@@ -11,12 +11,17 @@ Phase 0 answers four questions that decide whether every later phase is aimed at
 after a **tool-environment pre-flight** that confirms the pipeline can actually run what those
 phases will ask of it:
 
-- **Is the tooling properly installed?** `tools_report` probes the ~40 optional external analysis
-  binaries (Slither, Aderyn, Mythril, Foundry, Echidna, Medusa, Halmos, Heimdall, semgrep, …) and
-  `check_external_server_env` confirms the external data-source MCP servers (Etherscan, GitHub, …)
-  have their API keys. Every audit-core tool degrades gracefully when its binary is absent, so a
-  gap doesn't crash the run — the risk is a *silently-thinned* phase. Surfacing load-bearing gaps
-  here lets the user install them before the audit starts.
+- **Is the tooling properly installed — for every phase, not just this one?** A *report → install →
+  re-verify* loop makes sure the tools the *later* phases need are present before analysis begins.
+  `tools_report` probes the ~60 optional external binaries (Slither, Aderyn, Mythril, Semgrep,
+  Foundry, Echidna, Medusa, Halmos, Heimdall, …) grouped by the phase that invokes each and prints a
+  per-tool install hint for what's missing; `check_external_server_env` confirms the external
+  data-source MCP servers (Etherscan, GitHub, …) have their API keys; then
+  `scripts/install-audit-toolchains.sh` installs the load-bearing static-analysis / fuzzing / formal
+  toolchains, and a second `tools_report` records what's now installed vs. still degraded. Every
+  audit-core tool degrades gracefully when its binary is absent, so a gap doesn't crash the run —
+  the risk is a *silently-thinned* phase (p3 triage, p5 fuzzing, p2/p5 formal). Installing here
+  turns those into real runs instead of no-ops.
 - **What is actually in scope?** The *effective* file surface — in-scope source separated from
   vendored, audited-upstream, and out-of-scope code — plus the note of where in-scope code
   *trusts* an out-of-scope component.
@@ -48,15 +53,24 @@ itself, not prior artifacts:
 
 The ordered approach, from repository facts outward to the signed engagement boundary:
 
-0. **Tool-environment pre-flight** — before any scoping judgement, run `tools_report` (a ✓/✗ table
-   of the ~40 optional external analysis binaries, grouped by the phase that invokes each) and
-   `check_external_server_env` (whether each external data-source MCP server has its required env
-   vars). Present the report grouped by phase with a one-line per-phase summary and call out
-   **load-bearing** gaps: a missing Slither/Aderyn thins triage; a missing Foundry/Echidna/Medusa/
-   Halmos thins dynamic analysis; a missing API key means that data-source server simply won't
-   connect. For a non-EVM target, run the pack's `<pack>-doctor` too. Nothing here blocks the run —
-   it sets expectations and lets the user install anything load-bearing before the audit begins,
-   rather than discovering a degraded phase mid-audit.
+0. **Tool-environment pre-flight (report → install → re-verify)** — before any scoping judgement,
+   make sure the tools every *later* phase needs are installed, not just the Phase-0 ones.
+   1. **Report** — `tools_report` returns a ✓/✗ table of the ~60 optional external binaries, grouped
+      by the phase that invokes each, with a one-line **install hint for every missing tool**;
+      `check_external_server_env` reports whether each external data-source MCP server has its
+      required env vars. Call out **load-bearing** gaps: a missing Slither/Aderyn/Mythril/Semgrep
+      thins triage (p3); a missing Foundry/Echidna/Medusa thins fuzzing (p5); a missing Halmos/
+      Mythril thins formal/symbolic (p2/p5); a missing API key means that data-source server won't
+      connect.
+   2. **Install** — run the bundled `bash scripts/install-audit-toolchains.sh` (or `--analysis` for
+      just the static-analysis / fuzzing / formal set, `--pip-only` for the Python tools). It is
+      idempotent (skips what's already on PATH) and best-effort (a blocked download is reported, not
+      fatal). Use the report's per-tool install hint for anything the script doesn't cover; for a
+      non-EVM target, run the pack's `<pack>-doctor` and its hints too.
+   3. **Re-verify** — run `tools_report` again and record what's now installed vs. still degraded.
+
+   Nothing here blocks the run — it turns the load-bearing later-phase paths into real runs instead
+   of silent no-ops, and makes any residual gap (and the phase it thins) explicit going in.
 1. **Engagement source** — `engagement_source` records where the audit *came from*: a bounty
    competition link (the contest/bounty page on Cantina / Code4rena / Sherlock / Immunefi /
    CodeHawks), a GitHub repo link, or both (at least one is required). It detects the platform from
@@ -101,8 +115,9 @@ The p0 MCP tool group (snake_case) mirrors the CLI subcommands (kebab-case); see
 
 | Tool | What it does |
 |---|---|
-| `tools_report` | **Pre-flight** — ✓/✗ table of the ~40 optional external analysis binaries, grouped by phase; surfaces load-bearing gaps before analysis begins |
+| `tools_report` | **Pre-flight** — ✓/✗ table of the ~60 optional external binaries, grouped by the phase that invokes each, with a per-tool install hint for what's missing; surfaces (and makes fixable) load-bearing gaps before analysis begins |
 | `check_external_server_env` | **Pre-flight** — confirms the external data-source MCP servers (Etherscan, GitHub, …) have their required env vars set |
+| `scripts/install-audit-toolchains.sh` | **Pre-flight** — bundled installer that un-degrades the load-bearing static-analysis / fuzzing / formal toolchains (idempotent + best-effort) |
 | `engagement_source` | Record the bounty competition link + resolved GitHub repo → `scope.json` (`source` block); auto-detects the platform |
 | `scope_recon` | Auto-populate `scope.json` from the repo — framework, contracts, deps, upgrade model; diff-aware scoping |
 | `provenance_check` | Verify commit integrity, submodule pinning, vendored-dep modification, build compile → `provenance.json` |
@@ -174,8 +189,11 @@ audit-core target-profile ./target-protocol
 ```
 # MCP (Claude Code)
 set_phase("p0")
-tools_report()                 # pre-flight: which external analysis binaries are installed
-check_external_server_env()    # pre-flight: which data-source MCP servers have their API keys
+tools_report()                 # pre-flight (report): what's installed + install hints for gaps
+check_external_server_env()    # pre-flight (report): which data-source MCP servers have API keys
+# pre-flight (install): un-degrade the later-phase toolchains, then re-verify —
+#   bash scripts/install-audit-toolchains.sh   (or --analysis / --pip-only)
+tools_report()                 # pre-flight (re-verify): what's now installed vs. still degraded
 engagement_source(repo="./target-protocol",
                   competition_url="https://cantina.xyz/competitions/<slug>",
                   repo_url="https://github.com/<owner>/<repo>")
@@ -190,9 +208,11 @@ need field-level detail.
 
 ## What good looks like
 
-- A **verified tool environment** — `tools_report` / `check_external_server_env` run up front, with
-  every load-bearing gap (a missing Slither/Aderyn, Foundry/Echidna/Medusa/Halmos, or an unset
-  data-source API key) surfaced so it can be installed before the audit, not discovered mid-run.
+- A **verified — and installed — tool environment** — the report → install → re-verify loop run up
+  front, with the load-bearing later-phase toolchains (Slither/Aderyn/Mythril/Semgrep for triage,
+  Foundry/Echidna/Medusa for fuzzing, Halmos for formal) actually installed, and every residual gap
+  (or unset data-source API key) surfaced with the phase it thins — fixed before the audit, not
+  discovered mid-run.
 - A **defensible scope** — a crisp in/out-of-scope boundary with reasons, battle-tested libraries
   excluded, and every in-scope file that is really a modified fork flagged for `/fork-delta`.
 - A **named upgrade/trust model** — proxy vs immutable, the upgrader identified, and the trusted

@@ -17,6 +17,7 @@
       "Bash(anvil:*)",
       "Bash(ape:*)",
       "Bash(aptos:*)",
+      "Bash(bash scripts/install-audit-toolchains.sh:*)",
       "Bash(bulloak:*)",
       "Bash(c4udit:*)",
       "Bash(cargo:*)",
