@@ -22,7 +22,9 @@ from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
     EntryPoint,
     Invariant,
     _augment_with_library,
+    _constructor_params,
     _default_value,
+    _deploy_target,
     _ident,
     _primary_contract,
     extract_entry_points,
@@ -37,11 +39,20 @@ _BYTESN_RE = re.compile(r"^bytes([1-9]|[12][0-9]|3[0-2])$")
 # -- symbolic test generation ------------------------------------------------
 
 
-def _symbolic_arg(t: str, label: str) -> str:
+def _symbolic_arg(
+    t: str,
+    label: str,
+    *,
+    enums: frozenset[str] | set[str] = frozenset(),
+    udvts: frozenset[str] | set[str] = frozenset(),
+) -> str:
     """A Halmos ``svm.create*`` symbolic value for a parameter type.
 
     Types Halmos has no first-class constructor for fall back to the same safe
-    defaults the fuzz handler uses, so the harness always compiles.
+    defaults the fuzz handler uses, so the harness always compiles. *enums* /
+    *udvts* name the source's ``enum`` and user-defined-value types so an enum
+    param defaults to the integer cast ``T(0)`` and a UDVT to ``T.wrap(0)`` rather
+    than the contract-style ``T(address(0))``, which compiles for neither. (#1819)
     """
     m = _UINT_RE.match(t)
     if m:
@@ -65,7 +76,7 @@ def _symbolic_arg(t: str, label: str) -> str:
         if n in ("4", "32"):
             return f'svm.createBytes{n}("{label}")'
         return f'bytes{n}(svm.createBytes32("{label}"))'
-    return _default_value(t)
+    return _default_value(t, enums=enums, udvts=udvts)
 
 
 def _drive_calls(entry_points: list[EntryPoint]) -> list[str]:
@@ -74,8 +85,16 @@ def _drive_calls(entry_points: list[EntryPoint]) -> list[str]:
     for ep in entry_points:
         if ep.mutability in ("view", "pure"):
             continue
+        # Enum/UDVT params have no Halmos symbolic constructor and fall back to
+        # `_default_value`; pass their type sets through so an enum drives `T(0)`
+        # (not the uncompilable `T(address(0))`), mirroring `_handler_function`.
+        # (#1819)
+        enum_types = {
+            ep.param_types[i] for i in ep.enum_params if i < len(ep.param_types)}
+        udvt_types = {
+            ep.param_types[i] for i in ep.udvt_params if i < len(ep.param_types)}
         args = [
-            _symbolic_arg(t, f"{ep.name}_p{i}")
+            _symbolic_arg(t, f"{ep.name}_p{i}", enums=enum_types, udvts=udvt_types)
             for i, t in enumerate(ep.param_types)
         ]
         lines.append(f"        try target.{ep.name}({', '.join(args)}) {{}}")
@@ -102,6 +121,24 @@ def _bind_symbolic_holder(expression: str, ident: str) -> tuple[str, list[str]]:
     return expression.replace("address(this)", holder), decls
 
 
+def _sol_str_literal(s: str) -> str:
+    """Escape *s* for embedding inside a Solidity double-quoted string literal.
+
+    ``inv.id`` is artefact-controlled free text that lands in the
+    ``assertTrue(expr, "<id>")`` label. An id carrying a quote, backslash, or
+    newline would otherwise break out of the literal and produce an uncompilable
+    harness (→ zero symbolic results). Escaping keeps the label a single valid
+    literal regardless of the id's contents. (#1819)
+    """
+    return (
+        s.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+        .replace("\t", "\\t")
+    )
+
+
 def _check_function(inv: Invariant, seen: set[str], drives: bool) -> list[str]:
     ident = _ident(inv.id)
     base = ident
@@ -120,7 +157,7 @@ def _check_function(inv: Invariant, seen: set[str], drives: bool) -> list[str]:
         if drives:
             lines.append("        _symbolicActions();")
         lines += holder_decls
-        lines.append(f'        assertTrue({expr}, "{inv.id}");')
+        lines.append(f'        assertTrue({expr}, "{_sol_str_literal(inv.id)}");')
         lines.append("    }")
     else:
         # No machine-checkable expression yet: emit a stub so the reviewer fills
@@ -138,13 +175,17 @@ def generate_halmos_tests(
     entry_points: list[EntryPoint],
     contract: str,
     import_path: str,
+    constructor_params: tuple[str, ...] = (),
 ) -> str:
     """Emit ``HalmosChecks.t.sol`` asserting the invariants under symbolic input.
 
     ``setUp`` deploys the target; a shared ``_symbolicActions`` helper drives each
     state-changing entry point once with Halmos symbolic values; and each
     invariant carrying a Solidity expression becomes a ``check_*`` symbolic
-    property test. Expressionless invariants become clearly-marked stubs.
+    property test. Expressionless invariants become clearly-marked stubs. When
+    *constructor_params* are given the deploy passes setUp-valid type-default
+    arguments (address→``address(this)``) so a constructor-arg target still
+    compiles as ``new C(...)`` instead of the invalid bare ``new C()``. (#1819)
     """
     state_changing = [
         ep for ep in entry_points if ep.mutability not in ("view", "pure")
@@ -161,7 +202,7 @@ def generate_halmos_tests(
         f"    {contract} internal target;",
         "",
         "    function setUp() public {",
-        f"        target = new {contract}();",
+        *_deploy_target(contract, constructor_params),
         "    }",
     ]
     if state_changing:
@@ -305,12 +346,20 @@ def write_halmos_harness(
     import_path: str,
     entry_points: list[EntryPoint],
     invariants: list[Invariant],
+    constructor_params: tuple[str, ...] = (),
 ) -> dict:
-    """Write ``HalmosChecks.t.sol`` under ``test/audit-core/`` and return a manifest."""
+    """Write ``HalmosChecks.t.sol`` under ``test/audit-core/`` and return a manifest.
+
+    *constructor_params* (the target's constructor parameter types, when it takes
+    any) are threaded into the deploy line so a constructor-arg target compiles.
+    (#1819)
+    """
     repo = Path(repo)
     (repo / "test" / "audit-core").mkdir(parents=True, exist_ok=True)
     (repo / _CHECK_REL).write_text(
-        generate_halmos_tests(invariants, entry_points, contract, import_path))
+        generate_halmos_tests(
+            invariants, entry_points, contract, import_path,
+            constructor_params=constructor_params))
     return {
         "contract": contract,
         "functions": [
@@ -364,7 +413,12 @@ def run_halmos(
     if seed_library:
         invs = _augment_with_library(invs, text)
 
-    manifest = write_halmos_harness(repo, contract, path, eps, invs)
+    # Thread the target's constructor parameter types so a constructor-arg
+    # contract deploys as `new C(...)` with setUp-valid defaults, not the invalid
+    # bare `new C()`. (#1819)
+    ctor = _constructor_params(text, contract)
+    manifest = write_halmos_harness(
+        repo, contract, path, eps, invs, constructor_params=ctor)
     result["contract"] = contract
     result["generatedFiles"] = manifest["generatedFiles"]
 
@@ -383,10 +437,21 @@ def run_halmos(
     out = (proc.stdout or "") + "\n" + (proc.stderr or "")
     parsed = parse_halmos_output(out)
     result["ran"] = True
-    result["ok"] = proc.returncode == 0 and not parsed["violations"]
     result["violations"] = _to_violations(parsed["violations"])
     result["provenProperties"] = _to_proven(parsed["proven"])
     result["testRuns"] = _to_test_runs(parsed, contract)
+    # A returncode of 0 with no recognized [PASS]/[FAIL] verdict is NOT a clean
+    # result: a halmos run that exits 0 with unparseable/empty output (nothing
+    # compiled, no check_* matched, a crash swallowed to rc 0) would otherwise
+    # read ``ok: true`` while proving nothing. Require at least one recognized
+    # verdict and no violations before calling the run clean — the same guard
+    # the Certora path applies for #1139. (#1819)
+    recognized = bool(parsed["proven"] or parsed["violations"])
+    result["ok"] = proc.returncode == 0 and not parsed["violations"] and recognized
+    if proc.returncode == 0 and not recognized:
+        result["skippedReason"] = (
+            "halmos exited 0 but emitted no parseable check verdicts; "
+            "not treating as clean (inspect the halmos output)")
     return result
 
 

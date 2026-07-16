@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
+import time
 from pathlib import Path
 
 from audit_core.cli import main
@@ -168,6 +170,57 @@ class TestCvlExpressionRewrite:
         assert cs._cvl_expression("target.totalAssets() >= 0") == \
             "totalAssets() >= 0"
 
+    def test_non_string_expression_degrades(self):
+        # graceful degradation: a non-string expression must not crash.
+        assert cs._cvl_expression(None) == ""
+        assert cs._cvl_expression(123) == ""
+
+
+# ── fragment safety (#1813) ────────────────────────────────────────────
+
+
+class TestCvlFragmentSafety:
+    def test_expression_newline_is_collapsed(self):
+        # #1813: a newline in the expression would split the `invariant ...;`
+        # statement across lines and malform the block. It must be collapsed so
+        # the whole expression stays on the single statement line.
+        invs = [Invariant("multiline", "a ==\n b", "")]
+        spec = cs.generate_cvl_spec(invs, "Vault")
+        assert "    a == b;" in spec
+        # no dangling fragment line and the statement isn't broken.
+        assert "\n b;" not in spec
+
+    def test_quote_in_expression_is_escaped(self):
+        # #1813: a stray double quote could open an unterminated CVL string.
+        invs = [Invariant("quoted", 'x == "y"', "")]
+        spec = cs.generate_cvl_spec(invs, "Vault")
+        assert '    x == \\"y\\";' in spec
+        assert '"y"' not in spec
+
+    def test_id_newline_in_rule_todo_is_collapsed(self):
+        # #1813: an expressionless invariant emits a rule stub whose TODO
+        # interpolates the RAW id; a newline there breaks out of the `//` comment.
+        invs = [Invariant("weird\nid", "", "")]
+        spec = cs.generate_cvl_spec(invs, "Vault")
+        # ident is sanitised for the rule header, id is collapsed in the comment.
+        assert "rule weird_id()" in spec
+        assert "// TODO: encode invariant: weird id" in spec
+        # the comment isn't broken by the raw newline.
+        assert "encode invariant: weird\nid" not in spec
+
+    def test_description_newline_and_quote_are_neutralised(self):
+        # #1813: a description with a newline (would break its `//` comment) and
+        # a quote is collapsed to one line with quotes escaped.
+        invs = [Invariant("d", "a == b", 'first\nsecond "q"')]
+        spec = cs.generate_cvl_spec(invs, "Vault")
+        assert '// first second \\"q\\"' in spec
+        assert "// first\nsecond" not in spec
+
+    def test_cvl_safe_non_string_degrades(self):
+        # graceful degradation: non-string fragments become "".
+        assert cs._cvl_safe(None) == ""
+        assert cs._cvl_safe(42) == ""
+
 
 # ── conf generation ────────────────────────────────────────────────────
 
@@ -238,6 +291,63 @@ class TestStructuredReport:
             {"rules": {"weird": {"result": "SOMETHING_NEW"}}})
         assert parsed["proven"] == []
         assert parsed["violations"][0]["name"] == "weird"
+
+
+# ── stale-report scoping (#1813) ───────────────────────────────────────
+
+
+def _age_report(repo: Path, seconds_ago: float) -> Path:
+    rep = repo / ".certora_internal" / "latest" / "Reports" / "output.json"
+    ts = time.time() - seconds_ago
+    os.utime(rep, (ts, ts))
+    return rep
+
+
+class TestStaleReportScoping:
+    def test_find_report_respects_min_mtime(self, tmp_path):
+        # #1813: a cutoff after the report's mtime hides it; before it, it's
+        # found; with no cutoff the historical newest-wins behaviour holds.
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        _plant_report(repo, {"r": "VERIFIED"})
+        rep = repo / ".certora_internal" / "latest" / "Reports" / "output.json"
+        m = rep.stat().st_mtime
+        assert cs._find_certora_report(repo, min_mtime=m + 100) is None
+        assert cs._find_certora_report(repo, min_mtime=m - 100) == rep
+        assert cs._find_certora_report(repo) == rep
+
+    def test_parse_results_ignores_pre_run_report(self, tmp_path):
+        # #1813: a report older than run-start must be ignored so console parsing
+        # (here empty of verdicts) is used instead of the stale report.
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        _plant_report(repo, {"old_rule": "VIOLATED"})
+        _age_report(repo, 3600)
+        parsed = cs.parse_certora_results(repo, PASS_OUTPUT, min_mtime=time.time())
+        assert parsed["proven"] == ["solvency"]
+        assert all(v["name"] != "old_rule" for v in parsed["violations"])
+
+    def test_stale_report_not_folded_into_failed_run(self, tmp_path, monkeypatch):
+        # #1813 end-to-end: run B (this run) fails to emit its own report; the
+        # surviving output.json belongs to a PREVIOUS run and must not be folded
+        # into run B's proven/violations.
+        repo = _repo(tmp_path)
+        _plant_report(repo, {"stale_violation": "VIOLATED"})
+        _age_report(repo, 3600)
+
+        class _Proc:
+            returncode = 0
+            stdout = "Compiling...\nVerification report: https://prover/1\n"
+            stderr = ""
+
+        monkeypatch.setattr(cs.shutil, "which", lambda name: "/usr/bin/certoraRun")
+        monkeypatch.setenv("CERTORAKEY", "secret")
+        monkeypatch.setattr(cs, "run", lambda *a, **k: _Proc())
+        res = cs.run_certora(repo)
+        assert res["violations"] == []
+        assert res["provenProperties"] == []
+        assert res["ok"] is False
+        assert res["skippedReason"]
 
 
 # ── run integration ────────────────────────────────────────────────────

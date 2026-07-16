@@ -3571,6 +3571,7 @@ def _cmd_incentive_sim(args: argparse.Namespace) -> None:
         threat_model=_load_json(None, p2 / "threat-model.json", None, "threat-model.json") or None,
         params=params or None,
         output_dir=output_dir,
+        skip_tools=args.skip_tools,
     )
     p5_dir = output_dir / "p5_dynamic_analysis"
     p5_dir.mkdir(parents=True, exist_ok=True)
@@ -7229,6 +7230,10 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_is.add_argument(
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_is.add_argument(
+        "--skip-tools", action="store_true",
+        help="Skip the posture-B forge/echidna strategy-validation run",
     )
     p_is.set_defaults(func=_cmd_incentive_sim)
 

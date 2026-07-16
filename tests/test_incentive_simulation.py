@@ -209,11 +209,28 @@ def test_default_assumption_row_still_folds_and_carries_fidelity(tmp_path):
         if run["tool"] == "incentive-simulation")
 
 
-def test_actors_json_signal_promotes_first_mover(tmp_path):
-    # actors.json supplies nActors, which is a payoff signal of first-mover-exit,
-    # so the row is evidence-backed even without --params.
+def test_actors_json_alone_does_not_promote_first_mover(tmp_path):
+    # #1822: nActors (from actors.json) is a *reported* parameter of
+    # first-mover-exit but does not move its profit at the default backing —
+    # min(1, backing·n) − min(1, backing) is n-independent for n≥2. So an
+    # actors.json that only supplies nActors must NOT masquerade as evidence;
+    # the row stays a default-assumption because backingRatio (the real driver)
+    # was never supplied. actors.json still sets the reported actor count.
     actors = {"actors": [{"name": n} for n in ("a", "b", "c", "d")]}
     r = run_incentive_simulation(tmp_path, fingerprint=LENDING_FP, actors=actors)
+    s = next(x for x in r["strategies"] if x["id"] == "first-mover-exit")
+    assert s["confidence"] == "default-assumption"
+    assert s["actors"] == 4  # count still derived from actors.json
+
+
+def test_backing_ratio_signal_promotes_first_mover(tmp_path):
+    # #1822: the real profit driver of first-mover-exit is backingRatio; a
+    # supplied backingRatio (here via actors.json's sibling param path) promotes
+    # it to a firm evidence-backed candidate.
+    r = run_incentive_simulation(
+        tmp_path, fingerprint=LENDING_FP,
+        actors={"actors": [{"name": n} for n in ("a", "b", "c", "d")]},
+        params={"backingRatio": 0.5})
     s = next(x for x in r["strategies"] if x["id"] == "first-mover-exit")
     assert s["confidence"] == "candidate"
 
@@ -773,3 +790,156 @@ def test_fidelity_model_survives_validate(tmp_path):
         and i["severity"] == "error"
     ]
     assert bad == []
+
+
+# -- #1811 equilibrium: best_deviation is the argmax, not the first beater ----
+
+
+def test_best_deviation_is_argmax_not_first_beater():
+    # #1811: when several deviations strictly beat honest, best_deviation must be
+    # the argmax (largest payoff), consistent with best_payoff — not merely the
+    # first row found. Column-0 payoffs [0.10, 0.20, 0.60]: rows 1 and 2 both beat
+    # honest, row 2 is the argmax.
+    from audit_core.phases.p5_dynamic_analysis.equilibrium import solve_game
+
+    payoffs = [
+        [0.10, 0.05, 0.05],
+        [0.20, 0.10, 0.10],
+        [0.60, 0.30, 0.30],
+    ]
+    res = solve_game(payoffs, honest_index=0, use_nashpy=False)
+    assert res.best_deviation == 2          # the ring, not the first (snipe)
+    assert res.best_payoff == 0.60
+
+
+def test_best_deviation_ties_resolve_to_earliest():
+    # Deterministic tie-break: two equal maxima both beating honest → earliest.
+    from audit_core.phases.p5_dynamic_analysis.equilibrium import solve_game
+
+    payoffs = [
+        [0.10, 0.10, 0.10],
+        [0.60, 0.10, 0.10],
+        [0.60, 0.10, 0.10],
+    ]
+    res = solve_game(payoffs, honest_index=0, use_nashpy=False)
+    assert res.best_deviation == 1
+
+
+def test_auction_gaming_reports_ring_when_collusion_exceeds_snipe(tmp_path):
+    # #1811 consumer: with snipeAdvantage=0.10 and collusionGain=0.50 the column-0
+    # payoffs are [0.10, 0.20, 0.60]; the dominant deviation is the ring at 0.60,
+    # so the label must be collude-ring at adversarialPayoff 0.60 — previously the
+    # first-beater logic mislabelled it bid-snipe at 0.20.
+    r = run_incentive_simulation(
+        tmp_path, fingerprint={"category": "auction"},
+        params={"snipeAdvantage": 0.10, "collusionGain": 0.50})
+    s = next(x for x in r["strategies"] if x["id"] == "auction-gaming")
+    assert s["trace"][0]["action"] == "collude-ring"
+    assert s["adversarialPayoff"] == 0.6
+    assert s["honestPayoff"] == 0.1
+    assert s["profitDelta"] == 0.5
+
+
+# -- #1822 incentive_simulation: NaN degradation + skip_tools threading -------
+
+
+def test_nan_param_degrades_gracefully_instead_of_crashing(tmp_path):
+    # #1822: json.loads accepts NaN, isinstance(nan, float) is true, and int(nan)
+    # raises deep in a template. _signals must reject non-finite floats so the
+    # tool degrades (falls back to defaults) rather than crashing.
+    r = run_incentive_simulation(
+        tmp_path, fingerprint=LENDING_FP,
+        params={"backingRatio": float("nan"), "nActors": float("inf")})
+    assert r["status"] == "run"                       # did not crash
+    s = next(x for x in r["strategies"] if x["id"] == "first-mover-exit")
+    # NaN/inf rejected → both fell back to defaults → not evidence-backed
+    assert s["confidence"] == "default-assumption"
+    assert s["parameters"]["backingRatio"] == 0.85    # default, not NaN
+    assert s["actors"] == 3                            # default N, not inf
+
+
+def test_finite_float_helper_rejects_non_finite_and_bools():
+    from audit_core.phases.p5_dynamic_analysis.incentive_simulation import (
+        _finite_float,
+    )
+
+    assert _finite_float(0.85) == 0.85
+    assert _finite_float(3) == 3.0
+    assert _finite_float(float("nan")) is None
+    assert _finite_float(float("inf")) is None
+    assert _finite_float(True) is None                # bools are not signals
+    assert _finite_float("0.5") is None               # non-numeric type
+    assert _finite_float(None) is None
+
+
+def test_skip_tools_threads_through_and_prevents_toolchain_run(tmp_path, monkeypatch):
+    # #1822: run_incentive_simulation must forward skip_tools so a caller can avoid
+    # the slow forge/echidna run against not-yet-wired scaffolds even when the
+    # toolchain IS present. Pretend forge+anvil exist and blow up if run() fires.
+    from audit_core.phases.p5_dynamic_analysis import sim_harness
+
+    monkeypatch.setattr(sim_harness, "which", lambda _name: True)
+
+    def _boom(*_a, **_k):
+        raise AssertionError("run() must not be invoked when skip_tools=True")
+
+    monkeypatch.setattr(sim_harness, "run", _boom)
+    outdir = tmp_path / "out"
+    r = run_incentive_simulation(
+        tmp_path, fingerprint=LENDING_FP, output_dir=outdir, skip_tools=True)
+    s = next(x for x in r["strategies"] if x["id"] == "first-mover-exit")
+    assert s["harnessPath"]                            # posture C still ran
+    assert (tmp_path / s["harnessPath"]).exists()
+    assert s["forkValidation"] == "unknown"            # posture B skipped
+    assert s["degraded"] is True
+
+
+# -- #1824 sim_harness: target sanitisation + _scaled non-finite guard --------
+
+
+def test_target_newline_cannot_break_out_of_solidity_comment(tmp_path, monkeypatch):
+    # #1824: a target carrying a newline (from fingerprint["protocol"]) must not
+    # break out of its // comment into a line that becomes real Solidity in a file
+    # posture B may forge test. The payload must stay inside a comment.
+    from audit_core.phases.p5_dynamic_analysis import sim_harness
+
+    monkeypatch.setattr(sim_harness, "which", lambda _name: False)
+    outdir = tmp_path / "out"
+    malicious = "Evil\nselfdestruct(payable(msg.sender));\n"
+    r = run_incentive_simulation(
+        tmp_path,
+        fingerprint={"category": "lending", "protocol": malicious},
+        output_dir=outdir)
+    s = next(x for x in r["strategies"] if x["id"] == "first-mover-exit")
+    content = (tmp_path / s["harnessPath"]).read_text()
+    # The newline was collapsed to a space, so the payload never gets its own
+    # line — on every line it appears, a // comment marker precedes it, i.e. it
+    # stays commented out rather than becoming real Solidity.
+    for line in content.splitlines():
+        if "selfdestruct" in line:
+            marker = line.find("//")
+            assert marker != -1 and marker < line.index("selfdestruct"), (
+                f"target payload escaped its comment: {line!r}")
+
+
+def test_sanitize_target_strips_newlines_and_quotes():
+    from audit_core.phases.p5_dynamic_analysis.sim_harness import _sanitize_target
+
+    assert _sanitize_target("AcmeStable") == "AcmeStable"
+    assert "\n" not in _sanitize_target("a\nb")
+    assert '"' not in _sanitize_target('a"b"c')
+    assert "'" not in _sanitize_target("a'b'c")
+    assert _sanitize_target("") == "Target"           # empty → default label
+    assert _sanitize_target("   \n\t ") == "Target"    # whitespace-only → default
+
+
+def test_scaled_handles_non_finite_and_overflow():
+    from audit_core.phases.p5_dynamic_analysis.sim_harness import _scaled
+
+    assert _scaled(0.85) == 8500
+    assert _scaled(-1.0) == 0                          # floored at 0
+    assert _scaled(float("inf")) == 0                 # no OverflowError escapes
+    assert _scaled(float("nan")) == 0
+    assert _scaled("inf") == 0                         # string forms too
+    assert _scaled("nan") == 0
+    assert _scaled(None) == 0                          # non-numeric type

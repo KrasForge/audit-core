@@ -52,6 +52,20 @@ _ENGINES: tuple[tuple[str, str], ...] = (
     ("mutate", "universalmutator"),
 )
 
+# Engine-appropriate campaign invocation: the subcommand to append after the
+# *binary*. vertigo / vertigo-rs take a ``run`` subcommand; gambit takes
+# ``mutate``; universalmutator's binary is already ``mutate`` and takes no
+# subcommand. Invoking a binary with the wrong subcommand (e.g. the old
+# ``universalmutator run`` — wrong name *and* wrong subcommand) never runs the
+# campaign, so the in-process trigger was dead for gambit/universalmutator
+# (issue #1826). Missing entries fall back to no subcommand.
+_ENGINE_SUBCOMMANDS: dict[str, list[str]] = {
+    "vertigo-rs": ["run"],
+    "vertigo": ["run"],
+    "gambit": ["mutate"],
+    "universalmutator": [],
+}
+
 _OPERATORS = ["AOR", "ROR", "BOR", "LOR", "guard-removal", "literal-flip"]
 
 # Per-file mutant cap so a large file cannot swamp the plan; the drop count is
@@ -92,12 +106,68 @@ def _snippet(line: str) -> str:
     return line.strip()[:160]
 
 
+def _strip_noncode(line: str) -> str:
+    """Return *line* with string/char-literal contents and inline comments blanked
+    to spaces, so operator matching never fires on text inside a comment or a
+    string literal (issue #1826).
+
+    Without this, ``x = a; // note - see`` yields a bogus AOR ``-`` mutant and
+    ``"a > b && c"`` yields bogus ROR/LOR mutants — over-generation in the plan.
+    A ``//`` or (single-line) ``/* … */`` outside a string starts a comment;
+    string literals may use either quote and honour backslash escapes. String/
+    char literals and ``/* … */`` comments are blanked *in place* (each char
+    becomes a space, so their column positions are preserved), but a ``//`` line
+    comment truncates the rest of the line — the tail is dropped rather than
+    blanked, so length and columns are **not** preserved past a line comment.
+    That is harmless: no caller maps offsets back, and operator matching only
+    relies on the code preceding any line comment.
+    """
+    out: list[str] = []
+    i, n = 0, len(line)
+    quote: str | None = None
+    while i < n:
+        ch = line[i]
+        if quote is not None:
+            if ch == "\\" and i + 1 < n:  # escaped char inside the literal
+                out.append("  ")
+                i += 2
+                continue
+            out.append(" ")
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in ("\"", "'"):  # start of a string/char literal
+            quote = ch
+            out.append(" ")
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and line[i + 1] == "/":  # line comment
+            break
+        if ch == "/" and i + 1 < n and line[i + 1] == "*":  # block comment
+            end = line.find("*/", i + 2)
+            if end == -1:
+                break  # unterminated on this line — rest is comment
+            out.append(" " * (end + 2 - i))
+            i = end + 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def _mutants_for_line(rel: str, lineno: int, line: str) -> list[Mutant]:
     """Every candidate mutant for one source line (deterministic order)."""
     out: list[Mutant] = []
     if _SKIP_LINE_RE.match(line):
         return out
     stripped_snip = _snippet(line)
+    # Match operators only against real code: blank out string/char literals and
+    # inline comments so a trailing `// a > b` or a `"x && y"` literal never
+    # yields a bogus mutant (issue #1826). The displayed snippet stays the
+    # original source line; guard detection stays on `line` (it is anchored at
+    # the line start, and full-line comments are already dropped above).
+    code = _strip_noncode(line)
 
     # guard-removal: drop a whole require/assert guard. We do NOT return early:
     # the condition *inside* the guard must also be mutated. Relational and
@@ -112,7 +182,7 @@ def _mutants_for_line(rel: str, lineno: int, line: str) -> list[Mutant]:
         ))
 
     # AOR: first spaced arithmetic operator on the line.
-    m = _AOR_RE.search(line)
+    m = _AOR_RE.search(code)
     if m:
         op = m.group(1)
         out.append(Mutant(
@@ -126,7 +196,7 @@ def _mutants_for_line(rel: str, lineno: int, line: str) -> list[Mutant]:
     # flip (ROR) and, where defined, the boundary shift (BOR) are emitted — this
     # runs inside require/assert guards too.
     for op, rep in _ROR:
-        idx = line.find(op)
+        idx = code.find(op)
         if idx != -1:
             out.append(Mutant(
                 file=rel, line=lineno, operator="ROR",
@@ -142,7 +212,7 @@ def _mutants_for_line(rel: str, lineno: int, line: str) -> list[Mutant]:
 
     # LOR: first logical operator.
     for op, rep in _LOR.items():
-        if op in line:
+        if op in code:
             out.append(Mutant(
                 file=rel, line=lineno, operator="LOR",
                 original=op, mutated=rep, snippet=stripped_snip,
@@ -150,7 +220,7 @@ def _mutants_for_line(rel: str, lineno: int, line: str) -> list[Mutant]:
             break
 
     # literal-flip: first boolean literal.
-    bm = _BOOL_RE.search(line)
+    bm = _BOOL_RE.search(code)
     if bm:
         lit = bm.group(1)
         out.append(Mutant(
@@ -211,12 +281,18 @@ def _generate_plan(
 # ── Engine detection & verdict folding ───────────────────────────────────
 
 
-def _detect_engine() -> tuple[str, bool]:
-    """Return (engine-name, available) for the first engine found on PATH."""
+def _detect_engine() -> tuple[str, str, bool]:
+    """Return (engine-name, binary, available) for the first engine on PATH.
+
+    The *name* is the human-facing engine label (used in notes and the artefact);
+    the *binary* is the actual executable to invoke. They differ for
+    universalmutator, whose binary is ``mutate`` — invoking it by name would run a
+    non-existent ``universalmutator`` command (issue #1826).
+    """
     for binary, name in _ENGINES:
         if runner.which(binary):
-            return name, True
-    return "", False
+            return name, binary, True
+    return "", "", False
 
 
 def _load_verdicts(output_dir: Path | None) -> dict[str, str]:
@@ -306,16 +382,18 @@ def run_mutation_testing(
     sol_files = _in_scope_sol_files(repo, scope)
     mutants, truncated = _generate_plan(repo, sol_files, max_per_file)
 
-    engine, available = _detect_engine()
+    engine, binary, available = _detect_engine()
     tool_invoked = False
     status = "planned"
 
     if available and not skip_tools and runner.which("forge"):
         # Best-effort: let the engine run its campaign; it (or a CI adapter)
         # drops per-mutant verdicts into mutation-verdicts.json, which we fold
-        # in below. A failure here never aborts the plan.
+        # in below. Invoke the detected *binary* with its engine-appropriate
+        # subcommand (issue #1826). A failure here never aborts the plan.
+        cmd = [binary, *_ENGINE_SUBCOMMANDS.get(engine, [])]
         try:
-            runner.run([engine, "run"], cwd=repo, timeout=1800)
+            runner.run(cmd, cwd=repo, timeout=1800)
         except Exception:  # noqa: BLE001 — engine failure must not break the plan
             pass
         tool_invoked = True

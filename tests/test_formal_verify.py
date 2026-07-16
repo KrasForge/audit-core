@@ -138,6 +138,61 @@ def test_same_name_same_file_violation_deduped(monkeypatch, tmp_path) -> None:
     assert summary["counts"]["violations"] == 1
 
 
+def test_violations_same_file_different_line_kept(monkeypatch, tmp_path) -> None:
+    """#1807: SMTChecker safety targets sharing property+file but differing on
+    ``line`` are distinct violations and must not be deduped away."""
+    def _smt(*a, **k):
+        return {
+            "tool": "smtcheck", "available": True, "ran": True, "ok": False,
+            "violations": [
+                {"property": "overflow", "tool": "smtchecker", "file": "Vault.sol",
+                 "line": 41, "message": "arithmetic overflow"},
+                {"property": "overflow", "tool": "smtchecker", "file": "Vault.sol",
+                 "line": 88, "message": "arithmetic overflow"},
+            ],
+            "provenProperties": [],
+        }
+
+    monkeypatch.setattr(fv, "run_smtchecker", _smt)
+    summary = fv.run_formal_verify(tmp_path, tools=["smtcheck"])
+    assert summary["counts"]["violations"] == 2
+    assert sorted(v["line"] for v in summary["violations"]) == [41, 88]
+    # same property, file AND line collapses to one (still deduped).
+    rows = {r["tool"]: r for r in summary["tools"]}
+    assert rows["smtcheck"]["violationCount"] == 2
+
+
+def test_empty_key_violations_not_collapsed(monkeypatch, tmp_path) -> None:
+    """#1807: two violations lacking name+file+line+message have an empty key and
+    must both survive (mirror of _dedupe_proven's empty-key guard)."""
+    def _loc_only(*a, **k):
+        return {
+            "tool": "halmos", "available": True, "ran": True, "ok": False,
+            "violations": [{"tool": "halmos"}, {"tool": "halmos"}],
+            "provenProperties": [],
+        }
+
+    monkeypatch.setattr(fv, "run_halmos", _loc_only)
+    summary = fv.run_formal_verify(tmp_path, tools=["halmos"])
+    assert summary["counts"]["violations"] == 2
+
+
+def test_non_dict_violation_does_not_crash(monkeypatch, tmp_path) -> None:
+    """#1807: a malformed (non-dict / null) violation degrades gracefully to an
+    empty key instead of raising in _violation_key."""
+    def _bad(*a, **k):
+        return {
+            "tool": "halmos", "available": True, "ran": True, "ok": False,
+            "violations": ["not-a-dict", None, {"property": "real", "file": "x.sol"}],
+            "provenProperties": [],
+        }
+
+    monkeypatch.setattr(fv, "run_halmos", _bad)
+    summary = fv.run_formal_verify(tmp_path, tools=["halmos"])
+    # both empty-key non-dicts survive (not deduped) + the one real violation.
+    assert summary["counts"]["violations"] == 3
+
+
 def test_tools_filter(monkeypatch, tmp_path) -> None:
     _patch_all(monkeypatch)
     summary = fv.run_formal_verify(tmp_path, tools=["halmos", "smtcheck"])

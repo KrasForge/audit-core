@@ -638,9 +638,11 @@ class TestRunManualDynamicAnalysis:
         dir1.mkdir()
         dir2 = tmp_path / "d2"
         dir2.mkdir()
-        # Same file content in both dirs - but different files
+        # Different result files in each dir. NB: a bare ``medusa.json`` basename
+        # is the tool's own generated config and is skipped by scan_result_files
+        # (#1810), so use a result-style basename here.
         (dir1 / "echidna.json").write_text(ECHIDNA_JSON)
-        (dir2 / "medusa.json").write_text(MEDUSA_JSON)
+        (dir2 / "medusa-output.json").write_text(MEDUSA_JSON)
 
         result = run_manual_dynamic_analysis(
             tmp_path, {},
@@ -1049,3 +1051,209 @@ class TestDegradationProvenance:
         )
         assert result.violations
         assert result.degraded is False
+
+
+# ── #1805 Phase 5 code-review defect regressions ──────────────────────────
+
+
+class TestEchidnaSolvedIsFail1805:
+    def test_solved_status_recorded_as_fail(self):
+        # High: Echidna TestState `Solved` == a counterexample was found, i.e. the
+        # property is BROKEN. It must map to fail (and create a Violation), never
+        # pass — otherwise a fuzzer-found bug is marked "tested clean".
+        raw = json.dumps([
+            {"name": "prop_broken", "status": "solved",
+             "counterexample": [{"call": "drain()", "sender": "0x1"}]},
+        ])
+        runs, viols = parse_echidna_results(raw)
+        assert runs[0].result == "fail"
+        assert len(viols) == 1
+        assert viols[0].property == "prop_broken"
+
+    def test_falsified_still_fail(self):
+        raw = json.dumps([{"name": "p", "status": "falsified"}])
+        runs, viols = parse_echidna_results(raw)
+        assert runs[0].result == "fail"
+        assert len(viols) == 1
+
+
+class TestSkipOwnArtifact1805:
+    def test_test_results_json_not_reingested(self, tmp_path):
+        # Medium: the aggregator's own artefact must be skipped so it is not
+        # re-detected as `generic` and double-counted on re-run.
+        (tmp_path / "test-results.json").write_text(GENERIC_JSON)
+        (tmp_path / "test-results-summary.json").write_text(GENERIC_JSON)
+        (tmp_path / "echidna.json").write_text(ECHIDNA_JSON)
+        found = scan_result_files(tmp_path)
+        names = {p.name for p, _ in found}
+        assert "test-results.json" not in names
+        assert "test-results-summary.json" not in names
+        assert "echidna.json" in names  # a real result file is still ingested
+
+
+class TestInProgressInconclusive1805:
+    def test_echidna_fuzzing_is_inconclusive(self):
+        # Medium: an in-progress `fuzzing` status is budget-limited, not a verdict.
+        raw = json.dumps([{"name": "prop_pending", "status": "fuzzing"}])
+        runs, viols = parse_echidna_results(raw)
+        assert runs[0].result == "inconclusive"
+        assert viols == []
+
+    def test_medusa_fuzzing_is_inconclusive(self):
+        raw = json.dumps({"propertyTests": [
+            {"name": "inv_pending", "status": "fuzzing"},
+        ]})
+        runs, viols = parse_medusa_results(raw)
+        assert runs[0].result == "inconclusive"
+        assert viols == []
+
+    def test_inconclusive_property_not_dropped_from_untested(self, tmp_path):
+        # An inconclusive property must NOT be counted as tested and dropped from
+        # untested-invariants.json, while a genuinely passed one still is.
+        scan_dir = tmp_path / "results"
+        scan_dir.mkdir()
+        (scan_dir / "echidna.json").write_text(json.dumps([
+            {"name": "prop_verified", "status": "passed"},
+            {"name": "prop_pending", "status": "fuzzing"},
+        ]))
+        p4_dir = tmp_path / "out" / "p4_manual_review"
+        p4_dir.mkdir(parents=True)
+        untested = {"invariants": [
+            {"property": "prop_verified"},
+            {"property": "prop_pending"},
+        ]}
+        out = tmp_path / "out" / "p5_dynamic_analysis"
+        out.mkdir(parents=True)
+        run_manual_dynamic_analysis(
+            tmp_path, {},
+            untested_invariants=untested,
+            output_dir=out,
+            scan_dirs=[scan_dir],
+        )
+        props = [it["property"] for it in untested["invariants"]]
+        assert "prop_pending" in props       # inconclusive → kept
+        assert "prop_verified" not in props   # passed → removed
+
+
+class TestForgeDurationObject1805:
+    def test_secs_nanos_rendered_as_ms(self):
+        # Low: forge per-test `duration` is a {secs,nanos} object; it must render
+        # as a real "<n>ms" string, not "{'secs':…}ms".
+        raw = json.dumps({"t/A.t.sol:A": {"test_results": {
+            "test_x()": {"status": "Success",
+                         "duration": {"secs": 1, "nanos": 500000000}},
+        }}})
+        runs = parse_forge_test_results(raw)
+        assert runs[0].duration == "1500ms"
+        assert "{" not in runs[0].duration
+
+    def test_fractional_ms(self):
+        raw = json.dumps({"t/A.t.sol:A": {"test_results": {
+            "test_y()": {"status": "Success",
+                         "duration": {"secs": 0, "nanos": 1500000}},
+        }}})
+        runs = parse_forge_test_results(raw)
+        assert runs[0].duration == "1.5ms"
+
+    def test_missing_duration_is_empty(self):
+        raw = json.dumps({"t/A.t.sol:A": {"test_results": {
+            "test_z()": {"status": "Success"},
+        }}})
+        runs = parse_forge_test_results(raw)
+        assert runs[0].duration == ""
+
+
+class TestDynIdFromMax1805:
+    def test_orphan_id_derived_from_max_existing(self):
+        # Low: a new DYN-* orphan id must come from max(existing DYN-NNN)+1, not
+        # len(items)+1, so it does not collide with / leave gaps around existing.
+        findings = {"findings": [{"id": "DYN-005", "title": "old dyn"}]}
+        viols = [Violation(property="fresh bug")]
+        result = update_findings_with_violations(findings, viols)
+        assert result["findings"][-1]["id"] == "DYN-006"
+
+    def test_sequential_orphans_still_start_at_001(self):
+        findings = {"findings": []}
+        viols = [Violation(property="a"), Violation(property="b")]
+        result = update_findings_with_violations(findings, viols)
+        assert [it["id"] for it in result["findings"]] == ["DYN-001", "DYN-002"]
+
+
+class TestMalformedContainerGracefulDegradation1805:
+    def test_findings_non_list_coerced(self):
+        # Low: a malformed non-list "findings" must degrade gracefully, not raise
+        # AttributeError on items.append(...).
+        findings = {"findings": {"not": "a list"}}
+        viols = [Violation(property="bug")]
+        result = update_findings_with_violations(findings, viols)
+        assert isinstance(result["findings"], list)
+        assert result["findings"][0]["title"] == "bug"
+
+    def test_invariants_non_list_coerced(self):
+        untested = {"invariants": {"bad": 1}}
+        result = update_untested_invariants(untested, {"x"}, [])
+        assert isinstance(result["invariants"], list)
+
+
+class TestScaffoldDedupPerInvariant1805:
+    def test_multi_invariant_scaffold_dedups_per_invariant(self):
+        # Low: a multi-invariant scaffold must dedup per-invariant and emit one
+        # run per (untested) invariant, not a comma-joined blob that never matches.
+        ws = {"handlerScaffolds": [
+            {"contract": "Vault", "invariants": ["inv_a", "inv_b", "inv_c"],
+             "scaffoldPath": "test/V.t.sol", "status": "generated"},
+        ]}
+        scanned = [SuiteRun(tool="forge", property="inv_b", result="pass")]
+        runs, _ = carry_forward_workspace(ws, scanned)
+        props = {r.property for r in runs}
+        assert props == {"inv_a", "inv_c"}          # inv_b already tested → excluded
+        assert all("," not in r.property for r in runs)  # no blob property
+
+    def test_fully_tested_scaffold_not_emitted(self):
+        ws = {"handlerScaffolds": [
+            {"contract": "V", "invariants": ["inv_a", "inv_b"],
+             "scaffoldPath": "test/V.t.sol", "status": "generated"},
+        ]}
+        scanned = [
+            SuiteRun(tool="forge", property="inv_a", result="pass"),
+            SuiteRun(tool="forge", property="inv_b", result="pass"),
+        ]
+        runs, _ = carry_forward_workspace(ws, scanned)
+        assert [r for r in runs if r.tool == "foundry-invariant"] == []
+
+
+class TestDetectFormatSequenceSubstring1805:
+    def test_echidna_ce_containing_sequence_string_stays_echidna(self):
+        # Low: an Echidna counterexample that merely CONTAINS the string
+        # "sequence" (a call/arg value) must not be misrouted to medusa.
+        data = [
+            {"name": "prop_ordering", "status": "failed",
+             "counterexample": [{"call": "commit", "arg": "sequence"}]},
+        ]
+        assert _detect_format(data) == "echidna"
+
+    def test_real_medusa_sequence_object_still_medusa(self):
+        data = [
+            {"name": "inv_ok", "status": "passed"},
+            {"name": "inv_broken", "status": "failed",
+             "counterexample": {"sequence": ["flashLoan", "swap"]}},
+        ]
+        assert _detect_format(data) == "medusa"
+
+
+class TestSkipOwnMedusaConfig1810:
+    def test_medusa_config_skipped_but_results_still_detected(self, tmp_path):
+        # #1810: 5B.2's own generated `medusa.json` config is structurally a
+        # medusa "result" to _detect_format, so scan_result_files misdetected it
+        # as a medusa result in the 5C path. It must be skipped by EXACT basename
+        # — while a legitimately-named result file such as `medusa-results.json`
+        # is still detected (a substring "medusa" skip would wrongly drop it).
+        (tmp_path / "medusa.json").write_text(json.dumps(
+            {"fuzzing": {"testLimit": 50000, "callSequenceLength": 100,
+                         "corpusDirectory": "medusa-corpus"}}
+        ))
+        (tmp_path / "medusa-results.json").write_text(MEDUSA_JSON)
+        found = scan_result_files(tmp_path)
+        names = {p.name for p, _ in found}
+        assert "medusa.json" not in names          # own config skipped
+        assert "medusa-results.json" in names       # real result still detected

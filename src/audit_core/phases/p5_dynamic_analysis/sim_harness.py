@@ -33,6 +33,7 @@ Everything is gated so the full suite runs green in a sandbox that has neither
 
 from __future__ import annotations
 
+import math
 import re
 from pathlib import Path
 
@@ -187,13 +188,40 @@ contract {contract} is Test {{
 
 
 def _scaled(value: object) -> int:
-    """Scale an abstract payoff to a uint (×1e4), floored at 0 for Solidity."""
+    """Scale an abstract payoff to a uint (×1e4), floored at 0 for Solidity.
+
+    Non-finite inputs (``inf``/``nan``, incl. their string forms) scale to 0:
+    ``int(round(float("inf") * 10000))`` raises ``OverflowError`` — outside the
+    ``TypeError``/``ValueError`` guard — so guard finiteness up front and catch
+    ``OverflowError`` as well. Payoffs are bounded so this is defensive (#1824)."""
     if not isinstance(value, (int, float, str)):
         return 0
     try:
-        return max(0, int(round(float(value) * 10000)))
+        f = float(value)
     except (TypeError, ValueError):
         return 0
+    if not math.isfinite(f):
+        return 0
+    try:
+        return max(0, int(round(f * 10000)))
+    except (OverflowError, TypeError, ValueError):
+        return 0
+
+
+def _sanitize_target(target: object) -> str:
+    """Neutralise a free-text target label before it is interpolated into the
+    generated Solidity. It only lands in ``//`` comments, but a target
+    containing a newline would break out into a line that becomes real source in
+    a harness posture B may ``forge test``; quotes could unbalance a Solidity
+    string. Mirror the conservative cleaning ``_contract_name`` applies to
+    ``sid`` (#1824)."""
+    text = str(target)
+    # Control chars (newline / CR / etc.) would end the // comment; quotes could
+    # unbalance a string literal downstream.
+    text = re.sub(r"[\x00-\x1f\x7f]+", " ", text)
+    text = text.replace('"', "").replace("'", "")
+    text = re.sub(r"\s+", " ", text).strip()
+    return text or "Target"
 
 
 def _contract_name(sid: str) -> str:
@@ -209,7 +237,7 @@ def _write_sim_harness(
     strategy and return its path (relative to ``repo`` when nested under it)."""
     sid = str(strategy.get("id") or "strategy")
     bug_class = str(strategy.get("bugClass") or "22")
-    target_ref = target or "Target"
+    target_ref = _sanitize_target(target)
 
     harness_dir = output_dir / "p5_dynamic_analysis" / "sim-harnesses"
     harness_dir.mkdir(parents=True, exist_ok=True)

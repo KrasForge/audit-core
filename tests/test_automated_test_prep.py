@@ -6,12 +6,16 @@ import json
 import subprocess
 from unittest.mock import patch
 
+import pytest
+
 from audit_core.phases.p5_dynamic_analysis.automated_test_prep import (
     _collect_coverage,
     _detect_framework,
     _extract_erc4626_targets,
     _extract_vendored_diffs,
     _is_sep41,
+    _scope_boa_addresses,
+    generate_boa_fork_scaffold,
     generate_erc4626_scaffold,
     parse_ape_test_json,
     parse_cargo_test_output,
@@ -872,3 +876,116 @@ class TestDifferentialScaffoldSoroban:
             tmp_path, self._SCOPE_SOROBAN, fp, {}, output_dir=tmp_path, skip_tools=True,
         )
         assert len(result.differentialScaffolds) == 1
+
+
+# ── #1793 regressions ────────────────────────────────────────────────────
+
+
+class TestCargoTestFlag1793:
+    @patch("audit_core.phases.p5_dynamic_analysis.automated_test_prep.which")
+    @patch("audit_core.phases.p5_dynamic_analysis.automated_test_prep.run")
+    def test_cargo_cmd_has_no_bogus_test_output_flag(
+        self, mock_run, mock_which, tmp_path
+    ):
+        # #1793 High: `--test-output immediate` is not a libtest flag; it aborted
+        # the harness (exit 101, 0 test lines) and stamped every passing Soroban
+        # suite "compile-failed". The command must no longer carry it, and a
+        # passing suite must parse cleanly (status "ok", not "compile-failed").
+        (tmp_path / "Cargo.toml").write_text('[dependencies]\nsoroban-sdk = "20"\n')
+        mock_which.return_value = "/usr/bin/cargo"
+        mock_run.return_value = _completed(
+            stdout="test tests::t_ok ... ok\ntest result: ok. 1 passed; 0 failed",
+            rc=0,
+        )
+        r = run_existing_test_suite(tmp_path, {})
+        cmd = mock_run.call_args_list[0].args[0]
+        assert cmd[:3] == ["cargo", "test", "--all"]
+        assert "--test-output" not in cmd
+        assert r.totalTests == 1
+        assert r.passed == 1
+        assert r.status == "ok"
+
+
+class TestBoaScaffold1793:
+    def test_generated_scaffold_is_valid_python(self):
+        # #1793 High: the `{contract_lines}` placeholder sat at column 0 while the
+        # rest of the template was indented 4 spaces, so textwrap.dedent stripped
+        # nothing → `import os` stayed indented → IndentationError. The emitted
+        # module must now compile.
+        entries = [{"name": "Vault", "address": "0xaaa", "chainId": 1}]
+        code = generate_boa_fork_scaffold(entries)
+        compile(code, "<boa_scaffold>", "exec")  # no IndentationError
+        # top-level statements land at column 0
+        assert "\nimport os" in code
+        assert "\nVault = boa.from_etherscan" in code
+
+    def test_empty_entries_scaffold_compiles(self):
+        # The `pass  # add addresses` fallback must also be emitted at column 0.
+        code = generate_boa_fork_scaffold([])
+        compile(code, "<boa_scaffold_empty>", "exec")
+
+    def test_digit_leading_var_is_prefixed(self):
+        # #1793 Medium: a list-shaped chains[].addresses names the var addr[:8]
+        # (e.g. "0xABC123") — all-alphanumeric, so re.sub leaves it, and a
+        # digit-leading identifier is a SyntaxError. It must be prefixed and the
+        # whole module must compile.
+        entries = [{"name": "0xABC123", "address": "0xABC123def", "chainId": 1}]
+        code = generate_boa_fork_scaffold(entries)
+        compile(code, "<boa_scaffold_digit>", "exec")
+        assert "c_0xABC123 = boa.from_etherscan" in code
+        assert "\n0xABC123 = boa.from_etherscan" not in code
+
+
+class TestScopeBoaAddresses1793:
+    def test_non_dict_chain_entry_is_skipped(self):
+        # #1793 Medium: a bare-string chains[] entry raised AttributeError on
+        # `.get`, aborting 5A. It must be skipped, dict entries still collected.
+        scope = {
+            "chains": [
+                "not-a-dict",
+                {"chainId": 1, "addresses": {"Vault": "0x1"}},
+            ]
+        }
+        entries = _scope_boa_addresses(scope)
+        assert entries == [{"name": "Vault", "address": "0x1", "chainId": 1}]
+
+    def test_none_chains_does_not_crash(self):
+        assert _scope_boa_addresses({"chains": None}) == []
+
+
+class TestInvariantParsersScalarNull1793:
+    # #1793 Low: `items = data if isinstance(data,list) else data.get(...)` sat
+    # outside the JSON try/except; a tool emitting null/a scalar hit `.get` on a
+    # non-dict → AttributeError, crashing 5A.2. Parsers must degrade to [].
+    @pytest.mark.parametrize(
+        "parser",
+        [parse_trace2inv_output, parse_invcon_plus_output, parse_invsol_output],
+    )
+    @pytest.mark.parametrize(
+        "raw",
+        ["null", "5", '"a string"', "true", '{"invariants": null}', '{"invariants": "x"}'],
+    )
+    def test_scalar_null_malformed_degrade_to_empty(self, parser, raw):
+        assert parser(raw) == []
+
+    @patch("audit_core.phases.p5_dynamic_analysis.automated_test_prep.which")
+    @patch("audit_core.phases.p5_dynamic_analysis.automated_test_prep.run")
+    def test_kani_scalar_json_does_not_crash(self, mock_run, mock_which, tmp_path):
+        # The kani path's `except (JSONDecodeError, TypeError)` does NOT cover the
+        # AttributeError from `null.get("results")`; the shape guard must. (#1793)
+        (tmp_path / "Cargo.toml").write_text('[dependencies]\nsoroban-sdk = "20"\n')
+        mock_which.side_effect = lambda n: n == "kani"
+        mock_run.return_value = _completed(stdout="null")
+        assert run_invariant_discovery(tmp_path, {}, {}) == []
+
+
+class TestDetectFrameworkNull1793:
+    def test_null_framework_does_not_crash(self, tmp_path):
+        # #1793 Low: `{"target": {"framework": null}}` → `.get("framework","")`
+        # returns None → None.lower() crashed. Must fall through to heuristics.
+        assert _detect_framework(tmp_path, {"target": {"framework": None}}) == ""
+
+    def test_null_framework_falls_back_to_filesystem(self, tmp_path):
+        (tmp_path / "foundry.toml").touch()
+        scope = {"target": {"framework": None}}
+        assert _detect_framework(tmp_path, scope) == "foundry"

@@ -22,6 +22,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import time
 from pathlib import Path
 
 from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
@@ -60,6 +61,8 @@ def _cvl_expression(expr: str) -> str:
     bare ``target`` to ``currentContract``. Anything more exotic is left for the
     reviewer.
     """
+    if not isinstance(expr, str):
+        return ""
     s = re.sub(
         r"\baddress\(\s*(?:target|t|this)\s*\)\s*\.\s*balance\b",
         "nativeBalances[currentContract]", expr)
@@ -67,6 +70,23 @@ def _cvl_expression(expr: str) -> str:
     s = re.sub(r"\b(?:target|t)\.", "", s)
     s = re.sub(r"\btarget\b", "currentContract", s)
     return s.strip()
+
+
+def _cvl_safe(fragment: object) -> str:
+    """Neutralise a fragment before it is interpolated into the CVL spec.
+
+    Invariant ids, descriptions, and expressions originate in threat-model /
+    discovered-invariant artefacts, i.e. attacker-influenced text. A raw newline
+    would break out of the ``//`` comment or the ``invariant ...;`` statement the
+    fragment lands in, and a stray ``"`` could open an unterminated CVL string —
+    either malforms the generated block (#1813). We collapse any newline /
+    carriage-return run (with its surrounding whitespace) to a single space and
+    escape double quotes before interpolation. Non-string input degrades to ``""``.
+    """
+    if not isinstance(fragment, str):
+        return ""
+    collapsed = re.sub(r"\s*[\r\n]+\s*", " ", fragment)
+    return collapsed.replace('"', '\\"').strip()
 
 
 def _spec_block(inv: Invariant, seen: set[str]) -> list[str]:
@@ -79,8 +99,8 @@ def _spec_block(inv: Invariant, seen: set[str]) -> list[str]:
         ident = f"{base}_{n}"
     seen.add(ident)
 
-    desc = inv.description.replace("\n", " ").strip()
-    expr = _cvl_expression(inv.expression)
+    desc = _cvl_safe(inv.description)
+    expr = _cvl_safe(_cvl_expression(inv.expression))
     if expr:
         lines = []
         if desc:
@@ -92,7 +112,7 @@ def _spec_block(inv: Invariant, seen: set[str]) -> list[str]:
     # in, keeping the spec structurally complete.
     return [
         f"rule {ident}() {{",
-        f"    // TODO: encode invariant: {desc or inv.id}",
+        f"    // TODO: encode invariant: {desc or _cvl_safe(inv.id)}",
         "    assert true;",
         "}",
     ]
@@ -320,33 +340,65 @@ def _parse_certora_report_json(report: dict) -> dict | None:
     return {"proven": proven, "violations": violations}
 
 
-def _find_certora_report(repo: Path) -> Path | None:
-    """Locate the machine-readable Certora results JSON written by a run.
+# Clock / mtime-granularity slack when scoping reports to the current run start.
+_REPORT_MTIME_SLACK = 2.0
 
-    ``certoraRun`` writes reports under ``.certora_internal/**/Reports/``; the
-    per-rule verdicts land in ``output.json``. The most recently modified match
-    wins (the newest run). Returns ``None`` when no report is present.
+
+def _find_certora_report(repo: Path, min_mtime: float | None = None) -> Path | None:
+    """Locate the machine-readable Certora results JSON written by *this* run.
+
+    ``certoraRun`` writes reports under ``.certora_internal/**/Reports/`` (the
+    per-rule verdicts land in ``output.json``) and accumulates a timestamped
+    subtree per invocation. So a run that fails before emitting a report (a
+    compile/setup error, or a run targeting a different contract) leaves the
+    newest *surviving* ``output.json`` belonging to a **previous** run; naively
+    taking the newest-by-mtime match would fold that earlier run's — possibly a
+    different contract's — verdicts into the current artifacts (#1813).
+
+    When *min_mtime* (the current run's start time) is supplied we therefore
+    ignore any report older than it, minus a small slack for clock / mtime
+    granularity. The most recently modified remaining match wins. Returns
+    ``None`` when no in-window report is present. With *min_mtime* left ``None``
+    the historical newest-wins behaviour is preserved.
     """
     internal = repo / ".certora_internal"
     if not internal.is_dir():
         return None
-    reports = [p for p in internal.glob("**/output.json") if p.is_file()]
+    cutoff = None if min_mtime is None else min_mtime - _REPORT_MTIME_SLACK
+    reports: list[tuple[float, Path]] = []
+    for p in internal.glob("**/output.json"):
+        if not p.is_file():
+            continue
+        try:
+            mtime = p.stat().st_mtime
+        except OSError:
+            continue
+        if cutoff is not None and mtime < cutoff:
+            continue
+        reports.append((mtime, p))
     if not reports:
         return None
-    return max(reports, key=lambda p: p.stat().st_mtime)
+    return max(reports, key=lambda r: r[0])[1]
 
 
-def parse_certora_results(repo: Path, text: str) -> dict:
+def parse_certora_results(
+    repo: Path, text: str, min_mtime: float | None = None,
+) -> dict:
     """Parse rule results, preferring Certora's JSON report over console text.
 
     The console log is only a progress stream plus a report URL and may name no
     verdicts at all, so a genuinely VIOLATED run could otherwise read as clean
     (#1139). When ``.certora_internal`` holds a machine-readable ``output.json``
     it is authoritative; otherwise we fall back to tolerant console parsing.
+
+    *min_mtime* (the current run's start time, when known) scopes the report
+    search to this run so a **stale** ``output.json`` left by a previous
+    invocation is never mis-attributed to the current one (#1813); left ``None``
+    the newest report on disk is used.
     """
     import json
 
-    report_path = _find_certora_report(Path(repo))
+    report_path = _find_certora_report(Path(repo), min_mtime)
     if report_path is not None:
         try:
             report = json.loads(report_path.read_text())
@@ -515,9 +567,12 @@ def run_certora(
         return result
 
     result["available"] = True
+    # Record run start so a stale .certora_internal report left by a previous
+    # invocation isn't mis-attributed to this run (#1813).
+    run_start = time.time()
     proc = run(["certoraRun", manifest["confPath"]], cwd=repo, timeout=timeout)
     out = (proc.stdout or "") + "\n" + (proc.stderr or "")
-    parsed = parse_certora_results(repo, out)
+    parsed = parse_certora_results(repo, out, min_mtime=run_start)
     result["ran"] = True
     result["violations"] = _to_violations(parsed["violations"])
     result["provenProperties"] = _to_proven(parsed["proven"])

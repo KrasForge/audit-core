@@ -48,7 +48,10 @@ def _detect_framework(repo: Path, scope: dict) -> str:
     Returns ``"soroban"`` when a ``Cargo.toml`` containing ``soroban-sdk``
     is found; ``"cargo"`` for generic Rust crates without soroban-sdk.
     """
-    framework = (scope.get("target") or {}).get("framework", "").lower()
+    # `.get("framework", "")` returns None when the key is present but null
+    # (``{"framework": null}``) — guard with ``or ""`` so ``.lower()`` never
+    # hits ``None``. (#1793)
+    framework = ((scope.get("target") or {}).get("framework") or "").lower()
     if framework:
         return framework
 
@@ -376,7 +379,12 @@ def run_existing_test_suite(
         results = parse_ape_test_json(combined)
 
     elif framework in ("soroban", "cargo") and which("cargo"):
-        cmd = ["cargo", "test", "--all", "--", "--test-output", "immediate"]
+        # Plain `cargo test` already prints the per-test "test <name> ... ok"
+        # lines the parser expects. `--test-output immediate` is NOT a libtest
+        # flag: it aborts the harness (exit 101) with zero test lines, so even a
+        # fully passing suite parsed to 0 tests and got stamped "compile-failed"
+        # (false negative into 5B/5C). (#1793)
+        cmd = ["cargo", "test", "--all"]
         _log(f"running: {' '.join(cmd)}")
         result = run(cmd, cwd=repo, timeout=300)
         combined = (result.stdout or "") + "\n" + (result.stderr or "")
@@ -405,6 +413,24 @@ def run_existing_test_suite(
 # ── 5A.2  Automated Invariant Discovery ─────────────────────────────────
 
 
+def _coerce_invariant_items(data: object, key: str) -> list:
+    """Return the list of raw invariant items from parsed JSON.
+
+    Tolerates a top-level that is a list, a ``{key: [...]}`` wrapper, or a
+    scalar/``null``/malformed shape — a tool emitting ``null`` or a bare scalar
+    would otherwise hit ``data.get(...)`` and raise ``AttributeError`` (outside
+    the ``json.loads`` try/except), crashing 5A.2. Also coerces a non-list value
+    under ``key`` to ``[]`` so iteration never fails. (#1793)
+    """
+    if isinstance(data, list):
+        items = data
+    elif isinstance(data, dict):
+        items = data.get(key, [])
+    else:
+        items = []
+    return items if isinstance(items, list) else []
+
+
 def parse_trace2inv_output(raw: str) -> list[DiscoveredInvariant]:
     """Parse trace2inv JSON output into discovered invariants."""
     if not raw or not raw.strip():
@@ -414,7 +440,7 @@ def parse_trace2inv_output(raw: str) -> list[DiscoveredInvariant]:
     except json.JSONDecodeError:
         return []
 
-    items = data if isinstance(data, list) else data.get("invariants", [])
+    items = _coerce_invariant_items(data, "invariants")
     result = []
     for item in items:
         if not isinstance(item, dict):
@@ -439,7 +465,7 @@ def parse_invcon_plus_output(raw: str) -> list[DiscoveredInvariant]:
     except json.JSONDecodeError:
         return []
 
-    items = data if isinstance(data, list) else data.get("invariants", [])
+    items = _coerce_invariant_items(data, "invariants")
     result = []
     for item in items:
         if not isinstance(item, dict):
@@ -465,7 +491,7 @@ def parse_invsol_output(raw: str) -> list[DiscoveredInvariant]:
     except json.JSONDecodeError:
         return []
 
-    items = data if isinstance(data, list) else data.get("invariants", [])
+    items = _coerce_invariant_items(data, "invariants")
     result = []
     for item in items:
         if not isinstance(item, dict):
@@ -574,7 +600,9 @@ def run_invariant_discovery(
         save_raw(output_dir, "kani", result.stdout or "")
         try:
             kani_data = json.loads(result.stdout or "")
-            items = kani_data if isinstance(kani_data, list) else kani_data.get("results", [])
+            # scalar/null/malformed top-level tolerated (AttributeError from a
+            # bare `.get` isn't covered by the except below). (#1793)
+            items = _coerce_invariant_items(kani_data, "results")
             for item in items:
                 if not isinstance(item, dict):
                     continue
@@ -794,7 +822,7 @@ _BOA_FORK_SCAFFOLD = textwrap.dedent("""\
     boa.set_network_env(FORK_URL)
 
     # Load each in-scope contract directly from Etherscan (requires ETHERSCAN_API_KEY)
-{contract_lines}
+    {contract_lines}
 
     def test_basics():
         \"\"\"Sanity-check all fetched contracts.\"\"\"
@@ -811,7 +839,11 @@ _BOA_FORK_SCAFFOLD = textwrap.dedent("""\
 def _scope_boa_addresses(scope: dict) -> list[dict]:
     """Extract address entries from scope.json chains[] for Boa scaffold."""
     entries: list[dict] = []
-    for chain in scope.get("chains", []):
+    for chain in scope.get("chains", []) or []:
+        # A bare-string (non-dict) chains[] entry would raise AttributeError on
+        # `.get`, aborting 5A — guard like the sibling _scope_deployment_target. (#1793)
+        if not isinstance(chain, dict):
+            continue
         chain_id = chain.get("chainId", 0)
         addrs = chain.get("addresses", {})
         if isinstance(addrs, dict):
@@ -831,14 +863,22 @@ def generate_boa_fork_scaffold(entries: list[dict]) -> str:
     var_names = []
     for e in entries:
         safe_var = re.sub(r"[^a-zA-Z0-9_]", "_", e["name"]) or "contract_0"
-        line = f"    {safe_var} = boa.from_etherscan(\"{e['address']}\")"
+        # A list-shaped chains[].addresses names the var `addr[:8]` (e.g.
+        # "0xABC123"): all-alphanumeric so re.sub leaves it, but a digit-leading
+        # identifier is a SyntaxError ("cannot assign to literal"). Prefix when
+        # the first char isn't a letter/underscore. (#1793)
+        if not (safe_var[0].isalpha() or safe_var[0] == "_"):
+            safe_var = f"c_{safe_var}"
+        # Emitted at column 0: the template supplies the 4-space baseline indent
+        # for the placeholder, so these top-level statements must start bare. (#1793)
+        line = f"{safe_var} = boa.from_etherscan(\"{e['address']}\")"
         contract_lines.append(line)
         var_names.append(safe_var)
 
     filename = "boa_fork_scaffold.py"
     return _BOA_FORK_SCAFFOLD.format(
         filename=filename,
-        contract_lines="\n".join(contract_lines) if contract_lines else "    pass  # add addresses",
+        contract_lines="\n".join(contract_lines) if contract_lines else "pass  # add addresses",
         contract_vars=", ".join(var_names),
     )
 

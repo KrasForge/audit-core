@@ -100,6 +100,60 @@ class TestGenerateAnnotations:
         assert "balances" in names
 
 
+# ── annotation escaping / normalization (#1831) ────────────────────────
+
+
+class TestAnnotationEscaping:
+    def test_quote_in_id_is_escaped(self):
+        # #1831: an unescaped `"` in the id closed the {:msg "..."} tag early,
+        # yielding a malformed `{:msg "foo"bar"}`. It must be backslash-escaped
+        # so the tag stays a single well-formed string literal.
+        text = si._annotation_text("invariant", 'foo"bar', "a == b")
+        assert text == '/// #invariant {:msg "foo\\"bar"} a == b;'
+        assert text.count("\n") == 0
+
+    def test_backslash_in_id_is_escaped(self):
+        # a lone backslash must be doubled so it does not escape the closing quote.
+        text = si._annotation_text("invariant", "a\\b", "x")
+        assert text == '/// #invariant {:msg "a\\\\b"} x;'
+
+    def test_multiline_expr_collapsed_to_single_line(self):
+        # a multi-line expression must not break the `///` annotation across lines.
+        text = si._annotation_text("invariant", "id", "a\n  && b")
+        assert text == '/// #invariant {:msg "id"} a && b;'
+        assert text.count("\n") == 0
+
+    def test_semicolon_in_expr_stripped(self):
+        # a stray `;` inside the expr would terminate the annotation before the
+        # trailing one; only the single template terminator must remain.
+        text = si._annotation_text("if_succeeds", "id", "a; b")
+        assert text == '/// #if_succeeds {:msg "id"} a b;'
+        assert text.count(";") == 1
+
+    def test_newline_in_id_collapsed_to_single_line(self):
+        # symmetry with the certora fix: a newline embedded in the id must be
+        # collapsed to a single space, or the `///` annotation spans two physical
+        # lines and `scribble --arm` silently drops the property. Mirrors the
+        # expr collapse.
+        text = si._annotation_text("invariant", "we\nid", "a == b")
+        assert "\n" not in text
+        assert text == '/// #invariant {:msg "we id"} a == b;'
+
+    def test_generate_annotations_sanitizes_end_to_end(self):
+        # the sanitization survives the full manifest path, not just the helper.
+        invs = [Invariant('bad"id', "x >= 0;\n y", "d")]
+        man = si.generate_annotations(invs, [], "Vault")
+        line = man["annotations"][0]["text"]
+        assert line.count("\n") == 0
+        assert line.endswith(";") and line.count(";") == 1
+        assert '{:msg "bad\\"id"}' in line
+
+    def test_clean_annotation_unchanged(self):
+        # a benign id/expr must render byte-for-byte as before the fix.
+        text = si._annotation_text("invariant", "solvency", "totalAssets() >= 0")
+        assert text == '/// #invariant {:msg "solvency"} totalAssets() >= 0;'
+
+
 # ── expression rewrite (#1138) ─────────────────────────────────────────
 
 
