@@ -143,6 +143,8 @@ def test_all_tools_registered() -> None:
         "apply_report_writeups",
         "prepare_rootcause_verdicts",
         "apply_rootcause_verdicts",
+        "prepare_refutations",
+        "apply_refutations",
         "pack_bridge",
         "severity_prep", "severity_calibration", "severity_triage",
         "report_prep", "report_validation", "report_write",
@@ -197,7 +199,7 @@ def test_artifact_map_completeness() -> None:
     assert "incentive-simulation.json" in _ARTIFACT_MAP
     assert "adversary-hypotheses.json" in _ARTIFACT_MAP
     assert "skeleton.json" in _ARTIFACT_MAP
-    assert len(_ARTIFACT_MAP) == 73
+    assert len(_ARTIFACT_MAP) == 75
 
 
 def test_read_artifact_unknown() -> None:
@@ -759,7 +761,7 @@ def test_list_artifacts_tool(tmp_path: Path) -> None:
         loop.close()
         data = json.loads(result[0].text)
         assert "artifacts" in data
-        assert len(data["artifacts"]) == 73
+        assert len(data["artifacts"]) == 75
         # All should show exists=False on empty dir
         assert all(a["exists"] is False for a in data["artifacts"])
         # Check structure

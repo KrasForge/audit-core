@@ -3549,6 +3549,65 @@ async def apply_rootcause_verdicts(
 
 
 @mcp.tool()
+async def prepare_refutations(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 6 — prepare self-refutation tasks (MCP prepare step).
+
+    Assembles one task per "safe/benign" conclusion the pipeline committed —
+    discarded candidates, findings downgraded to Low/Info or design-issue, prose
+    that argued a finding benign/griefing/not-profitable, and 0-violation
+    "verified-safe" fuzz runs — each carrying the claim and asking you to
+    **falsify it**: construct the concrete attack / precondition / unencoded
+    invariant that makes it NOT safe. The framework does NOT call an LLM: **you
+    (the connected agent) attempt the refutation** and call ``apply_refutations``
+    with ``{conclusionId, refuted, rationale, attackPath?, proposedSeverity?}``.
+    Writes refutation-tasks.json. Reads validated-findings.json,
+    triaged-findings.json, test-results.json. (#1976)
+    """
+    from audit_core.phases.p6_exploit_development.refutation_proposals import (
+        prepare_refutation_tasks,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p6 = o / "p6_exploit_development"
+    vf = _upstream(o, "p6_exploit_development", "validated-findings.json")
+    tf = _upstream(o, "p7_severity_triage", "triaged-findings.json")
+    tr = _upstream(o, "p5_dynamic_analysis", "test-results.json")
+    result = prepare_refutation_tasks(vf, tf, tr, output_dir=p6)
+    return await _write_and_return(p6 / "refutation-tasks.json", result, ctx)
+
+
+@mcp.tool()
+async def apply_refutations(
+    repo: str,
+    proposals: list,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 6 — apply your refutation verdicts (MCP apply step).
+
+    Records ``{refuted, rationale, attackPath, proposedSeverity}`` per conclusion
+    in a durable refutations.json overlay, never overwriting an existing verdict.
+    A ``refuted: true`` is surfaced as a re-open signal — corroborating evidence
+    the auditor uses to reinstate a wrongly dismissed finding; it does not
+    silently mutate the finding set. *proposals* is a list of
+    ``{"conclusionId": "...", "refuted": true|false, "rationale": "...",
+    "attackPath": "...", "proposedSeverity": "..."}``. (#1976)
+    """
+    from audit_core.phases.p6_exploit_development.refutation_proposals import (
+        apply_refutation_verdicts,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p6 = o / "p6_exploit_development"
+    result = apply_refutation_verdicts(proposals, output_dir=p6)
+    return await _write_and_return(p6 / "refutations.json", result, ctx)
+
+
+@mcp.tool()
 async def exploit_chains(
     repo: str,
     output_dir: str | None = None,
@@ -4272,6 +4331,8 @@ _ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
     "economic-attack-paths.json": ("p6_exploit_development", "Economic attack-path search: ranked sized multi-step flash-loan/oracle/reentrancy paths with net-profit"),
     "author-field-tasks.json": ("p6_exploit_development", "6C author-field drafting tasks for a connected agent (MCP prepare step)"),
     "author-field-proposals.json": ("p6_exploit_development", "6C author-field proposals applied to validated-findings (MCP apply step, audit trail)"),
+    "refutation-tasks.json": ("p6_exploit_development", "Self-refutation tasks: safe/benign conclusions for a connected agent to falsify (MCP prepare step)"),
+    "refutations.json": ("p6_exploit_development", "Refutation verdicts: which safe/benign conclusions were falsified → re-open (MCP apply step, durable overlay)"),
     "finding-proposal-tasks.json": ("p4_manual_review", "4C finding-proposal tasks from the review work-queue for a connected agent (MCP prepare step)"),
     "finding-proposals-applied.json": ("p4_manual_review", "4C finding proposals applied to findings.json as status=proposed (MCP apply step, audit trail)"),
     "severity-decision-tasks.json": ("p7_severity_triage", "7C severity-decision tasks (7A/7B signals) for a connected agent (MCP prepare step)"),

@@ -4073,6 +4073,45 @@ def _cmd_severity_decisions_apply(args: argparse.Namespace) -> None:
           markdown=getattr(args, "markdown", False))
 
 
+def _cmd_refutations_prepare(args: argparse.Namespace) -> None:
+    from audit_core.phases.p6_exploit_development.refutation_proposals import (
+        prepare_refutation_tasks,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p5_dir = output_dir / "p5_dynamic_analysis"
+    p6_dir = output_dir / "p6_exploit_development"
+    p7_dir = output_dir / "p7_severity_triage"
+    vf = _load_json(args.validated_findings, p6_dir / "validated-findings.json",
+                    None, "validated-findings.json")
+    tf = _load_json(args.triaged_findings, p7_dir / "triaged-findings.json",
+                    None, "triaged-findings.json")
+    tr = _load_json(args.test_results, p5_dir / "test-results.json",
+                    None, "test-results.json")
+    result = prepare_refutation_tasks(vf or {}, tf or {}, tr or {}, output_dir=p6_dir)
+    _emit(p6_dir / "refutation-tasks.json", result,
+          markdown=getattr(args, "markdown", False))
+
+
+def _cmd_refutations_apply(args: argparse.Namespace) -> None:
+    from audit_core.phases.p6_exploit_development.refutation_proposals import (
+        apply_refutation_verdicts,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p6_dir = output_dir / "p6_exploit_development"
+    proposals = _load_json(args.proposals, None, None, "refutation proposals")
+    result = apply_refutation_verdicts(proposals or [], output_dir=p6_dir)
+    _emit(p6_dir / "refutations.json", result,
+          markdown=getattr(args, "markdown", False))
+
+
 def _cmd_report_writeups_prepare(args: argparse.Namespace) -> None:
     from audit_core.phases.p8_reporting.report_proposals import (
         prepare_report_writeup_tasks,
@@ -7656,6 +7695,38 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_sda.add_argument("--output-dir", type=Path, default=None,
                        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})")
     p_sda.set_defaults(func=_cmd_severity_decisions_apply)
+
+    # ── 6 self-refutation proposals (MCP prepare/apply handshake) ──────────
+    p_refp = sub.add_parser(
+        "refutations-prepare", aliases=["refp"],
+        help="Phase 6 — prepare self-refutation tasks (safe/benign conclusions to "
+             "falsify) → refutation-tasks.json (no LLM call)",
+    )
+    p_refp.add_argument("repo", type=Path, help="Path to the target repository")
+    p_refp.add_argument("--validated-findings", type=Path, default=None,
+                        dest="validated_findings")
+    p_refp.add_argument("--triaged-findings", type=Path, default=None,
+                        dest="triaged_findings")
+    p_refp.add_argument("--test-results", type=Path, default=None,
+                        dest="test_results")
+    p_refp.add_argument("--markdown", action="store_true")
+    p_refp.add_argument("--output-dir", type=Path, default=None,
+                        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})")
+    p_refp.set_defaults(func=_cmd_refutations_prepare)
+
+    p_refa = sub.add_parser(
+        "refutations-apply", aliases=["refa"],
+        help="Phase 6 — apply refutation verdicts (which safe/benign conclusions "
+             "were falsified → re-open) into refutations.json",
+    )
+    p_refa.add_argument("repo", type=Path, help="Path to the target repository")
+    p_refa.add_argument("--proposals", type=Path, required=True,
+                        help="JSON file of refutation verdicts (list of "
+                             "{conclusionId, refuted, rationale, ...})")
+    p_refa.add_argument("--markdown", action="store_true")
+    p_refa.add_argument("--output-dir", type=Path, default=None,
+                        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})")
+    p_refa.set_defaults(func=_cmd_refutations_apply)
 
     # ── 8C report-writeup proposals (MCP prepare/apply handshake) ──────────
     p_rwp = sub.add_parser(

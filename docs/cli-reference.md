@@ -259,6 +259,8 @@ Turn confirmed findings into compiling PoCs and judge economic viability. See
 | `validated-findings` | `vfi` | Promote candidates that survive validation → `validated-findings.json` |
 | `author-fields-prepare` | `afp` | Prepare author-field drafting tasks → `author-field-tasks.json` (no LLM call) |
 | `author-fields-apply` | `afa` | Apply agent-drafted author fields into `validated-findings.json` (fill-empty-only) |
+| `refutations-prepare` | `refp` | Prepare self-refutation tasks — safe/benign/downgraded/discarded conclusions to falsify → `refutation-tasks.json` (no LLM call) |
+| `refutations-apply` | `refa` | Apply refutation verdicts (which conclusions were falsified → re-open) into the durable `refutations.json` overlay |
 
 ---
 

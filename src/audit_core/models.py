@@ -3386,6 +3386,48 @@ class RootCauseVerdictApplyResult(_Artefact):
     notes: str = ""
 
 
+# ── Refutation pass — self-refute "safe/benign" conclusions (posture B) ──────
+#
+# The pipeline commits deeply to a flagship and can argue a real exploit down to
+# "griefing"/"benign"/"documented-design", or discard a candidate as
+# not-exploitable, or claim "verified-safe" from a vacuous 0-violation fuzz run —
+# each a *safe conclusion* that nothing tried to break (#1976). This pass emits
+# one refutation task per such conclusion for a connected agent to falsify, and
+# records the verdicts as durable evidence the auditor uses to re-open a wrongly
+# dismissed finding. The framework never calls an LLM; the agent does the
+# adversarial reasoning.
+
+
+@dataclass
+class RefutationTask(_Artefact):
+    """One conclusion to try to falsify: what was concluded safe/benign and why."""
+
+    conclusionId: str = ""
+    kind: str = ""          # discarded | downgraded | benign-argument | vacuous-green
+    claim: str = ""         # the safe/benign statement being challenged
+    locus: str = ""         # file:line / function the claim is about
+    targetFields: list[str] = field(default_factory=list)
+    context: dict = field(default_factory=dict)
+    instructions: str = ""
+
+
+@dataclass
+class RefutationTasks(_Artefact):
+    tasks: list[RefutationTask] = field(default_factory=list)
+    taskCount: int = 0
+    schemaHint: dict = field(default_factory=dict)
+    notes: str = ""
+
+
+@dataclass
+class RefutationApplyResult(_Artefact):
+    verdicts: list = field(default_factory=list)   # every recorded refutation verdict
+    refuted: list = field(default_factory=list)    # ids the agent falsified (re-open)
+    skipped: list = field(default_factory=list)
+    appliedCount: int = 0
+    notes: str = ""
+
+
 # ── Phase 7A — Automated Severity Prep ───────────────────────────────────
 
 

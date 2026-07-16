@@ -1,6 +1,6 @@
 # MCP tool reference
 
-The exhaustive catalog of the **195 `mcp__audit-core__*` tools** the audit-core
+The exhaustive catalog of the **199 `mcp__audit-core__*` tools** the audit-core
 MCP server registers, grouped by their phase gate. This is the companion to the
 [tool surface](tool-surface.md) overview — that doc explains the model (two
 front-ends, gating, terse returns, the skeleton); this one names every tool.
@@ -28,7 +28,7 @@ the external data-source servers, pre-gating) are covered in
 
 ## Managing the surface
 
-195 tools is far more than any one phase needs. Three controls keep an
+199 tools is far more than any one phase needs. Three controls keep an
 agent-driven, multi-phase run lean; they are the token-economy rationale for the
 whole surface and are documented in full in the [tool surface](tool-surface.md).
 
@@ -45,7 +45,7 @@ utilities, and — because Phase 3 alone owns ~63 source-level scanners — four
 | `set_phase("p3")` | Narrow the live registry to Phase 3 orchestration + `core` (the scanners hide) |
 | `set_phase("p3-scan:erc")` | Expose just the ERC-family scanners + `core` |
 | `set_phase("p1,p2")` | Two phases at once (comma/space-separated) |
-| `set_phase("all")` | Restore the full 195-tool surface |
+| `set_phase("all")` | Restore the full 199-tool surface |
 
 The selector accepts a phase (`p0`..`p10`), a sub-group (`p3-scan:core`,
 `p3-scan:erc`, `p3-scan:aa`, `p3-scan:crypto`, or `p3-scan` for all four),
@@ -294,7 +294,7 @@ no-ops with a `skippedReason` when its binary is absent.
 | `mutation_test` | 5.10 — Mutation testing: measure test-suite adequacy |
 | `gas_dos_test` | 5.11 — Dynamic gas & DoS testing |
 
-### `p6` — Exploit development (9)
+### `p6` — Exploit development (11)
 
 `p6_exploit_development/` — turn confirmed findings into compiling PoCs, compose
 chains, and prove economic viability. `prepare_author_fields` /
@@ -312,6 +312,8 @@ prose.
 | `exploit_chains` | 6.7 — Chained / multi-step exploit construction |
 | `economic_attack_paths` | 6.8 — Economic attack-path search (sized multi-step paths) |
 | `economic_modeling` | 6D — Profitability, liquidation cascades, governance cost, MEV, token emission |
+| `prepare_refutations` | 6 — Prepare self-refutation tasks: safe/benign conclusions to falsify (prepare step) |
+| `apply_refutations` | 6 — Apply refutation verdicts (falsified → re-open) into `refutations.json` (apply step) |
 
 ### `p7` — Severity triage (5)
 
