@@ -221,11 +221,13 @@ def run_read_only_reentrancy_scan(
             contract = func.split(".")[0] if "." in func else func
             src = entry.sourceFile
 
-            def _covers(s: str) -> bool:
+            def _covers(s: str, src: str = src, contract: str = contract) -> bool:
                 # Prefer a file-path prefix match on the source file — the same
                 # test the sibling detectors use — so a directory-style scope
                 # ("src/") or a same-file base contract is handled correctly. A
                 # bare contract-name scope entry ("Vault") still matches by name.
+                # ``src``/``contract`` are bound as defaults so the closure
+                # captures each iteration's value (not the last), per flake8-B023.
                 if src and src.startswith(s):
                     return True
                 return contract == s or contract in s
