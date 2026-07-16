@@ -204,14 +204,14 @@ run — they are documented in [detectors.md](detectors.md), not here.
 ## Installing the toolchains
 
 The pipeline runs without any of these, but the bundled installer un-degrades
-the most load-bearing gated paths — including the static-analysis, fuzzing, and
-formal toolchains the *later* phases need, which is exactly what the Phase-0
-pre-flight installs:
+the most load-bearing gated paths — the static-analysis, fuzzing, formal,
+bytecode, and visualization toolchains the *later* phases need, which is exactly
+what the Phase-0 pre-flight installs:
 
 ```bash
 bash scripts/install-audit-toolchains.sh            # all of the below
-bash scripts/install-audit-toolchains.sh --analysis # static analysis + fuzzing + formal only
-bash scripts/install-audit-toolchains.sh --pip-only # just the Python (pip) tools
+bash scripts/install-audit-toolchains.sh --analysis # static + fuzzing + formal + bytecode + viz
+bash scripts/install-audit-toolchains.sh --pip-only # just the Python (pip) static/formal/sim tools
 ```
 
 It is **idempotent** (skips anything already on `PATH`) and **best-effort** (a
@@ -229,6 +229,11 @@ blocked download is reported, not fatal). What each toolchain un-degrades:
 | Foundry (`forge`/`anvil`/`cast`) | 1/3/5/6 | `foundryup`, else cargo source build | Compile / invariant-fuzz / fork harness — the runtime backbone (+ posture-B fork-validation) |
 | `echidna` | 2/5 | GitHub release binary | Property / economic harness fuzzing |
 | `medusa` | 2/5 | `go install`, else release | Coverage-guided invariant fuzzing |
+| `panoramix`, `ethpector`, `evm-cfg-builder`, `erever` | 1/3 | pipx/pip | Bytecode decompile / CFG / selector+ABI recovery for verified-source-less targets |
+| `evmole` | 1/3 | npm | Function-selector & ABI extraction from bytecode |
+| `heimdall` | 1/3 | `get.heimdall.rs` (bifrost) | EVM bytecode decompiler / analysis toolkit |
+| `sol2uml`, `surya`, `solgraph` | 1/3 | npm | UML / call-and-inheritance graphs |
+| `sol2seq` | 1 | pipx/pip | Sequence diagrams from Solidity call flows |
 | `nashpy`, `radcad` | 5/6 | pip (`audit-core[sim]`) | Equilibrium mixed-strategy enrichment + radCAD economic sweeps (else pure-Python verdict / scaffold-only) |
 | `circom` + `snarkjs` | 1 | cargo (source) + npm | zk-provenance VK reproduction + ceremony verification (needs **both**) |
 

@@ -12,6 +12,11 @@
 #                               -> invariant/property fuzzing + fork harness run.
 #   Formal / symbolic (p2/p5):  halmos  (+ mythril above doubles as symbolic)
 #                               -> the formal-verification harnesses run.
+#   Bytecode (p1/p3):           panoramix, ethpector, evm-cfg-builder, erever,
+#                               evmole, heimdall -> decompile / CFG / selector +
+#                               ABI recovery for verified-source-less targets.
+#   Visualization (p1/p3):      sol2uml, surya, solgraph, sol2seq -> call/inherit
+#                               graphs, UML, sequence diagrams.
 #   Economic sim (p5/p6):       nashpy, radcad (pip) -> equilibrium mixed-strategy
 #                               enrichment + radCAD economic sweeps run.
 #   zk-provenance (p1):         circom + snarkjs -> VK reproduction + ceremony
@@ -56,6 +61,17 @@ py_cli() {
   return 1
 }
 
+# Install a global npm CLI tool. $1 = binary probed on PATH, $2 = npm package.
+npm_cli() {
+  local bin="$1" pkg="$2"
+  if have "$bin"; then ok "$bin already on PATH"; return 0; fi
+  if have npm && npm install -g "$pkg" >/dev/null 2>&1; then
+    ok "installed $pkg (npm)"; return 0
+  fi
+  warn "$bin not installed (npm present?) — $bin stays degraded"
+  return 1
+}
+
 echo "== audit-core optional toolchains =="
 
 # 1. Static analysis (Phase 1/3/4) --------------------------------------------
@@ -66,9 +82,7 @@ py_cli slither slither-analyzer   # also provides slither-prop + slither-check-e
 py_cli myth    mythril            # doubles as the symbolic-execution engine (Formal, below)
 py_cli semgrep semgrep
 py_cli wake    eth-wake
-if have solhint; then ok "solhint already on PATH"
-elif have npm && npm install -g solhint >/dev/null 2>&1; then ok "installed solhint (npm)"
-else warn "solhint not installed (npm present?) — static lint stays degraded"; fi
+npm_cli solhint solhint
 if have aderyn; then ok "aderyn already on PATH"
 elif have cargo && cargo install aderyn >/dev/null 2>&1; then ok "installed aderyn (cargo)"
 else skip "aderyn skipped (needs cargo) — Rust-based AST detectors stay degraded"; fi
@@ -153,11 +167,37 @@ else
   warn "medusa not installed (go toolchain present?) — see crytic/medusa releases"
 fi
 
+# 7. Bytecode (Phase 1/3) -----------------------------------------------------
+# Decompilers / CFG / selector+ABI recovery — used when the target has no
+# verified source. Lightweight (pip/npm) except heimdall (its own installer).
+echo "[bytecode] panoramix / ethpector / evm-cfg-builder / erever (pip) + evmole (npm) + heimdall"
+py_cli  panoramix       panoramix-decompiler
+py_cli  ethpector       ethpector
+py_cli  evm-cfg-builder evm-cfg-builder
+py_cli  erever          erever
+npm_cli evmole          evmole
+if have heimdall; then
+  ok "heimdall already on PATH"
+elif curl -fsSL https://get.heimdall.rs | bash >/dev/null 2>&1 \
+     && { export PATH="$HOME/.bifrost/bin:$PATH"; have bifrost; } \
+     && bifrost >/dev/null 2>&1 && have heimdall; then
+  ok "installed heimdall via bifrost (add \$HOME/.bifrost/bin to PATH)"
+else
+  warn "heimdall not installed (get.heimdall.rs reachable?) — bytecode decompile stays degraded"
+fi
+
+# 8. Visualization (Phase 1/3) ------------------------------------------------
+echo "[viz] sol2uml / surya / solgraph (npm) + sol2seq (pip)"
+npm_cli sol2uml  sol2uml
+npm_cli surya    surya
+npm_cli solgraph solgraph
+py_cli  sol2seq  sol2seq
+
 if [ "$mode" = "analysis" ]; then
   echo
-  echo "done (--analysis: static + fuzzing + formal; skipped sim/zk enrichment)"
+  echo "done (--analysis: static + fuzzing + formal + bytecode + viz; skipped sim/zk enrichment)"
 else
-  # 7. snarkjs (npm) — zk-provenance ------------------------------------------
+  # 9. snarkjs (npm) — zk-provenance ------------------------------------------
   echo "[npm] snarkjs (zk-provenance ceremony verify)"
   if have snarkjs; then
     ok "snarkjs already on PATH ($(snarkjs --version 2>/dev/null | head -1))"
@@ -167,7 +207,7 @@ else
     warn "npm not found — install Node.js to get snarkjs"
   fi
 
-  # 8. circom (cargo build from source) — zk-provenance -----------------------
+  # 10. circom (cargo build from source) — zk-provenance ----------------------
   echo "[cargo] circom (zk-provenance VK regeneration)"
   if have circom; then
     ok "circom already on PATH"
@@ -188,7 +228,9 @@ fi
 echo
 echo "Summary (PATH now):"
 for t in slither:bin myth:bin semgrep:bin solhint:bin aderyn:bin wake:bin \
-         halmos:bin forge:bin anvil:bin echidna:bin medusa:bin; do
+         halmos:bin forge:bin anvil:bin echidna:bin medusa:bin \
+         panoramix:bin ethpector:bin evm-cfg-builder:bin erever:bin evmole:bin \
+         heimdall:bin sol2uml:bin surya:bin solgraph:bin sol2seq:bin; do
   name="${t%%:*}"
   have "$name" && ok "$name" || skip "$name — gated path stays degraded"
 done
