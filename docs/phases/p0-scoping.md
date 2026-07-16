@@ -1,0 +1,188 @@
+# Phase 0 — Scoping
+
+Establish the engagement's ground truth *before* any analysis: the effective in/out-of-scope
+surface, the upgrade/trust model, provenance integrity, and where effort should concentrate.
+
+**Position:** entry point → **p0 Scoping** → [p1](p1-fingerprinting.md)
+
+## What it does
+
+Phase 0 answers four questions that decide whether every later phase is aimed at the right code:
+
+- **What is actually in scope?** The *effective* file surface — in-scope source separated from
+  vendored, audited-upstream, and out-of-scope code — plus the note of where in-scope code
+  *trusts* an out-of-scope component.
+- **What is the upgrade/trust model?** Proxy vs immutable, who can upgrade, and what that implies:
+  an upgradeable system's real trusted computing base includes the upgrader.
+- **Can the source be trusted?** Commit integrity, submodule pinning, build reproducibility, and
+  deployed-bytecode match. A provenance red flag caps how far the rest of the audit can trust the
+  source — and is a finding in its own right.
+- **Where should the hours go?** Protocol type, attacker objectives, and value at risk drive a
+  ranked "where to concentrate effort" list (and, for a formal engagement, an hour budget).
+
+Getting this wrong is the classic engagement failure: reviewing a battle-tested library instead of
+the modified fork beside it, auditing the proxy instead of the implementation, or trusting a
+compromised baseline. Phase 0 exists to make those mistakes loud instead of silent.
+
+## Inputs
+
+Phase 0 is the pipeline entry point, so its inputs are almost entirely **external** — the target
+itself, not prior artifacts:
+
+- **The repo / target** — build files (`foundry.toml`, `hardhat.config`), deploy scripts,
+  `broadcast/` + `deployments/` run artifacts, git submodules, and vendored `lib/` dependencies.
+- **Client-provided scope** (optional) — the declared in/out-of-scope list, target chains,
+  previous-audit reports, known-issue carve-outs, and the platform severity rubric in force.
+- **On-chain data** (optional) — a `--rpc` endpoint lets `deployment_set` probe live proxy/impl
+  pairs and enumerate factory children instead of trusting the client's summary.
+
+## Methodology
+
+The ordered approach, from repository facts outward to the signed engagement boundary:
+
+1. **Scope recon** — `scope_recon` auto-populates `scope.json`: git metadata (credentials
+   redacted), framework detection from config files, the in-scope source listing, dependencies
+   from package manifests, and previous-audit / known-issue detection. Supports diff-aware scoping
+   (`--since` / `--until` / `--with-dependents`) for a PR-narrowed audit.
+2. **Provenance & integrity** — `provenance_check` verifies the commit exists and matches HEAD,
+   that submodules are pinned, whether vendored deps carry local modifications, and that the build
+   compiles. Note the honest limits: a clean compile is *not* byte-for-byte reproducibility, and a
+   true bytecode match needs a local reference artifact to diff against. Surface any red flag
+   **loudly** — in `/audit`, stop and alert the user.
+3. **Target profile** — `target_profile` detects the protocol type from source patterns, maps it
+   to priority attacker objectives, and pre-fills in/out-of-scope selection rationale from
+   `scope.json`. `--protocol-type` overrides a mis-detection.
+4. **Deployment enumeration** — `deployment_set` discovers the *full* deployed set (proxy→impl
+   pairs, factory-spawned instances, beacons, diamonds, undeclared chains) from `broadcast/` /
+   `deployments/` and, with `--rpc`, live same-address and factory-child probing. Closes the
+   "auditing the proxy, not the implementation" and "missing chain" failure modes.
+5. **SBOM** — `sbom` ingests lockfiles and resolves remappings to record what the compiler
+   *actually* pulls in, pins direct/transitive/submodule deps, flags everything unpinned, checks
+   the solc pin against known-buggy versions, and matches advisories.
+6. **Engagement terms & sign-off** — for a formal engagement: `effort_estimate` (nSLOC × complexity
+   staffing model), `engagement_terms` (RoE gate — blocks touching live systems until signed),
+   `intake` (documentation-readiness gate), `scope_conflicts` (in-scope code that references
+   out-of-scope components), and `scope_signoff` (the frozen, agreed boundary). `multi_target`
+   folds several per-target scopes into one roll-up for a monorepo / multi-chain engagement.
+
+Steps 1–3 are the load-bearing core run on every target; steps 4–6 formalise a paid engagement and
+degrade gracefully when their inputs (RPC, client answers) are absent.
+
+## Tools
+
+The p0 MCP tool group (snake_case) mirrors the CLI subcommands (kebab-case); see the
+[MCP reference](../mcp-reference.md) and [CLI reference](../cli-reference.md) for the full surface.
+
+| Tool | What it does |
+|---|---|
+| `scope_recon` | Auto-populate `scope.json` from the repo — framework, contracts, deps, upgrade model; diff-aware scoping |
+| `provenance_check` | Verify commit integrity, submodule pinning, vendored-dep modification, build compile → `provenance.json` |
+| `target_profile` | Detect protocol type, map attacker objectives, pre-fill in/out-of-scope selection → `target-profile.json` |
+| `effort_estimate` | nSLOC × complexity staffing model → `effort-estimate.json` |
+| `deployment_set` | Enumerate proxies / factories / instances (optional on-chain probe) → `deployment-set.json` |
+| `sbom` | Lockfile & remapping ingestion, dependency pins, advisory matching → `sbom.json` |
+| `engagement_terms` | Rules-of-engagement capture + RoE gate → `engagement-terms.json` |
+| `intake` | Kickoff questionnaire + documentation-readiness gate → `intake.json` |
+| `scope_conflicts` | Out-of-scope conflict detection + dependency-scope reconciliation → `scope-conflicts.json` |
+| `scope_signoff` | Client scope sign-off record → `scope-signoff.json` |
+
+CLI aliases: `s0`, `pc`, `tpr`, `ee`, `dset`, `sb`, `roe`, `ik`, `scc`, `sso`; `multi-target`
+(`targets`) rolls up a multi-target engagement.
+
+## Outputs
+
+All artifacts land under `audit-output/p0_scoping/` as `.json` (+ rendered `.md`). See
+[artifacts](../artifacts.md) for the full schema of every file.
+
+| File | Class | Purpose |
+|---|---|---|
+| `scope.json` | `ScopeArtefact` | In/out-of-scope surface, chains, actors, dependencies, upgrade model, severity rubric, prior art |
+| `provenance.json` | `Provenance` | Commit integrity, submodule/vendored-dep pin status, build reproducibility, bytecode-match posture |
+| `target-profile.json` | `TargetProfile` | Protocol type, priority attacker objectives, selection rationale, where to dig |
+| `effort-estimate.json` | `EffortEstimate` | nSLOC-driven hour/coverage budget, per-segment breakdown, staffing model, coverage gate |
+| `sbom.json` | `Sbom` | Lockfiles, remappings, pinned deps, solc posture + known bugs, unpinned deps, matched advisories |
+| `deployment-set.json` | `DeploymentSet` | Per-chain deployments, proxy↔impl pairs, factory children, unresolved addresses |
+| `engagement-terms.json` | `EngagementTerms` | NDA / disclosure / safe-harbor / testing / infra terms + RoE gate, blocking gaps |
+| `intake.json` | `Intake` | Kickoff questionnaire answers + documentation-readiness score |
+| `scope-conflicts.json` | `ScopeConflicts` | In-scope code that trusts out-of-scope components; dependency reconciliation; boundary suggestions |
+| `scope-signoff.json` | `ScopeSignoff` | Frozen agreed in-scope set, out-of-scope acknowledgements, signatories, gate flag |
+| `targets.json` | `TargetsArtefact` | Multi-target / monorepo roll-up with cross-target risk view |
+
+## Subagent team
+
+Delegate the reading-heavy work to the p0 team so the main thread stays lean; see
+[subagents](../subagents.md) for each brief and its least-privilege tool scope.
+
+| Agent | Role |
+|---|---|
+| ★ `scope-analyst` | **Lead** — fixes the effective scope, names the upgrade/trust model, judges provenance, and ranks where to concentrate effort |
+| `provenance-analyst` | Commit integrity, dependency pinning, build reproducibility, deployed-bytecode match — how far the source can be trusted |
+
+The lead coordinates, fans out provenance to `provenance-analyst`, and synthesizes a single scope
+verdict; it recommends `/fingerprint` next.
+
+## Running it
+
+The `/scope <repo>` slash command starts `set_phase("p0")` to narrow the visible tool surface, then
+delegates the judgement to `scope-analyst`:
+
+```
+/scope ./target-protocol
+```
+
+Equivalent CLI / MCP surface for the core three steps:
+
+```bash
+# CLI
+audit-core scope-recon ./target-protocol
+audit-core provenance-check ./target-protocol
+audit-core target-profile ./target-protocol
+```
+
+```
+# MCP (Claude Code)
+set_phase("p0")
+scope_recon(repo="./target-protocol")
+provenance_check(repo="./target-protocol")
+target_profile(repo="./target-protocol")
+```
+
+Read `scope.json`, `provenance.json`, and `target-profile.json` after the run; with terse returns
+on (default in this repo) read the full artifact via its `audit://<name>` resource only when you
+need field-level detail.
+
+## What good looks like
+
+- A **defensible scope** — a crisp in/out-of-scope boundary with reasons, battle-tested libraries
+  excluded, and every in-scope file that is really a modified fork flagged for `/fork-delta`.
+- A **named upgrade/trust model** — proxy vs immutable, the upgrader identified, and the trusted
+  computing base made explicit.
+- A **provenance verdict** that is either clean or *loudly flagged* — the typical surfacing is an
+  unpinned dependency, an unreproducible build, a deployed-bytecode mismatch, or an in-scope file
+  that is really a modified fork.
+- A **ranked focus list** — where the value concentrates and which contracts to read first, so p1
+  and p4 aim their effort correctly.
+
+## Gotchas
+
+- **Provenance issues are findings.** Unpinned deps, unreproducible builds, and bytecode mismatches
+  belong in the report — surface them prominently and, in `/audit`, **stop and alert the user**.
+- **Out-of-scope ≠ irrelevant.** Note every place where in-scope code *trusts* an out-of-scope
+  component; `scope_conflicts` automates the first pass.
+- **A modified fork hides bugs in the diff.** Any in-scope file that is really a fork of a known
+  upstream should be routed to `/fork-delta` — the modifications are where to look.
+- **Honest provenance limits.** A clean compile is not byte-for-byte reproducibility, and a true
+  bytecode match needs a local reference artifact to diff against — `provenance_check` records the
+  posture, it does not overclaim.
+- **Auditing the proxy, not the implementation.** Trust `deployment_set`, not the client summary,
+  and pass `--rpc` when you can — it surfaces undeclared chains and factory-spawned children.
+- **Don't start review before scope is locked.** `intake` and `scope_signoff` are the gates; the
+  RoE gate in `engagement_terms` blocks touching live/privileged systems until terms are signed.
+
+## See also
+
+- [Phase 1 — Fingerprinting](p1-fingerprinting.md) — the next phase, which consumes `p0_scoping/*.json`
+- [The playbook](../phases.md) — the p0 section and the full 11-phase overview
+- [MCP reference](../mcp-reference.md) · [CLI reference](../cli-reference.md) — the complete p0 tool surface
+- [Artifacts](../artifacts.md) — schemas for every file this phase reads and writes
+- [Subagents](../subagents.md) — the `scope-analyst` / `provenance-analyst` briefs and tool scopes

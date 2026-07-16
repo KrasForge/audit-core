@@ -18,7 +18,7 @@ tools and interprets the artifacts. audit-core exposes the whole pipeline three 
 
 - a **CLI** (`audit-core`) — 196 CLI subcommands, plus per-ecosystem pack subcommands;
 - an **MCP server** (`audit-core-mcp`) — 194 MCP tools, designed to be driven by an agent;
-- a **Claude Code integration** — 17 slash commands + 40 specialist subagents (see below).
+- a **Claude Code integration** — 18 slash commands + 40 specialist subagents (see below).
 
 Every external tool is **optional**: a subcommand no-ops with a `skippedReason` when its
 binary is absent, so the pipeline runs on a bare machine and gets richer as you install
@@ -91,10 +91,12 @@ Start at the **[documentation index](docs/README.md)**. Highlights:
 - [Getting started](docs/getting-started.md) — install, first audit (CLI / MCP / Claude Code)
 - [Architecture](docs/architecture.md) — the engine + pack model, artifact flow
 - [The 11 phases](docs/phases.md) — purpose, tools, and artifacts per phase
-- [Tool surface](docs/tool-surface.md) — CLI, MCP, phase gating, terse mode, the skeleton
-- [Claude Code](docs/claude-code.md) — the 17 commands + 40-subagent roster
+- [Tool surface](docs/tool-surface.md) · [CLI reference](docs/cli-reference.md) · [MCP reference](docs/mcp-reference.md) — the command/tool surfaces
+- [Artifacts](docs/artifacts.md) — the typed JSON schema every phase writes
+- [Claude Code](docs/claude-code.md) · [Subagents](docs/subagents.md) — the 18 commands + 40-subagent roster
 - [Ecosystem packs](docs/ecosystem-packs.md) — the non-EVM targets
 - [Detectors](docs/detectors.md) — the 58 source-level passes
+- [Configuration](docs/configuration.md) · [Contributing](docs/contributing.md) · [Troubleshooting](docs/troubleshooting.md) · [Glossary](docs/glossary.md)
 - [Severity model](docs/severity-model.md) · [Reporting](docs/reporting.md) · [External tools](docs/external-tools.md)
 
 ## Testing

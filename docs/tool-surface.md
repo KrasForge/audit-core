@@ -122,7 +122,7 @@ sub-group (`p3-scan:erc`, or `p3-scan` for all four), `core`, or `all` to ungate
 set_phase("p3")           → p3 orchestration + core  (the ~58 scanners hide)
 set_phase("p3-scan:erc")  → just the ERC-family scanners + core
 set_phase("p1,p2")        → two phases at once
-set_phase("all")          → restore the full 190-tool surface
+set_phase("all")          → restore the full 194-tool surface
 ```
 
 Semantics:
