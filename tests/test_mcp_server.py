@@ -55,6 +55,7 @@ def test_all_tools_registered() -> None:
     tools = list(mcp._tool_manager._tools.keys())
     expected = [
         "validate", "export_sarif", "review_diff", "load_config", "run_pipeline",
+        "engagement_source",
         "scope_recon", "provenance_check", "target_profile",
         "effort_estimate", "deployment_set", "sbom",
         "engagement_terms", "intake",

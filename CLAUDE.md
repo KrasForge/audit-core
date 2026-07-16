@@ -10,7 +10,7 @@ focuses on how to *use* audit-core from Claude Code.
 fingerprinting → threat-modeling → triage → manual review → dynamic analysis →
 exploit dev → severity → reporting → remediation → monitoring). It wraps 30+
 external tools and exposes the whole pipeline two ways: a CLI (`audit-core`) and
-an **MCP server** (`audit-core-mcp`, 194 tools) designed to be driven by an
+an **MCP server** (`audit-core-mcp`, 195 tools) designed to be driven by an
 LLM agent — i.e. Claude Code. The framework itself makes no LLM API calls; *you*
 are the reasoning layer that sequences the tools and interprets the artifacts.
 
@@ -43,6 +43,19 @@ Then use the slash commands:
 Each per-phase command starts with `set_phase("pN")` so only that phase's tools
 are visible; `/audit` orchestrates the whole sequence.
 
+**Start every audit from the engagement source.** An audit begins from a
+**bounty competition link** (the contest/bounty page on Cantina / Code4rena /
+Sherlock / Immunefi / CodeHawks), a **GitHub repo link**, or both — so
+`/audit` (and `/scope`) accept `<competition-link>`, `<github-link>`, or
+`<competition-link> <github-link>`. Given only a competition link, fetch the
+page (the `fetch` / web-search MCP servers) to read the in-scope repository and
+clone it; given only a repo link, clone it directly. Record what you have with
+the Phase-0.0 `engagement_source` tool (CLI `engagement-source`) — at least one
+link is required: it detects the platform from the competition URL and writes a
+`source` block into `scope.json`. `scope_recon` preserves that block, and
+`intake` surfaces both URLs in its questionnaire, so the provenance of *how* the
+target was found travels with the audit.
+
 **Cross-cutting commands** (not tied to one phase):
 
 | Command | What it does |
@@ -74,8 +87,8 @@ slash commands intentionally name only the load-bearing tools.
 
 ## Working with the tool surface
 
-- **194 MCP tools + 196 core CLI subcommands** (plus per-ecosystem pack
-  subcommands; 349 counting packs). Don't enumerate them — pick by phase.
+- **195 MCP tools + 197 core CLI subcommands** (plus per-ecosystem pack
+  subcommands; 350 counting packs). Don't enumerate them — pick by phase.
   Every source-level detector is a `*_scan` MCP tool / `*-scan` CLI subcommand
   that folds into `p3_automated_triage/static-analysis.json`; `scan_all` runs
   them all at once.

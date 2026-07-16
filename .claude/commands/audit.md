@@ -1,12 +1,20 @@
 ---
-description: Run a full smart-contract audit (phases 0-9) on a target repo via the audit-core MCP tools
-argument-hint: <path-to-target-repo>
+description: Run a full smart-contract audit (phases 0-9) via the audit-core MCP tools — start from a bounty competition link and/or a GitHub repo link
+argument-hint: <competition-link | github-link> [github-link]
 ---
 
 You are an expert smart-contract security auditor driving the **audit-core** pipeline through its MCP tools (the `audit-core` MCP server must be connected — see `.mcp.json`). Orchestrate a full audit of the target below, making adaptive decisions between phases based on what each phase reveals.
 
-**Target repo:** $ARGUMENTS
-(If empty, ask the user for the target path before starting. Default output dir: `audit-output/`.)
+**Arguments:** $ARGUMENTS
+(If empty, ask the user for a bounty competition link and/or a GitHub repo link before starting. Default output dir: `audit-output/`.)
+
+**Start from the engagement source.** Classify each argument by what it is, then establish the target:
+
+- **`/audit <competition-link>`** — a bounty competition page (host is `cantina.xyz`, `code4rena.com`, `sherlock.xyz`, `immunefi.com`, `codehawks.cyfrin.io`, …). Fetch the page (the `fetch` / web-search MCP tools) to read the in-scope repository and clone it. `competition_url` = the link; `repo_url` = the repo you resolved (omit if the page exposes none yet).
+- **`/audit <github-link>`** — a `github.com` repo URL. Clone it directly; there is no competition page. `repo_url` = the link; leave `competition_url` empty.
+- **`/audit <competition-link> <github-link>`** — both given. Use each directly; still fetch the competition page for scope/severity context, but don't re-derive the repo. (A local path is also accepted for either — treat it as the already-cloned target.)
+
+Then record what you have up front with `engagement_source(repo, competition_url=…, repo_url=…)` — at least one of the two links is required — so `scope.json` carries a `source` block (platform auto-detected from the competition URL).
 
 Any single phase can also be run on its own via its command: `/scope` (0), `/fingerprint` (1), `/threat-model` (2), `/triage` (3), `/review` (4), `/dynamic` (5), `/exploit` (6), `/severity` (7), `/report` (8), `/remediate` (9), `/monitor` (10). This command orchestrates all of them end-to-end.
 
@@ -14,7 +22,7 @@ Any single phase can also be run on its own via its command: `/scope` (0), `/fin
 
 Execute phases 0→9 in order. **Before each phase, call `set_phase("pN")`** (e.g. `set_phase("p1")`) to keep only that phase's tools visible; in triage, `set_phase("p3")` gives the orchestration tools (`scan_all` runs every scanner), and `set_phase("p3-scan:core")` etc. exposes individual scanners only if you need a targeted re-run. **After each tool call, read the resulting JSON artifact under `audit-output/<phase>/` and summarise the key findings before proceeding.** Adapt the pipeline to what you discover — route later tools by protocol category, upgrade model, ERCs detected, and risk-cluster distribution. Every tool degrades gracefully when an external binary is missing; note skipped tools, don't stop.
 
-- **Phase 0 — Scoping:** `scope_recon`, `provenance_check`, `target_profile` → read `p0_scoping/*.json`. If provenance shows integrity issues, **stop and alert the user** before continuing.
+- **Phase 0 — Scoping:** `engagement_source` (record the bounty competition + resolved repo link — see "Start from the engagement source" above), then `scope_recon`, `provenance_check`, `target_profile` → read `p0_scoping/*.json`. If provenance shows integrity issues, **stop and alert the user** before continuing.
 - **Phase 1 — Fingerprinting:** `environment_setup`, `surface_scan`, `skeleton` (read `p1_fingerprinting/skeleton.md` — the token-cheap signature-level view of the whole codebase to orient on before opening full contracts), then route by `protocolCategory`/`upgradeModel` — `control_plane_scan`, `value_flow_scan`, `dependency_scan`, `token_compatibility_matrix`, `read_only_reentrancy`, `erc_compliance`, `graph_analysis` → read `p1_fingerprinting/*.json`.
 - **Phase 2 — Threat modeling:** `trust_boundaries`, `threat_tooling`, `spec_reconstruction` (invariants), `scenario_harness_generator`, `threat_outputs` → read `p2_threat_modeling/*.json`.
 - **Phase 3 — Automated triage:** run the static analyzers + the source-level `*-scan` producers (e.g. `oracle_scan`, `reentrancy`, `access_scan`, `arithmetic_scan`, or `scan_all`) and fold into `p3_automated_triage/static-analysis.json`. **Delegate deep triage to the `triage-analyst` subagent.**

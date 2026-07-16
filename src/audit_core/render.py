@@ -119,6 +119,16 @@ def _render_scope(d: dict) -> str:
     if any(kvs):
         parts.append("\n".join(k for k in kvs if k))
 
+    source = d.get("source", {}) or {}
+    src_kvs = [
+        _kv("Competition", source.get("competitionUrl")),
+        _kv("Platform", source.get("platform")),
+        _kv("Repository", source.get("repositoryUrl")),
+    ]
+    if any(src_kvs):
+        parts.append(_h2("Engagement Source"))
+        parts.append("\n".join(k for k in src_kvs if k))
+
     parts.append(f"\n**Commit:** {_code(target.get('commit', ''))}")
     parts.append(f"**Branch:** {_code(target.get('branch', ''))}")
     parts.append(f"**Framework:** {target.get('framework', '')}")

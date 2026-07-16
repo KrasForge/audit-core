@@ -158,7 +158,7 @@ install first, then a bare `mcp>=1.0.0`).
 `permissions.allow` pre-authorizes the whole audit tool surface so a multi-phase
 run isn't interrupted by permission prompts (`deny` is empty). Three groups:
 
-1. **audit-core MCP tools** — `mcp__audit-core__*` (all 194 pipeline tools).
+1. **audit-core MCP tools** — `mcp__audit-core__*` (all 195 pipeline tools).
 2. **External data-source servers** — `mcp__fetch__*`, `mcp__selectors__*`,
    `mcp__evm__*`, `mcp__context7__*`, `mcp__duckduckgo__*`, `mcp__blockscout__*`,
    `mcp__etherscan__*`, `mcp__github__*` (matching the `.mcp.json` servers).
@@ -271,8 +271,8 @@ Declared under `[project.scripts]` — installed onto `PATH` by `pip install -e 
 
 | Script | Entry point | What it is |
 |---|---|---|
-| `audit-core` | `audit_core.cli:main` | The CLI (196 core subcommands) |
-| `audit-core-mcp` | `audit_core.mcp_server:main` | The MCP server (194 tools) |
+| `audit-core` | `audit_core.cli:main` | The CLI (197 core subcommands) |
+| `audit-core-mcp` | `audit_core.mcp_server:main` | The MCP server (195 tools) |
 
 Config for the dev tools also lives in `pyproject.toml`: `[tool.pytest.ini_options]`
 (`testpaths = ["tests"]`), `[tool.coverage.report]` (`fail_under = 85`),

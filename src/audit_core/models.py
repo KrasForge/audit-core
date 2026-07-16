@@ -103,8 +103,27 @@ class KnownIssueEntry:
 
 
 @dataclass
+class EngagementSource:
+    """Where the engagement came from — the entry point of an audit.
+
+    An audit often begins from a bug-bounty / contest *competition page*
+    (Cantina, Code4rena, Sherlock, Immunefi, CodeHawks) rather than a repo you
+    already have in hand. This records that competition link and, once resolved,
+    the GitHub repository it points at — so scope.json carries the provenance of
+    *how* the target was found. ``repositoryUrl`` stays empty until the repo link
+    is available ("get the competition link, then, if available, the repo link").
+    """
+
+    competitionUrl: str = ""   # the bounty/contest page URL (the entry point)
+    # cantina | code4rena | sherlock | immunefi | codehawks | hackenproof | ""
+    platform: str = ""
+    repositoryUrl: str = ""    # GitHub repo link resolved from the page (if any)
+
+
+@dataclass
 class ScopeArtefact(_Artefact):
     engagement: EngagementMeta = field(default_factory=EngagementMeta)
+    source: EngagementSource = field(default_factory=EngagementSource)
     target: TargetRepo = field(default_factory=TargetRepo)
     inScope: list[str] = field(default_factory=list)
     outOfScope: list[str] = field(default_factory=list)

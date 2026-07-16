@@ -6,6 +6,11 @@
     "startDate": "",
     "endDate": ""
   },
+  "source": {
+    "competitionUrl": "",
+    "platform": "",
+    "repositoryUrl": ""
+  },
   "target": {
     "repository": "",
     "commit": "",

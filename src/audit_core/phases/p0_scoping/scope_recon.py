@@ -16,6 +16,7 @@ import re
 from pathlib import Path
 
 from audit_core.models import (
+    EngagementSource,
     KnownIssueEntry,
     PreviousAuditEntry,
     ScopeArtefact,
@@ -580,8 +581,53 @@ def run_scope_recon(
     if known:
         _log(f"known issues: {len(known)} acknowledged findings")
 
+    # ── preserve the engagement source ──────────────────────────────────
+    # scope_recon rebuilds scope.json from repo metadata, so without this a
+    # ``source`` block recorded "at the start" by an earlier engagement_source
+    # step (the bounty competition + resolved repo link) would be clobbered.
+    _merge_prior_source(scope, output_dir)
+
     _log("done")
     return scope
+
+
+def _merge_prior_source(scope: ScopeArtefact, output_dir: Path | None) -> None:
+    """Carry an ``engagement_source`` block forward from an existing scope.json.
+
+    Reads the scope.json already present in ``output_dir`` (if any) and, when it
+    carries a non-empty ``source``, copies it onto the freshly-built scope,
+    back-filling ``engagement.platform`` / ``target.repository`` only when those
+    were not derived from the repo. A missing / malformed file is a no-op.
+    """
+    if output_dir is None:
+        return
+    prior_path = output_dir / "scope.json"
+    if not prior_path.is_file():
+        return
+    try:
+        prior = json.loads(prior_path.read_text())
+    except (json.JSONDecodeError, OSError):
+        return
+    src = prior.get("source") if isinstance(prior, dict) else None
+    if not isinstance(src, dict):
+        return
+
+    def _s(value: object) -> str:
+        return value.strip() if isinstance(value, str) else ""
+
+    competition = _s(src.get("competitionUrl"))
+    platform = _s(src.get("platform"))
+    repo_url = _s(src.get("repositoryUrl"))
+    if not (competition or platform or repo_url):
+        return
+
+    scope.source = EngagementSource(
+        competitionUrl=competition, platform=platform, repositoryUrl=repo_url,
+    )
+    if platform and not scope.engagement.platform:
+        scope.engagement.platform = platform
+    if repo_url and not scope.target.repository:
+        scope.target.repository = repo_url
 
 
 def _detect_upgrade_model(repo: Path) -> str:

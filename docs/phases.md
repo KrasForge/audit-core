@@ -35,8 +35,8 @@ complete tool/artifact set, subagent team, and gotchas:
 [p10 Monitoring](phases/p10-monitoring.md).
 
 The framework makes **no LLM API calls** — the agent (you) is the reasoning layer that
-sequences the tools and interprets the artifacts. The surface is large: **194 MCP tools**
-and **196 core CLI subcommands** (349 with the 11 non-EVM packs), including **58
+sequences the tools and interprets the artifacts. The surface is large: **195 MCP tools**
+and **197 core CLI subcommands** (350 with the 11 non-EVM packs), including **58
 source-level `*_scan` detectors**. Don't enumerate it — pick by phase.
 
 ## Reading conventions
@@ -84,6 +84,7 @@ the source.
 
 | Tool | What it does |
 |---|---|
+| `engagement_source` | Bounty competition link + resolved GitHub repo → `scope.json` (`source` block); auto-detects the platform |
 | `scope_recon` | Framework, contracts, dependencies, upgrade model → `scope.json` |
 | `provenance_check` | Commit integrity, submodule pinning, build reproducibility, deployed-bytecode match → `provenance.json` |
 | `target_profile` | Protocol type, attacker objectives, in/out-of-scope selection → `target-profile.json` |
