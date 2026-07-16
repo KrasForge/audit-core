@@ -6,7 +6,7 @@ Call `set_phase("p3")` first. **Run every tool below whose precondition the targ
 
 > **p3 is the one fat phase.** `scan_all` runs *every* `*_scan` detector in one shot — across the **core** scanners below **and** the three specialized subphase skills (`p3-triage-erc`, `p3-triage-aa`, `p3-triage-crypto`). **Default to `scan_all`.** This checklist lists the orchestration tools + the `p3-scan:core` detectors; the specialized domains are gated into `p3-scan:{erc,aa,crypto}` and detailed in their subphase skills. Drop into a single group only for a targeted re-run.
 
-## MCP tools (40)
+## MCP tools (42)
 
 - [ ] `access_scan` — Phase 3.1.9 — Access control (unprotected init, tx.origin auth, unguarded setters).
 - [ ] `accrual_scan` — Phase 3.1.53 — Stale reward/interest accumulator ("sync before mutate"). Fingerprint-gated to files that define both an accumulator and a sync routine: flags a stake/deposit/withdraw/unstake (MasterChef accRewardPerShare / Synthetix rewardPerTokenStored) or borrow/repay/redeem/liquidate (Compound-fork borrowIndex / exchangeRateStored) path that mutates balances without an updatePool/updateReward/accrueInterest modifier or a sync call before the mutation, so rewards/debt price against a stale accumulator. emergencyWithdraw and sync-first paths are silent.
@@ -42,8 +42,10 @@ Call `set_phase("p3")` first. **Run every tool below whose precondition the targ
 - [ ] `scan_all` — Phase 3.1.26 — Run every source-level detector pass and merge into static-analysis.json.
 - [ ] `selfdestruct_scan` — Phase 3.1.51 — EIP-6780 SELFDESTRUCT semantics. After Dencun, SELFDESTRUCT only deletes code/storage when it runs in the same transaction as contract creation; otherwise it just forwards the ETH balance. Flags a source-level selfdestruct/suicide reachable outside a constructor and tiers it: selfdestruct-removal-reliance (kill-switch / state-reset that no longer disables the contract or wipes storage), selfdestruct-redeploy-reliance (CREATE2 destroy-then-redeploy-different-code, now broken), and deprecated-selfdestruct (still forwards balance but no longer removes the contract). Constructor-time self-destruction is EIP-6780-safe and not flagged. Source-level companion to the bytecode metamorphic detector.
 - [ ] `slippage_scan` — Phase 3.1.12a — spoofable slippage bound (non-zero minimum-out computed in-tx from a manipulable spot/preview read — getAmountsOut / slot0 / previewRedeem / convertToAssets — instead of a caller parameter or oracle/TWAP).
+- [ ] `spec_conformance_scan` — Phase 3.1.59 — Spec-conformance seeds: NatSpec-vs-code access contradictions (doc says "owner" but the code enforces a different role — the intent-divergence bug class) and TODO/FIXME markers stating an unmet requirement. Advisory review seeds (not in scan_all); each is a locus to verify against the intended policy.
 - [ ] `standard_static_analyzers` — Phase 3.1 — Static analysis: standard analyzers + custom patterns + bytecode + visualization.
 - [ ] `storage_scan` — Phase 3.1.24 — Storage / memory safety (delete-mapping no-op, uninitialized pointer).
+- [ ] `stuck_value_scan` — Phase 3.1.58 — Value sink with no drain: value-holding storage credited but with no reachable outflow (no decrement/reset/delete/transfer), so recoverable value is permanently locked. Negative-space bug — the defect is the ABSENT withdrawal. Emitted low-confidence (confirm recoverability vs intentional burn).
 - [ ] `triage_workflow` — Phase 3.2 — Full triage pipeline: workflow → cross-ref → FP classification → output.
 - [ ] `unicode_scan` — Phase 3.1.30 — Unicode source safety (Trojan Source bidi controls, invisible characters).
 - [ ] `validation_scan` — Phase 3.1.19 — Input validation (missing zero-address checks, unbounded approvals).

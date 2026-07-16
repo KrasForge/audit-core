@@ -272,6 +272,18 @@ when it *defines both* an accumulator identifier and a sync routine. `emergencyW
 internal `_deposit` does the mutation) and the reward-*claim* half (`getReward`
 paying out without settling `rewards[account]`).
 
+**`stuck_value_scan`** — tag `stuck-value`. The *negative-space* "sink with no
+drain" class: value-holding storage (an accrued reward/fee/escrow/owed mapping)
+that is credited (incremented) but has **no reachable outflow** anywhere in the
+contract — no decrement, no `= 0` reset, no `delete`, and no transfer/mint
+statement that spends it — so recoverable value is permanently locked (LEND H-2:
+`protocolReward` accrues but no withdrawal function exists).
+`value-sink-no-drain` (M, low-confidence).
+Deliberately conservative: **any** sign of egress silences the finding, and pure
+rate accumulators (`accRewardPerShare`/`rewardPerToken`/indices) are excluded as
+monotonic-by-design. Because a deliberate burn/donation looks identical without
+an intent signal, findings are emitted low-confidence — "confirm recoverability".
+
 ## Signatures & permits
 
 **`permit_scan`** — tag `permit`. Permit2 + EIP-2612 (relayable bearer signatures).
@@ -644,6 +656,22 @@ critical/high triage).
 scans); `process-defect-36.6` (I) — missing NatSpec on public/external interfaces (from
 this module's own source parse). Wiring that turns observations the pipeline already made
 into explicit findings.
+
+**`spec_conformance_scan`** — *standalone (advisory review seeds)*, tag
+`spec-conformance`. The hardest bug class: code internally consistent but wrong
+relative to *intent*. Surfaces two deterministic seeds into the review queue.
+`natspec-access-contradiction` (M/M) — a function whose NatSpec ascribes control
+to one authority ("Allows the **owner** to…") while the code enforces a
+*different* explicit one (`onlyRole(MANAGER_ROLE)`); doc and code disagree about
+who may call it (Karak F-002). Only fires when **both** sides name an authority
+and they conflict — an unprotected function (access_scan's job) and a bare
+descriptive mention ("returns the owner's balance") stay quiet, and the claimed
+caller is bound to the access phrase so "allows the owner to change the manager"
+claims *owner*, not manager. `spec-todo-marker` (I/L) — a `TODO`/`FIXME`/`BUG`
+comment stating an unmet requirement ("TODO: make the more recent snapshot
+compulsory" — Karak F-006), scoped to requirement words so cosmetic TODOs stay
+quiet. Kept out of `scan_all` (leads for a spec-conformance review, not confirmed
+vulnerabilities).
 
 ---
 

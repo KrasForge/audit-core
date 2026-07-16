@@ -379,7 +379,8 @@ the detector registry.
 
 **Oracle, MEV & value accounting:**
 `oracle-scan` · `oracle-guard-scan` · `mev-scan` · `slippage-scan` ·
-`balance-scan` · `ethvalue-scan` · `accrual-scan` · `attested-settlement-scan`
+`balance-scan` · `ethvalue-scan` · `accrual-scan` · `attested-settlement-scan` ·
+`stuck-value-scan`
 
 **Storage, EVM semantics & compiler:**
 `storage-scan` · `encoding-scan` · `transient-scan` · `selfdestruct-scan` ·
@@ -388,6 +389,9 @@ the detector registry.
 
 **Upgradeability & governance:**
 `proxy-scan` · `checkpoint-scan` · `governance-scan`
+
+**Spec conformance (advisory, not in `scan_all`):**
+`spec-conformance-scan`
 
 **Token / vault / permit standards (`p3-scan:erc`):**
 `erc20-scan` · `erc3009-scan` · `token-scan` · `token-standard-scan` ·

@@ -1,0 +1,246 @@
+"""Phase 3 - Stuck-value ("sink with no drain") pass.
+
+A *negative-space* bug: the defect is the **absence** of a required mechanism.
+Value-holding storage — a `protocolReward` / accrued-fee / escrow / owed mapping
+— is credited (incremented) but there is **no reachable outflow**: no decrement,
+no reset, no `delete`, and no external transfer that spends it. The funds are
+permanently stuck. Every other phase reads code that *exists*; there is nothing
+to read for an absent withdrawal function, so this class leaves no trace for a
+code-reader or a present-code detector — it must be found by predicting the
+egress that *should* exist for each value sink and flagging the gap.
+
+Deliberately conservative (zero-false-positive discipline): a candidate is
+silenced by ANY sign of egress anywhere in the source — a `-=`, a `= 0` reset, a
+`delete`, or the variable appearing in a transfer/mint statement — and pure
+rate accumulators (`accRewardPerShare`, `rewardPerToken`, indices) are excluded
+because they are monotonic by design, not recoverable balances. A surviving
+finding is a *suspicious sink* (confidence low): "credited but no drain — confirm
+recoverability", since an intentional burn / permanent donation looks identical
+without the intent signal. Folds into triage. (#1980)
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+
+from ._solparse import line_of as _line_of
+from ._solparse import strip_noncode
+
+# A state variable whose name marks it as holding *recoverable, credited* value.
+# Deliberately narrow — a bare "balance" is too broad (balances are almost always
+# transferable) — so an accrual / ownership qualifier is required.
+_VALUE_NAME_RE = re.compile(
+    r"reward|fee|accru|owed|pending|unclaimed|escrow|payout|refund|earned"
+    r"|redeemable|withdrawable|claimable|dividend|revenue|proceeds|deposits?\b"
+    r"|reserve",
+    re.IGNORECASE,
+)
+
+# Rate / index accumulators are monotonic by design and never "drained" — they
+# are a per-share/per-token growth number, not a balance. Excluded so the
+# MasterChef / Synthetix accumulator pattern is not mis-flagged.
+_ACCUMULATOR_RE = re.compile(
+    r"per_?share|per_?token|per_?sec|index|cumulative|growth|\brate\b"
+    r"|acc\w*(?:share|token)",
+    re.IGNORECASE,
+)
+
+# A ``mapping( ... => uintN )[)…] [visibility] NAME ;`` declaration — mappings are
+# always state variables, so no local-vs-state disambiguation is needed. The
+# value type must be a uint (it holds value). Nested mappings are allowed (the
+# inner ``=> uint`` matches; trailing ``)`` are consumed before the name).
+_MAPPING_DECL_RE = re.compile(
+    r"\bmapping\s*\([^;{}]*?=>\s*uint\d*\s*\)[\s)]*"
+    r"(?:public|private|internal|external)?\s*(\w+)\s*;",
+)
+
+# A scalar ``uintN <visibility> NAME ;`` state variable. The explicit visibility
+# keyword is what distinguishes a state variable from a local (locals never carry
+# one), keeping the pass off in-function temporaries.
+_SCALAR_DECL_RE = re.compile(
+    r"\buint\d*\s+(?:public|private|internal)\s+(?:immutable\s+|constant\s+)?"
+    r"(\w+)\s*(?:=[^;]*)?;",
+)
+
+# Tokens that mean value is leaving via this variable — its presence in a
+# statement referencing the variable is treated as a drain (conservative).
+_TRANSFER_RE = re.compile(
+    r"\btransfer\b|\btransferFrom\b|\bsafeTransfer\b|\bsafeTransferFrom\b"
+    r"|\bsend\b|\bsendValue\b|\bcall\s*\{|\b_mint\b|\bmint\b|\bwithdraw",
+)
+
+
+@dataclass(frozen=True)
+class StuckValueIssue:
+    """A value sink that is credited but has no reachable outflow."""
+
+    shape: str      # "value-sink-no-drain"
+    file: str
+    line: int
+    snippet: str
+    rationale: str
+
+    def to_dict(self) -> dict:
+        return {
+            "shape": self.shape,
+            "file": self.file,
+            "line": self.line,
+            "snippet": self.snippet,
+            "rationale": self.rationale,
+        }
+
+
+def _statements(text: str) -> list[str]:
+    """Rough split into statements on ``;`` — enough for per-statement checks."""
+    return text.split(";")
+
+
+def _has_inflow(text: str, name: str) -> bool:
+    """True when *name* is credited (incremented) somewhere."""
+    n = re.escape(name)
+    idx = r"(?:\[[^\]]*\])*"  # optional mapping index(es)
+    if re.search(rf"\b{n}{idx}\s*\+=", text):
+        return True
+    # name = <expr containing name> + <expr>  (manual increment)
+    if re.search(rf"\b{n}{idx}\s*=\s*[^;]*\b{n}\b[^;]*\+", text):
+        return True
+    return False
+
+
+def _has_egress(text: str, name: str) -> bool:
+    """True when value can leave *name* — decrement, reset, delete, or transfer.
+
+    Deliberately broad so the deliberately-recoverable shape stays quiet: ANY of
+    these silences the finding.
+    """
+    n = re.escape(name)
+    idx = r"(?:\[[^\]]*\])*"
+    # decrement
+    if re.search(rf"\b{n}{idx}\s*-=", text):
+        return True
+    # subtract-reassign: name = <...name...> - <...>
+    if re.search(rf"\b{n}{idx}\s*=\s*[^;]*\b{n}\b[^;]*-", text):
+        return True
+    # reset to zero
+    if re.search(rf"\b{n}{idx}\s*=\s*0\b", text):
+        return True
+    # delete
+    if re.search(rf"\bdelete\s+{n}\b", text):
+        return True
+    # the variable appears in a statement that also transfers/mints/withdraws —
+    # treat as a (possible) drain rather than risk a false positive.
+    for stmt in _statements(text):
+        if re.search(rf"\b{n}\b", stmt) and _TRANSFER_RE.search(stmt):
+            return True
+    return False
+
+
+def _candidate_names(text: str) -> list[str]:
+    """Value-holding state-variable names worth checking for a missing drain."""
+    names: list[str] = []
+    seen: set[str] = set()
+    for rx in (_MAPPING_DECL_RE, _SCALAR_DECL_RE):
+        for m in rx.finditer(text):
+            name = m.group(1)
+            if name in seen:
+                continue
+            if _ACCUMULATOR_RE.search(name):
+                continue  # rate/index accumulator, not a balance
+            if not _VALUE_NAME_RE.search(name):
+                continue
+            seen.add(name)
+            names.append(name)
+    return names
+
+
+def find_stuck_value_issues(sources: list[tuple[str, str]]) -> list[StuckValueIssue]:
+    """Return every value-sink-with-no-drain across the given ``(path, text)`` sources.
+
+    Graceful-degradation house rule: coerce + guard every access — never crash
+    on ``None``, a non-``str`` body, or an otherwise malformed upstream row.
+    """
+    issues: list[StuckValueIssue] = []
+    for entry in sources or ():
+        if not isinstance(entry, (tuple, list)) or len(entry) != 2:
+            continue  # malformed row — skip, never crash
+        path, text = entry
+        if not isinstance(text, str):
+            continue
+        # strip_noncode blanks comments/strings in place (length- and
+        # line-number-preserving) so a match inside a comment/string is never
+        # mistaken for live code.
+        text = strip_noncode(text)
+        for name in _candidate_names(text):
+            # A credited sink with no reachable outflow anywhere in this file.
+            if not _has_inflow(text, name):
+                continue
+            if _has_egress(text, name):
+                continue
+            decl = _MAPPING_DECL_RE.search(text) or _SCALAR_DECL_RE.search(text)
+            # anchor at the variable's own declaration
+            m = re.search(rf"\b\w[\w\s()=>,]*\b{re.escape(name)}\s*;", text)
+            line = _line_of(text, m.start()) if m else (
+                _line_of(text, decl.start()) if decl else 1)
+            issues.append(StuckValueIssue(
+                shape="value-sink-no-drain",
+                file=path,
+                line=line,
+                snippet=name,
+                rationale=(
+                    f"'{name}' is credited (incremented) but has no reachable "
+                    f"outflow in this contract — no decrement, reset, delete, or "
+                    f"transfer that spends it. If the credited value is meant to "
+                    f"be recoverable this is a permanent fund lock; confirm "
+                    f"recoverability (a deliberate burn/donation looks identical)."
+                ),
+            ))
+    return issues
+
+
+# -- static-analysis output --------------------------------------------------
+
+from dataclasses import asdict  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+from audit_core.models import (  # noqa: E402
+    StaticAnalysis,
+    StaticAnalysisFinding,
+    StaticAnalysisRun,
+)
+
+_TAG = "stuck-value"
+# shape -> (severity, confidence). Severity is lower-case; the runner normalises
+# it downstream. Confidence is LOW: this is a suspicious sink pending an intent
+# signal (a recoverable sink is a permanent-freeze bug; a burn/donation is fine).
+_META: dict[str, tuple[str, str]] = {
+    "value-sink-no-drain": ("medium", "low"),
+}
+
+
+def scan_findings(sources: list[tuple[str, str]]) -> list[StaticAnalysisFinding]:
+    out: list[StaticAnalysisFinding] = []
+    for issue in find_stuck_value_issues(sources):
+        sev, conf = _META.get(issue.shape, ("medium", "low"))
+        out.append(StaticAnalysisFinding(
+            detector=issue.shape, severity=sev, file=issue.file, line=issue.line,
+            description=f"[{_TAG}] {issue.rationale}", confidence=conf))
+    return out
+
+
+def scan_repo(repo: Path) -> list[StaticAnalysisFinding]:
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+
+    return scan_findings(gather_sources(Path(repo)))
+
+
+def fold_into_static_analysis(
+    existing: dict | None, findings: list[StaticAnalysisFinding],
+) -> dict:
+    data = dict(existing) if existing else StaticAnalysis().to_dict()
+    runs = list(data.get("runs") or [])
+    runs.append(asdict(StaticAnalysisRun(
+        tool="stuck-value-scan", command="audit-core stuck-value-scan",
+        pathFilters=[], findings=findings)))
+    data["runs"] = runs
+    return data
