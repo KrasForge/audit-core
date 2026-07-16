@@ -652,6 +652,22 @@ scans); `process-defect-36.6` (I) — missing NatSpec on public/external interfa
 this module's own source parse). Wiring that turns observations the pipeline already made
 into explicit findings.
 
+**`spec_conformance_scan`** — *standalone (advisory review seeds)*, tag
+`spec-conformance`. The hardest bug class: code internally consistent but wrong
+relative to *intent*. Surfaces two deterministic seeds into the review queue.
+`natspec-access-contradiction` (M/M) — a function whose NatSpec ascribes control
+to one authority ("Allows the **owner** to…") while the code enforces a
+*different* explicit one (`onlyRole(MANAGER_ROLE)`); doc and code disagree about
+who may call it (Karak F-002). Only fires when **both** sides name an authority
+and they conflict — an unprotected function (access_scan's job) and a bare
+descriptive mention ("returns the owner's balance") stay quiet, and the claimed
+caller is bound to the access phrase so "allows the owner to change the manager"
+claims *owner*, not manager. `spec-todo-marker` (I/L) — a `TODO`/`FIXME`/`BUG`
+comment stating an unmet requirement ("TODO: make the more recent snapshot
+compulsory" — Karak F-006), scoped to requirement words so cosmetic TODOs stay
+quiet. Kept out of `scan_all` (leads for a spec-conformance review, not confirmed
+vulnerabilities).
+
 ---
 
 ## Running detectors

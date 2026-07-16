@@ -390,6 +390,9 @@ the detector registry.
 **Upgradeability & governance:**
 `proxy-scan` · `checkpoint-scan` · `governance-scan`
 
+**Spec conformance (advisory, not in `scan_all`):**
+`spec-conformance-scan`
+
 **Token / vault / permit standards (`p3-scan:erc`):**
 `erc20-scan` · `erc3009-scan` · `token-scan` · `token-standard-scan` ·
 `nft-scan` · `vault-scan` · `async-vault-scan` · `permit-scan` · `xerc20-scan`

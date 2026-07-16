@@ -5441,6 +5441,8 @@ _SCAN_SPECS: tuple[tuple[str, tuple[str, ...], str, str, str], ...] = (
      'audit_core.phases.p3_automated_triage.selfdestruct_scan', 'selfdestruct-scan'),
     ('slippage-scan', (), 'Phase 3.1.12a — spoofable slippage bound: a swap whose non-zero minimum-out is computed in-tx from a manipulable spot/preview read (getAmountsOut / slot0 / previewRedeem / convertToAssets) rather than a caller parameter or oracle/TWAP, so a sandwich moves the bound with the pool → static-analysis.json',
      'audit_core.phases.p3_automated_triage.slippage_scan', 'slippage-scan'),
+    ('spec-conformance-scan', (), 'Phase 3.1.59 — spec-conformance seeds: a NatSpec-vs-code access contradiction (doc ascribes control to one authority — "Allows the owner to…" — while the code enforces a different one, onlyRole(MANAGER_ROLE)) and developer TODO/FIXME markers stating an unmet requirement. Advisory review seeds for the hardest bug class (intent divergence), NOT in scan_all → static-analysis.json',
+     'audit_core.phases.p3_automated_triage.spec_conformance_scan', 'spec-conformance-scan'),
     ('storage-scan', (), 'Phase 3.1.24 — storage / memory safety → static-analysis.json',
      'audit_core.phases.p3_automated_triage.storage_scan', 'storage-scan'),
     ('stuck-value-scan', (), 'Phase 3.1.58 — value sink with no drain: value-holding storage (accrued reward/fee/escrow mapping) credited (incremented) but with no reachable outflow — no decrement, reset, delete, or transfer that spends it, so recoverable value is permanently locked → static-analysis.json',
