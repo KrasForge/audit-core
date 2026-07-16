@@ -14,9 +14,14 @@ with a reason.  Every dismissal must have a documented reason.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from audit_core import chains
+from audit_core.phases.p3_automated_triage.triage_output import (
+    _as_list,
+    _coerce_fields,
+)
 from audit_core.models import (
     ConfirmedLead,
     DismissedItem,
@@ -252,7 +257,12 @@ def classify_static_fp(
         # callee. (#1850)
         if det_pattern == "unused-return" and not _unused_return_is_safe(combined):
             continue
-        if ctx_pattern and ctx_pattern not in combined:
+        # Match the context token on WORD BOUNDARIES, not as a raw substring: a
+        # rule keyed on "view" must not fire because the reasoning text contains
+        # "review"/"overview"/"preview", which would silently dismiss a real
+        # reentrancy-eth finding. (re-review of #1846)
+        if ctx_pattern and not re.search(
+                rf"\b{re.escape(ctx_pattern)}\b", combined):
             continue
         return fp_reason
     return None
@@ -288,8 +298,14 @@ def classify_context_fp(
         # ``unprotected-admin-function`` with an actor named ``admin`` must NOT
         # be dismissed as "admin-guarded". (#1850)
         if _is_access_control_detector(det_lower) and not _reports_missing_guard(det_lower):
-            # OnlyOwner / Ownable is explicit positive guard evidence.
-            if "onlyowner" in combined or "ownable" in combined:
+            # OnlyOwner / Ownable is explicit positive guard evidence — but only
+            # when it is not NEGATED: reasoning that says the function is
+            # "missing onlyOwner" / "unprotected" is describing the bug, not a
+            # guard, and must not be read as guard evidence. (re-review of #1850)
+            if (("onlyowner" in combined or "ownable" in combined)
+                    and not any(neg in combined for neg in (
+                        "no onlyowner", "missing onlyowner", "without onlyowner",
+                        "not restricted", "unprotected", "lacks", "no ownable"))):
                 return f"Access control finding with Ownable guard — auth model is '{auth}'"
             # An actor name alone is too weak (the detector often names the
             # unprotected function). Require an explicit access-control modifier
@@ -571,17 +587,25 @@ def run_fp_classification(
     flow_specs = tm.get("flowSpecs", [])
 
     # ── load existing triage ────────────────────────────────────────────
+    # Reconstruct defensively — a persisted triage.json may carry a present-but-
+    # null list, a non-dict item, or a version-drift field. Mirror the guards the
+    # sibling run_triage_output already applies so this CLI subcommand does not
+    # crash where the other one degrades cleanly. (re-review of #1851)
     confirmed_in = [
-        ConfirmedLead(**c) for c in triage.get("confirmedLeads", [])
+        ConfirmedLead(**_coerce_fields(ConfirmedLead, c))
+        for c in _as_list(triage.get("confirmedLeads")) if isinstance(c, dict)
     ]
     suspicious_in = [
-        SuspiciousItem(**s) for s in triage.get("suspicious", [])
+        SuspiciousItem(**_coerce_fields(SuspiciousItem, s))
+        for s in _as_list(triage.get("suspicious")) if isinstance(s, dict)
     ]
     dismissed_in = [
-        DismissedItem(**d) for d in triage.get("dismissed", [])
+        DismissedItem(**_coerce_fields(DismissedItem, d))
+        for d in _as_list(triage.get("dismissed")) if isinstance(d, dict)
     ]
     extra_in = [
-        ExtraReviewTarget(**e) for e in triage.get("extraReviewTargets", [])
+        ExtraReviewTarget(**_coerce_fields(ExtraReviewTarget, e))
+        for e in _as_list(triage.get("extraReviewTargets")) if isinstance(e, dict)
     ]
     notes_in = triage.get("notes", "")
 

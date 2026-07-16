@@ -319,9 +319,11 @@ def _bound_is_spoofable(
     # ``minOut = amtIn * r1 / r0`` form is, so run each identifier it reads
     # through the same one-hop resolver (an oracle-anchored arithmetic bound
     # resolves to a non-spot source and stays quiet).
-    if "(" not in expr:
-        return _rhs_is_spot(expr, text, lo, hi, funcs, 0, set())
-    return False
+    # Resolve the bound expression with the paren-tolerant resolver even when it
+    # contains a cast/call (`uint256(reserveIn) * ...`): the `if "(" not in expr`
+    # guard previously dropped every inline arithmetic min-out bound that used a
+    # cast, letting a spoofable spot-derived bound pass unflagged. (re-review)
+    return _rhs_is_spot(expr, text, lo, hi, funcs, 0, set())
 
 
 _POS_RATIONALE = (

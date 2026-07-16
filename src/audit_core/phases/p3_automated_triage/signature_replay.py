@@ -22,6 +22,10 @@ from dataclasses import dataclass
 from ._solparse import line_of as _line_of, strip_noncode
 
 _ECRECOVER_RE = re.compile(r"\becrecover\s*\(")
+# A comparison operator following a call, matched at an absolute offset with
+# unbounded leading whitespace — so a comparison wrapped onto the next line
+# (past a fixed-width window) is still detected. (re-review of #1902)
+_CMP_AFTER_RE = re.compile(r"\s*(?:==|!=)")
 _CHAINID_RE = re.compile(
     r"block\.chainid|chainid\s*\(\s*\)|CHAIN_?ID|getChainId|_chainId", re.IGNORECASE)
 _NONCE_RE = re.compile(r"\bnonce", re.IGNORECASE)
@@ -132,7 +136,7 @@ def _ecrecover_compared(body: str) -> bool:
     """
     for m in _ECRECOVER_RE.finditer(body):
         end = _skip_balanced(body, m.end() - 1)
-        if end != -1 and re.match(r"\s*(?:==|!=)", body[end:end + 6]):
+        if end != -1 and _CMP_AFTER_RE.match(body, end):
             return True
     return bool(re.search(r"(?:==|!=)\s*ecrecover\b", body))
 
@@ -166,7 +170,7 @@ def _call_result_compared(name: str, text: str) -> bool:
     esc = re.escape(name)
     for m in re.finditer(rf"\b{esc}\s*\(", text):
         end = _skip_balanced(text, m.end() - 1)
-        if end != -1 and re.match(r"\s*(?:==|!=)", text[end:end + 6]):
+        if end != -1 and _CMP_AFTER_RE.match(text, end):
             return True
     if re.search(rf"(?:==|!=)\s*{esc}\s*\(", text):
         return True
@@ -250,19 +254,24 @@ def find_signature_issues(sources: list[tuple[str, str]]) -> list[SignatureIssue
                     "signed digest omits the chain id; the signature is replayable "
                     "across forks and chains",
                 ))
-            if validated_helper:
-                continue
-            if not _NONCE_RE.search(body):
+            # A validated internal recover-helper delegates nonce/deadline to its
+            # public caller, so check those FILE-WIDE (where the caller lives)
+            # instead of the helper body — emitting only when the token is absent
+            # everywhere, not blanket-skipping (which hid a genuinely missing
+            # nonce/deadline). The unchecked-ecrecover check does not apply to the
+            # helper: the caller compares the returned signer. (re-review of #1902)
+            nd_scope = text if validated_helper else body
+            if not _NONCE_RE.search(nd_scope):
                 issues.append(SignatureIssue(
                     "missing-nonce", path, line, f"function {name}",
                     "signature verified without consuming a nonce; it is replayable",
                 ))
-            if not _DEADLINE_RE.search(body):
+            if not _DEADLINE_RE.search(nd_scope):
                 issues.append(SignatureIssue(
                     "missing-deadline", path, line, f"function {name}",
                     "signature verified without a deadline; validity is unbounded",
                 ))
-            if not _ecrecover_validated(body):
+            if not validated_helper and not _ecrecover_validated(body):
                 issues.append(SignatureIssue(
                     "unchecked-ecrecover", path, line, f"function {name}",
                     "ecrecover result is used without comparing it to an expected "

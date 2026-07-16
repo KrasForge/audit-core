@@ -404,6 +404,33 @@ def test_lhs_names_array_typed_declaration():
     assert _lhs_names("foo.bar") == ["foo"]             # member lvalue  -> base
 
 
+def test_lhs_names_indexed_member_write_taints_base():
+    # Regression: an indexed-member lvalue (`positions[id].amount`) debrackets to
+    # `positions .amount`, whose fabricated space must NOT be read as a two-token
+    # declaration — the base state var `positions` is what gets written, not the
+    # member `amount`. (re-review of the #1856 fix)
+    assert _lhs_names("positions[id].amount") == ["positions"]
+    assert _lhs_names("accounts[msg.sender].balance") == ["accounts"]
+    assert _lhs_names("x[i].y[j]") == ["x"]
+    # The #1856 declaration case must still resolve to the declared name.
+    assert _lhs_names("uint256[3] memory data") == ["data"]
+
+
+def test_struct_in_mapping_write_taint_reaches_state_sink():
+    # End-to-end: a tainted param written into a struct field of a mapping state
+    # var must reach the state-write sink (0 paths was the fix-introduced FN).
+    src = """
+    contract C {
+        struct Pos { uint256 amount; }
+        mapping(uint256 => Pos) public positions;
+        function set(uint256 id, uint256 amount) external {
+            positions[id].amount = amount;
+        }
+    }
+    """
+    assert reaches([("C.sol", src)], param("amount"), state_write_sink())
+
+
 def test_array_typed_decl_taint_reaches_sink():
     # End-to-end: taint threaded through an array-typed declaration reaches the
     # external call (would be a false negative before the _lhs_names fix).

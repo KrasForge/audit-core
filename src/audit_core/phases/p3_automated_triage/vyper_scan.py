@@ -80,7 +80,11 @@ def _uses_nonreentrant(text: str) -> bool:
     """Whether the source actually applies a ``@nonreentrant`` lock decorator,
     ignoring mentions inside ``#`` line comments (Vyper's comment syntax)."""
     for raw in text.splitlines():
-        if _NONREENTRANT_RE.search(raw.split("#", 1)[0]):
+        # `@nonreentrant` is a decorator: the comment-stripped line must START
+        # with it, so a docstring / string-literal / comment mention does not
+        # count as an applied lock. (re-review of #1879)
+        code = raw.split("#", 1)[0].lstrip()
+        if code.startswith("@nonreentrant") and _NONREENTRANT_RE.search(code):
             return True
     return False
 

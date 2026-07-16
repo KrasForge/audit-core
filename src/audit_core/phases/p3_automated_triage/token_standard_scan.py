@@ -157,6 +157,14 @@ _NON_MODIFIER_KW = frozenset({
     "public", "private", "external", "internal",
     "view", "pure", "payable", "virtual", "override",
 })
+# Modifiers that exist but do NOT gate the caller's authorization — a
+# reentrancy/pause/one-time-init guard is orthogonal to access control, so a
+# function carrying only one of these is still effectively ungated and must not
+# be treated as protected. (re-review of #1895)
+_NON_GATE_MODIFIERS = frozenset({
+    "nonReentrant", "nonreentrant", "whenNotPaused", "whenPaused",
+    "initializer", "reinitializer",
+})
 
 
 def _has_modifier_gate(sig: str) -> bool:
@@ -190,7 +198,7 @@ def _has_modifier_gate(sig: str) -> bool:
     # read as modifier names; any remaining non-keyword identifier is a modifier.
     tail = re.sub(r"\([^()]*\)", " ", tail)
     return any(
-        ident not in _NON_MODIFIER_KW
+        ident not in _NON_MODIFIER_KW and ident not in _NON_GATE_MODIFIERS
         for ident in re.findall(r"[A-Za-z_]\w*", tail))
 
 

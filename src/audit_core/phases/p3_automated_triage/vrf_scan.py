@@ -58,10 +58,19 @@ _REQUIRE_IF_RE = re.compile(r"\b(?:require|if)\s*\(")
 # ``requestRandomWords`` / ``requestRandomness`` is stored in a scalar state
 # variable and the contract keeps no request-id-keyed mapping. Only one request
 # can be in flight, so the callback need not re-bind on ``requestId``.
+# The store must be into a STATE variable (`s_requestId = request…`), anchored to
+# a statement boundary — a local declaration (`uint256 id = request…`, a type
+# keyword before the name) is not persistent state and does not make the consumer
+# single-outstanding. (re-review of #1904)
 _SCALAR_REQUEST_STORE_RE = re.compile(
-    r"\b\w+\s*=\s*[^;=]*\brequestRandom(?:Words|ness)\s*\(")
+    r"(?:^|[;{}])\s*\w+\s*=\s*[^;=]*\brequestRandom(?:Words|ness)\s*\(",
+    re.MULTILINE)
+# A request-id-keyed OR request-id-valued mapping (`uint256=>…` or `…=>uint256`)
+# tracks multiple outstanding requests, so the single-outstanding shortcut must
+# not apply. (re-review of #1904)
 _REQUEST_KEYED_MAPPING_RE = re.compile(
-    r"\bmapping\s*\(\s*(?:uint\d*|bytes32)\s*=>")
+    r"\bmapping\s*\(\s*(?:uint\d*|bytes32)\s*=>"
+    r"|\bmapping\s*\([^)]*=>\s*(?:uint\d*|bytes32)\b")
 
 
 @dataclass(frozen=True)

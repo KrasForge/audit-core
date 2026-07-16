@@ -20,9 +20,30 @@ _SAFE_HOOK_RE = re.compile(
 # increment/decrement / counter bump (`id++`, `--x`, `counter.increment()`).
 _STATE_WRITE_RE = re.compile(
     r"[-+]=|\+\+|--|\.increment\s*\(|\w+\s*\[[^\]]*\]\s*=(?!=)")
+
+
+def _call_args_end(body: str, open_paren: int) -> int:
+    """Index just past the ``)`` closing the call whose ``(`` is at *open_paren*
+    (or ``len(body)`` when unbalanced) — used to skip a call's own arguments."""
+    depth = 0
+    for i in range(open_paren, len(body)):
+        c = body[i]
+        if c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+    return len(body)
 _NONREENTRANT_RE = re.compile(r"nonReentrant", re.IGNORECASE)
 # A length-equality guard in either the `==` assertion or the `!=` revert form.
-_LENGTH_EQ_RE = re.compile(r"\.length\s*[!=]=|[!=]=\s*\w+\.length")
+# For the `!=` form the other operand must NOT be a numeric literal: a paired
+# length compare (`ids.length != amounts.length`, or `n != amounts.length` where
+# `n` holds a length) is a genuine guard, but `ids.length != 0` is an emptiness
+# check and must not count as one and hide a missing length check. (re #1892)
+_LENGTH_EQ_RE = re.compile(
+    r"\.length\s*==|==\s*\w+\.length"
+    r"|\.length\s*!=\s*[A-Za-z_]|!=\s*\w+\.length")
 _IDS_RE = re.compile(r"\bids\b")
 _AMOUNTS_RE = re.compile(r"\bamounts\b|\bvalues\b")
 
@@ -100,8 +121,14 @@ def find_nft_issues(sources: list[tuple[str, str]]) -> list[NftIssue]:
         for f in _functions(text):
             # 1. safe mint / transfer with a state write after the hook call
             hook = _SAFE_HOOK_RE.search(f.body)
+            # Search for the post-hook write from AFTER the call's own argument
+            # list — hook.end() lands just inside `_safeMint(`, so an increment
+            # in the args (`_safeMint(to, nextId++)`) is evaluated BEFORE the
+            # call and is not a write-after-hook; counting it was a false
+            # positive on the canonical inline-counter mint. (re-review of #1892)
             if (hook and not _NONREENTRANT_RE.search(f.mods)
-                    and _STATE_WRITE_RE.search(f.body, hook.end())):
+                    and _STATE_WRITE_RE.search(
+                        f.body, _call_args_end(f.body, hook.end() - 1))):
                 issues.append(NftIssue(
                     "erc721-safemint-reentrancy", path, f.line, f"function {f.name}",
                     "state is written after a safe mint / transfer; the "

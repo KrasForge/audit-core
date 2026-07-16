@@ -377,19 +377,24 @@ def _lhs_names(lhs: str) -> list[str]:
             if n:
                 names.append(n)
         return names
-    # Remove bracketed spans ([] array type, [N] size, [expr] index) so the
-    # remaining whitespace structure distinguishes a declaration from an
-    # indexed / member lvalue. Loop to also flatten nested indexing (`a[b[i]]`).
-    debr = lhs
-    while True:
-        stripped = re.sub(r"\[[^\[\]]*\]", " ", debr)
-        if stripped == debr:
-            break
-        debr = stripped
-    if len(debr.split()) >= 2:
-        # A declaration ``<type> [location] name`` — the name is the last
-        # identifier, even for array/bytes-typed decls (`uint256[] memory data`
-        # -> ``data``, not the ``uint256`` type keyword). (#1856)
+    # Distinguish a declaration (`<type> [location] name`, with genuine
+    # whitespace between its type/location/name) from an indexed / member lvalue
+    # (`positions[id].amount`, `bal[i]`, which has none). Gate on the ORIGINAL
+    # lhs's whitespace — NOT a debracketed copy: removing `[id]` fabricates a
+    # space (`positions .amount`) that would be miscounted as a two-token
+    # declaration, dropping the base name `positions` for the member `amount`
+    # and breaking taint into struct-in-mapping writes. (#1856 regression)
+    if len(lhs.split()) >= 2:
+        # A declaration — the name is the last identifier, even for array/bytes
+        # types (`uint256[] memory data` -> ``data``, not the ``uint256`` type
+        # keyword). Strip bracket spans first so a sized/array type does not
+        # contribute a dimension token. (#1856)
+        debr = lhs
+        while True:
+            stripped = re.sub(r"\[[^\[\]]*\]", " ", debr)
+            if stripped == debr:
+                break
+            debr = stripped
         ids = re.findall(r"\w+", debr)
         return [ids[-1]] if ids else []
     # A plain / indexed / member lvalue (`x`, `bal[i]`, `foo.bar`) — taint the

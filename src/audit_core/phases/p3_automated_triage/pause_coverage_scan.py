@@ -159,15 +159,18 @@ def _chain_moves_value(chain: list[_Func]) -> bool:
 
 
 def _chain_paused_guarded(chain: list[_Func]) -> bool:
-    return any(
+    # Path-sensitive: the chain is pause-covered only when EVERY value-moving
+    # function in it is itself guarded. A pause guard on a non-value helper must
+    # not suppress an unguarded value-moving entrypoint. (re-review of #1878)
+    return all(
         _PAUSE_MOD_RE.search(g.mods) or _PAUSE_BODY_RE.search(g.body)
-        for g in chain)
+        for g in chain if _VALUE_MOVE_RE.search(g.body))
 
 
 def _chain_privileged(chain: list[_Func]) -> bool:
-    return any(
+    return all(
         _AUTH_MOD_RE.search(g.mods) or _AUTH_BODY_RE.search(g.body)
-        for g in chain)
+        for g in chain if _VALUE_MOVE_RE.search(g.body))
 
 
 def find_pause_coverage_issues(

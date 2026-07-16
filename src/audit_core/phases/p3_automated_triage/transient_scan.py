@@ -141,6 +141,45 @@ def _tstores(body: str) -> list[tuple[str, str, int]]:
     return out
 
 
+_CONTRACT_HEADER_RE = re.compile(r"\b(?:contract|library|interface)\s+\w+[^{;]*\{")
+
+
+def _brace_end(text: str, brace: int) -> int:
+    """Absolute offset of the ``}`` matching the ``{`` at *brace*."""
+    depth, j = 0, brace
+    while j < len(text):
+        if text[j] == "{":
+            depth += 1
+        elif text[j] == "}":
+            depth -= 1
+            if depth == 0:
+                return j
+        j += 1
+    return len(text) - 1
+
+
+def _contract_clear_sets(text: str) -> list[tuple[int, int, set[str]]]:
+    """``(start, end, cleared-slots)`` per top-level contract/library body.
+
+    A ``tstore(slot, 0)`` only counts as an out-of-function reset within its OWN
+    contract — a clear in a *different* contract in the same file must not
+    suppress a genuine leak. (re-review of #1913)
+    """
+    spans: list[tuple[int, int, set[str]]] = []
+    for m in _CONTRACT_HEADER_RE.finditer(text):
+        brace = text.find("{", m.end() - 1)
+        if brace == -1:
+            continue
+        end = _brace_end(text, brace)
+        cleared = {
+            re.sub(r"\s+", "", slot)
+            for slot, value, _off in _tstores(text[brace:end + 1])
+            if value == "0"
+        }
+        spans.append((brace, end, cleared))
+    return spans
+
+
 def find_transient_issues(sources: list[tuple[str, str]]) -> list[TransientIssue]:
     """Flag transient-storage (EIP-1153) not-cleared-on-exit / double-count shapes."""
     issues: list[TransientIssue] = []
@@ -153,17 +192,23 @@ def find_transient_issues(sources: list[tuple[str, str]]) -> list[TransientIssue
         if not _SCOPE_RE.search(text):
             continue
 
-        # A `tstore(slot, 0)` anywhere in the file — including a sibling modifier
-        # or an internal `_clearLock()` helper, which are not scanned as
-        # `function` bodies — resets the slot before the tx ends. Collect those
-        # file-wide clears so the per-function pass does not flag a lock whose
-        # reset simply lives in a different body (the transient-lock modifier
-        # pattern).
+        # A `tstore(slot, 0)` in a sibling modifier / `_clearLock()` helper (not
+        # scanned as a `function` body) resets the slot before the tx ends. Those
+        # out-of-body clears are collected PER CONTRACT — a clear in a different
+        # contract in the same file must not suppress a genuine leak. Functions
+        # outside any detected contract fall back to the file-wide set.
+        contract_spans = _contract_clear_sets(text)
         file_cleared: set[str] = {
             re.sub(r"\s+", "", slot)
             for slot, value, _off in _tstores(text)
             if value == "0"
         }
+
+        def _cleared_for(off: int) -> set[str]:
+            for start, end, cleared in contract_spans:
+                if start <= off <= end:
+                    return cleared
+            return file_cleared
 
         for name, body, brace in _func_bodies(text):
             writes = _tstores(body)
@@ -184,8 +229,9 @@ def find_transient_issues(sources: list[tuple[str, str]]) -> list[TransientIssue
                 is_auth = bool(_AUTH_NAME_RE.search(key) or _AUTH_NAME_RE.search(name))
                 if key not in clear_pos:
                     # Cleared in a sibling modifier / helper (not this body) — the
-                    # slot is reset before the tx ends, so this is not a leak.
-                    if key in file_cleared:
+                    # slot is reset before the tx ends, so this is not a leak. The
+                    # clear must live in the SAME contract as this function.
+                    if key in _cleared_for(brace):
                         continue
                     # Set but never cleared → survives to the end of the tx.
                     if is_auth:

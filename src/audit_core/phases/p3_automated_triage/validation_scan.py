@@ -115,10 +115,26 @@ def _param_guarded(f: _Func, param: str) -> bool:
     is only a hook, so it is not treated as delegation.
     """
     name = re.escape(param)
-    if re.search(rf"\b{name}\b", f.mods):
-        return True  # threaded through a modifier / base-constructor call
-    passed_to_helper = re.search(rf"\b_\w+\s*\([^;{{}}]*\b{name}\b", f.body)
-    stored_here = re.search(rf"(?<![=!<>])=(?![=>])\s*[^;{{}}]*\b{name}\b", f.body)
+    # Only a GUARD-named modifier that takes the parameter counts as an external
+    # check — a base-constructor call (`ERC20(name_)`) or an authorization
+    # modifier (`onlyOwner`) that merely mentions the name must not suppress a
+    # genuinely missing zero-check. (re-review of #1908)
+    if re.search(
+            rf"\b(?:non[_ ]?zero|not[_ ]?zero|valid(?:address)?|non[_ ]?null"
+            rf"|not[_ ]?null|require[_ ]?non[_ ]?zero)\w*\s*\(\s*{name}\b",
+            f.mods, re.I):
+        return True
+    # Delegation only counts when the parameter is handed to a *setter*-named
+    # helper that owns the store; a plain check/log hook (`_afterSet(x)`) beside a
+    # real store is not delegation. Recognise `.push(x)` and index-assign stores
+    # too, not just `= … x`, so a store into an array/mapping still counts.
+    passed_to_helper = re.search(
+        rf"\b_(?:set|update|change|init\w*|configure|register|add)\w*\s*\("
+        rf"[^;{{}}]*\b{name}\b", f.body, re.I)
+    stored_here = (
+        re.search(rf"(?<![=!<>])=(?![=>])\s*[^;{{}}]*\b{name}\b", f.body)
+        or re.search(rf"\.push\s*\([^;{{}}]*\b{name}\b", f.body)
+        or re.search(rf"\[[^\]]*\]\s*=(?!=)[^;{{}}]*\b{name}\b", f.body))
     return bool(passed_to_helper and not stored_here)
 
 

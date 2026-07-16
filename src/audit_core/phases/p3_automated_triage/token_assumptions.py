@@ -27,7 +27,7 @@ _SAFE_RE = re.compile(r"safeTransfer")
 # only when the call is inside the condition (``if (!token.transfer(...))``), not
 # when it merely guards a discarding call (``if (x > 0) token.transfer(...)``).
 _CONSUMED_RE = re.compile(
-    r"\brequire\s*\(|\bassert\s*\(|\breturn\b|\bbool\b|=(?![=])")
+    r"\brequire\s*\(|\bassert\s*\(|\breturn\b|\bbool\b|(?<![=<>!])=(?![=])")
 _IF_RE = re.compile(r"\bif\s*\(")
 _FUNC_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
 _CREDIT_RE = re.compile(r"\+=\s*\w")
