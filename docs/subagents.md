@@ -1,6 +1,6 @@
 # Subagents & slash commands (the specialist team)
 
-The exhaustive catalog of the 40 subagents in `.claude/agents/` and the 18 slash
+The exhaustive catalog of the 40 subagents in `.claude/agents/` and the 22 slash
 commands in `.claude/commands/`. This is the companion reference to the
 per-phase overview in [Claude Code](claude-code.md#subagents-40--a-specialist-team-per-phase);
 read that first for the shape, then use this file for the full roster, roles, and
@@ -174,10 +174,10 @@ specialist, except `/pack-audit`, which reuses the p7–p10 leads (`severity-ana
 
 ---
 
-## Slash commands (18)
+## Slash commands (22)
 
 Twelve **per-phase** commands (one per phase, plus the `/audit` orchestrator) and
-six **cross-cutting** commands. Each per-phase command opens with `set_phase("pN")`
+ten **cross-cutting** commands. Each per-phase command opens with `set_phase("pN")`
 to narrow the tool surface, then delegates to that phase's lead subagent; `/audit`
 orchestrates the whole p0→p10 sequence, delegating to each lead in turn and making
 adaptive decisions between phases. See [phases](phases.md) for the per-phase
@@ -200,14 +200,18 @@ playbooks.
 | `/remediate <repo> [fix-branch]` | 9 | `remediation-verifier` |
 | `/monitor <repo>` | 10 | `monitoring-engineer` |
 
-### Cross-cutting (6)
+### Cross-cutting (10)
 
 | Command | Phase | What it delegates to |
 |---|---|---|
 | `/pack-audit <ecosystem> <repo>` | non-EVM | Pack `<pack>-*` CLI → `pack_bridge` → reused p7–p10 (`severity-analyst`, `report-writer`); see [ecosystem-packs.md](ecosystem-packs.md) |
 | `/doctor` | — | `tools_report` (installed-tool ✓/✗ table by phase) |
+| `/check-env [repo]` | — | `check_external_server_env` + `list_external_servers` (external MCP data-source readiness ✓/✗; pairs with `/doctor`) |
 | `/fork-delta <repo>` | p1 | `fork_delta` (fork-base detection + modified-code ranking) |
 | `/review-diff <repo> <base> [head]` | — | `review_diff` (curated detectors over a diff's changed Solidity + reverse-import closure, hunk-anchored) |
+| `/known-exploits <repo>` | p3 | `known_exploit_matching` (findings → historical-exploit pattern matches with the analog incident) |
+| `/reaudit-delta <repo>` | p10 | `reaudit_delta` (incremental re-audit vs the audited baseline → per-change re-scope decision) |
+| `/ir-runbook <repo>` | p10 | `monitor_scaffold` via `ir-runbook-engineer` (IR runbook + runnable monitor scaffolds) |
 | `/sarif <repo>` | — | `export_sarif` (findings → SARIF 2.1.0) |
 | `/validate <repo>` | — | `validate` (artifact schemas + cross-phase integrity) |
 

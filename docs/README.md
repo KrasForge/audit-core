@@ -33,7 +33,7 @@ framework itself makes **no** LLM API calls.
 
 ## Driving it with an agent
 
-- **[Claude Code](claude-code.md)** — the shipped `.mcp.json` + `.claude/` configuration: 18 slash commands and 40 specialist subagents, plus the token/permission setup.
+- **[Claude Code](claude-code.md)** — the shipped `.mcp.json` + `.claude/` configuration: 22 slash commands, 8 skills, and 40 specialist subagents, plus the token/permission setup.
 - **[Subagents](subagents.md)** — the full specialist-team catalog: each phase's lead and the domain specialists it fans out to, with roles and least-privilege tool scopes.
 
 ## Contributing & help

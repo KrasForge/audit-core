@@ -12,7 +12,7 @@ The repo ships a complete Claude Code configuration.
   permission prompts, and a SessionStart hook ensures the dependency is installed.
 - **`CLAUDE.md`** is the working guide for an agent driving an audit here.
 
-## Slash commands (18)
+## Slash commands (22)
 
 **Per-phase (12)** — each opens with `set_phase("pN")` and delegates to that phase's lead
 subagent:
@@ -32,16 +32,37 @@ subagent:
 | `/remediate` | 9 |
 | `/monitor` | 10 |
 
-**Cross-cutting (6):**
+**Cross-cutting (10):**
 
 | Command | What it does |
 |---|---|
 | `/pack-audit <ecosystem> <repo>` | Full audit for a non-EVM target (see [ecosystem-packs.md](ecosystem-packs.md)) |
 | `/doctor` | ✓/✗ table of installed external tools, grouped by phase |
+| `/check-env [repo]` | ✓/✗ readiness of the external data-source MCP servers (are their API keys set?) — pairs with `/doctor` |
 | `/fork-delta` | Detect the fork base and rank the modified code |
 | `/review-diff <repo> <base> [head]` | PR-native diff review: curated detectors over a diff's changed Solidity (+ reverse-import closure), findings hunk-anchored to changed lines; ships a `pr-review` GitHub Action that posts them as inline PR comments |
+| `/known-exploits <repo>` | Match the audit's findings against a corpus of historical DeFi exploits, surfacing the analog incident |
+| `/reaudit-delta <repo>` | Incremental re-audit against the audited baseline: bucket findings, classify each change → re-scope decision |
+| `/ir-runbook <repo>` | Emit the incident-response runbook + monitor scaffolds without running all of Phase 10 |
 | `/sarif` | Export findings as SARIF 2.1.0 for GitHub code scanning / CI |
 | `/validate` | Check artifact schemas + cross-phase integrity |
+
+## Skills (8) — model-triggered
+
+`SKILL.md` capabilities under `.claude/skills/`, auto-invoked when a request matches their
+`description` (unlike the typed slash commands above). Two flavors — **authoring** skills that
+extend audit-core, and **workflow/safety** skills:
+
+| Skill | Use when |
+|---|---|
+| `add-detector` | adding a source-level `*_scan` Phase-3 detector (ships a scaffold script) |
+| `add-mcp-tool` | adding a non-detector MCP tool + mirrored CLI subcommand (CLI ↔ MCP parity) |
+| `add-pack` | adding a non-EVM ecosystem / language pack |
+| `add-subagent` | adding a Phase-N subagent (review lane / analyst / lead) + its slash command |
+| `add-external-tool` | wrapping a new external analyzer binary under the graceful-degradation contract |
+| `diff-security-review` | security-reviewing a PR / diff of changed Solidity |
+| `redact` | before sharing any artifact outward — scrub secrets via the mandatory redaction guard |
+| `sync-references` | after adding/removing a tool / subcommand / artifact — regenerate the reference docs + counts |
 
 ## Subagents (40) — a specialist team per phase
 

@@ -53,6 +53,16 @@ are visible; `/audit` orchestrates the whole sequence.
 | `/review-diff <repo> <base> [head]` | PR-native diff review — run the curated detectors over a diff's changed Solidity (+ reverse-import closure), hunk-anchor findings to changed lines (`review_diff`); ships a `pr-review` GitHub Action that posts them as inline PR comments |
 | `/sarif <repo>` | Export findings as SARIF 2.1.0 for GitHub code scanning / CI (`export_sarif`) |
 | `/validate <repo>` | Check artifact schemas + cross-phase integrity (`validate`) |
+| `/check-env [repo]` | ✓/✗ readiness of the external data-source MCP servers (Etherscan, GitHub, …) — do their API keys resolve? Pairs with `/doctor` (`check_external_server_env`) |
+| `/known-exploits <repo>` | Match the audit's findings against a corpus of historical DeFi exploits, surfacing the analog incident (`known_exploit_matching`) |
+| `/reaudit-delta <repo>` | Incremental re-audit against the audited baseline — bucket findings, classify each change → re-scope decision (`reaudit_delta`) |
+| `/ir-runbook <repo>` | Emit the incident-response runbook + monitor scaffolds without running all of Phase 10 (`monitor_scaffold`) |
+
+Beyond the typed commands, `.claude/skills/` holds **model-triggered skills** (auto-invoked
+when a request matches their `SKILL.md` `description`): *authoring* skills for extending
+audit-core (`add-detector`, `add-mcp-tool`, `add-pack`, `add-subagent`, `add-external-tool`)
+and *workflow/safety* skills (`diff-security-review`, `redact`, `sync-references`). See
+[`docs/claude-code.md`](docs/claude-code.md) for the full list.
 
 Specialized **subagents** (in `.claude/agents/`) give every phase a specialist
 team: a per-phase **lead** that coordinates several **domain specialists** it
