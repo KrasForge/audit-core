@@ -1117,11 +1117,14 @@ _ENFORCEMENT_PROBES: list[tuple[tuple[str, ...], re.Pattern[str], re.Pattern[str
         re.compile(r"update_current_contract_wasm"),
         re.compile(r"require_auth"),
     ),
-    # EVM: signature replay protection (nonce + deadline near the recovery).
+    # EVM: signature replay protection. Only a NONCE actually prevents replay —
+    # a deadline merely bounds the window, so a deadline-but-no-nonce signature
+    # is still replayable until expiry. Gating on `deadline` flipped exactly that
+    # bug to "enforced", masking the replay hazard the assumption exists to catch.
     (
         ("signatures include domain separator",),
         re.compile(r"\becrecover\b|_hashTypedDataV4|\bpermit\b", re.IGNORECASE),
-        re.compile(r"\bnonces?\b|\bdeadline\b|_useNonce"),
+        re.compile(r"\bnonces?\b|_useNonce"),
     ),
     # EVM: initialiser cannot be re-called after upgrade.
     (
@@ -1133,9 +1136,13 @@ _ENFORCEMENT_PROBES: list[tuple[tuple[str, ...], re.Pattern[str], re.Pattern[str
     (
         ("fee-on-transfer tokens are handled",),
         re.compile(r"\.transferFrom\b|safeTransferFrom\b"),
+        # Enforcement here is a MEASURED balance delta. The bare `received`
+        # substring matched incidental prose ("// amount received") and flipped a
+        # genuinely-vulnerable deposit that trusts `amount` to "enforced";
+        # `amountReceived` (a real delta variable) stays.
         re.compile(
             r"balanceOf\s*\(\s*address\(this\)\)|balanceAfter|"
-            r"balanceBefore|amountReceived|received"
+            r"balanceBefore|amountReceived"
         ),
     ),
 ]

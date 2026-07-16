@@ -61,7 +61,7 @@ def _boundaries_from_actors(actors: dict) -> list[TrustBoundary]:
     results: list[TrustBoundary] = []
 
     # Explicit trust boundaries listed in actors.json
-    for b_name in actors.get("trustBoundaries", []):
+    for b_name in actors.get("trustBoundaries", []) or []:
         results.append(TrustBoundary(
             name=b_name,
             crossingData="(from actors.json trustBoundaries)",
@@ -69,7 +69,7 @@ def _boundaries_from_actors(actors: dict) -> list[TrustBoundary]:
         ))
 
     # Boundaries implied by actor types
-    for actor in actors.get("actors", []):
+    for actor in actors.get("actors", []) or []:
         # Normalise away separators so "Proxy Admin" / "proxy_admin" /
         # "ProxyAdmin" all compare equal, and match the most-specific
         # (longest) template first so "ProxyAdmin" maps to the proxy boundary
@@ -133,7 +133,7 @@ def _boundaries_from_fingerprint(fingerprint: dict) -> list[TrustBoundary]:
             ))
 
     # ERC patterns that imply boundaries
-    for erc in fingerprint.get("ercsDetected", []):
+    for erc in fingerprint.get("ercsDetected", []) or []:
         erc_lower = erc.lower()
         if "4626" in erc_lower:
             results.append(TrustBoundary(
@@ -216,7 +216,7 @@ def _boundaries_from_chain_checks(
             ))
 
     # Transient storage (EIP-1153)
-    unusual = fingerprint.get("unusualPatterns", [])
+    unusual = fingerprint.get("unusualPatterns", []) or []
     if any("tload" in p.lower() or "tstore" in p.lower() or "transient" in p.lower()
            for p in unusual):
         results.append(TrustBoundary(
@@ -232,7 +232,8 @@ def _boundaries_from_chain_checks(
 
     # CREATE2 / factory / metamorphic
     creates = sum(
-        sf.get("creates", 0) for sf in fingerprint.get("structuralFingerprints", [])
+        sf.get("creates", 0)
+        for sf in fingerprint.get("structuralFingerprints", []) or []
     )
     has_create2 = any("create2" in p.lower() for p in unusual)
     has_metamorphic = any("metamorphic" in p.lower() for p in unusual)
@@ -273,7 +274,7 @@ def _boundaries_from_soroban_patterns(
         for vf in value_flow
     )
     # Also check fingerprint unusualPatterns or raw data
-    unusual = fingerprint.get("unusualPatterns", [])
+    unusual = fingerprint.get("unusualPatterns", []) or []
     if has_invoke or any("invoke_contract" in p.lower() for p in unusual):
         results.append(TrustBoundary(
             name="Cross-contract invoke boundary",
@@ -323,7 +324,7 @@ def _boundaries_from_soroban_patterns(
     # would crash. Coerce to "" first.
     auth_model = actors.get("authModel") or ""
     if "require_auth" in auth_model.lower():
-        missing_auth = actors.get("missingAuthFunctions", [])
+        missing_auth = actors.get("missingAuthFunctions", []) or []
         if missing_auth:
             results.append(TrustBoundary(
                 name="Public function ↔ missing require_auth",
@@ -333,7 +334,7 @@ def _boundaries_from_soroban_patterns(
             ))
 
     # SEP-41 token standard boundary
-    ercs = fingerprint.get("ercsDetected", [])
+    ercs = fingerprint.get("ercsDetected", []) or []
     for erc in ercs:
         erc_lower = erc.lower()
         if "sep-41" in erc_lower or "sep41" in erc_lower:
@@ -367,7 +368,7 @@ def _boundaries_from_attack_surface(attack_surface: dict) -> list[TrustBoundary]
     """Extract boundaries from dependencies and async boundaries."""
     results: list[TrustBoundary] = []
 
-    for dep in attack_surface.get("dependencies", []):
+    for dep in attack_surface.get("dependencies", []) or []:
         dep_name = dep.get("name", "")
         dep_type = dep.get("type", "")
         if dep_name:
@@ -378,7 +379,7 @@ def _boundaries_from_attack_surface(attack_surface: dict) -> list[TrustBoundary]
                 riskLevel="medium",
             ))
 
-    for ab in attack_surface.get("asyncBoundaries", []):
+    for ab in attack_surface.get("asyncBoundaries", []) or []:
         pattern = ab.get("pattern", "")
         if pattern:
             results.append(TrustBoundary(

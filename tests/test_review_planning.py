@@ -489,3 +489,13 @@ class TestCLI:
             with pytest.raises(SystemExit) as exc:
                 main()
             assert exc.value.code == 0
+
+
+def test_core_value_entrypoints_are_critical() -> None:
+    # swap/stake and price-write verbs previously defaulted to MEDIUM (P3);
+    # they are core value/oracle mutations and must rank P1.
+    for fn in ("swap", "swapExactTokensForTokens", "stake", "unstake",
+               "setPrice", "pushPrice", "transmit"):
+        assert _classify_entry_point(fn)[0] == 1, fn
+    # a plain getter stays low priority
+    assert _classify_entry_point("getBalance")[0] == 3

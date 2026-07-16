@@ -876,10 +876,16 @@ def _extract_invariants(
                 related=["deposit", "convertToShares"],
             ),
             InvariantEntry(
+                # EIP-4626: withdraw(assets) takes assets as the exact input; the
+                # vault-favoring rounding is on the SHARES burned, which
+                # previewWithdraw rounds UP. The old "assets rounded DOWN" both
+                # asserted a rounding that doesn't exist and dropped the real one
+                # (a previewWithdraw that rounds shares DOWN is the exploitable
+                # "withdraw more value than you burn" bug).
                 id="acc-round-withdraw",
-                description="withdraw: assets rounded DOWN (favor vault)",
+                description="withdraw: shares rounded UP (favor vault)",
                 category="accounting",
-                related=["withdraw", "convertToAssets"],
+                related=["withdraw", "previewWithdraw"],
             ),
             InvariantEntry(
                 id="acc-round-mint",

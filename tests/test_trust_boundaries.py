@@ -718,3 +718,15 @@ class TestSorobanP1ToP2Integration:
                 "Cross-contract invoke boundary",
             )
         )
+
+
+def test_explicit_null_list_fields_do_not_crash() -> None:
+    # #1842 hardened scalar nulls; the list-valued fields were left bare and an
+    # explicit JSON null (from a pack-bridge / foreign artifact) crashed the
+    # whole phase. Each mapper must tolerate present-but-null lists.
+    _boundaries_from_actors({"actors": None, "trustBoundaries": None})
+    _boundaries_from_fingerprint(
+        {"ercsDetected": None, "unusualPatterns": None,
+         "structuralFingerprints": None})
+    _boundaries_from_attack_surface(
+        {"dependencies": None, "asyncBoundaries": None, "valueFlows": None})

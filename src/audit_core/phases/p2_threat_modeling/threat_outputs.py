@@ -352,7 +352,12 @@ def run_threat_outputs(
         hypotheses=hypotheses,
     )
 
-    # Preserve all existing fields
+    # Preserve all existing fields. NOTE: "hypotheses" is deliberately NOT in
+    # this overwrite list — it is MERGED below, because the fresh set generated
+    # here (risk-cluster / escalation / accumulation / state-machine) is distinct
+    # from the attack-tree-derived hypotheses already in existing_tm (written by
+    # 2.1.4, carried through 2.2). Overwriting silently dropped the attack-tree
+    # hypotheses that Phase 5 seeds fuzz/invariant harnesses from.
     if existing_tm:
         for key in ("protocol", "date", "auditor", "trustBoundaries",
                      "environmentAssumptions", "riskClusters", "topBugClasses",
@@ -362,6 +367,25 @@ def run_threat_outputs(
             val = existing_tm.get(key)
             if val is not None:
                 setattr(result, key, val)
+
+        # Merge existing hypotheses (dicts, attack-tree-derived) ahead of the
+        # freshly generated ones, de-duped on the hypothesis text. asdict() in
+        # ThreatModel.to_dict tolerates a mixed list of Hypothesis + dict.
+        existing_hypos = existing_tm.get("hypotheses") or []
+        if isinstance(existing_hypos, list) and existing_hypos:
+            def _hypo_text(h: object) -> str:
+                if isinstance(h, dict):
+                    return str(h.get("hypothesis", ""))
+                return str(getattr(h, "hypothesis", ""))
+
+            merged = [h for h in existing_hypos if _hypo_text(h)]
+            seen = {_hypo_text(h) for h in merged}
+            for h in result.hypotheses:
+                text = _hypo_text(h)
+                if text and text not in seen:
+                    seen.add(text)
+                    merged.append(h)
+            result.hypotheses = merged
 
     lines = [
         "=== Phase 2.4 — Threat Modeling Outputs ===",
