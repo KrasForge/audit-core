@@ -54,6 +54,13 @@ close the phase. Those checklists are **generated** from the live registry by
 changing the tool surface. The skill delegates execution to the phase lead and its
 `/command`; consult `checklist.md` when you need the full tool set for a phase.
 
+**Phase 3 is split into subphase skills matching the scan gating.** The parent
+`p3-triage` holds orchestration + `scan_all` + the `p3-scan:core` detectors; the three
+specialized scan sub-groups are their own subphase skills — `p3-triage-erc`
+(`p3-scan:erc`), `p3-triage-aa` (`p3-scan:aa`), `p3-triage-crypto` (`p3-scan:crypto`).
+`scan_all` still runs every detector across all four groups; the subphase skills exist for
+a targeted re-run of one domain (`set_phase("p3-scan:erc")`, …).
+
 **Start every audit from the engagement source.** An audit begins from a
 **bounty competition link** (the contest/bounty page on Cantina / Code4rena /
 Sherlock / Immunefi / CodeHawks), a **GitHub repo link**, or both — so
