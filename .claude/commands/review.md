@@ -7,7 +7,7 @@ Perform the Phase 4 manual review for the target using the **audit-core** MCP to
 
 **Target repo:** $ARGUMENTS (ask if empty). Output: `audit-output/p4_manual_review/`.
 
-0. `set_phase("p4")` — narrow the tool surface to this phase.
+0. `set_phase("p4")` — narrow the tool surface to this phase. Then **load this phase's checklist** — invoke the `p4-review` skill (or read `.claude/skills/p4-review/checklist.md`), the exhaustive generated list of this phase's tools + external binaries; run against it and reconcile **run / N/A / skipped**.
 1. **Orient before reading source.** Read `audit-output/p1_fingerprinting/skeleton.md` (produced in Phase 1 — run `/fingerprint` first if absent): every contract/module and every function/modifier signature with bodies elided to `{ /* N lines */ }`, the whole control surface at a fraction of the tokens. Open a function's *full* body from the real source only when a lane sends you there. Also read the **review lanes** from Phase 2's `p2_threat_modeling/threat-model.json` (built by `review_planning`; run `/threat-model` first if absent).
 2. `review_prep` — transfer sites, auth surface, dependency CVEs, upgrade-safety and gas checks.
 3. `review_workspace` — accounting equations, cross-contract accounting, MEV surface, fuzz scaffolds.

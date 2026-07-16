@@ -7,7 +7,7 @@ Build the Phase 2 threat model for the target using the **audit-core** MCP tools
 
 **Target repo:** $ARGUMENTS (ask if empty). Output: `audit-output/p2_threat_modeling/`. Consumes the Phase 1 fingerprint — run `/fingerprint` first if `p1_fingerprinting/` is empty.
 
-0. `set_phase("p2")` — narrow the tool surface to this phase.
+0. `set_phase("p2")` — narrow the tool surface to this phase. Then **load this phase's checklist** — invoke the `p2-threat-model` skill (or read `.claude/skills/p2-threat-model/checklist.md`), the exhaustive generated list of this phase's tools + external binaries; run against it and reconcile **run / N/A / skipped**.
 1. `trust_boundaries` — external call sites, privilege-escalation paths, oracle dependencies, inline assembly.
 2. `boundary_analysis` — cross-boundary trust paths and where validation is missing.
 3. `environment_audit` — deployment config, compiler/optimizer settings, infrastructure assumptions.

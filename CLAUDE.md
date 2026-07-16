@@ -51,8 +51,10 @@ applicable surface, not a hand-picked few, and reconcile **run / N/A / skipped**
 close the phase. Those checklists are **generated** from the live registry by
 `.claude/skills/_generate_phase_checklists.py` (guarded by
 `tests/test_phase_checklists.py`) — never hand-edited; re-run the generator after
-changing the tool surface. The skill delegates execution to the phase lead and its
-`/command`; consult `checklist.md` when you need the full tool set for a phase.
+changing the tool surface. **`/audit` and each per-phase `/command` invoke the phase
+skill at the start of the phase** (via the Skill tool) to load its `checklist.md`, then
+run the phase against that list — that's how the completeness contract is enforced in a
+run, not just described. The skill delegates execution to the phase lead.
 
 **Phase 3 is split into subphase skills matching the scan gating.** The parent
 `p3-triage` holds orchestration + `scan_all` + the `p3-scan:core` detectors; the three
