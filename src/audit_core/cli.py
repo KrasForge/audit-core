@@ -447,6 +447,21 @@ def _cmd_init_address(args: argparse.Namespace) -> None:
     print(json.dumps(scope, indent=2))
 
 
+def _cmd_engagement_source(args: argparse.Namespace) -> None:
+    from audit_core.phases.p0_scoping.engagement_source import (
+        run_engagement_source,
+    )
+
+    _, p0 = _p0_dir(args)
+    scope = _p0_load(args, args.scope, "scope.json", "scope.json")
+    scope = run_engagement_source(
+        scope, args.competition_url, args.repo_url or "", output_dir=p0,
+    )
+    out_path = p0 / "scope.json"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    _emit(out_path, scope, markdown=getattr(args, "markdown", False))
+
+
 def _cmd_scope_recon(args: argparse.Namespace) -> None:
     from audit_core.phases.p0_scoping.scope_recon import run_scope_recon
 
@@ -5655,6 +5670,34 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help='Engagement type: audit | bug_bounty (default: audit)',
     )
     p_ia.set_defaults(func=_cmd_init_address)
+
+    # ── 0.0 engagement-source ───────────────────────────────────────────
+    p_es = sub.add_parser(
+        "engagement-source",
+        aliases=["es"],
+        help="Phase 0.0 — record the bounty competition link + resolved "
+             "GitHub repo → scope.json",
+    )
+    p_es.add_argument(
+        "repo", type=Path,
+        help="Path to the target repository (the clone the scope lives under)",
+    )
+    p_es.add_argument(
+        "--competition-url", required=True, dest="competition_url",
+        help="Bounty/contest competition page URL "
+             "(Cantina/Code4rena/Sherlock/Immunefi/CodeHawks)",
+    )
+    p_es.add_argument(
+        "--repo-url", default=None, dest="repo_url",
+        help="GitHub repository URL resolved from the competition page "
+             "(if available)",
+    )
+    p_es.add_argument("--scope", type=Path, default=None)
+    p_es.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_es.set_defaults(func=_cmd_engagement_source)
 
     # ── 0.1 scope-recon ─────────────────────────────────────────────────
     p_sr0 = sub.add_parser(

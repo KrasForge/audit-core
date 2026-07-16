@@ -1,6 +1,6 @@
 # CLI reference
 
-The complete `audit-core` command surface — **349 subcommands** (196 core +
+The complete `audit-core` command surface — **350 subcommands** (197 core +
 153 ecosystem-pack). This is the exhaustive lookup companion to the
 [tool surface](tool-surface.md) overview; for what each phase *does* see
 [phases](phases.md), for the source-level detectors see [detectors](detectors.md),
@@ -70,7 +70,7 @@ parallel skins over the same phase modules — a result is identical whichever w
 you drive it. Two guard tests
 (`tests/test_cli_mcp_scan_parity.py`, `tests/test_readme_counts.py`) recompute
 both surfaces from the live registries and fail CI if they drift. The MCP surface
-is **194 tools**; the extra CLI subcommands are the ecosystem-pack commands, which
+is **195 tools**; the extra CLI subcommands are the ecosystem-pack commands, which
 are CLI-only (their sole MCP entry point is `pack_bridge`). See the
 [tool surface](tool-surface.md) for the full parity story.
 
@@ -86,6 +86,7 @@ provenance integrity, staffing. See [phases › p0](phases.md).
 
 | Command | Aliases | What it does |
 |---|---|---|
+| `engagement-source` | `es` | Record the bounty competition link + resolved GitHub repo → `scope.json` (`source` block); auto-detects the platform (`--competition-url`, `--repo-url`) |
 | `scope-recon` | `s0` | Auto-populate `scope.json` from the repo (framework, contracts, deps, upgrade model). Supports diff-aware scoping (`--since`/`--until`/`--with-dependents`) |
 | `provenance-check` | `pc` | Verify commit integrity, submodule pinning, build reproducibility, deployed-bytecode match → `provenance.json` |
 | `target-profile` | `tpr` | Detect protocol type, map attacker objectives, in/out-of-scope selection → `target-profile.json` (`--protocol-type` override) |

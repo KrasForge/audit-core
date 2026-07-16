@@ -34,6 +34,7 @@ The in/out-of-scope surface, chains, actors, dependencies, and upgrade model.
 | Field | Type | Notes |
 |---|---|---|
 | `engagement` | `EngagementMeta` | Client, dates, commit |
+| `source` | `EngagementSource` | Bounty competition link, platform, resolved repo |
 | `target` | `TargetRepo` | Repo identity/root |
 | `inScope` / `outOfScope` | `list[str]` | Effective file surface |
 | `chains` | `list[ChainEntry]` | Target chains |

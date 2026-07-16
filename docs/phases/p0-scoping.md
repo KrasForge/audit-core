@@ -40,32 +40,39 @@ itself, not prior artifacts:
 
 The ordered approach, from repository facts outward to the signed engagement boundary:
 
-1. **Scope recon** — `scope_recon` auto-populates `scope.json`: git metadata (credentials
+1. **Engagement source** — `engagement_source` records where the audit *came from*: the bounty
+   competition link (the contest/bounty page on Cantina / Code4rena / Sherlock / Immunefi /
+   CodeHawks) and, *if available*, the GitHub repo link resolved from it. It detects the platform
+   from the URL and writes a `source` block into `scope.json` (the agent fetches the competition
+   page — the framework makes no network calls — and clones the repo). Run it first; the repo link
+   is optional and back-fills `target.repository` only when the page exposes one.
+2. **Scope recon** — `scope_recon` auto-populates `scope.json`: git metadata (credentials
    redacted), framework detection from config files, the in-scope source listing, dependencies
-   from package manifests, and previous-audit / known-issue detection. Supports diff-aware scoping
-   (`--since` / `--until` / `--with-dependents`) for a PR-narrowed audit.
-2. **Provenance & integrity** — `provenance_check` verifies the commit exists and matches HEAD,
+   from package manifests, and previous-audit / known-issue detection. Preserves the `source` block
+   from step 1. Supports diff-aware scoping (`--since` / `--until` / `--with-dependents`) for a
+   PR-narrowed audit.
+3. **Provenance & integrity** — `provenance_check` verifies the commit exists and matches HEAD,
    that submodules are pinned, whether vendored deps carry local modifications, and that the build
    compiles. Note the honest limits: a clean compile is *not* byte-for-byte reproducibility, and a
    true bytecode match needs a local reference artifact to diff against. Surface any red flag
    **loudly** — in `/audit`, stop and alert the user.
-3. **Target profile** — `target_profile` detects the protocol type from source patterns, maps it
+4. **Target profile** — `target_profile` detects the protocol type from source patterns, maps it
    to priority attacker objectives, and pre-fills in/out-of-scope selection rationale from
    `scope.json`. `--protocol-type` overrides a mis-detection.
-4. **Deployment enumeration** — `deployment_set` discovers the *full* deployed set (proxy→impl
+5. **Deployment enumeration** — `deployment_set` discovers the *full* deployed set (proxy→impl
    pairs, factory-spawned instances, beacons, diamonds, undeclared chains) from `broadcast/` /
    `deployments/` and, with `--rpc`, live same-address and factory-child probing. Closes the
    "auditing the proxy, not the implementation" and "missing chain" failure modes.
-5. **SBOM** — `sbom` ingests lockfiles and resolves remappings to record what the compiler
+6. **SBOM** — `sbom` ingests lockfiles and resolves remappings to record what the compiler
    *actually* pulls in, pins direct/transitive/submodule deps, flags everything unpinned, checks
    the solc pin against known-buggy versions, and matches advisories.
-6. **Engagement terms & sign-off** — for a formal engagement: `effort_estimate` (nSLOC × complexity
+7. **Engagement terms & sign-off** — for a formal engagement: `effort_estimate` (nSLOC × complexity
    staffing model), `engagement_terms` (RoE gate — blocks touching live systems until signed),
    `intake` (documentation-readiness gate), `scope_conflicts` (in-scope code that references
    out-of-scope components), and `scope_signoff` (the frozen, agreed boundary). `multi_target`
    folds several per-target scopes into one roll-up for a monorepo / multi-chain engagement.
 
-Steps 1–3 are the load-bearing core run on every target; steps 4–6 formalise a paid engagement and
+Steps 1–4 are the load-bearing core run on every target; steps 5–7 formalise a paid engagement and
 degrade gracefully when their inputs (RPC, client answers) are absent.
 
 ## Tools
@@ -75,6 +82,7 @@ The p0 MCP tool group (snake_case) mirrors the CLI subcommands (kebab-case); see
 
 | Tool | What it does |
 |---|---|
+| `engagement_source` | Record the bounty competition link + resolved GitHub repo → `scope.json` (`source` block); auto-detects the platform |
 | `scope_recon` | Auto-populate `scope.json` from the repo — framework, contracts, deps, upgrade model; diff-aware scoping |
 | `provenance_check` | Verify commit integrity, submodule pinning, vendored-dep modification, build compile → `provenance.json` |
 | `target_profile` | Detect protocol type, map attacker objectives, pre-fill in/out-of-scope selection → `target-profile.json` |
@@ -134,6 +142,9 @@ Equivalent CLI / MCP surface for the core three steps:
 
 ```bash
 # CLI
+audit-core engagement-source ./target-protocol \
+  --competition-url https://cantina.xyz/competitions/<slug> \
+  --repo-url https://github.com/<owner>/<repo>
 audit-core scope-recon ./target-protocol
 audit-core provenance-check ./target-protocol
 audit-core target-profile ./target-protocol
@@ -142,6 +153,9 @@ audit-core target-profile ./target-protocol
 ```
 # MCP (Claude Code)
 set_phase("p0")
+engagement_source(repo="./target-protocol",
+                  competition_url="https://cantina.xyz/competitions/<slug>",
+                  repo_url="https://github.com/<owner>/<repo>")
 scope_recon(repo="./target-protocol")
 provenance_check(repo="./target-protocol")
 target_profile(repo="./target-protocol")

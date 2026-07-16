@@ -120,9 +120,16 @@ def build_questionnaire(scope: dict) -> dict:
     scope = _as_dict(scope)
     target = _as_dict(scope.get("target"))
     eng = _as_dict(scope.get("engagement"))
+    source = _as_dict(scope.get("source"))
     return {
         "protocolPurpose": "",
         "protocolTypes": [],
+        # Engagement entry point — the bounty competition link, then the repo
+        # link (recorded by the Phase 0.0 engagement_source step).
+        "bountyCompetitionUrl": _as_str(source.get("competitionUrl")),
+        "githubRepoUrl": (_as_str(source.get("repositoryUrl"))
+                          or _as_str(target.get("repository"))),
+        "platform": _as_str(source.get("platform")) or _as_str(eng.get("platform")),
         "commit": _as_str(target.get("commit")),
         "inScope": _as_list(scope.get("inScope")),
         "outOfScope": _as_list(scope.get("outOfScope")),

@@ -1,0 +1,280 @@
+"""Tests for Phase 0.0 — Engagement Source (bounty competition → repo link).
+
+Covers the entry-point step that records the bounty competition link and, if
+available, the resolved GitHub repo link into scope.json's ``source`` block:
+platform detection, GitHub-URL canonicalisation, the non-destructive scope
+merge, the CLI/MCP round-trips, that ``scope_recon`` preserves the block, and
+that ``intake`` surfaces both URLs in its questionnaire.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+
+from audit_core.cli import build_parser
+from audit_core.mcp_server import mcp
+from audit_core.models import EngagementSource, ScopeArtefact
+from audit_core.phases.p0_scoping.engagement_source import (
+    build_engagement_source,
+    detect_platform,
+    normalize_repo_url,
+    record_engagement_source,
+    run_engagement_source,
+)
+from audit_core.phases.p0_scoping.intake_readiness import build_questionnaire
+from audit_core.phases.p0_scoping.scope_recon import run_scope_recon
+
+
+def _write(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content)
+
+
+# ── model ───────────────────────────────────────────────────────────────────
+
+
+def test_scope_artefact_has_source_default() -> None:
+    s = ScopeArtefact()
+    assert isinstance(s.source, EngagementSource)
+    assert s.source.competitionUrl == ""
+    assert s.source.platform == ""
+    assert s.source.repositoryUrl == ""
+    # round-trips through to_dict()
+    assert s.to_dict()["source"] == {
+        "competitionUrl": "", "platform": "", "repositoryUrl": "",
+    }
+
+
+def test_scope_template_carries_source_block() -> None:
+    tmpl = (Path(__file__).resolve().parent.parent
+            / "src" / "audit_core" / "json" / "p0_scoping" / "scope.json")
+    data = json.loads(tmpl.read_text())
+    assert data["source"] == {
+        "competitionUrl": "", "platform": "", "repositoryUrl": "",
+    }
+
+
+# ── platform detection ──────────────────────────────────────────────────────
+
+
+def test_detect_platform_known_hosts() -> None:
+    cases = {
+        "https://cantina.xyz/competitions/abc": "cantina",
+        "https://code4rena.com/audits/2024-01-foo": "code4rena",
+        "https://audits.sherlock.xyz/contests/123": "sherlock",
+        "https://immunefi.com/bug-bounty/foo/": "immunefi",
+        "https://codehawks.cyfrin.io/c/2024-foo": "codehawks",
+        "https://hackenproof.com/programs/x": "hackenproof",
+    }
+    for url, expected in cases.items():
+        assert detect_platform(url) == expected, url
+
+
+def test_detect_platform_bare_host_without_scheme() -> None:
+    # A URL pasted without a scheme puts the host in urlparse().path.
+    assert detect_platform("cantina.xyz/competitions/x") == "cantina"
+
+
+def test_detect_platform_unknown_and_empty() -> None:
+    assert detect_platform("https://example.com/private-audit") == ""
+    assert detect_platform("") == ""
+    assert detect_platform(None) == ""  # type: ignore[arg-type]
+
+
+# ── GitHub URL normalisation ────────────────────────────────────────────────
+
+
+def test_normalize_repo_url_variants() -> None:
+    cases = {
+        "https://github.com/Owner/Repo.git": "https://github.com/Owner/Repo",
+        "git@github.com:Owner/Repo.git": "https://github.com/Owner/Repo",
+        "https://github.com/Owner/Repo/tree/main/src":
+            "https://github.com/Owner/Repo",
+        "https://github.com/Owner/Repo": "https://github.com/Owner/Repo",
+        "": "",
+    }
+    for url, expected in cases.items():
+        assert normalize_repo_url(url) == expected, url
+
+
+def test_normalize_repo_url_scrubs_credentials() -> None:
+    got = normalize_repo_url("https://ghp_secrettoken@github.com/Owner/Repo")
+    assert got == "https://github.com/Owner/Repo"
+    assert "ghp_secrettoken" not in got
+
+
+def test_build_engagement_source() -> None:
+    src = build_engagement_source(
+        "https://cantina.xyz/competitions/x", "git@github.com:O/R.git")
+    assert src.competitionUrl == "https://cantina.xyz/competitions/x"
+    assert src.platform == "cantina"
+    assert src.repositoryUrl == "https://github.com/O/R"
+
+
+# ── non-destructive scope merge ─────────────────────────────────────────────
+
+
+def test_record_into_empty_scope() -> None:
+    s = record_engagement_source(
+        {}, "https://cantina.xyz/competitions/x", "https://github.com/O/R")
+    assert s["source"] == {
+        "competitionUrl": "https://cantina.xyz/competitions/x",
+        "platform": "cantina",
+        "repositoryUrl": "https://github.com/O/R",
+    }
+    assert s["engagement"]["platform"] == "cantina"
+    assert s["target"]["repository"] == "https://github.com/O/R"
+
+
+def test_record_preserves_existing_platform_and_repo() -> None:
+    prior = {
+        "engagement": {"platform": "code4rena"},
+        "target": {"repository": "https://github.com/keep/it"},
+    }
+    s = record_engagement_source(prior, "https://cantina.xyz/x")
+    # existing platform/repo are not clobbered by the competition URL
+    assert s["engagement"]["platform"] == "code4rena"
+    assert s["target"]["repository"] == "https://github.com/keep/it"
+    # the repo link is optional — "if available"
+    assert s["source"]["repositoryUrl"] == ""
+    assert s["source"]["platform"] == "cantina"
+
+
+def test_record_tolerates_mistyped_scope() -> None:
+    # untrusted / malformed scope shapes degrade to sane defaults, no raise
+    for bad in (None, [], "nope", {"engagement": None, "target": [1, 2]}):
+        s = record_engagement_source(bad, "https://sherlock.xyz/x", "")
+        assert s["source"]["platform"] == "sherlock"
+
+
+def test_run_engagement_source_returns_merged_dict() -> None:
+    merged = run_engagement_source(
+        {}, "https://immunefi.com/bounty/x", "https://github.com/O/R")
+    assert merged["source"]["platform"] == "immunefi"
+
+
+# ── scope_recon preserves the source block ──────────────────────────────────
+
+
+def test_scope_recon_preserves_prior_source(tmp_path: Path) -> None:
+    _write(tmp_path / "foundry.toml", "[profile.default]\n")
+    _write(tmp_path / "src" / "A.sol", "pragma solidity ^0.8.0; contract A {}")
+    p0 = tmp_path / "audit-output" / "p0_scoping"
+    p0.mkdir(parents=True)
+    _write(p0 / "scope.json", json.dumps({
+        "source": {
+            "competitionUrl": "https://code4rena.com/a",
+            "platform": "code4rena",
+            "repositoryUrl": "https://github.com/o/r",
+        },
+    }))
+    scope = run_scope_recon(tmp_path, output_dir=p0, skip_tools=True)
+    d = scope.to_dict()
+    assert d["source"]["platform"] == "code4rena"
+    assert d["engagement"]["platform"] == "code4rena"
+    # no git remote (skip_tools) → repository back-filled from the source link
+    assert d["target"]["repository"] == "https://github.com/o/r"
+
+
+def test_scope_recon_no_prior_source_is_empty(tmp_path: Path) -> None:
+    _write(tmp_path / "foundry.toml", "[profile.default]\n")
+    scope = run_scope_recon(tmp_path, output_dir=tmp_path / "out", skip_tools=True)
+    assert scope.source == EngagementSource()
+
+
+# ── intake questionnaire seeding ────────────────────────────────────────────
+
+
+def test_intake_questionnaire_seeds_source_urls() -> None:
+    q = build_questionnaire({
+        "source": {
+            "competitionUrl": "https://cantina.xyz/x",
+            "platform": "cantina",
+            "repositoryUrl": "https://github.com/O/R",
+        },
+    })
+    assert q["bountyCompetitionUrl"] == "https://cantina.xyz/x"
+    assert q["githubRepoUrl"] == "https://github.com/O/R"
+    assert q["platform"] == "cantina"
+
+
+def test_intake_questionnaire_repo_falls_back_to_target() -> None:
+    # no source.repositoryUrl → fall back to target.repository
+    q = build_questionnaire({
+        "source": {"competitionUrl": "https://cantina.xyz/x", "platform": "cantina"},
+        "target": {"repository": "https://github.com/fallback/repo"},
+    })
+    assert q["githubRepoUrl"] == "https://github.com/fallback/repo"
+
+
+# ── CLI round-trip ──────────────────────────────────────────────────────────
+
+
+def test_cli_engagement_source_writes_scope(tmp_path: Path, capsys) -> None:
+    _write(tmp_path / "foundry.toml", "[profile.default]\n")
+    parser = build_parser()
+    args = parser.parse_args([
+        "engagement-source", str(tmp_path),
+        "--competition-url", "https://cantina.xyz/competitions/abc",
+        "--repo-url", "git@github.com:Owner/Repo.git",
+    ])
+    args.func(args)
+    capsys.readouterr()  # swallow the printed JSON
+    scope_path = tmp_path / "audit-output" / "p0_scoping" / "scope.json"
+    assert scope_path.exists()
+    data = json.loads(scope_path.read_text())
+    assert data["source"]["platform"] == "cantina"
+    assert data["source"]["repositoryUrl"] == "https://github.com/Owner/Repo"
+
+
+def test_cli_alias_es_is_registered() -> None:
+    from audit_core.cli import _subparser_action
+
+    sub = _subparser_action(build_parser(include_packs=False))
+    assert "engagement-source" in sub.choices
+    assert "es" in sub.choices
+    # alias points at the same subparser object
+    assert sub.choices["es"] is sub.choices["engagement-source"]
+
+
+# ── MCP round-trip ──────────────────────────────────────────────────────────
+
+
+def test_mcp_engagement_source_tool(tmp_path: Path) -> None:
+    result = asyncio.run(mcp.call_tool("engagement_source", {
+        "repo": str(tmp_path),
+        "competition_url": "https://code4rena.com/audits/2024-foo",
+        "repo_url": "https://github.com/O/R",
+    }))
+    data = json.loads(result[0].text)
+    assert data["source"]["platform"] == "code4rena"
+    assert data["source"]["repositoryUrl"] == "https://github.com/O/R"
+    scope_path = tmp_path / "audit-output" / "p0_scoping" / "scope.json"
+    assert scope_path.exists()
+
+
+def test_mcp_tool_registered_and_grouped_p0() -> None:
+    from audit_core.mcp_server import _GROUP_MAP
+
+    assert "engagement_source" in mcp._tool_manager._tools
+    assert _GROUP_MAP.get("engagement_source") == "p0"
+
+
+# ── markdown render ─────────────────────────────────────────────────────────
+
+
+def test_render_scope_includes_engagement_source() -> None:
+    from audit_core.render import render
+
+    s = ScopeArtefact()
+    s.source = EngagementSource(
+        competitionUrl="https://cantina.xyz/x",
+        platform="cantina",
+        repositoryUrl="https://github.com/O/R",
+    )
+    md = render("scope.json", s.to_dict())
+    assert "Engagement Source" in md
+    assert "cantina" in md
+    assert "https://github.com/O/R" in md

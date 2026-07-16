@@ -1,6 +1,6 @@
 # MCP tool reference
 
-The exhaustive catalog of the **194 `mcp__audit-core__*` tools** the audit-core
+The exhaustive catalog of the **195 `mcp__audit-core__*` tools** the audit-core
 MCP server registers, grouped by their phase gate. This is the companion to the
 [tool surface](tool-surface.md) overview — that doc explains the model (two
 front-ends, gating, terse returns, the skeleton); this one names every tool.
@@ -28,7 +28,7 @@ the external data-source servers, pre-gating) are covered in
 
 ## Managing the surface
 
-194 tools is far more than any one phase needs. Three controls keep an
+195 tools is far more than any one phase needs. Three controls keep an
 agent-driven, multi-phase run lean; they are the token-economy rationale for the
 whole surface and are documented in full in the [tool surface](tool-surface.md).
 
@@ -45,7 +45,7 @@ utilities, and — because Phase 3 alone owns ~63 source-level scanners — four
 | `set_phase("p3")` | Narrow the live registry to Phase 3 orchestration + `core` (the scanners hide) |
 | `set_phase("p3-scan:erc")` | Expose just the ERC-family scanners + `core` |
 | `set_phase("p1,p2")` | Two phases at once (comma/space-separated) |
-| `set_phase("all")` | Restore the full 194-tool surface |
+| `set_phase("all")` | Restore the full 195-tool surface |
 
 The selector accepts a phase (`p0`..`p10`), a sub-group (`p3-scan:core`,
 `p3-scan:erc`, `p3-scan:aa`, `p3-scan:crypto`, or `p3-scan` for all four),
@@ -126,6 +126,7 @@ Cross-phase utilities that survive every `set_phase`.
 
 | Tool | What it does |
 |---|---|
+| `engagement_source` | 0.0 — Record the bounty competition link + resolved GitHub repo → `scope.json` (`source` block) |
 | `scope_recon` | 0.1 — Auto-populate `scope.json` from a repository |
 | `provenance_check` | 0.2 — Verify commit, submodules, vendored deps, build reproducibility |
 | `target_profile` | 0.3 — Build `target-profile.json` from repo analysis and `scope.json` |
@@ -377,7 +378,7 @@ call the same orchestrator function, so a result is identical whichever way you
 drive it. The two surfaces are held in lockstep by parity guard tests that
 recompute both registries and fail CI if a `*_scan` MCP tool lacks its `*-scan`
 CLI subcommand (or vice versa), and by the count guards that pin the
-`194 MCP tools` / `196 CLI subcommands` headline numbers. See the
+`195 MCP tools` / `197 CLI subcommands` headline numbers. See the
 [CLI reference](cli-reference.md) for the subcommand twins and their flags, and
 the [tool surface](tool-surface.md) for the registration tables behind the
 guarantee.

@@ -281,6 +281,35 @@ def run_pipeline(
 
 
 @mcp.tool()
+async def engagement_source(
+    repo: str,
+    competition_url: str,
+    repo_url: str = "",
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 0.0 — Record the bounty competition link + resolved GitHub repo → scope.json.
+
+    The entry point of an audit: capture the bug-bounty / contest competition
+    page URL (Cantina / Code4rena / Sherlock / Immunefi / CodeHawks) and, if
+    available, the GitHub repository it points at. Detects the platform from the
+    URL and merges a ``source`` block into scope.json (creating a minimal
+    scope.json when none exists yet), so the provenance of *how* the target was
+    found travels with the rest of the pipeline. Run this first, before
+    ``scope_recon``.
+    """
+    from audit_core.phases.p0_scoping.engagement_source import (
+        run_engagement_source,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p0 = o / "p0_scoping"
+    scope = _upstream(o, "p0_scoping", "scope.json")
+    result = run_engagement_source(scope, competition_url, repo_url, output_dir=p0)
+    return await _write_and_return(p0 / "scope.json", result, ctx)
+
+
+@mcp.tool()
 async def scope_recon(
     repo: str,
     output_dir: str | None = None,
