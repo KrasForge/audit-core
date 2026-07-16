@@ -9,6 +9,11 @@ and — for the curated set — as one pass inside `scan_all`. Every finding car
 a `detector` (the *shape*), a `severity`, a `confidence`, a DASP / bug-class tag,
 and a file+line anchor.
 
+> This page is the **automated half** of the coverage — the concrete detector
+> shapes. For the conceptual map of every bug *class* audit-core covers (across
+> automated triage, manual review lanes, dynamic/formal, and economic modelling),
+> and how each maps to DASP-10, see the **[bug taxonomy](bug-taxonomy.md)**.
+
 **Discipline.**
 - **Offline-first** — no paid APIs, no network, no new hard dependencies; a
   detector runs on a bare checkout.
