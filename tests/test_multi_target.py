@@ -144,7 +144,9 @@ def test_dedupe_collision_preserves_cross_target_signal():
     # Two distinct targets that both slug to the colliding "core-2" id share a
     # chain with divergent addresses. With the collision bug they overwrite each
     # other in the per-chain map and the shared/divergent signal is dropped.
-    eth = lambda addr: [{"name": "ethereum", "chainId": 1, "addresses": {"v": addr}}]
+    def eth(addr):
+        return [{"name": "ethereum", "chainId": 1, "addresses": {"v": addr}}]
+
     art = build_targets([
         _scope("acme/core"),
         _scope("beta/core", chains=eth("0xAAA")),

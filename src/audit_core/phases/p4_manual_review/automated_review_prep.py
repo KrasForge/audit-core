@@ -59,10 +59,93 @@ def _rs_source_files(repo: Path) -> list[Path]:
     )
 
 
+def _strip_sol_comments(text: str) -> str:
+    """Blank ``//`` line and ``/* */`` block comments in Solidity source.
+
+    Comment characters are replaced with spaces (newlines preserved) rather than
+    removed, so every byte/line offset is unchanged — brace-matching and 1-based
+    line numbering stay valid — while a pattern that appears only inside a comment
+    (a signature-tail ``/* onlyOwner */`` modifier, a commented ``selfdestruct(``
+    or ``token.transferFrom(``) no longer matches. (#1918)
+
+    A single-pass, string-literal-aware char scanner: ``//`` and ``/* */`` are
+    treated as comments only when *not* inside a ``"``/``'`` literal (handling
+    ``\\`` escapes), so a string such as ``"/*"`` no longer blanks the real code
+    that follows it. Length-preserving — every replacement is a single space and
+    newlines are never touched. (#1918)
+    """
+    out = list(text)
+    n = len(text)
+    i = 0
+    in_line = False   # inside a // line comment
+    in_block = False  # inside a /* */ block comment
+    in_str = False    # inside a "..." / '...' literal
+    quote = ""        # the opening quote char while in_str
+    while i < n:
+        c = text[i]
+        if in_line:
+            if c == "\n":
+                in_line = False
+            else:
+                out[i] = " "
+            i += 1
+        elif in_block:
+            if c == "*" and i + 1 < n and text[i + 1] == "/":
+                out[i] = out[i + 1] = " "
+                i += 2
+                in_block = False
+            else:
+                if c != "\n":
+                    out[i] = " "
+                i += 1
+        elif in_str:
+            if c == "\\" and i + 1 < n:
+                i += 2  # skip the escaped char
+            elif c == quote:
+                in_str = False
+                i += 1
+            else:
+                i += 1
+        elif c in ('"', "'"):
+            in_str = True
+            quote = c
+            i += 1
+        elif c == "/" and i + 1 < n and text[i + 1] == "/":
+            out[i] = out[i + 1] = " "
+            i += 2
+            in_line = True
+        elif c == "/" and i + 1 < n and text[i + 1] == "*":
+            out[i] = out[i + 1] = " "
+            i += 2
+            in_block = True
+        else:
+            i += 1
+    return "".join(out)
+
+
+def _strip_line_comment(line: str) -> str:
+    """Drop a trailing ``//`` line comment from a single source line.
+
+    Used on the ripgrep paths (which see one line at a time) so a hit that lives
+    only inside a line comment can be dropped, mirroring the whole-file
+    comment-stripping the pure-Python paths perform. (#1918)
+    """
+    idx = line.find("//")
+    return line[:idx] if idx != -1 else line
+
+
 # ── 4A.1  Transfer Site Mapping ─────────────────────────────────────────
 
 _TRANSFER_PATTERNS: list[tuple[str, str]] = [
-    (r"\.transfer\s*\(", "native-transfer"),
+    # Native ETH transfer takes a *single* argument (``payable(a).transfer(amt)``);
+    # scoping to one argument stops a 2-arg ERC20 ``token.transfer(to, amount)``
+    # from being double-labelled both ``native-transfer`` and ``ERC20-transfer``.
+    # The two-arg ERC20 form is matched by its own pattern below. The single arg
+    # may itself contain one level of nested parens
+    # (``to.transfer(address(this).balance)``), so the arg body allows a balanced
+    # ``(...)`` group; a *top-level* comma still blocks the match, keeping a 2-arg
+    # ERC20 ``token.transfer(getR(), amount)`` out of the native bucket. (#1918)
+    (r"\.transfer\s*\(\s*(?:[^,()]|\([^()]*\))+\)", "native-transfer"),
     (r"\.send\s*\(", "native-send"),
     (r"\.call\s*\{[^}]*value\s*:", "low-level-call-value"),
     (r"\btransferFrom\s*\(", "ERC20-transferFrom"),
@@ -216,10 +299,16 @@ def _scan_transfer_rg(repo: Path, dirs: list[Path]) -> list[TransferSite]:
             continue
         if result.returncode == 1 or not result.stdout:
             continue
+        compiled = re.compile(pattern)
         for line in result.stdout.strip().splitlines():
             parsed = _parse_rg_line(line, ttype, repo)
-            if parsed:
-                sites.append(parsed)
+            if not parsed:
+                continue
+            # Drop hits that live only inside a line comment — the auth/value
+            # paths are otherwise comment-stripped and must agree. (#1918)
+            if not compiled.search(_strip_line_comment(parsed.snippet)):
+                continue
+            sites.append(parsed)
     return _resolve_functions(_dedup_sites(sites), repo)
 
 
@@ -235,7 +324,11 @@ def _resolve_functions(sites: list[TransferSite], repo: Path) -> list[TransferSi
         if not full.is_file():
             continue
         try:
-            lines = full.read_text(errors="replace").splitlines()
+            # Split on "\n" only — rg's ``-n`` numbers lines by "\n", whereas
+            # ``str.splitlines()`` also breaks on form-feed (\f) / vertical-tab,
+            # which would shift the numbering and misattribute a site's function
+            # on any source containing those bytes. (#1918)
+            lines = full.read_text(errors="replace").split("\n")
         except OSError:
             continue
         current_func = ""
@@ -277,6 +370,9 @@ def _scan_transfer_py(repo: Path, dirs: list[Path]) -> list[TransferSite]:
                 text = sol.read_text(errors="replace")
             except OSError:
                 continue
+            # Blank comments so a commented-out transfer call is not reported as
+            # a real site (line numbers preserved). (#1918)
+            text = _strip_sol_comments(text)
             current_func = ""
             for i, raw_line in enumerate(text.splitlines(), 1):
                 fm = func_re.search(raw_line)
@@ -316,10 +412,6 @@ _MODIFIER_RE = re.compile(
     r"|requiresAuth|auth|whenNotPaused|initializer|reinitializer)\b",
 )
 
-_STATE_WRITE_RE = re.compile(
-    r"^\s*(\w+)\s*(?:\[[^\]]*\])?\s*=\s*",
-)
-
 # 4A.2 unguarded-writer detection (#1089). The documented output of 4A.2 is the
 # set of *unguarded* state-writing functions, but ``_MODIFIER_RE`` only matches
 # functions that already carry a known modifier, so on its own it can never
@@ -340,21 +432,48 @@ _FUNC_TAIL_KEYWORDS = frozenset({
     "view", "pure", "payable", "virtual", "override", "returns",
 })
 
-# A state-mutating statement: assignment / compound-assignment / ++ / -- /
-# delete / .push(/.pop( on a leading identifier (optionally indexed or a
-# member). A local *declaration* (``uint x = …``) leads with a type word and a
-# second identifier, so it never matches this leading-identifier form.
+# A state-mutating statement: assignment / compound-assignment (incl. shift
+# assigns ``<<=`` / ``>>=``) / ++ / -- / delete / .push(/.pop( on a leading
+# identifier (optionally indexed or a member), plus a bare-identifier *tuple*
+# assignment ``(reserve0, reserve1) = (...)``. A local *declaration*
+# (``uint x = …`` / ``(uint a, uint b) = …``) carries a type word before the
+# name — an internal space the tuple/name element classes cannot span — so it
+# never matches these leading-identifier forms. (#1918: tuple + shift added.)
 _SOL_STATE_WRITE_RE = re.compile(
     r"^\s*(?:"
     r"delete\s+(?P<del>\w+)"
     r"|(?P<push>\w+)(?:\[[^\]]*\]|\.\w+)*\.(?:push|pop)\s*\("
-    r"|(?P<name>\w+)(?:\[[^\]]*\]|\.\w+)*\s*(?:[-+*/%|&^]?=(?!=)|\+\+|--)"
+    r"|\(\s*(?P<tuple>[\w\[\].]*\s*(?:,\s*[\w\[\].]*\s*)+)\)\s*=(?!=)"
+    r"|(?P<name>\w+)(?:\[[^\]]*\]|\.\w+)*\s*(?:<<=|>>=|[-+*/%|&^]?=(?!=)|\+\+|--)"
     r")",
 )
 
 # Rust: pub fn that calls require_auth
 _RS_REQUIRE_AUTH_RE = re.compile(r"\brequire_auth\s*\(")
 _RS_PUB_FN_RE = re.compile(r"pub(?:\s+\w+)?\s+fn\s+(\w+)\s*\(")
+# Any-visibility fn header — used to clamp a forward window to the *next*
+# function of ANY visibility. A private ``fn`` following a getter also ends the
+# window, so its state writes aren't miscredited to the getter (which would then
+# be wrongly surfaced as an unguarded writer). ``pub fn name(`` contains
+# ``fn name(``, so a following pub fn still ends the window. (#1918)
+_RS_ANY_FN_RE = re.compile(r"\bfn\s+\w+\s*[(<]")
+
+# Soroban state-write signals: a set/update/remove/bump on a storage handle —
+# ``env.storage().persistent().set(...)``, ``instance()/temporary().set(...)``,
+# a bare ``storage().set(...)``, or a ``balance += / -=`` map mutation. Read
+# accessors (``.get(...)`` / ``.has(...)``) are deliberately NOT matched, so a
+# getter registers no write and is not surfaced as an unguarded writer. The EVM
+# ``_scan_unguarded_writers`` path already gates on visibility + state-write;
+# this gives the Rust/slither auth paths the same gate. (#1918)
+_RS_STATE_WRITE_RE = re.compile(
+    r"\.storage\s*\(\s*\)"
+    r"(?:\s*\.\s*(?:instance|persistent|temporary)\s*\(\s*\))?"
+    r"\s*\.\s*(?:set|update|remove|bump|extend_ttl)\s*\("
+    r"|\b(?:instance|persistent|temporary)\s*\(\s*\)\s*\."
+    r"\s*(?:set|update|remove|bump|extend_ttl)\s*\("
+    r"|\bstorage\s*\(\s*\)\s*\.\s*(?:set|update|remove)\s*\("
+    r"|\bbalance\w*\s*[-+]="
+)
 
 
 def extract_auth_surface(
@@ -391,8 +510,69 @@ def extract_auth_surface(
     return entries
 
 
+def _rs_fn_end(lines: list[str], start: int) -> int:
+    """Index (exclusive) of the line ending the ``fn`` beginning at ``start``.
+
+    Returns the index of the next ``fn`` declaration of *any* visibility, or
+    ``len(lines)`` when none follows — so a forward auth / state-write window can
+    be clamped to the enclosing function and never leak a neighbour's
+    ``require_auth`` or write into it (the false-negative class fixed for
+    ``_wasm_upgrade_check`` in #1100). Clamping on any-visibility ``fn`` (not only
+    ``pub fn``) stops a private helper's storage write from being miscredited to a
+    getter above it. A following ``pub fn name(`` still ends the window because it
+    contains ``fn name(``. (#1918)
+    """
+    for j in range(start + 1, len(lines)):
+        if _RS_ANY_FN_RE.search(lines[j]):
+            return j
+    return len(lines)
+
+
+def _rs_write_target(line: str) -> str:
+    """Best-effort variable/key name written by a Soroban state-write ``line``."""
+    m = re.search(
+        r"\.\s*(?:set|update|remove|bump|extend_ttl)\s*\(\s*&?([A-Za-z_]\w*)",
+        line,
+    )
+    if m:
+        return m.group(1)
+    m = re.search(r"\b(balance\w*)\s*[-+]=", line)
+    if m:
+        return m.group(1)
+    return ""
+
+
+def _rs_state_vars_written(window: list[str]) -> list[str]:
+    """Distinct Soroban storage keys / balance vars written within ``window``.
+
+    Uses the storage-write detector (``storage().set()`` etc.), so a read-only
+    getter yields no writes and is not later surfaced as an unguarded writer. (#1918)
+    """
+    written: list[str] = []
+    for line in window:
+        if not _RS_STATE_WRITE_RE.search(line):
+            continue
+        key = _rs_write_target(line) or "storage-write"
+        if key not in written:
+            written.append(key)
+    return written
+
+
 def _auth_rs(repo: Path) -> list[AuthEntry]:
-    """Scan .rs files for pub fn; annotate whether require_auth is present."""
+    """Scan .rs files for ``pub fn`` and classify guarded / unguarded-writer.
+
+    Mirrors the EVM auth surface (#1089/#1918):
+
+      * a ``pub fn`` calling ``require_auth`` → emitted guarded
+        (``modifiers=["require_auth"]``);
+      * a ``pub fn`` that writes Soroban state (``storage().set()`` …) *without*
+        ``require_auth`` → surfaced as an unguarded writer (empty ``modifiers``);
+      * a read-only getter (no state write, no auth) → **not** emitted, so Soroban
+        getters (``get_balance``) no longer flood 4B.4's ``unguardedStateWriters``.
+
+    The body window is clamped to the next ``pub fn`` via ``_rs_fn_end`` so a
+    neighbour's ``require_auth`` / state write can't be miscredited. (#1918)
+    """
     entries: list[AuthEntry] = []
     fn_body_re = re.compile(r"pub(?:\s+\w+)?\s+fn\s+(\w+)\s*\(([^)]*)\)")
 
@@ -409,28 +589,31 @@ def _auth_rs(repo: Path) -> list[AuthEntry]:
         lines = text.splitlines()
         i = 0
         while i < len(lines):
-            line = lines[i]
-            m = fn_body_re.search(line)
-            if m:
-                fn_name = m.group(1)
-                # Collect up to 40 lines of the function body
-                body = "\n".join(lines[i: i + 40])
-                has_auth = bool(_RS_REQUIRE_AUTH_RE.search(body))
-                # Build modifiers: list auth calls found or empty if none
-                modifiers = ["require_auth"] if has_auth else []
-                # State vars written: a simple heuristic
-                state_vars: list[str] = []
-                for bl in lines[i: i + 40]:
-                    sv = _STATE_WRITE_RE.match(bl)
-                    if sv and sv.group(1) not in ("let", "if", "while", "for"):
-                        state_vars.append(sv.group(1))
+            m = fn_body_re.search(lines[i])
+            if not m:
+                i += 1
+                continue
+            fn_name = m.group(1)
+            end = _rs_fn_end(lines, i)          # clamp to enclosing function
+            window = lines[i:end]
+            has_auth = bool(_RS_REQUIRE_AUTH_RE.search("\n".join(window)))
+            state_vars = _rs_state_vars_written(window)
+            if has_auth:
                 entries.append(AuthEntry(
-                    file=rel,
-                    function=fn_name,
-                    modifiers=modifiers,
+                    file=rel, function=fn_name,
+                    modifiers=["require_auth"],
                     stateVarsWritten=state_vars[:5],
                 ))
-            i += 1
+            elif state_vars:
+                # Unguarded Soroban state writer — the missing-require_auth bug
+                # 4A.2 exists to surface (empty modifiers → 4B.4 flags it).
+                entries.append(AuthEntry(
+                    file=rel, function=fn_name,
+                    modifiers=[],
+                    stateVarsWritten=state_vars[:5],
+                ))
+            # else: read-only getter with no auth — skip (do not flood 4B.4).
+            i = end if end > i else i + 1
 
     return entries
 
@@ -465,10 +648,25 @@ def _auth_slither(repo: Path, dirs: list[Path]) -> list[AuthEntry]:
             ]
             src = elem.get("source_mapping", {})
             fname = src.get("filename_relative", "") if isinstance(src, dict) else ""
-            if func:
+            if not func:
+                continue
+            if mods:
+                # Guarded function — always surfaced with its modifier(s).
                 entries.append(AuthEntry(
                     file=fname, function=func,
                     modifiers=mods, stateVarsWritten=svars,
+                ))
+                continue
+            # No modifier: surface as an unguarded writer *only* when it truly
+            # writes state and is externally reachable — mirroring the EVM
+            # ``_scan_unguarded_writers`` gate so a view/getter that writes
+            # nothing does not flood 4B.4's ``unguardedStateWriters``. (#1918)
+            visibility = str(elem.get("visibility") or "").lower()
+            externally_reachable = visibility in ("", "public", "external")
+            if svars and externally_reachable:
+                entries.append(AuthEntry(
+                    file=fname, function=func,
+                    modifiers=[], stateVarsWritten=svars,
                 ))
     return entries
 
@@ -514,6 +712,15 @@ def _state_vars_written(body: str) -> list[str]:
     for line in body.splitlines():
         m = _SOL_STATE_WRITE_RE.match(line)
         if not m:
+            continue
+        tup = m.group("tuple")
+        if tup:
+            # A tuple assignment ``(reserve0, reserve1) = (...)`` writes each
+            # left-hand element; take the base identifier of each. (#1918)
+            for part in tup.split(","):
+                pm = re.match(r"\s*([A-Za-z_]\w*)", part)
+                if pm and pm.group(1) not in written:
+                    written.append(pm.group(1))
             continue
         base = m.group("del") or m.group("push") or m.group("name")
         if base and base not in written:
@@ -567,6 +774,12 @@ def _auth_py(repo: Path, dirs: list[Path]) -> list[AuthEntry]:
                 rel = str(sol.relative_to(repo))
             except ValueError:
                 rel = sol.name
+            # Blank comments before modifier extraction so a signature-tail
+            # comment (``external /* TODO onlyOwner */``) is not read as a
+            # modifier — which would fabricate a guard and hide the unguarded
+            # writer. Blanking preserves offsets, so brace-matching in
+            # ``_scan_unguarded_writers`` stays valid. (#1918)
+            text = _strip_sol_comments(text)
             for m in _MODIFIER_RE.finditer(text):
                 entries.append(AuthEntry(
                     file=rel,
@@ -660,7 +873,9 @@ def _osv_scan(repo: Path) -> list[CveFinding]:
                     package=pkg_info.get("name", ""),
                     version=pkg_info.get("version", ""),
                     cve=v.get("id", ""),
-                    severity=v.get("database_specific", {}).get("severity", ""),
+                    # ``database_specific`` may be present-but-null; coalesce so
+                    # ``.get`` never runs on None. (#1918)
+                    severity=(v.get("database_specific") or {}).get("severity", ""),
                     description=v.get("summary", ""),
                     source="osv-scanner",
                 ))
@@ -685,11 +900,14 @@ def _cargo_audit(repo: Path) -> list[CveFinding]:
     for vuln in data.get("vulnerabilities", {}).get("list", []):
         advisory = vuln.get("advisory", {})
         pkg = vuln.get("package", {})
+        # ``cvss`` may be a float / None; the severity field is typed ``str``,
+        # so coerce (None → ""). (#1918)
+        cvss = advisory.get("cvss")
         findings.append(CveFinding(
             package=pkg.get("name", ""),
             version=pkg.get("version", ""),
             cve=advisory.get("id", ""),
-            severity=advisory.get("cvss", ""),
+            severity="" if cvss is None else str(cvss),
             description=advisory.get("title", ""),
             source="cargo-audit",
         ))
@@ -752,7 +970,11 @@ def _wasm_upgrade_check(repo: Path) -> UpgradeCheck:
     """Scan Rust source for update_current_contract_wasm usage and auth."""
     upgrade_re = re.compile(r"update_current_contract_wasm")
     auth_re = re.compile(r"require_auth\s*\(")
-    fn_re = re.compile(r"pub(?:\s+\w+)?\s+fn\s+(\w+)\s*\(")
+    # Match *any* fn declaration (``pub fn``, ``pub(crate) fn``, private ``fn``),
+    # so a private upgrade helper is recognised as the enclosing function rather
+    # than falling through to a prior ``pub fn`` whose guard would be
+    # miscredited. (#1918)
+    fn_re = re.compile(r"\bfn\s+(\w+)\s*\(")
 
     findings: list[str] = []
     passed = True
@@ -771,10 +993,13 @@ def _wasm_upgrade_check(repo: Path) -> UpgradeCheck:
         for i, line in enumerate(lines):
             if not upgrade_re.search(line):
                 continue
-            # Look backward up to 60 lines for the enclosing pub fn, keeping its
-            # start line so the auth window can't leak into a prior function.
+            # Look backward up to 60 lines for the enclosing fn (pub OR private),
+            # keeping its start line so the auth window can't leak into a prior
+            # function. When no enclosing fn is found, clamp to the upgrade line
+            # itself rather than a fixed ``i-40`` back-scan that could pick up a
+            # neighbour's require_auth. (#1918)
             fn_name = ""
-            fn_start = max(0, i - 40)
+            fn_start = i
             for off, bl in enumerate(reversed(lines[max(0, i - 60): i + 1])):
                 fm = fn_re.search(bl)
                 if fm:
@@ -890,11 +1115,19 @@ def _slither_run_errored(result: subprocess.CompletedProcess) -> bool:
     return any(marker in blob for marker in _SLITHER_EXEC_ERROR_MARKERS)
 
 
-def _collect_slither_lines(stdout: str | None, findings: list[str]) -> None:
-    for line in (stdout or "").strip().splitlines():
-        line = line.strip()
-        if line and not line.startswith("INFO:") and not line.startswith("Compilation"):
-            findings.append(line)
+def _collect_slither_lines(
+    stdout: str | None, findings: list[str], stderr: str | None = None,
+) -> None:
+    """Collect real detector lines from slither's output.
+
+    Slither logs its detector output to **stderr** (Python ``logging``), not
+    stdout, so reading only stdout dropped the findings; scan both streams. (#1918)
+    """
+    for stream in (stdout, stderr):
+        for line in (stream or "").strip().splitlines():
+            line = line.strip()
+            if line and not line.startswith("INFO:") and not line.startswith("Compilation"):
+                findings.append(line)
 
 
 def _slither_upgrade_check(
@@ -920,7 +1153,7 @@ def _slither_upgrade_check(
     if slither_errored:
         findings.append("slither detector run did not execute — result inconclusive")
     else:
-        _collect_slither_lines(result.stdout, findings)
+        _collect_slither_lines(result.stdout, findings, result.stderr)
 
     # slither-check-upgradeability needs a ContractName; skip cleanly if none.
     if contract:
@@ -936,7 +1169,7 @@ def _slither_upgrade_check(
             )
             upgrade_passed = False
         else:
-            _collect_slither_lines(result2.stdout, findings)
+            _collect_slither_lines(result2.stdout, findings, result2.stderr)
             upgrade_passed = result2.returncode == 0
     else:
         findings.append(
@@ -1081,11 +1314,16 @@ def _gas_rg(repo: Path, dirs: list[Path]) -> list[GasPattern]:
             continue
         if result.returncode == 1 or not result.stdout:
             continue
+        compiled = re.compile(pattern)
         for line in result.stdout.strip().splitlines():
             m = re.match(r"^(.+?):(\d+):(.*)$", line)
             if not m:
                 continue
             snippet = m.group(3).strip()
+            # Drop hits that live only inside a line comment (keep parity with
+            # the comment-stripped Python path). (#1918)
+            if not compiled.search(_strip_line_comment(snippet)):
+                continue
             if not _gas_pattern_hit(label, snippet):
                 continue
             fpath = m.group(1)
@@ -1115,6 +1353,9 @@ def _gas_py(repo: Path, dirs: list[Path]) -> list[GasPattern]:
                 rel = str(sol.relative_to(repo))
             except ValueError:
                 rel = sol.name
+            # Blank comments so a commented ``selfdestruct(``/``delegatecall(``
+            # is not reported as a real site (line numbers preserved). (#1918)
+            text = _strip_sol_comments(text)
             for i, raw_line in enumerate(text.splitlines(), 1):
                 for regex, label in compiled:
                     if regex.search(raw_line) and _gas_pattern_hit(label, raw_line):
@@ -1243,11 +1484,17 @@ def _extract_synthesis_leads(
     ``threat-model.json`` ``reviewQueue`` (recommended review order). Absent
     both, the Phase-3 ``finalPriority`` order is preserved. (#1287)
     """
-    queue: list[dict] = phase3_synthesis.get("reviewPriorityQueue", [])
+    # Coerce to a list and skip non-dict entries — the queue is external input
+    # and may be malformed; the sibling ``_review_queue_order`` already guards
+    # the same way. (#1918)
+    raw_queue = (phase3_synthesis or {}).get("reviewPriorityQueue", [])
+    queue: list[dict] = raw_queue if isinstance(raw_queue, list) else []
     # Already sorted descending by finalPriority from Phase 3 synthesis
     leads: list[dict] = []
     seen_eps: set[str] = set()
     for entry in queue:
+        if not isinstance(entry, dict):
+            continue
         ep = entry.get("entryPoint", "")
         if ep and ep not in seen_eps:
             seen_eps.add(ep)
@@ -1373,6 +1620,31 @@ def _forge_storage_layout_check(repo: Path) -> UpgradeCheck:
         findings=findings[:50]
     )
 
+# A privileged-role *transfer* method: the transfer verb and the
+# owner/admin/role noun must be *adjacent* (part of one identifier —
+# ``transferOwnership``, ``transferAdmin``, ``setPendingOwner``), not merely both
+# present somewhere in the entry. The old loose ``"transfer" in name and "owner"
+# in name`` mis-fired on a token-moving ``batchTransfer`` sitting on any
+# ``onlyOwner`` node. (#1918)
+_ROLE_TRANSFER_RE = re.compile(
+    r"transfer(?:owner|admin|role)"
+    r"|pending(?:owner|admin|role)"
+    r"|(?:owner|admin|role)transfer",
+    re.IGNORECASE,
+)
+# An accept/claim step may carry a ``pending`` qualifier between the verb and
+# the noun (``acceptPendingOwner``/``acceptPendingAdmin``); ``pending`` is
+# optional so both the plain and pending-qualified names count as an accept
+# mechanism. Without this the pending-qualified accept was classified as a
+# transfer (via ``_ROLE_TRANSFER_RE``'s pending branch) but not as an accept,
+# yielding a false-positive "two-step transfer without accept". (#1918)
+_ROLE_ACCEPT_RE = re.compile(
+    r"accept(?:pending)?(?:owner|admin|role|ership|defaultadmin)"
+    r"|claim(?:pending)?(?:owner|admin|role|ership)",
+    re.IGNORECASE,
+)
+
+
 def _two_step_role_check(repo: Path, ga: dict) -> UpgradeCheck:
     """Explicit capability scan for two-step roles to prevent admin key migration fat-finger errors."""
     findings = []
@@ -1381,21 +1653,26 @@ def _two_step_role_check(repo: Path, ga: dict) -> UpgradeCheck:
     # authGraph is nested under traitAnalysis as AuthTraitGraph{entries,
     # unprotectedStructs}; each entry is {node, authTraits, inherited, note}.
     auth_graph = (ga.get("traitAnalysis") or {}).get("authGraph", {})
-    entries = auth_graph.get("entries", [])
+    entries = auth_graph.get("entries") or []
 
     has_transfer = False
     has_accept = False
 
-    # Simple semantic check from Graph Analysis Auth Traits
+    # Semantic check from Graph Analysis Auth Traits. Match the specific
+    # role-migration method names (adjacent verb+noun) rather than loose
+    # co-occurring substrings, so a plain token ``transfer`` no longer looks like
+    # an ownership transfer. (#1918)
     for entry in entries:
+        if not isinstance(entry, dict):
+            continue
         node = (entry.get("node") or "").lower()
-        traits_text = " ".join(entry.get("authTraits") or []).lower()
+        traits_text = " ".join(
+            str(t) for t in (entry.get("authTraits") or [])
+        ).lower()
         name = f"{node} {traits_text}"
-        if "transfer" in name and ("owner" in name or "admin" in name):
+        if _ROLE_TRANSFER_RE.search(name):
             has_transfer = True
-        if "accept" in name and ("owner" in name or "admin" in name):
-            has_accept = True
-        if "claim" in name and ("owner" in name or "admin" in name):
+        if _ROLE_ACCEPT_RE.search(name):
             has_accept = True
 
     if has_transfer and not has_accept:

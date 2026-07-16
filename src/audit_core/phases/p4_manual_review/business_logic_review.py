@@ -41,16 +41,51 @@ def _norm_sev(sev: str, default: str = "medium") -> str:
     return "informational" if s == "info" else s
 
 
+def _as_list(value: object) -> list:
+    """Coerce *value* to a list without char-iterating a string or crashing.
+
+    A truthy non-iterable (``specDrift: 5``) or a bare string degrades to an
+    empty list rather than blowing up the ``for`` loop that consumes it. (#1920)
+    """
+    if isinstance(value, list):
+        return value
+    if isinstance(value, tuple):
+        return list(value)
+    return []
+
+
+def _as_spec_list(value: object) -> list[str]:
+    """Coerce a flowSpec layer to a list of non-empty spec-item strings.
+
+    A layer supplied as a bare string (``preconditions: "caller must be owner"``)
+    becomes a single item rather than being char-iterated and then counted
+    "populated" with zero real checking; anything non-string/list degrades to
+    ``[]``. (#1920)
+    """
+    if isinstance(value, str):
+        s = value.strip()
+        return [s] if s else []
+    if isinstance(value, list):
+        seq: list = value
+    elif isinstance(value, tuple):
+        seq = list(value)
+    else:
+        return []
+    return [str(x).strip() for x in seq if str(x).strip()]
+
+
 def _invariant_items(invariants: dict) -> list[SpecConformanceItem]:
     items: list[SpecConformanceItem] = []
+    if not isinstance(invariants, dict):
+        return items
     for category in ("accounting", "authorization", "lifecycle", "economic"):
-        for inv in invariants.get(category) or []:
+        for inv in _as_list(invariants.get(category)):
             if not isinstance(inv, dict):
                 continue
             desc = str(inv.get("description", "")).strip()
             if not desc:
                 continue
-            related = [r for r in (inv.get("related") or []) if isinstance(r, str)]
+            related = [r for r in _as_list(inv.get("related")) if isinstance(r, str)]
             items.append(SpecConformanceItem(
                 spec=desc,
                 category=category,
@@ -68,7 +103,7 @@ def _invariant_items(invariants: dict) -> list[SpecConformanceItem]:
 
 def _drift_items(spec_drift: list) -> list[SpecConformanceItem]:
     items: list[SpecConformanceItem] = []
-    for d in spec_drift or []:
+    for d in _as_list(spec_drift):
         if not isinstance(d, dict):
             continue
         claim = str(d.get("claim", "")).strip()
@@ -101,7 +136,7 @@ def _threat_drift_items(spec_drift_findings: list) -> list[SpecConformanceItem]:
     ``recon.specDrift``, silently ignoring it. (#1085)
     """
     items: list[SpecConformanceItem] = []
-    for d in spec_drift_findings or []:
+    for d in _as_list(spec_drift_findings):
         if not isinstance(d, dict):
             continue
         expected = str(d.get("expected", "")).strip()
@@ -154,17 +189,27 @@ _GUARD_RE = re.compile(
     re.IGNORECASE,
 )
 
-# A line that emits an event (Solidity ``emit``, Soroban ``events().publish``,
-# an event-declaration / ``#[..event..]`` attribute line).
+# A line that *emits* an event (Solidity ``emit``, Soroban ``events().publish``,
+# a Rust ``#[..event..]`` attribute). The bare ``event`` keyword is deliberately
+# excluded: it matched a Solidity ``event Settled(...)`` *declaration*, so a
+# declared-but-never-emitted event wrongly satisfied the events layer. (#1920)
 _EMIT_RE = re.compile(
-    r"\bemit\b|\.emit\(|events\(\)|\bpublish\b|#\[[^\]]*event[^\]]*\]|\bevent\b",
+    r"\bemit\b|\.emit\(|events\(\)|\bpublish\b|#\[[^\]]*event[^\]]*\]",
     re.IGNORECASE,
 )
 
 
 def _strip_comments(text: str) -> str:
+    """Strip comments *and* string/char literals from *text*.
+
+    Identifier-looking tokens inside a literal — ``require(x, "totalShares must
+    grow")`` — are prose, not code presence, so they must not count when a
+    flowSpec item is matched against the source. (#1920)
+    """
     text = re.sub(r"/\*.*?\*/", " ", text, flags=re.DOTALL)
     text = re.sub(r"//[^\n]*", " ", text)
+    text = re.sub(r'"(?:\\.|[^"\\])*"', ' "" ', text)
+    text = re.sub(r"'(?:\\.|[^'\\])*'", " '' ", text)
     return text
 
 
@@ -172,31 +217,106 @@ def _signal_tokens(text: str) -> set[str]:
     return {t for t in _TOKEN_RE.findall(text or "") if t.lower() not in _STOPWORDS}
 
 
+# Directory segments (relative to the repo root) that hold non-production
+# Solidity/Rust — tests, mocks/fixtures, vendored/build dependencies, and the
+# framework's own ``audit-output``/``audit-core`` trees (a phase-6 exploit
+# scaffold ``.sol`` written under ``audit-output/`` must not be scanned as
+# production source and satisfy a real flow). A mock's ``require``/``emit``/token
+# must not be able to satisfy a *production* flow, so these are excluded — at any
+# path depth — from the source gathered for the flow diff. (#1920)
+_EXCLUDED_DIRS = frozenset({
+    "test", "tests", "testing",
+    "mock", "mocks", "__mocks__",
+    "fixture", "fixtures",
+    "node_modules", "vendor", "dependencies", "deps",
+    "target", "out", "artifacts", "cache", "coverage", "build", ".git",
+    "script", "scripts", "examples", "example",
+    "audit-output", "audit-core",
+})
+
+# Foundry-style dependency dirs (``lib``/``libs``/``libraries``) hold vendored
+# third-party code *only* when they sit at the repo root — a top-level ``lib/`` is
+# deps, but ``src/libraries/`` (Uniswap-style TickMath/FullMath) is production
+# internal code that must be kept. So, unlike ``_EXCLUDED_DIRS``, these are
+# excluded only at ``rel_parts[0]`` (the top level), never at any depth. (#1920)
+_ROOT_DEP_DIRS = frozenset({"lib", "libs", "libraries"})
+
+
+def _is_test_or_mock_file(name: str) -> bool:
+    """True for a file whose *name* marks it as test/mock (not production)."""
+    low = name.lower()
+    return (
+        ".t.sol" in low
+        or ".test." in low
+        or "mock" in low
+        or low.startswith("test")
+        or low.endswith("_test.rs")
+    )
+
+
 def _gather_source(repo: Path | None) -> str:
-    """Concatenate (comment-stripped) Solidity/Rust source under *repo*."""
+    """Concatenate (comment/literal-stripped) production Solidity/Rust source.
+
+    Recursively globs ``*.sol`` and ``*.rs`` under *repo* — so contracts under a
+    monorepo's ``packages/*/src`` or a non-standard top-level dir are still
+    found — while excluding test/mock/dependency directories (relative to the
+    repo root) and test/mock filenames. (#1920)
+    """
     if repo is None:
         return ""
-    files: list[Path] = []
-    for d in ("src", "contracts", "solidity", "protocol", "programs", "lib"):
-        base = repo / d
-        if base.is_dir():
-            files.extend(sorted(base.rglob("*.sol")))
-    files.extend(
-        p for p in repo.rglob("*.rs")
-        if "target" not in p.parts
-        and not any(seg in p.parts for seg in ("tests", "test"))
-    )
     seen: set[Path] = set()
     texts: list[str] = []
-    for f in files:
-        if f in seen:
-            continue
-        seen.add(f)
-        try:
-            texts.append(f.read_text(encoding="utf-8", errors="ignore"))
-        except OSError:
-            continue
+    for pattern in ("*.sol", "*.rs"):
+        for f in sorted(repo.rglob(pattern)):
+            try:
+                rel_parts = f.relative_to(repo).parts
+            except ValueError:
+                rel_parts = f.parts
+            if any(seg.lower() in _EXCLUDED_DIRS for seg in rel_parts):
+                continue
+            # Exclude a *top-level* Foundry ``lib/`` deps dir but keep an internal
+            # ``src/libraries/`` — the root-dep dirs are only deps at depth 0. (#1920)
+            if len(rel_parts) > 1 and rel_parts[0].lower() in _ROOT_DEP_DIRS:
+                continue
+            if _is_test_or_mock_file(f.name):
+                continue
+            if f in seen:
+                continue
+            seen.add(f)
+            try:
+                texts.append(f.read_text(encoding="utf-8", errors="ignore"))
+            except OSError:
+                continue
     return _strip_comments("\n".join(texts))
+
+
+def _function_body(source: str, name: str) -> str | None:
+    """Best-effort extraction of the body of function *name* from *source*.
+
+    Matches Solidity ``function name(`` and Rust ``fn name(`` and returns the
+    brace-delimited body, giving the flow diff per-function locality so a guard
+    in an unrelated function can't satisfy this flow's precondition. Returns
+    ``None`` when the function can't be located, so the caller falls back to the
+    whole-source haystack. (#1920)
+    """
+    if not name:
+        return None
+    m = re.search(rf"\b(?:function|fn)\s+{re.escape(name)}\b", source)
+    if not m:
+        return None
+    brace = source.find("{", m.end())
+    if brace == -1:
+        return None
+    depth = 0
+    for i in range(brace, len(source)):
+        c = source[i]
+        if c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return source[brace + 1:i]
+    return source[brace + 1:]
 
 
 def _item_found(spec_item: str, haystack: str) -> bool:
@@ -208,12 +328,21 @@ def _item_found(spec_item: str, haystack: str) -> bool:
 
 
 def _layer_missing(layer: object, haystack: str) -> bool:
-    """True if the layer is populated but at least one item is absent from code."""
+    """True if the layer is populated but at least one *checkable* item is absent.
+
+    An item made only of stopwords/operators (``"amount > 0"``, ``"caller is the
+    user"``) tokenises to nothing — it is *un-checkable*, not *missing*, so it is
+    skipped rather than marking the whole flow unenforced/high. (#1920)
+    """
     if not isinstance(layer, list):
         return False
     for raw in layer:
         item = str(raw).strip()
-        if item and not _item_found(item, haystack):
+        if not item:
+            continue
+        if not _signal_tokens(item):
+            continue  # un-checkable ≠ missing
+        if not _item_found(item, haystack):
             return True
     return False
 
@@ -229,23 +358,41 @@ def _flow_items(flow_specs: list, source: str) -> list[SpecConformanceItem]:
         return items
     guards = "\n".join(ln for ln in source.splitlines() if _GUARD_RE.search(ln))
     emits = "\n".join(ln for ln in source.splitlines() if _EMIT_RE.search(ln))
-    for fs in flow_specs or []:
+    for fs in _as_list(flow_specs):
         if not isinstance(fs, dict):
             continue
         flow = str(fs.get("flow", "")).strip()
         if not flow:
             continue
-        # (layer label, spec items, code slice the layer must show up in)
+        # Per-function locality: when the flow name maps to a function, diff each
+        # layer against *that function's* body only, so a guard/emit in an
+        # unrelated function can't satisfy this flow. Falls back to the whole
+        # source when the function can't be located. (#1920)
+        body = _function_body(source, flow)
+        if body is not None:
+            local_source = body
+            local_guards = "\n".join(
+                ln for ln in body.splitlines() if _GUARD_RE.search(ln)
+            )
+            local_emits = "\n".join(
+                ln for ln in body.splitlines() if _EMIT_RE.search(ln)
+            )
+        else:
+            local_source, local_guards, local_emits = source, guards, emits
+        # (layer label, spec items, code slice the layer must show up in). Each
+        # layer is coerced so a bare-string layer is one item, not char-iterated.
         layers = (
-            ("preconditions", fs.get("preconditions"), guards),
-            ("state-transitions", fs.get("stateTransitions"), source),
-            ("postconditions", fs.get("postconditions"), source),
-            ("events", fs.get("events"), emits),
+            ("preconditions", _as_spec_list(fs.get("preconditions")), local_guards),
+            ("state-transitions", _as_spec_list(fs.get("stateTransitions")),
+             local_source),
+            ("postconditions", _as_spec_list(fs.get("postconditions")),
+             local_source),
+            ("events", _as_spec_list(fs.get("events")), local_emits),
         )
         populated = 0
         missing: list[str] = []
         for label, layer, haystack in layers:
-            if not [str(x).strip() for x in (layer or []) if str(x).strip()]:
+            if not layer:
                 continue
             populated += 1
             if _layer_missing(layer, haystack):
@@ -303,28 +450,32 @@ def run_business_logic_review(
     invariants-as-prompts + spec-drift behaviour. Returns a
     ``BusinessLogicReview`` payload.
     """
-    invariants = invariants or {}
-    recon = recon or {}
-    threat_model = threat_model or {}
+    # Guard truthy non-dict inputs (a list/scalar) so ``.get`` can't crash. (#1920)
+    invariants = invariants if isinstance(invariants, dict) else {}
+    recon = recon if isinstance(recon, dict) else {}
+    threat_model = threat_model if isinstance(threat_model, dict) else {}
 
     inv_items = _invariant_items(invariants)
     drift_items = (
-        _drift_items(recon.get("specDrift") or [])
-        + _threat_drift_items(threat_model.get("specDriftFindings") or [])
+        _drift_items(recon.get("specDrift"))
+        + _threat_drift_items(threat_model.get("specDriftFindings"))
     )
-    # Both sources can report the same drift — keep the first per spec text.
-    seen: set[str] = set()
-    deduped: list[SpecConformanceItem] = []
+    # Both sources can report the same drift — dedup per spec text, keeping the
+    # *higher* severity so a threat-model finding is not shadowed by a lower
+    # recon one (or vice versa). First-seen order is otherwise preserved. (#1920)
+    by_key: dict[str, SpecConformanceItem] = {}
+    order: list[str] = []
     for it in drift_items:
         key = it.spec.strip().lower()
-        if key in seen:
-            continue
-        seen.add(key)
-        deduped.append(it)
-    drift_items = deduped
+        if key not in by_key:
+            by_key[key] = it
+            order.append(key)
+        elif severity_rank(it.severity) > severity_rank(by_key[key].severity):
+            by_key[key] = it
+    drift_items = [by_key[k] for k in order]
 
     flow_items = _flow_items(
-        threat_model.get("flowSpecs") or [], _gather_source(repo),
+        threat_model.get("flowSpecs"), _gather_source(repo),
     )
     # drift + unenforced flows are the real gaps → front of the list
     items = drift_items + flow_items + inv_items

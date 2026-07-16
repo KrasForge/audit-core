@@ -61,11 +61,48 @@ def _sol_dirs(repo: Path) -> list[Path]:
     return [repo / d for d in candidates if (repo / d).is_dir()]
 
 
-def _sol_files(dirs: list[Path]) -> list[Path]:
-    """Return all .sol files under the given directories."""
+# Directory segments and filename markers that denote test / mock / build
+# artifacts. Excluded from the .sol source gather (mirrors the .rs test filter)
+# so a mock's transfer/require/rounding does not pollute the accounting / auth /
+# MEV scans, and a ``MockVault.sol`` is not picked up as an implementation of
+# ``Vault`` by the substring match in ``_contract_files``.
+_SOL_EXCLUDE_DIRS: frozenset[str] = frozenset({
+    "test", "tests", "mock", "mocks", "mockups", "script", "scripts",
+    "node_modules", "out", "cache", "artifacts", "coverage", "target",
+    "forge-std", "ds-test",
+})
+
+
+def _is_excluded_sol(path: Path, repo: Path) -> bool:
+    """True when *path* is a test/mock/build ``.sol`` file that must not pollute
+    the source scans. Keyed on the path's directory segments (relative to *repo*)
+    and on the filename (``Mock*``/``*.t.sol``/``*.test.*``/``*.spec.sol``)."""
+    try:
+        parts = path.relative_to(repo).parts
+    except ValueError:
+        parts = path.parts
+    for seg in parts[:-1]:                       # directory segments only
+        if seg.lower() in _SOL_EXCLUDE_DIRS:
+            return True
+    name = path.name.lower()
+    if "mock" in name:
+        return True
+    if name.endswith((".t.sol", ".spec.sol")) or ".test." in name:
+        return True
+    return False
+
+
+def _sol_files(dirs: list[Path], repo: Path) -> list[Path]:
+    """Return all non-test/mock ``.sol`` files under the given directories.
+
+    Test/mock/build files are excluded (relative to *repo*) so they don't
+    pollute the accounting/auth/MEV scans — the ``.sol`` counterpart of the
+    ``.rs`` test filter in :func:`_rs_source_files`."""
     files: list[Path] = []
     for d in dirs:
-        files.extend(sorted(d.rglob("*.sol")))
+        files.extend(
+            f for f in sorted(d.rglob("*.sol")) if not _is_excluded_sol(f, repo)
+        )
     return files
 
 
@@ -76,6 +113,37 @@ def _rs_source_files(repo: Path) -> list[Path]:
         if "target" not in p.parts
         and not any(seg in p.parts for seg in ("tests", "test"))
     )
+
+
+def _as_list(value: object) -> list:
+    """Coerce a possibly-null / non-iterable value to a safe list.
+
+    Upstream artifacts routinely carry a present-but-null field (``"key":
+    null``); ``dict.get(k, [])`` then returns the stored ``None`` and iterating /
+    ``list()``-ing it aborts the whole 4B run. Normalise so callers can iterate
+    unconditionally: ``None`` → ``[]``, a list is returned as-is, a tuple/set is
+    listed, and any other scalar is wrapped in a one-element list (downstream
+    element guards filter anything of the wrong shape)."""
+    if value is None:
+        return []
+    if isinstance(value, list):
+        return value
+    if isinstance(value, (tuple, set)):
+        return list(value)
+    return [value]
+
+
+def _as_str(value: object) -> str:
+    """Coerce a possibly-null scalar to a string (``None`` → ``""``).
+
+    Guards the many ``x.get("k", "") + …`` / ``x.get("k", "").lower()`` sinks
+    against a present-but-null field, which returns ``None`` and blows up on
+    ``None + str`` / ``None.lower()``."""
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    return str(value)
 
 
 # ── 4B.1  Accounting Equation Extraction ────────────────────────────────
@@ -91,7 +159,13 @@ _FEE_RE = re.compile(
     re.IGNORECASE,
 )
 
-_ROUNDING_RE = re.compile(r"/\s*\d+|/\s*\w+")
+# A division whose denominator is a word or an opening paren. The negative
+# lookbehind ``(?<![/*])`` keeps ``//`` (line comment) and ``/*``/``*/`` (block
+# comment) delimiters from matching; the ``[\w(]`` denominator class matches a
+# parenthesised denominator such as the ERC4626 virtual-shares pattern
+# ``amount / (totalAssets + 1)`` (previously a false negative). Applied to the
+# pre-``//`` code slice so a trailing comment word can't false-positive.
+_ROUNDING_RE = re.compile(r"(?<![/*])/\s*[\w(]")
 
 # Regex to extract Solidity types from state variable declarations and
 # function return types.  Matches patterns like:
@@ -104,6 +178,12 @@ _STATE_VAR_TYPE_RE = re.compile(
 )
 _RETURNS_TYPE_RE = re.compile(
     r"returns\s*\(\s*(uint\d*|int\d*|address|bool|bytes\d*|string)\s*\)",
+)
+
+# Visibility / mutability modifiers that mark a contract state-variable
+# declaration (as opposed to a local / loop variable).
+_STATE_VAR_MODIFIER_RE = re.compile(
+    r"\b(public|private|internal|external|constant|immutable)\b",
 )
 
 # Regex to detect share-price equations: numerator * or / denominator
@@ -132,6 +212,21 @@ def _extract_sol_type(line: str, var_name: str) -> str:
     return ""
 
 
+def _is_fee_state_var(line: str, name: str) -> bool:
+    """Gate fee-reward tagging to genuine contract state variables.
+
+    ``_FEE_RE`` matches generic ledger words (``fee``/``reward``/``accrued``/
+    ``pending``/``debt``/``liability``/``index``); without a context gate a local
+    loop counter such as ``uint index = 0;`` was mis-tagged as an
+    ``AccountingVar(role="fee-reward")`` and fed the fee-stacking / fee-truncation
+    correlation. Only a state-variable declaration — typed, named after the
+    keyword, and carrying a visibility/mutability modifier — qualifies."""
+    m = _STATE_VAR_TYPE_RE.match(line)
+    if not m or m.group(2) != name:
+        return False
+    return bool(_STATE_VAR_MODIFIER_RE.search(line))
+
+
 def extract_accounting_equations(
     repo: Path,
     value_flow: dict | None = None,
@@ -156,7 +251,7 @@ def extract_accounting_equations(
     dirs = _sol_dirs(repo)
     per_contract: dict[str, AccountingEquation] = {}
 
-    for sol in _sol_files(dirs):
+    for sol in _sol_files(dirs, repo):
         try:
             text = sol.read_text(errors="replace")
         except OSError:
@@ -183,16 +278,20 @@ def extract_accounting_equations(
                     varType=_extract_sol_type(line, name),
                     role=_classify_accounting_role(name),
                 ))
-            if _FEE_RE.search(line) and "=" in line:
-                m = _FEE_RE.search(line)
-                name = m.group(1) if m else ""
+            fee_m = _FEE_RE.search(line)
+            if fee_m and "=" in line and _is_fee_state_var(line, fee_m.group(1)):
+                name = fee_m.group(1)
                 acct_hits.append(AccountingVar(
                     contract=contract_name,
                     name=name,
                     varType=_extract_sol_type(line, name),
                     role="fee-reward",
                 ))
-            if _ROUNDING_RE.search(line) and not line.strip().startswith("//"):
+            # Rounding: scan only the code slice before any ``//`` comment so a
+            # trailing comment word can't false-positive, and match a division
+            # whose denominator is a word or ``(`` (parenthesised denominator).
+            code = line.split("//", 1)[0]
+            if _ROUNDING_RE.search(code):
                 rounding_hits.append(f"{rel}:{i}: {line.strip()}")
             # Detect share-price equations (e.g. amount * totalSupply / totalAssets)
             seq = _SHARE_EQUATION_RE.search(line)
@@ -200,8 +299,11 @@ def extract_accounting_equations(
                 share_equations.append(seq.group(1).strip())
 
         if acct_hits or rounding_hits:
+            # Key by the file's relative path, not the bare stem: two files that
+            # share a stem (``v1/Vault.sol`` and ``v2/Vault.sol``) must produce
+            # distinct equations instead of silently merging into one.
             eq = per_contract.setdefault(
-                contract_name,
+                rel,
                 AccountingEquation(contract=contract_name),
             )
             eq.variables.extend(acct_hits)
@@ -407,8 +509,18 @@ _FUNC_SIG_RE = re.compile(r"function\s+(\w+)\s*\(")
 # whose own name isn't swap-like (harvest/rebalance/zap). Keyed on the member
 # call (leading ``.``), so a plain ``function swap(...)`` signature — which has
 # no preceding ``.`` — is not matched here and stays keyed by name (#1093).
+# Constrained to known DEX selectors so a non-DEX member call whose name merely
+# starts with "swap" — e.g. Gnosis Safe ``swapOwner(...)`` — no longer flags its
+# enclosing function as an MEV surface (#…). Matches a bare ``.swap(`` (Uni V2
+# pair / generic pool), the canonical Uniswap V2 ``swap{Exact,Tokens,ETH}…``
+# selectors, and Uniswap V3 ``exactInput``/``exactOutput`` (Single) — but not
+# ``swapOwner``/``swapProxy`` and friends.
 _INTERFACE_SWAP_RE = re.compile(
-    r"\.\s*(swap\w*|exactInput\w*|exactOutput\w*)\s*\(",
+    r"\.\s*(?:"
+    r"swap\s*\("                                   # bare pool.swap(
+    r"|swap(?:Exact|Tokens|ETH)\w*\s*\("          # Uni V2 canonical swap*
+    r"|exactInput\w*\s*\(|exactOutput\w*\s*\("    # Uni V3
+    r")",
     re.IGNORECASE,
 )
 
@@ -446,11 +558,16 @@ def _function_extent(lines: list[str], idx0: int) -> str:
     Scoping the slippage/deadline search to a single function's own extent
     stops a neighbouring function's ``minOut``/``deadline`` param — or any
     protection text further down the file — from suppressing a
-    missing-protection finding on this function (#1094)."""
+    missing-protection finding on this function (#1094).
+
+    Brace depth is tracked to the matching close with no hard line cap, so a
+    swap-like function longer than the old 80-line window whose ``minOut`` /
+    ``deadline`` guard sits past line 80 is no longer scanned without it (which
+    produced a false ``missingProtection``)."""
     out: list[str] = []
     depth = 0
     started = False
-    for j in range(idx0, min(len(lines), idx0 + 80)):
+    for j in range(idx0, len(lines)):
         out.append(lines[j])
         depth += lines[j].count("{") - lines[j].count("}")
         if "{" in lines[j]:
@@ -462,6 +579,25 @@ def _function_extent(lines: list[str], idx0: int) -> str:
         if not started and ";" in lines[j]:
             break
     return "\n".join(out)
+
+
+def _function_is_bodyless(lines: list[str], idx0: int) -> bool:
+    """True when the function whose signature starts at 0-based *idx0* is a
+    bodyless interface/abstract declaration — terminated by ``;`` before any
+    ``{`` (handles single- and multi-line signatures).
+
+    Such a declaration has no body to protect, so the MEV scan must not flag it
+    as missing slippage/deadline: a signature-only ``function swap(...) external;``
+    otherwise always reported ``missingProtection="both"`` (false positive on
+    every interface / abstract method)."""
+    for j in range(idx0, len(lines)):
+        seg = re.sub(r"//[^\n]*", "", lines[j])
+        seg = re.sub(r"/\*.*?\*/", "", seg)
+        if "{" in seg:
+            return False
+        if ";" in seg:
+            return True
+    return False
 
 
 def _value_flow_functions(value_flow: dict | None) -> set[str]:
@@ -535,7 +671,7 @@ def detect_mev_surfaces(
     dirs = _sol_dirs(repo)
     surfaces: list[MevSurface] = []
 
-    for sol in _sol_files(dirs):
+    for sol in _sol_files(dirs, repo):
         try:
             text = sol.read_text(errors="replace")
         except OSError:
@@ -566,6 +702,12 @@ def detect_mev_surfaces(
             name_is_swap = bool(_MEV_FUNC_RE.search(line))
             cast_swap = bool(_INTERFACE_SWAP_RE.search(window))
             if not (name_is_swap or cast_swap):
+                continue
+
+            # A bodyless interface/abstract declaration has no body to protect —
+            # skip it so a signature-only ``function swap(...) external;`` isn't
+            # false-flagged as missing slippage/deadline.
+            if _function_is_bodyless(lines, i - 1):
                 continue
 
             has_slippage = bool(_SLIPPAGE_RE.search(window))
@@ -658,40 +800,51 @@ def aggregate_coverage_gaps(
     """
     gaps = CoverageGapAgg()
 
-    syn = phase3_synthesis or {}
+    syn = phase3_synthesis if isinstance(phase3_synthesis, dict) else {}
 
     if syn:
-        # Unresolved: priority-queue entries with no confirmed-lead boost
-        for entry in syn.get("reviewPriorityQueue", []):
+        # Unresolved: priority-queue entries with no confirmed-lead boost. A
+        # present-but-null ``reviewPriorityQueue`` (or a non-dict entry) must not
+        # abort the run.
+        for entry in _as_list(syn.get("reviewPriorityQueue")):
+            if not isinstance(entry, dict):
+                continue
             if not entry.get("boostReasons"):
-                ep = entry.get("entryPoint", "")
-                ac = entry.get("accessControl", "")
+                ep = _as_str(entry.get("entryPoint"))
+                ac = _as_str(entry.get("accessControl"))
                 label = f"{ep} [{ac}]" if ac else ep
                 if label:
                     gaps.unresolvedSuspicious.append(label)
 
         # Untested clusters: synthesis already filtered to zero-coverage ones
-        for name in syn.get("uncoveredRiskClusters", []):
+        for name in _as_list(syn.get("uncoveredRiskClusters")):
             if isinstance(name, str) and name:
                 gaps.untestedRiskClusters.append(name)
 
         # Synthesis blind spots = uncovered clusters + unvalidated hypotheses
         seen_blindspots: set[str] = set(gaps.untestedRiskClusters)
-        for hypo in syn.get("unvalidatedHypotheses", []):
+        for hypo in _as_list(syn.get("unvalidatedHypotheses")):
             if not isinstance(hypo, dict):
                 continue
-            rc = hypo.get("riskCluster", "") or hypo.get("hypothesis", "")
+            rc = _as_str(hypo.get("riskCluster")) or _as_str(hypo.get("hypothesis"))
             if rc and rc not in seen_blindspots:
                 seen_blindspots.add(rc)
                 gaps.synthesisBlindSpots.append(rc)
     else:
         # Fallback: raw triage
-        suspicious = list((triage or {}).get("suspicious", []))
-        suspicious.sort(key=lambda x: x.get("confidence", 0) if isinstance(x, dict) else 0, reverse=True)
+        raw_triage = triage if isinstance(triage, dict) else {}
+        suspicious = [
+            x for x in _as_list(raw_triage.get("suspicious")) if isinstance(x, dict)
+        ]
+        suspicious.sort(
+            key=lambda x: x.get("confidence", 0)
+            if isinstance(x.get("confidence"), (int, float)) else 0,
+            reverse=True,
+        )
         for item in suspicious:
             label = item.get("title", item.get("detector", str(item)))
             if isinstance(label, str):
-                cat = item.get("category", "")
+                cat = _as_str(item.get("category"))
                 if cat:
                     label = f"{label} [{cat}]"
                 gaps.unresolvedSuspicious.append(label)
@@ -700,27 +853,33 @@ def aggregate_coverage_gaps(
         # #1103 every threat-model cluster was dumped here unconditionally,
         # contradicting the "clusters with no findings" contract and — because
         # the CLI never threads synthesis — over-reporting on every run.
-        findings = list((triage or {}).get("confirmedLeads", [])) + list(
-            (triage or {}).get("suspicious", [])
-        )
-        for cluster in (threat_model or {}).get("riskClusters", []):
+        findings = [
+            f for f in (
+                _as_list(raw_triage.get("confirmedLeads"))
+                + _as_list(raw_triage.get("suspicious"))
+            ) if isinstance(f, dict)
+        ]
+        tm = threat_model if isinstance(threat_model, dict) else {}
+        for cluster in _as_list(tm.get("riskClusters")):
             name = cluster.get("name", str(cluster)) if isinstance(cluster, dict) else str(cluster)
             if not _findings_cover_cluster(name, findings):
                 gaps.untestedRiskClusters.append(name)
 
     # Zero-coverage functions from Phase 3.3
-    for fn in (coverage_analysis or {}).get("zeroCoverageFunctions", []):
+    ca = coverage_analysis if isinstance(coverage_analysis, dict) else {}
+    for fn in _as_list(ca.get("zeroCoverageFunctions")):
         label = fn.get("function", str(fn)) if isinstance(fn, dict) else str(fn)
         gaps.zeroCoverageFunctions.append(label)
 
     # Untraced transfer sites from 4A
-    for site in (review_prep or {}).get("transferSites", []):
+    rp = review_prep if isinstance(review_prep, dict) else {}
+    for site in _as_list(rp.get("transferSites")):
         if isinstance(site, dict):
             label = f"{site.get('file', '')}:{site.get('line', '')}"
             gaps.untracedTransferSites.append(label)
 
     # Unguarded functions from 4A auth surface
-    for entry in (review_prep or {}).get("authSurface", []):
+    for entry in _as_list(rp.get("authSurface")):
         if isinstance(entry, dict) and not entry.get("modifiers"):
             gaps.unguardedStateWriters.append(
                 f"{entry.get('file', '')}:{entry.get('function', '')}"
@@ -777,31 +936,34 @@ def generate_fuzz_scaffolds(
                 ))
     else:
         if not skip_tools and which("slither"):
-            dirs = _sol_dirs(repo)
-            for d in dirs:
-                for sol in sorted(d.rglob("*.sol")):
-                    contract_name = sol.stem
-                    scaffolds.append(FuzzScaffold(
-                        contract=contract_name,
-                        tool="slither-prop",
-                    ))
+            # Use the filtered gather so test/mock .sol files don't spawn
+            # scaffolds for code that isn't in scope.
+            for sol in _sol_files(_sol_dirs(repo), repo):
+                scaffolds.append(FuzzScaffold(
+                    contract=sol.stem,
+                    tool="slither-prop",
+                ))
 
-    # Map invariants to their matching contracts/crates
+    # Map invariants to their matching contracts/crates. Each invariant field
+    # may be present-but-null; coerce lists and scalars so a null description /
+    # related list can't abort the run.
+    inv_map = invariants if isinstance(invariants, dict) else {}
     for category in ("accounting", "authorization", "lifecycle", "economic"):
-        for inv in (invariants or {}).get(category, []):
-            if isinstance(inv, dict):
-                inv_id = inv.get("id", "")
-                inv_desc = inv.get("description", "").lower()
-                inv_related = [r.lower() for r in inv.get("related", [])]
-                if inv_id:
-                    for sc in scaffolds:
-                        sc_name = sc.contract.lower()
-                        if (
-                            sc_name in inv_desc
-                            or sc_name in inv_id.lower()
-                            or any(sc_name in r for r in inv_related)
-                        ):
-                            sc.invariantsCovered.append(inv_id)
+        for inv in _as_list(inv_map.get(category)):
+            if not isinstance(inv, dict):
+                continue
+            inv_id = _as_str(inv.get("id"))
+            inv_desc = _as_str(inv.get("description")).lower()
+            inv_related = [_as_str(r).lower() for r in _as_list(inv.get("related"))]
+            if inv_id:
+                for sc in scaffolds:
+                    sc_name = sc.contract.lower()
+                    if (
+                        sc_name in inv_desc
+                        or sc_name in inv_id.lower()
+                        or any(sc_name in r for r in inv_related)
+                    ):
+                        sc.invariantsCovered.append(inv_id)
 
     _log(f"generated {len(scaffolds)} fuzz scaffolds")
     return scaffolds
@@ -865,15 +1027,17 @@ def _infer_relevant_objectives(
     """
     relevant: set[int] = set()
 
+    tm = threat_model if isinstance(threat_model, dict) else {}
+
     # From threat-model risk clusters
-    for cluster in (threat_model or {}).get("riskClusters", []):
+    for cluster in _as_list(tm.get("riskClusters")):
         if not isinstance(cluster, dict):
             continue
-        cluster_name = cluster.get("name", "").lower()
-        contracts = cluster.get("contracts", [])
+        cluster_name = _as_str(cluster.get("name")).lower()
+        contracts = _as_list(cluster.get("contracts"))
         # Check if this contract is in the cluster
         if contracts and not any(
-            contract_name.lower() in str(c).lower() for c in contracts
+            contract_name.lower() in _as_str(c).lower() for c in contracts
         ):
             continue
         # Map cluster name keywords to objectives
@@ -882,55 +1046,59 @@ def _infer_relevant_objectives(
                 relevant.update(obj_set)
 
     # From threat-model hypotheses mentioning this contract
-    for hyp in (threat_model or {}).get("hypotheses", []):
+    for hyp in _as_list(tm.get("hypotheses")):
         if not isinstance(hyp, dict):
             continue
-        desc = (hyp.get("description") or hyp.get("hypothesis") or "").lower()
+        desc = (_as_str(hyp.get("description")) or _as_str(hyp.get("hypothesis"))).lower()
         if contract_name.lower() not in desc:
             continue
         for cat_key, obj_set in _CATEGORY_TO_OBJECTIVES.items():
             if cat_key in desc:
                 relevant.update(obj_set)
 
-    syn = phase3_synthesis or {}
+    syn = phase3_synthesis if isinstance(phase3_synthesis, dict) else {}
 
     if syn:
         cn_lower = contract_name.lower()
 
         # From synthesis custodyLeadCrossRef — confirmed leads in custody files
-        for entry in syn.get("custodyLeadCrossRef", []):
+        for entry in _as_list(syn.get("custodyLeadCrossRef")):
             if not isinstance(entry, dict):
                 continue
-            if cn_lower not in entry.get("file", "").lower():
+            if cn_lower not in _as_str(entry.get("file")).lower():
                 continue
-            for finding in entry.get("findings", []):
+            for finding in _as_list(entry.get("findings")):
+                if not isinstance(finding, dict):
+                    continue
                 text = (
-                    finding.get("detector", "") + " " +
-                    finding.get("reason", "")
+                    _as_str(finding.get("detector")) + " " +
+                    _as_str(finding.get("reason"))
                 ).lower()
                 for cat_key, obj_set in _CATEGORY_TO_OBJECTIVES.items():
                     if cat_key in text:
                         relevant.update(obj_set)
 
         # From synthesis reviewPriorityQueue — entry points for this contract
-        for entry in syn.get("reviewPriorityQueue", []):
-            ep = entry.get("entryPoint", "").lower()
+        for entry in _as_list(syn.get("reviewPriorityQueue")):
+            if not isinstance(entry, dict):
+                continue
+            ep = _as_str(entry.get("entryPoint")).lower()
             # entryPoint may be "Contract.function" or a file path
             if cn_lower not in ep:
                 continue
             text = (
-                entry.get("accessControl", "") + " " +
-                " ".join(entry.get("boostReasons", []))
+                _as_str(entry.get("accessControl")) + " " +
+                " ".join(_as_str(b) for b in _as_list(entry.get("boostReasons")))
             ).lower()
             for cat_key, obj_set in _CATEGORY_TO_OBJECTIVES.items():
                 if cat_key in text:
                     relevant.update(obj_set)
 
         # From synthesis unvalidatedHypotheses — dead zones mentioning contract
-        for hypo in syn.get("unvalidatedHypotheses", []):
+        for hypo in _as_list(syn.get("unvalidatedHypotheses")):
             if not isinstance(hypo, dict):
                 continue
-            rc = (hypo.get("riskCluster", "") + " " + hypo.get("hypothesis", "")).lower()
+            rc = (_as_str(hypo.get("riskCluster")) + " " + _as_str(hypo.get("hypothesis"))).lower()
             if cn_lower not in rc:
                 continue
             for cat_key, obj_set in _CATEGORY_TO_OBJECTIVES.items():
@@ -938,25 +1106,26 @@ def _infer_relevant_objectives(
                     relevant.update(obj_set)
     else:
         # Fallback: raw triage confirmed leads with DASP categories
-        for lead in (triage or {}).get("confirmedLeads", []):
+        raw_triage = triage if isinstance(triage, dict) else {}
+        for lead in _as_list(raw_triage.get("confirmedLeads")):
             if not isinstance(lead, dict):
                 continue
-            file_field = lead.get("file", "")
+            file_field = _as_str(lead.get("file"))
             if contract_name.lower() not in file_field.lower():
                 continue
-            category = lead.get("category", "").lower()
+            category = _as_str(lead.get("category")).lower()
             for cat_key, obj_set in _CATEGORY_TO_OBJECTIVES.items():
                 if cat_key in category:
                     relevant.update(obj_set)
 
         # From Phase 3 suspicious items with categories
-        for item in (triage or {}).get("suspicious", []):
+        for item in _as_list(raw_triage.get("suspicious")):
             if not isinstance(item, dict):
                 continue
-            file_field = item.get("file", "")
+            file_field = _as_str(item.get("file"))
             if contract_name.lower() not in file_field.lower():
                 continue
-            category = item.get("category", "").lower()
+            category = _as_str(item.get("category")).lower()
             for cat_key, obj_set in _CATEGORY_TO_OBJECTIVES.items():
                 if cat_key in category:
                     relevant.update(obj_set)
@@ -1048,8 +1217,10 @@ _OFFCHAIN_PATTERNS: list[tuple[str, str]] = [
     (r"\becrecover\b|ECDSA\.recover|isValidSignature|EIP-?712", "signer"),
     # operator / executor / resolver: privileged control-plane actors
     # (doc 4B.7, 11.2).  Substring match catches modifiers like `onlyOperator`;
-    # the negative lookahead drops ERC-721/1155 `address operator` call params.
-    (r"(?:operator|executor|resolver)(?!\s*[,)])", "operator"),
+    # the negative lookbehind drops only the ERC-721/1155 `address operator`
+    # param shape — so a genuine control site like `require(msg.sender ==
+    # operator);` (which ends in `)`) is no longer suppressed.
+    (r"(?<!address )(?:operator|executor|resolver)", "operator"),
     (r"\boracle\b.*\bupdate\b|\bupdate\b.*\boracle\b", "oracle-updater"),
     # 4B.7 oracle-push verbs: a push-based updater even when the literal word
     # "oracle" is absent (Chainlink-style submitAnswer/latestAnswer feeds).
@@ -1212,7 +1383,7 @@ def map_offchain_actors(
     dirs = _sol_dirs(repo)
     compiled_sol = [(re.compile(p, re.IGNORECASE), role) for p, role in _OFFCHAIN_PATTERNS]
 
-    for sol in _sol_files(dirs):
+    for sol in _sol_files(dirs, repo):
         try:
             text = sol.read_text(errors="replace")
         except OSError:
@@ -1245,9 +1416,13 @@ _TRANSFER_RE = re.compile(
     re.IGNORECASE,
 )
 _MINT_BURN_RE = re.compile(r"\b(mint|burn|_mint|_burn)\s*\(", re.IGNORECASE)
+# Anchored to a real callback definition/call (each token is followed by ``(``)
+# so a bare prose/comment mention of ``receive``/``fallback`` — e.g.
+# ``// funds we receive from …`` — no longer matches. Callers additionally strip
+# comments before searching.
 _CALLBACK_RE = re.compile(
-    r"\b(onFlashLoan|onERC721Received|tokensReceived|uniswapV3.*Callback|"
-    r"pancakeV3.*Callback|fallback|receive)\b",
+    r"\b(?:onFlashLoan|onERC721Received|onERC1155Received|tokensReceived"
+    r"|uniswapV3\w*Callback|pancakeV3\w*Callback|fallback|receive)\s*\(",
     re.IGNORECASE,
 )
 _SOROBAN_TRANSFER_RE = re.compile(
@@ -1331,12 +1506,19 @@ def _scan_file_for_transfers(
 
 
 def _contract_files(repo: Path, contract_name: str, is_soroban: bool) -> list[Path]:
-    """Find source files matching a contract name."""
+    """Find source files matching a contract name, excluding test/mock/build
+    files so a ``MockVault.sol`` isn't picked up as an implementation of
+    ``Vault`` by the substring match."""
     ext = "*.rs" if is_soroban else "*.sol"
     lc = contract_name.lower()
     results: list[Path] = []
     for p in repo.rglob(ext):
-        if is_soroban and "target" in p.parts:
+        if is_soroban:
+            if "target" in p.parts or any(
+                seg in p.parts for seg in ("tests", "test")
+            ):
+                continue
+        elif _is_excluded_sol(p, repo):
             continue
         if p.stem.lower() == lc or lc in p.stem.lower():
             results.append(p)
@@ -1352,8 +1534,12 @@ def _pass1_token_flow_conservation(
     flows: list[CrossContractAccountingFlow] = []
 
     for chain in chains:
-        path = chain.get("path", [])
-        contracts = chain.get("contractsCrossed", [])
+        # A malformed/null chain entry (or null contractsCrossed) must not abort
+        # the run — skip non-dicts and coerce the lists.
+        if not isinstance(chain, dict):
+            continue
+        path = _as_list(chain.get("path"))
+        contracts = [c for c in _as_list(chain.get("contractsCrossed")) if isinstance(c, str)]
         if len(contracts) < 2:
             continue
 
@@ -1367,10 +1553,15 @@ def _pass1_token_flow_conservation(
                 if edges:
                     contracts_with_transfers.add(cname)
 
-        # Determine conservation status
-        has_mint = any(e.transferType in ("mint", "burn") for e in all_edges)
+        # Determine conservation status. Compare transferType case-insensitively:
+        # ``_TRANSFER_RE``/``_MINT_BURN_RE`` are IGNORECASE but keep the captured
+        # type's source case, so ``emit Transfer(...)`` / ``emit Burn(...)``
+        # yield "Transfer"/"Burn" which would otherwise miss these lowercase
+        # membership tests and be silently dropped.
+        has_mint = any((e.transferType or "").lower() in ("mint", "burn") for e in all_edges)
         has_transfer = any(
-            e.transferType in ("transfer", "transferFrom", "safeTransfer", "safeTransferFrom")
+            (e.transferType or "").lower()
+            in ("transfer", "transferfrom", "safetransfer", "safetransferfrom")
             for e in all_edges
         )
         untracked = any(not e.amountTracked for e in all_edges)
@@ -1498,7 +1689,9 @@ def _pass4_invariant_linking(
     # Extract all contract pairs from chains
     chain_pairs: set[tuple[str, str]] = set()
     for chain in chains:
-        contracts = chain.get("contractsCrossed", [])
+        if not isinstance(chain, dict):
+            continue
+        contracts = [c for c in _as_list(chain.get("contractsCrossed")) if isinstance(c, str)]
         for i in range(len(contracts)):
             for j in range(i + 1, len(contracts)):
                 chain_pairs.add((contracts[i], contracts[j]))
@@ -1527,11 +1720,16 @@ def _pass4_invariant_linking(
                             note=f"auto-detected from {role_a} ↔ {role_b}",
                         ))
 
-    # Deduplicate by (contractA, contractB, variableA, variableB)
-    seen: set[tuple[str, str, str, str]] = set()
+    # Deduplicate by (contractA, contractB, variableA, variableB, relationship).
+    # The relationship is part of the key so two *distinct* relationships between
+    # the same variable pair are both kept (the second was previously dropped).
+    seen: set[tuple[str, str, str, str, str]] = set()
     unique: list[CrossContractInvariantLink] = []
     for link in links:
-        key = (link.contractA, link.contractB, link.variableA, link.variableB)
+        key = (
+            link.contractA, link.contractB,
+            link.variableA, link.variableB, link.relationship,
+        )
         if key not in seen:
             seen.add(key)
             unique.append(link)
@@ -1555,9 +1753,11 @@ def _pass5_callback_hazards(
             contract_acct_vars.setdefault(eq.contract, []).append(v.name)
 
     for chain in chains:
-        path = chain.get("path", [])
-        contracts = chain.get("contractsCrossed", [])
-        has_callback = chain.get("hasCallback", False)
+        if not isinstance(chain, dict):
+            continue
+        path = _as_list(chain.get("path"))
+        contracts = [c for c in _as_list(chain.get("contractsCrossed")) if isinstance(c, str)]
+        has_callback = bool(chain.get("hasCallback", False))
 
         if len(contracts) < 2:
             continue
@@ -1574,7 +1774,9 @@ def _pass5_callback_hazards(
                 except OSError:
                     continue
 
-                has_cb = bool(_CALLBACK_RE.search(text))
+                # Strip comments so a prose "receive"/"fallback" mention can't
+                # falsely register a callback pattern.
+                has_cb = bool(_CALLBACK_RE.search(_strip_comments(text)))
                 if has_callback or has_cb:
                     for var in acct_vars:
                         if var in text:
@@ -1607,20 +1809,22 @@ def _pass6_cross_chain_message_accounting(
          (missing peer/nonce check, unsafe decode).
     """
     risks: list[str] = []
-    if not code_scan:
+    if not isinstance(code_scan, dict) or not code_scan:
         return risks
 
-    patterns = code_scan.get("messagePatterns", [])
-    bug_candidates = code_scan.get("bugCandidates", [])
+    patterns = _as_list(code_scan.get("messagePatterns"))
+    bug_candidates = _as_list(code_scan.get("bugCandidates"))
 
     # Build sets of sender/receiver contracts from code-scan
     senders: set[str] = set()
     receivers: set[str] = set()
     for pat in patterns:
-        contract = pat.get("contract", "")
+        if not isinstance(pat, dict):
+            continue
+        contract = _as_str(pat.get("contract"))
         if not contract:
             continue
-        p = pat.get("pattern", "")
+        p = _as_str(pat.get("pattern"))
         if p == "send":
             senders.add(contract)
         elif p == "receive":
@@ -1646,8 +1850,10 @@ def _pass6_cross_chain_message_accounting(
     # (b) Bug candidates that affect flow contracts → escalate risk
     bug_contracts: dict[str, list[str]] = {}
     for bug in bug_candidates:
-        bc = bug.get("contract", "")
-        cat = bug.get("category", "")
+        if not isinstance(bug, dict):
+            continue
+        bc = _as_str(bug.get("contract"))
+        cat = _as_str(bug.get("category"))
         if bc and cat:
             bug_contracts.setdefault(bc, []).append(cat)
 
@@ -1729,12 +1935,14 @@ def analyze_cross_contract_accounting(
     """
     is_soroban = _resolve_is_soroban(fingerprint, environment, scope)
 
-    ga = graph_analysis or {}
-    # graph-analysis.json nests chains under callGraph; accept flat dict too
-    cg = ga.get("callGraph", {})
-    chains: list[dict] = cg.get("crossContractChains", [])
+    ga = graph_analysis if isinstance(graph_analysis, dict) else {}
+    # graph-analysis.json nests chains under callGraph; accept flat dict too.
+    # Coerce null/non-dict shapes so a malformed artifact can't abort the run.
+    cg = ga.get("callGraph")
+    cg = cg if isinstance(cg, dict) else {}
+    chains: list = _as_list(cg.get("crossContractChains"))
     if not chains:
-        chains = ga.get("crossContractChains", [])
+        chains = _as_list(ga.get("crossContractChains"))
     equations = accounting_equations or []
 
     if not chains and not equations:

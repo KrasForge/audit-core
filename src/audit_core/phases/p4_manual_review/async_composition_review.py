@@ -58,6 +58,26 @@ _DEFAULT_INVARIANT = {
     ),
 }
 
+
+def _as_list(value: object) -> list:
+    """Coerce a possibly-malformed value into a list, never raising.
+
+    ``None`` / falsy → ``[]``; an existing list is returned unchanged; strings,
+    bytes and dicts are treated as scalars (→ ``[]``) so they are not iterated
+    character- or key-wise; any other iterable is materialised; a truthy
+    non-iterable (e.g. ``"asyncBoundaries": 5``) → ``[]`` instead of aborting the
+    lane. (#1922)
+    """
+    if isinstance(value, list):
+        return value
+    if value is None or isinstance(value, (str, bytes, dict)):
+        return []
+    try:
+        return list(value)
+    except TypeError:
+        return []
+
+
 def _word_starts(pattern: str) -> set[int]:
     """Offsets where a camelCase / snake_case word begins.
 
@@ -94,8 +114,13 @@ def _classify(pattern: str) -> tuple[str, str, str]:
 
 def _words(text: str) -> set[str]:
     """Word tokens, splitting camelCase (``requestWithdraw`` → request, withdraw)
-    and dropping short words."""
-    return {w.lower() for w in re.findall(r"[A-Z]?[a-z]{3,}", text)}
+    and dropping short words.
+
+    Also matches all-caps runs (``LZRECEIVE`` → ``lzreceive``, ``PENDING`` →
+    ``pending``) so an upper-case boundary pattern or lifecycle state still
+    tokenizes instead of vanishing to ``set()`` and never matching an invariant.
+    """
+    return {w.lower() for w in re.findall(r"[A-Z]{3,}(?![a-z])|[A-Z]?[a-z]{3,}", text)}
 
 
 def _pick_invariant(hazard: str, pattern: str, candidates: list[str]) -> str:
@@ -106,6 +131,20 @@ def _pick_invariant(hazard: str, pattern: str, candidates: list[str]) -> str:
         if tokens & _words(inv):
             return inv
     return _DEFAULT_INVARIANT.get(hazard, _DEFAULT_INVARIANT["ordering"])
+
+
+def _phase_fallback(pattern: str, lifecycle_states: list[str]) -> str:
+    """Lifecycle phase for a boundary the classifier left ``unknown``.
+
+    Borrow a named lifecycle state only when the boundary plausibly relates to
+    it — i.e. shares a word token — so the phase is meaningful rather than an
+    arbitrary "first state"; otherwise keep the explicit ``unknown`` marker.
+    """
+    tokens = _words(pattern)
+    for state in lifecycle_states:
+        if state and tokens & _words(state):
+            return state
+    return "unknown"
 
 
 def run_async_composition_review(
@@ -119,13 +158,14 @@ def run_async_composition_review(
     ``threat-model.json`` is accepted for future context but the lane is derived
     from the attack surface. Returns an ``AsyncCompositionReview`` payload.
     """
-    attack_surface = attack_surface or {}
-    boundaries = attack_surface.get("asyncBoundaries") or []
+    if not isinstance(attack_surface, dict):
+        attack_surface = {}
+    boundaries = _as_list(attack_surface.get("asyncBoundaries"))
     upstream_invariants = [
-        inv for inv in (attack_surface.get("invariants") or []) if isinstance(inv, str)
+        inv for inv in _as_list(attack_surface.get("invariants")) if isinstance(inv, str)
     ]
     lifecycle_states = [
-        s.get("state", "") for s in (attack_surface.get("lifecycle") or [])
+        s.get("state", "") for s in _as_list(attack_surface.get("lifecycle"))
         if isinstance(s, dict)
     ]
 
@@ -136,12 +176,14 @@ def run_async_composition_review(
         pattern = str(b.get("pattern", "")).strip()
         if not pattern:
             continue
-        files = [f for f in (b.get("files") or []) if isinstance(f, str)]
+        files = [f for f in _as_list(b.get("files")) if isinstance(f, str)]
         hazard, phase, severity = _classify(pattern)
-        # If the pattern gave no phase but the surface has named lifecycle states,
-        # fall back to the first state as context.
-        if phase == "unknown" and lifecycle_states:
-            phase = lifecycle_states[0] or "unknown"
+        # The classifier may leave the phase 'unknown'. Only borrow a named
+        # lifecycle state when the boundary plausibly relates to it (shares a
+        # word) rather than arbitrarily grabbing the first state; otherwise keep
+        # the explicit 'unknown' marker.
+        if phase == "unknown":
+            phase = _phase_fallback(pattern, lifecycle_states)
         invariant = _pick_invariant(hazard, pattern, upstream_invariants)
         loc = f" in {', '.join(files[:3])}" if files else ""
         items.append(AsyncReviewItem(

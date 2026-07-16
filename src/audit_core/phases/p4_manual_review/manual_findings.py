@@ -16,6 +16,8 @@ and writes back.  IDs are auto-generated when omitted.
 from __future__ import annotations
 
 import json
+import os
+from dataclasses import asdict
 from pathlib import Path
 
 from audit_core.models import (
@@ -35,44 +37,90 @@ PHASE = "4C"
 # ── helpers ─────────────────────────────────────────────────────────────
 
 
-def _load(path: Path) -> dict:
-    """Load a JSON file, returning ``{}`` only when it does not exist.
+def _refuse_to_overwrite(path: Path, text: str, reason: str) -> ValueError:
+    """Back ``path`` up to ``<name>.corrupt`` and build a ``ValueError`` refusing
+    to overwrite it.
 
-    A *decode* error is NOT swallowed: findings.json is the auditor's work
-    product, and silently returning ``{}`` would make the next ``add_*`` rebuild
-    from empty and ``_save`` overwrite every prior confirmed finding. Instead
-    back the corrupt file up to ``<name>.corrupt`` and raise, so the loss is
-    visible and recoverable rather than silent. (#1082)
+    Shared by the two corruption cases in :func:`_load` — a JSON decode error and a
+    valid-but-non-object top-level value (e.g. a bare ``[]``) — either of which
+    would otherwise let the next ``add_*`` rebuild from empty and ``_save`` clobber
+    every prior confirmed finding. Backing the bytes up makes the loss visible and
+    recoverable rather than silent. (#1082 / #1923)
+    """
+    backup = path.with_name(path.name + ".corrupt")
+    try:
+        backup.write_text(text)
+    except OSError:
+        backup = None  # type: ignore[assignment]
+    return ValueError(
+        f"{path} {reason}; "
+        + (f"backed it up to {backup} and " if backup else "")
+        + "refusing to overwrite it. Restore or fix the file, then retry."
+    )
+
+
+def _load(path: Path) -> dict:
+    """Load a JSON *object* file, returning ``{}`` only when it does not exist.
+
+    Corruption is never swallowed: findings.json is the auditor's work product, and
+    silently returning ``{}`` would make the next ``add_*`` rebuild from empty and
+    ``_save`` overwrite every prior confirmed finding. Both a decode error and a
+    valid-but-non-object top level (e.g. a top-level ``[]``, which would otherwise
+    crash the caller with a raw ``AttributeError`` on ``raw.get(...)``) are treated
+    as corruption: back the file up and raise. (#1082 / #1923)
     """
     if not path.exists():
         return {}
     text = path.read_text()  # OSError propagates — never silently drop data
     try:
-        return json.loads(text)
+        data = json.loads(text)
     except json.JSONDecodeError as exc:
-        backup = path.with_name(path.name + ".corrupt")
-        try:
-            backup.write_text(text)
-        except OSError:
-            backup = None  # type: ignore[assignment]
-        raise ValueError(
-            f"{path} is not valid JSON ({exc}); "
-            + (f"backed it up to {backup} and " if backup else "")
-            + "refusing to overwrite it. Restore or fix the file, then retry."
-        ) from exc
+        raise _refuse_to_overwrite(path, text, f"is not valid JSON ({exc})") from exc
+    if not isinstance(data, dict):
+        raise _refuse_to_overwrite(
+            path, text, f"top-level JSON is a {type(data).__name__}, not an object",
+        )
+    return data
 
 
 def _save(path: Path, data: dict) -> None:
+    """Persist ``data`` atomically.
+
+    Write a sibling temp file, flush+fsync, then ``os.replace()`` (atomic on both
+    POSIX and Windows). A crash mid-write can only leave the *temp* file partial —
+    the prior artifact (the auditor's work product) is replaced whole or not at
+    all, never truncated in place as ``path.write_text`` would. (#1923)
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2) + "\n")
+    text = json.dumps(data, indent=2) + "\n"
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    finally:
+        # os.replace consumes tmp on success; on a failed write clean up the
+        # leftover sibling so a crash never strands a partial file.
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
 
 
-def _next_id(prefix: str, existing: list[dict]) -> str:
-    """Generate the next sequential ID like ``F-001``, ``S-001``."""
+def _next_id(prefix: str, existing: list) -> str:
+    """Generate the next sequential ID like ``F-001``, ``S-001``.
+
+    Tolerates a present-but-null ``id`` (``{"id": null}``) and non-dict entries in a
+    malformed / hand-edited artifact rather than crashing on ``None.startswith``. (#1923)
+    """
     max_n = 0
     for entry in existing:
-        eid = entry.get("id", "")
-        if eid.startswith(prefix):
+        if not isinstance(entry, dict):
+            continue
+        eid = entry.get("id") or ""
+        if isinstance(eid, str) and eid.startswith(prefix):
             try:
                 max_n = max(max_n, int(eid[len(prefix):]))
             except ValueError:
@@ -80,16 +128,49 @@ def _next_id(prefix: str, existing: list[dict]) -> str:
     return f"{prefix}{max_n + 1:03d}"
 
 
-def _match_index(existing: list[dict], key_fields: tuple[str, ...], target: tuple) -> int | None:
-    """Index of the first entry whose ``key_fields`` equal ``target``, else None.
+def _match_index(existing: list, key_fields: tuple[str, ...], target: tuple) -> int | None:
+    """Index of the first *dict* entry whose ``key_fields`` equal ``target``, else None.
 
-    Used for idempotent upserts so an MCP retry or lane re-run updates the
-    existing record in place instead of appending a duplicate. (#1084)
+    Used for idempotent upserts so an MCP retry or lane re-run updates the existing
+    record in place instead of appending a duplicate. Non-dict entries are skipped
+    rather than crashing the comparison. (#1084 / #1923)
     """
     for i, entry in enumerate(existing):
+        if not isinstance(entry, dict):
+            continue
         if tuple(entry.get(f) for f in key_fields) == target:
             return i
     return None
+
+
+def _upsert_raw(existing: list, fields: dict, idx: int | None) -> list:
+    """Key-preserving upsert — the one shared merge for every Phase-4 persist path.
+
+    Overlays ``fields`` onto the *raw* existing dict at ``idx`` so any key not in
+    ``fields`` — e.g. a #1292 ``lineage`` trail or other enrichment that is not a
+    dataclass field — survives the load → modify → save round-trip; or appends
+    ``fields`` when ``idx`` is None. Records are never rebuilt from the dataclass
+    (which is what silently dropped unknown keys before). Non-dict rows are left in
+    place, index-aligned with :func:`_match_index`. (#1923 / #1924)
+    """
+    rows = list(existing)
+    if idx is not None and 0 <= idx < len(rows) and isinstance(rows[idx], dict):
+        rows[idx] = {**rows[idx], **fields}
+    else:
+        rows.append(dict(fields))
+    return rows
+
+
+def _rows_to_models(rows: list, model: type) -> list:
+    """Build typed models from raw rows for a function's return value, keeping only
+    each model's own fields. The *persisted* artifact retains the full raw rows
+    (including unknown keys); this typed view necessarily cannot."""
+    field_names = model.__dataclass_fields__  # type: ignore[attr-defined]
+    return [
+        model(**{k: e[k] for k in field_names if k in e})
+        for e in rows
+        if isinstance(e, dict)
+    ]
 
 
 # ── public API ──────────────────────────────────────────────────────────
@@ -121,11 +202,14 @@ def add_finding(
     # Idempotency: an explicit finding_id, or the same (file, line, title) site,
     # updates the existing record in place instead of appending a duplicate.
     idx = _match_index(existing, ("id",), (finding_id,)) if finding_id else None
-    if idx is None:
+    # Skip the site match when the (file, line, title) key is degenerate — two
+    # findings with no location/title both key to ("", 0, "") and the second would
+    # otherwise silently overwrite the first. (#1923)
+    if idx is None and (file or line or title):
         idx = _match_index(existing, ("file", "line", "title"), (file, line, title))
     fid = (
         finding_id
-        or (existing[idx].get("id") if idx is not None else "")
+        or (existing[idx].get("id") if idx is not None and isinstance(existing[idx], dict) else "")
         or _next_id("F-", existing)
     )
     entry = Finding(
@@ -145,18 +229,12 @@ def add_finding(
         needsFormal=needsFormal,
     )
 
-    # Rebuild typed model from existing data, then upsert the new entry.
-    findings_list = [
-        Finding(**{k: e[k] for k in Finding.__dataclass_fields__ if k in e})
-        for e in existing
-    ]
-    if idx is not None:
-        findings_list[idx] = entry
-    else:
-        findings_list.append(entry)
-    result = ManualFindings(findings=findings_list, notes=raw.get("notes", ""))
-    _save(path, result.to_dict())
-    return result
+    # Key-preserving upsert: overlay onto the raw dict so unknown keys survive.
+    rows = _upsert_raw(existing, asdict(entry), idx)
+    _save(path, {**raw, "findings": rows, "notes": raw.get("notes", "")})
+    return ManualFindings(
+        findings=_rows_to_models(rows, Finding), notes=raw.get("notes", ""),
+    )
 
 
 def add_suspicious_site(
@@ -187,17 +265,9 @@ def add_suspicious_site(
 
     # Idempotency: the same (file, function, reason) site updates in place. (#1084)
     idx = _match_index(existing, ("file", "function", "reason"), (file, function, reason))
-    sites_list = [
-        SuspiciousSite(**{k: e[k] for k in SuspiciousSite.__dataclass_fields__ if k in e})
-        for e in existing
-    ]
-    if idx is not None:
-        sites_list[idx] = entry
-    else:
-        sites_list.append(entry)
-    result = SuspiciousSites(sites=sites_list)
-    _save(path, result.to_dict())
-    return result
+    rows = _upsert_raw(existing, asdict(entry), idx)
+    _save(path, {**raw, "sites": rows})
+    return SuspiciousSites(sites=_rows_to_models(rows, SuspiciousSite))
 
 
 def promote_to_exploit_candidate(
@@ -227,19 +297,11 @@ def promote_to_exploit_candidate(
     # Idempotency: never promote the same findingId twice — update in place.
     # (An empty findingId can't be deduped, so it always appends.) (#1084)
     idx = _match_index(existing, ("findingId",), (findingId,)) if findingId else None
-    cands_list = [
-        ReviewExploitCandidate(
-            **{k: e[k] for k in ReviewExploitCandidate.__dataclass_fields__ if k in e}
-        )
-        for e in existing
-    ]
-    if idx is not None:
-        cands_list[idx] = entry
-    else:
-        cands_list.append(entry)
-    result = ReviewExploitCandidates(candidates=cands_list)
-    _save(path, result.to_dict())
-    return result
+    rows = _upsert_raw(existing, asdict(entry), idx)
+    _save(path, {**raw, "candidates": rows})
+    return ReviewExploitCandidates(
+        candidates=_rows_to_models(rows, ReviewExploitCandidate),
+    )
 
 
 def add_untested_invariant(
@@ -258,11 +320,11 @@ def add_untested_invariant(
     # Idempotency: an explicit invariant_id, or the same (description, category),
     # updates in place instead of appending a duplicate. (#1084)
     idx = _match_index(existing, ("id",), (invariant_id,)) if invariant_id else None
-    if idx is None:
+    if idx is None and (description or category):
         idx = _match_index(existing, ("description", "category"), (description, category))
     iid = (
         invariant_id
-        or (existing[idx].get("id") if idx is not None else "")
+        or (existing[idx].get("id") if idx is not None and isinstance(existing[idx], dict) else "")
         or _next_id("UI-", existing)
     )
     entry = UntestedInvariant(
@@ -272,16 +334,6 @@ def add_untested_invariant(
         source=source,
     )
 
-    inv_list = [
-        UntestedInvariant(
-            **{k: e[k] for k in UntestedInvariant.__dataclass_fields__ if k in e}
-        )
-        for e in existing
-    ]
-    if idx is not None:
-        inv_list[idx] = entry
-    else:
-        inv_list.append(entry)
-    result = UntestedInvariants(invariants=inv_list)
-    _save(path, result.to_dict())
-    return result
+    rows = _upsert_raw(existing, asdict(entry), idx)
+    _save(path, {**raw, "invariants": rows})
+    return UntestedInvariants(invariants=_rows_to_models(rows, UntestedInvariant))
