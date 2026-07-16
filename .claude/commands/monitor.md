@@ -7,7 +7,7 @@ Stand up Phase 10 monitoring for a **deployed** target using the **audit-core** 
 
 **Target repo:** $ARGUMENTS (ask if empty). Also ask for the **deployed addresses** and **chains** to monitor. Output: `audit-output/p10_monitoring/`. Consumes `remediation.json` (Phase 9) as the deployed baseline and coverage source.
 
-0. `set_phase("p10")` — narrow the tool surface to this phase.
+0. `set_phase("p10")` — narrow the tool surface to this phase. Then **load this phase's checklist** — invoke the `p10-monitor` skill (or read `.claude/skills/p10-monitor/checklist.md`), the exhaustive generated list of this phase's tools; run against it and reconcile **run / N/A / skipped**.
 1. `monitoring_setup` — derive the operated monitor set (coverage, named owners, on-call rotation, tools, thresholds) from `remediation.json`. Coverage should include privileged actions, abnormal value movements, oracle deviations, invariant violations, failed critical-path txs, and proxy/bytecode changes.
 2. `monitor_scaffold` — emit runnable monitor scaffolds (Forta / OZ Defender / Tenderly / CI) plus the incident-response runbook under a `scaffolds/` directory.
 3. `reaudit_delta` — wire diff-detection against the audited baseline (the `scope.json` commit vs the deployed commit) and classify each change → re-scope decision (no-op / targeted diff-audit / full re-scope). Watch the governance/timelock queue, not just executed upgrades.

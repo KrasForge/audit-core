@@ -7,7 +7,7 @@ Run Phase 9 remediation verification for the target using the **audit-core** MCP
 
 **Target repo:** $ARGUMENTS (ask if empty). Output: `audit-output/p9_remediation/`. Consumes the report/findings from Phase 8 (`report.json`) and the triaged findings from Phase 7.
 
-0. `set_phase("p9")` — narrow the tool surface to this phase.
+0. `set_phase("p9")` — narrow the tool surface to this phase. Then **load this phase's checklist** — invoke the `p9-remediate` skill (or read `.claude/skills/p9-remediate/checklist.md`), the exhaustive generated list of this phase's tools + external binaries; run against it and reconcile **run / N/A / skipped**.
 1. `remediation_check` — diff the fix-branch against the audited baseline, verify each finding's **root cause** is actually fixed (not just the symptom), check deployment/upgrade safety, and detect regressions. Pass `fix_branch` and `base_branch` (defaults to the audited commit).
 2. `remediation_review` — per-finding review of whether the fix is adequate and complete.
 3. `remediation_finalize` — per-finding sign-off → terminal `remediation.json`.

@@ -7,7 +7,7 @@ Fingerprint the target for a smart-contract audit using the **audit-core** MCP t
 
 **Target repo:** $ARGUMENTS (ask if empty). Output: `audit-output/p1_fingerprinting/`.
 
-0. `set_phase("p1")` — narrow the tool surface to this phase.
+0. `set_phase("p1")` — narrow the tool surface to this phase. Then **load this phase's checklist** — invoke the `p1-fingerprint` skill (or read `.claude/skills/p1-fingerprint/checklist.md`), the exhaustive generated list of this phase's tools + external binaries; run against it and reconcile **run / N/A / skipped**.
 1. `environment_setup` — detect compiler / build system / test framework; build and run the existing tests.
 2. `skeleton` — then **read `audit-output/p1_fingerprinting/skeleton.md` before opening any source**. It lists every contract/module, its declarations, and every function/modifier signature with the body elided to `{ /* N lines */ }` — the whole control surface at ~10–20% of the raw-source tokens. Orient here first; open a function's full body from the real source only when you actually need it. (Solidity + the Rust/Cairo/Move/Sway/Aiken/TON-FunC/Tact packs are supported.)
 3. `surface_scan` — protocol category, ERCs, nSLOC, inheritance, scope classification. Then route by what you find:

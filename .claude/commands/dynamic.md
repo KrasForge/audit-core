@@ -7,7 +7,7 @@ Run Phase 5 dynamic analysis on the target using the **audit-core** MCP tools, d
 
 **Target repo:** $ARGUMENTS (ask if empty). Output: `audit-output/p5_dynamic_analysis/`. Uses the invariants/actors from Phase 2 and the review findings from Phase 4 — run those first for a seeded run.
 
-0. `set_phase("p5")` — narrow the tool surface to this phase.
+0. `set_phase("p5")` — narrow the tool surface to this phase. Then **load this phase's checklist** — invoke the `p5-dynamic` skill (or read `.claude/skills/p5-dynamic/checklist.md`), the exhaustive generated list of this phase's tools + external binaries; run against it and reconcile **run / N/A / skipped**.
 1. `test_prep` — analyze the existing suite, discover invariants, scaffold differential tests.
 2. `gen_invariants` — emit a **runnable** Foundry invariant suite seeded from the protocol's real actors, functions, and discovered invariants (from `p1`/`p2` artifacts). Written under `<repo>/test/audit-core/`.
 3. `test_workspace` — handler scaffolds, fuzz campaigns, and adversarial mocks (fee-on-transfer, rebasing, callback, weird-decimal tokens).
