@@ -1053,6 +1053,135 @@ class TestDegradationProvenance:
         assert result.degraded is False
 
 
+# ── #1308 baseline Foundry invariant campaign (forge test) ────────────────
+#
+# Foundry's built-in stateful invariant fuzzer runs the generated
+# test/audit-core suite as the baseline property-fuzzing campaign — no
+# Echidna/Medusa/Halmos required. 5C runs it automatically when the target is a
+# Foundry project and forge is present, so a forge-only environment gets an
+# executed campaign instead of a scaffold hand-off.
+
+class TestBaselineFoundryCampaign:
+    def _foundry_project(self, repo):
+        (repo / "foundry.toml").write_text("[profile.default]\nsrc = 'src'\n")
+        suite = repo / "test" / "audit-core"
+        suite.mkdir(parents=True, exist_ok=True)
+        (suite / "Invariants.t.sol").write_text("// generated suite")
+
+    def test_campaign_runs_and_ingests_violation(self, tmp_path, monkeypatch):
+        from audit_core.phases.p5_dynamic_analysis import invariant_harness as ih
+
+        self._foundry_project(tmp_path)
+
+        class _Proc:
+            returncode = 1
+            stdout = (
+                "Ran 1 test for test/audit-core/Invariants.t.sol:Invariants\n"
+                "[FAIL. Reason: erc4626_share_solvency] "
+                "invariant_erc4626_share_solvency() (runs: 12, calls: 3840)\n"
+                "Suite result: FAILED. 0 passed; 1 failed\n"
+            )
+            stderr = ""
+
+        monkeypatch.setattr(ih, "which", lambda _n: "/usr/bin/forge")
+        monkeypatch.setattr(ih, "run", lambda *a, **k: _Proc())
+
+        result = run_manual_dynamic_analysis(
+            tmp_path, {}, output_dir=tmp_path / "out",
+        )
+        # A real property-fuzzing campaign ran and the breach was ingested.
+        assert result.testRuns
+        assert result.testRuns[0].method == "invariant-fuzz"
+        assert result.violations
+        assert result.violations[0].property == "invariant_erc4626_share_solvency"
+        assert result.violations[0].method == "invariant-fuzz"
+        assert result.degraded is False
+
+    def test_clean_pass_records_run_no_violation(self, tmp_path, monkeypatch):
+        from audit_core.phases.p5_dynamic_analysis import invariant_harness as ih
+
+        self._foundry_project(tmp_path)
+
+        class _Proc:
+            returncode = 0
+            stdout = (
+                "Ran 1 test for test/audit-core/Invariants.t.sol:Invariants\n"
+                "[PASS] invariant_supply() (runs: 256, calls: 3840)\n"
+                "Suite result: ok. 1 passed; 0 failed\n"
+            )
+            stderr = ""
+
+        monkeypatch.setattr(ih, "which", lambda _n: "/usr/bin/forge")
+        monkeypatch.setattr(ih, "run", lambda *a, **k: _Proc())
+
+        result = run_manual_dynamic_analysis(
+            tmp_path, {}, output_dir=tmp_path / "out",
+        )
+        assert result.testRuns and result.testRuns[0].result == "pass"
+        assert result.violations == []
+        assert result.degraded is False
+
+    def test_build_failure_yields_no_phantom_violation(self, tmp_path, monkeypatch):
+        from audit_core.phases.p5_dynamic_analysis import invariant_harness as ih
+
+        self._foundry_project(tmp_path)
+
+        class _Proc:
+            returncode = 1
+            stdout = 'Error (6275): Source "src/Vault.sol" not found.\nCompiler run failed'
+            stderr = ""
+
+        monkeypatch.setattr(ih, "which", lambda _n: "/usr/bin/forge")
+        monkeypatch.setattr(ih, "run", lambda *a, **k: _Proc())
+
+        result = run_manual_dynamic_analysis(
+            tmp_path, {}, output_dir=tmp_path / "out",
+        )
+        # A build failure is not an invariant breach: nothing is fabricated.
+        assert result.testRuns == []
+        assert result.violations == []
+
+    def test_no_campaign_without_foundry_project(self, tmp_path, monkeypatch):
+        from audit_core.phases.p5_dynamic_analysis import invariant_harness as ih
+
+        # Suite present but the target is NOT a Foundry project (no foundry.toml)
+        # → the gate is False and forge is never invoked.
+        suite = tmp_path / "test" / "audit-core"
+        suite.mkdir(parents=True)
+        (suite / "Invariants.t.sol").write_text("// generated suite")
+
+        called = {"forge": False}
+
+        def _boom(*a, **k):
+            called["forge"] = True
+            raise AssertionError("forge must not run without a Foundry project")
+
+        monkeypatch.setattr(ih, "which", lambda _n: "/usr/bin/forge")
+        monkeypatch.setattr(ih, "run", _boom)
+
+        result = run_manual_dynamic_analysis(
+            tmp_path, {}, output_dir=tmp_path / "out",
+        )
+        assert called["forge"] is False
+        assert result.testRuns == []
+
+    def test_skip_tools_disables_campaign(self, tmp_path, monkeypatch):
+        from audit_core.phases.p5_dynamic_analysis import invariant_harness as ih
+
+        self._foundry_project(tmp_path)
+
+        def _boom(*a, **k):
+            raise AssertionError("forge must not run under skip_tools")
+
+        monkeypatch.setattr(ih, "which", lambda _n: "/usr/bin/forge")
+        monkeypatch.setattr(ih, "run", _boom)
+
+        result = run_manual_dynamic_analysis(
+            tmp_path, {}, output_dir=tmp_path / "out", skip_tools=True,
+        )
+        assert result.testRuns == []
+
+
 # ── #1805 Phase 5 code-review defect regressions ──────────────────────────
 
 

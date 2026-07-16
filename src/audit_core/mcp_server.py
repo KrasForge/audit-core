@@ -3012,9 +3012,17 @@ async def fork_test(
 async def test_results(
     repo: str,
     output_dir: str | None = None,
+    skip_tools: bool = False,
     ctx: Context | None = None,
 ) -> dict:
-    """Phase 5C — Manual dynamic analysis: collect and aggregate test results from all lanes."""
+    """Phase 5C — Manual dynamic analysis: collect and aggregate test results from all lanes.
+
+    When the target is a Foundry project and ``forge`` is on PATH, this also runs
+    the generated ``test/audit-core`` invariant suite under Foundry's built-in
+    stateful invariant fuzzer as the baseline property-fuzzing campaign — no
+    Echidna/Medusa/Halmos required. Pass ``skip_tools`` to collect only
+    pre-existing result files without running that campaign.
+    """
     from audit_core.phases.p5_dynamic_analysis.manual_dynamic_analysis import (
         run_manual_dynamic_analysis,
     )
@@ -3036,6 +3044,7 @@ async def test_results(
         output_dir=p5,
         environment=env or None,
         scope=scope or None,
+        skip_tools=skip_tools,
     )
     return await _write_and_return(p5 / "test-results.json", result.to_dict(), ctx)
 

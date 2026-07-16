@@ -287,7 +287,7 @@ no-ops with a `skippedReason` when its binary is absent.
 | `certora_prep` | 5B — Scaffold a Certora CVL spec + conf and run the prover |
 | `scribble_arm` | 5B — Derive Scribble annotations and run `scribble --arm` |
 | `formal_verify` | 5B — Run the available EVM formal tools and merge one verdict |
-| `test_results` | 5C — Collect and aggregate test results from all lanes |
+| `test_results` | 5C — Collect and aggregate test results from all lanes; also runs the generated suite under Foundry's built-in invariant fuzzer (`forge test`) as the baseline property-fuzzing campaign for a Foundry-project target (`skip_tools` collects only pre-existing files) |
 | `incentive_sim` | 5D — Incentive / agent-strategy simulation (bug class 22) |
 | `fork_test` | 5.2 — Fork testing |
 | `mutation_test` | 5.10 — Mutation testing: measure test-suite adequacy |
