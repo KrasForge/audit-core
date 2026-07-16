@@ -13,6 +13,7 @@ from audit_core.models import (
 from audit_core.phases.p7_severity_triage.automated_severity_prep import (
     _corroborate_economic_paths,
     _detect_chainable,
+    _finding_dup_signals,
     _infer_access_level,
     _infer_scope,
     _map_platform_severity,
@@ -22,6 +23,7 @@ from audit_core.phases.p7_severity_triage.automated_severity_prep import (
     prefill_triage,
     run_automated_severity_prep,
     score_confidence,
+    score_duplicate_likelihood,
 )
 
 # ── Sample data ──────────────────────────────────────────────────────────
@@ -433,6 +435,16 @@ class TestDetectChainable:
         spf1 = SeverityPrepFinding(findingId="F-1")
         _corroborate_economic_paths([spf1], {"paths": []})
         assert spf1.triagePreFill.chainable is False
+
+    def test_prefill_triage_preserves_preset_chainable(self):
+        # #1751 — prefill_triage must not clobber a chainable already set True by
+        # an earlier pass (e.g. _corroborate_economic_paths). The old
+        # `chainable = False` reset erased it before serialization; with the reset
+        # gone the pre-set True survives (and _detect_chainable is additive-only).
+        spf = SeverityPrepFinding(findingId="F-1", accessLevel="permissionless")
+        spf.triagePreFill.chainable = True
+        prefill_triage([spf], [{"id": "F-1", "classification": "theft"}])
+        assert spf.triagePreFill.chainable is True
 
     def test_single_finding_not_chainable(self):
         spf1 = SeverityPrepFinding(findingId="F-1")
@@ -1139,6 +1151,107 @@ class TestRunAutomatedSeverityPrep:
         result = run_automated_severity_prep(tmp_path, data, {}, {}, {})
         assert result.findings[0].triagePreFill.chainable is True
         assert result.findings[1].triagePreFill.chainable is True
+
+    def test_economic_path_chainable_survives_orchestrator(self, tmp_path: Path):
+        # #1751 — the 7A.1b economic-path corroboration (#1176) runs before
+        # prefill_triage; with the reset removed it must survive to the artifact.
+        # F-eco shares no code tokens with F-other, so _detect_chainable alone
+        # would leave it False — only the profitable-path corroboration can set
+        # it, and it must not be erased by prefill_triage's second pass.
+        data = {"findings": [
+            {"id": "F-eco",
+             "title": "Flashloan-funded oracle skew drains vault",
+             "classification": "oracle-abuse", "rootCause": "spot price read",
+             "impact": "attacker profits $2,000,000"},
+            {"id": "F-other",
+             "title": "Unrelated missing zero-address check",
+             "classification": "misconfiguration", "rootCause": "no validation",
+             "impact": "constructor bricked"},
+        ]}
+        economic_paths = {"paths": [
+            {"profitable": True, "crossRefs": ["F-eco"]},
+        ]}
+        result = run_automated_severity_prep(
+            tmp_path, data, {}, {"platform": "code4rena"}, {},
+            economic_paths=economic_paths,
+        )
+        by_id = {f.findingId: f for f in result.findings}
+        assert by_id["F-eco"].triagePreFill.chainable is True
+        # F-other shares no tokens with F-eco and no profitable path → not set.
+        assert by_id["F-other"].triagePreFill.chainable is False
+
+
+# ── #1756  Duplicate-likelihood comparison-side symmetry ─────────────────
+
+class TestDuplicateLikelihoodSymmetry:
+    """#1756 — both comparison sides must tokenise from the same rich substrate
+    the #1181-enriched primary uses (rootCause / invariantViolated /
+    callSequence), not the pre-#1181 title + tags sparse set."""
+
+    def test_finding_dup_signals_uses_rich_fields(self):
+        cls, tokens = _finding_dup_signals({
+            "classification": "reentrancy",
+            "title": "bug",
+            "rootCause": "missing nonReentrant on withdrawCollateral",
+            "invariantViolated": "solvencyInvariant",
+            "callSequence": ["LendingPool.withdrawCollateral"],
+        })
+        assert cls == "reentrancy"
+        # Identifiers must come from rootCause / invariantViolated / callSequence,
+        # not just the title.
+        assert "withdrawcollateral" in tokens
+        assert "solvencyinvariant" in tokens
+        assert "lendingpool" in tokens
+
+    def test_finding_dup_signals_non_dict_degrades(self):
+        # Graceful degradation: a malformed comparison entry must not crash.
+        assert _finding_dup_signals(None) == ("", set())
+        assert _finding_dup_signals("not a dict") == ("", set())
+
+    def test_in_scope_duplicate_scored_on_rich_fields(self):
+        # Two findings with different titles but the same rootCause + call site
+        # must score as likely duplicates — impossible when the comparison side
+        # only read title + tags. (#1756)
+        prep = [SeverityPrepFinding(findingId="F-1", title="Reentrancy in withdraw")]
+        findings = [
+            {"id": "F-1", "title": "Reentrancy in withdraw",
+             "classification": "reentrancy",
+             "rootCause": "missing nonReentrant guard on withdrawCollateral",
+             "callSequence": ["LendingPool.withdrawCollateral"]},
+            {"id": "F-2", "title": "Cross-function state corruption",
+             "classification": "reentrancy",
+             "rootCause": "missing nonReentrant guard on withdrawCollateral",
+             "callSequence": ["LendingPool.withdrawCollateral"]},
+        ]
+        score_duplicate_likelihood(prep, findings, corpus=[])
+        dl = prep[0].duplicateLikelihood
+        assert dl.matchSource == "in-scope-finding"
+        assert dl.closestMatch == "Cross-function state corruption"
+        assert dl.score > 0.35
+        assert dl.band in ("high", "medium")
+
+    def test_corpus_duplicate_scored_on_rich_fields(self):
+        # The corpus branch must read the same rich fields: a corpus entry whose
+        # code loci match the primary's rootCause / call site scores as a
+        # duplicate even though the titles differ. (#1756)
+        prep = [SeverityPrepFinding(findingId="F-1", title="Vault reentrancy")]
+        findings = [
+            {"id": "F-1", "title": "Vault reentrancy",
+             "classification": "reentrancy",
+             "rootCause": "missing nonReentrant guard on withdrawCollateral",
+             "callSequence": ["LendingPool.withdrawCollateral"]},
+        ]
+        corpus = [
+            {"id": "C-1", "title": "Historical read-only reentrancy",
+             "classification": "reentrancy",
+             "rootCause": "missing nonReentrant guard on withdrawCollateral",
+             "callSequence": ["LendingPool.withdrawCollateral"]},
+        ]
+        score_duplicate_likelihood(prep, findings, corpus=corpus)
+        dl = prep[0].duplicateLikelihood
+        assert dl.matchSource == "findings-corpus"
+        assert dl.closestMatch == "Historical read-only reentrancy"
+        assert dl.score > 0.35
 
 
 # ── CLI integration ──────────────────────────────────────────────────────

@@ -179,10 +179,21 @@ SAMPLE_VALIDATED_FINDINGS = {
     ],
 }
 
+# Shaped like the real threat-model.json p2 emits (#1752): a top-level
+# `environmentAssumptions` list whose items carry the text under `assumption`
+# (NOT a top-level `assumptions`/`description`). If 7C.2 regresses to the old
+# wrong keys, `tm_assumptions` goes empty and the contradiction tests below fail.
 SAMPLE_THREAT_MODEL = {
-    "assumptions": [
-        "Admin is trusted to not act maliciously",
-        {"description": "Oracle freshness guaranteed by Chainlink"},
+    "environmentAssumptions": [
+        {
+            "assumption": "Admin is trusted to not act maliciously",
+            "enforcedInCode": False,
+            "breakageConsequence": "privileged funds drain",
+        },
+        {
+            "assumption": "Oracle freshness guaranteed by Chainlink",
+            "enforcedInCode": False,
+        },
     ],
 }
 
@@ -465,12 +476,60 @@ class TestValidateAssumptions:
         assert triaged[0].conditions == ""
 
     def test_dict_type_assumptions_in_tm(self):
+        # Back-compat: legacy top-level `assumptions` list with `description`
+        # keys must still parse (older / hand-shaped artifacts).
         triaged = [TriagedFinding(
             id="H-02", assumptions=["admin is untrusted"],
         )]
         tm = {"assumptions": [{"description": "Admin is trusted"}]}
         validate_assumptions(triaged, tm)
         assert "contradicts" in triaged[0].conditions.lower()
+
+    def test_reads_canonical_environment_assumptions(self):
+        # #1752: the real ThreatModel artifact carries `environmentAssumptions[]`
+        # with the text under `assumption` — NOT a top-level `assumptions` /
+        # `description`. The reader must parse that shape or 7C.2 silently no-ops.
+        triaged = [TriagedFinding(id="H-02", assumptions=["admin is untrusted"])]
+        tm = {"environmentAssumptions": [
+            {"assumption": "Admin is trusted", "enforcedInCode": False},
+        ]}
+        validate_assumptions(triaged, tm)
+        assert "contradicts" in triaged[0].conditions.lower()
+
+    def test_environment_assumptions_take_precedence_over_legacy(self):
+        # Canonical `environmentAssumptions` wins when both keys are present.
+        triaged = [TriagedFinding(id="H-02", assumptions=["admin is untrusted"])]
+        tm = {
+            "environmentAssumptions": [{"assumption": "Admin is trusted"}],
+            "assumptions": [],
+        }
+        validate_assumptions(triaged, tm)
+        assert "contradicts" in triaged[0].conditions.lower()
+
+    def test_enforced_in_code_assumption_skipped(self):
+        # #1752: an assumption the code already enforces cannot be silently
+        # violated, so it is not treated as a documented contradiction (mirrors
+        # threat_context.build_threat_context).
+        triaged = [TriagedFinding(id="H-02", assumptions=["admin is untrusted"])]
+        tm = {"environmentAssumptions": [
+            {"assumption": "Admin is trusted", "enforcedInCode": True},
+        ]}
+        validate_assumptions(triaged, tm)
+        assert triaged[0].conditions == ""
+
+    def test_string_environment_assumptions_parsed(self):
+        # Graceful: a plain-string entry (some simplified artifacts) is read too.
+        triaged = [TriagedFinding(id="H-02", assumptions=["admin is untrusted"])]
+        tm = {"environmentAssumptions": ["Admin is trusted at all times"]}
+        validate_assumptions(triaged, tm)
+        assert "contradicts" in triaged[0].conditions.lower()
+
+    def test_non_dict_threat_model_no_crash(self):
+        # Graceful degradation: malformed / null input must not crash.
+        triaged = [TriagedFinding(id="H-02", assumptions=["admin is untrusted"])]
+        validate_assumptions(triaged, None)  # type: ignore[arg-type]
+        validate_assumptions(triaged, {"environmentAssumptions": "oops"})
+        assert triaged[0].conditions == ""
 
     def test_multiple_findings(self):
         triaged = [

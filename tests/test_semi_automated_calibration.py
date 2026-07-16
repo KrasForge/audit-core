@@ -16,6 +16,7 @@ from audit_core.phases.p7_severity_triage.semi_automated_calibration import (
     _clamp_severity,
     _extract_code_tokens,
     _finding_funds_at_risk_usd,
+    _parse_usd,
     _scope_tvl_usd,
     annotate_conditions,
     annotate_immunefi_payout,
@@ -616,6 +617,19 @@ class TestCheckCalibrationMistakes:
         check_calibration_mistakes(cfs, findings, prep)
         assert not any("reentrancy" in w.lower() for w in cfs[0].calibrationWarnings)
 
+    def test_reentrancy_incidental_digit_still_warns(self):
+        # #1757: an incidental digit in the impact prose ("ERC20", "L2",
+        # "2-step") is NOT quantified value extraction. The reentrancy guardrail
+        # must still fire — matching the shared 7A `_NUMERIC_PATTERN` (#1190),
+        # not the old bare `\d+|%` test that any digit satisfied.
+        cfs = [SeverityCalibrationFinding(findingId="F-1", title="Reentrancy in withdraw", severitySuggestion="High")]
+        findings = [{"id": "F-1", "title": "Reentrancy in withdraw",
+                     "impact": "Reentrancy in the ERC20 callback drains the L2 vault via a 2-step path"}]
+        prep = [{"findingId": "F-1", "accessLevel": "permissionless", "confidenceScore": {"autoConfidence": "high"}, "platformRubric": {"platform": "code4rena"}}]
+        check_calibration_mistakes(cfs, findings, prep)
+        assert any("reentrancy" in w.lower() and "quantified" in w.lower()
+                   for w in cfs[0].calibrationWarnings)
+
     def test_low_confidence_high_sev(self):
         cfs = [SeverityCalibrationFinding(findingId="F-1", severitySuggestion="High")]
         findings = [{"id": "F-1"}]
@@ -1043,3 +1057,21 @@ class TestImmunefiPayoutBands:
         )
         h01 = next(c for c in result.findings if c.findingId == "H-01")
         assert h01.immunefiPayout.known is False
+
+    def test_medium_small_tvl_floor_never_exceeds_scaled_cap(self):
+        """#1754: for a small-TVL tier the published (unscaled) floor can exceed
+        the TVL-scaled cap — Medium at <$1M: cap $10K×0.02 = $200 but floor $1K.
+        The estimate must not land above its own reported cap, and the reported
+        floor must not exceed the reported cap."""
+        band = compute_immunefi_payout_band("medium", 100_000, 500_000)
+        assert band.known is True
+        assert band.tvlTier == "TVL<$1M"
+        est = _parse_usd(band.estimateUsd)
+        cap = _parse_usd(band.payoutCapUsd)
+        floor = _parse_usd(band.payoutFloorUsd)
+        # The pre-#1754 bug produced estimate $1,000 (the unscaled floor) while
+        # the cap was $200.
+        assert est <= cap, f"estimate {band.estimateUsd} > cap {band.payoutCapUsd}"
+        assert floor <= cap, f"floor {band.payoutFloorUsd} > cap {band.payoutCapUsd}"
+        assert band.estimateUsd == "$200"
+        assert band.payoutCapUsd == "$200"

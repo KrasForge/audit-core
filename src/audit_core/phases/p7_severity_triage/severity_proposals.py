@@ -156,7 +156,15 @@ def apply_severity_decisions(
     preserves), never overwriting a ``finalSeverity`` the auditor already set.
     """
     findings = triaged_findings.get("findings") or []
-    by_id = {str(f.get("id", "")): f for f in findings if isinstance(f, dict)}
+    # Match ``prepare``'s key precedence (``_index`` keys by ``findingId or id``
+    # and emits tasks under ``findingId``): a record carrying a distinct
+    # ``findingId`` field must resolve under that same key on apply, not silently
+    # drop into ``skipped: unknown finding id``.
+    by_id = {
+        str(f.get("findingId") or f.get("id") or ""): f
+        for f in findings
+        if isinstance(f, dict)
+    }
     props = _normalise(proposals)
 
     applied: list[dict] = []

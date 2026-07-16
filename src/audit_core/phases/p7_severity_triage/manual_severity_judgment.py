@@ -373,16 +373,42 @@ def validate_assumptions(
     triaged: list[TriagedFinding],
     threat_model: dict,
 ) -> None:
-    """Check finding assumptions against threat model. Mutates in-place."""
-    # Gather documented assumptions from threat model
+    """Check finding assumptions against threat model. Mutates in-place.
+
+    Reads the canonical ``ThreatModel`` shape p2 actually emits
+    (``threat_outputs``): a top-level ``environmentAssumptions`` list whose items
+    are ``EnvironmentAssumption`` records carrying the text under the
+    ``assumption`` key. Falls back to the legacy top-level ``assumptions`` list
+    (with items keyed ``description``/``text``) so older or hand-shaped artifacts
+    still parse. Assumptions the code already enforces (``enforcedInCode``) cannot
+    be silently violated, so they are skipped — mirroring the #1273 join in
+    ``threat_context.build_threat_context``. Before #1752 this read the wrong keys
+    (``assumptions``/``description``) and no-oped against a real threat-model.json.
+    """
+    # Gather documented assumptions from threat model. Prefer the canonical
+    # ``environmentAssumptions``; fall back to the legacy ``assumptions`` list.
     tm_assumptions: set[str] = set()
-    for a in threat_model.get("assumptions") or []:
-        if isinstance(a, str):
-            tm_assumptions.add(a.lower())
-        elif isinstance(a, dict):
-            tm_assumptions.add(
-                (a.get("description", "") or a.get("text", "")).lower()
-            )
+    raw = (
+        threat_model.get("environmentAssumptions")
+        or threat_model.get("assumptions")
+        or []
+    ) if isinstance(threat_model, dict) else []
+    if isinstance(raw, list):
+        for a in raw:
+            if isinstance(a, str):
+                if a:
+                    tm_assumptions.add(a.lower())
+            elif isinstance(a, dict):
+                # An assumption enforced in code cannot be silently violated.
+                if a.get("enforcedInCode"):
+                    continue
+                text = (
+                    a.get("assumption", "")
+                    or a.get("description", "")
+                    or a.get("text", "")
+                )
+                if text:
+                    tm_assumptions.add(text.lower())
 
     invalidated = 0
     for tf in triaged:
