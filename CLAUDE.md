@@ -43,6 +43,17 @@ Then use the slash commands:
 Each per-phase command starts with `set_phase("pN")` so only that phase's tools
 are visible; `/audit` orchestrates the whole sequence.
 
+**Phase skills carry the completeness checklist.** Each phase is also a **Skill**
+(`.claude/skills/p0-scope` … `p10-monitor`) — thin, auto-triggered on phase intent,
+and shipping a **`checklist.md`**: the *exhaustive* list of that phase's tools (MCP
+tools + the external binaries it invokes, with install hints) so you run the full
+applicable surface, not a hand-picked few, and reconcile **run / N/A / skipped** to
+close the phase. Those checklists are **generated** from the live registry by
+`.claude/skills/_generate_phase_checklists.py` (guarded by
+`tests/test_phase_checklists.py`) — never hand-edited; re-run the generator after
+changing the tool surface. The skill delegates execution to the phase lead and its
+`/command`; consult `checklist.md` when you need the full tool set for a phase.
+
 **Start every audit from the engagement source.** An audit begins from a
 **bounty competition link** (the contest/bounty page on Cantina / Code4rena /
 Sherlock / Immunefi / CodeHawks), a **GitHub repo link**, or both — so

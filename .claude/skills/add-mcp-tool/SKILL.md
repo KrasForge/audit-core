@@ -116,6 +116,10 @@ URI (not the full JSON). Full JSON is one `set_verbosity("full")` away.
   recompute and patch those counts from the live surface.
 - `tests/test_cli_mcp_scan_parity.py` covers the `*_scan` family specifically;
   `test_phase_inputs.py` covers input parity.
+- A new tool also changes its phase's skill checklist — **regenerate it**:
+  `PYTHONPATH=src python .claude/skills/_generate_phase_checklists.py` and commit
+  the updated `.claude/skills/pN-*/checklist.md`, or `tests/test_phase_checklists.py`
+  fails.
 
 ### 7. Gate
 
@@ -136,4 +140,5 @@ Both must be clean (CI also runs `mypy`). Then tick the PR checklist's
 - [ ] Upstream inputs loaded via `phase_inputs.load_phase_artifacts` (both sides).
 - [ ] Terse digest + `audit://…` resource verified.
 - [ ] Test added; counts synced (`sync-references` skill) if totals changed.
+- [ ] Phase-skill checklists regenerated (`_generate_phase_checklists.py`).
 - [ ] `pytest` + `ruff` green.

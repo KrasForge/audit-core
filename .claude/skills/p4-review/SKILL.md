@@ -1,0 +1,31 @@
+---
+name: p4-review
+description: Phase 4 manual review of a smart-contract audit target — perform the human-in-the-loop review lanes, check each threat-model invariant by hand, hunt business-logic and composition bugs, and record confirmed findings. Use when doing the manual review, or when you need the exhaustive Phase-4 lane/tool checklist. Dispatches every review lane whose surface the target has, not just the top-ranked one.
+---
+
+# Phase 4 — Manual review
+
+The human-in-the-loop phase: read the prioritised loci, verify each invariant by hand,
+hunt the bugs no generic detector catches, and record confirmed findings.
+
+## Run
+
+1. `set_phase("p4")`.
+2. **Orient first:** read `p1_fingerprinting/skeleton.md` and the review lanes from
+   `p2_threat_modeling/threat-model.json` (built by `review_planning`).
+3. `review_prep`, `review_workspace`, then the lane tools (`business_logic_review`,
+   `lifecycle_review`, `async_composition`).
+4. **Actually perform the review:** open the cited contracts/functions, check the listed
+   invariants, and record with `add_finding` / `add_suspicious_site` /
+   `promote_to_exploit_candidate` / `add_untested_invariant`.
+5. Delegate to the **`manual-reviewer`** lead, which fans out to its eight lane specialists;
+   `/review` drives this flow.
+
+## Completeness
+
+Dispatch **every** review lane whose surface the target has — `business-logic` always; the
+others (access-control, accounting, oracle/pricing, reentrancy/composition, upgradeability,
+cross-chain, MEV/ordering) whenever their surface is present. See [`checklist.md`](checklist.md)
+for the exhaustive p4 tool list. Skip a lane only when its surface is genuinely absent
+(record which and why) so no bug class silently sits out. Full playbook:
+[`../../../docs/phases.md`](../../../docs/phases.md).

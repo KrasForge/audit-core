@@ -161,3 +161,11 @@ golden fixtures pass, the CLI↔MCP parity guard passes, and no lint regressions
 Finally, update the docs the change touches —
 [`../../../docs/contributing.md`](../../../docs/contributing.md) and
 [`../../../docs/detectors.md`](../../../docs/detectors.md) (detector catalog).
+
+A new `*_scan` detector also lands in the Phase-3 skill checklist —
+**regenerate it** and commit the result, or `tests/test_phase_checklists.py`
+fails:
+
+```bash
+PYTHONPATH=src python .claude/skills/_generate_phase_checklists.py
+```
