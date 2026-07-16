@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from unittest.mock import patch
 
 from audit_core.models import (
     AttackProfitabilityReport,
@@ -16,9 +17,11 @@ from audit_core.models import (
     TokenSinkSourceReport,
 )
 from audit_core.phases.p6_exploit_development.economic_modeling import (
+    _cheapest_cost,
     _economic_severity,
     _fmt_usd,
     _parse_usd,
+    _scope_chains,
     analyze_governance_attack_cost,
     analyze_mev_extraction,
     analyze_token_emission,
@@ -26,6 +29,7 @@ from audit_core.phases.p6_exploit_development.economic_modeling import (
     detect_erc_properties,
     model_liquidation_cascade,
     parse_radcad_summary,
+    resolve_live_prices,
     run_economic_modeling,
     scaffold_radcad_simulation,
 )
@@ -1010,3 +1014,194 @@ def test_orchestrator_empty_inputs():
     assert isinstance(report, EconomicModelingReport)
     assert report.attackProfitability.results == []
     assert report.mevExtraction.sandwichOpportunities == []
+
+
+# ── #1783: exploitability gate must not fabricate TVL-scaled value ────────────
+
+def test_profitability_untrusted_non_value_class_not_scaled():
+    # #1783 (High): a non-value class (dos/permanent-freeze/replay/…) reachable
+    # by an untrusted actor must NOT get a fabricated TVL-scaled extractable
+    # value. Before the fix, `_exploitability_factor` returned 1.0 for ANY
+    # non-empty classification, so a DoS on a $500M protocol read "$5.00M"
+    # / critical. The value-class filter now zeroes it.
+    exploit_prep = {
+        "candidates": [
+            {
+                "id": "CAND-DOS",
+                "title": "Griefing DoS — extracts no value",
+                "suggestedClassification": "dos",
+                "privilegeFlag": "untrusted",
+            }
+        ]
+    }
+    report = calculate_attack_profitability(
+        exploit_prep, VALUE_FLOW_EMPTY, SCOPE_HIGH_TVL)
+    dos = next(r for r in report.results if r.candidateId == "CAND-DOS")
+    assert dos.extractableValueUsd == "unknown"
+    assert dos.economicSeverity != "critical"
+
+
+def test_break_even_tvl_zero_when_not_exploitable():
+    # #1783 (Medium): a non-exploitable candidate reports extractableValueUsd
+    # "unknown"; its minimumTvlRequiredUsd must not be a concrete positive figure
+    # (the break-even denominator now includes the exploitability factor).
+    exploit_prep = {
+        "candidates": [
+            {
+                "id": "CAND-UNREACH",
+                "title": "High-value class, attacker-reachability unproven",
+                "suggestedClassification": "theft",
+                "privilegeFlag": "unknown",
+            }
+        ]
+    }
+    report = calculate_attack_profitability(
+        exploit_prep, VALUE_FLOW_EMPTY, SCOPE_HIGH_TVL)
+    r = report.results[0]
+    assert r.extractableValueUsd == "unknown"
+    assert r.minimumTvlRequiredUsd == "$0.00"
+
+
+# ── #1783: numeric TVL must not crash the tool ────────────────────────────────
+
+def test_parse_usd_numeric_input_does_not_crash():
+    # #1783 (Medium): a scope may carry `tvl` as a JSON number; _parse_usd must
+    # coerce it instead of calling .strip() on an int (AttributeError).
+    assert _parse_usd(10_000_000) == 10_000_000.0
+    assert _parse_usd(2_500_000.5) == 2_500_000.5
+    assert _parse_usd(True) == 0.0  # bool is not a dollar amount
+    assert _parse_usd(None) == 0.0
+
+
+def test_profitability_numeric_tvl_end_to_end():
+    # #1783 (Medium): a numeric tvl flows through the whole calculator without
+    # aborting economic_modeling; the TVL is parsed rather than dropped.
+    scope = {"target": {"tvl": 500_000_000, "chains": [{"name": "mainnet"}]}}
+    report = calculate_attack_profitability(
+        EXPLOIT_PREP_CANDIDATES, VALUE_FLOW_MEV, scope)
+    assert isinstance(report, AttackProfitabilityReport)
+    theft = next(r for r in report.results if r.classification == "theft")
+    assert theft.extractableValueUsd != "unknown"
+
+
+# ── graceful degradation: malformed inputs must not crash ─────────────────────
+
+def test_profitability_non_dict_candidate_does_not_crash():
+    # A non-dict entry in the candidates list must be skipped, not crash with
+    # AttributeError on `.get` (graceful-degradation contract).
+    report = calculate_attack_profitability({"candidates": ["x"]}, {}, {})
+    assert isinstance(report, AttackProfitabilityReport)
+    assert report.results == []
+
+
+def test_profitability_none_scope_does_not_crash():
+    # scope=None must not crash at the tvl read (sibling of the guarded chains
+    # read); it is coerced to an empty scope.
+    report = calculate_attack_profitability({"candidates": []}, {}, None)
+    assert isinstance(report, AttackProfitabilityReport)
+    assert report.results == []
+
+
+# ── #1783: gas provenance surfaced distinctly from the price source ───────────
+
+def test_profitability_summary_reports_gas_source_distinct_from_price():
+    # #1783: the summary must report the gas figure's OWN source, not the price
+    # source. With price_source != gas_source, both are surfaced distinctly and
+    # the legacy `source` alias still carries the price provenance (back-compat).
+    scope = {"target": {"tvl": "$10M"}}  # no scope gasPrice → gas from live_prices
+    live_prices = {
+        "eth_price_usd": 2500.0,
+        "gas_price_gwei": 42.0,
+        "source": "coingecko",       # price source (legacy alias)
+        "price_source": "coingecko",
+        "gas_source": "etherscan",   # gas figure's own source — different
+    }
+    report = calculate_attack_profitability(
+        EXPLOIT_PREP_CANDIDATES, VALUE_FLOW_MEV, scope, live_prices=live_prices)
+    assert "Price source: coingecko" in report.notes
+    assert "gas source: etherscan" in report.notes  # gas provenance, not price
+
+
+# ── #1783: signed USD formatting ──────────────────────────────────────────────
+
+def test_fmt_usd_negative_is_signed():
+    # #1783 (Nit): a net loss keeps its sign/magnitude ("-$2.00M"), not
+    # "$-2000000.00", and round-trips through _parse_usd.
+    assert _fmt_usd(-2_000_000) == "-$2.00M"
+    assert _fmt_usd(-500) == "-$500.00"
+    assert _parse_usd(_fmt_usd(-2_000_000)) == -2_000_000.0
+
+
+# ── #1783: cheapest attack cost compares numerically ──────────────────────────
+
+def test_cheapest_cost_compares_numerically_not_lexicographically():
+    # #1783 (Nit): as strings "$10.0K" sorts before "$9.00"; the cheapest attack
+    # must be chosen by parsed magnitude, and non-$ prose ignored.
+    assert _cheapest_cost(["$10.0K", "$9.00"]) == "$9.00"
+    assert _cheapest_cost(["depends on market depth", "$1.2M", "$900.0K"]) == "$900.0K"
+    assert _cheapest_cost(["no dollar values"]) == "unknown"
+    assert _cheapest_cost([]) == "unknown"
+
+
+# ── #1783: non-string emission entries must not crash ─────────────────────────
+
+def test_emission_non_string_fee_rate_does_not_crash():
+    # #1783 (Nit): a numeric/dict entry in feeRates/hardcodedConstants must be
+    # coerced to str before regex matching, not raise TypeError.
+    value_flow = {
+        "economicParams": {
+            "feeRates": [123, {"name": "rewardRate"}, "emissionPerBlock"],
+            "hardcodedConstants": [456],
+            "magicNumbers": [],
+        }
+    }
+    report = analyze_token_emission(
+        value_flow, FINGERPRINT_MINIMAL, THREAT_MODEL_GOV)
+    assert isinstance(report, TokenEmissionReport)
+
+
+# ── #1783: price-source vs gas-source tracked separately ──────────────────────
+
+class _FakeResp:
+    """Minimal urlopen() context manager returning a fixed body."""
+
+    def __init__(self, body: bytes):
+        self._body = body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def read(self):
+        return self._body
+
+
+def test_resolve_live_prices_tracks_gas_source_separately_from_price():
+    # #1783 (Nit): a scope-provided gas figure must not be mislabelled with the
+    # ETH-price source. With CoinGecko mocked to succeed, price_source stays
+    # "coingecko" while gas is separately sourced from scope.
+    scope = {"target": {"chains": [{"chainId": 1, "gasPrice": "42 gwei"}]}}
+    fake = _FakeResp(b'{"ethereum": {"usd": 2500}}')
+    with patch("urllib.request.urlopen", return_value=fake):
+        prices = resolve_live_prices(scope)
+
+    assert prices["eth_price_usd"] == 2500.0
+    assert prices["price_source"] == "coingecko"
+    assert prices["source"] == "coingecko"  # back-compat alias == price source
+    assert prices["gas_price_gwei"] == 42.0
+    assert prices["gas_source"] == "scope"  # gas provenance tracked separately
+
+
+def test_scope_chains_prefers_target_over_toplevel():
+    # #1783 (Nit): one shared precedence — target.chains wins over top-level
+    # chains — with junk coerced to [].
+    scope = {
+        "target": {"chains": [{"name": "arbitrum"}]},
+        "chains": [{"name": "mainnet"}],
+    }
+    assert _scope_chains(scope) == [{"name": "arbitrum"}]
+    assert _scope_chains({"chains": [{"name": "base"}]}) == [{"name": "base"}]
+    assert _scope_chains({"chains": "not-a-list"}) == []
+    assert _scope_chains(None) == []

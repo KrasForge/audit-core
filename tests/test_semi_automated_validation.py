@@ -413,19 +413,26 @@ class TestValidateClassifications:
         count = validate_classifications(candidates, {})
         assert count == len(valid)
 
-    def test_taxonomy_matches_canonical_twelve(self):
-        # Lock-in for #1160: the classification set must equal the canonical
-        # 12-category Phase 6.5 taxonomy (docs/6. exploit-development/6C/6.5
-        # classification.md) — exactly 12 entries, no stray `information-leak`
-        # (that is a Phase 7 impact category, not a 6.5 classification).
-        canonical = {
+    def test_taxonomy_is_canonical_superset(self):
+        # Lock-in for #1791: 6B must accept the canonical 12-category Phase 6.5
+        # taxonomy PLUS the five extra classes 6A's _CLASSIFICATION_KEYWORDS
+        # actually emits (unchecked-return, privilege-escalation,
+        # rate-limit-bypass, state-corruption, storage-corruption) — 17 entries.
+        # Dropping those five cleared valid 6A labels to "" (see #1791).
+        canonical_twelve = {
             "theft", "insolvency", "permanent-freeze", "temporary-freeze",
             "dilution", "unfair-redemption", "governance-capture", "replay",
             "oracle-abuse", "dos", "misconfiguration", "trust-violation",
         }
-        assert len(_VALID_CLASSIFICATIONS) == 12
+        six_a_extras = {
+            "unchecked-return", "privilege-escalation", "rate-limit-bypass",
+            "state-corruption", "storage-corruption",
+        }
+        assert len(_VALID_CLASSIFICATIONS) == 17
+        assert set(_VALID_CLASSIFICATIONS) == canonical_twelve | six_a_extras
+        # Still lock-in for #1160: `information-leak` is a Phase 7 impact
+        # category that 6A never emits, so it stays EXCLUDED here.
         assert "information-leak" not in _VALID_CLASSIFICATIONS
-        assert set(_VALID_CLASSIFICATIONS) == canonical
 
     def test_information_leak_classification_cleared(self):
         # A candidate mislabeled `information-leak` must no longer pass 6B.4
@@ -434,6 +441,26 @@ class TestValidateClassifications:
         count = validate_classifications(candidates, {})
         assert count == 0
         assert candidates[0].suggestedClassification == ""
+
+    def test_six_a_emitted_classifications_accepted(self):
+        # Lock-in for #1791: the five extra classifications 6A emits must
+        # validate as valid and must NOT be cleared. Previously 6B's 12-class
+        # set omitted them, so a candidate whose only label was e.g.
+        # `privilege-escalation` was reset to "" and dropped from valid_count —
+        # losing the signal that feeds triage and the economic model.
+        six_a_extras = [
+            "unchecked-return", "privilege-escalation", "rate-limit-bypass",
+            "state-corruption", "storage-corruption",
+        ]
+        candidates = [
+            _cand(id=f"C-{i}", classification=cls, privilege="untrusted")
+            for i, cls in enumerate(six_a_extras)
+        ]
+        count = validate_classifications(candidates, {})
+        assert count == len(six_a_extras)
+        # Each label survives validation unchanged — none cleared to "".
+        for cand, cls in zip(candidates, six_a_extras, strict=True):
+            assert cand.suggestedClassification == cls
 
     def test_empty_candidates(self):
         assert validate_classifications([], {}) == 0
