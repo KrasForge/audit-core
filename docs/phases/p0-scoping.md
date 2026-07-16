@@ -7,8 +7,16 @@ surface, the upgrade/trust model, provenance integrity, and where effort should 
 
 ## What it does
 
-Phase 0 answers four questions that decide whether every later phase is aimed at the right code:
+Phase 0 answers four questions that decide whether every later phase is aimed at the right code —
+after a **tool-environment pre-flight** that confirms the pipeline can actually run what those
+phases will ask of it:
 
+- **Is the tooling properly installed?** `tools_report` probes the ~40 optional external analysis
+  binaries (Slither, Aderyn, Mythril, Foundry, Echidna, Medusa, Halmos, Heimdall, semgrep, …) and
+  `check_external_server_env` confirms the external data-source MCP servers (Etherscan, GitHub, …)
+  have their API keys. Every audit-core tool degrades gracefully when its binary is absent, so a
+  gap doesn't crash the run — the risk is a *silently-thinned* phase. Surfacing load-bearing gaps
+  here lets the user install them before the audit starts.
 - **What is actually in scope?** The *effective* file surface — in-scope source separated from
   vendored, audited-upstream, and out-of-scope code — plus the note of where in-scope code
   *trusts* an out-of-scope component.
@@ -40,6 +48,15 @@ itself, not prior artifacts:
 
 The ordered approach, from repository facts outward to the signed engagement boundary:
 
+0. **Tool-environment pre-flight** — before any scoping judgement, run `tools_report` (a ✓/✗ table
+   of the ~40 optional external analysis binaries, grouped by the phase that invokes each) and
+   `check_external_server_env` (whether each external data-source MCP server has its required env
+   vars). Present the report grouped by phase with a one-line per-phase summary and call out
+   **load-bearing** gaps: a missing Slither/Aderyn thins triage; a missing Foundry/Echidna/Medusa/
+   Halmos thins dynamic analysis; a missing API key means that data-source server simply won't
+   connect. For a non-EVM target, run the pack's `<pack>-doctor` too. Nothing here blocks the run —
+   it sets expectations and lets the user install anything load-bearing before the audit begins,
+   rather than discovering a degraded phase mid-audit.
 1. **Engagement source** — `engagement_source` records where the audit *came from*: a bounty
    competition link (the contest/bounty page on Cantina / Code4rena / Sherlock / Immunefi /
    CodeHawks), a GitHub repo link, or both (at least one is required). It detects the platform from
@@ -73,8 +90,9 @@ The ordered approach, from repository facts outward to the signed engagement bou
    out-of-scope components), and `scope_signoff` (the frozen, agreed boundary). `multi_target`
    folds several per-target scopes into one roll-up for a monorepo / multi-chain engagement.
 
-Steps 1–4 are the load-bearing core run on every target; steps 5–7 formalise a paid engagement and
-degrade gracefully when their inputs (RPC, client answers) are absent.
+Step 0 is a pre-flight run on every target; steps 1–4 are the load-bearing scoping core run on every
+target; steps 5–7 formalise a paid engagement and degrade gracefully when their inputs (RPC, client
+answers) are absent.
 
 ## Tools
 
@@ -83,6 +101,8 @@ The p0 MCP tool group (snake_case) mirrors the CLI subcommands (kebab-case); see
 
 | Tool | What it does |
 |---|---|
+| `tools_report` | **Pre-flight** — ✓/✗ table of the ~40 optional external analysis binaries, grouped by phase; surfaces load-bearing gaps before analysis begins |
+| `check_external_server_env` | **Pre-flight** — confirms the external data-source MCP servers (Etherscan, GitHub, …) have their required env vars set |
 | `engagement_source` | Record the bounty competition link + resolved GitHub repo → `scope.json` (`source` block); auto-detects the platform |
 | `scope_recon` | Auto-populate `scope.json` from the repo — framework, contracts, deps, upgrade model; diff-aware scoping |
 | `provenance_check` | Verify commit integrity, submodule pinning, vendored-dep modification, build compile → `provenance.json` |
@@ -154,6 +174,8 @@ audit-core target-profile ./target-protocol
 ```
 # MCP (Claude Code)
 set_phase("p0")
+tools_report()                 # pre-flight: which external analysis binaries are installed
+check_external_server_env()    # pre-flight: which data-source MCP servers have their API keys
 engagement_source(repo="./target-protocol",
                   competition_url="https://cantina.xyz/competitions/<slug>",
                   repo_url="https://github.com/<owner>/<repo>")
@@ -168,6 +190,9 @@ need field-level detail.
 
 ## What good looks like
 
+- A **verified tool environment** — `tools_report` / `check_external_server_env` run up front, with
+  every load-bearing gap (a missing Slither/Aderyn, Foundry/Echidna/Medusa/Halmos, or an unset
+  data-source API key) surfaced so it can be installed before the audit, not discovered mid-run.
 - A **defensible scope** — a crisp in/out-of-scope boundary with reasons, battle-tested libraries
   excluded, and every in-scope file that is really a modified fork flagged for `/fork-delta`.
 - A **named upgrade/trust model** — proxy vs immutable, the upgrader identified, and the trusted

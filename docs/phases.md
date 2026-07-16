@@ -78,12 +78,17 @@ terse-return env vars, and the `.mcp.json` knobs are catalogued in
 **Purpose.** Establish the engagement's ground truth before any analysis: the effective
 in/out-of-scope surface, the upgrade/trust model, provenance integrity, and where effort
 should concentrate. A provenance red flag caps how far the rest of the audit can trust
-the source.
+the source. This phase also runs a **tool-environment pre-flight** — `tools_report` +
+`check_external_server_env` (and, for a non-EVM target, the pack's `<pack>-doctor`) — so
+load-bearing tool gaps are surfaced and can be installed *before* the audit runs, rather
+than being discovered as a silently-degraded phase later.
 
 **Command:** `/scope` (starts `set_phase("p0")`) · **Lead:** `scope-analyst`
 
 | Tool | What it does |
 |---|---|
+| `tools_report` | **Pre-flight** — ✓/✗ table of the ~40 optional external analysis binaries (Slither, Aderyn, Mythril, Foundry, Echidna, Medusa, Halmos, …) grouped by phase, so load-bearing gaps are surfaced before analysis begins |
+| `check_external_server_env` | **Pre-flight** — confirms the external data-source MCP servers (Etherscan, GitHub, …) have their required env vars set (missing-key servers simply won't connect) |
 | `engagement_source` | Bounty competition link + resolved GitHub repo → `scope.json` (`source` block); auto-detects the platform |
 | `scope_recon` | Framework, contracts, dependencies, upgrade model → `scope.json` |
 | `provenance_check` | Commit integrity, submodule pinning, build reproducibility, deployed-bytecode match → `provenance.json` |

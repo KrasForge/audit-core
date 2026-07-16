@@ -28,7 +28,7 @@ Then use the slash commands:
 | Command | Phase | What it does |
 |---|---|---|
 | `/audit <repo>` | 0–10 | Full adaptive pipeline (delegates to the subagents below) |
-| `/scope <repo>` | 0 | Framework, contracts, upgrade model, provenance |
+| `/scope <repo>` | 0 | Tooling pre-flight, framework, contracts, upgrade model, provenance |
 | `/fingerprint <repo>` | 1 | Framework/ERCs/actors/value-flow + the source `skeleton` |
 | `/threat-model <repo>` | 2 | Trust boundaries, invariants, attack trees, review lanes |
 | `/triage <repo>` | 3 | Run static analyzers + `*-scan` producers, then triage |
