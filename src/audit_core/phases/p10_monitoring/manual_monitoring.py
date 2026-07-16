@@ -4,7 +4,8 @@ Phase 10C — Manual Monitoring Finalisation.
 Populates the always-empty, human-owned fields of ``monitoring.json``:
   10C.1 — Ownership          (owner / on-call / runbook links per monitor)
   10C.2 — Incident response  (pause-drill date, escalation tree, war-room channel)
-  10C.3 — Bug bounty         (scope + payout tiers, deduped against report.json)
+  10C.3 — Bug bounty         (scope + payout tiers; disclosed report.json findings
+                              seeded as known-reported out-of-scope baseline)
   10C.4 — Threshold calib.   (replace generic "> X%" placeholders with values)
 
 → rewrites ``monitoring.json`` with manual fields + 10B scaffolds folded in.
@@ -149,18 +150,7 @@ def calibrate_thresholds(monitors: list[Monitor]) -> int:
     return changed
 
 
-# ── 10C.3  Bug-bounty scope dedupe ─────────────────────────────────────
-
-
-def _report_finding_files(report: dict) -> set[str]:
-    files: set[str] = set()
-    for f in report.get("findings") or []:
-        if isinstance(f, dict):
-            # ReportFinding's location field is affectedCode (no file/location).
-            loc = f.get("affectedCode") or f.get("file") or f.get("location") or ""
-            if loc:
-                files.add(loc.split(":")[0])
-    return files
+# ── 10C.3  Bug-bounty known-issue baseline ─────────────────────────────
 
 
 def _seed_triage_log(report: dict) -> list[str]:
@@ -267,16 +257,24 @@ def run_manual_monitoring(
         if playbooks:
             ir.responsePlaybooks = playbooks
 
-    # 10C.3 — bug-bounty scope + payout tiers, deduped against report findings.
+    # 10C.3 — bug-bounty scope + payout tiers.
     # Don't fabricate a platform: when 10A found no active program (platform=""),
     # asserting "Immunefi" invents a bounty program the protocol doesn't run. The
     # operator sets the real platform via the manual `bugBounty` entry. (#1237)
+    #
+    # Do NOT drop in-scope contracts just because they appear in a finding's
+    # affectedCode. Doc 10.4.4's "out of scope" is about already-*disclosed
+    # findings*, not whole files; dropping a contract removes the most-scrutinised
+    # code — where undiscovered variants are most likely — from the bounty,
+    # undercutting it. Every in-scope contract stays in `bb.scope`; the disclosed
+    # findings are instead surfaced as concrete out-of-scope (`known-reported`)
+    # entries in `submissionsTriaged` below, matching the "Findings already
+    # disclosed" out-of-scope prose the bounty scope markdown renders. (#1742)
     bb = mon.bugBounty
-    report_files = _report_finding_files(report)
-    bb.scope = [c for c in bb.scope if c.split(":")[0] not in report_files]
     # Seed the triaged-submission log with the known-issue dedup baseline from
-    # report.json so the documented deliverable isn't a silently-empty list. An
-    # operator-supplied log (already populated) is preserved. (#1252)
+    # report.json so the disclosed findings are surfaced as concrete out-of-scope
+    # items (not just prose) and the documented deliverable isn't a silently-empty
+    # list. An operator-supplied log (already populated) is preserved. (#1252, #1742)
     if not bb.submissionsTriaged:
         bb.submissionsTriaged = _seed_triage_log(report)
     if bb.payoutTiers == PayoutTiers():

@@ -76,7 +76,7 @@ def _derive_monitors(
     for a in actors.get("actors", []):
         if not isinstance(a, dict):
             continue
-        privileged = a.get("powers") or a.get("trustLevel", "").lower() in (
+        privileged = a.get("powers") or (a.get("trustLevel") or "").lower() in (
             "privileged", "admin", "trusted", "owner",
         )
         if privileged:
@@ -454,7 +454,7 @@ def build_escalation_tree(actors: dict) -> list[str]:
     for a in actor_list:
         if not isinstance(a, dict):
             continue
-        privileged = a.get("powers") or a.get("trustLevel", "").lower() in (
+        privileged = a.get("powers") or (a.get("trustLevel") or "").lower() in (
             "privileged", "admin", "trusted", "owner",
         )
         if not privileged:
@@ -488,13 +488,24 @@ def _parse_usd(val) -> float | None:
         return float(val)
     if not isinstance(val, str):
         return None
-    m = re.search(r"\d[\d,]*(?:\.\d+)?", val)
+    # Capture the numeric run plus an optional trailing magnitude suffix
+    # (k/m/b/t, case-insensitive). Without this, "$10M" parsed as 10 and TVL
+    # scaling collapsed to the floor. (#1743)
+    # The suffix must sit at a word boundary (end/non-letter), so a numeric
+    # token glued to a word — "5MATIC", "100block" — is read as the bare number
+    # rather than mis-scaled by 1e6/1e9. The suffix group stays optional and
+    # never forces the numeric run to backtrack. (#1743)
+    m = re.search(
+        r"(\d[\d,]*(?:\.\d+)?)(?:([kmbt])(?![a-z]))?", val, re.IGNORECASE,
+    )
     if not m:
         return None
     try:
-        return float(m.group(0).replace(",", ""))
+        num = float(m.group(1).replace(",", ""))
     except ValueError:
         return None
+    multipliers = {"k": 1e3, "m": 1e6, "b": 1e9, "t": 1e12}
+    return num * multipliers.get((m.group(2) or "").lower(), 1.0)
 
 
 def _fmt_usd(amount: float) -> str:
@@ -574,7 +585,14 @@ def derive_payout_tiers(scope: dict, report: dict) -> PayoutTiers:
     low_v = max(tvl * 0.001, 1000)
     med_v = max(tvl * 0.005, low_v)
     high_v = max(tvl * 0.02, med_v)
-    crit_v = max(min(tvl * 0.10, 1_000_000), high_v)
+    # Critical ceiling must open a *real* band strictly above high_v. The old
+    # `max(min(tvl*0.10, 1M), high_v)` returned high_v once high_v already
+    # exceeded the $1M cap (TVL ≳ $50M), collapsing critical to a degenerate
+    # $X–$X point. Reconcile the cap with high_v (CAP ≥ high_v) and floor the
+    # ceiling at high_v*2 so the band never degenerates. Below the breakage
+    # threshold (high_v ≤ $1M) the $1M cap still binds. (#1738)
+    cap = max(1_000_000, high_v)
+    crit_v = max(high_v * 2, min(tvl * 0.10, cap))
     return PayoutTiers(
         critical=f"{_fmt_usd(high_v)}–{_fmt_usd(crit_v)}",
         high=f"{_fmt_usd(med_v)}–{_fmt_usd(high_v)}",

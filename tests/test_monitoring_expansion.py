@@ -7,6 +7,7 @@ from audit_core.phases.p10_monitoring.automated_monitoring import (
     _default_diff_triggers,
     _derive_monitors,
     _is_unmonitorable_offchain,
+    _parse_usd,
     build_escalation_tree,
     build_invariant_coverage,
     derive_payout_tiers,
@@ -198,6 +199,84 @@ def test_derive_payout_tiers_unknown_defaults():
              "chains": [{"name": "ethereum", "chainId": 1}]}
     assert derive_payout_tiers(scope, {}) == _STATIC_PAYOUT_DEFAULTS
     assert derive_payout_tiers({}, {}) == _STATIC_PAYOUT_DEFAULTS
+
+
+def test_derive_payout_tiers_critical_band_nondegenerate_large_tvl():
+    # #1738: for TVL ≳ $50M the critical band must be a real range (low < high),
+    # not the degenerate $X–$X point the old max(min(...), high_v) produced once
+    # high_v exceeded the $1M cap.
+    scope = {"target": {"tvl": "$100,000,000"}}
+    tiers = derive_payout_tiers(scope, {})
+    low_s, high_s = tiers.critical.split("–")
+    low = int(low_s.replace("$", "").replace(",", ""))
+    high = int(high_s.replace("$", "").replace(",", ""))
+    assert low < high  # non-degenerate critical band
+    # And the $1M cap still binds at the low end (TVL ≤ $10M) — regression guard
+    # for the existing cap semantics.
+    small = derive_payout_tiers({"target": {"tvl": "$10,000,000"}}, {})
+    assert "$1,000,000" in small.critical
+
+
+# ── #1743 — _parse_usd magnitude suffixes ──────────────────────────────
+
+
+def test_parse_usd_magnitude_suffixes():
+    # #1743: k/m/b/t suffixes (case-insensitive) scale the parsed value; without
+    # this "$10M" parsed as 10 and TVL scaling collapsed to the floor.
+    assert _parse_usd("$10M") == 10_000_000
+    assert _parse_usd("$2.5B") == 2_500_000_000
+    assert _parse_usd("$500k") == 500_000
+    assert _parse_usd("1T") == 1_000_000_000_000
+    # Plain / comma-grouped numbers keep their existing behaviour.
+    assert _parse_usd("$10,000,000") == 10_000_000
+    assert _parse_usd("5000000") == 5_000_000
+    # No numeric run → None (garbage input).
+    assert _parse_usd("N/A") is None
+
+
+def test_parse_usd_suffix_only_at_word_boundary():
+    # #1743 hardening: a k/m/b/t glued to a word is NOT a magnitude suffix, so a
+    # token like "5MATIC" reads as the bare number rather than 5e6. A real suffix
+    # followed by end/space/non-letter still scales.
+    assert _parse_usd("5MATIC") == 5          # "M" belongs to MATIC, not millions
+    assert _parse_usd("100block") == 100      # "b" belongs to block, not billions
+    assert _parse_usd("$10M TVL") == 10_000_000   # real suffix before a space
+    assert _parse_usd("2.5b") == 2_500_000_000    # real suffix at end
+
+
+def test_parse_usd_suffix_scales_payout_tiers():
+    # #1743 end-to-end: a suffixed TVL string now scales tiers off the true
+    # magnitude ($100M) instead of the floor.
+    tiers = derive_payout_tiers({"target": {"tvl": "$100M"}}, {})
+    assert tiers != _STATIC_PAYOUT_DEFAULTS
+    assert "$2,000,000" in tiers.critical  # high_v = 100M * 0.02
+
+
+# ── #1741 — null trustLevel must not crash 10A ─────────────────────────
+
+
+def test_derive_monitors_handles_null_trustlevel():
+    # #1741: an actor with explicit trustLevel: None (JSON null) and falsy powers
+    # must not crash — dict.get's default applies only to missing keys, so
+    # a.get("trustLevel", "") returned None and None.lower() raised AttributeError.
+    actors = {"actors": [{"name": "x", "trustLevel": None, "powers": []}]}
+    monitors = _derive_monitors(actors, {}, {}, {})
+    # Non-privileged actor → no privileged-action monitor derived for it.
+    assert all(m.owner != "x" for m in monitors)
+
+
+def test_build_escalation_tree_handles_null_trustlevel():
+    # #1741: same null-trustLevel actor must not crash escalation-tree derivation.
+    actors = {"actors": [{"name": "x", "trustLevel": None, "powers": None}]}
+    chain = build_escalation_tree(actors)
+    assert chain[:2] == ["on-call", "security-lead"]
+
+
+def test_run_monitoring_setup_survives_null_trustlevel(tmp_path):
+    # #1741: the full 10A run must not abort on an actor with trustLevel: null.
+    actors = {"actors": [{"name": "x", "trustLevel": None, "powers": None}]}
+    mon = run_monitoring_setup(tmp_path, actors=actors)
+    assert mon.incidentResponse.escalationTree
 
 
 # ── integration ────────────────────────────────────────────────────────

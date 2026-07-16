@@ -3962,8 +3962,13 @@ async def monitor_scaffold(
     monitoring = _upstream(o, "p10_monitoring", "monitoring.json")
     invariants = _upstream(o, "p2_threat_modeling", "invariants.json")
     scope = _upstream(o, "p0_scoping", "scope.json")
+    # Thread the p8 report so _sentinel_targets can source on-chain addresses
+    # from report.deployment.addresses, mirroring the CLI (#1740): without it the
+    # MCP path silently produces weaker Sentinel configs than the CLI.
+    report = _upstream(o, "p8_reporting", "report.json")
     scaffolds, workflow = run_semi_automated_monitoring(
-        r, monitoring, invariants=invariants, scope=scope, output_dir=p10,
+        r, monitoring, invariants=invariants, scope=scope,
+        report=report, output_dir=p10,
     )
     monitoring = monitoring or {}
     monitoring["scaffolds"] = [asdict(s) for s in scaffolds]
