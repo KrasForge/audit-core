@@ -359,7 +359,7 @@ The **~58 curated source-level detectors** are the `*-scan` producers that fold
 their findings into `p3_automated_triage/static-analysis.json`. **`scan-all` runs
 them all** in one zero-false-positive sweep; run an individual one only for a
 targeted re-run. A few standalone passes (`code-hygiene-scan`,
-`process-defect-scan`, `vyper-scan`) are kept **out** of the curated aggregate so
+`process-defect-scan`, `vyper-scan`, `pause-coverage-scan`) are kept **out** of the curated aggregate so
 `scan-all` stays zero-FP. Under MCP phase gating they split into four
 `p3-scan:{core,erc,aa,crypto}` sub-groups (see [tool surface](tool-surface.md)).
 

@@ -25,6 +25,15 @@ and [glossary](glossary.md).
 | p9 | Remediation | `/remediate` | `remediation-verifier` | `remediation.json` |
 | p10 | Monitoring | `/monitor` | `monitoring-engineer` | `monitoring.json`, `reaudit-delta.json` |
 
+**Per-phase deep dives.** Each phase has a full companion page — methodology, the
+complete tool/artifact set, subagent team, and gotchas:
+[p0 Scoping](phases/p0-scoping.md) · [p1 Fingerprinting](phases/p1-fingerprinting.md) ·
+[p2 Threat modeling](phases/p2-threat-modeling.md) · [p3 Automated triage](phases/p3-automated-triage.md) ·
+[p4 Manual review](phases/p4-manual-review.md) · [p5 Dynamic analysis](phases/p5-dynamic-analysis.md) ·
+[p6 Exploit development](phases/p6-exploit-development.md) · [p7 Severity triage](phases/p7-severity-triage.md) ·
+[p8 Reporting](phases/p8-reporting.md) · [p9 Remediation](phases/p9-remediation.md) ·
+[p10 Monitoring](phases/p10-monitoring.md).
+
 The framework makes **no LLM API calls** — the agent (you) is the reasoning layer that
 sequences the tools and interprets the artifacts. The surface is large: **194 MCP tools**
 and **196 core CLI subcommands** (349 with the 11 non-EVM packs), including **58

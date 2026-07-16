@@ -16,7 +16,7 @@ framework itself makes **no** LLM API calls.
 
 | Doc | What it covers |
 |---|---|
-| [The 11 phases](phases.md) | Every phase (p0–p10): purpose, inputs/outputs, key tools, the artifacts it consumes/writes, and its subagent team |
+| [The 11 phases](phases.md) | Every phase (p0–p10): purpose, inputs/outputs, key tools, the artifacts it consumes/writes, and its subagent team — with a **deep-dive page per phase** under [`phases/`](phases/p0-scoping.md) |
 | [Tool surface](tool-surface.md) | The CLI (196 core subcommands) and MCP (194 tools) surfaces; phase gating, terse returns, and the source skeleton |
 | [CLI reference](cli-reference.md) | Every `audit-core` subcommand (core + pack), grouped by phase, with args and examples |
 | [MCP reference](mcp-reference.md) | Every `mcp__audit-core__*` tool, grouped by its phase gate, with the gating/terse knobs |

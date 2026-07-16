@@ -1,0 +1,202 @@
+# Phase 7 — Severity triage
+
+**Purpose.** Assign each confirmed finding a **defensible, consistent severity** —
+impact × likelihood, grounded in the economic/PoC evidence gathered upstream — and prepare
+the dedup/dispute material a platform submission will be judged against. p7 does not hunt
+bugs; it grades and defends the ones already confirmed.
+
+**Position:** [p6](p6-exploit-development.md) → **p7 Severity triage** → [p8](p8-reporting.md)
+
+This is the deep-dive companion to the [`## p7` section of the playbook](../phases.md). The
+**rubric itself** — the impact × likelihood ladder, the confidence axis, the caps, and
+every platform convention — lives in the [severity model](../severity-model.md); this page
+describes how the phase *runs* and points there for the grading detail.
+
+## What it does
+
+The framework computes a **mechanical severity suggestion**; the auditor (you) owns the
+**accountable grade**. p7 is where "we found a bug" becomes "this is a High, here is the
+rubric, and here is why it isn't a Critical." Three things happen:
+
+- **Calibrate** — map each finding's impact category and likelihood signals to a grade on
+  the canonical ladder (Critical / High / Medium / Low / Informational), applying the caps
+  that keep an unproven finding from being over-graded.
+- **Reframe** — re-express the internal grade in the **target platform's** conventions
+  (Code4rena/CodeHawks tiers, Sherlock's loss floor, Immunefi's payout bands, Cantina's
+  Likelihood × Impact grid) so the submission is graded the way the platform expects.
+- **Dedup & defend** — score each finding's duplicate-likelihood and prepare dispute
+  material for trusted-admin / out-of-scope claims *before* grading, so severities survive
+  contest.
+
+The result is a single, internally consistent severity per finding: same impact ×
+likelihood ⇒ same grade, every High backed by evidence, every lowering explicitly reasoned.
+
+## Inputs
+
+- `p4_manual_review/findings.json` — the confirmed findings: root cause, classification,
+  access level, affected actors, `file:line`.
+- `p6_exploit_development/validated-findings.json` — PoC status and the `economics` block
+  (`profitable`, `capitalRequired`, notes) that gates the likelihood axis.
+- `p5_dynamic_analysis/test-results.json` — a reproduced/`dynamicallyConfirmed` violation
+  tagged with a finding id is the strongest validation signal.
+- `p6_exploit_development/exploit-chains.json` — chains whose combined impact escalates a
+  constituent's grade.
+- `p2_threat_modeling/threat-model.json` — trust boundaries and unenforced assumptions that
+  calibrate severity, plus the trusted-admin assumptions that back a dispute.
+- `p0_scoping/scope.json` — `engagement.platform`, which selects the rubric.
+
+The pipeline's calibrated-confidence model (`audit_core.confidence`) supplies the
+confidence prior. See [artifacts](../artifacts.md) for every field these consume.
+
+## Methodology
+
+`/severity` opens with `set_phase("p7")` and runs three sub-phases (each a tool / CLI
+subcommand), with a propose→apply bridge for the accountable grade. The rubric detail for
+every step is in the [severity model](../severity-model.md) — this is the sequence.
+
+### 1. Severity prep (7A) — `severity_prep`
+
+Automated, unattended: maps each finding's **classification → impact category + typical
+severity**, pre-fills the triage questions, computes the **calibrated confidence** score
+(detection × validation × economic, weighted geometric mean over observed phases), looks up
+the **platform rubric**, and scores **duplicate-likelihood** against the historical /
+in-scope / cross-engagement corpora → `severity-prep.json`. This is the seed the rest
+refines.
+
+### 2. Calibration (7B) — `severity_calibration`
+
+Semi-automated: combines the 7A signals into a suggestion, detects **exploit chains** and
+computes each chain's escalated severity, annotates **condition realism**
+(`likely` / `unlikely` / `edge-case`), flags **design-vs-implementation**, and emits
+**guardrail warnings** (`calibrationWarnings` — flags, not auto-downgrades) plus payout
+bands → `severity-calibration.json`. Likelihood is applied as a set of *caps* (low
+confidence / privileged access / single-user scope), except on **Cantina**, which grades
+straight off its Likelihood × Impact grid.
+
+### 3. Dedup & dispute (delegated)
+
+Before grading is finalized, the [`dedup-dispute-analyst`](#subagent-team) specialist
+deduplicates the set, scores duplicate-likelihood, and prepares dispute material for
+**trusted-admin** ("documented admin power, not a trust bug") and **out-of-scope** claims —
+so a platform can't invalidate a correct finding on a technicality.
+
+### 4. The severity-decision loop — `prepare_severity_decisions` → `apply_severity_decisions`
+
+The **posture-B** bridge that lets you (the connected agent) own the accountable grade
+*without the framework ever calling an LLM API*: `prepare_severity_decisions` emits one
+task per finding carrying the 7A prep + 7B calibration signals; you decide; then
+`apply_severity_decisions` writes `finalSeverity` / `justification` / `overrides` onto the
+triaged set — **never clobbering an auditor's already-set value**. Prefer the pipeline's
+confidence `band` as a prior; override only with a written reason.
+
+### 5. Triaged findings (7C) — `severity_triage`
+
+Final judgment: applies the suggestions + calibration, validates conditions against the
+threat model, resolves each chain to **one** escalated representative (a two-Medium chain
+surfaces as a single High, not two), applies the **platform label map**, and re-grades
+edge cases → `triaged-findings.json`, the input to [reporting](p8-reporting.md).
+
+## Tools
+
+The p7 gate exposes **5 MCP tools**. Names are the MCP handles; each has a dash-cased CLI
+twin (alias in parentheses). Full schemas in the [MCP reference — `p7`](../mcp-reference.md)
+and [CLI reference — `p7`](../cli-reference.md).
+
+| Tool | CLI (alias) | What it does |
+|---|---|---|
+| `severity_prep` | `severity-prep` (`sp`) | 7A — impact pre-fill, calibrated confidence, platform-rubric lookup, duplicate-likelihood → `severity-prep.json` |
+| `severity_calibration` | `severity-calibration` (`sc`) | 7B — impact × likelihood, chain detection/severity, condition annotation, design-vs-impl, payout bands → `severity-calibration.json` (`--params`) |
+| `prepare_severity_decisions` | `severity-decisions-prepare` (`sdp`) | Prepare one severity-decision task per finding (7A/7B signals) — no LLM call |
+| `apply_severity_decisions` | `severity-decisions-apply` (`sda`) | Apply proposed `finalSeverity` / justification into `triaged-findings.json` (never clobbers an auditor grade) |
+| `severity_triage` | `severity-triage` (`st`) | 7C — merge the calibrated severities → `triaged-findings.json` (`--params`) |
+
+`--params` (7B/7C) overrides the platform defaults — the Immunefi payout percentages/TVL
+tiers and the Sherlock loss floors are tunable via `params["immunefi"]` /
+`params["sherlock"]`. **Terse returns are on** (`AUDIT_CORE_MCP_TERSE=1`): each tool writes
+its artifact and returns a digest + `audit://<name>` resource URI.
+
+## Outputs
+
+All under `audit-output/p7_severity_triage/` as `.json`. Schemas and load-bearing fields in
+[artifacts — `p7`](../artifacts.md).
+
+| File | Class | Purpose |
+|---|---|---|
+| `severity-prep.json` | `SeverityPrep` | Pre-calibration signals: impact category + typical severity, calibrated confidence, platform-rubric prefill, duplicate-likelihood |
+| `severity-calibration.json` | `SeverityCalibration` | Calibrated per-finding decisions: impact × likelihood, chain severity, condition realism, design-vs-impl, payout bands, `calibrationWarnings` |
+| `triaged-findings.json` | `TriagedFindings` | The final calibrated set — `finalSeverity`, impact, economics, platform label — that feeds reporting |
+
+## Subagent team
+
+`/severity` delegates to **`severity-analyst`** (lead), which calibrates impact ×
+likelihood for every confirmed finding using the severity model and the economic/PoC
+evidence, and fans out to one specialist to clean and defend the set first. See
+[subagents — p7 team](../subagents.md) for each brief and least-privilege tool scope.
+
+| Agent | Role |
+|---|---|
+| ★ `severity-analyst` | Lead — grade each finding on the canonical ladder; per finding, output severity, confidence, the impact/likelihood reasoning in a sentence, and the single biggest factor that would move it up or down |
+| `dedup-dispute-analyst` | Deduplicate, score duplicate-likelihood vs known issues, and prepare dispute material for trusted-admin / out-of-scope claims |
+
+## Running it
+
+Drive it with the slash command (delegates to the lead), or call the tools directly.
+
+```
+/severity <path-to-repo>
+```
+
+Equivalently, step through the tools (MCP shown; CLI twins are dash-cased):
+
+```
+set_phase("p7")
+severity_prep(repo=…)                 # 7A → severity-prep.json
+severity_calibration(repo=…)          # 7B → severity-calibration.json
+# delegate to severity-analyst → dedup-dispute-analyst, then own the grade:
+prepare_severity_decisions(repo=…)    # one task per finding (no LLM call)
+apply_severity_decisions(repo=…)      # write finalSeverity / justification
+severity_triage(repo=…)               # 7C → triaged-findings.json
+```
+
+Read `severity-calibration.json` and `triaged-findings.json`, then report the finding table
+by calibrated severity (with the rationale for anything borderline) and recommend
+`/report`. For a **non-EVM** target, `pack_bridge` normalises the pack's findings into
+`validated-findings.json` first, and p7 runs unchanged on the reused pipeline.
+
+## What good looks like
+
+Every finding carries a **calibrated, evidence-backed severity** with the rubric stated:
+same impact × likelihood ⇒ same grade; PoC-backed Highs; an explicit lowering **only** on a
+proven "not profitable" verdict (an *absent* economics block is not evidence either way); a
+duplicate-likelihood band per finding; and disputed trusted-admin / out-of-scope claims
+documented with the assumption they rest on. The confidence axis is reported *separately*
+from severity — how sure, not how bad — and any low-confidence finding is flagged for
+review rather than silently shipped.
+
+## Gotchas
+
+- **Be consistent and state the rubric.** Two findings with the same impact and likelihood
+  get the same severity — inconsistency is the fastest way to lose a dispute.
+- **No PoC + lone detector → not High.** Say what evidence would raise it. A reproduced
+  exploit is realistic on objective evidence; prose is not.
+- **The economics rule is load-bearing.** An explicit "not profitable" verdict genuinely
+  lowers severity; a bare `{"profitable": false}` default is *unobserved*, not a ruling —
+  weight the Phase-6 verdict only when p6 actually assessed the finding.
+- **Platform rubrics differ — grade to the destination.** Code4rena/CodeHawks have **no
+  Critical tier** (top is High) and no Low (sub-Medium → QA); **Sherlock** has no Low
+  bucket (sub-Medium is *invalid*) and enforces a **strict-Medium loss floor** — a correct
+  finding whose loss is below the relative/absolute floor is invalidated, *but only when the
+  loss magnitude is known*; **Immunefi** requires a runnable PoC for Critical/High and
+  scales the **payout band** by funds-at-risk within a **TVL tier**, without changing the
+  severity value; **Cantina** grades off an explicit Likelihood × Impact grid (and so
+  bypasses the generic caps to avoid double-counting).
+- **Confidence is a prior, not a substitute.** Use the pipeline's calibrated `band` and
+  override only with a written reason; a missing evidence phase is dropped from the mean,
+  never scored as zero. And **resolve each chain to one representative** — escalate the
+  chain, don't double-count its constituents.
+
+## See also
+
+- [The playbook — `## p7`](../phases.md) · [Severity model](../severity-model.md) (the rubric) · [Phase 6](p6-exploit-development.md) · [Phase 8](p8-reporting.md)
+- [MCP reference — `p7` group](../mcp-reference.md) · [CLI reference — `p7`](../cli-reference.md)
+- [Artifacts — `p7`](../artifacts.md) · [Subagents — p7 team](../subagents.md)
