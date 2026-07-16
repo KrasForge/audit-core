@@ -282,11 +282,15 @@ def prefill_triage(
             or threat_sig.crosses_boundary
         )
 
-        # Chainable — detect by title/rootCause similarity across findings
-        # Simple heuristic: if another finding shares a function name or contract name
-        spf.triagePreFill.chainable = False  # set in a second pass
+        # Chainable — set additively by _detect_chainable below. Deliberately
+        # NOT reset here: the dataclass default is already False, and a prior
+        # 7A.1b pass (_corroborate_economic_paths, #1176) may have set it True.
+        # Resetting erased that economic-path corroboration before it was ever
+        # serialized. (#1751)
 
-    # Chainable detection: look for related findings (shared root function/contract)
+    # Chainable detection: look for related findings (shared root function/
+    # contract). Additive — only ever *sets* True, so it composes with the
+    # economic-path corroboration rather than overwriting it.
     _detect_chainable(prep_findings, findings)
 
     _log(f"pre-filled triage for {len(prep_findings)} findings")
@@ -325,9 +329,15 @@ def _corroborate_economic_paths(
     economic_paths: dict,
 ) -> None:
     """Mark findings referenced by a *profitable* economic attack path (Phase
-    6.8) as chainable, so the p7B escalation policy already tuned for chains
-    treats them as chain-corroborated. Purely additive — it only ever *sets*
-    ``chainable`` True, never clears an existing escalation signal. (#1176)
+    6.8) as ``triagePreFill.chainable`` in the severity-prep artifact.
+
+    ``chainable`` is an explainable *artifact hint* for the reading agent / the
+    7C manual severity judgment — it has no programmatic p7B/p7C consumer (7B
+    re-derives chains from code tokens via ``detect_chains``), so this only
+    annotates the artifact, it is not an automated escalation input. Purely
+    additive: it only ever *sets* ``chainable`` True, never clears it, so it
+    composes with the ``_detect_chainable`` pass in :func:`prefill_triage`.
+    (#1176; wiring clarified in #1751)
     """
     referenced: set[str] = set()
     for path in economic_paths.get("paths") or []:
@@ -802,16 +812,53 @@ def _dup_similarity(
     return 0.5 * cls_match + 0.5 * _jaccard(tokens_a, tokens_b)
 
 
+def _str_list(value: object) -> list[str]:
+    """Coerce a value to a list of strings for tokenisation — robust to
+    null / non-list / malformed input (never raises)."""
+    if isinstance(value, list):
+        return [str(v) for v in value]
+    if isinstance(value, str):
+        return [value] if value else []
+    if value:
+        return [str(value)]
+    return []
+
+
+def _dup_text(finding: dict) -> str:
+    """Join every code-locus field duplicate scoring tokenises on.
+
+    Draws from the fields that carry signal on a ValidatedFinding (title /
+    rootCause / invariantViolated / callSequence — the #1181 enrichment) *and*
+    those a historical corpus entry carries (title / affectedCode /
+    affectedFunction / tags), so the primary finding and both comparison sides
+    (in-scope + corpus) tokenise from the *same* rich substrate instead of the
+    pre-#1181 title-only sparse set. Absent fields are simply empty. (#1756)
+    """
+    if not isinstance(finding, dict):
+        return ""
+    return " ".join([
+        finding.get("title") or "",
+        finding.get("rootCause") or "",
+        finding.get("invariantViolated") or "",
+        " ".join(_str_list(finding.get("callSequence"))),
+        finding.get("affectedCode") or finding.get("affectedFunction") or "",
+        " ".join(_str_list(finding.get("tags"))),
+    ])
+
+
 def _finding_dup_signals(finding: dict) -> tuple[str, set[str]]:
-    """Extract (classification, token-set) used for duplicate scoring."""
+    """Extract (classification, token-set) used for duplicate scoring.
+
+    The primary finding and both comparison sides route through here (and
+    :func:`_dup_text`) so their token sets are drawn symmetrically from the same
+    rich fields — a rich-vs-sparse Jaccard systematically depressed in-scope and
+    corpus duplicate scores, the residual #1181 asymmetry this closes. (#1756)
+    """
+    if not isinstance(finding, dict):
+        return "", set()
     cls = (finding.get("classification") or
            finding.get("suggestedClassification") or "").lower().strip()
-    text = " ".join([
-        finding.get("title") or "",
-        finding.get("affectedCode") or finding.get("affectedFunction") or "",
-        " ".join(finding.get("tags") or []),
-    ])
-    return cls, _dup_tokens(text)
+    return cls, _dup_tokens(_dup_text(finding))
 
 
 def score_duplicate_likelihood(
@@ -849,31 +896,22 @@ def score_duplicate_likelihood(
 
     for spf in prep_findings:
         orig = finding_map.get(spf.findingId, {})
-        my_cls = (orig.get("classification") or
-                  orig.get("suggestedClassification") or "").lower().strip()
-        # affectedCode/affectedFunction don't exist on ValidatedFinding, so dedup
-        # degraded to title-only; include the code loci that do exist. (#1181)
-        my_text = " ".join([
-            spf.title or orig.get("title") or "",
-            orig.get("rootCause") or "",
-            orig.get("invariantViolated") or "",
-            " ".join(orig.get("callSequence") or []),
-            orig.get("affectedCode") or orig.get("affectedFunction") or "",
-        ])
-        my_tokens = _dup_tokens(my_text)
+        # The primary and both comparison sides share one extractor (#1756) so a
+        # rich primary is never scored against a title-only sparse comparison
+        # side (the residual #1181 asymmetry). Fall back to the prep title when
+        # the original finding is missing.
+        my_cls, my_tokens = _finding_dup_signals(orig or {"title": spf.title})
 
         best_score = 0.0
         best_match = ""
         best_source = ""
 
-        # (a) historical findings corpus
+        # (a) historical findings corpus — same rich extractor as the primary /
+        # in-scope side so the Jaccard is symmetric (#1756).
         for entry in corpus:
-            e_cls = (entry.get("classification") or "").lower().strip()
-            e_tokens = _dup_tokens(" ".join([
-                entry.get("title") or "",
-                entry.get("affectedCode") or "",
-                " ".join(entry.get("tags") or []),
-            ]))
+            if not isinstance(entry, dict):
+                continue
+            e_cls, e_tokens = _finding_dup_signals(entry)
             score = _dup_similarity(my_cls, my_tokens, e_cls, e_tokens)
             if score > best_score:
                 best_score = score
@@ -953,8 +991,10 @@ def run_automated_severity_prep(
     """Phase 7A orchestrator — run all automated severity prep modules.
 
     When *economic_paths* (the Phase-6.8 ``economic-attack-paths.json``) is
-    supplied, findings referenced by a profitable path are marked chainable so
-    the p7B escalation treats them as chain-corroborated.
+    supplied, findings referenced by a profitable path are marked ``chainable``
+    as an explainable artifact hint for the reviewing agent / Phase 7C — there is
+    no programmatic p7B consumer of the flag (7B re-derives chains from the code),
+    and the earlier corroboration is preserved through serialization. (#1751)
     """
     _log("starting automated severity prep")
 

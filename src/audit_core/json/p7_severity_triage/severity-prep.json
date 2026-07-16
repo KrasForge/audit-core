@@ -26,6 +26,25 @@
         "platform": "",
         "suggestedSeverity": "",
         "rubricNotes": ""
+      },
+      "duplicateLikelihood": {
+        "score": 0.0,
+        "band": "",
+        "closestMatch": "",
+        "matchSource": "",
+        "knownPattern": "",
+        "priorEngagementRef": "",
+        "suggestedRemediation": ""
+      },
+      "confidence": {
+        "value": 0.0,
+        "band": "",
+        "detection": 0.0,
+        "validation": 0.0,
+        "economic": 0.0,
+        "overridden": false,
+        "flaggedForReview": false,
+        "rationale": []
       }
     }
   ]

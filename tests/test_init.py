@@ -269,3 +269,28 @@ def test_init_output_creates_all_templates(tmp_path: Path) -> None:
             dest = out / phase / tmpl.name
             assert dest.exists(), f"init did not create {phase}/{tmpl.name}"
             assert json.loads(dest.read_text()) == json.loads(tmpl.read_text())
+
+
+@pytest.mark.parametrize("block", ["confidence", "duplicateLikelihood"])
+def test_severity_prep_template_documents_calibrated_blocks(block: str) -> None:
+    """Regression (#1760): the severity-prep.json finding shape must document the
+    full calibrated ``confidence`` (#1301) and ``duplicateLikelihood`` (#1295)
+    blocks that ``SeverityPrepFinding`` emits — the generic key-match test only
+    catches *extra* keys and *top-level* omissions, so nested drift slipped
+    through and left the canonical template lagging the model.
+    """
+    tmpl_path = _templates_root() / "p7_severity_triage" / "severity-prep.json"
+    tmpl_keys = _collect_keys(json.loads(tmpl_path.read_text()))
+
+    # Every model key path under findings.<block>.* must appear in the template.
+    prefix = f"findings.{block}"
+    expected = {
+        k for k in _model_keys_recursive(SeverityPrep)
+        if k == prefix or k.startswith(prefix + ".")
+    }
+    assert expected, f"model exposes no {prefix} key paths"
+    missing = expected - tmpl_keys
+    assert not missing, (
+        f"severity-prep.json omits {block} sub-fields SeverityPrepFinding emits: "
+        f"{sorted(missing)}"
+    )

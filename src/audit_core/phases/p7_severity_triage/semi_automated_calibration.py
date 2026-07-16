@@ -26,6 +26,9 @@ from audit_core.models import (
     SeverityCalibration,
     SeverityCalibrationFinding,
 )
+from audit_core.phases.p7_severity_triage.automated_severity_prep import (
+    _NUMERIC_PATTERN,
+)
 from audit_core.phases.p7_severity_triage.threat_context import (
     build_threat_context,
     finding_threat_signals,
@@ -554,10 +557,14 @@ def check_calibration_mistakes(
                 "Check recovery path and attacker cost — likely Medium"
             )
 
-        # "Reentrancy" + High without quantified impact
+        # "Reentrancy" + High without quantified impact. Use the shared 7A
+        # ``_NUMERIC_PATTERN`` (a currency/percentage/unit-qualified magnitude)
+        # rather than the bare ``\d+|%`` test — an incidental digit ("ERC20",
+        # "L2", "2-step") is not quantified value extraction and must not
+        # suppress the guardrail (the #1190 fix, applied to this 7B occurrence).
         if "reentrancy" in title_lower and sev in ("Critical", "High"):
             impact_text = orig.get("impact") or ""
-            has_numbers = bool(re.search(r"\d+|%", impact_text))
+            has_numbers = bool(_NUMERIC_PATTERN.search(impact_text))
             if not has_numbers:
                 warnings.append(
                     "Reentrancy without quantified value extraction — verify severity"
@@ -800,10 +807,18 @@ def compute_immunefi_payout_band(
             break
 
     scaled_cap = cap * multiplier
+    # The published floor is NOT TVL-scaled, so for a low-TVL tier it can exceed
+    # the scaled cap (e.g. Medium at <$1M: cap $10K×0.02 = $200 vs floor $1K),
+    # which would land estimateUsd above its own reported cap. Clamp the floor to
+    # the scaled cap first so floor ≤ cap always holds, then floor-then-cap the
+    # estimate into [effective_floor, scaled_cap]. (#1754)
+    effective_floor = 0.0 if sev == "informational" else floor
+    if scaled_cap > 0:
+        effective_floor = min(effective_floor, scaled_cap)
     estimate = pct * far
+    estimate = max(estimate, effective_floor)
     if scaled_cap > 0:
         estimate = min(estimate, scaled_cap)
-    estimate = max(estimate, floor if sev != "informational" else 0.0)
 
     return ImmunefiPayoutBand(
         known=True,
@@ -811,7 +826,7 @@ def compute_immunefi_payout_band(
         fundsAtRiskUsd=_fmt_usd(far),
         tvlTier=tier_label,
         estimateUsd=_fmt_usd(estimate),
-        payoutFloorUsd=_fmt_usd(floor),
+        payoutFloorUsd=_fmt_usd(effective_floor),
         payoutCapUsd=_fmt_usd(scaled_cap),
         basis=(
             f"Immunefi 7.3.1: {sev} pays {pct:.0%} of funds-at-risk "

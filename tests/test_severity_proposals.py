@@ -84,6 +84,32 @@ def test_apply_skips_unknown_finding():
     assert res["apply"]["skipped"][0]["reason"] == "unknown finding id"
 
 
+def test_apply_matches_finding_by_findingid_key_precedence():
+    # Regression for #1758: prepare keys tasks by ``findingId or id`` (and emits
+    # them under ``findingId``), so a triaged record whose ``findingId`` differs
+    # from its ``id`` must still resolve on apply — not drop into
+    # ``skipped: unknown finding id``.
+    tf = {"findings": [{"id": "internal-7", "findingId": "F1", "severity": "high"}]}
+    res = apply_severity_decisions(tf, [{"findingId": "F1",
+                                         "finalSeverity": "Critical",
+                                         "justification": "drains all funds"}])
+    f = res["triagedFindings"]["findings"][0]
+    assert f["finalSeverity"] == "Critical"
+    assert f["justification"] == "drains all funds"
+    assert res["apply"]["appliedCount"] == 1
+    assert res["apply"]["skipped"] == []
+
+
+def test_apply_falls_back_to_id_when_no_findingid():
+    # The common flow (record keyed by ``id`` only, proposal keyed by the same
+    # value) keeps working — ``findingId`` precedence falls back to ``id``.
+    tf = {"findings": [{"id": "F1", "severity": "high"}]}
+    res = apply_severity_decisions(tf, [{"findingId": "F1",
+                                         "finalSeverity": "High"}])
+    assert res["apply"]["appliedCount"] == 1
+    assert res["triagedFindings"]["findings"][0]["finalSeverity"] == "High"
+
+
 def test_apply_writes_artifacts(tmp_path):
     tf = {"findings": [{"id": "F1"}]}
     apply_severity_decisions(tf, [{"findingId": "F1", "finalSeverity": "High"}],
