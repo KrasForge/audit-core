@@ -67,6 +67,13 @@ class EntryPoint:
     # Indices of parameters whose type is a user-defined value type
     # (``type T is <valueType>``); its zero default is ``T.wrap(0)``. (#1801)
     udvt_params: tuple[int, ...] = field(default_factory=tuple)
+    # Indices of parameters whose type is a struct NOT declared in the target's
+    # own source — an ERC-4337 ``UserOperation``, a protocol request struct pulled
+    # in from another file. The handler imports only the target contract, so such
+    # a type is not in scope: a ``UserOperation memory _p0;`` local would not
+    # compile. These entry points are not driven (see :func:`_driven_entry_points`)
+    # so the generated suite compiles instead of shipping a broken harness. (#1963)
+    unscoped_params: tuple[int, ...] = field(default_factory=tuple)
 
 
 def _is_fuzzable_uint(t: str) -> bool:
@@ -249,6 +256,23 @@ def _unique_handler_names(entry_points: list[EntryPoint]) -> list[str]:
     return names
 
 
+def _driven_entry_points(entry_points: list[EntryPoint]) -> list[EntryPoint]:
+    """State-changing entry points the generated handler can actually call. (#1963)
+
+    Drops view/pure functions (they cannot break an invariant) and any function
+    taking an out-of-scope struct parameter (``ep.unscoped_params`` — e.g. an
+    ERC-4337 ``UserOperation``): the handler imports only the target contract, so
+    such a type is not in scope and the emitted ``T memory _p0;`` local would fail
+    ``forge build``. Skipping those entry points keeps the generated Handler.sol /
+    Invariants.t.sol compilable. Applied identically by the handler and the suite
+    so their driven set (and thus the wired selectors) stay in lock-step.
+    """
+    return [
+        ep for ep in entry_points
+        if ep.mutability not in ("view", "pure") and not ep.unscoped_params
+    ]
+
+
 def generate_handler(
     target_contract: str, import_path: str, entry_points: list[EntryPoint],
 ) -> str:
@@ -260,9 +284,7 @@ def generate_handler(
     public ghost accumulator on success, so conservation invariants have a
     protocol-untracked running total to reference (doc 5.3 §3.2).
     """
-    state_changing = [
-        ep for ep in entry_points if ep.mutability not in ("view", "pure")
-    ]
+    state_changing = _driven_entry_points(entry_points)
     lines = [
         "// SPDX-License-Identifier: UNLICENSED",
         "pragma solidity ^0.8.13;",
@@ -404,10 +426,7 @@ def generate_invariants(
     passes type-default arguments under a TODO marker, since ``new C()`` fails to
     compile for a constructor that takes arguments. (#1801)
     """
-    state_changing = [
-        ep for ep in (entry_points or [])
-        if ep.mutability not in ("view", "pure")
-    ]
+    state_changing = _driven_entry_points(entry_points or [])
     # Unique handler bases so overloaded entry points wire distinct, unambiguous
     # selectors (matching :func:`generate_handler`). (#1801)
     handlers = _unique_handler_names(state_changing)
@@ -663,9 +682,10 @@ def write_harness(
     coverage = invariant_coverage(invariants)
     return {
         "contract": target_contract,
-        "functions": [
-            ep.name for ep in entry_points if ep.mutability not in ("view", "pure")
-        ],
+        # The functions actually driven — mirrors the handler's filter so the
+        # manifest doesn't advertise entry points the suite skipped as
+        # un-constructable (out-of-scope struct params). (#1963)
+        "functions": [ep.name for ep in _driven_entry_points(entry_points)],
         "invariants": [inv.id for inv in invariants],
         # Which invariants are actually asserted under the fuzzer vs prose-only
         # stubs, so p6/p8 and the coverage dashboard can report it. (#1308)
@@ -716,6 +736,11 @@ _DECL_KIND_RE = re.compile(
 # non-contract zero defaults. (#1801)
 _ENUM_RE = re.compile(r"\benum\s+(\w+)")
 _UDVT_RE = re.compile(r"\btype\s+(\w+)\s+is\b")
+# Struct names declared in a source file (file-level or contract-nested). A
+# struct param whose type is NOT declared in the target's own source is defined
+# elsewhere and cannot be referenced from the generated handler (which imports
+# only the target contract). (#1963)
+_STRUCT_RE = re.compile(r"\bstruct\s+(\w+)")
 _CONSTRUCTOR_RE = re.compile(r"\bconstructor\s*\(([^)]*)\)", re.DOTALL)
 _INV_CATEGORIES = ("accounting", "authorization", "lifecycle", "economic")
 
@@ -803,6 +828,10 @@ def extract_entry_points(
     scope = _contract_body(source_text, contract) if contract else source_text
     enums = set(_ENUM_RE.findall(source_text))
     udvts = set(_UDVT_RE.findall(source_text))
+    # Structs declared anywhere in this file (file-level or nested) — a struct
+    # param whose type is absent here is defined in another file and out of the
+    # generated handler's scope. (#1963)
+    structs = set(_STRUCT_RE.findall(source_text))
     eps: list[EntryPoint] = []
     seen: set[tuple[str, tuple[str, ...]]] = set()
     for m in _SRC_FUNC_RE.finditer(scope):
@@ -826,9 +855,18 @@ def extract_entry_points(
         returns = _parse_types(rm.group(1)) if rm else ()
         enum_p = tuple(i for i, t in enumerate(types) if t in enums)
         udvt_p = tuple(i for i, t in enumerate(types) if t in udvts)
+        ref_idx = set(_ref_param_indices(params))
+        # A struct-typed reference param (Capitalised, needs a zero-init local,
+        # not an enum/udvt) whose type is not declared in this source is out of
+        # the handler's scope. (#1963)
+        unscoped_p = tuple(
+            i for i, t in enumerate(types)
+            if i in ref_idx and _needs_zeroinit_local(t) and _USER_TYPE_RE.match(t)
+            and t not in structs and t not in enums and t not in udvts
+        )
         eps.append(EntryPoint(
-            name, types, mut, returns, _ref_param_indices(params),
-            enum_p, udvt_p))
+            name, types, mut, returns, tuple(sorted(ref_idx)),
+            enum_p, udvt_p, unscoped_p))
     return eps
 
 

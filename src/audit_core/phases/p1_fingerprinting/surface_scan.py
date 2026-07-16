@@ -49,7 +49,8 @@ BUCKET_SIGNALS: dict[str, list[str]] = {
         "latestRoundData", "getPrice", "twap", "sequencerUptimeFeed",
     ],
     "account-abstraction": [
-        "validateUserOp", "entryPoint", "paymaster", "bundler",
+        "validateUserOp", "validatePaymasterUserOp", "entryPoint", "EntryPoint",
+        "IAccount", "IPaymaster", "paymaster", "bundler", "userOpHash",
     ],
     "hooks-plugins": [
         "beforeSwap", "afterSwap", "hookConfig", "callbackData",
@@ -57,6 +58,21 @@ BUCKET_SIGNALS: dict[str, list[str]] = {
     "upgradeable-modular": [
         "initialize", "_authorizeUpgrade", "diamondCut", "beacon",
     ],
+}
+
+# Discriminating signals per bucket (#1963). A bucket keyed only on GENERIC verbs
+# — ``deposit``, ``stake``/``claim``, ``propose``/``vote``/``execute``/``queue``,
+# ``initialize`` — mis-fires on protocols that share the vocabulary but not the
+# protocol type. An ERC-4337 smart wallet / paymaster has ``deposit`` (EntryPoint
+# stake), ``execute`` (batched calls) and ``initialize``, and was mislabelled
+# ``vault-erc4626, staking-rewards, governance-timelock``. A bucket that defines
+# discriminators is asserted only when at least one of them — the tokens that
+# genuinely identify the type (the ERC-4626 conversion interface, a real reward
+# accumulator, a governance quorum) — is present, not on generic verbs alone.
+BUCKET_DISCRIMINATORS: dict[str, list[str]] = {
+    "vault-erc4626": ["convertToShares", "convertToAssets", "totalAssets"],
+    "staking-rewards": ["rewardPerToken", "earned"],
+    "governance-timelock": ["quorum"],
 }
 
 ERC_PATTERNS: dict[str, re.Pattern] = {
@@ -352,7 +368,11 @@ def _scan_source_content(source_files: list[Path]) -> tuple[
     list[str],   # upgrade patterns
 ]:
     """Scan source file contents for bucket signals, ERCs, assembly, upgrades."""
-    bucket_hits: dict[str, int] = dict.fromkeys(BUCKET_SIGNALS, 0)
+    # Track the SET of DISTINCT signal tokens matched per bucket (across all
+    # files), not a raw count: the old per-file count let two files each merely
+    # mentioning one generic word (``deposit``) reach the "≥2" bar and assert a
+    # whole protocol category. A category needs ≥2 *distinct* signals. (#1963)
+    bucket_signals_seen: dict[str, set[str]] = {b: set() for b in BUCKET_SIGNALS}
     erc_hits: set[str] = set()
     assembly_found = False
     upgrade_matches: list[str] = []
@@ -367,7 +387,7 @@ def _scan_source_content(source_files: list[Path]) -> tuple[
         for bucket, signals in BUCKET_SIGNALS.items():
             for sig in signals:
                 if sig in text:
-                    bucket_hits[bucket] += 1
+                    bucket_signals_seen[bucket].add(sig)
 
         # ERC detection
         for erc, pattern in ERC_PATTERNS.items():
@@ -384,10 +404,29 @@ def _scan_source_content(source_files: list[Path]) -> tuple[
             if token not in upgrade_matches:
                 upgrade_matches.append(token)
 
-    # Determine categories from bucket hits — require ≥2 signal matches
-    categories = [b for b, count in bucket_hits.items() if count >= 2]
+    categories = _resolve_categories(bucket_signals_seen)
 
     return categories, sorted(erc_hits), assembly_found, upgrade_matches
+
+
+def _resolve_categories(bucket_signals_seen: dict[str, set[str]]) -> list[str]:
+    """Assert a protocol category from the distinct signals it matched. (#1963)
+
+    A bucket needs ≥2 *distinct* signal tokens; a bucket that defines
+    discriminators (``BUCKET_DISCRIMINATORS``) additionally needs at least one of
+    them present, so a match resting only on generic verbs shared across protocol
+    types (an ERC-4337 wallet's ``deposit``/``execute``/``initialize``) does not
+    mislabel it a vault / staking / governance protocol.
+    """
+    categories: list[str] = []
+    for bucket, seen in bucket_signals_seen.items():
+        if len(seen) < 2:
+            continue
+        discriminators = BUCKET_DISCRIMINATORS.get(bucket)
+        if discriminators and not seen.intersection(discriminators):
+            continue
+        categories.append(bucket)
+    return categories
 
 
 # ── Soroban / Rust content scanning ────────────────────────────────────────

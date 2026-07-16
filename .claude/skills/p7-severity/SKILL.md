@@ -13,9 +13,14 @@ binaries, so nothing here degrades.
 
 1. `set_phase("p7")`.
 2. `severity_prep` (impact pre-fill, confidence, platform rubrics) → `severity_calibration`
-   (chain detection, design-vs-impl) → `prepare_severity_decisions` → propose the final
-   severities → `apply_severity_decisions` → `severity_triage` (final judgment →
-   `triaged-findings.json`).
+   (chain detection, design-vs-impl) → `severity_triage` (final judgment →
+   `triaged-findings.json`) → `prepare_severity_decisions` → propose the final
+   severities → `apply_severity_decisions` (writes `finalSeverity`/`justification`
+   onto the triaged records).
+   **`severity_triage` must run before `prepare_severity_decisions`/`apply_severity_decisions`** —
+   apply matches proposals against the finding records `severity_triage` writes into
+   `triaged-findings.json`; run before it, every proposal is skipped (the file holds no
+   records yet). (#1959)
 3. Delegate to the **`severity-analyst`** lead; `/severity` drives this flow.
 
 ## Completeness

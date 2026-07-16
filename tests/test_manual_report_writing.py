@@ -323,6 +323,25 @@ class TestComposeExecutiveSummary:
         assert "Medium" not in summary
         assert "Low" not in summary
 
+    def test_distribution_counts_assembled_body_not_stale_prep(self):
+        # #1962: when the assembled report body (the ReportFinding list) is
+        # supplied, the headline histogram is computed from IT — never from a
+        # report-prep field baked before a later severity recalibration. Here prep
+        # still carries the stale "1 High"; the body is the corrected grades.
+        stale_prep = {"preFilled": [{"assignedId": "H-01", "severity": "High"}]}
+        body = [
+            ReportFinding(id="M-01", severity="Medium", title="a"),
+            ReportFinding(id="L-01", severity="Low", title="b"),
+            ReportFinding(id="L-02", severity="Low", title="c"),
+        ]
+        _, summary, _ = compose_executive_summary(
+            stale_prep, {"findings": []}, {}, {}, body,
+        )
+        assert "3 finding" in summary
+        assert "1 Medium, 2 Low" in summary
+        # the stale prep High must NOT leak into the headline
+        assert "High" not in summary
+
     def test_summary_contains_risk_themes(self):
         _, summary, _ = compose_executive_summary(
             SAMPLE_REPORT_PREP, SAMPLE_TRIAGED_FINDINGS,
@@ -1246,3 +1265,39 @@ class TestMergeReport:
         f = merge_report(existing, rebuilt)["findings"][0]
         assert f["disputeStatus"] == "disputed"
         assert f["disputeNotes"] == "Client says trusted-admin, out of scope."
+
+    def test_regrade_does_not_duplicate_finding(self):
+        # #1961: a re-graded finding gets a NEW assigned id (H-/M-/L- encode
+        # severity), but its upstream findingId is stable. Keying the merge on the
+        # stable id must upsert it in place — not leave the old-id copy and append
+        # a new one, which multiplied the report's finding set on every re-run.
+        existing = {"findings": [
+            {"id": "M-01", "findingId": "CAND-001", "severity": "Medium",
+             "title": "Floating pragma"},
+        ]}
+        rebuilt = {"findings": [
+            {"id": "I-01", "findingId": "CAND-001", "severity": "Informational",
+             "title": "Floating pragma"},
+        ]}
+        merged = merge_report(existing, rebuilt)["findings"]
+        assert len(merged) == 1                       # not duplicated
+        assert merged[0]["id"] == "I-01"              # re-graded id wins
+        assert merged[0]["severity"] == "Informational"
+
+    def test_repeated_regrade_runs_converge(self):
+        # #1961: report_write must be idempotent — repeated runs after a severity
+        # correction converge to the same single-finding report, never a growing
+        # pile of duplicate ids.
+        rebuilt = {"findings": [
+            {"id": "I-01", "findingId": "CAND-001", "severity": "Informational",
+             "title": "Floating pragma"},
+        ]}
+        # First run started from a Medium-graded on-disk report.
+        report = {"findings": [
+            {"id": "M-01", "findingId": "CAND-001", "severity": "Medium",
+             "title": "Floating pragma"},
+        ]}
+        report = merge_report(report, rebuilt)
+        assert len(report["findings"]) == 1
+        # A third identical run reproduces the file exactly.
+        assert merge_report(report, rebuilt) == report

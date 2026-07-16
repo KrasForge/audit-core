@@ -280,6 +280,18 @@ class TestAssignFindingIds:
         assert mappings[0].severity == "Critical"
         assert mappings[0].assignedId == "C-01"
 
+    def test_finalseverity_overrides_severity(self):
+        # #1960/#1962: a calibrated finalSeverity is authoritative over the
+        # triage-time severity, so the id + bucket track the calibration, not the
+        # stale prior.
+        findings = [
+            {"findingId": "A", "severity": "high", "finalSeverity": "low",
+             "title": "downgraded on calibration"},
+        ]
+        mappings = assign_finding_ids(findings)
+        assert mappings[0].severity == "Low"
+        assert mappings[0].assignedId == "L-01"
+
     def test_full_sample(self):
         mappings = assign_finding_ids(SAMPLE_TRIAGED_FINDINGS["findings"])
         assert len(mappings) == 5

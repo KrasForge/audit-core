@@ -28,6 +28,7 @@ from audit_core.models import (
     ReportMeta,
     ReportPrep,
     canonical_finding_id,
+    effective_severity,
 )
 from audit_core.runner import log, save_raw
 
@@ -172,7 +173,10 @@ def assign_finding_ids(
     groups: dict[str, list[dict]] = {s: [] for s in _SEVERITY_ORDER}
 
     for f in triaged_findings:
-        sev = (f.get("severity") or f.get("typicalSeverity") or "").strip()
+        # The calibrated finalSeverity (p7C) is authoritative over the triage-time
+        # severity, so a completed calibration drives the H-/M-/L- id + bucket
+        # instead of the stale prior. (#1960/#1962)
+        sev = (effective_severity(f) or f.get("typicalSeverity") or "").strip()
         # Normalise to title case
         sev_norm = sev.capitalize() if sev else ""
         # Match against known severities
@@ -233,7 +237,9 @@ def prefill_finding_templates(
         fid = canonical_finding_id(f)
         mapping = id_to_assigned.get(fid)
         assigned_id = mapping.assignedId if mapping else ""
-        sev = mapping.severity if mapping else (f.get("severity") or "")
+        # Falls back to the calibrated finalSeverity → severity (never the stale
+        # triage-time severity alone) so the prefilled grade matches the id. (#1960)
+        sev = mapping.severity if mapping else effective_severity(f)
 
         confidence = (
             f.get("confidence")

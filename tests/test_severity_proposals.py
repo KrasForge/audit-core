@@ -78,10 +78,23 @@ def test_apply_never_clobbers_auditor_grade():
 
 
 def test_apply_skips_unknown_finding():
+    # A populated triaged set with a genuinely unmatched id → "unknown finding id".
+    tf = {"findings": [{"id": "F1", "severity": "high"}]}
+    res = apply_severity_decisions(tf, [{"findingId": "X", "finalSeverity": "Low"}])
+    assert res["apply"]["appliedCount"] == 0
+    assert res["apply"]["skipped"][0]["reason"] == "unknown finding id"
+
+
+def test_apply_empty_triaged_findings_gives_actionable_reason():
+    # #1959: an EMPTY triaged-findings.json (severity_triage not run yet) must NOT
+    # masquerade as "unknown finding id" — the skip reason must point at the real
+    # cause so the fix ("run severity_triage first") is obvious.
     res = apply_severity_decisions({"findings": []},
                                    [{"findingId": "X", "finalSeverity": "Low"}])
     assert res["apply"]["appliedCount"] == 0
-    assert res["apply"]["skipped"][0]["reason"] == "unknown finding id"
+    reason = res["apply"]["skipped"][0]["reason"]
+    assert "severity_triage" in reason
+    assert "unknown finding id" != reason
 
 
 def test_apply_matches_finding_by_findingid_key_precedence():

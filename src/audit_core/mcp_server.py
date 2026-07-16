@@ -3681,8 +3681,12 @@ async def severity_triage(
     vf = _upstream(o, "p6_exploit_development", "validated-findings.json")
     tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
     scope = _upstream(o, "p0_scoping", "scope.json")
+    # p4 add_finding severities are the auditor's prior — seed each finding's
+    # severity from them so the 7A/7B heuristic informs rather than overwrites the
+    # auditor grade. (#1960)
+    mf = _upstream(o, "p4_manual_review", "findings.json")
     result = run_manual_severity_judgment(
-        r, sp, sc, vf, tm, scope, output_dir=p7,
+        r, sp, sc, vf, tm, scope, output_dir=p7, manual_findings=mf or None,
     )
     # merge over any existing file so a re-run preserves the auditor's edits (#1187)
     existing_tf = _upstream(o, "p7_severity_triage", "triaged-findings.json")

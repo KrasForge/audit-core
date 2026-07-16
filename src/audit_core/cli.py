@@ -4299,6 +4299,7 @@ def _cmd_severity_triage(args: argparse.Namespace) -> None:
     )
     p0_dir = output_dir / "p0_scoping"
     p2_dir = output_dir / "p2_threat_modeling"
+    p4_dir = output_dir / "p4_manual_review"
     p6_dir = output_dir / "p6_exploit_development"
     p7_dir = output_dir / "p7_severity_triage"
 
@@ -4320,6 +4321,11 @@ def _cmd_severity_triage(args: argparse.Namespace) -> None:
     scope = _load_json(
         args.scope, p0_dir / "scope.json", repo / "scope.json", "scope.json",
     )
+    # p4 add_finding severities — the auditor's prior for each finding (#1960)
+    manual_findings = _load_json(
+        getattr(args, "findings", None), p4_dir / "findings.json",
+        None, "findings.json",
+    )
 
     params = (
         _load_json(args.params, args.params, None, "params.json")
@@ -4331,6 +4337,7 @@ def _cmd_severity_triage(args: argparse.Namespace) -> None:
         threat_model, scope,
         output_dir=p7_dir,
         params=params or None,
+        manual_findings=manual_findings or None,
     )
 
     tf_path = p7_dir / "triaged-findings.json"
@@ -7753,6 +7760,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_st.add_argument("--validated-findings", type=Path, default=None, dest="validated_findings")
     p_st.add_argument("--threat-model", type=Path, default=None, dest="threat_model")
     p_st.add_argument("--scope", type=Path, default=None)
+    p_st.add_argument("--findings", type=Path, default=None, dest="findings")
     p_st.add_argument(
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",

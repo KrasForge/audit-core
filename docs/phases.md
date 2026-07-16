@@ -427,8 +427,8 @@ impact × likelihood, using the earlier phases' economic/PoC evidence. See
 |---|---|
 | `severity_prep` | Impact categorisation, confidence scoring, platform-rubric prefill, duplicate-likelihood → `severity-prep.json` |
 | `severity_calibration` | Impact × likelihood, chain-severity, condition annotation, design-vs-implementation flag, payout bands → `severity-calibration.json` |
-| `severity_triage` | Merge the calibrated severities → `triaged-findings.json` |
-| `prepare_severity_decisions` / `apply_severity_decisions` | The propose→apply bridge for severity decisions |
+| `severity_triage` | Merge the calibrated severities → `triaged-findings.json` (seeds each finding's severity from the p4 `add_finding` prior; the 7A/7B heuristic is kept as `suggestedSeverity`) |
+| `prepare_severity_decisions` / `apply_severity_decisions` | The propose→apply bridge for severity decisions. **Run `severity_triage` first** — `apply` writes `finalSeverity` onto the records `severity_triage` created in `triaged-findings.json`; run before it, every proposal is skipped |
 
 **Consumes:** validated findings + economics from `p4_manual_review/` and
 `p6_exploit_development/`; the pipeline's calibrated-confidence model

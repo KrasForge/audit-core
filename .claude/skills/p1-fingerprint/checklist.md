@@ -51,23 +51,23 @@ From `tools_report` / the Phase-0 pre-flight. A missing binary degrades graceful
 - [ ] `cloc` (cloc) — install: `npm install -g cloc`
 - [ ] `cosmwasm-check` (cosmwasm-check) — install: `cargo install cosmwasm-check`
 - [ ] `diffyscan` (Diffyscan) — install: `pipx install diffyscan`
-- [ ] `erever` (Erever) — install: `pipx install erever`
+- [ ] `erever` (Erever) — install: `pipx install erever   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `ethersolve` (Ethersolve)
 - [ ] `ethersplay` (Ethersplay)
-- [ ] `ethpector` (Ethpector) — install: `pipx install ethpector`
-- [ ] `evm-cfg-builder` (evm-cfg-builder) — install: `pipx install evm-cfg-builder`
-- [ ] `evmole` (EVMole) — install: `npm install -g evmole`
+- [ ] `ethpector` (Ethpector) — install: `pipx install ethpector   (or bash scripts/install-audit-toolchains.sh)`
+- [ ] `evm-cfg-builder` (evm-cfg-builder) — install: `pipx install evm-cfg-builder   (or bash scripts/install-audit-toolchains.sh)`
+- [ ] `evmole` (EVMole) — install: `npm install -g evmole   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `forge` (Foundry (forge)) — install: `curl -L https://foundry.paradigm.xyz | bash && foundryup   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `git-cliff` (git-cliff) — install: `cargo install git-cliff`
-- [ ] `heimdall` (Heimdall) — install: `curl -L http://get.heimdall.rs | bash && bifrost`
+- [ ] `heimdall` (Heimdall) — install: `curl -L https://get.heimdall.rs | bash && bifrost   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `pyrometer` (Pyrometer) — install: `cargo install --git https://github.com/nascentxyz/pyrometer`
 - [ ] `scarb` (Scarb (Cairo)) — install: `curl --proto '=https' --tlsv1.2 -sSf https://docs.swmansion.com/scarb/install.sh | sh`
 - [ ] `slither` (Slither) — install: `pipx install slither-analyzer   (or bash scripts/install-audit-toolchains.sh)`
-- [ ] `sol2seq` (sol2seq) — install: `pipx install sol2seq`
-- [ ] `sol2uml` (sol2uml) — install: `npm install -g sol2uml`
-- [ ] `solgraph` (Solgraph) — install: `npm install -g solgraph`
+- [ ] `sol2seq` (sol2seq) — install: `pipx install sol2seq   (or bash scripts/install-audit-toolchains.sh)`
+- [ ] `sol2uml` (sol2uml) — install: `npm install -g sol2uml   (or bash scripts/install-audit-toolchains.sh)`
+- [ ] `solgraph` (Solgraph) — install: `npm install -g solgraph   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `solidity-metrics` (solidity-metrics) — install: `npm install -g solidity-code-metrics`
 - [ ] `soroban` (Soroban CLI) — install: `cargo install --locked soroban-cli`
 - [ ] `stellar` (Stellar CLI) — install: `cargo install --locked stellar-cli`
-- [ ] `surya` (Surya) — install: `npm install -g surya`
+- [ ] `surya` (Surya) — install: `npm install -g surya   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `tokei` (tokei) — install: `cargo install tokei`

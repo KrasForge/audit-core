@@ -121,6 +121,60 @@ def test_scan_detects_vault_category(tmp_path: Path) -> None:
     assert "vault-erc4626" in categories
 
 
+def test_erc4337_wallet_not_mislabeled_as_vault_or_governance(tmp_path: Path) -> None:
+    # #1963: an ERC-4337 smart wallet / paymaster shares generic verbs with
+    # vaults (deposit), staking (claim) and governance (execute) but is none of
+    # them. It must be tagged account-abstraction and NOT co-tagged
+    # vault-erc4626 / staking-rewards / governance-timelock on those evidence-free
+    # generic matches.
+    sol = tmp_path / "MagicSpend.sol"
+    sol.write_text(
+        "import {UserOperation} from './IAccount.sol';\n"
+        "contract MagicSpend is IPaymaster {\n"
+        "    function validatePaymasterUserOp(UserOperation calldata userOp) external {}\n"
+        "    function entryPoint() public view returns (address) {}\n"
+        "    function deposit() external payable {}\n"     # generic vault-ish verb
+        "    function execute(bytes calldata data) external {}\n"  # generic gov verb
+        "    function claim() external {}\n"               # generic staking verb
+        "}\n"
+    )
+    categories, _, _, _ = _scan_source_content([sol])
+    assert "account-abstraction" in categories
+    assert "vault-erc4626" not in categories
+    assert "staking-rewards" not in categories
+    assert "governance-timelock" not in categories
+
+
+def test_generic_verbs_alone_do_not_assert_vault(tmp_path: Path) -> None:
+    # #1963: deposit + redeem (both generic) without the ERC-4626 conversion
+    # interface must NOT classify as a vault — the discriminating signal is
+    # absent.
+    sol = tmp_path / "Gift.sol"
+    sol.write_text(
+        "contract Gift {\n"
+        "    function deposit(uint256 amount) external {}\n"
+        "    function redeem(uint256 code) external {}\n"
+        "}\n"
+    )
+    categories, _, _, _ = _scan_source_content([sol])
+    assert "vault-erc4626" not in categories
+
+
+def test_real_vault_still_detected_with_conversion_interface(tmp_path: Path) -> None:
+    # #1963 (regression guard): a genuine ERC-4626 vault carries the discriminating
+    # conversion interface and is still classified.
+    sol = tmp_path / "Vault.sol"
+    sol.write_text(
+        "contract Vault {\n"
+        "    function deposit(uint256 assets) external {}\n"
+        "    function convertToShares(uint256 assets) public view returns (uint256) {}\n"
+        "    function totalAssets() public view returns (uint256) {}\n"
+        "}\n"
+    )
+    categories, _, _, _ = _scan_source_content([sol])
+    assert "vault-erc4626" in categories
+
+
 def test_scan_detects_upgrade_patterns(tmp_path: Path) -> None:
     sol = tmp_path / "Proxy.sol"
     sol.write_text(

@@ -2846,6 +2846,20 @@ def canonical_finding_id(record: object) -> str:
     )
 
 
+def effective_severity(record: object) -> str:
+    """Return the authoritative severity for a finding-shaped record (#1960/#1962).
+
+    The calibrated ``finalSeverity`` — set in p7C (``apply_severity_decisions`` or
+    a hand edit) — is authoritative when present; otherwise the record's own
+    ``severity`` (the p4/p7 prior). Consolidates the ``finalSeverity or severity``
+    precedence that p8 report prep / report writing must apply so a completed p7
+    calibration is always reflected downstream instead of being shadowed by the
+    triage-time ``severity``. Accepts either a plain dict artifact or a dataclass
+    instance.
+    """
+    return _record_get(record, "finalSeverity") or _record_get(record, "severity")
+
+
 # ── Finding lineage / traceability (spans p3 → p10) ──────────────────────
 #
 # A finding is transformed, promoted, chained, re-scored and sometimes silently
@@ -3556,6 +3570,12 @@ class TriagedFinding:
     id: str = ""
     title: str = ""
     severity: str = ""
+    # The heuristic grade 7C derived from the 7A/7B signals (calibration
+    # suggestion → rubric → typical). It seeds ``severity`` only when the finding
+    # carries no auditor prior; when a p4 ``add_finding`` severity exists that
+    # prior wins and the heuristic is preserved here as a transparent suggestion
+    # instead of silently overwriting the auditor's grade. (#1960)
+    suggestedSeverity: str = ""
     confidence: str = ""
     impactCategory: str = ""
     access: str = ""
