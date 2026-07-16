@@ -75,6 +75,15 @@ terse-return env vars, and the `.mcp.json` knobs are catalogued in
   degradation contract, not a choice). **Close each phase by reconciling its surface:** tools
   run, tools N/A (with reason), tools skipped (missing binary) — so "didn't run" is always a
   recorded decision, never an oversight.
+- **Every reported finding ships with a PoC.** A bug is not reported until it is
+  *demonstrated*. An exploitable finding carries a **runnable PoC** — a Foundry test that
+  compiles and whose assertion holds *for the right reason* (built in Phase 6; a finding is
+  not "validated" until its PoC reproduces). The only findings that may ship without a
+  runnable exploit are those where one is genuinely N/A — informational, gas/QA, or a pure
+  trusted-admin / centralization / design risk — and each of those still carries a concrete
+  demonstration (a minimal reproducing test or a precise step-by-step scenario) plus a
+  one-line reason a runnable exploit doesn't apply. **"I couldn't build the PoC" is
+  *unproven*, not a carve-out** — such a finding stays a candidate, not a reported bug.
 - **Subagents keep the main thread lean.** Each phase has a **lead** that fans out to
   **domain specialists** (in parallel where independent) and synthesizes their output in
   its own isolated context, returning a concise result. The slash commands delegate to

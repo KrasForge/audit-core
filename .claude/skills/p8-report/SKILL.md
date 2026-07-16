@@ -18,7 +18,11 @@ binaries.
 ## Completeness
 
 Cover **every** validated finding with a full write-up (impact / root cause / PoC /
-remediation) and reconcile the severity table against p7. See [`checklist.md`](checklist.md)
+remediation) and reconcile the severity table against p7. **Every finding's write-up must
+include its PoC** — the runnable Phase-6 exploit (or, only for a finding where a runnable
+exploit is genuinely N/A, its concrete demonstration + the one-line reason). A finding with
+no PoC and no recorded N/A reason is unproven and must not be reported — send it back to
+`/exploit`, don't ship it. See [`checklist.md`](checklist.md)
 for the exhaustive p8 tool list. **Before sharing anything outward, run it through the
 redaction guard (`audit_core.redact`)** — reports can carry private RPC URLs, API keys, or
 mnemonics from artifacts. Full playbook: [`../../../docs/phases.md`](../../../docs/phases.md).

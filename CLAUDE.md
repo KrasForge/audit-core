@@ -167,6 +167,16 @@ slash commands intentionally name only the load-bearing tools.
 - **Graceful degradation is the contract**: every tool no-ops with a
   `skippedReason` when its binary is absent. A skipped tool is normal, not a
   failure — surface it, keep going.
+- **Every reported finding ships with a PoC**: a bug is not reported until it is
+  *demonstrated*. An exploitable finding carries a runnable PoC — a Foundry test
+  that compiles and whose assertion holds for the right reason (built in Phase 6;
+  a finding isn't "validated" until its PoC reproduces). Only findings where a
+  runnable exploit is genuinely N/A (informational, gas/QA, pure
+  trusted-admin/centralization or design risk) may ship without one — and each
+  still carries a concrete demonstration (a minimal reproducing test or a precise
+  step-by-step scenario) plus a one-line reason a runnable exploit doesn't apply.
+  **"I couldn't build the PoC" is *unproven*, not a carve-out** — it stays a
+  candidate, not a reported bug.
 
 ## Artifacts
 
