@@ -37,13 +37,12 @@ from audit_core.models import (
     FindingProposalApplyResult,
     FindingProposalTask,
     FindingProposalTasks,
-    ManualFindings,
 )
 from audit_core.phases.p4_manual_review.manual_findings import (
     _load,
-    _match_index,
     _next_id,
     _save,
+    _upsert_raw,
     add_suspicious_site,
 )
 from audit_core.runner import log
@@ -80,6 +79,10 @@ _INSTRUCTIONS = (
 )
 
 _STATUS_PROPOSED = "proposed"
+
+# Top-level run fields that mark a pre-#1924 applied.json (no "runs" key) as a real
+# legacy run worth migrating into runs[0] rather than dropping. (#1924 re-review)
+_LEGACY_RUN_FIELDS = ("notes", "findingsAdded", "sitesAdded", "addedCount")
 
 
 def _log(msg: str) -> None:
@@ -121,7 +124,9 @@ def prepare_finding_proposal_tasks(
             kind="lead",
             target=str(lead.get("entryPoint", "")),
             objective="review the highest-risk entry point end to end",
-            priority=int(lead.get("finalPriority", 0) or 0),
+            # Tolerant: a non-numeric finalPriority (e.g. "high" from a
+            # reconstructed review-prep.json) must not abort the whole prepare. (#1924)
+            priority=_as_int(lead.get("finalPriority", 0)),
             context=lead,
             instructions=_INSTRUCTIONS,
         ))
@@ -172,12 +177,86 @@ def prepare_finding_proposal_tasks(
 
 
 def _normalise_proposals(proposals: object) -> list[dict]:
-    """Accept ``{"proposals": [...]}`` or a bare list of proposal objects."""
-    if isinstance(proposals, dict) and "proposals" in proposals:
-        proposals = proposals["proposals"]
+    """Accept ``{"proposals": [...]}``, a bare list of proposal objects, or a
+    single bare proposal-shaped dict (``{"title": ..., "file": ...}``) — the last
+    of which would otherwise be neither list nor wrapper and get silently dropped
+    with addedCount=0. (#1924)
+
+    A lone dict is only treated as a proposal when it carries a strong content
+    signal — a ``title`` or ``description`` (a real finding must describe
+    something). A dict with only ancillary keys (``lane``/``notes``/``reason``/
+    ``severity``/…) but no title and no description is a "nothing-found" sentinel,
+    not a finding, and yields ``[]`` — otherwise it would be materialised as a
+    spurious blank proposed finding. (#1924 re-review)
+    """
+    if isinstance(proposals, dict):
+        if "proposals" in proposals:
+            proposals = proposals["proposals"]
+        elif proposals.get("title") or proposals.get("description"):
+            proposals = [proposals]  # a single bare proposal with real content
+        else:
+            proposals = []
     if isinstance(proposals, list):
         return [p for p in proposals if isinstance(p, dict)]
     return []
+
+
+def _match_proposal_index(
+    findings: list, file: str, line: int, title: str, description: str,
+) -> int | None:
+    """Index of an existing finding that is the *same* finding as the proposal, else None.
+
+    Keying on ``(file, line, title)`` alone loses the match the moment the auditor
+    edits a confirmed finding's title, so an agent re-proposing the same site with
+    the original title would append a duplicate next to the human's. Match on
+    ``(file, line)`` plus a stable discriminator — title *or* description — so a
+    title edit still matches (the description carries it) while two genuinely
+    distinct findings on one line (different title *and* description) stay
+    separate. Empty discriminators never match, so a blank proposal never collapses
+    onto an unrelated finding. (#1924)
+    """
+    for i, e in enumerate(findings):
+        if not isinstance(e, dict):
+            continue
+        if str(e.get("file", "")) != file or _as_int(e.get("line", 0)) != line:
+            continue
+        e_title = str(e.get("title", ""))
+        e_desc = str(e.get("description", ""))
+        if (title and e_title == title) or (description and e_desc == description):
+            return i
+    return None
+
+
+def _append_apply_provenance(
+    output_dir: Path, result: dict, proposals: list[dict],
+) -> None:
+    """Append this run's provenance to ``finding-proposals-applied.json`` instead
+    of overwriting it, so earlier runs' audit trails are not lost. The top-level
+    fields mirror the latest run (backward-compatible); ``runs`` accumulates every
+    run's record. (#1924)
+
+    A pre-#1924 applied.json carries the run fields at top level with no ``runs``
+    key; that legacy record is migrated into ``runs[0]`` — when it is a real run
+    (a non-empty ``notes``/``findingsAdded``/``sitesAdded``/``addedCount``) — so
+    its audit trail survives the first post-upgrade run rather than being dropped.
+    An empty/blank prior is not migrated. (#1924 re-review)
+    """
+    applied_path = output_dir / "finding-proposals-applied.json"
+    prior_runs: list = []
+    if applied_path.exists():
+        try:
+            prior = json.loads(applied_path.read_text())
+        except (OSError, json.JSONDecodeError):
+            prior = None
+        if isinstance(prior, dict):
+            if isinstance(prior.get("runs"), list):
+                prior_runs = prior["runs"]
+            elif any(prior.get(k) for k in _LEGACY_RUN_FIELDS):
+                prior_runs = [prior]  # migrate a legacy top-level run record
+    this_run = {**result, "proposals": proposals}
+    payload = {**result, "proposals": proposals, "runs": [*prior_runs, this_run]}
+    applied_path.parent.mkdir(parents=True, exist_ok=True)
+    applied_path.write_text(json.dumps(payload, indent=2) + "\n")
 
 
 def apply_finding_proposals(
@@ -189,83 +268,90 @@ def apply_finding_proposals(
 
     Writes each proposal into ``findings.json`` (``status="proposed"``) or, when
     ``kind == "suspicious-site"``, into ``suspicious-sites.json``. A finding
-    proposal is **skipped** when a finding already exists at the same
-    ``(file, line, title)`` with a status other than ``proposed`` — i.e. the
-    auditor has confirmed/edited it — so agent output never overwrites human
-    work. Records what was added/skipped for the audit trail.
+    proposal is **skipped** when a finding already exists at the same site
+    (matched on ``(file, line)`` plus a title/description discriminator) with a
+    status other than ``proposed`` — i.e. the auditor has confirmed/edited it, or a
+    rich finding carries the model-default blank status — so agent output never
+    overwrites human work. Unknown per-finding keys (e.g. a #1292 ``lineage`` trail)
+    are preserved via the shared key-preserving upsert. Records what was
+    added/skipped for the audit trail.
     """
-    rows = _normalise_proposals(proposals)
+    proposals_rows = _normalise_proposals(proposals)
     findings_path = output_dir / "findings.json"
 
     raw = _load(findings_path)
-    existing = raw.get("findings", [])
-    findings_list = [
-        Finding(**{k: e[k] for k in Finding.__dataclass_fields__ if k in e})
-        for e in existing
-    ]
+    # Work on the raw dicts so unknown per-finding keys survive — never rebuild
+    # from the Finding dataclass. (#1924)
+    findings_rows: list = list(raw.get("findings", []))
 
-    added: list[dict] = []
-    sites_added: list[dict] = []
+    # Dedup within-batch: the same finding / site touched twice in one apply
+    # counts once (net insertions), keyed by finding id / site identity. (#1924)
+    added_by_id: dict[str, dict] = {}
+    sites_by_key: dict[tuple, dict] = {}
     skipped: list[dict] = []
 
-    for p in rows:
+    for p in proposals_rows:
         if p.get("kind") == "suspicious-site":
+            file = str(p.get("file", ""))
+            function = str(p.get("function", ""))
+            reason = str(p.get("reason", "") or p.get("description", ""))
             add_suspicious_site(
                 output_dir,
-                file=str(p.get("file", "")),
-                function=str(p.get("function", "")),
-                reason=str(p.get("reason", "") or p.get("description", "")),
+                file=file,
+                function=function,
+                reason=reason,
                 lane=str(p.get("lane", "")),
                 severity=str(p.get("severity", "")),
                 hypothesis=str(p.get("hypothesis", "")),
                 riskCluster=str(p.get("riskCluster", "")),
             )
-            sites_added.append({"file": p.get("file", ""),
-                                "function": p.get("function", "")})
+            sites_by_key[(file, function, reason)] = {"file": file, "function": function}
             continue
 
         title = str(p.get("title", ""))
         file = str(p.get("file", ""))
         line = _as_int(p.get("line", 0))
+        description = str(p.get("description", ""))
 
-        # Never overwrite a finding the auditor has already confirmed at this
-        # site (any status other than "proposed").
-        idx = _match_index(
-            [asdict(f) for f in findings_list], ("file", "line", "title"),
-            (file, line, title),
-        )
-        if idx is not None and findings_list[idx].status not in ("", _STATUS_PROPOSED):
-            skipped.append({"title": title, "file": file, "line": line,
-                            "reason": f"confirmed finding exists "
-                                      f"(status={findings_list[idx].status})"})
+        # Never overwrite a finding the auditor has touched (any status other than
+        # "proposed", including the blank model default that a rich human finding
+        # may carry — a sparse proposal must not replace it). (#1924)
+        idx = _match_proposal_index(findings_rows, file, line, title, description)
+        if idx is not None and str(findings_rows[idx].get("status", "")) != _STATUS_PROPOSED:
+            skipped.append({
+                "title": title, "file": file, "line": line,
+                "reason": f"confirmed finding exists "
+                          f"(status={findings_rows[idx].get('status', '')})",
+            })
             continue
 
-        entry = Finding(
-            id=(findings_list[idx].id if idx is not None
-                else _next_id("F-", [asdict(f) for f in findings_list])),
+        fid = (
+            (str(findings_rows[idx].get("id", "")) if idx is not None else "")
+            or _next_id("F-", findings_rows)
+        )
+        fields = asdict(Finding(
+            id=fid,
             lane=str(p.get("lane", "")),
             status=_STATUS_PROPOSED,
             severity=str(p.get("severity", "")),
             title=title,
             file=file,
             line=line,
-            description=str(p.get("description", "")),
+            description=description,
             riskCluster=str(p.get("riskCluster", "")),
             attackObjective=_as_int(p.get("attackObjective", 0)),
             hypothesis=str(p.get("hypothesis", "")),
             needsPoc=bool(p.get("needsPoc", False)),
             needsFuzz=bool(p.get("needsFuzz", False)),
             needsFormal=bool(p.get("needsFormal", False)),
-        )
-        if idx is not None:
-            findings_list[idx] = entry
-        else:
-            findings_list.append(entry)
-        added.append({"id": entry.id, "title": title, "file": file, "line": line})
+        ))
+        findings_rows = _upsert_raw(findings_rows, fields, idx)
+        added_by_id[fid] = {"id": fid, "title": title, "file": file, "line": line}
 
-    result_findings = ManualFindings(findings=findings_list, notes=raw.get("notes", ""))
-    _save(findings_path, result_findings.to_dict())
+    _save(findings_path, {**raw, "findings": findings_rows, "notes": raw.get("notes", "")})
 
+    added = list(added_by_id.values())
+    sites_added = list(sites_by_key.values())
     notes = (
         f"added {len(added)} proposed finding(s), {len(sites_added)} suspicious "
         f"site(s); {len(skipped)} skipped (already confirmed)"
@@ -275,7 +361,5 @@ def apply_finding_proposals(
         findingsAdded=added, sitesAdded=sites_added, skipped=skipped,
         addedCount=len(added) + len(sites_added), notes=notes,
     )
-    (output_dir / "finding-proposals-applied.json").write_text(
-        json.dumps({**result.to_dict(), "proposals": rows}, indent=2) + "\n"
-    )
+    _append_apply_provenance(output_dir, result.to_dict(), proposals_rows)
     return result.to_dict()

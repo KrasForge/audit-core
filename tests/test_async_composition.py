@@ -7,6 +7,7 @@ import sys
 
 from audit_core.phases.p4_manual_review.async_composition_review import (
     _classify,
+    _words,
     run_async_composition_review,
 )
 from audit_core.render import render
@@ -122,3 +123,89 @@ def test_artefact_passes_validate(tmp_path):
         if i["artefact"].endswith("async-composition.json") and i["severity"] == "error"
     ]
     assert bad == []
+
+
+def test_malformed_non_iterable_collections_do_not_crash():
+    # #1922: a truthy non-iterable where a list is expected must not abort the
+    # lane. Pre-fix, `get(...) or []` returned the int and iterating it raised.
+    top = run_async_composition_review(
+        {"asyncBoundaries": 5, "invariants": 7, "lifecycle": 9}
+    )
+    assert top["items"] == []
+    assert top["boundaryCount"] == 0
+    assert "nothing to review" in top["notes"]
+
+    # A per-boundary `files` non-iterable is likewise coerced, not iterated.
+    per = run_async_composition_review(
+        {"asyncBoundaries": [{"pattern": "lzReceive callback", "files": 3}]}
+    )
+    assert len(per["items"]) == 1
+    assert per["items"][0]["files"] == []
+
+
+def test_non_dict_surface_is_safe():
+    # #1922: a non-dict attack surface must degrade gracefully, not crash at
+    # `.get` (the graceful-degradation contract).
+    res = run_async_composition_review([1, 2, 3])
+    assert res["items"] == []
+    assert res["boundaryCount"] == 0
+
+
+def test_words_matches_all_caps_token():
+    # #1922 follow-up: an all-caps token must tokenize, not vanish to set()
+    # (pre-fix `[A-Z]?[a-z]{3,}` matched nothing in "LZRECEIVE").
+    assert _words("LZRECEIVE") == {"lzreceive"}
+    assert "pending" in _words("PENDING state")
+    # camelCase splitting and short-word dropping are preserved.
+    assert _words("requestWithdraw") == {"request", "withdraw"}
+
+
+def test_words_acronym_glued_to_camelcase_splits():
+    # #1922 re-review: the greedy `[A-Z]{3,}` alternative used to steal the
+    # first capital of a following CamelCase word — "OFTReceive" tokenized to
+    # {oftr, eceive}. With the `(?![a-z])` guard the capital run gives up its
+    # last letter, so the acronym and the CamelCase word split cleanly.
+    tokens = _words("OFTReceive")
+    assert "oft" in tokens
+    assert "receive" in tokens
+    assert "oftr" not in tokens
+    assert "eceive" not in tokens
+    # An all-caps run NOT followed by a lowercase letter still matches whole.
+    assert _words("LZRECEIVE") == {"lzreceive"}
+
+
+def test_acronym_camelcase_boundary_picks_related_invariant():
+    # #1922 re-review: correct tokenization lets `_pick_invariant` see the
+    # shared "receive" word and select the genuinely-related upstream
+    # invariant instead of the generic reentrancy default.
+    res = run_async_composition_review(
+        {
+            "asyncBoundaries": [{"pattern": "OFTReceive"}],
+            "invariants": ["the receive path must not double-credit funds"],
+        }
+    )
+    assert len(res["items"]) == 1
+    assert res["items"][0]["invariant"] == (
+        "the receive path must not double-credit funds"
+    )
+
+
+def test_phase_fallback_is_relation_gated():
+    # #1922 follow-up: a boundary the classifier leaves 'unknown' must NOT
+    # arbitrarily borrow an unrelated lifecycle state (pre-fix it grabbed
+    # lifecycle_states[0]); it only borrows a state it plausibly relates to.
+    unrelated = run_async_composition_review(
+        {
+            "asyncBoundaries": [{"pattern": "gizmo widget", "files": []}],
+            "lifecycle": [{"state": "ACTIVE"}],
+        }
+    )
+    assert unrelated["items"][0]["lifecyclePhase"] == "unknown"
+
+    related = run_async_composition_review(
+        {
+            "asyncBoundaries": [{"pattern": "gizmo active phase", "files": []}],
+            "lifecycle": [{"state": "ACTIVE"}],
+        }
+    )
+    assert related["items"][0]["lifecyclePhase"] == "ACTIVE"

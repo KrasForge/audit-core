@@ -17,9 +17,12 @@ from audit_core.models import (
 )
 from audit_core.phases.p4_manual_review.automated_review_prep import (
     _auth_py,
+    _auth_slither,
     _dedup_sites,
     _gas_py,
+    _osv_scan,
     _parse_rg_line,
+    _resolve_functions,
     _resolve_is_soroban,
     _rg_failed,
     _scan_transfer_py,
@@ -245,6 +248,104 @@ contract Minter {
     assert len(burn_snips) == 2
 
 
+def test_native_transfer_not_double_labeled_erc20(tmp_path: Path) -> None:
+    # #1918: a 2-arg ERC20 `token.transfer(to, amount)` must be labelled only
+    # ERC20-transfer, not ALSO native-transfer (native is single-arg). Pre-fix
+    # the bare `\.transfer\(` native pattern matched any `.transfer(`.
+    _write(tmp_path / "src" / "T.sol", """
+contract T {
+    function pay() external {
+        token.transfer(to, amount);
+    }
+}
+""")
+    sites = _scan_transfer_py(tmp_path, [tmp_path / "src"])
+    types = {s.transferType for s in sites}
+    assert "ERC20-transfer" in types
+    assert "native-transfer" not in types
+
+
+def test_native_transfer_single_arg_still_detected(tmp_path: Path) -> None:
+    # #1918: the single-argument native transfer form is still detected.
+    _write(tmp_path / "src" / "N.sol", """
+contract N {
+    function pay() external {
+        payable(msg.sender).transfer(amount);
+    }
+}
+""")
+    sites = _scan_transfer_py(tmp_path, [tmp_path / "src"])
+    assert any(s.transferType == "native-transfer" for s in sites)
+
+
+def test_native_transfer_nested_paren_arg_handling(tmp_path: Path) -> None:
+    # #1918: the native-transfer pattern allows one level of nested parens in a
+    # single arg, but a *top-level* comma still marks a 2-arg ERC20 transfer, so a
+    # 2-arg call whose first arg is a nested call is not mis-bucketed as native.
+    # Pre-fix `[^,)]+` stopped at the inner `)`, mis-matching `transfer(getR(),…)`.
+    _write(tmp_path / "src" / "T.sol", """
+contract T {
+    function a() external { token.transfer(getR(), amount); }
+    function b() external { payable(x).transfer(address(this).balance); }
+    function c() external { to.transfer(amount); }
+    function d() external { token.transfer(to, amount); }
+}
+""")
+    sites = _scan_transfer_py(tmp_path, [tmp_path / "src"])
+    by_func: dict[str, set[str]] = {}
+    for s in sites:
+        by_func.setdefault(s.function, set()).add(s.transferType)
+    # (a) nested-call first arg of a 2-arg transfer → NOT native
+    assert "native-transfer" not in by_func.get("a", set())
+    # (b) single arg with one nested-paren group → still native
+    assert "native-transfer" in by_func.get("b", set())
+    # (c) plain single-arg → still native
+    assert "native-transfer" in by_func.get("c", set())
+    # (d) 2-arg ERC20 → ERC20-transfer only, not native
+    assert "native-transfer" not in by_func.get("d", set())
+    assert "ERC20-transfer" in by_func.get("d", set())
+
+
+def test_scan_transfer_py_ignores_commented_sites(tmp_path: Path) -> None:
+    # #1918: the value path now strips comments, so a commented-out transfer
+    # call is not reported as a real site (real code still is).
+    _write(tmp_path / "src" / "T.sol", """
+contract T {
+    function f() external {
+        // token.transferFrom(a, b, c);
+        token.safeTransfer(to, amount);
+    }
+}
+""")
+    sites = _scan_transfer_py(tmp_path, [tmp_path / "src"])
+    types = {s.transferType for s in sites}
+    assert "ERC20-transferFrom" not in types  # commented → dropped
+    assert "ERC20-safeTransfer" in types        # real code → kept
+
+
+def test_strip_sol_comments_string_literal_aware() -> None:
+    # #1918: _strip_sol_comments must be string-literal aware — a Solidity string
+    # containing `/*` / `*/` must NOT blank the real code between the literals,
+    # while a genuine signature-tail `/* onlyOwner */` is still blanked. Pre-fix
+    # the naive regex treated the `"/*"` … `"*/"` literals as a block comment and
+    # blanked `total = f` between them.
+    from audit_core.phases.p4_manual_review.automated_review_prep import (
+        _strip_sol_comments,
+    )
+    src = (
+        'function setFee(uint f) external '
+        '{ string memory a = "/*"; total = f; string memory b = "*/"; }'
+    )
+    stripped = _strip_sol_comments(src)
+    assert "total = f" in stripped     # real code between the literals survives
+    assert len(stripped) == len(src)   # length-preserving
+
+    tail = "function g() external /* onlyOwner */ { x = 1; }"
+    tail_stripped = _strip_sol_comments(tail)
+    assert "onlyOwner" not in tail_stripped  # genuine sig-tail comment blanked
+    assert "x = 1" in tail_stripped
+
+
 # ── 4A.2 auth surface ────────────────────────────────────────────────────
 
 
@@ -300,6 +401,97 @@ contract Vault {
     assert "getFee" not in by_func
 
 
+def test_auth_py_comment_in_signature_tail_not_a_modifier(tmp_path: Path) -> None:
+    # #1918: a comment in a signature tail must NOT be read as a modifier —
+    # pre-fix `_MODIFIER_RE` matched `external /* TODO onlyOwner */`, fabricating
+    # a guard and hiding the unguarded writer. Comments are now stripped first.
+    _write(tmp_path / "contracts" / "F.sol", """
+contract F {
+    uint256 public fee;
+    function setFee(uint256 f) external /* TODO onlyOwner */ { fee = f; }
+}
+""")
+    entries = _auth_py(tmp_path, [tmp_path / "contracts"])
+    by_func = {e.function: e for e in entries}
+    assert "setFee" in by_func
+    # the /* onlyOwner */ comment is not a modifier …
+    assert by_func["setFee"].modifiers == []
+    # … so setFee is surfaced as an unguarded writer.
+    assert "fee" in by_func["setFee"].stateVarsWritten
+
+
+def test_sol_state_write_tuple_and_shift(tmp_path: Path) -> None:
+    # #1918: tuple assignments `(reserve0, reserve1) = (...)` and shift-assign
+    # `x <<= n` must count as state writes, so an unguarded AMM-style writer
+    # whose only writes are tuple/shift form is surfaced (pre-fix it was missed).
+    _write(tmp_path / "contracts" / "AMM.sol", """
+contract AMM {
+    uint112 reserve0;
+    uint112 reserve1;
+    uint256 flags;
+    function sync(uint112 a, uint112 b) external {
+        (reserve0, reserve1) = (a, b);
+        flags <<= 1;
+    }
+}
+""")
+    entries = _auth_py(tmp_path, [tmp_path / "contracts"])
+    by_func = {e.function: e for e in entries}
+    assert "sync" in by_func
+    assert by_func["sync"].modifiers == []
+    written = set(by_func["sync"].stateVarsWritten)
+    assert {"reserve0", "reserve1"} <= written
+    assert "flags" in written
+
+
+def test_sol_tuple_declaration_not_flagged_as_write(tmp_path: Path) -> None:
+    # #1918: a tuple *declaration* with types `(bool ok, ) = ...` must NOT be
+    # counted as a state write (only bare-identifier tuples are). Here the only
+    # statement is a local declaration, so the function is not an unguarded writer.
+    _write(tmp_path / "contracts" / "D.sol", """
+contract D {
+    function pay(address a) external {
+        (bool ok, ) = a.call{value: 1}("");
+        ok;
+    }
+}
+""")
+    entries = _auth_py(tmp_path, [tmp_path / "contracts"])
+    assert all(e.function != "pay" for e in entries)
+
+
+def test_auth_slither_gates_view_getters(tmp_path: Path) -> None:
+    # #1918: the slither auth path must not emit an empty-modifiers entry for a
+    # view/getter writing no state (which 4B.4 would flood into
+    # unguardedStateWriters); a genuine unguarded writer and a guarded fn stay.
+    slither_json = json.dumps({
+        "results": {"printers": [{"additional_fields": {"elements": [
+            {"name": "getBalance", "modifiers": [],
+             "state_variables_written": [],
+             "source_mapping": {"filename_relative": "src/V.sol"},
+             "visibility": "external"},
+            {"name": "setFee", "modifiers": [],
+             "state_variables_written": [{"name": "fee"}],
+             "source_mapping": {"filename_relative": "src/V.sol"},
+             "visibility": "external"},
+            {"name": "setOwner", "modifiers": [{"name": "onlyOwner"}],
+             "state_variables_written": [{"name": "owner"}],
+             "source_mapping": {"filename_relative": "src/V.sol"},
+             "visibility": "external"},
+        ]}}]},
+    })
+
+    def fake_run(cmd, cwd, timeout=0, env=None):
+        return CompletedProcess(cmd, returncode=0, stdout=slither_json, stderr="")
+
+    with patch(f"{_MOD}.run", side_effect=fake_run):
+        entries = _auth_slither(tmp_path, [tmp_path])
+    by_func = {e.function: e for e in entries}
+    assert "getBalance" not in by_func            # view getter not flooded
+    assert by_func["setFee"].modifiers == []       # unguarded writer surfaced
+    assert by_func["setOwner"].modifiers == ["onlyOwner"]  # guarded kept
+
+
 def test_auth_py_no_files(tmp_path: Path) -> None:
     entries = _auth_py(tmp_path, [])
     assert entries == []
@@ -328,6 +520,26 @@ def test_scan_cves_no_package_json(tmp_path: Path) -> None:
     with patch("audit_core.phases.p4_manual_review.automated_review_prep.which", return_value=None):
         findings = scan_dependency_cves(tmp_path, skip_tools=False)
     assert findings == []
+
+
+def test_osv_scan_null_database_specific(tmp_path: Path) -> None:
+    # #1918: a present-but-null `database_specific` must not crash the scan
+    # (`v.get("database_specific", {})` returned None, then `.get` blew up).
+    osv_json = json.dumps({"results": [{"packages": [{
+        "package": {"name": "left-pad", "version": "1.0.0"},
+        "vulnerabilities": [
+            {"id": "GHSA-x", "summary": "bad", "database_specific": None},
+        ],
+    }]}]})
+
+    def fake_run(cmd, cwd, timeout=0, env=None):
+        return CompletedProcess(cmd, returncode=0, stdout=osv_json, stderr="")
+
+    with patch(f"{_MOD}.run", side_effect=fake_run):
+        findings = _osv_scan(tmp_path)
+    assert len(findings) == 1
+    assert findings[0].package == "left-pad"
+    assert findings[0].severity == ""
 
 
 # ── 4A.4 upgradeability check ────────────────────────────────────────────
@@ -472,6 +684,58 @@ def test_slither_upgradeability_no_contract_skipped_not_passed(tmp_path: Path) -
     assert not any(c and c[0] == "slither-check-upgradeability" for c in calls)
 
 
+def test_two_step_role_ignores_unrelated_transfer(tmp_path: Path) -> None:
+    # #1918: a token-moving `batchTransfer` on an `onlyOwner` node must not be
+    # mistaken for an ownership-transfer method by loose substring matching
+    # (pre-fix `"transfer" in name and "owner" in name` flagged it).
+    ga = {"traitAnalysis": {"authGraph": {"entries": [
+        {"node": "Vault.batchTransfer", "authTraits": ["onlyOwner"]},
+    ]}}}
+    with patch(f"{_MOD}.which", return_value=None):
+        checks = check_upgradeability(tmp_path, skip_tools=False, graph_analysis=ga)
+    two_step = next(c for c in checks if c.tool == "two-step-role-scan")
+    assert two_step.passed is True
+    assert not any("two-step" in f.lower() for f in two_step.findings)
+
+
+def test_two_step_role_accept_pending_owner_counts_as_accept(tmp_path: Path) -> None:
+    # #1918: an accept step named `acceptPendingOwner` matches _ROLE_TRANSFER_RE's
+    # pending branch (so it is seen as a transfer) but pre-fix _ROLE_ACCEPT_RE
+    # required the noun immediately after `accept`, so it was NOT counted as an
+    # accept — yielding a false-positive "transfer without a two-step accept".
+    # `pending` is now optional between the verb and the noun.
+    ga = {"traitAnalysis": {"authGraph": {"entries": [
+        {"node": "Vault.transferOwnership", "authTraits": ["onlyOwner"]},
+        {"node": "Vault.acceptPendingOwner", "authTraits": ["onlyPendingOwner"]},
+    ]}}}
+    with patch(f"{_MOD}.which", return_value=None):
+        checks = check_upgradeability(tmp_path, skip_tools=False, graph_analysis=ga)
+    two_step = next(c for c in checks if c.tool == "two-step-role-scan")
+    assert two_step.passed is True
+    assert not any("without a two-step accept" in f for f in two_step.findings)
+
+
+def test_collect_slither_lines_reads_stderr(tmp_path: Path) -> None:
+    # #1918: slither logs its detector output to stderr (Python logging), so
+    # findings must be collected from stderr, not only stdout.
+    def fake_run(cmd, cwd, timeout=0, env=None):
+        if cmd and cmd[0] == "slither" and "--detect" in cmd:
+            return CompletedProcess(
+                cmd, returncode=0, stdout="",
+                stderr="Contract.foo() is missing a modifier",
+            )
+        return CompletedProcess(cmd, returncode=0, stdout="INFO:Slither:done", stderr="")
+
+    with patch(f"{_MOD}.which", side_effect=_only_slither), \
+         patch(f"{_MOD}.run", side_effect=fake_run):
+        checks = check_upgradeability(
+            tmp_path, skip_tools=False,
+            fingerprint={"scope": {"contracts": ["Vault"]}},
+        )
+    upg = next(c for c in checks if c.tool == "slither-upgrade-patterns")
+    assert any("missing a modifier" in f for f in upg.findings)
+
+
 # ── 4A.5 gas patterns ───────────────────────────────────────────────────
 
 
@@ -550,6 +814,45 @@ def test_scan_gas_patterns_skip_tools(tmp_path: Path) -> None:
     _write(tmp_path / "src" / "X.sol", "selfdestruct(payable(0));")
     patterns = scan_gas_patterns(tmp_path, skip_tools=True)
     assert len(patterns) >= 1
+
+
+def test_gas_py_ignores_commented_patterns(tmp_path: Path) -> None:
+    # #1918: the gas path now strips comments, so a `selfdestruct`/`delegatecall`
+    # inside a comment is not reported; real code still is.
+    _write(tmp_path / "src" / "C.sol", """
+contract C {
+    function f() external {
+        // selfdestruct(payable(msg.sender));
+        /* addr.delegatecall(data); */
+        require(tx.origin == owner);
+    }
+}
+""")
+    patterns = _gas_py(tmp_path, [tmp_path / "src"])
+    labels = {p.pattern for p in patterns}
+    assert "selfdestruct" not in labels   # commented → dropped
+    assert "delegatecall" not in labels    # commented (block) → dropped
+    assert "tx-origin-usage" in labels     # real code → kept
+
+
+def test_resolve_functions_aligns_on_newline_not_formfeed(tmp_path: Path) -> None:
+    # Nit (#1918): _resolve_functions must split the file on "\n" only, like rg's
+    # -n numbering — str.splitlines() also breaks on form-feed (\x0c)/vertical-tab,
+    # shifting the numbering and misattributing a site to the wrong function.
+    content = (
+        "function a() external {\n"
+        "    x = 1;\n"
+        "}\n"
+        "\x0c\n"
+        "\x0c\n"
+        "function b() external {\n"
+        "    y.transfer(1);\n"   # rg line 7 → function b
+        "}\n"
+    )
+    _write(tmp_path / "src" / "F.sol", content)
+    site = TransferSite(file="src/F.sol", line=7, transferType="native-transfer")
+    out = _resolve_functions([site], tmp_path)
+    assert out[0].function == "b"
 
 
 def test_missing_gas_cap_flags_only_uncapped_call(tmp_path: Path) -> None:
@@ -709,6 +1012,30 @@ def test_run_review_prep_emits_synthesis_leads(tmp_path: Path) -> None:
 def test_run_review_prep_no_synthesis_leaves_leads_empty(tmp_path: Path) -> None:
     """4A.6 is a no-op when no phase3_synthesis is supplied."""
     result = run_automated_review_prep(tmp_path, skip_tools=True)
+    assert result.synthesisLeads == []
+
+
+def test_synthesis_leads_skip_non_dict_entries(tmp_path: Path) -> None:
+    # #1918: a non-dict reviewPriorityQueue entry must be skipped, not crash
+    # (`entry.get` on a str/None raised AttributeError pre-fix).
+    phase3 = {"reviewPriorityQueue": [
+        "not-a-dict",
+        None,
+        {"entryPoint": "withdraw", "finalPriority": 9.0},
+    ]}
+    result = run_automated_review_prep(
+        tmp_path, skip_tools=True, phase3_synthesis=phase3,
+    )
+    assert [lead["entryPoint"] for lead in result.synthesisLeads] == ["withdraw"]
+
+
+def test_synthesis_leads_coerce_non_list_queue(tmp_path: Path) -> None:
+    # #1918: a non-list reviewPriorityQueue must be coerced to [], not iterated
+    # as a dict (which yielded str keys and crashed).
+    phase3 = {"reviewPriorityQueue": {"entryPoint": "x"}}
+    result = run_automated_review_prep(
+        tmp_path, skip_tools=True, phase3_synthesis=phase3,
+    )
     assert result.synthesisLeads == []
 
 
@@ -899,16 +1226,88 @@ pub fn deposit(env: Env, caller: Address, amount: i128) {
         assert "require_auth" in entry.modifiers
 
     def test_pub_fn_without_require_auth(self, tmp_path: Path) -> None:
+        # #1918: a pub fn that writes Soroban storage WITHOUT require_auth is a
+        # genuine unguarded writer, surfaced with empty modifiers (a read-only
+        # getter is not surfaced — see test_getter_not_flagged_unguarded).
+        _write(tmp_path / "src" / "lib.rs", """
+pub fn set_balance(env: Env, addr: Address, amount: i128) {
+    env.storage().persistent().set(&addr, &amount);
+}
+""")
+        result = extract_auth_surface(tmp_path, skip_tools=True, fingerprint=_FP_SOROBAN)
+        assert len(result) >= 1
+        entry = result[0]
+        assert entry.function == "set_balance"
+        assert entry.modifiers == []
+
+    def test_getter_not_flagged_unguarded(self, tmp_path: Path) -> None:
+        # #1918: a read-only getter (no storage write, no require_auth) must NOT
+        # be surfaced as an unguarded writer, or every Soroban getter floods
+        # 4B.4's unguardedStateWriters. Pre-fix _auth_rs emitted every pub fn.
         _write(tmp_path / "src" / "lib.rs", """
 pub fn get_balance(env: Env, addr: Address) -> i128 {
     env.storage().persistent().get(&addr).unwrap_or(0)
 }
 """)
         result = extract_auth_surface(tmp_path, skip_tools=True, fingerprint=_FP_SOROBAN)
-        assert len(result) >= 1
-        entry = result[0]
-        assert entry.function == "get_balance"
-        assert entry.modifiers == []
+        assert all(e.function != "get_balance" for e in result)
+
+    def test_unguarded_storage_writer_surfaced(self, tmp_path: Path) -> None:
+        # #1918: a pub fn writing Soroban storage with no require_auth is surfaced
+        # as an unguarded writer with empty modifiers and a captured key.
+        _write(tmp_path / "src" / "lib.rs", """
+pub fn set_admin(env: Env, admin: Address) {
+    env.storage().instance().set(&ADMIN, &admin);
+}
+""")
+        result = extract_auth_surface(tmp_path, skip_tools=True, fingerprint=_FP_SOROBAN)
+        by_func = {e.function: e for e in result}
+        assert "set_admin" in by_func
+        assert by_func["set_admin"].modifiers == []
+        assert by_func["set_admin"].stateVarsWritten  # non-empty (the key)
+
+    def test_neighbour_require_auth_not_credited(self, tmp_path: Path) -> None:
+        # #1918: the forward auth window must clamp to the enclosing pub fn via
+        # _rs_fn_end, so a guarded neighbour's require_auth is not miscredited to
+        # an unguarded writer directly above it (same class as #1100). Pre-fix a
+        # fixed 40-line window pulled set_admin's require_auth into withdraw.
+        _write(tmp_path / "src" / "lib.rs", """
+pub fn withdraw(env: Env, to: Address, amount: i128) {
+    env.storage().persistent().set(&to, &amount);
+}
+
+pub fn set_admin(env: Env, admin: Address) {
+    admin.require_auth();
+    env.storage().instance().set(&ADMIN, &admin);
+}
+""")
+        result = extract_auth_surface(tmp_path, skip_tools=True, fingerprint=_FP_SOROBAN)
+        by_func = {e.function: e for e in result}
+        assert "withdraw" in by_func
+        # withdraw's window must NOT spill into set_admin's require_auth
+        assert by_func["withdraw"].modifiers == []
+        assert by_func["set_admin"].modifiers == ["require_auth"]
+
+    def test_getter_then_private_writer_not_flagged(self, tmp_path: Path) -> None:
+        # #1918: the forward window clamps to the next fn of ANY visibility, so a
+        # PRIVATE `fn` that writes storage below a getter does not get its write
+        # miscredited to the getter (which would then be wrongly surfaced as an
+        # unguarded writer). Pre-fix the window ended only at the next `pub fn`,
+        # so the private helper's storage().set() leaked into get_balance.
+        _write(tmp_path / "src" / "lib.rs", """
+pub fn get_balance(env: Env, addr: Address) -> i128 {
+    env.storage().persistent().get(&addr).unwrap_or(0)
+}
+
+fn _touch(env: Env) {
+    env.storage().instance().set(&FOO, &1);
+}
+""")
+        result = extract_auth_surface(
+            tmp_path, skip_tools=True, fingerprint=_FP_SOROBAN)
+        # get_balance reads only → not an unguarded writer; the private _touch's
+        # write must not be miscredited to it.
+        assert all(e.function != "get_balance" for e in result)
 
     def test_no_rs_files_returns_empty(self, tmp_path: Path) -> None:
         result = extract_auth_surface(tmp_path, skip_tools=True, fingerprint=_FP_SOROBAN)
@@ -945,6 +1344,24 @@ class TestCargoAudit:
         assert len(findings) == 1
         assert findings[0].package == "openssl"
         assert findings[0].cve == "RUSTSEC-2022-0001"
+
+    def test_cvss_coerced_to_str(self, tmp_path: Path) -> None:
+        # #1918: a numeric/None `cvss` must be coerced to str for the severity
+        # field (typed str); pre-fix a float leaked straight through.
+        cargo_json = json.dumps({
+            "vulnerabilities": {"found": True, "list": [
+                {"advisory": {"id": "RUSTSEC-2023-0001", "title": "x", "cvss": 7.5},
+                 "package": {"name": "foo", "version": "1.0.0"}},
+            ]},
+        })
+        _write(tmp_path / "Cargo.lock", "[package]")
+        with patch("subprocess.run") as mock_run:
+            mock_run.return_value = type("R", (), {
+                "returncode": 1, "stdout": cargo_json, "stderr": "",
+            })()
+            findings = _cargo_audit(tmp_path)
+        assert findings[0].severity == "7.5"
+        assert isinstance(findings[0].severity, str)
 
     def test_no_cargo_lock_returns_empty(self, tmp_path: Path) -> None:
         # Cargo.lock absent → scan_dependency_cves short-circuits, never calls _cargo_audit.
@@ -994,6 +1411,24 @@ pub fn set_admin(env: Env, admin: Address) {
 }
 
 pub fn upgrade(env: Env, new_wasm: BytesN<32>) {
+    env.deployer().update_current_contract_wasm(new_wasm);
+}
+""")
+        result = _wasm_upgrade_check(tmp_path)
+        assert result.passed is False
+
+    def test_private_upgrade_helper_not_credited(self, tmp_path: Path) -> None:
+        # #1918: a private (non-`pub`) upgrade helper below a guarded pub fn must
+        # not be credited the neighbour's require_auth. Pre-fix the backward
+        # search only matched `pub … fn`, so it skipped past `fn do_upgrade` to
+        # `pub fn set_admin` and pulled in its require_auth (false "OK").
+        _write(tmp_path / "src" / "lib.rs", """
+pub fn set_admin(env: Env, admin: Address) {
+    admin.require_auth();
+    env.storage().instance().set(&ADMIN, &admin);
+}
+
+fn do_upgrade(env: Env, new_wasm: BytesN<32>) {
     env.deployer().update_current_contract_wasm(new_wasm);
 }
 """)

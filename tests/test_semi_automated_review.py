@@ -1767,3 +1767,379 @@ contract Bridge {
             tmp_path, graph_analysis=ga, code_scan=cs,
         )
         assert isinstance(report.crossChainMessageRisks, list)
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  #1919 — malformed-input robustness + detector precision regressions
+# ═══════════════════════════════════════════════════════════════════════
+
+from audit_core.phases.p4_manual_review.semi_automated_review import (  # noqa: E402
+    _as_list,
+    _as_str,
+    _contract_files,
+)
+
+# ── High: malformed / null upstream must not abort the 4B run ────────────
+
+
+def test_as_list_helper() -> None:
+    assert _as_list(None) == []
+    assert _as_list([1, 2]) == [1, 2]
+    assert _as_list((1, 2)) == [1, 2]
+    assert _as_list("x") == ["x"]          # str is not exploded into chars
+    assert _as_list(5) == [5]
+
+
+def test_as_str_helper() -> None:
+    assert _as_str(None) == ""
+    assert _as_str("a") == "a"
+    assert _as_str(5) == "5"
+
+
+def test_aggregate_coverage_gaps_null_review_priority_queue() -> None:
+    # #1919: a present-but-null reviewPriorityQueue (etc.) used to `for x in
+    # None` and abort. Now coerced to [].
+    gaps = aggregate_coverage_gaps(phase3_synthesis={
+        "reviewPriorityQueue": None,
+        "uncoveredRiskClusters": None,
+        "unvalidatedHypotheses": None,
+    })
+    assert isinstance(gaps, CoverageGapAgg)
+    assert gaps.unresolvedSuspicious == []
+
+
+def test_aggregate_coverage_gaps_null_triage_fields() -> None:
+    # #1919: null suspicious/confirmedLeads/riskClusters/coverage/review_prep
+    # fields (raw-triage fallback path) must not `list(None)` / iterate None.
+    gaps = aggregate_coverage_gaps(
+        triage={"suspicious": None, "confirmedLeads": None},
+        threat_model={"riskClusters": None},
+        coverage_analysis={"zeroCoverageFunctions": None},
+        review_prep={"transferSites": None, "authSurface": None},
+    )
+    assert isinstance(gaps, CoverageGapAgg)
+
+
+def test_generate_fuzz_scaffolds_null_invariant_fields(tmp_path: Path) -> None:
+    # #1919: invariants={"accounting":[{"description":null}]} used to do
+    # None.lower(); a null `related` used to iterate None.
+    scaffolds = generate_fuzz_scaffolds(
+        tmp_path, skip_tools=True,
+        invariants={
+            "accounting": [{"id": "ACC-1", "description": None, "related": None}],
+            "authorization": None,
+        },
+    )
+    assert scaffolds == []
+
+
+def test_infer_objectives_null_custody_findings() -> None:
+    # #1919: custodyLeadCrossRef:[{"findings":[{"detector":null}]}] used to do
+    # `None + str`. The file must match the contract so the sink is exercised.
+    checklist = generate_attack_checklist(
+        attack_surface={"topRiskContracts": [{"name": "Vault"}]},
+        phase3_synthesis={
+            "custodyLeadCrossRef": [
+                {"file": "Vault.sol", "findings": [{"detector": None, "reason": None}]},
+            ],
+            "reviewPriorityQueue": None,
+            "unvalidatedHypotheses": None,
+        },
+    )
+    assert len(checklist) == 12
+
+
+def test_run_semi_automated_review_survives_null_upstream(tmp_path: Path) -> None:
+    # #1919: end-to-end — every concrete null trigger threaded through the
+    # orchestrator at once; run_semi_automated_review must not raise.
+    _write(tmp_path / "src" / "Vault.sol",
+           "contract Vault { function totalAssets() external returns (uint)"
+           " { return 0; } }")
+    ws = run_semi_automated_review(
+        tmp_path,
+        skip_tools=True,
+        attack_surface={"topRiskContracts": [{"name": "Vault"}]},
+        invariants={"accounting": [{"description": None}]},
+        phase3_synthesis={
+            "reviewPriorityQueue": None,
+            "custodyLeadCrossRef": [
+                {"file": "Vault.sol", "findings": [{"detector": None}]},
+            ],
+            "uncoveredRiskClusters": None,
+            "unvalidatedHypotheses": None,
+        },
+        graph_analysis={"crossContractChains": [
+            None, {"contractsCrossed": None, "path": None}]},
+    )
+    assert isinstance(ws, ReviewWorkspace)
+
+
+# ── Medium: rounding scan `_ROUNDING_RE` ─────────────────────────────────
+
+
+def test_rounding_detects_parenthesised_denominator(tmp_path: Path) -> None:
+    # #1919: the ERC4626 virtual-shares denominator `/ (totalAssets + 1)` was a
+    # false negative under the old `/\s*\d+|/\s*\w+` (a `(` is neither).
+    _write(tmp_path / "src" / "Vault.sol", """
+contract Vault {
+    function convertToShares(uint256 amount) public view returns (uint256) {
+        return amount * totalSupply / (totalAssets + 1);
+    }
+}
+""")
+    eqs = extract_accounting_equations(tmp_path)
+    assert any(eq.suspiciousRounding for eq in eqs)
+
+
+def test_rounding_ignores_trailing_comment(tmp_path: Path) -> None:
+    # #1919: a `//` comment containing a word division no longer false-positives
+    # (the code slice before `//` carries no division).
+    _write(tmp_path / "src" / "NoDiv.sol", """
+contract NoDiv {
+    function f() external {
+        uint256 x = getValue(); // ratio is x / y here
+    }
+}
+""")
+    eqs = extract_accounting_equations(tmp_path)
+    assert not any(eq.suspiciousRounding for eq in eqs)
+
+
+# ── Medium: MEV scan skips bodyless interface/abstract declarations ───────
+
+
+def test_mev_skips_bodyless_interface(tmp_path: Path) -> None:
+    # #1919: a signature-only `function swap(...) external;` has no body to
+    # protect and must not be flagged missingProtection="both".
+    _write(tmp_path / "src" / "IRouter.sol", """
+interface IRouter {
+    function swap(address tokenIn, address tokenOut, uint256 amount) external;
+    function exactInput(bytes calldata path) external returns (uint256);
+}
+""")
+    assert detect_mev_surfaces(tmp_path) == []
+
+
+def test_mev_skips_multiline_bodyless(tmp_path: Path) -> None:
+    # #1919: multi-line bodyless declaration keyed on its own `;` delimiter.
+    _write(tmp_path / "src" / "IDex.sol", """
+interface IDex {
+    function swap(
+        address tokenIn,
+        uint256 amount
+    ) external returns (uint256);
+}
+""")
+    assert detect_mev_surfaces(tmp_path) == []
+
+
+def test_mev_function_extent_beyond_80_lines(tmp_path: Path) -> None:
+    # #1919: a swap function longer than 80 lines whose minOut/deadline guard
+    # sits past line 80 must still be seen as protected (no hard line cap).
+    filler = "\n".join(f"        uint256 v{i} = {i};" for i in range(90))
+    _write(tmp_path / "src" / "Big.sol", f"""
+contract Big {{
+    function swap(address t, uint256 amount) external {{
+{filler}
+        require(amount >= minOut);
+        require(block.timestamp <= deadline);
+    }}
+}}
+""")
+    surfaces = detect_mev_surfaces(tmp_path)
+    assert all(s.function != "swap" for s in surfaces)
+
+
+# ── Low: `_INTERFACE_SWAP_RE` no longer matches non-DEX `swapOwner` ───────
+
+
+def test_mev_swapowner_not_flagged(tmp_path: Path) -> None:
+    # #1919: Gnosis Safe `swapOwner(...)` is not a DEX swap and must not flag
+    # its enclosing (non-swap-named) function as an MEV surface.
+    _write(tmp_path / "src" / "Safe.sol", """
+contract Safe {
+    function manage(address prev, address old, address newOwner) external {
+        ISafe(safe).swapOwner(prev, old, newOwner);
+    }
+}
+""")
+    surfaces = detect_mev_surfaces(tmp_path)
+    assert not any(s.function == "manage" for s in surfaces)
+
+
+# ── Medium: .sol discovery excludes test/mock/dep ────────────────────────
+
+
+def test_sol_scan_excludes_mocks_and_tests(tmp_path: Path) -> None:
+    # #1919: a mock's/test's transfer/require/rounding must not pollute scans.
+    body = "{ function totalAssets() external returns (uint) { return a / b; } }"
+    _write(tmp_path / "src" / "Vault.sol", f"contract Vault {body}")
+    _write(tmp_path / "src" / "mocks" / "MockVault.sol", f"contract MockVault {body}")
+    _write(tmp_path / "src" / "test" / "VaultHarness.sol", f"contract VaultHarness {body}")
+    _write(tmp_path / "src" / "MockToken.sol", f"contract MockToken {body}")
+    contracts = {eq.contract for eq in extract_accounting_equations(tmp_path)}
+    assert "Vault" in contracts
+    assert "MockVault" not in contracts        # mocks/ dir + Mock* filename
+    assert "VaultHarness" not in contracts      # test/ dir
+    assert "MockToken" not in contracts         # Mock* filename at src root
+
+
+def test_contract_files_excludes_mock(tmp_path: Path) -> None:
+    # #1919: substring match `lc in stem` used to pick MockVault for "Vault".
+    _write(tmp_path / "src" / "Vault.sol", "contract Vault {}")
+    _write(tmp_path / "src" / "MockVault.sol", "contract MockVault {}")
+    stems = {p.stem for p in _contract_files(tmp_path, "Vault", False)}
+    assert "Vault" in stems
+    assert "MockVault" not in stems
+
+
+# ── Low: same-stem contracts must not merge ──────────────────────────────
+
+
+def test_same_stem_contracts_not_merged(tmp_path: Path) -> None:
+    # #1919: v1/Vault.sol and v2/Vault.sol used to collapse into one equation
+    # because per_contract was keyed by sol.stem.
+    _write(tmp_path / "src" / "v1" / "Vault.sol",
+           "contract Vault { uint256 public totalAssets; }")
+    _write(tmp_path / "src" / "v2" / "Vault.sol",
+           "contract Vault { uint256 public totalAssets; }")
+    eqs = extract_accounting_equations(tmp_path)
+    assert len(eqs) == 2
+
+
+# ── Low: token-flow transferType compared case-insensitively ─────────────
+
+
+def test_transfer_type_case_insensitive_mint_and_transfer(tmp_path: Path) -> None:
+    # #1919: `emit Transfer(...)` / `emit Burn(...)` keep source case; the
+    # has_transfer/has_mint membership tests are lowercase, so these were
+    # silently dropped. The observable effect is the conservation note.
+    _write(tmp_path / "src" / "Alpha.sol", """
+contract Alpha {
+    function send(address to, uint256 amount) external {
+        emit Transfer(msg.sender, to, amount);
+    }
+}
+""")
+    _write(tmp_path / "src" / "Beta.sol", """
+contract Beta {
+    function destroy(address who) external {
+        emit Burn(who);
+    }
+}
+""")
+    ga = {"crossContractChains": [{
+        "path": ["Alpha.send", "Beta.destroy"],
+        "contractsCrossed": ["Alpha", "Beta"],
+        "boundaryCount": 2, "hasCallback": False,
+    }]}
+    report = analyze_cross_contract_accounting(tmp_path, graph_analysis=ga)
+    assert report.flows
+    # "Mint/burn" branch only fires when BOTH has_mint AND has_transfer are
+    # (correctly) True — i.e. the case-insensitive comparison worked.
+    assert "Mint/burn" in report.flows[0].note
+
+
+# ── Low: callback prose over-match ───────────────────────────────────────
+
+
+def test_callback_prose_receive_not_flagged(tmp_path: Path) -> None:
+    # #1919: a prose "// funds we receive …" comment must not register a
+    # callback pattern (was flagging every accounting var as a callback hazard).
+    _write(tmp_path / "src" / "Vault.sol", """
+contract Vault {
+    uint256 public totalAssets;
+    // funds we receive from users are held here
+    function deposit(uint256 amount) external {
+        totalAssets += amount;
+    }
+}
+""")
+    _write(tmp_path / "src" / "Token.sol", "contract Token {}")
+    ga = {"crossContractChains": [{
+        "path": ["Vault.deposit", "Token.mint"],
+        "contractsCrossed": ["Vault", "Token"],
+        "boundaryCount": 2, "hasCallback": False,
+    }]}
+    equations = [AccountingEquation(
+        contract="Vault",
+        variables=[AccountingVar(contract="Vault", name="totalAssets", role="totalAssets")],
+    )]
+    report = analyze_cross_contract_accounting(
+        tmp_path, graph_analysis=ga, accounting_equations=equations)
+    assert report.callbackHazards == []
+
+
+# ── Low: off-chain operator lookahead false negative ─────────────────────
+
+
+def test_offchain_operator_require_detected_not_param(tmp_path: Path) -> None:
+    # #1919: `require(msg.sender == operator);` ends in `)` and was suppressed
+    # by the old lookahead; it must now reach the off-chain-actor map.
+    _write(tmp_path / "gate" / "src" / "Ctrl.sol", """
+contract Ctrl {
+    function exec() external {
+        require(msg.sender == operator);
+    }
+}
+""")
+    roles = {a.role for a in map_offchain_actors(tmp_path / "gate")}
+    assert "operator" in roles
+
+    # …while the ERC-721 `address operator` param shape is still excluded.
+    _write(tmp_path / "param" / "src" / "Receiver.sol", """
+contract Receiver {
+    function onERC721Received(address operator, uint256 id)
+        external returns (bytes4) { return 0x150b7a02; }
+}
+""")
+    roles2 = {a.role for a in map_offchain_actors(tmp_path / "param")}
+    assert "operator" not in roles2
+
+
+# ── Low: `_FEE_RE` over-tags loop counters ───────────────────────────────
+
+
+def test_fee_index_loop_counter_not_tagged(tmp_path: Path) -> None:
+    # #1919: `uint index = 0;` (a loop counter) must not become an
+    # AccountingVar(role="fee-reward"); a real `public fee` state var still does.
+    _write(tmp_path / "src" / "Loop.sol", """
+contract Loop {
+    uint256 public fee = 100;
+    function work(uint256 n) external {
+        uint256 total = 0;
+        for (uint256 index = 0; index < n; index++) {
+            total += index;
+        }
+    }
+}
+""")
+    vars_ = [v for eq in extract_accounting_equations(tmp_path) for v in eq.variables]
+    assert any(v.name == "fee" and v.role == "fee-reward" for v in vars_)
+    assert not any(v.name == "index" and v.role == "fee-reward" for v in vars_)
+
+
+# ── Low: invariant-link dedup keeps distinct relationships ────────────────
+
+
+def test_invariant_link_dedup_keeps_distinct_relationships(tmp_path: Path) -> None:
+    # #1919: two distinct relationships between the same variable pair must both
+    # survive; the dedup key now includes `relationship`.
+    ga = {"crossContractChains": [{
+        "path": ["V1.f", "V2.g"],
+        "contractsCrossed": ["V1", "V2"],
+        "boundaryCount": 2, "hasCallback": False,
+    }]}
+    equations = [
+        AccountingEquation(contract="V1", variables=[
+            AccountingVar(contract="V1", name="totalAssets", role="totalAssets")]),
+        AccountingEquation(contract="V2", variables=[
+            # name contains both "totalAssets" and "balanceOf" → matches the
+            # must-equal AND must-not-exceed pairs for the same var pair.
+            AccountingVar(contract="V2", name="totalAssetsBalanceOf", role="balance")]),
+    ]
+    report = analyze_cross_contract_accounting(
+        tmp_path, graph_analysis=ga, accounting_equations=equations)
+    rels = {link.relationship for link in report.invariantLinks}
+    assert {"must-equal", "must-not-exceed"} <= rels
+    assert len(report.invariantLinks) == 2

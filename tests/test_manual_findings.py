@@ -386,3 +386,104 @@ def test_add_untested_invariant_idempotent(tmp_path: Path) -> None:
                                     source="lane-4C.2")
     assert len(result.invariants) == 1
     assert result.invariants[0].source == "lane-4C.2"
+
+
+# ── #1923: atomic _save, malformed-input guards, key-preserving upsert ─────
+
+
+def test_save_atomic_leaves_prior_intact_on_interrupted_write(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """A crash at the atomic-rename step must not truncate the prior work product
+    (the pre-fix `path.write_text` truncated in place, losing prior findings)."""
+    import pytest
+
+    import audit_core.phases.p4_manual_review.manual_findings as mf
+
+    add_finding(tmp_path, title="Prior", file="V.sol", line=1, description="keep me")
+    original = (tmp_path / "findings.json").read_text()
+
+    def boom(src, dst):  # simulate a crash during the atomic rename
+        raise OSError("simulated crash during rename")
+
+    monkeypatch.setattr(mf.os, "replace", boom)
+    with pytest.raises(OSError):
+        add_finding(tmp_path, title="New", file="X.sol", line=2, description="lost")
+
+    # Prior findings.json is byte-for-byte intact (never truncated in place)...
+    assert (tmp_path / "findings.json").read_text() == original
+    # ...and no partial sibling temp file was stranded.
+    assert list(tmp_path.glob(".findings.json.tmp*")) == []
+
+
+def test_load_top_level_list_refused_not_attributeerror(tmp_path: Path) -> None:
+    """A valid-but-non-object findings.json (top-level `[]`) is corruption: backed
+    up and refused, not silently crashed with a raw AttributeError on raw.get()."""
+    import pytest
+
+    bad = tmp_path / "findings.json"
+    bad.write_text("[]")  # valid JSON, wrong shape
+    with pytest.raises(ValueError):
+        add_finding(tmp_path, title="New", severity="Low", description="x")
+    assert bad.read_text() == "[]"                       # bytes preserved
+    assert (tmp_path / "findings.json.corrupt").exists()  # backed up
+
+
+def test_next_id_tolerates_null_id_and_non_dict_entries(tmp_path: Path) -> None:
+    """A present-but-null id and a non-dict entry must not crash _next_id /
+    _match_index (pre-fix: None.startswith / non-dict.get)."""
+    (tmp_path / "findings.json").write_text(json.dumps({
+        "findings": [
+            {"id": None, "title": "null-id", "file": "a.sol", "line": 1},
+            "not-a-dict",
+            {"id": "F-007", "title": "real", "file": "b.sol", "line": 2},
+        ],
+        "notes": "",
+    }))
+    result = add_finding(tmp_path, title="Fresh", file="c.sol", line=3, description="x")
+    # Next id continues past the highest real F- id without crashing.
+    new = next(f for f in result.findings if f.title == "Fresh")
+    assert new.id == "F-008"
+
+
+def test_add_finding_no_site_does_not_collapse(tmp_path: Path) -> None:
+    """Two findings with no title/location must not collapse to one via the
+    degenerate ("", 0, "") key (pre-fix: the second overwrote the first)."""
+    add_finding(tmp_path, description="first bug", severity="Low")
+    result = add_finding(tmp_path, description="second bug", severity="High")
+    assert len(result.findings) == 2
+    assert {f.description for f in result.findings} == {"first bug", "second bug"}
+
+
+def test_add_finding_preserves_unknown_lineage_key(tmp_path: Path) -> None:
+    """An unknown per-finding key (a #1292 lineage trail) on an existing finding
+    survives a subsequent unrelated add (pre-fix: rebuilt from dataclass → dropped)."""
+    (tmp_path / "findings.json").write_text(json.dumps({
+        "findings": [
+            {"id": "F-001", "title": "Reentrancy", "file": "V.sol", "line": 10,
+             "status": "open", "description": "d",
+             "lineage": [{"phase": "p1", "note": "seeded from fingerprint"}]},
+        ],
+        "notes": "",
+    }))
+    add_finding(tmp_path, title="Other", file="X.sol", line=5, description="x")
+    raw = json.loads((tmp_path / "findings.json").read_text())
+    f1 = next(f for f in raw["findings"] if f["id"] == "F-001")
+    assert f1["lineage"] == [{"phase": "p1", "note": "seeded from fingerprint"}]
+
+
+def test_add_finding_upsert_preserves_unknown_lineage_key(tmp_path: Path) -> None:
+    """The upsert path (updating an existing record in place) also preserves the
+    unknown key while updating the changed fields."""
+    (tmp_path / "findings.json").write_text(json.dumps({
+        "findings": [
+            {"id": "F-001", "title": "Reentrancy", "file": "V.sol", "line": 10,
+             "status": "open", "severity": "Low", "lineage": ["seed"]},
+        ],
+        "notes": "",
+    }))
+    add_finding(tmp_path, finding_id="F-001", title="Reentrancy", file="V.sol",
+                line=10, severity="High")
+    raw = json.loads((tmp_path / "findings.json").read_text())
+    assert raw["findings"][0]["lineage"] == ["seed"]     # unknown key survives
+    assert raw["findings"][0]["severity"] == "High"      # changed field applied

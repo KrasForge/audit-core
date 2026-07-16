@@ -283,3 +283,313 @@ def test_artefacts_pass_validate(tmp_path):
            if i["artefact"].endswith(("lifecycle-review.json", "business-logic-review.json"))
            and i["severity"] == "error"]
     assert bad == []
+
+
+# ── #1921 lifecycle-review regressions ───────────────────────────────────
+
+
+def test_lifecycle_in_progress_states_not_terminal():
+    # High: an in-progress state (RedeemPending / CancelRequested / Finalizing /
+    # Maturing) shares a terminal stem but is NOT an end state — it must keep the
+    # entry-only no-exit/high stuck-fund hazard, not be silenced as terminal.
+    surface = {"lifecycle": [
+        {"state": "RedeemPending", "entryFunctions": ["requestRedeem"],
+         "exitFunctions": []},
+        {"state": "CancelRequested", "entryFunctions": ["requestCancel"],
+         "exitFunctions": []},
+        {"state": "Finalizing", "entryFunctions": ["beginFinalize"],
+         "exitFunctions": []},
+        {"state": "Maturing", "entryFunctions": ["startMaturing"],
+         "exitFunctions": []},
+        {"state": "Settled", "entryFunctions": ["settle"], "exitFunctions": []},
+    ]}
+    res = run_lifecycle_review(surface)
+    by_state = {i["state"]: i for i in res["items"]}
+    for s in ("RedeemPending", "CancelRequested", "Finalizing", "Maturing"):
+        assert by_state[s]["hazard"] == "no-exit", s
+        assert by_state[s]["severity"] == "high", s
+    # ...but a genuine past-participle end state still classifies terminal.
+    assert by_state["Settled"]["hazard"] == "terminal-state"
+    assert by_state["Settled"]["severity"] == "informational"
+
+
+def test_lifecycle_non_iterable_collections_safe():
+    # Medium: a truthy non-iterable lifecycle / entry / exit must not crash.
+    assert run_lifecycle_review({"lifecycle": 5})["items"] == []
+    assert run_lifecycle_review(5)["items"] == []
+    surface = {"lifecycle": [
+        {"state": "Active", "entryFunctions": 7, "exitFunctions": None},
+    ]}
+    # entryFunctions=7 coerces to [] (not a crash); with no entry/exit → skipped.
+    assert run_lifecycle_review(surface)["items"] == []
+
+
+def test_lifecycle_entry_functions_as_string():
+    # Low: a bare-string entry/exit is one element, not char-iterated.
+    surface = {"lifecycle": [
+        {"state": "Active", "entryFunctions": "open", "exitFunctions": "close"},
+    ]}
+    item = run_lifecycle_review(surface)["items"][0]
+    assert item["entryFunctions"] == ["open"]
+    assert item["exitFunctions"] == ["close"]
+
+
+def test_lifecycle_words_matches_all_caps():
+    # Low: _words must also match all-caps tokens (PENDING), not return [].
+    from audit_core.phases.p4_manual_review.lifecycle_review import _words
+
+    assert "pending" in _words("PENDING")
+
+
+def test_lifecycle_state_count_counts_reviewed_only():
+    # Low: stateCount must count reviewed states, not raw entries (skipped
+    # non-dict / no-entry-no-exit entries must not inflate it).
+    surface = {"lifecycle": [
+        {"state": "Active", "entryFunctions": ["open"], "exitFunctions": ["close"]},
+        "not-a-dict",
+        {"state": "Empty"},  # no entry/exit → skipped
+    ]}
+    res = run_lifecycle_review(surface)
+    assert len(res["items"]) == 1
+    assert res["stateCount"] == 1
+
+
+# ── #1920 business-logic-review regressions ──────────────────────────────
+
+
+def test_business_logic_uncheckable_item_not_missing(tmp_path):
+    # High: a precondition made only of stopwords/operators ("amount > 0") is
+    # un-checkable, not missing — it must not mark the flow unenforced/high.
+    repo = _write_repo(tmp_path, """
+        contract Vault {
+            function deposit(uint256 amount) external {
+                totalShares += amount;
+                emit Deposited(msg.sender, amount);
+            }
+        }
+    """)
+    tm = {"flowSpecs": [{
+        "flow": "deposit",
+        "preconditions": ["amount > 0", "caller is the user"],
+        "events": ["Deposited"],
+    }]}
+    res = run_business_logic_review({}, threat_model=tm, repo=repo)
+    flow = next(i for i in res["items"] if i["category"] == "flow-conformance")
+    assert flow["status"] == "enforced"
+
+
+def test_business_logic_declared_but_unemitted_event_unenforced(tmp_path):
+    # Medium: a declared-but-never-emitted `event Settled(...)` must NOT satisfy
+    # the events layer (the bare `event` keyword used to match the declaration).
+    repo = _write_repo(tmp_path, """
+        contract Vault {
+            event Settled(address indexed who);
+            function doStuff() external { totalShares = 0; }
+        }
+    """)
+    # flow name maps to no function → global haystack, isolating the _EMIT_RE fix.
+    tm = {"flowSpecs": [{"flow": "settlementProcess", "events": ["Settled"]}]}
+    res = run_business_logic_review({}, threat_model=tm, repo=repo)
+    flow = next(i for i in res["items"] if i["category"] == "flow-conformance")
+    assert flow["status"] == "unenforced"
+
+
+def test_business_logic_scalar_layer_coerced(tmp_path):
+    # Medium: a layer supplied as a string must be one item, not char-iterated
+    # and then falsely counted enforced with zero checking.
+    repo = _write_repo(tmp_path, """
+        contract Vault {
+            function deposit(uint256 amount) external { totalShares += amount; }
+        }
+    """)
+    tm = {"flowSpecs": [{"flow": "deposit",
+                         "preconditions": "caller must be owner"}]}
+    res = run_business_logic_review({}, threat_model=tm, repo=repo)
+    flow = next(i for i in res["items"] if i["category"] == "flow-conformance")
+    assert flow["status"] == "unenforced"
+
+
+def test_business_logic_excludes_mock_sol(tmp_path):
+    # Medium: a mock's emit must not satisfy a production flow's events layer.
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "Vault.sol").write_text(
+        "contract Vault { function process(uint256 a) external "
+        "{ totalShares += a; } }")
+    mocks = src / "mocks"
+    mocks.mkdir()
+    (mocks / "MockVault.sol").write_text(
+        "contract MockVault { function stub() external "
+        "{ emit Deposited(msg.sender, 1); } }")
+    # flow name maps to no production function → global haystack; the mock's
+    # emit must be excluded so it can't satisfy the production events layer.
+    tm = {"flowSpecs": [{"flow": "deposit", "events": ["Deposited"]}]}
+    res = run_business_logic_review({}, threat_model=tm, repo=tmp_path)
+    flow = next(i for i in res["items"] if i["category"] == "flow-conformance")
+    assert flow["status"] == "unenforced"
+
+
+def test_business_logic_malformed_inputs_safe():
+    # Medium: truthy non-dict invariants / non-iterable categories / non-list
+    # drift must degrade cleanly rather than crash.
+    res = run_business_logic_review(
+        5, recon={"specDrift": 7}, threat_model={"specDriftFindings": 9})
+    assert res["items"] == []
+    res2 = run_business_logic_review({"accounting": 3, "authorization": "x"})
+    assert res2["items"] == []
+
+
+def test_business_logic_guard_locality(tmp_path):
+    # Low: a guard in an UNRELATED function must not satisfy a flow's
+    # precondition — per-function locality scopes the guard haystack.
+    repo = _write_repo(tmp_path, """
+        contract Vault {
+            address owner;
+            function deposit(uint256 amount) external {
+                totalShares += amount;
+            }
+            function setOwner(address who) external {
+                require(msg.sender == owner, "not owner");
+                owner = who;
+            }
+        }
+    """)
+    tm = {"flowSpecs": [{"flow": "deposit", "preconditions": ["caller is owner"]}]}
+    res = run_business_logic_review({}, threat_model=tm, repo=repo)
+    flow = next(i for i in res["items"] if i["category"] == "flow-conformance")
+    assert flow["status"] == "unenforced"
+
+
+def test_business_logic_gathers_nonstandard_dirs(tmp_path):
+    # Low: contracts outside the six hardcoded top-level dirs (a monorepo's
+    # packages/*/src) must still be scanned via the recursive glob.
+    pkg = tmp_path / "packages" / "vault" / "src"
+    pkg.mkdir(parents=True)
+    (pkg / "Vault.sol").write_text("""
+        contract Vault {
+            function deposit(uint256 amount) external {
+                require(msg.sender == owner, "no");
+                emit Deposited(msg.sender, amount);
+            }
+        }
+    """)
+    tm = {"flowSpecs": [{
+        "flow": "deposit",
+        "preconditions": ["caller is owner"],
+        "events": ["Deposited"],
+    }]}
+    res = run_business_logic_review({}, threat_model=tm, repo=tmp_path)
+    flows = [i for i in res["items"] if i["category"] == "flow-conformance"]
+    assert len(flows) == 1  # source found & the flow checked (not silently skipped)
+    assert flows[0]["status"] == "enforced"
+
+
+def test_business_logic_strip_comments_strips_string_literals():
+    # Low: identifier-looking tokens inside a string literal are prose, not code
+    # presence, so they must be stripped (code identifiers survive).
+    from audit_core.phases.p4_manual_review.business_logic_review import (
+        _strip_comments,
+    )
+
+    stripped = _strip_comments('require(amount > 0, "totalShares must grow");')
+    assert "totalShares" not in stripped
+    assert "require" in stripped
+
+
+def test_business_logic_drift_dedup_keeps_higher_severity():
+    # Low: when both sources report the same drift, keep the higher severity —
+    # a recon `low` must not shadow a threat-model `critical`.
+    recon = {"specDrift": [{"claim": "linear vesting", "actual": "cliff",
+                            "severity": "low"}]}
+    tm = {"specDriftFindings": [{"expected": "Linear Vesting", "actual": "cliff",
+                                 "severity": "critical"}]}
+    res = run_business_logic_review({}, recon=recon, threat_model=tm)
+    drift = [i for i in res["items"] if i["status"] == "drift"]
+    assert len(drift) == 1
+    assert drift[0]["severity"] == "critical"
+
+
+# ── #1920/#1921 adversarial re-review regressions ────────────────────────
+
+
+def test_business_logic_excludes_audit_output_scaffold(tmp_path):
+    # High (#1920): a phase-6 exploit scaffold `.sol` written under audit-output/
+    # must NOT be scanned as production source — its `emit Settled(...)` must not
+    # satisfy a production flow's events layer and mask a real spec gap.
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "Vault.sol").write_text(
+        "contract Vault { function settle(uint256 a) external "
+        "{ totalShares += a; } }")
+    scaffold = (
+        tmp_path / "audit-output" / "p6_exploit_development" / "chain-poc-scaffolds"
+    )
+    scaffold.mkdir(parents=True)
+    (scaffold / "ExploitChain_C1.sol").write_text(
+        "contract ExploitChain_C1 { function run() external "
+        "{ emit Settled(msg.sender); } }")
+    # flow name maps to no production function → global haystack; the scaffold's
+    # emit is the only `Settled` and must be excluded → the flow stays unenforced.
+    tm = {"flowSpecs": [{"flow": "settlementProcess", "events": ["Settled"]}]}
+    res = run_business_logic_review({}, threat_model=tm, repo=tmp_path)
+    flow = next(i for i in res["items"] if i["category"] == "flow-conformance")
+    assert flow["status"] == "unenforced"
+
+
+def test_gather_source_keeps_internal_libraries_excludes_root_lib(tmp_path):
+    # Medium (#1920): a production internal-library dir (src/libraries/FullMath.sol,
+    # Uniswap-style) must be gathered, while only a *top-level* Foundry lib/ deps
+    # dir is excluded.
+    from audit_core.phases.p4_manual_review.business_logic_review import (
+        _gather_source,
+    )
+
+    internal = tmp_path / "src" / "libraries"
+    internal.mkdir(parents=True)
+    (internal / "FullMath.sol").write_text(
+        "library FullMath { function mulDiv() internal { emit FullMathUsed(); } }")
+    dep = tmp_path / "lib" / "openzeppelin"
+    dep.mkdir(parents=True)
+    (dep / "Foo.sol").write_text(
+        "contract Foo { function bar() external { emit RootLibFoo(); } }")
+    gathered = _gather_source(tmp_path)
+    assert "FullMath" in gathered      # (a) src/libraries/ internal code kept
+    assert "RootLibFoo" not in gathered  # (b) top-level lib/ deps dir excluded
+
+
+def test_business_logic_invariant_related_non_list_safe():
+    # Low (#1920): a malformed non-list `related` (related: 5) must not crash —
+    # it coerces to [] via _as_list.
+    res = run_business_logic_review(
+        {"accounting": [{"description": "x", "related": 5}]})
+    inv = next(i for i in res["items"] if i["category"] == "accounting")
+    assert inv["enforcedAt"] == []
+
+
+def test_lifecycle_words_splits_camel_after_allcaps_run():
+    # Low (#1921): the greedy [A-Z]{3,} must not steal the leading capital of a
+    # following CamelCase word — OFTReceive → {oft, receive}, not {oftr, eceive}.
+    from audit_core.phases.p4_manual_review.lifecycle_review import _words
+
+    assert _words("OFTReceive") == {"oft", "receive"}
+    # ...and a genuine all-caps token still resolves whole.
+    assert _words("PENDING") == {"pending"}
+
+
+def test_lifecycle_redeem_queue_not_terminal():
+    # Low (#1921): a RedeemQueue state (terminal `redeem` stem + `queue` marker)
+    # is still in-progress — entry-only must stay no-exit/high, not be silenced
+    # as terminal/informational.
+    surface = {"lifecycle": [
+        {"state": "RedeemQueue", "entryFunctions": ["requestRedeem"],
+         "exitFunctions": []},
+        {"state": "Redeemed", "entryFunctions": ["finalizeRedeem"],
+         "exitFunctions": []},
+    ]}
+    res = run_lifecycle_review(surface)
+    by_state = {i["state"]: i for i in res["items"]}
+    assert by_state["RedeemQueue"]["hazard"] == "no-exit"
+    assert by_state["RedeemQueue"]["severity"] == "high"
+    # ...but a genuine past-participle end state is not newly declassified.
+    assert by_state["Redeemed"]["hazard"] == "terminal-state"
+    assert by_state["Redeemed"]["severity"] == "informational"
