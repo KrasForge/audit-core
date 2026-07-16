@@ -7361,6 +7361,11 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help="Extra directories to scan for result files (repeatable)",
     )
     p_tr.add_argument(
+        "--skip-tools", action="store_true",
+        help="Do not run the baseline Foundry invariant campaign (forge test); "
+             "collect only pre-existing result files",
+    )
+    p_tr.add_argument(
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )

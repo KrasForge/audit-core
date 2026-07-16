@@ -11,10 +11,12 @@ Run Phase 5 dynamic analysis on the target using the **audit-core** MCP tools, d
 1. `test_prep` — analyze the existing suite, discover invariants, scaffold differential tests.
 2. `gen_invariants` — emit a **runnable** Foundry invariant suite seeded from the protocol's real actors, functions, and discovered invariants (from `p1`/`p2` artifacts). Written under `<repo>/test/audit-core/`.
 3. `test_workspace` — handler scaffolds, fuzz campaigns, and adversarial mocks (fee-on-transfer, rebasing, callback, weird-decimal tokens).
-4. Run **all three** technique families (not one) — each tool no-ops with a `skippedReason` when its binary is absent, so a family is only skipped when the whole toolchain is missing (which the Phase-0 pre-flight should have installed):
-   - **fuzzing** → echidna / medusa via the workspace
+4. Run **all three** technique families (not one) — each tool no-ops with a `skippedReason` when its binary is absent, so a family is only skipped when its whole toolchain is missing (which the Phase-0 pre-flight should have installed):
+   - **fuzzing** → the generated suite runs under **Foundry's built-in invariant fuzzer** (`forge test`) as the always-available **baseline** property-fuzzing campaign — it needs only `forge`, none of echidna/medusa/halmos. `echidna` / `medusa` layer on the same handler set for deeper campaigns *when their binaries are present*.
    - **symbolic / formal** → `halmos_check`, `smtcheck`, `certora_prep`, `scribble_arm`, `formal_verify`
    - **robustness** → `mutation_test`, `gas_dos_test`, `fork_test`, `incentive_sim`
-5. `test_results` — aggregate invariant violations, coverage delta, and dynamically-confirmed findings.
+5. `test_results` — **runs the baseline Foundry invariant campaign** (when the target is a Foundry project and `forge` is on PATH) and aggregates invariant violations, coverage delta, and dynamically-confirmed findings.
 
 Read `test-prep.json`, `test-workspace.json`, `test-results.json`. Report the invariant violations found (with the breaking sequence), coverage gaps, and any dynamically-confirmed findings, plus which technique families ran vs. skipped for a missing binary. Carry confirmed issues into exploit development (`/exploit`).
+
+**Do not report "no property-fuzzing campaign" merely because Echidna/Medusa/Halmos are absent.** Foundry's own invariant fuzzer is the baseline campaign and runs on `forge` alone; the missing tools degrade only the *enhancement* campaigns. Only when `forge` itself is absent, or the target is not a Foundry project (so `forge test` cannot compile the suite), is the suite genuinely a scaffold for the team to run.
