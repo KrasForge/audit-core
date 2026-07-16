@@ -43,16 +43,18 @@ Then use the slash commands:
 Each per-phase command starts with `set_phase("pN")` so only that phase's tools
 are visible; `/audit` orchestrates the whole sequence.
 
-**Start every audit from the engagement source.** Before scoping, get the
+**Start every audit from the engagement source.** An audit begins from a
 **bounty competition link** (the contest/bounty page on Cantina / Code4rena /
-Sherlock / Immunefi / CodeHawks) and then, *if available*, the **GitHub repo
-link** — fetch the competition page (the `fetch` / web-search MCP servers) to
-read the in-scope repository and clone it. Record both with the Phase-0.0
-`engagement_source` tool (CLI `engagement-source`): it detects the platform from
-the URL and writes a `source` block into `scope.json` (the repo link is
-optional — omit it when the page exposes none yet). `scope_recon` preserves that
-block, and `intake` surfaces both URLs in its questionnaire, so the provenance of
-*how* the target was found travels with the audit.
+Sherlock / Immunefi / CodeHawks), a **GitHub repo link**, or both — so
+`/audit` (and `/scope`) accept `<competition-link>`, `<github-link>`, or
+`<competition-link> <github-link>`. Given only a competition link, fetch the
+page (the `fetch` / web-search MCP servers) to read the in-scope repository and
+clone it; given only a repo link, clone it directly. Record what you have with
+the Phase-0.0 `engagement_source` tool (CLI `engagement-source`) — at least one
+link is required: it detects the platform from the competition URL and writes a
+`source` block into `scope.json`. `scope_recon` preserves that block, and
+`intake` surfaces both URLs in its questionnaire, so the provenance of *how* the
+target was found travels with the audit.
 
 **Cross-cutting commands** (not tied to one phase):
 

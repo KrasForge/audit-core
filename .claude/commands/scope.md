@@ -1,14 +1,19 @@
 ---
-description: Phase 0 — scope a target repo (framework, contracts, upgrade model, provenance) via audit-core
-argument-hint: <path-to-target-repo>
+description: Phase 0 — scope a target from a bounty competition link and/or a GitHub repo link via audit-core
+argument-hint: <competition-link | github-link> [github-link]
 ---
 
-Scope the target repo for a smart-contract audit using the **audit-core** MCP tools, delegating the scope/provenance judgement to the `scope-analyst` subagent.
+Scope the target for a smart-contract audit using the **audit-core** MCP tools, delegating the scope/provenance judgement to the `scope-analyst` subagent.
 
-**Target repo:** $ARGUMENTS (ask if empty). Output: `audit-output/p0_scoping/`.
+**Arguments:** $ARGUMENTS (ask if empty). Output: `audit-output/p0_scoping/`.
 
 0. `set_phase("p0")` — narrow the tool surface to this phase.
-0.0 **Establish the engagement source first.** Get the **bounty competition link** (the contest/bounty page on Cantina / Code4rena / Sherlock / Immunefi / CodeHawks). If `$ARGUMENTS` is a competition URL rather than a local path, treat it as this link. Then resolve the **GitHub repo link** *if available* — fetch the competition page (the `fetch` / web-search MCP tools) and read the in-scope repository from it; clone it to get the local target. Record both with `engagement_source(repo, competition_url=…, repo_url=…)` — it detects the platform and writes a `source` block into `scope.json`. `repo_url` is optional ("if available"); omit it when the page exposes no repo yet.
+0.0 **Establish the engagement source first.** Classify each argument and establish the target:
+   - a **competition link** (host `cantina.xyz` / `code4rena.com` / `sherlock.xyz` / `immunefi.com` / `codehawks.cyfrin.io` / …) → fetch the page (`fetch` / web-search MCP tools) to read the in-scope repository and clone it; `competition_url` = the link, `repo_url` = the resolved repo (omit if none exposed yet);
+   - a **`github.com` link** → clone it directly; `repo_url` = the link, `competition_url` empty;
+   - **both** → use each directly (still read the competition page for scope/severity context). A local path is accepted for either.
+
+   Then `engagement_source(repo, competition_url=…, repo_url=…)` — at least one link is required — detects the platform and writes a `source` block into `scope.json`.
 1. `scope_recon` — framework, contracts, dependencies, upgrade model (preserves the `source` block recorded in 0.0).
 2. `provenance_check` — commit integrity, submodules, build reproducibility.
 3. `target_profile` — protocol type, attacker objectives, in/out-of-scope selection.

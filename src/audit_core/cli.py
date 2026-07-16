@@ -454,9 +454,13 @@ def _cmd_engagement_source(args: argparse.Namespace) -> None:
 
     _, p0 = _p0_dir(args)
     scope = _p0_load(args, args.scope, "scope.json", "scope.json")
-    scope = run_engagement_source(
-        scope, args.competition_url, args.repo_url or "", output_dir=p0,
-    )
+    try:
+        scope = run_engagement_source(
+            scope, args.competition_url or "", args.repo_url or "",
+            output_dir=p0,
+        )
+    except ValueError as exc:
+        sys.exit(f"error: {exc}")
     out_path = p0 / "scope.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
     _emit(out_path, scope, markdown=getattr(args, "markdown", False))
@@ -5683,14 +5687,14 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help="Path to the target repository (the clone the scope lives under)",
     )
     p_es.add_argument(
-        "--competition-url", required=True, dest="competition_url",
+        "--competition-url", default=None, dest="competition_url",
         help="Bounty/contest competition page URL "
              "(Cantina/Code4rena/Sherlock/Immunefi/CodeHawks)",
     )
     p_es.add_argument(
         "--repo-url", default=None, dest="repo_url",
-        help="GitHub repository URL resolved from the competition page "
-             "(if available)",
+        help="GitHub repository URL (resolved from the competition page, or "
+             "supplied directly)",
     )
     p_es.add_argument("--scope", type=Path, default=None)
     p_es.add_argument(

@@ -155,6 +155,31 @@ def test_run_engagement_source_returns_merged_dict() -> None:
     assert merged["source"]["platform"] == "immunefi"
 
 
+def test_run_engagement_source_repo_only() -> None:
+    # /audit <github-link> — no competition page, just a repo
+    merged = run_engagement_source({}, "", "https://github.com/O/R")
+    assert merged["source"]["competitionUrl"] == ""
+    assert merged["source"]["platform"] == ""
+    assert merged["source"]["repositoryUrl"] == "https://github.com/O/R"
+    assert merged["target"]["repository"] == "https://github.com/O/R"
+
+
+def test_run_engagement_source_competition_only() -> None:
+    # /audit <competition-link> — repo resolved later, left empty for now
+    merged = run_engagement_source({}, "https://cantina.xyz/x", "")
+    assert merged["source"]["platform"] == "cantina"
+    assert merged["source"]["repositoryUrl"] == ""
+
+
+def test_run_engagement_source_requires_at_least_one_link() -> None:
+    import pytest
+
+    with pytest.raises(ValueError):
+        run_engagement_source({}, "", "")
+    with pytest.raises(ValueError):
+        run_engagement_source({}, "   ", None)  # type: ignore[arg-type]
+
+
 # ── scope_recon preserves the source block ──────────────────────────────────
 
 
@@ -229,6 +254,32 @@ def test_cli_engagement_source_writes_scope(tmp_path: Path, capsys) -> None:
     assert data["source"]["repositoryUrl"] == "https://github.com/Owner/Repo"
 
 
+def test_cli_engagement_source_repo_only(tmp_path: Path, capsys) -> None:
+    # /audit <github-link>: --competition-url omitted, only --repo-url
+    _write(tmp_path / "foundry.toml", "[profile.default]\n")
+    parser = build_parser()
+    args = parser.parse_args([
+        "engagement-source", str(tmp_path),
+        "--repo-url", "https://github.com/Owner/Repo",
+    ])
+    args.func(args)
+    capsys.readouterr()
+    data = json.loads(
+        (tmp_path / "audit-output" / "p0_scoping" / "scope.json").read_text())
+    assert data["source"]["repositoryUrl"] == "https://github.com/Owner/Repo"
+    assert data["source"]["competitionUrl"] == ""
+
+
+def test_cli_engagement_source_requires_a_link(tmp_path: Path) -> None:
+    import pytest
+
+    _write(tmp_path / "foundry.toml", "[profile.default]\n")
+    parser = build_parser()
+    args = parser.parse_args(["engagement-source", str(tmp_path)])
+    with pytest.raises(SystemExit):
+        args.func(args)
+
+
 def test_cli_alias_es_is_registered() -> None:
     from audit_core.cli import _subparser_action
 
@@ -253,6 +304,18 @@ def test_mcp_engagement_source_tool(tmp_path: Path) -> None:
     assert data["source"]["repositoryUrl"] == "https://github.com/O/R"
     scope_path = tmp_path / "audit-output" / "p0_scoping" / "scope.json"
     assert scope_path.exists()
+
+
+def test_mcp_engagement_source_repo_only(tmp_path: Path) -> None:
+    # /audit <github-link> via MCP: competition_url omitted entirely
+    result = asyncio.run(mcp.call_tool("engagement_source", {
+        "repo": str(tmp_path),
+        "repo_url": "https://github.com/O/R",
+    }))
+    data = json.loads(result[0].text)
+    assert data["source"]["repositoryUrl"] == "https://github.com/O/R"
+    assert data["source"]["competitionUrl"] == ""
+    assert data["source"]["platform"] == ""
 
 
 def test_mcp_tool_registered_and_grouped_p0() -> None:

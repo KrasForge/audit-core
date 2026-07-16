@@ -167,10 +167,17 @@ def run_engagement_source(
 ) -> dict:
     """Phase 0.0 entry point — record the engagement source into ``scope``.
 
+    Accepts any of the three invocation shapes — a competition link, a repo
+    link, or both — but requires at least one (``ValueError`` otherwise).
+
     ``output_dir`` is accepted for signature parity with the sibling p0
     ``run_*`` entrypoints (the caller persists ``scope.json`` into it); this
     function computes the merged dict in memory and writes nothing.
     """
+    if not _as_str(competition_url) and not _as_str(repo_url):
+        raise ValueError(
+            "engagement_source needs at least a competition URL or a repo URL",
+        )
     _log("recording engagement source (bounty competition → repo link)")
     merged = record_engagement_source(scope, competition_url, repo_url)
     source = merged.get("source", {})

@@ -40,12 +40,13 @@ itself, not prior artifacts:
 
 The ordered approach, from repository facts outward to the signed engagement boundary:
 
-1. **Engagement source** — `engagement_source` records where the audit *came from*: the bounty
+1. **Engagement source** — `engagement_source` records where the audit *came from*: a bounty
    competition link (the contest/bounty page on Cantina / Code4rena / Sherlock / Immunefi /
-   CodeHawks) and, *if available*, the GitHub repo link resolved from it. It detects the platform
-   from the URL and writes a `source` block into `scope.json` (the agent fetches the competition
-   page — the framework makes no network calls — and clones the repo). Run it first; the repo link
-   is optional and back-fills `target.repository` only when the page exposes one.
+   CodeHawks), a GitHub repo link, or both (at least one is required). It detects the platform from
+   the competition URL and writes a `source` block into `scope.json` (the agent fetches the
+   competition page — the framework makes no network calls — to resolve and clone the repo, or
+   clones a directly-supplied repo link). Run it first; it back-fills `target.repository` from the
+   resolved link when the repo isn't otherwise known.
 2. **Scope recon** — `scope_recon` auto-populates `scope.json`: git metadata (credentials
    redacted), framework detection from config files, the in-scope source listing, dependencies
    from package manifests, and previous-audit / known-issue detection. Preserves the `source` block
