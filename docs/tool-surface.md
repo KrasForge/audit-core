@@ -8,10 +8,10 @@ The surface is large by design; **don't enumerate it, pick by phase.**
 
 | Surface | Handle | Size | Driven by |
 |---|---|---|---|
-| CLI | `audit-core <subcommand>` | **201 core subcommands** (354 with the 11 packs; 473 counting dash-aliases + packs) | humans, CI, `subprocess` |
-| MCP | `mcp__audit-core__<tool>` | **199 tools** | an LLM agent (Claude Code) |
+| CLI | `audit-core <subcommand>` | **202 core subcommands** (355 with the 11 packs; 477 counting dash-aliases + packs) | humans, CI, `subprocess` |
+| MCP | `mcp__audit-core__<tool>` | **200 tools** | an LLM agent (Claude Code) |
 
-The two headline counts (`201 CLI subcommands`, `199 MCP tools`) are not
+The two headline counts (`202 CLI subcommands`, `200 MCP tools`) are not
 hand-maintained — `tests/test_readme_counts.py` recomputes them by introspecting
 the registered surface and fails CI if the README/AGENTS numbers drift.
 
@@ -66,7 +66,7 @@ Subcommand families:
   `solana-exploit-gen`, `solana-dynamic`, `ton-misti`, `rust-wasm-clippy`, …).
   Packs are registered by `_register_language_packs` and are excluded from the
   "192 core" count (`build_parser(include_packs=False)`); with the 11 packs the
-  surface is **354 subcommands**. See [ecosystem-packs.md](ecosystem-packs.md).
+  surface is **355 subcommands**. See [ecosystem-packs.md](ecosystem-packs.md).
 
 Redaction is a **module** (`audit_core.redact`), not a subcommand — it is applied
 automatically by the renderer and is available to any outward-facing path.
@@ -76,7 +76,7 @@ automatically by the renderer and is available to any outward-facing path.
 ## The MCP server
 
 `audit-core-mcp` (or `python -m audit_core.mcp_server`) is a FastMCP server that
-registers **199 tools** named `mcp__audit-core__*`, one per CLI subcommand,
+registers **200 tools** named `mcp__audit-core__*`, one per CLI subcommand,
 calling the same orchestrator functions. Start it with an output dir and,
 optionally, pre-gated / pre-terse:
 
@@ -231,8 +231,8 @@ two guard tests:
   registries and fails if any `*-scan` subcommand lacks its `*_scan` MCP tool (or
   vice versa) — CLI names are dash-cased, MCP names snake-cased, normalized before
   comparison. This is the guard that catches a scan added on one side only.
-- **`tests/test_readme_counts.py`** holds the README/AGENTS `201 CLI subcommands`
-  / `199 MCP tools` headline numbers to the introspected surface.
+- **`tests/test_readme_counts.py`** holds the README/AGENTS `202 CLI subcommands`
+  / `200 MCP tools` headline numbers to the introspected surface.
 
 Because both counters introspect what is actually registered (not source
 literals), table-driven registration can't make the docs understate the surface.

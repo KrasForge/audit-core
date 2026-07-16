@@ -2064,6 +2064,46 @@ class Invariants(_Artefact):
     economic: list[InvariantEntry] = field(default_factory=list)
 
 
+# ── expected-policies.json ──────────────────────────────────────────────────
+#
+# The hardest bug class is code that is internally consistent and plausible but
+# wrong relative to *intent* — the reward is distributed on the wrong basis, the
+# loss allocated to the wrong party, the fee routed to the wrong sink. A detector
+# finds smells; a careful reader finds missing checks; neither finds an
+# implementation that faithfully realises the *wrong policy*. The only handle on
+# it is the intent the developers wrote down (NatSpec, docs, inline TODOs). This
+# artefact reconstructs that intent as a structured, function-keyed list of
+# *expected policies* so the p4 spec-conformance lane can diff each one against
+# the implementation. (#1979)
+
+
+@dataclass
+class ExpectedPolicy:
+    id: str = ""
+    # natspec | doc | comment-todo — where the intent statement was found.
+    source: str = ""
+    # file:line, or a bare function name when the source is project-level prose.
+    locus: str = ""
+    function: str = ""       # the function the policy governs, when identifiable
+    statement: str = ""      # the intended behaviour, in the authors' own words
+    # reward-basis | loss-allocation | fee-routing | access-intent | behavioral —
+    # the first three (and any statement naming value) are value-affecting, where a
+    # divergence between intent and code is a fund-loss bug, so they are surfaced
+    # first.
+    category: str = "behavioral"
+    valueAffecting: bool = False
+    checkHint: str = ""      # what the reviewer should verify against the code
+
+
+@dataclass
+class ExpectedPolicies(_Artefact):
+    status: str = "planned"          # planned | run
+    policyCount: int = 0
+    valueAffectingCount: int = 0
+    policies: list[ExpectedPolicy] = field(default_factory=list)
+    notes: str = ""
+
+
 # ── static-analysis.json ──────────────────────────────────────────────────
 
 @dataclass

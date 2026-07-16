@@ -1334,6 +1334,41 @@ async def adversary_hypotheses(
 
 
 @mcp.tool()
+async def expected_policies(
+    repo: str,
+    output_dir: str | None = None,
+    skip_tools: bool = False,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 2.4 — Reconstruct the intended policy from NatSpec + docs into checkable expectations.
+
+    The hardest bug class is code that is internally consistent but wrong relative
+    to *intent* — reward distributed on the wrong basis, loss allocated to the
+    wrong party, fee routed to the wrong sink (LEND H-12/H-17, Karak F-002). No
+    detector smell to trip on; the only handle is the intent the developers wrote
+    down. This reconstructs a structured, function-keyed catalog of *expected
+    policies* from NatSpec, README/docs prose, and requirement comments —
+    value-affecting ones (reward basis, loss allocation, fee routing, access
+    intent) first — so the p4 spec-conformance lane can locate each policy's
+    implementation and diff it. Deterministic extraction; the conformance
+    judgement is the review lane's. Writes p2_threat_modeling/expected-policies.json. (#1979)
+    """
+    from audit_core.phases.p2_threat_modeling.expected_policies import (
+        run_expected_policies,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p2 = o / "p2_threat_modeling"
+    result = run_expected_policies(
+        r,
+        fingerprint=_upstream(o, "p1_fingerprinting", "fingerprint.json") or None,
+        output_dir=p2,
+        skip_tools=skip_tools,
+    )
+    return await _write_and_return(p2 / "expected-policies.json", result, ctx)
+
+
+@mcp.tool()
 async def review_planning(
     repo: str,
     output_dir: str | None = None,
@@ -4292,6 +4327,7 @@ _ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
     "threat-model.json": ("p2_threat_modeling", "Threat model: trust boundaries, risk clusters, hypotheses"),
     "invariants.json": ("p2_threat_modeling", "Invariants: accounting, auth, lifecycle, economic"),
     "adversary-hypotheses.json": ("p2_threat_modeling", "Adversary hypotheses (class 22.3/22.6/22.8): collusion, sybil, principal-agent candidate strategies"),
+    "expected-policies.json": ("p2_threat_modeling", "Expected policies: intended behaviours reconstructed from NatSpec/docs/comments, value-affecting first, for the p4 spec-conformance diff (#1979)"),
     "vm-semantic-diff.json": ("p2_threat_modeling", "VM semantic diff: cross-chain mismatch analysis"),
     "message-lifecycle.json": ("p2_threat_modeling", "Message lifecycle: state machine, replay classes, edge cases"),
     "config-interactions.json": ("p2_threat_modeling", "Config interactions: surfaces, scenarios, suspicious transitions"),

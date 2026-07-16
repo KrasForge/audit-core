@@ -107,8 +107,8 @@ slash commands intentionally name only the load-bearing tools.
 
 ## Working with the tool surface
 
-- **199 MCP tools + 201 core CLI subcommands** (plus per-ecosystem pack
-  subcommands; 354 counting packs). Pick the *phase* by where you are, then within
+- **200 MCP tools + 202 core CLI subcommands** (plus per-ecosystem pack
+  subcommands; 355 counting packs). Pick the *phase* by where you are, then within
   that phase run the **full applicable surface** — don't hand-pick a favourite few.
   Every source-level detector is a `*_scan` MCP tool / `*-scan` CLI subcommand
   that folds into `p3_automated_triage/static-analysis.json`; `scan_all` runs

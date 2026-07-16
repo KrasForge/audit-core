@@ -2277,6 +2277,33 @@ def _cmd_adversary_hypotheses(args: argparse.Namespace) -> None:
     )
 
 
+def _cmd_expected_policies(args: argparse.Namespace) -> None:
+    from audit_core.phases.p2_threat_modeling.expected_policies import (
+        run_expected_policies,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    fp_dir = output_dir / "p1_fingerprinting"
+    tm_dir = output_dir / "p2_threat_modeling"
+    fingerprint = _load_json(
+        args.fingerprint, fp_dir / "fingerprint.json", None, "fingerprint.json",
+    )
+    result = run_expected_policies(
+        repo,
+        fingerprint=fingerprint or None,
+        output_dir=tm_dir,
+        skip_tools=getattr(args, "skip_tools", False),
+    )
+    tm_dir.mkdir(parents=True, exist_ok=True)
+    _emit(
+        tm_dir / "expected-policies.json", result,
+        markdown=getattr(args, "markdown", False),
+    )
+
+
 def _cmd_threat_outputs(args: argparse.Namespace) -> None:
     from audit_core.phases.p2_threat_modeling.threat_outputs import (
         run_threat_outputs,
@@ -6672,6 +6699,23 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_ah.set_defaults(func=_cmd_adversary_hypotheses)
+
+    # ── 2.4 expected-policies ─────────────────────────────────────────
+    p_ep = sub.add_parser(
+        "expected-policies",
+        aliases=["exp-pol"],
+        help="Phase 2.4 — reconstruct intended policy from NatSpec/docs/comments "
+             "into checkable expectations → expected-policies.json",
+    )
+    p_ep.add_argument("repo", type=Path, help="Path to the target repository")
+    p_ep.add_argument("--fingerprint", type=Path, default=None)
+    p_ep.add_argument("--skip-tools", action="store_true", dest="skip_tools")
+    p_ep.add_argument("--markdown", action="store_true")
+    p_ep.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_ep.set_defaults(func=_cmd_expected_policies)
 
     # ── 2.4 threat-outputs ────────────────────────────────────────────
     p_to = sub.add_parser(
