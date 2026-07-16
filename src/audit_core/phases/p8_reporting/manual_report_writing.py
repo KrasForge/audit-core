@@ -436,6 +436,32 @@ def annotate_disputes(
 # ── 8C.7  Chained Exploits ───────────────────────────────────────────────
 
 
+def _chain_escalates(chain: dict) -> bool:
+    """True when a chain is a real capability→impact escalation, not co-located.
+
+    Phase 6.7 emits a chain even when its constituents merely share state without
+    the chain manufacturing severity — its own ``rationale`` says so ("co-located
+    findings sharing state; no capability→impact escalation" or "held at max member
+    severity, not escalated"). Such a "chain" is not a chain (a passkey flag →
+    floating pragma is not an attack path); surfacing it inflates the report and
+    lowers signal. Treat the builder's own verdict as authoritative: a rationale
+    that marks non-escalation is dropped, and a chain whose combined severity does
+    not exceed its members' is likewise not a real chain. (#1967)
+    """
+    rationale = str(chain.get("rationale") or "").lower()
+    if "no capability" in rationale or "not escalated" in rationale:
+        return False
+    # Structural backstop when the rationale is absent/rewritten: a chain must have
+    # both an enabler and an extractor to be a capability→impact path.
+    roles = {
+        str(s.get("role") or "").lower()
+        for s in (chain.get("steps") or []) if isinstance(s, dict)
+    }
+    if roles and not ({"enabler"} & roles and {"extractor"} & roles):
+        return False
+    return True
+
+
 def build_chained_exploits(exploit_chains: dict | None) -> list[dict]:
     """8C.7 — fold Phase 6.7's multi-step exploit chains into the report.
 
@@ -443,15 +469,25 @@ def build_chained_exploits(exploit_chains: dict | None) -> list[dict]:
     ``exploit-chains.json`` — frequently the highest-severity narrative in an
     audit (individually-medium findings that compose into a Critical) — but report
     writing never loaded that artifact, so the composed-exploit story silently
-    never reached ``report.json`` (#1278). Carry each chain through verbatim so the
-    "Chained exploits" section mirrors what p6.7 built. An absent, empty, or
-    malformed payload degrades to an empty section (a clean no-op).
+    never reached ``report.json`` (#1278). Carry each *real* chain through so the
+    "Chained exploits" section mirrors what p6.7 built, but drop co-located
+    "chains" the builder itself flagged as non-escalating so a no-op like
+    "passkey flag → floating pragma" never inflates the report (#1967). An absent,
+    empty, or malformed payload degrades to an empty section (a clean no-op).
     """
     chains = (exploit_chains or {}).get("chains") or []
     if not isinstance(chains, list):
         return []
-    surfaced = [c for c in chains if isinstance(c, dict)]
-    _log(f"folded {len(surfaced)} exploit chain(s) into the report")
+    surfaced = [
+        c for c in chains if isinstance(c, dict) and _chain_escalates(c)
+    ]
+    dropped = sum(
+        1 for c in chains if isinstance(c, dict) and not _chain_escalates(c)
+    )
+    _log(
+        f"folded {len(surfaced)} exploit chain(s) into the report"
+        + (f"; dropped {dropped} non-escalating (co-located) chain(s)" if dropped else "")
+    )
     return surfaced
 
 
@@ -641,6 +677,34 @@ def merge_report(existing: dict | None, rebuilt: dict) -> dict:
         if k not in out:
             out[k] = v
     return out
+
+
+def finalize_report_hygiene(
+    report: dict,
+    repo: Path | str | None = None,
+    output_dir: Path | str | None = None,
+) -> dict:
+    """Scrub the assembled report before it is written outward-facing. (#1967)
+
+    Two passes, in order:
+
+    1. **Relativize machine-local paths** — strip the target-repo / audit-output
+       absolute prefixes (and collapse any residual home dir) so the report is
+       portable and no local username leaks. Covers the ``/home/<user>/…`` paths
+       the secrets-only redaction guard does not.
+    2. **Redact secrets** — run the whole object through the redaction guard so a
+       private key / mnemonic / API-key-bearing RPC URL pulled from an upstream
+       artefact never ships in the report (CLAUDE.md "Before sharing anything
+       outward").
+
+    A no-op on a clean, already-relative report.
+    """
+    from audit_core.redact import redact_obj, relativize_paths
+
+    roots = [str(p) for p in (output_dir, repo) if p]
+    scrubbed = relativize_paths(report, roots)
+    scrubbed = redact_obj(scrubbed)
+    return scrubbed if isinstance(scrubbed, dict) else report
 
 
 def run_manual_report_writing(

@@ -9,6 +9,7 @@ from audit_core.phases.p1_fingerprinting.surface_scan import (
     _classify_rs_files,
     _classify_sol_files,
     _count_nsloc_native,
+    _derive_system_class,
     _find_source_root,
     _scan_soroban_content,
     _scan_source_content,
@@ -173,6 +174,47 @@ def test_real_vault_still_detected_with_conversion_interface(tmp_path: Path) -> 
     )
     categories, _, _, _ = _scan_source_content([sol])
     assert "vault-erc4626" in categories
+
+
+def test_derive_system_class_smart_account_wallet(tmp_path: Path) -> None:
+    # #1966: a positive, code-derived system class from the interfaces/mixins the
+    # target implements — the report can say what it IS (an ERC-4337 wallet), not
+    # just the DeFi keyword buckets.
+    sol = tmp_path / "CoinbaseSmartWallet.sol"
+    sol.write_text(
+        "import {UUPSUpgradeable} from 'openzeppelin/UUPSUpgradeable.sol';\n"
+        "contract CoinbaseSmartWallet is MultiOwnable, UUPSUpgradeable, ERC1271 {\n"
+        "    function validateUserOp(UserOperation calldata userOp) external {}\n"
+        "    function isValidSignature(bytes32 h, bytes calldata s) external {}\n"
+        "    function _authorizeUpgrade(address) internal override {}\n"
+        "    function verifyWebAuthn() internal {}\n"
+        "}\n"
+    )
+    label = _derive_system_class([sol])
+    assert label.startswith("ERC-4337 smart-account wallet")
+    assert "MultiOwnable" in label
+    assert "ERC-1271 signatures" in label
+    assert "UUPS-upgradeable" in label
+    assert "vault" not in label.lower()
+
+
+def test_derive_system_class_empty_for_plain_contract(tmp_path: Path) -> None:
+    sol = tmp_path / "Plain.sol"
+    sol.write_text("contract Plain { function foo() external {} }\n")
+    assert _derive_system_class([sol]) == ""
+
+
+def test_derive_system_class_populates_composition_model(tmp_path: Path) -> None:
+    # end-to-end: run_surface_scan sets fp.compositionModel from the derivation.
+    _write(
+        tmp_path / "src" / "Wallet.sol",
+        "contract Wallet is MultiOwnable {\n"
+        "    function validateUserOp(UserOperation calldata op) external {}\n"
+        "    function isValidSignature(bytes32 h, bytes calldata s) external {}\n"
+        "}\n",
+    )
+    fp = run_surface_scan(tmp_path, {}, {}, skip_tools=True)
+    assert "ERC-4337 smart-account wallet" in fp.compositionModel
 
 
 def test_scan_detects_upgrade_patterns(tmp_path: Path) -> None:

@@ -220,11 +220,71 @@ def assign_finding_ids(
 # ── 8A.3  Finding Template Pre-Fill ─────────────────────────────────────
 
 
+def _source_locations(manual_findings: dict | None) -> dict[str, str]:
+    """Map each p4 finding id → its ``file:line`` source location. (#1967)
+
+    The p4 ``findings.json`` is the only artefact carrying the *source* location
+    of a manual finding (``file``/``line``); it is dropped at p6 (candidates keep
+    only a ``sourceId`` back-ref). A report finding rejoins its source location
+    through that back-ref so "Affected Code" points at ``src/…:line`` rather than
+    the generated PoC scaffold.
+    """
+    out: dict[str, str] = {}
+    for mf in (manual_findings or {}).get("findings") or []:
+        if not isinstance(mf, dict):
+            continue
+        fid = str(mf.get("id") or mf.get("findingId") or "")
+        file = str(mf.get("file") or "").strip()
+        if not fid or not file:
+            continue
+        line = mf.get("line") or 0
+        out[fid] = f"{file}:{line}" if line else file
+    return out
+
+
+def _attack_scenarios(validated_findings: dict | None) -> dict[str, str]:
+    """Map each finding id → a real, code-derived attack-scenario narrative. (#1966)
+
+    Built from the p6 validated finding's actual exploit mechanism — the ordered
+    ``callSequence`` (the steps the attacker runs) or, absent that, the red-team
+    reasoning — so "Attack Scenario" describes the finding's real attack instead
+    of a templated threat-model string. Keyed by the validated finding's id AND
+    its sourceId back-ref so a triaged/report finding resolves it either way.
+    """
+    out: dict[str, str] = {}
+    for vf in (validated_findings or {}).get("findings") or []:
+        if not isinstance(vf, dict):
+            continue
+        seq = [str(s).strip() for s in (vf.get("callSequence") or []) if str(s).strip()]
+        if seq:
+            scenario = "Attacker call sequence: " + " → ".join(seq)
+        else:
+            scenario = str(vf.get("redTeamReason") or "").strip()
+        if not scenario:
+            continue
+        for key in (vf.get("id"), vf.get("sourceId")):
+            if key:
+                out.setdefault(str(key), scenario)
+    return out
+
+
 def prefill_finding_templates(
     triaged_findings: list[dict],
     id_mappings: list[FindingIdMapping],
+    source_locations: dict[str, str] | None = None,
+    attack_scenarios: dict[str, str] | None = None,
 ) -> list[PreFilledFinding]:
-    """8A.3 — Pre-populate report template fields from triaged findings."""
+    """8A.3 — Pre-populate report template fields from triaged findings.
+
+    ``source_locations`` maps an upstream finding id → its ``file:line`` source
+    location (from p4 ``findings.json``), used to set "Affected Code" to the real
+    source rather than the PoC scaffold path (#1967). ``attack_scenarios`` maps a
+    finding id → a real exploit narrative for "Attack Scenario", replacing the
+    templated threat-model strings that were non-sequiturs on most findings
+    (#1966).
+    """
+    source_locations = source_locations or {}
+    attack_scenarios = attack_scenarios or {}
     # Build id → assigned mapping
     id_to_assigned: dict[str, FindingIdMapping] = {}
     for m in id_mappings:
@@ -248,18 +308,37 @@ def prefill_finding_templates(
         )
 
         # TriagedFinding carries its PoC location in poc.file (a
-        # TriagedPoCInfo dict {file,command,expectedOutput}); there is no
-        # affectedCode field, so the nearest real source is poc.file.
+        # TriagedPoCInfo dict {file,command,expectedOutput}). That is the PoC
+        # scaffold, NOT where the bug lives — "Affected Code" must point at the
+        # source (file:line), resolved from p4 via the finding's back-refs
+        # (sourceId / id / mergedFrom). The PoC path stays in the `poc` field. Only
+        # if no source location is known does affectedCode fall back to a value the
+        # finding itself carries — never to the misleading scaffold path. (#1967)
         poc = f.get("poc")
         poc_file = poc.get("file", "") if isinstance(poc, dict) else (poc or "")
+        src_loc = (
+            source_locations.get(f.get("sourceId", ""))
+            or source_locations.get(fid)
+            or next(
+                (source_locations[m] for m in (f.get("mergedFrom") or [])
+                 if m in source_locations),
+                "",
+            )
+        )
 
-        # 7C.1 carries the scenario/precondition content in `assumptions` (a
-        # list); `conditions` (str) is a secondary carrier. Neither
-        # `attackScenario` nor `preconditions` exists on TriagedFinding.
-        assumptions = f.get("assumptions")
-        assumptions_text = (
-            "; ".join(str(a) for a in assumptions if a)
-            if isinstance(assumptions, list) else ""
+        # Attack Scenario must describe THIS finding's real attack, not borrow the
+        # p7 threat-model warning strings / env-assumptions that were joined to it
+        # by loose token overlap ("violates 'storage layout…'", "external
+        # dependency behaves as expected") — those are non-sequiturs on most
+        # findings. Bind it to the finding's own attackScenario, else the validated
+        # exploit narrative (call sequence / red-team reason) rejoined via the
+        # finding's ids, else nothing (the renderer suppresses an empty scenario).
+        # (#1966)
+        scenario = (
+            f.get("attackScenario")
+            or attack_scenarios.get(f.get("sourceId", ""))
+            or attack_scenarios.get(fid)
+            or ""
         )
 
         results.append(PreFilledFinding(
@@ -267,12 +346,10 @@ def prefill_finding_templates(
             title=f.get("title", ""),
             severity=sev,
             confidence=confidence,
-            affectedCode=f.get("affectedCode") or poc_file,
+            # Source location (file:line), NOT the PoC scaffold path. (#1967)
+            affectedCode=f.get("affectedCode") or src_loc,
             rootCause=f.get("rootCause", ""),
-            attackScenario=(
-                f.get("attackScenario") or assumptions_text
-                or f.get("conditions") or ""
-            ),
+            attackScenario=scenario,
             impact=f.get("impact", ""),
             poc=poc_file,
             # recommendation has no upstream source on TriagedFinding or
@@ -449,6 +526,7 @@ def run_automated_report_prep(
     *,
     output_dir: Path | None = None,
     report_date: str | None = None,
+    manual_findings: dict | None = None,
 ) -> ReportPrep:
     """Phase 8A orchestrator — run all automated report prep modules.
 
@@ -508,7 +586,15 @@ def run_automated_report_prep(
 
     # 8A.3
     _log("── 8A.3 Finding Template Pre-Fill ──")
-    pre_filled = prefill_finding_templates(findings, id_mappings)
+    # Source locations (file:line) rejoined from p4 findings.json so "Affected
+    # Code" points at the real source, not the PoC scaffold path (#1967); real
+    # exploit narratives from the validated findings so "Attack Scenario" is
+    # code-derived, not a templated threat-model non-sequitur (#1966).
+    source_locations = _source_locations(manual_findings)
+    attack_scenarios = _attack_scenarios(validated_findings)
+    pre_filled = prefill_finding_templates(
+        findings, id_mappings, source_locations, attack_scenarios,
+    )
 
     # 8A.4
     _log("── 8A.4 Platform Template Selection ──")

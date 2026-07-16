@@ -324,3 +324,56 @@ def contains_secret(text: str) -> bool:
     Useful for a fail-closed gate before publishing an artifact.
     """
     return isinstance(text, str) and redact(text) != text
+
+
+def _relativize(text: str, roots: list[str]) -> str:
+    """Strip any *roots* prefix from *text*, then collapse a leftover home dir.
+
+    ``roots`` are absolute directory prefixes (the target repo, the audit-output
+    dir); the longest matching prefix is removed so an in-repo path becomes
+    repo-relative. Any remaining ``/home/<user>/`` or ``/Users/<user>/`` prefix
+    (a machine-local path from another artefact) is collapsed to ``~/`` so no
+    real username leaks into outward-facing output.
+    """
+    for root in roots:
+        needle = root if root.endswith("/") else root + "/"
+        text = text.replace(needle, "")
+        # A bare reference to the root itself (no trailing slash) → "."
+        text = text.replace(root, ".") if text == root else text
+    text = _HOMEDIR_RE.sub("~/", text)
+    return text
+
+
+# ``/home/alice/…`` or ``/Users/alice/…`` — a machine-local absolute path whose
+# first segment leaks a username. Collapsed to ``~/`` in outward-facing output.
+_HOMEDIR_RE = re.compile(r"/(?:home|Users)/[^/\s]+/")
+
+
+def relativize_paths(obj: object, roots: list[str] | tuple[str, ...]) -> object:
+    """Recursively relativize machine-local absolute paths in *obj*. (#1967)
+
+    Strips the target-repo / audit-output prefixes so report paths are portable
+    (``src/Foo.sol:12`` not ``/home/alice/audit/targets/x/src/Foo.sol:12``) and
+    collapses any residual home directory, closing the path-leak that the
+    secrets-only :func:`redact_obj` does not cover. Non-empty *roots* only; a
+    scalar non-string leaf is returned unchanged.
+    """
+    # Longest root first so the most specific prefix wins (output dir usually
+    # nested under the repo). Blank roots are dropped so nothing maps "" away.
+    ordered = sorted((str(r) for r in roots if str(r)), key=len, reverse=True)
+    if not ordered:
+        # Still collapse a leaked home dir even with no known roots.
+        ordered = []
+
+    def _walk(node: object) -> object:
+        if isinstance(node, str):
+            return _relativize(node, ordered)
+        if isinstance(node, dict):
+            return {k: _walk(v) for k, v in node.items()}
+        if isinstance(node, list):
+            return [_walk(v) for v in node]
+        if isinstance(node, tuple):
+            return tuple(_walk(v) for v in node)
+        return node
+
+    return _walk(obj)

@@ -3074,9 +3074,15 @@ async def exploit_prep(
     scope = _upstream(o, "p0_scoping", "scope.json")
     atk = _upstream(o, "p1_fingerprinting", "attack-surface.json")
     fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
+    # p4→p6 promotion edges: the auditor's promoted candidates (#1257) and the
+    # gradeable suspicious sites (#1965) both become exploit candidates so neither
+    # is dropped before the report.
+    rc = _upstream(o, "p4_manual_review", "exploit-candidates.json")
+    ss = _upstream(o, "p4_manual_review", "suspicious-sites.json")
     result = run_automated_exploit_prep(
         r, findings, test_results, actors, tm, scope, atk,
         output_dir=p6, fingerprint=fp,
+        review_candidates=rc or None, suspicious_sites=ss or None,
     )
     return await _write_and_return(p6 / "exploit-prep.json", result.to_dict(), ctx)
 
@@ -3718,8 +3724,10 @@ async def report_prep(
     tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
     tr = _upstream(o, "p5_dynamic_analysis", "test-results.json")
     vf = _upstream(o, "p6_exploit_development", "validated-findings.json")
+    # p4 findings.json carries the source file:line for "Affected Code" (#1967)
+    mf = _upstream(o, "p4_manual_review", "findings.json")
     result = run_automated_report_prep(
-        r, triaged, scope, fp, tm, tr, vf, output_dir=p8,
+        r, triaged, scope, fp, tm, tr, vf, output_dir=p8, manual_findings=mf or None,
     )
     return await _write_and_return(p8 / "report-prep.json", result.to_dict(), ctx)
 
@@ -3758,6 +3766,7 @@ async def report_write(
         merge_embargo_into_report,
     )
     from audit_core.phases.p8_reporting.manual_report_writing import (
+        finalize_report_hygiene,
         merge_report,
         run_manual_report_writing,
     )
@@ -3787,6 +3796,8 @@ async def report_write(
     merged_rw = merge_embargo_into_report(
         merged_rw, _upstream(o, "p8_reporting", "disclosure.json") or None
     )
+    # relativize machine-local paths + redact secrets before the report ships (#1967)
+    merged_rw = finalize_report_hygiene(merged_rw, r, o)
     return await _write_and_return(p8 / "report.json", merged_rw, ctx)
 
 

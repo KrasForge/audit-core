@@ -27,8 +27,10 @@ from audit_core.models import (
     SeverityPrepFinding,
 )
 from audit_core.phases.p7_severity_triage.threat_context import (
+    _SEV_RANK,
     build_threat_context,
     finding_threat_signals,
+    max_severity,
 )
 from audit_core.runner import log, save_raw
 
@@ -161,11 +163,26 @@ def _infer_scope(classification: str, finding: dict) -> str:
     return "multi-user"
 
 
+def _title_case_severity(sev: str) -> str:
+    """Normalise a severity label to the Title case 7A uses ("high" → "High")."""
+    return (sev or "").strip().capitalize()
+
+
 def categorise_impact(
     findings: list[dict],
+    threat_model: dict | None = None,
 ) -> list[SeverityPrepFinding]:
-    """7A.1 — Map each finding's classification to impact category + typical severity."""
+    """7A.1 — Map each finding's classification to impact category + typical severity.
+
+    ``threat_model`` (optional) feeds an IMPACT FLOOR: a finding that violates an
+    unenforced fund-loss assumption or crosses a critical trust boundary is worth
+    at least that severity under the threat model, so ``typicalSeverity`` is raised
+    to the floor — impact is calibrated from the value/actor the finding puts at
+    risk, not anchored to whether a PoC was authored. Absent a threat model the
+    floor is empty and behaviour is unchanged. (#1964, #1273)
+    """
     results: list[SeverityPrepFinding] = []
+    threat_ctx = build_threat_context(threat_model)
 
     for finding in findings:
         classification = (finding.get("classification") or
@@ -184,11 +201,20 @@ def categorise_impact(
 
         scope = _infer_scope(classification, finding)
 
+        # Impact floor from the threat model — raise the typical severity to what
+        # the finding can cost, never lower it. (#1964)
+        floor = finding_threat_signals(finding, threat_ctx).impact_floor
+        if floor:
+            typical_sev = _title_case_severity(
+                max_severity(typical_sev or "", floor)
+            )
+
         spf = SeverityPrepFinding(
             findingId=finding.get("id") or finding.get("candidateId") or "",
             title=finding.get("title") or "",
             impactCategory=impact_cat,
             typicalSeverity=typical_sev,
+            impactFloor=_title_case_severity(floor) if floor else "",
             accessLevel=access_level,
             scope=scope,
         )
@@ -498,6 +524,11 @@ def _is_direct_loss(impact_category: str) -> bool:
     return any(kw in ic for kw in _DIRECT_LOSS_IMPACTS)
 
 
+def _floors_at_high(ctx: dict) -> bool:
+    """Whether the threat model floors this finding's impact at High+ (#1964)."""
+    return _SEV_RANK.get((ctx.get("impactFloor") or "").lower(), -1) >= _SEV_RANK["high"]
+
+
 def _rubric_context(
     sev: str,
     access_level: str,
@@ -505,6 +536,7 @@ def _rubric_context(
     confidence: str,
     has_poc: bool,
     impact_category: str,
+    impact_floor: str = "",
 ) -> dict:
     """Bundle the signals every rubric rule reads."""
     return {
@@ -514,6 +546,7 @@ def _rubric_context(
         "confidence": confidence,
         "hasPoc": has_poc,
         "impactCategory": impact_category,
+        "impactFloor": impact_floor,
         "hasFundLoss": _has_fund_loss(impact_category),
         "isDirectLoss": _is_direct_loss(impact_category),
     }
@@ -522,7 +555,13 @@ def _rubric_context(
 def _apply_generic_caps(sev: str, ctx: dict) -> tuple[str, list[str]]:
     """Generic caps shared by every platform. Returns (severity, rules)."""
     rules: list[str] = []
-    if ctx["confidence"] == "low" and sev in ("Critical", "High"):
+    # The low-confidence cap is a PoC/reproduction anchor: it drops a
+    # mechanism-justified High to Medium when no PoC was authored. When the threat
+    # model floors this finding's impact at High+, that anchor is exactly the
+    # #1964 under-rating — the finding's value-at-risk is corroborated
+    # independent of a PoC — so the cap is suppressed. (#1964)
+    if (ctx["confidence"] == "low" and sev in ("Critical", "High")
+            and not _floors_at_high(ctx)):
         rules.append(f"Low confidence caps {sev} at Medium")
         sev = "Medium"
     if ctx["accessLevel"] == "privileged" and sev in ("Critical", "High"):
@@ -675,9 +714,17 @@ def _rubric_sherlock(sev: str, ctx: dict) -> tuple[str, list[str]]:
 
 
 def _rubric_immunefi(sev: str, ctx: dict) -> tuple[str, list[str]]:
-    """Immunefi impact-first rubric — PoC required for Critical/High."""
+    """Immunefi impact-first rubric — PoC required for Critical/High.
+
+    Immunefi gates a *payout* on a runnable PoC, but that belongs on the payout
+    band, not on the impact grade: a finding whose value-at-risk the threat model
+    floors at High+ keeps its impact severity even without an authored PoC (the
+    #1964 under-rating). Only when there is no such floor does the missing PoC cap
+    the grade. (#1964)
+    """
     rules: list[str] = []
-    if not ctx["hasPoc"] and sev in ("Critical", "High"):
+    if (not ctx["hasPoc"] and sev in ("Critical", "High")
+            and not _floors_at_high(ctx)):
         rules.append(f"Immunefi: no runnable PoC caps {sev} at Medium")
         sev = "Medium"
     return sev, rules
@@ -707,14 +754,18 @@ def apply_platform_rubric(
     has_poc: bool,
     impact_category: str,
     platform: str,
+    impact_floor: str = "",
 ) -> tuple[str, list[str]]:
     """Run the data-driven rubric engine.
 
     Applies generic caps first, then the platform-specific rule function.
+    ``impact_floor`` (from the threat model) suppresses the PoC/confidence caps
+    that would otherwise under-rate a value-at-risk finding for lack of a PoC.
     Returns ``(adjusted_severity, applied_rules)``.
     """
     ctx = _rubric_context(
         typical_sev, access_level, scope, confidence, has_poc, impact_category,
+        impact_floor,
     )
     rule_fn = PLATFORM_RULES.get(platform)
     # Cantina grades purely through its Likelihood × Impact grid (7.3.4). The
@@ -772,6 +823,7 @@ def lookup_platform_rubric(
         suggested, applied = apply_platform_rubric(
             spf.typicalSeverity, spf.accessLevel, spf.scope,
             confidence, has_poc, spf.impactCategory, platform,
+            impact_floor=spf.impactFloor,
         )
         notes = "; ".join(applied) if applied else base_note
 
@@ -1018,7 +1070,9 @@ def run_automated_severity_prep(
 
     # 7A.1
     _log("── 7A.1 Impact Categorisation ──")
-    prep_findings = categorise_impact(findings)
+    # Feed the threat model so impact is floored by the value/actor at risk, not
+    # anchored to PoC presence. (#1964/#1273)
+    prep_findings = categorise_impact(findings, threat_model)
 
     # 7A.1b — corroborate `chainable` against Phase-6.8 economic attack paths:
     # a finding a profitable path rests on is chain-corroborated. (#1176)

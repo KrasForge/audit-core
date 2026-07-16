@@ -3461,6 +3461,12 @@ class SeverityPrepFinding:
     title: str = ""
     impactCategory: str = ""
     typicalSeverity: str = ""
+    # The impact floor the threat model implies for this finding — the severity it
+    # is worth *at least* because it crosses an unenforced value-at-risk boundary /
+    # violates a fund-loss assumption, regardless of whether a PoC was authored.
+    # Calibration raises `typicalSeverity` to it and the platform rubric will not
+    # cap below it for lack of a PoC. "" = no floor. (#1964)
+    impactFloor: str = ""
     accessLevel: str = ""
     scope: str = ""
     triagePreFill: TriagePreFill = field(default_factory=TriagePreFill)

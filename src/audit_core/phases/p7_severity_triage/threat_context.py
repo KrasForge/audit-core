@@ -34,6 +34,38 @@ from audit_core.exploit_chaining import STOPWORDS, rich_tokens
 # does not, on its own, move a finding.
 _RISKY_BOUNDARY_LEVELS = frozenset({"high", "critical"})
 
+# Consequence words in an unenforced assumption's ``breakageConsequence`` (or a
+# boundary's crossing data) that mean the finding puts real value at risk — the
+# signal that a mechanism-correct-but-PoC-less finding is High impact, not Low.
+# Used to derive an IMPACT FLOOR: severity is calibrated up to what the finding
+# can cost under the threat model, never down for lack of an authored PoC. (#1964)
+_HIGH_CONSEQUENCE = frozenset({
+    "drain", "drained", "steal", "stolen", "theft", "seize", "seized",
+    "insolvency", "insolvent", "arbitrary", "unauthorized", "unauthorised",
+    "brick", "bricked", "freeze", "frozen", "lock", "locked", "loss", "lose",
+    "mint", "siphon", "rug",
+})
+
+# Canonical severity ranks (lowercase) for the impact floor comparison.
+_SEV_RANK: dict[str, int] = {
+    "critical": 4, "high": 3, "medium": 2, "low": 1,
+    "informational": 0, "info": 0, "": -1,
+}
+
+
+def max_severity(a: str, b: str) -> str:
+    """Return the higher-ranked of two severity labels (the impact floor). (#1964)"""
+    return a if _SEV_RANK.get((a or "").lower(), -1) >= _SEV_RANK.get((b or "").lower(), -1) else b
+
+
+def _consequence_floor(*texts: str) -> str:
+    """The impact floor a high-consequence description implies ("high" or "")."""
+    for text in texts:
+        low = (text or "").lower()
+        if any(w in low for w in _HIGH_CONSEQUENCE):
+            return "high"
+    return ""
+
 
 def _distinctive_tokens(*texts: str) -> set[str]:
     """Identifier-like tokens (len>3, non-stopword, non-numeric) from free text.
@@ -59,9 +91,12 @@ class ThreatContext:
     string plus the distinctive tokens to intersect against a finding.
     """
 
-    unenforced_assumptions: list[tuple[str, set[str]]] = field(default_factory=list)
-    risky_boundaries: list[tuple[str, set[str]]] = field(default_factory=list)
-    bug_classes: list[tuple[str, set[str]]] = field(default_factory=list)
+    # Each entry is ``(label, keywords, floor)`` — the reason string, the
+    # distinctive tokens to intersect against a finding, and the impact floor the
+    # item implies ("high" for a value-at-risk consequence, "" for none). (#1964)
+    unenforced_assumptions: list[tuple[str, set[str], str]] = field(default_factory=list)
+    risky_boundaries: list[tuple[str, set[str], str]] = field(default_factory=list)
+    bug_classes: list[tuple[str, set[str], str]] = field(default_factory=list)
 
     def is_empty(self) -> bool:
         return not (
@@ -77,6 +112,10 @@ class ThreatSignals:
     crosses_boundary: bool = False
     matches_bug_class: bool = False
     reasons: list[str] = field(default_factory=list)
+    # The impact floor the matched threat items imply — the severity the finding
+    # is worth *at least* under the threat model, regardless of PoC. "" = none.
+    # (#1964)
+    impact_floor: str = ""
 
     @property
     def informed(self) -> bool:
@@ -109,12 +148,18 @@ def build_threat_context(threat_model: dict | None) -> ThreatContext:
             a.get("assumption", ""), a.get("breakageConsequence", ""),
         )
         if keywords:
-            ctx.unenforced_assumptions.append((a.get("assumption", ""), keywords))
+            # An assumption whose breakage drains/steals/freezes value floors the
+            # impact of a finding that violates it at High. (#1964)
+            floor = _consequence_floor(
+                a.get("breakageConsequence", ""), a.get("assumption", ""),
+            )
+            ctx.unenforced_assumptions.append((a.get("assumption", ""), keywords, floor))
 
     for b in threat_model.get("trustBoundaries") or []:
         if not isinstance(b, dict):
             continue
-        if (b.get("riskLevel") or "").lower().strip() not in _RISKY_BOUNDARY_LEVELS:
+        risk = (b.get("riskLevel") or "").lower().strip()
+        if risk not in _RISKY_BOUNDARY_LEVELS:
             continue
         texts = [b.get("name", ""), b.get("crossingData", "")]
         assumptions = b.get("assumptions")
@@ -122,7 +167,10 @@ def build_threat_context(threat_model: dict | None) -> ThreatContext:
             texts.extend(str(x) for x in assumptions)
         keywords = _distinctive_tokens(*texts)
         if keywords:
-            ctx.risky_boundaries.append((b.get("name", ""), keywords))
+            # A critical boundary (or a high one whose crossing data describes
+            # value at risk) floors impact at High. (#1964)
+            floor = "high" if risk == "critical" else _consequence_floor(*texts)
+            ctx.risky_boundaries.append((b.get("name", ""), keywords, floor))
 
     for c in threat_model.get("topBugClasses") or []:
         if isinstance(c, dict):
@@ -134,7 +182,9 @@ def build_threat_context(threat_model: dict | None) -> ThreatContext:
         else:
             continue
         if keywords:
-            ctx.bug_classes.append((label, keywords))
+            # A predicted bug class corroborates *likelihood*, not impact
+            # magnitude, so it carries no impact floor.
+            ctx.bug_classes.append((label, keywords, ""))
 
     return ctx
 
@@ -166,17 +216,19 @@ def finding_threat_signals(finding: dict, ctx: ThreatContext) -> ThreatSignals:
     if not tokens:
         return sig
 
-    for label, keywords in ctx.unenforced_assumptions:
+    for label, keywords, floor in ctx.unenforced_assumptions:
         if tokens & keywords:
             sig.violates_assumption = True
             sig.reasons.append(f"violates unenforced assumption '{label}'")
+            sig.impact_floor = max_severity(sig.impact_floor, floor)
             break
-    for label, keywords in ctx.risky_boundaries:
+    for label, keywords, floor in ctx.risky_boundaries:
         if tokens & keywords:
             sig.crosses_boundary = True
             sig.reasons.append(f"crosses high-risk trust boundary '{label}'")
+            sig.impact_floor = max_severity(sig.impact_floor, floor)
             break
-    for label, keywords in ctx.bug_classes:
+    for label, keywords, _floor in ctx.bug_classes:
         if tokens & keywords:
             sig.matches_bug_class = True
             sig.reasons.append(f"matches predicted bug class '{label}'")

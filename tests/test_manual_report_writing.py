@@ -18,6 +18,7 @@ from audit_core.phases.p8_reporting.manual_report_writing import (
     build_submission_order,
     build_token_compatibility,
     compose_executive_summary,
+    finalize_report_hygiene,
     merge_report,
     polish_findings,
     run_manual_report_writing,
@@ -718,6 +719,80 @@ class TestBuildChainedExploits:
 
     def test_absent_payload_is_empty(self):
         assert build_chained_exploits(None) == []
+
+    def test_non_escalating_chain_suppressed(self):
+        # #1967: a "chain" the builder itself marked as non-escalating (co-located
+        # findings sharing state; no capability→impact escalation) is not a chain —
+        # it must be dropped, not inflate the report.
+        payload = {"chains": [{
+            "id": "CHAIN-01",
+            "title": "passkey flag → floating pragma",
+            "steps": [
+                {"findingId": "L-01", "role": "enabler", "classification": "config"},
+                {"findingId": "I-01", "role": "enabler", "classification": "code-quality"},
+            ],
+            "combinedSeverity": "low",
+            "rationale": "chain [L-01, I-01]: co-located findings sharing state; "
+                         "no capability→impact escalation",
+        }]}
+        assert build_chained_exploits(payload) == []
+
+    def test_held_at_max_member_chain_suppressed(self):
+        # #1967: an enabler unlocking only a low-impact extractor is "held at max
+        # member severity, not escalated" — also not a real chain.
+        payload = {"chains": [{
+            "id": "CHAIN-02", "title": "x",
+            "steps": [
+                {"findingId": "M-01", "role": "enabler", "classification": "access"},
+                {"findingId": "L-01", "role": "extractor", "classification": "dos"},
+            ],
+            "combinedSeverity": "medium",
+            "rationale": "chain [M-01, L-01]: an enabler unlocks a low-impact "
+                         "extractor — held at max member severity, not escalated",
+        }]}
+        assert build_chained_exploits(payload) == []
+
+    def test_real_escalating_chain_kept(self):
+        # #1967 regression guard: a genuine capability→impact chain is still folded.
+        assert len(build_chained_exploits(SAMPLE_EXPLOIT_CHAINS)) == 1
+
+
+# ── 8C hygiene — relativize paths + redact before shipping (#1967) ─────────
+
+
+class TestFinalizeReportHygiene:
+    def test_relativizes_repo_and_output_paths(self):
+        report = {"findings": [{
+            "id": "H-01",
+            "affectedCode": "/home/alice/audit/targets/x/src/Vault.sol:42",
+            "poc": "/home/alice/audit/targets/x/audit-output/p6/Exploit.t.sol",
+        }]}
+        out = finalize_report_hygiene(
+            report,
+            repo="/home/alice/audit/targets/x",
+            output_dir="/home/alice/audit/targets/x/audit-output",
+        )
+        f = out["findings"][0]
+        assert f["affectedCode"] == "src/Vault.sol:42"          # repo prefix stripped
+        assert f["poc"] == "p6/Exploit.t.sol"                   # output prefix stripped
+
+    def test_collapses_foreign_home_dir(self):
+        # a machine-local path from another artefact (not under repo/output) still
+        # gets its username collapsed so nothing leaks.
+        report = {"findings": [{"id": "H-01",
+                                "rootCause": "see /home/Ikey/notes/x.md"}]}
+        out = finalize_report_hygiene(report, repo="/srv/repo", output_dir="/srv/out")
+        assert "/home/Ikey/" not in out["findings"][0]["rootCause"]
+        assert "~/notes/x.md" in out["findings"][0]["rootCause"]
+
+    def test_redacts_secret_leaked_into_report(self):
+        report = {"meta": {"methodology": "ran with key sk_live_" + "A" * 32}}
+        out = finalize_report_hygiene(report, repo="/r", output_dir="/o")
+        assert "REDACTED" in out["meta"]["methodology"]
+
+    def test_clean_report_unchanged(self):
+        report = {"findings": [{"id": "H-01", "affectedCode": "src/Vault.sol:42"}]}
+        assert finalize_report_hygiene(report, repo="/r", output_dir="/o") == report
 
     def test_empty_payload_is_empty(self):
         assert build_chained_exploits({}) == []

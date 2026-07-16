@@ -2,7 +2,36 @@
 
 from __future__ import annotations
 
-from audit_core.redact import contains_secret, redact, redact_obj
+from audit_core.redact import (
+    contains_secret,
+    redact,
+    redact_obj,
+    relativize_paths,
+)
+
+
+class TestRelativizePaths:
+    def test_strips_longest_root_first(self):
+        # #1967: output dir nested under repo — the most specific prefix wins.
+        obj = {"a": "/repo/audit-output/p6/Exploit.t.sol",
+               "b": "/repo/src/Vault.sol:10"}
+        out = relativize_paths(obj, ["/repo", "/repo/audit-output"])
+        assert out["a"] == "p6/Exploit.t.sol"
+        assert out["b"] == "src/Vault.sol:10"
+
+    def test_collapses_home_dir(self):
+        out = relativize_paths({"p": "/home/alice/x/y.sol"}, [])
+        assert out["p"] == "~/x/y.sol"
+
+    def test_recurses_lists_and_leaves_scalars(self):
+        obj = {"findings": [{"file": "/repo/src/A.sol"}], "n": 3, "ok": True}
+        out = relativize_paths(obj, ["/repo"])
+        assert out["findings"][0]["file"] == "src/A.sol"
+        assert out["n"] == 3 and out["ok"] is True
+
+    def test_no_absolute_paths_unchanged(self):
+        obj = {"file": "src/A.sol:1", "note": "plain prose"}
+        assert relativize_paths(obj, ["/repo"]) == obj
 from audit_core.render import render, render_html
 
 MASK = "[REDACTED]"

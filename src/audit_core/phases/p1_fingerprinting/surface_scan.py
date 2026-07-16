@@ -409,6 +409,59 @@ def _scan_source_content(source_files: list[Path]) -> tuple[
     return categories, sorted(erc_hits), assembly_found, upgrade_matches
 
 
+# ── positive system-class detection (#1966) ─────────────────────────────────
+#
+# The coarse BUCKET_SIGNALS categories describe a target by DeFi-flavoured
+# keyword buckets. For a non-DeFi target (an ERC-4337 smart-account wallet) that
+# is the wrong vocabulary: the report's System Overview should say what the system
+# IS, derived from the interfaces / base contracts / mixins it actually
+# implements. Each entry is ``label → tokens`` whose presence evidences it
+# (interface names, base contracts, distinctive functions). Detection is
+# interface/inheritance driven, not value-flow.
+_SYSTEM_CLASS_PRIMARY: list[tuple[str, tuple[str, ...]]] = [
+    # order = specificity; the first match names the primary system class
+    ("ERC-4337 paymaster", ("validatePaymasterUserOp", "IPaymaster")),
+    ("ERC-4337 smart-account wallet", ("validateUserOp", "IAccount")),
+    ("Diamond (EIP-2535) proxy", ("diamondCut", "IDiamondCut")),
+    ("ERC-4626 vault", ("convertToShares", "convertToAssets")),
+]
+_SYSTEM_CLASS_MIXINS: list[tuple[str, tuple[str, ...]]] = [
+    ("MultiOwnable", ("MultiOwnable",)),
+    ("ERC-1271 signatures", ("isValidSignature", "ERC1271", "IERC1271")),
+    ("WebAuthn/passkey", ("WebAuthn", "passkey", "secp256r1", "P256")),
+    ("UUPS-upgradeable", ("UUPSUpgradeable", "_authorizeUpgrade")),
+    ("EIP-712 typed-data", ("EIP712", "DOMAIN_SEPARATOR")),
+]
+
+
+def _derive_system_class(source_files: list[Path]) -> str:
+    """Compose a positive, code-derived system-class label. (#1966)
+
+    Returns e.g. ``"ERC-4337 smart-account wallet (MultiOwnable, ERC-1271
+    signatures, UUPS-upgradeable, WebAuthn/passkey)"`` — a description the report's
+    System Overview can state instead of the DeFi keyword buckets. Empty when no
+    distinctive interface set is present, so it only adds signal.
+    """
+    blobs: list[str] = []
+    for f in source_files:
+        try:
+            blobs.append(f.read_text(errors="replace"))
+        except OSError:
+            continue
+    text = "\n".join(blobs)
+
+    def _present(tokens: tuple[str, ...]) -> bool:
+        return any(tok in text for tok in tokens)
+
+    primary = next(
+        (label for label, toks in _SYSTEM_CLASS_PRIMARY if _present(toks)), "",
+    )
+    mixins = [label for label, toks in _SYSTEM_CLASS_MIXINS if _present(toks)]
+    if primary and mixins:
+        return f"{primary} ({', '.join(mixins)})"
+    return primary or ", ".join(mixins)
+
+
 def _resolve_categories(bucket_signals_seen: dict[str, set[str]]) -> list[str]:
     """Assert a protocol category from the distinct signals it matched. (#1963)
 
@@ -629,6 +682,10 @@ def run_surface_scan(
         fp.assemblyUsed = assembly
         if upgrades:
             fp.upgradeModel = ", ".join(upgrades)
+        # Positive, code-derived system class from the interfaces/mixins present,
+        # so the report describes what the target IS (e.g. an ERC-4337 wallet) and
+        # not just the DeFi keyword buckets. (#1966)
+        fp.compositionModel = _derive_system_class(source_files)
 
     _log(f"category: {fp.category or '(unclassified)'}")
     if not is_soroban:
