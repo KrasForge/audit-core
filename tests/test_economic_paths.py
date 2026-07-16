@@ -7,6 +7,7 @@ import json
 from audit_core.phases.p6_exploit_development.economic_paths import (
     _PATTERNS,
     PathContext,
+    _num,
     extract_capabilities,
     maximise_net,
     run_economic_paths,
@@ -195,3 +196,88 @@ def test_cross_refs_source_findings():
     res = run_economic_paths(_VALUE_FLOW, {}, _ECON, _ORACLE_FINDING)
     path = res["paths"][0]
     assert "F1" in path["crossRefs"]
+
+
+# ── regression: crossRefs are per-path, not identical (issue #1795 Medium) ────
+
+def test_crossrefs_are_per_path_not_identical():
+    # A target with two distinct paths whose capabilities come from *different*
+    # findings. Before the fix, `_finalise_path` derived crossRefs from ALL
+    # findings, so every path listed the same refs; now each path references only
+    # the findings that built its own capabilities.
+    value_flow = {
+        "valueCustody": {"direct": [{"contract": "Vault"}]},
+        "oracleRisks": {"spot": ["getAmountsOut used as a price"]},
+    }
+    econ = {"economics": {
+        "flashLoanCapacityUsd": 50_000_000,
+        "poolDepthUsd": 2_000_000,
+        "sinkCapacityUsd": 5_000_000,
+        "priceSensitivity": 1.0,
+    }}
+    findings = [
+        {"id": "O1", "classification": "oracle-abuse", "title": "spot price manipulable"},
+        {"id": "R1", "classification": "reentrancy", "title": "callback re-entry"},
+    ]
+    res = run_economic_paths(value_flow, {}, econ, findings)
+    by_pattern = {p["pattern"]: p for p in res["paths"]}
+    assert "flashloan-oracle-manipulation" in by_pattern
+    assert "reentrancy-drain" in by_pattern
+    oracle_refs = by_pattern["flashloan-oracle-manipulation"]["crossRefs"]
+    reentry_refs = by_pattern["reentrancy-drain"]["crossRefs"]
+    # each path cross-references only the finding that produced its capabilities
+    assert oracle_refs == ["O1"]
+    assert reentry_refs == ["R1"]
+    # and the two paths must NOT share identical crossRefs (the reported bug)
+    assert oracle_refs != reentry_refs
+
+
+# ── regression: null economics field must not crash (issue #1795 Medium) ──────
+
+def test_null_economics_fields_do_not_crash():
+    # Present-but-null economics fields previously hit `float(None)` → TypeError,
+    # aborting the whole tool. They must now degrade to documented defaults.
+    econ = {"economics": {
+        "flashLoanCapacityUsd": None,
+        "flashLoanFeeBps": None,
+        "poolDepthUsd": None,
+        "priceSensitivity": None,
+        "sinkCapacityUsd": None,
+        "gasPriceGwei": None,
+        "ethPriceUsd": None,
+    }}
+    value_flow = {
+        "valueCustody": {"direct": [{"contract": "V"}]},
+        "oracleRisks": {"spot": ["x"]},
+    }
+    res = run_economic_paths(
+        value_flow, {}, econ,
+        [{"id": "O1", "classification": "oracle-abuse"}],
+    )
+    assert isinstance(res, dict)
+    # degraded to defaults rather than crashing; the oracle path is still found
+    assert any(p["pattern"] == "flashloan-oracle-manipulation" for p in res["paths"])
+
+
+def test_num_coerces_null_and_malformed_to_default():
+    assert _num(None, 5.0) == 5.0          # missing/null → default
+    assert _num("not-a-number", 7.0) == 7.0  # malformed → default
+    assert _num([], 9.0) == 9.0             # non-numeric type → default
+    assert _num("12.5", 0.0) == 12.5        # numeric string → coerced
+    assert _num(3, 0.0) == 3.0              # int → float
+
+
+# ── regression: sub-cent net agrees with the rounded figure (issue #1795 Nit) ─
+
+def test_subcent_net_is_not_profitable():
+    # Raw net of $0.004 rounds to $0.00, so the path must read profitable=False —
+    # not profitable=true with netProfitUsd=$0.0. Gas is zeroed so the *only*
+    # reason it's unprofitable is the rounding (before the fix it counted as 1).
+    res = run_economic_paths(
+        {"valueCustody": {"direct": [{"contract": "V"}]}}, {},
+        {"economics": {"sinkCapacityUsd": 0.004,
+                       "gasPriceGwei": 0, "ethPriceUsd": 0}},
+        [{"id": "R1", "classification": "reentrancy"}],
+    )
+    assert res["profitableCount"] == 0
+    assert all(p["pattern"] != "reentrancy-drain" for p in res["paths"])

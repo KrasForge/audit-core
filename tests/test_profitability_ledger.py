@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+from unittest.mock import patch
 
+import audit_core.phases.p6_exploit_development.profitability_ledger as pl
 from audit_core.models import LedgerEntry
 from audit_core.phases.p6_exploit_development.profitability_ledger import (
     DEFAULT_ESTIMATORS,
@@ -348,3 +350,232 @@ def test_bribery_estimator_registered_and_conforms():
     est = next(e for e in DEFAULT_ESTIMATORS if isinstance(e, BriberyVoteBuyingEstimator))
     assert isinstance(est, LedgerEstimator)  # runtime-checkable Protocol
     assert est.name == "bribery-vote-buying"
+
+
+# ── #1787 High: ve-lock carry must gate on the *chosen* route, not on a bribe
+#    market merely being in scope ──────────────────────────────────────────────
+
+def test_ve_lock_carry_applies_when_token_route_chosen_despite_bribe_market():
+    """A ve-locked target whose token-purchase route is cheaper than an in-scope
+    bribe market must still pay the buy-and-lock illiquidity carry. Regression
+    for the inverted verdict where the carry was skipped whenever a bribe market
+    merely existed."""
+    cfg = {
+        "economics": {
+            "governance": {
+                "votesToQuorum": 100_000,
+                "tokenPriceUsd": 1.0,            # buy-and-lock = $100k (chosen)
+                "bribeMarketInScope": True,
+                "bribeMarketRateUsd": 500_000.0,  # bribe market exists but dearer
+                "veLocked": True,
+                "veLockDays": 1_460,             # 4y carry ⇒ ×5 premium
+                "extractableValueUsd": 300_000.0,
+            },
+        },
+    }
+    res = run_profitability_ledger(None, None, cfg, skip_tools=True)
+    row = _bribery_row(res)
+    # token-purchase is the cheaper route and IS chosen.
+    assert row["inputs"]["voteAcquisitionRoute"] == "token-purchase"
+    assert row["inputs"]["voteAcquisitionCostUsd"] == 100_000.0
+    # ve-lock carry is charged (×5) → cost $500k > $300k profit → NOT flagged.
+    assert row["inputs"]["defensesRaiseCost"] is True
+    assert any("vote-escrow" in d for d in row["inputs"]["defenses"])
+    assert row["attackCost"] == 500_000.0
+    assert row["attackProfit"] == 300_000.0
+    assert row["flagged"] is False
+    assert res["flaggedCount"] == 0
+
+
+def test_ve_lock_carry_skipped_when_bribe_market_route_chosen():
+    """The complementary case: when the bribe-market rental IS the chosen route,
+    the buy-and-lock carry does not apply (the market already holds the weight)."""
+    cfg = {
+        "economics": {
+            "governance": {
+                "votesToQuorum": 1_000_000,
+                "tokenPriceUsd": 10.0,            # buy-and-lock = $10M (dearer)
+                "bribeMarketInScope": True,
+                "bribeMarketRateUsd": 200_000.0,   # bribe market = $200k (chosen)
+                "veLocked": True,
+                "veLockDays": 1_460,
+                "extractableValueUsd": 5_000_000.0,
+            },
+        },
+    }
+    res = run_profitability_ledger(None, None, cfg, skip_tools=True)
+    row = _bribery_row(res)
+    assert row["inputs"]["voteAcquisitionRoute"] == "bribe-market"
+    assert row["attackCost"] == 200_000.0            # no ve-lock carry premium
+    assert not any("vote-escrow" in d for d in row["inputs"]["defenses"])
+    assert row["flagged"] is True
+
+
+# ── #1787 Medium: partial on-chain reads must not be labelled high confidence ──
+
+def test_partial_onchain_read_degrades_and_is_not_high_confidence():
+    """When only some of N custody addresses read on-chain, the sum under-counts
+    the profit side — it must degrade (not stay 'onchain'/'high') and record a
+    limitation, else a real exploit is unflagged under a high-confidence label."""
+    addr_a = "0x" + "11" * 20
+    addr_b = "0x" + "22" * 20
+    vf = {"valueCustody": {"direct": [
+        {"contract": "A", "address": addr_a},
+        {"contract": "B", "address": addr_b},
+    ]}}
+
+    def fake_balance(addr, rpc, repo):
+        return 5 * 10**18 if addr == addr_a else None  # 2nd read fails
+
+    with patch.object(pl, "_cast_available", return_value=True), \
+            patch.object(pl, "_cast_balance_wei", side_effect=fake_balance):
+        res = run_profitability_ledger(
+            vf, None, {}, rpc="http://rpc.local", skip_tools=False,
+            estimators=[pl.DirectCustodyDrainEstimator()],
+        )
+    row = res["entries"][0]
+    assert row["inputs"]["custodiedValueSource"] != "onchain"
+    assert row["confidence"] != "high"
+    assert any(
+        "only 1 of 2" in lim and "partial" in lim
+        for lim in res["coverageLimitations"]
+    )
+
+
+def test_full_onchain_read_stays_high_confidence():
+    """Control for the partial-read guard: when *all* addresses read, the sum is
+    trustworthy and keeps 'onchain'/'high'."""
+    addr_a = "0x" + "11" * 20
+    addr_b = "0x" + "22" * 20
+    vf = {"valueCustody": {"direct": [
+        {"contract": "A", "address": addr_a},
+        {"contract": "B", "address": addr_b},
+    ]}}
+
+    with patch.object(pl, "_cast_available", return_value=True), \
+            patch.object(pl, "_cast_balance_wei", return_value=10**18):
+        res = run_profitability_ledger(
+            vf, None, {}, rpc="http://rpc.local", skip_tools=False,
+            estimators=[pl.DirectCustodyDrainEstimator()],
+        )
+    row = res["entries"][0]
+    assert row["inputs"]["custodiedValueSource"] == "onchain"
+    assert row["confidence"] == "high"
+
+
+# ── #1787 Medium: one malformed numeric field must not drop an estimator's rows
+
+def test_malformed_numeric_field_does_not_drop_valid_sibling_rows():
+    """A present ``null`` in set #2 previously raised (int(None)) and — because
+    the estimator builds every row in one loop — lost set #1's valid row too.
+    Tolerant coercion keeps both."""
+    cfg = {"economics": {"trustedSets": [
+        {"name": "good", "kind": "validators", "setSize": 10, "threshold": 0.5,
+         "stakePerMemberUsd": 100_000.0, "valueAtRiskUsd": 9_000_000.0},
+        {"name": "bad", "kind": "validators", "setSize": None,
+         "threshold": None, "stakePerMemberUsd": 1_000.0,
+         "valueAtRiskUsd": 5_000_000.0},
+    ]}}
+    res = run_profitability_ledger(None, None, cfg, skip_tools=True)
+    rows = _cost_rows(res)
+    names = {r["inputs"]["trustedSet"] for r in rows}
+    assert "good" in names                       # valid row survives
+    assert len(rows) == 2                          # malformed set degrades, no crash
+    good = next(r for r in rows if r["inputs"]["trustedSet"] == "good")
+    assert good["attackCost"] == 500_000.0         # 5 of 10 × $100k, unchanged
+
+
+def test_cost_of_corruption_isolates_a_failing_set():
+    """Belt-and-suspenders: even if a single set truly raises inside its row
+    builder, the per-set try/except keeps its siblings' rows."""
+    cfg = {"economics": {"trustedSets": [
+        {"name": "good", "kind": "validators", "setSize": 10, "threshold": 0.5,
+         "stakePerMemberUsd": 100_000.0, "valueAtRiskUsd": 9_000_000.0},
+        {"name": "bad", "kind": "validators", "setSize": 10, "threshold": 0.5,
+         "stakePerMemberUsd": 100_000.0, "valueAtRiskUsd": 9_000_000.0},
+    ]}}
+    est = CostOfCorruptionEstimator()
+    original = est._row_for_set
+
+    def boom(ctx, desc, eth_price):
+        if desc.get("name") == "bad":
+            raise ValueError("bad set blew up")
+        return original(ctx, desc, eth_price)
+
+    with patch.object(est, "_row_for_set", side_effect=boom):
+        res = run_profitability_ledger(
+            None, None, cfg, skip_tools=True, estimators=[est],
+        )
+    rows = _cost_rows(res)
+    assert [r["inputs"]["trustedSet"] for r in rows] == ["good"]
+    assert any(
+        "bad" in lim and "failed" in lim for lim in res["coverageLimitations"]
+    )
+
+
+# ── #1787 Low/Nit: clamp membersToCorrupt & validate threshold as a fraction ──
+
+def test_members_to_corrupt_clamped_and_threshold_validated():
+    """An out-of-range ``threshold`` (an absolute count mis-supplied as a
+    fraction) must not scale membersToCorrupt past the set size."""
+    cfg = {"economics": {"trustedSets": [{
+        "name": "s", "kind": "validators", "setSize": 10,
+        "threshold": 7,  # absolute misuse — would be ceil(7×10)=70 members
+        "stakePerMemberUsd": 100_000.0, "valueAtRiskUsd": 9_000_000.0,
+    }]}}
+    res = run_profitability_ledger(None, None, cfg, skip_tools=True)
+    row = _cost_rows(res)[0]
+    assert row["inputs"]["membersToCorrupt"] <= row["inputs"]["setSize"]
+    # threshold reset to the documented 0.5 fraction → ceil(0.5×10) = 5.
+    assert row["inputs"]["membersToCorrupt"] == 5
+
+
+def test_explicit_members_to_corrupt_clamped_to_set_size():
+    cfg = {"economics": {"trustedSets": [{
+        "name": "s", "kind": "validators", "setSize": 10, "threshold": 0.5,
+        "membersToCorrupt": 999, "stakePerMemberUsd": 1.0,
+        "valueAtRiskUsd": 9_000_000.0,
+    }]}}
+    res = run_profitability_ledger(None, None, cfg, skip_tools=True)
+    row = _cost_rows(res)[0]
+    assert row["inputs"]["membersToCorrupt"] == 10  # clamped down to setSize
+
+
+# ── #1787 Low/Nit: cast available but reserves not a list → record limitation ─
+
+def test_non_list_reserves_records_limitation_when_cast_available():
+    cfg = {"economics": {"trustedSets": [{
+        "name": "vs", "kind": "validators", "corruptionCostUsd": 1_000.0,
+        "reserveAddresses": "0xabc",  # a string, not a list
+    }]}}
+    with patch.object(pl, "_cast_available", return_value=True):
+        res = run_profitability_ledger(
+            None, None, cfg, rpc="http://rpc.local", skip_tools=False,
+        )
+    assert any(
+        "reserve" in lim.lower() and "vs" in lim
+        for lim in res["coverageLimitations"]
+    )
+
+
+# ── #1787 Nit: bool is not a number; json imported at module scope ────────────
+
+def test_is_number_rejects_bool_and_json_at_module_scope():
+    assert pl._is_number(1) is True
+    assert pl._is_number(1.5) is True
+    assert pl._is_number(True) is False   # a bool is not an economic quantity
+    assert pl._is_number(None) is False
+    assert pl._is_number("3") is False
+    # json is imported once at module scope (not inside the writer function).
+    assert pl.json.__name__ == "json"
+
+
+def test_coercion_helpers_degrade_instead_of_raising():
+    assert pl._as_float(None, 2.0) == 2.0
+    assert pl._as_float("bad", 2.0) == 2.0
+    assert pl._as_float(True, 2.0) == 2.0    # bool rejected
+    assert pl._as_float("3.5", 0.0) == 3.5
+    assert pl._as_int(None, 7) == 7
+    assert pl._as_int("bad", 7) == 7
+    assert pl._as_int(True, 7) == 7
+    assert pl._as_int("4", 0) == 4

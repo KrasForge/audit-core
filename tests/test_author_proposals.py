@@ -104,6 +104,60 @@ def test_apply_ignores_empty_proposed_values():
     assert res["apply"]["appliedCount"] == 0
 
 
+def test_apply_skips_finding_with_empty_id():
+    # A finding with no id must not become a write target. Previously it
+    # collapsed onto the shared key "" (last-wins); now it is dropped from the
+    # lookup and recorded so the collapse is no longer silent.
+    orphan = {"id": "", "rootCause": "", "impact": ""}
+    vf = {"findings": [orphan]}
+    # A mapping-form proposal keyed by "" reaches apply (the list form drops an
+    # empty findingId in _normalise_proposals).
+    res = apply_author_field_proposals(vf, {"": {"rootCause": "WRONG"}})
+    assert res["validatedFindings"]["findings"][0]["rootCause"] == ""  # untouched
+    assert res["apply"]["appliedCount"] == 0
+    reasons = [s["reason"] for s in res["apply"]["skipped"]]
+    assert "finding has no id" in reasons
+    assert "unknown finding id" in reasons
+
+
+def test_apply_skips_finding_with_null_id():
+    # An explicit JSON `null` id must be treated as no-id, NOT keyed as the
+    # string "None". `str(f.get("id", ""))` only defaults on an absent key, so a
+    # {"id": null} finding was keyed "None" and a proposal for "None" landed on
+    # it. Now it is dropped from the lookup and recorded "finding has no id".
+    orphan = {"id": None, "rootCause": "", "impact": ""}
+    vf = {"findings": [orphan]}
+    res = apply_author_field_proposals(vf, {"None": {"rootCause": "WRONG"}})
+    assert res["validatedFindings"]["findings"][0]["rootCause"] == ""  # untouched
+    assert res["apply"]["appliedCount"] == 0
+    reasons = [s["reason"] for s in res["apply"]["skipped"]]
+    assert "finding has no id" in reasons          # null id flagged as no-id
+    assert "unknown finding id" in reasons          # "None" matched nothing
+
+
+def test_apply_detects_duplicate_finding_ids():
+    # Two findings share id "DUP"; a proposal for "DUP" must not silently land
+    # on one of them (previously last-wins onto the wrong finding).
+    a = {"id": "DUP", "rootCause": "", "impact": ""}
+    b = {"id": "DUP", "rootCause": "", "impact": ""}
+    vf = {"findings": [a, b]}
+    res = apply_author_field_proposals(
+        vf, [{"findingId": "DUP", "rootCause": "WRONG"}])
+    findings = res["validatedFindings"]["findings"]
+    assert all(f["rootCause"] == "" for f in findings)  # neither written
+    assert res["apply"]["appliedCount"] == 0
+    assert any(s["reason"] == "duplicate finding id"
+               for s in res["apply"]["skipped"])
+
+
+def test_normalise_mapping_strips_id_aliases():
+    # Mapping-form fields carrying id/findingId are stripped, matching the list
+    # form and keeping the recorded provenance clean.
+    got = _normalise_proposals(
+        {"F1": {"findingId": "F1", "id": "F1", "rootCause": "x"}})
+    assert got == {"F1": {"rootCause": "x"}}
+
+
 def test_apply_writes_both_artifacts(tmp_path):
     vf = _fresh_vf()
     apply_author_field_proposals(
