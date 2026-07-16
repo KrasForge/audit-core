@@ -152,8 +152,27 @@ def apply_report_writeups(
     the executive summary / overview — never overwriting prose the auditor
     already wrote. Requires an existing ``report.json`` (run 8C ``report-write``
     first); a finding proposal for an unknown id is skipped.
+
+    The caller's *report* dict is not mutated: fills are applied to a shallow
+    copy that is returned and persisted, matching the never-mutate-input
+    discipline in ``automated_report_prep`` (#1788).
+
+    Trust boundary: agent-drafted prose is stored verbatim and *unredacted* —
+    the connected MCP client is trusted. Render-time redaction (``render.py``)
+    masks *secrets* only, so arbitrary Markdown/HTML in the prose is not
+    sanitised here.
     """
-    findings = report.get("findings") or []
+    # Work on a shallow copy so the caller's report and its finding dicts are
+    # never mutated (matches automated_report_prep, #1788). Only blank string
+    # prose fields are ever *set*, so shallow copies of the report, the findings
+    # list, and each finding dict are sufficient.
+    report = {**report}
+    findings = report.get("findings")
+    if isinstance(findings, list):
+        findings = [dict(f) if isinstance(f, dict) else f for f in findings]
+        report["findings"] = findings
+    else:
+        findings = []
     by_id = {str(f.get("id", "")): f for f in findings if isinstance(f, dict)}
     props = _normalise(proposals)
 

@@ -4516,6 +4516,9 @@ def _cmd_disclosure(args: argparse.Namespace) -> None:
 
 
 def _cmd_report_write(args: argparse.Namespace) -> None:
+    from audit_core.phases.p8_reporting.disclosure_embargo import (
+        merge_embargo_into_report,
+    )
     from audit_core.phases.p8_reporting.manual_report_writing import (
         merge_report,
         run_manual_report_writing,
@@ -4584,6 +4587,12 @@ def _cmd_report_write(args: argparse.Namespace) -> None:
     # merge over any existing report.json so a re-run preserves auditor prose (#1195)
     existing_rw = _load_json(None, rw_path, None, "report.json")
     report_data = merge_report(existing_rw or None, result.to_dict())
+    # fold the Phase-8.6 per-finding embargo block into report.json findings (#1786/#1207)
+    disclosure_plan = _load_json(
+        getattr(args, "disclosure", None), p8_dir / "disclosure.json",
+        None, "disclosure.json",
+    )
+    report_data = merge_embargo_into_report(report_data, disclosure_plan or None)
     _emit(rw_path, report_data, markdown=getattr(args, "markdown", False))
     if getattr(args, "html", False):
         from audit_core.render import render_html

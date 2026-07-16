@@ -177,6 +177,64 @@ def test_invariant_summary_falls_back_to_monitoring() -> None:
     assert dash.invariants.monitored == 1
 
 
+# ── #1785: mutation-score N/A vs real-0.0 guard ─────────────────────────────
+
+
+def test_mutation_score_zero_float_with_zero_mutants_is_none() -> None:
+    # #1785: a float 0.0 with zero mutants means "not measured", not a real 0%
+    # score. It must null (N/A), regardless of the score's numeric type. No
+    # coverage-analysis fallback is supplied, so the result stays None.
+    dash = build_coverage_dashboard(
+        mutation_results={"mutationScore": 0.0, "totalMutants": 0, "byFile": []},
+    )
+    assert dash.mutationScore is None
+
+
+def test_mutation_score_int_zero_with_zero_mutants_is_none() -> None:
+    # #1785: the pre-existing integer-0 / zero-mutant case must still null.
+    dash = build_coverage_dashboard(
+        mutation_results={"mutationScore": 0, "totalMutants": 0, "byFile": []},
+    )
+    assert dash.mutationScore is None
+
+
+def test_mutation_score_zero_with_real_mutants_is_kept() -> None:
+    # #1785: 0.0 with mutants actually run IS a real measurement (0% killed) —
+    # dropping the int-only qualifier must not over-null this case.
+    dash = build_coverage_dashboard(
+        mutation_results={"mutationScore": 0.0, "totalMutants": 12, "byFile": []},
+    )
+    assert dash.mutationScore == 0.0
+
+
+# ── #1785: _invariant_summary degrades on non-numeric counts ────────────────
+
+
+def test_invariant_summary_degrades_on_non_numeric_manifest_total() -> None:
+    # #1785 nit: a non-numeric ``total`` must degrade, not raise; it falls back
+    # to len(machineChecked)+len(descriptiveOnly).
+    dash = build_coverage_dashboard(
+        invariant_manifest={
+            "total": "lots",
+            "machineChecked": ["INV-1"],
+            "descriptiveOnly": ["INV-2", "INV-3"],
+        },
+    )
+    assert dash.invariants.total == 3
+    assert dash.invariants.machineCheckedCount == 1
+    assert dash.invariants.descriptiveOnlyCount == 2
+
+
+def test_invariant_summary_degrades_on_non_numeric_monitoring_counts() -> None:
+    # #1785 nit: non-numeric monitoring counts degrade to 0 without raising,
+    # while numeric strings still coerce.
+    dash = build_coverage_dashboard(
+        monitoring={"invariantCoverage": {"total": "three", "monitored": "1"}},
+    )
+    assert dash.invariants.total == 0
+    assert dash.invariants.monitored == 1
+
+
 # ── render ───────────────────────────────────────────────────────────────
 
 

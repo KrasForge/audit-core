@@ -19,9 +19,12 @@ error), matching :mod:`audit_core.config`.
 from __future__ import annotations
 
 import json
+import logging
 import tomllib
 from copy import deepcopy
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 # Canonical severity tiers (matches p7 ``_VALID_SEVERITIES``).
 _SEVERITIES = ("critical", "high", "medium", "low", "informational")
@@ -154,11 +157,26 @@ def load_disclosure_policy(
 
 
 def normalize_severity(policy: dict, sev: str) -> str:
-    """Canonicalise *sev*, falling back to ``medium`` for unknown tiers."""
+    """Canonicalise *sev*, falling back to ``medium`` for unknown tiers.
+
+    An unrecognised, non-empty severity is *not* silently mapped to ``medium``:
+    it's surfaced with a ``WARNING`` first (#1790), so a mis-spelled severity in
+    the findings doesn't quietly inherit a medium-tier embargo. A blank / missing
+    severity is the expected "unspecified" case and stays silent.
+    """
     s = (sev or "").strip().lower()
     s = (policy.get("severityAliases") or {}).get(s, s)
     windows = policy.get("embargoDays") or {}
-    return s if s in windows else "medium"
+    if s in windows:
+        return s
+    if s:
+        logger.warning(
+            "disclosure policy: unknown severity %r -> defaulting to 'medium'; "
+            "check for a mis-spelled severity or add it to "
+            "embargoDays / severityAliases",
+            sev,
+        )
+    return "medium"
 
 
 def embargo_window(policy: dict, sev: str) -> int:

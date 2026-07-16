@@ -138,13 +138,20 @@ def compose_executive_summary(
     )
 
     # ── Severity distribution for exec summary ──
-    findings_list: list[dict] = triaged_findings.get("findings") or []
+    # Count from the assembled report set (report_prep.preFilled): it has already
+    # been through 8A cross-tier dedup/merge (#1305) and is exactly what the report
+    # body lists. Counting the raw triaged set instead produced a headline number
+    # that disagreed with the body (e.g. "10 finding(s)" over a 7-finding
+    # report). (#1782)
+    assembled: list[dict] = report_prep.get("preFilled") or []
     severity_counts: dict[str, int] = {}
-    for f in findings_list:
+    for f in assembled:
+        if not isinstance(f, dict):
+            continue
         sev = (f.get("severity") or "Unknown").capitalize()
         severity_counts[sev] = severity_counts.get(sev, 0) + 1
 
-    total = len(findings_list)
+    total = len(assembled)
     dist_parts: list[str] = []
     for sev in ["Critical", "High", "Medium", "Low", "Informational"]:
         cnt = severity_counts.get(sev, 0)
@@ -153,9 +160,12 @@ def compose_executive_summary(
 
     dist_text = ", ".join(dist_parts) if dist_parts else "no findings"
 
-    # ── Risk themes ──
+    # ── Risk themes (thematic summary drawn from the triage classification) ──
+    findings_list: list[dict] = triaged_findings.get("findings") or []
     risk_themes: set[str] = set()
     for f in findings_list:
+        if not isinstance(f, dict):
+            continue
         cat = (f.get("impactCategory") or f.get("classification") or "").strip()
         if cat:
             risk_themes.add(cat)
@@ -510,13 +520,42 @@ def _is_blank(v: object) -> bool:
     return v is None or v == "" or v == [] or v == {}
 
 
+# Per-finding prose (and hand-set annotation) the auditor writes: a non-blank
+# existing value wins over the rebuild so hand-written material survives a re-run.
+# ``disputeStatus`` belongs here even though it's a small enum, not free prose:
+# ``polish_findings`` always rebuilds it to the constant default "none" (never an
+# upstream correction), so letting the rebuild win would overwrite an auditor's
+# hand-set "disputed" while its paired ``disputeNotes`` prose survives — an
+# internally-contradictory record. Every other field is structured metadata
+# (severity, confidence, cwe, swc, status, the upstream ids) that must track the
+# rebuild so upstream corrections propagate instead of freezing at the first
+# write. (#1782, #1195)
+_FINDING_PROSE_FIELDS = frozenset({
+    "title", "affectedCode", "rootCause", "attackScenario", "impact",
+    "description", "poc", "recommendation", "platformNotes", "disputeNotes",
+    "disputeStatus",
+})
+
+
 def _merge_report_finding(existing: dict, rebuilt: dict) -> dict:
-    """Overlay a rebuilt finding onto the auditor's on-disk record: a non-blank
-    existing value (the auditor's prose) wins; the rebuild fills only blanks and
-    any key it doesn't produce is preserved."""
+    """Overlay a rebuilt finding onto the auditor's on-disk record.
+
+    Prose fields keep a non-blank *existing* value (the auditor's edits win);
+    structured fields track the rebuild so a corrected severity / confidence /
+    cwe / swc / status propagates instead of freezing at the first write (#1782),
+    falling back to the existing value only when the rebuild produced a blank. Any
+    key the rebuild doesn't produce at all is preserved (auditor-added extras)."""
     merged = dict(rebuilt)
     for k, v in existing.items():
-        if not _is_blank(v) or k not in merged:
+        if k not in merged:
+            # rebuild never produced this key — keep the auditor's value
+            merged[k] = v
+        elif k in _FINDING_PROSE_FIELDS:
+            # prose: a non-blank auditor edit wins over the rebuild
+            if not _is_blank(v):
+                merged[k] = v
+        elif _is_blank(merged.get(k)) and not _is_blank(v):
+            # structured: the rebuild wins, but don't destroy a value it left blank
             merged[k] = v
     return merged
 

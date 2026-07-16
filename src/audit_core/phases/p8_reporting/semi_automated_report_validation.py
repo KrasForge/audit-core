@@ -82,9 +82,15 @@ def check_hardening(pre_filled: list[dict]) -> list[HardeningFlag]:
                     ))
                     break
 
-        # Unquantified impact
+        # Unquantified impact. The currency/unit literals are word-boundary
+        # anchored so a substring match can't mask a genuinely unquantified
+        # impact — e.g. "ETH" inside "m**eth**od", "wei" inside "**wei**ght",
+        # "token"/"tvl"/"usd" inside longer words (#1784). Digits, "%", and "$"
+        # stay bare. ``tokens?`` keeps the common plural.
         impact = (f.get("impact") or "").strip()
-        if impact and not re.search(r"\d|%|\$|ETH|token|wei|USD|TVL", impact, re.IGNORECASE):
+        if impact and not re.search(
+            r"\d|%|\$|\b(?:ETH|tokens?|wei|USD|TVL)\b", impact, re.IGNORECASE,
+        ):
             flags.append(HardeningFlag(
                 assignedId=aid,
                 flag="Impact has no quantified value",
@@ -318,37 +324,42 @@ def detect_packaging_mistakes(pre_filled: list[dict]) -> list[PackagingWarning]:
 
 # ── 8B.4  Platform Compliance Check ─────────────────────────────────────
 
-_PLATFORM_REQUIREMENTS: dict[str, list[tuple[str, str]]] = {
+# Each requirement is ``(field_key, message, high_critical_only)``. The
+# ``high_critical_only`` flag gates the requirement to High/Critical findings
+# via an explicit boolean rather than sniffing the human-readable message for
+# the literal "High/Critical" — rewording a message no longer silently changes
+# severity gating (#1784).
+_PLATFORM_REQUIREMENTS: dict[str, list[tuple[str, str, bool]]] = {
     "code4rena": [
-        ("poc", "Code4rena requires inline PoC for High/Critical findings"),
-        ("rootCause", "Code4rena requires explicit root cause"),
-        ("impact", "Code4rena requires quantified impact"),
-        ("recommendation", "Code4rena requires explicit recommendation"),
+        ("poc", "Code4rena requires inline PoC for High/Critical findings", True),
+        ("rootCause", "Code4rena requires explicit root cause", False),
+        ("impact", "Code4rena requires quantified impact", False),
+        ("recommendation", "Code4rena requires explicit recommendation", False),
     ],
     "c4": [
-        ("poc", "Code4rena requires inline PoC for High/Critical findings"),
-        ("rootCause", "Code4rena requires explicit root cause"),
-        ("impact", "Code4rena requires quantified impact"),
-        ("recommendation", "Code4rena requires explicit recommendation"),
+        ("poc", "Code4rena requires inline PoC for High/Critical findings", True),
+        ("rootCause", "Code4rena requires explicit root cause", False),
+        ("impact", "Code4rena requires quantified impact", False),
+        ("recommendation", "Code4rena requires explicit recommendation", False),
     ],
     "cantina": [
-        ("poc", "Cantina requires PoC for High/Critical findings"),
-        ("rootCause", "Cantina requires root cause analysis"),
-        ("impact", "Cantina requires impact quantification"),
+        ("poc", "Cantina requires PoC for High/Critical findings", True),
+        ("rootCause", "Cantina requires root cause analysis", False),
+        ("impact", "Cantina requires impact quantification", False),
     ],
     "sherlock": [
-        ("rootCause", "Sherlock requires root cause"),
-        ("attackScenario", "Sherlock requires detailed attack scenario"),
-        ("poc", "Sherlock strongly recommends PoC"),
+        ("rootCause", "Sherlock requires root cause", False),
+        ("attackScenario", "Sherlock requires detailed attack scenario", False),
+        ("poc", "Sherlock strongly recommends PoC", False),
     ],
     "immunefi": [
-        ("impact", "Immunefi requires impact-first format with quantified damage"),
-        ("poc", "Immunefi requires working PoC"),
-        ("affectedCode", "Immunefi requires affected code reference"),
+        ("impact", "Immunefi requires impact-first format with quantified damage", False),
+        ("poc", "Immunefi requires working PoC", False),
+        ("affectedCode", "Immunefi requires affected code reference", False),
     ],
     "private": [
-        ("rootCause", "Private audit reports require root cause"),
-        ("recommendation", "Private audit reports require actionable recommendation"),
+        ("rootCause", "Private audit reports require root cause", False),
+        ("recommendation", "Private audit reports require actionable recommendation", False),
     ],
 }
 
@@ -371,15 +382,15 @@ def check_platform_compliance(
         sev = (f.get("severity") or "").lower()
         issues: list[str] = []
 
-        for field_key, msg in requirements:
+        for field_key, msg, high_critical_only in requirements:
             raw = f.get(field_key)
             if isinstance(raw, dict):
                 # poc is a PoCInfo dict; use its file/command as the value.
                 raw = raw.get("file") or raw.get("command") or ""
             val = str(raw or "").strip()
             if not val:
-                # Some requirements only apply to High/Critical
-                if "High/Critical" in msg and sev not in ("high", "critical"):
+                # Some requirements only apply to High/Critical findings.
+                if high_critical_only and sev not in ("high", "critical"):
                     continue
                 issues.append(msg)
 
@@ -415,7 +426,14 @@ _DISPUTE_PATTERNS: dict[str, dict[str, list[str]]] = {
         ],
     },
     "rounding": {
-        "triggers": ["rounding", "precision", "truncat", "round down", "round up", "wei"],
+        # Triggers are matched whole-word (see _trigger_matches), so the former
+        # "truncat" stem is spelled out as its real inflections rather than
+        # relying on substring matching. The matcher's optional plural suffix does
+        # not cover the "-ing" inflection, so "truncating" is listed too. (#1784)
+        "triggers": [
+            "rounding", "precision", "truncate", "truncated", "truncates",
+            "truncation", "truncating", "round down", "round up", "wei",
+        ],
         "counterarguments": [
             "Rounding error is negligible in practice",
             "Loss is bounded to dust amounts per transaction",
@@ -529,6 +547,32 @@ def _relevant_threat_text(finding_text: str, entries: list[str]) -> str:
     return " ".join(hits)
 
 
+_TRIGGER_RE_CACHE: dict[str, re.Pattern[str]] = {}
+
+
+def _trigger_matches(trigger: str, text: str) -> bool:
+    r"""Whole-word (``\b``-anchored) match of a dispute trigger in *text*.
+
+    Bare substring matching over-attached counterarguments — the ``dos`` trigger
+    fired inside any word containing "dos", ``owner`` inside "ownership",
+    ``hook`` inside "hooked" (#1784). Anchoring each trigger on word boundaries
+    keeps dispute prep scoped to findings that actually reference the pattern.
+    Multi-word triggers (e.g. "round down") match verbatim between boundaries.
+
+    An optional plural suffix (``(?:e?s)?``) is tolerated so inflected references
+    the old substring match caught still fire — "oracles", "callbacks",
+    "external calls", "reverts", "owners" — while the trailing ``\b`` still keeps
+    "ownership"/"hooked"/"kudos" from matching (the boundary after the optional
+    suffix rejects them). It does NOT cover the "-ing"/"-ed" inflections, so a
+    trigger needing those spells them out explicitly.
+    """
+    pat = _TRIGGER_RE_CACHE.get(trigger)
+    if pat is None:
+        pat = re.compile(rf"\b{re.escape(trigger)}(?:e?s)?\b")
+        _TRIGGER_RE_CACHE[trigger] = pat
+    return pat.search(text) is not None
+
+
 def prepare_dispute_material(
     pre_filled: list[dict],
     triaged_findings: dict,
@@ -588,7 +632,7 @@ def prepare_dispute_material(
         rebuttals: list[str] = []
 
         for _pattern_name, info in _DISPUTE_PATTERNS.items():
-            triggered = any(t in combined for t in info["triggers"])
+            triggered = any(_trigger_matches(t, combined) for t in info["triggers"])
             if triggered:
                 counterargs.extend(info["counterarguments"])
                 rebuttals.extend(info["rebuttals"])

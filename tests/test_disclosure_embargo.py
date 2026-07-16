@@ -5,11 +5,15 @@ from __future__ import annotations
 import json
 import sys
 
-from audit_core.phases.p8_reporting.disclosure_embargo import run_disclosure_embargo
+from audit_core.phases.p8_reporting.disclosure_embargo import (
+    merge_embargo_into_report,
+    run_disclosure_embargo,
+)
 from audit_core.phases.p8_reporting.disclosure_policy import (
     default_policy,
     load_disclosure_policy,
     load_disclosure_policy_data,
+    normalize_severity,
 )
 from audit_core.render import render
 
@@ -326,3 +330,96 @@ def test_run_without_policy_uses_default():
     res = run_disclosure_embargo(_TRIAGED)
     assert res["disclosureMode"] == "private-first"
     assert res["platform"] == ""
+
+
+# ── #1786: per-finding embargo block merged into report.json ─────────────
+
+
+def test_embargo_merged_into_report_findings():
+    # #1207: the per-finding embargo primitives (track / embargoDays / publicOn /
+    # safeHarbor) must actually land in report.json.findings[].disclosure.
+    triaged = {"findings": [
+        {"id": "C-01", "severity": "Critical", "deployed": True},
+        {"id": "L-01", "severity": "Low"},
+    ]}
+    terms = {"safeHarbor": {"exists": True, "reference": "SEAL Whitehat Safe Harbor"}}
+    plan = run_disclosure_embargo(triaged, terms, report_date="2026-01-01")
+    report = {"findings": [
+        {"id": "C-01", "title": "deployed critical"},
+        {"id": "L-01", "title": "low"},
+        {"id": "X-99", "title": "no matching embargo"},
+    ]}
+    merged = merge_embargo_into_report(report, plan)
+    by_id = {f["id"]: f for f in merged["findings"]}
+    # Deployed/live critical → private-live block citing the safe harbor.
+    assert by_id["C-01"]["disclosure"] == {
+        "track": "private-live", "embargoDays": 3, "publicOn": "2026-01-04",
+        "safeHarbor": "SEAL Whitehat Safe Harbor",
+    }
+    assert by_id["L-01"]["disclosure"]["track"] == "coordinated"
+    assert by_id["L-01"]["disclosure"]["embargoDays"] == 90
+    assert by_id["L-01"]["disclosure"]["safeHarbor"] == ""
+    # A finding with no matching embargo is left untouched.
+    assert "disclosure" not in by_id["X-99"]
+    # Idempotent: re-merging yields the same block.
+    assert merge_embargo_into_report(merged, plan) == merged
+
+
+def test_embargo_merge_matches_upstream_ids_and_is_graceful():
+    # The embargo is keyed by the triaged/source id; a report finding that carries
+    # it as findingId / sourceId (not `id`) must still match. (#1207/#1281)
+    triaged = {"findings": [{"id": "F-001", "severity": "High"}]}
+    plan = run_disclosure_embargo(triaged, report_date="2026-01-01")
+    report = {"findings": [{"id": "H-01", "findingId": "F-001", "title": "x"}]}
+    merged = merge_embargo_into_report(report, plan)
+    assert merged["findings"][0]["disclosure"]["embargoDays"] == 30
+    # Graceful degradation: null / non-dict / malformed inputs never raise.
+    assert merge_embargo_into_report(None, plan) is None
+    assert merge_embargo_into_report({"findings": "oops"}, plan) == {"findings": "oops"}
+    assert merge_embargo_into_report({"findings": [1, 2]}, None) == {"findings": [1, 2]}
+    assert merge_embargo_into_report({"findings": [{"id": "H-01"}]}, {}) == {
+        "findings": [{"id": "H-01"}]
+    }
+
+
+def test_non_numeric_terms_embargo_degrades():
+    # #1786 nit: a non-numeric engagement embargoDays (e.g. "30d") must degrade
+    # to "no agreed window", not raise — falls back to per-severity windows.
+    terms = {"disclosure": {"policy": "embargoed", "embargoDays": "30d"}}
+    res = run_disclosure_embargo(_TRIAGED, terms)
+    by_id = {e["findingId"]: e for e in res["embargoes"]}
+    assert by_id["H-01"]["embargoDays"] == 30
+    assert by_id["L-01"]["embargoDays"] == 90
+
+
+def test_invalid_report_date_surfaced_in_rationale():
+    # #1786 nit: an unparseable report_date must be distinguishable from "no date
+    # supplied" in the gate rationale, not silently swallowed into a generic hint.
+    res = run_disclosure_embargo(_TRIAGED, report_date="2026-13-99", today="2026-06-01")
+    assert res["readyForPublic"] is False
+    assert "not a valid ISO date" in res["gateRationale"]
+    assert "2026-13-99" in res["gateRationale"]
+    # A genuinely missing date still reads as missing, not invalid.
+    res2 = run_disclosure_embargo(_TRIAGED)
+    assert "missing --report-date" in res2["gateRationale"]
+    assert "not a valid ISO date" not in res2["gateRationale"]
+
+
+# ── #1790: unknown severity surfaced, not silently medium ────────────────
+
+
+def test_unknown_severity_warns_not_silent(caplog):
+    # #1790 nit: an unknown / mis-spelled severity must not *silently* get the
+    # medium window — it is surfaced via a WARNING while still defaulting.
+    import logging
+
+    policy = default_policy()
+    with caplog.at_level(logging.WARNING):
+        assert normalize_severity(policy, "hihg") == "medium"  # typo of "high"
+    assert "unknown severity" in caplog.text
+    assert "hihg" in caplog.text
+    # A blank / missing severity is the expected case and stays silent.
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        assert normalize_severity(policy, "") == "medium"
+    assert "unknown severity" not in caplog.text

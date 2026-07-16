@@ -21,7 +21,10 @@ _CLASS_TO_TAGS: dict[str, tuple[str, str]] = {
     # ── Common SWC smart-contract weakness classes ──────────────────────
     "reentrancy": ("SWC-107", "CWE-841"),
     "access-control": ("", "CWE-284"),
-    "missing-access-control": ("SWC-105", "CWE-284"),
+    # SWC-105 is specifically "Unprotected Ether Withdrawal"; a missing-modifier
+    # bug on a non-withdrawal path (e.g. a config setter) isn't that, so leave
+    # SWC blank and keep the generic access-control CWE. (#1780)
+    "missing-access-control": ("", "CWE-284"),
     "unprotected-selfdestruct": ("SWC-106", "CWE-284"),
     "arithmetic": ("SWC-101", "CWE-682"),
     "integer-overflow": ("SWC-101", "CWE-682"),
@@ -37,7 +40,12 @@ _CLASS_TO_TAGS: dict[str, tuple[str, str]] = {
     # ── p7 impact-classification vocabulary ─────────────────────────────
     "theft": ("", "CWE-284"),
     "governance-capture": ("", "CWE-284"),
-    "oracle-abuse": ("", "CWE-1339"),
+    # A trust-boundary / authorization violation. CWE-863 is Incorrect
+    # Authorization; SWC has no matching entry. (#1780)
+    "trust-violation": ("", "CWE-863"),
+    # CWE-1339 is numeric-precision, not price-manipulation / stale-feed; an
+    # oracle-abuse finding is a data-authenticity failure. (#1780)
+    "oracle-abuse": ("", "CWE-345"),
     "replay": ("SWC-121", "CWE-347"),
     "dos": ("SWC-113", "CWE-400"),
     "permanent-freeze": ("", "CWE-400"),
@@ -107,7 +115,7 @@ _KEYWORD_TO_CLASS: list[tuple[str, str]] = [
 
 def _normalise(token: str) -> str:
     """Lower-case a class token and hyphen-separate its words."""
-    t = (token or "").strip().lower()
+    t = str(token or "").strip().lower()
     for ch in (" ", "_", "/"):
         t = t.replace(ch, "-")
     while "--" in t:
@@ -129,10 +137,16 @@ def derive_finding_class(finding: dict) -> str:
     """Best-effort vulnerability class for a finding dict.
 
     Prefers an explicit ``classification`` / ``category`` / ``bugClass`` /
-    ``vulnClass`` field; falls back to keyword-matching the title + root cause.
-    Returns "" when nothing recognisable is found (→ empty CWE/SWC).
+    ``vulnClass`` / ``impactCategory`` field; falls back to keyword-matching the
+    title + root cause. Returns "" when nothing recognisable is found (→ empty
+    CWE/SWC).
+
+    ``impactCategory`` is the canonical class carried by a p7 ``TriagedFinding``
+    (which has no ``classification``); scanning it here is what makes the p7
+    impact vocabulary reachable for real-pipeline findings. (#1780)
     """
-    for key in ("classification", "category", "bugClass", "vulnClass"):
+    for key in ("classification", "category", "bugClass", "vulnClass",
+                "impactCategory"):
         cls = canonical_class(finding.get(key, ""))
         if cls:
             return cls
