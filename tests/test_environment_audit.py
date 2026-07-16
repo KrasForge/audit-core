@@ -1418,3 +1418,48 @@ impl Protocol {
         )
         assert len(result.environmentAssumptions) >= 8
         assert len(result.externalStateDependencies) >= 1
+
+
+def test_deadline_without_nonce_is_not_replay_enforced(tmp_path: Path) -> None:
+    # A deadline bounds the window but does NOT stop replay; only a nonce does.
+    # Gating enforcement on `deadline` masked exactly the missing-nonce bug.
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "Claim.sol").write_text("""
+pragma solidity ^0.8.0;
+contract Claim {
+    function claim(uint256 deadline, uint8 v, bytes32 r, bytes32 s) external {
+        require(block.timestamp <= deadline, "expired");
+        address signer = ecrecover(keccak256("x"), v, r, s);
+        require(signer == owner, "bad sig");
+    }
+}
+""")
+    a = EnvironmentAssumption(
+        assumption="Signatures include domain separator, deadline, and nonce to prevent replay",
+        enforcedInCode=False,
+    )
+    _detect_enforcement([a], tmp_path, {}, is_soroban=False)
+    assert a.enforcedInCode is False
+
+
+def test_nonce_present_is_replay_enforced(tmp_path: Path) -> None:
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "Permit.sol").write_text("""
+pragma solidity ^0.8.0;
+contract Permit {
+    mapping(address => uint256) public nonces;
+    function permit(address owner, uint8 v, bytes32 r, bytes32 s) external {
+        uint256 n = nonces[owner]++;
+        address signer = ecrecover(keccak256(abi.encode(owner, n)), v, r, s);
+        require(signer == owner);
+    }
+}
+""")
+    a = EnvironmentAssumption(
+        assumption="Signatures include domain separator, deadline, and nonce to prevent replay",
+        enforcedInCode=False,
+    )
+    _detect_enforcement([a], tmp_path, {}, is_soroban=False)
+    assert a.enforcedInCode is True

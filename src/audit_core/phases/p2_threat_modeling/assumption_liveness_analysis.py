@@ -44,7 +44,15 @@ _DEP_KEYWORDS: dict[str, list[str]] = {
     "fee": ["fee", "gas", "rent", "cost", "price", "premium", "bounty", "tip"],
 }
 
+# Ordered most-severe first: `_classify_impact` returns the FIRST class whose
+# keywords hit, so exploitability must precede operational-friction — otherwise
+# the ubiquitous privileged-actor words (admin/governance/upgrade/migrate)
+# shadow the theft verbs and "governance can bypass the timelock and drain the
+# treasury" is mislabelled operational-friction, which also suppresses the
+# expensive-recovery scenario that value-at-risk assumption should raise.
 _IMPACT_KEYWORDS: dict[str, list[str]] = {
+    "exploitability": ["drain", "steal", "extract", "manipulat", "spoof",
+                       "bypass", "escalat"],
     # "blocked"/"blocks" (protocol is blocked) — NOT bare "block", which
     # greedily matched "block.timestamp", "block production", and weird-erc20
     # "blocklisting", mislabelling timestamp/MEV assumptions as liveness. (#982)
@@ -55,8 +63,6 @@ _IMPACT_KEYWORDS: dict[str, list[str]] = {
     "operational-friction": ["manual", "operator", "admin", "governance",
                              "upgrade", "migrate"],
     "ux-degradation": ["delay", "slow", "wait", "retry", "confus", "unexpected"],
-    "exploitability": ["drain", "steal", "extract", "manipulat", "spoof",
-                       "bypass", "escalat"],
 }
 
 

@@ -610,3 +610,23 @@ def test_run_threat_outputs_null_nested_fields_no_crash(tmp_path):
         "topBugClasses": None, "specDriftFindings": None,
     }
     run_threat_outputs(tmp_path, {}, tm, output_dir=tmp_path)  # must not raise
+
+
+def test_existing_attack_tree_hypotheses_are_merged_not_overwritten(tmp_path) -> None:
+    # threat-outputs generates its own (risk-cluster/escalation/...) hypotheses,
+    # but must MERGE the attack-tree-derived hypotheses already in the artifact
+    # (written by 2.1.4) — Phase 5 seeds harnesses from them. They were being
+    # silently overwritten to zero.
+    existing = {
+        "hypotheses": [
+            {"hypothesis": "First depositor inflation attack",
+             "riskCluster": "", "testStrategy": ""},
+            {"hypothesis": "Donate-to-vault share manipulation",
+             "riskCluster": "", "testStrategy": ""},
+        ],
+        "attackTrees": [{"objective": "steal funds"}],
+    }
+    result = run_threat_outputs(tmp_path, {}, existing, output_dir=tmp_path)
+    texts = {h["hypothesis"] for h in result.to_dict()["hypotheses"]}
+    assert "First depositor inflation attack" in texts
+    assert "Donate-to-vault share manipulation" in texts

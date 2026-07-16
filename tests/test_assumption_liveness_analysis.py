@@ -955,3 +955,18 @@ def test_classify_impact_deadlock_compounds_are_liveness_failures():
     assert _classify_impact("The contract is deadlocked") == "liveness-failure"
     assert _classify_impact("a deadman switch guards it") == "liveness-failure"
     assert _classify_impact("swap must run before the deadline") != "liveness-failure"
+
+
+def test_impact_theft_beats_privileged_actor_words() -> None:
+    # "governance can drain the treasury" is exploitability, not operational-
+    # friction — the common privileged-actor words must not shadow theft verbs.
+    from audit_core.phases.p2_threat_modeling.assumption_liveness_analysis import (
+        _classify_impact,
+    )
+    assert _classify_impact(
+        "Governance can bypass the timelock and drain the treasury"
+    ) == "exploitability"
+    # a purely operational statement still classifies operational-friction
+    assert _classify_impact(
+        "Requires manual operator intervention"
+    ) == "operational-friction"

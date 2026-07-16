@@ -34,13 +34,24 @@ _CRITICAL_KEYWORDS: list[tuple[str, str]] = [
     ("borrow", "borrow/repay/liquidate"),
     ("repay", "borrow/repay/liquidate"),
     ("liquidat", "borrow/repay/liquidate"),
+    # AMM/DEX and staking core value movement — the single most value-moving
+    # entry points on those targets, previously unranked → defaulted to MEDIUM.
+    ("swap", "swap/trade"),
+    ("stake", "stake/unstake"),
+    ("unstake", "stake/unstake"),
     ("bridge", "bridge receive/finalize"),
     ("finalize", "bridge receive/finalize"),
     ("retry", "bridge receive/finalize"),
     ("oracle", "oracle-dependent mutation"),
     # getprice/getPrice is a HIGH valuation function per doc 2.2 (see
     # _HIGH_KEYWORDS), not CRITICAL — only price *mutations* are critical. (#997)
+    # Price WRITES come in many spellings beyond updatePrice; all are critical.
     ("updateprice", "oracle-dependent mutation"),
+    ("setprice", "oracle-dependent mutation"),
+    ("pushprice", "oracle-dependent mutation"),
+    ("reportprice", "oracle-dependent mutation"),
+    ("submitprice", "oracle-dependent mutation"),
+    ("transmit", "oracle-dependent mutation"),
     ("fee", "fee minting/share issuance"),
     ("issueshare", "fee minting/share issuance"),
     ("upgrade", "upgrade auth/initializer"),

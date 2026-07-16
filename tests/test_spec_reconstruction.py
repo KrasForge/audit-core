@@ -1022,3 +1022,16 @@ def test_extract_invariants_null_actor_name_no_crash():
     )
     actors = {"actors": [{"name": None, "powers": ["pause"]}]}
     _extract_invariants({}, {}, actors, {})  # must not raise
+
+
+def test_acc_round_withdraw_states_shares_up() -> None:
+    # ERC-4626 withdraw rounds SHARES UP (favor vault); the old invariant said
+    # "assets rounded DOWN", asserting a rounding that doesn't exist and dropping
+    # the real one. (#915-p2)
+    inv = _extract_invariants({"ercsDetected": ["ERC-4626"]}, {}, {}, {})
+    entries = {e.id: e for e in inv.accounting}
+    w = entries["acc-round-withdraw"]
+    assert "shares" in w.description.lower() and "up" in w.description.lower()
+    assert "previewWithdraw" in w.related
+    # sibling invariants remain correct
+    assert "down" in entries["acc-round-deposit"].description.lower()
