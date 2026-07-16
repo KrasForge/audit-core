@@ -203,6 +203,65 @@ def locus_fingerprint(finding: dict) -> str:
     return f"{file_}::{function}::{classification}"
 
 
+# A high-confidence flagship must not absorb a nearby site whose ROOT CAUSE
+# differs — two genuinely different bugs at the same file+function+classification
+# (a `_burn` revert DoS vs a post-slash underflow sink) are separately gradeable
+# and collapsing them into one flagship drops a real finding (#1965). A rooted
+# member merges into a cluster only when its root-cause description overlaps the
+# cluster's; a member with NO root cause is a bare cross-tier confirmation of the
+# same bug and stays mergeable (preserving the #1305 cross-tier dedup).
+_MECHANISM_MERGE_THRESHOLD = 0.4
+_MECHANISM_STOPWORDS = frozenset({
+    "the", "and", "for", "with", "when", "that", "this", "from", "into", "via",
+    "due", "does", "not", "but", "was", "are", "its", "his", "her", "before",
+    "after", "then", "than", "can", "may", "will", "have", "has", "a", "an",
+})
+
+
+def _rootcause_tokens(finding: dict) -> set[str]:
+    """Distinctive word tokens of a finding's root-cause description."""
+    text = _get(finding, "rootCause")
+    return {
+        t for t in re.split(r"\W+", text.lower())
+        if len(t) > 2 and t not in _MECHANISM_STOPWORDS
+    }
+
+
+def _mechanisms_compatible(a: dict, b: dict) -> bool:
+    """True when *a* and *b* describe the same underlying mechanism. (#1965)
+
+    A record with no root-cause tokens (a bare static hit / a fuzzer confirmation)
+    is compatible with anything at the same locus — it merely corroborates the
+    described bug. Two records that BOTH carry a root cause merge only when their
+    descriptions share enough distinctive tokens; otherwise they are different
+    bugs and must not be folded together.
+    """
+    ta, tb = _rootcause_tokens(a), _rootcause_tokens(b)
+    if not ta or not tb:
+        return True
+    overlap = len(ta & tb)
+    return overlap / min(len(ta), len(tb)) >= _MECHANISM_MERGE_THRESHOLD
+
+
+def _partition_by_mechanism(members: list[dict]) -> list[list[dict]]:
+    """Split a same-locus group into per-mechanism clusters. (#1965)
+
+    Greedy: each member joins the first cluster all of whose members it is
+    mechanism-compatible with, else it starts a new cluster. Same-bug records
+    (including undescribed corroborations) cluster together; a distinct-root-cause
+    finding forms its own cluster instead of being absorbed by a flagship.
+    """
+    clusters: list[list[dict]] = []
+    for m in members:
+        for cluster in clusters:
+            if all(_mechanisms_compatible(m, x) for x in cluster):
+                cluster.append(m)
+                break
+        else:
+            clusters.append([m])
+    return clusters
+
+
 def _has_poc(finding: dict) -> bool:
     """Whether a finding carries any PoC evidence (string or {file,...})."""
     poc = finding.get("poc")
@@ -290,7 +349,15 @@ def merge_findings_by_locus(findings: list[dict]) -> list[dict]:
         # merely share a filename (Token.sol, Vault.sol, IERC20.sol recur across
         # directories); split it per-file so a real second finding is not merged
         # away, while a bare basename still groups with a fuller path.
-        for members in _split_by_file(groups[key]):
+        # Split first by file (a basename can hold several real files), then by
+        # mechanism so a flagship never absorbs a distinct-root-cause site (#1965).
+        file_groups = _split_by_file(groups[key])
+        member_groups = [
+            cluster
+            for members in file_groups
+            for cluster in _partition_by_mechanism(members)
+        ]
+        for members in member_groups:
             if len(members) == 1:
                 result.append(members[0])
                 continue

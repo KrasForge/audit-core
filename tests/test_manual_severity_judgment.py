@@ -256,6 +256,36 @@ class TestAssignSeverity:
         triaged = assign_severity(prep, cal, vf)
         assert triaged[0].severity == "medium"
 
+    def test_p4_prior_seeds_severity_and_heuristic_kept_as_suggestion(self):
+        # #1960: the auditor's p4 add_finding severity is the prior — it seeds the
+        # triaged `severity`; the 7A/7B heuristic must NOT silently overwrite it
+        # and is preserved as `suggestedSeverity`. The finding resolves the prior
+        # via its sourceId → p4 finding id.
+        prep = {"findings": [
+            {"findingId": "CAND-001", "typicalSeverity": "High",
+             "accessLevel": "permissionless", "scope": ""},
+        ]}
+        cal = {"findings": [
+            {"findingId": "CAND-001", "severitySuggestion": "High"},
+        ]}
+        vf = {"findings": [
+            {"id": "CAND-001", "title": "Floating pragma", "sourceId": "F-003"},
+        ]}
+        manual = {"findings": [{"id": "F-003", "severity": "low"}]}
+        triaged = assign_severity(prep, cal, vf, manual)
+        assert triaged[0].severity == "low"            # p4 prior wins
+        assert triaged[0].suggestedSeverity == "high"  # heuristic preserved
+
+    def test_heuristic_seeds_severity_when_no_p4_prior(self):
+        # #1960: absent a p4 prior, the heuristic still seeds `severity`
+        # (unchanged behaviour), and is also surfaced as `suggestedSeverity`.
+        prep = {"findings": [{"findingId": "X-01", "typicalSeverity": "High"}]}
+        cal = {"findings": []}
+        vf = {"findings": [{"id": "X-01", "title": "Test"}]}
+        triaged = assign_severity(prep, cal, vf, {"findings": []})
+        assert triaged[0].severity == "high"
+        assert triaged[0].suggestedSeverity == "high"
+
     def test_candidate_only_finding_included(self):
         # #1186: a candidate promoted for investigation but not merged into
         # findings[] must still reach the triaged output.

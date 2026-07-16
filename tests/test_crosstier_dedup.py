@@ -80,6 +80,44 @@ def test_same_locus_two_tiers_merge_and_union_evidence():
     assert m["severity"] == "High"
 
 
+def test_same_locus_different_rootcause_stay_separate():
+    # #1965: two genuinely different bugs at the same file+function+classification
+    # (a `_burn` revert DoS vs a post-slash underflow) must NOT be folded into one
+    # flagship — different root cause ⇒ separately gradeable.
+    burn_dos = {
+        "id": "F-1", "title": "snapshot DoS", "severity": "Medium",
+        "classification": "dos", "file": "SlashStore.sol", "function": "_burn",
+        "rootCause": "uncapped _burn reverts when previewWithdraw exceeds balanceOf",
+    }
+    underflow = {
+        "id": "F-2", "title": "post-slash underflow", "severity": "High",
+        "classification": "dos", "file": "SlashStore.sol", "function": "_burn",
+        "rootCause": "transferToSlashStore subtracts more than held causing underflow",
+    }
+    merged = merge_findings_by_locus([burn_dos, underflow])
+    assert len(merged) == 2                       # not absorbed into one flagship
+    assert all("mergedFrom" not in f for f in merged)
+
+
+def test_same_locus_same_rootcause_still_merges():
+    # #1965 regression guard: the anti-absorption guard must NOT block a genuine
+    # cross-tier duplicate — a bare confirmation (no root cause) still merges.
+    manual = {
+        "id": "F-1", "title": "Reentrancy in withdraw", "severity": "Medium",
+        "classification": "reentrancy", "file": "Vault.sol", "function": "withdraw",
+        "rootCause": "external call before state update",
+    }
+    fuzz = {
+        "id": "F-2", "title": "Reentrancy confirmed", "severity": "High",
+        "classification": "reentrancy", "file": "Vault.sol", "function": "withdraw",
+        "rootCause": "",  # bare confirmation of the same bug
+        "poc": {"file": "test/Re.t.sol"},
+    }
+    merged = merge_findings_by_locus([manual, fuzz])
+    assert len(merged) == 1
+    assert set(merged[0]["mergedFrom"]) == {"F-1", "F-2"}
+
+
 def test_different_classifications_same_function_stay_separate():
     theft = {
         "id": "F-1",

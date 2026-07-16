@@ -236,8 +236,16 @@ def assign_severity(
     severity_prep: dict,
     severity_calibration: dict,
     validated_findings: dict,
+    manual_findings: dict | None = None,
 ) -> list[TriagedFinding]:
-    """Combine 7A prep, 7B calibration, and 6C findings into triaged findings."""
+    """Combine 7A prep, 7B calibration, and 6C findings into triaged findings.
+
+    ``manual_findings`` (the p4 ``findings.json``) supplies the auditor's
+    ``add_finding`` severity as the *prior*: when a finding carries one it seeds
+    ``severity`` and the 7A/7B heuristic is preserved as ``suggestedSeverity``,
+    rather than the heuristic silently overwriting the auditor's grade. Only when
+    no prior exists does the heuristic seed ``severity``. (#1960)
+    """
     triaged: list[TriagedFinding] = []
 
     # Build lookup maps
@@ -250,6 +258,17 @@ def assign_severity(
     for cf in severity_calibration.get("findings") or []:
         if isinstance(cf, dict):
             cal_map[cf.get("findingId", "")] = cf
+
+    # Auditor prior: p4 add_finding severity, keyed by the finding's own id so a
+    # triaged record can resolve it via its sourceId (candidate → p4 finding) or
+    # its own id. Blank severities are skipped so they never shadow the heuristic.
+    prior_sev: dict[str, str] = {}
+    for mf in (manual_findings or {}).get("findings") or []:
+        if isinstance(mf, dict):
+            fid = str(mf.get("id") or mf.get("findingId") or "")
+            sev = _norm_sev(mf.get("severity", ""))
+            if fid and sev:
+                prior_sev[fid] = sev
 
     # Iterate validated findings AND candidate-only records. 7A/7B keep both
     # alive, so a candidate promoted for investigation but not merged into
@@ -273,15 +292,23 @@ def assign_severity(
         prep = prep_map.get(fid, {})
         cal = cal_map.get(fid, {})
 
-        # Severity: prefer calibration suggestion, fall back to prep typical.
-        # Persist lowercase — the 7.5 schema, platform leaves and _SEVERITY_RANK
-        # are all lowercase, so a Title-case "Medium" silently fails consumers.
-        severity = _norm_sev(
+        # Heuristic severity from the 7A/7B signals: prefer calibration
+        # suggestion, fall back to prep typical. Persist lowercase — the 7.5
+        # schema, platform leaves and _SEVERITY_RANK are all lowercase, so a
+        # Title-case "Medium" silently fails consumers.
+        heuristic = _norm_sev(
             cal.get("severitySuggestion", "")
             or (prep.get("platformRubric") or {}).get("suggestedSeverity", "")
             or prep.get("typicalSeverity", "")
             or "Medium"
         )
+        # The auditor's p4 severity (matched via sourceId → p4 finding id, then
+        # the finding's own id) is the prior and wins as the base ``severity``;
+        # the heuristic is kept as ``suggestedSeverity`` so it informs rather than
+        # overrides the auditor's grade. Absent a prior, the heuristic seeds
+        # ``severity`` (unchanged behaviour). (#1960)
+        prior = prior_sev.get(vf.get("sourceId", "")) or prior_sev.get(fid, "")
+        severity = prior or heuristic
 
         # Confidence: prefer the calibrated band (#1301) that compounds
         # detection × validation × economics; fall back to the coarse 7A.3
@@ -323,6 +350,7 @@ def assign_severity(
             id=fid,
             title=title,
             severity=severity,
+            suggestedSeverity=heuristic,
             confidence=confidence,
             impactCategory=impact_cat,
             access=access,
@@ -766,18 +794,22 @@ def run_manual_severity_judgment(
     *,
     output_dir: Path | None = None,
     params: dict | None = None,
+    manual_findings: dict | None = None,
 ) -> TriagedFindings:
     """Phase 7C orchestrator — assemble triaged-findings.json from 7A/7B outputs.
 
     ``params`` carries operator-tunable knobs (e.g. ``params["sherlock"]`` for the
     strict-Medium loss-floor thresholds); the documented defaults apply when it
-    is absent.
+    is absent. ``manual_findings`` (the p4 ``findings.json``) supplies the
+    auditor's ``add_finding`` severity as the prior for each finding. (#1960)
     """
     _log("starting manual severity judgment prep")
 
     # 7C.1
     _log("── 7C.1 Final Severity Judgment ──")
-    triaged = assign_severity(severity_prep, severity_calibration, validated_findings)
+    triaged = assign_severity(
+        severity_prep, severity_calibration, validated_findings, manual_findings,
+    )
 
     if not triaged:
         _log("no findings to triage")

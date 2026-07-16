@@ -12,6 +12,7 @@ from audit_core.models import (
     ReportPrep,
 )
 from audit_core.phases.p8_reporting.automated_report_prep import (
+    _attack_scenarios,
     _title_similarity,
     assign_finding_ids,
     generate_report_skeleton,
@@ -280,6 +281,18 @@ class TestAssignFindingIds:
         assert mappings[0].severity == "Critical"
         assert mappings[0].assignedId == "C-01"
 
+    def test_finalseverity_overrides_severity(self):
+        # #1960/#1962: a calibrated finalSeverity is authoritative over the
+        # triage-time severity, so the id + bucket track the calibration, not the
+        # stale prior.
+        findings = [
+            {"findingId": "A", "severity": "high", "finalSeverity": "low",
+             "title": "downgraded on calibration"},
+        ]
+        mappings = assign_finding_ids(findings)
+        assert mappings[0].severity == "Low"
+        assert mappings[0].assignedId == "L-01"
+
     def test_full_sample(self):
         mappings = assign_finding_ids(SAMPLE_TRIAGED_FINDINGS["findings"])
         assert len(mappings) == 5
@@ -325,33 +338,64 @@ class TestPrefillFindingTemplates:
     def test_empty_findings(self):
         assert prefill_finding_templates([], []) == []
 
-    def test_attack_scenario_fallback(self):
-        # `conditions` (str) is the secondary carrier when assumptions is empty.
-        findings = [{"findingId": "F-1", "title": "Bug", "conditions": "need stale oracle"}]
-        mappings = [FindingIdMapping(findingId="F-1", assignedId="M-01", severity="Medium")]
-        result = prefill_finding_templates(findings, mappings)
-        assert result[0].attackScenario == "need stale oracle"
-
-    def test_attack_scenario_from_assumptions(self):
-        # #1272: 7C.1 carries the scenario/precondition content in `assumptions`
-        # (a list) — the primary carrier, ahead of `conditions`.
+    def test_attack_scenario_not_borrowed_from_assumptions_or_conditions(self):
+        # #1966: the templated p7 threat-model strings that land in `assumptions`/
+        # `conditions` (joined by loose token overlap) are non-sequiturs on most
+        # findings, so they must NOT become the Attack Scenario. With no real
+        # scenario source, the field is left empty (the renderer suppresses it).
         findings = [{"findingId": "F-1", "title": "Bug",
-                     "assumptions": ["oracle stale > 1h", "no circuit breaker"],
-                     "conditions": ""}]
+                     "assumptions": ["violates 'storage layout compatible across upgrade'"],
+                     "conditions": "external dependency behaves as expected"}]
         mappings = [FindingIdMapping(findingId="F-1", assignedId="M-01", severity="Medium")]
         result = prefill_finding_templates(findings, mappings)
-        assert "oracle stale" in result[0].attackScenario
-        assert "circuit breaker" in result[0].attackScenario
+        assert result[0].attackScenario == ""
+
+    def test_attack_scenario_from_validated_call_sequence(self):
+        # #1966: Attack Scenario is bound to the finding's REAL exploit narrative
+        # (the validated call sequence), rejoined via the finding's ids.
+        findings = [{"findingId": "CAND-001", "title": "Sig reuse", "sourceId": "F-2"}]
+        mappings = [FindingIdMapping(findingId="CAND-001", assignedId="M-01",
+                                     severity="Medium")]
+        scenarios = {"F-2": "Attacker call sequence: sign() → replay() → withdraw()"}
+        result = prefill_finding_templates(findings, mappings, None, scenarios)
+        assert "replay()" in result[0].attackScenario
+
+    def test_build_attack_scenarios_from_validated_findings(self):
+        # #1966: _attack_scenarios composes a real narrative from callSequence,
+        # keyed by both id and sourceId.
+        vf = {"findings": [
+            {"id": "CAND-001", "sourceId": "F-2",
+             "callSequence": ["sign(op)", "frontrun", "withdraw()"]},
+            {"id": "CAND-002", "redTeamReason": "drains via rounding"},
+        ]}
+        m = _attack_scenarios(vf)
+        assert "sign(op) → frontrun → withdraw()" in m["CAND-001"]
+        assert m["F-2"] == m["CAND-001"]          # keyed by sourceId too
+        assert m["CAND-002"] == "drains via rounding"
 
     def test_poc_dict_extracts_file(self):
         # TriagedFinding.poc is a TriagedPoCInfo dict {file,command,expectedOutput};
-        # PreFilledFinding.poc/affectedCode are str → take poc.file.
+        # PreFilledFinding.poc is a str → take poc.file. But "Affected Code" must
+        # NOT be the PoC scaffold path — it stays empty here (no source location
+        # known) rather than pointing at the generated test. (#1967)
         findings = [{"findingId": "F-1", "title": "Bug",
                       "poc": {"file": "test/Exploit.t.sol", "command": "forge test"}}]
         mappings = [FindingIdMapping(findingId="F-1", assignedId="H-01", severity="High")]
         result = prefill_finding_templates(findings, mappings)
         assert result[0].poc == "test/Exploit.t.sol"
-        assert result[0].affectedCode == "test/Exploit.t.sol"
+        assert result[0].affectedCode == ""  # not the PoC path (#1967)
+
+    def test_affected_code_from_source_location(self):
+        # #1967: "Affected Code" is the source file:line rejoined from p4
+        # findings.json via the finding's sourceId, NOT the PoC scaffold path.
+        findings = [{"findingId": "CAND-001", "title": "Bug", "sourceId": "F-3",
+                      "poc": {"file": "audit-output/.../Exploit_CAND_001.t.sol"}}]
+        mappings = [FindingIdMapping(findingId="CAND-001", assignedId="H-01",
+                                     severity="High")]
+        src_locs = {"F-3": "src/MagicSpend.sol:142"}
+        result = prefill_finding_templates(findings, mappings, src_locs)
+        assert result[0].affectedCode == "src/MagicSpend.sol:142"
+        assert "Exploit_CAND_001" in result[0].poc  # PoC path kept in poc field
 
     def test_confidence_from_nested(self):
         findings = [{"findingId": "F-1", "title": "Bug",

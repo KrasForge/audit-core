@@ -167,12 +167,28 @@ def apply_severity_decisions(
     }
     props = _normalise(proposals)
 
+    # ``apply`` matches proposals against the finding *records* in
+    # triaged-findings.json, which ``severity_triage`` (7C) writes. If that file
+    # holds no records yet (``prepare_severity_decisions`` only writes the
+    # decision-*task* list, never the records), every proposal would fail with the
+    # generic "unknown finding id" — masking the real cause: 7C has not run. Emit
+    # an actionable diagnostic instead so the fix ("run severity_triage first") is
+    # obvious. (#1959)
+    no_records = not by_id
+    empty_reason = (
+        "triaged-findings.json has no finding records — run severity_triage (7C) "
+        "before apply_severity_decisions"
+    )
+
     applied: list[dict] = []
     skipped: list[dict] = []
     for fid, fields in props.items():
         f = by_id.get(fid)
         if f is None:
-            skipped.append({"findingId": fid, "reason": "unknown finding id"})
+            skipped.append({
+                "findingId": fid,
+                "reason": empty_reason if no_records else "unknown finding id",
+            })
             continue
         if f.get("finalSeverity"):
             skipped.append({"findingId": fid,

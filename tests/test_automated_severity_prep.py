@@ -227,6 +227,71 @@ class TestCategoriseImpact:
         result = categorise_impact(findings)
         assert result[0].findingId == "CAND-001"
 
+
+class TestThreatModelImpactFloor:
+    # #1964: impact is calibrated up to the value/actor at risk under the threat
+    # model, not anchored to whether a PoC was authored.
+    THREAT_MODEL = {
+        "environmentAssumptions": [{
+            "assumption": "MagicSpend paymaster balance accounting is correct",
+            "breakageConsequence": "attacker can drain the paymaster deposit",
+            "enforcedInCode": False,
+        }],
+    }
+
+    def test_floor_raises_typical_severity(self):
+        # A "dos"-classified finding (typical Medium) that violates a fund-loss
+        # assumption is floored to High.
+        findings = [{"id": "F-1", "title": "MagicSpend balance underflow",
+                     "classification": "dos",
+                     "impact": "paymaster deposit drained"}]
+        result = categorise_impact(findings, self.THREAT_MODEL)
+        assert result[0].impactFloor == "High"
+        assert result[0].typicalSeverity == "High"     # raised from Medium
+
+    def test_no_floor_without_threat_model(self):
+        findings = [{"id": "F-1", "title": "x", "classification": "dos",
+                     "impact": "paymaster deposit drained"}]
+        result = categorise_impact(findings)          # no threat model
+        assert result[0].impactFloor == ""
+        assert result[0].typicalSeverity == "Medium"
+
+    def test_floor_never_lowers(self):
+        # A theft finding (Critical) is not lowered by a mere High floor.
+        findings = [{"id": "F-1", "title": "drain", "classification": "theft",
+                     "impact": "attacker drains everything"}]
+        result = categorise_impact(findings, self.THREAT_MODEL)
+        assert result[0].typicalSeverity == "Critical"
+
+    def test_floor_suppresses_low_confidence_cap(self):
+        # #1964: the low-confidence (no-PoC) cap must NOT drop a threat-floored
+        # High to Medium.
+        capped, rules = apply_platform_rubric(
+            "High", "permissionless", "protocol-wide", "low",
+            has_poc=False, impact_category="dos", platform="code4rena",
+            impact_floor="High",
+        )
+        assert capped == "High"
+        assert not any("Low confidence caps" in r for r in rules)
+
+    def test_no_floor_still_caps_low_confidence(self):
+        # Regression guard: without a floor the low-confidence cap still fires, so
+        # the grade drops below High (code4rena then further collapses to QA).
+        capped, rules = apply_platform_rubric(
+            "High", "permissionless", "protocol-wide", "low",
+            has_poc=False, impact_category="dos", platform="code4rena",
+        )
+        assert capped != "High"
+        assert any("Low confidence caps" in r for r in rules)
+
+    def test_floor_suppresses_immunefi_no_poc_cap(self):
+        capped, _ = apply_platform_rubric(
+            "High", "permissionless", "protocol-wide", "high",
+            has_poc=False, impact_category="dos", platform="immunefi",
+            impact_floor="High",
+        )
+        assert capped == "High"
+
     def test_multiple_findings(self):
         findings = [
             {"id": "F-1", "title": "A", "classification": "theft"},

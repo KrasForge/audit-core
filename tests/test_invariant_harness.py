@@ -181,6 +181,62 @@ def test_interface_and_struct_params_yield_compilable_defaults():
     )
 
 
+# -- out-of-scope struct params are skipped, not emitted broken (#1963) ------
+
+_AA_SOURCE = """\
+import {UserOperation} from "account-abstraction/interfaces/UserOperation.sol";
+
+contract MagicSpend {
+    struct WithdrawRequest { address asset; uint256 amount; }
+
+    function validatePaymasterUserOp(UserOperation calldata userOp) external {}
+    function withdraw(WithdrawRequest memory req) external {}
+    function ownerWithdraw(address asset, uint256 amount) external {}
+}
+"""
+
+
+def test_out_of_scope_struct_param_entry_point_is_skipped():
+    # #1963: `UserOperation` is a struct declared in ANOTHER file, so the handler
+    # (which imports only the target contract) cannot reference it — emitting
+    # `UserOperation memory _p0;` would not compile. That entry point must be
+    # skipped so the generated suite builds. Functions taking only in-scope types
+    # (WithdrawRequest is declared in-source; ownerWithdraw is all value types)
+    # are still driven.
+    eps = extract_entry_points(_AA_SOURCE, "MagicSpend")
+    by_name = {e.name: e for e in eps}
+    # the UserOperation param is flagged out-of-scope; the in-source struct is not.
+    assert by_name["validatePaymasterUserOp"].unscoped_params == (0,)
+    assert by_name["withdraw"].unscoped_params == ()
+
+    h = generate_handler("MagicSpend", "src/MagicSpend.sol", eps)
+    # the out-of-scope struct never reaches the handler source.
+    assert "UserOperation" not in h
+    assert "h_validatePaymasterUserOp" not in h
+    # drivable functions are still generated.
+    assert "h_ownerWithdraw" in h
+    assert "h_withdraw" in h
+
+    # the suite wires selectors only for driven handlers, so it stays consistent.
+    suite = generate_invariants("MagicSpend", "src/MagicSpend.sol", [], eps)
+    assert "UserOperation" not in suite
+    assert "Handler.h_validatePaymasterUserOp.selector" not in suite
+    assert "Handler.h_ownerWithdraw.selector" in suite
+
+
+def test_manifest_functions_exclude_skipped_struct_entry_points():
+    # #1963: write_harness's driven-function list must not advertise an entry
+    # point the handler skipped as un-constructable.
+    import tempfile
+    from pathlib import Path as _P
+
+    eps = extract_entry_points(_AA_SOURCE, "MagicSpend")
+    with tempfile.TemporaryDirectory() as d:
+        manifest = write_harness(_P(d), "MagicSpend", "src/MagicSpend.sol", eps, [])
+    assert "validatePaymasterUserOp" not in manifest["functions"]
+    assert "ownerWithdraw" in manifest["functions"]
+
+
 def test_default_value_primitives_unchanged_interface_cast():
     # Value-type defaults are untouched; only user-defined (Capitalised) type
     # tokens gain the interface/contract cast.

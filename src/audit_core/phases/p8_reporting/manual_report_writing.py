@@ -23,6 +23,7 @@ from audit_core.models import (
     ReportFinding,
     ReportMeta,
     TraceLink,
+    effective_severity,
 )
 from audit_core.phases.p8_reporting.cwe_swc import cwe_swc_for
 from audit_core.runner import log, save_raw
@@ -123,8 +124,16 @@ def compose_executive_summary(
     triaged_findings: dict,
     fingerprint: dict,
     threat_model: dict,
+    findings: list[ReportFinding] | None = None,
 ) -> tuple[ReportMeta, str, str]:
-    """8C.1 — Build meta, executive summary, and system overview."""
+    """8C.1 — Build meta, executive summary, and system overview.
+
+    ``findings`` is the assembled report body (the polished ``ReportFinding``
+    list this run emits). The exec-summary severity histogram is computed from it
+    so the headline can never disagree with the finding table it sits above —
+    recomputed at write time rather than read from a ``report-prep`` field that
+    was baked before a later severity (re)calibration. (#1962)
+    """
     # ── Meta (carry from 8A) ──
     meta_raw = report_prep.get("meta") or {}
     meta = ReportMeta(
@@ -138,20 +147,26 @@ def compose_executive_summary(
     )
 
     # ── Severity distribution for exec summary ──
-    # Count from the assembled report set (report_prep.preFilled): it has already
-    # been through 8A cross-tier dedup/merge (#1305) and is exactly what the report
-    # body lists. Counting the raw triaged set instead produced a headline number
-    # that disagreed with the body (e.g. "10 finding(s)" over a 7-finding
-    # report). (#1782)
-    assembled: list[dict] = report_prep.get("preFilled") or []
+    # Count from the assembled report body (the ``ReportFinding`` list this run
+    # emits), NOT a cached ``report-prep`` field: those findings are exactly what
+    # the report table lists, so the headline distribution can never disagree with
+    # the table below it even after a severity recalibration between prep and
+    # write. Falls back to ``report_prep.preFilled`` only when no findings are
+    # supplied (a caller that hasn't polished yet). (#1962, #1782, #1305)
+    if findings is not None:
+        assembled_sevs = [(f.severity or "Unknown") for f in findings]
+    else:
+        assembled_sevs = [
+            (f.get("severity") or "Unknown")
+            for f in (report_prep.get("preFilled") or [])
+            if isinstance(f, dict)
+        ]
     severity_counts: dict[str, int] = {}
-    for f in assembled:
-        if not isinstance(f, dict):
-            continue
-        sev = (f.get("severity") or "Unknown").capitalize()
-        severity_counts[sev] = severity_counts.get(sev, 0) + 1
+    for sev in assembled_sevs:
+        key = sev.capitalize()
+        severity_counts[key] = severity_counts.get(key, 0) + 1
 
-    total = len(assembled)
+    total = len(assembled_sevs)
     dist_parts: list[str] = []
     for sev in ["Critical", "High", "Medium", "Low", "Informational"]:
         cnt = severity_counts.get(sev, 0)
@@ -421,6 +436,32 @@ def annotate_disputes(
 # ── 8C.7  Chained Exploits ───────────────────────────────────────────────
 
 
+def _chain_escalates(chain: dict) -> bool:
+    """True when a chain is a real capability→impact escalation, not co-located.
+
+    Phase 6.7 emits a chain even when its constituents merely share state without
+    the chain manufacturing severity — its own ``rationale`` says so ("co-located
+    findings sharing state; no capability→impact escalation" or "held at max member
+    severity, not escalated"). Such a "chain" is not a chain (a passkey flag →
+    floating pragma is not an attack path); surfacing it inflates the report and
+    lowers signal. Treat the builder's own verdict as authoritative: a rationale
+    that marks non-escalation is dropped, and a chain whose combined severity does
+    not exceed its members' is likewise not a real chain. (#1967)
+    """
+    rationale = str(chain.get("rationale") or "").lower()
+    if "no capability" in rationale or "not escalated" in rationale:
+        return False
+    # Structural backstop when the rationale is absent/rewritten: a chain must have
+    # both an enabler and an extractor to be a capability→impact path.
+    roles = {
+        str(s.get("role") or "").lower()
+        for s in (chain.get("steps") or []) if isinstance(s, dict)
+    }
+    if roles and not ({"enabler"} & roles and {"extractor"} & roles):
+        return False
+    return True
+
+
 def build_chained_exploits(exploit_chains: dict | None) -> list[dict]:
     """8C.7 — fold Phase 6.7's multi-step exploit chains into the report.
 
@@ -428,15 +469,25 @@ def build_chained_exploits(exploit_chains: dict | None) -> list[dict]:
     ``exploit-chains.json`` — frequently the highest-severity narrative in an
     audit (individually-medium findings that compose into a Critical) — but report
     writing never loaded that artifact, so the composed-exploit story silently
-    never reached ``report.json`` (#1278). Carry each chain through verbatim so the
-    "Chained exploits" section mirrors what p6.7 built. An absent, empty, or
-    malformed payload degrades to an empty section (a clean no-op).
+    never reached ``report.json`` (#1278). Carry each *real* chain through so the
+    "Chained exploits" section mirrors what p6.7 built, but drop co-located
+    "chains" the builder itself flagged as non-escalating so a no-op like
+    "passkey flag → floating pragma" never inflates the report (#1967). An absent,
+    empty, or malformed payload degrades to an empty section (a clean no-op).
     """
     chains = (exploit_chains or {}).get("chains") or []
     if not isinstance(chains, list):
         return []
-    surfaced = [c for c in chains if isinstance(c, dict)]
-    _log(f"folded {len(surfaced)} exploit chain(s) into the report")
+    surfaced = [
+        c for c in chains if isinstance(c, dict) and _chain_escalates(c)
+    ]
+    dropped = sum(
+        1 for c in chains if isinstance(c, dict) and not _chain_escalates(c)
+    )
+    _log(
+        f"folded {len(surfaced)} exploit chain(s) into the report"
+        + (f"; dropped {dropped} non-escalating (co-located) chain(s)" if dropped else "")
+    )
     return surfaced
 
 
@@ -505,9 +556,12 @@ def _extract_informationals(
                     note += f" — {reason}"
                 informationals.append(note)
 
-    # Informational-severity triaged findings
+    # Informational-severity triaged findings — read the calibrated finalSeverity
+    # (falling back to severity) so a finding graded down to informational in p7C
+    # lands in this section instead of being missed by the stale triage grade.
+    # (#1960)
     for f in triaged_findings.get("findings") or []:
-        sev = (f.get("severity") or "").lower()
+        sev = effective_severity(f).lower()
         if sev == "informational":
             title = f.get("title") or f.get("id") or ""
             if title:
@@ -565,34 +619,52 @@ def _merge_report_finding(existing: dict, rebuilt: dict) -> dict:
 _PRESERVE_TOP = ("executiveSummary", "systemOverview")
 
 
+def _report_finding_key(f: dict) -> str:
+    """Stable cross-run identity for a report finding (#1961).
+
+    Keys on the upstream ``findingId`` / ``sourceId`` — the triaged/candidate id
+    that is stable across runs — before the assigned report ``id``. The assigned
+    id (``H-01`` / ``M-01`` / ``I-01``) encodes severity, so it *changes* when a
+    finding is recalibrated; keying the merge on it made the recalibrated
+    finding look brand-new and left the old-id copy in place, so re-running
+    report_write multiplied the finding set. The stable key upserts the same
+    finding in place regardless of an id change.
+    """
+    return f.get("findingId") or f.get("sourceId") or f.get("id") or ""
+
+
 def merge_report(existing: dict | None, rebuilt: dict) -> dict:
     """Merge a freshly-rebuilt 8C report over an existing report.json.
 
     8C regenerates the report from 8A/8B every run; a blind overwrite discarded
     the auditor's hand-written executive summary, system overview, and per-finding
-    prose. This upserts findings by id (auditor edits preserved, rebuild fills
-    gaps), keeps findings present only on disk, preserves the auditor's narrative
-    prose and any extra top-level keys, and is idempotent with no upstream
-    change. (#1195)
+    prose. This upserts findings by their stable upstream id (auditor edits
+    preserved, rebuild fills gaps), keeps findings present only on disk, preserves
+    the auditor's narrative prose and any extra top-level keys, and is idempotent
+    with no upstream change. Keying on the stable upstream id (not the volatile
+    assigned ``H-/M-/L-`` id, which changes when a severity is recalibrated) keeps
+    a re-run from appending a duplicate of every re-graded finding. (#1195, #1961)
     """
     if not existing:
         return rebuilt
-    ex_by_id: dict = {}
+    ex_by_key: dict = {}
     for f in existing.get("findings") or []:
-        if isinstance(f, dict) and f.get("id"):
-            ex_by_id[f["id"]] = f
+        if isinstance(f, dict):
+            key = _report_finding_key(f)
+            if key:
+                ex_by_key.setdefault(key, f)
 
     seen: set = set()
     merged_findings: list = []
     for rb in rebuilt.get("findings") or []:
-        fid = rb.get("id") if isinstance(rb, dict) else None
-        if fid and fid in ex_by_id:
-            merged_findings.append(_merge_report_finding(ex_by_id[fid], rb))
-            seen.add(fid)
+        key = _report_finding_key(rb) if isinstance(rb, dict) else ""
+        if key and key in ex_by_key:
+            merged_findings.append(_merge_report_finding(ex_by_key[key], rb))
+            seen.add(key)
         else:
             merged_findings.append(rb)
-    for fid, ex in ex_by_id.items():
-        if fid not in seen:
+    for key, ex in ex_by_key.items():
+        if key not in seen:
             merged_findings.append(ex)
 
     out = dict(rebuilt)
@@ -605,6 +677,34 @@ def merge_report(existing: dict | None, rebuilt: dict) -> dict:
         if k not in out:
             out[k] = v
     return out
+
+
+def finalize_report_hygiene(
+    report: dict,
+    repo: Path | str | None = None,
+    output_dir: Path | str | None = None,
+) -> dict:
+    """Scrub the assembled report before it is written outward-facing. (#1967)
+
+    Two passes, in order:
+
+    1. **Relativize machine-local paths** — strip the target-repo / audit-output
+       absolute prefixes (and collapse any residual home dir) so the report is
+       portable and no local username leaks. Covers the ``/home/<user>/…`` paths
+       the secrets-only redaction guard does not.
+    2. **Redact secrets** — run the whole object through the redaction guard so a
+       private key / mnemonic / API-key-bearing RPC URL pulled from an upstream
+       artefact never ships in the report (CLAUDE.md "Before sharing anything
+       outward").
+
+    A no-op on a clean, already-relative report.
+    """
+    from audit_core.redact import redact_obj, relativize_paths
+
+    roots = [str(p) for p in (output_dir, repo) if p]
+    scrubbed = relativize_paths(report, roots)
+    scrubbed = redact_obj(scrubbed)
+    return scrubbed if isinstance(scrubbed, dict) else report
 
 
 def run_manual_report_writing(
@@ -624,15 +724,16 @@ def run_manual_report_writing(
     """Phase 8C orchestrator — assemble the final report."""
     _log("starting manual report writing")
 
+    # 8C.2 — polish first so the exec summary (8C.1) can count its severity
+    # histogram from the actual assembled report body. (#1962)
+    _log("── 8C.2 Finding Prose Polishing ──")
+    findings = polish_findings(report_prep, report_validation)
+
     # 8C.1
     _log("── 8C.1 Executive Summary & System Overview ──")
     meta, exec_summary, system_overview = compose_executive_summary(
-        report_prep, triaged_findings, fingerprint, threat_model,
+        report_prep, triaged_findings, fingerprint, threat_model, findings,
     )
-
-    # 8C.2
-    _log("── 8C.2 Finding Prose Polishing ──")
-    findings = polish_findings(report_prep, report_validation)
 
     # 8C.3
     _log("── 8C.3 Platform-Specific Formatting ──")

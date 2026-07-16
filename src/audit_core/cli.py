@@ -3716,6 +3716,12 @@ def _cmd_exploit_prep(args: argparse.Namespace) -> None:
         None, output_dir / "p4_manual_review" / "exploit-candidates.json",
         None, "exploit-candidates.json",
     )
+    # Phase 4 suspicious sites — each gradeable site is promoted to its own
+    # candidate so it reaches the report instead of being dropped/absorbed. (#1965)
+    suspicious_sites = _load_json(
+        None, output_dir / "p4_manual_review" / "suspicious-sites.json",
+        None, "suspicious-sites.json",
+    )
     test_results = _load_json(
         args.test_results, p5_dir / "test-results.json", None, "test-results.json",
     )
@@ -3741,6 +3747,7 @@ def _cmd_exploit_prep(args: argparse.Namespace) -> None:
             fp_dir / "fingerprint.json", None, "fingerprint.json",
         ),
         review_candidates=review_candidates or None,
+        suspicious_sites=suspicious_sites or None,
     )
 
     ep_path = p6_dir / "exploit-prep.json"
@@ -4299,6 +4306,7 @@ def _cmd_severity_triage(args: argparse.Namespace) -> None:
     )
     p0_dir = output_dir / "p0_scoping"
     p2_dir = output_dir / "p2_threat_modeling"
+    p4_dir = output_dir / "p4_manual_review"
     p6_dir = output_dir / "p6_exploit_development"
     p7_dir = output_dir / "p7_severity_triage"
 
@@ -4320,6 +4328,11 @@ def _cmd_severity_triage(args: argparse.Namespace) -> None:
     scope = _load_json(
         args.scope, p0_dir / "scope.json", repo / "scope.json", "scope.json",
     )
+    # p4 add_finding severities — the auditor's prior for each finding (#1960)
+    manual_findings = _load_json(
+        getattr(args, "findings", None), p4_dir / "findings.json",
+        None, "findings.json",
+    )
 
     params = (
         _load_json(args.params, args.params, None, "params.json")
@@ -4331,6 +4344,7 @@ def _cmd_severity_triage(args: argparse.Namespace) -> None:
         threat_model, scope,
         output_dir=p7_dir,
         params=params or None,
+        manual_findings=manual_findings or None,
     )
 
     tf_path = p7_dir / "triaged-findings.json"
@@ -4353,6 +4367,7 @@ def _cmd_report_prep(args: argparse.Namespace) -> None:
     p0_dir = output_dir / "p0_scoping"
     p1_dir = output_dir / "p1_fingerprinting"
     p2_dir = output_dir / "p2_threat_modeling"
+    p4_dir = output_dir / "p4_manual_review"
     p5_dir = output_dir / "p5_dynamic_analysis"
     p6_dir = output_dir / "p6_exploit_development"
     p7_dir = output_dir / "p7_severity_triage"
@@ -4379,10 +4394,16 @@ def _cmd_report_prep(args: argparse.Namespace) -> None:
         args.validated_findings, p6_dir / "validated-findings.json",
         None, "validated-findings.json",
     )
+    # p4 findings.json carries source file:line for "Affected Code" (#1967)
+    manual_findings = _load_json(
+        getattr(args, "findings", None), p4_dir / "findings.json",
+        None, "findings.json",
+    )
 
     result = run_automated_report_prep(
         repo, triaged_findings, scope, fingerprint, threat_model,
         test_results, validated_findings, output_dir=p8_dir,
+        manual_findings=manual_findings or None,
     )
 
     rp_path = p8_dir / "report-prep.json"
@@ -4539,6 +4560,7 @@ def _cmd_report_write(args: argparse.Namespace) -> None:
         merge_embargo_into_report,
     )
     from audit_core.phases.p8_reporting.manual_report_writing import (
+        finalize_report_hygiene,
         merge_report,
         run_manual_report_writing,
     )
@@ -4612,6 +4634,8 @@ def _cmd_report_write(args: argparse.Namespace) -> None:
         None, "disclosure.json",
     )
     report_data = merge_embargo_into_report(report_data, disclosure_plan or None)
+    # relativize machine-local paths + redact secrets before the report ships (#1967)
+    report_data = finalize_report_hygiene(report_data, repo, output_dir)
     _emit(rw_path, report_data, markdown=getattr(args, "markdown", False))
     if getattr(args, "html", False):
         from audit_core.render import render_html
@@ -7753,6 +7777,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_st.add_argument("--validated-findings", type=Path, default=None, dest="validated_findings")
     p_st.add_argument("--threat-model", type=Path, default=None, dest="threat_model")
     p_st.add_argument("--scope", type=Path, default=None)
+    p_st.add_argument("--findings", type=Path, default=None, dest="findings")
     p_st.add_argument(
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
@@ -7776,6 +7801,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_rep.add_argument("--threat-model", type=Path, default=None, dest="threat_model")
     p_rep.add_argument("--test-results", type=Path, default=None, dest="test_results")
     p_rep.add_argument("--validated-findings", type=Path, default=None, dest="validated_findings")
+    p_rep.add_argument("--findings", type=Path, default=None, dest="findings")
     p_rep.add_argument(
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",

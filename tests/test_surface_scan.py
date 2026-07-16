@@ -9,6 +9,7 @@ from audit_core.phases.p1_fingerprinting.surface_scan import (
     _classify_rs_files,
     _classify_sol_files,
     _count_nsloc_native,
+    _derive_system_class,
     _find_source_root,
     _scan_soroban_content,
     _scan_source_content,
@@ -119,6 +120,101 @@ def test_scan_detects_vault_category(tmp_path: Path) -> None:
     )
     categories, _, _, _ = _scan_source_content([sol])
     assert "vault-erc4626" in categories
+
+
+def test_erc4337_wallet_not_mislabeled_as_vault_or_governance(tmp_path: Path) -> None:
+    # #1963: an ERC-4337 smart wallet / paymaster shares generic verbs with
+    # vaults (deposit), staking (claim) and governance (execute) but is none of
+    # them. It must be tagged account-abstraction and NOT co-tagged
+    # vault-erc4626 / staking-rewards / governance-timelock on those evidence-free
+    # generic matches.
+    sol = tmp_path / "MagicSpend.sol"
+    sol.write_text(
+        "import {UserOperation} from './IAccount.sol';\n"
+        "contract MagicSpend is IPaymaster {\n"
+        "    function validatePaymasterUserOp(UserOperation calldata userOp) external {}\n"
+        "    function entryPoint() public view returns (address) {}\n"
+        "    function deposit() external payable {}\n"     # generic vault-ish verb
+        "    function execute(bytes calldata data) external {}\n"  # generic gov verb
+        "    function claim() external {}\n"               # generic staking verb
+        "}\n"
+    )
+    categories, _, _, _ = _scan_source_content([sol])
+    assert "account-abstraction" in categories
+    assert "vault-erc4626" not in categories
+    assert "staking-rewards" not in categories
+    assert "governance-timelock" not in categories
+
+
+def test_generic_verbs_alone_do_not_assert_vault(tmp_path: Path) -> None:
+    # #1963: deposit + redeem (both generic) without the ERC-4626 conversion
+    # interface must NOT classify as a vault — the discriminating signal is
+    # absent.
+    sol = tmp_path / "Gift.sol"
+    sol.write_text(
+        "contract Gift {\n"
+        "    function deposit(uint256 amount) external {}\n"
+        "    function redeem(uint256 code) external {}\n"
+        "}\n"
+    )
+    categories, _, _, _ = _scan_source_content([sol])
+    assert "vault-erc4626" not in categories
+
+
+def test_real_vault_still_detected_with_conversion_interface(tmp_path: Path) -> None:
+    # #1963 (regression guard): a genuine ERC-4626 vault carries the discriminating
+    # conversion interface and is still classified.
+    sol = tmp_path / "Vault.sol"
+    sol.write_text(
+        "contract Vault {\n"
+        "    function deposit(uint256 assets) external {}\n"
+        "    function convertToShares(uint256 assets) public view returns (uint256) {}\n"
+        "    function totalAssets() public view returns (uint256) {}\n"
+        "}\n"
+    )
+    categories, _, _, _ = _scan_source_content([sol])
+    assert "vault-erc4626" in categories
+
+
+def test_derive_system_class_smart_account_wallet(tmp_path: Path) -> None:
+    # #1966: a positive, code-derived system class from the interfaces/mixins the
+    # target implements — the report can say what it IS (an ERC-4337 wallet), not
+    # just the DeFi keyword buckets.
+    sol = tmp_path / "CoinbaseSmartWallet.sol"
+    sol.write_text(
+        "import {UUPSUpgradeable} from 'openzeppelin/UUPSUpgradeable.sol';\n"
+        "contract CoinbaseSmartWallet is MultiOwnable, UUPSUpgradeable, ERC1271 {\n"
+        "    function validateUserOp(UserOperation calldata userOp) external {}\n"
+        "    function isValidSignature(bytes32 h, bytes calldata s) external {}\n"
+        "    function _authorizeUpgrade(address) internal override {}\n"
+        "    function verifyWebAuthn() internal {}\n"
+        "}\n"
+    )
+    label = _derive_system_class([sol])
+    assert label.startswith("ERC-4337 smart-account wallet")
+    assert "MultiOwnable" in label
+    assert "ERC-1271 signatures" in label
+    assert "UUPS-upgradeable" in label
+    assert "vault" not in label.lower()
+
+
+def test_derive_system_class_empty_for_plain_contract(tmp_path: Path) -> None:
+    sol = tmp_path / "Plain.sol"
+    sol.write_text("contract Plain { function foo() external {} }\n")
+    assert _derive_system_class([sol]) == ""
+
+
+def test_derive_system_class_populates_composition_model(tmp_path: Path) -> None:
+    # end-to-end: run_surface_scan sets fp.compositionModel from the derivation.
+    _write(
+        tmp_path / "src" / "Wallet.sol",
+        "contract Wallet is MultiOwnable {\n"
+        "    function validateUserOp(UserOperation calldata op) external {}\n"
+        "    function isValidSignature(bytes32 h, bytes calldata s) external {}\n"
+        "}\n",
+    )
+    fp = run_surface_scan(tmp_path, {}, {}, skip_tools=True)
+    assert "ERC-4337 smart-account wallet" in fp.compositionModel
 
 
 def test_scan_detects_upgrade_patterns(tmp_path: Path) -> None:

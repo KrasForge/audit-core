@@ -61,19 +61,19 @@ From `tools_report` / the Phase-0 pre-flight. A missing binary degrades graceful
 - [ ] `cargo-call-stack` (cargo-call-stack) — install: `cargo install cargo-call-stack`
 - [ ] `codeql` (CodeQL) — install: `download from github.com/github/codeql-cli-binaries`
 - [ ] `ethersolve` (Ethersolve)
-- [ ] `ethpector` (Ethpector) — install: `pipx install ethpector`
-- [ ] `evm-cfg-builder` (evm-cfg-builder) — install: `pipx install evm-cfg-builder`
-- [ ] `evmole` (EVMole) — install: `npm install -g evmole`
+- [ ] `ethpector` (Ethpector) — install: `pipx install ethpector   (or bash scripts/install-audit-toolchains.sh)`
+- [ ] `evm-cfg-builder` (evm-cfg-builder) — install: `pipx install evm-cfg-builder   (or bash scripts/install-audit-toolchains.sh)`
+- [ ] `evmole` (EVMole) — install: `npm install -g evmole   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `forge` (Foundry (forge)) — install: `curl -L https://foundry.paradigm.xyz | bash && foundryup   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `gambit` (Gambit) — install: `cargo install --git https://github.com/Certora/gambit`
-- [ ] `heimdall` (Heimdall) — install: `curl -L http://get.heimdall.rs | bash && bifrost`
+- [ ] `heimdall` (Heimdall) — install: `curl -L https://get.heimdall.rs | bash && bifrost   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `myth` (Mythril) — install: `pipx install mythril   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `olympix` (Olympix)
-- [ ] `panoramix` (Panoramix) — install: `pipx install panoramix-decompiler`
+- [ ] `panoramix` (Panoramix) — install: `pipx install panoramix-decompiler   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `pyrometer` (Pyrometer) — install: `cargo install --git https://github.com/nascentxyz/pyrometer`
 - [ ] `semgrep` (Semgrep) — install: `pipx install semgrep   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `slither` (Slither) — install: `pipx install slither-analyzer   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `solc` (solc SMTChecker) — install: `pipx install solc-select && solc-select install 0.8.26 && solc-select use 0.8.26`
 - [ ] `solhint` (Solhint) — install: `npm install -g solhint   (or bash scripts/install-audit-toolchains.sh)`
-- [ ] `surya` (Surya) — install: `npm install -g surya`
-- [ ] `wake` (Wake) — install: `pipx install eth-wake`
+- [ ] `surya` (Surya) — install: `npm install -g surya   (or bash scripts/install-audit-toolchains.sh)`
+- [ ] `wake` (Wake) — install: `pipx install eth-wake   (or bash scripts/install-audit-toolchains.sh)`
