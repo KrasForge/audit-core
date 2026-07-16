@@ -505,6 +505,29 @@ def _setup_wiring(handlers: list[str], deal_eth: str) -> list[str]:
 _FAIL_RE = re.compile(
     r"\[FAIL[.:]?\s*(?:Reason:\s*)?(?P<reason>[^\]]*)\]\s*(?P<name>\w+)\s*\(")
 _HARNESS_GLOB = "test/audit-core/*"
+# Foundry's canonical stateful-invariant method label (a member of the
+# test-results schema's valid methods). ``forge test`` over the generated
+# ``invariant_*`` suite IS a property-fuzzing campaign — the same engine class
+# as Echidna/Medusa, just Foundry's built-in one — so its runs/violations are
+# tagged ``invariant-fuzz`` (not a bare "invariant", which is not a schema
+# method and credits neither the fuzz nor the invariant coverage tier). (#1308)
+_METHOD = "invariant-fuzz"
+# Signatures that prove forge actually executed tests (vs failing at build/
+# setup). Used to tell a real all-pass/any-fail run apart from a compile error,
+# so a non-Foundry / non-compiling target is reported as "not run" rather than
+# surfacing a build error as a phantom invariant violation.
+_EXECUTED_RE = re.compile(r"Ran \d+ test|Suite result:|\[PASS\]|\[FAIL")
+
+
+def _tests_executed(text: str) -> bool:
+    """True when ``forge test`` output shows tests actually ran.
+
+    A non-zero exit with no such marker (and no parsed ``[FAIL]`` invariant)
+    means forge failed to build/setup the suite — a compile error, a missing
+    dependency, or a target that is not a Foundry project — not that an
+    invariant broke.
+    """
+    return _EXECUTED_RE.search(text) is not None
 
 
 def parse_invariant_failures(text: str) -> list[dict]:
@@ -524,7 +547,7 @@ def _to_violations(failures: list[dict]) -> list[dict]:
     return [
         {
             "property": f["name"],
-            "method": "invariant",
+            "method": _METHOD,
             "tool": "forge",
             "counterexample": f["reason"],
             "severity": "high",
@@ -558,11 +581,20 @@ def run_invariants(
                cwd=repo, timeout=timeout)
     text = (proc.stdout or "") + "\n" + (proc.stderr or "")
     failures = parse_invariant_failures(text)
+    # A non-zero exit with no parsed invariant failure and no sign a test ran is
+    # a build/setup failure (compile error, missing deps, not a Foundry project),
+    # not an invariant breach. Report it as not-run (ran stays False, no testRun,
+    # no violations) so the caller degrades cleanly instead of ingesting a
+    # phantom high-severity "violation" from an unbuildable scaffold. (#1308)
+    if proc.returncode != 0 and not failures and not _tests_executed(text):
+        result["skippedReason"] = (
+            "forge build/setup failed — invariant suite not executed")
+        return result
     result["ran"] = True
     result["ok"] = proc.returncode == 0 and not failures
     result["violations"] = _to_violations(failures)
     result["testRuns"] = [{
-        "method": "invariant", "tool": "forge", "target": "Invariants",
+        "method": _METHOD, "tool": "forge", "target": "Invariants",
         "property": "", "result": "pass" if result["ok"] else "fail",
         "counterexample": "", "duration": "", "coverage": "", "notes": "",
     }]
@@ -573,6 +605,36 @@ def run_invariants(
 
 _HANDLER_REL = "test/audit-core/Handler.sol"
 _SUITE_REL = "test/audit-core/Invariants.t.sol"
+
+
+def should_autorun_campaign(repo: Path, skip_tools: bool = False) -> bool:
+    """True when a Foundry-native invariant campaign can run against the suite.
+
+    Foundry ships its own stateful invariant fuzzer: ``forge test`` over the
+    generated ``invariant_*`` suite is a real property-fuzzing campaign that
+    needs only ``forge`` — none of Echidna/Medusa/Halmos. It is therefore the
+    always-available *baseline* campaign whenever the target is a Foundry
+    project, and the phase-5 result collector runs it automatically so a
+    forge-only environment gets an executed campaign instead of a scaffold
+    hand-off.
+
+    The trigger is conjunctive so a non-Foundry / non-compiling target degrades
+    cleanly rather than turning a clean scaffold hand-off into a noisy build
+    error:
+      - not ``skip_tools``;
+      - ``forge`` on PATH;
+      - the target is a Foundry project (``foundry.toml`` at the repo root) —
+        the cheap up-front signal that ``forge test`` can compile and run;
+      - the generated suite exists (``gen-invariants`` has run).
+    (#1308)
+    """
+    repo = Path(repo)
+    return bool(
+        not skip_tools
+        and which("forge")
+        and (repo / "foundry.toml").is_file()
+        and (repo / _SUITE_REL).is_file()
+    )
 
 
 def write_harness(

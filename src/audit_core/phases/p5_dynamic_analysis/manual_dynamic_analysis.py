@@ -32,6 +32,10 @@ from audit_core.phases.p4_manual_review.automated_review_prep import (
     _resolve_is_soroban,
 )
 from audit_core.phases.p5_dynamic_analysis.automated_test_prep import _forge_gas
+from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
+    run_invariants,
+    should_autorun_campaign,
+)
 from audit_core.runner import log, save_raw
 
 PHASE = "5C"
@@ -871,6 +875,41 @@ def carry_forward_workspace(
 # ── Orchestrator ────────────────────────────────────────────────────────
 
 
+def _campaign_to_models(camp: dict) -> tuple[list[SuiteRun], list[Violation]]:
+    """Map ``run_invariants``' dict output into 5C model entries.
+
+    ``run_invariants`` already tags its runs/violations with the canonical
+    ``invariant-fuzz`` method, so the coverage dashboard credits both the fuzz
+    and invariant tiers. Defaults keep an older/leaner payload well-formed.
+    """
+    runs = [
+        SuiteRun(
+            method=r.get("method") or "invariant-fuzz",
+            tool=r.get("tool") or "forge",
+            target=r.get("target", ""),
+            property=r.get("property", ""),
+            result=r.get("result", ""),
+            counterexample=r.get("counterexample", ""),
+            duration=r.get("duration", ""),
+            coverage=r.get("coverage", ""),
+            notes=r.get("notes", ""),
+        )
+        for r in camp.get("testRuns") or []
+    ]
+    viols = [
+        Violation(
+            property=v.get("property", ""),
+            method=v.get("method") or "invariant-fuzz",
+            tool=v.get("tool") or "forge",
+            counterexample=v.get("counterexample", ""),
+            severity=v.get("severity", ""),
+            findingId=v.get("findingId", ""),
+        )
+        for v in camp.get("violations") or []
+    ]
+    return runs, viols
+
+
 def run_manual_dynamic_analysis(
     repo: Path,
     test_workspace: dict,
@@ -937,6 +976,28 @@ def run_manual_dynamic_analysis(
             all_violations.extend(viols)
             all_proven.extend(proven)
             _log(f"  {path.name}: {len(runs)} runs, {len(viols)} violations ({fmt})")
+
+    # ── Baseline Foundry invariant campaign (#1308) ──────────────────
+    # Foundry's built-in stateful invariant fuzzer runs the generated
+    # test/audit-core suite as a real property-fuzzing campaign — it needs only
+    # ``forge``, none of Echidna/Medusa/Halmos (those are enhancements layered on
+    # when present). Run it as the always-available baseline whenever the target
+    # is a Foundry project, so a forge-only environment gets an executed campaign
+    # instead of a scaffold hand-off. The gate (foundry.toml + generated suite +
+    # forge) keeps a non-Foundry target degrading cleanly; ``run_invariants``
+    # reports a build/setup failure as not-run (never a fabricated violation).
+    if should_autorun_campaign(repo, skip_tools):
+        camp = run_invariants(repo, skip_tools=skip_tools)
+        if camp.get("ran"):
+            camp_runs, camp_viols = _campaign_to_models(camp)
+            all_runs.extend(camp_runs)
+            all_violations.extend(camp_viols)
+            _log(
+                f"ran Foundry invariant campaign: {len(camp_runs)} run(s), "
+                f"{len(camp_viols)} violation(s)"
+            )
+        elif camp.get("skippedReason"):
+            _log(f"Foundry invariant campaign not run: {camp['skippedReason']}")
 
     _log(
         f"total: {len(all_runs)} runs, {len(all_violations)} violations, "

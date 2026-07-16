@@ -16,10 +16,14 @@ produce a list of invariants and untested properties; this phase does three thin
   protocol's real getters, wrapped in a Foundry invariant suite with bounded handlers that drive
   the in-scope entry points. The suite must `forge build` and target the right contracts/selectors —
   a harness that doesn't compile proves nothing.
-- **Drives the fuzzers and provers.** Property fuzzers ([Echidna](../external-tools.md), Medusa,
-  Foundry invariant mode), symbolic/formal engines (Halmos, solc SMTChecker, Certora, Scribble),
-  and robustness passes (mutation, gas-DoS, fork) hammer the encoded properties looking for a
-  breaking sequence or a proof.
+- **Drives the fuzzers and provers.** The **baseline property-fuzzing campaign is Foundry's own
+  built-in invariant fuzzer** — `forge test` over the generated `invariant_*` suite is stateful
+  property fuzzing (the same engine class as Echidna/Medusa) and needs only `forge`, so it runs
+  wherever the target is a Foundry project. [Echidna](../external-tools.md) and Medusa are
+  *enhancement* fuzzers layered on the same handlers when their binaries are present; symbolic/formal
+  engines (Halmos, solc SMTChecker, Certora, Scribble) and robustness passes (mutation, gas-DoS, fork)
+  hammer the encoded properties looking for a breaking sequence or a proof. Echidna/Medusa/Halmos
+  being absent is **not** "no property-fuzzing campaign" — the Foundry baseline still runs.
 - **Measures how much the tests actually exercise.** Coverage and mutation analysis answer the
   question a green run can't: did the suite *reach* the code, or is "all tests pass" hiding an
   unaudited, merely-untested path? A surviving mutant or a coverage hole means "green" ≠
@@ -56,12 +60,16 @@ the binaries behind each step.
    existing suite, discovers candidate invariants, and scaffolds differential tests → `test-prep.json`.
 2. **Invariant harness generation** — `gen_invariants` emits a **runnable** Foundry invariant suite
    (`Handler.sol` + `Invariants.t.sol`) under `<repo>/test/audit-core/`, seeded from the protocol's
-   real actors, functions, and discovered invariants. `--run` executes it and ingests any violations.
+   real actors, functions, and discovered invariants. `--run` executes it immediately; otherwise the
+   Phase-5 collector (`test_results`) runs it as the baseline campaign (see step 4).
 3. **Handlers & adversarial mocks** — `test_workspace` builds bounded actor handlers (`deal` /
    `prank` / `bound` over in-scope entry points) and hostile counterparty mocks (fee-on-transfer,
    rebasing, callback, weird-decimal tokens), plus the fuzz-campaign scaffolds → `test-workspace.json`.
-4. **Fuzzing campaigns** — drive Echidna / Medusa / Foundry invariant mode over the encoded
-   properties; tune run length/depth, then minimise and triage each counterexample.
+4. **Fuzzing campaigns** — the **baseline** is Foundry's built-in invariant fuzzer: `test_results`
+   runs `forge test` over the generated suite automatically when the target is a Foundry project and
+   `forge` is on PATH (needs none of Echidna/Medusa/Halmos), folding any violation into
+   `test-results.json`. Echidna / Medusa layer on deeper campaigns over the same handlers when
+   present. Tune run length/depth, then minimise and triage each counterexample.
 5. **Formal / symbolic** — `halmos_check` (bounded symbolic proof over Foundry tests), `smtcheck`
    (solc's built-in CHC/BMC model checker), `certora_prep` (CVL spec + prover), `scribble_arm`
    (spec-annotation → runtime assertions), and `formal_verify` (runs the available EVM formal tools

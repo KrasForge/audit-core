@@ -316,7 +316,7 @@ drive the fuzzers/provers, and triage counterexamples into confirmed findings.
 | Invariant suite | `gen_invariants` (emits a **runnable** Foundry invariant suite under `<repo>/test/audit-core/`, seeded from the protocol's real actors/functions/invariants) |
 | Symbolic / formal | `halmos_check`, `smtcheck`, `certora_prep`, `scribble_arm`, `formal_verify` |
 | Robustness | `mutation_test`, `gas_dos_test`, `fork_test`, `incentive_sim` |
-| Fuzzing | echidna / medusa via `test_workspace` |
+| Fuzzing | **baseline: Foundry's built-in invariant fuzzer** (`test_results` runs `forge test` over the generated suite — needs only `forge`, no echidna/medusa/halmos); echidna / medusa layer on deeper campaigns via `test_workspace` when present |
 
 **Consumes:** invariants/untested properties from `p2_threat_modeling/invariants.json` and
 `p4_manual_review/`, actors/value-flow from `p1_fingerprinting/`.
@@ -342,6 +342,10 @@ honest account of which invariants were exercised and which tools were absent.
 `forge build` succeeds and that a deliberately-seeded violation IS caught before trusting
 a green run. Distinguish a real invariant break from a bad assertion or unrealistic setup.
 Report coverage honestly: which invariants got exercised, which tools were absent.
+**Echidna/Medusa/Halmos absence is not "no property-fuzzing campaign":** Foundry's own
+invariant fuzzer (`forge test` over the generated suite) is the baseline campaign and runs
+on `forge` alone — `test_results` executes it automatically for a Foundry-project target.
+The missing tools degrade only the *enhancement* campaigns.
 
 ---
 

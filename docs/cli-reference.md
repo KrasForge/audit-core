@@ -230,7 +230,7 @@ counterexamples. See [phases › p5](phases.md).
 |---|---|---|
 | `test-prep` | `tp` | Automated test prep (forge/hardhat/ape detection) → `test-prep.json` |
 | `test-workspace` | `twk` | Semi-automated testing — echidna/medusa fuzz scaffolds → `test-workspace.json` |
-| `test-results` | `tr` | Ingest dynamic-analysis results → `test-results.json` (`--scan-dir` repeatable) |
+| `test-results` | `tr` | Ingest dynamic-analysis results → `test-results.json` (`--scan-dir` repeatable). Also runs the generated suite under Foundry's built-in invariant fuzzer (`forge test`) as the baseline property-fuzzing campaign when the target is a Foundry project; `--skip-tools` collects only pre-existing result files |
 | `gen-invariants` | — | Generate a **runnable** Foundry invariant suite (`--run` to execute + ingest violations) |
 | `halmos-check` | — | Generate + run Halmos symbolic property tests |
 | `smtcheck` | — | Run solc's built-in SMTChecker (CHC/BMC) (`--engine`, `--timeout`) |

@@ -68,3 +68,72 @@ class TestRun:
         assert res["ran"] is True and res["ok"] is True
         assert res["violations"] == []
         assert res["testRuns"][0]["result"] == "pass"
+
+    def test_build_failure_is_not_a_violation(self, tmp_path, monkeypatch):
+        # A compile/setup failure (non-zero exit, no [FAIL], no test-execution
+        # marker) must NOT be reported as a failed campaign or a phantom
+        # high-severity violation — it is "suite not executed". (#1308)
+        class _Proc:
+            returncode = 1
+            stdout = 'Error (6275): Source "src/Vault.sol" not found.\nCompiler run failed'
+            stderr = ""
+
+        monkeypatch.setattr(ih, "which", lambda name: True)
+        monkeypatch.setattr(ih, "run", lambda *a, **k: _Proc())
+        res = ih.run_invariants(tmp_path)
+        assert res["ran"] is False
+        assert res["violations"] == []
+        assert res["testRuns"] == []
+        assert "build" in res["skippedReason"].lower()
+
+    def test_campaign_method_is_invariant_fuzz(self, tmp_path, monkeypatch):
+        # The Foundry stateful-invariant campaign is tagged with the canonical
+        # schema method so the coverage dashboard credits the fuzz + invariant
+        # tiers (a bare "invariant" is not a valid method). (#1308)
+        class _Proc:
+            returncode = 1
+            stdout = FAIL_OUTPUT
+            stderr = ""
+
+        monkeypatch.setattr(ih, "which", lambda name: True)
+        monkeypatch.setattr(ih, "run", lambda *a, **k: _Proc())
+        res = ih.run_invariants(tmp_path)
+        assert res["testRuns"][0]["method"] == "invariant-fuzz"
+        assert res["violations"][0]["method"] == "invariant-fuzz"
+
+
+class TestShouldAutorun:
+    """The conjunctive gate for the baseline Foundry invariant campaign. (#1308)"""
+
+    def _suite(self, repo):
+        d = repo / "test" / "audit-core"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "Invariants.t.sol").write_text("// suite")
+
+    def test_true_for_foundry_project_with_forge(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(ih, "which", lambda name: True)
+        (tmp_path / "foundry.toml").write_text("[profile.default]\n")
+        self._suite(tmp_path)
+        assert ih.should_autorun_campaign(tmp_path) is True
+
+    def test_false_without_foundry_toml(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(ih, "which", lambda name: True)
+        self._suite(tmp_path)
+        assert ih.should_autorun_campaign(tmp_path) is False
+
+    def test_false_without_generated_suite(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(ih, "which", lambda name: True)
+        (tmp_path / "foundry.toml").write_text("x\n")
+        assert ih.should_autorun_campaign(tmp_path) is False
+
+    def test_false_without_forge(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(ih, "which", lambda name: False)
+        (tmp_path / "foundry.toml").write_text("x\n")
+        self._suite(tmp_path)
+        assert ih.should_autorun_campaign(tmp_path) is False
+
+    def test_false_when_skip_tools(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(ih, "which", lambda name: True)
+        (tmp_path / "foundry.toml").write_text("x\n")
+        self._suite(tmp_path)
+        assert ih.should_autorun_campaign(tmp_path, skip_tools=True) is False
