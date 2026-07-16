@@ -1,0 +1,791 @@
+# Artifact reference
+
+The JSON artifacts the pipeline writes under `audit-output/pN_<phase>/` — which phase
+writes each one, its filename, purpose, and load-bearing fields. This is the field-level
+companion to the [architecture](architecture.md) "artifact flow" + "data model" overview
+and the [phases](phases.md) playbook.
+
+## Conventions
+
+- Every tool writes a `.json` artifact under `audit-output/p{N}_{phase}/` (plus a rendered
+  `.md` from `render.py`); later phases read the earlier ones, so the pipeline is a data
+  chain (see [architecture](architecture.md)).
+- Each artifact is a typed dataclass in `src/audit_core/models.py` that inherits the shared
+  `_Artefact` mixin (uniform `to_dict()` via `dataclasses.asdict`). Nested elements
+  (`Actor`, `InvariantEntry`, `Finding`, …) are their own dataclasses — this reference
+  covers the **97 top-level `_Artefact` classes**; open `models.py` for element schemas.
+- Every field carries a default, so a producer can emit a partial artifact and a consumer
+  still deserialises through the dataclass (`artifact_io.load_artifact`). `validate` checks
+  each artifact against its golden template shape and verifies cross-phase id-joins resolve
+  (see [tool surface](tool-surface.md)).
+- Class → file mapping below is authoritative (from the server's artifact map); a `.md`
+  sibling is rendered alongside each `.json`.
+
+---
+
+## p0 — Scoping · `p0_scoping/`
+
+Engagement ground truth before analysis: effective scope, upgrade/trust model, provenance
+integrity, effort concentration.
+
+### `scope.json` — `ScopeArtefact`
+The in/out-of-scope surface, chains, actors, dependencies, and upgrade model.
+
+| Field | Type | Notes |
+|---|---|---|
+| `engagement` | `EngagementMeta` | Client, dates, commit |
+| `target` | `TargetRepo` | Repo identity/root |
+| `inScope` / `outOfScope` | `list[str]` | Effective file surface |
+| `chains` | `list[ChainEntry]` | Target chains |
+| `actors` | `list[ScopeActor]` | Declared roles |
+| `dependencies` | `list[ScopeDependency]` | External deps |
+| `upgradeModel` | `str` | Proxy/immutable/etc. |
+| `severityRubric` | `str` | Platform rubric in force |
+| `previousAudits` / `knownIssues` | `list[…]` | Prior art, carve-outs |
+| `diffScope` | `dict` | PR/diff-audit narrowing |
+
+### `provenance.json` — `Provenance`
+Commit integrity, dependency pinning, build reproducibility, deployed-bytecode match.
+
+| Field | Type | Notes |
+|---|---|---|
+| `commit` / `commitVerified` / `commitVerificationStatus` | `str` / `bool` / `str` | Signed-commit check |
+| `submodules` | `list[SubmoduleEntry]` | Pin status |
+| `vendoredDeps` | `list[VendoredDep]` | Vendored `lib/` |
+| `generatedFiles` | `list[str]` | Non-source artefacts |
+| `buildReproducible` / `deployedBytecodeMatch` | `bool` | Supply-chain integrity |
+| `degraded` / `completeness` | `bool` / `float` | Degradation stamp |
+
+### `target-profile.json` — `TargetProfile`
+Protocol type, attacker objectives, and where effort concentrates.
+
+| Field | Type | Notes |
+|---|---|---|
+| `protocolType` | `str` | Lending/AMM/bridge/… |
+| `priorityObjectives` | `list[str]` | Attacker goals |
+| `selection` | `SelectionCriteria` | In/out-of-scope rationale |
+| `competitiveEdge` | `list[str]` | Where to dig |
+
+### `effort-estimate.json` — `EffortEstimate`
+nSLOC-driven hour/coverage budget for a formal engagement.
+
+| Field | Type | Notes |
+|---|---|---|
+| `nslocTotal` / `nslocSource` | `int` / `str` | Size basis |
+| `segments` | `list[EffortSegment]` | Per-area breakdown |
+| `reviewDaysTotal` / `auditorDaysTotal` / `calendarDaysNeeded` | `float` | Derived schedule |
+| `auditors` / `parallelEfficiency` | `int` / `float` | Team model |
+| `coverageGate` | `str` | Pass/fail vs window |
+| `levers` | `list[str]` | Scope-cut options |
+
+*(+9 more; see `models.py`)*
+
+### `sbom.json` — `Sbom`
+Software bill of materials: lockfiles, dependency pins, compiler, matched advisories.
+
+| Field | Type | Notes |
+|---|---|---|
+| `lockfiles` / `remappings` | `list[…]` | Build inputs |
+| `directDependencies` / `transitiveDependencies` / `submodules` | `list[DependencyPin]` | Pinned deps |
+| `compiler` / `compilerPinned` / `compilerKnownBugs` | `str` / `bool` / `list` | solc posture |
+| `unpinned` | `list[UnpinnedDep]` | Floating deps |
+| `advisoriesMatched` | `list[AdvisoryMatch]` | CVE/advisory hits |
+
+### `deployment-set.json` — `DeploymentSet`
+The deployed address set: chains, proxy/impl pairs, factories, enumerated children.
+
+| Field | Type | Notes |
+|---|---|---|
+| `chains` | `list[DeploymentChain]` | Per-chain deployments |
+| `proxyImplementationPairs` | `list[ProxyImplPair]` | Proxy↔impl |
+| `factories` / `enumeratedChildren` | `list[…]` | Factory-spawned instances |
+| `unresolved` | `list[str]` | Address gaps |
+| `onchainProbed` | `bool` | Live-probe flag |
+
+### `engagement-terms.json` — `EngagementTerms`
+Rules of engagement: NDA, disclosure, safe harbor, testing permissions, infra access.
+
+| Field | Type | Notes |
+|---|---|---|
+| `nda` / `disclosure` / `safeHarbor` | `NdaTerms` / `DisclosureTerms` / `SafeHarborTerms` | Legal terms |
+| `testing` / `infraAccess` | `TestingPermissions` / `InfraAccess` | What's authorised |
+| `signedBeforeTechnicalWork` / `roeGate` | `bool` / `str` | Gate before work starts |
+| `blockingGaps` | `list[str]` | Missing sign-offs |
+
+### `intake.json` — `Intake`
+Documentation-readiness intake questionnaire.
+
+| Field | Type | Notes |
+|---|---|---|
+| `questionnaire` | `dict` | Intake answers |
+| `documentationReadiness` | `DocumentationReadiness` | Docs-completeness score |
+
+### `scope-conflicts.json` — `ScopeConflicts`
+Where in-scope code references out-of-scope components; dependency reconciliation.
+
+| Field | Type | Notes |
+|---|---|---|
+| `outOfScopeReferenced` | `list[ScopeConflict]` | In-scope trusts out-of-scope |
+| `dependencyReconciliation` | `list[DependencyScopeReconciliation]` | Dep vs scope |
+| `boundarySuggestions` | `list[ScopeConflict]` | Proposed re-scoping |
+
+### `scope-signoff.json` — `ScopeSignoff`
+The client/auditor sign-off gate on the agreed scope.
+
+| Field | Type | Notes |
+|---|---|---|
+| `client` / `auditor` / `date` / `commit` | `str` | Signatories |
+| `agreedInScope` | `list[str]` | Frozen surface |
+| `outOfScopeAcknowledgements` | `list[OutOfScopeAck]` | Explicit carve-outs |
+| `signed` | `bool` | Gate satisfied |
+
+### `targets.json` — `TargetsArtefact`
+Multi-target engagement roll-up (several repos under one engagement).
+
+| Field | Type | Notes |
+|---|---|---|
+| `engagement` | `EngagementMeta` | Shared engagement meta |
+| `targets` | `list[EngagementTarget]` | Per-target entries |
+| `crossTarget` | `CrossTargetAnalysis` | Shared-code/cross-target risk |
+| `rollup` | `TargetsRollup` | Aggregate summary |
+
+---
+
+## p1 — Fingerprinting · `p1_fingerprinting/`
+
+Risk-oriented map of the system — framework, ERCs, actors, value flow, dependencies,
+architecture, lineage — read before anyone reads a contract top-to-bottom.
+
+### `fingerprint.json` — `Fingerprint`
+Protocol category, ERCs, compiler, upgrade model, and the fingerprint families.
+
+| Field | Type | Notes |
+|---|---|---|
+| `protocol` / `category` | `str` | Identity + class |
+| `chains` | `list[str]` | Target chains |
+| `scope` / `compiler` | `Scope` / `Compiler` | Surface + toolchain |
+| `upgradeModel` | `str` | Proxy/immutable/etc. |
+| `ercsDetected` | `list[str]` | Standards in use |
+| `assemblyUsed` | `bool` | Inline-assembly flag |
+| `dependencies` | `list[Dependency]` | External deps |
+| `metadataFingerprints` / `selectorFingerprints` / `abiFingerprints` / `structuralFingerprints` / `similarityFingerprints` | `list[…]` | Fingerprint families |
+| `compositionModel` | `str` | How contracts compose |
+
+*(+14 more; see `models.py` — incl. `complexityMetrics`, `storagePatterns`, `panicCount`/`unwrapCount` for packs)*
+
+### `actors.json` — `Actors`
+Privileged roles and the authorization model.
+
+| Field | Type | Notes |
+|---|---|---|
+| `actors` | `list[Actor]` | Roles + capabilities |
+| `trustBoundaries` | `list[str]` | Privilege seams |
+| `authModel` | `str` | Ownable/AccessControl/… |
+| `missingAuthFunctions` | `list[str]` | Unprotected entrypoints |
+
+### `value-flow.json` — `ValueFlow`
+Where value enters, rests, and leaves; token surface and MEV exposure.
+
+| Field | Type | Notes |
+|---|---|---|
+| `valueCustody` | `ValueCustody` | Who holds funds |
+| `feeExtractionPoints` | `list[str]` | Fee sites |
+| `accountingModel` | `str` | Shares/balances model |
+| `tokenSurface` | `TokenSurface` | Tokens handled |
+| `mevExposure` | `MevExposure` | MEV surface |
+| `roundingStrategy` | `RoundingStrategy` | Rounding direction |
+| `oracleRisks` | `OracleRisks` | Price dependencies |
+| `tokenCompatibilityMatrix` | `list[TokenCompatibilityEntry]` | Weird-token tolerance |
+
+*(+5 more; see `models.py`)*
+
+### `attack-surface.json` — `AttackSurface`
+Dependencies, async boundaries, lifecycle, timing deps, and coverage gaps.
+
+| Field | Type | Notes |
+|---|---|---|
+| `dependencies` | `list[Dependency]` | External surface |
+| `asyncBoundaries` | `list[AsyncBoundary]` | Callback/async seams |
+| `lifecycle` | `list[LifecycleState]` | State surface |
+| `timingDeps` / `livenessDeps` | `list[…]` | Timing/liveness assumptions |
+| `errorHandling` / `encodingRisks` | `list[…]` | Failure modes |
+| `attackSurface` | `list[AttackSurfaceEntry]` | Enumerated entry points |
+| `testCoverage` | `CoverageAnalysis` | Coverage over surface |
+
+*(+5 more; see `models.py`)*
+
+### `environment.json` — `Environment`
+Build/compiler/test/coverage environment established by `environment_setup`.
+
+| Field | Type | Notes |
+|---|---|---|
+| `framework` / `compilerVersions` | `str` / `list[str]` | Toolchain |
+| `optimizer` / `viaIR` | `Optimizer` / `bool` | Compile settings |
+| `buildSuccess` / `buildWarnings` | `bool` / `list[str]` | Build result |
+| `testResults` / `coverage` | `TestResults` / `Coverage` | Baseline suite |
+| `chainChecks` | `ChainChecks` | On-chain sanity |
+
+### `graph-analysis.json` — `GraphAnalysis`
+Call/inheritance graphs, CFG/DFG facts, tainted flows, read-only-reentrancy sites.
+
+| Field | Type | Notes |
+|---|---|---|
+| `callGraph` / `inheritanceGraph` | `CallGraphFacts` / `InheritanceGraphFacts` | Structure |
+| `sequenceDiagrams` | `SequenceDiagramFacts` | Interaction traces |
+| `cfgFacts` / `dfgFacts` | `list[…]` | Control/data flow |
+| `taintedValueFlows` | `list[TaintedValueFlow]` | Tainted value paths |
+| `readOnlyReentrancy` | `list[ReadOnlyReentrancyEntry]` | RO-reentrancy loci |
+| `externalCallCycles` / `deadCodeHotspots` | `list[…]` | Cycle/dead-code hotspots |
+
+*(+7 more; see `models.py`)*
+
+### `visualizations.json` — `Visualizations`
+Rendered call/inheritance/sequence graphs, storage maps, CFG/DFG, decompilations.
+
+| Field | Type | Notes |
+|---|---|---|
+| `callGraphs` / `inheritanceGraphs` / `sequenceDiagrams` | `list[VisualizationEntry]` | Diagram assets |
+| `storageMaps` | `list[StorageMapEntry]` | Storage layout maps |
+| `cfgs` / `dfgs` / `decompilations` | `list[…]` | Flow/decomp assets |
+
+### `erc-compliance.json` — `ErcComplianceMatrix`
+Per-standard conformance checks with pass/fail/warning tallies.
+
+| Field | Type | Notes |
+|---|---|---|
+| `detectedStandards` | `list[str]` | ERCs checked |
+| `checks` | `list[ErcComplianceCheck]` | Per-rule results |
+| `ercConformance` | `list[ErcConformance]` | Per-standard verdict |
+| `passCount` / `failCount` / `warningCount` | `int` | Tallies |
+
+### `recon.json` — `Recon`
+Prior-art recon: previous audits, related exploits, spec drift, git history.
+
+| Field | Type | Notes |
+|---|---|---|
+| `previousAudits` | `list[PreviousAudit]` | Past reports |
+| `relatedExploits` | `list[RelatedExploit]` | Comparable incidents |
+| `specDriftSources` / `specDrift` | `SpecDriftSources` / `list[SpecDriftItem]` | Docs-vs-code drift |
+| `gitHistory` | `GitHistory` | Change hotspots |
+| `activeBountyProgram` | `bool` | Existing bounty |
+
+### `storage-layout-diff.json` — `StorageLayoutDiffReport`
+Upgrade-safety storage-slot diff between two commits.
+
+| Field | Type | Notes |
+|---|---|---|
+| `baseCommit` / `headCommit` | `str` | Compared revs |
+| `contractsCompared` | `list[str]` | Scope |
+| `diffs` | `list[StorageSlotDiff]` | Per-slot changes |
+| `gapExhausted` / `gapUndersized` | `list[str]` | `__gap` issues |
+| `newSlotCollisions` / `namespaceCollisions` | `list[str]` | Collision risks |
+| `safe` | `bool` | Upgrade-safe verdict |
+
+### `zk-provenance.json` — `ZkProvenance`
+ZK circuit ↔ verifying-key provenance (regenerate-and-match).
+
+| Field | Type | Notes |
+|---|---|---|
+| `circuitHash` / `regeneratedVkHash` / `deployedVkHash` | `str` | Hash chain |
+| `vkMatch` | `bool \| str` | VK match verdict |
+| `ceremonyVerified` | `bool \| str` | Trusted-setup check |
+| `degraded` | `bool` | Tooling-absent flag |
+
+---
+
+## p2 — Threat modeling · `p2_threat_modeling/`
+
+From the fingerprint to *how the system breaks*: trust boundaries, invariants, attack
+trees, and the review lanes that drive p4. Several artifacts are conditional cross-chain /
+state-machine lanes.
+
+### `threat-model.json` — `ThreatModel`
+The consolidation target: trust boundaries, risk clusters, hypotheses, attack trees,
+privilege matrix, and the review queue p4 executes.
+
+| Field | Type | Notes |
+|---|---|---|
+| `protocol` / `date` / `auditor` | `str` | Header |
+| `trustBoundaries` | `list[TrustBoundary]` | Trust seams |
+| `environmentAssumptions` | `list[EnvironmentAssumption]` | Deploy/infra assumptions |
+| `riskClusters` | `list[RiskCluster]` | Prioritised risk areas |
+| `topBugClasses` | `list[BugClass]` | Likely bug classes |
+| `reviewQueue` | `list[ReviewQueueEntry]` | Lane plan for p4 |
+| `privilegeMatrix` | `list[PrivilegeMatrixEntry]` | Role × capability |
+| `hypotheses` / `attackTrees` | `list[…]` | Attacker reasoning |
+| `externalStateDependencies` | `list[ExternalStateDependency]` | External-state trust |
+
+*(+7 more; see `models.py`)*
+
+### `invariants.json` — `Invariants`
+Concrete, checkable protocol properties, bucketed by domain.
+
+| Field | Type | Notes |
+|---|---|---|
+| `accounting` | `list[InvariantEntry]` | Value-conservation properties |
+| `authorization` | `list[InvariantEntry]` | Access properties |
+| `lifecycle` | `list[InvariantEntry]` | State-machine properties |
+| `economic` | `list[InvariantEntry]` | Incentive/economic properties |
+
+### `adversary-hypotheses.json` — `AdversaryHypotheses`
+Ranked adversary-strategy hypotheses (collusion / sybil / principal-agent lenses).
+
+| Field | Type | Notes |
+|---|---|---|
+| `status` | `str` | Run status |
+| `lensesEvaluated` / `topK` | `int` | Coverage/ranking |
+| `hypotheses` | `list[AdversaryHypothesis]` | Candidate strategies |
+
+### `checklist.json`
+Protocol-specific historical-findings checklist (produced by `checklist`; no dedicated
+top-level `_Artefact` class — see [phases](phases.md)).
+
+### Cross-chain / state-machine conditional lanes
+
+| File | Class | Purpose (key fields) |
+|---|---|---|
+| `cross-chain-code-scan.json` | `CrossChainCodeScanReport` | Message patterns, config surfaces, OApp features, `bugCandidates` |
+| `message-lifecycle.json` | `MessageLifecycleReport` | `channel`, `packetFields`, `states`/`transitions`, `replayClasses`, `edgeCases` |
+| `vm-semantic-diff.json` | `VmSemanticDiffReport` | `source`/`dest` `ChainSemanticProfile`, `mismatches`, `suggestedInvariants`/`suggestedHarnesses` |
+| `config-interactions.json` | `ConfigInteractionReport` | `surfaces`, `nodes`/`edges`, `resolutionTraces`, `suspiciousTransitions` |
+| `oapp-integration-misuse.json` | `OAppIntegrationReport` | `surfaces`, `scenarios`, `hostileProfiles`, `assumptions` |
+| `assumption-liveness.json` | `AssumptionLivenessReport` | `ledger` (`AssumptionLedgerRow`), `scenarios`, `riskSummary` |
+| `state-machine-analysis.json` | `StateMachineReport` | `machines`, `risks`, `diagrams`, enum/transition tallies |
+| `scenario-harnesses.json` | `ScenarioHarnessReport` | `scenarios` (`HarnessScenario`), `validationErrors`, `summary` |
+
+---
+
+## p3 — Automated triage · `p3_automated_triage/`
+
+Run the wrapped analyzers + the source-level `*_scan` detectors, fold into
+`static-analysis.json`, then dedup/cross-reference/FP-classify into a review queue.
+
+### `static-analysis.json` — `StaticAnalysis`
+The fold target for every static analyzer and `*_scan` detector run.
+
+| Field | Type | Notes |
+|---|---|---|
+| `runs` | `list[StaticAnalysisRun]` | Per-tool run + findings |
+| `customRuleSets` | `list[str]` | Semgrep/etc. rulesets applied |
+| `reentrancyLockScope` | `ReentrancyLockScope` | Lock-aware FP filtering |
+| `sorobanAuthScope` | `SorobanAuthScope` | Pack-specific scope |
+| `degraded` | `bool` | Some analyzer absent |
+
+### `triage.json` — `Triage`
+Deduped, FP-classified survivors as a risk-ordered manual-review queue.
+
+| Field | Type | Notes |
+|---|---|---|
+| `confirmedLeads` | `list[ConfirmedLead]` | True-positive leads |
+| `suspicious` | `list[SuspiciousItem]` | Needs manual check |
+| `dismissed` | `list[DismissedItem]` | FP with rationale |
+| `extraReviewTargets` | `list[ExtraReviewTarget]` | Threat-model-derived additions |
+| `degraded` | `bool` | Degradation flag |
+
+### `known-exploit-matches.json` — `KnownExploitReport`
+Loci matched against a known-exploit corpus.
+
+| Field | Type | Notes |
+|---|---|---|
+| `matches` | `list[KnownExploitMatch]` | Matched patterns |
+| `patternsChecked` / `highConfidenceCount` | `int` | Coverage/confidence |
+
+*Note: `coverage-analysis.json` (`coverage_analysis`) uses the `CoverageAnalysis` element
+type, which is nested (also carried in `AttackSurface.testCoverage`), not a top-level
+`_Artefact`.*
+
+---
+
+## p4 — Manual review · `p4_manual_review/`
+
+The core auditing work: read prioritised loci, verify invariants by hand, hunt
+business-logic/composition bugs, record findings with evidence.
+
+### `findings.json` — `ManualFindings`
+The finding ledger produced across the manual review lanes.
+
+| Field | Type | Notes |
+|---|---|---|
+| `findings` | `list[Finding]` | Recorded findings (evidence, `file:line`) |
+| `notes` | `str` | Lane coverage narrative |
+
+### `review-prep.json` — `ReviewPrep`
+Pre-computed review scaffolding: transfer sites, auth surface, CVEs, upgrade/gas checks.
+
+| Field | Type | Notes |
+|---|---|---|
+| `transferSites` | `list[TransferSite]` | Value-moving loci |
+| `authSurface` | `list[AuthEntry]` | Access-check surface |
+| `cveScan` | `list[CveFinding]` | Dependency CVEs |
+| `upgradeChecks` / `gasPatterns` | `list[…]` | Upgrade-safety / gas |
+| `synthesisLeads` | `list[dict]` | Cross-signal leads |
+
+### `review-workspace.json` — `ReviewWorkspace`
+Accounting equations, cross-contract accounting, MEV surface, fuzz scaffolds.
+
+| Field | Type | Notes |
+|---|---|---|
+| `accountingEquations` | `list[AccountingEquation]` | Value-math to verify |
+| `diffTargets` | `list[DiffTarget]` | Fork-diff loci |
+| `mevSurfaces` | `list[MevSurface]` | Ordering risk |
+| `coverageGaps` | `CoverageGapAgg` | Untested areas |
+| `fuzzScaffolds` | `list[FuzzScaffold]` | Handoff to p5 |
+| `attackChecklist` | `list[AttackChecklistItem]` | Per-locus checks |
+| `crossContractAccounting` | `CrossContractAccountingReport` | Embedded cross-contract flow analysis (below) |
+
+### `CrossContractAccountingReport` (embedded)
+Cross-contract value-flow analysis; carried in `ReviewWorkspace.crossContractAccounting`
+rather than as a standalone file.
+
+| Field | Type | Notes |
+|---|---|---|
+| `flows` | `list[CrossContractAccountingFlow]` | Inter-contract value flows |
+| `invariantLinks` | `list[CrossContractInvariantLink]` | Flow↔invariant links |
+| `callbackHazards` | `list[CallbackAccountingHazard]` | Callback accounting risk |
+| `feePropagationRisks` / `roundingPropagationRisks` / `crossChainMessageRisks` | `list[str]` | Propagation hazards |
+| `suspiciousFlows` | `int` | Flagged count |
+
+### Lane-review artifacts
+
+| File | Class | Purpose (key fields) |
+|---|---|---|
+| `business-logic-review.json` | `BusinessLogicReview` | `items` (`SpecConformanceItem`), invariant/drift/flow counts |
+| `lifecycle-review.json` | `LifecycleReview` | `items` (`LifecycleReviewItem`), `stateCount` |
+| `async-composition.json` | `AsyncCompositionReview` | `items` (`AsyncReviewItem`), `boundaryCount` |
+
+### Finding-recorder artifacts
+
+| File | Class | Purpose |
+|---|---|---|
+| `suspicious-sites.json` | `SuspiciousSites` | `sites` (`SuspiciousSite`) — not-yet-confirmed loci to revisit |
+| `exploit-candidates.json` | `ReviewExploitCandidates` | `candidates` (`ReviewExploitCandidate`) — promoted for p6 PoC work |
+| `untested-invariants.json` | `UntestedInvariants` | `invariants` (`UntestedInvariant`) — handed to p5 dynamic testing |
+
+---
+
+## p5 — Dynamic analysis · `p5_dynamic_analysis/`
+
+Make the invariants executable — author harnesses that compile and run, drive the
+fuzzers/provers, triage counterexamples into findings.
+
+### `test-results.json` — `DynamicAnalysisResults`
+Suite-run outcomes, invariant violations, proven properties.
+
+| Field | Type | Notes |
+|---|---|---|
+| `testRuns` | `list[SuiteRun]` | Per-suite runs |
+| `violations` | `list[Violation]` | Counterexamples |
+| `provenProperties` | `list[ProvenProperty]` | Held invariants |
+| `mutationSummary` / `gasDosSummary` / `forkSummary` | `dict \| None` | Rolled-up sub-results |
+| `degraded` | `bool` | Tooling-absent flag |
+
+### `test-prep.json` — `SuitePrep`
+Existing-suite results, discovered invariants, differential scaffolds.
+
+| Field | Type | Notes |
+|---|---|---|
+| `existingSuiteResults` | `ExistingSuiteResults` | Baseline run |
+| `discoveredInvariants` | `list[DiscoveredInvariant]` | Candidate properties |
+| `differentialScaffolds` | `list[DifferentialScaffold]` | Diff-test stubs |
+
+### `test-workspace.json` — `SuiteWorkspace`
+Handler scaffolds, fuzz campaigns, adversarial mocks, triaged invariants.
+
+| Field | Type | Notes |
+|---|---|---|
+| `handlerScaffolds` | `list[HandlerScaffold]` | Invariant handlers |
+| `fuzzCampaigns` | `list[FuzzCampaign]` | Echidna/Medusa/Foundry |
+| `adversarialMocks` | `list[AdversarialMock]` | Hostile counterparties |
+| `triagedInvariants` | `list[TriagedInvariant]` | Selected properties |
+| `invariantHarnesses` | `list[str]` | Emitted harness paths |
+
+### Robustness artifacts
+
+| File | Class | Purpose (key fields) |
+|---|---|---|
+| `mutation-results.json` | `MutationResults` | `mutants`/`survivors`, `killed`/`survived`, `mutationScore`, `byFile` |
+| `gas-dos.json` | `GasDosResults` | `hotspots`, `scalingResults`, `gasRegression`, `blockGasLimit` |
+| `fork-testing.json` | `ForkTesting` | `boundAddresses`, `scenarios` (`ForkScenario`), `rpcRequired`, harness path |
+| `incentive-simulation.json` | `IncentiveSimResults` | `strategies` (`IncentiveStrategy`), `protocolType`, `templatesEvaluated` |
+
+---
+
+## p6 — Exploit development · `p6_exploit_development/`
+
+Turn confirmed findings into compiling, running PoCs and judge economic viability —
+separate "theoretically possible" from "actually worth doing."
+
+### `validated-findings.json` — `ValidatedFindings`
+Findings that survived PoC + validation (the pack bridge also feeds this file).
+
+| Field | Type | Notes |
+|---|---|---|
+| `findings` | `list[ValidatedFinding]` | Proven, with PoC + economics |
+| `discarded` | `list[DiscardedCandidate]` | Rejected candidates + reason |
+
+### `exploit-prep.json` — `ExploitPrep`
+Foundry-style PoC scaffolds with `// TODO` fill-ins + economics templates.
+
+| Field | Type | Notes |
+|---|---|---|
+| `candidates` | `list[ExploitCandidate]` | Scaffolded PoCs |
+| `privilegePreScreen` | `PrivilegePreScreen` | Trusted-admin pre-filter |
+| `coverageLimitations` | `list[str]` | What wasn't attempted |
+
+### `exploit-validation.json` — `ExploitValidation`
+Red-team checklists, compilation results, incentive screens per PoC.
+
+| Field | Type | Notes |
+|---|---|---|
+| `redTeamChecklists` | `list[RedTeamChecklist]` | Adversarial self-review |
+| `compilationResults` | `list[CompilationResult]` | Does the PoC build |
+| `incentiveScreens` | `list[IncentiveScreen]` | Profit screen |
+| `validatedCandidates` | `list[ValidatedCandidate]` | Survivors |
+| `tenderlySimulations` | `list[TenderlySimulationResult]` | Off-chain sim (never on-chain) |
+
+### `exploit-chains.json` — `ExploitChains`
+Multi-step chains where findings combine into larger impact.
+
+| Field | Type | Notes |
+|---|---|---|
+| `chains` | `list[ExploitChain]` | Composed attack paths |
+
+### `economic-modeling.json` — `EconomicModelingReport`
+Aggregate economic model; each field is a sub-report (none get their own file).
+
+| Field | Type | Notes |
+|---|---|---|
+| `attackProfitability` | `AttackProfitabilityReport` | `results`, `tvlContext`, gas price |
+| `liquidationCascade` | `LiquidationCascadeReport` | `exposedPositions`, `worstCaseBadDebtUsd` |
+| `governanceAttackCost` | `GovernanceAttackCostReport` | `vectors`, `cheapestAttackCostUsd`, quorum/timelock |
+| `mevExtraction` | `MevExtractionReport` | sandwich/frontrun/backrun/liquidation opps |
+| `tokenEmission` | `TokenEmissionReport` | `emissionSchedule`, inflation, `ponziFlags` |
+| `ercProperties` | `ErcPropertiesReport` | `harnesses`, `failedProperties` |
+| `radCadSimulation` | `RadCadSimulationReport` | `runs`, `invariantViolationCount`, `criticalParameters` |
+| `tokenSinkSource` | `TokenSinkSourceReport` | cadCAD/TokenSPICE runs, `insolventScenarios` |
+
+### `economic-attack-paths.json` — `EconomicAttackPaths`
+Ranked, sized multi-step flash-loan/oracle/reentrancy paths with net profit.
+
+| Field | Type | Notes |
+|---|---|---|
+| `paths` | `list[EconomicAttackPath]` | Each: `steps`, `grossProfitUsd`/`netProfitUsd`, `optimalSizeUsd`, `profitable`, `severity`, `poc` |
+| `profitableCount` / `maxSeverity` | `int` / `str` | Roll-up |
+| `patternsConsidered` / `coverageLimitations` | `list[str]` | Search coverage |
+
+### `profitability-ledger.json` — `ProfitabilityLedger`
+Attack-cost vs attack-profit margin per trust assumption.
+
+| Field | Type | Notes |
+|---|---|---|
+| `entries` | `list[LedgerEntry]` | Per-assumption cost/profit |
+| `safetyFactor` | `float` | Margin threshold |
+| `flaggedCount` | `int` | Net-profitable count |
+| `estimatorsRun` | `list[str]` | Which estimators ran |
+
+---
+
+## p7 — Severity triage · `p7_severity_triage/`
+
+Calibrate each confirmed finding to a defensible, consistent severity (impact ×
+likelihood) using the earlier phases' economic/PoC evidence. See
+[severity-model.md](severity-model.md).
+
+### `triaged-findings.json` — `TriagedFindings`
+The final calibrated finding set that feeds reporting.
+
+| Field | Type | Notes |
+|---|---|---|
+| `findings` | `list[TriagedFinding]` | Final severity, impact, economics |
+
+### `severity-prep.json` — `SeverityPrep`
+Impact categorisation, confidence scoring, platform-rubric prefill.
+
+| Field | Type | Notes |
+|---|---|---|
+| `findings` | `list[SeverityPrepFinding]` | Pre-calibration signals |
+
+### `severity-calibration.json` — `SeverityCalibration`
+Impact × likelihood, chain severity, condition annotation, payout bands.
+
+| Field | Type | Notes |
+|---|---|---|
+| `findings` | `list[SeverityCalibrationFinding]` | Calibrated per-finding decisions |
+
+---
+
+## p8 — Reporting · `p8_reporting/`
+
+Assemble the client-ready report from confirmed, severity-calibrated findings — present,
+don't invent. See [reporting](reporting.md).
+
+### `report.json` — `Report`
+The final report: executive summary, per-finding write-ups, traceability. Rendered to
+`report.md` / `report.html` (redacted).
+
+| Field | Type | Notes |
+|---|---|---|
+| `meta` | `ReportMeta` | Client, scope, dates |
+| `executiveSummary` / `systemOverview` | `str` | Prose sections |
+| `findings` | `list[ReportFinding]` | Per-finding write-ups |
+| `informationals` | `list[str]` | Non-severity notes |
+| `submissionOrder` | `list[str]` | Platform submission sort |
+| `traceability` | `list[TraceLink]` | Claim → artifact/code |
+| `chainedExploits` / `tokenCompatibility` | `list[dict]` / `dict` | Cross-refs |
+| `provenance` | `RunProvenance` | Degradation stamp (below) |
+
+*(+3 more; see `models.py`)*
+
+### `report-prep.json` — `ReportPrep`
+Marshalled findings + scope into the report skeleton with assigned IDs.
+
+| Field | Type | Notes |
+|---|---|---|
+| `meta` | `ReportMeta` | Report header |
+| `findingIds` | `list[FindingIdMapping]` | Cross-phase id → report id |
+| `preFilled` | `list[PreFilledFinding]` | Pre-populated write-ups |
+| `platformTemplate` | `str` | Target platform format |
+| `submissionPreSort` | `list[str]` | Draft submission order |
+
+### `report-validation.json` — `ReportValidation`
+Completeness/hardening/compliance checks before a report ships.
+
+| Field | Type | Notes |
+|---|---|---|
+| `hardeningFlags` | `list[HardeningFlag]` | Secret/leak/hardening flags |
+| `completenessChecks` | `list[CompletenessCheck]` | Required-field checks |
+| `packagingWarnings` | `list[PackagingWarning]` | Packaging issues |
+| `platformCompliance` | `list[PlatformComplianceCheck]` | Rubric compliance |
+| `disputePrep` | `list[DisputePrep]` | Dispute material |
+
+### `coverage.json` — `CoverageDashboard`
+Per-contract coverage matrix over static/manual/fuzz/invariant/mutation/monitor tiers.
+
+| Field | Type | Notes |
+|---|---|---|
+| `contracts` | `list[ContractCoverage]` | Per-contract tiers |
+| `tiers` / `tierTotals` | `list[str]` / `CoverageTierTotals` | Tier definitions/totals |
+| `detectorsRun` | `list[str]` | Tools that ran |
+| `mutationScore` | `float \| None` | Mutation coverage |
+| `gaps` / `uncovered` / `zeroCoverageFunctions` | `list[…]` | Coverage holes |
+
+### `disclosure.json` — `DisclosurePlan`
+Responsible-disclosure / embargo plan and the public-release gate.
+
+| Field | Type | Notes |
+|---|---|---|
+| `policy` / `reportDate` / `parties` | `str` / `str` / `list[str]` | Disclosure basics |
+| `timeline` | `list[DisclosureTimelineEntry]` | Disclosure schedule |
+| `embargoes` | `list[FindingEmbargo]` | Per-finding embargo |
+| `maxEmbargoDays` | `int` | Embargo cap |
+| `readyForPublic` / `gateRationale` | `bool` / `str` | Public-release gate |
+| `safeHarbor` | `SafeHarborTerms` | Safe-harbor terms |
+
+*(+6 more; see `models.py`)*
+
+---
+
+## p9 — Remediation · `p9_remediation/`
+
+Verify that fixes on a fix-branch resolve each finding's root cause, introduce no
+regressions, and are upgrade-safe — treat the fix diff as fresh, unaudited code.
+
+### `remediation.json` — `Remediation`
+Terminal remediation artifact: per-fix verification, deployment, readiness, sign-off.
+
+| Field | Type | Notes |
+|---|---|---|
+| `fixes` | `list[FixVerification]` | Per-finding fix check |
+| `deployment` | `DeploymentVerification` | Deployed-fix match |
+| `operationalReadiness` | `OperationalReadiness` | Ops posture |
+| `review` | `RemediationReview` | Embedded fix-diff review (below) |
+| `statuses` | `list[RemediationStatus]` | fixed / partial / mitigated / acknowledged / disputed |
+| `residualRisks` | `list[ResidualRisk]` | Remaining risk |
+| `signoff` | `RemediationSignoff` | Terminal sign-off |
+
+*(+2 more; see `models.py`)*
+
+### `remediation-review.json` — `RemediationReview`
+Per-finding fix-diff adequacy review (also embedded in `Remediation.review`).
+
+| Field | Type | Notes |
+|---|---|---|
+| `reviews` | `list[FixDiffReview]` | Per-fix diff classification |
+| `regressionRiskNotes` | `list[str]` | New-bug risk |
+| `incompleteFixes` | `list[str]` | Symptom-only fixes |
+| `degraded` | `bool` | Diff-tooling flag |
+
+---
+
+## p10 — Monitoring · `p10_monitoring/`
+
+Turn the audit's knowledge into live defenses for a deployed target: monitors, IR runbook,
+continuous re-audit triggers.
+
+### `monitoring.json` — `Monitoring`
+The operated monitor set, incident response, continuous audit, and bug-bounty plan.
+
+| Field | Type | Notes |
+|---|---|---|
+| `monitoringPlan` | `MonitoringPlan` | Monitors + owners + thresholds |
+| `incidentResponse` | `IncidentResponse` | IR runbook |
+| `continuousAudit` | `ContinuousAudit` | Re-audit cadence/triggers |
+| `bugBounty` | `BugBounty` | Bounty program + SLA |
+| `invariantCoverage` | `InvariantCoverageMatrix` | Invariant → live-assertion map |
+| `scaffolds` | `list[MonitorScaffold]` | Forta/Defender/Tenderly/CI stubs |
+| `findingTraceability` | `list[TraceLink]` | Finding → monitor |
+| `status` | `str` | Finalisation state |
+
+*Note: `reaudit-delta.json` (`reaudit_delta`) classifies each on-chain change into a
+re-scope decision; it serialises from an element type, not a top-level `_Artefact`.*
+
+---
+
+## Shared / cross-phase analyses
+
+Artifacts and blocks not owned by a single phase.
+
+### `RunProvenance`
+Degradation-provenance block stamped on other artefacts (e.g. `Report.provenance`); records
+which tools ran vs. were skipped so a consumer can judge how complete a run is.
+
+| Field | Type | Notes |
+|---|---|---|
+| `toolsRun` | `list[ToolRun]` | Tools that executed |
+| `toolsSkipped` | `list[str]` | Absent-binary skips |
+| `degraded` / `completeness` | `bool` / `float` | Run-completeness signal |
+| `generatedAt` | `str` | Timestamp |
+
+### `FindingIdentity`
+Canonical, phase-spanning identity for one finding — carries every id-space a finding
+travels through so a cross-phase consumer can join p4 → p6 → p7 records.
+
+| Field | Type | Notes |
+|---|---|---|
+| `sourcePhase` | `str` | Where the finding originated |
+| `p4Id` / `candidateId` / `assignedId` | `str` | Per-phase id spaces |
+
+---
+
+## Agent author→apply loop helpers
+
+Several phases use a **propose → apply** bridge so a connected agent drafts prose/decisions
+into `*-tasks.json`, and an apply step folds the agent's answers back into the phase's
+canonical artifact with an audit-trail record. Each family has a `*Task` (one unit),
+`*Tasks` (the batch, with `taskCount` + `schemaHint`), and `*ApplyResult` (`applied` /
+`skipped` / `appliedCount`) class. See [phases](phases.md) and [reporting](reporting.md).
+
+| Family | Phase | Classes | Files (tasks → applied) |
+|---|---|---|---|
+| Finding proposals | p4 | `FindingProposalTask` · `FindingProposalTasks` · `FindingProposalApplyResult` | `finding-proposal-tasks.json` → `finding-proposals-applied.json` |
+| Author fields | p6 | `AuthorFieldTask` · `AuthorFieldTasks` · `AuthorFieldApplyResult` | `author-field-tasks.json` → `author-field-proposals.json` |
+| Severity decisions | p7 | `SeverityDecisionTask` · `SeverityDecisionTasks` · `SeverityDecisionApplyResult` | `severity-decision-tasks.json` → `severity-decisions-applied.json` |
+| Report write-ups | p8 | `ReportWriteupTask` · `ReportWriteupTasks` · `ReportWriteupApplyResult` | `report-writeup-tasks.json` → `report-writeups-applied.json` |
+| Root-cause verdicts | p9 | `RootCauseVerdictTask` · `RootCauseVerdictTasks` · `RootCauseVerdictApplyResult` | `rootcause-verdict-tasks.json` → `rootcause-verdicts.json` |
+
+---
+
+See [phases](phases.md) for the per-phase tool playbook, [architecture](architecture.md)
+for the artifact-flow / data-model overview, [reporting](reporting.md) for how findings
+become the report, and [tool surface](tool-surface.md) for the CLI/MCP surface and
+`validate`.

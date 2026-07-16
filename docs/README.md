@@ -10,17 +10,22 @@ framework itself makes **no** LLM API calls.
 
 - **[Getting started](getting-started.md)** — prerequisites, install, and running your first audit three ways (CLI, MCP server, Claude Code).
 - **[Architecture](architecture.md)** — the engine + ecosystem-pack model, the module map, the artifact flow, and the reasoning-layer boundary.
+- **[Glossary](glossary.md)** — the framework and smart-contract-security terms used throughout these docs.
 
 ## Core reference
 
 | Doc | What it covers |
 |---|---|
-| [The 11 phases](phases.md) | Every phase (p0–p10): purpose, key tools, the artifacts it consumes/writes, and its subagent team |
+| [The 11 phases](phases.md) | Every phase (p0–p10): purpose, inputs/outputs, key tools, the artifacts it consumes/writes, and its subagent team |
 | [Tool surface](tool-surface.md) | The CLI (196 core subcommands) and MCP (194 tools) surfaces; phase gating, terse returns, and the source skeleton |
+| [CLI reference](cli-reference.md) | Every `audit-core` subcommand (core + pack), grouped by phase, with args and examples |
+| [MCP reference](mcp-reference.md) | Every `mcp__audit-core__*` tool, grouped by its phase gate, with the gating/terse knobs |
+| [Artifacts](artifacts.md) | The typed JSON artifacts each phase writes under `audit-output/pN_*/`, field by field |
 | [Detectors](detectors.md) | The 58 source-level `*_scan` passes, grouped by bug family, with their emitted shapes and severities |
 | [External tools](external-tools.md) | The 30+ optional binaries the pipeline orchestrates, by phase, and the graceful-degradation contract |
 | [Severity model](severity-model.md) | The impact × likelihood calibration ladder, confidence model, and platform rubrics |
 | [Reporting](reporting.md) | Report assembly, markdown/HTML rendering, SARIF export, and the outward-facing redaction guard |
+| [Configuration](configuration.md) | Environment variables, `.mcp.json`, `.claude/settings.json`, phase gating, terse mode, and output location |
 
 ## Ecosystems
 
@@ -29,6 +34,12 @@ framework itself makes **no** LLM API calls.
 ## Driving it with an agent
 
 - **[Claude Code](claude-code.md)** — the shipped `.mcp.json` + `.claude/` configuration: 18 slash commands and 40 specialist subagents, plus the token/permission setup.
+- **[Subagents](subagents.md)** — the full specialist-team catalog: each phase's lead and the domain specialists it fans out to, with roles and least-privilege tool scopes.
+
+## Contributing & help
+
+- **[Contributing](contributing.md)** — dev setup, the test/ruff gate, the graceful-degradation contract, and how to add a detector, external tool, MCP tool, ecosystem pack, or subagent.
+- **[Troubleshooting](troubleshooting.md)** — problem → cause → fix for install/import, MCP connection, missing tools, empty artifacts, terse output, and packs, plus an FAQ.
 
 The exhaustive per-phase playbooks an agent follows are consolidated in
 [phases.md](phases.md); the Claude Code commands and subagents point there.
