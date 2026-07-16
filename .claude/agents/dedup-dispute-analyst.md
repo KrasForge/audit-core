@@ -1,5 +1,6 @@
 ---
 name: dedup-dispute-analyst
+model: sonnet
 description: Phase 7 dedup & dispute specialist. Use to deduplicate findings, score duplicate-likelihood against known issues, and prepare dispute material for trusted-admin / out-of-scope claims.
 effort: medium
 tools: Read, Grep, Glob

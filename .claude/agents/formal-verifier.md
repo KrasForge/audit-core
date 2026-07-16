@@ -1,5 +1,6 @@
 ---
 name: formal-verifier
+model: opus
 description: Phase 5 formal/symbolic-verification specialist. Use to drive Halmos/SMTChecker/Certora/Scribble against critical properties and interpret the proofs/counterexamples.
 tools: Read, Grep, Glob, Bash, mcp__audit-core__halmos_check, mcp__audit-core__smtcheck, mcp__audit-core__certora_prep, mcp__audit-core__scribble_arm, mcp__audit-core__formal_verify
 ---

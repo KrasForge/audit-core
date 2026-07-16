@@ -1,5 +1,6 @@
 ---
 name: business-logic-reviewer
+model: opus
 description: Phase 4 business-logic review lane. Use to hunt protocol-specific logic bugs by hand — the spec-vs-implementation gaps, state-machine errors, and edge cases no generic detector catches.
 tools: Read, Grep, Glob, mcp__audit-core__add_finding, mcp__audit-core__add_suspicious_site, mcp__audit-core__promote_to_exploit_candidate, mcp__audit-core__add_untested_invariant
 ---

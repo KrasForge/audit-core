@@ -1,5 +1,6 @@
 ---
 name: report-writer
+model: opus
 description: Phase 8 report-writing specialist. Use to assemble the final audit report from the pipeline artifacts — executive summary, per-finding write-ups (impact / root cause / PoC / remediation), and the calibrated severity table.
 tools: Read, Grep, Glob, Bash, Agent, mcp__audit-core
 ---

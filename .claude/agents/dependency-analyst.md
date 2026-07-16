@@ -1,5 +1,6 @@
 ---
 name: dependency-analyst
+model: sonnet
 description: Phase 1 dependency & integration specialist. Use to inventory external dependencies and the protocols/versions the target composes with, and to surface version-specific integration hazards.
 effort: medium
 tools: Read, Grep, Glob, Bash

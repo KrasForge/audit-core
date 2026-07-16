@@ -1,5 +1,6 @@
 ---
 name: manual-reviewer
+model: opus
 description: Phase 4 manual-review specialist. Use to perform the human-in-the-loop review — read the prioritised loci, check each threat-model invariant by hand, hunt business-logic and composition bugs, and record confirmed findings.
 tools: Read, Grep, Glob, Agent, mcp__audit-core
 ---

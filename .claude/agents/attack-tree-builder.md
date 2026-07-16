@@ -1,5 +1,6 @@
 ---
 name: attack-tree-builder
+model: opus
 description: Phase 2 attack-tree specialist. Use to decompose each high-value attacker objective into sub-goals and leaf preconditions, ranked by plausibility × impact.
 tools: Read, Grep, Glob
 ---

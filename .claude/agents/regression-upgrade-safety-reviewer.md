@@ -1,5 +1,6 @@
 ---
 name: regression-upgrade-safety-reviewer
+model: opus
 description: Phase 9 regression & upgrade-safety specialist. Use to read the fix diff adversarially — catching new bugs the fix introduces and any storage-layout / upgrade-safety break.
 tools: Read, Grep, Glob, Bash, mcp__audit-core__remediation_check
 ---

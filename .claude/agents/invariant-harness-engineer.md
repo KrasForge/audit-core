@@ -1,5 +1,6 @@
 ---
 name: invariant-harness-engineer
+model: opus
 description: Phase 5 invariant-harness specialist. Use to turn the derived invariants into a compiling, runnable Foundry invariant suite with realistic handlers and adversarial mocks.
 tools: Read, Grep, Glob, Bash, Edit, Write, mcp__audit-core__gen_invariants
 ---

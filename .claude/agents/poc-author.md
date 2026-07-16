@@ -1,5 +1,6 @@
 ---
 name: poc-author
+model: opus
 description: Phase 6 PoC-authoring specialist. Use to complete the exploit scaffolds into compiling, running proofs of concept that demonstrate each finding's exploit condition.
 tools: Read, Grep, Glob, Bash, Edit, Write, mcp__audit-core__exploit_prep, mcp__audit-core__exploit_validation
 ---
