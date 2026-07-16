@@ -85,13 +85,39 @@ def test_run_folds_scaffolds(tmp_path):
     assert result.continuousAudit.reAuditWorkflow.name == "re-audit"
 
 
-def test_bounty_scope_dedupes_report_files(tmp_path):
+def test_bounty_scope_keeps_contracts_that_appear_in_findings(tmp_path):
+    # #1742: an in-scope contract that appears in a finding's affectedCode is NOT
+    # dropped from the bounty scope. The most-scrutinised code (contracts with
+    # audit findings, where undiscovered variants are most likely) must stay in
+    # the bounty; whole-contract exclusion undercut its purpose.
     monitoring = _plan(tmp_path)
     monitoring["bugBounty"]["scope"] = ["src/V.sol", "src/Safe.sol"]
-    report = {"findings": [{"file": "src/V.sol"}]}
+    report = {"findings": [
+        {"id": "H-01", "title": "reentrancy in withdraw",
+         "affectedCode": "src/V.sol:42"},
+    ]}
     result = run_manual_monitoring(tmp_path, monitoring, report=report)
-    assert "src/V.sol" not in result.bugBounty.scope
+    # core fix: BOTH contracts remain in scope, including the one with a finding.
+    assert "src/V.sol" in result.bugBounty.scope
     assert "src/Safe.sol" in result.bugBounty.scope
+
+
+def test_bounty_disclosed_finding_surfaced_as_out_of_scope(tmp_path):
+    # #1742: instead of dropping the contract, the disclosed finding is surfaced
+    # as a concrete out-of-scope item — a `known-reported` entry in the bounty
+    # triage log (dedup baseline) — matching the markdown's "Findings already
+    # disclosed" out-of-scope prose, but data-driven rather than prose-only.
+    monitoring = _plan(tmp_path)
+    monitoring["bugBounty"]["scope"] = ["src/V.sol"]
+    report = {"findings": [
+        {"id": "H-01", "title": "reentrancy in withdraw",
+         "affectedCode": "src/V.sol:42"},
+    ]}
+    result = run_manual_monitoring(tmp_path, monitoring, report=report)
+    triaged = result.bugBounty.submissionsTriaged
+    assert any(e.startswith("H-01") and "known-reported" in e for e in triaged)
+    # the contract itself stays in scope (the finding, not the file, is excluded).
+    assert "src/V.sol" in result.bugBounty.scope
 
 
 def test_submissions_triaged_seeded_from_report_findings(tmp_path):

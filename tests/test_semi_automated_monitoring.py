@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 from audit_core.models import MonitorScaffold, ReAuditWorkflow
 from audit_core.phases.p10_monitoring.automated_monitoring import (
     run_automated_monitoring,
@@ -12,6 +14,7 @@ from audit_core.phases.p10_monitoring.semi_automated_monitoring import (
     _sentinel_targets,
     defender_sentinel_config,
     forta_value_movement_agent,
+    invariant_watcher,
     reaudit_workflow_yaml,
     run_semi_automated_monitoring,
 )
@@ -39,6 +42,77 @@ def test_sentinel_config_placeholder_when_no_addresses():
     assert "src/Vault.sol" not in cfg["addresses"]
 
 
+def test_sentinel_targets_multichain_no_cross_network_mislabel():
+    # #1744: a multi-chain scope must not leak other chains' addresses into a
+    # single config tagged with the first chain's network. Only the selected
+    # (first named) chain's addresses are collected, matching its network.
+    scope = {"chains": [
+        {"name": "arbitrum", "chainId": 42161,
+         "addresses": {"Vault": "0xaaa0000000000000000000000000000000000001"}},
+        {"name": "optimism", "chainId": 10,
+         "addresses": {"Vault": "0xbbb0000000000000000000000000000000000002"}},
+    ]}
+    addresses, network = _sentinel_targets(scope, {})
+    assert network == "arbitrum"
+    # Only the arbitrum address — the optimism address is not mislabelled onto it.
+    assert addresses == ["0xaaa0000000000000000000000000000000000001"]
+    assert "0xbbb0000000000000000000000000000000000002" not in addresses
+
+
+def test_sentinel_targets_single_chain_still_works():
+    # #1744: single-chain behavior is preserved after the grouping fix.
+    scope = {"chains": [
+        {"name": "base",
+         "addresses": ["0xccc0000000000000000000000000000000000003"]},
+    ]}
+    addresses, network = _sentinel_targets(scope, {})
+    assert network == "base"
+    assert addresses == ["0xccc0000000000000000000000000000000000003"]
+
+
+def test_sentinel_targets_report_deployment_still_contributes():
+    # #1744: report.deployment.addresses is a chain-agnostic source and must
+    # keep contributing alongside the per-chain selection.
+    scope = {"chains": [
+        {"name": "arbitrum",
+         "addresses": {"Vault": "0xaaa0000000000000000000000000000000000001"}},
+    ]}
+    report = {"deployment": {"addresses":
+              {"Timelock": "0xddd0000000000000000000000000000000000004"}}}
+    addresses, network = _sentinel_targets(scope, report)
+    assert network == "arbitrum"
+    assert "0xaaa0000000000000000000000000000000000001" in addresses
+    assert "0xddd0000000000000000000000000000000000004" in addresses
+
+
+def test_sentinel_targets_report_only_and_none_report():
+    # #1740 reconciliation: with no scope chains, report.deployment.addresses
+    # still seeds the config, and a None report is tolerated (no crash).
+    report = {"deployment":
+              {"addresses": ["0xeee0000000000000000000000000000000000005"]}}
+    addresses, network = _sentinel_targets({}, report)
+    assert addresses == ["0xeee0000000000000000000000000000000000005"]
+    assert network == "mainnet"
+    assert _sentinel_targets({}, None) == ([], "mainnet")
+
+
+def test_sentinel_targets_named_chain_without_addresses_drops_to_placeholder():
+    # #1744 (sanctioned tradeoff): the first NAMED chain wins the network. If it
+    # carries no addresses but a later chain does, we drop to the placeholder for
+    # the selected network rather than mislabel the later chain's addresses onto
+    # it. Pins the safe behavior so a future "collect from all" refactor can't
+    # silently reintroduce the cross-network mislabel.
+    scope = {"chains": [
+        {"name": "arbitrum"},
+        {"name": "optimism",
+         "addresses": {"Vault": "0xbbb0000000000000000000000000000000000002"}},
+    ]}
+    addresses, network = _sentinel_targets(scope, {})
+    assert network == "arbitrum"
+    assert addresses == []
+    assert "0xbbb0000000000000000000000000000000000002" not in addresses
+
+
 def test_monitor_expression_from_trigger():
     # #1249: the watcher comment comes from the monitor's own trigger, not a
     # positionally-paired invariant list (which mis-aligns past the first 5).
@@ -49,6 +123,48 @@ def test_monitor_expression_from_trigger():
     assert _monitor_expression(
         {"trigger": "reserve ratio stays >= 100%"}
     ) == "reserve ratio stays >= 100%"
+
+
+def test_invariant_watcher_escapes_newline_and_backslash():
+    # #1739: a multi-line / backslash-bearing invariant description must not
+    # emit an unterminated JS string literal. json.dumps escapes quotes,
+    # newlines and backslashes so the throw stays a valid single-line literal.
+    desc = 'totalSupply == sum(balances)\n// note \\x41 "q"'
+    js = invariant_watcher({"id": "M1", "type": "invariant", "trigger": desc}, "expr")
+
+    # The throw uses the json.dumps-escaped form verbatim.
+    expected = json.dumps("INVARIANT BROKEN: " + desc)
+    assert "throw new Error(" + expected + ");" in js
+
+    # The whole throw statement stays on ONE physical line: a raw (unescaped)
+    # newline would have split the literal across lines, so the line carrying
+    # `throw new Error(` would not also terminate the statement.
+    throw_line = next(line for line in js.splitlines() if "throw new Error(" in line)
+    stripped = throw_line.strip()
+    assert stripped.startswith("throw new Error(")
+    assert stripped.endswith(");")
+    assert "\\n" in throw_line  # the description's newline is escaped, not raw
+    assert "\\\\x41" in throw_line  # the backslash is escaped, not consumed
+
+    # The header/expr comments are single-line too (no stray newline leaks out).
+    assert "// invariant: totalSupply == sum(balances) // note" in js
+
+
+def test_invariant_watcher_escapes_unicode_line_separators():
+    # #1739: U+2028 (LINE SEPARATOR) / U+2029 (PARAGRAPH SEPARATOR) are JS line
+    # terminators too — a raw one must not split the throw literal or end the
+    # `//` comment early. json.dumps escapes them in the throw; _comment_safe
+    # collapses them in the comment.
+    desc = "totalSupply == sum(bal)\u2028stray_code()"
+    js = invariant_watcher({"id": "M1", "type": "invariant", "trigger": desc}, "expr")
+
+    # No raw separator survives anywhere (escaped in the throw, collapsed in the comment).
+    assert "\u2028" not in js
+    # The throw is a valid single-line literal via json.dumps.
+    assert "throw new Error(" + json.dumps("INVARIANT BROKEN: " + desc) + ");" in js
+    # The tail stays on the same `//` line rather than leaking as code.
+    comment_line = next(line for line in js.splitlines() if "// invariant:" in line)
+    assert "stray_code()" in comment_line
 
 
 def _plan(tmp_path):

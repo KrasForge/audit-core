@@ -41,6 +41,18 @@ def _ident(text: str) -> str:
     return ident or "monitor"
 
 
+def _comment_safe(text: object) -> str:
+    """Collapse newlines/carriage-returns so *text* stays on one ``//`` line.
+
+    Monitor triggers/descriptions carry the p2 invariant text verbatim and are
+    not single-line-guaranteed; a raw newline embedded in a ``//`` comment would
+    end the comment and turn the remainder into stray code. JavaScript also
+    treats U+2028 (line separator) and U+2029 (paragraph separator) as line
+    terminators, so those are collapsed too. (#1739)
+    """
+    return re.sub(r"[\r\n\u2028\u2029]+", " ", str(text))
+
+
 # Monitor severity label → Forta ``FindingSeverity`` member name. 10A stamps
 # value-movement monitors ``severity="critical"``; hardcoding High understated
 # that in the emitted stub. Unknown/blank labels keep the prior High default
@@ -189,14 +201,19 @@ def invariant_watcher(monitor: dict, expression: str) -> str:
     expr = expression or "// TODO: encode invariant as an on-chain read"
     return (
         "// Runtime invariant watcher (poll on each block)\n"
-        f"// invariant: {desc}\n"
+        f"// invariant: {_comment_safe(desc)}\n"
         "// Ties the p5 invariant harness to live monitoring: assert the same\n"
         "// property against live contract state.\n"
         "async function checkInvariant(provider, contract) {\n"
-        f"  // {expr}\n"
+        f"  // {_comment_safe(expr)}\n"
         "  const holds = true; // TODO: evaluate invariant\n"
         "  if (!holds) {\n"
-        '    throw new Error("INVARIANT BROKEN: ' + str(desc).replace('"', "'") + '");\n'
+        # json.dumps builds a valid JS string literal — escaping quotes,
+        # newlines, and backslashes — so a multi-line / backslash-bearing
+        # invariant description can't emit an unterminated literal. (#1739)
+        "    throw new Error("
+        + json.dumps("INVARIANT BROKEN: " + str(desc))
+        + ");\n"
         "  }\n"
         "  return holds;\n"
         "}\n\n"
@@ -408,6 +425,17 @@ def _sentinel_targets(scope: dict, report: dict) -> tuple[list[str], str]:
     block if present) — NOT the watched-contracts list, which holds Solidity
     file paths, not addresses. Falls back to the ``0xYOUR_CONTRACT`` placeholder
     and ``mainnet`` when nothing concrete is known.
+
+    A Sentinel config is tagged with exactly one ``network``, so the per-chain
+    addresses collected here must belong to *that* network. Previously the
+    network came from the first named chain while addresses were collected from
+    every chain, so a multi-chain scope leaked other chains' (e.g. L2)
+    addresses into a config labelled with the first chain's network. We now
+    select a single chain (the first named one, else the first chain) and
+    collect only its addresses. (#1744)
+
+    The ``report.deployment.addresses`` source is chain-agnostic and continues
+    to contribute regardless of the selected chain.
     """
     addresses: list[str] = []
     network = ""
@@ -420,11 +448,17 @@ def _sentinel_targets(scope: dict, report: dict) -> tuple[list[str], str]:
             if isinstance(v, str) and v.startswith("0x") and v not in addresses:
                 addresses.append(v)
 
-    for chain in scope.get("chains") or []:
-        if isinstance(chain, dict):
-            if not network and chain.get("name"):
-                network = str(chain["name"]).strip()
-            _collect(chain.get("addresses"))
+    chains = [c for c in (scope.get("chains") or []) if isinstance(c, dict)]
+    # The named chain determines the network; only its addresses may be tagged
+    # with it. Fall back to the first chain so a single unnamed chain's
+    # addresses are still picked up under the default network.
+    selected = next((c for c in chains if c.get("name")), None) or (
+        chains[0] if chains else None
+    )
+    if selected is not None:
+        if selected.get("name"):
+            network = str(selected["name"]).strip()
+        _collect(selected.get("addresses"))
 
     deployment = report.get("deployment") if isinstance(report, dict) else None
     if isinstance(deployment, dict):
