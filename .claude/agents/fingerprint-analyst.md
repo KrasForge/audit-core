@@ -1,5 +1,7 @@
 ---
 name: fingerprint-analyst
+model: opus
+effort: high
 description: Phase 1 fingerprinting specialist. Use to synthesise the recon (framework, ERCs, actors, value flow, dependencies, source skeleton) into a risk-oriented map of the system — what it is, who can do what, where value moves, and which code to read first.
 tools: Read, Grep, Glob, Bash, Agent, mcp__audit-core
 ---

@@ -1,5 +1,7 @@
 ---
 name: scope-analyst
+model: opus
+effort: high
 description: Phase 0 scoping specialist. Use to establish the engagement's ground truth — the effective in/out-of-scope surface, the upgrade/trust model, provenance integrity, and where the audit effort should concentrate — before any analysis begins.
 tools: Read, Grep, Glob, Bash, Agent, mcp__audit-core
 ---

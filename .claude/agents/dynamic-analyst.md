@@ -1,5 +1,7 @@
 ---
 name: dynamic-analyst
+model: opus
+effort: high
 description: Phase 5 dynamic-analysis specialist. Use to turn the discovered invariants into runnable fuzz/formal harnesses, drive the fuzzers/provers, and triage the counterexamples into real findings.
 tools: Read, Grep, Glob, Bash, Edit, Write, Agent, mcp__audit-core
 ---

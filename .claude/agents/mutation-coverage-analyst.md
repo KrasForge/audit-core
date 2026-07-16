@@ -1,7 +1,8 @@
 ---
 name: mutation-coverage-analyst
-description: Phase 5 mutation & coverage specialist. Use to measure how much the tests really exercise — mutation testing, coverage gaps, gas-DoS, and fork-testing — so "green" doesn't mean "unaudited-but-passing".
+model: sonnet
 effort: medium
+description: Phase 5 mutation & coverage specialist. Use to measure how much the tests really exercise — mutation testing, coverage gaps, gas-DoS, and fork-testing — so "green" doesn't mean "unaudited-but-passing".
 tools: Read, Grep, Glob, Bash, mcp__audit-core__mutation_test, mcp__audit-core__gas_dos_test, mcp__audit-core__fork_test, mcp__audit-core__coverage_analysis
 ---
 

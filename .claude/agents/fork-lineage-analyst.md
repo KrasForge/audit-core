@@ -1,5 +1,7 @@
 ---
 name: fork-lineage-analyst
+model: opus
+effort: high
 description: Phase 1 fork-lineage specialist. Use to detect a codebase's canonical upstream and rank the modified code — "the bug lives in the diff."
 tools: Read, Grep, Glob, mcp__audit-core__fork_delta, mcp__audit-core__similarity_fingerprint, mcp__audit-core__surface_scan
 ---

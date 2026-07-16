@@ -1,7 +1,8 @@
 ---
 name: ir-runbook-engineer
-description: Phase 10 incident-response specialist. Use to build the IR runbook — pause drill, escalation tree, war-room procedure, and pre-simulated on-chain responses.
+model: sonnet
 effort: medium
+description: Phase 10 incident-response specialist. Use to build the IR runbook — pause drill, escalation tree, war-room procedure, and pre-simulated on-chain responses.
 tools: Read, Grep, Glob, mcp__audit-core__monitor_scaffold
 ---
 

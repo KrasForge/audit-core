@@ -1,7 +1,8 @@
 ---
 name: provenance-analyst
-description: Phase 0 provenance & supply-chain specialist. Use to verify commit integrity, dependency pinning, build reproducibility, and deployed-bytecode match — establishing how far the audited source can be trusted.
+model: sonnet
 effort: medium
+description: Phase 0 provenance & supply-chain specialist. Use to verify commit integrity, dependency pinning, build reproducibility, and deployed-bytecode match — establishing how far the audited source can be trusted.
 tools: Read, Grep, Glob, Bash
 ---
 

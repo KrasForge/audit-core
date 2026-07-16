@@ -1,7 +1,8 @@
 ---
 name: threat-xref-prioritizer
-description: Phase 3 triage prioritisation specialist. Use to cross-reference the (already true-positive-filtered) findings against the threat model and produce the risk-ordered manual-review queue.
+model: sonnet
 effort: medium
+description: Phase 3 triage prioritisation specialist. Use to cross-reference the (already true-positive-filtered) findings against the threat model and produce the risk-ordered manual-review queue.
 tools: Read, Grep, Glob
 ---
 

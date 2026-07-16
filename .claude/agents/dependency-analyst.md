@@ -1,7 +1,8 @@
 ---
 name: dependency-analyst
-description: Phase 1 dependency & integration specialist. Use to inventory external dependencies and the protocols/versions the target composes with, and to surface version-specific integration hazards.
+model: sonnet
 effort: medium
+description: Phase 1 dependency & integration specialist. Use to inventory external dependencies and the protocols/versions the target composes with, and to surface version-specific integration hazards.
 tools: Read, Grep, Glob, Bash
 ---
 
