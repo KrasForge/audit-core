@@ -427,6 +427,30 @@ def test_scope_same_address_dedup_is_per_chain(tmp_path):
     assert len(base_hits) == 1     # cross-chain instance preserved (regression)
 
 
+def test_same_address_map_groups_cross_chain_deployment(tmp_path):
+    """The CREATE2/deterministic same-address → chains map groups one address that
+    lives on >=2 chains into one logical multi-instance contract (#1977)."""
+    other = "0x" + "2" * 40
+    scope = {"chains": [
+        {"name": "ethereum", "addresses": {"vault": _A_SEED, "router": other}},
+        {"name": "arbitrum", "addresses": {"vault": _A_SEED}},
+    ]}
+    dset = mod.run_deployment_set(tmp_path, scope)              # offline
+    groups = {g.address: g for g in dset.sameAddressMap}
+    # the vault at the same address on 2 chains is grouped; the router (1 chain) is not
+    assert _A_SEED in groups
+    assert sorted(groups[_A_SEED].chains) == ["arbitrum", "ethereum"]
+    assert groups[_A_SEED].likelyCreate2 is True
+    assert other not in groups
+
+
+def test_instance_storage_independent_defaults_true(tmp_path):
+    scope = {"chains": [{"name": "ethereum", "addresses": {"vault": _A_SEED}}]}
+    dset = mod.run_deployment_set(tmp_path, scope)
+    inst = dset.chains[0].instances[0]
+    assert inst.storageIndependent is True
+
+
 def test_declared_alias_chain_not_reported_as_discovered(tmp_path, monkeypatch):
     """A chain declared by a registry ALIAS ("mainnet" for ethereum) must not be
     surfaced as an *undeclared* cross-chain discovery. declared_chains is

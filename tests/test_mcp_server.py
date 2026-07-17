@@ -77,6 +77,7 @@ def test_all_tools_registered() -> None:
         "composability_scan",
         "trust_boundaries", "threat_tooling", "spec_reconstruction",
         "adversary_hypotheses", "expected_policies",
+        "message_catalog", "cross_instance_invariants",
         "review_planning",
         "checklist",
         "boundary_analysis", "environment_audit", "threat_outputs",
@@ -117,7 +118,8 @@ def test_all_tools_registered() -> None:
         "review_prep", "review_workspace",
         "add_finding", "add_suspicious_site",
         "promote_to_exploit_candidate", "add_untested_invariant",
-        "test_prep", "test_workspace", "gen_invariants", "halmos_check",
+        "test_prep", "test_workspace", "gen_invariants", "two_instance_harness",
+        "halmos_check",
         "certora_prep",
         "scribble_arm",
         "smtcheck",
@@ -200,7 +202,7 @@ def test_artifact_map_completeness() -> None:
     assert "incentive-simulation.json" in _ARTIFACT_MAP
     assert "adversary-hypotheses.json" in _ARTIFACT_MAP
     assert "skeleton.json" in _ARTIFACT_MAP
-    assert len(_ARTIFACT_MAP) == 77
+    assert len(_ARTIFACT_MAP) == 80
 
 
 def test_read_artifact_unknown() -> None:
@@ -762,7 +764,7 @@ def test_list_artifacts_tool(tmp_path: Path) -> None:
         loop.close()
         data = json.loads(result[0].text)
         assert "artifacts" in data
-        assert len(data["artifacts"]) == 77
+        assert len(data["artifacts"]) == 80
         # All should show exists=False on empty dir
         assert all(a["exists"] is False for a in data["artifacts"])
         # Check structure

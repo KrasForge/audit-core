@@ -1410,6 +1410,75 @@ async def expected_policies(
 
 
 @mcp.tool()
+async def message_catalog(
+    repo: str,
+    output_dir: str | None = None,
+    skip_tools: bool = False,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 2 — Typed cross-chain message catalog (srcFn → payload → dstHandler) with delivery semantics.
+
+    Every cross-chain message as a typed edge plus the delivery semantics that
+    decide which attacks are in scope — ordered vs unordered, replay/nonce
+    protection, peer authentication, failability. A wrong delivery-semantics
+    assumption is load-bearing: it turns a real replay/reorder bug into a miss or
+    a false positive, so each edge states its semantics explicitly from the
+    detected patterns. Consumes cross-chain-code-scan.json (or runs the scan).
+    Writes p2_threat_modeling/message-catalog.json. (#1977)
+    """
+    from audit_core.phases.p2_threat_modeling.world_model import run_message_catalog
+
+    r, o = _resolve(repo, output_dir)
+    p2 = o / "p2_threat_modeling"
+    result = run_message_catalog(
+        r,
+        code_scan=_upstream(o, "p2_threat_modeling", "cross-chain-code-scan.json") or None,
+        fingerprint=_upstream(o, "p1_fingerprinting", "fingerprint.json") or None,
+        graph_analysis=_upstream(o, "p1_fingerprinting", "graph-analysis.json") or None,
+        output_dir=p2,
+        skip_tools=skip_tools,
+    )
+    return await _write_and_return(p2 / "message-catalog.json", result, ctx)
+
+
+@mcp.tool()
+async def cross_instance_invariants(
+    repo: str,
+    output_dir: str | None = None,
+    skip_tools: bool = False,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 2 — Cross-instance invariant schemas for a multi-instance (cross-chain) target.
+
+    The ~5 global invariant families that only exist *across* instances and so
+    are invisible to a single-instance analysis: conservation (Σ across chains),
+    valuation coherence (right chain's rate/token/decimals), ordering/atomicity
+    (lock-before-act under reorder), round-trip mirror consistency, and message
+    liveness (no stuck channel). Emitted as machine-checkable templates the p5
+    two-instance harness compiles into asserts; empty for a single-instance
+    target. Reads deployment-set.json + message-catalog.json + value-flow.json.
+    Writes p2_threat_modeling/cross-instance-invariants.json. (#1977)
+    """
+    from audit_core.phases.p2_threat_modeling.world_model import (
+        run_cross_instance_invariants,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p2 = o / "p2_threat_modeling"
+    result = run_cross_instance_invariants(
+        r,
+        deployment_set=_upstream(o, "p0_scoping", "deployment-set.json") or None,
+        message_catalog=_upstream(o, "p2_threat_modeling", "message-catalog.json") or None,
+        value_flow=_upstream(o, "p1_fingerprinting", "value-flow.json") or None,
+        output_dir=p2,
+        skip_tools=skip_tools,
+    )
+    return await _write_and_return(
+        p2 / "cross-instance-invariants.json", result, ctx,
+    )
+
+
+@mcp.tool()
 async def review_planning(
     repo: str,
     output_dir: str | None = None,
@@ -2753,6 +2822,44 @@ async def gen_invariants(
         tr = fold_into_test_results(existing_tr or None, result)
         return await _write_and_return(p5 / "test-results.json", tr, ctx)
     return manifest
+
+
+@mcp.tool()
+async def two_instance_harness(
+    repo: str,
+    output_dir: str | None = None,
+    skip_tools: bool = False,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 5 — Scaffold the two-instance adversarial cross-chain harness.
+
+    The reorder/replay cross-chain Highs can only be checked with ≥2 instances +
+    an adversarial relayer (delay/reorder/drop/duplicate/replay); a single-instance
+    Foundry suite structurally cannot express them. This writes that scaffold to
+    disk — a Foundry .t.sol under test/audit-core/ modelling two independent
+    instances + a controllable MockRelayer and asserting the cross-instance
+    invariants — with the protocol-specific deploy/codec wiring left as marked
+    TODOs (scaffolded != verified). Reads cross-instance-invariants.json +
+    message-catalog.json + deployment-set.json; emits a not-applicable manifest
+    for a single-instance target. Writes p5_dynamic_analysis/two-instance-harness.json. (#1977)
+    """
+    from audit_core.phases.p5_dynamic_analysis.two_instance_harness import (
+        run_two_instance_harness,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p5 = o / "p5_dynamic_analysis"
+    result = run_two_instance_harness(
+        r,
+        cross_instance_invariants=_upstream(
+            o, "p2_threat_modeling", "cross-instance-invariants.json") or None,
+        message_catalog=_upstream(o, "p2_threat_modeling", "message-catalog.json") or None,
+        deployment_set=_upstream(o, "p0_scoping", "deployment-set.json") or None,
+        fingerprint=_upstream(o, "p1_fingerprinting", "fingerprint.json") or None,
+        output_dir=p5,
+        skip_tools=skip_tools,
+    )
+    return await _write_and_return(p5 / "two-instance-harness.json", result, ctx)
 
 
 @mcp.tool()
@@ -4370,6 +4477,8 @@ _ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
     "invariants.json": ("p2_threat_modeling", "Invariants: accounting, auth, lifecycle, economic"),
     "adversary-hypotheses.json": ("p2_threat_modeling", "Adversary hypotheses (class 22.3/22.6/22.8): collusion, sybil, principal-agent candidate strategies"),
     "expected-policies.json": ("p2_threat_modeling", "Expected policies: intended behaviours reconstructed from NatSpec/docs/comments, value-affecting first, for the p4 spec-conformance diff (#1979)"),
+    "message-catalog.json": ("p2_threat_modeling", "Message catalog: typed cross-chain edges srcFn→payload→dstHandler + delivery semantics (ordered/replay/peer/failable) (#1977)"),
+    "cross-instance-invariants.json": ("p2_threat_modeling", "Cross-instance invariant schemas: conservation/valuation/ordering/round-trip/liveness for a multi-instance target (#1977)"),
     "vm-semantic-diff.json": ("p2_threat_modeling", "VM semantic diff: cross-chain mismatch analysis"),
     "message-lifecycle.json": ("p2_threat_modeling", "Message lifecycle: state machine, replay classes, edge cases"),
     "config-interactions.json": ("p2_threat_modeling", "Config interactions: surfaces, scenarios, suspicious transitions"),
@@ -4395,6 +4504,7 @@ _ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
     "untested-invariants.json": ("p4_manual_review", "Untested invariants: need dynamic testing in Phase 5"),
     "test-prep.json": ("p5_dynamic_analysis", "Test prep: suite results, invariants, scaffolds"),
     "test-workspace.json": ("p5_dynamic_analysis", "Test workspace: fuzz campaigns, mocks"),
+    "two-instance-harness.json": ("p5_dynamic_analysis", "Two-instance adversarial cross-chain harness scaffold: 2 instances + a controllable relayer asserting the Σ cross-instance invariants (#1977)"),
     "test-results.json": ("p5_dynamic_analysis", "Test results: run outcomes, violations, coverage"),
     "mutation-results.json": ("p5_dynamic_analysis", "Mutation testing: plan, survivors, score"),
     "gas-dos.json": ("p5_dynamic_analysis", "Gas/DoS testing: hotspots, gas curves, thresholds"),

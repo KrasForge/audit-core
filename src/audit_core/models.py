@@ -382,6 +382,12 @@ class ContractInstance:
     # deploy-script | broadcast | deployments-json | onchain | intake
     source: str = ""
     label: str = ""
+    # Whether this instance's storage is per-instance-independent — the default
+    # for a cross-chain deployment, where each chain's contract keeps its own
+    # storage and cross-instance consistency must be maintained by messaging, not
+    # shared state. The cross-instance invariants (#1977) reason over this: a
+    # conservation invariant sums an independent-storage field across instances.
+    storageIndependent: bool = True
 
 
 @dataclass
@@ -426,6 +432,24 @@ class DiscoveredChain:
 
 
 @dataclass
+class SameAddressGroup:
+    """One address that lives on ≥2 chains — the CREATE2/deterministic-deploy map.
+
+    A protocol deployed at the same address on N chains is one logical contract
+    with N independent storages; this is the substrate for same-address signature
+    replay (Coinbase H-01) and for the cross-instance invariants (#1977). Built
+    deterministically by grouping the enumerated instances (+ same-address probe
+    hits) by address across chains.
+    """
+
+    address: str = ""
+    chains: list[str] = field(default_factory=list)
+    kind: str = "unknown"
+    # A same-address multi-chain deployment is almost always CREATE2/deterministic.
+    likelyCreate2: bool = True
+
+
+@dataclass
 class DeploymentSet(_Artefact):
     chains: list[DeploymentChain] = field(default_factory=list)
     proxyImplementationPairs: list[ProxyImplPair] = field(default_factory=list)
@@ -442,6 +466,10 @@ class DeploymentSet(_Artefact):
     # (doc 0.6 steps 4–5): beacon implementations, factory-spawned instances,
     # diamond facets. Default empty; populated only by an on-chain probe. (#891)
     enumeratedChildren: list[ContractInstance] = field(default_factory=list)
+    # Same-address → chains map: each address that appears on ≥2 chains, grouping
+    # the per-chain instances into one logical multi-instance contract. The
+    # cross-chain world model (#1977) reasons over this and the message catalog.
+    sameAddressMap: list[SameAddressGroup] = field(default_factory=list)
 
 
 # ── Phase 0.7 — sbom.json ──────────────────────────────────────────────────
@@ -4858,6 +4886,107 @@ class CrossChainCodeScanReport(_Artefact):
     oappFeatures: list[OAppFeatureHit] = field(default_factory=list)
     bugCandidates: list[CrossChainBugCandidate] = field(default_factory=list)
     totalFilesScanned: int = 0
+    notes: str = ""
+
+
+# ── message-catalog.json (#1977 cross-chain world model) ─────────────────────
+#
+# Every cross-chain message as a typed edge srcFn → (payload) → dstHandler, plus
+# the delivery semantics that decide which attacks are in scope (ordered vs
+# unordered, replay/nonce protection, peer authentication, failability). A wrong
+# delivery-semantics assumption is load-bearing: it turns a real replay/reorder
+# bug into a miss or invents a false one, so the catalog states each edge's
+# semantics explicitly from the detected patterns.
+
+
+@dataclass
+class MessageEdge:
+    id: str = ""
+    srcContract: str = ""
+    srcFunction: str = ""    # the function that sends
+    srcFile: str = ""
+    srcLine: int = 0
+    dstContract: str = ""
+    dstHandler: str = ""     # the function that receives/handles it
+    dstFile: str = ""
+    dstLine: int = 0
+    payloadShape: str = ""   # best-effort encode/decode signature, or "opaque"
+    # delivery semantics — the attack surface each edge exposes
+    ordered: bool = False           # ordered-nonce delivery enforced
+    replayProtected: bool = False   # nonce/guid dedup present
+    peerAuthenticated: bool = False  # trusted-remote / peer check present
+    failable: bool = True           # message can fail / be retried
+    notes: str = ""
+
+
+@dataclass
+class MessageCatalog(_Artefact):
+    status: str = "run"
+    edges: list[MessageEdge] = field(default_factory=list)
+    sendSites: int = 0
+    receiveSites: int = 0
+    # send sites with no local receive handler — the message is delivered to
+    # *another instance* (the cross-instance edge the single-contract view misses).
+    crossInstanceSends: list[str] = field(default_factory=list)
+    notes: str = ""
+
+
+# ── cross-instance-invariants.json (#1977) ───────────────────────────────────
+#
+# The ~5 global invariant families that cover ~18 of the LEND 24 Highs — the
+# properties that only exist *across* instances and so are invisible to a
+# single-instance analysis: conservation (Σ across chains), valuation coherence
+# (right chain's rate/token/decimals), ordering/atomicity (lock-before-act),
+# round-trip mirror consistency, and message liveness (no stuck channel). Emitted
+# as machine-checkable schemas the p5 two-instance harness compiles into asserts.
+
+
+@dataclass
+class CrossInstanceInvariant:
+    id: str = ""
+    # conservation | valuation-coherence | ordering-atomicity |
+    # round-trip-mirror | message-liveness
+    family: str = ""
+    description: str = ""
+    # a machine-checkable expression template over the instance set, e.g.
+    # "Σ_i instance[i].totalBorrows <= Σ_i instance[i].totalCollateral"
+    expression: str = ""
+    scope: list[str] = field(default_factory=list)   # instances/chains it spans
+    relatedMessages: list[str] = field(default_factory=list)  # message-edge ids
+    # the graded LEND Highs this family covers, for traceability
+    coversExamples: list[str] = field(default_factory=list)
+    confidence: str = ""     # "" = deterministic template
+    tested: bool = False     # is there a harness that checks it?
+
+
+@dataclass
+class CrossInstanceInvariants(_Artefact):
+    status: str = "run"
+    instanceCount: int = 0
+    invariants: list[CrossInstanceInvariant] = field(default_factory=list)
+    notes: str = ""
+
+
+# ── two-instance-harness.json (#1977) ────────────────────────────────────────
+#
+# A p5 adversarial harness scaffold that deploys the protocol on ≥2 simulated
+# chains and routes messages through a mock endpoint the fuzzer controls
+# (delay / reorder / drop / duplicate / replay), asserting the Σ-invariants. This
+# is the piece that mechanically catches the reorder/replay Highs. The scaffold
+# is generated to disk (a Foundry .t.sol under test/audit-core/) with clearly
+# marked wiring TODOs; the manifest records what was generated.
+
+
+@dataclass
+class TwoInstanceHarness(_Artefact):
+    status: str = "scaffolded"       # scaffolded | wired | run
+    srcInstance: str = ""            # e.g. "chain A"
+    dstInstance: str = ""            # e.g. "chain B"
+    relayerAdversary: list[str] = field(default_factory=list)  # delay/reorder/drop/…
+    assertedInvariants: list[str] = field(default_factory=list)  # invariant ids
+    scaffoldPath: str = ""           # generated .t.sol relative path
+    generatedFiles: list[str] = field(default_factory=list)
+    wiringTodos: list[str] = field(default_factory=list)
     notes: str = ""
 
 

@@ -2341,6 +2341,99 @@ def _cmd_expected_policies(args: argparse.Namespace) -> None:
     )
 
 
+def _cmd_message_catalog(args: argparse.Namespace) -> None:
+    from audit_core.phases.p2_threat_modeling.world_model import run_message_catalog
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    tm_dir = output_dir / "p2_threat_modeling"
+    fp_dir = output_dir / "p1_fingerprinting"
+    code_scan = _load_json(
+        args.code_scan, tm_dir / "cross-chain-code-scan.json", None,
+        "cross-chain-code-scan.json",
+    )
+    fingerprint = _load_json(
+        args.fingerprint, fp_dir / "fingerprint.json", None, "fingerprint.json",
+    )
+    graph = _load_json(
+        None, fp_dir / "graph-analysis.json", None, "graph-analysis.json",
+    )
+    result = run_message_catalog(
+        repo, code_scan=code_scan or None, fingerprint=fingerprint or None,
+        graph_analysis=graph or None, output_dir=tm_dir,
+        skip_tools=getattr(args, "skip_tools", False),
+    )
+    tm_dir.mkdir(parents=True, exist_ok=True)
+    _emit(tm_dir / "message-catalog.json", result,
+          markdown=getattr(args, "markdown", False))
+
+
+def _cmd_cross_instance_invariants(args: argparse.Namespace) -> None:
+    from audit_core.phases.p2_threat_modeling.world_model import (
+        run_cross_instance_invariants,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    tm_dir = output_dir / "p2_threat_modeling"
+    dset = _load_json(
+        args.deployment_set, output_dir / "p0_scoping" / "deployment-set.json",
+        None, "deployment-set.json",
+    )
+    mc = _load_json(
+        None, tm_dir / "message-catalog.json", None, "message-catalog.json",
+    )
+    vf = _load_json(
+        None, output_dir / "p1_fingerprinting" / "value-flow.json", None,
+        "value-flow.json",
+    )
+    result = run_cross_instance_invariants(
+        repo, deployment_set=dset or None, message_catalog=mc or None,
+        value_flow=vf or None, output_dir=tm_dir,
+    )
+    tm_dir.mkdir(parents=True, exist_ok=True)
+    _emit(tm_dir / "cross-instance-invariants.json", result,
+          markdown=getattr(args, "markdown", False))
+
+
+def _cmd_two_instance_harness(args: argparse.Namespace) -> None:
+    from audit_core.phases.p5_dynamic_analysis.two_instance_harness import (
+        run_two_instance_harness,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    tm_dir = output_dir / "p2_threat_modeling"
+    p5_dir = output_dir / "p5_dynamic_analysis"
+    xi = _load_json(
+        None, tm_dir / "cross-instance-invariants.json", None,
+        "cross-instance-invariants.json",
+    )
+    mc = _load_json(None, tm_dir / "message-catalog.json", None, "message-catalog.json")
+    dset = _load_json(
+        None, output_dir / "p0_scoping" / "deployment-set.json", None,
+        "deployment-set.json",
+    )
+    fingerprint = _load_json(
+        None, output_dir / "p1_fingerprinting" / "fingerprint.json", None,
+        "fingerprint.json",
+    )
+    result = run_two_instance_harness(
+        repo, cross_instance_invariants=xi or None, message_catalog=mc or None,
+        deployment_set=dset or None, fingerprint=fingerprint or None,
+        output_dir=p5_dir, skip_tools=getattr(args, "skip_tools", False),
+    )
+    p5_dir.mkdir(parents=True, exist_ok=True)
+    _emit(p5_dir / "two-instance-harness.json", result,
+          markdown=getattr(args, "markdown", False))
+
+
 def _cmd_threat_outputs(args: argparse.Namespace) -> None:
     from audit_core.phases.p2_threat_modeling.threat_outputs import (
         run_threat_outputs,
@@ -6774,6 +6867,42 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_ep.set_defaults(func=_cmd_expected_policies)
 
+    # ── 2 message-catalog (cross-chain world model, #1977) ────────────
+    p_mc = sub.add_parser(
+        "message-catalog",
+        aliases=["msgcat"],
+        help="Phase 2 — typed cross-chain message edges (srcFn→payload→dstHandler) "
+             "+ delivery semantics → message-catalog.json",
+    )
+    p_mc.add_argument("repo", type=Path, help="Path to the target repository")
+    p_mc.add_argument("--code-scan", type=Path, default=None, dest="code_scan")
+    p_mc.add_argument("--fingerprint", type=Path, default=None)
+    p_mc.add_argument("--skip-tools", action="store_true", dest="skip_tools")
+    p_mc.add_argument("--markdown", action="store_true")
+    p_mc.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_mc.set_defaults(func=_cmd_message_catalog)
+
+    # ── 2 cross-instance-invariants (#1977) ───────────────────────────
+    p_xi = sub.add_parser(
+        "cross-instance-invariants",
+        aliases=["xinv"],
+        help="Phase 2 — cross-instance invariant schemas (conservation/valuation/"
+             "ordering/round-trip/liveness) → cross-instance-invariants.json",
+    )
+    p_xi.add_argument("repo", type=Path, help="Path to the target repository")
+    p_xi.add_argument(
+        "--deployment-set", type=Path, default=None, dest="deployment_set",
+    )
+    p_xi.add_argument("--markdown", action="store_true")
+    p_xi.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_xi.set_defaults(func=_cmd_cross_instance_invariants)
+
     # ── 2.4 threat-outputs ────────────────────────────────────────────
     p_to = sub.add_parser(
         "threat-outputs",
@@ -7286,6 +7415,25 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_gi.set_defaults(func=_cmd_gen_invariants)
+
+    # ── 5 two-instance-harness (cross-chain world model, #1977) ───────
+    p_2ih = sub.add_parser(
+        "two-instance-harness",
+        aliases=["2ih"],
+        help="Phase 5 — scaffold a two-instance adversarial cross-chain harness "
+             "(2 instances + a controllable relayer) → two-instance-harness.json",
+    )
+    p_2ih.add_argument("repo", type=Path, help="Path to the target repository")
+    p_2ih.add_argument(
+        "--skip-tools", action="store_true", dest="skip_tools",
+        help="Do not write the .t.sol scaffold to disk",
+    )
+    p_2ih.add_argument("--markdown", action="store_true")
+    p_2ih.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_2ih.set_defaults(func=_cmd_two_instance_harness)
 
     # ── 5B halmos-check ──────────────────────────────────────────────
     p_hc = sub.add_parser(

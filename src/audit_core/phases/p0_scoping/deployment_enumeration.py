@@ -35,6 +35,7 @@ from audit_core.models import (
     DiscoveredChain,
     FactoryEntry,
     ProxyImplPair,
+    SameAddressGroup,
 )
 from audit_core.runner import log, run, which
 
@@ -591,6 +592,31 @@ def run_deployment_set(
             by_chain[key] = _new_chain(key)
         by_chain[key].instances.append(inst)
     dset.chains = list(by_chain.values())
+
+    # Same-address → chains map: group every address that appears on ≥2 chains
+    # (the CREATE2/deterministic-deploy fingerprint) into one logical
+    # multi-instance contract. Fold in same-address probe discoveries so an
+    # address found live on an undeclared chain joins its group. (#1977)
+    addr_chains: dict[str, dict[str, str]] = {}
+    for inst in instances:
+        if not inst.address:
+            continue
+        addr_chains.setdefault(inst.address.lower(), {})
+        ch = inst.chain or "unknown"
+        if ch != "unknown":
+            addr_chains[inst.address.lower()][ch.lower()] = inst.kind
+    for disc in dset.discoveredChains:
+        if disc.address and disc.chain:
+            addr_chains.setdefault(disc.address.lower(), {})[disc.chain.lower()] = "unknown"
+    for addr, chains in addr_chains.items():
+        if len(chains) < 2:
+            continue
+        kinds = {k for k in chains.values() if k and k != "unknown"}
+        dset.sameAddressMap.append(SameAddressGroup(
+            address=addr,
+            chains=sorted(chains),
+            kind=next(iter(kinds)) if len(kinds) == 1 else "unknown",
+        ))
 
     _log(
         f"chains={len(dset.chains)}, instances={len(instances)}, "
