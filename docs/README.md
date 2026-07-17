@@ -24,6 +24,7 @@ framework itself makes **no** LLM API calls.
 | [Detectors](detectors.md) | The 58 source-level `*_scan` passes, grouped by bug family, with their emitted shapes and severities |
 | [External tools](external-tools.md) | The 30+ optional binaries the pipeline orchestrates, by phase, and the graceful-degradation contract |
 | [Severity model](severity-model.md) | The impact × likelihood calibration ladder, confidence model, and platform rubrics |
+| [Validation benchmark](validation-benchmark.md) | The 4-target contest validation, why calibration (not detection) is the recall bottleneck, and the regression fixtures |
 | [Reporting](reporting.md) | Report assembly, markdown/HTML rendering, SARIF export, and the outward-facing redaction guard |
 | [Configuration](configuration.md) | Environment variables, `.mcp.json`, `.claude/settings.json`, phase gating, terse mode, and output location |
 
