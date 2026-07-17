@@ -292,12 +292,12 @@ gitignored `.vscode/mcp.local.json`.
 
 ### The in-code catalogue (`list_external_servers` / `check_external_server_env`)
 
-audit-core also ships a curated 6-tier catalogue of ~30 complementary servers
+audit-core also ships a curated 6-tier catalogue of ~50 complementary servers
 (essential → niche/conditional), introspectable from the agent without leaving
 the session:
 
 ```text
-list_external_servers            # the full tiered catalogue (filter by tier / engagement_type)
+list_external_servers            # the full tiered catalogue (filter by tier / engagement_type / phase)
 check_external_server_env        # which servers have their required env vars set
 ```
 
@@ -305,10 +305,18 @@ Tier 1 (essential) is `github`, `etherscan`, `fetch`; higher tiers add on-chain
 providers (`alchemy`, `tenderly`, `dune`, `thegraph`), verification/decompilers
 (`sourcify`, `blockscout`, `dedaub`), knowledge/incident sources (`solodit`,
 `rekt`, `immunefi`, `forta`), pricing/liquidity (`coingecko`, `defillama`,
-`dexscreener`), and ecosystem-specific RPC (`stellar`, `safe`, `chainlink`).
+`dexscreener`), token-safety & supply-chain (`goplus` token/honeypot/approval
+screening; `depsdev` per-dependency advisories + OpenSSF Scorecard over the
+SBOM), and ecosystem-specific RPC (`stellar`, `safe`, `chainlink`).
 Servers flagged `"routing": "fetch"` (e.g. `openchain`, `defillama`,
-`coingecko`, `chainlink`) need no install — the agent hits their endpoints
-through `fetch`.
+`coingecko`, `depsdev`, `chainlink`) need no install — the agent hits their
+endpoints through `fetch`.
+
+`list_external_servers` is **phase-gated the same way the internal tools are**:
+each server declares the phases it serves, so it follows the active `set_phase`
+selection by default (after `set_phase("p3")` you see only the p3-relevant
+servers) and takes an explicit `phase="p0".."p10"` (or `"all"`) override.
+Cross-cutting servers are always shown, mirroring the always-on `core` group.
 
 ### Env / API keys
 

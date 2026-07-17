@@ -109,7 +109,7 @@ Cross-phase utilities that survive every `set_phase`.
 | `check_external_server_env` | Check which external MCP servers have their required env vars set |
 | `export_sarif` | Export findings as SARIF 2.1.0 and return the document |
 | `list_artifacts` | List all pipeline artifacts with phase, description, `audit://` URI, and existence status |
-| `list_external_servers` | List external MCP servers that complement audit-core |
+| `list_external_servers` | List the complementary external MCP servers (tiered catalogue), phase-gated like the internal tools — follows `set_phase` or an explicit `phase=` filter |
 | `list_tool_groups` | List the tool groups (audit phases + p3 scanner sub-groups) and which are active |
 | `load_config` | Load the `.audit-core.toml` project config for a repo |
 | `pack_bridge` | Normalise a non-EVM pack's `findings.json` into `validated-findings.json` |

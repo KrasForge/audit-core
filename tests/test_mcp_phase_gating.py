@@ -42,6 +42,23 @@ class TestParseSelector:
         assert mp.parse_phase_selector("p3-scan:erc") == {"p3-scan:erc"}
 
 
+class TestExternalServerGroups:
+    def test_leading_integer_becomes_phase_group(self):
+        assert mp.external_server_groups(["3.2.2 cross-referencing"]) == {"p3"}
+        assert mp.external_server_groups(["6A exploit-prep"]) == {"p6"}
+        assert mp.external_server_groups(["10 monitoring"]) == {"p10"}
+        assert mp.external_server_groups(["0.2 provenance"]) == {"p0"}
+
+    def test_multiple_phases_union(self):
+        assert mp.external_server_groups(
+            ["1.2.3 value-flow", "4.4 external-deps", "10 monitoring"]
+        ) == {"p1", "p4", "p10"}
+
+    def test_no_mappable_phase_is_core(self):
+        assert mp.external_server_groups([]) == {"core"}
+        assert mp.external_server_groups(["exploit-prep"]) == {"core"}
+
+
 class TestActiveToolNames:
     _GM = {
         "surface_scan": "p1", "scan_all": "p3", "oracle_scan": "p3-scan:core",
@@ -109,6 +126,43 @@ class TestServerGating:
         assert "p3" in out["groups"] and "p3-scan:erc" in out["groups"]
         assert out["groups"]["p3-scan:core"]["count"] > 0
         assert "core" in out["alwaysOn"]
+
+
+class TestExternalServerGating:
+    """list_external_servers is phase-gated the same way the internal tools are."""
+
+    def test_ungated_returns_all(self, server_gating):
+        m = server_gating
+        m._active_groups = None
+        assert len(m.list_external_servers()) == len(m._EXTERNAL_SERVERS)
+
+    def test_explicit_phase_narrows(self, server_gating):
+        m = server_gating
+        p0 = {s["name"] for s in m.list_external_servers(phase="p0")}
+        # p0 provenance servers present; a p1/p4-only server (goplus) absent
+        assert "depsdev" in p0 and "etherscan" in p0
+        assert "goplus" not in p0
+        assert len(p0) < len(m._EXTERNAL_SERVERS)
+
+    def test_follows_active_set_phase(self, server_gating):
+        m = server_gating
+        m._active_groups = mp.parse_phase_selector("p1")
+        names = {s["name"] for s in m.list_external_servers()}
+        # goplus + depsdev both declare a 1.x phase
+        assert {"goplus", "depsdev"} <= names
+        # a server with no p1 phase is excluded (dune is exploit-economics, 6A -> p6)
+        assert "dune" not in names
+
+    def test_phase_all_overrides_active(self, server_gating):
+        m = server_gating
+        m._active_groups = mp.parse_phase_selector("p1")
+        assert len(m.list_external_servers(phase="all")) == len(m._EXTERNAL_SERVERS)
+
+    def test_phase_and_tier_compose(self, server_gating):
+        m = server_gating
+        out = m.list_external_servers(phase="p4", tier=4)
+        assert out and all(s["tier"] == 4 for s in out)
+        assert all("p4" in mp.external_server_groups(s["phases"]) for s in out)
 
 
 # ── response verbosity / terse mode (token efficiency) ───────────────────────

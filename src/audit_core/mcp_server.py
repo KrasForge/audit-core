@@ -4852,6 +4852,37 @@ _EXTERNAL_SERVERS: list[dict] = [
             "https://api.coingecko.com/api/v3/coins/list",
         ],
     },
+    {
+        "name": "goplus",
+        "tier": 4,
+        "package": "goplus-mcp",
+        "install": "npx -y goplus-mcp",
+        "envVars": ["GOPLUS_APP_KEY", "GOPLUS_APP_SECRET"],
+        "phases": ["1.2.3 value-flow", "4.4 external-deps", "10 monitoring"],
+        "feeds": ["value-flow.json", "attack-surface.json", "monitoring.json"],
+        "description": "GoPlus Security (goplus-mcp): token security (honeypot / transfer-tax / mintable / blacklist / hidden-owner), malicious-address and approval risk, NFT/dapp safety — the 'is this token or counterparty hostile?' layer for the token surface and external-integration review. App key/secret raise rate limits; basic token-security queries also work keyless via the public api.gopluslabs.io.",
+        "rateLimit": {"requests": 30, "window": "minute"},
+        "fallbacks": ["revokecash"],
+    },
+    {
+        "name": "depsdev",
+        "tier": 4,
+        "routing": "fetch",
+        "package": None,
+        "install": None,
+        "envVars": [],
+        "phases": ["0.2 provenance", "1.4 dependencies", "4.4 external-deps"],
+        "feeds": ["provenance.json", "sbom.json", "fingerprint.json"],
+        "description": "deps.dev (Open Source Insights) via mcp-fetch: per-version security advisories, OpenSSF Scorecard, and the resolved dependency graph for each pinned dependency — supply-chain risk over the SBOM. Free, no key.",
+        "rateLimit": None,
+        "fallbacks": ["github"],
+        "fetchEndpoints": [
+            "https://api.deps.dev/v3/systems/{system}/packages/{package}/versions/{version}",
+            "https://api.deps.dev/v3/systems/{system}/packages/{package}",
+            "https://api.deps.dev/v3/systems/{system}/packages/{package}/versions/{version}:dependencies",
+            "https://api.deps.dev/v3/advisories/{advisoryId}",
+        ],
+    },
     # Tier 5 — Domain-Specific Enrichment
     {
         "name": "solodit",
@@ -5270,6 +5301,7 @@ _EXTERNAL_SERVERS: list[dict] = [
 def list_external_servers(
     tier: int | None = None,
     engagement_type: str | None = None,
+    phase: str | None = None,
 ) -> list[dict]:
     """List external MCP servers that complement audit-core.
 
@@ -5277,6 +5309,15 @@ def list_external_servers(
     capabilities that audit-core tools can reference during an audit.
     Filter by tier (1=essential, 2=high-value, 3=nice-to-have,
     4=extended-coverage, 5=domain-specific, 6=niche-conditional).
+
+    **Phase-gated like the internal tools.** Each server declares the phases it
+    serves; this narrows the list to the servers relevant to the phase you are in
+    the same way ``set_phase`` narrows the internal tool surface. By default it
+    follows the active ``set_phase`` selection (so after ``set_phase("p3")`` you
+    see only the p3-relevant servers); pass an explicit *phase* (``"p0"``..``"p10"``,
+    comma/space-separated, or ``"all"`` to ungate) to override. Cross-cutting
+    servers (no specific phase) are always shown, mirroring the always-on ``core``
+    group.
 
     Pass ``engagement_type="bug_bounty"`` to elevate the immunefi server
     to Tier 1 and move it to the top of the list automatically.
@@ -5297,6 +5338,19 @@ def list_external_servers(
                 rest.append(s)
         if immunefi_elevated:
             servers = [immunefi_elevated] + rest
+
+    # Phase gating: an explicit `phase` overrides; otherwise follow the active
+    # set_phase selection. None (ungated) → every server, unchanged behaviour.
+    active = (
+        mcp_phases.parse_phase_selector(phase) if phase is not None
+        else _active_groups
+    )
+    if active is not None:
+        wanted = active | set(mcp_phases.ALWAYS_ON_GROUPS)
+        servers = [
+            s for s in servers
+            if mcp_phases.external_server_groups(s.get("phases", [])) & wanted
+        ]
 
     if tier is not None:
         return [s for s in servers if s["tier"] == tier]

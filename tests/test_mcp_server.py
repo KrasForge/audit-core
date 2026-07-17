@@ -649,6 +649,8 @@ def test_external_servers_registry_has_all_servers() -> None:
         "layerzeroscan", "wormholescan", "axelarscan", "tally",
         "pyth", "chronicle", "redstone", "l2beat",
         "starknet", "sui", "aptos", "cosmos", "solana", "chainalysis",
+        # Tier 4 – token-safety + supply-chain (fetch-routed, free)
+        "goplus", "depsdev",
     }
     assert names == expected
 
@@ -678,7 +680,7 @@ def test_list_external_servers_all() -> None:
     )
     loop.close()
     data = [json.loads(item.text) for item in result[0]]
-    assert len(data) == 47
+    assert len(data) == 49
 
 
 def test_list_external_servers_by_tier() -> None:
