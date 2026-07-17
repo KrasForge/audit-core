@@ -4,7 +4,7 @@
 
 Call `set_phase("p5")` first. **Run every tool below whose precondition the target meets** — route by what p1 fingerprinting and the p2 threat model found (protocol category, ERCs, upgrade model, cross-chain/bridge surface, oracle/AMM usage). A tool is left unrun only when it is genuinely **N/A** for the target (record why) or its external binary is **absent** (it no-ops with a `skippedReason`). Close the phase by reconciling **run / N/A / skipped**. Lead: `dynamic-analyst` · command: `/dynamic`.
 
-## MCP tools (13)
+## MCP tools (14)
 
 - [ ] `certora_prep` — Phase 5B — Scaffold a Certora CVL spec + conf and run the prover.
 - [ ] `fork_test` — Phase 5.2 — Fork testing.
@@ -19,6 +19,7 @@ Call `set_phase("p5")` first. **Run every tool below whose precondition the targ
 - [ ] `test_prep` — Phase 5A — Test prep: existing suite analysis, invariant discovery, differential scaffolds.
 - [ ] `test_results` — Phase 5C — Manual dynamic analysis: collect and aggregate test results from all lanes.
 - [ ] `test_workspace` — Phase 5B — Test workspace: handler scaffolds, fuzz campaigns, adversarial mocks.
+- [ ] `two_instance_harness` — Phase 5 — Scaffold the two-instance adversarial cross-chain harness.
 
 ## External binaries this phase invokes (16)
 

@@ -12,7 +12,9 @@ the counterexamples into confirmed findings. Seeded by p2 invariants and p4 find
 
 1. `set_phase("p5")`.
 2. `test_prep`, `gen_invariants` (emits a runnable Foundry invariant suite), `test_workspace`
-   (handlers + adversarial mocks).
+   (handlers + adversarial mocks). For a cross-chain / multi-instance target also
+   `two_instance_harness` — scaffolds a 2-instance suite + a controllable relayer asserting
+   the cross-instance invariants (the reorder/replay Highs a single-instance suite can't reach).
 3. Drive **all three** technique families (each no-ops with a `skippedReason` when its
    toolchain is absent):
    - **fuzzing** → Echidna / Medusa via the workspace

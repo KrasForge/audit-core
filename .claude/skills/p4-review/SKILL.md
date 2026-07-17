@@ -13,8 +13,10 @@ hunt the bugs no generic detector catches, and record confirmed findings.
 1. `set_phase("p4")`.
 2. **Orient first:** read `p1_fingerprinting/skeleton.md` and the review lanes from
    `p2_threat_modeling/threat-model.json` (built by `review_planning`).
-3. `review_prep`, `review_workspace`, then the lane tools (`business_logic_review`,
-   `lifecycle_review`, `async_composition`).
+3. `review_prep`, `surface_sweep` (enumerate every consequence per attacker-controlled /
+   privileged entrypoint — work the whole surface, not the first finding),
+   `review_workspace`, then the lane tools (`business_logic_review`, `lifecycle_review`,
+   `async_composition`).
 4. **Actually perform the review:** open the cited contracts/functions, check the listed
    invariants, and record with `add_finding` / `add_suspicious_site` /
    `promote_to_exploit_candidate` / `add_untested_invariant`.

@@ -12,13 +12,15 @@ that steer the rest of the audit. Consumes the Phase-1 fingerprint.
 
 1. `set_phase("p2")`.
 2. Core: `trust_boundaries`, `boundary_analysis`, `environment_audit`, `threat_tooling`,
-   `spec_reconstruction` (invariants), `review_planning` (the plan `/review` executes),
+   `spec_reconstruction` (invariants), `expected_policies` (intended policy → the p4
+   spec-conformance diff), `review_planning` (the plan `/review` executes),
    `checklist`, then `threat_outputs` to consolidate.
 3. **Conditional lanes** — fire each whose surface the fingerprint shows: cross-chain /
    messaging (`cross_chain_code_scan`, `message_lifecycle_analysis`, `vm_semantic_diff`,
    `config_interaction_analysis`, `oapp_integration_misuse_analysis`,
-   `assumption_liveness_analysis`), complex state machines (`state_machine_analysis`), then
-   `scenario_harness_generator`.
+   `assumption_liveness_analysis`, then the world model `message_catalog` →
+   `cross_instance_invariants` for a multi-instance target), complex state machines
+   (`state_machine_analysis`), then `scenario_harness_generator`.
 4. Delegate to the **`threat-modeler`** lead; `/threat-model` drives this flow.
 
 ## Completeness

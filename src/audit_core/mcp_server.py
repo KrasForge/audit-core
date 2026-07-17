@@ -607,6 +607,47 @@ async def value_flow_scan(
 
 
 @mcp.tool()
+async def value_flow_completeness(
+    repo: str,
+    output_dir: str | None = None,
+    skip_tools: bool = False,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 1.2.4 — Negative-space value-flow analysis: what should move but can't.
+
+    Code-reading and detectors find what is *present*; this finds what should be
+    present but isn't — the missing-mechanism class that leaves no trace (LEND
+    H-2, a `protocolReward` credited with no withdrawal). Builds a value-flow
+    graph over value-holding storage across the whole in-scope source, enumerates
+    each node's inflows vs outflows, and flags: a sink credited with no reachable
+    drain anywhere (cross-contract), a toggle lock set but never cleared, and a
+    private value mapping written but never read (mis-keyed dead write). Consumes
+    expected-policies.json (#1979) to suppress deliberate sinks (burn/donation).
+    A map/artifact, not a static-analysis finding (the p3 stuck_value_scan owns the
+    line-level finding), so no double-report. Writes
+    p1_fingerprinting/value-flow-completeness.json. (#1980)
+    """
+    from audit_core.phases.p1_fingerprinting.value_flow_completeness import (
+        run_value_flow_completeness,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p1 = o / "p1_fingerprinting"
+    scope = _upstream(o, "p0_scoping", "scope.json")
+    expected_policies = _upstream(o, "p2_threat_modeling", "expected-policies.json")
+    result = run_value_flow_completeness(
+        r,
+        scope=scope or None,
+        expected_policies=expected_policies or None,
+        output_dir=p1,
+        skip_tools=skip_tools,
+    )
+    return await _write_and_return(
+        p1 / "value-flow-completeness.json", result, ctx,
+    )
+
+
+@mcp.tool()
 async def fork_delta(
     repo: str,
     output_dir: str | None = None,
@@ -1331,6 +1372,110 @@ async def adversary_hypotheses(
         output_dir=p2,
     )
     return await _write_and_return(p2 / "adversary-hypotheses.json", result, ctx)
+
+
+@mcp.tool()
+async def expected_policies(
+    repo: str,
+    output_dir: str | None = None,
+    skip_tools: bool = False,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 2.4 — Reconstruct the intended policy from NatSpec + docs into checkable expectations.
+
+    The hardest bug class is code that is internally consistent but wrong relative
+    to *intent* — reward distributed on the wrong basis, loss allocated to the
+    wrong party, fee routed to the wrong sink (LEND H-12/H-17, Karak F-002). No
+    detector smell to trip on; the only handle is the intent the developers wrote
+    down. This reconstructs a structured, function-keyed catalog of *expected
+    policies* from NatSpec, README/docs prose, and requirement comments —
+    value-affecting ones (reward basis, loss allocation, fee routing, access
+    intent) first — so the p4 spec-conformance lane can locate each policy's
+    implementation and diff it. Deterministic extraction; the conformance
+    judgement is the review lane's. Writes p2_threat_modeling/expected-policies.json. (#1979)
+    """
+    from audit_core.phases.p2_threat_modeling.expected_policies import (
+        run_expected_policies,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p2 = o / "p2_threat_modeling"
+    result = run_expected_policies(
+        r,
+        fingerprint=_upstream(o, "p1_fingerprinting", "fingerprint.json") or None,
+        output_dir=p2,
+        skip_tools=skip_tools,
+    )
+    return await _write_and_return(p2 / "expected-policies.json", result, ctx)
+
+
+@mcp.tool()
+async def message_catalog(
+    repo: str,
+    output_dir: str | None = None,
+    skip_tools: bool = False,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 2 — Typed cross-chain message catalog (srcFn → payload → dstHandler) with delivery semantics.
+
+    Every cross-chain message as a typed edge plus the delivery semantics that
+    decide which attacks are in scope — ordered vs unordered, replay/nonce
+    protection, peer authentication, failability. A wrong delivery-semantics
+    assumption is load-bearing: it turns a real replay/reorder bug into a miss or
+    a false positive, so each edge states its semantics explicitly from the
+    detected patterns. Consumes cross-chain-code-scan.json (or runs the scan).
+    Writes p2_threat_modeling/message-catalog.json. (#1977)
+    """
+    from audit_core.phases.p2_threat_modeling.world_model import run_message_catalog
+
+    r, o = _resolve(repo, output_dir)
+    p2 = o / "p2_threat_modeling"
+    result = run_message_catalog(
+        r,
+        code_scan=_upstream(o, "p2_threat_modeling", "cross-chain-code-scan.json") or None,
+        fingerprint=_upstream(o, "p1_fingerprinting", "fingerprint.json") or None,
+        graph_analysis=_upstream(o, "p1_fingerprinting", "graph-analysis.json") or None,
+        output_dir=p2,
+        skip_tools=skip_tools,
+    )
+    return await _write_and_return(p2 / "message-catalog.json", result, ctx)
+
+
+@mcp.tool()
+async def cross_instance_invariants(
+    repo: str,
+    output_dir: str | None = None,
+    skip_tools: bool = False,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 2 — Cross-instance invariant schemas for a multi-instance (cross-chain) target.
+
+    The ~5 global invariant families that only exist *across* instances and so
+    are invisible to a single-instance analysis: conservation (Σ across chains),
+    valuation coherence (right chain's rate/token/decimals), ordering/atomicity
+    (lock-before-act under reorder), round-trip mirror consistency, and message
+    liveness (no stuck channel). Emitted as machine-checkable templates the p5
+    two-instance harness compiles into asserts; empty for a single-instance
+    target. Reads deployment-set.json + message-catalog.json + value-flow.json.
+    Writes p2_threat_modeling/cross-instance-invariants.json. (#1977)
+    """
+    from audit_core.phases.p2_threat_modeling.world_model import (
+        run_cross_instance_invariants,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p2 = o / "p2_threat_modeling"
+    result = run_cross_instance_invariants(
+        r,
+        deployment_set=_upstream(o, "p0_scoping", "deployment-set.json") or None,
+        message_catalog=_upstream(o, "p2_threat_modeling", "message-catalog.json") or None,
+        value_flow=_upstream(o, "p1_fingerprinting", "value-flow.json") or None,
+        output_dir=p2,
+        skip_tools=skip_tools,
+    )
+    return await _write_and_return(
+        p2 / "cross-instance-invariants.json", result, ctx,
+    )
 
 
 @mcp.tool()
@@ -2293,6 +2438,39 @@ async def review_prep(
 
 
 @mcp.tool()
+async def surface_sweep(
+    repo: str,
+    output_dir: str | None = None,
+    skip_tools: bool = False,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 4 — Enumerate every downstream consequence of each attacker-controlled / privileged entrypoint.
+
+    Depth ≫ breadth is the weak axis: the pipeline finds ONE flagship
+    consequence of an attacker-controlled input / privileged entrypoint and
+    stops, leaving a *second* consequence of the *same* input unenumerated (Karak
+    F-002 reported one consequence of attacker-controlled extraData; H-02 is
+    another consequence of the same input). This lists *every* security-relevant
+    sink each external/public entrypoint reaches — external calls, value
+    transfers, mint/burn, delegatecall/selfdestruct, critical state writes, access
+    checks — and flags the multi-consequence entrypoints so a reviewer works the
+    whole surface, not just the first strong finding. A review-completeness map,
+    not findings. Writes p4_manual_review/surface-sweep.json. (#1968)
+    """
+    from audit_core.phases.p4_manual_review.surface_sweep import run_surface_sweep
+
+    r, o = _resolve(repo, output_dir)
+    p4 = o / "p4_manual_review"
+    result = run_surface_sweep(
+        r,
+        scope=_upstream(o, "p0_scoping", "scope.json") or None,
+        output_dir=p4,
+        skip_tools=skip_tools,
+    )
+    return await _write_and_return(p4 / "surface-sweep.json", result, ctx)
+
+
+@mcp.tool()
 async def review_workspace(
     repo: str,
     output_dir: str | None = None,
@@ -2677,6 +2855,44 @@ async def gen_invariants(
         tr = fold_into_test_results(existing_tr or None, result)
         return await _write_and_return(p5 / "test-results.json", tr, ctx)
     return manifest
+
+
+@mcp.tool()
+async def two_instance_harness(
+    repo: str,
+    output_dir: str | None = None,
+    skip_tools: bool = False,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 5 — Scaffold the two-instance adversarial cross-chain harness.
+
+    The reorder/replay cross-chain Highs can only be checked with ≥2 instances +
+    an adversarial relayer (delay/reorder/drop/duplicate/replay); a single-instance
+    Foundry suite structurally cannot express them. This writes that scaffold to
+    disk — a Foundry .t.sol under test/audit-core/ modelling two independent
+    instances + a controllable MockRelayer and asserting the cross-instance
+    invariants — with the protocol-specific deploy/codec wiring left as marked
+    TODOs (scaffolded != verified). Reads cross-instance-invariants.json +
+    message-catalog.json + deployment-set.json; emits a not-applicable manifest
+    for a single-instance target. Writes p5_dynamic_analysis/two-instance-harness.json. (#1977)
+    """
+    from audit_core.phases.p5_dynamic_analysis.two_instance_harness import (
+        run_two_instance_harness,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p5 = o / "p5_dynamic_analysis"
+    result = run_two_instance_harness(
+        r,
+        cross_instance_invariants=_upstream(
+            o, "p2_threat_modeling", "cross-instance-invariants.json") or None,
+        message_catalog=_upstream(o, "p2_threat_modeling", "message-catalog.json") or None,
+        deployment_set=_upstream(o, "p0_scoping", "deployment-set.json") or None,
+        fingerprint=_upstream(o, "p1_fingerprinting", "fingerprint.json") or None,
+        output_dir=p5,
+        skip_tools=skip_tools,
+    )
+    return await _write_and_return(p5 / "two-instance-harness.json", result, ctx)
 
 
 @mcp.tool()
@@ -3549,6 +3765,65 @@ async def apply_rootcause_verdicts(
 
 
 @mcp.tool()
+async def prepare_refutations(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 6 — prepare self-refutation tasks (MCP prepare step).
+
+    Assembles one task per "safe/benign" conclusion the pipeline committed —
+    discarded candidates, findings downgraded to Low/Info or design-issue, prose
+    that argued a finding benign/griefing/not-profitable, and 0-violation
+    "verified-safe" fuzz runs — each carrying the claim and asking you to
+    **falsify it**: construct the concrete attack / precondition / unencoded
+    invariant that makes it NOT safe. The framework does NOT call an LLM: **you
+    (the connected agent) attempt the refutation** and call ``apply_refutations``
+    with ``{conclusionId, refuted, rationale, attackPath?, proposedSeverity?}``.
+    Writes refutation-tasks.json. Reads validated-findings.json,
+    triaged-findings.json, test-results.json. (#1976)
+    """
+    from audit_core.phases.p6_exploit_development.refutation_proposals import (
+        prepare_refutation_tasks,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p6 = o / "p6_exploit_development"
+    vf = _upstream(o, "p6_exploit_development", "validated-findings.json")
+    tf = _upstream(o, "p7_severity_triage", "triaged-findings.json")
+    tr = _upstream(o, "p5_dynamic_analysis", "test-results.json")
+    result = prepare_refutation_tasks(vf, tf, tr, output_dir=p6)
+    return await _write_and_return(p6 / "refutation-tasks.json", result, ctx)
+
+
+@mcp.tool()
+async def apply_refutations(
+    repo: str,
+    proposals: list,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 6 — apply your refutation verdicts (MCP apply step).
+
+    Records ``{refuted, rationale, attackPath, proposedSeverity}`` per conclusion
+    in a durable refutations.json overlay, never overwriting an existing verdict.
+    A ``refuted: true`` is surfaced as a re-open signal — corroborating evidence
+    the auditor uses to reinstate a wrongly dismissed finding; it does not
+    silently mutate the finding set. *proposals* is a list of
+    ``{"conclusionId": "...", "refuted": true|false, "rationale": "...",
+    "attackPath": "...", "proposedSeverity": "..."}``. (#1976)
+    """
+    from audit_core.phases.p6_exploit_development.refutation_proposals import (
+        apply_refutation_verdicts,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p6 = o / "p6_exploit_development"
+    result = apply_refutation_verdicts(proposals, output_dir=p6)
+    return await _write_and_return(p6 / "refutations.json", result, ctx)
+
+
+@mcp.tool()
 async def exploit_chains(
     repo: str,
     output_dir: str | None = None,
@@ -4228,11 +4503,15 @@ _ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
     "skeleton.json": ("p1_fingerprinting", "Signature-level source skeleton (function bodies elided)"),
     "actors.json": ("p1_fingerprinting", "Actors: privileged roles, auth model"),
     "value-flow.json": ("p1_fingerprinting", "Value flow: token surface, custody, fees, MEV"),
+    "value-flow-completeness.json": ("p1_fingerprinting", "Value-flow completeness (negative-space): sinks with no drain, locks never cleared, write-only mappings — the missing-mechanism class (#1980)"),
     "attack-surface.json": ("p1_fingerprinting", "Attack surface: dependencies, lifecycle, coverage"),
     "recon.json": ("p1_fingerprinting", "Recon: past audits, exploits, spec-drift, git history"),
     "threat-model.json": ("p2_threat_modeling", "Threat model: trust boundaries, risk clusters, hypotheses"),
     "invariants.json": ("p2_threat_modeling", "Invariants: accounting, auth, lifecycle, economic"),
     "adversary-hypotheses.json": ("p2_threat_modeling", "Adversary hypotheses (class 22.3/22.6/22.8): collusion, sybil, principal-agent candidate strategies"),
+    "expected-policies.json": ("p2_threat_modeling", "Expected policies: intended behaviours reconstructed from NatSpec/docs/comments, value-affecting first, for the p4 spec-conformance diff (#1979)"),
+    "message-catalog.json": ("p2_threat_modeling", "Message catalog: typed cross-chain edges srcFn→payload→dstHandler + delivery semantics (ordered/replay/peer/failable) (#1977)"),
+    "cross-instance-invariants.json": ("p2_threat_modeling", "Cross-instance invariant schemas: conservation/valuation/ordering/round-trip/liveness for a multi-instance target (#1977)"),
     "vm-semantic-diff.json": ("p2_threat_modeling", "VM semantic diff: cross-chain mismatch analysis"),
     "message-lifecycle.json": ("p2_threat_modeling", "Message lifecycle: state machine, replay classes, edge cases"),
     "config-interactions.json": ("p2_threat_modeling", "Config interactions: surfaces, scenarios, suspicious transitions"),
@@ -4248,6 +4527,7 @@ _ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
     "graph-analysis.json": ("p1_fingerprinting", "Graph analysis: call graph, inheritance, dependency metrics"),
     "p3-visualizations.json": ("p3_automated_triage", "Visualizations: CFGs, storage maps, decompilations (Phase 3)", "visualizations.json"),
     "review-prep.json": ("p4_manual_review", "Review prep: transfer sites, auth, CVEs, gas patterns"),
+    "surface-sweep.json": ("p4_manual_review", "Surface sweep: every downstream consequence per attacker-controlled/privileged entrypoint — the enumerate-them-all completeness map (#1968)"),
     "review-workspace.json": ("p4_manual_review", "Review workspace: accounting, diff targets, MEV, fuzz scaffolds"),
     "async-composition.json": ("p4_manual_review", "Async-composition review lane: boundaries, hazards, invariants"),
     "lifecycle-review.json": ("p4_manual_review", "Lifecycle-state review lane: states, hazards, invariants"),
@@ -4258,6 +4538,7 @@ _ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
     "untested-invariants.json": ("p4_manual_review", "Untested invariants: need dynamic testing in Phase 5"),
     "test-prep.json": ("p5_dynamic_analysis", "Test prep: suite results, invariants, scaffolds"),
     "test-workspace.json": ("p5_dynamic_analysis", "Test workspace: fuzz campaigns, mocks"),
+    "two-instance-harness.json": ("p5_dynamic_analysis", "Two-instance adversarial cross-chain harness scaffold: 2 instances + a controllable relayer asserting the Σ cross-instance invariants (#1977)"),
     "test-results.json": ("p5_dynamic_analysis", "Test results: run outcomes, violations, coverage"),
     "mutation-results.json": ("p5_dynamic_analysis", "Mutation testing: plan, survivors, score"),
     "gas-dos.json": ("p5_dynamic_analysis", "Gas/DoS testing: hotspots, gas curves, thresholds"),
@@ -4272,6 +4553,8 @@ _ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
     "economic-attack-paths.json": ("p6_exploit_development", "Economic attack-path search: ranked sized multi-step flash-loan/oracle/reentrancy paths with net-profit"),
     "author-field-tasks.json": ("p6_exploit_development", "6C author-field drafting tasks for a connected agent (MCP prepare step)"),
     "author-field-proposals.json": ("p6_exploit_development", "6C author-field proposals applied to validated-findings (MCP apply step, audit trail)"),
+    "refutation-tasks.json": ("p6_exploit_development", "Self-refutation tasks: safe/benign conclusions for a connected agent to falsify (MCP prepare step)"),
+    "refutations.json": ("p6_exploit_development", "Refutation verdicts: which safe/benign conclusions were falsified → re-open (MCP apply step, durable overlay)"),
     "finding-proposal-tasks.json": ("p4_manual_review", "4C finding-proposal tasks from the review work-queue for a connected agent (MCP prepare step)"),
     "finding-proposals-applied.json": ("p4_manual_review", "4C finding proposals applied to findings.json as status=proposed (MCP apply step, audit trail)"),
     "severity-decision-tasks.json": ("p7_severity_triage", "7C severity-decision tasks (7A/7B signals) for a connected agent (MCP prepare step)"),

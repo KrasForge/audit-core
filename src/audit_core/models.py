@@ -382,6 +382,12 @@ class ContractInstance:
     # deploy-script | broadcast | deployments-json | onchain | intake
     source: str = ""
     label: str = ""
+    # Whether this instance's storage is per-instance-independent — the default
+    # for a cross-chain deployment, where each chain's contract keeps its own
+    # storage and cross-instance consistency must be maintained by messaging, not
+    # shared state. The cross-instance invariants (#1977) reason over this: a
+    # conservation invariant sums an independent-storage field across instances.
+    storageIndependent: bool = True
 
 
 @dataclass
@@ -426,6 +432,24 @@ class DiscoveredChain:
 
 
 @dataclass
+class SameAddressGroup:
+    """One address that lives on ≥2 chains — the CREATE2/deterministic-deploy map.
+
+    A protocol deployed at the same address on N chains is one logical contract
+    with N independent storages; this is the substrate for same-address signature
+    replay (Coinbase H-01) and for the cross-instance invariants (#1977). Built
+    deterministically by grouping the enumerated instances (+ same-address probe
+    hits) by address across chains.
+    """
+
+    address: str = ""
+    chains: list[str] = field(default_factory=list)
+    kind: str = "unknown"
+    # A same-address multi-chain deployment is almost always CREATE2/deterministic.
+    likelyCreate2: bool = True
+
+
+@dataclass
 class DeploymentSet(_Artefact):
     chains: list[DeploymentChain] = field(default_factory=list)
     proxyImplementationPairs: list[ProxyImplPair] = field(default_factory=list)
@@ -442,6 +466,10 @@ class DeploymentSet(_Artefact):
     # (doc 0.6 steps 4–5): beacon implementations, factory-spawned instances,
     # diamond facets. Default empty; populated only by an on-chain probe. (#891)
     enumeratedChildren: list[ContractInstance] = field(default_factory=list)
+    # Same-address → chains map: each address that appears on ≥2 chains, grouping
+    # the per-chain instances into one logical multi-instance contract. The
+    # cross-chain world model (#1977) reasons over this and the message catalog.
+    sameAddressMap: list[SameAddressGroup] = field(default_factory=list)
 
 
 # ── Phase 0.7 — sbom.json ──────────────────────────────────────────────────
@@ -1117,6 +1145,45 @@ class ValueFlow(_Artefact):
     approvalExposure: list[ApprovalExposureEntry] = field(default_factory=list)
     permit2Usage: list[Permit2Entry] = field(default_factory=list)
     signatureSemantics: SignatureSemantics = field(default_factory=SignatureSemantics)
+
+
+# ── value-flow-completeness.json ────────────────────────────────────────────
+#
+# Negative-space (missing-mechanism) analysis: the defect is the *absence* of a
+# required mechanism. Every other pass reads the code that exists; there is
+# nothing to read for an absent payout function, so a value sink with no drain
+# leaves no trace. This artefact builds a value-flow graph over value-holding
+# storage, enumerates each node's inflows vs outflows across the whole contract
+# set, and flags the gaps — a sink with no drain, a lock set but never cleared, a
+# value mapping written but never read. The intent signal from expected-policies
+# (#1979) suppresses deliberate sinks (burn / permanent donation). (#1980)
+
+
+@dataclass
+class NegativeSpaceFinding:
+    id: str = ""
+    # sink-no-drain | lock-never-cleared | write-only-mapping
+    template: str = ""
+    node: str = ""            # the value-holding storage variable
+    contract: str = ""
+    file: str = ""
+    line: int = 0
+    inflows: list[str] = field(default_factory=list)   # file:function that credit it
+    outflows: list[str] = field(default_factory=list)  # file:function that drain it
+    severity: str = "medium"
+    confidence: str = "low"
+    intentSuppressed: bool = False   # a policy marks this an intentional sink
+    rationale: str = ""
+
+
+@dataclass
+class ValueFlowCompleteness(_Artefact):
+    status: str = "run"
+    nodesAnalyzed: int = 0
+    findingCount: int = 0
+    findings: list[NegativeSpaceFinding] = field(default_factory=list)
+    suppressed: list[NegativeSpaceFinding] = field(default_factory=list)
+    notes: str = ""
 
 
 # ── attack-surface.json ────────────────────────────────────────────────────
@@ -2062,6 +2129,46 @@ class Invariants(_Artefact):
     authorization: list[InvariantEntry] = field(default_factory=list)
     lifecycle: list[InvariantEntry] = field(default_factory=list)
     economic: list[InvariantEntry] = field(default_factory=list)
+
+
+# ── expected-policies.json ──────────────────────────────────────────────────
+#
+# The hardest bug class is code that is internally consistent and plausible but
+# wrong relative to *intent* — the reward is distributed on the wrong basis, the
+# loss allocated to the wrong party, the fee routed to the wrong sink. A detector
+# finds smells; a careful reader finds missing checks; neither finds an
+# implementation that faithfully realises the *wrong policy*. The only handle on
+# it is the intent the developers wrote down (NatSpec, docs, inline TODOs). This
+# artefact reconstructs that intent as a structured, function-keyed list of
+# *expected policies* so the p4 spec-conformance lane can diff each one against
+# the implementation. (#1979)
+
+
+@dataclass
+class ExpectedPolicy:
+    id: str = ""
+    # natspec | doc | comment-todo — where the intent statement was found.
+    source: str = ""
+    # file:line, or a bare function name when the source is project-level prose.
+    locus: str = ""
+    function: str = ""       # the function the policy governs, when identifiable
+    statement: str = ""      # the intended behaviour, in the authors' own words
+    # reward-basis | loss-allocation | fee-routing | access-intent | behavioral —
+    # the first three (and any statement naming value) are value-affecting, where a
+    # divergence between intent and code is a fund-loss bug, so they are surfaced
+    # first.
+    category: str = "behavioral"
+    valueAffecting: bool = False
+    checkHint: str = ""      # what the reviewer should verify against the code
+
+
+@dataclass
+class ExpectedPolicies(_Artefact):
+    status: str = "planned"          # planned | run
+    policyCount: int = 0
+    valueAffectingCount: int = 0
+    policies: list[ExpectedPolicy] = field(default_factory=list)
+    notes: str = ""
 
 
 # ── static-analysis.json ──────────────────────────────────────────────────
@@ -3386,6 +3493,48 @@ class RootCauseVerdictApplyResult(_Artefact):
     notes: str = ""
 
 
+# ── Refutation pass — self-refute "safe/benign" conclusions (posture B) ──────
+#
+# The pipeline commits deeply to a flagship and can argue a real exploit down to
+# "griefing"/"benign"/"documented-design", or discard a candidate as
+# not-exploitable, or claim "verified-safe" from a vacuous 0-violation fuzz run —
+# each a *safe conclusion* that nothing tried to break (#1976). This pass emits
+# one refutation task per such conclusion for a connected agent to falsify, and
+# records the verdicts as durable evidence the auditor uses to re-open a wrongly
+# dismissed finding. The framework never calls an LLM; the agent does the
+# adversarial reasoning.
+
+
+@dataclass
+class RefutationTask(_Artefact):
+    """One conclusion to try to falsify: what was concluded safe/benign and why."""
+
+    conclusionId: str = ""
+    kind: str = ""          # discarded | downgraded | benign-argument | vacuous-green
+    claim: str = ""         # the safe/benign statement being challenged
+    locus: str = ""         # file:line / function the claim is about
+    targetFields: list[str] = field(default_factory=list)
+    context: dict = field(default_factory=dict)
+    instructions: str = ""
+
+
+@dataclass
+class RefutationTasks(_Artefact):
+    tasks: list[RefutationTask] = field(default_factory=list)
+    taskCount: int = 0
+    schemaHint: dict = field(default_factory=dict)
+    notes: str = ""
+
+
+@dataclass
+class RefutationApplyResult(_Artefact):
+    verdicts: list = field(default_factory=list)   # every recorded refutation verdict
+    refuted: list = field(default_factory=list)    # ids the agent falsified (re-open)
+    skipped: list = field(default_factory=list)
+    appliedCount: int = 0
+    notes: str = ""
+
+
 # ── Phase 7A — Automated Severity Prep ───────────────────────────────────
 
 
@@ -4048,6 +4197,50 @@ class FindingProposalApplyResult(_Artefact):
     sitesAdded: list = field(default_factory=list)
     skipped: list = field(default_factory=list)
     addedCount: int = 0
+    notes: str = ""
+
+
+# ── surface-sweep.json (#1968) ───────────────────────────────────────────────
+#
+# Depth ≫ breadth: the pipeline finds one flagship consequence of an
+# attacker-controlled input / privileged entrypoint and stops, leaving a *second*
+# consequence of the *same* input unenumerated (Karak F-002 reported one
+# consequence of attacker-controlled extraData; H-02 is another consequence of
+# the same input, never enumerated). This pass enumerates *every* downstream
+# security-relevant consequence reachable from each entrypoint, so a reviewer
+# works the whole surface rather than stopping at the first strong finding.
+
+
+@dataclass
+class SurfaceConsequence:
+    kind: str = ""       # external-call | value-transfer | mint-burn | delegatecall | selfdestruct | state-write | access-check
+    line: int = 0
+    snippet: str = ""
+    note: str = ""
+
+
+@dataclass
+class EntrypointSweep:
+    contract: str = ""
+    function: str = ""
+    file: str = ""
+    line: int = 0
+    visibility: str = ""          # external | public
+    attackerControlled: bool = False   # reachable with attacker-chosen params
+    privileged: bool = False           # gated by an access modifier
+    params: list[str] = field(default_factory=list)
+    consequences: list[SurfaceConsequence] = field(default_factory=list)
+    # true when >1 distinct consequence — the "enumerate them all" signal that a
+    # single flagship finding would otherwise leave the rest of unreviewed.
+    multiConsequence: bool = False
+
+
+@dataclass
+class SurfaceSweep(_Artefact):
+    status: str = "run"
+    entrypointCount: int = 0
+    multiConsequenceCount: int = 0
+    entrypoints: list[EntrypointSweep] = field(default_factory=list)
     notes: str = ""
 
 
@@ -4737,6 +4930,107 @@ class CrossChainCodeScanReport(_Artefact):
     oappFeatures: list[OAppFeatureHit] = field(default_factory=list)
     bugCandidates: list[CrossChainBugCandidate] = field(default_factory=list)
     totalFilesScanned: int = 0
+    notes: str = ""
+
+
+# ── message-catalog.json (#1977 cross-chain world model) ─────────────────────
+#
+# Every cross-chain message as a typed edge srcFn → (payload) → dstHandler, plus
+# the delivery semantics that decide which attacks are in scope (ordered vs
+# unordered, replay/nonce protection, peer authentication, failability). A wrong
+# delivery-semantics assumption is load-bearing: it turns a real replay/reorder
+# bug into a miss or invents a false one, so the catalog states each edge's
+# semantics explicitly from the detected patterns.
+
+
+@dataclass
+class MessageEdge:
+    id: str = ""
+    srcContract: str = ""
+    srcFunction: str = ""    # the function that sends
+    srcFile: str = ""
+    srcLine: int = 0
+    dstContract: str = ""
+    dstHandler: str = ""     # the function that receives/handles it
+    dstFile: str = ""
+    dstLine: int = 0
+    payloadShape: str = ""   # best-effort encode/decode signature, or "opaque"
+    # delivery semantics — the attack surface each edge exposes
+    ordered: bool = False           # ordered-nonce delivery enforced
+    replayProtected: bool = False   # nonce/guid dedup present
+    peerAuthenticated: bool = False  # trusted-remote / peer check present
+    failable: bool = True           # message can fail / be retried
+    notes: str = ""
+
+
+@dataclass
+class MessageCatalog(_Artefact):
+    status: str = "run"
+    edges: list[MessageEdge] = field(default_factory=list)
+    sendSites: int = 0
+    receiveSites: int = 0
+    # send sites with no local receive handler — the message is delivered to
+    # *another instance* (the cross-instance edge the single-contract view misses).
+    crossInstanceSends: list[str] = field(default_factory=list)
+    notes: str = ""
+
+
+# ── cross-instance-invariants.json (#1977) ───────────────────────────────────
+#
+# The ~5 global invariant families that cover ~18 of the LEND 24 Highs — the
+# properties that only exist *across* instances and so are invisible to a
+# single-instance analysis: conservation (Σ across chains), valuation coherence
+# (right chain's rate/token/decimals), ordering/atomicity (lock-before-act),
+# round-trip mirror consistency, and message liveness (no stuck channel). Emitted
+# as machine-checkable schemas the p5 two-instance harness compiles into asserts.
+
+
+@dataclass
+class CrossInstanceInvariant:
+    id: str = ""
+    # conservation | valuation-coherence | ordering-atomicity |
+    # round-trip-mirror | message-liveness
+    family: str = ""
+    description: str = ""
+    # a machine-checkable expression template over the instance set, e.g.
+    # "Σ_i instance[i].totalBorrows <= Σ_i instance[i].totalCollateral"
+    expression: str = ""
+    scope: list[str] = field(default_factory=list)   # instances/chains it spans
+    relatedMessages: list[str] = field(default_factory=list)  # message-edge ids
+    # the graded LEND Highs this family covers, for traceability
+    coversExamples: list[str] = field(default_factory=list)
+    confidence: str = ""     # "" = deterministic template
+    tested: bool = False     # is there a harness that checks it?
+
+
+@dataclass
+class CrossInstanceInvariants(_Artefact):
+    status: str = "run"
+    instanceCount: int = 0
+    invariants: list[CrossInstanceInvariant] = field(default_factory=list)
+    notes: str = ""
+
+
+# ── two-instance-harness.json (#1977) ────────────────────────────────────────
+#
+# A p5 adversarial harness scaffold that deploys the protocol on ≥2 simulated
+# chains and routes messages through a mock endpoint the fuzzer controls
+# (delay / reorder / drop / duplicate / replay), asserting the Σ-invariants. This
+# is the piece that mechanically catches the reorder/replay Highs. The scaffold
+# is generated to disk (a Foundry .t.sol under test/audit-core/) with clearly
+# marked wiring TODOs; the manifest records what was generated.
+
+
+@dataclass
+class TwoInstanceHarness(_Artefact):
+    status: str = "scaffolded"       # scaffolded | wired | run
+    srcInstance: str = ""            # e.g. "chain A"
+    dstInstance: str = ""            # e.g. "chain B"
+    relayerAdversary: list[str] = field(default_factory=list)  # delay/reorder/drop/…
+    assertedInvariants: list[str] = field(default_factory=list)  # invariant ids
+    scaffoldPath: str = ""           # generated .t.sol relative path
+    generatedFiles: list[str] = field(default_factory=list)
+    wiringTodos: list[str] = field(default_factory=list)
     notes: str = ""
 
 

@@ -1,6 +1,6 @@
 # CLI reference
 
-The complete `audit-core` command surface — **350 subcommands** (197 core +
+The complete `audit-core` command surface — **360 subcommands** (207 core +
 153 ecosystem-pack). This is the exhaustive lookup companion to the
 [tool surface](tool-surface.md) overview; for what each phase *does* see
 [phases](phases.md), for the source-level detectors see [detectors](detectors.md),
@@ -70,7 +70,7 @@ parallel skins over the same phase modules — a result is identical whichever w
 you drive it. Two guard tests
 (`tests/test_cli_mcp_scan_parity.py`, `tests/test_readme_counts.py`) recompute
 both surfaces from the live registries and fail CI if they drift. The MCP surface
-is **195 tools**; the extra CLI subcommands are the ecosystem-pack commands, which
+is **205 tools**; the extra CLI subcommands are the ecosystem-pack commands, which
 are CLI-only (their sole MCP entry point is `pack_bridge`). See the
 [tool surface](tool-surface.md) for the full parity story.
 
@@ -259,6 +259,8 @@ Turn confirmed findings into compiling PoCs and judge economic viability. See
 | `validated-findings` | `vfi` | Promote candidates that survive validation → `validated-findings.json` |
 | `author-fields-prepare` | `afp` | Prepare author-field drafting tasks → `author-field-tasks.json` (no LLM call) |
 | `author-fields-apply` | `afa` | Apply agent-drafted author fields into `validated-findings.json` (fill-empty-only) |
+| `refutations-prepare` | `refp` | Prepare self-refutation tasks — safe/benign/downgraded/discarded conclusions to falsify → `refutation-tasks.json` (no LLM call) |
+| `refutations-apply` | `refa` | Apply refutation verdicts (which conclusions were falsified → re-open) into the durable `refutations.json` overlay |
 
 ---
 

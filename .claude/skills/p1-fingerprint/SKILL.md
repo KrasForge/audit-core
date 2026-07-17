@@ -14,8 +14,9 @@ and which code to read first.
 2. `environment_setup`, then `skeleton` — **read `p1_fingerprinting/skeleton.md` before any
    source** (the whole control surface at ~10–20% of the tokens).
 3. `surface_scan`, then route by what you find: value-moving → value/token/reentrancy/
-   composability scans; upgradeable → storage-layout + `erc_compliance`; deps/coverage →
-   `dependency_scan` / coverage; structure/lineage → graph / selectors / `fork_delta`.
+   composability scans + `value_flow_completeness` (negative-space: sinks with no drain,
+   locks never cleared, write-only mappings); upgradeable → storage-layout + `erc_compliance`;
+   deps/coverage → `dependency_scan` / coverage; structure/lineage → graph / selectors / `fork_delta`.
 4. Delegate synthesis to the **`fingerprint-analyst`** lead (fans out to value-flow /
    access-model / dependency / fork-lineage specialists); `/fingerprint` drives this flow.
 

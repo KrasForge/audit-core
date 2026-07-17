@@ -60,7 +60,8 @@ def test_all_tools_registered() -> None:
         "effort_estimate", "deployment_set", "sbom",
         "engagement_terms", "intake",
         "environment_setup", "skeleton", "surface_scan", "control_plane_scan",
-        "value_flow_scan", "dependency_scan", "test_scan", "doc_recon",
+        "value_flow_scan", "value_flow_completeness",
+        "dependency_scan", "test_scan", "doc_recon",
         "metadata_fingerprint", "selector_fingerprint", "abi_fingerprint",
         "structural_fingerprint", "similarity_fingerprint",
         "fork_delta",
@@ -75,7 +76,8 @@ def test_all_tools_registered() -> None:
         "read_only_reentrancy", "permit2_scan", "integration_packs_scan",
         "composability_scan",
         "trust_boundaries", "threat_tooling", "spec_reconstruction",
-        "adversary_hypotheses",
+        "adversary_hypotheses", "expected_policies",
+        "message_catalog", "cross_instance_invariants",
         "review_planning",
         "checklist",
         "boundary_analysis", "environment_audit", "threat_outputs",
@@ -113,10 +115,11 @@ def test_all_tools_registered() -> None:
         "process_defect_scan",
         "triage_workflow",
         "known_exploit_matching", "coverage_analysis",
-        "review_prep", "review_workspace",
+        "review_prep", "surface_sweep", "review_workspace",
         "add_finding", "add_suspicious_site",
         "promote_to_exploit_candidate", "add_untested_invariant",
-        "test_prep", "test_workspace", "gen_invariants", "halmos_check",
+        "test_prep", "test_workspace", "gen_invariants", "two_instance_harness",
+        "halmos_check",
         "certora_prep",
         "scribble_arm",
         "smtcheck",
@@ -143,6 +146,8 @@ def test_all_tools_registered() -> None:
         "apply_report_writeups",
         "prepare_rootcause_verdicts",
         "apply_rootcause_verdicts",
+        "prepare_refutations",
+        "apply_refutations",
         "pack_bridge",
         "severity_prep", "severity_calibration", "severity_triage",
         "report_prep", "report_validation", "report_write",
@@ -197,7 +202,7 @@ def test_artifact_map_completeness() -> None:
     assert "incentive-simulation.json" in _ARTIFACT_MAP
     assert "adversary-hypotheses.json" in _ARTIFACT_MAP
     assert "skeleton.json" in _ARTIFACT_MAP
-    assert len(_ARTIFACT_MAP) == 73
+    assert len(_ARTIFACT_MAP) == 81
 
 
 def test_read_artifact_unknown() -> None:
@@ -759,7 +764,7 @@ def test_list_artifacts_tool(tmp_path: Path) -> None:
         loop.close()
         data = json.loads(result[0].text)
         assert "artifacts" in data
-        assert len(data["artifacts"]) == 73
+        assert len(data["artifacts"]) == 81
         # All should show exists=False on empty dir
         assert all(a["exists"] is False for a in data["artifacts"])
         # Check structure

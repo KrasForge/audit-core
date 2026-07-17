@@ -922,6 +922,43 @@ def _cmd_value_flow_scan(args: argparse.Namespace) -> None:
     _emit(out_path, vf.to_dict(), markdown=getattr(args, "markdown", False))
 
 
+def _cmd_value_flow_completeness(args: argparse.Namespace) -> None:
+    from audit_core.phases.p1_fingerprinting.value_flow_completeness import (
+        run_value_flow_completeness,
+    )
+
+    repo = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    output_dir = args.output_dir
+    if output_dir is None:
+        output_dir = repo / DEFAULT_OUTPUT_DIR
+    output_dir = output_dir.resolve()
+
+    scope = _load_json(
+        args.scope, output_dir / "p0_scoping" / "scope.json",
+        repo / "scope.json", "scope.json",
+    )
+    expected_policies = _load_json(
+        args.expected_policies,
+        output_dir / "p2_threat_modeling" / "expected-policies.json",
+        None, "expected-policies.json",
+    )
+    p1 = output_dir / "p1_fingerprinting"
+    result = run_value_flow_completeness(
+        repo,
+        scope=scope or None,
+        expected_policies=expected_policies or None,
+        output_dir=p1,
+        skip_tools=getattr(args, "skip_tools", False),
+    )
+    p1.mkdir(parents=True, exist_ok=True)
+    _emit(
+        p1 / "value-flow-completeness.json", result,
+        markdown=getattr(args, "markdown", False),
+    )
+
+
 def _cmd_fork_delta(args: argparse.Namespace) -> None:
     from audit_core.phases.p1_fingerprinting.fork_delta import (
         boost_files_from_artefacts,
@@ -2275,6 +2312,126 @@ def _cmd_adversary_hypotheses(args: argparse.Namespace) -> None:
         tm_dir / "adversary-hypotheses.json", result,
         markdown=getattr(args, "markdown", False),
     )
+
+
+def _cmd_expected_policies(args: argparse.Namespace) -> None:
+    from audit_core.phases.p2_threat_modeling.expected_policies import (
+        run_expected_policies,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    fp_dir = output_dir / "p1_fingerprinting"
+    tm_dir = output_dir / "p2_threat_modeling"
+    fingerprint = _load_json(
+        args.fingerprint, fp_dir / "fingerprint.json", None, "fingerprint.json",
+    )
+    result = run_expected_policies(
+        repo,
+        fingerprint=fingerprint or None,
+        output_dir=tm_dir,
+        skip_tools=getattr(args, "skip_tools", False),
+    )
+    tm_dir.mkdir(parents=True, exist_ok=True)
+    _emit(
+        tm_dir / "expected-policies.json", result,
+        markdown=getattr(args, "markdown", False),
+    )
+
+
+def _cmd_message_catalog(args: argparse.Namespace) -> None:
+    from audit_core.phases.p2_threat_modeling.world_model import run_message_catalog
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    tm_dir = output_dir / "p2_threat_modeling"
+    fp_dir = output_dir / "p1_fingerprinting"
+    code_scan = _load_json(
+        args.code_scan, tm_dir / "cross-chain-code-scan.json", None,
+        "cross-chain-code-scan.json",
+    )
+    fingerprint = _load_json(
+        args.fingerprint, fp_dir / "fingerprint.json", None, "fingerprint.json",
+    )
+    graph = _load_json(
+        None, fp_dir / "graph-analysis.json", None, "graph-analysis.json",
+    )
+    result = run_message_catalog(
+        repo, code_scan=code_scan or None, fingerprint=fingerprint or None,
+        graph_analysis=graph or None, output_dir=tm_dir,
+        skip_tools=getattr(args, "skip_tools", False),
+    )
+    tm_dir.mkdir(parents=True, exist_ok=True)
+    _emit(tm_dir / "message-catalog.json", result,
+          markdown=getattr(args, "markdown", False))
+
+
+def _cmd_cross_instance_invariants(args: argparse.Namespace) -> None:
+    from audit_core.phases.p2_threat_modeling.world_model import (
+        run_cross_instance_invariants,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    tm_dir = output_dir / "p2_threat_modeling"
+    dset = _load_json(
+        args.deployment_set, output_dir / "p0_scoping" / "deployment-set.json",
+        None, "deployment-set.json",
+    )
+    mc = _load_json(
+        None, tm_dir / "message-catalog.json", None, "message-catalog.json",
+    )
+    vf = _load_json(
+        None, output_dir / "p1_fingerprinting" / "value-flow.json", None,
+        "value-flow.json",
+    )
+    result = run_cross_instance_invariants(
+        repo, deployment_set=dset or None, message_catalog=mc or None,
+        value_flow=vf or None, output_dir=tm_dir,
+    )
+    tm_dir.mkdir(parents=True, exist_ok=True)
+    _emit(tm_dir / "cross-instance-invariants.json", result,
+          markdown=getattr(args, "markdown", False))
+
+
+def _cmd_two_instance_harness(args: argparse.Namespace) -> None:
+    from audit_core.phases.p5_dynamic_analysis.two_instance_harness import (
+        run_two_instance_harness,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    tm_dir = output_dir / "p2_threat_modeling"
+    p5_dir = output_dir / "p5_dynamic_analysis"
+    xi = _load_json(
+        None, tm_dir / "cross-instance-invariants.json", None,
+        "cross-instance-invariants.json",
+    )
+    mc = _load_json(None, tm_dir / "message-catalog.json", None, "message-catalog.json")
+    dset = _load_json(
+        None, output_dir / "p0_scoping" / "deployment-set.json", None,
+        "deployment-set.json",
+    )
+    fingerprint = _load_json(
+        None, output_dir / "p1_fingerprinting" / "fingerprint.json", None,
+        "fingerprint.json",
+    )
+    result = run_two_instance_harness(
+        repo, cross_instance_invariants=xi or None, message_catalog=mc or None,
+        deployment_set=dset or None, fingerprint=fingerprint or None,
+        output_dir=p5_dir, skip_tools=getattr(args, "skip_tools", False),
+    )
+    p5_dir.mkdir(parents=True, exist_ok=True)
+    _emit(p5_dir / "two-instance-harness.json", result,
+          markdown=getattr(args, "markdown", False))
 
 
 def _cmd_threat_outputs(args: argparse.Namespace) -> None:
@@ -4073,6 +4230,45 @@ def _cmd_severity_decisions_apply(args: argparse.Namespace) -> None:
           markdown=getattr(args, "markdown", False))
 
 
+def _cmd_refutations_prepare(args: argparse.Namespace) -> None:
+    from audit_core.phases.p6_exploit_development.refutation_proposals import (
+        prepare_refutation_tasks,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p5_dir = output_dir / "p5_dynamic_analysis"
+    p6_dir = output_dir / "p6_exploit_development"
+    p7_dir = output_dir / "p7_severity_triage"
+    vf = _load_json(args.validated_findings, p6_dir / "validated-findings.json",
+                    None, "validated-findings.json")
+    tf = _load_json(args.triaged_findings, p7_dir / "triaged-findings.json",
+                    None, "triaged-findings.json")
+    tr = _load_json(args.test_results, p5_dir / "test-results.json",
+                    None, "test-results.json")
+    result = prepare_refutation_tasks(vf or {}, tf or {}, tr or {}, output_dir=p6_dir)
+    _emit(p6_dir / "refutation-tasks.json", result,
+          markdown=getattr(args, "markdown", False))
+
+
+def _cmd_refutations_apply(args: argparse.Namespace) -> None:
+    from audit_core.phases.p6_exploit_development.refutation_proposals import (
+        apply_refutation_verdicts,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p6_dir = output_dir / "p6_exploit_development"
+    proposals = _load_json(args.proposals, None, None, "refutation proposals")
+    result = apply_refutation_verdicts(proposals or [], output_dir=p6_dir)
+    _emit(p6_dir / "refutations.json", result,
+          markdown=getattr(args, "markdown", False))
+
+
 def _cmd_report_writeups_prepare(args: argparse.Namespace) -> None:
     from audit_core.phases.p8_reporting.report_proposals import (
         prepare_report_writeup_tasks,
@@ -4658,6 +4854,26 @@ def _cmd_report_write(args: argparse.Namespace) -> None:
             # full → report.html; other views → report.<view>.html
             suffix = ".html" if v == "full" else f".{v}.html"
             rw_path.with_suffix(suffix).write_text(html)
+
+
+def _cmd_surface_sweep(args: argparse.Namespace) -> None:
+    from audit_core.phases.p4_manual_review.surface_sweep import run_surface_sweep
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p4_dir = output_dir / "p4_manual_review"
+    scope = _load_json(
+        args.scope, output_dir / "p0_scoping" / "scope.json", None, "scope.json",
+    )
+    result = run_surface_sweep(
+        repo, scope=scope or None, output_dir=p4_dir,
+        skip_tools=getattr(args, "skip_tools", False),
+    )
+    p4_dir.mkdir(parents=True, exist_ok=True)
+    _emit(p4_dir / "surface-sweep.json", result,
+          markdown=getattr(args, "markdown", False))
 
 
 def _cmd_review_prep(args: argparse.Namespace) -> None:
@@ -6005,6 +6221,26 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_vf.set_defaults(func=_cmd_value_flow_scan)
 
+    # ── 1.2.4 value-flow-completeness ───────────────────────────────────
+    p_vfc = sub.add_parser(
+        "value-flow-completeness",
+        aliases=["vfc"],
+        help="Phase 1.2.4 — negative-space value-flow: sinks with no drain, "
+             "locks never cleared, write-only mappings → value-flow-completeness.json",
+    )
+    p_vfc.add_argument("repo", type=Path, help="Path to the target repository")
+    p_vfc.add_argument("--scope", type=Path, default=None)
+    p_vfc.add_argument(
+        "--expected-policies", type=Path, default=None, dest="expected_policies",
+    )
+    p_vfc.add_argument("--markdown", action="store_true")
+    p_vfc.add_argument("--skip-tools", action="store_true", dest="skip_tools")
+    p_vfc.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_vfc.set_defaults(func=_cmd_value_flow_completeness)
+
     # ── 1.3.6 fork-delta ────────────────────────────────────────────────
     p_fd = sub.add_parser(
         "fork-delta",
@@ -6634,6 +6870,59 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_ah.set_defaults(func=_cmd_adversary_hypotheses)
 
+    # ── 2.4 expected-policies ─────────────────────────────────────────
+    p_ep = sub.add_parser(
+        "expected-policies",
+        aliases=["exp-pol"],
+        help="Phase 2.4 — reconstruct intended policy from NatSpec/docs/comments "
+             "into checkable expectations → expected-policies.json",
+    )
+    p_ep.add_argument("repo", type=Path, help="Path to the target repository")
+    p_ep.add_argument("--fingerprint", type=Path, default=None)
+    p_ep.add_argument("--skip-tools", action="store_true", dest="skip_tools")
+    p_ep.add_argument("--markdown", action="store_true")
+    p_ep.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_ep.set_defaults(func=_cmd_expected_policies)
+
+    # ── 2 message-catalog (cross-chain world model, #1977) ────────────
+    p_mc = sub.add_parser(
+        "message-catalog",
+        aliases=["msgcat"],
+        help="Phase 2 — typed cross-chain message edges (srcFn→payload→dstHandler) "
+             "+ delivery semantics → message-catalog.json",
+    )
+    p_mc.add_argument("repo", type=Path, help="Path to the target repository")
+    p_mc.add_argument("--code-scan", type=Path, default=None, dest="code_scan")
+    p_mc.add_argument("--fingerprint", type=Path, default=None)
+    p_mc.add_argument("--skip-tools", action="store_true", dest="skip_tools")
+    p_mc.add_argument("--markdown", action="store_true")
+    p_mc.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_mc.set_defaults(func=_cmd_message_catalog)
+
+    # ── 2 cross-instance-invariants (#1977) ───────────────────────────
+    p_xi = sub.add_parser(
+        "cross-instance-invariants",
+        aliases=["xinv"],
+        help="Phase 2 — cross-instance invariant schemas (conservation/valuation/"
+             "ordering/round-trip/liveness) → cross-instance-invariants.json",
+    )
+    p_xi.add_argument("repo", type=Path, help="Path to the target repository")
+    p_xi.add_argument(
+        "--deployment-set", type=Path, default=None, dest="deployment_set",
+    )
+    p_xi.add_argument("--markdown", action="store_true")
+    p_xi.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_xi.set_defaults(func=_cmd_cross_instance_invariants)
+
     # ── 2.4 threat-outputs ────────────────────────────────────────────
     p_to = sub.add_parser(
         "threat-outputs",
@@ -7147,6 +7436,25 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_gi.set_defaults(func=_cmd_gen_invariants)
 
+    # ── 5 two-instance-harness (cross-chain world model, #1977) ───────
+    p_2ih = sub.add_parser(
+        "two-instance-harness",
+        aliases=["2ih"],
+        help="Phase 5 — scaffold a two-instance adversarial cross-chain harness "
+             "(2 instances + a controllable relayer) → two-instance-harness.json",
+    )
+    p_2ih.add_argument("repo", type=Path, help="Path to the target repository")
+    p_2ih.add_argument(
+        "--skip-tools", action="store_true", dest="skip_tools",
+        help="Do not write the .t.sol scaffold to disk",
+    )
+    p_2ih.add_argument("--markdown", action="store_true")
+    p_2ih.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_2ih.set_defaults(func=_cmd_two_instance_harness)
+
     # ── 5B halmos-check ──────────────────────────────────────────────
     p_hc = sub.add_parser(
         "halmos-check",
@@ -7657,6 +7965,38 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
                        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})")
     p_sda.set_defaults(func=_cmd_severity_decisions_apply)
 
+    # ── 6 self-refutation proposals (MCP prepare/apply handshake) ──────────
+    p_refp = sub.add_parser(
+        "refutations-prepare", aliases=["refp"],
+        help="Phase 6 — prepare self-refutation tasks (safe/benign conclusions to "
+             "falsify) → refutation-tasks.json (no LLM call)",
+    )
+    p_refp.add_argument("repo", type=Path, help="Path to the target repository")
+    p_refp.add_argument("--validated-findings", type=Path, default=None,
+                        dest="validated_findings")
+    p_refp.add_argument("--triaged-findings", type=Path, default=None,
+                        dest="triaged_findings")
+    p_refp.add_argument("--test-results", type=Path, default=None,
+                        dest="test_results")
+    p_refp.add_argument("--markdown", action="store_true")
+    p_refp.add_argument("--output-dir", type=Path, default=None,
+                        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})")
+    p_refp.set_defaults(func=_cmd_refutations_prepare)
+
+    p_refa = sub.add_parser(
+        "refutations-apply", aliases=["refa"],
+        help="Phase 6 — apply refutation verdicts (which safe/benign conclusions "
+             "were falsified → re-open) into refutations.json",
+    )
+    p_refa.add_argument("repo", type=Path, help="Path to the target repository")
+    p_refa.add_argument("--proposals", type=Path, required=True,
+                        help="JSON file of refutation verdicts (list of "
+                             "{conclusionId, refuted, rationale, ...})")
+    p_refa.add_argument("--markdown", action="store_true")
+    p_refa.add_argument("--output-dir", type=Path, default=None,
+                        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})")
+    p_refa.set_defaults(func=_cmd_refutations_apply)
+
     # ── 8C report-writeup proposals (MCP prepare/apply handshake) ──────────
     p_rwp = sub.add_parser(
         "report-writeups-prepare", aliases=["rwup"],
@@ -7945,6 +8285,23 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_rwp.set_defaults(func=_cmd_review_prep)
+
+    # ── 4 surface-sweep (enumerate-them-all, #1968) ──────────────────
+    p_ssw = sub.add_parser(
+        "surface-sweep",
+        aliases=["ssw"],
+        help="Phase 4 — enumerate every downstream consequence per "
+             "attacker-controlled/privileged entrypoint → surface-sweep.json",
+    )
+    p_ssw.add_argument("repo", type=Path, help="Path to the target repository")
+    p_ssw.add_argument("--scope", type=Path, default=None)
+    p_ssw.add_argument("--skip-tools", action="store_true", dest="skip_tools")
+    p_ssw.add_argument("--markdown", action="store_true")
+    p_ssw.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_ssw.set_defaults(func=_cmd_surface_sweep)
 
     # ── 4B review-workspace ──────────────────────────────────────────
     p_rws = sub.add_parser(
