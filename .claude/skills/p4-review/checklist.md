@@ -4,7 +4,7 @@
 
 Call `set_phase("p4")` first. **Run every tool below whose precondition the target meets** — route by what p1 fingerprinting and the p2 threat model found (protocol category, ERCs, upgrade model, cross-chain/bridge surface, oracle/AMM usage). A tool is left unrun only when it is genuinely **N/A** for the target (record why) or its external binary is **absent** (it no-ops with a `skippedReason`). Close the phase by reconciling **run / N/A / skipped**. Lead: `manual-reviewer` · command: `/review`.
 
-## MCP tools (11)
+## MCP tools (12)
 
 - [ ] `add_finding` — Phase 4C — Record a manual review finding → findings.json.
 - [ ] `add_suspicious_site` — Phase 4C — Record a suspicious code site → suspicious-sites.json.
@@ -17,6 +17,7 @@ Call `set_phase("p4")` first. **Run every tool below whose precondition the targ
 - [ ] `promote_to_exploit_candidate` — Phase 4C — Promote a finding to exploit candidate → exploit-candidates.json.
 - [ ] `review_prep` — Phase 4A — Automated review prep: transfer sites, auth surface, CVEs, upgrade checks, gas patterns.
 - [ ] `review_workspace` — Phase 4B — Semi-automated review: accounting equations, diff targets, MEV surface, fuzz scaffolds, cross-contract accounting.
+- [ ] `surface_sweep` — Phase 4 — Enumerate every downstream consequence of each attacker-controlled / privileged entrypoint.
 
 ## External binaries this phase invokes (3)
 

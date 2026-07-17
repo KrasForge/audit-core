@@ -2438,6 +2438,39 @@ async def review_prep(
 
 
 @mcp.tool()
+async def surface_sweep(
+    repo: str,
+    output_dir: str | None = None,
+    skip_tools: bool = False,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 4 — Enumerate every downstream consequence of each attacker-controlled / privileged entrypoint.
+
+    Depth ≫ breadth is the weak axis: the pipeline finds ONE flagship
+    consequence of an attacker-controlled input / privileged entrypoint and
+    stops, leaving a *second* consequence of the *same* input unenumerated (Karak
+    F-002 reported one consequence of attacker-controlled extraData; H-02 is
+    another consequence of the same input). This lists *every* security-relevant
+    sink each external/public entrypoint reaches — external calls, value
+    transfers, mint/burn, delegatecall/selfdestruct, critical state writes, access
+    checks — and flags the multi-consequence entrypoints so a reviewer works the
+    whole surface, not just the first strong finding. A review-completeness map,
+    not findings. Writes p4_manual_review/surface-sweep.json. (#1968)
+    """
+    from audit_core.phases.p4_manual_review.surface_sweep import run_surface_sweep
+
+    r, o = _resolve(repo, output_dir)
+    p4 = o / "p4_manual_review"
+    result = run_surface_sweep(
+        r,
+        scope=_upstream(o, "p0_scoping", "scope.json") or None,
+        output_dir=p4,
+        skip_tools=skip_tools,
+    )
+    return await _write_and_return(p4 / "surface-sweep.json", result, ctx)
+
+
+@mcp.tool()
 async def review_workspace(
     repo: str,
     output_dir: str | None = None,
@@ -4494,6 +4527,7 @@ _ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
     "graph-analysis.json": ("p1_fingerprinting", "Graph analysis: call graph, inheritance, dependency metrics"),
     "p3-visualizations.json": ("p3_automated_triage", "Visualizations: CFGs, storage maps, decompilations (Phase 3)", "visualizations.json"),
     "review-prep.json": ("p4_manual_review", "Review prep: transfer sites, auth, CVEs, gas patterns"),
+    "surface-sweep.json": ("p4_manual_review", "Surface sweep: every downstream consequence per attacker-controlled/privileged entrypoint — the enumerate-them-all completeness map (#1968)"),
     "review-workspace.json": ("p4_manual_review", "Review workspace: accounting, diff targets, MEV, fuzz scaffolds"),
     "async-composition.json": ("p4_manual_review", "Async-composition review lane: boundaries, hazards, invariants"),
     "lifecycle-review.json": ("p4_manual_review", "Lifecycle-state review lane: states, hazards, invariants"),

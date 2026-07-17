@@ -4200,6 +4200,50 @@ class FindingProposalApplyResult(_Artefact):
     notes: str = ""
 
 
+# ── surface-sweep.json (#1968) ───────────────────────────────────────────────
+#
+# Depth ≫ breadth: the pipeline finds one flagship consequence of an
+# attacker-controlled input / privileged entrypoint and stops, leaving a *second*
+# consequence of the *same* input unenumerated (Karak F-002 reported one
+# consequence of attacker-controlled extraData; H-02 is another consequence of
+# the same input, never enumerated). This pass enumerates *every* downstream
+# security-relevant consequence reachable from each entrypoint, so a reviewer
+# works the whole surface rather than stopping at the first strong finding.
+
+
+@dataclass
+class SurfaceConsequence:
+    kind: str = ""       # external-call | value-transfer | mint-burn | delegatecall | selfdestruct | state-write | access-check
+    line: int = 0
+    snippet: str = ""
+    note: str = ""
+
+
+@dataclass
+class EntrypointSweep:
+    contract: str = ""
+    function: str = ""
+    file: str = ""
+    line: int = 0
+    visibility: str = ""          # external | public
+    attackerControlled: bool = False   # reachable with attacker-chosen params
+    privileged: bool = False           # gated by an access modifier
+    params: list[str] = field(default_factory=list)
+    consequences: list[SurfaceConsequence] = field(default_factory=list)
+    # true when >1 distinct consequence — the "enumerate them all" signal that a
+    # single flagship finding would otherwise leave the rest of unreviewed.
+    multiConsequence: bool = False
+
+
+@dataclass
+class SurfaceSweep(_Artefact):
+    status: str = "run"
+    entrypointCount: int = 0
+    multiConsequenceCount: int = 0
+    entrypoints: list[EntrypointSweep] = field(default_factory=list)
+    notes: str = ""
+
+
 # ── Phase 4C — Manual Findings Collection ────────────────────────────────
 
 

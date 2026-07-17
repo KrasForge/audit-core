@@ -4856,6 +4856,26 @@ def _cmd_report_write(args: argparse.Namespace) -> None:
             rw_path.with_suffix(suffix).write_text(html)
 
 
+def _cmd_surface_sweep(args: argparse.Namespace) -> None:
+    from audit_core.phases.p4_manual_review.surface_sweep import run_surface_sweep
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p4_dir = output_dir / "p4_manual_review"
+    scope = _load_json(
+        args.scope, output_dir / "p0_scoping" / "scope.json", None, "scope.json",
+    )
+    result = run_surface_sweep(
+        repo, scope=scope or None, output_dir=p4_dir,
+        skip_tools=getattr(args, "skip_tools", False),
+    )
+    p4_dir.mkdir(parents=True, exist_ok=True)
+    _emit(p4_dir / "surface-sweep.json", result,
+          markdown=getattr(args, "markdown", False))
+
+
 def _cmd_review_prep(args: argparse.Namespace) -> None:
     from audit_core.phases.p4_manual_review.automated_review_prep import (
         run_automated_review_prep,
@@ -8265,6 +8285,23 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_rwp.set_defaults(func=_cmd_review_prep)
+
+    # ── 4 surface-sweep (enumerate-them-all, #1968) ──────────────────
+    p_ssw = sub.add_parser(
+        "surface-sweep",
+        aliases=["ssw"],
+        help="Phase 4 — enumerate every downstream consequence per "
+             "attacker-controlled/privileged entrypoint → surface-sweep.json",
+    )
+    p_ssw.add_argument("repo", type=Path, help="Path to the target repository")
+    p_ssw.add_argument("--scope", type=Path, default=None)
+    p_ssw.add_argument("--skip-tools", action="store_true", dest="skip_tools")
+    p_ssw.add_argument("--markdown", action="store_true")
+    p_ssw.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_ssw.set_defaults(func=_cmd_surface_sweep)
 
     # ── 4B review-workspace ──────────────────────────────────────────
     p_rws = sub.add_parser(

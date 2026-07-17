@@ -29,8 +29,9 @@ def test_every_artefact_to_dict_matches_asdict() -> None:
     # Locks the count collapsed in #1684 (+1: TokenSinkSourceReport, #6D.8;
     # +3: RefutationTask/RefutationTasks/RefutationApplyResult, #1976;
     # +1: ExpectedPolicies, #1979; +1: ValueFlowCompleteness, #1980;
-    # +3: MessageCatalog/CrossInstanceInvariants/TwoInstanceHarness, #1977).
-    assert len(subclasses) == 105
+    # +3: MessageCatalog/CrossInstanceInvariants/TwoInstanceHarness, #1977;
+    # +1: SurfaceSweep, #1968).
+    assert len(subclasses) == 106
     for cls in subclasses:
         inst = cls()
         assert inst.to_dict() == dataclasses.asdict(inst)
