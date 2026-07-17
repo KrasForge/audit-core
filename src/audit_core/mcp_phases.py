@@ -92,6 +92,25 @@ def active_tool_names(group_map: dict[str, str], active_groups: set[str]) -> set
     return keep
 
 
+def external_server_groups(phases: list[str] | None) -> set[str]:
+    """Map an external server's ``phases`` entries to gating group ids (``p0``..``p10``).
+
+    Each entry is a free-form label whose leading integer is its phase number —
+    ``"3.2.2 cross-referencing"`` → ``p3``, ``"6A exploit-prep"`` → ``p6``,
+    ``"10 monitoring"`` → ``p10``. Entries with no leading number are ignored; a
+    server that maps to nothing is treated as cross-cutting → ``{"core"}`` (shown
+    in every phase), mirroring how a tool with no ``Phase N`` marker falls to
+    ``core``. This lets ``list_external_servers`` gate the external surface by the
+    active phase the same way ``set_phase`` gates the internal tools.
+    """
+    groups: set[str] = set()
+    for p in phases or ():
+        m = re.match(r"\s*(\d+)", str(p))
+        if m:
+            groups.add(f"p{int(m.group(1))}")
+    return groups or {"core"}
+
+
 def parse_phase_selector(raw: str | None) -> set[str] | None:
     """Parse a ``--phase`` / env selector into a set of groups, or ``None`` for all.
 

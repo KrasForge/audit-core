@@ -292,12 +292,12 @@ gitignored `.vscode/mcp.local.json`.
 
 ### The in-code catalogue (`list_external_servers` / `check_external_server_env`)
 
-audit-core also ships a curated 6-tier catalogue of ~30 complementary servers
+audit-core also ships a curated 6-tier catalogue of ~50 complementary servers
 (essential → niche/conditional), introspectable from the agent without leaving
 the session:
 
 ```text
-list_external_servers            # the full tiered catalogue (filter by tier / engagement_type)
+list_external_servers            # the full tiered catalogue (filter by tier / engagement_type / phase)
 check_external_server_env        # which servers have their required env vars set
 ```
 
@@ -305,10 +305,32 @@ Tier 1 (essential) is `github`, `etherscan`, `fetch`; higher tiers add on-chain
 providers (`alchemy`, `tenderly`, `dune`, `thegraph`), verification/decompilers
 (`sourcify`, `blockscout`, `dedaub`), knowledge/incident sources (`solodit`,
 `rekt`, `immunefi`, `forta`), pricing/liquidity (`coingecko`, `defillama`,
-`dexscreener`), and ecosystem-specific RPC (`stellar`, `safe`, `chainlink`).
-Servers flagged `"routing": "fetch"` (e.g. `openchain`, `defillama`,
-`coingecko`, `chainlink`) need no install — the agent hits their endpoints
-through `fetch`.
+`dexscreener`), token-safety & supply-chain (`goplus` token/honeypot/approval
+screening; `depsdev` per-dependency advisories + OpenSSF Scorecard over the
+SBOM), and ecosystem-specific RPC (`stellar`, `safe`, `chainlink`).
+
+**Convention: a provider whose API is a plain REST GET is `"routing": "fetch"`,
+not a package** — the agent hits its endpoints through the always-wired `fetch`
+server, so there is nothing to install. That covers `openchain`, `defillama`,
+`coingecko`, `depsdev`, `chainlink`, `pyth`, the cross-chain scanners
+(`layerzeroscan`, `wormholescan`, `axelarscan`, `l2beat`), and the
+verification / explorer / multisig / non-EVM-REST providers `sourcify`,
+`blockscout`, `safe`, `goplus`, `aptos`, and `cosmos` — 18 of the ~50 in all. A
+dedicated package is reserved for what genuinely needs one: JSON-RPC nodes
+(`evm`, `alchemy`, `solana`, `starknet`, `sui`), GraphQL (`thegraph`, `forta`,
+`tally`), signed / JWT auth (`flashbots`, `defender`), stateful or trace-rich
+APIs (`dune`, `tenderly`, `phalcon`, `dedaub`), scrape-structured sources
+(`ddg`, `rekt`, `immunefi`, `solodit`), the local `sqlite-kb`, and the official
+typed servers (`github`, `gitlab`, `context7`). A few fetch-routed providers
+(`blockscout`, `safe`, `goplus`) also keep an optional richer package in
+`.vscode/mcp.json` for higher rate limits — the registry recommends the
+zero-install path; the package is there if you want it.
+
+`list_external_servers` is **phase-gated the same way the internal tools are**:
+each server declares the phases it serves, so it follows the active `set_phase`
+selection by default (after `set_phase("p3")` you see only the p3-relevant
+servers) and takes an explicit `phase="p0".."p10"` (or `"all"`) override.
+Cross-cutting servers are always shown, mirroring the always-on `core` group.
 
 ### Env / API keys
 

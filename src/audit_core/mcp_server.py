@@ -4737,26 +4737,38 @@ _EXTERNAL_SERVERS: list[dict] = [
     {
         "name": "sourcify",
         "tier": 4,
-        "package": "mcp-sourcify",
-        "install": "npx -y mcp-sourcify",
+        "routing": "fetch",
+        "package": None,
+        "install": None,
         "envVars": [],
         "phases": ["0.2 provenance", "1.3.1 metadata", "1.3.5 similarity"],
         "feeds": ["fingerprint.json", "provenance.json"],
-        "description": "Sourcify verification: exact/partial match, metadata decode, similarity search. 100+ chains.",
+        "description": "Sourcify verification via mcp-fetch: exact/partial match, metadata decode, similarity search. 100+ chains. Plain REST GET, no key.",
         "rateLimit": None,
         "fallbacks": ["etherscan", "blockscout"],
+        "fetchEndpoints": [
+            "https://sourcify.dev/server/check-all-by-addresses?addresses={address}&chainIds={chainId}",
+            "https://sourcify.dev/server/files/any/{chainId}/{address}",
+            "https://sourcify.dev/server/files/tree/any/{chainId}/{address}",
+        ],
     },
     {
         "name": "blockscout",
         "tier": 4,
-        "package": "mcp-blockscout",
-        "install": "npx -y mcp-blockscout",
+        "routing": "fetch",
+        "package": None,
+        "install": None,
         "envVars": [],
         "phases": ["0.2 provenance", "1.3.1 metadata", "1.3.5 similarity", "6A exploit-prep"],
         "feeds": ["fingerprint.json", "environment.json"],
-        "description": "Blockscout explorer: near-match verification, bytecode DB similarity, L2/alt-L1 coverage.",
+        "description": "Blockscout explorer via mcp-fetch: near-match verification, bytecode DB similarity, L2/alt-L1 coverage. REST API v2 GET, no key ({instance} = eth.blockscout.com / optimism.blockscout.com / …).",
         "rateLimit": None,
         "fallbacks": ["etherscan", "sourcify"],
+        "fetchEndpoints": [
+            "https://{instance}/api/v2/smart-contracts/{address}",
+            "https://{instance}/api/v2/addresses/{address}",
+            "https://{instance}/api/v2/tokens/{address}",
+        ],
     },
     {
         "name": "openchain",
@@ -4852,6 +4864,44 @@ _EXTERNAL_SERVERS: list[dict] = [
             "https://api.coingecko.com/api/v3/coins/list",
         ],
     },
+    {
+        "name": "goplus",
+        "tier": 4,
+        "routing": "fetch",
+        "package": None,
+        "install": None,
+        "envVars": [],
+        "phases": ["1.2.3 value-flow", "4.4 external-deps", "10 monitoring"],
+        "feeds": ["value-flow.json", "attack-surface.json", "monitoring.json"],
+        "description": "GoPlus Security via mcp-fetch: token security (honeypot / transfer-tax / mintable / blacklist / hidden-owner), malicious-address and approval risk, NFT/dapp safety — the 'is this token or counterparty hostile?' layer. Public REST GET, no key (an app-key goplus-mcp package for higher rate limits is wired in .vscode/mcp.json for those who want it).",
+        "rateLimit": {"requests": 30, "window": "minute"},
+        "fallbacks": ["revokecash"],
+        "fetchEndpoints": [
+            "https://api.gopluslabs.io/api/v1/token_security/{chainId}?contract_addresses={address}",
+            "https://api.gopluslabs.io/api/v1/address_security/{address}?chain_id={chainId}",
+            "https://api.gopluslabs.io/api/v1/approval_security/{chainId}?contract_addresses={address}",
+            "https://api.gopluslabs.io/api/v1/nft_security/{chainId}?contract_addresses={address}",
+        ],
+    },
+    {
+        "name": "depsdev",
+        "tier": 4,
+        "routing": "fetch",
+        "package": None,
+        "install": None,
+        "envVars": [],
+        "phases": ["0.2 provenance", "1.4 dependencies", "4.4 external-deps"],
+        "feeds": ["provenance.json", "sbom.json", "fingerprint.json"],
+        "description": "deps.dev (Open Source Insights) via mcp-fetch: per-version security advisories, OpenSSF Scorecard, and the resolved dependency graph for each pinned dependency — supply-chain risk over the SBOM. Free, no key.",
+        "rateLimit": None,
+        "fallbacks": ["github"],
+        "fetchEndpoints": [
+            "https://api.deps.dev/v3/systems/{system}/packages/{package}/versions/{version}",
+            "https://api.deps.dev/v3/systems/{system}/packages/{package}",
+            "https://api.deps.dev/v3/systems/{system}/packages/{package}/versions/{version}:dependencies",
+            "https://api.deps.dev/v3/advisories/{advisoryId}",
+        ],
+    },
     # Tier 5 — Domain-Specific Enrichment
     {
         "name": "solodit",
@@ -4868,14 +4918,20 @@ _EXTERNAL_SERVERS: list[dict] = [
     {
         "name": "safe",
         "tier": 5,
-        "package": "mcp-safe",
-        "install": "npx -y mcp-safe",
+        "routing": "fetch",
+        "package": None,
+        "install": None,
         "envVars": [],
         "phases": ["4.3 authorization", "4.4 external-deps", "4.7 upgradeability", "9.2 deployment"],
         "feeds": ["fingerprint.json", "recon.json", "remediation.json"],
-        "description": "Safe Transaction Service: multisig config, pending txs, execution history, delegates. Per-chain routing.",
+        "description": "Safe Transaction Service via mcp-fetch: multisig config, pending txs, execution history, delegates. Plain REST GET, no key ({network} = ethereum / arbitrum / optimism / …).",
         "rateLimit": None,
         "fallbacks": [],
+        "fetchEndpoints": [
+            "https://safe-transaction-{network}.safe.global/api/v1/safes/{address}/",
+            "https://safe-transaction-{network}.safe.global/api/v1/safes/{address}/multisig-transactions/",
+            "https://safe-transaction-{network}.safe.global/api/v1/safes/{address}/all-transactions/",
+        ],
     },
     {
         "name": "mev",
@@ -5217,26 +5273,38 @@ _EXTERNAL_SERVERS: list[dict] = [
     {
         "name": "aptos",
         "tier": 6,
-        "package": "mcp-aptos",
-        "install": "npx -y mcp-aptos",
+        "routing": "fetch",
+        "package": None,
+        "install": None,
         "envVars": [],
         "phases": ["1.3.1 metadata", "1.3.4 structural", "4.1 value-flow", "6A exploit-prep"],
         "feeds": ["fingerprint.json", "attack-surface.json"],
-        "description": "Aptos RPC: Move module state, events, table items. For Move/Aptos audits.",
+        "description": "Aptos fullnode REST via mcp-fetch: Move module state, resources, events, table items. Plain REST GET, no key ({network} = mainnet / testnet).",
         "rateLimit": None,
         "fallbacks": ["sui"],
+        "fetchEndpoints": [
+            "https://fullnode.{network}.aptoslabs.com/v1/accounts/{address}/modules",
+            "https://fullnode.{network}.aptoslabs.com/v1/accounts/{address}/resources",
+            "https://fullnode.{network}.aptoslabs.com/v1/accounts/{address}/events/{eventHandle}/{field}",
+        ],
     },
     {
         "name": "cosmos",
         "tier": 6,
-        "package": "mcp-cosmos",
-        "install": "npx -y mcp-cosmos",
-        "envVars": ["COSMOS_LCD_URL"],
+        "routing": "fetch",
+        "package": None,
+        "install": None,
+        "envVars": [],
         "phases": ["1.3.1 metadata", "4.4 external-deps", "4.8 async-composition"],
         "feeds": ["fingerprint.json", "recon.json", "attack-surface.json"],
-        "description": "Cosmos LCD: IBC channel state, validator sets, governance params. For CosmWasm/IBC audits.",
+        "description": "Cosmos LCD via mcp-fetch: IBC channel state, validator sets, governance params. Plain REST GET over the public cosmos.directory proxy, no key ({chain} = cosmoshub / osmosis / …); point at a private LCD by swapping the host.",
         "rateLimit": None,
         "fallbacks": [],
+        "fetchEndpoints": [
+            "https://rest.cosmos.directory/{chain}/ibc/core/channel/v1/channels",
+            "https://rest.cosmos.directory/{chain}/cosmos/staking/v1beta1/validators",
+            "https://rest.cosmos.directory/{chain}/cosmos/gov/v1beta1/proposals",
+        ],
     },
     {
         "name": "solana",
@@ -5270,6 +5338,7 @@ _EXTERNAL_SERVERS: list[dict] = [
 def list_external_servers(
     tier: int | None = None,
     engagement_type: str | None = None,
+    phase: str | None = None,
 ) -> list[dict]:
     """List external MCP servers that complement audit-core.
 
@@ -5277,6 +5346,15 @@ def list_external_servers(
     capabilities that audit-core tools can reference during an audit.
     Filter by tier (1=essential, 2=high-value, 3=nice-to-have,
     4=extended-coverage, 5=domain-specific, 6=niche-conditional).
+
+    **Phase-gated like the internal tools.** Each server declares the phases it
+    serves; this narrows the list to the servers relevant to the phase you are in
+    the same way ``set_phase`` narrows the internal tool surface. By default it
+    follows the active ``set_phase`` selection (so after ``set_phase("p3")`` you
+    see only the p3-relevant servers); pass an explicit *phase* (``"p0"``..``"p10"``,
+    comma/space-separated, or ``"all"`` to ungate) to override. Cross-cutting
+    servers (no specific phase) are always shown, mirroring the always-on ``core``
+    group.
 
     Pass ``engagement_type="bug_bounty"`` to elevate the immunefi server
     to Tier 1 and move it to the top of the list automatically.
@@ -5297,6 +5375,19 @@ def list_external_servers(
                 rest.append(s)
         if immunefi_elevated:
             servers = [immunefi_elevated] + rest
+
+    # Phase gating: an explicit `phase` overrides; otherwise follow the active
+    # set_phase selection. None (ungated) → every server, unchanged behaviour.
+    active = (
+        mcp_phases.parse_phase_selector(phase) if phase is not None
+        else _active_groups
+    )
+    if active is not None:
+        wanted = active | set(mcp_phases.ALWAYS_ON_GROUPS)
+        servers = [
+            s for s in servers
+            if mcp_phases.external_server_groups(s.get("phases", [])) & wanted
+        ]
 
     if tier is not None:
         return [s for s in servers if s["tier"] == tier]
