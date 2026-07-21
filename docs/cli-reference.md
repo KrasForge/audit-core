@@ -1,6 +1,6 @@
 # CLI reference
 
-The complete `audit-core` command surface — **363 subcommands** (210 core +
+The complete `audit-core` command surface — **364 subcommands** (211 core +
 153 ecosystem-pack). This is the exhaustive lookup companion to the
 [tool surface](tool-surface.md) overview; for what each phase *does* see
 [phases](phases.md), for the source-level detectors see [detectors](detectors.md),
@@ -70,7 +70,7 @@ parallel skins over the same phase modules — a result is identical whichever w
 you drive it. Two guard tests
 (`tests/test_cli_mcp_scan_parity.py`, `tests/test_readme_counts.py`) recompute
 both surfaces from the live registries and fail CI if they drift. The MCP surface
-is **208 tools**; the extra CLI subcommands are the ecosystem-pack commands, which
+is **209 tools**; the extra CLI subcommands are the ecosystem-pack commands, which
 are CLI-only (their sole MCP entry point is `pack_bridge`). See the
 [tool surface](tool-surface.md) for the full parity story.
 
@@ -257,6 +257,7 @@ Turn confirmed findings into compiling PoCs and judge economic viability. See
 | `exploit-prep` | `ep` | Foundry-style PoC scaffolds with `// TODO` fill-ins + economics templates → `exploit-prep.json` |
 | `exploit-validation` | `ev` | Red-team checklists, compilation, incentive screens → `exploit-validation.json` |
 | `exploit-chains` | `xc` | Compose multi-step exploit chains → `exploit-chains.json` (`--framework`) |
+| `optimal-exploit-chains` | `oxc` | Impact-optimal exploit-chain composition via clingo ASP → `optimal-exploit-chains.json` |
 | `economic-paths` | `eap` | Search profitable multi-step economic attack paths (sized) → `economic-attack-paths.json` |
 | `profitability-ledger` | `pl` | Attack-cost vs attack-profit ledger → `profitability-ledger.json` (`--safety-factor`, `--rpc`) |
 | `validated-findings` | `vfi` | Promote candidates that survive validation → `validated-findings.json` |

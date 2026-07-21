@@ -49,6 +49,12 @@ dev = ["pytest>=7.0,<10", "pytest-cov>=4.0", "ruff>=0.5,<1.0", "mypy>=1.8,<2.0",
 # via scripts/install-audit-toolchains.sh) upgrades those gated paths to a real
 # run. nashpy pulls numpy/scipy, so it is kept out of the lean base deps.
 sim = ["nashpy>=0.0.35", "radcad>=0.8.0"]
+# Optional constraint/answer-set/CHC solvers for the search-and-optimization
+# capabilities (#2011-#2014): clingo (ASP) for optimal exploit-chain / economic-
+# path / attack-tree search, z3 (Fixedpoint/Spacer) for discharging derived
+# invariants. Import-guarded — the adapters no-op with a skippedReason when
+# absent, so the base install stays dependency-light. (docs/adr-001)
+solvers = ["clingo>=5.6", "z3-solver>=4.12"]
 
 [project.scripts]
 audit-core = "audit_core.cli:main"
@@ -59,6 +65,7 @@ packages = ["src/audit_core"]
 artifacts = [
   "src/audit_core/json/**/*.json",
   "src/audit_core/logic/rules/**/*.dl",
+  "src/audit_core/logic/asp/**/*.lp",
   "src/audit_core/json/forkbases/sources/**/*.sol",
   "src/audit_core/solana/templates/**/*.json",
   "src/audit_core/soroban/templates/**/*.json",

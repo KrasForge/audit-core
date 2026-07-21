@@ -4070,6 +4070,29 @@ def _cmd_exploit_chains(args: argparse.Namespace) -> None:
     _emit(out_path, result, markdown=getattr(args, "markdown", False))
 
 
+def _cmd_optimal_exploit_chains(args: argparse.Namespace) -> None:
+    from audit_core.phases.p6_exploit_development.exploit_chain_asp import (
+        run_optimal_exploit_chains,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p6_dir = output_dir / "p6_exploit_development"
+    validated = _load_json(
+        args.validated_findings, p6_dir / "validated-findings.json",
+        None, "validated-findings.json",
+    )
+    candidates = _load_json(
+        args.exploit_prep, p6_dir / "exploit-prep.json", None, "exploit-prep.json",
+    )
+    result = run_optimal_exploit_chains(
+        validated or None, candidates=candidates or None, max_steps=args.max_steps)
+    _emit(p6_dir / "optimal-exploit-chains.json", result.to_dict(),
+          markdown=getattr(args, "markdown", False))
+
+
 def _cmd_profitability_ledger(args: argparse.Namespace) -> None:
     from audit_core.phases.p6_exploit_development.profitability_ledger import (
         run_profitability_ledger,
@@ -7901,6 +7924,28 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_xc.set_defaults(func=_cmd_exploit_chains)
+
+    # ── 6.7 optimal-exploit-chains (clingo ASP, #2011) ───────────────────
+    p_oxc = sub.add_parser(
+        "optimal-exploit-chains",
+        aliases=["oxc"],
+        help="Phase 6.7 — impact-optimal exploit-chain composition via clingo ASP "
+             "→ optimal-exploit-chains.json",
+    )
+    p_oxc.add_argument("repo", type=Path, help="Path to the target repository")
+    p_oxc.add_argument(
+        "--validated-findings", type=Path, default=None, dest="validated_findings")
+    p_oxc.add_argument("--exploit-prep", type=Path, default=None, dest="exploit_prep")
+    p_oxc.add_argument(
+        "--max-steps", type=int, default=6, dest="max_steps",
+        help="Maximum chain length to search (default: 6)")
+    p_oxc.add_argument(
+        "--markdown", action="store_true", help="Also write a Markdown sibling")
+    p_oxc.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_oxc.set_defaults(func=_cmd_optimal_exploit_chains)
 
     # ── 6.3 profitability-ledger ─────────────────────────────────────────
     p_pl = sub.add_parser(
