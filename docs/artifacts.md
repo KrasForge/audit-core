@@ -346,7 +346,7 @@ top-level `_Artefact` class — see [phases](phases.md)).
 | File | Class | Purpose (key fields) |
 |---|---|---|
 | `cross-chain-code-scan.json` | `CrossChainCodeScanReport` | Message patterns, config surfaces, OApp features, `bugCandidates` |
-| `message-lifecycle.json` | `MessageLifecycleReport` | `channel`, `packetFields`, `states`/`transitions`, `replayClasses`, `edgeCases` |
+| `message-lifecycle.json` | `MessageLifecycleReport` | `channel`, `packetFields`, `states`/`transitions`, `replayClasses`, `edgeCases`, `unreachableStates` |
 | `vm-semantic-diff.json` | `VmSemanticDiffReport` | `source`/`dest` `ChainSemanticProfile`, `mismatches`, `suggestedInvariants`/`suggestedHarnesses` |
 | `config-interactions.json` | `ConfigInteractionReport` | `surfaces`, `nodes`/`edges`, `resolutionTraces`, `suspiciousTransitions` |
 | `oapp-integration-misuse.json` | `OAppIntegrationReport` | `surfaces`, `scenarios`, `hostileProfiles`, `assumptions` |

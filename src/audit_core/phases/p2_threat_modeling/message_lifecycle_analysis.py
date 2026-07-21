@@ -697,6 +697,18 @@ def _render_markdown(report: MessageLifecycleReport) -> str:
             lines.append(f"- {e}")
         lines.append("")
 
+    # Unreachable lifecycle states (reachability closure, #2017)
+    if report.unreachableStates:
+        lines.append("## Unreachable Lifecycle States")
+        lines.append("")
+        lines.append(
+            "States a message can never enter from the entry state — a modelling / "
+            "wiring bug:")
+        lines.append("")
+        for s in report.unreachableStates:
+            lines.append(f"- `{s}`")
+        lines.append("")
+
     # Edge-case matrix
     lines.append("## Edge-Case Matrix")
     lines.append("")
@@ -828,6 +840,19 @@ def analyze_message_lifecycle(
 
     risk_summary = _compute_risk_summary(edge_cases)
 
+    # Reachability over the lifecycle graph (#2017): a state a message can never
+    # enter (from the entry state) is a modelling / wiring bug. Reuses the graph.dl
+    # reachability closure (#2016). The first state is the entry by convention.
+    from audit_core.phases.p2_threat_modeling.statemachine_datalog import (
+        analyze_states,
+    )
+    entry_state = states[0].name if states else ""
+    lifecycle_edges = [(t.fromState, t.toState) for t in transitions]
+    unreachable_states = analyze_states(
+        [s.name for s in states], lifecycle_edges, entry_state).unreachable
+    if unreachable_states:
+        _log(f"unreachable lifecycle states: {unreachable_states}")
+
     report = MessageLifecycleReport(
         channel=inp.channel,
         packetFields=list(inp.packetFields),
@@ -836,6 +861,7 @@ def analyze_message_lifecycle(
         replayClasses=replay_classes,
         edgeCases=edge_cases,
         validationErrors=validation_errors,
+        unreachableStates=unreachable_states,
         riskSummary=risk_summary,
         notes=inp.notes,
     )

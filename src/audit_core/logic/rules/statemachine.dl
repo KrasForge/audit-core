@@ -1,0 +1,25 @@
+// State-machine / message-lifecycle negation shapes (#2017).
+//
+// state_machine_analysis.py and message_lifecycle_analysis.py are, at their core,
+// reachability / lifecycle checks over a small transition graph. Reachability
+// itself is the graph.dl `reachable` relation (#2016) — reused here for the
+// "which states can actually be entered" question. The remaining shapes are
+// negation-as-failure over the transition edges, expressed here so "a state with
+// no way out" / "a state with no transitions at all" is an inspectable,
+// provenance-backed derivation rather than hand-rolled control flow.
+//
+// Facts:
+//   st_state(S)         // a declared state (enum member / lifecycle state)
+//   st_edge(From, To)   // a transition From -> To
+//
+// Derived:
+//   st_has_in(S)    // S is the target of some transition
+//   st_has_out(S)   // S is the source of some transition
+//   st_dead_end(S)  // S has an incoming edge but no outgoing one (dead-end)
+//   st_unused(S)    // S has no transitions at all (neither incoming nor outgoing)
+
+st_has_in(S)  :- st_edge(_, S).
+st_has_out(S) :- st_edge(S, _).
+
+st_dead_end(S) :- st_state(S), st_has_in(S), not st_has_out(S).
+st_unused(S)   :- st_state(S), not st_has_in(S), not st_has_out(S).
