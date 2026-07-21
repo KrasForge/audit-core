@@ -33,7 +33,7 @@ from __future__ import annotations
 import re
 from collections import defaultdict
 from dataclasses import dataclass, field
-from typing import cast
+from typing import Any, cast
 
 # A ground constant: the value domain of the engine.
 Const = str | int | float
@@ -269,9 +269,13 @@ def _vars_of(atom: Atom) -> set[str]:
 
 
 def _check_safety(head: Atom, body: list[Literal], src: str) -> None:
+    if head.pred in _BUILTIN_PREDS:
+        raise DatalogError(
+            f"'{head.pred}' is a reserved comparison builtin and cannot be a rule head: {src}")
+    # Only positive, non-builtin literals bind variables (builtins test bound values).
     pos_vars: set[str] = set()
     for lit in body:
-        if not lit.negated:
+        if not lit.negated and lit.atom.pred not in _BUILTIN_PREDS:
             pos_vars |= _vars_of(lit.atom)
     unbound_head = _vars_of(head) - pos_vars
     if unbound_head:
@@ -279,17 +283,60 @@ def _check_safety(head: Atom, body: list[Literal], src: str) -> None:
             f"unsafe rule (head variable(s) {sorted(unbound_head)} not bound by a "
             f"positive body literal): {src}")
     for lit in body:
-        if lit.negated:
-            unbound_neg = _vars_of(lit.atom) - pos_vars
-            if unbound_neg:
+        is_builtin = lit.atom.pred in _BUILTIN_PREDS
+        if is_builtin and len(lit.atom.args) != 2:
+            raise DatalogError(
+                f"comparison builtin '{lit.atom.pred}' takes exactly 2 arguments: {src}")
+        if lit.negated or is_builtin:
+            unbound = _vars_of(lit.atom) - pos_vars
+            if unbound:
+                kind = "negated" if lit.negated else "comparison"
                 raise DatalogError(
-                    f"unsafe rule (negated variable(s) {sorted(unbound_neg)} not bound "
+                    f"unsafe rule ({kind} variable(s) {sorted(unbound)} not bound "
                     f"by a positive body literal): {src}")
 
 
 def parse_program(text: str) -> tuple[list[Atom], list[Rule]]:
     """Parse Datalog source into ``(ground_facts, rules)``."""
     return _Parser(_tokenize(text)).parse()
+
+
+# ── Comparison builtins ─────────────────────────────────────────────────────
+#
+# ``lt``/``le``/``gt``/``ge``/``eq``/``ne`` are body *constraints*, not fact
+# predicates: they test values already bound by the positive body literals
+# (range restriction still requires every variable bound by a positive literal),
+# so evaluation stays safe and total. They are reserved names — a rule cannot use
+# them as a head or a fact predicate. Added for detectors that need a numeric
+# threshold (operand width in arithmetic_scan, solc version ranges in pragma). (#2010)
+_BUILTIN_PREDS = frozenset({"lt", "le", "gt", "ge", "eq", "ne"})
+
+
+def _eval_builtin(pred: str, a: Const, b: Const) -> bool:
+    # Cross-type comparison (str vs int) is intentional — the try/except turns an
+    # incomparable ordering into "does not hold" rather than a crash — so the
+    # operands are compared as Any and a TypeError is caught.
+    x = cast("Any", a)
+    y = cast("Any", b)
+    try:
+        if pred == "lt":
+            return bool(x < y)
+        if pred == "le":
+            return bool(x <= y)
+        if pred == "gt":
+            return bool(x > y)
+        if pred == "ge":
+            return bool(x >= y)
+        if pred == "eq":
+            return bool(x == y)
+        return bool(x != y)  # ne
+    except TypeError:
+        # incomparable operands (e.g. str vs int) — the ordering does not hold
+        return False
+
+
+def _arg_value(term: Var | Const, subst: dict[str, Const]) -> Const:
+    return subst[term.name] if isinstance(term, Var) else term
 
 
 # ── Evaluation ──────────────────────────────────────────────────────────────
@@ -313,6 +360,8 @@ def _stratify(rules: list[Rule], preds: set[str]) -> dict[str, int]:
         for rule in rules:
             hp = rule.head.pred
             for lit in rule.body:
+                if lit.atom.pred in _BUILTIN_PREDS:
+                    continue  # a constraint, not a predicate edge
                 need = stratum[lit.atom.pred] + (1 if lit.negated else 0)
                 if need > stratum[hp]:
                     stratum[hp] = need
@@ -391,12 +440,24 @@ class _Evaluator:
         from *delta_source* (the semi-naive incremental join); the rest draw from
         the full fact set. Negated literals are checked last, against full facts.
         """
-        pos = [lit for lit in rule.body if not lit.negated]
-        neg = [lit for lit in rule.body if lit.negated]
+        pos = [lit for lit in rule.body
+               if not lit.negated and lit.atom.pred not in _BUILTIN_PREDS]
+        neg = [lit for lit in rule.body
+               if lit.negated and lit.atom.pred not in _BUILTIN_PREDS]
+        builtins = [lit for lit in rule.body if lit.atom.pred in _BUILTIN_PREDS]
         out: list[_Derived] = []
 
         def rec(i: int, subst: dict[str, Const], used: list[_Premise]) -> None:
             if i == len(pos):
+                # Comparison constraints — all operands are bound by now.
+                for bl in builtins:
+                    ok = _eval_builtin(
+                        bl.atom.pred, _arg_value(bl.atom.args[0], subst),
+                        _arg_value(bl.atom.args[1], subst))
+                    if bl.negated:
+                        ok = not ok
+                    if not ok:
+                        return
                 for nl in neg:
                     if _ground(nl.atom, subst) in self.facts.get(nl.atom.pred, set()):
                         return
@@ -439,7 +500,8 @@ class _Evaluator:
                 cur = delta
                 delta = defaultdict(set)
                 for rule in rules_s:
-                    pos = [lit for lit in rule.body if not lit.negated]
+                    pos = [lit for lit in rule.body
+                           if not lit.negated and lit.atom.pred not in _BUILTIN_PREDS]
                     for j, lit in enumerate(pos):
                         if lit.atom.pred not in recursive_preds:
                             continue
@@ -512,7 +574,8 @@ class Datalog:
         for rule in self._rules:
             preds.add(rule.head.pred)
             for lit in rule.body:
-                preds.add(lit.atom.pred)
+                if lit.atom.pred not in _BUILTIN_PREDS:
+                    preds.add(lit.atom.pred)
         for p in preds:
             facts.setdefault(p, set())
         stratum = _stratify(self._rules, preds)

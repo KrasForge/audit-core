@@ -178,3 +178,92 @@ def test_query_is_deterministic() -> None:
 def test_empty_predicate_query_returns_empty() -> None:
     m = solve('p("a").')
     assert m.query("does_not_exist") == []
+
+
+# ── comparison builtins (#2010) ─────────────────────────────────────────────
+
+
+def test_lt_le_comparison_filters() -> None:
+    m = solve(
+        """
+        width("a", 128).
+        width("b", 256).
+        width("c", 64).
+        narrow(X) :- width(X, W), lt(W, 256).
+        """,
+    )
+    assert set(m.query("narrow")) == {("a",), ("c",)}
+
+
+def test_two_variable_comparison() -> None:
+    m = solve(
+        """
+        cast("f", 256, 128).
+        cast("g", 64, 128).
+        downcast(F) :- cast(F, From, To), gt(From, To).
+        """,
+    )
+    assert m.query("downcast") == [("f",)]
+
+
+def test_eq_and_ne_builtins() -> None:
+    m = solve(
+        """
+        v("a", 1). v("b", 2). v("c", 1).
+        is_one(X) :- v(X, N), eq(N, 1).
+        not_one(X) :- v(X, N), ne(N, 1).
+        """,
+    )
+    assert set(m.query("is_one")) == {("a",), ("c",)}
+    assert m.query("not_one") == [("b",)]
+
+
+def test_negated_builtin() -> None:
+    m = solve(
+        """
+        w("a", 128). w("b", 256).
+        wide(X) :- w(X, N), not lt(N, 256).
+        """,
+    )
+    assert m.query("wide") == [("b",)]
+
+
+def test_incomparable_operands_do_not_crash() -> None:
+    # str vs int under `lt` → the ordering does not hold; no TypeError.
+    m = solve(
+        """
+        x("a", "big"). x("b", 5).
+        small(I) :- x(I, N), lt(N, 100).
+        """,
+    )
+    assert m.query("small") == [("b",)]
+
+
+def test_unsafe_comparison_variable_rejected() -> None:
+    with pytest.raises(DatalogError, match="comparison variable"):
+        parse_program("q(X) :- p(X), lt(X, Y).")
+
+
+def test_comparison_wrong_arity_rejected() -> None:
+    with pytest.raises(DatalogError, match="exactly 2 arguments"):
+        parse_program("q(X) :- p(X), lt(X).")
+
+
+def test_builtin_as_head_rejected() -> None:
+    with pytest.raises(DatalogError, match="reserved comparison builtin"):
+        parse_program("lt(X, Y) :- p(X), p(Y).")
+
+
+def test_comparison_with_recursion() -> None:
+    # builtins coexist with recursive rules (index alignment in semi-naive eval).
+    m = solve(
+        """
+        edge("a", "b", 1).
+        edge("b", "c", 1).
+        edge("c", "d", 1).
+        step(X, Y) :- edge(X, Y, W), le(W, 1).
+        reach(X, Y) :- step(X, Y).
+        reach(X, Y) :- reach(X, Z), step(Z, Y).
+        """,
+    )
+    assert ("a", "d") in set(m.query("reach"))
