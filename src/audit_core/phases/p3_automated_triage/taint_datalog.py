@@ -17,7 +17,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from audit_core.logic import Datalog
-from audit_core.logic.datalog import Const, Derivation
+from audit_core.logic.datalog import Const
+from audit_core.logic.provenance import leaf_facts
 from audit_core.logic.rules import load as load_ruleset
 from audit_core.models import DfgFact
 from audit_core.runner import run, which
@@ -69,30 +70,9 @@ def taint_flows(
     for v, label in model.query("flags"):
         proof = model.why("flags", (v, label))
         flows.append(TaintFlow(
-            variable=str(v), sink=str(label), path=_leaf_facts(proof)))
+            variable=str(v), sink=str(label), path=leaf_facts(proof)))
     flows.sort(key=lambda fl: (fl.sink, fl.variable))
     return flows
-
-
-def _leaf_facts(deriv: Derivation | None) -> list[str]:
-    if deriv is None:
-        return []
-    out: list[str] = []
-    seen: set[str] = set()
-
-    def walk(node: Derivation) -> None:
-        if node.rule is None:
-            args = ", ".join(f'"{a}"' if isinstance(a, str) else str(a) for a in node.args)
-            s = f"{node.pred}({args})"
-            if s not in seen:
-                seen.add(s)
-                out.append(s)
-            return
-        for p in node.premises:
-            walk(p)
-
-    walk(deriv)
-    return sorted(out)
 
 
 def run_taint_analysis(

@@ -24,7 +24,8 @@ from collections.abc import Callable
 from pathlib import Path
 
 from audit_core.logic import Datalog
-from audit_core.logic.datalog import Const, Derivation
+from audit_core.logic.datalog import Const
+from audit_core.logic.provenance import leaf_facts
 from audit_core.logic.rules import load as load_ruleset
 from audit_core.models import (
     DerivedHarness,
@@ -123,14 +124,6 @@ _VIRTUAL_SHARES_RE = re.compile(
     r"_decimalsOffset|virtualShares|DECIMALS_OFFSET|_initialConvertToShares")
 
 
-def _fmt_const(v: Const) -> str:
-    return f'"{v}"' if isinstance(v, str) else str(v)
-
-
-def _fmt_fact(pred: str, args: tuple[Const, ...]) -> str:
-    return f"{pred}({', '.join(_fmt_const(a) for a in args)})"
-
-
 def _upgradeable_from_fingerprint(fingerprint: dict) -> bool:
     model = str(fingerprint.get("upgradeModel", "")).strip().lower()
     return bool(model) and model not in ("none", "immutable", "non-upgradeable", "n/a")
@@ -205,27 +198,6 @@ def extract_facts(
     return facts, sources_used, sorted(set(contracts))
 
 
-def _leaf_facts(deriv: Derivation | None) -> list[str]:
-    """The base (EDB) facts at the leaves of a proof tree — the preconditions."""
-    if deriv is None:
-        return []
-    out: list[str] = []
-    seen: set[str] = set()
-
-    def walk(node: Derivation) -> None:
-        if node.rule is None:  # base fact leaf
-            s = _fmt_fact(node.pred, node.args)
-            if s not in seen:
-                seen.add(s)
-                out.append(s)
-            return
-        for p in node.premises:
-            walk(p)
-
-    walk(deriv)
-    return sorted(out)
-
-
 def _expression_for(
     template_id: str, contract: str, source_by_contract: dict[str, str],
 ) -> tuple[str, str, bool]:
@@ -276,7 +248,7 @@ def run_invariant_derivation(
             id=template_id, contract=contract, family=str(family),
             severity=int(sev) if isinstance(sev, int) else 0,
             expression=expr, machineCheckable=checkable, description=desc,
-            preconditions=_leaf_facts(proof),
+            preconditions=leaf_facts(proof),
         ))
     # Rank: highest severity first, then family, contract, id — deterministic.
     invariants.sort(key=lambda i: (-i.severity, i.family, i.contract, i.id))
