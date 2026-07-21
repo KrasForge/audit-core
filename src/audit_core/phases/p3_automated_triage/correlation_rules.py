@@ -15,6 +15,7 @@ constants as the imperative path, so the two stay in lock-step.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 from audit_core.logic import Datalog
 from audit_core.logic.provenance import leaf_facts
@@ -23,6 +24,9 @@ from audit_core.phases.p3_automated_triage.cross_referencing import (
     _HIGH_SIGNAL_DETECTORS,
     _NEVER_PROMOTE_DETECTORS,
 )
+
+if TYPE_CHECKING:
+    from audit_core.models import Correlation, CorrelationEntry
 
 RULESET = "correlation"
 
@@ -159,4 +163,64 @@ def correlate(
         promoted=_decisions("promote", "promote"),
         needsReview=_decisions("needs_review", "needs-review"),
         blocked=_decisions("blocked", "blocked"),
+    )
+
+
+def _flatten_findings(static_analysis: dict | None) -> list[dict]:
+    """Flatten ``static-analysis.json``'s ``runs[].findings`` into one list.
+
+    Tolerant of the artefact shape: a bare ``findings`` list, or the canonical
+    ``runs[].findings`` nesting every scanner writes.
+    """
+    if not isinstance(static_analysis, dict):
+        return []
+    flat: list[dict] = []
+    top = static_analysis.get("findings")
+    if isinstance(top, list):
+        flat += [f for f in top if isinstance(f, dict)]
+    for run in static_analysis.get("runs") or []:
+        if isinstance(run, dict):
+            flat += [f for f in (run.get("findings") or []) if isinstance(f, dict)]
+    return flat
+
+
+def run_correlation(
+    static_analysis: dict | None,
+    threat_model: dict | None = None,
+) -> Correlation:
+    """Phase 3 — correlate static-analysis findings against the threat model.
+
+    Flattens the static-analysis findings, runs the ``correlation`` ruleset
+    (promote / needs-review / blocked with why-provenance), and returns a
+    :class:`~audit_core.models.Correlation` artefact.
+    """
+    from audit_core.models import Correlation, CorrelationEntry
+
+    findings = _flatten_findings(static_analysis)
+    res = correlate(findings, threat_model or None)
+
+    def _entries(decs: list[CorrelationDecision]) -> list[CorrelationEntry]:
+        return [
+            CorrelationEntry(
+                id=d.id, decision=d.decision, detector=d.detector,
+                file=d.file, why=list(d.why),
+            )
+            for d in decs
+        ]
+
+    note = (
+        f"{len(res.promoted)} promoted, {len(res.needsReview)} need review, "
+        f"{len(res.blocked)} blocked across {len(findings)} finding(s)"
+        if findings else "no static-analysis findings to correlate"
+    )
+    return Correlation(
+        status="run" if findings else "no-findings",
+        findingsAnalyzed=len(findings),
+        promoted=_entries(res.promoted),
+        needsReview=_entries(res.needsReview),
+        blocked=_entries(res.blocked),
+        promotedCount=len(res.promoted),
+        needsReviewCount=len(res.needsReview),
+        blockedCount=len(res.blocked),
+        notes=note,
     )

@@ -28,7 +28,7 @@ the external data-source servers, pre-gating) are covered in
 
 ## Managing the surface
 
-206 tools is far more than any one phase needs. Three controls keep an
+208 tools is far more than any one phase needs. Three controls keep an
 agent-driven, multi-phase run lean; they are the token-economy rationale for the
 whole surface and are documented in full in the [tool surface](tool-surface.md).
 
@@ -201,7 +201,7 @@ risk-prioritised review lanes that drive the rest of the audit.
 | `cross_chain_code_scan` | Cross-chain code scan: patterns, config surfaces, OApp features, bug candidates |
 | `checklist` | Historical-findings checklist localised to the code |
 
-### `p3` — Automated triage (7 + 63 scanners)
+### `p3` — Automated triage (9 + 63 scanners)
 
 `p3_automated_triage/` — run the analyzers, fold their findings into
 `static-analysis.json`, and triage true positives from noise. This subsection
@@ -214,6 +214,8 @@ the four `p3-scan:*` sub-groups below.
 | `reentrancy` | 3.1.4 — Read-only and cross-function reentrancy |
 | `scan_all` | 3.1.26 — Run every source-level detector pass and merge into `static-analysis.json` |
 | `triage_workflow` | 3.2 — Full triage pipeline: workflow → cross-ref → FP classification → output |
+| `correlate` | 3 — Declarative triage promotion: correlate findings ⋈ threat model (promote/needs-review/blocked with provenance) → `correlation.json` |
+| `taint_scan` | 3 — Inter-procedural taint (source→sink) over Slither data-dependency IR → `taint.json` |
 | `known_exploit_matching` | 3.2 ext — Match pipeline artifacts against known historical DeFi exploits |
 | `coverage_analysis` | 3.3 — Line / branch / function coverage gaps |
 | `detector_benchmark` | 3.4 — Precision / recall of every source-level detector over the built-in labeled corpus |
@@ -382,7 +384,7 @@ call the same orchestrator function, so a result is identical whichever way you
 drive it. The two surfaces are held in lockstep by parity guard tests that
 recompute both registries and fail CI if a `*_scan` MCP tool lacks its `*-scan`
 CLI subcommand (or vice versa), and by the count guards that pin the
-`206 MCP tools` / `208 CLI subcommands` headline numbers. See the
+`208 MCP tools` / `210 CLI subcommands` headline numbers. See the
 [CLI reference](cli-reference.md) for the subcommand twins and their flags, and
 the [tool surface](tool-surface.md) for the registration tables behind the
 guarantee.

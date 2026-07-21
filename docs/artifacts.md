@@ -13,7 +13,7 @@ and the [phases](phases.md) playbook.
 - Each artifact is a typed dataclass in `src/audit_core/models.py` that inherits the shared
   `_Artefact` mixin (uniform `to_dict()` via `dataclasses.asdict`). Nested elements
   (`Actor`, `InvariantEntry`, `Finding`, …) are their own dataclasses — this reference
-  covers the **107 top-level `_Artefact` classes**; open `models.py` for element schemas.
+  covers the **109 top-level `_Artefact` classes**; open `models.py` for element schemas.
 - Every field carries a default, so a producer can emit a partial artifact and a consumer
   still deserialises through the dataclass (`artifact_io.load_artifact`). `validate` checks
   each artifact against its golden template shape and verifies cross-phase id-joins resolve
@@ -371,6 +371,26 @@ The fold target for every static analyzer and `*_scan` detector run.
 | `reentrancyLockScope` | `ReentrancyLockScope` | Lock-aware FP filtering |
 | `sorobanAuthScope` | `SorobanAuthScope` | Pack-specific scope |
 | `degraded` | `bool` | Some analyzer absent |
+
+### `correlation.json` — `Correlation`
+Declarative triage promotion (#1987/#2018): static-analysis findings correlated against the threat model by the `correlation` ruleset — promote / needs-review / blocked, each decision carrying the ground facts that drove it (why-provenance).
+
+| Field | Type | Notes |
+|---|---|---|
+| `promoted` | `list[CorrelationEntry]` | Promoted findings + `why` provenance |
+| `needsReview` | `list[CorrelationEntry]` | Queued for manual review |
+| `blocked` | `list[CorrelationEntry]` | Never-promote detectors |
+| `findingsAnalyzed` | `int` | Findings flattened from `static-analysis.json` |
+
+### `taint.json` — `TaintScan`
+Inter-procedural taint (#1988/#2018): source→sink reachability from the `taint` ruleset over Slither data-dependency IR. No-ops with a `skippedReason` when Slither is absent.
+
+| Field | Type | Notes |
+|---|---|---|
+| `flows` | `list[TaintFlowRow]` | Tainted value → sink, with the fact path |
+| `ran` | `bool` | False when Slither absent / `--skip-tools` |
+| `skippedReason` | `str` | Degradation reason when not run |
+| `flowCount` | `int` | Number of flagged flows |
 
 ### `triage.json` — `Triage`
 Deduped, FP-classified survivors as a risk-ordered manual-review queue.

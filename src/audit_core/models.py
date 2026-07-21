@@ -2277,6 +2277,62 @@ class StaticAnalysis(_Artefact):
     degraded: bool = False
 
 
+# ── correlation.json (declarative triage promotion, #1987/#2018) ─────────────
+
+@dataclass
+class CorrelationEntry:
+    """One finding's promotion decision + the ground facts that drove it."""
+
+    id: str = ""
+    decision: str = ""                             # promote | needs-review | blocked
+    detector: str = ""
+    file: str = ""
+    # Why-provenance: the leaf facts (e.g. ``always_promote_detector("...")``,
+    # ``threat_review_lane("Vault.sol")``) the correlation rules fired on.
+    why: list[str] = field(default_factory=list)
+
+
+@dataclass
+class Correlation(_Artefact):
+    """Declarative cross-phase correlation / triage-promotion decisions (#1987)."""
+
+    status: str = "run"                            # run | no-findings
+    findingsAnalyzed: int = 0
+    promoted: list[CorrelationEntry] = field(default_factory=list)
+    needsReview: list[CorrelationEntry] = field(default_factory=list)
+    blocked: list[CorrelationEntry] = field(default_factory=list)
+    promotedCount: int = 0
+    needsReviewCount: int = 0
+    blockedCount: int = 0
+    notes: str = ""
+
+
+# ── taint.json (inter-procedural taint over Slither IR, #1988/#2018) ─────────
+
+@dataclass
+class TaintFlowRow:
+    """A tainted value reaching a sink, with the facts along the path."""
+
+    variable: str = ""
+    sink: str = ""
+    path: list[str] = field(default_factory=list)
+
+
+@dataclass
+class TaintScan(_Artefact):
+    """Source→sink taint flows derived from Slither data-dependency IR (#1988)."""
+
+    status: str = "run"                            # run | skipped
+    tool: str = ""
+    ran: bool = False
+    # Populated (and status="skipped") when Slither is absent or --skip-tools —
+    # graceful degradation, not a failure.
+    skippedReason: str = ""
+    flows: list[TaintFlowRow] = field(default_factory=list)
+    flowCount: int = 0
+    notes: str = ""
+
+
 # ── recon.json ─────────────────────────────────────────────────────────────
 
 @dataclass

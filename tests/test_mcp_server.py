@@ -114,6 +114,7 @@ def test_all_tools_registered() -> None:
         "token_scan", "signature_scan",
         "process_defect_scan",
         "triage_workflow",
+        "correlate", "taint_scan",
         "known_exploit_matching", "coverage_analysis",
         "review_prep", "surface_sweep", "review_workspace",
         "add_finding", "add_suspicious_site",

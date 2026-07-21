@@ -36,6 +36,8 @@ import json
 import re
 from pathlib import Path
 
+from audit_core.logic import Datalog
+from audit_core.logic.rules import load as load_ruleset
 from audit_core.models import NegativeSpaceFinding, ValueFlowCompleteness
 from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
 from audit_core.phases.p3_automated_triage._solparse import line_of as _line_of
@@ -179,9 +181,20 @@ def run_value_flow_completeness(
     suppressed: list[NegativeSpaceFinding] = []
     nodes_seen: set[str] = set()
 
-    # ── template 1: sink-no-drain (cross-contract, inflow/outflow accounting) ──
+    # The three #1980 templates are now *decided* by the declarative negative-space
+    # ruleset (#1990/#2018): fact extraction and the rich finding construction
+    # (file/line/contract/rationale) stay here, only the "is this a missing-
+    # mechanism gap?" decision moves into logic/rules/negative_space.dl — the same
+    # refactor-behind-the-tests migration the p3 detectors use. The rule is the
+    # single source of truth for sink-no-drain / lock-never-cleared /
+    # write-only-mapping, so value_flow_completeness and the negative_space_rules
+    # pilot can no longer drift.
+    engine = Datalog().add_rules(load_ruleset("negative_space"))
+
+    # ── template 1 facts: sink-no-drain (cross-contract inflow/outflow accounting)
     # A node's name may recur across contracts; analyse each (file, name) decl but
     # check egress against the whole corpus so a sibling-contract drain clears it.
+    sink_records: list[tuple[str, str, str, int, list[str]]] = []
     for path, text in sources:
         for name in _candidate_names(text):
             key = f"{path}::{name}"
@@ -199,44 +212,26 @@ def run_value_flow_completeness(
                         outflow_fns.append(f"{fpath}:{fn_name}")
 
             if not inflow_fns:
-                continue  # never credited — not a value sink
+                continue  # never credited — not a value sink, no fact
+            for fn in inflow_fns:
+                engine.add_fact("inflow", (name, fn))
+            for fn in outflow_fns:
+                engine.add_fact("outflow", (name, fn))
             # Corpus-level egress backstop (module-level delete/reset, or a drain
             # outside any parsed function body) — conservative, avoids false sinks.
-            if outflow_fns or _has_egress(corpus, name):
-                continue
+            if _has_egress(corpus, name):
+                engine.add_fact("outflow", (name, "corpus"))
+            if name.lower() in suppress:
+                engine.add_fact("intentional_sink", (name,))
 
             m = re.search(rf"\b\w[\w\s()=>,]*\b{re.escape(name)}\s*;", text)
             line = _line_of(text, m.start()) if m else 1
-            nsf = NegativeSpaceFinding(
-                template="sink-no-drain",
-                node=name,
-                contract=_contract_at(text, m.start() if m else 0),
-                file=path,
-                line=line,
-                inflows=inflow_fns,
-                outflows=[],
-                severity="high",
-                confidence="low",
-                rationale=(
-                    f"'{name}' is credited by {sorted(set(inflow_fns))} but no "
-                    f"function anywhere in scope drains it (no decrement, reset, "
-                    f"delete, or transfer). If the value is meant to be "
-                    f"recoverable this is a permanent fund lock; confirm "
-                    f"recoverability."
-                ),
-            )
-            if name.lower() in suppress:
-                nsf.intentSuppressed = True
-                nsf.rationale = (
-                    f"'{name}' has no drain, but a documented policy marks it an "
-                    f"intentional sink (burn/donation/protocol-owned) — surfaced "
-                    f"as suppressed, confirm the policy is authoritative."
-                )
-                suppressed.append(nsf)
-            else:
-                findings.append(nsf)
+            sink_records.append(
+                (name, _contract_at(text, m.start() if m else 0), path, line,
+                 inflow_fns))
 
-    # ── template 2: lock-never-cleared (stuck toggle → permanent DoS/freeze) ──
+    # ── template 2 facts: lock-never-cleared (stuck toggle → permanent DoS/freeze)
+    lock_records: list[tuple[str, str, str, int]] = []
     for path, text in sources:
         for m in _LOCK_DECL_RE.finditer(text):
             name = m.group(1)
@@ -244,57 +239,107 @@ def run_value_flow_completeness(
                 continue
             n = re.escape(name)
             idx = r"(?:\[[^\]]*\])*"
-            set_true = re.search(rf"\b{n}{idx}\s*=\s*(?:true|1)\b", corpus)
-            if not set_true:
-                continue
-            cleared = (
-                re.search(rf"\b{n}{idx}\s*=\s*(?:false|0)\b", corpus)
-                or re.search(rf"\bdelete\s+{n}\b", corpus)
-            )
-            if cleared:
-                continue
-            findings.append(NegativeSpaceFinding(
-                template="lock-never-cleared",
-                node=name,
-                contract=_contract_at(text, m.start()),
-                file=path,
-                line=_line_of(text, m.start()),
-                severity="high",
-                confidence="low",
-                rationale=(
-                    f"toggle flag '{name}' is set true but never reset to "
-                    f"false/deleted anywhere in scope — a path that sets it and "
-                    f"reverts/returns before clearing leaves it stuck, a permanent "
-                    f"lock/freeze. Confirm every set has a matching clear."
-                ),
-            ))
+            if re.search(rf"\b{n}{idx}\s*=\s*(?:true|1)\b", corpus):
+                engine.add_fact("sets_lock", ("corpus", name))
+            if (re.search(rf"\b{n}{idx}\s*=\s*(?:false|0)\b", corpus)
+                    or re.search(rf"\bdelete\s+{n}\b", corpus)):
+                engine.add_fact("clears_lock", ("corpus", name))
+            lock_records.append(
+                (name, _contract_at(text, m.start()), path,
+                 _line_of(text, m.start())))
 
-    # ── template 3: write-only-mapping (mis-keyed / dead write) ──
+    # ── template 3 facts: write-only-mapping (mis-keyed / dead write) ──
+    map_records: list[tuple[str, str, str, int]] = []
     for path, text in sources:
         for m in _PRIVATE_VALUE_MAP_RE.finditer(text):
             name = m.group(1)
             if _ACCUMULATOR_RE.search(name):
                 continue
-            if not _writes_mapping(corpus, name):
-                continue
+            if _writes_mapping(corpus, name):
+                engine.add_fact("writes", ("corpus", name))
             if _reads_mapping(corpus, name):
-                continue
-            findings.append(NegativeSpaceFinding(
-                template="write-only-mapping",
-                node=name,
-                contract=_contract_at(text, m.start()),
-                file=path,
-                line=_line_of(text, m.start()),
-                severity="medium",
-                confidence="low",
-                rationale=(
-                    f"private mapping '{name}' is written but never read on any "
-                    f"key anywhere in scope — a dead write. Often a mis-keyed "
-                    f"accounting bug (written on key X, meant to be read on X but "
-                    f"read on a different key, or never consumed). Confirm the "
-                    f"intended reader exists and uses the same key."
-                ),
-            ))
+                engine.add_fact("reads", ("corpus", name))
+            map_records.append(
+                (name, _contract_at(text, m.start()), path,
+                 _line_of(text, m.start())))
+
+    model = engine.run()
+
+    # ── template 1 emission ── (sink_no_drain → finding; suppressed_sink → suppressed)
+    for name, contract, path, line, inflow_fns in sink_records:
+        normal = model.contains("sink_no_drain", (name,))
+        supp = model.contains("suppressed_sink", (name,))
+        if not (normal or supp):
+            continue
+        nsf = NegativeSpaceFinding(
+            template="sink-no-drain",
+            node=name,
+            contract=contract,
+            file=path,
+            line=line,
+            inflows=inflow_fns,
+            outflows=[],
+            severity="high",
+            confidence="low",
+            rationale=(
+                f"'{name}' is credited by {sorted(set(inflow_fns))} but no "
+                f"function anywhere in scope drains it (no decrement, reset, "
+                f"delete, or transfer). If the value is meant to be "
+                f"recoverable this is a permanent fund lock; confirm "
+                f"recoverability."
+            ),
+        )
+        if supp:
+            nsf.intentSuppressed = True
+            nsf.rationale = (
+                f"'{name}' has no drain, but a documented policy marks it an "
+                f"intentional sink (burn/donation/protocol-owned) — surfaced "
+                f"as suppressed, confirm the policy is authoritative."
+            )
+            suppressed.append(nsf)
+        else:
+            findings.append(nsf)
+
+    # ── template 2 emission ──
+    for name, contract, path, line in lock_records:
+        if not model.contains("lock_never_cleared", (name,)):
+            continue
+        findings.append(NegativeSpaceFinding(
+            template="lock-never-cleared",
+            node=name,
+            contract=contract,
+            file=path,
+            line=line,
+            severity="high",
+            confidence="low",
+            rationale=(
+                f"toggle flag '{name}' is set true but never reset to "
+                f"false/deleted anywhere in scope — a path that sets it and "
+                f"reverts/returns before clearing leaves it stuck, a permanent "
+                f"lock/freeze. Confirm every set has a matching clear."
+            ),
+        ))
+
+    # ── template 3 emission ──
+    for name, contract, path, line in map_records:
+        if not model.contains("write_only_mapping", (name,)):
+            continue
+        findings.append(NegativeSpaceFinding(
+            template="write-only-mapping",
+            node=name,
+            contract=contract,
+            file=path,
+            line=line,
+            severity="medium",
+            confidence="low",
+            rationale=(
+                f"private mapping '{name}' is written but never read on any "
+                f"key anywhere in scope — a dead write. Often a mis-keyed "
+                f"accounting bug (written on key X, meant to be read on X but "
+                f"read on a different key, or never consumed). Confirm the "
+                f"intended reader exists and uses the same key."
+            ),
+        ))
 
     note = (
         f"{len(findings)} negative-space gap(s) across {len(nodes_seen)} value "
