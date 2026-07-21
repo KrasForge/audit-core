@@ -32,7 +32,17 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from audit_core.logic import Datalog
+
 from ._solparse import strip_noncode
+
+# Shape 1+2 decision: a permissionless external value path (over the resolved
+# call chain) not gated by the pause convention the contract uses elsewhere,
+# and not privileged/exempt. (#2003)
+_RULES = """
+unpausable(F) :- candidate(F), moves_value(F), not paused(F),
+                 not privileged(F), not exempt(F).
+"""
 
 _FUNC_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
 # Evidence of pause-gating: the modifier applied to a function, or an inline
@@ -193,17 +203,26 @@ def find_pause_coverage_issues(
         by_name: dict[str, list[_Func]] = {}
         for f in funcs:
             by_name.setdefault(f.name, []).append(f)
+        engine = Datalog().add_rules(_RULES)
+        fn_meta: dict[str, _Func] = {}
         for f in funcs:
             if not _EXTERNAL_RE.search(f.mods) or _VIEW_RE.search(f.mods):
                 continue
             chain = _call_chain(f, by_name)
-            if not _chain_moves_value(chain):
-                continue
+            key = f"{f.line}:{f.name}"
+            engine.add_fact("candidate", (key,))
+            if _chain_moves_value(chain):
+                engine.add_fact("moves_value", (key,))
             if _chain_paused_guarded(chain):
-                continue
+                engine.add_fact("paused", (key,))
             if _chain_privileged(chain):
-                continue  # admin path — meant to run while paused
+                engine.add_fact("privileged", (key,))
             if _EXEMPT_NAME_RE.search(f.name):
+                engine.add_fact("exempt", (key,))
+            fn_meta[key] = f
+        model = engine.run()
+        for key, f in fn_meta.items():
+            if not model.contains("unpausable", (key,)):
                 continue
             issues.append(PauseCoverageIssue(
                 "unpausable-value-path", path, f.line, f"function {f.name}",
