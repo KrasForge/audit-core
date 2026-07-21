@@ -3473,6 +3473,43 @@ class EconomicAttackPaths(_Artefact):
     notes: str = ""
 
 
+# ── Phase 6.8 — Economic portfolio optimization (clingo, #2012) ──────────
+
+
+@dataclass
+class EconomicOptimumEntry:
+    """One attack selected into the profit-maximal portfolio."""
+
+    assumption: str = ""
+    attackCost: float = 0.0
+    attackProfit: float = 0.0
+    margin: float = 0.0            # net profit (attackProfit - attackCost)
+    flashLoan: bool = False        # principal borrowed → ~0 upfront capital
+    upfrontUsd: float = 0.0        # capital this attack ties up
+
+
+@dataclass
+class EconomicOptimum(_Artefact):
+    """The capital-feasible attack portfolio maximising net profit (#2012).
+
+    Where ``ProfitabilityLedger`` scores each attack independently, this uses the
+    clingo knapsack solver to pick the subset that maximises *total* net profit
+    under the attacker's capital budget — flash-loanable attacks exempt from the
+    capital constraint. No-ops (status ``skipped``) when clingo is absent.
+    """
+
+    status: str = "run"                            # run | skipped
+    solver: str = "clingo"
+    skippedReason: str = ""
+    selectedAttacks: list[EconomicOptimumEntry] = field(default_factory=list)
+    totalNetProfitUsd: float = 0.0
+    capitalUsedUsd: float = 0.0
+    capitalBudgetUsd: float = 0.0
+    attacksConsidered: int = 0
+    unit: str = "USD"
+    notes: str = ""
+
+
 # ── Phase 6C — Author-field proposals (MCP prepare/apply, posture B) ──────
 
 

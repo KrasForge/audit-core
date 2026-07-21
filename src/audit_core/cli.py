@@ -4132,6 +4132,26 @@ def _cmd_profitability_ledger(args: argparse.Namespace) -> None:
     _emit(out_path, result, markdown=getattr(args, "markdown", False))
 
 
+def _cmd_economic_optimum(args: argparse.Namespace) -> None:
+    from audit_core.phases.p6_exploit_development.economic_portfolio_asp import (
+        run_economic_portfolio,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p6_dir = output_dir / "p6_exploit_development"
+    ledger = _load_json(
+        args.ledger, p6_dir / "profitability-ledger.json",
+        None, "profitability-ledger.json",
+    )
+    result = run_economic_portfolio(
+        ledger or None, capital_budget_usd=args.capital_usd)
+    _emit(p6_dir / "economic-optimum.json", result.to_dict(),
+          markdown=getattr(args, "markdown", False))
+
+
 def _cmd_economic_paths(args: argparse.Namespace) -> None:
     from audit_core.phases.p6_exploit_development.economic_paths import (
         run_economic_paths,
@@ -7981,6 +8001,29 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_pl.set_defaults(func=_cmd_profitability_ledger)
+
+    # ── 6.3 economic-optimum (clingo knapsack, #2012) ────────────────────
+    p_eo = sub.add_parser(
+        "economic-optimum",
+        aliases=["eo"],
+        help="Phase 6.3 — optimal attack portfolio under a capital budget via "
+             "clingo → economic-optimum.json",
+    )
+    p_eo.add_argument("repo", type=Path, help="Path to the target repository")
+    p_eo.add_argument(
+        "--ledger", type=Path, default=None,
+        help="Path to profitability-ledger.json (default: <output>/p6_exploit_development)")
+    p_eo.add_argument(
+        "--capital-usd", type=float, default=1_000_000.0, dest="capital_usd",
+        help="Attacker capital budget in USD (default 1,000,000); flash-loanable "
+             "attacks are exempt")
+    p_eo.add_argument(
+        "--markdown", action="store_true", help="Also write a Markdown sibling")
+    p_eo.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_eo.set_defaults(func=_cmd_economic_optimum)
 
     # ── 6.8 economic-paths ────────────────────────────────────────────────
     p_ep = sub.add_parser(

@@ -3369,6 +3369,30 @@ def _render_profitability_ledger(d: dict) -> str:
     return "\n".join(parts)
 
 
+def _render_economic_optimum(d: dict) -> str:
+    """Render economic-optimum.json (#2012)."""
+    unit = d.get("unit", "USD")
+    parts: list[str] = [_h1("Optimal Attack Portfolio (clingo knapsack)")]
+    parts.append(_kv("Status", d.get("status", "")))
+    if d.get("skippedReason"):
+        parts.append(_kv("Skipped", d["skippedReason"]))
+    parts.append(
+        f"**Net profit:** {d.get('totalNetProfitUsd', 0):,.0f} {unit}  |  "
+        f"**Capital used:** {d.get('capitalUsedUsd', 0):,.0f} / "
+        f"{d.get('capitalBudgetUsd', 0):,.0f} {unit}  |  "
+        f"**Attacks considered:** {d.get('attacksConsidered', 0)}")
+    parts.append(_table(
+        ["Assumption", f"Cost ({unit})", f"Profit ({unit})", "Margin", "Flash-loan",
+         f"Upfront ({unit})"],
+        [[e.get("assumption", ""), f"{e.get('attackCost', 0):,.0f}",
+          f"{e.get('attackProfit', 0):,.0f}", f"{e.get('margin', 0):,.0f}",
+          "yes" if e.get("flashLoan") else "no", f"{e.get('upfrontUsd', 0):,.0f}"]
+         for e in d.get("selectedAttacks", []) or []],
+    ))
+    parts.append(_notes(d))
+    return "\n".join(x for x in parts if x)
+
+
 def _render_economic_attack_paths(d: dict) -> str:
     paths = d.get("paths", []) or []
     unit = d.get("unit", "USD")
@@ -3867,6 +3891,7 @@ _RENDERERS: dict[str, Callable[[dict], str]] = {
     "exploit-chains.json": _render_exploit_chains,
     "optimal-exploit-chains.json": _render_optimal_exploit_chains,
     "profitability-ledger.json": _render_profitability_ledger,
+    "economic-optimum.json": _render_economic_optimum,
     "economic-attack-paths.json": _render_economic_attack_paths,
     "author-field-tasks.json": _render_author_field_tasks,
     "author-field-proposals.json": _render_author_field_proposals,

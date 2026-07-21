@@ -31,8 +31,9 @@ def test_every_artefact_to_dict_matches_asdict() -> None:
     # +1: ExpectedPolicies, #1979; +1: ValueFlowCompleteness, #1980;
     # +3: MessageCatalog/CrossInstanceInvariants/TwoInstanceHarness, #1977;
     # +1: SurfaceSweep, #1968; +1: InvariantDerivation, #1986;
-    # +2: Correlation/TaintScan, #2018; +1: OptimalExploitChains, #2011).
-    assert len(subclasses) == 110
+    # +2: Correlation/TaintScan, #2018; +1: OptimalExploitChains, #2011;
+    # +1: EconomicOptimum, #2012).
+    assert len(subclasses) == 111
     for cls in subclasses:
         inst = cls()
         assert inst.to_dict() == dataclasses.asdict(inst)

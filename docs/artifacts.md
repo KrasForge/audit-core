@@ -13,7 +13,7 @@ and the [phases](phases.md) playbook.
 - Each artifact is a typed dataclass in `src/audit_core/models.py` that inherits the shared
   `_Artefact` mixin (uniform `to_dict()` via `dataclasses.asdict`). Nested elements
   (`Actor`, `InvariantEntry`, `Finding`, …) are their own dataclasses — this reference
-  covers the **110 top-level `_Artefact` classes**; open `models.py` for element schemas.
+  covers the **111 top-level `_Artefact` classes**; open `models.py` for element schemas.
 - Every field carries a default, so a producer can emit a partial artifact and a consumer
   still deserialises through the dataclass (`artifact_io.load_artifact`). `validate` checks
   each artifact against its golden template shape and verifies cross-phase id-joins resolve
@@ -589,6 +589,16 @@ Impact-optimal exploit chain(s) composed by the clingo ASP solver (#2011) — se
 | `objectiveImpact` | `int` | Best total escalation weight |
 | `status` | `str` | `run` / `skipped` (clingo absent) |
 | `findingsConsidered` | `int` | Candidate findings the solver saw |
+
+### `economic-optimum.json` — `EconomicOptimum`
+The capital-feasible attack portfolio maximising net profit (#2012) — a clingo knapsack over the profitability ledger, flash-loanable attacks exempt from the capital constraint. No-ops (`status: skipped`) when clingo is absent.
+
+| Field | Type | Notes |
+|---|---|---|
+| `selectedAttacks` | `list[EconomicOptimumEntry]` | The profit-maximal portfolio |
+| `totalNetProfitUsd` | `float` | Combined net profit |
+| `capitalUsedUsd` / `capitalBudgetUsd` | `float` | Upfront capital used vs budget |
+| `attacksConsidered` | `int` | Ledger rows the solver saw |
 
 ### `economic-modeling.json` — `EconomicModelingReport`
 Aggregate economic model; each field is a sub-report (none get their own file).
