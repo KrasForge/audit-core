@@ -2021,6 +2021,40 @@ class AttackTree:
     root: AttackTreeNode = field(default_factory=AttackTreeNode)
 
 
+# ── attack-scenarios.json (ASP cut-set enumeration, #2013) ───────────────
+
+
+@dataclass
+class AttackScenario:
+    """One minimal set of leaf preconditions that achieves an attack-tree root."""
+
+    treeId: str = ""
+    rootGoal: str = ""
+    leaves: list[str] = field(default_factory=list)   # leaf goals in this cut set
+    plausibility: str = ""                             # high | medium | low (weakest leaf)
+    size: int = 0
+
+
+@dataclass
+class AttackScenarios(_Artefact):
+    """Enumerated minimal attack scenarios (cut sets) per attack tree (#2013).
+
+    The attack-tree-builder decomposes a goal into AND/OR sub-goals; this uses
+    clingo to enumerate the minimal leaf-precondition combinations that satisfy
+    each root — the concrete attack scenarios — ranked by plausibility (weakest
+    leaf's feasibility) then size. No-ops (status ``skipped``) when clingo is
+    absent.
+    """
+
+    status: str = "run"                                # run | skipped
+    solver: str = "clingo"
+    skippedReason: str = ""
+    scenarios: list[AttackScenario] = field(default_factory=list)
+    treesAnalyzed: int = 0
+    truncated: list[str] = field(default_factory=list)  # tree ids skipped (too many leaves)
+    notes: str = ""
+
+
 @dataclass
 class ExternalStateDependency:
     """A single external state read that a function depends on."""

@@ -28,7 +28,7 @@ the external data-source servers, pre-gating) are covered in
 
 ## Managing the surface
 
-210 tools is far more than any one phase needs. Three controls keep an
+211 tools is far more than any one phase needs. Three controls keep an
 agent-driven, multi-phase run lean; they are the token-economy rationale for the
 whole surface and are documented in full in the [tool surface](tool-surface.md).
 
@@ -176,7 +176,7 @@ and which code to read first. The heaviest phase for orientation tooling.
 | `fork_delta` | Identify forks of canonical upstreams and diff the delta |
 | `skeleton` | Signature-level source skeleton: every contract/interface/module with bodies elided |
 
-### `p2` — Threat modeling (17)
+### `p2` — Threat modeling (18)
 
 `p2_threat_modeling/` — trust boundaries, invariants, attack trees, and the
 risk-prioritised review lanes that drive the rest of the audit.
@@ -184,6 +184,7 @@ risk-prioritised review lanes that drive the rest of the audit.
 | Tool | What it does |
 |---|---|
 | `trust_boundaries` | 2.1.1 — External calls, privilege, oracles, assembly |
+| `attack_scenarios` | 2.1 — Enumerate minimal attack-tree cut sets via clingo (search + optimization) |
 | `boundary_analysis` | 2.1.2 — Cross-boundary trust paths and risk surfaces |
 | `environment_audit` | 2.1.3 — Deployment config, compiler, and infra risks |
 | `threat_tooling` | 2.1.4 — Risk clusters, hypotheses, attack trees |
@@ -386,7 +387,7 @@ call the same orchestrator function, so a result is identical whichever way you
 drive it. The two surfaces are held in lockstep by parity guard tests that
 recompute both registries and fail CI if a `*_scan` MCP tool lacks its `*-scan`
 CLI subcommand (or vice versa), and by the count guards that pin the
-`210 MCP tools` / `212 CLI subcommands` headline numbers. See the
+`211 MCP tools` / `213 CLI subcommands` headline numbers. See the
 [CLI reference](cli-reference.md) for the subcommand twins and their flags, and
 the [tool surface](tool-surface.md) for the registration tables behind the
 guarantee.
