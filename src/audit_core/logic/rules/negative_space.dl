@@ -1,0 +1,34 @@
+// Negative-space / missing-mechanism rules (#1990) — closed-world negation.
+//
+// value_flow_completeness (#1980) finds bugs whose defect is the *absence* of a
+// required mechanism ("a value sink with no drain"). That is a natural fit for
+// Datalog's stratified negation: "no draining function exists" is literally
+// `not has_drain(N)`. This ruleset expresses the three #1980 templates
+// declaratively, so the templates are editable data and adding one (e.g.
+// required-post-condition-not-performed) is adding a rule.
+//
+// Facts (built from the value-flow graph):
+//   inflow(Node, Site)          // Site credits value-holding Node
+//   outflow(Node, Site)         // Site drains Node (decrement / transfer / delete)
+//   intentional_sink(Node)      // a policy marks Node a deliberate sink (#1979 intent)
+//   sets_lock(Site, Lock)       // Site sets a toggle flag true
+//   clears_lock(Site, Lock)     // Site resets it false / deletes it
+//   writes(Site, Mapping)       // Site writes a value mapping
+//   reads(Site, Mapping)        // Site reads it
+
+has_drain(N) :- outflow(N, _).
+
+// A credited node with no drain and no intentional-sink policy → stuck value.
+sink_no_drain(N) :- inflow(N, _), not has_drain(N), not intentional_sink(N).
+// Same shape, but a policy marks it deliberate — surfaced, suppressed.
+suppressed_sink(N) :- inflow(N, _), not has_drain(N), intentional_sink(N).
+
+// A toggle flag set true but never cleared anywhere → permanent lock / freeze.
+// The "no clear exists" existential is projected into has_clear(L) first, so the
+// negation is over a fully-bound predicate (a safe, stratified rule).
+has_clear(L) :- clears_lock(_, L).
+lock_never_cleared(L) :- sets_lock(_, L), not has_clear(L).
+
+// A value mapping written but never read on any key → dead write / mis-key.
+is_read(M) :- reads(_, M).
+write_only_mapping(M) :- writes(_, M), not is_read(M).
