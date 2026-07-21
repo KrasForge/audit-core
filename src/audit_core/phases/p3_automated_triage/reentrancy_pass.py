@@ -17,6 +17,7 @@ import re
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from audit_core.logic import Datalog
 from audit_core.models import (
     StaticAnalysis,
     StaticAnalysisFinding,
@@ -228,6 +229,17 @@ def _is_view(func: _Func) -> bool:
     return bool(_VIEW_PURE_RE.search(func.mods))
 
 
+# Shape 2 (relational joins). Read-only: a view getter exposes a state var a
+# sibling writes after an external call. Cross-function: two reachable functions
+# share a state var, one calling out, without a shared reentrancy lock. (#2006)
+_RO_RULES = "readonly(F, V) :- reads(F, V), dirty(V).\n"
+_CF_RULES = """
+both_guarded(A, B) :- guarded(A), guarded(B).
+reentrant(A, B, V) :- ext_writes(A, V), writes_b(B, V), ne(A, B),
+                      not both_guarded(A, B).
+"""
+
+
 def find_read_only_reentrancy(
     sources: list[tuple[str, str]], facts: GraphFacts | None = None,
 ) -> list[ReentrancyFinding]:
@@ -255,14 +267,25 @@ def find_read_only_reentrancy(
             for var in _writes_after_external_call(f, state_vars, facts):
                 dirty.setdefault(var, f.name)
 
+        engine = Datalog().add_rules(_RO_RULES)
+        for var in dirty:
+            engine.add_fact("dirty", (var,))
+        ro_meta: dict[str, _Func] = {}
         for f in funcs:
             # Only externally reachable (public/external) view getters can be read
             # by an integrating protocol mid-callback; internal/private helpers
             # aren't a read-only reentrancy surface. (#1854)
             if not _is_view(f) or not _is_reachable(f):
                 continue
+            fkey = f"{f.line}:{f.name}"
             for var in sorted(state_vars):
-                if var in dirty and re.search(rf"\b{re.escape(var)}\b", f.body):
+                if re.search(rf"\b{re.escape(var)}\b", f.body):
+                    engine.add_fact("reads", (fkey, var))
+            ro_meta[fkey] = f
+        model = engine.run()
+        for fkey, f in ro_meta.items():
+            for var in sorted(state_vars):
+                if model.contains("readonly", (fkey, var)):
                     findings.append(ReentrancyFinding(
                         kind="read-only", file=path, line=f.line,
                         function=f.name, state_var=var, sibling=dirty[var],
@@ -312,30 +335,39 @@ def find_cross_function_reentrancy(
         funcs = _functions(text)
         reachable = [f for f in funcs if _is_reachable(f) and not _is_view(f)]
 
-        seen: set[tuple[str, str, str]] = set()
+        engine = Datalog().add_rules(_CF_RULES)
+        for x in reachable:
+            if _is_guarded(x):
+                engine.add_fact("guarded", (x.name,))
+            for var in sorted(state_vars):
+                if _writes(x.body, var):
+                    engine.add_fact("writes_b", (x.name, var))
+        candidates: list[tuple[_Func, str]] = []
         for a in reachable:
             if not _makes_external_call(a, facts):
                 continue
             # Only vars written *after* the external call are the CEI hazard; a
             # strict-CEI function that writes before its trailing call is safe and
             # must not pair up (mirrors the read-only detector's gate). (#1854)
-            a_writes = _writes_after_external_call(a, state_vars, facts)
-            for var in sorted(a_writes):
-                for b in reachable:
-                    if b.name == a.name or not _writes(b.body, var):
-                        continue
-                    if _is_guarded(a) and _is_guarded(b):
-                        continue  # shared reentrancy lock
-                    key = (a.name, b.name, var)
-                    if key in seen:
-                        continue
-                    seen.add(key)
-                    findings.append(ReentrancyFinding(
-                        kind="cross-function", file=path, line=a.line,
-                        function=a.name, state_var=var, sibling=b.name,
-                        detail=(f"{a.name} makes an external call and shares {var} "
-                                f"with {b.name} without a shared reentrancy lock"),
-                    ))
+            for var in sorted(_writes_after_external_call(a, state_vars, facts)):
+                engine.add_fact("ext_writes", (a.name, var))
+                candidates.append((a, var))
+        model = engine.run()
+        seen: set[tuple[str, str, str]] = set()
+        for a, var in candidates:
+            for b in reachable:
+                if not model.contains("reentrant", (a.name, b.name, var)):
+                    continue
+                key = (a.name, b.name, var)
+                if key in seen:
+                    continue
+                seen.add(key)
+                findings.append(ReentrancyFinding(
+                    kind="cross-function", file=path, line=a.line,
+                    function=a.name, state_var=var, sibling=b.name,
+                    detail=(f"{a.name} makes an external call and shares {var} "
+                            f"with {b.name} without a shared reentrancy lock"),
+                ))
     return findings
 
 
