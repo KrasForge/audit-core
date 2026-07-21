@@ -17,6 +17,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from audit_core.logic import Datalog
+from audit_core.logic.provenance import leaf_facts
 from audit_core.logic.rules import load as load_ruleset
 from audit_core.phases.p3_automated_triage.cross_referencing import (
     _HIGH_SIGNAL_DETECTORS,
@@ -147,7 +148,7 @@ def correlate(
         for (fid,) in model.query(pred):
             fid_s = str(fid)
             proof = model.why(pred, (fid,))
-            why = _leaf_facts(proof)
+            why = leaf_facts(proof)
             m = meta.get(fid_s, {})
             out.append(CorrelationDecision(
                 id=fid_s, decision=label,
@@ -159,27 +160,3 @@ def correlate(
         needsReview=_decisions("needs_review", "needs-review"),
         blocked=_decisions("blocked", "blocked"),
     )
-
-
-def _leaf_facts(deriv: object) -> list[str]:
-    """Base-fact leaves of a proof tree, formatted — the correlation's provenance."""
-    from audit_core.logic.datalog import Derivation
-
-    if not isinstance(deriv, Derivation):
-        return []
-    out: list[str] = []
-    seen: set[str] = set()
-
-    def walk(node: Derivation) -> None:
-        if node.rule is None:
-            args = ", ".join(f'"{a}"' if isinstance(a, str) else str(a) for a in node.args)
-            s = f"{node.pred}({args})"
-            if s not in seen:
-                seen.add(s)
-                out.append(s)
-            return
-        for p in node.premises:
-            walk(p)
-
-    walk(deriv)
-    return sorted(out)
