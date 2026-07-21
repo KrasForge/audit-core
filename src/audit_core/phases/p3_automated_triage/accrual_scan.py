@@ -57,6 +57,7 @@ import re
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from audit_core.logic import Datalog
 from audit_core.models import (
     StaticAnalysis,
     StaticAnalysisFinding,
@@ -277,6 +278,14 @@ _CLAIM_RATIONALE = (
     "stale accRewardPerShare/rewardPerToken, over- or under-paying the claimer")
 
 
+# Shape 2 (ordering): a balance-mutating entry point whose (inlined) body never
+# syncs the accumulator before the mutation. `synced` is computed by _is_synced
+# over the inlined body; the rule fires when a mutation is present but unsynced. (#2005)
+_RULES = """
+unsynced(K) :- mutates(K), not synced(K).
+"""
+
+
 def find_accrual_issues(sources: list[tuple[str, str]]) -> list[AccrualIssue]:
     """Flag balance-mutating entry points that skip the accumulator sync."""
     issues: list[AccrualIssue] = []
@@ -296,30 +305,45 @@ def find_accrual_issues(sources: list[tuple[str, str]]) -> list[AccrualIssue]:
             name: _sync_sentinel(sig) + body[1:-1]
             for name, sig, body, _line in funcs
         }
+        engine = Datalog().add_rules(_RULES)
+        emit_meta: dict[str, tuple[str, str, int, str]] = {}
         for name, sig, body, line in funcs:
             if _VIEW_RE.search(sig):
                 continue
             if reward_file and name in _REWARD_ENTRY:
                 flat = _inline_calls(body, bodies, _REWARD_SYNC_RE)
                 mut = _REWARD_MUT_RE.search(flat)
-                if mut and not _is_synced(sig, flat, _REWARD_SYNC_RE, mut):
-                    issues.append(AccrualIssue(
-                        "unsynced-reward-accrual", path, line, f"{name}(...)",
-                        _REWARD_RATIONALE.format(name=name)))
+                if mut:
+                    key = f"{line}:{name}:reward"
+                    engine.add_fact("mutates", (key,))
+                    if _is_synced(sig, flat, _REWARD_SYNC_RE, mut):
+                        engine.add_fact("synced", (key,))
+                    emit_meta[key] = ("unsynced-reward-accrual", name, line,
+                                      _REWARD_RATIONALE.format(name=name))
             if reward_file and name in _REWARD_CLAIM_ENTRY:
                 flat = _inline_calls(body, bodies, _REWARD_SYNC_RE)
                 touch = _REWARD_CLAIM_TOUCH_RE.search(flat)
-                if touch and not _is_synced(sig, flat, _REWARD_SYNC_RE, touch):
-                    issues.append(AccrualIssue(
-                        "unsynced-reward-claim", path, line, f"{name}(...)",
-                        _CLAIM_RATIONALE.format(name=name)))
+                if touch:
+                    key = f"{line}:{name}:claim"
+                    engine.add_fact("mutates", (key,))
+                    if _is_synced(sig, flat, _REWARD_SYNC_RE, touch):
+                        engine.add_fact("synced", (key,))
+                    emit_meta[key] = ("unsynced-reward-claim", name, line,
+                                      _CLAIM_RATIONALE.format(name=name))
             if lend_file and name in _LEND_ENTRY:
                 flat = _inline_calls(body, bodies, _LEND_SYNC_RE)
                 mut = _LEND_MUT_RE.search(flat)
-                if mut and not _is_synced(sig, flat, _LEND_SYNC_RE, mut):
-                    issues.append(AccrualIssue(
-                        "unsynced-interest-accrual", path, line, f"{name}(...)",
-                        _LEND_RATIONALE.format(name=name)))
+                if mut:
+                    key = f"{line}:{name}:lend"
+                    engine.add_fact("mutates", (key,))
+                    if _is_synced(sig, flat, _LEND_SYNC_RE, mut):
+                        engine.add_fact("synced", (key,))
+                    emit_meta[key] = ("unsynced-interest-accrual", name, line,
+                                      _LEND_RATIONALE.format(name=name))
+        model = engine.run()
+        for key, (shape, name, line, rationale) in emit_meta.items():
+            if model.contains("unsynced", (key,)):
+                issues.append(AccrualIssue(shape, path, line, f"{name}(...)", rationale))
     return issues
 
 
