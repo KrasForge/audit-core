@@ -37,7 +37,19 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from audit_core.logic import Datalog
+
 from ._solparse import strip_noncode
+
+# The variable-keyed decision as a rule (Shape 1): a checked low-level call whose
+# target is not `this` / an immutable-or-constant / a locally `new`-ed contract,
+# and which carries no code-existence guard. Each condition is recorded as a
+# site-scoped fact (pinned is file-level, newed is per-function — the site key
+# preserves that scoping). (#2001)
+_RULES = """
+codeless(S) :- call(S), checked(S), not is_this(S), not pinned(S),
+               not newed(S), not guarded(S).
+"""
 
 _FUNC_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
 # (bool ok[, bytes ret]) = RECV.call{...}(ARG...) — a checked-style low-level
@@ -134,30 +146,46 @@ def find_codeless_call_issues(
         pinned |= set(re.findall(
             r"\baddress\s+(?:public\s+|private\s+|internal\s+)?"
             r"(?:immutable|constant)\s+([A-Za-z_]\w*)", text))
+        # Build the per-call-site facts; the rule decides which sites are codeless.
+        # The site key (function offset + match offset) keeps newed function-scoped
+        # while pinned stays file-scoped, matching the pre-migration behaviour.
+        engine = Datalog().add_rules(_RULES)
+        site_meta: dict[str, tuple[str, int, str]] = {}
         for f in _functions(text):
             newed = set(re.findall(r"([A-Za-z_]\w*)\s*=\s*new\b", f.body))
             for m in _CALL_RE.finditer(f.body):
                 ok, recv = m.group(1), m.group(2)
-                if recv == "this" or recv in pinned or recv in newed:
-                    continue
+                site = f"{f.start}:{m.start()}"
+                engine.add_fact("call", (site,))
+                if recv == "this":
+                    engine.add_fact("is_this", (site,))
+                if recv in pinned:
+                    engine.add_fact("pinned", (site,))
+                if recv in newed:
+                    engine.add_fact("newed", (site,))
                 # The success bool must actually be checked somewhere.
-                if not re.search(
+                if re.search(
                         rf"(?:require|assert)\s*\(\s*{re.escape(ok)}\b|"
                         rf"if\s*\(\s*!?\s*{re.escape(ok)}\b", f.body):
-                    continue
+                    engine.add_fact("checked", (site,))
                 if _has_existence_guard(recv, f.body):
-                    continue
+                    engine.add_fact("guarded", (site,))
                 line = text.count("\n", 0, f.start + m.start()) + 1
-                issues.append(CodelessCallIssue(
-                    "unchecked-call-target-existence", path, line,
-                    f"{recv}.call(...)",
-                    f"function {f.name}(...) makes a checked low-level call to "
-                    f"'{recv}' with an encoded function payload but never "
-                    f"verifies '{recv}' has code; a call to a codeless address "
-                    f"(EOA, not-yet-deployed on this chain, post-selfdestruct) "
-                    f"returns success=true with empty returndata, so the "
-                    f"require passes against a silent no-op — guard with "
-                    f"{recv}.code.length > 0 or use Address.functionCall"))
+                site_meta[site] = (recv, line, f.name)
+        model = engine.run()
+        for site, (recv, line, fname) in site_meta.items():
+            if not model.contains("codeless", (site,)):
+                continue
+            issues.append(CodelessCallIssue(
+                "unchecked-call-target-existence", path, line,
+                f"{recv}.call(...)",
+                f"function {fname}(...) makes a checked low-level call to "
+                f"'{recv}' with an encoded function payload but never "
+                f"verifies '{recv}' has code; a call to a codeless address "
+                f"(EOA, not-yet-deployed on this chain, post-selfdestruct) "
+                f"returns success=true with empty returndata, so the "
+                f"require passes against a silent no-op — guard with "
+                f"{recv}.code.length > 0 or use Address.functionCall"))
     return issues
 
 
