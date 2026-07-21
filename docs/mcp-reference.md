@@ -28,7 +28,7 @@ the external data-source servers, pre-gating) are covered in
 
 ## Managing the surface
 
-209 tools is far more than any one phase needs. Three controls keep an
+210 tools is far more than any one phase needs. Three controls keep an
 agent-driven, multi-phase run lean; they are the token-economy rationale for the
 whole surface and are documented in full in the [tool surface](tool-surface.md).
 
@@ -297,7 +297,7 @@ no-ops with a `skippedReason` when its binary is absent.
 | `mutation_test` | 5.10 — Mutation testing: measure test-suite adequacy |
 | `gas_dos_test` | 5.11 — Dynamic gas & DoS testing |
 
-### `p6` — Exploit development (12)
+### `p6` — Exploit development (13)
 
 `p6_exploit_development/` — turn confirmed findings into compiling PoCs, compose
 chains, and prove economic viability. `prepare_author_fields` /
@@ -312,6 +312,7 @@ prose.
 | `apply_author_field_proposals` | 6C — Apply your drafted author fields (apply step) |
 | `validated_findings` | 6C — Promote candidates, assemble `validated-findings.json` |
 | `profitability_ledger` | 6.3 — Attack-cost vs attack-profit per trust assumption |
+| `economic_optimum` | 6.3 — Optimal attack portfolio under a capital budget via clingo (knapsack) |
 | `exploit_chains` | 6.7 — Chained / multi-step exploit construction |
 | `optimal_exploit_chains` | 6.7 — Impact-optimal exploit-chain composition via clingo ASP (search + optimization) |
 | `economic_attack_paths` | 6.8 — Economic attack-path search (sized multi-step paths) |
@@ -385,7 +386,7 @@ call the same orchestrator function, so a result is identical whichever way you
 drive it. The two surfaces are held in lockstep by parity guard tests that
 recompute both registries and fail CI if a `*_scan` MCP tool lacks its `*-scan`
 CLI subcommand (or vice versa), and by the count guards that pin the
-`209 MCP tools` / `211 CLI subcommands` headline numbers. See the
+`210 MCP tools` / `212 CLI subcommands` headline numbers. See the
 [CLI reference](cli-reference.md) for the subcommand twins and their flags, and
 the [tool surface](tool-surface.md) for the registration tables behind the
 guarantee.

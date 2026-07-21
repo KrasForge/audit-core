@@ -1,6 +1,6 @@
 # CLI reference
 
-The complete `audit-core` command surface — **364 subcommands** (211 core +
+The complete `audit-core` command surface — **365 subcommands** (212 core +
 153 ecosystem-pack). This is the exhaustive lookup companion to the
 [tool surface](tool-surface.md) overview; for what each phase *does* see
 [phases](phases.md), for the source-level detectors see [detectors](detectors.md),
@@ -70,7 +70,7 @@ parallel skins over the same phase modules — a result is identical whichever w
 you drive it. Two guard tests
 (`tests/test_cli_mcp_scan_parity.py`, `tests/test_readme_counts.py`) recompute
 both surfaces from the live registries and fail CI if they drift. The MCP surface
-is **209 tools**; the extra CLI subcommands are the ecosystem-pack commands, which
+is **210 tools**; the extra CLI subcommands are the ecosystem-pack commands, which
 are CLI-only (their sole MCP entry point is `pack_bridge`). See the
 [tool surface](tool-surface.md) for the full parity story.
 
@@ -260,6 +260,7 @@ Turn confirmed findings into compiling PoCs and judge economic viability. See
 | `optimal-exploit-chains` | `oxc` | Impact-optimal exploit-chain composition via clingo ASP → `optimal-exploit-chains.json` |
 | `economic-paths` | `eap` | Search profitable multi-step economic attack paths (sized) → `economic-attack-paths.json` |
 | `profitability-ledger` | `pl` | Attack-cost vs attack-profit ledger → `profitability-ledger.json` (`--safety-factor`, `--rpc`) |
+| `economic-optimum` | `eo` | Optimal attack portfolio under a capital budget via clingo → `economic-optimum.json` (`--capital-usd`) |
 | `validated-findings` | `vfi` | Promote candidates that survive validation → `validated-findings.json` |
 | `author-fields-prepare` | `afp` | Prepare author-field drafting tasks → `author-field-tasks.json` (no LLM call) |
 | `author-fields-apply` | `afa` | Apply agent-drafted author fields into `validated-findings.json` (fill-empty-only) |

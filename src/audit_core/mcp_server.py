@@ -3506,6 +3506,34 @@ async def profitability_ledger(
 
 
 @mcp.tool()
+async def economic_optimum(
+    repo: str,
+    output_dir: str | None = None,
+    capital_budget_usd: float = 1_000_000.0,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 6.3 — Optimal attack portfolio under a capital budget, via clingo.
+
+    Where profitability-ledger.json scores each attack independently, this solves
+    the knapsack: pick the subset of positive-margin attacks that maximises total
+    net profit subject to the attacker's capital budget — flash-loanable attacks
+    exempt from the constraint (their principal is borrowed within the tx). Reads
+    profitability-ledger.json. No-ops with a skippedReason when clingo is absent.
+    Writes p6_exploit_development/economic-optimum.json. (#2012)
+    """
+    from audit_core.phases.p6_exploit_development.economic_portfolio_asp import (
+        run_economic_portfolio,
+    )
+
+    _, o = _resolve(repo, output_dir)
+    p6 = o / "p6_exploit_development"
+    ledger = _upstream(o, "p6_exploit_development", "profitability-ledger.json")
+    result = run_economic_portfolio(
+        ledger or None, capital_budget_usd=capital_budget_usd)
+    return await _write_and_return(p6 / "economic-optimum.json", result.to_dict(), ctx)
+
+
+@mcp.tool()
 async def economic_attack_paths(
     repo: str,
     output_dir: str | None = None,
