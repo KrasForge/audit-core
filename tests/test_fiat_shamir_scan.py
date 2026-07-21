@@ -458,10 +458,10 @@ def test_scratch_coords_not_flagged_as_commitments():
 def test_scratch_coords_absent_from_commitment_names():
     # Direct assertion on the commitment enumeration: only the real struct
     # commitments A, B survive — px / gX / rx are filtered out.
+    from audit_core.phases.p3_automated_triage._solparse import strip_noncode
     from audit_core.phases.p3_automated_triage.fiat_shamir_scan import (
         _commitment_names,
     )
-    from audit_core.phases.p3_automated_triage._solparse import strip_noncode
 
     names = _commitment_names(strip_noncode(SCRATCH_COORDS))
     assert "A" in names and "B" in names

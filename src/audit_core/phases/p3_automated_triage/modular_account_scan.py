@@ -29,7 +29,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from ._solparse import line_of as _line_of, strip_noncode
+from ._solparse import line_of as _line_of
+from ._solparse import strip_noncode
 
 # ERC-6900 / ERC-7579 modular-account scope markers.
 _MODULE_RE = re.compile(

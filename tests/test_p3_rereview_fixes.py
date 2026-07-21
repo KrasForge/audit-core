@@ -8,20 +8,26 @@ each one sits on is kept working (asserted alongside where relevant).
 
 from __future__ import annotations
 
-from audit_core.phases.p3_automated_triage.nft_scan import find_nft_issues
-from audit_core.phases.p3_automated_triage.signature_replay import (
-    find_signature_issues,
+from audit_core.phases.p3_automated_triage.fp_classification import (
+    classify_context_fp,
+    classify_static_fp,
 )
+from audit_core.phases.p3_automated_triage.nft_scan import find_nft_issues
 from audit_core.phases.p3_automated_triage.rounding_scan import (
     find_precision_shapes,
 )
-from audit_core.phases.p3_automated_triage.token_standard_scan import (
-    _has_modifier_gate,
+from audit_core.phases.p3_automated_triage.signature_replay import (
+    find_signature_issues,
 )
 from audit_core.phases.p3_automated_triage.token_assumptions import (
     find_token_issues,
 )
-from audit_core.phases.p3_automated_triage.vyper_scan import _uses_nonreentrant
+from audit_core.phases.p3_automated_triage.token_standard_scan import (
+    _has_modifier_gate,
+)
+from audit_core.phases.p3_automated_triage.transient_scan import (
+    find_transient_issues,
+)
 from audit_core.phases.p3_automated_triage.validation_scan import (
     find_validation_issues,
 )
@@ -29,13 +35,7 @@ from audit_core.phases.p3_automated_triage.vrf_scan import (
     _tracks_single_request,
     find_vrf_issues,
 )
-from audit_core.phases.p3_automated_triage.transient_scan import (
-    find_transient_issues,
-)
-from audit_core.phases.p3_automated_triage.fp_classification import (
-    classify_static_fp,
-    classify_context_fp,
-)
+from audit_core.phases.p3_automated_triage.vyper_scan import _uses_nonreentrant
 
 
 def _shapes(fn, src):

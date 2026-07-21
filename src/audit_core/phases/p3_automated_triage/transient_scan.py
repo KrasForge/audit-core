@@ -216,7 +216,11 @@ def find_transient_issues(sources: list[tuple[str, str]]) -> list[TransientIssue
             if value == "0"
         }
 
-        def _cleared_for(off: int) -> set[str]:
+        def _cleared_for(
+            off: int,
+            contract_spans: list[tuple[int, int, set[str]]] = contract_spans,
+            file_cleared: set[str] = file_cleared,
+        ) -> set[str]:
             for start, end, cleared in contract_spans:
                 if start <= off <= end:
                     return cleared

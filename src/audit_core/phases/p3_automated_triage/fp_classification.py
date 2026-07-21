@@ -18,16 +18,16 @@ import re
 from pathlib import Path
 
 from audit_core import chains
-from audit_core.phases.p3_automated_triage.triage_output import (
-    _as_list,
-    _coerce_fields,
-)
 from audit_core.models import (
     ConfirmedLead,
     DismissedItem,
     ExtraReviewTarget,
     SuspiciousItem,
     Triage,
+)
+from audit_core.phases.p3_automated_triage.triage_output import (
+    _as_list,
+    _coerce_fields,
 )
 from audit_core.runner import log, save_raw
 

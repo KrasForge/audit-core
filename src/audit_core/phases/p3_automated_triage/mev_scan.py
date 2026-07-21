@@ -11,7 +11,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from ._solparse import line_of as _line_of, strip_noncode
+from ._solparse import line_of as _line_of
+from ._solparse import strip_noncode
 
 # Router / AMM calls that carry a minimum-out and a deadline.
 _SWAP_RE = re.compile(

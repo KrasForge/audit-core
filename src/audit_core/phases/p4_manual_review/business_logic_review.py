@@ -101,7 +101,7 @@ def _invariant_items(invariants: dict) -> list[SpecConformanceItem]:
     return items
 
 
-def _drift_items(spec_drift: list) -> list[SpecConformanceItem]:
+def _drift_items(spec_drift: object) -> list[SpecConformanceItem]:
     items: list[SpecConformanceItem] = []
     for d in _as_list(spec_drift):
         if not isinstance(d, dict):
@@ -127,7 +127,7 @@ def _drift_items(spec_drift: list) -> list[SpecConformanceItem]:
     return items
 
 
-def _threat_drift_items(spec_drift_findings: list) -> list[SpecConformanceItem]:
+def _threat_drift_items(spec_drift_findings: object) -> list[SpecConformanceItem]:
     """Adapt threat-model ``specDriftFindings[]`` to conformance items.
 
     ``SpecDriftFinding`` uses ``layer``/``expected``/``actual``/``severity``
@@ -347,7 +347,7 @@ def _layer_missing(layer: object, haystack: str) -> bool:
     return False
 
 
-def _flow_items(flow_specs: list, source: str) -> list[SpecConformanceItem]:
+def _flow_items(flow_specs: object, source: str) -> list[SpecConformanceItem]:
     """Emit one enforced/unenforced conformance item per reconstructed flow.
 
     Degrades cleanly: with no source to diff against (``source`` empty) or no

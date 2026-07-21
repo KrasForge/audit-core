@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import cast
 
 from audit_core.models import (
     AttackTree,
@@ -137,7 +138,7 @@ def run_threagile(
                 if not isinstance(risk, dict):
                     continue  # off-shape entry (scalar / null) — skip, don't crash
                 clusters.append(RiskCluster(
-                    name=risk.get("title", risk.get("id", "")),
+                    name=cast("str", risk.get("title", risk.get("id", ""))),
                     description=risk.get("description", ""),
                     risks=[risk.get("severity", "")],
                     relatedBoundaries=[risk.get("most_relevant_technical_asset", "")],
@@ -448,9 +449,9 @@ def run_stride_gpt(
                 if not isinstance(t, dict):
                     continue  # off-shape entry (scalar / null) — skip, don't crash
                 clusters.append(RiskCluster(
-                    name=t.get("title", t.get("threat", "")),
+                    name=cast("str", t.get("title", t.get("threat", ""))),
                     description=t.get("description", ""),
-                    risks=[t.get("category", t.get("stride_category", ""))],
+                    risks=[cast("str", t.get("category", t.get("stride_category", "")))],
                     relatedBoundaries=[t.get("component", "")],
                 ))
         except (json.JSONDecodeError, OSError, UnicodeDecodeError, AttributeError, TypeError):

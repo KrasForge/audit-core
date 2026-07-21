@@ -842,8 +842,9 @@ def aggregate_coverage_gaps(
             reverse=True,
         )
         for item in suspicious:
-            label = item.get("title", item.get("detector", str(item)))
-            if isinstance(label, str):
+            raw_label = item.get("title", item.get("detector", str(item)))
+            if isinstance(raw_label, str):
+                label = raw_label
                 cat = _as_str(item.get("category"))
                 if cat:
                     label = f"{label} [{cat}]"
