@@ -1,0 +1,34 @@
+// Declarative cross-phase correlation / triage-promotion policy (#1987).
+//
+// The imperative policy in p3/cross_referencing.py (match_risk_cluster,
+// match_hypothesis, always/never-promote detector sets, cross_reference_item)
+// is a multi-way join over findings ⋈ threat-model expressed in Python control
+// flow. This ruleset encodes the promotion/dismissal decision declaratively, so
+// the policy is editable data and every promotion carries its derivation (why it
+// was promoted — a high-signal detector, or a matched threat-model edge).
+//
+// Facts (extracted in Python from findings + threat-model.json):
+//   finding(Id, File, Detector)
+//   always_promote_detector(Detector)   // p3 _HIGH_SIGNAL_DETECTORS
+//   never_promote_detector(Detector)    // p3 _NEVER_PROMOTE_DETECTORS
+//   threat_review_lane(File)            // a file in a p2 review lane / review queue
+//   risk_cluster_file(File)             // a file named by a p2 risk cluster
+//
+// Derived:
+//   promote(Id) / needs_review(Id) / blocked(Id)
+
+// A finding from a never-promote detector (Slither's benign/events reentrancy
+// variants) is blocked regardless of any threat-model match.
+blocked(F) :- finding(F, _, D), never_promote_detector(D).
+
+// A finding whose file is in a review lane or a risk cluster is in threat scope.
+in_threat_scope(F) :- finding(F, File, _), threat_review_lane(File).
+in_threat_scope(F) :- finding(F, File, _), risk_cluster_file(File).
+
+// Promote a high-signal detector's finding anywhere (near-zero FP), unless blocked.
+promote(F) :- finding(F, _, D), always_promote_detector(D), not blocked(F).
+// Promote an in-threat-scope finding, unless blocked.
+promote(F) :- in_threat_scope(F), not blocked(F).
+
+// Everything else that is neither promoted nor blocked is queued for manual review.
+needs_review(F) :- finding(F, _, _), not promote(F), not blocked(F).
