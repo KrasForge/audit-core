@@ -135,7 +135,7 @@ def test_all_tools_registered() -> None:
         "business_logic_review",
         "test_results",
         "exploit_prep", "exploit_validation", "validated_findings",
-        "economic_modeling", "exploit_chains",
+        "economic_modeling", "exploit_chains", "optimal_exploit_chains",
         "profitability_ledger",
         "economic_attack_paths",
         "prepare_author_fields",

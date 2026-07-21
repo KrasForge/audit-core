@@ -3939,6 +3939,37 @@ async def exploit_chains(
     return await _write_and_return(p6 / "exploit-chains.json", result, ctx)
 
 
+@mcp.tool()
+async def optimal_exploit_chains(
+    repo: str,
+    output_dir: str | None = None,
+    max_steps: int = 6,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 6.7 — Impact-optimal exploit-chain composition via clingo ASP.
+
+    Models each validated finding as a capability-transforming action
+    (requires/provides extracted with the same state-token machinery as the
+    heuristic chainer) and lets clingo find the impact-maximal, capability-valid
+    chain under an explicit objective — every step after the first must consume a
+    capability an earlier step produced, so unrelated low-signal findings are
+    pruned rather than padded in (#1976). No-ops with a skippedReason when clingo
+    is absent. Writes p6_exploit_development/optimal-exploit-chains.json. (#2011)
+    """
+    from audit_core.phases.p6_exploit_development.exploit_chain_asp import (
+        run_optimal_exploit_chains,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p6 = o / "p6_exploit_development"
+    validated = _upstream(o, "p6_exploit_development", "validated-findings.json")
+    candidates = _upstream(o, "p6_exploit_development", "exploit-prep.json")
+    result = run_optimal_exploit_chains(
+        validated or None, candidates=candidates or None, max_steps=max_steps)
+    return await _write_and_return(
+        p6 / "optimal-exploit-chains.json", result.to_dict(), ctx)
+
+
 # ── Phase 7 Tools ──────────────────────────────────────────────────────
 
 

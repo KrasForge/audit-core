@@ -80,6 +80,7 @@ class TestRegistry:
             "business-logic-review.json",
             "test-prep.json", "invariant-derivation.json",
             "correlation.json", "taint.json",
+            "optimal-exploit-chains.json",
             "test-workspace.json", "test-results.json",
             "mutation-results.json", "gas-dos.json", "fork-testing.json",
             "incentive-simulation.json",

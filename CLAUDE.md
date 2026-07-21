@@ -10,7 +10,7 @@ focuses on how to *use* audit-core from Claude Code.
 fingerprinting → threat-modeling → triage → manual review → dynamic analysis →
 exploit dev → severity → reporting → remediation → monitoring). It wraps 30+
 external tools and exposes the whole pipeline two ways: a CLI (`audit-core`) and
-an **MCP server** (`audit-core-mcp`, 208 tools) designed to be driven by an
+an **MCP server** (`audit-core-mcp`, 209 tools) designed to be driven by an
 LLM agent — i.e. Claude Code. The framework itself makes no LLM API calls; *you*
 are the reasoning layer that sequences the tools and interprets the artifacts.
 
@@ -107,8 +107,8 @@ slash commands intentionally name only the load-bearing tools.
 
 ## Working with the tool surface
 
-- **208 MCP tools + 210 core CLI subcommands** (plus per-ecosystem pack
-  subcommands; 363 counting packs). Pick the *phase* by where you are, then within
+- **209 MCP tools + 211 core CLI subcommands** (plus per-ecosystem pack
+  subcommands; 364 counting packs). Pick the *phase* by where you are, then within
   that phase run the **full applicable surface** — don't hand-pick a favourite few.
   Every source-level detector is a `*_scan` MCP tool / `*-scan` CLI subcommand
   that folds into `p3_automated_triage/static-analysis.json`; `scan_all` runs

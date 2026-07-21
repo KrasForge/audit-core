@@ -3305,6 +3305,32 @@ def _render_exploit_chains(d: dict) -> str:
     return "\n".join(parts)
 
 
+def _render_optimal_exploit_chains(d: dict) -> str:
+    """Render optimal-exploit-chains.json (#2011)."""
+    parts: list[str] = [_h1("Optimal Exploit-Chain Composition (ASP / clingo)")]
+    parts.append(_kv("Status", d.get("status", "")))
+    parts.append(_kv("Solver", d.get("solver", "")))
+    if d.get("skippedReason"):
+        parts.append(_kv("Skipped", d["skippedReason"]))
+    parts.append(_kv("Findings considered", d.get("findingsConsidered", 0)))
+    parts.append(_kv("Objective (escalation impact)", d.get("objectiveImpact", 0)))
+
+    for chain in d.get("chains", []) or []:
+        parts.append(_h2(
+            f"{chain.get('id', '')} — {chain.get('title', '')} "
+            f"[{chain.get('combinedSeverity', '')}]"))
+        if chain.get("rationale"):
+            parts.append(f"_{chain['rationale']}_")
+        parts.append(_table(
+            ["#", "Role", "Finding", "Classification", "Precondition", "Postcondition"],
+            [[str(s.get("order", "")), s.get("role", ""), s.get("findingId", ""),
+              s.get("classification", ""), s.get("precondition", ""),
+              s.get("postcondition", "")] for s in chain.get("steps", [])],
+        ))
+    parts.append(_notes(d))
+    return "\n".join(x for x in parts if x)
+
+
 def _render_profitability_ledger(d: dict) -> str:
     entries = d.get("entries", []) or []
     unit = d.get("unit", "USD")
@@ -3839,6 +3865,7 @@ _RENDERERS: dict[str, Callable[[dict], str]] = {
     "validated-findings.json": _render_validated_findings,
     "economic-modeling.json": _render_economic_modeling,
     "exploit-chains.json": _render_exploit_chains,
+    "optimal-exploit-chains.json": _render_optimal_exploit_chains,
     "profitability-ledger.json": _render_profitability_ledger,
     "economic-attack-paths.json": _render_economic_attack_paths,
     "author-field-tasks.json": _render_author_field_tasks,

@@ -3332,6 +3332,25 @@ class ExploitChains(_Artefact):
     notes: str = ""
 
 
+@dataclass
+class OptimalExploitChains(_Artefact):
+    """Impact-optimal exploit chain(s) composed by the clingo ASP solver (#2011).
+
+    The heuristic ``ExploitChains`` enumerates and ranks; this carries the
+    *optimal* chain(s) under an explicit objective (maximise escalation impact,
+    then minimise steps), each a reused :class:`ExploitChain`.
+    """
+
+    status: str = "run"                            # run | skipped
+    solver: str = "clingo"
+    # Set (status="skipped") when clingo is absent — graceful degradation.
+    skippedReason: str = ""
+    chains: list[ExploitChain] = field(default_factory=list)
+    objectiveImpact: int = 0                        # best total escalation weight
+    findingsConsidered: int = 0
+    notes: str = ""
+
+
 # ── Phase 6.3 — Profitability Ledger (incentive-to-exploit) ──────────────
 #
 # A large fraction of class-22 (and 4.16) economic gaps are undecidable only
