@@ -28,7 +28,7 @@ the external data-source servers, pre-gating) are covered in
 
 ## Managing the surface
 
-205 tools is far more than any one phase needs. Three controls keep an
+206 tools is far more than any one phase needs. Three controls keep an
 agent-driven, multi-phase run lean; they are the token-economy rationale for the
 whole surface and are documented in full in the [tool surface](tool-surface.md).
 
@@ -272,7 +272,7 @@ tools. The `prepare_*` / `apply_*` pair implements the propose-then-commit flow:
 | `add_untested_invariant` | 4C — Record an untested invariant → `untested-invariants.json` |
 | `promote_to_exploit_candidate` | 4C — Promote a finding to exploit candidate → `exploit-candidates.json` |
 
-### `p5` — Dynamic analysis (13)
+### `p5` — Dynamic analysis (15)
 
 `p5_dynamic_analysis/` — turn invariants into runnable fuzz/formal/mutation
 harnesses and drive them. The `5B` cluster wraps the formal/symbolic tools; each
@@ -282,6 +282,7 @@ no-ops with a `skippedReason` when its binary is absent.
 |---|---|
 | `test_prep` | 5A — Existing-suite analysis, invariant discovery, differential scaffolds |
 | `test_workspace` | 5B — Handler scaffolds, fuzz campaigns, adversarial mocks |
+| `derive_invariants` | 5 — Derive ranked candidate invariants + harness skeletons from the taxonomy rules (`invariant-derivation.json`) |
 | `gen_invariants` | 5B — Generate a runnable Foundry invariant suite for the protocol |
 | `halmos_check` | 5B — Generate and run Halmos symbolic property tests |
 | `smtcheck` | 5B — Run solc's built-in SMTChecker (CHC / BMC) over the sources |
@@ -381,7 +382,7 @@ call the same orchestrator function, so a result is identical whichever way you
 drive it. The two surfaces are held in lockstep by parity guard tests that
 recompute both registries and fail CI if a `*_scan` MCP tool lacks its `*-scan`
 CLI subcommand (or vice versa), and by the count guards that pin the
-`205 MCP tools` / `207 CLI subcommands` headline numbers. See the
+`206 MCP tools` / `208 CLI subcommands` headline numbers. See the
 [CLI reference](cli-reference.md) for the subcommand twins and their flags, and
 the [tool surface](tool-surface.md) for the registration tables behind the
 guarantee.

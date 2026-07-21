@@ -3674,6 +3674,51 @@ def _render_skeleton(d: dict) -> str:
     return header + str(d.get("skeleton", "")) + "\n```\n"
 
 
+def _render_invariant_derivation(d: dict) -> str:
+    """Render invariant-derivation.json (#1986)."""
+    out = [_h1("Invariant / Harness Derivation")]
+    status = d.get("status", "")
+    out.append(_kv("Status", status))
+    out.append(_kv("Ruleset", d.get("rulesetVersion", "")))
+    out.append(_kv("Fact sources", ", ".join(d.get("factSources") or [])))
+    out.append(_kv("Facts extracted", d.get("factsExtracted", 0)))
+    out.append(_kv("Contracts", ", ".join(d.get("contractsAnalyzed") or [])))
+    out.append(_kv("Machine-checkable", d.get("machineCheckableCount", 0)))
+    out.append(_kv("Descriptive", d.get("descriptiveCount", 0)))
+
+    invs = d.get("candidateInvariants") or []
+    out.append(_h2("Candidate invariants (ranked)"))
+    rows = [
+        [
+            str(i.get("severity", "")),
+            i.get("contract", ""),
+            i.get("id", ""),
+            i.get("family", ""),
+            "✓" if i.get("machineCheckable") else "",
+            i.get("expression") or i.get("description", ""),
+            "; ".join(i.get("preconditions") or []),
+        ]
+        for i in invs
+    ]
+    out.append(_table(
+        ["Sev", "Contract", "Template", "Family", "MC", "Expression / description",
+         "Preconditions (why)"],
+        rows,
+    ))
+
+    harnesses = d.get("candidateHarnesses") or []
+    out.append(_h2("Candidate harness skeletons"))
+    out.append(_table(
+        ["Contract", "Skeleton", "Engine", "Rationale"],
+        [[h.get("contract", ""), h.get("skeleton", ""), h.get("engine", ""),
+          h.get("rationale", "")] for h in harnesses],
+    ))
+    if d.get("notes"):
+        out.append(_h2("Notes"))
+        out.append(d["notes"])
+    return "\n".join(x for x in out if x) + "\n"
+
+
 _RENDERERS: dict[str, Callable[[dict], str]] = {
     # Phase 0
     "scope.json": _render_scope,
@@ -3730,6 +3775,7 @@ _RENDERERS: dict[str, Callable[[dict], str]] = {
     "untested-invariants.json": _render_untested_invariants,
     # Phase 5
     "test-prep.json": _render_test_prep,
+    "invariant-derivation.json": _render_invariant_derivation,
     "test-workspace.json": _render_test_workspace,
     "test-results.json": _render_test_results,
     "mutation-results.json": _render_mutation_results,

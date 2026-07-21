@@ -4,9 +4,10 @@
 
 Call `set_phase("p5")` first. **Run every tool below whose precondition the target meets** — route by what p1 fingerprinting and the p2 threat model found (protocol category, ERCs, upgrade model, cross-chain/bridge surface, oracle/AMM usage). A tool is left unrun only when it is genuinely **N/A** for the target (record why) or its external binary is **absent** (it no-ops with a `skippedReason`). Close the phase by reconciling **run / N/A / skipped**. Lead: `dynamic-analyst` · command: `/dynamic`.
 
-## MCP tools (14)
+## MCP tools (15)
 
 - [ ] `certora_prep` — Phase 5B — Scaffold a Certora CVL spec + conf and run the prover.
+- [ ] `derive_invariants` — Phase 5 — Derive ranked candidate invariants + harness skeletons from the taxonomy.
 - [ ] `fork_test` — Phase 5.2 — Fork testing.
 - [ ] `formal_verify` — Phase 5B — Run the available EVM formal tools and merge one verdict.
 - [ ] `gas_dos_test` — Phase 5.11 — Dynamic gas & DoS testing.

@@ -13,7 +13,7 @@ and the [phases](phases.md) playbook.
 - Each artifact is a typed dataclass in `src/audit_core/models.py` that inherits the shared
   `_Artefact` mixin (uniform `to_dict()` via `dataclasses.asdict`). Nested elements
   (`Actor`, `InvariantEntry`, `Finding`, …) are their own dataclasses — this reference
-  covers the **106 top-level `_Artefact` classes**; open `models.py` for element schemas.
+  covers the **107 top-level `_Artefact` classes**; open `models.py` for element schemas.
 - Every field carries a default, so a producer can emit a partial artifact and a consumer
   still deserialises through the dataclass (`artifact_io.load_artifact`). `validate` checks
   each artifact against its golden template shape and verifies cross-phase id-joins resolve
@@ -488,6 +488,15 @@ Existing-suite results, discovered invariants, differential scaffolds.
 | `existingSuiteResults` | `ExistingSuiteResults` | Baseline run |
 | `discoveredInvariants` | `list[DiscoveredInvariant]` | Candidate properties |
 | `differentialScaffolds` | `list[DifferentialScaffold]` | Diff-test stubs |
+
+### `invariant-derivation.json` — `InvariantDerivation`
+Taxonomy → invariant/harness derivation (#1986): ranked candidate invariants — each with its taxonomy family, a severity weight, and the preconditions that fired (why-provenance) — plus the harness skeletons to scaffold.
+
+| Field | Type | Notes |
+|---|---|---|
+| `candidateInvariants` | `list[DerivedInvariant]` | Ranked; machine-checkable ones carry a compiling expression |
+| `candidateHarnesses` | `list[DerivedHarness]` | Foundry invariant-fuzz / Echidna / two-instance-relay |
+| `factSources` | `list[str]` | Which inputs contributed facts (source / fingerprint / value-flow) |
 
 ### `test-workspace.json` — `SuiteWorkspace`
 Handler scaffolds, fuzz campaigns, adversarial mocks, triaged invariants.

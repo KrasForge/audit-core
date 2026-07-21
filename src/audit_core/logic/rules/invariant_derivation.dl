@@ -1,0 +1,84 @@
+// Taxonomy -> invariant/harness derivation rules (#1986).
+//
+// The bug taxonomy (docs/bug-taxonomy.md) is implicitly relational:
+//   bug family -> preconditions (contract features) -> applicable invariants
+//   -> harness skeleton.
+// This ruleset makes that mapping declarative. Facts about a target are
+// extracted in Python (invariant_derivation.extract_facts) from the source and
+// the p1 artefacts; these rules decide *which* invariant templates apply, with
+// their taxonomy family and a severity weight, plus which harness skeletons to
+// scaffold. The concrete Solidity expression for a machine-checkable template is
+// bound in Python from the vetted p5 invariant_library, so nothing here can emit
+// an uncompilable assertion.
+//
+// candidate_invariant(Contract, TemplateId, Family, Severity)
+// candidate_harness(Contract, Skeleton, Engine)
+//
+// Adding a bug family = adding rules here, not editing Python control flow.
+
+// ── protocol-type lattice ───────────────────────────────────────────────────
+is_vault(C) :- is_erc4626(C).
+is_vault(C) :- is_vault_strategy(C).
+
+lending_supply(C) :- has_getter(C, "totalSupply").
+lending_supply(C) :- has_getter(C, "getCash").
+lending_borrow(C) :- has_getter(C, "totalBorrows").
+lending_borrow(C) :- has_getter(C, "totalBorrow").
+
+// ── accounting family (DASP-10, the DeFi heart) ─────────────────────────────
+// Getter-gated templates: when the rule fires the target exposes the getters the
+// expression needs, so the bound assertion compiles.
+candidate_invariant(C, "erc4626_share_solvency", "accounting", 9) :-
+    is_erc4626(C), has_getter(C, "convertToAssets"), has_getter(C, "totalAssets"),
+    has_getter(C, "totalSupply").
+
+candidate_invariant(C, "erc4626_no_free_value", "accounting", 8) :-
+    is_erc4626(C), has_getter(C, "convertToShares"), has_getter(C, "convertToAssets").
+
+candidate_invariant(C, "erc20_balance_within_supply", "accounting", 6) :-
+    is_erc20(C), has_getter(C, "balanceOf"), has_getter(C, "totalSupply"),
+    not is_vetoken(C).
+
+candidate_invariant(C, "amm_constant_product", "accounting", 8) :-
+    is_amm(C), has_getter(C, "reserve0"), has_getter(C, "reserve1"),
+    has_getter(C, "kLast").
+
+candidate_invariant(C, "lending_borrows_le_supply", "accounting", 8) :-
+    is_lending(C), lending_supply(C), lending_borrow(C).
+
+// Protocol-type-gated templates: machine-checkable when the invariant_library
+// binds an expression (its getter scoping is met), else surfaced as a descriptive
+// fuzzing target — either way ranked and provenance-backed.
+candidate_invariant(C, "restaking_exchange_rate_positive", "accounting", 8) :- is_restaking(C).
+candidate_invariant(C, "yield_sy_exchange_rate_positive", "accounting", 7) :- is_yield_tokenization(C).
+candidate_invariant(C, "psm_swap_fee_within_bounds", "accounting", 7) :- is_psm(C).
+candidate_invariant(C, "vaultstrategy_price_per_share_positive", "accounting", 8) :- is_vault_strategy(C).
+candidate_invariant(C, "vetoken_lock_conservation", "accounting", 7) :- is_vetoken(C).
+candidate_invariant(C, "router_no_leftover_native", "mev", 6) :- is_router(C).
+
+// ── negative-space / precondition-driven templates (rule-only, descriptive) ──
+// A first-depositor share-inflation target: a vault with no virtual-shares/offset
+// defence. The absence of a mechanism is expressed with negation-as-failure.
+candidate_invariant(C, "vault_inflation_first_depositor", "accounting", 9) :-
+    is_vault(C), not has_virtual_shares(C).
+
+// A vault taking a fee-on-transfer asset can break share-price monotonicity.
+candidate_invariant(C, "share_price_monotone", "accounting", 8) :-
+    is_vault(C), has_fee_on_transfer_asset(C).
+
+// ── oracle / upgrade / cross-chain families ─────────────────────────────────
+candidate_invariant(C, "oracle_price_bounds", "oracle", 8) :- uses_oracle(C, _).
+
+candidate_invariant(C, "upgrade_storage_layout_stable", "upgradeability", 7) :-
+    is_upgradeable(C).
+
+candidate_invariant(C, "cross_chain_value_conservation", "cross-chain", 9) :-
+    is_cross_chain(C).
+
+// ── harness skeletons ───────────────────────────────────────────────────────
+// A Foundry invariant-fuzz baseline whenever there is any candidate invariant.
+candidate_harness(C, "invariant-fuzz", "foundry") :- candidate_invariant(C, _, _, _).
+// Echidna/Medusa property fuzzing for the accounting-heavy targets.
+candidate_harness(C, "echidna", "echidna") :- candidate_invariant(C, _, "accounting", _).
+// The two-instance adversarial relay harness (#1977) for cross-chain targets.
+candidate_harness(C, "two-instance-relay", "foundry") :- is_cross_chain(C).

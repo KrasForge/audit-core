@@ -1,0 +1,331 @@
+"""Phase 5 — Taxonomy → invariant/harness derivation engine (#1986).
+
+The bug taxonomy (docs/bug-taxonomy.md) is implicitly relational: *bug family →
+preconditions (contract features) → applicable invariants → harness skeleton*.
+This module makes that mapping declarative. It extracts **facts** about a target
+(protocol type, exposed getters, risk features) from the source and the p1
+artefacts, runs the editable **rules** in ``logic/rules/invariant_derivation.dl``
+over them, and emits a **ranked** list of candidate invariants (each with its
+taxonomy family, a severity weight, and the preconditions that fired — #1989) plus
+the harness skeletons to scaffold.
+
+The concrete Solidity expression for a machine-checkable template is bound from
+the vetted p5 :mod:`invariant_library`, so a candidate is only ``machineCheckable``
+when a real, compiling assertion exists; everything else is a ranked descriptive
+fuzzing target. That closes the loop with ``gen_invariants`` (which can read the
+machine-checkable expressions straight into a runnable suite) instead of leaving
+a review-me stub.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Callable
+from pathlib import Path
+
+from audit_core.logic import Datalog
+from audit_core.logic.datalog import Const, Derivation
+from audit_core.logic.rules import load as load_ruleset
+from audit_core.models import (
+    DerivedHarness,
+    DerivedInvariant,
+    InvariantDerivation,
+)
+from audit_core.phases.p5_dynamic_analysis.invariant_harness import _primary_contract
+from audit_core.phases.p5_dynamic_analysis.invariant_library import (
+    _has,
+    _has_getter,
+    _is_amm,
+    _is_erc20,
+    _is_erc4626,
+    _is_lending,
+    _is_psm,
+    _is_restaking,
+    _is_router,
+    _is_vault_strategy,
+    _is_vetoken,
+    _is_yield_tokenization,
+    library_invariants,
+)
+
+RULESET = "invariant_derivation"
+RULESET_VERSION = "invariant_derivation/v1"
+
+# Getters the templates' expressions reference; a ``has_getter`` fact is emitted
+# for each that the target actually exposes (checked with the library's
+# signature-aware ``_has_getter``, not a loose textual match).
+_GETTERS = (
+    "convertToAssets", "convertToShares", "totalAssets", "totalSupply", "balanceOf",
+    "reserve0", "reserve1", "kLast", "totalBorrows", "totalBorrow", "getCash",
+)
+
+# Protocol-type classifiers reused from the invariant library, so the derivation's
+# preconditions and the library's expression gating stay consistent.
+_TYPE_CLASSIFIERS: tuple[tuple[str, Callable[[str], bool]], ...] = (
+    ("is_erc20", _is_erc20),
+    ("is_erc4626", _is_erc4626),
+    ("is_amm", _is_amm),
+    ("is_lending", _is_lending),
+    ("is_vault_strategy", _is_vault_strategy),
+    ("is_restaking", _is_restaking),
+    ("is_router", _is_router),
+    ("is_psm", _is_psm),
+    ("is_vetoken", _is_vetoken),
+    ("is_yield_tokenization", _is_yield_tokenization),
+)
+
+# Fallback descriptions for descriptive (rule-only) templates and for a
+# machine-checkable template whose library expression was not bound on this target.
+_DESCRIPTIONS: dict[str, str] = {
+    "vault_inflation_first_depositor": (
+        "no virtual-shares / decimals-offset defence — a first depositor can "
+        "donate to inflate the share price and steal later deposits; fuzz a "
+        "deposit-after-donation sequence and assert no depositor loses value"),
+    "share_price_monotone": (
+        "the vault takes a fee-on-transfer asset — assert the share price does not "
+        "decrease across a deposit/withdraw that receives fewer tokens than sent"),
+    "oracle_price_bounds": (
+        "a consumed price must be bounded and fresh — assert staleness, min/max, "
+        "and non-zero on every oracle read"),
+    "upgrade_storage_layout_stable": (
+        "an upgradeable contract — assert the storage layout is append-only across "
+        "the upgrade (no slot collision / gap exhaustion)"),
+    "cross_chain_value_conservation": (
+        "value crosses a domain boundary — assert Σ(value) is conserved across "
+        "instances and no message replays (drive with the two-instance relay "
+        "harness, #1977)"),
+    "restaking_exchange_rate_positive":
+        "the restaking exchange rate never collapses to zero",
+    "yield_sy_exchange_rate_positive":
+        "the standardized-yield exchange rate never collapses to zero",
+    "psm_swap_fee_within_bounds": "the PSM swap fee never exceeds 100% (WAD)",
+    "vaultstrategy_price_per_share_positive":
+        "price per share never collapses to zero under a loss-free report",
+    "vetoken_lock_conservation":
+        "a re-lock / extend mints no voting power beyond the deposit",
+    "router_no_leftover_native": "the router holds no native ETH at rest",
+}
+
+_SKIP_PATH_RE = re.compile(r"(?:^|/)(?:test|tests|mock|mocks|script|scripts)/|\.t\.sol$|\.s\.sol$",
+                           re.IGNORECASE)
+
+_ORACLE_CHAINLINK_RE = re.compile(
+    r"AggregatorV3Interface|latestRoundData|chainlink", re.IGNORECASE)
+_ORACLE_GENERIC_RE = re.compile(
+    r"\bIPriceOracle\b|\bIPriceFeed\b|\bgetPrice\b|\boracle\b", re.IGNORECASE)
+_CROSS_CHAIN_RE = re.compile(
+    r"_lzReceive|\blzReceive\b|\bOApp\b|ILayerZeroEndpoint|ccipReceive|IRouterClient|"
+    r"xDomainMessageSender|IMessageRecipient|nonblockingLzReceive|\b_ccipReceive\b")
+_UPGRADEABLE_RE = re.compile(
+    r"UUPSUpgradeable|Initializable|_disableInitializers|ERC1967|TransparentUpgradeable|"
+    r"\b__gap\b")
+_VIRTUAL_SHARES_RE = re.compile(
+    r"_decimalsOffset|virtualShares|DECIMALS_OFFSET|_initialConvertToShares")
+
+
+def _fmt_const(v: Const) -> str:
+    return f'"{v}"' if isinstance(v, str) else str(v)
+
+
+def _fmt_fact(pred: str, args: tuple[Const, ...]) -> str:
+    return f"{pred}({', '.join(_fmt_const(a) for a in args)})"
+
+
+def _upgradeable_from_fingerprint(fingerprint: dict) -> bool:
+    model = str(fingerprint.get("upgradeModel", "")).strip().lower()
+    return bool(model) and model not in ("none", "immutable", "non-upgradeable", "n/a")
+
+
+def _cross_chain_from_fingerprint(fingerprint: dict) -> bool:
+    category = str(fingerprint.get("category", "")).lower()
+    if "cross-chain" in category or "bridge" in category or "l2" in category:
+        return True
+    chains = fingerprint.get("chains")
+    return isinstance(chains, list) and len(chains) > 1
+
+
+def extract_facts(
+    sources: list[tuple[str, str]],
+    fingerprint: dict | None = None,
+    value_flow: dict | None = None,
+) -> tuple[list[tuple[str, tuple[Const, ...]]], list[str], list[str]]:
+    """Extract Datalog facts about the target from source + the p1 artefacts.
+
+    Returns ``(facts, factSources, contracts)``. Facts are mostly source-driven
+    (per-contract precise) so the tool works on a bare repo; the artefacts, when
+    present, corroborate the risk features (fee-on-transfer, upgradeable,
+    cross-chain). ``factSources`` records which inputs contributed — "empty ≠
+    clean" provenance.
+    """
+    fingerprint = fingerprint or {}
+    value_flow = value_flow or {}
+    fee_on_transfer_repo = bool(
+        (value_flow.get("tokenSurface") or {}).get("feeOnTransfer"))
+    upgradeable_repo = _upgradeable_from_fingerprint(fingerprint)
+    cross_chain_repo = _cross_chain_from_fingerprint(fingerprint)
+
+    facts: list[tuple[str, tuple[Const, ...]]] = []
+    contracts: list[str] = []
+    sources_used = ["source"]
+    if fingerprint:
+        sources_used.append("fingerprint")
+    if value_flow:
+        sources_used.append("value-flow")
+
+    for path, text in sources:
+        if _SKIP_PATH_RE.search(path):
+            continue
+        contract = _primary_contract(text, Path(path).stem)
+        if not contract:
+            continue
+        types = {name for name, fn in _TYPE_CLASSIFIERS if fn(text)}
+        if not types and not _CROSS_CHAIN_RE.search(text) and not _ORACLE_CHAINLINK_RE.search(text):
+            continue  # nothing interesting on this contract
+        contracts.append(contract)
+        for name in sorted(types):
+            facts.append((name, (contract,)))
+        for g in _GETTERS:
+            if _has_getter(text, g):
+                facts.append(("has_getter", (contract, g)))
+
+        is_vaultish = bool(types & {"is_erc4626", "is_vault_strategy", "is_lending"})
+        if (fee_on_transfer_repo or _has(text, "feeOnTransfer")) and is_vaultish:
+            facts.append(("has_fee_on_transfer_asset", (contract,)))
+        if _VIRTUAL_SHARES_RE.search(text):
+            facts.append(("has_virtual_shares", (contract,)))
+        if _UPGRADEABLE_RE.search(text) or (upgradeable_repo and is_vaultish):
+            facts.append(("is_upgradeable", (contract,)))
+        if _ORACLE_CHAINLINK_RE.search(text):
+            facts.append(("uses_oracle", (contract, "chainlink")))
+        elif _ORACLE_GENERIC_RE.search(text):
+            facts.append(("uses_oracle", (contract, "generic")))
+        if _CROSS_CHAIN_RE.search(text) or cross_chain_repo:
+            facts.append(("is_cross_chain", (contract,)))
+
+    return facts, sources_used, sorted(set(contracts))
+
+
+def _leaf_facts(deriv: Derivation | None) -> list[str]:
+    """The base (EDB) facts at the leaves of a proof tree — the preconditions."""
+    if deriv is None:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def walk(node: Derivation) -> None:
+        if node.rule is None:  # base fact leaf
+            s = _fmt_fact(node.pred, node.args)
+            if s not in seen:
+                seen.add(s)
+                out.append(s)
+            return
+        for p in node.premises:
+            walk(p)
+
+    walk(deriv)
+    return sorted(out)
+
+
+def _expression_for(
+    template_id: str, contract: str, source_by_contract: dict[str, str],
+) -> tuple[str, str, bool]:
+    """Bind ``(expression, description, machineCheckable)`` for a derived template.
+
+    A machine-checkable expression comes from the vetted invariant_library (so it
+    compiles); otherwise the template is a ranked descriptive fuzzing target.
+    """
+    text = source_by_contract.get(contract, "")
+    if text:
+        for inv in library_invariants(text):
+            if inv.id == template_id and inv.expression.strip():
+                return inv.expression, inv.description, True
+    return "", _DESCRIPTIONS.get(template_id, template_id), False
+
+
+def run_invariant_derivation(
+    repo: Path,
+    sources: list[tuple[str, str]],
+    fingerprint: dict | None = None,
+    value_flow: dict | None = None,
+    ruleset_text: str | None = None,
+) -> InvariantDerivation:
+    """Derive ranked candidate invariants + harness skeletons for a target."""
+    facts, sources_used, contracts = extract_facts(sources, fingerprint, value_flow)
+    source_by_contract = {
+        _primary_contract(text, Path(path).stem): text for path, text in sources
+    }
+
+    if not facts:
+        return InvariantDerivation(
+            status="no-target", rulesetVersion=RULESET_VERSION,
+            factSources=sources_used, contractsAnalyzed=contracts,
+            notes="no protocol-typed contracts found to derive invariants for")
+
+    engine = Datalog().add_rules(ruleset_text or load_ruleset(RULESET))
+    for pred, args in facts:
+        engine.add_fact(pred, args)
+    model = engine.run(provenance=True)
+
+    invariants: list[DerivedInvariant] = []
+    for c, tid, family, sev in model.query("candidate_invariant"):
+        contract = str(c)
+        template_id = str(tid)
+        expr, desc, checkable = _expression_for(template_id, contract, source_by_contract)
+        proof = model.why("candidate_invariant", (c, tid, family, sev))
+        invariants.append(DerivedInvariant(
+            id=template_id, contract=contract, family=str(family),
+            severity=int(sev) if isinstance(sev, int) else 0,
+            expression=expr, machineCheckable=checkable, description=desc,
+            preconditions=_leaf_facts(proof),
+        ))
+    # Rank: highest severity first, then family, contract, id — deterministic.
+    invariants.sort(key=lambda i: (-i.severity, i.family, i.contract, i.id))
+
+    harnesses = [
+        DerivedHarness(
+            contract=str(c), skeleton=str(sk), engine=str(eng),
+            rationale=_harness_rationale(str(sk)))
+        for c, sk, eng in model.query("candidate_harness")
+    ]
+    harnesses.sort(key=lambda h: (h.contract, h.skeleton))
+
+    checkable_n = sum(1 for i in invariants if i.machineCheckable)
+    return InvariantDerivation(
+        status="run",
+        rulesetVersion=RULESET_VERSION,
+        factSources=sources_used,
+        factsExtracted=len(facts),
+        contractsAnalyzed=contracts,
+        candidateInvariants=invariants,
+        candidateHarnesses=harnesses,
+        machineCheckableCount=checkable_n,
+        descriptiveCount=len(invariants) - checkable_n,
+        notes="",
+    )
+
+
+def _harness_rationale(skeleton: str) -> str:
+    return {
+        "invariant-fuzz": "Foundry stateful invariant baseline over the derived invariants",
+        "echidna": "Echidna/Medusa property fuzzing for the accounting invariants",
+        "two-instance-relay": (
+            "two-instance adversarial relay harness for the cross-chain conservation "
+            "invariants (#1977)"),
+    }.get(skeleton, "")
+
+
+def derived_invariants_for_target(
+    derivation: dict, target_contract: str,
+) -> list[tuple[str, str, str]]:
+    """Machine-checkable ``(id, expression, description)`` for one target contract.
+
+    Consumed by ``gen_invariants`` to fold the derived assertions into the runnable
+    suite. Only machine-checkable candidates for *target_contract* are returned, so
+    a per-contract ``target.`` expression is never emitted against the wrong deploy.
+    """
+    out: list[tuple[str, str, str]] = []
+    for inv in derivation.get("candidateInvariants") or []:
+        if (inv.get("machineCheckable") and inv.get("contract") == target_contract
+                and (inv.get("expression") or "").strip()):
+            out.append((inv["id"], inv["expression"], inv.get("description", "")))
+    return out
