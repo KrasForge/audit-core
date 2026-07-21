@@ -66,6 +66,7 @@ import re
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from audit_core.logic import Datalog
 from audit_core.models import (
     StaticAnalysis,
     StaticAnalysisFinding,
@@ -399,6 +400,17 @@ _INITIATOR_RATIONALE = (
     "callback runs on attacker-chosen data — require initiator == address(this)")
 
 
+# Shape-1 decision (negation-as-failure) over the inheritance-resolved guard
+# text: a known callback with no caller guard is unauthenticated; a flash-loan
+# callback that has a caller guard but no initiator guard is unverified. The
+# guard text is resolved (modifier/helper/inheritance inlining) below. (#2002)
+_RULES = """
+unauth_callback(CB)       :- callback(CB), not caller_guard(CB).
+unverified_initiator(CB)  :- callback(CB), caller_guard(CB), initiator_cb(CB),
+                             not initiator_guard(CB).
+"""
+
+
 def find_callback_auth_issues(
     sources: list[tuple[str, str]],
 ) -> list[CallbackAuthIssue]:
@@ -435,6 +447,10 @@ def find_callback_auth_issues(
                      if cname is not None else _all_defs(region))
             defs = {**ambient, **local}
             base_line = _line_of(text, body_start)
+            # Resolve each callback's guard text, record facts, let the rules
+            # decide the shape. Guard resolution (inlining) is unchanged.
+            engine = Datalog().add_rules(_RULES)
+            cb_meta: dict[str, tuple[str, int]] = {}
             for name, body, local_line in _func_bodies(region):
                 if name not in _ALL_CBS:
                     continue
@@ -442,15 +458,25 @@ def find_callback_auth_issues(
                 # Inline the applied modifiers' and called helpers' bodies so a
                 # delegated guard reads the same as an inline one.
                 guarded = _guard_text(body, defs)
-                if not _CALLER_GUARD_RE.search(guarded):
+                cb = f"{line}:{name}"
+                engine.add_fact("callback", (cb,))
+                if _CALLER_GUARD_RE.search(guarded):
+                    engine.add_fact("caller_guard", (cb,))
+                if name in _FLASHLOAN_INITIATOR_CBS:
+                    engine.add_fact("initiator_cb", (cb,))
+                if _INITIATOR_GUARD_RE.search(guarded):
+                    engine.add_fact("initiator_guard", (cb,))
+                cb_meta[cb] = (name, line)
+            model = engine.run()
+            for cb, (name, line) in cb_meta.items():
+                if model.contains("unauth_callback", (cb,)):
                     rationale = (
                         _DEX_RATIONALE if name in _DEX_CBS else _FLASHLOAN_RATIONALE
                     ).format(name=name)
                     issues.append(CallbackAuthIssue(
                         "unauthenticated-callback", path, line,
                         f"function {name}", rationale))
-                elif name in _FLASHLOAN_INITIATOR_CBS \
-                        and not _INITIATOR_GUARD_RE.search(guarded):
+                elif model.contains("unverified_initiator", (cb,)):
                     issues.append(CallbackAuthIssue(
                         "unverified-flashloan-initiator", path, line,
                         f"function {name}", _INITIATOR_RATIONALE.format(name=name)))
