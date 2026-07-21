@@ -1,0 +1,25 @@
+// Inter-procedural taint / dataflow rules (#1988).
+//
+// The canonical Datalog win (cf. Doop, Securify): source→sink reachability across
+// call boundaries is a handful of recursive rules instead of a hand-rolled
+// worklist (the shape p3/taint.py implements by hand and no pass yet adopts).
+//
+// Facts (built by the Slither-IR adapter, or supplied directly in tests):
+//   source(V)                      // V is a taint source (a param, a call return)
+//   assign(V, U)                   // V's value derives from U (V := ... U ...)
+//   passes_to(U, Arg, Callee)      // U is passed as the Arg-th argument to Callee
+//   param_of(Callee, Arg, P)       // Callee's Arg-th parameter is variable P
+//   sink(V, Label)                 // V reaching here is a sink of kind Label
+//
+// Derived:
+//   taint(V)        // V may carry attacker-influenced data
+//   flags(V, Label) // a tainted value reaches a sink
+
+taint(V) :- source(V).
+// Local data flow: V derives from a tainted U.
+taint(V) :- assign(V, U), taint(U).
+// Inter-procedural: a tainted argument taints the callee's parameter.
+taint(P) :- passes_to(U, Arg, Callee), taint(U), param_of(Callee, Arg, P).
+
+// A tainted value reaching a sink is a flagged flow.
+flags(V, Label) :- taint(V), sink(V, Label).
