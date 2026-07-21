@@ -590,54 +590,19 @@ def find_diamonds(
     """Find diamond inheritance patterns in a parent→child DAG.
 
     Returns ``[(descendant, sharedAncestor, [path1, path2, ...])]``.
+
+    The shared-ancestor *decision* is a Datalog join — the ``diamond`` relation of
+    ``logic/rules/graph.dl`` (#2016) — so "two distinct parents share ancestor A"
+    lives in the editable ruleset, not hand-rolled control flow. Inheritance
+    lattices are tiny, so the rule engine is the right tool here (unlike the
+    linear-time call-graph SCC/BFS, which stay imperative for scale). Each diamond
+    still carries ≥2 witnessing ``descendant → parent → … → ancestor`` paths.
     """
-    # Build reverse (child → parents) mapping
-    children_of: dict[str, list[str]] = defaultdict(list)
-    for parent, kids in adj.items():
-        for kid in kids:
-            children_of[kid].append(parent)
+    from audit_core.phases.p1_fingerprinting.graph_datalog import (
+        find_diamonds_datalog,
+    )
 
-    diamonds: list[tuple[str, str, list[list[str]]]] = []
-    # For each node with multiple parents, trace ancestors
-    for node in sorted(adj):
-        parents = children_of.get(node, [])
-        if len(parents) < 2:
-            continue
-        # BFS upward from each parent to collect ancestor paths
-        parent_ancestors: dict[str, dict[str, list[list[str]]]] = {}
-        for p in parents:
-            # Collect all ancestors reachable from this parent
-            ancestors: dict[str, list[list[str]]] = {}
-            queue: deque[tuple[str, list[str]]] = deque([(p, [node, p])])
-            visited: set[str] = {p}
-            ancestors[p] = [[node, p]]
-            while queue:
-                current, path = queue.popleft()
-                for grandparent in children_of.get(current, []):
-                    new_path = path + [grandparent]
-                    if grandparent not in ancestors:
-                        ancestors[grandparent] = []
-                    ancestors[grandparent].append(new_path)
-                    if grandparent not in visited:
-                        visited.add(grandparent)
-                        queue.append((grandparent, new_path))
-            parent_ancestors[p] = ancestors
-
-        # Find shared ancestors across different parent branches
-        seen_ancestors: set[str] = set()
-        for i, p1 in enumerate(parents):
-            for p2 in parents[i + 1 :]:
-                shared = set(parent_ancestors[p1]) & set(parent_ancestors[p2])
-                for ancestor in sorted(shared):
-                    if ancestor in seen_ancestors:
-                        continue
-                    seen_ancestors.add(ancestor)
-                    paths = (
-                        parent_ancestors[p1][ancestor]
-                        + parent_ancestors[p2][ancestor]
-                    )
-                    diamonds.append((node, ancestor, paths))
-    return diamonds
+    return find_diamonds_datalog(adj)
 
 
 def cyclomatic_complexity(edges: int, nodes: int, components: int = 1) -> int:

@@ -1,0 +1,38 @@
+// Graph reachability / cycle / diamond relations (#2016).
+//
+// graph_analysis.py hand-rolls the graph algorithms that are native Datalog:
+// transitive closure and cycle detection over the call / inheritance graph. This
+// ruleset expresses them declaratively so reachability is one reusable relation —
+// the shared substrate the state-machine / message-lifecycle rules build on
+// (#2017) — and each derivation carries its facts (why-provenance, #1989).
+//
+// Scope: the *small* graphs (inheritance lattices, state machines, message
+// lifecycles). The linear-time call-graph algorithms (iterative Tarjan SCC, BFS
+// depth, longest-path DP, betweenness centrality) stay in graph_analysis.py:
+// their numeric / ordered / path outputs are not Datalog-expressible, and a
+// transitive-closure over a large call graph is O(V^2) where the hand-rolled
+// versions are O(V+E) (graph_analysis runs a 3000-node SCC stress test). The
+// ADR (docs/adr-001) scopes the pure-Python engine to tiny fact volumes.
+//
+// Facts:
+//   edge(X, Y)   // a directed edge X -> Y (call edge, or inheritance parent->child)
+//   node(N)      // every node (so a parentless node is still reflexively its own ancestor)
+//
+// Derived:
+//   reachable(X, Y)   // Y is reachable from X (transitive closure)
+//   in_cycle(X)       // X lies on a cycle (X reaches itself)
+//   up(N, A)          // A == N, or A is an ancestor of N over reversed edges (reflexive)
+//   diamond(D, A)     // D has two distinct parents that share up-ancestor A
+
+reachable(X, Y) :- edge(X, Y).
+reachable(X, Y) :- edge(X, Z), reachable(Z, Y).
+
+in_cycle(X) :- reachable(X, X).
+
+// Reversed-edge (inheritance parent) closure. `up` is reflexive so a parent is
+// its own ancestor — matching the shared-ancestor accounting in find_diamonds.
+up(N, N) :- node(N).
+up(N, A) :- edge(P, N), up(P, A).
+
+// A diamond apex D: two distinct parents P1, P2 whose up-ancestor sets share A.
+diamond(D, A) :- edge(P1, D), edge(P2, D), ne(P1, P2), up(P1, A), up(P2, A).
