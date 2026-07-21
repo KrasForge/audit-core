@@ -4760,6 +4760,11 @@ class MessageLifecycleReport(_Artefact):
     replayClasses: list[ReplayClass] = field(default_factory=list)
     edgeCases: list[EdgeCaseScenario] = field(default_factory=list)
     validationErrors: list[str] = field(default_factory=list)
+    # Lifecycle states not reachable from the entry state over the transition
+    # graph (the graph.dl reachability closure, #2016/#2017) — a state a message
+    # can never enter is a modelling / wiring bug. Empty for a well-formed
+    # lifecycle. (#2017)
+    unreachableStates: list[str] = field(default_factory=list)
     riskSummary: str = ""
     notes: str = ""
 

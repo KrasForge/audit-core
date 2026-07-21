@@ -630,9 +630,20 @@ def _assemble_machines(
             if m in to_states and m not in from_states and m != entry_state
         ]
 
-        # Unreachable states: members that never appear as a toState
-        # Entry state is reachable by default
-        unreachable = [m for m in members if m not in to_states and m != entry_state]
+        # Unreachable states: members not reachable from the entry state over the
+        # transition graph (#2017). This is the graph.dl `reachable` closure (#2016)
+        # — stronger than the previous "never a toState" heuristic, which missed a
+        # state whose only incoming edge comes from another unreachable state. An
+        # unguarded transition can fire from any state, so its target is modelled
+        # as reachable directly from the entry.
+        from audit_core.phases.p2_threat_modeling.statemachine_datalog import (
+            analyze_states,
+        )
+        _edges = [
+            (t.fromState, t.toState) if t.fromState else (entry_state, t.toState)
+            for t in built_transitions
+        ]
+        unreachable = analyze_states(members, _edges, entry_state).unreachable
 
         machines.append(StateMachine(
             enumName=enum_name,
@@ -674,16 +685,28 @@ def _analyze_unguarded_transitions(machines: list[StateMachine]) -> list[StateMa
 
 
 def _analyze_missing_transitions(machines: list[StateMachine]) -> list[StateMachineRisk]:
-    """A2: Enum members with no outgoing transition edge."""
+    """A2: Enum members with no outgoing transition edge.
+
+    The dead-end / unused decisions are the ``statemachine.dl`` negation rules
+    (``st_dead_end`` / ``st_unused``, #2017) — "has an incoming edge but no
+    outgoing one" / "has no transitions at all" as negation-as-failure over the
+    transition edges, rather than hand-rolled set arithmetic.
+    """
+    from audit_core.phases.p2_threat_modeling.statemachine_datalog import (
+        analyze_states,
+    )
+
     risks: list[StateMachineRisk] = []
     for sm in machines:
-        from_states = {t.fromState for t in sm.transitions if t.fromState}
-        to_states = {t.toState for t in sm.transitions}
-        all_active = from_states | to_states
+        # Include unguarded transitions (fromState "") so their target still counts
+        # as "has incoming" — matching the prior to_states set. "" is not a declared
+        # state, so it never becomes a dead-end/unused finding itself.
+        edges = [(t.fromState, t.toState) for t in sm.transitions]
+        derived = analyze_states(sm.enumMembers, edges, sm.entryState)
         for member in sm.enumMembers:
-            if member not in from_states and member in to_states:
-                # Has incoming but no outgoing — could be terminal (OK) or dead-end (risk)
-                # Only flag if it's NOT in terminalStates
+            if member in derived.deadEnds:
+                # Has incoming but no outgoing — could be terminal (OK) or dead-end (risk).
+                # Only flag if it's NOT in terminalStates.
                 if member not in sm.terminalStates and member != sm.entryState:
                     risks.append(StateMachineRisk(
                         category="missing-outgoing-transition",
@@ -697,7 +720,7 @@ def _analyze_missing_transitions(machines: list[StateMachine]) -> list[StateMach
                             f"but no outgoing transitions — may be unintentional dead-end"
                         ),
                     ))
-            if member not in all_active and member != sm.entryState:
+            if member in derived.unused and member != sm.entryState:
                 risks.append(StateMachineRisk(
                     category="unused-state",
                     severity="info",
