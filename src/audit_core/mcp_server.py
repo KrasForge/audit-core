@@ -2967,6 +2967,34 @@ async def derive_invariants(
 
 
 @mcp.tool()
+async def invariant_discharge(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 5 — Statically discharge the #1986-derived invariants with z3.
+
+    Takes the machine-checkable candidates from invariant-derivation.json and,
+    abstracting each opaque call term as a fresh non-negative real, proves or
+    refutes the decidable fragment: a tautology candidate checks nothing (a
+    false-green), a contradiction is vacuous, and a contingent one is a genuine
+    property handed to the fuzz/formal lane (with a z3 Fixedpoint/CHC preservation
+    lemma for the monotone-bound family). No-ops with a skippedReason when z3 is
+    absent. Writes p5_dynamic_analysis/invariant-discharge.json. (#2014)
+    """
+    from audit_core.phases.p5_dynamic_analysis.invariant_discharge import (
+        run_invariant_discharge,
+    )
+
+    _, o = _resolve(repo, output_dir)
+    p5 = o / "p5_dynamic_analysis"
+    derivation = _upstream(o, "p5_dynamic_analysis", "invariant-derivation.json")
+    result = run_invariant_discharge(derivation or None)
+    return await _write_and_return(
+        p5 / "invariant-discharge.json", result.to_dict(), ctx)
+
+
+@mcp.tool()
 async def two_instance_harness(
     repo: str,
     output_dir: str | None = None,

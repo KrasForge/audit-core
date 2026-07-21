@@ -2805,6 +2805,50 @@ class InvariantDerivation(_Artefact):
     notes: str = ""
 
 
+# ── invariant-discharge.json (z3 CHC/SMT discharge, #2014) ───────────────
+
+
+@dataclass
+class InvariantVerdict:
+    """One derived invariant's static-discharge verdict."""
+
+    id: str = ""
+    contract: str = ""
+    family: str = ""
+    expression: str = ""
+    # tautology | contradiction | contingent | unparsed
+    verdict: str = ""
+    # True for tautology / contradiction — a degenerate candidate (trivially true
+    # or vacuous) that would give a false-green if only fuzzed.
+    degenerate: bool = False
+    # Non-empty when a z3 Fixedpoint (CHC) preservation lemma applies (monotone
+    # lower/upper-bound family).
+    preservation: str = ""
+
+
+@dataclass
+class InvariantDischarge(_Artefact):
+    """Static discharge of #1986-derived invariants with z3 (#2014).
+
+    Abstracts each opaque call term as a fresh non-negative real and proves /
+    refutes the decidable fragment (tautology / contradiction), handing the
+    contingent ones — whose truth depends on the transition semantics — to the
+    p5 fuzz/formal lane. No-ops (status ``skipped``) when z3 is absent.
+    """
+
+    status: str = "run"                            # run | skipped
+    solver: str = "z3"
+    skippedReason: str = ""
+    verdicts: list[InvariantVerdict] = field(default_factory=list)
+    candidatesConsidered: int = 0
+    machineCheckable: int = 0
+    tautologies: int = 0
+    contradictions: int = 0
+    contingent: int = 0
+    unparsed: int = 0
+    notes: str = ""
+
+
 # ── Phase 5.10 — Mutation Testing ────────────────────────────────────────
 
 

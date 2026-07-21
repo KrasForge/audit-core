@@ -3743,6 +3743,28 @@ def _render_skeleton(d: dict) -> str:
     return header + str(d.get("skeleton", "")) + "\n```\n"
 
 
+def _render_invariant_discharge(d: dict) -> str:
+    """Render invariant-discharge.json (#2014)."""
+    parts: list[str] = [_h1("Static Invariant Discharge (z3)")]
+    parts.append(_kv("Status", d.get("status", "")))
+    if d.get("skippedReason"):
+        parts.append(_kv("Skipped", d["skippedReason"]))
+    parts.append(
+        f"**Machine-checkable:** {d.get('machineCheckable', 0)}  |  "
+        f"**Tautology:** {d.get('tautologies', 0)}  |  "
+        f"**Contradiction:** {d.get('contradictions', 0)}  |  "
+        f"**Contingent:** {d.get('contingent', 0)}  |  "
+        f"**Unparsed:** {d.get('unparsed', 0)}")
+    parts.append(_table(
+        ["Id", "Family", "Verdict", "Degenerate", "Expression", "CHC"],
+        [[v.get("id", ""), v.get("family", ""), v.get("verdict", ""),
+          "⚠️ yes" if v.get("degenerate") else "no", v.get("expression", ""),
+          v.get("preservation", "")] for v in d.get("verdicts", []) or []],
+    ))
+    parts.append(_notes(d))
+    return "\n".join(x for x in parts if x)
+
+
 def _render_invariant_derivation(d: dict) -> str:
     """Render invariant-derivation.json (#1986)."""
     out = [_h1("Invariant / Harness Derivation")]
@@ -3895,6 +3917,7 @@ _RENDERERS: dict[str, Callable[[dict], str]] = {
     # Phase 5
     "test-prep.json": _render_test_prep,
     "invariant-derivation.json": _render_invariant_derivation,
+    "invariant-discharge.json": _render_invariant_discharge,
     "correlation.json": _render_correlation,
     "taint.json": _render_taint_scan,
     "test-workspace.json": _render_test_workspace,
