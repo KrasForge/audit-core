@@ -19,7 +19,21 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from audit_core.logic import Datalog
+
 from ._solparse import line_of as _line_of, strip_noncode
+
+# Per-ecrecover-function decisions as negation rules over the resolved facts.
+# chainId is file-wide (the ground `chainid("f")` fact); nonce/deadline are
+# checked in the function's nd-scope; a validated cross-function recover-helper
+# suppresses the unchecked-ecrecover shape. (#2007)
+_SIG_RULES = """
+missing_chainid(F)     :- ecrecover_fn(F), not chainid("f").
+missing_nonce(F)       :- ecrecover_fn(F), not has_nonce(F).
+missing_deadline(F)    :- ecrecover_fn(F), not has_deadline(F).
+unchecked_ecrecover(F) :- ecrecover_fn(F), not validated_helper(F),
+                          not ecrecover_validated(F).
+"""
 
 _ECRECOVER_RE = re.compile(r"\becrecover\s*\(")
 # A comparison operator following a call, matched at an absolute offset with
@@ -232,46 +246,56 @@ def find_signature_issues(sources: list[tuple[str, str]]) -> list[SignatureIssue
         # chainId is usually in a DOMAIN_SEPARATOR built elsewhere, so check
         # file-wide; nonce and deadline are consumed in the verifying function.
         has_chainid = bool(_CHAINID_RE.search(text))
+        engine = Datalog().add_rules(_SIG_RULES)
+        if has_chainid:
+            engine.add_fact("chainid", ("f",))
+        fn_meta: dict[str, tuple[str, int]] = {}
         for name, body, line, header in _func_bodies(text):
             if not _ECRECOVER_RE.search(body):
                 continue
-            # An internal recover-helper — one whose only job is to return the
-            # ecrecover result, with that return compared against an expected
-            # signer at a call site — is not itself the unchecked/replayable
-            # entry: the nonce, deadline and signer check live in the public
-            # caller, so the body-local checks here would be false positives. The
-            # ubiquitous ``function _recover(...) internal returns(address){
-            # return ecrecover(...); }`` helper is exactly this shape. chainId is
-            # a file-wide property and still applies below.
+            # An internal recover-helper whose only job is to return the ecrecover
+            # result, with that return compared against an expected signer at a
+            # call site, is not itself the unchecked/replayable entry: the nonce,
+            # deadline and signer check live in the public caller (re-review of
+            # #1902). chainId is a file-wide property and still applies.
             validated_helper = (
                 _is_internal(header)
                 and _returns_recovered(body)
                 and _call_result_compared(name, text)
             )
-            if not has_chainid:
+            fkey = f"{line}:{name}"
+            engine.add_fact("ecrecover_fn", (fkey,))
+            if validated_helper:
+                engine.add_fact("validated_helper", (fkey,))
+            # A validated helper delegates nonce/deadline to its public caller, so
+            # check those FILE-WIDE (where the caller lives) instead of the body.
+            nd_scope = text if validated_helper else body
+            if _NONCE_RE.search(nd_scope):
+                engine.add_fact("has_nonce", (fkey,))
+            if _DEADLINE_RE.search(nd_scope):
+                engine.add_fact("has_deadline", (fkey,))
+            if _ecrecover_validated(body):
+                engine.add_fact("ecrecover_validated", (fkey,))
+            fn_meta[fkey] = (name, line)
+        model = engine.run()
+        for fkey, (name, line) in fn_meta.items():
+            if model.contains("missing_chainid", (fkey,)):
                 issues.append(SignatureIssue(
                     "missing-chainid", path, line, f"function {name}",
                     "signed digest omits the chain id; the signature is replayable "
                     "across forks and chains",
                 ))
-            # A validated internal recover-helper delegates nonce/deadline to its
-            # public caller, so check those FILE-WIDE (where the caller lives)
-            # instead of the helper body — emitting only when the token is absent
-            # everywhere, not blanket-skipping (which hid a genuinely missing
-            # nonce/deadline). The unchecked-ecrecover check does not apply to the
-            # helper: the caller compares the returned signer. (re-review of #1902)
-            nd_scope = text if validated_helper else body
-            if not _NONCE_RE.search(nd_scope):
+            if model.contains("missing_nonce", (fkey,)):
                 issues.append(SignatureIssue(
                     "missing-nonce", path, line, f"function {name}",
                     "signature verified without consuming a nonce; it is replayable",
                 ))
-            if not _DEADLINE_RE.search(nd_scope):
+            if model.contains("missing_deadline", (fkey,)):
                 issues.append(SignatureIssue(
                     "missing-deadline", path, line, f"function {name}",
                     "signature verified without a deadline; validity is unbounded",
                 ))
-            if not validated_helper and not _ecrecover_validated(body):
+            if model.contains("unchecked_ecrecover", (fkey,)):
                 issues.append(SignatureIssue(
                     "unchecked-ecrecover", path, line, f"function {name}",
                     "ecrecover result is used without comparing it to an expected "
