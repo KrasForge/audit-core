@@ -41,7 +41,15 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from audit_core.logic import Datalog
+
 from ._solparse import line_of as _line_of, strip_noncode
+
+# A declared transcript input (public inputs, each commitment) that the deriver
+# body never absorbs is unabsorbed — a declared-vs-absorbed negation join. (#2004)
+_RULES = """
+unabsorbed(X) :- declared(X), not absorbed(X).
+"""
 
 # -- Proving-system surface --------------------------------------------------
 # Fiat-Shamir systems (PLONK / Halo2 / Nova / Bulletproofs). Groth16 is
@@ -280,17 +288,21 @@ def find_fiat_shamir_issues(
                 "challenge and forge a proof (4.19 / 5.12 lane)"))
             continue
 
-        # -- reconstructable: enumerate expected absorbs vs the deriver body ---
+        # -- reconstructable: enumerate expected absorbs vs the deriver body.
+        # A declared input the deriver never absorbs is unabsorbed (the rule).
         region = deriver.body
-        missing_commitments = [
-            c for c in commitments if not re.search(rf"\b{re.escape(c)}\b", region)
-        ]
-        pub_absorbed = (
-            pub_token is not None
-            and re.search(rf"\b{re.escape(pub_token)}\b", region) is not None
-        )
+        engine = Datalog().add_rules(_RULES)
+        if pub_token:
+            engine.add_fact("declared", (pub_token,))
+            if re.search(rf"\b{re.escape(pub_token)}\b", region):
+                engine.add_fact("absorbed", (pub_token,))
+        for c in commitments:
+            engine.add_fact("declared", (c,))
+            if re.search(rf"\b{re.escape(c)}\b", region):
+                engine.add_fact("absorbed", (c,))
+        model = engine.run()
 
-        if pub_token and not pub_absorbed:
+        if pub_token and model.contains("unabsorbed", (pub_token,)):
             issues.append(FiatShamirIssue(
                 "fiat-shamir-incomplete-transcript", path, deriver.line,
                 f"function {deriver.name}",
@@ -302,7 +314,9 @@ def find_fiat_shamir_issues(
                 "every public input into the transcript before the first "
                 "challenge is drawn"))
 
-        for c in missing_commitments:
+        for c in commitments:
+            if not model.contains("unabsorbed", (c,)):
+                continue
             issues.append(FiatShamirIssue(
                 "fiat-shamir-incomplete-transcript", path, deriver.line,
                 f"function {deriver.name}",
