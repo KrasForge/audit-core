@@ -2350,6 +2350,56 @@ async def triage_workflow(
 
 
 @mcp.tool()
+async def correlate(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 3 — Correlate static-analysis findings against the threat model, declaratively.
+
+    Runs the logic/rules/correlation.dl ruleset over the p3 findings + the p2
+    threat model to decide promote / needs-review / blocked for each finding —
+    each decision carrying the ground facts that drove it (why-provenance).
+    Reuses the same high-signal / never-promote detector sets as the imperative
+    cross-referencing path, so the two stay in lock-step. Writes correlation.json.
+    (#1987/#2018)
+    """
+    from audit_core.phases.p3_automated_triage.correlation_rules import (
+        run_correlation,
+    )
+
+    _, o = _resolve(repo, output_dir)
+    p3 = o / "p3_automated_triage"
+    sa = _upstream(o, "p3_automated_triage", "static-analysis.json")
+    tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
+    result = run_correlation(sa or None, tm or None)
+    return await _write_and_return(p3 / "correlation.json", result.to_dict(), ctx)
+
+
+@mcp.tool()
+async def taint_scan(
+    repo: str,
+    output_dir: str | None = None,
+    skip_tools: bool = False,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 3 — Inter-procedural taint (source→sink) over Slither data-dependency IR.
+
+    Builds ``assign`` facts from Slither's ``--print data-dependency`` output and
+    runs the logic/rules/taint.dl reachability rules across call boundaries. Each
+    flagged flow carries the facts along its path (why-provenance). No-ops with a
+    ``skippedReason`` when Slither is absent (graceful degradation). Writes
+    taint.json. (#1988/#2018)
+    """
+    from audit_core.phases.p3_automated_triage.taint_datalog import run_taint_scan
+
+    r, o = _resolve(repo, output_dir)
+    p3 = o / "p3_automated_triage"
+    result = run_taint_scan(r, skip_tools=skip_tools)
+    return await _write_and_return(p3 / "taint.json", result.to_dict(), ctx)
+
+
+@mcp.tool()
 async def known_exploit_matching(
     repo: str,
     output_dir: str | None = None,

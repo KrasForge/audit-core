@@ -2971,6 +2971,44 @@ def _cmd_triage_workflow(args: argparse.Namespace) -> None:
     _emit(triage_path, result.to_dict(), markdown=getattr(args, "markdown", False))
 
 
+def _cmd_correlate(args: argparse.Namespace) -> None:
+    from audit_core.phases.p3_automated_triage.correlation_rules import (
+        run_correlation,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    triage_dir = output_dir / "p3_automated_triage"
+    static_analysis = _load_json(
+        args.static_analysis, triage_dir / "static-analysis.json",
+        None, "static-analysis.json",
+    )
+    threat_model = _load_json(
+        args.threat_model, output_dir / "p2_threat_modeling" / "threat-model.json",
+        None, "threat-model.json",
+    )
+    result = run_correlation(static_analysis or None, threat_model or None)
+    _emit(triage_dir / "correlation.json", result.to_dict(),
+          markdown=getattr(args, "markdown", False))
+
+
+def _cmd_taint_scan(args: argparse.Namespace) -> None:
+    from audit_core.phases.p3_automated_triage.taint_datalog import run_taint_scan
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    triage_dir = output_dir / "p3_automated_triage"
+    result = run_taint_scan(repo, skip_tools=getattr(args, "skip_tools", False))
+    _emit(triage_dir / "taint.json", result.to_dict(),
+          markdown=getattr(args, "markdown", False))
+
+
 def _cmd_viz_arch_extraction(args: argparse.Namespace) -> None:
     from audit_core.phases.p3_automated_triage.viz_arch_extraction import (
         run_viz_arch_extraction,
@@ -7232,6 +7270,41 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_tw.set_defaults(func=_cmd_triage_workflow)
+
+    # ── 3 correlate (declarative triage promotion, #1987/#2018) ──────────
+    p_corr = sub.add_parser(
+        "correlate",
+        help="Phase 3 — correlate static-analysis findings against the threat "
+             "model (promote/needs-review/blocked with provenance) → correlation.json",
+    )
+    p_corr.add_argument("repo", type=Path, help="Path to the target repository")
+    p_corr.add_argument("--static-analysis", type=Path, default=None,
+                        dest="static_analysis",
+                        help="Path to static-analysis.json (default: <output>/p3_automated_triage)")
+    p_corr.add_argument("--threat-model", type=Path, default=None, dest="threat_model",
+                        help="Path to threat-model.json (default: <output>/p2_threat_modeling)")
+    p_corr.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_corr.set_defaults(func=_cmd_correlate)
+
+    # ── 3 taint-scan (inter-procedural taint over Slither IR, #1988/#2018) ──
+    p_taint = sub.add_parser(
+        "taint-scan",
+        help="Phase 3 — inter-procedural taint (source→sink) over Slither "
+             "data-dependency IR → taint.json",
+    )
+    p_taint.add_argument("repo", type=Path, help="Path to the target repository")
+    p_taint.add_argument(
+        "--skip-tools", action="store_true", dest="skip_tools",
+        help="Skip Slither (no-ops with a skippedReason)",
+    )
+    p_taint.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_taint.set_defaults(func=_cmd_taint_scan)
 
     # ── 3.2.2 cross-referencing ─────────────────────────────────────────
     p_xref = sub.add_parser(

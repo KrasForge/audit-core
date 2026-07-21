@@ -1,6 +1,6 @@
 # CLI reference
 
-The complete `audit-core` command surface — **361 subcommands** (208 core +
+The complete `audit-core` command surface — **363 subcommands** (210 core +
 153 ecosystem-pack). This is the exhaustive lookup companion to the
 [tool surface](tool-surface.md) overview; for what each phase *does* see
 [phases](phases.md), for the source-level detectors see [detectors](detectors.md),
@@ -70,7 +70,7 @@ parallel skins over the same phase modules — a result is identical whichever w
 you drive it. Two guard tests
 (`tests/test_cli_mcp_scan_parity.py`, `tests/test_readme_counts.py`) recompute
 both surfaces from the live registries and fail CI if they drift. The MCP surface
-is **206 tools**; the extra CLI subcommands are the ecosystem-pack commands, which
+is **208 tools**; the extra CLI subcommands are the ecosystem-pack commands, which
 are CLI-only (their sole MCP entry point is `pack_bridge`). See the
 [tool surface](tool-surface.md) for the full parity story.
 
@@ -189,6 +189,8 @@ wrappers + triage orchestration. See [phases › p3](phases.md).
 | `viz-arch-extraction` | `vae` | Visualization & architecture extraction → `visualizations.json` |
 | `coverage-analysis` | `cov` | Test-coverage gaps over the in-scope surface → `coverage-analysis.json` |
 | `triage-workflow` | `tw` | Dedup, cluster, FP-classify → `triage.json` |
+| `correlate` | — | Declarative triage promotion: findings ⋈ threat model (promote/needs-review/blocked with provenance) → `correlation.json` |
+| `taint-scan` | — | Inter-procedural taint (source→sink) over Slither data-dependency IR → `taint.json` |
 | `cross-referencing` | `xref` | Cross-reference findings vs threat model / custom rules → enriched `triage.json` |
 | `fp-classification` | `fpc` | False-positive classification → enriched `triage.json` |
 | `triage-output` | `tout` | Finalize → `triage.json` + summary |

@@ -79,6 +79,7 @@ class TestRegistry:
             "async-composition.json", "lifecycle-review.json",
             "business-logic-review.json",
             "test-prep.json", "invariant-derivation.json",
+            "correlation.json", "taint.json",
             "test-workspace.json", "test-results.json",
             "mutation-results.json", "gas-dos.json", "fork-testing.json",
             "incentive-simulation.json",

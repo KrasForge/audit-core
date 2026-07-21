@@ -20,7 +20,7 @@ from audit_core.logic import Datalog
 from audit_core.logic.datalog import Const
 from audit_core.logic.provenance import leaf_facts
 from audit_core.logic.rules import load as load_ruleset
-from audit_core.models import DfgFact
+from audit_core.models import DfgFact, TaintFlowRow, TaintScan
 from audit_core.runner import run, which
 
 RULESET = "taint"
@@ -117,3 +117,45 @@ def run_taint_analysis(
     result["flows"] = [
         {"variable": f.variable, "sink": f.sink, "path": f.path} for f in flows]
     return result
+
+
+def run_taint_scan(
+    repo: Path,
+    *,
+    sources: list[tuple[Const, ...]] | None = None,
+    sinks: list[tuple[Const, ...]] | None = None,
+    skip_tools: bool = False,
+) -> TaintScan:
+    """Phase 3 — drive the taint analysis and return a serialisable artefact.
+
+    Thin wrapper over :func:`run_taint_analysis` that maps its result onto the
+    :class:`~audit_core.models.TaintScan` artefact. Sources/sinks (which variables
+    are attacker-influenced / security-sensitive) are caller-supplied; without
+    them Slither still runs and builds the dependency graph but no flow is flagged
+    — recorded in ``notes`` rather than silently returning empty. No-ops with a
+    ``skippedReason`` (status=``skipped``) when Slither is absent.
+    """
+    raw = run_taint_analysis(
+        repo, sources=sources, sinks=sinks, skip_tools=skip_tools)
+    rows = [
+        TaintFlowRow(variable=f["variable"], sink=f["sink"], path=list(f["path"]))
+        for f in raw.get("flows", [])
+    ]
+    ran = bool(raw.get("ran"))
+    if not ran:
+        note = raw.get("skippedReason", "")
+    elif not (sources or sinks):
+        note = ("ran, but no sources/sinks supplied — provide attacker-influenced "
+                "sources and sensitive sinks (or wire them from value-flow / "
+                "control-plane) for the reachability join to flag flows")
+    else:
+        note = f"{len(rows)} source→sink flow(s)"
+    return TaintScan(
+        status="run" if ran else "skipped",
+        tool=str(raw.get("tool", "")),
+        ran=ran,
+        skippedReason=str(raw.get("skippedReason", "")),
+        flows=rows,
+        flowCount=len(rows),
+        notes=note,
+    )

@@ -6,7 +6,7 @@ Call `set_phase("p3")` first. **Run every tool below whose precondition the targ
 
 > **p3 is the one fat phase.** `scan_all` runs *every* `*_scan` detector in one shot — across the **core** scanners below **and** the three specialized subphase skills (`p3-triage-erc`, `p3-triage-aa`, `p3-triage-crypto`). **Default to `scan_all`.** This checklist lists the orchestration tools + the `p3-scan:core` detectors; the specialized domains are gated into `p3-scan:{erc,aa,crypto}` and detailed in their subphase skills. Drop into a single group only for a targeted re-run.
 
-## MCP tools (42)
+## MCP tools (44)
 
 - [ ] `access_scan` — Phase 3.1.9 — Access control (unprotected init, tx.origin auth, unguarded setters).
 - [ ] `accrual_scan` — Phase 3.1.53 — Stale reward/interest accumulator ("sync before mutate"). Fingerprint-gated to files that define both an accumulator and a sync routine: flags a stake/deposit/withdraw/unstake (MasterChef accRewardPerShare / Synthetix rewardPerTokenStored) or borrow/repay/redeem/liquidate (Compound-fork borrowIndex / exchangeRateStored) path that mutates balances without an updatePool/updateReward/accrueInterest modifier or a sync call before the mutation, so rewards/debt price against a stale accumulator. emergencyWithdraw and sync-first paths are silent.
@@ -17,6 +17,7 @@ Call `set_phase("p3")` first. **Run every tool below whose precondition the targ
 - [ ] `callback_auth_scan` — Phase 3.1.54 — Receiver-side flash-loan / DEX pool callback authentication. Fingerprint-gated to files that define one of the distinctive callback functions by name (ERC-3156 onFlashLoan, Aave executeOperation, Balancer/Morpho receiveFlashLoan/onMorphoFlashLoan, Uniswap V2/V3 swap/mint/flash callbacks): flags a callback that never verifies msg.sender is the lender/pool (no msg.sender comparison, caller-authority modifier or CallbackValidation.verifyCallback), so anyone can call it directly with forged arguments (unauthenticated-callback); and an onFlashLoan/executeOperation that authenticates the caller but never binds initiator == address(this), so the loan is attacker-initiatable (unverified-flashloan-initiator). Receiver-side twin of hook_scan's V4 unlockCallback check.
 - [ ] `codeless_call_scan` — Phase 3.1.57 — Call to a codeless address ("phantom function"). Flags a low-level call/staticcall that encodes a function invocation and checks its success bool but never verifies the target has code; a call to an EOA / not-yet-deployed / post-selfdestruct address returns success=true with empty returndata, so the require passes against a silent no-op. Distinct from lowlevel_scan (which flags unchecked returns); targets that are address(this) / immutable / newly-constructed, or guarded by a code.length / isContract / Address helper check, are excluded.
 - [ ] `context_hazard_scan` — Phase 3.1.34 — Latent context hazards (immutable in upgradeable, tx.gasprice-dependent logic).
+- [ ] `correlate` — Phase 3 — Correlate static-analysis findings against the threat model, declaratively.
 - [ ] `coverage_analysis` — Phase 3.3 — Coverage analysis: line/branch/function coverage gaps.
 - [ ] `detector_benchmark` — Phase 3.4 — Precision / recall of every source-level detector over the built-in labeled corpus.
 - [ ] `dos_scan` — Phase 3.1.11 — Denial of service (unbounded state-array loops, calls in loops).
@@ -46,6 +47,7 @@ Call `set_phase("p3")` first. **Run every tool below whose precondition the targ
 - [ ] `standard_static_analyzers` — Phase 3.1 — Static analysis: standard analyzers + custom patterns + bytecode + visualization.
 - [ ] `storage_scan` — Phase 3.1.24 — Storage / memory safety (delete-mapping no-op, uninitialized pointer).
 - [ ] `stuck_value_scan` — Phase 3.1.58 — Value sink with no drain: value-holding storage credited but with no reachable outflow (no decrement/reset/delete/transfer), so recoverable value is permanently locked. Negative-space bug — the defect is the ABSENT withdrawal. Emitted low-confidence (confirm recoverability vs intentional burn).
+- [ ] `taint_scan` — Phase 3 — Inter-procedural taint (source→sink) over Slither data-dependency IR.
 - [ ] `triage_workflow` — Phase 3.2 — Full triage pipeline: workflow → cross-ref → FP classification → output.
 - [ ] `unicode_scan` — Phase 3.1.30 — Unicode source safety (Trojan Source bidi controls, invisible characters).
 - [ ] `validation_scan` — Phase 3.1.19 — Input validation (missing zero-address checks, unbounded approvals).

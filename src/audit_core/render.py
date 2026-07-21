@@ -3719,6 +3719,55 @@ def _render_invariant_derivation(d: dict) -> str:
     return "\n".join(x for x in out if x) + "\n"
 
 
+def _render_correlation(d: dict) -> str:
+    """Render correlation.json (#1987/#2018)."""
+    out = [_h1("Cross-phase Correlation / Triage Promotion")]
+    out.append(_kv("Status", d.get("status", "")))
+    out.append(_kv("Findings analyzed", d.get("findingsAnalyzed", 0)))
+    out.append(_kv("Promoted", d.get("promotedCount", 0)))
+    out.append(_kv("Needs review", d.get("needsReviewCount", 0)))
+    out.append(_kv("Blocked", d.get("blockedCount", 0)))
+
+    for label, key in (
+        ("Promoted", "promoted"),
+        ("Needs review", "needsReview"),
+        ("Blocked", "blocked"),
+    ):
+        entries = d.get(key) or []
+        out.append(_h2(f"{label} ({len(entries)})"))
+        out.append(_table(
+            ["Id", "Detector", "File", "Why (provenance)"],
+            [[e.get("id", ""), e.get("detector", ""), e.get("file", ""),
+              "; ".join(e.get("why") or [])] for e in entries],
+        ))
+    if d.get("notes"):
+        out.append(_h2("Notes"))
+        out.append(d["notes"])
+    return "\n".join(x for x in out if x) + "\n"
+
+
+def _render_taint_scan(d: dict) -> str:
+    """Render taint.json (#1988/#2018)."""
+    out = [_h1("Inter-procedural Taint (source→sink)")]
+    out.append(_kv("Status", d.get("status", "")))
+    out.append(_kv("Tool", d.get("tool", "")))
+    if d.get("skippedReason"):
+        out.append(_kv("Skipped", d.get("skippedReason", "")))
+    out.append(_kv("Flows", d.get("flowCount", 0)))
+
+    flows = d.get("flows") or []
+    out.append(_h2("Flagged flows"))
+    out.append(_table(
+        ["Variable", "Sink", "Path (facts)"],
+        [[f.get("variable", ""), f.get("sink", ""), " → ".join(f.get("path") or [])]
+         for f in flows],
+    ))
+    if d.get("notes"):
+        out.append(_h2("Notes"))
+        out.append(d["notes"])
+    return "\n".join(x for x in out if x) + "\n"
+
+
 _RENDERERS: dict[str, Callable[[dict], str]] = {
     # Phase 0
     "scope.json": _render_scope,
@@ -3776,6 +3825,8 @@ _RENDERERS: dict[str, Callable[[dict], str]] = {
     # Phase 5
     "test-prep.json": _render_test_prep,
     "invariant-derivation.json": _render_invariant_derivation,
+    "correlation.json": _render_correlation,
+    "taint.json": _render_taint_scan,
     "test-workspace.json": _render_test_workspace,
     "test-results.json": _render_test_results,
     "mutation-results.json": _render_mutation_results,
