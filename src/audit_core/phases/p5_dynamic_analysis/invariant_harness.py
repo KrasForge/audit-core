@@ -974,12 +974,39 @@ def _augment_with_library(
     return merged
 
 
+def _augment_with_derivation(
+    invariants: list[Invariant], derivation: dict, contract: str,
+) -> list[Invariant]:
+    """Fold in the derivation engine's machine-checkable candidates for *contract*.
+
+    Only machine-checkable candidates whose ``contract`` matches the deploy target
+    are added (a per-contract ``target.`` expression is meaningless against another
+    contract), and only when their expression/id is not already present — mirroring
+    :func:`_augment_with_library`'s de-duplication. (#1986)
+    """
+    seen_expr = {i.expression.strip() for i in invariants if i.expression.strip()}
+    seen_ids = {i.id for i in invariants}
+    merged = list(invariants)
+    for cand in derivation.get("candidateInvariants") or []:
+        if not cand.get("machineCheckable") or cand.get("contract") != contract:
+            continue
+        expr = str(cand.get("expression") or "").strip()
+        cid = str(cand.get("id") or "")
+        if not expr or expr in seen_expr or cid in seen_ids:
+            continue
+        seen_expr.add(expr)
+        seen_ids.add(cid)
+        merged.append(Invariant(cid, expr, str(cand.get("description") or "")))
+    return merged
+
+
 def generate_from_repo(
     repo: Path,
     sources: list[tuple[str, str]],
     invariants_data: dict | None = None,
     target_name: str | None = None,
     seed_library: bool = True,
+    derivation: dict | None = None,
 ) -> dict:
     """Pick a target, extract its entry points and invariants, write the suite.
 
@@ -987,8 +1014,12 @@ def generate_from_repo(
     state-changing entry points. When *seed_library* is set, protocol-type
     invariant templates (ERC20, ERC4626, AMM, lending) detected from the target's
     source are appended to any artefact-supplied invariants, so the suite carries
-    real assertions even without an ``invariants.json``. Returns the write
-    manifest, or an empty manifest when no suitable target is found.
+    real assertions even without an ``invariants.json``. When *derivation* (an
+    ``invariant-derivation.json`` dict from the taxonomy derivation engine, #1986)
+    is supplied, its machine-checkable candidates for the chosen target contract
+    are folded in too, so a declaratively-derived invariant becomes a runnable
+    assertion. Returns the write manifest, or an empty manifest when no suitable
+    target is found.
     """
     best: tuple[str, str, str, list[EntryPoint]] | None = None
     best_count = -1
@@ -1013,6 +1044,8 @@ def generate_from_repo(
     invariants = invariants_from_artefacts(invariants_data or {})
     if seed_library:
         invariants = _augment_with_library(invariants, text)
+    if derivation:
+        invariants = _augment_with_derivation(invariants, derivation, contract)
     ctor = _constructor_params(text, contract)
     return write_harness(
         repo, contract, path, eps, invariants, constructor_params=ctor)

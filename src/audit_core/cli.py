@@ -3402,6 +3402,30 @@ def _cmd_test_workspace(args: argparse.Namespace) -> None:
     _emit(tw_path, result.to_dict(), markdown=getattr(args, "markdown", False))
 
 
+def _cmd_derive_invariants(args: argparse.Namespace) -> None:
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+    from audit_core.phases.p5_dynamic_analysis.invariant_derivation import (
+        run_invariant_derivation,
+    )
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p5_dir = output_dir / "p5_dynamic_analysis"
+    fingerprint = _load_json(
+        args.fingerprint, output_dir / "p1_fingerprinting" / "fingerprint.json",
+        None, "fingerprint.json")
+    value_flow = _load_json(
+        args.value_flow, output_dir / "p1_fingerprinting" / "value-flow.json",
+        None, "value-flow.json")
+    result = run_invariant_derivation(
+        repo, gather_sources(repo), fingerprint, value_flow)
+    _emit(p5_dir / "invariant-derivation.json", result.to_dict(), markdown=True)
+
+
 def _cmd_gen_invariants(args: argparse.Namespace) -> None:
     from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
     from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
@@ -3425,8 +3449,10 @@ def _cmd_gen_invariants(args: argparse.Namespace) -> None:
         None,
         "invariants.json",
     )
+    derivation = _read_json_or_none(p5_dir / "invariant-derivation.json")
     manifest = generate_from_repo(
-        repo, gather_sources(repo), invariants_data, args.target)
+        repo, gather_sources(repo), invariants_data, args.target,
+        derivation=derivation)
 
     tw_path = p5_dir / "test-workspace.json"
     existing_tw = None
@@ -7416,6 +7442,23 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help="Skip external tools (forge, hardhat, ape, trace2inv, …)",
     )
     p_tp.set_defaults(func=_cmd_test_prep)
+
+    # ── 5 derive-invariants (taxonomy → invariant/harness derivation, #1986) ──
+    p_di = sub.add_parser(
+        "derive-invariants",
+        help="Phase 5 — derive ranked candidate invariants + harness skeletons "
+             "from the taxonomy rules",
+    )
+    p_di.add_argument("repo", type=Path, help="Path to the target repository")
+    p_di.add_argument("--fingerprint", type=Path, default=None,
+                      help="Path to fingerprint.json (default: <output>/p1_fingerprinting)")
+    p_di.add_argument("--value-flow", type=Path, default=None, dest="value_flow",
+                      help="Path to value-flow.json (default: <output>/p1_fingerprinting)")
+    p_di.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_di.set_defaults(func=_cmd_derive_invariants)
 
     # ── 5B gen-invariants ────────────────────────────────────────────
     p_gi = sub.add_parser(

@@ -2842,7 +2842,9 @@ async def gen_invariants(
     r, o = _resolve(repo, output_dir)
     p5 = o / "p5_dynamic_analysis"
     inv = _upstream(o, "p2_threat_modeling", "invariants.json")
-    manifest = generate_from_repo(r, gather_sources(r), inv, target)
+    derivation = _upstream(o, "p5_dynamic_analysis", "invariant-derivation.json")
+    manifest = generate_from_repo(
+        r, gather_sources(r), inv, target, derivation=derivation or None)
 
     tw_path = p5 / "test-workspace.json"
     existing_tw = _upstream(o, "p5_dynamic_analysis", "test-workspace.json")
@@ -2855,6 +2857,37 @@ async def gen_invariants(
         tr = fold_into_test_results(existing_tr or None, result)
         return await _write_and_return(p5 / "test-results.json", tr, ctx)
     return manifest
+
+
+@mcp.tool()
+async def derive_invariants(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 5 — Derive ranked candidate invariants + harness skeletons from the taxonomy.
+
+    Extracts contract-feature facts from the source and the p1 artefacts
+    (fingerprint.json, value-flow.json), runs the declarative
+    logic/rules/invariant_derivation.dl ruleset over them, and writes a ranked
+    invariant-derivation.json — each candidate carrying its taxonomy family, a
+    severity weight, the preconditions that fired (why-provenance), and a compiling
+    Solidity expression where the invariant_library binds one. The machine-checkable
+    candidates feed gen_invariants so they become runnable assertions instead of
+    review-me stubs. (#1986)
+    """
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+    from audit_core.phases.p5_dynamic_analysis.invariant_derivation import (
+        run_invariant_derivation,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p5 = o / "p5_dynamic_analysis"
+    fingerprint = _upstream(o, "p1_fingerprinting", "fingerprint.json")
+    value_flow = _upstream(o, "p1_fingerprinting", "value-flow.json")
+    result = run_invariant_derivation(r, gather_sources(r), fingerprint, value_flow)
+    return await _write_and_return(
+        p5 / "invariant-derivation.json", result.to_dict(), ctx)
 
 
 @mcp.tool()

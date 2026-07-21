@@ -2664,6 +2664,57 @@ class DynamicAnalysisResults(_Artefact):
     degraded: bool = False
 
 
+# ── Phase 5 — Invariant/harness derivation (invariant-derivation.json) ──────
+#
+# The declarative output of the taxonomy → invariant/harness derivation engine
+# (#1986): the bug-taxonomy mapping (bug family → contract-feature preconditions →
+# applicable invariants → harness skeleton) is encoded as Datalog rules
+# (logic/rules/invariant_derivation.dl) over facts extracted from the source and
+# the p1 artefacts. Each derived candidate carries the preconditions that fired
+# (why-provenance, #1989), a taxonomy family, and a severity weight; the ranked
+# list feeds gen_invariants so the machine-checkable ones become runnable
+# assertions instead of a review-me stub.
+
+
+@dataclass
+class DerivedInvariant:
+    id: str = ""                                   # template id (taxonomy-aligned)
+    contract: str = ""
+    family: str = ""                               # taxonomy family slug
+    severity: int = 0                              # 1..9 weight from the rule
+    expression: str = ""                           # Solidity bool expr, "" if descriptive
+    machineCheckable: bool = False                 # True when a real assertion is bound
+    description: str = ""
+    # The ground facts that derived this candidate (why-provenance): each rendered
+    # as e.g. ``is_erc4626("Vault")`` — so "why did this invariant fire here?" is
+    # inspectable, not a templated assertion string.
+    preconditions: list[str] = field(default_factory=list)
+
+
+@dataclass
+class DerivedHarness:
+    contract: str = ""
+    skeleton: str = ""                             # invariant-fuzz | echidna | two-instance-relay
+    engine: str = ""                               # foundry | echidna | medusa
+    rationale: str = ""
+
+
+@dataclass
+class InvariantDerivation(_Artefact):
+    status: str = "run"                            # run | no-target
+    rulesetVersion: str = ""
+    # Which inputs contributed facts (source always; fingerprint/value-flow when
+    # the p1 artefacts are present) — "empty ≠ clean" provenance.
+    factSources: list[str] = field(default_factory=list)
+    factsExtracted: int = 0
+    contractsAnalyzed: list[str] = field(default_factory=list)
+    candidateInvariants: list[DerivedInvariant] = field(default_factory=list)
+    candidateHarnesses: list[DerivedHarness] = field(default_factory=list)
+    machineCheckableCount: int = 0
+    descriptiveCount: int = 0
+    notes: str = ""
+
+
 # ── Phase 5.10 — Mutation Testing ────────────────────────────────────────
 
 
