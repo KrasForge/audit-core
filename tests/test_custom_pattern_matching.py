@@ -13,10 +13,10 @@ from audit_core.models import (
     StaticAnalysis,
 )
 from audit_core.phases.p3_automated_triage.custom_pattern_matching import (
+    _BUNDLED_SEMGREP_RULES_DIR,
     CATEGORY_SLITHER_DETECTORS,
     CATEGORY_TRIGGERS,
     CROSS_SOURCE_SHAPE,
-    _BUNDLED_SEMGREP_RULES_DIR,
     _collect_tokens,
     _parse_semgrep_json,
     _parse_slither_json,

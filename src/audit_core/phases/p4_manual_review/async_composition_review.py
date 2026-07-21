@@ -15,6 +15,7 @@ invariant that must hold across the async gap, and a reviewer prompt.
 from __future__ import annotations
 
 import re
+from typing import Any, cast
 
 from audit_core.exploit_chaining import severity_rank
 from audit_core.models import AsyncCompositionReview, AsyncReviewItem
@@ -73,7 +74,7 @@ def _as_list(value: object) -> list:
     if value is None or isinstance(value, (str, bytes, dict)):
         return []
     try:
-        return list(value)
+        return list(cast("Any", value))
     except TypeError:
         return []
 

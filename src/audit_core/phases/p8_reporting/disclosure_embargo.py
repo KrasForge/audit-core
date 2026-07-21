@@ -18,6 +18,7 @@ deterministic and testable.
 from __future__ import annotations
 
 from datetime import date, timedelta
+from typing import Any, cast, overload
 
 from audit_core.exploit_chaining import severity_rank
 from audit_core.models import (
@@ -54,7 +55,7 @@ def _safe_int(value: object, default: int = 0) -> int:
     ``"30d"``) must not crash the pass — it degrades to *default* (#1786).
     """
     try:
-        return int(value)  # type: ignore[arg-type]
+        return int(cast("Any", value))
     except (TypeError, ValueError):
         return default
 
@@ -296,6 +297,10 @@ _DISCLOSURE_FIELDS: dict[str, str] = {
 _FINDING_ID_KEYS: tuple[str, ...] = ("id", "findingId", "sourceId")
 
 
+@overload
+def merge_embargo_into_report(report: dict, plan: dict | None) -> dict: ...
+@overload
+def merge_embargo_into_report(report: None, plan: dict | None) -> None: ...
 def merge_embargo_into_report(report: dict | None, plan: dict | None) -> dict | None:
     """Fold the per-finding embargo block into ``report.json`` findings (#1207).
 

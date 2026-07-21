@@ -30,8 +30,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from ._solparse import line_of as _line_of, strip_noncode
-
+from ._solparse import line_of as _line_of
+from ._solparse import strip_noncode
 
 # ════════════════════════════════════════════════════════════════════════════
 # Part (b) — dedicated pattern detectors (34.3, 34.6)

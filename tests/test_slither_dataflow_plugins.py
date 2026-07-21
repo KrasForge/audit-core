@@ -108,7 +108,7 @@ def _imported_names(filename: str) -> set[str]:
 
 
 _ALL = list(_MODULES.items())
-_IDS = [name for name in _MODULES]
+_IDS = list(_MODULES)
 
 
 # ── shared structural contract (both detectors) ─────────────────────────────

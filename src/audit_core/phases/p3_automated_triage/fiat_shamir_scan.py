@@ -43,7 +43,8 @@ from dataclasses import dataclass
 
 from audit_core.logic import Datalog
 
-from ._solparse import line_of as _line_of, strip_noncode
+from ._solparse import line_of as _line_of
+from ._solparse import strip_noncode
 
 # A declared transcript input (public inputs, each commitment) that the deriver
 # body never absorbs is unabsorbed — a declared-vs-absorbed negation join. (#2004)

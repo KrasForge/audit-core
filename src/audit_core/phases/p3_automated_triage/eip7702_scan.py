@@ -24,7 +24,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from ._solparse import line_of as _line_of, strip_noncode
+from ._solparse import line_of as _line_of
+from ._solparse import strip_noncode
 
 # Classic "is this an EOA" idioms — all broken by 7702.
 _TXORIGIN_RE = re.compile(r"tx\.origin\s*==\s*msg\.sender")

@@ -57,7 +57,6 @@ from slither.slithir.operations import (
 )
 
 if TYPE_CHECKING:
-    from slither.core.cfg.node import Node
     from slither.core.declarations import Contract
 
 

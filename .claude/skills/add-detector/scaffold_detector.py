@@ -348,7 +348,7 @@ def main(argv: list[str] | None = None) -> int:
               f"(no mcp_phases edit needed).")
 
     if args.write:
-        for path, src in ((module_path, module_src), (test_path, test_src)):
+        for path, _src in ((module_path, module_src), (test_path, test_src)):
             if path.exists() and not args.force:
                 sys.exit(f"error: {path} already exists (pass --force to "
                          "overwrite)")

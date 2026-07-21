@@ -17,7 +17,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from ._solparse import line_of as _line_of, strip_noncode
+from ._solparse import line_of as _line_of
+from ._solparse import strip_noncode
 from .account_compat_scan import is_erc721_approve_line, is_erc721_transfer_line
 
 # A bare statement whose first token is the call itself: preceded by a statement

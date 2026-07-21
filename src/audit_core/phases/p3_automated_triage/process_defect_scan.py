@@ -34,7 +34,8 @@ from audit_core.models import (
     StaticAnalysisRun,
 )
 
-from ._solparse import line_of as _line_of, strip_noncode
+from ._solparse import line_of as _line_of
+from ._solparse import strip_noncode
 
 # Canonical taxonomy bug-class ID (reserved in bug-class-taxonomy.md).
 BUG_CLASS = "process-defect"

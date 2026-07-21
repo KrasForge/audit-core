@@ -13,7 +13,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from ._solparse import line_of as _line_of, strip_noncode
+from ._solparse import line_of as _line_of
+from ._solparse import strip_noncode
 
 _VAULT_RE = re.compile(r"\bI?ERC4626\b")
 _CONVERT_RE = re.compile(r"convertTo(?:Shares|Assets)\s*\(")

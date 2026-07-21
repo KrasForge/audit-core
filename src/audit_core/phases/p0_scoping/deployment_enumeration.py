@@ -587,10 +587,10 @@ def run_deployment_set(
     for name in chain_names:
         by_chain[name] = _new_chain(name)
     for inst in instances:
-        key = inst.chain or "unknown"
-        if key not in by_chain:
-            by_chain[key] = _new_chain(key)
-        by_chain[key].instances.append(inst)
+        chain_key = inst.chain or "unknown"
+        if chain_key not in by_chain:
+            by_chain[chain_key] = _new_chain(chain_key)
+        by_chain[chain_key].instances.append(inst)
     dset.chains = list(by_chain.values())
 
     # Same-address → chains map: group every address that appears on ≥2 chains

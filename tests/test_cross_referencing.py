@@ -12,9 +12,9 @@ from audit_core.models import (
 )
 from audit_core.phases.p3_automated_triage.cross_referencing import (
     _PRIORITY_CEILING,
+    CrossRefResult,
     _basename_stem,
     build_audit_synopsis,
-    CrossRefResult,
     cross_reference_item,
     custom_rule_dismisses,
     find_invariants_threatened_by_triage,

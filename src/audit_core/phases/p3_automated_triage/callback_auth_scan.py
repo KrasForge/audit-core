@@ -430,6 +430,7 @@ def find_callback_auth_issues(
         # whole file as one scope with file-wide defs.
         contracts = [(name, bases, s, e)
                      for kind, name, bases, s, e in spans if kind == "contract"]
+        regions: list[tuple[str | None, int, int]]
         if contracts:
             ambient = _ambient_defs(text, spans)
             base_map = {name: bases for name, bases, _s, _e in contracts}

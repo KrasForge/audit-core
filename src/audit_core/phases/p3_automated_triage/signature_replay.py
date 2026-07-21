@@ -21,7 +21,8 @@ from dataclasses import dataclass
 
 from audit_core.logic import Datalog
 
-from ._solparse import line_of as _line_of, strip_noncode
+from ._solparse import line_of as _line_of
+from ._solparse import strip_noncode
 
 # Per-ecrecover-function decisions as negation rules over the resolved facts.
 # chainId is file-wide (the ground `chainid("f")` fact); nonce/deadline are
