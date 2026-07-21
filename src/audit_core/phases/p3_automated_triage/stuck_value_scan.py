@@ -24,6 +24,9 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from audit_core.logic import Datalog
+from audit_core.logic.rules import load as load_ruleset
+
 from ._solparse import line_of as _line_of
 from ._solparse import strip_noncode
 
@@ -154,13 +157,26 @@ def _candidate_names(text: str) -> list[str]:
     return names
 
 
+# The credited-but-no-drain decision is delegated to the shared negative-space
+# ruleset (#1990): each candidate yields an ``inflow`` fact when credited and an
+# ``outflow`` fact when it has egress, and ``sink_no_drain(N) :- inflow(N, _),
+# not has_drain(N)`` fires exactly when it is credited with no drain — the same
+# ``has_inflow ∧ ¬has_egress`` condition, now declarative. (#1999)
+_SITE = "file"  # stuck-value reasons file-wide; the site arg is a placeholder
+
+
 def find_stuck_value_issues(sources: list[tuple[str, str]]) -> list[StuckValueIssue]:
     """Return every value-sink-with-no-drain across the given ``(path, text)`` sources.
+
+    The credited-but-no-drain condition is evaluated by the shared negative-space
+    Datalog ruleset (#1990); fact extraction (candidate names, inflow/egress) and
+    the finding output are unchanged. (#1999)
 
     Graceful-degradation house rule: coerce + guard every access — never crash
     on ``None``, a non-``str`` body, or an otherwise malformed upstream row.
     """
     issues: list[StuckValueIssue] = []
+    ruleset = load_ruleset("negative_space")
     for entry in sources or ():
         if not isinstance(entry, (tuple, list)) or len(entry) != 2:
             continue  # malformed row — skip, never crash
@@ -171,11 +187,17 @@ def find_stuck_value_issues(sources: list[tuple[str, str]]) -> list[StuckValueIs
         # line-number-preserving) so a match inside a comment/string is never
         # mistaken for live code.
         text = strip_noncode(text)
-        for name in _candidate_names(text):
-            # A credited sink with no reachable outflow anywhere in this file.
-            if not _has_inflow(text, name):
-                continue
+        names = _candidate_names(text)
+        # A candidate is a stuck sink iff credited (inflow) with no egress (outflow).
+        engine = Datalog().add_rules(ruleset)
+        for name in names:
+            if _has_inflow(text, name):
+                engine.add_fact("inflow", (name, _SITE))
             if _has_egress(text, name):
+                engine.add_fact("outflow", (name, _SITE))
+        model = engine.run()
+        for name in names:  # declaration order, matching the pre-migration output
+            if not model.contains("sink_no_drain", (name,)):
                 continue
             decl = _MAPPING_DECL_RE.search(text) or _SCALAR_DECL_RE.search(text)
             # anchor at the variable's own declaration
