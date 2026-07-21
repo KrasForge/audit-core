@@ -28,6 +28,10 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from audit_core.phases.p3_automated_triage.p3_facts import (
+    func_bodies as _func_bodies,
+)
+
 from ._solparse import strip_noncode
 
 # ERC-7683 order / settlement scope markers.
@@ -36,7 +40,6 @@ _INTENT_RE = re.compile(
     r"|OnchainCrossChainOrder|OrderData\b|originData|fillerData|fillDeadline"
     r"|openDeadline|orderDataType|IOriginSettler|IDestinationSettler")
 
-_FUNC_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
 
 # Settlement-flow entry points.
 _FILL_FN = ("fill", "fillOrder", "fillOrderOutputs")
@@ -100,28 +103,6 @@ class IntentIssue:
             "snippet": self.snippet,
             "rationale": self.rationale,
         }
-
-
-def _func_bodies(text: str) -> list[tuple[str, str, int]]:
-    out: list[tuple[str, str, int]] = []
-    for m in _FUNC_RE.finditer(text):
-        brace = text.find("{", m.end())
-        semi = text.find(";", m.end())
-        if brace == -1 or (semi != -1 and semi < brace):
-            continue
-        depth, j = 0, brace
-        while j < len(text):
-            if text[j] == "{":
-                depth += 1
-            elif text[j] == "}":
-                depth -= 1
-                if depth == 0:
-                    break
-            j += 1
-        sig = text[m.start():brace]
-        out.append((m.group(1), sig + text[brace:j + 1],
-                    text.count("\n", 0, m.start()) + 1))
-    return out
 
 
 def find_intent_issues(sources: list[tuple[str, str]]) -> list[IntentIssue]:

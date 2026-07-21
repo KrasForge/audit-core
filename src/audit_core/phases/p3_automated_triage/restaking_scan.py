@@ -32,6 +32,10 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from audit_core.phases.p3_automated_triage.p3_facts import (
+    func_bodies as _func_bodies,
+)
+
 from ._solparse import line_of as _line_of
 from ._solparse import strip_noncode
 
@@ -45,7 +49,6 @@ _SCOPE_RE = re.compile(
     r"|totalUnderlying|totalPooledEther|getPooledEthByShares|stEthPerToken"
     r"|wstETH|stETH|rETH|cbETH|sfrxETH|slashing|\bslash\b")
 
-_FUNC_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
 
 # -- exchange-rate donation / inflation --------------------------------------
 # A rate built from a pooled-underlying total over a shares total (or reverse),
@@ -139,28 +142,6 @@ class RestakingIssue:
 
 def _is_restaking(text: str) -> bool:
     return bool(_SCOPE_RE.search(text))
-
-
-def _func_bodies(text: str) -> list[tuple[str, str, int]]:
-    out: list[tuple[str, str, int]] = []
-    for m in _FUNC_RE.finditer(text):
-        brace = text.find("{", m.end())
-        semi = text.find(";", m.end())
-        if brace == -1 or (semi != -1 and semi < brace):
-            continue
-        depth, j = 0, brace
-        while j < len(text):
-            if text[j] == "{":
-                depth += 1
-            elif text[j] == "}":
-                depth -= 1
-                if depth == 0:
-                    break
-            j += 1
-        sig = text[m.start():brace]
-        out.append((m.group(1), sig + text[brace:j + 1],
-                    text.count("\n", 0, m.start()) + 1))
-    return out
 
 
 def find_restaking_issues(

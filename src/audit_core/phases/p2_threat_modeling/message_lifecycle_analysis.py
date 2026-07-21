@@ -705,8 +705,8 @@ def _render_markdown(report: MessageLifecycleReport) -> str:
             "States a message can never enter from the entry state — a modelling / "
             "wiring bug:")
         lines.append("")
-        for s in report.unreachableStates:
-            lines.append(f"- `{s}`")
+        for us in report.unreachableStates:
+            lines.append(f"- `{us}`")
         lines.append("")
 
     # Edge-case matrix

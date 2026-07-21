@@ -23,9 +23,11 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from ._solparse import strip_noncode
+from audit_core.phases.p3_automated_triage.p3_facts import (
+    func_bodies as _func_bodies,
+)
 
-_FUNC_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
+from ._solparse import strip_noncode
 
 _SCOPE_RE = re.compile(
     r"ERC-?7710|ERC-?7715|ERC-?7484|ERC-?7674|redeemDelegation|DelegationManager"
@@ -79,28 +81,6 @@ class AaExtIssue:
             "snippet": self.snippet,
             "rationale": self.rationale,
         }
-
-
-def _func_bodies(text: str) -> list[tuple[str, str, int]]:
-    out: list[tuple[str, str, int]] = []
-    for m in _FUNC_RE.finditer(text):
-        brace = text.find("{", m.end())
-        semi = text.find(";", m.end())
-        if brace == -1 or (semi != -1 and semi < brace):
-            continue
-        depth, j = 0, brace
-        while j < len(text):
-            if text[j] == "{":
-                depth += 1
-            elif text[j] == "}":
-                depth -= 1
-                if depth == 0:
-                    break
-            j += 1
-        sig = text[m.start():brace]
-        out.append((m.group(1), sig + text[brace:j + 1],
-                    text.count("\n", 0, m.start()) + 1))
-    return out
 
 
 def find_aa_ext_issues(sources: list[tuple[str, str]]) -> list[AaExtIssue]:
