@@ -48,6 +48,7 @@ import re
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from audit_core.logic import Datalog
 from audit_core.models import (
     StaticAnalysis,
     StaticAnalysisFinding,
@@ -337,6 +338,12 @@ _FIELD_RATIONALE = (
     "protection (use a caller parameter or an oracle/TWAP reference)")
 
 
+# Shape 3: a swap sink whose minimum-out bound is spot-tainted is flagged. The
+# backward taint (_bound_is_spoofable, recursively through spot-reading helpers)
+# supplies the spot_bound fact; the rule performs the sink×taint join. (#2008)
+_RULES = "flagged(S) :- swap_sink(S), spot_bound(S).\n"
+
+
 def find_slippage_issues(sources: list[tuple[str, str]]) -> list[SlippageIssue]:
     """Flag swap sinks whose minimum-out bound is a manipulable spot read."""
     issues: list[SlippageIssue] = []
@@ -344,6 +351,8 @@ def find_slippage_issues(sources: list[tuple[str, str]]) -> list[SlippageIssue]:
         text = strip_noncode(raw)  # blank comments + strings; offsets preserved
         seen: set[tuple[int, str]] = set()
         funcs = _local_func_bodies(text)  # for local spot-reading-helper bounds
+        engine = Datalog().add_rules(_RULES)
+        pending: list[tuple[str, int, str, str]] = []
 
         # Positional swap sinks (Uniswap V2-style routers with a mapped index).
         for m in _SWAP_RE.finditer(text):
@@ -363,11 +372,13 @@ def find_slippage_issues(sources: list[tuple[str, str]]) -> list[SlippageIssue]:
                 if i < len(args) and _bound_is_spoofable(
                     args[i], text, func_start, m.start(), funcs
                 ):
+                    site = f"pos:{line}"
+                    engine.add_fact("swap_sink", (site,))
+                    engine.add_fact("spot_bound", (site,))
                     if (line, "pos") not in seen:
                         seen.add((line, "pos"))
-                        issues.append(SlippageIssue(
-                            "spoofable-slippage", path, line, f"{name}(...)",
-                            _POS_RATIONALE.format(name=name)))
+                        pending.append((site, line, f"{name}(...)",
+                                        _POS_RATIONALE.format(name=name)))
                     break
 
         # Named minimum-out struct fields (Uniswap V3-style params).
@@ -382,9 +393,17 @@ def find_slippage_issues(sources: list[tuple[str, str]]) -> list[SlippageIssue]:
                 continue
             if _bound_is_spoofable(value, text, func_start, m.start(), funcs):
                 seen.add((line, "field"))
+                site = f"field:{line}"
+                engine.add_fact("swap_sink", (site,))
+                engine.add_fact("spot_bound", (site,))
+                pending.append((site, line, f"{field}: ...",
+                                _FIELD_RATIONALE.format(field=field)))
+
+        model = engine.run()
+        for site, line, snippet, rationale in pending:
+            if model.contains("flagged", (site,)):
                 issues.append(SlippageIssue(
-                    "spoofable-slippage", path, line, f"{field}: ...",
-                    _FIELD_RATIONALE.format(field=field)))
+                    "spoofable-slippage", path, line, snippet, rationale))
     return issues
 
 
