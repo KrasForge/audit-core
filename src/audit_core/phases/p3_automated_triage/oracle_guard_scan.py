@@ -22,6 +22,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from audit_core.logic import Datalog
+
 from ._solparse import line_of as _line_of
 from ._solparse import strip_noncode
 
@@ -63,6 +65,15 @@ def _snippet(text: str, pos: int) -> str:
     return text[start:end].strip()[:120]
 
 
+# Shape 1 (negation-as-failure): a Chainlink read present with the required guard
+# absent. File-scoped — the same negation pattern as the shared negative-space
+# rules (#1990), specialised to oracle-guard predicates. (#1998)
+_RULES = """
+missing_bounds(F)    :- oracle_read(F), not has_bounds_guard(F).
+missing_sequencer(F) :- oracle_read(F), not has_sequencer_guard(F).
+"""
+
+
 def find_oracle_guard_issues(
     sources: list[tuple[str, str]],
 ) -> list[OracleGuardIssue]:
@@ -81,20 +92,28 @@ def find_oracle_guard_issues(
             continue
         # The guard checks below are file-scoped, so every read shares the same
         # verdict. Report each shape once for the file, anchored at the first
-        # read site, instead of emitting an identical finding per read.
+        # read site, instead of emitting an identical finding per read. The
+        # read-present-but-guard-absent decision is evaluated by the rules above.
         has_bounds = bool(_BOUND_TOKENS.search(text))
         has_sequencer = bool(_SEQUENCER_TOKENS.search(text))
         first = reads[0]
         line = _line_of(text, first.start())
         snip = _snippet(text, first.start())
-        if not has_bounds:
+        engine = Datalog().add_rules(_RULES)
+        engine.add_fact("oracle_read", (path,))
+        if has_bounds:
+            engine.add_fact("has_bounds_guard", (path,))
+        if has_sequencer:
+            engine.add_fact("has_sequencer_guard", (path,))
+        model = engine.run()
+        if model.contains("missing_bounds", (path,)):
             issues.append(OracleGuardIssue(
                 "unchecked-chainlink-bounds", path, line, snip,
                 "Chainlink answer used with no minAnswer / maxAnswer bound "
                 "check; a feed pinned to its circuit-breaker bound returns a "
                 "wrong-but-not-stale price, compare the answer against the "
                 "aggregator bounds"))
-        if not has_sequencer:
+        if model.contains("missing_sequencer", (path,)):
             issues.append(OracleGuardIssue(
                 "missing-sequencer-uptime", path, line, snip,
                 "Chainlink read with no sequencer-uptime feed; on an L2 a "
