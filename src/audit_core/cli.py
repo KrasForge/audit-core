@@ -3482,6 +3482,24 @@ def _cmd_derive_invariants(args: argparse.Namespace) -> None:
     _emit(p5_dir / "invariant-derivation.json", result.to_dict(), markdown=True)
 
 
+def _cmd_invariant_discharge(args: argparse.Namespace) -> None:
+    from audit_core.phases.p5_dynamic_analysis.invariant_discharge import (
+        run_invariant_discharge,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p5_dir = output_dir / "p5_dynamic_analysis"
+    derivation = _load_json(
+        args.derivation, p5_dir / "invariant-derivation.json",
+        None, "invariant-derivation.json")
+    result = run_invariant_discharge(derivation or None)
+    _emit(p5_dir / "invariant-discharge.json", result.to_dict(),
+          markdown=getattr(args, "markdown", False))
+
+
 def _cmd_gen_invariants(args: argparse.Namespace) -> None:
     from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
     from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
@@ -7611,6 +7629,25 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_di.set_defaults(func=_cmd_derive_invariants)
+
+    # ── 5 invariant-discharge (z3 CHC/SMT discharge, #2014) ──────────────
+    p_id = sub.add_parser(
+        "invariant-discharge",
+        aliases=["idis"],
+        help="Phase 5 — statically discharge the derived invariants with z3 "
+             "→ invariant-discharge.json",
+    )
+    p_id.add_argument("repo", type=Path, help="Path to the target repository")
+    p_id.add_argument(
+        "--derivation", type=Path, default=None,
+        help="Path to invariant-derivation.json (default: <output>/p5_dynamic_analysis)")
+    p_id.add_argument(
+        "--markdown", action="store_true", help="Also write a Markdown sibling")
+    p_id.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_id.set_defaults(func=_cmd_invariant_discharge)
 
     # ── 5B gen-invariants ────────────────────────────────────────────
     p_gi = sub.add_parser(

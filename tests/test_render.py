@@ -81,7 +81,7 @@ class TestRegistry:
             "test-prep.json", "invariant-derivation.json",
             "correlation.json", "taint.json",
             "optimal-exploit-chains.json", "economic-optimum.json",
-            "attack-scenarios.json",
+            "attack-scenarios.json", "invariant-discharge.json",
             "test-workspace.json", "test-results.json",
             "mutation-results.json", "gas-dos.json", "fork-testing.json",
             "incentive-simulation.json",

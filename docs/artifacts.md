@@ -13,7 +13,7 @@ and the [phases](phases.md) playbook.
 - Each artifact is a typed dataclass in `src/audit_core/models.py` that inherits the shared
   `_Artefact` mixin (uniform `to_dict()` via `dataclasses.asdict`). Nested elements
   (`Actor`, `InvariantEntry`, `Finding`, …) are their own dataclasses — this reference
-  covers the **112 top-level `_Artefact` classes**; open `models.py` for element schemas.
+  covers the **113 top-level `_Artefact` classes**; open `models.py` for element schemas.
 - Every field carries a default, so a producer can emit a partial artifact and a consumer
   still deserialises through the dataclass (`artifact_io.load_artifact`). `validate` checks
   each artifact against its golden template shape and verifies cross-phase id-joins resolve
@@ -526,6 +526,16 @@ Taxonomy → invariant/harness derivation (#1986): ranked candidate invariants �
 | `candidateInvariants` | `list[DerivedInvariant]` | Ranked; machine-checkable ones carry a compiling expression |
 | `candidateHarnesses` | `list[DerivedHarness]` | Foundry invariant-fuzz / Echidna / two-instance-relay |
 | `factSources` | `list[str]` | Which inputs contributed facts (source / fingerprint / value-flow) |
+
+### `invariant-discharge.json` — `InvariantDischarge`
+Static discharge of the #1986-derived invariants with z3 (#2014) — abstracts each opaque call term as a fresh non-negative real and proves/refutes the decidable fragment. No-ops (`status: skipped`) when z3 is absent.
+
+| Field | Type | Notes |
+|---|---|---|
+| `verdicts` | `list[InvariantVerdict]` | Per-invariant `tautology` / `contradiction` / `contingent` / `unparsed` (+ CHC `preservation`) |
+| `tautologies` / `contradictions` | `int` | Degenerate candidates (false-green / vacuous) caught |
+| `contingent` | `int` | Genuine properties handed to the fuzz/formal lane |
+| `machineCheckable` | `int` | Candidates the solver saw |
 
 ### `test-workspace.json` — `SuiteWorkspace`
 Handler scaffolds, fuzz campaigns, adversarial mocks, triaged invariants.
