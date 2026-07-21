@@ -29,8 +29,20 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from audit_core.logic import Datalog
+
 from ._solparse import line_of as _line_of
 from ._solparse import strip_noncode
+
+# Shape-1 decision (negation-as-failure + auth split): a transient slot set with
+# no clear in its body or the contract scope leaks (auth vs lock shape); a
+# body-cleared slot with an early return between set and clear leaks on that
+# path. The tstore/clear/early-return facts are extracted below. (#2000)
+_RULES = """
+leak_not_cleared(S)  :- sets(S), not auth(S), not clears_body(S), not clears_scope(S).
+leak_approval(S)     :- sets(S), auth(S), not clears_body(S), not clears_scope(S).
+leak_partial_exit(S) :- sets(S), not auth(S), clears_body(S), early_return(S).
+"""
 
 _FUNC_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
 
@@ -225,47 +237,54 @@ def find_transient_issues(sources: list[tuple[str, str]]) -> list[TransientIssue
                 elif key not in set_pos:
                     set_pos[key] = off
 
+            # Build set/clear/scope/early-return facts for this body; the rules
+            # (_RULES) decide the leak shape. Extraction is unchanged, so a clear
+            # in a sibling modifier/helper of the SAME contract still suppresses.
+            scope_cleared = _cleared_for(brace)
+            engine = Datalog().add_rules(_RULES)
             for key, spos in set_pos.items():
                 is_auth = bool(_AUTH_NAME_RE.search(key) or _AUTH_NAME_RE.search(name))
-                if key not in clear_pos:
-                    # Cleared in a sibling modifier / helper (not this body) — the
-                    # slot is reset before the tx ends, so this is not a leak. The
-                    # clear must live in the SAME contract as this function.
-                    if key in _cleared_for(brace):
-                        continue
-                    # Set but never cleared → survives to the end of the tx.
-                    if is_auth:
-                        issues.append(TransientIssue(
-                            "transient-approval-survives-tx", path,
-                            _line_of(text, brace + spos),
-                            f"tstore({key}, ...)",
-                            f"{name} sets a transient approval/auth flag "
-                            f"(tstore into {key}) but never zeroes it; EIP-1153 "
-                            "transient state clears only at the *end* of the "
-                            "transaction, so the authorization stays live for "
-                            "every later call in the same tx (or a bundled "
-                            "multicall) the design assumed isolated. Clear the "
-                            "flag at the end of the operation that set it (13.14)"))
-                    else:
-                        issues.append(TransientIssue(
-                            "transient-lock-not-cleared", path,
-                            _line_of(text, brace + spos),
-                            f"tstore({key}, ...)",
-                            f"{name} sets a transient lock/flag (tstore into "
-                            f"{key}) but no matching tstore({key}, 0) resets it on "
-                            "exit; the guard persists for the rest of the "
-                            "transaction, bricking later calls that check it or "
-                            "leaving it bypassable within the tx. Reset the lock "
-                            "on every exit path (13.13)"))
-                    continue
+                engine.add_fact("sets", (key,))
+                if is_auth:
+                    engine.add_fact("auth", (key,))
+                if key in scope_cleared:
+                    engine.add_fact("clears_scope", (key,))
+                if key in clear_pos:
+                    engine.add_fact("clears_body", (key,))
+                    cpos = clear_pos[key]
+                    if cpos > spos and _RETURN_RE.search(body[spos:cpos]):
+                        engine.add_fact("early_return", (key,))
+            model = engine.run()
 
-                # Set and cleared, but an early return between the two can skip
-                # the reset → the lock leaks on that path.
-                cpos = clear_pos[key]
-                if cpos > spos and _RETURN_RE.search(body[spos:cpos]) and not is_auth:
+            for key, spos in set_pos.items():
+                line = _line_of(text, brace + spos)
+                if model.contains("leak_approval", (key,)):
+                    # Set but never cleared → survives to the end of the tx.
                     issues.append(TransientIssue(
-                        "transient-lock-cleared-on-partial-exit", path,
-                        _line_of(text, brace + spos),
+                        "transient-approval-survives-tx", path, line,
+                        f"tstore({key}, ...)",
+                        f"{name} sets a transient approval/auth flag "
+                        f"(tstore into {key}) but never zeroes it; EIP-1153 "
+                        "transient state clears only at the *end* of the "
+                        "transaction, so the authorization stays live for "
+                        "every later call in the same tx (or a bundled "
+                        "multicall) the design assumed isolated. Clear the "
+                        "flag at the end of the operation that set it (13.14)"))
+                elif model.contains("leak_not_cleared", (key,)):
+                    issues.append(TransientIssue(
+                        "transient-lock-not-cleared", path, line,
+                        f"tstore({key}, ...)",
+                        f"{name} sets a transient lock/flag (tstore into "
+                        f"{key}) but no matching tstore({key}, 0) resets it on "
+                        "exit; the guard persists for the rest of the "
+                        "transaction, bricking later calls that check it or "
+                        "leaving it bypassable within the tx. Reset the lock "
+                        "on every exit path (13.13)"))
+                elif model.contains("leak_partial_exit", (key,)):
+                    # Set and cleared, but an early return between the two skips
+                    # the reset → the lock leaks on that path.
+                    issues.append(TransientIssue(
+                        "transient-lock-cleared-on-partial-exit", path, line,
                         f"tstore({key}, ...)",
                         f"{name} resets its transient lock ({key}) only at the "
                         "end, but an early `return` sits between the set and the "
