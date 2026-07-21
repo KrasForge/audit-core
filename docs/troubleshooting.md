@@ -421,9 +421,9 @@ No. The framework is the tooling and data layer; it makes **no** LLM API calls.
 interprets artifacts.
 
 **CLI or MCP — which do I use?**
-Same pipeline, two front-ends. The **CLI** (`audit-core`, 212 subcommands) is for
+Same pipeline, two front-ends. The **CLI** (`audit-core`, 213 subcommands) is for
 scripting and the automated sweep (`audit-core run`). The **MCP server**
-(`audit-core-mcp`, 210 tools) is for driving from an LLM agent like Claude Code,
+(`audit-core-mcp`, 211 tools) is for driving from an LLM agent like Claude Code,
 which sequences tools and reads artifacts. In Claude Code you drive the MCP
 surface through slash commands ([Claude Code](claude-code.md)).
 

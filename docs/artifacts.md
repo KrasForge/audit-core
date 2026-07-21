@@ -13,7 +13,7 @@ and the [phases](phases.md) playbook.
 - Each artifact is a typed dataclass in `src/audit_core/models.py` that inherits the shared
   `_Artefact` mixin (uniform `to_dict()` via `dataclasses.asdict`). Nested elements
   (`Actor`, `InvariantEntry`, `Finding`, …) are their own dataclasses — this reference
-  covers the **111 top-level `_Artefact` classes**; open `models.py` for element schemas.
+  covers the **112 top-level `_Artefact` classes**; open `models.py` for element schemas.
 - Every field carries a default, so a producer can emit a partial artifact and a consumer
   still deserialises through the dataclass (`artifact_io.load_artifact`). `validate` checks
   each artifact against its golden template shape and verifies cross-phase id-joins resolve
@@ -317,6 +317,15 @@ privilege matrix, and the review queue p4 executes.
 | `externalStateDependencies` | `list[ExternalStateDependency]` | External-state trust |
 
 *(+7 more; see `models.py`)*
+
+### `attack-scenarios.json` — `AttackScenarios`
+Minimal attack-tree cut sets enumerated by clingo (#2013) — the concrete leaf-precondition combinations that achieve each root goal, ranked by plausibility (weakest leaf's feasibility) then size. No-ops (`status: skipped`) when clingo is absent.
+
+| Field | Type | Notes |
+|---|---|---|
+| `scenarios` | `list[AttackScenario]` | One minimal cut set each (`leaves`, `plausibility`, `size`) |
+| `treesAnalyzed` | `int` | Attack trees the solver saw |
+| `truncated` | `list[str]` | Tree ids skipped (too many leaves) |
 
 ### `invariants.json` — `Invariants`
 Concrete, checkable protocol properties, bucketed by domain.

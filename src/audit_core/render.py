@@ -955,6 +955,25 @@ def _render_graph_analysis(d: dict) -> str:
 # Phase 2
 # ---------------------------------------------------------------------------
 
+def _render_attack_scenarios(d: dict) -> str:
+    """Render attack-scenarios.json (#2013)."""
+    parts: list[str] = [_h1("Attack Scenarios (ASP cut-set enumeration)")]
+    parts.append(_kv("Status", d.get("status", "")))
+    if d.get("skippedReason"):
+        parts.append(_kv("Skipped", d["skippedReason"]))
+    parts.append(_kv("Trees analyzed", d.get("treesAnalyzed", 0)))
+    if d.get("truncated"):
+        parts.append(_kv("Truncated (too many leaves)", ", ".join(d["truncated"])))
+    parts.append(_table(
+        ["Tree", "Root goal", "Plausibility", "Leaves", "Leaf preconditions"],
+        [[s.get("treeId", ""), s.get("rootGoal", ""), s.get("plausibility", ""),
+          str(s.get("size", "")), "; ".join(s.get("leaves") or [])]
+         for s in d.get("scenarios", []) or []],
+    ))
+    parts.append(_notes(d))
+    return "\n".join(x for x in parts if x)
+
+
 def _render_threat_model(d: dict) -> str:
     parts: list[str] = [_h1("Threat Model")]
 
@@ -3847,6 +3866,7 @@ _RENDERERS: dict[str, Callable[[dict], str]] = {
     "read-only-reentrancy.json": _render_read_only_reentrancy,
     # Phase 2
     "threat-model.json": _render_threat_model,
+    "attack-scenarios.json": _render_attack_scenarios,
     "checklist.json": _render_checklist,
     "invariants.json": _render_invariants,
     "adversary-hypotheses.json": _render_adversary_hypotheses,

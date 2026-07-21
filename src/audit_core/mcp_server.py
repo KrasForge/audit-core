@@ -1281,6 +1281,32 @@ async def trust_boundaries(
 
 
 @mcp.tool()
+async def attack_scenarios(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 2.1 — Enumerate minimal attack scenarios per attack tree via clingo.
+
+    The attack trees in threat-model.json decompose each attacker goal into AND/OR
+    sub-goals and leaf preconditions. This enumerates the minimal leaf-precondition
+    combinations (cut sets) that achieve each root — the concrete attack scenarios
+    — ranked by plausibility (weakest leaf's feasibility) then size, with mitigated
+    leaves excluded. No-ops with a skippedReason when clingo is absent. Writes
+    p2_threat_modeling/attack-scenarios.json. (#2013)
+    """
+    from audit_core.phases.p2_threat_modeling.attack_tree_asp import (
+        run_attack_tree_enumeration,
+    )
+
+    _, o = _resolve(repo, output_dir)
+    p2 = o / "p2_threat_modeling"
+    tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
+    result = run_attack_tree_enumeration(tm or None)
+    return await _write_and_return(p2 / "attack-scenarios.json", result.to_dict(), ctx)
+
+
+@mcp.tool()
 async def threat_tooling(
     repo: str,
     output_dir: str | None = None,

@@ -2047,6 +2047,24 @@ def _cmd_trust_boundaries(args: argparse.Namespace) -> None:
     _emit(tm_path, out, markdown=getattr(args, "markdown", False))
 
 
+def _cmd_attack_scenarios(args: argparse.Namespace) -> None:
+    from audit_core.phases.p2_threat_modeling.attack_tree_asp import (
+        run_attack_tree_enumeration,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    tm_dir = output_dir / "p2_threat_modeling"
+    threat_model = _load_json(
+        args.threat_model, tm_dir / "threat-model.json", None, "threat-model.json",
+    )
+    result = run_attack_tree_enumeration(threat_model or None)
+    _emit(tm_dir / "attack-scenarios.json", result.to_dict(),
+          markdown=getattr(args, "markdown", False))
+
+
 def _cmd_boundary_analysis(args: argparse.Namespace) -> None:
     from audit_core.phases.p2_threat_modeling.boundary_analysis import (
         run_boundary_analysis,
@@ -6832,6 +6850,24 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_tb.set_defaults(func=_cmd_trust_boundaries)
+
+    # ── 2.1 attack-scenarios (clingo cut-set enumeration, #2013) ─────────
+    p_as = sub.add_parser(
+        "attack-scenarios",
+        aliases=["ascn"],
+        help="Phase 2.1 — enumerate minimal attack scenarios per attack tree via "
+             "clingo → attack-scenarios.json",
+    )
+    p_as.add_argument("repo", type=Path, help="Path to the target repository")
+    p_as.add_argument("--threat-model", type=Path, default=None, dest="threat_model",
+                      help="Path to threat-model.json (default: <output>/p2_threat_modeling)")
+    p_as.add_argument(
+        "--markdown", action="store_true", help="Also write a Markdown sibling")
+    p_as.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_as.set_defaults(func=_cmd_attack_scenarios)
 
     # ── 2.1.2 boundary-analysis ────────────────────────────────────────
     p_ba = sub.add_parser(

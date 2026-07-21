@@ -1,6 +1,6 @@
 # CLI reference
 
-The complete `audit-core` command surface — **365 subcommands** (212 core +
+The complete `audit-core` command surface — **366 subcommands** (213 core +
 153 ecosystem-pack). This is the exhaustive lookup companion to the
 [tool surface](tool-surface.md) overview; for what each phase *does* see
 [phases](phases.md), for the source-level detectors see [detectors](detectors.md),
@@ -70,7 +70,7 @@ parallel skins over the same phase modules — a result is identical whichever w
 you drive it. Two guard tests
 (`tests/test_cli_mcp_scan_parity.py`, `tests/test_readme_counts.py`) recompute
 both surfaces from the live registries and fail CI if they drift. The MCP surface
-is **210 tools**; the extra CLI subcommands are the ecosystem-pack commands, which
+is **211 tools**; the extra CLI subcommands are the ecosystem-pack commands, which
 are CLI-only (their sole MCP entry point is `pack_bridge`). See the
 [tool surface](tool-surface.md) for the full parity story.
 
@@ -152,6 +152,7 @@ invariants, attack trees, review lanes. Most p2 producers fold into a shared
 | Command | Aliases | What it does |
 |---|---|---|
 | `trust-boundaries` | `tb` | Identify trust boundaries → `threat-model.json` |
+| `attack-scenarios` | `ascn` | Enumerate minimal attack-tree cut sets via clingo → `attack-scenarios.json` |
 | `boundary-analysis` | `ba` | Cross-boundary trust paths, missing validation → `threat-model.json` |
 | `environment-audit` | `ea` | Deployment config, compiler/optimizer, infra assumptions → `threat-model.json` |
 | `threat-tooling` | `tt` | Run threat-modeling tools (threagile/pytm/…) → `threat-model.json` |

@@ -4,10 +4,11 @@
 
 Call `set_phase("p2")` first. **Run every tool below whose precondition the target meets** — route by what p1 fingerprinting and the p2 threat model found (protocol category, ERCs, upgrade model, cross-chain/bridge surface, oracle/AMM usage). A tool is left unrun only when it is genuinely **N/A** for the target (record why) or its external binary is **absent** (it no-ops with a `skippedReason`). Close the phase by reconciling **run / N/A / skipped**. Lead: `threat-modeler` · command: `/threat-model`.
 
-## MCP tools (20)
+## MCP tools (21)
 
 - [ ] `adversary_hypotheses` — Phase 2.1.7 — Adversary-hypothesis elicitation (class 22.3 / 22.6 / 22.8).
 - [ ] `assumption_liveness_analysis` — Phase 2.9 — Assumption liveness: weird-condition scenarios, operational failures, recovery friction.
+- [ ] `attack_scenarios` — Phase 2.1 — Enumerate minimal attack scenarios per attack tree via clingo.
 - [ ] `boundary_analysis` — Phase 2.1.2 — Boundary analysis: cross-boundary trust paths and risk surfaces.
 - [ ] `checklist` — Phase 2 — Historical-findings checklist localised to the code.
 - [ ] `config_interaction_analysis` — Phase 2.7 — Config interaction analysis: config surfaces, precedence, era transitions, in-flight safety.
