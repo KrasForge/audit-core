@@ -48,10 +48,19 @@ def _is_floating(constraint: str) -> bool:
 
 
 def find_pragma_issues(sources: list[tuple[str, str]]) -> list[PragmaIssue]:
-    """Flag floating and outdated solidity pragmas."""
+    """Flag floating and outdated solidity pragmas.
+
+    Scans the comment/string-stripped source (via the kernel/frontend lexer,
+    native-accelerated when built), not the raw text, so a ``pragma`` written
+    inside a comment or a string literal is not a false positive. ``strip_noncode``
+    preserves byte offsets, so line numbers are unchanged (#2056).
+    """
+    from audit_core.kernel import strip_noncode as _lex
+
     issues: list[PragmaIssue] = []
     for path, text in sources:
-        for m in _PRAGMA_RE.finditer(text):
+        code = _lex(text)
+        for m in _PRAGMA_RE.finditer(code):
             constraint = m.group(1).strip()
             line = _line_of(text, m.start())
             if _is_floating(constraint):
