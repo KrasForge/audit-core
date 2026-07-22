@@ -13,10 +13,27 @@
 
 use pyo3::prelude::*;
 
+mod typestate;
+
 /// The kernel crate version, surfaced to `audit_core.kernel.version()`.
 #[pyfunction]
 fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
+}
+
+/// Scrub every secret substring from `src` and return the redaction-checked text.
+///
+/// The result is produced through the [`typestate::Redacted`] typestate: the value
+/// crossing this PyO3 seam is, by construction, one that passed the redaction
+/// guard — the kernel cannot hand un-scrubbed bytes to an outward writer. The
+/// `.expect` holds because `scrub` removes every secret before the guard runs; a
+/// future change that broke the scrub would trip the guard here rather than leak a
+/// secret into a published artifact.
+#[pyfunction]
+fn redact_for_output(src: &str, secrets: Vec<String>) -> String {
+    typestate::scrub(src, &secrets)
+        .expect("scrub removes every secret before the guard")
+        .into_inner()
 }
 
 /// Blank out `//` line comments, `/* ... */` block comments and (when `strings`
@@ -106,5 +123,6 @@ fn push_span_byte(out: &mut String, b: u8, strings: bool) {
 fn _kernel(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(version, m)?)?;
     m.add_function(wrap_pyfunction!(strip_noncode, m)?)?;
+    m.add_function(wrap_pyfunction!(redact_for_output, m)?)?;
     Ok(())
 }
