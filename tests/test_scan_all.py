@@ -60,9 +60,15 @@ def test_registry_covers_expected_tools():
 #   * spec_conformance_scan — advisory spec-conformance review seeds (NatSpec-vs-
 #                           code access contradictions, requirement TODOs): leads
 #                           for a human review, not confirmed vulns; opt-in.
+#   * conservation_scan   — sound-analysis passes (semantics track, ADR-006 G2/G3):
+#   * effect_scan           they classify proven-safe/violable/unknown and emit the
+#                           violable/unknown set as review leads for p3/p4, not
+#                           zero-FP confirmed vulns; opt-in standalone, folded into
+#                           static-analysis via fold_into_static_analysis, not the
+#                           curated scan_all aggregate.
 _INTENTIONALLY_UNREGISTERED = {
     "vyper_scan", "code_hygiene_scan", "process_defect_scan", "pause_coverage_scan",
-    "spec_conformance_scan",
+    "spec_conformance_scan", "conservation_scan", "effect_scan",
 }
 
 
