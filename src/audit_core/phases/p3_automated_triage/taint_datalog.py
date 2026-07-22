@@ -29,7 +29,7 @@ RULESET = "taint"
 _FACT_PREDS = ("source", "assign", "passes_to", "param_of", "sink")
 
 
-@dataclass
+@dataclass(frozen=True, slots=True)
 class TaintFlow:
     """A tainted value reaching a sink, with the facts along the way (provenance)."""
 

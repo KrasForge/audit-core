@@ -81,7 +81,7 @@ _FLOOR_HINT = re.compile(
 _CEIL_IDIOM = re.compile(r"\+\s*[\w.]+\s*-\s*1\b")
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class RoundingSite:
     """A location that rounds, with the direction it rounds in."""
 
@@ -167,7 +167,7 @@ _CALLER_CREDIT = (
 _FUNC_DECL_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class RoundingIssue:
     """A caller-favourable rounding site, with the beneficiary and rationale."""
 
