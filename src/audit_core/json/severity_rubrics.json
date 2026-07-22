@@ -1,0 +1,76 @@
+{
+  "version": "2026.07",
+  "note": "Impact x likelihood -> severity rubrics as versionable data (#2074). The rubric is the table; the CALL on a specific finding stays a reasoning-layer judgment on top. Matrix keys are 'impact|likelihood', both in {high, medium, low}.",
+  "rubrics": {
+    "default": {
+      "description": "OWASP-style impact x likelihood, 4-tier (Critical/High/Medium/Low).",
+      "matrix": {
+        "high|high": "Critical",
+        "high|medium": "High",
+        "high|low": "Medium",
+        "medium|high": "High",
+        "medium|medium": "Medium",
+        "medium|low": "Low",
+        "low|high": "Medium",
+        "low|medium": "Low",
+        "low|low": "Low"
+      }
+    },
+    "code4rena": {
+      "description": "Code4rena 3-tier (High/Medium/Low); 'High' covers assets-at-risk with realistic likelihood.",
+      "matrix": {
+        "high|high": "High",
+        "high|medium": "High",
+        "high|low": "Medium",
+        "medium|high": "High",
+        "medium|medium": "Medium",
+        "medium|low": "Low",
+        "low|high": "Low",
+        "low|medium": "Low",
+        "low|low": "Low"
+      }
+    },
+    "sherlock": {
+      "description": "Sherlock loss-based High/Medium; low-impact issues fall to Low/QA.",
+      "matrix": {
+        "high|high": "High",
+        "high|medium": "High",
+        "high|low": "Medium",
+        "medium|high": "Medium",
+        "medium|medium": "Medium",
+        "medium|low": "Low",
+        "low|high": "Low",
+        "low|medium": "Low",
+        "low|low": "Low"
+      }
+    },
+    "immunefi": {
+      "description": "Immunefi bug-bounty bands (Critical/High/Medium/Low), impact-weighted.",
+      "matrix": {
+        "high|high": "Critical",
+        "high|medium": "Critical",
+        "high|low": "High",
+        "medium|high": "High",
+        "medium|medium": "Medium",
+        "medium|low": "Low",
+        "low|high": "Low",
+        "low|medium": "Low",
+        "low|low": "Low"
+      }
+    },
+    "cantina": {
+      "description": "Cantina impact x likelihood, aligned with the OWASP-style default.",
+      "matrix": {
+        "high|high": "Critical",
+        "high|medium": "High",
+        "high|low": "Medium",
+        "medium|high": "High",
+        "medium|medium": "Medium",
+        "medium|low": "Low",
+        "low|high": "Medium",
+        "low|medium": "Low",
+        "low|low": "Low"
+      }
+    }
+  }
+}
