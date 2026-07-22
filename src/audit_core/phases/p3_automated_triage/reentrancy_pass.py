@@ -19,7 +19,8 @@ from enum import StrEnum
 from pathlib import Path
 from typing import assert_never
 
-from audit_core.logic import Datalog
+from audit_core.logic import Datalog, Model
+from audit_core.logic.provenance import leaf_facts, rule_chain
 from audit_core.models import (
     StaticAnalysis,
     StaticAnalysisFinding,
@@ -79,9 +80,13 @@ class ReentrancyFinding:
     state_var: str
     sibling: str
     detail: str
+    # Datalog why-provenance: the rules that fired ("via readonly") and the base
+    # facts that satisfied them, so the finding shows its work downstream (#2051).
+    # Empty when the finding was built without the engine (e.g. in a unit test).
+    derivation: tuple[str, ...] = ()
 
     def to_dict(self) -> dict:
-        return {
+        d = {
             "kind": self.kind,
             "file": self.file,
             "line": self.line,
@@ -90,6 +95,9 @@ class ReentrancyFinding:
             "sibling": self.sibling,
             "detail": self.detail,
         }
+        if self.derivation:
+            d["derivation"] = list(self.derivation)
+        return d
 
 
 @dataclass(frozen=True)
@@ -255,6 +263,15 @@ reentrant(A, B, V) :- ext_writes(A, V), writes_b(B, V), ne(A, B),
 """
 
 
+def _derivation(model: Model, pred: str, args: tuple) -> tuple[str, ...]:
+    """Why-provenance for a derived tuple: the rules that fired then the base
+    facts that satisfied them (#2051). Empty when provenance was not recorded."""
+    deriv = model.why(pred, args)
+    if deriv is None:
+        return ()
+    return tuple([f"via {r}" for r in rule_chain(deriv)] + leaf_facts(deriv))
+
+
 def find_read_only_reentrancy(
     sources: list[tuple[str, str]], facts: GraphFacts | None = None,
 ) -> list[ReentrancyFinding]:
@@ -297,7 +314,7 @@ def find_read_only_reentrancy(
                 if re.search(rf"\b{re.escape(var)}\b", f.body):
                     engine.add_fact("reads", (fkey, var))
             ro_meta[fkey] = f
-        model = engine.run()
+        model = engine.run(provenance=True)
         for fkey, f in ro_meta.items():
             for var in sorted(state_vars):
                 if model.contains("readonly", (fkey, var)):
@@ -306,6 +323,7 @@ def find_read_only_reentrancy(
                         function=f.name, state_var=var, sibling=dirty[var],
                         detail=(f"view {f.name} exposes {var}, which {dirty[var]} "
                                 "writes after an external call"),
+                        derivation=_derivation(model, "readonly", (fkey, var)),
                     ))
     return findings
 
@@ -367,7 +385,7 @@ def find_cross_function_reentrancy(
             for var in sorted(_writes_after_external_call(a, state_vars, facts)):
                 engine.add_fact("ext_writes", (a.name, var))
                 candidates.append((a, var))
-        model = engine.run()
+        model = engine.run(provenance=True)
         seen: set[tuple[str, str, str]] = set()
         for a, var in candidates:
             for b in reachable:
@@ -382,6 +400,7 @@ def find_cross_function_reentrancy(
                     function=a.name, state_var=var, sibling=b.name,
                     detail=(f"{a.name} makes an external call and shares {var} "
                             f"with {b.name} without a shared reentrancy lock"),
+                    derivation=_derivation(model, "reentrant", (a.name, b.name, var)),
                 ))
     return findings
 
@@ -420,15 +439,20 @@ def scan_findings(
     """Reentrancy findings as StaticAnalysisFindings with path and at-risk var."""
     out: list[StaticAnalysisFinding] = []
     for f in run_reentrancy_pass(sources, facts):
+        description = (
+            f"[{_DASP}] {f.detail}; at-risk state {f.state_var}; "
+            f"reentry path {f.function} to {f.sibling}"
+        )
+        # Attach the Datalog why-provenance so the finding shows its work in the
+        # p8 report and gives the p7 dispute lane a structured basis (#2051).
+        if f.derivation:
+            description += f"; derived {', '.join(f.derivation)}"
         out.append(StaticAnalysisFinding(
             detector=_detector_for(f.kind),
             severity="high",
             file=f.file,
             line=f.line,
-            description=(
-                f"[{_DASP}] {f.detail}; at-risk state {f.state_var}; "
-                f"reentry path {f.function} to {f.sibling}"
-            ),
+            description=description,
             confidence="medium",
         ))
     return out

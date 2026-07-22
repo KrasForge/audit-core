@@ -116,5 +116,10 @@ def test_returns_preview_not_treated_as_view():
 
 def test_finding_to_dict_shape():
     d = _kinds(BAD)[0].to_dict()
-    assert set(d) == {"kind", "file", "line", "function", "stateVar", "sibling", "detail"}
+    # A real (engine-derived) finding now also carries its Datalog why-provenance
+    # (#2051); a finding built without the engine omits the key.
+    assert set(d) == {
+        "kind", "file", "line", "function", "stateVar", "sibling", "detail", "derivation",
+    }
     assert d["file"] == "Pool.sol"
+    assert d["derivation"], "engine-derived finding carries a proof"
