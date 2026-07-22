@@ -19,6 +19,8 @@ the same way they report the external binaries — see :func:`kernel_info`.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 try:  # The native extension is optional; absence is normal, not an error.
     import audit_core._kernel as _kernel  # type: ignore[import-not-found]
 except Exception:  # pragma: no cover - only the fallback path runs in CI
@@ -71,3 +73,28 @@ def strip_noncode(src: str, *, strings: bool = True) -> str:
     from audit_core.phases.p3_automated_triage._solparse import strip_noncode as _fallback
 
     return _fallback(src, strings=strings)
+
+
+def redact_for_output(src: str, secrets: Sequence[str] = ()) -> str:
+    """Scrub each secret substring from *src*, returning redaction-checked text.
+
+    On the native path the value crosses the kernel's ``Redacted`` typestate seam
+    (#2060) — it provably passed the redaction guard, so the kernel cannot hand
+    un-scrubbed bytes to an outward writer. The pure-Python fallback runs an
+    identical scrub-then-guard, per the shim's degrade-never-crash contract. This
+    is the kernel counterpart to :func:`audit_core.redact.redact`; pass the concrete
+    secret strings (RPC URLs, keys, mnemonics) resolved from the artifacts.
+    """
+    secret_list = [s for s in secrets if s]
+    if _kernel is not None:
+        try:  # pragma: no cover - native path not built in CI
+            return str(_kernel.redact_for_output(src, secret_list))
+        except Exception:  # pragma: no cover
+            pass
+    out = src
+    for s in secret_list:
+        out = out.replace(s, "[REDACTED]")
+    # The guard, mirroring the kernel's typestate: no secret survives the scrub.
+    if any(s in out for s in secret_list):
+        raise ValueError("redaction guard failed: a secret survived the scrub")
+    return out
