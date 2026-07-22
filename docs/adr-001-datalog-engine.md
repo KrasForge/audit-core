@@ -44,11 +44,16 @@ Four candidates, judged against audit-core's actual constraints.
   rules, stratified negation, semi-naive fixpoint, safety checks, comparison builtins,
   why-provenance), and satisfies constraints 1–3. For an audit tool a small, auditable,
   reproducible engine with no supply-chain surface is a feature, not a compromise.
-- **Soufflé is an optional accelerator only** (#2009): keep the `.dl` rules as the single
-  source of truth, run Soufflé when the binary is present, fall back to the pure-Python
-  engine when it is not — with an **equivalence-test harness** so the two backends
-  provably agree (constraint 3). Justified only if a high-volume case (taint over a real
-  IR, graph-analysis) actually demands it.
+- **Soufflé is an optional accelerator only** (#2009, delivered): keep the `.dl` rules as
+  the single source of truth, run Soufflé when the binary is present, fall back to the
+  pure-Python engine when it is not. Landed as `src/audit_core/logic/souffle.py` —
+  `solve_datalog(..., backend="auto"|"python"|"souffle")` translates a ruleset + facts to
+  a Soufflé program (`emit_souffle`) and runs the binary when available, otherwise the
+  in-tree engine, so results never depend on which backend is installed (constraint 3).
+  The `souffle` binary is not installed in this environment (egress-blocked), so CI
+  exercises the fallback path and the translation is unit-tested directly; the equivalence
+  harness runs wherever the binary is present. Justified only if a high-volume case (taint
+  over a real IR, graph-analysis) actually demands it.
 - **clingo and z3 are new capabilities, not backends.** clingo/ASP for optimal
   exploit-chain / economic-path / attack-tree **search + optimization** (#2011–#2013);
   z3 Fixedpoint narrowly for **discharging derived invariants** (#2014). They are
