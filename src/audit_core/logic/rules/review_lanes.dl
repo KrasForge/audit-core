@@ -1,0 +1,30 @@
+// Review-lane routing (p2 → p4) as rules over fingerprint/threat facts (#2073).
+//
+// Phase 4 fans out to review lanes (oracle-pricing, reentrancy, upgradeability,
+// cross-chain, MEV, …) selected from what p1/p2 found. Expressing that routing
+// as rules over `signal(...)` facts makes lane selection auditable (each lane
+// carries the facts that selected it via why-provenance) and easy to extend —
+// add a rule, not a branch.
+//
+// Facts:  signal(S)   // a fingerprint/threat signal is present (e.g. "oracle")
+// Derived: lane(L)     // review lane L should run
+
+lane("oracle-pricing") :- signal("oracle").
+lane("oracle-pricing") :- signal("amm").
+lane("reentrancy-composition") :- signal("external-call").
+lane("reentrancy-composition") :- signal("callback").
+lane("upgradeability") :- signal("upgradeable").
+lane("upgradeability") :- signal("delegatecall").
+lane("cross-chain") :- signal("bridge").
+lane("cross-chain") :- signal("cross-chain-messaging").
+lane("mev-ordering") :- signal("amm").
+lane("mev-ordering") :- signal("auction").
+lane("mev-ordering") :- signal("liquidation").
+lane("accounting") :- signal("erc4626").
+lane("accounting") :- signal("fees").
+lane("accounting") :- signal("shares").
+lane("access-control") :- signal("privileged-role").
+lane("access-control") :- signal("access-control").
+lane("spec-conformance") :- signal("spec").
+// Business-logic is the always-on default lane whenever there is code to review.
+lane("business-logic") :- signal("contracts").
