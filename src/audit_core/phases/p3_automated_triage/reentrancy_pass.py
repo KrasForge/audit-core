@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import asdict, dataclass
+from enum import StrEnum
 from pathlib import Path
 
 from audit_core.logic import Datalog
@@ -53,11 +54,24 @@ _STATEVAR_RE = re.compile(
     r"(?P<name>\w+)\s*(?:=.*)?;$")
 
 
+class ReentrancyKind(StrEnum):
+    """The class of reentrancy exposure (#2044).
+
+    A real ADT for the field previously typed ``kind: str  # read-only |
+    cross-function``. ``StrEnum`` members serialise as and compare equal to
+    their string value, so JSON artifacts and ``_DETECTOR`` lookups are
+    unchanged.
+    """
+
+    READ_ONLY = "read-only"
+    CROSS_FUNCTION = "cross-function"
+
+
 @dataclass(frozen=True)
 class ReentrancyFinding:
     """A read-only or cross-function reentrancy exposure."""
 
-    kind: str          # read-only | cross-function
+    kind: ReentrancyKind
     file: str
     line: int
     function: str
@@ -287,7 +301,7 @@ def find_read_only_reentrancy(
             for var in sorted(state_vars):
                 if model.contains("readonly", (fkey, var)):
                     findings.append(ReentrancyFinding(
-                        kind="read-only", file=path, line=f.line,
+                        kind=ReentrancyKind.READ_ONLY, file=path, line=f.line,
                         function=f.name, state_var=var, sibling=dirty[var],
                         detail=(f"view {f.name} exposes {var}, which {dirty[var]} "
                                 "writes after an external call"),
@@ -363,7 +377,7 @@ def find_cross_function_reentrancy(
                     continue
                 seen.add(key)
                 findings.append(ReentrancyFinding(
-                    kind="cross-function", file=path, line=a.line,
+                    kind=ReentrancyKind.CROSS_FUNCTION, file=path, line=a.line,
                     function=a.name, state_var=var, sibling=b.name,
                     detail=(f"{a.name} makes an external call and shares {var} "
                             f"with {b.name} without a shared reentrancy lock"),
