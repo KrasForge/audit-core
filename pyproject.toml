@@ -114,3 +114,26 @@ files = ["src/audit_core"]
 # Optional third-party tools (mcp, analysis binaries' Python shims) have no
 # stubs; the framework degrades gracefully when they are absent.
 ignore_missing_imports = true
+# Totality/soundness flags that the whole tree already satisfies (#2047). These
+# bite globally without churn: a redundant cast, a comparison between disjoint
+# types, or an implicit Optional from a `= None` default is now an error. The
+# heavier flags (disallow_untyped_defs, warn_unreachable, warn_return_any) are
+# opted into per-module below and widen as the ADT migration (#2044) reaches
+# each module — tighten module-by-module, never a flag-day.
+warn_redundant_casts = true
+strict_equality = true
+no_implicit_optional = true
+
+# Strictly-typed detector cores. As a module's sum-type fields become ADTs and
+# its `match` statements gain `assert_never`, it graduates to this block so a
+# missing case or an untyped def is a type error there. Add modules here as they
+# are migrated; do not relax an entry once added.
+[[tool.mypy.overrides]]
+module = [
+  "audit_core.outcome",
+  "audit_core.phases.p3_automated_triage.rounding_scan",
+  "audit_core.phases.p3_automated_triage.reentrancy_pass",
+]
+disallow_untyped_defs = true
+warn_return_any = true
+warn_unreachable = true
