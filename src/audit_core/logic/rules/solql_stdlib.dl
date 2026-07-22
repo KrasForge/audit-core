@@ -1,0 +1,28 @@
+// SolQL-lite predicate std-library (#2067) — realises proposal-solql.md M2.
+//
+// Derived predicates over the structural fact schema extracted from the AST
+// (#2054/#2069), so a detector is a declarative *query* rather than bespoke
+// regex. Ported detectors: reentrancy, missing-access-control, unchecked-transfer.
+//
+// EDB facts (built by logic/solql.py from the shape AST):
+//   func(F)                 // F = "Module.name" is a function
+//   external(F)             // F is public/external (attacker-reachable)
+//   calls_external(F)       // F makes an external call
+//   writes_state(F)         // F writes contract state
+//   write_after_call(F)     // F writes state AFTER an external call (CEI break)
+//   guarded(F)              // F has a declared access/reentrancy guard (modifier)
+//   unchecked_transfer(F)   // F ignores the return of a low-level send/transfer
+
+// A public/external entry is externally callable — the attack surface.
+external_callable(F) :- external(F).
+
+// Reentrancy: an external call then an unguarded state write on the same path.
+reentrancy(F) :- external(F), write_after_call(F), not guarded(F).
+
+// Missing access control: an external state mutation with no declared guard and
+// no reentrancy angle (kept distinct from `reentrancy`).
+missing_access_control(F) :- external(F), writes_state(F), not guarded(F),
+                             not write_after_call(F).
+
+// Unchecked transfer: an external entry that ignores a send/transfer return.
+unchecked_transfer_finding(F) :- external(F), unchecked_transfer(F).
