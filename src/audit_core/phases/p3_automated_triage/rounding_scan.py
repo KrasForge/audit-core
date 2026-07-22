@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import asdict, dataclass
+from enum import StrEnum
 from pathlib import Path
 
 from audit_core.models import (
@@ -25,6 +26,36 @@ from audit_core.models import (
 
 from ._solparse import line_of as _line_of
 from ._solparse import strip_noncode
+
+
+class Op(StrEnum):
+    """The kind of rounding construct at a site (#2044).
+
+    A real ADT for the field previously typed ``op: str  # div | round-call |
+    convert``. ``StrEnum`` members compare equal to and serialise as their
+    string value, so JSON artifacts stay byte-identical.
+    """
+
+    DIV = "div"
+    ROUND_CALL = "round-call"
+    CONVERT = "convert"
+
+
+class Direction(StrEnum):
+    """The direction a site rounds in (was ``direction: str  # floor | ceil | unknown``)."""
+
+    FLOOR = "floor"
+    CEIL = "ceil"
+    UNKNOWN = "unknown"
+
+
+class Credits(StrEnum):
+    """Who a function's computed value credits (was ``credits: str  # caller | protocol``)."""
+
+    CALLER = "caller"
+    PROTOCOL = "protocol"
+    UNKNOWN = "unknown"
+
 
 # A division operator: a "/" that is not part of "//", "/*", "*/", or "/=".
 _DIV_RE = re.compile(r"(?<![/*])/(?![/*=])")
@@ -56,8 +87,8 @@ class RoundingSite:
 
     file: str
     line: int
-    op: str          # div | round-call | convert
-    direction: str   # floor | ceil | unknown
+    op: Op
+    direction: Direction
     expression: str
 
     def to_dict(self) -> dict:
@@ -70,33 +101,33 @@ class RoundingSite:
         }
 
 
-def _infer_direction(line: str, op: str) -> str:
+def _infer_direction(line: str, op: Op) -> Direction:
     """Infer the rounding direction of a site from its line context."""
     if _CEIL_HINT.search(line) or _CEIL_IDIOM.search(line):
-        return "ceil"
+        return Direction.CEIL
     if _FLOOR_HINT.search(line):
-        return "floor"
-    if op == "div":
-        return "floor"          # Solidity integer division truncates
-    if op == "round-call":
-        return "floor"          # mulDiv-style helpers default to rounding down
-    return "unknown"
+        return Direction.FLOOR
+    if op == Op.DIV:
+        return Direction.FLOOR          # Solidity integer division truncates
+    if op == Op.ROUND_CALL:
+        return Direction.FLOOR          # mulDiv-style helpers default to rounding down
+    return Direction.UNKNOWN
 
 
-def _sites_in_line(line: str) -> list[tuple[str, str]]:
+def _sites_in_line(line: str) -> list[tuple[Op, str]]:
     """Yield (op, expression) for each rounding construct in a line."""
-    out: list[tuple[str, str]] = []
+    out: list[tuple[Op, str]] = []
     for m in _CEIL_CALLS.finditer(line):
-        out.append(("round-call", line[m.start():m.end() + 24].strip()))
+        out.append((Op.ROUND_CALL, line[m.start():m.end() + 24].strip()))
     for m in _FLOOR_CALLS.finditer(line):
-        out.append(("round-call", line[m.start():m.end() + 24].strip()))
+        out.append((Op.ROUND_CALL, line[m.start():m.end() + 24].strip()))
     for m in _MULDIV_CALL.finditer(line):
-        out.append(("round-call", line[m.start():m.end() + 24].strip()))
+        out.append((Op.ROUND_CALL, line[m.start():m.end() + 24].strip()))
     for m in _CONVERT_CALL.finditer(line):
-        out.append(("convert", line[m.start():m.end() + 24].strip()))
+        out.append((Op.CONVERT, line[m.start():m.end() + 24].strip()))
     for m in _DIV_EXPR_RE.finditer(line):
         if _DIV_RE.search(m.group(0)):
-            out.append(("div", m.group(0).strip()))
+            out.append((Op.DIV, m.group(0).strip()))
     return out
 
 
@@ -142,7 +173,7 @@ class RoundingIssue:
 
     site: RoundingSite
     function: str
-    credits: str      # caller | protocol
+    credits: Credits
     rationale: str
 
     def to_dict(self) -> dict:
@@ -185,21 +216,21 @@ def _enclosing_function(spans: list[tuple[int, int, str]], line: int) -> str:
     return best[2] if best else ""
 
 
-def classify_function(name: str) -> str:
+def classify_function(name: str) -> Credits:
     """Who a function's computed value credits: caller, protocol, or unknown."""
     low = name.lower()
     if any(k in low for k in _PROTOCOL_CREDIT):
-        return "protocol"
+        return Credits.PROTOCOL
     if any(k in low for k in _CALLER_CREDIT):
-        return "caller"
-    return "unknown"
+        return Credits.CALLER
+    return Credits.UNKNOWN
 
 
-def _flag(credits: str, direction: str) -> str:
+def _flag(credits: Credits, direction: Direction) -> str:
     """Rationale if this (beneficiary, direction) pair favours the caller, else ""."""
-    if credits == "caller" and direction == "ceil":
+    if credits == Credits.CALLER and direction == Direction.CEIL:
         return "rounds up a value credited to the caller, so the caller gains dust"
-    if credits == "protocol" and direction == "floor":
+    if credits == Credits.PROTOCOL and direction == Direction.FLOOR:
         return "rounds down a value owed to the protocol, so the caller underpays"
     return ""
 
