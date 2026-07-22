@@ -31,7 +31,7 @@ if TYPE_CHECKING:
 RULESET = "correlation"
 
 
-@dataclass
+@dataclass(frozen=True, slots=True)
 class CorrelationDecision:
     """One finding's promotion decision + the facts that drove it (provenance)."""
 
@@ -42,7 +42,7 @@ class CorrelationDecision:
     why: list[str] = field(default_factory=list)
 
 
-@dataclass
+@dataclass(frozen=True, slots=True)
 class CorrelationResult:
     promoted: list[CorrelationDecision] = field(default_factory=list)
     needsReview: list[CorrelationDecision] = field(default_factory=list)

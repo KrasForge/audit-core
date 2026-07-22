@@ -607,7 +607,7 @@ def _state_vars(text: str) -> set[str]:
     return names
 
 
-@dataclass
+@dataclass  # mutable builder: memoizes fixpoint results after construction (#2046)
 class TaintEngine:
     """Reusable def-use / taint query engine built from p3 ``sources``.
 

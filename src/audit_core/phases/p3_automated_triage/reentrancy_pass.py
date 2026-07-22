@@ -68,7 +68,7 @@ class ReentrancyKind(StrEnum):
     CROSS_FUNCTION = "cross-function"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ReentrancyFinding:
     """A read-only or cross-function reentrancy exposure."""
 

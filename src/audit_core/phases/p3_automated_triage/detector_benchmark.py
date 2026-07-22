@@ -27,7 +27,7 @@ class BenchmarkCase:
     expected: frozenset[str]
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ShapeMetric:
     """Per-shape scores over the corpus."""
 
@@ -48,7 +48,7 @@ class ShapeMetric:
         }
 
 
-@dataclass
+@dataclass(frozen=True, slots=True)
 class BenchmarkResult:
     """The full benchmark outcome."""
 

@@ -30,6 +30,15 @@ This file provides guidance to agents when working with code in this repository.
 5. **Testing**: Tests use extensive mocking of external tools; real tool execution requires binaries installed
 
 ## Code Style
+- **Value-object dataclasses are frozen (#2046)**: a dataclass that is
+  *constructed then only read* (a detector `Site`/`Finding`/`Result` record) is a
+  value object and must be `@dataclass(frozen=True, slots=True)` — immutable
+  (removes aliasing bugs), hashable (set-based dedup), and lower-memory (`slots`).
+  Genuinely-mutable **builders/accumulators** (a stateful engine that memoizes,
+  an artefact assembled field-by-field across a phase) stay a plain `@dataclass`
+  and carry a `# mutable builder: <why>` marker so the mutability is a decision,
+  not an accident. The curated guard in `tests/test_value_object_immutability.py`
+  asserts the migrated value objects stay frozen; add new ones there.
 - **Type hints**: Extensive use of Python type hints (dataclass models in `src/audit_core/models.py`)
 - **Imports**: Follow standard Python conventions; no unusual import patterns
 - **Formatting**: No specific formatter config; follow PEP 8
