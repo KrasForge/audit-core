@@ -12,9 +12,8 @@ import hashlib
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import cast
 
-from audit_core.redact import redact_obj
+from audit_core.redact import RedactedMapping, redact_mapping, write_redacted
 
 SARIF_VERSION = "2.1.0"
 SARIF_SCHEMA = "https://json.schemastore.org/sarif-2.1.0.json"
@@ -64,7 +63,7 @@ def _result(rule_id: str, rule_index: int, level: str, message: str,
 
 
 def findings_to_sarif(static_analysis: dict | None,
-                      triaged: dict | None = None) -> dict:
+                      triaged: dict | None = None) -> RedactedMapping:
     """Build a SARIF 2.1.0 document from findings artefacts.
 
     Prefers ``static-analysis.json`` findings (with locations); falls back to
@@ -143,8 +142,10 @@ def findings_to_sarif(static_analysis: dict | None,
     # private key, a seed phrase, or an RPC URL with an embedded API key. Scrub
     # every string leaf before the document leaves this module, mirroring the
     # redaction guard the render layer already applies to the Markdown/HTML
-    # deliverables (see audit_core.render / audit_core.redact).
-    return cast(dict, redact_obj(doc))
+    # deliverables (see audit_core.render / audit_core.redact). redact_mapping
+    # tags the result RedactedMapping so the outward writer (write_sarif) will
+    # only accept a document that passed here (#2048).
+    return redact_mapping(doc)
 
 
 def _load(path: Path) -> dict | None:
@@ -154,7 +155,7 @@ def _load(path: Path) -> dict | None:
         return None
 
 
-def build_sarif(output_dir: Path) -> dict:
+def build_sarif(output_dir: Path) -> RedactedMapping:
     """Read the findings artefacts from *output_dir* and build the SARIF doc."""
     static_analysis = _load(output_dir / "p3_automated_triage" / "static-analysis.json")
     triaged = _load(output_dir / "p7_severity_triage" / "triaged-findings.json")
@@ -173,8 +174,9 @@ def write_sarif(output_dir: Path, baseline: dict | None = None) -> Path:
     if baseline is not None:
         sarif = apply_baseline(sarif, baseline)
     out_path = output_dir / "findings.sarif"
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(sarif, indent=2))
+    # Typed outward sink: write_redacted accepts only a RedactedMapping, so this
+    # only compiles because `sarif` came from build_sarif/apply_baseline (#2048).
+    write_redacted(out_path, sarif)
     return out_path
 
 
@@ -275,7 +277,7 @@ def sarif_baseline_diff(current: dict | None, baseline: dict | None) -> SarifDif
     return SarifDiff(new=new, fixed=fixed, unchanged=unchanged)
 
 
-def apply_baseline(current: dict, baseline: dict | None) -> dict:
+def apply_baseline(current: RedactedMapping, baseline: dict | None) -> RedactedMapping:
     """Return a copy of *current* filtered to results new vs. *baseline*.
 
     The run/tool/rules structure is preserved verbatim (so ``ruleIndex``
@@ -303,4 +305,6 @@ def apply_baseline(current: dict, baseline: dict | None) -> dict:
 
     out = dict(current)
     out["runs"] = runs
-    return out
+    # Filtering a redacted document (dropping/annotating results) introduces no
+    # new strings, so the result is still redacted.
+    return RedactedMapping(out)
