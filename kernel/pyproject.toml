@@ -1,0 +1,22 @@
+# Build config for the optional native kernel (#2053). This is a SEPARATE,
+# opt-in build from the main audit-core package (which stays pure-Python /
+# hatchling). Building this is never required: without the wheel, the
+# `audit_core.kernel` shim falls back to the regex / `_solparse` path.
+#
+# Build locally into your env with:  cd kernel && maturin develop --release
+# Build a wheel with:                cd kernel && maturin build --release
+[build-system]
+requires = ["maturin>=1.5,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "audit-core-kernel"
+version = "0.1.0"
+description = "Optional native analysis kernel for audit-core"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+
+[tool.maturin]
+# Produce audit_core/_kernel*.so so `import audit_core._kernel` resolves.
+module-name = "audit_core._kernel"
+features = ["pyo3/extension-module"]

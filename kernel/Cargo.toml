@@ -1,0 +1,15 @@
+[package]
+name = "audit-core-kernel"
+version = "0.1.0"
+edition = "2021"
+description = "Optional native analysis kernel for audit-core — a precision accelerator with a pure-Python regex fallback (#2053)."
+license = "MIT"
+repository = "https://github.com/KrasForge/audit-core"
+
+# Compiles to `audit_core._kernel`, imported by the `audit_core.kernel` shim.
+[lib]
+name = "_kernel"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.22", features = ["extension-module"] }

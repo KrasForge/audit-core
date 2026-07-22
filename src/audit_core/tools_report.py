@@ -221,6 +221,8 @@ def _phase_summary(results: list[dict]) -> list[dict]:
 
 def report_dict(tools: list[ToolSpec] | None = None) -> dict:
     """Structured report for ``--json`` / MCP consumption."""
+    from audit_core.kernel import kernel_info
+
     results = probe_tools(tools)
     available = sum(1 for r in results if r["available"])
     return {
@@ -228,6 +230,9 @@ def report_dict(tools: list[ToolSpec] | None = None) -> dict:
         "phaseSummary": _phase_summary(results),
         "available": available,
         "total": len(results),
+        # The optional native kernel (#2053): built vs regex-fallback, reported
+        # alongside the external binaries.
+        "kernel": kernel_info(),
     }
 
 
@@ -263,4 +268,12 @@ def format_report(tools: list[ToolSpec] | None = None) -> str:
     available = sum(1 for r in results if r["available"])
     lines.append("")
     lines.append(f"Total: {available}/{len(results)} external tools installed")
+
+    # Optional native kernel presence (#2053), mirroring the binary probes.
+    from audit_core.kernel import kernel_info
+
+    info = kernel_info()
+    mark = "✓" if info["available"] else "✗"
+    detail = f"native (v{info['version']})" if info["available"] else "regex fallback"
+    lines.append(f"Native kernel: {mark} {detail}")
     return "\n".join(lines)
