@@ -32,3 +32,30 @@ lock_never_cleared(L) :- sets_lock(_, L), not has_clear(L).
 // A value mapping written but never read on any key → dead write / mis-key.
 is_read(M) :- reads(_, M).
 write_only_mapping(M) :- writes(_, M), not is_read(M).
+
+// ── Family extension (#2071): more "absence of a required mechanism" shapes.
+// Each is negation-as-failure over a projected, fully-bound predicate, driven by
+// facts the p3 producer (#2055) extracts from real relations.
+//
+//   sensitive_sink(Site)     // Site is an external call / value transfer
+//   has_guard(Site)          // Site is dominated by an access/reentrancy guard
+//   oracle_read(Site)        // Site reads an oracle price
+//   staleness_check(Site)    // Site checks the price's staleness / round
+//   mutating_entry(Fn)       // Fn is an externally-reachable state mutator
+//   has_pause_gate(Fn)       // Fn is gated by a pause / whenNotPaused check
+
+// A storage mapping read but never written on any path → uninitialized / mis-keyed read.
+is_written(M) :- writes(_, M).
+read_never_written(M) :- reads(_, M), not is_written(M).
+
+// A sensitive sink with no dominating guard → unguarded value/authority egress.
+guarded_site(S) :- has_guard(S).
+unguarded_sink(S) :- sensitive_sink(S), not guarded_site(S).
+
+// An oracle price read with no staleness check → stale-price exposure.
+has_staleness(S) :- staleness_check(S).
+oracle_no_staleness(S) :- oracle_read(S), not has_staleness(S).
+
+// A state-mutating entry with no pause gate → cannot be halted in an incident.
+pause_gated(F) :- has_pause_gate(F).
+unpausable_mutation(F) :- mutating_entry(F), not pause_gated(F).
