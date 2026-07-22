@@ -42,6 +42,11 @@ class ShapeFunction:
     reads: tuple[str, ...]
     writes: tuple[str, ...]
     write_after_call: bool
+    line: int = 0
+    # A *declared* guard — a modifier / decorator (onlyOwner, nonReentrant) — as
+    # distinct from `guarded`, which also counts an inline require/if. Queries
+    # that mean "no access/reentrancy guard on the entry" key on this (#2070).
+    has_modifier: bool = False
 
     def sexpr(self) -> str:
         flags = []
@@ -111,6 +116,8 @@ def _shape_function(fn: FunctionNode, state_vars: set[str]) -> ShapeFunction:
         reads=tuple(reads),
         writes=tuple(writes),
         write_after_call=wac,
+        line=fn.line,
+        has_modifier=bool(fn.modifiers),
     )
 
 
