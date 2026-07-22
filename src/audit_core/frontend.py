@@ -52,6 +52,15 @@ class FunctionNode:
     returns: tuple[Parameter, ...]
     line: int
     has_assembly: bool = False
+    # The function body text (between the braces), comments/strings already
+    # stripped. Kept for fact extraction (#2055); excluded from the normalized
+    # IR (to_dict) to keep it lean.
+    body: str = ""
+
+    @property
+    def reachable(self) -> bool:
+        """Externally callable (public/external), so its params are attacker input."""
+        return self.visibility in ("public", "external")
 
     def to_dict(self) -> dict:
         return {
@@ -253,9 +262,11 @@ def _parse_functions(body: str, base_offset: int, full: str) -> tuple[FunctionNo
         if kind == "function" and not name:
             fn_kind = "fallback"
         has_assembly = False
+        fn_body = ""
         if brace != -1 and (semi == -1 or brace < semi):
             body_end = _match_brace(body, brace)
-            has_assembly = "assembly" in body[brace:body_end]
+            fn_body = body[brace + 1 : body_end]
+            has_assembly = "assembly" in fn_body
         funcs.append(FunctionNode(
             name=name or "",
             kind=fn_kind,
@@ -266,6 +277,7 @@ def _parse_functions(body: str, base_offset: int, full: str) -> tuple[FunctionNo
             returns=returns,
             line=_line_of(full, base_offset + m.start()),
             has_assembly=has_assembly,
+            body=fn_body,
         ))
     return tuple(funcs)
 
