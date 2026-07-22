@@ -21,10 +21,23 @@ mnemonic, an API key inside an RPC URL, and a bearer token **are**.
 
 from __future__ import annotations
 
+import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from pathlib import Path
+from typing import NewType
 
 from audit_core._bip39 import BIP39_WORDS
+
+# "Has passed the redaction guard" as a type (#2048). ``Redacted`` is only
+# constructible via :func:`redact`, and ``RedactedMapping`` only via
+# :func:`redact_mapping`. A typed outward sink (:func:`write_redacted`, the SARIF
+# and report writers) accepts only these, so a raw ``str`` / ``dict`` reaching an
+# outward channel is a *type* error — the Python-level approximation of "you
+# cannot serialize un-redacted output." At runtime a ``NewType`` is a no-op, so
+# on-disk output is unchanged.
+Redacted = NewType("Redacted", str)
+RedactedMapping = NewType("RedactedMapping", dict)
 
 __all__ = ["redact", "redact_obj", "contains_secret"]
 
@@ -286,18 +299,20 @@ _RULES: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]] = [
 ]
 
 
-def redact(text: str) -> str:
+def redact(text: str) -> Redacted:
     """Return *text* with common secret shapes masked as ``[REDACTED]``.
 
     Conservative by design: ordinary audit content (EVM addresses, selectors,
-    short hex literals, normal prose) is left unchanged.
+    short hex literals, normal prose) is left unchanged. The return type
+    ``Redacted`` marks the string as having passed the guard — this is the only
+    sanctioned constructor of that type (#2048).
     """
     if not text or not isinstance(text, str):
-        return text
+        return Redacted(text)
     result = text
     for pattern, replacement in _RULES:
         result = pattern.sub(replacement, result)
-    return result
+    return Redacted(result)
 
 
 def redact_obj(obj: object) -> object:
@@ -377,3 +392,31 @@ def relativize_paths(obj: object, roots: list[str] | tuple[str, ...]) -> object:
         return node
 
     return _walk(obj)
+
+
+def redact_mapping(obj: dict, roots: Sequence[str] = ()) -> RedactedMapping:
+    """The sanctioned constructor for an outward-facing dict artifact (#2048).
+
+    Runs both outward-hygiene passes — relativize machine-local paths (when
+    *roots* are given), then scrub every string leaf of secrets — and tags the
+    result ``RedactedMapping``. A typed outward sink (:func:`write_redacted`, the
+    SARIF / report writers) accepts only a value that came through here, so a
+    document that skipped redaction is a type error rather than a silent leak.
+    """
+    scrubbed = relativize_paths(obj, list(roots)) if roots else obj
+    scrubbed = redact_obj(scrubbed)
+    if not isinstance(scrubbed, dict):  # pragma: no cover - obj is always a dict
+        scrubbed = dict(obj)
+    return RedactedMapping(scrubbed)
+
+
+def write_redacted(path: Path | str, data: RedactedMapping, *, indent: int = 2) -> None:
+    """Write a redacted mapping to *path* as JSON.
+
+    Accepts only a :data:`RedactedMapping` — a raw ``dict`` that has not passed
+    :func:`redact_mapping` is a type error here. This is the Python-level
+    approximation of "you cannot serialize un-redacted output outward."
+    """
+    out = Path(path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(data, indent=indent))

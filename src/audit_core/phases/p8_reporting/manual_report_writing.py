@@ -26,6 +26,7 @@ from audit_core.models import (
     effective_severity,
 )
 from audit_core.phases.p8_reporting.cwe_swc import cwe_swc_for
+from audit_core.redact import RedactedMapping, redact_mapping
 from audit_core.runner import log, save_raw
 
 PHASE = "8C"
@@ -711,7 +712,7 @@ def finalize_report_hygiene(
     report: dict,
     repo: Path | str | None = None,
     output_dir: Path | str | None = None,
-) -> dict:
+) -> RedactedMapping:
     """Scrub the assembled report before it is written outward-facing. (#1967)
 
     Two passes, in order:
@@ -725,14 +726,12 @@ def finalize_report_hygiene(
        artefact never ships in the report (CLAUDE.md "Before sharing anything
        outward").
 
-    A no-op on a clean, already-relative report.
+    Both passes are done by :func:`~audit_core.redact.redact_mapping`, whose
+    ``RedactedMapping`` return type marks the report as outward-safe (#2048). A
+    no-op on a clean, already-relative report.
     """
-    from audit_core.redact import redact_obj, relativize_paths
-
     roots = [str(p) for p in (output_dir, repo) if p]
-    scrubbed = relativize_paths(report, roots)
-    scrubbed = redact_obj(scrubbed)
-    return scrubbed if isinstance(scrubbed, dict) else report
+    return redact_mapping(report, roots)
 
 
 def run_manual_report_writing(
