@@ -51,6 +51,18 @@ This file provides guidance to agents when working with code in this repository.
 - **Fixtures**: Minimal use of pytest fixtures; tests are mostly self-contained
 
 ## Architecture Notes
+- **Functional core / imperative shell (#2050)**: analysis logic lives in **pure**
+  functions — no subprocess, file, network, or clock — that take source
+  text / data and return value objects. The **shell** (a thin `run_*` / `scan_repo`
+  wrapper) does *all* the I/O: it reads files, calls the pure core, and writes the
+  artifact. Keeping the two apart is what makes a core trivially unit- and
+  property-testable (#2049) and isolates the effectful surface (#2045 `Outcome`,
+  #2048 `Redacted`). **Reference exemplar**: `phases/p3_automated_triage/rounding_scan.py`
+  — pure core (`find_rounding_sites`, `classify_rounding`, `find_precision_shapes`,
+  `scan_findings`, `build_run`, `fold_into_static_analysis`) under a shell
+  (`scan_repo`, which is the only function that touches the filesystem). Other
+  phases converge to this shape opportunistically; the interleaved
+  standard-analyzer wrappers are the shape to fix, not to copy.
 - **Core flow**: CLI → phase modules → external tool execution → JSON artifact generation
 - **MCP layer**: Parallel to CLI, exposes same functionality via MCP protocol
 - **Data models**: Centralized dataclasses in `src/audit_core/models.py`; used across phases

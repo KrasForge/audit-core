@@ -465,8 +465,20 @@ def build_run(findings: list[StaticAnalysisFinding]) -> StaticAnalysisRun:
     )
 
 
+# ── Imperative shell ───────────────────────────────────────────────────────
+# Everything above is the functional core: pure transforms over source *text*
+# (no file / subprocess / network / clock), returning value objects. The shell
+# below is the only part that performs I/O — it reads the repo's sources and
+# hands them to the pure core. This is the reference core/shell split (#2050);
+# see AGENTS.md "Functional core / imperative shell".
+
+
 def scan_repo(repo: Path) -> list[StaticAnalysisFinding]:
-    """Scan a repo's in-scope Solidity for rounding and precision findings."""
+    """Scan a repo's in-scope Solidity for rounding and precision findings.
+
+    The imperative shell: reads the repo's sources (the only I/O here) and hands
+    them to the pure ``scan_findings`` core.
+    """
     from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
 
     return scan_findings(gather_sources(Path(repo)))
