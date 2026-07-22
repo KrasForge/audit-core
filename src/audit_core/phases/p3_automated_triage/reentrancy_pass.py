@@ -17,6 +17,7 @@ import re
 from dataclasses import asdict, dataclass
 from enum import StrEnum
 from pathlib import Path
+from typing import assert_never
 
 from audit_core.logic import Datalog
 from audit_core.models import (
@@ -396,10 +397,21 @@ def run_reentrancy_pass(
 # -- static-analysis output --------------------------------------------------
 
 _DASP = "DASP-1 Reentrancy"
-_DETECTOR = {
-    "read-only": "read-only-reentrancy",
-    "cross-function": "cross-function-reentrancy",
-}
+
+
+def _detector_for(kind: ReentrancyKind) -> str:
+    """Static-analysis detector id for a reentrancy kind.
+
+    Exhaustive over :class:`ReentrancyKind`: the ``assert_never`` makes adding a
+    new kind a type error here until this mapping handles it (#2047).
+    """
+    match kind:
+        case ReentrancyKind.READ_ONLY:
+            return "read-only-reentrancy"
+        case ReentrancyKind.CROSS_FUNCTION:
+            return "cross-function-reentrancy"
+        case _ as unreachable:  # pragma: no cover - exhaustive over ReentrancyKind
+            assert_never(unreachable)
 
 
 def scan_findings(
@@ -409,7 +421,7 @@ def scan_findings(
     out: list[StaticAnalysisFinding] = []
     for f in run_reentrancy_pass(sources, facts):
         out.append(StaticAnalysisFinding(
-            detector=_DETECTOR.get(f.kind, "reentrancy"),
+            detector=_detector_for(f.kind),
             severity="high",
             file=f.file,
             line=f.line,
