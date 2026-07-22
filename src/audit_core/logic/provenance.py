@@ -55,6 +55,29 @@ def leaf_facts(deriv: Derivation | None) -> list[str]:
     return sorted(out)
 
 
+def rule_chain(deriv: Derivation | None) -> list[str]:
+    """The sorted, de-duplicated rule names used anywhere in the proof tree.
+
+    Complements :func:`leaf_facts`: the *rules* that fired (the "via R1, R2"
+    chain), so a dispute lane can check the reasoning, not just the premises. A
+    proof with no derived steps (a bare fact) has an empty chain.
+    """
+    if deriv is None:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def walk(node: Derivation) -> None:
+        if node.rule is not None and node.rule not in seen:
+            seen.add(node.rule)
+            out.append(node.rule)
+        for p in node.premises:
+            walk(p)
+
+    walk(deriv)
+    return sorted(out)
+
+
 def proof_tree(deriv: Derivation | None) -> dict | None:
     """The full derivation as a JSON-serialisable nested dict, or ``None``.
 
