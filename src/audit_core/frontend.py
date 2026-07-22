@@ -353,3 +353,64 @@ def parse(source: str, path: str = "") -> SourceUnit:
 def parse_sources(sources: list[tuple[str, str]]) -> list[SourceUnit]:
     """Parse the p3 ``[(path, text)]`` source model into typed ASTs."""
     return [parse(text, path) for path, text in sources]
+
+
+# ── Skeleton over the real AST (#2058) ──────────────────────────────────────
+
+
+def _fn_signature(fn: FunctionNode) -> str:
+    """Reconstruct a function/modifier signature from the typed AST."""
+    params = ", ".join(
+        (f"{p.type} {p.name}".strip()) for p in fn.params
+    )
+    head = f"{fn.kind} {fn.name}".strip() if fn.name else fn.kind
+    parts = [f"{head}({params})"]
+    if fn.visibility:
+        parts.append(fn.visibility)
+    if fn.mutability:
+        parts.append(fn.mutability)
+    parts.extend(fn.modifiers)
+    if fn.returns:
+        rets = ", ".join((f"{p.type} {p.name}".strip()) for p in fn.returns)
+        parts.append(f"returns ({rets})")
+    return " ".join(parts)
+
+
+def _elided_body(fn: FunctionNode) -> str:
+    """``{ /* N lines */ }`` for a body-bearing member, or ``;`` for a declaration."""
+    if not fn.body.strip():
+        return ";"
+    n = fn.body.count("\n") + 1
+    return f"{{ /* {n} lines */ }}"
+
+
+def render_skeleton(unit: SourceUnit) -> str:
+    """Render a :class:`SourceUnit` as a signature-level skeleton (#2058).
+
+    Built from the typed AST rather than text brace-matching: every contract,
+    its state variables, and every function/modifier **signature** with the body
+    elided to ``{ /* N lines */ }`` — the whole control surface at a fraction of
+    the source tokens. Normalized (formatting-independent), which the text
+    skeletonizer cannot be.
+    """
+    out: list[str] = []
+    for c in unit.contracts:
+        header = f"{c.kind} {c.name}"
+        if c.bases:
+            header += " is " + ", ".join(c.bases)
+        out.append(f"{header} {{  // L{c.line}")
+        for v in c.state_vars:
+            vis = f" {v.visibility}" if v.visibility else ""
+            const = " constant" if v.constant else ""
+            out.append(f"    {v.type}{vis}{const} {v.name};")
+        for fn in c.functions:
+            body = _elided_body(fn)
+            joiner = " " if body != ";" else ""
+            out.append(f"    {_fn_signature(fn)}{joiner}{body}  // L{fn.line}")
+        out.append("}")
+    return "\n".join(out)
+
+
+def skeleton_from_source(source: str, path: str = "") -> str:
+    """Parse *source* and render its AST skeleton in one step."""
+    return render_skeleton(parse(source, path))
