@@ -42,7 +42,7 @@ Issues = "https://github.com/KrasForge/audit-core/issues"
 # Upper bounds on the lint/type tools guard CI against a breaking major release
 # (ruff in particular changes lint defaults across releases) without pinning so
 # tightly that routine updates churn.
-dev = ["pytest>=7.0,<10", "pytest-cov>=4.0", "ruff>=0.5,<1.0", "mypy>=1.8,<2.0", "pyyaml>=6.0"]
+dev = ["pytest>=7.0,<10", "pytest-cov>=4.0", "ruff>=0.5,<1.0", "mypy>=1.8,<2.0", "pyyaml>=6.0", "hypothesis>=6.0,<7.0"]
 # Economic-simulation enrichment. Optional and import-guarded in code: without
 # these the equilibrium solver falls back to its pure-Python path and the radCAD
 # runner stays scaffold-only. Installing them (pip install audit-core[sim], or
