@@ -176,6 +176,43 @@ def _collect_keys(d: dict, prefix: str = "") -> set[str]:
     return keys
 
 
+def _example_paths(d: dict, prefix: str = "") -> set[str]:
+    """Dotted paths where the template ships an *example object* to document.
+
+    A list serialized as ``[]`` declares no element shape, so it documents no
+    nested field; a dict, or a list carrying an example element, does.
+    """
+    paths: set[str] = set()
+    for k, v in d.items():
+        full = f"{prefix}.{k}" if prefix else k
+        if isinstance(v, dict):
+            paths.add(full)
+            paths |= _example_paths(v, full)
+        elif isinstance(v, list) and v and isinstance(v[0], dict):
+            paths.add(full)
+            paths |= _example_paths(v[0], full)
+    return paths
+
+
+# Model key paths deliberately left undeclared in their template. Every entry
+# needs a reason — an omission recorded here is a decision; anything else is
+# drift and fails `test_template_documents_every_model_field`. (#2202, #2220)
+_UNDECLARED_OK: dict[tuple[str, str], set[str]] = {}
+
+# Artefact-level template keys that no model declares. Each needs a reason.
+#
+# Empty by design: the canonical templates are also the golden artefacts
+# `tests/test_artifact_io.py` strict-loads, and `artifact_io.load_strict`
+# rejects any key the model does not declare — so an undeclared key cannot go
+# in a template without putting the two guards in conflict. The one candidate
+# (#2202) is the per-finding `disclosure` block 8.6 overlays onto report.json
+# findings (`merge_embargo_into_report`, #1207); it is documented in
+# docs/artifacts.md instead. It is deliberately not a `ReportFinding` field
+# either — the key's *absence* is the signal that no embargo matched the
+# finding, which a dataclass default would erase.
+_ARTEFACT_ONLY_KEYS: dict[tuple[str, str], set[str]] = {}
+
+
 # ── tests ──────────────────────────────────────────────────────────────
 
 
@@ -241,7 +278,7 @@ def test_template_keys_match_model(
     model_keys = _model_keys_recursive(model_cls)
     tmpl_keys = _collect_keys(tmpl_data)
 
-    extra = tmpl_keys - model_keys
+    extra = tmpl_keys - model_keys - _ARTEFACT_ONLY_KEYS.get((phase, name), set())
     assert not extra, (
         f"{phase}/{name} has keys not in {model_cls.__name__}: {sorted(extra)}"
     )
@@ -252,6 +289,52 @@ def test_template_keys_match_model(
     missing = model_top - tmpl_top
     assert not missing, (
         f"{phase}/{name} missing top-level keys vs {model_cls.__name__}: {sorted(missing)}"
+    )
+
+
+@pytest.mark.parametrize(
+    "phase,name,model_cls",
+    [
+        pytest.param(phase, name, cls, id=f"{phase}/{name}")
+        for (phase, name), cls in sorted(_TEMPLATE_MODEL_MAP.items())
+    ],
+)
+def test_template_documents_every_model_field(
+    phase: str, name: str, model_cls: type,
+) -> None:
+    """Regression (#2202, #2220): the symmetric counterpart of the extras check.
+
+    ``test_template_keys_match_model`` asserts ``tmpl_keys - model_keys`` (extra
+    keys) and ``model_top - tmpl_top`` (**top-level** omissions) — so a field
+    added to a *nested* model reached the model without ever reaching the
+    canonical template, which is how ``coverageLimitations`` (#1279),
+    ``description`` (#1664), ``mergedFrom`` (#1305), ``impactFloor`` (#1964),
+    ``appliedRules``, ``chainRationale`` and ``suggestedSeverity`` (#1960) all
+    drifted. This asserts ``model_keys - tmpl_keys`` at *every* depth, so the
+    next omission is a build failure rather than a periodic audit.
+
+    Scope: wherever a template ships an example object, that object must
+    document every field its model emits. A list serialized as ``[]`` declares
+    no element shape and is exempt — requiring an example element for every
+    empty list is a separate (and much larger) editorial decision.
+    """
+    root = _templates_root()
+    tmpl_data = json.loads((root / phase / name).read_text())
+    model_top = _model_top_keys(model_cls)
+    if "meta" not in model_top:
+        tmpl_data.pop("meta", None)
+
+    tmpl_keys = _collect_keys(tmpl_data)
+    documented = _example_paths(tmpl_data)
+    missing = {
+        k for k in _model_keys_recursive(model_cls) - tmpl_keys
+        if "." not in k or k.rsplit(".", 1)[0] in documented
+    } - _UNDECLARED_OK.get((phase, name), set())
+
+    assert not missing, (
+        f"{phase}/{name} omits fields {model_cls.__name__} emits: {sorted(missing)}. "
+        f"Add them to the template with type-correct empty values, or record the "
+        f"omission in _UNDECLARED_OK with a reason."
     )
 
 

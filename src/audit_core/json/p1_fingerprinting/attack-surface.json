@@ -4,7 +4,7 @@
     { "pattern": "", "files": [] }
   ],
   "lifecycle": [
-    { "state": "", "entryFunctions": [], "exitFunctions": [] }
+    { "state": "", "entryFunctions": [], "exitFunctions": [], "files": [] }
   ],
   "timingDeps": [
     { "pattern": "", "files": [] }

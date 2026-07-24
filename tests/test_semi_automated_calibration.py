@@ -15,6 +15,7 @@ from audit_core.models import (
 from audit_core.phases.p7_severity_triage.semi_automated_calibration import (
     _clamp_severity,
     _extract_code_tokens,
+    _read_poc_sources,
     _finding_funds_at_risk_usd,
     _parse_usd,
     _scope_tvl_usd,
@@ -22,7 +23,9 @@ from audit_core.phases.p7_severity_triage.semi_automated_calibration import (
     annotate_immunefi_payout,
     check_calibration_mistakes,
     compute_immunefi_payout_band,
+    compute_chain_severity,
     detect_chains,
+    extract_poc_assumptions,
     flag_design_vs_impl,
     run_semi_automated_calibration,
     suggest_severity,
@@ -482,11 +485,38 @@ class TestAnnotateConditions:
         annotate_conditions(cfs, findings)
         assert cfs[0].conditionAnnotation.conditionRealism == "edge-case"
 
-    def test_poc_assumptions_extracted(self):
+    def test_poc_assumptions_extracted_from_poc_source(self, tmp_path: Path):
+        # #2223: the extraction used to scan `poc["file"]` — a filesystem path —
+        # line-by-line for "assume"/"setup:", so for the canonical PoCInfo shape
+        # it found nothing. It now reads the PoC's real source text, resolved by
+        # the orchestrator (the shell) and parsed by a pure core.
+        poc = tmp_path / "Exploit.t.sol"
+        poc.write_text(
+            "// setup: deploy the vault with a 0 balance\n"
+            "// assume the oracle is stale\n"
+            "function test_exploit() {}\n"
+        )
         cfs = [SeverityCalibrationFinding(findingId="F-1")]
-        findings = [{"id": "F-1", "poc": "// setup: deploy with 0 balance\nfunction test() {}"}]
-        annotate_conditions(cfs, findings)
-        assert cfs[0].conditionAnnotation.hasConditions is True
+        findings = [{"id": "F-1", "poc": {"file": str(poc)}}]
+        annotate_conditions(cfs, findings, _read_poc_sources(tmp_path, findings))
+        ann = cfs[0].conditionAnnotation
+        assert ann.hasConditions is True
+        assert any("setup:" in c for c in ann.conditions)
+        assert any("assume" in c for c in ann.conditions)
+
+    def test_poc_source_absent_contributes_no_conditions(self, tmp_path: Path):
+        # A PoC path that does not exist degrades to no conditions rather than
+        # inventing a pseudo-condition out of the path string. (#2223)
+        cfs = [SeverityCalibrationFinding(findingId="F-1")]
+        findings = [{"id": "F-1", "poc": {"file": "test/Missing.t.sol"}}]
+        annotate_conditions(cfs, findings, _read_poc_sources(tmp_path, findings))
+        assert cfs[0].conditionAnnotation.hasConditions is False
+
+    def test_extract_poc_assumptions_is_pure(self):
+        assert extract_poc_assumptions(
+            "pragma solidity ^0.8.0;\n// given: attacker holds 1 ether\nfoo();"
+        ) == ["// given: attacker holds 1 ether"]
+        assert extract_poc_assumptions("") == []
 
     def test_poc_dict_shape_does_not_crash(self):
         # Canonical schema: ValidatedFinding.poc is a PoCInfo dict, not a
@@ -926,43 +956,13 @@ MOD = "audit_core.phases.p7_severity_triage.semi_automated_calibration"
 
 
 
-class TestGenerateSeverityCalibrationLLM:
-    def _make_findings(self) -> list[SeverityCalibrationFinding]:
-        return [
-            SeverityCalibrationFinding(
-                findingId="H-01",
-                title="Attacker can drain vault via share inflation",
-                severitySuggestion="Critical",
-                chainDetection=ChainDetection(isChained=True, chainedWith=["M-01"], chainedSeverity="Critical"),
-                conditionAnnotation=ConditionAnnotation(hasConditions=False, conditions=[], conditionRealism=""),
-                designVsImpl=DesignVsImpl(isDesignIssue=False, documentedBehavior=""),
-                calibrationWarnings=[],
-            ),
-            SeverityCalibrationFinding(
-                findingId="M-01",
-                title="Oracle price can be stale for 24h",
-                severitySuggestion="Medium",
-                chainDetection=ChainDetection(),
-                conditionAnnotation=ConditionAnnotation(hasConditions=True, conditions=["stale oracle"], conditionRealism="realistic"),
-                designVsImpl=DesignVsImpl(isDesignIssue=False, documentedBehavior=""),
-                calibrationWarnings=["low confidence"],
-            ),
-        ]
+class TestRunCalibration:
+    """#2223: was TestRunCalibrationLLM, asserting `llmSeverity == ""`. Those
+    fields were residue from a removed posture-A LLM path that no producer ever
+    wrote, and have been deleted; the orchestrator assertion is kept as a plain
+    smoke test that 7B produces a calibrated finding per prep finding."""
 
-
-
-
-
-
-
-
-
-
-
-
-class TestRunCalibrationLLM:
-
-    def test_orchestrator_default_no_llm(self, tmp_path: Path):
+    def test_orchestrator_calibrates_every_prep_finding(self, tmp_path: Path):
         result = run_semi_automated_calibration(
             tmp_path,
             {"findings": SAMPLE_PREP_FINDINGS},
@@ -970,7 +970,8 @@ class TestRunCalibrationLLM:
             SAMPLE_THREAT_MODEL,
             SAMPLE_SCOPE,
         )
-        assert result.findings[0].llmSeverity == ""
+        assert len(result.findings) == len(SAMPLE_PREP_FINDINGS)
+        assert not hasattr(result.findings[0], "llmSeverity")
 
 
 # ── 7B.7  Immunefi TVL → payout bands (#1189) ────────────────────────────
@@ -1075,3 +1076,109 @@ class TestImmunefiPayoutBands:
         assert floor <= cap, f"floor {band.payoutFloorUsd} > cap {band.payoutCapUsd}"
         assert band.estimateUsd == "$200"
         assert band.payoutCapUsd == "$200"
+
+
+# ── #2213 — sub-reporting-bar platform labels must not escalate ──────────
+
+
+class TestOffLadderPlatformLabels:
+    """7A.4 legitimately emits labels outside the canonical ladder — `QA`
+    (Code4rena / CodeHawks) and `invalid` (Sherlock). Ranking an unrecognised
+    label 2 (Medium) let two findings the rubric graded *below the reporting
+    bar* satisfy the ">= 2 Medium+" chain rule and surface as a High. (#2213)
+    """
+
+    @staticmethod
+    def _pair(label: str, classification: str) -> tuple[dict, list[dict]]:
+        base = {"id": "F-1", "severity": label, "classification": classification,
+                "accessLevel": "permissionless"}
+        other = {"id": "F-2", "severity": label, "classification": classification,
+                 "accessLevel": "permissionless"}
+        return base, [other]
+
+    def test_two_qa_findings_stay_qa(self):
+        base, chained = self._pair("QA", "oracle-abuse")
+        sev, rationale = compute_chain_severity(base, chained)
+        assert sev == "QA", rationale
+        assert "below the reporting bar" in rationale
+
+    def test_two_invalid_findings_stay_invalid(self):
+        base, chained = self._pair("invalid", "dilution")
+        sev, rationale = compute_chain_severity(base, chained)
+        assert sev == "invalid", rationale
+
+    def test_off_ladder_label_is_not_rewritten_to_informational(self):
+        # Ranking unknown labels 0 would make max_rank <= 1 return
+        # _RANK_TO_SEVERITY[0] = "Informational", *rewriting* the platform's own
+        # label. The no-escalation path must hold the original label.
+        base, chained = self._pair("QA", "theft")
+        sev, _ = compute_chain_severity(base, chained)
+        assert sev == "QA"
+
+    def test_off_ladder_constituent_does_not_count_toward_medium_plus(self):
+        # One genuine Medium + one QA is not "2 Medium+ findings".
+        base = {"id": "F-1", "severity": "Medium", "classification": "theft",
+                "accessLevel": "conditional"}
+        chained = [{"id": "F-2", "severity": "QA", "classification": "theft",
+                    "accessLevel": "conditional"}]
+        sev, rationale = compute_chain_severity(base, chained)
+        assert sev == "Medium", rationale
+
+    def test_genuine_two_medium_chain_still_escalates(self):
+        # The existing behaviour must be untouched.
+        base = {"id": "F-1", "severity": "Medium", "classification": "theft",
+                "accessLevel": "conditional"}
+        chained = [{"id": "F-2", "severity": "Medium", "classification": "dilution",
+                    "accessLevel": "conditional"}]
+        sev, rationale = compute_chain_severity(base, chained)
+        assert sev == "High", rationale
+
+
+# ── #2215 / #2216 — whole-word keyword matching ─────────────────────────
+
+
+class TestKeywordBoundaries:
+    @staticmethod
+    def _design(text: str):
+        cf = SeverityCalibrationFinding(findingId="F-1")
+        flag_design_vs_impl([cf], [{"id": "F-1", "title": text}])
+        return cf.designVsImpl
+
+    @staticmethod
+    def _realism(text: str) -> str:
+        cf = SeverityCalibrationFinding(findingId="F-1")
+        annotate_conditions([cf], [{"id": "F-1", "conditions": text}])
+        return cf.conditionAnnotation.conditionRealism
+
+    def test_unintended_is_not_a_design_issue(self):
+        # "unintended" contains "intended". (#2215)
+        assert self._design("Unintended fee accrual to the wrong sink").isDesignIssue is False
+
+    def test_undocumented_is_not_documented_behaviour(self):
+        d = self._design("Undocumented admin backdoor")
+        assert d.isDesignIssue is False
+        assert d.documentedBehavior is False
+
+    def test_spec_contradiction_is_not_a_design_issue(self):
+        # The damaging row: a spec violation is the highest-value bug class here
+        # and was graded "working as intended".
+        d = self._design("implementation contradicts the specification")
+        assert d.isDesignIssue is False
+        assert d.documentedBehavior is False
+
+    def test_genuine_design_issue_still_flagged(self):
+        d = self._design("This is working as intended and documented in the readme")
+        assert d.isDesignIssue is True
+        assert d.documentedBehavior is True
+
+    def test_whenever_does_not_read_as_unlikely(self):
+        assert self._realism("whenever a liquidation occurs") == "likely"
+
+    def test_ledger_and_hedge_do_not_read_as_edge_case(self):
+        assert self._realism("the ledger balance is updated") == "likely"
+        assert self._realism("a hedge position is open") == "likely"
+
+    def test_genuine_realism_keywords_still_fire(self):
+        assert self._realism("requires an extreme price move") == "unlikely"
+        assert self._realism("only in an edge case") == "edge-case"
+        assert self._realism("theoretical only") == "edge-case"

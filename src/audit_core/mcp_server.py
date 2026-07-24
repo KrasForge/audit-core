@@ -3772,8 +3772,8 @@ async def prepare_severity_decisions(
 
     Assembles one task per finding carrying the 7A prep signals (rubric, typical
     severity, calibrated confidence, triage pre-fills) and the 7B calibration
-    signals (severity suggestion, the prior llmSeverity + severityReasoning,
-    chain rationale, warnings). The framework does NOT call an LLM: **you (the
+    signals (severity suggestion, chain detection + rationale, condition
+    annotation, design-vs-impl, warnings). The framework does NOT call an LLM: **you (the
     connected agent) weigh the signals** and call ``apply_severity_decisions``
     with a proposed finalSeverity + justification per findingId. Writes
     severity-decision-tasks.json. Reads severity-prep.json, severity-calibration.json.
@@ -3867,7 +3867,7 @@ async def apply_report_writeups(
     r, o = _resolve(repo, output_dir)
     p8 = o / "p8_reporting"
     report = _upstream(o, "p8_reporting", "report.json")
-    result = _apply_rw(report, proposals, output_dir=p8)
+    result = _apply_rw(report, proposals, output_dir=p8, repo=r)
     return await _write_and_return(
         p8 / "report-writeups-applied.json", result["apply"], ctx
     )

@@ -11,6 +11,8 @@ from audit_core.models import (
     SeverityPrepFinding,
 )
 from audit_core.phases.p7_severity_triage.automated_severity_prep import (
+    _CANTINA_LI_GRID,
+    PLATFORM_RULES,
     _corroborate_economic_paths,
     _detect_chainable,
     _finding_dup_signals,
@@ -21,6 +23,7 @@ from audit_core.phases.p7_severity_triage.automated_severity_prep import (
     categorise_impact,
     lookup_platform_rubric,
     prefill_triage,
+    resolve_confidence,
     run_automated_severity_prep,
     score_confidence,
     score_duplicate_likelihood,
@@ -1356,3 +1359,169 @@ class TestCLIIntegration:
         data = json.loads(result_path.read_text())
         assert len(data["findings"]) == 5
         assert data["findings"][0]["findingId"] == "H-01"
+
+
+# ── #2214 — 7A.4 grades on the calibrated band, not the coarse score ─────
+
+
+class TestRubricUsesCalibratedConfidence:
+    """7A.4 was the one *grading* site in p7 still reading the coarse 7A.3
+    signal-count confidence, while 7B.5 and 7C both prefer the calibrated band
+    (#1301). When they disagreed the rubric declined a cap that 7B.5 then
+    immediately recommended — and it erred toward over-grading. (#2214)"""
+
+    @staticmethod
+    def _finding(band: str, coarse: str) -> SeverityPrepFinding:
+        from audit_core.models import CalibratedConfidence
+        return SeverityPrepFinding(
+            findingId="F-1",
+            title="drains the vault",
+            impactCategory="User fund theft (permissionless)",
+            typicalSeverity="Critical",
+            accessLevel="permissionless",
+            scope="protocol-wide",
+            confidenceScore=ConfidenceScore(autoConfidence=coarse, hasPoc=False),
+            confidence=CalibratedConfidence(band=band, value=0.28),
+        )
+
+    def test_resolve_confidence_prefers_the_calibrated_band(self):
+        assert resolve_confidence(self._finding("low", "medium")) == "low"
+        # …and falls back to the coarse score only when the band is absent.
+        assert resolve_confidence(self._finding("", "medium")) == "medium"
+
+    def test_resolve_confidence_accepts_the_serialised_dict_form(self):
+        # 7B.5 and 7C read the prep finding as a dict; one helper serves all
+        # three sites so a fourth precedence rule cannot appear.
+        assert resolve_confidence({
+            "confidence": {"band": "low"},
+            "confidenceScore": {"autoConfidence": "medium"},
+        }) == "low"
+        assert resolve_confidence({"confidenceScore": {"autoConfidence": "high"}}) == "high"
+        assert resolve_confidence({}) == ""
+
+    def test_low_calibrated_band_caps_a_coarse_medium_grade(self):
+        spf = self._finding("low", "medium")
+        lookup_platform_rubric([spf], {"engagement": {"platform": "cantina"}})
+        graded = spf.platformRubric.suggestedSeverity
+
+        coarse_only = self._finding("", "medium")
+        lookup_platform_rubric([coarse_only], {"engagement": {"platform": "cantina"}})
+
+        # The calibrated band is worse than the coarse score, so the grade must
+        # not exceed what the coarse score alone would have produced.
+        assert graded != "Critical"
+        assert _SEVERITY_ORDER.index(graded) <= _SEVERITY_ORDER.index(
+            coarse_only.platformRubric.suggestedSeverity
+        )
+
+
+_SEVERITY_ORDER = ["Informational", "Low", "Medium", "High", "Critical"]
+
+
+# ── #2225 — a profitable p6 economic path raises the impact floor ────────
+
+
+class TestEconomicImpactFloor:
+    """`EconomicAttackPaths.maxSeverity` was documented "for the p7 severity
+    pass" but p7 read neither it nor the per-path severity: the p6 economic
+    verdict reached the grade only as an inert `chainable` hint. The lowering
+    direction ("not profitable" lowers severity) had a mechanism; the raising
+    direction had none. (#2225)"""
+
+    @staticmethod
+    def _prep() -> SeverityPrepFinding:
+        return SeverityPrepFinding(
+            findingId="F-1", title="oracle spot price", typicalSeverity="Medium",
+        )
+
+    def test_profitable_critical_path_raises_the_floor(self):
+        spf = self._prep()
+        _corroborate_economic_paths([spf], {"paths": [
+            {"profitable": True, "severity": "Critical", "crossRefs": ["F-1"],
+             "netProfitUsd": 250_000.0},
+        ]})
+        assert spf.impactFloor == "Critical"
+        assert spf.typicalSeverity == "Critical"
+        assert spf.triagePreFill.chainable is True
+
+    def test_unprofitable_path_does_not_raise(self):
+        spf = self._prep()
+        _corroborate_economic_paths([spf], {"paths": [
+            {"profitable": False, "severity": "Critical", "crossRefs": ["F-1"]},
+        ]})
+        assert spf.impactFloor == ""
+        assert spf.typicalSeverity == "Medium"
+
+    def test_default_info_severity_is_not_a_floor(self):
+        # EconomicAttackPath.severity defaults to "info" — it corroborates
+        # nothing and must not become a floor.
+        spf = self._prep()
+        _corroborate_economic_paths([spf], {"paths": [
+            {"profitable": True, "severity": "info", "crossRefs": ["F-1"]},
+        ]})
+        assert spf.impactFloor == ""
+        assert spf.triagePreFill.chainable is True
+
+    def test_floor_only_ever_raises(self):
+        spf = self._prep()
+        spf.impactFloor = "Critical"
+        spf.typicalSeverity = "Critical"
+        _corroborate_economic_paths([spf], {"paths": [
+            {"profitable": True, "severity": "Medium", "crossRefs": ["F-1"]},
+        ]})
+        assert spf.impactFloor == "Critical"
+        assert spf.typicalSeverity == "Critical"
+
+    def test_highest_of_several_paths_wins(self):
+        spf = self._prep()
+        _corroborate_economic_paths([spf], {"paths": [
+            {"profitable": True, "severity": "Medium", "crossRefs": ["F-1"]},
+            {"profitable": True, "severity": "High", "crossRefs": ["F-1"]},
+        ]})
+        assert spf.impactFloor == "High"
+
+    def test_unreferenced_finding_is_untouched(self):
+        spf = self._prep()
+        _corroborate_economic_paths([spf], {"paths": [
+            {"profitable": True, "severity": "Critical", "crossRefs": ["OTHER"]},
+        ]})
+        assert spf.impactFloor == ""
+        assert spf.triagePreFill.chainable is False
+
+
+# ── #2221 — the rubric data and the code grid are one source of truth ────
+
+
+class TestSeverityRubricsWiring:
+    def test_cantina_grid_is_derived_from_the_shipped_data(self):
+        from audit_core import severity_rubrics
+        for (likelihood, impact), cell in _CANTINA_LI_GRID.items():
+            assert cell == severity_rubrics.severity(
+                impact, likelihood, platform="cantina",
+            ), f"code/data disagree at impact={impact} likelihood={likelihood}"
+
+    def test_low_impact_low_likelihood_is_informational(self):
+        # The cell the two encodings had already drifted apart on: the data said
+        # Low, the code said Informational. The code is what docs/severity-model
+        # documents, so the data was corrected to match.
+        assert _CANTINA_LI_GRID[("low", "low")] == "Informational"
+
+    def test_every_platform_the_engine_handles_has_a_rubric(self):
+        from audit_core import severity_rubrics
+        missing = set(PLATFORM_RULES) - set(severity_rubrics.platforms())
+        assert not missing, f"platforms with no encoded rubric: {sorted(missing)}"
+
+    def test_no_matrix_emits_a_tier_its_platform_does_not_have(self):
+        from audit_core import severity_rubrics
+        # Code4rena / CodeHawks collapse sub-Medium to QA and have no Critical;
+        # Sherlock has no Low bucket (sub-Medium is invalid) and no Critical.
+        forbidden = {
+            "code4rena": {"Critical", "Low", "Informational"},
+            "codehawks": {"Critical", "Low", "Informational"},
+            "sherlock": {"Critical", "Low", "Informational"},
+        }
+        for platform, banned in forbidden.items():
+            tiers = {c["severity"] for c in severity_rubrics.as_grid(platform)}
+            assert not (tiers & banned), (
+                f"{platform} rubric emits tiers it does not have: {sorted(tiers & banned)}"
+            )

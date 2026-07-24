@@ -13,6 +13,7 @@ from audit_core.models import (
     TriagedPoCInfo,
 )
 from audit_core.phases.p7_severity_triage.manual_severity_judgment import (
+    _impact_enum,
     apply_edge_case_adjustments,
     apply_platform_overrides,
     apply_sherlock_loss_floor,
@@ -1196,3 +1197,102 @@ class TestSherlockLossFloorApplied:
             "platform": "code4rena", "suggestedSeverity": "medium"}}]}
         apply_platform_overrides([tf], prep, {"platform": "code4rena"})
         assert tf.severity == "medium"
+
+
+# ── #2217 — a missing chainedSeverity must never blank a grade ───────────
+
+
+def test_chain_without_chained_severity_leaves_severities_untouched():
+    """#2217: `isChained: true` with no `chainedSeverity` normalised to "",
+    which is not in the rank table, so the `, 2` fallback scored it Medium —
+    escalatable against any Low member — and the empty string was then written
+    straight onto the representative's severity. `severity` is a required,
+    enum-valued field of the shipped triaged-findings.json contract, read by
+    report_prep, the SARIF export and the severity histogram.
+
+    7B always populates chainedSeverity today; the trigger is an artefact 7B did
+    not write — a hand-edited severity-calibration.json (7C is explicitly the
+    manual tier), a partially-written file, or a third-party producer.
+    ChainDetection.chainedSeverity defaults to "" on the model, so the shape is
+    legal.
+    """
+    tri = [TriagedFinding(id="A", severity="low"), TriagedFinding(id="B", severity="low")]
+    cal = {"findings": [
+        {"findingId": "A", "chainDetection": {"isChained": True, "chainedWith": ["B"]}},
+        {"findingId": "B", "chainDetection": {"isChained": True, "chainedWith": ["A"]}},
+    ]}
+    resolve_chains(tri, cal)
+    assert [(t.id, t.severity) for t in tri] == [("A", "low"), ("B", "low")]
+
+
+def test_chain_with_unknown_chained_severity_is_not_applied():
+    tri = [TriagedFinding(id="A", severity="low"), TriagedFinding(id="B", severity="low")]
+    cal = {"findings": [
+        {"findingId": "A", "chainDetection": {
+            "isChained": True, "chainedWith": ["B"], "chainedSeverity": "sev-9"}},
+        {"findingId": "B", "chainDetection": {"isChained": True, "chainedWith": ["A"]}},
+    ]}
+    resolve_chains(tri, cal)
+    assert all(t.severity == "low" for t in tri)
+
+
+def test_off_ladder_constituent_is_not_escalated_by_a_chain():
+    """#2213: resolve_chains promoted an `invalid` constituent to `high`
+    because the unknown label scored Medium in the escalation test."""
+    tri = [TriagedFinding(id="A", severity="invalid"), TriagedFinding(id="B", severity="qa")]
+    cal = {"findings": [
+        {"findingId": "A", "chainDetection": {
+            "isChained": True, "chainedWith": ["B"], "chainedSeverity": "high"}},
+        {"findingId": "B", "chainDetection": {
+            "isChained": True, "chainedWith": ["A"], "chainedSeverity": "high"}},
+    ]}
+    resolve_chains(tri, cal)
+    assert [(t.id, t.severity) for t in tri] == [("A", "invalid"), ("B", "qa")]
+
+
+def test_genuine_chain_escalation_still_applies():
+    tri = [TriagedFinding(id="A", severity="low"), TriagedFinding(id="B", severity="low")]
+    cal = {"findings": [
+        {"findingId": "A", "chainDetection": {
+            "isChained": True, "chainedWith": ["B"], "chainedSeverity": "high"}},
+        {"findingId": "B", "chainDetection": {
+            "isChained": True, "chainedWith": ["A"], "chainedSeverity": "high"}},
+    ]}
+    resolve_chains(tri, cal)
+    # Exactly one representative is escalated (#1185), the other holds.
+    assert sorted(t.severity for t in tri) == ["high", "low"]
+
+
+# ── #2224 — every impact category must round-trip from its own prose ─────
+
+
+def test_every_impact_category_round_trips_from_7a_prose():
+    """#2224: the fallback matched an enum token against 7A's prose as a
+    contiguous substring, so an interposed word ("Permanent **fund** freeze")
+    defeated the `-`→space normalisation and permanent-freeze / temporary-freeze
+    / trust-violation were unrecoverable — landing empty in
+    triaged-findings.json, and empty as the SARIF rule id, which buckets every
+    affected finding under the generic "triaged-finding".
+
+    Table-driven so a new category is self-checking.
+    """
+    from audit_core.phases.p7_severity_triage.automated_severity_prep import (
+        _CLASSIFICATION_TO_IMPACT,
+    )
+    for enum, (prose, _typical) in _CLASSIFICATION_TO_IMPACT.items():
+        got = _impact_enum("", prose)
+        # "Dilution / unfair redemption" is the label of two enums; the first
+        # declared wins, matching the previous search order.
+        expected = {enum, _CLASSIFICATION_TO_IMPACT and "dilution"}
+        assert got == enum or (prose == "Dilution / unfair redemption" and got in expected), (
+            f"{prose!r} resolved to {got!r}, expected {enum!r}"
+        )
+        assert got, f"{prose!r} resolved to an empty impact category"
+
+
+def test_impact_enum_prefers_the_classification():
+    assert _impact_enum("theft", "Permanent fund freeze") == "theft"
+
+
+def test_impact_enum_unknown_prose_returns_classification():
+    assert _impact_enum("", "something entirely unrelated") == ""

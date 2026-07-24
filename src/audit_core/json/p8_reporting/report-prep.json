@@ -6,7 +6,8 @@
     "auditor": "",
     "date": "",
     "toolsUsed": [],
-    "methodology": ""
+    "methodology": "",
+    "coverageLimitations": []
   },
   "findingIds": [
     {
@@ -22,6 +23,7 @@
       "title": "",
       "severity": "",
       "confidence": "",
+      "description": "",
       "affectedCode": "",
       "rootCause": "",
       "attackScenario": "",
@@ -30,7 +32,8 @@
       "recommendation": "",
       "findingId": "",
       "sourceId": "",
-      "classification": ""
+      "classification": "",
+      "mergedFrom": []
     }
   ],
   "platformTemplate": "",

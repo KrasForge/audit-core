@@ -17,6 +17,11 @@ import json
 import re
 from pathlib import Path
 
+from audit_core.exploit_chaining import severity_rank
+from audit_core.phases.p7_severity_triage.automated_severity_prep import (
+    _CLASSIFICATION_TO_IMPACT,
+    resolve_confidence,
+)
 from audit_core.models import (
     TriagedEconomics,
     TriagedFinding,
@@ -31,9 +36,24 @@ _VALID_SEVERITIES = frozenset({
     "critical", "high", "medium", "low", "informational",
 })
 
+# Derived from the canonical ladder in ``exploit_chaining`` rather than
+# re-declared, so the #1174 "the two phases can never drift" promise covers 7C
+# as well — the table *and* the unknown-label default. (#2213)
 _SEVERITY_RANK: dict[str, int] = {
-    "critical": 4, "high": 3, "medium": 2, "low": 1, "informational": 0,
+    label: severity_rank(label) for label in _VALID_SEVERITIES
 }
+
+
+def _ladder_rank(sev: str) -> int | None:
+    """Canonical rank of ``sev``, or ``None`` when it is off the ladder.
+
+    Platform labels below the reporting bar — ``qa`` (Code4rena / CodeHawks),
+    ``invalid`` (Sherlock) — are not ladder labels, and neither is an absent
+    ``chainedSeverity``. Defaulting them to Medium made them look escalatable
+    and let 7C promote a non-payable finding to High; it also let a missing
+    ``chainedSeverity`` blank a finding's grade outright. (#2213, #2217)
+    """
+    return _SEVERITY_RANK.get(_norm_sev(sev))
 
 # ── Sherlock strict-Medium loss floor (doc 7.3.3) ────────────────────────
 #
@@ -209,18 +229,55 @@ def _norm_sev(sev: str) -> str:
     return (sev or "").strip().lower()
 
 
+# Prose → enum, inverted from 7A's own label table so the two cannot drift.
+# Where two enums share a label ("Dilution / unfair redemption") the first
+# declared wins, matching the previous search order. (#2224)
+_PROSE_TO_IMPACT: dict[str, str] = {}
+for _enum, (_label, _sev) in _CLASSIFICATION_TO_IMPACT.items():
+    _PROSE_TO_IMPACT.setdefault(_label.strip().lower(), _enum)
+del _enum, _label, _sev
+
+
+def _words(text: str) -> list[str]:
+    return re.findall(r"[a-z0-9]+", (text or "").lower())
+
+
+def _is_subsequence(needle: list[str], hay: list[str]) -> bool:
+    """Every ``needle`` word appears in ``hay``, in order, allowing gaps.
+
+    Word-prefix matching, so "leak" matches "leakage".
+    """
+    it = iter(hay)
+    return all(any(h.startswith(n) for h in it) for n in needle)
+
+
 def _impact_enum(classification: str, prose: str) -> str:
     """Canonical impact-category enum.
 
-    Prefers the classification enum; otherwise extracts a known enum token from
-    7A's human-readable prose ("User fund theft (permissionless)" → "theft").
+    Prefers the classification enum; otherwise recovers it from 7A's
+    human-readable prose ("User fund theft (permissionless)" → "theft").
+
+    The prose match is a word *subsequence*, not a contiguous substring: 7A
+    writes "Permanent fund freeze" / "Temporary fund freeze" / "Trust model
+    violation", and an interposed word defeated the old ``-``→space
+    normalisation, so those three categories were unrecoverable and landed
+    empty — including as the SARIF rule id, which bucketed every affected
+    finding under the generic "triaged-finding". This fallback only runs for
+    records carrying neither ``classification`` nor ``suggestedClassification``
+    — exactly when it is the last line of defence. (#2224)
     """
     cls = (classification or "").strip().lower()
     if cls in _IMPACT_ENUMS:
         return cls
-    low = (prose or "").lower()
+    low = (prose or "").strip().lower()
+    if not low:
+        return cls
+    exact = _PROSE_TO_IMPACT.get(low)
+    if exact:
+        return exact
+    hay = _words(low)
     for e in _IMPACT_ENUMS:
-        if e in low or e.replace("-", " ") in low:
+        if _is_subsequence(e.split("-"), hay):
             return e
     return cls
 
@@ -313,13 +370,7 @@ def assign_severity(
         # Confidence: prefer the calibrated band (#1301) that compounds
         # detection × validation × economics; fall back to the coarse 7A.3
         # signal-count auto-score, then to "medium".
-        calibrated = prep.get("confidence") or {}
-        conf_data = prep.get("confidenceScore") or {}
-        confidence = (
-            calibrated.get("band", "")
-            or conf_data.get("autoConfidence", "")
-            or "medium"
-        )
+        confidence = resolve_confidence(prep) or "medium"
 
         # Access from prep
         access = prep.get("accessLevel", "") or "permissionless"
@@ -490,7 +541,25 @@ def resolve_chains(
         return (cal_map.get(fid, {}) or {}).get("chainDetection") or {}
 
     def _target(m: TriagedFinding) -> int:
-        return _SEVERITY_RANK.get(_norm_sev(_chain(m.id).get("chainedSeverity", "")), 2)
+        """Rank of the chain's escalation target for ``m``.
+
+        ``-1`` means "no escalation target": an absent or off-ladder
+        ``chainedSeverity`` (a hand-edited or partially-written
+        severity-calibration.json is a legal shape — ``chainedSeverity``
+        defaults to ``""`` on the model). Defaulting it to Medium made such a
+        member look escalatable and then wrote the empty string straight onto
+        its ``severity``, silently blanking a required enum field that
+        report_prep, the SARIF export and the severity histogram all read.
+        (#2217, #2213)
+        """
+        rank = _ladder_rank(_chain(m.id).get("chainedSeverity", ""))
+        return -1 if rank is None else rank
+
+    def _current(m: TriagedFinding) -> int:
+        """Rank of ``m``'s current severity; ``-1`` for an off-ladder platform
+        label (QA / invalid), which chain math must never escalate."""
+        rank = _ladder_rank(m.severity)
+        return -1 if rank is None else rank
 
     by_id: dict[str, TriagedFinding] = {tf.id: tf for tf in triaged}
     order: dict[str, int] = {tf.id: i for i, tf in enumerate(triaged)}
@@ -530,14 +599,21 @@ def resolve_chains(
         # raises it (the weakest link the chain lifts); pick the highest such
         # target, ties broken by triaged order. Members already at/above their
         # chained severity keep their individual (higher) severity.
+        # A member graded with an off-ladder platform label (QA / invalid) is
+        # below the reporting bar; it is skipped rather than treated as a
+        # Medium waiting to be escalated. A member with no escalation target
+        # (_target == -1) is likewise never escalatable. (#2213, #2217)
         escalatable = [
             m for m in group
-            if _target(m) > _SEVERITY_RANK.get(_norm_sev(m.severity), 2)
+            if _current(m) >= 0 and _target(m) > _current(m)
         ]
         if not escalatable:
             continue
         rep = min(escalatable, key=lambda m: (-_target(m), order.get(m.id, 0)))
-        rep.severity = _norm_sev(_chain(rep.id).get("chainedSeverity", ""))
+        chained_sev = _norm_sev(_chain(rep.id).get("chainedSeverity", ""))
+        if _ladder_rank(chained_sev) is None:
+            continue  # never overwrite a grade with an unknown label
+        rep.severity = chained_sev
 
     _log(f"chain resolution: {chained_count} chained findings in {chains} chains")
 

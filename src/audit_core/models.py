@@ -3539,7 +3539,12 @@ class EconomicAttackPaths(_Artefact):
     empty ``paths`` reads as "considered but not profitable / not applicable",
     not "not looked at"); ``coverageLimitations`` records why the search
     degraded (e.g. no flash-loan surface, offline default sizing params).
-    ``maxSeverity`` is the highest per-path severity, for the p7 severity pass.
+    ``maxSeverity`` is the highest per-path severity, for the p7 severity pass:
+    7A.1 joins each finding to the profitable paths that cite it via
+    ``EconomicAttackPath.crossRefs`` and feeds the path's severity in as an
+    ``impactFloor`` (#1964), so a demonstrated, net-profitable, Critical-sink
+    path raises the finding it rests on — the symmetric counterpart of the
+    documented rule that an explicit "not profitable" verdict lowers it. (#2225)
     """
 
     paths: list[EconomicAttackPath] = field(default_factory=list)
@@ -3930,8 +3935,11 @@ class SeverityCalibrationFinding:
     conditionAnnotation: ConditionAnnotation = field(default_factory=ConditionAnnotation)
     designVsImpl: DesignVsImpl = field(default_factory=DesignVsImpl)
     calibrationWarnings: list[str] = field(default_factory=list)
-    llmSeverity: str = ""
-    severityReasoning: str = ""
+    # NOTE: ``llmSeverity`` / ``severityReasoning`` used to live here as the
+    # hand-off from a posture-A LLM drafting path the framework no longer has.
+    # No producer ever wrote them, so every consumer read a permanent null and
+    # the severity-decision agent was instructed to reconcile against nothing.
+    # Removed rather than given a producer. (#2223)
     # Immunefi TVL→payout band (doc 7.3.1), populated only for immunefi scopes
     # when a funds-at-risk magnitude is known; empty otherwise. (#1189)
     immunefiPayout: ImmunefiPayoutBand = field(default_factory=ImmunefiPayoutBand)
@@ -3990,6 +3998,11 @@ class TriagedFinding:
     poc: TriagedPoCInfo = field(default_factory=TriagedPoCInfo)
     economics: TriagedEconomics = field(default_factory=TriagedEconomics)
     sourcePhase: str = ""
+    # The *original* upstream source id — the p4 finding id (F-001) that the p6
+    # candidate was raised from, copied verbatim from the p6 record's own
+    # back-ref. It is deliberately NOT the p6 candidate id: ``id`` already
+    # carries the CAND-### chain forward, so joins against
+    # validated-findings.json must use ``id``, not ``sourceId``. (#2218)
     sourceId: str = ""
 
 
@@ -4148,6 +4161,12 @@ class ReportFinding:
     cwe: str = ""
     swc: str = ""
     status: str = "open"
+    # Source finding ids folded into this record by the 8A cross-tier
+    # code-locus dedup/merge pass, carried through 8C so a consumer reading
+    # only report.json can see the finding was independently corroborated by
+    # the static/manual/dynamic tiers — the signal that justifies the merge.
+    # Empty for a single-source finding; trailing-optional. (#1305, #2197)
+    mergedFrom: list[str] = field(default_factory=list)
 
 
 @dataclass

@@ -4441,7 +4441,9 @@ def _cmd_report_writeups_apply(args: argparse.Namespace) -> None:
     p8_dir = output_dir / "p8_reporting"
     report = _load_json(args.report, p8_dir / "report.json", None, "report.json")
     proposals = _load_json(args.proposals, None, None, "report writeups")
-    result = apply_report_writeups(report or {}, proposals or [], output_dir=p8_dir)
+    result = apply_report_writeups(
+        report or {}, proposals or [], output_dir=p8_dir, repo=repo,
+    )
     _emit(p8_dir / "report-writeups-applied.json", result["apply"],
           markdown=getattr(args, "markdown", False))
 

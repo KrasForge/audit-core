@@ -8,7 +8,9 @@
       "reason": "",
       "confidence": 0.0,
       "category": "",
-      "correlationGroup": ""
+      "correlationGroup": "",
+      "llmReasoning": "",
+      "tool": ""
     }
   ],
   "suspicious": [
@@ -19,7 +21,9 @@
       "reason": "",
       "confidence": 0.0,
       "category": "",
-      "correlationGroup": ""
+      "correlationGroup": "",
+      "llmReasoning": "",
+      "tool": ""
     }
   ],
   "dismissed": [
@@ -27,7 +31,8 @@
       "detector": "",
       "file": "",
       "line": 0,
-      "dismissalReason": ""
+      "dismissalReason": "",
+      "llmReasoning": ""
     }
   ],
   "extraReviewTargets": [

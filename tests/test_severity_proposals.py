@@ -12,8 +12,7 @@ from audit_core.phases.p7_severity_triage.severity_proposals import (
 _PREP = {"findings": [{"findingId": "F1", "title": "reentrancy",
                        "typicalSeverity": "high",
                        "platformRubric": {"suggestedSeverity": "high"}}]}
-_CAL = {"findings": [{"findingId": "F1", "severitySuggestion": "high",
-                      "llmSeverity": "critical", "severityReasoning": "drains funds"}]}
+_CAL = {"findings": [{"findingId": "F1", "severitySuggestion": "high"}]}
 
 
 def test_prepare_builds_one_task_per_finding_with_signals():
@@ -22,8 +21,12 @@ def test_prepare_builds_one_task_per_finding_with_signals():
     t = res["tasks"][0]
     assert t["findingId"] == "F1"
     assert t["targetFields"] == ["finalSeverity", "justification"]
-    assert t["context"]["calibration"]["llmSeverity"] == "critical"
     assert t["context"]["prep"]["typicalSeverity"] == "high"
+    assert t["context"]["calibration"]["severitySuggestion"] == "high"
+    # #2223: llmSeverity / severityReasoning are gone — no producer ever wrote
+    # them, so the agent is no longer told to reconcile against a null.
+    assert "llmSeverity" not in t["context"]["calibration"]
+    assert "severityReasoning" not in t["context"]["calibration"]
 
 
 def test_prepare_empty_without_inputs():

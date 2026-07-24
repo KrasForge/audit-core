@@ -682,13 +682,18 @@ class TestExtractInformationals:
         assert any("Reentrancy" in i for i in info)
         assert any("False positive" in i for i in info)
 
-    def test_informational_triaged(self):
+    def test_informational_findings_are_not_repeated_here(self):
+        """#2198: an informational-severity *finding* keeps its `I-` id and
+        stays in report.findings. Re-collecting it here produced a "Findings"
+        section followed by an "Informationals" section restating the same
+        items — one home per item."""
         info = _extract_informationals({"discarded": []}, SAMPLE_TRIAGED_FINDINGS)
-        assert any("Missing event" in i for i in info)
+        assert info == []
 
-    def test_combined(self):
+    def test_carries_only_discarded_candidates(self):
         info = _extract_informationals(SAMPLE_VALIDATED_FINDINGS, SAMPLE_TRIAGED_FINDINGS)
-        assert len(info) >= 3
+        discarded = SAMPLE_VALIDATED_FINDINGS.get("discarded") or []
+        assert len(info) == len([d for d in discarded if d.get("title") or d.get("id")])
 
     def test_empty_inputs(self):
         info = _extract_informationals({}, {"findings": []})
@@ -1402,3 +1407,108 @@ class TestMergeReport:
         assert len(report["findings"]) == 1
         # A third identical run reproduces the file exactly.
         assert merge_report(report, rebuilt) == report
+
+
+# ── #2194 — a degraded run must not render as a clean pass ──────────────
+
+
+class TestCoverageLimitationsCarry:
+    """8A computes the #1279 degradation warning into
+    `ReportMeta.coverageLimitations`; 8C rebuilt the meta block from 7 of its 8
+    fields and omitted it, so it never reached report.json and the "Coverage &
+    Limitations" section rendered empty in every deliverable. (#2194)"""
+
+    def test_coverage_limitations_survive_8a_to_8c(self):
+        note = ("Dynamic analysis did not run (test runners skipped or absent): "
+                "the absence of property violations and proven properties is "
+                "unverified, not a clean result.")
+        prep = {"meta": {"commitHash": "abc", "platform": "code4rena",
+                         "coverageLimitations": [note]}}
+        meta, _summary, _overview = compose_executive_summary(prep, {}, {}, {}, [])
+        assert meta.coverageLimitations == [note]
+        assert meta.commitHash == "abc"
+
+    def test_meta_is_rebuilt_wholesale_so_no_field_can_be_dropped(self):
+        import dataclasses
+        from audit_core.models import ReportMeta as _RM
+        raw = {}
+        for f in dataclasses.fields(_RM):
+            raw[f.name] = ["x"] if f.type.startswith("list") else "x"
+        meta, _s, _o = compose_executive_summary({"meta": raw}, {}, {}, {}, [])
+        for f in dataclasses.fields(_RM):
+            assert getattr(meta, f.name) == raw[f.name], f"8C dropped meta.{f.name}"
+
+    def test_unknown_meta_keys_degrade_instead_of_raising(self):
+        meta, _s, _o = compose_executive_summary(
+            {"meta": {"commitHash": "abc", "somethingNew": 1}}, {}, {}, {}, [],
+        )
+        assert meta.commitHash == "abc"
+
+    def test_report_provenance_is_populated_from_upstream(self):
+        """The other dead half of `_coverage_limitation_lines`: Report.provenance
+        existed and was never set, so neither source produced a line. (#2194)"""
+        prep = {"meta": {}, "provenance": {
+            "degraded": True, "toolsSkipped": ["echidna"], "completeness": 0.5,
+            "toolsRun": [{"name": "slither", "version": "0.10", "ok": True}],
+        }}
+        result = run_manual_report_writing(
+            Path("."), prep, {}, {"findings": []}, {}, {}, {}, {},
+        )
+        assert result.provenance.degraded is True
+        assert "echidna" in result.provenance.toolsSkipped
+        assert result.provenance.completeness == 0.5
+
+    def test_report_provenance_defaults_clean_without_upstream(self):
+        result = run_manual_report_writing(
+            Path("."), {"meta": {}}, {}, {"findings": []}, {}, {}, {}, {},
+        )
+        assert result.provenance.degraded is False
+        assert result.provenance.completeness == 1.0
+
+
+# ── #2197 — cross-tier merge provenance reaches report.json ─────────────
+
+
+def test_merged_from_is_carried_into_report_findings():
+    """#1305's dedup half shipped; the "one finding backed by the union of the
+    evidence" half was dropped at 8C, so report.json could not show that a
+    finding was independently corroborated. (#2197)"""
+    prep = {"preFilled": [{
+        "assignedId": "H-01", "title": "Reentrancy in withdraw",
+        "severity": "High", "mergedFrom": ["S-1", "M-1"],
+    }]}
+    findings = polish_findings(prep, {})
+    assert findings[0].mergedFrom == ["S-1", "M-1"]
+
+
+def test_single_source_finding_has_empty_merged_from():
+    prep = {"preFilled": [{"assignedId": "H-01", "title": "x", "severity": "High"}]}
+    assert polish_findings(prep, {})[0].mergedFrom == []
+
+
+# ── #2195 / #2204 — platform resolution and compliance ──────────────────
+
+
+def test_apply_platform_format_survives_non_dict_engagement():
+    """#1781 added the `_engagement()` guard in 8A only; 8C kept the raw
+    `(scope.get("engagement") or {}).get(...)` and crashed on the same scope
+    *after* 8A had already succeeded with it. (#2195)"""
+    findings, fmt = apply_platform_format(
+        [ReportFinding(id="H-01", severity="high")],
+        {"engagement": "code4rena", "target": {}},
+    )
+    assert fmt == "markdown-generic"
+    assert findings[0].id == "H-01"
+
+
+def test_codehawks_and_hats_get_platform_notes():
+    """#1209 gave CodeHawks/Hats 8A templates and 8C formats, but
+    apply_platform_format special-cased only c4/cantina/sherlock/immunefi, so
+    their findings carried no platform guidance. (#2204)"""
+    for platform, tag in (("codehawks", "CodeHawks"), ("hats", "Hats")):
+        findings, fmt = apply_platform_format(
+            [ReportFinding(id="H-01", severity="high")],
+            {"engagement": {"platform": platform}},
+        )
+        assert fmt == f"markdown-{platform}"
+        assert tag in findings[0].platformNotes

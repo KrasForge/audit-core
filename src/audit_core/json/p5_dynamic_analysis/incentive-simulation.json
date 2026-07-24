@@ -24,6 +24,7 @@
       "assumption": "",
       "rationale": "",
       "confidence": "candidate",
+      "fidelityModel": {},
       "harnessPath": "",
       "forkValidation": "reproduced | not-reproduced | unknown",
       "degraded": false

@@ -28,6 +28,7 @@ from audit_core.models import (
     ReportWriteupTask,
     ReportWriteupTasks,
 )
+from audit_core.redact import relativize_paths
 from audit_core.runner import log
 
 PHASE = "8C-proposals"
@@ -145,6 +146,7 @@ def apply_report_writeups(
     proposals: object,
     *,
     output_dir: Path | None = None,
+    repo: Path | None = None,
 ) -> dict:
     """Apply drafted report prose (posture-B *apply* step).
 
@@ -157,10 +159,22 @@ def apply_report_writeups(
     copy that is returned and persisted, matching the never-mutate-input
     discipline in ``automated_report_prep`` (#1788).
 
-    Trust boundary: agent-drafted prose is stored verbatim and *unredacted* —
-    the connected MCP client is trusted. Render-time redaction (``render.py``)
-    masks *secrets* only, so arbitrary Markdown/HTML in the prose is not
-    sanitised here.
+    Outward hygiene, deliberately split (#2207):
+
+    * **Path relativization always runs.** ``report_write`` scrubs report.json
+      through ``finalize_report_hygiene`` before writing; this pass writes the
+      same file directly, so without it agent prose quoting a scaffold path
+      landed absolute in report.json and stayed absolute until the next full
+      ``report-write`` — reintroducing exactly the ``/home/<user>/…`` leak #1967
+      exists to prevent. It is not a trust question: a portable path is correct
+      regardless of who wrote the prose.
+    * **Secret redaction does not.** Agent-drafted prose is stored verbatim and
+      *unredacted* — the connected MCP client is trusted, and render-time
+      redaction still masks secrets on the way out. Arbitrary Markdown/HTML in
+      the prose is likewise not sanitised here.
+
+    Pass *repo* (and *output_dir*) so the relativization has roots to strip;
+    with neither, the pass is a no-op.
     """
     # Work on a shallow copy so the caller's report and its finding dicts are
     # never mutated (matches automated_report_prep, #1788). Only blank string
@@ -211,6 +225,13 @@ def apply_report_writeups(
     )
     if output_dir is not None:
         output_dir.mkdir(parents=True, exist_ok=True)
+        # Relativize before persisting so report.json's path-hygiene guarantee
+        # does not depend on which tool wrote it last. (#2207, #1967)
+        roots = [str(x) for x in (output_dir, repo) if x]
+        if roots:
+            relativized = relativize_paths(report, roots)
+            if isinstance(relativized, dict):
+                report = relativized
         (output_dir / "report.json").write_text(
             json.dumps(report, indent=2) + "\n"
         )

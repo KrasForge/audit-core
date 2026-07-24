@@ -28,6 +28,7 @@ from audit_core.models import (
 )
 from audit_core.phases.p7_severity_triage.automated_severity_prep import (
     _NUMERIC_PATTERN,
+    resolve_confidence,
 )
 from audit_core.phases.p7_severity_triage.threat_context import (
     build_threat_context,
@@ -40,6 +41,25 @@ PHASE = "7B"
 
 def _log(msg: str) -> None:
     log(PHASE, msg)
+
+
+# ── Whole-word keyword matching ─────────────────────────────────────────
+
+
+def _boundary_re(keywords) -> re.Pattern[str]:
+    r"""Compile a keyword set into one whole-word alternation regex.
+
+    Bare ``kw in text`` membership let ordinary audit prose trip these tables:
+    ``edge`` fires inside "ledger"/"hedge", ``never`` inside "whenever" — and,
+    worse, ``intended`` inside "unintended" and ``documented`` inside
+    "undocumented", so a *negated* phrase matched the affirmative keyword it
+    negates and inverted the verdict. Multi-word entries ("by design",
+    "near-zero", "extreme parameters") work unchanged under ``\b``. This is the
+    same treatment 7C's ``_TRUSTED_RE`` / ``_UNTRUSTED_RE`` already apply, and
+    that 8A.5 (#1784) applied to its low-value patterns. (#2215, #2216)
+    """
+    alts = "|".join(re.escape(k) for k in sorted(keywords, key=len, reverse=True))
+    return re.compile(rf"\b(?:{alts})\b", re.IGNORECASE)
 
 
 # ── 7B.1  Severity Suggestion ───────────────────────────────────────────
@@ -63,8 +83,30 @@ _RANK_TO_SEVERITY: dict[int, str] = {
 }
 
 
+def _ladder_rank(sev: str) -> int | None:
+    """Canonical rank of ``sev``, or ``None`` when it is not a ladder label.
+
+    7A.4 legitimately emits platform labels that sit *below* the reporting bar
+    and are not on the Informational..Critical ladder at all — ``QA``
+    (Code4rena / CodeHawks) and ``invalid`` (Sherlock). Defaulting an
+    unrecognised label to Medium made two such non-payable findings satisfy the
+    "≥ 2 Medium+" chain rule and surface as a reported High. Ranking them 0
+    instead would collapse them into Informational and *rewrite* the platform's
+    own label. So an off-ladder label gets no rank, and every consumer decides
+    explicitly what to do with it. (#2213)
+
+    Note ``_finding_severity`` already defaults a *missing* severity to Medium,
+    so this only ever returns ``None`` for a label that is present but off the
+    ladder.
+    """
+    return _SEVERITY_RANK.get(_norm_severity(sev))
+
+
 def _clamp_severity(sev: str, *, floor: int = 0, ceiling: int = 4) -> str:
-    """Clamp a severity string to within rank bounds."""
+    """Clamp a severity string to within rank bounds.
+
+    Test-only helper — no production caller. (#2223)
+    """
     rank = _SEVERITY_RANK.get(sev, 2)
     rank = max(floor, min(ceiling, rank))
     return _RANK_TO_SEVERITY.get(rank, sev)
@@ -210,7 +252,19 @@ def compute_chain_severity(
     ids = [f.get("id") or f.get("candidateId") or "?" for f in constituents]
     id_list = ", ".join(ids)
 
-    ranks = [_SEVERITY_RANK.get(_finding_severity(f), 2) for f in constituents]
+    # A base graded below the reporting bar by the platform rubric (QA /
+    # invalid) is a platform decision the chain math must not overturn — and
+    # must not re-derive from a rank either, or the label itself is lost. (#2213)
+    if _ladder_rank(base_sev) is None:
+        return base_sev, (
+            f"chain [{id_list}]: '{base_sev}' is a platform label below the "
+            f"reporting bar — held, not re-graded by chain escalation"
+        )
+
+    ranks = [
+        r for r in (_ladder_rank(_finding_severity(f)) for f in constituents)
+        if r is not None
+    ]
     max_rank = max(ranks)
     max_sev = _RANK_TO_SEVERITY.get(max_rank, base_sev)
 
@@ -228,9 +282,11 @@ def compute_chain_severity(
             f"permissionless fund loss — escalated to Critical"
         )
 
+    # An off-ladder platform label is not "Medium+" — it is below the reporting
+    # bar, so it must not help satisfy the ≥2 Medium+ escalation rule. (#2213)
     medium_plus = [
         f for f in constituents
-        if _SEVERITY_RANK.get(_finding_severity(f), 2) >= 2
+        if (_ladder_rank(_finding_severity(f)) or 0) >= 2
     ]
     touches = any(_touches_funds_or_state(f) for f in constituents)
 
@@ -355,12 +411,72 @@ _EDGE_CASE_KEYWORDS = frozenset({
     "near-zero", "near-impossible", "extreme parameters",
 })
 
+# Whole-word so "edge" does not fire inside "ledger"/"hedge" and "never" does
+# not fire inside "whenever" — both common in precondition prose, and both fed
+# a spurious "consider downgrading severity" recommendation. (#2216)
+_UNLIKELY_RE = _boundary_re(_UNLIKELY_KEYWORDS)
+_EDGE_CASE_RE = _boundary_re(_EDGE_CASE_KEYWORDS)
+
+# PoC-setup lines worth lifting into the condition list.
+_POC_ASSUMPTION_RE = re.compile(r"\b(?:assume[sd]?|setup:|given:|when:)", re.IGNORECASE)
+
+
+def extract_poc_assumptions(poc_source: str) -> list[str]:
+    """Setup assumptions stated in a PoC's *source text*.
+
+    Pure — the caller reads the file. The previous implementation scanned
+    ``poc["file"]``, a filesystem **path**, line-by-line for these markers; a
+    path has no newlines, so for the canonical ``PoCInfo`` shape it yielded at
+    most one pseudo-condition and normally nothing. (#2223)
+    """
+    out: list[str] = []
+    for line in (poc_source or "").splitlines():
+        stripped = line.strip()
+        if stripped and _POC_ASSUMPTION_RE.search(stripped):
+            out.append(stripped)
+    return out
+
+
+def _read_poc_sources(repo: Path | None, findings: list[dict]) -> dict[str, str]:
+    """Shell: read each finding's PoC file so 7B.3 can mine its setup lines.
+
+    The pure core (``extract_poc_assumptions``) does the parsing; this is the
+    only part that touches the filesystem. A missing / unreadable / oversized
+    PoC degrades to no text rather than raising. (#2223, #2050)
+    """
+    sources: dict[str, str] = {}
+    for f in findings:
+        fid = f.get("id") or f.get("candidateId") or ""
+        poc_raw = f.get("poc") or ""
+        path_str = (
+            poc_raw if isinstance(poc_raw, str)
+            else str(poc_raw.get("file", "")) if isinstance(poc_raw, dict)
+            else ""
+        ).strip()
+        if not fid or not path_str:
+            continue
+        p = Path(path_str)
+        if not p.is_absolute() and repo is not None:
+            p = Path(repo) / p
+        try:
+            if p.is_file() and p.stat().st_size <= 512_000:
+                sources[fid] = p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+    return sources
+
 
 def annotate_conditions(
     calibration_findings: list[SeverityCalibrationFinding],
     findings: list[dict],
+    poc_sources: dict[str, str] | None = None,
 ) -> None:
-    """7B.3 — Extract conditions and assess realism. Mutates in-place."""
+    """7B.3 — Extract conditions and assess realism. Mutates in-place.
+
+    ``poc_sources`` maps findingId → the PoC's source text (read by the
+    orchestrator); omit it and PoC setup assumptions simply contribute no
+    conditions. (#2223)
+    """
     finding_map: dict[str, dict] = {}
     for f in findings:
         fid = f.get("id") or f.get("candidateId") or ""
@@ -382,16 +498,11 @@ def annotate_conditions(
             elif isinstance(val, str) and val.strip():
                 conditions.append(val.strip())
 
-        # Extract from PoC setup assumptions
-        poc_raw = orig.get("poc") or ""
-        poc = poc_raw if isinstance(poc_raw, str) else str(poc_raw.get("file", "")) if isinstance(poc_raw, dict) else ""
-        poc = poc.strip()
-        if poc:
-            # Look for "assumes" or "setup:" patterns
-            for line in poc.split("\n"):
-                line_lower = line.strip().lower()
-                if any(kw in line_lower for kw in ("assume", "setup:", "given:", "when:")):
-                    conditions.append(line.strip())
+        # Extract from PoC setup assumptions. ``poc_sources`` maps findingId →
+        # the PoC's *source text*, resolved by the orchestrator (the shell);
+        # when it is absent this contributes nothing, which is honest rather
+        # than scanning a path string for newlines it cannot contain. (#2223)
+        conditions.extend(extract_poc_assumptions((poc_sources or {}).get(cf.findingId, "")))
 
         # Extract from explicit assumptions field
         assumptions = orig.get("assumptions") or ""
@@ -414,9 +525,9 @@ def annotate_conditions(
         # Assess realism
         all_conditions_lower = " ".join(c.lower() for c in conditions)
 
-        if any(kw in all_conditions_lower for kw in _EDGE_CASE_KEYWORDS):
+        if _EDGE_CASE_RE.search(all_conditions_lower):
             realism = "edge-case"
-        elif any(kw in all_conditions_lower for kw in _UNLIKELY_KEYWORDS):
+        elif _UNLIKELY_RE.search(all_conditions_lower):
             realism = "unlikely"
         else:
             realism = "likely"
@@ -437,13 +548,40 @@ _DESIGN_KEYWORDS = frozenset({
     "intended", "documented", "by design", "as designed",
     "expected behavior", "expected behaviour", "working as intended",
     "known limitation", "known issue", "design decision",
-    "design choice", "specification",
+    "design choice",
 })
+# "specification" was a design-issue keyword and also set documentedBehavior.
+# In audit prose it far more often introduces a spec *violation* — the single
+# highest-value bug class here, and the whole remit of the p4
+# spec-conformance lane — so "implementation contradicts the specification"
+# was graded "working as intended" and nudged toward Informational. (#2215)
+
+_DOCUMENTED_KEYWORDS = frozenset({"documented", "natspec", "readme"})
 
 _USER_WARNING_KEYWORDS = frozenset({
     "warning", "warned", "disclaimer", "notice",
     "documented risk", "acknowledged", "accepted risk",
 })
+
+_DESIGN_RE = _boundary_re(_DESIGN_KEYWORDS)
+_DOCUMENTED_RE = _boundary_re(_DOCUMENTED_KEYWORDS)
+_USER_WARNING_RE = _boundary_re(_USER_WARNING_KEYWORDS)
+
+# Phrases that positively *contradict* the design-issue verdict. Word
+# boundaries alone stop "unintended" from matching "intended", but prose
+# describing unintended/undocumented behaviour is affirmative evidence of a
+# bug, so it counts against the verdict rather than merely failing to match
+# for it. (#2215)
+_NOT_DESIGN_RE = _boundary_re(frozenset({
+    "unintended", "undocumented", "unknown issue", "not intended",
+    "not by design", "contradicts", "contradict", "violates the specification",
+    "violates the spec", "inconsistent with the specification",
+    "deviates from the specification", "spec violation",
+}))
+_NOT_DOCUMENTED_RE = _boundary_re(frozenset({
+    "undocumented", "not documented", "no natspec", "missing natspec",
+    "missing documentation",
+}))
 
 
 def flag_design_vs_impl(
@@ -469,12 +607,13 @@ def flag_design_vs_impl(
             orig.get("notes", ""),
         ]).lower()
 
-        is_design = any(kw in search_text for kw in _DESIGN_KEYWORDS)
-        documented = any(
-            kw in search_text
-            for kw in ("documented", "natspec", "specification", "readme")
+        negated = bool(_NOT_DESIGN_RE.search(search_text))
+        is_design = bool(_DESIGN_RE.search(search_text)) and not negated
+        documented = (
+            bool(_DOCUMENTED_RE.search(search_text))
+            and not _NOT_DOCUMENTED_RE.search(search_text)
         )
-        users_warned = any(kw in search_text for kw in _USER_WARNING_KEYWORDS)
+        users_warned = bool(_USER_WARNING_RE.search(search_text))
 
         cf.designVsImpl = DesignVsImpl(
             isDesignIssue=is_design,
@@ -488,10 +627,10 @@ def flag_design_vs_impl(
 
 # ── 7B.5  Calibration Mistake Check ─────────────────────────────────────
 
-_MISTAKE_CHECKS: list[tuple[str, ...]] = [
-    # (condition_field, condition_value, severity_condition, warning_text)
-    # Format: (check_type, ...)  with check_type determining the logic
-]
+# NOTE: a `_MISTAKE_CHECKS` table used to sit here — declared, documented with
+# a format comment, permanently empty and referenced by nothing. The 7B.5 checks
+# are all inline conditionals below; the table was removed rather than left as a
+# standing invitation to believe the checks are data-driven. (#2223)
 
 
 def check_calibration_mistakes(
@@ -532,12 +671,9 @@ def check_calibration_mistakes(
         cls = (orig.get("classification") or
                orig.get("suggestedClassification") or "").lower().strip()
         access = prep.get("accessLevel", "")
-        # Prefer the calibrated band (#1301) that compounds detection ×
-        # validation × economics; fall back to the coarse 7A.3 auto-score.
-        confidence = (
-            (prep.get("confidence") or {}).get("band", "")
-            or (prep.get("confidenceScore") or {}).get("autoConfidence", "")
-        )
+        # One shared precedence rule for 7A.4 / 7B.5 / 7C — calibrated band
+        # (#1301) then the coarse 7A.3 auto-score. (#2214)
+        confidence = resolve_confidence(prep)
 
         # Privileged actor + Critical severity
         if access == "privileged" and sev in ("Critical", "High"):
@@ -930,7 +1066,7 @@ def run_semi_automated_calibration(
 
     # 7B.3
     _log("── 7B.3 Condition Annotation ──")
-    annotate_conditions(calibration_findings, findings)
+    annotate_conditions(calibration_findings, findings, _read_poc_sources(repo, findings))
 
     # 7B.4
     _log("── 7B.4 Design vs Implementation ──")

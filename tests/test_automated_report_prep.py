@@ -591,9 +591,9 @@ class TestRunAutomatedReportPrep:
         assert result.meta.platform == "code4rena"
         assert result.platformTemplate == "markdown-c4"
         # 5 triaged + 1 discarded (informational)
-        assert len(result.findingIds) == 6
-        assert len(result.preFilled) == 6
-        assert len(result.submissionPreSort) == 6
+        assert len(result.findingIds) == 5
+        assert len(result.preFilled) == 5
+        assert len(result.submissionPreSort) == 5
 
     def test_finding_ids_assigned_correctly(self, tmp_path: Path):
         result = run_automated_report_prep(
@@ -618,7 +618,13 @@ class TestRunAutomatedReportPrep:
         # Pre-filled should have assigned IDs from the mapping
         assert assigned_ids <= mapping_ids
 
-    def test_discarded_becomes_informational(self, tmp_path: Path):
+    def test_discarded_candidates_stay_out_of_the_finding_set(self, tmp_path: Path):
+        """#2198: a p6 *discarded* candidate is an explicit false positive. It
+        used to be appended as Informational, so it was assigned a real `I-`
+        report id, rendered in the numbered finding table, and counted in the
+        exec summary's "Identified N finding(s)". Its home is
+        report.informationals (with the discard reason), not the finding set.
+        """
         validated = {
             "findings": [],
             "discarded": [
@@ -630,11 +636,9 @@ class TestRunAutomatedReportPrep:
             tmp_path, {"findings": []}, {}, {}, {},
             {}, validated,
         )
-        assert len(result.findingIds) == 1
-        assert result.findingIds[0].severity == "Informational"
-        # `reason` must surface as the informational note's rootCause…
-        assert result.preFilled[0].rootCause == "Dead code — no security impact"
-        # …and the caller's input dict must NOT be mutated (no injected severity).
+        assert result.findingIds == []
+        assert result.preFilled == []
+        # The caller's input dict must NOT be mutated.
         assert "severity" not in validated["discarded"][0]
 
     def test_empty_findings(self, tmp_path: Path):
@@ -670,7 +674,7 @@ class TestRunAutomatedReportPrep:
         assert "platformTemplate" in loaded
         assert "submissionPreSort" in loaded
         assert loaded["meta"]["commitHash"] == "abc123def"
-        assert len(loaded["findingIds"]) == 6
+        assert len(loaded["findingIds"]) == 5
 
     def test_no_output_dir(self, tmp_path: Path):
         result = run_automated_report_prep(
@@ -678,7 +682,7 @@ class TestRunAutomatedReportPrep:
             SAMPLE_FINGERPRINT, SAMPLE_THREAT_MODEL,
             SAMPLE_TEST_RESULTS, SAMPLE_VALIDATED_FINDINGS,
         )
-        assert len(result.findingIds) == 6
+        assert len(result.findingIds) == 5
 
     def test_no_duplicate_discarded(self, tmp_path: Path):
         """If finding ID appears in both triaged and discarded, don't duplicate."""

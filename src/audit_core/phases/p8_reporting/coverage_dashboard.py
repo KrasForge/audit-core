@@ -160,9 +160,10 @@ def _scan_tests(test_results: dict, contracts: dict[str, _Acc]) -> None:
         if not key:
             continue
         acc = contracts.setdefault(key, _Acc(key))
-        # A "fuzz"-ish method OR any run carrying a checked property counts as
-        # dynamic exercise; ``invariant``/``formal`` additionally flags the
-        # invariant tier.
+        # Classified on the run's ``method`` alone: a "fuzz"-ish method counts as
+        # dynamic exercise, ``invariant``/``formal`` additionally flags the
+        # invariant tier. The docstring used to also promise "any run carrying a
+        # checked property" — no property field was ever read. (#2206)
         if method in _FUZZ_METHODS or "fuzz" in method:
             acc.fuzzed = True
         if method in _INVARIANT_METHODS or "invariant" in method:
@@ -260,7 +261,7 @@ def _zero_coverage_functions(coverage_analysis: dict, review_workspace: dict) ->
     return list(seen)
 
 
-def _priority(acc: _Acc, missing: list[str], critical: bool) -> str:
+def _priority(missing: list[str], critical: bool) -> str:
     """Gap priority for a not-fully-covered contract.
 
     A contract flagged critical (a high/critical static finding, or on the
@@ -348,7 +349,7 @@ def build_coverage_dashboard(
         flags = {t: bool(getattr(acc, t)) for t in COVERAGE_TIERS}
         covered = sorted(t for t in COVERAGE_TIERS if flags[t])
         missing = [t for t in COVERAGE_TIERS if not flags[t]]
-        prio = _priority(acc, missing, name in critical)
+        prio = _priority(missing, name in critical)
 
         row = ContractCoverage(
             contract=name,

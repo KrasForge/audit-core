@@ -25,6 +25,10 @@ from audit_core.models import (
     PlatformComplianceCheck,
     ReportValidation,
 )
+from audit_core.phases.p8_reporting.platform import (
+    is_known_platform,
+    resolve_platform,
+)
 from audit_core.runner import log, save_raw
 
 PHASE = "8B"
@@ -41,9 +45,24 @@ _VAGUE_ROOT_CAUSE_PATTERNS = [
     "not handled", "not checked", "missing check",
 ]
 
+# Whole-word matching. Bare substring membership fired "issue" inside "issuer"
+# and "bad" inside "badge". #1784 gave 8A.5's low-value patterns boundary-aware
+# regexes and 8B.5's dispute triggers a \b-anchored matcher for exactly this
+# reason; these two tables were left on substring. The `len(rc.split()) < 10`
+# gate limited the blast radius but did not remove it. (#2206)
+_VAGUE_ROOT_CAUSE_RES = [
+    re.compile(rf"\b{re.escape(p)}\b", re.IGNORECASE)
+    for p in _VAGUE_ROOT_CAUSE_PATTERNS
+]
+
 _AMBIGUOUS_PATTERNS = [
     "could potentially", "might be", "possibly", "maybe",
     "it seems", "appears to", "in some cases",
+]
+
+# Whole-word, same reason as the vague-root-cause table above. (#2206)
+_AMBIGUOUS_RES = [
+    re.compile(rf"\b{re.escape(p)}\b", re.IGNORECASE) for p in _AMBIGUOUS_PATTERNS
 ]
 
 # Doc 8B.1: a PoC that "contains only 'see attached' / 'see test'" counts as
@@ -71,9 +90,9 @@ def check_hardening(pre_filled: list[dict]) -> list[HardeningFlag]:
                 suggestion="Add a specific root cause referencing the vulnerable code path",
             ))
         else:
-            for pat in _VAGUE_ROOT_CAUSE_PATTERNS:
+            for pat, pat_re in zip(_VAGUE_ROOT_CAUSE_PATTERNS, _VAGUE_ROOT_CAUSE_RES):
                 # Doc 8B.1: vague = empty, <10 words, or a weak phrase.
-                if pat in rc and len(rc.split()) < 10:
+                if pat_re.search(rc) and len(rc.split()) < 10:
                     flags.append(HardeningFlag(
                         assignedId=aid,
                         flag=f"Root cause is vague: '{f.get('rootCause', '')}'",
@@ -131,8 +150,8 @@ def check_hardening(pre_filled: list[dict]) -> list[HardeningFlag]:
         title = (f.get("title") or "").lower()
         scenario = (f.get("attackScenario") or "").lower()
         combined = f"{title} {scenario} {impact.lower()}"
-        for pat in _AMBIGUOUS_PATTERNS:
-            if pat in combined:
+        for pat, pat_re in zip(_AMBIGUOUS_PATTERNS, _AMBIGUOUS_RES):
+            if pat_re.search(combined):
                 flags.append(HardeningFlag(
                     assignedId=aid,
                     flag=f"Ambiguous wording detected: '{pat}'",
@@ -357,6 +376,21 @@ _PLATFORM_REQUIREMENTS: dict[str, list[tuple[str, str, bool]]] = {
         ("poc", "Immunefi requires working PoC", False),
         ("affectedCode", "Immunefi requires affected code reference", False),
     ],
+    # CodeHawks and Hats had 8A report templates (#1209) and 8C format handling
+    # but no 8B rubric, so `requirements` was empty and every finding — a High
+    # with no PoC, no root cause, no impact and no recommendation included —
+    # was reported `compliant: true`. (#2204)
+    "codehawks": [
+        ("poc", "CodeHawks requires a PoC for High/Critical findings", True),
+        ("rootCause", "CodeHawks requires explicit root cause", False),
+        ("impact", "CodeHawks requires quantified impact", False),
+        ("recommendation", "CodeHawks requires explicit recommendation", False),
+    ],
+    "hats": [
+        ("rootCause", "Hats requires explicit root cause", False),
+        ("impact", "Hats requires quantified impact", False),
+        ("recommendation", "Hats requires explicit recommendation", False),
+    ],
     "private": [
         ("rootCause", "Private audit reports require root cause", False),
         ("recommendation", "Private audit reports require actionable recommendation", False),
@@ -369,11 +403,15 @@ def check_platform_compliance(
     scope: dict,
 ) -> list[PlatformComplianceCheck]:
     """8B.4 — Validate per-platform requirements."""
-    platform = (
-        (scope.get("engagement") or {}).get("platform")
-        or scope.get("platform") or ""
-    ).lower().strip()
+    # Shared resolver: a truthy non-dict `scope["engagement"]` used to raise
+    # here, taking down report-validation *after* 8A had already succeeded with
+    # the very same scope. (#1781, #2195)
+    platform = resolve_platform(scope)
     requirements = _PLATFORM_REQUIREMENTS.get(platform, [])
+    # A platform 8A knows (it has its own report template) but 8B has no rubric
+    # for must not read as a clean pass — same "absence isn't a pass" principle
+    # as the coverage-limitations work. (#2204)
+    unrubriced = is_known_platform(platform) and not requirements
 
     results: list[PlatformComplianceCheck] = []
 
@@ -394,13 +432,25 @@ def check_platform_compliance(
                     continue
                 issues.append(msg)
 
+        if unrubriced:
+            issues.append(
+                f"No {platform} compliance rubric is encoded (8B): this finding "
+                f"was NOT checked against platform requirements — absence of "
+                f"issues is not a pass"
+            )
+
         results.append(PlatformComplianceCheck(
             assignedId=aid,
             compliant=len(issues) == 0,
             issues=issues,
         ))
 
-    if not requirements:
+    if unrubriced:
+        _log(
+            f"platform '{platform}' has a report template but no 8B compliance "
+            f"rubric — findings flagged unchecked rather than compliant"
+        )
+    elif not requirements:
         _log(f"no platform-specific requirements for '{platform or 'unknown'}'")
     else:
         compliant_count = sum(1 for r in results if r.compliant)

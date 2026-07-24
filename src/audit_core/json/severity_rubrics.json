@@ -1,7 +1,49 @@
 {
-  "version": "2026.07",
-  "note": "Impact x likelihood -> severity rubrics as versionable data (#2074). The rubric is the table; the CALL on a specific finding stays a reasoning-layer judgment on top. Matrix keys are 'impact|likelihood', both in {high, medium, low}.",
+  "version": "2026.07.1",
+  "note": "Impact x likelihood -> severity rubrics as versionable data (#2074), and the single source of truth the Cantina grid in automated_severity_prep reads (#2221). The rubric is the table; the CALL on a specific finding stays a reasoning-layer judgment on top. Matrix keys are 'impact|likelihood', both in {high, medium, low}. Each matrix emits only tiers its platform actually has.",
   "rubrics": {
+    "cantina": {
+      "description": "Cantina impact x likelihood (7.3.4) — the published grid, and the data _rubric_cantina grades off. Full Critical..Informational scale.",
+      "matrix": {
+        "high|high": "Critical",
+        "high|medium": "High",
+        "high|low": "Medium",
+        "medium|high": "High",
+        "medium|medium": "Medium",
+        "medium|low": "Low",
+        "low|high": "Medium",
+        "low|medium": "Low",
+        "low|low": "Informational"
+      }
+    },
+    "code4rena": {
+      "description": "Code4rena 3-tier (High/Medium/QA) — no Critical tier and no Low tier; sub-Medium collapses to QA.",
+      "matrix": {
+        "high|high": "High",
+        "high|medium": "High",
+        "high|low": "Medium",
+        "medium|high": "High",
+        "medium|medium": "Medium",
+        "medium|low": "QA",
+        "low|high": "QA",
+        "low|medium": "QA",
+        "low|low": "QA"
+      }
+    },
+    "codehawks": {
+      "description": "CodeHawks mirrors Code4rena: no Critical tier, no Low tier; sub-Medium is QA.",
+      "matrix": {
+        "high|high": "High",
+        "high|medium": "High",
+        "high|low": "Medium",
+        "medium|high": "High",
+        "medium|medium": "Medium",
+        "medium|low": "QA",
+        "low|high": "QA",
+        "low|medium": "QA",
+        "low|low": "QA"
+      }
+    },
     "default": {
       "description": "OWASP-style impact x likelihood, 4-tier (Critical/High/Medium/Low).",
       "matrix": {
@@ -12,34 +54,6 @@
         "medium|medium": "Medium",
         "medium|low": "Low",
         "low|high": "Medium",
-        "low|medium": "Low",
-        "low|low": "Low"
-      }
-    },
-    "code4rena": {
-      "description": "Code4rena 3-tier (High/Medium/Low); 'High' covers assets-at-risk with realistic likelihood.",
-      "matrix": {
-        "high|high": "High",
-        "high|medium": "High",
-        "high|low": "Medium",
-        "medium|high": "High",
-        "medium|medium": "Medium",
-        "medium|low": "Low",
-        "low|high": "Low",
-        "low|medium": "Low",
-        "low|low": "Low"
-      }
-    },
-    "sherlock": {
-      "description": "Sherlock loss-based High/Medium; low-impact issues fall to Low/QA.",
-      "matrix": {
-        "high|high": "High",
-        "high|medium": "High",
-        "high|low": "Medium",
-        "medium|high": "Medium",
-        "medium|medium": "Medium",
-        "medium|low": "Low",
-        "low|high": "Low",
         "low|medium": "Low",
         "low|low": "Low"
       }
@@ -58,8 +72,8 @@
         "low|low": "Low"
       }
     },
-    "cantina": {
-      "description": "Cantina impact x likelihood, aligned with the OWASP-style default.",
+    "private": {
+      "description": "Private engagement — full internal Critical..Informational scale, mapped to the client rubric.",
       "matrix": {
         "high|high": "Critical",
         "high|medium": "High",
@@ -69,7 +83,21 @@
         "medium|low": "Low",
         "low|high": "Medium",
         "low|medium": "Low",
-        "low|low": "Low"
+        "low|low": "Informational"
+      }
+    },
+    "sherlock": {
+      "description": "Sherlock loss-based High/Medium — no Critical tier (folds into High) and no Low bucket; below strict Medium is invalid.",
+      "matrix": {
+        "high|high": "High",
+        "high|medium": "High",
+        "high|low": "Medium",
+        "medium|high": "Medium",
+        "medium|medium": "Medium",
+        "medium|low": "invalid",
+        "low|high": "invalid",
+        "low|medium": "invalid",
+        "low|low": "invalid"
       }
     }
   }

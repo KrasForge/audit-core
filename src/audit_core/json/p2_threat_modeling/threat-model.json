@@ -90,7 +90,10 @@
     {
       "hypothesis": "",
       "riskCluster": "",
-      "testStrategy": ""
+      "testStrategy": "",
+      "weakestActor": "",
+      "profitability": "",
+      "feasibility": ""
     }
   ],
   "attackTrees": [],
@@ -102,6 +105,8 @@
       "dependencyType": "",
       "inTxManipulable": false,
       "validationFound": false,
+      "temporalWindow": "",
+      "multiBlockProtected": false,
       "risk": "",
       "note": ""
     }
