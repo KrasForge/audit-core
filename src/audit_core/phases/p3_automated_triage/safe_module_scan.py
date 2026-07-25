@@ -75,6 +75,11 @@ _OPERATION_CHECK_RE = re.compile(
 # A `require(<literal false>)` argument — an unconditional revert in disguise.
 _FALSE_ARG_RE = re.compile(r"^\s*(?:false|0|1\s*==\s*2|2\s*==\s*1)\s*[,)]")
 
+# A `return` statement — a guard's non-reverting exit. Word-bounded and not
+# preceded by an identifier char or a `.`, so `returns`, `returnData` and
+# `x.returnValue` never register as an exit.
+_RETURN_RE = re.compile(r"(?<![\w$.])return\b")
+
 _GUARD_FN = ("checkTransaction", "checkAfterExecution")
 
 
@@ -146,13 +151,30 @@ def _reachable(f: _Func) -> bool:
     return "external" in f.mods or "public" in f.mods
 
 
+def _has_passing_exit(body: str, upto: int) -> bool:
+    """True when a `return` precedes offset *upto* in ``body`` — i.e. the guard
+    has a reachable non-reverting exit before the revert."""
+    return _RETURN_RE.search(body, 0, upto) is not None
+
+
 def _unconditional_revert(body: str) -> int:
     """Offset of the first top-level (statement-initial) `revert(...)` or
-    `require(<false>)` in ``body`` — an unconditional revert — or -1.
+    `require(<false>)` in ``body`` that *every* path reaches — an unconditional
+    revert — or -1.
 
     Only statements at the body's own brace depth count; a `revert` nested in an
     `if`/`for` block, or an inline `if (cond) revert()` (whose statement does not
     *start* with `revert`), is conditional and is not matched.
+
+    A statement-initial revert preceded by a `return` is likewise conditional:
+    the allowlist idiom `if (allowed[to]) return; revert("denied");` (inline or
+    with the early exit inside an `if`/`for`/`while` block) has a passing path,
+    so it does not brick the Safe. The old walk only looked at the text since the
+    last `;` or `}` — both of which reset `stmt_start` — so every such guard read
+    as an unconditional revert and raised a `safe-guard-brick` false alarm
+    (#2610). A `return` anywhere earlier in the body rules out *any* later
+    top-level revert being unconditional, so the search stops there rather than
+    hunting for a further match.
     """
     depth = 0
     stmt_start = -1  # index just after the last statement delimiter at depth 1
@@ -178,13 +200,13 @@ def _unconditional_revert(body: str) -> int:
         if depth == 1 and body.startswith("revert", i) \
                 and not (body[i + 6:i + 7].isalnum() or body[i + 6:i + 7] == "_"):
             if body[stmt_start:i].strip() == "":
-                return i
+                return -1 if _has_passing_exit(body, i) else i
         if depth == 1 and body.startswith("require", i) \
                 and body[stmt_start:i].strip() == "":
             after = body[i + 7:]
             paren = re.match(r"\s*\(", after)
             if paren and _FALSE_ARG_RE.match(after[paren.end():]):
-                return i
+                return -1 if _has_passing_exit(body, i) else i
         i += 1
     return -1
 

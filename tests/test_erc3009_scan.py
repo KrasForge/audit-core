@@ -186,8 +186,111 @@ contract Token3009AuthComment {
 """
 
 
+
+# The canonical ERC-3009 layering (Circle's stablecoin-evm): the public entry
+# points in FiatTokenV2.sol do nothing but forward to the EIP3009 base, which is
+# where the window check and the nonce consumption actually live. (#2570)
+FIAT_TOKEN_WRAPPER = """
+contract FiatTokenV2 is EIP3009 {
+    function transferWithAuthorization(
+        address from, address to, uint256 value,
+        uint256 validAfter, uint256 validBefore, bytes32 nonce,
+        uint8 v, bytes32 r, bytes32 s
+    ) external whenNotPaused notBlacklisted(from) notBlacklisted(to) {
+        _transferWithAuthorization(
+            from, to, value, validAfter, validBefore, nonce, v, r, s);
+    }
+
+    function receiveWithAuthorization(
+        address from, address to, uint256 value,
+        uint256 validAfter, uint256 validBefore, bytes32 nonce,
+        uint8 v, bytes32 r, bytes32 s
+    ) external whenNotPaused notBlacklisted(from) notBlacklisted(to) {
+        _receiveWithAuthorization(
+            from, to, value, validAfter, validBefore, nonce, v, r, s);
+    }
+}
+"""
+
+EIP3009_BASE = """
+contract EIP3009 {
+    mapping(address => mapping(bytes32 => bool)) private _authorizationStates;
+
+    function _transferWithAuthorization(
+        address from, address to, uint256 value,
+        uint256 validAfter, uint256 validBefore, bytes32 nonce,
+        uint8 v, bytes32 r, bytes32 s
+    ) internal {
+        _requireValidAuthorization(from, nonce, validAfter, validBefore);
+        _requireValidSignature(from, _digest(from, to, value), v, r, s);
+        _markAuthorizationAsUsed(from, nonce);
+        _transfer(from, to, value);
+    }
+
+    function _receiveWithAuthorization(
+        address from, address to, uint256 value,
+        uint256 validAfter, uint256 validBefore, bytes32 nonce,
+        uint8 v, bytes32 r, bytes32 s
+    ) internal {
+        require(to == msg.sender, "caller must be the payee");
+        _requireValidAuthorization(from, nonce, validAfter, validBefore);
+        _requireValidSignature(from, _digest(from, to, value), v, r, s);
+        _markAuthorizationAsUsed(from, nonce);
+        _transfer(from, to, value);
+    }
+
+    function _requireValidAuthorization(
+        address authorizer, bytes32 nonce,
+        uint256 validAfter, uint256 validBefore
+    ) private view {
+        require(now > validAfter, "authorization is not yet valid");
+        require(now < validBefore, "authorization is expired");
+        require(!_authorizationStates[authorizer][nonce], "authorization is used");
+    }
+
+    function _markAuthorizationAsUsed(address authorizer, bytes32 nonce) private {
+        _authorizationStates[authorizer][nonce] = true;
+    }
+}
+"""
+
+# The same wrapper shape, but the base it forwards into never checks the window
+# and never consumes the nonce — the delegation must not blanket-suppress. (#2570)
+THIN_WRAPPER = """
+contract Token3009Wrapper is EIP3009Bad {
+    function transferWithAuthorization(
+        address from, address to, uint256 value,
+        uint256 validAfter, uint256 validBefore, bytes32 nonce,
+        uint8 v, bytes32 r, bytes32 s
+    ) external {
+        _transferWithAuthorization(
+            from, to, value, validAfter, validBefore, nonce, v, r, s);
+    }
+}
+"""
+
+EIP3009_BASE_UNGUARDED = """
+contract EIP3009Bad {
+    function _transferWithAuthorization(
+        address from, address to, uint256 value,
+        uint256 validAfter, uint256 validBefore, bytes32 nonce,
+        uint8 v, bytes32 r, bytes32 s
+    ) internal {
+        address signer = ecrecover(_digest(from, to, value), v, r, s);
+        require(signer == from, "bad sig");
+        _transfer(from, to, value);
+    }
+}
+"""
+
+
 def _shapes(src: str) -> set[str]:
     return {i.shape for i in find_erc3009_issues([("C.sol", src)])}
+
+
+def _multi_shapes(*srcs: str) -> set[str]:
+    return {i.shape for i in find_erc3009_issues(
+        [(f"C{n}.sol", s) for n, s in enumerate(srcs)])}
 
 
 def test_transferwithauth_frontrunnable_flagged():
@@ -248,6 +351,33 @@ def test_good_impl_quiet():
 
 def test_non_3009_ignored():
     assert _shapes(NOT_3009) == set()
+
+
+def test_delegating_entry_point_sees_the_base_implementation():
+    # #2570: both absence checks read only the named entry point's own body, so
+    # the canonical ERC-3009 token — Circle's FiatTokenV2 (USDC), whose entry
+    # points just forward to the EIP3009 base that holds
+    # _requireValidAuthorization / _markAuthorizationAsUsed — was reported four
+    # times (auth-not-consumed HIGH + missing-validity-window on each of
+    # transferWithAuthorization and receiveWithAuthorization). Four false alarms
+    # on the most canonical implementation there is.
+    assert _multi_shapes(FIAT_TOKEN_WRAPPER, EIP3009_BASE) == set()
+
+
+def test_wrapper_without_its_base_withholds_absence_checks():
+    # #2570: when only the wrapper is in the scanned sources the implementation
+    # it forwards to is invisible, so neither absence can be established —
+    # withhold rather than mint two findings off code we never saw.
+    assert _shapes(FIAT_TOKEN_WRAPPER) == set()
+
+
+def test_delegation_to_an_unguarded_base_still_flagged():
+    # #2570: following the delegation must not blanket-suppress — an entry point
+    # forwarding into a base that never consumes the nonce nor checks the window
+    # is still the replayable, never-expiring authorization the auditor wants.
+    shapes = _multi_shapes(THIN_WRAPPER, EIP3009_BASE_UNGUARDED)
+    assert "erc3009-auth-not-consumed" in shapes
+    assert "erc3009-missing-validity-window" in shapes
 
 
 def _repo(tmp_path: Path) -> Path:

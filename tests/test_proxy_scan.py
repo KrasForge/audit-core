@@ -13,6 +13,9 @@ Regression coverage for the Phase-3 review sweep:
 * Low (false-positive): a contract whose only declarations are ``constant`` /
   ``immutable`` (which occupy no proxy storage) must not be flagged
   ``missing-storage-gap``.
+* Medium (false-positive): function locals and struct members are not proxy
+  storage either — the state-var probe runs over body-stripped text, and an
+  ERC-7201 namespaced-storage contract withholds the shape entirely (#2645).
 """
 
 from __future__ import annotations
@@ -204,6 +207,113 @@ contract Mixed is Initializable {
 }
 """
     assert "missing-storage-gap" in _shapes(src)
+
+
+# ── Medium · false-positive: locals / struct members are not proxy storage ──
+
+LOCALS_AND_STRUCT_ONLY = """
+contract V is Initializable {
+    struct S { uint256 totalAssets; address asset; }
+    function f() external {
+        uint256 amount = 1;
+        address to = msg.sender;
+    }
+}
+"""
+
+
+def test_locals_and_struct_members_are_not_state():
+    # `_STATE_VAR_RE` is only line-anchored, so a function local and a struct
+    # member both read as contract storage and `missing-storage-gap` fired on a
+    # contract that declares no state at all — a pure false alarm the auditor
+    # has to chase. (#2645)
+    assert "missing-storage-gap" not in _shapes(LOCALS_AND_STRUCT_ONLY)
+
+
+def test_multiline_struct_members_are_not_state():
+    # The same over a struct written one member per line, where each member sits
+    # at the start of its own line and matches the anchor directly. (#2645)
+    src = """
+contract V is Initializable {
+    struct Position {
+        uint256 shares;
+        address owner;
+    }
+    function initialize() external initializer {}
+}
+"""
+    assert "missing-storage-gap" not in _shapes(src)
+
+
+def test_constructor_and_modifier_bodies_are_not_state():
+    # Constructor and modifier bodies hold locals too, not proxy storage. (#2645)
+    src = """
+contract V is Initializable {
+    constructor() {
+        uint256 seed = 7;
+    }
+    modifier guard() {
+        bool ok = true;
+        _;
+    }
+    function initialize() external initializer {}
+}
+"""
+    assert "missing-storage-gap" not in _shapes(src)
+
+
+def test_state_var_declared_after_a_function_still_flagged():
+    # Body stripping must not swallow real storage: a state variable declared
+    # *after* a function body still has to fire. (#2645)
+    src = """
+contract V is Initializable {
+    function f() external {
+        uint256 amount = 1;
+    }
+    uint256 public total;
+}
+"""
+    assert "missing-storage-gap" in _shapes(src)
+
+
+def test_interface_declaration_does_not_swallow_following_state():
+    # An interface's `function f() external;` has no body; treating the next
+    # contract's brace as its body would blank the real state variable. (#2645)
+    src = """
+interface I { function ping() external; }
+contract V is Initializable {
+    uint256 public total;
+    function initialize() external initializer {}
+}
+"""
+    assert "missing-storage-gap" in _shapes(src)
+
+
+def test_erc7201_namespaced_storage_suppresses_gap():
+    # ERC-7201 puts state in a struct at a computed slot, so nothing collides
+    # sequentially and `__gap` does not apply — withhold rather than guess. The
+    # annotation is natspec, so it must be read off the raw text. (#2645)
+    src = """
+contract V is Initializable {
+    /// @custom:storage-location erc7201:example.main
+    struct MainStorage { uint256 total; }
+    bytes32 private constant LOC = 0x00;
+    uint256 public legacyTotal;
+    function initialize() external initializer {}
+}
+"""
+    assert "missing-storage-gap" not in _shapes(src)
+
+
+def test_unbalanced_braces_degrade_without_raising():
+    # A truncated / non-compiling file (a diff hunk) must degrade, not raise.
+    # (#2645)
+    src = """
+contract V is Initializable {
+    function f() external {
+        uint256 amount = 1;
+"""
+    assert "missing-storage-gap" not in _shapes(src)
 
 
 # ── plumbing: findings shape / folding stay stable ──────────────────────────
