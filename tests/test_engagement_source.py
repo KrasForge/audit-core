@@ -341,3 +341,97 @@ def test_render_scope_includes_engagement_source() -> None:
     assert "Engagement Source" in md
     assert "cantina" in md
     assert "https://github.com/O/R" in md
+
+
+# ── regression: host-label platform matching (#2866) ────────────────────────
+
+
+def test_detect_platform_rejects_lookalike_hosts() -> None:
+    # Platform detection was an unanchored substring test, so any typosquat that
+    # merely contained a platform host scored that platform's slug — and that
+    # slug picks the p7 severity rubric and the p8 disclosure policy for the
+    # whole engagement. A phishing competition link silently swapped both. (#2866)
+    for url in (
+        "https://code4rena.com.evil.io/x",
+        "https://notcantina.xyz/x",
+        "https://fake-code4rena.com/x",
+        "https://cantina.xyz.attacker.net/comp",
+        "https://immunefi.com.co/bug-bounty/foo",
+        "sherlock.xyz.evil.example/contests/1",
+    ):
+        assert detect_platform(url) == "", url
+
+
+def test_detect_platform_still_matches_subdomains_port_and_root_dot() -> None:
+    # The boundary match must not lose the legitimate hits: a subdomain of a
+    # known host, an explicit :port, and a trailing FQDN root dot. (#2866)
+    cases = {
+        "https://audits.sherlock.xyz/contests/123": "sherlock",
+        "https://www.code4rena.com/audits/x": "code4rena",
+        "https://cantina.xyz:443/competitions/x": "cantina",
+        "https://code4rena.com./audits/x": "code4rena",
+        "https://user:pw@cantina.xyz/competitions/x": "cantina",
+        "cantina.xyz?ref=x": "cantina",
+    }
+    for url, expected in cases.items():
+        assert detect_platform(url) == expected, url
+
+
+def test_record_platform_not_inherited_by_lookalike_link() -> None:
+    # End-to-end: a lookalike host must leave scope.source.platform empty rather
+    # than back-fill engagement.platform with the impersonated platform. (#2866)
+    s = record_engagement_source({}, "https://cantina.xyz.attacker.net/comp")
+    assert s["source"]["platform"] == ""
+    assert "engagement" not in s
+
+
+# ── regression: non-destructive source merge (#2869) ────────────────────────
+
+
+def test_record_second_call_keeps_competition_url() -> None:
+    # The documented two-step flow — record the competition link, then record the
+    # repo link once resolved from that page — replaced scope["source"] wholesale
+    # on step two, erasing competitionUrl/platform so the provenance of how the
+    # target was found vanished from scope.json. (#2869)
+    step1 = run_engagement_source({}, "https://cantina.xyz/competitions/abc", "")
+    step2 = run_engagement_source(step1, "", "https://github.com/O/R")
+    assert step2["source"] == {
+        "competitionUrl": "https://cantina.xyz/competitions/abc",
+        "platform": "cantina",
+        "repositoryUrl": "https://github.com/O/R",
+    }
+    assert step2["engagement"]["platform"] == "cantina"
+    assert step2["target"]["repository"] == "https://github.com/O/R"
+
+
+def test_record_second_call_keeps_repo_url() -> None:
+    # The mirror case: repo link first, competition link once known. (#2869)
+    step1 = run_engagement_source({}, "", "git@github.com:O/R.git")
+    step2 = run_engagement_source(step1, "https://code4rena.com/audits/x", "")
+    assert step2["source"]["repositoryUrl"] == "https://github.com/O/R"
+    assert step2["source"]["platform"] == "code4rena"
+
+
+def test_record_new_competition_url_replaces_stale_platform() -> None:
+    # platform is derived from competitionUrl, so the two stay in lockstep: a
+    # *new* competition link must never inherit the previous link's slug. (#2869)
+    step1 = record_engagement_source({}, "https://cantina.xyz/competitions/abc")
+    step2 = record_engagement_source(step1, "https://selfhosted.example/contest")
+    assert step2["source"]["competitionUrl"] == "https://selfhosted.example/contest"
+    assert step2["source"]["platform"] == ""
+
+
+def test_record_tolerates_null_prior_source_fields() -> None:
+    # A hand-edited scope.json can carry an explicit null: `get(k, "")` would
+    # return None and leak it into the merged block, so read through the string
+    # coercion instead. Malformed shapes degrade, never raise. (#2869)
+    prior = {"source": {"competitionUrl": None, "platform": None, "repositoryUrl": 7}}
+    s = record_engagement_source(prior, "", "https://github.com/O/R")
+    assert s["source"] == {
+        "competitionUrl": "",
+        "platform": "",
+        "repositoryUrl": "https://github.com/O/R",
+    }
+    # a non-dict prior source is replaced rather than merged
+    s2 = record_engagement_source({"source": "nope"}, "https://sherlock.xyz/x")
+    assert s2["source"]["platform"] == "sherlock"

@@ -26,7 +26,7 @@ import re
 from pathlib import Path
 
 from audit_core.models import ZkProvenance
-from audit_core.runner import log, run, save_raw, which
+from audit_core.runner import log, result_skip_reason, run, save_raw, which
 
 PHASE = "1.9"
 
@@ -36,10 +36,23 @@ UNKNOWN = "unknown"
 _CIRCUIT_TOOLS = ("circom", "snarkjs")
 
 # uint256 constants embedded in a snarkjs-generated Groth16/Plonk Solidity
-# verifier — these encode the verifying key (alpha/beta/gamma/delta + IC points).
-_VK_CONST_RE = re.compile(r"uint256\s*\(\s*(0x[0-9a-fA-F]+|\d+)\s*\)")
-# Bare hex/decimal constants used in some hand-written verifiers.
-_BARE_CONST_RE = re.compile(r"\b(0x[0-9a-fA-F]{16,}|\d{20,})\b")
+# verifier — these encode the verifying key (alpha/beta/gamma/delta + IC points)
+# — together with the bare hex/decimal form some hand-written verifiers use.
+# Both alternatives are collected in one left-to-right pass, and the
+# ``uint256(...)`` branch is tried first at each position so a cast's own literal
+# is never counted twice. The bare form used to be an all-or-nothing *fallback*
+# that ran only when the cast pattern matched nothing, so one incidental cast
+# such as ``bytes32(uint256(1))`` suppressed every real VK constant. (#2935)
+_VK_CONST_RE = re.compile(
+    r"uint256\s*\(\s*(0x[0-9a-fA-F]+|\d+)\s*\)"
+    r"|\b(0x[0-9a-fA-F]{16,}|\d{20,})\b"
+)
+
+#: A Groth16/Plonk verifying key is built from ~254-bit field elements, so a
+#: constant narrower than this many hex digits is a sentinel or an array index,
+#: not key material. Letting ``uint256(1)`` into the digest is how the whole
+#: fingerprint collapsed to sha256("1\n") — identical for every verifier. (#2935)
+_MIN_VK_HEX_DIGITS = 16
 
 
 def _log(msg: str) -> None:
@@ -67,20 +80,23 @@ def toolchain_available(*, skip_tools: bool = False) -> bool:
 def extract_vk_constants(verifier_source: str) -> list[str]:
     """Pull the verifying-key numeric constants out of a verifier contract.
 
-    Normalises every ``uint256(...)`` literal (and, as a fallback, any bare
-    long hex/decimal constant) to a lowercase hex string with no leading zeros,
-    so decimal- and hex-encoded copies of the same key hash identically.
+    Normalises every ``uint256(...)`` literal *and* every bare long hex/decimal
+    constant to a lowercase hex string with no leading zeros, so decimal- and
+    hex-encoded copies of the same key hash identically. Constants too narrow to
+    be field elements are dropped — they carry no key material, and admitting
+    one let an incidental sentinel stand in for the entire verifying key. (#2935)
     """
-    raw = _VK_CONST_RE.findall(verifier_source)
-    if not raw:
-        raw = _BARE_CONST_RE.findall(verifier_source)
     normalised: list[str] = []
-    for tok in raw:
+    for match in _VK_CONST_RE.finditer(verifier_source):
+        tok = match.group(1) or match.group(2)
         try:
             value = int(tok, 16) if tok.lower().startswith("0x") else int(tok)
         except ValueError:
             continue
-        normalised.append(format(value, "x"))
+        hexed = format(value, "x")
+        if len(hexed) < _MIN_VK_HEX_DIGITS:
+            continue
+        normalised.append(hexed)
     return normalised
 
 
@@ -133,6 +149,40 @@ def compare_vk(regenerated: str, deployed: str) -> bool | str:
 
 # ── source discovery ────────────────────────────────────────────────────────
 
+#: Directories whose contents are vendored, test-only or stand-in material
+#: rather than the audited artifact. ``_find_circuit`` already skipped test
+#: directories while ``_find_verifier`` and the r1cs/ptau globs skipped only
+#: ``node_modules``, so a ``MockVerifier.sol`` could supply the artifact's only
+#: VK fingerprint (#2938) and a vendored circomlib transcript could be verified
+#: in place of the project's own (#2940). One filter now covers every glob.
+_EXCLUDED_DIRS = frozenset({
+    "node_modules", "test", "tests", "mock", "mocks", "__mocks__", ".git",
+})
+
+#: snarkjs emits ``Groth16Verifier``/``PlonkVerifier``; those carry the VK
+#: constants, an ``IVerifier`` interface carries none. (#2938)
+_GENERATED_VERIFIER_RE = re.compile(r"^(groth16|plonk|fflonk)", re.I)
+_INTERFACE_RE = re.compile(r"^I[A-Z]")
+
+
+def _rel(repo: Path, path: Path) -> str:
+    """*path* relative to the repo root, for logs and notes."""
+    try:
+        return path.relative_to(repo).as_posix()
+    except ValueError:
+        return path.name
+
+
+def _is_excluded(repo: Path, candidate: Path) -> bool:
+    """Whether *candidate* is vendored/test/mock material, not the real thing."""
+    try:
+        parts = candidate.relative_to(repo).parts
+    except ValueError:
+        return False
+    if any(part.lower() in _EXCLUDED_DIRS for part in parts[:-1]):
+        return True
+    return "mock" in candidate.name.lower()
+
 
 def _find_circuit(repo: Path, circuit: Path | None) -> Path | None:
     """Locate the circuit source (``*.circom``), preferring an explicit path."""
@@ -140,24 +190,52 @@ def _find_circuit(repo: Path, circuit: Path | None) -> Path | None:
         p = circuit if circuit.is_absolute() else repo / circuit
         return p if p.is_file() else None
     for candidate in sorted(repo.rglob("*.circom")):
-        rel = str(candidate.relative_to(repo))
-        if any(part in rel for part in ("node_modules/", "test/", "tests/")):
-            continue
-        return candidate
+        if not _is_excluded(repo, candidate):
+            return candidate
     return None
 
 
-def _find_verifier(repo: Path, verifier: Path | None) -> Path | None:
-    """Locate the deployed verifier contract, preferring an explicit path."""
+def _verifier_rank(path: Path) -> tuple[int, int, str]:
+    """Sort key putting the likeliest *deployed* verifier first. (#2938)"""
+    return (
+        1 if _INTERFACE_RE.match(path.name) else 0,
+        0 if _GENERATED_VERIFIER_RE.match(path.name) else 1,
+        str(path),
+    )
+
+
+def _verifier_candidates(repo: Path) -> list[Path]:
+    """Plausible deployed-verifier contracts, likeliest first. (#2938)"""
+    return sorted(
+        (c for c in repo.rglob("*erifier*.sol") if not _is_excluded(repo, c)),
+        key=_verifier_rank,
+    )
+
+
+def _find_verifier(repo: Path, verifier: Path | None) -> tuple[Path | None, str]:
+    """Locate the deployed verifier contract, preferring an explicit path.
+
+    Returns the chosen file *and* a note naming it. This used to take the first
+    sorted ``*erifier*.sol`` behind a ``node_modules``-only filter, so
+    ``src/mocks/MockVerifier.sol`` (a stub whose ``verifyProof`` returns true)
+    sorted ahead of ``src/verifiers/Groth16Verifier.sol`` and the artifact's only
+    VK fingerprint described a contract that is never deployed. Mock/test paths
+    are excluded, a generated verifier outranks an interface, and the choice
+    travels in the notes so a manual cross-check hits the right file. (#2938)
+    """
     if verifier is not None:
         p = verifier if verifier.is_absolute() else repo / verifier
-        return p if p.is_file() else None
-    for candidate in sorted(repo.rglob("*erifier*.sol")):
-        rel = str(candidate.relative_to(repo))
-        if "node_modules/" in rel:
-            continue
-        return candidate
-    return None
+        if not p.is_file():
+            return None, ""
+        return p, f"VK fingerprint taken from {_rel(repo, p)} (explicit)."
+    candidates = _verifier_candidates(repo)
+    if not candidates:
+        return None, ""
+    note = f"VK fingerprint taken from {_rel(repo, candidates[0])}."
+    if len(candidates) > 1:
+        rivals = ", ".join(_rel(repo, c) for c in candidates[1:4])
+        note += f" Other verifier candidates not fingerprinted: {rivals}."
+    return candidates[0], note
 
 
 def _find_zkey(repo: Path, zkey: Path | None) -> Path | None:
@@ -166,9 +244,37 @@ def _find_zkey(repo: Path, zkey: Path | None) -> Path | None:
         p = zkey if zkey.is_absolute() else repo / zkey
         return p if p.is_file() else None
     for candidate in sorted(repo.rglob("*.zkey")):
-        if "node_modules/" not in str(candidate.relative_to(repo)):
+        if not _is_excluded(repo, candidate):
             return candidate
     return None
+
+
+def _resolve_transcript_part(
+    repo: Path, pattern: str, near: Path | None
+) -> tuple[Path | None, str]:
+    """Pick the ceremony-transcript file matching *pattern*, or say why we can't.
+
+    The r1cs/ptau globs used to scan the whole repo with no vendored-path filter
+    and take the first sorted hit, so ``node_modules/circomlib/test/smt.r1cs``
+    and a bundled ``tiny.ptau`` were handed to ``snarkjs zkey verify`` against
+    the project's own zkey — the non-zero exit landed in the artifact as
+    ``ceremonyVerified: false``, a false alarm on a sound ceremony. Vendored
+    paths are filtered out and a file sitting beside *near* (the resolved zkey)
+    wins; a genuinely ambiguous choice returns no path plus a reason rather than
+    guessing at which circuit's transcript this is. (#2940)
+    """
+    candidates = [
+        c for c in sorted(repo.rglob(pattern)) if not _is_excluded(repo, c)
+    ]
+    if not candidates:
+        return None, f"no {pattern} outside vendored paths"
+    if len(candidates) == 1:
+        return candidates[0], ""
+    if near is not None:
+        beside = [c for c in candidates if c.parent == near.parent]
+        if len(beside) == 1:
+            return beside[0], ""
+    return None, f"{len(candidates)} rival {pattern} files, none beside the zkey"
 
 
 def _hash_file(path: Path) -> str:
@@ -202,9 +308,11 @@ def _resolve_final_zkey(
     supplied = zkey if zkey is not None else _find_zkey(repo, None)
     if supplied is not None and supplied.is_file():
         return supplied
-    ptau = next(iter(sorted(repo.rglob("*.ptau"))), None)
+    # A vendored ``tiny.ptau`` used to win this glob and seed a meaningless
+    # fresh setup — and therefore a meaningless regeneratedVkHash. (#2940)
+    ptau, why = _resolve_transcript_part(repo, "*.ptau", r1cs)
     if ptau is None:
-        _log("no final.zkey and no ptau for groth16 setup — degrading")
+        _log(f"no final.zkey and no usable ptau for groth16 setup ({why})")
         return None
     _log(f"running groth16 setup from {ptau.name} to materialise final.zkey")
     final_zkey = work / "final.zkey"
@@ -276,18 +384,31 @@ def _verify_ceremony(repo: Path, zkey: Path, output_dir: Path | None) -> bool | 
     """Verify the trusted-setup transcript with ``snarkjs zkey verify``.
 
     Returns a bool once verified, else ``"unknown"``. Requires the toolchain and
-    a transcript (r1cs + ptau + zkey); degrades to "unknown" otherwise.
+    a transcript (r1cs + ptau + zkey) that actually belongs to this circuit;
+    degrades to "unknown" otherwise — including when the transcript files cannot
+    be identified unambiguously (#2940) and when the run never produced a verdict
+    at all (#2944).
     """
-    r1cs = next(iter(sorted(repo.rglob("*.r1cs"))), None)
-    ptau = next(iter(sorted(repo.rglob("*.ptau"))), None)
+    r1cs, why_r1cs = _resolve_transcript_part(repo, "*.r1cs", zkey)
+    ptau, why_ptau = _resolve_transcript_part(repo, "*.ptau", zkey)
     if r1cs is None or ptau is None:
-        _log("ceremony transcript incomplete (missing r1cs/ptau) — unknown")
+        reasons = "; ".join(w for w in (why_r1cs, why_ptau) if w)
+        _log(f"ceremony transcript unusable ({reasons}) — unknown")
         return UNKNOWN
     r = run(
         ["snarkjs", "zkey", "verify", str(r1cs), str(ptau), str(zkey)],
         cwd=repo, timeout=600,
     )
     save_raw(output_dir, "zk-ceremony-verify", (r.stdout or "") + (r.stderr or ""))
+    # A timeout (rc 124 — routine for a multi-million-constraint circuit), an
+    # unrunnable binary (rc 127) or a refused unsandboxed run is an
+    # infrastructure failure, not a verdict. Mapping those to False announced
+    # "the trusted setup did NOT verify" — one of the most severe ZK findings —
+    # about a ceremony that was never actually checked. (#2944)
+    skipped = result_skip_reason(r)
+    if skipped:
+        _log(f"ceremony verification did not complete ({skipped}) — unknown")
+        return UNKNOWN
     if r.returncode != 0:
         return False
     # A zero exit is necessary but not sufficient: snarkjs prints "ZKey Ok" only
@@ -297,6 +418,18 @@ def _verify_ceremony(repo: Path, zkey: Path, output_dir: Path | None) -> bool | 
 
 
 # ── orchestrator ────────────────────────────────────────────────────────────
+
+
+def _with_source_notes(prov: ZkProvenance, extra: list[str]) -> ZkProvenance:
+    """Append *which files* the harness fingerprinted to the notes.
+
+    A reader of ``deployedVkHash`` cannot otherwise tell which ``*erifier*.sol``
+    produced it — and fingerprinting the wrong one is exactly the failure the
+    candidate ranking guards against, so the choice has to be auditable. (#2938)
+    """
+    if extra:
+        prov.notes = " ".join(part for part in [prov.notes, *extra] if part)
+    return prov
 
 
 def run_zk_provenance(
@@ -317,9 +450,12 @@ def run_zk_provenance(
     """
     _log("starting ZK verifier-key / ceremony provenance check")
     prov = ZkProvenance()
+    source_notes: list[str] = []
 
     # ── deployed VK (source-only, no toolchain) ─────────────────────────────
-    verifier_path = _find_verifier(repo, verifier)
+    verifier_path, verifier_note = _find_verifier(repo, verifier)
+    if verifier_note:
+        source_notes.append(verifier_note)
     if verifier_path is not None:
         try:
             src = verifier_path.read_text(errors="replace")
@@ -353,7 +489,7 @@ def run_zk_provenance(
             "the environment and provide the circuit sources to prove provenance."
         )
         _log(f"degraded: {'; '.join(reasons)}")
-        return prov
+        return _with_source_notes(prov, source_notes)
 
     # ── non-degraded path (needs toolchain — not run in a sandbox) ──────────
     # Discover the ceremony zkey first: the VK is exported from a final.zkey, so
@@ -391,4 +527,4 @@ def run_zk_provenance(
             "(compare manually)."
         )
     _log(f"done: vkMatch={prov.vkMatch} ceremonyVerified={prov.ceremonyVerified}")
-    return prov
+    return _with_source_notes(prov, source_notes)

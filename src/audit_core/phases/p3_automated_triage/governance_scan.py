@@ -32,6 +32,20 @@ _LOWLEVEL_CALL_RE = re.compile(r"\.\s*(?:call|delegatecall)\s*[({]")
 # (or a doc-comment mentioning "executed") is not mistaken for the guard.
 _EXECUTED_WRITE_RE = re.compile(r"\bexecuted\b\s*=(?!=)", re.IGNORECASE)
 _FUNC_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
+# internal/private visibility marks a helper rather than a reachable entry point.
+_INTERNAL_VIS_RE = re.compile(r"\b(?:internal|private)\b")
+# `balanceOf(address(this))` reads the contract's *own* balance — a treasury /
+# quorum / accounting read, never the per-voter weight this shape is about, so it
+# is not evidence of flash-loanable voting power (#2804).
+_SELF_ARG_RE = re.compile(r"\A\s*(?:address\s*\(\s*this\s*\)|this)\s*\Z")
+# What makes a balance read *voting weight*: it is assigned into a weight / vote
+# tally, or handed to a vote-counting call on the same statement (#2804).
+_WEIGHT_SINK_RE = re.compile(r"weight|votes?\b|votingPower|\bpower\b", re.IGNORECASE)
+_VOTE_SINK_CALL_RE = re.compile(r"\b_?(?:cast|count|record|add|tally)\w*[Vv]ote\w*\s*\(")
+# An assignment operator (`=`, `+=`, `|=`, `<<=`, …) — the `(?<![=!<>])` /
+# `(?![=>])` guards exclude the `==` / `!=` / `<=` / `>=` comparisons and the `=>`
+# of a mapping type, none of which move a value into a sink.
+_ASSIGN_RE = re.compile(r"(?<![=!<>])(?:[-+*/%|&^]|<<|>>)?=(?![=>])")
 
 
 @dataclass(frozen=True)
@@ -54,13 +68,83 @@ class GovernanceIssue:
         }
 
 
-def _func_bodies(text: str) -> list[tuple[str, str, int]]:
-    out: list[tuple[str, str, int]] = []
+def _skip_balanced(text: str, open_idx: int) -> int:
+    """Index just past the ``)`` matching the ``(`` at *open_idx* (-1 if none)."""
+    depth = 0
+    for j in range(open_idx, len(text)):
+        c = text[j]
+        if c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if depth == 0:
+                return j + 1
+    return -1
+
+
+def _is_internal(header: str) -> bool:
+    """True when the function header declares ``internal``/``private`` visibility.
+
+    Defaults to False (treat as a reachable entry point) for a header with no
+    visibility keyword, so behaviour is unchanged for anything unclassifiable.
+    """
+    return bool(_INTERNAL_VIS_RE.search(header))
+
+
+def _statement(body: str, pos: int) -> tuple[str, int]:
+    """The statement containing offset *pos*, and *pos* relative to its start.
+
+    Delimited by the nearest preceding ``;``/``{``/``}`` and the next ``;`` — good
+    enough to tell what a single expression's value flows into.
+    """
+    start = max(body.rfind(c, 0, pos) for c in ";{}") + 1
+    end = body.find(";", pos)
+    return body[start:end if end != -1 else len(body)], pos - start
+
+
+def _reads_live_weight(body: str, *, require_flow: bool) -> bool:
+    """True when a ``balanceOf(...)`` in *body* reads a voter's live voting weight.
+
+    ``balanceOf(address(this))`` never qualifies: the contract's own balance is
+    not an attacker-controllable per-voter weight. When *require_flow* is set —
+    the function's own name says nothing about voting, so the only governance
+    signal was a ``proposalId``/``weight`` token somewhere in the body — the read
+    must additionally flow into a weight/vote sink on its own statement. A
+    treasury payout that happens to read a balance in a function taking a
+    `proposalId` is not voting weight, and reporting it costs an auditor as much
+    as missing a bug (#2804).
+    """
+    for m in _BALANCE_RE.finditer(body):
+        end = _skip_balanced(body, m.end() - 1)
+        if end == -1:  # unbalanced parens (truncated source): can't judge, skip
+            continue
+        if _SELF_ARG_RE.match(body[m.end():end - 1]):
+            continue
+        if not require_flow:
+            return True
+        stmt, off = _statement(body, m.start())
+        assigns = list(_ASSIGN_RE.finditer(stmt[:off]))
+        if assigns and _WEIGHT_SINK_RE.search(stmt[:assigns[-1].start()]):
+            return True
+        if _VOTE_SINK_CALL_RE.search(stmt):
+            return True
+    return False
+
+
+def _func_bodies(text: str) -> list[tuple[str, str, int, str]]:
+    """``(name, body, 1-based line, header)`` for each function definition.
+
+    ``header`` is the text between the parameter-list ``(`` and the body ``{`` —
+    it carries the visibility clause, so a caller can tell a reachable entry point
+    from an internal helper whose guard lives in its caller.
+    """
+    out: list[tuple[str, str, int, str]] = []
     for m in _FUNC_RE.finditer(text):
         brace = text.find("{", m.end())
         semi = text.find(";", m.end())
         if brace == -1 or (semi != -1 and semi < brace):
             continue
+        header = text[m.end():brace]
         depth, j = 0, brace
         while j < len(text):
             if text[j] == "{":
@@ -70,7 +154,8 @@ def _func_bodies(text: str) -> list[tuple[str, str, int]]:
                 if depth == 0:
                     break
             j += 1
-        out.append((m.group(1), text[brace:j + 1], text.count("\n", 0, m.start()) + 1))
+        out.append(
+            (m.group(1), text[brace:j + 1], text.count("\n", 0, m.start()) + 1, header))
     return out
 
 
@@ -86,12 +171,21 @@ def find_governance_issues(sources: list[tuple[str, str]]) -> list[GovernanceIss
         if not _GOV_RE.search(text):
             continue
 
-        for name, body, line in _func_bodies(text):
+        # Whether *anything* in the file marks a proposal executed — the guard for
+        # an internal helper lives in the caller, not in the helper (#2562).
+        file_marks_executed = bool(_EXECUTED_WRITE_RE.search(text))
+
+        for name, body, line, header in _func_bodies(text):
             # 1. live-balance voting power. The past-snapshot check is scoped to *this
             # function's* body: a snapshot read elsewhere in the file must not clear a
             # sibling function that reads a live balanceOf for voting weight.
-            if (not _SNAPSHOT_RE.search(body) and _BALANCE_RE.search(body)
-                    and (_VOTE_NAME_RE.search(name) or _VOTE_BODY_RE.search(body))):
+            # A vote-named function (castVote / getVotes / …) reads weight by
+            # definition; anything else has to show the balance actually flowing into
+            # a weight/vote sink before this fires (#2804).
+            votes_by_name = bool(_VOTE_NAME_RE.search(name))
+            if (not _SNAPSHOT_RE.search(body)
+                    and (votes_by_name or _VOTE_BODY_RE.search(body))
+                    and _reads_live_weight(body, require_flow=not votes_by_name)):
                 issues.append(GovernanceIssue(
                     "live-balance-voting", path, line, f"function {name}",
                     "voting weight read from a live balanceOf with no past-snapshot; "
@@ -99,11 +193,21 @@ def find_governance_issues(sources: list[tuple[str, str]]) -> list[GovernanceIss
                     "transaction, use getPastVotes at the proposal snapshot"))
 
             # 2. proposal execution with no executed-flag write. Require an actual
-            # write to the executed flag in this function's body; the OZ
-            # `ProposalExecuted` event name (or any comment) is not a guard, so it no
-            # longer suppresses a genuinely double-executable path.
-            if (_EXEC_NAME_RE.match(name) and _LOWLEVEL_CALL_RE.search(body)
-                    and not _EXECUTED_WRITE_RE.search(body)):
+            # write to the executed flag; the OZ `ProposalExecuted` event name (or any
+            # comment) is not a guard, so it no longer suppresses a genuinely
+            # double-executable path. *Where* that write has to be depends on
+            # reachability: an internal/private helper is unreachable except through
+            # its caller, and that is where the flag is set — OZ Governor v5 writes
+            # `_proposals[id].executed = true` in the public `execute` and then calls
+            # `_executeOperations`, which owns the low-level call loop. Scoping the
+            # guard to such a helper's own body flagged every standard v5 governor, so
+            # for a helper the write is looked for file-wide and only a file that never
+            # marks a proposal executed is reported (#2562).
+            if _EXEC_NAME_RE.match(name) and _LOWLEVEL_CALL_RE.search(body):
+                guarded = (file_marks_executed if _is_internal(header)
+                           else bool(_EXECUTED_WRITE_RE.search(body)))
+                if guarded:
+                    continue
                 issues.append(GovernanceIssue(
                     "proposal-double-execution", path, line, f"function {name}",
                     "runs proposal actions with a low-level call but never marks the "

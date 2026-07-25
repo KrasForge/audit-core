@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from audit_core.phases.p1_fingerprinting import metadata_fingerprint as mfmod
 from audit_core.phases.p1_fingerprinting.metadata_fingerprint import (
     _extract_addresses,
     _find_foundry_artifacts,
@@ -15,6 +16,10 @@ from audit_core.phases.p1_fingerprinting.metadata_fingerprint import (
     parse_hardhat_build_info,
     run_metadata_fingerprint,
 )
+
+#: Canonical 0x-prefixed 20-byte addresses for the on-chain orchestration tests.
+VALID_ADDRESS = "0x1234567890abcdef1234567890abcdef12345678"
+OTHER_ADDRESS = "0xfedcba9876543210fedcba9876543210fedcba98"
 
 # ── CBOR test vectors ──────────────────────────────────────────────────────
 # Built with struct.pack + manual CBOR encoding matching solc output format.
@@ -625,3 +630,233 @@ def test_parse_foundry_artifact_non_dict_toplevel_no_crash(tmp_path):
     parse_foundry_artifact(p)  # must not raise
     p.write_text(json.dumps({"rawMetadata": "123"}))
     parse_foundry_artifact(p)  # scalar rawMetadata must not raise
+
+
+# ── #2732: the on-chain bytecode path must actually run ────────────────────
+
+
+class TestScopeRpcUrl:
+    def test_extract_addresses_carries_rpc_url(self):
+        # The RPC endpoint lives on scope.chains[].rpcUrl; _extract_addresses
+        # dropped it, so the caller had nothing to fetch bytecode with. (#2732)
+        scope = {
+            "chains": [
+                {
+                    "chainId": 1,
+                    "rpcUrl": "https://eth.example",
+                    "addresses": {"vault": "0xAbc"},
+                },
+                {
+                    "chainId": 10,
+                    "rpcUrl": "https://op.example",
+                    "addresses": ["0xDef"],
+                },
+            ]
+        }
+        entries = _extract_addresses(scope)
+        assert entries[0]["rpcUrl"] == "https://eth.example"
+        assert entries[1]["rpcUrl"] == "https://op.example"
+
+    def test_extract_addresses_null_rpc_url_degrades(self):
+        # An explicit null rpcUrl is not covered by get()'s default. (#2732)
+        scope = {
+            "chains": [
+                {"chainId": 1, "rpcUrl": None, "addresses": {"vault": "0xAbc"}}
+            ]
+        }
+        assert _extract_addresses(scope)[0]["rpcUrl"] == ""
+
+    def test_onchain_cbor_footer_is_actually_decoded(self, tmp_path, monkeypatch):
+        # Before: default_rpc came from environment["rpcEndpoints"], a key the
+        # Environment model and environment.json never carry, so `if has_cast
+        # and default_rpc` was unreachable — `cast code` never ran and every
+        # on-chain target was emitted with an empty CborMetadata, i.e. a
+        # contract with an intact metadata footer read exactly like one whose
+        # metadata was stripped (bytecodeHash: none), a real signal. (#2732)
+        calls: list[tuple[str, str]] = []
+
+        def _fake_fetch(address, rpc_url, repo):
+            calls.append((address, rpc_url))
+            return BYTECODE_IPFS
+
+        monkeypatch.setattr(mfmod, "which", lambda tool: tool == "cast")
+        monkeypatch.setattr(mfmod, "_fetch_bytecode_cast", _fake_fetch)
+
+        scope = {
+            "chains": [
+                {
+                    "chainId": 1,
+                    "rpcUrl": "https://eth.example",
+                    "addresses": {"vault": VALID_ADDRESS},
+                }
+            ]
+        }
+        fps = run_metadata_fingerprint(tmp_path, scope=scope, environment={})
+        assert calls == [(VALID_ADDRESS, "https://eth.example")]
+        assert len(fps) == 1
+        assert fps[0].compilerVersion == "0.8.20"
+        assert fps[0].metadataHashType == "ipfs"
+        assert fps[0].cbor.ipfsHash.startswith("1220")
+
+    def test_each_chain_uses_its_own_rpc(self, tmp_path, monkeypatch):
+        # A single default endpoint queried every chain's addresses, so in a
+        # multi-chain scope the L2 address was looked up on the L1 RPC. (#2732)
+        calls: list[tuple[str, str]] = []
+
+        def _fake_fetch(address, rpc_url, repo):
+            calls.append((address, rpc_url))
+            return BYTECODE_IPFS
+
+        monkeypatch.setattr(mfmod, "which", lambda tool: tool == "cast")
+        monkeypatch.setattr(mfmod, "_fetch_bytecode_cast", _fake_fetch)
+
+        scope = {
+            "chains": [
+                {"chainId": 1, "rpcUrl": "https://eth.example",
+                 "addresses": {"vault": VALID_ADDRESS}},
+                {"chainId": 10, "rpcUrl": "https://op.example",
+                 "addresses": {"vault": OTHER_ADDRESS}},
+            ]
+        }
+        run_metadata_fingerprint(tmp_path, scope=scope, environment={})
+        assert calls == [
+            (VALID_ADDRESS, "https://eth.example"),
+            (OTHER_ADDRESS, "https://op.example"),
+        ]
+
+    def test_legacy_environment_endpoint_still_honoured(
+        self, tmp_path, monkeypatch
+    ):
+        # The legacy environment["rpcEndpoints"] key stays a fallback for a
+        # chain entry that carries no rpcUrl of its own. (#2732)
+        calls: list[tuple[str, str]] = []
+
+        def _fake_fetch(address, rpc_url, repo):
+            calls.append((address, rpc_url))
+            return BYTECODE_IPFS
+
+        monkeypatch.setattr(mfmod, "which", lambda tool: tool == "cast")
+        monkeypatch.setattr(mfmod, "_fetch_bytecode_cast", _fake_fetch)
+
+        scope = {"chains": [{"chainId": 1, "addresses": {"vault": VALID_ADDRESS}}]}
+        run_metadata_fingerprint(
+            tmp_path,
+            scope=scope,
+            environment={"rpcEndpoints": ["https://legacy.example"]},
+        )
+        assert calls == [(VALID_ADDRESS, "https://legacy.example")]
+
+
+# ── #2855: scope-supplied labels must not escape into the filesystem ───────
+
+
+class TestRawFilenameSanitisation:
+    def _patched(self, monkeypatch):
+        monkeypatch.setattr(mfmod, "which", lambda tool: tool == "cast")
+        monkeypatch.setattr(
+            mfmod, "_fetch_bytecode_cast", lambda a, r, p: BYTECODE_IPFS
+        )
+
+    def test_label_with_slash_does_not_crash_the_phase(
+        self, tmp_path, monkeypatch
+    ):
+        # A hierarchical scope label ("periphery/Router") was interpolated raw
+        # into the save_raw filename, so the write targeted the non-existent
+        # directory raw/bytecode-periphery/ and the FileNotFoundError propagated
+        # out of run_metadata_fingerprint, killing Phase 1.3.1. (#2855)
+        self._patched(monkeypatch)
+        out = tmp_path / "output"
+        scope = {
+            "chains": [
+                {
+                    "chainId": 1,
+                    "rpcUrl": "https://eth.example",
+                    "addresses": {"periphery/Router": VALID_ADDRESS},
+                }
+            ]
+        }
+        fps = run_metadata_fingerprint(
+            tmp_path, scope=scope, environment={}, output_dir=out
+        )
+        assert len(fps) == 1
+        assert fps[0].compilerVersion == "0.8.20"
+        written = {p.name for p in (out / "raw").glob("*.txt")}
+        assert written == {"bytecode-periphery-router.txt", "cbor-periphery-router.txt"}
+
+    def test_traversing_label_stays_inside_output_dir(self, tmp_path, monkeypatch):
+        # A label like "../../pwned" resolves lexically, so the raw artifact was
+        # written outside output_dir entirely — the path-traversal class
+        # _valid_address was added to bytecode_arch_viz to prevent. (#2855)
+        self._patched(monkeypatch)
+        out = tmp_path / "output"
+        scope = {
+            "chains": [
+                {
+                    "chainId": 1,
+                    "rpcUrl": "https://eth.example",
+                    "addresses": {"../../pwned": VALID_ADDRESS},
+                }
+            ]
+        }
+        run_metadata_fingerprint(
+            tmp_path, scope=scope, environment={}, output_dir=out
+        )
+        written = sorted((out / "raw").glob("*.txt"))
+        assert [p.name for p in written] == [
+            "bytecode-pwned.txt",
+            "cbor-pwned.txt",
+        ]
+        for p in written:
+            assert out in p.resolve().parents
+
+    def test_unnamed_list_address_label_falls_back(self, tmp_path, monkeypatch):
+        # A list-form addresses[] entry has no label; the address itself is
+        # slugged so the filename is still well-formed. (#2855)
+        self._patched(monkeypatch)
+        out = tmp_path / "output"
+        scope = {
+            "chains": [
+                {
+                    "chainId": 1,
+                    "rpcUrl": "https://eth.example",
+                    "addresses": [VALID_ADDRESS],
+                }
+            ]
+        }
+        run_metadata_fingerprint(
+            tmp_path, scope=scope, environment={}, output_dir=out
+        )
+        assert (out / "raw" / f"bytecode-{VALID_ADDRESS.lower()}.txt").exists()
+
+    def test_sourcify_not_queried_for_non_canonical_address(
+        self, tmp_path, monkeypatch
+    ):
+        # The address is interpolated into the Sourcify query string, so a
+        # crafted scope value ("0x..&chainIds=137") could rewrite the chain the
+        # lookup asks about. It is now withheld — and said so in notes, since an
+        # empty sourcifyMatch otherwise reads as "not verified". (#2855)
+        queried: list[str] = []
+
+        def _fake_query(address, chain_id, repo):
+            queried.append(address)
+            return {"status": "perfect"}
+
+        monkeypatch.setattr(mfmod, "which", lambda tool: tool == "curl")
+        monkeypatch.setattr(mfmod, "_query_sourcify", _fake_query)
+
+        scope = {
+            "chains": [
+                {
+                    "chainId": 1,
+                    "addresses": {
+                        "evil": f"{VALID_ADDRESS}&chainIds=137",
+                        "vault": VALID_ADDRESS,
+                    },
+                }
+            ]
+        }
+        fps = run_metadata_fingerprint(tmp_path, scope=scope, environment={})
+        assert queried == [VALID_ADDRESS]
+        assert fps[0].sourcifyMatch == ""
+        assert "not queried" in fps[0].notes
+        assert fps[1].sourcifyMatch == "perfect"

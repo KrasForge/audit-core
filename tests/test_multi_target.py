@@ -252,3 +252,174 @@ def test_named_chain_missing_chain_id_borrows_id_from_sibling():
     assert dd[0].chainId == 1
     assert dd[0].divergentAddresses is False
     assert art.rollup.chainCount == 1
+
+
+# ── Low: scalar container fields must degrade, not raise ───────────────────────
+
+
+def test_scalar_container_fields_degrade_instead_of_raising():
+    # A hand-edited scope.json with a scalar where a list belongs ("chains": 1)
+    # killed the whole run with an uncaught TypeError and wrote no artefact — the
+    # `or []` guard only covers an explicit null. The auditor loses the entire
+    # engagement roll-up over one malformed field. (#2832)
+    scope = {
+        "engagement": {"client": "Acme"},
+        "target": {"repository": "acme/core", "framework": "foundry"},
+        "inScope": 5,
+        "chains": 1,
+        "dependencies": 5,
+        "assumptions": 5,
+    }
+    art = build_targets([scope])
+    t = art.targets[0]
+    assert t.inScope == []
+    assert t.chains == []
+    assert t.dependencies == []
+    assert art.crossTarget.bridgeAssumptions == []
+    assert art.rollup.chainCount == 0
+
+
+def test_string_container_field_is_not_iterated_per_character():
+    # A string is iterable, so the old `or []` guard would have silently turned
+    # "inScope": "src/Vault.sol" into one entry per character rather than
+    # degrading. (#2832)
+    scope = {
+        "target": {"repository": "acme/core"},
+        "inScope": "src/Vault.sol",
+        "assumptions": "The LayerZero bridge relayer is honest",
+    }
+    art = build_targets([scope])
+    assert art.targets[0].inScope == []
+    assert art.crossTarget.bridgeAssumptions == []
+
+
+# ── Nit: address divergence must be judged per role, not on values alone ───────
+
+
+def test_swapped_address_roles_read_as_divergent():
+    # Target A's vault is target B's router and vice versa: the same *values*,
+    # different contracts per role. Comparing only the flattened value set said
+    # "Same chain reached by multiple targets." — telling the auditor there is
+    # nothing to verify on exactly the divergent-deployment surface this
+    # artefact exists to flag. (#3043)
+    a = _scope("acme/a", chains=[{
+        "name": "ethereum", "chainId": 1,
+        "addresses": {"vault": "0xAAA", "router": "0xBBB"}}])
+    b = _scope("acme/b", chains=[{
+        "name": "ethereum", "chainId": 1,
+        "addresses": {"vault": "0xBBB", "router": "0xAAA"}}])
+    art = build_targets([a, b])
+    dd = art.crossTarget.divergentDeployments
+    assert len(dd) == 1
+    assert dd[0].divergentAddresses is True
+    assert "differing declared" in dd[0].note
+
+
+def test_differing_address_roles_read_as_divergent():
+    # Same address, declared under a different role name in each target — the
+    # role sets themselves diverge. (#3043)
+    a = _scope("acme/a", chains=[
+        {"name": "op", "chainId": 10, "addresses": {"vault": "0xAAA"}}])
+    b = _scope("acme/b", chains=[
+        {"name": "op", "chainId": 10, "addresses": {"router": "0xAAA"}}])
+    art = build_targets([a, b])
+    assert art.crossTarget.divergentDeployments[0].divergentAddresses is True
+
+
+def test_reordered_address_list_under_one_role_is_not_divergent():
+    # Role-keyed comparison must stay order-insensitive within a role, or a
+    # reshuffled list would raise a false divergence alarm. (#3043)
+    a = _scope("acme/a", chains=[
+        {"name": "op", "chainId": 10, "addresses": {"vaults": ["0xAAA", "0xBBB"]}}])
+    b = _scope("acme/b", chains=[
+        {"name": "op", "chainId": 10, "addresses": {"vaults": ["0xBBB", "0xAAA"]}}])
+    art = build_targets([a, b])
+    assert art.crossTarget.divergentDeployments[0].divergentAddresses is False
+
+
+# ── Nit: same-named but physically distinct chains need distinct labels ────────
+
+
+def test_same_named_distinct_chains_are_disambiguated_by_chain_id():
+    # Two different chains both named "l2" (ids 10 and 8453) emitted two
+    # identical `l2` entries in rollup.chains / sharedChains — the rendered
+    # report showed two indistinguishable bullets and set(chains) disagreed with
+    # chainCount. (#3047)
+    def l2(chain_id, addr):
+        return [{"name": "l2", "chainId": chain_id, "addresses": {"v": addr}}]
+
+    art = build_targets([
+        _scope("acme/a", chains=l2(10, "0xAAA")),
+        _scope("acme/b", chains=l2(10, "0xAAA")),
+        _scope("acme/c", chains=l2(8453, "0xCCC")),
+        _scope("acme/d", chains=l2(8453, "0xCCC")),
+    ])
+    assert art.rollup.chainCount == 2
+    assert len(set(art.rollup.chains)) == art.rollup.chainCount
+    assert sorted(art.rollup.chains) == ["l2 (10)", "l2 (8453)"]
+    assert sorted(art.crossTarget.sharedChains) == ["l2 (10)", "l2 (8453)"]
+    assert {d.chain for d in art.crossTarget.divergentDeployments} == {
+        "l2 (10)", "l2 (8453)"}
+
+
+def test_unique_chain_name_keeps_plain_label():
+    # Only colliding names are qualified — the ordinary case must not grow a
+    # chainId suffix. (#3047)
+    a = _scope("acme/a", chains=[{"name": "ethereum", "chainId": 1, "addresses": {}}])
+    b = _scope("acme/b", chains=[{"name": "base", "chainId": 8453, "addresses": {}}])
+    art = build_targets([a, b])
+    assert art.rollup.chains == ["ethereum", "base"]
+
+
+# ── Nit: bridge keyword matching over CamelCase names and bare "canonical" ────
+
+
+def test_camelcase_contract_names_are_recognised_as_bridge_assumptions():
+    # An assumption that literally names a bridge contract ("the L1StandardBridge
+    # is trusted") was dropped from crossTarget.bridgeAssumptions because the \b
+    # anchors never fire inside CamelCase — the cross-chain trust the auditor
+    # most needs to see went missing. (#3049)
+    hits = [
+        "Messages delivered by the L2Bridge are authentic.",
+        "The L1StandardBridge is trusted.",
+        "The CrossChainMessenger delivers messages in order.",
+        "The OP Stack sequencer never censors.",
+    ]
+    art = build_targets([_scope("acme/a", assumptions=hits)])
+    assert art.crossTarget.bridgeAssumptions == hits
+
+
+def test_bare_canonical_no_longer_reads_as_a_bridge_assumption():
+    # "The canonical ordering of settlement events is preserved." is not a
+    # cross-chain trust assumption; surfacing it as one is a false alarm that
+    # costs the auditor as much as a missed assumption. Only canonical + a
+    # cross-domain noun counts. (#3049)
+    art = build_targets([_scope("acme/a", assumptions=[
+        "The canonical ordering of settlement events is preserved.",
+        "Owner is trusted",
+        "The canonical token is minted only by the escrow.",
+    ])])
+    assert art.crossTarget.bridgeAssumptions == [
+        "The canonical token is minted only by the escrow."]
+
+
+# ── Nit: per-target name must identify the target, not the client ─────────────
+
+
+def test_target_name_prefers_repository_over_engagement_client():
+    # A real ScopeArtefact has no top-level `name`, so preferring
+    # engagement.client labelled every target "Acme" — the Name column in
+    # targets.md carried zero information for exactly the multi-target case the
+    # artefact exists for. (#3052)
+    art = build_targets([
+        _scope("github.com/acme/core.git"),
+        _scope("github.com/acme/periphery"),
+    ])
+    assert [t.name for t in art.targets] == ["core", "periphery"]
+    assert art.engagement.client == "Acme"
+
+
+def test_target_name_falls_back_to_client_without_repository():
+    # Client stays as a last resort before the positional default. (#3052)
+    art = build_targets([_scope("")])
+    assert art.targets[0].name == "Acme"

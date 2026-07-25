@@ -550,3 +550,151 @@ class TestScrubbedCoverageRun:
         assert isinstance(result, CoverageAnalysis)
         assert "AWS_SECRET_ACCESS_KEY" not in seen["env"]
         assert "leakme" not in seen["env"].values()
+
+
+# ── #2895: a malformed percentage cell skips its row, never aborts the phase ──
+
+# ``npx hardhat coverage`` stdout is captured verbatim from the untrusted
+# target, and the ``[\d.]+`` cell pattern matches strings that are not valid
+# floats (a lone ".", "1.2.3"). The unguarded float() raised ValueError out of
+# parse_hardhat_coverage, through run_hardhat_coverage, and aborted Phase 1.5.2.
+
+SAMPLE_GARBLED_CELL_OUTPUT = """\
+-------------|---------|----------|---------|---------|---
+File         | % Stmts | % Branch | % Funcs | % Lines |
+-------------|---------|----------|---------|---------|---
+ contracts/  |         |          |         |         |
+  Vault.sol  |   85.71 |    41.67 |     100 |   83.33 | 45,67
+  Evil.sol   |       . |        0 |       0 |       0 |
+  Odd.sol    |   1.2.3 |    50.00 |     100 |   90.00 |
+  Token.sol  |     100 |      100 |     100 |     100 |
+-------------|---------|----------|---------|---------|---
+"""
+
+
+class TestMalformedPercentCell:
+    def test_lone_dot_cell_does_not_raise(self):
+        # A row whose percentage cell is a lone "." matches the table shape and
+        # reached an unguarded float(), raising ValueError out of the parser and
+        # killing the whole of Phase 1.5.2 — an auditor lost every contract's
+        # coverage to one garbled line of untrusted reporter output. (#2895)
+        records = parse_hardhat_coverage(SAMPLE_GARBLED_CELL_OUTPUT)
+        files = [r["file"] for r in records]
+        assert "contracts/Evil.sol" not in files
+
+    def test_valid_rows_still_parse_around_garbled_ones(self):
+        # The garbled rows are skipped, not the whole table: the good contracts
+        # around them must still reach the coverage cross-reference. (#2895)
+        records = parse_hardhat_coverage(SAMPLE_GARBLED_CELL_OUTPUT)
+        files = [r["file"] for r in records]
+        assert files == ["contracts/Vault.sol", "contracts/Token.sol"]
+        vault = next(r for r in records if "Vault" in r["file"])
+        assert vault["statement"] == 85.71
+        assert vault["branch"] == 41.67
+
+    def test_multi_dot_cell_skipped(self):
+        # "1.2.3" is likewise matched by ``[\d.]+`` and is not a float. (#2895)
+        records = parse_hardhat_coverage(SAMPLE_GARBLED_CELL_OUTPUT)
+        assert "contracts/Odd.sol" not in [r["file"] for r in records]
+
+    def test_orchestrator_degrades_on_garbled_stdout(self, tmp_path, monkeypatch):
+        # End to end: garbled stdout must degrade to the parsable records, not
+        # propagate ValueError out of run_hardhat_coverage. (#2895)
+        monkeypatch.setattr(hc, "which", lambda _: True)
+
+        def fake(cmd, **kwargs):
+            return subprocess.CompletedProcess(
+                cmd, returncode=0, stdout=SAMPLE_GARBLED_CELL_OUTPUT, stderr="",
+            )
+        monkeypatch.setattr(hc.subprocess, "run", fake)
+
+        result = run_hardhat_coverage(
+            tmp_path, scope={}, fingerprint={}, attack_surface={}, actors={},
+        )
+        assert isinstance(result, CoverageAnalysis)
+        assert [e.contract for e in result.lowBranchCoverage] == [
+            "contracts/Vault.sol",
+        ]
+
+
+# ── #2898: absolute Istanbul JSON keys are made repo-relative ────────────────
+
+# coverage-final.json keys are absolute paths, but attackSurface[].target,
+# lifecycle[].files and asyncBoundaries[].files are repo-relative, so the
+# exact-match cross-reference in find_untested_critical_paths never fired.
+
+
+class TestJSONPathNormalisation:
+    def _write(self, repo, cov):
+        p = repo / "coverage" / "coverage-final.json"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(cov))
+        return p
+
+    def test_absolute_key_becomes_repo_relative(self, tmp_path):
+        # The absolute filesystem key was stored verbatim, so the record's file
+        # never matched the repo-relative paths every consumer holds — and the
+        # auditor's own directory layout leaked into the client report. (#2898)
+        repo = tmp_path / "proto"
+        repo.mkdir()
+        cov = {
+            str(repo / "contracts" / "Vault.sol"): {
+                "s": {"0": 0, "1": 0}, "b": {"0": [0, 0]}, "f": {"0": 0},
+            },
+        }
+        records = parse_hardhat_coverage_json(self._write(repo, cov), repo)
+        assert [r["file"] for r in records] == ["contracts/Vault.sol"]
+
+    def test_relative_key_left_alone(self, tmp_path):
+        # solidity-coverage sometimes writes relative keys; those already match
+        # and must not be mangled. (#2898)
+        repo = tmp_path / "proto"
+        repo.mkdir()
+        cov = {"contracts/Vault.sol": {"s": {"0": 1}, "b": {}, "f": {"0": 1}}}
+        records = parse_hardhat_coverage_json(self._write(repo, cov), repo)
+        assert [r["file"] for r in records] == ["contracts/Vault.sol"]
+
+    def test_key_outside_repo_is_not_guessed(self, tmp_path):
+        # A dependency compiled from outside the repo cannot be made relative;
+        # withhold a guess and keep the key as-is rather than inventing a
+        # path that would cross-reference against the wrong contract. (#2898)
+        repo = tmp_path / "proto"
+        repo.mkdir()
+        outside = tmp_path / "elsewhere" / "Lib.sol"
+        cov = {str(outside): {"s": {"0": 1}, "b": {}, "f": {"0": 1}}}
+        records = parse_hardhat_coverage_json(self._write(repo, cov), repo)
+        assert [r["file"] for r in records] == [str(outside)]
+
+    def test_cross_reference_fires_for_absolute_keys(self, tmp_path, monkeypatch):
+        # End to end: a zero-coverage, high-priority, lifecycle-critical
+        # contract reported untestedCriticalPaths == [] because the absolute
+        # coverage key never matched 'contracts/Vault.sol'. (#2898)
+        repo = tmp_path / "proto"
+        repo.mkdir()
+        self._write(repo, {
+            str(repo / "contracts" / "Vault.sol"): {
+                "s": {"0": 0, "1": 0}, "b": {"0": [0, 0]}, "f": {"0": 0},
+            },
+        })
+
+        monkeypatch.setattr(hc, "which", lambda _: True)
+        monkeypatch.setattr(hc.subprocess, "run", lambda cmd, **kw:
+                            subprocess.CompletedProcess(
+                                cmd, returncode=0, stdout="", stderr="",
+                            ))
+
+        attack_surface = {
+            "attackSurface": [
+                {"target": "contracts/Vault.sol", "priority": "high"},
+            ],
+            "lifecycle": [
+                {"state": "Emergency", "files": ["contracts/Vault.sol"]},
+            ],
+        }
+        result = run_hardhat_coverage(
+            repo, scope={}, fingerprint={}, attack_surface=attack_surface,
+            actors={},
+        )
+        assert result.zeroCoverage == ["contracts/Vault.sol"]
+        assert any("high-priority target" in p for p in result.untestedCriticalPaths)
+        assert any("Emergency lifecycle" in p for p in result.untestedCriticalPaths)

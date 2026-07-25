@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from audit_core.phases.p1_fingerprinting.test_scan import (
     _CATEGORY_PATTERNS,
     _FORK_USAGE,
@@ -10,9 +12,11 @@ from audit_core.phases.p1_fingerprinting.test_scan import (
     _REVERT_TEST,
     _TEST_FUNC,
     _determine_untested,
+    _find_js_test_files,
     _find_rs_test_files,
     _find_test_files,
     _parse_forge_coverage,
+    _scan_js_test_file,
     _scan_test_file,
     _TestFileScan,
     run_test_scan,
@@ -674,3 +678,261 @@ def test_normalize_zero_coverage_no_basename_misattribution():
     )
     scope = ["src/v1/Vault.sol", "src/v2/Vault.sol"]
     assert _normalize_zero_coverage(["src/v2/Vault.sol"], scope) == ["src/v2/Vault.sol"]
+
+
+# ── JS/TS (Hardhat / Truffle) test discovery ───────────────────────────────
+
+
+def test_find_js_test_files_prunes_vendored_and_type_stubs(tmp_path):
+    # Test discovery globbed only *.sol, so a Hardhat suite was invisible; the
+    # JS/TS walk that fixes it must not sweep in a vendored node_modules
+    # fixture or a `.d.ts` type stub as if they were the target's tests.
+    # (#2948)
+    (tmp_path / "test" / "unit").mkdir(parents=True)
+    (tmp_path / "test" / "unit" / "Vault.test.ts").write_text(
+        'it("deposits", async () => {});\n'
+    )
+    (tmp_path / "test" / "helpers.js").write_text("module.exports = {};\n")
+    (tmp_path / "test" / "types.d.ts").write_text("declare const x: number;\n")
+    (tmp_path / "test" / "node_modules" / "dep").mkdir(parents=True)
+    (tmp_path / "test" / "node_modules" / "dep" / "vendor.test.js").write_text(
+        'it("vendored", () => {});\n'
+    )
+
+    rels = {
+        f.relative_to(tmp_path).as_posix() for f in _find_js_test_files(tmp_path)
+    }
+    assert "test/unit/Vault.test.ts" in rels
+    assert "test/helpers.js" in rels
+    assert "test/types.d.ts" not in rels
+    assert not any(r.startswith("test/node_modules/") for r in rels)
+
+
+def test_scan_js_test_file_ignores_regex_and_method_test_calls(tmp_path):
+    # `it(`/`test(` counting must not count `rx.test(name)` or `helper.it(...)`
+    # as test cases — an inflated testCount reads as coverage the suite does
+    # not have. (#2948)
+    js = tmp_path / "Vault.test.js"
+    js.write_text(
+        """
+const rx = /vault/;
+describe("Vault", function () {
+  it("a real case", async function () {
+    if (rx.test(name)) { helper.it("not a case"); }
+  });
+});
+"""
+    )
+    result = _scan_js_test_file(js, "Vault.test.js")
+    assert result.test_names == ["a real case"]
+
+
+def test_scan_js_test_file_reverts_actors_and_categories(tmp_path):
+    # A mocha suite's negative-path assertions and signer actors were never
+    # extracted at all, so `adversarialTestsExist` was False for a suite that
+    # asserts reverts. (#2948)
+    js = tmp_path / "Vault.test.ts"
+    js.write_text(
+        """
+describe("Vault", function () {
+  it("reverts for a non-owner", async function () {
+    const [owner, alice] = await ethers.getSigners();
+    await expect(vault.connect(alice).sweep()).to.be.revertedWith("onlyOwner");
+  });
+});
+"""
+    )
+    result = _scan_js_test_file(js, "Vault.test.ts")
+    assert result.revert_count == 1
+    assert result.actor_labels == ["owner", "alice"]
+    assert "access-control" in result.categories
+    assert result.invariant_count == 0
+
+
+def test_run_test_scan_counts_hardhat_js_suite(tmp_path):
+    # A Hardhat target's whole mocha/chai suite was invisible: discovery
+    # globbed only *.sol, so a fully tested protocol reported testCount=0,
+    # adversarialTestsExist=False and `contracts/Vault.sol` untested — which
+    # p1 then publishes as a "zero test coverage" attack-surface entry for a
+    # contract the JS suite covers. (#2948)
+    (tmp_path / "hardhat.config.ts").write_text("export default {};\n")
+    (tmp_path / "contracts").mkdir()
+    (tmp_path / "contracts" / "Vault.sol").write_text(
+        "contract Vault { function deposit() external {} }"
+    )
+    test_dir = tmp_path / "test"
+    test_dir.mkdir()
+    (test_dir / "Vault.test.ts").write_text(
+        """
+import { expect } from "chai";
+
+describe("Vault", function () {
+  it("lets a depositor deposit", async function () {
+    const [owner, alice] = await ethers.getSigners();
+    await vault.connect(alice).deposit(100);
+  });
+
+  it("reverts when the caller is not the owner", async function () {
+    await expect(vault.sweep()).to.be.revertedWith("onlyOwner");
+  });
+});
+"""
+    )
+
+    fingerprint = {"scope": {"contracts": ["contracts/Vault.sol"]}}
+    ts = run_test_scan(
+        tmp_path, {}, fingerprint, {"framework": "hardhat"}, skip_tools=True,
+    )
+    assert ts.testCount == 2
+    assert ts.revertTestCount == 1
+    assert ts.adversarialTestsExist is True
+    assert "alice" in ts.testActors
+    assert ts.untestedPaths == []
+
+
+def test_run_test_scan_counts_both_solidity_and_js_suites(tmp_path):
+    # A mixed target (foundry + hardhat) must have both suites counted; the
+    # JS walk is additive, not a replacement for the Solidity one. (#2948)
+    test_dir = tmp_path / "test"
+    test_dir.mkdir()
+    (test_dir / "Vault.t.sol").write_text(
+        "contract VaultTest { function testDeposit() public {} }"
+    )
+    (test_dir / "Vault.test.js").write_text(
+        'it("deposits", async function () {});\n'
+    )
+
+    ts = run_test_scan(tmp_path, {}, {}, {"framework": "mixed"}, skip_tools=True)
+    assert ts.testCount == 2
+
+
+# ── untestedPaths stays scope-only ─────────────────────────────────────────
+
+
+def test_determine_untested_drops_out_of_scope_coverage_paths():
+    # forge reports 0% for deploy scripts and test mocks — never exercised by
+    # design. They were returned as `untestedPaths`, so p1 emitted attack
+    # surface entries with rationale "zero test coverage" for a deploy script
+    # and a mock, crowding real targets out of a list capped at 15. (#2950)
+    untested = _determine_untested(
+        ["src/Vault.sol"],
+        ["script/Deploy.s.sol", "test/mocks/MockToken.sol"],
+        [],
+    )
+    assert untested == []
+
+
+def test_determine_untested_keeps_in_scope_zero_coverage():
+    # Filtering out-of-scope coverage paths must not swallow the signal it
+    # exists for: an in-scope contract at 0% is still untested. (#2950)
+    untested = _determine_untested(
+        ["src/Vault.sol", "src/Strategy.sol"],
+        ["src/Strategy.sol", "script/Deploy.s.sol"],
+        [],
+    )
+    assert untested == ["src/Strategy.sol"]
+
+
+def test_determine_untested_keeps_coverage_paths_when_scope_unknown():
+    # With no scope there is nothing to intersect against, so the zero-coverage
+    # list is kept rather than filtered to nothing — an empty `untestedPaths`
+    # would read as "everything is tested". (#2950)
+    untested = _determine_untested([], ["script/Deploy.s.sol"], [])
+    assert untested == ["script/Deploy.s.sol"]
+
+
+# ── Soroban / Rust end-to-end lane ─────────────────────────────────────────
+
+
+def _write_soroban_crate(root: Path) -> None:
+    """Minimal Soroban crate: a `#[contractimpl]` lib with an inline
+    `#[cfg(test)] mod tests` carrying a `#[test]` and a `#[should_panic]`."""
+    (root / "Cargo.toml").write_text(
+        '[package]\nname = "vault"\n\n[dependencies]\nsoroban-sdk = "21"\n'
+    )
+    src = root / "src"
+    src.mkdir()
+    (src / "lib.rs").write_text(
+        """
+#![no_std]
+use soroban_sdk::{contract, contractimpl, Env};
+
+#[contract]
+pub struct Vault;
+
+#[contractimpl]
+impl Vault {
+    pub fn deposit(env: Env, amount: i128) -> i128 { amount }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_deposit_credits_balance() {
+        assert_eq!(Vault::deposit(env, 1), 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "unauthorized")]
+    fn test_deposit_requires_auth() {
+        panic!("unauthorized");
+    }
+}
+"""
+    )
+
+
+def test_run_test_scan_soroban_counts_should_panic_as_revert_tests(tmp_path):
+    # The Soroban lane computed the `#[should_panic]` tally and then dropped
+    # it: only `unwrap_err`-style checks reached `revertTestCount`, so a suite
+    # whose failure tests are all `#[should_panic]` reported zero revert tests
+    # and p5/p7/p8 under-reported the adversarial surface. (#2953)
+    _write_soroban_crate(tmp_path)
+
+    ts = run_test_scan(
+        tmp_path, {}, {}, {"framework": "soroban"}, skip_tools=True,
+    )
+    assert ts.testCount == 2
+    assert ts.revertTestCount == 1
+    assert ts.adversarialTestsExist is True
+
+
+def test_run_test_scan_soroban_dispatch_end_to_end(tmp_path):
+    # The `framework == "soroban"` branch was dispatched at runtime but never
+    # executed by a test, so nothing pinned its artifact: it must scan the Rust
+    # suite (not the Solidity one), surface proptest as a formal spec, and
+    # write its raw output. (#2953)
+    _write_soroban_crate(tmp_path)
+    tests_dir = tmp_path / "tests"
+    tests_dir.mkdir()
+    (tests_dir / "prop.rs").write_text(
+        """
+proptest! {
+    #[test]
+    fn prop_deposit_never_overflows(amount in 0i128..1000) {
+        assert!(Vault::deposit(env, amount).is_err() == false);
+    }
+}
+"""
+    )
+    # A Solidity test alongside it must NOT be counted — proves the dispatch.
+    sol_dir = tmp_path / "test"
+    sol_dir.mkdir()
+    (sol_dir / "Vault.t.sol").write_text(
+        "contract VaultTest { function testDeposit() public {} }"
+    )
+
+    out = tmp_path / "output"
+    ts = run_test_scan(
+        tmp_path, {}, {}, {"framework": "soroban"},
+        output_dir=out, skip_tools=True,
+    )
+    assert ts.testCount == 3            # 2 inline + 1 proptest, no Solidity
+    assert ts.revertTestCount == 2      # should_panic + is_err
+    assert ts.formalSpecs == ["proptest property-based tests"]
+    assert "auth" in ts.categoriesTested
+    raw = (out / "raw" / "rust-test-functions.txt").read_text()
+    assert "test_deposit_requires_auth" in raw
+    assert "testDeposit" not in raw

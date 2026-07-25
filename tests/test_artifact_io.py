@@ -12,8 +12,12 @@ Two layers:
 
 from __future__ import annotations
 
+import builtins
 import dataclasses
+import errno
+import io
 import json
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -22,6 +26,7 @@ import pytest
 from audit_core.artifact_io import (
     ArtifactSchemaError,
     SchemaReport,
+    atomic_write_text,
     dump_artifact,
     from_dict,
     load_artifact,
@@ -239,3 +244,101 @@ def test_golden_artifact_loads_with_zero_field_miss(
     # And it actually deserialises into the strongly-typed model.
     obj = from_dict(model_cls, data)
     assert type(obj).__name__ == model_cls.__name__
+
+
+# ── atomic writes ───────────────────────────────────────────────────────────
+
+
+def _enospc_open_under(root: Path):
+    """A drop-in ``open`` that truncates as usual, then fails the write.
+
+    Models the interruption window the in-place write exposed: the ``"w"``
+    truncation has already hit the disk when the process dies (OOM kill,
+    ``Ctrl-C``, ``ENOSPC``).
+    """
+    real_open = io.open
+
+    def failing_open(file, mode="r", *args, **kwargs):
+        fh = real_open(file, mode, *args, **kwargs)
+        if "w" in mode and str(file).startswith(str(root)):
+            fh.close()  # the truncation is already on disk at this point
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return fh
+
+    return failing_open
+
+
+def test_dump_artifact_torn_write_keeps_previous_artefact(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A write interrupted partway used to destroy the artefact: `Path.write_text`
+    # truncates the target to zero before the first byte lands, so an OOM kill /
+    # Ctrl-C / ENOSPC left the next phase loading a torn file instead of the
+    # previous, valid version — the on-disk resumability guarantee. (#2890)
+    p = tmp_path / "p0_scoping" / "scope.json"
+    dump_artifact(Outer(name="before"), p)
+
+    with monkeypatch.context() as mp:
+        failing_open = _enospc_open_under(tmp_path)
+        mp.setattr(io, "open", failing_open)  # pathlib routes through io.open
+        mp.setattr(builtins, "open", failing_open)
+        with pytest.raises(OSError):
+            dump_artifact(Outer(name="after"), p)
+
+    assert load_artifact(p, Outer).name == "before"
+
+
+def test_dump_artifact_leaves_no_temp_sibling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The atomic write must clean up after itself on both paths: a stranded
+    # `.scope.json.tmp.<pid>` sibling is a half-written artefact sitting in the
+    # output directory, which artefact listings and later phases would pick
+    # up. (#2890)
+    p = tmp_path / "scope.json"
+    dump_artifact(Outer(name="ok"), p)
+    assert sorted(q.name for q in tmp_path.iterdir()) == ["scope.json"]
+
+    with monkeypatch.context() as mp:
+        failing_open = _enospc_open_under(tmp_path)
+        mp.setattr(io, "open", failing_open)
+        mp.setattr(builtins, "open", failing_open)
+        with pytest.raises(OSError):
+            dump_artifact(Outer(name="torn"), p)
+
+    assert sorted(q.name for q in tmp_path.iterdir()) == ["scope.json"]
+
+
+def test_dump_artifact_never_exposes_a_truncated_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A reader racing the write (a resuming phase, an auditor inspecting
+    # audit-output) must observe the old artefact or the new one, never the
+    # empty file the in-place truncation exposed for the whole write. (#2890)
+    p = tmp_path / "scope.json"
+    dump_artifact(Outer(name="before"), p)
+
+    observed: list[str] = []
+    real_fsync = os.fsync
+
+    def probing_fsync(fd: int) -> None:
+        observed.append(p.read_text())  # mid-write: content must still be old
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", probing_fsync)
+    dump_artifact(Outer(name="after"), p)
+
+    assert observed, "the new content was never staged out-of-place"
+    assert all(json.loads(text)["name"] == "before" for text in observed)
+    assert load_artifact(p, Outer).name == "after"
+
+
+def test_atomic_write_text_creates_parents_and_replaces(tmp_path: Path) -> None:
+    # The shared helper the other ~250 in-place `write_text` call sites migrate
+    # to: same create-parents behaviour, whole-file replacement. (#2890)
+    p = tmp_path / "nested" / "deeper" / "raw.txt"
+    atomic_write_text(p, "first\n")
+    assert p.read_text() == "first\n"
+    atomic_write_text(p, "second\n")
+    assert p.read_text() == "second\n"
+    assert sorted(q.name for q in p.parent.iterdir()) == ["raw.txt"]

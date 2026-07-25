@@ -31,6 +31,37 @@ def _log(msg: str) -> None:
     log(PHASE, msg)
 
 
+# Every ``Visualizations`` field this module does not produce. The orchestrator
+# rebuilds the artifact from scratch and the CLI/MCP entry points write it over
+# ``p1_fingerprinting/visualizations.json`` wholesale, so any field not copied
+# back is erased: copying only the graphs+notes silently destroyed the
+# ``flattenedFiles`` inventory written by 1.7.1 (and any cfgs / dfgs /
+# decompilations), which render and p3 ``viz_arch_extraction`` then read as
+# "nothing was flattened" rather than "not produced here". (#2913)
+_PRESERVED_VIZ_FIELDS = (
+    "callGraphs",
+    "inheritanceGraphs",
+    "sequenceDiagrams",
+    "flattenedFiles",
+    "cfgs",
+    "dfgs",
+    "decompilations",
+    "notes",
+)
+
+
+def _preserve_existing(
+    result: Visualizations,
+    existing_viz: dict | None,
+) -> Visualizations:
+    """Carry every field 1.7.2 does not produce over from *existing_viz*."""
+    for key in _PRESERVED_VIZ_FIELDS:
+        val = (existing_viz or {}).get(key)
+        if val is not None:
+            setattr(result, key, val)
+    return result
+
+
 # ── helpers ─────────────────────────────────────────────────────────────────
 
 def _find_source_root(repo: Path, environment: dict | None = None) -> Path:
@@ -466,13 +497,9 @@ def _run_soroban_storage_viz(
                     data_keys[key] = variants
 
     if not data_keys:
-        result = Visualizations(storageMaps=storage_maps)
-        if existing_viz:
-            for key in ("callGraphs", "inheritanceGraphs", "sequenceDiagrams", "notes"):
-                val = existing_viz.get(key)
-                if val is not None:
-                    setattr(result, key, val)
-        return result
+        return _preserve_existing(
+            Visualizations(storageMaps=storage_maps), existing_viz,
+        )
 
     # Build Mermaid storage diagram — one class per DataKey enum
     mermaid_lines = ["classDiagram"]
@@ -500,13 +527,9 @@ def _run_soroban_storage_viz(
         ))
         _log("generated Mermaid storage diagram")
 
-    result = Visualizations(storageMaps=storage_maps)
-
-    if existing_viz:
-        for key in ("callGraphs", "inheritanceGraphs", "sequenceDiagrams", "notes"):
-            val = existing_viz.get(key)
-            if val is not None:
-                setattr(result, key, val)
+    result = _preserve_existing(
+        Visualizations(storageMaps=storage_maps), existing_viz,
+    )
 
     lines = [
         "=== Phase 1.7.2 — Soroban Storage Layout ===",
@@ -562,6 +585,26 @@ def _parse_storage_json(raw: dict | list) -> list[dict]:
             "contract": item.get("contract", item.get("astId", "")),
         })
     return entries
+
+
+# solc embeds the *declaration's AST id* in the type identifier of every
+# user-defined type — ``t_contract(IERC20)1234``, ``t_struct(Position)5678_storage``,
+# ``t_enum(Status)42``, ``t_userDefinedValueType(Amount)77`` — and that id shifts
+# whenever anything earlier in the compilation unit changes (a new import, an
+# added declaration). Comparing the raw identifier reported an untouched
+# variable at an untouched slot as a critical ``type-changed`` collision and
+# declared a layout-preserving upgrade unsafe. Strip the id for *comparison*
+# only; the report still carries the compiler's raw strings. The digits after
+# ``t_array(...)`` are an array length — a genuine layout property — so only the
+# user-defined-type constructors are rewritten. (#2910)
+_AST_ID_RE = re.compile(
+    r"(t_(?:contract|struct|enum|userDefinedValueType)\([^()]*\))\d+"
+)
+
+
+def _normalise_type(typ: object) -> str:
+    """Type identifier with solc AST ids stripped, for layout comparison."""
+    return _AST_ID_RE.sub(r"\1", str(typ or ""))
 
 
 def _slot_sort_key(slot: str) -> tuple[int, str]:
@@ -771,7 +814,7 @@ def diff_storage_layouts(
         if "__gap" in b["label"]:
             continue
 
-        if b["type"] != h["type"]:
+        if _normalise_type(b["type"]) != _normalise_type(h["type"]):
             change, risk = "type-changed", "critical"
         elif b["slot"] != h["slot"] or b["offset"] != h["offset"]:
             change, risk = "shifted", "high"
@@ -806,7 +849,7 @@ def diff_storage_layouts(
         if hm is not None and id(hm) not in consumed_head:
             consumed_head.add(id(hm))
             contracts_seen.add(hm.get("contract", ""))
-            if b["type"] != hm["type"]:
+            if _normalise_type(b["type"]) != _normalise_type(hm["type"]):
                 change, risk = "type-changed", "critical"
             else:
                 change, risk = "renamed", "low"
@@ -887,10 +930,17 @@ def diff_storage_layouts(
             si = _slot_int(s.get("slot", ""))
             if si is not None:
                 head_gap_start[key] = min(si, head_gap_start.get(key, si))
+    # Count appended variables off the head layout rather than off the ``added``
+    # diffs: a new variable that lands on a slot freed by a deleted ``__gap`` is
+    # reconciled in pass 2 as ``type-changed``, so the diff-derived count was one
+    # short and the (now bidirectional) fallback read the footprint-preserving
+    # "gap fully consumed by real variables" upgrade as a 1-slot shrink. (#2911)
     added_by_contract: dict[str, int] = {}
-    for d in diffs:
-        if d.change == "added" and "__gap" not in d.newLabel:
-            added_by_contract[d.contract] = added_by_contract.get(d.contract, 0) + 1
+    for s in head_slots:
+        if "__gap" in s.get("label", "") or _lkey(s) in base_by_label:
+            continue
+        key = s.get("contract", "")
+        added_by_contract[key] = added_by_contract.get(key, 0) + 1
     # Judge adequacy only for contracts that actually reserve a gap.
     for contract in sorted(set(base_gap) | set(head_gap)):
         shrink = base_gap.get(contract, 0) - head_gap.get(contract, 0)
@@ -916,13 +966,22 @@ def diff_storage_layouts(
                     f"and downstream slots shift"
                 )
         else:
-            # Gap added/removed wholesale: fall back to the append-count check.
+            # Gap added/removed wholesale: one side has no gap start slot, so
+            # fall back to the append-count check — bidirectionally, like the
+            # both-present branch. The old one-directional ``shrink < added``
+            # never fired for a deleted gap (shrink 50, added 0), so wiping a
+            # contract's whole ``__gap`` read as safe even though its reserved
+            # footprint collapsed and every inherited slot below it shifts.
+            # A gap that appears grows the footprint the same way. (#2911)
             added = added_by_contract.get(contract, 0)
-            if shrink < added:
+            delta = added - shrink  # net change in reserved slots
+            if delta:
+                direction = "grows" if delta > 0 else "shrinks"
                 gap_undersized.append(
-                    f"{contract or '(contract)'}: {added} slot(s) added but __gap "
-                    f"reduced by only {shrink} (need {added}) — layout grows and "
-                    f"downstream slots shift"
+                    f"{contract or '(contract)'}: __gap capacity changed by "
+                    f"{-shrink:+d} slot(s) with {added} slot(s) added — reserved "
+                    f"layout {direction} by {abs(delta)} slot(s) and downstream "
+                    f"slots shift"
                 )
 
     # ── ERC-7201 namespaced-storage collisions (evaluated on the head layout) ──
@@ -1040,14 +1099,10 @@ def run_storage_layout_viz(
     else:
         _log("skip-tools: all external tools skipped")
 
-    # Build result, preserving existing viz fields
-    result = Visualizations(storageMaps=storage_maps)
-
-    if existing_viz:
-        for key in ("callGraphs", "inheritanceGraphs", "sequenceDiagrams", "notes"):
-            val = existing_viz.get(key)
-            if val is not None:
-                setattr(result, key, val)
+    # Build result, preserving every existing viz field 1.7.2 doesn't produce
+    result = _preserve_existing(
+        Visualizations(storageMaps=storage_maps), existing_viz,
+    )
 
     # Raw summary
     lines = [

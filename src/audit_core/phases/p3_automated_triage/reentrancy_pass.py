@@ -200,9 +200,18 @@ def graph_facts_from_artefact(graph_analysis: dict) -> GraphFacts:
 
 
 def _makes_external_call(func: _Func, facts: GraphFacts | None) -> bool:
-    """Whether a function makes an external call, per the graph or the source."""
-    if facts is not None:
-        return _short(func.name) in facts.external_call_functions
+    """Whether a function makes an external call, per the graph or the source.
+
+    The graph is *additive*, never authoritative. Consulting it exclusively when
+    it was supplied meant a call graph that missed a low-level `.call` suppressed
+    the source evidence outright, so on the graph-backed CLI/MCP path a
+    cross-function reentrancy that the offline path reports was silently dropped
+    — while the read-only detector, whose `_writes_after_external_call` checks
+    the source first and only falls back to the graph, still fired on the same
+    code. Both paths now use the union. (#2602)
+    """
+    if facts is not None and _short(func.name) in facts.external_call_functions:
+        return True
     return bool(_EXTERNAL_CALL_RE.search(func.body))
 
 
@@ -215,13 +224,21 @@ def _write_re(var: str) -> str:
     addition to plain and compound assignment (`= += -= *= /= %= &= |= ^= <<=
     >>=`): pre/post increment/decrement (`++`/`--`), `delete`, dynamic-array
     `.push`/`.pop`, and struct-member writes (`pos.debt = …`). (#1854)
+
+    Subscripts repeat instead of being one optional group: allowing a single
+    ``[...]`` meant a nested-mapping write — `allowance[o][sp] = v`,
+    `userInfo[pid][user] -= amt`, `a[i][j].push(x)` — was not recognised as a
+    state write at all, so neither detector could see that the two-dimensional
+    accounting most staking/allowance code uses had been dirtied after an
+    external call. (#2603)
     """
     v = re.escape(var)
+    idx = r"(?:\s*\[[^\]]*\])*"                                   # [k], [k1][k2], ...
     return (
         rf"\bdelete\s+{v}\b"                                      # delete v / delete v[k]
         rf"|(?:\+\+|--)\s*{v}\b"                                  # ++v / --v
-        rf"|\b{v}\b\s*(?:\[[^\]]*\])?\s*\.\s*(?:push|pop)\s*\("   # v.push( / v.pop(
-        rf"|\b{v}\b\s*(?:\[[^\]]*\])?(?:\s*\.\s*\w+(?:\s*\[[^\]]*\])?)*"
+        rf"|\b{v}\b{idx}\s*\.\s*(?:push|pop)\s*\("                # v.push( / v.pop(
+        rf"|\b{v}\b{idx}(?:\s*\.\s*\w+{idx})*"
         rf"\s*(?:=(?!=)|[-+*/%&|^]=|<<=|>>=|\+\+|--)"             # v[.member] <write-op>
     )
 

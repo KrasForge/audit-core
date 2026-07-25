@@ -13,7 +13,11 @@ from dataclasses import dataclass
 
 from ._solparse import line_of as _line_of
 from ._solparse import strip_noncode
-from .account_compat_scan import is_erc721_approve_line, is_erc721_transfer_line
+from .account_compat_scan import (
+    _has_erc721_signal,
+    is_erc721_approve_line,
+    is_erc721_transfer_line,
+)
 
 # A ``.transferFrom(...)`` (always a 3-arg move) or a ``.transfer(...)`` call.
 # The 1-arg ``address.transfer(amount)`` ether send is filtered out later by the
@@ -42,7 +46,21 @@ _ERC777_RE = re.compile(
 # A hardcoded 18- or 6-decimal scale.
 _DECIMALS_SCALE_RE = re.compile(
     r"\b1e18\b|\b1e6\b|10\s*\*\*\s*18\b|10\s*\*\*\s*6\b")
-_TOKEN_OP_RE = re.compile(r"\btransferFrom\s*\(|\btransfer\s*\(|\bbalanceOf\s*\(")
+# A token operation for the hardcoded-decimals shape. ``transferFrom`` and
+# ``balanceOf`` are unambiguous token ops; a bare ``transfer(`` is arity-checked
+# by ``_has_token_op`` before it counts, because ``\btransfer\s*\(`` also matches
+# the 1-arg native-ETH send ``payable(x).transfer(amount)`` (#2598).
+_TOKEN_OP_RE = re.compile(
+    r"\btransferFrom\s*\(|\bbalanceOf\s*\(|(?P<plain>\btransfer\s*\()")
+# A ``transferFrom`` move in either the raw or the SafeERC20 form. The
+# fee-on-transfer shape used the literal substring ``"transferFrom("``, which
+# never matches ``safeTransferFrom(`` (capital T) -- so the idiomatic SafeERC20
+# spelling of exactly the bug this module hunts went unreported (#2601).
+_TRANSFER_FROM_RE = re.compile(r"\b(?:safeTransferFrom|transferFrom)\s*\(")
+# The safe NFT move. ``is_erc721_transfer_line`` only classifies the raw
+# ``.transferFrom(`` form, so the widened match above needs its own ERC721
+# exclusion for the safe spelling (#2601).
+_SAFE_TRANSFER_FROM_CALL_RE = re.compile(r"\.\s*safeTransferFrom\s*\(")
 
 
 @dataclass(frozen=True)
@@ -68,7 +86,12 @@ class TokenIssue:
 
 def _func_bodies(text: str) -> list[tuple[str, str, int]]:
     """(name, body, start_line) for each function via brace matching."""
-    out: list[tuple[str, str, int]] = []
+    return [(n, b, ln) for n, b, ln, _sig in _func_bodies_sig(text)]
+
+
+def _func_bodies_sig(text: str) -> list[tuple[str, str, int, str]]:
+    """(name, body, start_line, signature) for each function. (#2601)"""
+    out: list[tuple[str, str, int, str]] = []
     for m in _FUNC_RE.finditer(text):
         brace = text.find("{", m.end())
         semi = text.find(";", m.end())
@@ -83,7 +106,8 @@ def _func_bodies(text: str) -> list[tuple[str, str, int]]:
                 if depth == 0:
                     break
             j += 1
-        out.append((m.group(1), text[brace:j + 1], text.count("\n", 0, m.start()) + 1))
+        out.append((m.group(1), text[brace:j + 1],
+                    text.count("\n", 0, m.start()) + 1, text[m.start():brace]))
     return out
 
 
@@ -116,6 +140,117 @@ def _has_top_level_comma(args: str) -> bool:
         elif c == "," and depth == 0:
             return True
     return False
+
+
+def _has_token_op(body: str) -> bool:
+    """Whether *body* performs an ERC20-style token operation. ``transferFrom``
+    and ``balanceOf`` count outright; a plain ``transfer(`` counts only when it
+    passes two or more arguments -- the 1-arg ``payable(x).transfer(amount)``
+    moves ether, not tokens, so a pure-ETH payout that happens to scale by 1e18
+    must not read as a hardcoded-decimals token bug (#2598). Same two-argument
+    test the unchecked-transfer shape already applies."""
+    for m in _TOKEN_OP_RE.finditer(body):
+        if not m.group("plain"):
+            return True
+        close = _match_paren(body, m.end() - 1)
+        if close == -1:
+            continue  # unbalanced parens (malformed / truncated source)
+        if _has_top_level_comma(body[m.end():close]):
+            return True
+    return False
+
+
+#: The receiver expression of a ``(safe)transferFrom`` call — everything from
+#: the previous statement boundary up to the dot.
+_TF_CALL_RE = re.compile(r"\.\s*(?:safeTransferFrom|transferFrom)\s*\(")
+#: A state variable declared ``immutable`` / ``constant`` — fixed at deployment.
+_FIXED_ASSET_DECL = (
+    r"^[^\n;]*\b(?:immutable|constant)\b[^\n;]*\b{name}\s*(?:=|;)")
+#: A constructor or an upgradeable ``initialize*`` — the one-shot setup path.
+_SETUP_FN_RE = re.compile(r"\b(?:constructor|function\s+(?:initialize|__\w+_init)\w*)\b")
+
+
+def _tf_receivers(body: str) -> set[str]:
+    """The identifiers whose token is moved by a ``transferFrom`` in *body*.
+
+    ``asset.safeTransferFrom(...)`` yields ``asset``; ``IERC20(token).transferFrom``
+    yields ``token`` — the cast is transparent, the argument names the token.
+    (#2601)
+    """
+    out: set[str] = set()
+    for m in _TF_CALL_RE.finditer(body):
+        head = body[:m.start()]
+        cut = max(head.rfind(";"), head.rfind("{"), head.rfind("}"))
+        expr = head[cut + 1:].strip()
+        cast = re.fullmatch(r"[A-Za-z_]\w*\s*\(\s*([^()]*?)\s*\)", expr)
+        if cast:
+            expr = cast.group(1)
+        tail = re.search(r"(\w+)\s*$", expr)
+        if tail:
+            out.add(tail.group(1))
+    return out
+
+
+def _assigned_only_at_setup(text: str, name: str) -> bool:
+    """Whether *name* is only ever assigned inside a constructor / initializer.
+
+    The upgradeable spelling of ``immutable``: ``assetToken`` is set once in
+    ``initialize`` and no setter can repoint it, so the deployer still owns the
+    choice of token. (#2601)
+    """
+    setup_spans = []
+    for m in _SETUP_FN_RE.finditer(text):
+        brace = text.find("{", m.end())
+        if brace == -1:
+            continue
+        depth, j = 0, brace
+        while j < len(text):
+            if text[j] == "{":
+                depth += 1
+            elif text[j] == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            j += 1
+        setup_spans.append((brace, j))
+    assigns = list(re.finditer(rf"\b{re.escape(name)}\s*=(?!=)", text))
+    if not assigns:
+        return False
+    return all(any(lo <= a.start() <= hi for lo, hi in setup_spans) for a in assigns)
+
+
+def _fixed_vault_asset(text: str, body: str) -> bool:
+    """Whether every token moved here is a deployer-fixed asset.
+
+    A single-asset vault over an ``immutable asset`` — or its upgradeable
+    equivalent, a state variable assigned only in ``initialize`` — is the
+    documented OZ integration assumption: the deployer picks the token and
+    nothing can repoint it, so fee-on-transfer is a deployment-time decision,
+    not an exploitable gap. Reporting it would fire on essentially every
+    SafeERC20 deposit ever written, and a generated false alarm costs an auditor
+    as much as a missed bug. A caller-supplied token, or one an admin setter can
+    repoint, stays reportable. (#2601)
+    """
+    receivers = _tf_receivers(body)
+    if not receivers:
+        return False
+    return all(
+        re.search(_FIXED_ASSET_DECL.format(name=re.escape(r)), text, re.M)
+        or _assigned_only_at_setup(text, r)
+        for r in receivers
+    )
+
+
+def _is_nft_move_line(line: str) -> bool:
+    """True when *line* moves an NFT rather than a fungible amount, in either
+    spelling: the raw ``transferFrom`` (delegated to the shared classifier) or
+    ``safeTransferFrom``, which that classifier does not recognise. Widening the
+    fee-on-transfer match to the safe form (#2601) has to widen this exclusion in
+    step, or an NFT stake written with ``safeTransferFrom`` would newly read as a
+    fee-on-transfer accounting bug."""
+    if is_erc721_transfer_line(line):
+        return True
+    return bool(_SAFE_TRANSFER_FROM_CALL_RE.search(line) and _has_erc721_signal(line))
 
 
 def _return_consumed(text: str, call_start: int, call_close: int) -> bool:
@@ -200,7 +335,7 @@ def find_token_issues(sources: list[tuple[str, str]]) -> list[TokenIssue]:
 
         # 4. Hardcoded decimals: token math that assumes 18 (or 6) decimals.
         for name, body, line_no in _func_bodies(text):
-            if _TOKEN_OP_RE.search(body) and _DECIMALS_SCALE_RE.search(body):
+            if _has_token_op(body) and _DECIMALS_SCALE_RE.search(body):
                 issues.append(TokenIssue(
                     "hardcoded-decimals", path, line_no, f"function {name}",
                     "moves tokens while hardcoding an 18- or 6-decimal scale; a token "
@@ -209,15 +344,27 @@ def find_token_issues(sources: list[tuple[str, str]]) -> list[TokenIssue]:
 
         # 5. Fee-on-transfer / rebasing: credit the stated amount without
         #    measuring the received balance delta.
-        for name, body, line_no in _func_bodies(text):
-            if ("transferFrom(" in body and "balanceOf(" not in body
+        for name, body, line_no, _sig in _func_bodies_sig(text):
+            if (_TRANSFER_FROM_RE.search(body) and "balanceOf(" not in body
                     and _CREDIT_RE.search(body)):
+                # The token must be *caller-supplied*. A single-asset vault over
+                # a deployer-chosen `immutable asset` is the documented OZ
+                # integration assumption, not a bug — firing on it would flag
+                # essentially every SafeERC20 deposit ever written, and a
+                # generated false alarm costs an auditor as much as a missed
+                # bug. The exploitable shape is a router/factory that accepts
+                # the token as a parameter, where an attacker picks a
+                # fee-on-transfer token and the credit is provably wrong.
+                # (#2601)
+                if _fixed_vault_asset(text, body):
+                    continue
                 # Fee-on-transfer / rebasing is a fungible-token concern; an
                 # ERC721 move (transferFrom of a tokenId) has no such semantics,
                 # and its `+= 1` credit is a token count, not an amount. Skip when
                 # every transferFrom in the body is unambiguously an NFT move.
-                tf_lines = [ln for ln in body.splitlines() if "transferFrom(" in ln]
-                if tf_lines and all(is_erc721_transfer_line(ln) for ln in tf_lines):
+                tf_lines = [ln for ln in body.splitlines()
+                            if _TRANSFER_FROM_RE.search(ln)]
+                if tf_lines and all(_is_nft_move_line(ln) for ln in tf_lines):
                     continue
                 issues.append(TokenIssue(
                     "fee-on-transfer", path, line_no, f"function {name}",

@@ -4,16 +4,37 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import sys
+import time
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
 from audit_core.runner import (
+    ENV_INHERIT_VAR,
+    ENV_PASSTHROUGH_VAR,
+    MEM_LIMIT_VAR,
+    SANDBOX_REFUSED_RC,
+    SANDBOX_VAR,
     SKIP_TOOLS_REASON,
+    _group_timeout_binary,
+    child_env,
+    result_skip_reason,
     run,
     tool_envelope,
     tool_skip_reason,
     which,
 )
+
+
+@pytest.fixture(autouse=True)
+def _reset_timeout_probe():
+    # The process-group `timeout` probe is cached for the process; a test that
+    # patches subprocess.run would otherwise poison it for every later test.
+    _group_timeout_binary.cache_clear()
+    yield
+    _group_timeout_binary.cache_clear()
 
 
 def test_nonzero_exit_does_not_raise(tmp_path: Path):
@@ -129,3 +150,283 @@ def test_tool_envelope_skip_tools_does_not_run():
     env, should_run = tool_envelope("slither", "slither", skip_tools=True)
     assert should_run is False
     assert env["skippedReason"] == SKIP_TOOLS_REASON
+
+
+# ── child environment built by allowlist, not inheritance (#2878) ────────────
+
+def test_secret_env_is_withheld_from_a_tool_that_did_not_declare_it(
+    tmp_path: Path, monkeypatch
+):
+    # #2878: run() handed every external tool the whole parent environment, so
+    # the target's own build code (foundry `ffi = true`, an npm postinstall, a
+    # build.rs) could read the auditor's Etherscan key and GitHub token out of
+    # os.environ — the framework redacted secrets on the way out to a report
+    # while handing them to ~40 binaries running over attacker-supplied source.
+    monkeypatch.setenv("ETHERSCAN_API_KEY", "sentinel-etherscan")
+    monkeypatch.setenv("GITHUB_TOKEN", "sentinel-github")
+    monkeypatch.setenv("FORK_RPC_URL", "https://rpc.example/sentinel-rpc")
+    result = run(
+        ["sh", "-c", 'echo "$ETHERSCAN_API_KEY|$GITHUB_TOKEN|$FORK_RPC_URL"'],
+        cwd=tmp_path,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "sentinel" not in result.stdout
+
+
+def test_build_essentials_still_reach_the_child(tmp_path: Path):
+    # The allowlist must not break the tools: PATH/HOME and the toolchain cache
+    # locations a build genuinely needs are still passed. (#2878)
+    result = run(["sh", "-c", 'echo "$PATH"'], cwd=tmp_path)
+    assert result.returncode == 0
+    assert result.stdout.strip()
+
+
+def test_declared_credential_reaches_the_tool_that_asked_for_it(
+    tmp_path: Path, monkeypatch
+):
+    # A tool declares the credential it needs the same way it declares its
+    # binary; nothing else sees it. (#2878)
+    monkeypatch.setenv("CERTORAKEY", "sentinel-certora")
+    result = run(
+        ["sh", "-c", 'echo "$CERTORAKEY"'], cwd=tmp_path,
+        env_passthrough=("CERTORAKEY",),
+    )
+    assert "sentinel-certora" in result.stdout
+
+
+def test_operator_passthrough_var_widens_the_allowlist(monkeypatch):
+    # Escape hatch for a tool whose requirement is not declared yet. (#2878)
+    monkeypatch.setenv("FORK_RPC_URL", "https://rpc.example/KEY")
+    monkeypatch.setenv(ENV_PASSTHROUGH_VAR, "FORK_RPC_URL, UNSET_VAR")
+    assert child_env()["FORK_RPC_URL"] == "https://rpc.example/KEY"
+
+
+def test_env_inherit_var_restores_full_inheritance(monkeypatch):
+    monkeypatch.setenv("ETHERSCAN_API_KEY", "sentinel-etherscan")
+    monkeypatch.setenv(ENV_INHERIT_VAR, "1")
+    assert child_env()["ETHERSCAN_API_KEY"] == "sentinel-etherscan"
+
+
+def test_explicit_env_still_wins_over_the_allowlist(monkeypatch):
+    monkeypatch.setenv("ETHERSCAN_API_KEY", "sentinel-etherscan")
+    built = child_env({"FOUNDRY_FFI": "false"})
+    assert built["FOUNDRY_FFI"] == "false"
+    assert "ETHERSCAN_API_KEY" not in built
+
+
+# ── the kill boundary is the process group (#2884) ───────────────────────────
+
+def test_timeout_kills_the_whole_process_group(tmp_path: Path):
+    # #2884: subprocess.run(timeout=) signals only the direct child, so a
+    # timed-out forge/echidna/medusa run reported a clean rc=124 while its
+    # grandchildren (fuzz workers, an anvil holding port 8545) kept running into
+    # the next phase — where the failure surfaces far from its cause.
+    if not _group_timeout_binary():
+        pytest.skip("no process-group `timeout` binary on PATH")
+    marker = tmp_path / "grandchild.log"
+    script = (
+        f"( while true; do echo tick >> {marker}; sleep 0.1; done ) &\n"
+        "sleep 30\n"
+    )
+    result = run(["sh", "-c", script], cwd=tmp_path, timeout=1)
+    assert result.returncode == 124
+    time.sleep(0.5)
+    settled = marker.stat().st_size
+    time.sleep(0.7)
+    assert marker.stat().st_size == settled, "grandchild survived the timeout"
+    assert "timed out" in result.stderr
+    assert result_skip_reason(result) == "timed out after 1s"
+
+
+def test_timeout_wrapper_wraps_the_command_and_keeps_the_callers_argv(
+    tmp_path: Path
+):
+    # The kill boundary is a wrapper around the tool, but the caller-visible
+    # argv (and every note) stays the tool's own command. (#2884)
+    captured: dict = {}
+
+    def _capture(argv, **kwargs):
+        captured["argv"] = argv
+        captured["session"] = kwargs.get("start_new_session")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    with patch("audit_core.runner._group_timeout_binary",
+               return_value="/usr/bin/timeout"), \
+            patch("audit_core.runner.subprocess.run", side_effect=_capture):
+        result = run(["forge", "test"], cwd=tmp_path, timeout=30)
+
+    assert captured["argv"][:4] == ["/usr/bin/timeout", "-k", "10", "30"]
+    assert captured["argv"][4:] == ["forge", "test"]
+    assert captured["session"] is True
+    assert result.args == ["forge", "test"]
+
+
+def test_timeout_without_a_group_boundary_records_the_degradation(tmp_path: Path):
+    # No coreutils `timeout` on PATH: only the direct child can be signalled, so
+    # the note says descendants may survive rather than reading as a clean
+    # kill — empty ≠ clean applies to the kill too. (#2884)
+    def _raise(*args, **kwargs):
+        raise subprocess.TimeoutExpired(cmd=["medusa"], timeout=5, output="",
+                                        stderr="")
+
+    with patch("audit_core.runner._group_timeout_binary", return_value=""), \
+            patch("audit_core.runner.subprocess.run", side_effect=_raise):
+        result = run(["medusa", "fuzz"], cwd=tmp_path, timeout=5)
+
+    assert result.returncode == 124
+    assert "descendants may survive" in result.stderr
+
+
+def test_wrapper_exec_failure_still_reads_as_the_runners_own_127(tmp_path: Path):
+    # A binary that is not on PATH must degrade to the documented 127 envelope
+    # even though the wrapper (not Python) is what failed to exec it. (#2884)
+    result = run(["definitely-not-a-real-binary-xyz", "-v"], cwd=tmp_path)
+    assert result.returncode == 127
+    assert "could not be executed" in result.stderr
+    assert result_skip_reason(result) == "could not be executed"
+
+
+# ── resource ceilings and signal deaths (#2887) ──────────────────────────────
+
+def test_memory_ceiling_is_applied_to_the_child(tmp_path: Path):
+    # #2887: wall-clock was the only bound on a child, so an unbounded halmos /
+    # medusa / mythril run could exhaust host RAM and let the OOM killer pick a
+    # victim — possibly the supervisor, mid-artifact-write.
+    pytest.importorskip("resource")
+    probe = "import resource;print(resource.getrlimit(resource.RLIMIT_AS)[0])"
+    result = run([sys.executable, "-c", probe], cwd=tmp_path, memory_mb=1024)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == str(1024 * 1024 * 1024)
+
+
+def test_operator_memory_ceiling_applies_without_a_caller_change(
+    tmp_path: Path, monkeypatch
+):
+    pytest.importorskip("resource")
+    monkeypatch.setenv(MEM_LIMIT_VAR, "2048")
+    probe = "import resource;print(resource.getrlimit(resource.RLIMIT_AS)[0])"
+    result = run([sys.executable, "-c", probe], cwd=tmp_path)
+    assert result.stdout.strip() == str(2048 * 1024 * 1024)
+
+
+def test_no_ceiling_is_imposed_by_default(tmp_path: Path):
+    # RLIMIT_AS caps *virtual* address space, which node/V8 and the JVM-based
+    # tools reserve far more of than they fault in — so a ceiling is opt-in and
+    # the default run inherits the parent's. (#2887)
+    resource = pytest.importorskip("resource")
+    probe = "import resource;print(resource.getrlimit(resource.RLIMIT_AS)[0])"
+    result = run([sys.executable, "-c", probe], cwd=tmp_path)
+    assert result.stdout.strip() == str(resource.getrlimit(resource.RLIMIT_AS)[0])
+
+
+def test_child_under_a_ceiling_is_the_preferred_oom_victim(tmp_path: Path):
+    # The supervisor must not be the kernel's first pick: killed mid-artifact-
+    # write it leaves the truncated JSON the next phase loads. (#2887)
+    if not Path("/proc/self/oom_score_adj").exists():
+        pytest.skip("no /proc oom_score_adj on this platform")
+    result = run(["sh", "-c", "cat /proc/self/oom_score_adj"], cwd=tmp_path,
+                 memory_mb=1024)
+    assert int(result.stdout.strip()) >= 500
+
+
+def test_signal_death_is_reported_as_a_reason(tmp_path: Path):
+    # A child the kernel killed used to surface as an opaque rc=-9 (or a bare
+    # 137 through the wrapper) with no reason attached, which reads like an
+    # ordinary failed run. (#2887)
+    result = run(["sh", "-c", "kill -9 $$"], cwd=tmp_path, timeout=30)
+    assert result.returncode != 0
+    assert result_skip_reason(result) == "killed by signal 9"
+    assert "killed by signal 9" in result.stderr
+
+
+def test_signal_death_under_a_ceiling_names_the_ceiling(tmp_path: Path):
+    # The ceiling is named only when one was actually set — the runner states
+    # the signal, it never guesses that a kill was an out-of-memory kill. (#2887)
+    result = run(["sh", "-c", "kill -9 $$"], cwd=tmp_path, memory_mb=512)
+    assert result_skip_reason(result) == (
+        "killed by signal 9 under the 512 MiB memory ceiling"
+    )
+
+
+# ── sandbox policy for untrusted target code (#2875) ─────────────────────────
+
+def test_unsandboxed_run_is_recorded_as_such(tmp_path: Path):
+    # #2875: external tools build and analyse attacker-supplied source with the
+    # auditor's full ambient authority (filesystem, network, SSH keys). A run
+    # with no isolation must be a recorded fact — unsandboxed ≠ isolated.
+    result = run(["sh", "-c", "exit 0"], cwd=tmp_path)
+    assert result.sandbox == "none"
+
+
+def _fake_bwrap_which(name, *args, **kwargs):
+    return "/usr/bin/bwrap" if name == "bwrap" else shutil.which(name)
+
+
+def test_sandbox_wraps_the_command_and_cuts_egress(tmp_path: Path):
+    # A tool that has no reason to dial out runs in a network namespace of its
+    # own, with the system tree read-only and the target repo bound. (#2875)
+    captured: dict = {}
+
+    def _capture(argv, **kwargs):
+        captured["argv"] = argv
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    with patch("audit_core.runner.shutil.which", side_effect=_fake_bwrap_which), \
+            patch("audit_core.runner._group_timeout_binary", return_value=""), \
+            patch("audit_core.runner.subprocess.run", side_effect=_capture):
+        result = run(["slither", "."], cwd=tmp_path, sandbox=True, network=False)
+
+    argv = captured["argv"]
+    assert argv[0] == "bwrap"
+    assert "--unshare-net" in argv
+    assert "--ro-bind" in argv
+    assert str(tmp_path) in argv
+    assert argv[-2:] == ["slither", "."]
+    assert result.sandbox == "bwrap"
+
+
+def test_sandboxed_tool_that_needs_the_network_keeps_it(tmp_path: Path):
+    captured: dict = {}
+
+    def _capture(argv, **kwargs):
+        captured["argv"] = argv
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    with patch("audit_core.runner.shutil.which", side_effect=_fake_bwrap_which), \
+            patch("audit_core.runner._group_timeout_binary", return_value=""), \
+            patch("audit_core.runner.subprocess.run", side_effect=_capture):
+        run(["forge", "test", "--fork-url", "u"], cwd=tmp_path, sandbox=True)
+
+    assert "--unshare-net" not in captured["argv"]
+
+
+def test_require_policy_refuses_to_run_untrusted_code_unsandboxed(
+    tmp_path: Path, monkeypatch
+):
+    # AUDIT_CORE_SANDBOX=require fails closed: no backend, no run — and the
+    # refusal carries a reason instead of an empty, clean-looking result. (#2875)
+    monkeypatch.setenv(SANDBOX_VAR, "require")
+    with patch("audit_core.runner.sandbox_backend", return_value=""):
+        result = run(["forge", "build"], cwd=tmp_path, sandbox=True)
+
+    assert result.returncode == SANDBOX_REFUSED_RC
+    assert result.sandbox == "none"
+    assert "refused to run unsandboxed" in result_skip_reason(result)
+
+
+def test_tool_envelope_records_the_sandbox_for_untrusted_code():
+    # The envelope of a tool that executes the target's own code carries the
+    # isolation backend, so an unsandboxed run is visible in the artifact. (#2875)
+    with patch("audit_core.runner.sandbox_backend", return_value=""):
+        env, _ = tool_envelope("forge-build", "forge", sandbox=True)
+    assert env["sandbox"] == "none"
+
+    with patch("audit_core.runner.sandbox_backend", return_value="bwrap"):
+        env, _ = tool_envelope("forge-build", "forge", sandbox=True)
+    assert env["sandbox"] == "bwrap"
+
+
+def test_tool_envelope_shape_unchanged_for_ordinary_tools():
+    with patch("audit_core.runner.which", return_value=True):
+        env, _ = tool_envelope("slither", "slither")
+    assert "sandbox" not in env

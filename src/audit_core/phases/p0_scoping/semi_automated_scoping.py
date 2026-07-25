@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import posixpath
 import re
+from collections import deque
+from collections.abc import Sequence
 from pathlib import Path
 
 from audit_core.models import (
@@ -21,6 +23,7 @@ from audit_core.models import (
     ScopeConflict,
     ScopeConflicts,
 )
+from audit_core.phases.p0_scoping.sbom_ingestion import parse_remappings
 from audit_core.runner import log, save_raw
 
 PHASE = "0B"
@@ -33,6 +36,12 @@ _IMPORT_RE = re.compile(
 # Explicit external-dependency markers, matched as a *prefix* (not a substring):
 # scoped npm packages and the conventional top-level dependency roots / remappings.
 _DEP_PREFIXES = ("@", "lib/", "node_modules/", "forge-std/")
+
+# Globs used to expand a *directory* entry in ``inScope`` into files. Mirrors
+# ``target_profile._DEFAULT_SOURCE_EXTS``: the quoted ``import "…"`` grammar
+# ``_IMPORT_RE`` understands is Solidity's, so widening this would only add
+# files whose imports this module cannot read anyway. (#2622)
+_SCAN_GLOBS: tuple[str, ...] = ("*.sol",)
 
 
 def _log(msg: str) -> None:
@@ -56,13 +65,77 @@ def _within_repo(repo: Path, rel: str) -> Path | None:
         or (len(norm) > 1 and norm[1] == ":")  # windows drive letter
     ):
         return None
-    return repo / norm
+    candidate = repo / norm
+    # The textual ``..``/absolute check alone did not hold the containment
+    # promise: a symlink inside the tree (a file symlinked at out-of-repo
+    # source, or ``src/ext -> /outside``) still resolved outside the repo, and
+    # its contents were read straight into the artefact. scope.json is
+    # semi-untrusted — a bounty competition supplies it — so resolve both sides
+    # and re-check, the way ``target_profile._resolve_source_files`` does. (#2848)
+    try:
+        if not candidate.resolve().is_relative_to(repo.resolve()):
+            return None
+    except OSError:
+        return None
+    return candidate
 
 
 def _safe_is_file(repo: Path, rel: str) -> bool:
     """``is_file`` for a repo-relative path, with the containment guard applied."""
     p = _within_repo(repo, rel)
     return p is not None and p.is_file()
+
+
+def _read_source(repo: Path, rel: str) -> str | None:
+    """Read a repo-relative source file through the containment guard. ``None``
+    when the path is unsafe, missing, or unreadable — never raises."""
+    f = _within_repo(repo, rel)
+    if f is None or not f.is_file():
+        return None
+    try:
+        return f.read_text(errors="replace")
+    except OSError:
+        return None
+
+
+def _scan_seeds(repo: Path, in_scope: list[str]) -> list[str]:
+    """The repo-relative source files whose imports 0B walks.
+
+    A *directory* entry in ``inScope`` used to fall through the ``is_file()``
+    gate and be silently dropped, so a directory-style scope (``["src/"]``) made
+    the whole phase a no-op that reported zero conflicts. Directory entries are
+    expanded to the source files beneath them, the way
+    ``target_profile._resolve_source_files`` does. (#2622)
+    """
+    seeds: list[str] = []
+    for raw in in_scope:
+        if not isinstance(raw, str):
+            continue
+        rel = _norm_rel(raw)
+        p = _within_repo(repo, rel)
+        if p is None:
+            _log(f"in-scope entry escapes the repo, not scanned: {rel}")
+            continue
+        if p.is_dir():
+            for glob in _SCAN_GLOBS:
+                for f in sorted(p.rglob(glob)):
+                    seeds.append(_norm_rel(f.relative_to(repo).as_posix()))
+        elif p.is_file():
+            seeds.append(rel)
+    return list(dict.fromkeys(seeds))
+
+
+def _covered_by_scope(in_scope_set: set[str], target: str) -> bool:
+    """True when *target* is in scope — listed exactly, or sitting under a
+    *directory* entry in the scope list. Membership was an exact-equality test,
+    so a scope of ``["src"]`` reported every file under ``src/`` as an
+    out-of-scope conflict the auditor then had to dismiss by hand. (#2622)"""
+    for entry in in_scope_set:
+        if entry in ("", "."):  # the repo root is in scope — everything is
+            return True
+        if entry == target or target.startswith(entry + "/"):
+            return True
+    return False
 
 
 def _is_dependency_path(path: str) -> bool:
@@ -74,29 +147,75 @@ def _is_dependency_path(path: str) -> bool:
     return path.startswith(_DEP_PREFIXES)
 
 
-def _resolve_import(importer_rel: str, target: str) -> str:
-    """Resolve an import to a canonical repo-relative posix path."""
+def _load_remappings(repo: Path) -> tuple[tuple[str, str], ...]:
+    """Foundry/solc remappings as ``(prefix, target)`` pairs, longest prefix
+    first — reused from the 0.7 SBOM parser so 0B resolves an import the way the
+    compiler does. Degrades to *no* remappings when the config is absent or
+    unreadable; it must never raise out of a scoping run."""
+    try:
+        parsed = parse_remappings(repo)
+    except (OSError, ValueError):
+        return ()
+    pairs = [
+        (r.prefix, r.target)
+        for r in parsed
+        if isinstance(r.prefix, str) and r.prefix and isinstance(r.target, str)
+    ]
+    pairs.sort(key=lambda pair: len(pair[0]), reverse=True)
+    return tuple(pairs)
+
+
+def _apply_remappings(target: str, remaps: Sequence[tuple[str, str]]) -> str:
+    """Rewrite *target* through the longest matching remapping prefix."""
+    for prefix, dest in remaps:
+        if target.startswith(prefix):
+            return dest + target[len(prefix):]
+    return target
+
+
+def _resolve_import(
+    importer_rel: str, target: str, remaps: Sequence[tuple[str, str]] = (),
+) -> str:
+    """Resolve an import to a canonical repo-relative posix path.
+
+    Non-relative targets go through the Foundry/solc remapping table first: an
+    ``@core/Registry.sol`` that ``@core/=src/core/`` lands on a repo-local file
+    was read as an external dependency and never reconciled, so a genuine
+    "in-scope code imports an excluded file" conflict reported as zero. (#2619)
+    """
     if target.startswith("."):
         base = posixpath.dirname(importer_rel)
         return posixpath.normpath(posixpath.join(base, target))
-    return posixpath.normpath(target.lstrip("/"))
+    return posixpath.normpath(_apply_remappings(target, remaps).lstrip("/"))
 
 
-def _is_import_dependency(repo: Path, importer_rel: str, target: str) -> bool:
+def _is_import_dependency(
+    repo: Path,
+    importer_rel: str,
+    target: str,
+    remaps: Sequence[tuple[str, str]] = (),
+) -> bool:
     """Whether *target* names an external dependency rather than a repo-local file.
 
-    - Relative imports (``./``, ``../``) are always local.
-    - Explicit dependency markers (see :func:`_is_dependency_path`) are deps.
-    - A bare, non-relative import (``solmate/tokens/ERC20.sol`` — the common
-      Foundry-remapping form) is a dependency only when it does not resolve to a
-      file inside the repo; when it *does* resolve (``src/lib/Math.sol``) it is a
-      local — possibly out-of-scope — source file that must still be reconciled.
+    Classification is on the *resolved* path, not on the import spelling:
+
+    - A resolved path under a dependency root (see :func:`_is_dependency_path`)
+      is a dependency however it was spelled. A relative
+      ``../lib/solmate/src/ERC20.sol`` used to short-circuit to "local", so the
+      two halves of the artefact contradicted each other — it was reported as an
+      out-of-scope conflict to "add to in-scope" while the dependency
+      reconciliation said solmate was "not imported by any in-scope file". (#2835)
+    - A remapped prefix that lands on an existing repo file (``@core/=src/core/``)
+      is local — a possibly out-of-scope source file that must be reconciled. (#2619)
+    - A bare, non-relative import that resolves to nothing inside the repo
+      (``solmate/tokens/ERC20.sol`` with no remapping) is a dependency.
     """
+    resolved = _resolve_import(importer_rel, target, remaps)
+    if _is_dependency_path(resolved):
+        return True
     if target.startswith("."):
         return False
-    if _is_dependency_path(target):
-        return True
-    return not _safe_is_file(repo, _resolve_import(importer_rel, target))
+    return not _safe_is_file(repo, resolved)
 
 
 def _strip_comments(text: str) -> str:
@@ -147,46 +266,69 @@ def _extract_imports(text: str) -> list[str]:
 
 
 def detect_scope_conflicts(
-    repo: Path, in_scope: list[str],
+    repo: Path,
+    in_scope: list[str],
+    *,
+    remaps: Sequence[tuple[str, str]] | None = None,
 ) -> tuple[list[ScopeConflict], list[ScopeConflict]]:
     """Return (out-of-scope-referenced, boundary-suggestions)."""
+    if remaps is None:
+        remaps = _load_remappings(repo)
     in_scope_set = {_norm_rel(s) for s in in_scope if isinstance(s, str)}
-    referenced_by: dict[str, list[str]] = {}
+    seeds = _scan_seeds(repo, in_scope)
 
-    for raw_rel in in_scope:
-        if not isinstance(raw_rel, str):
-            continue
-        rel = _norm_rel(raw_rel)
-        f = _within_repo(repo, rel)
-        if f is None or not f.is_file():
-            continue
-        try:
-            text = f.read_text(errors="replace")
-        except OSError:
+    referenced_by: dict[str, list[str]] = {}
+    depth_of: dict[str, int] = {}
+    # A worklist rather than a single pass over the in-scope files: the imports
+    # of a *discovered* out-of-scope file were never walked, so only the first
+    # level of an excluded subgraph surfaced. The auditor pulled that level into
+    # scope, 0C froze the sign-off, and the code it in turn imports stayed
+    # un-reviewed — each re-run of 0B revealed exactly one more level. ``visited``
+    # bounds the walk on an import cycle. (#2967)
+    visited: set[str] = set(seeds)
+    queue: deque[tuple[str, int]] = deque((rel, 0) for rel in seeds)
+    while queue:
+        rel, depth = queue.popleft()
+        text = _read_source(repo, rel)
+        if text is None:
             continue
         for imp in _extract_imports(text):
             # External dependencies are handled by 0B.2, not flagged here.
-            if _is_import_dependency(repo, rel, imp):
+            if _is_import_dependency(repo, rel, imp, remaps):
                 continue
-            resolved = _resolve_import(rel, imp)
-            if resolved in in_scope_set:
+            resolved = _resolve_import(rel, imp, remaps)
+            if _covered_by_scope(in_scope_set, resolved):
                 continue
+            if resolved not in referenced_by:
+                depth_of[resolved] = depth + 1  # BFS ⇒ first sighting is shallowest
             referenced_by.setdefault(resolved, []).append(rel)
+            if resolved not in visited and _safe_is_file(repo, resolved):
+                visited.add(resolved)
+                queue.append((resolved, depth + 1))
 
     out_of_scope: list[ScopeConflict] = []
     boundary: list[ScopeConflict] = []
     for target, importers in sorted(referenced_by.items()):
         exists = _safe_is_file(repo, target)
+        depth = depth_of.get(target, 1)
+        notes = [] if exists else ["unresolved import target"]
+        if depth > 1:
+            # The models carry no depth field, so the chain marker rides on
+            # ``note`` — a directly-referenced conflict must stay
+            # distinguishable from one reached through excluded code. (#2967)
+            notes.append(f"transitive (depth {depth}) — reached via out-of-scope code")
+        if not exists:
+            suggestion = "referenced file not found; verify path or exclude"
+        elif depth == 1:
+            suggestion = "add to in-scope — imported by in-scope code"
+        else:
+            suggestion = "add to in-scope — pulled in transitively by out-of-scope code"
         conflict = ScopeConflict(
             referencedFile=target,
             referencedBy=sorted(set(importers)),
             kind="out-of-scope-referenced",
-            suggestion=(
-                "add to in-scope — imported by in-scope code"
-                if exists else
-                "referenced file not found; verify path or exclude"
-            ),
-            note="" if exists else "unresolved import target",
+            suggestion=suggestion,
+            note="; ".join(notes),
         )
         out_of_scope.append(conflict)
         # A local (repo) source file imported by in-scope code is a boundary hint.
@@ -196,6 +338,7 @@ def detect_scope_conflicts(
                 referencedBy=sorted(set(importers)),
                 kind="boundary-suggestion",
                 suggestion="pull into review boundary or justify exclusion",
+                note="; ".join(notes),
             ))
 
     return out_of_scope, boundary
@@ -258,9 +401,15 @@ def _dep_recommendation(referenced: bool, current: str) -> tuple[str, str]:
 
 
 def reconcile_dependencies(
-    repo: Path, scope: dict, in_scope: list[str],
+    repo: Path,
+    scope: dict,
+    in_scope: list[str],
+    *,
+    remaps: Sequence[tuple[str, str]] | None = None,
 ) -> list[DependencyScopeReconciliation]:
     """Flag vendored / submodule deps that should be in or out of scope."""
+    if remaps is None:
+        remaps = _load_remappings(repo)
     in_scope_set = {_norm_rel(s) for s in in_scope if isinstance(s, str)}
     out_of_scope_raw = scope.get("outOfScope") if isinstance(scope, dict) else None
     out_of_scope_set = {
@@ -271,20 +420,19 @@ def reconcile_dependencies(
 
     # Which dependency paths does in-scope code actually import?
     imported_deps: set[str] = set()
-    for raw_rel in in_scope:
-        if not isinstance(raw_rel, str):
-            continue
-        rel = _norm_rel(raw_rel)
-        f = _within_repo(repo, rel)
-        if f is None or not f.is_file():
-            continue
-        try:
-            text = f.read_text(errors="replace")
-        except OSError:
+    for rel in _scan_seeds(repo, in_scope):
+        text = _read_source(repo, rel)
+        if text is None:
             continue
         for imp in _extract_imports(text):
-            if _is_import_dependency(repo, rel, imp):
-                imported_deps.add(imp)
+            if not _is_import_dependency(repo, rel, imp, remaps):
+                continue
+            imported_deps.add(imp)
+            # Match the *resolved* path too, so a dependency reached through a
+            # remapping (``solmate/`` → ``lib/solmate/src/``) or spelled
+            # relatively (``../lib/solmate/…``) still counts as imported instead
+            # of being recommended for exclusion as "not imported". (#2619, #2835)
+            imported_deps.add(_resolve_import(rel, imp, remaps))
 
     deps = scope.get("dependencies") if isinstance(scope, dict) else None
     if not isinstance(deps, list):
@@ -370,8 +518,11 @@ def run_semi_automated_scoping(
         if isinstance(raw_in_scope, list) else []
     )
 
-    out_of_scope, boundary = detect_scope_conflicts(repo, in_scope)
-    dep_recon = reconcile_dependencies(repo, scope, in_scope)
+    # Parse the remapping table once and share it, so both halves of the
+    # artefact classify the same import the same way. (#2619, #2835)
+    remaps = _load_remappings(repo)
+    out_of_scope, boundary = detect_scope_conflicts(repo, in_scope, remaps=remaps)
+    dep_recon = reconcile_dependencies(repo, scope, in_scope, remaps=remaps)
 
     result = ScopeConflicts(
         outOfScopeReferenced=out_of_scope,

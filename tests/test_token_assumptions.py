@@ -268,6 +268,204 @@ class TestMultiLineTransfer:
         assert "unchecked-transfer" not in _shapes(src)
 
 
+class TestHardcodedDecimalsEtherSend:
+    def test_native_eth_payout_not_flagged(self):
+        # _TOKEN_OP_RE's `\btransfer\s*\(` also matched the 1-arg native-ETH send
+        # payable(x).transfer(amount), so hardcoded-decimals fired on a pure-ETH
+        # function that never touches a token -- a false positive inside the
+        # curated zero-false-positive scan_all aggregate. (#2598)
+        src = """
+        function payout(uint256 shares) external {
+            uint256 amount = shares * 1e18 / totalShares;
+            payable(msg.sender).transfer(amount);
+        }
+        """
+        assert "hardcoded-decimals" not in _shapes(src)
+
+    def test_multiline_native_eth_payout_not_flagged(self):
+        # The two-argument test must hold when the ether send wraps across lines.
+        # (#2598)
+        src = """
+        function payout(uint256 shares) external {
+            uint256 amount = shares * 1e6 / totalShares;
+            payable(msg.sender).transfer(
+                amount
+            );
+        }
+        """
+        assert "hardcoded-decimals" not in _shapes(src)
+
+    def test_two_arg_token_transfer_still_flagged(self):
+        # Over-correction guard: a real 2-arg ERC20 transfer alongside a
+        # hardcoded scale is still a token op. (#2598)
+        src = """
+        function payout(uint256 shares) external {
+            uint256 amount = shares * 1e18 / totalShares;
+            IERC20(t).transfer(msg.sender, amount);
+        }
+        """
+        assert "hardcoded-decimals" in _shapes(src)
+
+    def test_transfer_from_still_flagged(self):
+        # Over-correction guard: transferFrom counts as a token op outright.
+        # (#2598)
+        src = """
+        function pull(uint256 shares) external {
+            uint256 amount = shares * 1e18 / totalShares;
+            IERC20(t).transferFrom(msg.sender, address(this), amount);
+        }
+        """
+        assert "hardcoded-decimals" in _shapes(src)
+
+
+class TestFeeOnTransferSafeErc20:
+    def test_safe_transfer_from_credit_flags(self):
+        # The fee-on-transfer shape keyed on the literal substring
+        # "transferFrom(", which never matches safeTransferFrom( (capital T), so
+        # the idiomatic SafeERC20 spelling of exactly the accounting bug this
+        # module promises to catch was missed entirely. (#2601)
+        src = """
+        function deposit(uint256 amount) external {
+            IERC20(t).safeTransferFrom(msg.sender, address(this), amount);
+            balances[msg.sender] += amount;
+        }
+        """
+        assert "fee-on-transfer" in _shapes(src)
+
+    def test_safe_transfer_from_with_measure_is_quiet(self):
+        # Measuring the received delta is the fix; it must stay quiet in the
+        # widened match too. (#2601)
+        src = """
+        function deposit(uint256 amount) external {
+            uint256 before = IERC20(t).balanceOf(address(this));
+            IERC20(t).safeTransferFrom(msg.sender, address(this), amount);
+            balances[msg.sender] += IERC20(t).balanceOf(address(this)) - before;
+        }
+        """
+        assert "fee-on-transfer" not in _shapes(src)
+
+    def test_nft_safe_transfer_from_stake_not_flagged(self):
+        # Widening the match must widen the ERC721 exclusion in step: an NFT
+        # stake written with safeTransferFrom has no fee-on-transfer semantics
+        # and its `+= 1` credits a token count, not an amount. (#2601)
+        src = """
+        function stake(uint256 tokenId) external {
+            IERC721(nft).safeTransferFrom(msg.sender, address(this), tokenId);
+            stakedCount[msg.sender] += 1;
+        }
+        """
+        assert "fee-on-transfer" not in _shapes(src)
+
+    def test_nft_safe_transfer_from_tokenid_arg_not_flagged(self):
+        # No explicit cast, but the id-named final argument marks the safe move
+        # as an NFT move. (#2601)
+        src = """
+        function stake(uint256 tokenId) external {
+            nft.safeTransferFrom(msg.sender, address(this), tokenId);
+            stakedCount[msg.sender] += 1;
+        }
+        """
+        assert "fee-on-transfer" not in _shapes(src)
+
+    def test_mixed_nft_safe_move_and_erc20_still_flags(self):
+        # A body with both a safe NFT move and a real ERC20 safeTransferFrom is
+        # still a fee-on-transfer risk on the fungible leg. (#2601)
+        src = """
+        function f(uint256 tokenId, uint256 amount) external {
+            IERC721(nft).safeTransferFrom(msg.sender, address(this), tokenId);
+            IERC20(t).safeTransferFrom(msg.sender, address(this), amount);
+            balances[msg.sender] += amount;
+        }
+        """
+        assert "fee-on-transfer" in _shapes(src)
+
+
 def test_issue_to_dict_shape():
     issue = find_token_issues([("T.sol", "function f() external { IERC20(t).transfer(a, b); }")])[0]
     assert set(issue.to_dict()) == {"shape", "file", "line", "snippet", "rationale"}
+
+
+class TestFeeOnTransferFixedAsset:
+    """Widening `fee-on-transfer` to the SafeERC20 spelling (#2601) exposed that
+    the shape alone is not zero-false-positive: it fired on eight curated CLEAN
+    corpus contracts, every one an ordinary single-asset vault. A vault over a
+    deployer-fixed asset has a deployment-time integration decision, not an
+    exploitable gap — reporting it would flag essentially every SafeERC20
+    deposit ever written. The exploitable shape is a token nothing pins."""
+
+    def test_immutable_vault_asset_is_not_reported(self):
+        src = """
+contract Vault {
+    IERC20 public immutable asset;
+    mapping(address => uint256) public deposits;
+    constructor(IERC20 asset_) { asset = asset_; }
+    function deposit(uint256 amount_) external {
+        deposits[msg.sender] += amount_;
+        asset.safeTransferFrom(msg.sender, address(this), amount_);
+    }
+}
+"""
+        assert "fee-on-transfer" not in _shapes(src)
+
+    def test_initializer_set_asset_is_not_reported(self):
+        """The upgradeable spelling of immutable: set once in `initialize`, no
+        setter can repoint it."""
+        src = """
+contract Vault {
+    IERC20 public assetToken;
+    mapping(address => uint256) public deposits;
+    function initialize(address assetToken_) external initializer {
+        require(assetToken_ != address(0), "zero asset");
+        assetToken = IERC20(assetToken_);
+    }
+    function deposit(uint256 amount_) external {
+        deposits[msg.sender] += amount_;
+        assetToken.safeTransferFrom(msg.sender, address(this), amount_);
+    }
+}
+"""
+        assert "fee-on-transfer" not in _shapes(src)
+
+    def test_caller_supplied_token_is_reported(self):
+        """The real bug: the attacker picks the token, so the credit is
+        provably wrong for a fee-on-transfer one."""
+        src = """
+contract Router {
+    mapping(address => uint256) public balances;
+    function deposit(IERC20 token, uint256 amount) external {
+        token.safeTransferFrom(msg.sender, address(this), amount);
+        balances[msg.sender] += amount;
+    }
+}
+"""
+        assert "fee-on-transfer" in _shapes(src)
+
+    def test_repointable_admin_token_is_reported(self):
+        """A state variable a setter can repoint is not a deployment-time
+        decision — the admin can swap in a fee-on-transfer token later."""
+        src = """
+contract Pool {
+    IERC20 public asset;
+    mapping(address => uint256) public balances;
+    function setAsset(IERC20 a) external onlyOwner { asset = a; }
+    function deposit(uint256 amount) external {
+        asset.safeTransferFrom(msg.sender, address(this), amount);
+        balances[msg.sender] += amount;
+    }
+}
+"""
+        assert "fee-on-transfer" in _shapes(src)
+
+    def test_balance_delta_measurement_still_silences(self):
+        """The control: measuring the received delta is the actual fix."""
+        src = """
+contract Router {
+    mapping(address => uint256) public balances;
+    function deposit(IERC20 token, uint256 amount) external {
+        uint256 before = token.balanceOf(address(this));
+        token.safeTransferFrom(msg.sender, address(this), amount);
+        balances[msg.sender] += token.balanceOf(address(this)) - before;
+    }
+}
+"""
+        assert "fee-on-transfer" not in _shapes(src)

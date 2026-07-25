@@ -26,8 +26,14 @@ _PROTOCOL_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
         re.IGNORECASE,
     )),
     ("zk", re.compile(
+        # ``merkle_?proof`` used to sit in this alternation, so any contract
+        # importing OpenZeppelin's ubiquitous ``MerkleProof`` library — a stock
+        # airdrop/allowlist distributor — classified as ``zk`` and got the
+        # proof-system attacker objectives. A Merkle inclusion proof is not a ZK
+        # proof; it now only *corroborates* zk via ``_ZK_MERKLE_PATTERN`` below,
+        # in a file that already carries a genuine proof-system signal (#2877).
         r"Verifier|IVerifier|verify_?proof|snark|plonk|groth16|circom"
-        r"|zk[_-]?proof|ZKP|merkle_?proof",
+        r"|zk[_-]?proof|ZKP",
         re.IGNORECASE,
     )),
     ("yield-tokenization", re.compile(
@@ -85,6 +91,12 @@ _PROTOCOL_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
         re.IGNORECASE,
     )),
 ]
+
+# Merkle-inclusion-proof mentions: a ZK corroborator, never a zk signal on its
+# own. Counted only for a file whose text already matched the ``zk`` pattern, so
+# a real proof system that merkleises its public inputs keeps the extra weight
+# while a plain Merkle airdrop contributes zero zk hits (#2877).
+_ZK_MERKLE_PATTERN = re.compile(r"merkle_?proof", re.IGNORECASE)
 
 # Maps protocol type → priority attacker objective IDs (from docs/0.3).
 # ``new-deployment`` has no detection pattern, so it is never emitted by
@@ -153,6 +165,26 @@ def _dict(value: object) -> dict:
     instead of aborting the whole tool (#1749).
     """
     return value if isinstance(value, dict) else {}
+
+
+def _is_blank(value: object) -> bool:
+    """True when ``value`` carries no content, recursing into containers.
+
+    Used to tell a *real* scope.json entry from the all-empty placeholder the
+    shipped template ships (``audit-core init`` copies it verbatim), so a
+    placeholder can't be counted as data (#2872). ``None`` and whitespace-only
+    strings are blank; a container is blank when every element is; any other
+    scalar (number, bool) counts as content.
+    """
+    if value is None:
+        return True
+    if isinstance(value, str):
+        return not value.strip()
+    if isinstance(value, dict):
+        return all(_is_blank(v) for v in value.values())
+    if isinstance(value, (list, tuple)):
+        return all(_is_blank(v) for v in value)
+    return False
 
 
 def _source_exts(scope: dict) -> tuple[str, ...]:
@@ -227,10 +259,18 @@ def detect_protocol_type(repo: Path, scope: dict) -> str:
         text = _read_capped(p)
         if text is None:
             continue
+        per_file: dict[str, int] = {}
         for ptype, pat in _PROTOCOL_PATTERNS:
             matches = pat.findall(text)
             if matches:
-                hits[ptype] = hits.get(ptype, 0) + len(matches)
+                per_file[ptype] = len(matches)
+        # Merkle-proof mentions only add weight to a file that independently
+        # looks like a proof system; on their own they are not a zk signal, so a
+        # MerkleProof airdrop no longer outvotes the real classification (#2877).
+        if "zk" in per_file:
+            per_file["zk"] += len(_ZK_MERKLE_PATTERN.findall(text))
+        for ptype, count in per_file.items():
+            hits[ptype] = hits.get(ptype, 0) + count
 
     if not hits:
         return ""
@@ -251,10 +291,15 @@ def detect_selection_criteria(repo: Path, scope: dict) -> SelectionCriteria:
 
     # Check if previous audits are available. ``previousAudits`` is untrusted:
     # guard non-list shapes (null / scalar) so ``len(None)`` can't crash and a
-    # bare scalar isn't mistaken for a non-empty list (#1749).
+    # bare scalar isn't mistaken for a non-empty list (#1749). Length alone was
+    # not enough either — the shipped scope.json template carries one all-blank
+    # placeholder audit, so a freshly-``init``ed engagement with zero audits read
+    # as ``previousAuditsAvailable=True`` and earned the 0.8x prior-audits
+    # reducing factor in the effort estimate. Only entries that actually carry
+    # content count (#2872).
     prev_audits = scope.get("previousAudits", [])
-    criteria.previousAuditsAvailable = (
-        isinstance(prev_audits, list) and len(prev_audits) > 0
+    criteria.previousAuditsAvailable = isinstance(prev_audits, list) and any(
+        not _is_blank(entry) for entry in prev_audits
     )
 
     # Detect ZK/math-heavy over the *same* files protocol detection scans —

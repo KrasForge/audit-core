@@ -496,3 +496,121 @@ def test_aave_ipool_still_classified_as_lending(tmp_path: Path) -> None:
            "import {IPool} from 'aave/IPool.sol';\n"
            "contract L { IPool pool; function borrow() external {} }")
     assert detect_protocol_type(tmp_path, {"inScope": ["src/Lend.sol"]}) == "lending"
+
+
+# ── #2877: a Merkle inclusion proof is not a ZK proof ───────────────────────
+
+_MERKLE_DISTRIBUTOR = """
+    import {MerkleProof} from
+        "@openzeppelin/contracts/utils/cryptography/MerkleProof.sol";
+    contract MerkleDistributor {
+        bytes32 public merkleRoot;
+        function claim(address account, uint256 amount, bytes32[] calldata merkleProof)
+            external
+        {
+            bytes32 node = keccak256(abi.encodePacked(account, amount));
+            require(MerkleProof.verify(merkleProof, merkleRoot, node), "bad proof");
+        }
+    }
+"""
+
+
+def test_merkle_airdrop_not_classified_as_zk(tmp_path: Path) -> None:
+    # A stock OpenZeppelin MerkleProof airdrop/allowlist contains no proof system
+    # at all, but ``merkle_?proof`` sat in the zk alternation and was the only
+    # pattern that hit, so it classified as 'zk'. (#2877)
+    _write(tmp_path / "src" / "MerkleDistributor.sol", _MERKLE_DISTRIBUTOR)
+    scope = {"target": {"framework": "foundry"},
+             "inScope": ["src/MerkleDistributor.sol"]}
+    assert detect_protocol_type(tmp_path, scope) == ""
+
+
+def test_merkle_airdrop_gets_no_zk_objectives(tmp_path: Path) -> None:
+    # The mis-classification propagated: run_target_profile emitted the ZK/circuit
+    # attacker objectives ['1','5','9','11'], steering later-phase review lanes at
+    # proof-system soundness for a plain Merkle airdrop. (#2877)
+    _write(tmp_path / "src" / "MerkleDistributor.sol", _MERKLE_DISTRIBUTOR)
+    scope = {"target": {"framework": "foundry"},
+             "inScope": ["src/MerkleDistributor.sol"]}
+    profile = run_target_profile(tmp_path, scope)
+    assert profile.protocolType == ""
+    assert profile.priorityObjectives == []
+
+
+def test_merkle_mentions_do_not_outvote_real_classification(tmp_path: Path) -> None:
+    # Merkle-proof hits used to accrue to 'zk' and could outvote the protocol the
+    # contract actually is — here a vault whose allowlist mentions merkleProof
+    # more often than it mentions its ERC-4626 surface. (#2877)
+    _write(tmp_path / "src" / "Vault.sol", """
+        contract Vault {
+            function totalAssets() external view returns (uint256) {}
+            function claimA(bytes32[] calldata merkleProof) external {}
+            function claimB(bytes32[] calldata merkleProof) external {}
+            function claimC(bytes32[] calldata merkleProof) external {}
+        }
+    """)
+    scope = {"target": {"framework": "foundry"}, "inScope": ["src/Vault.sol"]}
+    assert detect_protocol_type(tmp_path, scope) == "vault"
+
+
+def test_zk_verifier_with_merkle_proof_still_zk(tmp_path: Path) -> None:
+    """Positive: merkle proofs still corroborate a genuine proof system."""
+    _write(tmp_path / "src" / "Verifier.sol", """
+        contract Groth16Verifier {
+            function verifyProof(bytes calldata proof, bytes32[] calldata merkleProof)
+                external returns (bool) {}
+        }
+    """)
+    scope = {"target": {"framework": "foundry"}, "inScope": ["src/Verifier.sol"]}
+    assert detect_protocol_type(tmp_path, scope) == "zk"
+
+
+# ── #2872: blank previousAudits placeholders are not audits ─────────────────
+
+
+def test_criteria_blank_previous_audits_placeholder(tmp_path: Path) -> None:
+    # ``previousAuditsAvailable`` was set from list length alone, so the single
+    # all-blank placeholder that ``audit-core init`` copies from the scope.json
+    # template flipped it True with zero audits behind it — earning the 0.8x
+    # 'well-documented-prior-audits' factor and a 20% effort under-estimate. (#2872)
+    scope = {"previousAudits": [
+        {"auditor": "", "date": "", "url": "", "reportPath": ""},
+    ]}
+    crit = detect_selection_criteria(tmp_path, scope)
+    assert crit.previousAuditsAvailable is False
+
+
+def test_criteria_shipped_scope_template_has_no_prior_audits(tmp_path: Path) -> None:
+    # End-to-end shape of #2872: the shipped template is copied verbatim by
+    # ``audit-core init``, so profiling a freshly-initialised engagement must not
+    # report prior audits. Guards the template placeholder itself. (#2872)
+    import json
+
+    tmpl = (Path(__file__).resolve().parent.parent
+            / "src" / "audit_core" / "json" / "p0_scoping" / "scope.json")
+    scope = json.loads(tmpl.read_text())
+    profile = run_target_profile(tmp_path, scope)
+    assert profile.selection.previousAuditsAvailable is False
+
+
+def test_criteria_blank_string_previous_audit_entry(tmp_path: Path) -> None:
+    """A whitespace-only entry carries no audit either (#2872)."""
+    crit = detect_selection_criteria(tmp_path, {"previousAudits": ["", "   ", None]})
+    assert crit.previousAuditsAvailable is False
+
+
+def test_criteria_partially_filled_previous_audit_counts(tmp_path: Path) -> None:
+    """Positive: one filled field in a mostly-blank entry still counts (#2872)."""
+    scope = {"previousAudits": [
+        {"auditor": "", "date": "", "url": "", "reportPath": ""},
+        {"auditor": "Spearbit", "date": "", "url": "", "reportPath": ""},
+    ]}
+    crit = detect_selection_criteria(tmp_path, scope)
+    assert crit.previousAuditsAvailable is True
+
+
+def test_criteria_previous_audit_string_entry_counts(tmp_path: Path) -> None:
+    """Positive: a bare URL string entry is a real audit reference (#2872)."""
+    crit = detect_selection_criteria(
+        tmp_path, {"previousAudits": ["https://example.com/report.pdf"]})
+    assert crit.previousAuditsAvailable is True

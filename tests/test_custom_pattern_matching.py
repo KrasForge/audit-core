@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+from dataclasses import asdict
 from pathlib import Path
 from unittest.mock import patch
 
@@ -23,6 +24,7 @@ from audit_core.phases.p3_automated_triage.custom_pattern_matching import (
     canonical_shape,
     cross_source_authority,
     parse_sarif,
+    run_codeql,
     run_custom_pattern_matching,
     run_semgrep_category,
     run_slither_custom_detector,
@@ -973,3 +975,202 @@ def test_fingerprint_category_atoms_activate_rule_categories():
     # two categories: both must route
     both = _cats("amm-dex, lending-cdp")
     assert {"mev-ordering", "oracle"} <= both
+
+
+# ── run status / returnCode / error on every wrapper (#2580, #2599) ────────
+
+class TestRunMetaOnCustomWrappers:
+    def test_semgrep_failure_is_recorded_as_error(self, tmp_path: Path):
+        # A failed semgrep run was emitted with the defaults
+        # `status="ok", returnCode=None, error=""`, i.e. as a clean 0-finding
+        # run, so `triage_workflow._static_analysis_degraded` reported an
+        # analysis that never ran as non-degraded. (#2580, #2599)
+        with patch(f"{_CMOD}.run",
+                   return_value=_completed(stderr="rule dir unreadable", rc=2)):
+            run_ = run_semgrep_category(tmp_path, "oracle", tmp_path,
+                                        output_dir=tmp_path)
+        assert run_.returnCode == 2
+        assert run_.status == "error"
+        assert "rule dir unreadable" in run_.error
+
+    def test_semgrep_findings_on_nonzero_exit_stay_ok(self, tmp_path: Path):
+        # semgrep exits non-zero precisely *when it finds issues*; keying status
+        # off the raw exit alone would discard a good run. (#2599)
+        out = json.dumps({"results": [{
+            "check_id": "mev-unprotected-deadline", "path": "A.sol",
+            "start": {"line": 4}, "extra": {"severity": "ERROR", "message": "m"},
+        }]})
+        with patch(f"{_CMOD}.run", return_value=_completed(stdout=out, rc=1)):
+            run_ = run_semgrep_category(tmp_path, "mev-ordering", tmp_path,
+                                        output_dir=tmp_path)
+        assert run_.status == "ok"
+        assert run_.returnCode == 1
+        assert len(run_.findings) == 1
+
+    def test_slither_custom_failure_is_recorded_as_error(self, tmp_path: Path):
+        # A target that will not compile exits non-zero with no JSON; that must
+        # not be filed as a clean custom-detector run. (#2580, #2599)
+        with patch(f"{_CMOD}.run",
+                   return_value=_completed(stderr="solc not found", rc=1)):
+            run_ = run_slither_custom_detector(
+                tmp_path, "audit-core-callback-auth", output_dir=tmp_path)
+        assert run_.returnCode == 1
+        assert run_.status == "error"
+        assert "solc not found" in run_.error
+
+    def test_slither_custom_success_is_ok(self, tmp_path: Path):
+        with patch(f"{_CMOD}.run", return_value=_completed(stdout="{}", rc=0)):
+            run_ = run_slither_custom_detector(
+                tmp_path, "audit-core-callback-auth", output_dir=tmp_path)
+        assert run_.status == "ok"
+        assert run_.returnCode == 0
+        assert run_.error == ""
+
+    def test_codeql_create_failure_is_recorded_as_error(self, tmp_path: Path):
+        # codeql *detected* the non-zero exit and then returned a run reporting
+        # `status="ok", returnCode=None`, throwing the failure away. (#2580)
+        with patch(f"{_CMOD}.run",
+                   return_value=_completed(stderr="db create failed", rc=1)):
+            run_ = run_codeql(tmp_path, output_dir=tmp_path)
+        assert run_.returnCode == 1
+        assert run_.status == "error"
+        assert "db create failed" in run_.error
+
+    def test_codeql_analyze_failure_is_recorded_as_error(self, tmp_path: Path):
+        # Same for the analyze step (e.g. "no queries"). (#2580)
+        def fake_run(cmd, **kwargs):
+            if "create" in cmd:
+                return _completed(rc=0)
+            return _completed(stderr="no queries found", rc=1)
+
+        with patch(f"{_CMOD}.run", side_effect=fake_run):
+            run_ = run_codeql(tmp_path, output_dir=tmp_path)
+        assert run_.returnCode == 1
+        assert run_.status == "error"
+        assert "no queries found" in run_.error
+
+    def test_codeql_zero_exit_without_sarif_is_not_clean(self, tmp_path: Path):
+        # Empty ≠ clean: a zero-exit analyze that wrote no SARIF examined
+        # nothing, so the run must not read as a clean 0-finding pass. (#2580)
+        with patch(f"{_CMOD}.run", return_value=_completed(rc=0)):
+            run_ = run_codeql(tmp_path, output_dir=tmp_path)
+        assert run_.findings == []
+        assert run_.status == "error"
+
+    def test_codeql_success_is_ok(self, tmp_path: Path):
+        sarif = json.dumps({"runs": [{
+            "tool": {"driver": {"name": "codeql"}},
+            "results": [{"ruleId": "r", "level": "error", "message": {"text": "m"},
+                         "locations": [{"physicalLocation": {
+                             "artifactLocation": {"uri": "A.sol"},
+                             "region": {"startLine": 7}}}]}],
+        }]})
+        (tmp_path / "codeql-results.sarif").write_text(sarif)
+        with patch(f"{_CMOD}.run", return_value=_completed(rc=0)):
+            run_ = run_codeql(tmp_path, output_dir=tmp_path)
+        assert run_.status == "ok"
+        assert run_.returnCode == 0
+        assert len(run_.findings) == 1
+
+    def test_degraded_detection_sees_the_failed_custom_runs(self, tmp_path: Path):
+        # End-to-end: the whole point of the status field — a phase whose only
+        # runs errored must read as degraded downstream. (#2599)
+        from audit_core.phases.p3_automated_triage.triage_workflow import (
+            _static_analysis_degraded,
+        )
+        with patch(f"{_CMOD}.run", return_value=_completed(stderr="boom", rc=1)):
+            run_ = run_slither_custom_detector(
+                tmp_path, "audit-core-callback-auth", output_dir=tmp_path)
+        assert _static_analysis_degraded({"runs": [asdict(run_)]}) is True
+
+
+# ── parse_sarif graceful degradation on odd-but-valid SARIF (#2735) ────────
+
+class TestParseSarifMalformedInput:
+    @pytest.mark.parametrize("raw", [
+        "null",
+        '"a string"',
+        "[]",
+        "123",
+        '{"runs": null}',
+        '{"runs": "nope"}',
+        '{"runs": [null]}',
+        '{"runs": [{"tool": null, "results": null}]}',
+        '{"runs": [{"tool": {"driver": null}, "results": "nope"}]}',
+    ])
+    def test_odd_but_valid_json_degrades_to_no_findings(self, raw):
+        # parse_sarif guarded only json.loads and then assumed every level was a
+        # dict/list, so valid JSON that is not an object — or an explicit null
+        # runs/tool/results — raised AttributeError/TypeError out of the parser
+        # and took the phase down, unlike its two siblings in this module. A
+        # malformed report must degrade to zero findings. (#2735)
+        assert parse_sarif(raw) == []
+
+    def test_null_physical_location_does_not_crash(self):
+        raw = json.dumps({"runs": [{
+            "tool": {"driver": {"name": "codeql"}},
+            "results": [{"ruleId": "r", "level": "warning",
+                         "message": {"text": "m"},
+                         "locations": [{"physicalLocation": None}]}],
+        }]})
+        findings = parse_sarif(raw)
+        assert len(findings) == 1
+        assert findings[0].file == "" and findings[0].line == 0
+
+    def test_null_artifact_location_and_region_do_not_crash(self):
+        raw = json.dumps({"runs": [{
+            "tool": {"driver": {"name": "codeql", "rules": None}},
+            "results": [{"ruleId": "r", "message": {"text": "m"},
+                         "locations": [{"physicalLocation": {
+                             "artifactLocation": None, "region": None}}]}],
+        }]})
+        findings = parse_sarif(raw)
+        assert len(findings) == 1
+        assert findings[0].detector == "r"
+        assert findings[0].file == "" and findings[0].line == 0
+
+    def test_non_string_start_line_is_not_propagated(self):
+        # A non-integer startLine would otherwise land in the int-typed `line`.
+        raw = json.dumps({"runs": [{
+            "tool": {"driver": {"name": "codeql"}},
+            "results": [{"ruleId": "r", "message": {"text": "m"},
+                         "locations": [{"physicalLocation": {
+                             "artifactLocation": {"uri": "A.sol"},
+                             "region": {"startLine": None}}}]}],
+        }]})
+        assert parse_sarif(raw)[0].line == 0
+
+    def test_null_rules_entry_and_extensions_do_not_crash(self):
+        raw = json.dumps({"runs": [{
+            "tool": {"driver": {"name": "codeql", "rules": [None]},
+                     "extensions": [None, {"rules": None}]},
+            "results": [{"ruleIndex": 0, "message": {"text": "m"},
+                         "locations": []}],
+        }]})
+        findings = parse_sarif(raw)
+        assert len(findings) == 1
+        assert findings[0].severity == "Medium"
+
+    def test_non_dict_properties_do_not_crash(self):
+        raw = json.dumps({"runs": [{
+            "tool": {"driver": {"name": "codeql", "rules": [
+                {"id": "r", "properties": ["not", "a", "dict"]},
+            ]}},
+            "results": [{"ruleIndex": 0, "message": {"text": "m"},
+                         "properties": None, "locations": []}],
+        }]})
+        assert parse_sarif(raw)[0].severity == "Medium"
+
+    def test_well_formed_sarif_still_parses_unchanged(self):
+        raw = json.dumps({"runs": [{
+            "tool": {"driver": {"name": "codeql", "rules": [
+                {"id": "r", "defaultConfiguration": {"level": "note"}},
+            ]}},
+            "results": [{"ruleIndex": 0, "message": {"text": "msg"},
+                         "locations": [{"physicalLocation": {
+                             "artifactLocation": {"uri": "A.sol"},
+                             "region": {"startLine": 12}}}]}],
+        }]})
+        f = parse_sarif(raw)[0]
+        assert (f.detector, f.severity, f.rawSeverity) == ("r", "Low", "note")
+        assert (f.file, f.line, f.description) == ("A.sol", 12, "msg")

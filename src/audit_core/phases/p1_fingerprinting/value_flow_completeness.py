@@ -52,8 +52,25 @@ from audit_core.runner import log
 
 PHASE = "1-value-flow-completeness"
 
-_FUNC_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
+# ``receive()`` / ``fallback()`` / a ``constructor`` / a ``modifier`` all hold
+# value-crediting code, and the old ``function``-only pattern made every one of
+# them invisible: the canonical stuck-ETH sink
+# (``receive() external payable { pendingFees += msg.value; }``) produced no
+# inflow at all, so the node was dropped by the "never credited" guard and
+# sink-no-drain could never fire on it — while the byte-identical body written
+# as a named function was flagged. The anonymous bodies are named after their
+# keyword. (#2966)
+_FUNC_RE = re.compile(
+    r"(?<![.\w])(?:function\s+(\w+)|modifier\s+(\w+)"
+    r"|(receive|fallback|constructor))\s*\("
+)
 _CONTRACT_RE = re.compile(r"\b(?:contract|library|abstract\s+contract)\s+(\w+)")
+
+# A crediting site the function parser could not attribute to a body — used as
+# the inflow site for the corpus-level backstop below, so a node that is
+# demonstrably credited is never silently dropped for want of an owning
+# function. (#2966)
+_CORPUS_SITE = "<corpus>"
 
 # A toggle flag meant to alternate — a stuck one is a permanent DoS/freeze. Names
 # are restricted to genuine toggles; a one-time ``used``/``claimed`` nullifier is
@@ -62,6 +79,16 @@ _LOCK_DECL_RE = re.compile(
     r"\bbool\s+(?:public|private|internal)\s+"
     r"(\w*(?:locked|_lock|entered|paused|frozen|halted|suspended|stopped)\w*)"
     r"\s*(?:=[^;]*)?;",
+    re.IGNORECASE,
+)
+# ...but that alternation also matches the *negated* spellings — ``unlocked``,
+# ``unpaused``, ``notFrozen`` — whose intended lifecycle is exactly
+# set-true-once-and-never-cleared (a one-way trading/launch switch). Flagging one
+# inverted the semantics and reported correct code as a "permanent lock/freeze"
+# at severity high, so they are excluded the same way the one-time
+# ``used``/``claimed`` nullifiers already are. (#2956)
+_NEGATED_LOCK_RE = re.compile(
+    r"(?:un|not)_?(?:lock|paus|freez|frozen|halt|suspend|stop)",
     re.IGNORECASE,
 )
 # A private/internal value mapping — public mappings have an auto getter, so
@@ -81,13 +108,24 @@ _INTENTIONAL_SINK_WORDS = (
     "sink", "forfeit", "one-way", "one way", "sacrifice",
 )
 
+# Clause boundaries inside a policy statement. Intent binds to the clause it is
+# written in, not to the whole sentence — "the burn() function destroys tokens;
+# protocolFees accrue to the treasury and MUST be withdrawable" declares an
+# intentional sink in its *first* clause only. (#2960)
+_CLAUSE_SPLIT_RE = re.compile(r"[;.!?\n]|\bbut\b|\bwhile\b|\bwhereas\b|\bhowever\b")
+
 
 def _log(msg: str) -> None:
     log(PHASE, msg)
 
 
 def _func_bodies(text: str) -> list[tuple[str, str, int]]:
-    """(name, sig+body, 1-based line) for each function via brace matching."""
+    """(name, sig+body, 1-based line) for each callable via brace matching.
+
+    "Callable" covers functions, modifiers and the anonymous
+    ``receive``/``fallback``/``constructor`` bodies (#2966) — all of them can
+    credit a value node.
+    """
     out: list[tuple[str, str, int]] = []
     for m in _FUNC_RE.finditer(text):
         brace = text.find("{", m.end())
@@ -103,7 +141,8 @@ def _func_bodies(text: str) -> list[tuple[str, str, int]]:
                 if depth == 0:
                     break
             j += 1
-        out.append((m.group(1), text[m.start():j + 1],
+        name = m.group(1) or m.group(2) or m.group(3)
+        out.append((name, text[m.start():j + 1],
                     text.count("\n", 0, m.start()) + 1))
     return out
 
@@ -118,19 +157,33 @@ def _contract_at(text: str, pos: int) -> str:
     return name
 
 
-def _intentional_sink_nodes(expected_policies: dict | None) -> set[str]:
-    """Lower-cased node names a policy marks as an intentional (non-recoverable) sink."""
+def _intentional_sink_nodes(
+    expected_policies: dict | None, known_nodes: set[str],
+) -> set[str]:
+    """Lower-cased node names a policy marks as an intentional (non-recoverable) sink.
+
+    Intent binds to the *clause* that carries the sink word and to tokens that
+    are really declared value nodes (*known_nodes*, lower-cased). The old version
+    tokenised the **whole** statement as soon as any sink word appeared anywhere
+    in it, so "the burn() function destroys tokens; protocolFees accrue to the
+    treasury and MUST be withdrawable by the owner" turned every 4+-char word —
+    ``protocolfees`` included — into a suppression key and silenced a genuine
+    permanent fund lock the same sentence said had to be recoverable. Suppressing
+    a real stuck-value finding is the expensive direction, so the binding is now
+    narrow. (#2960)
+    """
     out: set[str] = set()
     for p in (expected_policies or {}).get("policies") or []:
         if not isinstance(p, dict):
             continue
         stmt = str(p.get("statement", "") or "").lower()
-        if not any(w in stmt for w in _INTENTIONAL_SINK_WORDS):
-            continue
-        # bind the intent to the node it names: any identifier-ish token in the
-        # statement is a candidate node name to suppress.
-        for tok in re.findall(r"[A-Za-z_]\w{3,}", stmt):
-            out.add(tok.lower())
+        for clause in _CLAUSE_SPLIT_RE.split(stmt):
+            if not any(w in clause for w in _INTENTIONAL_SINK_WORDS):
+                continue
+            for tok in re.findall(r"[A-Za-z_]\w{3,}", clause):
+                name = tok.lower()
+                if name in known_nodes:
+                    out.add(name)
     return out
 
 
@@ -175,7 +228,13 @@ def run_value_flow_completeness(
     ]
     corpus = "\n".join(text for _, text in sources)
 
-    suppress = _intentional_sink_nodes(expected_policies)
+    # Candidate value nodes per file, resolved once: the sink loop walks them and
+    # the policy-intent binding needs the set of *real* node names so a stray word
+    # in a policy sentence cannot suppress a finding (#2960).
+    candidates = [(path, text, _candidate_names(text)) for path, text in sources]
+    known_nodes = {n.lower() for _, _, names in candidates for n in names}
+
+    suppress = _intentional_sink_nodes(expected_policies, known_nodes)
 
     findings: list[NegativeSpaceFinding] = []
     suppressed: list[NegativeSpaceFinding] = []
@@ -194,29 +253,42 @@ def run_value_flow_completeness(
     # ── template 1 facts: sink-no-drain (cross-contract inflow/outflow accounting)
     # A node's name may recur across contracts; analyse each (file, name) decl but
     # check egress against the whole corpus so a sibling-contract drain clears it.
+    #
+    # Every source's callable bodies are brace-parsed **once**, before the
+    # candidate loop, and reused for every node. The parse used to sit inside the
+    # per-candidate loop, so the whole corpus was re-parsed once per candidate —
+    # measurably quadratic (96 s on a 1 MB / 600-candidate target). The
+    # per-function ``outflow`` facts that loop also built are gone: ``outflows``
+    # is reported empty anyway, and any drain inside a body is by construction
+    # also a drain in the corpus that contains it, so the corpus-level backstop
+    # below already decides ``has_drain`` — same verdict, half the work. (#2963)
+    parsed = [(path, _func_bodies(text)) for path, text in sources]
+
     sink_records: list[tuple[str, str, str, int, list[str]]] = []
-    for path, text in sources:
-        for name in _candidate_names(text):
+    for path, text, names in candidates:
+        for name in names:
             key = f"{path}::{name}"
             if key in nodes_seen:
                 continue
             nodes_seen.add(key)
 
             inflow_fns: list[str] = []
-            outflow_fns: list[str] = []
-            for fpath, ftext in sources:
-                for fn_name, body, _ln in _func_bodies(ftext):
-                    if _has_inflow(body, name):
+            for fpath, bodies in parsed:
+                for fn_name, body, _ln in bodies:
+                    # cheap substring reject before the regex work (#2963)
+                    if name in body and _has_inflow(body, name):
                         inflow_fns.append(f"{fpath}:{fn_name}")
-                    if _has_egress(body, name):
-                        outflow_fns.append(f"{fpath}:{fn_name}")
+            # Corpus-level inflow backstop, mirroring the egress one: a node the
+            # corpus shows being credited is credited, even when the crediting
+            # site is not inside a body this parser recognises. "No attributable
+            # function" must not read as "never credited". (#2966)
+            if not inflow_fns and _has_inflow(corpus, name):
+                inflow_fns.append(_CORPUS_SITE)
 
             if not inflow_fns:
                 continue  # never credited — not a value sink, no fact
             for fn in inflow_fns:
                 engine.add_fact("inflow", (name, fn))
-            for fn in outflow_fns:
-                engine.add_fact("outflow", (name, fn))
             # Corpus-level egress backstop (module-level delete/reset, or a drain
             # outside any parsed function body) — conservative, avoids false sinks.
             if _has_egress(corpus, name):
@@ -237,6 +309,8 @@ def run_value_flow_completeness(
             name = m.group(1)
             if _ACCUMULATOR_RE.search(name):
                 continue
+            if _NEGATED_LOCK_RE.search(name):
+                continue  # one-way ``unlocked``/``unpaused`` switch, not a lock
             n = re.escape(name)
             idx = r"(?:\[[^\]]*\])*"
             if re.search(rf"\b{n}{idx}\s*=\s*(?:true|1)\b", corpus):

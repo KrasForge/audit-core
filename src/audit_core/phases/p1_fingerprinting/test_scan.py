@@ -121,6 +121,113 @@ def _find_test_files(repo: Path) -> list[Path]:
     return sorted(set(files))
 
 
+# ── JS/TS (Hardhat / Truffle) test discovery ───────────────────────────────
+
+# A Hardhat/Truffle suite lives in `test/*.{js,ts}`, not in Solidity, so the
+# *.sol-only discovery above reported a fully tested protocol as having zero
+# tests, `adversarialTestsExist=False`, and *every* contract untested — which
+# downstream turns into a bogus "zero test coverage" attack-surface entry. The
+# mocha/chai suite now gets the same treatment as a Foundry suite. (#2948)
+
+# `it(` / `test(` / `specify(` with a string-literal title. The lookbehind
+# rejects a *method* call — `/re/.test(s)` and `obj.it(` are not test cases.
+_JS_TEST_CASE = re.compile(
+    r"(?<![\w.$])(?:it|test|specify)"
+    r"\s*(?:\.\s*(?:only|skip|failing|concurrent)\s*)?"
+    r"\(\s*[\"'`]([^\"'`]*)"
+)
+# chai/waffle/hardhat-chai-matchers + OpenZeppelin test-helpers revert idioms.
+_JS_REVERT = re.compile(
+    r"\b(?:be\.reverted\w*|revertedWith\w*|expectRevert\w*|rejectedWith"
+    r"|assert\.throws)\b"
+)
+# Deliberately narrow: only the two idioms that unambiguously mean "this test
+# runs against a fork". A loose match here would claim fork coverage the suite
+# does not have, which costs an auditor as much as missing it. (#2948)
+_JS_FORK = re.compile(r"\bhardhat_reset\b|\bforking\s*:")
+# `const [owner, alice] = await ethers.getSigners()` — the JS analogue of
+# Foundry's `makeAddr("alice")` actor labels.
+_JS_SIGNERS = re.compile(
+    r"\[([^\]]*)\]\s*=\s*await\s+[\w.]*ethers\.getSigners\s*\(\s*\)"
+)
+
+_JS_TEST_SUFFIXES = (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs")
+
+# Vendored / generated trees that can sit under a test dir; their contents are
+# not this repo's test suite. (#2948)
+_JS_PRUNE_DIRS = frozenset({
+    "node_modules", "dist", "build", "out", "artifacts", "cache", "coverage",
+    "typechain", "typechain-types", ".git",
+})
+
+
+def _find_js_test_files(repo: Path) -> list[Path]:
+    """Collect JavaScript/TypeScript test files (Hardhat/Truffle mocha suites)
+    from the common test directories. (#2948)
+
+    Every JS/TS file under a test dir is collected, not just ``*.test.*`` —
+    `test/Vault.ts` is the plain Hardhat convention. Counting is content-based
+    (`it(`/`test(`), so a helper file that holds no test case contributes zero.
+    """
+    files: list[Path] = []
+    for name in ("test", "tests", "t", "spec"):
+        d = repo / name
+        if not d.is_dir():
+            continue
+        for ext in _JS_TEST_SUFFIXES:
+            for f in d.rglob(f"*{ext}"):
+                if not f.is_file() or f.name.endswith(".d.ts"):
+                    continue
+                if any(p in _JS_PRUNE_DIRS for p in f.relative_to(repo).parts):
+                    continue
+                files.append(f)
+    return sorted(set(files))
+
+
+def _scan_js_test_file(fpath: Path, rel: str) -> _TestFileScan:
+    """Extract test metadata from a single JS/TS (mocha/chai) test file.
+
+    Returns the same ``_TestFileScan`` shape as the Solidity path so the
+    aggregates and the untested-path heuristic treat both suites alike — a
+    contract named by an `it("… Vault …")` title or by `test/Vault.test.ts`
+    counts as referenced. (#2948)
+    """
+    try:
+        content = fpath.read_text(errors="replace")
+    except OSError:
+        return _TestFileScan(path=rel)
+
+    test_names = [t.strip() for t in _JS_TEST_CASE.findall(content)]
+    revert_count = len(_JS_REVERT.findall(content))
+    fork_refs = len(_JS_FORK.findall(content))
+
+    actor_labels: list[str] = []
+    for group in _JS_SIGNERS.findall(content):
+        for raw in group.split(","):
+            label = raw.strip()
+            # Skips `[, alice]` holes and `...rest` — neither is an actor name.
+            if label.isidentifier():
+                actor_labels.append(label)
+    actor_labels = list(dict.fromkeys(actor_labels))
+
+    categories: list[str] = []
+    for cat, pat in _CATEGORY_PATTERNS.items():
+        if pat.search(content):
+            categories.append(cat)
+
+    return _TestFileScan(
+        path=rel,
+        test_names=test_names,
+        revert_count=revert_count,
+        # A mocha suite carries no invariant-test idiom — withhold rather than
+        # guess one from an English test title.
+        invariant_count=0,
+        fork_refs=fork_refs,
+        actor_labels=actor_labels,
+        categories=categories,
+    )
+
+
 # ── coverage parsing ───────────────────────────────────────────────────────
 
 # The parenthetical `(hit/total)` counts are captured so the aggregate can be
@@ -348,7 +455,18 @@ def _determine_untested(
     # If forge coverage data exists, use it as authoritative source (normalized
     # onto scope-contract paths so the result lines up with the scope).
     if zero_coverage:
-        return _normalize_zero_coverage(zero_coverage, scope_contracts)
+        normalized = _normalize_zero_coverage(zero_coverage, scope_contracts)
+        if not scope_contracts:
+            return normalized
+        # `untestedPaths` means *scope contracts* with no coverage, per this
+        # function's contract. forge also reports 0% for deploy scripts and
+        # test mocks, which are never exercised by design; letting those
+        # through put `script/Deploy.s.sol` and `test/mocks/MockToken.sol` on
+        # the attack surface with rationale "zero test coverage" and crowded
+        # out real targets. They stay on `testCoverage.zeroCoverage`, which
+        # already carries the unfiltered forge list. (#2950)
+        scope_set = set(scope_contracts)
+        return [p for p in normalized if p in scope_set]
 
     # Heuristic fallback: check whether any test file/name references each
     # contract. Match on whole word tokens rather than a raw substring so that
@@ -462,16 +580,27 @@ def run_test_scan(
 
     # ── discover test files ─────────────────────────────────────────────
     test_files = _find_test_files(repo)
-    _log(f"found {len(test_files)} test files")
+    # The JS/TS suite is scanned unconditionally rather than gated on
+    # `environment.framework`: `environment` is often `{}` (environment.json
+    # absent), and a Foundry target can still ship a mocha suite. (#2948)
+    js_test_files = _find_js_test_files(repo)
+    _log(
+        f"found {len(test_files)} Solidity and {len(js_test_files)} "
+        f"JS/TS test files"
+    )
 
     # ── per-file scan ───────────────────────────────────────────────────
+    def _rel(fpath: Path) -> str:
+        try:
+            return str(fpath.relative_to(repo))
+        except ValueError:
+            return fpath.name
+
     scans: list[_TestFileScan] = []
     for fpath in test_files:
-        try:
-            rel = str(fpath.relative_to(repo))
-        except ValueError:
-            rel = fpath.name
-        scans.append(_scan_test_file(fpath, rel))
+        scans.append(_scan_test_file(fpath, _rel(fpath)))
+    for fpath in js_test_files:
+        scans.append(_scan_js_test_file(fpath, _rel(fpath)))
 
     # ── aggregate ───────────────────────────────────────────────────────
     total_tests = sum(len(s.test_names) for s in scans)
@@ -604,7 +733,12 @@ _RS_TOKIO_TEST = re.compile(r"#\[tokio::test\]\s*(?:#\[.*\]\s*)*fn\s+(\w+)")
 _RS_SHOULD_PANIC = re.compile(r"#\[should_panic")
 _RS_EXPECTED_ERR = re.compile(r"(unwrap_err|is_err|assert!.*Err|expect_err)")
 _RS_CFG_TEST = re.compile(r"#\[cfg\(test\)\]")
-_RS_PROPTEST = re.compile(r"\bproptest!\b|#\[proptest\]")
+# The trailing `\b` after `proptest!` made the macro alternative dead — `!` is
+# already a non-word char, so `proptest! {` / `proptest!(` never matched and a
+# property-based Soroban suite reported `formalSpecs=[]` and lost its
+# contribution to `adversarialTestsExist`. Surfaced by the first end-to-end
+# test of this lane. (#2953)
+_RS_PROPTEST = re.compile(r"\bproptest\s*!|#\[proptest\]")
 
 _RS_CATEGORY_PATTERNS: dict[str, re.Pattern] = {
     "overflow": re.compile(r"(overflow|underflow|wrapping|saturating)", re.IGNORECASE),
@@ -755,7 +889,14 @@ def _run_soroban_test_scan(
 
     ts = SuiteScan(
         testCount=total_tests,
-        revertTestCount=total_errors,
+        # `#[should_panic]` is the Rust negative-path idiom — the direct
+        # analogue of `vm.expectRevert`. It was counted into the `adversarial`
+        # boolean and then dropped, so a Soroban suite whose only failure tests
+        # are `#[should_panic]` reported `revertTestCount=0` and p5/p7/p8
+        # under-reported the adversarial surface. Mirrors the Solidity lane,
+        # where `_REVERT_TEST` folds naming and `expectRevert` into one
+        # count. (#2953)
+        revertTestCount=total_errors + total_panics,
         invariantTestCount=0,
         forkTestCount=0,
         testActors=[],

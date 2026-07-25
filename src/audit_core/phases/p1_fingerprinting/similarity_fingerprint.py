@@ -152,17 +152,63 @@ def selector_overlap(a_sels: list[str], b_sels: list[str]) -> float:
 # ── source-code normalisation & hashing ───────────────────────────────────
 
 
+def _strip_comments(text: str) -> str:
+    """Strip Solidity comments, leaving string literals intact. (#2874)
+
+    The old ``re.sub(r"//[^\\n]*", "", text)`` was not literal-aware, so any
+    URI inside a string (``"ipfs://Qm…"``, ``"https://…"``) swallowed the rest
+    of that line — closing quote, value and ``;`` included. Two token contracts
+    differing only in their base URI then normalised to identical text and were
+    reported as a 1.0-confidence ``source-clone``; via :func:`source_hash`,
+    ``fork_delta`` likewise ranked a fork modified only after such a URI as an
+    unmodified fork base. One pass that tracks string state drops ``//`` and
+    ``/* … */`` only when they really are comments.
+    """
+    out: list[str] = []
+    quote = ""  # active string delimiter, "" when outside a literal
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if quote:
+            out.append(ch)
+            # An escape consumes the next char, so ``"a\\"b"`` stays one literal.
+            if ch == "\\" and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+                continue
+            # A newline closes the state too: Solidity literals never span
+            # lines, so an unterminated quote must not swallow the whole file.
+            if ch == quote or ch == "\n":
+                quote = ""
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            out.append(ch)
+            i += 1
+            continue
+        if text.startswith("//", i):
+            nl = text.find("\n", i)
+            i = n if nl == -1 else nl  # keep the newline as a token separator
+            continue
+        if text.startswith("/*", i):
+            end = text.find("*/", i + 2)
+            i = n if end == -1 else end + 2
+            out.append(" ")  # separator, so ``uint/*c*/x`` never becomes ``uintx``
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def normalise_source(source_text: str) -> str:
     """Normalise Solidity source for clone comparison.
 
     Strips comments, pragmas, whitespace, and import paths to produce a
     canonical token stream that is resilient to formatting changes.
     """
-    text = source_text
-    # Remove block comments
-    text = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
-    # Remove line comments
-    text = re.sub(r"//[^\n]*", "", text)
+    # Comments first, string-literal aware (#2874).
+    text = _strip_comments(source_text)
     # Remove pragma lines
     text = re.sub(r"pragma\s+[^;]+;", "", text)
     # Remove import lines
@@ -246,9 +292,18 @@ def _extract_bytecode_from_artifact(artifact_path: Path) -> str:
 
 
 def _find_solidity_sources(repo: Path) -> list[Path]:
-    """Find *.sol files in src/ or contracts/ directories."""
+    """Find first-party *.sol files in src/ or contracts/ directories.
+
+    ``lib/`` is deliberately not walked (#2879). The list is sorted, so vendored
+    dependencies sorted ahead of ``src/`` and made ``sol_sources[0]`` (diffyscan's
+    comparison target) and ``sol_sources[:5]`` (slither-simil's inputs) forge-std
+    / OpenZeppelin files rather than the audited contracts — a guaranteed
+    meaningless "deployed != source" verdict and a wasted similarity budget.
+    Foundry also vendors nested copies of the same dependency, which surfaced as
+    confidence-1.0 ``source-clone`` entries burying real first-party duplicates.
+    """
     sources: list[Path] = []
-    for d in ("src", "contracts", "lib"):
+    for d in ("src", "contracts"):
         sdir = repo / d
         if sdir.is_dir():
             sources.extend(sdir.rglob("*.sol"))
@@ -259,22 +314,41 @@ def _find_solidity_sources(repo: Path) -> list[Path]:
 
 
 def _extract_addresses(scope: dict) -> list[dict]:
-    """Extract address entries from scope.json chains[] structure."""
+    """Extract address entries from scope.json chains[] structure.
+
+    Each entry also carries the chain's ``rpcUrl`` (``scope.chains[].rpcUrl``,
+    the field p0 actually writes and ``abi_fingerprint`` already reads) so the
+    on-chain sub-layer can fetch bytecode. The RPC used to come solely from
+    ``environment["rpcEndpoints"]`` — a key the ``Environment`` model and the
+    environment.json template do not have, so it was always empty and the whole
+    on-chain layer (bytecode fetch, clone comparison, Sourcify/Etherscan,
+    source-write-to-disk, diffyscan) silently never ran. (#2655)
+    """
     entries: list[dict] = []
-    chains = scope.get("chains", [])
+    chains = scope.get("chains", []) or []
     for chain in chains:
+        # A malformed scope.json may carry a non-dict chain entry; skip it
+        # rather than raising ``AttributeError`` out of the phase. (#2655)
+        if not isinstance(chain, dict):
+            continue
         chain_id = chain.get("chainId", 0)
+        rpc_url = chain.get("rpcUrl", "") or ""
         addrs = chain.get("addresses", {})
         if isinstance(addrs, dict):
             for name, addr in addrs.items():
                 if isinstance(addr, str) and addr:
-                    entries.append(
-                        {"address": addr, "chainId": chain_id, "name": name}
-                    )
+                    entries.append({
+                        "address": addr,
+                        "chainId": chain_id,
+                        "name": name,
+                        "rpcUrl": rpc_url,
+                    })
         elif isinstance(addrs, list):
             for addr in addrs:
                 if isinstance(addr, str) and addr:
-                    entries.append({"address": addr, "chainId": chain_id})
+                    entries.append({
+                        "address": addr, "chainId": chain_id, "rpcUrl": rpc_url,
+                    })
     return entries
 
 
@@ -293,14 +367,52 @@ def _fetch_bytecode_cast(address: str, rpc_url: str, repo: Path) -> str:
 # ── cross-contract comparison helpers ─────────────────────────────────────
 
 
+#: Per-entry ceiling on the emitted ``similarTo`` list. The artefact
+#: self-comparison is O(n²) and nothing bounded the matches it appended, so a
+#: registry holding a large selector-similar cluster (token adapters/mocks, or a
+#: compiled ``lib/`` tree — Foundry ``out/`` routinely has 1000-5000 artefacts)
+#: emitted quadratically many matches: 1200 artefacts produced 1,438,800
+#: SimilarityMatch objects and a 199 MB fingerprint.json that every later phase
+#: re-reads. Only the strongest matches carry signal, so the list is capped and
+#: the number dropped is recorded rather than silently lost. (#2886)
+_MAX_MATCHES_PER_ENTRY = 25
+
+#: Registry size above which the artefact self-comparison drops the *pairwise
+#: selector-overlap* scan — the quadratic set work (500→0.18 s, 4000→11.41 s) —
+#: and keeps the cheap exact/normalised hash comparisons, which are the signal
+#: an auditor actually wants. The skip is recorded in every emitted entry's
+#: notes: a comparison that did not run must never read as "nothing similar".
+#: (#2886)
+_MAX_SELECTOR_OVERLAP_ARTEFACTS = 750
+
+
+def _cap_matches(
+    matches: list[SimilarityMatch], cap: int = 0,
+) -> tuple[list[SimilarityMatch], int]:
+    """Keep the ``cap`` strongest matches; return ``(kept, dropped)``. (#2886)
+
+    Ranked by similarity so an exact/normalised clone can never be evicted by a
+    crowd of 0.5-overlap selector matches, which would understate the verdict.
+    """
+    cap = cap or _MAX_MATCHES_PER_ENTRY
+    if len(matches) <= cap:
+        return matches, 0
+    ranked = sorted(matches, key=lambda m: m.similarity, reverse=True)
+    return ranked[:cap], len(matches) - cap
+
+
 def _build_local_registry(
     repo: Path,
 ) -> list[dict]:
     """Build a local registry of contract bytecodes for comparison.
 
     Scans Foundry / Hardhat artefacts and returns
-    [{"label": str, "bytecodeHash": str, "normHash": str,
-      "selectors": [str], "codeSize": int}].
+    [{"label": str, "contract": str, "bytecodeHash": str, "normHash": str,
+      "selectors": [str], "codeSize": int, "alsoBuiltAs": [str]}].
+
+    Artefacts that are the *same contract* built twice — the Foundry and Hardhat
+    outputs of one source file, say — are folded into a single entry, with the
+    alternate paths kept on ``alsoBuiltAs``. (#2883)
     """
     registry: list[dict] = []
 
@@ -353,6 +465,10 @@ def _build_local_registry(
 
             registry.append({
                 "label": rel,
+                # Contract identity, not artefact path: both toolchains name the
+                # artefact after the contract (out/Token.sol/Token.json,
+                # artifacts/contracts/Token.sol/Token.json). (#2883)
+                "contract": art.stem,
                 "bytecodeHash": bytecode_hash(raw),
                 "normHash": normalised_bytecode_hash(raw),
                 "selectors": sels,
@@ -361,9 +477,40 @@ def _build_local_registry(
                 "_selectorSet": set(sels),
                 "codeSize": len(raw) // 2,
                 "source": src,
+                "alsoBuiltAs": [],
             })
 
-    return registry
+    return _dedupe_registry(registry)
+
+
+def _dedupe_registry(registry: list[dict]) -> list[dict]:
+    """Fold repeated builds of one contract into a single entry. (#2883)
+
+    Self-exclusion in :func:`_compare_to_registry` keys on the artefact *path*,
+    so the Foundry and Hardhat builds of the same contract were two distinct
+    registry entries and each was reported as a 0.95-confidence
+    ``normalised-bytecode`` clone of the other — a "clone detected" verdict
+    where nothing was cloned. Identity here is (contract name, normalised code,
+    selector set): two artefacts agreeing on all three are one contract built
+    twice, never two contracts worth comparing. Anything that differs — two
+    genuinely different ``Token`` implementations, say — stays a separate entry
+    and is still compared, so no real near-clone signal is lost.
+    """
+    by_identity: dict[tuple, dict] = {}
+    deduped: list[dict] = []
+    for entry in registry:
+        key = (
+            entry["contract"],
+            entry["normHash"],
+            tuple(sorted(entry["selectors"])),
+        )
+        first = by_identity.get(key)
+        if first is None:
+            by_identity[key] = entry
+            deduped.append(entry)
+            continue
+        first["alsoBuiltAs"].append(entry["label"])
+    return deduped
 
 
 def _compare_to_registry(
@@ -372,10 +519,16 @@ def _compare_to_registry(
     target_selectors: list[str],
     registry: list[dict],
     exclude_label: str = "",
+    *,
+    skip_selector_overlap: bool = False,
 ) -> tuple[str, list[SimilarityMatch]]:
     """Compare a target contract against the local registry.
 
-    Returns (cloneOf, similarTo).
+    Returns (cloneOf, similarTo). With *skip_selector_overlap* the pairwise
+    Jaccard scan is dropped and only the hash comparisons run — how the
+    self-comparison degrades on a huge registry instead of paying the quadratic
+    set work; callers must record the skip so it does not read as "no
+    similarity found". (#2886)
     """
     clone_of = ""
     similar_to: list[SimilarityMatch] = []
@@ -413,6 +566,8 @@ def _compare_to_registry(
         # Selector overlap — only when both have selectors. Reuse the entry's
         # cached selector set when present (``_build_local_registry`` supplies
         # it); fall back to building it for a manually-assembled registry.
+        if skip_selector_overlap:
+            continue
         entry_sel_set = entry.get("_selectorSet")
         if entry_sel_set is None:
             entry_sel_set = set(entry.get("selectors", []))
@@ -673,7 +828,10 @@ def run_similarity_fingerprint(
     _log("starting similarity & clone fingerprinting")
 
     results: list[SimilarityFingerprint] = []
-    rpc_endpoints = environment.get("rpcEndpoints", [])
+    # The RPC now comes from scope.chains[].rpcUrl (see _extract_addresses);
+    # environment["rpcEndpoints"] is a key no producer writes and survives only
+    # as a backward-compatible fallback for a hand-written environment. (#2655)
+    rpc_endpoints = environment.get("rpcEndpoints", []) or []
     default_rpc = rpc_endpoints[0] if rpc_endpoints else ""
     has_cast = not skip_tools and which("cast")
     has_slither = not skip_tools and which("slither-simil")
@@ -732,11 +890,7 @@ def run_similarity_fingerprint(
         # just the raw source-clones text file.
         for grp in source_clone_groups:
             primary = grp[0]
-            sf = SimilarityFingerprint(
-                notes=f"source clone group: {', '.join(grp)}",
-            )
-            sf.cloneOf = primary
-            sf.similarTo = [
+            matches, dropped = _cap_matches([
                 SimilarityMatch(
                     name=other,
                     matchType="source-clone",
@@ -744,7 +898,15 @@ def run_similarity_fingerprint(
                     source="local-source",
                 )
                 for other in grp[1:]
-            ]
+            ])
+            note = f"source clone group: {', '.join(grp)}"
+            if dropped:
+                # The group membership stays in the note; only the structured
+                # list is capped, so nothing is hidden. (#2886)
+                note += f" (similarTo capped: {dropped} member(s) not listed)"
+            sf = SimilarityFingerprint(notes=note)
+            sf.cloneOf = primary
+            sf.similarTo = matches
             sf.confidenceScore = 1.0
             sf.source = "local-source"
             results.append(sf)
@@ -762,10 +924,13 @@ def run_similarity_fingerprint(
         sf = SimilarityFingerprint(address=address, chainId=chain_id)
         sf.classification = classif_by_addr.get(address, "unknown")
 
+        # Per-chain RPC, falling back to the legacy environment one. (#2655)
+        rpc_url = entry.get("rpcUrl") or default_rpc
+
         # Fetch bytecode
         bytecode = ""
-        if has_cast and default_rpc:
-            bytecode = _fetch_bytecode_cast(address, default_rpc, repo)
+        if has_cast and rpc_url:
+            bytecode = _fetch_bytecode_cast(address, rpc_url, repo)
 
         if bytecode:
             raw = strip_0x(bytecode)
@@ -778,12 +943,16 @@ def run_similarity_fingerprint(
             clone_of, similar_to = _compare_to_registry(
                 sf.bytecodeHash, norm_hash, sels, registry,
             )
+            similar_to, dropped = _cap_matches(similar_to)
             sf.cloneOf = clone_of
             sf.similarTo = similar_to
             sf.confidenceScore = score_confidence(clone_of, similar_to)
             sf.selectorOverlap = {
                 "targetSelectors": len(sels),
             }
+            if dropped:
+                # Truncation is recorded, never silent. (#2886)
+                sf.selectorOverlap["matchesTruncated"] = dropped
 
             # External lookups
             if not skip_tools:
@@ -818,10 +987,10 @@ def run_similarity_fingerprint(
                             _log(f"wrote {len(written)} source file(s) to disk for {address[:10]}")
 
                 # Diffyscan — compare deployed vs local source
-                if has_diffyscan and default_rpc and sol_sources:
+                if has_diffyscan and rpc_url and sol_sources:
                     _run_diffyscan(
                         repo, address, str(sol_sources[0]),
-                        default_rpc, output_dir,
+                        rpc_url, output_dir,
                     )
         else:
             # No bytecode available — use selector overlap only
@@ -830,9 +999,12 @@ def run_similarity_fingerprint(
                 clone_of, similar_to = _compare_to_registry(
                     "", "", sels, registry,
                 )
+                similar_to, dropped = _cap_matches(similar_to)
                 sf.cloneOf = clone_of
                 sf.similarTo = similar_to
                 sf.confidenceScore = score_confidence(clone_of, similar_to)
+                if dropped:
+                    sf.selectorOverlap = {"matchesTruncated": dropped}
 
         if not sf.source:
             sf.source = "local-comparison"
@@ -840,26 +1012,58 @@ def run_similarity_fingerprint(
 
     # ── artefact self-comparison ────────────────────────────────────────
     if len(registry) > 1:
+        # Above the cap only the quadratic selector scan is dropped, not the
+        # whole comparison — exact/normalised clone detection stays. (#2886)
+        skip_sel = len(registry) > _MAX_SELECTOR_OVERLAP_ARTEFACTS
+        skip_note = ""
+        if skip_sel:
+            skip_note = (
+                "selector-overlap comparison skipped: registry of "
+                f"{len(registry)} artefacts exceeds "
+                f"{_MAX_SELECTOR_OVERLAP_ARTEFACTS}"
+            )
+            _log(f"{skip_note} (hash comparison still runs)")
         artefact_lines: list[str] = []
         for entry in registry:
-            sf = SimilarityFingerprint(notes=entry["label"])
-            sf.bytecodeHash = entry["bytecodeHash"]
-            sf.codeSize = entry["codeSize"]
-            sf.source = entry["source"]
-
             clone_of, similar_to = _compare_to_registry(
                 entry["bytecodeHash"],
                 entry["normHash"],
                 entry["selectors"],
                 registry,
                 exclude_label=entry["label"],
+                skip_selector_overlap=skip_sel,
             )
+            similar_to, dropped = _cap_matches(similar_to)
+
+            # Everything the entry could not say in structured form goes in the
+            # notes: the alternate build paths it absorbed (#2883) and any
+            # capped/skipped comparison (#2886).
+            note_bits = [entry["label"]]
+            also = entry.get("alsoBuiltAs") or []
+            if also:
+                note_bits.append(f"also built as: {', '.join(also)}")
+            if dropped:
+                note_bits.append(
+                    f"similarTo capped: kept top {len(similar_to)} of "
+                    f"{len(similar_to) + dropped} matches"
+                )
+            if skip_note:
+                note_bits.append(skip_note)
+
+            sf = SimilarityFingerprint(notes="; ".join(note_bits))
+            sf.bytecodeHash = entry["bytecodeHash"]
+            sf.codeSize = entry["codeSize"]
+            sf.source = entry["source"]
             sf.cloneOf = clone_of
             sf.similarTo = similar_to
             sf.confidenceScore = score_confidence(clone_of, similar_to)
             sf.selectorOverlap = {
                 "targetSelectors": len(entry["selectors"]),
             }
+            if dropped:
+                sf.selectorOverlap["matchesTruncated"] = dropped
+            if skip_sel:
+                sf.selectorOverlap["selectorComparisonSkipped"] = True
 
             if similar_to:
                 results.append(sf)
@@ -868,6 +1072,16 @@ def run_similarity_fingerprint(
                     f"similar={len(similar_to)} "
                     f"confidence={sf.confidenceScore}"
                 )
+
+        # A comparison that only half ran must never read as "nothing similar":
+        # when the selector scan was skipped and no hash match was emitted, the
+        # artefact layer would otherwise be indistinguishable from a clean
+        # result, so record the skip as its own entry. (#2886)
+        if skip_note and not artefact_lines:
+            results.append(SimilarityFingerprint(
+                notes=skip_note, source="local-comparison",
+            ))
+            artefact_lines.append(skip_note)
 
         if artefact_lines:
             save_raw(output_dir, "artefact-similarity", "\n".join(artefact_lines))

@@ -65,6 +65,14 @@ _SPONSOR_GATE_RE = re.compile(
     r"allowlist|allowList|whitelist|isAllowed|sponsor(?:ed|ship)?"
     r"|maxCost\s*<=|<=\s*maxCost|spendingCap|dailyLimit"
     r"|perUser")
+# The canonical eth-infinitism layout splits paymaster validation into an
+# EntryPoint-gated external wrapper ``validatePaymasterUserOp`` that immediately
+# dispatches to the internal ``_validatePaymasterUserOp`` holding the actual
+# sponsorship policy. Keying paymaster-drain on the exact external name fired on
+# every BasePaymaster wrapper (which decides nothing) while never examining the
+# internal impl where an unbounded sponsorship actually lives, so the check now
+# normalises the leading underscore and skips a pure-dispatch wrapper. (#2611)
+_PAYMASTER_DISPATCH_RE = re.compile(r"\b_validatePaymasterUserOp\s*\(")
 # Banned environment reads during validation (ERC-7562).
 _BANNED_ENV_RE = re.compile(
     r"block\.timestamp|block\.number|block\.prevrandao|block\.coinbase"
@@ -90,9 +98,16 @@ _AGG_PIN_RE = re.compile(
 # This file is itself a signature aggregator (implements IAggregator).
 _IS_AGGREGATOR_RE = re.compile(
     r"is\s+IAggregator\b|contract\s+\w*Aggregator\b|aggregateSignatures")
-# A per-UserOp signature check performed inside the aggregator.
+# A per-UserOp signature check performed inside the aggregator. Aggregate
+# schemes verify the whole batch with a single pairing / multi-verify call
+# instead of a per-op ECDSA recover or EIP-1271 call, so requiring only the
+# ECDSA/1271-flavoured tokens reported the canonical eth-infinitism
+# BLSSignatureAggregator (``BLSOpen.verifyMultiple``) as verifying nothing —
+# a false alarm on the reference implementation. (#2766)
 _SIG_VERIFY_RE = re.compile(
-    r"ecrecover|isValidSignature|SignatureChecker|_validateSignature|\.recover\s*\(")
+    r"ecrecover|isValidSignature|SignatureChecker|_validateSignature|\.recover\s*\("
+    r"|verifyMultiple|verifyAggregate|pairing|BLSOpen|\bverify\w*\s*\(",
+    re.IGNORECASE)
 # Iteration over the UserOp batch.
 _BATCH_LOOP_RE = re.compile(r"\bfor\s*\(")
 _VALIDATE_SIGS_RE = re.compile(r"\bfunction\s+validateSignatures\s*\(")
@@ -145,9 +160,15 @@ def find_aa_issues(sources: list[tuple[str, str]]) -> list[AaIssue]:
                     "direct caller can bypass validation, drain the account, or "
                     "consume the paymaster deposit"))
 
-            # 2. Paymaster sponsors with no spend limit / allowlist.
-            if name == "validatePaymasterUserOp" \
-                    and not _SPONSOR_GATE_RE.search(body):
+            # 2. Paymaster sponsors with no spend limit / allowlist. Either half
+            #    of the wrapper/impl pair can carry the policy, so match on the
+            #    underscore-normalised name; an external wrapper that only
+            #    dispatches to ``_validatePaymasterUserOp`` is not the decision
+            #    point and is left to that body's own verdict. (#2611)
+            if name.lstrip("_") == "validatePaymasterUserOp" \
+                    and not _SPONSOR_GATE_RE.search(body) \
+                    and not (not name.startswith("_")
+                             and _PAYMASTER_DISPATCH_RE.search(body)):
                 issues.append(AaIssue(
                     "paymaster-drain", path, line, f"function {name}",
                     f"{name} sponsors the user-op unconditionally — no spend "
@@ -200,17 +221,32 @@ def find_aa_issues(sources: list[tuple[str, str]]) -> list[AaIssue]:
 
             # 7. The aggregator's per-UserOp verification (validateSignatures)
             #    exists but does not iterate over / verify every op in the batch.
-            if name == "validateSignatures" and (
-                    not _BATCH_LOOP_RE.search(body)
-                    or not _SIG_VERIFY_RE.search(body)):
-                issues.append(AaIssue(
-                    "aggregate-batch-unverified", path, line,
-                    f"function {name}",
-                    f"{name} does not verify every UserOp in the batch — it lacks "
-                    "a loop over the ops and/or a per-op signature check "
-                    "(ecrecover / isValidSignature); an aggregated signature is "
-                    "accepted while individual UserOps go unverified, letting a "
-                    "forged op ride along in the bundle"))
+            #    The two halves are reported separately: the rationale used to
+            #    assert both were missing even when only one was, misdescribing
+            #    the bug for the auditor who has to confirm it. (#2766)
+            if name == "validateSignatures":
+                no_loop = _BATCH_LOOP_RE.search(body) is None
+                no_verify = _SIG_VERIFY_RE.search(body) is None
+                if no_loop and no_verify:
+                    gap = ("it has neither a loop over the ops nor a signature "
+                           "check (ecrecover / isValidSignature / an aggregate "
+                           "pairing verification)")
+                elif no_loop:
+                    gap = "it verifies without looping over every op in the batch"
+                elif no_verify:
+                    gap = ("it loops over the ops but performs no signature "
+                           "check (ecrecover / isValidSignature / an aggregate "
+                           "pairing verification)")
+                else:
+                    gap = ""
+                if gap:
+                    issues.append(AaIssue(
+                        "aggregate-batch-unverified", path, line,
+                        f"function {name}",
+                        f"{name} does not verify every UserOp in the batch — "
+                        f"{gap}; an aggregated signature is accepted while "
+                        "individual UserOps go unverified, letting a forged op "
+                        "ride along in the bundle"))
 
         # 8. A signature aggregator that omits validateSignatures entirely — the
         #    EntryPoint-facing per-UserOp verification hook is missing (17.5).

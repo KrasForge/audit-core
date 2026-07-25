@@ -10,6 +10,7 @@ generated during Phase 1.7, adds ``surya describe`` and
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from audit_core.models import (
@@ -55,6 +56,69 @@ def _has_tool(entries: list, tool: str) -> bool:
         elif hasattr(e, "tool") and e.tool == tool:
             return True
     return False
+
+
+def _read_artefact(path: Path) -> dict:
+    """Best-effort read of an upstream artefact — ``{}`` when unavailable.
+
+    A missing, unreadable or malformed upstream file must degrade the lookup
+    that consumes it, never raise. (#2617)
+    """
+    try:
+        data = json.loads(path.read_text(errors="replace"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _resolve_framework(
+    repo: Path,
+    scope: dict,
+    fingerprint: dict,
+    environment: dict | None,
+    output_dir: Path | None,
+) -> str:
+    """Resolve the framework that routes this phase's visualization tools.
+
+    The framework lives on Environment (``detect_framework`` → environment.json),
+    not on the Fingerprint, and neither caller of
+    :func:`run_viz_arch_extraction` passed ``fingerprint=`` at all — so the
+    Soroban branch was unreachable in practice and a Soroban target was always
+    driven down the Solidity path (sol2uml / surya / slither on a repo with no
+    ``.sol`` files), producing an empty visualization set that read as "nothing
+    to graph" rather than "wrong toolchain". Resolve it in decreasing order of
+    authority: the explicit arguments, ``scope.target.framework`` (both callers
+    do pass ``scope``), environment.json / scope.json from the artefact tree
+    around *output_dir*, and finally the repo's own config files. Mirrors the
+    chain in ``coverage_analysis`` (#2618) and ``standard_static_analyzers``
+    (#1010). (#2617)
+    """
+    framework = (
+        (environment or {}).get("framework")
+        or (fingerprint or {}).get("framework")
+        or ((scope or {}).get("target") or {}).get("framework")
+        or ""
+    )
+    if not framework and output_dir is not None:
+        # ``output_dir`` is the phase dir (``<out>/p3_automated_triage``); the
+        # audit-output root is accepted too so a caller that passes it resolves.
+        for root in (output_dir.parent, output_dir):
+            env = _read_artefact(root / "p1_fingerprinting" / "environment.json")
+            scope_art = _read_artefact(root / "p0_scoping" / "scope.json")
+            framework = (
+                env.get("framework")
+                or (scope_art.get("target") or {}).get("framework")
+                or ""
+            )
+            if framework:
+                break
+    if not framework:
+        # Last resort: the detector environment.json is itself built from.
+        from audit_core.phases.p1_fingerprinting.environment_setup import (
+            detect_framework,
+        )
+        framework = detect_framework(repo, "")
+    return str(framework or "").lower()
 
 
 # ── new tool runners (not present in Phase 1.7.1) ──────────────────────────
@@ -247,21 +311,34 @@ def run_slither_cfg(
     cfg_dir = output_dir / "cfg"
     cfg_dir.mkdir(parents=True, exist_ok=True)
 
-    for dot in dot_files:
-        dest = cfg_dir / dot.name
-        dest.write_text(dot.read_text())
-        entries.append(CfgEntry(
-            tool="slither",
-            address=dot.stem,
-            format="dot",
-            path=str(dest.relative_to(output_dir)),
-        ))
+    # ``errors="replace"`` on the read and cleanup in a ``finally``: a .dot
+    # carrying a non-UTF-8 byte (slither echoes contract identifiers verbatim)
+    # used to raise UnicodeDecodeError straight out of phase 3.1.4 *and* leave
+    # every generated .dot behind in the target repo, where the next run's
+    # snapshot would then treat them as pre-existing. A malformed artefact must
+    # degrade, not abort the phase. Mirrors ``_run_slither_dot_printer``. (#2779)
+    try:
+        for dot in dot_files:
+            dest = cfg_dir / dot.name
+            try:
+                dest.write_text(dot.read_text(errors="replace"))
+            except OSError:
+                _log(f"slither cfg: could not copy {dot.name}, skipping")
+                continue
+            entries.append(CfgEntry(
+                tool="slither",
+                address=dot.stem,
+                format="dot",
+                path=str(dest.relative_to(output_dir)),
+            ))
+    finally:
         # Don't leave slither's generated .dot files littering the repo root
         # (and don't let them pollute a later run's snapshot). (#1861)
-        try:
-            dot.unlink()
-        except OSError:
-            pass
+        for dot in dot_files:
+            try:
+                dot.unlink()
+            except OSError:
+                pass
 
     _log(f"slither cfg: {len(entries)} dot files extracted")
     return entries
@@ -324,6 +401,7 @@ def run_viz_arch_extraction(
     output_dir: Path | None = None,
     skip_tools: bool = False,
     fingerprint: dict | None = None,
+    environment: dict | None = None,
 ) -> Visualizations:
     """Phase 3.1.4 — visualization and architecture extraction.
 
@@ -335,9 +413,14 @@ def run_viz_arch_extraction(
     """
     _log("starting visualization and architecture extraction")
 
-    fp = fingerprint or {}
-    framework = (fp.get("framework") or "").lower()
-    is_soroban = framework == "soroban"
+    framework = _resolve_framework(
+        repo, scope, fingerprint or {}, environment, output_dir,
+    )
+    # Substring match, consistent with the P1 dispatchers — a
+    # "soroban-workspace" style value must still route to the Rust tools;
+    # equality against "soroban" silently dropped those targets onto the
+    # Solidity path. (#2617)
+    is_soroban = "soroban" in framework
 
     source_root = find_source_root(repo, scope)
     _log(f"source root: {source_root}")

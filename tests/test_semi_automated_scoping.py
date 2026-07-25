@@ -274,3 +274,225 @@ def test_skip_tools_is_noop(tmp_path):
     without = run_semi_automated_scoping(tmp_path, scope, skip_tools=False)
     assert with_skip.to_dict() == without.to_dict()
     assert with_skip.outOfScopeReferenced
+
+
+# ── remapped imports to local out-of-scope files (#2619) ───────────────────
+
+
+def test_remapped_import_to_local_out_of_scope_file_is_flagged(tmp_path):
+    # An in-scope file importing an excluded local file through a Foundry
+    # remapping (`@core/=src/core/`, `core/=src/core/`) was classified as an
+    # external dependency and silently dropped, so 0B reported zero conflicts
+    # for exactly the case it exists to catch — in-scope code importing excluded
+    # files. (#2619)
+    _write(tmp_path, "remappings.txt", "@core/=src/core/\ncore/=src/core/\n")
+    _write(
+        tmp_path, "src/Vault.sol",
+        'import "@core/Registry.sol";\n'
+        'import "core/Config.sol";\n'
+        "contract Vault {}\n",
+    )
+    _write(tmp_path, "src/core/Registry.sol", "contract Registry {}\n")
+    _write(tmp_path, "src/core/Config.sol", "contract Config {}\n")
+    out_of_scope, boundary = detect_scope_conflicts(tmp_path, ["src/Vault.sol"])
+    targets = {c.referencedFile for c in out_of_scope}
+    assert targets == {"src/core/Registry.sol", "src/core/Config.sol"}
+    assert {b.referencedFile for b in boundary} == targets
+
+
+def test_remapping_to_dependency_tree_stays_a_dependency(tmp_path):
+    # The remapping fix must not turn every remapped import into a conflict: a
+    # prefix that lands under lib/ is still an external dependency, reconciled
+    # by 0B.2 and never surfaced as "add to in-scope". (#2619)
+    _write(tmp_path, "remappings.txt", "solmate/=lib/solmate/src/\n")
+    _write(tmp_path, "lib/solmate/src/tokens/ERC20.sol", "contract ERC20 {}\n")
+    _write(
+        tmp_path, "src/Vault.sol",
+        'import "solmate/tokens/ERC20.sol";\ncontract Vault {}\n',
+    )
+    out_of_scope, _ = detect_scope_conflicts(tmp_path, ["src/Vault.sol"])
+    assert out_of_scope == []
+    scope = {"dependencies": [{"name": "solmate", "type": "git-submodule"}]}
+    recon = reconcile_dependencies(tmp_path, scope, ["src/Vault.sol"])
+    assert recon[0].recommendation == "review"
+
+
+def test_malformed_remappings_degrade_not_raise(tmp_path):
+    # A remappings.txt with junk lines must degrade to "no remapping", not raise
+    # out of the scoping run. (#2619)
+    _write(tmp_path, "remappings.txt", "not-a-remapping\n\n# comment\n")
+    _write(
+        tmp_path, "src/Vault.sol",
+        'import "./Lib.sol";\ncontract Vault {}\n',
+    )
+    _write(tmp_path, "src/Lib.sol", "library Lib {}\n")
+    out_of_scope, _ = detect_scope_conflicts(tmp_path, ["src/Vault.sol"])
+    assert {c.referencedFile for c in out_of_scope} == {"src/Lib.sol"}
+
+
+# ── directory entries in inScope (#2622) ──────────────────────────────────
+
+
+def test_directory_in_scope_entry_is_scanned(tmp_path):
+    # `inScope: ["src/"]` was dropped wholesale by the is_file() gate, so the
+    # whole phase was a silent no-op: nothing was scanned and a real conflict
+    # (src/ imports the excluded periphery/Helper.sol) reported as zero. (#2622)
+    _write(
+        tmp_path, "src/Vault.sol",
+        'import "./Lib.sol";\n'
+        'import "../periphery/Helper.sol";\n'
+        "contract Vault {}\n",
+    )
+    _write(tmp_path, "src/Lib.sol", "library Lib {}\n")
+    _write(tmp_path, "periphery/Helper.sol", "library Helper {}\n")
+    out_of_scope, _ = detect_scope_conflicts(tmp_path, ["src/"])
+    targets = {c.referencedFile for c in out_of_scope}
+    assert "periphery/Helper.sol" in targets
+    # src/Lib.sol sits *under* the in-scope directory — not a conflict.
+    assert "src/Lib.sol" not in targets
+
+
+def test_directory_in_scope_entry_covers_files_beneath_it(tmp_path):
+    # Scope membership was an exact-equality test, so listing the parent
+    # directory `src` alongside `src/Vault.sol` still reported `src/Lib.sol` as
+    # an out-of-scope conflict the auditor had to dismiss by hand. (#2622)
+    _write(
+        tmp_path, "src/Vault.sol",
+        'import "./Lib.sol";\ncontract Vault {}\n',
+    )
+    _write(tmp_path, "src/Lib.sol", "library Lib {}\n")
+    out_of_scope, boundary = detect_scope_conflicts(
+        tmp_path, ["src/Vault.sol", "src"],
+    )
+    assert out_of_scope == [] and boundary == []
+
+
+def test_directory_in_scope_entry_feeds_dependency_reconciliation(tmp_path):
+    # The same dropped-directory gate blanked 0B.2: a dep imported only from a
+    # file reached via a directory scope entry was recommended for exclusion as
+    # "not imported by any in-scope file". (#2622)
+    _write(
+        tmp_path, "src/Vault.sol",
+        'import "lib/solmate/src/ERC20.sol";\ncontract Vault {}\n',
+    )
+    scope = {"dependencies": [{"name": "solmate", "type": "git-submodule"}]}
+    recon = reconcile_dependencies(tmp_path, scope, ["src"])
+    assert recon[0].recommendation == "review"
+    assert recon[0].reason != "not imported by any in-scope file"
+
+
+# ── relative import into a dependency tree (#2835) ────────────────────────
+
+
+def test_relative_import_into_lib_is_a_dependency_not_a_conflict(tmp_path):
+    # A relative import into lib/ made the two halves of the artefact
+    # contradict each other: solmate was reported as an out-of-scope conflict to
+    # "add to in-scope" while the dependency reconciliation simultaneously said
+    # it was "not imported by any in-scope file" and recommended excluding
+    # it. (#2835)
+    _write(tmp_path, "lib/solmate/src/ERC20.sol", "contract ERC20 {}\n")
+    _write(
+        tmp_path, "src/Vault.sol",
+        'import "../lib/solmate/src/ERC20.sol";\ncontract Vault {}\n',
+    )
+    scope = {
+        "inScope": ["src/Vault.sol"],
+        "dependencies": [{"name": "solmate", "type": "git-submodule"}],
+    }
+    result = run_semi_automated_scoping(tmp_path, scope)
+    assert result.outOfScopeReferenced == []
+    assert result.boundarySuggestions == []
+    assert result.dependencyReconciliation[0].recommendation == "review"
+    assert result.dependencyReconciliation[0].reason != (
+        "not imported by any in-scope file"
+    )
+
+
+# ── containment guard vs symlinks (#2848) ────────────────────────────────
+
+
+def test_within_repo_rejects_symlinked_file_escape(tmp_path):
+    # _within_repo blocked `..` and absolute paths textually but never resolved
+    # symlinks, so an in-scope entry pointing at a symlink to an out-of-tree
+    # file was stat'd and read, leaking its contents into the artefact. (#2848)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.sol").write_text('import "./LEAKED_SECRET.sol";\n')
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "link.sol").symlink_to(outside / "secret.sol")
+
+    assert _within_repo(repo, "src/link.sol") is None
+    out_of_scope, boundary = detect_scope_conflicts(repo, ["src/link.sol"])
+    assert out_of_scope == [] and boundary == []
+
+
+def test_within_repo_rejects_symlinked_dir_escape(tmp_path):
+    # Same escape through a symlinked *directory* (`src/ext -> /outside`): the
+    # in-scope entry `src/ext/secret.sol` resolved out of the repo tree. (#2848)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.sol").write_text('import "./LEAKED_SECRET.sol";\n')
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "ext").symlink_to(outside, target_is_directory=True)
+
+    assert _within_repo(repo, "src/ext/secret.sol") is None
+    out_of_scope, _ = detect_scope_conflicts(repo, ["src/ext/secret.sol"])
+    assert out_of_scope == []
+
+
+def test_in_repo_symlink_still_readable(tmp_path):
+    # The guard must reject only *escapes*: a symlink that stays inside the repo
+    # is legitimate and must still be scanned. (#2848)
+    _write(tmp_path, "src/Real.sol", 'import "./Lib.sol";\ncontract Real {}\n')
+    _write(tmp_path, "src/Lib.sol", "library Lib {}\n")
+    (tmp_path / "src" / "Alias.sol").symlink_to(tmp_path / "src" / "Real.sol")
+    assert _within_repo(tmp_path, "src/Alias.sol") is not None
+    out_of_scope, _ = detect_scope_conflicts(tmp_path, ["src/Alias.sol"])
+    assert {c.referencedFile for c in out_of_scope} == {"src/Lib.sol"}
+
+
+# ── transitive out-of-scope imports (#2967) ──────────────────────────────
+
+
+def test_transitive_out_of_scope_imports_are_reported(tmp_path):
+    # Conflict detection only walked the imports of in-scope files, so the tail
+    # of an out-of-scope subgraph stayed invisible: the auditor pulled Lib.sol
+    # into scope, 0C froze a sign-off that still trusted un-reviewed Math.sol,
+    # and only a manual re-run of 0B revealed the next level. (#2967)
+    _write(tmp_path, "src/Vault.sol", 'import "./Lib.sol";\ncontract Vault {}\n')
+    _write(tmp_path, "src/Lib.sol", 'import "./Math.sol";\nlibrary Lib {}\n')
+    _write(tmp_path, "src/Math.sol", "library Math {}\n")
+    out_of_scope, boundary = detect_scope_conflicts(tmp_path, ["src/Vault.sol"])
+    by_target = {c.referencedFile: c for c in out_of_scope}
+    assert set(by_target) == {"src/Lib.sol", "src/Math.sol"}
+    # A directly-referenced conflict stays distinguishable from a transitive one.
+    assert by_target["src/Lib.sol"].note == ""
+    assert "transitive (depth 2)" in by_target["src/Math.sol"].note
+    assert by_target["src/Math.sol"].referencedBy == ["src/Lib.sol"]
+    assert {b.referencedFile for b in boundary} == {"src/Lib.sol", "src/Math.sol"}
+
+
+def test_transitive_walk_terminates_on_import_cycle(tmp_path):
+    # The worklist must be guarded by a visited set — a mutual import between
+    # two out-of-scope files must not loop forever. (#2967)
+    _write(tmp_path, "src/Vault.sol", 'import "./A.sol";\ncontract Vault {}\n')
+    _write(tmp_path, "src/A.sol", 'import "./B.sol";\nlibrary A {}\n')
+    _write(tmp_path, "src/B.sol", 'import "./A.sol";\nlibrary B {}\n')
+    out_of_scope, _ = detect_scope_conflicts(tmp_path, ["src/Vault.sol"])
+    assert {c.referencedFile for c in out_of_scope} == {"src/A.sol", "src/B.sol"}
+
+
+def test_transitive_walk_stops_at_dependency_boundary(tmp_path):
+    # Following the out-of-scope subgraph must not start walking lib/: a
+    # dependency imported by an out-of-scope local file is 0B.2's business, not
+    # a conflict. (#2967, #2835)
+    _write(tmp_path, "src/Vault.sol", 'import "./Lib.sol";\ncontract Vault {}\n')
+    _write(
+        tmp_path, "src/Lib.sol",
+        'import "lib/solmate/src/ERC20.sol";\nlibrary Lib {}\n',
+    )
+    _write(tmp_path, "lib/solmate/src/ERC20.sol", 'import "./Foo.sol";\n')
+    out_of_scope, _ = detect_scope_conflicts(tmp_path, ["src/Vault.sol"])
+    assert {c.referencedFile for c in out_of_scope} == {"src/Lib.sol"}

@@ -176,3 +176,107 @@ def test_scan_repo_folds_into_static_analysis(tmp_path):
     data = fold_into_static_analysis(None, scan_repo(tmp_path))
     assert data["runs"], "the scan_repo path must reach static-analysis.json"
     assert data["runs"][-1]["findings"]
+
+
+# -- declaration search must read comment-stripped code (#2600) --------------
+
+DOC_MENTIONS_A_FUNCTION = """\
+contract C {
+    /// @notice Only the owner can rescue funds.
+    /// @dev supersedes function rescueOld() from v1
+    function rescue() external onlyRole(MANAGER_ROLE) {
+        _rescue();
+    }
+}
+"""
+
+
+def test_function_mentioned_in_a_comment_is_not_a_declaration():
+    # The contradiction loop searched `function (` against the RAW line, so a doc
+    # line merely mentioning a function was taken for a declaration: the scan
+    # emitted a second, duplicate finding anchored to the comment and naming
+    # `rescueOld`, a function that does not exist in the file. An auditor chasing
+    # a nonexistent function pays the same as for a missed bug. (#2600)
+    findings = scan_findings([("T.sol", DOC_MENTIONS_A_FUNCTION)])
+    contradictions = [
+        f for f in findings if f.detector == "natspec-access-contradiction"
+    ]
+    assert len(contradictions) == 1, contradictions
+    assert contradictions[0].line == 4, "must anchor to the declaration, not the doc"
+    assert "rescueOld" not in contradictions[0].description
+
+
+def test_doc_only_mention_without_any_declaration_stays_quiet():
+    # Same raw-line confusion, without a real function underneath to borrow
+    # enforcement from: a comment naming a function must produce nothing. (#2600)
+    src = (
+        "contract C {\n"
+        "    /// @notice Only the owner may configure the vault.\n"
+        "    /// @dev see function configure() on the peer chain\n"
+        "    uint256 public cfg;\n"
+        "}\n"
+    )
+    assert _shapes(src) == []
+
+
+# -- spec markers in block comments (#2736) ----------------------------------
+
+BAD_SPEC_TODO_BLOCK = """\
+contract Snap {
+    /* TODO: make the more recent snapshot compulsory before slashing */
+    function snapshot() external { _snap(); }
+}
+"""
+
+BAD_SPEC_TODO_NATSPEC_CONTINUATION = """\
+contract Snap {
+    /**
+     * TODO: the more recent snapshot must be compulsory here
+     */
+    function snapshot() external { _snap(); }
+}
+"""
+
+GOOD_COSMETIC_TODO_BLOCK = """\
+contract Snap {
+    /* TODO: rename this variable later */
+    function snapshot() external {}
+}
+"""
+
+
+def test_spec_marker_in_a_block_comment_is_seen():
+    # `_SPEC_MARKER_RE` anchored on `//+`, which cannot match `/*` or a `*`
+    # continuation line, so every requirement-bearing marker written in a block
+    # or NatSpec comment was missed — the Karak F-006 seed silently dropped
+    # while the scan still read as clean. (#2736)
+    assert "spec-todo-marker" in _shapes(BAD_SPEC_TODO_BLOCK)
+    assert "spec-todo-marker" in _shapes(BAD_SPEC_TODO_NATSPEC_CONTINUATION)
+
+
+def test_block_spec_marker_snippet_stops_at_the_closing_delimiter():
+    # A block marker's snippet must be the marker text, not the `*/` and the
+    # live code that follows it on the same line. (#2736)
+    from audit_core.phases.p3_automated_triage.spec_conformance_scan import (
+        find_spec_conformance_issues,
+    )
+
+    src = (
+        "contract Snap {\n"
+        "    /* TODO: snapshot must be compulsory */ uint256 public x = 1;\n"
+        "    function f() external {}\n"
+        "}\n"
+    )
+    markers = [
+        i for i in find_spec_conformance_issues([("T.sol", src)])
+        if i.shape == "spec-todo-marker"
+    ]
+    assert len(markers) == 1, markers
+    assert "*/" not in markers[0].snippet
+    assert "uint256" not in markers[0].snippet
+
+
+def test_cosmetic_block_todo_stays_quiet():
+    # Widening the prefix must not widen the *scope*: a block-comment TODO with
+    # no requirement word is still cosmetic and must not be seeded. (#2736)
+    assert _shapes(GOOD_COSMETIC_TODO_BLOCK) == []

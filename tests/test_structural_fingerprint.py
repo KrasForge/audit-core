@@ -5,11 +5,14 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from audit_core.phases.p1_fingerprinting import structural_fingerprint as sfmod
 from audit_core.phases.p1_fingerprinting.structural_fingerprint import (
     _CLASSIFICATION_SELECTORS,
     _extract_addresses,
     _find_foundry_artifacts,
     _is_empty_bytecode,
+    _link_library_placeholders,
+    _strip_metadata_trailer,
     analyze_opcodes,
     build_cfg,
     classify_contract,
@@ -458,7 +461,15 @@ class TestFunctionBoundaries:
     def test_label_selector_with_leading_zero(self):
         # #910: a selector starting with 0 (name() = 06fdde03) must still be
         # labeled — lstrip("0x") previously mangled the key to 6fdde03.
-        code = "6306fdde0381146100205700"  # PUSH4 06fdde03; DUP2; EQ; PUSH2 0020; JUMPI; STOP
+        # Vector extended with a real JUMPDEST at the dispatch target 0x20:
+        # a JUMPI to a non-JUMPDEST always reverts, so it is no longer accepted
+        # as a function entry. (#2916)
+        code = (
+            # PUSH4 06fdde03; DUP2; EQ; PUSH2 0020; JUMPI; STOP
+            "6306fdde0381146100205700"
+            + "00" * (0x20 - 12)   # pad to offset 0x20
+            + "5bf3"               # JUMPDEST; RETURN — name() body
+        )
         instrs = disassemble(code)
         boundaries = detect_function_boundaries(
             instrs, [{"selector": "06fdde03", "name": "name"}])
@@ -989,3 +1000,409 @@ def test_bytecode_from_artifact_data_rejects_non_string_object():
     assert _bytecode_from_artifact_data({"bytecode": {"object": ["x"]}}) == ""
     assert _bytecode_from_artifact_data(
         {"deployedBytecode": {"object": "0x6001"}}) == "0x6001"
+
+
+# ── #2665: on-chain RPC comes from scope.chains[].rpcUrl ──────────────────
+
+
+def _only_cast(tool: str) -> str:
+    """`which` stub: only `cast` is installed."""
+    return "/usr/bin/cast" if tool == "cast" else ""
+
+
+class TestOnchainRpcSource:
+    def test_extract_addresses_carries_rpc_url(self):
+        # The Environment model has no "rpcEndpoints" field, so the endpoint the
+        # orchestrator read was always empty and no on-chain address was ever
+        # disassembled; the URL has to travel with each address. (#2665)
+        scope = {"chains": [
+            {"chainId": 1, "rpcUrl": "https://eth.example",
+             "addresses": {"vault": "0xAbc"}},
+            {"chainId": 10, "rpcUrl": "https://op.example",
+             "addresses": ["0xDef"]},
+        ]}
+        entries = _extract_addresses(scope)
+        assert entries[0]["rpcUrl"] == "https://eth.example"
+        assert entries[1]["rpcUrl"] == "https://op.example"
+
+    def test_extract_addresses_null_rpc_url_degrades(self):
+        # An explicit null rpcUrl is not covered by get()'s default. (#2665)
+        scope = {"chains": [
+            {"chainId": 1, "rpcUrl": None, "addresses": {"vault": "0xAbc"}},
+        ]}
+        assert _extract_addresses(scope)[0]["rpcUrl"] == ""
+
+    def test_onchain_bytecode_is_actually_analysed(self, tmp_path, monkeypatch):
+        # Before: `default_rpc` came from environment["rpcEndpoints"], a key the
+        # Environment artifact never has, so `if has_cast and default_rpc` was
+        # unreachable — an on-chain proxy with a DELEGATECALL and a SELFDESTRUCT
+        # was reported with cfg.totalBlocks=0, delegatecalls=[] and
+        # dangerousOpcodes=[], i.e. as having neither. (#2665)
+        calls: list[tuple[str, str]] = []
+
+        def _fake_fetch(address, rpc_url, repo):
+            calls.append((address, rpc_url))
+            return DANGEROUS_BYTECODE
+
+        monkeypatch.setattr(sfmod, "which", _only_cast)
+        monkeypatch.setattr(sfmod, "_fetch_bytecode_cast", _fake_fetch)
+
+        scope = {"chains": [
+            {"chainId": 1, "rpcUrl": "https://eth.example",
+             "addresses": {"vault": "0xAbc"}},
+        ]}
+        sfs = run_structural_fingerprint(
+            tmp_path, scope=scope, fingerprint={}, environment={}
+        )
+        assert calls == [("0xAbc", "https://eth.example")]
+        assert len(sfs) == 1
+        assert "DELEGATECALL" in sfs[0].dangerousOpcodes
+        assert sfs[0].selfdestructs == 1
+        assert sfs[0].cfg.totalBlocks > 0
+
+    def test_each_chain_uses_its_own_rpc(self, tmp_path, monkeypatch):
+        # A single `default_rpc` queried every chain's addresses against one
+        # endpoint, so in a multi-chain scope the L2 address was looked up on
+        # the L1 RPC and `cast code` returned "0x". (#2665)
+        calls: list[tuple[str, str]] = []
+
+        def _fake_fetch(address, rpc_url, repo):
+            calls.append((address, rpc_url))
+            return LINEAR_BYTECODE
+
+        monkeypatch.setattr(sfmod, "which", _only_cast)
+        monkeypatch.setattr(sfmod, "_fetch_bytecode_cast", _fake_fetch)
+
+        scope = {"chains": [
+            {"chainId": 1, "rpcUrl": "https://eth.example",
+             "addresses": {"vault": "0xAbc"}},
+            {"chainId": 10, "rpcUrl": "https://op.example",
+             "addresses": {"vault": "0xDef"}},
+        ]}
+        run_structural_fingerprint(
+            tmp_path, scope=scope, fingerprint={}, environment={}
+        )
+        assert calls == [
+            ("0xAbc", "https://eth.example"),
+            ("0xDef", "https://op.example"),
+        ]
+
+    def test_legacy_environment_endpoint_still_honoured(
+        self, tmp_path, monkeypatch
+    ):
+        # The legacy environment["rpcEndpoints"] key stays a fallback for a
+        # chain entry that carries no rpcUrl of its own. (#2665)
+        calls: list[tuple[str, str]] = []
+
+        def _fake_fetch(address, rpc_url, repo):
+            calls.append((address, rpc_url))
+            return LINEAR_BYTECODE
+
+        monkeypatch.setattr(sfmod, "which", _only_cast)
+        monkeypatch.setattr(sfmod, "_fetch_bytecode_cast", _fake_fetch)
+
+        scope = {"chains": [{"chainId": 1, "addresses": {"vault": "0xAbc"}}]}
+        run_structural_fingerprint(
+            tmp_path, scope=scope, fingerprint={},
+            environment={"rpcEndpoints": ["https://legacy.example"]},
+        )
+        assert calls == [("0xAbc", "https://legacy.example")]
+
+
+# ── #2669: solc's CBOR metadata trailer is not code ───────────────────────
+
+
+def _solc_metadata_trailer(digest_hex: str) -> str:
+    """A realistic solc 0.8.20 CBOR trailer: {ipfs: <digest>, solc: 0.8.20}."""
+    return (
+        "a264697066735822"      # map(2), "ipfs", bytes(34)
+        "1220" + digest_hex     # multihash prefix + 32-byte digest
+        + "64736f6c6343"        # "solc", bytes(3)
+        + "000814"              # 0.8.20
+        + "0033"                # trailer length = 51
+    )
+
+
+# The digest from the reproduction: byte 0xff decodes as SELFDESTRUCT and
+# 0xf2 as CALLCODE at decode-aligned positions.
+_FP_DIGEST = "0f41cf97f1acb4c6ffc89c4790c9f2b47d15473aabc25ed38488faa2e722da2c"
+
+# A clean runtime that on its own yields no dangerous opcodes at all.
+_CLEAN_RUNTIME = "608060405260043610600f57600080fd5b00"
+
+
+class TestMetadataTrailer:
+    def test_trailer_is_stripped(self):
+        # #2669: the trailer's 32-byte IPFS digest is effectively random, so
+        # disassembling it invents instructions that are not code.
+        code = _CLEAN_RUNTIME + _solc_metadata_trailer(_FP_DIGEST)
+        assert _strip_metadata_trailer(code) == _CLEAN_RUNTIME
+
+    def test_no_fabricated_dangerous_opcodes(self, tmp_path):
+        # Before: ~22% of solc-compiled contracts picked up a bogus
+        # SELFDESTRUCT/CALLCODE/CREATE from the trailer alone — and a fabricated
+        # CREATE makes p2 trust_boundaries emit a "factory ↔ deployed child"
+        # boundary for a contract that deploys nothing. (#2669)
+        code = _CLEAN_RUNTIME + _solc_metadata_trailer(_FP_DIGEST)
+        assert "SELFDESTRUCT" in analyze_opcodes(
+            disassemble(code))["dangerousOpcodes"]  # what the trailer invents
+
+        _make_foundry_artifact_with_bytecode(tmp_path, "Benign", code)
+        sfs = run_structural_fingerprint(
+            tmp_path, scope={}, fingerprint={}, environment={}, skip_tools=True
+        )
+        assert len(sfs) == 1
+        assert sfs[0].dangerousOpcodes == []
+        assert sfs[0].selfdestructs == 0
+        assert sfs[0].creates == 0
+
+    def test_real_dangerous_opcodes_survive(self, tmp_path):
+        # #2669: stripping must not swallow real code — a genuine SELFDESTRUCT
+        # ahead of the trailer is still reported.
+        code = DANGEROUS_BYTECODE + _solc_metadata_trailer("11" * 32)
+        _make_foundry_artifact_with_bytecode(tmp_path, "Danger", code)
+        sfs = run_structural_fingerprint(
+            tmp_path, scope={}, fingerprint={}, environment={}, skip_tools=True
+        )
+        assert "SELFDESTRUCT" in sfs[0].dangerousOpcodes
+        assert "DELEGATECALL" in sfs[0].dangerousOpcodes
+
+    def test_non_metadata_tail_is_not_truncated(self):
+        # #2669: only a region that actually decodes as a solc metadata map is
+        # dropped; bytecode whose last two bytes merely look like a length must
+        # come back untouched rather than truncated.
+        code = "60016002" + "0002"  # trailing 0x0002 is a plausible length
+        assert _strip_metadata_trailer(code) == code
+        assert _strip_metadata_trailer(DANGEROUS_BYTECODE) == DANGEROUS_BYTECODE
+
+    def test_malformed_input_degrades(self):
+        # #2669: a non-hex or too-short object must degrade, never raise.
+        assert _strip_metadata_trailer("not-hex") == "not-hex"
+        assert _strip_metadata_trailer("") == ""
+        assert _strip_metadata_trailer("0x") == "0x"
+
+
+# ── #2912 / #2914: artifact discovery ─────────────────────────────────────
+
+
+class TestArtifactDiscovery:
+    def test_repo_under_a_cache_directory(self, tmp_path):
+        # Before: the filter tested the *absolute* path, so a repo checked out
+        # under any directory named "cache" (~/.cache/audit-core/repo, a CI
+        # workspace under /var/cache) matched every artifact — the phase emitted
+        # nothing at all, with no skippedReason and no log line. (#2912)
+        repo = tmp_path / "cache" / "myrepo"
+        repo.mkdir(parents=True)
+        _make_foundry_artifact_with_bytecode(
+            repo, "Token", _make_dispatch_bytecode()
+        )
+        assert len(_find_foundry_artifacts(repo)) == 1
+        sfs = run_structural_fingerprint(
+            repo, scope={}, fingerprint={}, environment={}, skip_tools=True
+        )
+        assert len(sfs) == 1
+        assert len(sfs[0].functionBoundaries) == 2
+
+    def test_out_cache_subdir_still_skipped(self, tmp_path):
+        # #2912: the check still applies to a "cache" component *inside* out/.
+        out = tmp_path / "out" / "cache"
+        out.mkdir(parents=True)
+        (out / "Stale.json").write_text(json.dumps({}))
+        assert _find_foundry_artifacts(tmp_path) == []
+
+    def test_build_info_is_not_read(self, tmp_path):
+        # out/build-info/*.json is the solc standard-json input+output for the
+        # whole source tree — tens to hundreds of MB read into memory and parsed
+        # only to yield "". (#2914)
+        bi = tmp_path / "out" / "build-info"
+        bi.mkdir(parents=True)
+        (bi / "abc123.json").write_text(json.dumps({"input": {}, "output": {}}))
+        _make_foundry_artifact_with_bytecode(
+            tmp_path, "Token", _make_dispatch_bytecode()
+        )
+        arts = _find_foundry_artifacts(tmp_path)
+        assert [a.name for a in arts] == ["Token.json"]
+
+    def test_dependency_and_test_artifacts_excluded(self, tmp_path):
+        # A repo with forge-std + OpenZeppelin compiles hundreds of dependency,
+        # test and mock artifacts into out/; every one of them became a
+        # StructuralFingerprint and p2 review_planning emitted an entryPoint for
+        # each of their boundaries. (#2914)
+        _make_foundry_artifact_with_bytecode(
+            tmp_path, "Token", _make_dispatch_bytecode()
+        )
+        for name in ("TestHelper", "Vm"):
+            out = tmp_path / "out" / f"{name}.sol"
+            out.mkdir(parents=True)
+            (out / f"{name}.json").write_text(json.dumps(
+                {"deployedBytecode": {"object": _make_dispatch_bytecode()}}
+            ))
+        lib_out = tmp_path / "out" / "lib" / "Dep.sol"
+        lib_out.mkdir(parents=True)
+        (lib_out / "Dep.json").write_text(json.dumps(
+            {"deployedBytecode": {"object": _make_dispatch_bytecode()}}
+        ))
+        names = {a.name for a in _find_foundry_artifacts(tmp_path)}
+        assert names == {"Token.json", "Vm.json"}
+
+    def test_scope_filter_applied(self, tmp_path):
+        # #2914: run_structural_fingerprint receives `scope` and never consulted
+        # it, so out-of-scope contracts were fingerprinted as if audited.
+        _make_foundry_artifact_with_bytecode(
+            tmp_path, "Token", _make_dispatch_bytecode()
+        )
+        _make_foundry_artifact_with_bytecode(
+            tmp_path, "Other", _make_dispatch_bytecode()
+        )
+        scope = {"inScope": ["src/Token.sol"]}
+        assert [a.name for a in _find_foundry_artifacts(tmp_path, scope)] == [
+            "Token.json"
+        ]
+        sfs = run_structural_fingerprint(
+            tmp_path, scope=scope, fingerprint={}, environment={},
+            skip_tools=True,
+        )
+        assert len(sfs) == 1
+        assert "Token" in sfs[0].notes
+
+    def test_out_of_scope_artifact_excluded(self, tmp_path):
+        # #2914: an explicitly out-of-scope contract must not be fingerprinted.
+        _make_foundry_artifact_with_bytecode(
+            tmp_path, "Token", _make_dispatch_bytecode()
+        )
+        scope = {"outOfScope": ["src/Token.sol"]}
+        assert _find_foundry_artifacts(tmp_path, scope) == []
+
+    def test_null_scope_lists_degrade(self, tmp_path):
+        # #2914: an explicit null inScope/outOfScope is not covered by get()'s
+        # default — it must read as "no filter", not raise.
+        _make_foundry_artifact_with_bytecode(tmp_path, "Token", "6080")
+        scope = {"inScope": None, "outOfScope": None}
+        assert len(_find_foundry_artifacts(tmp_path, scope)) == 1
+
+    def test_oversized_artifact_skipped(self, tmp_path, monkeypatch):
+        # #2914: a huge artifact must not be read into memory whole.
+        monkeypatch.setattr(sfmod, "_MAX_ARTIFACT_BYTES", 512)
+        out = tmp_path / "out" / "Huge.sol"
+        out.mkdir(parents=True)
+        (out / "Huge.json").write_text(json.dumps(
+            {"deployedBytecode": {"object": "60" * 1000}}
+        ))
+        _make_foundry_artifact_with_bytecode(tmp_path, "Token", "6080")
+        assert [a.name for a in _find_foundry_artifacts(tmp_path)] == [
+            "Token.json"
+        ]
+
+
+# ── #2916: only dispatch arms are function boundaries ─────────────────────
+
+
+def _erc165_supports_interface() -> str:
+    """`interfaceId == type(IERCxxx).interfaceId` compares, with real
+    JUMPDESTs at the branch targets."""
+    code = ""
+    for iid, target in [("01ffc9a7", 0x30), ("80ac58cd", 0x32),
+                        ("5b5e139f", 0x34), ("d9b67a26", 0x36)]:
+        # DUP1; PUSH4 <iid>; EQ; ISZERO; PUSH2 <target>; JUMPI
+        code += "80" + "63" + iid + "14" + "15" + f"61{target:04x}" + "57"
+    return code + "5b00" * 4  # JUMPDEST bodies at 0x30/0x32/0x34/0x36
+
+
+class TestBoundaryFalsePositives:
+    def test_erc165_interface_ids_are_not_functions(self):
+        # Every OZ ERC-721 compiles supportsInterface to
+        # `PUSH4 <interfaceId>; EQ; ISZERO; PUSH2 <tag>; JUMPI`; the old
+        # "any EQ … JUMPI within 6 instructions" pattern reported all four
+        # ERC-165 interface IDs as functionBoundaries, which p2
+        # review_planning then emitted as entry points for manual review and
+        # classify_contract consumed as selectors. (#2916)
+        boundaries = detect_function_boundaries(
+            disassemble(_erc165_supports_interface())
+        )
+        assert boundaries == []
+
+    def test_magic_constant_is_not_a_function(self):
+        # #2916: `require(magic == 0xdeadbeef)` was reported as a function
+        # selector; its target is not even a JUMPDEST, and a JUMPI to anything
+        # but a JUMPDEST always reverts.
+        boundaries = detect_function_boundaries(disassemble("63deadbeef146100305700"))
+        assert boundaries == []
+
+    def test_body_level_compare_after_dispatcher_ignored(self):
+        # #2916: the scan now stops at the first function body, so a bytes4
+        # comparison *inside* a function cannot masquerade as a dispatch arm
+        # even when it jumps to a real JUMPDEST without an ISZERO.
+        code = "6301ffc9a7811461002057" + "00"      # dispatcher, one selector
+        code += "00" * (0x20 - len(code) // 2)      # pad to the body
+        code += "5b" + "6380ac58cd811461003057"     # body: `x == 0x80ac58cd`
+        code += "00" * (0x30 - len(code) // 2) + "5b00"
+        boundaries = detect_function_boundaries(disassemble(code))
+        assert [fb.selector for fb in boundaries] == ["01ffc9a7"]
+
+    def test_target_must_be_a_jumpdest(self):
+        # #2916: a dispatch-shaped compare whose target is not a JUMPDEST
+        # cannot be a function entry.
+        code = "63a9059cbb811461003057" + "00" * 0x40  # 0x30 is a zero byte
+        assert detect_function_boundaries(disassemble(code)) == []
+
+    def test_real_dispatcher_still_detected(self):
+        # #2916 guard: the tightened pattern must not lose real functions.
+        boundaries = detect_function_boundaries(
+            disassemble(_make_dispatch_bytecode())
+        )
+        assert {fb.selector for fb in boundaries} == {"a9059cbb", "70a08231"}
+
+
+# ── #2917: unlinked-library bytecode ──────────────────────────────────────
+
+
+_UNLINKED_BYTECODE = (
+    "6080604052"
+    "73" + "__$5a1b2c3d4e5f60718293a4b5c6d7e8f900$__"  # PUSH20 <placeholder>
+    "5af4"   # GAS; DELEGATECALL
+    "00"     # STOP
+)
+
+
+class TestUnlinkedLibraryBytecode:
+    def test_placeholder_substitution_preserves_offsets(self):
+        # #2917: the placeholder is exactly as wide as the address it stands
+        # in for, so linking must not shift a single instruction offset.
+        linked, count = _link_library_placeholders(_UNLINKED_BYTECODE)
+        assert count == 1
+        assert len(linked) == len(_UNLINKED_BYTECODE)
+        assert "__$" not in linked
+
+    def test_unlinked_artifact_reports_its_delegatecall(self, tmp_path):
+        # Before: bytes.fromhex raised on the "__$…$__" placeholder, disassemble
+        # returned [], and the contract was appended as a fully-analysed-looking
+        # fingerprint claiming delegatecalls=[] and dangerousOpcodes=[] — for a
+        # contract whose library DELEGATECALL is right there in the object.
+        # (#2917)
+        _make_foundry_artifact_with_bytecode(
+            tmp_path, "Vault", _UNLINKED_BYTECODE
+        )
+        sfs = run_structural_fingerprint(
+            tmp_path, scope={}, fingerprint={}, environment={}, skip_tools=True
+        )
+        assert len(sfs) == 1
+        assert len(sfs[0].delegatecalls) == 1
+        assert "DELEGATECALL" in sfs[0].dangerousOpcodes
+        assert "unlinked library placeholder" in sfs[0].notes
+
+    def test_undisassemblable_bytecode_is_flagged_not_silent(self, tmp_path):
+        # #2917: empty ≠ clean — a legacy `__Name___…__` placeholder still does
+        # not parse as hex, and that must read as "not analysed", not as a
+        # contract with zero delegatecalls and zero storage accesses.
+        placeholder = "__Vault.sol:Math________________________"
+        legacy = "6080604052" + "73" + placeholder + "5af400"
+        _make_foundry_artifact_with_bytecode(tmp_path, "Vault", legacy)
+        sfs = run_structural_fingerprint(
+            tmp_path, scope={}, fingerprint={}, environment={}, skip_tools=True
+        )
+        assert len(sfs) == 1
+        assert "not disassemblable" in sfs[0].notes
+        assert "out/Vault.sol/Vault.json" in sfs[0].notes.replace("\\", "/")
+        # classification stays empty: "unknown" would claim the family was
+        # looked for and not found.
+        assert sfs[0].classification == ""

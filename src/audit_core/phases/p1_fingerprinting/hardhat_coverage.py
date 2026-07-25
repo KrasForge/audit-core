@@ -98,10 +98,20 @@ def parse_hardhat_coverage(output: str) -> list[dict]:
         if not m:
             continue
         filename = m.group(1).strip()
-        stmts = float(m.group(2))
-        branch = float(m.group(3))
-        funcs = float(m.group(4))
-        lines = float(m.group(5))
+        try:
+            stmts = float(m.group(2))
+            branch = float(m.group(3))
+            funcs = float(m.group(4))
+            lines = float(m.group(5))
+        except ValueError:
+            # The ``[\d.]+`` cell pattern also matches a lone "." or "1.2.3" on
+            # garbled / adversarial reporter output that still fits the row
+            # shape. stdout comes verbatim from the untrusted target, and the
+            # unguarded float() raised ValueError straight out of
+            # run_hardhat_coverage — one bad row killed the whole of Phase
+            # 1.5.2. Skip the row and keep the valid ones, matching
+            # parse_forge_coverage's contract. (#2895)
+            continue
 
         # Prefix = the deepest directory row shallower than this file row.
         prefix = ""
@@ -135,10 +145,52 @@ def _as_map(value: object) -> dict:
     return value if isinstance(value, dict) else {}
 
 
-def parse_hardhat_coverage_json(coverage_path: Path) -> list[dict]:
+def _relativize(filepath: str, repo: Path | None) -> str:
+    """Map an Istanbul coverage key onto a repo-relative path.
+
+    ``coverage/coverage-final.json`` keys are ABSOLUTE filesystem paths, but
+    every consumer of these records holds repo-relative ones —
+    ``attackSurface[].target``, ``lifecycle[].files`` and
+    ``asyncBoundaries[].files`` all come from ``_FileScan.path``. Storing the
+    key verbatim meant the exact-match cross-reference in
+    ``find_untested_critical_paths`` never fired, so a zero-coverage,
+    high-priority, lifecycle-critical contract reported *no* untested critical
+    path; it also wrote the auditor's absolute filesystem path into
+    attack-surface.json (and thence the client report), and made the artifact's
+    path shape flip depending on whether the JSON or the terminal-table
+    fallback produced the records. Both the repo root as given and its resolved
+    form are tried, so a symlinked working directory still matches. A key that
+    genuinely lies outside the repo is handed back untouched rather than
+    guessed at. (#2898)
+    """
+    if repo is None:
+        return filepath
+    try:
+        path = Path(filepath)
+        if not path.is_absolute():
+            return filepath
+        roots = [repo, repo.resolve()]
+        for probe in (path, path.resolve()):
+            for root in roots:
+                if probe.is_relative_to(root):
+                    return str(probe.relative_to(root))
+    except (OSError, ValueError):
+        # A key that is not a usable path on this platform (embedded NUL, a
+        # name too long to resolve) must degrade to the raw string, never
+        # abort the phase. (#2898)
+        return filepath
+    return filepath
+
+
+def parse_hardhat_coverage_json(
+    coverage_path: Path,
+    repo: Path | None = None,
+) -> list[dict]:
     """Parse ``coverage/coverage-final.json`` as fallback.
 
     The JSON format has per-file entries with statement/branch/function maps.
+    *repo*, when given, is the target repo root that absolute Istanbul keys are
+    made relative to so they match the rest of the pipeline. (#2898)
     """
     try:
         data = json.loads(coverage_path.read_text(errors="replace"))
@@ -180,7 +232,7 @@ def parse_hardhat_coverage_json(coverage_path: Path) -> list[dict]:
         l_pct = s_pct  # Istanbul treats lines ≈ statements
 
         records.append({
-            "file": filepath,
+            "file": _relativize(filepath, repo),
             "line": l_pct,
             "statement": s_pct,
             "branch": b_pct,
@@ -293,7 +345,9 @@ def run_hardhat_coverage(
             # Primary: JSON coverage report
             json_path = repo / "coverage" / "coverage-final.json"
             if json_path.exists():
-                records = parse_hardhat_coverage_json(json_path)
+                # Pass ``repo`` so the absolute Istanbul keys land as
+                # repo-relative paths the cross-reference can match. (#2898)
+                records = parse_hardhat_coverage_json(json_path, repo)
                 _log(f"parsed {len(records)} records from coverage-final.json")
 
             # Fallback: terminal table (regex-based)
@@ -313,7 +367,7 @@ def run_hardhat_coverage(
             # Try JSON fallback even on non-zero exit
             json_path = repo / "coverage" / "coverage-final.json"
             if json_path.exists():
-                records = parse_hardhat_coverage_json(json_path)
+                records = parse_hardhat_coverage_json(json_path, repo)
                 _log(f"parsed {len(records)} records from coverage-final.json (fallback)")
     elif skip_tools:
         _log("skipping npx (--skip-tools)")

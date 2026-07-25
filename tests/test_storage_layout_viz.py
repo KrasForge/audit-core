@@ -816,3 +816,194 @@ def test_erc7201_true_overlap_still_flagged() -> None:
         {"slot": base, "offset": 0, "label": "y", "contract": "D"},
     ]
     assert len(detect_erc7201_collisions(overlap)) == 1
+
+
+# ── #2910: solc AST ids in type identifiers are not layout changes ─────────
+
+
+def test_ast_id_shift_is_not_a_type_change() -> None:
+    # solc encodes the declaration's AST id into a user-defined type identifier
+    # (t_contract(IERC20)1234) and that id moves whenever anything earlier in
+    # the compilation unit changes, so an untouched `IERC20 token` at the same
+    # slot was reported as a critical type-changed slot collision and the whole
+    # layout-preserving upgrade was declared unsafe. (#2910)
+    def _layout_with(typ: str) -> dict:
+        return {"storage": [{
+            "contract": "src/V.sol:V", "slot": "0", "offset": 0,
+            "label": "token", "type": typ,
+        }]}
+
+    report = diff_storage_layouts(
+        _layout_with("t_contract(IERC20)1234"),
+        _layout_with("t_contract(IERC20)1290"),
+    )
+    assert report.diffs == []
+    assert report.newSlotCollisions == []
+    assert report.safe is True
+
+
+def test_ast_id_stripped_for_structs_enums_and_udvts() -> None:
+    # Same AST-id churn for struct / enum / user-defined-value-type variables,
+    # including a struct reached through a mapping value. (#2910)
+    def _layout_with(sid: str, eid: str, uid: str) -> dict:
+        return {"storage": [
+            {"contract": "C", "slot": "0", "offset": 0, "label": "pos",
+             "type": f"t_struct(Position){sid}_storage"},
+            {"contract": "C", "slot": "3", "offset": 0, "label": "status",
+             "type": f"t_enum(Status){eid}"},
+            {"contract": "C", "slot": "4", "offset": 0, "label": "amt",
+             "type": f"t_userDefinedValueType(Amount){uid}"},
+            {"contract": "C", "slot": "5", "offset": 0, "label": "byId",
+             "type": f"t_mapping(t_uint256,t_struct(Position){sid}_storage)"},
+        ]}
+
+    report = diff_storage_layouts(
+        _layout_with("11", "12", "13"), _layout_with("91", "92", "93"),
+    )
+    assert report.diffs == []
+    assert report.safe is True
+
+
+def test_fixed_array_length_change_still_type_changed() -> None:
+    # The digits in t_array(t_uint256)10_storage are the array *length*, a real
+    # layout property — stripping them along with AST ids would silently pass a
+    # uint256[10] -> uint256[20] resize that overruns 10 downstream slots.
+    # (#2910)
+    def _layout_with(typ: str) -> dict:
+        return {"storage": [{
+            "contract": "C", "slot": "0", "offset": 0, "label": "buf",
+            "type": typ,
+        }]}
+
+    report = diff_storage_layouts(
+        _layout_with("t_array(t_uint256)10_storage"),
+        _layout_with("t_array(t_uint256)20_storage"),
+    )
+    assert [(d.change, d.risk) for d in report.diffs] == [
+        ("type-changed", "critical"),
+    ]
+    assert report.safe is False
+
+
+def test_genuine_contract_type_change_still_flagged() -> None:
+    # Normalisation must only drop the AST id: swapping the declared contract
+    # type of a slot is still a critical collision. (#2910)
+    def _layout_with(typ: str) -> dict:
+        return {"storage": [{
+            "contract": "C", "slot": "0", "offset": 0, "label": "token",
+            "type": typ,
+        }]}
+
+    report = diff_storage_layouts(
+        _layout_with("t_contract(IERC20)1234"),
+        _layout_with("t_contract(IERC721)1234"),
+    )
+    assert [(d.change, d.risk) for d in report.diffs] == [
+        ("type-changed", "critical"),
+    ]
+    assert report.newSlotCollisions
+    assert report.safe is False
+
+
+# ── #2911: wholesale __gap add/remove is a footprint change ────────────────
+
+
+def test_wholesale_gap_removal_is_unsafe() -> None:
+    # Deleting a contract's __gap[50] outright drops its reserved footprint
+    # from 51 slots to 1, shifting every variable of anything that inherits it
+    # by 50 slots. The wholesale-gap fallback only tested `shrink < added`, so
+    # a pure deletion (shrink 50, added 0) never fired and the report came back
+    # safe=True with nothing in gapUndersized. (#2911)
+    base = _layout([
+        {"slot": "0", "label": "owner", "type": "t_address"},
+        {"slot": "1", "label": "__gap", "type": _GAP.format(50)},
+    ])
+    head = _layout([{"slot": "0", "label": "owner", "type": "t_address"}])
+    report = diff_storage_layouts(base, head)
+    assert report.gapUndersized, "deleted gap should be reported"
+    assert "shrinks by 50" in report.gapUndersized[0]
+    assert report.safe is False
+
+
+def test_wholesale_gap_addition_is_unsafe() -> None:
+    # The mirror case: a __gap[50] appearing where none existed grows the
+    # contract's reserved footprint by 50 slots, shifting every downstream
+    # slot. The one-directional fallback missed this too. (#2911)
+    base = _layout([{"slot": "0", "label": "owner", "type": "t_address"}])
+    head = _layout([
+        {"slot": "0", "label": "owner", "type": "t_address"},
+        {"slot": "1", "label": "__gap", "type": _GAP.format(50)},
+    ])
+    report = diff_storage_layouts(base, head)
+    assert report.gapUndersized, "added gap should be reported"
+    assert "grows by 50" in report.gapUndersized[0]
+    assert report.safe is False
+
+
+def test_gap_fully_consumed_is_not_flagged() -> None:
+    # No false alarm for the footprint-preserving case: the gap disappears
+    # because all 50 reserved slots were filled with real variables, so the
+    # reserved slot count is unchanged. (#2911)
+    base = _layout([
+        {"slot": "0", "label": "owner", "type": "t_address"},
+        {"slot": "1", "label": "__gap", "type": _GAP.format(50)},
+    ])
+    head = _layout(
+        [{"slot": "0", "label": "owner", "type": "t_address"}]
+        + [{"slot": str(i), "label": f"v{i}", "type": "t_uint256"}
+           for i in range(1, 51)]
+    )
+    report = diff_storage_layouts(base, head)
+    assert report.gapUndersized == []
+
+
+# ── #2913: 1.7.2 must not erase the other visualizations.json fields ───────
+
+
+def test_orchestrator_preserves_all_unproduced_viz_fields(tmp_path):
+    # 1.7.1 (source-level-arch-viz) writes flattenedFiles into
+    # visualizations.json and the bytecode/p3 passes add cfgs/dfgs/
+    # decompilations; 1.7.2 rebuilt the artifact and copied back only the
+    # graphs and notes, and the CLI/MCP entry points overwrite the file
+    # wholesale — so running the documented next phase silently erased the
+    # flattened-source inventory for every downstream consumer. (#2913)
+    _make_sol(tmp_path)
+    existing = {
+        "callGraphs": [{"tool": "surya"}],
+        "inheritanceGraphs": [{"tool": "surya-inheritance"}],
+        "sequenceDiagrams": [{"tool": "surya-ftrace"}],
+        "flattenedFiles": [{"tool": "forge-flatten", "path": "flat/V.sol"}],
+        "cfgs": [{"tool": "evm-cfg"}],
+        "dfgs": [{"tool": "slither-dfg"}],
+        "decompilations": [{"tool": "heimdall"}],
+        "notes": "keep this",
+    }
+    result = run_storage_layout_viz(
+        tmp_path, scope={}, environment={}, fingerprint={},
+        existing_viz=existing, output_dir=tmp_path / "out", skip_tools=True,
+    )
+    assert result.flattenedFiles == existing["flattenedFiles"]
+    assert result.cfgs == existing["cfgs"]
+    assert result.dfgs == existing["dfgs"]
+    assert result.decompilations == existing["decompilations"]
+    assert result.inheritanceGraphs == existing["inheritanceGraphs"]
+    assert result.sequenceDiagrams == existing["sequenceDiagrams"]
+    assert result.callGraphs == existing["callGraphs"]
+    assert result.notes == "keep this"
+
+
+def test_soroban_path_preserves_unproduced_viz_fields(tmp_path):
+    # The Soroban branch rebuilds Visualizations twice (early return + normal
+    # return) and dropped the same fields. (#2913)
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "lib.rs").write_text("pub fn noop() {}\n")
+    existing = {
+        "flattenedFiles": [{"tool": "forge-flatten", "path": "flat/V.sol"}],
+        "decompilations": [{"tool": "heimdall"}],
+    }
+    result = run_storage_layout_viz(
+        tmp_path, scope={}, environment={"framework": "soroban"},
+        fingerprint={}, existing_viz=existing, output_dir=tmp_path / "out",
+    )
+    assert result.flattenedFiles == existing["flattenedFiles"]
+    assert result.decompilations == existing["decompilations"]
