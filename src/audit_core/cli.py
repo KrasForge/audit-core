@@ -3384,10 +3384,17 @@ def _cmd_test_prep(args: argparse.Namespace) -> None:
         args.provenance, p0_dir / "provenance.json", None, "provenance.json",
     )
 
+    # The per-contract ERC list the ERC-4626 scaffold branch needs lives on
+    # attack-surface.json, not the fingerprint (#1119/#2281).
+    attack_surface = _load_json(
+        None, fp_dir / "attack-surface.json", None, "attack-surface.json",
+    )
+
     result = run_automated_test_prep(
         repo, scope, fingerprint, provenance,
         output_dir=p5_dir,
         skip_tools=args.skip_tools,
+        attack_surface=attack_surface,
     )
 
     tp_path = p5_dir / "test-prep.json"

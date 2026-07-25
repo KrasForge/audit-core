@@ -2872,8 +2872,12 @@ async def test_prep(
     scope = _upstream(o, "p0_scoping", "scope.json")
     fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
     prov = _upstream(o, "p0_scoping", "provenance.json")
+    # attack-surface.json carries the per-contract ERC list the ERC-4626
+    # scaffold branch needs; the fingerprint does not (#1119/#2281).
+    surface = _upstream(o, "p1_fingerprinting", "attack-surface.json")
     result = run_automated_test_prep(
         r, scope, fp, prov, output_dir=p5, skip_tools=skip_tools,
+        attack_surface=surface,
     )
     return await _write_and_return(p5 / "test-prep.json", result.to_dict(), ctx)
 

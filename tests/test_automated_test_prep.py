@@ -989,3 +989,218 @@ class TestDetectFrameworkNull1793:
         (tmp_path / "foundry.toml").touch()
         scope = {"target": {"framework": None}}
         assert _detect_framework(tmp_path, scope) == "foundry"
+
+
+# ── Phase 5 review: 5A test-prep regressions ─────────────────────────────
+
+
+class TestNotRunIsNotClean2244:
+    def test_skip_tools_is_not_run(self, tmp_path):
+        # All three not-run paths returned the default status "ok" with zero
+        # counts, empty coverage and no reason — indistinguishable from a
+        # genuinely passing empty suite, which 5B then copied forward as an
+        # established clean baseline. (#2244)
+        (tmp_path / "foundry.toml").touch()
+        res = run_existing_test_suite(tmp_path, {}, skip_tools=True)
+        assert res.framework == "foundry"
+        assert res.status == "not-run"
+        assert "skip-tools" in res.skippedReason
+
+    @patch("audit_core.phases.p5_dynamic_analysis.automated_test_prep.which")
+    def test_framework_detected_but_binary_absent_is_not_run(self, mock_which, tmp_path):
+        (tmp_path / "foundry.toml").touch()
+        mock_which.return_value = False
+        res = run_existing_test_suite(tmp_path, {})
+        assert res.status == "not-run"
+        assert "forge not found on PATH" in res.skippedReason
+
+    def test_unsupported_framework_is_not_run(self, tmp_path):
+        # scope_recon.detect_framework can emit truffle/brownie, which have no
+        # runner here.
+        res = run_existing_test_suite(tmp_path, {"target": {"framework": "truffle"}})
+        assert res.status == "not-run"
+        assert "truffle" in res.skippedReason
+
+    def test_no_framework_is_not_run(self, tmp_path):
+        res = run_existing_test_suite(tmp_path, {})
+        assert res.status == "not-run"
+        assert res.skippedReason
+
+    def test_5b_carries_the_not_run_status_forward(self):
+        from audit_core.phases.p5_dynamic_analysis.semi_automated_testing import (
+            _finalise_agg,
+        )
+
+        agg = _finalise_agg({}, {"existingSuiteResults": {
+            "passed": 0, "failed": 0, "status": "not-run",
+            "skippedReason": "skipped (--skip-tools)",
+        }})
+        assert agg["existingSuiteStatus"] == "not-run"
+        assert agg["existingSuiteSkippedReason"] == "skipped (--skip-tools)"
+
+    def test_5b_leaves_a_real_run_unflagged(self):
+        from audit_core.phases.p5_dynamic_analysis.semi_automated_testing import (
+            _finalise_agg,
+        )
+
+        agg = _finalise_agg({}, {"existingSuiteResults": {
+            "passed": 7, "failed": 0, "status": "ok"}})
+        assert agg["existingSuiteStatus"] == "ok"
+        assert "existingSuiteSkippedReason" not in agg
+
+
+class TestCoverageUnmeasuredIsNotZero2245:
+    @patch("audit_core.phases.p5_dynamic_analysis.automated_test_prep.which")
+    @patch("audit_core.phases.p5_dynamic_analysis.automated_test_prep.run")
+    def test_failed_forge_coverage_is_not_collected(self, mock_run, mock_which, tmp_path):
+        # The Foundry branch set collected:True unconditionally and read the
+        # numbers off records_to_test_coverage([]), which defaults every
+        # percentage to 0.0 — a failed run was indistinguishable from a genuine
+        # 0%, and 5B reported "the existing suite had 0% coverage". (#2245)
+        mock_which.return_value = True
+        mock_run.return_value = _completed(
+            stderr="Error: failed to resolve file: source not found", rc=1)
+        cov = _collect_coverage(tmp_path, "foundry")
+        assert cov["collected"] is False
+        assert "unmeasured" in cov["skippedReason"]
+        assert "line" not in cov
+
+    @patch("audit_core.phases.p5_dynamic_analysis.automated_test_prep.which")
+    @patch("audit_core.phases.p5_dynamic_analysis.automated_test_prep.run")
+    def test_real_table_is_still_collected(self, mock_run, mock_which, tmp_path):
+        mock_which.return_value = True
+        mock_run.return_value = _completed(stdout=(
+            "| File          | % Lines       | % Statements  | % Branches   | % Funcs      |\n"
+            "|---------------|---------------|---------------|--------------|--------------|\n"
+            "| src/Vault.sol | 80.00% (8/10) | 75.00% (6/8)  | 50.00% (1/2) | 100.00% (2/2)|\n"
+        ))
+        cov = _collect_coverage(tmp_path, "foundry")
+        assert cov["collected"] is True
+        assert cov["line"] > 0
+
+
+class TestHardhatCompilePreamble2282:
+    def test_compile_preamble_does_not_zero_the_suite(self):
+        # `npx hardhat test --reporter json` prefixes stdout with compile
+        # output, which broke json.loads; the #1123 guard only fires on a
+        # non-zero exit, so a fully passing suite read as 0 tests / status ok.
+        # (#2282)
+        raw = (
+            "Compiled 3 Solidity files successfully (evm target: paris).\n"
+            + json.dumps({
+                "stats": {"tests": 7, "passes": 7, "failures": 0, "pending": 0},
+                "failures": [],
+            })
+        )
+        res = parse_hardhat_test_json(raw)
+        assert res.totalTests == 7
+        assert res.passed == 7
+
+    def test_plain_json_still_parses(self):
+        raw = json.dumps({"stats": {"tests": 2, "passes": 1, "failures": 1,
+                                    "pending": 0}, "failures": []})
+        res = parse_hardhat_test_json(raw)
+        assert (res.totalTests, res.passed, res.failed) == (2, 1, 1)
+
+    def test_unparseable_output_still_degrades(self):
+        assert parse_hardhat_test_json("Compiled 3 files.\nError: boom").totalTests == 0
+
+
+class TestApeCollectionErrors2283:
+    def test_errors_are_counted_and_flagged(self):
+        # pytest/ape reports collection and fixture failures under `error(s)`.
+        # They were neither counted nor surfaced, and because totalTests > 0 the
+        # #1123 non-zero-exit guard did not fire either: three quarters of the
+        # suite never executed while test-prep.json claimed zero failures.
+        # (#2283)
+        res = parse_ape_test_json("=== 1 passed, 3 errors in 4.21s ===")
+        assert res.passed == 1
+        assert res.failed == 3
+        assert res.totalTests == 4
+        assert res.status == "errored"
+        assert "never executed" in res.skippedReason
+
+    def test_singular_error_is_counted(self):
+        res = parse_ape_test_json("=== 2 passed, 1 error in 1.00s ===")
+        assert res.failed == 1
+        assert res.status == "errored"
+
+    def test_clean_run_is_unchanged(self):
+        res = parse_ape_test_json("=== 4 passed, 2 skipped in 1.00s ===")
+        assert (res.passed, res.failed, res.skipped) == (4, 0, 2)
+        assert res.status == "ok"
+        assert res.skippedReason == ""
+
+
+class TestTimeoutIsNotCompileFailure2327:
+    @patch("audit_core.phases.p5_dynamic_analysis.automated_test_prep.which")
+    @patch("audit_core.phases.p5_dynamic_analysis.automated_test_prep.run")
+    def test_rc124_is_a_timeout(self, mock_run, mock_which, tmp_path):
+        # runner.run converts a timeout into rc 124, and the only post-run check
+        # was `rc != 0 and totalTests == 0` → "compile-failed", so a suite that
+        # compiled fine and simply exceeded its budget was described as one that
+        # does not compile. (#2327)
+        (tmp_path / "foundry.toml").touch()
+        mock_which.return_value = True
+        mock_run.return_value = _completed(stdout="{partial", rc=124)
+        res = run_existing_test_suite(tmp_path, {})
+        assert res.status == "timeout"
+        assert "exceeded its" in res.skippedReason
+
+    @patch("audit_core.phases.p5_dynamic_analysis.automated_test_prep.which")
+    @patch("audit_core.phases.p5_dynamic_analysis.automated_test_prep.run")
+    def test_real_compile_failure_is_still_compile_failed(
+            self, mock_run, mock_which, tmp_path):
+        (tmp_path / "foundry.toml").touch()
+        mock_which.return_value = True
+        mock_run.return_value = _completed(stderr="Compiler run failed", rc=1)
+        res = run_existing_test_suite(tmp_path, {})
+        assert res.status == "compile-failed"
+        assert res.skippedReason
+
+
+class TestErc4626ScaffoldIsWireable2279:
+    def test_scaffold_carries_a_setup_and_a_todo(self):
+        # Left at address(0) with no setUp, the first high-level call in every
+        # test reverts on the extcodesize check, so the differential lane
+        # produced reverts instead of a rounding-direction check — with nothing
+        # telling the reviewer to wire it. (#2279)
+        code = generate_erc4626_scaffold("Vault")
+        assert "function setUp() public" in code
+        assert "TODO(auditor)" in code
+        assert "wire vault/token addresses first" in code
+
+    def test_supplied_addresses_are_still_used(self):
+        code = generate_erc4626_scaffold("Vault", "0xAAA", "0xBBB")
+        assert "IERC4626(0xAAA)" in code
+        assert "IERC20(0xBBB)" in code
+
+
+class TestBoaUsesForkMode2280:
+    def test_scaffold_forks_rather_than_going_live(self):
+        # `boa.set_network_env(url)` puts boa in LIVE-network mode, where a
+        # state-changing property test attempts a real transaction instead of
+        # simulating against forked state. (#2280)
+        code = generate_boa_fork_scaffold(
+            [{"name": "Vault", "address": "0xabc", "chainId": 1}])
+        assert "boa.fork(FORK_URL)" in code
+        assert "boa.set_network_env(FORK_URL)" not in code
+
+
+class TestErc4626TargetsFromAttackSurface2281:
+    def test_per_contract_targets_come_from_attack_surface(self):
+        # The per-contract ERC list lives on attack-surface.json under
+        # `attackSurface`, not on the fingerprint (#1119), so the per-contract
+        # branch never fired and the scaffold was always named after
+        # fingerprint["category"] or the literal "Vault". (#2281)
+        fingerprint = {"ercsDetected": [], "category": "lending"}
+        surface = {"attackSurface": [
+            {"name": "YieldVault", "ercsDetected": ["ERC-4626"]},
+            {"name": "Router", "ercsDetected": ["ERC-20"]},
+        ]}
+        assert _extract_erc4626_targets(fingerprint, surface) == ["YieldVault"]
+
+    def test_legacy_fingerprint_shape_is_still_honoured(self):
+        fingerprint = {"topRiskContracts": [
+            {"name": "OldVault", "ercsDetected": ["ERC4626"]}]}
+        assert _extract_erc4626_targets(fingerprint) == ["OldVault"]

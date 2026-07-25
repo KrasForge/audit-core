@@ -2619,8 +2619,16 @@ class ExistingSuiteResults:
     # Run health, distinct from the pass/fail outcome. "ok" = the suite executed
     # and produced parseable results (even if some tests failed — those live in
     # ``failed``); "compile-failed" = the build/test tool errored and yielded no
-    # results, so 0 failed must NOT be read as a clean baseline. (#1123)
+    # results, so 0 failed must NOT be read as a clean baseline (#1123);
+    # "not-run" = the suite was never executed (--skip-tools, no runner binary,
+    # unsupported/undetected framework) — 0/0/0 with status "ok" was
+    # indistinguishable from a genuinely passing empty suite (#2244);
+    # "timeout" = the suite compiled and started but exceeded its budget, which
+    # was previously mislabelled "compile-failed" (#2327).
     status: str = "ok"
+    #: Why the suite did not produce a verdict, when ``status`` is not "ok".
+    #: Empty for a real run. (#2244)
+    skippedReason: str = ""
 
 
 @dataclass

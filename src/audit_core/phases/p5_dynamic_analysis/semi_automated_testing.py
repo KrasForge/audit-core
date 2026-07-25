@@ -1684,10 +1684,24 @@ def _finalise_agg(
     test_prep: dict,
     run_coverages: list[float] | None = None,
 ) -> dict:
-    """Merge existing suite stats and the coverage delta into ``agg``."""
+    """Merge existing suite stats and the coverage delta into ``agg``.
+
+    A 5A suite that never executed (``status`` other than "ok"/"errored" —
+    ``--skip-tools``, no runner binary, unsupported framework, a compile failure
+    or a timeout) carries 0/0 counts that are *unknown*, not a clean baseline.
+    Carrying its status forward stops ``existingSuitePassed=0,
+    existingSuiteFailed=0`` reading downstream as an established green
+    baseline. (#2244)
+    """
     existing = test_prep.get("existingSuiteResults") or {}
     agg["existingSuitePassed"] = existing.get("passed", 0)
     agg["existingSuiteFailed"] = existing.get("failed", 0)
+    status = str(existing.get("status") or "ok")
+    agg["existingSuiteStatus"] = status
+    if status not in ("ok", "errored"):
+        agg["existingSuiteSkippedReason"] = str(
+            existing.get("skippedReason")
+            or f"the project's own suite did not run ({status})")
     agg["coverageDelta"] = _compute_coverage_delta(existing, run_coverages or [])
     return agg
 
