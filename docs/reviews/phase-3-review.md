@@ -1,201 +1,271 @@
 # Phase 3 (automated triage) — comprehensive review
 
-Review of `src/audit_core/phases/p3_automated_triage/` (88 modules, ~32k LOC) plus
-its registration wiring, skills, tests and artifacts.
+Complete review of `src/audit_core/phases/p3_automated_triage/` (88 modules,
+~32k LOC) plus its registration wiring, skills, commands, docs, tests and
+artifacts.
 
-**Baseline:** full test suite green — 13,412 passed, 32 skipped (`python -m pytest tests/`).
-Every defect below is therefore a *gap in coverage*, not a failing test.
+**Baseline:** full suite green — 13,412 passed, 32 skipped. Every defect below is
+therefore a *gap in coverage*, not a failing test.
 
----
-
-## 1. Coverage of this review
-
-Reviewed by a 29-agent fleet plus direct verification. The fleet exhausted its
-session budget partway, so coverage is uneven and is stated honestly here.
-
-| Area | Files | Reviewed | Findings verified |
-|---|---|---|---|
-| bytecode_evm_analysis | 1 | ✅ | inventory only |
-| standard_static_analyzers | 1 | ✅ | inventory only |
-| cross_referencing / correlation / known_exploit | 3 | ✅ | inventory only |
-| coverage_analysis / viz / benchmark | 4 | ✅ | inventory only |
-| taint / reentrancy / signature_replay / effect / conservation | 6 | ✅ | ✅ partly |
-| triage_workflow / triage_output / fp_classification | 3 | ✅ | ✅ |
-| patterns substrate (`_solparse`, `p3_facts`, `scan_all`, …) | 8 | ✅ | ✅ |
-| oracle / rounding / slippage / mev / vault / accrual | 7 | ✅ | ✅ partly |
-| lowlevel / encoding / storage / gas | 10 | ✅ | inventory only |
-| crypto / randomness / transient / l2 / bridge / intent | 9 | ✅ | ✅ partly |
-| account abstraction | 9 | ✅ | ✅ partly |
-| **tokens (erc20/2771/3009/permit/nft/checkpoint/…)** | 10 | ❌ not reached | — |
-| **access / proxy / validation / governance / pause / hook** | 8 | ❌ not reached | — |
-| **hygiene (pragma/identifier/unicode/arithmetic/…)** | 8 | ❌ not reached | — |
-| registration & CLI↔MCP parity | — | ✅ (direct) | ✅ |
-| **skills / checklists / docs** | — | ❌ not reached | — |
-| **test-coverage audit** | — | ❌ not reached | — |
-| **artifacts / models / schema** | — | ❌ not reached | — |
-
-The three unreached *code* batches are still partially covered by the
-zero-false-positive sweep in §2.1, which exercises all 60 aggregate detectors.
-
-`docs/reviews/phase-3-raw-findings.json` holds all **89 raw agent findings**.
-Only the ones marked verified below were reproduced; **the rest are unverified
-leads** — the adversarial verification stage never ran.
+**Totals:** 132 confirmed findings (77 verified from the first pass, 55 new),
+1 refuted. Full machine-readable inventory: `phase-3-findings.json`
+(consolidated) and `phase-3-raw-findings.json` (first-pass raw).
 
 ---
 
-## 2. Verified findings
+## 1. Coverage — complete
 
-### 2.1 HIGH — the zero-false-positive floor is broken
+All 18 planned areas were reviewed across two agent fleets (42 agents,
+~3.9M tokens) plus direct verification.
+
+| Area | Files | Status |
+|---|---|---|
+| bytecode_evm_analysis | 1 | ✅ reviewed + verified |
+| standard_static_analyzers | 1 | ✅ reviewed + verified |
+| cross_referencing / correlation / known_exploit | 3 | ✅ reviewed + verified |
+| coverage_analysis / viz / benchmark | 4 | ✅ reviewed + verified |
+| taint / reentrancy / signature_replay / effect / conservation | 6 | ✅ reviewed + verified |
+| triage_workflow / triage_output / fp_classification | 3 | ✅ reviewed + verified |
+| patterns substrate (`_solparse`, `p3_facts`, `scan_all`, …) | 8 | ✅ reviewed + verified |
+| oracle / rounding / slippage / mev / vault / accrual | 7 | ✅ reviewed + verified |
+| lowlevel / encoding / storage / gas | 10 | ✅ reviewed + verified |
+| crypto / randomness / transient / l2 / bridge / intent | 9 | ✅ reviewed + verified |
+| account abstraction | 9 | ✅ reviewed + verified |
+| tokens (erc20/2771/3009/permit/nft/checkpoint/…) | 10 | ✅ reviewed |
+| access / proxy / validation / governance / pause / hook | 8 | ✅ reviewed |
+| hygiene (pragma/identifier/unicode/arithmetic/…) | 8 | ✅ reviewed |
+| registration & CLI↔MCP parity | — | ✅ direct |
+| skills / checklists / commands / docs | — | ✅ reviewed |
+| test-coverage audit | — | ✅ reviewed |
+| artifacts / models / schema | — | ✅ reviewed |
+
+**Verification status.** The 78 first-pass findings went through a dedicated
+adversarial verify stage: 77 confirmed, 1 refuted as a duplicate. Verifiers
+recalibrated severity sharply downward (final: 2 high / 37 medium / 38 low), so
+they were doing real work rather than rubber-stamping. The 55 findings from the
+final six areas did **not** get a separate verify pass; each carries agent-run
+evidence, and the highest-impact ones were re-verified directly (§2).
+
+---
+
+## 2. The headline: the zero-false-positive floor is broken
 
 `scan_all` is documented as "a curated zero-false-positive vulnerability sweep",
-and `tests/test_evm_precision.py` asserts zero findings on clean contracts. Run
-against five *textbook-clean, canonical* contracts, **7 of 60 detectors fire 10
-findings, 5 of them HIGH**:
+and `tests/test_evm_precision.py` runs it over `tests/evm_clean.py::CLEAN` and
+asserts **zero** findings.
+
+Against a 15-contract corpus of textbook-clean canonical code
+(`phase-3-clean-corpus.py`, written in `CLEAN`'s format so it can be dropped
+straight in): **9 of 60 registered passes fire 15 findings, 7 of them HIGH.**
+Counting every corpus tested, **at least 14 distinct detectors** fire on clean
+code.
+
+### Verified directly
 
 | Detector | Sev | Fires on | Root cause |
 |---|---|---|---|
-| `signature-scan` | high ×2 | OpenZeppelin-style `ERC20Permit.permit` | `_NONCE_RE = r"\bnonce"` — `\b` fails after `_`, so `_nonces` / `_useNonce` / `userNonce` never match → `missing-nonce`. Separately `_hashTypedDataV4` is matched by neither `_CHAINID_RE` nor `_DS_REBUILD_RE` → `missing-chainid`. |
-| `encoding-scan` | high ×2 | canonical OZ `EIP712` domain separator | `eip712-dynamic-member-unhashed` reads `string name` / `string version` from the *type string* while OZ passes pre-hashed `_hashedName` / `_hashedVersion`. |
-| `transient-scan` | high ×2 | Uniswap V4 `Lock.sol` | a transient clear is recognised only when the literal argument is `"0"`; the Yul `false` reads as a *set*. Replacing `false` with `0` drops it to 0 findings. |
-| `randomness-scan` | high | OZ EIP-712 `_buildDomainSeparator` | `keccak256(… block.chainid …)` is read as block-derived entropy → `weak-randomness`. |
-| `l2-scan` | high | plain L1 OTC escrow | `l2-alias-check-missing` has no `has_l2_context` gate and matches any identifier containing `counterpart`, so `msg.sender == counterparty` fires. |
-| `async-vault-scan` | high ×2 | canonical ERC-7540 vault | reset regexes can't match a two-key mapping (`claimable[requestId][controller] = 0`) → `double-claim` + `unauthorized-controller`. |
+| `signature-scan` | high ×2 | OZ-style `ERC20Permit.permit` | `_NONCE_RE = r"\bnonce"` — `\b` fails after `_`, so `_nonces` / `_useNonce` never match → `missing-nonce`. Separately `_hashTypedDataV4` is matched by neither `_CHAINID_RE` nor `_DS_REBUILD_RE` → `missing-chainid`. |
+| `nft-scan` | high | **plain ERC-20 vault, no NFT code at all** | `_SAFE_HOOK_RE` treats every `safeTransferFrom(` as an ERC-721 receiver hook, so `SafeERC20.safeTransferFrom` in a pull-then-credit deposit → `erc721-safemint-reentrancy`. No NFT scope gate exists. |
+| `access-scan` | high | OZ v5 `AccessManaged`, solady/solmate `Auth` | `_AUTH_GUARD_RE` is a closed `only*` whitelist; `restricted` and `requiresAuth` read as unguarded → `unprotected-setter`. (`onlyOwner` control is clean.) |
+| `encoding-scan` | high ×2 | canonical OZ `EIP712` | `eip712-dynamic-member-unhashed` reads `string name`/`string version` from the *type string* while OZ passes pre-hashed `_hashedName`/`_hashedVersion`. |
+| `encoding-scan` | medium | canonical EIP-712 digest | `encodepacked-collision` on `abi.encodePacked("\x19\x01", domainSeparator, structHash)` — all operands fixed-length. |
+| `transient-scan` | high ×2 | Uniswap V4 `Lock.sol` | a clear is recognised only as the literal `"0"`; the Yul `false` reads as a *set*. Substituting `0` → 0 findings. |
+| `randomness-scan` | high | OZ EIP-712 `_buildDomainSeparator` | `keccak256(… block.chainid …)` read as block-derived entropy. |
+| `async-vault-scan` | high | canonical ERC-7540 vault | reset regexes cannot match a two-key mapping (`claimable[requestId][controller] = 0`). |
+| `l2-scan` | high | plain L1 OTC escrow | `l2-alias-check-missing` has no `has_l2_context` gate and matches any identifier containing `counterpart`. |
+| `oracle-guard-scan` | medium + low | textbook Chainlink consumer | fires despite the contract validating `answer > 0`, staleness *and* `answeredInRound >= roundId`; `missing-sequencer-uptime` fires on a non-L2 contract. |
 | `rounding-scan` | medium | EIP-4626 `convertToShares` | `convertToShares` is in `_PROTOCOL_CREDIT`, so the spec-*mandated* round-down is reported as "the caller underpays". |
-| `identifier-scan` | medium ×2 | constructor param shadowing an immutable | advisory noise |
-| `validation-scan` | medium | `Ownable(address initialOwner)` | advisory noise |
-| `stuck-value-scan` | medium | escrow crediting `deposits` | advisory noise |
+| `validation-scan` | medium ×3 | OZ `Ownable`, UUPS `initialize`, flash borrower | `missing-zero-address-check` on every constructor/initializer address arg. |
+| `identifier-scan` | medium | constructor param shadowing an immutable | a constructor param cannot corrupt state the way a setter's can. |
+| `stuck-value-scan` | medium | escrow crediting `deposits` | outflow analysis is per-file (see §4). |
+
+### Agent-verified, same "guard is one call away" root cause
+
+A recurring structural defect: several detectors search only the entry point's
+own body, so a canonical reference implementation that delegates to a helper is
+flagged.
+
+- `permit-scan` → 4× HIGH on Uniswap's own `SignatureTransfer.sol` (nonce
+  consumed in the private `_permitTransferFrom`); 2× on `AllowanceTransfer.permit`.
+- `erc3009-scan` → 4× on Circle's `FiatTokenV2` (**USDC**).
+- `xerc20-scan` → the defi-wonderland ERC-7281 reference implementation.
+- `checkpoint-scan` → OZ v5 `Votes.sol`, the canonical ERC-5805 base.
+- `erc2771-scan` → OZ v5.x `ERC2771Context` (guard compares against a variable,
+  `_LENGTH_GUARD_RE` only accepts a numeric literal).
+- `governance-scan` → OZ Governor v5 `_executeOperations`.
+- `nft-scan` → all four OZ v5 `ERC1155` batch entry points.
+- `restaking-scan` → Lido `WstETH.sol`.
 
 **The assertion in `test_evm_precision.py` is correct; the corpus is too narrow.**
-`tests/evm_clean.py` holds 21 clean contracts but none of these shapes: OZ EIP-712,
-EIP-1153 transient locks, ERC-4626 conversion, ERC-7540 two-key request mappings,
-or ERC-2612 permits using `_useNonce`.
+The test-coverage audit independently found its `REQUIRED ∪ UNEXERCISED`
+bookkeeping accounts for only **33 of the 60** `_PASSES` detectors, with no test
+asserting the two sets partition `registered_tools()` — so 27 detectors are
+outside the floor's accounting entirely.
 
-Reproduce: run `scan_all.run_findings` over OZ `Ownable`, a `SafeERC20` escrow, an
-ERC-4626 `convertToShares`/`convertToAssets` pair, the OZ EIP-712 domain separator,
-and the V4 `Lock` library.
-
-**Fix direction:** add these five shapes to `tests/evm_clean.py::CLEAN` (which will
-turn the precision test red), then repair each detector.
-
-### 2.2 HIGH — the `degraded` flag is destroyed before it reaches `triage.json`
-
-`Triage.degraded` exists precisely to distinguish "the scanners found nothing"
-from "the scanners never ran" (#1279). `triage_workflow.py:734` sets it correctly:
-
-```python
-degraded=_static_analysis_degraded(static_analysis) and not deduped,
-```
-
-But both downstream stages rebuild the `Triage` field-by-field **without passing
-`degraded=`**, so it silently resets to its `False` default:
-
-- `fp_classification.py:706` (phase 3.2.3)
-- `triage_output.py:369` (phase 3.2.4)
-
-Verified: `Triage(degraded=True)` → rebuilt → `degraded == False`.
-Neither file contains the string `degraded=` at all.
-
-**Consequence:** an audit where every analyzer binary was missing ships
-`triage.json` with `degraded: false` — indistinguishable from a clean codebase.
-This defeats the guarantee the flag was added for.
-
-**Fix:** thread `degraded=triage.get("degraded", False)` / `degraded=degraded_in`
-through both reconstructions, and add a test asserting the flag survives 3.2.1 →
-3.2.4.
-
-### 2.3 MEDIUM — `conservation_scan` and `effect_scan` are unreachable
-
-Both expose `scan_findings` / `build_run` / `fold_into_static_analysis` but have
-**no `scan_repo`**, and appear in none of `scan_all._PASSES`, `cli._SCAN_SPECS`, or
-`mcp_server._SCAN_TOOL_SPECS`. Confirmed: `conservation-scan` and `effect-scan` are
-not among the 345 registered CLI subcommands.
-
-`tests/test_scan_all.py::_INTENTIONALLY_UNREGISTERED` describes them as "opt-in
-standalone, folded into static-analysis via `fold_into_static_analysis`" — but
-**no opt-in path exists.** The only way to run either is a direct Python import.
-The other five allowlisted exclusions (`vyper_scan`, `code_hygiene_scan`,
-`process_defect_scan`, `pause_coverage_scan`, `spec_conformance_scan`) *do* all
-have CLI entry points, so these two are the outliers, not the pattern.
-
-**Fix:** give each a `scan_repo` and a `_SCAN_SPECS` + `_SCAN_TOOL_SPECS` row, or
-state in the allowlist comment that they are library-only.
-
-Related, also verified: both hardcode `file=""` on every emitted finding even
-though `parse_sources` carries the source path — so findings are unlocatable and
-collapse together across a multi-file repo.
-
-### 2.4 LOW — `p3_facts.func_bodies` truncates at a `}` inside a string literal
-
-```
-raw source   → f's body captured as 2 lines (truncated at the `}` in "}")
-stripped src → f's body captured as 4 lines (correct)
-```
-
-Latent, not live: all 12 current adopters call `strip_noncode` first. But the
-docstring states no precondition, and `account_sig_scan` passes
-`strip_noncode(raw, strings=False)`, which *preserves* string literals.
-
-**Fix:** document the precondition, or make `func_bodies` skip string spans itself.
-
-### 2.5 INFO — the `p3_facts` migration is half-finished
-
-`p3_facts` bills itself as "the single p3 fact base" so "a parsing fix lands in one
-place". In practice 12 detectors import it and **12 still carry their own local
-`_func_bodies`** — so a fix to the shared extractor reaches only half the phase.
+**Fix order:** adopt `phase-3-clean-corpus.py` into `tests/evm_clean.py` (this
+turns the precision test red), assert the partition, then repair each detector.
 
 ---
 
-## 3. Verified as clean
+## 3. Correctness defects outside the floor
 
-- **MCP factory contract holds.** Running the exact factory sequence
-  `mod.fold_into_static_analysis(None, mod.scan_repo(repo))` against all **63**
-  MCP-registered scans: zero failures.
-- **CLI↔MCP parity holds.** `rounding_scan` and `scan_all` look MCP-only by module
-  name but have explicit non-uniform CLI handlers (`rounding-scan`, `scan-all`).
-- **No duplicate** CLI subcommands, fold labels, or `_PASSES` run-tool names.
-- **`_solparse.strip_noncode`** is length-preserving and EOF-tolerant as documented;
-  line-number fidelity is intact.
+### 3.1 `Triage.degraded` is destroyed before it reaches `triage.json` (high)
+
+`triage_workflow.py:734` sets it; `fp_classification.py:706` (3.2.3) and
+`triage_output.py:369` (3.2.4) each rebuild the `Triage` **without passing
+`degraded=`**, so it resets to `False`. Neither file contains the string
+`degraded=`. Verified: `Triage(degraded=True)` → rebuilt → `False`.
+
+An audit where every analyzer binary was missing ships `triage.json` with
+`degraded: false` — indistinguishable from a clean codebase, defeating the exact
+guarantee the flag exists for. `render.py:1480` independently drops the same
+flag plus `StaticAnalysisRun.status`/`error`, so the Markdown renders identically
+too.
+
+### 3.2 Mappings are invisible to the semantics layer (high)
+
+`frontend.py:294` `_parse_state_vars` skips every line starting with `mapping(`.
+Verified: for a contract with `mapping(address => uint256) balances` and
+`uint256 total`, `state_vars` parses as `['total']` only.
+
+Consequence: `conservation_scan` reports bogus `inflation` whenever a debit is
+written to a mapping, and `effect_scan` misses the flagship CEI violation
+`balances[msg.sender] -= amt` after an external call — the single most important
+case each is meant to catch.
+
+### 3.3 `vyper_scan` silently gathers nothing under common paths (high)
+
+`vyper_scan.py:145` intersects `_SKIP_DIRS` with the **absolute** `p.parts`
+instead of the repo-relative parts. Verified empirically:
+
+```
+checkout under .../clean/myrepo -> 1 .vy source gathered
+checkout under .../test/myrepo  -> 0 .vy sources gathered
+```
+
+Any checkout whose *ancestor* path contains `test`, `tests`, `lib`, `libs`, `out`,
+`cache`, `artifacts`, `vendor`, `venv`, `.venv`, `node_modules` or `.git` yields
+zero Vyper sources — a silent total skip, not an error.
+
+### 3.4 Five aggregate detectors never strip comments/strings (high)
+
+Verified by scanning all 60 `_PASSES` modules for `strip_noncode`:
+
+```
+['unicode-scan', 'identifier-scan', 'token-scan', 'signature-scan', 'hook-scan']
+```
+
+`unicode-scan` is legitimate — it must see raw bytes to find Trojan-Source
+controls. The other four match commented-out declarations and string literals as
+live code, in both directions (false positives *and* false negatives when a
+brace inside a literal unbalances the parse).
+
+### 3.5 `conservation_scan` / `effect_scan` are unreachable (medium)
+
+Neither has `scan_repo`; neither appears in `scan_all._PASSES`,
+`cli._SCAN_SPECS` or `mcp_server._SCAN_TOOL_SPECS`. Confirmed:
+`conservation-scan` and `effect-scan` are not among the 345 registered CLI
+subcommands. `tests/test_scan_all.py::_INTENTIONALLY_UNREGISTERED` describes them
+as "opt-in standalone" — **no opt-in path exists.** The other five allowlisted
+exclusions all do have CLI entry points. Both also hardcode `file=""` on every
+finding, so results are unlocatable and collapse across a multi-file repo.
+
+### 3.6 `p3_facts` substrate (low / info)
+
+`func_bodies` truncates a body at a `}` inside a string literal (verified: 2
+lines captured instead of 4). Latent — all 12 adopters strip first — but the
+docstring states no precondition and `account_sig_scan` passes
+`strip_noncode(raw, strings=False)`, which preserves literals. The migration is
+also half-done: 12 detectors import the shared extractor, 12 still carry local
+`_func_bodies` copies, against a docstring promising fixes land in one place.
+
+---
+
+## 4. Systemic patterns worth fixing once
+
+Four root causes account for a large share of the 132 findings:
+
+1. **Body-local analysis.** A detector examines only the entry point's own body,
+   so any reference implementation that delegates to a helper is flagged (§2).
+   Fixing this once — follow one call depth within the file — clears ~8 HIGH FPs.
+2. **Per-file analysis.** `stuck_value_scan` builds a fresh Datalog engine per
+   source file, so an outflow in another file is invisible.
+3. **`fingerprint["framework"]` is a key nothing writes.** It silently disables
+   the entire Soroban/Rust branch of `coverage_analysis` and
+   `viz_arch_extraction`, and the whole `_SOROBAN_STATIC_FP_RULES` table in
+   `fp_classification`. Sibling instances: `fingerprint["sourceFiles"]`,
+   `chainChecks` (lives on environment.json), `lifecycle`.
+4. **Regex over raw source.** §3.4, plus `spec_conformance_scan` matching
+   function declarations against raw lines.
+
+---
+
+## 5. Docs, skills and tests
+
+- **Detector count is stated five different ways** across README / CLAUDE.md /
+  docs / commands (58, ~58, 63, ~54, ~53); none matches the live **66**.
+- **`scan_all` completeness claim is wrong**: the p3-triage skill asserts it runs
+  every checklist detector, but 6 of 66 are deliberately excluded.
+- **The subphase skills are unusable as written**: all three instruct
+  `set_phase("p3-scan:<group>")` then `scan_all`, but `scan_all` is gated to `p3`
+  and is not visible under any `p3-scan:*` phase.
+- **Sub-group drift**: `tba-scan` and `erc2771-scan` are documented `p3-scan:aa`
+  but gated elsewhere; `taint_scan` is listed in the `p3` table but gated
+  `p3-scan:core`; `docs/phases.md` lists 4 of the 6 real exclusions.
+- **Test gaps**: nine registered detectors have a `scan_repo` shell no test ever
+  executes; six public functions in `bytecode_evm_analysis.py` (142 statements)
+  are never executed and never named in a test; the only guard for the
+  imperative-shell half of the core/shell contract is vacuous.
+- **`validate.py` has no Phase-3 rules at all** — `static-analysis.json` and
+  `triage.json` get only the top-level JSON-category check, so an empty `file`,
+  `line: 0`, or an arbitrary severity string all pass validation.
+
+---
+
+## 6. Verified clean
+
+- **MCP factory contract holds** for all 63 registered scans — running
+  `mod.fold_into_static_analysis(None, mod.scan_repo(repo))` gives zero failures.
+- **CLI↔MCP parity holds** (`rounding_scan`/`scan_all` have explicit non-uniform
+  CLI handlers).
+- **No duplicate** subcommands, fold labels, or `_PASSES` run-tool names.
+- **`_solparse.strip_noncode`** is length-preserving and EOF-tolerant as
+  documented; line-number fidelity is intact.
 - **`scan_all` per-pass isolation** works — one failing pass degrades to an empty
   run without sinking the aggregate.
+- **`bytecode_evm_analysis` opcode tables** are correct against the current EVM
+  set (PUSH0 `0x5f`, MCOPY `0x5e`, TLOAD/TSTORE `0x5c`/`0x5d`, BLOBHASH `0x49`,
+  BLOBBASEFEE `0x4a`), and PUSH-immediate handling never mistakes a data byte for
+  a JUMPDEST — checked against real solc 0.8.26 output.
+- **`standard_static_analyzers` severity normalisation** routes every wrapper
+  through `_normalize_severity` with `rawSeverity` preserved, and every wrapper is
+  `which()`-guarded.
 
 ---
 
-## 4. Unverified leads
+## 7. Refuted
 
-`docs/reviews/phase-3-raw-findings.json` — 89 findings across 11 areas, including
-~19 more rated high by the reporting agent. Notable unverified claims worth
-triaging first:
-
-- `standard_static_analyzers.py:1420` — `_RE_FUNC_SIG` nested-quantifier
-  catastrophic backtracking on bodiless declarations (abstract contracts).
-- `standard_static_analyzers.py:1462` — `_strip_comments` is not string-literal
-  aware, unbalancing braces and dropping whole contracts from reentrancy analysis.
-- `correlation_rules.py:85` — `_files_of` reads keys `threat-model.json` never
-  contains, making the whole `in_threat_scope` half of `correlation.dl` dead.
-- `cross_referencing.py:383` — `is_zero_coverage` raises `TypeError` on a
-  dict-shaped entry.
-- `coverage_analysis.py:912` / `viz_arch_extraction.py:335` — Soroban/Rust branches
-  unreachable because `fingerprint["framework"]` is a key nothing writes.
-- `fp_classification.py:635` — blanket static FP rules applied with no severity
-  gate, dismissing Medium findings 3.2.1 deliberately kept.
-- `reentrancy_pass.py:205` — cross-function reentrancy on `.call` dropped in the
-  graph-backed (default) path.
-- `slippage_scan.py:275` — shared `seen` set mutated during unordered set
-  iteration makes `spoofable-slippage` order-dependent across processes.
-
-One claim was **refuted**: `rounding_scan.py:163` "previewWithdraw direction is
-inverted" — neither the round-up nor the round-down variant produces any finding,
-and the named `_CALLER_PAYOUT` constant does not exist.
+- `rounding_scan.py:163` "previewWithdraw direction inverted" — neither the
+  round-up nor the round-down variant produces any finding, and the named
+  `_CALLER_PAYOUT` constant does not exist.
+- `effect_scan.py:67` `file=""` — real, but a duplicate of §3.5.
 
 ---
 
-## 5. Recommended order of work
+## 8. Recommended order
 
-1. Add the five clean shapes to `tests/evm_clean.py`, then fix the 5 HIGH
-   false positives in §2.1 — they are what an auditor sees on real client code.
-2. Thread `degraded` through 3.2.3/3.2.4 (§2.2) and pin it with a test.
-3. Triage the unverified high leads in §4, starting with the two
-   `standard_static_analyzers` regex defects.
-4. Resolve the `conservation_scan` / `effect_scan` registration gap (§2.3).
-5. Complete the review of the three unreached batches (tokens, access, hygiene)
-   and the four cross-cutting areas (skills, tests, artifacts, docs).
+1. Adopt `phase-3-clean-corpus.py` into `tests/evm_clean.py`; assert
+   `REQUIRED ∪ UNEXERCISED == registered_tools()`. This makes the floor honest and
+   turns the precision test red.
+2. Fix the body-local analysis pattern once (§4.1) — clears ~8 HIGH FPs across
+   permit / erc3009 / xerc20 / checkpoint / erc2771 / governance / nft.
+3. Fix the individually-rooted HIGH FPs: `nft-scan` scope gate, `access-scan`
+   guard whitelist, `signature-scan` `\bnonce`, `transient-scan` `false`,
+   `randomness-scan` chainid, `async-vault-scan` two-key mappings, `l2-scan` gate.
+4. Thread `degraded` through 3.2.3 / 3.2.4 and the renderer (§3.1); pin with a test.
+5. Parse mappings in `frontend._parse_state_vars` (§3.2) — unblocks both
+   semantics-track passes.
+6. Fix `vyper_scan` path handling (§3.3) and add `strip_noncode` to the four
+   detectors that need it (§3.4).
+7. Reconcile the counts and subphase-skill instructions (§5); add Phase-3 rules
+   to `validate.py`.
