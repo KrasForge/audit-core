@@ -82,6 +82,21 @@ def _parse_json_arg(raw: str | None, label: str) -> object | None:
         return None
 
 
+def _json_list_arg(raw: str | None, label: str) -> list | None:
+    """Parse an inline-JSON CLI argument that must be a list.
+
+    A scalar or malformed value degrades to "not supplied" (the phase keeps its
+    default) rather than being iterated character-by-character. (#2844)
+    """
+    parsed = _parse_json_arg(raw, label)
+    if parsed is None:
+        return None
+    if not isinstance(parsed, list):
+        print(f"warning: --{label} must be a JSON list; ignoring", file=sys.stderr)
+        return None
+    return parsed
+
+
 def _emit(path: Path, data: dict, *, markdown: bool = False) -> None:
     """Write JSON artifact to *path* and optionally a Markdown sibling."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -6087,6 +6102,9 @@ def _cmd_scope_signoff(args: argparse.Namespace) -> None:
         None, "scope-conflicts.json",
     )
 
+    # The three 0C.2 manual levers were reachable only from Python: the phase
+    # has always accepted them, but nothing registered them, so an auditor could
+    # not record what the client actually agreed to. (#2844)
     result = run_manual_scoping(
         repo, scope,
         conflicts=conflicts,
@@ -6094,6 +6112,10 @@ def _cmd_scope_signoff(args: argparse.Namespace) -> None:
         auditor=args.auditor or "",
         date=args.date or "",
         commit=args.commit or "",
+        agreed_in_scope=_json_list_arg(args.agreed_in_scope, "agreed-in-scope"),
+        assumptions=_json_list_arg(args.assumptions, "assumptions"),
+        out_of_scope_acks=_json_list_arg(
+            args.out_of_scope_acks, "out-of-scope-acks"),
         output_dir=p0_dir,
     )
 
@@ -9500,6 +9522,23 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_sso.add_argument("--auditor", type=str, default=None)
     p_sso.add_argument("--date", type=str, default=None)
     p_sso.add_argument("--commit", type=str, default=None)
+    # The 0C.2 manual levers — what the client actually agreed to, as inline
+    # JSON. Without these the sign-off could only ever record the auto-derived
+    # scope, so a negotiated carve-out never reached the record. (#2844)
+    p_sso.add_argument(
+        "--agreed-in-scope", type=str, default=None,
+        help='JSON list of the agreed in-scope paths (e.g. \'["src/Vault.sol"]\'); '
+             "defaults to the auto-derived scope",
+    )
+    p_sso.add_argument(
+        "--assumptions", type=str, default=None,
+        help="JSON list of the assumptions the sign-off rests on",
+    )
+    p_sso.add_argument(
+        "--out-of-scope-acks", type=str, default=None,
+        help="JSON list of out-of-scope acknowledgements "
+             '(e.g. \'[{"item": "oracle", "reason": "third-party"}]\')',
+    )
     p_sso.add_argument(
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",

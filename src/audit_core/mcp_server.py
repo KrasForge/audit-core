@@ -96,6 +96,23 @@ def _load_json_file(path: Path) -> dict:
     return {}
 
 
+def _json_list_param(raw: str | None) -> list | None:
+    """Parse a JSON-string tool parameter that must be a list.
+
+    An agent hands structured levers across the MCP boundary as JSON strings.
+    Malformed JSON — or a scalar where a list is required — degrades to "not
+    supplied" (the phase then keeps its default) rather than raising out of the
+    tool or being iterated character-by-character. (#2844)
+    """
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    return parsed if isinstance(parsed, list) else None
+
+
 def _upstream(output_dir: Path, phase_dir: str, name: str) -> dict:
     return _load_json_file(output_dir / phase_dir / name)
 
@@ -5151,9 +5168,19 @@ async def scope_signoff(
     auditor: str = "",
     date: str = "",
     commit: str = "",
+    agreed_in_scope: str | None = None,
+    assumptions: str | None = None,
+    out_of_scope_acks: str | None = None,
     ctx: Context | None = None,
 ) -> dict:
-    """Phase 0C — Client scope sign-off record: agreed in-scope set, out-of-scope acknowledgements."""
+    """Phase 0C — Client scope sign-off record: agreed in-scope set, out-of-scope acknowledgements.
+
+    ``agreed_in_scope`` / ``assumptions`` / ``out_of_scope_acks`` are JSON
+    strings mirroring the CLI's ``--agreed-in-scope`` / ``--assumptions`` /
+    ``--out-of-scope-acks``. The phase has always accepted them but neither
+    interface registered them, so a negotiated carve-out could not reach the
+    record. (#2844)
+    """
     from audit_core.phases.p0_scoping.manual_scoping import run_manual_scoping
 
     r, o = _resolve(repo, output_dir)
@@ -5164,6 +5191,9 @@ async def scope_signoff(
         r, scope,
         conflicts=conflicts,
         client=client, auditor=auditor, date=date, commit=commit,
+        agreed_in_scope=_json_list_param(agreed_in_scope),
+        assumptions=_json_list_param(assumptions),
+        out_of_scope_acks=_json_list_param(out_of_scope_acks),
         output_dir=p0,
     )
     return await _write_and_return(p0 / "scope-signoff.json", result.to_dict(), ctx)

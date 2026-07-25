@@ -14,8 +14,10 @@ from pathlib import Path
 
 from audit_core.models import DocumentationReadiness
 from audit_core.phases.p0_scoping.intake_readiness import (
+    _has_diagram,
     _has_runnable_tests,
     _has_spec,
+    _has_threat_model,
     _locked_commit,
     _natspec_coverage,
     _read_text_safe,
@@ -254,3 +256,247 @@ def test_has_spec_ignores_top_level_readme(tmp_path: Path) -> None:
     _write(tmp_path / "README.md", "# Readme")
     _write(tmp_path / "CHANGELOG.md", "# Changes")
     assert _has_spec(tmp_path) is False
+
+
+# ── vendored dependency trees must not answer for the audited protocol ───────
+
+
+def test_has_spec_ignores_vendored_node_modules(tmp_path: Path) -> None:
+    # A repo whose only spec-shaped path is node_modules/jasmine/spec/x.js
+    # satisfied the (blocking, for a large in-scope list) spec gate, so intake
+    # reported "spec/whitepaper ✓" for a protocol that ships no spec. (#2632)
+    _write(tmp_path / "node_modules" / "jasmine" / "spec" / "x.js", "// dep")
+    _write(tmp_path / "README.md", "# Readme")
+    assert _has_spec(tmp_path) is False
+
+
+def test_has_threat_model_ignores_vendored_dependency_doc(tmp_path: Path) -> None:
+    # lib/openzeppelin-contracts/SECURITY.md mentioning "threat model" made the
+    # threat-model item pass, suppressing the class-36 row 36.3 finding that
+    # process_defect_scan.readiness_findings emits from it. (#2632)
+    _write(tmp_path / "lib" / "openzeppelin-contracts" / "SECURITY.md",
+           "Our threat model is documented upstream.")
+    assert _has_threat_model(tmp_path) is False
+
+
+def test_has_threat_model_still_sees_first_party_doc(tmp_path: Path) -> None:
+    # The audited tree's own threat model must keep counting. (#2632)
+    _write(tmp_path / "docs" / "threat-model.md", "# Threat Model\nSTRIDE")
+    assert _has_threat_model(tmp_path) is True
+
+
+def test_has_diagram_ignores_vendored_images(tmp_path: Path) -> None:
+    # A dependency's badge SVG is not the target's architecture diagram. (#2632)
+    _write(tmp_path / "node_modules" / "dep" / "docs" / "flow.svg", "<svg/>")
+    assert _has_diagram(tmp_path) is False
+
+
+# ── runnable tests in monorepo / sub-crate layouts ──────────────────────────
+
+
+def test_has_runnable_tests_soroban_subcrate_layout(tmp_path: Path) -> None:
+    # The standard Soroban multi-contract layout has no root Cargo.toml, so the
+    # root-only manifest probe failed the BLOCKING runnable-tests gate on a
+    # target where `cargo test` runs — spuriously blocking the engagement while
+    # scope_recon classified it as soroban. (#2850)
+    _write(tmp_path / "contracts" / "token" / "Cargo.toml",
+           "[dependencies]\nsoroban-sdk = \"21\"\n")
+    _write(tmp_path / "contracts" / "token" / "src" / "lib.rs",
+           "pub fn f() {}\n#[cfg(test)]\nmod t { #[test] fn a() {} }")
+    assert _has_runnable_tests(tmp_path) is True
+
+
+def test_has_runnable_tests_soroban_subcrate_integration_dir(tmp_path: Path) -> None:
+    # Same layout with a crate-local tests/ dir instead of an inline module.
+    # (#2850)
+    _write(tmp_path / "contracts" / "token" / "Cargo.toml", "[package]\n")
+    _write(tmp_path / "contracts" / "token" / "tests" / "it.rs", "#[test]\nfn a() {}")
+    assert _has_runnable_tests(tmp_path) is True
+
+
+def test_has_runnable_tests_evm_monorepo_package(tmp_path: Path) -> None:
+    # The same root-only assumption failed a monorepo whose Foundry package
+    # lives in contracts/. (#2850)
+    _write(tmp_path / "contracts" / "foundry.toml", "[profile.default]\n")
+    _write(tmp_path / "contracts" / "test" / "A.t.sol", "contract T {}")
+    assert _has_runnable_tests(tmp_path) is True
+
+
+def test_has_runnable_tests_vendored_suite_does_not_count(tmp_path: Path) -> None:
+    # A dependency's own test suite is not a runnable env for the target. (#2850)
+    _write(tmp_path / "foundry.toml", "[profile.default]\n")
+    _write(tmp_path / "lib" / "forge-std" / "test" / "Std.t.sol", "contract T {}")
+    assert _has_runnable_tests(tmp_path) is False
+
+
+# ── locked-commit: moving branch names are not pinned revisions ─────────────
+
+
+def test_locked_commit_moving_branch_names_are_not_tags() -> None:
+    # _TAG_RE was applied with .search(), so any ref ending in a number counted
+    # as a pinned tag: "audit-2024" (the common "audit the audit-2024 branch"
+    # form) passed the blocking locked-commit item — precisely the case the gate
+    # exists to catch. (#2856)
+    for branch in ("audit-2024", "feature/issue-123", "sprint-3", "release/v2",
+                   "hotfix-1", "chore/bump-openzeppelin-5", "2024-q1-branch"):
+        assert _locked_commit(
+            {"target": {"commit": "", "branch": branch}}) is False, branch
+
+
+def test_locked_commit_moving_ref_in_commit_field_is_not_a_tag() -> None:
+    # The same .search() laxity applied to the commit field. (#2856)
+    assert _locked_commit({"target": {"commit": "feature/issue-123"}}) is False
+    assert _locked_commit({"target": {"commit": "sprint-3"}}) is False
+
+
+def test_locked_commit_release_tags_still_count() -> None:
+    # Real release tags must keep pinning the revision. (#2856)
+    for ref in ("v2.0.0", "1.2.3", "release-1.0", "audit/v1.2", "v1.2.3-rc1"):
+        assert _locked_commit({"target": {"commit": ref}}) is True, ref
+        assert _locked_commit(
+            {"target": {"commit": "", "branch": ref}}) is True, ref
+
+
+# ── spec discovery beyond case-sensitive markdown ───────────────────────────
+
+
+def test_has_spec_finds_capitalised_pdf_whitepaper(tmp_path: Path) -> None:
+    # docs/Whitepaper.pdf was invisible: the globs were case-sensitive and the
+    # name match was markdown-only, so the blocking spec gate failed and intake
+    # stamped "do not start the clock" on a target that has a whitepaper.
+    # (#2859)
+    _write(tmp_path / "docs" / "Whitepaper.pdf", "%PDF-1.4")
+    assert _has_spec(tmp_path) is True
+
+
+def test_has_spec_finds_non_markdown_doc_formats(tmp_path: Path) -> None:
+    # Sphinx (.rst) and capitalised PDFs are specs too. (#2859)
+    for name in ("Specification.pdf", "Design.rst", "Protocol.adoc"):
+        repo = tmp_path / name.replace(".", "_")
+        _write(repo / "docs" / name, "spec body")
+        assert _has_spec(repo) is True, name
+
+
+def test_has_spec_still_ignores_non_spec_doc_names(tmp_path: Path) -> None:
+    # Widening the extension set must not widen what counts as a spec. (#2859)
+    _write(tmp_path / "docs" / "CONTRIBUTING.rst", "how to contribute")
+    _write(tmp_path / "docs" / "changelog.pdf", "%PDF-1.4")
+    assert _has_spec(tmp_path) is False
+
+
+# ── architecture diagram vs branding ───────────────────────────────────────
+
+
+def test_has_diagram_ignores_logo(tmp_path: Path) -> None:
+    # Any .png/.svg anywhere counted as an architecture diagram, so a repo whose
+    # only image is assets/logo.png passed the 'architecture diagram' item and
+    # never got the class-36 row 36.2 finding. (#2862)
+    _write(tmp_path / "assets" / "logo.png", "PNG")
+    _write(tmp_path / "assets" / "badge.svg", "<svg/>")
+    assert _has_diagram(tmp_path) is False
+
+
+def test_has_diagram_accepts_diagram_named_and_docs_images(tmp_path: Path) -> None:
+    # A diagram-shaped name anywhere, an image inside the docs tree, and a
+    # diagram-editor source all still count. (#2862)
+    for rel in ("assets/architecture.png", "docs/components.svg",
+                "design/system.drawio"):
+        repo = tmp_path / rel.replace("/", "_").replace(".", "_")
+        _write(repo / rel, "x")
+        assert _has_diagram(repo) is True, rel
+
+
+def test_readiness_item_architecture_diagram_fails_on_logo_only(
+        tmp_path: Path) -> None:
+    # Gate-level: the item must report absent so the 36.2 process-defect finding
+    # is emitted for a target with zero architecture documentation. (#2862)
+    _write(tmp_path / "assets" / "logo.png", "PNG")
+    dr = compute_readiness(tmp_path, {"inScope": []}, terms=None)
+    item = next(i for i in dr.items if i.item == "architecture diagram")
+    assert item.passed is False
+
+
+# ── complexity escalation is a threshold, not a framework exemption ─────────
+
+
+def test_large_soroban_engagement_still_needs_a_spec(tmp_path: Path) -> None:
+    # ``fp != "soroban"`` exempted every Soroban target from the spec
+    # requirement, so a 40-crate Soroban engagement with no spec passed the gate
+    # while the identical Foundry engagement failed it. (#2975)
+    scope = {"target": {"framework": "soroban", "commit": "a" * 40},
+             "inScope": [f"contracts/c{i}/src/lib.rs" for i in range(41)]}
+    _write(tmp_path / "Cargo.toml", "[package]\n")
+    _write(tmp_path / "src" / "lib.rs", "#[cfg(test)]\nmod t { #[test] fn a() {} }")
+    dr = compute_readiness(tmp_path, scope,
+                           {"signedBeforeTechnicalWork": True, "roeGate": "pass"})
+    assert "spec/whitepaper" in " ".join(dr.blockingGaps)
+    assert dr.gate == "fail"
+
+
+def test_moderate_soroban_engagement_spec_is_not_blocking(tmp_path: Path) -> None:
+    # Rust in-scope lists are file-count-inflated relative to Solidity, so the
+    # Soroban escalation point sits at 40 rather than 15 — a 20-crate target
+    # keeps the non-blocking treatment the old carve-out gave it. (#2975)
+    scope = {"target": {"framework": "soroban"},
+             "inScope": [f"contracts/c{i}/src/lib.rs" for i in range(20)]}
+    dr = compute_readiness(tmp_path, scope, terms=None)
+    item = next(i for i in dr.items if i.item == "spec/whitepaper")
+    assert item.blocking is False
+
+
+def test_evm_spec_threshold_unchanged(tmp_path: Path) -> None:
+    # The EVM escalation point stays at >15 in-scope files. (#2975)
+    scope = {"target": {"framework": "foundry"},
+             "inScope": [f"src/C{i}.sol" for i in range(16)]}
+    dr = compute_readiness(tmp_path, scope, terms=None)
+    item = next(i for i in dr.items if i.item == "spec/whitepaper")
+    assert item.blocking is True
+
+
+# ── the Phase-0.8 RoE gate is part of "may we start?" ───────────────────────
+
+
+def _ready_repo(tmp_path: Path) -> Path:
+    _write(tmp_path / "foundry.toml", "[profile.default]\n")
+    _write(tmp_path / "test" / "A.t.sol", "contract T {}")
+    return tmp_path
+
+
+def test_readiness_gate_blocks_when_roe_gate_failed(tmp_path: Path) -> None:
+    # Intake read only signedBeforeTechnicalWork, so an engagement whose Phase
+    # 0.8 RoE gate FAILED (no NDA, no disclosure policy, mainnet writes with no
+    # safe harbor) still passed intake — the two artefacts contradicted each
+    # other and nothing cross-checked them. (#2978)
+    repo = _ready_repo(tmp_path)
+    terms = {"signedBeforeTechnicalWork": True, "roeGate": "fail",
+             "blockingGaps": ["NDA not signed", "disclosure policy not captured",
+                              "no named security contact for escalation",
+                              "mainnet writes permitted but no safe harbor"]}
+    dr = compute_readiness(repo, {"target": {"commit": "a" * 40}}, terms)
+    assert dr.gate == "fail"
+    gaps = " ".join(dr.blockingGaps)
+    assert "RoE gate" in gaps
+    assert "NDA not signed" in gaps  # the 0.8 gaps travel with the intake gate
+
+
+def test_readiness_gate_passes_when_roe_gate_passed(tmp_path: Path) -> None:
+    # A passing 0.8 gate must not block the engagement. (#2978)
+    repo = _ready_repo(tmp_path)
+    terms = {"signedBeforeTechnicalWork": True, "roeGate": "pass"}
+    dr = compute_readiness(repo, {"target": {"commit": "a" * 40}}, terms)
+    assert dr.gate == "pass"
+    item = next(i for i in dr.items if i.item == "RoE gate")
+    assert (item.passed, item.blocking) == (True, True)
+
+
+def test_unrecorded_roe_gate_reads_as_unknown_not_clean(tmp_path: Path) -> None:
+    # No roeGate recorded means the verdict could not be established: report it
+    # unpassed (empty ≠ clean) but not blocking — a missing 0.8 artefact must
+    # not fabricate a blocker either. (#2978)
+    repo = _ready_repo(tmp_path)
+    dr = compute_readiness(repo, {"target": {"commit": "a" * 40}},
+                           {"signedBeforeTechnicalWork": True})
+    item = next(i for i in dr.items if i.item == "RoE gate")
+    assert (item.passed, item.blocking) == (False, False)
+    assert "not recorded" in item.detail
+    assert dr.gate == "pass"

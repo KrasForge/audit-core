@@ -63,17 +63,35 @@ def _as_str(value: object) -> str:
 
 _MAX_DOC_BYTES = 4 * 1024 * 1024  # cap untrusted doc reads so none can OOM
 
+# Directory components holding code the client did not write: vendored
+# dependencies, build output, VCS internals. The gates below ask whether the
+# *audited protocol* documented and tested itself, so a dependency's answer is
+# never the target's — a vendored ``node_modules/jasmine/spec/`` passed the
+# blocking spec gate and a `lib/openzeppelin-contracts/SECURITY.md` mentioning
+# "threat model" suppressed the class-36 row 36.3 finding this gate feeds.
+# Same intent as scope_recon's `_NON_SOURCE_DIRS`/`_BUILD_OUTPUT_DIRS`, minus
+# the test/script dirs the readiness checks themselves have to look inside.
+# Pruning them also removes the dependency-tree read cost. (#2632)
+_VENDORED_DIRS = {
+    "node_modules", "lib", "vendor", "target", ".cargo", ".git", "out",
+    "cache", "artifacts", "typechain", "typechain-types", "coverage",
+    "broadcast", ".venv", "venv",
+}
+
 
 def _walk_suffix(root: Path, *suffixes: str):
     """Yield regular (non-symlink) files under ``root`` matching a suffix.
 
     Uses ``os.walk(followlinks=False)`` so a symlinked-directory cycle cannot
     loop forever, and skips symlinked / non-regular entries so a FIFO or device
-    node is never handed on to be opened.
+    node is never handed on to be opened. Vendored / build-output trees are
+    pruned in place so no scan answers a question about the audited protocol
+    with a dependency's files. (#2632)
     """
     if not root.is_dir():
         return
-    for dirpath, _dirnames, filenames in os.walk(root, followlinks=False):
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = [d for d in dirnames if d.lower() not in _VENDORED_DIRS]
         for name in filenames:
             if suffixes and not name.endswith(suffixes):
                 continue
@@ -161,36 +179,66 @@ def build_questionnaire(scope: dict) -> dict:
 
 # ── documentation-readiness gate ────────────────────────────────────────────
 
-_SPEC_GLOBS = ("whitepaper*", "spec*", "SPEC*", "*.spec.md", "docs/spec*")
 _DIAGRAM_EXT = (".png", ".svg", ".drawio", ".excalidraw")
-# A markdown under docs/ counts as a spec only when its name reads like one — a
-# stray CONTRIBUTING.md / CHANGELOG.md must not satisfy the spec gate.
+# A doc counts as a spec only when its name reads like one — a stray
+# CONTRIBUTING.md / CHANGELOG.md must not satisfy the spec gate.
 _SPEC_DOC_NAME_RE = re.compile(
     r"whitepaper|spec|design|architecture|protocol|overview", re.IGNORECASE)
+# A spec is as often a PDF as a markdown file, and Sphinx / AsciiDoc repos ship
+# .rst / .adoc — the old case-sensitive glob list (``whitepaper*``, ``spec*``,
+# ``SPEC*``) plus a markdown-only name match never saw ``docs/Whitepaper.pdf``
+# or ``docs/Design.rst``, failing the blocking spec gate on a target that has a
+# whitepaper. (#2859)
+_SPEC_DOC_SUFFIXES = (".md", ".markdown", ".rst", ".adoc", ".txt", ".pdf",
+                      ".html", ".docx", ".tex")
 
 
 def _has_spec(repo: Path) -> bool:
-    for pat in _SPEC_GLOBS:
-        if any(repo.glob(pat)) or any(repo.glob(f"**/{pat}")):
+    """True when a doc whose *name* reads like a spec exists in the repo.
+
+    One case-insensitive name match over every doc-ish file in the audited tree
+    replaces the old glob list: those globs also matched *directories* (a
+    vendored ``node_modules/jasmine/spec/`` satisfied the gate, #2632) and were
+    case-sensitive and markdown-only (#2859).
+    """
+    for doc in _walk_suffix(repo, *_SPEC_DOC_SUFFIXES):
+        if _SPEC_DOC_NAME_RE.search(doc.stem):
             return True
-    # A top-level markdown whose name reads like a spec (Architecture.md,
-    # Design.md, Protocol.md …) counts too — the case-sensitive globs above only
-    # catch ``spec*``/``SPEC*``/``whitepaper*``, so apply the same semantic,
-    # case-insensitive name match used for docs/ to the repo root as well.
-    for md in repo.glob("*.md"):
-        if md.is_file() and _SPEC_DOC_NAME_RE.search(md.stem):
-            return True
-    docs = repo / "docs"
-    if docs.is_dir():
-        for md in _walk_suffix(docs, ".md"):
-            if _SPEC_DOC_NAME_RE.search(md.stem):
-                return True
     return False
 
 
-def _has_diagram(repo: Path) -> bool:
-    if any(_walk_suffix(repo, *_DIAGRAM_EXT)):
+# An image only evidences architecture documentation when it looks like one.
+# Counting any .png/.svg anywhere meant a logo (or a dependency's badge) passed
+# the 'architecture diagram' item, which suppressed the class-36 row 36.2
+# finding readiness_findings emits from it. (#2862)
+_DIAGRAM_NAME_RE = re.compile(
+    r"architect|diagram|flow|overview|design|sequence|topology|schema|"
+    r"component|state[\s_-]*machine", re.IGNORECASE)
+_BRANDING_NAME_RE = re.compile(
+    r"logo|brand|icon|badge|banner|favicon|avatar|screenshot", re.IGNORECASE)
+_DIAGRAM_SOURCE_EXT = (".drawio", ".excalidraw")
+_DOC_DIRS = {"docs", "doc", "documentation"}
+
+
+def _looks_like_diagram(repo: Path, path: Path) -> bool:
+    """True when an image reads as architecture documentation, not branding."""
+    if _BRANDING_NAME_RE.search(path.stem):
+        return False
+    # A diagram-editor source is a diagram by format, wherever it lives.
+    if path.suffix in _DIAGRAM_SOURCE_EXT:
         return True
+    if _DIAGRAM_NAME_RE.search(path.stem):
+        return True
+    # Otherwise it has to be documentation by placement: an image inside the
+    # docs tree illustrates the docs; one in assets/ next to the logo does not.
+    return bool({p.lower() for p in path.relative_to(repo).parts[:-1]}
+                & _DOC_DIRS)
+
+
+def _has_diagram(repo: Path) -> bool:
+    for img in _walk_suffix(repo, *_DIAGRAM_EXT):
+        if _looks_like_diagram(repo, img):
+            return True
     # A Mermaid block in any markdown counts as an architecture diagram.
     for md in _walk_suffix(repo, ".md"):
         if "```mermaid" in _read_text_safe(md):
@@ -242,39 +290,67 @@ def _natspec_coverage(repo: Path, scope: dict) -> str:
     return "none"
 
 
+# Directory names a test suite lives in — singular ``test/`` (Foundry, Rust
+# unit layout) and plural ``tests/`` (Hardhat, Cargo integration tests).
+_TEST_DIR_NAMES = {"test", "tests"}
+_EVM_CONFIGS = ("foundry.toml", "hardhat.config.js", "hardhat.config.ts",
+                "hardhat.config.cjs", "hardhat.config.mjs")
+
+
+def _find_manifest(repo: Path, *names: str) -> bool:
+    """True when one of ``names`` exists anywhere in the audited tree.
+
+    Monorepos and the standard Soroban multi-contract layout keep the manifest
+    next to the crate/package (``contracts/token/Cargo.toml``,
+    ``contracts/foundry.toml``); the old root-only ``is_file()`` probe read
+    those as "no build system" and spuriously failed the *blocking*
+    runnable-tests gate on a target where ``cargo test`` runs. Vendored copies
+    are pruned by ``_walk_suffix``. (#2850)
+    """
+    wanted = {n.lower() for n in names}
+    return any(p.name.lower() in wanted for p in _walk_suffix(repo))
+
+
+def _in_test_dir(repo: Path, path: Path) -> bool:
+    """True when ``path`` sits under a ``test``/``tests`` directory."""
+    return bool({p.lower() for p in path.relative_to(repo).parts[:-1]}
+                & _TEST_DIR_NAMES)
+
+
 def _has_runnable_tests(repo: Path) -> bool:
     # EVM: a Foundry/Hardhat config plus a discoverable test directory. Both the
     # singular ``test/`` (Foundry) and plural ``tests/`` (Hardhat) layouts are
     # checked for every suite extension — a Hardhat/TS project whose tests live
-    # in ``tests/*.ts`` must not fail the runnable-tests gate.
-    evm_config = (repo / "foundry.toml").is_file() or any(
-        (repo / n).is_file() for n in
-        ("hardhat.config.js", "hardhat.config.ts"))
-    evm_tests = any(
-        (repo / d).is_dir() and any((repo / d).rglob(g))
-        for d in ("test", "tests")
-        for g in ("*.sol", "*.ts", "*.js"))
-    if evm_config and evm_tests:
+    # in ``tests/*.ts`` must not fail the runnable-tests gate. Config and suite
+    # are looked for at any depth so a monorepo package counts. (#2850)
+    if _find_manifest(repo, *_EVM_CONFIGS) and _has_evm_tests(repo):
         return True
     # Rust / Soroban: a Cargo manifest plus a `cargo test` suite — either a
-    # top-level tests/ dir with .rs files or an inline #[test]/#[cfg(test)] in
-    # the crate sources. Phase 0 fully supports Soroban, so a passing cargo-test
-    # target must not fail the runnable-tests gate. (#890)
-    if (repo / "Cargo.toml").is_file() and _has_rust_tests(repo):
+    # tests/ dir with .rs files or an inline #[test]/#[cfg(test)] in the crate
+    # sources. Phase 0 fully supports Soroban, so a passing cargo-test target
+    # must not fail the runnable-tests gate. (#890)
+    if _find_manifest(repo, "Cargo.toml") and _has_rust_tests(repo):
         return True
     return False
 
 
+def _has_evm_tests(repo: Path) -> bool:
+    """True when a ``test``/``tests`` dir anywhere holds a suite file."""
+    return any(_in_test_dir(repo, p)
+               for p in _walk_suffix(repo, ".sol", ".ts", ".js"))
+
+
 def _has_rust_tests(repo: Path) -> bool:
-    """True when the repo has a Rust test suite (integration or inline unit)."""
-    tests_dir = repo / "tests"
-    if any(_walk_suffix(tests_dir, ".rs")):
-        return True
+    """True when the repo has a Rust test suite (integration or inline unit).
+
+    Both passes run over the whole audited tree — ``target/`` and the other
+    vendored dirs are pruned by ``_walk_suffix`` — so a sub-crate layout counts
+    the same as a root crate. (#2850)
+    """
     test_marker = re.compile(r"#\[\s*(?:cfg\(\s*test\s*\)|test)\s*\]")
-    search_root = repo / "src" if (repo / "src").is_dir() else repo
-    for rs in _walk_suffix(search_root, ".rs"):
-        if "target" in rs.parts:
-            continue
+    for rs in _walk_suffix(repo, ".rs"):
+        if _in_test_dir(repo, rs):
+            return True
         if test_marker.search(_read_text_safe(rs)):
             return True
     return False
@@ -295,11 +371,19 @@ _MOVING_REFS = ("latest", "main", "master", "head")
 # full (64 hex). The old ``{7,40}`` cap misread a 64-hex sha256 commit as a
 # moving ref.
 _SHA_RE = re.compile(r"[0-9a-f]{7,64}")
-# A version / release tag: an optional name prefix followed by a numeric
-# version, e.g. "v2.0.0", "1.2.3", "release-1.0", "audit/v3". A tag pins an
-# exact revision just as a SHA does, so it must count as locked whether it sits
-# in the commit field or the branch field.
-_TAG_RE = re.compile(r"(?:^|[\-_/])v?\d+(?:[.\-]\w+)*$")
+# A version / release tag: an optional name prefix followed by a dotted numeric
+# version, e.g. "v2.0.0", "1.2.3", "release-1.0", "audit/v1.2", "v1.2.3-rc1". A
+# tag pins an exact revision just as a SHA does, so it counts as locked in
+# either the commit or the branch field — but it is matched with ``fullmatch``
+# against a release shape now. The old ``search`` for "ends in a number" read
+# ordinary *moving* branches ("audit-2024", "feature/issue-123", "sprint-3",
+# "chore/bump-openzeppelin-5") as pinned revisions, i.e. it passed the blocking
+# item precisely in the case the item exists to catch. A single-component ref
+# ("release/v2") is ambiguous between a tag and a long-lived branch, so it is
+# withheld rather than guessed. (#2856)
+_TAG_RE = re.compile(
+    r"(?:(?:v|ver|rel|release|audit|tag)[-_/]?)?v?\d+(?:\.\d+){1,3}"
+    r"(?:[-.+]\w+)*")
 
 
 def _locked_commit(scope: dict) -> bool:
@@ -307,13 +391,53 @@ def _locked_commit(scope: dict) -> bool:
     commit = _as_str(target.get("commit")).strip().lower()
     # A real SHA (7..64 hex) or an explicit tag in the commit field locks it.
     if commit and commit not in _MOVING_REFS:
-        if _SHA_RE.fullmatch(commit) or _TAG_RE.search(commit):
+        if _SHA_RE.fullmatch(commit) or _TAG_RE.fullmatch(commit):
             return True
     # Otherwise fall back to the branch field — a version/release tag there pins
     # an exact revision just as a SHA does, and must be honoured even when the
     # commit field is empty or holds a moving ref (main/master/HEAD/latest).
     branch = _as_str(target.get("branch")).strip().lower()
-    return bool(_TAG_RE.search(branch))
+    return bool(_TAG_RE.fullmatch(branch))
+
+
+#: In-scope file count above which a missing spec becomes *blocking*.
+_COMPLEX_INSCOPE_THRESHOLD = 15
+#: Per-framework overrides. Rust spreads a protocol over many more, smaller
+#: files than Solidity does, so a Soroban in-scope list is inflated relative to
+#: an EVM one and its escalation point sits higher. This replaces the blanket
+#: ``fp != "soroban"`` carve-out, which exempted an arbitrarily large Soroban
+#: engagement from the spec requirement with nothing recording that as policy.
+#: (#2975)
+_COMPLEX_INSCOPE_THRESHOLD_BY_FRAMEWORK = {"soroban": 40}
+
+
+def _roe_gate_state(terms: dict | None) -> tuple[bool, bool, str]:
+    """``(passed, blocking, detail)`` for the Phase-0.8 rules-of-engagement gate.
+
+    ``signedBeforeTechnicalWork`` says nothing about the other RoE blockers (NDA,
+    disclosure policy, security contact, safe harbor, escalation path), so an
+    engagement whose 0.8 gate FAILED still passed intake and the two artefacts
+    contradicted each other — intake said "you may start", RoE said live and
+    privileged access is blocked. (#2978)
+
+    When no ``roeGate`` was recorded at all the verdict cannot be established, so
+    the item is reported unpassed but *not* blocking: an unknown must read as
+    unknown, neither a clean pass nor a fabricated blocker.
+    """
+    terms = _as_dict(terms)
+    gate = _as_str(terms.get("roeGate")).strip().lower()
+    if not gate:
+        return False, False, ("engagement-terms.roeGate not recorded — "
+                              "run Phase 0.8 (engagement-terms)")
+    if gate == "pass":
+        return True, True, "engagement-terms.roeGate=pass"
+    gaps = [g for g in _as_list(terms.get("blockingGaps")) if isinstance(g, str)]
+    detail = f"engagement-terms.roeGate={gate}"
+    if gaps:
+        detail += " — " + "; ".join(gaps[:3])
+        if len(gaps) > 3:
+            detail += f"; +{len(gaps) - 3} more"
+    return False, True, detail
 
 
 def compute_readiness(
@@ -321,11 +445,14 @@ def compute_readiness(
 ) -> DocumentationReadiness:
     """Score each readiness item and derive the gate + blocking gaps."""
     scope = _as_dict(scope)
-    fp = _as_str(_as_dict(scope.get("target")).get("framework"))
-    complex_system = fp != "soroban" and len(_as_list(scope.get("inScope"))) > 15
+    fp = _as_str(_as_dict(scope.get("target")).get("framework")).strip().lower()
+    threshold = _COMPLEX_INSCOPE_THRESHOLD_BY_FRAMEWORK.get(
+        fp, _COMPLEX_INSCOPE_THRESHOLD)
+    complex_system = len(_as_list(scope.get("inScope"))) > threshold
 
     natspec = _natspec_coverage(repo, scope)
     signed = bool(_as_dict(terms).get("signedBeforeTechnicalWork", False))
+    roe_passed, roe_blocking, roe_detail = _roe_gate_state(terms)
 
     checks: list[tuple[str, bool, bool, str]] = [
         ("spec/whitepaper", _has_spec(repo), complex_system,
@@ -345,6 +472,7 @@ def compute_readiness(
          "an exact SHA/tag, not 'latest main'"),
         ("signed terms", signed, True,
          "engagement-terms.signedBeforeTechnicalWork=true"),
+        ("RoE gate", roe_passed, roe_blocking, roe_detail),
     ]
 
     items: list[ReadinessItem] = []

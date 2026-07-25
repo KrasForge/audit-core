@@ -393,3 +393,63 @@ def test_nsloc_read_is_capped(tmp_path: Path) -> None:
     assert big.stat().st_size > ss._MAX_READ_BYTES
     counted = ss._count_nsloc_native([big])
     assert 0 < counted < 2_000_000
+
+
+# ── #2844: the 0C.2 manual levers were unreachable from CLI and MCP ────────
+
+def test_scope_signoff_registers_the_manual_levers() -> None:
+    # `run_manual_scoping` has always accepted agreed_in_scope / assumptions /
+    # out_of_scope_acks, but neither interface registered them, so an auditor
+    # could only ever record the auto-derived scope — a negotiated carve-out
+    # never reached the client sign-off. (#2844)
+    action = _subparser_action(build_parser())
+    opts = {a.dest for a in action.choices["scope-signoff"]._actions}
+    assert {"agreed_in_scope", "assumptions", "out_of_scope_acks"} <= opts
+
+
+def test_scope_signoff_forwards_the_manual_levers(tmp_path: Path) -> None:
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "Vault.sol").write_text("contract V {}\n")
+    p0 = tmp_path / "audit-output" / "p0_scoping"
+    p0.mkdir(parents=True)
+    (p0 / "scope.json").write_text(json.dumps(
+        {"inScope": ["src/Vault.sol", "src/Router.sol"]}))
+
+    r = _run(
+        "scope-signoff", str(tmp_path),
+        "--agreed-in-scope", json.dumps(["src/Vault.sol"]),
+        "--assumptions", json.dumps(["the oracle is honest"]),
+        "--out-of-scope-acks", json.dumps(
+            [{"item": "src/Router.sol", "reason": "third-party"}]),
+    )
+    assert r.returncode == 0, r.stderr
+    data = json.loads((p0 / "scope-signoff.json").read_text())
+    assert data["agreedInScope"] == ["src/Vault.sol"]
+    assert data["assumptions"] == ["the oracle is honest"]
+    assert [a.get("item") for a in data["outOfScopeAcknowledgements"]] == [
+        "src/Router.sol"]
+
+
+def test_scope_signoff_without_levers_still_derives_scope(tmp_path: Path) -> None:
+    # The control: omitting the levers must keep the auto-derived behaviour.
+    (tmp_path / "src").mkdir()
+    p0 = tmp_path / "audit-output" / "p0_scoping"
+    p0.mkdir(parents=True)
+    (p0 / "scope.json").write_text(json.dumps({"inScope": ["src/Vault.sol"]}))
+    assert _run("scope-signoff", str(tmp_path)).returncode == 0
+    data = json.loads((p0 / "scope-signoff.json").read_text())
+    assert data["agreedInScope"] == ["src/Vault.sol"]
+
+
+def test_scope_signoff_malformed_lever_json_degrades(tmp_path: Path) -> None:
+    # Malformed inline JSON warns and falls back to the auto-derived scope
+    # rather than aborting the phase. (#2844)
+    (tmp_path / "src").mkdir()
+    p0 = tmp_path / "audit-output" / "p0_scoping"
+    p0.mkdir(parents=True)
+    (p0 / "scope.json").write_text(json.dumps({"inScope": ["src/Vault.sol"]}))
+    r = _run("scope-signoff", str(tmp_path), "--agreed-in-scope", "{not json")
+    assert r.returncode == 0, r.stderr
+    assert json.loads(
+        (p0 / "scope-signoff.json").read_text())["agreedInScope"] == [
+            "src/Vault.sol"]

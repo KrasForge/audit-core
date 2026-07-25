@@ -220,10 +220,14 @@ class TestEnclosingFunctionBody:
 
     def test_real_body_still_brace_matched(self):
         # A trigger inside a real body still returns that body (no regression).
+        # The span now starts at the `function` keyword rather than the body's
+        # `{`, so the modifier list is inside it (#2728) — this test used to
+        # assert body.startswith("{"), which encoded the modifier-blind span.
         text = "function price() external {\n    pool.slot0();\n    doStuff();\n}\n"
         pos = text.index("pool.slot0")
         body = _enclosing_function_body(text, pos)
-        assert body.startswith("{")
+        assert body.startswith("function price()")
+        assert body.endswith("}")
         assert "doStuff();" in body
 
 
@@ -242,3 +246,304 @@ class TestTemporalClassification:
         lines = ["a", "uint32[] secondsAgos;", "pool.observe(secondsAgos);", "b"]
         assert _has_multiblock_protection(lines, 2) is True
         assert _has_multiblock_protection(["x.slot0();"], 0) is False
+
+
+class TestModifierGuards:
+    """#2728 — the guard span excluded the signature, so modifiers were invisible."""
+
+    def test_only_pool_manager_modifier_downgrades_hook(self, tmp_path):
+        # A v4 hook that gates every entrypoint with the canonical
+        # `onlyPoolManager` modifier was reported as `unlockCallback without
+        # PoolManager authorization` critical / `hook entrypoint ...` high,
+        # because the scoped guard span started at the body's `{` and the
+        # modifier only ever appears in the signature. (#2728)
+        src = """\
+pragma solidity ^0.8.0;
+import {BaseHook} from "v4-periphery/BaseHook.sol";
+contract MyHook is BaseHook {
+    modifier onlyPoolManager() {
+        require(msg.sender == address(poolManager), "not pm");
+        _;
+    }
+    function beforeSwap(address s, bytes calldata d) external onlyPoolManager returns (bytes4) {
+        return bytes4(0);
+    }
+    function unlockCallback(bytes calldata data) external onlyPoolManager returns (bytes memory) {
+        return data;
+    }
+}
+"""
+        (tmp_path / "src").mkdir()
+        (tmp_path / "src" / "H.sol").write_text(src)
+        hz = scan_integration_hazards(tmp_path, {})
+        gated = [h for h in hz if "PoolManager authorization" in h.hazard]
+        assert gated, "expected the v4 entrypoints to be triggered at all"
+        assert all(h.guardFound for h in gated)
+        assert all(h.risk == "low" for h in gated)
+
+    def test_modifier_in_signature_is_inside_scoped_span(self):
+        # The span must cover the modifier list, not just the braces. (#2728)
+        text = "function f() external onlyPoolManager {\n    x();\n}\n"
+        body = _enclosing_function_body(text, 0)
+        assert "onlyPoolManager" in body
+
+
+class TestGuardIdentifierSpelling:
+    """#2902 — guards hardcoded one identifier spelling."""
+
+    def test_uppercase_pool_manager_immutable_counts_as_guard(self, tmp_path):
+        # A fully-correct PoolManager authorization written against an immutable
+        # named POOL_MANAGER was reported `unlockCallback without PoolManager
+        # authorization`, risk=critical, guardFound=False — the guard regex
+        # demanded the literal lowercase `poolManager`. (#2902)
+        src = """\
+pragma solidity ^0.8.0;
+import {IPoolManager} from "v4-core/interfaces/IPoolManager.sol";
+contract Locker {
+    function unlockCallback(bytes calldata data) external returns (bytes memory) {
+        require(msg.sender == address(POOL_MANAGER), "not manager");
+        return data;
+    }
+}
+"""
+        (tmp_path / "src").mkdir()
+        (tmp_path / "src" / "L.sol").write_text(src)
+        hz = scan_integration_hazards(tmp_path, {})
+        unlock = next(h for h in hz if "unlockCallback" in h.hazard)
+        assert unlock.guardFound is True
+        assert unlock.risk == "low"
+
+    def test_lowercase_morpho_singleton_counts_as_guard(self, tmp_path):
+        # Same for Morpho when the singleton is stored as `morpho` rather than
+        # the uppercase `MORPHO` the guard regex hardcoded. (#2902)
+        src = """\
+pragma solidity ^0.8.0;
+import {IMorpho} from "morpho-blue/interfaces/IMorpho.sol";
+contract Liquidator {
+    function onMorphoRepay(uint256 assets, bytes calldata data) external {
+        require(msg.sender == address(morpho), "not morpho");
+    }
+}
+"""
+        (tmp_path / "src").mkdir()
+        (tmp_path / "src" / "M.sol").write_text(src)
+        hz = scan_integration_hazards(tmp_path, {})
+        cb = next(h for h in hz if h.protocol == "morpho")
+        assert cb.guardFound is True
+        assert cb.risk == "low"
+
+    def test_custom_error_caller_check_counts_as_guard(self, tmp_path):
+        # `if (msg.sender != X) revert NotX();` is the same authorization as a
+        # require and must not read as unguarded. (#2902)
+        src = """\
+pragma solidity ^0.8.0;
+import "@uniswap/v3-core/contracts/interfaces/IUniswapV3Pool.sol";
+contract Router {
+    function uniswapV3SwapCallback(int256 a, int256 b, bytes calldata d) external {
+        if (msg.sender != pool) revert NotPool();
+    }
+}
+"""
+        (tmp_path / "src").mkdir()
+        (tmp_path / "src" / "R.sol").write_text(src)
+        hz = scan_integration_hazards(tmp_path, {})
+        cb = next(h for h in hz if "SwapCallback" in h.hazard)
+        assert cb.guardFound is True
+        assert cb.risk == "low"
+
+
+class TestUniswapV3CallbackCoverage:
+    def test_mint_and_flash_callbacks_flagged(self, tmp_path):
+        # Only `uniswapV3SwapCallback` was triggered, so completely
+        # unauthenticated `uniswapV3MintCallback` / `uniswapV3FlashCallback`
+        # implementations — anyone can call them and drain the contract's
+        # tokens — produced zero hazards. (#2899)
+        src = """\
+pragma solidity ^0.8.0;
+import "@uniswap/v3-core/contracts/interfaces/IUniswapV3Pool.sol";
+contract Minter {
+    function uniswapV3MintCallback(uint256 a0, uint256 a1, bytes calldata data) external {
+        pay(a0);
+    }
+    function uniswapV3FlashCallback(uint256 f0, uint256 f1, bytes calldata data) external {
+        repay(f0);
+    }
+}
+"""
+        (tmp_path / "src").mkdir()
+        (tmp_path / "src" / "M.sol").write_text(src)
+        hz = scan_integration_hazards(tmp_path, {})
+        flagged = {h.hazard for h in hz if h.risk == "critical" and not h.guardFound}
+        assert "uniswapV3MintCallback without caller verification" in flagged
+        assert "uniswapV3FlashCallback without caller verification" in flagged
+
+
+class TestUniswapV4HookCoverage:
+    def test_all_hook_entrypoints_checked(self, tmp_path):
+        # The hook trigger enumerated only beforeSwap/afterSwap/
+        # beforeAddLiquidity, so an ungated `afterAddLiquidity` and
+        # `beforeDonate` — callable by anyone with attacker-chosen hookData —
+        # yielded zero hazards. (#2905)
+        src = """\
+pragma solidity ^0.8.0;
+import {IHooks} from "v4-core/interfaces/IHooks.sol";
+contract Hook is IHooks {
+    function afterAddLiquidity(address s, bytes calldata d) external returns (bytes4) {
+        stealFees();
+        return bytes4(0);
+    }
+    function beforeDonate(address s, bytes calldata d) external returns (bytes4) {
+        doThing();
+        return bytes4(0);
+    }
+    function afterRemoveLiquidity(address s, bytes calldata d) external returns (bytes4) {
+        doThing();
+        return bytes4(0);
+    }
+    function beforeInitialize(address s, bytes calldata d) external returns (bytes4) {
+        doThing();
+        return bytes4(0);
+    }
+}
+"""
+        (tmp_path / "src").mkdir()
+        (tmp_path / "src" / "H.sol").write_text(src)
+        hz = scan_integration_hazards(tmp_path, {})
+        hooks = [h for h in hz if h.hazard.startswith("hook entrypoint")]
+        assert len(hooks) == 4
+        assert all(h.risk == "high" and not h.guardFound for h in hooks)
+
+
+class TestBalancerDetectSpecificity:
+    def test_own_ivault_and_getrate_is_not_balancer(self, tmp_path):
+        # `IVault` is the name thousands of unrelated protocols give their own
+        # vault interface, and `.getRate()` is just as generic — the pair
+        # produced a spurious `balancer v2 / Balancer pool read without
+        # read-only reentrancy guard` high, sending a reviewer after a
+        # non-existent read-only-reentrancy path. (#2907)
+        src = """\
+pragma solidity ^0.8.0;
+interface IVault { function getRate() external view returns (uint256); }
+contract Wrapper {
+    IVault vault;
+    function price() external view returns (uint256) { return vault.getRate(); }
+}
+"""
+        (tmp_path / "src").mkdir()
+        (tmp_path / "src" / "W.sol").write_text(src)
+        hz = scan_integration_hazards(tmp_path, {})
+        assert [h for h in hz if h.protocol == "balancer"] == []
+
+    def test_real_balancer_vault_still_detected(self, tmp_path):
+        # A genuine Balancer integration must still be flagged. (#2907)
+        src = """\
+pragma solidity ^0.8.0;
+import {IBalancerVault} from "@balancer-labs/v2-interfaces/IVault.sol";
+contract Pricer {
+    IBalancerVault vault;
+    function read() external view returns (uint256) {
+        (address[] memory t,,) = vault.getPoolTokens(bytes32(0));
+        return t.length;
+    }
+}
+"""
+        (tmp_path / "src").mkdir()
+        (tmp_path / "src" / "P.sol").write_text(src)
+        hz = scan_integration_hazards(tmp_path, {})
+        assert any(h.protocol == "balancer" and h.risk == "high" for h in hz)
+
+
+class TestRepoWideDetectGating:
+    def test_detect_in_base_file_covers_derived_file(self, tmp_path):
+        # The pack's `detect` had to match in the SAME file as the trigger, so a
+        # base contract declaring the integration type and a derived contract
+        # performing the manipulable `pool.slot0()` read were both silently
+        # exempt and the hazard was reported nowhere. (#2908)
+        (tmp_path / "src").mkdir()
+        (tmp_path / "src" / "Base.sol").write_text(
+            'pragma solidity ^0.8.0;\n'
+            'import "@uniswap/v3-core/contracts/interfaces/IUniswapV3Pool.sol";\n'
+            "contract Base { IUniswapV3Pool public pool; }\n"
+        )
+        (tmp_path / "src" / "Derived.sol").write_text(
+            "pragma solidity ^0.8.0;\n"
+            "contract Derived is Base {\n"
+            "    function p() external view returns (uint160 s) { (s,,,,,,) = pool.slot0(); }\n"
+            "}\n"
+        )
+        result = run_integration_packs_scan(tmp_path, {})
+        assert result["summary"]["total"] == 1
+        assert result["summary"]["high"] == 1
+        hazard = result["integrationHazards"][0]
+        assert hazard["file"] == "src/Derived.sol"
+        assert "slot0" in hazard["hazard"]
+
+    def test_unrelated_repo_still_yields_nothing(self, tmp_path):
+        # Repo-wide applicability must not fabricate hazards where no pack's
+        # detect token appears anywhere. (#2908)
+        (tmp_path / "src").mkdir()
+        (tmp_path / "src" / "A.sol").write_text("contract A { function f() external {} }\n")
+        assert run_integration_packs_scan(tmp_path, {})["summary"]["total"] == 0
+
+
+class TestTruncationOrdering:
+    def test_cap_keeps_criticals_over_earlier_lower_risk(self, tmp_path):
+        # `hazards[:_HAZARD_CAP]` kept the first 200 in walk order, so 200
+        # high `slot0()` reads evicted the unguarded funds-stealing
+        # `uniswapV3SwapCallback` critical from the emitted array — a consumer
+        # reading `integrationHazards` never saw it, even though
+        # `summary.critical` said 1. (#2852)
+        lines = [
+            "pragma solidity ^0.8.0;",
+            'import "@uniswap/v3-core/contracts/interfaces/IUniswapV3Pool.sol";',
+            "contract Many {",
+            "    IUniswapV3Pool pool;",
+            "    function f() external {",
+        ]
+        lines += ["        pool.slot0();" for _ in range(220)]
+        lines += [
+            "    }",
+            "    function uniswapV3SwapCallback(int256 a, int256 b, bytes calldata d) external {",
+            "    }",
+            "}",
+        ]
+        (tmp_path / "src").mkdir()
+        (tmp_path / "src" / "M.sol").write_text("\n".join(lines) + "\n")
+
+        result = run_integration_packs_scan(tmp_path, {})
+        assert result["summary"]["critical"] == 1
+        assert result["summary"]["truncated"] is True
+        emitted = result["integrationHazards"]
+        assert emitted[0]["risk"] == "critical"
+        assert any("SwapCallback" in h["hazard"] for h in emitted)
+
+    def test_hazard_order_independent_of_walk_order(self, tmp_path, monkeypatch):
+        # `_collect_source_files` returns an unsorted `rglob`, so which hazards
+        # survived the cap differed between clones of the same repo. The scan
+        # must sort, so a reversed walk yields an identical hazard list. (#2852)
+        from audit_core.phases.p1_fingerprinting import value_flow_scan
+
+        (tmp_path / "src").mkdir()
+        for name in ("A.sol", "B.sol", "C.sol"):
+            (tmp_path / "src" / name).write_text(UNIV3_UNGUARDED_SOL)
+
+        real = value_flow_scan._collect_source_files
+
+        def reversed_walk(repo):
+            return sorted(real(repo), reverse=True)
+
+        def scan():
+            return [
+                (h.risk, h.file, h.line, h.hazard)
+                for h in scan_integration_hazards(tmp_path, {})
+            ]
+
+        forward = scan()
+        monkeypatch.setattr(value_flow_scan, "_collect_source_files", reversed_walk)
+        backward = scan()
+        assert forward == backward
+        # Severity first, then file/line — the criticals lead. (#2852)
+        assert [r for r, _, _, _ in forward][:3] == ["critical"] * 3
+        assert [f for r, f, _, _ in forward if r == "critical"] == [
+            "src/A.sol", "src/B.sol", "src/C.sol",
+        ]

@@ -2581,7 +2581,7 @@ def _worst_case_gas_path(
     start_pc: int,
     jumpdest_pcs: set[int],
     prev_push_map: dict[int, int | None] | None = None,
-) -> int:
+) -> tuple[int, bool]:
     """Estimate worst-case gas for a linear basic-block walk from *start_pc*.
 
     Uses a simple DFS that always takes the more expensive branch at JUMPI.
@@ -2684,7 +2684,11 @@ def _jump_target(
 
     start = max(0, jump_pc - _JUMP_RESOLVE_WINDOW)
     # Re-align to a real instruction boundary by decoding forward from `start`.
-    pc, stack = start, []
+    pc = start
+    # ``None`` marks a slot whose value the replay could not establish — it must
+    # stay distinguishable from a real address so an unknown target is reported
+    # as unresolved rather than guessed at. (#2784)
+    stack: list[int | None] = []
     while pc < jump_pc:
         op = bc[pc]
         if 0x60 <= op <= 0x7F:                       # PUSHn

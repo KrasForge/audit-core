@@ -237,14 +237,17 @@ def test_scan_src_exists_but_holds_no_sol_falls_through(tmp_path: Path) -> None:
     assert "Vault.sol" in hits[0]
 
 
-def test_scan_first_sol_dir_still_wins(tmp_path: Path) -> None:
-    # When src/ does hold .sol, it wins and contracts/ is not also scanned
-    # (behaviour preserved for well-formed repos).
+def test_scan_covers_every_source_dir(tmp_path: Path) -> None:
+    # Rewritten from test_scan_first_sol_dir_still_wins, which asserted the old
+    # "stop at the first directory holding .sol" behaviour: a repo that splits
+    # its contracts over src/ and contracts/ had half of them never scanned, so
+    # the markers in the second half were silently dropped. (#3031)
     _write(tmp_path / "src" / "A.sol", "// TODO: src marker\n")
     _write(tmp_path / "contracts" / "B.sol", "// TODO: contracts marker\n")
     hits = _scan_todo_fixme_hack(tmp_path)
-    assert len(hits) == 1
-    assert "A.sol" in hits[0]
+    assert len(hits) == 2
+    assert any("A.sol" in h for h in hits)
+    assert any("B.sol" in h for h in hits)
 
 
 def test_scan_rs_src_exists_but_holds_no_rs_falls_through(tmp_path: Path) -> None:
@@ -512,4 +515,148 @@ class TestRunDocReconLLM:
     def test_orchestrator_default_no_llm(self, tmp_path: Path):
         result = run_doc_recon(tmp_path, {}, {}, output_dir=tmp_path / "out")
         assert result.specDrift == []
+
+
+# ── regression tests ───────────────────────────────────────────────────────
+
+
+def test_scan_ignores_identifiers_ending_in_a_marker_word(tmp_path: Path) -> None:
+    # Without a leading word boundary every identifier ending in a marker word
+    # matched, so routine debug hooks (`emit Debug(x)`, `bool public debug`) and
+    # names like `whack`/`subtemp` were reported as developer-flagged concerns —
+    # fabricated markers that bury the real TODO/FIXME. (#3027)
+    _write(
+        tmp_path / "src" / "Vault.sol",
+        "emit Debug(x);\n"
+        "bool public debug;\n"
+        "event LogDebug();\n"
+        "function whack() public {}\n"
+        "address subtemp;\n",
+    )
+    assert _scan_todo_fixme_hack(tmp_path) == []
+
+
+def test_scan_still_flags_real_markers_after_boundary_fix(tmp_path: Path) -> None:
+    # The leading \b must not cost us the genuine markers, including one that
+    # follows punctuation rather than a space. (#3027)
+    _write(
+        tmp_path / "src" / "Vault.sol",
+        "// BUG: allowance not decremented\n"
+        "/*TODO: add reentrancy guard*/\n",
+    )
+    hits = _scan_todo_fixme_hack(tmp_path)
+    assert len(hits) == 2
+
+
+def test_scan_finds_monorepo_contracts(tmp_path: Path) -> None:
+    # Contracts under packages/core/contracts/ matched none of the four
+    # hard-coded top-level directory names, so a monorepo target reported zero
+    # markers however many its sources carried. (#3031)
+    _write(
+        tmp_path / "packages" / "core" / "contracts" / "V.sol",
+        "// TODO: fix rounding\n",
+    )
+    hits = _scan_todo_fixme_hack(tmp_path)
+    assert len(hits) == 1
+    assert "packages/core/contracts/V.sol" in hits[0]
+
+
+def test_scan_excludes_test_and_mock_scaffolding(tmp_path: Path) -> None:
+    # Test scaffolding under src/test/ both got its own TODOs reported as target
+    # concerns and stopped the walk before the real contracts/ tree. (#3031)
+    _write(tmp_path / "src" / "test" / "VaultTest.sol", "// TODO: scaffolding\n")
+    _write(tmp_path / "src" / "mocks" / "MockToken.sol", "// FIXME: stub\n")
+    _write(tmp_path / "contracts" / "Vault.sol", "// TODO: real marker\n")
+    hits = _scan_todo_fixme_hack(tmp_path)
+    assert len(hits) == 1
+    assert "Vault.sol" in hits[0]
+
+
+def test_scan_excludes_vendored_dependencies(tmp_path: Path) -> None:
+    # Vendored deps under lib/ and node_modules/ are not the audited system;
+    # their markers must not dilute the target's. (#3031)
+    _write(tmp_path / "lib" / "oz" / "ERC20.sol", "// TODO: upstream\n")
+    _write(tmp_path / "node_modules" / "dep" / "D.sol", "// HACK: upstream\n")
+    _write(tmp_path / "src" / "Vault.sol", "// TODO: ours\n")
+    hits = _scan_todo_fixme_hack(tmp_path)
+    assert len(hits) == 1
+    assert "src/Vault.sol" in hits[0]
+
+
+def test_collect_docs_truncates_oversized_readme(tmp_path: Path) -> None:
+    # A README larger than the 60k budget was dropped in full, producing an
+    # empty collected-docs that reads exactly like "this target ships no docs" —
+    # the spec-drift work then ran with no specification at all. (#3034)
+    (tmp_path / "README.md").write_text("SPEC-HEAD\n" + ("x" * 70_000))
+    sds = SpecDriftSources(readme="README.md")
+    result = _collect_docs(tmp_path, sds)
+    assert "SPEC-HEAD" in result
+    assert "truncated" in result
+    assert len(result) <= 60_000
+
+
+def test_collect_docs_truncation_respects_the_budget(tmp_path: Path) -> None:
+    # Truncating instead of dropping must not overshoot the budget the caller
+    # asked for, marker included. (#3034)
+    (tmp_path / "README.md").write_text("SPEC-HEAD\n" + ("A" * 1000))
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "whitepaper.md").write_text("B" * 1000)
+    sds = SpecDriftSources(readme="README.md", whitepaper="docs/whitepaper.md")
+    result = _collect_docs(tmp_path, sds, max_chars=200)
+    assert len(result) <= 200
+    assert result.startswith("## README.md")
+    assert "SPEC-HEAD" in result
+    assert "truncated" in result
+
+
+def test_run_doc_recon_notes_flag_truncated_docs(tmp_path: Path) -> None:
+    # recon.notes reported availability purely from the collected length, so a
+    # clipped excerpt was indistinguishable from the full specification. (#3034)
+    _write(tmp_path / "README.md", "# Proj\n" + ("y" * 80_000))
+    result = run_doc_recon(tmp_path, {}, {}, output_dir=tmp_path / "out")
+    assert "collected-docs.txt" in result.notes
+    assert "clipped" in result.notes
+
+
+def test_run_doc_recon_scans_rust_without_soroban_framework(tmp_path: Path) -> None:
+    # The Rust scanner ran only when the framework string said "soroban", and
+    # detect_framework never returns any other Rust ecosystem — so an Anchor
+    # program's markers were reported as zero. (#3035)
+    _write(
+        tmp_path / "programs" / "vault" / "src" / "lib.rs",
+        "// TODO: missing signer check\n",
+    )
+    result = run_doc_recon(
+        tmp_path, {"target": {"framework": ""}}, {}, output_dir=tmp_path / "out",
+    )
+    assert any("missing signer check" in t for t in result.gitHistory.todoFixmeHack)
+
+
+def test_run_doc_recon_scans_cairo_and_move_sources(tmp_path: Path) -> None:
+    # Same dispatch bug for the other packs: a Cairo or Move target ran the
+    # Solidity-only scanner and found nothing. (#3035)
+    _write(tmp_path / "src" / "vault.cairo", "// TODO: cairo marker\n")
+    _write(tmp_path / "sources" / "vault.move", "// FIXME: move marker\n")
+    result = run_doc_recon(tmp_path, {}, {}, output_dir=tmp_path / "out")
+    todos = result.gitHistory.todoFixmeHack
+    assert any("cairo marker" in t for t in todos)
+    assert any("move marker" in t for t in todos)
+
+
+def test_run_doc_recon_reads_history_from_a_worktree(tmp_path: Path) -> None:
+    # In a git worktree (or a submodule) `.git` is a file holding `gitdir: …`,
+    # so the is_dir() test dropped recent changes, contributors and the
+    # changelog for a target whose history was fully readable. (#3039)
+    (tmp_path / ".git").write_text("gitdir: /elsewhere/.git/worktrees/wt\n")
+    _write(tmp_path / "src" / "V.sol", "// TODO: check\n")
+    import subprocess
+    with patch(f"{MOD}.run") as m, patch(f"{MOD}.which") as w:
+        m.return_value = subprocess.CompletedProcess(
+            [], 0, stdout="abc1234 feat: add vault\n", stderr="",
+        )
+        w.return_value = None  # no git-cliff
+        result = run_doc_recon(tmp_path, {}, {}, output_dir=tmp_path / "out")
+    assert result.gitHistory.recentChanges == ["abc1234 feat: add vault"]
+    assert result.gitHistory.contributorCount == 1
 

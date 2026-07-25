@@ -26,11 +26,56 @@ PHASE = "1.2.6"
 # Cap on how many hazards the runner serialises into the artifact array. The
 # ``summary`` counts still describe the *full* set and flag ``truncated`` so a
 # consumer can reconcile ``len(array)`` against ``summary.total``. (#1832)
+# The set is severity-ordered before the cap applies, so what the array keeps is
+# the most severe, not the first files off the filesystem walk. (#2852)
 _HAZARD_CAP = 200
 
 
 def _log(msg: str) -> None:
     log(PHASE, msg)
+
+
+# Ranking used to order hazards before the array is capped, so the cap keeps the
+# most severe rather than whichever files the filesystem walk happened to visit
+# first. (#2852)
+_RISK_RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+
+
+def _hazard_order(h: IntegrationHazard) -> tuple[int, str, int, str]:
+    """Sort key: most severe first, then a stable (file, line, hazard)."""
+    return (_RISK_RANK.get(h.risk, 4), h.file, h.line, h.hazard)
+
+
+# A correct caller check is written many ways: ``require(msg.sender == X)``, a
+# custom-error ``if (msg.sender != X) revert NotX();``, or an ``onlyX`` modifier.
+# The guards used to demand one hardcoded identifier spelling (``poolManager``,
+# ``MORPHO``), so a fully-correct ``require(msg.sender == address(POOL_MANAGER))``
+# read as unguarded and stayed critical. Match the *shape* of the check instead
+# (guards are also compiled case-insensitively below). (#2902)
+_CALLER_CHECK = r"require\s*\(\s*msg\.sender\s*==|if\s*\(\s*msg\.sender\s*!="
+
+
+def _univ3_callback_hazard(kind: str) -> dict:
+    """Hazard entry for one of the Uniswap-v3 pay-back callbacks.
+
+    The swap, mint and flash callbacks are the same trust problem — an
+    unauthenticated caller invokes them with a forged amount-owed and the
+    contract pays out — but the pack only triggered on ``uniswapV3SwapCallback``
+    even though its own note said "swap/mint callbacks", so unauthenticated
+    ``uniswapV3MintCallback`` / ``uniswapV3FlashCallback`` implementations were
+    reported nowhere. (#2899)
+    """
+    return {
+        "trigger": rf"function\s+uniswapV3{kind}Callback",
+        "guard": rf"{_CALLER_CHECK}|CallbackValidation|verifyCallback",
+        "hazard": f"uniswapV3{kind}Callback without caller verification",
+        "requiredGuard": "verify msg.sender is the canonical pool",
+        "risk": "critical",
+        "note": (
+            "swap/mint/flash callbacks must verify the caller is the expected "
+            "pool or funds can be stolen"
+        ),
+    }
 
 
 # Each pack: protocol + version, detection hints (any match ⇒ pack applies),
@@ -64,14 +109,9 @@ _PACKS: list[dict] = [
                 "risk": "high",
                 "note": "Uniswap v3 slot0 is single-block manipulable; use observe()/TWAP",
             },
-            {
-                "trigger": r"function\s+uniswapV3SwapCallback",
-                "guard": r"require\s*\(\s*msg\.sender|CallbackValidation|verifyCallback",
-                "hazard": "uniswapV3SwapCallback without caller verification",
-                "requiredGuard": "verify msg.sender is the canonical pool",
-                "risk": "critical",
-                "note": "swap/mint callbacks must verify the caller is the expected pool or funds can be stolen",
-            },
+            _univ3_callback_hazard("Swap"),
+            _univ3_callback_hazard("Mint"),
+            _univ3_callback_hazard("Flash"),
         ],
     },
     {
@@ -80,15 +120,24 @@ _PACKS: list[dict] = [
         "hazards": [
             {
                 "trigger": r"function\s+unlockCallback",
-                "guard": r"require\s*\(\s*msg\.sender\s*==\s*(address\()?\s*poolManager|onlyPoolManager",
+                "guard": rf"{_CALLER_CHECK}|onlyPoolManager|onlyManager",
                 "hazard": "unlockCallback without PoolManager authorization",
                 "requiredGuard": "restrict caller to the PoolManager",
                 "risk": "critical",
                 "note": "Uniswap v4 unlock/callback must be gated to the PoolManager",
             },
             {
-                "trigger": r"function\s+(beforeSwap|afterSwap|beforeAddLiquidity)",
-                "guard": r"onlyPoolManager|require\s*\(\s*msg\.sender\s*==",
+                # All ten hook entrypoints are equally callable by anyone with
+                # attacker-chosen hookData; the trigger used to name only
+                # beforeSwap/afterSwap/beforeAddLiquidity, so an ungated
+                # afterAddLiquidity / before|afterRemoveLiquidity /
+                # before|afterDonate / before|afterInitialize was never
+                # checked. (#2905)
+                "trigger": (
+                    r"function\s+(before|after)"
+                    r"(Initialize|AddLiquidity|RemoveLiquidity|Swap|Donate)\b"
+                ),
+                "guard": rf"{_CALLER_CHECK}|onlyPoolManager|onlyManager",
                 "hazard": "hook entrypoint without PoolManager authorization",
                 "requiredGuard": "gate hooks to the PoolManager; validate hookData",
                 "risk": "high",
@@ -102,7 +151,7 @@ _PACKS: list[dict] = [
         "hazards": [
             {
                 "trigger": r"function\s+executeOperation",
-                "guard": r"require\s*\(\s*msg\.sender|initiator\s*==\s*address\(this\)",
+                "guard": rf"{_CALLER_CHECK}|initiator\s*==\s*address\(this\)",
                 "hazard": "flash-loan executeOperation without initiator/pool validation",
                 "requiredGuard": "verify caller is the LendingPool and initiator is self",
                 "risk": "critical",
@@ -116,7 +165,7 @@ _PACKS: list[dict] = [
         "hazards": [
             {
                 "trigger": r"function\s+executeOperation",
-                "guard": r"require\s*\(\s*msg\.sender|initiator\s*==\s*address\(this\)",
+                "guard": rf"{_CALLER_CHECK}|initiator\s*==\s*address\(this\)",
                 "hazard": "flash-loan executeOperation without initiator/pool validation",
                 "requiredGuard": "verify caller is the Pool and initiator is self",
                 "risk": "critical",
@@ -126,7 +175,16 @@ _PACKS: list[dict] = [
     },
     {
         "protocol": "balancer", "version": "v2",
-        "detect": [r"IVault", r"balancerVault", r"IBalancer"],
+        # A bare ``IVault`` is the name thousands of unrelated vault protocols
+        # give their own interface, and ``.getRate()`` is just as generic — the
+        # pair produced a spurious "Balancer read-only reentrancy" high on code
+        # that has never heard of Balancer. Require a Balancer-specific token
+        # instead. (#2907)
+        "detect": [
+            r"IBalancer", r"balancerVault", r"@balancer-labs",
+            r"VaultReentrancyLib", r"WeightedPool", r"IBasePool",
+            r"\.getPoolTokens\s*\(",
+        ],
         "hazards": [
             {
                 "trigger": r"\.getPoolTokens\s*\(|\.getRate\s*\(",
@@ -144,7 +202,7 @@ _PACKS: list[dict] = [
         "hazards": [
             {
                 "trigger": r"function\s+onMorpho\w+",
-                "guard": r"require\s*\(\s*msg\.sender\s*==\s*address\(\s*MORPHO|onlyMorpho",
+                "guard": rf"{_CALLER_CHECK}|onlyMorpho",
                 "hazard": "Morpho callback without caller authorization",
                 "requiredGuard": "restrict callback caller to the Morpho singleton",
                 "risk": "high",
@@ -179,7 +237,7 @@ def detect_integrations(text: str) -> list[tuple[str, str]]:
 
 
 def _enclosing_function_body(text: str, pos: int) -> str:
-    """Body of the function that *pos* belongs to (brace-matched).
+    """Signature *and* body of the function that *pos* belongs to.
 
     Handles both a trigger inside a function body (e.g. ``pool.slot0()``) and a
     trigger AT the ``function`` keyword itself (e.g. a ``function
@@ -187,6 +245,12 @@ def _enclosing_function_body(text: str, pos: int) -> str:
     pick up a ``function`` token that starts exactly at *pos*. Falls back to a
     ±window slice when no function boundary is found, so a guard search is scoped
     to a single function rather than the whole file.
+
+    The span starts at the ``function`` keyword, not at the body's ``{``, so the
+    modifier list is part of it. It used to start at the brace, which put every
+    modifier out of reach: the ``onlyPoolManager`` / ``onlyMorpho`` guard
+    alternatives could never match and an idiomatically-gated v4 hook or Morpho
+    callback was reported unauthorized at critical/high. (#2728)
 
     A bodiless interface/abstract declaration (``function foo(...) external;``)
     has no body of its own, so brace-matching from the *next* ``{`` would jump
@@ -211,9 +275,9 @@ def _enclosing_function_body(text: str, pos: int) -> str:
         elif text[i] == "}":
             depth -= 1
             if depth == 0:
-                return text[brace:i + 1]
+                return text[start:i + 1]
         i += 1
-    return text[brace:]
+    return text[start:]
 
 
 def scan_integration_hazards(
@@ -230,13 +294,17 @@ def scan_integration_hazards(
 
     _log("scanning integration version packs")
 
-    in_scope: list[str] = scope.get("inScope", [])
-    out_scope: list[str] = scope.get("outOfScope", [])
+    # An explicit ``null`` in scope.json is not an absent key, so ``or []``
+    # rather than a ``get`` default — otherwise the filter iterates None.
+    in_scope: list[str] = scope.get("inScope") or []
+    out_scope: list[str] = scope.get("outOfScope") or []
 
-    hazards: list[IntegrationHazard] = []
-    seen: set[tuple[str, str, int, str]] = set()
-
-    for f in _collect_source_files(repo):
+    # Read and comment-strip every in-scope file up front. The walk is sorted so
+    # the result — and in particular which hazards survive the array cap — is
+    # reproducible across clones; ``_collect_source_files`` returns an unsorted
+    # ``rglob``. (#2852)
+    sources: list[tuple[str, str]] = []
+    for f in sorted(_collect_source_files(repo)):
         rel = str(f.relative_to(repo))
         if in_scope and not any(rel.startswith(s) for s in in_scope):
             continue
@@ -251,13 +319,29 @@ def scan_integration_hazards(
         # accurate — deleting them shifted every subsequent line number. (#950)
         cleaned = _blank_block_comments(raw)
         cleaned = re.sub(r"//[^\n]*", "", cleaned)
+        sources.append((rel, cleaned))
 
-        for pack in _PACKS:
-            if not any(re.search(p, cleaned) for p in pack["detect"]):
-                continue
+    # Pack applicability is decided repo-wide, not per file: the interface import
+    # that identifies the integration normally sits in a base contract while the
+    # dangerous call sits in a derived contract in another file. Gating each file
+    # on its OWN detect tokens exempted both of them, so an unguarded
+    # single-block-manipulable ``pool.slot0()`` in a derived contract was
+    # reported nowhere. (#2908)
+    applicable = [
+        pack for pack in _PACKS
+        if any(re.search(p, text) for _rel, text in sources for p in pack["detect"])
+    ]
+
+    hazards: list[IntegrationHazard] = []
+    seen: set[tuple[str, str, int, str]] = set()
+
+    for rel, cleaned in sources:
+        for pack in applicable:
             for hz in pack["hazards"]:
                 trigger = re.compile(hz["trigger"], re.MULTILINE)
-                guard_re = re.compile(hz["guard"])
+                # Guards match case-insensitively so a check written against
+                # ``POOL_MANAGER``/``Morpho`` is not read as unguarded. (#2902)
+                guard_re = re.compile(hz["guard"], re.IGNORECASE)
                 for tm in trigger.finditer(cleaned):
                     # A ``function <name>`` trigger that lands on a bodiless
                     # interface/abstract declaration (``function foo(...) external;``)
@@ -296,6 +380,11 @@ def scan_integration_hazards(
                         note=note,
                     ))
 
+    # Order most-severe-first before anyone slices this list: the artifact array
+    # is capped, and keeping whichever hazards the filesystem walk yielded first
+    # silently dropped criticals behind 200 low/high entries from earlier
+    # files. (#2852)
+    hazards.sort(key=_hazard_order)
     _log(f"found {len(hazards)} integration hazards")
     return hazards
 
@@ -307,6 +396,8 @@ def run_integration_packs_scan(
     output_dir: Path | None = None,
 ) -> dict:
     """Standalone runner → dict ready for JSON serialisation."""
+    # ``scan_integration_hazards`` returns the set already severity-ordered, so
+    # the cap keeps the criticals rather than evicting them. (#2852)
     hazards = scan_integration_hazards(repo, scope)
     protocols = sorted({f"{h.protocol}-{h.version}" for h in hazards})
     emitted = hazards[:_HAZARD_CAP]
