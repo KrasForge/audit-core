@@ -14,6 +14,7 @@ Auditor-driven report assembly using 8A prep and 8B validation:
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from pathlib import Path
 
@@ -22,10 +23,16 @@ from audit_core.models import (
     Report,
     ReportFinding,
     ReportMeta,
+    RunProvenance,
+    ToolRun,
     TraceLink,
-    effective_severity,
 )
 from audit_core.phases.p8_reporting.cwe_swc import cwe_swc_for
+from audit_core.phases.p8_reporting.platform import (
+    DEFAULT_TEMPLATE,
+    PLATFORM_TEMPLATES,
+    resolve_template,
+)
 from audit_core.redact import RedactedMapping, redact_mapping
 from audit_core.runner import log, save_raw
 
@@ -120,6 +127,19 @@ def build_traceability(
 # ── 8C.1  Executive Summary & System Overview ───────────────────────────
 
 
+def _report_meta_from(meta_raw: dict) -> ReportMeta:
+    """Rebuild :class:`ReportMeta` from the 8A artefact block, field-complete.
+
+    Only keys ReportMeta declares are read, so an artefact carrying extra keys
+    degrades instead of raising; every declared field is carried, so 8A→8C
+    cannot drop one. (#2194)
+    """
+    if not isinstance(meta_raw, dict):
+        return ReportMeta()
+    known = {f.name for f in dataclasses.fields(ReportMeta)}
+    return ReportMeta(**{k: v for k, v in meta_raw.items() if k in known and v is not None})
+
+
 def compose_executive_summary(
     report_prep: dict,
     triaged_findings: dict,
@@ -137,15 +157,13 @@ def compose_executive_summary(
     """
     # ── Meta (carry from 8A) ──
     meta_raw = report_prep.get("meta") or {}
-    meta = ReportMeta(
-        commitHash=meta_raw.get("commitHash", ""),
-        platform=meta_raw.get("platform", ""),
-        scope=meta_raw.get("scope", ""),
-        auditor=meta_raw.get("auditor", ""),
-        date=meta_raw.get("date", ""),
-        toolsUsed=meta_raw.get("toolsUsed") or [],
-        methodology=meta_raw.get("methodology", ""),
-    )
+    # Built from `meta_raw` wholesale rather than field-by-field: the previous
+    # explicit constructor listed 7 of ReportMeta's 8 fields and silently
+    # dropped `coverageLimitations`, so a degraded run (#1279) — one where the
+    # dynamic-analysis runners never executed — rendered as a clean pass with an
+    # empty "Coverage & Limitations" section. Reconstructing from the artefact
+    # means a field added to ReportMeta can never be dropped here again. (#2194)
+    meta = _report_meta_from(meta_raw)
 
     # ── Severity distribution for exec summary ──
     # Count from the assembled report body (the ``ReportFinding`` list this run
@@ -297,6 +315,12 @@ def polish_findings(
             cwe=cwe,
             swc=swc,
             status=f.get("status") or "open",
+            # Cross-tier merge provenance from 8A's code-locus dedup (#1305).
+            # The dedup half shipped; this half — "shows one finding backed by
+            # the union of static/manual/dynamic evidence" — was dropped here,
+            # so a consumer reading report.json could not tell the finding had
+            # been independently corroborated. (#2197)
+            mergedFrom=list(f.get("mergedFrom") or []),
         ))
 
     _log(f"polished {len(results)} findings")
@@ -305,19 +329,10 @@ def polish_findings(
 
 # ── 8C.3  Platform-Specific Formatting ──────────────────────────────────
 
-_PLATFORM_FORMATS: dict[str, str] = {
-    "code4rena": "markdown-c4",
-    "c4": "markdown-c4",
-    # Cantina/CodeHawks/Hats each have their own report format, not C4's. (#1209)
-    "cantina": "markdown-cantina",
-    "codehawks": "markdown-codehawks",
-    "hats": "markdown-hats",
-    "sherlock": "markdown-sherlock",
-    "immunefi": "impact-first-immunefi",
-    "private": "pdf-private",
-}
-
-_DEFAULT_FORMAT = "markdown-generic"
+# Was a byte-identical copy of 8A's `_PLATFORM_TEMPLATES`; both now read the
+# one shared table so a new platform is added in exactly one place. (#2195)
+_PLATFORM_FORMATS = PLATFORM_TEMPLATES
+_DEFAULT_FORMAT = DEFAULT_TEMPLATE
 
 
 def apply_platform_format(
@@ -325,11 +340,9 @@ def apply_platform_format(
     scope: dict,
 ) -> tuple[list[ReportFinding], str]:
     """8C.3 — Apply platform-specific formatting rules."""
-    platform = (
-        (scope.get("engagement") or {}).get("platform")
-        or scope.get("platform") or ""
-    ).lower().strip()
-    fmt = _PLATFORM_FORMATS.get(platform, _DEFAULT_FORMAT)
+    # Shared resolver: a truthy non-dict `scope["engagement"]` used to raise
+    # here, taking down report-write *after* 8A had already succeeded. (#1781, #2195)
+    platform, fmt = resolve_template(scope)
 
     for f in findings:
         notes: list[str] = []
@@ -351,6 +364,21 @@ def apply_platform_format(
                 notes.append("[Immunefi] Missing required working PoC")
             if not f.impact or "$" not in f.impact:
                 notes.append("[Immunefi] Impact should lead with dollar amount at risk")
+        elif platform in ("codehawks", "hats"):
+            # CodeHawks/Hats had 8A templates and a format here but no note
+            # logic, so their findings carried no platform guidance at all.
+            # CodeHawks wants a PoC on High/Critical; both want root cause,
+            # impact and recommendation. (#2204, #1209)
+            tag = "CodeHawks" if platform == "codehawks" else "Hats"
+            sev = (f.severity or "").lower()
+            if platform == "codehawks" and sev in ("critical", "high") and not f.poc:
+                notes.append(f"[{tag}] Missing required PoC for High/Critical")
+            if not f.rootCause:
+                notes.append(f"[{tag}] Missing required root cause")
+            if not f.impact:
+                notes.append(f"[{tag}] Missing required impact")
+            if not f.recommendation:
+                notes.append(f"[{tag}] Missing required recommendation")
 
         f.platformNotes = "; ".join(notes) if notes else f.platformNotes
 
@@ -571,10 +599,19 @@ def _extract_informationals(
     validated_findings: dict,
     triaged_findings: dict,
 ) -> list[str]:
-    """Extract informational notes from discarded findings and low-severity items."""
+    """Notes for items that are deliberately *not* in the numbered finding set.
+
+    One home per item (#2198). Informational-severity **findings** keep their
+    ``I-`` id and stay in ``report.findings``; they are NOT repeated here, which
+    is what produced a "Findings (3)" section followed by an "Informationals (2)"
+    section restating two of them.
+
+    This carries only the p6 **discarded** candidates — items the pipeline
+    explicitly rejected, which have no report id — each with its discard reason,
+    so a reader can see what was considered and dismissed and why.
+    """
     informationals: list[str] = []
 
-    # Discarded findings from validation
     for d in validated_findings.get("discarded") or []:
         if isinstance(d, dict):
             title = d.get("title") or d.get("id") or ""
@@ -584,17 +621,6 @@ def _extract_informationals(
                 if reason:
                     note += f" — {reason}"
                 informationals.append(note)
-
-    # Informational-severity triaged findings — read the calibrated finalSeverity
-    # (falling back to severity) so a finding graded down to informational in p7C
-    # lands in this section instead of being missed by the stale triage grade.
-    # (#1960)
-    for f in triaged_findings.get("findings") or []:
-        sev = effective_severity(f).lower()
-        if sev == "informational":
-            title = f.get("title") or f.get("id") or ""
-            if title:
-                informationals.append(title)
 
     return informationals
 
@@ -734,6 +760,51 @@ def finalize_report_hygiene(
     return redact_mapping(report, roots)
 
 
+def _carry_provenance(*upstreams: dict | None) -> RunProvenance:
+    """Union the degradation provenance of the artefacts the report is built on.
+
+    The report is only as complete as its inputs: if any upstream artefact ran
+    degraded, the report did too. Tool names are unioned (order-stable, deduped)
+    and ``completeness`` is the worst of the upstream values. An input carrying
+    no provenance block contributes nothing. (#2194, #1290)
+    """
+    runs: list[ToolRun] = []
+    skipped: list[str] = []
+    seen_run: set[tuple[str, str]] = set()
+    seen_skip: set[str] = set()
+    degraded = False
+    completeness = 1.0
+
+    for art in upstreams:
+        prov = (art or {}).get("provenance") if isinstance(art, dict) else None
+        if not isinstance(prov, dict):
+            continue
+        for t in prov.get("toolsRun") or []:
+            if not isinstance(t, dict):
+                continue
+            key = (str(t.get("name", "")), str(t.get("version", "")))
+            if key in seen_run:
+                continue
+            seen_run.add(key)
+            runs.append(ToolRun(name=key[0], version=key[1], ok=bool(t.get("ok", True))))
+        for name in prov.get("toolsSkipped") or []:
+            if name and str(name) not in seen_skip:
+                seen_skip.add(str(name))
+                skipped.append(str(name))
+        degraded = degraded or bool(prov.get("degraded"))
+        value = prov.get("completeness")
+        if isinstance(value, (int, float)):
+            completeness = min(completeness, float(value))
+
+    degraded = degraded or bool(skipped) or any(not t.ok for t in runs)
+    return RunProvenance(
+        toolsRun=runs,
+        toolsSkipped=skipped,
+        degraded=degraded,
+        completeness=completeness,
+    )
+
+
 def run_manual_report_writing(
     repo: Path,
     report_prep: dict,
@@ -791,6 +862,14 @@ def run_manual_report_writing(
     _log("── 8C.8 Token & Signature Compatibility ──")
     token_compatibility = build_token_compatibility(value_flow)
 
+    # 8C.9 — degradation provenance for the report itself. `Report.provenance`
+    # existed and was never populated, so the second half of the renderer's
+    # `_coverage_limitation_lines` (#1290) was dead: neither source produced a
+    # line and the "Coverage & Limitations" section was empty even on a run that
+    # had degraded. Carry the upstream provenance forward so a report assembled
+    # from partial inputs says so. (#2194, #1290)
+    provenance = _carry_provenance(report_prep, triaged_findings, validated_findings)
+
     result = Report(
         meta=meta,
         executiveSummary=exec_summary,
@@ -802,6 +881,7 @@ def run_manual_report_writing(
         traceability=traceability,
         chainedExploits=chained_exploits,
         tokenCompatibility=token_compatibility,
+        provenance=provenance,
     )
 
     if output_dir:

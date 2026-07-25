@@ -579,3 +579,35 @@ def test_coercion_helpers_degrade_instead_of_raising():
     assert pl._as_int("bad", 7) == 7
     assert pl._as_int(True, 7) == 7
     assert pl._as_int("4", 0) == 4
+
+
+# ── #2210 — a bool is not an economic quantity ───────────────────────────
+
+
+def test_first_num_skips_bools():
+    # #2210: `float(True) == 1.0` raises nothing, so a bare float() silently
+    # accepted a malformed bool config figure. _is_number / _as_float already
+    # reject bools; _first_num bypassed that stated policy.
+    keys = ("valueAtRiskUsd", "tvlUsd")
+    assert pl._first_num({"valueAtRiskUsd": True}, keys) is None
+    assert pl._first_num({"valueAtRiskUsd": False}, keys) is None
+    # A bool must not shadow a real figure under a later key.
+    assert pl._first_num({"valueAtRiskUsd": True, "tvlUsd": 250.0}, keys) == 250.0
+    # Genuine numbers are unaffected.
+    assert pl._first_num({"valueAtRiskUsd": 1.0}, keys) == 1.0
+    assert pl._first_num({"valueAtRiskUsd": "12.5"}, keys) == 12.5
+    assert pl._first_num({}, keys) is None
+
+
+def test_estimator_paths_ignore_bool_config_figures(tmp_path):
+    # Both _first_num consumers must fall through to their defaults rather than
+    # present `true` -> 1.0 as a sourced figure.
+    est = CostOfCorruptionEstimator()
+    ctx = EstimatorContext(repo=tmp_path, skip_tools=True)
+
+    val, source, confidence = est._value_at_risk(ctx, {"valueAtRiskUsd": True}, 3000.0)
+    assert (source, confidence) == ("default", "low")
+    assert val == float(pl._DEFAULT_VALUE_AT_RISK_USD)
+
+    _cost, c_source, _c_conf, _meta = est._corruption_cost({"stakePerMemberUsd": True})
+    assert c_source == "default"

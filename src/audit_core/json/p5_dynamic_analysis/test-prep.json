@@ -7,7 +7,8 @@
     "skipped": 0,
     "coverage": {},
     "failedTests": [],
-    "gasReport": {}
+    "gasReport": {},
+    "status": ""
   },
   "discoveredInvariants": [
     {

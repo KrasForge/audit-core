@@ -166,3 +166,42 @@ class TestThemeing:
         html = render_html("report.json", REPORT, theme={})
         assert "class='brand'" not in html
         assert not re.search(r'src\s*=\s*["\']https?:', html)
+
+
+# ── #2199 / #2197 — the HTML path had the same render gaps ──────────────
+
+
+_REPORT_HTML = {
+    "meta": {"scope": "Vault"},
+    "findings": [{
+        "id": "H-01", "title": "Reentrancy", "severity": "High",
+        "description": "The withdraw path re-enters before state is written.",
+        "cwe": "CWE-284", "swc": "SWC-107", "mergedFrom": ["S-1", "M-1"],
+        "disclosure": {"track": "coordinated", "embargoDays": 30,
+                       "publicOn": "2026-02-01"},
+    }],
+}
+
+
+def test_html_renders_description_tags_merged_from_and_disclosure():
+    html = render_html("report.json", _REPORT_HTML)
+    assert "re-enters before state is written" in html
+    assert "CWE-284" in html
+    assert "SWC-107" in html
+    assert "Corroborated by:" in html
+    assert "S-1, M-1" in html
+    assert "coordinated" in html
+
+
+def test_html_exec_view_keeps_tags_but_drops_the_narrative():
+    html = render_html("report.json", _REPORT_HTML, view="exec")
+    assert "CWE-284" in html
+    assert "re-enters before state is written" not in html
+
+
+def test_html_finding_without_new_fields_still_renders():
+    html = render_html("report.json", {"findings": [
+        {"id": "L-01", "title": "x", "severity": "Low"},
+    ]})
+    assert "L-01" in html
+    assert "Corroborated by:" not in html

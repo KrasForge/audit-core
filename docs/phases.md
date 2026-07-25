@@ -36,7 +36,7 @@ complete tool/artifact set, subagent team, and gotchas:
 
 The framework makes **no LLM API calls** — the agent (you) is the reasoning layer that
 sequences the tools and interprets the artifacts. The surface is large: **212 MCP tools**
-and **214 core CLI subcommands** (350 with the 11 non-EVM packs), including **58
+and **217 core CLI subcommands** (350 with the 11 non-EVM packs), including **58
 source-level `*_scan` detectors**. Don't enumerate it — pick by phase.
 
 ## Reading conventions
@@ -392,7 +392,7 @@ doing."
 | `exploit_prep` | Foundry-style PoC scaffolds with `// TODO` fill-ins (setup, attack call, assertion) + economics templates → `exploit-prep.json` |
 | `exploit_chains` | Compose multi-step chains where findings combine into a larger impact → `exploit-chains.json` |
 | `exploit_validation` | Red-team checklists, compilation, incentive screens against each PoC → `exploit-validation.json` |
-| `economic_modeling` · `economic_attack_paths` · `profitability_ledger` | Attacker capital, flash-loan availability, gas/MEV cost, net profit; liquidation cascades; governance-attack cost |
+| `economic_modeling` · `economic_attack_paths` · `profitability_ledger` | Attacker capital, flash-loan availability, gas/MEV cost, net profit; liquidation cascades; governance-attack cost. All three have CLI twins (`economic-modeling` gained one in #2208, closing the last p6 dual-surface gap) |
 | `validated_findings` | Promote the candidates that survive validation → `validated-findings.json` |
 | `prepare_author_fields` / `apply_author_fields` | The propose→apply bridge for author-supplied fields |
 

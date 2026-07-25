@@ -397,3 +397,71 @@ class TestRedaction:
         assert by_rule["gas-griefing"]["message"]["text"] == "unbounded loop"
         loc = by_rule["stale-oracle"]["locations"][0]["physicalLocation"]
         assert loc["artifactLocation"]["uri"] == "src/Oracle.sol"
+
+
+# ── #2201 — the 8A.6 CWE/SWC tags must reach a consumer ─────────────────
+
+
+class TestCweSwcTags:
+    """`cwe_swc.py` named the SARIF exporter as its consumer, but the exporter
+    sourced findings from static-analysis.json / triaged-findings.json and never
+    read report.json — so the tags were produced and consumed by nothing.
+    `grep -n 'cwe\\|swc' src/audit_core/sarif.py` used to return nothing. (#2201)"""
+
+    _STATIC = {"runs": [{"findings": [
+        {"detector": "reentrancy", "severity": "high", "description": "d",
+         "file": "src/Vault.sol", "line": 42, "findingId": "CAND-001"},
+    ]}]}
+    _REPORT = {"findings": [
+        {"id": "H-01", "findingId": "CAND-001", "sourceId": "F-001",
+         "cwe": "CWE-284", "swc": "SWC-107"},
+    ]}
+
+    def test_tags_are_joined_onto_matching_results(self):
+        doc = findings_to_sarif(self._STATIC, None, self._REPORT)
+        result = doc["runs"][0]["results"][0]
+        assert result["properties"]["tags"] == ["CWE-284", "SWC-107"]
+
+    def test_cwe_taxonomy_is_emitted(self):
+        doc = findings_to_sarif(self._STATIC, None, self._REPORT)
+        run = doc["runs"][0]
+        assert run["taxonomies"][0]["name"] == "CWE"
+        assert [t["id"] for t in run["taxonomies"][0]["taxa"]] == ["CWE-284"]
+        assert run["results"][0]["taxa"][0]["id"] == "CWE-284"
+
+    def test_join_falls_back_to_the_source_id(self):
+        static = {"runs": [{"findings": [
+            {"detector": "reentrancy", "severity": "high", "sourceId": "F-001"},
+        ]}]}
+        doc = findings_to_sarif(static, None, self._REPORT)
+        assert "CWE-284" in doc["runs"][0]["results"][0]["properties"]["tags"]
+
+    def test_triaged_fallback_results_are_tagged_too(self):
+        triaged = {"findings": [{"id": "H-01", "severity": "high", "title": "t"}]}
+        doc = findings_to_sarif(None, triaged, self._REPORT)
+        assert "CWE-284" in doc["runs"][0]["results"][0]["properties"]["tags"]
+
+    def test_absent_report_changes_nothing(self):
+        # Graceful degradation: a run that never reached p8 still exports.
+        doc = findings_to_sarif(self._STATIC, None, None)
+        result = doc["runs"][0]["results"][0]
+        assert "properties" not in result or "tags" not in result.get("properties", {})
+        assert "taxonomies" not in doc["runs"][0]
+
+    def test_untagged_finding_gets_no_empty_tag_list(self):
+        report = {"findings": [{"id": "H-01", "findingId": "CAND-001",
+                                "cwe": "", "swc": ""}]}
+        doc = findings_to_sarif(self._STATIC, None, report)
+        result = doc["runs"][0]["results"][0]
+        assert "tags" not in result.get("properties", {})
+
+    def test_build_sarif_reads_report_json(self, tmp_path):
+        import json as _json
+        (tmp_path / "p3_automated_triage").mkdir(parents=True)
+        (tmp_path / "p8_reporting").mkdir(parents=True)
+        (tmp_path / "p3_automated_triage" / "static-analysis.json").write_text(
+            _json.dumps(self._STATIC))
+        (tmp_path / "p8_reporting" / "report.json").write_text(
+            _json.dumps(self._REPORT))
+        doc = build_sarif(tmp_path)
+        assert "CWE-284" in doc["runs"][0]["results"][0]["properties"]["tags"]

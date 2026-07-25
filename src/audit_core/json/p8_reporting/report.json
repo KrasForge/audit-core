@@ -6,7 +6,8 @@
     "auditor": "",
     "date": "",
     "toolsUsed": [],
-    "methodology": ""
+    "methodology": "",
+    "coverageLimitations": []
   },
   "executiveSummary": "",
   "systemOverview": "",
@@ -20,6 +21,7 @@
       "rootCause": "",
       "attackScenario": "",
       "impact": "",
+      "description": "",
       "poc": "",
       "recommendation": "",
       "platformNotes": "",
@@ -29,7 +31,8 @@
       "sourceId": "",
       "cwe": "",
       "swc": "",
-      "status": "open | confirmed | acknowledged"
+      "status": "open | confirmed | acknowledged",
+      "mergedFrom": []
     }
   ],
   "informationals": [],

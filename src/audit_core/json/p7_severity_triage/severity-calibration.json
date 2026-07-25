@@ -7,7 +7,8 @@
       "chainDetection": {
         "isChained": false,
         "chainedWith": [],
-        "chainedSeverity": ""
+        "chainedSeverity": "",
+        "chainRationale": ""
       },
       "conditionAnnotation": {
         "hasConditions": false,

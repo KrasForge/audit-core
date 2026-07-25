@@ -30,6 +30,12 @@ from audit_core.models import (
     canonical_finding_id,
     effective_severity,
 )
+from audit_core.phases.p8_reporting.platform import (
+    DEFAULT_TEMPLATE,
+    PLATFORM_TEMPLATES,
+    engagement,
+    resolve_template,
+)
 from audit_core.runner import log, save_raw
 
 PHASE = "8A"
@@ -39,17 +45,9 @@ def _log(msg: str) -> None:
     log(PHASE, msg)
 
 
-def _engagement(scope: dict) -> dict:
-    """Return ``scope['engagement']`` as a dict, or ``{}``.
-
-    A truthy non-dict ``engagement`` (e.g. ``{"engagement": "code4rena"}``)
-    would make ``(scope.get("engagement") or {}).get(...)`` raise; guard it the
-    same way the ``target`` handling already does. (#1781)
-    """
-    if not isinstance(scope, dict):
-        return {}
-    eng = scope.get("engagement")
-    return eng if isinstance(eng, dict) else {}
+# Re-exported so existing 8A callers/tests keep working; the implementation and
+# the platform table now live in one shared place for 8A/8B/8C. (#1781, #2195)
+_engagement = engagement
 
 
 # ── 8A.1  Report Skeleton Generation ────────────────────────────────────
@@ -351,6 +349,13 @@ def prefill_finding_templates(
             rootCause=f.get("rootCause", ""),
             attackScenario=scenario,
             impact=f.get("impact", ""),
+            # The finding's narrative body. 8A never populated it, so
+            # `polish_findings`' "carry the 8A-drafted narrative forward"
+            # (#1664) described a source that did not exist and the only writer
+            # was the posture-B `apply_report_writeups`. Seed it from whatever
+            # narrative the upstream finding already carries; the posture-B
+            # writeup pass still overwrites it with authored prose. (#2199)
+            description=f.get("description") or f.get("summary") or "",
             poc=poc_file,
             # recommendation has no upstream source on TriagedFinding or
             # ValidatedFinding — 8C / the LLM writer owns this field.
@@ -381,30 +386,15 @@ def prefill_finding_templates(
 
 # ── 8A.4  Platform Template Selection ───────────────────────────────────
 
-_PLATFORM_TEMPLATES: dict[str, str] = {
-    "code4rena": "markdown-c4",
-    "c4": "markdown-c4",
-    # Cantina/CodeHawks/Hats each have their own report format, not C4's. (#1209)
-    "cantina": "markdown-cantina",
-    "codehawks": "markdown-codehawks",
-    "hats": "markdown-hats",
-    "sherlock": "markdown-sherlock",
-    "immunefi": "impact-first-immunefi",
-    "private": "pdf-private",
-}
-
-_DEFAULT_TEMPLATE = "markdown-generic"
+# One table, shared with 8C's format selection — they were byte-identical
+# copies. (#2195)
+_PLATFORM_TEMPLATES = PLATFORM_TEMPLATES
+_DEFAULT_TEMPLATE = DEFAULT_TEMPLATE
 
 
 def select_platform_template(scope: dict) -> str:
     """8A.4 — Select report format template based on platform."""
-    platform = (
-        _engagement(scope).get("platform")
-        or scope.get("platform") or ""
-    ).lower().strip()
-    template = _PLATFORM_TEMPLATES.get(platform, "")
-    if not template:
-        template = _DEFAULT_TEMPLATE
+    platform, template = resolve_template(scope)
     _log(f"selected template '{template}' for platform '{platform or 'unknown'}'")
     return template
 
@@ -542,23 +532,17 @@ def run_automated_report_prep(
         if isinstance(f, dict):
             findings.append(f)
 
-    # Also check for discarded findings as informational candidates
-    for d in validated_findings.get("discarded") or []:
-        if isinstance(d, dict):
-            did = d.get("id") or d.get("findingId") or d.get("candidateId") or ""
-            if did and not any(
-                (f.get("findingId") or f.get("id")) == did for f in findings
-            ):
-                # Treat discarded as Informational. DiscardedCandidate carries
-                # its substance in `reason` (id/title/reason/sourcePhase/
-                # sourceId); surface it via rootCause so the note is not blank.
-                # Build a NEW dict — never mutate the caller's input.
-                reason = d.get("reason", "")
-                findings.append({
-                    **d,
-                    "severity": d.get("severity") or "Informational",
-                    "rootCause": d.get("rootCause") or reason,
-                })
+    # p6 *discarded* candidates are explicit false positives. They used to be
+    # appended here as Informational, so they flowed through assign_finding_ids
+    # → prefill_finding_templates → polish_findings and landed in
+    # report.findings with a real `I-` report id — a candidate the pipeline
+    # explicitly rejected, presented in the numbered finding table and counted
+    # in the exec summary's "Identified N finding(s)". 8C then re-collected the
+    # same items into report.informationals, so each was listed twice.
+    #
+    # They are not findings and do not enter the numbered set. Their home is
+    # `report.informationals`, with the discard reason attached, which
+    # `_extract_informationals` (8C) builds. (#2198)
 
     # Cross-tier dedup/merge — collapse duplicate findings that the static
     # (p3), manual (p4) and dynamic (p5) tiers reported for the same code locus

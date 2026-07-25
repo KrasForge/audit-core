@@ -130,3 +130,58 @@ def test_apply_finding_skips_when_no_blank_fields():
     assert res["apply"]["appliedCount"] == 0
     assert res["apply"]["skipped"][0] == {
         "id": "H-01", "reason": "no blank fields to fill"}
+
+
+# ── #2207 — hygiene must not depend on which tool wrote report.json last ─
+
+
+def test_applied_prose_is_relativized_on_disk(tmp_path):
+    """`report_write` scrubs report.json through `finalize_report_hygiene`
+    before writing; `apply_report_writeups` wrote the same file directly, so
+    agent prose quoting a scaffold path landed absolute in report.json and
+    stayed absolute until the next full report-write — reintroducing the
+    /home/<user>/… leak #1967 exists to prevent. Path relativization is not a
+    trust question, so it now runs unconditionally. (#2207)"""
+    import json as _json
+
+    repo = tmp_path / "target"
+    out = tmp_path / "target" / "audit-output" / "p8_reporting"
+    out.mkdir(parents=True)
+    (repo / "src").mkdir(parents=True, exist_ok=True)
+
+    report = {"findings": [{"id": "H-01", "title": "x"}]}
+    proposals = [{
+        "id": "H-01",
+        "description": f"see {repo}/src/Vault.sol:42 for the unguarded call",
+    }]
+    apply_report_writeups(report, proposals, output_dir=out, repo=repo)
+
+    on_disk = _json.loads((out / "report.json").read_text())
+    prose = on_disk["findings"][0]["description"]
+    assert str(repo) not in prose, prose
+    assert "src/Vault.sol:42" in prose
+
+
+def test_prose_is_still_stored_verbatim_apart_from_paths(tmp_path):
+    # The "trusted client, verbatim prose" posture is kept for the *secrets*
+    # pass — only relativization is unconditional.
+    import json as _json
+
+    out = tmp_path / "p8_reporting"
+    out.mkdir(parents=True)
+    report = {"findings": [{"id": "H-01", "title": "x"}]}
+    apply_report_writeups(
+        report, [{"id": "H-01", "description": "plain prose, no paths"}],
+        output_dir=out, repo=tmp_path,
+    )
+    on_disk = _json.loads((out / "report.json").read_text())
+    assert on_disk["findings"][0]["description"] == "plain prose, no paths"
+
+
+def test_no_roots_is_a_no_op(tmp_path):
+
+    out = tmp_path / "p8_reporting"
+    out.mkdir(parents=True)
+    report = {"findings": [{"id": "H-01", "title": "x"}]}
+    res = apply_report_writeups(report, [{"id": "H-01", "description": "rc"}])
+    assert res["apply"]["appliedCount"] == 1

@@ -9,9 +9,9 @@ framework ever calling an LLM API (posture B).
 
 1. :func:`prepare_severity_decision_tasks` — one task per finding carrying the
    7A prep signals (rubric, typical severity, calibrated confidence, triage
-   pre-fills) and the 7B calibration signals (severity suggestion, the prior
-   ``llmSeverity`` + ``severityReasoning``, chain rationale, warnings). No LLM
-   call.
+   pre-fills) and the 7B calibration signals (severity suggestion, chain
+   detection + rationale, condition annotation, design-vs-impl, warnings). No
+   LLM call.
 2. The agent weighs the signals and proposes ``finalSeverity`` + ``justification``.
 3. :func:`apply_severity_decisions` — writes those keys onto the matching
    ``triaged-findings.json`` records (free-form keys the 7C merge already
@@ -42,7 +42,8 @@ _SCHEMA_HINT: dict[str, str] = {
 _INSTRUCTIONS = (
     "Weigh the 7A prep + 7B calibration signals for this finding and propose a "
     "final severity with a written justification. Reconcile any divergence "
-    "(e.g. the prior llmSeverity vs the suggestion) explicitly. Return a JSON "
+    "between the calibration suggestion and the platform rubric explicitly. "
+    "Return a JSON "
     "object keyed by findingId. This is a proposal the auditor confirms — they "
     "own the accountable grade."
 )
@@ -98,8 +99,6 @@ def prepare_severity_decision_tasks(
                 },
                 "calibration": {
                     "severitySuggestion": c.get("severitySuggestion"),
-                    "llmSeverity": c.get("llmSeverity"),
-                    "severityReasoning": c.get("severityReasoning"),
                     "chainDetection": c.get("chainDetection"),
                     "conditionAnnotation": c.get("conditionAnnotation"),
                     "designVsImpl": c.get("designVsImpl"),

@@ -808,3 +808,107 @@ class TestAllRenderersWithEmptyData:
         assert len(md) > 0
         # Should start with a Markdown heading
         assert md.lstrip().startswith("#")
+
+
+# ── #2199 / #2197 / #2203 — fields that reached no reader ───────────────
+
+
+class TestReportRenderGaps:
+    """Four per-finding fields were computed, stored in report.json, and
+    rendered by neither the Markdown nor the HTML path. (#2199, #2197)"""
+
+    _REPORT = {
+        "meta": {"scope": "Vault", "toolsUsed": ["slither", "echidna"]},
+        "findings": [{
+            "id": "H-01", "title": "Reentrancy", "severity": "High",
+            "confidence": "high", "rootCause": "no guard",
+            "description": "The withdraw path re-enters before state is written.",
+            "cwe": "CWE-284", "swc": "SWC-107",
+            "mergedFrom": ["S-1", "M-1"],
+            "disclosure": {"track": "coordinated", "embargoDays": 30,
+                           "publicOn": "2026-02-01", "safeHarbor": "Immunefi v2"},
+        }],
+    }
+
+    def _md(self) -> str:
+        return render("report.json", self._REPORT)
+
+    def test_description_is_rendered(self):
+        assert "re-enters before state is written" in self._md()
+
+    def test_cwe_and_swc_tags_are_rendered(self):
+        md = self._md()
+        assert "CWE-284" in md
+        assert "SWC-107" in md
+
+    def test_merged_from_is_rendered(self):
+        assert "Corroborated by:" in self._md()
+        assert "S-1, M-1" in self._md()
+
+    def test_disclosure_block_is_rendered(self):
+        md = self._md()
+        assert "coordinated" in md
+        assert "2026-02-01" in md
+
+    def test_severity_table_is_rendered(self):
+        # docs/reporting.md and the report-writer brief both promise a
+        # calibrated severity table (counts by tier); Markdown emitted none.
+        md = self._md()
+        assert "Severity Summary" in md
+        assert "| High | 1 |" in md or "High" in md
+
+    def test_tools_run_appendix_is_rendered(self):
+        md = self._md()
+        assert "Appendix — Tools Run" in md
+        assert "echidna" in md
+
+    def test_a_finding_without_the_new_fields_still_renders(self):
+        md = render("report.json", {"findings": [
+            {"id": "L-01", "title": "x", "severity": "Low"},
+        ]})
+        assert "L-01" in md
+        assert "Corroborated by:" not in md
+        assert "Disclosure:" not in md
+
+
+# ── #2200 — report-prep / report-validation render their whole artefact ──
+
+
+def test_report_prep_renders_submission_pre_sort_flags():
+    """8A.5's flags existed only inside report-prep.json: the renderer omitted
+    `submissionPreSort` entirely and `build_submission_order` strips them on the
+    way into report.json. (#2200)"""
+    md = render("report-prep.json", {
+        "meta": {"scope": "Vault", "methodology": "manual + static",
+                 "toolsUsed": ["slither"],
+                 "coverageLimitations": ["dynamic analysis did not run"]},
+        "platformTemplate": "markdown-c4",
+        "submissionPreSort": ["H-01 [low-confidence-review; possible-duplicate:M-03]",
+                              "M-01"],
+    })
+    assert "Submission Pre-Sort" in md
+    assert "low-confidence-review" in md
+    assert "possible-duplicate:M-03" in md
+    assert "markdown-c4" in md
+    assert "manual + static" in md
+    assert "dynamic analysis did not run" in md
+
+
+def test_report_validation_renders_platform_compliance_and_rebuttals():
+    """`platformCompliance` (8B.4) was not rendered at all, and `disputePrep`
+    rendered only `likelyCounterarguments`, dropping `rebuttalTemplates`. (#2200)"""
+    md = render("report-validation.json", {
+        "platformCompliance": [
+            {"assignedId": "H-01", "compliant": False,
+             "issues": ["Code4rena requires inline PoC for High/Critical findings"]},
+            {"assignedId": "M-01", "compliant": True, "issues": []},
+        ],
+        "disputePrep": [{
+            "assignedId": "H-01",
+            "likelyCounterarguments": ["admin is trusted"],
+            "rebuttalTemplates": ["The role is not timelocked, so..."],
+        }],
+    })
+    assert "Platform Compliance" in md
+    assert "requires inline PoC" in md
+    assert "The role is not timelocked" in md

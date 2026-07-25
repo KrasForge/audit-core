@@ -999,3 +999,86 @@ class TestMCPReportValidation:
         for tool in mcp._tool_manager._tools.values():
             tool_names.append(tool.name)
         assert "report_validation" in tool_names
+
+
+# ── #2195 / #2204 — compliance on platforms 8B never had a rubric for ───
+
+
+def test_check_platform_compliance_survives_non_dict_engagement():
+    """#1781's guard landed only in 8A; 8B crashed on the same scope with an
+    AttributeError *after* 8A had already succeeded. (#2195)"""
+    res = check_platform_compliance(
+        [{"assignedId": "H-01", "severity": "high"}],
+        {"engagement": "code4rena", "target": {}},
+    )
+    assert len(res) == 1
+
+
+def test_codehawks_high_without_evidence_is_not_compliant():
+    """#1209 gave CodeHawks/Hats 8A templates and 8C formats but never extended
+    `_PLATFORM_REQUIREMENTS`, so a High with no PoC, no root cause, no impact
+    and no recommendation passed compliance clean. (#2204)"""
+    res = check_platform_compliance(
+        [{"assignedId": "H-01", "severity": "high"}],
+        {"engagement": {"platform": "codehawks"}},
+    )
+    assert res[0].compliant is False
+    assert any("PoC" in i for i in res[0].issues)
+    assert any("root cause" in i for i in res[0].issues)
+
+
+def test_hats_requirements_are_checked():
+    res = check_platform_compliance(
+        [{"assignedId": "M-01", "severity": "medium"}],
+        {"engagement": {"platform": "hats"}},
+    )
+    assert res[0].compliant is False
+    assert res[0].issues
+
+
+def test_a_fully_documented_codehawks_finding_is_compliant():
+    res = check_platform_compliance(
+        [{"assignedId": "H-01", "severity": "high", "poc": "test/Exploit.t.sol",
+          "rootCause": "missing check", "impact": "$1M drained",
+          "recommendation": "add the check"}],
+        {"engagement": {"platform": "codehawks"}},
+    )
+    assert res[0].compliant is True
+
+
+def test_unknown_platform_still_reports_no_requirements():
+    # An engagement on a platform 8A does not know either is unchanged: there is
+    # no rubric to be missing, so nothing is flagged.
+    res = check_platform_compliance(
+        [{"assignedId": "H-01", "severity": "high"}],
+        {"engagement": {"platform": "some-new-platform"}},
+    )
+    assert res[0].compliant is True
+    assert res[0].issues == []
+
+
+# ── #2206 — boundary-aware prose-quality matching ───────────────────────
+
+
+def test_vague_root_cause_does_not_fire_inside_a_longer_word():
+    """`"issue" in rc` fired inside "issuer" and `"bad"` inside "badge". #1784
+    gave 8A.5 and 8B.5 boundary-aware matchers for exactly this reason; these
+    two tables were left on substring. (#2206)"""
+    flags = check_hardening([{
+        "assignedId": "H-01",
+        "rootCause": "The issuer badge is minted twice",
+        "impact": "x", "recommendation": "y", "affectedCode": "A.sol:1",
+        "poc": "t.sol",
+    }])
+    vague = [f for f in flags if f.category == "vague-root-cause"]
+    assert vague == [], [f.flag for f in vague]
+
+
+def test_genuinely_vague_root_cause_is_still_flagged():
+    flags = check_hardening([{
+        "assignedId": "H-01",
+        "rootCause": "incorrect handling",
+        "impact": "x", "recommendation": "y", "affectedCode": "A.sol:1",
+        "poc": "t.sol",
+    }])
+    assert any(f.category == "vague-root-cause" for f in flags)

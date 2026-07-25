@@ -9,7 +9,8 @@
       "counterexample": "",
       "duration": "",
       "coverage": "",
-      "notes": ""
+      "notes": "",
+      "findingId": ""
     }
   ],
   "violations": [

@@ -16,6 +16,7 @@ import re
 from collections.abc import Callable
 from pathlib import Path
 
+from audit_core import severity_rubrics
 from audit_core.confidence import compute_confidence
 from audit_core.exploit_chaining import rich_tokens
 from audit_core.known_issues import build_known_issue_store
@@ -354,27 +355,65 @@ def _corroborate_economic_paths(
     prep_findings: list[SeverityPrepFinding],
     economic_paths: dict,
 ) -> None:
-    """Mark findings referenced by a *profitable* economic attack path (Phase
-    6.8) as ``triagePreFill.chainable`` in the severity-prep artifact.
+    """Fold Phase-6.8 profitable economic attack paths into severity-prep.
 
-    ``chainable`` is an explainable *artifact hint* for the reading agent / the
-    7C manual severity judgment — it has no programmatic p7B/p7C consumer (7B
-    re-derives chains from code tokens via ``detect_chains``), so this only
-    annotates the artifact, it is not an automated escalation input. Purely
-    additive: it only ever *sets* ``chainable`` True, never clears it, so it
-    composes with the ``_detect_chainable`` pass in :func:`prefill_triage`.
-    (#1176; wiring clarified in #1751)
+    Two effects, both keyed on a path's ``crossRefs``:
+
+    1. ``triagePreFill.chainable`` — an explainable *artifact hint* for the
+       reading agent / the 7C manual severity judgment. It is **advisory only**:
+       it has no programmatic p7B/p7C consumer (7B re-derives chains from code
+       tokens via ``detect_chains``), so it annotates the artifact rather than
+       driving an automated escalation. Purely additive — it only ever *sets*
+       ``chainable`` True, so it composes with the ``_detect_chainable`` pass in
+       :func:`prefill_triage`. (#1176; wiring clarified in #1751)
+
+    2. ``impactFloor`` — the p6 economic verdict reaching the **grade**. A path
+       the search proved net-profitable, whose sink impact it graded
+       Critical/High, is a corroborated value-at-risk on every finding it rests
+       on; it seeds the same #1964 impact floor the threat model uses, so the
+       finding is not capped away for lack of an authored PoC. This is the
+       raising direction, symmetric with the phase's documented lowering rule
+       ("an explicit 'not profitable' verdict genuinely lowers severity"), which
+       previously had a mechanism while raising had none — ``maxSeverity`` was
+       documented "for the p7 severity pass" that never read it. The floor only
+       ever raises: an unprofitable path, or one graded below the finding's
+       existing floor, changes nothing. (#2225, #1964)
     """
     referenced: set[str] = set()
+    econ_floor: dict[str, str] = {}
     for path in economic_paths.get("paths") or []:
-        if isinstance(path, dict) and path.get("profitable"):
-            for ref in path.get("crossRefs") or []:
-                referenced.add(str(ref))
+        if not isinstance(path, dict) or not path.get("profitable"):
+            continue
+        sev = str(path.get("severity") or "").strip()
+        for ref in path.get("crossRefs") or []:
+            ref_id = str(ref)
+            referenced.add(ref_id)
+            if sev:
+                econ_floor[ref_id] = max_severity(econ_floor.get(ref_id, ""), sev)
     if not referenced:
         return
+    raised = 0
     for spf in prep_findings:
-        if spf.findingId in referenced:
-            spf.triagePreFill.chainable = True
+        if spf.findingId not in referenced:
+            continue
+        spf.triagePreFill.chainable = True
+        floor = econ_floor.get(spf.findingId, "")
+        # "info" is EconomicAttackPath.severity's default — it corroborates
+        # nothing, so it must not become a floor.
+        if not floor or floor.lower() in ("", "info", "informational"):
+            continue
+        new_floor = _title_case_severity(max_severity(spf.impactFloor or "", floor))
+        if new_floor != spf.impactFloor:
+            raised += 1
+        spf.impactFloor = new_floor
+        spf.typicalSeverity = _title_case_severity(
+            max_severity(spf.typicalSeverity or "", new_floor)
+        )
+    if raised:
+        _log(
+            f"economic paths raised the impact floor on {raised} finding(s) "
+            f"(profitable path severity)"
+        )
 
 
 # ── 7A.3  Confidence Auto-Score ─────────────────────────────────────────
@@ -499,7 +538,13 @@ _PLATFORM_ALIASES: dict[str, str] = {
 # rule fires (otherwise the applied rules themselves are the note).
 _RUBRIC_NOTES: dict[str, str] = {
     "code4rena": "Code4rena: assets-at-risk test — direct theft/insolvency = High (no Critical tier); non-fund-loss single-user issues cap at Medium; sub-Medium collapses to QA (no Low tier)",
-    "cantina": "Cantina: assets-at-risk rubric — direct theft/insolvency = Critical/High; non-fund-loss single-user issues cap at Medium; low-confidence non-fund-loss = QA",
+    # Cantina grades purely off the impact×likelihood grid (`_rubric_cantina`),
+    # bypasses the generic caps, and has no QA tier. The former note described
+    # an assets-at-risk rubric with a QA tier that Cantina no longer uses. It is
+    # in practice unreachable — the grid always yields an applied rule, so
+    # `notes` never falls back to the base note — but a wrong description does
+    # not belong in the platform notes table. (#2223)
+    "cantina": "Cantina: impact × likelihood grid (see severity_rubrics.json); full Critical/High/Medium/Low/Informational scale, no QA tier",
     "codehawks": "CodeHawks: assets-at-risk rubric — direct theft/insolvency = High (no Critical tier); non-fund-loss single-user issues cap at Medium; sub-Medium collapses to QA (no Low tier)",
     "sherlock": "Sherlock: strict Medium definition — findings requiring external conditions capped at Medium; sub-Medium is invalid (no Low bucket)",
     "immunefi": "Immunefi: impact-first — scaled by funds-at-risk; runnable PoC required for Critical/High",
@@ -601,16 +646,22 @@ def _rubric_code4rena(sev: str, ctx: dict) -> tuple[str, list[str]]:
 # ``(likelihood, impact)`` with both axes in {"high","medium","low"}; the cell
 # is the reported severity. This is the exact published grid — Cantina makes it
 # the primary grading mechanism rather than a compressed tier list.
+#
+# The cells are no longer a literal here: they are DERIVED from
+# ``json/severity_rubrics.json`` (#2074), which is the single source of truth.
+# Two encodings of the same grid had already drifted a cell apart (the data said
+# Low where the code said Informational for low impact × low likelihood), and
+# they key their axes in opposite orders — the data is ``"impact|likelihood"``,
+# this table is ``(likelihood, impact)``, which is exactly the trap that made
+# reconciling them by hand risky. Deriving the table performs the transposition
+# once, in one place, so the two can no longer disagree. (#2221)
+_AXIS_LEVELS: tuple[str, ...] = ("high", "medium", "low")
 _CANTINA_LI_GRID: dict[tuple[str, str], str] = {
-    ("high", "high"): "Critical",
-    ("high", "medium"): "High",
-    ("high", "low"): "Medium",
-    ("medium", "high"): "High",
-    ("medium", "medium"): "Medium",
-    ("medium", "low"): "Low",
-    ("low", "high"): "Medium",
-    ("low", "medium"): "Low",
-    ("low", "low"): "Informational",
+    (likelihood, impact): severity_rubrics.severity(
+        impact, likelihood, platform="cantina",
+    )
+    for impact in _AXIS_LEVELS
+    for likelihood in _AXIS_LEVELS
 }
 
 
@@ -803,6 +854,42 @@ def _map_platform_severity(
     return sev
 
 
+def resolve_confidence(prep_finding) -> str:
+    """The confidence band p7 grades on — one precedence rule for the phase.
+
+    Prefers the calibrated ``confidence.band`` (#1301, which compounds
+    detection × validation × economics) and falls back to the coarse 7A.3
+    signal-count ``confidenceScore.autoConfidence`` only when the calibrated
+    value is absent — the precedence ``docs/severity-model.md`` documents and
+    that 7B.5 and 7C already used.
+
+    7A.4 did not: it is the one *grading* site in the phase, and it read the
+    coarse score, so a finding whose calibrated band was ``low`` but whose
+    coarse score was ``medium`` had its cap declined and graded Critical — and
+    then 7B.5, reading the calibrated band, warned that the very same finding
+    should probably be capped at Medium. The error direction matters: an
+    unreproduced, unprofitable, PoC-less finding graded Critical is what the
+    phase exists to prevent. Routing all three sites through this helper is
+    what stops a fourth precedence rule appearing. (#2214)
+
+    Accepts a ``SeverityPrepFinding`` or its serialised dict form.
+    """
+    if isinstance(prep_finding, dict):
+        calibrated = prep_finding.get("confidence")
+        band = calibrated.get("band", "") if isinstance(calibrated, dict) else ""
+        coarse_raw = prep_finding.get("confidenceScore")
+        coarse = (
+            coarse_raw.get("autoConfidence", "") if isinstance(coarse_raw, dict) else ""
+        )
+    else:
+        band = getattr(getattr(prep_finding, "confidence", None), "band", "") or ""
+        coarse = (
+            getattr(getattr(prep_finding, "confidenceScore", None), "autoConfidence", "")
+            or ""
+        )
+    return band or coarse
+
+
 def lookup_platform_rubric(
     prep_findings: list[SeverityPrepFinding],
     scope: dict,
@@ -818,7 +905,8 @@ def lookup_platform_rubric(
     base_note = _RUBRIC_NOTES.get(platform, "")
 
     for spf in prep_findings:
-        confidence = spf.confidenceScore.autoConfidence
+        # 7A.3 runs before 7A.4, so the calibrated band is available here. (#2214)
+        confidence = resolve_confidence(spf)
         has_poc = spf.confidenceScore.hasPoc
         suggested, applied = apply_platform_rubric(
             spf.typicalSeverity, spf.accessLevel, spf.scope,

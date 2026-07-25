@@ -22,9 +22,11 @@ deliverable a human can act on:
 - **Executive summary + system overview** — the protocol in a paragraph, scope,
   methodology, and the headline result (counts by severity, key risk themes); plus
   architecture, trust boundaries, and dependencies from the fingerprint / threat model.
-- **Per-finding write-ups** — title, **severity + confidence**, affected `file:line`,
-  **impact** (quantified), **root cause**, **attack scenario**, **proof of concept** (or a
-  plain "no PoC — \<what's missing\>"), **concrete remediation**, and CWE/SWC tags.
+- **Per-finding write-ups** — title, **severity + confidence**, affected `file:line`, a
+  **narrative description**, **impact** (quantified), **root cause**, **attack scenario**,
+  **proof of concept** (or a plain "no PoC — \<what's missing\>"), **concrete
+  remediation**, CWE/SWC tags, cross-tier corroboration (`mergedFrom`) and the per-finding
+  disclosure track. All render in `report.md` / `report.html` (#2199, #2197).
 - **The calibrated severity table** — counts by tier, carried straight from p7 so the
   report and the calibration agree.
 - **Coverage honesty** — the phases/tools that ran vs. degraded, so an *absence* of
@@ -81,7 +83,7 @@ auditor. `merge_report` upserts by finding id, so a re-run preserves hand-writte
 **hardening** (vague root cause, unquantified impact, missing PoC/code link, ambiguous
 wording, unstated precondition); **completeness** (the 8 required fields — a `poc` of
 `"see attached"` / `"tbd"` / `"n/a"` counts as *missing*); **packaging** mistakes (impact
-inflation, dangerous "just add X" recommendations); **platform compliance**; and
+inflation, dangerous "just add X" recommendations); **platform compliance** — CodeHawks and Hats have rubrics now, and a platform 8A knows but 8B has no rubric for is recorded as *unchecked* rather than reported compliant (#2204); and
 **dispute pre-prep** (per-pattern counterarguments for privileged-actor / rounding / DoS
 / oracle / reentrancy / design-issue).
 

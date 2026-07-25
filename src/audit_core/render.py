@@ -2339,10 +2339,25 @@ def _render_report_prep(d: dict) -> str:
 
     meta = d.get("meta", {})
     if meta:
+        # Was 4 of ReportMeta's 8 fields. (#2200)
         parts.append(f"**Auditor:** {meta.get('auditor', '')}")
         parts.append(f"**Platform:** {meta.get('platform', '')}")
         parts.append(f"**Commit:** {_code(meta.get('commitHash', ''))}")
         parts.append(f"**Date:** {meta.get('date', '')}")
+        if meta.get("scope"):
+            parts.append(f"**Scope:** {meta['scope']}")
+        if meta.get("methodology"):
+            parts.append(f"**Methodology:** {meta['methodology']}")
+        tools = meta.get("toolsUsed") or []
+        if tools:
+            parts.append(f"**Tools:** {', '.join(str(t) for t in tools)}")
+    if d.get("platformTemplate"):
+        parts.append(f"**Platform template:** {_code(d['platformTemplate'])}")
+
+    cov = (meta or {}).get("coverageLimitations") or []
+    if cov:
+        parts.append(_h2("Coverage & Limitations"))
+        parts.append(_list_items([str(c) for c in cov if c]))
 
     ids = d.get("findingIds", [])
     if ids:
@@ -2362,6 +2377,25 @@ def _render_report_prep(d: dict) -> str:
             parts.append(f"- **Root Cause:** {pf.get('rootCause', '')}")
             parts.append(f"- **Impact:** {pf.get('impact', '')}")
             parts.append(f"- **Recommendation:** {pf.get('recommendation', '')}")
+            merged = [str(m) for m in (pf.get("mergedFrom") or []) if m]
+            if merged:
+                parts.append(f"- **Corroborated by:** {', '.join(merged)}")
+
+    # 8A.5's whole output lives in `submissionPreSort` — the
+    # `low-confidence-review` / `low-value-pattern` / `possible-duplicate:`
+    # flags. It was rendered nowhere, and `build_submission_order` strips the
+    # flags (`entry.split("[")[0]`) on the way into report.json, so the flags
+    # existed only inside report-prep.json and reached no reader. (#2200)
+    presort = d.get("submissionPreSort") or []
+    if presort:
+        parts.append(_h2(f"Submission Pre-Sort ({len(presort)})"))
+        rows = []
+        for i, entry in enumerate(presort, 1):
+            text = str(entry)
+            fid, _, flag_part = text.partition("[")
+            flags = flag_part.rstrip("]").strip() if flag_part else ""
+            rows.append([str(i), fid.strip(), flags])
+        parts.append(_table(["#", "Finding", "Flags"], rows))
 
     return "\n".join(parts)
 
@@ -2398,6 +2432,24 @@ def _render_report_validation(d: dict) -> str:
               p.get("details", "")] for p in packaging],
         ))
 
+    # 8B.4's output was not rendered at all, so a reader of report-validation.md
+    # could not see which findings fail their platform's requirements. (#2200)
+    compliance = d.get("platformCompliance") or []
+    non_compliant = [c for c in compliance if not c.get("compliant")]
+    if compliance:
+        parts.append(
+            _h2(f"Platform Compliance ({len(compliance) - len(non_compliant)}"
+                f"/{len(compliance)} compliant)")
+        )
+        if non_compliant:
+            parts.append(_table(
+                ["ID", "Issues"],
+                [[c.get("assignedId", ""), "; ".join(c.get("issues", []) or [])]
+                 for c in non_compliant],
+            ))
+        else:
+            parts.append("All findings meet the platform's requirements.")
+
     disputes = d.get("disputePrep", [])
     if disputes:
         parts.append(_h2(f"Dispute Prep ({len(disputes)})"))
@@ -2407,6 +2459,12 @@ def _render_report_validation(d: dict) -> str:
             if args:
                 parts.append("- Likely counterarguments:")
                 parts.append(_list_items([f"  {a}" for a in args]))
+            # Rendered alongside the counterarguments they answer — previously
+            # computed and dropped. (#2200)
+            rebuttals = dp.get("rebuttalTemplates", [])
+            if rebuttals:
+                parts.append("- Rebuttal templates:")
+                parts.append(_list_items([f"  {r}" for r in rebuttals]))
 
     return "\n".join(parts)
 
@@ -2594,6 +2652,75 @@ def _coverage_limitation_lines(d: dict) -> list[str]:
     return out
 
 
+def _severity_table(findings: list) -> list[str]:
+    """Calibrated severity table — counts by tier. (#2203)
+
+    ``docs/reporting.md``, ``docs/phases/p8-reporting.md`` and the
+    ``report-writer`` brief all promise "a calibrated severity table (counts by
+    tier)"; the Markdown path emitted none (only the HTML pills conveyed it) and
+    the only tier counts anywhere were inside the exec-summary sentence.
+    """
+    counts: dict[str, int] = {}
+    for f in findings or []:
+        if isinstance(f, dict):
+            sev = str(f.get("severity") or "?").strip() or "?"
+            counts[sev.capitalize() if sev.islower() else sev] = counts.get(
+                sev.capitalize() if sev.islower() else sev, 0,
+            ) + 1
+    if not counts:
+        return []
+    order = ["Critical", "High", "Medium", "Low", "Informational", "QA", "Invalid"]
+    ranked = sorted(
+        counts.items(),
+        key=lambda kv: (order.index(kv[0]) if kv[0] in order else len(order), kv[0]),
+    )
+    rows = [[tier, str(n)] for tier, n in ranked]
+    rows.append(["**Total**", f"**{sum(counts.values())}**"])
+    return [_h2("Severity Summary"), _table(["Severity", "Count"], rows)]
+
+
+def _finding_tag_line(f: dict) -> str:
+    """CWE/SWC taxonomy tags and cross-tier corroboration for a finding.
+
+    ``cwe``/``swc`` (8A.6, #1208) and ``mergedFrom`` (#1305) were computed,
+    stored on ``report.json`` and rendered by neither path, so they reached no
+    reader. (#2199, #2197)
+    """
+    bits: list[str] = []
+    tags = [str(f.get(k) or "") for k in ("cwe", "swc")]
+    tags = [t for t in tags if t]
+    if tags:
+        bits.append(f"**Tags:** {', '.join(tags)}")
+    merged = [str(m) for m in (f.get("mergedFrom") or []) if m]
+    if merged:
+        bits.append(f"**Corroborated by:** {', '.join(merged)}")
+    return "  ".join(bits)
+
+
+def _disclosure_summary(f: dict) -> str:
+    """The per-finding embargo block 8.6 folds into report.json, as one line.
+
+    ``merge_embargo_into_report`` (#1207) writes ``track`` / ``embargoDays`` /
+    ``publicOn`` / ``safeHarbor`` onto each matching finding; neither render
+    path emitted any of it. Returns "" when the finding carries no block —
+    which is the signal that no embargo matched it. (#2199)
+    """
+    disc = f.get("disclosure")
+    if not isinstance(disc, dict):
+        return ""
+    bits: list[str] = []
+    if disc.get("track"):
+        bits.append(f"track {disc['track']}")
+    days = disc.get("embargoDays")
+    if isinstance(days, (int, float)) and days:
+        bits.append(f"{int(days)}-day embargo")
+    if disc.get("publicOn"):
+        bits.append(f"public on {disc['publicOn']}")
+    if disc.get("safeHarbor"):
+        bits.append(f"safe harbor: {disc['safeHarbor']}")
+    return "; ".join(bits)
+
+
 def _render_report(d: dict) -> str:
     parts: list[str] = [_h1("Audit Report")]
 
@@ -2622,14 +2749,24 @@ def _render_report(d: dict) -> str:
         parts.append(d["systemOverview"])
 
     findings = d.get("findings", [])
+    parts.extend(_severity_table(findings))
+
     if findings:
         parts.append(_h2(f"Findings ({len(findings)})"))
         for f in findings:
             sev = f.get("severity", "?")
             parts.append(f"\n### [{sev}] {f.get('title', '')} ({f.get('id', '')})")
             parts.append(f"**Confidence:** {f.get('confidence', '')}")
+            tag_line = _finding_tag_line(f)
+            if tag_line:
+                parts.append(tag_line)
             if f.get("affectedCode"):
                 parts.append(f"\n**Affected Code:** {_code(f['affectedCode'])}")
+            # The narrative body sits above the root cause. Produced by 8A prep
+            # and the posture-B writeup assist, stored on report.json, and
+            # previously rendered by neither path. (#1664, #2199)
+            if f.get("description"):
+                parts.append(f"\n{f['description']}")
             if f.get("rootCause"):
                 parts.append(f"\n**Root Cause:** {f['rootCause']}")
             if f.get("attackScenario"):
@@ -2640,6 +2777,9 @@ def _render_report(d: dict) -> str:
                 parts.append(f"\n**PoC:**\n```\n{f['poc']}\n```")
             if f.get("recommendation"):
                 parts.append(f"\n**Recommendation:** {f['recommendation']}")
+            disc_line = _disclosure_summary(f)
+            if disc_line:
+                parts.append(f"\n**Disclosure:** {disc_line}")
 
     info = d.get("informationals", [])
     if info:
@@ -2693,6 +2833,14 @@ def _render_report(d: dict) -> str:
                 t.get("invariantViolated", ""),
             ] for t in trace],
         ))
+
+    # Tools-run appendix — promised by docs/reporting.md and the report-writer
+    # brief, and previously only a single "**Tools:** a, b, c" line in the meta
+    # block. (#2203)
+    tools = (d.get("meta", {}) or {}).get("toolsUsed", []) or []
+    if tools:
+        parts.append(_h2("Appendix — Tools Run"))
+        parts.append(_list_items([str(t) for t in tools if t]))
 
     return "\n".join(parts)
 
@@ -4180,6 +4328,25 @@ def _render_report_html(d: dict, theme: dict | None = None, view: str = "full") 
                 f"{_esc(f.get('title', ''))} "
                 f"<code>{_esc(f.get('id', ''))}</code></h3>"
             )
+            # CWE/SWC tags and cross-tier corroboration ride on the header, so
+            # the condensed exec view keeps them too — they are one short line
+            # and they are what a reader triages by. (#2199, #2197)
+            tag_bits: list[str] = []
+            for tag in (f.get("cwe"), f.get("swc")):
+                if tag:
+                    parts_tag = _esc(str(tag))
+                    tag_bits.append(f"<span class='pill tag'>{parts_tag}</span>")
+            if tag_bits:
+                parts.append(f"<div class='tags'>{''.join(tag_bits)}</div>")
+            merged = [str(m) for m in (f.get("mergedFrom") or []) if m]
+            if merged:
+                parts.append(
+                    f"<div class='field'><b>Corroborated by:</b> "
+                    f"{_esc(', '.join(merged))}</div>"
+                )
+            # The narrative body, above the root cause. (#1664, #2199)
+            if not condensed and f.get("description"):
+                parts.append(f"<p class='desc'>{_esc(f['description'])}</p>")
             fields = (("Impact", "impact"), ("Recommendation", "recommendation")) \
                 if condensed else \
                 (("Confidence", "confidence"), ("Root Cause", "rootCause"),
@@ -4197,6 +4364,13 @@ def _render_report_html(d: dict, theme: dict | None = None, view: str = "full") 
                 )
             if not condensed and f.get("poc"):
                 parts.append(f"<pre>{_esc(f['poc'])}</pre>")
+            # Per-finding disclosure track / embargo (#1207) — rendered nowhere
+            # before. Kept out of the platform-submission body. (#2199)
+            disc_line = _disclosure_summary(f)
+            if view == "full" and disc_line:
+                parts.append(
+                    f"<div class='field'><b>Disclosure:</b> {_esc(disc_line)}</div>"
+                )
             parts.append("</div>")
 
     info = d.get("informationals", []) or []

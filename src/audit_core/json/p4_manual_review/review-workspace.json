@@ -38,7 +38,8 @@
     "untracedTransferSites": [],
     "zeroCoverageFunctions": [],
     "unresolvedSuspicious": [],
-    "unguardedStateWriters": []
+    "unguardedStateWriters": [],
+    "synthesisBlindSpots": []
   },
   "fuzzScaffolds": [
     {
@@ -111,6 +112,7 @@
     ],
     "feePropagationRisks": [],
     "roundingPropagationRisks": [],
+    "crossChainMessageRisks": [],
     "totalFlowsAnalyzed": 0,
     "suspiciousFlows": 0,
     "notes": ""

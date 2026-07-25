@@ -1205,3 +1205,90 @@ def test_scope_chains_prefers_target_over_toplevel():
     assert _scope_chains({"chains": [{"name": "base"}]}) == [{"name": "base"}]
     assert _scope_chains({"chains": "not-a-list"}) == []
     assert _scope_chains(None) == []
+
+
+# ── #2209 — uniform None-scope hardening across the 6D scope readers ──────
+
+
+def test_governance_attack_cost_degrades_on_none_scope():
+    # #2209: #1783 hardened calculate_attack_profitability against a None scope
+    # but left three sibling readers doing a bare `scope.get(...)`, which raises
+    # before the nested `or {}` can help.
+    rep = analyze_governance_attack_cost({}, {"category": "governance"}, {}, None)
+    assert isinstance(rep, GovernanceAttackCostReport)
+
+
+def test_mev_extraction_degrades_on_none_scope():
+    rep = analyze_mev_extraction({}, {}, None)
+    assert isinstance(rep, MevExtractionReport)
+
+
+def test_radcad_scaffold_degrades_on_none_scope(tmp_path: Path):
+    rep = scaffold_radcad_simulation({}, {}, None, output_dir=tmp_path)
+    assert isinstance(rep, RadCadSimulationReport)
+
+
+# ── #2211 — a later chain's gas price must stay reachable ────────────────
+
+
+def test_scope_gas_read_from_later_chain_when_first_has_none():
+    # #2211: the loop used to `break` on the first chainId-bearing chain whether
+    # or not it supplied gas, so a later chain's explicit price was never read
+    # and gas_price_gwei silently kept its 30.0 default.
+    scope = {"target": {"chains": [
+        {"chainId": 42161, "name": "arbitrum"},          # chainId, no gas
+        {"chainId": 8453, "gasPrice": "7 gwei"},         # gas lives here
+    ]}}
+    with patch("urllib.request.urlopen", side_effect=OSError("offline")):
+        prices = resolve_live_prices(scope)
+
+    assert prices["gas_price_gwei"] == 7.0
+    assert prices["gas_source"] == "scope"
+
+
+def test_chain_id_precedence_is_the_first_declaring_chain():
+    # chain_id precedence is deliberate and independent of where gas is found:
+    # it stays the first chain that declares one, because it gates the step-3
+    # mainnet Etherscan fallback.
+    scope = {"target": {"chains": [
+        {"chainId": 1},                                  # mainnet, no gas
+        {"chainId": 8453, "gasPrice": "7 gwei"},
+    ]}}
+    with patch.dict("os.environ", {"ETHERSCAN_API_KEY": ""}, clear=False):
+        with patch("urllib.request.urlopen", side_effect=OSError("offline")):
+            prices = resolve_live_prices(scope)
+    # Gas came from the later chain; the mainnet fallback did not overwrite it.
+    assert prices["gas_price_gwei"] == 7.0
+
+
+def test_unparseable_gas_falls_through_to_a_later_chain():
+    scope = {"target": {"chains": [
+        {"chainId": 10, "gasPrice": "cheap"},            # unparseable
+        {"chainId": 8453, "gasPrice": "9 gwei"},
+    ]}}
+    with patch("urllib.request.urlopen", side_effect=OSError("offline")):
+        prices = resolve_live_prices(scope)
+
+    assert prices["gas_price_gwei"] == 9.0
+    assert prices["gas_source"] == "scope"
+
+
+# ── #2212 — ERC id normalization is a prefix strip, not a char-set strip ──
+
+
+def test_erc_normalization_rejects_leading_erc_letters():
+    # #2212: lstrip('ERC-') strips the character set {E,R,C,-}, so "C20"/"RC20"
+    # normalized to the *valid* key ERC-20 and passed the membership gate,
+    # generating a spurious ERC-20 property harness.
+    for bogus in ("C20", "RC20"):
+        rep = detect_erc_properties({"ercsDetected": [bogus]}, {})
+        assert [h.ercStandard for h in rep.harnesses] == [], (
+            f"{bogus!r} must not normalize to a real ERC id"
+        )
+
+
+def test_erc_normalization_keeps_real_ids():
+    for good, want in (("20", "ERC-20"), ("4626", "ERC-4626"),
+                       ("erc-721", "ERC-721"), ("ERC20", "ERC-20")):
+        rep = detect_erc_properties({"ercsDetected": [good]}, {})
+        assert [h.ercStandard for h in rep.harnesses] == [want], f"{good!r} -> {want}"

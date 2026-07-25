@@ -4,6 +4,14 @@ Emitting findings as SARIF lights them up in GitHub code scanning, VS Code, and
 CI annotations. The source of truth is ``static-analysis.json`` (whose findings
 carry file + line locations); ``triaged-findings.json`` is used as a
 location-less fallback when no static-analysis findings are present.
+
+``report.json`` is read too, but only as an *annotation* source: the 8A.6
+CWE/SWC taxonomy tags (``cwe_swc.py``) are joined onto matching results and
+emitted as ``properties.tags`` plus a CWE ``taxa`` entry on the rule, which is
+what GitHub code scanning surfaces. ``cwe_swc.py`` named this exporter as its
+consumer; the exporter shipped reading only the two artefacts above, so the tags
+were produced and consumed by nothing. Absent / unreadable report.json changes
+nothing. (#2201, #1293)
 """
 
 from __future__ import annotations
@@ -17,6 +25,7 @@ from audit_core.redact import RedactedMapping, redact_mapping, write_redacted
 
 SARIF_VERSION = "2.1.0"
 SARIF_SCHEMA = "https://json.schemastore.org/sarif-2.1.0.json"
+_CWE_TAXONOMY = "CWE"
 
 # SARIF result levels are: error | warning | note | none.
 _LEVEL = {
@@ -62,16 +71,68 @@ def _result(rule_id: str, rule_index: int, level: str, message: str,
     return result
 
 
+def _taxonomy_tags(report: dict | None) -> dict[str, dict[str, str]]:
+    """Map every finding id a report finding answers to → its CWE/SWC tags.
+
+    Indexed under each of ``id`` / ``findingId`` / ``sourceId`` because the
+    report finding's report id (H-01), the upstream candidate id (CAND-001) and
+    the original source id (F-001) are all legitimate join keys depending on
+    which artefact the SARIF result came from — the same dual-key resolution
+    8A already does (``automated_report_prep``). (#2201)
+    """
+    tags: dict[str, dict[str, str]] = {}
+    for f in (report or {}).get("findings") or []:
+        if not isinstance(f, dict):
+            continue
+        entry = {k: str(f.get(k) or "") for k in ("cwe", "swc")}
+        if not (entry["cwe"] or entry["swc"]):
+            continue
+        for key in ("id", "findingId", "sourceId"):
+            fid = str(f.get(key) or "").strip()
+            if fid:
+                tags.setdefault(fid, entry)
+    return tags
+
+
 def findings_to_sarif(static_analysis: dict | None,
-                      triaged: dict | None = None) -> RedactedMapping:
+                      triaged: dict | None = None,
+                      report: dict | None = None) -> RedactedMapping:
     """Build a SARIF 2.1.0 document from findings artefacts.
 
     Prefers ``static-analysis.json`` findings (with locations); falls back to
     ``triaged-findings.json`` (location-less) only when the former has none.
+    *report* is optional and contributes CWE/SWC tags only (#2201).
     """
     rules: list[dict] = []
     rule_index: dict[str, int] = {}
     results: list[dict] = []
+    tag_map = _taxonomy_tags(report)
+    taxa: list[dict] = []
+    taxa_index: dict[str, int] = {}
+
+    def _tag(result: dict, *ids: object) -> None:
+        """Attach CWE/SWC tags to *result* for the first id that resolves."""
+        for raw in ids:
+            fid = str(raw or "").strip()
+            entry = tag_map.get(fid) if fid else None
+            if not entry:
+                continue
+            labels = [v for v in (entry["cwe"], entry["swc"]) if v]
+            if not labels:
+                return
+            props = result.setdefault("properties", {})
+            props["tags"] = sorted(set(props.get("tags", [])) | set(labels))
+            cwe = entry["cwe"]
+            if cwe:
+                if cwe not in taxa_index:
+                    taxa_index[cwe] = len(taxa)
+                    taxa.append({"id": cwe, "name": cwe})
+                result.setdefault("taxa", []).append({
+                    "id": cwe,
+                    "index": taxa_index[cwe],
+                    "toolComponent": {"name": _CWE_TAXONOMY},
+                })
+            return
 
     def _rule(rule_id: str, severity: str) -> int:
         sec = _SECURITY_SEVERITY.get((severity or "").strip().lower())
@@ -104,10 +165,12 @@ def findings_to_sarif(static_analysis: dict | None,
             detector = f.get("detector") or "finding"
             severity = f.get("severity", "")
             idx = _rule(detector, severity)
-            results.append(_result(
+            result = _result(
                 detector, idx, _level_for(severity),
                 f.get("description", ""), f.get("file", ""), f.get("line", 0),
-            ))
+            )
+            _tag(result, f.get("findingId"), f.get("id"), f.get("sourceId"))
+            results.append(result)
 
     # Fallback: triaged findings carry no file/line, so only use them when the
     # static-analysis pass produced nothing (avoids double-counting).
@@ -117,23 +180,32 @@ def findings_to_sarif(static_analysis: dict | None,
             severity = f.get("severity", "")
             idx = _rule(rule_id, severity)
             msg = f.get("title") or f.get("impact") or rule_id
-            results.append(_result(rule_id, idx, _level_for(severity), msg, "", 0))
+            result = _result(rule_id, idx, _level_for(severity), msg, "", 0)
+            _tag(result, f.get("id"), f.get("sourceId"))
+            results.append(result)
 
+    sarif_run: dict = {
+        "tool": {
+            "driver": {
+                "name": "audit-core",
+                "informationUri": "https://github.com/KrasForge/audit-core",
+                "rules": rules,
+            }
+        },
+        "results": results,
+    }
+    if taxa:
+        # A proper SARIF taxonomy so GitHub code scanning can relate a result to
+        # its CWE, rather than only carrying the tag string. (#2201)
+        sarif_run["taxonomies"] = [{
+            "name": _CWE_TAXONOMY,
+            "informationUri": "https://cwe.mitre.org/",
+            "taxa": taxa,
+        }]
     doc = {
         "version": SARIF_VERSION,
         "$schema": SARIF_SCHEMA,
-        "runs": [
-            {
-                "tool": {
-                    "driver": {
-                        "name": "audit-core",
-                        "informationUri": "https://github.com/KrasForge/audit-core",
-                        "rules": rules,
-                    }
-                },
-                "results": results,
-            }
-        ],
+        "runs": [sarif_run],
     }
     # SARIF is the most outward-facing artefact we emit: CI uploads it straight
     # to GitHub code scanning (.github/workflows/code-scanning.yml) and the MCP
@@ -159,7 +231,9 @@ def build_sarif(output_dir: Path) -> RedactedMapping:
     """Read the findings artefacts from *output_dir* and build the SARIF doc."""
     static_analysis = _load(output_dir / "p3_automated_triage" / "static-analysis.json")
     triaged = _load(output_dir / "p7_severity_triage" / "triaged-findings.json")
-    return findings_to_sarif(static_analysis, triaged)
+    # Annotation-only, and optional: a run that never reached p8 still exports.
+    report = _load(output_dir / "p8_reporting" / "report.json")
+    return findings_to_sarif(static_analysis, triaged, report)
 
 
 def write_sarif(output_dir: Path, baseline: dict | None = None) -> Path:

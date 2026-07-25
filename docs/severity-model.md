@@ -169,9 +169,18 @@ report routes it to review rather than shipping), and a human-readable
 
 This model deliberately replaced three broken 7A signals: `bool(poc)` was always
 True (#1179), `impactQuantified` fired on any digit (#1190), and test-results
-were ignored (#1263). 7C prefers the calibrated `band` and falls back to the
-coarse 7A.3 signal-count auto-score (high ≥ 3 signals / medium = 2 / low ≤ 1)
-only when the calibrated value is absent.
+were ignored (#1263). Every consumer prefers the calibrated `band` and falls back
+to the coarse 7A.3 signal-count auto-score (high ≥ 3 signals / medium = 2 /
+low ≤ 1) only when the calibrated value is absent.
+
+**One precedence rule, one helper.** 7A.4, 7B.5 and 7C all resolve confidence
+through `resolve_confidence(prep_finding)`. 7A.4 — the site that actually applies
+the caps setting `suggestedSeverity` — used to read the coarse score directly, so
+a finding whose calibrated band was `low` but whose coarse score was `medium` had
+its cap declined and graded Critical, and 7B.5 then warned that the very same
+finding should probably be capped at Medium. The error direction is what made it
+matter: an unreproduced, unprofitable, PoC-less finding graded Critical is exactly
+what "never inflate an unknown" exists to prevent. (#2214)
 
 ## Platform rubrics
 
@@ -180,11 +189,27 @@ submission is graded the way the platform expects. The platform is read from
 `scope.engagement.platform`; unknown platforms fall through with only the generic
 caps applied.
 
+**The rubric tables are data.** `json/severity_rubrics.json` holds the
+impact × likelihood matrix per platform, and the Cantina grid the engine grades
+off is derived from it, so there is one source of truth rather than two that can
+drift — they already had, by one cell. The data also carries only tiers a
+platform actually has: Code4rena/CodeHawks emit `QA` where the default emits
+`Low`, and Sherlock emits `invalid`. (#2221)
+
+**Sub-reporting-bar labels are not ladder labels.** `QA` (Code4rena/CodeHawks)
+and `invalid` (Sherlock) sit *below* Informational..Critical, so the chain math
+gives them no rank at all: they never count toward the "≥ 2 Medium+" escalation
+rule, a chain of only such findings does not escalate, and the no-escalation path
+*holds* the platform's label rather than re-deriving one from a rank — otherwise
+two findings the rubric graded below the payout bar surfaced as a reported High.
+The same rule makes an absent `chainedSeverity` "no escalation target" instead of
+a Medium, which previously blanked a finding's grade outright. (#2213, #2217)
+
 | Platform | Tier set | Rubric behaviour |
 |---|---|---|
 | **Code4rena** (`c4`) | High / Medium / QA | No Critical tier (top is High); no Low tier (sub-Medium → QA); non-direct-loss single-user High → Medium |
 | **CodeHawks** | High / Medium / QA | Mirrors Code4rena (own rubric entry) |
-| **Cantina** | full scale | Likelihood × Impact grid (7.3.4) — bypasses the generic caps and grades straight off the [matrix](#the-ladder) |
+| **Cantina** | full scale | Likelihood × Impact grid (7.3.4) — bypasses the generic caps and grades straight off the [matrix](#the-ladder), read from `json/severity_rubrics.json` (#2074, wired in #2221) |
 | **Sherlock** | High / Medium / invalid | No Low bucket — sub-Medium is invalid (non-payable); conditional-precondition caps at Medium; low-confidence Medium → invalid; enforces a **loss floor** (below) |
 | **Immunefi** | full scale (impact-first) | Runnable PoC required for Critical/High (no PoC caps at Medium); scaled by funds-at-risk → **payout band** (below) |
 | **Private** | full scale | Map to client rubric; no severity change; informational notes expected |
@@ -237,6 +262,15 @@ historical-findings corpus, the other in-scope findings, and the cross-engagemen
 known-issue store (bands: high ≥ 0.6 / medium ≥ 0.35 / low ≥ 0.15 / none). A
 prior-engagement recurrence additionally seeds a suggested remediation. This
 frames dispute material for the report, it does not move severity.
+
+The cross-engagement half needs a prior engagement's findings to compare against,
+and both entry points now supply them: `severity-prep --prior-findings <past
+triaged-findings.json | report.json> [--engagement <label>]`, or the MCP
+`severity_prep` tool's `prior_findings` / `engagement` parameters (which also
+resolve `<output-dir>/prior/triaged-findings.json` by convention and degrade to
+none when absent). Without an input, `matchSource == "prior-engagement"` and
+`priorEngagementRef` stay unreachable — which is what they were before #2222,
+while this page described the feature as live.
 
 ## Tools & subagent
 

@@ -1,6 +1,6 @@
 # CLI reference
 
-The complete `audit-core` command surface — **367 subcommands** (214 core +
+The complete `audit-core` command surface — **370 subcommands** (217 core +
 153 ecosystem-pack). This is the exhaustive lookup companion to the
 [tool surface](tool-surface.md) overview; for what each phase *does* see
 [phases](phases.md), for the source-level detectors see [detectors](detectors.md),
@@ -129,6 +129,7 @@ architecture, lineage — plus the signature-level `skeleton`. See
 | `storage-layout-viz` | `stv` | Storage layout visualization → `visualizations.json` |
 | `bytecode-arch-viz` | `bav` | Bytecode-side architecture visualization → `visualizations.json` |
 | `graph-analysis` | `ga` | Parse graph artifacts, extract structural facts → `graph-analysis.json` |
+| `erc-compliance-diff` | `ercc` | ERC compliance matrix (4626 rounding, 2612 replay, 4337 validation, 1155 batch) → `erc-compliance.json` |
 | `read-only-reentrancy` | `ror` | Read-only reentrancy surface map → `read-only-reentrancy.json` |
 | `composability-scan` | `composability` | Aggregate all composability detectors → `composability.json` |
 | `return-value-assumptions` | `rva` | External-call return-value handling → `composability-assumptions.json` |
@@ -191,6 +192,7 @@ wrappers + triage orchestration. See [phases › p3](phases.md).
 | `coverage-analysis` | `cov` | Test-coverage gaps over the in-scope surface → `coverage-analysis.json` |
 | `triage-workflow` | `tw` | Dedup, cluster, FP-classify → `triage.json` |
 | `correlate` | — | Declarative triage promotion: findings ⋈ threat model (promote/needs-review/blocked with provenance) → `correlation.json` |
+| `known-exploits` | `kem` | Match artifacts against known historical DeFi exploits (Euler, Curve, Nomad, Wormhole, …) → `known-exploit-matches.json` |
 | `taint-scan` | — | Inter-procedural taint (source→sink) over Slither data-dependency IR → `taint.json` |
 | `cross-referencing` | `xref` | Cross-reference findings vs threat model / custom rules → enriched `triage.json` |
 | `fp-classification` | `fpc` | False-positive classification → enriched `triage.json` |
@@ -260,6 +262,7 @@ Turn confirmed findings into compiling PoCs and judge economic viability. See
 | `exploit-validation` | `ev` | Red-team checklists, compilation, incentive screens → `exploit-validation.json` |
 | `exploit-chains` | `xc` | Compose multi-step exploit chains → `exploit-chains.json` (`--framework`) |
 | `optimal-exploit-chains` | `oxc` | Impact-optimal exploit-chain composition via clingo ASP → `optimal-exploit-chains.json` |
+| `economic-modeling` | `em` | 6D — profitability, liquidation cascades, governance cost, MEV, token emission → `economic-modeling.json` |
 | `economic-paths` | `eap` | Search profitable multi-step economic attack paths (sized) → `economic-attack-paths.json` |
 | `profitability-ledger` | `pl` | Attack-cost vs attack-profit ledger → `profitability-ledger.json` (`--safety-factor`, `--rpc`) |
 | `economic-optimum` | `eo` | Optimal attack portfolio under a capital budget via clingo → `economic-optimum.json` (`--capital-usd`) |

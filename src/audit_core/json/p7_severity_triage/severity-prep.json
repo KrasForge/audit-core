@@ -5,6 +5,7 @@
       "title": "",
       "impactCategory": "",
       "typicalSeverity": "",
+      "impactFloor": "",
       "accessLevel": "",
       "scope": "",
       "triagePreFill": {
@@ -25,7 +26,8 @@
       "platformRubric": {
         "platform": "",
         "suggestedSeverity": "",
-        "rubricNotes": ""
+        "rubricNotes": "",
+        "appliedRules": []
       },
       "duplicateLikelihood": {
         "score": 0.0,

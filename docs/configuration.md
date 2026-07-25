@@ -271,7 +271,7 @@ Declared under `[project.scripts]` — installed onto `PATH` by `pip install -e 
 
 | Script | Entry point | What it is |
 |---|---|---|
-| `audit-core` | `audit_core.cli:main` | The CLI (214 core subcommands) |
+| `audit-core` | `audit_core.cli:main` | The CLI (217 core subcommands) |
 | `audit-core-mcp` | `audit_core.mcp_server:main` | The MCP server (212 tools) |
 
 Config for the dev tools also lives in `pyproject.toml`: `[tool.pytest.ini_options]`

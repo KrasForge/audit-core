@@ -14,7 +14,10 @@
           "description": "",
           "confidence": ""
         }
-      ]
+      ],
+      "returnCode": "",
+      "status": "",
+      "error": ""
     }
   ],
   "customRuleSets": [],
