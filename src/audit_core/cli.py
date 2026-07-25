@@ -8,6 +8,7 @@ import sys
 from collections.abc import Callable
 from datetime import UTC
 from pathlib import Path
+from typing import Any
 
 from audit_core.config import CONFIG_NAME, load_config
 from audit_core.config import output_dir as _config_output_dir
@@ -176,6 +177,25 @@ def _load_input_file(args: argparse.Namespace) -> dict | None:
     except (json.JSONDecodeError, OSError) as exc:
         print(f"error: cannot read input file: {exc}", file=sys.stderr)
         sys.exit(1)
+
+
+def _load_required_json(path: Path, label: str) -> object:
+    """Load a **required** input file, exiting on a miss.
+
+    Optional upstream artefacts go through ``_load_json``, which returns ``{}``
+    both for a path that does not exist and for any payload that is not an
+    object. Routing a *required*, list-shaped input through it made a mistyped
+    path and a correctly formed list file decode to the same thing — "nothing to
+    do" — so the command printed a zeroed result and exited 0 while the whole
+    batch was silently dropped. A required input that cannot be read is an
+    operator error, and a list is a legitimate payload here. (#2369)
+    """
+    if not path.exists():
+        sys.exit(f"error: {label} file not found: {path}")
+    try:
+        return json.loads(path.read_text())
+    except (json.JSONDecodeError, OSError) as exc:
+        sys.exit(f"error: cannot read {label}: {exc}")
 
 
 def _cmd_init(args: argparse.Namespace) -> None:
@@ -2237,6 +2257,38 @@ def _cmd_fingerprinting_questions(args: argparse.Namespace) -> None:
 
 # ────────────────────────── Phase 2 handlers ──────────────────────────
 
+# threat-model.json is written by seven Phase-2 producers in sequence, but each
+# one returns a whole ``ThreatModel``, so ``to_dict()`` re-emits the dataclass
+# default for every field that producer does not compute. Blanket-updating the
+# accumulated artefact with that dict therefore let a later step erase an
+# earlier one's work: ``environment-audit`` (2.1.3) is the only producer that
+# fills externalStateDependencies, and the very next canonical step,
+# ``threat-tooling`` (2.1.4), reset it to [] — as did ``spec-reconstruction``
+# (2.3) and a re-run of ``trust-boundaries`` (2.1.1), whose preserve tuples omit
+# the key. The shipped threat model then claimed zero external state
+# dependencies, so boundary-analysis and the renderer saw nothing: an empty
+# field reading as "clean" rather than "never produced here". (#2505)
+_TM_SINGLE_OWNER_KEYS = ("externalStateDependencies",)
+
+
+def _merge_threat_model(existing_tm: dict, produced: dict) -> dict:
+    """Merge a Phase-2 producer's ThreatModel over the accumulated artefact.
+
+    Only for producers that do *not* own the keys in
+    ``_TM_SINGLE_OWNER_KEYS``: a value the producer left empty no longer
+    overwrites a non-empty value an upstream step already established. The
+    owning producer keeps a plain update so it can legitimately clear the
+    field. (#2505)
+    """
+    out = existing_tm.copy()
+    out.update(produced)
+    for key in _TM_SINGLE_OWNER_KEYS:
+        prior = existing_tm.get(key)
+        if prior and not produced.get(key):
+            out[key] = prior
+    return out
+
+
 def _cmd_trust_boundaries(args: argparse.Namespace) -> None:
     from audit_core.phases.p2_threat_modeling.trust_boundaries import (
         run_trust_boundaries,
@@ -2273,8 +2325,7 @@ def _cmd_trust_boundaries(args: argparse.Namespace) -> None:
     tm_path = tm_dir / "threat-model.json"
     tm_path.parent.mkdir(parents=True, exist_ok=True)
     # Merge into existing
-    out = existing_tm.copy()
-    out.update(result.to_dict())
+    out = _merge_threat_model(existing_tm, result.to_dict())
     _emit(tm_path, out, markdown=getattr(args, "markdown", False))
 
 
@@ -2328,8 +2379,7 @@ def _cmd_boundary_analysis(args: argparse.Namespace) -> None:
 
     tm_path = tm_dir / "threat-model.json"
     tm_path.parent.mkdir(parents=True, exist_ok=True)
-    out = existing_tm.copy()
-    out.update(result.to_dict())
+    out = _merge_threat_model(existing_tm, result.to_dict())
     _emit(tm_path, out, markdown=getattr(args, "markdown", False))
 
 
@@ -2376,6 +2426,8 @@ def _cmd_environment_audit(args: argparse.Namespace) -> None:
 
     tm_path = tm_dir / "threat-model.json"
     tm_path.parent.mkdir(parents=True, exist_ok=True)
+    # environment-audit *owns* externalStateDependencies, so it merges plainly:
+    # it is the one producer allowed to clear the field. (#2505)
     out = existing_tm.copy()
     out.update(result.to_dict())
     _emit(tm_path, out, markdown=getattr(args, "markdown", False))
@@ -2412,8 +2464,7 @@ def _cmd_threat_tooling(args: argparse.Namespace) -> None:
 
     tm_path = tm_dir / "threat-model.json"
     tm_path.parent.mkdir(parents=True, exist_ok=True)
-    out = existing_tm.copy()
-    out.update(result.to_dict())
+    out = _merge_threat_model(existing_tm, result.to_dict())
     _emit(tm_path, out, markdown=getattr(args, "markdown", False))
 
 
@@ -2471,8 +2522,7 @@ def _cmd_review_planning(args: argparse.Namespace) -> None:
 
     tm_path = tm_dir / "threat-model.json"
     tm_path.parent.mkdir(parents=True, exist_ok=True)
-    out = existing_tm.copy()
-    out.update(result.to_dict())
+    out = _merge_threat_model(existing_tm, result.to_dict())
     _emit(tm_path, out, markdown=getattr(args, "markdown", False))
 
 
@@ -2512,8 +2562,7 @@ def _cmd_spec_reconstruction(args: argparse.Namespace) -> None:
 
     # Write threat-model.json
     tm_path = tm_dir / "threat-model.json"
-    out = existing_tm.copy()
-    out.update(tm_result.to_dict())
+    out = _merge_threat_model(existing_tm, tm_result.to_dict())
     _emit(tm_path, out, markdown=getattr(args, "markdown", False))
 
     # Write invariants.json
@@ -2721,9 +2770,43 @@ def _cmd_threat_outputs(args: argparse.Namespace) -> None:
     # Write final threat-model.json
     tm_path = tm_dir / "threat-model.json"
     tm_path.parent.mkdir(parents=True, exist_ok=True)
-    out = existing_tm.copy()
-    out.update(result.to_dict())
+    out = _merge_threat_model(existing_tm, result.to_dict())
     _emit(tm_path, out, markdown=getattr(args, "markdown", False))
+
+
+def _dataclass_from_mapping(cls, payload: dict):
+    """Build *cls* from *payload*, ignoring keys the dataclass does not declare.
+
+    A hand-written ``--input`` file is operator prose, not a schema-checked
+    artefact, so an unknown or misspelled key must degrade to "that field was
+    not supplied" rather than raise TypeError and abort the phase.
+    """
+    from dataclasses import fields as _fields
+
+    fields = {f.name for f in _fields(cls)}
+    return cls(**{k: v for k, v in payload.items() if k in fields})
+
+
+def _cross_chain_scan(repo: Path, output_dir: Path):
+    """Scan *repo* for cross-chain patterns, the way the MCP twins do.
+
+    The 2.6/2.7/2.8 CLI handlers built their inputs purely from flags and
+    ``--input`` while their MCP twins auto-scanned the repo first, so the same
+    target produced a different analysis — and a differently shaped artefact —
+    depending on the entrypoint: the CLI missed auto-detected OApp feature
+    flags (and with them a critical hostile-OApp scenario), never set
+    payloadHashSemantics, and wrote no ``codeScan`` block at all. This is the
+    shared scan step both entrypoints now run. (#2538)
+    """
+    from audit_core.phases.p2_threat_modeling.cross_chain_code_scan import (
+        scan_cross_chain_code,
+    )
+
+    graph = _load_json(
+        None, output_dir / "p1_fingerprinting" / "graph-analysis.json", None,
+        "graph-analysis.json",
+    )
+    return scan_cross_chain_code(repo, graph_analysis=graph or None)
 
 
 def _cmd_vm_semantic_diff(args: argparse.Namespace) -> None:
@@ -2765,35 +2848,44 @@ def _cmd_message_lifecycle(args: argparse.Namespace) -> None:
     )
     tm_dir = output_dir / "p2_threat_modeling"
 
+    from audit_core.phases.p2_threat_modeling.cross_chain_code_scan import (
+        build_message_input_from_scan,
+    )
+
     jf = _load_input_file(args)
-    if jf:
-        ch = jf.get("channel", {})
-        channel = ChannelDescriptor(
-            protocol=ch.get("protocol", ""),
-            sourceChain=ch.get("sourceChain", ""),
-            destChain=ch.get("destChain", ""),
-        )
-        inp = MessageLifecycleInput(
-            channel=channel,
-            nonceSemantics=jf.get("nonceSemantics", ""),
-            guidSemantics=jf.get("guidSemantics", ""),
-        )
-    else:
-        channel = ChannelDescriptor(
-            protocol=args.protocol or "",
-            sourceChain=args.source_chain or "",
-            destChain=args.dest_chain or "",
-        )
-        inp = MessageLifecycleInput(
-            channel=channel,
-            nonceSemantics=args.nonce_semantics or "",
-            guidSemantics=args.guid_semantics or "",
-        )
+    ch = (jf.get("channel") or {}) if jf else {}
+    protocol = (ch.get("protocol") if jf else args.protocol) or ""
+    source_chain = (ch.get("sourceChain") if jf else args.source_chain) or ""
+    dest_chain = (ch.get("destChain") if jf else args.dest_chain) or ""
+    nonce = (jf.get("nonceSemantics") if jf else args.nonce_semantics) or ""
+    guid = (jf.get("guidSemantics") if jf else args.guid_semantics) or ""
+
+    # Auto-scan the repo, then let operator-supplied values override the
+    # auto-detected ones — the MCP twin's precedence. payloadHashSemantics has
+    # no flag, so it only ever comes from the scan; the old CLI left it "" and
+    # the encoding-driven replay classes stayed dormant. (#2538)
+    scan_report = _cross_chain_scan(repo, output_dir)
+    scanned = build_message_input_from_scan(
+        scan_report, protocol=protocol, source_chain=source_chain,
+        dest_chain=dest_chain,
+    )
+    inp = MessageLifecycleInput(
+        channel=ChannelDescriptor(
+            protocol=protocol or scanned.channel.protocol,
+            sourceChain=source_chain or scanned.channel.sourceChain,
+            destChain=dest_chain or scanned.channel.destChain,
+        ),
+        nonceSemantics=nonce or scanned.nonceSemantics,
+        guidSemantics=guid or scanned.guidSemantics,
+        payloadHashSemantics=scanned.payloadHashSemantics,
+    )
     result = analyze_message_lifecycle(inp, output_dir=tm_dir)
+    out = result.to_dict()
+    out["codeScan"] = scan_report.to_dict()
 
     out_path = tm_dir / "message-lifecycle.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    _emit(out_path, result.to_dict(), markdown=_want_markdown(args))
+    _emit(out_path, out, markdown=_want_markdown(args))
 
 
 def _cmd_config_interaction(args: argparse.Namespace) -> None:
@@ -2808,35 +2900,72 @@ def _cmd_config_interaction(args: argparse.Namespace) -> None:
     )
     tm_dir = output_dir / "p2_threat_modeling"
 
+    from audit_core.models import ConfigEdge, ConfigNode
+    from audit_core.phases.p2_threat_modeling.cross_chain_code_scan import (
+        build_config_input_from_scan,
+    )
+
     jf = _load_input_file(args)
     if jf:
-        eras = jf.get("eras", [])
+        eras = jf.get("eras") or []
         if isinstance(eras, str):
-            eras = [e.strip() for e in eras.split(",")]
-        inp = ConfigInteractionInput(
-            surfaces=[],
-            protocol=jf.get("protocol", ""),
-            sourceChain=jf.get("sourceChain", ""),
-            destChain=jf.get("destChain", ""),
-            eras=eras,
-        )
+            eras = [e.strip() for e in eras.split(",") if e.strip()]
+        protocol = jf.get("protocol") or ""
+        source_chain = jf.get("sourceChain") or ""
+        dest_chain = jf.get("destChain") or ""
     else:
-        surfaces: list[ConfigSurface] = []
-        eras_list: list[str] = []
-        if args.eras:
-            eras_list = [e.strip() for e in args.eras.split(",")]
-        inp = ConfigInteractionInput(
-            surfaces=surfaces,
-            protocol=args.protocol or "",
-            sourceChain=args.source_chain or "",
-            destChain=args.dest_chain or "",
-            eras=eras_list,
-        )
+        eras = [e.strip() for e in args.eras.split(",") if e.strip()] if args.eras else []
+        protocol = args.protocol or ""
+        source_chain = args.source_chain or ""
+        dest_chain = args.dest_chain or ""
+
+    # The --input branch built `surfaces=[]` unconditionally, so every surface
+    # the operator described in the file was discarded and the 2.7 analysis ran
+    # on nothing: config-interactions.json shipped empty surfaces, no
+    # suspicious transitions and only the generic scenario, with no error and
+    # no validationErrors entry — a silently empty artefact reading as "this
+    # protocol has no config risk". (#2498)
+    surfaces = [
+        _dataclass_from_mapping(ConfigSurface, s)
+        for s in (jf.get("surfaces") or [] if jf else [])
+        if isinstance(s, dict)
+    ]
+    nodes = [
+        _dataclass_from_mapping(ConfigNode, n)
+        for n in (jf.get("nodes") or [] if jf else [])
+        if isinstance(n, dict)
+    ]
+    edges = [
+        _dataclass_from_mapping(ConfigEdge, e)
+        for e in (jf.get("edges") or [] if jf else [])
+        if isinstance(e, dict)
+    ]
+    annotations = (jf.get("annotations") or {}) if jf else {}
+
+    # With no operator-supplied surfaces, fall back to the same repo scan the
+    # MCP twin runs rather than analysing an empty input. (#2498/#2538)
+    scan_report = _cross_chain_scan(repo, output_dir)
+    scanned = build_config_input_from_scan(
+        scan_report, protocol=protocol, source_chain=source_chain,
+        dest_chain=dest_chain, eras=eras or None,
+    )
+    inp = ConfigInteractionInput(
+        surfaces=surfaces or scanned.surfaces,
+        nodes=nodes,
+        edges=edges,
+        protocol=protocol or scanned.protocol,
+        sourceChain=source_chain or scanned.sourceChain,
+        destChain=dest_chain or scanned.destChain,
+        eras=eras or scanned.eras,
+        annotations=annotations if isinstance(annotations, dict) else {},
+    )
     result = analyze_config_interactions(inp, output_dir=tm_dir)
+    out = result.to_dict()
+    out["codeScan"] = scan_report.to_dict()
 
     out_path = tm_dir / "config-interactions.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    _emit(out_path, result.to_dict(), markdown=_want_markdown(args))
+    _emit(out_path, out, markdown=_want_markdown(args))
 
 
 def _cmd_oapp_integration_misuse(args: argparse.Namespace) -> None:
@@ -2851,36 +2980,53 @@ def _cmd_oapp_integration_misuse(args: argparse.Namespace) -> None:
     )
     tm_dir = output_dir / "p2_threat_modeling"
 
+    from audit_core.phases.p2_threat_modeling.cross_chain_code_scan import (
+        build_oapp_input_from_scan,
+    )
+
     jf = _load_input_file(args)
     if jf:
-        inp = OAppIntegrationInput(
-            protocol=jf.get("protocol", ""),
-            hasComposeHook=jf.get("hasComposeHook", False),
-            hasMessageInspector=jf.get("hasMessageInspector", False),
-            hasOrderedNonce=jf.get("hasOrderedNonce", False),
-            hasTrustedPeerMapping=jf.get("hasTrustedPeerMapping", False),
-            hasDelegateConfig=jf.get("hasDelegateConfig", False),
-            hasRefundHandling=jf.get("hasRefundHandling", False),
-            hasDecimalConversion=jf.get("hasDecimalConversion", False),
-            hasRetryMechanism=jf.get("hasRetryMechanism", False),
-        )
+        protocol = jf.get("protocol") or ""
+        flags = {
+            name: bool(jf.get(name, False))
+            for name in (
+                "hasComposeHook", "hasMessageInspector", "hasOrderedNonce",
+                "hasTrustedPeerMapping", "hasDelegateConfig", "hasRefundHandling",
+                "hasDecimalConversion", "hasRetryMechanism",
+            )
+        }
     else:
-        inp = OAppIntegrationInput(
-            protocol=args.protocol or "",
-            hasComposeHook=args.compose_hook,
-            hasMessageInspector=args.message_inspector,
-            hasOrderedNonce=args.ordered_nonce,
-            hasTrustedPeerMapping=args.trusted_peer,
-            hasDelegateConfig=args.delegate_config,
-            hasRefundHandling=args.refund_handling,
-            hasDecimalConversion=args.decimal_conversion,
-            hasRetryMechanism=args.retry_mechanism,
-        )
+        protocol = args.protocol or ""
+        flags = {
+            "hasComposeHook": args.compose_hook,
+            "hasMessageInspector": args.message_inspector,
+            "hasOrderedNonce": args.ordered_nonce,
+            "hasTrustedPeerMapping": args.trusted_peer,
+            "hasDelegateConfig": args.delegate_config,
+            "hasRefundHandling": args.refund_handling,
+            "hasDecimalConversion": args.decimal_conversion,
+            "hasRetryMechanism": args.retry_mechanism,
+        }
+
+    # Auto-scan for OApp features first; an explicitly set flag still wins
+    # (True over an auto-detected False), the MCP twin's precedence. Without
+    # the scan the CLI saw every feature as absent, so hostile-OApp scenarios
+    # that need an ordered nonce / trusted peer / compose hook were never
+    # generated and the run under-reported its risk summary. (#2538)
+    scan_report = _cross_chain_scan(repo, output_dir)
+    scanned = build_oapp_input_from_scan(scan_report, protocol=protocol)
+    # The comprehension's value type is a union, which `**` cannot check
+    # against the dataclass's per-field types; the keys are the field names by
+    # construction, so widen once here rather than at each field.
+    merged: dict[str, Any] = {k: flags[k] or getattr(scanned, k) for k in flags}
+    inp = OAppIntegrationInput(protocol=protocol or scanned.protocol, **merged)
     result = analyze_oapp_integration_misuse(inp, output_dir=tm_dir)
+    out = result.to_dict()
+    out["codeScan"] = scan_report.to_dict()
 
     out_path = tm_dir / "oapp-integration-misuse.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    _emit(out_path, result.to_dict(), markdown=_want_markdown(args))
+    _emit(out_path, out, markdown=_want_markdown(args))
 
 
 def _cmd_assumption_liveness(args: argparse.Namespace) -> None:
@@ -4687,8 +4833,13 @@ def _cmd_finding_proposals_apply(args: argparse.Namespace) -> None:
     )
     p4_dir = output_dir / "p4_manual_review"
 
-    proposals = _load_json(args.proposals, None, None, "finding proposals")
-    result = apply_finding_proposals(proposals or [], output_dir=p4_dir)
+    # --proposals is required and has no fallback path; the documented payload is
+    # a bare list. Both facts were lost by loading it as an optional object
+    # artefact. Fail loudly on a missing/unreadable file and hand the decoded
+    # payload to the phase's own normaliser, which accepts the list, the
+    # {"proposals": [...]} wrapper and a single bare proposal. (#2369)
+    proposals = _load_required_json(args.proposals, "finding proposals")
+    result = apply_finding_proposals(proposals, output_dir=p4_dir)
     _emit(p4_dir / "finding-proposals-applied.json", result,
           markdown=getattr(args, "markdown", False))
 
@@ -5408,8 +5559,9 @@ def _cmd_surface_sweep(args: argparse.Namespace) -> None:
         skip_tools=getattr(args, "skip_tools", False),
     )
     p4_dir.mkdir(parents=True, exist_ok=True)
-    _emit(p4_dir / "surface-sweep.json", result,
-          markdown=getattr(args, "markdown", False))
+    # No markdown= here: surface-sweep.json has no registered renderer, so the
+    # request could only ever be a silent no-op. (#2477)
+    _emit(p4_dir / "surface-sweep.json", result)
 
 
 def _cmd_review_prep(args: argparse.Namespace) -> None:
@@ -5433,34 +5585,19 @@ def _cmd_review_prep(args: argparse.Namespace) -> None:
     syn_path = output_dir / "p3_automated_triage" / "phase3-synthesis.json"
     fd_path = output_dir / "p1_fingerprinting" / "fork-delta.json"
     tm_path = output_dir / "p2_threat_modeling" / "threat-model.json"
-    fp = None
-    ga = None
-    env = None
-    scope = None
-    syn = None
-    fd = None
-    tm = None
-    if fp_path.exists():
-        with open(fp_path) as f:
-            fp = json.load(f)
-    if ga_path.exists():
-        with open(ga_path) as f:
-            ga = json.load(f)
-    if env_path.exists():
-        with open(env_path) as f:
-            env = json.load(f)
-    if scope_path.exists():
-        with open(scope_path) as f:
-            scope = json.load(f)
-    if syn_path.exists():
-        with open(syn_path) as f:
-            syn = json.load(f)
-    if fd_path.exists():
-        with open(fd_path) as f:
-            fd = json.load(f)
-    if tm_path.exists():
-        with open(tm_path) as f:
-            tm = json.load(f)
+    # These seven were the only Phase-4 upstreams read with a bare `json.load`,
+    # so one truncated or hand-edited artefact aborted review-prep with an
+    # uncaught JSONDecodeError while the identical MCP tool degraded to {} and
+    # completed. `_load_json` warns and degrades like every sibling handler;
+    # `or None` keeps "absent" distinguishable from "empty object" for the
+    # orchestrator's own defaulting. (#2423)
+    fp = _load_json(None, fp_path, None, "fingerprint.json") or None
+    ga = _load_json(None, ga_path, None, "graph-analysis.json") or None
+    env = _load_json(None, env_path, None, "environment.json") or None
+    scope = _load_json(None, scope_path, None, "scope.json") or None
+    syn = _load_json(None, syn_path, None, "phase3-synthesis.json") or None
+    fd = _load_json(None, fd_path, None, "fork-delta.json") or None
+    tm = _load_json(None, tm_path, None, "threat-model.json") or None
 
     result = run_automated_review_prep(
         repo, output_dir=p4_dir, skip_tools=args.skip_tools, fingerprint=fp,
@@ -5574,9 +5711,10 @@ def _cmd_review_workspace(args: argparse.Namespace) -> None:
         "triage": args.triage,
         "actors": args.actors,
         "coverage_analysis": args.coverage_analysis,
-        "graph_analysis": getattr(args, "graph_analysis", None),
-        "fingerprint": getattr(args, "fingerprint", None),
-        "code_scan": getattr(args, "code_scan", None),
+        # Live since #2476 — p_rws now defines all three flags.
+        "graph_analysis": args.graph_analysis,
+        "fingerprint": args.fingerprint,
+        "code_scan": args.code_scan,
     }
     arts = load_phase_artifacts(
         "review_workspace",
@@ -5625,12 +5763,26 @@ def _emit_persisted(path: Path, fallback: dict, *, markdown: bool = False) -> No
     consumes and any top-level key other than findings/notes, and downgrading
     the atomic replace to a truncating write_text. Read back what was actually
     written and render from that. (#2347, #2349)
+
+    Reading it back is not enough on its own: writing the same bytes out again
+    still truncated `path` in place, voiding the temp+fsync+`os.replace` that
+    `_save` uses precisely because findings.json is the auditor's work product —
+    a crash in that window leaves it empty, and an empty findings.json reads as
+    "no findings". Let `_save`'s atomic write stand; only print and render on top
+    of it. The MCP twin took the same route. (#2373, mirrors #2380)
     """
     try:
         data = json.loads(path.read_text())
     except (OSError, ValueError):
-        data = fallback
-    _emit(path, data, markdown=markdown)
+        # The recorder left nothing readable behind — write the typed fallback
+        # rather than reporting a value that is not on disk.
+        _emit(path, fallback, markdown=markdown)
+        return
+    print(json.dumps(data, indent=2))
+    if markdown:
+        md = _render_md(path.name, data)
+        if md:
+            path.with_suffix(".md").write_text(md + "\n")
 
 
 def _cmd_add_finding(args: argparse.Namespace) -> None:
@@ -5658,7 +5810,8 @@ def _cmd_add_finding(args: argparse.Namespace) -> None:
         needsFormal=args.needs_formal,
         finding_id=args.finding_id,
     )
-    _emit_persisted(p4 / "findings.json", result.to_dict())
+    _emit_persisted(p4 / "findings.json", result.to_dict(),
+                    markdown=getattr(args, "markdown", False))
 
 
 def _cmd_add_suspicious_site(args: argparse.Namespace) -> None:
@@ -5681,7 +5834,8 @@ def _cmd_add_suspicious_site(args: argparse.Namespace) -> None:
         hypothesis=args.hypothesis,
         riskCluster=args.risk_cluster,
     )
-    _emit_persisted(p4 / "suspicious-sites.json", result.to_dict())
+    _emit_persisted(p4 / "suspicious-sites.json", result.to_dict(),
+                    markdown=getattr(args, "markdown", False))
 
 
 def _cmd_promote_candidate(args: argparse.Namespace) -> None:
@@ -5703,7 +5857,8 @@ def _cmd_promote_candidate(args: argparse.Namespace) -> None:
         attackPath=args.attack_path,
         readyForPoc=args.ready_for_poc,
     )
-    _emit_persisted(p4 / "exploit-candidates.json", result.to_dict())
+    _emit_persisted(p4 / "exploit-candidates.json", result.to_dict(),
+                    markdown=getattr(args, "markdown", False))
 
 
 def _cmd_add_untested_invariant(args: argparse.Namespace) -> None:
@@ -5723,7 +5878,8 @@ def _cmd_add_untested_invariant(args: argparse.Namespace) -> None:
         source=args.source,
         invariant_id=args.invariant_id,
     )
-    _emit_persisted(p4 / "untested-invariants.json", result.to_dict())
+    _emit_persisted(p4 / "untested-invariants.json", result.to_dict(),
+                    markdown=getattr(args, "markdown", False))
 
 
 def _cmd_remediation_check(args: argparse.Namespace) -> None:
@@ -7573,7 +7729,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     # ── 2.5 vm-diff ───────────────────────────────────────────────────
     p_vmd = sub.add_parser(
         "vm-diff",
-        aliases=["vmd"],
+        aliases=["vmd", "vm-semantic-diff"],
         help="Phase 2.5 — VM semantic diff → vm-semantic-diff.json",
     )
     p_vmd.add_argument("repo", type=Path, help="Path to the target repository")
@@ -7595,7 +7751,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     # ── 2.6 message-lifecycle ──────────────────────────────────────────
     p_mla = sub.add_parser(
         "message-lifecycle",
-        aliases=["mla"],
+        aliases=["mla", "message-lifecycle-analysis"],
         help="Phase 2.6 — message lifecycle analysis → message-lifecycle.json",
     )
     p_mla.add_argument("repo", type=Path, help="Path to the target repository")
@@ -7629,7 +7785,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     # ── 2.7 config-interaction ─────────────────────────────────────────
     p_cia = sub.add_parser(
         "config-interaction",
-        aliases=["cia"],
+        aliases=["cia", "config-interaction-analysis"],
         help="Phase 2.7 — config interaction analysis → config-interactions.json",
     )
     p_cia.add_argument("repo", type=Path, help="Path to the target repository")
@@ -7659,7 +7815,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     # ── 2.8 oapp-integration-misuse ────────────────────────────────────
     p_oim = sub.add_parser(
         "oapp-integration-misuse",
-        aliases=["oim"],
+        aliases=["oim", "oapp-integration-misuse-analysis"],
         help="Phase 2.8 — OApp integration misuse analysis → oapp-integration-misuse.json",
     )
     p_oim.add_argument("repo", type=Path, help="Path to the target repository")
@@ -7685,7 +7841,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     # ── 2.9 assumption-liveness ─────────────────────────────────────────
     p_al = sub.add_parser(
         "assumption-liveness",
-        aliases=["al"],
+        aliases=["al", "assumption-liveness-analysis"],
         help="Phase 2.9 — assumption liveness analysis → assumption-liveness.json",
     )
     p_al.add_argument("repo", type=Path, help="Path to the target repository")
@@ -7710,7 +7866,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     # ── 2.10 scenario-harness ───────────────────────────────────────────
     p_sh = sub.add_parser(
         "scenario-harness",
-        aliases=["sh"],
+        aliases=["sh", "scenario-harness-generator"],
         help="Phase 2.10 — scenario harness generator → scenario-harnesses.json",
     )
     p_sh.add_argument("repo", type=Path, help="Path to the target repository")
@@ -9120,6 +9276,14 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         "--skip-tools", action="store_true",
         help="Skip external tool invocations",
     )
+    # review-prep.json has a registered renderer, but only the pre-command global
+    # `--markdown` reached it — the handler's `getattr(args, "markdown", False)`
+    # had no local flag to read, so `review-prep . --markdown` was an argparse
+    # error and review-prep.md was unreachable from this position. (#2425)
+    p_rwp.add_argument(
+        "--markdown", dest="markdown_local", action="store_true",
+        help="Also write a Markdown sibling",
+    )
     p_rwp.add_argument(
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
@@ -9136,7 +9300,11 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_ssw.add_argument("repo", type=Path, help="Path to the target repository")
     p_ssw.add_argument("--scope", type=Path, default=None)
     p_ssw.add_argument("--skip-tools", action="store_true", dest="skip_tools")
-    p_ssw.add_argument("--markdown", dest="markdown_local", action="store_true")
+    # No `--markdown` here on purpose: surface-sweep.json has no entry in
+    # render._RENDERERS (deliberately — test_render.py pins the expected set), so
+    # the flag could never produce a sibling and silently succeeded, which is
+    # indistinguishable from "the .md was written". Rejecting the flag tells the
+    # operator the command has no Markdown view. (#2477)
     p_ssw.add_argument(
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
@@ -9160,9 +9328,22 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_rws.add_argument("--provenance", type=Path, default=None)
     p_rws.add_argument("--target-profile", type=Path, default=None, dest="target_profile")
     p_rws.add_argument("--coverage-analysis", type=Path, default=None, dest="coverage_analysis")
+    # The handler has always read these three override slots, but the parser
+    # never defined them, so they were permanently None — dead wiring, and only
+    # the MCP twin could override the fingerprint (which drives the Soroban
+    # review path), the graph analysis or the cross-chain code scan. (#2476)
+    p_rws.add_argument("--fingerprint", type=Path, default=None)
+    p_rws.add_argument("--graph-analysis", type=Path, default=None, dest="graph_analysis")
+    p_rws.add_argument("--code-scan", type=Path, default=None, dest="code_scan")
     p_rws.add_argument(
         "--skip-tools", action="store_true",
         help="Skip external tool invocations",
+    )
+    # review-workspace.json has a registered renderer that only the pre-command
+    # global `--markdown` could reach. (#2425)
+    p_rws.add_argument(
+        "--markdown", dest="markdown_local", action="store_true",
+        help="Also write a Markdown sibling",
     )
     p_rws.add_argument(
         "--output-dir", type=Path, default=None,
@@ -9244,6 +9425,14 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_af.add_argument("--needs-fuzz", action="store_true", default=None, dest="needs_fuzz")
     p_af.add_argument("--needs-formal", action="store_true", default=None, dest="needs_formal")
     p_af.add_argument("--finding-id", type=str, default="", dest="finding_id")
+    # The four 4C collectors all have registered renderers but neither a local
+    # flag nor a markdown= kwarg, so findings.md / suspicious-sites.md /
+    # exploit-candidates.md / untested-invariants.md were unreachable from the
+    # CLI by either spelling, while the MCP twins rendered unconditionally. (#2425)
+    p_af.add_argument(
+        "--markdown", dest="markdown_local", action="store_true",
+        help="Also write a Markdown sibling",
+    )
     p_af.add_argument(
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
@@ -9265,6 +9454,10 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_ss.add_argument("--hypothesis", type=str, default=None)
     p_ss.add_argument("--risk-cluster", type=str, default=None, dest="risk_cluster")
     p_ss.add_argument(
+        "--markdown", dest="markdown_local", action="store_true",
+        help="Also write a Markdown sibling",
+    )
+    p_ss.add_argument(
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
@@ -9284,6 +9477,10 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_pc.add_argument("--lane", type=str, default=None)
     p_pc.add_argument("--ready-for-poc", action="store_true", default=None, dest="ready_for_poc")
     p_pc.add_argument(
+        "--markdown", dest="markdown_local", action="store_true",
+        help="Also write a Markdown sibling",
+    )
+    p_pc.add_argument(
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
@@ -9300,6 +9497,10 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_ui.add_argument("--category", type=str, default=None)
     p_ui.add_argument("--source", type=str, default=None)
     p_ui.add_argument("--invariant-id", type=str, default="", dest="invariant_id")
+    p_ui.add_argument(
+        "--markdown", dest="markdown_local", action="store_true",
+        help="Also write a Markdown sibling",
+    )
     p_ui.add_argument(
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",

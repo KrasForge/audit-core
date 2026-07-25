@@ -1126,6 +1126,50 @@ def _render_recon(d: dict) -> str:
               e.get("category", ""), e.get("relevance", "")] for e in exploits],
         ))
 
+    # `run_doc_recon` scans TODO/FIXME/HACK markers even when the target has no
+    # `.git` directory (#953 — "a source snapshot must still surface
+    # developer-flagged concerns") and records the README/whitepaper/frontend
+    # paths it read, but the renderer emitted only previousAudits,
+    # relatedExploits and activeBountyProgram. Every developer-flagged concern
+    # and every spec-drift item the producer went out of its way to collect was
+    # dropped from the human-readable deliverable. (#3225)
+    git = _as_dict(d.get("gitHistory"))
+    recent = [str(c) for c in _as_list(git.get("recentChanges"))]
+    todos = [str(t) for t in _as_list(git.get("todoFixmeHack"))]
+    if recent or todos or git.get("contributorCount"):
+        parts.append(_h2("Git History"))
+        parts.append(f"**Contributors:** {git.get('contributorCount', 0)}")
+        if recent:
+            parts.append(_h3(f"Recent Changes ({len(recent)})"))
+            parts.append(_list_items(recent))
+        if todos:
+            parts.append(_h3(f"TODO / FIXME / HACK ({len(todos)})"))
+            parts.append(_list_items(todos))
+
+    drift = [_as_dict(s) for s in _as_list(d.get("specDrift"))]
+    if drift:
+        parts.append(_h2(f"Spec Drift ({len(drift)})"))
+        parts.append(_table(
+            ["Doc Source", "Claim", "Actual", "Severity", "Location"],
+            [[s.get("docSource", ""), s.get("claim", ""), s.get("actual", ""),
+              s.get("severity", ""), s.get("location", "")] for s in drift],
+        ))
+
+    srcs = _as_dict(d.get("specDriftSources"))
+    src_rows = [[label, _code(str(srcs.get(key, "")))] for key, label in (
+        ("readme", "README"), ("whitepaper", "Whitepaper"),
+        ("frontend", "Frontend"), ("testAssumptions", "Test assumptions"),
+        ("deployedConfig", "Deployed config"),
+    ) if srcs.get(key)]
+    mismatches = [str(m) for m in _as_list(srcs.get("mismatches"))]
+    if src_rows or mismatches:
+        parts.append(_h2("Spec-Drift Sources"))
+        if src_rows:
+            parts.append(_table(["Source", "Path"], src_rows))
+        if mismatches:
+            parts.append(_h3(f"Mismatches ({len(mismatches)})"))
+            parts.append(_list_items(mismatches))
+
     parts.append(f"\n**Active Bounty Program:** {'Yes' if d.get('activeBountyProgram') else 'No'}")
     parts.append(_notes(d))
     return "\n".join(parts)
@@ -1187,10 +1231,14 @@ def _render_graph_analysis(d: dict) -> str:
 
     if cg.get("sinks"):
         parts.append(_h2("Sinks"))
+        # `CallGraphSink` is {function, contract} and no producer anywhere
+        # emits a `sinkType`, so the old third column rendered empty on every
+        # row — a permanently blank "Type" reads as "the type is unknown for
+        # this sink" rather than "this artefact has no such field". (#3228)
         parts.append(_table(
-            ["Function", "Contract", "Type"],
-            [[s.get("function", ""), s.get("contract", ""),
-              s.get("sinkType", "")] for s in cg["sinks"]],
+            ["Function", "Contract"],
+            [[s.get("function", ""), s.get("contract", "")]
+             for s in cg["sinks"]],
         ))
 
     if cg.get("cycles"):
@@ -1309,6 +1357,50 @@ def _render_graph_analysis(d: dict) -> str:
               "Yes" if h.get("valueAtRisk") else "No",
               h.get("risk", ""), h.get("note", "")] for h in hooks],
         ))
+
+    parts.append(_notes(d))
+    return "\n".join(parts)
+
+
+def _render_zk_provenance(d: dict) -> str:
+    """Render zk-provenance.json — the verifier-key / trusted-setup verdict.
+
+    zk-provenance.json was a declared p1 artefact with no `_RENDERERS` entry,
+    so `render()` returned "" and `_emit` silently wrote no sibling .md: the
+    vkMatch verdict — the whole point of the check — was readable only as raw
+    JSON, against the documented ".json (+ rendered .md)" contract. (#3230)
+
+    `vkMatch`/`ceremonyVerified` carry a bool once proven and the string
+    "unknown" otherwise, so an unproven verdict is rendered as "Unknown" and
+    never collapsed to "No" — a mismatch that was merely never checked must
+    not read as a mismatch that was checked and refuted. (#1621)
+    """
+    def _tri(value: object) -> str:
+        if value is True:
+            return "Yes"
+        if value is False:
+            return "No"
+        return "Unknown"
+
+    parts: list[str] = [_h1("ZK Verifier-Key Provenance")]
+
+    if d.get("degraded"):
+        # "Empty ≠ clean": when the circom/snarkjs toolchain or the circuit
+        # sources are absent the harness cannot rebuild and diff the key, and
+        # that must not read as a key that matches.
+        parts.append("> ⚠ **Degraded run** — the circuit could not be rebuilt "
+                     "and diffed against the deployed verifier; an unknown "
+                     "verdict is not evidence of a matching verifying key.\n")
+
+    parts.append(_table(
+        ["Check", "Value"],
+        [["VK match", _tri(d.get("vkMatch"))],
+         ["Ceremony verified", _tri(d.get("ceremonyVerified"))],
+         ["Circuit hash", _code(str(d.get("circuitHash", "unknown")))],
+         ["Regenerated VK hash",
+          _code(str(d.get("regeneratedVkHash", "unknown")))],
+         ["Deployed VK hash", _code(str(d.get("deployedVkHash", "unknown")))]],
+    ))
 
     parts.append(_notes(d))
     return "\n".join(parts)
@@ -4425,6 +4517,7 @@ _RENDERERS: dict[str, Callable[[dict], str]] = {
     "recon.json": _render_recon,
     "visualizations.json": _render_visualizations,
     "graph-analysis.json": _render_graph_analysis,
+    "zk-provenance.json": _render_zk_provenance,
     "fork-delta.json": _render_fork_delta,
     "reaudit-delta.json": _render_reaudit_delta,
     # Phase 1 — composability detectors

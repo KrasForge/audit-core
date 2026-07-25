@@ -45,9 +45,90 @@ def _log(msg: str) -> None:
 
 
 def _sol_dirs(repo: Path) -> list[Path]:
-    """Return existing Solidity source directories."""
+    """Return existing Solidity source directories, or the repo root as fallback.
+
+    Only four fixed directory names were consulted, so a layout that uses none of
+    them (a monorepo's ``packages/*/contracts/``) produced an empty dir list: every
+    ``.sol`` walker returned ``[]`` and 4A.1/4A.2/4A.5 reported a repo whose
+    sources were never opened exactly as they report a genuinely clean one. Fall
+    back to the repo root — the segment/filename exclusion in :func:`_sol_files`
+    keeps ``lib``/``node_modules``/test trees out of a root-level walk. (#2443)
+    """
     candidates = ["src", "contracts", "solidity", "protocol"]
-    return [repo / d for d in candidates if (repo / d).is_dir()]
+    dirs = [repo / d for d in candidates if (repo / d).is_dir()]
+    return dirs or [repo]
+
+
+# Directory segments and filename markers that denote test / mock / vendored /
+# build artifacts. The ``.sol`` walkers applied no exclusion at all — unlike the
+# ``.rs`` sibling below and every other comparator in the codebase — so a
+# Hardhat repo's ``contracts/test/mocks/MockToken.sol`` contributed mock transfer
+# sites and mock unguarded writers to ``review-prep.json``, sending the reviewer
+# into fixture code. Keyed on path segments and on the filename, mirroring the
+# 4B gather in ``semi_automated_review``. (#2443)
+_SOL_EXCLUDE_DIRS: frozenset[str] = frozenset({
+    "test", "tests", "mock", "mocks", "mockups", "script", "scripts",
+    "node_modules", "out", "cache", "artifacts", "coverage", "target",
+    "lib", "forge-std", "ds-test",
+})
+
+
+def _is_excluded_sol(path: Path, repo: Path) -> bool:
+    """True when *path* is a test/mock/vendored ``.sol`` file to be skipped. (#2443)"""
+    try:
+        parts = path.relative_to(repo).parts
+    except ValueError:
+        parts = path.parts
+    for seg in parts[:-1]:                       # directory segments only
+        if seg.lower() in _SOL_EXCLUDE_DIRS:
+            return True
+    name = path.name.lower()
+    if "mock" in name:
+        return True
+    return name.endswith((".t.sol", ".spec.sol")) or ".test." in name
+
+
+def _sol_files(repo: Path, dirs: list[Path]) -> list[Path]:
+    """Sorted non-test/mock ``.sol`` files under *dirs*, deduped. (#2443)"""
+    seen: set[Path] = set()
+    files: list[Path] = []
+    for d in dirs:
+        for f in sorted(d.rglob("*.sol")):
+            if f in seen or _is_excluded_sol(f, repo):
+                continue
+            seen.add(f)
+            files.append(f)
+    return files
+
+
+def _rg_sol_globs() -> list[str]:
+    """ripgrep glob args restricting a scan to non-test/mock ``.sol`` sources.
+
+    Derived from the same ``_SOL_EXCLUDE_DIRS`` the Python walkers use, so the
+    (default) rg path and the fallback see one file set; the filename markers are
+    applied by the shared ``_is_excluded_sol`` post-filter on the parsed hits so
+    there is exactly one place that decides what counts as a source. (#2443)
+    """
+    args = ["--glob", "*.sol"]
+    for seg in sorted(_SOL_EXCLUDE_DIRS):
+        args += ["--glob", f"!**/{seg}/**"]
+    return args
+
+
+def _log_if_no_sol_sources(repo: Path, dirs: list[Path], what: str) -> None:
+    """Log when a scan read no sources, so empty is not mistaken for clean.
+
+    4A.1/4A.2/4A.5 each return a plain list with no ``skippedReason`` field to
+    carry "nothing was scanned", so "no Solidity sources found" was
+    indistinguishable from "scanned and found nothing". Only consulted when the
+    result is already empty, so the extra walk costs nothing on a real scan.
+    (#2443)
+    """
+    if not _sol_files(repo, dirs):
+        _log(
+            f"no Solidity sources found under {[str(d) for d in dirs]} — "
+            f"{what} read no files (empty result is 'not scanned', not 'clean')"
+        )
 
 
 def _rs_source_files(repo: Path) -> list[Path]:
@@ -129,9 +210,16 @@ def _strip_line_comment(line: str) -> str:
     Used on the ripgrep paths (which see one line at a time) so a hit that lives
     only inside a line comment can be dropped, mirroring the whole-file
     comment-stripping the pure-Python paths perform. (#1918)
+
+    ``line.find("//")`` knew nothing about string literals, so a line carrying a
+    URL (``emit URI("https://api.x/"); selfdestruct(payable(o));``) was truncated
+    at the ``//`` *inside the literal* and every genuine transfer/gas hit after it
+    was silently dropped from the rg re-check. Delegate to the literal-aware
+    scanner, which blanks only real comments — it replaces them with spaces
+    rather than truncating, which is equivalent for the regex re-check both
+    callers perform. (#2445)
     """
-    idx = line.find("//")
-    return line[:idx] if idx != -1 else line
+    return _strip_sol_comments(line)
 
 
 def _stripped_source_line(
@@ -309,6 +397,8 @@ def scan_transfer_sites(
     else:
         sites = _scan_transfer_py(repo, dirs)
 
+    if not sites:
+        _log_if_no_sol_sources(repo, dirs, "transfer-site scan")
     _log(f"found {len(sites)} transfer sites")
     return sites
 
@@ -334,7 +424,9 @@ def _scan_transfer_rs(repo: Path) -> list[TransferSite]:
         # ``let`` binding is function-scoped, so a client bound in one function
         # must not credit a same-named local in the next. (#2391, #2392)
         bound: set[str] = set()
-        for i, line in enumerate(text.splitlines(), 1):
+        # "\n" only — ``str.splitlines()`` also breaks on \f / \v / U+2028, which
+        # shifts every later line number away from the real file. (#2452, #2454)
+        for i, line in enumerate(text.split("\n"), 1):
             if _RS_ANY_FN_RE.search(line):
                 bound = set()
             fm = fn_re.search(line)
@@ -381,7 +473,7 @@ def _scan_transfer_rg(repo: Path, dirs: list[Path]) -> list[TransferSite]:
         if not dir_args:
             continue
         result = run(
-            ["rg", "--no-heading", "-n", "--glob", "*.sol", "-e", pattern]
+            ["rg", "--no-heading", "-n"] + _rg_sol_globs() + ["-e", pattern]
             + dir_args,
             cwd=repo,
             timeout=30,
@@ -394,6 +486,10 @@ def _scan_transfer_rg(repo: Path, dirs: list[Path]) -> list[TransferSite]:
         for line in result.stdout.strip().splitlines():
             parsed = _parse_rg_line(line, ttype, repo)
             if not parsed:
+                continue
+            # Same test/mock/vendor exclusion the Python walker applies, so both
+            # paths agree on what counts as a source file. (#2443)
+            if _is_excluded_sol(repo / parsed.file, repo):
                 continue
             # Drop hits that live only inside a comment — the auth/value paths
             # are otherwise comment-stripped and must agree (#1918). Re-check
@@ -408,6 +504,13 @@ def _scan_transfer_rg(repo: Path, dirs: list[Path]) -> list[TransferSite]:
             if not compiled.search(probe):
                 continue
             sites.append(parsed)
+    # ripgrep walks in parallel and was invoked without ``--sort``, so it emits
+    # matches in thread-completion order: the very same tree produced
+    # ``transferSites`` in a different order on every run, and in a different
+    # order again from the sorted pure-Python fallback. Sort on the same key the
+    # fallback's walk yields, so review-prep.json is reproducible and the two
+    # paths agree. (#2447, #2449)
+    sites.sort(key=lambda s: (s.file, s.line, s.transferType))
     return _resolve_functions(_dedup_sites(sites), repo)
 
 
@@ -463,33 +566,40 @@ def _scan_transfer_py(repo: Path, dirs: list[Path]) -> list[TransferSite]:
     sites: list[TransferSite] = []
     compiled = [(re.compile(p), t) for p, t in _TRANSFER_PATTERNS]
     func_re = re.compile(r"function\s+(\w+)\s*\(")
-    for d in dirs:
-        for sol in sorted(d.rglob("*.sol")):
-            try:
-                text = sol.read_text(errors="replace")
-            except OSError:
-                continue
-            # Blank comments so a commented-out transfer call is not reported as
-            # a real site (line numbers preserved). (#1918)
-            text = _strip_sol_comments(text)
-            current_func = ""
-            for i, raw_line in enumerate(text.splitlines(), 1):
-                fm = func_re.search(raw_line)
-                if fm:
-                    current_func = fm.group(1)
-                for regex, ttype in compiled:
-                    if regex.search(raw_line):
-                        try:
-                            rel = str(sol.relative_to(repo))
-                        except ValueError:
-                            rel = sol.name
-                        sites.append(TransferSite(
-                            file=rel,
-                            line=i,
-                            function=current_func,
-                            transferType=ttype,
-                            snippet=raw_line.strip(),
-                        ))
+    for sol in _sol_files(repo, dirs):
+        try:
+            text = sol.read_text(errors="replace")
+        except OSError:
+            continue
+        # Blank comments so a commented-out transfer call is not reported as
+        # a real site (line numbers preserved). (#1918)
+        text = _strip_sol_comments(text)
+        current_func = ""
+        # Split on "\n" only — rg's ``-n`` numbers lines by "\n", whereas
+        # ``str.splitlines()`` also breaks on form-feed / vertical-tab /
+        # U+2028, which shifts every subsequent site's line number so the same
+        # file reported different lines depending on whether rg was installed.
+        # (#2452, #2454; matches ``_resolve_functions``)
+        for i, raw_line in enumerate(text.split("\n"), 1):
+            fm = func_re.search(raw_line)
+            if fm:
+                current_func = fm.group(1)
+            for regex, ttype in compiled:
+                if regex.search(raw_line):
+                    try:
+                        rel = str(sol.relative_to(repo))
+                    except ValueError:
+                        rel = sol.name
+                    sites.append(TransferSite(
+                        file=rel,
+                        line=i,
+                        function=current_func,
+                        transferType=ttype,
+                        snippet=raw_line.strip(),
+                    ))
+    # Same ordering key the rg path now sorts on, so the two agree exactly rather
+    # than only as sets. (#2447, #2449)
+    sites.sort(key=lambda s: (s.file, s.line, s.transferType))
     return _dedup_sites(sites)
 
 
@@ -515,15 +625,27 @@ def _dedup_sites(sites: list[TransferSite]) -> list[TransferSite]:
 # can't reappear via ``_scan_unguarded_writers``, which skips anything with a
 # modifier). A real signature never contains a ``;`` between ``)`` and its body,
 # so excluding it costs nothing. (#2398, #2400)
-_MODIFIER_RE = re.compile(
-    r"function\s+(\w+)\s*\([^)]*\)[^{;]*\b(onlyOwner|onlyRole|onlyAdmin"
-    r"|requiresAuth|auth|whenNotPaused|initializer|reinitializer)\b",
+#
+# The recognised access-control modifiers, now matched on their own against a
+# function's signature tail. The old combined ``_MODIFIER_RE`` folded the
+# function name and *one* modifier into a single match, so on a multiply-guarded
+# function the greedy tail backtracked to the rightmost alternation hit and only
+# that one was recorded: ``function pause() external onlyOwner whenNotPaused``
+# came back as ``modifiers=['whenNotPaused']``. The AuthEntry then under-reported
+# the real guard set — a reviewer reading the auth surface could not tell that an
+# ownership guard sat alongside the pause guard — and the single non-overlapping
+# match consumed the tail, so no second entry followed either. Read the whole
+# signature tail once (via ``_FUNC_SIG_RE``, which already stops at ``{``/``;``)
+# and collect *every* access-control token from it. (#2456)
+_AUTH_MODIFIER_RE = re.compile(
+    r"\b(onlyOwner|onlyRole|onlyAdmin|requiresAuth|auth|whenNotPaused"
+    r"|initializer|reinitializer)\b",
 )
 
 # 4A.2 unguarded-writer detection (#1089). The documented output of 4A.2 is the
-# set of *unguarded* state-writing functions, but ``_MODIFIER_RE`` only matches
-# functions that already carry a known modifier, so on its own it can never
-# surface one. These patterns drive a complementary scan: for every function we
+# set of *unguarded* state-writing functions, but ``_AUTH_MODIFIER_RE`` only
+# matches functions that already carry a known modifier, so on its own it can
+# never surface one. These patterns drive a complementary scan: for every function we
 # read its signature tail (visibility / mutability / modifiers) and, when it is
 # external/public, non-view/pure and modifier-free, check its body for a state
 # write. Downstream 4B.4 turns such empty-``modifiers`` entries into
@@ -614,6 +736,8 @@ def extract_auth_surface(
     if not entries:
         entries = _auth_py(repo, dirs)
 
+    if not entries:
+        _log_if_no_sol_sources(repo, dirs, "auth-surface extraction")
     _log(f"found {len(entries)} auth-gated functions")
     return entries
 
@@ -650,17 +774,37 @@ def _rs_write_target(line: str) -> str:
     return ""
 
 
+# How far past a matched storage write to look for the key it writes. The chain
+# ``.set(`` ends the match, so the argument — possibly on the *next* line after
+# rustfmt wrapped it — sits just beyond it. (#2402)
+_RS_WRITE_ARG_SPAN = 80
+
+
 def _rs_state_vars_written(window: list[str]) -> list[str]:
     """Distinct Soroban storage keys / balance vars written within ``window``.
 
     Uses the storage-write detector (``storage().set()`` etc.), so a read-only
     getter yields no writes and is not later surfaced as an unguarded writer. (#1918)
+
+    Matched against the *joined* window rather than line by line. The detector's
+    ``\\s*`` separators already span newlines, but a per-line scan can never see
+    a rustfmt-wrapped chain (``env.storage()`` / ``.instance()`` /
+    ``.set(&DataKey::Admin, …)`` on three lines): a ``pub fn`` whose writes are
+    all wrapped registered zero writes, so ``_auth_rs`` classified it as a
+    read-only getter and dropped it — losing exactly the unguarded admin setter
+    4A.2 exists to surface. ``\\s*`` matches only whitespace, so joining cannot
+    let a match straddle an intervening statement. (#2402)
     """
+    joined = "\n".join(window)
     written: list[str] = []
-    for line in window:
-        if not _RS_STATE_WRITE_RE.search(line):
-            continue
-        key = _rs_write_target(line) or "storage-write"
+    for m in _RS_STATE_WRITE_RE.finditer(joined):
+        # The ``balance -=`` form carries its own target; the storage-chain forms
+        # end at the ``(``, so read the key from a bounded tail after the match.
+        key = (
+            _rs_write_target(m.group(0))
+            or _rs_write_target(joined[m.start():m.end() + _RS_WRITE_ARG_SPAN])
+            or "storage-write"
+        )
         if key not in written:
             written.append(key)
     return written
@@ -698,7 +842,9 @@ def _auth_rs(repo: Path) -> list[AuthEntry]:
         except ValueError:
             rel = rs.name
 
-        lines = text.splitlines()
+        # "\n" only, so a \f / \v in the source cannot shift the window a
+        # function's auth / state writes are read from. (#2452, #2454)
+        lines = text.split("\n")
         i = 0
         while i < len(lines):
             m = fn_body_re.search(lines[i])
@@ -817,14 +963,12 @@ def _blank_sol_literals(text: str) -> str:
     return "".join(out)
 
 
-def _function_body(text: str, brace_idx: int) -> str:
-    """Return the brace-matched body beginning at ``text[brace_idx] == '{'``.
+def _matching_brace(scan: str, brace_idx: int) -> int:
+    """Index of the ``}`` closing ``scan[brace_idx] == '{'``, or ``len(scan)``.
 
-    Brace matching runs over a literal-blanked copy so a ``{``/``}`` inside a
-    string literal cannot move the body boundary; the slice is taken from the
-    original text, which the length-preserving blanking keeps aligned. (#2350)
+    *scan* must already be literal-blanked. Split out of ``_function_body`` so
+    the 4A.5 loop-body walk shares one brace matcher. (#2350, #2414)
     """
-    scan = _blank_sol_literals(text)
     depth = 0
     for i in range(brace_idx, len(scan)):
         c = scan[i]
@@ -833,8 +977,19 @@ def _function_body(text: str, brace_idx: int) -> str:
         elif c == "}":
             depth -= 1
             if depth == 0:
-                return text[brace_idx + 1:i]
-    return text[brace_idx + 1:]
+                return i
+    return len(scan)
+
+
+def _function_body(text: str, brace_idx: int) -> str:
+    """Return the brace-matched body beginning at ``text[brace_idx] == '{'``.
+
+    Brace matching runs over a literal-blanked copy so a ``{``/``}`` inside a
+    string literal cannot move the body boundary; the slice is taken from the
+    original text, which the length-preserving blanking keeps aligned. (#2350)
+    """
+    end = _matching_brace(_blank_sol_literals(text), brace_idx)
+    return text[brace_idx + 1:end]
 
 
 def _parse_signature_tail(tail: str) -> tuple[bool, bool, list[str]]:
@@ -842,7 +997,7 @@ def _parse_signature_tail(tail: str) -> tuple[bool, bool, list[str]]:
 
     Returns ``(is_external_or_public, is_view_or_pure, modifiers)``. ``modifiers``
     lists every non-keyword token — custom modifiers included — so a function
-    guarded by a modifier the hardcoded ``_MODIFIER_RE`` list omits is still
+    guarded by a modifier the hardcoded ``_AUTH_MODIFIER_RE`` list omits is still
     counted as guarded rather than mis-flagged as unguarded.
     """
     # Drop returns(...)/override(...) argument lists so their inner type tokens
@@ -971,6 +1126,24 @@ def _collect_writes(fragment: str, written: list[str]) -> None:
             written.append(base)
 
 
+def _guarded_functions(text: str, rel: str) -> list[AuthEntry]:
+    """Functions carrying a known access-control modifier, with the *full* list.
+
+    One entry per function, its ``modifiers`` holding every recognised token on
+    the signature tail in source order (duplicates collapsed) — where the old
+    single combined regex reported only the last one it backtracked to. (#2456)
+    """
+    out: list[AuthEntry] = []
+    for m in _FUNC_SIG_RE.finditer(text):
+        mods: list[str] = []
+        for mod in _AUTH_MODIFIER_RE.findall(m.group("tail")):
+            if mod not in mods:
+                mods.append(mod)
+        if mods:
+            out.append(AuthEntry(file=rel, function=m.group("name"), modifiers=mods))
+    return out
+
+
 def _scan_unguarded_writers(text: str, rel: str) -> list[AuthEntry]:
     """External/public state-writing functions with no modifier (#1089).
 
@@ -1009,29 +1182,23 @@ def _auth_py(repo: Path, dirs: list[Path]) -> list[AuthEntry]:
         pure functions are never flagged unguarded.
     """
     entries: list[AuthEntry] = []
-    for d in dirs:
-        for sol in sorted(d.rglob("*.sol")):
-            try:
-                text = sol.read_text(errors="replace")
-            except OSError:
-                continue
-            try:
-                rel = str(sol.relative_to(repo))
-            except ValueError:
-                rel = sol.name
-            # Blank comments before modifier extraction so a signature-tail
-            # comment (``external /* TODO onlyOwner */``) is not read as a
-            # modifier — which would fabricate a guard and hide the unguarded
-            # writer. Blanking preserves offsets, so brace-matching in
-            # ``_scan_unguarded_writers`` stays valid. (#1918)
-            text = _strip_sol_comments(text)
-            for m in _MODIFIER_RE.finditer(text):
-                entries.append(AuthEntry(
-                    file=rel,
-                    function=m.group(1),
-                    modifiers=[m.group(2)],
-                ))
-            entries.extend(_scan_unguarded_writers(text, rel))
+    for sol in _sol_files(repo, dirs):
+        try:
+            text = sol.read_text(errors="replace")
+        except OSError:
+            continue
+        try:
+            rel = str(sol.relative_to(repo))
+        except ValueError:
+            rel = sol.name
+        # Blank comments before modifier extraction so a signature-tail
+        # comment (``external /* TODO onlyOwner */``) is not read as a
+        # modifier — which would fabricate a guard and hide the unguarded
+        # writer. Blanking preserves offsets, so brace-matching in
+        # ``_scan_unguarded_writers`` stays valid. (#1918)
+        text = _strip_sol_comments(text)
+        entries.extend(_guarded_functions(text, rel))
+        entries.extend(_scan_unguarded_writers(text, rel))
     return entries
 
 
@@ -1067,6 +1234,50 @@ def scan_dependency_cves(
     return findings
 
 
+# The manifests that make a dependency CVE scan applicable at all. A repo with
+# none of them has no dependency tree to scan — genuinely N/A, not a skip, so it
+# earns no note. (#2410)
+_CVE_MANIFESTS: tuple[str, ...] = (
+    "package.json", "package-lock.json", "yarn.lock", "pnpm-lock.yaml",
+    "Cargo.lock", "Cargo.toml", "go.mod", "requirements.txt", "Gemfile.lock",
+)
+
+
+def dependency_cve_skips(repo: Path, *, skip_tools: bool = False) -> list[str]:
+    """Why 4A.3 could not scan — one entry per CVE scanner that did not run.
+
+    ``scan_dependency_cves`` returns ``[]`` both when no scanner is installed and
+    when the dependency tree is genuinely clean, and neither ``ReviewPrep``,
+    ``notes`` nor the renderer could tell the two apart — so an entirely
+    unscanned dependency lane rendered exactly like a cleared one and could not
+    be reconciled as "skipped". Empty ≠ clean: ``run_automated_review_prep``
+    folds these into ``ReviewPrep.notes``, which ``_render_review_prep`` prints.
+    ``npm``/``cargo-audit`` are only reported when their own manifest is present;
+    ``osv-scanner`` covers every ecosystem, so it applies to any manifest. (#2410)
+    """
+    applicable = (
+        ("npm", (repo / "package.json").exists()),
+        ("cargo-audit", (repo / "Cargo.lock").exists()),
+        ("osv-scanner", any((repo / m).exists() for m in _CVE_MANIFESTS)),
+    )
+    reasons: list[str] = []
+    for binary, applies in applicable:
+        if not applies:
+            continue
+        why = tool_skip_reason(binary, skip_tools=skip_tools)
+        if why:
+            reasons.append(f"{binary}: {why}")
+    return reasons
+
+
+def _cve_scan_note(skips: list[str]) -> str:
+    """The ``notes`` line recording an unscanned/partly-scanned 4A.3 lane. (#2410)"""
+    return (
+        "4A.3 dependency CVE scan incomplete — " + "; ".join(skips)
+        + ". An empty CVE list is NOT a clean dependency tree."
+    )
+
+
 def _npm_audit(repo: Path) -> list[CveFinding]:
     result = run(
         ["npm", "audit", "--json"], cwd=repo, timeout=60,
@@ -1083,7 +1294,11 @@ def _npm_audit(repo: Path) -> list[CveFinding]:
     for pkg_name, info in vulns.items():
         if not isinstance(info, dict):
             continue
-        for via in info.get("via", []):
+        # ``.get(k, default)`` only covers an ABSENT key: a present-but-null
+        # ``via`` yielded None and iterating it raised TypeError straight out of
+        # ``scan_dependency_cves``, taking every other scanner's findings with
+        # it. Coalesce, as ``_osv_scan``/``_cargo_audit`` already do. (#2412)
+        for via in info.get("via") or []:
             if isinstance(via, dict):
                 findings.append(CveFinding(
                     package=pkg_name,
@@ -1253,7 +1468,9 @@ def _wasm_upgrade_check(repo: Path) -> UpgradeCheck:
         except ValueError:
             rel = rs.name
 
-        lines = text.splitlines()
+        # "\n" only — the reported ``rel:line`` must name the real line of the
+        # upgrade call, and \f / \v would shift it. (#2452, #2454)
+        lines = text.split("\n")
         for i, line in enumerate(lines):
             if not upgrade_re.search(line):
                 continue
@@ -1462,10 +1679,11 @@ _GAS_PATTERNS: list[tuple[str, str]] = [
     # drop the gas-capped ones in _gas_pattern_hit. (#1088)
     (r"\.call\s*\{[^}]*\}", "missing-gas-cap"),
     (r"\bgasleft\s*\(\)", "gasleft-usage"),
-    (r"for\b.*\.transfer\s*\(|for\b.*\.send\s*\(", "push-over-pull-payout"),
     (r"\.push\s*\(", "uncapped-array-push"),
+    # ``push-over-pull-payout`` and ``storage-array-delete`` used to live here as
+    # line regexes; neither could be decided from one physical line, so both were
+    # effectively dead. They now come from `_gas_context_patterns`. (#2414, #2416)
     # Additional heuristic patterns
-    (r"\bdelete\b.*\[\s*\]", "storage-array-delete"),
     (r"abi\.encodePacked\s*\(", "hash-collision-risk-encodePacked"),
     (r"\btx\.origin\b", "tx-origin-usage"),
     (r"block\.timestamp", "timestamp-dependency"),
@@ -1489,6 +1707,127 @@ def _gas_pattern_hit(label: str, line: str) -> bool:
     if label == "missing-gas-cap" and re.search(r"gas\s*:", line):
         return False
     return True
+
+
+# Two 4A.5 labels cannot be decided from a single physical line, and as line
+# regexes both were effectively dead. ``push-over-pull-payout`` required the
+# ``for`` header and the ``.transfer(`` to share a line, so an idiomatic
+# multi-line payout loop was reported (if at all) only under the generic
+# ``unbounded-loop-over-length`` label and the specific push-payment signal never
+# reached the reviewer (#2414). ``storage-array-delete`` required a literal empty
+# ``[]`` after ``delete`` — a form no valid Solidity ``delete`` statement
+# produces, so ``delete users;`` and ``delete arr[i];`` both failed it and the
+# detector never fired on real code (#2416). Both are derived below from the
+# whole comment-stripped, literal-blanked file, and *both* ``_gas_rg`` and
+# ``_gas_py`` run the pass so the two paths keep reporting one set (#2447, #2449).
+_LOOP_HEADER_RE = re.compile(r"\b(?:for|while)\s*\(")
+_PUSH_PAYOUT_RE = re.compile(r"\.\s*(?:transfer|send)\s*\(")
+
+# A ``[]``-typed state variable at contract scope: ``address[] public users;``.
+# Anchored to the start of a line, and ``memory``/``calldata``/``storage`` are
+# deliberately absent from the qualifier list, so a local array, a storage
+# pointer and a wrapped parameter all fail to match — only a genuine storage
+# array can make a ``delete`` a whole-array clear. Cross-checking the identifier
+# this way is what keeps the widened statement pattern from firing on the
+# everyday ``delete balances[msg.sender];``. (#2416)
+_ARRAY_STATE_VAR_RE = re.compile(
+    r"^[ \t]*[A-Za-z_]\w*(?:\.\w+)?\s*\[\s*\]"
+    r"(?:\s+(?:public|private|internal|constant|immutable))*"
+    r"\s+([A-Za-z_]\w*)\s*[;=]",
+    re.MULTILINE,
+)
+# ``delete arr;`` — a whole-array clear, O(n) in the array's length and therefore
+# griefable. ``delete arr[i];`` is an element clear (O(1)) and is NOT matched.
+_DELETE_ALL_RE = re.compile(r"\bdelete\s+([A-Za-z_]\w*)\s*;")
+
+
+def _loop_body_span(scan: str, header_start: int) -> tuple[int, int] | None:
+    """``(start, end)`` of the body of the loop whose header begins at *header_start*.
+
+    Handles a braced body and a braceless single statement alike. Returns
+    ``None`` when the header's parentheses never close, so truncated or
+    malformed source degrades instead of raising. (#2414)
+    """
+    open_paren = scan.find("(", header_start)
+    if open_paren < 0:
+        return None
+    depth = 0
+    close = -1
+    for i in range(open_paren, len(scan)):
+        if scan[i] == "(":
+            depth += 1
+        elif scan[i] == ")":
+            depth -= 1
+            if depth == 0:
+                close = i
+                break
+    if close < 0:
+        return None
+    j = close + 1
+    while j < len(scan) and scan[j].isspace():
+        j += 1
+    if j < len(scan) and scan[j] == "{":
+        return j, _matching_brace(scan, j)
+    semi = scan.find(";", j)
+    return j, (semi if semi >= 0 else len(scan))
+
+
+def _gas_context_patterns(text: str, rel: str) -> list[GasPattern]:
+    """The 4A.5 labels that need whole-file context. (#2414, #2416)
+
+    *text* is expected comment-stripped; literals are blanked here too, so a
+    ``.transfer(`` or a brace inside a string can neither fabricate a hit nor
+    move a loop-body boundary.
+    """
+    scan = _blank_sol_literals(text)
+    lines = text.split("\n")          # "\n" only, matching rg's ``-n`` numbering
+    out: list[GasPattern] = []
+    seen: set[tuple[int, str]] = set()
+
+    def emit(pos: int, label: str) -> None:
+        lineno = scan.count("\n", 0, pos) + 1
+        if (lineno, label) in seen:
+            return
+        seen.add((lineno, label))
+        out.append(GasPattern(
+            file=rel,
+            line=lineno,
+            pattern=label,
+            snippet=lines[lineno - 1].strip() if lineno <= len(lines) else "",
+        ))
+
+    for hm in _LOOP_HEADER_RE.finditer(scan):
+        span = _loop_body_span(scan, hm.start())
+        if span is None:
+            continue
+        # Anchored to the payout itself rather than the loop header: for the
+        # one-line form the two coincide, so the line the pre-fix pattern
+        # reported is unchanged, and a nested loop reports the payout once.
+        for pm in _PUSH_PAYOUT_RE.finditer(scan, span[0], span[1]):
+            emit(pm.start(), "push-over-pull-payout")
+
+    arrays = {m.group(1) for m in _ARRAY_STATE_VAR_RE.finditer(scan)}
+    if arrays:
+        for dm in _DELETE_ALL_RE.finditer(scan):
+            if dm.group(1) in arrays:
+                emit(dm.start(), "storage-array-delete")
+    return out
+
+
+def _gas_context_files(repo: Path, dirs: list[Path]) -> list[GasPattern]:
+    """``_gas_context_patterns`` over the same ``.sol`` set both 4A.5 paths use."""
+    out: list[GasPattern] = []
+    for sol in _sol_files(repo, dirs):
+        try:
+            text = sol.read_text(errors="replace")
+        except OSError:
+            continue
+        try:
+            rel = str(sol.relative_to(repo))
+        except ValueError:
+            rel = sol.name
+        out.extend(_gas_context_patterns(_strip_sol_comments(text), rel))
+    return out
 
 
 # Soroban/Rust DoS and panic patterns
@@ -1531,6 +1870,8 @@ def scan_gas_patterns(
     else:
         patterns = _gas_py(repo, dirs)
 
+    if not patterns:
+        _log_if_no_sol_sources(repo, dirs, "gas/DoS pattern scan")
     _log(f"found {len(patterns)} gas/DoS patterns")
     return patterns
 
@@ -1550,7 +1891,8 @@ def _gas_rs(repo: Path) -> list[GasPattern]:
         except ValueError:
             rel = rs.name
 
-        for i, line in enumerate(text.splitlines(), 1):
+        # "\n" only, matching the real file's numbering. (#2452, #2454)
+        for i, line in enumerate(text.split("\n"), 1):
             for regex, label in compiled:
                 if regex.search(line):
                     results.append(GasPattern(
@@ -1570,7 +1912,7 @@ def _gas_rg(repo: Path, dirs: list[Path]) -> list[GasPattern]:
         if not dir_args:
             continue
         result = run(
-            ["rg", "--no-heading", "-n", "--glob", "*.sol", "-e", pattern]
+            ["rg", "--no-heading", "-n"] + _rg_sol_globs() + ["-e", pattern]
             + dir_args,
             cwd=repo,
             timeout=30,
@@ -1590,6 +1932,9 @@ def _gas_rg(repo: Path, dirs: list[Path]) -> list[GasPattern]:
                 fpath = str(Path(fpath).relative_to(repo))
             except ValueError:
                 pass
+            # Same test/mock/vendor exclusion the Python walker applies. (#2443)
+            if _is_excluded_sol(repo / fpath, repo):
+                continue
             # Drop hits that live only inside a comment (keep parity with the
             # comment-stripped Python path) (#1918). The single-line strip only
             # knew ``//``, so a ``selfdestruct(``/``delegatecall(`` inside a
@@ -1612,34 +1957,43 @@ def _gas_rg(repo: Path, dirs: list[Path]) -> list[GasPattern]:
                 pattern=label,
                 snippet=snippet,
             ))
+    # The two whole-file labels can't be expressed as rg line patterns; run the
+    # same pass the Python path runs so both keep reporting one set. (#2414, #2416)
+    results.extend(_gas_context_files(repo, dirs))
+    # rg's parallel walk emits in thread-completion order, so ``gasPatterns`` was
+    # ordered differently on every run and differently again from the Python
+    # fallback. Sort so the artifact is reproducible. (#2447, #2449)
+    results.sort(key=lambda g: (g.file, g.line, g.pattern))
     return results
 
 
 def _gas_py(repo: Path, dirs: list[Path]) -> list[GasPattern]:
-    results: list[GasPattern] = []
+    results: list[GasPattern] = _gas_context_files(repo, dirs)
     compiled = [(re.compile(p), lbl) for p, lbl in _GAS_PATTERNS]
-    for d in dirs:
-        for sol in sorted(d.rglob("*.sol")):
-            try:
-                text = sol.read_text(errors="replace")
-            except OSError:
-                continue
-            try:
-                rel = str(sol.relative_to(repo))
-            except ValueError:
-                rel = sol.name
-            # Blank comments so a commented ``selfdestruct(``/``delegatecall(``
-            # is not reported as a real site (line numbers preserved). (#1918)
-            text = _strip_sol_comments(text)
-            for i, raw_line in enumerate(text.splitlines(), 1):
-                for regex, label in compiled:
-                    if regex.search(raw_line) and _gas_pattern_hit(label, raw_line):
-                        results.append(GasPattern(
-                            file=rel,
-                            line=i,
-                            pattern=label,
-                            snippet=raw_line.strip(),
-                        ))
+    for sol in _sol_files(repo, dirs):
+        try:
+            text = sol.read_text(errors="replace")
+        except OSError:
+            continue
+        try:
+            rel = str(sol.relative_to(repo))
+        except ValueError:
+            rel = sol.name
+        # Blank comments so a commented ``selfdestruct(``/``delegatecall(``
+        # is not reported as a real site (line numbers preserved). (#1918)
+        text = _strip_sol_comments(text)
+        # "\n" only, matching rg's ``-n`` numbering. (#2452, #2454)
+        for i, raw_line in enumerate(text.split("\n"), 1):
+            for regex, label in compiled:
+                if regex.search(raw_line) and _gas_pattern_hit(label, raw_line):
+                    results.append(GasPattern(
+                        file=rel,
+                        line=i,
+                        pattern=label,
+                        snippet=raw_line.strip(),
+                    ))
+    # Same key the rg path sorts on, so the two paths agree exactly. (#2447, #2449)
+    results.sort(key=lambda g: (g.file, g.line, g.pattern))
     return results
 
 
@@ -1842,6 +2196,15 @@ def run_automated_review_prep(
 
     # 4A.3
     prep.cveScan = scan_dependency_cves(repo, skip_tools=skip_tools)
+    # A scanner that never ran must not read as a clean dependency tree, so the
+    # skip travels in ``notes`` and the empty ``cveScan`` stays reconcilable as
+    # "skipped" rather than "clean". (#2410)
+    cve_skips = dependency_cve_skips(repo, skip_tools=skip_tools)
+    if cve_skips:
+        _log("4A.3 scanners that did not run — " + "; ".join(cve_skips))
+        prep.notes = "\n".join(
+            n for n in (prep.notes, _cve_scan_note(cve_skips)) if n
+        )
 
     # 4A.4
     prep.upgradeChecks = check_upgradeability(
@@ -1928,6 +2291,73 @@ _ROLE_ACCEPT_RE = re.compile(
 )
 
 
+def _two_step_role_source_fallback(repo: Path) -> UpgradeCheck:
+    """Two-step role verdict from the Solidity sources, when the graph is absent.
+
+    ``_two_step_role_check`` derived its verdict solely from graph-analysis, so
+    with ``graph-analysis.json`` missing or empty (4A run before graph analysis,
+    or a target the graph pass doesn't cover) it returned ``passed=True`` with
+    "No explicit role transfer mechanism identified" — an inconclusive check
+    rendered as a cleared one — while the ``repo`` it was handed went unused. Read
+    the sources instead, and when there are none to read say so via
+    ``skippedReason`` rather than passing. (#2418)
+    """
+    files = _sol_files(repo, _sol_dirs(repo))
+    if not files:
+        return UpgradeCheck(
+            tool="two-step-role-scan",
+            passed=False,
+            skippedReason=(
+                "graph-analysis.json unavailable and no Solidity sources found — "
+                "two-step role check not performed"
+            ),
+        )
+
+    has_transfer = False
+    has_accept = False
+    for sol in files:
+        try:
+            text = _strip_sol_comments(sol.read_text(errors="replace"))
+        except OSError:
+            continue
+        for m in re.finditer(r"function\s+(\w+)\s*\(", text):
+            name = m.group(1)
+            if _ROLE_TRANSFER_RE.search(name):
+                has_transfer = True
+            if _ROLE_ACCEPT_RE.search(name):
+                has_accept = True
+
+    if has_transfer and not has_accept:
+        return UpgradeCheck(
+            tool="two-step-role-scan",
+            passed=False,
+            findings=[
+                "Role migration (transferOwnership/transferAdmin) declared "
+                "without a two-step accept mechanism. Susceptible to fat-finger "
+                "errors. (Source scan — graph analysis unavailable; an accept "
+                "step inherited from an out-of-scope base would not be seen.)"
+            ],
+        )
+    if has_transfer:
+        return UpgradeCheck(
+            tool="two-step-role-scan",
+            passed=True,
+            findings=[
+                "Found two-step role migration pattern (transfer + accept/claim) "
+                "in sources - OK. (Source scan — graph analysis unavailable.)"
+            ],
+        )
+    return UpgradeCheck(
+        tool="two-step-role-scan",
+        passed=True,
+        findings=[
+            "No role transfer mechanism declared in the scanned sources, so "
+            "there is no migration step to two-step. (Source scan — graph "
+            "analysis unavailable.)"
+        ],
+    )
+
+
 def _two_step_role_check(repo: Path, ga: dict) -> UpgradeCheck:
     """Explicit capability scan for two-step roles to prevent admin key migration fat-finger errors."""
     findings = []
@@ -1935,8 +2365,21 @@ def _two_step_role_check(repo: Path, ga: dict) -> UpgradeCheck:
 
     # authGraph is nested under traitAnalysis as AuthTraitGraph{entries,
     # unprotectedStructs}; each entry is {node, authTraits, inherited, note}.
-    auth_graph = (ga.get("traitAnalysis") or {}).get("authGraph", {})
-    entries = auth_graph.get("entries") or []
+    # Every hop is isinstance-guarded: a present-but-wrongly-typed
+    # ``traitAnalysis``/``authGraph`` (``{"authGraph": "oops"}``) raised
+    # AttributeError out of 4A.4 instead of degrading. (#2418)
+    trait = ga.get("traitAnalysis")
+    auth_graph = trait.get("authGraph") if isinstance(trait, dict) else None
+    entries = (
+        auth_graph.get("entries") or [] if isinstance(auth_graph, dict) else []
+    )
+    if not isinstance(entries, list):
+        entries = []
+
+    # No graph facts to reason over — fall back to the sources rather than
+    # reporting an unperformed check as a pass. (#2418)
+    if not entries:
+        return _two_step_role_source_fallback(repo)
 
     has_transfer = False
     has_accept = False
@@ -1977,12 +2420,22 @@ def _graph_analysis_upgrade_check(ga: dict) -> UpgradeCheck:
     findings = []
     passed = True
 
-    call_graph = ga.get("callGraph", {})
+    # ``.get(k, {})`` only covers an ABSENT key: a present-but-null ``callGraph``
+    # (or a non-dict / non-list one, or a string element in ``externalCalls``)
+    # raised AttributeError out of 4A.4 rather than degrading. (#2418)
+    call_graph = ga.get("callGraph")
+    if not isinstance(call_graph, dict):
+        call_graph = {}
+    external_calls = call_graph.get("externalCalls")
+    if not isinstance(external_calls, list):
+        external_calls = []
 
     # Delegatecall boundaries live on externalCalls (GraphExternalCall carries
     # callType/fromFunction/toFunction); CallGraphSink is only {function,
     # contract} and has no call type, so it can't flag delegatecalls.
-    for call in call_graph.get("externalCalls", []):
+    for call in external_calls:
+        if not isinstance(call, dict):
+            continue
         if (call.get("callType") or "").lower() == "delegatecall":
             passed = False
             findings.append(

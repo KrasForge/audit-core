@@ -230,6 +230,7 @@ soroban-sdk = "21.0.0"
 
 # ── #1800: untrusted-build safety ───────────────────────────────────────────
 
+import os  # noqa: E402
 import subprocess  # noqa: E402
 from unittest.mock import MagicMock, patch  # noqa: E402
 
@@ -760,3 +761,145 @@ def test_capture_is_bounded(tmp_path: Path) -> None:
     assert len(combined) < _MAX_CAPTURE_BYTES + 200
     # the head is kept, so the summary line at the top still parses
     assert env.testResults.passed == 1
+
+
+def test_soroban_workspace_choice_is_deterministic(tmp_path: Path) -> None:
+    # With no root Cargo.toml, `_find_soroban_workspace` returned the first
+    # `rglob` hit — i.e. os.scandir order, which is filesystem/inode dependent.
+    # Two soroban crates (`contracts/token`, `contracts/pool`) meant one machine
+    # built and tested the token crate and another the pool crate, with the
+    # other crate never built at all. (#3103)
+    from audit_core.phases.p1_fingerprinting.environment_setup import (
+        _find_soroban_workspace,
+    )
+
+    # Created token-first, so on a typical filesystem scandir — and therefore
+    # the old loop — yields token before the lexicographically first crate.
+    for name in ("token", "pool"):
+        _write(tmp_path / "contracts" / name / "Cargo.toml",
+               '[dependencies]\nsoroban-sdk = "21"\n')
+    assert _find_soroban_workspace(tmp_path) == tmp_path / "contracts" / "pool"
+
+
+def test_soroban_workspace_root_outranks_a_leaf_crate(tmp_path: Path) -> None:
+    # `soroban-sdk in text or "[workspace]" in text` treated the two as
+    # interchangeable and took whichever came first, so a leaf crate could win
+    # over the workspace that owns it — building only that member. (#3103)
+    from audit_core.phases.p1_fingerprinting.environment_setup import (
+        _find_soroban_workspace,
+    )
+
+    # `bindings/` is a standalone soroban crate scanned before the `contracts/`
+    # workspace that actually owns the audited members, so the old loop built
+    # and tested the bindings crate alone.
+    _write(tmp_path / "bindings" / "Cargo.toml",
+           '[dependencies]\nsoroban-sdk = "21"\n')
+    _write(tmp_path / "contracts" / "Cargo.toml",
+           '[workspace]\nmembers = ["token", "pool"]\n')
+    _write(tmp_path / "contracts" / "token" / "Cargo.toml",
+           '[dependencies]\nsoroban-sdk = "21"\n')
+    assert _find_soroban_workspace(tmp_path) == tmp_path / "contracts"
+
+
+def test_soroban_scan_excludes_by_path_component_not_substring(
+    tmp_path: Path,
+) -> None:
+    # The exclusion was the substring test `"target/" in rel`, so a crate whose
+    # directory merely ends in `target` (`build-target/`) was dropped and the
+    # repo was not recognised as soroban at all — while a genuine
+    # `target/…/Cargo.toml` build artifact must still be ignored. (#3103)
+    from audit_core.phases.p1_fingerprinting.environment_setup import (
+        _find_soroban_workspace,
+        _is_soroban_project,
+    )
+
+    _write(tmp_path / "build-target" / "Cargo.toml",
+           '[dependencies]\nsoroban-sdk = "21"\n')
+    assert _is_soroban_project(tmp_path) is True
+    assert _find_soroban_workspace(tmp_path) == tmp_path / "build-target"
+
+    vendored = tmp_path / "other"
+    _write(vendored / "target" / "debug" / "Cargo.toml",
+           '[dependencies]\nsoroban-sdk = "21"\n')
+    assert _is_soroban_project(vendored) is False
+
+
+def test_npx_lookup_does_not_key_off_the_path_substring(tmp_path: Path) -> None:
+    # `if "volta" in str(node_mgr_dir)` tested the whole absolute path, so an
+    # auditor whose home is `/home/volta` sent the *nvm* candidate down volta's
+    # flat layout, looked for `~/.nvm/versions/node/npx` (never exists), skipped
+    # the per-version scan and disabled hardhat with "npx not found on PATH" on
+    # a machine with a working nvm install. (#3108)
+    from audit_core.phases.p1_fingerprinting.environment_setup import _find_npx_bin
+
+    home = tmp_path / "home" / "volta"          # the poisoned substring
+    nvm_bin = home / ".nvm" / "versions" / "node" / "v20.5.0" / "bin"
+    nvm_bin.mkdir(parents=True)
+    (nvm_bin / "npx").write_text("#!/bin/sh\n")
+
+    with patch.dict("os.environ", {"NVM_DIR": ""}), \
+            patch("pathlib.Path.home", return_value=home):
+        assert _find_npx_bin() == nvm_bin
+
+    # …and volta's own flat layout is still found, via its declared layout.
+    volta_bin = (tmp_path / "home" / "alice" / ".volta" / "bin")
+    volta_bin.mkdir(parents=True)
+    (volta_bin / "npx").write_text("#!/bin/sh\n")
+    with patch.dict("os.environ", {"NVM_DIR": ""}), \
+            patch("pathlib.Path.home", return_value=tmp_path / "home" / "alice"):
+        assert _find_npx_bin() == volta_bin
+
+
+def test_npx_discovery_does_not_mutate_the_process_path(tmp_path: Path) -> None:
+    # The successful branch did `os.environ["PATH"] = f"{bin_dir}:…"`, mutating
+    # the audit process's PATH for every later phase in the same process with
+    # no restoration (`_scrubbed_environ` snapshots the already-mutated value,
+    # so its finally block restores the mutation too). The discovered bin dir
+    # must reach the hardhat subprocesses as a per-call env override. (#3108)
+    home = tmp_path / "home" / "alice"
+    nvm_bin = home / ".nvm" / "versions" / "node" / "v20.5.0" / "bin"
+    nvm_bin.mkdir(parents=True)
+    (nvm_bin / "npx").write_text("#!/bin/sh\n")
+
+    (tmp_path / "hardhat.config.js").write_text("module.exports = {}")
+    seen: list[dict | None] = []
+
+    def spy_run(cmd, cwd, timeout=600, env=None):
+        seen.append(env)
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    path_before = os.environ.get("PATH", "")
+    with patch.dict("os.environ", {"AUDIT_CORE_ALLOW_UNTRUSTED_BUILD": "1",
+                                   "NVM_DIR": ""}), \
+            patch("pathlib.Path.home", return_value=home), \
+            patch(f"{_ES}.which", return_value=False), \
+            patch(f"{_ES}.run", spy_run):
+        env = run_environment_setup(tmp_path, {}, {}, skip_coverage=True)
+        assert os.environ["PATH"] == path_before      # not mutated in-process
+
+    assert os.environ.get("PATH", "") == path_before  # …nor left mutated after
+    assert f"npx found via node manager: {nvm_bin}" in env.notes
+    # every hardhat subprocess got the override, and it leads the PATH
+    assert seen and all(e and e["PATH"].startswith(f"{nvm_bin}{os.pathsep}")
+                        for e in seen)
+
+
+def test_not_attempted_build_does_not_read_as_a_failed_build(
+    tmp_path: Path,
+) -> None:
+    # The untrusted-build gate is off by default, so a healthy repo's
+    # environment.json carries `buildSuccess: false` with no compiler ever
+    # invoked, and render.py prints "**Build Success:** No" — indistinguishable
+    # from a genuine compilation failure. Until the artifact carries a tri-state
+    # buildStatus, the notes must say so in the "empty ≠ clean" vocabulary. Note
+    # the *build*: a real failure would have run something. (#3111)
+    (tmp_path / "foundry.toml").write_text("[profile.default]")
+    mock_run = MagicMock()
+    with patch.dict("os.environ", {"AUDIT_CORE_ALLOW_UNTRUSTED_BUILD": ""}), \
+            patch(f"{_ES}.which", return_value=True), patch(f"{_ES}.run", mock_run):
+        env = run_environment_setup(tmp_path, {}, {})
+    assert mock_run.call_count == 0
+    assert env.buildSuccess is False
+    assert "BUILD NOT ATTEMPTED" in env.notes
+    assert "NOT that the target failed to compile" in env.notes
+    assert "UNKNOWN, not zero" in env.notes

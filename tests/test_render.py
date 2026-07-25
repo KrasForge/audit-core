@@ -64,6 +64,10 @@ class TestRegistry:
             "environment.json", "fingerprint.json", "skeleton.json", "actors.json",
             "value-flow.json", "attack-surface.json", "recon.json",
             "visualizations.json", "graph-analysis.json",
+            # zk-provenance.json is a declared p1 artefact; this set used to
+            # omit it, pinning the "no renderer, so no .md is ever written"
+            # bug in place. (#3230)
+            "zk-provenance.json",
             "fork-delta.json", "reaudit-delta.json",
             "composability-assumptions.json", "token-compatibility.json",
             "read-only-reentrancy.json",
@@ -1052,3 +1056,97 @@ def test_report_validation_renders_platform_compliance_and_rebuttals():
     assert "Platform Compliance" in md
     assert "requires inline PoC" in md
     assert "The role is not timelocked" in md
+
+
+def test_recon_renders_git_history_spec_drift_and_sources():
+    # `_render_recon` emitted only previousAudits/relatedExploits/
+    # activeBountyProgram, so the TODO/FIXME/HACK markers `run_doc_recon`
+    # scans even without a `.git` dir (#953), the spec-drift items and the
+    # README/whitepaper paths it read were all dropped from recon.md — the
+    # auditor's human-readable deliverable hid developer-flagged concerns the
+    # producer went out of its way to collect. (#3225)
+    md = render("recon.json", {
+        "gitHistory": {
+            "recentChanges": ["a1b2c3 rework fee accrual"],
+            "contributorCount": 4,
+            "todoFixmeHack": ["Vault.sol:88: TODO check rounding before launch"],
+        },
+        "specDrift": [{
+            "docSource": "README.md", "claim": "withdrawals are instant",
+            "actual": "7-day timelock", "severity": "medium",
+            "location": "Vault.sol:210",
+        }],
+        "specDriftSources": {
+            "readme": "README.md", "whitepaper": "docs/wp.pdf",
+            "mismatches": ["fee stated as 0.3%, code uses 0.5%"],
+        },
+        "activeBountyProgram": False,
+    })
+    assert "Git History" in md
+    assert "**Contributors:** 4" in md
+    assert "TODO check rounding before launch" in md
+    assert "a1b2c3 rework fee accrual" in md
+    assert "Spec Drift (1)" in md
+    assert "7-day timelock" in md
+    assert "Spec-Drift Sources" in md
+    assert "docs/wp.pdf" in md
+    assert "fee stated as 0.3%" in md
+
+
+def test_recon_tolerates_null_recon_subobjects():
+    # A present-but-null `gitHistory`/`specDriftSources` is "a field left
+    # unset" per validate._compatible; the new sections must degrade, not
+    # raise part-way through building the markdown. (#3225)
+    md = render("recon.json", {
+        "gitHistory": None, "specDrift": None, "specDriftSources": None,
+        "activeBountyProgram": True,
+    })
+    assert "Git History" not in md
+    assert "Active Bounty Program:** Yes" in md
+
+
+def test_graph_analysis_sinks_table_has_no_dead_type_column():
+    # `CallGraphSink` is only {function, contract} and nothing emits a
+    # `sinkType`, so the Sinks table's "Type" column was blank on every row —
+    # reading to an auditor as "sink type unknown" rather than "no such
+    # field". (#3228)
+    md = render("graph-analysis.json", {
+        "callGraph": {"sinks": [{"function": "transfer", "contract": "Vault"}]},
+    })
+    header = next(ln for ln in md.splitlines() if ln.startswith("| Function"))
+    assert header == "| Function | Contract |"
+    assert "| transfer | Vault |" in md
+
+
+def test_zk_provenance_renders_and_keeps_unknown_verdicts_unknown():
+    # zk-provenance.json had no `_RENDERERS` entry, so render() returned ""
+    # and no zk-provenance.md was ever written — the vkMatch verdict, the
+    # whole point of the check, was readable only as raw JSON. An unproven
+    # "unknown" verdict must render as Unknown, never collapse to "No".
+    # (#3230)
+    md = _non_empty_md("zk-provenance.json", {
+        "circuitHash": "unknown", "regeneratedVkHash": "unknown",
+        "deployedVkHash": "unknown", "vkMatch": "unknown",
+        "ceremonyVerified": "unknown", "degraded": True, "notes": "",
+    })
+    assert "ZK Verifier-Key Provenance" in md
+    assert "Degraded run" in md
+    assert "| VK match | Unknown |" in md
+    assert "| Ceremony verified | Unknown |" in md
+    assert "| VK match | No |" not in md
+
+
+def test_zk_provenance_renders_a_proven_mismatch():
+    # A real, proven verifier-key mismatch must render as an explicit "No"
+    # with both hashes, and carry no degradation banner. (#3230)
+    md = _non_empty_md("zk-provenance.json", {
+        "circuitHash": "0xc1", "regeneratedVkHash": "0xaa",
+        "deployedVkHash": "0xbb", "vkMatch": False,
+        "ceremonyVerified": True, "degraded": False,
+        "notes": "deployed verifier predates the current circuit",
+    })
+    assert "| VK match | No |" in md
+    assert "| Ceremony verified | Yes |" in md
+    assert "0xaa" in md and "0xbb" in md
+    assert "Degraded run" not in md
+    assert "deployed verifier predates" in md

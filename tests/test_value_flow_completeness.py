@@ -297,3 +297,210 @@ def test_writes_artifact(tmp_path):
     data = json.loads((out / "value-flow-completeness.json").read_text())
     assert data["status"] == "run"
     assert data["findingCount"] >= 3
+
+
+class TestDefaultVisibilityLock:
+    def test_default_visibility_lock_is_flagged(self, tmp_path):
+        # Solidity state variables default to `internal`, so `bool locked;` — the
+        # most common reentrancy-guard declaration there is — carries no
+        # visibility keyword. The lock pattern demanded one, so a guard that is
+        # set and never released (permanent DoS: every call after the first
+        # reverts) produced zero findings, while `bool private locked;` with the
+        # identical body was flagged. (#3188)
+        src = ("contract G {\n"
+               "    bool locked;\n"
+               "    modifier nonReentrant() { require(!locked); locked = true; _; }\n"
+               "    function f() external nonReentrant { }\n"
+               "}\n")
+        r = run_value_flow_completeness(_write(tmp_path, "G.sol", src))
+        assert {f["node"] for f in r["findings"]
+                if f["template"] == "lock-never-cleared"} == {"locked"}
+
+    def test_local_and_struct_bool_are_not_locks(self, tmp_path):
+        # The visibility keyword used to exclude in-function locals and struct
+        # members by accident; making it optional must not turn them into lock
+        # candidates — only contract-level declaration space is scanned. (#3188)
+        src = ("contract H {\n"
+               "    struct P { bool locked; }\n"
+               "    mapping(uint256 => P) private ps;\n"
+               "    function f(uint256 i) external {\n"
+               "        bool paused = true;\n"
+               "        ps[i].locked = paused;\n"
+               "    }\n"
+               "}\n")
+        r = run_value_flow_completeness(_write(tmp_path, "H.sol", src))
+        assert [f for f in r["findings"]
+                if f["template"] == "lock-never-cleared"] == []
+
+
+_NESTED_KEY = """// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+contract L {
+    mapping(uint256 => address) public owners;
+    mapping(address => uint256) private _ledger;   // written, NEVER read
+
+    function set(uint256 id, uint256 a) external { _ledger[owners[id]] = a; }
+}
+"""
+
+
+class TestNestedIndexKeys:
+    def test_nested_index_write_is_a_write_not_a_read(self, tmp_path):
+        # `[^\]]*` stops at the first `]`, so `_ledger[owners[id]] = a` matched
+        # only `_ledger[owners[id]`: the next character was `]`, not `=`, so a
+        # pure write was classified as a *read* and no write fact was asserted
+        # at all. (#3190)
+        from audit_core.phases.p1_fingerprinting import value_flow_completeness as vfc
+
+        assert vfc._reads_mapping(_NESTED_KEY, "_ledger") is False
+        assert vfc._writes_mapping(_NESTED_KEY, "_ledger") is True
+
+    def test_write_only_mapping_with_nested_key_is_flagged(self, tmp_path):
+        # End-to-end: the mis-keyed dead write the template exists to catch went
+        # completely unreported whenever the key was itself an index expression,
+        # though the identical flat-key spelling was reported. (#3190)
+        r = run_value_flow_completeness(_write(tmp_path, "L.sol", _NESTED_KEY))
+        assert {f["node"] for f in r["findings"]
+                if f["template"] == "write-only-mapping"} == {"_ledger"}
+
+    def test_nested_index_read_still_clears_the_mapping(self, tmp_path):
+        # Control for the widening: a mapping genuinely read through a nested key
+        # must stay quiet. (#3190)
+        src = ("contract R { mapping(uint256 => address) public owners;\n"
+               "  mapping(address => uint256) private _ledger;\n"
+               "  function set(uint256 i, uint256 a) external "
+               "{ _ledger[owners[i]] = a; }\n"
+               "  function get(uint256 i) external view returns (uint256) "
+               "{ return _ledger[owners[i]]; } }")
+        r = run_value_flow_completeness(_write(tmp_path, "R.sol", src))
+        assert [f for f in r["findings"]
+                if f["template"] == "write-only-mapping"] == []
+
+
+def _two_contract_repo(tmp_path):
+    (tmp_path / "src" / "core").mkdir(parents=True)
+    (tmp_path / "src" / "vendor").mkdir(parents=True)
+    (tmp_path / "src" / "core" / "Vault.sol").write_text(
+        "contract Vault { uint256 public protocolFees;\n"
+        "  function accrue(uint256 a) external { protocolFees += a; } }"
+    )
+    (tmp_path / "src" / "vendor" / "Payer.sol").write_text(
+        "contract Payer { uint256 public protocolFees;\n"
+        "  function pay(uint256 a) external { protocolFees -= a; "
+        "payable(msg.sender).transfer(a); } }"
+    )
+    return tmp_path
+
+
+class TestScopeIsHonoured:
+    def test_out_of_scope_drain_no_longer_clears_an_in_scope_sink(self, tmp_path):
+        # `scope` was loaded from disk by both the CLI (`--scope`) and the MCP
+        # tool and then never read, so vendored code excluded from the engagement
+        # was still analysed — and its drain cleared the in-scope sink through
+        # the corpus-level egress backstop, hiding a real permanent fund lock.
+        # (#3192)
+        repo = _two_contract_repo(tmp_path)
+        assert run_value_flow_completeness(repo)["findings"] == []
+        r = run_value_flow_completeness(
+            repo, scope={"outOfScope": ["src/vendor"]},
+        )
+        assert {f["node"] for f in r["findings"]} == {"protocolFees"}
+
+    def test_in_scope_list_restricts_the_corpus(self, tmp_path):
+        # Same for the positive form of the constraint. (#3192)
+        r = run_value_flow_completeness(
+            _two_contract_repo(tmp_path), scope={"inScope": ["src/core"]},
+        )
+        assert {f["node"] for f in r["findings"]} == {"protocolFees"}
+
+    def test_malformed_scope_degrades_to_no_constraint(self, tmp_path):
+        # A JSON `null` / wrong-typed scope must not raise or silently drop every
+        # source — it degrades to "no constraint". (#3192)
+        r = run_value_flow_completeness(
+            _write(tmp_path, "Fees.sol", _FEES), scope={"inScope": None},
+        )
+        assert "protocolFees" in {f["node"] for f in r["findings"]}
+
+
+class TestEmptyIsNotClean:
+    def test_source_outside_src_and_contracts_degrades(self, tmp_path):
+        # `gather_sources` only looks under src/ and contracts/, so a monorepo
+        # laid out as packages/core/contracts/ read no source at all — yet the
+        # artifact still said status "run", findingCount 0 and "no negative-space
+        # gaps found", an affirmative clean verdict for code never opened. (#3194)
+        d = tmp_path / "packages" / "core" / "contracts"
+        d.mkdir(parents=True)
+        (d / "Vault.sol").write_text(_FEES)
+        r = run_value_flow_completeness(tmp_path)
+        assert r["status"] == "degraded"
+        assert "UNKNOWN" in r["notes"]
+
+    def test_scope_excluding_everything_degrades(self, tmp_path):
+        # Same guarantee when the scope filter, not the layout, empties the
+        # corpus. (#3194)
+        r = run_value_flow_completeness(
+            _write(tmp_path, "Fees.sol", _FEES), scope={"inScope": ["contracts/"]},
+        )
+        assert r["status"] == "degraded"
+        assert r["findings"] == []
+        assert "UNKNOWN" in r["notes"]
+
+
+class TestDeclarationAnchor:
+    def test_sink_is_anchored_to_the_declaration_not_a_usage(self, tmp_path):
+        # The declaration locator matched *any* statement of word/whitespace/
+        # `()=>,` characters, so an earlier `return protocolFees;` in an
+        # unrelated abstract contract won the search: the finding pointed at a
+        # pure function that does not declare the node, and the `contract` field
+        # consumed downstream for lane routing named the wrong contract. (#3196)
+        src = ("// SPDX-License-Identifier: MIT\n"
+               "pragma solidity ^0.8.0;\n"
+               "\n"
+               "abstract contract Base {\n"
+               "    function _read(uint256 protocolFees) internal pure "
+               "returns (uint256) {\n"
+               "        return protocolFees;\n"
+               "    }\n"
+               "}\n"
+               "\n"
+               "contract Impl is Base {\n"
+               "    uint256 public protocolFees;\n"
+               "    function accrue(uint256 a) external { protocolFees += a; }\n"
+               "}\n")
+        r = run_value_flow_completeness(_write(tmp_path, "X.sol", src))
+        f = next(x for x in r["findings"] if x["node"] == "protocolFees")
+        assert f["contract"] == "Impl"
+        assert src.splitlines()[f["line"] - 1].strip() == "uint256 public protocolFees;"
+
+
+class TestNodesAnalyzed:
+    def test_lock_nodes_count_towards_nodes_analyzed(self, tmp_path):
+        # `nodes_seen` was populated only in the sink loop, so a run that flagged
+        # a stuck lock reported "1 negative-space gap(s) across 0 value node(s)"
+        # — a self-contradictory artifact that a coverage dashboard reads as zero
+        # coverage for a run that did examine and flag something. (#3199)
+        src = ("contract T { bool private locked;\n"
+               "  function enter() external { require(!locked); locked = true; } }")
+        r = run_value_flow_completeness(_write(tmp_path, "T.sol", src))
+        assert r["findingCount"] == 1
+        assert r["nodesAnalyzed"] == 1
+        assert "across 0 value node(s)" not in r["notes"]
+
+    def test_mapping_nodes_count_towards_nodes_analyzed(self, tmp_path):
+        # Same omission for the write-only-mapping template. (#3199)
+        src = ("contract M { mapping(address => uint256) private _ledger;\n"
+               "  function set(address u, uint256 a) external { _ledger[u] = a; } }")
+        r = run_value_flow_completeness(_write(tmp_path, "M.sol", src))
+        assert r["nodesAnalyzed"] >= 1
+
+    def test_never_credited_candidates_do_not_inflate_nodes_analyzed(self, tmp_path):
+        # The counter incremented *above* the "never credited" guard, so
+        # candidates dropped as not-a-value-sink still inflated the reported
+        # coverage. (#3199)
+        src = ("contract N { uint256 public pendingReward;\n"
+               "  function read() external view returns (uint256) "
+               "{ return pendingReward; } }")
+        r = run_value_flow_completeness(_write(tmp_path, "N.sol", src))
+        assert r["findings"] == []
+        assert r["nodesAnalyzed"] == 0

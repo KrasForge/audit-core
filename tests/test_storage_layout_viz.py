@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import subprocess
 from pathlib import Path
@@ -9,12 +10,15 @@ from unittest.mock import patch
 
 from audit_core.models import StorageMapEntry, Visualizations
 from audit_core.phases.p1_fingerprinting.storage_layout_viz import (
+    _NAMESPACE_SLOT_THRESHOLD,
     _contract_names_from_files,
     _detect_framework,
     _extract_enum_variants,
     _find_source_root,
+    _gap_capacity,
     _is_upgradeable,
     _parse_storage_json,
+    _run_soroban_storage_viz,
     _scope_contract_names,
     _scope_contracts,
     detect_erc7201_collisions,
@@ -1273,3 +1277,271 @@ def test_explicit_null_contract_degrades_to_empty() -> None:
         {"contract": None, "slot": "0", "offset": 0, "label": "a", "type": "t_uint256"},
     ]})
     assert entries[0]["contract"] == ""
+
+
+# ── #3175 / #3177 / #3179 / #3253: gap footprint, gap renames, Soroban TTL ──
+
+
+class TestErc7201SequentialSignalRemoved:
+    def test_namespace_root_can_never_hit_sequential_storage(self):
+        # The docstring advertised a third signal — "a namespace's base slot
+        # lands on a declared sequential-storage slot" — that no input could
+        # reach: the candidate set only ever held slots below 2**64 while an
+        # ERC-7201 root is a keccak-derived ~256-bit value. Advertising a check
+        # that never fires reads to an auditor as coverage they do not have.
+        # (#3175)
+        assert erc7201_slot("proto.storage.A") >= _NAMESPACE_SLOT_THRESHOLD
+        source = inspect.getsource(detect_erc7201_collisions)
+        assert "seq_slots" not in source
+        # The docstring must document the removal, not promise the signal.
+        doc = detect_erc7201_collisions.__doc__ or ""
+        assert "Two independent signals" in doc
+        assert "used to be advertised" in doc
+
+    def test_reachable_signals_survive_the_removal(self):
+        # Removing the dead branch must not disturb the two signals that do
+        # fire: declared-layout overlap and duplicate/colliding namespace ids.
+        # (#3175)
+        slot = str(erc7201_slot("proto.storage.A"))
+        overlap = detect_erc7201_collisions({"storage": [
+            {"slot": slot, "label": "x", "type": "t_uint256",
+             "contract": "A", "offset": 0},
+            {"slot": slot, "label": "y", "type": "t_uint256",
+             "contract": "B", "offset": 0},
+        ]})
+        assert overlap and "overlaps" in overlap[0]
+        dupes = detect_erc7201_collisions(
+            {}, namespaces=["proto.storage.V", "proto.storage.V"],
+        )
+        assert dupes and "more than once" in dupes[0]
+
+    def test_sequential_layout_plus_namespace_stays_clean(self):
+        # The issue's exact reproduction: a plain slot-0 variable and one
+        # namespace id. It reported nothing before and must still report
+        # nothing — the point is that the code no longer pretends to check it.
+        # (#3175)
+        layout = {"storage": [
+            {"slot": "0", "label": "owner", "type": "t_address",
+             "contract": "C", "offset": 0},
+        ]}
+        assert detect_erc7201_collisions(
+            layout, namespaces=["proto.storage.A"],
+        ) == []
+
+
+class TestGapElementTypeChange:
+    def test_narrowed_gap_element_is_not_no_changes_detected(self):
+        # `uint256[50]` -> `uint128[50]` halves the reserved footprint (50 slots
+        # -> 25), shifting every inheriting contract's storage by 25 slots. Pass
+        # 1 skipped on the `__gap` label alone, so the type was never compared
+        # and the report came back safe=True / "no changes detected". (#3177)
+        base = _layout([
+            {"slot": "0", "label": "owner", "type": "t_address"},
+            {"slot": "1", "label": "__gap",
+             "type": "t_array(t_uint256)50_storage"},
+        ])
+        head = _layout([
+            {"slot": "0", "label": "owner", "type": "t_address"},
+            {"slot": "1", "label": "__gap",
+             "type": "t_array(t_uint128)50_storage"},
+        ])
+        report = diff_storage_layouts(base, head)
+        assert report.safe is False
+        assert any(d.change == "type-changed" for d in report.diffs)
+        assert report.gapUndersized, "halved gap footprint must be reported"
+        assert report.notes != "no changes detected"
+
+    def test_gap_capacity_counts_slots_not_array_length(self):
+        # `_gap_capacity` returned the array *length*, so a gap whose element
+        # narrowed kept the same reported capacity and the footprint change was
+        # invisible to the size-adequacy check. Two uint128 pack into one slot.
+        # (#3177)
+        assert _gap_capacity(
+            {"label": "__gap", "type": "t_array(t_uint128)50_storage"},
+        ) == 25
+        assert _gap_capacity(
+            {"label": "__gap", "type": "t_array(t_uint256)50_storage"},
+        ) == 50
+        # A 20-byte element cannot pack two to a slot.
+        assert _gap_capacity(
+            {"label": "__gap", "type": "t_array(t_address)50_storage"},
+        ) == 50
+        # 32 bools per slot.
+        assert _gap_capacity(
+            {"label": "__gap", "type": "t_array(t_bool)64_storage"},
+        ) == 2
+        # The plain `uint128[50]` spelling some tools emit resolves the same way.
+        assert _gap_capacity({"label": "__gap", "type": "uint128[50]"}) == 25
+
+    def test_gap_capacity_prefers_solc_number_of_bytes(self):
+        # A struct element's width cannot be read off the type identifier, but
+        # solc reports the array's `numberOfBytes` — 3200 bytes is 100 slots,
+        # not the 50 the array length suggests. (#3177)
+        typ = "t_array(t_struct(Point)7_storage)50_storage"
+        types = {typ: {"numberOfBytes": "3200"}}
+        assert _gap_capacity({"label": "__gap", "type": typ}, types) == 100
+        # Without the types map it degrades to the length rather than to 0 —
+        # a zero capacity would read as "no gap" and silence the check.
+        assert _gap_capacity({"label": "__gap", "type": typ}) == 50
+
+    def test_gap_length_only_resize_is_still_exempt(self):
+        # The exemption must survive for its intended case: same element type,
+        # shorter array, which is the canonical append+shrink upgrade. (#3177)
+        base = _layout([
+            {"slot": "0", "label": "owner", "type": "t_address"},
+            {"slot": "1", "label": "__gap", "type": _GAP.format(50)},
+        ])
+        head = _layout([
+            {"slot": "0", "label": "owner", "type": "t_address"},
+            {"slot": "1", "label": "a", "type": "t_uint256"},
+            {"slot": "2", "label": "__gap", "type": _GAP.format(49)},
+        ])
+        report = diff_storage_layouts(base, head)
+        assert not any(d.change == "type-changed" for d in report.diffs)
+        assert report.safe is True
+
+
+class TestGapRenameSplitPass2:
+    def test_layout_preserving_gap_split_is_not_a_critical_collision(self):
+        # Splitting `__gap` uint256[50] into `__gapA` uint256[25] + `__gapB`
+        # uint256[25] reserves byte-for-byte identical slots, but pass 2 had no
+        # gap exemption: the two matched on (contract, slot, offset), differed
+        # only in array length, and the upgrade was reported unsafe with a
+        # critical newSlotCollision — blocking a safe upgrade. (#3179)
+        base = _layout([
+            {"slot": "0", "label": "owner", "type": "t_address"},
+            {"slot": "1", "label": "__gap", "type": _GAP.format(50)},
+        ])
+        head = _layout([
+            {"slot": "0", "label": "owner", "type": "t_address"},
+            {"slot": "1", "label": "__gapA", "type": _GAP.format(25)},
+            {"slot": "26", "label": "__gapB", "type": _GAP.format(25)},
+        ])
+        report = diff_storage_layouts(base, head)
+        assert report.newSlotCollisions == []
+        assert report.gapUndersized == []
+        assert not any(d.risk == "critical" for d in report.diffs)
+        assert report.safe is True
+        renamed = [d for d in report.diffs if d.change == "renamed"]
+        assert [(d.oldLabel, d.newLabel) for d in renamed] == [
+            ("__gap", "__gapA"),
+        ]
+
+    def test_renamed_gap_with_narrowed_element_stays_critical(self):
+        # The pass-2 downgrade is for a length-only change. A rename that also
+        # narrows the element still changes the reserved footprint, so it must
+        # not be laundered into a harmless `renamed`. (#3179)
+        base = _layout([
+            {"slot": "0", "label": "__gap", "type": "t_array(t_uint256)50_storage"},
+        ])
+        head = _layout([
+            {"slot": "0", "label": "__gapA",
+             "type": "t_array(t_uint128)50_storage"},
+        ])
+        report = diff_storage_layouts(base, head)
+        assert any(d.change == "type-changed" for d in report.diffs)
+        assert report.safe is False
+
+    def test_non_gap_rename_with_type_change_still_collides(self):
+        # The exemption must be keyed on both labels being gaps — an ordinary
+        # variable renamed *and* retyped on the same slot is still a genuine
+        # collision. (#3179)
+        base = _layout([{"slot": "0", "label": "a", "type": "t_uint256"}])
+        head = _layout([{"slot": "0", "label": "b", "type": "t_address"}])
+        report = diff_storage_layouts(base, head)
+        assert any(d.change == "type-changed" for d in report.diffs)
+        assert report.newSlotCollisions
+        assert report.safe is False
+
+
+class TestSorobanDurabilityScan:
+    def _repo(self, tmp_path: Path) -> Path:
+        src = tmp_path / "src"
+        src.mkdir(parents=True, exist_ok=True)
+        (src / "storage.rs").write_text(
+            "#[contracttype]\n"
+            "pub enum DataKey { Admin, Balance }\n"
+            "pub fn save(env: &Env, k: DataKey) {\n"
+            "    env.storage().persistent().set(&k, &1i128);\n"
+            "    env.storage().persistent().extend_ttl(&k, 100, 200);\n"
+            "    env.storage().instance().set(&k, &1i128);\n"
+            "}\n"
+            "pub fn cache(env: &Env, k: DataKey) {\n"
+            "    env.storage().temporary().set(&k, &0i128);\n"
+            "}\n"
+        )
+        return tmp_path
+
+    def test_durability_and_ttl_usage_reaches_the_artifact(self, tmp_path):
+        # The docstring promised a persistent/temporary/instance picture but the
+        # regexes were never referenced, so a Soroban audit reading phase 1.7.2
+        # got DataKey names only — nothing about which keys are ledger-persistent,
+        # which expire, or where TTL is extended. (#3253)
+        repo = self._repo(tmp_path)
+        out = repo / "out"
+        result = _run_soroban_storage_viz(repo, {}, {}, {}, output_dir=out)
+        entry = [
+            e for e in result.storageMaps
+            if e.contract == "soroban-storage-durability"
+        ]
+        assert entry, "durability map must be registered as a storage map"
+        text = (out / "visualizations" / entry[0].path).read_text()
+        assert "persistent (2 call site(s))" in text
+        assert "temporary (1 call site(s))" in text
+        assert "instance (1 call site(s))" in text
+        assert "extend_ttl (1 call site(s))" in text
+
+    def test_commented_out_durability_call_is_not_evidence(self, tmp_path):
+        # Counting on raw source would let a `.persistent()` in a doc comment
+        # stand in for a real persistent write — a signal the auditor cannot
+        # act on. (#3253)
+        src = tmp_path / "src"
+        src.mkdir(parents=True)
+        (src / "lib.rs").write_text(
+            "// env.storage().persistent().set(&k, &v);\n"
+            "pub fn cache(env: &Env) {\n"
+            "    env.storage().temporary().set(&k, &v);\n"
+            "}\n"
+        )
+        out = tmp_path / "out"
+        result = _run_soroban_storage_viz(tmp_path, {}, {}, {}, output_dir=out)
+        entry = [
+            e for e in result.storageMaps
+            if e.contract == "soroban-storage-durability"
+        ]
+        assert entry
+        text = (out / "visualizations" / entry[0].path).read_text()
+        assert "persistent (0 call site(s))" in text
+        assert "temporary (1 call site(s))" in text
+
+    def test_raw_summary_records_a_scan_that_found_nothing(self, tmp_path):
+        # "empty" must stay distinguishable from "never ran": a Soroban target
+        # with no durability calls still gets the counts in the raw summary, so
+        # the phase reconciliation can close the tool. (#3253)
+        src = tmp_path / "src"
+        src.mkdir(parents=True)
+        (src / "lib.rs").write_text("pub fn noop() {}\n")
+        out = tmp_path / "out"
+        result = _run_soroban_storage_viz(tmp_path, {}, {}, {}, output_dir=out)
+        assert not [
+            e for e in result.storageMaps
+            if e.contract == "soroban-storage-durability"
+        ]
+        raw = next(out.rglob("*storage-layout-viz*")).read_text()
+        assert "Storage durability / TTL call sites:" in raw
+        assert "persistent: 0" in raw
+
+    def test_unused_generic_storage_regexes_are_gone(self, tmp_path):
+        # `.get`/`.set`/`.has`/`.remove` matched any Rust receiver, so wiring
+        # them up would have produced noise rather than a storage picture; they
+        # were dead code and are deleted, not left compiled-but-unused. (#3253)
+        import audit_core.phases.p1_fingerprinting.storage_layout_viz as mod
+        for name in (
+            "_RS_STORAGE_GET", "_RS_STORAGE_SET",
+            "_RS_STORAGE_HAS", "_RS_STORAGE_REMOVE",
+        ):
+            assert not hasattr(mod, name)
+        # The durability patterns that remain are actually referenced.
+        assert [k for k, _ in mod._RS_DURABILITY] == [
+            "persistent", "temporary", "instance", "extend_ttl",
+        ]

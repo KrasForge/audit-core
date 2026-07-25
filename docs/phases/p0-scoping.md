@@ -132,8 +132,8 @@ The p0 MCP tool group (snake_case) mirrors the CLI subcommands (kebab-case); see
 | `scope_conflicts` | Out-of-scope conflict detection + dependency-scope reconciliation → `scope-conflicts.json` |
 | `scope_signoff` | Client scope sign-off record → `scope-signoff.json` |
 
-CLI aliases: `s0`, `pc`, `tpr`, `ee`, `dset`, `sb`, `roe`, `ik`, `scc`, `sso`; `multi-target`
-(`targets`) rolls up a multi-target engagement.
+CLI aliases: `es`, `s0`, `pc`, `tpr`, `ee`, `dset`, `sb`, `roe`, `ik`, `scc`, `sso`;
+`multi-target` (`targets`) rolls up a multi-target engagement.
 
 ## Outputs
 

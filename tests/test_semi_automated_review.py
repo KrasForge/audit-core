@@ -1177,16 +1177,21 @@ contract A {
 
 class TestGenerateFuzzScaffoldsSoroban:
     def test_emits_scaffold_per_crate(self, tmp_path: Path) -> None:
-        _write(tmp_path / "src" / "lib.rs", """
+        # Rewritten for #2385/#2387: the old fixture was a single `src/lib.rs`
+        # at the repo root asserting only `scaffold.contract != ""`, which
+        # passed while every crate of a real workspace collapsed into one
+        # bucket named "src". Use the canonical `contracts/<crate>/src/lib.rs`
+        # layout with two crates, and pin the names.
+        for crate in ("token", "vault"):
+            _write(tmp_path / "contracts" / crate / "Cargo.toml",
+                   f'[package]\nname = "{crate}"\n')
+            _write(tmp_path / "contracts" / crate / "src" / "lib.rs", """
 pub fn deposit(env: Env, amount: i128) {}
 pub fn withdraw(env: Env, amount: i128) {}
 """)
         result = generate_fuzz_scaffolds(tmp_path, skip_tools=True, fingerprint=_FP_SOROBAN)
-        assert len(result) >= 1
-        scaffold = result[0]
-        assert scaffold.tool in ("proptest", "cargo-fuzz")
-        # contract is set to the crate / parent-directory name
-        assert scaffold.contract != ""
+        assert {s.contract for s in result} == {"token", "vault"}
+        assert all(s.tool in ("proptest", "cargo-fuzz") for s in result)
 
     def test_no_rs_files_returns_empty(self, tmp_path: Path) -> None:
         result = generate_fuzz_scaffolds(tmp_path, skip_tools=True, fingerprint=_FP_SOROBAN)
@@ -2141,9 +2146,13 @@ def test_invariant_link_dedup_keeps_distinct_relationships(tmp_path: Path) -> No
     ]
     report = analyze_cross_contract_accounting(
         tmp_path, graph_analysis=ga, accounting_equations=equations)
-    rels = {link.relationship for link in report.invariantLinks}
-    assert {"must-equal", "must-not-exceed"} <= rels
-    assert len(report.invariantLinks) == 2
+    # Scoped to the V1→V2 orientation: since #2396 each pair is enumerated in
+    # both orientations, so V2→V1 legitimately contributes a third link
+    # (totalAssetsBalanceOf must-equal totalAssets) that the old count excluded.
+    forward = [lk for lk in report.invariantLinks
+               if (lk.contractA, lk.contractB) == ("V1", "V2")]
+    assert {"must-equal", "must-not-exceed"} <= {lk.relationship for lk in forward}
+    assert len(forward) == 2
 
 
 # ── #2353 / #2355 / #2357 — cross-contract accounting false verdicts ────
@@ -2232,3 +2241,742 @@ def test_transfer_free_contract_in_a_chain_is_still_suspicious(tmp_path: Path) -
     # …and the shared file's edge is not duplicated into tokenTransfers.
     keys = [(e.file, e.line, e.transferType) for e in flows[0].tokenTransfers]
     assert len(keys) == len(set(keys))
+
+
+# ── #2393 / #2394 / #2396 / #2399 / #2434 / #2436 / #2438 / #2439 ────────
+# 4B reads code, not prose — and the cross-contract passes must not depend on
+# traversal order or emit one record per duplicate occurrence.
+
+from audit_core.phases.p4_manual_review.semi_automated_review import (  # noqa: E402
+    _pass4_invariant_linking,
+    _pass5_callback_hazards,
+)
+
+
+def test_mev_ignores_commented_out_function(tmp_path: Path) -> None:
+    # #2393: the signature regex ran on the raw line, so a commented-out
+    # `// function withdrawAll(...)` was reported as an unprotected MEV surface
+    # at a line that holds no code — an invented finding an auditor has to chase
+    # to a function that does not exist.
+    _write(tmp_path / "src" / "Pool.sol", """
+contract Pool {
+    // function withdrawAll(address to) external onlyOwner { pay(to); }
+    function ping() external view returns (uint256) { return 1; }
+}
+""")
+    assert detect_mev_surfaces(tmp_path) == []
+
+
+def test_mev_ignores_function_named_in_natspec(tmp_path: Path) -> None:
+    # #2393: NatSpec prose naming a function ("Calls function
+    # swapExactTokensForTokens() on the pool") fabricated an MEV surface, and
+    # `_function_is_bodyless` could not filter it because its per-line comment
+    # stripping ran on into the next real function's `{`.
+    _write(tmp_path / "src" / "Pool.sol", """
+contract Pool {
+    /**
+     * @dev Calls function swapExactTokensForTokens() on the pool and
+     *      settles the difference.
+     */
+    function settle() external { ledger.credit(msg.sender); }
+}
+""")
+    assert [s.function for s in detect_mev_surfaces(tmp_path)] == []
+
+
+def test_mev_skips_view_and_pure_getters(tmp_path: Path) -> None:
+    # #2394: state mutability was never checked, so the eight ERC-4626-mandated
+    # `max*`/`preview*` view getters were all reported as missing slippage and
+    # deadline protection — meaningless for a function that moves no value, and
+    # eight false alarms on every vault the pipeline sees.
+    _write(tmp_path / "src" / "Vault.sol", """
+contract Vault {
+    function maxDeposit(address) public view returns (uint256) { return cap; }
+    function previewDeposit(uint256 a) public view returns (uint256) { return a; }
+    function maxMint(address) public view returns (uint256) { return cap; }
+    function previewMint(uint256 a) public view returns (uint256) { return a; }
+    function maxWithdraw(address) public view returns (uint256) { return cap; }
+    function previewWithdraw(uint256 a) public view returns (uint256) { return a; }
+    function maxRedeem(address) public view returns (uint256) { return cap; }
+    function previewRedeem(uint256 a) public pure returns (uint256) { return a; }
+}
+""")
+    assert detect_mev_surfaces(tmp_path) == []
+
+
+def test_mev_state_changing_swap_still_flagged_alongside_view_getters(
+    tmp_path: Path,
+) -> None:
+    # #2394: the mutability gate must not silence the real finding — a
+    # state-changing, unprotected swap next to the view getters is still a
+    # sandwich surface.
+    _write(tmp_path / "src" / "Vault.sol", """
+contract Vault {
+    function previewRedeem(uint256 a) public view returns (uint256) { return a; }
+    function redeem(uint256 shares) external { pool.exchange(shares); }
+}
+""")
+    by_func = {s.function: s for s in detect_mev_surfaces(tmp_path)}
+    assert set(by_func) == {"redeem"}
+    assert by_func["redeem"].missingProtection == "both"
+
+
+def test_mev_brace_in_string_literal_does_not_truncate_extent(tmp_path: Path) -> None:
+    # #2438: `_function_extent` counted braces with no string awareness, so a
+    # `}` inside a revert/emit string closed the function early — the body's own
+    # minOut/deadline guards were never seen and a fully protected withdraw was
+    # reported `missingProtection="both"`.
+    _write(tmp_path / "src" / "Router.sol", """
+contract Router {
+    function withdraw(uint256 amt) external {
+        emit Note("closing brace: }");
+        uint256 minOut = quote(amt);
+        uint256 deadline = expiry;
+        uint256 out = pool.exchange(amt);
+        require(out >= minOut, "slippage");
+        require(block.timestamp <= deadline, "expired");
+    }
+}
+""")
+    assert detect_mev_surfaces(tmp_path) == []
+
+
+def test_accounting_ignores_natspec_prose(tmp_path: Path) -> None:
+    # #2434: 4B.1 matched the accounting regexes against raw lines, so NatSpec
+    # naming totalAssets/totalSupply created AccountingVar entries for a
+    # contract that declares neither — fabricated variables that then feed
+    # `_pass4_invariant_linking` and `_pass5_callback_hazards`.
+    _write(tmp_path / "src" / "Doc.sol", """
+/**
+ * @notice totalAssets() is not implemented here; see Vault.sol.
+ * @dev totalSupply is tracked by the token contract.
+ */
+contract Doc {
+    uint256 public x;
+}
+""")
+    eqs = {e.contract: e for e in extract_accounting_equations(tmp_path)}
+    assert "Doc" not in eqs, [
+        (v.name, v.role) for v in eqs["Doc"].variables
+    ] if "Doc" in eqs else ""
+
+
+def test_accounting_captures_every_term_on_a_line(tmp_path: Path) -> None:
+    # #2434: only the first accounting term per line was captured, so
+    # `amount * totalSupply / totalAssets` recorded totalSupply and dropped
+    # totalAssets — the denominator of the share-price equation went missing
+    # from the variable index the cross-contract passes are built on.
+    _write(tmp_path / "src" / "Vault.sol", """
+contract Vault {
+    function convertToShares(uint256 amount) public view returns (uint256) {
+        uint256 shares = amount * totalSupply / totalAssets;
+        return shares;
+    }
+}
+""")
+    eqs = {e.contract: e for e in extract_accounting_equations(tmp_path)}
+    names = {v.name for v in eqs["Vault"].variables}
+    assert {"totalSupply", "totalAssets"} <= names, names
+
+
+def test_rs_rounding_ignores_trailing_and_inline_comments(tmp_path: Path) -> None:
+    # #2436: the Rust path only skipped a *full-line* `//` comment, so a
+    # trailing `// uses a / b;` or an inline `/* ratio a / b; */` fabricated a
+    # suspiciousRounding entry — and an AccountingEquation for a crate that has
+    # none, which then feeds `_pass3_rounding_propagation`. The `.rs`
+    # counterpart of test_rounding_ignores_trailing_comment.
+    _write(tmp_path / "src" / "lib.rs", """
+pub fn poke(env: Env) {
+    let flag = true; // uses a / b;
+    let n = 1; /* ratio a / b; */
+    let p = env.foo(); // see docs/api;
+}
+""")
+    result = _extract_rs_accounting(tmp_path, None, None)
+    assert all(not eq.suspiciousRounding for eq in result), [
+        eq.suspiciousRounding for eq in result
+    ]
+
+
+def test_rs_genuine_division_is_still_a_rounding_site(tmp_path: Path) -> None:
+    # #2436: comment blanking must not silence real Rust arithmetic.
+    _write(tmp_path / "src" / "lib.rs", """
+pub fn calc(amount: i128, total: i128) -> i128 {
+    amount / total;
+}
+""")
+    result = _extract_rs_accounting(tmp_path, None, None)
+    assert any(eq.suspiciousRounding for eq in result)
+
+
+def test_invariant_linking_is_chain_order_independent() -> None:
+    # #2396: pairs were enumerated in one orientation only, so whether the
+    # asymmetric `totalSupply derived-from totalAssets` link is surfaced
+    # depended on the order graph-analysis listed the contracts in — the core
+    # share-price invariant vanished whenever the vault came first.
+    equations = [
+        AccountingEquation(contract="Vault", variables=[
+            AccountingVar(contract="Vault", name="totalAssets", role="totalAssets")]),
+        AccountingEquation(contract="Strategy", variables=[
+            AccountingVar(contract="Strategy", name="totalSupply", role="totalSupply")]),
+    ]
+    expected = ("Strategy", "Vault", "totalSupply", "totalAssets", "derived-from")
+
+    def _links(order: list[str]) -> set[tuple[str, str, str, str, str]]:
+        links = _pass4_invariant_linking(
+            equations, [{"path": ["a"], "contractsCrossed": order}])
+        return {
+            (lk.contractA, lk.contractB, lk.variableA, lk.variableB, lk.relationship)
+            for lk in links
+        }
+
+    assert expected in _links(["Vault", "Strategy"])
+    assert _links(["Vault", "Strategy"]) == _links(["Strategy", "Vault"])
+
+
+def test_callback_hazards_deduped_per_distinct_variable(tmp_path: Path) -> None:
+    # #2399: accounting vars were indexed per *matching source line*, so a
+    # variable mentioned on N lines emitted N byte-identical hazards (206 for 6
+    # distinct ones in the reported repro) — artifact bloat that buries the real
+    # leads in review-workspace.json.
+    body = "\n".join(
+        f"        uint256 v{i} = totalSupply + totalAssets + balanceOf;"
+        for i in range(40)
+    )
+    _write(tmp_path / "src" / "Alpha.sol", f"""
+contract Alpha {{
+    function onFlashLoan(address, uint256, uint256, bytes calldata) external {{
+{body}
+    }}
+}}
+""")
+    equations = [AccountingEquation(contract="Alpha", variables=[
+        AccountingVar(contract="Alpha", name=n, role="")
+        # 40 occurrences apiece, exactly as 4B.1 records them.
+        for n in ("totalSupply", "totalAssets", "balanceOf") for _ in range(40)
+    ])]
+    chains = [{
+        "path": ["Alpha.onFlashLoan", "Beta.pull"],
+        "contractsCrossed": ["Alpha", "Beta"],
+        "hasCallback": True,
+    }]
+    hazards = _pass5_callback_hazards(tmp_path, chains, equations, False)
+    keys = [(tuple(h.chain), h.contract, h.staleVariable) for h in hazards]
+    assert len(keys) == len(set(keys)), len(keys)
+    assert {h.staleVariable for h in hazards} == {
+        "totalSupply", "totalAssets", "balanceOf"}
+
+
+def test_coverage_gaps_null_title_falls_back_to_detector() -> None:
+    # #2439: `item.get("title", item.get("detector"))` only covers an ABSENT
+    # key — an explicit `"title": null` yielded None, failed the isinstance
+    # guard and dropped the lead from unresolvedSuspicious entirely, silently
+    # losing the highest-confidence unresolved lead after the sort.
+    gaps = aggregate_coverage_gaps(triage={"suspicious": [
+        {"title": None, "detector": "reentrancy-scan", "confidence": 0.9},
+        {"title": None, "detector": None, "confidence": 0.1},
+    ]})
+    assert gaps.unresolvedSuspicious[0] == "reentrancy-scan"
+    assert len(gaps.unresolvedSuspicious) == 2
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  #2376 / #2379 / #2381 / #2383 / #2385 / #2387 / #2389 / #2390 —
+#  4B source resolution, fee tagging, Soroban crate identity, null sinks
+# ═══════════════════════════════════════════════════════════════════════
+
+from audit_core.phases.p4_manual_review.semi_automated_review import (  # noqa: E402
+    _rs_crate_name,
+    _sol_files,
+)
+
+
+def test_monorepo_layout_is_scanned_by_all_of_4b(tmp_path: Path) -> None:
+    # #2376: 4B.1/4B.3/4B.7 globbed four hardcoded root dirs (src, contracts,
+    # solidity, protocol), so a monorepo laid out as `packages/*/contracts`
+    # yielded no accounting equations, no MEV surfaces and no off-chain actors
+    # — indistinguishable from a clean target — while 4B.8's `_contract_files`
+    # walked the whole repo and still emitted conservation verdicts over the
+    # very same contract.
+    _write(tmp_path / "packages" / "core" / "contracts" / "Vault.sol", """
+contract Vault {
+    address public keeper;
+    uint256 public totalAssets;
+    function swap(uint256 a) external {
+        uint256 x = a / 2;
+        token.transfer(msg.sender, x);
+    }
+}
+""")
+    assert [p.name for p in _sol_files(tmp_path)] == ["Vault.sol"]
+    assert {eq.contract for eq in extract_accounting_equations(tmp_path)} == {"Vault"}
+    assert [s.function for s in detect_mev_surfaces(tmp_path)] == ["swap"]
+    assert {a.role for a in map_offchain_actors(tmp_path)} == {"keeper"}
+    # …and 4B.8 now resolves contracts against that same file set.
+    assert _contract_files(tmp_path, "Vault", False) == _sol_files(tmp_path)
+
+
+def test_sol_gather_honours_scope_in_scope(tmp_path: Path) -> None:
+    # #2376: the gather ignored scope.json entirely. An explicit `inScope`
+    # narrows it, and an untrusted entry — a non-string, an absolute path, or a
+    # `..` traversal escaping the repo — is skipped rather than read.
+    _write(tmp_path / "apps" / "v2" / "Vault.sol",
+           "contract Vault {\n    uint256 public protocolFee;\n}\n")
+    _write(tmp_path / "apps" / "v1" / "Old.sol",
+           "contract Old {\n    uint256 public protocolFee;\n}\n")
+    scope = {"inScope": ["apps/v2", "../outside/Evil.sol", "/etc/passwd", 7]}
+    assert [p.name for p in _sol_files(tmp_path, scope)] == ["Vault.sol"]
+    eqs = extract_accounting_equations(tmp_path, scope=scope)
+    assert {eq.contract for eq in eqs} == {"Vault"}
+    # 4B.8 resolves contracts from the same narrowed set, not the whole repo.
+    assert _contract_files(tmp_path, "Old", False, scope) == []
+    assert _contract_files(tmp_path, "Old", False) != []
+
+
+def test_sol_gather_skips_vendored_dependency_trees(tmp_path: Path) -> None:
+    # The repo-wide walk that fixes #2376 must not pull in a Foundry `lib/`
+    # submodule: a vendored OpenZeppelin source is not the audit target, and
+    # scanning it would bury the real contracts under third-party noise.
+    _write(tmp_path / "src" / "Vault.sol", "contract Vault { uint256 public fee; }")
+    _write(tmp_path / "lib" / "oz" / "contracts" / "ERC20.sol",
+           "contract ERC20 { uint256 public fee; }")
+    assert [p.name for p in _sol_files(tmp_path)] == ["Vault.sol"]
+
+
+def test_camelcase_and_uninitialised_fee_vars_are_tagged(tmp_path: Path) -> None:
+    # #2381: fee tagging required the bare word `fee`/`reward` to BE the declared
+    # identifier *and* an `=` on the same line, so the ordinary conventions
+    # (`protocolFee`, `performanceFee`, `feeBps`) and an uninitialised
+    # `uint256 public fee;` were never tagged `role="fee-reward"` — leaving
+    # `_pass2_fee_propagation`'s fee-stacking / fee-truncation detection dead.
+    _write(tmp_path / "src" / "Vault.sol", """
+contract Vault {
+    uint256 public protocolFee = 100;
+    uint256 public performanceFee;
+    uint256 public feeBps;
+    uint256 public reward;
+}
+""")
+    fees = {v.name for eq in extract_accounting_equations(tmp_path)
+            for v in eq.variables if v.role == "fee-reward"}
+    assert fees == {"protocolFee", "performanceFee", "feeBps", "reward"}
+
+
+def test_fee_named_config_knob_is_not_an_amount(tmp_path: Path) -> None:
+    # #2381: widening the fee keyword to a substring of the identifier must not
+    # start tagging config knobs — an `address public feeRecipient` carries no
+    # value, so feeding it to the fee-stacking correlation would be a fabricated
+    # signal. `totalDebt` keeps its own accounting role instead of being
+    # double-recorded as a fee, and a loop counter is still untagged (#1919).
+    _write(tmp_path / "src" / "Vault.sol", """
+contract Vault {
+    address public feeRecipient;
+    bool public feesPaused;
+    uint256 public totalDebt;
+    function work(uint256 n) external {
+        for (uint256 index = 0; index < n; index++) { n += index; }
+    }
+}
+""")
+    vars_ = [v for eq in extract_accounting_equations(tmp_path) for v in eq.variables]
+    assert [v.name for v in vars_ if v.role == "fee-reward"] == []
+    assert [(v.name, v.role) for v in vars_ if v.name == "totalDebt"] == [
+        ("totalDebt", "debt")]
+
+
+def test_fee_stacking_fires_on_camelcase_fee_vars(tmp_path: Path) -> None:
+    # #2381 end-to-end: with nothing tagged `fee-reward`, `_pass2_fee_propagation`
+    # returned no risk for a chain whose contracts each independently take a
+    # fee — exactly the compounding-fee hazard 4B.8 exists to surface.
+    _write(tmp_path / "src" / "Router.sol", """
+contract Router {
+    uint256 public swapFee;
+    function swap(uint256 a) external { IERC20(t).transfer(pool, a); }
+}
+""")
+    _write(tmp_path / "src" / "Vault.sol", """
+contract Vault {
+    uint256 public protocolFee;
+    function deposit(uint256 a) external { IERC20(t).transfer(msg.sender, a); }
+}
+""")
+    ga = {"crossContractChains": [{
+        "path": ["Router.swap", "Vault.deposit"],
+        "contractsCrossed": ["Router", "Vault"],
+        "boundaryCount": 2, "hasCallback": False,
+    }]}
+    report = analyze_cross_contract_accounting(
+        tmp_path, graph_analysis=ga,
+        accounting_equations=extract_accounting_equations(tmp_path))
+    assert any("fee-stacking" in r for r in report.feePropagationRisks)
+
+
+def test_soroban_workspace_crates_are_not_collapsed(tmp_path: Path) -> None:
+    # #2385/#2387: the crate name was the file's parent directory — always `src`
+    # for the canonical `contracts/<crate>/src/lib.rs` layout — so every crate in
+    # a workspace merged into one AccountingEquation named "src" that matches no
+    # name in `contractsCrossed` (passes 2-5 of 4B.8 inert on Soroban targets),
+    # and exactly one fuzz scaffold covered the whole workspace.
+    for crate in ("token", "vault", "oracle"):
+        _write(tmp_path / "contracts" / crate / "Cargo.toml",
+               f'[package]\nname = "{crate}"\n')
+        _write(tmp_path / "contracts" / crate / "src" / "lib.rs", """
+pub fn deposit(env: Env, amount: i128) {
+    let total_supply: i128 = get(&env);
+    let share = amount / total_supply;
+}
+""")
+    assert {eq.contract for eq in _extract_rs_accounting(tmp_path)} == {
+        "token", "vault", "oracle"}
+    scaffolds = generate_fuzz_scaffolds(
+        tmp_path, skip_tools=True, fingerprint=_FP_SOROBAN)
+    assert {s.contract for s in scaffolds} == {"token", "vault", "oracle"}
+
+
+def test_rs_crate_name_never_resolves_to_src(tmp_path: Path) -> None:
+    # #2385/#2387: with no Cargo.toml to key off, the crate must still not be
+    # named after the `src`/`bin`/`tests` sub-directory holding the file.
+    rs = tmp_path / "crates" / "pool" / "src" / "lib.rs"
+    assert _rs_crate_name(rs, tmp_path) == "pool"
+    _write(tmp_path / "crates" / "pool" / "Cargo.toml", '[package]\nname = "pool"\n')
+    assert _rs_crate_name(rs, tmp_path) == "pool"
+
+
+def test_prepare_diff_targets_null_vendored_deps(tmp_path: Path) -> None:
+    # #2389: `.get("vendoredDeps", [])` returns a stored None unchanged, so a
+    # provenance.json carrying `"vendoredDeps": null` raised TypeError — and
+    # because 4B.2 runs second in the orchestrator the whole 4B run aborted
+    # before any review-workspace artifact was written.
+    assert prepare_diff_targets(tmp_path, provenance={"vendoredDeps": None}) == []
+    _write(tmp_path / "src" / "Vault.sol", "contract Vault { uint256 public fee; }")
+    out = tmp_path / "audit-output"
+    ws = run_semi_automated_review(
+        tmp_path, provenance={"vendoredDeps": None}, skip_tools=True, output_dir=out)
+    assert isinstance(ws, ReviewWorkspace)
+    assert (out / "raw" / "review-workspace.txt").exists()
+
+
+def test_string_literal_slash_is_not_a_rounding_site(tmp_path: Path) -> None:
+    # #2379: a `/` inside a quoted literal — an error string, or the path in the
+    # `from "…"` continuation of a multi-line import, which the import-line
+    # guard never sees — was recorded as a suspicious-rounding site, giving an
+    # arithmetic-free contract an AccountingEquation that
+    # `_pass3_rounding_propagation` escalated to a compounding-rounding risk.
+    _write(tmp_path / "src" / "Token.sol", '''pragma solidity ^0.8.0;
+import "./interfaces/IThing.sol";
+import {
+    IERC20
+} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+
+contract Token {
+    function poke() external { require(ok, "token/not-ready"); }
+}
+''')
+    assert extract_accounting_equations(tmp_path) == []
+
+
+def test_natspec_formula_is_not_the_share_equation(tmp_path: Path) -> None:
+    # #2383: `_ACCOUNTING_RE`/`_SHARE_EQUATION_RE` ran on raw lines and
+    # `shareEquation` keeps the first match in file order, so a NatSpec warning
+    # *against* a formula was recorded as the contract's share equation — a doc
+    # comment presented to the auditor as the implementation.
+    _write(tmp_path / "src" / "Registry.sol", '''
+/// @notice never compute shares as assets * totalSupply / totalAssets
+contract Registry {
+    function poke() external {}
+}
+''')
+    assert extract_accounting_equations(tmp_path) == []
+
+
+def test_mev_ignores_a_commented_out_swap(tmp_path: Path) -> None:
+    # #2390: `_FUNC_SIG_RE`/`_MEV_FUNC_RE` ran on raw lines, so a value-moving
+    # function commented out inside a `/* … */` block was reported as an
+    # unprotected MEV surface while the real, fully protected `swap` was
+    # correctly skipped — the whole MEV output for the file against code that is
+    # not in the compiled contract.
+    _write(tmp_path / "src" / "Router.sol", '''
+contract Router {
+/*
+    function oldSwap(uint256 amt) external { pool.exchange(amt); }
+*/
+    function swap(uint256 amt, uint256 minOut, uint256 deadline) external {
+        pool.exchange(amt);
+    }
+}
+''')
+    assert detect_mev_surfaces(tmp_path) == []
+
+
+# ── #2442 / #2444 / #2446 / #2448 / #2450 / #2451 / #2453 ────────────────
+# The workspace must say when it could not run, must fill the fields its own
+# artifact contract declares, and must not fabricate a control-plane actor out
+# of ERC-721 boilerplate.
+
+from audit_core.phases.p4_manual_review.semi_automated_review import (  # noqa: E402
+    _pass2_fee_propagation,
+    _pass3_rounding_propagation,
+    _scan_file_for_transfers,
+)
+
+
+def test_offchain_operator_not_fabricated_from_erc721_boilerplate(
+    tmp_path: Path,
+) -> None:
+    # The `operator` pattern's fixed-width `(?<!address )` lookbehind only ever
+    # suppressed the bare `address operator` parameter, so on a stock ERC-721 the
+    # `ApprovalForAll` event's `address indexed operator`, the
+    # `_operatorApprovals` mapping and its indexing expressions, and the
+    # `@param operator` NatSpec each fabricated an off-chain-actor row carrying
+    # the "privileged control-plane actor" trust assumption — a user-delegated
+    # NFT approval is not an off-chain operator, and every NFT in scope got the
+    # false alarm. (#2446, #2448)
+    _write(tmp_path / "nft" / "src" / "NFT.sol", """
+contract NFT {
+    event ApprovalForAll(address indexed owner, address indexed operator, bool ok);
+    mapping(address => mapping(address => bool)) private _operatorApprovals;
+    /// @param operator the address which called safeTransferFrom
+    function setApprovalForAll(address operator, bool approved) external {
+        _operatorApprovals[msg.sender][operator] = approved;
+    }
+    function isApprovedForAll(address owner, address operator)
+        external view returns (bool) {
+        return _operatorApprovals[owner][operator];
+    }
+    // the caller must be the owner or an approved operator
+}
+""")
+    entries = map_offchain_actors(tmp_path / "nft")
+    assert [e for e in entries if e.role == "operator"] == [], entries
+
+
+def test_offchain_operator_control_sites_still_detected(tmp_path: Path) -> None:
+    # The counterpart to #2446/#2448: narrowing the pattern to control sites must
+    # not lose a genuine off-chain operator. A declared `address public operator`,
+    # an `onlyOperator` gate, an `msg.sender == operator` check and an
+    # `operator = …` setter are each a real privileged control-plane actor.
+    _write(tmp_path / "ctrl" / "src" / "Ctrl.sol", """
+contract Ctrl {
+    address public operator;
+    modifier onlyOperator() { _; }
+    function setOperator(address _op) external {
+        operator = _op;
+    }
+    function exec() external {
+        require(msg.sender == operator);
+    }
+}
+""")
+    entries = map_offchain_actors(tmp_path / "ctrl")
+    ops = [e for e in entries if e.role == "operator"]
+    assert ops, entries
+    assert all(e.trustAssumption for e in ops)
+
+
+def test_contract_files_substring_fallback_is_bounded(tmp_path: Path) -> None:
+    # With no exact `Vault.sol`, the unbounded `lc in stem` fallback credited
+    # every sibling merely *containing* the name — `VaultRouterHelper`,
+    # `C1` picking up `C10`/`C100` — so those files' transfer edges landed in the
+    # chain's `tokenTransfers` and could flip its `conservationStatus`. Only a
+    # conventional implementation suffix still counts as the same contract.
+    # (#2450)
+    d = tmp_path / "src"
+    for name in ("VaultRouterHelper", "VaultFactory", "VaultV2", "VaultImpl"):
+        _write(d / f"{name}.sol", f"contract {name} {{}}\n")
+    stems = {p.stem for p in _contract_files(tmp_path, "Vault", False)}
+    assert stems == {"VaultV2", "VaultImpl"}, stems
+
+
+def test_contract_files_substring_fallback_does_not_inflate_transfers(
+    tmp_path: Path,
+) -> None:
+    # The end-to-end consequence of #2450: a sibling's transfer edges were
+    # credited to the queried contract, inflating `tokenTransfers` for the chain.
+    d = tmp_path / "src"
+    _write(d / "VaultRouterHelper.sol",
+           "contract VaultRouterHelper { function f(address t, address to, uint a) "
+           "external { IERC20(t).transfer(to, a); } }\n")
+    _write(d / "Router.sol",
+           "contract Router { function g(address t, address to, uint a) external "
+           "{ IERC20(t).transfer(to, a); } }\n")
+    flows = _pass1_token_flow_conservation(
+        tmp_path,
+        [{"path": "Vault -> Router", "contractsCrossed": ["Vault", "Router"]}],
+        False,
+    )
+    files = {e.file for e in flows[0].tokenTransfers}
+    assert files == {"src/Router.sol"}, files
+
+
+def test_rounding_sites_merge_across_same_stem_contracts() -> None:
+    # `AccountingEquation.contract` is the file stem, and two in-scope files that
+    # share one (`v1/Vault.sol` + `v2/Vault.sol`, deliberately kept as separate
+    # equations) both carry `contract="Vault"`. Both propagation passes indexed
+    # by that stem with *assignment*, so only the last file's sites survived and
+    # `roundingSites` undercounted the chain's rounding surface. (#2451)
+    eqs = [
+        AccountingEquation(contract="Vault", suspiciousRounding=["v1/Vault.sol:10: a/b"]),
+        AccountingEquation(contract="Vault", suspiciousRounding=["v2/Vault.sol:20: c/d"]),
+        AccountingEquation(contract="Router", suspiciousRounding=["src/Router.sol:5: e/f"]),
+    ]
+    flows = [CrossContractAccountingFlow(
+        chain=["Vault → Router"], contracts=["Vault", "Router"],
+    )]
+    _pass3_rounding_propagation(flows, eqs)
+    assert flows[0].roundingSites == ["Vault: 2 sites", "Router: 1 sites"]
+
+
+def test_fee_truncation_counts_every_same_stem_rounding_site() -> None:
+    # The same assignment-not-merge bug in `_pass2_fee_propagation`, which also
+    # rebuilt the index from scratch on every flow. (#2451)
+    eqs = [
+        AccountingEquation(
+            contract="Vault",
+            variables=[AccountingVar(contract="Vault", name="fee", role="fee-reward")],
+            suspiciousRounding=["v1/Vault.sol:10: a/b"],
+        ),
+        AccountingEquation(contract="Vault", suspiciousRounding=["v2/Vault.sol:20: c/d"]),
+        AccountingEquation(
+            contract="Router",
+            variables=[AccountingVar(contract="Router", name="fee", role="fee-reward")],
+        ),
+    ]
+    flows = [CrossContractAccountingFlow(
+        chain=["Vault → Router"], contracts=["Vault", "Router"],
+    )]
+    risks = _pass2_fee_propagation(flows, eqs)
+    assert any("fee-truncation: Vault takes fee and has rounding (2 sites)" in r
+               for r in risks), risks
+
+
+def test_conservation_note_is_deterministic(tmp_path: Path) -> None:
+    # `flow.note` interpolated raw sets, whose repr order varies with
+    # PYTHONHASHSEED — so two runs over an unchanged repo produced a
+    # byte-different review-workspace.json with identical content, and an auditor
+    # diffing a re-run against the baseline saw phantom churn. (#2453)
+    d = tmp_path / "src"
+    for name in ("Alpha", "Bravo", "Charlie", "Delta"):
+        _write(d / f"{name}.sol",
+               f"contract {name} {{ function f(address t, address to, uint a) "
+               "external { IERC20(t).transfer(to, a); } }\n")
+    _write(d / "Echo.sol", "contract Echo { function poke() external {} }\n")
+    chain = [{"path": "c", "contractsCrossed":
+              ["Alpha", "Bravo", "Charlie", "Delta", "Echo"]}]
+    note = _pass1_token_flow_conservation(tmp_path, chain, False)[0].note
+    assert note == (
+        "Transfer at ['Alpha', 'Bravo', 'Charlie', 'Delta'] "
+        "but not all contracts (['Echo'])"
+    ), note
+
+
+def test_absent_slither_and_missing_upstream_are_recorded_in_notes(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    # An absent slither plus no upstream artifacts at all wrote an all-empty
+    # review-workspace.json with `notes: ""` — indistinguishable from "analysed
+    # and clean", the exact confusion `runner.tool_skip_reason` exists to
+    # prevent, and neither the CLI nor the MCP wrapper filled it in. (#2442)
+    monkeypatch.setattr(
+        "audit_core.phases.p4_manual_review.semi_automated_review.tool_skip_reason",
+        lambda binary, **kw: f"{binary} not found on PATH",
+    )
+    _write(tmp_path / "src" / "A.sol", "contract A { uint256 public totalAssets; }\n")
+    ws = run_semi_automated_review(tmp_path)
+    assert "slither not found on PATH" in ws.notes
+    for label in ("review_prep", "threat_model", "attack_surface",
+                  "coverage_analysis", "phase3_synthesis", "graph_analysis"):
+        assert f"upstream artifact absent: {label}" in ws.notes, ws.notes
+
+
+def test_cross_contract_report_notes_why_it_did_not_run() -> None:
+    # `CrossContractAccountingReport.notes` was declared and never written, so a
+    # 4B.8 that ran on nothing was byte-identical to one that analysed a
+    # genuinely conservative protocol. (#2442)
+    report = analyze_cross_contract_accounting(Path("."), graph_analysis=None)
+    assert "did not run" in report.notes
+    assert "graph-analysis" in report.notes
+
+
+def test_token_flow_edge_names_its_enclosing_function(tmp_path: Path) -> None:
+    # `TokenFlowEdge.function` was hardcoded to "" at every construction site, so
+    # the token-flow map gave a reviewer the file and line of each transfer but
+    # never the call site — the field the artifact contract declares. (#2444)
+    src = tmp_path / "src" / "Vault.sol"
+    _write(src, """
+contract Vault {
+    function withdraw(address t, address to, uint256 a) external {
+        IERC20(t).transfer(to, a);
+    }
+    function issue(address to, uint256 a) external {
+        _mint(to, a);
+    }
+}
+""")
+    edges = _scan_file_for_transfers(src, tmp_path, False)
+    by_type = {e.transferType.lower(): e.function for e in edges}
+    assert by_type.get("transfer") == "withdraw", edges
+    assert by_type.get("mint") == "issue", edges
+
+
+def test_accounting_equations_carry_property_stubs(tmp_path: Path) -> None:
+    # `AccountingEquation.propertyStubs` was declared and rendered (render.py
+    # prints a "Property stubs" line) but never written, so the section was
+    # always blank and Phase 5 got no per-contract starting point from 4B.1.
+    # (#2444)
+    _write(tmp_path / "src" / "Vault.sol", """
+contract Vault {
+    uint256 public totalAssets;
+    uint256 public totalSupply;
+}
+""")
+    eqs = extract_accounting_equations(tmp_path)
+    stubs = [s for eq in eqs for s in eq.propertyStubs]
+    assert "echidna_totalAssets_covers_liabilities()" in stubs, stubs
+    assert "echidna_totalSupply_matches_minted()" in stubs, stubs
+
+
+def test_fuzz_scaffold_and_diff_target_carry_a_written_path(tmp_path: Path) -> None:
+    # `FuzzScaffold.scaffoldPath` and `DiffTarget.diffuscScaffold` were declared
+    # and never written, so a 4B.5 "scaffold" named a contract and a tool but
+    # pointed at nothing, and the module docstring's diffusc promise was
+    # unbacked — every peer phase that emits scaffolds sets scaffoldPath. (#2444)
+    repo = tmp_path / "repo"
+    _write(repo / "crate" / "src" / "lib.rs", "pub fn deposit(amount: i128) {}\n")
+    out = tmp_path / "out"
+
+    scaffolds = generate_fuzz_scaffolds(repo, output_dir=out, fingerprint=_FP_SOROBAN)
+    assert scaffolds and all(s.scaffoldPath for s in scaffolds), scaffolds
+    assert all(Path(s.scaffoldPath).is_file() for s in scaffolds), scaffolds
+
+    targets = prepare_diff_targets(
+        repo,
+        provenance={"vendoredDeps": [{
+            "path": "lib/openzeppelin",
+            "locallyModified": True,
+            "diffSummary": "lib/openzeppelin/ERC20.sol | 5 +++--\n",
+        }]},
+        output_dir=out,
+    )
+    assert targets and targets[0].diffuscScaffold, targets
+    assert Path(targets[0].diffuscScaffold).is_file()
+
+
+def test_scaffold_write_degrades_when_output_dir_is_unwritable(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    # Graceful degradation: an unwritable output directory must not abort the
+    # review — the scaffold path degrades to "" and everything else still runs.
+    # (#2444)
+    def _boom(*args: object, **kwargs: object) -> None:
+        raise OSError("read-only file system")
+
+    monkeypatch.setattr(Path, "mkdir", _boom)
+    targets = prepare_diff_targets(
+        tmp_path,
+        provenance={"vendoredDeps": [{
+            "path": "lib/oz", "locallyModified": True, "diffSummary": "",
+        }]},
+        output_dir=tmp_path / "out",
+    )
+    assert targets[0].diffuscScaffold == ""
+    assert targets[0].reference == "lib/oz"

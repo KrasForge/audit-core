@@ -861,7 +861,7 @@ def analyze_message_lifecycle(
         replayClasses=replay_classes,
         edgeCases=edge_cases,
         validationErrors=validation_errors,
-        unreachableStates=unreachable_states,
+        unreachableStates=list(unreachable_states),
         riskSummary=risk_summary,
         notes=inp.notes,
     )

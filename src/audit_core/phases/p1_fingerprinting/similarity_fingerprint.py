@@ -774,8 +774,27 @@ def _write_etherscan_source_to_disk(
             dest = (src_dir / path_key).resolve()
             if not dest.is_relative_to(src_root):
                 continue
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_text(content, encoding="utf-8")
+            # A key that names no file — "", "." or "./" — resolves to src/
+            # itself, and a path *is* relative to itself, so the containment
+            # check above passed and ``write_text`` then targeted a directory:
+            # an uncaught IsADirectoryError straight out of the p1.3.5
+            # orchestrator, so fingerprint.json was never written and the whole
+            # phase was lost. A trailing-slash key ("contracts/") is the same
+            # mistake one level down — it wrote a *file* named ``contracts``
+            # where a directory was meant, which then broke every later
+            # ``contracts/Foo.sol`` key with NotADirectoryError. Require the key
+            # to actually name a Solidity file. (#3137)
+            if dest == src_root or dest.is_dir() or not dest.name.endswith(".sol"):
+                _log(f"skipping verified-source key {path_key!r}: names no .sol file")
+                continue
+            try:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_text(content, encoding="utf-8")
+            except OSError as exc:
+                # One unwritable key must not abort the phase — the remaining
+                # files are still worth having on disk. (#3137)
+                _log(f"could not write verified source {path_key!r}: {exc}")
+                continue
             written.append(str(dest.relative_to(repo.resolve())))
     else:
         # Plain source string — write as single file
@@ -815,6 +834,55 @@ def _run_slither_simil(
     return []
 
 
+#: Keys a slither-simil result object may carry the matched unit's name under,
+#: and the keys it may carry its score under. The tool's JSON is not pinned by a
+#: schema, so both are probed in order and anything unreadable is *counted*
+#: rather than guessed at. (#3249)
+_SIMIL_NAME_KEYS = ("contract", "filename", "function", "name", "target")
+_SIMIL_SCORE_KEYS = ("similarity", "score")
+
+
+def _slither_simil_matches(
+    hits: list[dict],
+) -> tuple[list[SimilarityMatch], int]:
+    """Turn slither-simil output into matches; return ``(matches, unread)``.
+
+    Only a hit that names the unit it matched *and* carries a 0.0-1.0 score
+    becomes a :class:`SimilarityMatch`; anything else is counted into *unread*
+    so the caller can surface it in the entry's notes. A function-similarity hit
+    whose score cannot be read is not evidence at a made-up strength — a
+    fabricated number costs an auditor as much as a missed one. (#3249)
+    """
+    matches: list[SimilarityMatch] = []
+    unread = 0
+    for item in hits:
+        if not isinstance(item, dict):
+            unread += 1
+            continue
+        name = ""
+        for key in _SIMIL_NAME_KEYS:
+            value = item.get(key)
+            if isinstance(value, str) and value:
+                name = value
+                break
+        score: float | None = None
+        for key in _SIMIL_SCORE_KEYS:
+            value = item.get(key)
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                score = float(value)
+                break
+        if not name or score is None or not 0.0 <= score <= 1.0:
+            unread += 1
+            continue
+        matches.append(SimilarityMatch(
+            name=name,
+            matchType="function-similarity",
+            similarity=round(score, 4),
+            source="slither-simil",
+        ))
+    return matches, unread
+
+
 # ── confidence scoring ────────────────────────────────────────────────────
 
 
@@ -824,10 +892,20 @@ def score_confidence(
 ) -> float:
     """Compute a 0.0–1.0 confidence score.
 
-    - Exact clone → 1.0
-    - Normalised clone → 0.9
-    - High selector overlap → overlap score * 0.8
-    - Multiple weak signals with agreement → boosted
+    - Exact-bytecode match → 1.0
+    - Normalised clone (``clone_of`` set and a ≥0.9 match) → 0.95
+    - Any other match → best similarity * 0.8, capped at 0.95
+    - ``clone_of`` with no match behind it → 0.1
+
+    The *number* of matches is deliberately not read. The docstring used to
+    promise "normalised clone → 0.9" and "multiple weak signals with agreement
+    → boosted"; the first was simply wrong (the code has always returned 0.95)
+    and the second was never implemented, so three 0.6 selector-overlap hits
+    scored exactly the same 0.48 as one. Counting them would not fix that:
+    repeated overlap against a family of near-identical mocks is one signal
+    seen many times, not independent agreement, and inflating confidence on it
+    would manufacture a false alarm. The scale is documented as it behaves so a
+    severity/report reader calibrating against it reads the real number. (#3248)
     """
     if not clone_of and not similar_to:
         return 0.0
@@ -863,17 +941,31 @@ def _run_diffyscan(
         return ""
     _log(f"diffyscan {address} vs {contract_path}")
 
-    # Build a temporary config
+    # Build a temporary config. It used to be created with ``dir=str(repo)`` —
+    # inside the audited repository — which broke both ways: on a read-only
+    # checkout or an immutable container layer (a normal way to guarantee an
+    # audit cannot mutate its target) ``NamedTemporaryFile`` raised
+    # PermissionError, and nothing caught it, so it propagated out of
+    # ``run_similarity_fingerprint`` and aborted phase 1.3.5 — the one wrapper
+    # in this module that did not degrade the way every ``runner.run`` sibling
+    # does. On a writable repo it instead left a stray ``tmpXXXX.json`` in the
+    # repo root for the length of the run, visible to ``git status`` and to
+    # other detectors walking the tree. The system temp dir is neither the
+    # target nor an artefact directory, so it is the right home for it. (#3139)
     import tempfile
     config = {
         "contracts": {address: contract_path},
         "rpc_url": rpc_url,
     }
-    with tempfile.NamedTemporaryFile(
-        mode="w", suffix=".json", delete=False, dir=str(repo),
-    ) as f:
-        json.dump(config, f)
-        config_path = f.name
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", suffix=".json", delete=False,
+        ) as f:
+            json.dump(config, f)
+            config_path = f.name
+    except OSError as exc:
+        _log(f"diffyscan: could not write temp config ({exc}) — skipping")
+        return ""
 
     try:
         result = run(
@@ -1069,10 +1161,23 @@ def run_similarity_fingerprint(
 
                 # Diffyscan — compare deployed vs local source
                 if has_diffyscan and rpc_url and sol_sources:
-                    _run_diffyscan(
+                    diff_raw = _run_diffyscan(
                         repo, address, str(sol_sources[0]),
                         rpc_url, output_dir,
                     )
+                    if diff_raw:
+                        # This return value was discarded the same way the
+                        # slither-simil results were, so a diffyscan run that
+                        # produced a verdict left no trace in the artifact —
+                        # only in raw/. Its output is free text and cannot be
+                        # turned into a similarity soundly, so record that it
+                        # ran and where to read it rather than inventing a
+                        # match. (#3249)
+                        note = (
+                            f"diffyscan compared {sol_sources[0].name}; "
+                            f"see raw/diffyscan-{address[:10]}.txt"
+                        )
+                        sf.notes = f"{sf.notes}; {note}" if sf.notes else note
         else:
             # No bytecode available — use selector overlap only
             sels = sels_by_addr.get(address, [])
@@ -1168,13 +1273,53 @@ def run_similarity_fingerprint(
             save_raw(output_dir, "artefact-similarity", "\n".join(artefact_lines))
 
     # ── Slither-simil (function-level ML similarity) ────────────────────
-    if has_slither and sol_sources:
-        for sf_path in sol_sources[:5]:  # cap to first 5 files
+    if sol_sources and not skip_tools:
+        if not has_slither:
+            # Bucket 2 of this module's four is function-level similarity, and a
+            # bucket that could not run must never read as one that ran and
+            # found nothing. (#3249)
+            results.append(SimilarityFingerprint(
+                notes=(
+                    "slither-simil not installed — function-level similarity "
+                    "not evaluated"
+                ),
+                source="slither-simil",
+            ))
+        for sf_path in sol_sources[:5] if has_slither else []:  # cap to 5 files
             simil_results = _run_slither_simil(
                 str(sf_path), repo, output_dir,
             )
-            if simil_results:
-                _log(f"slither-simil: {len(simil_results)} matches for {sf_path.name}")
+            if not simil_results:
+                continue
+            _log(f"slither-simil: {len(simil_results)} matches for {sf_path.name}")
+            # The parsed results used to go no further than that log line: the
+            # raw JSON landed in raw/ and the count reached the audit log, but
+            # no SimilarityMatch was ever built from them, so the advertised
+            # "function-level similarity" bucket contributed nothing to
+            # similarityFingerprints — every downstream phase, the p1 checklist
+            # reconciliation and the report saw the tool as *run* while its
+            # output influenced no verdict. (#3249)
+            matches, unread = _slither_simil_matches(simil_results)
+            matches, dropped = _cap_matches(matches)
+            note_bits = [
+                f"slither-simil: {len(simil_results)} function-level "
+                f"match(es) for {sf_path}"
+            ]
+            if unread:
+                # A hit whose name/score could not be read is counted, never
+                # scored at a made-up strength. (#3249)
+                note_bits.append(
+                    f"{unread} carried no readable name/score — not scored"
+                )
+            if dropped:
+                note_bits.append(
+                    f"similarTo capped: {dropped} match(es) not listed"
+                )
+            sf = SimilarityFingerprint(notes="; ".join(note_bits))
+            sf.similarTo = matches
+            sf.confidenceScore = score_confidence("", matches)
+            sf.source = "slither-simil"
+            results.append(sf)
 
     _log(f"done: {len(results)} similarity fingerprint entries")
     return results

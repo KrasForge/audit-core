@@ -96,7 +96,15 @@ TOOLS: list[ToolSpec] = [
     ToolSpec("sol2seq", "sol2seq", "Visualization", ("p1",),
              install=f"pipx install sol2seq   (or {_INSTALLER})"),
     # ── Dynamic / fuzzing ────────────────────────────────────────────────
-    ToolSpec("Foundry (forge)", "forge", "Dynamic", ("p1", "p3", "p5", "p6"),
+    # p0 too: Phase 0's `provenance_check` compiles a Foundry target with
+    # `forge build`, but the p0 tag was missing — so the pre-flight filed
+    # Foundry under *later* phases only, the generated p0 checklist listed just
+    # `cargo`/`cast`/`stellar`, and an auditor who reconciled that checklist
+    # concluded the phase's binary surface was satisfied. `check_build_
+    # reproducible` then fell through to `buildReproducible: false`, which reads
+    # as a provenance red flag rather than as the missing binary the pre-flight
+    # exists to install. (#3104)
+    ToolSpec("Foundry (forge)", "forge", "Dynamic", ("p0", "p1", "p3", "p5", "p6"),
              install=f"curl -L https://foundry.paradigm.xyz | bash && foundryup   (or {_INSTALLER})"),
     ToolSpec("Echidna", "echidna", "Dynamic", ("p2", "p5"),
              install=_INSTALLER),
@@ -179,6 +187,15 @@ TOOLS: list[ToolSpec] = [
     # ── Toolchain (EVM + non-EVM packs) ──────────────────────────────────
     ToolSpec("cast", "cast", "Toolchain", ("p0", "p1", "p9"),
              install="curl -L https://foundry.paradigm.xyz | bash && foundryup"),
+    # Hardhat had no ToolSpec at all, so the binary every Hardhat lane shells
+    # out to was invisible to `tools_report` and to every generated checklist:
+    # p0 `provenance_check` (`npx hardhat compile`), p1 `environment_setup` /
+    # `storage_layout_viz` / `hardhat_coverage`, p3 `coverage_analysis` and p5
+    # `automated_test_prep` all gate on `which("npx")`. A Hardhat target on a
+    # container without Node therefore reconciled those phases as complete
+    # while the build/coverage lanes silently no-oped. (#3104)
+    ToolSpec("Hardhat (npx)", "npx", "Toolchain", ("p0", "p1", "p3", "p5"),
+             install="install Node.js 18+ — npx ships with npm"),
     ToolSpec("Bulloak", "bulloak", "Toolchain", ("p1", "p2"),
              install="cargo install bulloak"),
     ToolSpec("git-cliff", "git-cliff", "Toolchain", ("p1",),
@@ -223,19 +240,35 @@ def probe_tools(tools: list[ToolSpec] | None = None) -> list[dict]:
 
 
 def _phase_summary(results: list[dict]) -> list[dict]:
-    """Per-phase available/total counts, in pipeline order."""
+    """Per-phase ✓/✗ split + available/total counts, in pipeline order.
+
+    Every Phase-0 prose surface (docs/phases/p0-scoping.md, docs/phases.md, the
+    `/doctor` and `/scope` commands, the `scope-analyst` agent) describes this
+    report as a ✓/✗ table "grouped by the phase that invokes each", and
+    `/scope` tells the agent to present it that way and call out the
+    load-bearing gaps per phase. The payload only ever grouped by *category*
+    and appended bare per-phase counts, so an agent that took the documented
+    shape at face value could print no more than "Phase 3: 4/24 available" —
+    losing exactly the per-phase gap call-out the pre-flight exists for, and
+    forcing every other caller to re-derive the grouping from each tool's
+    `phases` list. Each row now also names the binaries present and missing in
+    that phase, so the phase-grouped view is real data. (#3106)
+    """
     summary: list[dict] = []
     for phase, label in PHASE_LABELS.items():
         in_phase = [r for r in results if phase in r["phases"]]
         if not in_phase:
             continue
-        available = sum(1 for r in in_phase if r["available"])
+        available = [r["binary"] for r in in_phase if r["available"]]
+        missing = [r["binary"] for r in in_phase if not r["available"]]
         summary.append(
             {
                 "phase": phase,
                 "label": label,
-                "available": available,
+                "available": len(available),
                 "total": len(in_phase),
+                "availableTools": available,
+                "missingTools": missing,
             }
         )
     return summary
@@ -259,7 +292,7 @@ def report_dict(tools: list[ToolSpec] | None = None) -> dict:
 
 
 def format_report(tools: list[ToolSpec] | None = None) -> str:
-    """Human-readable ✓/✗ table grouped by category, with per-phase summary."""
+    """Human-readable ✓/✗ table, grouped by category *and* by phase."""
     results = probe_tools(tools)
     lines: list[str] = []
 
@@ -282,10 +315,18 @@ def format_report(tools: list[ToolSpec] | None = None) -> str:
                 lines.append(f"      → install: {r['install']}")
         lines.append("")
 
-    # Per-phase summary.
+    # Per-phase ✓/✗ view. This section used to be counts only, so the report
+    # the docs call "grouped by the phase that invokes each" never actually
+    # named a phase's tools and the reader had to re-derive them from the
+    # category table's `phases` column. (#3106)
     lines.append("Per-phase availability:")
     for s in _phase_summary(results):
         lines.append(f"  {s['label']}: {s['available']}/{s['total']} tools available")
+        # Missing first — the gaps are the actionable half of the pre-flight.
+        for mark, binaries in (("✗", s["missingTools"]), ("✓", s["availableTools"])):
+            for i in range(0, len(binaries), 6):
+                row = "  ".join(f"{mark} {b}" for b in binaries[i:i + 6])
+                lines.append(f"    {row}")
 
     available = sum(1 for r in results if r["available"])
     lines.append("")

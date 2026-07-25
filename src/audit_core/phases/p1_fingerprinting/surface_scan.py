@@ -130,6 +130,27 @@ ERC_PATTERNS: dict[str, re.Pattern] = {
         re.IGNORECASE,
     ),
     "ERC-1967": re.compile(r"ERC1967|_IMPLEMENTATION_SLOT", re.IGNORECASE),
+    # Permit / account-abstraction / contract-signature standards. All three are
+    # already recognised by `_SYSTEM_CLASS_*` and `BUCKET_SIGNALS` in this very
+    # module, but they never reached `fp.ercsDetected` — the field every
+    # downstream consumer routes on (p3 signature rules, p5 mock selection, p2's
+    # corpus ERC axis) — so a permit-enabled token and an ERC-4337 account each
+    # fingerprinted as implementing no ERC at all. Keyed on the DECLARATION or an
+    # explicit standard name, never on a bare call site: `token.permit(...)`
+    # makes the caller a consumer, not an implementer, and `DOMAIN_SEPARATOR`
+    # alone is plain EIP-712 — present in Permit2, ERC-3009 and every
+    # typed-data signer — so it cannot evidence ERC-2612 on its own. (#3257)
+    "ERC-2612": re.compile(
+        r"ERC2612|EIP2612|IERC20Permit"
+        r"|function\s+permit\s*\(\s*address[^)]*\baddress\b[^)]*\buint",
+        re.IGNORECASE,
+    ),
+    "ERC-4337": re.compile(
+        r"validateUserOp|validatePaymasterUserOp|PackedUserOperation"
+        r"|\bUserOperation\b|\bIEntryPoint\b",
+        re.IGNORECASE,
+    ),
+    "ERC-1271": re.compile(r"isValidSignature|ERC1271", re.IGNORECASE),
 }
 
 UPGRADE_PATTERNS = re.compile(
@@ -357,13 +378,19 @@ def _run_tokei(source_root: Path) -> dict | None:
         return None
 
 
-def _run_cloc(source_root: Path) -> dict | None:
-    """Run cloc and return parsed JSON, or None if unavailable."""
+def _run_cloc(source_root: Path, lang: str = "Solidity") -> dict | None:
+    """Run cloc restricted to *lang* and return parsed JSON, or None.
+
+    The language is a parameter because the caller reads the result back under
+    `Rust` for Soroban targets; hardcoding `--include-lang=Solidity` made the
+    cloc fallback a guaranteed miss on every Rust target — a wasted subprocess
+    whose `raw/cloc.txt` held nothing usable for the engagement. (#3200)
+    """
     if not which("cloc"):
         return None
-    _log("cloc")
+    _log(f"cloc ({lang})")
     r = run(
-        ["cloc", str(source_root), "--include-lang=Solidity", "--json"],
+        ["cloc", str(source_root), f"--include-lang={lang}", "--json"],
         cwd=source_root,
     )
     if r.returncode != 0:
@@ -462,8 +489,13 @@ def _scan_source_content(source_files: list[Path]) -> tuple[
     list[str],   # ercs
     bool,        # assembly
     list[str],   # upgrade patterns
+    set[str],    # system-class tokens present
 ]:
-    """Scan source file contents for bucket signals, ERCs, assembly, upgrades."""
+    """Scan source file contents for bucket signals, ERCs, assembly, upgrades.
+
+    Also harvests the ``_SYSTEM_CLASS_TOKENS`` present, so ``_derive_system_class``
+    no longer has to re-read the same files a second time. (#3195)
+    """
     # Track the SET of DISTINCT signal tokens matched per bucket (across all
     # files), not a raw count: the old per-file count let two files each merely
     # mentioning one generic word (``deposit``) reach the "≥2" bar and assert a
@@ -472,6 +504,7 @@ def _scan_source_content(source_files: list[Path]) -> tuple[
     erc_hits: set[str] = set()
     assembly_found = False
     upgrade_matches: list[str] = []
+    system_tokens: set[str] = set()
 
     for f in source_files:
         try:
@@ -500,9 +533,17 @@ def _scan_source_content(source_files: list[Path]) -> tuple[
             if token not in upgrade_matches:
                 upgrade_matches.append(token)
 
+        # System-class tokens, harvested in this SAME pass (#3195)
+        for tok in _SYSTEM_CLASS_TOKENS:
+            if tok in text:
+                system_tokens.add(tok)
+
     categories = _resolve_categories(bucket_signals_seen)
 
-    return categories, sorted(erc_hits), assembly_found, upgrade_matches
+    return (
+        categories, sorted(erc_hits), assembly_found, upgrade_matches,
+        system_tokens,
+    )
 
 
 # ── positive system-class detection (#1966) ─────────────────────────────────
@@ -524,30 +565,49 @@ _SYSTEM_CLASS_PRIMARY: list[tuple[str, tuple[str, ...]]] = [
 _SYSTEM_CLASS_MIXINS: list[tuple[str, tuple[str, ...]]] = [
     ("MultiOwnable", ("MultiOwnable",)),
     ("ERC-1271 signatures", ("isValidSignature", "ERC1271", "IERC1271")),
-    ("WebAuthn/passkey", ("WebAuthn", "passkey", "secp256r1", "P256")),
+    # The bare token `P256` is a substring of the very common uppercase constant
+    # name `SECP256K1_*`, so a plain secp256k1 ECDSA library was described as a
+    # WebAuthn/passkey system — and this label becomes `fp.compositionModel`,
+    # which is what the report's System Overview states the target IS. Key on
+    # tokens that cannot occur inside a secp256k1 identifier instead. (#3193)
+    (
+        "WebAuthn/passkey",
+        ("WebAuthn", "webauthn", "passkey", "secp256r1",
+         "P256Verifier", "P256.verify", "RIP7212"),
+    ),
     ("UUPS-upgradeable", ("UUPSUpgradeable", "_authorizeUpgrade")),
     ("EIP-712 typed-data", ("EIP712", "DOMAIN_SEPARATOR")),
 ]
 
+#: Every token any system-class rule keys on, flattened once so the single
+#: `_scan_source_content` pass can harvest them per file and `_derive_system_class`
+#: can stay a pure function over the resulting set. (#3195)
+_SYSTEM_CLASS_TOKENS: tuple[str, ...] = tuple(
+    dict.fromkeys(
+        tok
+        for _label, toks in (*_SYSTEM_CLASS_PRIMARY, *_SYSTEM_CLASS_MIXINS)
+        for tok in toks
+    )
+)
 
-def _derive_system_class(source_files: list[Path]) -> str:
+
+def _derive_system_class(seen_tokens: set[str]) -> str:
     """Compose a positive, code-derived system-class label. (#1966)
 
     Returns e.g. ``"ERC-4337 smart-account wallet (MultiOwnable, ERC-1271
     signatures, UUPS-upgradeable, WebAuthn/passkey)"`` — a description the report's
     System Overview can state instead of the DeFi keyword buckets. Empty when no
     distinctive interface set is present, so it only adds signal.
-    """
-    blobs: list[str] = []
-    for f in source_files:
-        try:
-            blobs.append(f.read_text(errors="replace"))
-        except OSError:
-            continue
-    text = "\n".join(blobs)
 
+    Takes the token set harvested by ``_scan_source_content``. It used to re-read
+    every source file itself and ``"\\n".join`` the whole in-scope tree into one
+    string just to answer nine substring questions — doubling the phase's file I/O
+    and holding two full copies of the repo in memory at once (~80 MB peak on a
+    40 MB tree) — after the caller's own single pass had already read every one of
+    those files. (#3195)
+    """
     def _present(tokens: tuple[str, ...]) -> bool:
-        return any(tok in text for tok in tokens)
+        return any(tok in seen_tokens for tok in tokens)
 
     primary = next(
         (label for label, toks in _SYSTEM_CLASS_PRIMARY if _present(toks)), "",
@@ -720,8 +780,17 @@ def run_surface_scan(
     _log(f"source root: {source_root.relative_to(repo)}")
 
     # ── classify files ──────────────────────────────────────────────────
-    framework = environment.get(
-        "framework", (scope.get("target") or {}).get("framework", "")
+    # `.get(key, default)` falls back only on an ABSENT key, but the shipped
+    # `json/p1_fingerprinting/environment.json` template always carries
+    # `"framework": ""` — so on any run where environment_setup hasn't completed
+    # (a pack-driven or hand-seeded one) the present-but-empty value shadowed
+    # scope.json's framework: a Soroban target took the Solidity path, found no
+    # .sol files, and emitted sourceContracts=0 / nsloc=0 / category='' for a real
+    # Rust codebase with no error at all. Fall back on any falsy value. (#3197)
+    framework = (
+        environment.get("framework")
+        or (scope.get("target") or {}).get("framework")
+        or ""
     )
     # Record it on the artefact: 14 downstream sites read
     # `fingerprint.get("framework")` and five have no fallback, so their Soroban
@@ -787,21 +856,32 @@ def run_surface_scan(
     )
 
     if not skip_tools and not scope_filtered and source_root_covers_scope:
+        lang_key = "Rust" if is_soroban else "Solidity"
+
         tokei_data = _run_tokei(source_root)
         if tokei_data:
             save_raw(output_dir, "tokei", json.dumps(tokei_data, indent=2))
-            lang_key = "Rust" if is_soroban else "Solidity"
-            lang_data = tokei_data.get(lang_key, tokei_data.get("inner", {}))
+            # `inner` is a MAP of language entries, so the old
+            # `.get(lang_key, tokei_data.get("inner", {}))` handed that container
+            # itself to `.get("code", 0)` and could only ever yield 0 — the
+            # compatibility path it was written for never fired. Index INTO
+            # `inner` for the language instead. (#3198)
+            lang_data = (
+                tokei_data.get(lang_key)
+                or (tokei_data.get("inner") or {}).get(lang_key)
+                or {}
+            )
             if isinstance(lang_data, dict):
-                nsloc = lang_data.get("code", 0)
+                nsloc = lang_data.get("code") or 0
 
         if nsloc == 0:
-            cloc_data = _run_cloc(source_root)
+            # Ask cloc for the language we are about to read back. (#3200)
+            cloc_data = _run_cloc(source_root, lang_key)
             if cloc_data:
                 save_raw(output_dir, "cloc", json.dumps(cloc_data, indent=2))
-                lang_key = "Rust" if is_soroban else "Solidity"
-                if lang_key in cloc_data:
-                    nsloc = cloc_data[lang_key].get("code", 0)
+                lang_data = cloc_data.get(lang_key) or {}
+                if isinstance(lang_data, dict):
+                    nsloc = lang_data.get("code") or 0
 
     if nsloc == 0:
         _log("counting nSLOC natively")
@@ -830,7 +910,8 @@ def run_surface_scan(
             f"panicCount={fp.panicCount} unwrapCount={fp.unwrapCount}"
         )
     else:
-        categories, ercs, assembly, upgrades = _scan_source_content(source_files)
+        (categories, ercs, assembly, upgrades,
+         sys_tokens) = _scan_source_content(source_files)
         fp.category = ", ".join(categories) if categories else ""
         fp.ercsDetected = ercs
         fp.assemblyUsed = assembly
@@ -838,8 +919,9 @@ def run_surface_scan(
             fp.upgradeModel = ", ".join(upgrades)
         # Positive, code-derived system class from the interfaces/mixins present,
         # so the report describes what the target IS (e.g. an ERC-4337 wallet) and
-        # not just the DeFi keyword buckets. (#1966)
-        fp.compositionModel = _derive_system_class(source_files)
+        # not just the DeFi keyword buckets. Derived from the tokens the scan above
+        # already harvested — no second read of the tree. (#1966, #3195)
+        fp.compositionModel = _derive_system_class(sys_tokens)
 
     _log(f"category: {fp.category or '(unclassified)'}")
     if not is_soroban:
@@ -853,7 +935,12 @@ def run_surface_scan(
     # ── compiler info from environment.json ─────────────────────────────
     if environment:
         fp.compiler = Compiler(
-            versions=environment.get("compilerVersions", []),
+            # `"compilerVersions": null` made `.get(k, [])` return None (the
+            # default covers an ABSENT key only), so fingerprint.json serialised
+            # `compiler.versions: null` where every consumer expects a list and
+            # `for v in compiler["versions"]` raised TypeError. Same explicit-null
+            # class already guarded for `target`/`optimizer` here. (#3167)
+            versions=environment.get("compilerVersions") or [],
             optimizer=Optimizer(
                 enabled=(environment.get("optimizer") or {}).get("enabled", False),
                 runs=(environment.get("optimizer") or {}).get("runs", 0),

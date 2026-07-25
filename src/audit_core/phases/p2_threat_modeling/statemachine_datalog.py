@@ -18,7 +18,7 @@ tool (cf. ``docs/adr-001-datalog-engine.md``).
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 from audit_core.logic import Datalog
 from audit_core.logic.rules import load as load_ruleset
@@ -29,14 +29,21 @@ RULESET = "statemachine"
 Edge = tuple[str, str]
 
 
-@dataclass
+@dataclass(frozen=True, slots=True)
 class StateReachability:
-    """Reachability / negation derivations for one transition graph."""
+    """Reachability / negation derivations for one transition graph.
 
-    reachable: set[str] = field(default_factory=set)      # incl. the entry state
-    unreachable: list[str] = field(default_factory=list)  # states, not reachable
-    deadEnds: set[str] = field(default_factory=set)       # incoming, no outgoing
-    unused: set[str] = field(default_factory=set)         # no edges at all
+    A value object (#2046): built once by :func:`analyze_states` and thereafter
+    only read. It was a plain ``@dataclass`` holding mutable ``set``/``list``
+    fields, so a consumer doing ``derived.deadEnds.discard(x)`` silently mutated
+    an analysis result in place and the object was unhashable for set-based
+    dedup — hence frozen + slotted with immutable field types. (#2550)
+    """
+
+    reachable: frozenset[str] = frozenset()      # incl. the entry state
+    unreachable: tuple[str, ...] = ()            # states, not reachable
+    deadEnds: frozenset[str] = frozenset()       # incoming, no outgoing
+    unused: frozenset[str] = frozenset()         # no edges at all
 
 
 def _edge_adjacency(edges: list[Edge]) -> dict[str, list[str]]:
@@ -70,10 +77,10 @@ def analyze_states(
     dead_ends = {str(s) for (s,) in model.query("st_dead_end")}
     unused = {str(s) for (s,) in model.query("st_unused")}
 
-    unreachable = [s for s in states if s not in reachable and s != entry]
+    unreachable = tuple(s for s in states if s not in reachable and s != entry)
     return StateReachability(
-        reachable=reachable,
+        reachable=frozenset(reachable),
         unreachable=unreachable,
-        deadEnds=dead_ends,
-        unused=unused,
+        deadEnds=frozenset(dead_ends),
+        unused=frozenset(unused),
     )

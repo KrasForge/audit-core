@@ -27,6 +27,7 @@ from audit_core.phases.p4_manual_review.automated_review_prep import (
     _resolve_is_soroban,
     _rg_failed,
     _scan_transfer_py,
+    _sol_dirs,
     _state_vars_written,
     check_upgradeability,
     extract_auth_surface,
@@ -1910,3 +1911,646 @@ abstract contract A {
     assert {e.function: e.modifiers for e in entries if e.modifiers} == {
         "sweep": ["onlyOwner"],
     }
+
+
+# ── #2443 — .sol discovery: test/mock exclusion + non-standard layouts ────
+
+
+def test_mock_and_test_sol_files_are_not_scanned(tmp_path: Path) -> None:
+    # The `.sol` walkers applied no test/mock exclusion at all, so a Hardhat
+    # repo's `contracts/test/mocks/MockToken.sol` contributed mock transfer sites
+    # and mock unguarded writers to review-prep.json — sending the reviewer into
+    # fixture code that ships to nobody. (#2443)
+    _write(tmp_path / "contracts" / "Vault.sol", """
+contract Vault {
+    uint256 public fee;
+    function sweep(address to, uint256 a) external {
+        fee = a;
+        token.safeTransfer(to, a);
+    }
+}
+""")
+    _write(tmp_path / "contracts" / "test" / "mocks" / "MockToken.sol", """
+contract MockToken {
+    uint256 public bal;
+    function mockSweep(address to, uint256 a) external {
+        bal = a;
+        token.safeTransfer(to, a);
+    }
+}
+""")
+    sites = _scan_transfer_py(tmp_path, _sol_dirs(tmp_path))
+    assert {s.file for s in sites} == {"contracts/Vault.sol"}
+
+    entries = _auth_py(tmp_path, _sol_dirs(tmp_path))
+    assert {e.file for e in entries} == {"contracts/Vault.sol"}
+
+
+def test_sol_sources_found_outside_the_four_candidate_dirs(tmp_path: Path) -> None:
+    # Only `src`/`contracts`/`solidity`/`protocol` were consulted, so a monorepo
+    # laid out as `packages/*/contracts/` produced NO dirs: 4A.1/4A.2/4A.5 each
+    # returned [] and a repo whose sources were never opened read exactly like a
+    # clean scan. (#2443)
+    _write(tmp_path / "packages" / "core" / "contracts" / "Vault.sol", """
+contract Vault {
+    uint256 public fee;
+    function sweep(address to, uint256 a) external { token.safeTransfer(to, a); }
+    function setFee(uint256 f) external { fee = f; }
+}
+""")
+    sites = _scan_transfer_py(tmp_path, _sol_dirs(tmp_path))
+    assert [s.file for s in sites] == ["packages/core/contracts/Vault.sol"]
+
+    entries = _auth_py(tmp_path, _sol_dirs(tmp_path))
+    assert {e.function for e in entries} == {"setFee"}
+
+
+def test_vendored_lib_and_node_modules_excluded(tmp_path: Path) -> None:
+    # The repo-root fallback must not drag in vendored dependencies: `lib/` and
+    # `node_modules/` are somebody else's code, not the audit surface. (#2443)
+    _write(tmp_path / "lib" / "openzeppelin" / "Ownable.sol",
+           "contract Ownable { function f() external { t.safeTransfer(a, b); } }")
+    _write(tmp_path / "node_modules" / "dep" / "Dep.sol",
+           "contract Dep { function f() external { t.safeTransfer(a, b); } }")
+    _write(tmp_path / "Root.sol",
+           "contract Root { function f() external { t.safeTransfer(a, b); } }")
+    assert [s.file for s in _scan_transfer_py(tmp_path, _sol_dirs(tmp_path))] == [
+        "Root.sol",
+    ]
+
+
+# ── #2445 — _strip_line_comment must be string-literal aware ─────────────
+
+
+def test_strip_line_comment_keeps_code_after_a_url_literal() -> None:
+    # `line.find("//")` knew nothing about string literals, so a line carrying a
+    # URL was truncated at the `//` INSIDE the literal and every genuine
+    # transfer/gas hit after it was dropped from the rg re-check — on the default
+    # (rg installed) path. (#2445)
+    from audit_core.phases.p4_manual_review.automated_review_prep import (
+        _strip_line_comment,
+    )
+    line = '        emit URI("https://api.x/"); selfdestruct(payable(o));'
+    assert "selfdestruct(" in _strip_line_comment(line)
+
+    # …while a real trailing line comment is still neutralised.
+    assert "selfdestruct(" not in _strip_line_comment("    x = 1; // selfdestruct(o);")
+
+
+def test_rg_hit_after_a_url_literal_survives_the_recheck(tmp_path: Path) -> None:
+    # End to end on the rg path with the file unreadable at re-check time (the
+    # `_strip_line_comment` fallback): the gas hit that follows a URL literal on
+    # the same line must survive rather than be silently discarded. (#2445)
+    from audit_core.phases.p4_manual_review.automated_review_prep import _gas_rg
+
+    src = (
+        "contract T {\n"
+        '  function f() external { emit URI("https://a/b");'
+        " selfdestruct(payable(o)); }\n"
+        "}\n"
+    )
+    _write(tmp_path / "src" / "T.sol", src)
+    mod = "audit_core.phases.p4_manual_review.automated_review_prep"
+    with patch(f"{mod}.run", side_effect=_fake_rg(tmp_path)), \
+         patch(f"{mod}._stripped_source_line", return_value=None):
+        patterns = _gas_rg(tmp_path, [tmp_path / "src"])
+    assert "selfdestruct" in {p.pattern for p in patterns}
+
+
+# ── #2447 / #2449 — rg output order must not leak into the artifact ───────
+
+
+def _fake_rg_unordered(repo: Path):
+    """`_fake_rg`, but emitting matches in reverse path order.
+
+    Stands in for ripgrep's parallel walk, which emits in thread-completion
+    order — the real source of the run-to-run reordering.
+    """
+    ordered = _fake_rg(repo)
+
+    def _side_effect(cmd, *args, **kwargs):
+        result = ordered(cmd, *args, **kwargs)
+        lines = result.stdout.split("\n") if result.stdout else []
+        return CompletedProcess(
+            cmd, result.returncode, "\n".join(reversed(lines)), result.stderr,
+        )
+
+    return _side_effect
+
+
+_ORDER_SRC = """contract {name} {{
+    function f(address to, uint256 a) external {{
+        token.safeTransfer(to, a);
+        selfdestruct(payable(to));
+    }}
+}}
+"""
+
+
+def test_transfer_sites_do_not_inherit_rg_emission_order(tmp_path: Path) -> None:
+    # `_scan_transfer_rg` appended in ripgrep's unordered parallel-walk emission
+    # order (no `--sort path`) and nothing downstream sorted, so review-prep.json
+    # listed the same transferSites in a different order on every run — and in a
+    # different order again from the sorted pure-Python fallback. An artifact that
+    # churns on every run can't be diffed across an engagement. (#2447, #2449)
+    from audit_core.phases.p4_manual_review.automated_review_prep import (
+        _scan_transfer_rg,
+    )
+    for name in ("C48", "C21", "C90", "C7"):
+        _write(tmp_path / "src" / f"{name}.sol", _ORDER_SRC.format(name=name))
+    dirs = [tmp_path / "src"]
+    mod = "audit_core.phases.p4_manual_review.automated_review_prep"
+    with patch(f"{mod}.run", side_effect=_fake_rg_unordered(tmp_path)):
+        rg_sites = _scan_transfer_rg(tmp_path, dirs)
+    py_sites = _scan_transfer_py(tmp_path, dirs)
+
+    key = [(s.file, s.line, s.transferType) for s in rg_sites]
+    assert key == sorted(key)                       # deterministic, path-ordered
+    assert key == [(s.file, s.line, s.transferType) for s in py_sites]  # rg == py
+
+
+def test_gas_patterns_do_not_inherit_rg_emission_order(tmp_path: Path) -> None:
+    # Same defect on 4A.5: `_gas_rg` consumed ripgrep's multi-threaded stdout
+    # without `--sort` and never sorted, so `gasPatterns` was ordered
+    # nondeterministically and disagreed with `_gas_py`. (#2447, #2449)
+    from audit_core.phases.p4_manual_review.automated_review_prep import _gas_rg
+
+    for name in ("C48", "C21", "C90", "C7"):
+        _write(tmp_path / "src" / f"{name}.sol", _ORDER_SRC.format(name=name))
+    dirs = [tmp_path / "src"]
+    mod = "audit_core.phases.p4_manual_review.automated_review_prep"
+    with patch(f"{mod}.run", side_effect=_fake_rg_unordered(tmp_path)):
+        rg_patterns = _gas_rg(tmp_path, dirs)
+    py_patterns = _gas_py(tmp_path, dirs)
+
+    key = [(p.file, p.line, p.pattern) for p in rg_patterns]
+    assert key == sorted(key)
+    assert key == [(p.file, p.line, p.pattern) for p in py_patterns]
+
+
+# ── #2452 / #2454 — line numbering must split on "\n", like rg ────────────
+
+
+def test_scan_transfer_py_numbers_lines_like_rg(tmp_path: Path) -> None:
+    # `_scan_transfer_py` numbered lines with `str.splitlines()`, which also
+    # breaks on \f / \v / U+2028 — so on a source carrying one of those bytes
+    # every reported TransferSite.line was shifted relative to the real file and
+    # to the rg path, sending a reviewer to the wrong line. (#2452, #2454)
+    src = (
+        "contract T {\n"
+        "\x0c\n"
+        "    function f() external { token.safeTransfer(to, amt); }\n"
+        "}\n"
+    )
+    _write(tmp_path / "src" / "T.sol", src)
+    sites = _scan_transfer_py(tmp_path, [tmp_path / "src"])
+    # The safeTransfer sits on real line 3 — what `rg -n` reports.
+    assert [(s.file, s.line) for s in sites] == [("src/T.sol", 3)]
+
+
+def test_gas_py_numbers_lines_like_rg(tmp_path: Path) -> None:
+    # Same shift on 4A.5: with a form feed inside a string literal on line 2, the
+    # `selfdestruct` on real line 4 was reported at line 5 by `_gas_py` while
+    # `_gas_rg` reported 4 — the same file gave different line numbers depending
+    # only on whether ripgrep happened to be installed. (#2452, #2454)
+    src = (
+        "contract T {\n"
+        '    string s = "page\x0cbreak";\n'
+        "    function f() external {\n"
+        "        selfdestruct(payable(owner));\n"
+        "    }\n"
+        "}\n"
+    )
+    _write(tmp_path / "src" / "T.sol", src)
+    hits = [g for g in _gas_py(tmp_path, [tmp_path / "src"])
+            if g.pattern == "selfdestruct"]
+    assert [h.line for h in hits] == [4]
+
+
+def test_rust_scan_paths_number_lines_like_the_real_file(tmp_path: Path) -> None:
+    # The Rust/Soroban scanners numbered with `splitlines()` too, so a \f in a
+    # .rs source shifted every later transfer site / DoS pattern line. (#2452)
+    from audit_core.phases.p4_manual_review.automated_review_prep import (
+        _gas_rs,
+        _scan_transfer_rs,
+    )
+    src = (
+        "pub fn f(env: Env) {\n"
+        "\x0c\n"
+        "    let c = token::Client::new(&env, &t);\n"
+        "    c.transfer(&a, &b, &amt);\n"
+        "    let v = x.unwrap();\n"
+        "}\n"
+    )
+    _write(tmp_path / "src" / "lib.rs", src)
+    assert [s.line for s in _scan_transfer_rs(tmp_path)] == [4]
+    assert [g.line for g in _gas_rs(tmp_path)
+            if g.pattern == "unwrap-panic"] == [5]
+
+
+# ── #2456 — every access-control modifier on a function is recorded ───────
+
+
+def test_all_modifiers_on_a_function_are_recorded(tmp_path: Path) -> None:
+    # The combined name+modifier regex backtracked to the rightmost alternation
+    # hit, so `function pause() external onlyOwner whenNotPaused` was recorded as
+    # `modifiers=['whenNotPaused']` — the auth surface under-reported the guard
+    # set, hiding from the reviewer that an ownership guard sat alongside the
+    # pause guard. (#2456)
+    _write(tmp_path / "src" / "P.sol", """
+contract P {
+    bool public p;
+    function pause() external onlyOwner whenNotPaused { p = true; }
+}
+""")
+    entries = _auth_py(tmp_path, [tmp_path / "src"])
+    assert {e.function: e.modifiers for e in entries} == {
+        "pause": ["onlyOwner", "whenNotPaused"],
+    }
+
+
+def test_single_modifier_functions_are_unchanged(tmp_path: Path) -> None:
+    # The multi-modifier fix must not change the single-modifier shape 4B keys
+    # off, nor start reporting a function twice. (#2456)
+    _write(tmp_path / "src" / "S.sol", """
+contract S {
+    address public owner;
+    function setOwner(address o) external onlyOwner { owner = o; }
+}
+""")
+    entries = _auth_py(tmp_path, [tmp_path / "src"])
+    assert [(e.function, e.modifiers) for e in entries] == [("setOwner", ["onlyOwner"])]
+
+
+# ── #2418 — two-step role check must not pass on an absent graph ──────────
+
+
+def test_two_step_role_not_passed_without_graph_or_sources(tmp_path: Path) -> None:
+    # `_two_step_role_check` derived its verdict solely from graph-analysis, so
+    # with graph-analysis.json missing (4A run before graph analysis, or a
+    # non-EVM target) it returned passed=True — an inconclusive check rendered as
+    # a cleared one — and never used the `repo` it was handed. (#2418)
+    from audit_core.phases.p4_manual_review.automated_review_prep import (
+        _two_step_role_check,
+    )
+    check = _two_step_role_check(tmp_path, {})
+    assert check.passed is False
+    assert "graph-analysis.json unavailable" in check.skippedReason
+    assert not check.findings
+
+
+def test_two_step_role_falls_back_to_the_sources(tmp_path: Path) -> None:
+    # With no graph facts, the already-passed `repo` is used: a one-step
+    # transferOwnership with no accept step is the fat-finger risk this check
+    # exists to surface, and must not be reported as a pass. (#2418)
+    from audit_core.phases.p4_manual_review.automated_review_prep import (
+        _two_step_role_check,
+    )
+    _write(tmp_path / "src" / "O.sol", """
+contract O {
+    address public owner;
+    function transferOwnership(address n) external onlyOwner { owner = n; }
+}
+""")
+    check = _two_step_role_check(tmp_path, {})
+    assert check.passed is False
+    assert check.skippedReason == ""
+    assert any("without a two-step accept" in f for f in check.findings)
+
+
+def test_two_step_role_source_fallback_accepts_a_two_step_pair(tmp_path: Path) -> None:
+    # …and a genuine two-step pair found in the sources clears the check, so the
+    # fallback is not a blanket fail. (#2418)
+    from audit_core.phases.p4_manual_review.automated_review_prep import (
+        _two_step_role_check,
+    )
+    _write(tmp_path / "src" / "O.sol", """
+contract O {
+    address public owner;
+    address public pendingOwner;
+    function transferOwnership(address n) external onlyOwner { pendingOwner = n; }
+    function acceptOwnership() external { owner = pendingOwner; }
+}
+""")
+    check = _two_step_role_check(tmp_path, {})
+    assert check.passed is True
+    assert check.skippedReason == ""
+
+
+def test_malformed_graph_analysis_degrades_instead_of_raising(tmp_path: Path) -> None:
+    # A present-but-wrongly-typed authGraph / callGraph (or a string element in
+    # externalCalls) raised AttributeError straight out of 4A.4, aborting the
+    # whole upgradeability check rather than degrading. `.get(k, default)` only
+    # covers an ABSENT key. (#2418)
+    from audit_core.phases.p4_manual_review.automated_review_prep import (
+        _graph_analysis_upgrade_check,
+        _two_step_role_check,
+    )
+    assert _two_step_role_check(
+        tmp_path, {"traitAnalysis": {"authGraph": "oops"}},
+    ).tool == "two-step-role-scan"
+    assert _two_step_role_check(tmp_path, {"traitAnalysis": None}).passed is False
+    assert _graph_analysis_upgrade_check(
+        {"callGraph": {"externalCalls": ["bad"]}},
+    ).passed is True
+    assert _graph_analysis_upgrade_check({"callGraph": None}).passed is True
+    assert _graph_analysis_upgrade_check(
+        {"callGraph": {"externalCalls": None}},
+    ).passed is True
+
+
+# ── #2402 — wrapped Soroban storage chains ───────────────────────────────
+
+
+def test_rs_state_write_sees_a_rustfmt_wrapped_storage_chain(
+    tmp_path: Path,
+) -> None:
+    # `_rs_state_vars_written` applied `_RS_STATE_WRITE_RE` line by line, so a
+    # rustfmt-wrapped `env.storage().instance().set(...)` matched nothing: the
+    # `pub fn` registered zero state writes, `_auth_rs` classified it as a
+    # read-only getter and dropped it — losing exactly the unguarded admin
+    # setter 4A.2 exists to surface. (#2402)
+    from audit_core.phases.p4_manual_review.automated_review_prep import _auth_rs
+
+    _write(tmp_path / "src" / "lib.rs", """
+pub fn set_admin_wrapped(env: Env, new_admin: Address) {
+    env.storage()
+        .instance()
+        .set(&DataKey::Admin, &new_admin);
+}
+pub fn set_admin_inline(env: Env, a: Address) {
+    env.storage().instance().set(&DataKey::Other, &a);
+}
+""")
+    by_fn = {e.function: e for e in _auth_rs(tmp_path)}
+    assert "set_admin_wrapped" in by_fn, "wrapped storage write was invisible"
+    assert by_fn["set_admin_wrapped"].modifiers == []
+    assert by_fn["set_admin_wrapped"].stateVarsWritten == ["DataKey"]
+    # The inline equivalent — the only one the per-line scan ever saw — is
+    # unchanged, so the joined scan is a strict superset.
+    assert by_fn["set_admin_inline"].stateVarsWritten == ["DataKey"]
+
+
+def test_rs_wrapped_read_chain_is_still_not_a_state_write(tmp_path: Path) -> None:
+    # Joining the window must not widen the detector onto read accessors: a
+    # wrapped `.get(...)` getter still registers no write, so it stays out of
+    # 4B.4's unguardedStateWriters. (#2402)
+    from audit_core.phases.p4_manual_review.automated_review_prep import _auth_rs
+
+    _write(tmp_path / "src" / "lib.rs", """
+pub fn get_balance(env: Env, a: Address) -> i128 {
+    env.storage()
+        .persistent()
+        .get(&a)
+        .unwrap_or(0)
+}
+""")
+    assert _auth_rs(tmp_path) == []
+
+
+def test_rs_balance_compound_write_target_survives_the_joined_scan(
+    tmp_path: Path,
+) -> None:
+    # The `balance +=` branch carries its own target inside the match; joining
+    # the window must not let a later `.set(` argument be read as its key. (#2402)
+    from audit_core.phases.p4_manual_review.automated_review_prep import (
+        _rs_state_vars_written,
+    )
+
+    window = [
+        "pub fn credit(env: Env, amount: i128) {",
+        "    balance_of_user += amount;",
+        "    env.storage().instance().set(&DataKey::Total, &total);",
+        "}",
+    ]
+    assert _rs_state_vars_written(window) == ["balance_of_user", "DataKey"]
+
+
+# ── #2410 — an unscanned dependency lane is not a clean one ──────────────
+
+
+def test_dependency_cve_skips_records_every_absent_scanner(tmp_path: Path) -> None:
+    # 4A.3 returned [] identically for "no scanner installed" and "no
+    # vulnerabilities", and nothing downstream could tell the two apart, so an
+    # entirely unscanned dependency lane could not be reconciled as skipped.
+    # (#2410)
+    from audit_core.phases.p4_manual_review.automated_review_prep import (
+        dependency_cve_skips,
+    )
+
+    _write(tmp_path / "package.json", '{"dependencies": {"lodash": "4.17.4"}}')
+    _write(tmp_path / "Cargo.lock", "[package]")
+    with patch("audit_core.runner.which", return_value=None):
+        skips = dependency_cve_skips(tmp_path)
+    assert [s.split(":")[0] for s in skips] == ["npm", "cargo-audit", "osv-scanner"]
+    assert all("not found on PATH" in s for s in skips)
+
+
+def test_dependency_cve_skips_stays_silent_without_a_manifest(
+    tmp_path: Path,
+) -> None:
+    # No dependency manifest at all means there is nothing to scan — genuinely
+    # N/A, not a skip, so it must not add coverage noise. (#2410)
+    from audit_core.phases.p4_manual_review.automated_review_prep import (
+        dependency_cve_skips,
+    )
+
+    with patch("audit_core.runner.which", return_value=None):
+        assert dependency_cve_skips(tmp_path) == []
+
+
+def test_review_prep_notes_distinguish_a_skipped_cve_scan_from_a_clean_one(
+    tmp_path: Path,
+) -> None:
+    # With no scanner on PATH, `cveScan == []` used to render exactly like a
+    # clean dependency tree — no CVE section, no note. The skip now travels in
+    # `ReviewPrep.notes`, which `_render_review_prep` prints. (#2410)
+    _write(tmp_path / "package.json", '{"dependencies": {"lodash": "4.17.4"}}')
+    with patch(f"{_MOD}.which", return_value=None), \
+            patch("audit_core.runner.which", return_value=None):
+        prep = run_automated_review_prep(tmp_path)
+    assert prep.cveScan == []
+    assert "4A.3 dependency CVE scan incomplete" in prep.notes
+    assert "npm: npm not found on PATH" in prep.notes
+    assert "NOT a clean dependency tree" in prep.notes
+
+
+def test_review_prep_notes_empty_when_every_cve_scanner_ran(tmp_path: Path) -> None:
+    # The contrast case: every applicable scanner ran and found nothing, so the
+    # empty `cveScan` really is clean and must carry no skip note. (#2410)
+    _write(tmp_path / "package.json", '{"dependencies": {}}')
+
+    def fake_run(cmd, cwd=None, timeout=0, env=None):
+        return CompletedProcess(cmd, returncode=0, stdout="{}", stderr="")
+
+    with patch(f"{_MOD}.which", return_value="/usr/bin/x"), \
+            patch("audit_core.runner.which", return_value="/usr/bin/x"), \
+            patch(f"{_MOD}.run", side_effect=fake_run):
+        prep = run_automated_review_prep(tmp_path, skip_tools=False)
+    assert prep.cveScan == []
+    assert "dependency CVE scan incomplete" not in prep.notes
+
+
+# ── #2412 — _npm_audit null/odd `via` handling ───────────────────────────
+
+
+def _npm_payload(via: object) -> str:
+    return json.dumps({"vulnerabilities": {"lodash": {
+        "range": "<4.17.21", "severity": "high", "via": via,
+    }}})
+
+
+def test_npm_audit_null_via_does_not_raise(tmp_path: Path) -> None:
+    # `info.get("via", [])` returns None for a present-but-null `via` — the
+    # default only covers an ABSENT key — so iterating it raised TypeError out
+    # of `scan_dependency_cves`, losing every other scanner's findings. (#2412)
+    from audit_core.phases.p4_manual_review.automated_review_prep import _npm_audit
+
+    def fake_run(cmd, cwd=None, timeout=0, env=None):
+        return CompletedProcess(cmd, returncode=1, stdout=_npm_payload(None), stderr="")
+
+    with patch(f"{_MOD}.run", side_effect=fake_run):
+        assert _npm_audit(tmp_path) == []
+
+
+def test_npm_audit_parses_a_realistic_payload(tmp_path: Path) -> None:
+    # `_npm_audit` had no test at all, unlike `_osv_scan`/`_cargo_audit`. (#2412)
+    from audit_core.phases.p4_manual_review.automated_review_prep import _npm_audit
+
+    payload = _npm_payload([{
+        "url": "https://github.com/advisories/GHSA-x",
+        "severity": "high",
+        "title": "Prototype Pollution",
+    }])
+
+    def fake_run(cmd, cwd=None, timeout=0, env=None):
+        return CompletedProcess(cmd, returncode=1, stdout=payload, stderr="")
+
+    with patch(f"{_MOD}.run", side_effect=fake_run):
+        findings = _npm_audit(tmp_path)
+    assert len(findings) == 1
+    assert findings[0].package == "lodash"
+    assert findings[0].version == "<4.17.21"
+    assert findings[0].cve == "https://github.com/advisories/GHSA-x"
+    assert findings[0].severity == "high"
+    assert findings[0].source == "npm-audit"
+
+
+def test_npm_audit_string_via_and_malformed_json_degrade(tmp_path: Path) -> None:
+    # A `via` list of package-name strings carries no advisory, and malformed
+    # JSON must degrade to [] rather than raise. (#2412)
+    from audit_core.phases.p4_manual_review.automated_review_prep import _npm_audit
+
+    for stdout in (_npm_payload(["other-pkg"]), "not json at all"):
+        def fake_run(cmd, cwd=None, timeout=0, env=None, _s=stdout):
+            return CompletedProcess(cmd, returncode=1, stdout=_s, stderr="")
+
+        with patch(f"{_MOD}.run", side_effect=fake_run):
+            assert _npm_audit(tmp_path) == []
+
+
+# ── #2414 / #2416 — 4A.5 labels that need whole-file context ─────────────
+
+
+_PAYOUT_SRC = """contract P {
+    address[] public users;
+    mapping(address => uint256) balances;
+    function payAll() external {
+        for (uint256 i = 0; i < users.length; i++) {
+            payable(users[i]).transfer(1 ether);
+        }
+    }
+    function payOne() external {
+        for (uint256 i; i < 1; ++i) payable(msg.sender).send(1);
+    }
+    function clearAll() external { delete users; }
+    function clearOne(address a) external { delete balances[a]; }
+    function payOnce() external { payable(msg.sender).transfer(1); }
+}
+"""
+
+
+def test_push_over_pull_payout_fires_on_a_multi_line_loop(tmp_path: Path) -> None:
+    # The label only fired when the `for` header and the `.transfer(` shared a
+    # physical line, so an idiomatic multi-line push-payment loop was reported
+    # only under the generic `unbounded-loop-over-length` label and the specific
+    # push-over-pull signal never reached the reviewer. (#2414)
+    _write(tmp_path / "src" / "P.sol", _PAYOUT_SRC)
+    hits = {
+        g.line for g in _gas_py(tmp_path, [tmp_path / "src"])
+        if g.pattern == "push-over-pull-payout"
+    }
+    assert 6 in hits, "multi-line payout loop was not labelled push-over-pull"
+    assert 10 in hits, "one-line payout loop regressed"
+    # A payout outside any loop is not push-over-pull.
+    assert 14 not in hits
+
+
+def test_push_over_pull_payout_ignores_a_string_literal(tmp_path: Path) -> None:
+    # Loop bodies are brace-matched over a literal-blanked copy, so a
+    # `.transfer(` inside a string cannot fabricate a payout site. (#2414)
+    _write(tmp_path / "src" / "L.sol", """
+contract L {
+    function g() external { emit Log("for (x) y.transfer(1);"); }
+}
+""")
+    labels = {g.pattern for g in _gas_py(tmp_path, [tmp_path / "src"])}
+    assert "push-over-pull-payout" not in labels
+
+
+def test_storage_array_delete_fires_on_a_real_delete_statement(
+    tmp_path: Path,
+) -> None:
+    # `\\bdelete\\b.*\\[\\s*\\]` required a literal empty `[]` after `delete`, a
+    # form no valid Solidity `delete` statement produces — `delete users;` and
+    # `delete arr[i];` both failed it — so the heuristic was a dead detector.
+    # (#2416)
+    _write(tmp_path / "src" / "P.sol", _PAYOUT_SRC)
+    hits = [
+        g for g in _gas_py(tmp_path, [tmp_path / "src"])
+        if g.pattern == "storage-array-delete"
+    ]
+    assert [g.line for g in hits] == [12], "whole-array clear was not detected"
+
+
+def test_storage_array_delete_withholds_on_non_array_targets(
+    tmp_path: Path,
+) -> None:
+    # Widening the statement pattern must not flood the reviewer: an element
+    # delete on a mapping and a delete of a non-array state var are both O(1)
+    # and are withheld, which is why the identifier is cross-checked against the
+    # file's `[]`-typed state variables. (#2416)
+    _write(tmp_path / "src" / "N.sol", """
+contract N {
+    mapping(address => uint256) balances;
+    uint256 fee;
+    function f(address a) external {
+        uint256[] memory tmp = new uint256[](3);
+        delete balances[a];
+        delete fee;
+        delete tmp;
+    }
+}
+""")
+    labels = {g.pattern for g in _gas_py(tmp_path, [tmp_path / "src"])}
+    assert "storage-array-delete" not in labels
+
+
+def test_context_gas_labels_agree_between_the_rg_and_python_paths(
+    tmp_path: Path,
+) -> None:
+    # Both context labels are computed from whole files, which ripgrep's
+    # line-oriented scan cannot do; both paths must still report one set, as
+    # every other 4A.5 label does. (#2414, #2416, #2447)
+    from audit_core.phases.p4_manual_review.automated_review_prep import _gas_rg
+
+    _write(tmp_path / "src" / "P.sol", _PAYOUT_SRC)
+    dirs = [tmp_path / "src"]
+    with patch(f"{_MOD}.run", side_effect=_fake_rg(tmp_path)):
+        rg_patterns = _gas_rg(tmp_path, dirs)
+    py_patterns = _gas_py(tmp_path, dirs)
+    assert [(p.pattern, p.line) for p in rg_patterns] == [
+        (p.pattern, p.line) for p in py_patterns
+    ]
+    assert "push-over-pull-payout" in {p.pattern for p in rg_patterns}
+    assert "storage-array-delete" in {p.pattern for p in rg_patterns}

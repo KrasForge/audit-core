@@ -692,11 +692,13 @@ def test_run_with_proxy_artifact(tmp_path):
         tmp_path, scope={}, fingerprint={}, environment={}, skip_tools=True
     )
     assert len(afs) >= 1
-    # Proxy pattern detection uses selector text, which is the signature string
-    # from abi_to_entries (e.g. "implementation()")
-    # The detect_proxy_pattern works with hex selectors, so proxy won't be
-    # detected from ABI signatures alone — proxyPattern defaults to "none"
-    assert afs[0].proxyPattern in ("transparent", "none")
+    # `in ("transparent", "none")` passed both when detection worked and when it
+    # was completely broken — including the exact #911 regression this file
+    # guards (abi_to_entries no longer deriving real 4-byte selectors), which
+    # reverts the verdict to "none". The stale comment claiming "proxy won't be
+    # detected from ABI signatures alone" described that broken behaviour.
+    # Detection is deterministic here, so pin the verdict. (#3234)
+    assert afs[0].proxyPattern == "transparent"
 
 
 def test_run_with_selector_fingerprints(tmp_path):

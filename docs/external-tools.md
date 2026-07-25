@@ -25,15 +25,17 @@ Three equivalent front-ends read the same registry and report a ✓/✗ table:
 | Claude Code | `/doctor` (runs the `tools_report` MCP tool) | same |
 
 ```bash
-audit-core tools          # ✓/✗ table grouped by category, + per-phase summary
+audit-core tools          # ✓/✗ table grouped by category, then by phase
 audit-core tools --json   # structured: {tools[], phaseSummary[], available, total}
 ```
 
 The report groups every tool by category, shows the binary probed on `PATH`,
 the phases that invoke it, and — **for every *missing* tool** — a one-line
 `→ install:` hint (empty only for proprietary / license-gated / manual-download
-tools). It closes with a per-phase `available/total` summary and a grand total
-(`Total: X/66 external tools installed`). The install hint is what makes the
+tools). It then repeats the ✓/✗ marks **grouped by the phase that invokes
+each** — the view the Phase-0 pre-flight reconciles against — and closes with a
+grand total (`Total: X/71 external tools installed`). The install hint is what
+makes the
 Phase-0 pre-flight *actionable*: it tells you how to un-degrade each gap, not
 just that it exists. In the `--json` / MCP payload the same hint rides each
 tool record as an `install` field.
@@ -121,7 +123,7 @@ The categories and phase wiring below are exactly those in
 
 | Tool | Binary | Phases | Role |
 |---|---|---|---|
-| Foundry (forge) | `forge` | 1, 3, 5, 6 | Compile / test / invariant-fuzz / fork harness — the runtime backbone |
+| Foundry (forge) | `forge` | 0, 1, 3, 5, 6 | Compile / test / invariant-fuzz / fork harness — the runtime backbone |
 | Echidna | `echidna` | 2, 5 | Property-based fuzzer |
 | Medusa | `medusa` | 2, 5 | Parallelized, coverage-guided fuzzer |
 | fuzz-utils | `fuzz-utils` | 5 | Generate Foundry unit tests from fuzzer corpora |
@@ -177,11 +179,12 @@ The categories and phase wiring below are exactly those in
 | osv-scanner | `osv-scanner` | 4 | OSV vulnerability scan of dependencies |
 | Diffyscan | `diffyscan` | 1 | Compare deployed bytecode against source / verified code |
 
-### Toolchain — EVM + non-EVM packs (13)
+### Toolchain — EVM + non-EVM packs (14)
 
 | Tool | Binary | Phases | Role |
 |---|---|---|---|
 | cast | `cast` | 0, 1, 9 | Foundry's EVM RPC / ABI / encoding swiss-army CLI |
+| Hardhat (npx) | `npx` | 0, 1, 3, 5 | Hardhat compile / test / coverage driver (Node) |
 | Bulloak | `bulloak` | 1, 2 | Branching-Tree-Technique test scaffolder |
 | git-cliff | `git-cliff` | 1 | Changelog / commit-history generation |
 | cargo | `cargo` | 0, 1, 3, 5 | Rust build / test driver (pack targets) |

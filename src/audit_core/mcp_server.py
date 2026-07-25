@@ -117,6 +117,23 @@ def _upstream(output_dir: Path, phase_dir: str, name: str) -> dict:
     return _load_json_file(output_dir / phase_dir / name)
 
 
+def _load_findings_with_fallback(output_dir: Path) -> dict:
+    """The Phase-9 fix set: p4 findings.json, else p7 triaged-findings.json.
+
+    The fallback is **content-based** — a findings.json that exists but holds no
+    findings is not a fix set, it is an empty one, and
+    ``apply_finding_proposals([])`` writes exactly that shape. Falling back only
+    on *absence* (what `cli._load_json` does, since it returns the first
+    existing path) makes the same audit-output produce a different remediation
+    verdict depending on the entrypoint. One named rule so the two cannot drift.
+    (#2437)
+    """
+    findings = _upstream(output_dir, "p4_manual_review", "findings.json")
+    if not findings.get("findings"):
+        findings = _upstream(output_dir, "p7_severity_triage", "triaged-findings.json")
+    return findings
+
+
 def _load_findings(path: Path) -> list[dict]:
     """Load a findings list from a findings/report JSON file or a directory.
 
@@ -199,11 +216,16 @@ def _terse_result(data: object, *, resource: str | None = None,
     return env
 
 
-async def _write_and_return(path: Path, data: dict, ctx: Context | None = None) -> dict:
+async def _return_persisted(path: Path, data: dict, ctx: Context | None) -> dict:
+    """Render, notify and shape the return value for an artifact **already on disk**.
+
+    Everything ``_write_and_return`` does *except* writing the JSON, so a caller
+    whose phase function already persisted the artifact (atomically) does not
+    have to truncate and re-write it just to get the ``.md`` sibling, the
+    resource notification and the terse digest. (#2380)
+    """
     from audit_core.render import render as _render_md
 
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2) + "\n")
     md = _render_md(path.name, data)
     if md:
         path.with_suffix(".md").write_text(md + "\n")
@@ -223,16 +245,33 @@ async def _write_and_return(path: Path, data: dict, ctx: Context | None = None) 
     # the documented "read the full artifact via that resource" workflow was
     # broken for every tool. (#2642, #2738)
     _ARTIFACT_PATHS[path.name] = path
+    global _last_output_root
+    _last_output_root = path.parent.parent
     if _terse:
+        # The `artifact` hint is the *absolute* path, matching the other terse
+        # call sites (export_sarif, review_diff). It used to be a rootless
+        # `<phase-dir>/<name>` fragment, which an agent auditing a repo outside
+        # the server's cwd cannot open and cannot reconstruct. (#2378)
         return _terse_result(
-            data, resource=f"audit://{path.name}",
-            artifact=f"{path.parent.name}/{path.name}",
+            data, resource=f"audit://{path.name}", artifact=str(path),
         )
     return data
 
 
+async def _write_and_return(path: Path, data: dict, ctx: Context | None = None) -> dict:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2) + "\n")
+    return await _return_persisted(path, data, ctx)
+
+
 #: artifact filename → the path the tool that produced it wrote to, this session.
 _ARTIFACT_PATHS: dict[str, Path] = {}
+
+#: output root (``<repo>/audit-output``) the most recent tool wrote under. Used
+#: to resolve `audit://` URIs for artifacts *no tool wrote this session* — the
+#: ones `run_pipeline` or the CLI produced — which the per-filename cache above
+#: cannot cover. (#2378)
+_last_output_root: Path | None = None
 
 
 # ── Utility Tools ──────────────────────────────────────────────────────
@@ -3022,12 +3061,21 @@ async def _notify_persisted(path: Path, fallback: dict, ctx: Context | None) -> 
     (`dynamicallyConfirmed`, `tool`, `counterexample`, `method`) that p6
     consumes, and, for untested-invariants, it blanked p5-written rows to empty
     records. Read back what was actually written. (#2349, #2347)
+
+    Reading it back is not enough on its own: writing the same bytes out again
+    still truncated `path` in place, voiding the temp+fsync+`os.replace` that
+    `manual_findings._save` uses precisely because findings.json is the
+    auditor's work product — a crash in that window leaves it empty, and an
+    empty findings.json reads as "no findings". Let `_save`'s atomic write
+    stand and only render/notify on top of it. (#2380)
     """
     try:
         data = json.loads(path.read_text())
     except (OSError, ValueError):
-        data = fallback
-    return await _write_and_return(path, data, ctx)
+        # The recorder did not leave a readable artifact behind — write the
+        # typed fallback rather than returning a value with nothing on disk.
+        return await _write_and_return(path, fallback, ctx)
+    return await _return_persisted(path, data, ctx)
 
 
 @mcp.tool()
@@ -3243,12 +3291,19 @@ async def test_workspace(
     env = _upstream(o, "p1_fingerprinting", "environment.json")
     scope = _upstream(o, "p0_scoping", "scope.json")
     atk = _upstream(o, "p1_fingerprinting", "attack-surface.json")
+    # The p4 suspicious sites are the S4_2 → S5 edge: an unconfirmed site that
+    # manual review could not settle is exactly what 5B.2 should fuzz. Only the
+    # CLI loaded them, so over MCP every such site was dropped and the campaign
+    # ran with an empty target list — a clean-looking fuzz run over nothing.
+    # (#1257, #2382)
+    ss = _upstream(o, "p4_manual_review", "suspicious-sites.json")
     result = run_semi_automated_testing(
         r, fp, tp, inv, tm, findings=findings,
         output_dir=p5, skip_tools=skip_tools,
         attack_surface=atk or None,
         environment=env or None,
         scope=scope or None,
+        suspicious_sites=ss or None,
         # tokenSurface lives on value-flow.json, not the fingerprint. (#2287)
         value_flow=_upstream(o, "p1_fingerprinting", "value-flow.json") or None,
     )
@@ -4109,7 +4164,7 @@ async def prepare_finding_proposals(
 @mcp.tool()
 async def apply_finding_proposals(
     repo: str,
-    proposals: list,
+    proposals: list | dict,
     output_dir: str | None = None,
     ctx: Context | None = None,
 ) -> dict:
@@ -4121,7 +4176,12 @@ async def apply_finding_proposals(
     with ``kind="suspicious-site"`` routes to suspicious-sites.json instead.
     *proposals* is a list of objects, each ``{"title": "...", "file": "...",
     "line": N, "description": "...", "hypothesis": "...", "severity": "...",
-    "riskCluster": "...", "needsPoc": bool, ...}``.
+    "riskCluster": "...", "needsPoc": bool, ...}``. A single bare proposal
+    object, or a ``{"proposals": [...]}`` wrapper, is accepted too — the
+    parameter was typed ``list``, so pydantic rejected both shapes with a
+    ToolError before ``_normalise_proposals`` (which handles all three, and its
+    "nothing found" sentinel) ever ran, leaving that tolerance reachable only
+    from the CLI. (#1924, #2433)
 
     Writes the merged findings.json (+ suspicious-sites.json) and
     finding-proposals-applied.json (audit trail).
@@ -4806,9 +4866,7 @@ async def remediation_check(
 
     r, o = _resolve(repo, output_dir)
     p9 = o / "p9_remediation"
-    findings = _upstream(o, "p4_manual_review", "findings.json")
-    if not findings.get("findings"):
-        findings = _upstream(o, "p7_severity_triage", "triaged-findings.json")
+    findings = _load_findings_with_fallback(o)
     # doc 9.1: the delivered report.json findings[] are the canonical fix set;
     # the p4/p7 findings above only supply the source locus for it. (#1231)
     report = _upstream(o, "p8_reporting", "report.json")
@@ -4911,9 +4969,7 @@ async def remediation_review(
     r, o = _resolve(repo, output_dir)
     p9 = o / "p9_remediation"
     remediation = _upstream(o, "p9_remediation", "remediation.json")
-    findings = _upstream(o, "p4_manual_review", "findings.json")
-    if not findings.get("findings"):
-        findings = _upstream(o, "p7_severity_triage", "triaged-findings.json")
+    findings = _load_findings_with_fallback(o)
     triage = _upstream(o, "p7_severity_triage", "triaged-findings.json")
     if not triage:
         # `detect_incomplete_fix` has dedicated handling — and dedicated tests
@@ -4965,9 +5021,7 @@ async def remediation_finalize(
     p9 = o / "p9_remediation"
     remediation = _upstream(o, "p9_remediation", "remediation.json")
     review = _upstream(o, "p9_remediation", "remediation-review.json")
-    findings = _upstream(o, "p4_manual_review", "findings.json")
-    if not findings.get("findings"):
-        findings = _upstream(o, "p7_severity_triage", "triaged-findings.json")
+    findings = _load_findings_with_fallback(o)
     scope = _upstream(o, "p0_scoping", "scope.json")
     rootcause_verdicts = _upstream(o, "p9_remediation", "rootcause-verdicts.json")
     # `status_overrides` is the sole manual lever of the manual tier, and the
@@ -5355,6 +5409,12 @@ def read_artifact(artifact: str) -> str:
     Prefers the path the producing tool actually wrote this session, so the URI
     a terse return handed back always resolves to that file rather than to
     whatever sits under the server's start-up resource root. (#2642, #2738)
+
+    That per-filename cache only covers artifacts a *tool* wrote, so anything
+    `run_pipeline` or the CLI produced still resolved under the start-up root —
+    `audit-output` relative to the server's own cwd under the shipped
+    `.mcp.json` — and 404'd for every target outside it. Fall back to the output
+    root the session is actually writing under before giving up. (#2378)
     """
     written = _ARTIFACT_PATHS.get(artifact)
     if written is not None and written.exists():
@@ -5366,6 +5426,10 @@ def read_artifact(artifact: str) -> str:
     phase_dir = entry[0]
     filename = entry[2] if len(entry) > 2 else artifact
     path = _get_resource_root() / phase_dir / filename
+    if not path.exists() and _last_output_root is not None:
+        alt = _last_output_root / phase_dir / filename
+        if alt.exists():
+            return alt.read_text()
     if not path.exists():
         return json.dumps({"error": f"artifact not found: {path}"})
     return path.read_text()
@@ -6241,9 +6305,24 @@ async def set_phase(phase: str, ctx: Context | None = None) -> dict:
     or ``p3-scan`` for all of them), ``core``, or ``all`` to ungate. The always-on
     ``core`` utilities and these control tools stay visible in every phase. No
     capability is removed — switching phases re-exposes the others. The client is
-    notified of the change (tools/list_changed)."""
+    notified of the change (tools/list_changed).
+
+    An unknown selector is **rejected**, leaving the active groups untouched: it
+    used to be accepted verbatim, and since only matching groups survive gating,
+    a typo or a plausible-but-wrong id (``P4``, ``p4-review``, ``4``) silently
+    collapsed the surface to the always-on core tools while reporting success —
+    the agent then reads "this phase has no tools" and skips it. (#2440)"""
     global _active_groups
-    _active_groups = mcp_phases.parse_phase_selector(phase)
+    requested, unknown = _resolve_phase_selector(phase)
+    if unknown:
+        return {
+            "error": f"unknown phase group(s): {', '.join(unknown)}",
+            "unknownGroups": unknown,
+            "knownGroups": sorted(_known_groups()),
+            "activeGroups": sorted(_active_groups) if _active_groups else "all",
+            "visibleToolCount": len(mcp._tool_manager._tools),
+        }
+    _active_groups = requested
     _apply_gating()
     if ctx is not None:
         try:
@@ -6278,6 +6357,42 @@ _GROUP_MAP: dict[str, str] = mcp_phases.build_group_map(_ALL_TOOLS)
 _active_groups: set[str] | None = None
 
 
+def _known_groups() -> set[str]:
+    """Every group id a selector may name, including the ``p3-scan`` umbrella.
+
+    Derived from the live registry rather than a hand-kept list, so a new tool
+    (or a new p3 scanner sub-group) is selectable the moment it registers. (#2440)
+    """
+    groups = set(_GROUP_MAP.values()) | set(mcp_phases.ALWAYS_ON_GROUPS)
+    if any(g.startswith("p3-scan:") for g in groups):
+        # `active_tool_names` treats a bare "p3-scan" as every sub-group.
+        groups.add("p3-scan")
+    return groups
+
+
+def _resolve_phase_selector(raw: str | None) -> tuple[set[str] | None, list[str]]:
+    """Parse *raw* into ``(groups, unknown_tokens)``.
+
+    ``groups`` is ``None`` for the ungated full surface. Tokens are matched
+    case-insensitively, so ``P4`` selects ``p4`` instead of silently matching
+    nothing; anything that resolves to no group is returned in
+    ``unknown_tokens`` for the caller to reject or warn about. (#2440)
+    """
+    tokens = mcp_phases.parse_phase_selector(raw)
+    if tokens is None:
+        return None, []
+    by_lower = {g.lower(): g for g in _known_groups()}
+    resolved: set[str] = set()
+    unknown: list[str] = []
+    for token in sorted(tokens):
+        group = by_lower.get(token.lower())
+        if group is None:
+            unknown.append(token)
+        else:
+            resolved.add(group)
+    return resolved, unknown
+
+
 def _apply_gating() -> None:
     """Set the live tool registry to the active groups' tools (or all)."""
     if _active_groups is None:
@@ -6310,8 +6425,19 @@ def main() -> None:
             _terse = True
 
     # Opt-in phase gating: narrow the exposed tools to the selected phase(s).
-    # Unset / "all" leaves the full surface exposed (unchanged behaviour).
-    _active_groups = mcp_phases.parse_phase_selector(phase_selector)
+    # Unset / "all" leaves the full surface exposed (unchanged behaviour). An
+    # unknown token is dropped with a warning rather than silently collapsing
+    # the surface to the core tools for the whole session; if nothing valid is
+    # left, stay ungated — a startup typo must not read as "this server has 13
+    # tools". (#2440)
+    _active_groups, unknown = _resolve_phase_selector(phase_selector)
+    if unknown:
+        print(
+            f"audit-core-mcp: ignoring unknown phase group(s): {', '.join(unknown)} "
+            f"(known: {', '.join(sorted(_known_groups()))})",
+            file=sys.stderr,
+        )
+        _active_groups = _active_groups or None
     _apply_gating()
 
     mcp.run()

@@ -820,3 +820,223 @@ def test_list_artifacts_tool(tmp_path: Path) -> None:
         assert first["uri"].startswith("audit://")
     finally:
         mod._resource_root = old
+
+
+# ── p4 MCP shell defects (#2378 / #2380 / #2382 / #2433 / #2437 / #2440) ─────
+
+
+@pytest.fixture
+def server_gating_reset():
+    """Restore the full tool surface after a test that calls ``set_phase``."""
+    import audit_core.mcp_server as mod
+
+    yield mod
+    mod._active_groups = None
+    mod._apply_gating()
+
+
+def test_read_artifact_resolves_under_the_sessions_actual_output_root(
+    tmp_path: Path,
+) -> None:
+    # `read_artifact` only knew the start-up resource root (`audit-output`
+    # relative to the server's own cwd under the shipped .mcp.json) plus a cache
+    # of files a *tool* wrote, so an artifact `run_pipeline` or the CLI produced
+    # under `<repo>/audit-output` returned "artifact not found" for every target
+    # outside that cwd — the terse workflow's "read the full artifact via its
+    # resource" is then dead for the whole upstream half of the audit. (#2378)
+    import audit_core.mcp_server as mod
+
+    repo = tmp_path / "target"
+    repo.mkdir()
+    scope = {"scope": {"nsloc": 42}}
+    _write(repo / "audit-output" / "p0_scoping" / "scope.json", json.dumps(scope))
+
+    old_root, old_last = mod._resource_root, mod._last_output_root
+    old_paths = dict(mod._ARTIFACT_PATHS)
+    try:
+        mod._resource_root = tmp_path / "elsewhere"
+        mod._ARTIFACT_PATHS.clear()
+        mod._last_output_root = None
+        assert "not found" in json.loads(read_artifact("scope.json"))["error"]
+        # A tool run against this repo teaches the server where the audit lives.
+        asyncio.run(_write_and_return(
+            repo / "audit-output" / "p4_manual_review" / "findings.json",
+            {"findings": [], "notes": ""},
+        ))
+        assert json.loads(read_artifact("scope.json")) == scope
+    finally:
+        mod._resource_root, mod._last_output_root = old_root, old_last
+        mod._ARTIFACT_PATHS.clear()
+        mod._ARTIFACT_PATHS.update(old_paths)
+
+
+def test_terse_artifact_hint_is_an_absolute_path(tmp_path: Path) -> None:
+    # The terse envelope's `artifact` was a rootless `<phase-dir>/<name>`
+    # fragment, which an agent auditing a repo outside the server's cwd can
+    # neither open nor reconstruct — the other terse call sites already hand
+    # back an absolute path. (#2378)
+    import audit_core.mcp_server as mod
+
+    path = tmp_path / "audit-output" / "p4_manual_review" / "findings.json"
+    old_terse = mod._terse
+    try:
+        mod._terse = True
+        result = asyncio.run(_write_and_return(path, {"findings": [], "notes": ""}))
+    finally:
+        mod._terse = old_terse
+    assert result["artifact"] == str(path)
+    assert result["resource"] == "audit://findings.json"
+
+
+def test_add_finding_does_not_truncate_findings_json_in_place(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # `manual_findings._save` persists findings.json with temp+fsync+os.replace
+    # precisely because it is the auditor's work product; the 4C shell then read
+    # it back and wrote the same bytes out with `Path.write_text`, downgrading
+    # that to a truncating in-place write. A crash in the window leaves an empty
+    # findings.json, which reads as "no findings". (#2380)
+    import audit_core.mcp_server as mod
+
+    p4 = tmp_path / "audit-output" / "p4_manual_review"
+    _write(p4 / "findings.json", json.dumps(
+        {"findings": [{"id": "F-001", "title": "T", "lineage": ["p3"]}],
+         "notes": "", "auditor": "alice"}))
+
+    truncated: list[str] = []
+    original = Path.write_text
+
+    def _spy(self: Path, *args: object, **kwargs: object) -> int:
+        truncated.append(self.name)
+        return original(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "write_text", _spy)
+    asyncio.run(mod.add_finding(
+        repo=str(tmp_path), title="T2", severity="low", description="d2"))
+    monkeypatch.undo()
+
+    assert "findings.json" not in truncated, (
+        f"findings.json was re-written in place: {truncated}")
+    data = json.loads((p4 / "findings.json").read_text())
+    assert data["auditor"] == "alice"
+    assert len(data["findings"]) == 2
+
+
+def test_test_workspace_threads_p4_suspicious_sites_into_fuzz_targets(
+    tmp_path: Path,
+) -> None:
+    # The MCP test_workspace never loaded p4_manual_review/suspicious-sites.json,
+    # so the S4_2 → S5 edge was cut: every unconfirmed site manual review could
+    # not settle was dropped and the 5B.2 campaign ran with an empty target
+    # list — a clean-looking fuzz run over nothing. The CLI twin passes them from
+    # the identical artifacts. (#2382)
+    import audit_core.mcp_server as mod
+
+    _write(tmp_path / "src" / "Vault.sol",
+           "contract Vault { function withdraw() external {} }")
+    _write(tmp_path / "audit-output" / "p4_manual_review" / "suspicious-sites.json",
+           json.dumps({"sites": [{"file": "src/Vault.sol", "function": "withdraw",
+                                  "reason": "unsettled"}]}))
+
+    old_terse = mod._terse
+    try:
+        mod._terse = False
+        data = asyncio.run(mod.test_workspace(repo=str(tmp_path), skip_tools=True))
+    finally:
+        mod._terse = old_terse
+    targets = [t for c in data["fuzzCampaigns"] for t in c.get("targets", [])]
+    assert "src/Vault.sol" in targets, f"suspicious site dropped: {data['fuzzCampaigns']}"
+
+
+def test_apply_finding_proposals_accepts_the_documented_proposal_shapes(
+    tmp_path: Path,
+) -> None:
+    # `proposals` was typed `list`, so pydantic rejected a bare proposal object
+    # and the `{"proposals": [...]}` wrapper with a ToolError before
+    # `_normalise_proposals` — which handles all three shapes plus the
+    # "nothing found" sentinel — ever ran. The tolerance was reachable only from
+    # the CLI. (#1924, #2433)
+    for name, payload, expected in (
+        ("bare-dict", {"title": "Reentrancy", "description": "d",
+                       "file": "V.sol", "line": 3}, 1),
+        ("wrapper", {"proposals": [{"title": "Rounding", "description": "d"}]}, 1),
+        ("bare-list", [{"title": "Oracle", "description": "d"}], 1),
+        # A dict with no title and no description is a "nothing found" sentinel,
+        # not a finding — it must not materialise as a blank proposed finding.
+        ("sentinel", {"lane": "access-control", "notes": "nothing found"}, 0),
+    ):
+        repo = tmp_path / name
+        repo.mkdir()
+        data = _call_tool("apply_finding_proposals",
+                          {"repo": str(repo), "proposals": payload})
+        assert "error" not in data, f"{name}: {data}"
+        assert data["addedCount"] == expected, f"{name}: {data}"
+
+
+def test_phase9_findings_fallback_is_content_based(tmp_path: Path) -> None:
+    # A p4 findings.json that exists but holds no findings is an *empty* fix
+    # set, not a missing one — `apply_finding_proposals([])` writes exactly that
+    # shape. Falling back to p7 only on absence (what the CLI's first-existing-
+    # path loader does) makes the same audit-output yield a different
+    # remediation verdict per entrypoint, so the rule lives in one named
+    # helper. (#2437)
+    from audit_core.mcp_server import _load_findings_with_fallback
+
+    out = tmp_path / "audit-output"
+    _write(out / "p4_manual_review" / "findings.json",
+           json.dumps({"findings": [], "notes": ""}))
+    _write(out / "p7_severity_triage" / "triaged-findings.json",
+           json.dumps({"findings": [{"id": "F-1", "title": "real bug"}]}))
+    assert [f["id"] for f in _load_findings_with_fallback(out)["findings"]] == ["F-1"]
+
+    # A p4 file with real findings still wins over p7.
+    _write(out / "p4_manual_review" / "findings.json",
+           json.dumps({"findings": [{"id": "F-9", "title": "manual"}], "notes": ""}))
+    assert [f["id"] for f in _load_findings_with_fallback(out)["findings"]] == ["F-9"]
+
+
+def test_set_phase_rejects_an_unknown_selector(server_gating_reset: object) -> None:
+    # set_phase accepted any token verbatim and gating keeps only matching
+    # groups, so a typo or a plausible-but-wrong id ('p4-review', '4') collapsed
+    # the surface to the always-on core tools while reporting success — the
+    # agent then reads "this phase has no tools" and skips the phase. (#2440)
+    import audit_core.mcp_server as mod
+
+    ok = asyncio.run(mod.set_phase("p4"))
+    assert ok["activeGroups"] == ["p4"]
+    gated_count = ok["visibleToolCount"]
+
+    for bogus in ("p4-review", "4", "p11"):
+        res = asyncio.run(mod.set_phase(bogus))
+        assert res["unknownGroups"] == [bogus], res
+        assert "error" in res
+        assert "p4" in res["knownGroups"]
+        # The active surface is left exactly as it was.
+        assert res["activeGroups"] == ["p4"]
+        assert res["visibleToolCount"] == gated_count
+        assert mod._active_groups == {"p4"}
+
+
+def test_set_phase_case_normalises_a_phase_selector(
+    server_gating_reset: object,
+) -> None:
+    # 'P4' matched no group at all, so it silently hid every phase-4 tool. (#2440)
+    import audit_core.mcp_server as mod
+
+    expected = asyncio.run(mod.set_phase("p4"))["visibleToolCount"]
+    upper = asyncio.run(mod.set_phase("P4"))
+    assert upper["activeGroups"] == ["p4"]
+    assert upper["visibleToolCount"] == expected
+
+
+def test_startup_phase_selector_drops_unknown_tokens(capsys: object) -> None:
+    # The same silent collapse via --phase / AUDIT_CORE_MCP_PHASES would last
+    # the whole session; an unknown token must be reported, not obeyed. (#2440)
+    from audit_core.mcp_server import _resolve_phase_selector
+
+    assert _resolve_phase_selector(None) == (None, [])
+    assert _resolve_phase_selector("all") == (None, [])
+    assert _resolve_phase_selector("p1,p2") == ({"p1", "p2"}, [])
+    assert _resolve_phase_selector("p3-scan") == ({"p3-scan"}, [])
+    assert _resolve_phase_selector("p3-scan:erc") == ({"p3-scan:erc"}, [])
+    assert _resolve_phase_selector("p2,nope") == ({"p2"}, ["nope"])

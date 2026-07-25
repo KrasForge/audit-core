@@ -17,6 +17,7 @@ import pytest
 from audit_core.cli import (
     _load_json,
     _merge_fingerprint,
+    _merge_threat_model,
     _p0_load,
     _subparser_action,
     build_parser,
@@ -453,3 +454,403 @@ def test_scope_signoff_malformed_lever_json_degrades(tmp_path: Path) -> None:
     assert json.loads(
         (p0 / "scope-signoff.json").read_text())["agreedInScope"] == [
             "src/Vault.sol"]
+
+
+# ── Phase 4 CLI: proposals intake, degradation and the .md siblings ────────
+
+
+def _p4_repo(tmp_path: Path) -> Path:
+    """A minimal target repo with one in-scope contract."""
+    (tmp_path / "src").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "src" / "Vault.sol").write_text("contract Vault {}\n")
+    return tmp_path
+
+
+def test_finding_proposals_apply_rejects_a_missing_proposals_file(
+    tmp_path: Path,
+) -> None:
+    # --proposals is a required input with no fallback path, but it was read via
+    # the optional-artifact loader, which returns {} for a path that does not
+    # exist. A mistyped path was therefore indistinguishable from an empty batch:
+    # the command printed a zeroed result and exited 0 while the agent's whole
+    # batch of proposed findings was dropped on the floor. (#2369)
+    repo = _p4_repo(tmp_path)
+    r = _run("finding-proposals-apply", str(repo),
+             "--proposals", str(tmp_path / "typo.json"),
+             "--output-dir", str(tmp_path / "out"), cwd=tmp_path)
+    assert r.returncode == 1, r.stdout
+    assert "proposals file not found" in r.stderr
+    assert not (tmp_path / "out").exists()
+
+
+def test_finding_proposals_apply_reads_the_documented_list_payload(
+    tmp_path: Path,
+) -> None:
+    # The same optional-artifact loader also discards any payload that is not an
+    # object — and the documented --proposals format is a bare *list*. A
+    # correctly formed proposals file warned "is a list, not an object" and
+    # applied nothing, so the agent's findings never reached findings.json while
+    # the command still reported success. (#2369)
+    repo = _p4_repo(tmp_path)
+    out = tmp_path / "out"
+    proposals = tmp_path / "proposals.json"
+    proposals.write_text(json.dumps([
+        {"title": "Unchecked transfer", "file": "src/Vault.sol", "line": 7,
+         "description": "return value ignored", "severity": "medium"},
+    ]))
+    r = _run("finding-proposals-apply", str(repo), "--proposals", str(proposals),
+             "--output-dir", str(out), cwd=tmp_path)
+    assert r.returncode == 0, r.stderr
+    findings = json.loads((out / "p4_manual_review" / "findings.json").read_text())
+    assert [f["title"] for f in findings["findings"]] == ["Unchecked transfer"]
+
+
+def test_finding_proposals_apply_rejects_an_unreadable_proposals_file(
+    tmp_path: Path,
+) -> None:
+    # A truncated proposals file must fail loudly too — silently applying zero
+    # proposals is the same lost-batch failure as a missing path. (#2369)
+    repo = _p4_repo(tmp_path)
+    proposals = tmp_path / "proposals.json"
+    proposals.write_text("{not json")
+    r = _run("finding-proposals-apply", str(repo), "--proposals", str(proposals),
+             "--output-dir", str(tmp_path / "out"), cwd=tmp_path)
+    assert r.returncode == 1, r.stdout
+    assert "cannot read finding proposals" in r.stderr
+
+
+def test_review_prep_degrades_on_a_corrupt_upstream_artifact(
+    tmp_path: Path,
+) -> None:
+    # review-prep was the only Phase-4 handler reading its seven upstreams with a
+    # bare json.load, so a truncated fingerprint.json aborted the command with an
+    # uncaught JSONDecodeError and wrote no p4 output at all — while the
+    # identical MCP tool degraded and completed. An auditor with one hand-edited
+    # artefact lost the whole phase instead of one input. (#2423)
+    repo = _p4_repo(tmp_path)
+    out = tmp_path / "out"
+    (out / "p1_fingerprinting").mkdir(parents=True)
+    (out / "p1_fingerprinting" / "fingerprint.json").write_text("{bad json")
+    r = _run("review-prep", str(repo), "--skip-tools", "--output-dir", str(out),
+             cwd=tmp_path)
+    assert r.returncode == 0, r.stderr
+    assert "warning: failed to read fingerprint.json" in r.stderr
+    assert (out / "p4_manual_review" / "review-prep.json").is_file()
+
+
+def test_review_workspace_defines_the_overrides_its_handler_reads() -> None:
+    # _cmd_review_workspace has always read fingerprint / graph_analysis /
+    # code_scan override slots that the parser never defined, so they were
+    # permanently None: dead wiring, and only the MCP twin could override the
+    # fingerprint that drives the Soroban review path. (#2476)
+    action = _subparser_action(build_parser())
+    opts = {a.dest for a in action.choices["review-workspace"]._actions}
+    assert {"fingerprint", "graph_analysis", "code_scan"} <= opts
+
+
+def test_p4_commands_with_renderers_accept_a_local_markdown_flag() -> None:
+    # review-prep, review-workspace and the four 4C collectors all have
+    # registered renderers, but none of their parsers declared --markdown, so
+    # `review-prep . --markdown` was an argparse error and the .md sibling was
+    # unreachable from that position while the MCP twins rendered it. (#2425)
+    action = _subparser_action(build_parser())
+    for name in (
+        "review-prep", "review-workspace", "add-finding", "add-suspicious-site",
+        "promote-candidate", "add-untested-invariant",
+    ):
+        opts = {a.dest for a in action.choices[name]._actions}
+        assert "markdown_local" in opts, name
+
+
+def test_add_finding_writes_its_markdown_sibling(tmp_path: Path) -> None:
+    # The 4C collectors called the emitter with no markdown= argument at all, so
+    # findings.md could not be produced by either spelling of the flag. (#2425)
+    repo = _p4_repo(tmp_path)
+    out = tmp_path / "out"
+    r = _run("add-finding", str(repo), "--title", "Unchecked transfer",
+             "--severity", "medium", "--description", "return value ignored",
+             "--markdown", "--output-dir", str(out), cwd=tmp_path)
+    assert r.returncode == 0, r.stderr
+    assert (out / "p4_manual_review" / "findings.md").is_file()
+
+
+def test_add_finding_leaves_the_atomic_write_intact(tmp_path: Path) -> None:
+    # `manual_findings._save` persists findings.json with temp+fsync+os.replace
+    # precisely because it is the auditor's work product; the shell then
+    # re-serialised the same payload over it with a truncating write_text,
+    # voiding that guarantee — a crash in that window leaves an empty
+    # findings.json, which reads as "no findings". The shell must print and
+    # render on top of the atomic write, not repeat it. (#2373)
+    repo = _p4_repo(tmp_path)
+    out = tmp_path / "out"
+    p4 = out / "p4_manual_review"
+    p4.mkdir(parents=True)
+    (p4 / "findings.json").write_text(json.dumps({
+        "meta": {"phase": "p4"},
+        "findings": [{"id": "F-001", "title": "First",
+                      "lineage": [{"phase": "p4", "event": "confirmed"}]}],
+        "notes": "",
+    }))
+    r = _run("add-finding", str(repo), "--title", "Second", "--severity", "low",
+             "--description", "x", "--output-dir", str(out), cwd=tmp_path)
+    assert r.returncode == 0, r.stderr
+    text = (p4 / "findings.json").read_text()
+    data = json.loads(text)
+    # _save's byte-for-byte output, untouched by the shell.
+    assert text == json.dumps(data, indent=2) + "\n"
+    # …and the key-preserving upsert it made still stands.
+    assert data["meta"] == {"phase": "p4"}
+    assert data["findings"][0]["lineage"] == [{"phase": "p4", "event": "confirmed"}]
+
+
+def test_surface_sweep_rejects_the_markdown_flag_it_cannot_honour() -> None:
+    # surface-sweep.json has no entry in render._RENDERERS (deliberately — the
+    # expected set in test_render.py pins that), so `--markdown` exited 0 and
+    # wrote no sibling and no warning: indistinguishable from "the .md is
+    # there". Rejecting the flag tells the operator the view does not exist.
+    # (#2477)
+    from audit_core.render import _RENDERERS
+
+    assert "surface-sweep.json" not in _RENDERERS
+    action = _subparser_action(build_parser())
+    opts = {a.dest for a in action.choices["surface-sweep"]._actions}
+    assert "markdown_local" not in opts
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["surface-sweep", ".", "--markdown"])
+
+
+# ── Phase 2 CLI regressions ───────────────────────────────────────────────
+
+def _p2_lz_repo(tmp_path: Path) -> Path:
+    """A LayerZero-style OApp: peers, ordered nonce, compose hook, config setters."""
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "OApp.sol").write_text(
+        "// SPDX-License-Identifier: MIT\n"
+        "pragma solidity ^0.8.20;\n"
+        "contract OApp {\n"
+        "    mapping(uint32 => bytes32) public peers;\n"
+        "    mapping(uint32 => mapping(bytes32 => uint64)) public inboundNonce;\n"
+        "    function setPeer(uint32 eid, bytes32 p) external { peers[eid] = p; }\n"
+        "    function setSendLibrary(uint32 eid, address lib) external { }\n"
+        "    function setReceiveLibrary(uint32 eid, address lib) external { }\n"
+        "    function setConfig(uint32 eid, bytes calldata c) external { }\n"
+        "    function setDelegate(address d) external { }\n"
+        "    function lzReceive(uint32 srcEid, bytes32 sender, uint64 nonce,\n"
+        "                       bytes calldata payload) external {\n"
+        "        require(peers[srcEid] == sender, \"peer\");\n"
+        "        require(nonce == inboundNonce[srcEid][sender] + 1, \"nonce\");\n"
+        "        inboundNonce[srcEid][sender] = nonce;\n"
+        "        (address to, uint256 amt) = abi.decode(payload, (address, uint256));\n"
+        "        lzCompose(to, amt);\n"
+        "    }\n"
+        "    function lzCompose(address to, uint256 amt) internal { }\n"
+        "    function send(uint32 dst, bytes calldata p) external payable {\n"
+        "        bytes memory e = abi.encode(msg.sender, p);\n"
+        "    }\n"
+        "}\n"
+    )
+    return repo
+
+
+# ── #2505: a producer that does not own a key must not erase it ───────────
+
+def test_threat_model_merge_keeps_external_state_dependencies() -> None:
+    # Every p2 producer returns a whole ThreatModel, so `to_dict()` re-emits the
+    # dataclass default for fields it never computes. Blanket-updating with that
+    # dict let `threat-tooling` (2.1.4) reset the externalStateDependencies that
+    # `environment-audit` (2.1.3) had just written — the shipped threat model
+    # then claimed zero external state dependencies, so boundary-analysis and
+    # the renderer saw nothing. (#2505)
+    existing = {"externalStateDependencies": [{"name": "chainlink-feed"}],
+                "trustBoundaries": [{"name": "owner"}]}
+    produced = {"externalStateDependencies": [], "toolPlan": ["slither"]}
+    out = _merge_threat_model(existing, produced)
+    assert out["externalStateDependencies"] == [{"name": "chainlink-feed"}]
+    assert out["toolPlan"] == ["slither"]     # the producer's own key still wins
+
+
+def test_threat_model_merge_lets_a_real_value_replace_the_prior_one() -> None:
+    # The guard only restores when the producer emitted nothing; a producer that
+    # actually computed the key must still be able to update it. (#2505)
+    existing = {"externalStateDependencies": [{"name": "old"}]}
+    produced = {"externalStateDependencies": [{"name": "new"}]}
+    assert _merge_threat_model(existing, produced)["externalStateDependencies"] == [
+        {"name": "new"}]
+
+
+def test_threat_tooling_does_not_wipe_external_state_dependencies(
+    tmp_path: Path,
+) -> None:
+    # End to end over the canonical p2 order: the step that runs straight after
+    # environment-audit used to ship threat-model.json with
+    # externalStateDependencies == []. (#2505)
+    repo = _p2_lz_repo(tmp_path)
+    out = tmp_path / "out"
+    (out / "p2_threat_modeling").mkdir(parents=True)
+    (out / "p2_threat_modeling" / "threat-model.json").write_text(json.dumps({
+        "protocol": "demo",
+        "externalStateDependencies": [{"name": "chainlink-feed", "kind": "oracle"}],
+        "trustBoundaries": [],
+    }))
+    r = _run("threat-tooling", str(repo), "--output-dir", str(out),
+             "--skip-tools", cwd=tmp_path)
+    assert r.returncode == 0, r.stderr
+    tm = json.loads((out / "p2_threat_modeling" / "threat-model.json").read_text())
+    assert tm["externalStateDependencies"] == [
+        {"name": "chainlink-feed", "kind": "oracle"}]
+
+
+# ── #2498: --input config surfaces were parsed into nothing ───────────────
+
+def test_config_interaction_honours_input_file_surfaces(tmp_path: Path) -> None:
+    # `_cmd_config_interaction` built `surfaces=[]` unconditionally in the
+    # --input branch, so every surface the operator described was discarded and
+    # the 2.7 analysis ran on nothing: config-interactions.json shipped empty
+    # surfaces, no suspicious transitions and only the generic scenario, with no
+    # error and no validationErrors entry — exit 0 on a silently empty
+    # artefact. (#2498)
+    repo = _p2_lz_repo(tmp_path)
+    inp = tmp_path / "in.json"
+    inp.write_text(json.dumps({
+        "protocol": "layerzero", "eras": ["v1", "v2"],
+        "surfaces": [{"name": "defaultSendLib", "module": "Endpoint",
+                      "setter": "relayer", "setterRole": "relayer",
+                      "defaultValue": "UlnV2", "overrideValue": "UlnV3"}],
+    }))
+    out = tmp_path / "out"
+    r = _run("config-interaction", str(repo), "--input", str(inp),
+             "--output-dir", str(out), "--format", "json", cwd=tmp_path)
+    assert r.returncode == 0, r.stderr
+    d = json.loads((out / "p2_threat_modeling" / "config-interactions.json").read_text())
+    assert [s["name"] for s in d["surfaces"]] == ["defaultSendLib"]
+    # The scenarios the empty input silently dropped.
+    ids = {s.get("id") for s in d["scenarios"]}
+    assert "untrusted-setter-defaultSendLib" in ids
+    assert "library-deregistration" in ids
+    assert "fallback-unintended-default" in ids
+    # …and the v1→v2 era transition.
+    assert d["suspiciousTransitions"]
+
+
+def test_config_interaction_input_tolerates_unknown_surface_keys(
+    tmp_path: Path,
+) -> None:
+    # A hand-written --input file is operator prose, not a schema-checked
+    # artefact: an unknown key must degrade to "not supplied", never abort the
+    # phase with a TypeError. (#2498)
+    repo = _p2_lz_repo(tmp_path)
+    inp = tmp_path / "in.json"
+    inp.write_text(json.dumps({
+        "protocol": "layerzero",
+        "surfaces": [{"name": "defaultSendLib", "typo": "ignored"}],
+    }))
+    out = tmp_path / "out"
+    r = _run("config-interaction", str(repo), "--input", str(inp),
+             "--output-dir", str(out), "--format", "json", cwd=tmp_path)
+    assert r.returncode == 0, r.stderr
+    d = json.loads((out / "p2_threat_modeling" / "config-interactions.json").read_text())
+    assert [s["name"] for s in d["surfaces"]] == ["defaultSendLib"]
+
+
+# ── #2538: the 2.6/2.7/2.8 CLI handlers skipped the MCP twins' auto-scan ──
+
+def test_p2_cross_chain_clis_match_their_mcp_twins(tmp_path: Path) -> None:
+    # The CLI built its input purely from flags while the MCP twin auto-scanned
+    # the repo first, so the same target produced a different analysis and a
+    # differently shaped artefact depending on the entrypoint — the CLI missed
+    # auto-detected OApp feature flags (and with them a critical hostile-OApp
+    # scenario), and wrote no codeScan block at all. (#2538)
+    import asyncio
+
+    from audit_core import mcp_server
+
+    repo = _p2_lz_repo(tmp_path)
+    cli_out, mcp_out = tmp_path / "cli", tmp_path / "mcp"
+    pairs = (
+        ("message-lifecycle", mcp_server.message_lifecycle_analysis,
+         "message-lifecycle.json"),
+        ("config-interaction", mcp_server.config_interaction_analysis,
+         "config-interactions.json"),
+        ("oapp-integration-misuse", mcp_server.oapp_integration_misuse_analysis,
+         "oapp-integration-misuse.json"),
+    )
+    for name, tool, artefact in pairs:
+        r = _run(name, str(repo), "--protocol", "layerzero",
+                 "--output-dir", str(cli_out), "--format", "json", cwd=tmp_path)
+        assert r.returncode == 0, r.stderr
+        asyncio.run(getattr(tool, "fn", tool)(
+            repo=str(repo), protocol="layerzero", output_dir=str(mcp_out)))
+        a = json.loads((cli_out / "p2_threat_modeling" / artefact).read_text())
+        b = json.loads((mcp_out / "p2_threat_modeling" / artefact).read_text())
+        assert "codeScan" in a, name
+        assert a == b, name
+
+
+def test_message_lifecycle_cli_sets_payload_hash_semantics(tmp_path: Path) -> None:
+    # payloadHashSemantics has no CLI flag and was never populated, so the
+    # encoding-driven replay classes stayed dormant on the CLI path. (#2538)
+    repo = _p2_lz_repo(tmp_path)
+    out = tmp_path / "out"
+    r = _run("message-lifecycle", str(repo), "--protocol", "layerzero",
+             "--output-dir", str(out), "--format", "json", cwd=tmp_path)
+    assert r.returncode == 0, r.stderr
+    d = json.loads((out / "p2_threat_modeling" / "message-lifecycle.json").read_text())
+    assert d["codeScan"]["messagePatterns"]
+    assert any(h["pattern"] == "encode" for h in d["codeScan"]["messagePatterns"])
+
+
+def test_oapp_cli_auto_detects_the_feature_flags(tmp_path: Path) -> None:
+    # With no scan the CLI saw every OApp feature as absent, so the hostile-OApp
+    # scenarios that need an ordered nonce / trusted peer / compose hook were
+    # never generated and the run under-reported its risk summary. (#2538)
+    repo = _p2_lz_repo(tmp_path)
+    out = tmp_path / "out"
+    r = _run("oapp-integration-misuse", str(repo), "--protocol", "layerzero",
+             "--output-dir", str(out), "--format", "json", cwd=tmp_path)
+    assert r.returncode == 0, r.stderr
+    d = json.loads(
+        (out / "p2_threat_modeling" / "oapp-integration-misuse.json").read_text())
+    assert d["scenarios"], "auto-detected features must drive scenarios"
+    assert "critical" in d["riskSummary"]
+    assert {h["feature"] for h in d["codeScan"]["oappFeatures"]}
+
+
+# ── #2539 / #2554: the documented MCP spellings must resolve on the CLI ───
+
+def test_p2_subcommands_resolve_under_their_mcp_names() -> None:
+    # docs/mcp-reference.md and docs/contributing.md promise "MCP names
+    # snake-cased, CLI names dash-cased", but six p2 subcommands were registered
+    # only under a shortened name: an agent following the documented rule — or
+    # the p2 checklist, which lists MCP tool names — hit argparse "invalid
+    # choice" for a capability that exists. (#2539, #2554)
+    names = set(_subparser_action(build_parser(include_packs=False)).choices)
+    for documented in (
+        "config-interaction-analysis",
+        "message-lifecycle-analysis",
+        "oapp-integration-misuse-analysis",
+        "assumption-liveness-analysis",
+        "scenario-harness-generator",
+        "vm-semantic-diff",
+    ):
+        assert documented in names, documented
+
+
+def test_mcp_alias_dispatches_to_the_same_handler() -> None:
+    # An alias that parses but routes elsewhere would be worse than the error.
+    # (#2539, #2554)
+    parser = build_parser(include_packs=False)
+    for short, alias in (
+        ("config-interaction", "config-interaction-analysis"),
+        ("message-lifecycle", "message-lifecycle-analysis"),
+        ("oapp-integration-misuse", "oapp-integration-misuse-analysis"),
+        ("assumption-liveness", "assumption-liveness-analysis"),
+        ("scenario-harness", "scenario-harness-generator"),
+    ):
+        assert (parser.parse_args([short, "."]).func
+                is parser.parse_args([alias, "."]).func), alias
+    assert (parser.parse_args(
+        ["vm-diff", ".", "--source-chain", "evm", "--dest-chain", "solana"]).func
+        is parser.parse_args(
+        ["vm-semantic-diff", ".", "--source-chain", "evm",
+         "--dest-chain", "solana"]).func)

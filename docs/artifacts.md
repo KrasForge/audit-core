@@ -84,7 +84,9 @@ nSLOC-driven hour/coverage budget for a formal engagement.
 | `coverageGate` | `str` | Pass/fail vs window |
 | `levers` | `list[str]` | Scope-cut options |
 
-*(+9 more; see `models.py`)*
+*(+6 more; see `models.py`: `baselineNslocPerDay`, `overheadFraction`, `windowDays`,
+`windowBusinessDays`, `usableCapacityDays`, `notes` — the window/capacity trio is what
+`coverageGate` is decided against)*
 
 ### `sbom.json` — `Sbom`
 Software bill of materials: lockfiles, dependency pins, compiler, matched advisories.

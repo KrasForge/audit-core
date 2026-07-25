@@ -441,13 +441,24 @@ _RS_SOURCE_DIRS = ("src", "contracts", "crates", "programs")
 _RS_PERSISTENT = re.compile(r"\.persistent\(\)")
 _RS_TEMPORARY = re.compile(r"\.temporary\(\)")
 _RS_INSTANCE = re.compile(r"\.instance\(\)")
-_RS_STORAGE_GET = re.compile(r"\.get\s*[:<]")
-_RS_STORAGE_SET = re.compile(r"\.set\s*\(")
-_RS_STORAGE_HAS = re.compile(r"\.has\s*\(")
-_RS_STORAGE_REMOVE = re.compile(r"\.(remove|bump)\s*\(")
 _RS_STORAGE_EXTEND_TTL = re.compile(r"\.extend_ttl\s*\(")
 _RS_DATAKEY_ENUM = re.compile(
     r"enum\s+(\w+(?:Storage|Key)\w*)\s*\{"
+)
+
+# The durability/TTL surface the phase-1.7.2 docstring has always promised. The
+# patterns were compiled but never referenced — the usage scan was dropped when
+# the file-listing approach went away and only the DataKey enums survived — so a
+# Soroban audit reading this artifact got the ledger key *names* with nothing
+# about which of them are persistent, which expire, and where TTL is extended.
+# The generic `.get`/`.set`/`.has`/`.remove` patterns are gone rather than wired
+# up: bare method calls match any Rust receiver, so counting them would have
+# produced noise, not a storage picture. (#3253)
+_RS_DURABILITY = (
+    ("persistent", _RS_PERSISTENT),
+    ("temporary", _RS_TEMPORARY),
+    ("instance", _RS_INSTANCE),
+    ("extend_ttl", _RS_STORAGE_EXTEND_TTL),
 )
 
 
@@ -614,7 +625,10 @@ def _run_soroban_storage_viz(
 ) -> Visualizations:
     """Storage layout visualization for Soroban/Rust projects.
 
-    Scans for persistent/temporary/instance storage usage and DataKey enums.
+    Scans for DataKey enums (the ledger key set) and for persistent/temporary/
+    instance storage usage plus TTL extension (the durability picture), emitting
+    a Mermaid class diagram for the former and a per-file durability map for the
+    latter.
     """
     _log("soroban storage layout visualization")
 
@@ -638,6 +652,8 @@ def _run_soroban_storage_viz(
 
     # Collect DataKey enums only — drop the file-listing approach
     data_keys: dict[str, list[str]] = {}  # short_crate_name::EnumName -> [variants]
+    # kind -> {repo-relative file: call-site count}
+    durability: dict[str, dict[str, int]] = {k: {} for k, _ in _RS_DURABILITY}
 
     for fpath in rs_files:
         try:
@@ -648,6 +664,15 @@ def _run_soroban_storage_viz(
             rel = str(fpath.relative_to(repo))
         except ValueError:
             rel = fpath.name
+
+        # Count durability/TTL call sites on comment- and string-blanked source,
+        # so a `.persistent()` mentioned in a doc comment is not evidence of a
+        # persistent write. (#3253)
+        blanked = _blank_rs_comments(text)
+        for kind, pattern in _RS_DURABILITY:
+            hits = len(pattern.findall(blanked))
+            if hits:
+                durability[kind][rel] = durability[kind].get(rel, 0) + hits
 
         for m in _RS_DATAKEY_ENUM.finditer(text):
             enum_name = m.group(1)
@@ -692,6 +717,29 @@ def _run_soroban_storage_viz(
         ))
         _log("generated Mermaid storage diagram")
 
+    # Durability/TTL map — guarded on its own like the diagram: with no matches
+    # there is nothing to draw, and the raw summary below still records that the
+    # scan ran and found none ("empty" must stay distinguishable from "never
+    # ran"). (#3253)
+    if any(durability.values()):
+        dur_lines = ["# Soroban storage durability & TTL", ""]
+        for kind, _pattern in _RS_DURABILITY:
+            per_file = durability[kind]
+            dur_lines.append(f"## {kind} ({sum(per_file.values())} call site(s))")
+            for rel_path in sorted(per_file):
+                dur_lines.append(f"- {rel_path}: {per_file[rel_path]}")
+            dur_lines.append("")
+        dur_path = viz_dir / "soroban-storage-durability.md"
+        dur_path.write_text("\n".join(dur_lines))
+        storage_maps.append(StorageMapEntry(
+            tool="source-parse",
+            contract="soroban-storage-durability",
+            format="markdown",
+            # Relative to `viz_dir`, same as the diagram above. (#2903)
+            path=str(dur_path.relative_to(viz_dir)),
+        ))
+        _log("generated storage durability/TTL map")
+
     result = _preserve_existing(
         Visualizations(storageMaps=storage_maps), existing_viz,
     )
@@ -706,6 +754,10 @@ def _run_soroban_storage_viz(
     ]
     for key_path, variants in data_keys.items():
         lines.append(f"  {key_path}: {', '.join(variants)}")
+    lines.append("")
+    lines.append("Storage durability / TTL call sites:")
+    for kind, _pattern in _RS_DURABILITY:
+        lines.append(f"  {kind}: {sum(durability[kind].values())}")
     save_raw(output_dir, "storage-layout-viz", "\n".join(lines))
 
     _log("done")
@@ -793,10 +845,22 @@ def _slot_sort_key(slot: str) -> tuple[int, str]:
 # ── gap / ERC-7201 upgrade-safety helpers ─────────────────────────────────
 
 # solc encodes a `uint256[N]` gap as ``t_array(t_uint256)N_storage``; some tools
-# emit the plain ``uint256[N]`` form. Either way the array length is the number
-# of 32-byte slots the gap reserves (OZ gaps are always ``uint256[N]``).
-_GAP_ARRAY_RE = re.compile(r"\)(\d+)_(?:dyn_)?storage")
+# emit the plain ``uint256[N]`` form. N is the array *length* — the reserved slot
+# count only when the element occupies a full 32-byte word (see ``_gap_capacity``).
+# The length regex is anchored at the end: an unanchored search returned the
+# *first* ``)N_storage`` it found, which for a struct element
+# (``t_array(t_struct(Point)7_storage)50_storage``) is the struct's AST id — a
+# gap of 50 structs was measured as a 7-slot reservation. (#3177)
+_GAP_ARRAY_RE = re.compile(r"\)(\d+)_(?:dyn_)?storage$")
 _BRACKET_ARRAY_RE = re.compile(r"\[(\d+)\]")
+
+# The same two spellings, with the element type captured and with the length
+# isolated so it can be stripped for a type-identity comparison.
+_ARRAY_ELEM_RE = re.compile(r"^t_array\((?P<elem>.+)\)\d+_(?:dyn_)?storage$")
+_BRACKET_ELEM_RE = re.compile(r"^(?P<elem>[^\[\]]+)\[\d+\]$")
+_ARRAY_LEN_SUB_RE = re.compile(r"\)\d+(_(?:dyn_)?storage)")
+_INT_WIDTH_RE = re.compile(r"^(?:t_)?u?int(\d+)$")
+_BYTES_WIDTH_RE = re.compile(r"^(?:t_)?bytes([1-9]|[12]\d|3[0-2])$")
 
 # Declared storage variables live on small sequential slots; the compiler places
 # ERC-7201 namespaced structs at their computed keccak slot (a ~256-bit value).
@@ -805,13 +869,94 @@ _NAMESPACE_SLOT_THRESHOLD = 1 << 64
 _UINT256_MASK = (1 << 256) - 1
 
 
-def _gap_capacity(entry: dict) -> int:
+def _array_elem_type(typ: str) -> str:
+    """Element type of a fixed-size array identifier ('' when not an array)."""
+    stripped = typ.strip()
+    m = _ARRAY_ELEM_RE.match(stripped) or _BRACKET_ELEM_RE.match(stripped)
+    return m.group("elem").strip() if m else ""
+
+
+def _elem_bytes(elem: str) -> int | None:
+    """Byte width of a gap array's element type, or None when unknown."""
+    m = _INT_WIDTH_RE.match(elem)
+    if m:
+        bits = int(m.group(1))
+        return bits // 8 if 8 <= bits <= 256 and bits % 8 == 0 else None
+    m = _BYTES_WIDTH_RE.match(elem)
+    if m:
+        return int(m.group(1))
+    if elem in ("t_uint", "uint", "t_int", "int", "t_bytes32", "bytes32"):
+        return 32
+    if elem in ("t_address", "address") or elem.startswith("t_contract("):
+        return 20
+    if elem in ("t_bool", "bool") or elem.startswith("t_enum("):
+        return 1
+    return None
+
+
+def _type_bytes(typ: str, types: dict | None) -> int | None:
+    """``numberOfBytes`` solc reports for *typ*, when the layout carries it."""
+    if not isinstance(types, dict):
+        return None
+    info = types.get(typ)
+    if not isinstance(info, dict):
+        return None
+    try:
+        nbytes = int(str(info.get("numberOfBytes") or "0").strip())
+    except (TypeError, ValueError):
+        return None
+    return nbytes if nbytes > 0 else None
+
+
+def _types_map(raw: object) -> dict:
+    """The layout's ``types`` map, from either the bare or the nested shape."""
+    if not isinstance(raw, dict):
+        return {}
+    types = raw.get("types")
+    if not isinstance(types, dict):
+        layout = raw.get("storageLayout")
+        types = layout.get("types") if isinstance(layout, dict) else None
+    return types if isinstance(types, dict) else {}
+
+
+def _gap_elem_type(typ: object) -> str:
+    """Array type with the length stripped, for comparing two ``__gap`` types.
+
+    ``t_array(t_uint256)50_storage`` and ``t_array(t_uint256)49_storage`` both
+    normalise to ``t_array(t_uint256)_storage`` — the canonical gap resize. A
+    *narrowed element* does not, because it changes the reserved footprint.
+    """
+    normalised = _ARRAY_LEN_SUB_RE.sub(r")\1", _normalise_type(typ))
+    return _BRACKET_ARRAY_RE.sub("[]", normalised)
+
+
+def _gap_capacity(entry: dict, types: dict | None = None) -> int:
     """Number of 32-byte slots a ``__gap`` array reserves (0 if not a gap)."""
     if "__gap" not in entry.get("label", ""):
         return 0
-    typ = str(entry.get("type", ""))
+    typ = str(entry.get("type", "")).strip()
     m = _GAP_ARRAY_RE.search(typ) or _BRACKET_ARRAY_RE.search(typ)
-    return int(m.group(1)) if m else 0
+    if not m:
+        return 0
+    length = int(m.group(1))
+    # The array *length* is the reserved slot count only for a full-word element.
+    # Narrowing the element type (``uint256[50]`` -> ``uint128[50]``) halves the
+    # footprint and shifts every inheriting contract's storage by 25 slots, yet
+    # returning the length reported 50 for both revisions and the halving stayed
+    # invisible. Prefer solc's own ``numberOfBytes`` for the array type — it is
+    # packing- and struct-size aware — and fall back to the element width parsed
+    # out of the type identifier. (#3177)
+    nbytes = _type_bytes(typ, types)
+    if nbytes is not None:
+        return -(-nbytes // 32)
+    width = _elem_bytes(_array_elem_type(typ))
+    if width is None:
+        # Unknown element (e.g. a struct, with no ``types`` map to consult): the
+        # length is the only figure available. Keep it rather than returning 0 —
+        # a zero capacity reads as "this contract reserves no gap" and would
+        # silence the adequacy check entirely.
+        return length
+    return -(-length // max(1, 32 // width))
 
 
 def _slot_int(slot: object) -> int | None:
@@ -851,8 +996,15 @@ def detect_erc7201_collisions(
        collided.
     2. **Namespace-id overlap** — when ``namespaces`` (erc7201 id strings, e.g.
        from ``@custom:storage-location erc7201:<id>``) are supplied: two ids that
-       hash to the same base slot (or a duplicate id), and any id whose base slot
-       lands on a declared sequential-storage slot.
+       hash to the same base slot, or a duplicate id.
+
+    A third signal used to be advertised and implemented here — "a namespace's
+    base slot lands on a declared sequential-storage slot" — but it was vacuous:
+    the candidate set only ever held slots below ``_NAMESPACE_SLOT_THRESHOLD``
+    while an ERC-7201 base slot is a keccak-derived ~256-bit value, so no input
+    could reach it (a hit needs a 2**-192 keccak coincidence). Documenting a
+    signal that never fires reads as coverage the auditor does not have, so both
+    the branch and the claim are gone rather than guessed at. (#3175)
 
     Degrades to an empty list when inputs are missing or malformed.
     """
@@ -870,7 +1022,6 @@ def detect_erc7201_collisions(
 
     collisions: list[str] = []
     ns_by_slot: dict[int, list[dict]] = {}
-    seq_slots: dict[int, dict] = {}
     for e in entries:
         si = _slot_int(e.get("slot", ""))
         if si is None:
@@ -896,8 +1047,6 @@ def detect_erc7201_collisions(
                     )
                     break
             bucket.append(e)
-        else:
-            seq_slots.setdefault(si, e)
 
     if namespaces:
         by_root: dict[int, str] = {}
@@ -918,12 +1067,6 @@ def detect_erc7201_collisions(
                 )
             else:
                 by_root[root] = nid
-            hit = seq_slots.get(root)
-            if hit is not None:
-                collisions.append(
-                    f"erc7201 namespace '{nid}' slot collides with sequential "
-                    f"storage {hit.get('contract', '')}.{hit.get('label', '')}"
-                )
     return collisions
 
 
@@ -986,7 +1129,13 @@ def diff_storage_layouts(
         # "append a variable + shrink the gap" upgrade; that shift is not a slot
         # collision. Let the gap size-adequacy check below be the sole gap
         # adjudicator instead of tripping the type-changed/shifted critical path.
-        if "__gap" in b["label"]:
+        # The exemption covers a length change of the *same element type* only:
+        # skipping on the label alone hid a narrowed element (``uint256[50]`` ->
+        # ``uint128[50]``), which halves the reserved footprint and shifts every
+        # inheriting contract, behind "no changes detected". (#3177)
+        if "__gap" in b["label"] and (
+            _gap_elem_type(b["type"]) == _gap_elem_type(h["type"])
+        ):
             continue
 
         if _normalise_type(b["type"]) != _normalise_type(h["type"]):
@@ -1024,7 +1173,22 @@ def diff_storage_layouts(
         if hm is not None and id(hm) not in consumed_head:
             consumed_head.add(id(hm))
             contracts_seen.add(hm.get("contract", ""))
-            if _normalise_type(b["type"]) != _normalise_type(hm["type"]):
+            # Pass 1 exempts a resized ``__gap``; pass 2 did not, so a
+            # layout-preserving gap rename/split (``__gap`` uint256[50] ->
+            # ``__gapA`` uint256[25] + ``__gapB`` uint256[25]) matched on
+            # (contract, slot, offset), differed only in the array length, and
+            # came back as a critical slot collision that blocks a safe upgrade —
+            # while ``gapUndersized`` correctly found nothing wrong. Same rule as
+            # pass 1: a length-only change between two gaps is a rename for the
+            # size-adequacy check to adjudicate; a narrowed element type still
+            # changes the reserved footprint and stays critical. (#3179)
+            both_gaps = "__gap" in b["label"] and "__gap" in hm["label"]
+            gap_resize = both_gaps and (
+                _gap_elem_type(b["type"]) == _gap_elem_type(hm["type"])
+            )
+            if not gap_resize and (
+                _normalise_type(b["type"]) != _normalise_type(hm["type"])
+            ):
                 change, risk = "type-changed", "critical"
             else:
                 change, risk = "renamed", "low"
@@ -1089,8 +1253,12 @@ def diff_storage_layouts(
     head_gap: dict[str, int] = {}
     base_gap_start: dict[str, int] = {}
     head_gap_start: dict[str, int] = {}
+    # solc's own ``numberOfBytes`` is the authoritative footprint for a gap array
+    # (it covers struct and packed elements the identifier alone cannot). (#3177)
+    base_types = _types_map(base_layout)
+    head_types = _types_map(head_layout)
     for s in base_slots:
-        cap = _gap_capacity(s)
+        cap = _gap_capacity(s, base_types)
         if cap:
             key = s.get("contract", "")
             base_gap[key] = base_gap.get(key, 0) + cap
@@ -1098,7 +1266,7 @@ def diff_storage_layouts(
             if si is not None:
                 base_gap_start[key] = min(si, base_gap_start.get(key, si))
     for s in head_slots:
-        cap = _gap_capacity(s)
+        cap = _gap_capacity(s, head_types)
         if cap:
             key = s.get("contract", "")
             head_gap[key] = head_gap.get(key, 0) + cap

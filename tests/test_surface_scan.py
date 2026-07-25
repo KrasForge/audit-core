@@ -90,7 +90,7 @@ def test_scan_detects_erc20(tmp_path: Path) -> None:
         "    function transfer(address, uint256) public returns (bool) {}\n"
         "}\n"
     )
-    _, ercs, _, _ = _scan_source_content([sol])
+    ercs = _scan_source_content([sol])[1]
     assert "ERC-20" in ercs
 
 
@@ -105,7 +105,7 @@ def test_scan_detects_assembly(tmp_path: Path) -> None:
         "    }\n"
         "}\n"
     )
-    _, _, assembly, _ = _scan_source_content([sol])
+    assembly = _scan_source_content([sol])[2]
     assert assembly is True
 
 
@@ -118,7 +118,7 @@ def test_scan_detects_vault_category(tmp_path: Path) -> None:
         "    function convertToShares(uint256 assets) public view returns (uint256) {}\n"
         "}\n"
     )
-    categories, _, _, _ = _scan_source_content([sol])
+    categories = _scan_source_content([sol])[0]
     assert "vault-erc4626" in categories
 
 
@@ -139,7 +139,7 @@ def test_erc4337_wallet_not_mislabeled_as_vault_or_governance(tmp_path: Path) ->
         "    function claim() external {}\n"               # generic staking verb
         "}\n"
     )
-    categories, _, _, _ = _scan_source_content([sol])
+    categories = _scan_source_content([sol])[0]
     assert "account-abstraction" in categories
     assert "vault-erc4626" not in categories
     assert "staking-rewards" not in categories
@@ -157,7 +157,7 @@ def test_generic_verbs_alone_do_not_assert_vault(tmp_path: Path) -> None:
         "    function redeem(uint256 code) external {}\n"
         "}\n"
     )
-    categories, _, _, _ = _scan_source_content([sol])
+    categories = _scan_source_content([sol])[0]
     assert "vault-erc4626" not in categories
 
 
@@ -172,7 +172,7 @@ def test_real_vault_still_detected_with_conversion_interface(tmp_path: Path) -> 
         "    function totalAssets() public view returns (uint256) {}\n"
         "}\n"
     )
-    categories, _, _, _ = _scan_source_content([sol])
+    categories = _scan_source_content([sol])[0]
     assert "vault-erc4626" in categories
 
 
@@ -190,7 +190,9 @@ def test_derive_system_class_smart_account_wallet(tmp_path: Path) -> None:
         "    function verifyWebAuthn() internal {}\n"
         "}\n"
     )
-    label = _derive_system_class([sol])
+    # `_derive_system_class` now consumes the token set harvested by the single
+    # `_scan_source_content` pass rather than re-reading the tree itself (#3195).
+    label = _derive_system_class(_scan_source_content([sol])[4])
     assert label.startswith("ERC-4337 smart-account wallet")
     assert "MultiOwnable" in label
     assert "ERC-1271 signatures" in label
@@ -201,7 +203,7 @@ def test_derive_system_class_smart_account_wallet(tmp_path: Path) -> None:
 def test_derive_system_class_empty_for_plain_contract(tmp_path: Path) -> None:
     sol = tmp_path / "Plain.sol"
     sol.write_text("contract Plain { function foo() external {} }\n")
-    assert _derive_system_class([sol]) == ""
+    assert _derive_system_class(_scan_source_content([sol])[4]) == ""
 
 
 def test_derive_system_class_populates_composition_model(tmp_path: Path) -> None:
@@ -226,7 +228,7 @@ def test_scan_detects_upgrade_patterns(tmp_path: Path) -> None:
         "    function initialize() external initializer {}\n"
         "}\n"
     )
-    _, _, _, upgrades = _scan_source_content([sol])
+    upgrades = _scan_source_content([sol])[3]
     assert "UUPSUpgradeable" in upgrades
     assert "_authorizeUpgrade" in upgrades
 
@@ -778,7 +780,7 @@ def test_nsloc_never_measures_outside_the_classified_sources(tmp_path, monkeypat
     monkeypatch.setattr(ss, "_run_tokei",
                         lambda root: called.append(str(root)) or None)
     monkeypatch.setattr(ss, "_run_cloc",
-                        lambda root: called.append(str(root)) or None)
+                        lambda root, lang="Solidity": called.append(str(root)) or None)
 
     fp = ss.run_surface_scan(tmp_path, {}, {}, skip_tools=False)
     assert called == []                      # the repo root is never measured
@@ -818,10 +820,210 @@ def test_slither_summary_does_not_re_mine_ercs(tmp_path: Path, monkeypatch) -> N
     monkeypatch.setattr(ss, "_run_forge_doc", lambda *a, **k: None)
     monkeypatch.setattr(ss, "_run_solidity_metrics", lambda *a, **k: None)
     monkeypatch.setattr(ss, "_run_tokei", lambda root: None)
-    monkeypatch.setattr(ss, "_run_cloc", lambda root: None)
+    monkeypatch.setattr(ss, "_run_cloc", lambda root, lang="Solidity": None)
 
     fp = ss.run_surface_scan(tmp_path, {}, {}, output_dir=tmp_path / "out",
                              skip_tools=False)
     assert "ERC-721" not in fp.ercsDetected
     # the raw capture is still persisted for the reviewer
     assert (tmp_path / "out" / "raw" / "slither-human-summary.txt").is_file()
+
+
+# ── p1 surface-scan review round (#3167, #3193, #3195, #3197, #3198, #3200,
+#    #3257) ──────────────────────────────────────────────────────────────────
+
+
+def test_null_compiler_versions_become_an_empty_list(tmp_path: Path) -> None:
+    # `"compilerVersions": null` made `.get(k, [])` hand back None, so
+    # fingerprint.json carried `compiler.versions: null` where every consumer
+    # expects a list and `for v in compiler["versions"]` raised TypeError. (#3167)
+    _write(tmp_path / "src" / "A.sol", "contract A {}\n")
+    fp = run_surface_scan(
+        tmp_path, {}, {"compilerVersions": None}, skip_tools=True,
+    )
+    assert fp.compiler.versions == []
+    assert fp.to_dict()["compiler"]["versions"] == []
+
+
+def test_secp256k1_library_is_not_labelled_webauthn(tmp_path: Path) -> None:
+    # The bare `P256` token is a substring of the ubiquitous `SECP256K1_*`
+    # constant name, so a plain secp256k1 ECDSA library was described as a
+    # WebAuthn/passkey system — and that label is fp.compositionModel, i.e. what
+    # the report's System Overview tells the client the target IS. (#3193)
+    f = tmp_path / "ECDSA.sol"
+    f.write_text(
+        "library ECDSA { uint constant SECP256K1_N = 115792089237316195423570"
+        "9850086879078528375642790749043826051631415181614943; }\n"
+    )
+    assert _derive_system_class(_scan_source_content([f])[4]) == ""
+
+    # …a genuine passkey verifier still registers.
+    f.write_text("contract Wallet { P256Verifier verifier; }\n")
+    assert "WebAuthn/passkey" in _derive_system_class(
+        _scan_source_content([f])[4]
+    )
+
+
+def test_system_class_derived_without_re_reading_the_tree(tmp_path: Path) -> None:
+    # `_derive_system_class` used to re-read every source file and join the whole
+    # in-scope tree into one string just to answer nine substring questions,
+    # doubling the phase's file I/O after `_scan_source_content` had already read
+    # each of them. It is now a pure function over the harvested token set. (#3195)
+    from audit_core.phases.p1_fingerprinting import surface_scan as ss
+
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "Wallet.sol").write_text(
+        "contract Wallet is MultiOwnable {\n"
+        "    function validateUserOp(UserOperation calldata op) external {}\n"
+        "}\n"
+    )
+
+    reads: list[str] = []
+    real_read_text = Path.read_text
+
+    def _counting_read_text(self, *a, **k):
+        reads.append(str(self))
+        return real_read_text(self, *a, **k)
+
+    ss_path_read = Path.read_text
+    try:
+        Path.read_text = _counting_read_text  # type: ignore[method-assign]
+        fp = ss.run_surface_scan(tmp_path, {}, {}, skip_tools=True)
+    finally:
+        Path.read_text = ss_path_read  # type: ignore[method-assign]
+
+    assert "ERC-4337 smart-account wallet" in fp.compositionModel
+    # exactly one read of the contract, not one per pass
+    assert reads.count(str(src / "Wallet.sol")) == 1
+
+
+def test_empty_environment_framework_falls_back_to_scope(tmp_path: Path) -> None:
+    # The shipped environment.json template always carries `"framework": ""`, and
+    # `.get(k, default)` only falls back on an ABSENT key — so the empty value
+    # shadowed scope.json and a Soroban target took the Solidity path, emitting
+    # sourceContracts=0 / nsloc=0 / category='' for a real Rust codebase. (#3197)
+    _write(
+        tmp_path / "src" / "lib.rs",
+        "pub fn deposit() {}\npub fn total_supply() -> u32 { 0 }\n"
+        "pub fn shares() -> u32 { 0 }\n",
+    )
+    scope = {"target": {"framework": "soroban"}}
+    fp = run_surface_scan(tmp_path, scope, {"framework": ""}, skip_tools=True)
+
+    assert fp.framework == "soroban"
+    assert fp.scope.sourceContracts == 1
+    assert fp.scope.nsloc > 0
+
+
+def test_tokei_inner_nesting_is_indexed_into(tmp_path: Path, monkeypatch) -> None:
+    # `inner` holds a MAP of language entries, so `.get(lang, data["inner"])` fed
+    # that container to `.get("code", 0)` and could only ever return 0 — the
+    # compatibility path never fired and the phase silently fell through to the
+    # native counter. (#3198)
+    from audit_core.phases.p1_fingerprinting import surface_scan as ss
+
+    _write(tmp_path / "src" / "A.sol", "contract A {}\n")
+    monkeypatch.setattr(
+        ss, "_run_tokei", lambda root: {"inner": {"Solidity": {"code": 12345}}},
+    )
+    monkeypatch.setattr(ss, "_run_cloc", lambda root, lang="Solidity": None)
+    monkeypatch.setattr(ss, "_run_slither_summary", lambda repo: None)
+    monkeypatch.setattr(ss, "_run_sol2uml", lambda *a, **k: None)
+    monkeypatch.setattr(ss, "_run_forge_doc", lambda *a, **k: None)
+    monkeypatch.setattr(ss, "_run_solidity_metrics", lambda *a, **k: None)
+
+    fp = ss.run_surface_scan(
+        tmp_path, {}, {}, output_dir=tmp_path / "out", skip_tools=False,
+    )
+    assert fp.scope.nsloc == 12345
+
+
+def test_cloc_is_asked_for_the_language_that_is_read_back(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    # cloc was always invoked with `--include-lang=Solidity` while the caller read
+    # the result under `Rust` for Soroban targets, so the fallback was a
+    # guaranteed miss on every Rust target — a wasted subprocess whose raw
+    # artifact held nothing usable. (#3200)
+    from audit_core.phases.p1_fingerprinting import surface_scan as ss
+
+    _write(tmp_path / "src" / "lib.rs", "pub fn upgrade() {}\n")
+    seen: list[str] = []
+
+    def _fake_cloc(root, lang="Solidity"):
+        seen.append(lang)
+        return {"Rust": {"code": 4321}}
+
+    monkeypatch.setattr(ss, "_run_tokei", lambda root: None)
+    monkeypatch.setattr(ss, "_run_cloc", _fake_cloc)
+
+    fp = ss.run_surface_scan(
+        tmp_path, {}, {"framework": "soroban"},
+        output_dir=tmp_path / "out", skip_tools=False,
+    )
+    assert seen == ["Rust"]
+    assert fp.scope.nsloc == 4321
+
+
+def test_run_cloc_passes_the_language_to_the_binary(monkeypatch) -> None:
+    # The language must reach the cloc invocation itself, not just the read-back.
+    # (#3200)
+    from audit_core.phases.p1_fingerprinting import surface_scan as ss
+
+    captured: list[list[str]] = []
+
+    class _R:
+        returncode = 0
+        stdout = "{}"
+
+    monkeypatch.setattr(ss, "which", lambda tool: "/usr/bin/cloc")
+    monkeypatch.setattr(
+        ss, "run", lambda cmd, **k: (captured.append(cmd), _R())[1],
+    )
+    ss._run_cloc(Path("/repo"), "Rust")
+    assert "--include-lang=Rust" in captured[0]
+
+
+def test_permit_aa_and_1271_reach_ercs_detected(tmp_path: Path) -> None:
+    # ERC-2612 / ERC-4337 / ERC-1271 constructs were recognised elsewhere in the
+    # module but never reached fp.ercsDetected — the field p2/p3/p5 route on — so
+    # a permit-enabled token and an ERC-4337 account fingerprinted as
+    # implementing no ERC at all. (#3257)
+    f = tmp_path / "x.sol"
+    f.write_text(
+        "contract Token {\n"
+        "    bytes32 public DOMAIN_SEPARATOR;\n"
+        "    function permit(address owner, address spender, uint value,\n"
+        "        uint deadline, uint8 v, bytes32 r, bytes32 s) external {}\n"
+        "}\n"
+    )
+    assert "ERC-2612" in _scan_source_content([f])[1]
+
+    f.write_text(
+        "contract Account is IAccount {\n"
+        "    function validateUserOp(UserOperation calldata op) external {}\n"
+        "    function isValidSignature(bytes32 h, bytes calldata s)"
+        " external view returns (bytes4) {}\n"
+        "}\n"
+    )
+    ercs = _scan_source_content([f])[1]
+    assert "ERC-4337" in ercs
+    assert "ERC-1271" in ercs
+
+
+def test_eip712_signer_alone_is_not_erc2612(tmp_path: Path) -> None:
+    # `DOMAIN_SEPARATOR` alone is plain EIP-712 — present in Permit2, ERC-3009 and
+    # every typed-data signer — so it must not evidence ERC-2612 on its own, and a
+    # `token.permit(...)` CALL makes the caller a consumer, not an implementer. A
+    # false ERC route costs the auditor as much as a missed one. (#3257)
+    f = tmp_path / "Signer.sol"
+    f.write_text(
+        "contract Signer {\n"
+        "    bytes32 public DOMAIN_SEPARATOR;\n"
+        "    function pull(IERC20 t, uint a) external {\n"
+        "        t.permit(msg.sender, address(this), a, d, v, r, s);\n"
+        "    }\n"
+        "}\n"
+    )
+    assert "ERC-2612" not in _scan_source_content([f])[1]

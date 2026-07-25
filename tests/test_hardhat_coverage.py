@@ -266,7 +266,11 @@ class TestRunHardhatCoverage:
         assert result.zeroCoverage == []
 
     def test_cross_ref_with_actors(self, tmp_path):
-        """When skip_tools, no coverage data → no untested flagged."""
+        """With skip_tools there are no records, so nothing can be flagged.
+
+        This asserts the *degradation* side only — the populated path is covered
+        by TestActorCrossReferenceEndToEnd below. (#3238)
+        """
         actors = {
             "actors": [{"name": "owner", "powers": ["setFee", "upgrade"]}],
         }
@@ -698,3 +702,89 @@ class TestJSONPathNormalisation:
         assert result.zeroCoverage == ["contracts/Vault.sol"]
         assert any("high-priority target" in p for p in result.untestedCriticalPaths)
         assert any("Emergency lifecycle" in p for p in result.untestedCriticalPaths)
+
+
+# ── #3238: the actor cross-reference must be driven by real coverage records ──
+
+# Every orchestrator test ran with skip_tools=True, so `records` was always empty
+# and untestedPrivilegedFunctions was asserted `[]` by construction. The whole
+# record → classify → cross-reference tail of run_hardhat_coverage was never
+# executed: a broken wiring between parse_hardhat_coverage_json and
+# find_untested_privileged_functions would leave the field silently empty and the
+# Phase-1 report would claim no untested privileged functions on a Hardhat target.
+
+
+class TestActorCrossReferenceEndToEnd:
+    def _write(self, repo, cov):
+        p = repo / "coverage" / "coverage-final.json"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(cov))
+        return p
+
+    def _run(self, tmp_path, monkeypatch, *, attack_surface, actors):
+        repo = tmp_path / "proto"
+        repo.mkdir()
+        self._write(repo, {
+            # Admin.sol: 0% statements and 0% functions → zeroCoverage.
+            str(repo / "contracts" / "Admin.sol"): {
+                "s": {"0": 0, "1": 0}, "b": {"0": [0, 0]}, "f": {"0": 0},
+            },
+            # Vault.sol: covered statements/functions but 1 of 4 branches hit
+            # (25% < the 50% threshold) → lowBranchCoverage.
+            str(repo / "contracts" / "Vault.sol"): {
+                "s": {"0": 1, "1": 1}, "b": {"0": [1, 0], "1": [0, 0]},
+                "f": {"0": 1},
+            },
+        })
+        monkeypatch.setattr(hc, "which", lambda _: True)
+        monkeypatch.setattr(hc.subprocess, "run", lambda cmd, **kw:
+                            subprocess.CompletedProcess(
+                                cmd, returncode=0, stdout="", stderr="",
+                            ))
+        return run_hardhat_coverage(
+            repo, scope={}, fingerprint={}, attack_surface=attack_surface,
+            actors=actors,
+        )
+
+    def test_untested_privileged_function_is_flagged(self, tmp_path, monkeypatch):
+        # A privileged power whose defining file has zero coverage must reach
+        # untestedPrivilegedFunctions — asserted only as `[]` until now. (#3238)
+        result = self._run(
+            tmp_path, monkeypatch,
+            attack_surface={
+                "attackSurface": [
+                    {"target": "contracts/Admin.sol", "priority": "high"},
+                ],
+            },
+            actors={
+                "actors": [
+                    {"name": "owner", "powers": ["upgrade (contracts/Admin.sol)"]},
+                ],
+            },
+        )
+        assert result.zeroCoverage == ["contracts/Admin.sol"]
+        assert [e.contract for e in result.lowBranchCoverage] == [
+            "contracts/Vault.sol",
+        ]
+        assert any(
+            "high-priority target" in p for p in result.untestedCriticalPaths
+        )
+        assert result.untestedPrivilegedFunctions == [
+            "upgrade (contracts/Admin.sol)",
+        ]
+
+    def test_covered_privileged_function_not_flagged(self, tmp_path, monkeypatch):
+        # The counterpart: a power defined in a well-covered file must NOT be
+        # flagged, so the populated path cannot pass by flagging everything.
+        # A false alarm costs the auditor as much as a missed gap. (#3238)
+        result = self._run(
+            tmp_path, monkeypatch,
+            attack_surface={},
+            actors={
+                "actors": [
+                    {"name": "owner", "powers": ["setFee (contracts/Token.sol)"]},
+                ],
+            },
+        )
+        assert result.zeroCoverage == ["contracts/Admin.sol"]
+        assert result.untestedPrivilegedFunctions == []

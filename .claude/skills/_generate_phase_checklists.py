@@ -163,6 +163,42 @@ def _external_bins_for(phase: str | None) -> list[tuple[str, str, str]]:
     return sorted(out, key=lambda r: r[1])
 
 
+#: How the preamble tells the agent to decide which of the phase's tools apply.
+#: The p1/p2-derived wording was emitted unconditionally for all 14 skills, so
+#: the p0 checklist — the pipeline entry point, whose own docs say its inputs
+#: are "almost entirely external" — routed tool selection by artifacts that
+#: cannot exist yet (`audit-output/p1_fingerprinting/`, `p2_threat_modeling/`).
+#: The agent either stalled looking for them or ignored the only routing
+#: guidance it had and fell back to hand-picking, which is the exact failure
+#: the completeness contract targets. p0/p1 now route by what the repo itself
+#: shows; p2 routes by p1 alone (p1 has run, p2 is what p2 produces); p3+ keep
+#: the fingerprint + threat-model routing. (#3107)
+_ROUTE_BY_REPO = (
+    "route by what the target repo itself shows (framework and build system, "
+    "contract layout, upgrade model, engagement type, whether an RPC endpoint "
+    "or client answers are available)"
+)
+_ROUTE_BY_P1 = (
+    "route by what p1 fingerprinting found (protocol category, ERCs, upgrade "
+    "model, cross-chain/bridge surface, oracle/AMM usage)"
+)
+_ROUTE_BY_P1_P2 = (
+    "route by what p1 fingerprinting and the p2 threat model found (protocol "
+    "category, ERCs, upgrade model, cross-chain/bridge surface, oracle/AMM "
+    "usage)"
+)
+
+
+def _routing_clause(spec: SkillSpec) -> str:
+    """The "how do I decide which tools apply" clause for this skill's phase."""
+    phase = spec.set_phase.split(":")[0]
+    if phase in ("p0", "p1"):
+        return _ROUTE_BY_REPO
+    if phase == "p2":
+        return _ROUTE_BY_P1
+    return _ROUTE_BY_P1_P2
+
+
 def _header_note(spec: SkillSpec) -> list[str]:
     """The phase-specific note block under the standard preamble."""
     if spec.kind == "p3-sub":
@@ -213,11 +249,9 @@ def render_checklist(spec: SkillSpec, grouped: dict) -> str:
     L.append("")
     L.append(
         f"Call `set_phase(\"{spec.set_phase}\")` first. **Run every tool below whose "
-        "precondition the target meets** — route by what p1 fingerprinting and the "
-        "p2 threat model found (protocol category, ERCs, upgrade model, "
-        "cross-chain/bridge surface, oracle/AMM usage). A tool is left unrun only "
-        "when it is genuinely **N/A** for the target (record why) or its external "
-        "binary is **absent** (it no-ops with a `skippedReason`). Close the "
+        f"precondition the target meets** — {_routing_clause(spec)}. A tool is left "
+        "unrun only when it is genuinely **N/A** for the target (record why) or its "
+        "external binary is **absent** (it no-ops with a `skippedReason`). Close the "
         f"{label} by reconciling **run / N/A / skipped**. Lead: `{spec.lead}` · "
         f"command: `{spec.command}`."
     )

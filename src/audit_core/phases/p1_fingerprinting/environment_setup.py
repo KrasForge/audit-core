@@ -161,12 +161,37 @@ def detect_framework(repo: Path, scope_framework: str) -> str:
     return "unknown"
 
 
+#: Directories whose Cargo.toml is build output / vendored, never the target's.
+_CARGO_SKIP_DIRS = frozenset({"target", ".cargo", "node_modules"})
+
+
+def _cargo_manifests(repo: Path) -> list[Path]:
+    """Every non-vendored ``Cargo.toml`` under *repo*, in a stable order.
+
+    Both callers used to walk ``repo.rglob("Cargo.toml")`` inline, which yields
+    directories in ``os.scandir`` order — filesystem/inode dependent, so the
+    crate this phase built and tested could differ between machines or after a
+    re-clone. They also excluded build output with the substring test
+    ``"target/" in rel``, which additionally dropped any crate whose directory
+    merely *ends* in ``target`` (``build-target/Cargo.toml``). Sort, and match
+    the exclusions against path *components*. (#3103)
+    """
+    out: list[Path] = []
+    for cargo in sorted(repo.rglob("Cargo.toml")):
+        try:
+            parts = cargo.relative_to(repo).parts
+        except ValueError:                      # pragma: no cover - defensive
+            continue
+        # parts[:-1] is the directory chain; the file name itself never matches.
+        if any(part in _CARGO_SKIP_DIRS for part in parts[:-1]):
+            continue
+        out.append(cargo)
+    return out
+
+
 def _is_soroban_project(repo: Path) -> bool:
     """Return True when the repo (or a sub-crate) uses the soroban-sdk."""
-    for cargo in repo.rglob("Cargo.toml"):
-        rel = str(cargo.relative_to(repo))
-        if any(part in rel for part in ("target/", ".cargo/", "node_modules/")):
-            continue
+    for cargo in _cargo_manifests(repo):
         try:
             text = cargo.read_text(errors="replace")
         except OSError:
@@ -329,14 +354,20 @@ def _detect_pkg_manager(repo: Path) -> str:
     return "npm"
 
 
-def _hardhat_install(env: Environment, repo: Path, output_dir: Path | None) -> None:
+def _hardhat_install(
+    env: Environment, repo: Path, output_dir: Path | None,
+    node_env: dict | None = None,
+) -> None:
     mgr = _detect_pkg_manager(repo)
     _log(f"{mgr} install --ignore-scripts")
     # --ignore-scripts blocks the target's (untrusted) pre/post-install lifecycle
     # scripts — a common arbitrary-code-execution vector via a malicious
     # package.json or any transitive dependency. npm/yarn/pnpm all honour it.
     # (#1800)
-    r = run([mgr, "install", "--ignore-scripts"], cwd=repo, timeout=300)
+    # *node_env* carries the PATH override for a node install a version manager
+    # keeps off PATH, per call rather than by mutating os.environ. (#3108)
+    r = run([mgr, "install", "--ignore-scripts"], cwd=repo, timeout=300,
+            env=node_env)
     # Yarn 2+ rejects `--ignore-scripts` outright ("Unsupported option name"), so
     # nothing gets installed; discarding the result made that invisible and the
     # subsequent "Cannot find module hardhat" was blamed on the target. (#3044)
@@ -398,9 +429,11 @@ def _extract_hardhat_compiler_settings(env: Environment, repo: Path) -> None:
                         env.compilerVersions.append(ver)
 
 
-def _hardhat_build(env: Environment, repo: Path) -> str:
+def _hardhat_build(
+    env: Environment, repo: Path, node_env: dict | None = None
+) -> str:
     _log("npx hardhat compile")
-    r = run(["npx", "hardhat", "compile"], cwd=repo, timeout=300)
+    r = run(["npx", "hardhat", "compile"], cwd=repo, timeout=300, env=node_env)
     env.buildSuccess = r.returncode == 0
 
     for line in (r.stderr or "").splitlines() + (r.stdout or "").splitlines():
@@ -414,9 +447,11 @@ def _hardhat_build(env: Environment, repo: Path) -> str:
     return _combine(r)
 
 
-def _hardhat_test(env: Environment, repo: Path) -> str:
+def _hardhat_test(
+    env: Environment, repo: Path, node_env: dict | None = None
+) -> str:
     _log("npx hardhat test")
-    r = run(["npx", "hardhat", "test"], cwd=repo, timeout=600)
+    r = run(["npx", "hardhat", "test"], cwd=repo, timeout=600, env=node_env)
 
     combined = _combine(r)
     _note_failure(env, "npx hardhat test", r.returncode, r.stderr or "")
@@ -555,9 +590,11 @@ def _parse_istanbul_table(text: str) -> list[tuple[str, float, float]]:
     return rows
 
 
-def _hardhat_coverage(env: Environment, repo: Path) -> str:
+def _hardhat_coverage(
+    env: Environment, repo: Path, node_env: dict | None = None
+) -> str:
     _log("npx hardhat coverage")
-    r = run(["npx", "hardhat", "coverage"], cwd=repo, timeout=900)
+    r = run(["npx", "hardhat", "coverage"], cwd=repo, timeout=900, env=node_env)
 
     combined = _combine(r)
     _note_failure(env, "npx hardhat coverage", r.returncode, r.stderr or "")
@@ -573,18 +610,42 @@ def _hardhat_coverage(env: Environment, repo: Path) -> str:
 
 # ── Soroban / Stellar helpers ───────────────────────────────────────────────
 
+#: A real ``[workspace]`` table header — line-anchored, so neither a
+#: ``[workspace.dependencies]`` section nor a commented-out header matches.
+_WORKSPACE_RE = re.compile(r"(?m)^[ \t]*\[workspace\][ \t]*(?:#.*)?$")
+
+
 def _find_soroban_workspace(repo: Path) -> Path:
-    """Return the directory containing the root Cargo.toml with soroban deps."""
-    for cargo in repo.rglob("Cargo.toml"):
-        rel = str(cargo.relative_to(repo))
-        if any(part in rel for part in ("target/", ".cargo/", "node_modules/")):
-            continue
+    """The directory to run ``cargo build``/``cargo test`` from.
+
+    The old loop returned the *first* ``rglob`` hit whose manifest mentioned
+    ``soroban-sdk`` **or** ``[workspace]``, so on a repo with no root manifest
+    (``contracts/token`` + ``contracts/pool``) the crate that got built and
+    tested was whichever one ``os.scandir`` happened to return first — one
+    machine's environment.json reported the token crate's results, another's
+    the pool crate's, and the other crate was never built at all. Prefer a
+    ``[workspace]`` manifest (building it builds every member, so no crate is
+    dropped) and otherwise take the shallowest soroban crate, breaking ties
+    lexicographically so the answer is the same everywhere. (#3103)
+    """
+    workspaces: list[Path] = []
+    crates: list[Path] = []
+    for cargo in _cargo_manifests(repo):
         try:
             text = cargo.read_text(errors="replace")
         except OSError:
             continue
-        if "soroban-sdk" in text or "[workspace]" in text:
-            return cargo.parent
+        if _WORKSPACE_RE.search(text):
+            workspaces.append(cargo.parent)
+        elif "soroban-sdk" in text:
+            crates.append(cargo.parent)
+
+    def _depth(p: Path) -> tuple[int, str]:
+        return (len(p.relative_to(repo).parts), str(p))
+
+    for group in (workspaces, crates):
+        if group:
+            return min(group, key=_depth)
     return repo
 
 
@@ -996,6 +1057,71 @@ def _node_version_key(entry: Path) -> tuple[int, int, int]:
     return (a, b, c)
 
 
+def _node_manager_dirs() -> list[tuple[str, Path]]:
+    """Candidate node-manager roots as ``(layout, directory)`` pairs.
+
+    ``"versioned"`` roots hold one directory per installed node version, each
+    with its own ``bin/`` (nvm, fnm); ``"flat"`` roots hold the shims directly
+    (volta). Carrying the layout alongside the path is what lets
+    :func:`_find_npx_bin` stop guessing it from the path text. (#3108)
+    """
+    nvm_dir = os.environ.get("NVM_DIR", "").strip()
+    candidates: list[tuple[str, Path]] = [
+        ("versioned", Path.home() / ".nvm" / "versions" / "node"),
+    ]
+    if nvm_dir:
+        candidates.append(("versioned", Path(nvm_dir) / "versions" / "node"))
+    candidates.append(("versioned", Path.home() / ".fnm" / "node-versions"))
+    candidates.append(("flat", Path.home() / ".volta" / "bin"))
+    return candidates
+
+
+def _find_npx_bin() -> Path | None:
+    """The bin directory of an ``npx`` a version manager installed off PATH.
+
+    The branch used to be chosen by ``"volta" in str(node_mgr_dir)``, a
+    substring test over the whole absolute path rather than over the candidate
+    we actually knew to be volta's. An auditor whose home directory contains
+    that substring (``/home/volta``) therefore sent the *nvm* candidate down
+    the volta branch: it looked for ``~/.nvm/versions/node/npx``, which never
+    exists, skipped the per-version scan entirely, and disabled hardhat with
+    "npx not found on PATH" on a machine with a perfectly good nvm install.
+    Dispatch on the candidate's declared layout instead. (#3108)
+    """
+    for layout, base in _node_manager_dirs():
+        if not base.is_dir():
+            continue
+        if layout == "flat":
+            if (base / "npx").exists():
+                return base
+            continue
+        try:
+            # Sort node versions numerically (v20 > v8), not lexically. (#1800)
+            entries = sorted(base.iterdir(), key=_node_version_key, reverse=True)
+        except OSError:
+            continue
+        for ver_dir in entries:
+            bin_dir = ver_dir / "bin"
+            if (bin_dir / "npx").exists():
+                return bin_dir
+    return None
+
+
+def _path_env(bin_dir: Path | None) -> dict | None:
+    """A per-call ``PATH`` override prepending *bin_dir*, or ``None``.
+
+    Handed to ``run(..., env=…)`` so the discovered node install reaches the
+    hardhat subprocesses *only*. The old code assigned
+    ``os.environ["PATH"] = f"{bin_dir}:…"`` instead, which mutated the audit
+    process's own PATH for every later phase in the same process and was never
+    undone — ``_scrubbed_environ`` snapshots ``os.environ`` after the mutation,
+    so its ``finally`` restores the mutated value too. (#3108)
+    """
+    if bin_dir is None:
+        return None
+    return {"PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"}
+
+
 # ── orchestration ───────────────────────────────────────────────────────────
 
 def run_environment_setup(
@@ -1034,41 +1160,15 @@ def run_environment_setup(
             "Install Foundry: curl -L https://foundry.paradigm.xyz | bash && foundryup\n"
         )
         is_foundry = False
+    # bin dir of an npx a version manager keeps off PATH; handed to the hardhat
+    # steps as a per-call env override rather than mutating os.environ. (#3108)
+    node_bin: Path | None = None
     if is_hardhat and not which("npx"):
-        # Try to find npx via nvm, fnm, or volta before giving up
-        _node_found = False
-        for node_mgr_dir in (
-            Path.home() / ".nvm" / "versions" / "node",
-            Path(os.environ.get("NVM_DIR", "")) / "versions" / "node" if os.environ.get("NVM_DIR") else None,
-            Path.home() / ".fnm" / "node-versions",
-            Path.home() / ".volta" / "bin",
-        ):
-            if node_mgr_dir is None or not node_mgr_dir.is_dir():
-                continue
-            # For nvm/fnm: find latest installed version's bin/
-            if "volta" in str(node_mgr_dir):
-                npx_path = node_mgr_dir / "npx"
-                if npx_path.exists():
-                    os.environ["PATH"] = f"{node_mgr_dir}:{os.environ.get('PATH', '')}"
-                    env.notes += f"npx found via volta: {node_mgr_dir}\n"
-                    _node_found = True
-                    break
-            else:
-                # Sort node versions numerically (v20 > v8), not lexically. (#1800)
-                versions = sorted(
-                    node_mgr_dir.iterdir(), key=_node_version_key, reverse=True
-                )
-                for ver_dir in versions:
-                    bin_dir = ver_dir / "bin"
-                    if (bin_dir / "npx").exists():
-                        os.environ["PATH"] = f"{bin_dir}:{os.environ.get('PATH', '')}"
-                        env.notes += f"npx found via node manager: {bin_dir}\n"
-                        _node_found = True
-                        break
-            if _node_found:
-                break
-
-        if not _node_found:
+        # Try to find npx via nvm, fnm, or volta before giving up.
+        node_bin = _find_npx_bin()
+        if node_bin is not None:
+            env.notes += f"npx found via node manager: {node_bin}\n"
+        else:
             env.notes += "npx not found on PATH. Install Node.js.\n"
             is_hardhat = False
     if is_soroban and not which("cargo"):
@@ -1085,8 +1185,17 @@ def run_environment_setup(
     # they touch disk. (#1800)
     want_build = is_foundry or is_hardhat or is_soroban
     if want_build and not _untrusted_build_allowed():
+        # Lead with the disambiguation: because the gate is off by default, the
+        # normal run leaves `buildSuccess` at its `False` default having never
+        # invoked a compiler, and both the artifact and render.py's
+        # "**Build Success:** No" then read as "this target does not compile".
+        # Same "empty ≠ clean" hazard `_note_failure` guards for the test
+        # tallies, so say it in the same words. (#3111)
         env.notes += (
-            "Untrusted-build execution is DISABLED (default). Building/testing "
+            "BUILD NOT ATTEMPTED — buildSuccess=false below means no compiler "
+            "was ever invoked, NOT that the target failed to compile; the test "
+            "and coverage tallies are likewise UNKNOWN, not zero. "
+            "Untrusted-build execution is DISABLED (default): building/testing "
             "the target runs its build, test, and dependency (postinstall) "
             "scripts on this host with your environment — arbitrary code "
             "execution. Set AUDIT_CORE_ALLOW_UNTRUSTED_BUILD=1 to opt in, "
@@ -1094,11 +1203,15 @@ def run_environment_setup(
         )
     elif want_build:
         with _scrubbed_environ():
+            # Built inside the scrub so the override prepends to the *scrubbed*
+            # PATH the child would otherwise inherit. (#3108)
+            node_env = _path_env(node_bin)
+
             # install dependencies (npm lifecycle scripts suppressed)
             if is_foundry:
                 _foundry_install(env, repo, output_dir)
             if is_hardhat:
-                _hardhat_install(env, repo, output_dir)
+                _hardhat_install(env, repo, output_dir, node_env)
 
             # build — track each toolchain's result so a mixed repo's
             # buildSuccess reflects ALL toolchains, not just the last. (#1800)
@@ -1115,7 +1228,7 @@ def run_environment_setup(
                 _extract_foundry_compiler_settings(env, repo)
             if is_hardhat:
                 save_raw(output_dir, "hardhat-compile",
-                         redact(_hardhat_build(env, repo)))
+                         redact(_hardhat_build(env, repo, node_env)))
                 hardhat_ok = env.buildSuccess
                 _extract_hardhat_compiler_settings(env, repo)
             oks = [ok for ok in (soroban_ok, foundry_ok, hardhat_ok)
@@ -1133,7 +1246,7 @@ def run_environment_setup(
                              redact(_foundry_test(env, repo)))
                 if is_hardhat:
                     save_raw(output_dir, "hardhat-test",
-                             redact(_hardhat_test(env, repo)))
+                             redact(_hardhat_test(env, repo, node_env)))
 
             # coverage
             if not skip_coverage:
@@ -1145,7 +1258,7 @@ def run_environment_setup(
                              redact(_foundry_coverage(env, repo)))
                 elif is_hardhat:
                     save_raw(output_dir, "hardhat-coverage",
-                             redact(_hardhat_coverage(env, repo)))
+                             redact(_hardhat_coverage(env, repo, node_env)))
 
     # submodule notes
     submodules = provenance.get("submodules") or []       # explicit null (#2768)

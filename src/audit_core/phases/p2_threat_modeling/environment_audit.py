@@ -194,15 +194,90 @@ def _find_rs_source_root(repo: Path) -> Path:
     return repo
 
 
+# Directory components and filename shapes that mark Rust test / bench /
+# example code rather than the contract under audit.
+_RS_SKIP_DIRS: frozenset[str] = frozenset({
+    "target", "tests", "test", "benches", "bench", "examples",
+})
+_RS_TEST_FILENAMES: frozenset[str] = frozenset({"test.rs", "tests.rs"})
+
+
 def _collect_rs_source_files(root: Path) -> list[Path]:
-    """Collect .rs source files, excluding target/ and test directories."""
+    """Collect .rs source files, excluding target/ and test directories.
+
+    The docstring already promised the test exclusion but the body only skipped
+    ``target``, so ``test.rs`` / ``tests/`` were read like production code. That
+    was enough for ``_find_enforcement`` to satisfy "all token mutation
+    functions call require_auth" from a test helper that calls it while the real
+    entry point does not — and to report the *test* file as the enforcement
+    location. Skip on the path components below *root* so the check does not
+    depend on where the repo happens to be checked out. (#2514)
+    """
     rs_files: list[Path] = []
     for f in sorted(root.rglob("*.rs")):
-        parts_lower = [p.lower() for p in f.parts]
-        if "target" in parts_lower:
+        try:
+            rel_parts = f.relative_to(root).parts
+        except ValueError:
+            rel_parts = f.parts
+        if any(p.lower() in _RS_SKIP_DIRS for p in rel_parts[:-1]):
+            continue
+        name = f.name.lower()
+        if name in _RS_TEST_FILENAMES or name.endswith(("_test.rs", "_tests.rs")):
             continue
         rs_files.append(f)
     return rs_files
+
+
+_RS_TEST_MOD_RE = re.compile(r"#\[cfg\(test\)\]\s*mod\s+\w+\s*\{.*", re.DOTALL)
+
+
+def _strip_rs_test_modules(content: str) -> str:
+    """Drop a trailing ``#[cfg(test)] mod … { … }`` block from Rust *content*.
+
+    Only the tail is removed, so the line numbers of the production code above
+    it stay valid for an enforcement location. Shared by the dependency scan and
+    the enforcement reader, which previously only stripped in the former. (#2514)
+    """
+    return _RS_TEST_MOD_RE.sub("", content)
+
+
+# ── engagement-scope narrowing ─────────────────────────────────────────────
+
+
+def _scope_path_filters(scope: dict) -> tuple[set[str], set[str]]:
+    """Return the lower-cased ``(inScope, outOfScope)`` path fragments.
+
+    The Phase-0 ``scope.json`` artifact (``ScopeArtefact``) has no ``files``
+    key — it carries ``inScope`` / ``outOfScope``, which is what every other
+    scope-consuming module reads. Keying the filters on ``files`` meant they
+    never fired, so the scans covered every source file under the source root,
+    including the ones Phase 0 explicitly put out of scope (a mock oracle then
+    lands in threat-model.json as a critical price-feed dependency). ``files``
+    stays as a legacy fallback for hand-written scopes; non-string entries are
+    dropped rather than crashing the scan. (#2513)
+    """
+    src = scope or {}
+
+    def _strs(key: str) -> list[str]:
+        return [s.lower() for s in (src.get(key) or []) if isinstance(s, str) and s]
+
+    return set(_strs("inScope") or _strs("files")), set(_strs("outOfScope"))
+
+
+def _keep_in_scope(files: list[Path], scope: dict) -> list[Path]:
+    """Narrow *files* to the engagement scope (in-scope kept, out-of-scope dropped)."""
+    in_set, out_set = _scope_path_filters(scope)
+    if not in_set and not out_set:
+        return files
+    kept: list[Path] = []
+    for f in files:
+        path = str(f).lower()
+        if in_set and not any(s in path for s in in_set):
+            continue
+        if any(s in path for s in out_set):
+            continue
+        kept.append(f)
+    return kept
 
 
 # ── Soroban token behaviour checklist ──────────────────────────────────────
@@ -376,7 +451,13 @@ _RS_DEPENDENCY_PATTERNS: list[tuple[re.Pattern[str], str, str, bool, str]] = [
         "raw invoke — return value must be validated, callee address must be trusted",
     ),
     (
-        re.compile(r"Client::new\b"),
+        # `token::Client::new(&env, &addr)` — the canonical Soroban idiom — also
+        # matched this generic probe, and because the dedup key is
+        # (file, function, dep_type) the one call site was emitted twice with
+        # contradictory fields (`token-client`/manipulable/critical *and*
+        # `client-instantiation`/not-manipulable/high). The lookbehind keeps
+        # this probe for genuinely generic clients. (#2546)
+        re.compile(r"(?<!token::)\bClient::new\b"),
         "client-instantiation",
         "Contract client instantiation",
         False,
@@ -449,16 +530,7 @@ def _scan_soroban_external_state_dependencies(
 ) -> list[ExternalStateDependency]:
     """Scan Rust sources for external state dependencies in Soroban contracts."""
     source_root = _find_rs_source_root(repo)
-    rs_files = _collect_rs_source_files(source_root)
-
-    # Filter to scope if provided
-    scope_files = scope.get("files", [])
-    if scope_files:
-        scope_set = {f.lower() for f in scope_files}
-        rs_files = [
-            f for f in rs_files
-            if any(s in str(f).lower() for s in scope_set)
-        ]
+    rs_files = _keep_in_scope(_collect_rs_source_files(source_root), scope)
 
     results: list[ExternalStateDependency] = []
     seen: set[tuple[str, str, str]] = set()
@@ -470,12 +542,7 @@ def _scan_soroban_external_state_dependencies(
             continue
 
         # Strip test modules
-        content = re.sub(
-            r"#\[cfg\(test\)\]\s*mod\s+\w+\s*\{.*",
-            "",
-            content,
-            flags=re.DOTALL,
-        )
+        content = _strip_rs_test_modules(content)
 
         rel = str(rs_file.relative_to(repo))
         lines = content.splitlines()
@@ -782,10 +849,20 @@ def _assumptions_from_chain_checks(
             enforcedInCode=False,
             breakageConsequence="Transient state persists within sub-calls enabling cross-function reentrancy via transient slots",
         ))
+        # EIP-1153 the other way round: a frame's TSTORE writes ARE rolled back
+        # when that frame reverts, so "stale transient data observable by the
+        # caller after a reverted sub-call" cannot happen on a compliant EVM and
+        # the p4 lane it drove always closed as a non-finding. The real hazard is
+        # the discard itself — a lock or cache set in a frame that later reverts
+        # is silently released. (#2515)
         results.append(EnvironmentAssumption(
-            assumption="try/catch blocks do not clear transient storage on revert",
+            assumption="Transient storage writes are reverted with the frame that made them",
             enforcedInCode=False,
-            breakageConsequence="Reverted sub-call leaves stale transient data observable by caller",
+            breakageConsequence=(
+                "A transient reentrancy lock or cached value set in a frame that "
+                "later reverts is silently discarded; a caller try/catching a "
+                "sub-call cannot observe transient state the callee wrote"
+            ),
         ))
 
     # CREATE2 / metamorphic
@@ -982,16 +1059,7 @@ def _scan_external_state_dependencies(
 ) -> list[ExternalStateDependency]:
     """Scan Solidity sources for external view/pure calls that match dependency patterns."""
     source_root = _find_source_root(repo)
-    sol_files = sorted(source_root.rglob("*.sol"))
-
-    # Filter to scope if provided
-    scope_files = scope.get("files", [])
-    if scope_files:
-        scope_set = {f.lower() for f in scope_files}
-        sol_files = [
-            f for f in sol_files
-            if any(s in str(f).lower() for s in scope_set)
-        ]
+    sol_files = _keep_in_scope(sorted(source_root.rglob("*.sol")), scope)
 
     results: list[ExternalStateDependency] = []
     seen: set[tuple[str, str, str]] = set()
@@ -1121,16 +1189,36 @@ _ENFORCEMENT_PROBES: list[tuple[tuple[str, ...], re.Pattern[str], re.Pattern[str
     # a deadline merely bounds the window, so a deadline-but-no-nonce signature
     # is still replayable until expiry. Gating on `deadline` flipped exactly that
     # bug to "enforced", masking the replay hazard the assumption exists to catch.
+    #
+    # A nonce also only stops replay when it is CONSUMED: the bare `nonces`
+    # identifier is satisfied by a declared-but-never-incremented
+    # `mapping(address => uint256) public nonces;` sitting near an `ecrecover`,
+    # which flipped a fully replayable signature to "enforced". Require a
+    # mutation of the counter. (#2491)
     (
         ("signatures include domain separator",),
         re.compile(r"\becrecover\b|_hashTypedDataV4|\bpermit\b", re.IGNORECASE),
-        re.compile(r"\bnonces?\b|_useNonce"),
+        re.compile(
+            r"_useNonce\s*\(|\+\+\s*_?nonces?\b|"
+            r"\b_?nonces?\b\s*(?:\[[^\]]*\])?\s*(?:\+\+|\+=)|"
+            r"\b_?nonces?\b\s*(?:\[[^\]]*\])?\s*=\s*[^;]*\+\s*1"
+        ),
     ),
-    # EVM: initialiser cannot be re-called after upgrade.
+    # EVM: initialiser cannot be re-called after upgrade. Enforcement is the
+    # `initializer` / `reinitializer` modifier on the signature, a constructor
+    # `_disableInitializers()`, or an explicit re-entry check on a hand-rolled
+    # flag. The bare `\binitiali[sz]ed\b` matched an unused `bool public
+    # initialized;` declaration and reported a genuinely re-callable initialiser
+    # as enforced — the exact bug the assumption exists to catch. (#2491)
     (
         ("initialiser cannot be re-called", "initializer cannot be re-called"),
         re.compile(r"\bfunction\s+initiali[sz]e\b", re.IGNORECASE),
-        re.compile(r"\binitiali[sz]er\b|_disableInitializers|\binitiali[sz]ed\b"),
+        re.compile(
+            r"\)[^;{]*\b(?:re)?initiali[sz]er\b|_disableInitiali[sz]ers|"
+            r"require\s*\(\s*!\s*_?initiali[sz]ed\b|"
+            r"if\s*\(\s*_?initiali[sz]ed\s*\)",
+            re.IGNORECASE,
+        ),
     ),
     # EVM: fee-on-transfer handled via a measured balance delta.
     (
@@ -1157,17 +1245,16 @@ def _collect_enforcement_sources(
     else:
         candidates = sorted(_find_source_root(repo).rglob("*.sol"))
 
-    scope_files = scope.get("files", [])
-    scope_set = {f.lower() for f in scope_files} if scope_files else None
-
     sources: list[tuple[str, list[str]]] = []
-    for f in candidates:
-        if scope_set and not any(s in str(f).lower() for s in scope_set):
-            continue
+    for f in _keep_in_scope(candidates, scope):
         try:
             content = f.read_text(errors="replace")
         except OSError:
             continue
+        if is_soroban:
+            # Enforcement must come from production code — a `#[cfg(test)]` mod
+            # that calls require_auth does not gate the real entry point. (#2514)
+            content = _strip_rs_test_modules(content)
         try:
             rel = str(f.relative_to(repo))
         except ValueError:
@@ -1253,8 +1340,20 @@ def run_environment_audit(
     assumptions.extend(_assumptions_from_actors(actors))
     assumptions.extend(_assumptions_from_scope(scope))
 
-    framework = (fingerprint.get("framework") or "").lower()
-    is_soroban = framework == "soroban"
+    # Framework lives in environment.json (detect_framework → env.framework),
+    # not the Fingerprint — reading it off the fingerprint always came back
+    # empty, so the whole Soroban branch was dead in a real pipeline run and a
+    # Rust target silently got the EVM path (chain checks, the weird-ERC20
+    # checklist, erc20-verifier, and a `*.sol` scan that matches nothing) with
+    # zero TTL/panic/require_auth assumptions. Read environment first, fall back
+    # to the fingerprint for older artifacts; substring match mirrors
+    # trust_boundaries. (#2490)
+    framework = (
+        (environment or {}).get("framework")
+        or fingerprint.get("framework")
+        or ""
+    ).lower()
+    is_soroban = "soroban" in framework
 
     if is_soroban:
         _log("Soroban target detected — using Soroban assumption heuristics")

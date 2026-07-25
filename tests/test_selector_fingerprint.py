@@ -1417,6 +1417,33 @@ contract BadPermitNoRecover {
 }
 """
 
+# The compliant counterpart to ERC2612_NO_ECRECOVER_SOL: a real `ecrecover(...)`
+# call in the permit body, not merely the word in a comment, so the false-positive
+# side of the ecrecover check is exercised against genuine code. (#3261)
+ERC2612_ECRECOVER_SOL = """\
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+contract GoodPermit {
+    bytes32 public DOMAIN_SEPARATOR;
+    mapping(address => uint256) public nonces;
+
+    function permit(
+        address owner, address spender, uint256 value,
+        uint256 deadline, uint8 v, bytes32 r, bytes32 s
+    ) external {
+        require(block.timestamp <= deadline, "expired");
+        bytes32 digest = keccak256(
+            abi.encodePacked("\\x19\\x01", DOMAIN_SEPARATOR,
+                keccak256(abi.encode(owner, spender, value, nonces[owner]++, deadline)))
+        );
+        address signer = ecrecover(digest, v, r, s);
+        require(signer == owner, "bad sig");
+        _approve(owner, spender, value);
+    }
+}
+"""
+
 ERC2612_IMMUTABLE_DOMAIN_SOL = """\
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.0;
@@ -1473,11 +1500,12 @@ class TestCheckErc2612Deep:
         assert ecr_diffs[0].risk == "critical"
 
     def test_ecrecover_present_ok(self):
-        _check_erc2612("Good.sol", ERC2612_PERMIT_SOL)
-        # Compliant permit has ecrecover comment; the check looks for ecrecover keyword
-        # In the fixture, the body doesn't have ecrecover (it has a comment)
-        # so this might flag — that's intentional, the checker needs actual ecrecover
-        pass  # covered by existing test_compliant_permit
+        # The body used to discard the result and end in `pass`, so the
+        # false-positive side of the ecrecover check was unasserted: inverting
+        # the condition would emit a critical "missing ecrecover" diff on every
+        # compliant permit and this test would still pass. (#3261)
+        diffs = _check_erc2612("Good.sol", ERC2612_ECRECOVER_SOL)
+        assert [d for d in diffs if "ecrecover" in d.issue] == []
 
     def test_immutable_domain_separator(self):
         diffs = _check_erc2612("Immutable.sol", ERC2612_IMMUTABLE_DOMAIN_SOL)

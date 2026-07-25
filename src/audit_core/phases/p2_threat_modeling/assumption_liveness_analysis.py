@@ -12,6 +12,7 @@ import json
 import logging
 import re
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from pathlib import Path
 
 from audit_core.models import (
@@ -56,8 +57,9 @@ _IMPACT_KEYWORDS: dict[str, list[str]] = {
     # "blocked"/"blocks" (protocol is blocked) — NOT bare "block", which
     # greedily matched "block.timestamp", "block production", and weird-erc20
     # "blocklisting", mislabelling timestamp/MEV assumptions as liveness. (#982)
-    # "dead"/"locked" are matched word-anchored (see _WORD_ANCHORED) so they no
-    # longer greedily match "deadline"/"unlocked" the same way. (#1834)
+    # "dead"/"locked"/"blocks" are matched word-anchored (see _WORD_ANCHORED) so
+    # they no longer greedily match "deadline"/"unlocked"/"blocks are produced"
+    # the same way. (#1834, #2521, #2522)
     "liveness-failure": ["stuck", "halt", "blocked", "blocks", "freeze",
                           "pause", "stop", "unavailable", "dead", "locked"],
     "operational-friction": ["manual", "operator", "admin", "governance",
@@ -72,9 +74,26 @@ _IMPACT_KEYWORDS: dict[str, list[str]] = {
 # "event" ⊂ "prevent", "chain" ⊂ "chainlink", "ttl" ⊂ "settlement". Anchored
 # with \b…\b so only the standalone word (and its common inflections) matches.
 # Stem keywords (e.g. "expir", "manipulat", "archiv") stay plain substrings. (#1834)
+# A pattern may also demand context rather than just a boundary, when the bare
+# word is ambiguous across senses — see "blocks" below. (#2522)
 _WORD_ANCHORED: dict[str, re.Pattern[str]] = {
     "dead": re.compile(r"\bdead(?:lock(?:ed|s|ing)?|man)?\b"),
-    "locked": re.compile(r"\block(ed|s)?\b"),
+    # Only the past participle: the old `\block(ed|s)?\b` made the `(ed|s)?`
+    # group optional, so the benign verb "lock"/"locks" matched and a plain
+    # vote-escrow assumption ("Users lock tokens for 4 years; the owner sets
+    # the multiplier") became liveness-failure + privileged-recovery, i.e. a
+    # spurious High `expensive-recovery-path`. "lockup"/"locking" stay out —
+    # in DeFi they usually name a benign vesting period, so the signal cannot
+    # be established soundly and is withheld. (#2521)
+    "locked": re.compile(r"\blocked\b"),
+    # The verb sense only ("the guard blocks all withdrawals"), never the
+    # plural chain-block noun ("blocks are produced every 12 seconds") — that
+    # is the same mislabel #982 removed when it dropped bare "block", and the
+    # plural slipped back in as a plain substring. (#2521, #2522)
+    "blocks": re.compile(
+        r"\bblocks\s+(?:the|all|any|every|users?|withdraw\w*|deposit\w*"
+        r"|redemption\w*|transfer\w*|claim\w*|execution|settlement)\b"
+    ),
     "log": re.compile(r"\blog(s|ged|ging|ger)?\b"),
     "event": re.compile(r"\bevent(s)?\b"),
     "chain": re.compile(r"\bchain(s)?\b"),
@@ -242,18 +261,86 @@ def _infer_who_pays(stmt: str, permissionless: bool) -> str:
 # ── Prior-phase artifact import ──────────────────────────────────────
 
 
-def import_assumptions_from_artifacts(
-    artifact_paths: Sequence[str | Path],
-) -> list[str]:
-    """Extract assumption strings from prior audit phase JSON artefacts.
+# Top-level artefact keys whose value is an assumption list (or a single
+# string). `environmentAssumptions` is threat-model.json's own key — the very
+# artefact of this phase, holding the environment assumptions and their
+# enforcement sites. Its absence meant that pointing the tool at the threat
+# model produced an empty ledger and an all-clear risk summary. (#2493)
+_KEYS = ("assumptions", "assumption", "environmentAssumptions",
+         "environmentNotes", "configDependencies", "externalDependencies",
+         "timingAssumptions", "feeAssumptions")
 
-    Looks for 'assumptions', 'assumption', 'environmentNotes', and
-    'configDependencies' keys in each artifact file.
+# Containers whose *elements* carry their own assumption lists, e.g.
+# threat-model.json's trustBoundaries[].assumptions. (#2493)
+_NESTED_CONTAINERS = ("trustBoundaries",)
+
+# Assumption entries are frequently objects, not strings (threat-model.json's
+# EnvironmentAssumption, oapp-integration-misuse.json's ProtocolAssumption).
+# Most-specific field first; the statement is the assumption text alone.
+_STATEMENT_FIELDS = ("assumption", "statement", "description", "text")
+
+# The consequence-of-violation field is carried separately rather than folded
+# into the statement: str(dict) put the whole Python repr in the ledger's
+# `statement` column and let the classifiers key off unrelated fields — e.g.
+# "spoofed messages" in `violationImpact` made the row `exploitability`
+# regardless of what the assumption actually said. (#2520)
+_IMPACT_FIELDS = ("violationImpact", "breakageConsequence", "impact")
+
+
+def _record_from_entry(entry: object) -> dict[str, str] | None:
+    """Normalise one assumption entry into a ``{statement, violationImpact}``.
+
+    Returns ``None`` when the entry carries no usable statement — an object
+    with no recognisable assumption text is withheld rather than rendered as a
+    Python repr. (#2520)
     """
-    extracted: list[str] = []
-    _KEYS = ("assumptions", "assumption", "environmentNotes",
-             "configDependencies", "externalDependencies",
-             "timingAssumptions", "feeAssumptions")
+    if isinstance(entry, dict):
+        stmt = ""
+        for f in _STATEMENT_FIELDS:
+            val = entry.get(f)
+            if isinstance(val, str) and val.strip():
+                stmt = val.strip()
+                break
+        if not stmt:
+            return None
+        impact = ""
+        for f in _IMPACT_FIELDS:
+            val = entry.get(f)
+            if isinstance(val, str) and val.strip():
+                impact = val.strip()
+                break
+        return {"statement": stmt, "violationImpact": impact}
+    if isinstance(entry, str) and entry.strip():
+        return {"statement": entry.strip(), "violationImpact": ""}
+    # Numbers/booleans/nested lists are not assumption statements.
+    return None
+
+
+def _records_from_value(val: object) -> list[dict[str, str]]:
+    """Extract assumption records from one artefact key's value."""
+    out: list[dict[str, str]] = []
+    if isinstance(val, list):
+        for entry in val:
+            rec = _record_from_entry(entry)
+            if rec is not None:
+                out.append(rec)
+    else:
+        rec = _record_from_entry(val)
+        if rec is not None:
+            out.append(rec)
+    return out
+
+
+def import_assumption_records_from_artifacts(
+    artifact_paths: Sequence[str | Path],
+) -> list[dict[str, str]]:
+    """Extract assumption records from prior audit phase JSON artefacts.
+
+    Each record is ``{"statement": ..., "violationImpact": ...}``. Reads the
+    top-level `_KEYS` plus the nested `_NESTED_CONTAINERS` assumption lists,
+    and handles both string and object-valued entries. (#2493, #2520)
+    """
+    extracted: list[dict[str, str]] = []
     for p in artifact_paths:
         path = Path(p)
         if not path.is_file():
@@ -270,12 +357,21 @@ def import_assumptions_from_artifacts(
             _log(f"Artifact is not a JSON object, skipping: {path}")
             continue
         for key in _KEYS:
-            val = data.get(key)
-            if isinstance(val, list):
-                extracted.extend(str(v) for v in val if v)
-            elif isinstance(val, str) and val:
-                extracted.append(val)
+            extracted.extend(_records_from_value(data.get(key)))
+        for key in _NESTED_CONTAINERS:
+            # `or []` — an explicit JSON null needs more than .get()'s default.
+            for element in data.get(key) or []:
+                if isinstance(element, dict):
+                    extracted.extend(_records_from_value(element.get("assumptions")))
     return extracted
+
+
+def import_assumptions_from_artifacts(
+    artifact_paths: Sequence[str | Path],
+) -> list[str]:
+    """Extract assumption statements from prior audit phase JSON artefacts."""
+    return [r["statement"]
+            for r in import_assumption_records_from_artifacts(artifact_paths)]
 
 
 # ── Scenario generators ──────────────────────────────────────────────
@@ -305,9 +401,11 @@ def _gen_no_traffic(
     if not triggered and not _has_timing(ledger):
         return []
     if not triggered:
+        # Reached only when `_has_timing` is true, and the filter below takes a
+        # strict superset of the timing rows — so the slice always yields one
+        # element. A second empty-`triggered` bail-out sat after this line and
+        # could never fire; it read as a real degradation path. (#2548)
         triggered = [r.id for r in ledger if r.dependencyType in ("timing", "environment")][:1]
-    if not triggered:
-        return []
     return [LivenessScenario(
         id="no-traffic-extended",
         title="No traffic for extended period",
@@ -713,6 +811,10 @@ def compute_risk_summary(
     ledger: list[AssumptionLedgerRow],
 ) -> str:
     """Aggregate risk across scenarios and ledger rows."""
+    if not scenarios and not ledger:
+        # Nothing in the ledger means nothing was analysed — not a clean bill
+        # of health, though it used to render as "low". Empty ≠ clean. (#2493)
+        return "unknown — no assumptions in the ledger; nothing was analysed"
     if not scenarios:
         return "low — no weird-condition scenarios detected"
     sev_order = {"critical": 4, "high": 3, "medium": 2, "low": 1}
@@ -737,14 +839,21 @@ def compute_risk_summary(
 
 def _validate_input(inp: AssumptionLivenessInput) -> list[str]:
     errs: list[str] = []
-    total = (len(inp.manualAssumptions) + len(inp.environmentAssumptions)
-             + len(inp.configDependencies) + len(inp.externalActorAssumptions)
-             + len(inp.timingAssumptions) + len(inp.feeAssumptions))
-    if total == 0 and not inp.priorPhaseArtifacts:
-        errs.append("No assumptions provided and no prior-phase artifacts specified")
     all_stmts: list[str] = []
     for field_name in _SOURCE_MAP:
-        all_stmts.extend(getattr(inp, field_name, []))
+        # `or []` — an explicit None needs more than getattr's default.
+        all_stmts.extend(getattr(inp, field_name, None) or [])
+    if not all_stmts:
+        # Naming prior-phase artefacts used to suppress this error outright, so
+        # an import that yielded nothing (the threat-model.json case, #2493)
+        # wrote an empty ledger with no complaint. Validation now runs on the
+        # post-import set: artefacts that produced nothing are an error, not a
+        # licence to stay silent. Empty ≠ clean.
+        if inp.priorPhaseArtifacts:
+            errs.append("No assumptions provided and the prior-phase artifacts "
+                        "yielded none — nothing was analysed")
+        else:
+            errs.append("No assumptions provided and no prior-phase artifacts specified")
     seen: set[str] = set()
     for s in all_stmts:
         if s in seen:
@@ -885,23 +994,52 @@ def analyze_assumption_liveness(
     """Run assumption liveness analysis and return the report."""
     _log("Starting assumption liveness analysis")
 
-    errors = _validate_input(inp)
-
-    # Import from prior-phase artifacts
+    # Import from prior-phase artifacts BEFORE validating, and into a local
+    # copy. The import used to run after `_validate_input` and write back onto
+    # `inp.environmentAssumptions`: imported duplicates escaped the duplicate
+    # check entirely, and because AssumptionLivenessInput is a plain mutable
+    # dataclass a second call on the same object kept growing the ledger.
+    # (#2523)
+    work = inp
+    impacts: dict[str, str] = {}
+    dup_errors: list[str] = []
     if inp.priorPhaseArtifacts:
-        imported = import_assumptions_from_artifacts(inp.priorPhaseArtifacts)
-        if imported:
-            _log(f"Imported {len(imported)} assumptions from prior phases")
-            inp.environmentAssumptions = list(inp.environmentAssumptions) + imported
+        records = import_assumption_records_from_artifacts(inp.priorPhaseArtifacts)
+        seen: set[str] = set()
+        for field_name in _SOURCE_MAP:
+            seen.update(getattr(inp, field_name, None) or [])
+        fresh: list[str] = []
+        for rec in records:
+            stmt = rec["statement"]
+            if stmt in seen:
+                # Report it, but do not add a second identical ledger row.
+                dup_errors.append(f"Duplicate assumption (imported): {stmt!r}")
+                continue
+            seen.add(stmt)
+            fresh.append(stmt)
+            if rec["violationImpact"]:
+                impacts[stmt] = rec["violationImpact"]
+        if fresh:
+            _log(f"Imported {len(fresh)} assumptions from prior phases")
+        work = replace(inp,
+                       environmentAssumptions=list(inp.environmentAssumptions) + fresh)
+
+    errors = _validate_input(work) + dup_errors
 
     # Build ledger
-    ledger = build_ledger(inp)
+    ledger = build_ledger(work)
+    for row in ledger:
+        # The imported entry's consequence-of-violation rides alongside the
+        # statement instead of inside it, so the classifiers never key off
+        # it. (#2520)
+        if not row.notes and row.statement in impacts:
+            row.notes = f"violation impact: {impacts[row.statement]}"
     _log(f"Built ledger with {len(ledger)} rows")
 
     # Generate scenarios
     scenarios: list[LivenessScenario] = []
     for gen in _SCENARIO_GENERATORS:
-        scenarios.extend(gen(ledger, inp))
+        scenarios.extend(gen(ledger, work))
     _log(f"Generated {len(scenarios)} weird-condition scenarios")
 
     risk = compute_risk_summary(scenarios, ledger)

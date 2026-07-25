@@ -483,8 +483,15 @@ class TestCollectDocs:
         assert "Whitepaper" in result
 
 
-class TestGenerateSpecDriftLLM:
-    def _setup_repo(self, tmp_path: Path) -> Path:
+# `class TestGenerateSpecDriftLLM` used to sit here holding a `_setup_repo`
+# helper and no test methods at all — dead code that read as coverage for a
+# field nothing populates. Its fixture now drives the real contract below. (#3260)
+
+
+class TestRunDocReconLLM:
+
+    def _drifting_repo(self, tmp_path: Path) -> Path:
+        """A repo whose README and NatSpec disagree about the vesting curve."""
         src = tmp_path / "src"
         src.mkdir()
         (src / "Vault.sol").write_text(
@@ -498,22 +505,17 @@ class TestGenerateSpecDriftLLM:
         )
         return tmp_path
 
-
-
-
-
-
-
-
-
-
-
-
-
-class TestRunDocReconLLM:
-
     def test_orchestrator_default_no_llm(self, tmp_path: Path):
-        result = run_doc_recon(tmp_path, {}, {}, output_dir=tmp_path / "out")
+        # `specDrift == []` on a bare tmp_path was trivially true — the producer
+        # never assigns the field, so the assertion held even with the whole
+        # spec-drift plumbing deleted. Drive a repo that *does* drift and pin
+        # both halves of the real contract: the producer locates the documents
+        # (specDriftSources) and deliberately leaves the drift items themselves
+        # to the agent, so an empty specDrift is a documented hand-off rather
+        # than a producer that silently did nothing. (#3260)
+        repo = self._drifting_repo(tmp_path)
+        result = run_doc_recon(repo, {}, {}, output_dir=tmp_path / "out")
+        assert result.specDriftSources.readme == "README.md"
         assert result.specDrift == []
 
 

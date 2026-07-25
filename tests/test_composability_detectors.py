@@ -149,20 +149,36 @@ class TestReturnValueAssumptions:
         result = run_return_value_assumptions(unsafe_repo, {})
         findings = result["returnValueAssumptions"]
         arithmetic = [f for f in findings if f["returnHandling"] == "arithmetic"]
-        if arithmetic:
-            assert arithmetic[0]["risk"] in ("high", "medium")
+        # `if arithmetic:` made a detector that returns nothing at all read the
+        # same as one that classifies correctly — assert the finding exists
+        # before asserting its properties. (#3236)
+        assert arithmetic, "no arithmetic-handling finding for the oracle read"
+        assert arithmetic[0]["risk"] in ("high", "medium")
 
     def test_scope_filtering(self, combined_repo: Path) -> None:
         """Only in-scope files should be analysed."""
         scope = {"inScope": ["src/Vault.sol"]}
         result = run_return_value_assumptions(combined_repo, scope)
+        # An empty result satisfies the `for` vacuously, so a filter that drops
+        # everything looked identical to one that works. Pin that the in-scope
+        # file still yields findings. (#3236)
+        assert result["summary"]["total"] > 0
         for f in result["returnValueAssumptions"]:
             assert f["file"].startswith("src/Vault.sol")
 
     def test_out_of_scope_excluded(self, combined_repo: Path) -> None:
         """Out-of-scope files should be excluded."""
+        unfiltered = run_return_value_assumptions(combined_repo, {})
+        # The exclusion only means something if UnsafeVault.sol is flagged when
+        # it is *not* excluded — otherwise the assertion below is vacuous. (#3236)
+        assert any(
+            "UnsafeVault" in f["file"]
+            for f in unfiltered["returnValueAssumptions"]
+        )
+
         scope = {"outOfScope": ["src/UnsafeVault.sol"]}
         result = run_return_value_assumptions(combined_repo, scope)
+        assert result["summary"]["total"] > 0
         for f in result["returnValueAssumptions"]:
             assert "UnsafeVault" not in f["file"]
 
@@ -197,24 +213,27 @@ class TestTokenCompatibilityMatrix:
         result = run_token_compatibility_matrix(vault_repo, {})
         matrix = result["tokenCompatibilityMatrix"]
         deposit = [e for e in matrix if e["function"] == "deposit"]
-        if deposit:
-            assert deposit[0]["feeOnTransfer"]["safe"] is True
+        # Deleting the detector entirely (empty matrix) skipped the `if` and the
+        # test stayed green — an auditor would read "deposit is fee-on-transfer
+        # safe" off a verdict that was never computed. (#3236)
+        assert deposit, "no matrix entry produced for deposit"
+        assert deposit[0]["feeOnTransfer"]["safe"] is True
 
     def test_vault_deposit_erc777_safe(self, vault_repo: Path) -> None:
         """Vault deposit with nonReentrant should be ERC-777 safe."""
         result = run_token_compatibility_matrix(vault_repo, {})
         matrix = result["tokenCompatibilityMatrix"]
         deposit = [e for e in matrix if e["function"] == "deposit"]
-        if deposit:
-            assert deposit[0]["erc777Callback"]["safe"] is True
+        assert deposit, "no matrix entry produced for deposit"  # (#3236)
+        assert deposit[0]["erc777Callback"]["safe"] is True
 
     def test_vault_deposit_no_return_safe(self, vault_repo: Path) -> None:
         """Vault using SafeERC20 should be no-return-transfer safe."""
         result = run_token_compatibility_matrix(vault_repo, {})
         matrix = result["tokenCompatibilityMatrix"]
         deposit = [e for e in matrix if e["function"] == "deposit"]
-        if deposit:
-            assert deposit[0]["noReturnTransfer"]["safe"] is True
+        assert deposit, "no matrix entry produced for deposit"  # (#3236)
+        assert deposit[0]["noReturnTransfer"]["safe"] is True
 
     def test_unsafe_vault_flags_issues(self, unsafe_repo: Path) -> None:
         """UnsafeVault should fail multiple checks."""
@@ -238,6 +257,10 @@ class TestTokenCompatibilityMatrix:
         """Only in-scope files should be analysed."""
         scope = {"inScope": ["src/UnsafeVault.sol"]}
         result = run_token_compatibility_matrix(combined_repo, scope)
+        # A filter that drops everything must not pass as a filter that
+        # works — the in-scope file still has value-moving functions. (#3236)
+        assert result["summary"]["functionsAnalysed"] > 0
+        assert result["tokenCompatibilityMatrix"]
         for e in result["tokenCompatibilityMatrix"]:
             assert e["file"].startswith("src/UnsafeVault")
 
@@ -308,10 +331,19 @@ class TestReadOnlyReentrancyScan:
 
     def test_scope_exclusion(self, vault_repo: Path) -> None:
         """Out-of-scope contracts should be excluded."""
+        # Excluding the repo's only contract legitimately empties the result, so
+        # the `for` alone proved nothing. Anchor it against the unfiltered run:
+        # the finding must exist first, then be removed by the filter. (#3236)
+        unfiltered = run_read_only_reentrancy_scan(vault_repo, {})
+        assert any(
+            "Vault" in f["viewFunction"]
+            for f in unfiltered["readOnlyReentrancy"]
+        )
+
         scope = {"outOfScope": ["Vault"]}
         result = run_read_only_reentrancy_scan(vault_repo, scope)
-        for f in result["readOnlyReentrancy"]:
-            assert "Vault" not in f["viewFunction"]
+        assert result["readOnlyReentrancy"] == []
+        assert result["summary"]["total"] == 0
 
 
 # ===========================================================================
