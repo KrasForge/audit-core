@@ -98,8 +98,16 @@ def find_account_compat_issues(
         # character-for-character, so every reported line index still lines up with
         # the raw source used for the human-readable snippet.
         text = strip_noncode(raw)
-        raw_lines = raw.splitlines()
-        for lineno, line in enumerate(text.splitlines(), start=1):
+        # Split on ``\n`` only, never ``str.splitlines()``: splitlines also breaks
+        # on ``\f`` / ``\v`` / ``\x1c``-``\x1e`` / ``\x85`` and the Unicode
+        # line separators, while ``_line_of`` numbers with ``count("\n")``. A source
+        # carrying any of those bytes used to report the NFT-transfer line one (or
+        # more) lines below the scheme the ecrecover shape anchors on -- two
+        # disagreeing line numbers for the same position, pointing the auditor at
+        # the wrong line. The same list also backs the raw snippets, so both shapes
+        # now index it consistently. (#2770)
+        raw_lines = raw.split("\n")
+        for lineno, line in enumerate(text.split("\n"), start=1):
             if is_erc721_transfer_line(line):
                 snip = raw_lines[lineno - 1].strip()[:120] \
                     if lineno <= len(raw_lines) else ""

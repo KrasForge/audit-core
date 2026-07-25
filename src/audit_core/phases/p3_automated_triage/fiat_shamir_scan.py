@@ -29,9 +29,11 @@ quiet):
   before challenge generation is flagged ``fiat-shamir-incomplete-transcript``.
 - **Unreconstructable transcript** — the Fiat-Shamir surface is present but the
   transcript can't be statically reconstructed (challenges squeezed by an opaque
-  external transcript object / library, or otherwise not tied to a concrete hash
-  in this file). Emit a ``fiat-shamir-review-checklist`` finding (absorbed-vs-
-  expected list) at lower confidence for expert review — never a silent pass.
+  external transcript object / library, or derived inside a nested assembly
+  (Yul) function, which sees only its own parameters and reaches calldata /
+  memory through raw pointers). Emit a ``fiat-shamir-review-checklist`` finding
+  (absorbed-vs-expected list) at lower confidence for expert review — never a
+  silent pass.
 
 Source-level heuristic pass, folds into triage.
 """
@@ -147,6 +149,8 @@ class _Func:
     name: str
     line: int
     body: str  # inner body, brace-exclusive (the signature is NOT included)
+    start: int = 0  # offset of the first byte of ``body`` in the source
+    end: int = 0    # offset just past the last byte of ``body``
 
 
 def _functions(text: str) -> list[_Func]:
@@ -160,8 +164,27 @@ def _functions(text: str) -> list[_Func]:
             continue  # interface / abstract declaration, no body
         end = _match_brace(text, brace)
         out.append(_Func(
-            m.group(1), _line_of(text, m.start()), text[brace + 1:end]))
+            m.group(1), _line_of(text, m.start()), text[brace + 1:end],
+            brace + 1, end))
     return out
+
+
+def _is_nested(funcs: list[_Func], func: _Func) -> bool:
+    """True when *func* is declared inside another function's body.
+
+    Solidity forbids nested function definitions, so a ``function`` inside
+    another function body is necessarily a **Yul** function in an ``assembly``
+    block. That matters for transcript reconstruction: a Yul function can only
+    see its own parameters (the language gives it no access to enclosing
+    Solidity variables) and it reads calldata / memory through raw pointers, so
+    the calldata identifiers a transcript absorbs — ``_proof`` /
+    ``_pubSignals`` — are *structurally guaranteed* never to appear in its
+    body. Testing absorption by identifier there is unsound in both directions.
+    (#2560)
+    """
+    return any(
+        f is not func and f.start <= func.start and func.end <= f.end
+        for f in funcs)
 
 
 def _commitment_names(text: str) -> list[str]:
@@ -227,15 +250,45 @@ def _challenge_deriver(funcs: list[_Func]) -> _Func | None:
     """The challenge-derivation function: one whose name speaks of a challenge /
     transcript, or whose body squeezes a challenge variable from a concrete
     transcript hash. Returns ``None`` when no reconstructable deriver exists."""
-    for f in funcs:
-        named = _CHALLENGE_RE.search(f.name) is not None
-        has_hash = _TRANSCRIPT_HASH_RE.search(f.body) is not None
-        if named and has_hash:
-            return f
-    for f in funcs:
-        if _TRANSCRIPT_HASH_RE.search(f.body) and _CHALLENGE_VAR_RE.search(f.body):
-            return f
-    return None
+    marked = [(f, _is_nested(funcs, f)) for f in funcs]
+
+    def _pick(pred) -> _Func | None:
+        # Within a criterion, a top-level (Solidity) deriver wins over a nested
+        # Yul one: its transcript is reconstructable by identifier, a Yul one's
+        # is not, so preferring it keeps a real check instead of degrading the
+        # file to a checklist. The criteria order itself is unchanged. (#2560)
+        for want_nested in (False, True):
+            for f, nested in marked:
+                if nested is want_nested and pred(f):
+                    return f
+        return None
+
+    return _pick(
+        lambda f: _CHALLENGE_RE.search(f.name) is not None
+        and _TRANSCRIPT_HASH_RE.search(f.body) is not None
+    ) or _pick(
+        lambda f: _TRANSCRIPT_HASH_RE.search(f.body) is not None
+        and _CHALLENGE_VAR_RE.search(f.body) is not None
+    )
+
+
+def _checklist_issue(
+    path: str, line: int, snippet: str, cause: str, expected_str: str,
+) -> FiatShamirIssue:
+    """A ``fiat-shamir-review-checklist`` finding: the Fiat-Shamir surface is
+    present but the transcript cannot be statically reconstructed — *cause* says
+    why. Lower-confidence expert review, never a silent pass and never a hard
+    (HIGH) incomplete-transcript claim the evidence can't carry. (#2560)"""
+    return FiatShamirIssue(
+        "fiat-shamir-review-checklist", path, line, snippet,
+        "a Fiat-Shamir verifier (PLONK / Halo2 / Nova / Bulletproofs) derives "
+        f"challenges from a transcript that cannot be statically reconstructed "
+        f"({cause}). This is a weak-Fiat-Shamir (\"Frozen Heart\") review "
+        "checklist, not a pass: confirm by hand that the transcript absorbs "
+        f"every EXPECTED value [{expected_str}] — all public inputs and every "
+        "prover commitment / round message — BEFORE the corresponding challenge "
+        "is drawn. A value the prover controls that is absorbed after (or never) "
+        "lets it grind the challenge and forge a proof (4.19 / 5.12 lane)")
 
 
 def find_fiat_shamir_issues(
@@ -261,32 +314,46 @@ def find_fiat_shamir_issues(
         pub = _PUBINPUT_RE.search(text)
         pub_token = pub.group(1) if pub else None
 
+        expected: list[str] = []
+        if pub_token:
+            expected.append(f"public inputs ({pub_token})")
+        expected.extend(commitments)
+        expected_str = ", ".join(expected) or "all public inputs + commitments"
+
         if deriver is None:
             # Fiat-Shamir surface present but the transcript can't be statically
             # reconstructed (challenges squeezed by an opaque external transcript
             # / library). Emit a checklist for expert review — never a silent
             # pass.
-            expected: list[str] = []
-            if pub_token:
-                expected.append(f"public inputs ({pub_token})")
-            expected.extend(commitments)
-            expected_str = ", ".join(expected) or "all public inputs + commitments"
             ch = _CHALLENGE_RE.search(text)
-            issues.append(FiatShamirIssue(
-                "fiat-shamir-review-checklist", path,
-                _line_of(text, ch.start() if ch else 0),
+            issues.append(_checklist_issue(
+                path, _line_of(text, ch.start() if ch else 0),
                 _snippet(text, ch.start() if ch else 0),
-                "a Fiat-Shamir verifier (PLONK / Halo2 / Nova / Bulletproofs) "
-                "derives challenges from a transcript that cannot be statically "
-                "reconstructed (the challenge is squeezed by an opaque external "
-                "transcript object / library, with no concrete keccak / Poseidon "
-                "absorb visible here). This is a weak-Fiat-Shamir (\"Frozen "
-                "Heart\") review checklist, not a pass: confirm by hand that the "
-                f"transcript absorbs every EXPECTED value [{expected_str}] — all "
-                "public inputs and every prover commitment / round message — "
-                "BEFORE the corresponding challenge is drawn. A value the prover "
-                "controls that is absorbed after (or never) lets it grind the "
-                "challenge and forge a proof (4.19 / 5.12 lane)"))
+                "the challenge is squeezed by an opaque external transcript "
+                "object / library, with no concrete keccak / Poseidon absorb "
+                "visible here",
+                expected_str))
+            continue
+
+        if _is_nested(funcs, deriver):
+            # The deriver is a nested assembly (Yul) function — the canonical
+            # snarkjs-generated PLONK verifier shape, whose
+            # ``calculateChallenges(pMem, pPublic)`` receives the transcript
+            # through Yul parameters and reads calldata through raw pointers.
+            # The declared calldata identifiers (``_proof`` / ``_pubSignals``)
+            # can never appear in such a body, so the identifier-absorption join
+            # below would report a *complete* transcript as two HIGH
+            # incomplete-transcript findings. The absorbed set is not
+            # recoverable here in either direction, so withhold the hard signal
+            # and degrade to the expert-review checklist. (#2560)
+            issues.append(_checklist_issue(
+                path, deriver.line, f"function {deriver.name}",
+                "the challenges are derived inside the nested assembly (Yul) "
+                f"function `{deriver.name}`, which by language rule sees only "
+                "its own parameters and reaches calldata / memory through raw "
+                "pointers, so the absorbed set cannot be recovered by "
+                "identifier",
+                expected_str))
             continue
 
         # -- reconstructable: enumerate expected absorbs vs the deriver body.

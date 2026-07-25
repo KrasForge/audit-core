@@ -153,6 +153,7 @@ _STATEVAR_RE = re.compile(
     r"(?P<mods>(?:(?:public|private|internal|constant|immutable|override)\s+)*)"
     r"(?P<name>\w+)\s*(?:=[^;]*)?;",
 )
+_MAPPING_TYPE_RE = re.compile(r"^mapping\s*\(")
 _VIS_RE = re.compile(r"\b(public|private|internal|external)\b")
 _MUT_RE = re.compile(r"\b(view|pure|payable)\b")
 _MODIFIER_TOKEN_RE = re.compile(r"\b([a-z]\w*)\s*(?:\([^)]*\))?", re.IGNORECASE)
@@ -282,6 +283,26 @@ def _parse_functions(body: str, base_offset: int, full: str) -> tuple[FunctionNo
     return tuple(funcs)
 
 
+def _is_state_var_type(vtype: str) -> bool:
+    """Whether a matched ``type`` group is a real state-variable type.
+
+    The plain alternative of `_STATEVAR_RE` can never contain a paren, so a
+    paren here only ever comes from the ``mapping(...)`` alternative. The old
+    guard stripped the bare word ``mapping`` and then rejected any type that
+    still held a "(" — which rejected *every* mapping, and together with the
+    ``mapping(`` entry in the skip tuple made mapping state variables
+    unparseable: `conservation_scan` and `effect_scan` saw no mapping-based
+    accounting at all. Accept a balanced ``mapping(...)`` (nesting included)
+    and keep rejecting anything else paren-shaped, which is not a
+    declaration. (#2578)
+    """
+    if "(" not in vtype and ")" not in vtype:
+        return True
+    if not _MAPPING_TYPE_RE.match(vtype):
+        return False
+    return vtype.endswith(")") and vtype.count("(") == vtype.count(")")
+
+
 def _parse_state_vars(body: str, base_offset: int, full: str) -> tuple[StateVarNode, ...]:
     out: list[StateVarNode] = []
     depth = 0
@@ -289,12 +310,14 @@ def _parse_state_vars(body: str, base_offset: int, full: str) -> tuple[StateVarN
     for line in body.splitlines(keepends=True):
         stripped = line.strip()
         # Only depth-0 (contract-level) lines, and not inside a function body.
+        # `mapping(` used to be skipped here, so a mapping declaration never even
+        # reached the regex — mapping state vars are storage like any other. (#2578)
         if depth == 0 and stripped and not stripped.startswith((
             "function", "modifier", "constructor", "event", "error", "struct",
-            "enum", "using", "import", "pragma", "mapping(", "//", "constructor",
+            "enum", "using", "import", "pragma", "//",
         )):
             m = _STATEVAR_RE.match(stripped)
-            if m and "(" not in m.group("type").replace("mapping", "", 1):
+            if m and _is_state_var_type(m.group("type")):
                 mods = m.group("mods")
                 vis_m = _VIS_RE.search(mods)
                 out.append(StateVarNode(

@@ -118,6 +118,68 @@ def test_non_hook_ignored():
     assert _shapes(NOT_A_HOOK) == set()
 
 
+# A commented-out delta op: the only `poolManager.swap(...)` in the callback sits
+# behind `//`, so nothing is actually left unsettled. (#2561)
+COMMENTED_DELTA = """
+contract Router is BaseHook {
+    function unlockCallback(bytes calldata data)
+        external onlyPoolManager returns (bytes memory) {
+        // poolManager.swap(key, params, "");  // moved to the periphery router
+        return abi.encode(0);
+    }
+}
+"""
+
+# A prose block comment that merely *mentions* the manager check; the callback
+# itself is wide open. (#2561)
+COMMENT_FAKE_GUARD = """
+contract Bad is BaseHook {
+    function unlockCallback(bytes calldata data) external override returns (bytes memory) {
+        /* only the PoolManager reaches this: require(msg.sender == poolManager)
+           is enforced by the manager's own unlock() lock. */
+        return "";
+    }
+}
+"""
+
+# A permission flag that is commented out, next to a live one that is honoured.
+COMMENTED_PERMISSION = """
+contract P is BaseHook {
+    function getHookPermissions() public pure returns (Hooks.Permissions memory) {
+        return Hooks.Permissions({
+            // beforeSwap: true,  // re-enable once the router lands
+            afterSwap: true
+        });
+    }
+    function afterSwap(address, PoolKey calldata, IPoolManager.SwapParams calldata,
+        BalanceDelta, bytes calldata) external returns (bytes4, int128) {
+        require(msg.sender == address(poolManager));
+        return (this.afterSwap.selector, 0);
+    }
+}
+"""
+
+
+def test_commented_delta_op_not_flagged():
+    # The callback's only swap() is commented out, so no delta is ever opened;
+    # matching raw source reported a phantom unsettled-delta an auditor would
+    # have to chase into a dead comment. (#2561)
+    assert "unsettled-delta" not in _shapes(COMMENTED_DELTA)
+
+
+def test_comment_cannot_fake_manager_guard():
+    # A block comment quoting `require(msg.sender == poolManager)` satisfied the
+    # guard regex on raw source, hiding a completely unauthenticated
+    # unlockCallback — a missed high-severity bug. (#2561)
+    assert "callback-auth" in _shapes(COMMENT_FAKE_GUARD)
+
+
+def test_commented_permission_flag_not_flagged():
+    # A commented-out `beforeSwap: true` in getHookPermissions is not a declared
+    # permission bit, so it must not raise permission-mismatch. (#2561)
+    assert _shapes(COMMENTED_PERMISSION) == set()
+
+
 def _repo(tmp_path: Path) -> Path:
     repo = tmp_path / "repo"
     (repo / "src").mkdir(parents=True)

@@ -367,6 +367,62 @@ def test_cli_writes_skeleton(tmp_path, monkeypatch):
     assert "function deposit(" in (out / "p1_fingerprinting" / "skeleton.md").read_text()
 
 
+_RUST_ARRAY = '''pub fn verify(hash: [u8; 32], sig: &[u8]) -> bool {
+    let mut acc = 0u8;
+    for b in hash.iter() {
+        acc ^= b;
+    }
+    acc == 0
+}
+
+pub fn ok(x: u64) -> u64 {
+    x + 1
+}
+'''
+
+
+class TestFixedSizeArraySignatures:
+    def test_rust_fn_with_array_param_is_elided(self):
+        # The `;` inside `[u8; 32]` was read as a bodyless-declaration
+        # terminator, so `verify`'s whole body was copied into the skeleton
+        # verbatim — and `[u8; 32]`/`[u8; 64]` pubkeys, hashes and signatures
+        # are everywhere in Solana code, so the advertised token reduction
+        # collapsed on exactly the biggest Rust files. (#2889)
+        out = skeletonize(_RUST_ARRAY, ".rs")
+        assert "pub fn verify(hash: [u8; 32], sig: &[u8]) -> bool { /* 5 lines */ }" in out
+        assert "acc ^= b;" not in out                       # body gone
+        assert "pub fn ok(x: u64) -> u64 { /* 1 lines */ }" in out
+
+    def test_sway_fn_with_array_param_is_elided(self):
+        # Same bug on `.sw`: `fn hash_it(data: [u64; 4])` passed through
+        # unchanged instead of being skeletonized. (#2889)
+        src = "fn hash_it(data: [u64; 4]) -> b256 {\n    let x = 1;\n    sha256(data)\n}\n"
+        out = skeletonize(src, ".sw")
+        assert "fn hash_it(data: [u64; 4]) -> b256 { /* 2 lines */ }" in out
+        assert "sha256(data)" not in out
+
+    def test_bodyless_stub_with_array_return_still_kept(self):
+        # The depth-aware scan must not over-correct: a real trait stub ending
+        # in `;` after an array return type has no body to elide. (#2889)
+        src = (
+            "trait Hasher {\n"
+            "    fn digest(&self) -> [u8; 32];\n"
+            "    fn go(&self) -> [u8; 4] { [0; 4] }\n"
+            "}\n"
+        )
+        out = skeletonize(src, ".rs")
+        assert "fn digest(&self) -> [u8; 32];" in out       # stub kept whole
+        assert "fn go(&self) -> [u8; 4] { /* … */ }" in out
+
+    def test_functions_count_includes_array_signature_fn(self, tmp_path):
+        # `files[].functions` under-counted (1 instead of 2) because the array
+        # -typed function was never elided. (#2889)
+        (tmp_path / "lib.rs").write_text(_RUST_ARRAY)
+        data = run_skeleton(tmp_path)
+        f = next(x for x in data["files"] if x["path"] == "lib.rs")
+        assert f["functions"] == 2
+
+
 def test_functions_count_excludes_retained_struct_block_comment(tmp_path):
     """Regression (#1792 re-review): a retained struct whose body opens with a
     block comment must not inflate the elided-function count."""

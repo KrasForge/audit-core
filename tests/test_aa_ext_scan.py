@@ -216,3 +216,84 @@ def test_registry_check_in_comment_does_not_suppress():
 
 def test_clear_in_comment_does_not_suppress():
     assert "erc7674-transient-approval-live-callout" in _shapes(CLEAR_IN_COMMENT)
+
+
+# -- regression: the ERC-6900 public install entry points ----------------------
+
+# An ERC-6900 account: the install paths an attacker actually calls are
+# installValidation / installExecution, neither of which queries the registry.
+ERC6900_PUBLIC_INSTALL = """
+contract ModularAccount {
+    IERC7484 public registry;
+
+    function installValidation(uint256 t, address module, bytes calldata d)
+        external
+    {
+        _install(module, d);
+    }
+
+    function installExecution(uint256 t, address module, bytes calldata d)
+        external
+    {
+        _install(module, d);
+    }
+}
+"""
+
+# The same account with the attestation check in place stays quiet.
+ERC6900_PUBLIC_INSTALL_CHECKED = """
+contract CheckedModularAccount {
+    IERC7484 public registry;
+
+    function installValidation(uint256 t, address module, bytes calldata d)
+        external
+    {
+        registry.check(module);
+        _install(module, d);
+    }
+}
+"""
+
+# A read-only `installed()` getter is not an install path and must not be flagged.
+INSTALLED_GETTER = """
+contract Installed {
+    IERC7484 public registry;
+
+    function installed(address module) external view returns (bool) {
+        return _installedModules[module];
+    }
+}
+"""
+
+
+def test_erc6900_public_install_entry_points_flagged():
+    # _INSTALL_FN was an exact-name tuple carrying the internal _installValidation
+    # but not the public installValidation / installExecution, so the ERC-7484
+    # attestation check never ran on an ERC-6900 account's real install path — the
+    # identical body was flagged under the internal name and silent under the
+    # public one, hiding an unvetted-module install from the auditor. (#2767)
+    assert "erc7484-module-no-attestation" in _shapes(ERC6900_PUBLIC_INSTALL)
+
+
+def test_erc6900_install_without_ierc7484_marker_in_scope():
+    # _SCOPE_RE only knew installModule, so an ERC-6900 account naming its entry
+    # points installValidation / installPlugin fell out of the pass entirely unless
+    # it happened to spell IERC7484 somewhere. (#2767)
+    src = ERC6900_PUBLIC_INSTALL.replace("IERC7484 public registry;",
+                                         "address public registry;")
+    assert "erc7484-module-no-attestation" in _shapes(src)
+
+
+def test_internal_install_still_flagged():
+    src = ERC6900_PUBLIC_INSTALL.replace("installValidation", "_installValidation")
+    assert "erc7484-module-no-attestation" in _shapes(src)
+
+
+def test_erc6900_install_with_registry_check_quiet():
+    assert _shapes(ERC6900_PUBLIC_INSTALL_CHECKED) == set()
+
+
+def test_installed_getter_not_read_as_install():
+    # The prefix test must not turn a read-only `installed()` accessor into a
+    # missing-attestation false alarm. (#2767)
+    assert _shapes(INSTALLED_GETTER) == set()

@@ -128,7 +128,13 @@ def _is_external_call(stmt: str) -> bool:
 
 @dataclass(frozen=True)
 class Param:
-    """A function parameter (its declared name; type kept for reference)."""
+    """A function parameter (its declared name; type kept for reference).
+
+    ``name`` is ``""`` for an *unnamed* parameter (``function f(address, uint256
+    x)``). The slot is still recorded so positional call-argument mapping
+    (:meth:`TaintEngine._seed_params`) stays aligned — it simply introduces no
+    taint. (#2745)
+    """
 
     name: str
     type: str = ""
@@ -218,13 +224,61 @@ def _last_identifier(decl: str) -> str:
     return ids[-1] if ids else ""
 
 
+# Type / data-location / mutability keywords that can legally be the *last*
+# token of a declaration without being a variable name. Sized elementary types
+# (`uint256`, `bytes32`, `ufixed128x18`) are matched by _SIZED_TYPE_RE instead.
+# (#2745/#2750)
+_TYPE_KEYWORDS = frozenset({
+    "address", "bool", "string", "mapping", "function", "var",
+    "memory", "calldata", "storage", "payable", "indexed",
+})
+_SIZED_TYPE_RE = re.compile(r"u?int\d*|bytes\d*|byte|u?fixed(?:\d+x\d+)?")
+_IDENT_RE = re.compile(r"[A-Za-z_]\w*")
+
+
+def _is_type_token(tok: str) -> bool:
+    """Whether *tok* is a type / data-location keyword rather than a name."""
+    return tok in _TYPE_KEYWORDS or _SIZED_TYPE_RE.fullmatch(tok) is not None
+
+
+def _declared_name(decl: str) -> str:
+    """The variable name *decl* declares, or ``""`` when the declaration is unnamed.
+
+    Parameter and return declarations may legally omit the name (``address``,
+    ``bytes memory``, ``address payable``, ``uint256[] memory``). Taking the last
+    token as the name recorded the *type* as a variable instead: ``any_param()``
+    then seeded ``address`` / ``uint256`` / ``memory`` as tainted identifiers, so
+    any statement containing an ``address(...)`` cast reported a bogus taint path
+    (#2745), and ``returns (bytes memory)`` reported a return named ``memory``
+    (#2750). A name is the last *whitespace-separated* word, and only when it is
+    a plain identifier that is not a type/location keyword — so a qualified type
+    (``MyLib.Data``) or a function type (``... returns (uint256)``) reads as
+    unnamed rather than contributing its tail token.
+    """
+    # Drop bracket spans first (they also insert the separating space) so an
+    # array/sized type contributes no dimension token: `uint256[3] memory` ->
+    # `uint256  memory`, `bytes32[]x` -> `bytes32 x`. Mirrors _lhs_names. (#2745)
+    debr = decl
+    while True:
+        stripped = re.sub(r"\[[^\[\]]*\]", " ", debr)
+        if stripped == debr:
+            break
+        debr = stripped
+    words = debr.split()
+    if len(words) < 2:
+        return ""  # a bare type — `address`, `IERC20`, `MyLib.Data`
+    last = words[-1]
+    if _is_type_token(last) or _IDENT_RE.fullmatch(last) is None:
+        return ""
+    return last
+
+
 def _param_list(params_str: str) -> tuple[Param, ...]:
+    """Positional parameter slots; an unnamed parameter keeps its slot. (#2745)"""
     out: list[Param] = []
     for decl in _split_top_level(params_str):
-        name = _last_identifier(decl)
-        if not name:
-            continue
-        typ = decl[: decl.rfind(name)].strip()
+        name = _declared_name(decl)
+        typ = decl[: decl.rfind(name)].strip() if name else decl.strip()
         out.append(Param(name=name, type=typ))
     return tuple(out)
 
@@ -237,10 +291,12 @@ def _return_names(mods: str) -> tuple[str, ...]:
     inner = mods[m.end():close]
     names: list[str] = []
     for decl in _split_top_level(inner):
-        toks = re.findall(r"\w+", decl)
-        # A named return has a type *and* a name (2+ tokens); a bare type does not.
-        if len(toks) >= 2:
-            names.append(toks[-1])
+        # Only *named* returns contribute. The old "2+ tokens means type + name"
+        # rule recorded the data location of an unnamed return — `returns (bytes
+        # memory)` -> `memory`, `returns (address payable)` -> `payable`. (#2750)
+        name = _declared_name(decl)
+        if name:
+            names.append(name)
     return tuple(names)
 
 
@@ -697,7 +753,11 @@ class TaintEngine:
         params = callees[0].param_names
         seeded: set[str] = set()
         for i, arg in enumerate(call.args):
-            if i < len(params) and _uses_any(arg, tainted):
+            # `params[i]` is "" for an unnamed callee parameter — the slot exists
+            # to keep the positional mapping aligned but names nothing to seed,
+            # so seeding it would fabricate a non-empty (yet inert) taint set and
+            # send `_search` down a callee that cannot carry taint. (#2745)
+            if i < len(params) and params[i] and _uses_any(arg, tainted):
                 seeded.add(params[i])
         return seeded
 
@@ -769,7 +829,9 @@ class TaintEngine:
         entries: list[tuple[Function, set[str]]] = []
         for fn in self._functions:
             if source.kind == "parameter":
-                names = set(fn.param_names)
+                # Unnamed parameters carry an empty name — they declare no
+                # identifier a source can taint. (#2745)
+                names = {n for n in fn.param_names if n}
                 if source.pattern:
                     names = {n for n in names if n == source.pattern}
                 if names:

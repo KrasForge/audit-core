@@ -24,17 +24,61 @@ lattices are tiny and its shared-ancestor join *is* a Datalog rule; see
 from __future__ import annotations
 
 from collections import deque
+from functools import cache, lru_cache
 
 from audit_core.logic import Datalog
+from audit_core.logic.datalog import Model, parse_program
 from audit_core.logic.provenance import leaf_facts
 from audit_core.logic.rules import load as load_ruleset
 
 RULESET = "graph"
 
+#: How many materialised models to keep. A model holds every derived tuple, so
+#: the memo is deliberately small — it exists to stop the *same* graph being
+#: re-derived (``why_reachable`` per explained pair, a state machine revisited),
+#: not to be a session-wide store. (#2894)
+_MODEL_CACHE_SIZE = 8
 
-def _engine(adj: dict[str, list[str]]) -> Datalog:
-    """Build a Datalog engine with ``edge``/``node`` facts for *adj*."""
-    eng = Datalog().add_rules(load_ruleset(RULESET))
+
+@cache
+def _ruleset_for(wanted: frozenset[str]) -> str:
+    """The ``graph.dl`` rules needed to derive *wanted*, and nothing else. (#2894)
+
+    A rule whose head predicate cannot appear in a derivation of *wanted* cannot
+    change the *wanted* relations, so dropping it is equivalence-preserving: the
+    slice is the backward closure of *wanted* over head → body predicates
+    (negated and comparison literals included, so stratification is unchanged).
+    Loading the whole ruleset regardless of the query made ``reachable_from``
+    pay for the 4-literal ``diamond`` join it never reads — on the *cyclic*
+    graphs p2 hands it, ``up`` is the dense V^2 relation and a 60-state
+    lifecycle took 93.8 s where the reachable-only rules take 0.33 s (and
+    symmetrically ``diamond_pairs`` derived a transitive closure it discards).
+    """
+    _, rules = parse_program(load_ruleset(RULESET))
+    needed = set(wanted)
+    changed = True
+    while changed:
+        changed = False
+        for rule in rules:
+            if rule.head.pred not in needed:
+                continue
+            for lit in rule.body:
+                if lit.atom.pred not in needed:
+                    needed.add(lit.atom.pred)
+                    changed = True
+    return "\n".join(f"{r.source}." for r in rules if r.head.pred in needed)
+
+
+def _engine(adj: dict[str, list[str]], wanted: frozenset[str] | None = None) -> Datalog:
+    """Build a Datalog engine with ``edge``/``node`` facts for *adj*.
+
+    *wanted* names the relations the caller will actually query; only the rules
+    those relations depend on are loaded (#2894). ``None`` keeps the whole
+    ruleset — the reference program the sliced ones are equivalence-tested
+    against.
+    """
+    eng = Datalog().add_rules(load_ruleset(RULESET) if wanted is None
+                              else _ruleset_for(wanted))
     for src, targets in adj.items():
         eng.add_fact("node", (src,))
         for tgt in targets:
@@ -43,12 +87,53 @@ def _engine(adj: dict[str, list[str]]) -> Datalog:
     return eng
 
 
+_GraphKey = tuple[frozenset[str], frozenset[tuple[str, str]]]
+
+
+def _graph_key(adj: dict[str, list[str]]) -> _GraphKey:
+    """A hashable, order-independent identity for *adj*: its sources and edges.
+
+    The engine's facts are sets, so two dicts with the same sources and edges —
+    whatever their key order or duplicate targets — have the same model. Node
+    ids are kept as-is (not stringified) so the memo cannot merge two graphs
+    that the engine would treat as different.
+    """
+    return (
+        frozenset(adj),
+        frozenset((src, tgt) for src, targets in adj.items() for tgt in targets),
+    )
+
+
+@lru_cache(maxsize=_MODEL_CACHE_SIZE)
+def _model_cached(key: _GraphKey, wanted: frozenset[str], provenance: bool) -> Model:
+    """The least model of the *wanted* slice over the graph *key* describes."""
+    sources, edges = key
+    adj: dict[str, list[str]] = {n: [] for n in sources}
+    for src, tgt in edges:
+        adj.setdefault(src, []).append(tgt)
+    return _engine(adj, wanted).run(provenance=provenance)
+
+
+def _model(
+    adj: dict[str, list[str]],
+    wanted: frozenset[str],
+    *,
+    provenance: bool = False,
+) -> Model:
+    """Materialise (or reuse) the model of *adj* restricted to *wanted*. (#2894)
+
+    Every entry point rebuilt the engine and re-ran the whole fixpoint, so
+    explaining n reachability pairs over one graph cost n evaluations of it.
+    """
+    return _model_cached(_graph_key(adj), wanted, provenance)
+
+
 def reachable_from(adj: dict[str, list[str]], start: str) -> set[str]:
     """Nodes reachable from *start* (excluding *start* itself).
 
     The declarative twin of ``graph_analysis.bfs_reachable(adj, start)[0]``.
     """
-    model = _engine(adj).run()
+    model = _model(adj, frozenset({"reachable"}))
     return {str(y) for (x, y) in model.query("reachable")
             if str(x) == start and str(y) != start}
 
@@ -59,7 +144,7 @@ def nodes_in_cycles(adj: dict[str, list[str]]) -> set[str]:
     Equivalent to flattening ``graph_analysis.tarjan_scc(adj)`` (which returns
     only the cyclic components).
     """
-    model = _engine(adj).run()
+    model = _model(adj, frozenset({"in_cycle"}))
     return {str(x) for (x,) in model.query("in_cycle")}
 
 
@@ -83,7 +168,7 @@ def diamond_pairs(adj: dict[str, list[str]]) -> list[tuple[str, str]]:
     below. (#2723)
     """
     if len(_nodes_of(adj)) <= _DATALOG_DIAMOND_MAX_NODES:
-        model = _engine(adj).run()
+        model = _model(adj, frozenset({"diamond"}))
         return sorted({(str(d), str(a)) for (d, a) in model.query("diamond")})
     return _diamond_pairs_indexed(adj)
 
@@ -181,7 +266,7 @@ def find_diamonds_datalog(
 
 def why_reachable(adj: dict[str, list[str]], src: str, dst: str) -> list[str]:
     """The leaf ``edge(...)`` facts proving ``reachable(src, dst)`` (why-provenance)."""
-    model = _engine(adj).run(provenance=True)
+    model = _model(adj, frozenset({"reachable"}), provenance=True)
     if not model.contains("reachable", (src, dst)):
         return []
     return leaf_facts(model.why("reachable", (src, dst)))

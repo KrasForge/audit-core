@@ -572,3 +572,111 @@ def test_propagation_is_memoized_and_result_preserving():
     assert eng._prop_cache  # cache populated after a query
     second = eng.reaches(param("amt"), external_call_sink())
     assert [str(p) for p in first] == [str(p) for p in second]
+
+
+def test_unnamed_parameter_is_not_tainted_as_its_type_keyword():
+    # #2745: `_param_list` took the last token of each declaration as the
+    # parameter name, so an UNNAMED parameter recorded its type keyword as a
+    # name. `any_param()` then seeded `address`/`uint256` as tainted
+    # identifiers and every statement holding an `address(...)` cast reported a
+    # bogus source-to-sink path — a pure false alarm on a function that takes
+    # no named input at all.
+    src = """
+    contract C {
+        function sweep(address, uint256) external {
+            payable(address(this)).transfer(1);
+        }
+    }
+    """
+    fns = parse_functions(src, "C.sol")
+    assert fns[0].param_names == ("", "")
+    assert fns[0].params[0].type == "address"
+    assert reaches([("C.sol", src)], any_param(), external_call_sink()) == []
+
+
+def test_unnamed_parameter_keeps_its_positional_slot():
+    # #2745: an unnamed parameter must keep its slot (with an empty name) rather
+    # than be dropped — dropping it would shift every later parameter left and
+    # map a tainted call argument onto the wrong callee parameter.
+    src = """
+    contract C {
+        function entry(uint256 amount) external {
+            _sink(address(0), amount);
+        }
+
+        function _sink(address, uint256 value) internal {
+            payable(msg.sender).transfer(value);
+        }
+    }
+    """
+    fns = {f.name: f for f in parse_functions(src, "C.sol")}
+    assert fns["_sink"].param_names == ("", "value")
+    paths = reaches([("C.sol", src)], param("amount"), external_call_sink())
+    assert [p.functions for p in paths] == [["entry", "_sink"]]
+
+
+def test_data_location_keyword_is_not_a_named_parameter():
+    # #2745: `bytes calldata` / `uint256[] memory` / `address payable` are
+    # unnamed parameters; recording `calldata`/`memory`/`payable` as their names
+    # seeded a keyword as a taint source.
+    src = """
+    contract C {
+        function f(bytes calldata, uint256[] memory, address payable) external {
+            IPool(pool).swap(1);
+        }
+    }
+    """
+    fns = parse_functions(src, "C.sol")
+    assert fns[0].param_names == ("", "", "")
+    assert reaches([("C.sol", src)], any_param(), external_call_sink()) == []
+
+
+def test_named_parameters_with_data_locations_still_taint():
+    # #2745 guard rail: the unnamed-declaration rule must not swallow a real
+    # name that follows a data location — `bytes calldata data` still taints.
+    src = """
+    contract C {
+        function f(bytes calldata data, uint256[] memory amounts) external {
+            IPool(pool).swap(data, amounts[0]);
+        }
+    }
+    """
+    fns = parse_functions(src, "C.sol")
+    assert fns[0].param_names == ("data", "amounts")
+    assert reaches_any([("C.sol", src)], param("data"), external_call_sink())
+    assert reaches_any([("C.sol", src)], param("amounts"), external_call_sink())
+
+
+def test_unnamed_return_with_data_location_has_no_return_name():
+    # #2750: `_return_names` treated any 2-token return declaration as
+    # "type name", so an unnamed return carrying a data location / mutability
+    # keyword recorded that keyword as the return variable — `returns (bytes
+    # memory)` reported a return named `memory`.
+    src = """
+    contract C {
+        function a() external returns (bytes memory) { return ""; }
+        function b() external returns (uint256[] memory) { return new uint256[](0); }
+        function c() external returns (address payable) { return payable(msg.sender); }
+        function d() external returns (uint256 amount) { amount = 1; }
+        function e() external returns (uint256) { return 1; }
+    }
+    """
+    names = {f.name: f.return_names for f in parse_functions(src, "C.sol")}
+    assert names["a"] == ()
+    assert names["b"] == ()
+    assert names["c"] == ()
+    assert names["d"] == ("amount",)
+    assert names["e"] == ()
+
+
+def test_mixed_named_and_unnamed_returns():
+    # #2750: only the genuinely named return is recorded; the unnamed
+    # `bytes memory` slot must not contribute `memory`.
+    src = """
+    contract C {
+        function f() external returns (uint256 shares, bytes memory) {
+            shares = 1;
+        }
+    }
+    """
+    assert parse_functions(src, "C.sol")[0].return_names == ("shares",)

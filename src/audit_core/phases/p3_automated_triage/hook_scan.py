@@ -26,6 +26,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from ._solparse import strip_noncode
+
 _HOOK_RE = re.compile(
     r"\bIHooks\b|\bBaseHook\b|\bunlockCallback\b|\blockAcquired\b|"
     r"\bbeforeSwap\b|\bgetHookPermissions\b")
@@ -108,7 +110,17 @@ def _func_bodies(text: str) -> list[tuple[str, str, int]]:
 def find_hook_issues(sources: list[tuple[str, str]]) -> list[HookIssue]:
     """Flag Uniswap V4 hook-safety hazards in singleton-AMM hook files."""
     issues: list[HookIssue] = []
-    for path, text in sources:
+    for path, raw in sources:
+        # Strip comments + string literals before matching. hook_scan used to be
+        # the last non-lexical detector reading raw source, so a construct parked
+        # in a comment was taken as live code both ways: `// poolManager.swap(...)`
+        # read as an unsettled delta (a false positive), and a prose `/* require(
+        # msg.sender == poolManager) is enforced upstream */` faked the manager
+        # guard and suppressed callback-auth (a false negative). Blanking string
+        # literals also stops a `}` inside one truncating a brace-matched body.
+        # strip_noncode replaces each span with same-length spaces, so every
+        # offset — and hence all the line math below — is unchanged. (#2561)
+        text = strip_noncode(raw)
         if not _is_hook(text):
             continue
 

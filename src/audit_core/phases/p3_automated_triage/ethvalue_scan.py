@@ -16,10 +16,22 @@ from ._solparse import strip_noncode
 
 _LOOP_RE = re.compile(r"\b(for|while)\b\s*\(")
 _MSG_VALUE_RE = re.compile(r"\bmsg\.value\b")
-# Accepts ETH: a payable function/receive/fallback.
-_PAYABLE_FN_RE = re.compile(r"\bfunction\s+\w+\s*\([^;{}]*\)[^;{}]*\bpayable\b")
-_RECEIVE_RE = re.compile(r"\breceive\s*\(\s*\)\s*external\s+payable")
-_FALLBACK_PAYABLE_RE = re.compile(r"\bfallback\s*\([^)]*\)[^;{}]*\bpayable\b")
+# Accepts ETH: a payable function/receive/fallback — but only a *defined* one.
+# Each pattern therefore ends at the body's opening `{`. The old patterns stopped
+# at `payable`, and the `[^;{}]*` run before it happily crossed ` external ` to
+# reach the `payable` of a bodiless `function deposit() external payable;`, so
+# every interface and abstract contract declaring a payable function read as
+# "accepts ETH". An interface has no withdraw path by construction, so each one
+# was reported as `locked-ether` — a false alarm on a file that deploys no code
+# and holds no ether. `[^;{}]*\{` cannot cross the `;` that terminates a
+# declaration, so declarations drop out while a definition with any modifier /
+# `virtual` / `override` / `returns (...)` tail before its brace still matches.
+# (#2624)
+_PAYABLE_FN_RE = re.compile(
+    r"\bfunction\s+\w+\s*\([^;{}]*\)[^;{}]*\bpayable\b[^;{}]*\{")
+_RECEIVE_RE = re.compile(r"\breceive\s*\(\s*\)\s*external\s+payable[^;{}]*\{")
+_FALLBACK_PAYABLE_RE = re.compile(
+    r"\bfallback\s*\([^)]*\)[^;{}]*\bpayable\b[^;{}]*\{")
 # Sends ETH out. Beyond the high-level `.transfer` / `.send` / `.call{value:…}`
 # and `selfdestruct`, a contract can also pay ETH out via the inline-assembly
 # `call` / `callcode` opcode or a library helper (SafeTransferLib.safeTransferETH

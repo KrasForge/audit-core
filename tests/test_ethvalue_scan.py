@@ -236,8 +236,104 @@ contract Sink {
 """
 
 
+# An interface only *declares* payable entry points; it deploys no code and can
+# hold no ether, so it can never lock any. The old `_PAYABLE_FN_RE` stopped at
+# `payable` and so matched the bodiless `function … external payable;`, firing
+# locked-ether on every interface in the tree.
+INTERFACE_PAYABLE_DECLARATIONS = """
+interface IVault {
+    function deposit() external payable;
+    function depositFor(address to) external payable returns (uint256);
+}
+"""
+
+# Same shape for an abstract contract: an unimplemented payable function is a
+# declaration, not an ETH-accepting definition.
+ABSTRACT_PAYABLE_DECLARATION = """
+abstract contract Base {
+    function deposit() external payable virtual override;
+}
+"""
+
+# The bodiless receive/fallback declarations of an abstract base are likewise not
+# ETH-accepting definitions.
+ABSTRACT_RECEIVE_FALLBACK_DECLARATIONS = """
+abstract contract Base {
+    receive() external payable virtual;
+    fallback() external payable virtual;
+}
+"""
+
+# A payable *definition* whose brace is separated from `payable` by modifiers,
+# `virtual`/`override` and a `returns (...)` tail must still count as ETH-
+# accepting — requiring the body must not lose the real positives.
+PAYABLE_DEFINITION_WITH_TAIL = """
+contract Sink {
+    mapping(address => uint256) credit;
+    function deposit(address to)
+        external
+        payable
+        virtual
+        override
+        onlyWhitelisted
+        returns (uint256 shares)
+    {
+        credit[to] += msg.value;
+        return msg.value;
+    }
+}
+"""
+
+# An interface declaring a payable function next to the concrete contract that
+# implements it: the definition still arms locked-ether, so requiring a body is
+# not a blanket "file contains an interface -> stay quiet".
+INTERFACE_PLUS_CONCRETE_SINK = """
+interface IVault {
+    function deposit() external payable;
+}
+contract Sink is IVault {
+    mapping(address => uint256) credit;
+    function deposit() external payable {
+        credit[msg.sender] += msg.value;
+    }
+}
+"""
+
+
 def test_locked_ether_flagged():
     assert "locked-ether" in _shapes(LOCKED_ETHER)
+
+
+def test_interface_payable_declaration_is_not_locked_ether():
+    # `function deposit() external payable;` is a declaration, not an ETH-
+    # accepting definition; reporting locked-ether on every interface in a repo
+    # buries the real finding under one false alarm per interface file. (#2624)
+    assert "locked-ether" not in _shapes(INTERFACE_PAYABLE_DECLARATIONS)
+
+
+def test_abstract_payable_declaration_is_not_locked_ether():
+    # An unimplemented payable function in an abstract contract accepts no ether
+    # at runtime, so it must not arm the locked-ether check. (#2624)
+    assert "locked-ether" not in _shapes(ABSTRACT_PAYABLE_DECLARATION)
+
+
+def test_abstract_receive_fallback_declarations_are_not_locked_ether():
+    # Bodiless `receive()`/`fallback()` declarations are the same false alarm as
+    # the bodiless function declaration and must stay quiet too. (#2624)
+    assert "locked-ether" not in _shapes(ABSTRACT_RECEIVE_FALLBACK_DECLARATIONS)
+
+
+def test_payable_definition_with_modifier_tail_still_flagged():
+    # Requiring the body's `{` must not drop a real positive: a payable
+    # definition with modifiers / virtual / override / returns before its brace
+    # still accepts ETH and still locks it. (#2624)
+    assert "locked-ether" in _shapes(PAYABLE_DEFINITION_WITH_TAIL)
+
+
+def test_interface_declaration_alongside_concrete_sink_still_flagged():
+    # The fix keys on the missing body, not on the presence of an interface: a
+    # concrete payable definition in the same file still fires. (#2624)
+    assert "locked-ether" in _shapes(INTERFACE_PLUS_CONCRETE_SINK)
 
 
 def test_withdrawable_quiet():

@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
 import typing
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -226,6 +227,41 @@ def schema_report(data: dict[str, Any], model: type) -> SchemaReport:
 # ── public I/O ──────────────────────────────────────────────────────────────
 
 
+def atomic_write_text(path: str | Path, text: str) -> None:
+    """Write ``text`` to ``path`` atomically: temp sibling, fsync, ``os.replace``.
+
+    ``Path.write_text`` opens the target with ``"w"``, so the file is truncated
+    to zero *before* the first byte of the new content lands.  An interruption
+    in that window — OOM kill on a multi-MB ``static-analysis.json`` fold,
+    ``Ctrl-C``, the container being reclaimed, ``ENOSPC`` — left the artefact
+    torn: the previous, valid version destroyed and the next phase loading
+    truncated JSON.  "All state is on disk" only makes the pipeline resumable if
+    a reader sees either the old artefact or the new one, never half of either.
+
+    The temp file is a *sibling* (same directory ⇒ same filesystem), so
+    ``os.replace`` is a real atomic rename on POSIX and on Windows rather than a
+    cross-device copy; the flush+fsync before it makes the new content durable,
+    not merely atomic across a process crash. (#2890)
+    """
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(f".{p.name}.tmp.{os.getpid()}")
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, p)
+    finally:
+        # os.replace consumes tmp on success; on a failed write drop the
+        # leftover sibling so a crash never strands a partial file next to the
+        # artefact it was meant to become.
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+
+
 def loads_artifact(text: str, model: type[T], *, strict: bool = False) -> T:
     """Deserialise a JSON *string* into ``model`` (see :func:`load_artifact`)."""
     try:
@@ -266,7 +302,8 @@ def dump_artifact(obj: Any, path: str | Path | None = None) -> dict[str, Any]:
         raise TypeError(f"dump_artifact expects a dataclass instance, got {obj!r}")
     data = dataclasses.asdict(obj)
     if path is not None:
-        p = Path(path)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(json.dumps(data, indent=2) + "\n")
+        # Atomic replace rather than truncate-in-place: every typed artefact
+        # flows through here, so a crash mid-write must leave the previous
+        # version whole instead of a half-written file. (#2890)
+        atomic_write_text(path, json.dumps(data, indent=2) + "\n")
     return data

@@ -182,6 +182,35 @@ def _match_brace(code: str, open_idx: int) -> int:
     return len(code)
 
 
+def _body_brace(code: str, start: int) -> int:
+    """Index of the ``{`` opening the body of the member whose keyword ends at
+    *start*, or ``-1`` when the member is bodyless (a declaration terminated by
+    ``;``) or unterminated.
+
+    The scan tracks ``(``/``[`` depth and only accepts a ``{`` or ``;`` seen at
+    depth 0. Two independent ``str.find`` calls used to decide this, so the
+    ``;`` inside a fixed-size array type (``[u8; 32]``) read as a statement
+    terminator and the member was treated as bodyless — its whole body was then
+    emitted verbatim and never counted, which quietly voided the token
+    reduction on exactly the Solana/Sway/Cairo files that use pubkey, hash and
+    signature array types everywhere (#2889)."""
+    depth = 0
+    for i in range(start, len(code)):
+        ch = code[i]
+        if ch == "(" or ch == "[":
+            depth += 1
+        elif ch == ")" or ch == "]":
+            depth -= 1
+            if depth < 0:
+                break  # walked out of an enclosing group — no body to elide
+        elif depth == 0:
+            if ch == "{":
+                return i
+            if ch == ";":
+                return -1  # bodyless declaration (interface / trait stub)
+    return -1
+
+
 def _skeletonize(src: str, lang: _Lang) -> str:
     """Return *src* with every member body elided to ``{ /* N lines */ }``."""
     code = _blank_noncode(src, lang.squote_string, lang.comment_style)
@@ -202,11 +231,12 @@ def _skeletonize(src: str, lang: _Lang) -> str:
         for m in lang.member.finditer(code):
             if m.start() < pos:
                 continue  # inside an already-elided body (e.g. a nested/`fn`-type)
-            # From the keyword, the next top-level '{' opens the body; ';' means a
-            # bodyless declaration (interface / abstract / trait stub) — keep it.
-            brace = code.find("{", m.end())
-            semi = code.find(";", m.end())
-            if brace == -1 or (semi != -1 and semi < brace):
+            # From the keyword, the next depth-0 '{' opens the body; a depth-0
+            # ';' means a bodyless declaration (interface / abstract / trait
+            # stub) — keep it. Depth matters: a ';' inside brackets belongs to a
+            # fixed-size array type, not to a declaration (#2889).
+            brace = _body_brace(code, m.end())
+            if brace == -1:
                 continue
             close = _match_brace(code, brace)
             spans.append((brace, close))
