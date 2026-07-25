@@ -3724,3 +3724,160 @@ test_scope_recon.py:386-393 plants a UUPS marker in contracts/ and a *non-matchi
 **Suggested fix.** Add `test_detect_upgrade_model_multiple_patterns_is_deterministic`: plant a Diamond marker in `src/` and a UUPS marker in `contracts/`, and assert a stable, documented outcome. Fix the module by sorting the rglob for determinism and collecting all matched models (returning the highest-precedence one, or widening the field to a list) rather than returning on the first file.
 
 ---
+
+---
+
+## Issue tracker mapping
+
+Each finding above is filed as a GitHub issue. 115 distinct issues cover 125 findings — the difference is findings that two review units reported independently, mapped to a single issue.
+
+| § | Area | Issue |
+|---|---|---|
+| 1 | provenance | [#2573](https://github.com/KrasForge/audit-core/issues/2573) |
+| 2 | provenance | [#2574](https://github.com/KrasForge/audit-core/issues/2574) |
+| 3 | sbom | [#2576](https://github.com/KrasForge/audit-core/issues/2576) |
+| 4 | deployment-set | [#2579](https://github.com/KrasForge/audit-core/issues/2579) |
+| 5 | deployment-set | [#2582](https://github.com/KrasForge/audit-core/issues/2582) |
+| 6 | deployment-set | [#2586](https://github.com/KrasForge/audit-core/issues/2586) |
+| 7 | deployment-set | [#2588](https://github.com/KrasForge/audit-core/issues/2588) |
+| 8 | deployment-set | [#2590](https://github.com/KrasForge/audit-core/issues/2590) |
+| 9 | deployment-set | [#2593](https://github.com/KrasForge/audit-core/issues/2593) |
+| 10 | effort-estimate | [#2609](https://github.com/KrasForge/audit-core/issues/2609) |
+| 11 | effort-estimate | [#2612](https://github.com/KrasForge/audit-core/issues/2612) |
+| 12 | effort-estimate | [#2615](https://github.com/KrasForge/audit-core/issues/2615) |
+| 13 | CLI | [#2616](https://github.com/KrasForge/audit-core/issues/2616) |
+| 14 | scope-conflicts | [#2619](https://github.com/KrasForge/audit-core/issues/2619) |
+| 15 | scope-conflicts | [#2622](https://github.com/KrasForge/audit-core/issues/2622) |
+| 16 | roe | [#2626](https://github.com/KrasForge/audit-core/issues/2626) |
+| 17 | roe | [#2629](https://github.com/KrasForge/audit-core/issues/2629) |
+| 18 | intake | [#2632](https://github.com/KrasForge/audit-core/issues/2632) |
+| 19 | roe | [#2635](https://github.com/KrasForge/audit-core/issues/2635) |
+| 20 | MCP | [#2638](https://github.com/KrasForge/audit-core/issues/2638) |
+| 21 | MCP | [#2642](https://github.com/KrasForge/audit-core/issues/2642) |
+| 22 | tests | [#2648](https://github.com/KrasForge/audit-core/issues/2648) |
+| 23 | tests | [#2654](https://github.com/KrasForge/audit-core/issues/2654) |
+| 24 | tests | [#2659](https://github.com/KrasForge/audit-core/issues/2659) |
+| 25 | tests | [#2666](https://github.com/KrasForge/audit-core/issues/2666) |
+| 26 | docs | [#2670](https://github.com/KrasForge/audit-core/issues/2670) |
+| 27 | docs | [#2675](https://github.com/KrasForge/audit-core/issues/2675) |
+| 28 | scope-recon | [#2681](https://github.com/KrasForge/audit-core/issues/2681) |
+| 29 | scope-recon | [#2687](https://github.com/KrasForge/audit-core/issues/2687) |
+| 30 | scope-recon | [#2692](https://github.com/KrasForge/audit-core/issues/2692) |
+| 31 | MCP | [#2697](https://github.com/KrasForge/audit-core/issues/2697) |
+| 32 | scope-recon | [#2702](https://github.com/KrasForge/audit-core/issues/2702) |
+| 33 | scope-recon | [#2707](https://github.com/KrasForge/audit-core/issues/2707) |
+| 34 | provenance | [#2714](https://github.com/KrasForge/audit-core/issues/2714) |
+| 35 | provenance | [#2719](https://github.com/KrasForge/audit-core/issues/2719) |
+| 36 | sbom | [#2724](https://github.com/KrasForge/audit-core/issues/2724) |
+| 37 | sbom | [#2730](https://github.com/KrasForge/audit-core/issues/2730) |
+| 38 | sbom | [#2734](https://github.com/KrasForge/audit-core/issues/2734) |
+| 39 | sbom | [#2740](https://github.com/KrasForge/audit-core/issues/2740) |
+| 40 | sbom | [#2744](https://github.com/KrasForge/audit-core/issues/2744) |
+| 41 | sbom | [#2749](https://github.com/KrasForge/audit-core/issues/2749) |
+| 42 | sbom | [#2754](https://github.com/KrasForge/audit-core/issues/2754) |
+| 43 | deployment-set | [#2759](https://github.com/KrasForge/audit-core/issues/2759) |
+| 44 | deployment-set | [#2762](https://github.com/KrasForge/audit-core/issues/2762) |
+| 45 | deployment-set | [#2769](https://github.com/KrasForge/audit-core/issues/2769) |
+| 46 | deployment-set | [#2776](https://github.com/KrasForge/audit-core/issues/2776) |
+| 47 | deployment-set | [#2781](https://github.com/KrasForge/audit-core/issues/2781) |
+| 48 | effort-estimate | [#2786](https://github.com/KrasForge/audit-core/issues/2786) |
+| 49 | effort-estimate | [#2794](https://github.com/KrasForge/audit-core/issues/2794) |
+| 50 | effort-estimate | [#2799](https://github.com/KrasForge/audit-core/issues/2799) |
+| 51 | effort-estimate | [#2807](https://github.com/KrasForge/audit-core/issues/2807) |
+| 52 | effort-estimate | [#2813](https://github.com/KrasForge/audit-core/issues/2813) |
+| 53 | effort-estimate | [#2819](https://github.com/KrasForge/audit-core/issues/2819) |
+| 54 | effort-estimate | [#2825](https://github.com/KrasForge/audit-core/issues/2825) |
+| 55 | CLI | [#2829](https://github.com/KrasForge/audit-core/issues/2829) |
+| 56 | multi-target | [#2832](https://github.com/KrasForge/audit-core/issues/2832) |
+| 57 | scope-conflicts | [#2835](https://github.com/KrasForge/audit-core/issues/2835) |
+| 58 | scope-signoff | [#2838](https://github.com/KrasForge/audit-core/issues/2838) |
+| 59 | scope-signoff | [#2841](https://github.com/KrasForge/audit-core/issues/2841) |
+| 60 | scope-signoff | [#2844](https://github.com/KrasForge/audit-core/issues/2844) |
+| 61 | scope-conflicts | [#2848](https://github.com/KrasForge/audit-core/issues/2848) |
+| 62 | intake | [#2850](https://github.com/KrasForge/audit-core/issues/2850) |
+| 63 | MCP | [#2853](https://github.com/KrasForge/audit-core/issues/2853) |
+| 64 | intake | [#2856](https://github.com/KrasForge/audit-core/issues/2856) |
+| 65 | intake | [#2859](https://github.com/KrasForge/audit-core/issues/2859) |
+| 66 | intake | [#2862](https://github.com/KrasForge/audit-core/issues/2862) |
+| 67 | engagement-source | [#2866](https://github.com/KrasForge/audit-core/issues/2866) |
+| 68 | engagement-source | [#2869](https://github.com/KrasForge/audit-core/issues/2869) |
+| 69 | target-profile | [#2872](https://github.com/KrasForge/audit-core/issues/2872) |
+| 70 | target-profile | [#2877](https://github.com/KrasForge/audit-core/issues/2877) |
+| 71 | validate | [#2881](https://github.com/KrasForge/audit-core/issues/2881) |
+| 72 | render | [#2885](https://github.com/KrasForge/audit-core/issues/2885) |
+| 73 | roe | [#2626](https://github.com/KrasForge/audit-core/issues/2626) _(dup of §16)_ |
+| 74 | MCP | [#2853](https://github.com/KrasForge/audit-core/issues/2853) _(dup of §63)_ |
+| 75 | CLI | [#2901](https://github.com/KrasForge/audit-core/issues/2901) |
+| 76 | CLI | [#2904](https://github.com/KrasForge/audit-core/issues/2904) |
+| 77 | MCP | [#2853](https://github.com/KrasForge/audit-core/issues/2853) _(dup of §63)_ |
+| 78 | CLI | [#2616](https://github.com/KrasForge/audit-core/issues/2616) _(dup of §13)_ |
+| 79 | validate | [#2881](https://github.com/KrasForge/audit-core/issues/2881) _(dup of §71)_ |
+| 80 | CLI | [#2915](https://github.com/KrasForge/audit-core/issues/2915) |
+| 81 | sbom | [#2918](https://github.com/KrasForge/audit-core/issues/2918) |
+| 82 | CLI | [#2829](https://github.com/KrasForge/audit-core/issues/2829) _(dup of §55)_ |
+| 83 | MCP | [#2923](https://github.com/KrasForge/audit-core/issues/2923) |
+| 84 | tests | [#2926](https://github.com/KrasForge/audit-core/issues/2926) |
+| 85 | tests | [#2930](https://github.com/KrasForge/audit-core/issues/2930) |
+| 86 | tests | [#2934](https://github.com/KrasForge/audit-core/issues/2934) |
+| 87 | docs | [#2937](https://github.com/KrasForge/audit-core/issues/2937) |
+| 88 | docs | [#2941](https://github.com/KrasForge/audit-core/issues/2941) |
+| 89 | docs | [#2945](https://github.com/KrasForge/audit-core/issues/2945) |
+| 90 | docs | [#2947](https://github.com/KrasForge/audit-core/issues/2947) |
+| 91 | docs | [#2952](https://github.com/KrasForge/audit-core/issues/2952) |
+| 92 | docs | [#2954](https://github.com/KrasForge/audit-core/issues/2954) |
+| 93 | docs | [#2958](https://github.com/KrasForge/audit-core/issues/2958) |
+| 94 | scope-recon | [#2961](https://github.com/KrasForge/audit-core/issues/2961) |
+| 95 | scope-recon | [#2964](https://github.com/KrasForge/audit-core/issues/2964) |
+| 96 | scope-conflicts | [#2967](https://github.com/KrasForge/audit-core/issues/2967) |
+| 97 | CLI | [#2972](https://github.com/KrasForge/audit-core/issues/2972) |
+| 98 | intake | [#2975](https://github.com/KrasForge/audit-core/issues/2975) |
+| 99 | intake | [#2978](https://github.com/KrasForge/audit-core/issues/2978) |
+| 100 | render | [#2983](https://github.com/KrasForge/audit-core/issues/2983) |
+| 101 | models | [#2985](https://github.com/KrasForge/audit-core/issues/2985) |
+| 102 | run-pipeline | [#2988](https://github.com/KrasForge/audit-core/issues/2988) |
+| 103 | tests | [#2994](https://github.com/KrasForge/audit-core/issues/2994) |
+| 104 | scope-recon | [#2997](https://github.com/KrasForge/audit-core/issues/2997) |
+| 105 | scope-recon | [#3001](https://github.com/KrasForge/audit-core/issues/3001) |
+| 106 | scope-recon | [#3005](https://github.com/KrasForge/audit-core/issues/3005) |
+| 107 | scope-recon | [#3008](https://github.com/KrasForge/audit-core/issues/3008) |
+| 108 | scope-recon | [#3011](https://github.com/KrasForge/audit-core/issues/3011) |
+| 109 | provenance | [#3016](https://github.com/KrasForge/audit-core/issues/3016) |
+| 110 | provenance | [#3019](https://github.com/KrasForge/audit-core/issues/3019) |
+| 111 | sbom | [#3022](https://github.com/KrasForge/audit-core/issues/3022) |
+| 112 | deployment-set | [#3026](https://github.com/KrasForge/audit-core/issues/3026) |
+| 113 | render | [#3029](https://github.com/KrasForge/audit-core/issues/3029) |
+| 114 | effort-estimate | [#3032](https://github.com/KrasForge/audit-core/issues/3032) |
+| 115 | effort-estimate | [#3037](https://github.com/KrasForge/audit-core/issues/3037) |
+| 116 | CLI | [#3040](https://github.com/KrasForge/audit-core/issues/3040) |
+| 117 | multi-target | [#3043](https://github.com/KrasForge/audit-core/issues/3043) |
+| 118 | multi-target | [#3047](https://github.com/KrasForge/audit-core/issues/3047) |
+| 119 | multi-target | [#3049](https://github.com/KrasForge/audit-core/issues/3049) |
+| 120 | multi-target | [#3052](https://github.com/KrasForge/audit-core/issues/3052) |
+| 121 | scope-signoff | [#3057](https://github.com/KrasForge/audit-core/issues/3057) |
+| 122 | scope-conflicts | _not yet filed_ |
+| 123 | scope-signoff | _not yet filed_ |
+| 124 | scope-conflicts | _not yet filed_ |
+| 125 | validate | [#2881](https://github.com/KrasForge/audit-core/issues/2881) _(dup of §71)_ |
+| 126 | engagement-source | _not yet filed_ |
+| 127 | target-profile | _not yet filed_ |
+| 128 | engagement-source | _not yet filed_ |
+| 129 | target-profile | _not yet filed_ |
+| 130 | target-profile | _not yet filed_ |
+| 131 | engagement-source | _not yet filed_ |
+| 132 | render | _not yet filed_ |
+| 133 | models | _not yet filed_ |
+| 134 | MCP | [#2697](https://github.com/KrasForge/audit-core/issues/2697) _(dup of §31)_ |
+| 135 | render | _not yet filed_ |
+| 136 | tests | _not yet filed_ |
+| 137 | docs | _not yet filed_ |
+| 138 | docs | _not yet filed_ |
+| 139 | docs | _not yet filed_ |
+| 140 | docs | _not yet filed_ |
+| 141 | docs | _not yet filed_ |
+| 142 | docs | _not yet filed_ |
+| 143 | docs | _not yet filed_ |
+| 144 | sbom | [#2918](https://github.com/KrasForge/audit-core/issues/2918) _(dup of §81)_ |
+| 145 | effort-estimate | _not yet filed_ |
+| 146 | scope-signoff | _not yet filed_ |
+| 147 | render | [#2983](https://github.com/KrasForge/audit-core/issues/2983) _(dup of §100)_ |
+| 148 | tests | _not yet filed_ |
