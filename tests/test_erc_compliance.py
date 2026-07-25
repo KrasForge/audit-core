@@ -485,3 +485,315 @@ def test_erc4626_rounding_down_still_passes() -> None:
     checks = _check_erc4626_rounding(src, "V")
     rnd = [c for c in checks if c.checkId == "ERC4626-ROUND-01"]
     assert rnd and rnd[0].status == "pass"
+
+
+# ── Phase 1 review: erc-compliance regressions ─────────────────────────────
+
+_EC = "audit_core.phases.p1_fingerprinting.erc_compliance"
+
+
+def test_erc721_is_not_misdetected_as_erc20():
+    # `balanceOf` + `approve` alone fires for every ERC-721, so NFTs were
+    # classified ERC-20 and their (correctly) void-returning
+    # transferFrom/approve reported as USDT-style deviations — two bogus
+    # failures plus a bogus non-conformance record per NFT. (#2656)
+    from audit_core.phases.p1_fingerprinting.erc_compliance import detect_standards
+
+    nft = """
+    contract MyNFT {
+        mapping(address => uint256) public balanceOf;
+        function ownerOf(uint256 id) external view returns (address) {}
+        function approve(address to, uint256 id) external {}
+        function transferFrom(address f, address t, uint256 id) external {}
+        function safeTransferFrom(address f, address t, uint256 id) external {}
+        function supportsInterface(bytes4 i) external view returns (bool) {}
+        event Transfer(address indexed a, address indexed b, uint256 indexed c);
+    }
+    """
+    assert detect_standards(nft) == ["ERC-721"]
+    # a non-token contract that merely exposes totalSupply/balanceOf either
+    assert detect_standards(
+        "contract StakingRewards { uint256 public totalSupply;"
+        " function balanceOf(address a) external view returns (uint256) {} }"
+    ) == []
+
+
+def test_real_erc20_still_detected():
+    # The discriminator must not cost us the true positives. (#2656)
+    from audit_core.phases.p1_fingerprinting.erc_compliance import detect_standards
+
+    assert "ERC-20" in detect_standards(
+        "contract T { uint256 public totalSupply;"
+        " mapping(address => uint256) public balanceOf;"
+        " mapping(address => mapping(address => uint256)) public allowance;"
+        " function transfer(address t, uint256 a) public returns (bool) {} }"
+    )
+
+
+def test_inheritance_only_tokens_are_detected():
+    # `hits` counted distinct patterns, so the canonical OZ token — which never
+    # writes ownerOf / convertToShares in its own file — scored 1 and the whole
+    # ERC lane was skipped for the most common shape there is. (#2661)
+    from audit_core.phases.p1_fingerprinting.erc_compliance import detect_standards
+
+    assert "ERC-721" in detect_standards(
+        'import "@openzeppelin/contracts/token/ERC721/ERC721.sol";\n'
+        'contract MyNFT is ERC721, Ownable { constructor() ERC721("N","N") {} }'
+    )
+    assert "ERC-1155" in detect_standards("contract G is ERC1155 { }")
+    assert "ERC-4626" in detect_standards(
+        "contract V is ERC4626 { constructor(IERC20 a) ERC4626(a) {} }")
+
+
+def test_prefix_and_assignment_nonce_bumps_accepted():
+    # `unchecked { ++nonces[owner]; }` and `nonces[o] = nonces[o] + 1;` are
+    # entirely correct and were reported as a fabricated **critical** replay
+    # finding that later phases consume. (#2664)
+    from audit_core.phases.p1_fingerprinting.erc_compliance import (
+        _check_erc2612_replay,
+    )
+
+    for bump in ("unchecked { ++nonces[owner]; }",
+                 "nonces[owner] = nonces[owner] + 1;",
+                 "nonces[owner]++;",
+                 "nonces[owner] += 1;"):
+        src = ("contract T { mapping(address=>uint256) public nonces;"
+               " function permit(address owner, uint256 deadline) external {"
+               f" require(block.timestamp <= deadline); {bump} }} }}")
+        nonce = [c for c in _check_erc2612_replay(src, "T")
+                 if c.checkId == "ERC2612-NONCE-01"]
+        assert nonce and nonce[0].status == "pass", bump
+
+
+def test_nonce_evidence_must_come_from_the_permit_body():
+    # An unrelated `cancelAll() { nonces[msg.sender]++; }` satisfied the
+    # requirement, so a genuinely replayable permit passed. (#2778)
+    from audit_core.phases.p1_fingerprinting.erc_compliance import (
+        _check_erc2612_replay,
+    )
+
+    src = """
+    contract T {
+      mapping(address=>uint256) public nonces;
+      bytes32 public DOMAIN_SEPARATOR;
+      function permit(address o, uint256 deadline) external {
+          require(block.timestamp <= deadline);
+          _approve(o);
+      }
+      function cancelAll() external { nonces[msg.sender]++; }
+    }
+    """
+    nonce = [c for c in _check_erc2612_replay(src, "T")
+             if c.checkId == "ERC2612-NONCE-01"]
+    assert nonce and nonce[0].status == "fail"
+
+
+def test_chainid_check_can_actually_fail():
+    # `block.chainid OR DOMAIN_SEPARATOR` passed unconditionally for exactly the
+    # population it polices — every EIP-2612 token defines DOMAIN_SEPARATOR — so
+    # a cached, chain-ID-less separator reported "Chain ID binding found". (#2782)
+    from audit_core.phases.p1_fingerprinting.erc_compliance import (
+        _check_erc2612_replay,
+    )
+
+    chainless = (
+        'contract T { mapping(address=>uint256) public nonces;'
+        ' bytes32 public DOMAIN_SEPARATOR = keccak256(abi.encode(TYPEHASH,'
+        ' keccak256("T"), address(this)));'
+        ' function permit(address o, uint256 deadline) external {'
+        ' require(block.timestamp<=deadline); nonces[o]++; } }'
+    )
+    cid = [c for c in _check_erc2612_replay(chainless, "T")
+           if c.checkId == "ERC2612-CHAINID-01"]
+    assert cid and cid[0].status == "warning"
+
+    bound = (
+        'contract T { mapping(address=>uint256) public nonces;'
+        ' function DOMAIN_SEPARATOR() public view returns (bytes32) {'
+        ' return keccak256(abi.encode(TYPEHASH, block.chainid, address(this))); }'
+        ' function permit(address o, uint256 deadline) external {'
+        ' require(block.timestamp<=deadline); nonces[o]++; } }'
+    )
+    cid = [c for c in _check_erc2612_replay(bound, "T")
+           if c.checkId == "ERC2612-CHAINID-01"]
+    assert cid and cid[0].status == "pass"
+
+
+def test_no_permit_function_no_permit_findings():
+    # An EIP-712 signature helper holding only `nonces` + `DOMAIN_SEPARATOR`
+    # scored 2/3 on the loose pattern set and produced a fail/critical plus a
+    # fail/high against a function that does not exist. (#2787)
+    from audit_core.phases.p1_fingerprinting.erc_compliance import (
+        _check_erc2612_replay,
+    )
+
+    helper = ("contract H { mapping(address=>uint256) public nonces;"
+              " bytes32 public DOMAIN_SEPARATOR; }")
+    ids = {c.checkId for c in _check_erc2612_replay(helper, "H")}
+    assert "ERC2612-NONCE-01" not in ids
+    assert "ERC2612-DEADLINE-01" not in ids
+
+
+def test_erc4626_rounding_sees_the_oz_internal_helper():
+    # In the OpenZeppelin layout the public wrapper just delegates, so the
+    # rounding — including a hard-coded Ceil that ignores the caller's direction
+    # — lives entirely in `_convertToShares`, which the check never read. (#2772)
+    from audit_core.phases.p1_fingerprinting.erc_compliance import (
+        _check_erc4626_rounding,
+    )
+
+    src = """
+    contract V {
+      function convertToShares(uint256 assets) public view returns (uint256) {
+          return _convertToShares(assets, Math.Rounding.Floor);
+      }
+      function _convertToShares(uint256 assets, Math.Rounding r) internal view returns (uint256) {
+          return assets.mulDiv(totalSupply() + 1, totalAssets() + 1, Math.Rounding.Ceil);
+      }
+    }
+    """
+    rnd = [c for c in _check_erc4626_rounding(src, "V")
+           if c.checkId == "ERC4626-ROUND-01"]
+    assert rnd and rnd[0].status == "fail"
+
+
+def test_erc4337_banned_opcodes_beyond_timestamp():
+    # ERC-4337 / ERC-7562 also ban PREVRANDAO, BASEFEE, GASLIMIT, GASPRICE,
+    # BALANCE, SELFDESTRUCT and CREATE in the validation phase; each gets the
+    # account throttled or banned, and each reported "No forbidden opcodes". (#2791)
+    from audit_core.phases.p1_fingerprinting.erc_compliance import (
+        _check_erc4337_validation,
+    )
+
+    for op in ("block.prevrandao", "block.basefee", "block.gaslimit",
+               "tx.gasprice", "address(this).balance", "selfdestruct(payable(x))"):
+        src = ("contract A { function validateUserOp(UserOperation calldata op,"
+               " bytes32 h, uint256 f) external returns (uint256 validationData) {"
+               f" uint256 x = uint256(uint160(bytes20(abi.encode({op})))); return 0; }} }}")
+        v = [c for c in _check_erc4337_validation(src, "A")
+             if c.checkId == "ERC4337-VALIDATE-01"]
+        assert v and v[0].status == "fail", op
+
+
+def test_erc1155_length_check_must_be_in_the_batch_body():
+    # Computed over the whole file, an airdrop helper's
+    # `require(to.length == v.length)` satisfied the batch invariant, so a
+    # genuinely unguarded batch transfer passed. (#2795)
+    from audit_core.phases.p1_fingerprinting.erc_compliance import (
+        _check_erc1155_batch,
+    )
+
+    src = """
+    contract M {
+      function safeBatchTransferFrom(address f,address t,uint256[] calldata ids,uint256[] calldata amounts,bytes calldata d) external {
+          for (uint i; i < ids.length; i++) { _move(f,t,ids[i],amounts[i]); }
+      }
+      function airdrop(address[] calldata to, uint256[] calldata v) external { require(to.length == v.length, "LEN"); }
+    }
+    """
+    b = [c for c in _check_erc1155_batch(src, "M") if c.checkId == "ERC1155-BATCH-01"]
+    assert b and b[0].status == "fail"
+
+
+def test_public_state_variable_getters_count_as_selectors():
+    # Solidity auto-generates the exact required selector for a public state
+    # variable — the dominant solmate/solady idiom — and deciding presence on
+    # `function (` alone reported three fabricated missing selectors on a fully
+    # conformant ERC-20. (#2798)
+    from audit_core.phases.p1_fingerprinting.erc_compliance import (
+        build_erc_conformance,
+    )
+
+    solmate = """
+    contract ERC20 {
+      uint256 public totalSupply;
+      mapping(address => uint256) public balanceOf;
+      mapping(address => mapping(address => uint256)) public allowance;
+      function approve(address s, uint256 a) public virtual returns (bool) {}
+      function transfer(address t, uint256 a) public virtual returns (bool) {}
+      function transferFrom(address f, address t, uint256 a) public virtual returns (bool) {}
+      event Transfer(address indexed from, address indexed to, uint256 amount);
+      event Approval(address indexed owner, address indexed spender, uint256 amount);
+    }
+    """
+    conf = build_erc_conformance("ERC-20", solmate, "ERC20")
+    assert conf is not None
+    assert conf.missingSelectors == []
+    assert conf.conformant is True
+
+
+def test_uups_only_contract_does_not_excuse_missing_selectors():
+    # `removesuffix("upgradeable")` turned "UUPSUpgradeable" into "uups", which
+    # is not in the set (it holds the un-stripped spelling), so that entry was
+    # dead and a UUPS-only contract was treated as inheriting a real interface
+    # base — reported fully conformant with no transfer/approve/Transfer. (#2667)
+    from audit_core.phases.p1_fingerprinting.erc_compliance import (
+        _inherits_base,
+        _is_mixin_base,
+        build_erc_conformance,
+    )
+
+    assert _is_mixin_base("UUPSUpgradeable")
+    assert _is_mixin_base("Ownable")
+    assert _is_mixin_base("OwnableUpgradeable")
+    assert not _is_mixin_base("ERC721")
+
+    src = ("contract MyToken is Initializable, UUPSUpgradeable {"
+           " uint256 public totalSupply;"
+           " function allowance(address a, address b) external view returns (uint256) {}"
+           " function balanceOf(address a) external view returns (uint256) {} }")
+    assert _inherits_base(src) is False
+    conf = build_erc_conformance("ERC-20", src, "MyToken")
+    assert conf is not None and conf.conformant is False
+    assert "transfer" in conf.missingSelectors
+
+
+def test_erc721_checks_respect_inheritance():
+    # The #1814 inheritance-suppression fix was applied only to
+    # `build_erc_conformance`; a stock `contract MyNFT is ERC721Enumerable` —
+    # whose supportsInterface and receiver hook provably live in the OZ base —
+    # got a fail/medium and a warning/medium. (#2802)
+    from audit_core.phases.p1_fingerprinting.erc_compliance import (
+        _check_erc721_conformance,
+    )
+
+    src = ("contract MyNFT is ERC721Enumerable {"
+           " function safeTransferFrom(address f, address t, uint256 id, bytes memory d)"
+           " public override { super.safeTransferFrom(f,t,id,d); } }")
+    by_id = {c.checkId: c for c in _check_erc721_conformance(src, "MyNFT")}
+    assert by_id["ERC721-ERC165-01"].status == "warning"
+    assert by_id["ERC721-RECEIVER-01"].severity == ""
+
+    # …a standalone contract with no base still fails.
+    standalone = ("contract Raw { function safeTransferFrom(address f,address t,"
+                  "uint256 id) public {} }")
+    by_id = {c.checkId: c for c in _check_erc721_conformance(standalone, "Raw")}
+    assert by_id["ERC721-ERC165-01"].status == "fail"
+
+
+def test_interface_inheritance_is_recognised():
+    # `_base_names` keyed on the `contract` keyword only, so OpenZeppelin's own
+    # `interface IERC721 is IERC165` registered no base and the canonical
+    # reference interface for the standard was reported non-conformant. (#2805)
+    from audit_core.phases.p1_fingerprinting.erc_compliance import (
+        _base_names,
+        build_erc_conformance,
+    )
+
+    ierc721 = (
+        "interface IERC721 is IERC165 {"
+        " function balanceOf(address o) external view returns (uint256);"
+        " function ownerOf(uint256 id) external view returns (address);"
+        " function safeTransferFrom(address f,address t,uint256 id) external;"
+        " function transferFrom(address f,address t,uint256 id) external;"
+        " function approve(address to,uint256 id) external;"
+        " function setApprovalForAll(address o,bool a) external;"
+        " function getApproved(uint256 id) external view returns (address);"
+        " function isApprovedForAll(address o,address op) external view returns (bool);"
+        " event Transfer(address indexed a,address indexed b,uint256 indexed c);"
+        " event Approval(address indexed a,address indexed b,uint256 indexed c);"
+        " event ApprovalForAll(address indexed a,address indexed b,bool c); }"
+    )
+    assert _base_names(ierc721) == ["IERC165"]
+    conf = build_erc_conformance("ERC-721", ierc721, "IERC721")
+    assert conf is not None and conf.conformant is True

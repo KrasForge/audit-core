@@ -63,14 +63,65 @@ _ERC_PATTERNS: dict[str, list[re.Pattern[str]]] = {
 
 _MIN_MATCHES_FOR_STANDARD = 2
 
+#: The identifier each standard is named by in `contract X is …` / an import.
+#: A base-contract or import mention is *direct* evidence on its own: the
+#: canonical OpenZeppelin token (`contract MyNFT is ERC721`,
+#: `contract V is ERC4626`) never writes `ownerOf` / `convertToShares` in its
+#: own file, so counting distinct body patterns scored it 1 and skipped the
+#: whole ERC lane — checks and conformance — for the most common shape there
+#: is. (#2661)
+_ERC_BASE_TOKENS: dict[str, str] = {
+    "ERC-20": r"I?ERC20\w*",
+    "ERC-721": r"I?ERC721\w*",
+    "ERC-1155": r"I?ERC1155\w*",
+    "ERC-4626": r"I?ERC4626\w*",
+    "ERC-2612": r"I?ERC20Permit\w*|I?ERC2612\w*",
+    "ERC-4337": r"I?Account|BaseAccount\w*",
+}
+
+#: Signals that separate an ERC-20 from an ERC-721/1155 (which also declare
+#: `balanceOf`, `approve` and `transferFrom`) and from a non-token contract
+#: that merely exposes `totalSupply`/`balanceOf` — a staking-rewards contract,
+#: say. Without one of these, "ERC-20" is a guess. (#2656)
+_ERC20_DISCRIMINATORS = (
+    re.compile(r"\ballowance\s*\(\s*address\b[^)]*,\s*address\b"),
+    re.compile(r"\btransfer\s*\(\s*address\b[^,)]*,\s*uint"),
+    re.compile(r"\bmapping\s*\(\s*address[^)]*\)\s*(?:private|internal|public)?"
+               r"[^;]*\ballowance\b"),
+)
+
+
+def _declares_standard(source: str, token_re: str) -> bool:
+    """True when the file names the standard as a base contract or an import."""
+    return bool(
+        re.search(
+            rf"\b(?:contract|interface|abstract\s+contract|library)\s+\w+\s+is\b"
+            rf"[^{{;]*\b(?:{token_re})\b",
+            source,
+        )
+        or re.search(rf"""import[^;]*["'][^"']*\b(?:{token_re})\.sol""", source)
+    )
+
 
 def detect_standards(source_text: str) -> list[str]:
     """Return list of ERC standard names detected in the source."""
     detected: list[str] = []
     for standard, patterns in _ERC_PATTERNS.items():
         hits = sum(1 for p in patterns if p.search(source_text))
+        token = _ERC_BASE_TOKENS.get(standard)
+        if token and _declares_standard(source_text, token):
+            hits = max(hits, _MIN_MATCHES_FOR_STANDARD)     # (#2661)
         if hits >= _MIN_MATCHES_FOR_STANDARD:
             detected.append(standard)
+
+    # `balanceOf` + `approve` alone fires for every ERC-721 and ERC-1155, whose
+    # (correctly) void-returning `approve`/`transferFrom` were then reported as
+    # USDT-style deviations, plus a bogus non-conformance record — two false
+    # findings per NFT in the repo. Require a discriminating ERC-20 signal. (#2656)
+    if "ERC-20" in detected and not any(
+        p.search(source_text) for p in _ERC20_DISCRIMINATORS
+    ) and not _declares_standard(source_text, _ERC_BASE_TOKENS["ERC-20"]):
+        detected.remove("ERC-20")
     return detected
 
 
@@ -135,6 +186,14 @@ def _fn_bodies(source: str, name: str) -> list[str]:
     return bodies
 
 
+def _fn_bodies_any(source: str, *names: str) -> list[str]:
+    """Bodies of every listed function name, concatenated."""
+    out: list[str] = []
+    for name in names:
+        out.extend(_fn_bodies(source, name))
+    return out
+
+
 def _check_erc4626_rounding(source: str, contract: str) -> list[ErcComplianceCheck]:
     """Check ERC-4626 rounding direction compliance."""
     checks: list[ErcComplianceCheck] = []
@@ -144,9 +203,14 @@ def _check_erc4626_rounding(source: str, contract: str) -> list[ErcComplianceChe
         # Any round-up idiom inside convertToShares favours the depositor. Search
         # the full brace-balanced body so an idiom hidden behind a nested block
         # (e.g. the standard zero-supply guard) is still found. (#1814)
+        # Include the `_`-prefixed helper: in the OpenZeppelin ERC4626 layout the
+        # public `convertToShares` just delegates to `_convertToShares(assets,
+        # Math.Rounding.…)`, so the rounding — including a hard-coded
+        # `Rounding.Ceil` that ignores the caller's direction — lives entirely in
+        # the internal function the check never looked at. (#2772)
         has_roundup_in_shares = any(
             re.search(rf"(?:{_ROUNDUP_IDIOMS})", body)
-            for body in _fn_bodies(source, "convertToShares")
+            for body in _fn_bodies_any(source, "convertToShares", "_convertToShares")
         )
         checks.append(ErcComplianceCheck(
             checkId="ERC4626-ROUND-01",
@@ -162,9 +226,9 @@ def _check_erc4626_rounding(source: str, contract: str) -> list[ErcComplianceChe
 
     # convertToAssets should round DOWN (favor vault)
     if re.search(r"\bconvertToAssets\b", source):
-        has_roundup_in_assets = any(
+        has_roundup_in_assets = any(          # incl. the OZ helper (#2772)
             re.search(rf"(?:{_ROUNDUP_IDIOMS})", body)
-            for body in _fn_bodies(source, "convertToAssets")
+            for body in _fn_bodies_any(source, "convertToAssets", "_convertToAssets")
         )
         checks.append(ErcComplianceCheck(
             checkId="ERC4626-ROUND-02",
@@ -199,42 +263,91 @@ def _check_erc4626_rounding(source: str, contract: str) -> list[ErcComplianceChe
     return checks
 
 
+# Nonce-bump spellings. Postfix `nonces[o]++` / `+= 1` / OZ's `_useNonce` were
+# accepted, but the gas-optimised prefix form `unchecked { ++nonces[owner]; }`
+# and the explicit `nonces[o] = nonces[o] + 1;` — both entirely correct — were
+# reported as "No nonce increment detected" at severity **critical**. (#2664)
+_NONCE_BUMP_RE = re.compile(
+    r"\+\+\s*nonces?\b"
+    r"|nonces?\[[^\]]*\]\s*(?:\+\+|\+=\s*1\b)"
+    r"|nonces?\[[^\]]*\]\s*=\s*[^;]*\+\s*1\b"
+    r"|\b_useNonce\b"
+)
+_DEADLINE_RE = re.compile(
+    r"block\.timestamp\s*[><=].*deadline|deadline.*block\.timestamp"
+)
+
+
 def _check_erc2612_replay(source: str, contract: str) -> list[ErcComplianceCheck]:
     """Check ERC-2612 permit replay protection."""
     checks: list[ErcComplianceCheck] = []
 
-    # Accept both `nonces[o]++` and `nonces[o] += 1` (and OZ's `_useNonce`); the
-    # `+= 1` form was previously missed → false ERC2612-NONCE-01 fail/critical. (#1814)
-    has_nonce_increment = bool(
-        re.search(r"nonces\[.*\]\s*(?:\+\+|\+=\s*1)|_useNonce", source)
+    # Scope the nonce/deadline evidence to the `permit` body, as the 4626/4337
+    # checks already do. Searching the whole file let an unrelated
+    # `cancelAll() { nonces[msg.sender]++; }` satisfy the requirement, so a
+    # genuinely replayable permit was reported compliant. (#2778)
+    permit_bodies = _fn_bodies_any(source, "permit", "_permit")
+
+    # …and emit nothing at all when the file has no `permit`: an EIP-712
+    # signature helper holding only `nonces` + `DOMAIN_SEPARATOR` used to score
+    # 2/3 on the loose pattern set and produce a fail/critical plus a fail/high
+    # against a function that does not exist. (#2787)
+    if permit_bodies:
+        has_nonce_increment = any(_NONCE_BUMP_RE.search(b) for b in permit_bodies)
+        has_deadline_check = any(_DEADLINE_RE.search(b) for b in permit_bodies)
+
+        checks.append(ErcComplianceCheck(
+            checkId="ERC2612-NONCE-01",
+            ercStandard="ERC-2612",
+            requirement="Nonce MUST be incremented per permit to prevent replay",
+            contract=contract,
+            function="permit",
+            status="pass" if has_nonce_increment else "fail",
+            detail="Nonce increment found" if has_nonce_increment
+                   else "No nonce increment detected — replay risk",
+            severity="" if has_nonce_increment else "critical",
+        ))
+
+        checks.append(ErcComplianceCheck(
+            checkId="ERC2612-DEADLINE-01",
+            ercStandard="ERC-2612",
+            requirement="Permit MUST enforce deadline expiry",
+            contract=contract,
+            function="permit",
+            status="pass" if has_deadline_check else "fail",
+            detail="Deadline check found" if has_deadline_check
+                   else "No deadline enforcement — permits never expire",
+            severity="" if has_deadline_check else "high",
+        ))
+    elif _fn_present(source, "permit"):
+        # Declared without a body here (an interface / a base): say so rather
+        # than assert a replay risk we cannot see. (#2787)
+        checks.append(ErcComplianceCheck(
+            checkId="ERC2612-NONCE-01",
+            ercStandard="ERC-2612",
+            requirement="Nonce MUST be incremented per permit to prevent replay",
+            contract=contract,
+            function="permit",
+            status="not-applicable",
+            detail="permit is declared without a body in this file — "
+                   "nonce handling lives in an unresolved base/implementation",
+        ))
+
+    # The old `block.chainid OR DOMAIN_SEPARATOR` passed unconditionally for
+    # exactly the population it polices: every EIP-2612 token defines
+    # DOMAIN_SEPARATOR, so a cached, chain-ID-less separator — the real fork /
+    # cross-chain replay bug — reported "Chain ID binding found". Require the
+    # chain ID to actually appear, preferably in the separator's construction.
+    # (#2782)
+    sep_bodies = _fn_bodies_any(
+        source, "DOMAIN_SEPARATOR", "_domainSeparatorV4", "_buildDomainSeparator",
+        "domainSeparator", "computeDomainSeparator",
     )
-    has_deadline_check = bool(re.search(r"block\.timestamp\s*[><=].*deadline|deadline.*block\.timestamp", source))
-    has_chain_id = bool(re.search(r"block\.chainid|DOMAIN_SEPARATOR", source))
-
-    checks.append(ErcComplianceCheck(
-        checkId="ERC2612-NONCE-01",
-        ercStandard="ERC-2612",
-        requirement="Nonce MUST be incremented per permit to prevent replay",
-        contract=contract,
-        function="permit",
-        status="pass" if has_nonce_increment else "fail",
-        detail="Nonce increment found" if has_nonce_increment
-               else "No nonce increment detected — replay risk",
-        severity="" if has_nonce_increment else "critical",
-    ))
-
-    checks.append(ErcComplianceCheck(
-        checkId="ERC2612-DEADLINE-01",
-        ercStandard="ERC-2612",
-        requirement="Permit MUST enforce deadline expiry",
-        contract=contract,
-        function="permit",
-        status="pass" if has_deadline_check else "fail",
-        detail="Deadline check found" if has_deadline_check
-               else "No deadline enforcement — permits never expire",
-        severity="" if has_deadline_check else "high",
-    ))
-
+    has_chain_id = (
+        any(re.search(r"\bblock\.chainid\b", b) for b in sep_bodies)
+        if sep_bodies
+        else bool(re.search(r"\bblock\.chainid\b", source))
+    )
     checks.append(ErcComplianceCheck(
         checkId="ERC2612-CHAINID-01",
         ercStandard="ERC-2612",
@@ -257,12 +370,20 @@ def _check_erc4337_validation(source: str, contract: str) -> list[ErcComplianceC
     # validateUserOp must not use forbidden opcodes. Search the full brace-balanced
     # body so a forbidden opcode behind a nested block is still caught, rather than
     # stopping at the first inner `}`. (#1814)
+    # ERC-4337 / ERC-7562 also ban DIFFICULTY-PREVRANDAO, BASEFEE, GASLIMIT,
+    # GASPRICE, BALANCE/SELFBALANCE, SELFDESTRUCT and CREATE in the validation
+    # phase — every one gets the account throttled or banned by the bundler, and
+    # every one used to report "No forbidden opcodes detected". (#2791)
     has_forbidden = any(
         re.search(
-            r"block\.(?:timestamp|number|coinbase)|tx\.origin|gasleft|blockhash",
+            r"block\.(?:timestamp|number|coinbase|difficulty|prevrandao"
+            r"|basefee|blobbasefee|gaslimit)"
+            r"|tx\.(?:origin|gasprice)"
+            r"|\bgasleft\b|\bblockhash\b|\bselfdestruct\b"
+            r"|\.balance\b|\bselfbalance\b|\bcreate2?\b",
             body,
         )
-        for body in _fn_bodies(source, "validateUserOp")
+        for body in _fn_bodies_any(source, "validateUserOp", "_validateUserOp")
     )
     checks.append(ErcComplianceCheck(
         checkId="ERC4337-VALIDATE-01",
@@ -303,9 +424,19 @@ def _check_erc1155_batch(source: str, contract: str) -> list[ErcComplianceCheck]
     # length-vs-length equality form specifically (either operand order, `==` or a
     # `!=`-revert guard); a bare `require(ids.length > 0)` is NOT this invariant and
     # must still fail rather than be accepted as one. (#1814)
-    has_length_check = bool(re.search(
-        r"\w+\.length\s*[=!]=\s*\w+\.length",
-        source,
+    # Scoped to the batch-transfer body: computed over the whole file, any other
+    # function's `require(to.length == v.length)` — an airdrop helper, say —
+    # satisfied the invariant, so a genuinely unguarded batch transfer passed.
+    # (#2795)
+    _batch_bodies = _fn_bodies_any(
+        source, "safeBatchTransferFrom", "_safeBatchTransferFrom",
+        "_updateWithAcceptanceCheck", "_update",
+    )
+    has_length_check = any(
+        re.search(r"\w+\.length\s*[=!]=\s*\w+\.length", body)
+        for body in _batch_bodies
+    ) if _batch_bodies else bool(re.search(
+        r"\w+\.length\s*[=!]=\s*\w+\.length", source,
     ))
     if re.search(r"\bsafeBatchTransferFrom\b", source):
         checks.append(ErcComplianceCheck(
@@ -364,7 +495,26 @@ def _fn_signatures(source: str, name: str) -> list[str]:
 
 
 def _fn_present(source: str, name: str) -> bool:
-    """True if the source declares or implements a function of this name."""
+    """True if the source provides this selector — as a function *or* a getter.
+
+    Solidity auto-generates the exact required selector for a public state
+    variable, and `uint256 public totalSupply;` /
+    `mapping(address => uint256) public balanceOf;` is the dominant
+    solmate/solady idiom — deciding presence purely on `function (` reported
+    three fabricated missing selectors on a fully conformant ERC-20. (#2798)
+    """
+    return _fn_declared(source, name) or bool(re.search(
+        rf"\bpublic\b[^;=(){{}}]*\b{re.escape(name)}\s*[;=]", source,
+    ))
+
+
+def _fn_declared(source: str, name: str) -> bool:
+    """True only for an actual ``function <name>(`` declaration.
+
+    Behavioural checks (does `transfer` return bool?) are only assessable
+    against a real declaration — a public-getter selector has no return-type
+    text to inspect.
+    """
     return bool(re.search(rf"\bfunction\s+{re.escape(name)}\s*\(", source))
 
 
@@ -409,7 +559,7 @@ def _check_erc20_conformance(source: str, contract: str) -> list[ErcComplianceCh
     checks: list[ErcComplianceCheck] = []
 
     for fn in _ERC20_BOOL_FUNCTIONS:
-        if not _fn_present(source, fn):
+        if not _fn_declared(source, fn):     # a getter has no return text (#2798)
             continue
         ok = _fn_returns_bool(source, fn)
         checks.append(ErcComplianceCheck(
@@ -432,6 +582,16 @@ def _check_erc721_conformance(source: str, contract: str) -> list[ErcComplianceC
     """Check ERC-721 receiver-hook + ERC-165 conformance."""
     checks: list[ErcComplianceCheck] = []
 
+    # The #1814 inheritance-suppression fix was applied only to
+    # `build_erc_conformance`; these two checks asserted absence with no such
+    # guard, so a stock `contract MyNFT is ERC721Enumerable` — whose
+    # supportsInterface and receiver hook provably live in the OZ base — got two
+    # false findings. Per-file analysis can't resolve a base, so soften rather
+    # than assert. (#2802)
+    inherits = _inherits_base(source)
+    inherit_note = (" (inherits a base contract; may be provided there)"
+                    if inherits else "")
+
     # ERC-165 supportsInterface is mandatory for ERC-721 discovery.
     has_supports = _fn_present(source, "supportsInterface")
     checks.append(ErcComplianceCheck(
@@ -440,10 +600,10 @@ def _check_erc721_conformance(source: str, contract: str) -> list[ErcComplianceC
         requirement="ERC-721 MUST implement ERC-165 supportsInterface(bytes4)",
         contract=contract,
         function="supportsInterface",
-        status="pass" if has_supports else "fail",
+        status="pass" if has_supports else ("warning" if inherits else "fail"),
         detail="supportsInterface found" if has_supports
                else "No ERC-165 supportsInterface — wallets/marketplaces "
-                    "cannot detect ERC-721 support",
+                    "cannot detect ERC-721 support" + inherit_note,
         severity="" if has_supports else "medium",
     ))
 
@@ -462,7 +622,7 @@ def _check_erc721_conformance(source: str, contract: str) -> list[ErcComplianceC
             detail="onERC721Received receiver-hook check found" if has_hook
                    else "No onERC721Received receiver-hook — tokens may lock "
                         "in non-aware contracts (may be in parent)",
-            severity="" if has_hook else "medium",
+            severity="" if has_hook or inherits else "medium",
         ))
 
     return checks
@@ -498,14 +658,34 @@ _KNOWN_MIXIN_BASES = frozenset({
 
 
 def _is_mixin_base(name: str) -> bool:
-    return name.lower().removesuffix("upgradeable") in _KNOWN_MIXIN_BASES
+    # Check BOTH forms: stripping "upgradeable" first turned "UUPSUpgradeable"
+    # into "uups", which is not in the set (the set holds the un-stripped
+    # "uupsupgradeable"), so that entry was dead and a UUPS-only contract was
+    # treated as inheriting a real interface base — excusing every missing
+    # selector and reporting it fully conformant. (#2667)
+    n = name.lower()
+    return n in _KNOWN_MIXIN_BASES or n.removesuffix("upgradeable") in _KNOWN_MIXIN_BASES
+
+
+def _defines_contract(source: str) -> bool:
+    """True when the file defines an implementation (not only interfaces). (#2805)"""
+    return bool(re.search(r"\b(?:abstract\s+)?contract\s+\w+", source))
 
 
 def _base_names(source: str) -> list[str]:
-    """Extract the inherited base contract names from every ``contract X is …``
-    clause (constructor args stripped, ``A.B`` reduced to ``B``)."""
+    """Extract the inherited base names from every ``X is …`` clause
+    (constructor args stripped, ``A.B`` reduced to ``B``).
+
+    Matches ``interface``/``library`` as well as ``contract``: keying on the
+    ``contract`` keyword alone meant OpenZeppelin's own ``interface IERC721 is
+    IERC165`` registered no base at all, so the canonical reference interface
+    for the standard was reported non-conformant with a missing
+    ``supportsInterface``. (#2805)
+    """
     names: list[str] = []
-    for m in re.finditer(r"\bcontract\s+\w+\s+is\b([^{;]*)\{", source):
+    for m in re.finditer(
+        r"\b(?:contract|interface|library)\s+\w+\s+is\b([^{;]*)\{", source
+    ):
         clause = re.sub(r"\([^)]*\)", "", m.group(1))  # drop constructor args
         for part in clause.split(","):
             part = part.strip()
@@ -536,9 +716,13 @@ def build_erc_conformance(
     deviations: list[str] = []
     if standard == "ERC-20":
         for fn in _ERC20_BOOL_FUNCTIONS:
-            if _fn_present(source, fn) and not _fn_returns_bool(source, fn):
+            if _fn_declared(source, fn) and not _fn_returns_bool(source, fn):
                 deviations.append(f"{fn} does not return bool (USDT-style)")
-    elif standard == "ERC-721":
+    elif standard == "ERC-721" and _defines_contract(source):
+        # Only assertable against an implementation: an interface file declares
+        # `safeTransferFrom` with no body at all, so "does not call
+        # onERC721Received" is vacuously true of every canonical interface —
+        # including OpenZeppelin's own IERC721. (#2805)
         if re.search(r"\bsafeTransferFrom\b", source) and not re.search(
             r"\bonERC721Received\b|_checkOnERC721Received", source,
         ):
