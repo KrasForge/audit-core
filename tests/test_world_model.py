@@ -180,3 +180,76 @@ def test_producers_write_artifacts(tmp_path):
     assert json.loads(
         (out / "cross-instance-invariants.json").read_text()
     )["invariants"]
+
+
+# ── Phase 5 review: two-instance scaffold regressions ────────────────────
+
+
+class TestTwoInstanceScaffoldRegressions:
+    def _source(self, tmp_path, invariants=None):
+        (tmp_path / "src").mkdir(exist_ok=True)
+        xi = {"invariants": invariants or [
+            {"id": "XI-001", "family": "conservation",
+             "expression": "sum(borrows) <= sum(collateral)"},
+        ]}
+        run_two_instance_harness(
+            tmp_path, cross_instance_invariants=xi, deployment_set=_DSET,
+            fingerprint={"primaryContract": "LendVault"},
+        )
+        return (tmp_path / "test" / "audit-core"
+                / "TwoInstanceCrossChain.t.sol").read_text()
+
+    def test_reorder_actually_swaps(self, tmp_path):
+        # `(queue[i], queue[j]) = (queue[j], queue[i])` performs two copies to
+        # storage with no temporary: the first assignment clobbers the source of
+        # the second and both entries end up equal, so the reorder attack the
+        # harness exists to model could never be exercised. (#2277)
+        code = self._source(tmp_path)
+        assert "(queue[i], queue[j]) = (queue[j], queue[i]);" not in code
+        assert "XMsg memory tmp = queue[i];" in code
+        assert "queue[i] = queue[j];" in code
+        assert "queue[j] = tmp;" in code
+
+    def test_unwired_invariants_revert_rather_than_pass(self, tmp_path):
+        # Comment-only `invariant_*` bodies pass vacuously, and this file lands
+        # in `test/audit-core/` — exactly the glob `run_invariants` fuzzes — so
+        # the Σ-conservation property was recorded as a passing invariant-fuzz
+        # run without ever being encoded. (#2278)
+        code = self._source(tmp_path)
+        assert "two-instance conservation invariant not implemented" in code
+        assert "two-instance replay invariant not implemented" in code
+        body = code.split("function invariant_conservationAcrossInstances")[1]
+        assert "revert(" in body.split("}")[0] or "revert(" in body[:600]
+
+    def test_multiline_expression_stays_inside_the_comment(self, tmp_path):
+        # An artefact expression containing a line break left its second line as
+        # bare source outside any comment, so the scaffold failed to parse — and
+        # because it lands in test/audit-core/ that broke the phase's own forge
+        # campaign too. (#2344)
+        code = self._source(tmp_path, invariants=[{
+            "id": "XI-001", "family": "conservation",
+            "expression": "sum(borrows) <= sum(collateral)\n&& noReplay",
+        }])
+        assert "&& noReplay" in code
+        for line in code.splitlines():
+            if "noReplay" in line and "invariant_noReplayDoubleApply" not in line:
+                assert line.lstrip().startswith("//"), line
+
+    def test_not_applicable_is_distinguishable(self, tmp_path):
+        # The no-surface and --skip-tools paths both returned "scaffolded" with
+        # an empty scaffoldPath and no reason. (#2326)
+        res = run_two_instance_harness(
+            tmp_path, cross_instance_invariants={"invariants": []},
+            message_catalog={})
+        assert res["status"] == "not-applicable"
+        assert "not applicable" in res["skippedReason"]
+
+    def test_skip_tools_is_distinguishable(self, tmp_path):
+        res = run_two_instance_harness(
+            tmp_path,
+            cross_instance_invariants={"invariants": [
+                {"id": "XI-001", "family": "conservation", "expression": "a <= b"}]},
+            skip_tools=True)
+        assert res["status"] == "not-scaffolded"
+        assert "skip-tools" in res["skippedReason"]
+        assert res["scaffoldPath"] == ""

@@ -41,6 +41,20 @@ def _safe_ident(name: str) -> str:
     return ident or "Target"
 
 
+def _comment_safe(text: object) -> str:
+    """Collapse artefact text to one line so a ``//`` comment stays a comment.
+
+    ``expression`` is artefact-supplied free text interpolated straight after
+    ``//``. A value containing a line break — ``"Σ_i borrows <= Σ_i collateral\n
+    && noReplay"`` — left its second line as bare source outside any comment, so
+    the scaffold failed to parse; and because it lands in ``test/audit-core/``
+    that also broke the phase's own ``forge test --match-path test/audit-core/*``
+    campaign. Mirrors certora ``_cvl_safe`` (#1813), scribble ``_annotation_text``
+    (#1831) and sim_harness ``_sanitize_target`` (#1824). (#2344)
+    """
+    return " ".join(str(text or "").split())
+
+
 def _scaffold_source(
     target: str,
     asserted: list[str],
@@ -53,11 +67,12 @@ def _scaffold_source(
     conservation = next(
         (i for i in invariants if i.get("family") == "conservation"), None,
     )
-    cons_expr = (conservation or {}).get("expression", "") or (
+    cons_expr = _comment_safe((conservation or {}).get("expression", "")) or (
         "sum of value-bearing quantity across instances within solvency bound"
     )
     inv_comment = "\n".join(
-        f"    //   [{i.get('id', '')}] {i.get('family', '')}: {i.get('expression', '')}"
+        f"    //   [{_comment_safe(i.get('id'))}] {_comment_safe(i.get('family'))}: "
+        f"{_comment_safe(i.get('expression'))}"
         for i in invariants
     ) or "    //   (no cross-instance invariants supplied)"
 
@@ -88,7 +103,16 @@ contract MockRelayer {{
 
     // Adversary primitives the invariant fuzzer calls in any order:
     function deliver(uint256 i) external {{ /* TODO: dispatch queue[i] to the dst instance handler */ }}
-    function reorder(uint256 i, uint256 j) external {{ (queue[i], queue[j]) = (queue[j], queue[i]); }}
+    // `(queue[i], queue[j]) = (queue[j], queue[i])` performs two copies TO
+    // storage with no temporary: the first assignment clobbers the source of
+    // the second and both entries end up equal, so the queue was never
+    // reordered and the reorder attack this harness exists to model could not
+    // be exercised. solc warns about exactly this. (#2277)
+    function reorder(uint256 i, uint256 j) external {{
+        XMsg memory tmp = queue[i];
+        queue[i] = queue[j];
+        queue[j] = tmp;
+    }}
     function drop(uint256 i) external {{ queue[i].delivered = true; /* never dispatched */ }}
     function duplicate(uint256 i) external {{ queue.push(queue[i]); }}
     function replay(uint256 i) external {{ queue[i].delivered = false; /* re-deliver a delivered msg */ }}
@@ -109,6 +133,15 @@ contract TwoInstanceCrossChain{tgt}Test is Test {{
     }}
 
     // ── the cross-instance invariant the reorder/replay Highs violate ──
+    // These bodies were comment-only, and this file lands in
+    // `test/audit-core/` — exactly the glob `invariant_harness.run_invariants`
+    // fuzzes (`forge test --match-path test/audit-core/*`). An empty
+    // `invariant_*` body passes vacuously, so forge reported
+    // `[PASS] invariant_conservationAcrossInstances()` and the Σ-conservation
+    // property this whole design exists to check was recorded as a passing
+    // invariant-fuzz run without ever being encoded. They now revert until
+    // wired, matching `invariant_harness._invariant_function` (#2297). (#2278)
+    //
     // Conservation: {cons_expr}
     function invariant_conservationAcrossInstances() public view {{
         // TODO: read the value-bearing quantity from BOTH instances and assert
@@ -118,11 +151,19 @@ contract TwoInstanceCrossChain{tgt}Test is Test {{
         // uint256 collA    = {tgt}(instanceA).totalCollateral();
         // uint256 collB    = {tgt}(instanceB).totalCollateral();
         // assertLe(borrowsA + borrowsB, collA + collB, "cross-instance insolvency");
+        revert(
+            "two-instance conservation invariant not implemented - "
+            "wire both instances and encode the solvency bound above"
+        );
     }}
 
     // A replayed inbound message must not double-apply on the destination.
     function invariant_noReplayDoubleApply() public view {{
         // TODO: assert a guid can be applied at most once on instanceB.
+        revert(
+            "two-instance replay invariant not implemented - "
+            "assert a guid applies at most once on instanceB"
+        );
     }}
 }}
 """
@@ -152,12 +193,17 @@ def run_two_instance_harness(
     has_surface = bool(invariants) or bool((message_catalog or {}).get("edges"))
 
     if not has_surface:
+        # Both this path and the `skip_tools` one below used to return
+        # `status="scaffolded"` with an empty scaffoldPath and no reason, so a
+        # consumer could not tell "scaffolded" from "deliberately not
+        # scaffolded". (#2326)
         note = (
             "no cross-instance surface (no cross-instance invariants or message "
             "edges) — two-instance harness not applicable"
         )
         _log(note)
-        result = TwoInstanceHarness(status="scaffolded", notes=note).to_dict()
+        result = TwoInstanceHarness(
+            status="not-applicable", skippedReason=note, notes=note).to_dict()
         if output_dir is not None:
             out = output_dir / "two-instance-harness.json"
             out.parent.mkdir(parents=True, exist_ok=True)
@@ -171,7 +217,12 @@ def run_two_instance_harness(
 
     generated: list[str] = []
     scaffold_path = ""
-    if not skip_tools:
+    skipped_reason = ""
+    if skip_tools:
+        skipped_reason = (
+            "skipped (--skip-tools): the two-instance scaffold was not written"
+        )
+    else:
         harness_file = Path(repo) / _HARNESS_REL
         harness_file.parent.mkdir(parents=True, exist_ok=True)
         harness_file.write_text(source)
@@ -191,14 +242,15 @@ def run_two_instance_harness(
         if isinstance(g, dict)
         for c in (g.get("chains") or [])
     })
-    note = (
+    note = skipped_reason or (
         f"scaffolded a two-instance adversarial harness asserting {len(asserted)} "
         f"cross-instance invariant(s); {len(todos)} wiring TODO(s) remain "
         f"(scaffolded != verified)"
     )
     _log(note)
     result = TwoInstanceHarness(
-        status="scaffolded",
+        status="not-scaffolded" if skipped_reason else "scaffolded",
+        skippedReason=skipped_reason,
         srcInstance=chains[0] if len(chains) > 0 else "chain A (eid 1)",
         dstInstance=chains[1] if len(chains) > 1 else "chain B (eid 2)",
         relayerAdversary=list(_ADVERSARY_MODES),

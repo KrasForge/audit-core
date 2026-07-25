@@ -5344,7 +5344,11 @@ class CrossInstanceInvariants(_Artefact):
 
 @dataclass
 class TwoInstanceHarness(_Artefact):
-    status: str = "scaffolded"       # scaffolded | wired | run
+    #: scaffolded = the .t.sol was written; not-applicable = the target has no
+    #: cross-instance surface; not-scaffolded = deliberately skipped
+    #: (``--skip-tools``). The last two used to also report "scaffolded" with an
+    #: empty scaffoldPath, so a consumer could not tell them apart. (#2326)
+    status: str = "scaffolded"       # scaffolded | not-applicable | not-scaffolded | wired | run
     srcInstance: str = ""            # e.g. "chain A"
     dstInstance: str = ""            # e.g. "chain B"
     relayerAdversary: list[str] = field(default_factory=list)  # delay/reorder/drop/…
@@ -5352,6 +5356,8 @@ class TwoInstanceHarness(_Artefact):
     scaffoldPath: str = ""           # generated .t.sol relative path
     generatedFiles: list[str] = field(default_factory=list)
     wiringTodos: list[str] = field(default_factory=list)
+    #: Why nothing was scaffolded, when ``status`` is not "scaffolded". (#2326)
+    skippedReason: str = ""
     notes: str = ""
 
 

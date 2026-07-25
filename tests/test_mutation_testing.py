@@ -252,7 +252,11 @@ def test_same_line_mutants_scored_independently(tmp_path, monkeypatch):
     res = run_mutation_testing(repo, output_dir=out, skip_tools=False)
     assert res["status"] == "run"
     assert res["killed"] == 1 and res["survived"] == 1
-    assert res["mutationScore"] == 0.5
+    # The score divides by the WHOLE plan, not just the verdicted mutants: a
+    # partial run that verdicted one mutant out of forty used to report 100%
+    # test adequacy. An unverdicted mutant is not a kill. (#2271)
+    assert res["mutationScore"] == round(1 / res["totalMutants"], 4)
+    assert "PARTIAL" in res["notes"]
     # the two same-line mutants carry different statuses — not collapsed.
     by_op = {m["operator"]: m["status"] for m in res["mutants"]}
     assert by_op["ROR"] == "killed"
@@ -281,7 +285,9 @@ def test_run_folds_verdicts_into_score(tmp_path, monkeypatch):
     assert res["status"] == "run"
     assert res["toolInvoked"] is True
     assert res["killed"] == 2 and res["survived"] == 1
-    assert res["mutationScore"] == 0.6667
+    # 2 killed out of the full plan — not 2/3 of the verdicted subset. (#2271)
+    assert res["mutationScore"] == round(2 / res["totalMutants"], 4)
+    assert "PARTIAL" in res["notes"]
     assert len(res["survivors"]) == 1
     assert res["survivors"][0]["id"] == "M0003"
 
@@ -419,3 +425,73 @@ def test_cli_mutation_test_folds_into_test_results(tmp_path, monkeypatch):
     tr = json.loads(
         (out / "p5_dynamic_analysis" / "test-results.json").read_text())
     assert tr["mutationSummary"]["totalMutants"] == 9
+
+
+# ── Phase 5 review: mutation-planner regressions ─────────────────────────
+
+
+class TestPlannerPhantoms:
+    def test_block_comment_body_is_not_mutated(self, tmp_path):
+        # `_strip_noncode` is single-line and `_SKIP_LINE_RE` only skips lines
+        # that *start* with a comment marker, so the body of a multi-line
+        # `/* … */` was mutated as code — including guard-removal on a
+        # `require(` that does not exist in the compiled contract. Under the
+        # per-file cap those phantoms evicted real mutants. (#2319)
+        repo = tmp_path / "repo"
+        (repo / "src").mkdir(parents=True)
+        (repo / "src" / "C.sol").write_text(
+            "contract C {\n"
+            "    /*\n"
+            "    if (a >= b) { total = total + fee; }\n"
+            '    require(x > 0, "bad");\n'
+            "    */\n"
+            "    function f(uint256 a, uint256 b) external pure returns (uint256) {\n"
+            "        return a + b;\n"
+            "    }\n"
+            "}\n")
+        res = run_mutation_testing(repo, skip_tools=True)
+        lines = {m["line"] for m in res["mutants"]}
+        assert lines == {7}       # only the real `a + b`
+        assert "guard-removal" not in {m["operator"] for m in res["mutants"]}
+
+    def test_mapping_arrow_is_not_a_relational_operator(self):
+        # `mapping(address => uint256) public balances;` has no comparison, but
+        # the bare `code.find(">")` matched the `=>` arrow and emitted ROR + BOR
+        # phantoms on every mapping declaration. (#2342)
+        assert mt._mutants_for_line(
+            "a.sol", 1, "mapping(address => uint256) public balances;") == []
+        assert mt._mutants_for_line(
+            "a.sol", 1,
+            "mapping(address => mapping(address => uint256)) public allow;") == []
+        # a real comparison on the same line is still mutated
+        ops = [m.operator for m in mt._mutants_for_line(
+            "a.sol", 1, "if (balances[a] > 0) { x = 1; }")]
+        assert "ROR" in ops
+
+    def test_block_comment_blanking_preserves_line_numbers(self):
+        src = "a\n/*\nb\n*/\nc\n"
+        blanked = mt._blank_block_comments(src)
+        assert blanked.count("\n") == src.count("\n")
+        assert blanked.splitlines()[4] == "c"
+
+
+class TestEngineInvocationIsHonest2320:
+    def test_failed_engine_run_is_surfaced(self, tmp_path, monkeypatch):
+        # The campaign command carries no target, config or output path, so the
+        # engine fails immediately — and the outcome was swallowed by a bare
+        # `except: pass` while `toolInvoked: true` implied a meaningful attempt.
+        # (#2320)
+        class _Proc:
+            returncode = 2
+            stdout = ""
+            stderr = "error: no target specified"
+
+        repo = _repo(tmp_path)
+        monkeypatch.setattr(mt.runner, "which", lambda name: True)
+        monkeypatch.setattr(mt.runner, "run", lambda *a, **k: _Proc())
+        res = run_mutation_testing(repo, output_dir=tmp_path / "out")
+        assert res["toolInvoked"] is True
+        assert res["status"] == "planned"
+        assert "exited 2" in res["notes"]
+        assert "no target specified" in res["notes"]
+        assert "does not pass the engine a target" in res["notes"]
