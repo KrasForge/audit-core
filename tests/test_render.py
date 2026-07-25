@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 
+from audit_core import models
 from audit_core.render import _RENDERERS, render
 
 # ---------------------------------------------------------------------------
@@ -140,6 +141,49 @@ class TestScope:
         assert "UUPS" in md
         assert "Trail of Bits" in md
 
+    @pytest.mark.parametrize("key", ["engagement", "target", "source", "inScope",
+                                     "actors", "dependencies", "previousAudits"])
+    def test_present_but_null_field_does_not_crash(self, key):
+        # `record_engagement_source` only rewrites `engagement` when the bounty
+        # host is recognised, so a scope.json carrying `"engagement": null`
+        # reaches the renderer — and `validate._compatible` declares a null
+        # actual to be a field left unset. The Phase-0.0 `engagement_source`
+        # tool used to raise AttributeError instead of writing scope.md. (#2885)
+        md = render("scope.json", {key: None})
+        assert "# Scope" in md
+
+
+class TestIntake:
+    def test_engagement_source_provenance_reaches_the_markdown(self):
+        # `build_questionnaire` seeds the engagement entry point specifically so
+        # the provenance of *how* the target was found travels with the audit —
+        # the renderer's hardcoded 7-key whitelist dropped all three URLs, and
+        # would silently drop any future questionnaire field too. (#2983)
+        md = _non_empty_md("intake.json", {"questionnaire": {
+            "client": "Acme",
+            "bountyCompetitionUrl": "https://cantina.xyz/competitions/x",
+            "githubRepoUrl": "https://github.com/o/r",
+            "platform": "cantina",
+            "someNewFieldAddedLater": "kept",
+        }})
+        assert "cantina.xyz/competitions/x" in md
+        assert "github.com/o/r" in md
+        assert "someNewFieldAddedLater" in md
+
+
+class TestDeploymentSet:
+    def test_same_address_map_reaches_the_markdown(self):
+        # The CREATE2 multi-chain grouping Phase 2's world model and Phase 5's
+        # two-instance harness are built on was produced but never rendered.
+        # (#3029)
+        md = _non_empty_md("deployment-set.json", {"sameAddressMap": [
+            {"address": "0xabc", "chains": ["arbitrum", "ethereum"],
+             "kind": "vault", "likelyCreate2": True}]})
+        assert "Same address across chains (1)" in md
+        assert "0xabc" in md
+        assert "arbitrum, ethereum" in md
+        assert "Yes" in md
+
 
 class TestProvenance:
     def test_empty(self):
@@ -175,41 +219,59 @@ class TestTargetProfile:
 # ---------------------------------------------------------------------------
 
 class TestEnvironment:
+    # The fixture is built from the producer's own model, so the renderer can
+    # never again drift onto key names the artifact does not have. (#2946, #2949)
     def test_populated(self):
-        data = {
-            "compiler": {"name": "solc", "version": "0.8.21", "optimizer": {"enabled": True, "runs": 200}},
-            "framework": "foundry",
-            "buildCommand": "forge build",
-            "buildSuccess": True,
-            "testResults": {"total": 42, "passed": 40, "failed": 1, "skipped": 1},
-            "coverage": {"line": "85%", "branch": "70%", "function": "90%"},
-        }
-        md = _non_empty_md("environment.json", data)
-        assert "solc" in md
+        env = models.Environment(
+            framework="foundry",
+            compilerVersions=["0.8.24"],
+            optimizer=models.Optimizer(enabled=True, runs=200),
+            viaIR=True,
+            buildSuccess=True,
+            buildWarnings=["unused local"],
+            testResults=models.TestResults(passed=40, failed=1, skipped=1),
+            coverage=models.Coverage(zeroCoverage=["src/Vault.sol"]),
+            chainChecks=models.ChainChecks(targetChains=["mainnet"], push0Risk=True),
+        )
+        md = _non_empty_md("environment.json", env.to_dict())
+        assert "0.8.24" in md
         assert "200 runs" in md
-        assert "40" in md
+        assert "**Total:** 42" in md
+        assert "src/Vault.sol" in md
+        assert "**PUSH0 risk:** Yes" in md
+        assert "unused local" in md
 
 
 class TestFingerprint:
+    # Built from `models.Fingerprint`, not a hand-written dict: the old fixture
+    # fed phantom keys (`protocolCategory`, `testScan.testFileCount`, …) that no
+    # producer emits, so it passed while the real pipeline rendered zeros.
+    # (#2951, #2955)
     def test_populated(self):
-        data = {
-            "protocolCategory": "lending",
-            "scope": {"totalContracts": 12, "totalNsloc": 3400, "complexity": "medium"},
-            "ercs": ["ERC-20", "ERC-4626"],
-            "dependencies": [{"name": "oz", "type": "npm", "bugFamilies": ["reentrancy"]}],
-            "testScan": {
-                "framework": "forge",
-                "testFileCount": 8,
-                "testFunctionCount": 42,
-                "hasFuzzing": True,
-                "hasInvariantTests": True,
-                "hasForkTests": False,
-            },
-        }
-        md = _non_empty_md("fingerprint.json", data)
+        fp = models.Fingerprint(
+            protocol="Acme",
+            category="lending",
+            framework="foundry",
+            chains=["mainnet"],
+            upgradeModel="UUPS",
+            scope=models.Scope(contracts=["a.sol"], nsloc=3400, sourceContracts=12),
+            ercsDetected=["ERC-20", "ERC-4626"],
+            dependencies=[models.Dependency(name="oz", type="npm",
+                                            bugFamilies=["reentrancy"])],
+            testScan=models.SuiteScan(testCount=42, invariantTestCount=3,
+                                      forkTestCount=5, adversarialTestsExist=True),
+            unusualPatterns=["assembly in withdraw"],
+        )
+        md = _non_empty_md("fingerprint.json", fp.to_dict())
         assert "lending" in md
         assert "ERC-4626" in md
         assert "reentrancy" in md
+        assert "**nSLOC:** 3400" in md
+        assert "**Tests:** 42" in md
+        assert "**Invariant Tests:** 3" in md
+        assert "**Fork Tests:** 5" in md
+        assert "UUPS" in md
+        assert "assembly in withdraw" in md
 
 
 class TestActors:
@@ -224,28 +286,52 @@ class TestActors:
 
 
 class TestValueFlow:
+    # Fed from `models.ValueFlow`, so the renderer's key names are pinned to
+    # the producer's. The old fixture used `custody`/`mevExposure.sandwich`,
+    # which no producer emits. (#2959, #2962)
     def test_populated(self):
-        data = {
-            "tokenSurface": {"nativeETH": True, "erc20s": ["USDC", "WETH"]},
-            "custody": {"holdsFunds": True, "escrowPattern": "pull"},
-            "mevExposure": {"sandwich": True, "frontrun": False, "backrun": False, "jit": False},
-        }
-        md = _non_empty_md("value-flow.json", data)
+        vf = models.ValueFlow(
+            valueCustody=models.ValueCustody(direct=["Vault.sol"]),
+            tokenSurface=models.TokenSurface(erc20s=["USDC", "WETH"],
+                                             nativeEth=True, erc721=True),
+            mevExposure=models.MevExposure(sandwichTargets=["swap"],
+                                           frontrunTargets=["liquidate"]),
+        )
+        md = _non_empty_md("value-flow.json", vf.to_dict())
         assert "Token Surface" in md
-        assert "Sandwich" in md
+        assert "Value Custody" in md
+        assert "Vault.sol" in md
+        assert "native ETH" in md
+        assert "**Sandwich (1):** swap" in md
+        assert "**Frontrun (1):** liquidate" in md
 
 
 class TestAttackSurface:
+    # The ranked review targets live under `attackSurface`, not `entries`; the
+    # old fixture asserted against a key the module never emits. (#2965, #2969)
     def test_populated(self):
-        data = {
-            "entries": [{"file": "Vault.sol", "function": "deposit", "category": "value-entry", "riskLevel": "high"}],
-            "testCoverage": {
-                "lowBranchCoverage": [{"contract": "Vault.sol", "branch": "40%", "statement": "60%"}],
-            },
-        }
-        md = _non_empty_md("attack-surface.json", data)
-        assert "deposit" in md
-        assert "40%" in md
+        asf = models.AttackSurface(
+            attackSurface=[models.AttackSurfaceEntry(
+                target="Vault.deposit", priority="high", rationale="value entry")],
+            asyncBoundaries=[models.AsyncBoundary(pattern="bridge-message",
+                                                  files=["src/B.sol"])],
+            lifecycle=[models.LifecycleState(state="Paused", files=["src/V.sol"])],
+            invariants=["totalSupply == sum(balanceOf)"],
+            gaps=["Q10: none flagged"],
+            questionsAnswered=17,
+            testCoverage=models.CoverageAnalysis(
+                lowBranchCoverage=[models.CoverageBranchEntry(
+                    contract="Vault.sol", branch=40.0, statement=60.0)]),
+        )
+        md = _non_empty_md("attack-surface.json", asf.to_dict())
+        assert "Vault.deposit" in md
+        assert "value entry" in md
+        assert "40" in md
+        assert "bridge-message" in md
+        assert "Paused" in md
+        assert "totalSupply == sum(balanceOf)" in md
+        assert "Q10: none flagged" in md
+        assert "**Questions answered:** 17" in md
 
 
 class TestRecon:
@@ -271,6 +357,16 @@ class TestVisualizations:
         assert "surya" in md
         assert "Call Graphs" in md
         assert "Storage Maps" in md
+
+    def test_dfgs_are_rendered(self):
+        # `viz_arch_extraction` produces dfgs and `graph_analysis` consumes
+        # them, but the renderer's second section list omitted the key, so the
+        # DFG section never appeared. (#2814)
+        data = {"dfgs": [{"tool": "heimdall", "address": "0xabc",
+                          "format": "dot", "path": "viz/dfg.dot"}]}
+        md = _non_empty_md("visualizations.json", data)
+        assert "DFGs (1)" in md
+        assert "viz/dfg.dot" in md
 
 
 # ---------------------------------------------------------------------------
@@ -339,6 +435,34 @@ class TestStaticAnalysis:
         assert "reentrancy-eth" in md
         assert "Total Findings:** 2" in md
 
+    @pytest.mark.parametrize("payload", [
+        {"runs": None},
+        {"runs": [{"tool": "slither", "findings": None}]},
+        {"runs": [None]},
+        {"reentrancyLockScope": {"lockType": "mutex", "guarded": None,
+                                 "sharedStateConflicts": None}},
+    ])
+    def test_null_list_field_does_not_crash(self, payload):
+        # `validate._compatible` explicitly declares a null actual valid ("a
+        # field left unset"), and `scan_all.fold_into_static_analysis` already
+        # uses the `d.get(k) or []` idiom — the renderer raised TypeError.
+        # (#2688)
+        assert "# Static Analysis" in render("static-analysis.json", payload)
+
+    def test_degraded_run_is_flagged(self):
+        # A run where every analyzer crashed used to render byte-identically to
+        # a clean run — "empty ≠ clean". (#2690)
+        md = render("static-analysis.json", {
+            "runs": [{"tool": "slither", "findings": [], "status": "error",
+                      "returnCode": 255, "error": "solc not found"}],
+            "degraded": True,
+        })
+        assert "Degraded run" in md
+        assert "ERROR (exit 255)" in md
+        assert "solc not found" in md
+        assert md != render("static-analysis.json", {
+            "runs": [{"tool": "slither", "findings": []}]})
+
 
 class TestTriage:
     def test_populated(self):
@@ -362,6 +486,22 @@ class TestTriage:
         assert "Dismissed:** 1" in md
         assert "Vault.sol" in md
         assert "Oracle.sol" in md
+
+    def test_null_list_field_does_not_crash(self):
+        # Same null-tolerance contract as static-analysis.json. (#2688)
+        assert "# Triage" in render("triage.json", {"confirmedLeads": None,
+                                                    "suspicious": None,
+                                                    "dismissed": None,
+                                                    "extraReviewTargets": None})
+
+    def test_degraded_triage_is_flagged(self):
+        # An empty queue over a degraded upstream analysis is not a clean
+        # result, and used to render as one. (#2690)
+        base = {"confirmedLeads": [], "suspicious": [], "dismissed": [],
+                "extraReviewTargets": [], "notes": ""}
+        md = render("triage.json", {**base, "degraded": True})
+        assert "Degraded run" in md
+        assert md != render("triage.json", base)
 
 
 class TestCoverageAnalysis:
