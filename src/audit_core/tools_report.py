@@ -100,6 +100,11 @@ TOOLS: list[ToolSpec] = [
              install=f"curl -L https://foundry.paradigm.xyz | bash && foundryup   (or {_INSTALLER})"),
     ToolSpec("Echidna", "echidna", "Dynamic", ("p2", "p5"),
              install=_INSTALLER),
+    # `sim_harness`'s posture-B gate requires anvil alongside forge; without a
+    # ToolSpec it was never surfaced as a missing p5 dependency and the lane
+    # silently never validated. Ships with Foundry. (#2323)
+    ToolSpec("Anvil", "anvil", "Dynamic", ("p5", "p6"),
+             install=f"curl -L https://foundry.paradigm.xyz | bash && foundryup   (or {_INSTALLER})"),
     ToolSpec("Medusa", "medusa", "Dynamic", ("p2", "p5"),
              install=f"go install github.com/crytic/medusa@latest   (or {_INSTALLER})"),
     ToolSpec("fuzz-utils", "fuzz-utils", "Dynamic", ("p5",),
@@ -122,7 +127,10 @@ TOOLS: list[ToolSpec] = [
              install="kup install kontrol"),
     ToolSpec("Kani", "kani", "Formal verification", ("p5",),
              install="cargo install --locked kani-verifier && cargo kani setup"),
-    ToolSpec("Scribble", "scribble", "Formal verification", ("p2",),
+    # p5 too: `scribble_arm` is a Phase-5 MCP tool that invokes this binary, but
+    # the tag omitted p5 — so the p5 checklist never listed it and the phase's
+    # completeness contract never prompted the auditor to install it. (#2325)
+    ToolSpec("Scribble", "scribble", "Formal verification", ("p2", "p5"),
              install="npm install -g eth-scribble"),
     ToolSpec("solc SMTChecker", "solc", "Formal verification", ("p3", "p5"),
              install="pipx install solc-select && solc-select install 0.8.26 && solc-select use 0.8.26"),
@@ -144,8 +152,22 @@ TOOLS: list[ToolSpec] = [
     ToolSpec("erc20-verifier", "erc20-verifier", "Threat modeling", ("p2",),
              install="pipx install slither-analyzer   (slither-check-erc)"),
     # ── Coverage / mutation / dependencies ───────────────────────────────
-    ToolSpec("Gambit", "gambit", "Coverage / mutation", ("p3",),
+    # p5 too: `mutation_testing._ENGINES` lists gambit as a mutation engine with
+    # a p5 invocation, but the p3-only tag kept it off the p5 checklist — so an
+    # auditor following the phase contract never installed a mutation engine and
+    # `mutation_test` silently stayed at status `planned`. (#2324)
+    ToolSpec("Gambit", "gambit", "Coverage / mutation", ("p3", "p5"),
              install="cargo install --git https://github.com/Certora/gambit"),
+    # `run_mutation_testing`'s own notes tell the user to "Install vertigo /
+    # gambit / universalmutator to score the suite", but none of the three had a
+    # ToolSpec, so the instruction was unfollowable through /doctor or the p5
+    # checklist. (#2323)
+    ToolSpec("Vertigo-rs", "vertigo-rs", "Coverage / mutation", ("p5",),
+             install="pipx install vertigo-rs"),
+    ToolSpec("Vertigo", "vertigo", "Coverage / mutation", ("p5",),
+             install="pipx install eth-vertigo"),
+    ToolSpec("universalmutator", "mutate", "Coverage / mutation", ("p5",),
+             install="pipx install universalmutator"),
     ToolSpec("cargo-tarpaulin", "cargo-tarpaulin", "Coverage / mutation", ("p1",),
              install="cargo install cargo-tarpaulin"),
     ToolSpec("cargo-audit", "cargo-audit", "Dependencies", ("p3", "p4"),

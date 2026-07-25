@@ -23,10 +23,11 @@ Call `set_phase("p5")` first. **Run every tool below whose precondition the targ
 - [ ] `test_workspace` — Phase 5B — Test workspace: handler scaffolds, fuzz campaigns, adversarial mocks.
 - [ ] `two_instance_harness` — Phase 5 — Scaffold the two-instance adversarial cross-chain harness.
 
-## External binaries this phase invokes (16)
+## External binaries this phase invokes (22)
 
 From `tools_report` / the Phase-0 pre-flight. A missing binary degrades gracefully (its tool records a `skippedReason`); install it to un-degrade.
 
+- [ ] `anvil` (Anvil) — install: `curl -L https://foundry.paradigm.xyz | bash && foundryup   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `ape` (Ape) — install: `pipx install eth-ape`
 - [ ] `cargo` (cargo) — install: `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`
 - [ ] `cargo-fuzz` (cargo-fuzz) — install: `cargo install cargo-fuzz`
@@ -34,12 +35,17 @@ From `tools_report` / the Phase-0 pre-flight. A missing binary degrades graceful
 - [ ] `echidna` (Echidna) — install: `bash scripts/install-audit-toolchains.sh`
 - [ ] `forge` (Foundry (forge)) — install: `curl -L https://foundry.paradigm.xyz | bash && foundryup   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `fuzz-utils` (fuzz-utils) — install: `pipx install fuzz-utils`
+- [ ] `gambit` (Gambit) — install: `cargo install --git https://github.com/Certora/gambit`
 - [ ] `halmos` (Halmos) — install: `pipx install halmos   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `invcon-plus` (InvCon+)
 - [ ] `invsol` (InvSol)
 - [ ] `kani` (Kani) — install: `cargo install --locked kani-verifier && cargo kani setup`
 - [ ] `medusa` (Medusa) — install: `go install github.com/crytic/medusa@latest   (or bash scripts/install-audit-toolchains.sh)`
+- [ ] `mutate` (universalmutator) — install: `pipx install universalmutator`
+- [ ] `scribble` (Scribble) — install: `npm install -g eth-scribble`
 - [ ] `slither-prop` (slither-prop) — install: `pipx install slither-analyzer`
 - [ ] `snforge` (snforge (Starknet)) — install: `curl -L https://raw.githubusercontent.com/foundry-rs/starknet-foundry/master/scripts/install.sh | sh && snfoundryup`
 - [ ] `solc` (solc SMTChecker) — install: `pipx install solc-select && solc-select install 0.8.26 && solc-select use 0.8.26`
 - [ ] `trace2inv` (Trace2Inv)
+- [ ] `vertigo` (Vertigo) — install: `pipx install eth-vertigo`
+- [ ] `vertigo-rs` (Vertigo-rs) — install: `pipx install vertigo-rs`
