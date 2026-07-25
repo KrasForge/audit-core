@@ -2592,7 +2592,8 @@ class AsyncReviewItem:
     id: str = ""
     site: str = ""                # the async pattern / boundary
     files: list[str] = field(default_factory=list)
-    # request | pending | claim | settle | callback | unknown
+    # request | pending | claim | settle | callback | unknown — `_phase_fallback`
+    # may also substitute a named upstream lifecycle state for `unknown`. (#2479)
     lifecyclePhase: str = ""
     # reentrancy | ordering | stale-read | double-claim
     hazard: str = ""
@@ -2617,7 +2618,12 @@ class LifecycleReviewItem:
     state: str = ""
     entryFunctions: list[str] = field(default_factory=list)
     exitFunctions: list[str] = field(default_factory=list)
-    # no-exit | unreachable-state | transition-guard
+    # Where the state lives. Without it a reviewer given a lifecycle item has
+    # the state's name and nothing to open — the sibling `AsyncReviewItem`
+    # carries the same field for the same reason. (#2426)
+    files: list[str] = field(default_factory=list)
+    # no-exit | unreachable-state | transition-guard | terminal-state
+    # | no-transitions        (kept in step with `lifecycle_review._classify`)
     hazard: str = ""
     invariant: str = ""
     reviewerPrompt: str = ""
@@ -4343,6 +4349,35 @@ class GasPattern:
 
 
 @dataclass
+class LaneDecisionEntry:
+    """One selected p4 review lane, with the signals that selected it."""
+
+    lane: str = ""
+    #: Why-provenance: the leaf ``signal(...)`` facts the routing rules used.
+    because: list[str] = field(default_factory=list)
+
+
+@dataclass
+class LaneRouting:
+    """The p2→p4 review-lane routing recorded in ``review-prep.json``.
+
+    The Datalog router (``audit_core.review_routing``) was dead code — no CLI,
+    MCP tool or phase module called it, so no audit ever recorded a lane
+    decision, the rules were never evaluated on real pipeline data, and the
+    Phase-4 fan-out stayed procedural prose in the agent file. Recording the
+    decisions here is what makes lane selection auditable.
+
+    Empty ≠ clean applies to lane selection too: an empty ``lanes`` list with a
+    non-empty ``skippedReason`` means routing did not run, which is not the same
+    as "no review lane applies to this target". (#2415)
+    """
+
+    signals: list[str] = field(default_factory=list)
+    lanes: list[LaneDecisionEntry] = field(default_factory=list)
+    skippedReason: str = ""
+
+
+@dataclass
 class ReviewPrep(_Artefact):
     transferSites: list[TransferSite] = field(default_factory=list)
     authSurface: list[AuthEntry] = field(default_factory=list)
@@ -4350,6 +4385,7 @@ class ReviewPrep(_Artefact):
     upgradeChecks: list[UpgradeCheck] = field(default_factory=list)
     gasPatterns: list[GasPattern] = field(default_factory=list)
     synthesisLeads: list[dict] = field(default_factory=list)
+    laneRouting: LaneRouting = field(default_factory=lambda: LaneRouting())
     notes: str = ""
 
 

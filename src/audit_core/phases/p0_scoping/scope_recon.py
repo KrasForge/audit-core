@@ -566,7 +566,13 @@ _KNOWN_ISSUE_FILES = (
 # reported upstream` became acknowledged findings with fabricated IDs and
 # severities — and a genuine medium the auditor later files can then be
 # dismissed as pre-known. (#3008)
-_FINDING_ID = r"(?:[HMLQI]|GAS|NC|QA)-\d{1,3}"
+#
+# `C` is in the class because Critical is a severity every competition platform
+# labels (`### [C-01] …` is the Code4rena/Sherlock convention) and it was the
+# one severity the class omitted — so the single most consequential acknowledged
+# finding was the one silently dropped from `scope.knownIssues`, and Phase 4/8
+# would re-report a Critical the client had already disclosed. (#2659)
+_FINDING_ID = r"(?:[CHMLQI]|GAS|NC|QA)-\d{1,3}"
 
 _KNOWN_ISSUE_HEADING = re.compile(
     rf"^#{{1,3}}\s+\[?({_FINDING_ID})\]?(?![\w-])\s*[-:—]?\s*(.+)",
@@ -644,10 +650,16 @@ def detect_known_issues(repo: Path) -> list[KnownIssueEntry]:
 
 
 def _severity_from_id(issue_id: str) -> str:
-    """Infer severity from standard issue ID prefix (H-01, M-02, etc.)."""
+    """Infer severity from standard issue ID prefix (C-01, H-01, M-02, etc.).
+
+    ``C`` — Critical — was missing, so even once the ID parsed it landed in
+    ``scope.knownIssues`` with an empty severity: an acknowledged Critical
+    ranked below an acknowledged QA note everywhere the list is sorted or
+    filtered by severity. (#2659)
+    """
     prefix = issue_id[0].upper() if issue_id else ""
     return {
-        "H": "high", "M": "medium", "L": "low",
+        "C": "critical", "H": "high", "M": "medium", "L": "low",
         "Q": "informational", "I": "informational",
     }.get(prefix, "")
 

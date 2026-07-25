@@ -28,10 +28,13 @@ from audit_core.models import (
     AuthEntry,
     CveFinding,
     GasPattern,
+    LaneDecisionEntry,
+    LaneRouting,
     ReviewPrep,
     TransferSite,
     UpgradeCheck,
 )
+from audit_core.review_routing import lane_routing_block
 from audit_core.runner import log, run, save_raw, tool_skip_reason, which
 
 PHASE = "4A"
@@ -2256,6 +2259,31 @@ def run_automated_review_prep(
             f"attached {len(prep.synthesisLeads)} synthesis leads from priority "
             f"queue ({fork_n} touching fork-changed code)"
         )
+
+    # 4A.7 — p2→p4 review-lane routing. The Datalog router was dead code: no
+    # CLI, MCP or phase module called it, so no audit ever recorded a
+    # `LaneDecision`, the rules were never evaluated on real pipeline data, and
+    # the lane fan-out stayed procedural prose in the agent file — the auditable
+    # why-provenance the module exists to provide was never realised. This is
+    # the artifact-facing half: each selected lane travels in review-prep.json
+    # next to the signals that selected it. (#2415)
+    block = lane_routing_block(fingerprint, threat_model)
+    prep.laneRouting = LaneRouting(
+        signals=[str(s) for s in block.get("signals", [])],
+        lanes=[
+            LaneDecisionEntry(
+                lane=str(e.get("lane", "")),
+                because=[str(b) for b in e.get("because", [])],
+            )
+            for e in block.get("lanes", [])
+        ],
+        skippedReason=str(block.get("skippedReason", "")),
+    )
+    if prep.laneRouting.skippedReason:
+        _log("4A.7 review-lane routing did not run — " + prep.laneRouting.skippedReason)
+    else:
+        lanes = [le.lane for le in prep.laneRouting.lanes]
+        _log(f"4A.7 routed {len(lanes)} review lane(s): {', '.join(lanes) or '(none)'}")
 
     _log("done")
     return prep

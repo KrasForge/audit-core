@@ -603,20 +603,32 @@ def test_add_finding_leaves_the_atomic_write_intact(tmp_path: Path) -> None:
     assert data["findings"][0]["lineage"] == [{"phase": "p4", "event": "confirmed"}]
 
 
-def test_surface_sweep_rejects_the_markdown_flag_it_cannot_honour() -> None:
-    # surface-sweep.json has no entry in render._RENDERERS (deliberately — the
-    # expected set in test_render.py pins that), so `--markdown` exited 0 and
-    # wrote no sibling and no warning: indistinguishable from "the .md is
-    # there". Rejecting the flag tells the operator the view does not exist.
-    # (#2477)
+def test_surface_sweep_markdown_writes_the_sibling() -> None:
+    # This test previously asserted the opposite: #2477 removed `--markdown`
+    # from surface-sweep because surface-sweep.json had no renderer, so the flag
+    # exited 0 having written no sibling and no warning — indistinguishable from
+    # "the .md is there". #2464/#2484 built the view, so the premise is gone and
+    # the flag is honoured again. Rewritten rather than worked around, because
+    # the old assertion encodes a decision the renderer superseded.
     from audit_core.render import _RENDERERS
 
-    assert "surface-sweep.json" not in _RENDERERS
+    assert "surface-sweep.json" in _RENDERERS
     action = _subparser_action(build_parser())
     opts = {a.dest for a in action.choices["surface-sweep"]._actions}
-    assert "markdown_local" not in opts
-    with pytest.raises(SystemExit):
-        build_parser().parse_args(["surface-sweep", ".", "--markdown"])
+    assert "markdown_local" in opts
+
+
+def test_surface_sweep_markdown_end_to_end(tmp_path: Path) -> None:
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "V.sol").write_text(
+        "contract V {\n  uint256 public total;\n"
+        "  function pull(uint256 a) external { total += a; }\n}\n")
+    r = _run("surface-sweep", str(tmp_path), "--markdown")
+    assert r.returncode == 0, r.stderr
+    p4 = tmp_path / "audit-output" / "p4_manual_review"
+    assert (p4 / "surface-sweep.json").is_file()
+    assert (p4 / "surface-sweep.md").is_file()
+    assert (p4 / "surface-sweep.md").read_text().strip()
 
 
 # ── Phase 2 CLI regressions ───────────────────────────────────────────────

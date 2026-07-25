@@ -43,5 +43,15 @@
     }
   ],
   "notes": "",
-  "synthesisLeads": []
+  "synthesisLeads": [],
+  "laneRouting": {
+    "signals": [],
+    "lanes": [
+      {
+        "lane": "",
+        "because": []
+      }
+    ],
+    "skippedReason": ""
+  }
 }

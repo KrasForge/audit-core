@@ -307,3 +307,47 @@ def dump_artifact(obj: Any, path: str | Path | None = None) -> dict[str, Any]:
         # version whole instead of a half-written file. (#2890)
         atomic_write_text(path, json.dumps(data, indent=2) + "\n")
     return data
+
+
+def blank_exemplar(model: type, _seen: frozenset = frozenset()) -> dict[str, Any]:
+    """The canonical *documented* shape of ``model``: defaults, one element deep.
+
+    ``dataclasses.asdict(Model())`` leaves every list empty, and an empty list
+    declares no element shape — so a golden template built that way documents
+    none of the fields the elements actually carry, and a consumer written
+    against the template does not learn that ``lifecycle[].files`` or
+    ``tokenSurface.hasReceive`` exist. This fills each ``list[Dataclass]`` field
+    with exactly one blank element (recursively), which is the shape the p4
+    recorder goldens already ship by hand.
+
+    Recursion stops at a model already on the path, so a self-referential
+    element (an attack-tree node holding children of its own type) documents one
+    level rather than looping. (#2478, #3214, #3216)
+    """
+    if not dataclasses.is_dataclass(model) or isinstance(model, type) is False:
+        raise TypeError(f"blank_exemplar expects a dataclass type, got {model!r}")
+    seen = _seen | {model}
+    hints = _hints(model)
+    out: dict[str, Any] = {}
+    for f in dataclasses.fields(model):
+        tp = hints.get(f.name, f.type)
+        inner = _dataclass_arg(tp)
+        if inner is not None and inner not in seen:
+            exemplar = blank_exemplar(inner, seen)
+            out[f.name] = [exemplar] if _is_list_of_dataclass(tp) else exemplar
+            continue
+        if inner is not None:  # self-referential — stop, keep the shape empty
+            out[f.name] = [] if _is_list_of_dataclass(tp) else {}
+            continue
+        default = _field_default(f)
+        out[f.name] = default
+    return out
+
+
+def _field_default(f: dataclasses.Field) -> Any:
+    """A JSON-ready default for a non-dataclass field."""
+    if f.default is not dataclasses.MISSING:
+        return f.default
+    if f.default_factory is not dataclasses.MISSING:  # type: ignore[misc]
+        return f.default_factory()  # type: ignore[misc]
+    return ""

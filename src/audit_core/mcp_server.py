@@ -123,15 +123,17 @@ def _load_findings_with_fallback(output_dir: Path) -> dict:
     The fallback is **content-based** — a findings.json that exists but holds no
     findings is not a fix set, it is an empty one, and
     ``apply_finding_proposals([])`` writes exactly that shape. Falling back only
-    on *absence* (what `cli._load_json` does, since it returns the first
-    existing path) makes the same audit-output produce a different remediation
-    verdict depending on the entrypoint. One named rule so the two cannot drift.
-    (#2437)
+    on *absence* (a first-existing-path rule) makes the same audit-output
+    produce a different remediation verdict depending on the entrypoint, so the
+    rule itself lives in ``p9_remediation.fix_set`` and both entrypoints call
+    it; this wrapper only supplies the MCP server's output-dir loading. (#2437)
     """
-    findings = _upstream(output_dir, "p4_manual_review", "findings.json")
-    if not findings.get("findings"):
-        findings = _upstream(output_dir, "p7_severity_triage", "triaged-findings.json")
-    return findings
+    from audit_core.phases.p9_remediation.fix_set import select_fix_set
+
+    return select_fix_set(
+        _upstream(output_dir, "p4_manual_review", "findings.json"),
+        _upstream(output_dir, "p7_severity_triage", "triaged-findings.json"),
+    )
 
 
 def _load_findings(path: Path) -> list[dict]:

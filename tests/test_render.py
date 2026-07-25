@@ -109,6 +109,9 @@ class TestRegistry:
             "coverage.json",
             "disclosure.json",
             "remediation.json",
+            # The sweep's view landed with the renderer registration (#2464,
+            # #2484); its body lives in the producing module.
+            "surface-sweep.json",
         }
         assert set(_RENDERERS.keys()) == expected
 

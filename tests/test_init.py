@@ -692,3 +692,68 @@ def test_p1_scaffold_renders_no_phantom_sections(tmp_path: Path) -> None:
         md = render(name, json.loads((out / name).read_text()))
         assert "(1)" not in md, f"{name} renders a phantom record:\n{md}"
         assert "|  |  |" not in md, f"{name} renders a blank table row:\n{md}"
+
+
+# ── the canonical *element* shape lives in the model (#3214, #3216) ───────────
+
+
+@pytest.mark.parametrize(
+    "phase,name,model_cls",
+    [
+        pytest.param(phase, name, cls, id=f"{phase}/{name}")
+        for (phase, name), cls in sorted(_TEMPLATE_MODEL_MAP.items())
+    ],
+)
+def test_blank_exemplar_documents_every_model_field(
+    phase: str, name: str, model_cls: type,
+) -> None:
+    """The nested shape a template cannot carry must still be derivable.
+
+    A golden template serialises every record collection as ``[]`` — a seeded
+    example element makes a freshly scaffolded tree read as a populated one
+    (#2984, #2427) — so the template genuinely is not the canonical shape below
+    the top level, and `validate.py` used to claim otherwise. The answer is not
+    a phantom row: it is that the element shape lives in the model and is
+    obtainable mechanically. This pins that `artifact_io.blank_exemplar` really
+    yields it, at every depth, for every artefact that has a model — so a field
+    added to a nested dataclass cannot leave the canonical shape undocumented
+    the way `lifecycle[].files` and nine `tokenSurface` fields did. (#3214, #3216)
+    """
+    from audit_core.artifact_io import blank_exemplar, schema_report
+
+    exemplar = blank_exemplar(model_cls)
+    report = schema_report(exemplar, model_cls)
+    assert report.missing_keys == [], (
+        f"blank_exemplar({model_cls.__name__}) omits {report.missing_keys}"
+    )
+    assert report.unknown_keys == [], (
+        f"blank_exemplar({model_cls.__name__}) invents {report.unknown_keys}"
+    )
+    # …and it is a strict superset of what the template documents, so the two
+    # can never disagree about a field's name or nesting.
+    tmpl_data = json.loads((_templates_root() / phase / name).read_text())
+    if "meta" not in _model_top_keys(model_cls):
+        tmpl_data.pop("meta", None)
+    stray = _collect_keys(tmpl_data) - _collect_keys(exemplar)
+    assert not stray, f"{phase}/{name} declares keys the model does not: {sorted(stray)}"
+
+
+def test_blank_exemplar_stops_at_a_self_referential_element() -> None:
+    """A recursive element type must document one level, not loop forever.
+
+    `AttackTreeNode.children` holds nodes of its own type; a naive fill would
+    recurse until the stack ran out. (#3216)
+    """
+    from audit_core.artifact_io import blank_exemplar
+    from audit_core.models import AttackTree
+
+    tree = blank_exemplar(AttackTree)
+    assert tree["root"]["goal"] == ""
+    assert tree["root"]["children"] == []
+
+
+def test_blank_exemplar_rejects_a_non_dataclass() -> None:
+    from audit_core.artifact_io import blank_exemplar
+
+    with pytest.raises(TypeError):
+        blank_exemplar(dict)  # type: ignore[arg-type]

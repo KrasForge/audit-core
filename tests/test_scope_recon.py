@@ -1076,3 +1076,102 @@ def test_known_issue_ids_are_finding_labels_not_prose(tmp_path: Path) -> None:
     )
     found = {(k.id, k.severity) for k in detect_known_issues(tmp_path)}
     assert found == {("M-01", "medium"), ("L-2", "low")}
+
+
+# ── acknowledged known issues (#2659) ────────────────────────────────────────
+
+
+def test_known_issues_capture_an_acknowledged_critical(tmp_path: Path) -> None:
+    # The ID class was `[HMLQI]`, so `### [C-01] Critical thing` — the
+    # Code4rena/Sherlock convention for a Critical — yielded nothing: the single
+    # most consequential acknowledged finding was the one severity silently
+    # dropped from scope.knownIssues, so `build_questionnaire` never listed it
+    # and Phase 4/8 re-reported a Critical the client had already disclosed.
+    # (#2659)
+    from audit_core.phases.p0_scoping.scope_recon import detect_known_issues
+
+    (tmp_path / "known-issues.md").write_text(
+        "### [C-01] Critical thing\n"
+        "- **[C-02]** — another critical\n"
+    )
+    found = {(k.id, k.severity) for k in detect_known_issues(tmp_path)}
+    assert found == {("C-01", "critical"), ("C-02", "critical")}
+
+
+def test_known_issues_parse_every_heading_and_bullet_form(tmp_path: Path) -> None:
+    # The heading/bullet loop had no test at all, so the accepted punctuation —
+    # brackets, `-`/`:`/em-dash separators, bold markers — was unpinned. (#2659)
+    from audit_core.phases.p0_scoping.scope_recon import detect_known_issues
+
+    (tmp_path / "known-issues.md").write_text(
+        "## [H-01] - Heading with brackets\n"
+        "## M-02: Heading with colon\n"
+        "# Q-03 — Heading with em dash\n"
+        "- **[L-04]** — Bold bracketed bullet\n"
+        "* I-05: Star bullet\n"
+        "- GAS-06 Gas note\n"
+    )
+    got = {k.id: (k.title, k.severity, k.status) for k in detect_known_issues(tmp_path)}
+    assert got["H-01"] == ("Heading with brackets", "high", "acknowledged")
+    assert got["M-02"] == ("Heading with colon", "medium", "acknowledged")
+    assert got["Q-03"] == ("Heading with em dash", "informational", "acknowledged")
+    assert got["L-04"] == ("Bold bracketed bullet", "low", "acknowledged")
+    assert got["I-05"] == ("Star bullet", "informational", "acknowledged")
+    assert got["GAS-06"][1] == ""  # no severity letter to infer from
+
+
+def test_known_issues_dedupe_a_repeated_id_across_files(tmp_path: Path) -> None:
+    # `seen_ids` spans every candidate file, so the same finding restated in
+    # docs/ must not be acknowledged twice. It is also the discovery test for
+    # the docs/ and audits/ search roots. (#2659)
+    from audit_core.phases.p0_scoping.scope_recon import detect_known_issues
+
+    (tmp_path / "known-issues.md").write_text("## [H-01] - From the root\n")
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "known-issues.md").write_text("## [H-01] - Restated\n")
+    (tmp_path / "audits").mkdir()
+    (tmp_path / "audits" / "known-bot-report.md").write_text("## [M-09] - From audits\n")
+    entries = detect_known_issues(tmp_path)
+    assert [e.id for e in entries] == ["H-01", "M-09"]
+    assert entries[0].title == "From the root"  # first wins
+    assert entries[0].source == "known-issues.md"
+    assert entries[1].source == "audits/known-bot-report.md"
+
+
+def test_known_issues_degrade_on_an_unreadable_file(tmp_path: Path) -> None:
+    # A binary/undecodable known-issues.md must not abort Phase 0.1. (#2659)
+    from audit_core.phases.p0_scoping.scope_recon import detect_known_issues
+
+    (tmp_path / "known-issues.md").write_bytes(b"\xff\xfe\n## [H-01] - Title\n")
+    assert [e.id for e in detect_known_issues(tmp_path)] == ["H-01"]
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "known-issues.md").mkdir()  # a *directory* by that name
+    assert [e.id for e in detect_known_issues(tmp_path)] == ["H-01"]
+
+
+def test_severity_from_id_covers_every_conventional_prefix() -> None:
+    # `C` was absent, so an acknowledged Critical carried an empty severity and
+    # sorted below an acknowledged QA note. (#2659)
+    from audit_core.phases.p0_scoping.scope_recon import _severity_from_id
+
+    assert _severity_from_id("C-01") == "critical"
+    assert _severity_from_id("H-01") == "high"
+    assert _severity_from_id("M-02") == "medium"
+    assert _severity_from_id("L-03") == "low"
+    assert _severity_from_id("Q-04") == "informational"
+    assert _severity_from_id("I-05") == "informational"
+    assert _severity_from_id("GAS-06") == ""
+    assert _severity_from_id("") == ""
+
+
+def test_critical_id_class_still_rejects_prose(tmp_path: Path) -> None:
+    # Widening the class to `C` must not reopen #3008: the boundary guard has to
+    # keep an ordinary `C…`-initial word out of knownIssues. (#2659)
+    from audit_core.phases.p0_scoping.scope_recon import detect_known_issues
+
+    (tmp_path / "known-issues.md").write_text(
+        "## Changes-2024 to the vault\n"
+        "- Compatibility-1234 was already reported upstream\n"
+        "## C-01 Real critical finding\n"
+    )
+    assert [k.id for k in detect_known_issues(tmp_path)] == ["C-01"]

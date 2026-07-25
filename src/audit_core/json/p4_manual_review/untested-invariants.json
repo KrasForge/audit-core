@@ -2,11 +2,27 @@
   "meta": {
     "id": "untested-invariants",
     "description": "Protocol invariants identified during review that were never tested. Direct handoff to Phase 5 (Dynamic Analysis) for invariant discovery and fuzzing.",
-    "populatedBy": ["4.14"],
-    "consumedBy": ["5.4"]
+    "populatedBy": [
+      "4.14"
+    ],
+    "consumedBy": [
+      "5.4"
+    ]
   },
-
-  "invariants": [],
-
-  "provenProperties": []
+  "invariants": [
+    {
+      "id": "",
+      "description": "",
+      "category": "",
+      "source": ""
+    }
+  ],
+  "provenProperties": [
+    {
+      "property": "",
+      "tool": "",
+      "scope": "",
+      "status": "proven"
+    }
+  ]
 }

@@ -2624,3 +2624,69 @@ contract Proxy {
     assert "fallback" not in funcs
     # the real external writer is still surfaced
     assert "poke" in funcs
+
+
+# ── 4A.7 review-lane routing (#2415) ─────────────────────────────────────────
+
+
+def test_review_prep_records_the_routed_review_lanes(tmp_path: Path) -> None:
+    # The Datalog lane router was dead code: no CLI, MCP tool or phase module
+    # called `route_from_artifacts`, so no audit ever recorded a `LaneDecision`,
+    # the routing rules were never evaluated on real pipeline data, and the p4
+    # fan-out stayed procedural prose in the agent file — the auditable
+    # why-provenance the module exists to provide never reached an artifact.
+    # This is the wiring: review-prep.json carries each selected lane next to
+    # the signals that selected it. (#2415)
+    from audit_core.models import Fingerprint
+
+    fp = Fingerprint()
+    fp.scope.contracts = ["Vault.sol"]
+    fp.ercsDetected = ["ERC4626"]
+    fp.category = "lending vault priced off a chainlink oracle feed"
+
+    prep = run_automated_review_prep(
+        tmp_path, skip_tools=True, fingerprint=fp.to_dict(),
+    )
+    assert prep.laneRouting.skippedReason == ""
+    lanes = {le.lane for le in prep.laneRouting.lanes}
+    assert {"business-logic", "accounting", "oracle-pricing"} <= lanes
+    assert "oracle" in prep.laneRouting.signals
+    oracle = next(le for le in prep.laneRouting.lanes if le.lane == "oracle-pricing")
+    assert oracle.because, "a routed lane must carry the signals that selected it"
+
+    # …and it survives the artifact round-trip a p4 reader actually consumes.
+    routing = prep.to_dict()["laneRouting"]
+    assert {e["lane"] for e in routing["lanes"]} == lanes
+    assert routing["skippedReason"] == ""
+
+
+def test_review_prep_lane_routing_without_upstream_is_skipped_not_clean(
+        tmp_path: Path) -> None:
+    # Run with no p1/p2 artifact the router selects nothing, and a bare empty
+    # lane list would tell a p4 reader "no review lane applies to this target" —
+    # the opposite of the truth, which is that lane selection never ran. (#2415)
+    prep = run_automated_review_prep(tmp_path, skip_tools=True)
+    assert prep.laneRouting.lanes == []
+    assert "not routed" in prep.laneRouting.skippedReason
+
+
+def test_review_prep_markdown_shows_the_lanes_and_their_provenance(
+        tmp_path: Path) -> None:
+    # Routing that only lands in JSON is routing the reviewer never sees. (#2415)
+    from audit_core.models import Fingerprint
+    from audit_core.render import render
+
+    fp = Fingerprint()
+    fp.scope.contracts = ["Vault.sol"]
+    fp.category = "lending vault priced off a chainlink oracle feed"
+    prep = run_automated_review_prep(
+        tmp_path, skip_tools=True, fingerprint=fp.to_dict(),
+    )
+    md = render("review-prep.json", prep.to_dict())
+    assert "Review Lanes" in md
+    assert "oracle-pricing" in md
+    assert "**Signals:**" in md
+
+    skipped = render("review-prep.json", run_automated_review_prep(
+        tmp_path, skip_tools=True).to_dict())
+    assert "Not routed" in skipped

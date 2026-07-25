@@ -54,6 +54,29 @@ def _load_json(
     return {}
 
 
+def _load_fix_set(explicit: Path | None, p4_dir: Path, p7_dir: Path) -> dict:
+    """The Phase-9 fix set: p4 findings.json, else p7 triaged-findings.json.
+
+    `_load_json` returns the first path that *exists*, which is the wrong test
+    here: `apply_finding_proposals([])` writes a real `findings.json` holding no
+    findings, and an empty fix set is not the same thing as an absent one. The
+    MCP tools already fell back on emptiness, so the same `audit-output/` gave a
+    different remediation verdict depending on the entrypoint. Both now defer to
+    the one rule in `p9_remediation.fix_set`; an explicit `--findings` still
+    wins outright, since naming a file is naming the fix set. (#2437)
+    """
+    from audit_core.phases.p9_remediation.fix_set import select_fix_set
+
+    if explicit is not None and explicit.exists():
+        return _load_json(explicit, None, None, "findings.json")
+    return select_fix_set(
+        _load_json(None, p4_dir / "findings.json", None, "findings.json"),
+        _load_json(
+            None, p7_dir / "triaged-findings.json", None, "triaged-findings.json",
+        ),
+    )
+
+
 def _overhead_fraction(raw: str) -> float:
     """A non-review overhead fraction in [0, 1).
 
@@ -5559,9 +5582,11 @@ def _cmd_surface_sweep(args: argparse.Namespace) -> None:
         skip_tools=getattr(args, "skip_tools", False),
     )
     p4_dir.mkdir(parents=True, exist_ok=True)
-    # No markdown= here: surface-sweep.json has no registered renderer, so the
-    # request could only ever be a silent no-op. (#2477)
-    _emit(p4_dir / "surface-sweep.json", result)
+    # `--markdown` is honoured again now that surface-sweep.json has a renderer.
+    # #2477 removed the flag because the view did not exist and the request was a
+    # silent no-op; #2464/#2484 built the view, so the premise is gone. (#2484)
+    _emit(p4_dir / "surface-sweep.json", result,
+          markdown=getattr(args, "markdown", False))
 
 
 def _cmd_review_prep(args: argparse.Namespace) -> None:
@@ -5905,10 +5930,7 @@ def _cmd_remediation_check(args: argparse.Namespace) -> None:
         getattr(args, "report", None), p8_dir / "report.json",
         None, "report.json",
     )
-    findings = _load_json(
-        args.findings, p4_dir / "findings.json",
-        p7_dir / "triaged-findings.json", "findings.json",
-    )
+    findings = _load_fix_set(args.findings, p4_dir, p7_dir)
     test_results = _load_json(
         args.test_results, p5_dir / "test-results.json",
         None, "test-results.json",
@@ -6030,10 +6052,7 @@ def _cmd_remediation_review(args: argparse.Namespace) -> None:
     remediation = _load_json(
         args.remediation, p9_dir / "remediation.json", None, "remediation.json",
     )
-    findings = _load_json(
-        args.findings, p4_dir / "findings.json",
-        p7_dir / "triaged-findings.json", "findings.json",
-    )
+    findings = _load_fix_set(args.findings, p4_dir, p7_dir)
     triage = _load_json(
         args.triage, p7_dir / "triaged-findings.json",
         p3_dir / "triage.json", "triage.json",
@@ -6080,10 +6099,7 @@ def _cmd_remediation_finalize(args: argparse.Namespace) -> None:
         args.review, p9_dir / "remediation-review.json",
         None, "remediation-review.json",
     )
-    findings = _load_json(
-        args.findings, p4_dir / "findings.json",
-        p7_dir / "triaged-findings.json", "findings.json",
-    )
+    findings = _load_fix_set(args.findings, p4_dir, p7_dir)
     scope = _load_json(
         getattr(args, "scope", None), p0_dir / "scope.json",
         repo / "scope.json", "scope.json",
@@ -9300,11 +9316,13 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_ssw.add_argument("repo", type=Path, help="Path to the target repository")
     p_ssw.add_argument("--scope", type=Path, default=None)
     p_ssw.add_argument("--skip-tools", action="store_true", dest="skip_tools")
-    # No `--markdown` here on purpose: surface-sweep.json has no entry in
-    # render._RENDERERS (deliberately — test_render.py pins the expected set), so
-    # the flag could never produce a sibling and silently succeeded, which is
-    # indistinguishable from "the .md was written". Rejecting the flag tells the
-    # operator the command has no Markdown view. (#2477)
+    # Restored: #2477 removed this because surface-sweep.json had no renderer, so
+    # the flag silently succeeded without writing a sibling — indistinguishable
+    # from "the .md was written". The view now exists. (#2484)
+    p_ssw.add_argument(
+        "--markdown", action="store_true", dest="markdown_local",
+        help="Also write a rendered .md sibling",
+    )
     p_ssw.add_argument(
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",

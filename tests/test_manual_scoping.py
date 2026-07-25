@@ -234,3 +234,39 @@ def test_raw_summary_survives_a_malformed_scope(tmp_path):
     summary = (tmp_path / "raw" / "scope-signoff-summary.txt").read_text()
     assert summary.startswith("Phase 0C")
     assert "client   : (unspecified)" in summary
+
+
+def test_out_of_scope_acks_accept_dicts_and_bare_strings_and_dedupe(tmp_path):
+    # `out_of_scope_acks` is the only way a caller supplies explicit
+    # acknowledgements, and none of its behaviour was pinned: a regression that
+    # dropped the bare-string branch, the empty-item guard, or the `_add_ack`
+    # dedupe would ship a sign-off silently missing carve-outs the auditor
+    # supplied. (#2926)
+    so = run_manual_scoping(
+        tmp_path, {},
+        out_of_scope_acks=[
+            {"item": "lib/solmate", "reason": "vendored dependency"},
+            "test/",                       # bare string — item only
+            {"item": "lib/solmate"},       # duplicate — collapses
+            {"item": "", "reason": "no item"},   # unnameable — dropped
+            {"reason": "still no item"},
+            123,                           # non-str, non-dict — dropped
+        ],
+    )
+    acks = {a.item: a.reason for a in so.outOfScopeAcknowledgements}
+    assert set(acks) == {"lib/solmate", "test/"}
+    assert acks["lib/solmate"] == "vendored dependency"  # first wins
+    assert len(so.outOfScopeAcknowledgements) == 2
+
+
+def test_out_of_scope_acks_merge_with_the_scope_derived_ones(tmp_path):
+    # Explicit acknowledgements add to — rather than replace — the ones derived
+    # from scope.outOfScope, and a restatement of the same item collapses. (#2926)
+    scope = {"outOfScope": ["test/", "script/"]}
+    so = run_manual_scoping(
+        tmp_path, scope,
+        out_of_scope_acks=[{"item": "test/", "reason": "restated"}, "lib/"],
+    )
+    items = [a.item for a in so.outOfScopeAcknowledgements]
+    assert sorted(items) == ["lib/", "script/", "test/"]
+    assert len(items) == len(set(items))

@@ -324,6 +324,33 @@ def test_scope_recon_tool(tmp_path: Path) -> None:
     assert out_path.exists()
 
 
+def test_scope_recon_tool_degrades_on_a_repo_that_is_not_cloned_yet(
+        tmp_path: Path) -> None:
+    # The realistic first call of an agent-driven run points scope_recon at a
+    # clone path before the clone lands. `detect_previous_audits` called
+    # `repo.iterdir()` unguarded and `_resolve` — unlike the CLI's
+    # `repo.is_dir()` gate — never validated, so the tool surfaced an opaque
+    # `[Errno 2] No such file or directory` from deep inside Phase 0.1. Both
+    # halves are now pinned: `_resolve` names the actual problem, and the phase
+    # function itself degrades rather than raising. (#2994)
+    from audit_core.phases.p0_scoping.scope_recon import run_scope_recon
+
+    loop = asyncio.new_event_loop()
+    with pytest.raises(Exception, match="repo is not a directory"):
+        loop.run_until_complete(
+            mcp.call_tool("scope_recon", {
+                "repo": str(tmp_path / "not-cloned-yet"),
+                "output_dir": str(tmp_path / "out"),
+                "skip_tools": True,
+            }),
+        )
+    loop.close()
+
+    scope = run_scope_recon(tmp_path / "not-cloned-yet", skip_tools=True)
+    assert scope.inScope == []
+    assert scope.previousAudits == []
+
+
 def test_monitor_finalize_threads_manual_levers(tmp_path: Path) -> None:
     # #1246/#1245: MCP monitor_finalize accepts escalation / re_audit_workflow /
     # re_audit_scope + last_diff_reviewed and threads them into monitoring.json

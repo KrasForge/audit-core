@@ -2320,6 +2320,27 @@ def _render_review_prep(d: dict) -> str:
              for le in ranked[:50]],
         ))
 
+    # The p2→p4 lane routing, with the why-provenance that is the whole point of
+    # expressing it as rules: a reviewer sees which lanes the target selected and
+    # the signals behind each. A routing that did not run says so rather than
+    # rendering an empty lane list, which would read as "no lane applies". (#2415)
+    routing = d.get("laneRouting")
+    if isinstance(routing, dict) and (routing.get("lanes") or routing.get("skippedReason")):
+        parts.append(_h2("Review Lanes"))
+        if routing.get("skippedReason"):
+            parts.append(f"\n_Not routed: {routing['skippedReason']}_")
+        else:
+            lanes = [le for le in _as_list(routing.get("lanes")) if isinstance(le, dict)]
+            parts.append(_table(
+                ["Lane", "Because"],
+                [[_code(le.get("lane", "")),
+                  ", ".join(str(b) for b in _as_list(le.get("because")))]
+                 for le in lanes],
+            ))
+            signals = [str(s) for s in _as_list(routing.get("signals"))]
+            if signals:
+                parts.append("\n**Signals:** " + ", ".join(_code(s) for s in signals))
+
     parts.append(_notes(d))
     return "\n".join(parts)
 
@@ -3775,16 +3796,32 @@ def _render_async_composition(d: dict) -> str:
     return "\n".join(parts)
 
 
+def _render_surface_sweep(d: dict) -> str:
+    """The p4 surface sweep's Markdown view. (#2464, #2484)
+
+    The body lives in the module that owns the artefact's shape, so the ranking
+    the sweep exists to produce is applied by the producer rather than
+    re-derived here. Imported lazily: render.py has no module-level
+    `audit_core.phases` import, and a top-level one would be a cycle.
+    """
+    from audit_core.phases.p4_manual_review.surface_sweep import render_markdown
+
+    return render_markdown(d)
+
+
 def _render_lifecycle_review(d: dict) -> str:
     items = _as_list(d.get("items"))  # null items is legal, not a crash (#2466)
     parts: list[str] = [_h1("Lifecycle-State Review")]
     parts.append(f"**States:** {d.get('stateCount', 0)} | **Review items:** {len(items)}")
     if items:
+        # `Files` matches the sibling async-composition table: a reviewer handed
+        # a state name with no path has nothing to open. (#2426)
         parts.append(_table(
-            ["ID", "Sev", "State", "Hazard", "Enter", "Exit"],
+            ["ID", "Sev", "State", "Files", "Hazard", "Enter", "Exit"],
             [[i.get("id", ""), i.get("severity", ""), i.get("state", ""),
-              i.get("hazard", ""), ", ".join(i.get("entryFunctions", [])[:3]),
-              ", ".join(i.get("exitFunctions", [])[:3])] for i in items],
+              ", ".join(_as_list(i.get("files"))[:3]),
+              i.get("hazard", ""), ", ".join(_as_list(i.get("entryFunctions"))[:3]),
+              ", ".join(_as_list(i.get("exitFunctions"))[:3])] for i in items],
         ))
         parts.append(_h2("Reviewer prompts"))
         for i in items:
@@ -4723,6 +4760,7 @@ _RENDERERS: dict[str, Callable[[dict], str]] = {
     "review-workspace.json": _render_review_workspace,
     "async-composition.json": _render_async_composition,
     "lifecycle-review.json": _render_lifecycle_review,
+    "surface-sweep.json": _render_surface_sweep,
     "business-logic-review.json": _render_business_logic_review,
     "findings.json": _render_findings,
     "suspicious-sites.json": _render_suspicious_sites,

@@ -1,9 +1,19 @@
 """Validate audit-output artefacts for schema drift and cross-phase drift.
 
-The shipped ``json/<phase>/*.json`` templates are the canonical shape of each
-artefact, so we validate a run's output against them: every present artefact
-must be valid JSON whose top-level fields keep the template's JSON *category*
-(object / array / string / number / bool). On top of that we run a curated set
+The shipped ``json/<phase>/*.json`` templates are the canonical *top-level*
+shape of each artefact, so we validate a run's output against them: every
+present artefact must be valid JSON whose top-level fields keep the template's
+JSON *category* (object / array / string / number / bool).
+
+They are deliberately **not** the canonical shape below that level: a template
+serialises every record collection as ``[]``, because a seeded example element
+makes a freshly scaffolded tree read as a populated one — the inverse of
+"empty ≠ clean" (#2984, #2427). The canonical *element* shape therefore lives
+in the model dataclasses, and is obtainable mechanically via
+``artifact_io.blank_exemplar(Model)``; ``artifact_io.schema_report`` compares an
+artefact against it at every depth. (#3214, #3216)
+
+On top of the shape walk we run a curated set
 of element-level and cross-phase invariants — the exact shapes whose violation
 crashed phases in the past (e.g. ``topBugClasses`` entries must be objects with
 a ``bugClass`` key; a finding's ``poc`` must be an object).
