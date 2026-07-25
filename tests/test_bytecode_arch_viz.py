@@ -594,6 +594,18 @@ class TestRunBytecodeArchViz:
     def _scope_two(self) -> dict:
         return {"chains": [{"chainId": 1, "addresses": [ADDR, ADDR2]}]}
 
+    @staticmethod
+    def _with_bytecode(repo, *addresses: str):
+        """Give the repo a local .bin per address.
+
+        Every tool this module drives takes a FILE, so an address with no
+        bytecode is now skipped with a recorded reason rather than having the
+        bare 42-char address handed to `analyzeHeadless -import`. (#2761)
+        """
+        (repo / "bytecode").mkdir(parents=True, exist_ok=True)
+        for addr in addresses:
+            (repo / "bytecode" / f"{addr}.bin").write_text("0x6080604052")
+
     def test_skip_tools(self, tmp_path):
         viz = run_bytecode_arch_viz(
             tmp_path, self._scope_one(), {}, {},
@@ -616,6 +628,7 @@ class TestRunBytecodeArchViz:
     @patch(f"{MOD}.run_ethersolve", return_value=None)
     @patch(f"{MOD}.run_evm_cfg_builder")
     def test_single_cfg(self, mock_ecb, mock_es, mock_gh, mock_ep, tmp_path):
+        self._with_bytecode(tmp_path, ADDR)
         mock_ecb.return_value = CfgEntry(
             tool="evm-cfg-builder", address=ADDR, format="dot", path="cfg.dot",
         )
@@ -631,6 +644,7 @@ class TestRunBytecodeArchViz:
     @patch(f"{MOD}.run_ethersolve", return_value=None)
     @patch(f"{MOD}.run_evm_cfg_builder", return_value=None)
     def test_ghidra_both(self, mock_ecb, mock_es, mock_gh, mock_ep, tmp_path):
+        self._with_bytecode(tmp_path, ADDR)
         mock_gh.return_value = (
             CfgEntry(tool="ghidra-evm", address=ADDR, format="dot", path="cfg.dot"),
             DecompilationEntry(tool="ghidra-evm", address=ADDR, format="c", path="decomp.c"),
@@ -647,6 +661,7 @@ class TestRunBytecodeArchViz:
     @patch(f"{MOD}.run_ethersolve", return_value=None)
     @patch(f"{MOD}.run_evm_cfg_builder", return_value=None)
     def test_ethersplay_decomp(self, mock_ecb, mock_es, mock_gh, mock_ep, tmp_path):
+        self._with_bytecode(tmp_path, ADDR)
         mock_ep.return_value = DecompilationEntry(
             tool="ethersplay", address=ADDR, format="text", path="disasm.txt",
         )
@@ -662,6 +677,7 @@ class TestRunBytecodeArchViz:
     @patch(f"{MOD}.run_ethersolve")
     @patch(f"{MOD}.run_evm_cfg_builder")
     def test_multiple_addresses(self, mock_ecb, mock_es, mock_gh, mock_ep, tmp_path):
+        self._with_bytecode(tmp_path, ADDR, ADDR2)
         mock_ecb.side_effect = [
             CfgEntry(tool="evm-cfg-builder", address=ADDR, format="dot", path="a.dot"),
             CfgEntry(tool="evm-cfg-builder", address=ADDR2, format="dot", path="b.dot"),
@@ -677,6 +693,7 @@ class TestRunBytecodeArchViz:
         assert len(viz.cfgs) == 3
 
     def test_preserves_existing_call_graphs(self, tmp_path):
+        self._with_bytecode(tmp_path, ADDR)
         existing = {
             "callGraphs": [{"tool": "surya", "scope": "all", "format": "dot", "path": "cg.dot"}],
             "inheritanceGraphs": [],
@@ -689,7 +706,10 @@ class TestRunBytecodeArchViz:
             output_dir=tmp_path, skip_tools=True,
         )
         assert len(viz.callGraphs) == 1
-        assert viz.notes == "existing note"
+        # The prior note is kept, and the skip is recorded alongside it so an
+        # empty cfgs/decompilations reads as UNKNOWN rather than clean. (#3028)
+        assert viz.notes.startswith("existing note")
+        assert "UNKNOWN, not empty" in viz.notes
 
     def test_preserves_storage_maps(self, tmp_path):
         existing = {
@@ -756,7 +776,8 @@ class TestRunBytecodeArchViz:
     @patch(f"{MOD}.run_ethersolve", return_value=None)
     @patch(f"{MOD}.run_evm_cfg_builder", return_value=None)
     def test_valid_and_malformed_mixed(self, mock_ecb, mock_es, mock_gh, mock_ep, mock_find, tmp_path):
-        mock_find.return_value = None
+        self._with_bytecode(tmp_path, ADDR)
+        mock_find.return_value = tmp_path / "bytecode" / f"{ADDR}.bin"
         scope = {"addresses": [BAD_ADDR, ADDR]}
         run_bytecode_arch_viz(
             tmp_path, scope, {}, {},
@@ -766,12 +787,12 @@ class TestRunBytecodeArchViz:
         assert mock_ecb.call_count == 1
         assert mock_ecb.call_args[0][2] == ADDR
 
-    @patch(f"{MOD}.find_bytecode_file", return_value=None)
     @patch(f"{MOD}.run_ethersplay_disasm", return_value=None)
     @patch(f"{MOD}.run_ghidra_evm", return_value=(None, None))
     @patch(f"{MOD}.run_ethersolve", return_value=None)
     @patch(f"{MOD}.run_evm_cfg_builder", return_value=None)
-    def test_writes_cfg_labels_from_fingerprint(self, mock_ecb, mock_es, mock_gh, mock_ep, mock_find, tmp_path):
+    def test_writes_cfg_labels_from_fingerprint(self, mock_ecb, mock_es, mock_gh, mock_ep, tmp_path):
+        self._with_bytecode(tmp_path, ADDR)
         # The recovered selector→name mapping + proxy pattern are actually wired
         # in: a cfg-labels.json sidecar is produced for labeling the CFGs. (#1823)
         fingerprint = {
@@ -792,8 +813,13 @@ class TestRunBytecodeArchViz:
         labels_file = tmp_path / "visualizations" / "cfg-labels.json"
         assert labels_file.exists()
         data = json.loads(labels_file.read_text())
-        assert data[ADDR]["proxyPattern"] == "UUPS"
-        assert data[ADDR]["selectors"] == {"0xa9059cbb": "transfer"}
+        # Keyed per (address, chain): the same address on two chains used to
+        # overwrite its own outputs while still emitting two entries. (#3021)
+        key = f"{ADDR}-chain1"
+        assert data[key]["address"] == ADDR
+        assert data[key]["chainId"] == 1
+        assert data[key]["proxyPattern"] == "UUPS"
+        assert data[key]["selectors"] == {"0xa9059cbb": "transfer"}
 
     @patch(f"{MOD}.find_bytecode_file", return_value=None)
     @patch(f"{MOD}.run_ethersplay_disasm", return_value=None)
@@ -870,3 +896,186 @@ class TestCLI:
             with pytest.raises(SystemExit) as exc:
                 main()
             assert exc.value.code == 0
+
+
+# ── Phase 1 review: bytecode-arch-viz regressions ──────────────────────────
+
+class TestBytecodeArchVizReview:
+    def test_placeholder_chain_entry_does_not_suppress_the_fallbacks(self):
+        # `scope.target.addresses` / flat `scope.addresses` were gated on the
+        # RAW results list, so a placeholder chain entry (`addresses: {"vault":
+        # ""}` — the p0 template ships `addresses: {}`) appended an
+        # empty-address row that suppressed both fallbacks and was then removed
+        # by the final filter, leaving nothing to analyse. (#3006)
+        from audit_core.phases.p1_fingerprinting.bytecode_arch_viz import (
+            _extract_addresses,
+        )
+
+        scope = {"chains": [{"chainId": 1, "addresses": {"vault": ""}}],
+                 "addresses": [ADDR]}
+        assert [r["address"] for r in _extract_addresses(scope)] == [ADDR]
+
+    def test_null_address_in_fingerprint_does_not_raise(self):
+        # `.get("address", "")` uses the default only when the KEY IS ABSENT, so
+        # a present-but-null address returned None and `.lower()` raised —
+        # aborting the phase during label enrichment, i.e. after minutes of
+        # ghidra work, with visualizations.json never written. (#3009)
+        from audit_core.phases.p1_fingerprinting.bytecode_arch_viz import (
+            _extract_recovered_selectors,
+        )
+
+        fingerprint = {"abiFingerprints": [{"address": None, "recoveredABI": [
+            {"selector": "0xa9059cbb", "name": "transfer"}]}]}
+        assert _extract_recovered_selectors(fingerprint, ADDR) == {
+            "0xa9059cbb": "transfer"}
+
+    def test_ghidra_report_lines_are_stripped(self):
+        # `REPORT:` carried a trailing `\b`, and `:` is a non-word character, so
+        # the boundary only held before a word character — the normal
+        # `REPORT: <text>` form never matched. The line then passed the
+        # C-like-token gate (it has `;` and `:`), so visualizations.json claimed
+        # a decompilation for an address where nothing was decompiled. (#3012)
+        from audit_core.phases.p1_fingerprinting.bytecode_arch_viz import (
+            _decompilation_from_stdout,
+        )
+
+        log = (
+            "INFO  Analyzing...\n"
+            "REPORT: Analysis succeeded for file: /tmp/x.bin ; project deleted\n"
+        )
+        assert _decompilation_from_stdout(log) == ""
+        real = log + "uint256 function_a9059cbb(address to) { return 1; }\n"
+        assert "function_a9059cbb" in _decompilation_from_stdout(real)
+
+    def test_ethersplay_usage_text_is_not_a_disassembly(self, tmp_path):
+        # `if result.stdout.strip():` accepted ANY stdout, and the exit code was
+        # never consulted, so an `ethersplay: error: unrecognized arguments`
+        # usage message was written out and recorded as a DecompilationEntry —
+        # p1.7.5 and the report then counted it as recovered coverage. (#3015)
+        from audit_core.phases.p1_fingerprinting import bytecode_arch_viz as mod
+
+        usage = ("usage: ethersplay [-h] target\n"
+                 "ethersplay: error: unrecognized arguments: -o\n")
+        assert mod._looks_like_disassembly(usage) is False
+        assert mod._looks_like_disassembly("") is False
+        assert mod._looks_like_disassembly(
+            "0x00 PUSH1 0x80\n0x02 PUSH1 0x40\n0x04 MSTORE\n") is True
+
+    def test_bytecode_file_choice_is_deterministic(self, tmp_path):
+        # `list(repo.rglob(p))[0]` picked an arbitrary match — rglob yields
+        # os.scandir order — so a repo holding both the real runtime bytecode
+        # and a test stub produced the CFG of one on one machine and the other
+        # elsewhere, with nothing in the artifact saying which. (#3018)
+        from audit_core.phases.p1_fingerprinting.bytecode_arch_viz import (
+            find_bytecode_file,
+        )
+
+        suffix = ADDR[-8:]
+        (tmp_path / "deployments" / "mainnet").mkdir(parents=True)
+        (tmp_path / "test" / "fixtures").mkdir(parents=True)
+        (tmp_path / "deployments" / "mainnet" / f"0x{suffix}.bin").write_text("0x60")
+        (tmp_path / "test" / "fixtures" / f"stub-{suffix}.bin").write_text("0x60")
+        first = find_bytecode_file(tmp_path, ADDR)
+        assert first is not None
+        assert find_bytecode_file(tmp_path, ADDR) == first     # stable
+
+        # vendored copies are never chosen
+        (tmp_path / "node_modules" / "pkg").mkdir(parents=True)
+        (tmp_path / "node_modules" / "pkg" / f"a{suffix}.bin").write_text("0x60")
+        assert "node_modules" not in str(find_bytecode_file(tmp_path, ADDR))
+
+    def test_address_with_no_bytecode_is_skipped_with_a_reason(self, tmp_path):
+        # Every tool takes a FILE, but with no local .bin/.hex the bare 42-char
+        # address was handed to `analyzeHeadless -import`; ghidra reported the
+        # import file does not exist and the empty result was logged as
+        # "produced no CFG" rather than as an input error, so every
+        # bytecode-only target yielded an empty Phase 1.7.3. (#2761)
+        from audit_core.phases.p1_fingerprinting import bytecode_arch_viz as mod
+
+        with patch(f"{MOD}.which", return_value=False):
+            viz = mod.run_bytecode_arch_viz(
+                tmp_path, {"chains": [{"chainId": 1, "addresses": [ADDR]}]},
+                {}, {}, output_dir=tmp_path, skip_tools=False,
+            )
+        assert viz.cfgs == []
+        assert "no bytecode" in viz.notes
+
+    def test_same_address_on_two_chains_does_not_collide(self, tmp_path):
+        # Keying artifacts on the address alone made an ordinary CREATE2 deploy
+        # overwrite its own outputs while still emitting two entries, so a
+        # reviewer comparing the mainnet and Optimism CFGs to spot a
+        # chain-specific divergence saw the same graph twice. (#3021)
+        from audit_core.phases.p1_fingerprinting import bytecode_arch_viz as mod
+
+        (tmp_path / "bytecode").mkdir()
+        (tmp_path / "bytecode" / f"{ADDR}.bin").write_text("0x60")
+        seen: list[str] = []
+
+        def _spy(_repo, _out, slot, _bc=None):
+            seen.append(slot)
+            return CfgEntry(tool="evm-cfg-builder", address=slot,
+                            format="dot", path=f"{slot}.dot")
+
+        with patch(f"{MOD}.run_evm_cfg_builder", side_effect=_spy), \
+                patch(f"{MOD}.run_ethersolve", return_value=None), \
+                patch(f"{MOD}.run_ghidra_evm", return_value=(None, None)), \
+                patch(f"{MOD}.run_ethersplay_disasm", return_value=None):
+            mod.run_bytecode_arch_viz(
+                tmp_path,
+                {"chains": [{"chainId": 1, "addresses": [ADDR]},
+                            {"chainId": 10, "addresses": [ADDR]}]},
+                {}, {}, output_dir=tmp_path, skip_tools=False,
+            )
+        assert seen == [f"{ADDR}-chain1", f"{ADDR}-chain10"]
+        assert len(set(seen)) == 2
+
+    def test_proxy_pattern_is_per_address(self):
+        # `_extract_proxy_pattern` returned the first non-empty pattern across
+        # ALL abiFingerprints and the orchestrator stamped it onto every
+        # address, so a reviewer reading the labelled CFG of a plain
+        # implementation contract was told it is a UUPS proxy. (#3024)
+        from audit_core.phases.p1_fingerprinting.bytecode_arch_viz import (
+            _extract_proxy_pattern,
+        )
+
+        fingerprint = {"abiFingerprints": [
+            {"address": ADDR, "proxyPattern": "UUPS"},
+            {"address": ADDR2, "proxyPattern": ""},
+        ]}
+        assert _extract_proxy_pattern(fingerprint, ADDR) == "UUPS"
+        assert _extract_proxy_pattern(fingerprint, ADDR2) == ""
+        # an address with no entry at all still inherits the target-wide value
+        assert _extract_proxy_pattern(
+            {"proxyPattern": "Transparent"}, ADDR) == "Transparent"
+
+    def test_rerun_preserves_every_viz_field(self, tmp_path):
+        # The preservation loop enumerated only five keys, silently dropping
+        # `flattenedFiles` and `dfgs`, and replaced cfgs/decompilations with the
+        # usually-empty fresh result — so a re-run with the four binaries absent
+        # (or the `--skip-tools` the p1 lead uses routinely) wiped everything a
+        # previous run produced, with no reason recorded. (#3028)
+        from audit_core.phases.p1_fingerprinting import bytecode_arch_viz as mod
+
+        existing = {
+            "callGraphs": [{"tool": "surya", "scope": "all", "format": "dot",
+                            "path": "cg.dot"}],
+            "flattenedFiles": [{"tool": "forge", "scope": "all",
+                                "format": "sol", "path": "flat.sol"}],
+            "dfgs": [{"tool": "heimdall", "address": ADDR, "format": "dot",
+                      "path": "dfg.dot"}],
+            "cfgs": [{"tool": "evm-cfg-builder", "address": ADDR,
+                      "format": "dot", "path": "old.dot"}],
+            "decompilations": [{"tool": "ghidra-evm", "address": ADDR,
+                                "format": "c", "path": "old.c"}],
+            "notes": "",
+        }
+        viz = mod.run_bytecode_arch_viz(
+            tmp_path, {}, {}, existing, output_dir=tmp_path, skip_tools=True,
+        )
+        assert len(viz.callGraphs) == 1
+        assert len(viz.flattenedFiles) == 1
+        assert len(viz.dfgs) == 1
+        assert len(viz.cfgs) == 1              # not wiped
+        assert len(viz.decompilations) == 1
+        assert "carried forward" in viz.notes
+        assert "UNKNOWN, not empty" in viz.notes
