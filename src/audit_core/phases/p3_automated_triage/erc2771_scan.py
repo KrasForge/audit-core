@@ -17,9 +17,10 @@ being exactly right, and each has a concrete, matchable failure shape:
   compromised or attacker-set forwarder appends any `from` it likes and every
   `_msgSender()` becomes attacker-controlled.
 * **Unbounded `_msgSender()` / `_msgData()` override.** The canonical override
-  slices the last 20 bytes of calldata *only after* checking
-  `msg.data.length >= 20`. Without that guard, a direct (un-forwarded) call with
-  short calldata reads out-of-range / attacker-shaped bytes as the sender.
+  slices the last 20 bytes of calldata *only after* bounding the calldata length
+  (`msg.data.length >= 20`, or OZ v5's `calldataLength >= contextSuffixLength`).
+  Without that guard, a direct (un-forwarded) call with short calldata reads
+  out-of-range / attacker-shaped bytes as the sender.
 
 Scoped to files that reference the ERC-2771 surface. Heuristic, folds into
 triage. Maps under `access-control-bypass`.
@@ -51,10 +52,26 @@ _RAW_SENDER_AUTH_RE = re.compile(
 # The override reads the appended sender bytes off calldata.
 _CALLDATA_SLICE_RE = re.compile(
     r"msg\.data\s*\[|calldataload|calldatacopy|msg\.data\.length\s*-\s*20")
-# A minimum-calldata-length guard before that slice (OZ uses
-# `msg.data.length >= 20`; the assembly form still keeps that guard).
-_LENGTH_GUARD_RE = re.compile(
-    r"msg\.data\.length\s*>=?\s*\d+|calldatasize\s*\(\s*\)\s*[<>]")
+
+# A local alias for the calldata length. OZ v5.x hoists it
+# (`uint256 calldataLength = msg.data.length;`) and compares the *alias*, so the
+# guard is invisible unless the alias is resolved back to the length it holds.
+# `(?!=)` keeps a comparison (`x == msg.data.length`) from reading as a binding.
+# (#2564)
+_LENGTH_ALIAS_RE = re.compile(
+    r"(?:\b(?:u?int\d*)\s+)?(\w+)\s*=(?!=)\s*msg\.data\.length\b")
+# A comparison bounding a calldata-length term. The other side may be a literal
+# (`>= 20`), a constant or local (`>= contextSuffixLength`) or a call
+# (`>= _contextSuffixLength()`) — OZ v5 uses the latter two. (#2564)
+_CMP = r"(?:>=|<=|>|<)"
+_OPERAND = r"[\w.]+(?:\s*\(\s*\))?"
+# The Yul spelling of the same bound: `calldatasize() < 20` in an expression, or
+# `lt(calldatasize(), 20)` inside an assembly block — the comma form was
+# previously unrecognised. (#2564)
+_CALLDATASIZE_GUARD_RE = re.compile(
+    rf"calldatasize\s*\(\s*\)\s*{_CMP}"
+    rf"|{_CMP}\s*calldatasize\s*\(\s*\)"
+    r"|\b(?:lt|gt|slt|sgt)\s*\(\s*calldatasize\s*\(\s*\)\s*,")
 
 # An assignment to a forwarder-named identifier inside a (non-constructor)
 # function — i.e. the trusted forwarder is settable post-deploy.
@@ -118,6 +135,34 @@ def _is_initializer(unit: str) -> bool:
     live post-deploy setter, and names like ``initiateSwap`` / ``setupRelay``
     merely start with an init word."""
     return bool(_INIT_MODIFIER_RE.search(_signature_modifiers(unit)))
+
+
+def _has_length_guard(body: str) -> bool:
+    """True when the function *body* bounds the calldata length before slicing
+    the appended sender off it.
+
+    The bound counts however it is spelled: on ``msg.data.length``, on a local
+    alias of it, or on ``calldatasize()`` — and against *anything*, not only a
+    numeric literal. Insisting on a literal right-hand side
+    (``msg.data.length >= 20``, the old test) made the canonical OpenZeppelin
+    v5.x guard invisible: v5 hoists the length into a local and compares it to a
+    virtual suffix length (``calldataLength >= contextSuffixLength``), so verbatim
+    upstream ``ERC2771Context`` fired ``erc2771-msgsender-no-length-guard`` on
+    *both* overrides — a false alarm on the very code the detector holds up as
+    correct. A comparison, not a subtraction, is required, so the slice's own
+    ``calldataLength - contextSuffixLength`` never counts as its own guard.
+    (#2564)
+    """
+    if _CALLDATASIZE_GUARD_RE.search(body):
+        return True
+    terms = [r"msg\.data\.length"]
+    terms += [re.escape(a) for a in _LENGTH_ALIAS_RE.findall(body)]
+    for term in terms:
+        if re.search(rf"{term}\s*{_CMP}\s*{_OPERAND}", body):
+            return True
+        if re.search(rf"{_OPERAND}\s*{_CMP}\s*{term}", body):
+            return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -228,10 +273,12 @@ def find_erc2771_issues(sources: list[tuple[str, str]]) -> list[Erc2771Issue]:
                 break  # one finding per function is enough
 
             # 3. Unbounded override: a _msgSender()/_msgData() override slices
-            #    the appended calldata with no minimum-length guard.
+            #    the appended calldata with no minimum-length guard — in any of
+            #    the spellings _has_length_guard recognises, including the OZ v5
+            #    hoisted-local form. (#2564)
             if (name in _OVERRIDE_FN
                     and _CALLDATA_SLICE_RE.search(body)
-                    and not _LENGTH_GUARD_RE.search(body)):
+                    and not _has_length_guard(body)):
                 issues.append(Erc2771Issue(
                     "erc2771-msgsender-no-length-guard", path, line,
                     f"function {name}",

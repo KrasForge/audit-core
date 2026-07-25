@@ -313,3 +313,81 @@ def test_scan_repo_folds_into_static_analysis(tmp_path):
     data = fold_into_static_analysis(None, scan_repo(tmp_path))
     assert data["runs"], "the scan_repo path must reach static-analysis.json"
     assert data["runs"][-1]["findings"]
+
+
+# -- privilege is an entrypoint property (#2652) -----------------------------
+# ``_chain_privileged`` used to demand that *every* value-moving function in the
+# chain carry its own access check, ignoring the entrypoint's own modifier. An
+# ``onlyOwner`` entrypoint that delegates the transfer to an internal helper was
+# therefore reported as a permissionless value path — precisely the delegation
+# shape ``_call_chain`` exists to see through, and a false alarm an auditor pays
+# for. (#2652)
+
+ADMIN_ENTRYPOINT_VIA_HELPER = """
+contract Vault is Pausable, Ownable {
+    IERC20 token;
+    function deposit(uint256 a) external whenNotPaused {
+        token.safeTransferFrom(msg.sender, address(this), a);
+    }
+    function adminWithdraw(address to, uint256 a) external onlyOwner {
+        _doWithdraw(to, a);
+    }
+    function _doWithdraw(address to, uint256 a) internal { token.safeTransfer(to, a); }
+}
+"""
+
+# Same shape, but the entrypoint asserts ownership inline rather than via an
+# ``only*`` modifier — still an admin path.
+ADMIN_ENTRYPOINT_INLINE_VIA_HELPER = """
+contract Vault {
+    IERC20 token;
+    address owner;
+    bool public paused;
+    modifier whenNotPaused() { require(!paused, "paused"); _; }
+    function deposit(uint256 a) external whenNotPaused {
+        token.transferFrom(msg.sender, address(this), a);
+    }
+    function adminWithdraw(address to, uint256 a) external {
+        require(msg.sender == owner);
+        _doWithdraw(to, a);
+    }
+    function _doWithdraw(address to, uint256 a) internal { token.transfer(to, a); }
+}
+"""
+
+# The guard rail on the other side: a genuinely permissionless entrypoint that
+# delegates to an unguarded helper must still be reported, so the entrypoint
+# check must not blanket-suppress everything that delegates.
+OPEN_ENTRYPOINT_VIA_HELPER = """
+contract Vault is Pausable {
+    IERC20 token;
+    function deposit(uint256 a) external whenNotPaused {
+        token.safeTransferFrom(msg.sender, address(this), a);
+    }
+    function claim(address to, uint256 a) external { _doWithdraw(to, a); }
+    function _doWithdraw(address to, uint256 a) internal { token.safeTransfer(to, a); }
+}
+"""
+
+
+class TestPrivilegedEntrypoint:
+    def test_only_owner_entrypoint_delegating_the_transfer_is_silent(self):
+        # ``adminWithdraw`` is onlyOwner and only its helper moves value, so the
+        # old per-value-mover all(...) saw no auth check anywhere and flagged an
+        # admin rescue path as a permissionless drain. (#2652)
+        assert find_pause_coverage_issues(
+            [("T.sol", ADMIN_ENTRYPOINT_VIA_HELPER)]) == []
+
+    def test_inline_owner_check_on_the_entrypoint_is_silent(self):
+        # An inline ``require(msg.sender == owner)`` on the entrypoint is the
+        # same privilege claim as an ``only*`` modifier. (#2652)
+        assert find_pause_coverage_issues(
+            [("T.sol", ADMIN_ENTRYPOINT_INLINE_VIA_HELPER)]) == []
+
+    def test_open_entrypoint_delegating_the_transfer_is_still_flagged(self):
+        # Counterpart to the two above: crediting the entrypoint's auth check
+        # must not silence a permissionless entrypoint that delegates. (#2652)
+        issues = find_pause_coverage_issues(
+            [("T.sol", OPEN_ENTRYPOINT_VIA_HELPER)])
+        assert {i.shape for i in issues} == {"unpausable-value-path"}
+        assert "claim" in issues[0].rationale

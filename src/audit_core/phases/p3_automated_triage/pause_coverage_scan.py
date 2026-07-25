@@ -138,6 +138,10 @@ def _is_paused_guarded(f: _Func) -> bool:
     return bool(_PAUSE_MOD_RE.search(f.mods) or _PAUSE_BODY_RE.search(f.body))
 
 
+def _is_auth_guarded(f: _Func) -> bool:
+    return bool(_AUTH_MOD_RE.search(f.mods) or _AUTH_BODY_RE.search(f.body))
+
+
 def _call_chain(f: _Func, by_name: dict[str, list[_Func]]) -> list[_Func]:
     """``f`` plus every same-file function it transitively calls.
 
@@ -178,8 +182,18 @@ def _chain_paused_guarded(chain: list[_Func]) -> bool:
 
 
 def _chain_privileged(chain: list[_Func]) -> bool:
+    # Privilege is a property of the *entrypoint*, not of every value-mover it
+    # reaches: an ``onlyOwner`` external function that hands the transfer to an
+    # unguarded internal helper is still an admin path, and callers cannot reach
+    # the helper any other way. The old all()-over-value-movers shape looked
+    # only at the helper — so it reported the very delegation case
+    # ``_call_chain`` exists to see through as "permissionless". Keep the
+    # all(...) fallback for the reverse shape (bare entrypoint, auth check
+    # pushed down into the helper). (#2652)
+    if chain and _is_auth_guarded(chain[0]):
+        return True
     return all(
-        _AUTH_MOD_RE.search(g.mods) or _AUTH_BODY_RE.search(g.body)
+        _is_auth_guarded(g)
         for g in chain if _VALUE_MOVE_RE.search(g.body))
 
 

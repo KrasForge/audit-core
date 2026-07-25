@@ -222,6 +222,54 @@ contract LendingPeg is IStrategyManager {
 }
 """
 
+# #2808 — false positive: Lido's `WstETH.sol` is the wrapper that *defines* the
+# stETH conversion, not a dependent protocol valuing LST collateral. It reads
+# `stETH.getPooledEthByShares(...)` by construction and has no lending surface.
+WSTETH_WRAPPER = """
+contract WstETH is ERC20Permit {
+    IStETH public stETH;
+    function wrap(uint256 _stETHAmount) external returns (uint256) {
+        require(_stETHAmount > 0, "wstETH: can't wrap zero stETH");
+        uint256 wstETHAmount = stETH.getSharesByPooledEth(_stETHAmount);
+        _mint(msg.sender, wstETHAmount);
+        stETH.transferFrom(msg.sender, address(this), _stETHAmount);
+        return wstETHAmount;
+    }
+    function unwrap(uint256 _wstETHAmount) external returns (uint256) {
+        uint256 stETHAmount = stETH.getPooledEthByShares(_wstETHAmount);
+        _burn(msg.sender, _wstETHAmount);
+        stETH.transfer(msg.sender, stETHAmount);
+        return stETHAmount;
+    }
+    function stEthPerToken() external view returns (uint256) {
+        return stETH.getPooledEthByShares(1 ether);
+    }
+}
+"""
+
+# #2808 — a genuine consumer that never uses the word "collateral": a borrow
+# market valuing wstETH against debt must still fire.
+DEPEG_BORROW_CONTEXT = """
+contract BorrowMarket {
+    IWstETH wstETH;
+    mapping(address => uint256) public debt;
+    function borrow(address user, uint256 amount) external {
+        debt[user] += amount * wstETH.stEthPerToken() / 1e18;
+    }
+}
+"""
+
+# #2808 — a price-feed adapter publishes the LST rate onward to a lending
+# market; that is a valuation context, so the missing guard still fires.
+DEPEG_ORACLE_ADAPTER = """
+contract WstEthOracle {
+    IWstETH wstETH;
+    function latestAnswer() external view returns (uint256) {
+        return wstETH.stEthPerToken();
+    }
+}
+"""
+
 # #1893 — genuine inline bound guard (no min/maxRate names) still quiets.
 DEPEG_INLINE_BOUND = """
 contract LendingInlineBound is IStrategyManager {
@@ -327,6 +375,30 @@ def test_depeg_bare_peg_not_a_guard():
 
 def test_depeg_inline_bound_still_quiet():
     assert "collateral-depeg" not in _shapes(DEPEG_INLINE_BOUND)
+
+
+# ── #2808: collateral-depeg needs a consuming valuation context ────────
+
+
+def test_lst_wrapper_not_flagged_as_collateral_depeg():
+    # Lido's `WstETH.sol` reads `stETH.getPooledEthByShares(...)` because it
+    # *defines* the conversion; flagging it for a missing depeg guard sends the
+    # auditor to a file where such a guard is neither possible nor meaningful.
+    # (#2808)
+    assert _shapes(WSTETH_WRAPPER) == set()
+
+
+def test_depeg_fires_on_borrow_context_without_collateral_word():
+    # The context gate must not silence a real consumer: a borrow market that
+    # values wstETH against debt is exposed even though it never writes the
+    # word "collateral". (#2808)
+    assert "collateral-depeg" in _shapes(DEPEG_BORROW_CONTEXT)
+
+
+def test_depeg_fires_on_price_feed_adapter():
+    # An adapter that republishes the LST rate as a price feed is a valuation
+    # context, so an unguarded rate there is still reported. (#2808)
+    assert "collateral-depeg" in _shapes(DEPEG_ORACLE_ADAPTER)
 
 
 # ── fingerprint recognition (p1) ──────────────────────────────────────
