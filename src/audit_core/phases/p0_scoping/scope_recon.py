@@ -64,12 +64,17 @@ def detect_framework(repo: Path) -> str:
     return ""
 
 
+#: Directories to skip when walking for Cargo.toml. Shared by both walkers so
+#: they cannot disagree about what counts as vendored. (#3011)
+_CARGO_SKIP_DIRS = {"target", ".cargo", "node_modules", ".git", "vendor"}
+
+
 def _is_soroban_project(repo: Path) -> bool:
     """Return True when the repo (or a sub-crate) uses the soroban-sdk."""
     for cargo in repo.rglob("Cargo.toml"):
         # Skip vendored / dependency directories
         rel = str(cargo.relative_to(repo))
-        if _has_excluded_dir(rel, {"target", ".cargo", "node_modules"}):
+        if _has_excluded_dir(rel, _CARGO_SKIP_DIRS):
             continue
         try:
             text = cargo.read_text(errors="replace")
@@ -89,15 +94,59 @@ _NON_SOURCE_DIRS = {
 }
 
 
-def detect_solidity_files(repo: Path) -> list[str]:
-    """List in-scope .sol files under common source directories, relative to repo.
+#: Build output that is never in-scope source, on top of `_NON_SOURCE_DIRS`.
+_BUILD_OUTPUT_DIRS = {"out", "cache", "artifacts", "typechain", "typechain-types",
+                      "coverage", ".git", "broadcast"}
 
-    Excludes vendored deps (``lib/``) and test/mock/script directories.
+
+def _configured_source_dirs(repo: Path) -> list[str]:
+    """Source directories declared by foundry.toml / hardhat.config.*.
+
+    Only globbing four hard-coded top-level names meant a monorepo or any custom
+    layout produced ``inScope: []`` while the framework probe still succeeded —
+    so the caller believed recon had worked, and every downstream ``if in_scope:``
+    silently fell back to whole-repo behaviour. (#2687)
     """
-    source_dirs = ["src", "contracts", "solidity", "protocol"]
+    dirs: list[str] = []
+    toml = repo / "foundry.toml"
+    if toml.is_file():
+        try:
+            text = toml.read_text(errors="replace")
+        except OSError:
+            text = ""
+        for m in re.finditer(r'(?m)^\s*src\s*=\s*["\']([^"\']+)["\']', text):
+            dirs.append(m.group(1).strip("/"))
+    for ext in ("ts", "js", "cjs", "mjs"):
+        cfg = repo / f"hardhat.config.{ext}"
+        if not cfg.is_file():
+            continue
+        try:
+            text = cfg.read_text(errors="replace")
+        except OSError:
+            continue
+        for m in re.finditer(r"""sources\s*:\s*["'`]([^"'`]+)["'`]""", text):
+            dirs.append(m.group(1).lstrip("./").rstrip("/"))
+    return [d for d in dict.fromkeys(dirs) if d]
+
+
+def _excluded_sol(rel: str) -> bool:
+    parts = {p.lower() for p in Path(rel).parts}
+    return bool(parts & _NON_SOURCE_DIRS or parts & _BUILD_OUTPUT_DIRS)
+
+
+def select_solidity_files(repo: Path) -> tuple[list[str], list[str]]:
+    """``(in-scope .sol, excluded .sol)`` relative to *repo*.
+
+    Excludes vendored deps (``lib/``), test/mock/script directories and build
+    output. Both halves are returned so the exclusion decision can be recorded
+    in the artifact rather than discarded. (#2964)
+    """
+    source_dirs = [*_configured_source_dirs(repo),
+                   "src", "contracts", "solidity", "protocol"]
     files: list[str] = []
+    excluded: list[str] = []
     seen: set[str] = set()
-    for d in source_dirs:
+    for d in dict.fromkeys(source_dirs):
         src = repo / d
         if not src.is_dir():
             continue
@@ -106,31 +155,85 @@ def detect_solidity_files(repo: Path) -> list[str]:
                 rel = str(sol.relative_to(repo))
             except ValueError:
                 rel = sol.name
-            if {p.lower() for p in Path(rel).parts} & _NON_SOURCE_DIRS:
+            if rel in seen:
                 continue
-            if rel not in seen:
-                files.append(rel)
-                seen.add(rel)
-    return files
+            seen.add(rel)
+            (excluded if _excluded_sol(rel) else files).append(rel)
+
+    # Nothing under any configured or conventional directory: fall back to a
+    # whole-repo walk so a nested layout is still discovered rather than
+    # silently yielding an empty scope. (#2687)
+    if not files:
+        for sol in sorted(repo.rglob("*.sol")):
+            try:
+                rel = str(sol.relative_to(repo))
+            except ValueError:
+                continue
+            if rel in seen:
+                continue
+            seen.add(rel)
+            (excluded if _excluded_sol(rel) else files).append(rel)
+
+    return files, sorted(set(excluded) | _excluded_prefixes(repo))
 
 
-def detect_rust_source_files(repo: Path) -> list[str]:
-    """List .rs files under common source directories (excluding tests/target)."""
-    source_dirs = ["src", "contracts", "protocol"]
+def _excluded_prefixes(repo: Path) -> set[str]:
+    """Out-of-scope directory prefixes that exist in *repo*.
+
+    ``select_solidity_files`` only walks the source directories, so vendored
+    code that lives beside them (``lib/``, ``node_modules/``) is never even
+    enumerated — but p3's slither ``--filter-paths`` still needs it. Record the
+    prefixes that exist so the exclusion is expressed once, cheaply, and holds
+    for every file beneath them. (#2964)
+    """
+    out: set[str] = set()
+    for name in sorted(_NON_SOURCE_DIRS | _BUILD_OUTPUT_DIRS):
+        if name == ".git":
+            continue
+        if (repo / name).is_dir() and any((repo / name).rglob("*.sol")):
+            out.add(f"{name}/")
+    return out
+
+
+def detect_solidity_files(repo: Path) -> list[str]:
+    """List in-scope .sol files under common source directories, relative to repo."""
+    return select_solidity_files(repo)[0]
+
+
+#: Rust source layouts, aligned with p3 ``standard_static_analyzers._RS_SOURCE_DIRS``
+#: — the two modules used to disagree about where Rust contracts live, so a
+#: Soroban workspace laid out under ``crates/`` got ``inScope: []``. (#2707)
+_RS_SOURCE_DIRS = ("src", "contracts", "crates", "programs", "protocol")
+
+#: Widened to match the Solidity exclusions: ``src/mocks/*.rs`` used to be
+#: reported in scope for a Soroban target while ``src/mocks/*.sol`` was
+#: excluded for a Solidity one. (#2707)
+_RS_EXCLUDED_DIRS = {"target", "test", "tests", "mock", "mocks", "benches",
+                     "examples", "node_modules"}
+
+
+def select_rust_source_files(repo: Path) -> tuple[list[str], list[str]]:
+    """``(in-scope .rs, excluded .rs)`` relative to *repo*. (#2707, #2964)"""
     files: list[str] = []
+    excluded: list[str] = []
     seen: set[str] = set()
-    for d in source_dirs:
+    for d in _RS_SOURCE_DIRS:
         src = repo / d
         if not src.is_dir():
             continue
         for rs in sorted(src.rglob("*.rs")):
             rel = str(rs.relative_to(repo))
-            if _has_excluded_dir(rel, {"target", "test", "tests"}):
+            if rel in seen:
                 continue
-            if rel not in seen:
-                files.append(rel)
-                seen.add(rel)
-    return files
+            seen.add(rel)
+            (excluded if _has_excluded_dir(rel, _RS_EXCLUDED_DIRS)
+             else files).append(rel)
+    return files, sorted(excluded)
+
+
+def detect_rust_source_files(repo: Path) -> list[str]:
+    """List .rs files under common source directories (excluding tests/target)."""
+    return select_rust_source_files(repo)[0]
 
 
 def detect_dependencies_cargo(repo: Path) -> list[ScopeDependency]:
@@ -146,7 +249,11 @@ def detect_dependencies_cargo(repo: Path) -> list[ScopeDependency]:
     seen: set[str] = set()
     for cargo in repo.rglob("Cargo.toml"):
         rel = str(cargo.relative_to(repo))
-        if _has_excluded_dir(rel, {"target", ".cargo"}):
+        # Same exclusion set as `_is_soroban_project`'s identical walk: without
+        # `node_modules` a vendored `node_modules/@some/pkg/Cargo.toml` in a
+        # hybrid hardhat+Soroban repo contributed phantom first-party
+        # dependencies to scope.json, sbom.json and the client report. (#3011)
+        if _has_excluded_dir(rel, _CARGO_SKIP_DIRS):
             continue
         try:
             text = cargo.read_text(errors="replace")
@@ -189,16 +296,38 @@ def detect_dependencies_cargo(repo: Path) -> list[ScopeDependency]:
                 continue
             if not in_deps:
                 continue
-            m = re.match(r'^([\w-]+)\s*=', stripped)
+            # Accept Cargo's dotted-key workspace-inheritance form
+            # (`soroban-sdk.workspace = true`) — the dominant style in
+            # multi-crate Soroban repos, and previously dropped entirely because
+            # the regex required `=` immediately after the crate name, so the
+            # artifact reported a Soroban target with no soroban-sdk. (#2961)
+            m = re.match(r"^([\w-]+)(?:\.[\w-]+)*\s*=", stripped)
             if m:
                 name = m.group(1)
                 if name not in seen:
-                    # Extract version if simple string value
-                    vm = re.search(r'"([^"]+)"', stripped)
-                    ver = vm.group(1) if vm else ""
-                    deps.append(ScopeDependency(name=name, version=ver, type="cargo"))
+                    deps.append(ScopeDependency(
+                        name=name, version=_cargo_inline_version(stripped),
+                        type="cargo",
+                    ))
                     seen.add(name)
     return deps
+
+
+def _cargo_inline_version(stripped: str) -> str:
+    """The version of an inline cargo entry — never a git URL or a local path.
+
+    Taking "the first quoted string on the line" recorded
+    ``version='https://github.com/serde-rs/serde'`` for a git dependency and
+    ``version='../local'`` for a path one, both rendered verbatim in the
+    outward-facing scope.md dependency table (and the path leaks the local
+    filesystem layout). The sub-table branch above already only lifts a literal
+    ``version = "…"``; these two paths now agree. (#3005)
+    """
+    vm = re.search(r'version\s*=\s*"([^"]+)"', stripped)
+    if vm:
+        return vm.group(1)
+    scalar = re.match(r'^[\w.-]+\s*=\s*"([^"]+)"\s*$', stripped)
+    return scalar.group(1) if scalar else ""
 
 
 def detect_dependencies_foundry(repo: Path) -> list[ScopeDependency]:
@@ -277,6 +406,13 @@ _AUDIT_DIR_NAMES = (
     "security", "reports",
 )
 
+#: Directories whose name alone establishes that their contents are audit
+#: reports. Everything else in `_AUDIT_DIR_NAMES` is generic enough to hold
+#: ordinary docs or build output, so it needs the filename filter too. (#2702)
+_STRICT_AUDIT_DIRS = frozenset({
+    "audits", "audit", "audit-reports", "security-audits",
+})
+
 _AUDIT_FILE_PATTERNS = re.compile(
     r"audit|security.review|security.assessment|pentest",
     re.IGNORECASE,
@@ -302,9 +438,25 @@ _AUDITOR_HINTS = {
 }
 
 # Date patterns in filenames: 2024-01, 2024_01, 202401, Jan-2024, etc.
+#
+# The second alternative used to be `(\w{3,9})[_-](20\d{2})` — any 3-9 word
+# characters, not a month — and being leftmost-matching it also SHADOWED the
+# correct numeric parse: `audit-2024-01.pdf` came out as "2024-audit",
+# `trailofbits-2023-final.pdf` as "2023-ailofbits". `_render_scope` prints the
+# value verbatim in the client-facing "Previous Audits" table, so the
+# deliverable shipped fabricated dates. (#2681)
+_MONTHS = {
+    "jan": "01", "feb": "02", "mar": "03", "apr": "04", "may": "05",
+    "jun": "06", "jul": "07", "aug": "08", "sep": "09", "oct": "10",
+    "nov": "11", "dec": "12",
+}
 _DATE_IN_FILENAME = re.compile(
-    r"(20\d{2})[_-]?(\d{2})"
-    r"|(\w{3,9})[_-](20\d{2})",
+    r"(20\d{2})[_-]?(0[1-9]|1[0-2])(?![\d])"
+    r"|\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\w*[_-](20\d{2})"
+    # Year alone, when no month can be established: honest and still useful,
+    # where the old regex would have fabricated "2024-spearbit".
+    r"|\b(20\d{2})\b",
+    re.IGNORECASE,
 )
 
 
@@ -334,26 +486,34 @@ def detect_previous_audits(repo: Path) -> list[PreviousAuditEntry]:
     entries: list[PreviousAuditEntry] = []
     seen_paths: set[str] = set()
 
-    # Look in known audit directories
+    # Look in known audit directories. A file under an UNAMBIGUOUS audit
+    # directory is accepted on its name alone; under a generic one
+    # (`security/`, `reports/`) it must also look like an audit report — without
+    # that filter a design doc (`docs/security/threat-model.md`) and build
+    # output (`reports/coverage.html`) were reported as prior audits, with empty
+    # auditor/date, straight into the client-facing scope.md. The top-level
+    # branch below always applied the filter, so it was clearly intended. (#2702)
     candidates: list[Path] = []
     for dirname in _AUDIT_DIR_NAMES:
-        audit_dir = repo / dirname
-        if audit_dir.is_dir():
-            for f in audit_dir.rglob("*"):
-                if f.is_file() and f.suffix.lower() in _AUDIT_EXTENSIONS:
-                    candidates.append(f)
-        # Also check docs/<dirname>
-        docs_audit = repo / "docs" / dirname
-        if docs_audit.is_dir():
-            for f in docs_audit.rglob("*"):
-                if f.is_file() and f.suffix.lower() in _AUDIT_EXTENSIONS:
+        strict = dirname in _STRICT_AUDIT_DIRS
+        for base in (repo / dirname, repo / "docs" / dirname):
+            if not base.is_dir():
+                continue
+            for f in base.rglob("*"):
+                if not (f.is_file() and f.suffix.lower() in _AUDIT_EXTENSIONS):
+                    continue
+                if strict or _AUDIT_FILE_PATTERNS.search(f.stem):
                     candidates.append(f)
 
-    # Also check top-level files matching audit patterns
-    for f in repo.iterdir():
-        if f.is_file() and f.suffix.lower() in _AUDIT_EXTENSIONS:
-            if _AUDIT_FILE_PATTERNS.search(f.stem):
-                candidates.append(f)
+    # Also check top-level files matching audit patterns. Guarded like every
+    # other detector in this module: `run_scope_recon` used to raise
+    # FileNotFoundError here on a non-existent repo path, because the MCP tool —
+    # unlike the CLI — never validates it. (#2997)
+    if repo.is_dir():
+        for f in sorted(repo.iterdir()):
+            if f.is_file() and f.suffix.lower() in _AUDIT_EXTENSIONS:
+                if _AUDIT_FILE_PATTERNS.search(f.stem):
+                    candidates.append(f)
 
     for f in candidates:
         try:
@@ -380,7 +540,9 @@ def detect_previous_audits(repo: Path) -> list[PreviousAuditEntry]:
             if dm.group(1):
                 date = f"{dm.group(1)}-{dm.group(2)}"
             elif dm.group(3):
-                date = f"{dm.group(4)}-{dm.group(3)}"
+                date = f"{dm.group(4)}-{_MONTHS[dm.group(3).lower()]}"
+            elif dm.group(5):
+                date = dm.group(5)
 
         entries.append(PreviousAuditEntry(
             auditor=auditor,
@@ -398,13 +560,21 @@ _KNOWN_ISSUE_FILES = (
     "bot-report.md", "bot_report.md",
 )
 
+# Conventional finding labels only. `[HMLQI]\w*-\d+` let `[HMLQI]` match the
+# leading letter of an ordinary word and `\w*` swallow the rest, so the heading
+# `## Modifications-2024 to the vault` and the bullet `- Issue-1234 was already
+# reported upstream` became acknowledged findings with fabricated IDs and
+# severities — and a genuine medium the auditor later files can then be
+# dismissed as pre-known. (#3008)
+_FINDING_ID = r"(?:[HMLQI]|GAS|NC|QA)-\d{1,3}"
+
 _KNOWN_ISSUE_HEADING = re.compile(
-    r"^#{1,3}\s+\[?([HMLQI]\w*-\d+)\]?\s*[-:—]?\s*(.+)",
+    rf"^#{{1,3}}\s+\[?({_FINDING_ID})\]?(?![\w-])\s*[-:—]?\s*(.+)",
     re.MULTILINE,
 )
 
 _KNOWN_ISSUE_BULLET = re.compile(
-    r"^\s*[-*]\s+\*?\*?\[?([HMLQI]\w*-\d+)\]?\*?\*?\s*[-:—]?\s*(.+)",
+    rf"^\s*[-*]\s+\*?\*?\[?({_FINDING_ID})\]?(?![\w-])\*?\*?\s*[-:—]?\s*(.+)",
     re.MULTILINE,
 )
 
@@ -548,13 +718,21 @@ def run_scope_recon(
     # ── in-scope files ──────────────────────────────────────────────────
     framework = scope.target.framework
     if framework == "soroban":
-        rs_files = detect_rust_source_files(repo)
-        scope.inScope = rs_files
-        _log(f"found {len(rs_files)} Rust/Soroban files in scope")
+        in_files, excluded = select_rust_source_files(repo)
+        scope.inScope = in_files
+        _log(f"found {len(in_files)} Rust/Soroban files in scope")
     else:
-        sol_files = detect_solidity_files(repo)
-        scope.inScope = sol_files
-        _log(f"found {len(sol_files)} Solidity files in scope")
+        in_files, excluded = select_solidity_files(repo)
+        scope.inScope = in_files
+        _log(f"found {len(in_files)} Solidity files in scope")
+    # Record the exclusion decision instead of discarding it: p3
+    # `standard_static_analyzers._build_filter_paths` reads `outOfScope` to build
+    # slither's `--filter-paths`, so an empty list meant triage reported findings
+    # inside vendored OpenZeppelin and mock contracts that Phase 0 had already
+    # ruled out. (#2964)
+    scope.outOfScope = excluded
+    if excluded:
+        _log(f"{len(excluded)} file(s) recorded out of scope")
 
     # ── dependencies ────────────────────────────────────────────────────
     if framework == "soroban":
@@ -604,9 +782,16 @@ def _merge_prior_source(scope: ScopeArtefact, output_dir: Path | None) -> None:
     prior_path = output_dir / "scope.json"
     if not prior_path.is_file():
         return
+    # `errors="replace"` + a `ValueError` catch, mirroring
+    # `detect_dependencies_npm` (#1748): `UnicodeDecodeError` is a `ValueError`,
+    # neither a `json.JSONDecodeError` nor an `OSError`, so a single non-UTF-8
+    # byte in a hand-edited scope.json (an accented competition URL, say) escaped
+    # the guard and aborted the whole of Phase 0.1 *after* all the recon work,
+    # writing no scope.json at all — contradicting this function's own
+    # "a malformed file is a no-op" promise. (#2692)
     try:
-        prior = json.loads(prior_path.read_text())
-    except (json.JSONDecodeError, OSError):
+        prior = json.loads(prior_path.read_text(encoding="utf-8", errors="replace"))
+    except (json.JSONDecodeError, OSError, ValueError):
         return
     src = prior.get("source") if isinstance(prior, dict) else None
     if not isinstance(src, dict):
@@ -631,8 +816,17 @@ def _merge_prior_source(scope: ScopeArtefact, output_dir: Path | None) -> None:
 
 
 def _detect_upgrade_model(repo: Path) -> str:
-    """Detect upgrade patterns from source files."""
-    source_dirs = ["src", "contracts", "solidity", "protocol"]
+    """Detect upgrade patterns from source files.
+
+    Deterministic and complete. Iterating an unsorted ``rglob`` and returning on
+    the first hit made the answer depend on ``os.scandir`` order: a repo with a
+    Diamond facet and a UUPS satellite — a very common layout — returned
+    "Diamond" or "UUPS" roughly half the time each, so the same checkout
+    produced a different scope.json on a different machine and the
+    upgradeability review lane, p3 `proxy_scan` gating and the client report's
+    "Upgrade Model" line all ran off a coin flip. Every matched model is now
+    collected and reported in a fixed order. (#3001)
+    """
     patterns = {
         "UUPS": re.compile(r"UUPSUpgradeable|_authorizeUpgrade", re.IGNORECASE),
         "TransparentProxy": re.compile(
@@ -644,25 +838,21 @@ def _detect_upgrade_model(repo: Path) -> str:
     # Scan every existing source dir — a mixed Hardhat+Foundry repo keeps
     # contracts under both src/ and contracts/, so stopping after the first
     # would miss upgrade patterns living in the other. (#894)
-    for d in source_dirs:
-        src = repo / d
-        if not src.is_dir():
+    # Drive off the same in-scope selection as `scope.inScope`, so a monorepo or
+    # a custom `foundry.toml` `src` layout is covered here too — the two used to
+    # disagree, leaving `upgradeModel` empty for exactly the repos whose
+    # contracts the hard-coded directory list could not find. Selection already
+    # excludes vendored deps and test/mock/script dirs, so a proxy pattern in an
+    # out-of-scope file still cannot yield a false upgradeModel. (#2687, #3001)
+    found: set[str] = set()
+    for rel in select_solidity_files(repo)[0]:
+        try:
+            text = (repo / rel).read_text(errors="replace")
+        except OSError:
             continue
-        for sol in src.rglob("*.sol"):
-            # Skip vendored deps (lib/) and test/mock/script dirs, mirroring
-            # detect_solidity_files — a proxy pattern in an out-of-scope file
-            # must not yield a false upgradeModel.
-            try:
-                rel = str(sol.relative_to(repo))
-            except ValueError:
-                rel = sol.name
-            if {p.lower() for p in Path(rel).parts} & _NON_SOURCE_DIRS:
-                continue
-            try:
-                text = sol.read_text(errors="replace")
-            except OSError:
-                continue
-            for model_name, pat in patterns.items():
-                if pat.search(text):
-                    return model_name
-    return ""
+        for model_name, pat in patterns.items():
+            if pat.search(text):
+                found.add(model_name)
+    # Fixed order, so the value is a property of the code and not of the
+    # filesystem; a repo with several proxy families keeps all of them.
+    return ", ".join(m for m in patterns if m in found)
