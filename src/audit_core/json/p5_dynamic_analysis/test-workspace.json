@@ -8,7 +8,16 @@
       "status": "generated"
     }
   ],
-  "fuzzCampaigns": [],
+  "fuzzCampaigns": [
+    {
+      "tool": "",
+      "config": {},
+      "targets": [],
+      "status": "configured | not-configured",
+      "resultsPath": "",
+      "skippedReason": ""
+    }
+  ],
   "adversarialMocks": [],
   "triagedInvariants": [],
   "invariantHarnesses": [],

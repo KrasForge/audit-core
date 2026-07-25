@@ -2673,8 +2673,14 @@ class FuzzCampaign:
     tool: str = ""
     config: dict = field(default_factory=dict)
     targets: list[str] = field(default_factory=list)
+    #: configured = a real campaign for an installed tool; not-configured = the
+    #: placeholder recorded when no fuzzer could be configured. The placeholder
+    #: used to claim ``configured``, so ``--skip-tools`` on a machine with every
+    #: fuzzer installed wrote a "configured" Foundry campaign. (#2284)
     status: str = "configured"
     resultsPath: str = ""
+    #: Why no real campaign was configured. Empty for a real one. (#2284)
+    skippedReason: str = ""
 
 
 @dataclass

@@ -33,7 +33,7 @@ from audit_core.models import (
 from audit_core.phases.p4_manual_review.automated_review_prep import (
     _resolve_is_soroban,
 )
-from audit_core.runner import log, run, save_raw, which
+from audit_core.runner import log, save_raw, which
 
 PHASE = "5B"
 
@@ -114,6 +114,7 @@ _HANDLER_TEMPLATE = textwrap.dedent("""\
         uint256 public ghost_sumDeposits;
         uint256 public ghost_sumWithdrawals;
 
+    {structs}
     {handlers}
     {invariant_checks}
     }}
@@ -249,6 +250,68 @@ def _needs_data_location(abi_type: str) -> bool:
     return bool(t.startswith("tuple"))  # unresolved tuple/struct
 
 
+def _tuple_struct_name(entry: dict) -> str:
+    """The struct name for a tuple ABI entry, from ``internalType``. (#2286)"""
+    m = re.match(r"struct\s+([\w.]+)", entry.get("internalType", "") or "")
+    return m.group(1).split(".")[-1] if m else ""
+
+
+def _collect_tuple_structs(
+    inputs: list, into: dict[str, list[tuple[str, str]]] | None = None,
+) -> dict[str, list[tuple[str, str]]]:
+    """``{StructName: [(solidity type, member name), …]}`` for every tuple param.
+
+    ``_sol_param`` rewrote a tuple to the bare struct name from ``internalType``
+    and dropped the contract qualifier, but the generated Handler imports only
+    forge-std — so the name was undeclared and the scaffold failed to compile
+    with ``DeclarationError: Identifier not found or not unique``. The ABI
+    carries the members under ``components``, so the struct can simply be
+    *declared* in the handler, which also makes the scaffold standalone rather
+    than dependent on an import path we do not know. Recurses into nested
+    tuples. (#2286)
+    """
+    structs: dict[str, list[tuple[str, str]]] = {} if into is None else into
+    for entry in inputs or []:
+        if not isinstance(entry, dict):
+            continue
+        abi_type = (entry.get("type") or "").strip()
+        if not abi_type.startswith("tuple"):
+            continue
+        name = _tuple_struct_name(entry)
+        components = entry.get("components") or []
+        _collect_tuple_structs(components, structs)
+        if not name or name in structs:
+            continue
+        members: list[tuple[str, str]] = []
+        for i, c in enumerate(components):
+            if not isinstance(c, dict):
+                continue
+            ctype = (c.get("type") or "uint256").strip()
+            if ctype.startswith("tuple"):
+                nested = _tuple_struct_name(c)
+                ctype = (nested + ctype[len("tuple"):]) if nested else ctype
+            members.append((ctype, _safe_ident(c.get("name", "") or f"f{i}")))
+        structs[name] = members
+    return structs
+
+
+def _struct_declarations(structs: dict[str, list[tuple[str, str]]]) -> str:
+    """Solidity ``struct`` declarations for the handler's tuple params. (#2286)"""
+    if not structs:
+        return ""
+    out = ["    // ── Struct types used by the handler parameters below ──",
+           "    // Declared here (from the ABI's `components`) because the",
+           "    // scaffold imports only forge-std, so the target's own struct",
+           "    // definitions are not in scope. (#2286)"]
+    for name in sorted(structs):
+        members = structs[name]
+        out.append(f"    struct {name} {{")
+        out += [f"        {mtype} {mname};" for mtype, mname in members] or [
+            "        uint256 _placeholder; // ABI carried no components"]
+        out.append("    }")
+    return "\n".join(out) + "\n"
+
+
 def generate_handler_scaffold(
     contract_name: str,
     abi: list[dict],
@@ -257,10 +320,12 @@ def generate_handler_scaffold(
     """Generate a Solidity handler scaffold for a single contract."""
     funcs = _extract_functions_from_abi(abi)
     handler_blocks = []
+    structs: dict[str, list[tuple[str, str]]] = {}
     for fn in funcs:
         fn_name = _safe_ident(fn.get("name", "unknown"))
         fn_sig = _one_line(_build_fn_sig(fn))
         inputs = fn.get("inputs") or []
+        _collect_tuple_structs(inputs, structs)
         params = ", ".join(_sol_param(inp, i) for i, inp in enumerate(inputs))
         handler_blocks.append(
             _HANDLER_FN_TEMPLATE.format(fn_name=fn_name, fn_sig=fn_sig, params=params)
@@ -279,6 +344,7 @@ def generate_handler_scaffold(
     return _HANDLER_TEMPLATE.format(
         contract=contract_name,
         safe_name=safe_name,
+        structs=_struct_declarations(structs),
         handlers="\n".join(handler_blocks),
         invariant_checks="\n".join(inv_blocks),
     )
@@ -488,15 +554,19 @@ def run_handler_scaffolding(
             )
         )
 
-    # Try external tools if available
+    # Neither tool is integrated: the fuzz-utils branch logged "running
+    # fuzz-utils for additional harness generation" but executed
+    # `fuzz-utils --help` and saved the help screen to raw/, and the
+    # slither-prop branch only logged. No additional harness was ever produced,
+    # so both appeared wired while doing nothing. Record their presence honestly
+    # instead of faking a run. (#2329)
     if not skip_tools:
-        if which("fuzz-utils"):
-            _log("running fuzz-utils for additional harness generation")
-            result = run(["fuzz-utils", "--help"], cwd=repo, timeout=30)
-            save_raw(output_dir, "fuzz-utils-check", result.stdout or "")
-
-        if which("slither-prop"):
-            _log("slither-prop available for property stub generation")
+        for tool in ("fuzz-utils", "slither-prop"):
+            if which(tool):
+                _log(
+                    f"{tool} is installed but not integrated by audit-core — "
+                    f"run it by hand for additional harness/property generation"
+                )
 
     _log(f"generated {len(scaffolds)} handler scaffolds")
     return scaffolds
@@ -832,18 +902,29 @@ def configure_fuzz_campaigns(
             )
         )
 
-    # If no tools found, create a placeholder campaign for documentation
+    # No campaign could be configured. The placeholder used to claim
+    # `status: "configured"` with no reason (the model had no such field) and
+    # log "no fuzz tools on PATH" — untrue under `--skip-tools`, where every
+    # branch above is gated on `not skip_tools and which(...)`. A reviewer
+    # reconciling the phase-5 checklist saw a configured Foundry campaign with
+    # no indication that tools had been deliberately skipped. (#2284)
     if not campaigns:
+        reason = (
+            "skipped (--skip-tools): no fuzzer was invoked or configured"
+            if skip_tools else
+            "no fuzz tool on PATH (echidna / medusa / forge)"
+        )
         campaigns.append(
             FuzzCampaign(
                 tool="foundry",
                 config=inferred,
                 targets=targets,
-                status="configured",
+                status="not-configured",
                 resultsPath="",
+                skippedReason=reason,
             )
         )
-        _log("no fuzz tools on PATH; created placeholder campaign config")
+        _log(f"no fuzz campaign configured — {reason}")
 
     _log(f"configured {len(campaigns)} fuzz campaigns")
     return campaigns
@@ -901,6 +982,12 @@ _MOCK_TEMPLATES: dict[str, str] = {
         pragma solidity ^0.8.0;
 
         /// @notice ERC-20 that rebases balances (e.g. stETH-style)
+        /// The mock had no constructor and no mint, so totalShares /
+        /// totalPooledEther stayed 0 forever: `transfer` divided by zero and
+        /// reverted with Panic(0x12) on first use, and after a `rebase()` it
+        /// moved 0 shares while returning true. The rebasing weirdness it exists
+        /// to model was unreachable either way. It now mints 1:1 at deploy (and
+        /// via `mint`), and `rebase` refuses to strand the supply. (#2285)
         contract RebasingToken {{
             string public name = "Rebasing";
             string public symbol = "REB";
@@ -911,19 +998,43 @@ _MOCK_TEMPLATES: dict[str, str] = {
             mapping(address => uint256) public shares;
             mapping(address => mapping(address => uint256)) public allowance;
 
-            function balanceOf(address account) external view returns (uint256) {{
+            constructor(uint256 _supply) {{
+                mint(msg.sender, _supply);
+            }}
+
+            /// Mints 1 share per unit of pooled ether, so the initial rate is 1:1.
+            function mint(address to, uint256 amount) public {{
+                require(amount > 0, "RebasingToken: zero mint");
+                uint256 newShares = totalPooledEther == 0
+                    ? amount
+                    : amount * totalShares / totalPooledEther;
+                shares[to] += newShares;
+                totalShares += newShares;
+                totalPooledEther += amount;
+            }}
+
+            function totalSupply() external view returns (uint256) {{
+                return totalPooledEther;
+            }}
+
+            function balanceOf(address account) public view returns (uint256) {{
                 if (totalShares == 0) return 0;
                 return shares[account] * totalPooledEther / totalShares;
             }}
 
             function transfer(address to, uint256 amount) external returns (bool) {{
+                require(totalPooledEther > 0, "RebasingToken: not funded — mint first");
                 uint256 sharesToTransfer = amount * totalShares / totalPooledEther;
                 shares[msg.sender] -= sharesToTransfer;
                 shares[to] += sharesToTransfer;
                 return true;
             }}
 
+            /// Rebase up or down. Refuses to zero the pool, which would make every
+            /// later transfer divide by zero again.
             function rebase(uint256 newTotalPooled) external {{
+                require(newTotalPooled > 0, "RebasingToken: pool cannot rebase to zero");
+                require(totalShares > 0, "RebasingToken: nothing minted to rebase");
                 totalPooledEther = newTotalPooled;
             }}
 
@@ -1018,9 +1129,19 @@ _MOCK_TEMPLATES: dict[str, str] = {
                 roundId++;
             }}
 
+            /// Report a price last updated *_staleness* seconds ago.
+            /// `block.timestamp - _staleness` underflows (Panic 0x11) whenever
+            /// the staleness exceeds the current timestamp — and Foundry's
+            /// default block_timestamp is 1, so `stalePrice(2000e8, 2 hours)`
+            /// reverted at the mock instead of exercising the protocol's
+            /// staleness check (a reviewer could even read that revert as the
+            /// protocol correctly rejecting a stale price). Clamp at 0, which is
+            /// maximally stale. (#2289)
             function stalePrice(int256 _price, uint256 _staleness) external {{
                 price = _price;
-                updatedAt = block.timestamp - _staleness;
+                updatedAt = _staleness >= block.timestamp
+                    ? 0
+                    : block.timestamp - _staleness;
                 roundId++;
             }}
 
@@ -1089,8 +1210,28 @@ _SOROBAN_MOCK_TEMPLATES: dict[str, str] = {
 
         #[contractimpl]
         impl MockSep41Token {{
-            pub fn initialize(env: Env, initial_supply: i128) {{
+            /// `initialize` only wrote TotalSupply and never credited a balance,
+            /// and nothing else created one, so `balance()` was 0 for every
+            /// address and `transfer`'s `assert!(from_bal >= amount)` panicked
+            /// for any non-zero amount — the adversarial fee-on-transfer path
+            /// the mock exists to exercise was unreachable. Credit the admin.
+            /// (#2328)
+            pub fn initialize(env: Env, admin: Address, initial_supply: i128) {{
                 env.storage().persistent().set(&DataKey::TotalSupply, &initial_supply);
+                env.storage().persistent().set(&DataKey::Balance(admin), &initial_supply);
+            }}
+
+            /// Credit an address directly, for tests that need more than the
+            /// initial supply in one place.
+            pub fn mint(env: Env, to: Address, amount: i128) {{
+                let total: i128 = env
+                    .storage()
+                    .persistent()
+                    .get(&DataKey::TotalSupply)
+                    .unwrap_or(0);
+                env.storage().persistent().set(&DataKey::TotalSupply, &(total + amount));
+                let bal: i128 = Self::balance(env.clone(), to.clone());
+                env.storage().persistent().set(&DataKey::Balance(to), &(bal + amount));
             }}
 
             pub fn balance(env: Env, addr: Address) -> i128 {{
@@ -1195,8 +1336,21 @@ def _detect_soroban_relevant_mocks(fingerprint: dict) -> list[str]:
     return relevant
 
 
-def _detect_relevant_mocks(fingerprint: dict) -> list[str]:
-    """Determine which adversarial mocks are relevant based on fingerprint."""
+def _detect_relevant_mocks(
+    fingerprint: dict, value_flow: dict | None = None,
+) -> list[str]:
+    """Which adversarial mocks the target's surface calls for.
+
+    ``tokenSurface`` is a field of ``ValueFlow`` (``value-flow.json``), not
+    ``Fingerprint`` — and ``run_semi_automated_testing`` never received
+    value-flow at all, so the erc20s / feeOnTransfer / nativeEth branch was
+    permanently dead. That mattered most for ``reverting-recipient``, which only
+    triggers on transfer/ETH/native: dependency ``type`` values are
+    oracle/dex/lending/proxy/… and ``ercsDetected`` values are ERC-20/ERC-721/…,
+    so the push-payment DoS mock was never generated for any target. Same
+    wrong-artefact class as #1119/#1127/#1114. The fingerprint is still read as
+    a fallback for a caller that embeds the surface there. (#2287)
+    """
     relevant: list[str] = []
 
     # Collect dependency types/names
@@ -1210,14 +1364,20 @@ def _detect_relevant_mocks(fingerprint: dict) -> list[str]:
     for erc in fingerprint.get("ercsDetected") or []:
         dep_signals.add(erc.lower())
 
-    # Check token surface from value flow if embedded
-    token_surface = fingerprint.get("tokenSurface") or {}
+    # Token surface: value-flow.json first, then the (legacy) embedded copy.
+    token_surface = (value_flow or {}).get("tokenSurface")
+    if not isinstance(token_surface, dict) or not token_surface:
+        token_surface = fingerprint.get("tokenSurface") or {}
     if token_surface.get("erc20s"):
         dep_signals.add("erc20")
     if token_surface.get("feeOnTransfer"):
         dep_signals.add("erc20")
     if token_surface.get("nativeEth"):
         dep_signals.add("native")
+    # A protocol that pushes ETH is the reverting-recipient mock's whole reason
+    # to exist; `payable`/ETH-handling signals reach it here too. (#2287)
+    if token_surface.get("nativeEth") or (value_flow or {}).get("ethHandling"):
+        dep_signals.add("eth")
 
     for mock_type, keywords in _MOCK_TRIGGERS:
         for kw in keywords:
@@ -1249,11 +1409,14 @@ def generate_adversarial_mocks(
     output_dir: Path | None = None,
     environment: dict | None = None,
     scope: dict | None = None,
+    value_flow: dict | None = None,
 ) -> list[AdversarialMock]:
     """5B.3 — Generate adversarial mock contracts based on fingerprint.
 
     The Soroban/EVM choice is resolved from ``environment``/``scope`` (where the
-    framework actually lives), falling back to ``fingerprint``.
+    framework actually lives), falling back to ``fingerprint``. *value_flow* is
+    ``value-flow.json``, which is where ``tokenSurface`` actually lives — without
+    it the reverting-recipient (push-payment DoS) mock can never fire. (#2287)
     """
     fp = fingerprint or {}
     is_soroban = _resolve_is_soroban(fingerprint, environment, scope)
@@ -1298,7 +1461,7 @@ def generate_adversarial_mocks(
         _log(f"generated {len(mocks)} Soroban adversarial mocks")
         return mocks
 
-    relevant = _detect_relevant_mocks(fp)
+    relevant = _detect_relevant_mocks(fp, value_flow)
 
     for mock_type in relevant:
         template = _MOCK_TEMPLATES.get(mock_type, "")
@@ -1651,8 +1814,16 @@ def aggregate_results(
                 key = _invariant_match_key(r.property)
                 if key and r.result != "inconclusive":
                     tested_keys.add(key)
-                pct = _parse_coverage_pct(getattr(r, "coverage", "") or "")
-                if pct is not None:
+                # The #1810 percentage guard was applied only inside
+                # `_baseline_coverage_pct`, never on the run side, so a
+                # `SuiteRun.coverage` string embedding a *count*
+                # (`"1523 lines"`) became the `after` value and coverageDelta
+                # read `{"before": 85.0, "after": 1523.0, "delta": 1438.0}` —
+                # the report claimed the campaign added 1438 percentage points.
+                # (#2288)
+                raw_cov = getattr(r, "coverage", "") or ""
+                pct = _parse_coverage_pct(raw_cov)
+                if pct is not None and _is_percentage(raw_cov, pct):
                     run_coverages.append(pct)
 
     agg["testedInvariants"] = len(tested_keys)
@@ -1723,6 +1894,7 @@ def run_semi_automated_testing(
     environment: dict | None = None,
     scope: dict | None = None,
     suspicious_sites: dict | None = None,
+    value_flow: dict | None = None,
 ) -> SuiteWorkspace:
     """Phase 5B orchestrator — run all semi-automated testing modules.
 
@@ -1730,6 +1902,9 @@ def run_semi_automated_testing(
     top-risk contracts and async boundaries come from ``attack_surface``.
     ``suspicious_sites`` (Phase 4 ``suspicious-sites.json``) feeds the 5B.2 fuzz
     campaigns as additional targets, wiring the S4_2 → S5 edge. (#1257)
+    ``value_flow`` (``value-flow.json``) carries ``tokenSurface``, which selects
+    the token/ETH adversarial mocks — it was never threaded in, so that whole
+    branch was dead. (#2287)
     """
     _log("starting semi-automated testing")
 
@@ -1773,6 +1948,7 @@ def run_semi_automated_testing(
         output_dir=output_dir,
         environment=environment,
         scope=scope,
+        value_flow=value_flow,
     )
 
     # 5B.4

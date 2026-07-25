@@ -2912,6 +2912,8 @@ async def test_workspace(
         attack_surface=atk or None,
         environment=env or None,
         scope=scope or None,
+        # tokenSurface lives on value-flow.json, not the fingerprint. (#2287)
+        value_flow=_upstream(o, "p1_fingerprinting", "value-flow.json") or None,
     )
     return await _write_and_return(p5 / "test-workspace.json", result.to_dict(), ctx)
 

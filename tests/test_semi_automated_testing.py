@@ -7,6 +7,7 @@ import subprocess
 from pathlib import Path
 from unittest.mock import patch
 
+import audit_core.phases.p5_dynamic_analysis.semi_automated_testing as sat
 from audit_core.models import HandlerScaffold
 from audit_core.phases.p5_dynamic_analysis.semi_automated_testing import (
     _DEFAULT_MEDUSA_CONFIG,
@@ -330,10 +331,15 @@ class TestConfigureFuzzCampaigns:
         result = configure_fuzz_campaigns(
             tmp_path, {}, scaffolds, output_dir=tmp_path, skip_tools=True,
         )
-        # skip_tools=True means no which() calls, falls through to placeholder
+        # skip_tools=True means no which() calls, falls through to placeholder.
+        # The placeholder used to claim `configured` with no reason, so
+        # `--skip-tools` on a machine with every fuzzer installed wrote a
+        # "configured" Foundry campaign and logged the untrue "no fuzz tools on
+        # PATH". (#2284)
         assert len(result) == 1
         assert result[0].tool == "foundry"
-        assert result[0].status == "configured"
+        assert result[0].status == "not-configured"
+        assert "skip-tools" in result[0].skippedReason
 
     @patch("audit_core.phases.p5_dynamic_analysis.semi_automated_testing.which")
     def test_echidna_available(self, mock_which, tmp_path):
@@ -1359,3 +1365,156 @@ class TestIssue1810Regressions:
         assert len(names) == 2
         assert len(set(names)) == 2  # distinct filenames, no collision
         assert len(list((tmp_path / "handlers").glob("*.t.sol"))) == 2  # no overwrite
+
+
+# ── Phase 5 review: 5B workspace regressions ─────────────────────────────
+
+
+class TestPlaceholderCampaignIsHonest2284:
+    def test_no_tool_on_path_says_so(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(sat, "which", lambda _n: False)
+        result = sat.configure_fuzz_campaigns(
+            tmp_path, {}, [HandlerScaffold(contract="Vault")], output_dir=tmp_path)
+        assert result[0].status == "not-configured"
+        assert "PATH" in result[0].skippedReason
+
+
+class TestTupleParamsAreDeclared2286:
+    def test_struct_is_declared_from_abi_components(self):
+        # `_sol_param` rewrote a tuple to the bare struct name and dropped the
+        # contract qualifier, but the handler imports only forge-std, so the name
+        # was undeclared: `DeclarationError: Identifier not found or not unique`.
+        # (#2286)
+        abi = [{
+            "type": "function", "name": "submit", "stateMutability": "nonpayable",
+            "inputs": [{
+                "name": "order", "type": "tuple",
+                "internalType": "struct Book.Order",
+                "components": [
+                    {"name": "maker", "type": "address"},
+                    {"name": "price", "type": "uint256"},
+                ],
+            }],
+        }]
+        code = sat.generate_handler_scaffold("Vault", abi, [])
+        assert "struct Order {" in code
+        assert "address maker;" in code
+        assert "uint256 price;" in code
+        assert "function handler_submit(Order calldata order) external" in code
+
+    def test_nested_tuple_declares_both_structs(self):
+        abi = [{
+            "type": "function", "name": "go", "stateMutability": "nonpayable",
+            "inputs": [{
+                "name": "req", "type": "tuple",
+                "internalType": "struct A.Outer",
+                "components": [{
+                    "name": "inner", "type": "tuple",
+                    "internalType": "struct A.Inner",
+                    "components": [{"name": "x", "type": "uint256"}],
+                }],
+            }],
+        }]
+        code = sat.generate_handler_scaffold("V", abi, [])
+        assert "struct Outer {" in code and "struct Inner {" in code
+        assert "Inner inner;" in code
+
+    def test_no_tuples_emits_no_struct_block(self):
+        abi = [{"type": "function", "name": "f", "stateMutability": "nonpayable",
+                "inputs": [{"name": "x", "type": "uint256"}]}]
+        assert "struct " not in sat.generate_handler_scaffold("V", abi, [])
+
+
+class TestMockSelectionReadsValueFlow2287:
+    def test_native_eth_triggers_the_reverting_recipient_mock(self):
+        # `tokenSurface` is a field of ValueFlow, not Fingerprint, and value-flow
+        # was never passed in — so the erc20s/feeOnTransfer/nativeEth branch was
+        # dead and the push-payment DoS mock was never generated for any target.
+        # (#2287)
+        assert "reverting-recipient" not in sat._detect_relevant_mocks({})
+        relevant = sat._detect_relevant_mocks(
+            {}, {"tokenSurface": {"nativeEth": True}})
+        assert "reverting-recipient" in relevant
+
+    def test_fee_on_transfer_surface_triggers_token_mocks(self):
+        relevant = sat._detect_relevant_mocks(
+            {}, {"tokenSurface": {"feeOnTransfer": True}})
+        assert "fee-on-transfer" in relevant and "rebasing" in relevant
+
+    def test_legacy_embedded_surface_still_works(self):
+        relevant = sat._detect_relevant_mocks({"tokenSurface": {"nativeEth": True}})
+        assert "reverting-recipient" in relevant
+
+
+class TestCoverageGuardOnRunSide2288:
+    def test_a_line_count_does_not_become_a_percentage(self):
+        # The #1810 percentage guard was applied only to the baseline side, so a
+        # run's `"coverage": "1523 lines"` became `after: 1523.0` and the report
+        # claimed the campaign added 1438 percentage points. (#2288)
+        assert sat._is_percentage("1523 lines", 1523.0) is False
+        assert sat._is_percentage("85%", 85.0) is True
+
+    def test_a_count_coverage_run_never_reaches_the_delta(self, tmp_path):
+        import json as _json
+
+        out = tmp_path / "out"
+        out.mkdir()
+        # A generic pre-formatted result file whose run carries a raw line count.
+        (out / "campaign-results.json").write_text(_json.dumps({"testRuns": [
+            {"property": "inv_x", "result": "pass", "coverage": "1523 lines"},
+        ]}))
+        agg = sat.aggregate_results(
+            out, {"existingSuiteResults": {"coverage": {"line": 85.0}}})
+        delta = agg["coverageDelta"]
+        assert delta["before"] == 85.0
+        # 1523 must not become the `after` percentage.
+        assert delta.get("after") in (None, 85.0)
+        assert delta.get("delta") in (None, 0.0)
+
+
+class TestMocksAreUsable:
+    def _mock(self, kind):
+        return sat._render_mock(sat._MOCK_TEMPLATES[kind])
+
+    def test_rebasing_token_can_be_funded(self):
+        # No constructor, no mint: totalShares/totalPooledEther stayed 0 forever,
+        # so `transfer` divided by zero (Panic 0x12) on first use and after a
+        # `rebase()` moved 0 shares while returning true. (#2285)
+        code = self._mock("rebasing")
+        assert "constructor(uint256 _supply)" in code
+        assert "function mint(address to, uint256 amount) public" in code
+        assert 'require(totalPooledEther > 0, "RebasingToken: not funded' in code
+        assert "pool cannot rebase to zero" in code
+
+    def test_stale_oracle_does_not_underflow(self):
+        # `block.timestamp - _staleness` reverts with Panic(0x11) whenever the
+        # staleness exceeds the current timestamp — and Foundry's default
+        # block_timestamp is 1, so `stalePrice(2000e8, 2 hours)` reverted at the
+        # mock instead of exercising the protocol's staleness check. (#2289)
+        code = self._mock("stale-oracle")
+        assert "_staleness >= block.timestamp" in code
+        assert "block.timestamp - _staleness" in code  # still used when safe
+
+    def test_sep41_mock_credits_a_balance(self):
+        # `initialize` only wrote TotalSupply, so `balance()` was 0 for every
+        # address and `transfer`'s assert panicked for any non-zero amount —
+        # the fee-on-transfer path the mock exists to exercise was unreachable.
+        # (#2328)
+        code = sat._render_mock(sat._SOROBAN_MOCK_TEMPLATES["mock-sep41-token"])
+        assert "pub fn initialize(env: Env, admin: Address, initial_supply: i128)" in code
+        assert "DataKey::Balance(admin)" in code
+        assert "pub fn mint(env: Env, to: Address, amount: i128)" in code
+
+
+class TestUnintegratedToolsAreNotFaked2329:
+    def test_fuzz_utils_help_is_not_run_as_generation(self, tmp_path, monkeypatch):
+        # The block logged "running fuzz-utils for additional harness
+        # generation" but executed `fuzz-utils --help` and saved the help screen
+        # to raw/; slither-prop only logged. No additional harness was ever
+        # produced while both appeared wired. (#2329)
+        monkeypatch.setattr(sat, "which", lambda n: n in ("fuzz-utils", "slither-prop"))
+        sat.run_handler_scaffolding(
+            tmp_path, {}, {}, output_dir=tmp_path, skip_tools=False)
+        assert not (tmp_path / "raw" / "fuzz-utils-check.txt").exists()
+        # the module no longer shells out at all in this path
+        assert not hasattr(sat, "run")

@@ -3458,6 +3458,10 @@ def _cmd_test_workspace(args: argparse.Namespace) -> None:
         environment=environment or None,
         scope=scope or None,
         suspicious_sites=suspicious_sites or None,
+        # tokenSurface lives on value-flow.json, not the fingerprint; without it
+        # the token/ETH adversarial-mock branch is dead. (#2287)
+        value_flow=_load_json(
+            None, fp_dir / "value-flow.json", None, "value-flow.json") or None,
     )
 
     tw_path = p5_dir / "test-workspace.json"
