@@ -3729,7 +3729,7 @@ test_scope_recon.py:386-393 plants a UUPS marker in contracts/ and a *non-matchi
 
 ## Issue tracker mapping
 
-Each finding above is filed as a GitHub issue. 115 distinct issues cover 125 findings — the difference is findings that two review units reported independently, mapped to a single issue.
+Each finding above is filed as a GitHub issue. 135 distinct issues cover 148 findings — the difference is findings that two review units reported independently, mapped to a single issue.
 
 | § | Area | Issue |
 |---|---|---|
@@ -3854,30 +3854,30 @@ Each finding above is filed as a GitHub issue. 115 distinct issues cover 125 fin
 | 119 | multi-target | [#3049](https://github.com/KrasForge/audit-core/issues/3049) |
 | 120 | multi-target | [#3052](https://github.com/KrasForge/audit-core/issues/3052) |
 | 121 | scope-signoff | [#3057](https://github.com/KrasForge/audit-core/issues/3057) |
-| 122 | scope-conflicts | _not yet filed_ |
-| 123 | scope-signoff | _not yet filed_ |
-| 124 | scope-conflicts | _not yet filed_ |
+| 122 | scope-conflicts | [#3078](https://github.com/KrasForge/audit-core/issues/3078) |
+| 123 | scope-signoff | [#3081](https://github.com/KrasForge/audit-core/issues/3081) |
+| 124 | scope-conflicts | [#3084](https://github.com/KrasForge/audit-core/issues/3084) |
 | 125 | validate | [#2881](https://github.com/KrasForge/audit-core/issues/2881) _(dup of §71)_ |
-| 126 | engagement-source | _not yet filed_ |
-| 127 | target-profile | _not yet filed_ |
-| 128 | engagement-source | _not yet filed_ |
-| 129 | target-profile | _not yet filed_ |
-| 130 | target-profile | _not yet filed_ |
-| 131 | engagement-source | _not yet filed_ |
-| 132 | render | _not yet filed_ |
-| 133 | models | _not yet filed_ |
+| 126 | engagement-source | [#3086](https://github.com/KrasForge/audit-core/issues/3086) |
+| 127 | target-profile | [#3089](https://github.com/KrasForge/audit-core/issues/3089) |
+| 128 | engagement-source | [#3092](https://github.com/KrasForge/audit-core/issues/3092) |
+| 129 | target-profile | [#3095](https://github.com/KrasForge/audit-core/issues/3095) |
+| 130 | target-profile | [#3097](https://github.com/KrasForge/audit-core/issues/3097) |
+| 131 | engagement-source | [#3100](https://github.com/KrasForge/audit-core/issues/3100) |
+| 132 | render | [#3078](https://github.com/KrasForge/audit-core/issues/3078) _(dup of §122)_ |
+| 133 | models | [#3095](https://github.com/KrasForge/audit-core/issues/3095) _(dup of §129)_ |
 | 134 | MCP | [#2697](https://github.com/KrasForge/audit-core/issues/2697) _(dup of §31)_ |
-| 135 | render | _not yet filed_ |
-| 136 | tests | _not yet filed_ |
-| 137 | docs | _not yet filed_ |
-| 138 | docs | _not yet filed_ |
-| 139 | docs | _not yet filed_ |
-| 140 | docs | _not yet filed_ |
-| 141 | docs | _not yet filed_ |
-| 142 | docs | _not yet filed_ |
-| 143 | docs | _not yet filed_ |
+| 135 | render | [#3078](https://github.com/KrasForge/audit-core/issues/3078) _(dup of §122)_ |
+| 136 | tests | [#3102](https://github.com/KrasForge/audit-core/issues/3102) |
+| 137 | docs | [#3104](https://github.com/KrasForge/audit-core/issues/3104) |
+| 138 | docs | [#3105](https://github.com/KrasForge/audit-core/issues/3105) |
+| 139 | docs | [#3106](https://github.com/KrasForge/audit-core/issues/3106) |
+| 140 | docs | [#3107](https://github.com/KrasForge/audit-core/issues/3107) |
+| 141 | docs | [#3110](https://github.com/KrasForge/audit-core/issues/3110) |
+| 142 | docs | [#3115](https://github.com/KrasForge/audit-core/issues/3115) |
+| 143 | docs | [#3118](https://github.com/KrasForge/audit-core/issues/3118) |
 | 144 | sbom | [#2918](https://github.com/KrasForge/audit-core/issues/2918) _(dup of §81)_ |
-| 145 | effort-estimate | _not yet filed_ |
-| 146 | scope-signoff | _not yet filed_ |
+| 145 | effort-estimate | [#3122](https://github.com/KrasForge/audit-core/issues/3122) |
+| 146 | scope-signoff | [#3123](https://github.com/KrasForge/audit-core/issues/3123) |
 | 147 | render | [#2983](https://github.com/KrasForge/audit-core/issues/2983) _(dup of §100)_ |
-| 148 | tests | _not yet filed_ |
+| 148 | tests | [#3126](https://github.com/KrasForge/audit-core/issues/3126) |
