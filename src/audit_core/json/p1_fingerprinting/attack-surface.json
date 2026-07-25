@@ -1,26 +1,52 @@
 {
   "dependencies": [],
   "asyncBoundaries": [
-    { "pattern": "", "files": [] }
+    {
+      "pattern": "",
+      "files": []
+    }
   ],
   "lifecycle": [
-    { "state": "", "entryFunctions": [], "exitFunctions": [], "files": [] }
+    {
+      "state": "",
+      "entryFunctions": [],
+      "exitFunctions": [],
+      "files": []
+    }
   ],
   "timingDeps": [
-    { "pattern": "", "files": [] }
+    {
+      "pattern": "",
+      "files": []
+    }
   ],
   "invariants": [],
   "errorHandling": [
-    { "pattern": "", "files": [] }
+    {
+      "pattern": "",
+      "files": []
+    }
   ],
   "encodingRisks": [
-    { "pattern": "", "files": [] }
+    {
+      "pattern": "",
+      "files": [],
+      "category": "encoding"
+    }
   ],
   "livenessDeps": [
-    { "actor": "", "files": [], "impact": "" }
+    {
+      "actor": "",
+      "files": [],
+      "impact": ""
+    }
   ],
   "attackSurface": [
-    { "target": "", "priority": "", "rationale": "" }
+    {
+      "target": "",
+      "priority": "",
+      "rationale": ""
+    }
   ],
   "testCoverage": {
     "zeroCoverage": [],

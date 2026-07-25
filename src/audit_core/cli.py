@@ -53,6 +53,24 @@ def _load_json(
     return {}
 
 
+def _overhead_fraction(raw: str) -> float:
+    """A non-review overhead fraction in [0, 1).
+
+    `type=float` accepted unbounded negatives. `run_effort_estimate` clamps and
+    records a lever, so behaviour was already safe, but rejecting it here
+    surfaces the operator error at the boundary rather than burying it in the
+    artefact. (#3037)
+    """
+    try:
+        value = float(raw)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{raw!r} is not a number") from None
+    if not 0.0 <= value < 1.0:
+        raise argparse.ArgumentTypeError(
+            f"overhead must be in [0, 1); got {value}")
+    return value
+
+
 def _parse_json_arg(raw: str | None, label: str) -> object | None:
     """Parse an inline-JSON CLI argument; warn and return None on bad JSON."""
     if not raw:
@@ -696,8 +714,14 @@ def _cmd_deployment_set(args: argparse.Namespace) -> None:
     repo, p0 = _p0_dir(args)
     scope = _p0_load(args, args.scope, "scope.json", "scope.json")
     intake = _p0_load(args, None, "intake.json", "intake.json")
+    # The keyless public-RPC fallback is opt-in: probing it discloses the
+    # target's addresses to those third-party operators. Without the flag the
+    # cross-chain probe records that the missing-chain defence did not run,
+    # rather than emitting an empty discoveredChains that reads as clean.
+    # (#2776)
     dset = run_deployment_set(
-        repo, scope, intake, rpc=args.rpc or "", output_dir=p0)
+        repo, scope, intake, rpc=args.rpc or "", output_dir=p0,
+        allow_public_rpc=getattr(args, "public_rpc", False))
     out_path = p0 / "deployment-set.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
     _emit(out_path, dset.to_dict(), markdown=getattr(args, "markdown", False))
@@ -6558,7 +6582,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help="Number of auditors the calendar estimate is divided across",
     )
     p_ee.add_argument(
-        "--overhead", type=float, default=None,
+        "--overhead", type=_overhead_fraction, default=None,
         help="Non-review overhead fraction (docs §5.4, default ≈0.35; raise "
              "toward 0.5 for heavy PoC/report/comms load)",
     )
@@ -6579,6 +6603,10 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_ds.add_argument(
         "--rpc", default=None,
         help="RPC URL for on-chain probing (cast); offline if omitted",
+    )
+    p_ds.add_argument(
+        "--public-rpc", action="store_true", dest="public_rpc",
+        help="Also probe the keyless public RPC endpoints for chains the scope does not declare. Discloses the target's addresses to those operators, so it is opt-in",
     )
     p_ds.add_argument(
         "--output-dir", type=Path, default=None,

@@ -404,16 +404,53 @@ def _clusters_from_attack_surface(attack_surface: dict) -> list[RiskCluster]:
                 risks=["stale data exploitation", "deadline manipulation"],
             ))
 
-    for enc in attack_surface.get("encodingRisks", []):
+    # `encodingRisks` carries seven non-encoding families too (governance,
+    # bridge, flash-loan, EVM, logic, info-disclosure, upgrade). Naming every
+    # one of them an "Encoding risk" and attaching `calldata decoding mismatch`
+    # / `type confusion` mislabelled a proxy or bridge finding as an ABI problem
+    # and sent the review lane after the wrong bug class. Each family now gets
+    # its own cluster name and risk vocabulary. (#2843)
+    for enc in attack_surface.get("encodingRisks") or []:
+        if not isinstance(enc, dict):
+            continue
         pattern = enc.get("pattern", "")
-        if pattern:
-            clusters.append(RiskCluster(
-                name=f"Encoding risk: {pattern}",
-                description=f"Data encoding boundary: {pattern}",
-                risks=["calldata decoding mismatch", "type confusion"],
-            ))
+        if not pattern:
+            continue
+        category = enc.get("category") or "encoding"
+        label, risks = _RISK_FAMILIES.get(
+            category, _RISK_FAMILIES["encoding"])
+        clusters.append(RiskCluster(
+            name=f"{label}: {pattern}",
+            description=f"{label} boundary: {pattern}",
+            risks=list(risks),
+        ))
 
     return clusters
+
+
+#: risk family → (cluster label, the risks that family actually carries). (#2843)
+_RISK_FAMILIES: dict[str, tuple[str, tuple[str, ...]]] = {
+    "encoding": ("Encoding risk",
+                 ("calldata decoding mismatch", "type confusion")),
+    "governance": ("Governance risk",
+                   ("proposal manipulation", "vote escrow abuse",
+                    "timelock bypass")),
+    "bridge": ("Bridge risk",
+               ("cross-chain replay", "trusted-remote misconfiguration",
+                "unhandled failed message")),
+    "flash-loan": ("Flash-loan risk",
+                   ("price manipulation", "atomic composability abuse")),
+    "evm": ("EVM-level risk",
+            ("low-level call failure", "assembly memory safety",
+             "delegatecall context confusion")),
+    "logic": ("Logic risk",
+              ("state-machine error", "accounting error", "edge-case handling")),
+    "info-disclosure": ("Information-disclosure risk",
+                        ("private data on-chain", "predictable secret")),
+    "upgrade": ("Upgrade risk",
+                ("storage-layout collision", "uninitialized implementation",
+                 "unsafe delegatecall")),
+}
 
 
 def _boundary_text(boundary: dict | str) -> str:

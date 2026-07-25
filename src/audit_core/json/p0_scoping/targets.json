@@ -19,7 +19,8 @@
         {
           "name": "",
           "chainId": 0,
-          "addresses": {}
+          "addresses": {},
+          "rpcUrl": ""
         }
       ],
       "dependencies": [

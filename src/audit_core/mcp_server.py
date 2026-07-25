@@ -493,12 +493,18 @@ async def deployment_set(
     repo: str,
     output_dir: str | None = None,
     rpc: str = "",
+    public_rpc: bool = False,
     ctx: Context | None = None,
 ) -> dict:
     """Phase 0.6 — Enumerate proxies, factories, and instances → deployment-set.json.
 
     Offline: parses broadcast/deploy artifacts and source proxy/factory shapes.
     On-chain probing (proxy→impl resolution) runs only when ``rpc`` is supplied.
+
+    *public_rpc* additionally probes the keyless public endpoints for chains the
+    scope does not declare — which discloses the target's addresses to those
+    third-party operators, so it is off by default and the phase instead records
+    that the missing-chain defence did not run. (#2776)
     """
     from audit_core.phases.p0_scoping.deployment_enumeration import (
         run_deployment_set,
@@ -508,7 +514,8 @@ async def deployment_set(
     p0 = o / "p0_scoping"
     scope = _upstream(o, "p0_scoping", "scope.json")
     intake = _upstream(o, "p0_scoping", "intake.json") or None
-    result = run_deployment_set(r, scope, intake, rpc=rpc, output_dir=p0)
+    result = run_deployment_set(
+        r, scope, intake, rpc=rpc, output_dir=p0, allow_public_rpc=public_rpc)
     return await _write_and_return(p0 / "deployment-set.json", result.to_dict(), ctx)
 
 

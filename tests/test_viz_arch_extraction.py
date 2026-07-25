@@ -611,7 +611,13 @@ class TestRunVizArchExtractionSoroban:
         assert (tmp_path / "raw" / "phase-3.1.4-summary.txt").exists()
         # And the entry's recorded path is relative to the base (repo).
         assert len(result.callGraphs) == 1
-        assert result.callGraphs[0].path == "visualizations/soroban-call-graph.mmd"
+        # …and the recorded path is relative to `viz_dir`, because that is what
+        # `graph_analysis` resolves against (`viz_dir / rel_path`,
+        # graph_analysis.py:3240,3254). #1861 fixed the doubled directory ON
+        # DISK but pinned the base-relative path form, which made the consumer
+        # look for `visualizations/visualizations/…` and log the artefact as
+        # not found. (#2660)
+        assert result.callGraphs[0].path == "soroban-call-graph.mmd"
 
     def test_soroban_helpers_receive_base_not_viz_dir(self, tmp_path):
         """The Soroban helpers must be handed the output base, so they append

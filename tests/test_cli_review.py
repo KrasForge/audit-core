@@ -318,3 +318,78 @@ def test_mcp_tools_expose_the_cli_knobs() -> None:
     # silently produced a materially thinner audit over MCP.
     assert rp["skip_tools"].default is False
     assert rp["keep_going"].default is False
+
+
+# ── shared-file integration of the cluster agents' findings ───────────────
+
+def test_chain_entry_round_trips_rpc_url() -> None:
+    # Five phase modules read `scope.chains[].rpcUrl` as a raw dict key, but a
+    # scope.json round-tripped through the dataclass dropped it — making the
+    # on-chain bytecode paths dead for exactly the engagements that configured
+    # an RPC. (#2871)
+    from audit_core.models import ChainEntry, ScopeArtefact
+
+    scope = ScopeArtefact(chains=[ChainEntry(
+        name="mainnet", chainId=1, rpcUrl="https://rpc.example/x")])
+    assert scope.to_dict()["chains"][0]["rpcUrl"] == "https://rpc.example/x"
+
+
+def test_scope_template_declares_rpc_url() -> None:
+    # The artefact schema must declare the field the phases read. (#2871)
+    from pathlib import Path as _P
+
+    tmpl = json.loads(
+        (_P("src/audit_core/json/p0_scoping/scope.json")).read_text())
+    assert "rpcUrl" in tmpl["chains"][0]
+
+
+def test_risk_families_are_not_all_labelled_encoding() -> None:
+    # Seven non-encoding families are collected into `encodingRisks`, so p2
+    # named every one of them "Encoding risk" and attached "calldata decoding
+    # mismatch" / "type confusion" — sending the review lane after the wrong
+    # bug class for a bridge or proxy finding. (#2843)
+    from audit_core.phases.p2_threat_modeling.boundary_analysis import (
+        _clusters_from_attack_surface,
+    )
+
+    surface = {"encodingRisks": [
+        {"pattern": "abi.encodePacked", "category": "encoding"},
+        {"pattern": "trustedRemote", "category": "bridge"},
+        {"pattern": "_authorizeUpgrade", "category": "upgrade"},
+        {"pattern": "castVote", "category": "governance"},
+    ]}
+    by_name = {c.name: c for c in _clusters_from_attack_surface(surface)}
+    assert "Encoding risk: abi.encodePacked" in by_name
+    assert "Bridge risk: trustedRemote" in by_name
+    assert "Upgrade risk: _authorizeUpgrade" in by_name
+    assert "Governance risk: castVote" in by_name
+    assert "cross-chain replay" in by_name["Bridge risk: trustedRemote"].risks
+    assert "calldata decoding mismatch" not in \
+        by_name["Upgrade risk: _authorizeUpgrade"].risks
+    # an untagged entry (an older artefact) still reads as encoding
+    untagged = _clusters_from_attack_surface(
+        {"encodingRisks": [{"pattern": "abi.encodeWithSelector"}]})
+    assert untagged[0].name.startswith("Encoding risk")
+
+
+def test_overhead_must_be_a_fraction() -> None:
+    # `type=float` accepted unbounded negatives; the estimator clamped and
+    # recorded a lever, but the operator never saw their error. (#3037)
+    from audit_core.cli import _overhead_fraction
+
+    assert _overhead_fraction("0.35") == 0.35
+    for bad in ("-0.5", "1.0", "2", "abc"):
+        with pytest.raises(argparse.ArgumentTypeError):
+            _overhead_fraction(bad)
+
+
+def test_nsloc_read_is_capped(tmp_path: Path) -> None:
+    # p0 sizes the review-day budget from this counter, so an oversized
+    # in-scope blob must not be slurped whole. (#2825)
+    from audit_core.phases.p1_fingerprinting import surface_scan as ss
+
+    big = tmp_path / "Big.sol"
+    big.write_text("uint x;\n" * 2_000_000)          # ~16 MB
+    assert big.stat().st_size > ss._MAX_READ_BYTES
+    counted = ss._count_nsloc_native([big])
+    assert 0 < counted < 2_000_000

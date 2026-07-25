@@ -68,6 +68,13 @@ class ChainEntry:
     name: str = ""
     chainId: int = 0
     addresses: dict = field(default_factory=dict)
+    # Five phase modules (p0 provenance_check / deployment_enumeration, p1
+    # abi_fingerprint / selector_fingerprint, p5 automated_test_prep) read
+    # `scope.chains[].rpcUrl` as a raw dict key, but a scope.json round-tripped
+    # through this dataclass silently dropped it — which made the on-chain
+    # bytecode paths dead for exactly the engagements that configured an RPC.
+    # (#2871)
+    rpcUrl: str = ""
 
 
 @dataclass
@@ -362,7 +369,7 @@ class EffortEstimate(_Artefact):
     parallelEfficiency: float = 1.0
     auditorDaysTotal: float = 0.0  # review × (1 + overhead)
     calendarDaysNeeded: float = 0.0  # auditorDaysTotal / (auditors × parallelEff)
-    windowDays: int = 0  # calendar days from engagement start/end dates
+    windowDays: int = 0  # INCLUSIVE calendar days from engagement start/end (#3032)
     windowBusinessDays: int = 0  # weekdays in the engagement window (docs §5.4)
     usableCapacityDays: float = 0.0  # windowBusinessDays × 0.80 (20% slack)
     coverageGate: str = "unknown"  # pass | fail | unknown
@@ -1249,6 +1256,14 @@ class ErrorHandlingIssue:
 class EncodingRisk:
     pattern: str = ""
     files: list[str] = field(default_factory=list)
+    # Which risk family this entry belongs to. Every non-encoding family
+    # (governance, bridge, flash-loan, EVM, logic, info-disclosure, upgrade) is
+    # collected into `AttackSurface.encodingRisks`, so without a discriminator
+    # a bridge or proxy risk reached Phase 2 tagged as an ABI/calldata risk and
+    # `boundary_analysis` built a "calldata decoding mismatch" cluster around
+    # it. Defaults to the encoding family so existing producers are unchanged.
+    # (#2843)
+    category: str = "encoding"
 
 
 @dataclass

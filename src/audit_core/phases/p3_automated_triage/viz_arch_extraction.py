@@ -121,7 +121,11 @@ def run_soroban_call_graph(
         entries.append(VisualizationEntry(
             tool="source-parse",
             scope="all-contracts",
-            path=str(out_path.relative_to(output_dir)),
+            # Relative to `viz_dir`, not the base output dir: `graph_analysis`
+            # resolves `viz_dir / path`, so the base-relative form produced
+            # `visualizations/visualizations/…` and the artefact could not be
+            # opened. (#2660)
+            path=str(out_path.relative_to(viz_dir)),
             format="mermaid",
         ))
         _log("soroban: generated Mermaid call graph")
@@ -140,7 +144,7 @@ def run_soroban_call_graph(
             entries.append(VisualizationEntry(
                 tool="cargo-call-stack",
                 scope="all-targets",
-                path=str(dot_path.relative_to(output_dir)),
+                path=str(dot_path.relative_to(viz_dir)),      # (#2660)
                 format="dot",
             ))
             _log("soroban: cargo-call-stack DOT graph generated")
@@ -173,7 +177,7 @@ def run_soroban_trait_diagram(
     return VisualizationEntry(
         tool="source-parse",
         scope="all-contracts",
-        path=str(out_path.relative_to(output_dir)),
+        path=str(out_path.relative_to(viz_dir)),              # (#2660)
         format="mermaid",
     )
 

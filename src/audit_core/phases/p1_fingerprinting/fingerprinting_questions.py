@@ -2101,6 +2101,20 @@ def count_answered(
 
 # ── orchestrator ────────────────────────────────────────────────────────────
 
+def _tagged(risks: list, category: str) -> list:
+    """Stamp *category* onto each risk before it joins ``encodingRisks``.
+
+    Seven non-encoding families are collected into that one list, so without a
+    discriminator a bridge / governance / proxy risk reached Phase 2 indexed as
+    an ABI-calldata risk and `boundary_analysis` built a "calldata decoding
+    mismatch" cluster around it. (#2843)
+    """
+    for risk in risks:
+        if hasattr(risk, "category"):
+            risk.category = category
+    return risks
+
+
 def run_fingerprinting_questions(
     repo: Path,
     scope: dict,
@@ -2181,37 +2195,37 @@ def run_fingerprinting_questions(
     # Governance & Voting risks (10.2-10.5)
     governance_risks = build_governance_risks(scans)
     _log(f"Governance: {len(governance_risks)} governance risk patterns")
-    encoding_risks.extend(governance_risks)
+    encoding_risks.extend(_tagged(governance_risks, "governance"))
 
     # Bridge / Cross-chain risks (11.3, 11.5)
     bridge_risks = build_bridge_risks(scans)
     _log(f"Bridge: {len(bridge_risks)} bridge risk patterns")
-    encoding_risks.extend(bridge_risks)
+    encoding_risks.extend(_tagged(bridge_risks, "bridge"))
 
     # Flash Loan / Composability risks (12.2, 12.4)
     flash_loan_risks = build_flash_loan_risks(scans)
     _log(f"Flash loan: {len(flash_loan_risks)} flash loan risk patterns")
-    encoding_risks.extend(flash_loan_risks)
+    encoding_risks.extend(_tagged(flash_loan_risks, "flash-loan"))
 
     # EVM-level / Low-level risks (13.4, 13.5, 13.6)
     evm_risks = build_evm_risks(scans)
     _log(f"EVM: {len(evm_risks)} EVM-level risk patterns")
-    encoding_risks.extend(evm_risks)
+    encoding_risks.extend(_tagged(evm_risks, "evm"))
 
     # Logic error risks (14.3-14.6)
     logic_risks = build_logic_risks(scans)
     _log(f"Logic: {len(logic_risks)} logic risk patterns")
-    encoding_risks.extend(logic_risks)
+    encoding_risks.extend(_tagged(logic_risks, "logic"))
 
     # Information disclosure risks (15.2, 15.3)
     info_risks = build_info_disclosure_risks(scans)
     _log(f"Info disclosure: {len(info_risks)} info disclosure risk patterns")
-    encoding_risks.extend(info_risks)
+    encoding_risks.extend(_tagged(info_risks, "info-disclosure"))
 
     # Upgrade & Proxy risks (7.4, 7.5, 7.7)
     upgrade_risks = build_upgrade_proxy_risks(scans)
     _log(f"Upgrade/proxy: {len(upgrade_risks)} upgrade risk patterns")
-    encoding_risks.extend(upgrade_risks)
+    encoding_risks.extend(_tagged(upgrade_risks, "upgrade"))
 
     # Q20: Attack surface summary
     attack_entries = build_attack_surface_summary(

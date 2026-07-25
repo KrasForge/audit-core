@@ -281,6 +281,11 @@ def _classify_rs_files(
 
 # ── line counting ───────────────────────────────────────────────────────────
 
+#: Cap on a single source read, mirroring ``effort_estimation._MAX_READ_BYTES``
+#: and ``target_profile._MAX_READ_BYTES``. (#2825)
+_MAX_READ_BYTES = 5_000_000
+
+
 def _count_nsloc_native(files: list[Path]) -> int:
     """Count non-blank, non-comment lines (Solidity or Rust).
 
@@ -294,8 +299,13 @@ def _count_nsloc_native(files: list[Path]) -> int:
     """
     total = 0
     for f in files:
+        # Capped read, mirroring `effort_estimation._MAX_READ_BYTES` — p0 sizes
+        # the review-day budget from this counter, so an oversized in-scope blob
+        # (a generated constants file, a checked-in bundle) must not be slurped
+        # whole. (#2825)
         try:
-            text = f.read_text(errors="replace")
+            with f.open(encoding="utf-8", errors="replace") as fh:
+                text = fh.read(_MAX_READ_BYTES)
         except OSError:
             continue
         in_block_comment = False

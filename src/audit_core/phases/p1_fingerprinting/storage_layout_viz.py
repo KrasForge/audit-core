@@ -493,7 +493,10 @@ def _run_soroban_storage_viz(
             tool="source-parse",
             contract="soroban-ledger-storage",
             format="mermaid",
-            path=str(out_path.relative_to(output_dir) if output_dir else out_path),
+            # Relative to `viz_dir` — the same doubled-path defect as #2660:
+            # `graph_analysis` resolves `viz_dir / path`, so a base-relative
+            # value produced `visualizations/visualizations/…`. (#2903)
+            path=str(out_path.relative_to(viz_dir)),
         ))
         _log("generated Mermaid storage diagram")
 
