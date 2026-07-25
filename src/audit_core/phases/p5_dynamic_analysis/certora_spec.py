@@ -34,7 +34,7 @@ from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
     extract_entry_points,
     invariants_from_artefacts,
 )
-from audit_core.runner import run
+from audit_core.runner import run, save_raw
 
 _SPEC_REL_DIR = "certora/specs"
 _CONF_REL_DIR = "certora"
@@ -453,14 +453,21 @@ def _to_test_runs(parsed: dict, contract: str) -> list[dict]:
 def _select_target(
     sources: list[tuple[str, str]], target_name: str | None,
 ) -> tuple[str, str, list[EntryPoint]] | None:
-    """Pick the source with the most state-changing entry points (or a named one)."""
+    """Pick the source with the most state-changing entry points (or a named one).
+
+    Extraction is scoped to the file's resolved target contract. Unscoped, a
+    function declared only on a sibling ``interface`` or helper contract in the
+    same file was attributed to the target, inflating the state-changing count
+    (so the "busiest target" slot could go to the wrong file) and feeding
+    downstream generators methods the target does not expose. (#2269)
+    """
     best: tuple[str, str, list[EntryPoint]] | None = None
     best_count = -1
     for path, text in sources:
-        eps = extract_entry_points(text)
         contract = _primary_contract(text, Path(path).stem)
         if target_name and contract != target_name:
             continue
+        eps = extract_entry_points(text, contract)
         state_changing = sum(
             1 for e in eps if e.mutability not in ("view", "pure"))
         if state_changing > best_count:
@@ -572,6 +579,11 @@ def run_certora(
     run_start = time.time()
     proc = run(["certoraRun", manifest["confPath"]], cwd=repo, timeout=timeout)
     out = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    # certoraRun's console output carries the report URL and the rule verdicts;
+    # `output_dir` existed purely for interface parity, so the only copy was
+    # discarded after parsing and the "inspect the Certora report" instruction
+    # below could not be followed. Persist it under `raw/`. (#2340)
+    save_raw(output_dir, "certora", out)
     parsed = parse_certora_results(repo, out, min_mtime=run_start)
     result["ran"] = True
     result["violations"] = _to_violations(parsed["violations"])
@@ -586,7 +598,10 @@ def run_certora(
     if proc.returncode == 0 and not recognised:
         result["skippedReason"] = (
             "certoraRun exited 0 but emitted no parseable rule verdicts; "
-            "not treating as clean (inspect the Certora report)")
+            "not treating as clean (inspect the Certora report"
+            + (f"; console output saved under {output_dir / 'raw' / 'certora.txt'}"
+               if output_dir else "")
+            + ")")
     return result
 
 

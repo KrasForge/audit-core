@@ -23,13 +23,23 @@ contract Vault {
 }
 """
 
+# Real halmos ordering: the `Counterexample:` block is printed by the solver
+# callback *while the test runs*, i.e. immediately BEFORE that test's `[FAIL]`
+# summary line — verified against halmos/__main__.py (`future_callback` prints
+# the model; the `[PASS]/[FAIL]` line is printed after the run loop). (#2309)
 FAIL_OUTPUT = """
 Running 2 tests for test/audit-core/HalmosChecks.t.sol:HalmosChecks
 [PASS] check_supply() (paths: 3, time: 0.5s)
-[FAIL] check_solvency() (paths: 4, time: 0.8s)
 Counterexample:
     p_deposit_p0_uint256 = 0x0000000000000000000000000000000000000000000000000000000000000001
+[FAIL] check_solvency() (paths: 4, time: 0.8s)
 Symbolic test result: 1 passed; 1 failed
+"""
+
+INCONCLUSIVE_OUTPUT = """
+[PASS] check_supply() (paths: 3, time: 0.5s)
+[TIMEOUT] check_solvency() (paths: 4, time: 1800s)
+[ERROR] check_lending() (paths: 0, time: 0.1s)
 """
 
 PASS_OUTPUT = """
@@ -38,10 +48,16 @@ Symbolic test result: 1 passed; 0 failed
 """
 
 
-def _repo(tmp_path: Path) -> Path:
+def _repo(tmp_path: Path, *, cheatcodes: bool = True) -> Path:
     repo = tmp_path / "repo"
     (repo / "src").mkdir(parents=True)
     (repo / "src" / "Vault.sol").write_text(VAULT)
+    if cheatcodes:
+        # The generated harness imports halmos-cheatcodes/SymTest.sol. Without
+        # the dependency the harness is parked outside the compiled test path so
+        # it cannot break `forge build` repo-wide, so a test that expects the
+        # real .t.sol must provide it. (#2268)
+        (repo / "lib" / "halmos-cheatcodes").mkdir(parents=True)
     return repo
 
 
@@ -123,10 +139,76 @@ class TestGenerate:
         assert "createAddress" not in src
 
     def test_expressionless_invariant_becomes_todo_stub(self):
+        # An empty body named check_* was matched by `halmos --function check_`,
+        # reported [PASS], and recorded in provenProperties — a prose invariant
+        # read downstream as symbolically proven. The stub keeps its TODO but
+        # sits outside the check_ selection. (#2264)
         invs = [Invariant("mystery", "", "hard to encode")]
         src = hh.generate_halmos_tests(invs, [], "Vault", "src/Vault.sol")
-        assert "function check_mystery() public" in src
+        assert "function todo_mystery() public" in src
+        assert "function check_mystery() public" not in src
         assert "// TODO: encode invariant: hard to encode" in src
+
+    def test_manifest_splits_encoded_from_prose_invariants(self, tmp_path):
+        # The split must reach the manifest too, so a consumer can tell a real
+        # symbolic property from a stub the run never sees. (#2264)
+        repo = tmp_path / "repo"
+        (repo / "lib" / "halmos-cheatcodes").mkdir(parents=True)
+        manifest = hh.write_halmos_harness(
+            repo, "Vault", "src/Vault.sol", [],
+            [Invariant("real", "target.a() >= 0", ""), Invariant("prose", "", "x")])
+        assert manifest["machineChecked"] == ["real"]
+        assert manifest["descriptiveOnly"] == ["prose"]
+
+    def test_signed_int_params_are_symbolic(self):
+        # int/intN had no branch and fell through to `_default_value`, so a
+        # signed parameter was explored only at the literal 0 while the result
+        # was still recorded as a proof over all inputs. (#2310)
+        assert hh._symbolic_arg("int256", "l") == 'svm.createInt256("l")'
+        assert hh._symbolic_arg("int128", "l") == 'svm.createInt(128, "l")'
+        assert hh._symbolic_arg("int", "l") == 'svm.createInt256("l")'
+        eps = [EntryPoint("rebalance", ("int256",), "nonpayable")]
+        src = hh.generate_halmos_tests([], eps, "V", "src/V.sol")
+        assert 'target.rebalance(svm.createInt256("rebalance_p0"))' in src
+
+    def test_struct_param_binds_a_zeroinit_local_not_a_cast(self):
+        # `_symbolic_arg` delegated a struct to `_default_value`, whose own
+        # docstring says structs never reach it — emitting `Order(address(0))`:
+        # wrong arity for a multi-member struct and an unqualified nested name.
+        # (#2267)
+        src_text = """\
+contract Book {
+    struct Order { address maker; uint256 price; }
+    function submit(Order calldata o, uint256 p) external {}
+}
+"""
+        eps = [EntryPoint("submit", ("Order", "uint256"), "nonpayable",
+                          (), (0,), (), ())]
+        src = hh.generate_halmos_tests(
+            [], eps, "Book", "src/Book.sol", source_text=src_text)
+        assert "Book.Order memory _submit_p0;" in src
+        assert "target.submit(_submit_p0, " in src
+        assert "Order(address(0))" not in src
+
+    def test_out_of_scope_struct_param_is_not_driven(self):
+        # Mirrors the fuzz handler's #1963 filter: the harness imports only the
+        # target's file, so a struct from elsewhere cannot be declared. (#2269)
+        eps = [
+            EntryPoint("handleOps", ("UserOperation",), "nonpayable",
+                       (), (0,), (), (), (0,)),
+            EntryPoint("deposit", ("uint256",), "nonpayable"),
+        ]
+        src = hh.generate_halmos_tests([], eps, "EP", "src/EP.sol")
+        assert "target.handleOps(" not in src
+        assert "target.deposit(" in src
+
+    def test_global_import_accompanies_the_named_one(self):
+        # The deploy line and the driven calls reference other file-level types
+        # from the target's source; a named-only import leaves them undeclared
+        # and HalmosChecks.t.sol never compiles. (#2265)
+        src = hh.generate_halmos_tests([], [], "Vault", "src/Vault.sol")
+        assert 'import {Vault} from "src/Vault.sol";' in src
+        assert 'import "src/Vault.sol";' in src
 
     def test_duplicate_ids_are_disambiguated(self):
         invs = [
@@ -212,6 +294,50 @@ class TestParse:
         assert parsed["proven"] == ["check_solvency"]
         assert parsed["violations"] == []
 
+    def test_timeout_and_error_are_inconclusive_not_violations(self):
+        # `[TIMEOUT]`/`[ERROR]` mean the property was not *decided*. Ingesting
+        # them as violations manufactured a high-severity finding with an empty
+        # counterexample that flowed into p6/p7. (#2266)
+        parsed = hh.parse_halmos_output(INCONCLUSIVE_OUTPUT)
+        assert parsed["proven"] == ["check_supply"]
+        assert parsed["violations"] == []
+        assert parsed["inconclusive"] == [
+            {"name": "check_solvency", "verdict": "timeout"},
+            {"name": "check_lending", "verdict": "error"},
+        ]
+
+    def test_counterexample_belongs_to_the_verdict_below_it(self):
+        # halmos prints the model *before* the verdict line it belongs to, so a
+        # forward scan stamped each violation with the NEXT property's model and
+        # left the last one empty — the p6 PoC author then built against the
+        # wrong witness. (#2309)
+        out = """\
+Counterexample:
+    p_shares_uint256 = 0x02
+[FAIL] check_noInflation() (paths: 2, time: 0.3s)
+Counterexample:
+    p_assets_uint256 = 0x07
+[FAIL] check_solvency() (paths: 2, time: 0.4s)
+"""
+        parsed = hh.parse_halmos_output(out)
+        by_name = {v["name"]: v["counterexample"] for v in parsed["violations"]}
+        assert by_name["check_noInflation"] == "p_shares_uint256 = 0x02"
+        assert by_name["check_solvency"] == "p_assets_uint256 = 0x07"
+
+    def test_verdict_without_its_own_model_gets_no_counterexample(self):
+        # The backward scan stops at the preceding verdict, so a violation never
+        # steals an earlier test's model. (#2309)
+        out = """\
+Counterexample:
+    p_a_uint256 = 0x01
+[FAIL] check_first() (paths: 1, time: 0.1s)
+[FAIL] check_second() (paths: 1, time: 0.1s)
+"""
+        parsed = hh.parse_halmos_output(out)
+        by_name = {v["name"]: v["counterexample"] for v in parsed["violations"]}
+        assert by_name["check_first"] == "p_a_uint256 = 0x01"
+        assert by_name["check_second"] == ""
+
 
 # ── run integration ────────────────────────────────────────────────────
 
@@ -284,6 +410,97 @@ class TestRun:
         assert res["provenProperties"] == [] and res["violations"] == []
         assert "no parseable" in res["skippedReason"]
 
+    def test_undecided_run_is_not_ok_and_records_no_violation(
+            self, tmp_path, monkeypatch):
+        # A solver timeout is not a violation and not a proof. (#2266)
+        repo = _repo(tmp_path)
+
+        class _Proc:
+            returncode = 0
+            stdout = INCONCLUSIVE_OUTPUT
+            stderr = ""
+
+        monkeypatch.setattr(hh.shutil, "which", lambda name: "/usr/bin/halmos")
+        monkeypatch.setattr(hh, "run", lambda *a, **k: _Proc())
+        res = hh.run_halmos(repo)
+        assert res["ran"] is True
+        assert res["violations"] == []
+        assert res["ok"] is False
+        assert [u["property"] for u in res["inconclusiveProperties"]] == [
+            "check_solvency", "check_lending"]
+        assert "undecided" in res["skippedReason"]
+        results = {r["property"]: r["result"] for r in res["testRuns"]}
+        assert results["check_solvency"] == "inconclusive"
+        assert results["check_supply"] == "pass"
+
+    def test_harness_is_parked_when_cheatcodes_are_missing(self, tmp_path):
+        # HalmosChecks.t.sol imports halmos-cheatcodes/SymTest.sol, which
+        # audit-core never installs. Dropped into the compiled Foundry test path
+        # it fails `forge build` for the entire repository — taking out the
+        # Foundry invariant campaign in the same phase and the target's own
+        # suite. (#2268)
+        repo = _repo(tmp_path, cheatcodes=False)
+        res = hh.run_halmos(repo)
+        assert not (repo / "test" / "audit-core" / "HalmosChecks.t.sol").exists()
+        parked = repo / "test" / "audit-core" / "HalmosChecks.t.sol.disabled"
+        assert parked.is_file()
+        assert "halmos-cheatcodes" in res["skippedReason"]
+        assert "forge install" in res["skippedReason"]
+        assert res["ran"] is False and res["ok"] is False
+
+    def test_stale_breaking_harness_is_removed_when_cheatcodes_vanish(self, tmp_path):
+        # A .t.sol left by an earlier run (when the lib was present) keeps
+        # breaking the build; parking must clean it up. (#2268)
+        repo = _repo(tmp_path, cheatcodes=False)
+        live = repo / "test" / "audit-core" / "HalmosChecks.t.sol"
+        live.parent.mkdir(parents=True, exist_ok=True)
+        live.write_text("// stale\n")
+        hh.run_halmos(repo, skip_tools=True)
+        assert not live.exists()
+
+    def test_remapping_alone_counts_as_resolvable(self, tmp_path):
+        repo = _repo(tmp_path, cheatcodes=False)
+        (repo / "remappings.txt").write_text(
+            "halmos-cheatcodes/=lib/halmos-cheatcodes/src/\n")
+        hh.run_halmos(repo, skip_tools=True)
+        assert (repo / "test" / "audit-core" / "HalmosChecks.t.sol").is_file()
+
+    def test_sibling_interface_methods_are_not_driven(self, tmp_path):
+        # Unscoped extraction attributed a sibling interface's functions to the
+        # deploy target, so the harness emitted `target.pokeOracle(...)` —
+        # `Member not found`, uncompilable harness, zero symbolic results while
+        # the tool still reported a written scaffold. (#2269)
+        repo = tmp_path / "repo"
+        (repo / "src").mkdir(parents=True)
+        (repo / "lib" / "halmos-cheatcodes").mkdir(parents=True)
+        (repo / "src" / "Vault.sol").write_text(
+            "pragma solidity ^0.8.13;\n"
+            "interface IOracle { function pokeOracle(uint256 p) external; }\n"
+            "contract Vault { function deposit(uint256 a) external {} }\n")
+        hh.run_halmos(repo, skip_tools=True)
+        harness = (repo / "test" / "audit-core" / "HalmosChecks.t.sol").read_text()
+        assert "target.deposit(" in harness
+        assert "pokeOracle" not in harness
+
+    def test_raw_halmos_output_is_saved(self, tmp_path, monkeypatch):
+        # The skippedReason tells the auditor to "inspect the halmos output",
+        # which was impossible: the only copy was discarded after parsing. (#2340)
+        repo = _repo(tmp_path)
+        out = tmp_path / "out"
+
+        class _Proc:
+            returncode = 0
+            stdout = "halmos 0.2.0\nNothing to run.\n"
+            stderr = ""
+
+        monkeypatch.setattr(hh.shutil, "which", lambda name: "/usr/bin/halmos")
+        monkeypatch.setattr(hh, "run", lambda *a, **k: _Proc())
+        res = hh.run_halmos(repo, output_dir=out)
+        raw = out / "raw" / "halmos.txt"
+        assert raw.is_file()
+        assert "Nothing to run." in raw.read_text()
+        assert str(raw) in res["skippedReason"]
+
     def test_no_target_degrades(self, tmp_path):
         repo = tmp_path / "empty"
         repo.mkdir()
@@ -296,6 +513,7 @@ class TestRun:
         # so the written harness compiles for a constructor-arg target. (#1819)
         repo = tmp_path / "repo"
         (repo / "src").mkdir(parents=True)
+        (repo / "lib" / "halmos-cheatcodes").mkdir(parents=True)
         (repo / "src" / "Vault.sol").write_text(
             "pragma solidity ^0.8.13;\n"
             "contract Vault {\n"

@@ -291,14 +291,21 @@ def parse_scribble_output(text: str) -> dict:
 def _select_target(
     sources: list[tuple[str, str]], target_name: str | None,
 ) -> tuple[str, str, list[EntryPoint]] | None:
-    """Pick the source with the most state-changing entry points (or a named one)."""
+    """Pick the source with the most state-changing entry points (or a named one).
+
+    Extraction is scoped to the file's resolved target contract. Unscoped, a
+    function declared only on a sibling ``interface`` or helper contract in the
+    same file was attributed to the target, inflating the state-changing count
+    (so the "busiest target" slot could go to the wrong file) and feeding
+    downstream generators methods the target does not expose. (#2269)
+    """
     best: tuple[str, str, list[EntryPoint]] | None = None
     best_count = -1
     for path, text in sources:
-        eps = extract_entry_points(text)
         contract = _primary_contract(text, Path(path).stem)
         if target_name and contract != target_name:
             continue
+        eps = extract_entry_points(text, contract)
         state_changing = sum(
             1 for e in eps if e.mutability not in ("view", "pure"))
         if state_changing > best_count:

@@ -25,15 +25,29 @@ from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
     _constructor_params,
     _default_value,
     _deploy_target,
+    _driven_entry_points,
     _ident,
+    _needs_zeroinit_local,
+    _nested_types,
     _primary_contract,
+    _qualify,
     extract_entry_points,
+    invariant_coverage,
     invariants_from_artefacts,
 )
-from audit_core.runner import run
+from audit_core.runner import run, save_raw
 
 _UINT_RE = re.compile(r"^uint(\d*)$")
+# Signed integers had no symbolic branch at all, so an `int256 delta` parameter
+# fell through to `_default_value` and was explored only at the literal 0 — while
+# the result was still recorded as a symbolic proof over all inputs. (#2310)
+_INT_RE = re.compile(r"^int(\d*)$")
 _BYTESN_RE = re.compile(r"^bytes([1-9]|[12][0-9]|3[0-2])$")
+#: Prefix for an invariant that carries no Solidity expression. Deliberately not
+#: ``check_``: ``halmos --function check_`` would match the empty stub body,
+#: report ``[PASS]``, and record an unencoded property as symbolically proven.
+#: (#2264)
+_STUB_PREFIX = "todo_"
 
 
 # -- symbolic test generation ------------------------------------------------
@@ -60,6 +74,15 @@ def _symbolic_arg(
         if bits == "256":
             return f'svm.createUint256("{label}")'
         return f'svm.createUint({bits}, "{label}")'
+    im = _INT_RE.match(t)
+    if im:
+        bits = im.group(1) or "256"
+        # SymTest exposes createInt256 / createInt(bits, label), the signed
+        # counterparts of the uint constructors. Without them a signed parameter
+        # was concretised to 0 and the "proof" covered a single input. (#2310)
+        if bits == "256":
+            return f'svm.createInt256("{label}")'
+        return f'svm.createInt({bits}, "{label}")'
     if t == "address":
         return f'svm.createAddress("{label}")'
     if t == "bool":
@@ -79,24 +102,47 @@ def _symbolic_arg(
     return _default_value(t, enums=enums, udvts=udvts)
 
 
-def _drive_calls(entry_points: list[EntryPoint]) -> list[str]:
-    """Symbolically invoke each state-changing entry point once."""
+def _drive_calls(
+    entry_points: list[EntryPoint],
+    *,
+    target_contract: str = "",
+    nested: frozenset[str] = frozenset(),
+) -> list[str]:
+    """Symbolically invoke each state-changing entry point once.
+
+    Mirrors ``invariant_harness._handler_function``'s parameter handling rather
+    than diverging from it: the driven set is :func:`_driven_entry_points` (so an
+    out-of-scope struct parameter does not produce an uncompilable local, #1963),
+    a reference-typed parameter binds a zero-initialised ``memory`` local instead
+    of an inline literal, and every user type is qualified as ``Target.T`` when it
+    is declared inside the target's body. ``_symbolic_arg`` used to delegate a
+    struct parameter to ``_default_value``, whose own docstring asserts structs
+    never reach it — producing ``Order(address(0))``: wrong arity for a
+    multi-member struct and an unqualified nested name. (#2267)
+    """
     lines: list[str] = []
-    for ep in entry_points:
-        if ep.mutability in ("view", "pure"):
-            continue
+    for ep in _driven_entry_points(entry_points):
+        ref = set(ep.ref_params)
         # Enum/UDVT params have no Halmos symbolic constructor and fall back to
         # `_default_value`; pass their type sets through so an enum drives `T(0)`
         # (not the uncompilable `T(address(0))`), mirroring `_handler_function`.
         # (#1819)
         enum_types = {
-            ep.param_types[i] for i in ep.enum_params if i < len(ep.param_types)}
+            _qualify(ep.param_types[i], target_contract, nested)
+            for i in ep.enum_params if i < len(ep.param_types)}
         udvt_types = {
-            ep.param_types[i] for i in ep.udvt_params if i < len(ep.param_types)}
-        args = [
-            _symbolic_arg(t, f"{ep.name}_p{i}", enums=enum_types, udvts=udvt_types)
-            for i, t in enumerate(ep.param_types)
-        ]
+            _qualify(ep.param_types[i], target_contract, nested)
+            for i in ep.udvt_params if i < len(ep.param_types)}
+        args: list[str] = []
+        for i, t in enumerate(ep.param_types):
+            qt = _qualify(t, target_contract, nested)
+            if i in ref and _needs_zeroinit_local(t):
+                local = f"_{_ident(ep.name)}_p{i}"
+                lines.append(f"        {qt} memory {local};")
+                args.append(local)
+            else:
+                args.append(_symbolic_arg(
+                    qt, f"{ep.name}_p{i}", enums=enum_types, udvts=udvt_types))
         lines.append(f"        try target.{ep.name}({', '.join(args)}) {{}}")
         lines.append("        catch {}")
     return lines
@@ -161,10 +207,18 @@ def _check_function(inv: Invariant, seen: set[str], drives: bool) -> list[str]:
         lines.append("    }")
     else:
         # No machine-checkable expression yet: emit a stub so the reviewer fills
-        # it in, keeping the suite compilable.
+        # it in, keeping the suite compilable — but NOT under the `check_`
+        # prefix. `halmos --function check_` matched the empty body, reported
+        # `[PASS]`, and `_to_proven` recorded the prose invariant in
+        # provenProperties: a property that was never encoded read downstream as
+        # symbolically proven. The `todo_` prefix keeps the stub visible to a
+        # reviewer while leaving it outside the symbolic run entirely — the same
+        # vacuous-PASS-as-proof failure `_bind_symbolic_holder` fights for
+        # #1135. (#2264)
         lines = [
-            f"    function check_{ident}() public {{",
+            f"    function {_STUB_PREFIX}{ident}() public {{",
             f"        // TODO: encode invariant: {desc or inv.id}",
+            f"        //       then rename to check_{ident} so halmos runs it.",
             "    }",
         ]
     return lines
@@ -176,45 +230,60 @@ def generate_halmos_tests(
     contract: str,
     import_path: str,
     constructor_params: tuple[str, ...] = (),
+    source_text: str = "",
 ) -> str:
     """Emit ``HalmosChecks.t.sol`` asserting the invariants under symbolic input.
 
     ``setUp`` deploys the target; a shared ``_symbolicActions`` helper drives each
     state-changing entry point once with Halmos symbolic values; and each
     invariant carrying a Solidity expression becomes a ``check_*`` symbolic
-    property test. Expressionless invariants become clearly-marked stubs. When
-    *constructor_params* are given the deploy passes setUp-valid type-default
-    arguments (address→``address(this)``) so a constructor-arg target still
-    compiles as ``new C(...)`` instead of the invalid bare ``new C()``. (#1819)
+    property test. Expressionless invariants become ``todo_*`` stubs, outside the
+    ``--function check_`` selection (#2264). When *constructor_params* are given
+    the deploy passes setUp-valid type-default arguments (address→``address(this)``)
+    so a constructor-arg target still compiles as ``new C(...)`` instead of the
+    invalid bare ``new C()``. (#1819)
     """
-    state_changing = [
-        ep for ep in entry_points if ep.mutability not in ("view", "pure")
-    ]
+    driven = _driven_entry_points(entry_points)
+    nested = _nested_types(source_text, contract)
     lines = [
         "// SPDX-License-Identifier: UNLICENSED",
         "pragma solidity ^0.8.13;",
         "",
         'import {Test} from "forge-std/Test.sol";',
         'import {SymTest} from "halmos-cheatcodes/SymTest.sol";',
+        # A named-only import brings in the contract and nothing else, but the
+        # deploy line and the driven calls reference other file-level types from
+        # the same source (`IERC20(address(0))` for a constructor arg, a
+        # file-level struct/enum/UDVT for a parameter) — a guaranteed
+        # `Identifier not found or not unique`, so HalmosChecks.t.sol never
+        # compiled and the symbolic lane silently produced nothing. Emit the
+        # global import alongside, matching the fuzz harness (#2257). (#2265)
         f'import {{{contract}}} from "{import_path}";',
+        f'import "{import_path}";',
         "",
         "contract HalmosChecks is SymTest, Test {",
         f"    {contract} internal target;",
         "",
         "    function setUp() public {",
-        *_deploy_target(contract, constructor_params),
+        # A constructor parameter whose type is declared *inside* the target must
+        # be written `Target.T`; the bare name is undeclared even with the global
+        # import. (#2265)
+        *_deploy_target(
+            contract,
+            tuple(_qualify(t, contract, nested) for t in constructor_params),
+        ),
         "    }",
     ]
-    if state_changing:
+    if driven:
         lines.append("")
         lines.append("    function _symbolicActions() internal {")
-        lines += _drive_calls(state_changing)
+        lines += _drive_calls(driven, target_contract=contract, nested=nested)
         lines.append("    }")
 
     seen: set[str] = set()
     for inv in invariants:
         lines.append("")
-        lines += _check_function(inv, seen, bool(state_changing))
+        lines += _check_function(inv, seen, bool(driven))
     lines.append("}")
     return "\n".join(lines) + "\n"
 
@@ -222,20 +291,35 @@ def generate_halmos_tests(
 # -- run integration ---------------------------------------------------------
 
 _HALMOS_PASS_RE = re.compile(r"\[PASS\]\s*(?P<name>\w+)")
-_HALMOS_FAIL_RE = re.compile(r"\[(?:FAIL|ERROR|TIMEOUT)\]\s*(?P<name>\w+)")
+_HALMOS_FAIL_RE = re.compile(r"\[FAIL\]\s*(?P<name>\w+)")
+#: "Not proven" is not "violated". A solver timeout or an internal error leaves
+#: the property *undecided*; ingesting it as a violation manufactured a
+#: high-severity finding with an empty counterexample. Recorded separately and
+#: kept out of both ``proven`` and ``violations``, mirroring
+#: ``manual_dynamic_analysis._INCONCLUSIVE``. (#2266)
+_HALMOS_INCONCLUSIVE_RE = re.compile(
+    r"\[(?P<verdict>ERROR|TIMEOUT|UNKNOWN)\]\s*(?P<name>\w+)")
 _CEX_RE = re.compile(r"Counterexample:\s*(?P<model>.*)")
+_ANY_VERDICT_RE = re.compile(r"\[(?:PASS|FAIL|ERROR|TIMEOUT|UNKNOWN)\]\s*\w+")
 _CHECK_REL = "test/audit-core/HalmosChecks.t.sol"
+#: Where the harness is parked when ``halmos-cheatcodes`` is not resolvable —
+#: not a ``.sol`` path, so ``forge build`` never tries to compile it. (#2268)
+_CHECK_PARKED_REL = _CHECK_REL + ".disabled"
+_INCONCLUSIVE = "inconclusive"
 
 
 def parse_halmos_output(text: str) -> dict:
-    """Extract proven functions and counterexamples from ``halmos`` output.
+    """Extract proven, violated and undecided functions from ``halmos`` output.
 
-    Returns ``{"proven": [...names], "violations": [{"name", "counterexample"}]}``.
-    A ``[FAIL]`` line's counterexample model (the ``Counterexample:`` block that
-    follows it) is captured when present.
+    Returns ``{"proven": [...names], "violations": [{"name", "counterexample"}],
+    "inconclusive": [{"name", "verdict"}]}``. Only ``[FAIL]`` is a violation;
+    ``[ERROR]``/``[TIMEOUT]``/``[UNKNOWN]`` mean the property was not decided
+    (#2266). A violation's counterexample model is captured from the
+    ``Counterexample:`` block halmos prints *before* the verdict line (#2309).
     """
     proven: list[str] = []
     violations: list[dict] = []
+    inconclusive: list[dict] = []
     seen: set[str] = set()
     lines = text.splitlines()
     for i, line in enumerate(lines):
@@ -256,28 +340,53 @@ def parse_halmos_output(text: str) -> dict:
                 "name": name,
                 "counterexample": _counterexample(lines, i),
             })
-    return {"proven": proven, "violations": violations}
+            continue
+        im = _HALMOS_INCONCLUSIVE_RE.search(line)
+        if im:
+            name = im.group("name")
+            if name in seen:
+                continue
+            seen.add(name)
+            inconclusive.append({
+                "name": name, "verdict": im.group("verdict").lower()})
+    return {
+        "proven": proven,
+        "violations": violations,
+        "inconclusive": inconclusive,
+    }
 
 
 def _counterexample(lines: list[str], start: int) -> str:
-    """Collect the ``Counterexample:`` model reported after a failing line."""
-    parts: list[str] = []
-    in_block = False
-    for line in lines[start:start + 12]:
+    """Collect the ``Counterexample:`` model belonging to the verdict at *start*.
+
+    Halmos prints the model **above** the verdict line it belongs to, so the
+    original forward scan stamped each violation with the *next* property's model
+    and left the last one empty — the p6 PoC author then built against the wrong
+    witness. Scan backwards from the verdict to the nearest ``Counterexample:``
+    header, stopping at the preceding verdict line so a model is never stolen
+    from an earlier test. (#2309)
+    """
+    head: re.Match[str] | None = None
+    head_at = -1
+    for j in range(start - 1, max(start - 13, -1), -1):
+        line = lines[j]
         m = _CEX_RE.search(line)
         if m:
-            in_block = True
-            model = m.group("model").strip()
-            if model:
-                parts.append(model)
-            continue
-        if in_block:
-            stripped = line.strip()
-            if not stripped or _HALMOS_PASS_RE.search(line) or _HALMOS_FAIL_RE.search(
-                line
-            ):
-                break
-            parts.append(stripped)
+            head, head_at = m, j
+            break
+        if _ANY_VERDICT_RE.search(line):
+            return ""
+    if head is None:
+        return ""
+    parts: list[str] = []
+    first = head.group("model").strip()
+    if first:
+        parts.append(first)
+    for line in lines[head_at + 1:start]:
+        stripped = line.strip()
+        if not stripped:
+            break
+        parts.append(stripped)
     return "; ".join(parts)
 
 
@@ -317,20 +426,39 @@ def _to_test_runs(parsed: dict, contract: str) -> list[dict]:
             "counterexample": v.get("counterexample", ""),
             "duration": "", "coverage": "", "notes": "",
         })
+    # An undecided property is recorded as a run so it is not silently absent —
+    # but with `result: inconclusive`, which the p5 consumers already exclude
+    # from the tested/verified sets. It is neither a proof nor a violation. (#2266)
+    for u in parsed.get("inconclusive") or []:
+        runs.append({
+            "method": "symbolic", "tool": "halmos", "target": contract,
+            "property": u["name"], "result": _INCONCLUSIVE, "counterexample": "",
+            "duration": "", "coverage": "",
+            "notes": f"halmos reported {u['verdict']}: property not decided",
+        })
     return runs
 
 
 def _select_target(
     sources: list[tuple[str, str]], target_name: str | None,
 ) -> tuple[str, str, list[EntryPoint]] | None:
-    """Pick the source with the most state-changing entry points (or a named one)."""
+    """Pick the source with the most state-changing entry points (or a named one).
+
+    Extraction is scoped to the file's resolved deploy target. Unscoped, a
+    function declared only on a sibling ``interface`` or helper contract in the
+    same file was attributed to the target — so the harness emitted
+    ``target.pokeOracle(...)`` (``Member not found``, whole harness uncompilable,
+    zero symbolic results while the tool still reported a written scaffold) and
+    the state-changing count was inflated, which could hand the "busiest target"
+    slot to the wrong file. (#2269)
+    """
     best: tuple[str, str, list[EntryPoint]] | None = None
     best_count = -1
     for path, text in sources:
-        eps = extract_entry_points(text)
         contract = _primary_contract(text, Path(path).stem)
         if target_name and contract != target_name:
             continue
+        eps = extract_entry_points(text, contract)
         state_changing = sum(
             1 for e in eps if e.mutability not in ("view", "pure"))
         if state_changing > best_count:
@@ -340,6 +468,30 @@ def _select_target(
     return best
 
 
+def _halmos_cheatcodes_available(repo: Path) -> bool:
+    """True when ``halmos-cheatcodes/SymTest.sol`` resolves in *repo*. (#2268)
+
+    The generated harness imports ``SymTest``, and audit-core neither installs
+    the library nor adds a remapping. Dropped unconditionally into the compiled
+    Foundry test path it broke ``forge build`` for the whole repository — taking
+    out the Foundry invariant campaign in the same phase and the target's own
+    suite with it.
+    """
+    if (repo / "lib" / "halmos-cheatcodes").is_dir():
+        return True
+    if (repo / "node_modules" / "halmos-cheatcodes").is_dir():
+        return True
+    for cfg in ("remappings.txt", "foundry.toml"):
+        f = repo / cfg
+        if f.is_file():
+            try:
+                if "halmos-cheatcodes" in f.read_text(errors="replace"):
+                    return True
+            except OSError:
+                continue
+    return False
+
+
 def write_halmos_harness(
     repo: Path,
     contract: str,
@@ -347,29 +499,51 @@ def write_halmos_harness(
     entry_points: list[EntryPoint],
     invariants: list[Invariant],
     constructor_params: tuple[str, ...] = (),
+    source_text: str = "",
 ) -> dict:
     """Write ``HalmosChecks.t.sol`` under ``test/audit-core/`` and return a manifest.
 
     *constructor_params* (the target's constructor parameter types, when it takes
     any) are threaded into the deploy line so a constructor-arg target compiles.
     (#1819)
+
+    The harness imports ``halmos-cheatcodes/SymTest.sol``. When that dependency
+    does not resolve in *repo* the file is parked at ``…​.t.sol.disabled``
+    instead, and any stale ``.t.sol`` from an earlier run is removed: a
+    ``.t.sol`` that cannot compile fails ``forge build`` for the entire
+    repository, not just the symbolic lane. The manifest reports which happened
+    via ``status`` and ``blockedReason``. (#2268)
     """
     repo = Path(repo)
     (repo / "test" / "audit-core").mkdir(parents=True, exist_ok=True)
-    (repo / _CHECK_REL).write_text(
-        generate_halmos_tests(
-            invariants, entry_points, contract, import_path,
-            constructor_params=constructor_params))
-    return {
+    source = generate_halmos_tests(
+        invariants, entry_points, contract, import_path,
+        constructor_params=constructor_params, source_text=source_text)
+    compilable = _halmos_cheatcodes_available(repo)
+    rel = _CHECK_REL if compilable else _CHECK_PARKED_REL
+    stale = repo / (_CHECK_PARKED_REL if compilable else _CHECK_REL)
+    stale.unlink(missing_ok=True)
+    (repo / rel).write_text(source)
+    coverage = invariant_coverage(invariants)
+    manifest = {
         "contract": contract,
-        "functions": [
-            ep.name for ep in entry_points if ep.mutability not in ("view", "pure")
-        ],
+        "functions": [ep.name for ep in _driven_entry_points(entry_points)],
         "invariants": [inv.id for inv in invariants],
-        "generatedFiles": [_CHECK_REL],
-        "scaffoldPath": _CHECK_REL,
-        "status": "generated",
+        # Which invariants become real `check_*` properties vs `todo_*` stubs the
+        # symbolic run never sees, so a prose invariant is not mistaken for a
+        # proven one downstream. (#2264)
+        "machineChecked": coverage["machineChecked"],
+        "descriptiveOnly": coverage["descriptiveOnly"],
+        "invariantCoverage": coverage,
+        "generatedFiles": [rel],
+        "scaffoldPath": rel,
+        "status": "generated" if compilable else "parked",
+        "blockedReason": "" if compilable else (
+            "halmos-cheatcodes not resolvable in this repo; harness parked at "
+            f"{_CHECK_PARKED_REL} so it cannot break `forge build` "
+            "(fix: forge install a16z/halmos-cheatcodes)"),
     }
+    return manifest
 
 
 def run_halmos(
@@ -398,7 +572,8 @@ def run_halmos(
     result: dict = {
         "tool": "halmos", "available": False, "ran": False, "ok": False,
         "skippedReason": "", "contract": "", "generatedFiles": [],
-        "violations": [], "provenProperties": [], "testRuns": [],
+        "violations": [], "provenProperties": [], "inconclusiveProperties": [],
+        "testRuns": [],
     }
 
     selected = _select_target(gather_sources(repo), target_name)
@@ -418,12 +593,19 @@ def run_halmos(
     # bare `new C()`. (#1819)
     ctor = _constructor_params(text, contract)
     manifest = write_halmos_harness(
-        repo, contract, path, eps, invs, constructor_params=ctor)
+        repo, contract, path, eps, invs, constructor_params=ctor,
+        source_text=text)
     result["contract"] = contract
     result["generatedFiles"] = manifest["generatedFiles"]
 
     if skip_tools:
         result["skippedReason"] = "skipped (--skip-tools)"
+        return result
+    if manifest["status"] != "generated":
+        # The harness could not be placed where forge would compile it, so
+        # `--function check_` has nothing to match. Running halmos anyway would
+        # report zero verdicts and read as a clean symbolic lane. (#2268)
+        result["skippedReason"] = manifest["blockedReason"]
         return result
     if shutil.which("halmos") is None:
         result["skippedReason"] = "halmos not found on PATH"
@@ -435,10 +617,18 @@ def run_halmos(
         cwd=repo, timeout=timeout,
     )
     out = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    # The skippedReason below tells the auditor to "inspect the halmos output" —
+    # which was impossible, because the only copy was this string and the process
+    # had exited. Persist it under `raw/` like every automated_test_prep run. (#2340)
+    save_raw(output_dir, "halmos", out)
     parsed = parse_halmos_output(out)
     result["ran"] = True
     result["violations"] = _to_violations(parsed["violations"])
     result["provenProperties"] = _to_proven(parsed["proven"])
+    result["inconclusiveProperties"] = [
+        {"property": u["name"], "tool": "halmos", "verdict": u["verdict"]}
+        for u in parsed["inconclusive"]
+    ]
     result["testRuns"] = _to_test_runs(parsed, contract)
     # A returncode of 0 with no recognized [PASS]/[FAIL] verdict is NOT a clean
     # result: a halmos run that exits 0 with unparseable/empty output (nothing
@@ -446,12 +636,29 @@ def run_halmos(
     # read ``ok: true`` while proving nothing. Require at least one recognized
     # verdict and no violations before calling the run clean — the same guard
     # the Certora path applies for #1139. (#1819)
-    recognized = bool(parsed["proven"] or parsed["violations"])
-    result["ok"] = proc.returncode == 0 and not parsed["violations"] and recognized
+    recognized = bool(
+        parsed["proven"] or parsed["violations"] or parsed["inconclusive"])
+    # An undecided property is not a clean result either: `ok` means "every
+    # matched property was decided and none was violated". (#2266)
+    result["ok"] = (
+        proc.returncode == 0
+        and not parsed["violations"]
+        and not parsed["inconclusive"]
+        and bool(parsed["proven"])
+    )
     if proc.returncode == 0 and not recognized:
         result["skippedReason"] = (
             "halmos exited 0 but emitted no parseable check verdicts; "
-            "not treating as clean (inspect the halmos output)")
+            "not treating as clean (inspect the halmos output"
+            + (f" saved under {output_dir / 'raw' / 'halmos.txt'}"
+               if output_dir else "")
+            + ")")
+    elif parsed["inconclusive"] and not parsed["violations"]:
+        result["skippedReason"] = (
+            "halmos left "
+            f"{len(parsed['inconclusive'])} property(ies) undecided "
+            f"({', '.join(u['name'] for u in parsed['inconclusive'])}); "
+            "not proven is not proven safe")
     return result
 
 
