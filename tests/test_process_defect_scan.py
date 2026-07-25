@@ -342,3 +342,103 @@ contract H {
 
 def test_construct_adjacent_note_documents():
     assert construct_findings([("H.sol", ADJACENT_NOTE)]) == []
+
+
+# ── regression: the ``*/`` walk stops at a blank / non-comment line (#2597) ───
+
+# ``deposit`` carries no NatSpec, but the trailing ``/* running total */`` on the
+# state-variable line above it ends in ``*/``, so the upward walk kept going —
+# past a blank line and past `view1`'s whole declaration — until it reached the
+# earlier ``/**`` block, which then counted as `deposit`'s NatSpec.
+STRAY_BLOCK_CLOSE_NATSPEC = """
+pragma solidity 0.8.20;
+contract A {
+    /** @notice Documented getter. */
+    function view1() external view returns (uint256) { return 1; }
+
+    uint256 public total; /* running total */
+    function deposit(uint256 amount) external {
+        total += amount;
+    }
+}
+"""
+
+
+def test_natspec_stray_block_close_does_not_borrow_earlier_doc():
+    # A trailing ``/* … */`` on the line above a declaration let the ``*/``
+    # branch of the NatSpec walk absorb arbitrary preceding source up to an
+    # earlier ``/**`` opener, so an undocumented public function read as
+    # documented and 36.6 was silently suppressed. (#2597)
+    findings = natspec_findings([("A.sol", STRAY_BLOCK_CLOSE_NATSPEC)])
+    assert _detectors(findings) == {f"{BUG_CLASS}-36.6"}
+    assert "deposit" in findings[0].description
+
+
+# The @dev note documents `safe`, not `exec`; the ``/* pad */`` line above `exec`
+# must not let the walk reach it and mark the delegatecall as documented.
+STRAY_BLOCK_CLOSE_CONSTRUCT = """
+pragma solidity 0.8.20;
+contract B {
+    /**
+     * @dev documents this function's own special code use.
+     */
+    function safe() external {}
+
+    uint256 x; /* pad */
+    function exec(address impl, bytes calldata data) external {
+        (bool ok, ) = impl.delegatecall(data);
+    }
+}
+"""
+
+
+def test_construct_stray_block_close_does_not_borrow_earlier_doc():
+    # The same unbounded ``*/`` walk pulled another function's @dev note in as
+    # this function's NatSpec, so an undocumented delegatecall was treated as a
+    # documented special code use and 36.5 never fired. (#2597)
+    findings = construct_findings([("B.sol", STRAY_BLOCK_CLOSE_CONSTRUCT)])
+    assert _detectors(findings) == {f"{BUG_CLASS}-36.5"}
+    assert "exec" in findings[0].description
+    assert "delegatecall" in findings[0].description
+
+
+# A real multi-line ``/** … */`` block directly above the declaration, and a
+# real one-line ``/** … */`` — both must still count after the walk was bounded.
+BLOCK_NATSPEC_FORMS = """
+pragma solidity 0.8.20;
+contract C {
+    /**
+     * @notice Deposit tokens.
+     * @param amount how much
+     */
+    function deposit(uint256 amount) external { total += amount; }
+
+    /** @notice Read the total. */
+    function total_() external view returns (uint256) { return total; }
+}
+"""
+
+
+def test_natspec_block_forms_still_count():
+    # Guard the fix against over-correcting: bounding the ``*/`` walk must not
+    # stop a genuine multi-line or one-line ``/** … */`` block directly above a
+    # declaration from counting as NatSpec. (#2597)
+    assert natspec_findings([("C.sol", BLOCK_NATSPEC_FORMS)]) == []
+
+
+# A plain ``/* … */`` block carrying no NatSpec tag is not documentation.
+PLAIN_BLOCK_COMMENT = """
+pragma solidity 0.8.20;
+contract D {
+    /* bookkeeping */
+    function deposit(uint256 amount) external { total += amount; }
+}
+"""
+
+
+def test_natspec_plain_block_comment_is_not_natspec():
+    # A one-line ``/* … */`` with no NatSpec tag documents nothing; it must not
+    # short-circuit the walk into reporting a block. (#2597)
+    findings = natspec_findings([("D.sol", PLAIN_BLOCK_COMMENT)])
+    assert _detectors(findings) == {f"{BUG_CLASS}-36.6"}
+    assert "deposit" in findings[0].description

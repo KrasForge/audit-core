@@ -162,6 +162,11 @@ _VISIBILITY_RE = re.compile(r"\b(public|external)\b")
 # NatSpec markers — a ``///`` line or a ``/** … */`` doc block / tag.
 _NATSPEC_TAG_RE = re.compile(r"@notice|@dev|@param|@return|@inheritdoc|@custom")
 
+# A source line that is (the continuation of) a comment. Used both to walk up a
+# ``/* … */`` doc block above a declaration and to walk the run of comment lines
+# directly above a dangerous construct when checking for an adjacent note.
+_COMMENT_LINE_RE = re.compile(r"^\s*(?://|/\*|\*)")
+
 
 def _header(text: str, start: int) -> str:
     """The declaration header — from *start* up to the first ``{`` or ``;``."""
@@ -177,7 +182,8 @@ def _natspec_block_above(text: str, decl_start: int) -> str:
 
     Only a NatSpec comment counts: a run of ``///`` lines, or a ``/** … */`` doc
     block (a plain ``/* … */`` block only when it carries a NatSpec tag). Any
-    non-comment or blank line directly above the declaration breaks the block.
+    non-comment or blank line breaks the block — both directly above the
+    declaration and anywhere inside the upward walk of a ``/* … */`` block.
     """
     # Strip only the declaration line's own leading indentation (spaces / tabs),
     # never the trailing newline(s): a plain ``.rstrip()`` would swallow an
@@ -197,13 +203,26 @@ def _natspec_block_above(text: str, decl_start: int) -> str:
         return " ".join(reversed(block))
     if s.endswith("*/"):
         block = [s]
+        # A one-line ``/* … */`` closes the block it opens; only a ``*/`` that
+        # closes a block opened on an earlier line needs the upward walk.
+        opened = s.startswith("/*")
         k = j - 1
-        while k >= 0:
+        while not opened and k >= 0:
             bs = lines[k].strip()
+            # Mirror the ``///`` branch: a blank line or a line that is not a
+            # comment continuation breaks the block (#2597). Without this guard
+            # the walk ran all the way up to the previous ``/*`` opener,
+            # absorbing arbitrary intervening source — so an unrelated earlier
+            # doc block counted as *this* declaration's NatSpec and silently
+            # suppressed both 36.6 and 36.5.
+            if not bs or not _COMMENT_LINE_RE.match(lines[k]):
+                return ""
             block.append(bs)
-            if bs.startswith("/**") or bs.startswith("/*"):
-                break
+            if bs.startswith("/*"):
+                opened = True
             k -= 1
+        if not opened:
+            return ""  # ran off the top of the file without an opener
         joined = " ".join(reversed(block))
         if "/**" in joined or _NATSPEC_TAG_RE.search(joined):
             return joined
@@ -297,10 +316,6 @@ def _function_spans(text: str) -> list[tuple[int, str, int, str]]:
 # The special-code-use documentation a dangerous construct warrants is an
 # implementation note (@dev / @custom), not merely a user-facing @notice.
 _SPECIAL_USE_RE = re.compile(r"@dev|@custom")
-
-# A source line that is (the continuation of) a comment — used to walk the run
-# of comment lines directly above a construct when checking for an adjacent note.
-_COMMENT_LINE_RE = re.compile(r"^\s*(?://|/\*|\*)")
 
 
 def _note_adjacent(raw: str, pos: int) -> bool:
