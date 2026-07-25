@@ -119,13 +119,38 @@ def _load_collect_mcp():
     return mod.collect_mcp
 
 
-def _mcp_tools_for(grouped: dict, group_ids) -> list[tuple[str, str]]:
-    """(name, one-line desc) for the given gating group ids, sorted by name."""
+#: Tools from the always-on ``core`` group that are genuine *phase* work items.
+#: The checklist advertised as Phase 0's exhaustive tool list omitted both,
+#: because the generator only read the gated ``p0`` group and these live in
+#: ``core`` — so a checklist-driven agent had no line item for the
+#: report→install→re-verify pre-flight and could close Phase 0 having never
+#: probed the toolchain, which is exactly the silently-thinned-later-phase
+#: failure the pre-flight exists to prevent. The rest of ``core``
+#: (``export_sarif``, ``run_pipeline``, ``set_verbosity``, the ``list_*``
+#: helpers, …) are cross-phase utilities, not per-phase steps, and listing them
+#: on all eleven checklists would manufacture spurious unreconciled items.
+#: (#2937)
+_CORE_PREFLIGHT = ("tools_report", "check_external_server_env")
+
+
+def _mcp_tools_for(grouped: dict, group_ids, extra: tuple[str, ...] = ()) -> \
+        list[tuple[str, str]]:
+    """(name, one-line desc) for the given gating group ids, sorted by name.
+
+    *extra* names tools from other groups (in practice the ``core`` pre-flight
+    pair) that belong on this phase's list. (#2937)
+    """
     rows: list[tuple[str, str]] = []
     for grp in group_ids:
         for name, desc, _params in grouped.get(grp, []):
             rows.append((name, desc))
-    return sorted(rows)
+    if extra:
+        wanted = set(extra)
+        for rows_in_group in grouped.values():
+            for name, desc, _params in rows_in_group:
+                if name in wanted:
+                    rows.append((name, desc))
+    return sorted(set(rows))
 
 
 def _external_bins_for(phase: str | None) -> list[tuple[str, str, str]]:
@@ -164,7 +189,9 @@ def _header_note(spec: SkillSpec) -> list[str]:
 
 
 def render_checklist(spec: SkillSpec, grouped: dict) -> str:
-    mcp_tools = _mcp_tools_for(grouped, spec.mcp_groups)
+    mcp_tools = _mcp_tools_for(
+        grouped, spec.mcp_groups,
+        _CORE_PREFLIGHT if spec.set_phase == "p0" else ())
     bins = _external_bins_for(spec.ext_phase)
     # "p3-scan:erc" → "3", "p10" → "10", "p3" → "3".
     phase_num = spec.set_phase.split(":")[0].removeprefix("p").removesuffix("-scan")

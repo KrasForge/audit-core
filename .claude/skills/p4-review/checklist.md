@@ -13,7 +13,7 @@ Call `set_phase("p4")` first. **Run every tool below whose precondition the targ
 - [ ] `async_composition` — Phase 4.8 — Async-composition review lane.
 - [ ] `business_logic_review` — Phase 4.15 — Business-logic / spec-conformance review lane.
 - [ ] `lifecycle_review` — Phase 4.6 — Lifecycle-state review lane.
-- [ ] `prepare_finding_proposals` — Phase 4C — prepare finding-proposal tasks from the review work-queue (MCP
+- [ ] `prepare_finding_proposals` — Phase 4C — prepare finding-proposal tasks from the review work-queue (MCP prepare step).
 - [ ] `promote_to_exploit_candidate` — Phase 4C — Promote a finding to exploit candidate → exploit-candidates.json.
 - [ ] `review_prep` — Phase 4A — Automated review prep: transfer sites, auth surface, CVEs, upgrade checks, gas patterns.
 - [ ] `review_workspace` — Phase 4B — Semi-automated review: accounting equations, diff targets, MEV surface, fuzz scaffolds, cross-contract accounting.

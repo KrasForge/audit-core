@@ -172,10 +172,33 @@ def _load_mcp():
 
 
 def _first_line(text: str) -> str:
+    """The docstring's opening *summary*, not its first physical line.
+
+    A summary that wraps across lines was cut at the wrap, so the generated
+    checklist showed e.g. `skeleton` ending on a dangling "with" — conveying
+    neither that bodies are elided nor which languages are covered, which is
+    exactly what makes an agent choose to read skeleton.md before the source.
+    Join the opening paragraph and stop at the first sentence end. (#2976)
+    """
+    para: list[str] = []
     for ln in (text or "").splitlines():
-        if ln.strip():
-            return ln.strip()
-    return ""
+        if not ln.strip():
+            if para:
+                break          # blank line ends the summary paragraph
+            continue
+        para.append(ln.strip())
+    summary = " ".join(para)
+    # Stop at the first sentence terminator that is not part of an ellipsis, a
+    # decimal ("Phase 3.1.4"), or an abbreviation-like single capital.
+    for i, ch in enumerate(summary):
+        if ch not in ".!?":
+            continue
+        nxt = summary[i + 1:i + 2]
+        if ch == "." and (nxt.isdigit() or nxt == "."):
+            continue
+        if nxt in ("", " "):
+            return summary[:i + 1]
+    return summary
 
 
 def _tool_param_names(tool) -> list[str]:

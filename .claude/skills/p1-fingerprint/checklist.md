@@ -26,7 +26,7 @@ Call `set_phase("p1")` first. **Run every tool below whose precondition the targ
 - [ ] `return_value_assumptions` — Phase 1.2.6 — Detect unchecked/mishandled external-call return values.
 - [ ] `selector_fingerprint` — Phase 1.3.2 — Function selector collision & shadow detection.
 - [ ] `similarity_fingerprint` — Phase 1.3.5 — Cross-contract similarity detection.
-- [ ] `skeleton` — Phase 1 — Signature-level source skeleton: every contract/interface/module with
+- [ ] `skeleton` — Phase 1 — Signature-level source skeleton: every contract/interface/module with its declarations and function/modifier **signatures + doc comments**, but with the bodies elided to ``{ /* N lines */ }``.
 - [ ] `source_level_arch_viz` — Phase 1.7.1 — Call graphs, inheritance graphs, sequence diagrams.
 - [ ] `storage_layout_diff` — Phase 1.7.2 extension — Diff two storage layout JSONs for upgrade safety.
 - [ ] `storage_layout_viz` — Phase 1.7.2 — Storage layout extraction and upgrade baseline.

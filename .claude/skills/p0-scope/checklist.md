@@ -4,9 +4,10 @@
 
 Call `set_phase("p0")` first. **Run every tool below whose precondition the target meets** — route by what p1 fingerprinting and the p2 threat model found (protocol category, ERCs, upgrade model, cross-chain/bridge surface, oracle/AMM usage). A tool is left unrun only when it is genuinely **N/A** for the target (record why) or its external binary is **absent** (it no-ops with a `skippedReason`). Close the phase by reconciling **run / N/A / skipped**. Lead: `scope-analyst` · command: `/scope`.
 
-## MCP tools (12)
+## MCP tools (14)
 
 - [ ] `build_targets` — Phase 0M — Fold per-target scope.json files into one roll-up → targets.json.
+- [ ] `check_external_server_env` — Check which external MCP servers have their required env vars set.
 - [ ] `deployment_set` — Phase 0.6 — Enumerate proxies, factories, and instances → deployment-set.json.
 - [ ] `effort_estimate` — Phase 0.5 — nSLOC × complexity staffing model → effort-estimate.json.
 - [ ] `engagement_source` — Phase 0.0 — Record the bounty competition link + GitHub repo → scope.json.
@@ -18,6 +19,7 @@ Call `set_phase("p0")` first. **Run every tool below whose precondition the targ
 - [ ] `scope_recon` — Phase 0.1 — Auto-populate scope.json from a repository.
 - [ ] `scope_signoff` — Phase 0C — Client scope sign-off record: agreed in-scope set, out-of-scope acknowledgements.
 - [ ] `target_profile` — Phase 0.3 — Build target-profile.json from repo analysis and scope.json.
+- [ ] `tools_report` — Report which optional external tools are installed on PATH.
 
 ## External binaries this phase invokes (3)
 
