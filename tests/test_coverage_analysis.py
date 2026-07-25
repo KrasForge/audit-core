@@ -1290,3 +1290,186 @@ class TestIsProductionPathSegmentAnchored:
         # silently filtered as non-production.
         targets = prioritise_review_targets(["src/latest/Vault.sol"], [], {})
         assert [t["file"] for t in targets] == ["src/latest/Vault.sol"]
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# #2618 / #2773 / #2774 / #2783 regression tests
+# ═══════════════════════════════════════════════════════════════════════════
+
+from audit_core.phases.p3_automated_triage.coverage_analysis import (
+    _gambit_target_files,
+    _resolve_framework,
+    classify_zero_coverage_functions,
+)
+
+
+class TestFrameworkRouting:
+    """#2618: the framework was read off fingerprint.json with an `environment`
+    fallback neither caller supplies, so the Soroban / hardhat-first branches of
+    the orchestrator were unreachable."""
+
+    @patch(f"{MOD}.run")
+    @patch(f"{MOD}.which", return_value="/usr/bin/cargo")
+    def test_environment_json_routes_to_soroban(self, mock_which, mock_run, tmp_path):
+        # A Soroban target whose framework is recorded only in p1's
+        # environment.json took the Solidity path (forge/hardhat, no tarpaulin,
+        # no cargo-mutants) and reported no coverage at all. (#2618)
+        out = tmp_path / "audit-output"
+        _write(out / "p1_fingerprinting" / "environment.json",
+               json.dumps({"framework": "soroban"}))
+        p3 = out / "p3_automated_triage"
+        _write(p3 / "tarpaulin-report.json", TARPAULIN_SAMPLE)
+        mock_run.return_value = _completed(stdout="", rc=0)
+
+        result = run_coverage_analysis(tmp_path, {}, {}, output_dir=p3)
+        assert result["tool"] == "cargo-tarpaulin"
+        for call in mock_run.call_args_list:
+            assert call[0][0][0] not in ("forge", "npx")
+
+    def test_scope_json_target_framework_is_honoured(self, tmp_path):
+        # scope.json's target.framework is the third fallback the sibling
+        # analyzers already honour (#1010); this module had no fallback. (#2618)
+        out = tmp_path / "audit-output"
+        _write(out / "p0_scoping" / "scope.json",
+               json.dumps({"target": {"framework": "Soroban"}}))
+        assert _resolve_framework(
+            tmp_path, {}, None, out / "p3_automated_triage") == "soroban"
+
+    def test_repo_config_detected_without_artefacts(self, tmp_path):
+        # With no upstream artefacts at all the repo's own config files must
+        # still route the phase. (#2618)
+        (tmp_path / "hardhat.config.js").write_text("module.exports = {};")
+        assert _resolve_framework(tmp_path, {}, None, None) == "hardhat"
+
+    def test_malformed_upstream_degrades(self, tmp_path):
+        # An explicit `"target": null` and an unparseable environment.json must
+        # degrade to repo detection, never raise. (#2618)
+        out = tmp_path / "audit-output"
+        _write(out / "p0_scoping" / "scope.json", json.dumps({"target": None}))
+        _write(out / "p1_fingerprinting" / "environment.json", "{not json")
+        assert _resolve_framework(
+            tmp_path, {}, None, out / "p3_automated_triage") == "unknown"
+
+    @patch(f"{MOD}.run")
+    @patch(f"{MOD}.which", return_value=True)
+    def test_hardhat_repo_tries_hardhat_first(self, mock_which, mock_run, tmp_path):
+        # A hardhat repo ran `forge coverage` first and only reached hardhat as
+        # a failure fallback, wasting a 10-minute build. (#2618)
+        (tmp_path / "hardhat.config.js").write_text("module.exports = {};")
+        mock_run.return_value = _completed(stdout=HH_SAMPLE, rc=0)
+        result = run_coverage_analysis(tmp_path, {}, {}, output_dir=tmp_path)
+        assert result["tool"] == "hardhat"
+        assert mock_run.call_args_list[0][0][0][0] == "npx"
+
+
+class TestGambitTargetFilter:
+    """#2773: the gambit target filter used a bare substring test, so production
+    directories whose name merely contains "test" were never mutation-tested."""
+
+    def test_attest_style_dirs_are_targets(self, tmp_path):
+        # `src/attest/` and `src/latest/` are production code; the old
+        # `"test/" in rel` check silently dropped them from mutation
+        # testing, while genuine test/mock/vendored trees stay out. (#2773)
+        for rel in ("src/attest/Attestor.sol", "src/latest/Vault.sol",
+                    "test/VaultTest.t.sol", "script/Deploy.s.sol",
+                    "lib/forge-std/src/Test.sol",
+                    "node_modules/@oz/Ownable.sol",
+                    "src/mocks/MockToken.sol"):
+            _write(tmp_path / rel, "// x")
+        assert _gambit_target_files(tmp_path) == [
+            "src/attest/Attestor.sol",
+            "src/latest/Vault.sol",
+        ]
+
+    @patch(f"{MOD}.run_gambit", return_value={})
+    @patch(f"{MOD}.run")
+    @patch(f"{MOD}.which")
+    def test_orchestrator_mutates_attest_dir(
+        self, mock_which, mock_run, mock_gambit, tmp_path,
+    ):
+        # End to end: the orchestrator must hand `src/attest/` to gambit and
+        # keep the vendored `lib/` tree out. (#2773)
+        mock_which.side_effect = (
+            lambda b: "/usr/bin/gambit" if b == "gambit" else None
+        )
+        _write(tmp_path / "src/attest/Attestor.sol", "// x")
+        _write(tmp_path / "lib/forge-std/src/Test.sol", "// x")
+        run_coverage_analysis(tmp_path, {}, {}, output_dir=tmp_path)
+        assert mock_gambit.call_args[0][1] == ["src/attest/Attestor.sol"]
+
+
+class TestZeroCoverageFunctionsProductionOnly:
+    """#2774: `classify_zero_coverage_functions` was the only blind-spot
+    classifier without the `_is_production_path` filter."""
+
+    def test_excludes_test_mock_and_script_functions(self):
+        # An unexercised `setUp()` in test/ or a mock's `mint()` is not a
+        # production review blind spot; counting them buried the one real
+        # uncovered function in noise. (#2774)
+        records = [
+            {"file": "src/Vault.sol", "function": "withdraw", "line": 20,
+             "hits": 0},
+            {"file": "test/VaultTest.sol", "function": "setUp", "line": 5,
+             "hits": 0},
+            {"file": "src/mocks/MockToken.sol", "function": "mint", "line": 8,
+             "hits": 0},
+            {"file": "script/Deploy.s.sol", "function": "run", "line": 3,
+             "hits": 0},
+        ]
+        assert [r["function"] for r in classify_zero_coverage_functions(records)] \
+            == ["withdraw"]
+
+    @patch(f"{MOD}.run")
+    @patch(f"{MOD}.which", return_value=True)
+    def test_orchestrator_count_not_inflated(self, mock_which, mock_run, tmp_path):
+        # summary.zeroCoverageFunctionCount must count production functions
+        # only, like every other blind-spot count. (#2774)
+        (tmp_path / "lcov.info").write_text(
+            "SF:src/Vault.sol\nFN:20,withdraw\nFNDA:0,withdraw\nLF:12\nLH:0\n"
+            "end_of_record\n"
+            "SF:test/VaultTest.sol\nFN:5,setUp\nFNDA:0,setUp\nLF:4\nLH:0\n"
+            "end_of_record\n"
+        )
+        mock_run.return_value = _completed(stdout="", rc=0)
+        result = run_coverage_analysis(tmp_path, {}, {}, output_dir=tmp_path)
+        assert result["summary"]["zeroCoverageFunctionCount"] == 1
+        assert result["zeroCoverageFunctions"][0]["file"] == "src/Vault.sol"
+
+
+class TestTarpaulinZeroCoverableSentinel:
+    """#2783: a file with 0 coverable lines was reported at 0.0% and flagged as a
+    zero-coverage blind spot — the 0/0 sentinel `hasBranch` already solved."""
+
+    def test_zero_coverable_marked_has_lines_false(self):
+        # tarpaulin reports covered=0/coverable=0 for a file with nothing to
+        # cover; the record must carry the sentinel, not a bare 0.0%. (#2783)
+        raw = json.dumps({"files": [
+            {"path": ["src", "lib.rs"], "covered": 0, "coverable": 0},
+            {"path": ["src", "vault.rs"], "covered": 8, "coverable": 10},
+        ]})
+        by_file = {r["file"]: r for r in parse_tarpaulin_json(raw)}
+        assert by_file[os.path.join("src", "lib.rs")]["hasLines"] is False
+        assert by_file[os.path.join("src", "vault.rs")]["hasLines"] is True
+
+    def test_nothing_to_cover_is_not_a_blind_spot(self):
+        # Exact reproduction: `src/lib.rs` (0/0) was classified as a
+        # zero-coverage review target alongside the genuinely untested
+        # `src/vault.rs`. (#2783)
+        raw = json.dumps({"files": [
+            {"path": ["src", "lib.rs"], "covered": 0, "coverable": 0},
+            {"path": ["src", "vault.rs"], "covered": 0, "coverable": 5},
+        ]})
+        zero = classify_zero_coverage(parse_tarpaulin_json(raw))
+        assert zero == [os.path.join("src", "vault.rs")]
+
+    def test_lcov_lines_found_zero_not_flagged(self):
+        # Same sentinel via LCOV's `LF:0` — an interface with no coverable
+        # lines is not an untested contract. (#2783)
+        records = [
+            {"file": "src/IVault.sol", "line": 0.0, "statement": 0.0,
+             "branch": -1.0, "function": 0.0, "lf": 0, "brf": 0},
+            {"file": "src/Vault.sol", "line": 0.0, "statement": 0.0,
+             "branch": -1.0, "function": 0.0, "lf": 12, "brf": 0},
+        ]
+        assert classify_zero_coverage(records) == ["src/Vault.sol"]
+
