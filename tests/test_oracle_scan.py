@@ -283,3 +283,114 @@ def test_find_oracle_issues_runs_all_detectors():
     """
     shapes = {i.shape for i in find_oracle_issues([("a.sol", stale), ("b.sol", spot)])}
     assert {"stale-oracle", "spot-price"} <= shapes
+
+
+# -- review-defect regressions (#2637, #2640) --------------------------------
+
+
+def _pull(src):
+    from audit_core.phases.p3_automated_triage.oracle_scan import find_pull_oracle
+    return [(i.shape, i.line) for i in find_pull_oracle([("O.sol", src)])]
+
+
+def _trust(src):
+    from audit_core.phases.p3_automated_triage.oracle_scan import (
+        find_pull_oracle_publisher_trust,
+    )
+    return [(i.shape, i.line) for i in find_pull_oracle_publisher_trust(
+        [("O.sol", src)])]
+
+
+# `_PYTH_READ_RE` had no receiver anchor, so a bare `getPrice(` matched a call to
+# the contract's *own* already-safe helper: a correct Pyth adapter was reported
+# twice — confidence-ignored and nonatomic-update — for reading its own guarded
+# wrapper. (#2637)
+PYTH_ADAPTER_OWN_HELPER = """
+contract PythAdapter {
+    IPyth public pyth;
+    function getPrice(bytes32 id) public view returns (uint256) {
+        PythStructs.Price memory p = pyth.getPriceNoOlderThan(id, 60);
+        require(p.conf * 100 < uint64(p.price), "conf too wide");
+        return uint256(uint64(p.price));
+    }
+    function quoteCollateral(bytes32 id, uint256 amount)
+        external view returns (uint256)
+    {
+        return getPrice(id) * amount;
+    }
+}
+"""
+
+PYTH_DIRECT_UNGUARDED_READ = """
+contract Consumer {
+    IPyth public pyth;
+    function quote(bytes32 id) external view returns (int64) {
+        PythStructs.Price memory p = pyth.getPrice(id);
+        return p.price;
+    }
+}
+"""
+
+
+def test_call_to_own_safe_helper_is_not_a_pyth_read():
+    assert _pull(PYTH_ADAPTER_OWN_HELPER) == []
+
+
+def test_direct_pyth_read_is_still_reported():
+    """The control: a real unguarded read on the Pyth contract must still fire."""
+    assert {s for s, _ in _pull(PYTH_DIRECT_UNGUARDED_READ)}
+
+
+# `_TRUST_ASSIGN_RE`'s unanchored `dataFeedId =` / `dapiName =` / `proxy =`
+# alternatives matched an ordinary local-variable declaration, and the loop never
+# filtered `view`/`pure`, so read-only API3 readers were reported as unguarded
+# publisher-trust setters. (#2640)
+API3_VIEW_READER_LOCAL_ID = """
+contract Reader {
+    address public api3ServerV1;
+    function readPrice(bytes32 id) external view returns (int224 value, uint32 ts) {
+        bytes32 dataFeedId = id;
+        (value, ts) = IApi3ServerV1(api3ServerV1).readDataFeedWithId(dataFeedId);
+    }
+}
+"""
+
+API3_VIEW_PROXY_LOOKUP = """
+contract Reader {
+    mapping(bytes32 => address) public proxies;
+    function read(bytes32 dapi) external view returns (int224 v, uint32 t) {
+        address proxy = proxies[dapi];
+        require(proxy != address(0), "no proxy");
+        (v, t) = IProxy(proxy).read();
+    }
+}
+"""
+
+API3_REAL_UNGUARDED_SETTER = """
+contract Feeds {
+    mapping(bytes32 => bytes32) public dapiNameToDataFeedId;
+    function setDapi(bytes32 name, bytes32 id) external {
+        dapiNameToDataFeedId[name] = id;
+    }
+}
+"""
+
+
+def test_view_reader_with_a_local_data_feed_id_is_not_a_trust_setter():
+    assert _trust(API3_VIEW_READER_LOCAL_ID) == []
+
+
+def test_view_proxy_lookup_is_not_a_trust_setter():
+    assert _trust(API3_VIEW_PROXY_LOOKUP) == []
+
+
+def test_real_unguarded_trust_setter_is_still_reported():
+    """The control: an unguarded dAPI remap must still fire. (#2640)"""
+    assert [s for s, _ in _trust(API3_REAL_UNGUARDED_SETTER)] == [
+        "pull-oracle-publisher-trust-unbounded"]
+
+
+def test_guarded_trust_setter_stays_quiet():
+    guarded = API3_REAL_UNGUARDED_SETTER.replace(
+        "external {", "external onlyOwner {")
+    assert _trust(guarded) == []

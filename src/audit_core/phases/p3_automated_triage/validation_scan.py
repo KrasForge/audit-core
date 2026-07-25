@@ -132,11 +132,76 @@ def _param_guarded(f: _Func, param: str) -> bool:
     passed_to_helper = re.search(
         rf"\b_(?:set|update|change|init\w*|configure|register|add)\w*\s*\("
         rf"[^;{{}}]*\b{name}\b", f.body, re.I)
-    stored_here = (
-        re.search(rf"(?<![=!<>])=(?![=>])\s*[^;{{}}]*\b{name}\b", f.body)
-        or re.search(rf"\.push\s*\([^;{{}}]*\b{name}\b", f.body)
-        or re.search(rf"\[[^\]]*\]\s*=(?!=)[^;{{}}]*\b{name}\b", f.body))
-    return bool(passed_to_helper and not stored_here)
+    return bool(passed_to_helper and not _param_stored(f, param))
+
+
+# A plain `=` assignment (not ==, !=, <=, >=, =>, +=, ...).
+_TOP_LEVEL_ASSIGN_RE = re.compile(r"(?<![=!<>+\-*/%&|^])=(?![=>])")
+# An LHS that declares a *local* rather than naming a state slot: a tuple
+# destructuring, or a `<type> <name>` pair with an optional data location.
+_LOCAL_DECL_LHS_RE = re.compile(
+    r"^\(|^[A-Za-z_]\w*(?:\[\s*\])?\s+(?:memory\s+|storage\s+|calldata\s+)?"
+    r"[A-Za-z_]\w*$")
+
+
+def _param_stored(f: _Func, param: str) -> bool:
+    """True when *param* is actually written to storage in this body.
+
+    The rationale text has always claimed the function "stores an address
+    argument", but nothing verified it: any reachable setter-named function with
+    an address parameter and no literal ``address(0)`` fired, so the verbatim
+    UniswapV2Router02 ``addLiquidity`` — which stores nothing at all — was
+    reported. A missing-check finding that names a store that does not exist
+    costs the auditor exactly as much as a missed bug. (#2647)
+    """
+    name = re.escape(param)
+    # `.push(param)` — an array store.
+    if re.search(rf"\.push\s*\(\s*(?:[A-Za-z_]\w*\s*\(\s*)?{name}\s*\)?\s*\)", f.body):
+        return True
+    for stmt in re.split(r"[;{}]", f.body):
+        eq = _TOP_LEVEL_ASSIGN_RE.search(stmt)
+        if not eq:
+            continue
+        lhs, rhs = stmt[:eq.start()].strip(), stmt[eq.end():].strip()
+        if _LOCAL_DECL_LHS_RE.match(lhs):
+            continue          # `address pair = …` / `(a, b) = …` — a local, not a store
+        # The param supplies the mapping *key*: `isValidator[validators[i]] =
+        # true` stores it as surely as an rvalue would. (#1908)
+        if re.search(rf"\[[^\]]*\b{name}\b", lhs):
+            return True
+        # The param IS the assigned value (bare, or wrapped in a cast). Merely
+        # appearing as an argument to the call on the right —
+        # `(a, b) = _addLiquidity(tokenA, …)` — is not a store; reading it as one
+        # is what made the verbatim UniswapV2Router02 fire. (#2647)
+        if re.fullmatch(rf"(?:[A-Za-z_]\w*\s*\(\s*)?{name}\s*\)?", rhs):
+            return True
+    return False
+
+
+def _delegates_to_base_ctor(f: _Func, param: str) -> bool:
+    """True when an empty-bodied constructor hands *param* to a base initialiser.
+
+    ``constructor(address initialOwner) Ownable(initialOwner) {}`` stores nothing
+    here — the base owns both the store and the guard. (#2647)
+    """
+    if f.name != "constructor" or f.body.strip("{} \t\r\n"):
+        return False
+    return re.search(rf"\b[A-Z]\w*\s*\([^;{{}}]*\b{re.escape(param)}\b", f.mods) \
+        is not None
+
+
+def _zero_guarded(f: _Func, param: str) -> bool:
+    """True when ``address(0)`` is compared against *param* specifically.
+
+    The old test was body-wide, so a guard on one parameter silently cleared
+    every other address parameter of the same function. Require the zero literal
+    and the parameter to meet in one statement. (#2803)
+    """
+    name = re.escape(param)
+    for stmt in re.split(r"[;{}]", f.body):
+        if _ZERO_ADDR_RE.search(stmt) and re.search(rf"\b{name}\b", stmt):
+            return True
+    return False
 
 
 def find_validation_issues(sources: list[tuple[str, str]]) -> list[ValidationIssue]:
@@ -152,14 +217,21 @@ def find_validation_issues(sources: list[tuple[str, str]]) -> list[ValidationIss
         text = strip_noncode(raw)
         for f in _functions(text):
             is_setter = f.name == "constructor" or _SETTER_NAME_RE.match(f.name)
-            addr_params = _ADDR_PARAM_RE.findall(f.params)
-            if (is_setter and _reachable(f) and addr_params
-                    and not _ZERO_ADDR_RE.search(f.body)
-                    and not _param_guarded(f, addr_params[0])):
+            if not (is_setter and _reachable(f)):
+                continue
+            # Every address parameter, not just the first: a guard on one used
+            # to clear all the others in the same function. (#2803)
+            for param in _ADDR_PARAM_RE.findall(f.params):
+                if not _param_stored(f, param):
+                    continue          # nothing is stored — no store to guard (#2647)
+                if _zero_guarded(f, param) or _param_guarded(f, param):
+                    continue
+                if _delegates_to_base_ctor(f, param):
+                    continue
                 issues.append(ValidationIssue(
                     "missing-zero-address-check", path, f.line,
                     f"{'constructor' if f.name == 'constructor' else 'function ' + f.name}",
-                    f"stores an address argument ({addr_params[0]}) with no "
+                    f"stores an address argument ({param}) with no "
                     "address(0) guard; a zero owner / feed / recipient bricks the "
                     "contract or burns funds"))
 

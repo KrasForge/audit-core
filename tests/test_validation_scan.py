@@ -217,3 +217,131 @@ def test_scan_findings_wires_detector_and_severity():
     assert approvals, "expected an unbounded-approval finding"
     assert approvals[0].severity == "low"
     assert approvals[0].description.startswith("[input-validation]")
+
+
+# -- review-defect regressions (#2647, #2803) --------------------------------
+
+
+# `missing-zero-address-check` never verified the address argument was actually
+# stored, although its rationale text asserts "stores an address argument (…)":
+# any reachable setter-named function with an address parameter and no literal
+# `address(0)` fired. The verbatim UniswapV2Router02.addLiquidity — which stores
+# nothing at all — was reported. (#2647)
+UNISWAP_ADD_LIQUIDITY = """
+contract Router {
+    function addLiquidity(
+        address tokenA,
+        address tokenB,
+        uint amountADesired,
+        uint amountBDesired,
+        uint amountAMin,
+        uint amountBMin,
+        address to,
+        uint deadline
+    ) external virtual override ensure(deadline) returns (uint a, uint b, uint l) {
+        (a, b) = _addLiquidity(tokenA, tokenB, amountADesired, amountBDesired,
+                               amountAMin, amountBMin);
+        address pair = UniswapV2Library.pairFor(factory, tokenA, tokenB);
+        TransferHelper.safeTransferFrom(tokenA, msg.sender, pair, a);
+        l = IUniswapV2Pair(pair).mint(to);
+    }
+}
+"""
+
+BASE_CTOR_DELEGATION = """
+contract Token is Ownable {
+    constructor(address initialOwner) Ownable(initialOwner) {}
+}
+"""
+
+REAL_UNGUARDED_STORE = """
+contract C {
+    address public feed;
+    function setFeed(address newFeed) external onlyOwner { feed = newFeed; }
+}
+"""
+
+
+def test_function_that_stores_nothing_is_not_reported():
+    assert "missing-zero-address-check" not in _shapes(UNISWAP_ADD_LIQUIDITY)
+
+
+def test_base_constructor_initialiser_is_delegation():
+    assert "missing-zero-address-check" not in _shapes(BASE_CTOR_DELEGATION)
+
+
+def test_real_unguarded_store_still_reported():
+    """The control: the detector must still catch what it exists for."""
+    assert "missing-zero-address-check" in _shapes(REAL_UNGUARDED_STORE)
+
+
+# Only the FIRST address parameter was examined, and the inline guard test was
+# body-wide, so a guard on one parameter silently cleared every other address
+# parameter of the same function. (#2803)
+TWO_PARAMS_ONE_GUARDED = """
+contract C {
+    address public feed;
+    address public treasury;
+    function configure(address newFeed, address newTreasury) external onlyOwner {
+        require(newFeed != address(0), "zero feed");
+        feed = newFeed;
+        treasury = newTreasury;
+    }
+}
+"""
+
+TWO_PARAMS_BOTH_GUARDED = """
+contract C {
+    address public feed;
+    address public treasury;
+    function configure(address newFeed, address newTreasury) external onlyOwner {
+        require(newFeed != address(0), "zero feed");
+        require(newTreasury != address(0), "zero treasury");
+        feed = newFeed;
+        treasury = newTreasury;
+    }
+}
+"""
+
+
+def _issues(src):
+    from audit_core.phases.p3_automated_triage.validation_scan import (
+        find_validation_issues,
+    )
+    return [i for i in find_validation_issues([("C.sol", src)])
+            if i.shape == "missing-zero-address-check"]
+
+
+def test_second_unguarded_parameter_is_reported():
+    rationales = [i.rationale for i in _issues(TWO_PARAMS_ONE_GUARDED)]
+    assert len(rationales) == 1
+    assert "newTreasury" in rationales[0]
+
+
+def test_both_guarded_is_quiet():
+    assert _issues(TWO_PARAMS_BOTH_GUARDED) == []
+
+
+def test_neither_guarded_reports_both():
+    src = TWO_PARAMS_ONE_GUARDED.replace(
+        '        require(newFeed != address(0), "zero feed");\n', "")
+    rationales = [i.rationale for i in _issues(src)]
+    assert len(rationales) == 2
+    assert any("newFeed" in r for r in rationales)
+    assert any("newTreasury" in r for r in rationales)
+
+
+def test_guard_on_an_unrelated_local_does_not_clear_a_parameter():
+    """A body-wide `address(0)` test let an unrelated guard clear the real
+    parameter; the check is per-parameter now. (#2803)"""
+    src = """
+contract C {
+    address public feed;
+    function setFeed(address newFeed) external onlyOwner {
+        address cached = feed;
+        require(cached != address(0), "not initialised");
+        feed = newFeed;
+    }
+}
+"""
+    assert [i.rationale for i in _issues(src)]
