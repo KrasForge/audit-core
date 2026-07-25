@@ -45,11 +45,20 @@ def _resolve(repo: str, output_dir: str | None) -> tuple[Path, Path]:
 
 
 def _load_json_file(path: Path) -> dict:
+    """Load an upstream artefact, degrading to ``{}`` on anything unusable.
+
+    A non-mapping payload (a hand-written bare-list scope.json, a JSON string
+    from a wrapper tool) used to be handed straight to callers that do
+    ``.get()`` on it, crashing the tool with an AttributeError instead of
+    degrading. (#2294)
+    """
     if path.exists():
         try:
-            return json.loads(path.read_text())
+            data = json.loads(path.read_text())
         except (json.JSONDecodeError, OSError):
-            pass
+            return {}
+        if isinstance(data, dict):
+            return data
     return {}
 
 
@@ -3282,6 +3291,8 @@ async def gas_dos_test(
     repo: str,
     output_dir: str | None = None,
     block_gas_limit: int = 30_000_000,
+    max_hotspots: int = 200,
+    gas_regression_tolerance_pct: float = 1.0,
     skip_tools: bool = False,
     ctx: Context | None = None,
 ) -> dict:
@@ -3310,6 +3321,11 @@ async def gas_dos_test(
         output_dir=o,
         skip_tools=skip_tools,
         block_gas_limit=block_gas_limit,
+        # The CLI exposes both knobs; without them here an agent-driven run was
+        # silently pinned to the 1.0% default, so a request for a stricter gate
+        # was unrepresentable and a 0.8% growth reported `regressions=0`. (#2332)
+        max_hotspots=max_hotspots,
+        gas_regression_tolerance_pct=gas_regression_tolerance_pct,
     )
     await _write_and_return(p5 / "gas-dos.json", result, ctx)
     existing_tr = _upstream(o, "p5_dynamic_analysis", "test-results.json")

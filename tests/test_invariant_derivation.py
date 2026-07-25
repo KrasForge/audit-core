@@ -208,3 +208,34 @@ def test_mcp_tool_and_cli_subcommand_registered() -> None:
     assert "derive_invariants" in mcp._tool_manager._tools
     sub = _subparser_action(build_parser(include_packs=False))
     assert "derive-invariants" in sub.choices
+
+
+# ── Phase 5 review: derivation source-map scoping (#2312) ────────────────
+
+
+def test_mock_source_does_not_shadow_the_real_contract():
+    # `extract_facts` skips test/mock/script paths, but `source_by_contract` was
+    # built over ALL sources — so `test/mocks/Vault.sol` (the later entry) won
+    # the dict and a derived invariant's expression was bound against the MOCK's
+    # getters rather than the real target's. (#2312)
+    real = (
+        "contract Vault is ERC4626 {\n"
+        "    function totalAssets() public view returns (uint256) {}\n"
+        "    function convertToAssets(uint256 s) public view returns (uint256) {}\n"
+        "    function convertToShares(uint256 a) public view returns (uint256) {}\n"
+        "    function totalSupply() public view returns (uint256) {}\n"
+        "}\n"
+    )
+    mock = "contract Vault {\n    function nothing() external {}\n}\n"
+    res = run_invariant_derivation(
+        Path("."), [("src/Vault.sol", real), ("test/mocks/Vault.sol", mock)])
+    checkable = [c for c in res.candidateInvariants if c.machineCheckable]
+    assert checkable, "the real source must still bind machine-checkable expressions"
+    assert all("totalAssets" in c.expression or "convert" in c.expression
+               for c in checkable if c.contract == "Vault")
+
+
+def test_nameless_source_creates_no_empty_key():
+    res = run_invariant_derivation(
+        Path("."), [("src/notes.sol", "// no contract here\n")])
+    assert res.status == "no-target"

@@ -223,9 +223,20 @@ def run_invariant_derivation(
 ) -> InvariantDerivation:
     """Derive ranked candidate invariants + harness skeletons for a target."""
     facts, sources_used, contracts = extract_facts(sources, fingerprint, value_flow)
-    source_by_contract = {
-        _primary_contract(text, Path(path).stem): text for path, text in sources
-    }
+    # `extract_facts` skips test/mock/script paths, but this map was built over
+    # ALL sources — so `test/mocks/Vault.sol` shadowed `src/Vault.sol` (the later
+    # entry wins) and a derived invariant's expression was bound against the
+    # MOCK's getters rather than the real target's. A file whose primary contract
+    # resolves to "" also created an empty-string key. First real source wins.
+    # (#2312)
+    source_by_contract: dict[str, str] = {}
+    for path, text in sources:
+        if _SKIP_PATH_RE.search(path):
+            continue
+        name = _primary_contract(text, Path(path).stem)
+        if not name:
+            continue
+        source_by_contract.setdefault(name, text)
 
     if not facts:
         return InvariantDerivation(

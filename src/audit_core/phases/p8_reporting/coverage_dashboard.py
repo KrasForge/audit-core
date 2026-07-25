@@ -150,6 +150,17 @@ def _scan_review(review_workspace: dict, contracts: dict[str, _Acc]) -> None:
             acc.reviewLanes.add(lane)
 
 
+#: SuiteRun.result values that are NOT a verdict: the deliberate placeholders
+#: `carry_forward_workspace` emits for a merely configured campaign, a generated
+#: scaffold or a triaged-but-unrun property, plus the undecided outcomes. None of
+#: them means the contract was exercised. (#2241)
+_NON_VERDICT_RESULTS = frozenset({
+    "configured", "not-configured", "generated", "scaffolded", "pending",
+    "planned", "skip", "skipped", "inconclusive", "timeout", "error",
+    "not-run", "compile-failed",
+})
+
+
 def _scan_tests(test_results: dict, contracts: dict[str, _Acc]) -> None:
     """p5 test-results → fuzz / invariant exercise per contract."""
     for run in _as_list(test_results.get("testRuns")):
@@ -159,8 +170,16 @@ def _scan_tests(test_results: dict, contracts: dict[str, _Acc]) -> None:
         key = _contract_key(run.get("target"))
         if not key:
             continue
+        # A 5B placeholder is NOT an executed run. `carry_forward_workspace`
+        # emits SuiteRuns with `result` of "configured" / "generated" /
+        # "pending" precisely to preserve a *plan* that never executed — but the
+        # tier was decided from `method` alone, so with no fuzzer installed p8
+        # told the client `Vault: fuzzed=True, invariantTested=True` for a
+        # campaign that never ran. Only a real verdict counts. (#2241)
+        if str(run.get("result") or "").strip().lower() in _NON_VERDICT_RESULTS:
+            continue
         acc = contracts.setdefault(key, _Acc(key))
-        # Classified on the run's ``method`` alone: a "fuzz"-ish method counts as
+        # Classified on the run's ``method``: a "fuzz"-ish method counts as
         # dynamic exercise, ``invariant``/``formal`` additionally flags the
         # invariant tier. The docstring used to also promise "any run carrying a
         # checked property" — no property field was ever read. (#2206)

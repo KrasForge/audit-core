@@ -721,8 +721,25 @@ def run_incentive_simulation(
             assumption=tmpl.assumption,
             rationale=tmpl.rationale, confidence=confidence))
 
-    status = "run" if fingerprint is not None else "planned"
-    notes = (
+    # Keyed on the presence of an upstream artefact OBJECT, not on whether the
+    # class-22 search had anything to search WITH — so a fingerprint carrying no
+    # `category` (an on-chain-only one, say) yielded `status: "run",
+    # templatesEvaluated: 0, strategies: []`, which a reviewer closing the phase
+    # reads as "the economic lane ran and found nothing" rather than "the lane
+    # never engaged". A real protocol signal that simply activates no template
+    # IS a run (engaged, found nothing applicable); no signal at all is not.
+    # (#2311)
+    engaged = bool(protocol_type or flagged or vf_text or evaluated)
+    status = "run" if engaged else "planned"
+    if not engaged:
+        notes_prefix = (
+            "the economic lane never engaged: no protocol category, no flagged "
+            "economic signal and no value-flow text to route on — this is not "
+            "\"ran and found nothing\". "
+        )
+    else:
+        notes_prefix = ""
+    notes = notes_prefix + (
         "Candidate class-22 strategies for the 4.5 economic / game-theoretic "
         "review lane; 5D surfaces strategies (a positive profit delta where the "
         "protocol assumed non-positive), it does not prove severity. Each carries "

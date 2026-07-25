@@ -23,13 +23,33 @@ def _load_json(
     fallback: Path | None,
     label: str,
 ) -> dict:
-    """Try explicit path, then primary, then fallback. Return {} on miss."""
+    """Try explicit path, then primary, then fallback. Return {} on miss.
+
+    The return is annotated ``dict`` but the loader used to hand back whatever
+    the file decoded to, and the p5 orchestrators call ``.get()`` on it —
+    ``scope.get``, ``(fingerprint or {}).get`` (which only guards *falsy*),
+    ``invariant_derivation.get``. A hand-written bare-list ``scope.json``
+    (``["src/Vault.sol"]`` — a plausible shorthand) or a JSON string from a
+    wrapper tool therefore aborted ``mutation-test``, ``gas-dos-test``,
+    ``fork-test`` and others with ``AttributeError: 'list' object has no
+    attribute 'get'`` — a hard crash instead of the phase's documented graceful
+    degradation. A non-mapping payload now warns and degrades to ``{}``. (#2294)
+    """
     for p in (explicit, primary, fallback):
         if p is not None and p.exists():
             try:
-                return json.loads(p.read_text())
+                data = json.loads(p.read_text())
             except (json.JSONDecodeError, OSError) as exc:
                 print(f"warning: failed to read {label}: {exc}", file=sys.stderr)
+                continue
+            if isinstance(data, dict):
+                return data
+            print(
+                f"warning: {label} is a {type(data).__name__}, not an object — "
+                f"ignoring it",
+                file=sys.stderr,
+            )
+            return {}
     return {}
 
 

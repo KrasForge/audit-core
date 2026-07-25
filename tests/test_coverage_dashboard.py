@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from audit_core.models import CoverageDashboard
+from audit_core.phases.p8_reporting import coverage_dashboard as cd
 from audit_core.phases.p8_reporting.coverage_dashboard import (
     _contract_key,
     build_coverage_dashboard,
@@ -254,3 +255,45 @@ def test_render_produces_matrix() -> None:
     assert "Vault" in md
     assert "Gaps" in md
     assert "Static" in md and "Monitored" in md
+
+
+# ── Phase 5 review: placeholder runs are not exercise (#2241) ────────────
+
+
+def test_carried_forward_placeholders_do_not_claim_coverage():
+    # `carry_forward_workspace` emits SuiteRuns with result "configured" /
+    # "generated" / "pending" precisely to preserve a PLAN that never executed,
+    # but the tier was decided from `method` alone — so with no fuzzer installed
+    # p8 told the client `Vault: fuzzed=True, invariantTested=True` for a
+    # campaign that never ran. (#2241)
+    contracts: dict = {}
+    cd._scan_tests({"testRuns": [
+        {"method": "invariant-fuzz", "tool": "echidna", "target": "Vault",
+         "result": "configured"},
+        {"method": "invariant-fuzz", "tool": "foundry-invariant", "target": "Vault",
+         "result": "generated"},
+        {"method": "invariant-fuzz", "tool": "triage", "target": "Vault",
+         "result": "pending"},
+    ]}, contracts)
+    assert contracts == {} or not contracts["Vault"].fuzzed
+
+
+def test_a_real_run_still_counts():
+    contracts: dict = {}
+    cd._scan_tests({"testRuns": [
+        {"method": "invariant-fuzz", "tool": "forge", "target": "Vault",
+         "result": "pass"},
+    ]}, contracts)
+    assert contracts["Vault"].fuzzed is True
+    assert contracts["Vault"].invariantTested is True
+
+
+def test_undecided_runs_do_not_count():
+    contracts: dict = {}
+    cd._scan_tests({"testRuns": [
+        {"method": "symbolic", "tool": "halmos", "target": "Vault",
+         "result": "inconclusive"},
+        {"method": "invariant-fuzz", "tool": "forge", "target": "Vault",
+         "result": "timeout"},
+    ]}, contracts)
+    assert contracts == {} or not contracts["Vault"].fuzzed
