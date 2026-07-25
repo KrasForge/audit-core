@@ -421,8 +421,60 @@ def _run_heimdall_abi(bytecode_hex: str, repo: Path) -> list[AbiEntry]:
 # ── file finders ───────────────────────────────────────────────────────────
 
 
-def _find_foundry_artifacts(repo: Path) -> list[Path]:
-    """Find Foundry build artifacts in out/."""
+#: Build-artefact source paths that are never the audit target: dependency
+#: trees, tests, mocks and scripts. A forge/hardhat artefact records the source
+#: it was compiled from, and those compiled from these paths must not become an
+#: AbiFingerprint. (#2646)
+_NON_TARGET_ARTIFACT_PARTS = frozenset({
+    "lib", "libs", "node_modules", "test", "tests", "mock", "mocks",
+    "script", "scripts", "forge-std",
+})
+
+
+def _artifact_is_in_scope(path: Path, root: Path, scope: dict) -> bool:
+    """Whether a build artefact belongs to the audited source. (#2646)
+
+    ``run_abi_fingerprint`` receives ``scope`` and never consulted it, so every
+    artefact under ``out/`` — including everything compiled from ``lib/``,
+    ``node_modules/``, ``test/`` and explicitly out-of-scope paths — became an
+    ``AbiFingerprint``, drowning the real contracts and attributing third-party
+    ABI surface to the target.
+    """
+    try:
+        rel = path.relative_to(root)
+    except ValueError:
+        rel = Path(path.name)
+    parts = list(rel.parts)
+    # forge lays out `out/<Source.sol>/<Contract>.json`, so the source file name
+    # (and any directory above it) carries the provenance.
+    if any(part.split(".")[0] in _NON_TARGET_ARTIFACT_PARTS for part in parts):
+        return False
+    if any(part in _NON_TARGET_ARTIFACT_PARTS for part in parts):
+        return False
+    if any(part.endswith(".t.sol") or part.startswith("Test") for part in parts):
+        return False
+    name = str(rel)
+    out_scope = [str(x) for x in (scope.get("outOfScope") or []) if x]
+    if any(_stem(o) and _stem(o) == _stem(name) for o in out_scope):
+        return False
+    in_scope = [str(x) for x in (scope.get("inScope") or []) if x]
+    if in_scope:
+        stems = {_stem(s) for s in in_scope if _stem(s)}
+        return not stems or _stem(name) in stems
+    return True
+
+
+def _stem(ref: str) -> str:
+    """Bare contract/source name for an artefact path or scope entry. (#2646)"""
+    s = str(ref or "").strip().rsplit("/", 1)[-1]
+    for suffix in (".json", ".sol"):
+        if s.lower().endswith(suffix):
+            s = s[: -len(suffix)]
+    return s.lower()
+
+
+def _find_foundry_artifacts(repo: Path, scope: dict | None = None) -> list[Path]:
+    """Find Foundry build artifacts in out/, restricted to in-scope source. (#2646)"""
     out_dir = repo / "out"
     if not out_dir.is_dir():
         return []
@@ -430,12 +482,14 @@ def _find_foundry_artifacts(repo: Path) -> list[Path]:
     for p in out_dir.rglob("*.json"):
         if ".dbg." in p.name or "debug" in p.name.lower() or "cache" in p.parts:
             continue
+        if not _artifact_is_in_scope(p, out_dir, scope or {}):
+            continue
         artifacts.append(p)
     return sorted(artifacts)
 
 
-def _find_hardhat_artifacts(repo: Path) -> list[Path]:
-    """Find Hardhat build artifacts in artifacts/."""
+def _find_hardhat_artifacts(repo: Path, scope: dict | None = None) -> list[Path]:
+    """Find Hardhat build artifacts in artifacts/, restricted to in-scope. (#2646)"""
     arts_dir = repo / "artifacts" / "contracts"
     if not arts_dir.is_dir():
         arts_dir = repo / "artifacts"
@@ -444,6 +498,8 @@ def _find_hardhat_artifacts(repo: Path) -> list[Path]:
     artifacts = []
     for p in arts_dir.rglob("*.json"):
         if ".dbg." in p.name or "debug" in p.name.lower():
+            continue
+        if not _artifact_is_in_scope(p, arts_dir, scope or {}):
             continue
         artifacts.append(p)
     return sorted(artifacts)
@@ -653,7 +709,7 @@ def run_abi_fingerprint(
         results.append(af)
 
     # ── Foundry artefacts (source-available path) ───────────────────────
-    foundry_artifacts = _find_foundry_artifacts(repo)
+    foundry_artifacts = _find_foundry_artifacts(repo, scope)
     if foundry_artifacts:
         _log(f"found {len(foundry_artifacts)} Foundry artefacts")
         artifact_lines: list[str] = []
@@ -690,7 +746,7 @@ def run_abi_fingerprint(
         save_raw(output_dir, "foundry-abi", "\n".join(artifact_lines))
 
     # ── Hardhat artefacts ───────────────────────────────────────────────
-    hardhat_artifacts = _find_hardhat_artifacts(repo)
+    hardhat_artifacts = _find_hardhat_artifacts(repo, scope)
     if hardhat_artifacts:
         _log(f"found {len(hardhat_artifacts)} Hardhat artefacts")
         artifact_lines = []

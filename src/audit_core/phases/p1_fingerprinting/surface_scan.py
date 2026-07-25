@@ -586,6 +586,10 @@ def run_surface_scan(
     framework = environment.get(
         "framework", (scope.get("target") or {}).get("framework", "")
     )
+    # Record it on the artefact: 14 downstream sites read
+    # `fingerprint.get("framework")` and five have no fallback, so their Soroban
+    # branches could never fire while the key was absent. (#2742)
+    fp.framework = str(framework or "")
     is_soroban = framework == "soroban"
 
     if is_soroban:

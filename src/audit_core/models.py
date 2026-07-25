@@ -894,6 +894,13 @@ class IntegrationHazard:
 class Fingerprint(_Artefact):
     protocol: str = ""
     category: str = ""
+    #: Target framework — "foundry" | "hardhat" | "soroban" | "ape" | … .
+    #: 14 call sites read `fingerprint.get("framework")` and five have no
+    #: fallback, so their Soroban branches could never execute: the model (and
+    #: the template) declared no such field, so `run_surface_scan` — which
+    #: resolves the framework from environment.json/scope.json — had nowhere to
+    #: record it. (#2742)
+    framework: str = ""
     chains: list[str] = field(default_factory=list)
     scope: Scope = field(default_factory=Scope)
     compiler: Compiler = field(default_factory=Compiler)

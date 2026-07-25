@@ -615,11 +615,20 @@ def _render_actors(d: dict) -> str:
     actors = d.get("actors", [])
     if actors:
         parts.append(_h2(f"Actors ({len(actors)})"))
+        # `models.Actor` carries the privileged capabilities in `powers`, plus
+        # the timelock/instant fields — the old Functions/Modifiers columns read
+        # keys the model never emits, so every actor rendered with two blank
+        # columns and the whole privileged-capability surface was absent from
+        # the report. The legacy keys are still shown when a producer supplies
+        # them. (#2957)
         parts.append(_table(
-            ["Name", "Trust Level", "Functions", "Modifiers"],
-            [[a.get("name", ""), a.get("trustLevel", ""),
-              ", ".join(a.get("functions", [])),
-              ", ".join(a.get("modifiers", []))] for a in actors],
+            ["Name", "Trust Level", "Type", "Timelocked", "Powers"],
+            [[a.get("name", ""), a.get("trustLevel", ""), a.get("type", ""),
+              "yes" if a.get("timelocked") else "no",
+              ", ".join(
+                  a.get("powers")
+                  or (a.get("functions") or []) + (a.get("modifiers") or []))]
+             for a in actors],
         ))
 
     parts.append(_notes(d))

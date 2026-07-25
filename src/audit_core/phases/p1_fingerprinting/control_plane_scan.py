@@ -56,10 +56,17 @@ SETTER_PATTERN = re.compile(
 
 # Inline access control inside a function body (used when a setter carries no
 # recognised modifier but still guards itself with an explicit sender/role check).
+# `msg.sender` was required to be the FIRST operand, so the equally common
+# reversed spelling (`require(owner == msg.sender)`, `if (owner != msg.sender)`)
+# read as unguarded and the function was reported as an unprotected setter.
+# Both orders are accepted. (#2780)
 _INLINE_AUTH_PATTERN = re.compile(
-    r"require\s*\(\s*msg\.sender\s*==|"
-    r"if\s*\(\s*msg\.sender\s*!=|"
+    r"require\s*\(\s*msg\.sender\s*[=!]=|"
+    r"require\s*\(\s*[\w.\[\]]+\s*[=!]=\s*msg\.sender\b|"
+    r"if\s*\(\s*msg\.sender\s*[=!]=|"
+    r"if\s*\(\s*[\w.\[\]]+\s*[=!]=\s*msg\.sender\b|"
     r"msg\.sender\s*==\s*(?:owner|admin|_owner)\b|"
+    r"(?:owner|admin|_owner)\s*==\s*msg\.sender\b|"
     r"\b_checkRole\b|\b_checkOwner\b|\bhasRole\s*\(|\b_authorizeUpgrade\b|"
     r"\bonlyRole\b|\b_onlyRole\b",
 )
@@ -78,9 +85,14 @@ EMERGENCY_PATTERN = re.compile(
 )
 
 # Timelock indicators
+# The bare word `delay` (case-insensitively) matched any contract with a
+# `delay` variable, parameter or comment — fabricating a `timelock` actor and a
+# timelock trust boundary on protocols that have neither. Only timelock-specific
+# spellings count; a generic `delay` must be qualified. (#2785)
 TIMELOCK_PATTERN = re.compile(
-    r"\b(timelock|TimelockController|delay|queueTransaction|executeTransaction"
-    r"|MINIMUM_DELAY|MAXIMUM_DELAY|eta\b|timeLock)\b",
+    r"\b(timelock|TimelockController|queueTransaction|executeTransaction"
+    r"|MINIMUM_DELAY|MAXIMUM_DELAY|MIN_DELAY|MAX_DELAY|GRACE_PERIOD"
+    r"|timelockDelay|delayBlocks|delaySeconds|executionDelay|timeLock)\b",
     re.IGNORECASE,
 )
 
@@ -109,9 +121,13 @@ IMMUTABLE_PATTERN = re.compile(
 )
 
 # CREATE2 / factory / metamorphic detection
+# Case-sensitive alternation missed OpenZeppelin's `Create2.deploy(...)` /
+# `Create2.computeAddress(...)` — by far the most common way Solidity does
+# deterministic deployment — so the metamorphic/factory surface went
+# unreported. (#2989)
 CREATE2_PATTERN = re.compile(
-    r"\b(CREATE2|create2|SELFDESTRUCT|selfdestruct)\b|new\s+\w+\{[^}]*salt",
-    re.MULTILINE,
+    r"\b(create2|selfdestruct)\b|\bCreate2\s*\.|new\s+\w+\{[^}]*salt",
+    re.MULTILINE | re.IGNORECASE,
 )
 
 # Transient storage (EIP-1153)
@@ -190,9 +206,39 @@ EVM_UPGRADE_PATTERN = re.compile(
 _UPGRADE_FUNC_RE = re.compile(r"upgradeto|_authorizeupgrade", re.IGNORECASE)
 
 
+#: `internal` / `private` visibility on a function header — not reachable by an
+#: external caller, so never an "anyone can call this" finding. (#2793)
+_NON_EXTERNAL_VISIBILITY_RE = re.compile(r"\b(?:internal|private)\b")
+_CONTRACT_DECL_RE = re.compile(
+    r"\b(?:abstract\s+)?(?:contract|library|interface)\s+(\w+)")
+
+
+def _enclosing_contract(text: str, pos: int) -> str:
+    """Name of the contract/library/interface containing offset *pos*. (#2993)"""
+    name = ""
+    for m in _CONTRACT_DECL_RE.finditer(text, 0, pos):
+        name = m.group(1)
+    return name
+
+
+def _contract_of_function(text: str, func_name: str) -> str:
+    """The contract declaring *func_name*, for the guard index. (#2993)"""
+    m = re.search(rf"\bfunction\s+{re.escape(func_name)}\s*\(", text)
+    return _enclosing_contract(text, m.start()) if m else ""
+
+
 def _role_to_actor(role_const: str) -> str:
-    """MINTER_ROLE → 'minter', DEFAULT_ADMIN_ROLE → 'default-admin'."""
-    return role_const.replace("_ROLE", "").replace("_", "-").lower()
+    """``MINTER_ROLE`` → ``minter``; ``DEFAULT_ADMIN_ROLE`` → ``default-admin``.
+
+    A leading underscore (``_MINTER_ROLE``, the common private-constant
+    spelling) used to survive the ``_``→``-`` substitution and produce the
+    malformed actor name ``-minter``, which then failed every downstream
+    name match. (#2991)
+    """
+    return (
+        role_const.replace("_ROLE", "").replace("_", "-").lower().strip("-")
+        or role_const.lower().strip("-_")
+    )
 
 
 # ── per-file scan result ───────────────────────────────────────────────────
@@ -224,6 +270,11 @@ class _FileScanResult:
     upgrade_present: bool = False
 
 
+#: A real function DECLARATION, as opposed to `Address.functionCall(...)`. (#2789)
+_FUNC_DECL_KEYWORD_RE = re.compile(
+    r"\bfunction\s+\w+\s*\(|\b(?:constructor|receive|fallback)\s*\(")
+
+
 def _enclosing_function_body(text: str, pos: int) -> str:
     """Return the body text of the function enclosing character offset *pos*.
 
@@ -231,7 +282,14 @@ def _enclosing_function_body(text: str, pos: int) -> str:
     rather than the whole file. Falls back to a ±window slice when no function
     boundary is found.
     """
-    start = text.rfind("function", 0, pos)
+    # A raw backward substring search also matched OpenZeppelin's ubiquitous
+    # `Address.functionCall` / `functionStaticCall` / `functionDelegateCall`
+    # helpers, so the "enclosing function" was a call expression and the guard
+    # search ran over the wrong text. Require a real declaration: `function`
+    # as a whole word followed by a name and `(`. (#2789)
+    start = -1
+    for m in _FUNC_DECL_KEYWORD_RE.finditer(text, 0, pos):
+        start = m.start()
     if start == -1:
         return text[max(0, pos - 400):pos + 400]
     brace = text.find("{", start)
@@ -370,22 +428,38 @@ def _scan_file(path: Path, rel: str) -> _FileScanResult:
     # synthetic `_pauser` actor (a pause-state gate, not access control), so it
     # is excluded from the guarded set here — otherwise an anyone-callable setter
     # that merely carries `whenNotPaused` would be silently dropped. (#1778)
+    # Keyed by (function, enclosing contract) so a guard in one contract cannot
+    # silence a same-named permissionless setter in another. (#2993)
     guarded_names = {
-        f for f, mod in result.guarded_functions
+        (f, _contract_of_function(text, f))
+        for f, mod in result.guarded_functions
         if MODIFIER_ACTORS.get(mod) != "_pauser"
     }
     # Project-specific onlyX modifiers (not in MODIFIER_ACTORS) still guard the
     # function; don't flag those as unprotected. (#1778)
     only_guarded = {
-        m.group(1) for m in FUNC_WITH_ONLY_MOD_PATTERN.finditer(text)
+        (m.group(1), _enclosing_contract(text, m.start()))
+        for m in FUNC_WITH_ONLY_MOD_PATTERN.finditer(text)
     }
     for m in SETTER_PATTERN.finditer(text):
         name = m.group(1)
+        # `guarded_names` / `only_guarded` are collected across the WHOLE file
+        # with no contract scoping, so a genuinely permissionless setter was
+        # skipped whenever any other contract in the same file happened to guard
+        # a function of that name. Require the guard to sit in the same contract
+        # as the setter. (#2993)
+        contract_here = _enclosing_contract(text, m.start())
         if (
-            name in guarded_names
-            or name in only_guarded
+            (name, contract_here) in guarded_names
+            or (name, contract_here) in only_guarded
             or name in result.unprotected_setters
         ):
+            continue
+        # An `internal` / `private` setter cannot be reached by any external
+        # caller, so reporting it as "anyone → X — unprotected setter" is a false
+        # positive that crowds out the real ones. (#2793)
+        header = text[m.start():text.find("{", m.start()) + 1] if "{" in text[m.start():] else ""
+        if _NON_EXTERNAL_VISIBILITY_RE.search(header):
             continue
         body = _function_body_from(text, m.start())
         if not body or _INLINE_AUTH_PATTERN.search(body):
@@ -476,7 +550,10 @@ def _build_actors(
             actor_map[name] = Actor(
                 name=name,
                 trustLevel=sa.get("trustLevel", ""),
-                powers=list(sa.get("powers", [])),
+                # `list(None)` raises when the key is PRESENT with a JSON null —
+                # a shape a hand-written scope.json really produces, and one the
+                # sibling `name` field was already hardened against. (#2796)
+                powers=[str(x) for x in (sa.get("powers") or [])],
                 type="scope-defined",
             )
 
@@ -573,6 +650,31 @@ def _build_actors(
     has_pause = any(
         "pause" in fn for r in scan_results for fn in r.emergency_functions
     )
+    # `EMERGENCY_PATTERN` deliberately collects `emergency*` / `rescue*` /
+    # `sweep*` / `recover*` alongside pause, but every consumer only tested for
+    # "pause" — so an admin fund-drain surface (`emergencyWithdraw`,
+    # `rescueTokens`, `sweepTokens`) was recorded per-file and then dropped: no
+    # actor gained the power and no trust boundary named it. (#2996)
+    rescue_fns = sorted({
+        fn for r in scan_results for fn in r.emergency_functions
+        if "pause" not in fn
+    })
+    if rescue_fns:
+        holder = next(
+            (a for n, a in actor_map.items()
+             if n not in ("_pauser",) and a.type != "scope-defined"),
+            None,
+        ) or actor_map.get("_rescuer")
+        if holder is None:
+            holder = Actor(name="_rescuer", type="emergency-discovered")
+            actor_map["_rescuer"] = holder
+        power = (
+            "emergency fund movement: " + ", ".join(rescue_fns[:8])
+            + ("…" if len(rescue_fns) > 8 else "")
+        )
+        if power not in holder.powers:
+            holder.powers.append(power)
+
     if has_pause:
         # Find whoever has the pause power from guarded functions
         pause_assigned = False
@@ -585,10 +687,23 @@ def _build_actors(
                         if power not in actor_map[actor_name].powers:
                             actor_map[actor_name].powers.append(power)
                         pause_assigned = True
-        if not pause_assigned and actor_map:
-            # Assign to first discovered privileged actor
-            first = next(iter(actor_map.values()))
-            first.powers.append("pause/unpause")
+        if not pause_assigned:
+            # The power used to be appended to `next(iter(actor_map.values()))`
+            # — the first actor in dict INSERTION order, which is whatever the
+            # filesystem walk happened to yield first and may be an untrusted or
+            # entirely unrelated actor. Attributing an emergency capability to
+            # the wrong party is worse than recording it as unattributed, so it
+            # goes to a dedicated `_pauser` actor instead. (#2801)
+            pauser = actor_map.get("_pauser")
+            if pauser is None:
+                pauser = Actor(name="_pauser", type="pause-discovered")
+                actor_map["_pauser"] = pauser
+            power = (
+                "pause/unpause (pause mechanism present; no guarded pause "
+                "function found, so the holder is unattributed)"
+            )
+            if power not in pauser.powers:
+                pauser.powers.append(power)
 
     return sorted(actor_map.values(), key=lambda a: a.name)
 
@@ -700,6 +815,17 @@ def _detect_trust_boundaries(
     if any(r.ecrecover_unchecked for r in scan_results):
         boundaries.append("signature → ecrecover without address(0) check")
 
+    # Emergency fund-movement surface: collected by EMERGENCY_PATTERN but never
+    # surfaced by any consumer, so an admin drain path was invisible. (#2996)
+    rescue_fns = sorted({
+        fn for r in scan_results for fn in r.emergency_functions
+        if "pause" not in fn
+    })
+    if rescue_fns:
+        shown = ", ".join(rescue_fns[:6]) + ("…" if len(rescue_fns) > 6 else "")
+        boundaries.append(
+            f"privileged → emergency fund movement ({shown})")
+
     return boundaries
 
 
@@ -733,11 +859,18 @@ def _run_slither_modifiers(repo: Path) -> str | None:
 
 
 def _run_surya_describe(repo: Path, source_root: Path) -> str | None:
-    """Run surya describe on source contracts."""
+    """Run surya describe on source contracts.
+
+    The file list used to come from a raw ``source_root.rglob("*.sol")``, which
+    bypasses every exclusion the phase already computed — so surya described
+    tests, mocks, scripts and vendored `lib`/`node_modules` contracts, and their
+    functions landed in the control-plane picture as if they were the target's.
+    Reuse the already-filtered set. (#2999)
+    """
     if not which("surya"):
         _log("surya not found — skipping")
         return None
-    sol_files = list(source_root.rglob("*.sol"))
+    sol_files = _collect_source_files(repo, source_root)
     if not sol_files:
         return None
     _log("surya describe")
@@ -752,6 +885,12 @@ def _run_surya_describe(repo: Path, source_root: Path) -> str | None:
 # ── source root helper (reused from surface_scan) ──────────────────────────
 
 _SOURCE_DIRS = ("src", "contracts", "solidity", "protocol")
+
+#: Directory names that are never target source, matched at ANY depth. (#2806)
+_EXCLUDED_SOURCE_DIRS = frozenset({
+    "lib", "libs", "node_modules", "test", "tests", "mock", "mocks",
+    "script", "scripts", "out", "cache", "artifacts", "forge-std",
+})
 
 
 def _find_source_root(repo: Path) -> Path:
@@ -785,37 +924,37 @@ def _collect_source_files(repo: Path, source_root: Path) -> list[Path]:
     The per-file filters below are unchanged, so the returned set matches the
     previous ``rglob`` behaviour for well-formed trees. (#1778)
     """
-    dep_dirs = [repo / d for d in ("lib", "node_modules") if (repo / d).is_dir()]
-    test_dirs = [repo / d for d in ("test", "tests") if (repo / d).is_dir()]
+    # The walk always started at `repo`, so the `src`/`contracts`/… root
+    # `_find_source_root` discovered was accepted and ignored — a repo with a
+    # sibling `examples/` or a second contract tree was scanned whole. (#3002)
+    root = source_root if source_root and Path(source_root).is_dir() else repo
+    root = Path(root)
 
     source_files: list[Path] = []
-    for dirpath, dirnames, filenames in os.walk(repo, followlinks=False):
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         cur = Path(dirpath)
-        # Prune: top-level dependency dirs (lib/node_modules) and any
-        # test/tests/mock/mocks/script/scripts dir at any depth — all their
-        # contents are excluded by the filters below anyway.
-        dirnames[:] = [
-            d for d in dirnames
-            if (cur / d) not in dep_dirs
-            and d not in ("test", "tests", "mock", "mocks", "script", "scripts")
-        ]
-        for fname in filenames:
+        # Prune dependency and test dirs at ANY depth. They used to be pruned
+        # only at the repo root, so in a monorepo (`packages/*/node_modules`,
+        # `packages/*/lib`) the whole dependency tree was walked AND scanned:
+        # vendored contracts became actors and trust boundaries of the target.
+        # (#2806)
+        dirnames[:] = sorted(
+            d for d in dirnames if d not in _EXCLUDED_SOURCE_DIRS)
+        for fname in sorted(filenames):
             if not fname.endswith(".sol"):
                 continue
             f = cur / fname
-            parts = f.relative_to(repo).parts
-            if any(f.is_relative_to(d) for d in dep_dirs):
-                continue
-            if any(f.is_relative_to(d) for d in test_dirs):
-                continue
-            if any(p in ("test", "tests", "mock", "mocks") for p in parts):
+            parts = f.relative_to(root).parts
+            if any(p in _EXCLUDED_SOURCE_DIRS for p in parts[:-1]):
                 continue
             if f.name.endswith(".t.sol") or f.name.startswith("Test"):
                 continue
-            if "script" in parts or "scripts" in parts:
-                continue
             source_files.append(f)
-    return source_files
+    # `os.walk`/`os.scandir` order is filesystem-dependent and never sorted, and
+    # that order feeds `actor_map` insertion order — so actors.json and
+    # trustBoundaries came out in a different order on different machines and
+    # every re-run produced a spurious artefact diff. (#3004)
+    return sorted(source_files)
 
 
 def _collect_rs_source_files(repo: Path) -> list[Path]:
@@ -830,8 +969,8 @@ def _collect_rs_source_files(repo: Path) -> list[Path]:
     source_files: list[Path] = []
     for dirpath, dirnames, filenames in os.walk(repo, followlinks=False):
         cur = Path(dirpath)
-        dirnames[:] = [d for d in dirnames if d not in excluded_dirs]
-        for fname in filenames:
+        dirnames[:] = sorted(d for d in dirnames if d not in excluded_dirs)
+        for fname in sorted(filenames):
             if not fname.endswith(".rs"):
                 continue
             f = cur / fname
@@ -902,8 +1041,12 @@ SOROBAN_TOKEN_PATTERN = re.compile(
 SOROBAN_ADDRESS_PATTERN = re.compile(r"\bAddress\b")
 
 # Panic / unwrap in privileged paths (Rust-specific risk)
+# The trailing `\b` sat after a NON-word character (`!`, `)`, `(`), so it only
+# matched when the next character was a word character — which never happens
+# after `panic!(`, `.unwrap()` or `.expect(`. The pattern could not match
+# anything, so `panics_in_code` was 0 for every Soroban target. (#2811)
 SOROBAN_PANIC_PATTERN = re.compile(
-    r"\b(panic!|unwrap\(\)|expect\()\b",
+    r"\bpanic!\s*\(|\.unwrap\s*\(\s*\)|\.expect\s*\(",
 )
 
 
@@ -987,7 +1130,10 @@ def _build_soroban_actors(
             actor_map[name] = Actor(
                 name=name,
                 trustLevel=sa.get("trustLevel", ""),
-                powers=list(sa.get("powers", [])),
+                # `list(None)` raises when the key is PRESENT with a JSON null —
+                # a shape a hand-written scope.json really produces, and one the
+                # sibling `name` field was already hardened against. (#2796)
+                powers=[str(x) for x in (sa.get("powers") or [])],
                 type="scope-defined",
             )
 
@@ -1031,7 +1177,13 @@ def _build_soroban_actors(
                     actor_map["upgrader"].powers.append(power)
 
     # Pause capability
-    has_pause = any("pause" in res.emergency_functions for res in scan_results)
+    # `"pause" in <list>` is EXACT membership, but SOROBAN_EMERGENCY_PATTERN
+    # records tokens like `set_paused` / `unpause` / `is_paused` — the bare
+    # token "pause" is rarely one of them, so pause was reported absent on
+    # contracts that plainly have it. Test by substring, like the EVM branch
+    # already does. (#2816)
+    has_pause = any(
+        "pause" in fn for res in scan_results for fn in res.emergency_functions)
     if has_pause:
         if "pauser" not in actor_map:
             actor_map["pauser"] = Actor(
@@ -1090,7 +1242,8 @@ def _detect_soroban_trust_boundaries(
         total_panics = sum(r.panics_in_code for r in scan_results)
         boundaries.append(f"panic/unwrap risk → {total_panics} instances (DoS vector)")
 
-    has_pause = any("pause" in r.emergency_functions for r in scan_results)
+    has_pause = any(   # substring, not exact membership (#2816)
+        "pause" in fn for r in scan_results for fn in r.emergency_functions)
     if has_pause:
         boundaries.append("emergency → contract (pause/unpause)")
 
@@ -1215,12 +1368,17 @@ def _run_soroban_control_plane_scan(
     # (which additionally gates on authModel mentioning require_auth). (#1268)
     from audit_core.soroban import source as _sb
     from audit_core.soroban.detectors import SourceFile
+    # `_scan_rs_file` strips `#[cfg(test)] mod … { … }` before analysing, but
+    # this list re-read every file RAW — so a test module's helper functions
+    # reappeared as production functions missing `require_auth`, seeding a
+    # Phase-2 trust boundary from test code. Strip the same blocks here. (#3007)
     sb_sources: list[SourceFile] = []
     for f in source_files:
         try:
-            sb_sources.append(
-                SourceFile(str(f.relative_to(repo)), f.read_text(errors="replace"))
-            )
+            sb_sources.append(SourceFile(
+                str(f.relative_to(repo)),
+                _strip_cfg_test_modules(f.read_text(errors="replace")),
+            ))
         except OSError:
             continue
     missing_auth = _sb.missing_auth_functions(sb_sources)

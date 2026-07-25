@@ -1,4 +1,5 @@
 {
+  "framework": "foundry | hardhat | soroban | ape | cargo",
   "protocol": "",
   "category": "",
   "chains": [],
