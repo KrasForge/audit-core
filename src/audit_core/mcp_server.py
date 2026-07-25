@@ -38,10 +38,44 @@ DEFAULT_OUTPUT_DIR = "audit-output"
 # ── helpers ─────────────────────────────────────────────────────────────
 
 
+class RepoNotFound(ValueError):
+    """The ``repo`` argument does not name a directory.
+
+    Unlike 20 of the 29 p1 CLI handlers, `_resolve` only called `Path.resolve()`,
+    so a mistyped or hallucinated repo path created
+    ``<typo>/audit-output/p1_fingerprinting/`` and returned a normal success
+    payload — `ercsDetected: 0`, `dependencies: 0`, `contracts: 0`. The agent
+    reads that as "the target has no ERCs and no dependencies" and carries an
+    empty fingerprint into p2/p3: a silent clean security verdict on a target
+    that was never read. (#2729)
+    """
+
+
 def _resolve(repo: str, output_dir: str | None) -> tuple[Path, Path]:
     r = Path(repo).resolve()
-    o = Path(output_dir).resolve() if output_dir else r / DEFAULT_OUTPUT_DIR
+    if not r.is_dir():
+        raise RepoNotFound(f"repo is not a directory: {r}")
+    o = Path(output_dir).resolve() if output_dir else r / _configured_output_dir(r)
     return r, o
+
+
+def _configured_output_dir(repo: Path) -> str:
+    """The repo's `.audit-core.toml` ``output-dir``, or the built-in default.
+
+    `cli.main()` applies the config file's `output-dir` as the argparse default
+    for every subcommand; the MCP server hardcoded `audit-output`, so a project
+    with `output-dir = "reports"` had its artifacts split across two trees
+    depending on which surface produced them — and MCP `_upstream()` then read
+    the wrong, empty one and ran silently degraded. (#2987)
+    """
+    from audit_core.config import load_config
+    from audit_core.config import output_dir as _config_output_dir
+
+    try:
+        configured = _config_output_dir(load_config(repo, None))
+    except (OSError, ValueError):
+        return DEFAULT_OUTPUT_DIR
+    return configured or DEFAULT_OUTPUT_DIR
 
 
 def _load_json_file(path: Path) -> dict:
@@ -164,12 +198,24 @@ async def _write_and_return(path: Path, data: dict, ctx: Context | None = None) 
             )
         except Exception:
             pass  # no active subscription — safe to ignore
+    # Remember where this artifact actually landed. `read_artifact` used to
+    # resolve `audit://` under a resource root fixed at server start from the
+    # *relative* `--output-dir` in .mcp.json, while every tool defaults its
+    # output to `<repo>/audit-output` — so for any target other than the server's
+    # own cwd (the normal case) the URI a terse return handed back 404'd, and
+    # the documented "read the full artifact via that resource" workflow was
+    # broken for every tool. (#2642, #2738)
+    _ARTIFACT_PATHS[path.name] = path
     if _terse:
         return _terse_result(
             data, resource=f"audit://{path.name}",
             artifact=f"{path.parent.name}/{path.name}",
         )
     return data
+
+
+#: artifact filename → the path the tool that produced it wrote to, this session.
+_ARTIFACT_PATHS: dict[str, Path] = {}
 
 
 # ── Utility Tools ──────────────────────────────────────────────────────
@@ -265,10 +311,11 @@ def load_config(repo: str, config_path: str | None = None) -> dict:
 def run_pipeline(
     repo: str,
     output_dir: str | None = None,
-    skip_tools: bool = True,
-    keep_going: bool = True,
+    skip_tools: bool = False,
+    keep_going: bool = False,
     from_phase: int = 0,
     to_phase: int = 3,
+    only: int | None = None,
 ) -> dict:
     """Run the automated pipeline (phases 0→3) end to end and return a summary.
 
@@ -276,12 +323,20 @@ def run_pipeline(
     through ``audit-output/`` and validating between phase groups. Phases 4–9
     are manual/semi-automated and excluded. Returns per-step ok/failed status,
     validation results, and phase coverage.
+
+    Defaults match the ``audit-core run`` subcommand. They used to be
+    ``skip_tools=True, keep_going=True``, silently suppressing scope-recon's git
+    metadata, provenance-check's build verification and the whole
+    Slither/Aderyn/Mythril pass — a materially thinner audit than the CLI's,
+    with nothing in the docstring saying so — and never setting ``aborted`` when
+    a Phase-0 step failed. *only* runs a single phase, mirroring ``--only``.
+    (#2923)
     """
     from audit_core.run_pipeline import run_pipeline as _run
 
     r, o = _resolve(repo, output_dir)
     return _run(
-        r, o, frm=from_phase, to=to_phase,
+        r, o, frm=from_phase, to=to_phase, only=only,
         skip_tools=skip_tools, keep_going=keep_going,
     )
 
@@ -323,9 +378,18 @@ async def scope_recon(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
+    since: str = "",
+    until: str = "",
+    with_dependents: bool = False,
     ctx: Context | None = None,
 ) -> dict:
     """Phase 0.1 — Auto-populate scope.json from a repository.
+
+    *since* (with optional *until*) narrows ``inScope`` to the Solidity changed
+    between those git refs and records the narrowing in ``scope.diffScope`` —
+    diff-aware scoping for a re-audit or a PR-scoped engagement. *with_dependents*
+    additionally pulls in each changed file's reverse-dependency closure, because
+    a change can break its callers and not just the file that moved.
 
     Detects framework, Solidity files, dependencies, upgrade model, git metadata.
     """
@@ -334,6 +398,19 @@ async def scope_recon(
     r, o = _resolve(repo, output_dir)
     p0 = o / "p0_scoping"
     result = run_scope_recon(r, output_dir=p0, skip_tools=skip_tools)
+    # `apply_diff_scope` was referenced only from the CLI, so the whole
+    # diff-aware scoping capability was unreachable from the MCP surface — the
+    # documented primary interface. (#2697)
+    if since:
+        from audit_core.gitdiff import UnresolvableRef, apply_diff_scope
+
+        try:
+            apply_diff_scope(
+                result, r, since, until or None,
+                include_dependents=with_dependents,
+            )
+        except UnresolvableRef as exc:
+            return {"error": f"since: {exc}"}
     return await _write_and_return(p0 / "scope.json", result.to_dict(), ctx)
 
 
@@ -459,13 +536,18 @@ async def sbom(
 @mcp.tool()
 async def engagement_terms(
     repo: str,
+    terms_input: dict | None = None,
     output_dir: str | None = None,
     ctx: Context | None = None,
 ) -> dict:
     """Phase 0.8 — Rules-of-engagement capture + RoE gate → engagement-terms.json.
 
     Builds the structured RoE scaffold seeded from scope and computes the gate
-    that blocks live/privileged access until terms are signed.
+    that blocks live/privileged access until terms are signed. *terms_input* is
+    the captured RoE (the CLI's ``--input roe.json``): without it every field
+    stayed at its default, so the gate always returned "fail" and intake's
+    blocking "signed terms" item could never pass in a pure-MCP run, whatever
+    the real engagement said. (#2853)
     """
     from audit_core.phases.p0_scoping.rules_of_engagement import (
         run_engagement_terms,
@@ -476,7 +558,8 @@ async def engagement_terms(
     scope = _upstream(o, "p0_scoping", "scope.json")
     effort = _upstream(o, "p0_scoping", "effort-estimate.json") or None
     intake = _upstream(o, "p0_scoping", "intake.json") or None
-    result = run_engagement_terms(scope, None, effort, intake, output_dir=p0)
+    result = run_engagement_terms(
+        scope, terms_input or None, effort, intake, output_dir=p0)
     return await _write_and_return(
         p0 / "engagement-terms.json", result.to_dict(), ctx)
 
@@ -541,9 +624,18 @@ async def environment_setup(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
+    skip_tests: bool | None = None,
+    skip_coverage: bool | None = None,
     ctx: Context | None = None,
 ) -> dict:
-    """Phase 1.1 — Detect compiler, build system, test framework, run build + tests."""
+    """Phase 1.1 — Detect compiler, build system, test framework, run build + tests.
+
+    *skip_tests* and *skip_coverage* are independent, mirroring the CLI's
+    ``--skip-tests`` / ``--skip-coverage``; each defaults to *skip_tools*. They
+    used to be bound to that single flag, so "run the tests but skip the slow
+    coverage pass" — the CLI's `--skip-coverage` — was unrepresentable: the
+    agent either lost the test results or paid the multi-minute coverage
+    cost. (#2990)"""
     from audit_core.phases.p1_fingerprinting.environment_setup import (
         run_environment_setup,
     )
@@ -554,7 +646,8 @@ async def environment_setup(
     provenance = _upstream(o, "p0_scoping", "provenance.json")
     result = run_environment_setup(
         r, scope, provenance, output_dir=p1,
-        skip_tests=skip_tools, skip_coverage=skip_tools,
+        skip_tests=skip_tools if skip_tests is None else skip_tests,
+        skip_coverage=skip_tools if skip_coverage is None else skip_coverage,
     )
     return await _write_and_return(p1 / "environment.json", result.to_dict(), ctx)
 
@@ -5095,6 +5188,36 @@ def list_artifacts() -> dict:
 # ── Resources ──────────────────────────────────────────────────────────
 
 _ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
+    # Twenty-six artifacts the tools write were absent, so in terse mode — the
+    # repo default — their `audit://` URI resolved to
+    # `{"error": "unknown artifact: …"}` and the finding-level detail was
+    # unreachable over MCP; `list_artifacts` never listed them either. (#2638, #2733)
+    "targets.json": ("p0_scoping", "Multi-target engagement roll-up"),
+    "effort-estimate.json": ("p0_scoping", "Effort estimate: review-days, coverage gate"),
+    "deployment-set.json": ("p0_scoping", "Deployment set: chains, proxies, factories"),
+    "sbom.json": ("p0_scoping", "Software bill of materials for the dependency tree"),
+    "engagement-terms.json": ("p0_scoping", "Rules of engagement + RoE gate"),
+    "intake.json": ("p0_scoping", "Client intake questionnaire + readiness gate"),
+    "composability.json": ("p1_fingerprinting", "Composability / integration surface"),
+    "composability-assumptions.json": ("p1_fingerprinting", "External-call return-value assumptions"),
+    "token-compatibility.json": ("p1_fingerprinting", "Weird-ERC20 compatibility matrix"),
+    "read-only-reentrancy.json": ("p1_fingerprinting", "Read-only reentrancy surface map"),
+    "permit2-usage.json": ("p1_fingerprinting", "Permit2 / permit approval surface"),
+    "integration-hazards.json": ("p1_fingerprinting", "Version-specific integration hazards"),
+    "erc-compliance.json": ("p1_fingerprinting", "ERC compliance matrix"),
+    "storage-layout-diff.json": ("p1_fingerprinting", "Storage-layout diff for upgrade safety"),
+    "fork-delta.json": ("p1_fingerprinting", "Fork lineage: the modified code, ranked"),
+    "zk-provenance.json": ("p1_fingerprinting", "ZK circuit / verifier provenance"),
+    "known-exploit-matches.json": ("p1_fingerprinting", "Matches against historical DeFi exploits"),
+    "attack-scenarios.json": ("p2_threat_modeling", "Concrete attacker scenarios"),
+    "checklist.json": ("p2_threat_modeling", "Protocol-specific review checklist"),
+    "correlation.json": ("p2_threat_modeling", "Findings correlated against the threat model"),
+    "formal-verification.json": ("p2_threat_modeling", "Formal-verification plan / results"),
+    "taint.json": ("p3_automated_triage", "Inter-procedural taint (source to sink)"),
+    "invariant-derivation.json": ("p5_dynamic_analysis", "Derived checkable invariants"),
+    "invariant-discharge.json": ("p5_dynamic_analysis", "Which invariants were discharged, and how"),
+    "optimal-exploit-chains.json": ("p6_exploit_development", "Highest-impact exploit chains"),
+    "economic-optimum.json": ("p6_exploit_development", "Profit-maximising attack parameters"),
     "scope.json": ("p0_scoping", "Scope: target, in-scope files, dependencies, upgrade model"),
     "provenance.json": ("p0_scoping", "Provenance: commit verification, submodules, build"),
     "environment.json": ("p1_fingerprinting", "Environment: compiler, framework, build, tests"),
@@ -5190,10 +5313,19 @@ def _get_resource_root() -> Path:
 
 @mcp.resource("audit://{artifact}")
 def read_artifact(artifact: str) -> str:
-    """Read an audit artifact JSON file by name (e.g. 'fingerprint.json')."""
-    if artifact not in _ARTIFACT_MAP:
+    """Read an audit artifact JSON file by name (e.g. 'fingerprint.json').
+
+    Prefers the path the producing tool actually wrote this session, so the URI
+    a terse return handed back always resolves to that file rather than to
+    whatever sits under the server's start-up resource root. (#2642, #2738)
+    """
+    written = _ARTIFACT_PATHS.get(artifact)
+    if written is not None and written.exists():
+        return written.read_text()
+
+    entry = _ARTIFACT_MAP.get(artifact)
+    if entry is None:
         return json.dumps({"error": f"unknown artifact: {artifact}"})
-    entry = _ARTIFACT_MAP[artifact]
     phase_dir = entry[0]
     filename = entry[2] if len(entry) > 2 else artifact
     path = _get_resource_root() / phase_dir / filename

@@ -255,3 +255,66 @@ def test_unresolvable_since_ref_errors(tmp_path: Path) -> None:
     assert r.returncode != 0
     assert "could not resolve" in r.stderr
     assert not (out / "p0_scoping" / "scope.json").exists()
+
+
+# ── MCP-surface regressions ───────────────────────────────────────────────
+
+def test_terse_resource_uri_resolves_to_the_file_the_tool_wrote(tmp_path) -> None:
+    # `read_artifact` resolved `audit://` under a resource root fixed at server
+    # start from the *relative* `--output-dir` in .mcp.json, while every tool
+    # defaults its output to `<repo>/audit-output` — so for any target other
+    # than the server's own cwd (the normal case) the URI a terse return handed
+    # back 404'd, and the documented "read the full artifact via that resource"
+    # workflow was broken. (#2642, #2738)
+    import asyncio
+
+    from audit_core import mcp_server as ms
+
+    repo = tmp_path / "work" / "target"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "V.sol").write_text("contract V { function f() public {} }")
+    ms._resource_root = tmp_path / "elsewhere" / "audit-output"   # the .mcp.json root
+
+    asyncio.run(ms.skeleton(str(repo)))
+    body = json.loads(ms.read_artifact("skeleton.json"))
+    assert "error" not in body
+    assert body["totals"]
+
+
+def test_unmapped_artifacts_are_reachable(tmp_path: Path) -> None:
+    # Twenty-six artifacts the tools write were absent from `_ARTIFACT_MAP`, so
+    # in terse mode — the repo default — their `audit://` URI resolved to
+    # `{"error": "unknown artifact: …"}` and the finding-level detail was
+    # unreachable over MCP. (#2638, #2733)
+    from audit_core.mcp_server import _ARTIFACT_MAP
+
+    for name in ("effort-estimate.json", "sbom.json", "intake.json",
+                 "engagement-terms.json", "deployment-set.json", "targets.json",
+                 "composability-assumptions.json", "fork-delta.json",
+                 "erc-compliance.json", "storage-layout-diff.json"):
+        assert name in _ARTIFACT_MAP, name
+
+
+def test_mcp_tools_expose_the_cli_knobs() -> None:
+    # Each of these was reachable from the CLI and not from MCP, breaking the
+    # parity invariant CLAUDE.md states.
+    import inspect
+
+    from audit_core.mcp_server import (
+        engagement_terms,
+        environment_setup,
+        run_pipeline,
+        scope_recon,
+    )
+
+    sr = inspect.signature(scope_recon).parameters
+    assert {"since", "until", "with_dependents"} <= set(sr)          # #2697
+    assert "terms_input" in inspect.signature(engagement_terms).parameters  # #2853
+    es = inspect.signature(environment_setup).parameters
+    assert {"skip_tests", "skip_coverage"} <= set(es)                # #2990
+    rp = inspect.signature(run_pipeline).parameters
+    assert "only" in rp                                              # #2923
+    # …and the defaults now match the `audit-core run` subcommand, which had
+    # silently produced a materially thinner audit over MCP.
+    assert rp["skip_tools"].default is False
+    assert rp["keep_going"].default is False

@@ -27,16 +27,51 @@ def _write(path: Path, content: str) -> None:
 # ── helper tests ───────────────────────────────────────────────────────
 
 
-def test_resolve_defaults() -> None:
-    r, o = _resolve("/tmp/repo", None)
-    assert r == Path("/tmp/repo")
-    assert o == Path("/tmp/repo/audit-output")
+def test_resolve_defaults(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    r, o = _resolve(str(repo), None)
+    assert r == repo
+    assert o == repo / "audit-output"
 
 
-def test_resolve_custom_output() -> None:
-    r, o = _resolve("/tmp/repo", "/tmp/out")
-    assert r == Path("/tmp/repo")
+def test_resolve_custom_output(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    r, o = _resolve(str(repo), "/tmp/out")
+    assert r == repo
     assert o == Path("/tmp/out")
+
+
+def test_resolve_rejects_a_path_that_is_not_a_directory(tmp_path: Path) -> None:
+    # Unlike 20 of the 29 p1 CLI handlers, `_resolve` had no `is_dir()` guard,
+    # so a mistyped or hallucinated repo path created
+    # `<typo>/audit-output/p1_fingerprinting/` and returned a normal success
+    # payload — `ercsDetected: 0`, `contracts: 0` — which the agent reads as a
+    # clean verdict on a target that was never opened. (#2729)
+    import pytest
+
+    from audit_core.mcp_server import RepoNotFound
+
+    with pytest.raises(RepoNotFound):
+        _resolve(str(tmp_path / "typo"), None)
+    a_file = tmp_path / "a-file"
+    a_file.write_text("x")
+    with pytest.raises(RepoNotFound):
+        _resolve(str(a_file), None)
+    assert not (tmp_path / "typo").exists()
+
+
+def test_resolve_honours_the_project_config_output_dir(tmp_path: Path) -> None:
+    # `cli.main()` applies the config file's `output-dir` to every subcommand;
+    # the MCP server hardcoded `audit-output`, so a project with
+    # `output-dir = "reports"` had its artifacts split across two trees and
+    # `_upstream()` then read the wrong, empty one. (#2987)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / ".audit-core.toml").write_text('output-dir = "reports"\n')
+    _r, o = _resolve(str(repo), None)
+    assert o == repo / "reports"
 
 
 def test_write_and_return(tmp_path: Path) -> None:
@@ -210,7 +245,7 @@ def test_artifact_map_completeness() -> None:
     assert "incentive-simulation.json" in _ARTIFACT_MAP
     assert "adversary-hypotheses.json" in _ARTIFACT_MAP
     assert "skeleton.json" in _ARTIFACT_MAP
-    assert len(_ARTIFACT_MAP) == 81
+    assert len(_ARTIFACT_MAP) == 107
 
 
 def test_read_artifact_unknown() -> None:
@@ -774,7 +809,7 @@ def test_list_artifacts_tool(tmp_path: Path) -> None:
         loop.close()
         data = json.loads(result[0].text)
         assert "artifacts" in data
-        assert len(data["artifacts"]) == 81
+        assert len(data["artifacts"]) == 107
         # All should show exists=False on empty dir
         assert all(a["exists"] is False for a in data["artifacts"])
         # Check structure
