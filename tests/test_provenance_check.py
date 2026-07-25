@@ -82,11 +82,19 @@ def test_provenance_full_roundtrip() -> None:
 
 
 def test_verify_commit_matches(tmp_path: Path) -> None:
+    # Mock rewritten for #2573: verification now also requires a clean work
+    # tree, so `git status --porcelain -uno` must report nothing here — the old
+    # single-return mock made every command look like dirty status output.
     import subprocess
-    with patch("audit_core.phases.p0_scoping.provenance_check.run") as m:
-        m.return_value = subprocess.CompletedProcess(
-            [], 0, stdout="abc123def456789\n", stderr="",
-        )
+
+    def mock_run(cmd, **kwargs):
+        if "status" in cmd:
+            return subprocess.CompletedProcess([], 0, stdout="", stderr="")
+        return subprocess.CompletedProcess([], 0, stdout="abc123def456789\n", stderr="")
+
+    with patch(
+        "audit_core.phases.p0_scoping.provenance_check.run", side_effect=mock_run,
+    ):
         verified, actual = verify_commit(tmp_path, "abc123")
     assert verified is True
     assert actual == "abc123def456789"
@@ -172,14 +180,21 @@ def test_verify_submodules_error(tmp_path: Path) -> None:
 
 
 def test_check_vendored_deps_clean(tmp_path: Path) -> None:
+    # Rewritten for #3016: this used to assert that an empty git result for a
+    # plain (non-submodule) vendored dir is a *clean* dep. It isn't — there is
+    # no upstream reference to diff against, so the dep is unverifiable and the
+    # entry must carry that instead of reading as checked-and-clean.
     (tmp_path / "lib" / "oz").mkdir(parents=True)
     import subprocess
     with patch("audit_core.phases.p0_scoping.provenance_check.run") as m:
         m.return_value = subprocess.CompletedProcess([], 0, stdout="", stderr="")
-        deps = check_vendored_deps(tmp_path)
+        failed: list[str] = []
+        deps = check_vendored_deps(tmp_path, degraded=failed)
     assert len(deps) == 1
     assert deps[0].path == "lib/oz"
     assert deps[0].locallyModified is False
+    assert "UNVERIFIABLE" in (deps[0].diffSummary or "")
+    assert failed
 
 
 def test_check_vendored_deps_modified(tmp_path: Path) -> None:
@@ -378,11 +393,18 @@ def test_run_provenance_check_with_git(tmp_path: Path) -> None:
 
     scope = {"target": {"commit": "abc123", "framework": "foundry"}}
 
+    # Mock rewritten for #2573: a clean work tree is now part of "verified", so
+    # the status probe returns no output (the old blanket mock made it dirty).
     import subprocess
-    with patch("audit_core.phases.p0_scoping.provenance_check.run") as m:
-        m.return_value = subprocess.CompletedProcess(
-            [], 0, stdout="abc123def456\n", stderr="",
-        )
+
+    def mock_run(cmd, **kwargs):
+        if "status" in cmd:
+            return subprocess.CompletedProcess([], 0, stdout="", stderr="")
+        return subprocess.CompletedProcess([], 0, stdout="abc123def456\n", stderr="")
+
+    with patch(
+        "audit_core.phases.p0_scoping.provenance_check.run", side_effect=mock_run,
+    ):
         result = run_provenance_check(
             tmp_path, scope, output_dir=tmp_path / "out", skip_tools=True,
         )
@@ -691,8 +713,10 @@ def test_run_provenance_commit_verified_status(tmp_path: Path) -> None:
     scope = {"target": {"commit": "abc123"}}
     import subprocess
 
+    # `status` added to the clean branch for #2573 — verification now requires a
+    # clean work tree as well as a matching HEAD.
     def mock_run(cmd, **kwargs):
-        if "submodule" in cmd:
+        if "submodule" in cmd or "status" in cmd:
             return subprocess.CompletedProcess([], 0, stdout="", stderr="")
         return subprocess.CompletedProcess([], 0, stdout="abc123def\n", stderr="")
 
@@ -935,10 +959,18 @@ def test_verify_commit_tolerates_whitespace_in_expected(tmp_path: Path) -> None:
     # A pinned commit carrying a trailing newline/space in scope.json must still
     # verify against a HEAD that genuinely matches — expected is stripped like
     # the resolved HEAD is.
+    # Mock rewritten for #2573: the clean-work-tree probe must return empty
+    # output, otherwise the (unrelated) whitespace assertion would fail on a
+    # tree the mock made look dirty.
     head = "a" * 40
     proc = type("P", (), {"returncode": 0, "stdout": head + "\n", "stderr": ""})()
+    clean = type("P", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+    def mock_run(cmd, **kwargs):
+        return clean if "status" in cmd else proc
+
     with patch(
-        "audit_core.phases.p0_scoping.provenance_check._run", return_value=proc,
+        "audit_core.phases.p0_scoping.provenance_check._run", side_effect=mock_run,
     ):
         verified, actual = verify_commit(tmp_path, "  " + head + "  \n")
     assert verified is True
@@ -956,3 +988,289 @@ def test_find_soroban_workspace_keeps_build_target_member(tmp_path: Path) -> Non
            '[package]\nname = "x"\n[dependencies]\nsoroban-sdk = "20"\n')
     # A member dir merely ENDING in "target" must not be skipped as a build dir.
     assert _find_soroban_workspace(tmp_path) == member
+
+
+# ── #2573 — a dirty work tree must never read as "verified" ──────────────────
+
+
+def test_verify_commit_rejects_dirty_worktree(tmp_path: Path) -> None:
+    # HEAD matched the client's pinned SHA but the tracked source had been
+    # modified in place (a backdoored src/Vault.sol), and the check reported
+    # commitVerified=True — an affirmative false claim that the audited bytes
+    # are the pinned commit. (#2573)
+    import subprocess
+    head = "abc123def456"
+
+    def mock_run(cmd, **kwargs):
+        if "status" in cmd:
+            return subprocess.CompletedProcess(
+                [], 0, stdout=" M src/Vault.sol\n", stderr="",
+            )
+        return subprocess.CompletedProcess([], 0, stdout=head + "\n", stderr="")
+
+    dirty: list[str] = []
+    with patch(
+        "audit_core.phases.p0_scoping.provenance_check.run", side_effect=mock_run,
+    ) as m:
+        verified, actual = verify_commit(tmp_path, head, dirty=dirty)
+    assert verified is False
+    assert actual == head
+    assert dirty == ["src/Vault.sol"]
+    # `-uno`: the default audit-output/ directory is untracked and must not
+    # make every run look dirty.
+    status_cmd = [c.args[0] for c in m.call_args_list if "status" in c.args[0]][0]
+    assert "-uno" in status_cmd
+
+
+def test_verify_commit_unreadable_status_is_not_verified(tmp_path: Path) -> None:
+    # `git status` could not run (rc 127), so work-tree cleanliness is UNKNOWN —
+    # "couldn't check" must not collapse to a verified commit. (#2573)
+    import subprocess
+    head = "abc123def456"
+
+    def mock_run(cmd, **kwargs):
+        if "status" in cmd:
+            return subprocess.CompletedProcess([], 127, stdout="", stderr="no git")
+        return subprocess.CompletedProcess([], 0, stdout=head + "\n", stderr="")
+
+    degraded: list[str] = []
+    with patch(
+        "audit_core.phases.p0_scoping.provenance_check.run", side_effect=mock_run,
+    ):
+        verified, actual = verify_commit(tmp_path, head, degraded=degraded)
+    assert verified is False
+    assert actual == head
+    assert degraded
+
+
+def test_run_provenance_dirty_worktree_reported(tmp_path: Path) -> None:
+    # End to end: a target whose tracked source differs from the pinned commit
+    # was reported as commitVerified=True / status "verified" with no note, so
+    # the report asserted the audited bytes were the client's commit. (#2573)
+    (tmp_path / ".git").mkdir()
+    import subprocess
+    head = "abc123def456"
+
+    def mock_run(cmd, **kwargs):
+        if "submodule" in cmd:
+            return subprocess.CompletedProcess([], 0, stdout="", stderr="")
+        if "status" in cmd:
+            return subprocess.CompletedProcess(
+                [], 0, stdout=" M src/Vault.sol\n", stderr="",
+            )
+        return subprocess.CompletedProcess([], 0, stdout=head + "\n", stderr="")
+
+    with patch("audit_core.phases.p0_scoping.provenance_check.which", return_value=True):
+        with patch(
+            "audit_core.phases.p0_scoping.provenance_check.run", side_effect=mock_run,
+        ):
+            result = run_provenance_check(
+                tmp_path,
+                {"target": {"commit": head}},
+                output_dir=tmp_path / "out",
+                skip_tools=True,
+            )
+
+    assert result.commitVerified is False
+    assert result.commitVerificationStatus == "unverified"
+    assert "WORKING TREE DIRTY" in result.notes
+    assert "src/Vault.sol" in result.notes
+
+
+# ── #2719 — a commit-pin mismatch must be visible in the artifact ────────────
+
+
+def test_run_provenance_commit_mismatch_note(tmp_path: Path) -> None:
+    # A pin mismatch — the strongest provenance failure this module detects —
+    # produced no note at all, so the artifact (and the rendered report, which
+    # collapses the three-state status to Verified: Yes/No) was identical to a
+    # run where the client pinned nothing. (#2719)
+    (tmp_path / ".git").mkdir()
+    import subprocess
+    pinned = "1" * 40
+
+    def mock_run(cmd, **kwargs):
+        if "submodule" in cmd or "status" in cmd:
+            return subprocess.CompletedProcess([], 0, stdout="", stderr="")
+        return subprocess.CompletedProcess([], 0, stdout="c157868abc\n", stderr="")
+
+    with patch("audit_core.phases.p0_scoping.provenance_check.which", return_value=True):
+        with patch(
+            "audit_core.phases.p0_scoping.provenance_check.run", side_effect=mock_run,
+        ):
+            mismatch = run_provenance_check(
+                tmp_path,
+                {"target": {"commit": pinned}},
+                output_dir=tmp_path / "out",
+                skip_tools=True,
+            )
+            no_pin = run_provenance_check(
+                tmp_path, {}, output_dir=tmp_path / "out", skip_tools=True,
+            )
+
+    assert mismatch.commitVerificationStatus == "unverified"
+    assert "COMMIT MISMATCH" in mismatch.notes
+    assert pinned in mismatch.notes
+    assert "c157868abc" in mismatch.notes
+    # the two runs must no longer be indistinguishable
+    assert no_pin.notes != mismatch.notes
+    assert "COMMIT MISMATCH" not in no_pin.notes
+
+
+# ── #2714 — a build that never ran is not a build that failed to compile ─────
+
+
+def test_build_reproducible_timeout_not_a_compile_failure(tmp_path: Path) -> None:
+    # rc 124 is the runner's timeout, not a compiler verdict; reporting "build
+    # failed to compile" told the client their source does not compile when a
+    # cold `forge build` merely exceeded the 120s budget. (#2714)
+    import subprocess
+    with patch("audit_core.phases.p0_scoping.provenance_check.which", return_value=True):
+        with patch("audit_core.phases.p0_scoping.provenance_check.run") as m:
+            m.return_value = subprocess.CompletedProcess(
+                [], 124, stdout="", stderr="timed out",
+            )
+            reproducible, note = check_build_reproducible(tmp_path, "foundry")
+    assert reproducible is False
+    assert "timed out" in note
+    assert "not verified" in note
+    assert "failed to compile" not in note
+
+
+def test_build_reproducible_unrunnable_toolchain_not_a_compile_failure(
+    tmp_path: Path,
+) -> None:
+    # rc 127 (binary vanished between `which` and the run) and rc 126 (output
+    # was not decodable) mean no compile verdict was produced. (#2714)
+    import subprocess
+    for rc in (126, 127):
+        with patch(
+            "audit_core.phases.p0_scoping.provenance_check.which", return_value=True,
+        ):
+            with patch("audit_core.phases.p0_scoping.provenance_check.run") as m:
+                m.return_value = subprocess.CompletedProcess([], rc, stdout="", stderr="")
+                reproducible, note = check_build_reproducible(tmp_path, "hardhat")
+        assert reproducible is False
+        assert "could not be executed" in note
+        assert "failed to compile" not in note
+
+
+# ── #2574 — an unreachable RPC is an unknown, not "nothing is deployed" ──────
+
+
+def test_verify_evm_fetch_failure_is_unknown_not_absent(tmp_path: Path) -> None:
+    # `cast` exited non-zero (unreachable RPC / timeout / vanished binary) with
+    # empty stdout, and the empty output was reported as the factual claim "No
+    # deployed bytecode at <addr>" — an assertion about chain state derived from
+    # a command that never answered. (#2574)
+    import subprocess
+    scope = {
+        "chains": [{
+            "name": "Ethereum",
+            "addresses": {"Vault": "0xdeadbeef"},
+            "rpcUrl": "https://rpc.example",
+        }],
+    }
+    for rc in (1, 124, 127):
+        with patch(
+            "audit_core.phases.p0_scoping.provenance_check.which", return_value=True,
+        ):
+            with patch("audit_core.phases.p0_scoping.provenance_check.run") as m:
+                m.return_value = subprocess.CompletedProcess(
+                    [], rc, stdout="", stderr="connection refused",
+                )
+                matched, notes = verify_deployed_bytecode(tmp_path, scope, "foundry")
+        assert matched is False
+        assert "Could not fetch bytecode" in notes
+        assert f"cast exited {rc}" in notes
+        assert "No deployed bytecode" not in notes
+
+
+# ── #3016 — a vendored dir with no reference is unverifiable, not clean ──────
+
+
+def test_check_vendored_deps_plain_dir_not_reported_clean(tmp_path: Path) -> None:
+    # A plain vendored dir was diffed against the index, which is empty by
+    # construction in a freshly cloned audit target — so a heavily modified
+    # vendored dependency was recorded as locallyModified=False with no
+    # degradation, a false clean in an integrity check. (#3016)
+    (tmp_path / "lib" / "solmate").mkdir(parents=True)
+    import subprocess
+    with patch("audit_core.phases.p0_scoping.provenance_check.run") as m:
+        m.return_value = subprocess.CompletedProcess([], 0, stdout="", stderr="")
+        failed: list[str] = []
+        deps = check_vendored_deps(tmp_path, degraded=failed)
+    assert len(deps) == 1
+    assert "UNVERIFIABLE" in (deps[0].diffSummary or "")
+    assert any("lib/solmate" in reason for reason in failed)
+    # working-tree status (which can still *prove* modification), not a
+    # diff against the index
+    assert m.call_args.args[0][:3] == ["git", "status", "--porcelain"]
+
+
+def test_run_provenance_plain_vendored_dep_degrades(tmp_path: Path) -> None:
+    # The orchestrator logged "vendored deps: 1 (none modified)" and emitted
+    # degraded=False / completeness=1.0 for a dependency whose integrity was
+    # never established. (#3016)
+    (tmp_path / ".git").mkdir()
+    (tmp_path / "lib" / "solmate").mkdir(parents=True)
+    import subprocess
+
+    def mock_run(cmd, **kwargs):
+        if "rev-parse" in cmd:
+            return subprocess.CompletedProcess([], 0, stdout="abc123\n", stderr="")
+        return subprocess.CompletedProcess([], 0, stdout="", stderr="")
+
+    with patch("audit_core.phases.p0_scoping.provenance_check.which", return_value=True):
+        with patch(
+            "audit_core.phases.p0_scoping.provenance_check.run", side_effect=mock_run,
+        ):
+            result = run_provenance_check(
+                tmp_path, {}, output_dir=tmp_path / "out", skip_tools=True,
+            )
+
+    assert result.degraded is True
+    assert result.completeness < 1.0
+    assert "lib/solmate" in result.notes
+
+
+def test_check_vendored_deps_plain_dir_modification_still_detected(
+    tmp_path: Path,
+) -> None:
+    # The unverifiable path must not swallow a real positive: non-empty status
+    # output still means the vendored dep was locally modified. (#3016)
+    (tmp_path / "lib" / "solmate").mkdir(parents=True)
+    import subprocess
+    with patch("audit_core.phases.p0_scoping.provenance_check.run") as m:
+        m.return_value = subprocess.CompletedProcess(
+            [], 0, stdout=" M lib/solmate/ERC20.sol\n", stderr="",
+        )
+        deps = check_vendored_deps(tmp_path)
+    assert deps[0].locallyModified is True
+    assert "ERC20.sol" in (deps[0].diffSummary or "")
+
+
+# ── #3019 — submodule paths may contain spaces ──────────────────────────────
+
+
+def test_verify_submodules_path_with_spaces(tmp_path: Path) -> None:
+    # Whitespace-splitting the status line truncated "lib/my dep" to "lib/my",
+    # attributing the pin verdict to a path that does not exist and hiding the
+    # real submodule from any consumer keying on submodules[].path. (#3019)
+    import subprocess
+    with patch("audit_core.phases.p0_scoping.provenance_check.run") as m:
+        m.return_value = subprocess.CompletedProcess(
+            [], 0,
+            stdout=(
+                " abc123 lib/my dep (v5)\n"
+                " abc124 lib/ok\n"
+                "+def456 lib/other dep (heads/main)\n"
+            ),
+            stderr="",
+        )
+        entries = verify_submodules(tmp_path)
+    by_path = {e.path: e for e in entries}
+    assert set(by_path) == {"lib/my dep", "lib/ok", "lib/other dep"}
+    assert by_path["lib/my dep"].pinnedTo == "abc123"
+    assert by_path["lib/my dep"].verified is True
+    assert by_path["lib/other dep"].verified is False

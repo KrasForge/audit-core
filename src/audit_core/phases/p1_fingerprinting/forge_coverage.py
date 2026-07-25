@@ -239,12 +239,49 @@ def records_to_test_coverage(
     return cov, zero_cov, low_branch
 
 
+# ── production-path filtering ──────────────────────────────────────────────
+#
+# forge reports coverage for the repo's own ``test/`` and ``script/`` files, and
+# solidity-coverage (the hardhat sibling reuses these classifiers) reports mocks.
+# A deploy script or a mock token at 0% is not a review blind spot: emitting it
+# put ``script/Deploy.s.sol`` and ``test/mocks/MockERC20.sol`` into
+# ``attack-surface.json.testCoverage.zeroCoverage``, from where p2
+# ``review_planning._extract_untested_paths`` pushed them onto the manual-review
+# queue and the report listed them as audit blind spots. The identical p3
+# classifier already filters these (#1852); the p1 copy did not. (#2845)
+_NON_PRODUCTION_DIRS = frozenset({"script", "scripts", "test", "tests"})
+
+
+def _is_production_path(path: str) -> bool:
+    """Whether *path* is a production source file (not a test/mock/script).
+
+    Mirrors ``p3_automated_triage.coverage_analysis._is_production_path``:
+    directory names are matched on ``/`` boundaries so ``latest/`` /
+    ``greatest/`` / ``attest/`` / ``contest/`` are not mistaken for a ``test/``
+    directory, while ``mock`` is matched as a substring of any segment so
+    ``mocks/``, ``__mocks__/`` and ``MockToken.sol`` stay excluded. (#2845)
+    """
+    segs = path.split("/")
+    if any(d.lower() in _NON_PRODUCTION_DIRS for d in segs[:-1]):
+        return False
+    return not any("mock" in s.lower() for s in segs)
+
+
 # ── coverage classification ────────────────────────────────────────────────
 
 
 def classify_zero_coverage(records: list[dict]) -> list[str]:
-    """Return file paths with 0% line *and* 0% function coverage."""
-    return [r["file"] for r in records if r["line"] == 0.0 and r["function"] == 0.0]
+    """Return file paths with 0% line *and* 0% function coverage.
+
+    Test / mock / script files are excluded — they are not production review
+    blind spots and would otherwise be reported as untested critical
+    paths. (#2845)
+    """
+    return [
+        r["file"] for r in records
+        if r["line"] == 0.0 and r["function"] == 0.0
+        and _is_production_path(r["file"])
+    ]
 
 
 def classify_low_branch(
@@ -252,11 +289,16 @@ def classify_low_branch(
     threshold: float = 50.0,
 ) -> list[CoverageBranchEntry]:
     """Return files whose branch coverage is below *threshold*
-    but not at pure zero (those go to zeroCoverage instead)."""
+    but not at pure zero (those go to zeroCoverage instead).
+
+    Test / mock / script files are excluded from the blind-spot list. (#2845)
+    """
     entries: list[CoverageBranchEntry] = []
     for r in records:
         # branchless files carry a -1 sentinel (N/A) and are not "low". (#925)
-        if 0.0 <= r["branch"] < threshold and not (r["line"] == 0.0 and r["function"] == 0.0):
+        if 0.0 <= r["branch"] < threshold \
+                and not (r["line"] == 0.0 and r["function"] == 0.0) \
+                and _is_production_path(r["file"]):
             entries.append(CoverageBranchEntry(
                 contract=r["file"],
                 statement=r["statement"],
@@ -284,10 +326,13 @@ def find_untested_critical_paths(
     uncovered_set = set(zero_coverage)
     low_branch_set = {e.contract for e in low_branch}
 
-    # From attack surface entries
-    for entry in attack_surface.get("attackSurface", []):
-        target = entry.get("target", "")
-        priority = entry.get("priority", "")
+    # From attack surface entries. ``or []`` / ``or ""`` throughout: a
+    # hand-edited or partially-populated upstream artifact can carry an explicit
+    # JSON ``null`` for these keys, which ``get(k, default)`` hands straight back
+    # — iterating it aborted Phase 1.5.1 instead of degrading. (#3051)
+    for entry in attack_surface.get("attackSurface") or []:
+        target = entry.get("target") or ""
+        priority = entry.get("priority") or ""
         if priority != "high":
             continue
         if target in uncovered_set:
@@ -298,16 +343,16 @@ def find_untested_critical_paths(
     # From lifecycle — untested lifecycle transitions. Post-#1766 the source
     # paths live in ``files`` (entryFunctions holds function names); fall back to
     # entryFunctions for the pre-#1766 artifact shape.
-    for lc in attack_surface.get("lifecycle", []):
-        state = lc.get("state", "")
-        for fn_path in (lc.get("files") or lc.get("entryFunctions", [])):
+    for lc in attack_surface.get("lifecycle") or []:
+        state = lc.get("state") or ""
+        for fn_path in (lc.get("files") or lc.get("entryFunctions") or []):
             if fn_path in uncovered_set:
                 critical.append(f"{state} lifecycle ({fn_path}, zero coverage)")
 
     # From async boundaries — untested async flows
-    for ab in attack_surface.get("asyncBoundaries", []):
-        pattern = ab.get("pattern", "")
-        for bf in ab.get("files", []):
+    for ab in attack_surface.get("asyncBoundaries") or []:
+        pattern = ab.get("pattern") or ""
+        for bf in ab.get("files") or []:
             if bf in uncovered_set:
                 critical.append(f"{pattern} async flow ({bf}, zero coverage)")
 
@@ -334,9 +379,12 @@ def find_untested_privileged_functions(
     # whenever ANY file is at risk, which swamped the signal with false
     # positives on fully-covered admin functions. Un-annotated powers can't be
     # mapped and are left unflagged. (#926)
+    # ``or []`` rather than ``get(k, [])``: an ``actors.json`` with
+    # ``"actors": null`` (or an actor with ``"powers": null``) is a present key
+    # holding ``None``, which the default form does not cover. (#3051)
     untested: list[str] = []
-    for actor in actors.get("actors", []):
-        for power in actor.get("powers", []):
+    for actor in actors.get("actors") or []:
+        for power in actor.get("powers") or []:
             m = re.search(r"\(([^()]*\.(?:sol|rs))\)", power)
             if m and m.group(1).strip().rsplit("/", 1)[-1] in at_risk_bases:
                 untested.append(power)
@@ -344,13 +392,19 @@ def find_untested_privileged_functions(
 
 
 def check_adversarial_tests(fingerprint: dict) -> bool:
-    """Check whether adversarial tests exist from test scan data."""
-    test_scan = fingerprint.get("testScan", {})
+    """Check whether adversarial tests exist from test scan data.
+
+    A fingerprint carrying ``"testScan": null`` (hand-edited or only partially
+    populated) is a present key holding ``None``, so ``get("testScan", {})``
+    returned ``None`` and the phase died on ``None.get``. The counts get the
+    same treatment — ``None > 0`` raises too. (#3051)
+    """
+    test_scan = fingerprint.get("testScan") or {}
     if test_scan.get("adversarialTestsExist"):
         return True
-    if test_scan.get("invariantTestCount", 0) > 0:
+    if (test_scan.get("invariantTestCount") or 0) > 0:
         return True
-    if test_scan.get("revertTestCount", 0) > 0:
+    if (test_scan.get("revertTestCount") or 0) > 0:
         return True
     return False
 
@@ -366,6 +420,18 @@ def _unique(items: list[str]) -> list[str]:
 
 
 # ── orchestrator ────────────────────────────────────────────────────────────
+
+
+def _mtime(path: Path) -> int | None:
+    """Modification time of *path* in ns, or ``None`` when unavailable.
+
+    Used to tell an lcov.info this run wrote from one an earlier run left
+    behind; an unreadable path degrades to ``None``, never raises. (#2847)
+    """
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return None
 
 
 def run_forge_coverage(
@@ -385,10 +451,25 @@ def run_forge_coverage(
     _log("starting forge coverage analysis")
 
     records: list[dict] = []
+    # Why coverage data is missing / partial, when it is. Without it an empty
+    # result reads as "nothing untested" — the same "empty ≠ clean" trap #2847
+    # was about. Recorded in the raw analysis text below.
+    degraded: str | None = None
 
     if not skip_tools and which("forge"):
         # Primary: LCOV structured output
         _log("running forge coverage --report lcov")
+        lcov_path = repo / "lcov.info"
+        # Snapshot the pre-run mtime. ``forge coverage`` exits non-zero whenever
+        # ANY test in the target suite fails — extremely common on an audit
+        # snapshot — yet still writes a complete lcov.info, so the exit code
+        # alone cannot distinguish "no report" from "report + failing tests".
+        # Gating the read on ``returncode == 0`` discarded a valid tracefile and
+        # left testCoverage empty, i.e. a wholly untested contract was reported
+        # as having no coverage gaps. The mtime is what separates this run's
+        # tracefile from a stale one left behind by an earlier run, which must
+        # never be read as fresh coverage. (#2847)
+        pre_mtime = _mtime(lcov_path)
         # forge compiles + runs the untrusted repo suite (which can shell out
         # via vm.ffi), so run it under a scrubbed environment that hides the
         # parent process's secrets. (#1827)
@@ -398,12 +479,20 @@ def run_forge_coverage(
                 cwd=repo,
                 timeout=600,
             )
-        lcov_path = repo / "lcov.info"
-        if lcov_result.returncode == 0 and lcov_path.exists():
+        post_mtime = _mtime(lcov_path)
+        wrote_lcov = post_mtime is not None and post_mtime != pre_mtime
+        if post_mtime is not None and (lcov_result.returncode == 0 or wrote_lcov):
             lcov_content = lcov_path.read_text(errors="replace")
             save_raw(output_dir, "forge-coverage-lcov", lcov_content)
             records = parse_lcov_to_records(lcov_content)
             _log(f"parsed {len(records)} contract coverage records from lcov")
+            if lcov_result.returncode != 0:
+                degraded = (
+                    f"forge coverage exited {lcov_result.returncode} (failing "
+                    "tests in the target suite); coverage read from the "
+                    "lcov.info this run still wrote"
+                )
+                _log(degraded)
 
         # Fallback: summary table (regex-based)
         if not records:
@@ -417,14 +506,26 @@ def run_forge_coverage(
             save_raw(output_dir, "forge-coverage-summary", result.stdout)
             if result.stderr:
                 save_raw(output_dir, "forge-coverage-summary-stderr", result.stderr)
+            # Parse the table whatever the exit code, for the same reason as the
+            # LCOV path: a failing test fails the command but the summary is
+            # still printed. (#2847)
+            records = parse_forge_coverage(result.stdout or "")
             if result.returncode == 0:
-                records = parse_forge_coverage(result.stdout)
                 _log(f"parsed {len(records)} records from summary (fallback)")
             else:
-                _log(f"forge coverage failed (exit {result.returncode})")
+                _log(f"forge coverage failed (exit {result.returncode}); "
+                     f"parsed {len(records)} records from its summary anyway")
+                degraded = (
+                    f"forge coverage failed (exit {result.returncode})"
+                    if records
+                    else f"forge coverage failed (exit {result.returncode}) and "
+                         "produced no parseable report"
+                )
     elif skip_tools:
+        degraded = "forge not run (--skip-tools)"
         _log("skipping forge (--skip-tools)")
     else:
+        degraded = "forge not found on PATH"
         _log("forge not found on PATH")
 
     # Classify coverage
@@ -455,10 +556,21 @@ def run_forge_coverage(
         adversarialTestsExist=adversarial,
     )
 
-    # Save raw summary
+    # Save raw summary. An empty result whose cause is a tool that could not run
+    # must not read as a clean bill of health, so the degradation is stated up
+    # front. (#2847)
+    notes: list[str] = []
+    if degraded:
+        notes.append(f"NOTE: {degraded}.")
+    if not records:
+        notes.append(
+            "NOTE: no coverage data parsed — coverage is UNKNOWN here, not clean.",
+        )
+
     lines = [
         "=== Phase 1.5.1 — Forge Coverage Analysis ===",
         "",
+        *([*notes, ""] if notes else []),
         f"Contracts scanned: {len(records)}",
         f"Zero coverage: {len(zero_cov)}",
         f"Low branch coverage (<50%): {len(low_branch)}",

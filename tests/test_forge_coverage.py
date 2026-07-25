@@ -800,3 +800,223 @@ def test_find_untested_critical_paths_reads_lifecycle_files_field():
     out = find_untested_critical_paths(["src/Vault.sol"], [], attack_surface)
     assert any("Emergency/Migration lifecycle" in c and "src/Vault.sol" in c
                for c in out)
+
+
+# ── production-path filtering (#2845) ───────────────────────────────────────
+
+
+class TestProductionPathFilter:
+    """#2845: forge reports `test/`/`script/` files (and solidity-coverage
+    reports mocks); emitting them as zero-coverage put a deploy script and a
+    mock token on the manual-review queue as audit blind spots. The identical
+    p3 classifier already filtered them (#1852); the p1 copy did not."""
+
+    RECORDS = [
+        {"file": "src/Strategy.sol", "line": 0.0, "statement": 0.0,
+         "branch": 0.0, "function": 0.0},
+        {"file": "script/Deploy.s.sol", "line": 0.0, "statement": 0.0,
+         "branch": 0.0, "function": 0.0},
+        {"file": "test/mocks/MockERC20.sol", "line": 0.0, "statement": 0.0,
+         "branch": 0.0, "function": 0.0},
+    ]
+
+    def test_zero_coverage_excludes_scripts_and_mocks(self):
+        # A deploy script / mock token at 0% is not a production blind spot; only
+        # the real source file may reach zeroCoverage. (#2845)
+        zero = classify_zero_coverage(self.RECORDS)
+        assert zero == ["src/Strategy.sol"]
+
+    def test_low_branch_excludes_scripts_and_mocks(self):
+        # Same filter on the low-branch list — a half-tested test helper is not
+        # an auditor's blind spot. (#2845)
+        records = [
+            {"file": "src/Vault.sol", "line": 80.0, "statement": 80.0,
+             "branch": 20.0, "function": 90.0},
+            {"file": "test/Vault.t.sol", "line": 80.0, "statement": 80.0,
+             "branch": 20.0, "function": 90.0},
+            {"file": "script/Deploy.s.sol", "line": 80.0, "statement": 80.0,
+             "branch": 20.0, "function": 90.0},
+            {"file": "src/mocks/MockOracle.sol", "line": 80.0, "statement": 80.0,
+             "branch": 20.0, "function": 90.0},
+        ]
+        assert [e.contract for e in classify_low_branch(records)] == ["src/Vault.sol"]
+
+    def test_lcov_records_are_filtered_too(self):
+        lcov = (
+            "TN:\nSF:src/Strategy.sol\nLF:12\nLH:0\nFNF:4\nFNH:0\nBRF:2\nBRH:0\n"
+            "end_of_record\n"
+            "TN:\nSF:script/Deploy.s.sol\nLF:20\nLH:0\nFNF:3\nFNH:0\nBRF:0\nBRH:0\n"
+            "end_of_record\n"
+            "TN:\nSF:test/mocks/MockERC20.sol\nLF:15\nLH:0\nFNF:5\nFNH:0\nBRF:0\n"
+            "BRH:0\nend_of_record\n"
+        )
+        assert classify_zero_coverage(parse_lcov_to_records(lcov)) == [
+            "src/Strategy.sol",
+        ]
+
+    def test_production_dirs_that_merely_contain_test_are_kept(self):
+        # Segment-anchored like the p3 filter: `latest/`, `contest/`, `attest/`
+        # are production directories and must not be dropped. (#2845)
+        records = [
+            {"file": "src/latest/Vault.sol", "line": 0.0, "statement": 0.0,
+             "branch": 0.0, "function": 0.0},
+            {"file": "contracts/contest/Auction.sol", "line": 0.0, "statement": 0.0,
+             "branch": 0.0, "function": 0.0},
+        ]
+        assert classify_zero_coverage(records) == [r["file"] for r in records]
+
+    def test_untested_critical_paths_no_longer_flag_a_deploy_script(self):
+        # End-to-end shape of the report defect: a high-priority attack-surface
+        # entry pointing at a script must not become an "untested critical
+        # path". (#2845)
+        zero = classify_zero_coverage(self.RECORDS)
+        attack_surface = {"attackSurface": [
+            {"target": "script/Deploy.s.sol", "priority": "high", "rationale": "x"},
+        ]}
+        assert find_untested_critical_paths(zero, [], attack_surface) == []
+
+
+# ── non-zero forge exit must not discard a valid lcov.info (#2847) ──────────
+
+
+LCOV_ONE_UNTESTED = (
+    "TN:\nSF:src/Strategy.sol\nFN:10,execute\nFNDA:0,execute\nFNF:4\nFNH:0\n"
+    "DA:10,0\nLF:12\nLH:0\nBRF:2\nBRH:0\nend_of_record\n"
+)
+
+
+class TestNonZeroExitLcov:
+    """#2847: `forge coverage` exits non-zero whenever any test in the target
+    suite fails while still writing a complete lcov.info. Gating the read on
+    `returncode == 0` threw that tracefile away, so a wholly untested contract
+    was reported as having no coverage gaps at all."""
+
+    def test_lcov_written_by_failing_run_is_used(self, tmp_path, monkeypatch):
+        # One failing test in the audited suite → exit 1 with a full lcov.info;
+        # the untested contract must still show up in zeroCoverage. (#2847)
+        import subprocess
+
+        import audit_core.phases.p1_fingerprinting.forge_coverage as fc
+
+        monkeypatch.setattr(fc, "which", lambda _: True)
+        calls: list[list[str]] = []
+
+        def fake_run(cmd, cwd, timeout=600, env=None):
+            calls.append(list(cmd))
+            (tmp_path / "lcov.info").write_text(LCOV_ONE_UNTESTED)
+            return subprocess.CompletedProcess(cmd, returncode=1, stdout="", stderr="")
+
+        monkeypatch.setattr(fc, "run", fake_run)
+
+        result = run_forge_coverage(
+            tmp_path, scope={}, fingerprint={}, attack_surface={}, actors={},
+        )
+        assert result.zeroCoverage == ["src/Strategy.sol"]
+        # and the 10-minute summary re-run is not needed any more
+        assert calls == [["forge", "coverage", "--report", "lcov"]]
+
+    def test_failing_run_cross_references_critical_paths(self, tmp_path, monkeypatch):
+        # The downstream consequence: p2 review planning gets the untested
+        # high-priority target instead of an empty list. (#2847)
+        import subprocess
+
+        import audit_core.phases.p1_fingerprinting.forge_coverage as fc
+
+        monkeypatch.setattr(fc, "which", lambda _: True)
+
+        def fake_run(cmd, cwd, timeout=600, env=None):
+            (tmp_path / "lcov.info").write_text(LCOV_ONE_UNTESTED)
+            return subprocess.CompletedProcess(cmd, returncode=1, stdout="", stderr="")
+
+        monkeypatch.setattr(fc, "run", fake_run)
+
+        attack_surface = {"attackSurface": [
+            {"target": "src/Strategy.sol", "priority": "high", "rationale": "x"},
+        ]}
+        result = run_forge_coverage(
+            tmp_path, scope={}, fingerprint={}, attack_surface=attack_surface,
+            actors={},
+        )
+        assert any("src/Strategy.sol" in c and "zero coverage" in c
+                   for c in result.untestedCriticalPaths)
+
+    def test_stale_lcov_from_an_earlier_run_is_not_read(self, tmp_path, monkeypatch):
+        # The other half of the contract: a tracefile this run did not write is
+        # not coverage evidence — it degrades to "unknown", not to stale
+        # numbers. (#2847)
+        import subprocess
+
+        import audit_core.phases.p1_fingerprinting.forge_coverage as fc
+
+        (tmp_path / "lcov.info").write_text(LCOV_ONE_UNTESTED)
+        monkeypatch.setattr(fc, "which", lambda _: True)
+        monkeypatch.setattr(
+            fc, "run",
+            lambda *a, **k: subprocess.CompletedProcess(
+                a[0] if a else [], returncode=1, stdout="", stderr="",
+            ),
+        )
+        out = tmp_path / "output"
+        result = run_forge_coverage(
+            tmp_path, scope={}, fingerprint={}, attack_surface={}, actors={},
+            output_dir=out,
+        )
+        assert result.zeroCoverage == []
+        text = (out / "raw" / "forge-coverage-analysis.txt").read_text()
+        assert "UNKNOWN" in text  # empty ≠ clean
+
+    def test_summary_fallback_parses_on_non_zero_exit(self, tmp_path, monkeypatch):
+        # Same defect on the fallback path: the summary table is printed even
+        # when a test fails, so it must be parsed rather than discarded. (#2847)
+        import subprocess
+
+        import audit_core.phases.p1_fingerprinting.forge_coverage as fc
+
+        monkeypatch.setattr(fc, "which", lambda _: True)
+        monkeypatch.setattr(
+            fc, "run",
+            lambda *a, **k: subprocess.CompletedProcess(
+                a[0] if a else [], returncode=1,
+                stdout=SAMPLE_FORGE_OUTPUT, stderr="",
+            ),
+        )
+        result = run_forge_coverage(
+            tmp_path, scope={}, fingerprint={}, attack_surface={}, actors={},
+        )
+        assert "src/Strategy.sol" in result.zeroCoverage
+        assert "src/Settlement.sol" in result.zeroCoverage
+
+
+# ── explicit JSON nulls must degrade, not crash (#3051) ────────────────────
+
+
+class TestNullArtefactValues:
+    """#3051: `d.get(k, default)` hands back `None` for a key that is present
+    but null, so a hand-edited / partially-populated upstream artifact aborted
+    Phase 1.5.1 with AttributeError/TypeError instead of degrading."""
+
+    def test_null_test_scan(self):
+        assert check_adversarial_tests({"testScan": None}) is False
+
+    def test_null_test_counts(self):
+        fp = {"testScan": {"invariantTestCount": None, "revertTestCount": None}}
+        assert check_adversarial_tests(fp) is False
+
+    def test_null_attack_surface_sections(self):
+        for key in ("attackSurface", "lifecycle", "asyncBoundaries"):
+            assert find_untested_critical_paths(["src/V.sol"], [], {key: None}) == []
+
+    def test_null_lifecycle_entry_functions(self):
+        attack_surface = {"lifecycle": [{"state": "Paused", "entryFunctions": None}]}
+        assert find_untested_critical_paths(["src/V.sol"], [], attack_surface) == []
+
+    def test_null_async_files(self):
+        attack_surface = {"asyncBoundaries": [{"pattern": "bridge", "files": None}]}
+        assert find_untested_critical_paths(["src/V.sol"], [], attack_surface) == []
+
+    def test_null_actors(self):
+        assert find_untested_privileged_functions(["src/V.sol"], [], {"actors": None}) == []
+
+    def test_null_powers(self):
+        actors = {"actors": [{"name": "owner", "powers": None}]}
+        assert find_untested_privileged_functions(["src/V.sol"], [], actors) == []

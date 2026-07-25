@@ -14,9 +14,11 @@ from audit_core.models import (
 from audit_core.phases.p3_automated_triage.fp_classification import (
     _guard_modifier_in,
     _is_access_control_detector,
+    _is_l2_target,
     _is_upgrade_detector,
     _match_text,
     _reports_missing_guard,
+    _severity_band,
     _unused_return_is_safe,
     classify_context_fp,
     classify_flow_spec_fp,
@@ -1235,3 +1237,238 @@ class TestMatchText:
         result = run_fp_classification(triage, {}, {}, output_dir=tmp_path)
         assert len(result.dismissed) == 1
         assert "view" in result.dismissed[0].dismissalReason.lower()
+
+
+# ── #2594: blanket static FP rules must not re-dismiss High/Medium ─────────
+
+
+class TestBlanketRuleSeverityGate:
+    def test_medium_dead_code_detector_not_redismissed(self, tmp_path):
+        # 3.2.1 deliberately keeps a Medium `jumpdest-dead-code` suspicious, but
+        # 3.2.3 re-applied the blanket ("dead-code", "") rule with no severity
+        # gate and buried it — the rule matches a SUBSTRING of the detector
+        # name, so a real Medium finding was silently dismissed. (#2594)
+        triage = _triage_dict(suspicious=[
+            _suspicious(detector="jumpdest-dead-code", reason="high/medium finding"),
+        ])
+        result = run_fp_classification(triage, {}, {}, output_dir=tmp_path)
+        assert len(result.suspicious) == 1
+        assert len(result.dismissed) == 0
+
+    def test_medium_pragma_detector_not_redismissed(self, tmp_path):
+        # Same failure via the blanket ("pragma", "") rule: a Medium
+        # `outdated-pragma` was dismissed as "Pragma-related — informational".
+        # (#2594)
+        triage = _triage_dict(suspicious=[
+            _suspicious(detector="outdated-pragma", reason="high/medium finding"),
+        ])
+        result = run_fp_classification(triage, {}, {}, output_dir=tmp_path)
+        assert len(result.suspicious) == 1
+        assert len(result.dismissed) == 0
+
+    def test_medium_in_zero_coverage_reason_still_gated(self, tmp_path):
+        # 3.2.2 appends to the reason string, so the "high/medium finding"
+        # marker must still be recognised after enrichment. (#2594)
+        triage = _triage_dict(suspicious=[_suspicious(
+            detector="dead-code",
+            reason="high/medium finding in zero-coverage area — can't dismiss",
+        )])
+        result = run_fp_classification(triage, {}, {}, output_dir=tmp_path)
+        assert len(result.suspicious) == 1
+        assert len(result.dismissed) == 0
+
+    def test_low_severity_blanket_rule_still_dismisses(self, tmp_path):
+        # The gate must not kill the blanket rules outright: a Low-severity
+        # style finding is still legitimate noise to dismiss. (#2594)
+        triage = _triage_dict(suspicious=[_suspicious(
+            detector="naming-convention", reason="low severity, no clear FP match",
+        )])
+        result = run_fp_classification(triage, {}, {}, output_dir=tmp_path)
+        assert len(result.suspicious) == 0
+        assert len(result.dismissed) == 1
+
+    def test_context_gated_rule_still_fires_on_medium(self, tmp_path):
+        # Only the blanket (empty-context) rows are gated — a rule that carries
+        # positive context evidence stays available at any severity. (#2594)
+        triage = _triage_dict(suspicious=[_suspicious(
+            detector="reentrancy-eth",
+            reason="high/medium finding — protected by nonReentrant",
+        )])
+        result = run_fp_classification(triage, {}, {}, output_dir=tmp_path)
+        assert len(result.suspicious) == 0
+        assert "nonReentrant" in result.dismissed[0].dismissalReason
+
+    def test_severity_band_prefers_explicit_field(self):
+        # Forward-compatible with a real `severity` field on SuspiciousItem: it
+        # wins over the reason-string marker. (#2594)
+        class _Item:
+            severity = "medium"
+            reason = "low severity, no clear FP match"
+
+        assert _severity_band(_Item()) == "highmed"
+
+    def test_severity_band_unknown_is_not_informational(self):
+        # An item with no recoverable severity is unknown, not informational —
+        # the blanket rules stay available so hand-authored triage.json keeps
+        # working. (#2594)
+        assert _severity_band(SuspiciousItem(reason="sus")) == ""
+
+
+# ── #2718: framework resolution precedence ─────────────────────────────────
+
+
+class TestResolveIsSoroban:
+    def test_environment_framework_resolves(self):
+        # `framework` is written to environment.json by P1 detect_framework;
+        # reading only fingerprint.json left is_soroban False on any run whose
+        # fingerprint carries no copy, so all 15 Soroban static rules and the 4
+        # Soroban context rules ran the EVM logic on a Rust repo. (#2718)
+        ctx = extract_context({}, {}, environment={"framework": "soroban"})
+        assert ctx["is_soroban"] is True
+
+    def test_scope_target_framework_resolves(self):
+        # scope.target.framework is the last fallback in the established
+        # environment → fingerprint → scope precedence. (#2718)
+        ctx = extract_context({}, {}, scope={"target": {"framework": "soroban"}})
+        assert ctx["is_soroban"] is True
+
+    def test_environment_wins_over_fingerprint(self):
+        # Environment first: a stale fingerprint must not override it. (#2718)
+        ctx = extract_context(
+            {"framework": "foundry"}, {}, environment={"framework": "soroban"},
+        )
+        assert ctx["is_soroban"] is True
+
+    def test_null_scope_target_does_not_crash(self):
+        # `.get("target", {})` only defaults on an ABSENT key — an explicit null
+        # must degrade, not raise. (#2718)
+        ctx = extract_context({}, {}, scope={"target": None})
+        assert ctx["is_soroban"] is False
+
+    def test_soroban_rules_fire_from_environment(self, tmp_path):
+        # End-to-end: a Clippy style finding is dismissed by the Soroban rule set
+        # when only environment.json names the framework. (#2718)
+        triage = _triage_dict(suspicious=[_suspicious(
+            detector="clippy::needless_pass_by_value",
+            file="contracts/src/lib.rs", reason="env passed by value",
+        )])
+        result = run_fp_classification(
+            triage, {}, {}, environment={"framework": "soroban"},
+            output_dir=tmp_path,
+        )
+        assert len(result.dismissed) == 1
+        assert "Soroban" in result.dismissed[0].dismissalReason
+
+
+# ── #2722: the bounded-loop dismissal was keyed on a field that never exists ─
+
+
+class TestBoundedLoopRuleRemoved:
+    def test_unbounded_loop_finding_never_dismissed_as_bounded(self, tmp_path):
+        # `_has_loop_bounds` read `lifecycle[].bounded` off fingerprint.json, but
+        # `lifecycle` is an AttackSurface field and LifecycleState has no
+        # `bounded` key — no artefact can establish the signal, so a DoS finding
+        # must never be dismissed as "documented loop bounds". (#2722)
+        triage = _triage_dict(suspicious=[_suspicious(
+            detector="unbounded-loop-dos", file="src/V.sol",
+            reason="unbounded loop over holders",
+        )])
+        fp = {"lifecycle": [{"state": "open", "bounded": True}]}
+        result = run_fp_classification(triage, fp, {}, output_dir=tmp_path)
+        assert len(result.suspicious) == 1
+        assert len(result.dismissed) == 0
+
+    def test_context_carries_no_loop_bounds_key(self):
+        # The dead context key is gone with the rule it fed. (#2722)
+        ctx = extract_context({"lifecycle": [{"bounded": True}]}, {})
+        assert "has_loop_bounds" not in ctx
+
+
+# ── #2726: the initializer rationale was unreachable ───────────────────────
+
+
+class TestInitializerBranchReachable:
+    def test_initializer_gets_its_own_rationale(self):
+        # `_is_upgrade_detector` already matches "initializ", so the generic
+        # upgrade branch always returned first and the specific initializer
+        # rationale was dead code an auditor never saw. (#2726)
+        ctx = extract_context({"upgradeModel": "none"}, {})
+        r = classify_context_fp(
+            "initializer-not-disabled", "src/V.sol", "initializer left open", ctx,
+        )
+        assert r == (
+            "Initializer finding in non-upgradeable contract — constructor suffices"
+        )
+
+    def test_non_initializer_upgrade_detector_keeps_generic_reason(self):
+        # The generic branch must still own everything that is not an
+        # initializer finding. (#2726)
+        ctx = extract_context({"upgradeModel": "none"}, {})
+        r = classify_context_fp("upgrade-issue", "src/V.sol", "upgrade path", ctx)
+        assert r == "Upgrade-related finding in non-upgradeable contract"
+
+
+# ── #2727 / #2731: chain signals read off the right artefact, safely ───────
+
+
+class TestChainSignals:
+    def test_chains_dict_entry_without_name_does_not_crash(self):
+        # `.get("name", ch)` returned the dict itself, so `.lower()` raised
+        # AttributeError and killed the whole classification run. (#2727)
+        assert _is_l2_target({"chains": [{"chainId": 42161}]}) is False
+
+    def test_chains_dict_entry_with_null_name_does_not_crash(self):
+        # An explicit `"name": null` returned None from `.get`, which also
+        # crashed `.lower()`. (#2727)
+        assert _is_l2_target({"chains": [{"name": None}]}) is False
+
+    def test_chains_dict_entry_with_name_still_detected(self):
+        # The tolerant coercion must not lose the real match. (#2727)
+        assert _is_l2_target({"chains": [{"name": "Arbitrum One"}]}) is True
+
+    def test_extract_context_survives_malformed_chain_entry(self):
+        # Graceful degradation: a malformed chains entry degrades, never raises.
+        # (#2727)
+        ctx = extract_context({"chains": [{"chainId": 10}, None]}, {})
+        assert ctx["is_l2"] is False
+
+    def test_l2_from_environment_chain_checks(self):
+        # `chainChecks` is an Environment field, not a Fingerprint one — reading
+        # it off fingerprint.json alone left every L2 signal dead. (#2731)
+        env = {"chainChecks": {"targetChains": ["optimism"]}}
+        assert _is_l2_target({}, env) is True
+
+    def test_l2_from_sequencer_aware_flag(self):
+        # The real ChainChecks flag is `sequencerAware`; the old probe read
+        # "sequencerDependency", a key no model declares. (#2731)
+        assert _is_l2_target({}, {"chainChecks": {"sequencerAware": True}}) is True
+
+    def test_l2_from_push0_risk_flag(self):
+        # The real flag is `push0Risk` (True = risk); the old probe tested
+        # "push0Support is False", another undeclared key. (#2731)
+        assert _is_l2_target({}, {"chainChecks": {"push0Risk": True}}) is True
+
+    def test_l2_context_flows_through_extract_context(self):
+        # environment.json must reach the classifier for the L2 rules to fire.
+        # (#2731)
+        env = {"chainChecks": {"sequencerAware": True}}
+        assert extract_context({}, {}, environment=env)["is_l2"] is True
+
+    def test_null_chain_checks_degrades(self):
+        # An explicit `"chainChecks": null` must degrade to no signal, not
+        # raise — `.get(k, {})` only defaults on an ABSENT key. (#2731)
+        assert _is_l2_target({"chainChecks": None}, {"chainChecks": None}) is False
+
+    def test_l2_timestamp_dismissal_reachable_from_environment(self, tmp_path):
+        # The whole point of the artefact fix: the L2 timestamp rule can now
+        # actually fire in a pipeline run. (#2731)
+        triage = _triage_dict(suspicious=[_suspicious(
+            detector="block-timestamp", file="src/V.sol",
+            reason="timestamp read; sequencer controls it on L2",
+        )])
+        env = {"chainChecks": {"sequencerAware": True}}
+        result = run_fp_classification(
+            triage, {}, {}, environment=env, output_dir=tmp_path,
+        )
+        assert len(result.dismissed) == 1
+        assert "sequencer" in result.dismissed[0].dismissalReason.lower()
