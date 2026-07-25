@@ -23,6 +23,7 @@ from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
     generate_from_repo,
     generate_handler,
     generate_invariants,
+    ghost_invariants,
     invariant_coverage,
     invariants_from_artefacts,
     write_harness,
@@ -333,6 +334,131 @@ def test_handler_emits_and_updates_ghost_accumulators():
 
     # a non-value-flow handler that does take a uint is not treated as a flow.
     assert "try target.setFee(p0) {} catch {}" in h
+
+
+# -- the ghosts are actually asserted against (#2338) ------------------------
+
+_CONSERVATION_SOURCE = """\
+contract Vault {
+    function totalAssets() public view returns (uint256) {}
+    function deposit(uint256 assets, address to) external {}
+    function withdraw(uint256 assets, address to, address owner) external {}
+}
+"""
+
+
+def test_ghost_accumulators_are_read_by_a_conservation_invariant(tmp_path):
+    # The handler declared and bumped ghost_sumDeposits / ghost_sumWithdrawals
+    # "so conservation invariants have something to compare against", but no
+    # generated invariant ever mentioned either accumulator — the promised
+    # conservation check did not exist, and a protocol that credits a depositor
+    # without receiving the assets passed the campaign clean. (#2338)
+    eps = extract_entry_points(_CONSERVATION_SOURCE)
+    invs = ghost_invariants(eps, _CONSERVATION_SOURCE, "Vault")
+    assert [i.id for i in invs] == ["ghost_value_conservation"]
+    assert invs[0].expression == (
+        "handler.ghost_sumDeposits() <= target.totalAssets() "
+        "+ handler.ghost_sumWithdrawals()"
+    )
+
+    # and it reaches the emitted suite and the manifest, not just the helper.
+    manifest = write_harness(
+        tmp_path, "Vault", "src/Vault.sol", eps, [],
+        source_text=_CONSERVATION_SOURCE)
+    assert "ghost_value_conservation" in manifest["invariants"]
+    # asserted under the fuzzer, not a prose stub.
+    assert "ghost_value_conservation" in manifest["machineChecked"]
+    suite = (tmp_path / "test/audit-core/Invariants.t.sol").read_text()
+    assert "handler.ghost_sumDeposits()" in suite
+    assert "handler.ghost_sumWithdrawals()" in suite
+
+
+def test_share_denominated_flow_is_priced_in_assets_before_the_call():
+    # ERC-4626 splits its quartet by unit: deposit/withdraw take assets,
+    # mint/redeem take shares. Accumulating a raw share count into the same
+    # running total as an asset amount makes the total meaningless, so a
+    # share-denominated flow is converted first — and the probe is emitted
+    # BEFORE vm.prank, which applies to the very next call and would otherwise
+    # be consumed by the probe instead of the driven call. (#2338)
+    src = """\
+contract Vault {
+    function totalAssets() public view returns (uint256) {}
+    function convertToAssets(uint256 shares) public view returns (uint256) {}
+    function deposit(uint256 assets) external {}
+    function redeem(uint256 shares) external {}
+}
+"""
+    h = generate_handler("Vault", "src/Vault.sol", extract_entry_points(src),
+                         source_text=src)
+    assert (
+        "uint256 _ghostAssets;\n"
+        "        try target.convertToAssets(p0) returns (uint256 _a) "
+        "{ _ghostAssets = _a; } catch { return; }\n"
+        "        vm.prank(actor);\n"
+        "        try target.redeem(p0) { ghost_sumWithdrawals += _ghostAssets; } "
+        "catch {}" in h
+    )
+    # the asset-denominated side is accumulated directly, no conversion.
+    assert "try target.deposit(p0) { ghost_sumDeposits += p0; } catch {}" in h
+    # both flows are credited in assets, so the conservation bound is emitted.
+    assert [i.id for i in ghost_invariants(
+        extract_entry_points(src), src, "Vault")] == ["ghost_value_conservation"]
+
+
+def test_conservation_invariant_withheld_when_a_value_flow_is_uncredited():
+    # An outflow that never reaches ghost_sumWithdrawals drains assets without
+    # raising the right-hand side, so the bound would fail on a *correct*
+    # protocol. Withholding beats emitting a generated false alarm. (#2338)
+    no_amount = """\
+contract V {
+    function totalAssets() public view returns (uint256) {}
+    function deposit(uint256 a) external {}
+    function withdrawAll() external {}
+}
+"""
+    assert ghost_invariants(extract_entry_points(no_amount), no_amount, "V") == []
+
+    # shares with no converter to price them: same situation.
+    no_converter = """\
+contract V {
+    function totalAssets() public view returns (uint256) {}
+    function deposit(uint256 a) external {}
+    function redeem(uint256 s) external {}
+}
+"""
+    assert ghost_invariants(
+        extract_entry_points(no_converter), no_converter, "V") == []
+
+
+def test_conservation_invariant_needs_a_real_asset_total_and_a_real_inflow():
+    # No asset-total getter on the deploy target => nothing to compare against.
+    # `totalAssets` declared only on a sibling interface, or as an internal
+    # member, must not produce an uncompilable `target.totalAssets()`.
+    sibling = """\
+interface IV { function totalAssets() external view returns (uint256); }
+contract V { function deposit(uint256 a) external {} }
+"""
+    assert ghost_invariants(extract_entry_points(sibling, "V"), sibling, "V") == []
+
+    internal = """\
+contract V {
+    uint256 internal totalAssets;
+    function deposit(uint256 a) external {}
+}
+"""
+    assert ghost_invariants(
+        extract_entry_points(internal), internal, "V") == []
+
+    # Outflows only: the left-hand side is a constant 0, a vacuous PASS that
+    # would still be counted as machine-checked.
+    outflow_only = """\
+contract V {
+    function totalAssets() public view returns (uint256) {}
+    function withdraw(uint256 a) external {}
+}
+"""
+    assert ghost_invariants(
+        extract_entry_points(outflow_only), outflow_only, "V") == []
 
 
 # -- Phase 5 review #1801 regressions ----------------------------------------
