@@ -42,6 +42,7 @@ from audit_core.models import (
     TruncatedFile,
 )
 from audit_core.phase_inputs import phase_output_dir
+from audit_core.sol_scope import in_scope_sol_files, select_sol_sources
 
 PHASE = "mutation-test"
 
@@ -234,21 +235,14 @@ def _mutants_for_line(rel: str, lineno: int, line: str) -> list[Mutant]:
 
 
 def _in_scope_sol_files(repo: Path, scope: dict | None) -> list[str]:
-    """In-scope .sol files relative to *repo* (skips test/lib/node_modules)."""
-    scope = scope or {}
-    in_scope: list[str] = scope.get("inScope", []) or []
-    out_scope: list[str] = scope.get("outOfScope", []) or []
-    files: list[str] = []
-    for p in repo.rglob("*.sol"):
-        rel = str(p.relative_to(repo))
-        if any(seg in rel for seg in ("test/", "tests/", "lib/", "node_modules/", "mock")):
-            continue
-        if out_scope and any(o in rel for o in out_scope):
-            continue
-        if in_scope and not any(s in rel for s in in_scope):
-            continue
-        files.append(rel)
-    return sorted(files)
+    """In-scope ``.sol`` files, relative to *repo*. See :mod:`audit_core.sol_scope`.
+
+    The exclusion list used to be matched as an unanchored, case-sensitive
+    substring of the whole path, so ``src/latest/…``, ``src/mylib/…`` and
+    ``src/protest/…`` were silently dropped while ``src/Mocks/…`` was kept.
+    (#2318)
+    """
+    return in_scope_sol_files(repo, scope)
 
 
 def _generate_plan(
@@ -380,7 +374,10 @@ def run_mutation_testing(
     Returns a ``MutationResults`` payload as a dict. Degrades gracefully with no
     engine (status ``planned``) and never invokes tools when *skip_tools*.
     """
-    sol_files = _in_scope_sol_files(repo, scope)
+    # Surface what the scope filter dropped: a silent exclusion made
+    # `filesAnalyzed` under-report with no indication anything was skipped. (#2318)
+    selection = select_sol_sources(repo, scope)
+    sol_files = selection.files
     mutants, truncated = _generate_plan(repo, sol_files, max_per_file)
 
     engine, binary, available = _detect_engine()
@@ -443,6 +440,9 @@ def run_mutation_testing(
         toolInvoked=tool_invoked,
         status=status,
         filesAnalyzed=len(sol_files),
+        excludedFiles=[
+            f"{path} ({reason})" for path, reason in sorted(selection.excluded.items())
+        ],
         operators=list(_OPERATORS),
         totalMutants=len(mutants),
         killed=counts["killed"],

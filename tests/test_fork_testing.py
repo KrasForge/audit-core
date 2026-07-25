@@ -71,7 +71,13 @@ def test_harness_scaffold_written(tmp_path, monkeypatch):
     out = tmp_path / "out"
     res = run_fork_testing(_SCOPE, value_flow=_VALUE_FLOW, output_dir=out, skip_tools=True,
                            block_number=19000000)
-    path = Path(res["harnessScaffoldPath"])
+    # Relative to the audit-output root, not an absolute local path: the fully
+    # resolved path leaked the auditor's directory layout (and the client name
+    # in it) into an artefact that feeds p8 report assembly. (#2339)
+    rel = res["harnessScaffoldPath"]
+    assert not Path(rel).is_absolute()
+    assert rel == "p5_dynamic_analysis/fork-harness/ForkHarness.t.sol"
+    path = out / rel
     assert path.is_file()
     code = path.read_text()
     assert "createSelectFork" in code and "19000000" in code
@@ -190,7 +196,7 @@ def test_harness_checksums_lowercase_address(tmp_path, monkeypatch):
     out = tmp_path / "out"
     res = run_fork_testing(scope, value_flow=_VALUE_FLOW, output_dir=out,
                            skip_tools=True)
-    code = Path(res["harnessScaffoldPath"]).read_text()
+    code = (out / res["harnessScaffoldPath"]).read_text()
     assert checksummed in code       # emitted checksummed
     assert lower not in code         # never the raw lowercase literal
     # and the checksum helper is idempotent on an already-checksummed value
@@ -217,7 +223,7 @@ def test_harness_malformed_address_still_scaffolds(tmp_path, monkeypatch):
     out = tmp_path / "out"
     res = run_fork_testing(scope, value_flow=_VALUE_FLOW, output_dir=out,
                            skip_tools=True)
-    code = Path(res["harnessScaffoldPath"]).read_text()
+    code = (out / res["harnessScaffoldPath"]).read_text()
     assert "address internal constant WEIRD = address(0);" in code
 
 

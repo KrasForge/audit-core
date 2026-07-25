@@ -1,0 +1,81 @@
+"""In-scope Solidity source selection, shared by the p5 source scanners.
+
+``mutation_testing`` and ``gas_dos_testing`` each carried a byte-identical copy
+of this filter, and both matched the exclusion list as an **unanchored,
+case-sensitive substring of the whole relative path**. That over-matches in one
+direction and under-matches in the other (#2318):
+
+- ``src/latest/Vault.sol`` contains ``"test/"``, ``src/mylib/Math.sol`` contains
+  ``"lib/"``, and ``src/protest/Governor.sol`` contains ``"test"`` — all three
+  are real, in-scope protocol sources, and all three were silently dropped;
+- ``src/Mocks/Bad.sol`` does *not* contain the lowercase ``"mock"``, so a
+  capitalised mock directory was scanned as if it were protocol code.
+
+Neither direction was ever recorded, so ``filesAnalyzed`` under-reported and the
+mutation / DoS plans covered the wrong set with no indication anything had been
+dropped. Matching whole **path segments** (case-insensitively) fixes both, and
+:func:`select_sol_sources` returns the exclusions alongside the kept files so a
+caller can surface them.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+
+#: Directory names that are never protocol source. Matched as a whole path
+#: segment, case-insensitively — never as a bare substring. (#2318)
+_EXCLUDED_SEGMENTS = frozenset({
+    "test", "tests", "lib", "libs", "node_modules", "mock", "mocks",
+    "script", "scripts", "out", "cache", "forge-std",
+})
+
+
+def _is_excluded_dir(rel: Path) -> str:
+    """The excluded path segment that rejects *rel*, or ``""``. (#2318)"""
+    for seg in rel.parts[:-1]:
+        if seg.lower() in _EXCLUDED_SEGMENTS:
+            return seg
+    return ""
+
+
+@dataclass
+class SolSelection:
+    """The kept sources plus why each excluded one was dropped. (#2318)"""
+
+    files: list[str] = field(default_factory=list)
+    #: ``{relative path: reason}`` for every candidate that was not kept.
+    excluded: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def excluded_by_directory(self) -> list[str]:
+        return sorted(p for p, r in self.excluded.items() if r.startswith("directory"))
+
+
+def select_sol_sources(repo: Path, scope: dict | None) -> SolSelection:
+    """In-scope ``.sol`` files under *repo*, relative, with the drops recorded."""
+    scope = scope or {}
+    in_scope: list[str] = scope.get("inScope") or []
+    out_scope: list[str] = scope.get("outOfScope") or []
+    sel = SolSelection()
+    for p in sorted(repo.rglob("*.sol")):
+        rel_path = p.relative_to(repo)
+        rel = str(rel_path)
+        seg = _is_excluded_dir(rel_path)
+        if seg:
+            sel.excluded[rel] = f"directory segment '{seg}'"
+            continue
+        if out_scope and any(o in rel for o in out_scope):
+            sel.excluded[rel] = "listed in scope.outOfScope"
+            continue
+        if in_scope and not any(s in rel for s in in_scope):
+            sel.excluded[rel] = "not listed in scope.inScope"
+            continue
+        sel.files.append(rel)
+    sel.files.sort()
+    return sel
+
+
+def in_scope_sol_files(repo: Path, scope: dict | None) -> list[str]:
+    """Just the kept files — the drop-in shape the p5 scanners used. (#2318)"""
+    return select_sol_sources(repo, scope).files

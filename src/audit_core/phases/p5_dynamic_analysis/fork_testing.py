@@ -28,6 +28,9 @@ from audit_core.models import (
     ForkTesting,
 )
 from audit_core.phase_inputs import phase_output_dir
+from audit_core.phases.p5_dynamic_analysis.gas_dos_testing import (
+    _relative_harness_path,
+)
 
 PHASE = "fork-test"
 
@@ -230,14 +233,25 @@ def run_fork_testing(
         hdir.mkdir(parents=True, exist_ok=True)
         hpath = hdir / "ForkHarness.t.sol"
         hpath.write_text(_harness(bound, scenarios, block_number))
-        harness_path = str(hpath)
+        # Repo-/output-relative, like every other p5 harness writer: the fully
+        # resolved local path leaked the auditor's directory layout — and the
+        # client name in it — into fork-testing.json, which feeds p8 report
+        # assembly. (#2339)
+        harness_path = _relative_harness_path(hpath, repo, output_dir)
 
     tool_invoked = False
+    build_ok: bool | None = None
     if not skip_tools and repo is not None and runner.which("forge") and scenarios:
+        # NB: this builds the TARGET REPO, not the harness above — that lives
+        # under the audit output dir, outside the compiled source paths, so it is
+        # NOT part of this build and this is not the "`forge build` smoke test"
+        # `_solidity_address` cites. The outcome used to be discarded inside a
+        # bare `except: pass` while `toolInvoked: true` implied otherwise. (#2335)
         try:
-            runner.run(["forge", "build"], cwd=repo, timeout=600)
+            proc = runner.run(["forge", "build"], cwd=repo, timeout=600)
+            build_ok = proc.returncode == 0
         except Exception:  # noqa: BLE001 — tool failure must not break the plan
-            pass
+            build_ok = False
         tool_invoked = True
 
     # A fork-results interchange file (produced by a CI fork run) flips to "run".
@@ -256,6 +270,13 @@ def run_fork_testing(
         notes += "; no on-chain addresses in scope — scenarios derive from value-flow signals"
     if rpc_required:
         notes += "; set FORK_RPC_URL to run the harness"
+    if tool_invoked:
+        # Say what was actually built. (#2335)
+        notes += (
+            "; `forge build` ran on the target repo"
+            + ("" if build_ok else " and failed")
+            + " — the generated harness is not part of that build"
+        )
 
     result = ForkTesting(
         status=status,

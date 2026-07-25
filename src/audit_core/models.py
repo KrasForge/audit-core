@@ -2921,6 +2921,10 @@ class MutationResults(_Artefact):
     survivors: list[MutationSurvivor] = field(default_factory=list)
     byFile: list[FileMutationSummary] = field(default_factory=list)
     truncatedFiles: list[TruncatedFile] = field(default_factory=list)
+    #: Candidate sources the scope filter dropped, with the reason. Recorded so
+    #: an over-broad exclusion is visible rather than silently shrinking
+    #: ``filesAnalyzed``. (#2318)
+    excludedFiles: list[str] = field(default_factory=list)
     notes: str = ""
 
 
@@ -2957,7 +2961,14 @@ class GasScalingResult:
     hotspotId: str = ""
     function: str = ""
     curve: list[GasCurvePoint] = field(default_factory=list)
-    crossesLimitAt: int = 0   # input size where gas exceeds the gate, 0 if never
+    #: Input size at which gas first exceeds the gate. Meaningful only when
+    #: ``crossesLimit`` is true — 0 is a real input size (a function already over
+    #: the gate at size 0 is the *worst* DoS result), and reading 0 as "never"
+    #: made that case indistinguishable from a clean curve, then dropped it via a
+    #: truthiness filter. (#2308)
+    crossesLimitAt: int = 0
+    #: Whether the curve crosses the gate at all. (#2308)
+    crossesLimit: bool = False
     blockGasLimit: int = 0
 
 
@@ -3000,6 +3011,8 @@ class GasDosResults(_Artefact):
     scalingResults: list[GasScalingResult] = field(default_factory=list)
     gasRegression: GasRegressionReport = field(default_factory=GasRegressionReport)
     harnessScaffoldPath: str = ""
+    #: Candidate sources the scope filter dropped, with the reason. (#2318)
+    excludedFiles: list[str] = field(default_factory=list)
     notes: str = ""
 
 

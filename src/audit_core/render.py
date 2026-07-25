@@ -2030,7 +2030,10 @@ def _render_gas_dos(d: dict) -> str:
              for h in hotspots],
         ))
 
-    crossed = [s for s in scaling if s.get("crossesLimitAt")]
+    # `crossesLimitAt` of 0 is a real input size (already over the gate at the
+    # smallest measured point — the worst DoS result), so the truthiness filter
+    # dropped exactly the row that most needed reporting. (#2308)
+    crossed = [s for s in scaling if s.get("crossesLimit") or s.get("crossesLimitAt")]
     if crossed:
         parts.append(_h2(f"Measured DoS thresholds ({len(crossed)})"))
         parts.append(_table(

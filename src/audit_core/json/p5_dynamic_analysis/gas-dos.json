@@ -27,6 +27,7 @@
         }
       ],
       "crossesLimitAt": 0,
+      "crossesLimit": false,
       "blockGasLimit": 0
     }
   ],
@@ -48,5 +49,6 @@
     "notes": ""
   },
   "harnessScaffoldPath": "",
+  "excludedFiles": [],
   "notes": ""
 }

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -128,7 +129,13 @@ def test_harness_scaffold_written(tmp_path, monkeypatch):
     _no_tools(monkeypatch)
     out = tmp_path / "out"
     res = run_gas_dos_testing(_repo(tmp_path), output_dir=out, skip_tools=True)
-    path = Path(res["harnessScaffoldPath"])
+    # Relative to the audit-output root, not an absolute local path: the fully
+    # resolved path leaked the auditor's directory layout (and the client name
+    # in it) into an artefact p8 assembles into client-facing output. (#2339)
+    rel = res["harnessScaffoldPath"]
+    assert not Path(rel).is_absolute()
+    assert rel == "p5_dynamic_analysis/gas-harness/GasScaling.t.sol"
+    path = out / rel
     assert path.is_file()
     code = path.read_text()
     assert "GasScaling" in code and "gasleft()" in code
@@ -410,3 +417,238 @@ def test_cli_gas_dos_test_folds_into_test_results(tmp_path, monkeypatch):
     tr = json.loads(
         (out / "p5_dynamic_analysis" / "test-results.json").read_text())
     assert tr["gasDosSummary"]["hotspotCount"] >= 1
+
+
+# ── Phase 5 review: gas/DoS regressions ──────────────────────────────────
+
+
+class TestScannerFalsePositives:
+    def test_commented_out_loop_is_not_a_hotspot(self, tmp_path):
+        # `_scan_file` ran the loop / external-call / storage-write patterns over
+        # raw source, so a commented-out design note produced a high-severity
+        # external-call-in-loop hotspot with the push-payment-DoS rationale,
+        # ranked first in gas-dos.json — and `_enclosing_function` attributed it
+        # to whatever function last appeared, possibly a `view`. (#2263)
+        body = (
+            "contract C {\n"
+            "    address[] public queue;\n"
+            "    // for (uint256 i = 0; i < queue.length; i++) "
+            "{ payable(queue[i]).transfer(1); }\n"
+            "    /* while (true) { msg.sender.call(\"\"); } */\n"
+            "    function len() external view returns (uint256) "
+            "{ return queue.length; }\n"
+            "}\n"
+        )
+        res = run_gas_dos_testing(_repo(tmp_path, body=body), skip_tools=True)
+        assert res["hotspots"] == []
+
+    def test_memory_array_write_is_not_a_storage_write(self, tmp_path):
+        # `_STORAGE_WRITE` matched any indexed assignment, so the idiomatic
+        # map-over-calldata over a locally allocated `memory` array was reported
+        # as "storage write per iteration" — and, because that branch sits ahead
+        # of the unbounded-loop one, it masked the real concern. (#2304)
+        body = (
+            "contract C {\n"
+            "    function double(uint256[] calldata xs) external pure "
+            "returns (uint256[] memory) {\n"
+            "        uint256[] memory out = new uint256[](xs.length);\n"
+            "        for (uint256 i = 0; i < xs.length; i++) "
+            "{ out[i] = xs[i] * 2; }\n"
+            "        return out;\n"
+            "    }\n"
+            "}\n"
+        )
+        res = run_gas_dos_testing(_repo(tmp_path, body=body), skip_tools=True)
+        kinds = [h["kind"] for h in res["hotspots"]]
+        assert "storage-write-in-loop" not in kinds
+        # the real (caller-growable) concern is reported instead
+        assert kinds == ["unbounded-loop"]
+
+    def test_real_storage_write_in_loop_is_still_flagged(self, tmp_path):
+        body = (
+            "contract C {\n"
+            "    mapping(uint256 => uint256) public bal;\n"
+            "    function pay(uint256[] calldata xs) external {\n"
+            "        for (uint256 i = 0; i < xs.length; i++) { bal[i] = xs[i]; }\n"
+            "    }\n"
+            "}\n"
+        )
+        res = run_gas_dos_testing(_repo(tmp_path, body=body), skip_tools=True)
+        assert [h["kind"] for h in res["hotspots"]] == ["storage-write-in-loop"]
+
+    def test_internal_only_push_is_not_attacker_growable(self, tmp_path):
+        # `has_public` was true if the FILE contained any public/external
+        # function — not the one performing the push — while the rationale
+        # asserted "grown by a public/external function … an attacker can
+        # inflate it". (#2307)
+        body = (
+            "contract C {\n"
+            "    address[] public queue;\n"
+            "    function view1() external view returns (uint256) "
+            "{ return queue.length; }\n"
+            "    function _enqueue(address u) internal { queue.push(u); }\n"
+            "}\n"
+        )
+        res = run_gas_dos_testing(_repo(tmp_path, body=body), skip_tools=True)
+        assert [h["kind"] for h in res["hotspots"]] == []
+
+    def test_externally_reachable_push_is_still_flagged(self, tmp_path):
+        body = (
+            "contract C {\n"
+            "    address[] public queue;\n"
+            "    function enqueue(address u) external { queue.push(u); }\n"
+            "}\n"
+        )
+        res = run_gas_dos_testing(_repo(tmp_path, body=body), skip_tools=True)
+        assert [h["kind"] for h in res["hotspots"]] == ["unbounded-growth"]
+
+
+class TestHarnessNamesAreUnique2305:
+    def test_same_function_and_line_in_two_files(self, tmp_path):
+        # `test_gasScaling_{function}_{line}` omitted the file, so two hotspots
+        # in different files sharing a function name and line number produced
+        # two identically-named functions in one contract and the harness failed
+        # to compile. (#2305)
+        from audit_core.models import GasHotspot
+
+        code = gdt._harness([
+            GasHotspot(file="src/A.sol", line=42, function="distribute",
+                       kind="unbounded-loop", growthClass="O(n)-user"),
+            GasHotspot(file="src/B.sol", line=42, function="distribute",
+                       kind="unbounded-loop", growthClass="O(n)-user"),
+        ])
+        names = re.findall(r"function (test_gasScaling_\w+)\(", code)
+        assert len(names) == len(set(names)) == 2
+
+
+class TestCurveLoading:
+    def _curves(self, tmp_path, payload):
+        out = tmp_path / "out"
+        (out / "p5_dynamic_analysis").mkdir(parents=True)
+        (out / "p5_dynamic_analysis" / "gas-curves.json").write_text(
+            json.dumps(payload))
+        return run_gas_dos_testing(_repo(tmp_path), output_dir=out, skip_tools=True)
+
+    def test_null_point_degrades_instead_of_crashing(self, tmp_path):
+        # The int() coercions sat outside the json.loads try/except, so a null
+        # field raised straight out of run_gas_dos_testing and aborted the whole
+        # gas-DoS tool. (#2303)
+        res = self._curves(tmp_path, {"curves": [{
+            "function": "f",
+            "points": [{"inputSize": None, "gasUsed": 1},
+                       {"inputSize": 8, "gasUsed": 100}],
+        }]})
+        curve = res["scalingResults"][0]["curve"]
+        assert [p["inputSize"] for p in curve] == [8]
+
+    def test_crossing_at_input_size_zero_is_reported(self, tmp_path):
+        # `crossesLimitAt` was initialised to 0 and 0 also meant "never", so a
+        # function already burning 29M gas at its smallest measured point — the
+        # worst possible DoS result — was dropped by the truthiness filter and
+        # the notes read "0 hotspot(s) cross the gas gate". (#2308)
+        res = self._curves(tmp_path, {"curves": [{
+            "function": "distributeAll",
+            "points": [{"inputSize": 0, "gasUsed": 29_000_000}],
+        }]})
+        scaling = res["scalingResults"][0]
+        assert scaling["crossesLimit"] is True
+        assert scaling["crossesLimitAt"] == 0
+        assert "1 hotspot(s) cross the gas gate" in res["notes"]
+
+    def test_curve_below_the_gate_does_not_cross(self, tmp_path):
+        res = self._curves(tmp_path, {"curves": [{
+            "function": "cheap",
+            "points": [{"inputSize": 0, "gasUsed": 21000},
+                       {"inputSize": 64, "gasUsed": 50000}],
+        }]})
+        assert res["scalingResults"][0]["crossesLimit"] is False
+        assert "0 hotspot(s) cross the gas gate" in res["notes"]
+
+
+class TestGasRegressionJoin2262:
+    def _run(self, tmp_path, snapshot: str, current: dict):
+        repo = _repo(tmp_path)
+        (repo / ".gas-snapshot").write_text(snapshot)
+        out = tmp_path / "out"
+        (out / "p5_dynamic_analysis").mkdir(parents=True)
+        (out / "p5_dynamic_analysis" / "gas-snapshot.json").write_text(
+            json.dumps({"functions": current}))
+        return run_gas_dos_testing(repo, output_dir=out, skip_tools=True)
+
+    def test_foundry_label_joins_the_bare_name(self, tmp_path):
+        # `.gas-snapshot` keys as `VaultTest:test_deposit()` while the
+        # interchange file uses `test_deposit`; joining on the exact key meant
+        # the two key spaces never intersected, and every non-matching function
+        # is treated as a *new measurement* (delta 0, never a regression) — so a
+        # +75% regression was reported as "0 gas regression(s)". (#2262)
+        res = self._run(
+            tmp_path,
+            "VaultTest:test_deposit() (gas: 51234)\n",
+            {"test_deposit": 90000},
+        )
+        reg = res["gasRegression"]
+        assert reg["status"] == "compared"
+        assert reg["regressions"] == 1
+        entry = reg["entries"][0]
+        assert entry["baselineGas"] == 51234
+        assert entry["currentGas"] == 90000
+
+    def test_zero_overlap_is_not_a_clean_comparison(self, tmp_path):
+        res = self._run(
+            tmp_path,
+            "VaultTest:test_deposit() (gas: 51234)\n",
+            {"somethingElse": 90000},
+        )
+        reg = res["gasRegression"]
+        assert reg["status"] == "no-overlap"
+        assert "nothing was compared" in reg["notes"]
+        assert "not compared" in res["notes"]
+
+
+class TestStatusRunRequiresMeasurement2306:
+    def test_recorded_baseline_alone_is_not_a_run(self, tmp_path):
+        # `regression.status != "none"` treated "recorded" — the first-run case
+        # that explicitly makes NO comparison — as a completed run, so the DoS
+        # lane read as executed with nothing measured. (#2306)
+        out = tmp_path / "out"
+        (out / "p5_dynamic_analysis").mkdir(parents=True)
+        (out / "p5_dynamic_analysis" / "gas-snapshot.json").write_text(
+            json.dumps({"functions": {"test_deposit": 1000}}))
+        res = run_gas_dos_testing(_repo(tmp_path), output_dir=out, skip_tools=True)
+        assert res["gasRegression"]["status"] == "recorded"
+        assert res["status"] == "planned"
+        assert "nothing compared" in res["notes"]
+
+
+class TestScopeFilterSegments2318:
+    def test_real_dirs_containing_excluded_words_are_kept(self, tmp_path):
+        # The exclusion list was an unanchored, case-sensitive substring test
+        # over the whole relative path, so `src/latest/`, `src/mylib/` and
+        # `src/protest/` were silently dropped while `src/Mocks/` was kept —
+        # and the drop was never recorded. (#2318)
+        from audit_core.sol_scope import select_sol_sources
+
+        repo = tmp_path / "repo"
+        for rel in ("src/latest/Vault.sol", "src/mylib/Math.sol",
+                    "src/protest/Governor.sol", "src/Mocks/Bad.sol",
+                    "test/Vault.t.sol", "lib/forge-std/Test.sol"):
+            p = repo / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("contract X {}\n")
+        sel = select_sol_sources(repo, None)
+        assert sel.files == [
+            "src/latest/Vault.sol", "src/mylib/Math.sol", "src/protest/Governor.sol",
+        ]
+        # capitalised mocks and the real test/lib dirs are excluded, and recorded
+        assert set(sel.excluded) == {
+            "src/Mocks/Bad.sol", "test/Vault.t.sol", "lib/forge-std/Test.sol"}
+
+    def test_exclusions_are_surfaced_in_the_artefact(self, tmp_path):
+        repo = tmp_path / "repo"
+        for rel in ("src/Vault.sol", "test/Vault.t.sol"):
+            p = repo / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("contract X {}\n")
+        res = run_gas_dos_testing(repo, skip_tools=True)
+        assert res["filesAnalyzed"] == 1
+        assert any("test/Vault.t.sol" in e for e in res["excludedFiles"])
