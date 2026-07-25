@@ -726,6 +726,14 @@ class AbiEntry:
 @dataclass
 class AbiFingerprint:
     address: str = ""
+    #: Contract name, for a fingerprint recovered from a BUILD ARTEFACT rather
+    #: than from a deployed address. Without it those entries carry an empty
+    #: `address`, which every consumer treated as a wildcard: their selectors
+    #: were merged into the label map of every address, one dependency
+    #: artefact's `proxyPattern` became the whole target's verdict, and p5's
+    #: handler generator resolved every contract to "Unknown", emitting
+    #: `Handler_Unknown.t.sol`, `Handler_Unknown_2.t.sol`, … (#2757)
+    name: str = ""
     chainId: int = 0
     recoveredABI: list[AbiEntry] = field(default_factory=list)
     proxyPattern: str = ""

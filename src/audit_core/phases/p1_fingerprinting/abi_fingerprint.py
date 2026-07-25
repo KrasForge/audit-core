@@ -47,9 +47,25 @@ _DIAMOND_SELECTORS = {
     "cdffacc6": "facetAddress(bytes4)",
 }
 
+#: The OpenZeppelin ``UpgradeableBeacon`` shape: implementation() + the
+#: upgradeTo(address) it exposes to its owner. `implementation()` on its own is
+#: NOT a beacon signal — every factory/registry with a public `implementation`
+#: variable has that getter. (#2753)
 _BEACON_SELECTORS = {
     "5c60da1b": "implementation()",
+    "3659cfe6": "upgradeTo(address)",
 }
+
+#: owner() — an `UpgradeableBeacon` is `Ownable`; required alongside
+#: `_BEACON_SELECTORS` so the triple is beacon-specific. (#2753)
+_OWNER_SELECTOR = "8da5cb5b"
+
+#: ERC-1967 beacon storage slot, keccak256("eip1967.proxy.beacon") - 1. A
+#: `BeaconProxy` carries it as a PUSH32 constant, which is the one hard on-chain
+#: signal that a contract really is a beacon proxy. (#2753)
+_ERC1967_BEACON_SLOT = (
+    "a3f0ad74e5423aebfd80d3ef4346578335a9a72aeaee59ff6cb3582b35133d50"
+)
 
 _UUPS_SELECTORS = {
     "3659cfe6": "upgradeTo(address)",
@@ -57,12 +73,52 @@ _UUPS_SELECTORS = {
     "52d1902d": "proxiableUUID()",
 }
 
+#: Raw-output filenames are built from free-text ``scope.json`` labels; anything
+#: outside this class is collapsed so the name can never contain a path
+#: separator. (#2751)
+_SLUG_RE = re.compile(r"[^a-z0-9]+")
+
+
+def _slug(text: str) -> str:
+    """Filename-safe slug for a scope address label. (#2751)
+
+    ``scope.chains[].addresses`` keys are free text — a forge fully-qualified
+    name (``src/Vault.sol:Vault``) is the natural label form. Interpolating one
+    straight into the ``save_raw`` filename made the write target a non-existent
+    directory, so ``FileNotFoundError`` aborted the entire phase (and a label
+    like ``x/../../pwned`` could write outside ``output_dir``).
+    """
+    return _SLUG_RE.sub("-", str(text or "").lower()).strip("-")
+
 
 # ── Foundry artefact ABI extraction ───────────────────────────────────────
 
 
+#: A per-contract forge/hardhat artefact is kilobytes; a solc *build-info* JSON
+#: (the whole standard-json input+output for the source tree) routinely runs to
+#: tens or hundreds of MB and carries no top-level "abi" key at all. Reading one
+#: whole — read_text() plus the parsed object graph — only to return [] is pure
+#: memory cost, so anything above the cap is refused before the read. (#2746)
+_MAX_ARTIFACT_BYTES = 8 * 1024 * 1024
+
+
+def _artifact_exceeds_size_cap(artifact_path: Path) -> bool:
+    """Whether ``artifact_path`` is too large to be a contract ABI artefact.
+
+    An unstattable path reports False so the reader's own ``except OSError``
+    still degrades it to ``[]`` — the size check must never be the thing that
+    raises. (#2746)
+    """
+    try:
+        return artifact_path.stat().st_size > _MAX_ARTIFACT_BYTES
+    except OSError:
+        return False
+
+
 def extract_abi_from_foundry_artifact(artifact_path: Path) -> list[dict]:
     """Extract the ABI array from a Foundry build artefact JSON."""
+    if _artifact_exceeds_size_cap(artifact_path):
+        return []
     # Files under out/ are attacker-plantable: a non-UTF8 payload raises
     # UnicodeDecodeError from read_text() and a top-level JSON array (e.g. [])
     # makes data.get() an AttributeError — both must degrade, not crash. (#1796)
@@ -81,8 +137,41 @@ def extract_abi_from_foundry_artifact(artifact_path: Path) -> list[dict]:
 # ── Hardhat artefact ABI extraction ───────────────────────────────────────
 
 
+
+def _artifact_contract_name(artifact_path: Path) -> str:
+    """The contract name a build artefact declares, or its file stem.
+
+    Hardhat writes `contractName`; Foundry records the source→contract mapping in
+    `metadata.settings.compilationTarget`. Without a name an artefact-derived
+    fingerprint carried only an empty `address`, which consumers read as a
+    wildcard. (#2757)
+    """
+    try:
+        data = json.loads(artifact_path.read_text(errors="replace"))
+    except (json.JSONDecodeError, OSError, ValueError):
+        return artifact_path.stem
+    if not isinstance(data, dict):
+        return artifact_path.stem
+    name = data.get("contractName")
+    if isinstance(name, str) and name:
+        return name
+    metadata = data.get("metadata")
+    if isinstance(metadata, dict):
+        settings = metadata.get("settings")
+        if isinstance(settings, dict):
+            target = settings.get("compilationTarget")
+            if isinstance(target, dict) and target:
+                first = next(iter(target.values()))
+                if isinstance(first, str) and first:
+                    return first
+    return artifact_path.stem
+
 def extract_abi_from_hardhat_artifact(artifact_path: Path) -> list[dict]:
     """Extract the ABI array from a Hardhat build artefact JSON."""
+    # Same build-info size guard as the Foundry reader — hardhat writes its
+    # build-info under artifacts/ too. (#2746)
+    if _artifact_exceeds_size_cap(artifact_path):
+        return []
     # Same defensive posture as the Foundry reader: a non-UTF8 file
     # (UnicodeDecodeError) or a non-object top-level JSON must degrade to []
     # rather than escape the except and crash run_abi_fingerprint. (#1796)
@@ -172,8 +261,13 @@ def abi_to_entries(abi: list[dict], source: str) -> list[AbiEntry]:
                 # the canonical signature text never did. (#911)
                 sig_text = function_selector(canonical)
             elif typ == "event":
-                # topic0 = keccak256(eventSignature), full 32 bytes.
-                topic0 = keccak256(canonical.encode("utf-8")).hex()
+                # topic0 = keccak256(eventSignature), full 32 bytes — but only
+                # for a non-anonymous event. An anonymous event emits no topic0
+                # at all (its first log topic is the first indexed argument), so
+                # recording the hash fabricates a value that can never match a
+                # real receipt log; withhold it instead. (#2992)
+                if not item.get("anonymous"):
+                    topic0 = keccak256(canonical.encode("utf-8")).hex()
             else:  # error → 4-byte selector, same derivation as functions.
                 sig_text = function_selector(canonical)
 
@@ -193,6 +287,33 @@ def abi_to_entries(abi: list[dict], source: str) -> list[AbiEntry]:
 
 
 # ── selectors → ABI entries (from 1.3.2 data) ─────────────────────────────
+
+
+def _split_param_types(params: str) -> list[str]:
+    """Split a canonical parameter list on *top-level* commas. (#2747)
+
+    A struct parameter renders as a parenthesised component list — the normal
+    4byte-directory / selector-database form — so a plain ``split(",")`` shreds
+    ``(address,uint8,bytes4[])[]`` into three bogus types. Commas nested inside
+    parentheses (or array brackets) belong to the enclosing type and must not
+    split it. Unbalanced closers clamp at depth 0 rather than going negative, so
+    a malformed signature degrades instead of splitting at the wrong place.
+    """
+    types: list[str] = []
+    current: list[str] = []
+    depth = 0
+    for ch in params:
+        if ch in "([":
+            depth += 1
+        elif ch in ")]":
+            depth = max(depth - 1, 0)
+        if ch == "," and depth == 0:
+            types.append("".join(current).strip())
+            current = []
+        else:
+            current.append(ch)
+    types.append("".join(current).strip())
+    return [t for t in types if t]
 
 
 def selectors_to_abi_entries(
@@ -229,13 +350,19 @@ def selectors_to_abi_entries(
             name_match = re.match(r"^([^(]+)\(", sig)
             name = name_match.group(1) if name_match else sig
 
-            # Parse parameter types from signature
-            params_match = re.search(r"\(([^)]*)\)", sig)
-            param_types = params_match.group(1) if params_match else ""
+            # Parse parameter types from the signature: everything between the
+            # first "(" and the LAST ")", split on top-level commas. The old
+            # r"\(([^)]*)\)" stopped at the first inner ")", so a struct param —
+            # diamondCut((address,uint8,bytes4[])[],address,bytes) — captured
+            # only "(address,uint8,bytes4[]" and yielded a bogus "(address" type
+            # with the trailing ",address,bytes" silently dropped. (#2747)
+            open_at = sig.find("(")
+            close_at = sig.rfind(")")
+            param_types = (
+                sig[open_at + 1 : close_at] if 0 <= open_at < close_at else ""
+            )
             inputs = [
-                {"name": "", "type": t.strip()}
-                for t in param_types.split(",")
-                if t.strip()
+                {"name": "", "type": t} for t in _split_param_types(param_types)
             ]
 
             entries.append(
@@ -295,13 +422,37 @@ def detect_proxy_pattern(
     """
     sel_set = set(selectors)
 
+    raw_code = bytecode_hex.strip()
+    if raw_code.startswith(("0x", "0X")):
+        raw_code = raw_code[2:]
+    raw_code = raw_code.lower()
+
     # Diamond (EIP-2535)
     diamond_overlap = sel_set & set(_DIAMOND_SELECTORS.keys())
     if len(diamond_overlap) >= 2:
         return "diamond"
 
-    # Transparent proxy — has admin + implementation + upgrade but NOT proxiableUUID
     proxy_overlap = sel_set & set(_PROXY_SELECTORS.keys())
+
+    # Beacon (ERC-1967) — keyed on a beacon-specific signal, not on the absence
+    # of other proxy selectors. The old rule ("implementation() present and no
+    # more than one proxy selector") degenerated to "implementation() and
+    # nothing else", so every factory/registry with a public `implementation`
+    # variable was declared a beacon proxy, while the canonical OpenZeppelin
+    # `UpgradeableBeacon` — which also exposes upgradeTo(address) — was missed
+    # entirely. Require either the ERC-1967 beacon slot in the bytecode or the
+    # full UpgradeableBeacon triple; a lone getter now yields no proxy verdict
+    # at all. (#2753)
+    if _ERC1967_BEACON_SLOT in raw_code:
+        return "beacon"
+    if (
+        sel_set >= set(_BEACON_SELECTORS) | {_OWNER_SELECTOR}
+        and "52d1902d" not in sel_set  # proxiableUUID → UUPS, not a beacon
+        and "f851a440" not in sel_set  # admin() → transparent, not a beacon
+    ):
+        return "beacon"
+
+    # Transparent proxy — has admin + implementation + upgrade but NOT proxiableUUID
     if len(proxy_overlap) >= 3 and "52d1902d" not in sel_set:
         return "transparent"
 
@@ -313,17 +464,8 @@ def detect_proxy_pattern(
         return "uups"
 
     # Minimal proxy (EIP-1167) from bytecode
-    if bytecode_hex:
-        raw = bytecode_hex.strip()
-        if raw.startswith(("0x", "0X")):
-            raw = raw[2:]
-        # EIP-1167 clone prefix
-        if raw.startswith("363d3d373d3d3d363d73"):
-            return "minimal-proxy"
-
-    # Beacon — has implementation() but not admin/upgrade
-    if "5c60da1b" in sel_set and len(proxy_overlap) <= 1:
-        return "beacon"
+    if raw_code.startswith("363d3d373d3d3d363d73"):
+        return "minimal-proxy"
 
     # Check bytecode for delegatecall as a fallback hint
     if bytecode_hex:
@@ -473,6 +615,28 @@ def _stem(ref: str) -> str:
     return s.lower()
 
 
+#: Directories under out/ and artifacts/ that never hold a per-contract ABI
+#: artefact. ``build-info`` holds the solc standard-json input+output for the
+#: whole source tree (tens to hundreds of MB, no top-level "abi" key), and
+#: ``node_modules`` is a dependency tree; both were rglob'd and read whole.
+#: (#2746)
+_NON_ARTIFACT_DIRS = frozenset({"build-info", "cache", "node_modules"})
+
+
+def _is_artifact_candidate(path: Path) -> bool:
+    """Whether a discovered JSON can be a per-contract build artefact. (#2746)
+
+    ``.dbg.json`` is the Hardhat debug-sidecar convention and is matched
+    exactly. The old finders additionally dropped anything whose *filename*
+    contained the substring "debug", which silently excluded every legitimately
+    named contract — ``DebugToken``, ``Debugger``, ``DebugHelper`` — from the
+    phase with no log line and no skippedReason. (#2995)
+    """
+    if ".dbg." in path.name:
+        return False
+    return not any(part in _NON_ARTIFACT_DIRS for part in path.parts)
+
+
 def _find_foundry_artifacts(repo: Path, scope: dict | None = None) -> list[Path]:
     """Find Foundry build artifacts in out/, restricted to in-scope source. (#2646)"""
     out_dir = repo / "out"
@@ -480,7 +644,7 @@ def _find_foundry_artifacts(repo: Path, scope: dict | None = None) -> list[Path]
         return []
     artifacts = []
     for p in out_dir.rglob("*.json"):
-        if ".dbg." in p.name or "debug" in p.name.lower() or "cache" in p.parts:
+        if not _is_artifact_candidate(p):
             continue
         if not _artifact_is_in_scope(p, out_dir, scope or {}):
             continue
@@ -497,7 +661,7 @@ def _find_hardhat_artifacts(repo: Path, scope: dict | None = None) -> list[Path]
         return []
     artifacts = []
     for p in arts_dir.rglob("*.json"):
-        if ".dbg." in p.name or "debug" in p.name.lower():
+        if not _is_artifact_candidate(p):
             continue
         if not _artifact_is_in_scope(p, arts_dir, scope or {}):
             continue
@@ -542,15 +706,25 @@ def _extract_addresses(scope: dict) -> list[dict]:
 
 
 def _fetch_bytecode_cast(address: str, rpc_url: str, repo: Path) -> str:
-    """Fetch runtime bytecode via ``cast code``."""
+    """Fetch runtime bytecode via ``cast code``.
+
+    A codeless address yields "" rather than the literal ``"0x"`` cast prints
+    for an EOA or a not-yet-deployed contract (exit 0, stdout ``0x\\n``). That
+    truthy string made the caller take the bytecode branch: ``evmole -s -a ""``
+    burned a 30s timeout, ``heimdall decompile --abi-out ""`` a 60s one, and an
+    all-false ``bytecode-analysis-*.txt`` was written that reads as a real
+    result instead of "no code at this address". (#2998)
+    """
     result = run(
         ["cast", "code", address, "--rpc-url", rpc_url],
         cwd=repo,
         timeout=30,
     )
-    if result.returncode == 0 and result.stdout:
-        return result.stdout.strip()
-    return ""
+    if result.returncode != 0 or not result.stdout:
+        return ""
+    code = result.stdout.strip()
+    body = code[2:] if code[:2].lower() == "0x" else code
+    return code if body else ""
 
 
 # ── mutability summary ────────────────────────────────────────────────────
@@ -638,6 +812,13 @@ def run_abi_fingerprint(
         name = entry.get("name", "")
         _log(f"processing {name or address} (chain {chain_id})")
 
+        # Raw-output filename stem. Both the label and the address are free text
+        # out of scope.json, so slug them: a "/" in a label (a forge
+        # fully-qualified name such as "src/Vault.sol:Vault") aimed save_raw at
+        # a directory that does not exist and the FileNotFoundError killed the
+        # whole phase. (#2751)
+        raw_label = _slug(name) or _slug(address) or "unnamed"
+
         af = AbiFingerprint(address=address, chainId=chain_id)
         all_entries: list[AbiEntry] = []
 
@@ -665,7 +846,7 @@ def run_abi_fingerprint(
                     all_entries = _merge_entries(all_entries, evmole_entries)
                     save_raw(
                         output_dir,
-                        f"evmole-{name or address}",
+                        f"evmole-{raw_label}",
                         "\n".join(
                             f"{e.selector}: {e.name}({','.join(i.get('type','') for i in e.inputs)})"
                             for e in evmole_entries
@@ -686,7 +867,7 @@ def run_abi_fingerprint(
             bytecode_info = infer_mutability_from_bytecode(bytecode)
             save_raw(
                 output_dir,
-                f"bytecode-analysis-{name or address}",
+                f"bytecode-analysis-{raw_label}",
                 json.dumps(bytecode_info, indent=2),
             )
         else:
@@ -704,7 +885,7 @@ def run_abi_fingerprint(
             f"{e.selector}: {e.name} [{e.type}] mutability={e.mutability} source={e.source}"
             for e in all_entries
         ]
-        save_raw(output_dir, f"abi-{name or address}", "\n".join(abi_lines))
+        save_raw(output_dir, f"abi-{raw_label}", "\n".join(abi_lines))
 
         results.append(af)
 
@@ -728,7 +909,8 @@ def run_abi_fingerprint(
             if not entries:
                 continue
 
-            af = AbiFingerprint(notes=rel)
+            af = AbiFingerprint(
+                name=_artifact_contract_name(art), notes=rel)
             af.recoveredABI = entries
             af.mutabilitySummary = compute_mutability_summary(entries)
             af.confidence = "high"
@@ -765,7 +947,8 @@ def run_abi_fingerprint(
             if not entries:
                 continue
 
-            af = AbiFingerprint(notes=rel)
+            af = AbiFingerprint(
+                name=_artifact_contract_name(art), notes=rel)
             af.recoveredABI = entries
             af.mutabilitySummary = compute_mutability_summary(entries)
             af.confidence = "high"
@@ -802,47 +985,71 @@ _SOURCE_PRIORITY = {
 }
 
 
+def _merge_key(entry: AbiEntry) -> tuple[str, str]:
+    """Dedup key for an ABI entry: (type, selector/topic0/name). (#3000)
+
+    Keying on ``selector or name`` alone conflated a function with a same-named
+    event and gave a ``fallback`` / ``receive`` — which carry neither, by
+    construction in :func:`abi_to_entries` — an empty key.
+    """
+    return (entry.type, entry.selector or entry.topic0 or entry.name)
+
+
 def _merge_entries(
     existing: list[AbiEntry], new: list[AbiEntry]
 ) -> list[AbiEntry]:
-    """Merge new ABI entries into existing, preferring higher-authority sources."""
-    by_selector: dict[str, AbiEntry] = {}
+    """Merge new ABI entries into existing, preferring higher-authority sources.
+
+    Entries with nothing at all to key on pass through unmerged instead of being
+    dropped: the result used to be built solely from the dedup dict, so a
+    Heimdall-recovered payable ``fallback`` disappeared from ``recoveredABI``
+    the moment any merge ran — a security-relevant fact silently deleted, not
+    merely left un-deduped. (#3000)
+    """
+    merged: dict[tuple[str, str], AbiEntry] = {}
+    keyless: list[AbiEntry] = []
+
     for e in existing:
-        key = e.selector or e.name
-        if key:
-            by_selector[key] = e
+        key = _merge_key(e)
+        if any(key):
+            merged[key] = e
+        else:
+            keyless.append(e)
 
     for e in new:
-        key = e.selector or e.name
-        if not key:
+        key = _merge_key(e)
+        if not any(key):
+            keyless.append(e)
             continue
-        if key in by_selector:
-            old = by_selector[key]
+        if key in merged:
+            old = merged[key]
             old_prio = _SOURCE_PRIORITY.get(old.source, 0)
             new_prio = _SOURCE_PRIORITY.get(e.source, 0)
             if new_prio > old_prio:
-                by_selector[key] = e
+                merged[key] = e
             elif new_prio == old_prio:
                 # Prefer entries with more information
                 if (e.name and not old.name) or (e.mutability and not old.mutability):
-                    by_selector[key] = e
+                    merged[key] = e
         else:
-            by_selector[key] = e
+            merged[key] = e
 
-    return list(by_selector.values())
+    return list(merged.values()) + keyless
 
 
 def _primary_source(entries: list[AbiEntry]) -> str:
-    """Determine the primary source of the ABI data."""
+    """Determine the primary source of the ABI data.
+
+    The tie-break is on the source name, making the result total and stable.
+    Scanning the raw ``{e.source for e in entries}`` set kept whichever
+    equal-priority source happened to come first in set-iteration order, so an
+    ABI recovered by both EVMole and Heimdall (both priority 3) reported
+    "evmole" on one run and "heimdall" on the next for byte-identical input —
+    string-hash randomisation churning the committed artifact. Same for the
+    priority-5 {foundry-artifact, hardhat-artifact, solc} group and for any
+    unknown source, which maps to 0 and ties with "selector-only". (#3003)
+    """
     if not entries:
         return ""
     sources = {e.source for e in entries}
-    # Return highest-priority source
-    best = ""
-    best_prio = -1
-    for s in sources:
-        p = _SOURCE_PRIORITY.get(s, 0)
-        if p > best_prio:
-            best_prio = p
-            best = s
-    return best
+    return max(sources, key=lambda s: (_SOURCE_PRIORITY.get(s, 0), s))

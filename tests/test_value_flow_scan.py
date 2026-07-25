@@ -19,6 +19,7 @@ from audit_core.phases.p1_fingerprinting.value_flow_scan import (
     DECIMALS_CALL_PATTERN,
     DEVIATION_CHECK_PATTERN,
     DIVISION_ZERO_RISK_PATTERN,
+    DOMAIN_SEP_CACHED_PATTERN,
     ERC4626_PATTERN,
     ETH_TRANSFER_PATTERN,
     FEE_ON_TRANSFER_PATTERN,
@@ -54,12 +55,14 @@ from audit_core.phases.p1_fingerprinting.value_flow_scan import (
     _build_token_compatibility_matrix,
     _build_token_surface,
     _build_value_custody,
+    _collect_source_files,
     _detect_accounting_model,
     _FileScanResult,
     _scan_approval_exposure,
     _scan_file,
     _scan_return_value_assumptions,
     _scan_rs_value_flow,
+    _scan_signature_semantics,
     _scan_token_compatibility,
     _strip_rs_test_modules,
     run_value_flow_scan,
@@ -2834,3 +2837,362 @@ def test_approval_exposure_cast_idiom_infinite_flagged() -> None:
     )
     entries = _scan_approval_exposure(src, "src/C.sol")
     assert len(entries) >= 1
+
+
+# ── regression (phase-1 review round 3) ─────────────────────────────────────
+
+
+def test_approval_exposure_cast_spender_infinite_flagged() -> None:
+    # `approve(address(router), type(uint256).max)` — the commonest way to grant
+    # an unlimited allowance to a contract-typed spender — was parsed as
+    # spender="address(router", amount="unknown", risk="low", so the approval
+    # lane under-reported the exact drain vector it exists to find. (#2679)
+    src = (
+        "contract C {\n"
+        "  function f(address token, address router) external {\n"
+        "    IERC20(token).approve(address(router), type(uint256).max);\n"
+        "  }\n"
+        "}\n"
+    )
+    entries = _scan_approval_exposure(src, "src/C.sol")
+    assert len(entries) == 1
+    assert entries[0].spender == "address(router)"
+    assert entries[0].amount == "type(uint256).max"
+    assert entries[0].risk == "high"
+
+
+def test_approval_exposure_cast_spender_revocation_bound() -> None:
+    # Revocation identity must still bind when the spender is a cast: an
+    # `approve(address(router), 0)` elsewhere makes that spender revocable
+    # (risk medium), not the unrelated one. (#2679)
+    src = (
+        "contract C {\n"
+        "  function open(address token, address router) external {\n"
+        "    IERC20(token).approve(address(router), type(uint256).max);\n"
+        "  }\n"
+        "  function shut(address token, address router) external {\n"
+        "    IERC20(token).approve(address(router), 0);\n"
+        "  }\n"
+        "}\n"
+    )
+    entries = _scan_approval_exposure(src, "src/C.sol")
+    assert len(entries) == 1
+    assert entries[0].revocationExists is True
+    assert entries[0].risk == "medium"
+
+
+def test_permit_forwarding_router_not_flagged_high() -> None:
+    # A zap/router that forwards IERC20Permit(token).permit(...) got two HIGH
+    # signature findings ("permit without nonce increment" + "signature use
+    # without nonce or replay context"): for EIP-2612 the nonce lives in the
+    # token, so the caller can never satisfy a local nonce check. (#2684)
+    src = (
+        "contract Zap {\n"
+        "  function zap(address token, uint256 amount, uint256 deadline,\n"
+        "               uint8 v, bytes32 r, bytes32 s) external {\n"
+        "    IERC20Permit(token).permit(msg.sender, address(this), amount,\n"
+        "                               deadline, v, r, s);\n"
+        "    IERC20(token).transferFrom(msg.sender, address(this), amount);\n"
+        "  }\n"
+        "}\n"
+    )
+    entries = _scan_signature_semantics(src, "src/Zap.sol")
+    assert [e for e in entries if e.category == "permit"]
+    assert all(e.risk != "high" for e in entries)
+    assert not [e for e in entries if e.category == "replay"]
+
+
+def test_permit_implementation_without_nonce_still_flagged() -> None:
+    # The true positive must survive: a contract that *implements* permit owns
+    # the nonce, so a missing nonce increment is still a HIGH replay risk. (#2684)
+    src = (
+        "contract Token {\n"
+        "  function permit(address owner, address spender, uint256 value,\n"
+        "                  uint256 deadline, uint8 v, bytes32 r, bytes32 s)\n"
+        "      external {\n"
+        "    require(deadline >= block.timestamp, \"expired\");\n"
+        "  }\n"
+        "}\n"
+    )
+    entries = _scan_signature_semantics(src, "src/Token.sol")
+    permits = [e for e in entries if e.category == "permit"]
+    assert permits
+    assert any(e.risk == "high" and "nonce" in e.note for e in permits)
+
+
+def test_return_capture_cast_idiom_not_flagged() -> None:
+    # `bool ok = IERC20(token).transfer(...); require(ok)` — the dominant
+    # spelling — was reported as a discarded return (high) because the capture
+    # regex only matched a bare-identifier receiver. (#2921)
+    src = (
+        "contract T {\n"
+        "  function f(address token, address to, uint256 amt) external {\n"
+        "    bool ok = IERC20(token).transfer(to, amt);\n"
+        "    require(ok, \"transfer failed\");\n"
+        "  }\n"
+        "}\n"
+    )
+    results = _scan_return_value_assumptions(src, "src/T.sol")
+    assert [r for r in results if r.returnHandling == "discarded"] == []
+
+
+def test_native_eth_transfer_not_a_discarded_return() -> None:
+    # `recipient.transfer(amt)` on an `address payable` returns nothing and
+    # reverts on failure, but was reported as "ERC-20 transfer return value not
+    # checked" (high); only the payable(...)/address(...) cast spellings were
+    # excluded. The 2-arg ERC-20 transfer must still be flagged. (#2924)
+    src = (
+        "contract P {\n"
+        "  function pay(address payable recipient, uint256 amt) external {\n"
+        "    recipient.transfer(amt);\n"
+        "    msg.sender.transfer(amt);\n"
+        "  }\n"
+        "  function move(address token, address to, uint256 amt) external {\n"
+        "    IERC20(token).transfer(to, amt);\n"
+        "  }\n"
+        "}\n"
+    )
+    results = _scan_return_value_assumptions(src, "src/P.sol")
+    discarded = [r for r in results if r.returnHandling == "discarded"]
+    assert len(discarded) == 1
+    assert "IERC20(token).transfer" in discarded[0].externalCall
+
+
+def test_native_eth_only_contract_not_in_erc20_surface(tmp_path):
+    # An ETH-only payout contract (`to.transfer(amt)`) was listed in
+    # tokenSurface.erc20s and had its noReturnTransfer compatibility cell marked
+    # unsafe with pattern "raw: .transfer(" — a phantom ERC-20 surface. (#2924)
+    sol = tmp_path / "Payout.sol"
+    sol.write_text(
+        """
+pragma solidity ^0.8.0;
+contract Payout {
+    function pay(address payable to, uint256 amt) external {
+        to.transfer(amt);
+    }
+}
+"""
+    )
+    result = _scan_file(sol, "Payout.sol")
+    assert result.token_transfers == []
+    assert _build_token_surface([result], {}).erc20s == []
+
+
+def test_erc20_transfer_still_in_token_surface(tmp_path):
+    # Counterpart to the arity fix: a real 2-arg ERC-20 transfer must still
+    # populate token_transfers / tokenSurface.erc20s. (#2924)
+    sol = tmp_path / "Vault.sol"
+    sol.write_text(
+        """
+pragma solidity ^0.8.0;
+contract Vault {
+    function withdraw(address to, uint256 amt) external {
+        token.transfer(to, amt);
+    }
+}
+"""
+    )
+    result = _scan_file(sol, "Vault.sol")
+    assert "transfer" in result.token_transfers
+    assert _build_token_surface([result], {}).erc20s == ["Vault.sol"]
+
+
+_NATSPEC_SRC = """// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+/**
+ * @title Vault
+ * @notice holds value
+ * @dev more words
+ */
+contract Vault {
+    function f(address t, address s, bytes32 h, uint8 v) external {
+        IERC20(t).approve(s, type(uint256).max);
+        address signer = ecrecover(h, v, bytes32(0), bytes32(0));
+    }
+}
+"""
+
+
+def test_approval_line_number_survives_block_comment() -> None:
+    # Deleting a /* */ block collapsed its newlines, so every approval finding
+    # after a NatSpec header cited a line holding unrelated code (real line 11
+    # reported as 7). Every real Solidity file has NatSpec. (#2927)
+    entries = _scan_approval_exposure(_NATSPEC_SRC, "src/Vault.sol")
+    assert len(entries) == 1
+    assert entries[0].line == 11
+
+
+def test_signature_line_number_survives_block_comment() -> None:
+    # Same collapse shifted signatureSemantics line numbers — the ecrecover on
+    # real line 12 was reported at line 8. (#2927)
+    entries = _scan_signature_semantics(_NATSPEC_SRC, "src/Vault.sol")
+    ecrec = [e for e in entries if e.category == "ecrecover"]
+    assert len(ecrec) == 1
+    assert ecrec[0].line == 12
+
+
+def test_aggregator_count_ignores_setter_parameter(tmp_path):
+    # A single-feed contract with the near-universal admin setter counted its
+    # `AggregatorV3Interface newFeed` parameter as a second feed, fabricating
+    # oracleRisks.multiOracleNoDeviation = "2 feeds, no deviation check". (#2929)
+    sol = tmp_path / "O.sol"
+    sol.write_text(
+        """
+pragma solidity ^0.8.0;
+contract O {
+    AggregatorV3Interface public priceFeed;
+    function setFeed(AggregatorV3Interface newFeed) external onlyOwner {
+        priceFeed = newFeed;
+    }
+}
+"""
+    )
+    result = _scan_file(sol, "O.sol")
+    assert result.aggregator_count == 1
+    assert _build_oracle_risks([result]).multiOracleNoDeviation == []
+
+
+def test_collect_source_files_excludes_nested_dependencies(tmp_path):
+    # The dep exclusion only checked repo/lib and repo/node_modules, so a
+    # monorepo's vendored OpenZeppelin/forge-std was scanned as protocol code and
+    # filled the artifact caps with dependency findings. (#2932)
+    for rel in (
+        "packages/core/src/App.sol",
+        "packages/core/node_modules/@openzeppelin/contracts/ERC20.sol",
+        "packages/core/lib/forge-std/src/Vm.sol",
+    ):
+        f = tmp_path / rel
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text("contract X {}")
+    rels = {str(f.relative_to(tmp_path)) for f in _collect_source_files(tmp_path)}
+    assert rels == {"packages/core/src/App.sol"}
+
+
+def test_useless_deadline_ignores_event_block_timestamp(tmp_path):
+    # The unanchored `, block.timestamp)` arm matched the last argument of *any*
+    # call or event, so `emit Deposited(msg.sender, amount, block.timestamp);`
+    # became an MEV/timing finding and filled the 20-entry cap. (#2968)
+    sol = tmp_path / "E.sol"
+    sol.write_text(
+        """
+pragma solidity ^0.8.0;
+contract E {
+    function deposit(uint256 amount) external {
+        lastSeen[msg.sender] = block.timestamp;
+        _record(msg.sender, block.timestamp);
+        emit Deposited(msg.sender, amount, block.timestamp);
+    }
+}
+"""
+    )
+    result = _scan_file(sol, "E.sol")
+    assert result.useless_deadlines == []
+    assert _build_mev_exposure([result]).uselessDeadlines == []
+
+
+def test_useless_deadline_swap_call_records_full_fragment(tmp_path):
+    # The genuine case must survive, and the recorded evidence must be the whole
+    # call fragment — the bare ", block.timestamp)" string gave the reviewer no
+    # way to tell a router deadline from an event. (#2968)
+    sol = tmp_path / "S.sol"
+    sol.write_text(
+        """
+pragma solidity ^0.8.0;
+contract S {
+    function go(uint256 amountIn) external {
+        router.swapExactTokensForTokens(amountIn, 0, path, msg.sender, block.timestamp);
+    }
+}
+"""
+    )
+    result = _scan_file(sol, "S.sol")
+    assert len(result.useless_deadlines) == 1
+    assert result.useless_deadlines[0].startswith("swapExactTokensForTokens(")
+    assert "block.timestamp" in result.useless_deadlines[0]
+
+
+def test_rounding_sites_ignore_import_paths(tmp_path):
+    # Every `/` in an import path became a "rounding site"
+    # (`openzeppelin/contracts`, `token/ERC20`, …), filling the 20-entry
+    # sensitivePaths cap so the real division never reached the artifact. (#2971)
+    sol = tmp_path / "R.sol"
+    sol.write_text(
+        """
+pragma solidity ^0.8.0;
+import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import "@openzeppelin/contracts/access/Ownable.sol";
+contract R {
+    function share(uint256 a, uint256 b) external pure returns (uint256) {
+        return a / b;
+    }
+}
+"""
+    )
+    result = _scan_file(sol, "R.sol")
+    assert result.rounding_sites == ["a / b"]
+
+
+def test_rounding_direction_empty_without_division(tmp_path):
+    # A contract with imports but no division at all reported
+    # direction = "default (Solidity truncation)" instead of "". (#2971)
+    sol = tmp_path / "N.sol"
+    sol.write_text(
+        """
+pragma solidity ^0.8.0;
+import "@openzeppelin/contracts/access/Ownable.sol";
+contract N {
+    uint256 public x;
+}
+"""
+    )
+    rs = _build_rounding_strategy([_scan_file(sol, "N.sol")])
+    assert rs.direction == ""
+    assert rs.sensitivePaths == []
+
+
+def test_rounding_named_helpers_survive_the_cap():
+    # Named rounding helpers carry the direction signal; the 20-entry cap used
+    # to evict them behind incidental `a / b` sites. (#2971)
+    results = [
+        _FileScanResult(
+            path="Math.sol",
+            rounding_sites=[f"a{i} / b{i}" for i in range(25)]
+            + ["mulDivRoundingUp"],
+        ),
+    ]
+    rs = _build_rounding_strategy(results)
+    assert any("mulDivRoundingUp" in s for s in rs.sensitivePaths)
+
+
+def test_domain_separator_cached_not_flagged_for_unrelated_immutable() -> None:
+    # The DOTALL `immutable\s+.*DOMAIN_SEPARATOR` arm spanned newlines, so any
+    # contract with one `immutable` field that merely *reads* a token's
+    # DOMAIN_SEPARATOR() was reported as caching one (medium, "not
+    # fork-safe"). (#2974)
+    src = (
+        "contract Router {\n"
+        "    address public immutable asset;\n"
+        "    function depositWithPermit(address token, uint256 v) external {\n"
+        "        bytes32 ds = IERC20Permit(token).DOMAIN_SEPARATOR();\n"
+        "    }\n"
+        "}\n"
+    )
+    assert not DOMAIN_SEP_CACHED_PATTERN.search(src)
+    entries = _scan_signature_semantics(src, "src/Router.sol")
+    assert [e for e in entries if e.category == "eip712" and e.risk == "medium"] == []
+
+
+def test_domain_separator_cached_still_flagged_when_really_cached() -> None:
+    # The true positive must survive: an immutable DOMAIN_SEPARATOR set in the
+    # constructor is genuinely not fork-safe. (#2974)
+    src = (
+        "contract Token {\n"
+        "    bytes32 public immutable DOMAIN_SEPARATOR;\n"
+        "    constructor() {\n"
+        "        DOMAIN_SEPARATOR = keccak256(abi.encode(NAME, block.chainid));\n"
+        "    }\n"
+        "}\n"
+    )
+    assert DOMAIN_SEP_CACHED_PATTERN.search(src)

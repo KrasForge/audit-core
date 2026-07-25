@@ -198,18 +198,23 @@ class TestExtractRecoveredSelectors:
         }
         assert _extract_recovered_selectors(fp, ADDR) == {}
 
-    def test_empty_address_matches_all(self):
+    def test_addressless_artefact_fingerprint_is_not_a_wildcard(self):
+        # An artefact-derived AbiFingerprint has no address (it carries `name`),
+        # and treating that as a wildcard merged every artefact's selectors into
+        # every address's label map — and let one dependency artefact's
+        # proxyPattern become the whole target's verdict. (#2757)
         fp = {
             "abiFingerprints": [
                 {
                     "address": "",
+                    "name": "SomeDependency",
                     "recoveredABI": [
                         {"selector": "0xbb", "name": "baz"},
                     ],
                 }
             ]
         }
-        assert _extract_recovered_selectors(fp, ADDR) == {"0xbb": "baz"}
+        assert _extract_recovered_selectors(fp, ADDR) == {}
 
 
 # ── find_bytecode_file ─────────────────────────────────────────────────────
@@ -924,8 +929,13 @@ class TestBytecodeArchVizReview:
             _extract_recovered_selectors,
         )
 
-        fingerprint = {"abiFingerprints": [{"address": None, "recoveredABI": [
-            {"selector": "0xa9059cbb", "name": "transfer"}]}]}
+        fingerprint = {"abiFingerprints": [
+            {"address": None, "recoveredABI": [
+                {"selector": "0xdeadbeef", "name": "other"}]},
+            {"address": ADDR, "recoveredABI": [
+                {"selector": "0xa9059cbb", "name": "transfer"}]},
+        ]}
+        # No raise, and the null entry does not leak into this address's map.
         assert _extract_recovered_selectors(fingerprint, ADDR) == {
             "0xa9059cbb": "transfer"}
 

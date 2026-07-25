@@ -122,15 +122,21 @@ def _extract_proxy_pattern(fingerprint: dict, address: str = "") -> str:
 
 
 def _same_address(candidate: object, address: str) -> bool:
-    """Case-insensitive address match; an absent/blank candidate matches all.
+    """Case-insensitive address match.
 
     `.get("address", "")` returns the default only when the KEY IS ABSENT, so a
     present-but-null address returned None and `.lower()` raised — aborting the
     phase during label enrichment, i.e. *after* minutes of ghidra work, with
     visualizations.json never written. (#3009)
+
+    A blank candidate no longer matches everything: artefact-derived
+    `AbiFingerprint`s have no address (they carry `name` instead), and treating
+    that as a wildcard merged every artefact's selectors into every address's
+    label map and let one dependency artefact's `proxyPattern` become the whole
+    target's verdict. (#2757)
     """
     if not isinstance(candidate, str) or not candidate:
-        return True
+        return False
     return candidate.lower() == address.lower()
 
 
