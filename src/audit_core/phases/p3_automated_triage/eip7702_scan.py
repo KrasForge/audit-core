@@ -68,8 +68,14 @@ _NAMESPACED_RE = re.compile(
     r"|custom:storage-location")
 # Plain state-variable declarations (fixed low slots). Only meaningful at
 # contract-body top level — see `_blank_nested_blocks`.
+#
+# The leading indent run is `[ \t]*`, not `\s*`: `\s` spans newlines, so once
+# the nested blocks are blanked the run walks back across the blank lines they
+# leave behind and anchors the match — and the reported line and snippet — to a
+# blanked line above the real declaration. Same one-token fix as the sibling
+# `modular_account_scan`. (#2613)
 _STATE_VAR_RE = re.compile(
-    r"^\s*(?:mapping\s*\([^)]*\)|uint\d*|int\d*|address|bool|bytes\d*)\s+"
+    r"^[ \t]*(?:mapping\s*\([^)]*\)|uint\d*|int\d*|address|bool|bytes\d*)\s+"
     r"(?:public|private|internal|external\s+)?\s*\w+\s*(?:=|;)",
     re.MULTILINE)
 

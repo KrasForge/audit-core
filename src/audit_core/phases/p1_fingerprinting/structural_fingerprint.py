@@ -67,7 +67,10 @@ _OPCODE_PUSH4 = 0x63
 _OPCODE_EQ = 0x14
 _OPCODE_ISZERO = 0x15
 
-# Dangerous opcodes to flag for threat modelling.
+# Dangerous opcodes to flag for threat modelling. ``analyze_opcodes`` reads this
+# mapping (it used to re-derive the same names in hand-written branches, so the
+# dict was dead code — a maintainer adding an opcode here saw the tests pass and
+# the detector's output unchanged). (#3255)
 _DANGEROUS_OPCODES = {
     _OPCODE_SELFDESTRUCT: "SELFDESTRUCT",
     _OPCODE_DELEGATECALL: "DELEGATECALL",
@@ -76,52 +79,77 @@ _DANGEROUS_OPCODES = {
     _OPCODE_CREATE2: "CREATE2",
 }
 
-# Contract-family selector signatures for classification.
-_CLASSIFICATION_SELECTORS: dict[str, list[str]] = {
+#: Contract-family signatures, grouped by *protocol concept*: each inner list
+#: holds the equivalent spellings of one concept across dialects — Compound's
+#: GovernorBravo spells "queue" ``queue(uint256)`` where OpenZeppelin Governor
+#: spells it ``queue(address[],uint256[],bytes[],bytes32)``.
+#:
+#: ``classify_contract`` scores *concepts matched / concepts known*, so adding a
+#: dialect's spelling of a concept the family already covers no longer dilutes
+#: the ratio. The old flat list scored against the selector count and carried
+#: only one dialect per concept, so a GovernorBravo DAO matched 1 of 4 entries
+#: (0.25, under the 0.3 threshold) and classified as "unknown" — the governance
+#: review lane was never routed to it. Two of those four entries were also
+#: mislabeled: ``2656227d`` is ``execute(…)`` not ``state(…)`` and ``160cbed7``
+#: is ``queue(…)`` not ``execute(…)``, and the real ``state(uint256)`` selector
+#: was absent entirely. (#3181)
+_CLASSIFICATION_CONCEPTS: dict[str, list[list[str]]] = {
     "erc20-token": [
-        "a9059cbb",  # transfer
-        "23b872dd",  # transferFrom
-        "095ea7b3",  # approve
-        "70a08231",  # balanceOf
-        "18160ddd",  # totalSupply
+        ["a9059cbb"],  # transfer(address,uint256)
+        ["23b872dd"],  # transferFrom(address,address,uint256)
+        ["095ea7b3"],  # approve(address,uint256)
+        ["70a08231"],  # balanceOf(address)
+        ["18160ddd"],  # totalSupply()
     ],
     "erc721-nft": [
-        "6352211e",  # ownerOf
-        "42842e0e",  # safeTransferFrom
-        "b88d4fde",  # safeTransferFrom(4)
+        ["6352211e"],  # ownerOf(uint256)
+        ["42842e0e"],  # safeTransferFrom(address,address,uint256)
+        ["b88d4fde"],  # safeTransferFrom(address,address,uint256,bytes)
     ],
     "erc1155-multi-token": [
-        "f242432a",  # safeTransferFrom
-        "2eb2c2d6",  # safeBatchTransferFrom
-        "00fdd58e",  # balanceOf
+        ["f242432a"],  # safeTransferFrom(address,address,uint256,uint256,bytes)
+        ["2eb2c2d6"],  # safeBatchTransferFrom(…)
+        ["00fdd58e"],  # balanceOf(address,uint256)
     ],
     "proxy": [
-        "5c60da1b",  # implementation
-        "3659cfe6",  # upgradeTo
+        ["5c60da1b"],  # implementation()
+        ["3659cfe6"],  # upgradeTo(address)
     ],
     "dex-pair": [
-        "022c0d9f",  # swap
-        "0902f1ac",  # getReserves
-        "6a627842",  # mint
-        "89afcb44",  # burn
+        ["022c0d9f"],  # swap(uint256,uint256,address,bytes)
+        ["0902f1ac"],  # getReserves()
+        ["6a627842"],  # mint(address)
+        ["89afcb44"],  # burn(address)
     ],
     "dex-router": [
-        "38ed1739",  # swapExactTokensForTokens
-        "7ff36ab5",  # swapExactETHForTokens
-        "18cbafe5",  # swapExactTokensForETH
+        ["38ed1739"],  # swapExactTokensForTokens(…)
+        ["7ff36ab5"],  # swapExactETHForTokens(…)
+        ["18cbafe5"],  # swapExactTokensForETH(…)
     ],
     "lending-pool": [
-        "e8eda9df",  # deposit
-        "69328dec",  # withdraw
-        "a415bcad",  # borrow
-        "573ade81",  # repay
+        ["e8eda9df"],  # deposit(address,uint256,address,uint16)
+        ["69328dec"],  # withdraw(address,uint256,address)
+        ["a415bcad"],  # borrow(address,uint256,uint256,uint16,address)
+        ["573ade81"],  # repay(address,uint256,uint256,address)
     ],
     "governance": [
-        "da95691a",  # propose
-        "56781388",  # castVote
-        "2656227d",  # state
-        "160cbed7",  # execute
+        ["da95691a",   # propose(address[],uint256[],string[],bytes[],string)
+         "7d5e81e2"],  # propose(address[],uint256[],bytes[],string)
+        ["56781388",   # castVote(uint256,uint8)
+         "15373e3d"],  # castVote(uint256,bool)
+        ["160cbed7",   # queue(address[],uint256[],bytes[],bytes32)
+         "ddf0b009"],  # queue(uint256)
+        ["2656227d",   # execute(address[],uint256[],bytes[],bytes32)
+         "fe0d94c1"],  # execute(uint256)
+        ["3e4f49e6"],  # state(uint256)
     ],
+}
+
+#: Flat per-family selector set, derived from the concept groups so the two can
+#: never drift apart. (#3181)
+_CLASSIFICATION_SELECTORS: dict[str, list[str]] = {
+    family: [sel for group in groups for sel in group]
+    for family, groups in _CLASSIFICATION_CONCEPTS.items()
 }
 
 
@@ -274,12 +302,15 @@ def build_cfg(
     sorted_leaders = sorted(leaders)
     leader_to_idx = {ldr: i for i, ldr in enumerate(sorted_leaders)}
 
-    # Build blocks
+    # Build blocks. The final block ends *after* the last instruction's
+    # immediate: ``last_off + 1`` assumed a one-byte trailing opcode, so a
+    # contract ending in ``PUSH32 <32 bytes>`` declared an ``end`` 32 bytes short
+    # of the real end of code. (#3256)
+    last_off, _last_op, last_imm = instructions[-1]
+    code_end = last_off + 1 + len(last_imm)
     blocks: list[dict] = []
     for bi, leader in enumerate(sorted_leaders):
-        end = sorted_leaders[bi + 1] if bi + 1 < len(sorted_leaders) else (
-            instructions[-1][0] + 1
-        )
+        end = sorted_leaders[bi + 1] if bi + 1 < len(sorted_leaders) else code_end
         blocks.append({"start": leader, "end": end, "succs": []})
 
     # Resolve edges
@@ -379,6 +410,18 @@ def _resolve_push_target(
 # ── opcode-level structural analysis ──────────────────────────────────────
 
 
+def _flag_dangerous(dangerous: list[str], op: int) -> None:
+    """Record ``op``'s dangerous-opcode name once, from ``_DANGEROUS_OPCODES``.
+
+    The names used to be spelled out again in each branch below, so the
+    module-level mapping was never read and silently drifted from what the
+    detector actually reported. (#3255)
+    """
+    name = _DANGEROUS_OPCODES.get(op)
+    if name and name not in dangerous:
+        dangerous.append(name)
+
+
 def analyze_opcodes(
     instructions: list[tuple[int, int, bytes]],
 ) -> dict:
@@ -396,6 +439,11 @@ def analyze_opcodes(
     log_count = 0
 
     for i, (off, op, _imm) in enumerate(instructions):
+        # Name every dangerous opcode straight off ``_DANGEROUS_OPCODES`` rather
+        # than re-spelling the names inside the branches below, so extending
+        # that mapping actually extends what the detector reports. (#3255)
+        _flag_dangerous(dangerous, op)
+
         if op == _OPCODE_SLOAD:
             slot = _preceding_push_hex(instructions, i)
             storage_accesses.append(StorageAccess(
@@ -419,23 +467,14 @@ def analyze_opcodes(
             delegatecalls.append(ExternalCall(
                 opcode="DELEGATECALL", target="", functionSelector="",
             ))
-            if "DELEGATECALL" not in dangerous:
-                dangerous.append("DELEGATECALL")
         elif op == _OPCODE_CALLCODE:
             delegatecalls.append(ExternalCall(
                 opcode="CALLCODE", target="", functionSelector="",
             ))
-            if "CALLCODE" not in dangerous:
-                dangerous.append("CALLCODE")
         elif op == _OPCODE_SELFDESTRUCT:
             selfdestructs += 1
-            if "SELFDESTRUCT" not in dangerous:
-                dangerous.append("SELFDESTRUCT")
         elif op in (_OPCODE_CREATE, _OPCODE_CREATE2):
             creates += 1
-            name = "CREATE" if op == _OPCODE_CREATE else "CREATE2"
-            if name not in dangerous:
-                dangerous.append(name)
         elif _OPCODE_LOG0 <= op <= _OPCODE_LOG4:
             log_count += 1
 
@@ -609,16 +648,18 @@ def classify_contract(
     """
     sel_set = set(selectors)
 
-    # Score each family by overlap ratio
+    # Score each family by how many of its *concepts* are present, not how many
+    # of its selectors: a family that lists two spellings of one concept (OZ
+    # Governor's `queue(address[],…)` and GovernorBravo's `queue(uint256)`)
+    # would otherwise halve its own score for every dialect it learns. (#3181)
     best_family = "unknown"
     best_ratio = 0.0
 
-    for family, family_sels in _CLASSIFICATION_SELECTORS.items():
-        family_set = set(family_sels)
-        overlap = sel_set & family_set
-        if not overlap:
+    for family, concept_groups in _CLASSIFICATION_CONCEPTS.items():
+        matched = sum(1 for group in concept_groups if sel_set & set(group))
+        if not matched:
             continue
-        ratio = len(overlap) / len(family_set)
+        ratio = matched / len(concept_groups)
         if ratio > best_ratio:
             best_ratio = ratio
             best_family = family
@@ -809,7 +850,13 @@ def _find_foundry_artifacts(repo: Path, scope: dict | None = None) -> list[Path]
         return []
     artifacts = []
     for p in out_dir.rglob("*.json"):
-        if ".dbg." in p.name or "debug" in p.name.lower():
+        # Hardhat's debug artifacts are ``<Contract>.dbg.json``; the old
+        # companion clause ``"debug" in p.name.lower()`` was a substring test, so
+        # a legitimately-named contract (DebugToken, Debugger, DebugRegistry)
+        # was dropped from structural analysis entirely — no CFG, no
+        # delegatecall detection, no entry points for p2, and no log line saying
+        # it had been skipped. (#3183)
+        if ".dbg." in p.name or p.name.lower().endswith(".debug.json"):
             continue
         # Test the path *relative to out/*. The old check looked at ``p.parts``,
         # i.e. the absolute path, so a repo checked out anywhere under a
@@ -897,15 +944,30 @@ def extract_bytecode_from_foundry_artifact(artifact_path: Path) -> str:
 
 
 def _score_confidence(source: str, has_boundaries: bool) -> str:
-    """Score confidence of structural fingerprint."""
+    """Score confidence of structural fingerprint.
+
+    ``foundry-artifact`` scores alongside ``bytecode-analysis``: both come out of
+    the identical :func:`_analyze_bytecode` pipeline, and a build artifact is if
+    anything *more* trustworthy than fetched runtime code because the source that
+    produced it is in hand. Without that branch the function fell through to the
+    flat ``"low"`` and discarded ``has_boundaries`` entirely — so every fingerprint
+    from the source-available path (the only path that currently produces data on
+    a repo with no RPC) read as low-confidence even with a fully recovered
+    dispatcher, and any triage step that discounts "low" threw the whole,
+    correctly-derived result set away. (#3185)
+    """
     if source in ("heimdall", "ethpector"):
         return "high" if has_boundaries else "medium"
-    if source == "bytecode-analysis":
+    if source in ("bytecode-analysis", "foundry-artifact"):
         return "medium" if has_boundaries else "low"
     return "low"
 
 
 # ── pyrometer (abstract interpretation) ────────────────────────────────────
+
+
+#: How many ``.sol`` files pyrometer is run against, to bound a long run.
+_PYROMETER_FILE_CAP = 20
 
 
 def _run_pyrometer(
@@ -922,7 +984,12 @@ def _run_pyrometer(
         timeout=120,
     )
     raw = (result.stdout or "") + (result.stderr or "")
-    label = Path(target).stem
+    # Derive the label from the whole relative path, the same scheme the Foundry
+    # path uses. ``Path(target).stem`` kept only the basename, so `src/vault/
+    # Token.sol` and `src/staking/Token.sol` both wrote `pyrometer-Token.txt`
+    # and save_raw's unconditional write_text dropped the first file's findings
+    # from the audit record. (#3187)
+    label = target.replace("/", "_").replace("\\", "_").removesuffix(".sol")
     save_raw(output_dir, f"pyrometer-{label}", raw)
     return raw
 
@@ -993,7 +1060,6 @@ def run_structural_fingerprint(
         _log(f"processing {name or address} (chain {chain_id})")
 
         sf = StructuralFingerprint(address=address, chainId=chain_id)
-        source = "bytecode-analysis"
 
         # Get recovered ABI for this address
         addr_abi: list[dict] = []
@@ -1037,10 +1103,29 @@ def run_structural_fingerprint(
                         sf.classification = classification
                     source = "ethpector"
 
-        sf.source = source
-        sf.confidence = _score_confidence(
-            source, len(sf.functionBoundaries) > 0
-        )
+            sf.source = source
+            sf.confidence = _score_confidence(
+                source, len(sf.functionBoundaries) > 0
+            )
+        else:
+            # Empty ≠ clean. Stamping source="bytecode-analysis" /
+            # confidence="low" on an address whose code was never fetched made
+            # an all-zero fingerprint — creates=0, selfdestructs=0,
+            # dangerousOpcodes=[], delegatecalls=[] — read exactly like "we
+            # disassembled it and it does none of those things". Leave the
+            # provenance fields empty and record why, matching the framework's
+            # skippedReason convention. (#3189)
+            sf.source = ""
+            sf.confidence = ""
+            if not has_cast:
+                why = "cast unavailable"
+            elif not rpc_url:
+                why = f"no rpcUrl for chain {chain_id}"
+            else:
+                why = "cast returned no code"
+            sf.notes = _append_note(
+                sf.notes, f"bytecode not fetched ({why}) — not analysed"
+            )
         results.append(sf)
 
     # ── Foundry artifacts (source-available path) ───────────────────────
@@ -1121,13 +1206,28 @@ def run_structural_fingerprint(
         for d in source_dirs:
             src_dir = repo / d
             if src_dir.is_dir():
-                sol_files = list(src_dir.rglob("*.sol"))
-                for sol_file in sol_files[:20]:  # cap to avoid long runs
+                # sorted() before the cap: rglob yields os.scandir order, which
+                # is filesystem-dependent, so the unsorted slice analysed a
+                # different arbitrary 20 files on an ext4 laptop than in an
+                # overlayfs CI container — a range-analysis warning present in
+                # one run was absent in the other with nothing recording that
+                # anything had changed. (#3191)
+                sol_files = sorted(src_dir.rglob("*.sol"))
+                for sol_file in sol_files[:_PYROMETER_FILE_CAP]:
                     try:
                         rel_path = str(sol_file.relative_to(repo))
                     except ValueError:
                         continue
                     _run_pyrometer(repo, rel_path, output_dir)
+                # A silently truncated target list is not a clean run — say how
+                # many files the cap dropped. (#3191)
+                dropped = len(sol_files) - _PYROMETER_FILE_CAP
+                if dropped > 0:
+                    _log(
+                        f"pyrometer: capped at {_PYROMETER_FILE_CAP} of "
+                        f"{len(sol_files)} .sol files under {d}/ — "
+                        f"{dropped} not analysed"
+                    )
                 break
 
     _log(f"done: {len(results)} structural fingerprint entries")

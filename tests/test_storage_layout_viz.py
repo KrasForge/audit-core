@@ -1007,3 +1007,269 @@ def test_soroban_path_preserves_unproduced_viz_fields(tmp_path):
     )
     assert result.flattenedFiles == existing["flattenedFiles"]
     assert result.decompilations == existing["decompilations"]
+
+
+# ── #3163: a source root outside the repo must degrade, not abort ──────────
+
+
+def _fail(rc: int = 127, stdout: str = "", stderr: str = ""):
+    return subprocess.CompletedProcess([], rc, stdout=stdout, stderr=stderr)
+
+
+def test_absolute_source_root_outside_repo_is_rejected(tmp_path):
+    # environment.json recording an absolute sourceRoot ("/work/monorepo/
+    # protocol") made `repo / env_root` resolve to that absolute path, i.e.
+    # outside the checkout, and the auto-detect walk then died on
+    # `sol.relative_to(repo)` with an uncaught ValueError that aborted the whole
+    # phase. The configured root must be contained under the repo. (#3163)
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    (outside / "C.sol").write_text("contract C {}")
+    repo = tmp_path / "checkout"
+    repo.mkdir()
+    assert _find_source_root(repo, {"sourceRoot": str(outside)}) == repo
+
+
+def test_contract_names_from_files_survives_root_outside_repo(tmp_path):
+    # Belt and braces for the same abort: even handed a source root outside the
+    # repo (an absolute or symlinked sourceRoot), name extraction degrades to
+    # the absolute path components instead of raising ValueError. (#3163)
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    (outside / "Vault.sol").write_text("contract Vault {}")
+    repo = tmp_path / "checkout"
+    repo.mkdir()
+    assert _contract_names_from_files(outside, repo) == ["Vault"]
+
+
+# ── #3164: only real contracts are storage targets ────────────────────────
+
+
+def test_interfaces_libraries_and_comments_are_not_storage_targets(tmp_path):
+    # Every name returned here costs a 120 s `sol2uml storage` run (and another
+    # under hardhat), and an interface/library has no storage while a
+    # commented-out contract does not exist at all — so a 50-file scope burned
+    # hours on diagrams that can never be produced. (#3164)
+    from audit_core.phases.p1_fingerprinting.storage_layout_viz import (
+        _sol_path_to_names,
+    )
+    f = tmp_path / "V.sol"
+    f.write_text(
+        "/*\ncontract LegacyVault {}\n*/\n"
+        "interface IVault {}\n"
+        "library Math {}\n"
+        "// contract Ghost {}\n"
+        "abstract contract Base {}\n"
+        "contract Vault {}\n"
+    )
+    assert _sol_path_to_names("V.sol", tmp_path) == ["Base", "Vault"]
+
+
+def test_interface_only_file_names_nothing(tmp_path):
+    # A file we parsed successfully that declares only an interface has no
+    # storage to diagram: withhold the name rather than falling back to the
+    # stem and paying a subprocess for it. (#3164)
+    from audit_core.phases.p1_fingerprinting.storage_layout_viz import (
+        _sol_path_to_names,
+    )
+    (tmp_path / "IVault.sol").write_text("interface IVault { function f() external; }")
+    assert _sol_path_to_names("IVault.sol", tmp_path) == []
+
+
+def test_unparseable_file_still_falls_back_to_stem(tmp_path):
+    # The fallback must survive: a file with no declaration we recognise is
+    # "parsed nothing", not "declares no contract". (#3164)
+    from audit_core.phases.p1_fingerprinting.storage_layout_viz import (
+        _sol_path_to_names,
+    )
+    (tmp_path / "Vault.sol").write_text("pragma solidity ^0.8.0;\n")
+    assert _sol_path_to_names("Vault.sol", tmp_path) == ["Vault"]
+
+
+# ── #3165: hardhat must auto-detect when the scope names no contracts ──────
+
+
+class TestHardhatAutoDetect:
+    @patch(f"{MOD}.run")
+    @patch(f"{MOD}.which", return_value=True)
+    def test_empty_scope_falls_back_to_files(self, mock_w, mock_run, tmp_path):
+        # An empty inScope means "audit everything", not "audit nothing": with
+        # no fallback the per-contract loop never ran and a hardhat target whose
+        # scope.json lists no contracts produced zero storage layouts even
+        # though every contract could be enumerated from disk. (#3165)
+        (tmp_path / "hardhat.config.ts").write_text("export default {}")
+        _make_sol(tmp_path, "src/Vault.sol")
+        out_dir = tmp_path / "viz"
+        out_dir.mkdir()
+        seen: list[str] = []
+
+        def side_effect(cmd, cwd, timeout):
+            seen.append(cmd[cmd.index("--contract") + 1])
+            return _ok(json.dumps({"storage": []}))
+
+        mock_run.side_effect = side_effect
+        entries = run_hardhat_storage_layout(
+            tmp_path, out_dir, [], source_root=tmp_path / "src",
+        )
+        assert seen == ["Vault"]
+        assert [e.contract for e in entries] == ["Vault"]
+
+    @patch(f"{MOD}.run_oz_upgrades_validate", return_value=None)
+    @patch(f"{MOD}.run_slither_storage_order", return_value=None)
+    @patch(f"{MOD}.run_hardhat_storage_layout", return_value=[])
+    @patch(f"{MOD}.run_sol2uml_storage", return_value=[])
+    def test_orchestrator_forwards_source_root(
+        self, mock_sol2uml, mock_hh, mock_sl, mock_oz, tmp_path,
+    ):
+        # The orchestrator must hand hardhat the same source root sol2uml gets,
+        # otherwise the auto-detect above walks the whole repo. (#3165)
+        _make_sol(tmp_path, "src/Vault.sol")
+        run_storage_layout_viz(
+            tmp_path, scope={}, environment={"framework": "hardhat"},
+            fingerprint={}, existing_viz={}, output_dir=tmp_path / "out",
+        )
+        assert mock_hh.call_args.kwargs["source_root"] == tmp_path / "src"
+
+
+# ── #3166: a failed run is not a storage map ──────────────────────────────
+
+
+class TestFailedRunsAreNotStorageMaps:
+    @patch(f"{MOD}.run")
+    @patch(f"{MOD}.which", return_value=True)
+    def test_oz_failure_is_not_an_upgrade_baseline(self, mock_w, mock_run, tmp_path):
+        # Without @openzeppelin/upgrades-core installed, npx exits non-zero and
+        # prints "could not determine executable to run" to stderr. Gating on
+        # the text alone persisted that npm error log as a storage map with
+        # upgradeBaseline=True — the artifact asserted an upgrade baseline that
+        # was never validated. (#3166)
+        out_dir = tmp_path / "viz"
+        out_dir.mkdir()
+        mock_run.return_value = _fail(
+            127, stderr="npm ERR! could not determine executable to run",
+        )
+        assert run_oz_upgrades_validate(tmp_path, out_dir) is None
+        assert not (out_dir / "oz-upgrades-validate.txt").exists()
+        # The evidence is still kept: degraded, not erased.
+        assert (out_dir / "raw" / "oz-upgrades-validate.txt").exists()
+
+    @patch(f"{MOD}.run")
+    @patch(f"{MOD}.which", return_value=True)
+    def test_slither_timeout_is_not_a_storage_map(self, mock_w, mock_run, tmp_path):
+        # runner.run reports rc 124 with a timeout note on stderr; recording it
+        # handed the auditor a timeout log where a variable order should be.
+        # (#3166)
+        out_dir = tmp_path / "viz"
+        out_dir.mkdir()
+        mock_run.return_value = _fail(124, stderr="[runner] slither timed out")
+        assert run_slither_storage_order(tmp_path, out_dir) is None
+        assert (out_dir / "raw" / "slither-variable-order.txt").exists()
+
+
+# ── #3168 / #3170: Rust enum variant extraction ───────────────────────────
+
+
+class TestEnumVariantsCommentsAndAttributes:
+    def test_closing_brace_in_comment_does_not_truncate(self):
+        # Braces were counted over the raw text and comments stripped only
+        # afterwards, so a '}' inside a comment ended the enum body at depth 0;
+        # the body then held no identifiers and the caller's `if variants:`
+        # guard dropped the enum, taking the whole ledger key set out of
+        # soroban-storage-layout.mmd. (#3168)
+        text = "enum DataKey {\n    // note: closing } here\n    Admin,\n    Total,\n}"
+        start = text.index("{") + 1
+        assert _extract_enum_variants(text, start) == ["Admin", "Total"]
+
+    def test_closing_brace_in_block_comment_and_string(self):
+        # Same truncation for a '}' in a /* … */ block or a string literal.
+        # (#3168)
+        text = 'enum DataKey {\n    /* legacy } key */\n    A,\n    B("}"),\n}'
+        start = text.index("{") + 1
+        assert _extract_enum_variants(text, start) == ["A", "B"]
+
+    def test_attribute_does_not_swallow_its_variant(self):
+        # Segments split on top-level commas, so an attribute stays glued to the
+        # variant after it; skipping any segment starting with '#' discarded the
+        # attribute *and* the variant, so the Admin storage key disappeared from
+        # the diagram. (#3170)
+        text = "enum DataKey {\n    #[default]\n    Admin,\n    Balance(Address),\n}"
+        start = text.index("{") + 1
+        assert _extract_enum_variants(text, start) == ["Admin", "Balance"]
+
+    def test_multi_argument_attribute_stripped(self):
+        # The commas inside #[serde(rename = "a", alias = "b")] are bracketed,
+        # so the whole attribute rides along in one segment. (#3170)
+        text = 'enum K {\n    #[serde(rename = "a", alias = "b")]\n    Admin,\n    Total,\n}'
+        start = text.index("{") + 1
+        assert _extract_enum_variants(text, start) == ["Admin", "Total"]
+
+
+# ── #3172: "ran and found nothing" must still leave evidence ──────────────
+
+
+def test_soroban_writes_raw_summary_when_no_datakey_enum(tmp_path):
+    # The `if not data_keys:` early return skipped save_raw and the "done" log,
+    # so a Soroban target whose storage keys are declared under a name the regex
+    # misses (`pub enum State`) left no raw/storage-layout-viz.txt at all — the
+    # phase-completeness reconciliation then cannot tell "ran and found nothing"
+    # from "never ran". (#3172)
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "lib.rs").write_text("pub enum State {\n    A,\n    B,\n}\n")
+    out = tmp_path / "out"
+    result = run_storage_layout_viz(
+        tmp_path, scope={}, environment={"framework": "soroban"},
+        fingerprint={}, existing_viz={}, output_dir=out,
+    )
+    raw = out / "raw" / "storage-layout-viz.txt"
+    assert raw.exists()
+    text = raw.read_text()
+    assert "DataKey enums found: 0" in text
+    assert "Rust files scanned: 1" in text
+    assert result.storageMaps == []
+
+
+# ── #3174: astId is not a contract identity ───────────────────────────────
+
+
+def test_ast_id_is_not_used_as_contract_identity() -> None:
+    # astId is a per-compilation integer that differs between the base and head
+    # builds, so using it as the contract identity made an untouched variable
+    # miss both the (contract,label) and the (contract,slot,offset) match: it
+    # was reported as removed(high) + added(low) and the upgrade declared
+    # unsafe, and contractsCompared (declared list[str]) held ints. (#3174)
+    def _layout_with(ast_id: int) -> dict:
+        return {"storage": [{
+            "astId": ast_id, "slot": "0", "offset": 0,
+            "label": "owner", "type": "t_address",
+        }]}
+
+    report = diff_storage_layouts(_layout_with(12), _layout_with(77))
+    assert report.diffs == []
+    assert report.safe is True
+    assert report.contractsCompared == []
+
+
+def test_mixed_contract_and_ast_id_layouts_do_not_crash() -> None:
+    # A forge layout (with "contract") compared against a hardhat-plugin dump
+    # (only "astId") mixed ints and strs in the sort key and aborted the whole
+    # diff with `TypeError: '<' not supported between 'int' and 'str'`. (#3174)
+    base = {"storage": [{
+        "contract": "src/C.sol:C", "slot": "0", "offset": 0,
+        "label": "owner", "type": "t_address",
+    }]}
+    head = {"storage": [{
+        "astId": 77, "slot": "0", "offset": 0,
+        "label": "x", "type": "t_uint256",
+    }]}
+    report = diff_storage_layouts(base, head)
+    assert sorted(d.change for d in report.diffs) == ["added", "removed"]
+    assert all(isinstance(c, str) for c in report.contractsCompared)
+
+
+def test_explicit_null_contract_degrades_to_empty() -> None:
+    # `dict.get(k, default)` only covers an ABSENT key: an explicit null
+    # contract must not become the string "None" (or a None identity). (#3174)
+    entries = _parse_storage_json({"storage": [
+        {"contract": None, "slot": "0", "offset": 0, "label": "a", "type": "t_uint256"},
+    ]})
+    assert entries[0]["contract"] == ""

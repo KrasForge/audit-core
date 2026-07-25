@@ -162,3 +162,32 @@ def test_mcp_tool_folds(tmp_path):
     out = tmp_path / "out"
     payload = asyncio.run(vyper_scan(str(repo), str(out)))
     assert any(r["tool"] == "vyper-scan" for r in payload["runs"])
+
+
+def test_gather_skips_only_repo_relative_dirs(tmp_path):
+    # _gather_vyper_sources intersected _SKIP_DIRS with the ABSOLUTE p.parts, so a
+    # checkout living under any parent dir named lib/test/out/vendor/... dropped
+    # every .vy source and the pass read as a clean repo. (#2572)
+    from audit_core.phases.p3_automated_triage.vyper_scan import scan_repo
+
+    for parent in ("lib", "tests", "node_modules", "clean"):
+        repo = tmp_path / parent / "myrepo"
+        (repo / "contracts").mkdir(parents=True)
+        (repo / "contracts" / "Pool.vy").write_text(BAD_VERSION)
+        findings = scan_repo(repo)
+        assert [f.detector for f in findings] == ["vyper-known-bad-version"], parent
+        assert findings[0].file == str(Path("contracts") / "Pool.vy")
+
+
+def test_gather_still_prunes_vendored_dirs_inside_the_repo(tmp_path):
+    # The repo-relative fix must not weaken pruning: a lib/ INSIDE the repo is
+    # still vendored code and stays out of scope. (#2572)
+    from audit_core.phases.p3_automated_triage.vyper_scan import scan_repo
+
+    repo = tmp_path / "lib" / "myrepo"
+    (repo / "lib" / "vendored").mkdir(parents=True)
+    (repo / "lib" / "vendored" / "Dep.vy").write_text(BAD_VERSION)
+    (repo / "contracts").mkdir(parents=True)
+    (repo / "contracts" / "Pool.vy").write_text(BAD_VERSION)
+    files = {f.file for f in scan_repo(repo)}
+    assert files == {str(Path("contracts") / "Pool.vy")}

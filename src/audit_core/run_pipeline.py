@@ -6,6 +6,13 @@ artefact into the next via disk (each step's CLI handler already knows its
 artefact can't silently poison downstream. Phases 4–9 are manual /
 semi-automated and are intentionally left out of the default sweep.
 
+Within the swept phases the rule is "run everything that is offline and needs
+no operator input". The only Phase-0 producers deliberately left out are the
+four that capture human-supplied engagement facts the runner cannot invent —
+``engagement-source`` (the bounty/repo links), ``intake`` (questionnaire
+answers), ``engagement-terms`` (rules of engagement) and ``scope-signoff``
+(the client's sign-off record). (#2988)
+
 Each step is executed as a subprocess of the CLI, which reuses every handler's
 existing wiring and isolates failures.
 """
@@ -25,6 +32,18 @@ PIPELINE: list[tuple[int, str]] = [
     (0, "scope-recon"),
     (0, "provenance-check"),
     (0, "target-profile"),
+    # `sbom`, `effort-estimate` and `deployment-set` are fully offline —
+    # deployment enumeration only probes on-chain when `--rpc` is passed, which
+    # the runner never does — and need no operator input, yet the sweep skipped
+    # them: `p0_scoping/` came out of a full run with no `sbom.json` and no
+    # `deployment-set.json`, so the unpinned-dependency / known-buggy-solc flags
+    # were never raised and the handlers that read the deployment set (p2
+    # `cross-instance-invariants`, p5 `fork-test` / `two-instance-harness`)
+    # degraded to nothing on a pipeline run while a hand-driven run worked.
+    # (#2988)
+    (0, "sbom"),
+    (0, "effort-estimate"),
+    (0, "deployment-set"),
     (0, "scope-conflicts"),
     # Phase 1 — fingerprinting
     (1, "environment-setup"),

@@ -426,6 +426,27 @@ def run_triage_output(
 
 # ── phase 3 synthesis ──────────────────────────────────────────────────────
 
+def _synthesis_digest(result: dict) -> str:
+    """A one-line-per-section human digest of the synthesis artifact. (#2596)
+
+    ``raw/`` is where an auditor skims what a step produced; re-dumping the
+    whole JSON there duplicated the artifact without being readable.  Counts
+    per section (and the triage totals) are what that reader wants — the
+    artifact itself is one directory up.
+    """
+    stats = (result.get("meta") or {}).get("triageStats") or {}
+    lines = ["# Phase 3 Synthesis"]
+    if stats:
+        lines.append(
+            "triage: "
+            + ", ".join(f"{k}={v}" for k, v in sorted(stats.items()))
+        )
+    for key, value in result.items():
+        if isinstance(value, list):
+            lines.append(f"{key}: {len(value)}")
+    return "\n".join(lines) + "\n"
+
+
 def run_phase3_synthesis(
     triage: dict,
     static_analysis: dict,
@@ -463,7 +484,8 @@ def run_phase3_synthesis(
     graph_analysis:
         Optional ``graph-analysis.json`` from Phase 1.
     output_dir:
-        Directory to write ``phase3-synthesis.json`` (and a summary md).
+        Directory to write ``phase3-synthesis.json`` (plus a human digest
+        under ``raw/``).  ``None`` writes nothing and only returns the result.
 
     Returns
     -------
@@ -622,7 +644,21 @@ def run_phase3_synthesis(
     }
 
     # ── persist ──────────────────────────────────────────────────────
-    save_raw(output_dir, "phase3-synthesis", json.dumps(result, indent=2))
+    # The artifact Phase 4 reads is ``<p3>/phase3-synthesis.json``; the only
+    # write here was ``save_raw``, which lands in ``raw/phase3-synthesis.txt``
+    # — so the file 4A.6 / 4B.4 look for never existed and both silently took
+    # their degraded raw-triage fallback (an absent synthesis reads as "no
+    # leads", the "empty ≠ clean" trap).  Write the real artifact; ``save_raw``
+    # keeps only a human digest of it. (#2596)
+    if output_dir is not None:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        (output_dir / "phase3-synthesis.json").write_text(
+            json.dumps(result, indent=2)
+        )
+        _log(f"phase3-synthesis.json written to {output_dir}")
+    else:
+        _log("no output_dir — phase3-synthesis.json not written")
 
-    _log("phase3-synthesis.json written")
+    save_raw(output_dir, "phase3-synthesis-summary", _synthesis_digest(result))
+
     return result

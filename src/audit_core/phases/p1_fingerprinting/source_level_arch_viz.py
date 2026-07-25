@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import dataclasses
 import re
+import subprocess
 from pathlib import Path
 
 from audit_core.models import (
@@ -21,7 +22,7 @@ from audit_core.models import (
     VisualizationEntry,
     Visualizations,
 )
-from audit_core.runner import log, run, save_raw, which
+from audit_core.runner import log, run, save_raw, tool_skip_reason, which
 
 PHASE = "1.7.1"
 
@@ -95,6 +96,13 @@ def _in_scope_sol_files(repo: Path, source_root: Path) -> list[Path]:
     that — and handing a directory to a per-file tool as if it were a contract
     wasted a subprocess and produced a bogus entry, so non-files are dropped
     here. (#2893)
+
+    The result is sorted, matching ``_collect_rs_source_files_viz``: ``rglob``
+    yields in ``os.scandir`` order, so ``callGraphs`` / ``sequenceDiagrams`` /
+    ``flattenedFiles`` and the surya argv came out in a different order on a
+    different checkout or filesystem.  A ``git diff`` of committed audit output
+    — and the Phase-10 re-audit delta — then reported an architecture change
+    where only the list order had moved. (#3149)
     """
     files: list[Path] = []
     for f in source_root.rglob("*.sol"):
@@ -107,7 +115,7 @@ def _in_scope_sol_files(repo: Path, source_root: Path) -> list[Path]:
         if not f.is_file():
             continue
         files.append(f)
-    return files
+    return sorted(files)
 
 
 def _rel_out_stem(path: Path, repo: Path) -> str:
@@ -123,6 +131,40 @@ def _rel_out_stem(path: Path, repo: Path) -> str:
     except ValueError:
         return path.stem
     return "_".join(rel.with_suffix("").parts)
+
+
+def _rel_or_str(path: Path, repo: Path) -> str:
+    """*path* relative to *repo*, or its full path when it lies outside.
+
+    ``environment.json`` may carry an absolute ``sourceRoot`` (a checkout
+    mounted outside the repo directory — the only way to use that knob, since
+    no pipeline stage writes it), and ``find_source_root`` returns it verbatim.
+    Every ``scope=`` field used to call ``relative_to(repo)`` unguarded, so the
+    uncaught ``ValueError`` escaped ``run_source_level_arch_viz`` and killed
+    Phase 1.7.1 *after* the tool had already produced its diagram:
+    ``visualizations.json`` was never written and the generated SVG was left
+    orphaned.  An out-of-repo path is now recorded as-is rather than aborting
+    the phase. (#3151)
+    """
+    try:
+        return str(path.relative_to(repo))
+    except ValueError:
+        return str(path)
+
+
+def _per_file_raw(
+    sol: Path, repo: Path, result: subprocess.CompletedProcess,
+) -> str:
+    """One labelled ``raw/`` block for a per-file tool invocation.
+
+    The per-file runners (solgraph, sol2seq, forge-flatten) persisted only a
+    count, so the exit code and the tool's own explanation — the only things
+    that tell an auditor whether the tool failed or had nothing to do — never
+    reached the artifact. (#3250)
+    """
+    out = (result.stdout or "") + (result.stderr or "")
+    header = f"--- {_rel_or_str(sol, repo)} (exit {result.returncode}) ---"
+    return f"{header}\n{out}" if out.strip() else f"{header}\n(no output)"
 
 
 # ── visualizations.json merge ──────────────────────────────────────────────
@@ -231,7 +273,7 @@ def run_sol2uml_class(
         _log("sol2uml class diagram generated")
         return VisualizationEntry(
             tool="sol2uml",
-            scope=str(source_root.relative_to(repo)),
+            scope=_rel_or_str(source_root, repo),
             format="svg",
             path=str(out_file.relative_to(output_dir)),
         )
@@ -275,7 +317,7 @@ def run_surya_graph(
         _log("surya call graph generated")
         return VisualizationEntry(
             tool="surya",
-            scope=str(source_root.relative_to(repo)),
+            scope=_rel_or_str(source_root, repo),
             format="dot",
             path=str(out_file.relative_to(output_dir)),
         )
@@ -318,7 +360,7 @@ def run_surya_inheritance(
         _log("surya inheritance graph generated")
         return VisualizationEntry(
             tool="surya",
-            scope=str(source_root.relative_to(repo)),
+            scope=_rel_or_str(source_root, repo),
             format="dot",
             path=str(out_file.relative_to(output_dir)),
         )
@@ -421,15 +463,25 @@ def run_solgraph(
     # (#2893)
     sol_files = _in_scope_sol_files(repo, source_root)
     if not sol_files:
+        # "no in-scope files" and "every file failed" both yield zero entries;
+        # say which one happened. (#3250)
+        save_raw(output_dir, "solgraph", "no in-scope .sol files under the source root")
+        _log("no in-scope .sol files for solgraph")
         return []
 
     entries: list[VisualizationEntry] = []
     failed = 0
+    # The per-file stdout/stderr used to be dropped on the floor and only a
+    # count persisted, so a solgraph that errored on every file (an unsupported
+    # pragma, say) left ``raw/solgraph.txt`` reading "generated 0 per-file call
+    # graphs" with the reason nowhere in the artifact. (#3250)
+    raw_chunks: list[str] = []
     for sol in sol_files:
         out_file = output_dir / "solgraph" / f"{_rel_out_stem(sol, repo)}.dot"
         out_file.parent.mkdir(parents=True, exist_ok=True)
 
         result = run(["solgraph", str(sol)], cwd=repo, timeout=60)
+        raw_chunks.append(_per_file_raw(sol, repo, result))
         # A non-zero exit means the DOT on stdout is partial, not a graph. (#2892)
         if result.returncode != 0:
             failed += 1
@@ -438,7 +490,7 @@ def run_solgraph(
             out_file.write_text(result.stdout)
             entries.append(VisualizationEntry(
                 tool="solgraph",
-                scope=str(sol.relative_to(repo)),
+                scope=_rel_or_str(sol, repo),
                 format="dot",
                 path=str(out_file.relative_to(output_dir)),
             ))
@@ -446,7 +498,8 @@ def run_solgraph(
     save_raw(
         output_dir, "solgraph",
         f"generated {len(entries)} per-file call graphs "
-        f"({len(sol_files)} in-scope files, {failed} failed)",
+        f"({len(sol_files)} in-scope files, {failed} failed)\n\n"
+        + "\n".join(raw_chunks),
     )
     _log(f"solgraph: {len(entries)} graphs generated, {failed} failed")
     return entries
@@ -467,15 +520,20 @@ def run_sol2seq(
     # per dependency file is pure wall time. (#2893)
     sol_files = _in_scope_sol_files(repo, source_root)
     if not sol_files:
+        save_raw(output_dir, "sol2seq", "no in-scope .sol files under the source root")
+        _log("no in-scope .sol files for sol2seq")
         return []
 
     entries: list[VisualizationEntry] = []
     failed = 0
+    # Same as solgraph: keep the per-file diagnostics, not just a count. (#3250)
+    raw_chunks: list[str] = []
     for sol in sol_files:
         out_file = output_dir / "sol2seq" / f"{_rel_out_stem(sol, repo)}.mmd"
         out_file.parent.mkdir(parents=True, exist_ok=True)
 
         result = run(["sol2seq", str(sol)], cwd=repo, timeout=60)
+        raw_chunks.append(_per_file_raw(sol, repo, result))
         # A truncated diagram from a failed run is not a diagram. (#2892)
         if result.returncode != 0:
             failed += 1
@@ -484,7 +542,7 @@ def run_sol2seq(
             out_file.write_text(result.stdout)
             entries.append(VisualizationEntry(
                 tool="sol2seq",
-                scope=str(sol.relative_to(repo)),
+                scope=_rel_or_str(sol, repo),
                 format="mermaid",
                 path=str(out_file.relative_to(output_dir)),
             ))
@@ -492,13 +550,39 @@ def run_sol2seq(
     save_raw(
         output_dir, "sol2seq",
         f"generated {len(entries)} sequence diagrams "
-        f"({len(sol_files)} in-scope files, {failed} failed)",
+        f"({len(sol_files)} in-scope files, {failed} failed)\n\n"
+        + "\n".join(raw_chunks),
     )
     _log(f"sol2seq: {len(entries)} diagrams generated, {failed} failed")
     return entries
 
 
 # ── forge flatten ──────────────────────────────────────────────────────────
+
+
+def _resolve_scope_sol_files(repo: Path, scope_contracts: list) -> list[Path]:
+    """In-repo ``*.sol`` paths from a ``scope.json`` ``inScope`` list.
+
+    ``[repo / c for c in scope_contracts]`` did no containment check, so an
+    absolute entry (``repo / "/x.sol"`` is just ``/x.sol``) or a ``../`` entry
+    in a scope file fetched or authored from a competition page was handed
+    straight to ``forge flatten``, and the flattened *contents* of a file the
+    auditor never put in scope were written into ``audit-output/`` — from where
+    Phase 8 report assembly can surface them.  Mirrors the containment check
+    ``target_profile._resolve_source_files`` already applies to ``inScope``
+    (#1749), and drops non-``str`` entries rather than raising on them. (#3153)
+    """
+    repo_resolved = repo.resolve()
+    files: list[Path] = []
+    for c in scope_contracts:
+        if not isinstance(c, str) or not c.endswith(".sol"):
+            continue
+        candidate = repo / c
+        if not candidate.resolve().is_relative_to(repo_resolved):
+            _log(f"scope entry escapes the repo, not flattening: {c}")
+            continue
+        files.append(candidate)
+    return files
 
 
 def run_forge_flatten(
@@ -516,17 +600,22 @@ def run_forge_flatten(
     # source_root — flattening ``lib/`` / ``node_modules/`` / ``out/`` costs one
     # forge subprocess per dependency file and emits out-of-scope entries. (#2893)
     if scope_contracts:
-        sol_files = [repo / c for c in scope_contracts if c.endswith(".sol")]
+        sol_files = _resolve_scope_sol_files(repo, scope_contracts)
     else:
         sol_files = _in_scope_sol_files(repo, source_root)
 
     if not sol_files:
+        save_raw(output_dir, "forge-flatten", "no in-scope .sol files to flatten")
+        _log("no in-scope .sol files for forge flatten")
         return []
 
     entries: list[VisualizationEntry] = []
     flat_dir = output_dir / "flattened"
     flat_dir.mkdir(parents=True, exist_ok=True)
 
+    # Same as solgraph/sol2seq: persist forge's own diagnostics, not a count.
+    # (#3250)
+    raw_chunks: list[str] = []
     for sol in sol_files:
         if not sol.exists():
             continue
@@ -536,19 +625,19 @@ def run_forge_flatten(
             cwd=repo,
             timeout=60,
         )
+        raw_chunks.append(_per_file_raw(sol, repo, result))
         if result.returncode == 0 and out_file.exists():
-            try:
-                sol_rel = str(sol.relative_to(repo))
-            except ValueError:
-                sol_rel = sol.name
             entries.append(VisualizationEntry(
                 tool="forge-flatten",
-                scope=sol_rel,
+                scope=_rel_or_str(sol, repo),
                 format="sol",
                 path=str(out_file.relative_to(output_dir)),
             ))
 
-    save_raw(output_dir, "forge-flatten", f"flattened {len(entries)} files")
+    save_raw(
+        output_dir, "forge-flatten",
+        f"flattened {len(entries)} files\n\n" + "\n".join(raw_chunks),
+    )
     _log(f"forge flatten: {len(entries)} files flattened")
     return entries
 
@@ -558,10 +647,21 @@ def run_forge_flatten(
 _RS_SOURCE_DIRS = ("src", "contracts", "crates", "programs")
 _RS_FN_DEF = re.compile(r"\bpub\s+fn\s+(\w+)")
 _RS_INVOKE_CONTRACT = re.compile(r"\binvoke_contract\b")
+# A generic parameter list, tolerating one level of nesting.  The old
+# ``<[^>]*>`` could not span a nested ``>``: in ``impl<T: Into<Val>> Trait for
+# Struct`` it stopped at the inner ``>``, the following ``\s+`` then failed, the
+# optional group was skipped, and nothing matched at all — so a real
+# implementation contributed no nodes and no ``..|>`` edge, and a crate whose
+# impls all carry bounds produced no trait diagram whatsoever. (#3155)
+_RS_GENERICS = r"<(?:[^<>]|<[^<>]*>)*>"
 # Matches `impl TraitName for StructName` (with optional generics stripped)
-_RS_IMPL_FOR = re.compile(r"impl(?:<[^>]*>)?\s+(\w+)(?:<[^>]*>)?\s+for\s+(\w+)")
+_RS_IMPL_FOR = re.compile(
+    rf"impl(?:{_RS_GENERICS})?\s+(\w+)(?:{_RS_GENERICS})?\s+for\s+(\w+)"
+)
 # Matches plain `impl StructName` (no trait)
-_RS_IMPL_PLAIN = re.compile(r"impl(?:<[^>]*>)?\s+(\w+)(?:<[^>]*>)?\s*\{")
+_RS_IMPL_PLAIN = re.compile(
+    rf"impl(?:{_RS_GENERICS})?\s+(\w+)(?:{_RS_GENERICS})?\s*\{{"
+)
 # Matches `SomeClient::new` cross-contract calls
 _RS_CLIENT_CALL = re.compile(r"(\w+)Client::new")
 # The `Xxx` of `XxxClient::new` for clients the soroban-sdk itself provides.
@@ -572,14 +672,110 @@ _RS_USE_IMPORT = re.compile(r"use\s+([\w:]+)")
 _RS_TRAIT_DEF = re.compile(r"\btrait\s+(\w+)")
 # Matches `trait TraitName: SuperA + SuperB + ...` (supertrait bounds)
 _RS_TRAIT_SUPER = re.compile(
-    r"\btrait\s+(\w+)(?:<[^>]*>)?\s*:\s*([^{]+)"
+    rf"\btrait\s+(\w+)(?:{_RS_GENERICS})?\s*:\s*([^{{]+)"
 )
-_RS_COMMENT_LINE = re.compile(r"^\s*//.*$", re.MULTILINE)
+#: ``r"``, ``r#"``, ``r##"`` … — a raw string, in which ``\`` does not escape.
+_RS_RAW_STR = re.compile(r'r(#*)"')
+#: A closed char literal (``'a'``, ``'\n'``) — as opposed to a lifetime ``'a``.
+_RS_CHAR_LIT = re.compile(r"'(?:\\.|[^\\'])'")
 
 
 def _strip_rs_comments(text: str) -> str:
-    """Remove line comments (// ...) from Rust source before regex scanning."""
-    return _RS_COMMENT_LINE.sub("", text)
+    """Blank out comments and string literals in Rust source before scanning.
+
+    Only whole-line ``//`` comments used to be removed, so a *trailing* comment
+    survived and ``/* … */`` was never touched at all — ``pub struct Foo;  //
+    impl Ghost for Foo`` and ``/* impl Phantom for Foo */`` each fabricated a
+    trait that does not exist plus an ``impl`` edge asserting Foo implements it.
+    The Phase-1 inheritance model a reviewer uses to reason about trait dispatch
+    and authorization was being built out of prose. (#3157)
+
+    String literals are blanked for the same reason and in the same pass: a
+    ``//`` inside ``"https://…"`` must not start a comment, and conversely the
+    text of ``"impl Ghost for Foo"`` is data, not code, so neither may reach the
+    scanning regexes.  Newlines are preserved throughout so line-oriented
+    patterns still see the original line structure.
+    """
+    out: list[str] = []
+    i, n = 0, len(text)
+    depth = 0  # nesting level of /* … */, which Rust allows to nest
+    while i < n:
+        ch = text[i]
+        if depth:
+            if text.startswith("/*", i):
+                depth += 1
+                i += 2
+            elif text.startswith("*/", i):
+                depth -= 1
+                i += 2
+            else:
+                out.append("\n" if ch == "\n" else " ")
+                i += 1
+            continue
+        if text.startswith("//", i):
+            nl = text.find("\n", i)
+            i = n if nl < 0 else nl
+            continue
+        if text.startswith("/*", i):
+            depth = 1
+            i += 2
+            continue
+        if ch == '"':
+            i = _skip_rs_string(text, i, out)
+            continue
+        if ch == "r" and (m := _RS_RAW_STR.match(text, i)):
+            i = _skip_rs_raw_string(text, m, out)
+            continue
+        if ch == "'":
+            i = _skip_rs_char(text, i, out)
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _append_blanked(text: str, out: list[str]) -> None:
+    """Append *text* as whitespace, keeping its newlines (and so line numbers)."""
+    out.append("".join("\n" if c == "\n" else " " for c in text))
+
+
+def _skip_rs_string(text: str, i: int, out: list[str]) -> int:
+    """Blank the ``"…"`` literal starting at *i*; return the index after it."""
+    j = i + 1
+    while j < len(text):
+        if text[j] == "\\":
+            j += 2
+            continue
+        if text[j] == '"':
+            j += 1
+            break
+        j += 1
+    _append_blanked(text[i:j], out)
+    return j
+
+
+def _skip_rs_raw_string(text: str, m: re.Match, out: list[str]) -> int:
+    """Blank the raw string matched by *m*; return the index after it."""
+    close = '"' + m.group(1)
+    end = text.find(close, m.end())
+    j = len(text) if end < 0 else end + len(close)
+    _append_blanked(text[m.start():j], out)
+    return j
+
+
+def _skip_rs_char(text: str, i: int, out: list[str]) -> int:
+    """Blank a ``'x'`` char literal at *i*, or pass a lifetime through.
+
+    ``'a`` in ``&'a str`` is a lifetime, not an unterminated literal, so only a
+    genuinely closed short literal is consumed; anything else is emitted
+    verbatim and scanning continues at the next character.
+    """
+    m = _RS_CHAR_LIT.match(text, i, i + 4)
+    if not m:
+        out.append(text[i])
+        return i + 1
+    _append_blanked(m.group(0), out)
+    return m.end()
 
 
 def _find_rs_source_root(repo: Path) -> Path:
@@ -688,15 +884,29 @@ def _generate_soroban_mermaid_call_graph(repo: Path, files: list[Path]) -> str:
         if _RS_INVOKE_CONTRACT.search(code):
             module_uses_invoke.add(mod_name)
 
-    # Build a lookup: snake_case name → module name
-    all_mods = {_rs_module_name(fpath) for fpath in files}
-    snake_to_mod: dict[str, str] = {}
+    # Build a lookup: snake_case name → module name.
+    #
+    # ``all_mods`` used to be a ``set`` iterated straight into ``snake_to_mod``,
+    # so two things depended on Python's string hash order: a prefix-stripped
+    # alias could overwrite another module's *exact* name (``lz_endpoint``
+    # claiming the key ``endpoint`` that the module ``endpoint`` owns), and two
+    # modules sharing an alias (``layerzero_endpoint`` / ``lz_endpoint``) were
+    # resolved to whichever the set happened to yield last.  The same repo then
+    # produced different ``.mmd`` artifacts on different runs — a re-audit diff
+    # reported a spurious architecture change, and one of the two edges was
+    # simply wrong.  Exact names win, an alias claimed by more than one module
+    # names neither and is dropped, and the sorted iteration keeps the build
+    # order fixed. (#3159)
+    all_mods = sorted({_rs_module_name(fpath) for fpath in files})
+    snake_to_mod: dict[str, str] = {m: m for m in all_mods}
+    alias_owners: dict[str, set[str]] = {}
     for m in all_mods:
-        snake_to_mod[m] = m
-        # Also index without common prefixes
         for prefix in ("layerzero_", "lz_", "layer_zero_"):
             if m.startswith(prefix):
-                snake_to_mod[m[len(prefix):]] = m
+                alias_owners.setdefault(m[len(prefix):], set()).add(m)
+    for alias, owners in alias_owners.items():
+        if alias not in snake_to_mod and len(owners) == 1:
+            snake_to_mod[alias] = next(iter(owners))
 
     def _resolve_client(client_pascal: str) -> str | None:
         """Map a PascalCase client name to a module name, or ``None``.
@@ -708,6 +918,10 @@ def _generate_soroban_mermaid_call_graph(repo: Path, files: list[Path]) -> str:
         the diagram asserted a cross-contract call, and hence a trust boundary,
         that does not exist.  An unresolvable client is now withheld rather than
         guessed. (#2897)
+
+        An *ambiguous* client is withheld for the same reason: where two modules
+        are equally good candidates, picking one was both a coin flip and, half
+        the time, a false edge. (#3159)
         """
         snake = _pascal_to_snake(client_pascal)
         # Direct match
@@ -722,11 +936,16 @@ def _generate_soroban_mermaid_call_graph(repo: Path, files: list[Path]) -> str:
         if stripped != snake and stripped in snake_to_mod:
             return snake_to_mod[stripped]
         # Collapse adjacent underscores for abbreviation mismatches
-        # e.g. "o_app_core" → try "oapp_core"
+        # e.g. "o_app_core" → try "oapp_core".  Distinct modules can collapse to
+        # the same string ("oapp_core" and "oappcore"); returning whichever the
+        # dict yielded first made the edge depend on hash order. (#3159)
         collapsed = snake.replace("_", "")
-        for key, mod in snake_to_mod.items():
-            if key.replace("_", "") == collapsed:
-                return mod
+        candidates = sorted({
+            mod for key, mod in snake_to_mod.items()
+            if key.replace("_", "") == collapsed
+        })
+        if len(candidates) == 1:
+            return candidates[0]
         return None
 
     # Build edge set
@@ -985,6 +1204,9 @@ def _run_soroban_arch_viz(
 
     result = merge_visualizations(existing_viz, result)
 
+    skip_note = _skipped_tool_note(_SOROBAN_VIZ_BINARIES, skip_tools=skip_tools)
+    result.notes = _record_skip_note(result.notes, skip_note)
+
     lines = [
         "=== Phase 1.7.1 — Soroban Architecture Visualization ===",
         "",
@@ -992,11 +1214,58 @@ def _run_soroban_arch_viz(
         f"Rust files scanned: {len(rs_files)}",
         f"Call graphs generated: {len(call_graphs)}",
         f"Trait diagrams generated: {len(inheritance_graphs)}",
+        skip_note or "All Phase 1.7.1 binaries available.",
     ]
     save_raw(output_dir, "source-level-arch-viz", "\n".join(lines))
 
     _log("done")
     return result
+
+
+# ── skipped-tool notes ─────────────────────────────────────────────────────
+
+#: The external binaries each orchestrator drives, in the order it runs them.
+_EVM_VIZ_BINARIES = ("sol2uml", "surya", "slither", "solgraph", "sol2seq", "forge")
+_SOROBAN_VIZ_BINARIES = ("cargo-call-stack",)
+
+_SKIP_NOTE_PREFIX = "Phase 1.7.1 tools skipped:"
+
+
+def _skipped_tool_note(binaries: tuple[str, ...], *, skip_tools: bool) -> str:
+    """The ``skippedReason`` line for every viz binary that could not run.
+
+    No runner in this module recorded a skip anywhere in the artifact — an
+    absent binary was logged to stderr and nothing else — so an empty
+    ``callGraphs`` was indistinguishable from "the tools ran and the code has no
+    call graph".  That is exactly the "empty ≠ clean" rule the rest of the
+    pipeline follows, and without it the run / N/A / skipped reconciliation that
+    closes a phase cannot be done from ``visualizations.json`` at all. (#3250)
+    """
+    skipped = [
+        f"{b} — {reason}"
+        for b in binaries
+        if (reason := tool_skip_reason(b, skip_tools=skip_tools))
+    ]
+    if not skipped:
+        return ""
+    return f"{_SKIP_NOTE_PREFIX} " + "; ".join(skipped)
+
+
+def _record_skip_note(notes: str, note: str) -> str:
+    """Put *note* into *notes*, replacing this phase's previous skip line.
+
+    ``notes`` is carried forward from the previous ``visualizations.json`` by
+    :func:`merge_visualizations`, so appending unconditionally would stack an
+    identical line per re-run, and a re-run after installing the missing binary
+    would leave the stale "skipped" claim in place. (#3250)
+    """
+    kept = [
+        ln for ln in (notes or "").splitlines()
+        if ln.strip() and not ln.startswith(_SKIP_NOTE_PREFIX)
+    ]
+    if note:
+        kept.append(note)
+    return "\n".join(kept)
 
 
 # ── orchestrator ────────────────────────────────────────────────────────────
@@ -1086,11 +1355,18 @@ def run_source_level_arch_viz(
     # (#2906, #2909)
     result = merge_visualizations(existing_viz, result)
 
+    # A binary that could not run is recorded in the artifact, not just on
+    # stderr, so "no call graphs" is never mistaken for "no call graph to
+    # draw". (#3250)
+    skip_note = _skipped_tool_note(_EVM_VIZ_BINARIES, skip_tools=skip_tools)
+    result.notes = _record_skip_note(result.notes, skip_note)
+
     # Raw summary
     lines = [
         "=== Phase 1.7.1 — Source-Level Architecture Visualization ===",
         "",
         f"Source root: {source_root}",
+        skip_note or "All Phase 1.7.1 binaries available.",
         f"Call graphs generated: {len(call_graphs)}",
         f"Inheritance graphs generated: {len(inheritance_graphs)}",
         f"Sequence diagrams generated: {len(sequence_diagrams)}",

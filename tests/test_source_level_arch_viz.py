@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import subprocess
 from pathlib import Path
 from unittest.mock import patch
 
@@ -344,7 +345,10 @@ class TestRunSourceLevelArchViz:
             existing_viz={"notes": "check slither output"},
             output_dir=out, skip_tools=True,
         )
-        assert result.notes == "check slither output"
+        # Equality became containment when the phase started recording its own
+        # skipped-tool line in notes; the carried-forward note must still be
+        # there untouched. (#3250)
+        assert "check slither output" in result.notes.splitlines()
 
     @patch("audit_core.phases.p1_fingerprinting.source_level_arch_viz.which", return_value=False)
     def test_no_tools_available(self, mock_which, tmp_path):
@@ -1007,7 +1011,10 @@ class TestVisualizationsFieldPreservation:
         assert [e.path for e in result.dfgs] == ["dfg/Vault.dot"]
         assert [e.path for e in result.decompilations] == ["decomp/0xabc.sol"]
         assert [e.path for e in result.flattenedFiles] == ["flattened/Vault.flat.sol"]
-        assert result.notes == "keep me"
+        # The carried-forward note survives; the phase now also appends its own
+        # skipped-tool line rather than leaving the skip out of the artifact
+        # entirely, so this is containment rather than equality. (#3250)
+        assert "keep me" in result.notes.splitlines()
         # …and the re-hydrated entries survive serialization back to disk.
         d = result.to_dict()
         assert d["cfgs"][0]["address"] == "0xabc"
@@ -1026,7 +1033,8 @@ class TestVisualizationsFieldPreservation:
         assert [e.path for e in result.cfgs] == ["cfg/Vault.dot"]
         assert [e.path for e in result.dfgs] == ["dfg/Vault.dot"]
         assert [e.path for e in result.flattenedFiles] == ["flattened/Vault.flat.sol"]
-        assert result.notes == "keep me"
+        # As above: the prior note is kept, alongside the new skip line. (#3250)
+        assert "keep me" in result.notes.splitlines()
 
     def test_produced_field_wins_over_existing(self):
         # A field this run populated must not be shadowed by the old one.
@@ -1054,3 +1062,560 @@ class TestVisualizationsFieldPreservation:
         assert merged.cfgs == []
         assert len(merged.dfgs) == 1
         assert merged.to_dict()["dfgs"][0]["path"] == "d.dot"
+
+
+# ── #3149 / #3151 / #3153 / #3155 / #3157 / #3159 / #3161 / #3250 ───────────
+
+
+class TestInScopeFileOrderIsStable:
+    """#3149: ``rglob`` order made the artifact filesystem-dependent."""
+
+    def test_in_scope_sol_files_sorted(self, tmp_path):
+        # _in_scope_sol_files returned files in os.scandir order, so callGraphs /
+        # sequenceDiagrams / flattenedFiles and the surya argv came out ordered
+        # differently on a different checkout — a git diff of committed audit
+        # output, and the Phase-10 re-audit delta, then reported an architecture
+        # change where only the list order had moved. (#3149)
+        for rel in ("src/zeta/Z.sol", "src/alpha/A.sol",
+                    "src/mid/M.sol", "src/beta/B.sol"):
+            _make_sol(tmp_path, rel)
+
+        got = [str(p.relative_to(tmp_path))
+               for p in _in_scope_sol_files(tmp_path, tmp_path / "src")]
+
+        assert got == sorted(got)
+        assert got == ["src/alpha/A.sol", "src/beta/B.sol",
+                       "src/mid/M.sol", "src/zeta/Z.sol"]
+
+    @patch(f"{_MOD}.run")
+    @patch(f"{_MOD}.which", return_value=True)
+    def test_per_file_entries_follow_sorted_order(self, mock_which, mock_run, tmp_path):
+        # The per-file producers inherit the ordering, so the entry list itself
+        # is reproducible. (#3149)
+        for rel in ("src/zeta/Z.sol", "src/alpha/A.sol", "src/mid/M.sol"):
+            _make_sol(tmp_path, rel)
+        out_dir = tmp_path / "viz"
+        out_dir.mkdir()
+        mock_run.return_value = _fake_run_ok("digraph { a -> b }")
+
+        entries = run_solgraph(tmp_path, tmp_path / "src", out_dir)
+
+        assert [e.scope for e in entries] == [
+            "src/alpha/A.sol", "src/mid/M.sol", "src/zeta/Z.sol",
+        ]
+
+
+class TestOutOfRepoSourceRootDoesNotAbortPhase:
+    """#3151: an absolute ``sourceRoot`` killed Phase 1.7.1 mid-way."""
+
+    @staticmethod
+    def _sol2uml_side_effect(cmd, cwd=None, timeout=None):
+        # Only sol2uml takes ``-o``; the other binaries the orchestrator drives
+        # simply produce nothing here.
+        if "-o" in cmd:
+            Path(cmd[cmd.index("-o") + 1]).write_text("<svg/>")
+        return _fake_run_ok("ok" if "-o" in cmd else "")
+
+    @patch(f"{_MOD}.run")
+    @patch(f"{_MOD}.which", return_value=True)
+    def test_sol2uml_entry_records_out_of_repo_root(self, mock_which, mock_run, tmp_path):
+        # environment.json can carry an absolute sourceRoot (a checkout mounted
+        # outside the repo dir). sol2uml ran and produced the diagram, then the
+        # unguarded source_root.relative_to(repo) raised ValueError out of
+        # run_source_level_arch_viz: visualizations.json was never written and
+        # the generated SVG was orphaned. (#3151)
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        shared = tmp_path / "shared"
+        _make_sol(shared, "Vault.sol")
+        mock_run.side_effect = self._sol2uml_side_effect
+
+        entry = run_sol2uml_class(repo, shared, tmp_path / "viz")
+
+        assert entry is not None
+        assert entry.scope == str(shared)
+
+    @patch(f"{_MOD}.run")
+    @patch(f"{_MOD}.which", return_value=True)
+    def test_surya_runners_survive_out_of_repo_root(self, mock_which, mock_run, tmp_path):
+        # Same unguarded relative_to in the surya call/inheritance runners. (#3151)
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        shared = tmp_path / "shared"
+        _make_sol(shared, "Vault.sol")
+        mock_run.return_value = _fake_run_ok("digraph { a -> b }")
+
+        assert run_surya_graph(repo, shared, tmp_path / "v1").scope == str(shared)
+        assert run_surya_inheritance(repo, shared, tmp_path / "v2").scope == str(shared)
+
+    @patch(f"{_MOD}.run")
+    @patch(f"{_MOD}.which", return_value=True)
+    def test_whole_phase_completes_with_out_of_repo_source_root(
+        self, mock_which, mock_run, tmp_path,
+    ):
+        # The end-to-end symptom: the phase must return a Visualizations rather
+        # than dying part-way through. (#3151)
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        shared = tmp_path / "shared"
+        _make_sol(shared, "Vault.sol")
+        mock_run.side_effect = self._sol2uml_side_effect
+
+        result = run_source_level_arch_viz(
+            repo, scope={}, environment={"sourceRoot": str(shared)},
+            fingerprint={}, existing_viz={}, output_dir=tmp_path / "out",
+        )
+
+        assert isinstance(result, Visualizations)
+        assert any(e.scope == str(shared) for e in result.callGraphs)
+
+
+class TestForgeFlattenScopeContainment:
+    """#3153: scope entries escaping the repo were flattened into the output."""
+
+    @staticmethod
+    def _copying_forge(cmd, cwd=None, timeout=None):
+        Path(cmd[cmd.index("--output") + 1]).write_text(Path(cmd[2]).read_text())
+        return _fake_run_ok("")
+
+    @patch(f"{_MOD}.run")
+    @patch(f"{_MOD}.which", return_value=True)
+    def test_parent_traversal_entry_is_not_flattened(self, mock_which, mock_run, tmp_path):
+        # A scope.json authored from a competition page listing
+        # "../private/Secret.sol" had that file's contents copied verbatim into
+        # audit-output/, from where Phase 8 report assembly can surface a file
+        # the auditor never put in scope. (#3153)
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        secret = tmp_path / "private" / "Secret.sol"
+        secret.parent.mkdir(parents=True, exist_ok=True)
+        secret.write_text("// SECRET")
+        out_dir = tmp_path / "viz"
+        mock_run.side_effect = self._copying_forge
+
+        entries = run_forge_flatten(repo, repo, out_dir, ["../private/Secret.sol"])
+
+        assert entries == []
+        assert mock_run.call_count == 0
+        assert list((out_dir / "flattened").glob("*.sol")) == []
+
+    @patch(f"{_MOD}.run")
+    @patch(f"{_MOD}.which", return_value=True)
+    def test_absolute_scope_entry_is_not_flattened(self, mock_which, mock_run, tmp_path):
+        # ``repo / "/x.sol"`` is just ``/x.sol`` — an absolute entry escaped the
+        # repo without needing any ``..`` at all. (#3153)
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        outside = tmp_path / "outside.sol"
+        outside.write_text("// SECRET")
+        mock_run.side_effect = self._copying_forge
+
+        entries = run_forge_flatten(repo, repo, tmp_path / "viz", [str(outside)])
+
+        assert entries == []
+        assert mock_run.call_count == 0
+
+    @patch(f"{_MOD}.run")
+    @patch(f"{_MOD}.which", return_value=True)
+    def test_non_string_scope_entry_does_not_raise(self, mock_which, mock_run, tmp_path):
+        # ``c.endswith(".sol")`` raised AttributeError on a non-str entry; a
+        # malformed scope file must degrade, not kill the phase. (#3153)
+        repo = tmp_path / "repo"
+        _make_sol(repo, "src/Vault.sol")
+        mock_run.side_effect = self._copying_forge
+
+        entries = run_forge_flatten(
+            repo, repo, tmp_path / "viz", [None, 42, {"path": "x.sol"}, "src/Vault.sol"],
+        )
+
+        assert [e.scope for e in entries] == ["src/Vault.sol"]
+
+    @patch(f"{_MOD}.run")
+    @patch(f"{_MOD}.which", return_value=True)
+    def test_in_repo_scope_entry_still_flattened(self, mock_which, mock_run, tmp_path):
+        # The containment check must not cost the normal case. (#3153)
+        repo = tmp_path / "repo"
+        _make_sol(repo, "src/Vault.sol")
+        out_dir = tmp_path / "viz"
+        mock_run.side_effect = self._copying_forge
+
+        entries = run_forge_flatten(repo, repo, out_dir, ["src/Vault.sol"])
+
+        assert [e.scope for e in entries] == ["src/Vault.sol"]
+        assert len(list((out_dir / "flattened").glob("*.flat.sol"))) == 1
+
+
+class TestRustNestedGenericImpls:
+    """#3155: ``<[^>]*>`` could not span a nested ``>``."""
+
+    def test_impl_for_with_nested_generic_bound(self, tmp_path):
+        # `impl<T: Into<Val>> Vault for TokenVault` matched nothing at all: the
+        # inner `>` ended the generic group early, the following `\s+` failed,
+        # and the optional group was then skipped. A real implementation
+        # contributed no nodes and no edge, so the trait diagram omitted it —
+        # and a crate whose impls all carry bounds emitted no diagram. (#3155)
+        f = _make_rs(
+            tmp_path, "vault.rs",
+            "impl<T: Into<Val>> Vault for TokenVault { fn d(&self) {} }\n",
+        )
+
+        diagram = _generate_soroban_mermaid_trait_diagram(tmp_path, [f])
+
+        assert "    class Vault { <<trait>> }" in diagram
+        assert "    class TokenVault" in diagram
+        assert "    TokenVault ..|> Vault" in diagram
+
+    def test_impl_plain_with_nested_generic_bound(self, tmp_path):
+        # Same defect in the plain `impl Struct {` pattern. (#3155)
+        f = _make_rs(tmp_path, "h.rs", "impl<T: Into<Val>> Helper {\n}\n")
+
+        diagram = _generate_soroban_mermaid_trait_diagram(tmp_path, [f])
+
+        assert "    class Helper" in diagram
+
+    def test_trait_supertrait_with_nested_generic_bound(self, tmp_path):
+        # And in the supertrait-bound pattern. (#3155)
+        f = _make_rs(
+            tmp_path, "t.rs",
+            "pub trait Vault<T: Into<Val>>: Base { fn d(&self); }\n",
+        )
+
+        diagram = _generate_soroban_mermaid_trait_diagram(tmp_path, [f])
+
+        assert "    Vault --|> Base" in diagram
+
+    def test_simple_generics_still_match(self, tmp_path):
+        # The un-nested case must keep working. (#3155)
+        f = _make_rs(tmp_path, "s.rs", "impl<T> Vault for TokenVault { }\n")
+
+        assert "TokenVault ..|> Vault" in _generate_soroban_mermaid_trait_diagram(
+            tmp_path, [f])
+
+
+class TestRustCommentAndStringStripping:
+    """#3157: only whole-line ``//`` comments were stripped."""
+
+    def test_trailing_and_block_comments_do_not_fabricate_traits(self, tmp_path):
+        # `pub struct Foo;  // impl Ghost for Foo` and `/* impl Phantom for Foo */`
+        # each produced a trait that does not exist plus an edge asserting Foo
+        # implements it — the Phase-1 inheritance model a reviewer uses to reason
+        # about trait dispatch and authorization was built out of prose. (#3157)
+        f = _make_rs(
+            tmp_path, "x.rs",
+            "pub struct Foo;  // impl Ghost for Foo\n"
+            "/* impl Phantom for Foo */\n",
+        )
+
+        diagram = _generate_soroban_mermaid_trait_diagram(tmp_path, [f])
+
+        assert "Ghost" not in diagram
+        assert "Phantom" not in diagram
+        assert diagram == ""
+
+    def test_string_literal_is_not_scanned_as_code(self, tmp_path):
+        # A `//` inside "https://…" must not start a comment, and the text of a
+        # string literal is data, not code. (#3157)
+        f = _make_rs(
+            tmp_path, "x.rs",
+            'const U: &str = "https://x/y";\n'
+            'const S: &str = "impl Sneaky for Foo";\n'
+            "impl Real for Thing { }\n",
+        )
+
+        diagram = _generate_soroban_mermaid_trait_diagram(tmp_path, [f])
+
+        assert "Sneaky" not in diagram
+        assert "    Thing ..|> Real" in diagram
+
+    def test_block_comment_does_not_swallow_following_code(self, tmp_path):
+        # Stripping must end at `*/`, not run to EOF. (#3157)
+        f = _make_rs(
+            tmp_path, "x.rs",
+            "/* impl Ghost for Foo */\nimpl Real for Thing { }\n",
+        )
+
+        diagram = _generate_soroban_mermaid_trait_diagram(tmp_path, [f])
+
+        assert "Ghost" not in diagram
+        assert "    Thing ..|> Real" in diagram
+
+    def test_lifetimes_are_not_mistaken_for_char_literals(self, tmp_path):
+        # `'a` in `&'a str` is a lifetime; consuming it as an unterminated char
+        # literal would blank out the rest of the file. (#3157)
+        f = _make_rs(
+            tmp_path, "x.rs",
+            "fn f<'a>(x: &'a str) {}\nimpl Real for Thing { }\n",
+        )
+
+        assert "    Thing ..|> Real" in _generate_soroban_mermaid_trait_diagram(
+            tmp_path, [f])
+
+    def test_commented_out_client_call_makes_no_edge(self, tmp_path):
+        # The call graph shares the stripper: a commented-out XxxClient::new must
+        # not assert a cross-contract call, i.e. a trust boundary. (#3157)
+        repo = tmp_path / "repo"
+        router = _make_rs(
+            repo, "src/router.rs",
+            "pub fn f(e: Env, a: Address) { /* OracleClient::new(&e, &a); */ }\n",
+        )
+        oracle = _make_rs(repo, "src/oracle.rs", "pub fn price() {}\n")
+
+        assert _generate_soroban_mermaid_call_graph(repo, [router, oracle]) == ""
+
+
+class TestClientResolutionIsDeterministic:
+    """#3159: the module index was built by iterating a ``set``."""
+
+    def test_ambiguous_prefix_alias_is_withheld(self, tmp_path):
+        # `layerzero_endpoint` and `lz_endpoint` both claim the alias `endpoint`,
+        # so `EndpointClient::new` resolved to whichever the set yielded last:
+        # the artifact named one of them on one run and the other on the next,
+        # from byte-identical input, and one of the two edges was simply wrong.
+        # An ambiguous client is withheld. (#3159)
+        repo = tmp_path / "repo"
+        router = _make_rs(
+            repo, "src/router.rs",
+            "pub fn f(e: Env, a: Address) { EndpointClient::new(&e, &a); }\n",
+        )
+        a = _make_rs(repo, "src/layerzero_endpoint.rs", "pub fn recv() {}\n")
+        b = _make_rs(repo, "src/lz_endpoint.rs", "pub fn recv() {}\n")
+
+        assert _generate_soroban_mermaid_call_graph(repo, [router, a, b]) == ""
+
+    def test_ambiguous_collapsed_name_is_withheld(self, tmp_path):
+        # `oapp_core` and `oappcore` collapse to the same string, and the
+        # underscore-collapsing loop returned whichever the dict yielded first.
+        # (#3159)
+        repo = tmp_path / "repo"
+        router = _make_rs(
+            repo, "src/router.rs",
+            "pub fn f(e: Env, a: Address) { OAppCoreClient::new(&e, &a); }\n",
+        )
+        a = _make_rs(repo, "src/oapp_core.rs", "pub fn x() {}\n")
+        b = _make_rs(repo, "src/oappcore.rs", "pub fn y() {}\n")
+
+        assert _generate_soroban_mermaid_call_graph(repo, [router, a, b]) == ""
+
+    def test_exact_module_name_wins_over_prefix_alias(self, tmp_path):
+        # A stripped-prefix alias could overwrite the *exact* name another
+        # module owns, so `EndpointClient` landed on `layerzero_endpoint`
+        # instead of the module actually called `endpoint`. (#3159)
+        repo = tmp_path / "repo"
+        router = _make_rs(
+            repo, "src/router.rs",
+            "pub fn f(e: Env, a: Address) { EndpointClient::new(&e, &a); }\n",
+        )
+        exact = _make_rs(repo, "src/endpoint.rs", "pub fn recv() {}\n")
+        aliased = _make_rs(repo, "src/layerzero_endpoint.rs", "pub fn recv() {}\n")
+
+        graph = _generate_soroban_mermaid_call_graph(repo, [router, exact, aliased])
+
+        assert "router --> endpoint" in graph
+        assert "router --> layerzero_endpoint" not in graph
+
+    def test_unique_prefix_alias_still_resolves(self, tmp_path):
+        # Withholding the ambiguous case must not cost the sound one. (#3159)
+        repo = tmp_path / "repo"
+        router = _make_rs(
+            repo, "src/router.rs",
+            "pub fn f(e: Env, a: Address) { EndpointClient::new(&e, &a); }\n",
+        )
+        ep = _make_rs(repo, "src/layerzero_endpoint.rs", "pub fn recv() {}\n")
+
+        graph = _generate_soroban_mermaid_call_graph(repo, [router, ep])
+
+        assert "router --> layerzero_endpoint" in graph
+
+
+class TestTraitDiagramGeneratorRealRun:
+    """#3161: the generator was only ever replaced by a mock."""
+
+    def test_exact_class_diagram_body(self, tmp_path):
+        # Every call site patched _generate_soroban_mermaid_trait_diagram out, so
+        # 49 of its 57 statements never executed: a regression in the supertrait
+        # split or the prose filter would emit `::`-qualified paths or English
+        # words as Mermaid class names — an unparseable diagram — with the whole
+        # suite still green. This pins the real output. (#3161)
+        f = _make_rs(
+            tmp_path, "lib.rs",
+            "/// A trait implementation that provides the definition.\n"
+            "pub trait A: B + core::fmt::Debug {}\n"
+            "impl A for S {}\n",
+        )
+
+        diagram = _generate_soroban_mermaid_trait_diagram(tmp_path, [f])
+
+        assert diagram == (
+            "classDiagram\n"
+            "    class A { <<trait>> }\n"
+            "    class B { <<trait>> }\n"
+            "    class Debug { <<trait>> }\n"
+            "    class S\n"
+            "    S ..|> A\n"
+            "    A --|> B\n"
+            "    A --|> Debug"
+        )
+        # The fully-qualified path is reduced to its last segment, and no prose
+        # word from the doc comment survives as a class.
+        assert "::" not in diagram
+        assert "implementation" not in diagram
+        assert "definition" not in diagram
+
+    def test_duplicate_impls_emit_one_edge(self, tmp_path):
+        # Duplicate-edge suppression was likewise never executed. (#3161)
+        f = _make_rs(
+            tmp_path, "lib.rs",
+            "impl Vault for S { }\nimpl Vault for S { }\n",
+        )
+
+        diagram = _generate_soroban_mermaid_trait_diagram(tmp_path, [f])
+
+        assert diagram.count("S ..|> Vault") == 1
+
+    def test_no_traits_or_structs_yields_empty_string(self, tmp_path):
+        # An empty diagram must be the empty string, not a bare `classDiagram`
+        # header that a renderer would choke on. (#3161)
+        f = _make_rs(tmp_path, "lib.rs", "pub fn helper() {}\n")
+
+        assert _generate_soroban_mermaid_trait_diagram(tmp_path, [f]) == ""
+
+
+class TestPerFileToolDiagnosticsAndSkipNotes:
+    """#3250: total failure was indistinguishable from nothing-to-do."""
+
+    @patch(f"{_MOD}.run")
+    @patch(f"{_MOD}.which", return_value=True)
+    def test_solgraph_raw_keeps_tool_diagnostics(self, mock_which, mock_run, tmp_path):
+        # solgraph installed but erroring on every file wrote its reason to
+        # stderr; raw/solgraph.txt recorded only "generated 0 per-file call
+        # graphs", so nothing in the artifact separated that from "not
+        # installed" or "no .sol files". (#3250)
+        _make_sol(tmp_path, "src/Vault.sol")
+        out_dir = tmp_path / "viz"
+        out_dir.mkdir()
+        mock_run.return_value = subprocess.CompletedProcess(
+            [], 1, stdout="", stderr="ParserError: unsupported pragma",
+        )
+
+        entries = run_solgraph(tmp_path, tmp_path / "src", out_dir)
+
+        assert entries == []
+        raw = (out_dir / "raw" / "solgraph.txt").read_text()
+        assert "ParserError: unsupported pragma" in raw
+        assert "src/Vault.sol" in raw
+        assert "exit 1" in raw
+
+    @patch(f"{_MOD}.run")
+    @patch(f"{_MOD}.which", return_value=True)
+    def test_sol2seq_raw_keeps_tool_diagnostics(self, mock_which, mock_run, tmp_path):
+        # Same for the sequence-diagram producer. (#3250)
+        _make_sol(tmp_path, "src/Vault.sol")
+        out_dir = tmp_path / "viz"
+        out_dir.mkdir()
+        mock_run.return_value = subprocess.CompletedProcess(
+            [], 3, stdout="", stderr="sol2seq: cannot resolve import",
+        )
+
+        run_sol2seq(tmp_path, tmp_path / "src", out_dir)
+
+        raw = (out_dir / "raw" / "sol2seq.txt").read_text()
+        assert "sol2seq: cannot resolve import" in raw
+        assert "exit 3" in raw
+
+    @patch(f"{_MOD}.run")
+    @patch(f"{_MOD}.which", return_value=True)
+    def test_forge_flatten_raw_keeps_tool_diagnostics(
+        self, mock_which, mock_run, tmp_path,
+    ):
+        # And for forge flatten. (#3250)
+        _make_sol(tmp_path, "src/Vault.sol")
+        out_dir = tmp_path / "viz"
+        out_dir.mkdir()
+        mock_run.return_value = subprocess.CompletedProcess(
+            [], 1, stdout="", stderr="forge: compiler version not found",
+        )
+
+        run_forge_flatten(tmp_path, tmp_path / "src", out_dir)
+
+        raw = (out_dir / "raw" / "forge-flatten.txt").read_text()
+        assert "forge: compiler version not found" in raw
+
+    @patch(f"{_MOD}.which", return_value=True)
+    def test_no_in_scope_files_is_recorded_not_silent(self, mock_which, tmp_path):
+        # "no .sol files" produced no raw artifact at all, so it read exactly
+        # like a tool that ran and found nothing. (#3250)
+        out_dir = tmp_path / "viz"
+        out_dir.mkdir()
+
+        assert run_solgraph(tmp_path, tmp_path / "src", out_dir) == []
+
+        raw = (out_dir / "raw" / "solgraph.txt").read_text()
+        assert "no in-scope .sol files" in raw
+
+    @patch(f"{_MOD}.which", return_value=False)
+    def test_absent_binaries_recorded_as_skipped_in_notes(self, mock_which, tmp_path):
+        # No runner recorded a skippedReason anywhere in the artifact — an
+        # absent binary was logged to stderr and nothing else — so an empty
+        # callGraphs was indistinguishable from "the code has no call graph".
+        # The run / N/A / skipped reconciliation that closes a phase could not
+        # be done from visualizations.json at all. (#3250)
+        _make_sol(tmp_path, "src/Vault.sol")
+
+        result = run_source_level_arch_viz(
+            tmp_path, scope={}, environment={}, fingerprint={},
+            existing_viz={}, output_dir=tmp_path / "out",
+        )
+
+        assert result.callGraphs == []
+        assert "Phase 1.7.1 tools skipped:" in result.notes
+        for binary in ("sol2uml", "surya", "slither", "solgraph", "sol2seq", "forge"):
+            assert binary in result.notes
+        assert "not found on PATH" in result.notes
+
+    @patch(f"{_MOD}.which", return_value=False)
+    def test_skip_note_is_replaced_not_stacked_on_rerun(self, mock_which, tmp_path):
+        # notes is carried forward by merge_visualizations, so appending
+        # unconditionally would stack an identical line per re-run. (#3250)
+        _make_sol(tmp_path, "src/Vault.sol")
+        kwargs = {"scope": {}, "environment": {}, "fingerprint": {},
+                  "output_dir": tmp_path / "out"}
+
+        first = run_source_level_arch_viz(tmp_path, existing_viz={}, **kwargs)
+        second = run_source_level_arch_viz(
+            tmp_path, existing_viz={"notes": first.notes}, **kwargs,
+        )
+
+        assert second.notes.count("Phase 1.7.1 tools skipped:") == 1
+
+    # ``tool_skip_reason`` consults runner.which, not this module's, so "every
+    # binary is installed" is expressed by stubbing it directly.
+    @patch(f"{_MOD}.tool_skip_reason", return_value="")
+    @patch(f"{_MOD}.which", return_value=True)
+    def test_stale_skip_note_dropped_once_binaries_installed(
+        self, mock_which, mock_reason, tmp_path,
+    ):
+        # A re-run after installing the missing binary must not leave the stale
+        # "skipped" claim behind, while an unrelated prior note survives. (#3250)
+        _make_sol(tmp_path, "src/Vault.sol")
+
+        with patch(f"{_MOD}.run", return_value=_fake_run_empty()):
+            result = run_source_level_arch_viz(
+                tmp_path, scope={}, environment={}, fingerprint={},
+                existing_viz={
+                    "notes": "keep me\nPhase 1.7.1 tools skipped: surya — gone",
+                },
+                output_dir=tmp_path / "out",
+            )
+
+        assert result.notes == "keep me"
+
+    def test_skip_tools_run_records_the_reason(self, tmp_path):
+        # --skip-tools is a skip too, and must be visible in the artifact. (#3250)
+        _make_sol(tmp_path, "src/Vault.sol")
+
+        result = run_source_level_arch_viz(
+            tmp_path, scope={}, environment={}, fingerprint={},
+            existing_viz={}, output_dir=tmp_path / "out", skip_tools=True,
+        )
+
+        assert "skipped (--skip-tools)" in result.notes

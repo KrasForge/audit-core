@@ -226,10 +226,17 @@ def _reference_build_cfg_output(instructions):
     sorted_leaders = sorted(leaders)
     leader_to_idx = {ldr: i for i, ldr in enumerate(sorted_leaders)}
 
+    # The last block's end is the end of code, i.e. past the trailing
+    # instruction's immediate. The reference used to mirror the old
+    # `instructions[-1][0] + 1`, which is why the lock-in below could not catch
+    # the short `end` on bytecode ending in a PUSH. (#3256)
+    _last_off, _last_op, _last_imm = instructions[-1]
+    code_end = _last_off + 1 + len(_last_imm)
+
     blocks = []
     for bi, leader in enumerate(sorted_leaders):
         end = (sorted_leaders[bi + 1] if bi + 1 < len(sorted_leaders)
-               else instructions[-1][0] + 1)
+               else code_end)
         blocks.append({"start": leader, "end": end, "succs": []})
 
     def resolve(jump_off):
@@ -844,10 +851,21 @@ def test_run_classification_from_artifact(tmp_path):
     assert sfs[0].classification == "erc20-token"
 
 
-def test_run_with_abi_fingerprints(tmp_path):
+def test_run_with_abi_fingerprints(tmp_path, monkeypatch):
     """ABI data from 1.3.3 is used for function labelling."""
+    # The old body asserted only `len(sfs) >= 1`, which the Foundry artifact
+    # alone satisfies — deleting the `fingerprint["abiFingerprints"]` lookup left
+    # every address-sourced boundary name `""` and the test still passed. Drive
+    # the cross-phase path for real: fetch bytecode for the on-chain address and
+    # assert the selectors carry the names 1.3.3 recovered. (#3208)
     bytecode = _make_dispatch_bytecode()
     _make_foundry_artifact_with_bytecode(tmp_path, "Token", bytecode)
+
+    monkeypatch.setattr(sfmod, "which", lambda tool: tool == "cast")
+    monkeypatch.setattr(
+        sfmod, "_fetch_bytecode_cast",
+        lambda address, rpc_url, repo: bytecode,
+    )
 
     fingerprint = {
         "abiFingerprints": [
@@ -860,14 +878,26 @@ def test_run_with_abi_fingerprints(tmp_path):
             }
         ]
     }
-    scope = {"chains": [{"chainId": 1, "addresses": {"token": "0xABC"}}]}
+    scope = {
+        "chains": [
+            {
+                "chainId": 1,
+                "rpcUrl": "https://rpc.example",
+                "addresses": {"token": "0xABC"},
+            }
+        ]
+    }
 
     sfs = run_structural_fingerprint(
         tmp_path, scope=scope, fingerprint=fingerprint, environment={},
-        skip_tools=True,
+        skip_tools=False,
     )
-    # At least the Foundry artifact result should exist
-    assert len(sfs) >= 1
+    # Both the Foundry artifact and the on-chain address produce an entry.
+    assert len(sfs) >= 2
+    af = next(s for s in sfs if s.address == "0xABC")
+    names = {fb.selector: fb.name for fb in af.functionBoundaries}
+    assert names["a9059cbb"] == "transfer"
+    assert names["70a08231"] == "balanceOf"
 
 
 def test_run_log_count(tmp_path):
@@ -1406,3 +1436,372 @@ class TestUnlinkedLibraryBytecode:
         # classification stays empty: "unknown" would claim the family was
         # looked for and not found.
         assert sfs[0].classification == ""
+
+
+# ── #3181: governance selectors — mislabeled, incomplete, single-dialect ───
+
+
+class TestGovernanceClassification:
+    def test_governor_bravo_is_classified(self):
+        # A Compound GovernorBravo DAO exposes the Bravo spellings of propose /
+        # castVote / queue / execute / state; the old table carried only the
+        # OZ-Governor spellings, so Bravo matched 1 of 4 entries (0.25, under
+        # the 0.3 threshold) and came back "unknown" — p2 never routed the
+        # governance review lane to a live governor. (#3181)
+        bravo = ["da95691a", "15373e3d", "ddf0b009", "fe0d94c1", "3e4f49e6"]
+        assert classify_contract(bravo, {}) == "governance"
+
+    def test_oz_governor_still_classified(self):
+        # #3181 guard: teaching the family the Bravo dialect must not cost it
+        # the OpenZeppelin one.
+        oz = ["7d5e81e2", "56781388", "160cbed7", "2656227d", "3e4f49e6"]
+        assert classify_contract(oz, {}) == "governance"
+
+    def test_state_selector_is_present(self):
+        # #3181: `state(uint256)` = 3e4f49e6 was absent from the table; the
+        # entry commented "# state" was really `execute(address[],…)`.
+        from audit_core.keccak import function_selector
+
+        assert function_selector("state(uint256)") == "3e4f49e6"
+        assert "3e4f49e6" in _CLASSIFICATION_SELECTORS["governance"]
+
+    def test_mislabeled_selectors_sit_in_their_real_concept(self):
+        # #3181: 2656227d was commented "state" but is execute(address[],…),
+        # and 160cbed7 was commented "execute" but is queue(address[],…). Each
+        # must now group with the Bravo spelling of the *same* concept.
+        from audit_core.keccak import function_selector
+
+        assert function_selector(
+            "execute(address[],uint256[],bytes[],bytes32)") == "2656227d"
+        assert function_selector(
+            "queue(address[],uint256[],bytes[],bytes32)") == "160cbed7"
+        groups = sfmod._CLASSIFICATION_CONCEPTS["governance"]
+        concept_of = {sel: i for i, grp in enumerate(groups) for sel in grp}
+        assert concept_of["2656227d"] == concept_of["fe0d94c1"]  # execute
+        assert concept_of["160cbed7"] == concept_of["ddf0b009"]  # queue
+
+    def test_extra_dialects_do_not_dilute_the_score(self):
+        # #3181: scoring divided by the flat selector count, so every dialect a
+        # family learned halved its own score. Scoring concepts matched over
+        # concepts known keeps two-of-five governance above the threshold even
+        # though the family now lists nine selectors.
+        assert len(_CLASSIFICATION_SELECTORS["governance"]) > 5
+        assert classify_contract(["da95691a", "3e4f49e6"], {}) == "governance"
+
+    def test_flat_table_is_derived_from_the_concepts(self):
+        # #3181: the flat per-family list is generated from the concept groups
+        # so the two can never drift apart.
+        for family, groups in sfmod._CLASSIFICATION_CONCEPTS.items():
+            flat = [sel for grp in groups for sel in grp]
+            assert _CLASSIFICATION_SELECTORS[family] == flat
+
+    def test_single_dialect_families_score_unchanged(self):
+        # #3181 guard: every non-governance family has one spelling per concept,
+        # so the concept ratio is bit-identical to the old selector ratio.
+        assert classify_contract(["a9059cbb"], {}) == "unknown"          # 1/5
+        assert classify_contract(["a9059cbb", "23b872dd"], {}) == "erc20-token"
+        assert classify_contract(["5c60da1b"], {}) == "proxy"            # 1/2
+
+
+# ── #3183: "debug" substring dropped real contracts ───────────────────────
+
+
+class TestDebugNamedArtifacts:
+    def test_contract_named_debug_is_not_dropped(self, tmp_path):
+        # `"debug" in p.name.lower()` was a substring test, so a project
+        # shipping DebugToken.sol had its artifact filtered out of structural
+        # analysis entirely — no CFG, no delegatecall detection, no entry points
+        # for p2, and no log line saying it had been skipped. (#3183)
+        _make_foundry_artifact_with_bytecode(
+            tmp_path, "DebugToken", _make_dispatch_bytecode()
+        )
+        _make_foundry_artifact_with_bytecode(
+            tmp_path, "Token", _make_dispatch_bytecode()
+        )
+        names = {a.name for a in _find_foundry_artifacts(tmp_path)}
+        assert names == {"DebugToken.json", "Token.json"}
+
+    def test_debug_named_contract_is_actually_fingerprinted(self, tmp_path):
+        # #3183 end-to-end: the contract reaches run_structural_fingerprint and
+        # its DELEGATECALL is reported.
+        _make_foundry_artifact_with_bytecode(
+            tmp_path, "Debugger", DANGEROUS_BYTECODE
+        )
+        sfs = run_structural_fingerprint(
+            tmp_path, scope={}, fingerprint={}, environment={}, skip_tools=True
+        )
+        assert len(sfs) == 1
+        assert "DELEGATECALL" in sfs[0].dangerousOpcodes
+
+    def test_hardhat_debug_artifacts_still_skipped(self, tmp_path):
+        # #3183 guard: the real Hardhat debug artifacts are still filtered.
+        out = tmp_path / "out" / "Token.sol"
+        out.mkdir(parents=True)
+        (out / "Token.json").write_text(json.dumps(
+            {"deployedBytecode": {"object": "60"}}
+        ))
+        (out / "Token.dbg.json").write_text("{}")
+        (out / "Token.debug.json").write_text("{}")
+        assert [a.name for a in _find_foundry_artifacts(tmp_path)] == [
+            "Token.json"
+        ]
+
+
+# ── #3185: foundry-artifact confidence ────────────────────────────────────
+
+
+class TestFoundryArtifactConfidence:
+    def test_score_confidence_handles_foundry_artifact(self):
+        # _score_confidence special-cased only heimdall/ethpector/
+        # bytecode-analysis, so the "foundry-artifact" call fell through to the
+        # flat "low" and discarded has_boundaries — byte-identical bytecode
+        # scored "medium" when fetched on-chain and "low" when read from the
+        # build artifact. (#3185)
+        from audit_core.phases.p1_fingerprinting.structural_fingerprint import (
+            _score_confidence,
+        )
+
+        assert _score_confidence("foundry-artifact", True) == "medium"
+        assert _score_confidence("foundry-artifact", False) == "low"
+        assert _score_confidence("bytecode-analysis", True) == "medium"
+
+    def test_recovered_dispatcher_is_not_low_confidence(self, tmp_path):
+        # #3185 end-to-end: a Foundry artifact with a fully recovered
+        # two-selector dispatcher used to be stamped "low", so any triage step
+        # that discounts low-confidence structural data threw away the entire
+        # (correct) source-available result set — the only path that produces
+        # any data on a repo with no RPC.
+        _make_foundry_artifact_with_bytecode(
+            tmp_path, "Token", _make_dispatch_bytecode()
+        )
+        sfs = run_structural_fingerprint(
+            tmp_path, scope={}, fingerprint={}, environment={}, skip_tools=True
+        )
+        assert sfs[0].source == "foundry-artifact"
+        assert len(sfs[0].functionBoundaries) == 2
+        assert sfs[0].confidence == "medium"
+
+    def test_no_boundaries_still_low(self, tmp_path):
+        # #3185 guard: an artifact with no recovered dispatcher stays "low".
+        _make_foundry_artifact_with_bytecode(
+            tmp_path, "Linear", LINEAR_BYTECODE
+        )
+        sfs = run_structural_fingerprint(
+            tmp_path, scope={}, fingerprint={}, environment={}, skip_tools=True
+        )
+        assert sfs[0].confidence == "low"
+
+
+# ── #3187: pyrometer raw-output collisions ────────────────────────────────
+
+
+class _FakeRun:
+    """Minimal stand-in for the CompletedProcess `run` returns."""
+
+    def __init__(self, stdout: str) -> None:
+        self.returncode = 0
+        self.stdout = stdout
+        self.stderr = ""
+
+
+class TestPyrometerRawLabels:
+    def test_same_basename_files_do_not_overwrite_each_other(
+        self, tmp_path, monkeypatch
+    ):
+        # The label came from Path(target).stem, so src/vault/Token.sol and
+        # src/staking/Token.sol both wrote raw/pyrometer-Token.txt and
+        # save_raw's unconditional write_text dropped the first file's findings
+        # from the audit record with no warning. (#3187)
+        outputs = iter(["vault range warning", "staking range warning"])
+        monkeypatch.setattr(sfmod, "which", lambda tool: True)
+        monkeypatch.setattr(
+            sfmod, "run", lambda *a, **k: _FakeRun(next(outputs))
+        )
+        out_dir = tmp_path / "output"
+        sfmod._run_pyrometer(tmp_path, "src/vault/Token.sol", out_dir)
+        sfmod._run_pyrometer(tmp_path, "src/staking/Token.sol", out_dir)
+
+        raw = out_dir / "raw"
+        assert sorted(p.name for p in raw.glob("pyrometer-*.txt")) == [
+            "pyrometer-src_staking_Token.txt",
+            "pyrometer-src_vault_Token.txt",
+        ]
+        assert "vault range warning" in (
+            raw / "pyrometer-src_vault_Token.txt"
+        ).read_text()
+
+    def test_bare_filename_label_unchanged(self, tmp_path, monkeypatch):
+        # #3187 guard: a target with no directory component keeps its old,
+        # stem-shaped label.
+        monkeypatch.setattr(sfmod, "which", lambda tool: True)
+        monkeypatch.setattr(sfmod, "run", lambda *a, **k: _FakeRun("out"))
+        out_dir = tmp_path / "output"
+        sfmod._run_pyrometer(tmp_path, "Vault.sol", out_dir)
+        assert (out_dir / "raw" / "pyrometer-Vault.txt").exists()
+
+
+# ── #3189: no bytecode fetched ≠ nothing dangerous found ──────────────────
+
+
+class TestOnchainWithoutBytecode:
+    def test_unfetched_address_is_not_reported_as_analysed(self, tmp_path):
+        # With no bytecode in hand the loop still appended an all-zero
+        # fingerprint stamped source="bytecode-analysis", confidence="low",
+        # notes="" — indistinguishable from "we disassembled it and it has no
+        # delegatecall and no selfdestruct". Absence of evidence was recorded as
+        # evidence of absence. (#3189)
+        scope = {"chains": [{"chainId": 1, "addresses": {"vault": "0xABCDEF"}}]}
+        sfs = run_structural_fingerprint(
+            tmp_path, scope=scope, fingerprint={}, environment={},
+            skip_tools=True,
+        )
+        assert len(sfs) == 1
+        sf = sfs[0]
+        assert sf.source == ""
+        assert sf.confidence == ""
+        assert "bytecode not fetched" in sf.notes
+        assert "cast unavailable" in sf.notes
+        assert sf.dangerousOpcodes == []
+        assert sf.classification == ""
+
+    def test_missing_rpc_url_is_named_in_the_note(self, tmp_path, monkeypatch):
+        # #3189: the note has to say *why* nothing was fetched, so an auditor
+        # can tell a missing binary from a missing endpoint.
+        monkeypatch.setattr(sfmod, "which", _only_cast)
+        scope = {"chains": [{"chainId": 10, "addresses": {"vault": "0xAbc"}}]}
+        sfs = run_structural_fingerprint(
+            tmp_path, scope=scope, fingerprint={}, environment={}
+        )
+        assert sfs[0].source == ""
+        assert "no rpcUrl for chain 10" in sfs[0].notes
+
+    def test_empty_fetch_result_is_recorded(self, tmp_path, monkeypatch):
+        # #3189: cast ran against a real endpoint and came back with nothing —
+        # still "not analysed", not "analysed and clean".
+        monkeypatch.setattr(sfmod, "which", _only_cast)
+        monkeypatch.setattr(
+            sfmod, "_fetch_bytecode_cast", lambda a, r, repo: ""
+        )
+        scope = {"chains": [
+            {"chainId": 1, "rpcUrl": "https://eth.example",
+             "addresses": {"vault": "0xAbc"}},
+        ]}
+        sfs = run_structural_fingerprint(
+            tmp_path, scope=scope, fingerprint={}, environment={}
+        )
+        assert sfs[0].confidence == ""
+        assert "cast returned no code" in sfs[0].notes
+
+    def test_fetched_address_still_stamped_normally(self, tmp_path, monkeypatch):
+        # #3189 guard: the marking must only apply when nothing was fetched.
+        monkeypatch.setattr(sfmod, "which", _only_cast)
+        monkeypatch.setattr(
+            sfmod, "_fetch_bytecode_cast",
+            lambda a, r, repo: DANGEROUS_BYTECODE,
+        )
+        scope = {"chains": [
+            {"chainId": 1, "rpcUrl": "https://eth.example",
+             "addresses": {"vault": "0xAbc"}},
+        ]}
+        sfs = run_structural_fingerprint(
+            tmp_path, scope=scope, fingerprint={}, environment={}
+        )
+        assert sfs[0].source == "bytecode-analysis"
+        assert sfs[0].confidence == "low"
+        assert "bytecode not fetched" not in sfs[0].notes
+
+
+# ── #3191: pyrometer target selection must be deterministic ───────────────
+
+
+class TestPyrometerTargetOrder:
+    def _stub_repo(self, tmp_path, monkeypatch, names, shuffled):
+        src = tmp_path / "src"
+        src.mkdir()
+        for n in names:
+            (src / n).write_text("// solidity")
+        monkeypatch.setattr(
+            Path, "rglob", lambda self, pat: iter([src / n for n in shuffled])
+        )
+        monkeypatch.setattr(
+            sfmod, "which", lambda tool: tool == "pyrometer"
+        )
+        seen: list[str] = []
+        monkeypatch.setattr(
+            sfmod, "_run_pyrometer",
+            lambda repo, target, out: seen.append(target) or "",
+        )
+        return seen
+
+    def test_targets_are_sorted(self, tmp_path, monkeypatch):
+        # rglob yields os.scandir order, which is filesystem-dependent, so the
+        # same repo analysed on an ext4 laptop and in an overlayfs CI container
+        # fed pyrometer a different order — and, past the cap, a different
+        # arbitrary subset of files. (#3191)
+        names = ["Alpha.sol", "Mid.sol", "Zeta.sol"]
+        seen = self._stub_repo(
+            tmp_path, monkeypatch, names, ["Zeta.sol", "Mid.sol", "Alpha.sol"]
+        )
+        run_structural_fingerprint(
+            tmp_path, scope={}, fingerprint={}, environment={}
+        )
+        assert seen == ["src/Alpha.sol", "src/Mid.sol", "src/Zeta.sol"]
+
+    def test_capped_subset_is_deterministic(self, tmp_path, monkeypatch):
+        # #3191: with more files than the cap, which ones get analysed was
+        # decided by directory-entry order — a range-analysis warning present in
+        # one run was silently absent in the next.
+        monkeypatch.setattr(sfmod, "_PYROMETER_FILE_CAP", 2)
+        names = ["Alpha.sol", "Mid.sol", "Zeta.sol"]
+        seen = self._stub_repo(
+            tmp_path, monkeypatch, names, ["Zeta.sol", "Mid.sol", "Alpha.sol"]
+        )
+        run_structural_fingerprint(
+            tmp_path, scope={}, fingerprint={}, environment={}
+        )
+        assert seen == ["src/Alpha.sol", "src/Mid.sol"]
+
+
+# ── #3255: the dangerous-opcode mapping must drive the output ─────────────
+
+
+class TestDangerousOpcodeMapping:
+    def test_mapping_drives_the_reported_names(self, monkeypatch):
+        # _DANGEROUS_OPCODES was never read: analyze_opcodes re-derived the same
+        # names in hand-written branches, so a maintainer adding EXTCODECOPY to
+        # the mapping saw every test pass and shipped a detector whose output
+        # had not changed at all. (#3255)
+        assert "EXTCODECOPY" not in analyze_opcodes(
+            disassemble("3c"))["dangerousOpcodes"]
+        monkeypatch.setitem(sfmod._DANGEROUS_OPCODES, 0x3C, "EXTCODECOPY")
+        assert "EXTCODECOPY" in analyze_opcodes(
+            disassemble("3c"))["dangerousOpcodes"]
+
+    def test_existing_names_unchanged(self):
+        # #3255 guard: driving the list off the mapping must report exactly the
+        # same names, in encounter order, as the hand-written branches did.
+        result = analyze_opcodes(disassemble(DANGEROUS_BYTECODE))
+        assert result["dangerousOpcodes"] == [
+            "DELEGATECALL", "CREATE", "CREATE2", "SELFDESTRUCT",
+        ]
+
+
+# ── #3256: last CFG block must cover the trailing PUSH immediate ──────────
+
+
+class TestLastBlockEnd:
+    def test_trailing_push_immediate_is_inside_the_block(self):
+        # `end = instructions[-1][0] + 1` assumed a one-byte final instruction,
+        # so bytecode ending in PUSH32 <32 bytes> declared its last block 32
+        # bytes short of the real end of code — build_cfg is public and the
+        # blocks payload is part of its return contract. (#3256)
+        code = "6001" + "7f" + "00" * 32   # PUSH1 0x01; PUSH32 <32 zero bytes>
+        _cfg, blocks = build_cfg(disassemble(code))
+        assert blocks[-1]["end"] == len(bytes.fromhex(code))
+        assert blocks[-1]["end"] == 35
+
+    def test_one_byte_terminator_unchanged(self):
+        # #3256 guard: bytecode ending in a single-byte opcode is unaffected.
+        code = "600100"                    # PUSH1 0x01; STOP
+        _cfg, blocks = build_cfg(disassemble(code))
+        assert blocks[-1]["end"] == len(bytes.fromhex(code))

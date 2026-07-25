@@ -64,13 +64,28 @@ def _preserve_existing(
 
 # ── helpers ─────────────────────────────────────────────────────────────────
 
+def _within(path: Path, repo: Path) -> bool:
+    """Whether *path* resolves to a location inside *repo*."""
+    try:
+        path.resolve().relative_to(repo.resolve())
+    except (ValueError, OSError):
+        return False
+    return True
+
+
 def _find_source_root(repo: Path, environment: dict | None = None) -> Path:
     """Locate the main Solidity source directory."""
     if environment:
         env_root = environment.get("sourceRoot") or ""
         if env_root:
             candidate = repo / env_root
-            if candidate.is_dir():
+            # ``repo / "/work/monorepo/protocol"`` *is* the absolute path, i.e.
+            # a root outside the checkout; every later ``relative_to(repo)`` on
+            # a file found under it then raised ValueError and aborted the
+            # whole phase. Accept the configured root only when it really lives
+            # under the target tree, the way ``_sol_path_to_names`` contains its
+            # reads, and otherwise fall through to auto-detection. (#3163)
+            if candidate.is_dir() and _within(candidate, repo):
                 return candidate
     for d in _SOURCE_DIRS:
         candidate = repo / d
@@ -115,8 +130,14 @@ def _contract_names_from_files(source_root: Path, repo: Path) -> list[str]:
     """Extract contract-style names from .sol filenames in source root."""
     names: list[str] = []
     for sol in source_root.rglob("*.sol"):
-        rel = sol.relative_to(repo)
-        parts = rel.parts
+        # A source root that is not under *repo* (an absolute or symlinked
+        # ``sourceRoot``) made ``relative_to`` raise and took the whole phase
+        # down with it. The filter below only needs the path components, so
+        # degrade to the absolute ones rather than aborting. (#3163)
+        try:
+            parts = sol.relative_to(repo).parts
+        except ValueError:
+            parts = sol.parts
         # Skip test/script/dep files
         if any(p in ("test", "tests", "mock", "mocks", "script", "scripts",
                       "lib", "node_modules") for p in parts):
@@ -128,12 +149,36 @@ def _contract_names_from_files(source_root: Path, repo: Path) -> list[str]:
 
 
 # ``inScope`` holds source-file *paths*; the storage tools want contract
-# *names*. Parse each declared contract/library/interface out of a .sol file
-# (anchored, linear-time — no ReDoS), falling back to the filename stem.
-_SOL_DECL_RE = re.compile(
+# *names*. Parse each declared contract out of a .sol file (anchored,
+# linear-time — no ReDoS), falling back to the filename stem.
+#
+# Only ``contract`` / ``abstract contract`` is a storage target: an
+# ``interface`` or a ``library`` has no storage, so ``sol2uml storage`` can
+# never draw one — yet every such name cost a 120 s subprocess here and
+# another under hardhat, so a 50-file scope declaring ~3 types per file spent
+# hours generating diagrams that cannot exist. Declarations inside a block
+# comment were quoted too, launching runs for a contract the compiler never
+# sees. (#3164)
+_SOL_CONTRACT_DECL_RE = re.compile(
+    r"^\s*(?:abstract\s+)?contract\s+([A-Za-z_$][\w$]*)",
+    re.MULTILINE,
+)
+# Any type declaration — used only to tell "parsed, and this file declares no
+# storage-bearing contract" (name nothing) from "parsed nothing at all" (fall
+# back to the filename stem).
+_SOL_ANY_DECL_RE = re.compile(
     r"^\s*(?:abstract\s+)?(?:contract|library|interface)\s+([A-Za-z_$][\w$]*)",
     re.MULTILINE,
 )
+_SOL_BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
+
+
+def _strip_sol_comments(text: str) -> str:
+    """Solidity source with ``/* … */`` and ``// …`` comments removed."""
+    without_block = _SOL_BLOCK_COMMENT_RE.sub(
+        lambda m: "\n" * m.group(0).count("\n"), text,
+    )
+    return "\n".join(line.split("//")[0] for line in without_block.splitlines())
 
 
 def _sol_path_to_names(entry: str, repo: Path) -> list[str]:
@@ -154,7 +199,17 @@ def _sol_path_to_names(entry: str, repo: Path) -> list[str]:
         text = candidate.read_text(errors="replace")
     except OSError:
         return fallback
-    return _SOL_DECL_RE.findall(text) or fallback
+    code = _strip_sol_comments(text)
+    names = _SOL_CONTRACT_DECL_RE.findall(code)
+    if names:
+        return names
+    # The file parsed but declares only interfaces/libraries: there is no
+    # storage to diagram, so name nothing rather than guessing the stem and
+    # paying a subprocess per non-target. Only a file we could not read
+    # anything out of falls back. (#3164)
+    if _SOL_ANY_DECL_RE.search(code):
+        return []
+    return fallback
 
 
 def _scope_contract_names(scope: dict, repo: Path) -> list[str]:
@@ -226,6 +281,8 @@ def run_hardhat_storage_layout(
     repo: Path,
     output_dir: Path,
     contract_names: list[str],
+    *,
+    source_root: Path | None = None,
 ) -> list[StorageMapEntry]:
     """Run ``npx hardhat storage-layout`` per contract."""
     if not which("npx"):
@@ -242,8 +299,16 @@ def run_hardhat_storage_layout(
         return []
 
     entries: list[StorageMapEntry] = []
+    # An empty scope means "audit everything", not "audit nothing": without a
+    # fallback the loop below never ran, so a hardhat target whose scope.json
+    # lists no contracts silently produced zero storage layouts even though
+    # every contract could be enumerated from disk. Mirrors the auto-detect
+    # ``run_sol2uml_storage`` has always had. (#3165)
+    targets = contract_names or _contract_names_from_files(
+        source_root or repo, repo,
+    )
 
-    for name in contract_names:
+    for name in targets:
         out_file = output_dir / f"hardhat-storage-{name}.json"
         result = run(
             ["npx", "hardhat", "storage-layout", "--contract", name],
@@ -300,6 +365,17 @@ def run_oz_upgrades_validate(
     combined = result.stdout + result.stderr
     save_raw(output_dir, "oz-upgrades-validate", combined)
 
+    # A non-zero exit is a run that did not happen: ``run`` reports rc 127 with
+    # a "could not be executed" note for a missing binary and rc 124 on
+    # timeout, and npm prints "could not determine executable to run" to
+    # stderr — all of which are non-empty output. Gating on the text alone
+    # published that error log as a storage map *and* stamped it
+    # ``upgradeBaseline=True``, asserting an upgrade baseline that was never
+    # validated. Keep the raw evidence, withhold the entry. (#3166)
+    if result.returncode != 0:
+        _log(f"OZ upgrades validate failed (rc={result.returncode}), no baseline")
+        return None
+
     if combined.strip():
         out_file = output_dir / "oz-upgrades-validate.txt"
         out_file.parent.mkdir(parents=True, exist_ok=True)
@@ -334,6 +410,14 @@ def run_slither_storage_order(
     combined = result.stdout + result.stderr
     save_raw(output_dir, "slither-variable-order", combined)
 
+    # Same contract as the OZ runner: a compilation failure, a missing binary
+    # (rc 127) or the 300 s timeout (rc 124) all leave a non-empty stderr, and
+    # recording that as a "slither variable-order" storage map hands the
+    # auditor a stack trace where a variable order should be. (#3166)
+    if result.returncode != 0:
+        _log(f"slither variable-order failed (rc={result.returncode}), skipping")
+        return None
+
     if combined.strip():
         out_file = output_dir / "slither-variable-order.txt"
         out_file.parent.mkdir(parents=True, exist_ok=True)
@@ -367,6 +451,75 @@ _RS_DATAKEY_ENUM = re.compile(
 )
 
 
+def _blank_rs_comments(text: str) -> str:
+    """Same-length *text* with comment and string bodies replaced by spaces.
+
+    The length is preserved so an index into the original text (the enum's
+    opening brace) still points at the same character. Char literals and
+    lifetimes are left alone: ``'}'`` and ``'a`` are indistinguishable without
+    a real lexer, and blanking a lifetime would swallow live code.
+    """
+    out = list(text)
+    i, n = 0, len(text)
+    depth = 0  # Rust block comments nest
+    while i < n:
+        if depth:
+            if text.startswith("/*", i):
+                depth += 1
+            elif text.startswith("*/", i):
+                depth -= 1
+            else:
+                if text[i] != "\n":
+                    out[i] = " "
+                i += 1
+                continue
+            out[i] = out[i + 1] = " "
+            i += 2
+            continue
+        if text.startswith("/*", i):
+            depth = 1
+            out[i] = out[i + 1] = " "
+            i += 2
+            continue
+        if text.startswith("//", i):
+            while i < n and text[i] != "\n":
+                out[i] = " "
+                i += 1
+            continue
+        if text[i] == '"':
+            out[i] = " "
+            i += 1
+            while i < n:
+                if text[i] == "\\" and i + 1 < n:
+                    out[i] = out[i + 1] = " "
+                    i += 2
+                    continue
+                closing = text[i] == '"'
+                if text[i] != "\n":
+                    out[i] = " "
+                i += 1
+                if closing:
+                    break
+            continue
+        i += 1
+    return "".join(out)
+
+
+# ``#[default]`` / ``#[serde(rename = "x")]`` on a variant. Any comma inside an
+# attribute is bracketed, so the attribute stays glued to the variant that
+# follows it once segments are split on top-level commas.
+_RS_ATTR_RE = re.compile(r"#!?\[[^\[\]]*\]", re.DOTALL)
+
+
+def _strip_rs_attributes(segment: str) -> str:
+    """Segment with its (possibly nested) attributes removed."""
+    prev = ""
+    while prev != segment:
+        prev = segment
+        segment = _RS_ATTR_RE.sub(" ", segment)
+    return segment
+
+
 def _extract_enum_variants(text: str, start: int) -> list[str]:
     """Extract enum variant names starting just after the opening '{' at `start`.
 
@@ -375,11 +528,17 @@ def _extract_enum_variants(text: str, start: int) -> list[str]:
     splits each line on commas so a single-line enum
     (``enum FooKey { A, B, C }``) yields every variant rather than one blob.
     """
+    # Count braces over comment-/string-blanked source. Comments used to be
+    # stripped only *after* the count, so a ``}`` inside a ``// closing } here``
+    # note ended the body at depth 0; the body then held no identifiers and the
+    # caller's ``if variants:`` guard dropped the enum, silently taking the
+    # whole ledger key set out of the storage diagram. (#3168)
+    scan = _blank_rs_comments(text)
     depth = 1
     i = start
     body_chars: list[str] = []
-    while i < len(text) and depth > 0:
-        ch = text[i]
+    while i < len(scan) and depth > 0:
+        ch = scan[i]
         if ch == "{":
             depth += 1
         elif ch == "}":
@@ -388,7 +547,7 @@ def _extract_enum_variants(text: str, start: int) -> list[str]:
                 break
         body_chars.append(ch)
         i += 1
-    body = "\n".join(line.split("//")[0] for line in "".join(body_chars).splitlines())
+    body = "".join(body_chars)
     # Split on *top-level* commas only, so a comma inside a tuple/struct payload
     # (``A(u32, u64, u128)`` / ``B { a: T, b: U }``) is not mistaken for a variant
     # separator — otherwise the interior fields leak as spurious variants.
@@ -408,8 +567,12 @@ def _extract_enum_variants(text: str, start: int) -> list[str]:
     segments.append("".join(buf))
     variants: list[str] = []
     for segment in segments:
-        segment = segment.strip()
-        if not segment or segment.startswith("#"):
+        # Skipping a segment that merely *starts* with '#' threw away the
+        # attribute and the variant it decorates — an ``#[default] Admin``
+        # storage key vanished from the diagram. Strip the attributes and judge
+        # what is left instead. (#3170)
+        segment = _strip_rs_attributes(segment).strip()
+        if not segment:
             continue
         name = segment.split("(")[0].split("{")[0].strip()
         if name and name.isidentifier():
@@ -496,10 +659,12 @@ def _run_soroban_storage_viz(
                 if key not in data_keys:
                     data_keys[key] = variants
 
-    if not data_keys:
-        return _preserve_existing(
-            Visualizations(storageMaps=storage_maps), existing_viz,
-        )
+    # No early return on an empty ``data_keys``: the old one skipped the raw
+    # summary and the "done" log, so a Soroban target whose storage keys are
+    # declared under a name the regex misses (``pub enum State``) left no
+    # evidence at all — "ran and found nothing" was indistinguishable from
+    # "never ran", which the phase-completeness reconciliation cannot close.
+    # The diagram is guarded on its own below. (#3172)
 
     # Build Mermaid storage diagram — one class per DataKey enum
     mermaid_lines = ["classDiagram"]
@@ -535,6 +700,7 @@ def _run_soroban_storage_viz(
         "=== Phase 1.7.2 — Soroban Storage Layout ===",
         "",
         f"Source root: {source_root}",
+        f"Rust files scanned: {len(rs_files)}",
         f"DataKey enums found: {len(data_keys)}",
         "",
     ]
@@ -582,7 +748,16 @@ def _parse_storage_json(raw: dict | list) -> list[dict]:
             "label": item.get("label", ""),
             "type": item.get("type", ""),
             "offset": int(item.get("offset", 0) or 0),
-            "contract": item.get("contract", item.get("astId", "")),
+            # Never fall back to ``astId``: it is a per-compilation integer that
+            # moves whenever anything earlier in the unit changes, so using it
+            # as the contract identity made every variable miss both the
+            # (contract,label) and the (contract,slot,offset) match — an
+            # untouched layout came back all-removed + all-added and unsafe —
+            # while a layout carrying ``contract`` on one side only mixed ints
+            # with strs and crashed ``diffs.sort`` with a TypeError. An absent
+            # contract name is simply empty; ``or ""`` also covers an explicit
+            # null. (#3174)
+            "contract": str(item.get("contract") or ""),
         })
     return entries
 
@@ -1076,7 +1251,9 @@ def run_storage_layout_viz(
 
         # Hardhat storage layout inspector
         if framework in ("hardhat", ""):
-            hh_entries = run_hardhat_storage_layout(repo, viz_dir, contract_names)
+            hh_entries = run_hardhat_storage_layout(
+                repo, viz_dir, contract_names, source_root=source_root,
+            )
             storage_maps.extend(hh_entries)
 
         # Slither variable-order printer
