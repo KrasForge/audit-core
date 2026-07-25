@@ -4,8 +4,9 @@
 
 Call `set_phase("p0")` first. **Run every tool below whose precondition the target meets** — route by what p1 fingerprinting and the p2 threat model found (protocol category, ERCs, upgrade model, cross-chain/bridge surface, oracle/AMM usage). A tool is left unrun only when it is genuinely **N/A** for the target (record why) or its external binary is **absent** (it no-ops with a `skippedReason`). Close the phase by reconciling **run / N/A / skipped**. Lead: `scope-analyst` · command: `/scope`.
 
-## MCP tools (11)
+## MCP tools (12)
 
+- [ ] `build_targets` — Phase 0M — Fold per-target scope.json files into one roll-up → targets.json.
 - [ ] `deployment_set` — Phase 0.6 — Enumerate proxies, factories, and instances → deployment-set.json.
 - [ ] `effort_estimate` — Phase 0.5 — nSLOC × complexity staffing model → effort-estimate.json.
 - [ ] `engagement_source` — Phase 0.0 — Record the bounty competition link + GitHub repo → scope.json.

@@ -506,12 +506,18 @@ def _cmd_scope_recon(args: argparse.Namespace) -> None:
 
     since = getattr(args, "since", None)
     if since:
-        from audit_core.gitdiff import apply_diff_scope
+        from audit_core.gitdiff import UnresolvableRef, apply_diff_scope
 
-        apply_diff_scope(
-            scope, repo, since, getattr(args, "until", None),
-            include_dependents=getattr(args, "with_dependents", False),
-        )
+        # An unresolvable ref used to narrow the scope to nothing and exit 0,
+        # so a typo'd `--since` produced a valid-looking scope.json with
+        # `inScope: []` — an empty audit that reads as a clean one. (#2904)
+        try:
+            apply_diff_scope(
+                scope, repo, since, getattr(args, "until", None),
+                include_dependents=getattr(args, "with_dependents", False),
+            )
+        except UnresolvableRef as exc:
+            sys.exit(f"error: --since {exc}")
 
     out_path = output_dir / "p0_scoping" / "scope.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -627,11 +633,20 @@ def _p0_dir(args: argparse.Namespace) -> tuple[Path, Path]:
     return repo, output_dir.resolve() / "p0_scoping"
 
 
+#: Phase-0 artefacts the AUDITOR owns. They must never be read from the audited
+#: repository, which is untrusted input: the repo-root fallback let a target
+#: ship its own `engagement-terms.json` and `scope.json` and thereby flip the
+#: intake gate's two blocking items to pass — and the MCP tools have no such
+#: fallback, so the CLI and MCP disagreed about the same target. (#2972)
+_NO_REPO_FALLBACK = frozenset({"engagement-terms.json", "scope.json"})
+
+
 def _p0_load(args: argparse.Namespace, explicit: Path | None,
              filename: str, label: str) -> dict:
     """Load a Phase 0 artefact from an explicit path, the p0 dir, or repo root."""
     repo, p0 = _p0_dir(args)
-    return _load_json(explicit, p0 / filename, repo / filename, label)
+    fallback = None if filename in _NO_REPO_FALLBACK else repo / filename
+    return _load_json(explicit, p0 / filename, fallback, label)
 
 
 def _cmd_effort_estimate(args: argparse.Namespace) -> None:
@@ -698,14 +713,40 @@ def _cmd_targets(args: argparse.Namespace) -> None:
         default = p0 / "scope.json"
         if default.exists():
             scope_paths = [default]
+    # A `--scope` path the operator named explicitly and that cannot be read is
+    # an error, not an empty target: silently dropping them wrote a targets.json
+    # with `targetCount: 0` and exited 0, so a typo'd path read as "this
+    # engagement has no targets". (#3040)
     scopes: list[dict] = []
+    unreadable: list[str] = []
     for sp in scope_paths:
         data = _load_json(sp, sp, None, f"scope ({sp})")
         if data:
             scopes.append(data)
+        else:
+            unreadable.append(str(sp))
+    if unreadable and not scopes:
+        sys.exit(
+            "error: no readable --scope file(s): " + ", ".join(unreadable)
+        )
+    for path in unreadable:
+        print(f"warning: --scope {path} is missing or unreadable — skipped",
+              file=sys.stderr)
+
     engagement = None
     if args.engagement:
+        # An explicit `--engagement` path that does not exist yielded `{}`, which
+        # `build_targets` treats as an authoritative override — silently blanking
+        # the engagement metadata that would otherwise be inherited from the
+        # first scope. (#2829)
+        if not Path(args.engagement).is_file():
+            sys.exit(f"error: --engagement {args.engagement} does not exist")
         engagement = _load_json(args.engagement, args.engagement, None, "engagement")
+        if not engagement:
+            sys.exit(
+                f"error: --engagement {args.engagement} is empty or not a JSON "
+                "object"
+            )
     artefact = build_targets(scopes, engagement=engagement)
     out_path = p0 / "targets.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -791,7 +832,17 @@ def _cmd_skeleton(args: argparse.Namespace) -> None:
     output_dir = (
         args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
     )
-    data = run_skeleton(repo)
+    # `run_skeleton` implements inScope/outOfScope prefix filtering, but neither
+    # entry point ever passed a scope, so the documented scoping was dead code:
+    # the skeleton covered out-of-scope contracts, and CLAUDE.md tells the agent
+    # to read the skeleton first and pick review targets from it — so review
+    # budget went to code the engagement excluded. (#2982)
+    scope = _load_json(
+        getattr(args, "scope", None),
+        output_dir / "p0_scoping" / "scope.json",
+        repo / "scope.json", "scope.json",
+    )
+    data = run_skeleton(repo, scope=scope or None)
     sk_path = output_dir / "p1_fingerprinting" / "skeleton.json"
     sk_path.parent.mkdir(parents=True, exist_ok=True)
     sk_path.write_text(json.dumps(data, indent=2))
@@ -838,7 +889,47 @@ def _cmd_surface_scan(args: argparse.Namespace) -> None:
 
     out_path = output_dir / "p1_fingerprinting" / "fingerprint.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    _emit(out_path, fp.to_dict(), markdown=getattr(args, "markdown", False))
+    _emit(out_path, _merge_fingerprint(out_path, fp.to_dict()),
+          markdown=getattr(args, "markdown", False))
+
+
+#: `Fingerprint.to_dict()` re-emits every key as a populated *empty default* —
+#: not a missing key, a positive zero-value — so writing it wholesale zeroed the
+#: eight keys the other seven p1 commands merge in. A `test-scan` recording
+#: `testCount: 2` followed by a `surface-scan` re-run came back as `testCount: 0`,
+#: and p2 `review_planning` / `render` then reported a fully-tested protocol as
+#: untested. The documented parallel fan-out makes this a classic lost update.
+#: (#2641)
+_FINGERPRINT_MERGED_KEYS = (
+    "dependencies", "testScan", "metadataFingerprints", "selectorFingerprints",
+    "abiFingerprints", "structuralFingerprints", "similarityFingerprints",
+    "ercComplianceDiff",
+)
+
+
+def _merge_fingerprint(path: Path, fresh: dict) -> dict:
+    """Keep the keys other p1 tools own when a producer rewrites the artefact.
+
+    `run_surface_scan` never populates those eight keys — it has no opinion on
+    them — so its zeroed defaults must not be written at all. The prior
+    on-disk value therefore wins for exactly those keys and every other key
+    comes from this run.
+    """
+    if not path.exists():
+        return fresh
+    try:
+        prior = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except (json.JSONDecodeError, OSError, ValueError):
+        return fresh
+    if not isinstance(prior, dict):
+        return fresh
+    merged = {k: v for k, v in fresh.items() if k not in _FINGERPRINT_MERGED_KEYS}
+    for key in _FINGERPRINT_MERGED_KEYS:
+        if key in prior:
+            merged[key] = prior[key]
+        elif key in fresh:
+            merged[key] = fresh[key]
+    return merged
 
 
 def _cmd_control_plane_scan(args: argparse.Namespace) -> None:
@@ -1037,7 +1128,7 @@ def _load_findings(path: Path) -> list[dict]:
 
 
 def _cmd_reaudit_delta(args: argparse.Namespace) -> None:
-    from audit_core.gitdiff import changed_files
+    from audit_core.gitdiff import UnresolvableRef, changed_files
     from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
     from audit_core.reaudit_delta import run_reaudit_delta
 
@@ -1060,10 +1151,15 @@ def _cmd_reaudit_delta(args: argparse.Namespace) -> None:
     sources: dict[str, str] | None = None
     since = getattr(args, "since", None)
     if since:
-        changed = [
-            p for p in changed_files(repo, since, getattr(args, "until", None))
-            if p.endswith(".sol")
-        ]
+        # A bad ref is an error, not "nothing changed": the delta would
+        # otherwise report a clean re-audit over an empty diff. (#2904)
+        try:
+            changed = [
+                p for p in changed_files(repo, since, getattr(args, "until", None))
+                if p.endswith(".sol")
+            ]
+        except UnresolvableRef as exc:
+            sys.exit(f"error: --since {exc}")
         sources = dict(gather_sources(repo))
 
     artefact = run_reaudit_delta(
@@ -1434,6 +1530,12 @@ def _cmd_similarity_fingerprint(args: argparse.Namespace) -> None:
     )
 
     repo: Path = args.repo.resolve()
+    # Every sibling handler guards the path; these eleven did not, so a typo'd
+    # repo exited 0 after creating `<typo>/audit-output/…` and writing an empty
+    # artefact — an auditor reads "the call graph is empty" or "0% coverage"
+    # rather than "the path was wrong". (#2915, #2979)
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
     output_dir = (
         args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
     )
@@ -1484,6 +1586,12 @@ def _cmd_source_level_arch_viz(args: argparse.Namespace) -> None:
     )
 
     repo: Path = args.repo.resolve()
+    # Every sibling handler guards the path; these eleven did not, so a typo'd
+    # repo exited 0 after creating `<typo>/audit-output/…` and writing an empty
+    # artefact — an auditor reads "the call graph is empty" or "0% coverage"
+    # rather than "the path was wrong". (#2915, #2979)
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
     output_dir = (
         args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
     )
@@ -1534,6 +1642,12 @@ def _cmd_storage_layout_viz(args: argparse.Namespace) -> None:
     )
 
     repo: Path = args.repo.resolve()
+    # Every sibling handler guards the path; these eleven did not, so a typo'd
+    # repo exited 0 after creating `<typo>/audit-output/…` and writing an empty
+    # artefact — an auditor reads "the call graph is empty" or "0% coverage"
+    # rather than "the path was wrong". (#2915, #2979)
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
     output_dir = (
         args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
     )
@@ -1578,12 +1692,46 @@ def _cmd_storage_layout_viz(args: argparse.Namespace) -> None:
     _emit(viz_path, result.to_dict(), markdown=getattr(args, "markdown", False))
 
 
+def _cmd_storage_layout_diff(args: argparse.Namespace) -> None:
+    """Phase 1.7.2 ext — diff two storage layouts for upgrade safety. (#2725)"""
+    from audit_core.phases.p1_fingerprinting.storage_layout_viz import (
+        diff_storage_layouts,
+    )
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    layouts = []
+    for path in (args.base_layout, args.head_layout):
+        try:
+            layouts.append(json.loads(
+                Path(path).read_text(encoding="utf-8", errors="replace")))
+        except (json.JSONDecodeError, OSError, ValueError) as exc:
+            sys.exit(f"error: cannot read storage layout {path}: {exc}")
+
+    result = diff_storage_layouts(
+        layouts[0], layouts[1], args.base_commit, args.head_commit,
+    )
+    out_path = output_dir / "p1_fingerprinting" / "storage-layout-diff.json"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    _emit(out_path, result.to_dict(), markdown=getattr(args, "markdown", False))
+
+
 def _cmd_bytecode_arch_viz(args: argparse.Namespace) -> None:
     from audit_core.phases.p1_fingerprinting.bytecode_arch_viz import (
         run_bytecode_arch_viz,
     )
 
     repo: Path = args.repo.resolve()
+    # Every sibling handler guards the path; these eleven did not, so a typo'd
+    # repo exited 0 after creating `<typo>/audit-output/…` and writing an empty
+    # artefact — an auditor reads "the call graph is empty" or "0% coverage"
+    # rather than "the path was wrong". (#2915, #2979)
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
     output_dir = (
         args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
     )
@@ -1625,6 +1773,12 @@ def _cmd_graph_analysis(args: argparse.Namespace) -> None:
     from audit_core.phases.p1_fingerprinting.graph_analysis import run_graph_analysis
 
     repo: Path = args.repo.resolve()
+    # Every sibling handler guards the path; these eleven did not, so a typo'd
+    # repo exited 0 after creating `<typo>/audit-output/…` and writing an empty
+    # artefact — an auditor reads "the call graph is empty" or "0% coverage"
+    # rather than "the path was wrong". (#2915, #2979)
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
     output_dir = (
         args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
     )
@@ -1861,6 +2015,12 @@ def _cmd_hardhat_coverage(args: argparse.Namespace) -> None:
     )
 
     repo: Path = args.repo.resolve()
+    # Every sibling handler guards the path; these eleven did not, so a typo'd
+    # repo exited 0 after creating `<typo>/audit-output/…` and writing an empty
+    # artefact — an auditor reads "the call graph is empty" or "0% coverage"
+    # rather than "the path was wrong". (#2915, #2979)
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
     output_dir = (
         args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
     )
@@ -1921,6 +2081,12 @@ def _cmd_forge_coverage(args: argparse.Namespace) -> None:
     )
 
     repo: Path = args.repo.resolve()
+    # Every sibling handler guards the path; these eleven did not, so a typo'd
+    # repo exited 0 after creating `<typo>/audit-output/…` and writing an empty
+    # artefact — an auditor reads "the call graph is empty" or "0% coverage"
+    # rather than "the path was wrong". (#2915, #2979)
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
     output_dir = (
         args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
     )
@@ -1981,6 +2147,12 @@ def _cmd_fingerprinting_questions(args: argparse.Namespace) -> None:
     )
 
     repo: Path = args.repo.resolve()
+    # Every sibling handler guards the path; these eleven did not, so a typo'd
+    # repo exited 0 after creating `<typo>/audit-output/…` and writing an empty
+    # artefact — an auditor reads "the call graph is empty" or "0% coverage"
+    # rather than "the path was wrong". (#2915, #2979)
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
     output_dir = (
         args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
     )
@@ -3358,6 +3530,12 @@ def _cmd_doc_recon(args: argparse.Namespace) -> None:
     from audit_core.phases.p1_fingerprinting.doc_recon import run_doc_recon
 
     repo: Path = args.repo.resolve()
+    # Every sibling handler guards the path; these eleven did not, so a typo'd
+    # repo exited 0 after creating `<typo>/audit-output/…` and writing an empty
+    # artefact — an auditor reads "the call graph is empty" or "0% coverage"
+    # rather than "the path was wrong". (#2915, #2979)
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
     output_dir = (
         args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
     )
@@ -5838,6 +6016,12 @@ def _cmd_scope_conflicts(args: argparse.Namespace) -> None:
     )
 
     repo: Path = args.repo.resolve()
+    # Every sibling handler guards the path; these eleven did not, so a typo'd
+    # repo exited 0 after creating `<typo>/audit-output/…` and writing an empty
+    # artefact — an auditor reads "the call graph is empty" or "0% coverage"
+    # rather than "the path was wrong". (#2915, #2979)
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
     output_dir = (
         args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
     )
@@ -5860,6 +6044,12 @@ def _cmd_scope_signoff(args: argparse.Namespace) -> None:
     from audit_core.phases.p0_scoping.manual_scoping import run_manual_scoping
 
     repo: Path = args.repo.resolve()
+    # Every sibling handler guards the path; these eleven did not, so a typo'd
+    # repo exited 0 after creating `<typo>/audit-output/…` and writing an empty
+    # artefact — an auditor reads "the call graph is empty" or "0% coverage"
+    # rather than "the path was wrong". (#2915, #2979)
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
     output_dir = (
         args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
     )
@@ -6494,6 +6684,10 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_skel.add_argument("repo", type=Path, help="Path to the target repository")
     p_skel.add_argument(
+        "--scope", type=Path, default=None,
+        help="scope.json — restricts the skeleton to the engagement scope (#2982)",
+    )
+    p_skel.add_argument(
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
@@ -6570,7 +6764,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_vfc.add_argument(
         "--expected-policies", type=Path, default=None, dest="expected_policies",
     )
-    p_vfc.add_argument("--markdown", action="store_true")
+    p_vfc.add_argument("--markdown", dest="markdown_local", action="store_true")
     p_vfc.add_argument("--skip-tools", action="store_true", dest="skip_tools")
     p_vfc.add_argument(
         "--output-dir", type=Path, default=None,
@@ -6590,7 +6784,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_fd.add_argument(
-        "--markdown", action="store_true",
+        "--markdown", dest="markdown_local", action="store_true",
         help="Also write a Markdown review queue alongside the JSON",
     )
     p_fd.set_defaults(func=_cmd_fork_delta)
@@ -6623,7 +6817,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help="Skip the circom/snarkjs toolchain (forces the degraded path)",
     )
     p_zk.add_argument(
-        "--markdown", action="store_true",
+        "--markdown", dest="markdown_local", action="store_true",
         help="Also write a Markdown summary alongside the JSON",
     )
     p_zk.set_defaults(func=_cmd_zk_provenance)
@@ -6659,7 +6853,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_rd.add_argument(
-        "--markdown", action="store_true",
+        "--markdown", dest="markdown_local", action="store_true",
         help="Also write a Markdown delta summary alongside the JSON",
     )
     p_rd.set_defaults(func=_cmd_reaudit_delta)
@@ -6923,6 +7117,38 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_stv.set_defaults(func=_cmd_storage_layout_viz)
 
+    # ── 1.7.2 ext storage-layout-diff ──────────────────────────────────
+    # A real subcommand, not an alias of storage-layout-viz: that command
+    # *visualizes* one layout, this one *diffs* two for upgrade safety. The
+    # MCP tool shipped without it, so `storage-layout-diff.json` could never be
+    # produced by a CLI-driven audit of an upgradeable target. (#2725)
+    p_sld = sub.add_parser(
+        "storage-layout-diff",
+        aliases=["sld"],
+        help="Phase 1.7.2 ext — diff two storage layouts for upgrade safety "
+             "→ storage-layout-diff.json",
+    )
+    p_sld.add_argument("repo", type=Path, help="Path to the target repository")
+    p_sld.add_argument(
+        "base_layout", type=Path,
+        help="JSON from `forge inspect <Contract> storageLayout` at the base rev",
+    )
+    p_sld.add_argument(
+        "head_layout", type=Path,
+        help="The same, at the head (upgrade candidate) revision",
+    )
+    p_sld.add_argument("--base-commit", default="", dest="base_commit")
+    p_sld.add_argument("--head-commit", default="", dest="head_commit")
+    p_sld.add_argument(
+        "--markdown", dest="markdown_local", action="store_true",
+        help="Also write a Markdown summary alongside the JSON",
+    )
+    p_sld.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_sld.set_defaults(func=_cmd_storage_layout_diff)
+
     # ── 1.7.3 bytecode-arch-viz ────────────────────────────────────────
     p_bav = sub.add_parser(
         "bytecode-arch-viz",
@@ -7074,7 +7300,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_as.add_argument("--threat-model", type=Path, default=None, dest="threat_model",
                       help="Path to threat-model.json (default: <output>/p2_threat_modeling)")
     p_as.add_argument(
-        "--markdown", action="store_true", help="Also write a Markdown sibling")
+        "--markdown", dest="markdown_local", action="store_true", help="Also write a Markdown sibling")
     p_as.add_argument(
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
@@ -7154,7 +7380,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_cl.add_argument(
-        "--markdown", action="store_true",
+        "--markdown", dest="markdown_local", action="store_true",
         help="Also write a Markdown checklist alongside the JSON",
     )
     p_cl.set_defaults(func=_cmd_checklist)
@@ -7235,7 +7461,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_ep.add_argument("repo", type=Path, help="Path to the target repository")
     p_ep.add_argument("--fingerprint", type=Path, default=None)
     p_ep.add_argument("--skip-tools", action="store_true", dest="skip_tools")
-    p_ep.add_argument("--markdown", action="store_true")
+    p_ep.add_argument("--markdown", dest="markdown_local", action="store_true")
     p_ep.add_argument(
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
@@ -7253,7 +7479,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_mc.add_argument("--code-scan", type=Path, default=None, dest="code_scan")
     p_mc.add_argument("--fingerprint", type=Path, default=None)
     p_mc.add_argument("--skip-tools", action="store_true", dest="skip_tools")
-    p_mc.add_argument("--markdown", action="store_true")
+    p_mc.add_argument("--markdown", dest="markdown_local", action="store_true")
     p_mc.add_argument(
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
@@ -7271,7 +7497,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_xi.add_argument(
         "--deployment-set", type=Path, default=None, dest="deployment_set",
     )
-    p_xi.add_argument("--markdown", action="store_true")
+    p_xi.add_argument("--markdown", dest="markdown_local", action="store_true")
     p_xi.add_argument(
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
@@ -7836,7 +8062,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         "--derivation", type=Path, default=None,
         help="Path to invariant-derivation.json (default: <output>/p5_dynamic_analysis)")
     p_id.add_argument(
-        "--markdown", action="store_true", help="Also write a Markdown sibling")
+        "--markdown", dest="markdown_local", action="store_true", help="Also write a Markdown sibling")
     p_id.add_argument(
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
@@ -7874,7 +8100,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         "--skip-tools", action="store_true", dest="skip_tools",
         help="Do not write the .t.sol scaffold to disk",
     )
-    p_2ih.add_argument("--markdown", action="store_true")
+    p_2ih.add_argument("--markdown", dest="markdown_local", action="store_true")
     p_2ih.add_argument(
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
@@ -7991,7 +8217,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help="Do not invoke a mutation engine; emit the static plan only",
     )
     p_mt.add_argument(
-        "--markdown", action="store_true", help="Also write a Markdown sibling",
+        "--markdown", dest="markdown_local", action="store_true", help="Also write a Markdown sibling",
     )
     p_mt.add_argument(
         "--output-dir", type=Path, default=None,
@@ -8022,7 +8248,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help="Do not invoke forge; emit the static hotspot plan + harness only",
     )
     p_gdt.add_argument(
-        "--markdown", action="store_true", help="Also write a Markdown sibling",
+        "--markdown", dest="markdown_local", action="store_true", help="Also write a Markdown sibling",
     )
     p_gdt.add_argument(
         "--output-dir", type=Path, default=None,
@@ -8043,7 +8269,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
              "securityBudgetRatio, rewardIntensity, reflexivity, nActors)",
     )
     p_is.add_argument(
-        "--markdown", action="store_true", help="Also write a Markdown sibling",
+        "--markdown", dest="markdown_local", action="store_true", help="Also write a Markdown sibling",
     )
     p_is.add_argument(
         "--output-dir", type=Path, default=None,
@@ -8077,7 +8303,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         "--skip-tools", action="store_true",
         help="Do not invoke forge; emit the scenario plan + harness only",
     )
-    p_ft.add_argument("--markdown", action="store_true", help="Also write a Markdown sibling")
+    p_ft.add_argument("--markdown", dest="markdown_local", action="store_true", help="Also write a Markdown sibling")
     p_ft.add_argument(
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
@@ -8204,7 +8430,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help="PoC scaffold framework (default: foundry)",
     )
     p_xc.add_argument(
-        "--markdown", action="store_true", help="Also write a Markdown sibling",
+        "--markdown", dest="markdown_local", action="store_true", help="Also write a Markdown sibling",
     )
     p_xc.add_argument(
         "--output-dir", type=Path, default=None,
@@ -8227,7 +8453,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         "--max-steps", type=int, default=6, dest="max_steps",
         help="Maximum chain length to search (default: 6)")
     p_oxc.add_argument(
-        "--markdown", action="store_true", help="Also write a Markdown sibling")
+        "--markdown", dest="markdown_local", action="store_true", help="Also write a Markdown sibling")
     p_oxc.add_argument(
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
@@ -8261,7 +8487,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help="Skip external tools (cast) — force offline parametric estimates",
     )
     p_pl.add_argument(
-        "--markdown", action="store_true", help="Also write a Markdown sibling",
+        "--markdown", dest="markdown_local", action="store_true", help="Also write a Markdown sibling",
     )
     p_pl.add_argument(
         "--output-dir", type=Path, default=None,
@@ -8285,7 +8511,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help="Attacker capital budget in USD (default 1,000,000); flash-loanable "
              "attacks are exempt")
     p_eo.add_argument(
-        "--markdown", action="store_true", help="Also write a Markdown sibling")
+        "--markdown", dest="markdown_local", action="store_true", help="Also write a Markdown sibling")
     p_eo.add_argument(
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
@@ -8297,7 +8523,10 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     # global CLI<->MCP parity guard added with it.
     p_ercc = sub.add_parser(
         "erc-compliance-diff",
-        aliases=["ercc"],
+        # `erc-compliance` is the spelling docs/phases/p1-fingerprinting.md and
+        # the MCP tool use; without it `audit-core erc-compliance ./target`
+        # died with "invalid choice". (#2725)
+        aliases=["ercc", "erc-compliance"],
         help="Phase 1 ext — ERC compliance matrix (4626 rounding, 2612 replay, "
              "4337 validation, 1155 batch) → erc-compliance.json",
     )
@@ -8305,7 +8534,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_ercc.add_argument("--scope", type=Path, default=None)
     p_ercc.add_argument("--fingerprint", type=Path, default=None)
     p_ercc.add_argument(
-        "--markdown", action="store_true", help="Also write a Markdown sibling",
+        "--markdown", dest="markdown_local", action="store_true", help="Also write a Markdown sibling",
     )
     p_ercc.add_argument(
         "--output-dir", type=Path, default=None,
@@ -8325,7 +8554,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         "--attack-surface", type=Path, default=None, dest="attack_surface",
     )
     p_kem.add_argument(
-        "--markdown", action="store_true", help="Also write a Markdown sibling",
+        "--markdown", dest="markdown_local", action="store_true", help="Also write a Markdown sibling",
     )
     p_kem.add_argument(
         "--output-dir", type=Path, default=None,
@@ -8353,7 +8582,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_em.add_argument("--threat-model", type=Path, default=None, dest="threat_model")
     p_em.add_argument("--scope", type=Path, default=None)
     p_em.add_argument(
-        "--markdown", action="store_true", help="Also write a Markdown sibling",
+        "--markdown", dest="markdown_local", action="store_true", help="Also write a Markdown sibling",
     )
     p_em.add_argument(
         "--output-dir", type=Path, default=None,
@@ -8382,7 +8611,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
              "(pool depth, sink capacity, flash-loan fee; defaults to p0 scope.json)",
     )
     p_ep.add_argument(
-        "--markdown", action="store_true", help="Also write a Markdown sibling",
+        "--markdown", dest="markdown_local", action="store_true", help="Also write a Markdown sibling",
     )
     p_ep.add_argument(
         "--output-dir", type=Path, default=None,
@@ -8404,7 +8633,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_afp.add_argument(
         "--test-results", type=Path, default=None, dest="test_results",
     )
-    p_afp.add_argument("--markdown", action="store_true")
+    p_afp.add_argument("--markdown", dest="markdown_local", action="store_true")
     p_afp.add_argument(
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
@@ -8425,7 +8654,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_afa.add_argument(
         "--validated-findings", type=Path, default=None, dest="validated_findings",
     )
-    p_afa.add_argument("--markdown", action="store_true")
+    p_afa.add_argument("--markdown", dest="markdown_local", action="store_true")
     p_afa.add_argument(
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
@@ -8450,7 +8679,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         "--max-tasks", type=int, default=40, dest="max_tasks",
         help="Cap the number of prepared tasks (default 40)",
     )
-    p_fpp.add_argument("--markdown", action="store_true")
+    p_fpp.add_argument("--markdown", dest="markdown_local", action="store_true")
     p_fpp.add_argument(
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
@@ -8468,7 +8697,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         "--proposals", type=Path, required=True,
         help="JSON file of finding proposals (list of {title, file, line, ...})",
     )
-    p_fpa.add_argument("--markdown", action="store_true")
+    p_fpa.add_argument("--markdown", dest="markdown_local", action="store_true")
     p_fpa.add_argument(
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
@@ -8485,7 +8714,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_sdp.add_argument("--severity-prep", type=Path, default=None, dest="severity_prep")
     p_sdp.add_argument("--severity-calibration", type=Path, default=None,
                        dest="severity_calibration")
-    p_sdp.add_argument("--markdown", action="store_true")
+    p_sdp.add_argument("--markdown", dest="markdown_local", action="store_true")
     p_sdp.add_argument("--output-dir", type=Path, default=None,
                        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})")
     p_sdp.set_defaults(func=_cmd_severity_decisions_prepare)
@@ -8500,7 +8729,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
                        help="JSON file of severity proposals (list of {findingId, finalSeverity, ...})")
     p_sda.add_argument("--triaged-findings", type=Path, default=None,
                        dest="triaged_findings")
-    p_sda.add_argument("--markdown", action="store_true")
+    p_sda.add_argument("--markdown", dest="markdown_local", action="store_true")
     p_sda.add_argument("--output-dir", type=Path, default=None,
                        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})")
     p_sda.set_defaults(func=_cmd_severity_decisions_apply)
@@ -8518,7 +8747,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
                         dest="triaged_findings")
     p_refp.add_argument("--test-results", type=Path, default=None,
                         dest="test_results")
-    p_refp.add_argument("--markdown", action="store_true")
+    p_refp.add_argument("--markdown", dest="markdown_local", action="store_true")
     p_refp.add_argument("--output-dir", type=Path, default=None,
                         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})")
     p_refp.set_defaults(func=_cmd_refutations_prepare)
@@ -8532,7 +8761,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_refa.add_argument("--proposals", type=Path, required=True,
                         help="JSON file of refutation verdicts (list of "
                              "{conclusionId, refuted, rationale, ...})")
-    p_refa.add_argument("--markdown", action="store_true")
+    p_refa.add_argument("--markdown", dest="markdown_local", action="store_true")
     p_refa.add_argument("--output-dir", type=Path, default=None,
                         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})")
     p_refa.set_defaults(func=_cmd_refutations_apply)
@@ -8545,7 +8774,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_rwp.add_argument("repo", type=Path, help="Path to the target repository")
     p_rwp.add_argument("--report-prep", type=Path, default=None, dest="report_prep")
-    p_rwp.add_argument("--markdown", action="store_true")
+    p_rwp.add_argument("--markdown", dest="markdown_local", action="store_true")
     p_rwp.add_argument("--output-dir", type=Path, default=None,
                        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})")
     p_rwp.set_defaults(func=_cmd_report_writeups_prepare)
@@ -8559,7 +8788,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_rwa.add_argument("--proposals", type=Path, required=True,
                        help="JSON file of report writeups (list keyed by finding id / 'summary')")
     p_rwa.add_argument("--report", type=Path, default=None)
-    p_rwa.add_argument("--markdown", action="store_true")
+    p_rwa.add_argument("--markdown", dest="markdown_local", action="store_true")
     p_rwa.add_argument("--output-dir", type=Path, default=None,
                        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})")
     p_rwa.set_defaults(func=_cmd_report_writeups_apply)
@@ -8576,7 +8805,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
                        dest="triaged_findings")
     p_rvp.add_argument("--skip-tools", action="store_true",
                        help="Skip git (offline) — omit fix diffs")
-    p_rvp.add_argument("--markdown", action="store_true")
+    p_rvp.add_argument("--markdown", dest="markdown_local", action="store_true")
     p_rvp.add_argument("--output-dir", type=Path, default=None,
                        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})")
     p_rvp.set_defaults(func=_cmd_rootcause_verdicts_prepare)
@@ -8589,7 +8818,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_rva.add_argument("repo", type=Path, help="Path to the target repository")
     p_rva.add_argument("--proposals", type=Path, required=True,
                        help="JSON file of fix verdicts (list of {findingId, rootCauseVerdict, ...})")
-    p_rva.add_argument("--markdown", action="store_true")
+    p_rva.add_argument("--markdown", dest="markdown_local", action="store_true")
     p_rva.add_argument("--output-dir", type=Path, default=None,
                        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})")
     p_rva.set_defaults(func=_cmd_rootcause_verdicts_apply)
@@ -8705,7 +8934,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
              "then today.",
     )
     p_rep.add_argument(
-        "--markdown", action="store_true", help="Also write a Markdown sibling",
+        "--markdown", dest="markdown_local", action="store_true", help="Also write a Markdown sibling",
     )
     p_rep.add_argument(
         "--output-dir", type=Path, default=None,
@@ -8732,7 +8961,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_covd.add_argument(
-        "--markdown", action="store_true",
+        "--markdown", dest="markdown_local", action="store_true",
         help="Also write a coverage.md sibling rendering the matrix",
     )
     p_covd.set_defaults(func=_cmd_coverage)
@@ -8822,7 +9051,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help="Days from delivery to fix deployment (default: 30)",
     )
     p_disc.add_argument(
-        "--markdown", action="store_true", help="Also write a Markdown sibling",
+        "--markdown", dest="markdown_local", action="store_true", help="Also write a Markdown sibling",
     )
     p_disc.add_argument(
         "--output-dir", type=Path, default=None,
@@ -8857,7 +9086,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_ssw.add_argument("repo", type=Path, help="Path to the target repository")
     p_ssw.add_argument("--scope", type=Path, default=None)
     p_ssw.add_argument("--skip-tools", action="store_true", dest="skip_tools")
-    p_ssw.add_argument("--markdown", action="store_true")
+    p_ssw.add_argument("--markdown", dest="markdown_local", action="store_true")
     p_ssw.add_argument(
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
@@ -8901,7 +9130,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_ac.add_argument("--attack-surface", type=Path, default=None, dest="attack_surface")
     p_ac.add_argument("--threat-model", type=Path, default=None, dest="threat_model")
     p_ac.add_argument(
-        "--markdown", action="store_true", help="Also write a Markdown sibling",
+        "--markdown", dest="markdown_local", action="store_true", help="Also write a Markdown sibling",
     )
     p_ac.add_argument(
         "--output-dir", type=Path, default=None,
@@ -8917,7 +9146,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_lcr.add_argument("repo", type=Path, help="Path to the target repository")
     p_lcr.add_argument("--attack-surface", type=Path, default=None, dest="attack_surface")
-    p_lcr.add_argument("--markdown", action="store_true", help="Also write a Markdown sibling")
+    p_lcr.add_argument("--markdown", dest="markdown_local", action="store_true", help="Also write a Markdown sibling")
     p_lcr.add_argument(
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
@@ -8934,7 +9163,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_blr.add_argument("repo", type=Path, help="Path to the target repository")
     p_blr.add_argument("--invariants", type=Path, default=None)
     p_blr.add_argument("--recon", type=Path, default=None)
-    p_blr.add_argument("--markdown", action="store_true", help="Also write a Markdown sibling")
+    p_blr.add_argument("--markdown", dest="markdown_local", action="store_true", help="Also write a Markdown sibling")
     p_blr.add_argument(
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
@@ -9056,7 +9285,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     # renderer — was unreachable from the CLI and the documented .md sibling
     # could never be produced. (#2235)
     p_rc.add_argument(
-        "--markdown", action="store_true",
+        "--markdown", dest="markdown_local", action="store_true",
         help="Also write a Markdown sibling",
     )
     p_rc.add_argument(
@@ -9170,7 +9399,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     # renderer — was unreachable from the CLI and the documented .md sibling
     # could never be produced. (#2235)
     p_rr.add_argument(
-        "--markdown", action="store_true",
+        "--markdown", dest="markdown_local", action="store_true",
         help="Also write a Markdown sibling",
     )
     p_rr.add_argument(
@@ -9203,7 +9432,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     # — was unreachable from the CLI and the documented .md sibling could never
     # be produced. (#2235)
     p_rf.add_argument(
-        "--markdown", action="store_true",
+        "--markdown", dest="markdown_local", action="store_true",
         help="Also write a Markdown sibling",
     )
     p_rf.add_argument(
@@ -9329,6 +9558,16 @@ def main() -> None:
                     action.default = Path(cfg_output)
 
     args = parser.parse_args()
+    # Reconcile the global `--markdown` with the subcommand-local one. The
+    # subparsers that redeclare the flag used to share its dest, and argparse's
+    # `_SubParsersAction` parses the subcommand into a fresh namespace and
+    # copies every attribute back — so the subparser's `store_true` default
+    # (False) silently overwrote a True set before the subcommand. On exactly
+    # those commands `audit-core --markdown fork-delta ./t` wrote no .md while
+    # `audit-core --markdown surface-scan ./t` did, making the global flag's
+    # help text false. Either spelling now enables it. (#2981)
+    if getattr(args, "markdown_local", False):
+        args.markdown = True
     args.func(args)
 
 

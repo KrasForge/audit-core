@@ -25,8 +25,27 @@ def changed_files(repo: Path, since: str, until: str | None = None) -> list[str]
     ref = f"{since}..{until}" if until else since
     result = run(["git", "diff", "--name-only", ref], cwd=repo)
     if result.returncode != 0:
-        return []
+        raise UnresolvableRef(ref, (result.stderr or "").strip())
     return [line.strip() for line in result.stdout.splitlines() if line.strip()]
+
+
+class UnresolvableRef(RuntimeError):
+    """git could not resolve the diff ref.
+
+    "No files changed" and "that ref does not exist" are different facts, and
+    collapsing them to ``[]`` made `scope-recon --since <typo>` narrow the
+    in-scope set to nothing, write a valid-looking scope.json with
+    ``inScope: []`` and exit 0 — a silent clean verdict over an empty audit.
+    Callers decide how loudly to fail; nothing here crashes a phase that did not
+    ask for a diff. (#2904)
+    """
+
+    def __init__(self, ref: str, detail: str = "") -> None:
+        self.ref = ref
+        self.detail = detail
+        super().__init__(
+            f"git could not resolve {ref!r}" + (f": {detail}" if detail else "")
+        )
 
 
 def _is_solidity(path: str) -> bool:

@@ -482,6 +482,37 @@ async def engagement_terms(
 
 
 @mcp.tool()
+async def build_targets(
+    repo: str,
+    scopes: list[str] | None = None,
+    engagement: dict | None = None,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 0M — Fold per-target scope.json files into one roll-up → targets.json.
+
+    *scopes* lists each target's ``scope.json`` path (absolute, or relative to
+    *repo*); it defaults to the single ``scope.json`` in the p0 output dir — a
+    one-target engagement. *engagement* optionally overrides the engagement
+    metadata, which is otherwise inherited from the first target's block.
+    """
+    # Registered as a CLI subcommand (`targets` / `multi-target`) but with no
+    # MCP tool, so `targets.json` was unreachable from the agent-facing surface —
+    # a violation of the CLI<->MCP parity invariant with nothing exempting it.
+    # (#2616)
+    from audit_core.phases.p0_scoping.multi_target import build_targets as _build
+
+    r, o = _resolve(repo, output_dir)
+    p0 = o / "p0_scoping"
+    paths = [Path(s) if Path(s).is_absolute() else r / s for s in (scopes or [])]
+    if not paths:
+        paths = [p0 / "scope.json"]
+    loaded = [d for d in (_load_json_file(p) for p in paths) if d]
+    result = _build(loaded, engagement=engagement or None)
+    return await _write_and_return(p0 / "targets.json", result.to_dict(), ctx)
+
+
+@mcp.tool()
 async def intake(
     repo: str,
     output_dir: str | None = None,
@@ -547,7 +578,13 @@ async def skeleton(
     from audit_core.phases.p1_fingerprinting.skeleton import run_skeleton
 
     r, o = _resolve(repo, output_dir)
-    data = run_skeleton(r)
+    # Honour the engagement scope: `run_skeleton`'s inScope/outOfScope filtering
+    # was dead code because neither entry point passed a scope, so the agent —
+    # which CLAUDE.md tells to read the skeleton first and pick review targets
+    # from it — was handed out-of-scope contracts to spend budget on. (#2982)
+    scope = _load_json_file(o / "p0_scoping" / "scope.json") or _load_json_file(
+        r / "scope.json")
+    data = run_skeleton(r, scope=scope or None)
     return await _write_and_return(o / "p1_fingerprinting" / "skeleton.json", data, ctx)
 
 
@@ -566,7 +603,13 @@ async def surface_scan(
     scope = _upstream(o, "p0_scoping", "scope.json")
     env = _upstream(o, "p1_fingerprinting", "environment.json")
     result = run_surface_scan(r, scope, env, output_dir=p1, skip_tools=skip_tools)
-    return await _write_and_return(p1 / "fingerprint.json", result.to_dict(), ctx)
+    # Same lost-update guard as the CLI: `to_dict()` re-emits the keys other p1
+    # tools merge in as populated empty defaults, so a re-run (or the documented
+    # parallel fan-out) zeroed a recorded testScan / dependency set. (#2641)
+    from audit_core.cli import _merge_fingerprint
+    fp_path = p1 / "fingerprint.json"
+    return await _write_and_return(
+        fp_path, _merge_fingerprint(fp_path, result.to_dict()), ctx)
 
 
 @mcp.tool()
@@ -1985,6 +2028,174 @@ async def standard_static_analyzers(
     await _write_and_return(p3 / "visualizations.json", viz.to_dict(), ctx)
 
     return await _write_and_return(p3 / "static-analysis.json", result.to_dict(), ctx)
+
+
+# ── individually-addressable Phase-3 sub-steps ──────────────────────────────
+#
+# `standard_static_analyzers` runs 3.1.1–3.1.4 as one composite and
+# `triage_workflow` runs 3.2.x, which is the right default. But each sub-step is
+# a CLI subcommand in its own right, and the parity guard only ever checked
+# MCP → CLI, so these six were reachable from the CLI and invisible to the
+# agent — no way to re-run just the bytecode pass, or just the FP
+# classification, after fixing its input. (#2616)
+
+
+def _merge_static_analysis(existing: dict, fresh: dict) -> dict:
+    """Fold a producer's runs/notes into an existing static-analysis.json."""
+    merged = dict(existing) if isinstance(existing, dict) else {}
+    merged["runs"] = (merged.get("runs") or []) + (fresh.get("runs") or [])
+    note = fresh.get("notes") or ""
+    if note:
+        prev = merged.get("notes") or ""
+        merged["notes"] = f"{prev}; {note}".strip("; ") if prev else note
+    return merged
+
+
+@mcp.tool()
+async def custom_pattern_matching(
+    repo: str,
+    output_dir: str | None = None,
+    skip_tools: bool = False,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 3.1.2 — Custom pattern matching (Semgrep categories, CodeQL, custom
+    Slither detectors) folded into static-analysis.json."""
+    from audit_core.phases.p3_automated_triage.custom_pattern_matching import (
+        run_custom_pattern_matching,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p3 = o / "p3_automated_triage"
+    result = run_custom_pattern_matching(
+        r,
+        _upstream(o, "p1_fingerprinting", "fingerprint.json"),
+        _upstream(o, "p1_fingerprinting", "attack-surface.json"),
+        _upstream(o, "p2_threat_modeling", "threat-model.json"),
+        output_dir=p3, skip_tools=skip_tools,
+    )
+    sa = p3 / "static-analysis.json"
+    return await _write_and_return(
+        sa, _merge_static_analysis(_load_json_file(sa), result.to_dict()), ctx)
+
+
+@mcp.tool()
+async def bytecode_evm_analysis(
+    repo: str,
+    output_dir: str | None = None,
+    skip_tools: bool = False,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 3.1.3 — Bytecode / EVM analysis (Heimdall, Mythril bytecode,
+    Panoramix) folded into static-analysis.json."""
+    from audit_core.phases.p3_automated_triage.bytecode_evm_analysis import (
+        run_bytecode_evm_analysis,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p3 = o / "p3_automated_triage"
+    result = run_bytecode_evm_analysis(
+        r,
+        _upstream(o, "p0_scoping", "scope.json"),
+        _upstream(o, "p1_fingerprinting", "fingerprint.json"),
+        _upstream(o, "p1_fingerprinting", "attack-surface.json"),
+        output_dir=p3, skip_tools=skip_tools,
+    )
+    sa = p3 / "static-analysis.json"
+    return await _write_and_return(
+        sa, _merge_static_analysis(_load_json_file(sa), result.to_dict()), ctx)
+
+
+@mcp.tool()
+async def viz_arch_extraction(
+    repo: str,
+    output_dir: str | None = None,
+    skip_tools: bool = False,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 3.1.4 — Visualization & architecture extraction → visualizations.json."""
+    from audit_core.phases.p3_automated_triage.viz_arch_extraction import (
+        run_viz_arch_extraction,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p3 = o / "p3_automated_triage"
+    existing = (_upstream(o, "p1_fingerprinting", "visualizations.json")
+                or _upstream(o, "p3_automated_triage", "visualizations.json"))
+    result = run_viz_arch_extraction(
+        r, _upstream(o, "p0_scoping", "scope.json"), existing,
+        output_dir=p3, skip_tools=skip_tools,
+    )
+    return await _write_and_return(
+        p3 / "visualizations.json", result.to_dict(), ctx)
+
+
+@mcp.tool()
+async def cross_referencing(
+    repo: str,
+    output_dir: str | None = None,
+    skip_tools: bool = False,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 3.2.2 — Cross-reference triaged findings against the threat model →
+    enriched triage.json."""
+    from audit_core.phases.p3_automated_triage.cross_referencing import (
+        run_cross_referencing,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p3 = o / "p3_automated_triage"
+    result = run_cross_referencing(
+        _upstream(o, "p3_automated_triage", "triage.json"),
+        _upstream(o, "p2_threat_modeling", "threat-model.json"),
+        _upstream(o, "p1_fingerprinting", "attack-surface.json"),
+        _upstream(o, "p1_fingerprinting", "fingerprint.json"),
+        repo=r,
+        recon=_upstream(o, "p1_fingerprinting", "recon.json"),
+        invariants=_upstream(o, "p2_threat_modeling", "invariants.json"),
+        output_dir=p3, skip_tools=skip_tools,
+    )
+    return await _write_and_return(p3 / "triage.json", result.to_dict(), ctx)
+
+
+@mcp.tool()
+async def fp_classification(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 3.2.3 — False-positive classification → enriched triage.json."""
+    from audit_core.phases.p3_automated_triage.fp_classification import (
+        run_fp_classification,
+    )
+
+    _r, o = _resolve(repo, output_dir)
+    p3 = o / "p3_automated_triage"
+    result = run_fp_classification(
+        _upstream(o, "p3_automated_triage", "triage.json"),
+        _upstream(o, "p1_fingerprinting", "fingerprint.json"),
+        _upstream(o, "p1_fingerprinting", "actors.json"),
+        threat_model=_upstream(o, "p2_threat_modeling", "threat-model.json"),
+        output_dir=p3,
+    )
+    return await _write_and_return(p3 / "triage.json", result.to_dict(), ctx)
+
+
+@mcp.tool()
+async def triage_output(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 3.2.4 — Final triage output: the risk-ordered manual-review queue."""
+    from audit_core.phases.p3_automated_triage.triage_output import (
+        run_triage_output,
+    )
+
+    _r, o = _resolve(repo, output_dir)
+    p3 = o / "p3_automated_triage"
+    result = run_triage_output(
+        _upstream(o, "p3_automated_triage", "triage.json"), output_dir=p3)
+    return await _write_and_return(p3 / "triage.json", result.to_dict(), ctx)
 
 
 # ── uniform Phase-3.1 scan producers (table-driven) ─────────────────────────
@@ -4779,7 +4990,7 @@ async def reaudit_delta(
     defaults to the output dir. When ``since`` is given, the changed ``.sol``
     files (and their caller closure) record what the incremental run covered.
     """
-    from audit_core.gitdiff import changed_files
+    from audit_core.gitdiff import UnresolvableRef, changed_files
     from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
     from audit_core.reaudit_delta import run_reaudit_delta
 
@@ -4791,9 +5002,13 @@ async def reaudit_delta(
     changed: list[str] = []
     sources: dict[str, str] | None = None
     if since:
-        changed = [
-            p for p in changed_files(r, since, until) if p.endswith(".sol")
-        ]
+        # A bad ref is an error, not "nothing changed". (#2904)
+        try:
+            changed = [
+                p for p in changed_files(r, since, until) if p.endswith(".sol")
+            ]
+        except UnresolvableRef as exc:
+            return {"error": f"since: {exc}"}
         sources = dict(gather_sources(r))
 
     artefact = run_reaudit_delta(

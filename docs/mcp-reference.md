@@ -28,7 +28,7 @@ the external data-source servers, pre-gating) are covered in
 
 ## Managing the surface
 
-212 tools is far more than any one phase needs. Three controls keep an
+219 tools is far more than any one phase needs. Three controls keep an
 agent-driven, multi-phase run lean; they are the token-economy rationale for the
 whole surface and are documented in full in the [tool surface](tool-surface.md).
 
@@ -134,6 +134,7 @@ Cross-phase utilities that survive every `set_phase`.
 | `deployment_set` | 0.6 — Enumerate proxies, factories, and instances → `deployment-set.json` |
 | `sbom` | 0.7 — Lockfile & remapping ingestion → `sbom.json` |
 | `engagement_terms` | 0.8 — Rules-of-engagement capture + RoE gate → `engagement-terms.json` |
+| `build_targets` | 0M — Fold per-target `scope.json` files into a roll-up → `targets.json` |
 | `intake` | 0.9 — Kickoff questionnaire + documentation-readiness gate → `intake.json` |
 | `scope_conflicts` | 0B — Semi-automated scope reconciliation: out-of-scope conflicts, dependency scope |
 | `scope_signoff` | 0C — Client scope sign-off: agreed in-scope set, out-of-scope acknowledgements |
@@ -212,9 +213,15 @@ the four `p3-scan:*` sub-groups below.
 | Tool | What it does |
 |---|---|
 | `standard_static_analyzers` | 3.1 — Standard analyzers + custom patterns + bytecode + visualization |
+| `custom_pattern_matching` | 3.1.2 — Custom pattern matching (Semgrep categories, CodeQL, custom Slither) |
+| `bytecode_evm_analysis` | 3.1.3 — Bytecode / EVM analysis (Heimdall, Mythril bytecode, Panoramix) |
+| `viz_arch_extraction` | 3.1.4 — Visualization & architecture extraction → `visualizations.json` |
 | `reentrancy` | 3.1.4 — Read-only and cross-function reentrancy |
 | `scan_all` | 3.1.26 — Run every source-level detector pass and merge into `static-analysis.json` |
 | `triage_workflow` | 3.2 — Full triage pipeline: workflow → cross-ref → FP classification → output |
+| `cross_referencing` | 3.2.2 — Cross-reference findings against the threat model → enriched `triage.json` |
+| `fp_classification` | 3.2.3 — False-positive classification → enriched `triage.json` |
+| `triage_output` | 3.2.4 — Final risk-ordered manual-review queue → `triage.json` |
 | `correlate` | 3 — Declarative triage promotion: correlate findings ⋈ threat model (promote/needs-review/blocked with provenance) → `correlation.json` |
 | `taint_scan` | 3 — Inter-procedural taint (source→sink) over Slither data-dependency IR → `taint.json` |
 | `known_exploit_matching` | 3.2 ext — Match pipeline artifacts against known historical DeFi exploits |
@@ -388,7 +395,7 @@ call the same orchestrator function, so a result is identical whichever way you
 drive it. The two surfaces are held in lockstep by parity guard tests that
 recompute both registries and fail CI if a `*_scan` MCP tool lacks its `*-scan`
 CLI subcommand (or vice versa), and by the count guards that pin the
-`212 MCP tools` / `217 CLI subcommands` headline numbers. See the
+`219 MCP tools` / `218 CLI subcommands` headline numbers. See the
 [CLI reference](cli-reference.md) for the subcommand twins and their flags, and
 the [tool surface](tool-surface.md) for the registration tables behind the
 guarantee.

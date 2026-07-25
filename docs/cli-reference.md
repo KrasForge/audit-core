@@ -1,6 +1,6 @@
 # CLI reference
 
-The complete `audit-core` command surface — **370 subcommands** (217 core +
+The complete `audit-core` command surface — **371 subcommands** (218 core +
 153 ecosystem-pack). This is the exhaustive lookup companion to the
 [tool surface](tool-surface.md) overview; for what each phase *does* see
 [phases](phases.md), for the source-level detectors see [detectors](detectors.md),
@@ -70,7 +70,7 @@ parallel skins over the same phase modules — a result is identical whichever w
 you drive it. Two guard tests
 (`tests/test_cli_mcp_scan_parity.py`, `tests/test_readme_counts.py`) recompute
 both surfaces from the live registries and fail CI if they drift. The MCP surface
-is **212 tools**; the extra CLI subcommands are the ecosystem-pack commands, which
+is **219 tools**; the extra CLI subcommands are the ecosystem-pack commands, which
 are CLI-only (their sole MCP entry point is `pack_bridge`). See the
 [tool surface](tool-surface.md) for the full parity story.
 
@@ -127,9 +127,10 @@ architecture, lineage — plus the signature-level `skeleton`. See
 | `doc-recon` | `recon` | Documentation & ecosystem recon → `recon.json` |
 | `source-level-arch-viz` | `slv`, `source-level-viz` | Source-level architecture visualization → `visualizations.json` |
 | `storage-layout-viz` | `stv` | Storage layout visualization → `visualizations.json` |
+| `storage-layout-diff` | `sld` | Diff two storage layouts for upgrade safety → `storage-layout-diff.json` |
 | `bytecode-arch-viz` | `bav` | Bytecode-side architecture visualization → `visualizations.json` |
 | `graph-analysis` | `ga` | Parse graph artifacts, extract structural facts → `graph-analysis.json` |
-| `erc-compliance-diff` | `ercc` | ERC compliance matrix (4626 rounding, 2612 replay, 4337 validation, 1155 batch) → `erc-compliance.json` |
+| `erc-compliance-diff` | `ercc`, `erc-compliance` | ERC compliance matrix (4626 rounding, 2612 replay, 4337 validation, 1155 batch) → `erc-compliance.json` |
 | `read-only-reentrancy` | `ror` | Read-only reentrancy surface map → `read-only-reentrancy.json` |
 | `composability-scan` | `composability` | Aggregate all composability detectors → `composability.json` |
 | `return-value-assumptions` | `rva` | External-call return-value handling → `composability-assumptions.json` |

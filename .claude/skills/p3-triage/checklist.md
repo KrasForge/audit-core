@@ -6,7 +6,7 @@ Call `set_phase("p3")` first. **Run every tool below whose precondition the targ
 
 > **p3 is the one fat phase.** `scan_all` runs *every* `*_scan` detector in one shot — across the **core** scanners below **and** the three specialized subphase skills (`p3-triage-erc`, `p3-triage-aa`, `p3-triage-crypto`). **Default to `scan_all`.** This checklist lists the orchestration tools + the `p3-scan:core` detectors; the specialized domains are gated into `p3-scan:{erc,aa,crypto}` and detailed in their subphase skills. Drop into a single group only for a targeted re-run.
 
-## MCP tools (44)
+## MCP tools (50)
 
 - [ ] `access_scan` — Phase 3.1.9 — Access control (unprotected init, tx.origin auth, unguarded setters).
 - [ ] `accrual_scan` — Phase 3.1.53 — Stale reward/interest accumulator ("sync before mutate"). Fingerprint-gated to files that define both an accumulator and a sync routine: flags a stake/deposit/withdraw/unstake (MasterChef accRewardPerShare / Synthetix rewardPerTokenStored) or borrow/repay/redeem/liquidate (Compound-fork borrowIndex / exchangeRateStored) path that mutates balances without an updatePool/updateReward/accrueInterest modifier or a sync call before the mutation, so rewards/debt price against a stale accumulator. emergencyWithdraw and sync-first paths are silent.
@@ -14,16 +14,20 @@ Call `set_phase("p3")` first. **Run every tool below whose precondition the targ
 - [ ] `array_length_scan` — Phase 3.1.55 — Parallel-array length mismatch. Flags a function that iterates two or more co-indexed dynamic-array arguments (a[i], b[i]) in a loop with no length-equality check, so a caller passing arrays of different lengths reverts the batch partway (griefing) or, under unchecked indexing, pairs mismatched elements. Generalises nft_scan's ERC-1155-specific check to airdrop / batch-transfer / governance-execute entry points; the ERC-1155 *batch* ids/amounts case is left to nft_scan.
 - [ ] `balance_scan` — Phase 3.1.28 — Balance assumption / forced ether (self-balance accounting, strict balance equality).
 - [ ] `bridge_scan` — Phase 3.1.17 — Cross-chain / bridge safety (untrusted remote, blocking receive).
+- [ ] `bytecode_evm_analysis` — Phase 3.1.3 — Bytecode / EVM analysis (Heimdall, Mythril bytecode,
 - [ ] `callback_auth_scan` — Phase 3.1.54 — Receiver-side flash-loan / DEX pool callback authentication. Fingerprint-gated to files that define one of the distinctive callback functions by name (ERC-3156 onFlashLoan, Aave executeOperation, Balancer/Morpho receiveFlashLoan/onMorphoFlashLoan, Uniswap V2/V3 swap/mint/flash callbacks): flags a callback that never verifies msg.sender is the lender/pool (no msg.sender comparison, caller-authority modifier or CallbackValidation.verifyCallback), so anyone can call it directly with forged arguments (unauthenticated-callback); and an onFlashLoan/executeOperation that authenticates the caller but never binds initiator == address(this), so the loan is attacker-initiatable (unverified-flashloan-initiator). Receiver-side twin of hook_scan's V4 unlockCallback check.
 - [ ] `codeless_call_scan` — Phase 3.1.57 — Call to a codeless address ("phantom function"). Flags a low-level call/staticcall that encodes a function invocation and checks its success bool but never verifies the target has code; a call to an EOA / not-yet-deployed / post-selfdestruct address returns success=true with empty returndata, so the require passes against a silent no-op. Distinct from lowlevel_scan (which flags unchecked returns); targets that are address(this) / immutable / newly-constructed, or guarded by a code.length / isContract / Address helper check, are excluded.
 - [ ] `context_hazard_scan` — Phase 3.1.34 — Latent context hazards (immutable in upgradeable, tx.gasprice-dependent logic).
 - [ ] `correlate` — Phase 3 — Correlate static-analysis findings against the threat model, declaratively.
 - [ ] `coverage_analysis` — Phase 3.3 — Coverage analysis: line/branch/function coverage gaps.
+- [ ] `cross_referencing` — Phase 3.2.2 — Cross-reference triaged findings against the threat model →
+- [ ] `custom_pattern_matching` — Phase 3.1.2 — Custom pattern matching (Semgrep categories, CodeQL, custom
 - [ ] `detector_benchmark` — Phase 3.4 — Precision / recall of every source-level detector over the built-in labeled corpus.
 - [ ] `dos_scan` — Phase 3.1.11 — Denial of service (unbounded state-array loops, calls in loops).
 - [ ] `emergency_scan` — Phase 3.1.21 — Emergency stop / pausability (pause without unpause, unprotected pause).
 - [ ] `encoding_scan` — Phase 3.1.25 — Encoding / assembly safety (encodePacked collision, code-size EOA gate).
 - [ ] `ethvalue_scan` — Phase 3.1.23 — ETH value accounting (msg.value in loop, locked ether).
+- [ ] `fp_classification` — Phase 3.2.3 — False-positive classification → enriched triage.json.
 - [ ] `gas_scan` — Phase 3.1.18 — Gas / griefing depth (fixed-gas stipend sends, unbounded returndata).
 - [ ] `gasparam_scan` — Phase 3.1.29 — Gas parameter / gas dependence (hardcoded call gas, gasleft branch).
 - [ ] `governance_scan` — Phase 3.1.16 — Governance / flash-loan (live-balance voting, double execution).
@@ -48,9 +52,11 @@ Call `set_phase("p3")` first. **Run every tool below whose precondition the targ
 - [ ] `storage_scan` — Phase 3.1.24 — Storage / memory safety (delete-mapping no-op, uninitialized pointer).
 - [ ] `stuck_value_scan` — Phase 3.1.58 — Value sink with no drain: value-holding storage credited but with no reachable outflow (no decrement/reset/delete/transfer), so recoverable value is permanently locked. Negative-space bug — the defect is the ABSENT withdrawal. Emitted low-confidence (confirm recoverability vs intentional burn).
 - [ ] `taint_scan` — Phase 3 — Inter-procedural taint (source→sink) over Slither data-dependency IR.
+- [ ] `triage_output` — Phase 3.2.4 — Final triage output: the risk-ordered manual-review queue.
 - [ ] `triage_workflow` — Phase 3.2 — Full triage pipeline: workflow → cross-ref → FP classification → output.
 - [ ] `unicode_scan` — Phase 3.1.30 — Unicode source safety (Trojan Source bidi controls, invisible characters).
 - [ ] `validation_scan` — Phase 3.1.19 — Input validation (missing zero-address checks, unbounded approvals).
+- [ ] `viz_arch_extraction` — Phase 3.1.4 — Visualization & architecture extraction → visualizations.json.
 - [ ] `vrf_scan` — Phase 3.1.14a — Chainlink VRF integration misuse (unauthenticated fulfillRandomWords callback not gated to the coordinator / not inheriting VRFConsumerBaseV2; requestId not bound to a tracked request).
 
 ## External binaries this phase invokes (24)
