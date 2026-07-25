@@ -797,3 +797,133 @@ def test_interface_inheritance_is_recognised():
     assert _base_names(ierc721) == ["IERC165"]
     conf = build_erc_conformance("ERC-721", ierc721, "IERC721")
     assert conf is not None and conf.conformant is True
+
+
+def test_inflation_mitigation_recognises_screaming_case_and_dead_shares():
+    # `has_virtual_shares` matched only `_decimalsOffset`/`virtualAssets`/
+    # `_initialConvertToShares`, case-sensitively, so a Morpho-style vault
+    # declaring `VIRTUAL_SHARES`/`VIRTUAL_ASSETS` — or one mitigating with dead
+    # shares or a minimum deposit — was told "No inflation attack mitigation
+    # found" at warning/medium despite being mitigated. (#3114)
+    from audit_core.phases.p1_fingerprinting.erc_compliance import (
+        _check_erc4626_rounding,
+    )
+
+    def inflate(src):
+        return [c for c in _check_erc4626_rounding(src, "V")
+                if c.checkId == "ERC4626-INFLATE-01"][0]
+
+    convert = " function convertToShares(uint256 a) public view returns (uint256) {} "
+    mitigated = (
+        "contract Vault is ERC4626 { uint256 internal constant VIRTUAL_SHARES = 1e6;"
+        " uint256 internal constant VIRTUAL_ASSETS = 1;" + convert + "}",
+        "contract Vault { uint8 constant DECIMALS_OFFSET = 6;" + convert + "}",
+        "contract Vault { constructor() { _mint(address(0), 1000); }" + convert + "}",
+        "contract Vault { uint256 constant MIN_INITIAL_DEPOSIT = 1e6;" + convert + "}",
+        # the original OpenZeppelin spelling must keep working
+        "contract Vault { function _decimalsOffset() internal returns (uint8) {}"
+        + convert + "}",
+    )
+    for src in mitigated:
+        check = inflate(src)
+        assert check.status == "pass", src
+        assert check.severity == ""
+
+    # …and a vault with no mitigation at all still warns — widening the
+    # recogniser must not silence the finding it exists to raise.
+    bare = ("contract Vault { function convertToShares(uint256 a) public view"
+            " returns (uint256) { return a * totalSupply / totalAssets; } }")
+    assert inflate(bare).status == "warning"
+    assert inflate(bare).severity == "medium"
+
+
+def test_bundled_interface_does_not_mask_usdt_style_implementation():
+    # `_fn_returns_bool` accepted *any* declaration in the file, so a single-file
+    # source that inlines `interface IERC20 { … returns (bool); }` above a
+    # contract whose `transfer` returns nothing reported all three
+    # ERC20-RETBOOL-* checks as pass and recorded no deviation — suppressing the
+    # exact USDT-style bug the checker exists for, in the flattened layout where
+    # it is most common. (#3119)
+    from audit_core.phases.p1_fingerprinting.erc_compliance import (
+        _check_erc20_conformance,
+        build_erc_conformance,
+    )
+
+    flattened = """
+    interface IERC20 {
+        function transfer(address, uint256) external returns (bool);
+        function approve(address, uint256) external returns (bool);
+        function transferFrom(address, address, uint256) external returns (bool);
+    }
+    contract Tether is IERC20 {
+        function transfer(address to, uint256 v) public { }
+        function approve(address s, uint256 v) public { }
+        function transferFrom(address f, address t, uint256 v) public { }
+    }
+    """
+    by_id = {c.checkId: c for c in _check_erc20_conformance(flattened, "Tether")}
+    for fn in ("TRANSFER", "TRANSFERFROM", "APPROVE"):
+        assert by_id[f"ERC20-RETBOOL-{fn}"].status == "fail"
+    conf = build_erc_conformance("ERC-20", flattened, "Tether")
+    assert conf is not None
+    assert "transfer does not return bool (USDT-style)" in conf.deviations
+
+
+def test_returns_bool_ignores_internal_helpers_and_pure_interfaces():
+    # The per-implementation rule must not invent deviations: an `internal`
+    # same-name helper is not the ERC-20 selector, and a file that only
+    # *declares* the function (the canonical interface, #2805) is still judged
+    # on its declarations. (#3119)
+    from audit_core.phases.p1_fingerprinting.erc_compliance import _fn_returns_bool
+
+    oz = ("contract ERC20 is IERC20 {"
+          " function transfer(address to, uint256 v) public virtual returns (bool)"
+          " { _transfer(msg.sender, to, v); return true; }"
+          " function transfer(address f, address t, uint256 v) internal { } }")
+    assert _fn_returns_bool(oz, "transfer") is True
+
+    iface = "interface IERC20 { function transfer(address, uint256) external returns (bool); }"
+    assert _fn_returns_bool(iface, "transfer") is True
+
+
+def test_test_prefix_does_not_drop_production_contracts(tmp_path):
+    # The filter was `sol.name.startswith("Test")`, a bare name prefix rather
+    # than a test-file convention, so an in-scope `TestnetUSDC.sol` was excluded
+    # from ERC analysis entirely — and silently, since a dropped file never
+    # reached the `scanned N files` count either. (#3121)
+    from audit_core.phases.p1_fingerprinting.erc_compliance import run_erc_compliance
+
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "TestnetUSDC.sol").write_text(
+        "contract TestnetUSDC is IERC20 {"
+        " mapping(address => uint256) public balanceOf;"
+        " uint256 public totalSupply;"
+        " function allowance(address a, address b) public view returns (uint256) {}"
+        " function transfer(address to, uint256 v) public { } }"
+    )
+    # real test conventions are still excluded…
+    (src / "Vault.t.sol").write_text("contract VaultT { }")
+    (src / "VaultTest.sol").write_text("contract VaultTest { }")
+
+    result = run_erc_compliance(tmp_path, {}, {})
+    assert "scanned 1 files" in result.notes
+    # the USDT-style deviation in the production file is now reported…
+    assert any(c.checkId == "ERC20-RETBOOL-TRANSFER" and c.status == "fail"
+               for c in result.checks)
+    # …and the files that *were* dropped are a recorded decision, not silence.
+    assert "2 test/mock/script file(s) excluded" in result.notes
+
+
+def test_all_files_excluded_is_not_reported_as_no_sources(tmp_path):
+    # "no Solidity source files found" read as a clean, empty target even when
+    # every file was excluded by the test filter — empty must never read as
+    # clean. (#3121)
+    from audit_core.phases.p1_fingerprinting.erc_compliance import run_erc_compliance
+
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "Vault.t.sol").write_text("contract VaultT { }")
+
+    result = run_erc_compliance(tmp_path, {}, {})
+    assert "1 test/mock/script file(s) excluded" in result.notes

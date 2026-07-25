@@ -2016,12 +2016,18 @@ class TestSorobanNoReceiveGuard1766:
     Soroban/Rust targets. (#1766)"""
 
     def test_soroban_skips_no_receive(self):
-        scan = _FileScan(path="src/lib.rs", external_calls=1)  # has_receive False
+        # handles_eth is set so the Soroban guard is what suppresses the issue,
+        # not the #3150 ETH-handling gate.
+        scan = _FileScan(path="src/lib.rs", external_calls=1, handles_eth=True)
         patterns = {i.pattern for i in build_error_handling([scan], is_soroban=True)}
         assert not any("no receive()" in p for p in patterns)
 
     def test_evm_still_emits_no_receive(self):
-        scan = _FileScan(path="src/A.sol", external_calls=1)  # has_receive False
+        # Was `_FileScan(path="src/A.sol", external_calls=1)` — an EVM file with
+        # no ETH evidence at all, which the #3150 gate now (correctly) drops.
+        # The issue is for contracts meant to receive ETH, so the fixture states
+        # that. (#3150)
+        scan = _FileScan(path="src/A.sol", external_calls=1, handles_eth=True)
         patterns = {i.pattern for i in build_error_handling([scan])}
         assert any("no receive()" in p for p in patterns)
 
@@ -2530,3 +2536,255 @@ class TestMitigationsAreNotRisks2843:
             tmp_path, scope={}, fingerprint={}, actors={}, value_flow={},
         )
         assert [r.pattern for r in result.encodingRisks] == []
+
+
+class TestExtcodesizePolarity3136:
+    def test_positive_is_contract_check_is_not_an_eoa_check(self, tmp_path):
+        # `require(token.isContract())` asserts the target *is* a contract — the
+        # opposite of the EOA-check idiom — but the polarity-blind alternative
+        # matched it, so build_evm_risks reported the file under
+        # "extcodesize/code.length == 0 as EOA check (bypassable in
+        # constructor)", a claim that is false for that code. (#3136)
+        f = _write_sol(tmp_path, "Registry.sol", """
+            function register(address token) external {
+                require(token.isContract(), "not a contract");
+            }
+        """)
+        scan = _scan_file(f, "src/Registry.sol")
+        assert not scan.evm_extcodesize_check
+        risks = build_evm_risks([scan])
+        assert not any("bypassable in constructor" in r.pattern for r in risks)
+
+    def test_negated_is_contract_still_detected(self, tmp_path):
+        # The genuine EOA idiom must keep firing in both spellings. (#3136)
+        f = _write_sol(tmp_path, "Guard.sol", """
+            require(!Address.isContract(msg.sender));
+        """)
+        assert _scan_file(f, "src/Guard.sol").evm_extcodesize_check
+        g = _write_sol(tmp_path, "Guard2.sol", """
+            require(isContract(msg.sender) == false, "no contracts");
+        """)
+        assert _scan_file(g, "src/Guard2.sol").evm_extcodesize_check
+
+
+class TestMsgValueLoopHeaderNesting3138:
+    def test_loop_header_with_a_call_is_still_a_loop(self, tmp_path):
+        # `[^)]*` could not span the nested paren pair in `i < count()`, so the
+        # header never reached the `{` and the msg.value-in-loop check skipped a
+        # genuine value-duplication bug — the very same loop written
+        # `i < to.length` was detected, making the finding depend on an
+        # irrelevant syntactic detail. (#3138)
+        f = _write_sol(tmp_path, "Payer.sol", """
+            function pay(address[] calldata to) external payable {
+                for (uint256 i = 0; i < count(); i++) {
+                    payable(to[i]).transfer(msg.value);
+                }
+            }
+        """)
+        scan = _scan_file(f, "src/Payer.sol")
+        assert scan.evm_msg_value_in_loop
+        risks = build_evm_risks([scan])
+        assert any("msg.value" in r.pattern and "loop" in r.pattern for r in risks)
+
+    def test_while_header_with_a_call_is_still_a_loop(self, tmp_path):
+        # Same defect on the `while` spelling. (#3138)
+        f = _write_sol(tmp_path, "Drain.sol", """
+            function drain() external payable {
+                while (i < queue.length()) {
+                    _send(msg.value);
+                }
+            }
+        """)
+        assert _scan_file(f, "src/Drain.sol").evm_msg_value_in_loop
+
+    def test_msg_value_before_loop_is_still_not_a_risk(self, tmp_path):
+        # Widening the header must not turn the correct pre-loop check into a
+        # false positive. (#3138)
+        f = _write_sol(tmp_path, "Batch.sol", """
+            function batchMint(uint256 count) external payable {
+                require(msg.value >= price * count);
+                for (uint256 i = 0; i < items.length(); i++) {
+                    _mint(msg.sender, i);
+                }
+            }
+        """)
+        assert not _scan_file(f, "src/Batch.sol").evm_msg_value_in_loop
+
+
+class TestSensitiveParamPrefix3140:
+    def test_suffixed_swap_and_bid_names_are_matched(self, tmp_path):
+        # The alternation required the function name to end exactly at `bid`/
+        # `swap`, so the standard spellings every real DEX and auction uses
+        # (`swapExactTokensForTokens`, `placeBidFor`) never set
+        # info_has_sensitive_param and Q15.3 never flagged the most
+        # front-runnable functions in the protocol. (#3140)
+        f = _write_sol(tmp_path, "Router.sol", """
+            function swapExactTokensForTokens(uint256 amountIn, uint256 amountOutMin)
+                external returns (uint256) {}
+        """)
+        scan = _scan_file(f, "src/Router.sol")
+        assert scan.info_has_sensitive_param
+        risks = build_info_disclosure_risks([scan])
+        assert any("front-runnable" in r.pattern for r in risks)
+
+        g = _write_sol(tmp_path, "Auction.sol", """
+            function placeBidFor(uint256 auctionId, uint256 amount) external {}
+        """)
+        assert _scan_file(g, "src/Auction.sol").info_has_sensitive_param
+
+
+class TestMigrationEntryFunctions3142:
+    def test_comment_word_is_not_a_lifecycle_entry_function(self, tmp_path):
+        # The loose keyword regex matched the nouns/adjectives `migration`,
+        # `deprecated`, `shutdown` and every match was written to
+        # LifecycleState.entryFunctions, so a contract carrying only the NatSpec
+        # line `/// @notice deprecated, use V2` produced an
+        # Emergency/Migration state whose entry "function" was a comment word —
+        # a lifecycle state that does not exist, which Phase 2 review_planning
+        # then turned into a review-queue entry. (#3142)
+        f = _write_sol(tmp_path, "Old.sol", """
+            /// @notice deprecated, use V2
+            contract Old {
+                function totalSupply() external view returns (uint256) {}
+            }
+        """)
+        scan = _scan_file(f, "src/Old.sol")
+        assert scan.migration_funcs == []
+        states = build_lifecycle([scan])
+        assert not any("Migration" in s.state for s in states)
+
+    def test_declared_migration_functions_still_populate_entry_functions(self, tmp_path):
+        # Real migration/emergency declarations must still be captured. (#3142)
+        f = _write_sol(tmp_path, "Vault.sol", """
+            function migrateTo(address newVault) external onlyOwner {}
+            function emergencyWithdraw() external onlyOwner {}
+            function shutdown() external onlyOwner {}
+        """)
+        scan = _scan_file(f, "src/Vault.sol")
+        states = build_lifecycle([scan])
+        mig = [s for s in states if "Migration" in s.state]
+        assert mig
+        assert set(mig[0].entryFunctions) == {
+            "migrateTo", "emergencyWithdraw", "shutdown",
+        }
+        assert mig[0].files == ["src/Vault.sol"]
+
+
+class TestGuardianRoleConstants3144:
+    def test_openzeppelin_role_constants_are_a_guardian_dependency(self, tmp_path):
+        # The pattern was case-sensitive lowercase, but the dominant real
+        # spelling is the uppercase AccessControl role constant, so an OZ
+        # contract guarding pause() with `onlyRole(PAUSER_ROLE)` produced
+        # liveness_guardian=False and Q15 omitted the guardian-pauser
+        # LivenessDependency entirely — the availability dependency on the
+        # emergency responder went unrecorded. (#3144)
+        f = _write_sol(tmp_path, "Vault.sol", """
+            bytes32 public constant PAUSER_ROLE = keccak256("PAUSER_ROLE");
+            function pause() external onlyRole(PAUSER_ROLE) { _pause(); }
+        """)
+        scan = _scan_file(f, "src/Vault.sol")
+        assert scan.liveness_guardian
+        deps = build_liveness_deps([scan])
+        assert any(d.actor == "guardian-pauser" for d in deps)
+
+    def test_guardian_role_constant_is_matched(self, tmp_path):
+        # GUARDIAN_ROLE is the same spelling problem. (#3144)
+        f = _write_sol(tmp_path, "Gov.sol", """
+            bytes32 public constant GUARDIAN_ROLE = keccak256("GUARDIAN_ROLE");
+        """)
+        assert _scan_file(f, "src/Gov.sol").liveness_guardian
+
+
+class TestMulticallWordBoundary3146:
+    def test_multi_line_delegatecall_is_detected(self, tmp_path):
+        # The single trailing `\b` sat immediately after `(`, so the
+        # delegatecall/batch branches only matched when the next character was a
+        # word character; the standard multi-line proxy/batch idiom left
+        # has_multicall False and build_encoding_risks never emitted the
+        # msg.value-reuse-in-delegatecall-loop risk for a contract that does
+        # exactly that. (#3146)
+        f = _write_sol(tmp_path, "Proxy.sol", """
+            function forward(bytes calldata data) external {
+                (bool ok, bytes memory r) = impl.delegatecall(
+                    data
+                );
+            }
+        """)
+        scan = _scan_file(f, "src/Proxy.sol")
+        assert scan.has_multicall
+        assert any("multicall" in r.pattern for r in build_encoding_risks([scan]))
+
+    def test_space_after_paren_is_detected(self, tmp_path):
+        # `delegatecall( data)` failed the same way. (#3146)
+        f = _write_sol(tmp_path, "Proxy2.sol", """
+            impl.delegatecall( data);
+        """)
+        assert _scan_file(f, "src/Proxy2.sol").has_multicall
+
+    def test_plain_multicall_still_detected(self, tmp_path):
+        f = _write_sol(tmp_path, "Router.sol", """
+            function multicall(bytes[] calldata data) external {}
+        """)
+        assert _scan_file(f, "src/Router.sol").has_multicall
+
+
+class TestQuorumSnapshotGrouping3148:
+    def test_erc20_snapshot_without_governance_is_not_a_quorum(self, tmp_path):
+        # The ungrouped `|` split the whole pattern, so the bare `snapshot\\s*\\(`
+        # branch matched any snapshot() call: an OpenZeppelin ERC20Snapshot token
+        # with no governance whatsoever set gov_quorum_snapshot=True and
+        # build_governance_risks emitted "Quorum based on snapshot (less
+        # manipulable)" — a governance verdict about a contract that has no
+        # quorum. (#3148)
+        f = _write_sol(tmp_path, "Token.sol", """
+            function snapshot() external onlyOwner { _snapshot(); }
+        """)
+        scan = _scan_file(f, "src/Token.sol")
+        assert not scan.gov_quorum_snapshot
+        assert not any(
+            "snapshot" in r.pattern for r in build_governance_risks([scan])
+        )
+
+    def test_real_snapshot_quorum_still_detected(self, tmp_path):
+        # Both in-context spellings must keep firing. (#3148)
+        f = _write_sol(tmp_path, "Gov.sol", """
+            uint256 public quorum = snapshotTotalSupply;
+        """)
+        assert _scan_file(f, "src/Gov.sol").gov_quorum_snapshot
+        g = _write_sol(tmp_path, "Gov2.sol", """
+            uint256 quorum = token.snapshot(blockNumber) / 4;
+        """)
+        assert _scan_file(g, "src/Gov2.sol").gov_quorum_snapshot
+
+
+class TestNoReceiveNeedsEthEvidence3150:
+    def test_erc20_only_contract_is_not_an_error_handling_issue(self, tmp_path):
+        # external_calls counts `.transfer(`/`.send(` as well as low-level calls,
+        # so any contract calling `token.transfer(...)` without a receive() — the
+        # correct shape for an ERC-20-only vault that should not accept ETH — was
+        # listed under "contracts with external calls but no receive()", and the
+        # [:10] truncation then reported an arbitrary ten of them. (#3150)
+        f = _write_sol(tmp_path, "TokenVault.sol", """
+            function withdraw(address to, uint256 amt) external {
+                token.transfer(to, amt);
+            }
+        """)
+        scan = _scan_file(f, "src/TokenVault.sol")
+        assert scan.external_calls > 0
+        assert not scan.handles_eth
+        patterns = [i.pattern for i in build_error_handling([scan])]
+        assert not any("no receive()" in p for p in patterns)
+
+    def test_eth_handling_contract_without_receive_is_still_flagged(self, tmp_path):
+        # A contract that genuinely deals in ETH and declares no receive() keeps
+        # the issue — the gate withholds the guess, it does not disable the
+        # check. (#3150)
+        f = _write_sol(tmp_path, "EthVault.sol", """
+            function payout(address payable to) external payable {
+                to.transfer(msg.value);
+            }
+        """)
+        scan = _scan_file(f, "src/EthVault.sol")
+        assert scan.handles_eth
+        patterns = [i.pattern for i in build_error_handling([scan])]
+        assert any("no receive()" in p for p in patterns)

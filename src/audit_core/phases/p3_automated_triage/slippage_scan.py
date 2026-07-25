@@ -257,25 +257,34 @@ def _calls_spot_helper(expr: str, funcs: dict[str, str], depth: int = 0) -> bool
 
 def _rhs_is_spot(
     rhs: str, text: str, lo: int, hi: int, funcs: dict[str, str],
-    depth: int, seen: set[str],
+    depth: int, seen: dict[str, int],
 ) -> bool:
     """Is *rhs* (transitively, bounded) derived from an in-tx spot read?
 
     Resolves a spot read reached through chained local assignments
     (``a = reserve; b = a; minOut = amountIn * b``) and forwarding helpers, up
     to ``_MAX_HOPS`` hops. Each step reuses the spot-vs-oracle rule, so an
-    oracle-anchored chain resolves to a non-spot source and stays quiet. ``seen``
-    visits each local once — enough because a local's binding is the same on
-    every path — which also bounds cyclic assignments.
+    oracle-anchored chain resolves to a non-spot source and stays quiet.
+
+    ``seen`` maps a local to the shallowest depth it has been explored at. It
+    used to be a plain ``set`` iterated in hash order, which made the pass
+    order-dependent in two ways: the walk visited a bound's identifiers in a
+    hash-randomised order, and a branch that ran out of hop budget still marked
+    every local it touched as visited — so a *shorter* path to the same spot
+    read was skipped. The same file then flagged a spoofable bound on one
+    process and stayed silent on the next (a missed sandwich bug, not a false
+    alarm). Identifiers are now walked in source order and a local is
+    re-explored whenever it is reached with more budget left. (#2633)
     """
     if _spot_derived(rhs) or ("(" in rhs and _calls_spot_helper(rhs, funcs)):
         return True
     if depth >= _MAX_HOPS:
         return False
-    for ident in set(_ANY_IDENT_RE.findall(rhs)):
-        if ident in seen:
-            continue
-        seen.add(ident)
+    # ``dict.fromkeys`` dedupes while preserving source order (``set`` did not).
+    for ident in dict.fromkeys(_ANY_IDENT_RE.findall(rhs)):
+        if ident in seen and seen[ident] <= depth:
+            continue  # already explored with at least this much budget left
+        seen[ident] = depth
         inner = _resolve_local(ident, text, lo, hi)
         if inner is not None and _rhs_is_spot(
             inner, text, lo, hi, funcs, depth + 1, seen
@@ -312,7 +321,9 @@ def _bound_is_spoofable(
         # locals (``(uint112 r0, uint112 r1,) = pair.getReserves(); a = r1;
         # minOut = amountIn * a / r0``) or a forwarding helper. Oracle-anchored
         # chains resolve to a non-spot source and stay quiet.
-        return _rhs_is_spot(rhs, text, lo, hi, funcs, 1, {m.group(1)})
+        # The handle itself is pinned at depth 0 so a self-referential binding
+        # (``minOut = minOut + 1``) is never re-entered. (#2633)
+        return _rhs_is_spot(rhs, text, lo, hi, funcs, 1, {m.group(1): 0})
     # Inline arithmetic bound: not a call and not a plain handle, so neither
     # branch above resolves it — ``swapExactTokensForTokens(amtIn, amtIn * r1 /
     # r0, ...)`` with ``(uint112 r0, uint112 r1,) = pair.getReserves()`` sits
@@ -324,7 +335,7 @@ def _bound_is_spoofable(
     # contains a cast/call (`uint256(reserveIn) * ...`): the `if "(" not in expr`
     # guard previously dropped every inline arithmetic min-out bound that used a
     # cast, letting a spoofable spot-derived bound pass unflagged. (re-review)
-    return _rhs_is_spot(expr, text, lo, hi, funcs, 0, set())
+    return _rhs_is_spot(expr, text, lo, hi, funcs, 0, {})
 
 
 _POS_RATIONALE = (

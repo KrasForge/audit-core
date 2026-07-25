@@ -178,16 +178,28 @@ EVM_SELFDESTRUCT = re.compile(
     r"\bselfdestruct\s*\(",
     re.MULTILINE,
 )
-# 13.5: extcodesize / code.length check (EOA check bypass in constructor)
+# 13.5: extcodesize / code.length check (EOA check bypass in constructor).
+# The isContract alternative carries the negating polarity: a bare
+# `isContract\s*\(` matched `require(token.isContract())` too — a check that the
+# target *is* a contract, the opposite of an EOA check — and build_evm_risks then
+# reported it as "== 0 as EOA check (bypassable in constructor)", a claim that is
+# simply false for that code. Only `!isContract(…)` / `isContract(…) == false`
+# are the EOA idiom. (#3136)
 EVM_EXTCODESIZE_CHECK = re.compile(
     r"(extcodesize\s*\([^)]*\)\s*==\s*0"
     r"|\bcode\.length\s*==\s*0"
-    r"|isContract\s*\([^)]*\))",
+    r"|!\s*[\w.]*\bisContract\s*\([^)]*\)"
+    r"|\bisContract\s*\([^)]*\)\s*==\s*false)",
     re.MULTILINE,
 )
-# 13.6: msg.value inside for/while loop
+# 13.6: msg.value inside for/while loop. The loop header allows one level of
+# nested parens — `[^)]*` stopped at the first `)`, so a header holding a call
+# (`i < recipients.count()`, `i < getLen()`) never reached the `{` and the whole
+# loop was skipped; the same loop written `i < to.length` was detected, making
+# a genuine msg.value-duplication bug visible or invisible on an irrelevant
+# syntactic detail. (#3138)
 EVM_MSG_VALUE_IN_LOOP = re.compile(
-    r"(for|while)\s*\([^)]*\)\s*\{.{0,2000}?msg\.value",
+    r"\b(?:for|while)\s*\((?:[^()]|\([^()]*\))*\)\s*\{.{0,2000}?msg\.value",
     re.DOTALL,
 )
 # 14.3: State transition guard. Covers both the classic `require(state == ...)`
@@ -286,10 +298,14 @@ INFO_COMMIT_SALT = re.compile(
     r"keccak256\s*\([^)]*(?:salt|nonce|secret|sender|msg\.sender)",
     re.MULTILINE,
 )
-# 15.3: Sensitive calldata parameters (bid amounts, trade values, reveal values)
+# 15.3: Sensitive calldata parameters (bid amounts, trade values, reveal values).
+# The name is matched as a *prefix* (`\w*`, like INFO_COMMIT_FUNC above): the
+# exact-name alternation missed the standard suffixed spellings real protocols
+# use — `swapExactTokensForTokens`, `placeBidFor` — so the most front-runnable
+# functions in a DEX or auction never reached build_info_disclosure_risks. (#3140)
 INFO_SENSITIVE_PARAM = re.compile(
     r"function\s+(?:bid|placeBid|submitBid|swap|trade|reveal"
-    r"|submitOrder|placeOrder|commit)\s*\([^)]*(?:uint256|uint128|int256)",
+    r"|submitOrder|placeOrder|commit)\w*\s*\([^)]*(?:uint256|uint128|int256)",
     re.MULTILINE,
 )
 # 15.3: Private/encrypted submission pattern
@@ -365,9 +381,23 @@ LIFECYCLE_INIT = re.compile(
     r"|Initializable|initialized)\b",
     re.MULTILINE,
 )
+# Q13 — loose migration/emergency *hint*.  It matches nouns and adjectives
+# (`migration`, `deprecated`, `shutdown`) as well as function names, so it is a
+# boolean signal only; it must never feed entryFunctions. (#3142)
 LIFECYCLE_MIGRATION = re.compile(
     r"\b(migrate|migration|deprecated|shutdown|emergencyShutdown"
     r"|emergencyWithdraw|emergencyExit)\b",
+    re.MULTILINE,
+)
+# Q13 — the declared migration/emergency *functions*.  Every LIFECYCLE_MIGRATION
+# match used to be appended to migration_funcs and written straight to
+# LifecycleState.entryFunctions ("strictly function names", #1766), so a contract
+# carrying only the NatSpec line `/// @notice deprecated, use V2` — no migration
+# code at all — produced an Emergency/Migration state whose entry "function" was
+# a comment word, which Phase 2 review_planning then queued as a review
+# lane. (#3142)
+LIFECYCLE_MIGRATION_FUNC = re.compile(
+    r"\bfunction\s+(migrate\w*|shutdown\w*|emergency\w+)\s*\(",
     re.MULTILINE,
 )
 # Q13: capture *any* enum declaration as a lifecycle candidate. Q13 expects
@@ -455,8 +485,14 @@ LIVENESS_SEQUENCER = re.compile(
     r"\b(sequencerUptimeFeed|SequencerUptime|sequencerGracePeriod|\bsequencer\b)\b",
     re.MULTILINE,
 )
+# The uppercase role constants are the dominant real spelling: an OpenZeppelin
+# AccessControl contract declares `bytes32 public constant PAUSER_ROLE = …` and
+# guards pause() with `onlyRole(PAUSER_ROLE)` — never a lowercase `pauser`
+# identifier — so Q15 omitted the guardian-pauser LivenessDependency for the most
+# widely used access-control library in the ecosystem. (#3144)
 LIVENESS_GUARDIAN = re.compile(
-    r"\b(onlyGuardian|\bguardian\b|onlyPauser|\bpauser\b)\b",
+    r"\b(onlyGuardian|\bguardian\b|onlyPauser|\bpauser\b"
+    r"|GUARDIAN_ROLE|PAUSER_ROLE|EMERGENCY_ROLE)\b",
     re.MULTILINE,
 )
 LIVENESS_CRANKER = re.compile(
@@ -498,6 +534,18 @@ ERROR_EMPTY_CATCH = re.compile(
 )
 ERROR_FALLBACK = re.compile(
     r"\b(fallback|receive)\s*\(",
+    re.MULTILINE,
+)
+# Q17 — evidence that the file is meant to hold or receive ETH at all.  The
+# "external calls but no receive()" issue is only meaningful for such a file:
+# external_calls counts `.transfer(`/`.send(` too, so *every* contract that calls
+# `token.transfer(...)` and correctly declines ETH was listed as an
+# error-handling issue, and the [:10] truncation then reported an arbitrary ten
+# of them. (#3150)
+ERROR_ETH_HANDLING = re.compile(
+    r"\bpayable\b|\bmsg\.value\b"
+    r"|address\s*\(\s*this\s*\)\s*\.balance"
+    r"|\.call\s*\{\s*value\s*:",
     re.MULTILINE,
 )
 
@@ -578,8 +626,14 @@ ENCODING_EIP712 = re.compile(
     r"|_hashTypedDataV4)\b",
     re.MULTILINE,
 )
+# Each alternative carries its own leading `\b`.  A single trailing `\b` after
+# the group sat immediately behind `(`, so the delegatecall/batch branches only
+# matched when the very next character was a word character — the standard
+# multi-line form `impl.delegatecall(\n    data\n)` (and even `delegatecall( data)`)
+# left has_multicall False on a contract that does exactly what the risk
+# describes. (#3146)
 ENCODING_MULTICALL = re.compile(
-    r"\b(multicall|Multicall|delegatecall\s*\(|batch\s*\()\b",
+    r"\bmulticall\b|\bMulticall\b|\bdelegatecall\s*\(|\bbatch\s*\(",
     re.MULTILINE,
 )
 
@@ -596,7 +650,15 @@ GOV_SNAPSHOT_FUTURE = re.compile(r"snapshotBlock|snapshotTime|futureSnapshot", r
 # context — an ungrouped `|` let the second branch (`totalSupply(`) match any
 # totalSupply() call, so every ERC20 was flagged as quorum-manipulable. (#1766)
 GOV_QUORUM_TOTALSUPPLY = re.compile(r"quorum\s*=\s*[^;\n]*totalSupply", re.MULTILINE)
-GOV_QUORUM_SNAPSHOT = re.compile(r"quorum\s*=\s*snapshot|snapshotTotalSupply|snapshot\s*\(", re.MULTILINE)
+# Same ungrouped-`|` defect as the sibling above, left unfixed one line below it:
+# the bare `snapshot\s*\(` branch escaped the `quorum = …` context and matched any
+# snapshot() call, so an OpenZeppelin ERC20Snapshot token with no governance at
+# all was reported as "Quorum based on snapshot (less manipulable)" — a
+# governance verdict about a contract that has no quorum. (#3148)
+GOV_QUORUM_SNAPSHOT = re.compile(
+    r"quorum\s*=\s*(?:snapshot|snapshotTotalSupply|[^;\n]*snapshot\s*\()",
+    re.MULTILINE,
+)
 # 10.4: Timelock bypass — detect execute functions, then check timelock presence separately
 GOV_EXECUTE_FUNCTION = re.compile(
     r"\bfunction\s+execute\w*\s*\(", re.MULTILINE,
@@ -658,6 +720,9 @@ class _FileScan:
     empty_catches: int = 0
     has_fallback: bool = False
     has_receive: bool = False
+    # Does the file deal in ETH at all (payable / msg.value / balance / call{value:})?
+    # Gates the "no receive()" issue, which is meaningless otherwise. (#3150)
+    handles_eth: bool = False
     # Q18
     abi_decode: int = 0
     encode_packed: int = 0
@@ -762,11 +827,13 @@ def _scan_file(path: Path, rel: str) -> _FileScan:
     result.has_init = bool(LIFECYCLE_INIT.search(text))
     # Capture the actual migration/emergency function names so build_lifecycle
     # can populate entryFunctions with functions, not file paths. (#1766)
-    for m in LIFECYCLE_MIGRATION.finditer(text):
+    # Only *declared functions* qualify — the loose keyword regex stays a
+    # separate boolean hint so comment words never become entry functions. (#3142)
+    for m in LIFECYCLE_MIGRATION_FUNC.finditer(text):
         fn = m.group(1)
         if fn not in result.migration_funcs:
             result.migration_funcs.append(fn)
-    result.has_migration = bool(result.migration_funcs)
+    result.has_migration = bool(LIFECYCLE_MIGRATION.search(text))
     for m in LIFECYCLE_STATE_VAR.finditer(text):
         enum_name = m.group(1)
         if enum_name not in result.state_enum_types:
@@ -820,6 +887,7 @@ def _scan_file(path: Path, rel: str) -> _FileScan:
     result.low_level_calls = len(ERROR_LOW_LEVEL_CALL.findall(text))
     result.unchecked_returns = len(ERROR_UNCHECKED_RETURN.findall(text))
     result.empty_catches = len(ERROR_EMPTY_CATCH.findall(text))
+    result.handles_eth = bool(ERROR_ETH_HANDLING.search(text))
     for m in ERROR_FALLBACK.finditer(text):
         fn = m.group(1)
         if fn == "fallback":
@@ -1540,10 +1608,13 @@ def build_lifecycle(scans: list[_FileScan]) -> list[LifecycleState]:
 
     # Emergency/Migration: entryFunctions carries the captured migration
     # function names; the file paths where they live go in the files field. (#1766)
+    # Gate on migration_funcs, not the loose has_migration hint: a file that only
+    # mentions "deprecated"/"migration" in prose has no migration entry point, so
+    # listing it under the state's files claimed code that isn't there. (#3142)
     migration_funcs: list[str] = []
     migration_files: list[str] = []
     for s in scans:
-        if s.has_migration:
+        if s.migration_funcs:
             migration_funcs.extend(s.migration_funcs)
             migration_files.append(s.path)
     if migration_funcs:
@@ -1745,10 +1816,13 @@ def build_error_handling(
     # receive() is an EVM concept — Soroban/Rust has no such fallback and the
     # Rust scanner never sets has_receive, so this would flag every cross-contract
     # Rust file with a meaningless EVM-only issue. Skip it there. (#1766)
+    # …and it only says anything about a file that handles ETH: a pure ERC-20
+    # vault that calls `token.transfer(...)` and declares no receive() is
+    # *correct*, not an error-handling issue. (#3150)
     if not is_soroban:
         no_receive_files = [
             s.path for s in scans
-            if not s.has_receive and s.external_calls > 0
+            if not s.has_receive and s.external_calls > 0 and s.handles_eth
         ]
         if no_receive_files:
             issues.append(ErrorHandlingIssue(

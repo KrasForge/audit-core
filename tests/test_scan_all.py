@@ -114,6 +114,43 @@ def test_scan_findings_modules_registration_is_accounted_for():
     )
 
 
+def test_passes_exclusion_note_matches_the_pinned_allowlist():
+    """The ``_PASSES`` exclusion NOTE is the comment an auditor reads to learn why a
+    detector is absent from the curated aggregate, so it must name exactly the set
+    this guard pins: it silently omitted ``conservation_scan``/``effect_scan`` and
+    closed by citing ``test_every_scan_findings_module_is_registered``, a test that
+    exists nowhere in the repo — a dead pointer to the guard. (#2739)
+    """
+    import pathlib
+    import re
+
+    import audit_core.phases.p3_automated_triage.scan_all as scan_all
+
+    src = pathlib.Path(scan_all.__file__).resolve()
+    lines = src.read_text().splitlines()
+    start = next(
+        i for i, ln in enumerate(lines) if ln.startswith("# NOTE: a few source-level"))
+    end = next(
+        (i for i in range(start, len(lines)) if not lines[i].startswith("#")),
+        len(lines))
+    note = "\n".join(lines[start:end])
+
+    missing = sorted(m for m in _INTENTIONALLY_UNREGISTERED if m not in note)
+    assert not missing, (
+        "exclusion NOTE in scan_all.py does not name every pinned exclusion: "
+        f"{missing}")
+
+    # Every test the NOTE cites must actually exist — either as a test module under
+    # tests/ or as a function in this one. A pointer to a nonexistent test reads as
+    # a guarantee that nothing guards.
+    tests_dir = pathlib.Path(__file__).resolve().parent
+    dangling = sorted(
+        name for name in set(re.findall(r"\btest_[a-z0-9_]+", note))
+        if name not in globals() and not (tests_dir / f"{name}.py").exists())
+    assert not dangling, (
+        f"exclusion NOTE cites tests that do not exist: {dangling}")
+
+
 def test_run_findings_returns_one_entry_per_pass():
     results = run_findings([("Bad.sol", MULTI)])
     assert len(results) == len(registered_tools())

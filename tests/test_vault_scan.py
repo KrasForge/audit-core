@@ -186,6 +186,89 @@ def test_scan_findings_severity_and_tag():
 
 
 # ---------------------------------------------------------------------------
+# Regression fixtures for issue #2643 — preview division written without a
+# literal ``/``.
+# ---------------------------------------------------------------------------
+
+# solmate style: the round-down division is spelled ``mulDivDown`` and the body
+# contains no ``/`` at all, so the pre-fix ``"/" in body`` gate skipped it.
+PREVIEW_MULDIV_DOWN = """
+contract Vault is IERC4626 {
+    function totalAssets() public view returns (uint256) { return 1; }
+    function convertToShares(uint256 a) public view returns (uint256) { return a; }
+    function previewWithdraw(uint256 assets) public view returns (uint256) {
+        return assets.mulDivDown(totalSupply(), totalAssets());
+    }
+}
+"""
+
+# OpenZeppelin style: ``Math.mulDiv(..., Math.Rounding.Floor)`` — again no
+# literal ``/``, and ``Rounding.Floor`` is explicitly the wrong direction.
+PREVIEW_ROUNDING_FLOOR = """
+contract Vault is IERC4626 {
+    function totalAssets() public view returns (uint256) { return 1; }
+    function convertToShares(uint256 a) public view returns (uint256) { return a; }
+    function previewMint(uint256 shares) public view returns (uint256) {
+        return shares.mulDiv(totalAssets(), totalSupply(), Math.Rounding.Floor);
+    }
+}
+"""
+
+# SafeMath-style ``.div(...)`` — a third division spelling with no ``/``.
+PREVIEW_SAFEMATH_DIV = """
+contract Vault is IERC4626 {
+    function totalAssets() public view returns (uint256) { return 1; }
+    function convertToShares(uint256 a) public view returns (uint256) { return a; }
+    function previewWithdraw(uint256 assets) public view returns (uint256) {
+        return assets.mul(totalSupply()).div(totalAssets());
+    }
+}
+"""
+
+# The same helper family used *correctly*: ``mulDivUp`` / ``Rounding.Ceil`` now
+# reach the gate but must still be suppressed by the round-up check.
+PREVIEW_MULDIV_UP = """
+contract Vault is IERC4626 {
+    function totalAssets() public view returns (uint256) { return 1; }
+    function convertToShares(uint256 a) public view returns (uint256) { return a; }
+    function previewWithdraw(uint256 assets) public view returns (uint256) {
+        return assets.mulDivUp(totalSupply(), totalAssets());
+    }
+    function previewMint(uint256 shares) public view returns (uint256) {
+        return shares.mulDiv(totalAssets(), totalSupply(), Math.Rounding.Ceil);
+    }
+}
+"""
+
+
+def test_preview_muldiv_down_flagged():
+    # solmate's ``mulDivDown`` preview rounds in the caller's favour but has no
+    # literal ``/``, so the old gate skipped it and an auditor never saw the
+    # drain-the-vault preview bug this shape exists to report. (#2643)
+    assert "preview-rounding" in _shapes(PREVIEW_MULDIV_DOWN)
+
+
+def test_preview_rounding_floor_flagged():
+    # OZ's ``Math.mulDiv(..., Math.Rounding.Floor)`` states the wrong rounding
+    # direction outright, yet the ``"/" in body`` gate let it through unflagged.
+    # (#2643)
+    assert "preview-rounding" in _shapes(PREVIEW_ROUNDING_FLOOR)
+
+
+def test_preview_safemath_div_flagged():
+    # A SafeMath ``.div(...)`` preview divides without rounding up and likewise
+    # carries no literal ``/``. (#2643)
+    assert "preview-rounding" in _shapes(PREVIEW_SAFEMATH_DIV)
+
+
+def test_preview_muldiv_up_still_quiet():
+    # Widening the division gate must not cost precision: a preview that rounds
+    # up via ``mulDivUp`` / ``Rounding.Ceil`` is correct and stays unflagged, so
+    # the change adds no false alarms. (#2643)
+    assert "preview-rounding" not in _shapes(PREVIEW_MULDIV_UP)
+
+
+# ---------------------------------------------------------------------------
 # Wiring: CLI + MCP entry points fold into static-analysis.json unchanged.
 # ---------------------------------------------------------------------------
 

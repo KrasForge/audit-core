@@ -229,17 +229,51 @@ def source_hash(source_text: str) -> str:
 # ── Foundry / Hardhat artefact helpers ────────────────────────────────────
 
 
+#: Directories under an artefact root that hold something other than contract
+#: build artefacts. ``build-info/`` is where both toolchains dump the full solc
+#: standard-json input/output (``out/build-info/``, ``artifacts/build-info/``) —
+#: 50-500 MB per file on a mid-size project, and with no top-level
+#: ``bytecode``/``deployedBytecode`` key, so ``_build_local_registry`` read and
+#: ``json.loads``-ed every one of them only to discard it. The Hardhat
+#: ``artifacts/`` fallback (taken whenever ``paths.sources`` is not
+#: ``contracts/``) walked straight into it. (#3112)
+_ARTEFACT_SKIP_DIRS = frozenset({"build-info"})
+
+
+def _collect_artefacts(root: Path) -> list[Path]:
+    """Collect contract build artefacts under *root*. (#3109, #3112)
+
+    Two things are excluded, and only two: Hardhat's ``<Name>.dbg.json`` debug
+    sidecars and the ``build-info/`` dumps above.
+
+    The debug exclusion used to be the substring test ``"debug" in
+    p.name.lower()``, which silently dropped every legitimately named contract —
+    ``DebugToken.json``, ``SafeCastDebugger.json`` — from the clone registry, so
+    a ``DebugToken`` that is a byte-identical copy of an upstream contract was
+    never flagged, and p9's expected-bytecode baseline had no entry for it
+    either. The companion ``"cache" in p.parts`` test went with it: it never
+    matched a real Foundry cache (that lives at ``<repo>/cache``, never under
+    ``out/``) but *did* match any repo checked out below a directory called
+    ``cache``, dropping the whole registry. Skip-dirs are therefore matched on
+    the path *relative to the artefact root*, never on the absolute parts.
+    (#3109)
+    """
+    arts: list[Path] = []
+    for p in root.rglob("*.json"):
+        if p.name.endswith(".dbg.json"):
+            continue
+        if _ARTEFACT_SKIP_DIRS.intersection(p.relative_to(root).parts):
+            continue
+        arts.append(p)
+    return sorted(arts)
+
+
 def _find_foundry_artifacts(repo: Path) -> list[Path]:
     """Find Foundry build artefacts in out/."""
     out_dir = repo / "out"
     if not out_dir.is_dir():
         return []
-    arts: list[Path] = []
-    for p in out_dir.rglob("*.json"):
-        if ".dbg." in p.name or "debug" in p.name.lower() or "cache" in p.parts:
-            continue
-        arts.append(p)
-    return sorted(arts)
+    return _collect_artefacts(out_dir)
 
 
 def _find_hardhat_artifacts(repo: Path) -> list[Path]:
@@ -249,12 +283,7 @@ def _find_hardhat_artifacts(repo: Path) -> list[Path]:
         arts_dir = repo / "artifacts"
     if not arts_dir.is_dir():
         return []
-    arts: list[Path] = []
-    for p in arts_dir.rglob("*.json"):
-        if ".dbg." in p.name or "debug" in p.name.lower():
-            continue
-        arts.append(p)
-    return sorted(arts)
+    return _collect_artefacts(arts_dir)
 
 
 def _extract_bytecode_from_data(data: dict) -> str:
@@ -326,6 +355,19 @@ def _extract_addresses(scope: dict) -> list[dict]:
     """
     entries: list[dict] = []
     chains = scope.get("chains", []) or []
+    # Nothing guaranteed ``chains`` was a list, only that its elements were
+    # dicts, so a hand-edited scope.json carrying a non-iterable shape raised
+    # TypeError straight out of the orchestrator and phase 1.3.5 produced
+    # nothing at all. Degrade the way the hardened siblings do
+    # (``structural_fingerprint``, ``abi_fingerprint``) — no on-chain targets —
+    # and log it, so an unreadable scope is a recorded decision rather than a
+    # silently empty layer. (#3113)
+    if not isinstance(chains, list):
+        _log(
+            f"scope.chains is {type(chains).__name__}, not a list — "
+            "no on-chain targets extracted"
+        )
+        return entries
     for chain in chains:
         # A malformed scope.json may carry a non-dict chain entry; skip it
         # rather than raising ``AttributeError`` out of the phase. (#2655)
@@ -431,6 +473,16 @@ def _build_local_registry(
             if not bc:
                 continue
             raw = strip_0x(bc)
+            # An interface or abstract contract compiles to the *truthy* string
+            # "0x", so ``not bc`` above never filtered it: it joined the
+            # registry with bytecodeHash="", normHash="" and codeSize=0 but a
+            # full ABI selector set, and then matched its own implementation at
+            # ~0.86 selector-overlap. Every project therefore shipped a batch of
+            # "this contract resembles a known contract" hits that were only its
+            # own interface declarations. No deployed code, no clone candidate.
+            # (#3117)
+            if not raw:
+                continue
             try:
                 rel = str(art.relative_to(repo))
             except ValueError:
@@ -642,6 +694,23 @@ def _run_etherscan_lookup(
     return {}
 
 
+def _is_source_content_map(obj: object) -> bool:
+    """True when *obj* is a ``{path: {"content": "…"}}`` verified-source map.
+
+    Tells Etherscan's standard-json ``sources`` block apart from its legacy
+    multi-file payload, which is that same map at the top level with no
+    wrapper. ``any`` rather than ``all``: a standard-json ``sources`` may mix
+    ``content`` entries with ``urls``-only ones, and the ``content`` ones are
+    still the files worth writing. (#3120)
+    """
+    if not isinstance(obj, dict):
+        return False
+    return any(
+        isinstance(v, dict) and isinstance(v.get("content"), str) and v["content"]
+        for v in obj.values()
+    )
+
+
 def _write_etherscan_source_to_disk(
     repo: Path,
     contract_name: str,
@@ -649,12 +718,13 @@ def _write_etherscan_source_to_disk(
 ) -> list[str]:
     """Write Etherscan-verified source files from *source_code* into ``repo/src/``.
 
-    Handles three formats returned by ``cast etherscan-source --json``:
+    Handles the three formats returned by ``cast etherscan-source --json``:
 
     1. Plain Solidity string → written as ``src/<ContractName>.sol``.
-    2. Standard JSON input  → ``{"language": "Solidity", "sources": {...}}``.
-    3. Double-braced format → ``{{"language":..., "sources": {...}}}``
-       (Etherscan wraps the JSON in extra braces).
+    2. Standard JSON input  → ``{"language": "Solidity", "sources": {...}}``,
+       optionally wrapped in the extra braces Etherscan adds (``{{…}}``).
+    3. Legacy multi-file map → ``{"Path.sol": {"content": "…"}}``, the same
+       source map with no ``"sources"`` wrapper.
 
     Returns a list of relative paths written (e.g. ``["src/Vault.sol"]``).
     """
@@ -678,9 +748,20 @@ def _write_etherscan_source_to_disk(
 
     if isinstance(obj, dict):
         # Standard JSON input: {"language": "Solidity", "sources": {"path": {"content": "..."}}}
-        sources = obj.get("sources", {})
+        sources = obj.get("sources")
+        if not _is_source_content_map(sources):
+            # Legacy multi-file: the payload *is* the {path: {"content": …}}
+            # map. The docstring always promised this third format but only two
+            # were implemented — it fell into this branch, found no "sources"
+            # key and returned [] having written nothing and warned nobody. The
+            # source-clone comparison then found no local source for the address
+            # and reported no match: a silent false negative on the clone
+            # detector, which reads exactly like a clean result. (#3120)
+            sources = obj if _is_source_content_map(obj) else {}
         if not isinstance(sources, dict):
-            sources = {}
+            sources = {}          # a null/non-object "sources" is "none written"
+        if not sources:
+            _log("etherscan verified source carried no writable sources map")
         src_root = src_dir.resolve()
         for path_key, file_obj in sources.items():
             content = file_obj.get("content", "") if isinstance(file_obj, dict) else ""

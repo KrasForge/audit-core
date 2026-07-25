@@ -51,8 +51,41 @@ _AUTH_RE = re.compile(
     r"|messenger|hasRole|_checkRole|onlyRole|revert\s+Unauthorized"
     r"|msg\.sender\s*!=")
 
+# An intra-file call to a bare (non-method) identifier, e.g. an internal helper
+# `_mintWithCaller(...)`. The lookbehind drops method calls (`limits.use()`) so
+# only functions defined in this source resolve. (mirrors permit_scan)
+_CALL_RE = re.compile(r"(?<!\.)\b(\w+)\s*\(")
+
 _MINT_BURN_FN = ("mint", "burn")
 _CROSSCHAIN_FN = ("crosschainMint", "crosschainBurn")
+
+
+def _call_closure(inner: str, name: str, bodies: dict[str, list[str]]) -> str:
+    """*inner* plus the body of every same-file function it transitively calls.
+
+    xERC20 implementations delegate the rate-limit step out of the entry point:
+    the canonical defi-wonderland `XERC20.mint` / `XERC20.burn` are one-line
+    delegations to `_mintWithCaller` / `_burnWithCaller`, which is where
+    `mintingCurrentLimitOf` / `_useMinterLimits` live. Searching only the entry
+    point's own body therefore read the reference implementation as unsafe — two
+    HIGH `xerc20-mint-no-rate-limit` false positives on `XERC20.sol` (#2569).
+    Walking the intra-file call graph lets the limit-token check see through the
+    delegation, while a file with no limit machinery on the path from `mint` at
+    all still fires. Cycles (self / mutual recursion) terminate via *seen*, keyed
+    by function name.
+    """
+    seen: set[str] = {name}
+    parts: list[str] = [inner]
+    stack: list[str] = [inner]
+    while stack:
+        for callee in _CALL_RE.findall(stack.pop()):
+            if callee in seen or callee not in bodies:
+                continue
+            seen.add(callee)
+            for callee_body in bodies[callee]:
+                parts.append(callee_body)
+                stack.append(callee_body)
+    return "\n".join(parts)
 
 
 @dataclass(frozen=True)
@@ -89,10 +122,24 @@ def find_xerc20_issues(sources: list[tuple[str, str]]) -> list[XErc20Issue]:
             continue
         is_xerc20 = bool(_XERC20_LIMIT_SCOPE_RE.search(text))
 
-        for name, body, line in _func_bodies(text):
+        funcs = _func_bodies(text)
+        # name -> the brace-delimited body of every same-file definition (a name
+        # can carry several overloads), so the rate-limit check can follow
+        # delegation into an internal helper instead of stopping at the entry
+        # point (#2569).
+        bodies: dict[str, list[str]] = {}
+        for fname, fbody, _fline in funcs:
+            bodies.setdefault(fname, []).append(fbody[fbody.find("{"):])
+
+        for name, body, line in funcs:
             # 1. mint/burn on an xERC20 with no per-bridge rate-limit consumption.
+            #    Searched over the same-file call closure, not just `body`: the
+            #    canonical XERC20 `mint`/`burn` delegate to `_mintWithCaller` /
+            #    `_burnWithCaller`, so checking only the entry body flagged the
+            #    reference implementation itself (#2569).
             if is_xerc20 and name in _MINT_BURN_FN \
-                    and not _LIMIT_USE_RE.search(body):
+                    and not _LIMIT_USE_RE.search(
+                        _call_closure(body, name, bodies)):
                 issues.append(XErc20Issue(
                     "xerc20-mint-no-rate-limit", path, line, f"function {name}",
                     f"{name} on an xERC20 does not consume a per-bridge rate limit "

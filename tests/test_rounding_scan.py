@@ -117,3 +117,45 @@ def test_single_direction_conversion_still_quiet():
         "}\n"
     )
     assert "round-trip-conversion" not in _shapes(src)
+
+
+# -- #2800: the parenthesised (a / b) * c form is a divide-before-multiply ----
+
+def test_parenthesised_div_before_mul_flags():
+    # `_DIVMUL_RE` required the divisor to be followed immediately by `*`, so the
+    # parenthesised form - the way the shape is most often written - produced no
+    # finding at all and the precision loss went unreported to the auditor. (#2800)
+    assert "div-before-mul" in _shapes("uint x = (a / b) * c;")
+
+
+def test_parenthesised_div_before_mul_real_expression_flags():
+    # The same shape with protocol identifiers, as it appears in real vault code.
+    assert "div-before-mul" in _shapes("uint x = (amount / total) * price;")
+
+
+def test_parenthesised_div_before_mul_emits_detector():
+    # It must reach the static-analysis output, not just the shape list. (#2800)
+    assert "divide-before-multiply" in _detectors("uint x = (amount / total) * price;")
+
+
+def test_nested_parens_div_before_mul_flags():
+    # More than one closing paren between the divisor and the `*` still trips.
+    assert "div-before-mul" in _shapes("uint x = ((a / b) * c);")
+
+
+def test_parenthesised_exponent_idiom_still_quiet():
+    # The #1867 exponent guard survives the paren allowance: a parenthesised
+    # `10 ** N` scale division with no following multiplication stays quiet.
+    assert "div-before-mul" not in _shapes("uint x = (amount / 10 ** 18);")
+
+
+def test_division_by_parenthesised_product_still_quiet():
+    # `a / (b * c)` is a single division by a product, not divide-before-multiply;
+    # the divisor must still start with a word char.
+    assert "div-before-mul" not in _shapes("uint x = a / (b * c);")
+
+
+def test_call_argument_division_without_multiply_quiet():
+    # A closing paren alone is not enough - a `*` must follow it, so a division
+    # passed as a call argument does not become a false alarm.
+    assert "div-before-mul" not in _shapes("emit E(a / b); total *= 2;")

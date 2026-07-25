@@ -151,6 +151,28 @@ _ROUNDUP_IDIOMS = (
     r"|\+\s*[\w.]+(?:\(\s*\))?\s*-\s*1\b\s*\)*\s*/"
 )
 
+# Inflation-attack mitigations. The old
+# `\b_decimalsOffset\b|\bvirtualAssets\b|\b_initialConvertToShares\b` was
+# case-sensitive and knew only the OpenZeppelin spellings, so a Morpho-style
+# vault declaring `VIRTUAL_SHARES` / `VIRTUAL_ASSETS` constants — or one that
+# mints dead shares at setup, or enforces a minimum deposit — was reported
+# "No inflation attack mitigation found" at warning/medium despite being
+# mitigated. The optional leading `_` and `_` separator cover the
+# `_virtualAssets` / `DECIMALS_OFFSET` spellings the word boundaries missed.
+# (#3114)
+_INFLATION_MITIGATION_RE = re.compile(
+    r"\b_?virtual_?(?:shares|assets)\b"
+    r"|\b_?decimals_?offset\b"
+    r"|\b_initialConvertToShares\b"
+    # dead shares burned to address(0)/address(0xdead) at vault setup cap the
+    # first depositor's share-price leverage.
+    r"|\b_?mint\s*\(\s*address\s*\(\s*0"
+    # a minimum (initial) deposit is the third mitigation the requirement
+    # text itself names.
+    r"|\bmin_?(?:initial_?)?deposit\b",
+    re.IGNORECASE,
+)
+
 
 def _fn_bodies(source: str, name: str) -> list[str]:
     """Return the brace-balanced body text of every ``function <name>`` definition.
@@ -243,10 +265,7 @@ def _check_erc4626_rounding(source: str, contract: str) -> list[ErcComplianceChe
         ))
 
     # Inflation attack: first depositor check
-    has_virtual_shares = bool(re.search(
-        r"\b_decimalsOffset\b|\bvirtualAssets\b|\b_initialConvertToShares\b",
-        source,
-    ))
+    has_mitigation = bool(_INFLATION_MITIGATION_RE.search(source))    # (#3114)
     if re.search(r"\bconvertToShares\b", source):
         checks.append(ErcComplianceCheck(
             checkId="ERC4626-INFLATE-01",
@@ -254,10 +273,11 @@ def _check_erc4626_rounding(source: str, contract: str) -> list[ErcComplianceChe
             requirement="Vault SHOULD use virtual shares/assets or enforce min deposit to mitigate inflation attack",
             contract=contract,
             function="(vault setup)",
-            status="pass" if has_virtual_shares else "warning",
-            detail="Virtual shares/offset mechanism detected" if has_virtual_shares
+            status="pass" if has_mitigation else "warning",
+            detail="Inflation mitigation detected (virtual shares/offset, "
+                   "dead shares or min deposit)" if has_mitigation
                    else "No inflation attack mitigation found — manual review needed",
-            severity="" if has_virtual_shares else "medium",
+            severity="" if has_mitigation else "medium",
         ))
 
     return checks
@@ -518,10 +538,43 @@ def _fn_declared(source: str, name: str) -> bool:
     return bool(re.search(rf"\bfunction\s+{re.escape(name)}\s*\(", source))
 
 
+#: An `internal`/`private` declaration is not the ERC-20 selector — a
+#: `transfer(address,address,uint256) internal` helper merely shares the name,
+#: so it must not be judged against EIP-20's return type.
+_NON_EXTERNAL_RE = re.compile(r"\b(?:internal|private)\b")
+
+
+def _fn_impl_signatures(source: str, name: str) -> list[str]:
+    """Qualifier text of every *body-bearing, externally visible* declaration.
+
+    A declaration terminated by ``{`` is an implementation in this file; one
+    terminated by ``;`` is an interface/abstract declaration that promises
+    nothing about the code shipped alongside it.
+    """
+    return [
+        m.group(1)
+        for m in re.finditer(
+            rf"\bfunction\s+{re.escape(name)}\s*\([^)]*\)([^{{;]*)\{{", source
+        )
+        if not _NON_EXTERNAL_RE.search(m.group(1))
+    ]
+
+
 def _fn_returns_bool(source: str, name: str) -> bool:
-    """True if any declaration of ``name`` returns ``bool`` (EIP-20 requirement)."""
-    return any(
-        re.search(r"returns\s*\(\s*bool\b", sig) for sig in _fn_signatures(source, name)
+    """True if ``name`` returns ``bool`` here (EIP-20 requirement).
+
+    Judged against the *implementations* in this file. ``any(...)`` over every
+    declaration let a bundled ``interface IERC20 { … returns (bool); }`` vouch
+    for the contract below it whose ``transfer`` returns nothing, so the exact
+    USDT-style deviation this checker exists for reported pass — in the
+    single-file/flattened layout where inlining the interface is most common.
+    Every externally visible implementation must return bool; a file that only
+    *declares* the function (a pure interface, the #2805 case) is still judged
+    on its declarations. (#3119)
+    """
+    sigs = _fn_impl_signatures(source, name) or _fn_signatures(source, name)
+    return bool(sigs) and all(
+        re.search(r"returns\s*\(\s*bool\b", sig) for sig in sigs
     )
 
 
@@ -803,18 +856,33 @@ def run_erc_compliance(
 
     # Collect Solidity files (skip test/script/lib)
     sol_files: list[Path] = []
+    excluded = 0
     for sol in source_root.rglob("*.sol"):
         parts = sol.relative_to(repo).parts
         if any(p in ("test", "tests", "mock", "mocks", "script", "scripts",
                       "lib", "node_modules") for p in parts):
+            excluded += 1
             continue
-        if sol.name.endswith(".t.sol") or sol.name.startswith("Test"):
+        # A bare `Test` *prefix* is not a test-file convention: it dropped
+        # in-scope production contracts — `TestnetUSDC.sol`, `TestableVault.sol`
+        # — from the scan entirely, and silently, since an excluded file never
+        # reached the `scanned N files` count either. Match the real
+        # conventions instead; test *directories* are handled by the `parts`
+        # filter above. The exclusions are now counted into `notes` so a
+        # dropped file is a recorded decision, not an invisible one. (#3121)
+        if sol.name.endswith((".t.sol", ".test.sol")) or sol.stem.endswith("Test"):
+            excluded += 1
             continue
         sol_files.append(sol)
 
     if not sol_files:
-        _log("no Solidity source files found")
-        return ErcComplianceMatrix(notes="no Solidity source files found")
+        # "no source files" and "every source file was excluded as a test" are
+        # different answers to an auditor — say which one this is. (#3121)
+        note = "no Solidity source files found"
+        if excluded:
+            note += f" ({excluded} test/mock/script file(s) excluded)"
+        _log(note)
+        return ErcComplianceMatrix(notes=note)
 
     _log(f"scanning {len(sol_files)} files")
 
@@ -854,9 +922,10 @@ def run_erc_compliance(
         failCount=fail_count,
         warningCount=warn_count,
         notes=(
-            f"scanned {len(sol_files)} files, {len(all_standards)} standards detected; "
-            "docCoverage (doc↔code drift, 1B.3) deferred pending doc/NatSpec "
-            "parsing — see #916"
+            f"scanned {len(sol_files)} files, {len(all_standards)} standards detected"
+            + (f", {excluded} test/mock/script file(s) excluded" if excluded else "")
+            + "; docCoverage (doc↔code drift, 1B.3) deferred pending doc/NatSpec "
+              "parsing — see #916"
         ),
     )
 

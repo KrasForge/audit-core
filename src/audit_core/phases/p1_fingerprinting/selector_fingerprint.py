@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Callable
+from functools import lru_cache
 from pathlib import Path
 
 from audit_core.models import (
@@ -189,13 +190,27 @@ def _resolve_selector_openchain(
         return []
     try:
         data = json.loads(result.stdout)
-        fn_results = data.get("result", {}).get("function", {}).get(
-            f"0x{selector}", []
-        )
+        # A rate-limited/error payload is ``{"ok":false,"result":null}`` and a
+        # bare JSON array is also served on occasion; ``.get(k, {})`` only covers
+        # an *absent* key, so an explicit ``null`` (or a list) made ``.get``
+        # raise AttributeError. That escaped the per-selector loop in
+        # ``run_selector_fingerprint``, which has no try/except, and killed the
+        # whole phase before fingerprint.json was written — the same bug already
+        # fixed for the 4byte resolver. Coerce each level and catch
+        # AttributeError as a backstop. (#3073)
+        if not isinstance(data, dict):
+            return []
+        res = data.get("result") or {}
+        fns = res.get("function") or {} if isinstance(res, dict) else {}
+        fn_results = fns.get(f"0x{selector}") or [] if isinstance(fns, dict) else []
         if isinstance(fn_results, list):
-            return [r.get("name", "") for r in fn_results if r.get("name")]
+            return [
+                r.get("name", "")
+                for r in fn_results
+                if isinstance(r, dict) and r.get("name")
+            ]
         return []
-    except (json.JSONDecodeError, KeyError, TypeError):
+    except (json.JSONDecodeError, KeyError, TypeError, AttributeError):
         return []
 
 
@@ -213,9 +228,16 @@ def _resolve_selector_etherface(
     try:
         data = json.loads(result.stdout)
         if isinstance(data, list):
-            return [r.get("text", "") for r in data if r.get("text")]
+            # A list of scalars (``[1,2,3]``) made ``r.get`` raise
+            # AttributeError, which aborted the whole phase rather than
+            # degrading this one lookup to "unresolved". (#3073)
+            return [
+                r.get("text", "")
+                for r in data
+                if isinstance(r, dict) and r.get("text")
+            ]
         return []
-    except (json.JSONDecodeError, KeyError, TypeError):
+    except (json.JSONDecodeError, KeyError, TypeError, AttributeError):
         return []
 
 
@@ -226,11 +248,20 @@ def resolve_selectors_offline(
 
     Returns {selector: [signature, ...]} for any matches.
     """
-    # Build reverse lookup: selector → list of known signatures
+    # Build reverse lookup: selector → list of known signatures.
+    # A selector carried by two interface tables under the *same* signature
+    # (``approve(address,uint256)`` is in both ERC-20 and ERC-721, likewise
+    # ``balanceOf``/``setApprovalForAll``/``isApprovedForAll``) used to be
+    # appended once per table, so DetectedSelector.signatures and the raw dump
+    # read ``0x095ea7b3: approve(address,uint256), approve(address,uint256)``.
+    # De-duplicate on append rather than sorting at the end, which keeps
+    # insertion order and so keeps the output deterministic. (#3074)
     all_known: dict[str, list[str]] = {}
     for _iface_name, sigs in _KNOWN_INTERFACES.items():
         for sel, sig in sigs.items():
-            all_known.setdefault(sel, []).append(sig)
+            known = all_known.setdefault(sel, [])
+            if sig not in known:
+                known.append(sig)
 
     resolved: dict[str, list[str]] = {}
     for sel in selectors:
@@ -280,6 +311,105 @@ def match_candidate_interfaces(
     return candidates
 
 
+# ── selector collision & shadow detection ─────────────────────────────────
+
+#: Signature sources trustworthy enough to found a collision claim on. The
+#: directory resolvers (``cast``/``4byte-api``/``openchain``/``etherface``)
+#: return *every* published preimage of a selector, so two signatures from them
+#: mean "the directory knows two candidates", not "this deployment dispatches
+#: two functions to one selector" — asserting a collision from a directory guess
+#: would fire on every selector anyone ever registered a second preimage for.
+_AUTHORITATIVE_SIGNATURE_SOURCES = frozenset({"foundry-artifact", "offline"})
+
+
+def detect_selector_collisions(
+    results: list[SelectorFingerprint],
+) -> list[dict]:
+    """Detect 4-byte selector collisions and proxy-shadowed functions.
+
+    Phase 1.3.2 is advertised — in the MCP tool and the generated reference — as
+    "function-selector collision & shadow detection", but the module only
+    extracted, resolved and interface-matched selectors; the sole cross-selector
+    operation was ``set`` de-duplication. So an auditor running ``/fingerprint``
+    on a transparent proxy whose implementation collides with ``admin()`` /
+    ``upgradeTo(address)`` got two ordinary selector rows, no finding, and a
+    phase checklist that recorded the bug class as covered while nothing had
+    looked for it. (#3160)
+
+    Two signals, both drawn only from authoritative signatures so that an
+    unresolved or directory-guessed selector yields silence rather than a guess:
+
+    * ``signature-collision`` — one selector, two or more *distinct* signatures
+      across the fingerprinted set. The dispatcher can only reach one of them;
+      the other is unreachable/shadowed.
+    * ``proxy-shadow`` — an entry that is not itself proxy-shaped exposing a
+      canonical proxy-admin selector under a *different* signature. Behind a
+      transparent proxy the admin branch consumes that call and the
+      implementation's function is never reached. A signature that *equals* the
+      canonical one is a genuine implementation of it (UUPS), not a clash, and
+      is not reported.
+    """
+    # selector → {signature: [owning entry labels]}
+    by_selector: dict[str, dict[str, list[str]]] = {}
+    for sf in results:
+        label = sf.notes or sf.address or "?"
+        for ds in sf.detectedSelectors:
+            if ds.source not in _AUTHORITATIVE_SIGNATURE_SOURCES:
+                continue
+            for sig in ds.signatures:
+                owners = by_selector.setdefault(ds.selector, {}).setdefault(sig, [])
+                if label not in owners:
+                    owners.append(label)
+
+    collisions: list[dict] = []
+    for selector, sigs in sorted(by_selector.items()):
+        if len(sigs) > 1:
+            collisions.append({
+                "kind": "signature-collision",
+                "selector": selector,
+                "signatures": sorted(sigs),
+                "contracts": sorted({o for owners in sigs.values() for o in owners}),
+                "risk": "high",
+                "detail": (
+                    f"selector 0x{selector} resolves to {len(sigs)} distinct "
+                    "signatures; only one can be dispatched, the rest are shadowed"
+                ),
+            })
+
+    proxy_shaped = {
+        sf.notes or sf.address or "?"
+        for sf in results
+        if any(ci.name == "Proxy" for ci in sf.candidateInterfaces)
+    }
+    for sf in results:
+        label = sf.notes or sf.address or "?"
+        if label in proxy_shaped:
+            continue
+        for ds in sf.detectedSelectors:
+            if ds.source not in _AUTHORITATIVE_SIGNATURE_SOURCES:
+                continue
+            canonical = _PROXY_SELECTORS.get(ds.selector)
+            if not canonical:
+                continue
+            clashing = [s for s in ds.signatures if s != canonical]
+            if not clashing:
+                continue
+            collisions.append({
+                "kind": "proxy-shadow",
+                "selector": ds.selector,
+                "signatures": sorted(clashing),
+                "contracts": [label],
+                "risk": "high",
+                "detail": (
+                    f"0x{ds.selector} is the proxy-admin selector for "
+                    f"{canonical}; behind a transparent proxy the admin branch "
+                    f"consumes the call and {clashing[0]} is unreachable"
+                ),
+            })
+
+    return collisions
+
+
 # ── Foundry artifact selector extraction ──────────────────────────────────
 
 
@@ -290,9 +420,18 @@ def extract_selectors_from_foundry_artifact(
 
     Returns {selector: signature} from the authoritative compiler output.
     """
+    # ``out/`` is globbed indiscriminately, so a truncated or latin-1 ``.json``
+    # lands here too. ``read_text()`` decoded with the platform default and
+    # ``UnicodeDecodeError`` is a ValueError, not an OSError, so one corrupt
+    # artifact escaped this handler and aborted the phase instead of degrading
+    # to "no selectors from this file". ``errors="replace"`` matches
+    # ``scan_erc_compliance_diff``; ValueError covers JSONDecodeError too.
+    # (#3075)
     try:
-        data = json.loads(artifact_path.read_text())
-    except (json.JSONDecodeError, OSError):
+        data = json.loads(artifact_path.read_text(errors="replace"))
+    except (ValueError, OSError):
+        return {}
+    if not isinstance(data, dict):
         return {}
 
     method_ids = data.get("methodIdentifiers", {})
@@ -348,14 +487,38 @@ def _extract_addresses(scope: dict) -> list[dict]:
     return entries
 
 
+#: A per-contract Foundry artifact is at most a few MB (bytecode + ABI + AST).
+#: Anything far past that under ``out/`` is a whole-project blob, not a
+#: contract artifact, and json-parsing it costs several GB of peak RSS for a
+#: dict that is discarded a line later. Skipping is logged, never silent.
+_MAX_ARTIFACT_BYTES = 64 * 1024 * 1024
+
+
 def _find_foundry_artifacts(repo: Path) -> list[Path]:
-    """Find Foundry build artifacts in out/."""
+    """Find Foundry build artifacts in out/.
+
+    ``out/build-info/*.json`` is excluded: those are the standard-JSON compiler
+    input+output for the *whole project*, routinely tens to hundreds of MB, and
+    they carry no ``methodIdentifiers`` — every byte read was thrown away. They
+    matched none of the ``.dbg.``/``debug``/``cache`` filters, so on a project
+    built with ``forge build --build-info`` (standard for verification/CI) the
+    phase read a ~200 MB blob into a dict and could be OOM-killed on a
+    memory-capped runner. (#3082)
+    """
     out_dir = repo / "out"
     if not out_dir.is_dir():
         return []
     artifacts = []
     for p in out_dir.rglob("*.json"):
         if ".dbg." in p.name or "debug" in p.name.lower() or "cache" in p.parts:
+            continue
+        if "build-info" in p.parts:
+            continue
+        try:
+            if p.stat().st_size > _MAX_ARTIFACT_BYTES:
+                _log(f"skipping oversized artifact {p.name} ({p.stat().st_size} bytes)")
+                continue
+        except OSError:
             continue
         artifacts.append(p)
     return sorted(artifacts)
@@ -391,6 +554,25 @@ _RE_FUNC_DECL_ANY = re.compile(
 )
 
 
+@lru_cache(maxsize=8)
+def _blank_cached(src: str) -> str:
+    """Memoized ``_blank_noncode``.
+
+    ``scan_erc_compliance_diff`` blanks a file once, then hands the *blanked*
+    text to the checkers — and every ``_extract_function_bodies`` /
+    ``_has_return_bool`` call blanked that same string all over again, ~20-50
+    full ``list(src)`` rebuilds per file (3.4 s for a single 300 KB flattened
+    contract, minutes on a realistic multi-MB target). Caching on the string
+    itself is behaviour-preserving by construction — it returns exactly what a
+    recomputation would — and CPython caches a str's hash after the first
+    lookup, so the repeated hits are essentially free. The cache is small on
+    purpose: it only has to span one file's checkers. (#3088)
+    """
+    from audit_core.phases.p1_fingerprinting.skeleton import _blank_noncode
+
+    return _blank_noncode(src)
+
+
 def _strip_comments(src: str) -> str:
     """Blank Solidity comments *and* string literals to spaces.
 
@@ -401,9 +583,7 @@ def _strip_comments(src: str) -> str:
     braces. Blanking preserves length and newlines, so downstream offsets and
     line counts stay valid.
     """
-    from audit_core.phases.p1_fingerprinting.skeleton import _blank_noncode
-
-    return _blank_noncode(src)
+    return _blank_cached(src)
 
 
 #: Path components that are never the audit target: vendored dependency trees,
@@ -983,12 +1163,31 @@ def _check_erc2612(contract: str, src: str) -> list[ErcComplianceDiff]:
     return diffs
 
 
+#: ``contract Vault is ERC165`` / ``is ERC165Upgradeable`` — a *concrete*
+#: ERC-165 base whose ``supportsInterface`` this file inherits and therefore
+#: never declares itself. ``\bERC165`` deliberately does not match ``IERC165``:
+#: inheriting the bare interface leaves the member abstract, so that contract
+#: really must implement it and is still flagged.
+_RE_INHERITS_ERC165 = re.compile(r"\bcontract\s+\w+\s+is\b[^{]*\bERC165\w*")
+
+
 def _check_erc165(contract: str, src: str) -> list[ErcComplianceDiff]:
     """Check ERC-165 behavioral compliance."""
     diffs: list[ErcComplianceDiff] = []
 
-    # If contract claims ERC-165 but has no supportsInterface
+    # If contract claims ERC-165 but has no supportsInterface.
+    # ``_detect_ercs_in_source`` flags ERC-165 on any file that merely *mentions*
+    # erc165 — including via ``import ".../ERC165.sol"`` and the inheritance
+    # list — and this check then demanded the declaration in the same file. So
+    # ``contract Vault is ERC165 {}``, a correct consumer of OpenZeppelin's
+    # implementation, was reported medium-risk "missing supportsInterface". The
+    # inherited body is not visible here, so the claim cannot be established
+    # soundly and is withheld rather than guessed. Only this one diff is
+    # withheld — a file that *does* declare supportsInterface is still checked
+    # for the 0x01ffc9a7 / 0xffffffff bodies below. (#3094)
     if not re.search(r"\bfunction\s+supportsInterface\b", src):
+        if _RE_INHERITS_ERC165.search(src):
+            return diffs
         diffs.append(ErcComplianceDiff(
             contract=contract,
             standard="ERC-165",
@@ -1646,6 +1845,26 @@ def run_selector_fingerprint(
             )
 
         save_raw(output_dir, "foundry-selectors", "\n".join(artifact_lines))
+
+    # ── selector collision & shadow detection ───────────────────────────
+    # The capability this phase is advertised as providing; it ran nowhere
+    # before. Reported through the raw artifact and the log because
+    # SelectorFingerprint has no field to carry it. (#3160)
+    collisions = detect_selector_collisions(results)
+    if collisions:
+        _log(f"found {len(collisions)} selector collisions / shadowed functions")
+        save_raw(
+            output_dir,
+            "selector-collisions",
+            "\n".join(
+                f"[{c['kind']}] 0x{c['selector']} "
+                f"({', '.join(c['signatures'])}) in {', '.join(c['contracts'])}: "
+                f"{c['detail']}"
+                for c in collisions
+            ),
+        )
+    else:
+        _log("no selector collisions detected")
 
     _log(f"done: {len(results)} selector fingerprint entries")
     return results

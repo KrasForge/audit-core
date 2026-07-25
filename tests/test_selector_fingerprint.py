@@ -2365,3 +2365,358 @@ class TestOnChainRpcFromScope:
         )
         assert seen == ["https://eth.llamarpc.com"]
         assert [d.selector for d in sfs[0].detectedSelectors] == ["a9059cbb"]
+
+
+# ── resolver robustness against malformed API payloads ────────────────────
+
+class TestOnlineResolverMalformedPayloads:
+    def test_openchain_null_result_no_crash(self, monkeypatch):
+        # openchain serves `{"ok":false,"result":null}` when rate-limited.
+        # `.get("result", {})` only covers an *absent* key, so the explicit null
+        # made `.get("function", {})` raise AttributeError, which escaped the
+        # un-guarded per-selector loop and aborted Phase 1.3.2 before
+        # fingerprint.json was written. (#3073)
+        import audit_core.phases.p1_fingerprinting.selector_fingerprint as sfmod
+
+        class _R:
+            returncode = 0
+            stdout = '{"ok":false,"result":null}'
+
+        monkeypatch.setattr(sfmod, "run", lambda *a, **k: _R())
+        assert sfmod._resolve_selector_openchain("a9059cbb", Path(".")) == []
+
+    def test_openchain_json_array_no_crash(self, monkeypatch):
+        # A bare JSON array body made `data.get` raise AttributeError and kill
+        # the phase instead of degrading this one lookup to "unresolved". (#3073)
+        import audit_core.phases.p1_fingerprinting.selector_fingerprint as sfmod
+
+        class _R:
+            returncode = 0
+            stdout = "[1, 2, 3]"
+
+        monkeypatch.setattr(sfmod, "run", lambda *a, **k: _R())
+        assert sfmod._resolve_selector_openchain("a9059cbb", Path(".")) == []
+
+    def test_etherface_scalar_list_no_crash(self, monkeypatch):
+        # etherface returning a list of scalars made `r.get("text")` raise
+        # AttributeError on an int, aborting the whole run. (#3073)
+        import audit_core.phases.p1_fingerprinting.selector_fingerprint as sfmod
+
+        class _R:
+            returncode = 0
+            stdout = "[1, 2, 3]"
+
+        monkeypatch.setattr(sfmod, "run", lambda *a, **k: _R())
+        assert sfmod._resolve_selector_etherface("a9059cbb", Path(".")) == []
+
+    def test_well_formed_payloads_still_resolve(self, monkeypatch):
+        # The hardening must not cost real resolutions. (#3073)
+        import audit_core.phases.p1_fingerprinting.selector_fingerprint as sfmod
+
+        class _ROpen:
+            returncode = 0
+            stdout = json.dumps(
+                {
+                    "ok": True,
+                    "result": {
+                        "function": {
+                            "0xa9059cbb": [{"name": "transfer(address,uint256)"}]
+                        }
+                    },
+                }
+            )
+
+        monkeypatch.setattr(sfmod, "run", lambda *a, **k: _ROpen())
+        assert sfmod._resolve_selector_openchain("a9059cbb", Path(".")) == [
+            "transfer(address,uint256)"
+        ]
+
+        class _REth:
+            returncode = 0
+            stdout = json.dumps([{"text": "transfer(address,uint256)"}])
+
+        monkeypatch.setattr(sfmod, "run", lambda *a, **k: _REth())
+        assert sfmod._resolve_selector_etherface("a9059cbb", Path(".")) == [
+            "transfer(address,uint256)"
+        ]
+
+
+# ── offline resolution de-duplication ─────────────────────────────────────
+
+class TestOfflineResolutionDeduplication:
+    def test_shared_selector_signature_not_duplicated(self):
+        # approve/balanceOf/setApprovalForAll/isApprovedForAll appear in two
+        # interface tables under the *same* signature, and each table appended
+        # it again — so fingerprint.json and the raw dump read
+        # `0x095ea7b3: approve(address,uint256), approve(address,uint256)`. (#3074)
+        resolved = resolve_selectors_offline(
+            ["095ea7b3", "a22cb465", "e985e9c5", "70a08231"]
+        )
+        for sel, sigs in resolved.items():
+            assert len(sigs) == len(set(sigs)), f"{sel} has duplicate signatures"
+        assert resolved["095ea7b3"] == ["approve(address,uint256)"]
+        assert resolved["70a08231"] == ["balanceOf(address)"]
+
+
+# ── malformed / oversized Foundry artifacts ───────────────────────────────
+
+class TestFoundryArtifactRobustness:
+    def test_non_utf8_artifact_no_crash(self, tmp_path):
+        # `out/**/*.json` is globbed indiscriminately, so a latin-1 or truncated
+        # .json lands here. UnicodeDecodeError is a ValueError, not an OSError,
+        # so it escaped the handler and aborted the phase rather than degrading
+        # to "no selectors from this file". (#3075)
+        art = tmp_path / "Weird.json"
+        art.write_bytes(b'{"methodIdentifiers": {"tr\xe9(address)": "a9059cbb"}}')
+        result = extract_selectors_from_foundry_artifact(art)
+        assert "a9059cbb" in result
+
+    def test_non_dict_artifact_json(self, tmp_path):
+        # A JSON array artifact must degrade, not raise. (#3075)
+        art = tmp_path / "Arr.json"
+        art.write_text("[1, 2, 3]")
+        assert extract_selectors_from_foundry_artifact(art) == {}
+
+    def test_build_info_blobs_are_not_read(self, tmp_path):
+        # Foundry's out/build-info/*.json is the whole-project standard-JSON
+        # input+output (routinely 100s of MB) and carries no methodIdentifiers,
+        # but matched none of the .dbg./debug/cache filters — so the phase
+        # json-parsed it in full and could be OOM-killed for a dict it discards.
+        # (#3082)
+        import audit_core.phases.p1_fingerprinting.selector_fingerprint as sfmod
+
+        out = tmp_path / "out"
+        (out / "build-info").mkdir(parents=True)
+        (out / "Token.sol").mkdir(parents=True)
+        (out / "build-info" / "a1b2.json").write_text('{"solcVersion": "0.8.20"}')
+        (out / "Token.sol" / "Token.json").write_text(
+            json.dumps({"methodIdentifiers": {"transfer(address,uint256)": "a9059cbb"}})
+        )
+
+        found = sfmod._find_foundry_artifacts(tmp_path)
+        names = [str(p.relative_to(tmp_path)) for p in found]
+        assert names == ["out/Token.sol/Token.json"]
+
+    def test_oversized_artifact_skipped(self, tmp_path, monkeypatch):
+        # A whole-project blob outside build-info is still never parsed. (#3082)
+        import audit_core.phases.p1_fingerprinting.selector_fingerprint as sfmod
+
+        out = tmp_path / "out" / "Huge.sol"
+        out.mkdir(parents=True)
+        (out / "Huge.json").write_text('{"methodIdentifiers": {}}')
+        monkeypatch.setattr(sfmod, "_MAX_ARTIFACT_BYTES", 4)
+        assert sfmod._find_foundry_artifacts(tmp_path) == []
+
+
+# ── ERC-165 inherited implementation ──────────────────────────────────────
+
+class TestErc165InheritedImplementation:
+    def test_inheriting_concrete_erc165_base_not_flagged(self):
+        # `contract Vault is ERC165 {}` inherits OpenZeppelin's supportsInterface
+        # and is a correct ERC-165 consumer, but _detect_ercs_in_source flagged
+        # ERC-165 off the import/inheritance mention and this check then demanded
+        # the declaration in the *same* file — reporting medium-risk "missing
+        # supportsInterface" on compliant code. (#3094)
+        src = _strip_comments(
+            'import "@openzeppelin/contracts/utils/introspection/ERC165.sol";\n'
+            "contract Vault is ERC165 {\n"
+            "    function foo() external {}\n"
+            "}\n"
+        )
+        assert "ERC-165" in _detect_ercs_in_source(src)
+        missing = [d for d in _check_erc165("Vault.sol", src) if "missing" in d.issue]
+        assert missing == []
+
+    def test_inheriting_upgradeable_erc165_base_not_flagged(self):
+        # Same for the Upgradeable variant of the base. (#3094)
+        src = _strip_comments(
+            "contract Vault is Ownable, ERC165Upgradeable {\n"
+            "    function foo() external {}\n"
+            "}\n"
+        )
+        assert [d for d in _check_erc165("Vault.sol", src) if "missing" in d.issue] == []
+
+    def test_inheriting_bare_interface_still_flagged(self):
+        # Inheriting only IERC165 leaves supportsInterface abstract — that
+        # contract really must implement it, so the diff must survive. (#3094)
+        src = _strip_comments(
+            'import "@openzeppelin/contracts/utils/introspection/IERC165.sol";\n'
+            "contract BadContract is IERC165 {\n}\n"
+        )
+        missing = [d for d in _check_erc165("Bad.sol", src) if "missing" in d.issue]
+        assert len(missing) == 1
+
+    def test_body_checks_still_run_for_inheriting_contract(self):
+        # Only the "missing implementation" diff is withheld; a file that does
+        # declare supportsInterface is still checked for 0x01ffc9a7. (#3094)
+        src = _strip_comments(
+            "contract Vault is ERC165 {\n"
+            "    function supportsInterface(bytes4 id) public view returns (bool) {\n"
+            "        return id == 0xdeadbeef;\n"
+            "    }\n"
+            "}\n"
+        )
+        issues = [d.issue for d in _check_erc165("Vault.sol", src)]
+        assert any("0x01ffc9a7" in i for i in issues)
+
+
+# ── source blanking is not repeated per checker ───────────────────────────
+
+class TestBlankingNotRepeatedPerFile:
+    def test_blanking_passes_bounded_per_file(self, tmp_path, monkeypatch):
+        # _extract_function_bodies and _has_return_bool each re-blanked the
+        # already-blanked source, so a single file cost ~20-50 full list(src)
+        # rebuilds (3.4 s for one 300 KB flattened contract, minutes on a real
+        # multi-MB target). Blanking is now memoized on the string itself. (#3088)
+        import audit_core.phases.p1_fingerprinting.selector_fingerprint as sfmod
+        import audit_core.phases.p1_fingerprinting.skeleton as skmod
+
+        src = (
+            "pragma solidity ^0.8.0;\n"
+            "// ERC20 ERC165 ERC4626\n"
+            "contract Big {\n"
+            "    function transfer(address a, uint256 b) external returns (bool)"
+            " { return true; }\n"
+            "    function transferFrom(address a, address c, uint256 b) external"
+            " returns (bool) { return true; }\n"
+            "    function approve(address a, uint256 b) external returns (bool)"
+            " { return true; }\n"
+            "    function supportsInterface(bytes4 i) public view returns (bool)"
+            " { return i == 0x01ffc9a7; }\n"
+            "}\n"
+        )
+        (tmp_path / "src").mkdir()
+        (tmp_path / "src" / "Big.sol").write_text(src)
+
+        calls = []
+        real = skmod._blank_noncode
+        monkeypatch.setattr(
+            skmod, "_blank_noncode", lambda s: (calls.append(1), real(s))[1]
+        )
+        sfmod._blank_cached.cache_clear()
+        scan_erc_compliance_diff(tmp_path, {})
+
+        # One pass for the raw file, one for the blanked text handed to the
+        # checkers — everything after that is a cache hit.
+        assert len(calls) <= 2, f"{len(calls)} blanking passes for one file"
+
+    def test_memoized_blanking_matches_uncached(self):
+        # The cache must be behaviour-preserving: same text, same length. (#3088)
+        import audit_core.phases.p1_fingerprinting.selector_fingerprint as sfmod
+        from audit_core.phases.p1_fingerprinting.skeleton import _blank_noncode
+
+        src = 'contract C { string s = "// not a comment"; /* real */ uint x; }'
+        sfmod._blank_cached.cache_clear()
+        first = _strip_comments(src)
+        second = _strip_comments(src)
+        assert first == second == _blank_noncode(src)
+        assert len(first) == len(src)
+
+
+# ── selector collision & shadow detection ─────────────────────────────────
+
+class TestSelectorCollisionDetection:
+    def test_proxy_implementation_selector_clash_reported(self):
+        # The tool is advertised as "function-selector collision & shadow
+        # detection" but nothing ever compared selectors across contracts, so
+        # the classic transparent-proxy clash (an implementation function whose
+        # selector equals the proxy's admin()) produced no finding while the
+        # phase checklist recorded the bug class as covered. (#3160)
+        from audit_core.models import (
+            CandidateInterface,
+            DetectedSelector,
+            SelectorFingerprint,
+        )
+        from audit_core.phases.p1_fingerprinting.selector_fingerprint import (
+            detect_selector_collisions,
+        )
+
+        results = [
+            SelectorFingerprint(
+                notes="Proxy.sol",
+                detectedSelectors=[
+                    DetectedSelector("f851a440", ["admin()"], "foundry-artifact")
+                ],
+                candidateInterfaces=[
+                    CandidateInterface(
+                        name="Proxy", selectors=["f851a440"], confidence="low"
+                    )
+                ],
+            ),
+            SelectorFingerprint(
+                notes="Impl.sol",
+                detectedSelectors=[
+                    DetectedSelector(
+                        "f851a440", ["collide_7912()"], "foundry-artifact"
+                    )
+                ],
+            ),
+        ]
+        kinds = {c["kind"] for c in detect_selector_collisions(results)}
+        assert kinds == {"signature-collision", "proxy-shadow"}
+
+    def test_uupsstyle_genuine_implementation_not_flagged(self):
+        # A contract that really implements upgradeTo(address) exposes the
+        # *canonical* signature — that is the same function, not a clash, and
+        # must not be reported as shadowed. (#3160)
+        from audit_core.models import DetectedSelector, SelectorFingerprint
+        from audit_core.phases.p1_fingerprinting.selector_fingerprint import (
+            detect_selector_collisions,
+        )
+
+        results = [
+            SelectorFingerprint(
+                notes="UUPS.sol",
+                detectedSelectors=[
+                    DetectedSelector(
+                        "3659cfe6", ["upgradeTo(address)"], "foundry-artifact"
+                    )
+                ],
+            )
+        ]
+        assert detect_selector_collisions(results) == []
+
+    def test_directory_guessed_signatures_withheld(self):
+        # 4byte/openchain/etherface return every published preimage of a
+        # selector; two of those mean the directory knows two candidates, not
+        # that this deployment dispatches two functions. Claiming a collision
+        # from a directory guess would fire on every selector with a public
+        # preimage collision, so it is withheld. (#3160)
+        from audit_core.models import DetectedSelector, SelectorFingerprint
+        from audit_core.phases.p1_fingerprinting.selector_fingerprint import (
+            detect_selector_collisions,
+        )
+
+        results = [
+            SelectorFingerprint(
+                notes="A.sol",
+                detectedSelectors=[
+                    DetectedSelector("aabbccdd", ["x()", "y()"], "4byte-api")
+                ],
+            )
+        ]
+        assert detect_selector_collisions(results) == []
+
+    def test_run_emits_collision_raw_artifact(self, tmp_path):
+        # The pass has to actually run inside run_selector_fingerprint, not just
+        # exist as a helper. (#3160)
+        out = tmp_path / "out"
+        for name, ids in (
+            ("Proxy", {"admin()": "f851a440", "implementation()": "5c60da1b",
+                       "upgradeTo(address)": "3659cfe6",
+                       "upgradeToAndCall(address,bytes)": "4f1ef286",
+                       "changeAdmin(address)": "8f283970"}),
+            ("Impl", {"collide_7912()": "f851a440"}),
+        ):
+            d = out / f"{name}.sol"
+            d.mkdir(parents=True)
+            (d / f"{name}.json").write_text(json.dumps({"methodIdentifiers": ids}))
+
+        outdir = tmp_path / "audit-output"
+        run_selector_fingerprint(
+            tmp_path, scope={}, fingerprint={}, environment={},
+            output_dir=outdir, skip_tools=True,
+        )
+        raw = list(outdir.rglob("*selector-collisions*"))
+        assert raw, "no selector-collisions raw artifact written"
+        assert "f851a440" in raw[0].read_text()
