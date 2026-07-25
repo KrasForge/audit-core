@@ -9013,6 +9013,14 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         "--skip-tools", action="store_true",
         help="Skip external tool invocations",
     )
+    # The handler passes markdown=getattr(args, "markdown", False), but the
+    # flag was never declared, so `_render_remediation` — a full, registered
+    # renderer — was unreachable from the CLI and the documented .md sibling
+    # could never be produced. (#2235)
+    p_rc.add_argument(
+        "--markdown", action="store_true",
+        help="Also write a Markdown sibling",
+    )
     p_rc.add_argument(
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
@@ -9119,6 +9127,14 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         "--skip-tools", action="store_true",
         help="Skip external tool invocations",
     )
+    # The handler passes markdown=getattr(args, "markdown", False), but the
+    # flag was never declared, so `_render_remediation` — a full, registered
+    # renderer — was unreachable from the CLI and the documented .md sibling
+    # could never be produced. (#2235)
+    p_rr.add_argument(
+        "--markdown", action="store_true",
+        help="Also write a Markdown sibling",
+    )
     p_rr.add_argument(
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
@@ -9140,7 +9156,17 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_rf.add_argument("--commit-range", type=str, default=None, dest="commit_range")
     p_rf.add_argument(
         "--status-overrides", type=Path, default=None, dest="status_overrides",
-        help="JSON of {findingId: {status, verdict, note}} auditor overrides",
+        help="Path to a JSON file of {findingId: {status, verdict, note}} "
+             "auditor overrides. Defaults to "
+             "<output-dir>/p9_remediation/status-overrides.json when present.",
+    )
+    # The handler passes markdown=getattr(args, "markdown", False), but the flag
+    # was never declared, so `_render_remediation` — a full, registered renderer
+    # — was unreachable from the CLI and the documented .md sibling could never
+    # be produced. (#2235)
+    p_rf.add_argument(
+        "--markdown", action="store_true",
+        help="Also write a Markdown sibling",
     )
     p_rf.add_argument(
         "--output-dir", type=Path, default=None,

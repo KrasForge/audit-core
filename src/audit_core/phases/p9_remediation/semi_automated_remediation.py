@@ -67,12 +67,71 @@ def _removed_lines(diff_text: str) -> list[str]:
     ]
 
 
+# The `diff --git a/OLD b/NEW` header is emitted for EVERY file in a diff and
+# names both sides, so it — not `+++ b/` — is the reliable way to know which
+# file the following hunks belong to. `+++ /dev/null` is what git emits for a
+# **deleted** file, and it matches no `^\+\+\+ b/` pattern: the two walkers
+# below used to leave `current` pointing at the *previous* file, so a deleted
+# file was invisible to `_touched_files` and its removals were misattributed.
+# That defeated the deleted-tests guard — the one check `review_single_fix`
+# deliberately feeds the full diff so it can see deleted-test hunks — in both
+# directions: a fix that deletes the test which caught the bug was never
+# flagged, and a fix that adds to a test file while deleting a source file was
+# flagged as deleting test lines. (#2228)
+_DIFF_GIT_RE = re.compile(r"^diff --git a/(?P<old>\S+) b/(?P<new>\S+)")
+_PLUS_HEADER_RE = re.compile(r"^\+\+\+ (?:b/)?(.+)$")
+_MINUS_HEADER_RE = re.compile(r"^--- (?:a/)?(.+)$")
+
+
+def _diff_file_blocks(diff_text: str):
+    """Yield ``(path, block_lines)`` per file in *diff_text*.
+
+    ``path`` is the new path, or — for a deleted file (`+++ /dev/null`) — the
+    old path, so a deletion is attributed to the file that was deleted rather
+    than to whichever file happened to precede it. (#2228)
+    """
+    current: str | None = None
+    pending_old: str | None = None
+    block: list[str] = []
+
+    def _flush():
+        if current is not None and block:
+            return (current, list(block))
+        return None
+
+    for line in diff_text.splitlines():
+        gm = _DIFF_GIT_RE.match(line)
+        if gm:
+            out = _flush()
+            if out:
+                yield out
+            block = []
+            pending_old = gm.group("old")
+            current = gm.group("new")
+            continue
+        pm = _PLUS_HEADER_RE.match(line)
+        if pm:
+            path = pm.group(1).strip()
+            if path == "/dev/null":
+                # Deleted file: attribute to the old path.
+                current = pending_old or current
+            else:
+                current = path
+            continue
+        if _MINUS_HEADER_RE.match(line):
+            continue
+        block.append(line)
+    out = _flush()
+    if out:
+        yield out
+
+
 def _touched_files(diff_text: str) -> list[str]:
+    """Every file the diff touches, **including deleted ones**. (#2228)"""
     files: list[str] = []
-    for m in re.finditer(r"^\+\+\+ b/(.+)$", diff_text, re.MULTILINE):
-        f = m.group(1).strip()
-        if f and f != "/dev/null" and f not in files:
-            files.append(f)
+    for path, _block in _diff_file_blocks(diff_text):
+        if path and path not in files:
+            files.append(path)
     if not files:
         for m in re.finditer(r"^diff --git a/\S+ b/(\S+)", diff_text, re.MULTILINE):
             f = m.group(1).strip()
@@ -83,55 +142,66 @@ def _touched_files(diff_text: str) -> list[str]:
 
 _HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 
+# `\ No newline at end of file` is a marker, not a diff line. Counting it as
+# context shifted every later added-line number by one, so `diff_scoped_rescan`
+# kept or dropped the wrong detector hits — both directions wrong, silently.
+# 9A's `_substantive_change_to_file` already skips it; the two walkers in this
+# phase disagreed on the same marker. (#2233)
+_DIFF_MARKER_PREFIXES = ("\\",)
+
 
 def _added_line_numbers(diff_text: str) -> dict[str, set[int]]:
     """Map each touched file → new-file line numbers of its ``+`` lines."""
     result: dict[str, set[int]] = {}
-    current: str | None = None
-    lineno = 0
-    for line in diff_text.splitlines():
-        m = re.match(r"^\+\+\+ b/(.+)$", line)
-        if m:
-            current = m.group(1).strip()
-            if current == "/dev/null":
-                current = None
-            lineno = 0
-            continue
-        hunk = _HUNK_RE.match(line)
-        if hunk:
-            lineno = int(hunk.group(1))
-            continue
-        if current is None or line.startswith(("+++", "---")):
-            continue
-        if line.startswith("+"):
-            result.setdefault(current, set()).add(lineno)
-            lineno += 1
-        elif not line.startswith("-"):
-            lineno += 1
+    for path, block in _diff_file_blocks(diff_text):
+        lineno = 0
+        for line in block:
+            hunk = _HUNK_RE.match(line)
+            if hunk:
+                lineno = int(hunk.group(1))
+                continue
+            if line.startswith(_DIFF_MARKER_PREFIXES):
+                continue
+            if line.startswith("+"):
+                result.setdefault(path, set()).add(lineno)
+                lineno += 1
+            elif not line.startswith("-"):
+                lineno += 1
     return result
 
 
 def _removed_line_counts(diff_text: str) -> dict[str, int]:
     """Map each touched file → count of its removed (``-``) lines.
 
-    Attributes removals to the file whose ``+++ b/`` header currently applies,
-    so "did *this* file lose lines" is answerable per-file (unlike the
-    diff-global :func:`_removed_lines`).
+    Attributes removals to the file the hunk actually belongs to — including a
+    deleted file, whose removals used to land on the previous file. (#2228)
     """
     result: dict[str, int] = {}
-    current: str | None = None
-    for line in diff_text.splitlines():
-        m = re.match(r"^\+\+\+ b/(.+)$", line)
-        if m:
-            current = m.group(1).strip()
-            if current == "/dev/null":
-                current = None
-            continue
-        if current is None or line.startswith(("---", "+++")):
-            continue
-        if line.startswith("-"):
-            result[current] = result.get(current, 0) + 1
+    for path, block in _diff_file_blocks(diff_text):
+        for line in block:
+            if line.startswith(_DIFF_MARKER_PREFIXES):
+                continue
+            if line.startswith("-"):
+                result[path] = result.get(path, 0) + 1
     return result
+
+
+def _same_path(a: str, b: str) -> bool:
+    """Whether two paths refer to the same file, by whole path segments.
+
+    ``base in f or f in base`` treated a finding's filename as related to any
+    same-named neighbour, so a fix that touches only ``MockVault.sol`` or
+    ``VaultHelper.sol`` counted as touching a ``Vault.sol`` finding's locus and
+    was never flagged — the exact path-substring weakness #1221 fixed for
+    ``_diff_header_matches`` in the sibling 9A module, never carried across.
+    Both failures are false-negative: the checks stay quiet when they should
+    speak. (#2234)
+    """
+    x = (a or "").strip().lstrip("./")
+    y = (b or "").strip().lstrip("./")
+    if not x or not y:
+        return False
+    return x == y or x.endswith("/" + y) or y.endswith("/" + x)
 
 
 # ── 9B.1  Fix-Diff Review ──────────────────────────────────────────────
@@ -227,7 +297,7 @@ def detect_suspicious(
     if target:
         base = target.split(":")[0]
         code_files = [f for f in files if not _TEST_PATH_RE.search(f)]
-        unrelated = [f for f in code_files if base not in f and f not in base]
+        unrelated = [f for f in code_files if not _same_path(base, f)]
         if code_files and unrelated == code_files:
             reasons.append(
                 f"fix touches files unrelated to finding location {base}: "
@@ -246,26 +316,77 @@ _STORAGE_DECL_RE = re.compile(
     r"^\s*(?:mapping\s*\(|uint\d*|int\d*|address|bool|bytes\d*|string)\b"
     r"[^;=]*\b(?:public|private|internal)\b[^;]*;",
 )
+# A hunk section heading that names a function — everything added inside such a
+# hunk is function-local, so a bare `uint256 total;` there is a local variable,
+# not a new storage slot. (#2229)
+_HUNK_FN_CONTEXT_RE = re.compile(
+    r"^@@[^@]*@@\s*.*\b(?:function|constructor|modifier|fn)\b",
+)
+
 _STORAGE_SIMPLE_RE = re.compile(
     r"^\s*(?:mapping\s*\([^;]*\)|uint\d*|int\d*|address|bool|bytes\d*|string)"
     r"\s+[A-Za-z_]\w*\s*;",
 )
 
 
+_FN_KEYWORD_RE = re.compile(r"\b(?:function|constructor|modifier|receive|fallback)\b")
+
+
+def _added_lines_scoped(diff_text: str):
+    """Yield ``(raw_added_line, is_contract_level)`` for every ``+`` line.
+
+    ``is_contract_level`` is False when the line sits inside a function body, so
+    a `uint256 total;` declared as a local is not mistaken for a new storage
+    slot. Scope comes from the hunk's ``@@ … @@`` section heading (git names the
+    enclosing declaration) plus brace depth tracked across the hunk's context
+    and added lines — the diff carries enough context at ``--unified=3``. (#2229)
+    """
+    for _path, block in _diff_file_blocks(diff_text):
+        in_function = False
+        depth = 0
+        for line in block:
+            if _HUNK_RE.match(line):
+                in_function = bool(_HUNK_FN_CONTEXT_RE.match(line))
+                depth = 0
+                continue
+            if line.startswith(_DIFF_MARKER_PREFIXES) or line.startswith("-"):
+                continue
+            body = line[1:] if line.startswith("+") else line
+            code = re.sub(r"//.*$", "", body)
+
+            if line.startswith("+"):
+                yield line, not in_function
+
+            if _FN_KEYWORD_RE.search(code):
+                in_function = True
+                depth = 0
+            depth += code.count("{") - code.count("}")
+            if in_function and depth <= 0 and "}" in code:
+                in_function = False
+
+
 def scan_regression(diff_text: str) -> tuple[list[str], list[str], list[str]]:
     """9B.2 — new external calls, new storage vars, new privileged paths."""
-    added = _added_lines(diff_text)
     ext_calls: list[str] = []
     storage_vars: list[str] = []
     priv_paths: list[str] = []
 
-    for raw in added:
-        line = raw.strip()
+    for raw, contract_level in _added_lines_scoped(diff_text):
+        line = raw.strip().lstrip("+").strip() if raw.startswith("+") else raw.strip()
         if not line or line.startswith("//"):
             continue
         if _EXT_CALL_RE.search(line):
             ext_calls.append(line[:160])
-        if _STORAGE_DECL_RE.match(raw) or _STORAGE_SIMPLE_RE.match(raw):
+        # `_STORAGE_DECL_RE` requires an explicit visibility keyword, which a
+        # local cannot carry, so it is safe anywhere. `_STORAGE_SIMPLE_RE` has no
+        # such anchor — unscoped, it reported every function-local declaration as
+        # a new storage var, which on an upgradeable target flipped
+        # storageLayoutSafe to False, produced a `reject` verdict and blocked
+        # engagement sign-off for a correct fix. (#2229)
+        if _STORAGE_DECL_RE.match(raw[1:] if raw.startswith("+") else raw) or (
+            contract_level
+            and _STORAGE_SIMPLE_RE.match(raw[1:] if raw.startswith("+") else raw)
+        ):
             storage_vars.append(line[:160])
         if _ACCESS_RE.search(line):
             priv_paths.append(line[:160])
@@ -342,7 +463,7 @@ def detect_incomplete_fix(
         if not loc:
             continue
         base = loc.split(":")[0]
-        if any(base in f or f in base for f in files_touched):
+        if any(_same_path(base, f) for f in files_touched):
             continue
         if loc not in locations:
             locations.append(loc)
@@ -437,21 +558,27 @@ def diff_scoped_rescan(
 # ── 9B.5  Fix-vs-Mitigation Classification ─────────────────────────────
 
 
+_MITIGATION_MARKER_RE = re.compile(
+    r"whenNotPaused|Pausable|pause\s*\(|_pause\s*\(|TimelockController"
+    r"|maxCap|rateLimit|cooldown|circuitBreaker",
+    re.IGNORECASE,
+)
+
+
 def classify_fix_vs_mitigation(category: str, diff_text: str) -> str:
-    """9B.5 — a root-cause fix vs a compensating control (mitigation)."""
+    """9B.5 — a root-cause fix vs a compensating control (mitigation).
+
+    Only ``guard-added`` can yield ``mitigation``: rewriting or removing the
+    vulnerable logic, and tightening access to it, all address the root cause
+    even when the same diff happens to add a pause/cap marker. Everything else
+    is a fix. (#2239 — the marker scan used to run on every call, before an
+    early return that could not use it, and a trailing ``access-tightened``
+    branch returned the same value as the fallthrough.)
+    """
+    if category != "guard-added":
+        return "fix"
     added_text = "\n".join(_added_lines(diff_text))
-    mitigation_markers = re.search(
-        r"whenNotPaused|Pausable|pause\s*\(|_pause\s*\(|TimelockController"
-        r"|maxCap|rateLimit|cooldown|circuitBreaker",
-        added_text, re.IGNORECASE,
-    )
-    if category in ("logic-rewrite", "removal"):
-        return "fix"
-    if category == "guard-added" and mitigation_markers:
-        return "mitigation"
-    if category == "access-tightened":
-        return "fix"
-    return "fix"
+    return "mitigation" if _MITIGATION_MARKER_RE.search(added_text) else "fix"
 
 
 # ── per-fix review ─────────────────────────────────────────────────────

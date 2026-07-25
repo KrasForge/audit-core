@@ -1,0 +1,14 @@
+{
+  "tasks": [
+    {
+      "findingId": "",
+      "commitHash": "",
+      "targetFields": [],
+      "context": {},
+      "instructions": ""
+    }
+  ],
+  "taskCount": 0,
+  "schemaHint": {},
+  "notes": ""
+}

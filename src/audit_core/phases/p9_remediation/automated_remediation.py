@@ -142,6 +142,15 @@ def verify_fixes(
         )
         verifications.append(v)
 
+    # One suite run for the whole phase, fanned out — `regressionResult` is a
+    # suite-wide signal by construction (`--fail-fast` aborts at the first
+    # failure), so every finding must see the same value. (#2232)
+    if verifications:
+        regression = _run_regression_suite(repo, skip_tools=skip_tools)
+        if regression:
+            for v in verifications:
+                v.regressionResult = regression
+
     _log(f"verified {len(verifications)} fixes")
     return verifications
 
@@ -506,15 +515,24 @@ def _verify_single_fix(
     if poc:
         v.pocResult = reexecute_poc(repo, poc, skip_tools=skip_tools)
 
-    # Re-run tests if forge is available
-    if not skip_tools and which("forge") and (repo / "foundry.toml").exists():
-        test_result = run(["forge", "test", "--fail-fast"], cwd=repo, timeout=180)
-        if test_result.returncode == 0:
-            v.regressionResult = "pass"
-        else:
-            v.regressionResult = "fail"
-
     return v
+
+
+def _run_regression_suite(repo: Path, *, skip_tools: bool = False) -> str:
+    """Run the project's test suite once and return "pass"/"fail"/"".
+
+    This used to live inside `_verify_single_fix`, i.e. inside the per-finding
+    loop — but the command takes no per-finding argument (no `--match-test`, no
+    `--match-path`), so it was the same invocation every iteration against the
+    same worktree, producing the same value for all N findings. At `timeout=180`
+    a 20-finding engagement spent up to an hour recomputing one boolean, and a
+    flaky suite could report a self-inconsistent regression state across
+    `fixes[]`. Hoisted so it runs once and fans out. (#2232)
+    """
+    if skip_tools or not which("forge") or not (repo / "foundry.toml").exists():
+        return ""
+    result = run(["forge", "test", "--fail-fast"], cwd=repo, timeout=180)
+    return "pass" if result.returncode == 0 else "fail"
 
 
 # ── 9A.2  Deployment Verification ──────────────────────────────────────
@@ -704,12 +722,14 @@ def _check_bytecode_match(
 # ── 9A.3  Operational Readiness ─────────────────────────────────────────
 
 
-def assess_operational_readiness(
-    repo: Path,
-    *,
-    skip_tools: bool = False,
-) -> OperationalReadiness:
-    """9A.3 — Scan for operational readiness indicators."""
+def assess_operational_readiness(repo: Path) -> OperationalReadiness:
+    """9A.3 — Scan for operational readiness indicators.
+
+    Takes no ``skip_tools``: the body only globs and regexes source — no
+    subprocess, no ``which()`` — so the knob was inert. (Unlike #1275, where
+    dropping ``skip_tools`` genuinely defeated the offline-first contract;
+    here there is nothing to skip.) (#2239)
+    """
     op = OperationalReadiness()
 
     dirs = ["src", "contracts", "solidity", "protocol", "script", "deploy"]
@@ -932,9 +952,7 @@ def run_automated_remediation(
     )
 
     # 9A.3
-    rem.operationalReadiness = assess_operational_readiness(
-        repo, skip_tools=skip_tools,
-    )
+    rem.operationalReadiness = assess_operational_readiness(repo)
 
     # 9A.4 — capture knowledge from the same delivered finding set
     rem.knowledgeCaptured = capture_knowledge(

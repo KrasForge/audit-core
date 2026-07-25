@@ -246,7 +246,7 @@ def test_verify_deployment_commit_mismatch(tmp_path: Path) -> None:
 
 
 def test_operational_readiness_empty(tmp_path: Path) -> None:
-    op = assess_operational_readiness(tmp_path, skip_tools=True)
+    op = assess_operational_readiness(tmp_path)
     assert isinstance(op, OperationalReadiness)
     assert op.keyManagement == ""
     assert op.monitoring == []
@@ -267,7 +267,7 @@ contract Gov is Ownable, Pausable {
     }
 }
 """)
-    op = assess_operational_readiness(tmp_path, skip_tools=True)
+    op = assess_operational_readiness(tmp_path)
     assert "Ownable" in op.keyManagement or "access control" in op.keyManagement.lower()
     assert "emergency" in op.emergencyProcedures.lower() or len(op.emergencyProcedures) > 0
     assert "FeeUpdated" in op.monitoring
@@ -284,7 +284,7 @@ contract E {
     }
 }
 """)
-    op = assess_operational_readiness(tmp_path, skip_tools=True)
+    op = assess_operational_readiness(tmp_path)
     assert "A" in op.monitoring
     assert "B" in op.monitoring
 

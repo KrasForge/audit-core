@@ -41,6 +41,8 @@ from audit_core.models import (
     ReportValidation,
     ReviewPrep,
     ReviewWorkspace,
+    RootCauseVerdictApplyResult,
+    RootCauseVerdictTasks,
     ScopeArtefact,
     ScopeConflicts,
     ScopeSignoff,
@@ -107,6 +109,16 @@ _TEMPLATE_MODEL_MAP: dict[tuple[str, str], type] = {
     ("p8_reporting", "disclosure.json"): DisclosurePlan,
     ("p9_remediation", "remediation.json"): Remediation,
     ("p9_remediation", "remediation-review.json"): RemediationReview,
+    # Posture-B artefacts. They shipped no golden template, so neither
+    # `validate._check_template_shapes` nor `doctor._check_contracts` — both of
+    # which walk the *template* directory — could contract-check them, and
+    # `test_every_template_accounted_for` is one-directional so CI could not see
+    # the absence either. `rootcause-verdicts.json` is a durable overlay that
+    # accumulates across runs and is explicitly protected from clobbering
+    # (#1761), so it is exactly the artefact where a shape regression should be
+    # caught mechanically. (#2238)
+    ("p9_remediation", "rootcause-verdict-tasks.json"): RootCauseVerdictTasks,
+    ("p9_remediation", "rootcause-verdicts.json"): RootCauseVerdictApplyResult,
     ("p10_monitoring", "monitoring.json"): Monitoring,
     ("p0_scoping", "scope-conflicts.json"): ScopeConflicts,
     ("p0_scoping", "scope-signoff.json"): ScopeSignoff,
@@ -336,6 +348,88 @@ def test_template_documents_every_model_field(
         f"Add them to the template with type-correct empty values, or record the "
         f"omission in _UNDECLARED_OK with a reason."
     )
+
+
+# Declared output artefacts that ship no golden template yet. Both contract
+# checkers walk the *template* directory — `validate._check_template_shapes`
+# (validate.py) and `doctor._check_contracts` — so an artefact with no template
+# is invisible to them: doctor's "a top-level key present in the run artefact
+# but absent from the golden template is undeclared output" rule never runs, and
+# validate's shape check never runs.
+#
+# This list is the enumerated backlog, not an exemption: it fails the build the
+# moment a NEW artefact is added without a template, and each entry here is a
+# recorded decision that can be worked off. #2238 called out the two p9
+# posture-B artefacts specifically — those now ship templates and are absent
+# from this list. (#2238)
+_TEMPLATE_BACKLOG: set[tuple[str, str]] = {
+    ("p2_threat_modeling", "assumption-liveness.json"),
+    ("p6_exploit_development", "author-field-proposals.json"),
+    ("p6_exploit_development", "author-field-tasks.json"),
+    ("p2_threat_modeling", "config-interactions.json"),
+    ("p2_threat_modeling", "cross-chain-code-scan.json"),
+    ("p2_threat_modeling", "cross-instance-invariants.json"),
+    ("p6_exploit_development", "economic-attack-paths.json"),
+    ("p6_exploit_development", "economic-modeling.json"),
+    ("p2_threat_modeling", "expected-policies.json"),
+    ("p4_manual_review", "finding-proposal-tasks.json"),
+    ("p4_manual_review", "finding-proposals-applied.json"),
+    ("p1_fingerprinting", "graph-analysis.json"),
+    ("p2_threat_modeling", "message-catalog.json"),
+    ("p2_threat_modeling", "message-lifecycle.json"),
+    ("p2_threat_modeling", "oapp-integration-misuse.json"),
+    ("p3_automated_triage", "p3-visualizations.json"),
+    ("p6_exploit_development", "refutation-tasks.json"),
+    ("p6_exploit_development", "refutations.json"),
+    ("p8_reporting", "report-writeup-tasks.json"),
+    ("p8_reporting", "report-writeups-applied.json"),
+    ("p2_threat_modeling", "scenario-harnesses.json"),
+    ("p7_severity_triage", "severity-decision-tasks.json"),
+    ("p7_severity_triage", "severity-decisions-applied.json"),
+    ("p1_fingerprinting", "skeleton.json"),
+    ("p2_threat_modeling", "state-machine-analysis.json"),
+    ("p4_manual_review", "surface-sweep.json"),
+    ("p5_dynamic_analysis", "two-instance-harness.json"),
+    ("p1_fingerprinting", "value-flow-completeness.json"),
+    ("p2_threat_modeling", "vm-semantic-diff.json"),
+}
+
+
+def test_every_declared_artefact_has_a_template() -> None:
+    """The complementary direction of `test_every_template_accounted_for`.
+
+    That test asserts template→model and never model→template, so an artefact
+    written to disk with no golden template was not a failure. This asserts the
+    other direction against the MCP artefact registry — the authoritative list
+    of what the pipeline actually writes. (#2238)
+    """
+    from audit_core.mcp_server import _ARTIFACT_MAP
+
+    root = _templates_root()
+    missing: list[str] = []
+    for filename, value in sorted(_ARTIFACT_MAP.items()):
+        phase = value[0] if isinstance(value, (tuple, list)) else value
+        if (phase, filename) in _TEMPLATE_BACKLOG:
+            continue
+        if not (root / phase / filename).is_file():
+            missing.append(f"{phase}/{filename}")
+
+    assert not missing, (
+        f"declared artefacts with no golden template: {missing}. Add one under "
+        f"src/audit_core/json/<phase>/ (and map it in _TEMPLATE_MODEL_MAP when it "
+        f"has a model), or add it to _TEMPLATE_BACKLOG with the others. Without a "
+        f"template neither validate nor doctor can contract-check the artefact."
+    )
+
+
+def test_template_backlog_is_accurate() -> None:
+    """A backlog entry that now has a template must be removed from the list."""
+    root = _templates_root()
+    stale = [
+        f"{phase}/{name}" for phase, name in sorted(_TEMPLATE_BACKLOG)
+        if (root / phase / name).is_file()
+    ]
+    assert not stale, f"_TEMPLATE_BACKLOG lists artefacts that now have templates: {stale}"
 
 
 def test_init_output_creates_all_templates(tmp_path: Path) -> None:

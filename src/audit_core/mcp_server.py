@@ -4461,9 +4461,24 @@ async def remediation_check(
     # Parity with the CLI: validated-findings.json carries the PoCs that
     # verify_fixes re-executes; without it the MCP path skips PoC re-run.
     validated = _upstream(o, "p6_exploit_development", "validated-findings.json")
+    # Degrade like the CLI does: `deployment_info` is optional by construction
+    # (`verify_deployment({})` returns an all-unverified block by design,
+    # #1223), so a missing or malformed file must not abort the whole phase.
+    # The MCP path used to call `json.loads` bare, so a non-existent path raised
+    # FileNotFoundError and a hand-edited file with a trailing comma raised
+    # JSONDecodeError — losing 9A entirely to an optional input. Keep "not
+    # supplied" and "supplied but unreadable" distinguishable. (#2231, #1279)
     dep_info: dict | None = None
+    dep_info_note = ""
     if deployment_info:
-        dep_info = json.loads(Path(deployment_info).read_text())
+        try:
+            dep_info = json.loads(Path(deployment_info).read_text())
+        except (OSError, json.JSONDecodeError) as exc:
+            dep_info = None
+            dep_info_note = (
+                f"deployment-info at {deployment_info} was supplied but could "
+                f"not be read ({type(exc).__name__}); deployment left unverified"
+            )
     # Load any existing remediation up-front: its 9B review supplies the
     # storageLayoutSafe evidence, and is merged back to preserve 9B/9C. (#1231/#1219)
     existing_rem = _upstream(o, "p9_remediation", "remediation.json")
@@ -4482,6 +4497,10 @@ async def remediation_check(
     )
     # merge over any existing file so re-running 9A preserves 9B/9C fields (#1219)
     merged_rem = merge_remediation(existing_rem or None, result.to_dict())
+    if dep_info_note:
+        # "unreadable" must not read as "not supplied". (#2231, #1279)
+        notes = str(merged_rem.get("notes") or "").strip()
+        merged_rem["notes"] = f"{notes}; {dep_info_note}".lstrip("; ")
     return await _write_and_return(p9 / "remediation.json", merged_rem, ctx)
 
 
@@ -4540,7 +4559,22 @@ async def remediation_review(
     if not findings.get("findings"):
         findings = _upstream(o, "p7_severity_triage", "triaged-findings.json")
     triage = _upstream(o, "p7_severity_triage", "triaged-findings.json")
+    if not triage:
+        # `detect_incomplete_fix` has dedicated handling — and dedicated tests
+        # (#1218) — for the p3 `confirmedLeads`/`suspicious` bucket shapes, and
+        # only the CLI supplied them. Via MCP those code paths were unreachable,
+        # so incomplete-fix detection went dark whenever p7 was absent. (#2230)
+        triage = _upstream(o, "p3_automated_triage", "triage.json")
     scope = _upstream(o, "p0_scoping", "scope.json")
+    if not scope:
+        # The CLI also falls back to a repo-root scope.json; without it
+        # `upgradeable` is misdetected on the MCP path. (#2230)
+        try:
+            root_scope = r / "scope.json"
+            if root_scope.is_file():
+                scope = json.loads(root_scope.read_text())
+        except (OSError, ValueError):
+            scope = {}
     fingerprint = _upstream(o, "p1_fingerprinting", "fingerprint.json")  # #1226
     result = run_semi_automated_remediation(
         r, remediation,
@@ -4580,11 +4614,20 @@ async def remediation_finalize(
         findings = _upstream(o, "p7_severity_triage", "triaged-findings.json")
     scope = _upstream(o, "p0_scoping", "scope.json")
     rootcause_verdicts = _upstream(o, "p9_remediation", "rootcause-verdicts.json")
+    # `status_overrides` is the sole manual lever of the manual tier, and the
+    # CLI reads it from p9_remediation/status-overrides.json. The MCP tool took
+    # an inline param only and never consulted the file, so an auditor who wrote
+    # their accept/reject decisions there and then drove `/remediate` (which
+    # runs these tools) had them silently discarded. Inline wins; the file is no
+    # longer invisible. (#2230, #1228)
+    overrides = status_overrides or _upstream(
+        o, "p9_remediation", "status-overrides.json",
+    ) or None
     result = run_manual_remediation(
         r, remediation, review,
         findings=findings, scope=scope,
         auditor=auditor, date=date, verified_commit_range=commit_range,
-        status_overrides=status_overrides or None,
+        status_overrides=overrides,
         rootcause_verdicts=rootcause_verdicts or None,
         output_dir=p9,
     )

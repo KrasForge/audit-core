@@ -29,6 +29,9 @@ from audit_core.models import (
     RootCauseVerdictTask,
     RootCauseVerdictTasks,
 )
+from audit_core.phases.p9_remediation.manual_remediation import (
+    normalise_fix_status,
+)
 from audit_core.phases.p9_remediation.semi_automated_remediation import _fix_diff
 from audit_core.runner import log
 
@@ -47,7 +50,7 @@ _INSTRUCTIONS = (
     "evidence for the auditor's accept/reject — it does not decide it."
 )
 
-# Fix statuses that carry a commit worth reviewing.
+# Fix statuses that carry a commit worth reviewing (post-normalisation).
 _REVIEWABLE = {"fix-identified", "fix-referenced"}
 
 
@@ -83,7 +86,13 @@ def prepare_rootcause_verdict_tasks(
     for fix in fixes:
         if not isinstance(fix, dict):
             continue
-        if fix.get("status") not in _REVIEWABLE:
+        # Normalise the documented legacy spellings first: three of the four
+        # map to `fix-identified`, i.e. 9C treats them as reviewable fixes
+        # carrying a commit, but the raw string missed `_REVIEWABLE` and they
+        # were dropped — so the fix marked most confidently complete got no
+        # independent root-cause review. (#2237, #1230)
+        norm_status, _root_cause = normalise_fix_status(fix.get("status") or "")
+        if norm_status not in _REVIEWABLE:
             continue
         fid = str(fix.get("findingId", ""))
         commit = str(fix.get("commitHash", ""))

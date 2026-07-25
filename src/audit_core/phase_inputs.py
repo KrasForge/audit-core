@@ -145,6 +145,43 @@ PHASE_INPUTS: dict[str, PhaseInputSpec] = {
         ),
         scalar_args=("fix_branch", "base_branch", "skip_tools"),
     ),
+    # Phase 9B — Fix-diff review. Declared so the parity test covers it: the two
+    # entrypoints had drifted — only the CLI fell back to p3 triage.json (which
+    # `detect_incomplete_fix` has dedicated handling and tests for) and to a
+    # repo-root scope.json, so incomplete-fix detection went dark and
+    # `upgradeable` was misdetected on the MCP path. (#2230)
+    "remediation_review": PhaseInputSpec(
+        key="remediation_review",
+        output_phase="p9_remediation",
+        output_file="remediation-review.json",
+        cli_handler="_cmd_remediation_review",
+        mcp_tool="remediation_review",
+        artifacts=(
+            Artifact("remediation", "p9_remediation", "remediation.json"),
+            Artifact("findings", "p4_manual_review", "findings.json"),
+            Artifact("triage", "p7_severity_triage", "triaged-findings.json"),
+            Artifact("scope", "p0_scoping", "scope.json"),
+        ),
+        scalar_args=("skip_tools",),
+    ),
+    # Phase 9C — Finalisation. `status-overrides.json` is auditor-authored
+    # *input* that lives in an output directory, and is the sole manual lever of
+    # the manual tier; the MCP tool never read it. (#2230, #1228)
+    "remediation_finalize": PhaseInputSpec(
+        key="remediation_finalize",
+        output_phase="p9_remediation",
+        output_file="remediation.json",
+        cli_handler="_cmd_remediation_finalize",
+        mcp_tool="remediation_finalize",
+        artifacts=(
+            Artifact("remediation", "p9_remediation", "remediation.json"),
+            Artifact("review", "p9_remediation", "remediation-review.json"),
+            Artifact("findings", "p4_manual_review", "findings.json"),
+            Artifact("scope", "p0_scoping", "scope.json"),
+            Artifact("status_overrides", "p9_remediation", "status-overrides.json"),
+            Artifact("rootcause_verdicts", "p9_remediation", "rootcause-verdicts.json"),
+        ),
+    ),
     # Phase 10 — Monitoring setup: derives the monitoring plan from the terminal
     # remediation artifact plus upstream context.
     "monitoring_setup": PhaseInputSpec(

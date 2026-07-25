@@ -176,8 +176,29 @@ remediation_finalize(repo="/path/to/target")      # → terminal remediation.jso
 # CLI equivalent
 audit-core rc /path/to/target --fix-branch fix/audit-2026 --base-branch audited-commit
 audit-core rr /path/to/target
-audit-core rfin /path/to/target --status-overrides F-07=partial
+audit-core rfin /path/to/target \
+  --status-overrides audit-output/p9_remediation/status-overrides.json
 ```
+
+`--status-overrides` takes a **path to a JSON file**, not an inline
+`key=value`. The file maps each finding id to a nested override object:
+
+```json
+{
+  "F-07": {
+    "status": "partial",
+    "verdict": "reject",
+    "note": "root cause survives on the ETH path"
+  }
+}
+```
+
+A bare `F-07=partial` is coerced by argparse to `Path("F-07=partial")`, which
+does not exist — the command then exits 0 having applied nothing. A flat
+`{"F-07": "partial"}` is likewise ignored: `derive_statuses` only honours the
+nested shape. The file is read from
+`audit-output/p9_remediation/status-overrides.json` by default, so the flag is
+only needed to point elsewhere.
 
 Terse returns are on by default: each tool writes its artifact and returns a compact digest
 (counts + an `audit://<name>` resource URI); read the full `remediation.json` via that

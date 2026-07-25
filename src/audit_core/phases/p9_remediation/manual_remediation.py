@@ -132,6 +132,24 @@ _LEGACY_FIX_STATUS: dict[str, tuple[str, bool]] = {
     "not-fixed": ("no-fix-found", False),
 }
 
+def normalise_fix_status(raw: str) -> tuple[str, bool]:
+    """A fix's status in the code vocabulary, plus whether it addressed the root
+    cause — honouring the documented legacy spellings.
+
+    #1230 established that a ``remediation.json`` hand-edited against the older
+    documented vocabulary (``verified`` / ``incomplete`` /
+    ``new-issue-introduced``) must still be honoured, not silently demoted.
+    Exported so every consumer shares one vocabulary and one normaliser: the
+    posture-B prepare step filtered on the code spellings only, so the fixes an
+    auditor marked most confidently complete got no root-cause review task at
+    all — the inverse of the intent. (#1230, #2237)
+    """
+    key = (raw or "").strip()
+    if key in _LEGACY_FIX_STATUS:
+        return _LEGACY_FIX_STATUS[key]
+    return key, False
+
+
 # Documented pocResult spellings → the code vocabulary ``reexecute_poc`` emits,
 # so a documented ``still-passes`` is recognised as a refutation rather than
 # ignored. (#1230)
@@ -218,7 +236,7 @@ def derive_statuses(
         # is honoured, not demoted. Code values pass through unchanged. (#1230)
         raw_status = (fix.get("status") or "").strip()
         if raw_status in _LEGACY_FIX_STATUS:
-            fix_status, root_cause = _LEGACY_FIX_STATUS[raw_status]
+            fix_status, root_cause = normalise_fix_status(raw_status)
         else:
             fix_status = raw_status
             root_cause = bool(fix.get("rootCauseAddressed"))
@@ -233,15 +251,24 @@ def derive_statuses(
         regression_fails = regression == "fail"
 
         # status
-        if rv is not None and rv.classification == "mitigation":
+        #
+        # The PoC/regression gate is tested FIRST. It used to sit below the
+        # mitigation branch, so a fix classified `mitigation` — which
+        # `classify_fix_vs_mitigation` assigns to any guard-added diff carrying a
+        # pause/cap/timelock/cooldown marker, a routine shape — was stamped
+        # `mitigated`/`accept` even when the re-run PoC still reproduced the
+        # exploit and the suite failed, with an empty note. A compensating
+        # control that demonstrably does not stop the exploit is not a
+        # mitigation. (#2227, #1220)
+        if poc_refutes or regression_fails:
+            # Re-run PoC still lands, or the fix breaks the suite → NOT fixed.
+            status = "partial"
+        elif rv is not None and rv.classification == "mitigation":
             status = "mitigated"
         elif rv is not None and rv.incompleteFix:
             status = "partial"
         elif fix_status == "no-fix-found":
             status = "acknowledged"
-        elif poc_refutes or regression_fails:
-            # Re-run PoC still lands, or the fix breaks the suite → NOT fixed.
-            status = "partial"
         elif fix_status == "fix-identified" and root_cause:
             status = "fixed"
         elif fix_status == "fix-identified":
@@ -359,7 +386,7 @@ def build_fix_review_letter(
 
 
 def run_manual_remediation(
-    repo: Path,
+    repo: Path,  # noqa: ARG001 — kept for call-site symmetry with 9A/9B
     remediation: dict,
     remediation_review: dict,
     *,
