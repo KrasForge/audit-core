@@ -1,6 +1,6 @@
 # MCP tool reference
 
-The exhaustive catalog of the **199 `mcp__audit-core__*` tools** the audit-core
+The exhaustive catalog of the **219 `mcp__audit-core__*` tools** the audit-core
 MCP server registers, grouped by their phase gate. This is the companion to the
 [tool surface](tool-surface.md) overview — that doc explains the model (two
 front-ends, gating, terse returns, the skeleton); this one names every tool.
@@ -45,7 +45,7 @@ utilities, and — because Phase 3 alone owns ~63 source-level scanners — four
 | `set_phase("p3")` | Narrow the live registry to Phase 3 orchestration + `core` (the scanners hide) |
 | `set_phase("p3-scan:erc")` | Expose just the ERC-family scanners + `core` |
 | `set_phase("p1,p2")` | Two phases at once (comma/space-separated) |
-| `set_phase("all")` | Restore the full 199-tool surface |
+| `set_phase("all")` | Restore the full 219-tool surface |
 
 The selector accepts a phase (`p0`..`p10`), a sub-group (`p3-scan:core`,
 `p3-scan:erc`, `p3-scan:aa`, `p3-scan:crypto`, or `p3-scan` for all four),
@@ -120,7 +120,7 @@ Cross-phase utilities that survive every `set_phase`.
 | `tools_report` | Report which optional external tools are installed on PATH |
 | `validate` | Validate `audit-output` artifacts for schema and cross-phase drift |
 
-### `p0` — Scoping (10)
+### `p0` — Scoping (12)
 
 `p0_scoping/` — establish the engagement's ground truth before any analysis.
 
@@ -139,7 +139,7 @@ Cross-phase utilities that survive every `set_phase`.
 | `scope_conflicts` | 0B — Semi-automated scope reconciliation: out-of-scope conflicts, dependency scope |
 | `scope_signoff` | 0C — Client scope sign-off: agreed in-scope set, out-of-scope acknowledgements |
 
-### `p1` — Fingerprinting (30)
+### `p1` — Fingerprinting (31)
 
 `p1_fingerprinting/` — what the system is, who can do what, where value moves,
 and which code to read first. The heaviest phase for orientation tooling.
@@ -176,8 +176,9 @@ and which code to read first. The heaviest phase for orientation tooling.
 | `erc_compliance` | ERC compliance matrix |
 | `fork_delta` | Identify forks of canonical upstreams and diff the delta |
 | `skeleton` | Signature-level source skeleton: every contract/interface/module with bodies elided |
+| `value_flow_completeness` | 1.2.4 — Negative-space value-flow analysis: what should move but can't |
 
-### `p2` — Threat modeling (18)
+### `p2` — Threat modeling (21)
 
 `p2_threat_modeling/` — trust boundaries, invariants, attack trees, and the
 risk-prioritised review lanes that drive the rest of the audit.
@@ -202,8 +203,11 @@ risk-prioritised review lanes that drive the rest of the audit.
 | `state_machine_analysis` | 2.11 — Extract state enums, transitions, guards; detect lifecycle risks |
 | `cross_chain_code_scan` | Cross-chain code scan: patterns, config surfaces, OApp features, bug candidates |
 | `checklist` | Historical-findings checklist localised to the code |
+| `expected_policies` | 2.4 — Reconstruct the intended policy from NatSpec + docs into checkable expectations |
+| `message_catalog` | 2 — Typed cross-chain message catalog (srcFn → payload → dstHandler) with delivery semantics |
+| `cross_instance_invariants` | 2 — Cross-instance invariant schemas for a multi-instance (cross-chain) target |
 
-### `p3` — Automated triage (9 + 63 scanners)
+### `p3` — Automated triage (14 + 63 scanners)
 
 `p3_automated_triage/` — run the analyzers, fold their findings into
 `static-analysis.json`, and triage true positives from noise. This subsection
@@ -223,7 +227,6 @@ the four `p3-scan:*` sub-groups below.
 | `fp_classification` | 3.2.3 — False-positive classification → enriched `triage.json` |
 | `triage_output` | 3.2.4 — Final risk-ordered manual-review queue → `triage.json` |
 | `correlate` | 3 — Declarative triage promotion: correlate findings ⋈ threat model (promote/needs-review/blocked with provenance) → `correlation.json` |
-| `taint_scan` | 3 — Inter-procedural taint (source→sink) over Slither data-dependency IR → `taint.json` |
 | `known_exploit_matching` | 3.2 ext — Match pipeline artifacts against known historical DeFi exploits |
 | `coverage_analysis` | 3.3 — Line / branch / function coverage gaps |
 | `detector_benchmark` | 3.4 — Precision / recall of every source-level detector over the built-in labeled corpus |
@@ -236,16 +239,16 @@ a targeted re-run (`set_phase("p3-scan:aa")`) without the other ~55 in the
 prompt. The emitted shapes, severities, and per-detector logic live in
 [detectors](detectors.md) — the names below are the handles.
 
-**`p3-scan:core` (35)** — general Solidity vuln classes:
+**`p3-scan:core` (36)** — general Solidity vuln classes:
 `access_scan`, `accrual_scan`, `arithmetic_scan`, `array_length_scan`,
 `balance_scan`, `bridge_scan`, `callback_auth_scan`, `codeless_call_scan`,
 `context_hazard_scan`, `dos_scan`, `emergency_scan`, `encoding_scan`,
 `ethvalue_scan`, `gas_scan`, `gasparam_scan`, `governance_scan`,
-`identifier_scan`, `l2_scan`, `lowlevel_scan`, `mev_scan`, `oracle_guard_scan`,
-`oracle_scan`, `pause_coverage_scan`, `pragma_scan`, `proxy_scan`,
-`randomness_scan`, `rounding_scan`, `selfdestruct_scan`, `slippage_scan`,
-`spec_conformance_scan`, `storage_scan`, `stuck_value_scan`, `unicode_scan`,
-`validation_scan`, `vrf_scan`.
+`identifier_scan`, `l2_scan`, `lowlevel_scan`, `mev_scan`,
+`oracle_guard_scan`, `oracle_scan`, `pause_coverage_scan`, `pragma_scan`,
+`proxy_scan`, `randomness_scan`, `rounding_scan`, `selfdestruct_scan`,
+`slippage_scan`, `spec_conformance_scan`, `storage_scan`, `stuck_value_scan`,
+`taint_scan`, `unicode_scan`, `validation_scan`, `vrf_scan`.
 
 **`p3-scan:erc` (12)** — token / vault / permit / signature standards:
 `async_vault_scan`, `erc20_scan`, `erc2771_scan`, `erc3009_scan`, `nft_scan`,
@@ -261,7 +264,7 @@ prompt. The emitted shapes, severities, and per-detector logic live in
 `fiat_shamir_scan`, `hook_scan`, `intent_scan`, `precompile_crypto_scan`,
 `process_defect_scan`, `restaking_scan`, `transient_scan`, `vyper_scan`.
 
-### `p4` — Manual review (11)
+### `p4` — Manual review (12)
 
 `p4_manual_review/` — the human-in-the-loop lanes and the finding-recording
 tools. The `prepare_*` / `apply_*` pair implements the propose-then-commit flow:
@@ -281,6 +284,7 @@ tools. The `prepare_*` / `apply_*` pair implements the propose-then-commit flow:
 | `add_suspicious_site` | 4C — Record a suspicious code site → `suspicious-sites.json` |
 | `add_untested_invariant` | 4C — Record an untested invariant → `untested-invariants.json` |
 | `promote_to_exploit_candidate` | 4C — Promote a finding to exploit candidate → `exploit-candidates.json` |
+| `surface_sweep` | 4 — Enumerate every downstream consequence of each attacker-controlled / privileged entrypoint |
 
 ### `p5` — Dynamic analysis (16)
 
@@ -305,6 +309,7 @@ no-ops with a `skippedReason` when its binary is absent.
 | `fork_test` | 5.2 — Fork testing |
 | `mutation_test` | 5.10 — Mutation testing: measure test-suite adequacy |
 | `gas_dos_test` | 5.11 — Dynamic gas & DoS testing |
+| `two_instance_harness` | 5 — Scaffold the two-instance adversarial cross-chain harness |
 
 ### `p6` — Exploit development (13)
 

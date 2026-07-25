@@ -318,6 +318,16 @@ def run_drift_check(counts: dict) -> list[str]:
         (r"(\d+)\s+ecosystem-pack", {pack_only}, "'N ecosystem-pack'"),
         (r"(\d+)\s+MCP tools", {mcp}, "'N MCP tools'"),
         (r"\*\*(\d+)\s+tools\*\*", {mcp}, "'**N tools**'"),
+        # The tool count is spelled several other ways in prose. Matching only
+        # the literal phrase "N MCP tools" let docs/mcp-reference.md carry
+        # "199 `mcp__audit-core__*` tools" and "the full 199-tool surface" while
+        # the same file said 212 fourteen lines later — the drift checker
+        # reported "no drift" for a document that contradicted itself and, per
+        # its own line 391, is the parity/count source. (#2947, #2977)
+        (r"(\d+)\s+`mcp__audit-core__\*`\s+tools", {mcp},
+         "'N `mcp__audit-core__*` tools'"),
+        (r"(\d+)-tool surface", {mcp}, "'N-tool surface'"),
+        (r"(\d+)\s+audit-core (?:MCP )?tools", {mcp}, "'N audit-core tools'"),
         (r"(\d+)\s+top-level\s+`_Artefact`", {arte}, "'N top-level `_Artefact`'"),
         (r"(\d+)\s+`_Artefact`\s+classes", {arte}, "'N `_Artefact` classes'"),
     ]

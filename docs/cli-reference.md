@@ -123,6 +123,7 @@ architecture, lineage — plus the signature-level `skeleton`. See
 | `similarity-fingerprint` | `cf` | Similarity & clone detection → `fingerprint.json` |
 | `fingerprinting-questions` | `fq` | The 20 fingerprinting questions → `attack-surface.json` |
 | `forge-coverage` | `fc` | Forge coverage analysis → `attack-surface.json` |
+| `value-flow-completeness` | `vfc` | Negative-space value flow: sinks with no drain, locks never cleared → `value-flow-completeness.json` |
 | `hardhat-coverage` | `hc` | Hardhat coverage analysis → `attack-surface.json` |
 | `doc-recon` | `recon` | Documentation & ecosystem recon → `recon.json` |
 | `source-level-arch-viz` | `slv`, `source-level-viz` | Source-level architecture visualization → `visualizations.json` |
@@ -171,6 +172,9 @@ invariants, attack trees, review lanes. Most p2 producers fold into a shared
 | `assumption-liveness` | `al` | Assumption liveness analysis → `assumption-liveness.json` |
 | `scenario-harness` | `sh` | Scenario harness generator → `scenario-harnesses.json` |
 | `state-machine-analysis` | `sma` | State-machine extraction and risk analysis → `state-machine-analysis.json` |
+| `expected-policies` | `exp-pol` | Reconstruct the intended policy from NatSpec/docs into checkable expectations → `expected-policies.json` |
+| `message-catalog` | `msgcat` | Typed cross-chain message edges (srcFn→payload→dstHandler) + delivery semantics → `message-catalog.json` |
+| `cross-instance-invariants` | `xinv` | Cross-instance invariant schemas (conservation/valuation/ordering/round-trip/liveness) → `cross-instance-invariants.json` |
 
 ---
 
@@ -219,6 +223,7 @@ record findings with evidence. See [phases › p4](phases.md).
 | `promote-candidate` | `prc` | Promote a finding to exploit candidate → `exploit-candidates.json` |
 | `finding-proposals-prepare` | `fpp` | Prepare finding-proposal tasks from the review queue → `finding-proposal-tasks.json` (no LLM call) |
 | `finding-proposals-apply` | `fpa` | Apply agent-proposed findings into `findings.json` as `status=proposed` |
+| `surface-sweep` | `ssw` | Every downstream consequence per attacker-controlled/privileged entrypoint → `surface-sweep.json` |
 
 The `*-prepare` / `*-apply` pairs are the **propose → apply bridge**: `prepare`
 marshals tasks for the agent (you) to draft, `apply` folds the drafted output
@@ -249,6 +254,7 @@ counterexamples. See [phases › p5](phases.md).
 | `gas-dos-test` | `gdt` | Dynamic gas & DoS testing → `gas-dos.json` (`--block-gas-limit`, `--gas-regression-tolerance`) |
 | `fork-test` | `ft` | Mainnet-fork test harness + scenarios → `fork-testing.json` (`--rpc-url`, `--fork-block`) |
 | `incentive-sim` | — | Incentive / agent-strategy simulation → `incentive-simulation.json` (`--params`) |
+| `two-instance-harness` | `2ih` | Scaffold a two-instance adversarial cross-chain harness (2 instances + a controllable relayer) → `two-instance-harness.json` |
 
 ---
 
@@ -378,9 +384,13 @@ targeted re-run. A few standalone passes (`code-hygiene-scan`,
 `p3-scan:{core,erc,aa,crypto}` sub-groups (see [tool surface](tool-surface.md)).
 
 Each takes `<repo>` and `--output-dir` (no other flags). See
-[detectors](detectors.md) for the family-by-family list of what each finds — the
-grouping below is by theme; the exact `p3-scan:*` sub-group membership lives in
-the detector registry.
+[detectors](detectors.md) for the family-by-family list of what each finds.
+
+The grouping below is **by theme**, which is not the same partition as the MCP
+`p3-scan:*` phase gates — several detectors sit in a different sub-group from the
+theme they read under. For gating membership use the generated per-group lists in
+the [MCP reference](mcp-reference.md#the-p3-scan-scanner-sub-groups-63), which are
+reconciled against the live registry; never infer a sub-group from this section.
 
 **Access, arithmetic & validation:**
 `access-scan` · `arithmetic-scan` · `rounding-scan` · `array-length-scan` ·
@@ -406,18 +416,21 @@ the detector registry.
 **Spec conformance (advisory, not in `scan_all`):**
 `spec-conformance-scan`
 
-**Token / vault / permit standards (`p3-scan:erc`):**
+**Token / vault / permit standards:**
 `erc20-scan` · `erc3009-scan` · `token-scan` · `token-standard-scan` ·
 `nft-scan` · `vault-scan` · `async-vault-scan` · `permit-scan` · `xerc20-scan`
 
-**Account abstraction & smart accounts (`p3-scan:aa`):**
+**Account abstraction & smart accounts:**
 `aa-scan` · `aa-ext-scan` · `account-compat-scan` · `account-sig-scan` ·
 `eip7702-scan` · `modular-account-scan` · `safe-module-scan` · `tba-scan` ·
 `erc2771-scan`
 
-**Cross-chain, ZK & precompiles (`p3-scan:crypto`):**
+**Cross-chain, ZK & precompiles:**
 `bridge-scan` · `l2-scan` · `intent-scan` · `hook-scan` · `restaking-scan` ·
 `precompile-crypto-scan` · `fiat-shamir-scan`
+
+**Inter-procedural taint:**
+`taint-scan`
 
 ---
 
