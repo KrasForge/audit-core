@@ -36,7 +36,7 @@ complete tool/artifact set, subagent team, and gotchas:
 
 The framework makes **no LLM API calls** — the agent (you) is the reasoning layer that
 sequences the tools and interprets the artifacts. The surface is large: **219 MCP tools**
-and **218 core CLI subcommands** (350 with the 11 non-EVM packs), including **58
+and **218 core CLI subcommands** (371 with the 11 non-EVM packs), including **58
 source-level `*_scan` detectors**. Don't enumerate it — pick by phase.
 
 ## Reading conventions
@@ -163,6 +163,7 @@ Orient the audit here before anyone reads a contract top-to-bottom.
 | Coverage / viz | `forge_coverage`, `hardhat_coverage`, `source_level_arch_viz`, `storage_layout_viz`, `storage_layout_diff`, `bytecode_arch_viz`, `graph_analysis` |
 | Compliance / composability | `erc_compliance`, and the composability suite — `return_value_assumptions`, `token_compatibility_matrix`, `read_only_reentrancy`, `permit2_scan`, `integration_packs_scan`, `composability_scan` |
 | Lineage | `fork_delta`, `zk_provenance` |
+| Negative space | `value_flow_completeness` — sinks with no drain, locks never cleared: the missing-mechanism class |
 
 **Route detectors by what `surface_scan` finds** — access/privilege → `control_plane_scan`;
 value-moving → `value_flow_scan` / `token_compatibility_matrix` / `read_only_reentrancy` /
@@ -173,7 +174,8 @@ value-moving → `value_flow_scan` / `token_compatibility_matrix` / `read_only_r
 **Consumes:** `p0_scoping/*.json`.
 **Produces:** `fingerprint.json`, `actors.json`, `value-flow.json`, `attack-surface.json`,
 `graph-analysis.json`, `visualizations.json`, `erc-compliance.json`, `fork-delta.json`,
-`skeleton.json` (+ `skeleton.md`), and the composability outputs. See [artifacts](artifacts.md)
+`recon.json`, `value-flow-completeness.json`, `skeleton.json` (+ `skeleton.md`), and the
+composability outputs. See [artifacts](artifacts.md)
 for the schema of every file this phase reads and writes.
 
 **Subagents.** `fingerprint-analyst` fans out (parallel) to `value-flow-analyst`
@@ -261,7 +263,7 @@ FP-classify into a risk-ordered manual-review queue.
 | `coverage_analysis` | Test-coverage gaps over the in-scope surface → `coverage-analysis.json` |
 | `triage_workflow` | Dedup, cluster, FP-classify → `triage.json` (+ `triage-summary.md`) |
 | Individual scanners | `oracle_scan`, `access_scan`, `arithmetic_scan`, `proxy_scan`, `mev_scan`, `bridge_scan`, `governance_scan`, … — opt in via `set_phase("p3-scan:<domain>")` for a targeted re-run |
-| Standalone (not in `scan_all`) | `code_hygiene_scan`, `process_defect_scan`, `vyper_scan`, `pause_coverage_scan` — opt-in passes kept out of the curated aggregate so it stays zero-FP |
+| Standalone (not in `scan_all`) | `code_hygiene_scan`, `process_defect_scan`, `vyper_scan`, `pause_coverage_scan`, `spec_conformance_scan`, `taint_scan` — opt-in passes kept out of the curated aggregate so it stays zero-FP |
 
 **Consumes:** `p1_fingerprinting/*.json`, `p2_threat_modeling/*.json`.
 **Produces:** `static-analysis.json`, `triage.json` (+ `triage-summary.md`),

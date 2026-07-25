@@ -97,7 +97,7 @@ provenance integrity, staffing. See [phases › p0](phases.md).
 | `intake` | `ik` | Kickoff questionnaire + readiness gate → `intake.json` (blocks on unsigned terms) |
 | `scope-conflicts` | `scc` | Semi-automated scope reconciliation → `scope-conflicts.json` |
 | `scope-signoff` | `sso` | Client scope sign-off record → `scope-signoff.json` |
-| `multi-target` | `targets` | Fold per-target scopes into a roll-up → `targets.json` (repeat `--scope` per target) |
+| `targets` | `multi-target` | Fold per-target scopes into a roll-up → `targets.json` (repeat `--scope` per target). CLI-only — no MCP twin |
 
 ---
 

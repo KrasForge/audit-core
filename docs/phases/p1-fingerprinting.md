@@ -110,9 +110,11 @@ ZK targets.
 
 ## Tools
 
-The p1 gate exposes **30 MCP tools** (the largest group). Names are the MCP handles;
-each has a dash-cased CLI twin (`value_flow_scan` ⇄ `audit-core value-flow-scan`, alias
-`vf`). Full schemas in the [MCP reference](../mcp-reference.md) and [CLI reference](../cli-reference.md);
+The p1 gate exposes **31 MCP tools**. Names are the MCP handles; each has a
+dash-cased CLI twin (`value_flow_scan` ⇄ `audit-core value-flow-scan`, alias `vf`).
+p1 is a large group but not the largest — `p3-scan:core` alone has 36 tools and the
+p3 family totals 80, which is why p3 is described everywhere else as the one fat
+phase. (#2715, #2720, #2980) Full schemas in the [MCP reference](../mcp-reference.md) and [CLI reference](../cli-reference.md);
 the `*_scan` detector internals in [detectors](../detectors.md).
 
 | Theme | Tools |
@@ -123,6 +125,7 @@ the `*_scan` detector internals in [detectors](../detectors.md).
 | Coverage / viz | `forge_coverage`, `hardhat_coverage`, `source_level_arch_viz`, `storage_layout_viz`, `storage_layout_diff`, `bytecode_arch_viz`, `graph_analysis` |
 | Compliance / composability | `erc_compliance`, `return_value_assumptions`, `token_compatibility_matrix`, `read_only_reentrancy`, `permit2_scan`, `integration_packs_scan`, `composability_scan` |
 | Lineage | `fork_delta`, `zk_provenance` |
+| Negative space | `value_flow_completeness` — sinks with no drain, locks never cleared |
 
 **Terse returns are on** (`AUDIT_CORE_MCP_TERSE=1`): each tool writes its artifact and
 returns a digest + `audit://<name>` resource URI — read the full JSON only when you need

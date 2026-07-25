@@ -18,8 +18,13 @@ and the [phases](phases.md) playbook.
   still deserialises through the dataclass (`artifact_io.load_artifact`). `validate` checks
   each artifact against its golden template shape and verifies cross-phase id-joins resolve
   (see [tool surface](tool-surface.md)).
-- Class → file mapping below is authoritative (from the server's artifact map); a `.md`
-  sibling is rendered alongside each `.json`.
+- Class → file mapping below is authoritative (from the server's artifact map).
+- **Most** artifacts also get a rendered `.md` sibling, but not all: 21 have no
+  renderer registered (`scope-conflicts`, `scope-signoff`, `erc-compliance`,
+  `storage-layout-diff`, `value-flow-completeness`, `zk-provenance`, `monitoring`,
+  `remediation-review`, and the p2/p4/p6 propose-then-commit task files among
+  them). For those, read the JSON directly — the doc used to promise an `.md`
+  beside every `.json`. (#2941, #2675)
 
 ---
 
@@ -420,9 +425,14 @@ Loci matched against a known-exploit corpus.
 | `matches` | `list[KnownExploitMatch]` | Matched patterns |
 | `patternsChecked` / `highConfidenceCount` | `int` | Coverage/confidence |
 
-*Note: `coverage-analysis.json` (`coverage_analysis`) uses the `CoverageAnalysis` element
-type, which is nested (also carried in `AttackSurface.testCoverage`), not a top-level
-`_Artefact`.*
+*Note: `coverage-analysis.json` (`coverage_analysis`) is **schemaless** — it has no
+backing dataclass. It shares only `zeroCoverage` and `lowBranchCoverage` with the
+nested `CoverageAnalysis` element type (which `AttackSurface.testCoverage` does carry),
+and adds `happyPathOnly`, `zeroCoverageFunctions`, `reviewTargets`, `mutationScore`,
+`gasSnapshot`, `contractsScanned`, `summary`, `tool` and `notes` of its own.
+`tests/test_init.py::_NO_MODEL` records it as "schemaless P3 cov" — the claim that it
+"uses the `CoverageAnalysis` element type" sent a reader to the wrong five fields.
+(#2818)*
 
 ---
 

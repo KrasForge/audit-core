@@ -101,8 +101,10 @@ The ordered approach, from repository facts outward to the signed engagement bou
 7. **Engagement terms & sign-off** — for a formal engagement: `effort_estimate` (nSLOC × complexity
    staffing model), `engagement_terms` (RoE gate — blocks touching live systems until signed),
    `intake` (documentation-readiness gate), `scope_conflicts` (in-scope code that references
-   out-of-scope components), and `scope_signoff` (the frozen, agreed boundary). `multi_target`
-   folds several per-target scopes into one roll-up for a monorepo / multi-chain engagement.
+   out-of-scope components), and `scope_signoff` (the frozen, agreed boundary). `audit-core
+   multi-target` folds several per-target scopes into one roll-up for a monorepo /
+   multi-chain engagement — **CLI-only**: there is no `multi_target` MCP tool, so an
+   agent driving p0 over MCP cannot produce `targets.json`. (#2945)
 
 Step 0 is a pre-flight run on every target; steps 1–4 are the load-bearing scoping core run on every
 target; steps 5–7 formalise a paid engagement and degrade gracefully when their inputs (RPC, client
@@ -135,8 +137,10 @@ CLI aliases: `s0`, `pc`, `tpr`, `ee`, `dset`, `sb`, `roe`, `ik`, `scc`, `sso`; `
 
 ## Outputs
 
-All artifacts land under `audit-output/p0_scoping/` as `.json` (+ rendered `.md`). See
-[artifacts](../artifacts.md) for the full schema of every file.
+All artifacts land under `audit-output/p0_scoping/` as `.json`; most also get a
+rendered `.md` sibling. `scope-conflicts.json` and `scope-signoff.json` have no
+renderer, so no `.md` is written for them — read the JSON directly. See
+[artifacts](../artifacts.md) for the full schema of every file. (#2941)
 
 | File | Class | Purpose |
 |---|---|---|

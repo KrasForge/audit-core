@@ -100,6 +100,13 @@ _PASSES: tuple[tuple[str, str, str], ...] = (
 #                           users withdraw their own funds while paused is a
 #                           deliberate design), which is indistinguishable at the
 #                           source level from a forgotten guard; opt-in standalone.
+#   * spec_conformance_scan — diffs the implementation against a reconstructed
+#                           intended policy; without that policy it has no ground
+#                           truth, so it is advisory and opt-in.
+#   * taint_scan          — inter-procedural source-to-sink reachability, run on
+#                           demand rather than in the sweep.
+# This list had drifted to four entries while six detectors were excluded, and
+# docs/phases.md repeated the short version. (#2668)
 # test_every_scan_findings_module_is_registered pins this exclusion set.
 
 
