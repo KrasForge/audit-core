@@ -102,21 +102,44 @@ def _selectors_for(signatures: tuple[str, ...]) -> tuple[str, ...]:
     return tuple(out)
 
 
+def _snapshot_hash(base_name: str, version: str, contract: str) -> str:
+    """Normalised-source hash of a base contract's vendored snapshot, if shipped.
+
+    No shipped descriptor carries a ``sourceHash``, so ``match_contract``'s
+    documented exact-hash fast path could never fire — not even for the one base
+    whose canonical source *is* vendored, which was therefore identified by
+    selector coverage alone and could lose a coincidental tie instead of being
+    named outright at confidence 1.0 (#3059). The hash is derived from the
+    snapshot at load time (``load_fork_bases`` is cached, so once per process),
+    which keeps the descriptors human-editable and the two in step. A base with
+    no snapshot — or an unreadable one — keeps the empty hash and stays
+    coverage-matched. (``base_source`` is defined with the delta stage below.)
+    """
+    text = base_source(base_name, version, contract)
+    return source_hash(text) if text else ""
+
+
 def _parse_base(data: dict) -> ForkBase:
+    name = data.get("name", "")
+    version = str(data.get("version", ""))
     contracts: list[ForkBaseContract] = []
     for c in data.get("contracts", []):
         if not isinstance(c, dict):
             continue
         sigs = tuple(s for s in c.get("signatures", []) if isinstance(s, str))
+        cname = c.get("name", "")
+        # ``or ""`` rather than a get-default: a descriptor may spell the field
+        # as an explicit null, which the default would not replace.
+        declared = c.get("sourceHash") or ""
         contracts.append(ForkBaseContract(
-            name=c.get("name", ""),
+            name=cname,
             signatures=sigs,
             selectors=_selectors_for(sigs),
-            source_hash=c.get("sourceHash", ""),
+            source_hash=declared or _snapshot_hash(name, version, cname),
         ))
     return ForkBase(
-        name=data.get("name", ""),
-        version=str(data.get("version", "")),
+        name=name,
+        version=version,
         source_url=data.get("sourceUrl", ""),
         contracts=tuple(contracts),
     )
@@ -486,6 +509,18 @@ def match_contract(
     return best
 
 
+def _target_hash(text: str) -> str:
+    """Normalised-source hash of a candidate file, when the registry can use it.
+
+    The exact-hash fast path only fires against a base that carries a hash, so
+    hashing every ``.sol`` file in the target was pure cost while the registry
+    held none (#3059). Returns the empty string — exactly what the comparison
+    needed anyway — when no base is hash-matchable, and the real hash otherwise.
+    """
+    hashable = any(c.source_hash for b in load_fork_bases() for c in b.contracts)
+    return source_hash(text) if hashable else ""
+
+
 def identify_forks(sources: list[tuple[str, str]]) -> list[ForkMatch]:
     """Identify the fork base (if any) for each source file.
 
@@ -501,7 +536,7 @@ def identify_forks(sources: list[tuple[str, str]]) -> list[ForkMatch]:
         if not selectors or not declares_implementation(text):
             continue
         name = _contract_name(text, Path(path).stem)
-        m = match_contract(name, selectors, source_hash(text))
+        m = match_contract(name, selectors, _target_hash(text))
         if m is not None:
             matches.append(m)
     return matches
@@ -633,7 +668,13 @@ def diff_sources(base_text: str, fork_text: str, file: str) -> list[ForkHunk]:
             start, end = j1 + 1, max(j1 + 1, j2)
         elif tag == "delete":
             kind, snippet = "removed", _hunk_text(base_orig[i1:i2])
-            start, end = j1 + 1, j1 + 1
+            # "the fork line that now follows the deletion" does not exist when
+            # the deletion runs to end-of-file, and j1 + 1 then addressed a line
+            # past the end of the fork file — a fork that drops a base's trailing
+            # functions (a real "removed surface" delta) always emitted an
+            # out-of-range locator that an editor/CI annotation jumps nowhere to
+            # (#3060). Clamp to the last real fork line.
+            start = end = min(j1 + 1, max(1, len(fork_norm)))
         else:  # replace
             kind = _classify_replace(base_block, fork_block)
             # Both sides, fork first. Taking the fork side alone left the
@@ -775,7 +816,7 @@ def run_fork_delta(
         if not selectors or not declares_implementation(text):
             continue
         name = _contract_name(text, Path(path).stem)
-        match = match_contract(name, selectors, source_hash(text))
+        match = match_contract(name, selectors, _target_hash(text))
         if match is None:
             continue
 
@@ -814,14 +855,20 @@ def gather_sources(repo: Path) -> list[tuple[str, str]]:
             # absolute ``p.parts`` let a parent dir named lib/out/test/mocks (e.g.
             # a checkout under /audits/test/…) match _SKIP_DIRS and silently drop
             # every in-scope source, yielding an empty fork-delta.
+            #
+            # The relative path is computed once and reused: the second
+            # ``p.relative_to(repo)`` used to sit under a handler that catches
+            # only OSError, so the very ValueError this fallback exists for would
+            # have escaped there and aborted gather_sources — the shared source
+            # enumerator for the later phases — instead of degrading (#3244).
             try:
-                rel_parts = set(p.relative_to(repo).parts)
+                rel = p.relative_to(repo)
             except ValueError:
-                rel_parts = set(p.parts)
-            if _SKIP_DIRS & rel_parts:
+                rel = p
+            if _SKIP_DIRS & set(rel.parts):
                 continue
             try:
-                out.append((str(p.relative_to(repo)), p.read_text(errors="replace")))
+                out.append((str(rel), p.read_text(errors="replace")))
             except OSError:
                 continue
     return out

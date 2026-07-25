@@ -1013,3 +1013,114 @@ class TestDeadCodeRemoved:
         import audit_core.phases.p2_threat_modeling.message_lifecycle_analysis as mla
 
         assert not hasattr(mla, "_has_transition")
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  Scanned config surfaces are config-era evidence (issue #2525)
+# ═══════════════════════════════════════════════════════════════════════
+
+
+class TestScannedConfigSurfaceEvidence:
+    """The config-era generator was gated only on fields no shipped entry point
+    populates (channel.version / notes / caller states+transitions), so
+    'Config change mid-flight' could never fire from a real CLI or MCP run even
+    when the cross-chain scan had proved setSendLibrary()/setConfig() exist —
+    the class was advertised in replayClasses but never in edgeCases. (#2525)"""
+
+    def test_scanned_config_surfaces_emit_config_scenario(self):
+        # A scan that found config setters must reach the generator: without the
+        # signal the auditor never sees the config-era replay hypothesis. (#2525)
+        from audit_core.models import ConfigSurfaceHit
+
+        report = analyze_message_lifecycle(
+            MessageLifecycleInput(),
+            config_surfaces=[
+                ConfigSurfaceHit(name="defaultSendLib", setter="setSendLibrary"),
+                ConfigSurfaceHit(name="oappConfig", setter="setConfig"),
+            ],
+        )
+        titles = {ec.title for ec in report.edgeCases}
+        assert _CONFIG_TITLE in titles
+
+    def test_bare_surface_names_are_also_evidence(self):
+        # Callers holding only names (not ConfigSurfaceHit objects) must be able
+        # to supply the same evidence. (#2525)
+        titles = {
+            ec.title
+            for ec in analyze_message_lifecycle(
+                MessageLifecycleInput(), config_surfaces=["setConfig"],
+            ).edgeCases
+        }
+        assert _CONFIG_TITLE in titles
+
+    def test_scanned_surfaces_named_in_preconditions(self):
+        # The scenario must name the setters that create the era boundary, so the
+        # hypothesis points at concrete code rather than staying generic. (#2525)
+        report = analyze_message_lifecycle(
+            MessageLifecycleInput(), config_surfaces=["setSendLibrary", "setConfig"],
+        )
+        ec = next(e for e in report.edgeCases if e.title == _CONFIG_TITLE)
+        joined = " ".join(ec.preconditions)
+        assert "setSendLibrary" in joined
+        assert "setConfig" in joined
+
+    def test_config_surfaces_do_not_leak_into_encoding_generators(self):
+        # The signal is structural, not smuggled through notes: a setter whose
+        # name contains an encoding hint must not fire the encoding scenarios,
+        # which would be three fabricated High findings. (#2525)
+        titles = {
+            ec.title
+            for ec in analyze_message_lifecycle(
+                MessageLifecycleInput(), config_surfaces=["setEncodingLib"],
+            ).edgeCases
+        }
+        assert _CONFIG_TITLE in titles
+        assert _ENCODING_TITLES.isdisjoint(titles)
+
+    def test_no_config_surfaces_keeps_scenario_gated(self):
+        # A scan that found no config surface is not evidence: the #991 gating
+        # must survive — empty ≠ configurable. (#2525)
+        for surfaces in (None, [], ()):
+            titles = {
+                ec.title
+                for ec in analyze_message_lifecycle(
+                    MessageLifecycleInput(), config_surfaces=surfaces,
+                ).edgeCases
+            }
+            assert _CONFIG_TITLE not in titles
+
+    def test_malformed_config_surfaces_degrade(self):
+        # A malformed signal must degrade to "no evidence", never raise and kill
+        # the phase. (#2525)
+        for surfaces in (object(), 7, b"setConfig", ""):
+            report = analyze_message_lifecycle(
+                MessageLifecycleInput(), config_surfaces=surfaces,
+            )
+            titles = {ec.title for ec in report.edgeCases}
+            assert _CONFIG_TITLE not in titles
+
+    def test_single_bare_name_is_one_surface(self):
+        # A lone name must be read as one surface, not as a sequence of
+        # characters that would print "s, e, t, C, ..." into the scenario. (#2525)
+        report = analyze_message_lifecycle(
+            MessageLifecycleInput(), config_surfaces="setConfig",
+        )
+        ec = next(e for e in report.edgeCases if e.title == _CONFIG_TITLE)
+        assert "Config surfaces in scope: setConfig" in " ".join(ec.preconditions)
+
+    def test_unnamed_surface_hit_still_counts_as_evidence(self):
+        # A hit the scanner could not name is still proof a config setter exists;
+        # dropping it would silently lose the evidence. (#2525)
+        from audit_core.models import ConfigSurfaceHit
+
+        report = analyze_message_lifecycle(
+            MessageLifecycleInput(),
+            config_surfaces=[ConfigSurfaceHit(file="Endpoint.sol", line=42)],
+        )
+        assert _CONFIG_TITLE in {ec.title for ec in report.edgeCases}
+
+    def test_has_config_evidence_accepts_surface_labels(self):
+        # The evidence helper itself must accept the scanned surfaces, so every
+        # caller of the gate agrees on what counts as evidence. (#2525)
+        assert _has_config_evidence(MessageLifecycleInput(), ["setConfig"]) is True
+        assert _has_config_evidence(MessageLifecycleInput(), []) is False

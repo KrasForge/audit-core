@@ -1,6 +1,6 @@
 # Detectors
 
-Phase 3 ships **58 source-level detectors**. A detector is a `*_scan.py` module
+Phase 3 ships **66 source-level detectors**. A detector is a `*_scan.py` module
 that reads the target's source (regex + light structural parsing, **no compiler
 required**) and emits `StaticAnalysisFinding`s that fold into
 `p3_automated_triage/static-analysis.json`. Each is exposed as a CLI subcommand
@@ -23,19 +23,24 @@ and a file+line anchor.
   both the intended true positive **and** the intended non-flag.
 - **Graceful** — a pass that never sees its surface simply emits nothing.
 
-**`scan_all`** runs the **55 curated** vulnerability modules together as a single
+**`scan_all`** runs the **59 curated** vulnerability modules together as a single
 zero-false-positive sweep. (`token_signature_scan` is one module that exposes two
 of those passes — `token-scan` and `signature-scan` — so the curated registry
-counts **56 passes**; the framework reports `total_modules = 59` = 56 curated +
-3 standalone.) Three modules stay **standalone / opt-in** so the aggregate stays
-high-signal:
+counts **60 passes** over 59 modules.) The remaining **6 of the 66** stay
+**standalone / opt-in** so the aggregate stays high-signal:
 
 - **`vyper-scan`** — `.vy` only (the Solidity source-gatherer skips Vyper), so it
   gathers its own files and is *not* part of the Solidity `scan_all` aggregate;
 - **`code-hygiene-scan`** — deliberately all-**LOW** class-34 hygiene, kept out of
   the critical/high lanes;
 - **`process-defect-scan`** — certification / informational class-36
-  documentation-layer defects.
+  documentation-layer defects;
+- **`pause-coverage-scan`** — a pause-guard *omission*, which needs the protocol's
+  own pause policy to judge, so it is an advisory pass rather than an aggregate one;
+- **`spec-conformance-scan`** — advisory NatSpec-vs-code review seeds for intent
+  divergence, explicitly not folded into the aggregate;
+- **`taint-scan`** — needs Slither's data-dependency IR (an external binary), so it
+  writes its own `taint.json` and degrades with a `skippedReason` when absent.
 
 Under MCP phase gating (`set_phase("p3")`) the curated scanners bucket into
 `p3-scan:{core, erc, aa, crypto}` sub-groups you opt into for targeted re-runs;
@@ -682,13 +687,14 @@ vulnerabilities).
   `audit-output/p3_automated_triage/static-analysis.json` and prints the run.
 - **One detector — MCP:** `mcp__audit-core__<name>_scan` (e.g. `oracle_scan`).
 - **All curated at once:** `audit-core scan-all <repo>` / `mcp__audit-core__scan_all`
-  — the 55 curated modules (56 passes) as the zero-false-positive sweep
-  (`tests/test_evm_precision.py`). The **3 standalone** passes are *not* included;
+  — the 59 curated modules (60 passes) as the zero-false-positive sweep
+  (`tests/test_evm_precision.py`). The **6 standalone** passes are *not* included;
   run them explicitly: `audit-core vyper-scan <repo>`,
-  `audit-core code-hygiene-scan <repo>`, `audit-core process-defect-scan <repo>`
-  (or the matching MCP tools).
+  `audit-core code-hygiene-scan <repo>`, `audit-core process-defect-scan <repo>`,
+  `audit-core pause-coverage-scan <repo>`, `audit-core spec-conformance-scan <repo>`,
+  `audit-core taint-scan <repo>` (or the matching MCP tools).
 - **Phase gating (keep the surface small):** `set_phase("p3")` narrows the visible
-  MCP surface to the p3 triage tools and collapses the ~54 individual scanners into
+  MCP surface to the p3 triage tools and collapses the 66 individual scanners into
   opt-in sub-groups **`p3-scan:{core, erc, aa, crypto}`** for targeted re-runs;
   `scan_all` stays visible. `list_tool_groups` shows the groups. Start pre-gated with
   `--phase p3` / `AUDIT_CORE_MCP_PHASES=p3`.
@@ -724,7 +730,7 @@ standalone and writes its own artifact:
   deviates from the standard's expected behaviour).
 
 These are p1 composability analyses, not p3 `*_scan` detectors, so they are **not** part
-of the 58 and do not fold into `static-analysis.json`.
+of the 66 and do not fold into `static-analysis.json`.
 
 ## Historical-findings corpus & invariant library
 

@@ -26,6 +26,13 @@ _SLUG_RE = re.compile(r"[^a-z0-9]+")
 #: before it is interpolated into the Sourcify query string. (#2855)
 _ADDRESS_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
 
+#: The Swarm metadata-hash keys solc has emitted: ``bzzr0`` in 0.4.x (and early
+#: 0.5.x), ``bzzr1`` from 0.5.x on. Only ``bzzr1`` was recognised, so a legacy
+#: 0.4.x footer — where the Swarm hash is the *only* metadata the contract
+#: carries — decoded to an entirely empty CborMetadata, which downstream reads
+#: as "metadata stripped / unverifiable deployment". (#3069)
+_SWARM_KEYS = ("bzzr1", "bzzr0")
+
 
 def _log(msg: str) -> None:
     log(PHASE, msg)
@@ -66,38 +73,53 @@ def decode_cbor_metadata(bytecode_hex: str) -> CborMetadata:
 
     The last 2 bytes encode the footer length.  We then do minimal
     CBOR map parsing — enough for the fields solc actually emits
-    (solc, ipfs, bzzr1, experimental).  This avoids a third-party
+    (solc, ipfs, bzzr1/bzzr0, experimental).  This avoids a third-party
     CBOR dependency while covering the real-world encoding.
+    """
+    return _decode_cbor_metadata_typed(bytecode_hex)[0]
+
+
+def _decode_cbor_metadata_typed(bytecode_hex: str) -> tuple[CborMetadata, str]:
+    """Decode the footer, also reporting which Swarm key carried the hash.
+
+    ``CborMetadata`` has a single Swarm-hash slot, so both ``bzzr0`` (solc
+    0.4.x) and ``bzzr1`` (0.5.x+) land in ``bzzr1Hash``; the caller needs the
+    key that actually produced it to label ``metadataHashType`` honestly rather
+    than reporting every legacy footer as ``bzzr1``. Empty when the footer
+    carried no Swarm hash. (#3069)
     """
     raw = _strip_0x(bytecode_hex)
     if len(raw) < 4:
-        return CborMetadata()
+        return CborMetadata(), ""
 
     try:
         data = bytes.fromhex(raw)
     except ValueError:
-        return CborMetadata()
+        return CborMetadata(), ""
 
     if len(data) < 2:
-        return CborMetadata()
+        return CborMetadata(), ""
 
     footer_len = struct.unpack(">H", data[-2:])[0]
     if footer_len == 0 or footer_len + 2 > len(data):
-        return CborMetadata()
+        return CborMetadata(), ""
 
     cbor_bytes = data[-(footer_len + 2) : -2]
     return _parse_cbor_map(cbor_bytes)
 
 
-def _parse_cbor_map(data: bytes) -> CborMetadata:
+def _parse_cbor_map(data: bytes) -> tuple[CborMetadata, str]:
     """Minimal CBOR map parser for solc metadata footer.
 
     Solc emits a small top-level map with text-string keys.
-    We parse just enough CBOR to extract the known fields.
+    We parse just enough CBOR to extract the known fields.  Returns the
+    metadata plus the Swarm key it was keyed under (see
+    ``_decode_cbor_metadata_typed``). (#3069)
     """
     result = CborMetadata()
+    swarm_key = ""
     if not data:
-        return result
+        return result, swarm_key
 
     pos = 0
 
@@ -121,7 +143,7 @@ def _parse_cbor_map(data: bytes) -> CborMetadata:
         pos += 1
         major = first >> 5
         if major != 5:  # not a map
-            return result
+            return result, swarm_key
 
         n_items, pos = _read_uint(first, pos)
 
@@ -159,9 +181,12 @@ def _parse_cbor_map(data: bytes) -> CborMetadata:
                 v_len, pos = _read_uint(vb, pos)
                 result.ipfsHash = data[pos : pos + v_len].hex()
                 pos += v_len
-            elif key == "bzzr1" and v_major == 2:
+            elif key in _SWARM_KEYS and v_major == 2:
                 v_len, pos = _read_uint(vb, pos)
+                # Both Swarm variants share the one bzzr1Hash slot; remember
+                # which key it came from so the type isn't invented. (#3069)
                 result.bzzr1Hash = data[pos : pos + v_len].hex()
+                swarm_key = key
                 pos += v_len
             elif key == "experimental" and v_major == 7:
                 # simple value: true (0xf5) / false (0xf4)
@@ -181,7 +206,7 @@ def _parse_cbor_map(data: bytes) -> CborMetadata:
     except (IndexError, struct.error):
         pass
 
-    return result
+    return result, swarm_key
 
 
 # ── bytecode fetching ──────────────────────────────────────────────────────
@@ -322,10 +347,14 @@ def parse_hardhat_build_info(build_info_path: Path) -> list[ContractMetadataFing
     settings = inp.get("settings") or {}
     evm_version = settings.get("evmVersion", "")
     opt = settings.get("optimizer") or {}
-    optimizer = Optimizer(
-        enabled=opt.get("enabled", False),
-        runs=opt.get("runs", 0),
-    )
+    # Keep the settings, not one shared Optimizer: a single instance handed to
+    # every fingerprint from this build-info aliased them all, so a later
+    # per-contract normalisation (``fp.optimizer.runs = 0``) rewrote the
+    # optimizer settings of every other contract in the same compilation unit —
+    # exactly the aliasing ContractMetadataFingerprint's default_factory is
+    # there to prevent. (#3246)
+    opt_enabled = opt.get("enabled", False)
+    opt_runs = opt.get("runs", 0)
 
     # Create one fingerprint per contract in output
     output = data.get("output") or {}
@@ -338,7 +367,7 @@ def parse_hardhat_build_info(build_info_path: Path) -> list[ContractMetadataFing
                 fp = ContractMetadataFingerprint(
                     compilerVersion=solc_version,
                     evmVersion=evm_version,
-                    optimizer=optimizer,
+                    optimizer=Optimizer(enabled=opt_enabled, runs=opt_runs),
                     language="Solidity",
                     notes=f"{source_file}:{contract_name}",
                 )
@@ -349,7 +378,7 @@ def parse_hardhat_build_info(build_info_path: Path) -> list[ContractMetadataFing
         fp = ContractMetadataFingerprint(
             compilerVersion=solc_version,
             evmVersion=evm_version,
-            optimizer=optimizer,
+            optimizer=Optimizer(enabled=opt_enabled, runs=opt_runs),
             language="Solidity",
         )
         results.append(fp)
@@ -367,8 +396,14 @@ def _find_foundry_artifacts(repo: Path) -> list[Path]:
         return []
     artifacts = []
     for p in out_dir.rglob("*.json"):
-        # Skip debug files and cache
-        if ".dbg." in p.name or "debug" in p.name.lower() or "cache" in p.parts:
+        # Skip the debug sidecar (``Foo.dbg.json``) and cache. The substring
+        # test ``"debug" in p.name.lower()`` that used to sit here also dropped
+        # every real in-scope contract whose name contains "debug"
+        # (DebugToken.sol, Debuggable.sol, SafeDebug.sol), silently omitting it
+        # — and any compiler/optimizer divergence it carried — from the
+        # metadata inventory. The precise ``.dbg.`` check already covers the
+        # genuine sidecar. (#3070)
+        if ".dbg." in p.name or "cache" in p.parts:
             continue
         artifacts.append(p)
     return sorted(artifacts)
@@ -401,8 +436,17 @@ def _extract_addresses(scope: dict) -> list[dict]:
     querying an L2 address against the L1 endpoint. (#2732)
     """
     entries: list[dict] = []
-    chains = scope.get("chains", [])
+    # ``or []`` — an explicit null chains is not covered by get()'s default.
+    chains = scope.get("chains") or []
     for chain in chains:
+        # scope.json is hand-editable and /scope accepts partial input, so an
+        # entry may be a bare address string or null; ``chain.get`` then raised
+        # an AttributeError that killed Phase 1.3.1 before the local
+        # build-artifact parsing — which needs no scope at all — could run.
+        # Skip the malformed entry and keep going, as abi_fingerprint
+        # already does. (#3071)
+        if not isinstance(chain, dict):
+            continue
         chain_id = chain.get("chainId", 0)
         # ``or ""`` — an explicit null rpcUrl is not covered by get()'s default.
         rpc_url = chain.get("rpcUrl", "") or ""
@@ -485,7 +529,9 @@ def run_metadata_fingerprint(
 
         # Decode CBOR metadata footer
         if bytecode:
-            cbor = decode_cbor_metadata(bytecode)
+            # The Swarm key travels with the metadata so a solc-0.4.x footer is
+            # reported as bzzr0, not relabelled bzzr1. (#3069)
+            cbor, swarm_key = _decode_cbor_metadata_typed(bytecode)
             fp.cbor = cbor
             if cbor.solcVersion:
                 fp.compilerVersion = cbor.solcVersion
@@ -495,7 +541,7 @@ def run_metadata_fingerprint(
                 fp.metadataHashType = "ipfs"
             elif cbor.bzzr1Hash:
                 fp.metadataHash = cbor.bzzr1Hash
-                fp.metadataHashType = "bzzr1"
+                fp.metadataHashType = swarm_key or "bzzr1"
 
             save_raw(
                 output_dir,
@@ -503,7 +549,7 @@ def run_metadata_fingerprint(
                 (
                     f"solcVersion: {cbor.solcVersion}\n"
                     f"ipfsHash: {cbor.ipfsHash}\n"
-                    f"bzzr1Hash: {cbor.bzzr1Hash}\n"
+                    f"{swarm_key or 'bzzr1'}Hash: {cbor.bzzr1Hash}\n"
                     f"experimental: {cbor.experimental}\n"
                 ),
             )

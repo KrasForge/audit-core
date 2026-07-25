@@ -1472,3 +1472,104 @@ class TestChainSignals:
         )
         assert len(result.dismissed) == 1
         assert "sequencer" in result.dismissed[0].dismissalReason.lower()
+
+
+# ── #3223: the chain / framework artefacts must actually reach the classifier ─
+
+
+class TestUpstreamArtefactResolution:
+    def _root(self, tmp_path, phase_dir, filename, payload):
+        d = tmp_path / phase_dir
+        d.mkdir(parents=True, exist_ok=True)
+        if isinstance(payload, str):
+            (d / filename).write_text(payload)
+        else:
+            (d / filename).write_text(json.dumps(payload))
+        p3 = tmp_path / "p3_automated_triage"
+        p3.mkdir(parents=True, exist_ok=True)
+        return p3
+
+    def test_environment_json_read_from_output_tree(self, tmp_path):
+        # `chainChecks` lives on environment.json, and no entrypoint passes
+        # `environment=`, so the L2 probes kept returning their default and the
+        # sequencer/timestamp dismissal could never fire in a real run — the
+        # auditor re-reviewed an accepted L2 assumption by hand. (#3223)
+        p3 = self._root(
+            tmp_path, "p1_fingerprinting", "environment.json",
+            {"chainChecks": {"sequencerAware": True}},
+        )
+        triage = _triage_dict(suspicious=[_suspicious(
+            detector="block-timestamp", file="src/V.sol",
+            reason="timestamp read; sequencer controls it on L2",
+        )])
+        result = run_fp_classification(triage, {}, {}, output_dir=p3)
+        assert len(result.dismissed) == 1
+        assert "sequencer" in result.dismissed[0].dismissalReason.lower()
+
+    def test_scope_json_read_from_output_tree(self, tmp_path):
+        # Same for scope.json: `framework` is not on fingerprint.json, so the 15
+        # Soroban static rules ran the EVM logic on a Rust repo. (#3223)
+        p3 = self._root(
+            tmp_path, "p0_scoping", "scope.json",
+            {"target": {"framework": "soroban"}},
+        )
+        triage = _triage_dict(suspicious=[_suspicious(
+            detector="clippy::needless_pass_by_value",
+            file="contracts/src/lib.rs", reason="env passed by value",
+        )])
+        result = run_fp_classification(triage, {}, {}, output_dir=p3)
+        assert len(result.dismissed) == 1
+        assert "Soroban" in result.dismissed[0].dismissalReason
+
+    def test_explicit_environment_wins_over_the_output_tree(self, tmp_path):
+        # The disk read is a fallback, not an override: an artefact the caller
+        # passed explicitly still decides. (#3223)
+        p3 = self._root(
+            tmp_path, "p1_fingerprinting", "environment.json",
+            {"framework": "soroban"},
+        )
+        triage = _triage_dict(suspicious=[_suspicious(
+            detector="clippy::needless_pass_by_value",
+            file="contracts/src/lib.rs", reason="env passed by value",
+        )])
+        result = run_fp_classification(
+            triage, {}, {}, environment={"framework": "foundry"}, output_dir=p3,
+        )
+        assert len(result.suspicious) == 1
+        assert len(result.dismissed) == 0
+
+    def test_malformed_environment_json_degrades(self, tmp_path):
+        # Graceful degradation: an unparseable artefact means "no signal", not a
+        # crashed triage run. (#3223)
+        p3 = self._root(
+            tmp_path, "p1_fingerprinting", "environment.json", "{not json",
+        )
+        triage = _triage_dict(suspicious=[_suspicious(
+            detector="block-timestamp", file="src/V.sol",
+            reason="timestamp read; sequencer controls it on L2",
+        )])
+        result = run_fp_classification(triage, {}, {}, output_dir=p3)
+        assert len(result.suspicious) == 1
+
+    def test_non_dict_environment_json_degrades(self, tmp_path):
+        # A JSON list where an object was expected must degrade too — it can
+        # carry no chainChecks, and it must not reach `.get`. (#3223)
+        p3 = self._root(
+            tmp_path, "p1_fingerprinting", "environment.json", ["oops"],
+        )
+        triage = _triage_dict(suspicious=[_suspicious(
+            detector="block-timestamp", file="src/V.sol",
+            reason="timestamp read; sequencer controls it on L2",
+        )])
+        result = run_fp_classification(triage, {}, {}, output_dir=p3)
+        assert len(result.suspicious) == 1
+
+    def test_missing_output_tree_is_not_a_signal(self, tmp_path):
+        # No artefacts on disk: the run proceeds with no chain/framework signal
+        # rather than raising. (#3223)
+        triage = _triage_dict(suspicious=[_suspicious(
+            detector="block-timestamp", file="src/V.sol",
+            reason="timestamp read; sequencer controls it on L2",
+        )])
+        result = run_fp_classification(triage, {}, {}, output_dir=tmp_path)
+        assert len(result.suspicious) == 1

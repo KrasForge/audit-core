@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 
 import audit_core.phases.p1_fingerprinting.hardhat_coverage as hc
@@ -788,3 +789,138 @@ class TestActorCrossReferenceEndToEnd:
         )
         assert result.zeroCoverage == ["contracts/Admin.sol"]
         assert result.untestedPrivilegedFunctions == []
+
+
+# ── #3065: a run that could not execute must not consume a repo-supplied report ─
+
+# The non-zero-exit JSON fallback fired on any failure, including exit 127 (npx
+# missing / not executable) and 124 (timeout), so a coverage/coverage-final.json
+# the target ships in git — or one a previous run left behind — was reported as
+# this run's measured coverage. The forge sibling has no such hole.
+
+# A fixed pre-run mtime (2001-09-09) so "did this run rewrite the report?" does
+# not depend on the filesystem's timestamp granularity.
+_STALE_NS = 1_000_000_000 * 10**9
+
+
+class TestFailedRunDoesNotConsumeStaleReport:
+    def _write_full_coverage(self, repo):
+        """A committed report claiming 100% coverage of a real contract."""
+        p = repo / "coverage" / "coverage-final.json"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps({
+            str(repo / "contracts" / "Vault.sol"): {
+                "s": {"0": 1, "1": 1}, "b": {"0": [1, 1]}, "f": {"0": 1},
+            },
+        }))
+        return p
+
+    def _run(self, repo, monkeypatch, *, returncode, output_dir=None):
+        monkeypatch.setattr(hc, "which", lambda _: True)
+        monkeypatch.setattr(hc.subprocess, "run", lambda cmd, **kw:
+                            subprocess.CompletedProcess(
+                                cmd, returncode=returncode, stdout="", stderr="",
+                            ))
+        return run_hardhat_coverage(
+            repo, scope={}, fingerprint={}, attack_surface={}, actors={},
+            output_dir=output_dir,
+        )
+
+    def test_unusable_npx_ignores_committed_report(self, tmp_path, monkeypatch):
+        # npx on PATH but not executable → _run_hardhat_coverage returns 127 and
+        # nothing was measured, yet the stale coverage-final.json was parsed and
+        # its 100% coverage reported. The auditor reads "no coverage gaps" from a
+        # file the target wrote. (#3065)
+        repo = tmp_path / "proto"
+        repo.mkdir()
+        self._write_full_coverage(repo)
+
+        monkeypatch.setattr(hc, "which", lambda _: True)
+
+        def boom(cmd, **kw):
+            raise FileNotFoundError(2, "No such file or directory: 'npx'")
+        monkeypatch.setattr(hc.subprocess, "run", boom)
+
+        out = tmp_path / "output"
+        result = run_hardhat_coverage(
+            repo, scope={}, fingerprint={}, attack_surface={}, actors={},
+            output_dir=out,
+        )
+        assert isinstance(result, CoverageAnalysis)
+        assert result.zeroCoverage == []
+        text = (out / "raw" / "hardhat-coverage-analysis.txt").read_text()
+        assert "Contracts scanned: 0" in text
+        # Empty ≠ clean: the raw summary must say coverage is unknown.
+        assert "could not run (exit 127)" in text
+        assert "UNKNOWN here, not clean" in text
+
+    def test_timeout_ignores_committed_report(self, tmp_path, monkeypatch):
+        # A killed run (124) measured nothing either — same hole. (#3065)
+        repo = tmp_path / "proto"
+        repo.mkdir()
+        self._write_full_coverage(repo)
+        out = tmp_path / "output"
+        result = self._run(repo, monkeypatch, returncode=124, output_dir=out)
+        assert result.zeroCoverage == []
+        text = (out / "raw" / "hardhat-coverage-analysis.txt").read_text()
+        assert "Contracts scanned: 0" in text
+        assert "could not run (exit 124)" in text
+
+    def test_stale_report_ignored_on_ordinary_failure(self, tmp_path, monkeypatch):
+        # Exit 1 with a coverage-final.json this run did not touch is still a
+        # stale report — existence alone was the old gate. (#3065)
+        repo = tmp_path / "proto"
+        repo.mkdir()
+        self._write_full_coverage(repo)
+        out = tmp_path / "output"
+        result = self._run(repo, monkeypatch, returncode=1, output_dir=out)
+        assert result.zeroCoverage == []
+        text = (out / "raw" / "hardhat-coverage-analysis.txt").read_text()
+        assert "Contracts scanned: 0" in text
+        assert "wrote no coverage report this run" in text
+
+    def test_report_written_by_this_run_is_still_used(self, tmp_path, monkeypatch):
+        # The counterpart: hardhat exits non-zero whenever any test in the target
+        # suite fails, yet still writes a complete report. Withholding that would
+        # turn a genuinely untested contract into "no coverage gaps". (#3065)
+        repo = tmp_path / "proto"
+        repo.mkdir()
+        self._write_full_coverage(repo)
+
+        def fake(cmd, **kw):
+            # solidity-coverage rewrites the report before hardhat exits 1.
+            p = repo / "coverage" / "coverage-final.json"
+            p.write_text(json.dumps({
+                str(repo / "contracts" / "Vault.sol"): {
+                    "s": {"0": 0, "1": 0}, "b": {"0": [0, 0]}, "f": {"0": 0},
+                },
+            }))
+            os.utime(p, ns=(_STALE_NS + 10**9, _STALE_NS + 10**9))
+            return subprocess.CompletedProcess(cmd, returncode=1, stdout="", stderr="")
+
+        # Pin the pre-run mtime so the rewrite is detectable regardless of the
+        # filesystem's timestamp granularity.
+        os.utime(repo / "coverage" / "coverage-final.json", ns=(_STALE_NS, _STALE_NS))
+        monkeypatch.setattr(hc, "which", lambda _: True)
+        monkeypatch.setattr(hc.subprocess, "run", fake)
+
+        out = tmp_path / "output"
+        result = run_hardhat_coverage(
+            repo, scope={}, fingerprint={}, attack_surface={}, actors={},
+            output_dir=out,
+        )
+        assert result.zeroCoverage == ["contracts/Vault.sol"]
+        text = (out / "raw" / "hardhat-coverage-analysis.txt").read_text()
+        assert "coverage-final.json this run still wrote" in text
+
+    def test_missing_npx_records_why_coverage_is_absent(self, tmp_path):
+        # npx absent already produced no records, but the raw summary read like a
+        # clean bill of health with no reason attached. (#3065)
+        out = tmp_path / "output"
+        run_hardhat_coverage(
+            tmp_path, scope={}, fingerprint={}, attack_surface={}, actors={},
+            output_dir=out, skip_tools=True,
+        )
+        text = (out / "raw" / "hardhat-coverage-analysis.txt").read_text()
+        assert "--skip-tools" in text
+        assert "UNKNOWN here, not clean" in text

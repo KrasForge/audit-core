@@ -1,23 +1,6 @@
 {
-  "previousAudits": [
-    {
-      "auditor": "",
-      "date": "",
-      "url": "",
-      "keyFindings": [],
-      "outOfScopeThenNowInScope": [],
-      "missedCategories": []
-    }
-  ],
-  "relatedExploits": [
-    {
-      "protocol": "",
-      "date": "",
-      "category": "",
-      "relevance": "",
-      "url": ""
-    }
-  ],
+  "previousAudits": [],
+  "relatedExploits": [],
   "specDriftSources": {
     "readme": "",
     "whitepaper": "",
@@ -26,15 +9,7 @@
     "deployedConfig": "",
     "mismatches": []
   },
-  "specDrift": [
-    {
-      "docSource": "",
-      "claim": "",
-      "actual": "",
-      "severity": "",
-      "location": ""
-    }
-  ],
+  "specDrift": [],
   "gitHistory": {
     "recentChanges": [],
     "contributorCount": 0,

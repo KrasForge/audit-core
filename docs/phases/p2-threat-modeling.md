@@ -18,16 +18,16 @@ which scenarios most plausibly yield a critical*. It produces four durable outpu
   more-trusted, each annotated with the assumption it rests on and what breaks if that
   assumption is false.
 - **Invariants** — the concrete, checkable properties (supply conservation, solvency,
-  share monotonicity, access constraints, lifecycle ordering), each flagged
-  `stated` / `inferred` / `broken` / `untested`.
+  share monotonicity, access constraints, lifecycle ordering), bucketed by domain and
+  carrying a machine-checkable `expression` wherever one can be written.
 - **Attack trees & adversary hypotheses** — each high-value objective (drain, mint,
   seize, brick, freeze, censor) decomposed to leaf preconditions, ranked plausibility ×
   impact.
 - **Review lanes** — the risk-ordered plan `/review` executes verbatim.
 
 Nothing here is a finding yet — the output is a *map of where to look*: attack-tree leaves
-become Phase 4's review targets, and the untested-invariant list becomes what Phase 5 makes
-executable.
+become Phase 4's review targets, and the untested invariants Phase 4 records become what
+Phase 5 makes executable.
 
 ## Inputs
 
@@ -59,10 +59,17 @@ settings, infrastructure assumptions.
 **2. Invariant derivation.** `spec_reconstruction` reconstructs the protocol's checkable
 properties from code + docs, bucketed by domain — `accounting` (value conservation,
 solvency `totalAssets ≥ liabilities`, share monotonicity), `authorization`, `lifecycle`
-(state-machine ordering), `economic` (incentive alignment). Each carries a status:
-`stated` (in docs), `inferred` (from code), `broken` (already violated), or `untested`
-(no test exercises it). **The untested set is the hand-off to Phase 5** — it becomes the
-fuzz/formal target list.
+(state-machine ordering), `economic` (incentive alignment). Each `InvariantEntry` carries
+`id` / `description` / `category` / `related`, an `expression` (+ `expressionLang`) when
+the property can be written machine-checkably, and `confidence` / `source` for provenance
+(`source: "llm"` vs `""` for deterministic extraction). There is **no
+`stated`/`inferred`/`broken`/`untested` status field** — the doc used to claim one, and a
+filter on `entry["status"]` raises `KeyError` against every real `invariants.json`
+(#2542). *Whether a test exercises an invariant* is decided in Phase 4 and recorded with
+`add_untested_invariant` into `p4_manual_review/untested-invariants.json`
+(`UntestedInvariants`). **That p4 artifact — not `invariants.json` — is the hand-off to
+Phase 5**; it is what `manual_dynamic_analysis` reads to build the fuzz/formal target
+list.
 
 **3. Attack-tree decomposition.** `threat_tooling` clusters the surface into risk areas,
 elicits attack hypotheses, and decomposes each high-value objective into sub-goals and
@@ -90,7 +97,7 @@ missed. `threat_outputs` consolidates everything into the final `threat-model.js
 
 ## Tools
 
-The p2 surface is **17 tools** (see the [MCP reference](../mcp-reference.md) `p2` group and
+The p2 surface is **21 tools** (see the [MCP reference](../mcp-reference.md) `p2` group and
 the [CLI reference](../cli-reference.md) p2 section for aliases and flags). Most producers
 **fold into a shared `threat-model.json`**.
 
@@ -100,17 +107,24 @@ the [CLI reference](../cli-reference.md) p2 section for aliases and flags). Most
 | `boundary_analysis` · `ba` | Cross-boundary trust paths and where validation is missing → `threat-model.json` |
 | `environment_audit` · `ea` | Deployment config, compiler/optimizer settings, infra assumptions → `threat-model.json` |
 | `threat_tooling` · `tt` | Risk clusters, attack hypotheses, attack trees → `threat-model.json` |
+| `attack_scenarios` · `ascn` | Minimal attack-tree cut sets enumerated via clingo → `attack-scenarios.json` |
 | `adversary_hypotheses` · `adv-hyp` | Ranked adversary hypotheses (collusion / sybil / principal-agent), `--top-k` → `adversary-hypotheses.json` |
-| `spec_reconstruction` · `sr` | Invariants (stated / inferred / broken / untested) → `invariants.json` (+ `threat-model.json`) |
+| `spec_reconstruction` · `sr` | Invariants bucketed by domain, with a machine-checkable `expression` where one exists → `invariants.json` (+ `threat-model.json`) |
+| `expected_policies` · `exp-pol` | The *intended* policy reconstructed from NatSpec/docs into checkable expectations — feeds the p4 spec-conformance lane → `expected-policies.json` |
 | `review_planning` · `rp` | Review lanes + risk-ordered sequencing — **the plan `/review` executes** → `threat-model.json` |
 | `checklist` · `cl` | Protocol-specific historical-findings checklist → `checklist.json` |
 | `threat_outputs` · `to` | Consolidate everything into the final `threat-model.json` |
-| **Conditional — cross-chain** | `cross_chain_code_scan`, `message_lifecycle_analysis`, `vm_semantic_diff`, `config_interaction_analysis`, `oapp_integration_misuse_analysis`, `assumption_liveness_analysis` |
+| **Conditional — cross-chain** | `cross_chain_code_scan`, `message_lifecycle_analysis`, `vm_semantic_diff`, `config_interaction_analysis`, `oapp_integration_misuse_analysis`, `assumption_liveness_analysis`, then the world model `message_catalog` → `cross_instance_invariants` |
 | **Conditional — state machines** | `state_machine_analysis`, then `scenario_harness_generator` for test scenarios |
 
 Under [phase gating](../phases.md), `set_phase("p2")` narrows the visible surface to this
-set. The load-bearing tools are the first nine; the conditional lanes run only when the
-fingerprint warrants them.
+set. The load-bearing tools are the eleven named individually; the conditional lanes run
+only when the fingerprint warrants them. The count and the table are the *whole* gate —
+they previously stated 17 and omitted `attack_scenarios`, `expected_policies`,
+`message_catalog` and `cross_instance_invariants`, so a reader treating the table as
+exhaustive closed the phase with four tools unrun and unrecorded (#2540). Reconcile every
+row as **run / N/A / skipped** before closing; `.claude/skills/p2-threat-model/checklist.md`
+is generated from the live registry and is the authority if the two ever disagree.
 
 ## Outputs
 
@@ -120,15 +134,18 @@ full field-level schema of every file.
 | Artifact | Class | Key fields |
 |---|---|---|
 | `threat-model.json` | `ThreatModel` | `trustBoundaries`, `environmentAssumptions`, `riskClusters`, `topBugClasses`, `reviewQueue` (the p4 lane plan), `privilegeMatrix`, `hypotheses`/`attackTrees`, `externalStateDependencies` |
-| `invariants.json` | `Invariants` | `accounting`, `authorization`, `lifecycle`, `economic` — each a list of `InvariantEntry` with a tested/untested flag |
+| `invariants.json` | `Invariants` | `accounting`, `authorization`, `lifecycle`, `economic` — each a list of `InvariantEntry` (`id`, `description`, `category`, `related`, `expression`/`expressionLang`, `confidence`, `source`). **No tested/untested field** — that lives in `p4_manual_review/untested-invariants.json` (#2542) |
+| `attack-scenarios.json` | `AttackScenarios` | `scenarios` (minimal cut sets), `treesAnalyzed`, `truncated` — `status: skipped` when clingo is absent |
 | `adversary-hypotheses.json` | `AdversaryHypotheses` | `lensesEvaluated`, `topK`, `hypotheses` |
+| `expected-policies.json` | `ExpectedPolicies` | `policies`, `policyCount`, `valueAffectingCount` — the intended behaviour the p4 spec-conformance lane diffs against |
 | `checklist.json` | *(no top-level class)* | Protocol-specific historical-findings checklist localised to the code |
-| **Conditional lanes** | `CrossChainCodeScanReport`, `MessageLifecycleReport`, `VmSemanticDiffReport`, `ConfigInteractionReport`, `OAppIntegrationReport`, `AssumptionLivenessReport`, `StateMachineReport`, `ScenarioHarnessReport` | Cross-chain / state-machine outputs — schema per file in [artifacts](../artifacts.md) |
+| **Conditional lanes** | `CrossChainCodeScanReport`, `MessageLifecycleReport`, `VmSemanticDiffReport`, `ConfigInteractionReport`, `OAppIntegrationReport`, `AssumptionLivenessReport`, `MessageCatalog`, `CrossInstanceInvariants`, `StateMachineReport`, `ScenarioHarnessReport` | Cross-chain / state-machine outputs — schema per file in [artifacts](../artifacts.md) |
 
 **Downstream consumers.** Phase 3 cross-references its static-analyzer survivors against
-`threat-model.json`; Phase 4 executes `reviewQueue`; Phase 5 makes the `untested`
-invariants executable; Phase 7 uses the recorded trusted-admin assumptions to dispute
-bounty claims. See [the playbook](../phases.md).
+`threat-model.json`; Phase 4 executes `reviewQueue` and diffs the code against
+`expected-policies.json`; Phase 5 makes the invariants Phase 4 recorded as untested
+executable; Phase 7 uses the recorded trusted-admin assumptions to dispute bounty claims.
+See [the playbook](../phases.md).
 
 ## Subagent team
 
@@ -166,17 +183,19 @@ PYTHONPATH=src python3 -m audit_core.cli threat-outputs ./target         # conso
 ```
 
 Or drive it tool-by-tool over MCP after `set_phase("p2")`: `trust_boundaries` →
-`boundary_analysis` → `environment_audit` → `threat_tooling` → `spec_reconstruction` →
-`review_planning` → `checklist` → (conditional lanes) → `threat_outputs`. Terse returns are
+`boundary_analysis` → `environment_audit` → `threat_tooling` → `attack_scenarios` →
+`spec_reconstruction` → `expected_policies` → `review_planning` → `checklist` →
+(conditional lanes, incl. `message_catalog` → `cross_instance_invariants` on a
+multi-instance target) → `threat_outputs`. Terse returns are
 on by default — read the full `audit://threat-model` / `audit://invariants` resource only
 when you need entry-level detail; `list_artifacts` enumerates what landed on disk.
 
 ## What good looks like
 
 - **Concrete, checkable invariants**, not aspirational prose. Good:
-  `sum(shares) * pricePerShare == totalAssets` (accounting, untested);
-  `mint(dst) ⇒ matching burn(src)` for a bridge (lifecycle, untested);
-  `onlyRole(PAUSER) can call pause()` (authorization, tested). Bad: "the protocol should
+  `sum(shares) * pricePerShare == totalAssets` (category `accounting`);
+  `mint(dst) ⇒ matching burn(src)` for a bridge (`lifecycle`);
+  `onlyRole(PAUSER) can call pause()` (`authorization`). Bad: "the protocol should
   remain solvent" — that is a goal, not a property a fuzzer or human can test.
 - **Attack-tree leaves that name loci.** *Objective: drain vault* → *manipulate share
   price* → *inflate `totalAssets` via a donated ERC-20 balance before first deposit* →
@@ -185,7 +204,8 @@ when you need entry-level detail; `list_artifacts` enumerates what landed on dis
 - **A risk-ordered review queue.** Lanes sequenced by risk — e.g. oracle-pricing and
   accounting ahead of code-hygiene for a lending protocol — with a rationale per lane. This
   *is* the plan `/review` executes.
-- **The untested-invariant list is explicit** and hands cleanly to Phase 5.
+- **The untested-invariant list is explicit** — recorded in Phase 4 with
+  `add_untested_invariant`, so it hands cleanly to Phase 5.
 - **Trusted-by-design is separated from trust bug.** Admin power that is intended is
   recorded as an assumption (so Phase 7 can dispute a "centralization" bounty claim), not
   filed as a boundary violation.
@@ -193,7 +213,9 @@ when you need entry-level detail; `list_artifacts` enumerates what landed on dis
 ## Gotchas
 
 - **Invariants must be concrete and checkable** — something a fuzzer or a human can test.
-  Flag which are **untested**; aspirational prose is not an invariant.
+  Note which are **untested** as you go and record them in Phase 4 with
+  `add_untested_invariant`; `invariants.json` has nowhere to put that flag. Aspirational
+  prose is not an invariant.
 - **Distinguish "trusted by design" from "trust bug."** Admin omnipotence that the design
   intends is an *assumption to record*, not a finding. Record it so
   [severity](../severity-model.md) can dispute bounty claims later.
@@ -203,8 +225,13 @@ when you need entry-level detail; `list_artifacts` enumerates what landed on dis
   state-machine tools are heavy; gating them on the fingerprint keeps the surface small.
 - **Orient on `skeleton.md`, not full source.** Tie each hypothesis to a locus, but open a
   full function body only where a tree leaf sends you.
-- **Tools degrade gracefully** — `threat_tooling` no-ops with a `skippedReason` if
-  threagile/pytm aren't installed. A skip is normal; surface it and keep going.
+- **Tools degrade gracefully, but not all of them say so.** `attack_scenarios` records a
+  real `skippedReason` when clingo is absent. `threat_tooling` does **not**: `ThreatModel`
+  has no `skippedReason` field, so a missing threagile/pytm only logs "not found,
+  skipping" and contributes zero risk clusters — an empty `riskClusters` from a missing
+  binary is indistinguishable from a genuinely clean run (#2558). Reconcile it against
+  `tools_report` (or `/doctor`) before treating a thin `threat-model.json` as complete. A
+  skip is normal; surface it explicitly and keep going.
 
 ## See also
 

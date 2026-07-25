@@ -3069,9 +3069,38 @@ _TRANSIENT_RISK_DETECTORS: frozenset[str] = frozenset({
     "transient-storage-uninitialised-read",
 })
 
+# Severity ranking for the cross-reference functions below. The map used to be
+# keyed on the Title-case canonical ladder alone, but every in-repo ``*_scan``
+# detector folds lowercase labels ("high"/"medium"/"low") into the *same*
+# static-analysis.json, and triage leads carry whatever case their producer
+# emitted. A Title-case-only lookup scored all of those 0, so a lowercase
+# "high" bytecode finding ranked *below* an Informational one and the
+# correlation reported ``highestSeverity: Informational`` — a real corroborated
+# lead presented as noise, and a lowercase "informational" finding survived the
+# noise filter that was meant to drop it. ``Critical`` was missing outright, so
+# the top of the ladder collapsed the same way. Keys are lowercase now and
+# every lookup goes through ``_sev_rank``. (#2683)
 _SEV_ORDER: dict[str, int] = {
-    "High": 3, "Medium": 2, "Low": 1, "Informational": 0,
+    "critical": 4, "high": 3, "medium": 2, "low": 1, "informational": 0,
 }
+
+# rank → the canonical Title-case label the correlation output speaks.
+_SEV_LABEL: dict[int, str] = {rank: name.capitalize()
+                              for name, rank in _SEV_ORDER.items()}
+
+
+def _sev_rank(value: str, default: int = 0) -> int:
+    """Rank a finding severity case-insensitively.
+
+    Returns *default* for an empty or unrecognised label, so an odd dialect
+    degrades to the bottom of the ladder rather than raising.
+    """
+    return _SEV_ORDER.get((value or "").strip().lower(), default)
+
+
+def _is_informational(value: str) -> bool:
+    """True when *value* is the Informational tier, in any case dialect."""
+    return (value or "").strip().lower() == "informational"
 
 
 def _bytecode_custody_labels(value_flow: dict) -> set[str]:
@@ -3118,7 +3147,7 @@ def cross_ref_bytecode_with_triage(
     bytecode_by_label: dict[str, list[dict]] = {}
     for sa_run in static_analysis.get("runs", []):
         for f in sa_run.get("findings", []):
-            if f.get("severity") == "Informational":
+            if _is_informational(f.get("severity", "")):
                 continue
             lbl = f.get("file", "")
             if lbl:
@@ -3134,12 +3163,10 @@ def cross_ref_bytecode_with_triage(
             continue
 
         all_sevs = [
-            _SEV_ORDER.get(f.get("severity", ""), 0)
+            _sev_rank(f.get("severity", ""))
             for f in b_findings + matching_triage
         ]
-        highest = {3: "High", 2: "Medium", 1: "Low", 0: "Informational"}.get(
-            max(all_sevs, default=0), "Low"
-        )
+        highest = _SEV_LABEL.get(max(all_sevs, default=0), "Low")
 
         results.append({
             "label": b_label,
@@ -3150,7 +3177,7 @@ def cross_ref_bytecode_with_triage(
             "highestSeverity": highest,
         })
 
-    results.sort(key=lambda x: _SEV_ORDER.get(x["highestSeverity"], 0), reverse=True)
+    results.sort(key=lambda x: _sev_rank(x["highestSeverity"]), reverse=True)
     return results
 
 
@@ -3199,7 +3226,7 @@ def find_metamorphic_custody_risk(
                 "inCustody": True,
             })
 
-    results.sort(key=lambda x: _SEV_ORDER.get(x.get("severity", ""), 0), reverse=True)
+    results.sort(key=lambda x: _sev_rank(x.get("severity", "")), reverse=True)
     return results
 
 
@@ -3250,7 +3277,7 @@ def find_dangerous_opcode_in_custody(
                 "description": f.get("description"),
             })
 
-    results.sort(key=lambda x: _SEV_ORDER.get(x.get("severity", ""), 0), reverse=True)
+    results.sort(key=lambda x: _sev_rank(x.get("severity", "")), reverse=True)
     return results
 
 
@@ -3302,11 +3329,11 @@ def find_upgrade_diff_risks(
                 matching_triage.extend(t_findings)
 
         all_sevs = [
-            _SEV_ORDER.get(f.get("severity", ""), 0)
+            _sev_rank(f.get("severity", ""))
             for f in u_findings + matching_triage
         ]
         sev = max(all_sevs, default=1)
-        sev_label = {3: "High", 2: "Medium", 1: "Low", 0: "Informational"}.get(sev, "Low")
+        sev_label = _SEV_LABEL.get(sev, "Low")
 
         results.append({
             "label": u_label,
@@ -3317,7 +3344,7 @@ def find_upgrade_diff_risks(
             "triageFindings": matching_triage[:10],
         })
 
-    results.sort(key=lambda x: _SEV_ORDER.get(x.get("severity", ""), 0), reverse=True)
+    results.sort(key=lambda x: _sev_rank(x.get("severity", "")), reverse=True)
     return results
 
 

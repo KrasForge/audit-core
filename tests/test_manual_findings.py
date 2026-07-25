@@ -555,3 +555,239 @@ def test_partial_re_add_preserves_sites_candidates_and_invariants(tmp_path: Path
     )
     inv = json.loads((tmp_path / "untested-invariants.json").read_text())["invariants"][0]
     assert inv["source"] == "p2"
+
+
+# ── #2372 — a malformed record collection must not crash or shred prior work ──
+
+
+def test_null_findings_value_degrades_to_empty_not_typeerror(tmp_path: Path) -> None:
+    # `_load` guarded only the top-level object, so `{"findings": null}` reached
+    # `list(existing)` and blew up with a bare TypeError out of the MCP tool.
+    # An explicit null carries no records, so it is the legitimate "nothing
+    # recorded yet" case and must degrade to an empty list — while the rest of
+    # the object (here `notes`) survives. (#2372)
+    (tmp_path / "findings.json").write_text(json.dumps({"findings": None, "notes": "n"}))
+    result = add_finding(tmp_path, title="New", severity="Low", description="x")
+    assert [f.id for f in result.findings] == ["F-001"]
+    assert result.notes == "n"
+
+
+def test_dict_findings_value_not_shredded_into_its_keys(tmp_path: Path) -> None:
+    # A hand-edited `findings` object was silently shredded by `list(existing)`
+    # into its *keys*, so the prior finding object was replaced by the string
+    # "F-001" and written back — the auditor's record destroyed with no backup.
+    # (#2372)
+    import pytest
+
+    bad = tmp_path / "findings.json"
+    bad.write_text(json.dumps({"findings": {"F-001": {"title": "real work"}}}))
+    with pytest.raises(ValueError):
+        add_finding(tmp_path, title="New", severity="Low", description="x")
+    assert json.loads(bad.read_text())["findings"] == {"F-001": {"title": "real work"}}
+    assert (tmp_path / "findings.json.corrupt").exists()
+
+
+def test_string_findings_value_not_shredded_into_characters(tmp_path: Path) -> None:
+    # `{"findings": "oops"}` was written back as ['o','o','p','s', {new}]. (#2372)
+    import pytest
+
+    bad = tmp_path / "findings.json"
+    bad.write_text(json.dumps({"findings": "oops"}))
+    with pytest.raises(ValueError):
+        add_finding(tmp_path, title="New", severity="Low", description="x")
+    assert json.loads(bad.read_text())["findings"] == "oops"
+
+
+def test_malformed_collection_refused_in_sibling_recorders(tmp_path: Path) -> None:
+    # The identical unguarded `raw.get(...)` in the three sibling recorders:
+    # `sites`, `candidates` and `invariants`. (#2372)
+    import pytest
+
+    (tmp_path / "suspicious-sites.json").write_text(json.dumps({"sites": "oops"}))
+    (tmp_path / "exploit-candidates.json").write_text(json.dumps({"candidates": 7}))
+    (tmp_path / "untested-invariants.json").write_text(json.dumps({"invariants": None}))
+
+    with pytest.raises(ValueError):
+        add_suspicious_site(tmp_path, file="V.sol", function="f", reason="r")
+    with pytest.raises(ValueError):
+        promote_to_exploit_candidate(tmp_path, findingId="F-001", title="X")
+    # An explicit null is the legitimate "nothing recorded yet" case, not
+    # corruption: it degrades to an empty list rather than raising.
+    result = add_untested_invariant(tmp_path, description="a==b")
+    assert [i.id for i in result.invariants] == ["UI-001"]
+
+
+# ── #2374 — the p4 recorders must actually populate the #1292 lineage trail ──
+
+
+def test_add_finding_records_detected_lineage_event(tmp_path: Path) -> None:
+    # No p4 producer ever wrote a lineage event, so the #1292 trail was always
+    # empty: `lineage_anomalies` could never fire and `finding_journey` had
+    # nothing to narrate for the report. (#2374)
+    from audit_core.lineage import finding_journey, finding_lineage
+
+    add_finding(tmp_path, title="Reentrancy", file="V.sol", line=10, severity="High")
+    row = json.loads((tmp_path / "findings.json").read_text())["findings"][0]
+    trail = finding_lineage(row)
+    assert [e["event"] for e in trail] == ["detected"]
+    assert trail[0]["phase"] == "p4_manual_review"
+    assert finding_journey(row)[0]["summary"] == "Detected in p4_manual_review"
+
+
+def test_re_touch_does_not_duplicate_the_detected_event(tmp_path: Path) -> None:
+    # A lane re-run / MCP retry upserts in place; that is not a second
+    # detection, and the trail must survive the `_save` round-trip. (#2374)
+    from audit_core.lineage import finding_lineage
+
+    add_finding(tmp_path, title="Reentrancy", file="V.sol", line=10, severity="Low")
+    add_finding(tmp_path, title="Reentrancy", file="V.sol", line=10, severity="High")
+    row = json.loads((tmp_path / "findings.json").read_text())["findings"][0]
+    assert [e["event"] for e in finding_lineage(row)] == ["detected"]
+    assert row["severity"] == "High"
+
+
+def test_promote_records_the_p4_to_p6_promotion_edge(tmp_path: Path) -> None:
+    # `promote_to_exploit_candidate` is the literal p4→p6 promotion edge and
+    # recorded no `promoted` transition on either artifact, so a finding dropped
+    # between p4 and p6 was indistinguishable from one never promoted. (#2374)
+    from audit_core.lineage import finding_lineage
+
+    add_finding(tmp_path, title="Reentrancy", file="V.sol", line=10, severity="High")
+    promote_to_exploit_candidate(
+        tmp_path, findingId="F-001", title="Reentrancy", attackPath="drain",
+    )
+    cand = json.loads((tmp_path / "exploit-candidates.json").read_text())["candidates"][0]
+    assert [e["event"] for e in finding_lineage(cand)] == ["promoted"]
+
+    # ...and back-annotated onto the finding itself, which is where both lenses
+    # over the trail read it from.
+    row = json.loads((tmp_path / "findings.json").read_text())["findings"][0]
+    assert [e["event"] for e in finding_lineage(row)] == ["detected", "promoted"]
+
+
+def test_re_promote_does_not_duplicate_the_promoted_event(tmp_path: Path) -> None:
+    # Promotion is idempotent on findingId; the retry must not append a second
+    # `promoted` transition to either artifact. (#2374)
+    from audit_core.lineage import finding_lineage
+
+    add_finding(tmp_path, title="Reentrancy", file="V.sol", line=10, severity="High")
+    promote_to_exploit_candidate(tmp_path, findingId="F-001", title="R")
+    promote_to_exploit_candidate(tmp_path, findingId="F-001", title="R", readyForPoc=True)
+    cand = json.loads((tmp_path / "exploit-candidates.json").read_text())["candidates"][0]
+    row = json.loads((tmp_path / "findings.json").read_text())["findings"][0]
+    assert [e["event"] for e in finding_lineage(cand)] == ["promoted"]
+    assert [e["event"] for e in finding_lineage(row)] == ["detected", "promoted"]
+
+
+def test_promote_without_a_findings_file_still_succeeds(tmp_path: Path) -> None:
+    # Back-annotation is best effort: the candidate artifact is the source of
+    # truth for the promotion, so a missing (or unknown-id) findings.json must
+    # degrade to "no back-annotation", never fail the promotion. (#2374)
+    result = promote_to_exploit_candidate(tmp_path, findingId="F-404", title="X")
+    assert len(result.candidates) == 1
+    assert not (tmp_path / "findings.json").exists()
+
+
+# ── #2428 — an id is retired, never reissued to a different bug ─────────────
+
+
+def test_next_id_does_not_reuse_a_deleted_findings_id(tmp_path: Path) -> None:
+    # `_next_id` derived the sequence from the ids *currently present*, so
+    # hand-deleting the highest-numbered finding made the next `add_finding`
+    # reissue that id — silently re-pointing the stale exploit-candidates.json
+    # `findingId` at an unrelated bug instead of leaving a detectably dangling
+    # reference. (#2428)
+    add_finding(tmp_path, title="A", file="a.sol", line=1, severity="Low")
+    add_finding(tmp_path, title="B", file="b.sol", line=2, severity="Low")
+    add_finding(tmp_path, title="C", file="c.sol", line=3, severity="Low")
+    promote_to_exploit_candidate(tmp_path, findingId="F-003", title="C", attackPath="x")
+
+    path = tmp_path / "findings.json"
+    raw = json.loads(path.read_text())
+    raw["findings"] = [f for f in raw["findings"] if f["id"] != "F-003"]
+    path.write_text(json.dumps(raw))
+
+    result = add_finding(tmp_path, title="D", file="d.sol", line=4, severity="Low")
+    new = next(f for f in result.findings if f.title == "D")
+    assert new.id == "F-004"
+    assert "F-003" not in {f.id for f in result.findings}
+
+
+def test_seq_floor_tolerates_a_malformed_high_water_mark(tmp_path: Path) -> None:
+    # The high-water mark lives in a hand-editable artifact, so a garbage value
+    # must degrade to "fall back to the observed ids", never raise. (#2428)
+    (tmp_path / "findings.json").write_text(json.dumps({
+        "findings": [{"id": "F-002", "title": "real", "file": "a.sol", "line": 1}],
+        "nextFindingSeq": "not-a-number",
+        "notes": "",
+    }))
+    result = add_finding(tmp_path, title="New", file="b.sol", line=2, severity="Low")
+    assert next(f for f in result.findings if f.title == "New").id == "F-003"
+
+
+def test_untested_invariant_id_is_not_reused_after_deletion(tmp_path: Path) -> None:
+    # The same id-reuse defect in the sibling invariant recorder. (#2428)
+    add_untested_invariant(tmp_path, description="inv1")
+    add_untested_invariant(tmp_path, description="inv2")
+    path = tmp_path / "untested-invariants.json"
+    raw = json.loads(path.read_text())
+    raw["invariants"] = [i for i in raw["invariants"] if i["id"] != "UI-002"]
+    path.write_text(json.dumps(raw))
+
+    result = add_untested_invariant(tmp_path, description="inv3")
+    assert next(i for i in result.invariants if i.description == "inv3").id == "UI-003"
+
+
+# ── #2430 / #2432 — an unknown explicit id must not rename an existing record ──
+
+
+def test_unknown_explicit_id_does_not_rename_the_finding_at_that_site(
+    tmp_path: Path,
+) -> None:
+    # An explicit `finding_id` matching nothing fell through to the
+    # (file, line, title) site match and overlaid the caller's id onto the
+    # pre-existing finding there: F-001 vanished, silently orphaning every
+    # exploit-candidates.json `findingId` / p7 / p8 reference keyed to it.
+    # (#2430 / #2432)
+    add_finding(tmp_path, title="Reentrancy", file="V.sol", line=10,
+                severity="High", description="orig")
+    result = add_finding(tmp_path, finding_id="F-999", title="Reentrancy",
+                         file="V.sol", line=10, severity="High", description="second")
+
+    by_id = {f.id: f for f in result.findings}
+    assert set(by_id) == {"F-001", "F-999"}
+    assert by_id["F-001"].description == "orig"     # the prior record is intact
+    assert by_id["F-999"].description == "second"   # the named record was created
+
+
+def test_explicit_id_still_upserts_when_it_does_match(tmp_path: Path) -> None:
+    # The id-matches-existing path must keep updating in place. (#2430 / #2432)
+    add_finding(tmp_path, finding_id="F-042", title="A", file="V.sol", line=10,
+                severity="Low")
+    result = add_finding(tmp_path, finding_id="F-042", title="A", file="V.sol",
+                         line=10, severity="Critical")
+    assert [f.id for f in result.findings] == ["F-042"]
+    assert result.findings[0].severity == "Critical"
+
+
+def test_unknown_explicit_invariant_id_does_not_rename_existing(tmp_path: Path) -> None:
+    # The same fall-through in `add_untested_invariant`: an unknown explicit
+    # `invariant_id` renamed the invariant matching (description, category).
+    # (#2430 / #2432)
+    add_untested_invariant(tmp_path, description="a==b", category="accounting",
+                           source="p2")
+    result = add_untested_invariant(tmp_path, invariant_id="UI-900",
+                                    description="a==b", category="accounting")
+    assert {i.id for i in result.invariants} == {"UI-001", "UI-900"}
+
+
+def test_next_id_ignores_a_non_numeric_suffix(tmp_path: Path) -> None:
+    # A hand-written `F-abc` id must not crash or poison the sequence — the
+    # `int()` ValueError edge was never pinned by a test. (#2432)
+    (tmp_path / "findings.json").write_text(json.dumps({
+        "findings": [{"id": "F-abc", "title": "hand-written", "file": "a.sol",
+                      "line": 1}],
+        "notes": "",
+    }))
+    result = add_finding(tmp_path, title="Fresh", file="b.sol", line=2, severity="Low")
+    assert next(f for f in result.findings if f.title == "Fresh").id == "F-001"

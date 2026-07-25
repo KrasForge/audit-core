@@ -393,6 +393,31 @@ def test_detect_upgrade_model_scans_all_source_dirs(tmp_path: Path) -> None:
     assert _detect_upgrade_model(tmp_path) == "UUPS"
 
 
+def test_detect_upgrade_model_multiple_patterns_is_deterministic(
+    tmp_path: Path, tmp_path_factory,
+) -> None:
+    # A repo carrying two upgrade families was left unpinned: with first-file-
+    # wins the reported model was decided by which source dir a pattern happened
+    # to live in, so swapping the two file bodies flipped the answer and the
+    # second surface was dropped entirely. Phase 2 trust boundaries and the
+    # phase 4 upgradeability lane route off `scope.upgradeModel`, so a dropped
+    # UUPS `_authorizeUpgrade` never gets reviewed. Both models must be reported,
+    # in a fixed order that does not depend on directory or filesystem order.
+    # (#3126)
+    diamond = "function diamondCut(IDiamondCut.FacetCut[] memory c) external {}"
+    uups = "contract P is UUPSUpgradeable { }"
+
+    _write(tmp_path / "src" / "S.sol", diamond)
+    _write(tmp_path / "contracts" / "C.sol", uups)
+    assert _detect_upgrade_model(tmp_path) == "UUPS, Diamond"
+
+    # Same repo, the two bodies swapped between the dirs — same answer.
+    other = tmp_path_factory.mktemp("swapped")
+    _write(other / "src" / "S.sol", uups)
+    _write(other / "contracts" / "C.sol", diamond)
+    assert _detect_upgrade_model(other) == "UUPS, Diamond"
+
+
 # ── orchestrator ────────────────────────────────────────────────────────────
 
 

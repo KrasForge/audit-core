@@ -83,6 +83,230 @@ class TestMessageCatalog:
         )
         assert mc["edges"] == [] and mc["sendSites"] == 0
 
+    # #2544: the four delivery-semantics flags are load-bearing — get one wrong
+    # and a real replay/reorder bug becomes a miss or a false positive — but
+    # only the *positive* branch of three of them was asserted, and `failable`
+    # was never asserted at all. The negative branches follow.
+
+    def _scan(self, *, patterns, bug_cats=(), features=()):
+        return {
+            "messagePatterns": [
+                {"pattern": "send", "contract": "O", "function": "s",
+                 "file": "a.sol", "line": 1},
+                {"pattern": "receive", "contract": "O", "function": "r",
+                 "file": "a.sol", "line": 2},
+                *({"pattern": p, "file": "a.sol", "line": 3} for p in patterns),
+            ],
+            "oappFeatures": [{"feature": f} for f in features],
+            "bugCandidates": [{"category": c} for c in bug_cats],
+        }
+
+    def test_missing_peer_check_vetoes_peer_auth(self):
+        # A `verify` site is not proof of peer authentication when the scan
+        # already flagged `missing-peer-check`: reporting
+        # peerAuthenticated=True there tells the auditor a spoofed-sender bug
+        # is already handled. (#2544)
+        mc = run_message_catalog("/tmp", code_scan=self._scan(
+            patterns=("verify",), bug_cats=("missing-peer-check",)))
+        assert mc["edges"][0]["peerAuthenticated"] is False
+
+    def test_missing_nonce_check_vetoes_replay_protection(self):
+        # Same veto on the replay axis: a `nonce-check` site plus a
+        # `missing-nonce-check` finding must read as unprotected. The existing
+        # positive test never exercised this branch because it omitted the
+        # nonce-check pattern entirely. (#2544)
+        mc = run_message_catalog("/tmp", code_scan=self._scan(
+            patterns=("nonce-check",), bug_cats=("missing-nonce-check",)))
+        assert mc["edges"][0]["replayProtected"] is False
+
+    def test_edges_are_failable_with_and_without_a_retry_path(self):
+        # `failable` is never asserted anywhere, so hardcoding it False shipped
+        # green — and p5 then never builds a stuck-message harness. Cross-chain
+        # messages are failable unless proven atomic, so BOTH the retry and the
+        # no-retry target must report True. (#2544)
+        with_retry = run_message_catalog("/tmp", code_scan=self._scan(
+            patterns=("retry",), features=("hasRetryMechanism",)))
+        without_retry = run_message_catalog("/tmp", code_scan=self._scan(
+            patterns=()))
+        assert with_retry["edges"][0]["failable"] is True
+        assert without_retry["edges"][0]["failable"] is True
+
+    def test_cross_instance_send_carries_the_same_semantics(self):
+        # The no-local-handler branch builds its own MessageEdge; its delivery
+        # flags must not drift from the paired branch's. (#2544)
+        mc = run_message_catalog("/tmp", code_scan={
+            "messagePatterns": [
+                {"pattern": "send", "contract": "O", "function": "s",
+                 "file": "a.sol", "line": 1},
+                {"pattern": "verify", "file": "a.sol", "line": 2},
+            ],
+            "oappFeatures": [],
+            "bugCandidates": [{"category": "missing-peer-check"}],
+        })
+        e = mc["edges"][0]
+        assert e["dstContract"] == "(other instance)"
+        assert e["peerAuthenticated"] is False
+        assert e["failable"] is True
+
+
+class TestMessagePairingRegressions:
+    """Send→handler pairing must be decided per send, not repo-wide (#2504)."""
+
+    _MULTI = {
+        "messagePatterns": [
+            {"pattern": "send", "contract": "OApp", "function": "sendBorrow",
+             "file": "src/OApp.sol", "line": 10},
+            {"pattern": "send", "contract": "OApp", "function": "sendRepay",
+             "file": "src/OApp.sol", "line": 20},
+            {"pattern": "send", "contract": "Router", "function": "route",
+             "file": "src/Router.sol", "line": 30},
+            {"pattern": "receive", "contract": "OApp", "function": "_lzReceive",
+             "file": "src/OApp.sol", "line": 50},
+            {"pattern": "decode", "contract": "OApp", "function": "_lzReceive",
+             "file": "src/OApp.sol", "line": 51},
+            {"pattern": "decode", "contract": "Lib", "function": "parse",
+             "file": "src/Lib.sol", "line": 5},
+            {"pattern": "decode", "contract": "Lib", "function": "parse2",
+             "file": "src/Lib.sol", "line": 9},
+        ],
+        "oappFeatures": [], "bugCandidates": [],
+    }
+
+    def test_pairing_is_per_send_not_a_repo_wide_cross_product(self):
+        # A single repo-global `if receives:` paired every send with every
+        # receive/decode hit in the tree: 3 sends × 4 hits = 12 "typed edges",
+        # including `OApp.sendBorrow -> Lib.parse` — a pure payload-parsing
+        # helper reported to the auditor as a cross-chain message destination.
+        # Each send may only pair with a handler in its own module. (#2504)
+        mc = run_message_catalog("/tmp", code_scan=self._MULTI)
+        pairs = {(e["srcFunction"], e["dstHandler"]) for e in mc["edges"]}
+        assert ("sendBorrow", "parse") not in pairs
+        assert ("sendBorrow", "parse2") not in pairs
+        assert ("sendBorrow", "_lzReceive") in pairs
+        assert ("sendRepay", "_lzReceive") in pairs
+        assert all(e["dstContract"] != "Lib" for e in mc["edges"])
+
+    def test_bare_decode_sites_are_not_handlers(self):
+        # `decode` hits were folded into the handler set, so any `abi.decode`
+        # anywhere in the repo became a message destination — and inflated
+        # `receiveSites`. Only a `receive` hit is a handler. (#2504)
+        mc = run_message_catalog("/tmp", code_scan=self._MULTI)
+        assert mc["receiveSites"] == 1
+        assert mc["sendSites"] == 3
+
+    def test_send_without_a_local_handler_stays_cross_instance(self):
+        # `Router.route` has no receive handler in Router.sol, but because the
+        # branch tested the repo-global receive list it was paired with OApp's
+        # handler and `crossInstanceSends` came back unconditionally empty —
+        # hiding exactly the cross-instance edge this producer exists to
+        # surface. (#2504)
+        mc = run_message_catalog("/tmp", code_scan=self._MULTI)
+        assert mc["crossInstanceSends"] == ["Router.route"]
+        remote = [e for e in mc["edges"] if e["srcFunction"] == "route"]
+        assert len(remote) == 1
+        assert remote[0]["dstContract"] == "(other instance)"
+
+    def test_repeated_receive_hits_in_one_handler_yield_one_edge(self):
+        # Two pattern hits inside the same handler (header line + a keyword in
+        # its body) described the identical src→dst pair twice, so the catalog
+        # carried duplicate MSG ids for one edge and every downstream count was
+        # double. Dedupe on (src site, dst contract+handler). (#2504)
+        scan = {
+            "messagePatterns": [
+                {"pattern": "send", "contract": "O", "function": "s",
+                 "file": "a.sol", "line": 1},
+                {"pattern": "receive", "contract": "O", "function": "r",
+                 "file": "a.sol", "line": 10},
+                {"pattern": "receive", "contract": "O", "function": "r",
+                 "file": "a.sol", "line": 12},
+            ],
+            "oappFeatures": [], "bugCandidates": [],
+        }
+        mc = run_message_catalog("/tmp", code_scan=scan)
+        assert len(mc["edges"]) == 1
+        assert [e["id"] for e in mc["edges"]] == ["MSG-001"]
+
+    def test_distinct_handlers_in_the_same_contract_still_both_pair(self):
+        # The per-send filter must not collapse a contract's genuinely distinct
+        # handlers — a fan-out to two local handlers is real. (#2504)
+        scan = {
+            "messagePatterns": [
+                {"pattern": "send", "contract": "O", "function": "s",
+                 "file": "a.sol", "line": 1},
+                {"pattern": "receive", "contract": "O", "function": "r1",
+                 "file": "a.sol", "line": 10},
+                {"pattern": "receive", "contract": "O", "function": "r2",
+                 "file": "a.sol", "line": 20},
+            ],
+            "oappFeatures": [], "bugCandidates": [],
+        }
+        mc = run_message_catalog("/tmp", code_scan=scan)
+        assert {e["dstHandler"] for e in mc["edges"]} == {"r1", "r2"}
+        assert mc["crossInstanceSends"] == []
+
+    def test_pairing_falls_back_to_the_file_when_contract_is_unknown(self):
+        # Rust/Soroban hits can carry an empty `contract`; pairing must then
+        # fall back to the file rather than degrade to the old repo-wide cross
+        # product. (#2504)
+        scan = {
+            "messagePatterns": [
+                {"pattern": "send", "contract": "", "function": "send_msg",
+                 "file": "src/lib.rs", "line": 1},
+                {"pattern": "receive", "contract": "", "function": "on_receive",
+                 "file": "src/lib.rs", "line": 40},
+                {"pattern": "receive", "contract": "", "function": "handle",
+                 "file": "src/other.rs", "line": 7},
+            ],
+            "oappFeatures": [], "bugCandidates": [],
+        }
+        mc = run_message_catalog("/tmp", code_scan=scan)
+        assert {e["dstHandler"] for e in mc["edges"]} == {"on_receive"}
+
+    def test_retry_evidence_survives_on_the_edge(self):
+        # `failable` was `… or True`, a constant: the `hasRetryMechanism`
+        # feature and the `retry` pattern hit could never affect it, so the
+        # retry signal `cross_chain_code_scan` computes was discarded outright.
+        # The conservative `failable=True` default is kept (a cross-chain
+        # message is failable unless proven atomic) but the retry evidence now
+        # reaches a consumer deciding whether to model a stuck-message
+        # scenario. (#2556)
+        base = {
+            "messagePatterns": [
+                {"pattern": "send", "contract": "O", "function": "s",
+                 "file": "a.sol", "line": 1},
+                {"pattern": "receive", "contract": "O", "function": "r",
+                 "file": "a.sol", "line": 2},
+            ],
+            "bugCandidates": [],
+        }
+        without = run_message_catalog(
+            "/tmp", code_scan={**base, "oappFeatures": []})
+        with_retry = run_message_catalog(
+            "/tmp", code_scan={**base,
+                               "oappFeatures": [{"feature": "hasRetryMechanism"}]})
+        assert without["edges"][0]["failable"] is True
+        assert with_retry["edges"][0]["failable"] is True
+        assert "no retry/recovery path" in without["edges"][0]["notes"]
+        assert "retry/recovery path detected" in with_retry["edges"][0]["notes"]
+        assert without["edges"][0]["notes"] != with_retry["edges"][0]["notes"]
+
+    def test_retry_pattern_hit_alone_counts_as_evidence(self):
+        # The `retry`-pattern disjunct was the second piece of dead code under
+        # `or True`; a repo with a `retryMessage(...)` call but no
+        # `hasRetryMechanism` feature must still read as having a retry path.
+        # (#2556)
+        mc = run_message_catalog("/tmp", code_scan={
+            "messagePatterns": [
+                {"pattern": "send", "contract": "O", "function": "s",
+                 "file": "a.sol", "line": 1},
+                {"pattern": "retry", "contract": "O", "function": "s",
+                 "file": "a.sol", "line": 3},
+            ],
+            "oappFeatures": [], "bugCandidates": [],
+        })
+        assert "retry/recovery path detected" in mc["edges"][0]["notes"]
+        assert mc["edges"][0]["failable"] is True
+
 
 class TestCrossInstanceInvariants:
     def test_five_families_for_multi_instance(self):
@@ -125,6 +349,25 @@ class TestCrossInstanceInvariants:
         assert "message-liveness" not in families
         assert "round-trip-mirror" not in families
         assert "conservation" in families
+
+    def test_instance_count_from_same_address_map_alone(self):
+        # Every existing case supplies a `chains` list too, so the
+        # sameAddressMap arm of `_instance_count` was never the deciding term:
+        # deleting it left the suite green while a same-address multi-instance
+        # target silently dropped to instanceCount 0 and emitted no
+        # cross-instance invariants at all. (#2544)
+        xi = run_cross_instance_invariants(
+            "/tmp",
+            deployment_set={"sameAddressMap": [
+                {"address": "0x11", "chains": ["arbitrum", "ethereum"]}]},
+            message_catalog={"edges": []},
+        )
+        assert xi["instanceCount"] == 2
+        families = {i["family"] for i in xi["invariants"]}
+        assert "conservation" in families
+        # …and every invariant is scoped to the chains that map resolved to.
+        assert all(i["scope"] == ["arbitrum", "ethereum"]
+                   for i in xi["invariants"])
 
 
 class TestTwoInstanceHarness:

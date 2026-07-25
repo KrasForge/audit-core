@@ -126,8 +126,8 @@ slash commands intentionally name only the load-bearing tools.
   oversight. Each lead subagent owns this contract for its phase.
 - **Phase gating (keep the surface small).** The MCP server tags every tool by
   phase; call **`set_phase("p3")`** (or `p0`..`p10`, `core`, `all`) to narrow the
-  visible set to the phase you're in — p3 drops from ~61 tools to ~16, and the
-  ~54 individual scanners split into `p3-scan:{core,erc,aa,crypto}` sub-groups you
+  visible set to the phase you're in — p3 drops the 219-tool surface to 27, and the
+  66 individual scanners split into `p3-scan:{core,erc,aa,crypto}` sub-groups you
   opt into only for targeted re-runs (`scan_all` stays visible). `list_tool_groups`
   shows the groups; nothing is removed, it's one `set_phase` away. You can also
   start the server pre-gated with `--phase p3` / `AUDIT_CORE_MCP_PHASES=p3`.
@@ -145,11 +145,16 @@ slash commands intentionally name only the load-bearing tools.
   thread. Read only the specific `audit://<name>` resource you actually need, not
   a whole phase's output. (Procedural specialists run at `effort: medium`; the
   bug-hunting review lanes keep full reasoning — don't downgrade those.) Each
-  subagent is **scoped to least-privilege `tools:`** — its phase's audit-core
-  tools plus read/search, and nothing else: no external MCP servers, no `Edit`/
+  subagent is **scoped to least-privilege `tools:`** — read/search plus its
+  audit-core surface, and nothing else: no external MCP servers, no `Edit`/
   `Write` unless it authors code, no on-chain/GitHub write, the subagent-spawn
   tool (`Agent`) only on the leads that fan out. That's for safety and focus, **not** tokens — MCP schemas
   load on demand, so unused ones were never in the prompt prefix anyway.
+  The audit-core half of that grant is coarse on the leads and fine on the
+  specialists: a **lead holds the whole `mcp__audit-core` server** (it sequences
+  a phase, and `set_phase` is what narrows what it actually sees at runtime),
+  while each **domain specialist is granted only the named
+  `mcp__audit-core__*` tools it needs**.
 - **Read the skeleton before the source (save code-reading tokens).** The p1
   **`skeleton`** tool (CLI `skeleton`, or `mcp__audit-core__skeleton`) emits
   `p1_fingerprinting/skeleton.md` — every contract/module, its declarations, and
@@ -199,4 +204,6 @@ guard (`audit_core.redact`) first. Never paste secrets into chat or a report.
    API keys in the environment; without them they simply don't connect. The full
    20-server config used in VS Code is in `.vscode/mcp.json`.
 3. Tests mock external tools heavily; real tool runs need the binaries installed
-   (`audit-core doctor` / `<pack>-doctor` reports what's available).
+   (`audit-core tools` / `<pack>-doctor` reports what's available). `audit-core
+   doctor` is a *different* command — the cross-artefact consistency linter over
+   a run's artefacts — and says nothing about which binaries are installed.

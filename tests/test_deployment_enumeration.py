@@ -462,8 +462,14 @@ def test_same_address_map_groups_cross_chain_deployment(tmp_path):
     # the vault at the same address on 2 chains is grouped; the router (1 chain) is not
     assert _A_SEED in groups
     assert sorted(groups[_A_SEED].chains) == ["arbitrum", "ethereum"]
-    assert groups[_A_SEED].likelyCreate2 is True
     assert other not in groups
+    # `likelyCreate2 is True` here used to assert the dataclass default rather
+    # than behaviour. With no broadcast deploy record the heuristic still says
+    # "likely", but that is now a computed fallback and must be declared as
+    # assumed in `unresolved` instead of passing for a measured result. (#3102)
+    assert groups[_A_SEED].likelyCreate2 is True
+    assert any("CREATE2 provenance assumed" in u and _A_SEED in u
+               for u in dset.unresolved)
 
 
 def test_instance_storage_independent_defaults_true(tmp_path):
@@ -993,3 +999,81 @@ def test_probe_failure_note_redacts_the_rpc_url(tmp_path, monkeypatch):
         tmp_path, scope, rpc="https://eth.example/v2/SECRETKEY123")
     assert "SECRETKEY123" not in dset.notes
     assert "<rpc>" in dset.notes
+
+
+# ── 8. same-address CREATE2 provenance (#3102) ──────────────────────────────
+
+
+def _broadcast(repo, chain_id, txs):
+    """Write a Foundry broadcast run artifact for one chain."""
+    d = repo / "broadcast" / "Deploy.s.sol" / str(chain_id)
+    d.mkdir(parents=True)
+    (d / "run-latest.json").write_text(
+        json.dumps({"chain": chain_id, "transactions": txs}))
+
+
+def test_same_address_group_create2_false_for_plain_create_deploy(tmp_path):
+    # `likelyCreate2` was never assigned, so it kept the dataclass default True
+    # for EVERY group — including two independent nonce-0 deployments from one
+    # EOA, which collide at the same address on two chains under plain CREATE
+    # and are demonstrably not a deterministic deploy. The auditor read "Yes"
+    # on a group whose cross-chain address equality is pure coincidence. (#3102)
+    for cid in (1, 42161):
+        _broadcast(tmp_path, cid, [{"contractAddress": _A_SEED,
+                                    "contractName": "Vault",
+                                    "transactionType": "CREATE"}])
+    dset = mod.run_deployment_set(tmp_path, {})                 # offline
+    groups = {g.address: g for g in dset.sameAddressMap}
+    assert sorted(groups[_A_SEED].chains) == ["arbitrum", "ethereum"]
+    assert groups[_A_SEED].likelyCreate2 is False
+    # measured, so it must NOT be reported as an assumption
+    assert not any("CREATE2 provenance assumed" in u for u in dset.unresolved)
+
+
+def test_same_address_group_create2_true_when_broadcast_records_create2(tmp_path):
+    # The positive direction of the same derivation: a recorded CREATE2 deploy
+    # must yield likelyCreate2 True as a *measured* result, not as the default
+    # that used to make the flag unfalsifiable. (#3102)
+    for cid in (1, 8453):
+        _broadcast(tmp_path, cid, [{"contractAddress": _A_SEED,
+                                    "contractName": "Vault",
+                                    "transactionType": "CREATE2"}])
+    dset = mod.run_deployment_set(tmp_path, {})                 # offline
+    groups = {g.address: g for g in dset.sameAddressMap}
+    assert sorted(groups[_A_SEED].chains) == ["base", "ethereum"]
+    assert groups[_A_SEED].likelyCreate2 is True
+    assert not any("CREATE2 provenance assumed" in u for u in dset.unresolved)
+
+
+def test_create2_provenance_leaves_unrecorded_address_unknown(tmp_path):
+    # An address with no transactionType must be ABSENT from the mapping, not
+    # recorded False: "no deploy record" and "recorded as plain CREATE" are
+    # different answers, and collapsing them would let a missing field silently
+    # downgrade a real CREATE2 group. (#3102)
+    _broadcast(tmp_path, 1, [{"contractAddress": _A_SEED, "contractName": "V"},
+                             {"contractAddress": _A_IMPL, "contractName": "I",
+                              "transactionType": "CREATE"}])
+    prov = mod._create2_provenance(tmp_path)
+    assert _A_SEED not in prov
+    assert prov[_A_IMPL] is False
+
+
+def test_create2_provenance_degrades_on_malformed_broadcast(tmp_path):
+    # A hand-edited/truncated run-latest.json must degrade to "unknown", never
+    # raise out of p0.6 — graceful degradation, same contract the sibling
+    # artifact parser already honours. (#3102)
+    d = tmp_path / "broadcast" / "Deploy.s.sol" / "1"
+    d.mkdir(parents=True)
+    (d / "run-latest.json").write_text("{not json")
+    assert mod._create2_provenance(tmp_path) == {}
+    assert mod._create2_provenance(tmp_path / "nope") == {}
+
+
+def test_create2_provenance_ignores_dry_run_artifacts(tmp_path):
+    # dry-run artifacts are simulated addresses that were never deployed, so
+    # their transactionType must not become provenance for a real group. (#3102)
+    d = tmp_path / "broadcast" / "Deploy.s.sol" / "1" / "dry-run"
+    d.mkdir(parents=True)
+    (d / "run-latest.json").write_text(json.dumps({"chain": 1, "transactions": [
+        {"contractAddress": _A_SEED, "transactionType": "CREATE2"}]}))
+    assert mod._create2_provenance(tmp_path) == {}

@@ -464,16 +464,20 @@ def _scan_file(path: Path, rel: str) -> _FileScanResult:
         if imp not in result.oz_imports:
             result.oz_imports.append(imp)
 
-    # Hardcoded addresses: the blanked text has already dropped comments, so a
-    # documented example address no longer counts as a hardcoded dependency.
-    for line in text.splitlines():
-        stripped = line.strip()
-        if stripped.startswith("//") or stripped.startswith("*"):
-            continue
-        for m in _HARDCODED_ADDR_PATTERN.finditer(stripped):
-            addr = m.group(1)
-            if addr not in result.hardcoded_addresses:
-                result.hardcoded_addresses.append(addr)
+    # Hardcoded addresses: the blanked text has already dropped every comment —
+    # trailing ``// …`` tails and the opening ``/*`` line included — so a
+    # documented or decommissioned address no longer counts as a hardcoded
+    # dependency. The line-prefix filter that used to stand in for that
+    # (``stripped.startswith("//") or stripped.startswith("*")``) is both
+    # redundant and unsound: it never saw a comment tail, and it dropped whole
+    # lines of real code — a wrapped expression continued with ``* uint256(
+    # uint160(0x…))`` starts with ``*``, so its address literal vanished from
+    # the artifact and a chain-specific assumption read as absent. Run the
+    # pattern over the blanked text directly. (#3227)
+    for m in _HARDCODED_ADDR_PATTERN.finditer(text):
+        addr = m.group(1)
+        if addr not in result.hardcoded_addresses:
+            result.hardcoded_addresses.append(addr)
 
     return result
 
@@ -552,9 +556,20 @@ def _find_source_root(repo: Path) -> Path:
     return repo
 
 
-def _collect_source_files(repo: Path) -> list[Path]:
-    """Collect source .sol files, excluding tests and deps."""
-    all_sol = list(_walk_files(repo, suffix=".sol", prune=_SOL_PRUNE_DIRS))
+def _collect_source_files(repo: Path, source_root: Path | None = None) -> list[Path]:
+    """Collect source .sol files under *source_root*, excluding tests and deps.
+
+    The walk always started at ``repo``, so the ``src``/``contracts``/… root
+    ``_find_source_root`` resolved was computed, logged and then ignored: a
+    Hardhat repo logged ``source root: contracts`` while a sibling
+    ``examples/Legacy.sol`` was scanned anyway and its dependencies merged into
+    ``fingerprint.dependencies`` — the operator reading the log believed the
+    scan was confined. Honour the root the caller resolved, the way the sibling
+    control_plane_scan already does (#3002). ``source_root`` defaults to *repo*
+    so a caller that has not resolved one keeps the repo-wide sweep. (#3229)
+    """
+    root = Path(source_root) if source_root and Path(source_root).is_dir() else repo
+    all_sol = list(_walk_files(root, suffix=".sol", prune=_SOL_PRUNE_DIRS))
 
     source_files = []
     for f in all_sol:
@@ -901,8 +916,9 @@ def run_dependency_scan(
     source_root = _find_source_root(repo)
     _log(f"source root: {source_root.relative_to(repo)}")
 
-    # Collect and filter source files
-    source_files = _collect_source_files(repo)
+    # Collect and filter source files. ``source_root`` is passed, not merely
+    # logged, so the sweep is the one the log line above claims. (#3229)
+    source_files = _collect_source_files(repo, source_root)
     in_scope: list[str] = scope.get("inScope", [])
     out_scope: list[str] = scope.get("outOfScope", [])
     if in_scope:

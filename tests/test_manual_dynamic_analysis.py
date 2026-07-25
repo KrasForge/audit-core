@@ -1602,3 +1602,55 @@ class TestOutputDirConvention2290:
         written = json.loads(
             (out / "p4_manual_review" / "findings.json").read_text())
         assert [f["title"] for f in written["findings"]] == ["prop_solvent"]
+
+
+class TestUntestedInvariantDescriptionKey2411:
+    def test_p4_recorded_invariant_is_removed_once_phase_5_tests_it(self, tmp_path):
+        # Phase 4's `add_untested_invariant` writes the invariant text into
+        # `description` (UntestedInvariant has no `property` field), but the
+        # removal predicate discriminated on `property or id` — so it fell
+        # through to the synthetic `UI-00N` id and a Phase-4-recorded invariant
+        # that Phase 5 went on to test was never removed, leaving the report
+        # claiming untested coverage that had in fact been checked. (#2411)
+        from audit_core.phases.p4_manual_review.manual_findings import (
+            add_untested_invariant,
+        )
+
+        add_untested_invariant(
+            tmp_path,
+            description="totalSupply == sum(balances)",
+            category="accounting",
+        )
+        untested = json.loads((tmp_path / "untested-invariants.json").read_text())
+        assert untested["invariants"][0]["description"] == "totalSupply == sum(balances)"
+
+        result = update_untested_invariants(
+            untested, {"totalSupply == sum(balances)"}, [],
+        )
+        assert result["invariants"] == []
+
+    def test_untested_description_survives_an_unrelated_run(self, tmp_path):
+        # The converse guard: matching on `description` must not remove an
+        # invariant Phase 5 never decided. (#2411)
+        from audit_core.phases.p4_manual_review.manual_findings import (
+            add_untested_invariant,
+        )
+
+        add_untested_invariant(tmp_path, description="fee <= 100")
+        untested = json.loads((tmp_path / "untested-invariants.json").read_text())
+        result = update_untested_invariants(untested, {"balance >= 0"}, [])
+        assert [it["description"] for it in result["invariants"]] == ["fee <= 100"]
+
+    def test_explicit_id_still_matches(self):
+        # `id` stays an explicit-id match rather than a text fallback, so a run
+        # keyed by the invariant id still clears its row. (#2411)
+        untested = {"invariants": [{"id": "UI-001", "description": "no overflow"}]}
+        result = update_untested_invariants(untested, {"ui-001"}, [])
+        assert result["invariants"] == []
+
+    def test_blank_text_and_blank_id_are_not_matched_by_a_blank_tested_entry(self):
+        # An empty tested-property string must not sweep away every invariant
+        # whose text/id happen to be blank — empty is not a verdict. (#2411)
+        untested = {"invariants": [{"description": ""}, {"description": "x"}]}
+        result = update_untested_invariants(untested, {"  "}, [])
+        assert len(result["invariants"]) == 2

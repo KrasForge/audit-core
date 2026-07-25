@@ -9,6 +9,7 @@ import pytest
 from audit_core.phases.p1_fingerprinting.composability_detectors import (
     find_manipulation_sensitive_arithmetic,
     find_token_compatibility_gaps,
+    run_composability_scan,
     run_read_only_reentrancy_scan,
     run_return_value_assumptions,
     run_token_compatibility_matrix,
@@ -1212,3 +1213,134 @@ class TestCustodyCorrelation:
             composability, {"valueCustody": {"direct": ["src/Vault.sol"]}},
         )
         assert out[0]["custodyConfirmed"] is True
+
+
+class TestCorrelationsReachTheArtifact:
+    """#3224 — `find_manipulation_sensitive_arithmetic`,
+    `find_token_compatibility_gaps` and `score_ro_reentrancy_exposure` were
+    referenced by nothing but their own tests, so the custody / risky-dependency
+    cross-reference they perform never reached any artifact."""
+
+    _RO_ENTRY = {
+        "viewFunction": "Pool.get_virtual_price",
+        "readsSlots": ["curvePool"],
+        "dirtyDuring": {"mutatingFunction": "Pool.remove_liquidity"},
+        "risk": "high",
+        "note": "read during callback window",
+        "sourceFile": "src/Pool.sol",
+    }
+    _ATTACK_SURFACE = {"dependencies": [
+        {"name": "curve-fi", "bugFamilies": ["read-only reentrancy"]},
+    ]}
+
+    def _stub_ror(self, monkeypatch, entries):
+        from audit_core.phases.p1_fingerprinting import composability_detectors as cd
+        monkeypatch.setattr(cd, "run_read_only_reentrancy_scan", lambda *a, **k: {
+            "readOnlyReentrancy": entries,
+            "summary": {"total": len(entries), "critical": 0, "high": 0},
+        })
+
+    def test_custody_correlation_lands_in_composability_json(
+        self, unsafe_repo: Path,
+    ) -> None:
+        # The aggregate emitted no correlation section at all, so the one place
+        # in the phase that ties a manipulation-sensitive arithmetic finding
+        # back to "this file actually holds funds" produced nothing an auditor
+        # could read. (#3224)
+        result = run_composability_scan(
+            unsafe_repo, {},
+            value_flow={"valueCustody": {"direct": ["src/UnsafeVault.sol"]}},
+        )
+        corr = result["correlations"]
+        arith = corr["manipulationSensitiveArithmetic"]
+        assert arith and all(e["custodyConfirmed"] for e in arith)
+        assert result["summary"]["custodyConfirmedArithmetic"] == len(arith)
+        gaps = corr["dangerousTokenProperties"]
+        assert gaps and all(e["inCustody"] for e in gaps)
+        assert result["summary"]["dangerousTokenProperties"] == len(gaps)
+
+    def test_dependency_correlation_lands_in_composability_json(
+        self, tmp_path: Path, monkeypatch,
+    ) -> None:
+        # Same defect for the read-only-reentrancy exposure scoring: a view
+        # reading a Curve slot was never correlated to the risky dependency.
+        # (#3224)
+        (tmp_path / "src").mkdir()
+        (tmp_path / "src" / "A.sol").write_text("contract A {}")
+        self._stub_ror(monkeypatch, [self._RO_ENTRY])
+        result = run_composability_scan(
+            tmp_path, {}, attack_surface=self._ATTACK_SURFACE,
+        )
+        exposure = result["correlations"]["readOnlyReentrancyExposure"]
+        assert [e["viewFunction"] for e in exposure] == ["Pool.get_virtual_price"]
+        assert exposure[0]["hasExternalDepMatch"] is True
+        assert exposure[0]["matchedDeps"] == ["curve-fi"]
+        assert result["summary"]["readOnlyReentrancyExposed"] == 1
+
+    def test_upstream_artifacts_are_read_from_output_dir(
+        self, unsafe_repo: Path, monkeypatch,
+    ) -> None:
+        # The CLI/MCP wrappers pass only repo/scope/output_dir, so the custody
+        # and dependency inputs have to be picked up from the sibling p1
+        # artifacts or the correlation never runs in a real audit. (#3224)
+        import json
+
+        p1 = unsafe_repo / "audit-output" / "p1_fingerprinting"
+        p1.mkdir(parents=True)
+        (p1 / "value-flow.json").write_text(json.dumps(
+            {"valueCustody": {"direct": ["src/UnsafeVault.sol"]}},
+        ))
+        (p1 / "attack-surface.json").write_text(json.dumps(self._ATTACK_SURFACE))
+        self._stub_ror(monkeypatch, [self._RO_ENTRY])
+
+        corr = run_composability_scan(unsafe_repo, {}, output_dir=p1)["correlations"]
+        assert corr["inputs"] == {"valueFlow": True, "attackSurface": True}
+        assert corr["degraded"] is False
+        assert corr["notes"] == []
+        assert any(e["custodyConfirmed"] for e in
+                   corr["manipulationSensitiveArithmetic"])
+        assert corr["readOnlyReentrancyExposure"][0]["hasExternalDepMatch"] is True
+
+    def test_missing_upstream_inputs_are_recorded_not_guessed(
+        self, unsafe_repo: Path, monkeypatch,
+    ) -> None:
+        # Empty ≠ clean: with no value-flow.json every `custodyConfirmed` is
+        # false and with no attack-surface.json every view would score a uniform
+        # "medium" — both read as "assessed and fine". The section records the
+        # missing inputs and withholds the fabricated dependency ranking. (#3224)
+        self._stub_ror(monkeypatch, [self._RO_ENTRY])
+        corr = run_composability_scan(unsafe_repo, {})["correlations"]
+        assert corr["inputs"] == {"valueFlow": False, "attackSurface": False}
+        assert corr["degraded"] is True
+        assert any("value-flow.json" in n for n in corr["notes"])
+        assert any("attack-surface.json" in n for n in corr["notes"])
+        assert corr["readOnlyReentrancyExposure"] == []
+
+    def test_malformed_upstream_artifact_degrades_instead_of_raising(
+        self, unsafe_repo: Path,
+    ) -> None:
+        # Graceful degradation: a truncated/garbage value-flow.json must not
+        # abort the aggregate scan. (#3224)
+        p1 = unsafe_repo / "audit-output" / "p1_fingerprinting"
+        p1.mkdir(parents=True)
+        (p1 / "value-flow.json").write_text("{not json")
+        (p1 / "attack-surface.json").write_text("[]")
+
+        corr = run_composability_scan(unsafe_repo, {}, output_dir=p1)["correlations"]
+        assert corr["inputs"] == {"valueFlow": False, "attackSurface": False}
+        assert corr["degraded"] is True
+
+    def test_module_docstring_lists_every_entry_point(self) -> None:
+        # The docstring advertised 3 analyses while 5 entry points existed, and
+        # nothing said the reentrancy-lock-scope analysis is emitted only into
+        # composability.json (not read-only-reentrancy.json). (#3224)
+        from audit_core.phases.p1_fingerprinting import composability_detectors as cd
+
+        doc = cd.__doc__ or ""
+        for artifact in (
+            "composability-assumptions.json", "token-compatibility.json",
+            "read-only-reentrancy.json", "permit2-usage.json",
+            "composability.json",
+        ):
+            assert artifact in doc, artifact
+        assert "reentrancyLockScope" in doc

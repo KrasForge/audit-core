@@ -7,8 +7,11 @@ have to *prove* the deployed verifying key corresponds to the audited circuit:
 
  - VK reproduction: recompile the circuit from source (circom/snarkjs),
    regenerate the verifying key, and diff it against the VK constants embedded
-   in the deployed verifier contract. Match ⇒ the on-chain VK is the audited
-   circuit's.
+   in the deployed verifier contract. The diff is *domain-aligned* — both sides
+   are reduced to the same multiset of normalised field elements, because the
+   two digests live in different domains (canonical VK JSON vs. Solidity
+   ``uint256`` literals) and could never be byte-equal even for a genuine
+   match. Match ⇒ the on-chain VK is the audited circuit's.
  - Ceremony verification: ``snarkjs zkey verify`` over the provided phase-1/
    phase-2 transcript to confirm the trusted setup was performed correctly.
 
@@ -23,6 +26,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import tempfile
 from pathlib import Path
 
 from audit_core.models import ZkProvenance
@@ -134,17 +138,122 @@ def vk_json_hash(vk: dict) -> str:
 
 # ── match logic (pure — exercised by the fixture tests) ─────────────────────
 
+#: ``vk_alphabeta_12`` is the precomputed e(alpha, beta) pairing result. It is a
+#: GT element that snarkjs's Solidity template never embeds, so demanding it on
+#: the deployed side would make every genuine match look like a mismatch.
+_VK_NON_CONTRACT_KEYS = frozenset({"vk_alphabeta_12"})
 
-def compare_vk(regenerated: str, deployed: str) -> bool | str:
-    """Diff a regenerated VK hash against the deployed one.
+#: snarkjs's Solidity verifier templates name their key material distinctively
+#: (``alphax``/``IC0x`` for Groth16, ``Qmx``/``S1x`` for Plonk, ``alfa1`` in the
+#: pre-0.6 ``VerifyingKey`` template). Seeing one of these is what tells us the
+#: contract embeds the *whole* key in the template's own encoding — the
+#: precondition for reading a missing element as a substituted key rather than
+#: as a quirk of some hand-written verifier. (#3219)
+_SNARKJS_VERIFIER_RE = re.compile(r"\b(alphax|alphay|alfa1|IC0x|Qmx|S1x|C0x)\b")
 
-    Returns ``"unknown"`` when either side is missing (we cannot prove or
-    disprove the match), otherwise a bool. A True result means the on-chain
-    verifying key is the audited circuit's.
+#: Fraction of the regenerated key's field elements that must be *absent* from
+#: the deployed verifier before an outright MISMATCH is asserted. A handful of
+#: missing elements is far more often an encoding difference (a template storing
+#: a negated point, a hand-written verifier) than a substituted key, and a
+#: fabricated "the on-chain VK is not the audited circuit's" costs an auditor as
+#: much as missing one — so a partial disagreement is reported as unknown *with
+#: the exact count in the notes*, and only a wholesale disagreement is a verdict.
+_VK_MISMATCH_FRACTION = 0.5
+
+
+def vk_field_elements(vk: dict) -> list[str]:
+    """The verifying key's field elements, normalised like the deployed ones.
+
+    Walks a snarkjs ``verification_key.json`` and collects every numeric leaf
+    wide enough to be a field element, normalised to lowercase hex with no
+    leading zeros — the *same* normalisation :func:`extract_vk_constants`
+    applies to the verifier's ``uint256`` literals, which is what makes the two
+    sides comparable at all. The width filter also drops the projective ``"1"``/
+    ``"0"`` normaliser coordinates and ``nPublic``, none of which is key
+    material. (#3219)
     """
-    if regenerated in ("", UNKNOWN) or deployed in ("", UNKNOWN):
-        return UNKNOWN
-    return regenerated == deployed
+    out: list[str] = []
+
+    def walk(node: object, key: str) -> None:
+        if key in _VK_NON_CONTRACT_KEYS:
+            return
+        if isinstance(node, dict):
+            for k, v in node.items():
+                walk(v, k)
+        elif isinstance(node, list):
+            for v in node:
+                walk(v, key)
+        elif isinstance(node, str | int) and not isinstance(node, bool):
+            try:
+                value = int(node)
+            except ValueError:
+                return
+            if value < 0:
+                return
+            hexed = format(value, "x")
+            if len(hexed) >= _MIN_VK_HEX_DIGITS:
+                out.append(hexed)
+
+    walk(vk, "")
+    return out
+
+
+def compare_vk(vk: dict, verifier_source: str) -> tuple[bool | str, str]:
+    """Diff a regenerated verifying key against the deployed verifier's constants.
+
+    Returns the verdict *and* the note that explains it. This used to compare
+    ``regeneratedVkHash`` against ``deployedVkHash``, which is a cross-domain
+    compare that can never be equal even for a genuine match — so it was never
+    wired into :func:`run_zk_provenance` at all and ``vkMatch`` came back
+    ``"unknown"`` on every path, leaving a substituted on-chain verifying key
+    (taxonomy 16.6 — the bug this harness exists for) undetected while the CLI
+    help and the MCP tool description both promised the diff. The comparison is
+    now performed on the shared domain: every field element of the regenerated
+    key must be embedded in the deployed verifier. (#3219)
+
+    A full containment is a proof of match — 254-bit field elements do not
+    coincide by accident. The negative direction is deliberately narrower: only
+    a *wholesale* disagreement in a recognisably snarkjs-generated verifier is
+    reported as a mismatch, because a few missing elements is more often a
+    different verifier encoding than a substituted key, and a false alarm here
+    costs an auditor as much as a miss.
+    """
+    regenerated = vk_field_elements(vk)
+    if not regenerated:
+        return UNKNOWN, (
+            "The regenerated verifying key exposes no field-element constants to "
+            "diff, so the match is unknown, not clean."
+        )
+    deployed = set(extract_vk_constants(verifier_source))
+    if not deployed:
+        return UNKNOWN, (
+            "VK reproduced from circuit source, but the deployed verifier embeds "
+            "no verifying-key constants to diff against — unknown, not clean."
+        )
+    missing = [e for e in regenerated if e not in deployed]
+    if not missing:
+        return True, (
+            f"VK reproduced from circuit source: all {len(regenerated)} of its "
+            "field elements are embedded in the deployed verifier, so the "
+            "on-chain verifying key is the audited circuit's."
+        )
+    counts = f"{len(missing)} of {len(regenerated)}"
+    if (
+        len(missing) > _VK_MISMATCH_FRACTION * len(regenerated)
+        and _SNARKJS_VERIFIER_RE.search(verifier_source)
+    ):
+        return False, (
+            f"VK MISMATCH: {counts} field elements of the verifying key "
+            "regenerated from the circuit source are absent from the deployed "
+            "snarkjs verifier — the on-chain verifying key is not the audited "
+            "circuit's (taxonomy 16.6)."
+        )
+    return UNKNOWN, (
+        f"VK reproduced from circuit source; {counts} of its field elements are "
+        "not embedded in the deployed verifier. Too few to separate a "
+        "substituted key from a different verifier encoding, so the match is "
+        "withheld as unknown — compare the key material by hand."
+    )
 
 
 # ── source discovery ────────────────────────────────────────────────────────
@@ -332,8 +441,38 @@ def _regenerate_vk(
     circuit: Path,
     output_dir: Path | None,
     zkey: Path | None = None,
-) -> str | None:
-    """Recompile *circuit* and regenerate its verifying key → VK hash.
+) -> dict | None:
+    """Recompile *circuit* and regenerate its verifying key → the VK document.
+
+    Returns the parsed snarkjs ``verification_key.json`` — the document, not
+    just its digest, because the deployed-VK diff has to compare the individual
+    field elements (:func:`compare_vk`), which a hash throws away. (#3219)
+
+    The build directory used to be ``(output_dir or repo) / "raw" / "zk-vk"``,
+    so a caller with no ``output_dir`` had circom and ``groth16 setup`` write
+    the r1cs, the ``_js`` witness generator, ``final.zkey`` and
+    ``verification_key.json`` straight into the code under audit — dirtying the
+    checkout, shadowing the project's own build outputs, and seeding this
+    module's own ``*.r1cs``/``*.ptau`` globs (and later phases' source walks)
+    with files the harness itself produced. With no output directory to write
+    to, the build now goes to a throwaway temp dir outside the repo. (#3217)
+    """
+    if output_dir is not None:
+        work = output_dir / "raw" / "zk-vk"
+        work.mkdir(parents=True, exist_ok=True)
+        return _regenerate_vk_in(repo, circuit, output_dir, zkey, work)
+    with tempfile.TemporaryDirectory(prefix="audit-core-zk-vk-") as tmp:
+        return _regenerate_vk_in(repo, circuit, output_dir, zkey, Path(tmp))
+
+
+def _regenerate_vk_in(
+    repo: Path,
+    circuit: Path,
+    output_dir: Path | None,
+    zkey: Path | None,
+    work: Path,
+) -> dict | None:
+    """:func:`_regenerate_vk` against an already-resolved build directory.
 
     Recompiles the circuit to an r1cs (confirming the r1cs still matches the
     circuit source), obtains a Groth16 ``final.zkey`` via :func:`_resolve_final_zkey`
@@ -343,8 +482,6 @@ def _regenerate_vk(
     the caller degrades to "unknown". This path is gated behind
     :func:`toolchain_available` and is not run in a sandbox without the tools.
     """
-    work = (output_dir or repo) / "raw" / "zk-vk"
-    work.mkdir(parents=True, exist_ok=True)
     _log(f"recompiling circuit {circuit.name} with circom")
     r1 = run(
         ["circom", str(circuit), "--r1cs", "--wasm", "-o", str(work)],
@@ -377,7 +514,7 @@ def _regenerate_vk(
         vk = json.loads(vk_path.read_text())
     except (OSError, json.JSONDecodeError):
         return None
-    return vk_json_hash(vk)
+    return vk if isinstance(vk, dict) else None
 
 
 def _verify_ceremony(repo: Path, zkey: Path, output_dir: Path | None) -> bool | str:
@@ -456,12 +593,15 @@ def run_zk_provenance(
     verifier_path, verifier_note = _find_verifier(repo, verifier)
     if verifier_note:
         source_notes.append(verifier_note)
+    # Kept for the domain-aligned diff below: the verdict needs the verifier's
+    # individual constants, which deployedVkHash has already thrown away. (#3219)
+    verifier_src = ""
     if verifier_path is not None:
         try:
-            src = verifier_path.read_text(errors="replace")
+            verifier_src = verifier_path.read_text(errors="replace")
         except OSError:
-            src = ""
-        prov.deployedVkHash = deployed_vk_hash(src)
+            verifier_src = ""
+        prov.deployedVkHash = deployed_vk_hash(verifier_src)
         _log(f"deployed verifier: {verifier_path.name} vkHash={prov.deployedVkHash[:12]}")
     else:
         _log("no deployed verifier contract found")
@@ -495,15 +635,17 @@ def run_zk_provenance(
     # Discover the ceremony zkey first: the VK is exported from a final.zkey, so
     # the same key feeds both reproduction and ceremony verification.
     zkey_path = _find_zkey(repo, zkey)
-    regenerated = _regenerate_vk(repo, circuit_path, output_dir, zkey_path)
-    prov.regeneratedVkHash = regenerated or UNKNOWN
+    regenerated_vk = _regenerate_vk(repo, circuit_path, output_dir, zkey_path)
+    prov.regeneratedVkHash = (
+        vk_json_hash(regenerated_vk) if regenerated_vk is not None else UNKNOWN
+    )
 
     if zkey_path is not None:
         prov.ceremonyVerified = _verify_ceremony(repo, zkey_path, output_dir)
     else:
         prov.ceremonyVerified = UNKNOWN
 
-    prov.degraded = prov.regeneratedVkHash == UNKNOWN
+    prov.degraded = regenerated_vk is None
     if prov.degraded:
         prov.vkMatch = UNKNOWN
         prov.notes = (
@@ -511,20 +653,14 @@ def run_zk_provenance(
             "unknown, not clean."
         )
     else:
-        # regeneratedVkHash is a canonical hash of snarkjs verification_key.json;
-        # deployedVkHash hashes the uint256 constants extracted from the deployed
-        # verifier Solidity. These live in two different domains and can never be
-        # byte-equal even for a genuine match, so a direct compare would always
-        # report a spurious MISMATCH. Record both as independent fingerprints and
-        # report vkMatch as unknown — a definitive verdict needs a domain-aligned
-        # VK extraction (both sides reduced to the same affine field-element
-        # multiset), which this offline path does not perform. (#1835 re-review)
-        prov.vkMatch = UNKNOWN
-        prov.notes = (
-            "VK reproduced from circuit source; regeneratedVkHash (VK JSON) and "
-            "deployedVkHash (verifier constants) are recorded as independent "
-            "cross-domain fingerprints, so an automated match is not asserted "
-            "(compare manually)."
-        )
+        # The diff the module docstring, the CLI help and the MCP tool
+        # description all promise. It used to be skipped entirely — vkMatch was
+        # assigned UNKNOWN on this branch too — because the only comparator
+        # available (compare_vk over the two hashes) was cross-domain and would
+        # have reported a spurious MISMATCH for a genuine match. Both sides are
+        # now reduced to the same normalised field-element domain first, so the
+        # verdict is real: a substituted on-chain verifying key is what this
+        # Phase-1.9 harness exists to catch. (#3219)
+        prov.vkMatch, prov.notes = compare_vk(regenerated_vk or {}, verifier_src)
     _log(f"done: vkMatch={prov.vkMatch} ceremonyVerified={prov.ceremonyVerified}")
     return _with_source_notes(prov, source_notes)

@@ -209,3 +209,126 @@ def test_phase_fallback_is_relation_gated():
         }
     )
     assert related["items"][0]["lifecyclePhase"] == "ACTIVE"
+
+
+def _boundaries_from_sources(tmp_path, sources: dict[str, str]) -> list[dict]:
+    """Real p1 output: scan .sol sources and build the async boundaries."""
+    from audit_core.phases.p1_fingerprinting.fingerprinting_questions import (
+        _scan_file,
+        build_async_boundaries,
+    )
+
+    src = tmp_path / "src"
+    src.mkdir(parents=True, exist_ok=True)
+    scans = []
+    for name, text in sources.items():
+        (src / name).write_text(text)
+        scans.append(_scan_file(src / name, f"src/{name}"))
+    return [
+        {"pattern": b.pattern, "files": b.files}
+        for b in build_async_boundaries(scans)
+    ]
+
+
+def test_pipeline_labels_classified_on_real_p1_output(tmp_path):
+    # #2441: p1 emits six fixed group labels, not the identifiers it matched, so
+    # the keyword rules never saw an `lzReceive` token — a LayerZero-style OApp
+    # came out of the lane as {hazard: 'ordering', lifecyclePhase: 'unknown',
+    # severity: 'medium'} with the canned default invariant, i.e. the
+    # reentrancy/high rule was unreachable in the real pipeline and the callback
+    # an auditor most needs to inspect was ranked below everything.
+    boundaries = _boundaries_from_sources(tmp_path, {
+        "OApp.sol": "function lzReceive(bytes calldata payload) external {}",
+        "Vault.sol": (
+            "function requestWithdraw(uint256 a) external {}\n"
+            "function claimWithdraw(uint256 id) external {}\n"
+        ),
+    })
+    res = run_async_composition_review({"asyncBoundaries": boundaries})
+    by_site = {i["site"]: i for i in res["items"]}
+    assert by_site["bridge-message"]["hazard"] == "reentrancy"
+    assert by_site["bridge-message"]["lifecyclePhase"] == "callback"
+    assert by_site["bridge-message"]["severity"] == "high"
+    assert by_site["withdrawal-queue"]["hazard"] == "double-claim"
+    assert by_site["withdrawal-queue"]["lifecyclePhase"] == "claim"
+
+
+def test_pipeline_labels_do_not_collapse_to_boilerplate():
+    # #2441: bridge-message / governance-proposal / vesting-cliff /
+    # two-step-ownership all fell through to the same ordering/unknown/medium
+    # default with the same canned invariant, so every bridge and governance
+    # protocol got identical review prompts. Each label must now carry its own
+    # hazard classification and its own invariant.
+    labels = [
+        "withdrawal-queue", "bridge-message", "epoch-settlement",
+        "governance-proposal", "vesting-cliff", "two-step-ownership",
+    ]
+    res = run_async_composition_review(
+        {"asyncBoundaries": [{"pattern": p} for p in labels]}
+    )
+    assert len(res["items"]) == len(labels)
+    invariants = {i["invariant"] for i in res["items"]}
+    assert len(invariants) == len(labels)
+    generic = (
+        "the outcome does not depend on message/action delivery order (no "
+        "reordering, replay, or skipped-step advantage)"
+    )
+    assert generic not in invariants
+    assert all(i["lifecyclePhase"] != "unknown" for i in res["items"])
+    # The classification stays keyword-driven for anything that is not one of
+    # p1's group labels.
+    assert _classify("gizmo widget") == ("ordering", "unknown", "medium")
+
+
+def test_threat_model_flow_postconditions_are_consumed():
+    # #2480: the accepted `threat_model` argument was never read, so p2's flow
+    # postconditions — statements that must hold when a flow completes, exactly
+    # what an async boundary has to preserve — were discarded and the boundary
+    # shipped the generic default invariant instead.
+    res = run_async_composition_review(
+        {"asyncBoundaries": [{"pattern": "bridge-message"}]},
+        threat_model={"flowSpecs": [
+            {"flow": "bridge", "postconditions": ["message cannot be replayed"]},
+        ]},
+    )
+    assert res["items"][0]["invariant"] == "message cannot be replayed"
+    assert "message cannot be replayed" in res["items"][0]["reviewerPrompt"]
+
+
+def test_threat_model_non_invariant_sections_are_ignored():
+    # #2480: only postconditions are folded in — the threat model's risks and
+    # hypotheses are suspicions, and promoting one to "the invariant that must
+    # hold" would hand the auditor a guess dressed as a fact.
+    res = run_async_composition_review(
+        {"asyncBoundaries": [{"pattern": "bridge-message"}]},
+        threat_model={
+            "hypotheses": [{"hypothesis": "the message handler is reentrant"}],
+            "riskClusters": [{"name": "message replay", "risks": ["message replay"]}],
+        },
+    )
+    inv = res["items"][0]["invariant"]
+    assert "replay" not in inv
+    assert inv.startswith("an inbound message is executed once")
+
+
+def test_malformed_threat_model_degrades():
+    # #2480: a malformed / non-dict threat model must degrade to "no extra
+    # candidates", never raise — the graceful-degradation contract.
+    for tm in (None, [1, 2, 3], {"flowSpecs": 5}, {"flowSpecs": [7, None]},
+               {"flowSpecs": [{"postconditions": 3}]},
+               {"flowSpecs": [{"postconditions": [None, "  "]}]}):
+        res = run_async_composition_review(
+            {"asyncBoundaries": [{"pattern": "vesting-cliff"}]}, threat_model=tm,
+        )
+        assert res["items"][0]["invariant"].startswith("released never exceeds")
+
+
+def test_module_header_does_not_claim_unread_phase2_inputs():
+    # #2480: the header advertised that the lane folds in p2's message-lifecycle
+    # and OApp-misuse analyses; no p4 code reads either artefact, so the docs
+    # overstated the lane's coverage to whoever relied on it.
+    import audit_core.phases.p4_manual_review.async_composition_review as mod
+
+    doc = mod.__doc__ or ""
+    assert "threat-model.json" in doc
+    assert "does not read" in doc

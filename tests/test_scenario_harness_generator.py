@@ -16,12 +16,16 @@ from audit_core.models import (
     AssumptionLivenessReport,
     ConfigInteractionReport,
     ConfigScenario,
+    EdgeCaseScenario,
     LivenessScenario,
+    MessageLifecycleReport,
     MisuseScenario,
     OAppIntegrationReport,
     RecoveryPath,
     ScenarioHarnessInput,
+    SemanticMismatch,
     SuspiciousTransition,
+    VmSemanticDiffReport,
 )
 from audit_core.phases.p2_threat_modeling.scenario_harness_generator import (
     generate_scenario_harnesses,
@@ -282,3 +286,221 @@ def test_legacy_conflicts_still_read(tmp_path):
     cfg = [s for s in result.scenarios if s.sourcePhase == "config-interaction"]
     assert len(cfg) == 1
     assert "legacy conflict" in cfg[0].actionSteps[0]
+
+
+# ── Real vm-semantic-diff / message-lifecycle artifacts (#2506) ───────────
+
+
+def _vm_diff_report() -> VmSemanticDiffReport:
+    return VmSemanticDiffReport(mismatches=[
+        SemanticMismatch(
+            id="M-1",
+            category="arithmetic",
+            sourceEnv="move",
+            destEnv="evm",
+            difference="u128 saturating vs uint256 wrapping",
+            impact="silent value loss",
+            riskScore=0.9,
+        ),
+    ])
+
+
+def test_real_vm_diff_artifact_carries_mismatch_content(tmp_path):
+    # `SemanticMismatch` has no `description`/`mismatch` field, so the generator
+    # fell through to the `f"diff-{idx}"` placeholder: every real
+    # vm-semantic-diff run emitted a content-free "Harness: VM mismatch —
+    # diff-0" that tells an auditor nothing about what actually differs. (#2506)
+    art = _write(tmp_path / "vm-semantic-diff.json", _vm_diff_report())
+    inp = ScenarioHarnessInput(framework="foundry", priorArtifacts=[art])
+    result = generate_scenario_harnesses(inp)
+    vm = [s for s in result.scenarios if s.sourcePhase == "vm-semantic-diff"]
+    assert len(vm) == 1
+    assert "u128 saturating vs uint256 wrapping" in vm[0].title
+    assert "u128 saturating vs uint256 wrapping" in vm[0].actionSteps[0]
+    assert any("silent value loss" in a for a in vm[0].assertionSteps)
+    # traceability back to the mismatch, not a positional placeholder
+    assert vm[0].sourceArtifact == "M-1"
+
+
+def test_real_vm_diff_severity_follows_risk_score(tmp_path):
+    # `SemanticMismatch` carries `riskScore`, not `severity`, so a 0.9-risk
+    # arithmetic mismatch reached p5 harness prioritisation as the flat "medium"
+    # default. (#2506)
+    art = _write(tmp_path / "vm-semantic-diff.json", _vm_diff_report())
+    inp = ScenarioHarnessInput(priorArtifacts=[art])
+    result = generate_scenario_harnesses(inp)
+    vm = next(s for s in result.scenarios if s.sourcePhase == "vm-semantic-diff")
+    assert vm.severity == "high"
+
+
+def test_vm_diff_without_risk_score_keeps_medium_default(tmp_path):
+    # An unscored mismatch must not be guessed into a band — withhold the
+    # signal and keep the explicit default. (#2506)
+    art = tmp_path / "vm.json"
+    art.write_text(json.dumps({"mismatches": [{"difference": "d", "riskScore": 0.0}]}))
+    inp = ScenarioHarnessInput(priorArtifacts=[str(art)])
+    result = generate_scenario_harnesses(inp)
+    vm = next(s for s in result.scenarios if s.sourcePhase == "vm-semantic-diff")
+    assert vm.severity == "medium"
+
+
+def test_vm_diff_null_diffs_key_still_reads_mismatches(tmp_path):
+    # `.get("diffs", ...)` returns the stored value for a present-but-null key,
+    # so an artifact carrying both keys silently dropped every mismatch. (#2506)
+    art = tmp_path / "vm.json"
+    art.write_text(json.dumps({
+        "diffs": None,
+        "mismatches": [{"id": "M-9", "difference": "wrapping", "riskScore": 0.9}],
+    }))
+    inp = ScenarioHarnessInput(priorArtifacts=[str(art)])
+    result = generate_scenario_harnesses(inp)
+    vm = [s for s in result.scenarios if s.sourcePhase == "vm-semantic-diff"]
+    assert len(vm) == 1
+    assert vm[0].sourceArtifact == "M-9"
+
+
+def test_real_message_lifecycle_carries_severity_hypothesis(tmp_path):
+    # `EdgeCaseScenario` carries `severityHypothesis`, not `severity`, so a
+    # critical replay edge case was handed to p5 as "medium" — the harness that
+    # should be run first gets deprioritised. (#2506)
+    report = MessageLifecycleReport(edgeCases=[
+        EdgeCaseScenario(
+            id="EC-1",
+            title="replay same nonce",
+            failureMode="message applied twice",
+            severityHypothesis="critical",
+        ),
+    ])
+    art = _write(tmp_path / "message-lifecycle.json", report)
+    inp = ScenarioHarnessInput(priorArtifacts=[art])
+    result = generate_scenario_harnesses(inp)
+    msg = [s for s in result.scenarios if s.sourcePhase == "message-lifecycle"]
+    assert len(msg) == 1
+    assert msg[0].severity == "critical"
+    assert "replay same nonce" in msg[0].title
+    assert msg[0].sourceArtifact == "EC-1"
+
+
+def test_message_lifecycle_untitled_edge_falls_back_to_failure_mode(tmp_path):
+    # An edge case whose `title` serialises empty must still describe itself
+    # rather than degrade to the "edge-0" placeholder. (#2506)
+    report = MessageLifecycleReport(edgeCases=[
+        EdgeCaseScenario(id="EC-2", failureMode="stuck in flight",
+                         severityHypothesis="high"),
+    ])
+    art = _write(tmp_path / "message-lifecycle.json", report)
+    inp = ScenarioHarnessInput(priorArtifacts=[art])
+    result = generate_scenario_harnesses(inp)
+    msg = next(s for s in result.scenarios if s.sourcePhase == "message-lifecycle")
+    assert "stuck in flight" in msg.title
+    assert msg.severity == "high"
+
+
+# ── Severity normalisation / producer content / degradation (#2497, #2502, #2553)
+
+
+def test_message_lifecycle_severity_hypothesis_is_lower_cased(tmp_path):
+    # message_lifecycle_analysis emits `severityHypothesis` title-cased
+    # ("Critical"), so the harness carried "Critical" while every sibling
+    # generator in the same report emitted "critical" — one severity band split
+    # into two buckets, and a consumer matching the exact string ranks the
+    # critical replay harness as unknown. (#2497)
+    report = MessageLifecycleReport(edgeCases=[
+        EdgeCaseScenario(id="EC-3", title="replay under same nonce",
+                         severityHypothesis="Critical"),
+        EdgeCaseScenario(id="EC-4", title="stuck in flight",
+                         severityHypothesis="High"),
+    ])
+    art = _write(tmp_path / "message-lifecycle.json", report)
+    result = generate_scenario_harnesses(ScenarioHarnessInput(priorArtifacts=[art]))
+    msg = [s for s in result.scenarios if s.sourcePhase == "message-lifecycle"]
+    assert [s.severity for s in msg] == ["critical", "high"]
+
+
+def test_real_producer_report_has_no_mixed_case_severities(tmp_path):
+    # The same run mixed message-lifecycle's "High"/"Critical" with vm-diff's
+    # risk-banded "high"/"medium", so one report carried both spellings of a
+    # band. Every emitted severity must be lower case. (#2497)
+    from audit_core.models import MessageLifecycleInput
+    from audit_core.phases.p2_threat_modeling.message_lifecycle_analysis import (
+        analyze_message_lifecycle,
+    )
+    from audit_core.phases.p2_threat_modeling.vm_semantic_diff import (
+        build_vm_semantic_diff_from_names,
+    )
+
+    ml = analyze_message_lifecycle(
+        MessageLifecycleInput(nonceSemantics="monotonic", guidSemantics="keccak"))
+    arts = [
+        _write(tmp_path / "message-lifecycle.json", ml),
+        _write(tmp_path / "vm-semantic-diff.json",
+               build_vm_semantic_diff_from_names("evm", "solana")),
+    ]
+    result = generate_scenario_harnesses(ScenarioHarnessInput(priorArtifacts=arts))
+    assert result.scenarios
+    assert all(s.severity == s.severity.lower() for s in result.scenarios)
+    # the producer's Critical edge cases must survive as a critical band
+    assert any(s.severity == "critical" for s in result.scenarios)
+
+
+def test_vm_diff_assertions_use_producer_test_ideas(tmp_path):
+    # `SemanticMismatch.testIdeas` is the producer's own concrete test list; it
+    # was dropped and p5 got only the generic "Verify consistent behavior across
+    # VMs" line, so the harness never said what to assert. (#2502)
+    report = VmSemanticDiffReport(mismatches=[
+        SemanticMismatch(
+            id="M-2",
+            difference="u128 saturating vs uint256 wrapping",
+            impact="silent value loss",
+            riskScore=0.9,
+            testIdeas=["Fuzz u128 boundary values on both VMs",
+                       "Assert saturating add reverts on the EVM side"],
+        ),
+    ])
+    art = _write(tmp_path / "vm-semantic-diff.json", report)
+    result = generate_scenario_harnesses(ScenarioHarnessInput(priorArtifacts=[art]))
+    vm = next(s for s in result.scenarios if s.sourcePhase == "vm-semantic-diff")
+    assert "Fuzz u128 boundary values on both VMs" in vm.assertionSteps
+    assert "Assert saturating add reverts on the EVM side" in vm.assertionSteps
+    # the generic placeholder is replaced, not merely padded
+    assert not any(a.startswith("Verify consistent behavior") for a in vm.assertionSteps)
+    # the impact assertion still rides along
+    assert any("silent value loss" in a for a in vm.assertionSteps)
+
+
+def test_vm_diff_without_test_ideas_keeps_generic_assertion(tmp_path):
+    # A mismatch with no testIdeas must still assert something — withholding
+    # the list must not leave the harness with an empty assertion set. (#2502)
+    art = _write(tmp_path / "vm-semantic-diff.json", _vm_diff_report())
+    result = generate_scenario_harnesses(ScenarioHarnessInput(priorArtifacts=[art]))
+    vm = next(s for s in result.scenarios if s.sourcePhase == "vm-semantic-diff")
+    assert any(a.startswith("Verify consistent behavior") for a in vm.assertionSteps)
+
+
+def test_non_object_json_artifact_degrades_instead_of_crashing(tmp_path):
+    # A syntactically valid JSON file whose top level is an array (a raw
+    # analyzer dump passed to --prior-artifacts) was handed to the generators
+    # as-is and `art.get(...)` aborted the whole phase with an AttributeError,
+    # losing every harness from the artifacts alongside it. (#2553)
+    bad = tmp_path / "findings.json"
+    bad.write_text(json.dumps([{"id": "x"}]))
+    scalar = tmp_path / "scalar.json"
+    scalar.write_text(json.dumps("just a string"))
+    good = _write(tmp_path / "vm-semantic-diff.json", _vm_diff_report())
+    inp = ScenarioHarnessInput(priorArtifacts=[str(bad), str(scalar), good])
+    result = generate_scenario_harnesses(inp)
+    # the unusable artifacts are skipped; the usable one still generates
+    vm = [s for s in result.scenarios if s.sourcePhase == "vm-semantic-diff"]
+    assert len(vm) == 1
+    assert vm[0].sourceArtifact == "M-1"
+
+
+def test_only_non_object_artifacts_yields_empty_report(tmp_path):
+    # Degrading must not manufacture harnesses either — an unusable artifact
+    # reads as "nothing generated", never as a clean run with content. (#2553)
+    bad = tmp_path / "raw.json"
+    bad.write_text(json.dumps([1, 2, 3]))
+    result = generate_scenario_harnesses(
+        ScenarioHarnessInput(priorArtifacts=[str(bad)]))
+    assert result.scenarios == []
+    assert "0 harness scenario(s) from 0 artifact(s)" in result.summary

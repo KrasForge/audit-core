@@ -286,6 +286,81 @@ class TestGenerateEscalationPaths:
                    if "parameter cascading" in h.hypothesis]
         assert len(cascade) == 2  # A and B cascade; harvest (C) does not
 
+    # #2508: the three *original* patterns — instant-steal, freeze-then-drain
+    # and drain-then-brick — had no test at all despite the comment above
+    # asserting they were "present". Inverting the timelock guard and breaking
+    # both actor-pairing conditions left the suite green, so the chains an
+    # auditor relies on to spot a two-call admin drain were unverified.
+
+    def test_instant_steal_generated_for_untimelocked_actor(self):
+        # An un-timelocked value-extracting power is a single-call drain: there
+        # is no delay in which anyone could notice or veto it. (#2508)
+        pm = [PrivilegeMatrixEntry(actor="Owner", function="sweep",
+                                   instant=True, timelocked=False,
+                                   canSteal=True)]
+        steal = [h for h in _generate_escalation_paths(pm)
+                 if "no timelock delay" in h.hypothesis]
+        assert len(steal) == 1
+        assert "Owner" in steal[0].hypothesis and "sweep" in steal[0].hypothesis
+        assert steal[0].riskCluster == "privilege-escalation"
+
+    def test_instant_steal_not_generated_when_timelocked(self):
+        # A timelocked stealer must NOT emit the "no timelock delay"
+        # hypothesis — the delay is exactly the guard the claim denies. (#2508)
+        pm = [PrivilegeMatrixEntry(actor="Admin", function="sweep",
+                                   instant=False, timelocked=True,
+                                   canSteal=True)]
+        assert not [h for h in _generate_escalation_paths(pm)
+                    if "no timelock delay" in h.hypothesis]
+
+    def test_freeze_then_drain_generated_for_same_actor(self):
+        # One actor holding both pause and sweep can freeze users out and then
+        # extract at leisure — the classic two-call admin drain. (#2508)
+        pm = [
+            PrivilegeMatrixEntry(actor="Admin", function="pause",
+                                 canFreeze=True),
+            PrivilegeMatrixEntry(actor="Admin", function="sweep",
+                                 canSteal=True),
+        ]
+        chain = [h for h in _generate_escalation_paths(pm)
+                 if "freeze-then-drain" in h.hypothesis]
+        assert len(chain) == 1
+        assert "pause" in chain[0].hypothesis and "sweep" in chain[0].hypothesis
+
+    def test_freeze_then_drain_requires_one_actor_holding_both(self):
+        # Split across two actors the chain needs two compromises, so it is not
+        # this pattern; pairing them anyway would be a false alarm. (#2508)
+        pm = [
+            PrivilegeMatrixEntry(actor="Guardian", function="pause",
+                                 canFreeze=True),
+            PrivilegeMatrixEntry(actor="Treasury", function="sweep",
+                                 canSteal=True),
+        ]
+        assert not [h for h in _generate_escalation_paths(pm)
+                    if "freeze-then-drain" in h.hypothesis]
+
+    def test_drain_then_brick_generated_for_same_actor(self):
+        # Extract value, then brick the contract so the evidence and any
+        # recovery path go with it. (#2508)
+        pm = [
+            PrivilegeMatrixEntry(actor="Admin", function="sweep",
+                                 canSteal=True),
+            PrivilegeMatrixEntry(actor="Admin", function="destroy",
+                                 canBrick=True),
+        ]
+        chain = [h for h in _generate_escalation_paths(pm)
+                 if "drain then destroy evidence" in h.hypothesis]
+        assert len(chain) == 1
+        assert "sweep" in chain[0].hypothesis and "destroy" in chain[0].hypothesis
+
+    def test_drain_then_brick_requires_two_distinct_functions(self):
+        # A single function that both steals and bricks is one call, not a
+        # chain — the `s.function != b.function` guard must hold. (#2508)
+        pm = [PrivilegeMatrixEntry(actor="Admin", function="selfDestruct",
+                                   canSteal=True, canBrick=True)]
+        assert not [h for h in _generate_escalation_paths(pm)
+                    if "drain then destroy evidence" in h.hypothesis]
+
 
 # ── orchestrator ────────────────────────────────────────────────────────────
 
@@ -630,3 +705,183 @@ def test_existing_attack_tree_hypotheses_are_merged_not_overwritten(tmp_path) ->
     texts = {h["hypothesis"] for h in result.to_dict()["hypotheses"]}
     assert "First depositor inflation attack" in texts
     assert "Donate-to-vault share manipulation" in texts
+
+
+# ── #2500 — power annotations must not drive the danger flags ──────────────
+
+
+class TestPowerAnnotationNotMatched:
+    def test_directory_name_does_not_flag_the_power(self):
+        # Phase 1 formats every power as "<fn> (<relative/path.sol>)", so the
+        # keyword regexes were reading the *path*: a plain `initialize` under
+        # `contracts/upgradeable/` came back STEAL+FREEZE+BRICK purely because
+        # "upgrade" is a directory name, and `setConfig` under `src/mint/` came
+        # back STEAL. Both seed escalation paths against functions that do
+        # nothing of the sort. (#2500)
+        actors = {"actors": [
+            {"name": "owner", "instant": True, "timelocked": False, "powers": [
+                "initialize (contracts/upgradeable/Vault.sol)",
+                "setConfig (src/mint/Params.sol)",
+            ]},
+        ]}
+        result = _build_privilege_matrix(actors)
+        assert all(
+            (e.canSteal, e.canFreeze, e.canBrick) == (False, False, False)
+            for e in result
+        )
+
+    def test_path_suffix_does_not_defeat_the_ownership_exclusion(self):
+        # `(?!ownership)` blocks "transfer" at index 0 of `transferOwnership`,
+        # but the regex then re-matched "transfer" inside the annotation
+        # `src/TokenTransfer.sol` — resurrecting exactly the bogus instant-steal
+        # escalation path the exclusion was added to prevent. (#2500)
+        actors = {"actors": [
+            {"name": "Owner", "powers": ["transferOwnership (src/TokenTransfer.sol)"]},
+        ]}
+        result = _build_privilege_matrix(actors)
+        assert result[0].canSteal is False
+
+    def test_annotated_power_still_flags_on_its_own_function(self):
+        # Stripping the annotation must not disarm genuinely dangerous powers.
+        actors = {"actors": [
+            {"name": "Admin", "powers": [
+                "sweep (src/Vault.sol)",
+                "upgrade implementation (src/Proxy.sol)",
+                "pause/unpause (pause mechanism present; no guarded pause "
+                "function found, so the holder is unattributed)",
+                "emergency fund movement: sweepTokens, rescueETH",
+            ]},
+        ]}
+        by_fn = {e.function.split(" (")[0]: e for e in _build_privilege_matrix(actors)}
+        assert by_fn["sweep"].canSteal is True
+        assert by_fn["upgrade implementation"].canSteal is True
+        assert by_fn["upgrade implementation"].canBrick is True
+        assert by_fn["pause/unpause"].canFreeze is True
+        assert by_fn["emergency fund movement: sweepTokens, rescueETH"].canSteal is True
+
+    def test_cascade_hypothesis_ignores_the_annotation(self):
+        # The parameter-cascading check normalised `pm.function` whole, so any
+        # power defined under `src/oracle/` claimed a price-manipulation →
+        # liquidation-cascade → insolvency chain it has no part in. (#2500)
+        noise = _generate_escalation_paths([
+            PrivilegeMatrixEntry(actor="Admin", function="setConfig (src/oracle/Feed.sol)"),
+        ])
+        assert not any("parameter cascading" in h.hypothesis for h in noise)
+
+        real = _generate_escalation_paths([
+            PrivilegeMatrixEntry(
+                actor="Admin", function="setOracle (src/Vault.sol)", canSteal=True,
+            ),
+        ])
+        assert any("parameter cascading" in h.hypothesis for h in real)
+
+
+# ── #2501 — unenforced assumptions must be matchable at all ────────────────
+
+
+class TestUnenforcedAssumptionMatching:
+    @staticmethod
+    def _real_artifact(tmp_path):
+        """A genuine ``run_environment_audit`` artifact — every assumption in it
+        is unenforced and therefore carries ``enforcementLocation == ""``."""
+        from audit_core.phases.p2_threat_modeling.environment_audit import (
+            run_environment_audit,
+        )
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "Vault.sol").write_text(
+            "pragma solidity ^0.8.20;\n"
+            "interface IOracle { function latestAnswer() external view returns (int256); }\n"
+            "contract Vault {\n"
+            "    IOracle public oracle;\n"
+            "    function price() external view returns (int256) {\n"
+            "        return oracle.latestAnswer();\n"
+            "    }\n"
+            "}\n"
+        )
+        tm = run_environment_audit(
+            tmp_path,
+            {"ercsDetected": ["ERC-20"], "upgradeModel": "uups"},
+            {"dependencies": [{"name": "oracle"}]},
+            {}, {}, {}, {},
+            output_dir=tmp_path / ".audit",
+            skip_tools=True,
+        ).to_dict()
+        assert tm["environmentAssumptions"]
+        assert all(
+            not a["enforcedInCode"] and a["enforcementLocation"] == ""
+            for a in tm["environmentAssumptions"]
+        )
+        return tm
+
+    def test_real_artifact_lead_is_matched(self, tmp_path):
+        # `enforcementLocation` is only ever written at the moment
+        # `enforcedInCode` flips True, so every assumption surviving the
+        # unenforced filter had `loc == ""`, produced no tokens, and the
+        # function returned [] unconditionally — a false all-clear on every
+        # real artifact, on the very assumption the lead sits on. (#2501)
+        tm = self._real_artifact(tmp_path)
+        triage = {"confirmedLeads": [
+            {"file": "src/Vault.sol", "reason": "oracle spot price used",
+             "detector": "oracle_scan", "line": 9},
+        ]}
+        result = find_violated_environment_assumptions(tm, triage)
+        assert [r["assumption"] for r in result] == [
+            "External dependency 'oracle' behaves as expected and remains available"
+        ]
+        assert result[0]["matchingFindings"][0]["detector"] == "oracle_scan"
+
+    def test_unrelated_lead_stays_withheld(self, tmp_path):
+        # Matching on the assumption text must not turn into "every assumption
+        # matches every lead" — a DoS finding violates none of these. (#2501)
+        tm = self._real_artifact(tmp_path)
+        triage = {"confirmedLeads": [
+            {"file": "src/Router.sol", "reason": "unbounded loop over recipients",
+             "detector": "dos_scan", "line": 4},
+        ]}
+        assert find_violated_environment_assumptions(tm, triage) == []
+
+    def test_erc20_lead_matches_only_transfer_assumptions(self, tmp_path):
+        # A single shared prose word is not evidence: an unchecked-transfer lead
+        # must not drag in all dozen ERC-20 behaviour assumptions on the shared
+        # standard name alone. Two weak tokens, or one code-shaped one. (#2501)
+        tm = self._real_artifact(tmp_path)
+        triage = {"confirmedLeads": [
+            {"file": "src/Vault.sol", "reason": "unchecked transfer return value",
+             "detector": "erc20_scan", "line": 30},
+        ]}
+        result = find_violated_environment_assumptions(tm, triage)
+        assert result
+        assert len(result) < len(tm["environmentAssumptions"]) / 2
+        assert all("transfer" in r["assumption"].lower() for r in result)
+        assert all("transfer" in r["matchedOn"] for r in result)
+
+    def test_enforcement_location_match_still_wins_alone(self):
+        # The pre-existing strong signal must survive the grading: one token
+        # from an explicit enforcementLocation is a direct pointer. (#2501)
+        threat_model = {"environmentAssumptions": [
+            {"assumption": "DVN set is honest", "enforcedInCode": False,
+             "enforcementLocation": "DVN config",
+             "breakageConsequence": "message forgery"},
+        ]}
+        triage = {"confirmedLeads": [
+            {"file": "Endpoint.sol", "reason": "missing DVN verification",
+             "detector": "manual", "line": 7},
+        ]}
+        result = find_violated_environment_assumptions(threat_model, triage)
+        assert len(result) == 1
+        assert result[0]["matchedOn"] == ["dvn"]
+
+    def test_null_fields_degrade_to_empty(self):
+        # Present-but-null artifact fields must degrade, not raise. (#2501)
+        tm = {"environmentAssumptions": [
+            {"assumption": None, "enforcedInCode": False,
+             "enforcementLocation": None, "breakageConsequence": None},
+        ]}
+        triage = {"confirmedLeads": [
+            {"file": None, "reason": None, "detector": None, "line": 1},
+        ]}
+        assert find_violated_environment_assumptions(tm, triage) == []
+        assert find_violated_environment_assumptions(
+            {"environmentAssumptions": None}, {"confirmedLeads": None}
+        ) == []

@@ -316,6 +316,20 @@ def _run_hardhat_coverage(repo: Path, timeout: int) -> subprocess.CompletedProce
 
 # ── orchestrator ────────────────────────────────────────────────────────────
 
+
+def _mtime(path: Path) -> int | None:
+    """Modification time of *path* in ns, or ``None`` when unavailable.
+
+    Used to tell a ``coverage-final.json`` this run actually wrote from one the
+    target committed to git (or one an earlier run left behind); an unreadable
+    path degrades to ``None``, never raises. (#3065)
+    """
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return None
+
+
 def run_hardhat_coverage(
     repo: Path,
     scope: dict,
@@ -333,9 +347,18 @@ def run_hardhat_coverage(
     _log("starting hardhat coverage analysis")
 
     records: list[dict] = []
+    # Why coverage data is missing / partial, when it is. Without it an empty
+    # result reads as "nothing untested" — the "empty ≠ clean" trap. Stated up
+    # front in the raw analysis text below. (#3065)
+    degraded: str | None = None
 
     if not skip_tools and which("npx"):
         _log("running npx --no-install hardhat coverage (scrubbed env)")
+        json_path = repo / "coverage" / "coverage-final.json"
+        # Snapshot the report's mtime *before* the run so a coverage-final.json
+        # the (untrusted) target ships in git — or one a previous run left
+        # behind — can be told apart from one this run wrote. (#3065)
+        pre_mtime = _mtime(json_path)
         result = _run_hardhat_coverage(repo, timeout=900)
         save_raw(output_dir, "hardhat-coverage-stdout", result.stdout)
         if result.stderr:
@@ -343,7 +366,6 @@ def run_hardhat_coverage(
 
         if result.returncode == 0:
             # Primary: JSON coverage report
-            json_path = repo / "coverage" / "coverage-final.json"
             if json_path.exists():
                 # Pass ``repo`` so the absolute Istanbul keys land as
                 # repo-relative paths the cross-reference can match. (#2898)
@@ -364,14 +386,44 @@ def run_hardhat_coverage(
         else:
             _log(f"hardhat coverage failed (exit {result.returncode})")
 
-            # Try JSON fallback even on non-zero exit
-            json_path = repo / "coverage" / "coverage-final.json"
-            if json_path.exists():
+            # The JSON fallback used to fire on *any* non-zero exit and on the
+            # mere existence of coverage/coverage-final.json — so an unusable
+            # npx (127) or a killed run (124) still passed off a report the
+            # target committed to git (or a stale one from an earlier run) as
+            # this run's measured coverage, i.e. "no coverage gaps" straight out
+            # of a file the untrusted target controls. A tool that could not run
+            # must no-op, so those two codes read no report at all; any other
+            # non-zero exit (a failing test in the target suite is routine on an
+            # audit snapshot) may still use the report — but only the one this
+            # run actually wrote. (#3065)
+            post_mtime = _mtime(json_path)
+            wrote_report = post_mtime is not None and post_mtime != pre_mtime
+            if result.returncode in (124, 127):
+                degraded = (
+                    f"hardhat coverage could not run (exit {result.returncode}); "
+                    "any coverage-final.json on disk is not this run's and was "
+                    "not read"
+                )
+                _log(degraded)
+            elif wrote_report:
                 records = parse_hardhat_coverage_json(json_path, repo)
                 _log(f"parsed {len(records)} records from coverage-final.json (fallback)")
+                degraded = (
+                    f"hardhat coverage exited {result.returncode} (failing tests "
+                    "in the target suite); coverage read from the "
+                    "coverage-final.json this run still wrote"
+                )
+            else:
+                degraded = (
+                    f"hardhat coverage failed (exit {result.returncode}) and "
+                    "wrote no coverage report this run"
+                )
+                _log(degraded)
     elif skip_tools:
+        degraded = "hardhat coverage not run (--skip-tools)"
         _log("skipping npx (--skip-tools)")
     else:
+        degraded = "npx not found on PATH"
         _log("npx not found on PATH")
 
     # Classify (reuse forge_coverage classifiers)
@@ -402,10 +454,21 @@ def run_hardhat_coverage(
         adversarialTestsExist=adversarial,
     )
 
-    # Save raw summary
+    # Save raw summary. An empty result whose cause is a tool that could not run
+    # must not read as a clean bill of health, so the degradation is stated up
+    # front — the same "empty ≠ clean" contract the forge sibling carries. (#3065)
+    notes: list[str] = []
+    if degraded:
+        notes.append(f"NOTE: {degraded}.")
+    if not records:
+        notes.append(
+            "NOTE: no coverage data parsed — coverage is UNKNOWN here, not clean.",
+        )
+
     lines = [
         "=== Phase 1.5.2 — Hardhat Coverage Analysis ===",
         "",
+        *([*notes, ""] if notes else []),
         f"Contracts scanned: {len(records)}",
         f"Zero coverage: {len(zero_cov)}",
         f"Low branch coverage (<50%): {len(low_branch)}",

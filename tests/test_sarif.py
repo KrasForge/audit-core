@@ -148,7 +148,7 @@ class TestSecuritySeverityMax:
         assert {r["level"] for r in results} == {"note", "error"}
 
 
-class TestTriagedFallback:
+class TestTriagedMerge:
     def test_used_when_no_static_findings(self):
         triaged = {"findings": [
             {"id": "F-1", "title": "Reentrancy in withdraw",
@@ -160,13 +160,18 @@ class TestTriagedFallback:
         assert results[0]["ruleId"] == "fund-loss"
         assert results[0]["level"] == "error"
         assert results[0]["message"]["text"] == "Reentrancy in withdraw"
-        assert "locations" not in results[0]  # no file/line on triaged findings
+        # No p4 artefact passed → nothing to join a location from.
+        assert "locations" not in results[0]
 
-    def test_ignored_when_static_findings_present(self):
+    def test_merged_with_static_findings(self):
+        # Rewritten from test_ignored_when_static_findings_present, which
+        # asserted the old fallback gating: triaged findings were dropped
+        # outright whenever static analysis produced any result. (#2366)
         triaged = {"findings": [{"id": "F-1", "title": "x", "severity": "high"}]}
         doc = findings_to_sarif(STATIC_ANALYSIS, triaged)
-        # only the 3 static-analysis results, triaged not double-counted
-        assert len(doc["runs"][0]["results"]) == 3
+        results = doc["runs"][0]["results"]
+        assert len(results) == 4  # 3 static + the triaged finding
+        assert "x" in [r["message"]["text"] for r in results]
 
 
 class TestWriteBuild:
@@ -465,3 +470,122 @@ class TestCweSwcTags:
             _json.dumps(self._REPORT))
         doc = build_sarif(tmp_path)
         assert "CWE-284" in doc["runs"][0]["results"][0]["properties"]["tags"]
+
+
+# ── #2366 — manual/triaged findings must survive alongside detector noise ──
+
+# One informational slither note: enough, under the old fallback gating, to make
+# `if not results and triaged` false and drop every human-confirmed finding.
+_NOISE_ONLY = {"runs": [{"tool": "slither", "findings": [
+    {"detector": "naming-convention", "severity": "informational",
+     "file": "src/Vault.sol", "line": 3,
+     "description": "parameter _x is not in mixedCase"},
+]}]}
+
+# The p4 manual finding — the only artefact carrying its file/line …
+_MANUAL = {"findings": [
+    {"id": "F-001", "title": "Share inflation drains vault",
+     "severity": "critical", "file": "src/Vault.sol", "line": 88},
+]}
+
+# … and the p7 triaged record, which keeps only the sourceId back-ref.
+_TRIAGED = {"findings": [
+    {"id": "H-01", "sourceId": "F-001", "severity": "critical",
+     "impactCategory": "fund-loss", "title": "Share inflation drains vault"},
+]}
+
+
+def _write_case(out_dir, static=None, triaged=None, manual=None):
+    for sub, name, payload in (
+        ("p3_automated_triage", "static-analysis.json", static),
+        ("p7_severity_triage", "triaged-findings.json", triaged),
+        ("p4_manual_review", "findings.json", manual),
+    ):
+        if payload is None:
+            continue
+        (out_dir / sub).mkdir(parents=True, exist_ok=True)
+        (out_dir / sub / name).write_text(json.dumps(payload))
+
+
+class TestManualFindingsReachSarif:
+    """The p7 triaged findings were a *fallback* gated on `if not results and
+    triaged`, so one informational static hit omitted every human-confirmed,
+    severity-calibrated finding from /sarif — the CI / code-scanning surface —
+    and p4_manual_review/findings.json (the only source of a manual finding's
+    file/line) was never read at all. (#2366)"""
+
+    def test_critical_survives_an_informational_static_hit(self, tmp_path):
+        # An output dir with one informational naming-convention note plus a
+        # critical manual finding used to export exactly one result: the note.
+        _write_case(tmp_path, static=_NOISE_ONLY, triaged=_TRIAGED,
+                    manual=_MANUAL)
+        results = build_sarif(tmp_path)["runs"][0]["results"]
+        by_rule = {r["ruleId"]: r for r in results}
+        assert set(by_rule) == {"naming-convention", "fund-loss"}
+        critical = by_rule["fund-loss"]
+        assert critical["level"] == "error"
+        assert critical["message"]["text"] == "Share inflation drains vault"
+
+    def test_manual_location_is_joined_through_the_source_id(self, tmp_path):
+        # A triaged finding carries no file/line of its own; joining p4 on
+        # sourceId is what anchors it to src/Vault.sol:88 in code scanning.
+        _write_case(tmp_path, static=_NOISE_ONLY, triaged=_TRIAGED,
+                    manual=_MANUAL)
+        results = build_sarif(tmp_path)["runs"][0]["results"]
+        critical = next(r for r in results if r["ruleId"] == "fund-loss")
+        phys = critical["locations"][0]["physicalLocation"]
+        assert phys["artifactLocation"]["uri"] == "src/Vault.sol"
+        assert phys["region"]["startLine"] == 88
+
+    def test_manual_severity_ranks_the_rule_for_code_scanning(self, tmp_path):
+        _write_case(tmp_path, static=_NOISE_ONLY, triaged=_TRIAGED,
+                    manual=_MANUAL)
+        rules = {r["id"]: r
+                 for r in build_sarif(tmp_path)["runs"][0]["tool"]["driver"]["rules"]}
+        assert rules["fund-loss"]["properties"]["security-severity"] == "9.5"
+
+    def test_promoted_finding_is_not_double_counted(self):
+        # The detector hit and the triaged record are the same bug (shared
+        # findingId), so the merge must emit it once, not twice.
+        static = {"runs": [{"findings": [
+            {"detector": "reentrancy", "severity": "high", "description": "d",
+             "file": "src/Vault.sol", "line": 42, "findingId": "CAND-001"},
+        ]}]}
+        triaged = {"findings": [
+            {"id": "H-01", "sourceId": "CAND-001", "severity": "high",
+             "impactCategory": "fund-loss", "title": "same bug"},
+        ]}
+        results = findings_to_sarif(static, triaged)["runs"][0]["results"]
+        assert [r["ruleId"] for r in results] == ["reentrancy"]
+
+    def test_missing_manual_artifact_still_exports_the_finding(self, tmp_path):
+        # Graceful degradation: no p4 artefact means no location to join, never
+        # a dropped finding.
+        _write_case(tmp_path, static=_NOISE_ONLY, triaged=_TRIAGED)
+        results = build_sarif(tmp_path)["runs"][0]["results"]
+        critical = next(r for r in results if r["ruleId"] == "fund-loss")
+        assert "locations" not in critical
+
+    def test_malformed_manual_line_degrades_to_file_only(self):
+        manual = {"findings": [
+            {"id": "F-001", "file": "src/Vault.sol", "line": "~88"},
+            "not-a-dict",
+        ]}
+        results = findings_to_sarif(
+            None, _TRIAGED, None, manual)["runs"][0]["results"]
+        phys = results[0]["locations"][0]["physicalLocation"]
+        assert phys["artifactLocation"]["uri"] == "src/Vault.sol"
+        assert "region" not in phys
+
+    def test_manual_location_is_redacted(self):
+        # The merged path is outward-facing too: a manual title quoting a key
+        # must not reach GitHub code scanning.
+        manual = {"findings": [
+            {"id": "F-001", "file": "src/Vault.sol", "line": 88},
+        ]}
+        triaged = {"findings": [
+            {"id": "H-01", "sourceId": "F-001", "severity": "critical",
+             "title": f"deployer key {_PRIVATE_KEY} reused"},
+        ]}
+        blob = json.dumps(findings_to_sarif(_NOISE_ONLY, triaged, None, manual))
+        assert _PRIVATE_KEY not in blob and "[REDACTED]" in blob

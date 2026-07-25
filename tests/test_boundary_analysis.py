@@ -448,7 +448,10 @@ class TestBoundaryAnalysisNewFeatures:
         names = [c.name for c in result.riskClusters]
         assert any("known exploit pattern" in n for n in names)
 
-    def test_swc_in_bug_class(self, tmp_path):
+    def test_swc_rides_in_the_rationale_not_the_bug_class(self, tmp_path):
+        # #2531: this test used to assert the SWC id was baked INTO bugClass —
+        # display metadata inside an identifier field. The id must travel in the
+        # rationale so `bugClass` stays a bare, matchable identifier.
         existing_tm = {"trustBoundaries": [
             {"name": "oracle feed 1"},
             {"name": "oracle feed 2"},
@@ -458,7 +461,8 @@ class TestBoundaryAnalysisNewFeatures:
             output_dir=tmp_path,
         )
         bug_classes = [bc.bugClass for bc in result.topBugClasses]
-        assert any("SWC" in bc for bc in bug_classes)
+        assert not any("SWC" in bc for bc in bug_classes)
+        assert any("SWC" in bc.rationale for bc in result.topBugClasses)
 
 
 # ── CLI ────────────────────────────────────────────────────────────────────
@@ -526,3 +530,108 @@ def test_unknown_risk_label_still_sorts_last():
     triage = {"confirmedLeads": [_lead("a.sol"), _lead("b.sol")]}
     out = score_external_state_dependency_risk(tm, triage)
     assert [e["risk"] for e in out] == ["critical", "weird"]
+
+
+# ── #2531 — bugClass is an identifier, not a display string ────────────────
+
+
+def _two_oracle_two_signature_boundaries() -> dict:
+    return {"trustBoundaries": [
+        {"name": "Protocol ↔ oracle A"}, {"name": "Protocol ↔ oracle B"},
+        {"name": "Signature ↔ nonce A"}, {"name": "Signature ↔ nonce B"},
+    ]}
+
+
+def test_promoted_bug_class_is_a_bare_identifier(tmp_path):
+    """The promoted class was written as "price-manipulation [SWC-120]" —
+    display metadata glued into the identifier field. The sibling promoter
+    `threat_tooling.run_stride_matrix` emits it bare, so every consumer that
+    keys off `bugClass` behaved differently depending on which producer won the
+    dedup. (#2531)"""
+    result = run_boundary_analysis(
+        tmp_path, _two_oracle_two_signature_boundaries(), {}, {}, {}, {},
+        output_dir=tmp_path,
+    )
+    promoted = {bc.bugClass for bc in result.topBugClasses}
+    assert promoted == {"price-manipulation", "signature-replay"}
+    # the SWC classification is not lost — it moved to the rendered rationale
+    pm = next(bc for bc in result.topBugClasses
+              if bc.bugClass == "price-manipulation")
+    assert "2 trust boundaries" in pm.rationale
+    assert "SWC-120" in pm.rationale
+
+
+def test_promoted_bug_classes_select_p3_rule_categories(tmp_path):
+    """Cross-phase: p3 `select_rule_categories` matches `topBugClasses` by exact
+    set intersection, so the SWC-tagged form matched nothing and the oracle /
+    signature custom rule packs were never activated for the whole triage
+    phase. (#2531)"""
+    from audit_core.phases.p3_automated_triage.custom_pattern_matching import (
+        select_rule_categories,
+    )
+    result = run_boundary_analysis(
+        tmp_path, _two_oracle_two_signature_boundaries(), {}, {}, {}, {},
+        output_dir=tmp_path,
+    )
+    threat_model = {"topBugClasses": [
+        {"bugClass": bc.bugClass, "rationale": bc.rationale}
+        for bc in result.topBugClasses
+    ]}
+    selected = {c["category"] for c in select_rule_categories({}, {}, threat_model)}
+    assert {"oracle", "signature"} <= selected
+
+
+# ── #2532 — a recorded mitigation is not the risk it mitigates ─────────────
+
+#: the literal boundary p1 `control_plane_scan` emits for ANY repo using a guard
+_GUARD_PRESENT = "reentrancy guard → contract (nonReentrant / ReentrancyGuard present)"
+
+
+def test_present_guard_boundary_raises_no_reentrancy_cluster(tmp_path):
+    """Matching is presence-only, so the boundary that merely records the guard
+    as present fired "Reentrancy via token callback" plus a DeFiHackLabs
+    reentrancy cluster — on a protocol with no token callbacks at all. (#2532)"""
+    tm = {"trustBoundaries": [
+        {"name": _GUARD_PRESENT,
+         "crossingData": "(from actors.json trustBoundaries)"},
+    ]}
+    result = run_boundary_analysis(tmp_path, tm, {}, {}, {}, {}, output_dir=tmp_path)
+    assert result.riskClusters == []
+
+
+def test_present_guard_boundary_does_not_count_toward_promotion(tmp_path):
+    """The phantom boundary also counted as a distinct boundary toward the
+    >=2-boundary promotion, so one real callback boundary plus the guard record
+    was enough to promote reentrancy into `topBugClasses`. (#2532)"""
+    tm = {"trustBoundaries": [
+        {"name": "Protocol ↔ token callback ERC-777"},
+        {"name": _GUARD_PRESENT},
+    ]}
+    result = run_boundary_analysis(tmp_path, tm, {}, {}, {}, {}, output_dir=tmp_path)
+    assert [bc.bugClass for bc in result.topBugClasses] == []
+
+
+def test_absent_guard_still_raises_the_reentrancy_cluster(tmp_path):
+    """The control: a boundary saying the guard is MISSING is a real signal and
+    must keep firing — the polarity filter reads the phrase's local context, it
+    does not blanket-drop every mention of a guard. (#2532)"""
+    tm = {"trustBoundaries": [
+        {"name": "Vault ↔ strategy",
+         "crossingData": ["nonReentrant missing on withdraw"]},
+    ]}
+    result = run_boundary_analysis(tmp_path, tm, {}, {}, {}, {}, output_dir=tmp_path)
+    names = [c.name for c in result.riskClusters]
+    assert any("Reentrancy via token callback" in n for n in names)
+
+
+def test_unrelated_present_marker_is_not_suppressed(tmp_path):
+    """The other control: p1 also emits "self-destruct present — … metamorphic
+    risk", where "present" reports the RISK. A whole-text presence check would
+    have silently dropped that cluster too. (#2532)"""
+    tm = {"trustBoundaries": [
+        {"name": "selfdestruct → contract "
+                 "(self-destruct present — fund-loss / metamorphic risk)"},
+    ]}
+    result = run_boundary_analysis(tmp_path, tm, {}, {}, {}, {}, output_dir=tmp_path)
+    names = [c.name for c in result.riskClusters]
+    assert any("Deterministic deploy exploitation" in n for n in names)

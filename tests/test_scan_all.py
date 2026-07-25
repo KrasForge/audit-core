@@ -66,9 +66,17 @@ def test_registry_covers_expected_tools():
 #                           zero-FP confirmed vulns; opt-in standalone, folded into
 #                           static-analysis via fold_into_static_analysis, not the
 #                           curated scan_all aggregate.
+#   * interval_scan       — the same semantics-track category as the two above:
+#                           an abstract-interpretation pass (K2) whose verdicts
+#                           are proven-safe / violable / unknown over an interval
+#                           domain. #3079/#3080 asked for it on the CLI/MCP
+#                           surface so its verdicts reach static-analysis.json —
+#                           which is not the same as joining the curated zero-FP
+#                           aggregate, where an "unknown" would read as a
+#                           confirmed vuln. Opt-in standalone.
 _INTENTIONALLY_UNREGISTERED = {
     "vyper_scan", "code_hygiene_scan", "process_defect_scan", "pause_coverage_scan",
-    "spec_conformance_scan", "conservation_scan", "effect_scan",
+    "spec_conformance_scan", "conservation_scan", "effect_scan", "interval_scan",
 }
 
 

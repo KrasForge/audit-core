@@ -10,6 +10,8 @@ import pytest
 
 from audit_core.phases.p2_threat_modeling import attack_tree_asp as ata
 from audit_core.phases.p2_threat_modeling.attack_tree_asp import (
+    _flatten,
+    _minimal,
     run_attack_tree_enumeration,
 )
 
@@ -88,3 +90,105 @@ def test_mcp_wiring(tmp_path) -> None:
     assert data["status"] == "run"
     assert len(data["scenarios"]) == 2
     assert (p2 / "attack-scenarios.md").exists()
+
+
+# ── clingo-free unit tests (#2507) ────────────────────────────────────────
+#
+# Four of the five tests above are `skipif(not HAS_CLINGO)` and no CI job
+# installs the `solvers` extra, so the flattening, the AND/OR emission, the
+# mitigated/DEFENSE exclusion and the >_MAX_LEAVES truncation shipped with zero
+# executed coverage. `_flatten` and `_minimal` are pure Python and the
+# truncation path returns before `_enumerate` is ever reached, so all three are
+# testable without the solver — only the cut-set enumeration itself needs it.
+
+
+def test_flatten_or_tree_emits_or_node() -> None:
+    # A 2-child OR root must flatten to `or_node(0)` with both leaves as
+    # children; the leaf→goal and leaf→feasibility maps drive scenario ranking.
+    # (#2507)
+    facts, leaf_goal, leaf_feas, n = _flatten({
+        "goal": "root", "type": "OR", "children": [
+            {"goal": "a", "type": "LEAF", "feasibility": "high"},
+            {"goal": "b", "type": "LEAF", "feasibility": "low"}]})
+    assert "or_node(0)." in facts
+    assert "and_node(0)." not in facts
+    assert {"leaf(1).", "leaf(2).", "child(0, 1).", "child(0, 2).",
+            "root(0)."} <= set(facts)
+    assert leaf_goal == {1: "a", 2: "b"}
+    assert leaf_feas == {1: 3, 2: 1}
+    assert n == 2
+
+
+def test_flatten_and_tree_emits_and_node() -> None:
+    # Swapping the and_node/or_node emission would make every AND tree
+    # enumerate as an OR tree — reporting single-leaf attack scenarios where all
+    # leaves are actually required. Nothing caught that. (#2507)
+    facts, _, _, n = _flatten({
+        "goal": "root", "type": "AND", "children": [
+            {"goal": "a", "type": "LEAF"},
+            {"goal": "b", "type": "LEAF"}]})
+    assert "and_node(0)." in facts
+    assert "or_node(0)." not in facts
+    assert n == 2
+
+
+def test_flatten_omits_mitigated_and_defense_nodes() -> None:
+    # A mitigated node (and a DEFENSE node) must emit no facts at all so its
+    # branch stays unsatisfiable — a mitigated attack does not work. (#2507)
+    facts, leaf_goal, _, n = _flatten({
+        "goal": "root", "type": "OR", "children": [
+            {"goal": "blocked", "type": "LEAF", "mitigated": True},
+            {"goal": "defended", "type": "DEFENSE"},
+            {"goal": "open", "type": "LEAF", "feasibility": "high"}]})
+    assert list(leaf_goal.values()) == ["open"]
+    assert n == 1
+    # the blocked ids are still wired as children but declare nothing
+    assert "leaf(1)." not in facts and "leaf(2)." not in facts
+
+
+def test_flatten_unfeasible_leaf_defaults_to_low_rank() -> None:
+    # An unlabelled / unknown feasibility must floor at "low" rather than
+    # inflate a scenario's plausibility. (#2507)
+    _, _, leaf_feas, _ = _flatten({"goal": "solo", "type": "LEAF"})
+    assert leaf_feas == {0: 1}
+    _, _, bogus, _ = _flatten({"goal": "solo", "type": "LEAF",
+                               "feasibility": "impossible"})
+    assert bogus == {0: 1}
+
+
+def test_minimal_drops_supersets_and_empty_sets() -> None:
+    # Cut sets must be subset-minimal: a superset of another satisfying set is
+    # not a distinct attack scenario, and the empty set is not an attack.
+    # (#2507)
+    got = _minimal([frozenset(), frozenset({1}), frozenset({1, 2}),
+                    frozenset({2, 3}), frozenset({1})])
+    assert {frozenset({1}), frozenset({2, 3})} == set(got)
+
+
+def test_oversized_tree_is_truncated_not_reported_clean(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A tree above _MAX_LEAVES returns before the solver runs, so an empty
+    # `scenarios` must be explained by `truncated` — otherwise "too big to
+    # enumerate" reads to an auditor as "no attack scenarios". (#2507)
+    monkeypatch.setattr(ata, "HAS_CLINGO", True)
+    leaves = [{"goal": f"leaf-{i}", "type": "LEAF", "feasibility": "high"}
+              for i in range(ata._MAX_LEAVES + 1)]
+    tm = {"attackTrees": [{"id": "BIG", "root": {
+        "goal": "g", "type": "OR", "children": leaves}}]}
+    d = run_attack_tree_enumeration(tm).to_dict()
+    assert d["status"] == "run"
+    assert d["scenarios"] == []
+    assert d["truncated"] == ["BIG"]
+    assert f"> {ata._MAX_LEAVES} leaves" in d["notes"]
+
+
+def test_no_attack_trees_is_distinguishable_from_no_scenarios(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # An empty threat model must say so in its notes rather than read as a tree
+    # that enumerated to nothing. (#2507)
+    monkeypatch.setattr(ata, "HAS_CLINGO", True)
+    d = run_attack_tree_enumeration({"attackTrees": []}).to_dict()
+    assert d["treesAnalyzed"] == 0
+    assert d["notes"] == "no attack trees in the threat model"

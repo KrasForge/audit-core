@@ -539,3 +539,156 @@ def test_severity_prep_template_documents_calibrated_blocks(block: str) -> None:
         f"severity-prep.json omits {block} sub-fields SeverityPrepFinding emits: "
         f"{sorted(missing)}"
     )
+
+
+# ── Phase-4C recorder templates ────────────────────────────────────────
+
+
+def test_recorder_templates_scaffold_no_phantom_record(tmp_path: Path) -> None:
+    """Regression (#2427): the three 4C recorder goldens each shipped one
+    all-blank example element. Every other phase's producer *overwrites* its
+    artefact so the placeholder disappears on the first run, but the 4C
+    recorders load-and-append — so after ``audit-core init`` the blank row was
+    permanent: ``add_finding`` left findings.json with two rows and findings.md
+    rendered a phantom empty finding (``###  — ``) above the real one, a bug
+    that does not exist presented to the auditor as one that does.
+
+    An empty list is the documented, exempt template form for a record
+    collection (see ``test_template_documents_every_model_field``), so the
+    record shape now lives in the model / docs/artifacts.md rather than in a
+    row the recorders can never remove.
+    """
+    from audit_core.phases.p4_manual_review.manual_findings import (
+        add_finding,
+        add_suspicious_site,
+        promote_to_exploit_candidate,
+    )
+    from audit_core.render import render
+
+    out = init_output(tmp_path / "audit-output") / "p4_manual_review"
+    add_finding(
+        out, lane="access-control", title="Missing onlyOwner on setFee",
+        severity="high", file="Vault.sol", line=10, status="confirmed",
+    )
+    add_suspicious_site(
+        out, file="Vault.sol", function="setFee", reason="unguarded setter",
+        lane="access-control",
+    )
+    promote_to_exploit_candidate(
+        out, findingId="F-001", lane="access-control",
+        title="Missing onlyOwner on setFee",
+    )
+
+    findings = json.loads((out / "findings.json").read_text())
+    assert [f["title"] for f in findings["findings"]] == [
+        "Missing onlyOwner on setFee",
+    ]
+    sites = json.loads((out / "suspicious-sites.json").read_text())
+    assert [s["function"] for s in sites["sites"]] == ["setFee"]
+    candidates = json.loads((out / "exploit-candidates.json").read_text())
+    assert [c["findingId"] for c in candidates["candidates"]] == ["F-001"]
+
+    md = render("findings.json", findings)
+    assert "###  — " not in md, f"phantom empty finding rendered:\n{md}"
+
+
+def test_lifecycle_template_documents_every_hazard_the_lane_emits() -> None:
+    """Regression (#2479): the golden's ``hazard`` enum listed only
+    ``no-exit | unreachable-state | transition-guard``, omitting
+    ``terminal-state`` — the one value that means "this end state is by design,
+    not a stuck-fund bug". A reviewer reading the scaffolded template saw an
+    enum the lane can step outside of.
+    """
+    from audit_core.phases.p4_manual_review.lifecycle_review import _DEFAULT_INVARIANT
+
+    tmpl = json.loads(
+        (_templates_root() / "p4_manual_review" / "lifecycle-review.json").read_text()
+    )
+    documented = {h.strip() for h in tmpl["items"][0]["hazard"].split("|")}
+    missing = set(_DEFAULT_INVARIANT) - documented
+    assert not missing, (
+        f"lifecycle-review.json omits hazards the lane emits: {sorted(missing)}"
+    )
+
+
+def test_async_template_documents_upstream_lifecycle_phase() -> None:
+    """Regression (#2479): the golden documented ``lifecyclePhase`` as a closed
+    enum, but ``_phase_fallback`` substitutes a *named upstream lifecycle
+    state* for ``unknown`` — so the lane routinely emits a value the documented
+    enum never lists, and a consumer written against the template would treat a
+    real phase as malformed.
+    """
+    from audit_core.phases.p4_manual_review.async_composition_review import (
+        _phase_fallback,
+    )
+
+    emitted = _phase_fallback("claimActive withdrawal", ["ACTIVE"])
+    assert emitted == "ACTIVE", "the fallback no longer borrows an upstream state"
+
+    doc = json.loads(
+        (_templates_root() / "p4_manual_review" / "async-composition.json").read_text()
+    )["items"][0]["lifecyclePhase"]
+    assert emitted not in {v.strip() for v in doc.split("|")}
+    assert "upstream lifecycle state" in doc, (
+        f"async-composition.json documents lifecyclePhase as a closed enum: {doc}"
+    )
+
+
+# ── Phase-1 fingerprinting templates ───────────────────────────────────
+
+
+def _seeded_lists(data: object, prefix: str = "") -> list[str]:
+    """Dotted paths of every *non-empty* list reachable in a decoded artefact."""
+    found: list[str] = []
+    if isinstance(data, dict):
+        for k, v in data.items():
+            found += _seeded_lists(v, f"{prefix}.{k}" if prefix else k)
+    elif isinstance(data, list):
+        if data:
+            found.append(prefix)
+        for item in data:
+            found += _seeded_lists(item, prefix)
+    return found
+
+
+def test_p1_templates_scaffold_no_phantom_record(tmp_path: Path) -> None:
+    """Regression (#2984): four p1 goldens seeded a record list with one
+    all-blank example element instead of ``[]``, so a freshly scaffolded tree
+    already contained records nobody produced. ``audit-output/p1_fingerprinting``
+    rendered ``## Actors (1)``, ``## Previous Audits (1)``, eight ``(1)``
+    visualization sections and a blank ``lifecycle`` / ``livenessDeps`` /
+    ``attackSurface`` entry that the p2/p3/p4 consumers iterate — an empty
+    artefact reading as a populated one, which is the inverse of "empty ≠
+    clean" and costs an auditor exactly what a false alarm costs.
+
+    Same resolution as the 4C recorders (#2427): ``[]`` is the documented,
+    exempt template form for a record collection (see
+    ``test_template_documents_every_model_field``), so the element shape lives
+    in the model / docs/artifacts.md rather than in a phantom row.
+    """
+    out = init_output(tmp_path / "audit-output") / "p1_fingerprinting"
+    seeded: list[str] = []
+    for tmpl in sorted((_templates_root() / "p1_fingerprinting").glob("*.json")):
+        data = json.loads((out / tmpl.name).read_text())
+        seeded += [f"{tmpl.name}:{path}" for path in _seeded_lists(data)]
+
+    assert not seeded, (
+        f"p1 golden templates seed placeholder records: {seeded}. A scaffolded "
+        f"list must be [] so a phase that never ran cannot read as one that did."
+    )
+
+
+def test_p1_scaffold_renders_no_phantom_sections(tmp_path: Path) -> None:
+    """Regression (#2984): the auditor-facing half of the same bug. Rendering a
+    scaffolded p1 tree produced eight phantom sections headed ``(1)`` above a
+    row of empty table cells — a reviewer skimming the markdown sees actors,
+    prior audits and call graphs that were never discovered.
+    """
+    from audit_core.render import render
+
+    out = init_output(tmp_path / "audit-output") / "p1_fingerprinting"
+    for name in ("actors.json", "recon.json", "visualizations.json",
+                 "attack-surface.json"):
+        md = render(name, json.loads((out / name).read_text()))
+        assert "(1)" not in md, f"{name} renders a phantom record:\n{md}"
+        assert "|  |  |" not in md, f"{name} renders a blank table row:\n{md}"

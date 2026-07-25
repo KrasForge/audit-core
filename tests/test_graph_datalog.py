@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import random
 import time
+from collections import deque
 
 from audit_core.phases.p1_fingerprinting.graph_analysis import (
     bfs_reachable,
@@ -18,6 +19,7 @@ from audit_core.phases.p1_fingerprinting.graph_analysis import (
     tarjan_scc,
 )
 from audit_core.phases.p1_fingerprinting.graph_datalog import (
+    _DATALOG_DIAMOND_MAX_NODES,
     _engine,
     _model,
     _model_cached,
@@ -105,11 +107,15 @@ def test_no_diamond() -> None:
     assert find_diamonds_datalog({"A": ["B"], "B": ["C"], "C": []}) == []
 
 
-def test_public_find_diamonds_delegates() -> None:
-    # graph_analysis.find_diamonds now routes through the rule engine.
-    adj = {"Base": ["Left", "Right"], "Left": ["Child"], "Right": ["Child"],
-           "Child": []}
-    assert find_diamonds(adj) == find_diamonds_datalog(adj)
+def test_public_find_diamonds_matches_an_independent_oracle() -> None:
+    # This asserted `find_diamonds(adj) == find_diamonds_datalog(adj)`, but
+    # graph_analysis.find_diamonds *is* find_diamonds_datalog — the assertion
+    # read `g(x) == g(x)` and passed for any implementation, broken ones
+    # included, while standing in for the module docstring's equivalence
+    # guarantee. The expectation is now computed independently of the engine.
+    # (#3063)
+    for adj in (_CLASSIC_DIAMOND_ADJ, _OZ_UPGRADEABLE_ADJ):
+        assert [(d, a) for d, a, _ in find_diamonds(adj)] == _oracle_minimal(adj)
 
 
 # ── provenance ───────────────────────────────────────────────────────────────
@@ -220,3 +226,162 @@ def test_model_is_memoised_per_graph_and_relation() -> None:
     assert why_reachable({"M3": [], "M2": ["M3"], "M1": ["M2"]}, "M1", "M3")
     info = _model_cached.cache_info()
     assert (info.misses, info.hits) == (1, 2)
+
+
+# ── diamond oracle: a reference the rule can actually disagree with (#3063) ──
+
+_CLASSIC_DIAMOND_ADJ = {"Base": ["Left", "Right"], "Left": ["Child"],
+                        "Right": ["Child"], "Child": []}
+
+#: Stock OpenZeppelin-upgradeable lattice — `MyToken is Initializable,
+#: ERC20Upgradeable, OwnableUpgradeable`, both of those are `Initializable,
+#: ContextUpgradeable`, and `ContextUpgradeable is Initializable`.
+_OZ_UPGRADEABLE_ADJ = {
+    "Initializable": ["ContextUpgradeable", "ERC20Upgradeable",
+                      "OwnableUpgradeable", "MyToken"],
+    "ContextUpgradeable": ["ERC20Upgradeable", "OwnableUpgradeable"],
+    "ERC20Upgradeable": ["MyToken"],
+    "OwnableUpgradeable": ["MyToken"],
+    "MyToken": [],
+}
+
+
+def _oracle_ancestors(adj: dict[str, list[str]], node: str) -> set[str]:
+    """`{node}` plus every node with a path *to* it (reflexive `up`).
+
+    Deliberately rebuilt from *adj* by BFS on each call rather than reusing
+    graph_datalog's own `_up_sets`, so the oracle shares no code with the thing
+    it checks.
+    """
+    parents: dict[str, list[str]] = {}
+    for parent, kids in adj.items():
+        for kid in kids:
+            parents.setdefault(kid, []).append(parent)
+    seen = {node}
+    queue: deque[str] = deque([node])
+    while queue:
+        for parent in parents.get(queue.popleft(), []):
+            if parent not in seen:
+                seen.add(parent)
+                queue.append(parent)
+    return seen
+
+
+def _oracle_pairs(adj: dict[str, list[str]]) -> list[tuple[str, str]]:
+    """Brute-force `diamond`: intersect the ancestor sets of every parent pair."""
+    parents: dict[str, list[str]] = {}
+    for parent, kids in adj.items():
+        for kid in kids:
+            parents.setdefault(kid, []).append(parent)
+    out: set[tuple[str, str]] = set()
+    for child, ps in parents.items():
+        uniq = sorted(set(ps))
+        for i, p1 in enumerate(uniq):
+            for p2 in uniq[i + 1:]:
+                shared = _oracle_ancestors(adj, p1) & _oracle_ancestors(adj, p2)
+                out.update((child, a) for a in shared)
+    return sorted(out)
+
+
+def _oracle_minimal(adj: dict[str, list[str]]) -> list[tuple[str, str]]:
+    """`_oracle_pairs` minus every ancestor a strictly nearer one implies."""
+    by_descendant: dict[str, list[str]] = {}
+    for desc, ancestor in _oracle_pairs(adj):
+        by_descendant.setdefault(desc, []).append(ancestor)
+    out: list[tuple[str, str]] = []
+    for desc, ancestors in by_descendant.items():
+        for ancestor in ancestors:
+            if not any(
+                other != ancestor
+                and ancestor in _oracle_ancestors(adj, other)
+                and other not in _oracle_ancestors(adj, ancestor)
+                for other in ancestors
+            ):
+                out.append((desc, ancestor))
+    return sorted(out)
+
+
+def _random_dag(rng: random.Random) -> dict[str, list[str]]:
+    """A random parent→child DAG — edges only run forward in the node order."""
+    nodes = [chr(65 + i) for i in range(rng.randint(2, 8))]
+    adj: dict[str, list[str]] = {n: [] for n in nodes}
+    for i, n in enumerate(nodes):
+        for m in nodes[i + 1:]:
+            if rng.random() < 0.4:
+                adj[n].append(m)
+    return adj
+
+
+def test_diamond_pairs_equivalence_random() -> None:
+    # reachable_from/nodes_in_cycles are diffed against bfs_reachable/tarjan_scc,
+    # but `diamond` had no differential test at all — only three hand-written
+    # fixtures, none multi-ancestor — so a regression in which ancestors the join
+    # emits would have been caught by nothing. (#3063)
+    rng = random.Random(20260725)
+    for _ in range(150):
+        adj = _random_dag(rng)
+        assert diamond_pairs(adj) == _oracle_pairs(adj)
+
+
+def test_indexed_diamond_pairs_equivalence_above_the_datalog_cap() -> None:
+    # Above _DATALOG_DIAMOND_MAX_NODES the relation is computed by the indexed
+    # twin instead of the ruleset, and that path had no oracle either. (#3063)
+    rng = random.Random(31337)
+    nodes = [f"N{i}" for i in range(_DATALOG_DIAMOND_MAX_NODES + 20)]
+    adj: dict[str, list[str]] = {n: [] for n in nodes}
+    for i in range(2, len(nodes)):
+        for parent in rng.sample(nodes[:i], k=2):
+            adj[parent].append(nodes[i])
+    assert len(adj) > _DATALOG_DIAMOND_MAX_NODES
+    assert diamond_pairs(adj) == _oracle_pairs(adj)
+
+
+# ── one row per apex, not per implied ancestor (#3064) ───────────────────────
+
+def test_find_diamonds_keeps_only_the_most_derived_shared_ancestor() -> None:
+    # A stock OZ-upgradeable contract produced two diamond rows for `MyToken` —
+    # `ContextUpgradeable` and `Initializable`, the latter merely an ancestor of
+    # the former — and _xref_diamond_upgrade emits one riskLevel="high" entry per
+    # row with no per-contract dedup, so one benign linearisation shape inflated
+    # the audit's headline high count. (#3064)
+    rows = find_diamonds_datalog(_OZ_UPGRADEABLE_ADJ)
+    assert [(d, a) for d, a, _ in rows] == [
+        ("ERC20Upgradeable", "Initializable"),
+        ("MyToken", "ContextUpgradeable"),
+        ("OwnableUpgradeable", "Initializable"),
+    ]
+    # The raw relation still carries the implied ancestor — the rule is unchanged,
+    # only what find_diamonds_datalog reports is reduced.
+    assert ("MyToken", "Initializable") in diamond_pairs(_OZ_UPGRADEABLE_ADJ)
+
+
+def test_find_diamonds_still_carries_witnessing_paths_after_the_reduction() -> None:
+    # The surviving row must keep its ≥2 `descendant → parent → … → ancestor`
+    # witnesses; a reduction that dropped the wrong row would leave an apex with
+    # no evidence an auditor can follow. (#3064)
+    rows = {(d, a): paths for d, a, paths in
+            find_diamonds_datalog(_OZ_UPGRADEABLE_ADJ)}
+    paths = rows[("MyToken", "ContextUpgradeable")]
+    assert len(paths) >= 2
+    assert all(p[0] == "MyToken" and p[-1] == "ContextUpgradeable" for p in paths)
+
+
+def test_incomparable_shared_ancestors_are_both_reported() -> None:
+    # The reduction drops an ancestor only when a *strictly* more derived
+    # reported one implies it; two unrelated shared ancestors are two distinct
+    # linearisation hazards and must both survive. (#3064)
+    adj = {"A1": ["P1", "P2"], "A2": ["P1", "P2"], "P1": ["D"], "P2": ["D"],
+           "D": []}
+    assert [(d, a) for d, a, _ in find_diamonds_datalog(adj)] == [
+        ("D", "A1"), ("D", "A2")]
+
+
+def test_mutually_reachable_shared_ancestors_do_not_cancel_each_other() -> None:
+    # A malformed (cyclic) inheritance graph must degrade, not vanish: when two
+    # shared ancestors imply each other neither is strictly more derived, so both
+    # are kept rather than the diamond disappearing entirely. (#3064)
+    adj = {"X": ["Y", "P1", "P2"], "Y": ["X", "P1", "P2"], "P1": ["D"],
+           "P2": ["D"], "D": []}
+    pairs = [(d, a) for d, a, _ in find_diamonds_datalog(adj)]
+    assert ("D", "X") in pairs
+    assert ("D", "Y") in pairs

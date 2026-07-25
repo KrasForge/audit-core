@@ -26,9 +26,14 @@ from audit_core.runner import log, run, save_raw, tool_skip_reason, which
 
 PHASE = "1.7.1"
 
-# Tools and what they produce.  Each tuple:
-#   (binary, output_kind, format, run_args_builder)
-# ``output_kind`` is one of "callGraph", "inheritanceGraph", "sequenceDiagram".
+# There is no tool dispatch table in this module: every external tool has its
+# own ``run_*`` runner owning its argv, timeout and failure handling, and
+# ``run_source_level_arch_viz`` files the entries they return under
+# ``callGraphs`` / ``inheritanceGraphs`` / ``sequenceDiagrams`` /
+# ``flattenedFiles``.  The header used to describe a
+# ``(binary, output_kind, format, run_args_builder)`` tuple table that does not
+# exist here, sending a reader looking for a registry that was never written.
+# (#3251)
 
 _SOURCE_DIRS = ("src", "contracts", "solidity", "protocol")
 
@@ -645,7 +650,13 @@ def run_forge_flatten(
 # ── Soroban / Rust architecture visualization ──────────────────────────────
 
 _RS_SOURCE_DIRS = ("src", "contracts", "crates", "programs")
-_RS_FN_DEF = re.compile(r"\bpub\s+fn\s+(\w+)")
+# ``_RS_FN_DEF`` (``pub fn (\w+)``) and ``_RS_USE_IMPORT`` (``use ([\w:]+)``)
+# were compiled here and referenced nowhere in the repo.  The first was the only
+# thing behind the call graph's advertised "public entry points": no node in the
+# flowchart has ever come from a ``pub fn``, so a reader took the diagram to
+# enumerate a contract's entry surface when it enumerates cross-contract call
+# edges and nothing else.  Both are deleted and the generator docstrings below
+# now claim only the edges actually drawn. (#3251)
 _RS_INVOKE_CONTRACT = re.compile(r"\binvoke_contract\b")
 # A generic parameter list, tolerating one level of nesting.  The old
 # ``<[^>]*>`` could not span a nested ``>``: in ``impl<T: Into<Val>> Trait for
@@ -668,7 +679,6 @@ _RS_CLIENT_CALL = re.compile(r"(\w+)Client::new")
 # These name no module in the target, so they get an explicit external node
 # instead of being resolved against local module names. (#2897)
 _RS_SDK_CLIENTS = frozenset({"Token", "TokenAdmin", "StellarAsset"})
-_RS_USE_IMPORT = re.compile(r"use\s+([\w:]+)")
 _RS_TRAIT_DEF = re.compile(r"\btrait\s+(\w+)")
 # Matches `trait TraitName: SuperA + SuperB + ...` (supertrait bounds)
 _RS_TRAIT_SUPER = re.compile(
@@ -861,9 +871,16 @@ def _mermaid_label(text: str) -> str:
 def _generate_soroban_mermaid_call_graph(repo: Path, files: list[Path]) -> str:
     """Generate a Mermaid flowchart at module level showing cross-contract call edges.
 
-    One node per module (see :func:`_rs_module_name`). Edges are drawn when a
-    module calls another via ``XxxClient::new`` (Soroban cross-contract client
-    pattern) or the low-level ``invoke_contract`` builtin.
+    One node per module (see :func:`_rs_module_name`).  Exactly two kinds of
+    edge are drawn, and no others: a module calling another via
+    ``XxxClient::new`` (the Soroban cross-contract client pattern), and a module
+    reaching for the low-level ``invoke_contract`` builtin.  In particular there
+    are no entry-point nodes — nothing here reads ``pub fn`` — so a module
+    missing from the flowchart means "no cross-contract call found", never "no
+    public entry points". (#3251)
+
+    *repo* is unused; it stays in the signature because the Phase-3.1.4 wrapper
+    ``viz_arch_extraction.run_soroban_call_graph`` calls this positionally.
     """
     # Collect module → {clients called}
     module_clients: dict[str, set[str]] = {}
@@ -983,16 +1000,20 @@ def _generate_soroban_mermaid_call_graph(repo: Path, files: list[Path]) -> str:
     return "\n".join(lines)
 
 
-# English words commonly captured from doc comments; exclude them
-_COMMON_WORDS = frozenset({
-    "a", "an", "the", "and", "or", "for", "with", "in", "to", "by",
-    "of", "on", "at", "is", "as", "be", "if", "it", "no", "so",
-    "impl", "that", "can", "are", "has", "was", "not", "but",
-    "all", "any", "new", "use", "let", "mut", "pub", "mod", "fn",
-    "enum", "type", "this", "self", "each", "into", "from",
-    "impls", "definitions", "definition", "implementation",
-    "implementations", "method", "methods", "provides", "allows",
-})
+# There is deliberately no English-word deny-list here.  ``_COMMON_WORDS`` held
+# 40 entries, every one lowercase, and all four scan sites consulted it as
+# ``name[0].isupper() and name not in _COMMON_WORDS`` — the second clause could
+# never be False, so the "exclude English words captured from doc comments"
+# behaviour it advertised did not exist, and its presence told a maintainer that
+# prose was already being handled when the pass that actually handles it is
+# :func:`_strip_rs_comments` (#3157).  Reviving the table case-insensitively
+# would have been worse than dead code: ``From``, ``Into``, ``Type`` and
+# ``Self`` are real Rust traits, so ordinary contract code such as
+# ``impl From<Error> for ContractError`` would have lost both its ``..|>`` edge
+# and its struct node — a missing relationship in the inheritance model a
+# reviewer reasons about, to suppress prose that no longer reaches the regexes.
+# The ``name[0].isupper()`` guard stays: every Rust keyword these patterns can
+# capture (``dyn``, ``impl``, ``mut``, …) is lowercase. (#3252)
 
 
 # A supertrait bound is a single identifier once generics and paths are gone;
@@ -1032,9 +1053,17 @@ def _parse_supertrait_bounds(bounds_str: str) -> list[str]:
 def _generate_soroban_mermaid_trait_diagram(repo: Path, files: list[Path]) -> str:
     """Generate a Mermaid class diagram showing trait definitions and impl relationships.
 
-    Strips line comments before scanning so doc-comment prose words are not
-    mistaken for trait/struct names.  Records ``impl Trait for Struct`` pairs
-    to draw inheritance arrows.
+    Records ``impl Trait for Struct`` pairs to draw inheritance arrows and
+    ``trait A: B`` bounds to draw supertrait arrows.
+
+    Comments *and* string literals are blanked before scanning by
+    :func:`_strip_rs_comments`, and that pass alone is what keeps doc-comment
+    prose from being read as a trait name.  The docstring used to credit "line
+    comments", which stopped being the whole story at #3157 and pointed a
+    maintainer at the wrong mechanism. (#3252)
+
+    *repo* is unused; it stays in the signature because the Phase-3.1.4 wrapper
+    ``viz_arch_extraction.run_soroban_trait_diagram`` calls this positionally.
     """
     seen_traits: dict[str, None] = {}   # ordered set
     seen_structs: dict[str, None] = {}  # ordered set
@@ -1051,17 +1080,17 @@ def _generate_soroban_mermaid_trait_diagram(repo: Path, files: list[Path]) -> st
         # Trait definitions
         for m in _RS_TRAIT_DEF.finditer(code):
             name = m.group(1)
-            if name and name[0].isupper() and name not in _COMMON_WORDS:
+            if name and name[0].isupper():
                 seen_traits[name] = None
 
         # Supertrait bounds: trait A: B + C + D { ... }
         for m in _RS_TRAIT_SUPER.finditer(code):
             child = m.group(1)
             bounds_str = m.group(2)
-            if not child or not child[0].isupper() or child in _COMMON_WORDS:
+            if not child or not child[0].isupper():
                 continue
             for parent in _parse_supertrait_bounds(bounds_str):
-                if parent[0].isupper() and parent not in _COMMON_WORDS:
+                if parent[0].isupper():
                     seen_traits[child] = None
                     seen_traits[parent] = None
                     supertrait_edges.append((child, parent))
@@ -1071,9 +1100,7 @@ def _generate_soroban_mermaid_trait_diagram(repo: Path, files: list[Path]) -> st
             trait_name, struct_name = m.group(1), m.group(2)
             if (
                 trait_name and trait_name[0].isupper()
-                and trait_name not in _COMMON_WORDS
                 and struct_name and struct_name[0].isupper()
-                and struct_name not in _COMMON_WORDS
             ):
                 seen_traits[trait_name] = None
                 seen_structs[struct_name] = None
@@ -1082,7 +1109,7 @@ def _generate_soroban_mermaid_trait_diagram(repo: Path, files: list[Path]) -> st
         # plain `impl Struct {` (no trait)
         for m in _RS_IMPL_PLAIN.finditer(code):
             name = m.group(1)
-            if name and name[0].isupper() and name not in _COMMON_WORDS:
+            if name and name[0].isupper():
                 seen_structs[name] = None
 
     if not seen_traits and not seen_structs:

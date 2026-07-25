@@ -145,6 +145,20 @@ class ScopeArtefact(_Artefact):
     # Populated by a diff-aware run (--since/--until): records the base/head refs
     # and the changed files that inScope was narrowed to. Empty for a full audit.
     diffScope: dict = field(default_factory=dict)
+    # Degradation provenance for the recon itself: "empty ≠ clean". Without
+    # these, a scope recon that never ran git (no `.git`, `skip_tools`, no git
+    # binary) emitted a scope.json byte-identical to one where git ran and the
+    # client had pinned nothing — the only signal was a stderr line that dies
+    # with the process. Every downstream consumer of `target.commit` (the
+    # blocking "locked commit" readiness gate, the client sign-off record, the
+    # report header) then reads UNKNOWN as "no commit pinned". ``degraded`` is
+    # True and ``completeness`` < 1.0 whenever a recon input could not be
+    # collected, with ``notes`` carrying the reason — mirroring the sibling
+    # Provenance / RunProvenance triple, and surfacing in scope.md for free via
+    # `_render_scope`'s `_notes(d)`. (#2985)
+    degraded: bool = False
+    completeness: float = 1.0
+    notes: str = ""
 
 
 # ── Phase 0M — targets.json (multi-target / monorepo engagement) ───────────

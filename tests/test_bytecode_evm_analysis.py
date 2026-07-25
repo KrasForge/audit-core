@@ -1989,3 +1989,88 @@ class TestBytecodeCrossReferenceFunctions:
         assert len(out) == 1
         assert out[0]["reentrancyTriageHits"] >= 1
         assert "transient-storage-reentrancy-risk" in out[0]["transientDetectors"]
+
+
+class TestBytecodeSeverityCaseFolding:
+    """Every in-repo ``*_scan`` detector folds lowercase severities into the
+    same static-analysis.json the bytecode correlation reads, but the ranking
+    map was keyed on the Title-case canonical ladder only. (#2683)"""
+
+    def test_lowercase_detector_severity_is_not_demoted_to_informational(self):
+        # A `high` bytecode finding corroborated by a confirmed lead was ranked
+        # 0 by the Title-case-only map and reported as `highestSeverity:
+        # Informational` — the auditor sees a real corroborated lead filed as
+        # noise and never opens it. (#2683)
+        from audit_core.phases.p3_automated_triage.bytecode_evm_analysis import (
+            cross_ref_bytecode_with_triage,
+        )
+
+        triage = {"confirmedLeads": [
+            {"file": "src/Vuln.sol", "detector": "unprotected-setter",
+             "severity": "high"}]}
+        out = cross_ref_bytecode_with_triage(
+            _sa(_f("delegatecall-detected", "src/Vuln.sol", "high")), triage)
+        assert out[0]["highestSeverity"] == "High"
+        # the Title-case dialect keeps ranking exactly as before
+        out_title = cross_ref_bytecode_with_triage(
+            _sa(_f("delegatecall-detected", "src/Vuln.sol", "High")), triage)
+        assert out_title[0]["highestSeverity"] == "High"
+
+    def test_critical_is_ranked_above_high(self):
+        # `Critical` is part of the declared canonical ladder but was absent
+        # from the ranking map, so the most severe tier scored 0 and sorted
+        # below every High. (#2683)
+        from audit_core.phases.p3_automated_triage.bytecode_evm_analysis import (
+            cross_ref_bytecode_with_triage,
+        )
+
+        triage = {"confirmedLeads": [
+            {"file": "Vault", "detector": "access-control", "severity": "medium"},
+            {"file": "Router", "detector": "access-control", "severity": "medium"},
+        ]}
+        sa = {"runs": [{"tool": "builtin", "findings": [
+            _f("delegatecall-detected", "Router", "High"),
+            _f("selfdestruct-detected", "Vault", "critical"),
+        ]}]}
+        out = cross_ref_bytecode_with_triage(sa, triage)
+        assert [r["highestSeverity"] for r in out] == ["Critical", "High"]
+
+    def test_lowercase_informational_is_still_dropped_as_non_corroboration(self):
+        # The noise filter compared against the literal "Informational", so a
+        # lowercase `informational` finding slipped through and was presented
+        # as bytecode corroboration of a source-level lead. (#2683)
+        from audit_core.phases.p3_automated_triage.bytecode_evm_analysis import (
+            cross_ref_bytecode_with_triage,
+        )
+
+        triage = {"confirmedLeads": [
+            {"file": "Vault", "detector": "access-control", "severity": "high"}]}
+        assert cross_ref_bytecode_with_triage(
+            _sa(_f("bytecode-hash", "Vault", "informational")), triage) == []
+
+    def test_upgrade_diff_severity_survives_a_lowercase_lead(self):
+        # find_upgrade_diff_risks scored a lowercase triage lead 0, so a
+        # contract that gained SELFDESTRUCT *and* has a confirmed high-severity
+        # lead was labelled Low. (#2683)
+        from audit_core.phases.p3_automated_triage.bytecode_evm_analysis import (
+            find_upgrade_diff_risks,
+        )
+
+        triage = {"confirmedLeads": [
+            {"file": "Vault", "detector": "unprotected-setter", "severity": "high"}]}
+        out = find_upgrade_diff_risks(
+            _sa(_f("bytecode-upgrade-gained-selfdestruct", "Vault", "medium")),
+            triage)
+        assert out[0]["severity"] == "High"
+
+    def test_unknown_severity_dialect_degrades_instead_of_raising(self):
+        # Graceful degradation: an unrecognised or null label must rank at the
+        # bottom, never blow up the correlation pass. (#2683)
+        from audit_core.phases.p3_automated_triage.bytecode_evm_analysis import (
+            _sev_rank,
+        )
+
+        assert _sev_rank("  HIGH ") == _sev_rank("high")
+        assert _sev_rank("") == 0
+        assert _sev_rank(None) == 0
+        assert _sev_rank("wat") == 0

@@ -525,12 +525,8 @@ def bfs_reachable(
     return visited, max_depth
 
 
-def longest_path_dag(adj: dict[str, list[str]]) -> int:
-    """Longest path in a DAG via topological sort + DP.
-
-    Falls back to max BFS depth from entry points if cycles exist.
-    """
-    # Kahn's topological sort
+def _topo_order(adj: dict[str, list[str]]) -> list[str]:
+    """Kahn's topological sort. A shorter result than ``len(adj)`` means cycles."""
     in_deg: dict[str, int] = defaultdict(int)
     for targets in adj.values():
         for t in targets:
@@ -548,14 +544,63 @@ def longest_path_dag(adj: dict[str, list[str]]) -> int:
             in_deg[neighbor] -= 1
             if in_deg[neighbor] == 0:
                 queue.append(neighbor)
+    return order
 
+
+def _longest_path_weighted(
+    adj: dict[str, list[str]], weights: dict[str, int]
+) -> int:
+    """Longest path over an acyclic *adj* where nodes carry an internal weight.
+
+    A path is worth ``sum(node weights) + edge count``; a node missing from
+    *weights* counts 0, so passing ``{}`` gives the plain edge-count longest
+    path. *adj* is assumed acyclic (an SCC condensation always is); a node left
+    unordered by Kahn's sort is still appended and scored so a malformed graph
+    degrades to an approximation rather than silently dropping nodes.
+    """
+    order = _topo_order(adj)
     if len(order) != len(adj):
+        ordered = set(order)
+        order.extend(sorted(n for n in adj if n not in ordered))
+
+    # DP longest path, seeded with each node's own internal depth
+    dist: dict[str, int] = {n: weights.get(n, 0) for n in order}
+    for n in order:
+        for neighbor in adj.get(n, []):
+            if neighbor not in dist:  # dangling target, not a graph node
+                continue
+            candidate = dist[n] + 1 + weights.get(neighbor, 0)
+            if dist[neighbor] < candidate:
+                dist[neighbor] = candidate
+    return max(dist.values()) if dist else 0
+
+
+def longest_path_dag(adj: dict[str, list[str]]) -> int:
+    """Longest path (edge count) through the call graph *adj*.
+
+    Acyclic input is exact — topological sort + DP. Cyclic input is condensed
+    into its SCC DAG and each condensed node carries ``len(scc) - 1`` as its
+    weight, so a cycle contributes its own size to the depth. That weight is an
+    estimate, not a measurement: the nodes of an SCC are all mutually reachable
+    so a *walk* through every one of them exists, but a simple path through
+    every one of them need not (a hub with several disjoint back-edges), and
+    exact longest-simple-path is NP-hard. Over-stating a cycle's internal depth
+    by a node is far less misleading than the old behaviour: condensing without
+    the weights collapsed a cycle to a point, so a mutually recursive
+    ``a→b, b→a`` pair (a proxy/implementation pair, two contracts calling back
+    into each other) reported ``criticalPathDepth == 0`` — "no call chain at
+    all" — and ``a→b, b→a, b→c, c→d`` reported 2 where the chain is 3. (#3061)
+    """
+    if len(_topo_order(adj)) != len(adj):
         # Cycles present — condense SCCs and take the longest path over the
-        # acyclic condensation. BFS shortest-depth understated it and a
-        # fully-cyclic graph returned 0. (#936)
+        # acyclic condensation. BFS shortest-depth understated it. (#936)
+        # Each condensed node keeps its SCC's internal depth as a weight so the
+        # cycle still contributes its own size. (#3061)
         sccs = tarjan_scc(adj)
         comp: dict[str, int] = {}
+        weights: dict[str, int] = {}
         for i, scc in enumerate(sccs):
+            weights[str(i)] = len(scc) - 1
             for node in scc:
                 comp[node] = i
         next_id = len(sccs)
@@ -573,15 +618,9 @@ def longest_path_dag(adj: dict[str, list[str]]) -> int:
                     cond[str(cs)].append(str(ct))
         for c in set(comp.values()):
             cond.setdefault(str(c), [])
-        return longest_path_dag(dict(cond))
+        return _longest_path_weighted(dict(cond), weights)
 
-    # DP longest path
-    dist: dict[str, int] = dict.fromkeys(order, 0)
-    for n in order:
-        for neighbor in adj.get(n, []):
-            if dist[neighbor] < dist[n] + 1:
-                dist[neighbor] = dist[n] + 1
-    return max(dist.values()) if dist else 0
+    return _longest_path_weighted(adj, {})
 
 
 def find_diamonds(
@@ -1633,7 +1672,8 @@ def _xref_reachability(
 
 # ── Read-only reentrancy surface scanning ──────────────────────────────────
 
-_SOURCE_DIRS = ("src", "contracts", "solidity", "protocol")
+# `_SOURCE_DIRS` used to live here but nothing read it — `_collect_sol_files`
+# below walks the repo and filters with `_EXCLUDED_SOURCE_DIRS`. (#3245)
 
 # Known view functions that are classic read-only reentrancy targets
 _KNOWN_RISKY_VIEW_METHODS: set[str] = {
@@ -2094,16 +2134,12 @@ _RE_FALLBACK_RECEIVE = re.compile(
     r"(?:(?:external|payable|virtual|override)\s*)+\{",
 )
 
-# Guard patterns to detect reentrancy protection.
-_RE_GUARD = re.compile(
-    r"\bnonReentrant\b"
-    r"|\bReentrancyGuard\b"
-    r"|\b_status\s*!=\s*_ENTERED\b"
-    r"|\btstore\b"
-    r"|\btload\b"
-    r"|\block\b",
-    re.IGNORECASE,
-)
+# `_RE_GUARD` used to sit here as a combined guard regex, but nothing read it —
+# `_detect_guards` names each guard it finds, which one alternation can't do. It
+# read as the intended guard detector, so extending it changed no behaviour at
+# all, and its `\block\b`/IGNORECASE arm would have widened guard detection
+# (matching a bare `lock`/`Lock`) — which *downgrades* hook risk, the wrong
+# direction for a signal that can't be established soundly. Deleted. (#3245)
 
 # Pattern matching hook method calls (receiver.hookMethod(...)).
 # Handles both `receiver.method(` and `TypeCast(expr).method(` patterns.
@@ -2120,8 +2156,14 @@ _RE_FUNC_DECL_RELAXED = re.compile(
 )
 
 
-def _detect_guards(func_body: str, contract_body: str, func_qualifiers: str) -> list[str]:
-    """Detect reentrancy guards on a function."""
+def _detect_guards(func_body: str, func_qualifiers: str) -> list[str]:
+    """Detect *reentrancy* guards on a function.
+
+    Only re-entry protection belongs here — this list is what ``_hook_risk``
+    reads to decide a hook site is defended. Caller-identity checks moved out to
+    :func:`_detect_access_control`; the unused ``contract_body`` parameter went
+    with them. (#3062)
+    """
     guards: list[str] = []
     if "nonReentrant" in func_qualifiers or "nonReentrant" in func_body:
         guards.append("nonReentrant")
@@ -2129,9 +2171,23 @@ def _detect_guards(func_body: str, contract_body: str, func_qualifiers: str) -> 
         guards.append("ReentrancyGuard (manual check)")
     if re.search(r"\btstore\b|\btload\b", func_body, re.IGNORECASE):
         guards.append("transient-storage-lock")
-    if re.search(r"\brequire\s*\(\s*msg\.sender\s*==", func_body):
-        guards.append("msg.sender check")
     return guards
+
+
+def _detect_access_control(func_body: str) -> list[str]:
+    """Detect caller-identity checks on a function.
+
+    Deliberately separate from :func:`_detect_guards`: ``require(msg.sender ==
+    …)`` restricts *who* may call, not *re-entry* — a permitted caller still
+    re-enters freely through the hook. Counting it as a guard sent ``_hook_risk``
+    down the guarded branch, so an unguarded `repay()` that checks its borrower
+    and then transfers came back "medium" instead of "critical", hiding a real
+    reentrancy window behind an unrelated check. (#3062)
+    """
+    checks: list[str] = []
+    if re.search(r"\brequire\s*\(\s*msg\.sender\s*==", func_body):
+        checks.append("msg.sender check")
+    return checks
 
 
 def _find_public_functions(contract_body: str) -> list[str]:
@@ -2208,7 +2264,8 @@ def _scan_hook_inventory(
                 func_body_stripped = _strip_comments(func_body)
 
                 func_sig = f"{func_name}({func_params})"
-                guards = _detect_guards(func_body_stripped, contract_body, func_qualifiers)
+                guards = _detect_guards(func_body_stripped, func_qualifiers)
+                access_control = _detect_access_control(func_body_stripped)
 
                 # Find state writes before and after each hook site
                 func_lines = func_body_stripped.splitlines()
@@ -2255,7 +2312,10 @@ def _scan_hook_inventory(
                             callbackReach=callback_reach,
                             valueAtRisk=val_at_risk,
                             risk=risk,
-                            note=_hook_note(contract_name, func_name, hook_type, guards, dirty),
+                            note=_hook_note(
+                                contract_name, func_name, hook_type, guards,
+                                dirty, access_control,
+                            ),
                         ))
 
                     # Low-level .call/.delegatecall to user-controlled address
@@ -2383,6 +2443,7 @@ def _hook_note(
     hook_type: str,
     guards: list[str],
     dirty: list[str],
+    access_control: list[str] | None = None,
 ) -> str:
     """Generate a human-readable note for a hook site."""
     parts: list[str] = []
@@ -2390,6 +2451,14 @@ def _hook_note(
         parts.append(f"guarded by {', '.join(guards)}")
     else:
         parts.append("no reentrancy guard")
+    if access_control:
+        # Caller checks are reported, not counted: an auditor still wants to see
+        # them, but naming them as access control keeps them from reading as
+        # reentrancy protection. (#3062)
+        parts.append(
+            f"caller-restricted by {', '.join(access_control)} "
+            f"(access control, not a reentrancy guard)"
+        )
     if dirty:
         parts.append(f"state dirty: {', '.join(dirty)}")
     if hook_type == "token-transfer":
@@ -2418,9 +2487,9 @@ _MERMAID_CLASS_INHERIT = re.compile(
 _MERMAID_CLASS_DECL = re.compile(
     r"^\s*class\s+(\S+)\s*[\{~]", re.MULTILINE
 )
-_MERMAID_CLASS_ANNOTATION = re.compile(
-    r"^\s*<<(\w+)>>\s*$", re.MULTILINE
-)
+# `_MERMAID_CLASS_ANNOTATION` (`<<interface>>` stereotypes) was defined here and
+# never read — the parser below classifies traits vs structs from the edges
+# alone. Deleted. (#3245)
 
 
 def parse_mermaid_class_diagram(content: str) -> MermaidClassDiagram:

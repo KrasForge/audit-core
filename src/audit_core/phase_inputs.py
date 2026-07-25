@@ -97,16 +97,15 @@ class PhaseInputSpec:
         return tuple(a.filename for a in self.artifacts)
 
 
-def _spec(spec: PhaseInputSpec) -> PhaseInputSpec:
-    return spec
-
-
 # ── The spec ────────────────────────────────────────────────────────────────
 #
 # Each entry names the CLI handler and MCP tool that implement the phase so the
 # parity test can hold them to the same artifact set. Keep the artifact list in
 # sync with the phase's ``run_*`` signature; the parity test enforces that both
-# entrypoints reference every filename declared here.
+# entrypoints reference every filename declared here. A new phase is a plain
+# ``PhaseInputSpec(...)`` entry in this dict — there is no registration step to
+# route it through; an unused identity helper ``_spec(spec) -> spec``, left over
+# from a decorator design that was never adopted, used to imply otherwise. (#3218)
 
 PHASE_INPUTS: dict[str, PhaseInputSpec] = {
     # Phase 2.11 — State machine analysis (#1261: MCP-only hypotheses were the

@@ -45,6 +45,18 @@ _ENV_ALLOWLIST = frozenset({
     "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME",
     # Windows essentials
     "SYSTEMROOT", "SystemRoot", "WINDIR", "COMSPEC", "USERPROFILE",
+    # Egress reachability. forge's svm must fetch the pragma-matching solc from
+    # binaries.soliditylang.org on first compile; in a container whose only
+    # egress is a proxy with a custom CA (this repository's own documented
+    # environment) scrubbing these made every compile — and therefore every
+    # coverage run — fail, with the empty result reading as "no coverage gaps".
+    # They locate a proxy/trust store rather than authenticate to a service, so
+    # they do not widen the #1827 secret-scrubbing boundary in any meaningful
+    # way. (#3152)
+    "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY",
+    "http_proxy", "https_proxy", "no_proxy", "all_proxy",
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
+    "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE",
 })
 
 
@@ -133,7 +145,12 @@ _LCOV_SF = re.compile(r"^SF:(.+)$", re.MULTILINE)
 
 
 def _extract_lcov_int(block: str, pattern: str) -> int:
-    """Extract an integer from an LCOV summary record (e.g. LF:42)."""
+    """Extract an integer from an LCOV summary record (e.g. LF:42).
+
+    An absent counter reads as 0, which is the same thing the caller does with
+    an explicit ``LF:0`` — both mean "nothing instrumentable here", and both now
+    become the -1 N/A percentage rather than a literal 0%. (#3156)
+    """
     m = re.search(pattern, block, re.MULTILINE)
     return int(m.group(1)) if m else 0
 
@@ -145,6 +162,14 @@ def parse_lcov_to_records(raw: str) -> list[dict]:
     with percentage values, matching the format of ``parse_forge_coverage``.
     """
     records: list[dict] = []
+    # Normalise line endings before splitting. The counter patterns anchor with
+    # ``$`` under re.MULTILINE, so on a CRLF tracefile — Windows, a checkout with
+    # ``core.autocrlf=true``, or a report pulled from the target's CI artifacts —
+    # the stray ``\r`` sat between the digits and the ``$`` and LF/LH/FNF/FNH/
+    # BRF/BRH all failed to match. ``SF:`` survived (it is ``.strip()``ed below),
+    # so file names parsed fine and every file silently came back 0% — i.e. the
+    # whole codebase was reported as zero coverage. (#3154)
+    raw = raw.replace("\r\n", "\n").replace("\r", "\n")
     blocks = raw.split("end_of_record")
 
     for block in blocks:
@@ -165,10 +190,15 @@ def parse_lcov_to_records(raw: str) -> list[dict]:
         brf = _extract_lcov_int(block, r"^BRF:(\d+)$")
         brh = _extract_lcov_int(block, r"^BRH:(\d+)$")
 
-        line_pct = round(lh / lf * 100, 2) if lf else 0.0
-        func_pct = round(fnh / fnf * 100, 2) if fnf else 0.0
-        # A branchless file (BRF:0) is N/A, not 0% — sentinel -1 so it is
-        # excluded from the branch aggregate/low-branch flag. (#925)
+        # A file with nothing instrumentable is N/A, not 0% — same -1 sentinel
+        # the branchless case has carried since #925. ``LF:0``/``FNF:0`` is what
+        # forge emits for an interface or a pure-constants library, and a run
+        # killed by the 600 s timeout leaves a truncated final block with ``SF:``
+        # and no counters at all; both were reported as completely untested
+        # production code and, when the attack surface ranked them high, as
+        # "untested critical paths". (#3156)
+        line_pct = round(lh / lf * 100, 2) if lf else -1.0
+        func_pct = round(fnh / fnf * 100, 2) if fnf else -1.0
         branch_pct = round(brh / brf * 100, 2) if brf else -1.0
         # Statement ≈ line for LCOV (no separate statement counter)
         stmt_pct = line_pct
@@ -184,6 +214,19 @@ def parse_lcov_to_records(raw: str) -> list[dict]:
         })
 
     return records
+
+
+def _is_zero_coverage(r: dict) -> bool:
+    """Whether *r* is instrumentable code of which none was executed.
+
+    ``-1`` is the N/A sentinel (nothing to cover), so it must not read as "0%
+    covered" — but a record is still zero-coverage when only one of the two
+    metrics is N/A and the other is a genuine 0% (a file with functions but no
+    instrumentable lines, say). A record where BOTH are N/A has nothing to
+    report and is neither covered nor uncovered. (#3156)
+    """
+    measured = [v for v in (r["line"], r["function"]) if v >= 0.0]
+    return bool(measured) and all(v == 0.0 for v in measured)
 
 
 def records_to_test_coverage(
@@ -208,7 +251,7 @@ def records_to_test_coverage(
         if have_counts:
             for k in tot:
                 tot[k] += r[k]
-        if r["line"] == 0.0 and r["function"] == 0.0:
+        if _is_zero_coverage(r):
             zero_cov.append(r["file"])
         # low-branch only for files that actually have branches (brf > 0); a
         # branchless file (branch sentinel -1) is N/A, not low. (#925)
@@ -217,20 +260,28 @@ def records_to_test_coverage(
             low_branch.append(r["file"])
 
     if have_counts:
-        # Weighted aggregation by raw counts (matches forge's own Total).
-        cov.linePercent = round(tot["lh"] / tot["lf"] * 100, 2) if tot["lf"] else 0.0
+        # Weighted aggregation by raw counts (matches forge's own Total). A zero
+        # denominator means the whole target has nothing of that kind to cover —
+        # every record already carries the -1 N/A sentinel for it — so the
+        # aggregate says N/A too rather than the literal "0% covered", which
+        # contradicted the per-file records and made a branchless repo look
+        # wholly untested to the p5 consumer and the dashboards. (#3158)
+        cov.linePercent = round(tot["lh"] / tot["lf"] * 100, 2) if tot["lf"] else -1.0
         cov.statementPercent = cov.linePercent
-        cov.branchPercent = round(tot["brh"] / tot["brf"] * 100, 2) if tot["brf"] else 0.0
-        cov.functionPercent = round(tot["fnh"] / tot["fnf"] * 100, 2) if tot["fnf"] else 0.0
+        cov.branchPercent = round(tot["brh"] / tot["brf"] * 100, 2) if tot["brf"] else -1.0
+        cov.functionPercent = (
+            round(tot["fnh"] / tot["fnf"] * 100, 2) if tot["fnf"] else -1.0
+        )
     else:
-        # No raw counts — unweighted average, but exclude branchless (sentinel
-        # < 0) files from the branch aggregate.
-        def _avg(key: str, filt: bool = False) -> float:
-            vals = [r[key] for r in records if not filt or r[key] >= 0]
-            return round(sum(vals) / len(vals), 2) if vals else 0.0
+        # No raw counts — unweighted average over the files where the metric
+        # applies; N/A (sentinel < 0) files are excluded, and an aggregate with
+        # nothing left to average is itself N/A, not 0%. (#925, #3158)
+        def _avg(key: str) -> float:
+            vals = [r[key] for r in records if r[key] >= 0]
+            return round(sum(vals) / len(vals), 2) if vals else -1.0
         cov.linePercent = _avg("line")
         cov.statementPercent = _avg("statement")
-        cov.branchPercent = _avg("branch", filt=True)
+        cov.branchPercent = _avg("branch")
         cov.functionPercent = _avg("function")
 
     cov.zeroCoverage = zero_cov
@@ -276,11 +327,13 @@ def classify_zero_coverage(records: list[dict]) -> list[str]:
     Test / mock / script files are excluded — they are not production review
     blind spots and would otherwise be reported as untested critical
     paths. (#2845)
+    A file with nothing instrumentable (both metrics at the -1 N/A sentinel) is
+    excluded too: an interface or a constants library has no coverage to be
+    missing. (#3156)
     """
     return [
         r["file"] for r in records
-        if r["line"] == 0.0 and r["function"] == 0.0
-        and _is_production_path(r["file"])
+        if _is_zero_coverage(r) and _is_production_path(r["file"])
     ]
 
 
@@ -297,7 +350,7 @@ def classify_low_branch(
     for r in records:
         # branchless files carry a -1 sentinel (N/A) and are not "low". (#925)
         if 0.0 <= r["branch"] < threshold \
-                and not (r["line"] == 0.0 and r["function"] == 0.0) \
+                and not _is_zero_coverage(r) \
                 and _is_production_path(r["file"]):
             entries.append(CoverageBranchEntry(
                 contract=r["file"],
@@ -409,6 +462,16 @@ def check_adversarial_tests(fingerprint: dict) -> bool:
     return False
 
 
+def _pct(value: float) -> str:
+    """Render a coverage percentage, showing the -1 N/A sentinel as ``n/a``.
+
+    A file with nothing instrumentable carries -1 rather than 0.0 (#3156); the
+    raw analysis text must not print it as ``-1.0%``, which reads like a
+    corrupted number instead of "there was nothing to cover here". (#3156)
+    """
+    return "n/a" if value < 0 else f"{value}%"
+
+
 def _unique(items: list[str]) -> list[str]:
     seen: set[str] = set()
     out: list[str] = []
@@ -479,6 +542,12 @@ def run_forge_coverage(
                 cwd=repo,
                 timeout=600,
             )
+        # Keep the LCOV run's own output. It used to be discarded entirely, so
+        # an environmental failure — no egress to fetch the pragma-matching
+        # solc, say — produced an empty coverage section with nothing on disk
+        # to explain it. (#3152)
+        save_raw(output_dir, "forge-coverage-lcov-stdout", lcov_result.stdout)
+        save_raw(output_dir, "forge-coverage-lcov-stderr", lcov_result.stderr)
         post_mtime = _mtime(lcov_path)
         wrote_lcov = post_mtime is not None and post_mtime != pre_mtime
         if post_mtime is not None and (lcov_result.returncode == 0 or wrote_lcov):
@@ -595,8 +664,8 @@ def run_forge_coverage(
         "",
         "--- Per-File Coverage ---",
         *([
-            f"  {r['file']}: line={r['line']}% stmt={r['statement']}% "
-            f"branch={r['branch']}% func={r['function']}%"
+            f"  {r['file']}: line={_pct(r['line'])} stmt={_pct(r['statement'])} "
+            f"branch={_pct(r['branch'])} func={_pct(r['function'])}"
             for r in records
         ] or ["  (none — forge not available or failed)"]),
     ]

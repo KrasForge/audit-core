@@ -5,7 +5,7 @@
       "state": "",
       "entryFunctions": [],
       "exitFunctions": [],
-      "hazard": "no-exit | unreachable-state | transition-guard",
+      "hazard": "no-exit | unreachable-state | transition-guard | terminal-state | no-transitions",
       "invariant": "",
       "reviewerPrompt": "",
       "severity": ""

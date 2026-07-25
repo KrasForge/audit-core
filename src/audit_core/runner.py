@@ -534,12 +534,27 @@ def _resolvable(binary: str) -> bool:
 
 
 def save_raw(output_dir: Path | None, name: str, content: str | None) -> None:
-    """Persist raw tool output to <output_dir>/raw/<name>.txt."""
+    """Persist raw tool output to <output_dir>/raw/<name>.txt.
+
+    The write is pinned to UTF-8. Without an explicit ``encoding=``,
+    ``write_text`` encodes with ``locale.getpreferredencoding(False)``, so on a
+    host whose locale is not UTF-8 — an ISO-8859-1 ``LANG``, a non-UTF-8 Windows
+    codepage, or ``PYTHONCOERCECLOCALE=0`` defeating PEP 538's C-locale
+    coercion — a single em-dash in a README or in a tool's captured output
+    raised ``UnicodeEncodeError``. This is called by 21 of the 28 p1 modules
+    right after a tool run or a source read, and the exception is not a
+    ``skippedReason`` degradation: it propagated out and aborted the phase with
+    no artifact written. The sibling JSON write hid the bug because
+    ``json.dumps`` defaults to ``ensure_ascii=True``. ``errors="replace"``
+    mirrors the decode convention :func:`run` already uses (#3046), so a lone
+    surrogate degrades to a replacement character rather than taking the phase
+    down the same way. (#3232)
+    """
     if output_dir is None or not content:
         return
     raw_dir = output_dir / RAW_DIR_NAME
     raw_dir.mkdir(parents=True, exist_ok=True)
-    (raw_dir / f"{name}.txt").write_text(content)
+    (raw_dir / f"{name}.txt").write_text(content, encoding="utf-8", errors="replace")
 
 
 def which(name: str) -> bool:

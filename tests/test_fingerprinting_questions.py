@@ -713,6 +713,8 @@ from audit_core.phases.p1_fingerprinting.fingerprinting_questions import (
     derive_invariants,
     detect_gaps,
     run_fingerprinting_questions,
+    scan_rs_text,
+    scan_text,
 )
 
 # ── helpers ────────────────────────────────────────────────────────────────
@@ -2788,3 +2790,75 @@ class TestNoReceiveNeedsEthEvidence3150:
         assert scan.handles_eth
         patterns = [i.pattern for i in build_error_handling([scan])]
         assert any("no receive()" in p for p in patterns)
+
+
+class TestFunctionalCoreSplit3243:
+    def test_solidity_rules_run_on_text_without_touching_the_filesystem(self):
+        # The Q5/Q13-Q18/Q20 rules used to sit behind `path.read_text()`, so a
+        # detector could only be exercised by writing a .sol file to tmp_path —
+        # which is how a dead pattern can survive review unnoticed. The pure
+        # `scan_text` core takes source text directly. (#3243)
+        scan = scan_text(
+            """
+            function requestWithdraw(uint256 amount) external {}
+            function claimWithdrawal(uint256 id) external {}
+            uint256 public quorum = totalSupply();
+            """,
+            "src/Vault.sol",
+        )
+        assert scan.path == "src/Vault.sol"
+        assert len(scan.async_withdrawal) >= 1
+        assert scan.gov_quorum_totalsupply
+        assert scan.line_count > 1
+
+    def test_rust_rules_run_on_text_without_touching_the_filesystem(self):
+        # Same split for the Soroban scanner: the Rust rules (including the
+        # #[cfg(test)] stripping) are reachable from a string. (#3243)
+        scan = scan_rs_text(
+            """
+            pub fn set_paused(e: Env, p: bool) {}
+            #[cfg(test)]
+            mod test { fn helper() { env.invoke_contract(&id, &sym, args); } }
+            """,
+            "src/lib.rs",
+        )
+        assert scan.path == "src/lib.rs"
+        assert scan.has_pause
+        # The invoke sits inside the stripped test module, so it is not counted.
+        assert scan.external_calls == 0
+
+    def test_pure_core_matches_the_file_shell(self, tmp_path):
+        # The shell must be a pure read-and-delegate: scanning a file and
+        # scanning its text produce the same _FileScan apart from nothing. (#3243)
+        source = """
+            function lzReceive(uint16 srcChainId, bytes calldata payload) external {}
+            function claimWithdrawal(uint256 id) external {}
+        """
+        f = _write_sol(tmp_path, "Bridge.sol", source)
+        assert _scan_file(f, "src/Bridge.sol") == scan_text(source, "src/Bridge.sol")
+
+    def test_unreadable_file_still_degrades_to_an_empty_scan(self, tmp_path):
+        # Graceful degradation survives the split: a file that cannot be read
+        # contributes an empty scan rather than raising out of the phase. (#3243)
+        missing = tmp_path / "src" / "Gone.sol"
+        scan = _scan_file(missing, "src/Gone.sol")
+        assert scan == _FileScan(path="src/Gone.sol")
+        assert scan.line_count == 0
+
+
+class TestFileScanMutableBuilderMarker3240:
+    def test_filescan_is_marked_as_a_mutable_builder(self):
+        # _FileScan is assembled field-by-field across ~120 assignments, so it
+        # is a builder and not a frozen value object — AGENTS.md (#2046)
+        # requires the `# mutable builder:` marker so a reader can tell the
+        # mutability was a decision rather than an oversight. (#3240)
+        import inspect
+
+        from audit_core.phases.p1_fingerprinting import fingerprinting_questions as fq
+
+        src = inspect.getsource(fq)
+        head = src.split("class _FileScan:")[0]
+        decl = head.rsplit("@dataclass", 1)[0]
+        assert "# mutable builder:" in decl.rsplit("\n\n", 1)[-1]
+        # It must stay mutable — freezing it would break the accumulator.
+        assert not fq._FileScan.__dataclass_params__.frozen

@@ -85,6 +85,23 @@ class IntervalDomain:
         hi = old.hi if new.hi <= old.hi else self.max
         return Interval(lo, hi)
 
+    def narrow(self, old: Interval, new: Interval) -> Interval:
+        """Recover precision a widening threw away, without losing soundness.
+
+        The descending companion of :meth:`widen` (#3090). A bound `widen`
+        pushed to an extreme (0 / ``max``) may be pulled back to the value the
+        next iterate computed; a bound it left alone must stay put, because only
+        the extrapolated ones are known to be imprecise rather than real. This
+        never moves a bound outward, so the result is still a post-fixpoint.
+        """
+        if old.is_empty:
+            return new
+        if new.is_empty:
+            return old
+        lo = new.lo if old.lo == 0 else old.lo
+        hi = new.hi if old.hi == self.max else old.hi
+        return Interval(lo, hi) if lo <= hi else self.bottom()
+
     def const(self, value: int) -> Interval:
         return Interval(value, value)
 

@@ -812,11 +812,26 @@ def update_untested_invariants(
     items = raw_items if isinstance(raw_items, list) else []
     tested_lower = {p.strip().lower() for p in tested_properties}
 
+    def _is_tested(it: dict) -> bool:
+        """Did Phase 5 decide this invariant?
+
+        Phase 4's sole producer (``manual_findings.add_untested_invariant``)
+        writes the invariant *text* into ``description`` — ``UntestedInvariant``
+        has no ``property`` field at all — so the old
+        ``property or id`` discriminator fell through to the synthetic
+        ``UI-00N`` id, a string a set of tested property names can never
+        contain. Every Phase-4-recorded invariant therefore survived in
+        untested-invariants.json even after Phase 5 proved it, and the report
+        overstated how much was left unchecked. Match the invariant text from
+        *either* producer key, and keep ``id`` as its own explicit-id match
+        rather than a text fallback. (#2411)
+        """
+        text = str(it.get("property") or it.get("description") or "").strip().lower()
+        iid = str(it.get("id") or "").strip().lower()
+        return (bool(text) and text in tested_lower) or (bool(iid) and iid in tested_lower)
+
     # Remove invariants that were tested
-    remaining = [
-        it for it in items
-        if isinstance(it, dict) and (it.get("property", "") or it.get("id", "")).strip().lower() not in tested_lower
-    ]
+    remaining = [it for it in items if isinstance(it, dict) and not _is_tested(it)]
 
     # Proven properties used to be appended to `invariants` itself, so a
     # consumer counting `len(untested["invariants"])` — the natural reading of

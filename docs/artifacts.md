@@ -344,6 +344,12 @@ Concrete, checkable protocol properties, bucketed by domain.
 | `lifecycle` | `list[InvariantEntry]` | State-machine properties |
 | `economic` | `list[InvariantEntry]` | Incentive/economic properties |
 
+Each `InvariantEntry` is `id` / `description` / `category` / `related`, plus `expression`
+(+ `expressionLang`) when the property is machine-checkable and `confidence` / `source`
+for provenance. There is **no** `stated`/`inferred`/`broken`/`untested` status field —
+whether a test exercises an invariant is recorded in p4's
+[`untested-invariants.json`](#finding-recorder-artifacts) (#2542).
+
 ### `adversary-hypotheses.json` — `AdversaryHypotheses`
 Ranked adversary-strategy hypotheses (collusion / sybil / principal-agent lenses).
 
@@ -352,6 +358,18 @@ Ranked adversary-strategy hypotheses (collusion / sybil / principal-agent lenses
 | `status` | `str` | Run status |
 | `lensesEvaluated` / `topK` | `int` | Coverage/ranking |
 | `hypotheses` | `list[AdversaryHypothesis]` | Candidate strategies |
+
+### `expected-policies.json` — `ExpectedPolicies`
+The *intended* policy reconstructed from NatSpec / docs / `TODO` comments into checkable
+expectations (#1979) — what p4's spec-conformance lane diffs the code against, and what
+lets a deliberate sink (burn, donation) be recognised instead of reported. Value-affecting
+policies are ordered first.
+
+| Field | Type | Notes |
+|---|---|---|
+| `status` | `str` | Run status |
+| `policyCount` / `valueAffectingCount` | `int` | Totals; the second is the p4-priority subset |
+| `policies` | `list[ExpectedPolicy]` | `id`, `source` (`natspec`/`doc`/`comment-todo`), `locus`, `function`, `statement`, `category`, `valueAffecting`, `checkHint` |
 
 ### `checklist.json`
 Protocol-specific historical-findings checklist (produced by `checklist`; no dedicated
@@ -367,6 +385,8 @@ top-level `_Artefact` class — see [phases](phases.md)).
 | `config-interactions.json` | `ConfigInteractionReport` | `surfaces`, `nodes`/`edges`, `resolutionTraces`, `suspiciousTransitions` |
 | `oapp-integration-misuse.json` | `OAppIntegrationReport` | `surfaces`, `scenarios`, `hostileProfiles`, `assumptions` |
 | `assumption-liveness.json` | `AssumptionLivenessReport` | `ledger` (`AssumptionLedgerRow`), `scenarios`, `riskSummary` |
+| `message-catalog.json` | `MessageCatalog` | `edges` (`MessageEdge`: `srcContract`/`srcFunction` → `payloadShape` → `dstContract`/`dstHandler`, with `ordered`/`replayProtected`/`peerAuthenticated`/`failable`), `sendSites`, `receiveSites`, `crossInstanceSends` (#1977) |
+| `cross-instance-invariants.json` | `CrossInstanceInvariants` | `invariants` (`CrossInstanceInvariant`: `family` conservation/valuation/ordering/round-trip/liveness, `expression`, `scope`, `relatedMessages`, `tested`), `instanceCount` — built from `message-catalog.json` + `deployment-set.json` (#1977) |
 | `state-machine-analysis.json` | `StateMachineReport` | `machines`, `risks`, `diagrams`, enum/transition tallies |
 | `scenario-harnesses.json` | `ScenarioHarnessReport` | `scenarios` (`HarnessScenario`), `validationErrors`, `summary` |
 
@@ -486,6 +506,19 @@ rather than as a standalone file.
 | `callbackHazards` | `list[CallbackAccountingHazard]` | Callback accounting risk |
 | `feePropagationRisks` / `roundingPropagationRisks` / `crossChainMessageRisks` | `list[str]` | Propagation hazards |
 | `suspiciousFlows` | `int` | Flagged count |
+
+### `surface-sweep.json` — `SurfaceSweep`
+The review-completeness map: every downstream consequence of each attacker-controlled
+or privileged entrypoint, so a single flagship finding doesn't leave the rest of an
+entrypoint's reachable effects unreviewed.
+
+| Field | Type | Notes |
+|---|---|---|
+| `status` | `str` | `run`, or the degraded state when no entrypoints could be parsed |
+| `entrypointCount` | `int` | External/public entrypoints swept |
+| `multiConsequenceCount` | `int` | Entrypoints with >1 distinct consequence — review all of them |
+| `entrypoints` | `list[EntrypointSweep]` | Per-entrypoint `consequences`, `attackerControlled`/`privileged` flags, `file:line` |
+| `notes` | `str` | Sweep narrative / coverage caveats |
 
 ### Lane-review artifacts
 

@@ -13,8 +13,13 @@ in ``graph_analysis.py``: their numeric / ordered / path outputs are not
 Datalog-expressible, and transitive closure over a large call graph is O(V^2)
 where the hand-rolled versions are O(V+E) (there is a 3000-node SCC stress test).
 The ADR (``docs/adr-001-datalog-engine.md``) scopes the pure-Python engine to
-tiny fact volumes. These helpers are equivalence-tested against the hand-rolled
-algorithms on small fixtures, so the rule is provably the same relation.
+tiny fact volumes. ``reachable``/``in_cycle`` are equivalence-tested against the
+hand-rolled ``bfs_reachable``/``tarjan_scc``, so the rule is provably the same
+relation. ``diamond`` has no hand-rolled twin left — ``find_diamonds`` *is* this
+module — so the docstring's blanket "equivalence-tested against the hand-rolled
+algorithms" was false for it, and the one test that related the two read
+``g(x) == g(x)``. It is now diffed against an independent brute-force
+ancestor-set oracle on random DAGs instead. (#3063)
 
 The one consumer folded onto the rules is :func:`find_diamonds` — inheritance
 lattices are tiny and its shared-ancestor join *is* a Datalog rule; see
@@ -224,6 +229,44 @@ def _parents_of(adj: dict[str, list[str]]) -> dict[str, list[str]]:
     return parents
 
 
+def _minimal_shared_ancestors(
+    pairs: list[tuple[str, str]], up: dict[str, set[str]]
+) -> list[tuple[str, str]]:
+    """Keep only each descendant's *most-derived* shared ancestors. (#3064)
+
+    The ``diamond`` rule is a plain join, so it emits one row per common ancestor
+    of a parent pair — including every ancestor a nearer one already implies. On
+    a stock OpenZeppelin-upgradeable contract (``MyToken is Initializable,
+    ERC20Upgradeable, OwnableUpgradeable``) that is two rows for ``MyToken``:
+    ``ContextUpgradeable`` and ``Initializable``, which is merely an ancestor of
+    ``ContextUpgradeable``. ``_xref_diamond_upgrade`` turns each row into its own
+    ``riskLevel="high"`` entry with no per-contract dedup, so one benign
+    linearisation shape inflated ``summary.highCount`` — and a generated false
+    alarm costs an auditor as much as a missed bug.
+
+    ``A`` is dropped only when another reported ancestor ``A'`` of the *same*
+    descendant is *strictly* more derived (``A in up[A']`` and ``A' not in
+    up[A]``). The strictness matters on a malformed cyclic graph, where two
+    mutually reachable ancestors imply each other: neither dominates, so both
+    survive rather than the diamond vanishing entirely.
+    """
+    by_descendant: dict[str, list[str]] = {}
+    for desc, ancestor in pairs:
+        by_descendant.setdefault(desc, []).append(ancestor)
+    kept: set[tuple[str, str]] = set()
+    for desc, ancestors in by_descendant.items():
+        for ancestor in ancestors:
+            dominated = any(
+                other != ancestor
+                and ancestor in up.get(other, set())
+                and other not in up.get(ancestor, set())
+                for other in ancestors
+            )
+            if not dominated:
+                kept.add((desc, ancestor))
+    return sorted(kept)
+
+
 def _path_up(parents: dict[str, list[str]], start: str, target: str) -> list[str]:
     """A shortest reversed-edge path ``[start, …, target]`` (or ``[]`` if none)."""
     if start == target:
@@ -251,10 +294,17 @@ def find_diamonds_datalog(
     are diamonds) comes from the rule's shared-ancestor join; the paths are one
     representative ``descendant → parent → … → ancestor`` per qualifying parent
     branch, so every diamond carries its ≥2 witnessing paths.
+
+    The raw relation is reduced to each descendant's most-derived shared
+    ancestors first (:func:`_minimal_shared_ancestors`) — reporting an apex twice
+    because the nearer ancestor's own ancestor also joins is duplicate signal,
+    not a second finding. ``diamond_pairs`` stays the faithful rule relation so
+    the declarative definition remains the equivalence reference. (#3064)
     """
     parents = _parents_of(adj)
     out: list[tuple[str, str, list[list[str]]]] = []
-    for desc, ancestor in diamond_pairs(adj):
+    for desc, ancestor in _minimal_shared_ancestors(diamond_pairs(adj),
+                                                    _up_sets(adj)):
         paths: list[list[str]] = []
         for parent in parents.get(desc, []):
             up = _path_up(parents, parent, ancestor)

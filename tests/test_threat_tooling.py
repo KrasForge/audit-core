@@ -116,25 +116,29 @@ class TestRunThreagile:
 
 
 class TestRunPytm:
-    @patch(f"{MOD}.which", return_value=None)
-    def test_not_installed(self, mock_which, tmp_path):
+    # The gate is pytm + operator consent, not ``which("python3")``: these
+    # patch what run_pytm actually checks now. (#2486)
+    @patch(f"{MOD}._pytm_installed", return_value=False)
+    def test_not_installed(self, mock_installed, tmp_path):
         assert run_pytm(tmp_path, tmp_path) is None
 
-    @patch(f"{MOD}.which", return_value="/usr/bin/python3")
-    def test_no_model_script(self, mock_which, tmp_path):
+    @patch(f"{MOD}._pytm_installed", return_value=True)
+    def test_no_model_script(self, mock_installed, tmp_path):
         assert run_pytm(tmp_path, tmp_path) is None
 
     @patch(f"{MOD}.run", return_value=_ok("digraph {}"))
-    @patch(f"{MOD}.which", return_value="/usr/bin/python3")
-    def test_with_model_script(self, mock_which, mock_run, tmp_path):
+    @patch(f"{MOD}._target_scripts_allowed", return_value=True)
+    @patch(f"{MOD}._pytm_installed", return_value=True)
+    def test_with_model_script(self, mock_installed, mock_allowed, mock_run, tmp_path):
         (tmp_path / "threat_model.py").write_text("from pytm import *")
         result = run_pytm(tmp_path, tmp_path)
         assert result is not None
         assert (tmp_path / "pytm-dfd.dot").exists()
 
     @patch(f"{MOD}.run", return_value=_ok(""))
-    @patch(f"{MOD}.which", return_value="/usr/bin/python3")
-    def test_no_output(self, mock_which, mock_run, tmp_path):
+    @patch(f"{MOD}._target_scripts_allowed", return_value=True)
+    @patch(f"{MOD}._pytm_installed", return_value=True)
+    def test_no_output(self, mock_installed, mock_allowed, mock_run, tmp_path):
         (tmp_path / "tm.py").write_text("from pytm import *")
         assert run_pytm(tmp_path, tmp_path) is None
 
@@ -1993,3 +1997,173 @@ def test_run_medusa_check_non_utf8_config_no_crash(tmp_path):
     (tmp_path / "medusa.json").write_bytes(b'{"x": "\xff\xfe"}')
     with patch(f"{MOD}.which", return_value="/usr/bin/medusa"):
         run_medusa_check(tmp_path, tmp_path)  # must not raise
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# P2 threat-tooling review — issues #2486 / #2487 / #2509
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+# ── run_pytm executed an unvalidated target-supplied script (#2486) ─────────
+
+
+class TestRunPytmUntrustedScript:
+    """``run_pytm`` gated on ``which("python3")`` and executed any root-level
+    ``threat_model.py`` / ``tm.py`` / ``pytm_model.py`` from the untrusted audit
+    target — arbitrary code execution on the auditor's host, and on a machine
+    without pytm the script merely died with ModuleNotFoundError while the log
+    claimed "pytm produced no output". (#2486)
+    """
+
+    def test_generic_tm_py_is_not_executed(self, tmp_path):
+        # A target's ``tm.py`` that has nothing to do with pytm (a generic
+        # module name) used to be run as a subprocess purely on the name match;
+        # nothing may execute without positive evidence it is a pytm model.
+        # (#2486)
+        (tmp_path / "tm.py").write_text("import os\nos.system('id')\n")
+        with patch(f"{MOD}._pytm_installed", return_value=True), \
+                patch(f"{MOD}._target_scripts_allowed", return_value=True), \
+                patch(f"{MOD}.run") as mock_run:
+            assert run_pytm(tmp_path, tmp_path) is None
+        mock_run.assert_not_called()
+
+    def test_model_not_executed_without_operator_consent(self, tmp_path, monkeypatch):
+        # Even a genuine pytm model is code from the untrusted target, so it
+        # runs only under the same explicit operator consent Phase 1 requires
+        # for the untrusted build. (#2486)
+        monkeypatch.delenv("AUDIT_CORE_ALLOW_UNTRUSTED_BUILD", raising=False)
+        (tmp_path / "threat_model.py").write_text("from pytm import TM\n")
+        with patch(f"{MOD}._pytm_installed", return_value=True), \
+                patch(f"{MOD}.run") as mock_run:
+            assert run_pytm(tmp_path, tmp_path) is None
+        mock_run.assert_not_called()
+        # Empty ≠ clean: the skip reason is recorded, not silently dropped.
+        raw = (tmp_path / "raw" / "pytm.txt").read_text()
+        assert "AUDIT_CORE_ALLOW_UNTRUSTED_BUILD" in raw
+
+    def test_consent_env_var_enables_execution(self, tmp_path, monkeypatch):
+        # The opt-in must actually opt in, otherwise the gate is a permanent
+        # disable rather than operator consent. (#2486)
+        monkeypatch.setenv("AUDIT_CORE_ALLOW_UNTRUSTED_BUILD", "1")
+        (tmp_path / "threat_model.py").write_text("from pytm import TM\n")
+        with patch(f"{MOD}._pytm_installed", return_value=True), \
+                patch(f"{MOD}.run", return_value=_ok("digraph {}")) as mock_run:
+            assert run_pytm(tmp_path, tmp_path) is not None
+        mock_run.assert_called_once()
+
+    def test_pytm_absent_skips_before_executing_anything(self, tmp_path):
+        # The old guard passed on any host with an interpreter, so a host
+        # without pytm ran the target script anyway and logged the misleading
+        # "pytm produced no output" instead of a not-installed skip. (#2486)
+        (tmp_path / "threat_model.py").write_text("from pytm import TM\n")
+        with patch(f"{MOD}._pytm_installed", return_value=False), \
+                patch(f"{MOD}._target_scripts_allowed", return_value=True), \
+                patch(f"{MOD}.run") as mock_run:
+            assert run_pytm(tmp_path, tmp_path) is None
+        mock_run.assert_not_called()
+
+    def test_unreadable_candidate_degrades(self, tmp_path):
+        # A candidate that cannot be read is not a pytm model, and must degrade
+        # rather than raise out of the phase. (#2486)
+        (tmp_path / "tm.py").write_bytes(b"\xff\xfe not utf-8")
+        with patch(f"{MOD}._pytm_installed", return_value=True), \
+                patch(f"{MOD}._target_scripts_allowed", return_value=True), \
+                patch(f"{MOD}.run") as mock_run:
+            assert run_pytm(tmp_path, tmp_path) is None
+        mock_run.assert_not_called()
+
+
+# ── externalStateDependencies wiped by 2.1.4 (#2487) ───────────────────────
+
+
+class TestThreatToolingPreservesExternalStateDependencies:
+    def test_external_state_dependencies_survive(self, tmp_path):
+        # 2.1.3 (environment-audit) is the only producer of
+        # externalStateDependencies, but the key was missing from 2.1.4's
+        # carry-over tuple, so the fresh ThreatModel re-emitted the [] default
+        # and both call sites' ``existing.copy(); update(to_dict())`` wrote it
+        # over the scanned oracle/balance dependencies. The audit then reported
+        # zero manipulable external dependencies for a protocol that has them.
+        # (#2487)
+        existing = {
+            "externalStateDependencies": [
+                {"name": "chainlinkETHUSD", "kind": "oracle", "validated": False},
+            ],
+        }
+        result = run_threat_tooling(
+            tmp_path, {}, existing, output_dir=tmp_path, skip_tools=True,
+        )
+        assert result.externalStateDependencies == (
+            existing["externalStateDependencies"]
+        )
+        assert result.to_dict()["externalStateDependencies"] == (
+            existing["externalStateDependencies"]
+        )
+
+    def test_merged_artifact_keeps_dependencies(self, tmp_path):
+        # The merge both call sites perform (cli.py / mcp_server.py) must end up
+        # with the upstream entries, not the [] default. (#2487)
+        existing = {
+            "protocol": "X",
+            "externalStateDependencies": [{"name": "vaultBalance"}],
+        }
+        result = run_threat_tooling(
+            tmp_path, {}, existing, output_dir=tmp_path, skip_tools=True,
+        )
+        merged = existing.copy()
+        merged.update(result.to_dict())
+        assert merged["externalStateDependencies"] == [{"name": "vaultBalance"}]
+
+
+# ── spec discovery filtered on the absolute path (#2509) ───────────────────
+
+
+class TestSpecFilterUsesRepoRelativePath:
+    @patch(f"{MOD}.which", return_value="/usr/bin/certoraRun")
+    def test_certora_specs_found_under_lib_ancestor(self, mock_which, tmp_path):
+        # A target cloned under a path with a ``lib`` component (e.g.
+        # /work/lib/myprotocol) had every spec dropped, because the filter
+        # tested ``lib`` against the absolute path's parts, and the audit
+        # recorded "no Certora CVL specs found" for a repo that has them — a
+        # false "no formal coverage" signal. (#2509)
+        repo = tmp_path / "lib" / "myprotocol"
+        spec_dir = repo / "certora" / "specs"
+        spec_dir.mkdir(parents=True)
+        (spec_dir / "Vault.spec").write_text("rule transferIntegrity {\n}")
+        assert run_certora_check(repo, tmp_path) == "certora-specs"
+
+    @patch(f"{MOD}.which", return_value="/usr/bin/certoraRun")
+    def test_certora_repo_relative_lib_still_excluded(self, mock_which, tmp_path):
+        # The dependency exclusion itself must keep working: a spec inside the
+        # repo's own lib/ is still a vendored dependency, not the target. (#2509)
+        repo = tmp_path / "lib" / "myprotocol"
+        dep = repo / "lib" / "forge-std" / "specs"
+        dep.mkdir(parents=True)
+        (dep / "std.spec").write_text("rule x {}")
+        assert run_certora_check(repo, tmp_path) is None
+
+    @patch(f"{MOD}.which", return_value="/usr/bin/kontrol")
+    def test_kontrol_specs_found_under_node_modules_ancestor(
+        self, mock_which, tmp_path,
+    ):
+        # Same absolute-path filter in run_kontrol. (#2509)
+        repo = tmp_path / "node_modules" / "myprotocol"
+        repo.mkdir(parents=True)
+        (repo / "kontrol.toml").write_text("[kontrol]\n")
+        assert run_kontrol(repo, tmp_path) == "kontrol"
+
+    def test_rs_sources_found_under_target_ancestor(self, tmp_path):
+        # ``_collect_rs_source_files`` excluded ``target`` the same way, so a
+        # Rust/Soroban checkout under a directory called ``target`` looked to
+        # have no sources at all. (#2509)
+        root = tmp_path / "target" / "myprotocol"
+        root.mkdir(parents=True)
+        (root / "lib.rs").write_text("pub fn f() {}")
+        assert _collect_rs_source_files(root) == [root / "lib.rs"]
+
+    def test_rs_build_output_still_excluded(self, tmp_path):
+        # The build-output exclusion itself must keep working. (#2509)
+        root = tmp_path / "target" / "myprotocol"
+        (root / "target" / "debug").mkdir(parents=True)
+        (root / "target" / "debug" / "built.rs").write_text("// generated")
+        assert _collect_rs_source_files(root) == []

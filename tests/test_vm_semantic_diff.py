@@ -642,3 +642,115 @@ def test_render_vm_semantic_diff_uses_real_mismatch_fields():
     md = render("vm-semantic-diff.json", data)
     assert "checked-256" in md and "wrapping-64" in md
     assert "overflow semantics differ" in md and "7.5" in md
+
+
+# ── Registered-extension categories (#2536) ──────────────────────────
+
+
+def test_comparator_registered_outside_builtin_categories_runs():
+    # register_comparator accepted any category name but the diff only walked
+    # the hard-coded 11-element _CATEGORIES list, so a comparator registered
+    # for e.g. "precompiles" was never invoked and the caller got a clean,
+    # apparently successful report that silently omitted their extension. (#2536)
+    from audit_core.phases.p2_threat_modeling.vm_semantic_diff import _COMPARATORS
+
+    calls: list[str] = []
+
+    def precompile_comparator(src, dst, cat, idx):
+        calls.append(cat)
+        return [SemanticMismatch(
+            category=cat,
+            sourceEnv=f"{src.chain}: ecrecover/modexp precompiles",
+            destEnv=f"{dst.chain}: no equivalent precompile",
+            difference="precompile availability differs",
+            riskScore=0.9,
+        )]
+
+    register_comparator("precompiles", precompile_comparator)
+    try:
+        report = build_vm_semantic_diff_from_names("evm", "solana")
+    finally:
+        _COMPARATORS.pop("precompiles", None)
+
+    assert calls == ["precompiles"]
+    cats = [m.category for m in report.mismatches]
+    assert "precompiles" in cats
+
+
+def test_registered_extension_category_flows_into_invariants_and_harnesses():
+    # A mismatch from an extension comparator must reach the downstream
+    # artefacts (invariants/harnesses/risk summary) like a built-in one does,
+    # not just the mismatch list. (#2536)
+    from audit_core.phases.p2_threat_modeling.vm_semantic_diff import _COMPARATORS
+
+    def opcode_comparator(src, dst, cat, idx):
+        return [SemanticMismatch(
+            category=cat,
+            difference="opcode availability differs",
+            invariants=["Verify every opcode used exists on dest"],
+            testIdeas=["Replay each opcode on dest"],
+            riskScore=0.9,
+        )]
+
+    register_comparator("opcodes", opcode_comparator)
+    try:
+        src = ChainSemanticProfile(chain="A")
+        dst = ChainSemanticProfile(chain="B")
+        report = build_vm_semantic_diff(VmSemanticDiffInput(source=src, dest=dst))
+    finally:
+        _COMPARATORS.pop("opcodes", None)
+
+    assert [m.category for m in report.mismatches] == ["opcodes"]
+    assert [i.category for i in report.suggestedInvariants] == ["opcodes"]
+    assert len(report.suggestedHarnesses) == 1
+    assert "HIGH" in report.riskSummary
+
+
+def test_diff_categories_are_deterministic_and_builtins_first():
+    # Extension categories must not perturb the built-in category order (the
+    # sequential VM-DIFF ids depend on it) and must not depend on registration
+    # order. (#2536)
+    from audit_core.phases.p2_threat_modeling.vm_semantic_diff import (
+        _COMPARATORS,
+        _diff_categories,
+    )
+
+    def noop(src, dst, cat, idx):
+        return []
+
+    register_comparator("zz-late", noop)
+    register_comparator("aa-early", noop)
+    try:
+        cats = _diff_categories()
+    finally:
+        _COMPARATORS.pop("zz-late", None)
+        _COMPARATORS.pop("aa-early", None)
+
+    assert cats[:len(_CATEGORIES)] == _CATEGORIES
+    assert cats[len(_CATEGORIES):] == ["aa-early", "zz-late"]
+
+
+# ── Soroban upgrade mechanism (#2555) ────────────────────────────────
+
+
+def test_soroban_profile_names_the_real_upgrade_mechanism():
+    # The Soroban profile claimed upgrades go through a "set_upgrade flag",
+    # which does not exist; an auditor reading the vm-diff artefact hunts a
+    # nonexistent flag instead of the update_current_contract_wasm call site
+    # and its require_auth guard. (#2555)
+    p = get_framework_profile("soroban")
+    assert p is not None
+    assert "set_upgrade" not in p.upgradeModel
+    assert "update_current_contract_wasm" in p.upgradeModel
+    assert "require_auth" in p.upgradeModel
+
+
+def test_soroban_upgrade_model_matches_pack_detector_pattern():
+    # Consistency guard: the mechanism named in the vm-diff profile must be the
+    # one the Soroban pack detector actually greps for, so the threat model and
+    # the detectors point an auditor at the same call site. (#2555)
+    from audit_core.soroban.checks.upgrade_authority import _UPGRADE
+
+    p = get_framework_profile("soroban")
+    assert p is not None
+    assert _UPGRADE.search(p.upgradeModel) is not None

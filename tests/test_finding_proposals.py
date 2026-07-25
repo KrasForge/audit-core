@@ -320,3 +320,87 @@ def test_apply_migrates_legacy_applied_json_without_runs_key(tmp_path):
     assert len(trail["runs"]) == 2  # migrated legacy run + current run
     assert trail["runs"][0]["notes"] == "legacy run written before the runs[] upgrade"
     assert trail["runs"][1]["notes"] == trail["notes"]  # current run mirrors top-level
+
+
+# ── #2367: per-proposal content check (list / wrapped sentinels) ─────────────
+
+def test_apply_skips_wrapped_and_listed_nothing_found_sentinels(tmp_path):
+    # The sentinel guard lived only in _normalise_proposals' lone-bare-dict
+    # branch, so a "lane clean, nothing found" row arriving inside a list — the
+    # MCP tool's declared parameter type — or under a {"proposals": [...]}
+    # wrapper was materialised as a blank status="proposed" finding the auditor
+    # then has to triage. (#2367)
+    res = apply_finding_proposals(
+        {"proposals": [{"lane": "4.1", "notes": "lane clean, nothing found"}]},
+        output_dir=tmp_path)
+    assert res["addedCount"] == 0
+    res2 = apply_finding_proposals(
+        [{"lane": "4.2", "notes": "also clean"}], output_dir=tmp_path)
+    assert res2["addedCount"] == 0
+    findings = json.loads((tmp_path / "findings.json").read_text())["findings"]
+    assert findings == []
+    # The skip is recorded with a reason, not silently dropped.
+    assert res2["skipped"][0]["reason"] == (
+        "proposal has neither a title nor a description")
+
+
+def test_apply_blank_proposal_does_not_reaccumulate(tmp_path):
+    # _match_proposal_index needs a non-empty title or description to match, so
+    # blank findings never deduped: re-applying the same sentinel appended a new
+    # F-00N row on every run. (#2367)
+    for _ in range(3):
+        apply_finding_proposals(
+            [{"lane": "4.2", "notes": "also clean"}], output_dir=tmp_path)
+    findings = json.loads((tmp_path / "findings.json").read_text())["findings"]
+    assert findings == []
+
+
+def test_apply_skips_contentless_suspicious_site(tmp_path):
+    # A suspicious-site proposal with no file/function/reason points the auditor
+    # at nothing — it must be skipped with a reason, not recorded as a site. (#2367)
+    res = apply_finding_proposals(
+        [{"kind": "suspicious-site", "lane": "4.3", "severity": "Low"}],
+        output_dir=tmp_path)
+    assert res["addedCount"] == 0
+    assert res["sitesAdded"] == []
+    assert res["skipped"][0]["reason"] == (
+        "suspicious-site proposal has no file, function or reason")
+    assert not (tmp_path / "suspicious-sites.json").exists()
+
+
+def test_apply_null_title_and_description_is_not_content(tmp_path):
+    # An explicit null (not an absent key) is blank content — dict.get's default
+    # only covers an absent key, so a null title/description must still skip. (#2367)
+    res = apply_finding_proposals(
+        [{"title": None, "description": None, "file": "V.sol", "line": 42}],
+        output_dir=tmp_path)
+    assert res["addedCount"] == 0
+    findings = json.loads((tmp_path / "findings.json").read_text())["findings"]
+    assert findings == []
+
+
+def test_apply_keeps_real_proposals_alongside_sentinels(tmp_path):
+    # The content check must cost nothing to a real batch: a sentinel mixed in
+    # with genuine proposals drops only itself. (#2367)
+    res = apply_finding_proposals([
+        {"lane": "4.1", "notes": "clean"},
+        {"title": "reentrancy", "file": "V.sol", "line": 42, "description": "CEI"},
+        {"description": "only a description, still a claim", "file": "W.sol"},
+        {"kind": "suspicious-site", "file": "T.sol", "function": "transfer",
+         "reason": "fee-on-transfer"},
+    ], output_dir=tmp_path)
+    assert res["addedCount"] == 3  # 2 findings + 1 site
+    assert len(res["skipped"]) == 1
+    titles = [f["title"] for f in
+              json.loads((tmp_path / "findings.json").read_text())["findings"]]
+    assert titles == ["reentrancy", ""]
+
+
+def test_normalise_accepts_lone_suspicious_site_dict():
+    # The lone-bare-dict content signal was title/description only, so a single
+    # suspicious-site dict — which legitimately carries neither — was dropped as
+    # a sentinel. It is a locatable claim and must survive. (#2367)
+    site = {"kind": "suspicious-site", "file": "T.sol", "function": "transfer",
+            "reason": "fee-on-transfer not handled"}
+    assert _normalise_proposals(site) == [site]
+    assert _normalise_proposals({"kind": "suspicious-site", "lane": "4.3"}) == []

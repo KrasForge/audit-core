@@ -1071,3 +1071,23 @@ def test_real_modifier_captured_after_whennotpaused(tmp_path):
     )
     result = _scan_file(sol, "C.sol")
     assert ("setFeeRate", "onlyOwner") in result.guarded_functions
+
+
+def test_scan_accumulators_carry_mutable_builder_marker():
+    # AGENTS.md requires a genuinely-mutable accumulator to carry a
+    # `# mutable builder: <why>` marker so a reader can tell an intentional
+    # builder from a value object that was never migrated to frozen/slots —
+    # neither per-file control-plane accumulator had one, so a contributor
+    # could freeze them and break the accumulate-in-place scan. (#3226)
+    import inspect
+
+    from audit_core.phases.p1_fingerprinting.control_plane_scan import (
+        _FileScanResult,
+        _RsFileScanResult,
+    )
+
+    for cls in (_FileScanResult, _RsFileScanResult):
+        decorator_line = inspect.getsource(cls).splitlines()[0]
+        assert "# mutable builder:" in decorator_line, cls.__name__
+        # Still a plain (mutable) dataclass — the marker documents that choice.
+        assert not cls.__dataclass_params__.frozen

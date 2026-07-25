@@ -20,6 +20,7 @@ import os
 from dataclasses import asdict, fields
 from pathlib import Path
 
+from audit_core import lineage
 from audit_core.models import (
     Finding,
     ManualFindings,
@@ -83,6 +84,35 @@ def _load(path: Path) -> dict:
     return data
 
 
+def _load_rows(raw: dict, key: str, path: Path) -> list:
+    """Return ``raw[key]`` as a list of records, treating any other shape as
+    corruption.
+
+    :func:`_load`'s contract stopped at the *top level*, so a present-but-non-list
+    record collection slipped straight through to ``list(existing)`` in
+    :func:`_upsert_raw`: ``{"findings": null}`` raised a bare ``TypeError`` out of
+    the MCP tool with no backup taken, and a dict or a string was silently
+    shredded into its keys / characters and written back over the auditor's
+    records. Absent or ``null`` is the legitimate "nothing recorded yet" case and
+    degrades to ``[]``; anything else is corruption and routes through the same
+    back-up-and-refuse path as a bad top level. (#2372)
+    """
+    rows = raw.get(key)
+    if rows is None:
+        return []
+    if isinstance(rows, list):
+        return rows
+    try:
+        text = path.read_text()
+    except OSError:
+        # Unreadable on the re-read — back up the parsed form so the prior
+        # records are still recoverable rather than skipping the backup.
+        text = json.dumps(raw, indent=2)
+    raise _refuse_to_overwrite(
+        path, text, f"'{key}' is a {type(rows).__name__}, not an array",
+    )
+
+
 def _save(path: Path, data: dict) -> None:
     """Persist ``data`` atomically.
 
@@ -109,8 +139,8 @@ def _save(path: Path, data: dict) -> None:
             pass
 
 
-def _next_id(prefix: str, existing: list) -> str:
-    """Generate the next sequential ID like ``F-001``, ``S-001``.
+def _observed_max(prefix: str, existing: list) -> int:
+    """Highest numeric suffix among the ``prefix``-prefixed ids *currently present*.
 
     Tolerates a present-but-null ``id`` (``{"id": null}``) and non-dict entries in a
     malformed / hand-edited artifact rather than crashing on ``None.startswith``. (#1923)
@@ -125,7 +155,38 @@ def _next_id(prefix: str, existing: list) -> str:
                 max_n = max(max_n, int(eid[len(prefix):]))
             except ValueError:
                 pass
-    return f"{prefix}{max_n + 1:03d}"
+    return max_n
+
+
+def _seq_floor(raw: dict, key: str) -> int:
+    """The persisted "next sequence number to issue" high-water mark (#2428).
+
+    Hand-edited artifacts are the norm here, so an absent, null, boolean,
+    negative or non-integer value degrades to 1 (fall back to the observed ids)
+    rather than raising.
+    """
+    value = raw.get(key)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        return 1
+    return value
+
+
+def _bump_seq_floor(prefix: str, rows: list, floor: int) -> int:
+    """Carry the id high-water mark forward — never downward. (#2428)"""
+    return max(floor, _observed_max(prefix, rows) + 1)
+
+
+def _next_id(prefix: str, existing: list, floor: int = 1) -> str:
+    """Generate the next sequential ID like ``F-001``, ``S-001``.
+
+    ``floor`` is the persisted monotonic high-water mark (:func:`_seq_floor`).
+    Deriving the sequence number from the ids *currently present* alone meant
+    deleting the highest-numbered finding by hand made the next ``add_finding``
+    reissue that id — silently re-pointing any stale ``exploit-candidates.json`` /
+    ``triaged-findings.json`` / report reference at an unrelated bug instead of
+    leaving a detectably dangling reference. (#2428)
+    """
+    return f"{prefix}{max(_observed_max(prefix, existing) + 1, floor):03d}"
 
 
 def _match_index(existing: list, key_fields: tuple[str, ...], target: tuple) -> int | None:
@@ -226,22 +287,31 @@ def add_finding(
     """
     path = output_dir / "findings.json"
     raw = _load(path)
-    existing = raw.get("findings", [])
+    existing = _load_rows(raw, "findings", path)
+    floor = _seq_floor(raw, "nextFindingSeq")
 
-    # Idempotency: an explicit finding_id, or the same (file, line, title) site,
-    # updates the existing record in place instead of appending a duplicate.
+    # Idempotency: an explicit finding_id, or — only when no id was given — the
+    # same (file, line, title) site, updates the existing record in place instead
+    # of appending a duplicate.
     idx = _match_index(existing, ("id",), (finding_id,)) if finding_id else None
-    # Skip the site match when the (file, line, title) key is degenerate — two
-    # findings with no location/title both key to ("", 0, "") and the second would
-    # otherwise silently overwrite the first. (#1923)
-    if idx is None and (file or line or title):
+    # An explicit finding_id *is* the identity, so an id that matches nothing means
+    # "record this as a new finding under that id" and must not fall through to the
+    # site match. It used to: the site match found a pre-existing finding at the
+    # same (file, line, title) and `fid` preferred the caller's id, overlaying it
+    # onto that row — silently renaming the prior finding and orphaning every
+    # exploit-candidates.json `findingId` / p7 / p8 reference keyed to the old id.
+    # (#2430 / #2432)
+    # The site match is also skipped when its key is degenerate — two findings with
+    # no location/title both key to ("", 0, "") and the second would otherwise
+    # silently overwrite the first. (#1923)
+    if not finding_id and idx is None and (file or line or title):
         idx = _match_index(
             existing, ("file", "line", "title"), (file or "", line or 0, title or ""),
         )
     fid = (
         finding_id
         or (existing[idx].get("id") if idx is not None and isinstance(existing[idx], dict) else "")
-        or _next_id("F-", existing)
+        or _next_id("F-", existing, floor)
     )
     supplied = {
         "lane": lane,
@@ -265,7 +335,25 @@ def add_finding(
     rows = _upsert_raw(
         existing, _overlay(Finding, supplied, fid=fid, is_new=idx is None), idx,
     )
-    _save(path, {**raw, "findings": rows, "notes": raw.get("notes", "")})
+    if idx is None:
+        # The p4 "first surfaced" edge of the #1292 traceability trail. No
+        # producer ever wrote a lineage event, so `lineage_anomalies` could never
+        # fire and `finding_journey` had nothing to narrate — a finding dropped
+        # between p4 and p6 was indistinguishable from one that was never
+        # promoted. Only a *newly created* row records `detected`; a re-touch of
+        # an existing finding is not a new detection. (#2374)
+        lineage.append_event(
+            rows[-1], "p4_manual_review", "detected",
+            to_state=str(rows[-1].get("status") or ""),
+        )
+    _save(path, {
+        **raw,
+        "findings": rows,
+        "notes": raw.get("notes", ""),
+        # Monotonic id high-water mark, so a hand-deleted finding's id is retired
+        # rather than reissued to a different bug. (#2428)
+        "nextFindingSeq": _bump_seq_floor("F-", rows, floor),
+    })
     return ManualFindings(
         findings=_rows_to_models(rows, Finding), notes=raw.get("notes", ""),
     )
@@ -289,7 +377,7 @@ def add_suspicious_site(
     """
     path = output_dir / "suspicious-sites.json"
     raw = _load(path)
-    existing = raw.get("sites", [])
+    existing = _load_rows(raw, "sites", path)
 
     supplied = {
         "file": file, "function": function, "reason": reason, "lane": lane,
@@ -310,6 +398,40 @@ def add_suspicious_site(
     return SuspiciousSites(sites=_rows_to_models(rows, SuspiciousSite))
 
 
+def _record_promotion_on_finding(output_dir: Path, finding_id: str) -> None:
+    """Back-annotate the promoted finding's own lineage trail in ``findings.json``.
+
+    Both lenses over the #1292 trail — the QA lens
+    (:func:`~audit_core.lineage.lineage_anomalies`) and the report's
+    :func:`~audit_core.lineage.finding_journey` — read it off the *finding* row, so
+    recording the p4→p6 edge only on the candidate would leave both blind. The
+    trail rides along as an unknown key, which :func:`_upsert_raw` already
+    preserves across later re-touches.
+
+    Best-effort by design: the promotion's own artifact is the source of truth for
+    the candidate, so an absent / unreadable / corrupt findings.json degrades to
+    "no back-annotation" rather than failing the promotion (:func:`_load` still
+    backs the corrupt bytes up on its way out). (#2374)
+    """
+    if not finding_id:
+        return
+    path = output_dir / "findings.json"
+    try:
+        raw = _load(path)
+        existing = _load_rows(raw, "findings", path)
+    except (OSError, ValueError):
+        return
+    idx = _match_index(existing, ("id",), (finding_id,))
+    if idx is None:
+        return
+    rows = list(existing)
+    rows[idx] = lineage.append_event(
+        dict(rows[idx]), "p4_manual_review", "promoted",
+        to_state="exploit-candidate",
+    )
+    _save(path, {**raw, "findings": rows, "notes": raw.get("notes", "")})
+
+
 def promote_to_exploit_candidate(
     output_dir: Path,
     *,
@@ -326,7 +448,7 @@ def promote_to_exploit_candidate(
     """
     path = output_dir / "exploit-candidates.json"
     raw = _load(path)
-    existing = raw.get("candidates", [])
+    existing = _load_rows(raw, "candidates", path)
 
     supplied = {
         "findingId": findingId, "lane": lane, "title": title,
@@ -341,6 +463,14 @@ def promote_to_exploit_candidate(
     )
     overlay.pop("id", None)  # ReviewExploitCandidate keys on findingId
     rows = _upsert_raw(existing, overlay, idx)
+    if idx is None:
+        # The literal p4→p6 promotion edge of the #1292 trail, which no producer
+        # ever recorded. Written once, on the first promotion — a retry updates in
+        # place and must not append a duplicate event. (#2374)
+        lineage.append_event(
+            rows[-1], "p4_manual_review", "promoted", to_state="exploit-candidate",
+        )
+        _record_promotion_on_finding(output_dir, findingId)
     _save(path, {**raw, "candidates": rows})
     return ReviewExploitCandidates(
         candidates=_rows_to_models(rows, ReviewExploitCandidate),
@@ -361,12 +491,17 @@ def add_untested_invariant(
     """
     path = output_dir / "untested-invariants.json"
     raw = _load(path)
-    existing = raw.get("invariants", [])
+    existing = _load_rows(raw, "invariants", path)
+    floor = _seq_floor(raw, "nextInvariantSeq")
 
-    # Idempotency: an explicit invariant_id, or the same (description, category),
-    # updates in place instead of appending a duplicate. (#1084)
+    # Idempotency: an explicit invariant_id, or — only when no id was given — the
+    # same (description, category), updates in place instead of appending a
+    # duplicate. (#1084) An explicit id that matches nothing names a *new* record;
+    # falling through to the (description, category) match overlaid the caller's id
+    # onto a pre-existing invariant and silently renamed it, the same defect as in
+    # `add_finding`. (#2430 / #2432)
     idx = _match_index(existing, ("id",), (invariant_id,)) if invariant_id else None
-    if idx is None and (description or category):
+    if not invariant_id and idx is None and (description or category):
         idx = _match_index(
             existing, ("description", "category"),
             (description or "", category or ""),
@@ -374,7 +509,7 @@ def add_untested_invariant(
     iid = (
         invariant_id
         or (existing[idx].get("id") if idx is not None and isinstance(existing[idx], dict) else "")
-        or _next_id("UI-", existing)
+        or _next_id("UI-", existing, floor)
     )
     supplied = {"description": description, "category": category, "source": source}
     rows = _upsert_raw(
@@ -382,5 +517,10 @@ def add_untested_invariant(
         _overlay(UntestedInvariant, supplied, fid=iid, is_new=idx is None),
         idx,
     )
-    _save(path, {**raw, "invariants": rows})
+    _save(path, {
+        **raw,
+        "invariants": rows,
+        # Same monotonic id high-water mark as findings.json. (#2428)
+        "nextInvariantSeq": _bump_seq_floor("UI-", rows, floor),
+    })
     return UntestedInvariants(invariants=_rows_to_models(rows, UntestedInvariant))

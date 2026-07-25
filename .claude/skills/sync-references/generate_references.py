@@ -222,6 +222,30 @@ def collect_mcp():
     return tools, group_map, grouped
 
 
+def collect_p3_scan(group_map) -> dict:
+    """Phase-3's detector surface, from the live registry + ``scan_all``.
+
+    These four numbers are restated in prose right across README / CLAUDE.md /
+    docs / commands and none of them was pinned by a rule, so the detector count
+    drifted into five simultaneous values (58, ~58, 63, ~54, ~53) while the
+    registry held 66. (#2809)
+    """
+    scanners = {n for n, g in group_map.items() if g.startswith("p3-scan")}
+    gate = {n for n, g in group_map.items() if g in ("p3", "core")}
+    try:
+        from audit_core.phases.p3_automated_triage.scan_all import _PASSES
+    except Exception as exc:  # pragma: no cover - import guard
+        raise _IntrospectionError(
+            f"cannot import scan_all._PASSES ({exc!r}). Run with `PYTHONPATH=src`."
+        ) from exc
+    return {
+        "p3_scanners": len(scanners),
+        "p3_gate": len(gate),
+        "scan_all_passes": len(_PASSES),
+        "scan_all_modules": len({module for _, module, _ in _PASSES}),
+    }
+
+
 def render_mcp_extract(tools, grouped) -> str:
     lines = ["# MCP tool reference — generated extract", ""]
     lines.append(
@@ -319,6 +343,22 @@ def _drift_files() -> list[Path]:
     return [f for f in files if f.exists()]
 
 
+def _p3_drift_files() -> list[Path]:
+    """The p3 detector rules sweep wider than the headline-count rules.
+
+    `docs/phases/*.md` and `.claude/commands/*.md` were outside the sweep, so
+    `docs/phases/p3-automated-triage.md` and `.claude/commands/triage.md` carried
+    their own stale detector numbers (63 and ~53) while the top-level docs stated
+    three others. They stay out of :func:`_drift_files` because the numbers *they*
+    quote for tools are deliberately phase-local ("the p2 surface is 21 tools"),
+    which the global `N MCP tools` rules would misread as drift. (#2809)
+    """
+    files = _drift_files()
+    files += sorted((_REPO_ROOT / "docs" / "phases").glob("*.md"))
+    files += sorted((_REPO_ROOT / ".claude" / "commands").glob("*.md"))
+    return [f for f in files if f.exists()]
+
+
 def run_drift_check(counts: dict) -> list[str]:
     """Scan headline-count phrases across the docs; return human-readable lines.
 
@@ -330,6 +370,10 @@ def run_drift_check(counts: dict) -> list[str]:
     pack_only = counts["pack_only"]
     mcp = counts["mcp_tools"]
     arte = counts["artefacts"]
+    scanners = counts["p3_scanners"]
+    p3_gate = counts["p3_gate"]
+    passes = counts["scan_all_passes"]
+    modules = counts["scan_all_modules"]
 
     rules: list[tuple[str, set[int], str]] = [
         (r"(\d+)\s+CLI subcommands", {core}, "'N CLI subcommands'"),
@@ -354,24 +398,59 @@ def run_drift_check(counts: dict) -> list[str]:
         (r"(\d+)\s+top-level\s+`_Artefact`", {arte}, "'N top-level `_Artefact`'"),
         (r"(\d+)\s+`_Artefact`\s+classes", {arte}, "'N `_Artefact` classes'"),
     ]
-    compiled = [(re.compile(pat), allowed, label) for pat, allowed, label in rules]
+    # Phase 3's detector surface. Nothing pinned it, so "N source-level
+    # detectors" said 58 in the README, ~58 in tool-surface.md, 63 in the MCP
+    # reference, ~54 in detectors.md and ~53 in /triage — all at once, against a
+    # live 66. An agent sizing the phase off any of them under-runs the
+    # completeness contract, so every phrasing gets a rule. (#2809)
+    p3_rules: list[tuple[str, set[int], str]] = [
+        (r"(\d+)\s+(?:always-on\s+|curated\s+)*source-level", {scanners},
+         "'N source-level …' (p3 detectors)"),
+        (r"(\d+)\s+individual\s+(?:`\*_scan`\s+detectors|scanners)", {scanners},
+         "'N individual scanners'"),
+        # `(?<!\w)` so "p3 scanner sub-groups" isn't read as "3 scanners".
+        (r"(?<!\w)(\d+)\s+scanners?\b", {scanners}, "'N scanners'"),
+        (r"(\d+)\s+scanner handles", {scanners}, "'N scanner handles'"),
+        (r"(\d+)\s+Phase-3\s+`\*_scan`", {scanners}, "'N Phase-3 `*_scan`'"),
+        (r"(\d+)\s+`\*_scan`\s+(?:producers|passes)", {scanners},
+         "'N `*_scan` producers/passes'"),
+        (r"scanner sub-groups \((\d+)\)", {scanners}, "'scanner sub-groups (N)'"),
+        # `set_phase("p3")` leaves the p3 group plus the always-on core group
+        # visible; the docs quoted "~16" against a live 27.
+        (r"-tool surface to (\d+)", {p3_gate}, "'N-tool surface to M' (p3 gate)"),
+        # `scan_all` is *not* the whole scanner surface — the held-out passes
+        # make the two numbers different, and conflating them is how an auditor
+        # reads a partial sweep as exhaustive.
+        (r"runs? (\d+) of (?:them|the \d+)", {passes}, "'scan_all runs N of them'"),
+        (r"(\d+)\s+curated modules", {modules}, "'N curated modules'"),
+        (r"curated modules \((\d+) passes\)", {passes}, "'N passes'"),
+    ]
+
+    def _compile(rs):
+        return [(re.compile(pat), allowed, label) for pat, allowed, label in rs]
+
+    passes_over = (
+        (_drift_files(), _compile(rules)),
+        (_p3_drift_files(), _compile(p3_rules)),
+    )
 
     out: list[str] = []
     drift = 0
-    for path in _drift_files():
-        text = path.read_text(encoding="utf-8", errors="replace")
-        rel = path.relative_to(_REPO_ROOT)
-        for regex, allowed, label in compiled:
-            for m in regex.finditer(text):
-                got = int(m.group(1))
-                if got in allowed:
-                    out.append(f"  OK    {rel}: {label} = {got}")
-                else:
-                    exp = "|".join(str(a) for a in sorted(allowed))
-                    out.append(
-                        f"  DRIFT {rel}: {label} = {got}  (expected {exp})"
-                    )
-                    drift += 1
+    for files, compiled in passes_over:
+        for path in files:
+            text = path.read_text(encoding="utf-8", errors="replace")
+            rel = path.relative_to(_REPO_ROOT)
+            for regex, allowed, label in compiled:
+                for m in regex.finditer(text):
+                    got = int(m.group(1))
+                    if got in allowed:
+                        out.append(f"  OK    {rel}: {label} = {got}")
+                    else:
+                        exp = "|".join(str(a) for a in sorted(allowed))
+                        out.append(
+                            f"  DRIFT {rel}: {label} = {got}  (expected {exp})"
+                        )
+                        drift += 1
     out.append("")
     out.append(
         f"  → {drift} drift(s) found."
@@ -412,6 +491,7 @@ def main(argv: list[str] | None = None) -> int:
         "pack_only": len(packs),
         "mcp_tools": len(tools),
         "artefacts": len(artefacts),
+        **collect_p3_scan(group_map),
     }
 
     # Write extracts.

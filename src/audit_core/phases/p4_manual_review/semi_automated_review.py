@@ -2050,16 +2050,19 @@ def _pass1_token_flow_conservation(
         elif contracts_with_transfers != set(contracts) and len(contracts) > 1:
             status = "suspicious"
             risk = "high"
-            # Sorted, so the note text is byte-identical run to run: a raw set
-            # interpolates in hash order, which varies with PYTHONHASHSEED, so
-            # two runs over an unchanged repo produced a different
-            # review-workspace.json with identical content — an auditor
-            # diffing a re-run against the baseline saw phantom churn. (#2453)
-            missing = sorted(set(contracts) - contracts_with_transfers)
-            note = (
-                f"Transfer at {sorted(contracts_with_transfers)} but not all "
-                f"contracts ({missing})"
-            )
+            # Sorted *and* joined, so the note text is byte-identical run to
+            # run and reads as prose. A raw set interpolates in hash order,
+            # which varies with PYTHONHASHSEED, so two runs over an unchanged
+            # repo produced a different review-workspace.json with identical
+            # content — an auditor diffing a re-run against the baseline saw
+            # phantom churn (#2453). Sorting fixed the order but still
+            # interpolated the container, so the note carried Python
+            # list-literal syntax (``Transfer at ['Vault'] but not all
+            # contracts (['Echo'])``) into review-workspace.json and the
+            # rendered markdown, where a reader expects contract names. (#2481)
+            present = ", ".join(sorted(contracts_with_transfers))
+            missing = ", ".join(sorted(set(contracts) - contracts_with_transfers))
+            note = f"Transfer at {present} but not all contracts ({missing})"
         elif has_mint and has_transfer and untracked:
             status = "suspicious"
             risk = "medium"
@@ -2115,12 +2118,19 @@ def _pass2_fee_propagation(
     """Pass 2: Detect fee stacking and fee-truncation across chains."""
     risks: list[str] = []
 
-    # Build per-contract fee-variable index
-    contract_fees: dict[str, list[str]] = {}
+    # Build the per-contract fee-variable index over the *distinct* names.
+    # `extract_accounting_equations` appends one AccountingVar per matching
+    # source line, so a `fee` variable read on three lines of Vault.sol
+    # rendered as `feePoints: ["Vault: fee, fee, fee"]` — the same
+    # one-record-per-occurrence inflation `_pass5_callback_hazards` was fixed
+    # for in #2399. A dict keyed by name dedupes while preserving first-seen
+    # order, so the fee surface a reviewer reads is the set of fee variables
+    # the chain stacks, not how often each is mentioned. (#2458)
+    contract_fees: dict[str, dict[str, None]] = {}
     for eq in equations:
         for v in eq.variables:
             if v.role == "fee-reward":
-                contract_fees.setdefault(eq.contract, []).append(v.name)
+                contract_fees.setdefault(eq.contract, {})[v.name] = None
 
     # Hoisted out of the per-flow loop, where it was rebuilt from scratch on
     # every iteration, and merged rather than assigned — see

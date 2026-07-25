@@ -79,11 +79,21 @@ _VALUE_WORDS = (
 # carries a normative modal or a distributive/quantitative claim — not a bare
 # description ("returns the balance"). This is the noise gate that keeps the
 # catalog to statements worth diffing against the implementation.
+#
+# Every *stem* alternative carries its own ``\w*``. The group used to close with a
+# bare ``)\b`` while the stems were left truncated, which made them unmatchable:
+# ``distribut``/``allocat``/``entitl`` can only be followed by a word character in
+# real English ("distributed", "allocated", "entitled"), and ``proportional`` never
+# matched "proportionally" — so the gate rejected exactly the reward-basis /
+# loss-allocation / fee-routing sentences this producer exists to reconstruct, and
+# handed the p4 spec-conformance lane an empty catalog. The whole-word
+# alternatives still rely on the group-closing ``\b``. (#2503)
 _POLICY_SIGNAL_RE = re.compile(
-    r"\b(?:must|should|shall|always|never|only|each|every|per\b|pro[\s-]?rata"
-    r"|distribut|allocat|proportional|based on|according to|is\s+calculated"
-    r"|is\s+computed|is\s+determined|entitl|is\s+credited|is\s+charged"
-    r"|is\s+minted|is\s+burned|requires?\b|ensure|enforce|guarantee)\b",
+    r"\b(?:must|should|shall|always|never|only|each|every|per|pro[\s-]?rata"
+    r"|distribut\w*|allocat\w*|proportional\w*|based on|according to"
+    r"|is\s+calculated|is\s+computed|is\s+determined|entitl\w*"
+    r"|is\s+credited|is\s+charged|is\s+minted|is\s+burned|requires?"
+    r"|ensur\w*|enforc\w*|guarante\w*)\b",
     re.IGNORECASE,
 )
 

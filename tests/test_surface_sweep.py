@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import json
+import sys
 
-from audit_core.phases.p4_manual_review.surface_sweep import run_surface_sweep
+from audit_core.phases.p4_manual_review.surface_sweep import (
+    render_markdown,
+    run_surface_sweep,
+)
 
 _VAULT = """// SPDX-License-Identifier: MIT
 pragma solidity ^0.8.0;
@@ -32,7 +36,9 @@ contract Vault {
 
 
 def _write(tmp_path, body=_VAULT):
-    (tmp_path / "src").mkdir()
+    # ``parents=True`` so a fixture can live under a nested repo root — the CLI
+    # and validate tests keep the target repo and the output dir apart. (#2472)
+    (tmp_path / "src").mkdir(parents=True)
     (tmp_path / "src" / "Vault.sol").write_text(body)
     return tmp_path
 
@@ -552,3 +558,339 @@ class TestScopeIsHonoured:
         r = run_surface_sweep(repo, scope={"inScope": ["src/Nowhere.sol"]})
         assert r["entrypointCount"] == 0
         assert "scope.json applied: 0 of 2" in r["notes"]
+
+
+class TestMarkdownView:
+    """`surface-sweep.json` had no Markdown view at all. (#2464, #2484)"""
+
+    def test_renders_the_entrypoint_table_and_every_consequence(self, tmp_path):
+        # surface-sweep.json was the only registered p4 artifact with no
+        # renderer, so no `.md` sibling was ever written and the CLI had to
+        # reject `--markdown`: the reviewer's completeness map existed only as
+        # raw JSON. (#2464, #2484)
+        r = run_surface_sweep(_write(tmp_path))
+        md = render_markdown(r)
+        assert md.startswith("# Surface Sweep")
+        assert "| Contract | Function | File:line |" in md
+        assert "`Vault.deposit`" in md
+        # every consequence of the flagship entrypoint, not just a count
+        dep = next(e for e in r["entrypoints"] if e["function"] == "deposit")
+        for c in dep["consequences"]:
+            assert f"**{c['kind']}** L{c['line']}" in md
+
+    def test_multi_consequence_entrypoints_render_first(self, tmp_path):
+        # The ordering *is* the signal — the attacker-controlled
+        # multi-consequence entrypoints are where a flagship finding most
+        # likely left a second consequence unreviewed, so they must head the
+        # rendered map even when the JSON was re-serialised out of order.
+        # (#2484)
+        r = run_surface_sweep(_write(tmp_path))
+        r["entrypoints"].sort(key=lambda e: e["function"])  # scramble the rank
+        md = render_markdown(r)
+        assert md.index("`Vault.deposit`") < md.index("`Vault.setOwner`")
+
+    def test_guards_are_shown_but_not_counted_as_sinks(self, tmp_path):
+        # A guard is what stops the sinks below it from being reached; the map
+        # has to show *where* the gate is without letting it inflate the sink
+        # column an auditor triages on. (#2482, #2484)
+        r = run_surface_sweep(_write(tmp_path))
+        md = render_markdown(r)
+        assert "**access-check**" in md
+        row = next(ln for ln in md.splitlines() if "| setOwner |" in ln)
+        assert "access-check" not in row
+
+    def test_null_collections_degrade_instead_of_raising(self):
+        # An explicit `null` reaches `.get` as None, not as an absent key, so a
+        # partial or hand-edited artifact must still render rather than crash
+        # the report assembly. (#2464)
+        md = render_markdown(
+            {"status": "run", "entrypoints": None, "notes": None})
+        assert "_None._" in md
+        md2 = render_markdown({"entrypoints": [{"function": "f",
+                                                "consequences": None}]})
+        assert "`.f`" in md2
+
+    def test_skipped_sweep_does_not_render_as_a_clean_one(self):
+        # "empty ≠ clean": a sweep that could not run must not render
+        # identically to a repo with no attacker-reachable consequences. (#2464)
+        md = render_markdown(
+            {"status": "skipped", "skippedReason": "no sources found",
+             "entrypoints": []})
+        assert "**Skipped:** no sources found" in md
+
+    def test_a_pipe_in_a_cell_cannot_shatter_the_table(self, tmp_path):
+        # Machine-generated paths and names reach the table verbatim; an
+        # unescaped `|` ends the cell and spills extra columns, turning the
+        # completeness map into unreadable rows. (#2484)
+        md = render_markdown({"entrypoints": [
+            {"contract": "C", "function": "f", "file": "src/a|b.sol",
+             "line": 3, "consequences": [{"kind": "state-write", "line": 4}]},
+        ]})
+        row = next(ln for ln in md.splitlines() if ln.startswith("| C |"))
+        assert r"a\|b.sol" in row
+        # only the seven column separators + the two row edges stay live
+        bare = row.replace("\\\\", "").replace("\\|", "")
+        assert bare.count("|") == 8
+
+
+# ── #2472: the branches one _VAULT fixture never reached ─────────────────
+# The suite drove a single fixture through `run_surface_sweep` and nothing
+# else, leaving the bodyless-declaration skip, the `_contract_at` break, both
+# per-line dedup paths, the non-str source guard, the keyword-less
+# receive/fallback visibility branch and the renderer's middle rank
+# unexecuted — and no CLI, MCP or `validate` coverage at all. (#2472)
+
+_INTERFACE = """// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+interface IRouter {
+    function swap(address tokenIn, uint256 amt) external;
+}
+
+contract Router {
+    mapping(address => uint256) public balance;
+
+    function swap(address tokenIn, uint256 amt) external {
+        balance[msg.sender] -= amt;
+        IRouter(tokenIn).swap(tokenIn, amt);
+    }
+}
+"""
+
+_TWO_CONTRACTS = """// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+contract First {
+    mapping(address => uint256) public balance;
+
+    function pull(uint256 a) external {
+        balance[msg.sender] -= a;
+        payable(msg.sender).transfer(a);
+    }
+}
+
+contract Second {
+    uint256 public fee;
+
+    function push(uint256 a) external {
+        fee = a;
+        payable(msg.sender).transfer(a);
+    }
+}
+"""
+
+_ONE_LINE = """// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+contract Pay {
+    mapping(address => uint256) public balance;
+    address public owner;
+
+    function payTwo(address a, address b, uint256 n) external {
+        balance[a] -= n; balance[b] -= n; payable(a).transfer(n); payable(b).transfer(n);
+    }
+
+    function sweepAll(address to, uint256 n) external onlyOwner onlyRole(ADMIN) {
+        owner = to;
+        payable(to).transfer(n);
+    }
+
+    function bump(uint256 n) external {
+        balance[msg.sender] += n;
+    }
+}
+"""
+
+# Pre-0.6 spelling: `fallback()` with a body but no `external` keyword. It is
+# still the most reachable entrypoint the contract has. (#2401, #2472)
+_KEYWORDLESS_FALLBACK = """// SPDX-License-Identifier: MIT
+pragma solidity ^0.5.0;
+
+contract Legacy {
+    mapping(address => uint256) public balance;
+
+    fallback() payable {
+        balance[msg.sender] += msg.value;
+    }
+}
+"""
+
+
+class TestDeclarationsWithoutBodies:
+    """An interface declaration is not an entrypoint. (#2472)"""
+
+    def test_interface_declaration_is_not_swept(self, tmp_path):
+        # `function swap(address,uint256) external;` has no body, so there is
+        # nothing to enumerate — reporting it would hand the reviewer a
+        # consequence-free row and inflate `entrypointCount`, the number the
+        # completeness map is read against.
+        r = run_surface_sweep(_write(tmp_path, _INTERFACE))
+        assert [(e["contract"], e["function"]) for e in r["entrypoints"]] == [
+            ("Router", "swap")]
+        assert r["entrypointCount"] == 1
+
+
+class TestContractAttribution:
+    """Each entrypoint is attributed to its *own* contract. (#2472)"""
+
+    def test_two_contracts_in_one_file_are_attributed_separately(self, tmp_path):
+        # `_contract_at` walks the contract declarations and stops at the first
+        # one past the function's offset; with only single-contract fixtures
+        # that stop was never taken, so a file holding two contracts could have
+        # attributed every entrypoint to the last one and no test would notice.
+        r = run_surface_sweep(_write(tmp_path, _TWO_CONTRACTS))
+        by_fn = {e["function"]: e["contract"] for e in r["entrypoints"]}
+        assert by_fn == {"pull": "First", "push": "Second"}
+
+
+class TestPerLineDedup:
+    """The dedup key is (kind, line), not line alone. (#2472)"""
+
+    def test_same_kind_twice_on_a_line_collapses(self, tmp_path):
+        # Two `balance[x] -= n` writes and two `.transfer(n)` calls share one
+        # source line. Reporting each match separately would give the reviewer
+        # four rows pointing at the same line — duplicate work that reads like
+        # four distinct consequences.
+        r = run_surface_sweep(_write(tmp_path, _ONE_LINE))
+        pt = next(e for e in r["entrypoints"] if e["function"] == "payTwo")
+        assert len(pt["consequences"]) == 2, pt["consequences"]
+        assert {c["line"] for c in pt["consequences"]} == {9}
+
+    def test_different_kinds_on_a_line_both_survive(self, tmp_path):
+        # The other half of the key: collapsing on the line alone would drop
+        # the value transfer that sits next to the state write, which is
+        # exactly the under-enumeration the sweep exists to close (#1968).
+        r = run_surface_sweep(_write(tmp_path, _ONE_LINE))
+        pt = next(e for e in r["entrypoints"] if e["function"] == "payTwo")
+        assert {c["kind"] for c in pt["consequences"]} == {
+            "state-write", "value-transfer"}
+        assert pt["multiConsequence"] is True
+
+    def test_two_modifiers_on_one_signature_line_report_once(self, tmp_path):
+        # `external onlyOwner onlyRole(ADMIN)` matches the modifier pattern
+        # twice at the same file line; the guard is one gate, not two.
+        r = run_surface_sweep(_write(tmp_path, _ONE_LINE))
+        sa = next(e for e in r["entrypoints"] if e["function"] == "sweepAll")
+        guards = [c for c in sa["consequences"] if c["kind"] == "access-check"]
+        assert len(guards) == 1, guards
+        assert guards[0]["line"] == sa["line"]
+
+
+class TestKeywordlessFallbackVisibility:
+    """A `fallback()` with no `external` token is still external. (#2472)"""
+
+    def test_fallback_without_the_external_keyword(self, tmp_path):
+        # Pre-0.6 sources spell the fallback without a visibility keyword.
+        # Falling through to `continue` there would drop a proxy's entire
+        # dispatch surface from the sweep on exactly the legacy code most
+        # likely to carry the bug.
+        r = run_surface_sweep(_write(tmp_path, _KEYWORDLESS_FALLBACK))
+        fb = next(e for e in r["entrypoints"] if e["function"] == "fallback")
+        assert fb["visibility"] == "external"
+        assert fb["attackerControlled"] is True
+
+
+class TestMalformedSourceDegrades:
+    """A non-str source degrades, it never raises. (#2472)"""
+
+    def test_non_str_source_is_skipped_and_the_rest_still_sweeps(
+        self, tmp_path, monkeypatch,
+    ):
+        # Graceful degradation: `gather_sources` handing back a non-str payload
+        # (an unreadable file, a decode failure upstream) must cost that one
+        # file, not the whole sweep — an aborted sweep gives the reviewer
+        # nothing, and a raised exception in p4 takes the phase with it.
+        from audit_core.phases.p4_manual_review import surface_sweep as ss
+
+        monkeypatch.setattr(
+            ss, "gather_sources",
+            lambda repo: [("src/Bad.sol", None), ("src/Vault.sol", _VAULT)],
+        )
+        r = ss.run_surface_sweep(tmp_path)
+        assert {e["function"] for e in r["entrypoints"]} == {
+            "deposit", "setOwner"}
+
+
+class TestRenderRanksTheMiddleTier:
+    """A privileged multi-consequence entrypoint outranks a single-sink one."""
+
+    def test_multi_consequence_outranks_attacker_controlled_single(self, tmp_path):
+        # `_rank`'s middle tier — multiConsequence but not attackerControlled —
+        # had no fixture, so a renderer that collapsed it into the bottom tier
+        # would have buried the admin-only entrypoints that still reach two
+        # different sinks below the single-sink permissionless ones. (#2472,
+        # #2484)
+        r = run_surface_sweep(_write(tmp_path, _ONE_LINE))
+        r["entrypoints"].sort(key=lambda e: e["function"])  # scramble the rank
+        md = render_markdown(r)
+        assert md.index("`Pay.payTwo`") < md.index("`Pay.sweepAll`")
+        assert md.index("`Pay.sweepAll`") < md.index("`Pay.bump`")
+
+
+class TestCliAndValidate:
+    """The command and the artifact schema, neither of which had a test."""
+
+    def test_cli_surface_sweep(self, tmp_path, monkeypatch):
+        # Nothing exercised `audit-core surface-sweep` end to end: the
+        # subcommand could have stopped writing its artifact — or written it to
+        # the wrong directory — with the suite still green. (#2472)
+        from audit_core.cli import main
+
+        repo = _write(tmp_path / "repo")
+        out = tmp_path / "out"
+        monkeypatch.setattr(
+            sys, "argv",
+            ["audit-core", "surface-sweep", str(repo),
+             "--output-dir", str(out)],
+        )
+        main()
+        artefact = out / "p4_manual_review" / "surface-sweep.json"
+        assert artefact.is_file()
+        data = json.loads(artefact.read_text())
+        assert data["status"] == "run"
+        assert {e["function"] for e in data["entrypoints"]} == {
+            "deposit", "setOwner"}
+
+    def test_cli_honours_the_scope_json_it_loads(self, tmp_path, monkeypatch):
+        # The CLI reads p0_scoping/scope.json when `--scope` is absent; without
+        # a test the wiring could silently pass `None` and sweep out-of-scope
+        # files, which is the defect #2483 fixed inside the module. (#2472)
+        from audit_core.cli import main
+
+        repo = tmp_path / "repo"
+        (repo / "src").mkdir(parents=True)
+        (repo / "src" / "InScope.sol").write_text(_SCOPED_A)
+        (repo / "src" / "Vendored.sol").write_text(_SCOPED_B)
+        out = tmp_path / "out"
+        p0 = out / "p0_scoping"
+        p0.mkdir(parents=True)
+        (p0 / "scope.json").write_text(
+            json.dumps({"outOfScope": ["Vendored.sol"]}))
+        monkeypatch.setattr(
+            sys, "argv",
+            ["audit-core", "surface-sweep", str(repo),
+             "--output-dir", str(out)],
+        )
+        main()
+        data = json.loads(
+            (out / "p4_manual_review" / "surface-sweep.json").read_text())
+        assert [e["function"] for e in data["entrypoints"]] == ["setFee"]
+
+    def test_artefact_passes_validate(self, tmp_path):
+        # surface-sweep.json is a registered artifact but nothing checked the
+        # shape the sweep actually writes against the validator, so a field
+        # rename would have surfaced only on a real engagement. (#2472)
+        from audit_core.validate import validate_audit_output
+
+        out = tmp_path / "out"
+        p4 = out / "p4_manual_review"
+        p4.mkdir(parents=True)
+        res = run_surface_sweep(_write(tmp_path / "repo"))
+        (p4 / "surface-sweep.json").write_text(json.dumps(res, indent=2))
+        report = validate_audit_output(out)
+        bad = [
+            i for i in report["issues"]
+            if i["artefact"].endswith("surface-sweep.json")
+            and i["severity"] == "error"
+        ]
+        assert bad == []

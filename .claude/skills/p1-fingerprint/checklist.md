@@ -38,7 +38,7 @@ Call `set_phase("p1")` first. **Run every tool below whose precondition the targ
 - [ ] `value_flow_scan` — Phase 1.2.3 — Token surface, custody, fees, MEV exposure.
 - [ ] `zk_provenance` — Phase 1.9 — ZK verifier-key / ceremony provenance (taxonomy 16.6).
 
-## External binaries this phase invokes (31)
+## External binaries this phase invokes (32)
 
 From `tools_report` / the Phase-0 pre-flight. A missing binary degrades gracefully (its tool records a `skippedReason`); install it to un-degrade.
 
@@ -61,6 +61,7 @@ From `tools_report` / the Phase-0 pre-flight. A missing binary degrades graceful
 - [ ] `forge` (Foundry (forge)) — install: `curl -L https://foundry.paradigm.xyz | bash && foundryup   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `git-cliff` (git-cliff) — install: `cargo install git-cliff`
 - [ ] `heimdall` (Heimdall) — install: `curl -L https://get.heimdall.rs | bash && bifrost   (or bash scripts/install-audit-toolchains.sh)`
+- [ ] `npm` (npm) — install: `install Node.js 18+ — npm ships with Node.js`
 - [ ] `npx` (Hardhat (npx)) — install: `install Node.js 18+ — npx ships with npm`
 - [ ] `pyrometer` (Pyrometer) — install: `cargo install --git https://github.com/nascentxyz/pyrometer`
 - [ ] `scarb` (Scarb (Cairo)) — install: `curl --proto '=https' --tlsv1.2 -sSf https://docs.swmansion.com/scarb/install.sh | sh`

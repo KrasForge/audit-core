@@ -1538,7 +1538,7 @@ def _build_signature_semantics(
 
 # ── per-file scan result ───────────────────────────────────────────────────
 
-@dataclass
+@dataclass  # mutable builder: per-file accumulator filled in _scan_file (#3258)
 class _FileScanResult:
     path: str = ""
     value_functions: list[str] = field(default_factory=list)
@@ -1967,7 +1967,14 @@ def _collect_source_files(repo: Path) -> list[Path]:
         if "script" in parts or "scripts" in parts:
             continue
         source_files.append(f)
-    return source_files
+    # Sorted: `rglob` yields `os.scandir` order, which ext4/overlayfs do not
+    # guarantee, and every aggregator below truncates ([:200]/[:100]/[:50]/
+    # [:30]/[:20]). Scanning the same commit after a re-clone or on another
+    # machine therefore kept a *different* 200-entry `approvalExposure` and a
+    # different 20-entry `roundingStrategy.sensitivePaths`, and the Phase-9
+    # re-audit diff reported those churned tails as findings that had appeared
+    # or disappeared. Sibling p1 modules already sort for this reason. (#3213)
+    return sorted(source_files)
 
 
 # ── assembly helpers ────────────────────────────────────────────────────────
@@ -2400,6 +2407,27 @@ def _build_return_value_assumptions(
     return out[:100]  # cap to avoid noise
 
 
+def _build_value_entry_points(results: list[_FileScanResult]) -> list[str]:
+    """Aggregate the value-moving entry points as ``fn (file)``.
+
+    `_scan_file` has always filled `value_functions` (VALUE_MOVE_PATTERN) and
+    counted `low_level_calls` (LOW_LEVEL_CALL_PATTERN), but no builder on the
+    EVM path read either field, so the module docstring's promised "entry/exit
+    points" were computed and then dropped — a vault exposing
+    deposit/withdraw/redeem/harvest scanned clean of any "where does value
+    enter and leave" signal for the Phase-2/Phase-4 lanes that consume it. The
+    Soroban branch surfaced its own `value_functions` all along, which is what
+    made the EVM omission clearly unintentional. (#3211)
+    """
+    out: list[str] = []
+    for r in results:
+        for fn in r.value_functions:
+            entry = f"{fn} ({r.path})"
+            if entry not in out:
+                out.append(entry)
+    return out
+
+
 # ── optional tool runners ──────────────────────────────────────────────────
 
 def _run_slither_call_graph(repo: Path) -> str | None:
@@ -2485,7 +2513,7 @@ SOROBAN_STORAGE_GET_PATTERN = re.compile(
 )
 
 
-@dataclass
+@dataclass  # mutable builder: per-file accumulator filled in _scan_rs_value_flow (#3258)
 class _RsValueFlowResult:
     path: str = ""
     value_functions: list[str] = field(default_factory=list)
@@ -2595,7 +2623,9 @@ def _collect_rs_source_files_vf(repo: Path) -> list[Path]:
         if f.name.startswith("test_") or f.name == "tests.rs":
             continue
         source_files.append(f)
-    return source_files
+    # Same filesystem-order determinism fix as `_collect_source_files`: the
+    # Soroban aggregators cap too (`sensitivePaths[:20]`). (#3213)
+    return sorted(source_files)
 
 
 def _run_soroban_value_flow_scan(
@@ -2767,6 +2797,8 @@ def run_value_flow_scan(
     approval_exposure = _build_approval_exposure(scan_results)
     permit2_usage = _build_permit2_usage(scan_results)
     sig_semantics = _build_signature_semantics(scan_results)
+    value_entry_points = _build_value_entry_points(scan_results)
+    low_level_call_sites = sum(r.low_level_calls for r in scan_results)
 
     _log(f"direct custody: {len(value_custody.direct)} contracts")
     _log(f"external custody: {len(value_custody.external)} integrations")
@@ -2779,6 +2811,22 @@ def run_value_flow_scan(
     _log(f"token compatibility matrix: {len(token_compat_matrix)} entries")
     _log(f"approval exposure: {len(approval_exposure)} entries")
     _log(f"signature semantics: ecrecover={len(sig_semantics.ecrecoverSites)}, permit={len(sig_semantics.permitSites)}, malleability={len(sig_semantics.malleabilityRisks)}, replay={len(sig_semantics.replayRisks)}")
+    _log(f"value entry points: {len(value_entry_points)}, low-level calls: {low_level_call_sites}")
+
+    # Entry/exit points as a raw sidecar, mirroring the Soroban branch's
+    # `soroban-value-flow` summary. `ValueFlow` has no field to carry them, so
+    # until it grows one this is where the scanned entry/exit surface actually
+    # lands instead of being discarded. Not gated on `skip_tools`: it is
+    # derived from the regex scan, not from an external binary. (#3211)
+    entry_lines = [
+        "=== EVM Value-Flow Entry/Exit Points ===",
+        f"Files scanned: {len(source_files)}",
+        f"Value-moving entry points: {len(value_entry_points)}",
+        f"Low-level call sites: {low_level_call_sites}",
+        "",
+        *value_entry_points[:200],  # cap to avoid noise
+    ]
+    save_raw(output_dir, "evm-value-entry-points", "\n".join(entry_lines))
 
     # Optional tool runs
     if not skip_tools:

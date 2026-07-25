@@ -240,3 +240,24 @@ def test_artifact_is_frozen() -> None:
     art = Artifact("x", "p0_scoping", "x.json")
     with pytest.raises(dataclasses.FrozenInstanceError):
         art.param = "y"  # type: ignore[misc]
+
+
+def test_no_unused_private_helper_in_phase_inputs() -> None:
+    # `_spec(spec) -> spec` was left over from a registration-decorator design
+    # that was never adopted: nothing in src/ or tests/ ever called it, yet a
+    # maintainer adding a PhaseInputSpec could reasonably read it as required
+    # boilerplate and wrap the new entry in it. Adding a phase is a plain dict
+    # entry — the module must not carry a helper that suggests a ritual. (#3218)
+    import audit_core.phase_inputs as phase_inputs_mod
+
+    src = Path(phase_inputs_mod.__file__).read_text()
+    tree = ast.parse(src)
+    private = {
+        node.name
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
+        and node.name.startswith("_")
+    }
+    referenced = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
+    unused = sorted(private - referenced)
+    assert not unused, f"unused private helper(s) in phase_inputs: {unused}"

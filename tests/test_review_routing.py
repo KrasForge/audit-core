@@ -115,3 +115,63 @@ def test_values_not_key_names_drive_signals() -> None:
     # A value mentioning an oracle routes; a *key* named for one does not.
     assert "oracle" in signals_from_fingerprint({"category": "chainlink oracle feed"})
     assert "oracle" not in signals_from_fingerprint({"oracleRisks": []})
+
+
+# ── #2415 — the router needs an artifact-facing half ────────────────────
+
+
+def test_lane_routing_block_records_lanes_and_provenance() -> None:
+    """#2415: nothing outside this module called the router, so no audit ever
+    recorded a `LaneDecision` and the routing rules were never evaluated on real
+    pipeline data — the p4 fan-out stayed prose and the module's advertised
+    why-provenance never reached an artifact. A Phase-4 producer needs a block it
+    can drop into review-prep.json, carrying each lane next to the signals that
+    selected it."""
+    from audit_core.models import Fingerprint
+    from audit_core.review_routing import LANE_ROUTING_KEY, lane_routing_block
+
+    assert LANE_ROUTING_KEY == "laneRouting"
+
+    fp = Fingerprint()
+    fp.scope.contracts = ["Vault.sol"]
+    fp.ercsDetected = ["ERC4626"]
+    fp.category = "lending vault with a chainlink oracle feed"
+
+    block = lane_routing_block(fp.to_dict())
+    assert block["skippedReason"] == ""
+    lanes = {entry["lane"] for entry in block["lanes"]}
+    assert {"business-logic", "accounting", "oracle-pricing"} <= lanes
+    assert "oracle" in block["signals"]
+    oracle = next(e for e in block["lanes"] if e["lane"] == "oracle-pricing")
+    assert any("oracle" in fact for fact in oracle["because"])
+
+
+def test_lane_routing_block_without_artifacts_is_skipped_not_clean() -> None:
+    """#2415: handed no p1/p2 artifact the router selects nothing, so a bare
+    empty lane list would read as "no review lane applies to this target" — the
+    opposite of the truth, that lane selection never ran. Empty ≠ clean: the
+    block must say why it is empty."""
+    from audit_core.review_routing import lane_routing_block
+
+    for absent in (None, {}):
+        block = lane_routing_block(absent)
+        assert block["lanes"] == []
+        assert block["signals"] == []
+        assert "not routed" in block["skippedReason"]
+
+
+def test_lane_routing_block_degrades_when_the_ruleset_fails() -> None:
+    """#2415: a lane hint is not worth failing the whole review-prep phase over
+    — a missing/malformed ruleset must degrade with a `skippedReason`, never
+    raise into the caller."""
+    import audit_core.review_routing as rr
+
+    original = rr.load_ruleset
+    rr.load_ruleset = lambda name: (_ for _ in ()).throw(FileNotFoundError(name))
+    try:
+        block = rr.lane_routing_block({"category": "lending", "scope": {"contracts": ["V"]}})
+    finally:
+        rr.load_ruleset = original
+
+    assert block["lanes"] == []
+    assert "review-lane routing failed" in block["skippedReason"]

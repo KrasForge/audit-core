@@ -57,25 +57,34 @@ _DECL_NONE = re.compile(r"(?!x)x")  # matches nothing (FunC has no type decls)
 
 
 class _Lang:
-    __slots__ = ("member", "decl", "squote_string", "comment_style")
+    __slots__ = ("member", "decl", "squote_string", "comment_style",
+                 "nested_block_comments")
 
     def __init__(self, member: re.Pattern[str] | None, decl: re.Pattern[str],
-                 squote_string: bool, comment_style: str = "c") -> None:
+                 squote_string: bool, comment_style: str = "c",
+                 nested_block_comments: bool = False) -> None:
         self.member = member          # what introduces an elidable body (None → all top-level)
         self.decl = decl              # what names a top-level declaration
         self.squote_string = squote_string  # is ``'`` a string delimiter here?
         self.comment_style = comment_style   # "c" (// /* */) or "func" (;; {- -})
+        # Does ``/* */`` nest here? (Rust family — see ``_blank_noncode``.)
+        self.nested_block_comments = nested_block_comments
 
 
 # ``'`` is a string delimiter in Solidity and Cairo (short strings); in the
 # Rust family it opens a lifetime (``'info``) or char literal, so treating it as
 # a string would swallow real code — leave single quotes alone there.
+#
+# ``nested_block_comments`` marks the Rust-family languages (Rust, Cairo, Move,
+# Sway) where ``/* /* … */ */`` nests: closing at the *first* ``*/`` used to
+# leave the tail of a commented-out region scanned as live code, so dead code
+# was skeletonized as if it were part of the program (#3141).
 _LANGS: dict[str, _Lang] = {
     ".sol": _Lang(_MEMBER_SOL, _DECL_SOL, True),
-    ".rs": _Lang(_MEMBER_RS, _DECL_RS, False),
-    ".cairo": _Lang(_MEMBER_RS, _DECL_RS, True),
-    ".move": _Lang(_MEMBER_MOVE, _DECL_MOVE, False),
-    ".sw": _Lang(_MEMBER_RS, _DECL_RS, False),
+    ".rs": _Lang(_MEMBER_RS, _DECL_RS, False, nested_block_comments=True),
+    ".cairo": _Lang(_MEMBER_RS, _DECL_RS, True, nested_block_comments=True),
+    ".move": _Lang(_MEMBER_MOVE, _DECL_MOVE, False, nested_block_comments=True),
+    ".sw": _Lang(_MEMBER_RS, _DECL_RS, False, nested_block_comments=True),
     ".ak": _Lang(_MEMBER_RS, _DECL_RS, False),
     ".tact": _Lang(_MEMBER_TACT, _DECL_TACT, False),
     # FunC: no member keyword, no module wrapper — every top-level {…} is a
@@ -93,13 +102,17 @@ def _blank_run(out: list[str], lo: int, hi: int) -> None:
 
 
 def _blank_noncode(src: str, squote_string: bool = True,
-                   comment_style: str = "c") -> str:
+                   comment_style: str = "c",
+                   nested_block_comments: bool = False) -> str:
     """Return *src* with string-literal and comment content replaced by spaces
     (same length, newlines preserved), so brace/keyword scanning sees only code.
 
     When *squote_string* is false, ``'`` is left untouched (Rust lifetimes /
     char literals are not strings). *comment_style* is ``"c"`` (``//`` and
-    ``/* */``) or ``"func"`` (FunC's ``;;`` and nested ``{- -}``)."""
+    ``/* */``) or ``"func"`` (FunC's ``;;`` and nested ``{- -}``).
+
+    *nested_block_comments* makes the C-style ``/* */`` run depth-counted the
+    way FunC's ``{- -}`` already is — the Rust family nests them (#3141)."""
     out = list(src)
     i, n = 0, len(src)
     while i < n:
@@ -137,8 +150,30 @@ def _blank_noncode(src: str, squote_string: bool = True,
                 i = j
                 continue
             if two == "/*":
-                j = src.find("*/", i + 2)
-                j = n if j < 0 else j + 2
+                if nested_block_comments:
+                    # Rust/Cairo/Move/Sway nest ``/* */``; stopping at the first
+                    # ``*/`` left the rest of a commented-out region scanned as
+                    # code, so a disabled `fn` was emitted into the skeleton (and
+                    # counted in ``files[].functions``) as if it were live, while
+                    # a stray ``{`` after the inner ``*/`` ran ``_match_brace``
+                    # to EOF and elided the remainder of the file (#3141).
+                    depth, j = 0, i
+                    while j < n:
+                        t = src[j:j + 2]
+                        if t == "/*":
+                            depth += 1
+                            j += 2
+                        elif t == "*/":
+                            depth -= 1
+                            j += 2
+                            if depth == 0:
+                                break
+                        else:
+                            j += 1
+                    j = min(j, n)
+                else:
+                    j = src.find("*/", i + 2)
+                    j = n if j < 0 else j + 2
                 _blank_run(out, i, j)
                 i = j
                 continue
@@ -211,9 +246,22 @@ def _body_brace(code: str, start: int) -> int:
     return -1
 
 
-def _skeletonize(src: str, lang: _Lang) -> str:
-    """Return *src* with every member body elided to ``{ /* N lines */ }``."""
-    code = _blank_noncode(src, lang.squote_string, lang.comment_style)
+def _blank_for(src: str, lang: _Lang) -> str:
+    """Blank *src*'s strings/comments using *lang*'s lexical rules."""
+    return _blank_noncode(src, lang.squote_string, lang.comment_style,
+                          lang.nested_block_comments)
+
+
+def _skeletonize(src: str, lang: _Lang, code: str | None = None) -> str:
+    """Return *src* with every member body elided to ``{ /* N lines */ }``.
+
+    *code* is the already-blanked form of *src*; pass it when the caller has one
+    to hand. ``run_skeleton`` blanks each file once and shares the result with
+    :func:`_declarations` — the two used to blank the same source independently,
+    doubling the module's hottest per-character loop (and its transient
+    ``list(src)`` allocation) on every file of every p1 run (#3143)."""
+    if code is None:
+        code = _blank_for(src, lang)
     spans: list[tuple[int, int]] = []  # (body_open, body_close) in original coords
     if lang.member is None:
         # FunC: no member keyword and no wrapper — every top-level (depth-0)
@@ -274,7 +322,12 @@ def skeletonize(src: str, suffix: str = ".sol") -> str:
 
 
 def _in_scope(path: Path, scope: dict | None) -> bool:
-    parts = set(path.parts)
+    # Lower-case the parts before matching ``_SKIP_DIRS``: the exact-name compare
+    # walked a vendored ``Lib/`` or a build ``Target/`` — the *same* directory as
+    # the lowercase name on macOS/Windows — straight into the skeleton, so the
+    # token budget and ``reductionPct`` covered third-party code, while the
+    # ``_SKIP_HINTS`` match right below was deliberately case-insensitive (#3147).
+    parts = {p.lower() for p in path.parts}
     if parts & _SKIP_DIRS:
         return False
     rel_posix = path.as_posix()
@@ -295,10 +348,11 @@ def _in_scope(path: Path, scope: dict | None) -> bool:
     return True
 
 
-def _declarations(src: str, lang: _Lang) -> list[str]:
+def _declarations(src: str, lang: _Lang, code: str | None = None) -> list[str]:
     # Scan blanked code so a declaration keyword sitting in a comment or string
     # (``// interface Foo``, ``"library Ghost"``) isn't reported as a real decl.
-    blanked = _blank_noncode(src, lang.squote_string, lang.comment_style)
+    # *code* reuses the caller's blanked text when there is one (#3143).
+    blanked = _blank_for(src, lang) if code is None else code
     return lang.decl.findall(blanked)
 
 
@@ -312,7 +366,7 @@ def run_skeleton(repo: Path, scope: dict | None = None) -> dict:
     # into node_modules/lib/target — rather than one rglob pass per language.
     candidates: list[Path] = []
     for dirpath, dirnames, filenames in os.walk(repo):
-        dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS]
+        dirnames[:] = [d for d in dirnames if d.lower() not in _SKIP_DIRS]
         for name in filenames:
             if Path(name).suffix.lower() in _LANGS:
                 candidates.append(Path(dirpath) / name)
@@ -328,7 +382,9 @@ def run_skeleton(repo: Path, scope: dict | None = None) -> dict:
             src = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        skel = _skeletonize(src, lang)
+        # Blank once and share the result with both consumers (#3143).
+        code = _blank_for(src, lang)
+        skel = _skeletonize(src, lang, code)
         o_lines = src.count("\n") + 1
         s_lines = skel.count("\n") + 1
         orig_lines += o_lines
@@ -342,7 +398,7 @@ def run_skeleton(repo: Path, scope: dict | None = None) -> dict:
         n_funcs = len(re.findall(r"\{ /\* (?:\d+ lines|…) \*/ \}", skel))
         files.append({
             "path": rel.as_posix(),
-            "contracts": _declarations(src, lang),
+            "contracts": _declarations(src, lang, code),
             "functions": n_funcs,
             "originalLines": o_lines,
             "skeletonLines": s_lines,

@@ -10,6 +10,7 @@ Auto-populate target-profile.json by:
 from __future__ import annotations
 
 import re
+from datetime import date
 from pathlib import Path
 
 from audit_core.models import SelectionCriteria, TargetProfile
@@ -91,6 +92,14 @@ _PROTOCOL_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
         re.IGNORECASE,
     )),
 ]
+
+# Position of each type in ``_PROTOCOL_PATTERNS`` = the intended specificity
+# ranking (most specific first), used as the explicit tie-break in
+# ``detect_protocol_type``. Without it the tie-break fell out of ``hits`` dict
+# insertion order, i.e. the order files happened to be iterated (#3089).
+_PROTOCOL_ORDER: dict[str, int] = {
+    name: i for i, (name, _) in enumerate(_PROTOCOL_PATTERNS)
+}
 
 # Merkle-inclusion-proof mentions: a ZK corroborator, never a zk signal on its
 # own. Counted only for a file whose text already matched the ``zk`` pattern, so
@@ -187,6 +196,65 @@ def _is_blank(value: object) -> bool:
     return False
 
 
+def _engagement_duration_days(scope: dict) -> int:
+    """Inclusive calendar days in the scope's engagement window; 0 if unknown.
+
+    Mirrors ``effort_estimation._window_days`` — inclusive, and degrading to 0
+    on a missing / non-string / unparseable / inverted window — so the duration
+    recorded in target-profile.json cannot contradict the window the effort
+    estimate reports off the same scope.json. Nothing produced this field before,
+    so it stayed 0 on every real engagement (#3095).
+    """
+    eng = _dict(scope.get("engagement"))
+    start, end = eng.get("startDate"), eng.get("endDate")
+    # Untrusted dates may be null or numeric — degrade to "no window" rather
+    # than letting ``start[:10]`` raise TypeError.
+    if not isinstance(start, str) or not isinstance(end, str):
+        return 0
+    try:
+        d0 = date.fromisoformat(start[:10])
+        d1 = date.fromisoformat(end[:10])
+    except ValueError:
+        return 0
+    return (d1 - d0).days + 1 if d1 >= d0 else 0
+
+
+def _forked_from_known(fork_delta: object) -> str:
+    """Best fork-base label from a p1 ``fork-delta.json``, ``""`` when unknown.
+
+    ``forkedFromKnown`` had no producer anywhere in the tree, so
+    ``effort_estimation``'s 0.6x "forked-from-audited" reducing factor was
+    unreachable: auditing a Compound/Aave fork that ``fork_delta`` had already
+    identified was still estimated as if it were novel code (#3095).
+
+    The artefact is untrusted — absent, degraded, or a scalar — so every shape is
+    guarded and anything unreadable yields ``""``, i.e. the same as "no fork
+    established". A guessed base would buy a 40% effort cut on no evidence.
+    The highest-confidence fork wins, ties broken on the label so the answer does
+    not depend on ``forks[]`` file order (the ordering trap of #3089).
+    """
+    forks = _dict(fork_delta).get("forks")
+    if not isinstance(forks, list):
+        return ""
+    labels: list[tuple[float, str]] = []
+    for entry in forks:
+        if not isinstance(entry, dict):
+            continue
+        base = entry.get("forkBase")
+        if not isinstance(base, str) or not base.strip():
+            continue
+        label = base.strip()
+        version = entry.get("version")
+        if isinstance(version, str) and version.strip():
+            label = f"{label}@{version.strip()}"
+        confidence = entry.get("confidence")
+        score = float(confidence) if isinstance(confidence, (int, float)) else 0.0
+        labels.append((score, label))
+    if not labels:
+        return ""
+    return min(labels, key=lambda t: (-t[0], t[1]))[1]
+
+
 def _source_exts(scope: dict) -> tuple[str, ...]:
     """Glob extensions for the scope's target framework (Solidity by default)."""
     framework = str(_dict(scope.get("target")).get("framework", "")).lower()
@@ -275,8 +343,16 @@ def detect_protocol_type(repo: Path, scope: dict) -> str:
     if not hits:
         return ""
 
-    # Return the type with the most matches
-    return max(hits, key=hits.get)  # type: ignore[arg-type]
+    # Most matches wins; a tie goes to the earlier entry in
+    # ``_PROTOCOL_PATTERNS`` — the intended specificity ranking, which is what
+    # "placed before amm so a router that also emits a bare swap( wins the tie"
+    # above promises. ``max(hits, key=hits.get)`` did not honour that: ``max``
+    # keeps the *first* key it saw, so the winner of a tie was decided by
+    # ``hits`` insertion order, i.e. by the order files happened to be iterated.
+    # The same repo then classified as "amm" or "aggregator-router" purely from
+    # how ``inScope`` was listed, and a different protocolType means different
+    # priorityObjectives (#3089).
+    return min(hits, key=lambda t: (-hits[t], _PROTOCOL_ORDER[t]))
 
 
 def map_priority_objectives(protocol_type: str) -> list[int]:
@@ -284,8 +360,16 @@ def map_priority_objectives(protocol_type: str) -> list[int]:
     return list(_OBJECTIVE_MAP.get(protocol_type, []))
 
 
-def detect_selection_criteria(repo: Path, scope: dict) -> SelectionCriteria:
-    """Pre-fill selection criteria from scope.json data."""
+def detect_selection_criteria(
+    repo: Path, scope: dict, *, fork_delta: dict | None = None,
+) -> SelectionCriteria:
+    """Pre-fill selection criteria from scope.json data.
+
+    ``fork_delta`` is the parsed p1 ``fork-delta.json`` when one already exists
+    for this target (fork_delta is a cross-cutting tool, so it may have run
+    before or after p0); ``None`` — profiling ahead of p1 — simply leaves
+    ``forkedFromKnown`` empty.
+    """
     scope = _dict(scope)
     criteria = SelectionCriteria()
 
@@ -301,6 +385,13 @@ def detect_selection_criteria(repo: Path, scope: dict) -> SelectionCriteria:
     criteria.previousAuditsAvailable = isinstance(prev_audits, list) and any(
         not _is_blank(entry) for entry in prev_audits
     )
+
+    # Engagement duration and fork lineage: both are derivable here but had no
+    # producer anywhere in the tree, so they reached effort_estimation at their
+    # zero defaults and its ``forkedFromKnown`` → 0.6x "forked-from-audited"
+    # branch was unreachable dead code (#3095).
+    criteria.durationDays = _engagement_duration_days(scope)
+    criteria.forkedFromKnown = _forked_from_known(fork_delta)
 
     # Detect ZK/math-heavy over the *same* files protocol detection scans —
     # respecting ``inScope`` so an out-of-scope math lib/mock can't force a false
@@ -336,6 +427,7 @@ def run_target_profile(
     scope: dict,
     *,
     protocol_type: str = "",
+    fork_delta: dict | None = None,
     output_dir: Path | None = None,
 ) -> TargetProfile:
     """Build a target-profile.json from repo analysis and scope.json.
@@ -348,8 +440,15 @@ def run_target_profile(
         Parsed scope.json dict (from Phase 0.1).
     protocol_type:
         Override auto-detected protocol type (e.g. "vault", "lending").
+    fork_delta:
+        Parsed p1 ``fork-delta.json`` when one already exists for this target,
+        used to fill ``selection.forkedFromKnown``; ``None`` leaves it empty.
     output_dir:
-        If set, phase working directory for raw output.
+        Accepted for signature parity with the sibling p0 ``run_*`` entrypoints
+        (the caller persists ``target-profile.json`` into it); this function
+        builds the profile in memory and writes nothing. The docstring used to
+        advertise it as a "phase working directory for raw output", which no
+        line of the body ever honoured (#3097).
     """
     _log("starting target profile generation")
     profile = TargetProfile()
@@ -374,16 +473,24 @@ def run_target_profile(
         _log(f"priority objectives: {profile.priorityObjectives}")
 
     # 3. Pre-fill selection criteria
-    profile.selection = detect_selection_criteria(repo, scope)
+    profile.selection = detect_selection_criteria(
+        repo, scope, fork_delta=fork_delta,
+    )
     _log(
         f"selection: zkOrMathHeavy={profile.selection.zkOrMathHeavy}, "
-        f"previousAudits={profile.selection.previousAuditsAvailable}"
+        f"previousAudits={profile.selection.previousAuditsAvailable}, "
+        f"durationDays={profile.selection.durationDays}, "
+        f"forkedFromKnown={profile.selection.forkedFromKnown or '-'}"
     )
 
     # profile.competitiveEdge and profile.notes are intentionally left at their
     # empty defaults here: they capture reviewer judgement (team edge, scoping
     # caveats) that is filled in manually / by the driving agent, not auto-derived
     # from source. They stay in the artifact schema for that later pass (#1749).
+    # ``selection.prizePool`` and ``selection.scannerAlignment`` are manual-fill
+    # for the same reason: neither has a p0-derivable source — the prize pool
+    # lives on the competition page, scanner alignment is a reviewer call — and
+    # inventing either would be a guess, so they stay at 0/"" (#3095).
 
     _log("done")
     return profile

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 
 import pytest
 
@@ -569,9 +570,14 @@ class TestOutputArtefacts:
         analyze_oapp_integration_misuse(simple_receive_input, output_dir=tmp_path)
         assert (tmp_path / "oapp-integration-misuse.json").exists()
 
-    def test_saves_md_file(self, tmp_path, simple_receive_input):
+    def test_does_not_write_doomed_md_file(self, tmp_path, simple_receive_input):
+        # Was `test_saves_md_file`, which asserted the module wrote its own
+        # `.md`. Both shipped callers re-render that exact filename from
+        # `audit_core.render` the moment this returns, so the module's richer
+        # markdown was clobbered in every real run and the assertion only ever
+        # held inside the test. One renderer now owns the file. (#2551)
         analyze_oapp_integration_misuse(simple_receive_input, output_dir=tmp_path)
-        assert (tmp_path / "oapp-integration-misuse.md").exists()
+        assert not (tmp_path / "oapp-integration-misuse.md").exists()
 
     def test_json_parseable(self, tmp_path, simple_receive_input):
         analyze_oapp_integration_misuse(simple_receive_input, output_dir=tmp_path)
@@ -703,3 +709,253 @@ class TestLikelyOutcomesSummary:
         # at-a-glance outcomes summary (every category maps to a bucket).
         for sc in report.scenarios:
             assert sc.title in section, f"{sc.category} dropped from Likely Outcomes"
+
+
+# ── LayerZero hook-registry accuracy ─────────────────────────────────
+
+
+class TestLayerZeroHookAccuracy:
+    """The hook inventory is what an auditor reads to know which surface to
+    review and who may call it; a wrong row sends them at the wrong code."""
+
+    @staticmethod
+    def _hooks() -> dict[str, IntegrationSurface]:
+        return {h.name: h for h in get_hook_registry("layerzero")("layerzero")}
+
+    def test_lz_receive_alert_is_not_an_inspector(self):
+        # lzReceiveAlert was inventoried as a MessageLib-called OApp "pre-hook
+        # message inspector" that can revert. It is an unrestricted EndpointV2
+        # function that only emits an event, called by the Executor in a
+        # separate transaction after an lzReceive already failed — it inspects
+        # nothing and can reject nothing. (#2527)
+        alert = self._hooks()["lzReceiveAlert"]
+        assert alert.hookType == "event"
+        assert alert.module == "Endpoint"
+        assert alert.callerRestriction == "none"
+        assert alert.canRevert is False
+
+    def test_msg_inspector_surface_is_inventoried(self):
+        # The real inspector surface, IOAppMsgInspector.inspect, was missing
+        # from the registry entirely, so the inspector-reject scenario pointed
+        # at a hook with no inventory row behind it. (#2527)
+        inspect = self._hooks()["inspect"]
+        assert inspect.hookType == "inspector"
+        assert inspect.module == "OApp"
+        assert inspect.callerRestriction == "self (send path)"
+        assert inspect.mutatesState is False
+
+    def test_exactly_one_inspector_surface(self):
+        # Two rows claiming hookType "inspector" would leave the auditor
+        # guessing which one the inspector scenario means. (#2527)
+        inspectors = [h for h in self._hooks().values() if h.hookType == "inspector"]
+        assert [h.name for h in inspectors] == ["inspect"]
+
+    def test_inspector_scenario_resolves_to_an_inventoried_hook(self):
+        # `_gen_inspector_reject` targeted "messageInspector", a name no
+        # surface in the report carries, so the scenario's targetHook could
+        # not be cross-referenced against the Hook Inventory table. (#2527)
+        inp = OAppIntegrationInput(protocol="layerzero", hasMessageInspector=True)
+        report = analyze_oapp_integration_misuse(inp)
+        sc = [s for s in report.scenarios if s.id == "inspector-unexpected-reject"][0]
+        assert sc.targetHook in {s.name for s in report.surfaces}
+
+
+# ── Inspector reject is a send-path hazard ───────────────────────────
+
+
+class TestInspectorRejectIsSendSide:
+    @staticmethod
+    def _scenario() -> MisuseScenario:
+        inp = OAppIntegrationInput(protocol="layerzero", hasMessageInspector=True)
+        report = analyze_oapp_integration_misuse(inp)
+        return [s for s in report.scenarios if s.id == "inspector-unexpected-reject"][0]
+
+    def test_consequences_are_send_side(self):
+        # The scenario claimed a rejecting inspector "censors or delays" valid
+        # inbound messages. The OApp calls inspect() on its own send path
+        # before _lzSend, so a rejection reverts the sender's transaction and
+        # no packet ever exists to be censored or delayed. (#2528)
+        sc = self._scenario()
+        assert "censor" not in sc.protocolConsequence.lower()
+        assert "delay" not in sc.protocolConsequence.lower()
+        assert "no packet" in sc.protocolConsequence.lower()
+        assert "revert" in sc.protocolConsequence.lower()
+
+    def test_harness_targets_the_send_path(self):
+        # The old harness ("send valid message matching rejection criteria")
+        # tells a Phase-5 engineer to drive the receive side, where nothing
+        # happens. The reproducing harness sets msgInspector to a reverting
+        # contract and asserts send() reverts. (#2528)
+        sc = self._scenario()
+        assert "msgInspector" in sc.recommendedHarness
+        assert "send()" in sc.recommendedHarness
+
+    def test_owner_swap_risk_recorded(self):
+        # msgInspector is owner-settable, so the standing risk is that the
+        # owner can brick every outbound send at any time — the part of this
+        # scenario that actually matters to an auditor. (#2528)
+        sc = self._scenario()
+        assert "msgInspector" in sc.oappConsequence
+
+    @staticmethod
+    def _buckets(md: str) -> dict[str, list[str]]:
+        """Map each 'Likely Outcomes' bucket to the scenario titles under it."""
+        section = TestLikelyOutcomesSummary._outcomes_section(md)
+        buckets: dict[str, list[str]] = {}
+        current: str | None = None
+        for line in section.splitlines():
+            head = re.match(r"\*\*([\w-]+):\*\* \d+ scenario", line)
+            if head:
+                current = head.group(1)
+                buckets[current] = []
+            elif line.startswith("- ") and current:
+                buckets[current].append(line[2:])
+        return buckets
+
+    def test_not_bucketed_as_stuck_or_censored(self):
+        # The outcome summary filed inspector-reject under both stuck-message
+        # and censorship, two outcomes a send-path view hook cannot cause: a
+        # rejection reverts the sender's own transaction, so no message exists
+        # to be stuck or censored. (#2528)
+        inp = OAppIntegrationInput(protocol="layerzero", hasMessageInspector=True)
+        buckets = self._buckets(_render_markdown(
+            analyze_oapp_integration_misuse(inp),
+        ))
+        title = self._scenario().title
+        assert not any(title in t for t in buckets.get("Stuck-Message", []))
+        assert not any(title in t for t in buckets.get("Censorship", []))
+        assert any(title in t for t in buckets["Send-Availability"])
+
+
+# ── Partial mutation only on a real detected surface ─────────────────
+
+
+class TestPartialMutationGrounding:
+    def test_no_critical_from_the_synthetic_default_surface(self):
+        # A target with zero detected OApp features — exactly what the MCP
+        # tool builds when the code scan finds nothing — scored
+        # "critical — 1 critical OApp misuse scenario(s) detected", because
+        # the generator fired on the placeholder surface the module itself
+        # supplies. An unfounded critical costs an auditor a real review. (#2529)
+        report = analyze_oapp_integration_misuse(OAppIntegrationInput())
+        ids = {s.id for s in report.scenarios}
+        assert "receiver-partial-mutation" not in ids
+        assert "critical" not in report.riskSummary
+
+    def test_still_fires_on_a_declared_receive_surface(self):
+        # Withholding the scenario must not silence it where a real mutating
+        # receive hook was actually established. (#2529)
+        inp = OAppIntegrationInput(
+            surfaces=[IntegrationSurface(
+                name="lzReceive", hookType="receive", module="Endpoint",
+                canRevert=True, mutatesState=True,
+            )],
+        )
+        report = analyze_oapp_integration_misuse(inp)
+        assert "receiver-partial-mutation" in {s.id for s in report.scenarios}
+
+    def test_precondition_drops_the_nonexistent_try_catch(self):
+        # The precondition read "Protocol uses try/catch around receive".
+        # EndpointV2.lzReceive calls the receiver with no try/catch, so the
+        # scenario could never be reached on the stated condition. (#2529)
+        report = analyze_oapp_integration_misuse(OAppIntegrationInput(
+            protocol="layerzero",
+        ))
+        sc = [s for s in report.scenarios if s.id == "receiver-partial-mutation"][0]
+        assert not any(p.startswith("Protocol uses try/catch") for p in sc.preconditions)
+
+    def test_consequence_matches_evm_semantics(self):
+        # protocolConsequence claimed the protocol "marks message delivered"
+        # after a revert. The revert unwinds _clearPayload too, so the payload
+        # is not cleared and the message stays retryable — the opposite. (#2529)
+        report = analyze_oapp_integration_misuse(OAppIntegrationInput(
+            protocol="layerzero",
+        ))
+        sc = [s for s in report.scenarios if s.id == "receiver-partial-mutation"][0]
+        assert "delivered" not in sc.protocolConsequence.lower()
+        assert "retryable" in sc.protocolConsequence.lower()
+
+    def test_harness_is_not_a_foregone_conclusion(self):
+        # "check if storage A persists despite revert" has one possible
+        # outcome the EVM guarantees; a harness must be able to fail. (#2529)
+        report = analyze_oapp_integration_misuse(OAppIntegrationInput(
+            protocol="layerzero",
+        ))
+        sc = [s for s in report.scenarios if s.id == "receiver-partial-mutation"][0]
+        assert "persists despite revert" not in sc.recommendedHarness
+
+
+# ── Assumption / invariant operator agreement ────────────────────────
+
+
+_REL_OPS = re.compile(r"==|!=|>=|<=|>|<")
+
+
+class TestAssumptionInvariantAgreement:
+    def test_value_conservation_assumption_is_an_equality(self):
+        # The assumption text — the line a Phase-5 engineer encodes — read
+        # `amountSent >= amountReceived + dust`, which every value-destroying
+        # bug satisfies: an OFT minting half the sent amount passes it while
+        # the record claims to cover "value created or destroyed". (#2530)
+        inv = _value_conservation_invariants(
+            OAppIntegrationInput(hasDecimalConversion=True),
+        )
+        send_recv = [a for a in inv if a.id == "value-conservation-send-receive"][0]
+        assert ">=" not in send_recv.assumption
+        assert "==" in send_recv.assumption
+
+    def test_assumption_and_invariant_use_the_same_operator(self, full_featured_input):
+        # An assumption stating `>=` beside an invariant stating `==` is a
+        # property that silently passes for the bug it is meant to catch.
+        # Wherever both fields state a relation, it must be the same one. (#2530)
+        report = analyze_oapp_integration_misuse(full_featured_input)
+        for a in report.assumptions:
+            lhs = set(_REL_OPS.findall(a.assumption))
+            rhs = set(_REL_OPS.findall(a.invariant))
+            if lhs and rhs:
+                assert lhs == rhs, f"{a.id}: assumption {lhs} vs invariant {rhs}"
+
+    def test_dust_mitigation_note_quotes_the_equality(self):
+        # The client-facing mitigation note repeated the same weak `>=` form,
+        # so the advice shipped in the report contradicted the invariant. (#2530)
+        report = analyze_oapp_integration_misuse(
+            OAppIntegrationInput(hasDecimalConversion=True),
+        )
+        sc = [s for s in report.scenarios if s.id == "decimal-conversion-loss"][0]
+        assert "amountSent >= amountReceived" not in sc.mitigationNote
+        assert "amountSent == amountReceived + dustAccounted" in sc.mitigationNote
+
+
+# ── Single markdown renderer ─────────────────────────────────────────
+
+
+class TestSingleRenderer:
+    def test_module_leaves_md_to_the_shared_renderer(self, tmp_path,
+                                                     full_featured_input):
+        # The module wrote its 82-line `.md`, then every shipped caller
+        # re-rendered the same filename via `audit_core.render` and clobbered
+        # it — 'Likely Outcomes', 'Risk summary', 'Mitigation' and
+        # 'Preconditions' were all absent from the file an auditor opens. Only
+        # the shared renderer writes the file now, so nothing is written to be
+        # thrown away. (#2551)
+        analyze_oapp_integration_misuse(full_featured_input, output_dir=tmp_path)
+        md_path = tmp_path / "oapp-integration-misuse.md"
+        assert not md_path.exists()
+
+    def test_shared_renderer_output_survives_the_module(self, tmp_path,
+                                                        full_featured_input):
+        # Reproduces the caller sequence: the module writes the JSON, then the
+        # caller renders the `.md`. Previously the module's markdown existed
+        # only between those two steps. (#2551)
+        from audit_core.render import render as _render_md
+
+        report = analyze_oapp_integration_misuse(
+            full_featured_input, output_dir=tmp_path,
+        )
+        json_path = tmp_path / "oapp-integration-misuse.json"
+        data = json.loads(json_path.read_text())
+        md_path = json_path.with_suffix(".md")
+        md_path.write_text(_render_md(json_path.name, data) + "\n")
+        on_disk = md_path.read_text()
+        assert on_disk == _render_md(json_path.name, report.to_dict()) + "\n"
+        assert "# OApp Integration Misuse" in on_disk

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 
 from audit_core.phases.p2_threat_modeling.expected_policies import (
+    _POLICY_SIGNAL_RE,
     _categorise,
     run_expected_policies,
 )
@@ -123,3 +124,66 @@ class TestRun:
         data = json.loads((out / "expected-policies.json").read_text())
         assert data["policyCount"] >= 3
         assert data["policies"][0]["valueAffecting"] is True
+
+
+_STEM_SOL = """// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+contract R {
+    /// @notice Rewards are distributed to stakers.
+    function claimRewards() external {}
+
+    /// @notice Fees are allocated to the treasury.
+    function collectFees() external {}
+
+    /// @notice Yield is distributed proportionally to LP shares.
+    function harvest() external {}
+
+    /// @notice A depositor is entitled to a share of the vault.
+    function shareOf(address user) external view returns (uint256) {}
+
+    /// @notice Swaps the input token for the output token.
+    function swap(uint256 amountIn) external {}
+}
+"""
+
+
+class TestPolicySignalStems:
+    def test_inflected_stems_reconstruct_policies(self, tmp_path):
+        # The signal gate closed its alternation with `)\b` while `distribut`,
+        # `allocat`, `entitl` and `proportional` were left truncated, so they could
+        # only match when followed by a non-word character — never in real English.
+        # Archetypal reward-basis / fee-routing NatSpec ("Rewards are distributed…",
+        # "Fees are allocated…", "…proportionally…") produced policyCount == 0, so
+        # the p4 spec-conformance lane got an empty catalog for exactly the
+        # value-affecting policies this producer exists to reconstruct. (#2503)
+        (tmp_path / "src").mkdir()
+        (tmp_path / "src" / "R.sol").write_text(_STEM_SOL)
+        r = run_expected_policies(tmp_path)
+        funcs = {p["function"] for p in r["policies"] if p["source"] == "natspec"}
+        assert {"claimRewards", "collectFees", "harvest", "shareOf"} <= funcs
+        by_fn = {p["function"]: p for p in r["policies"] if p["source"] == "natspec"}
+        assert by_fn["claimRewards"]["category"] == "reward-basis"
+        assert by_fn["collectFees"]["category"] == "fee-routing"
+        assert all(by_fn[f]["valueAffecting"] is True
+                   for f in ("claimRewards", "collectFees", "harvest"))
+
+    def test_descriptive_natspec_still_gated_out(self, tmp_path):
+        # Un-truncating the stems must not turn the noise gate into a pass-through:
+        # a purely descriptive sentence carries no normative or distributive claim
+        # and stays out of the catalog. (#2503)
+        (tmp_path / "src").mkdir()
+        (tmp_path / "src" / "R.sol").write_text(_STEM_SOL)
+        r = run_expected_policies(tmp_path)
+        assert all(p.get("function") != "swap" for p in r["policies"])
+
+    def test_normative_verbs_match_their_inflections(self):
+        # Same trailing-`\b` defect: `ensure`/`enforce`/`guarantee` never matched
+        # "ensures"/"enforced"/"guarantees", the ordinary NatSpec voice for a rule
+        # the code must uphold. (#2503)
+        for sent in (
+            "The vault ensures the shortfall is socialized.",
+            "Withdrawal limits are enforced per epoch.",
+            "Repayment of principal is guaranteed by the reserve.",
+        ):
+            assert _POLICY_SIGNAL_RE.search(sent), sent

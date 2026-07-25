@@ -168,7 +168,7 @@ individual `*_scan` vanished after you moved phases.
 
 **Cause.** **This is almost always phase gating, not a bug.** The server tags
 every tool by phase and only exposes the active set. Calling `set_phase("p3")`
-narrows p3 from ~61 tools to ~16, and folds the individual scanners into
+narrows the 219-tool surface to 27, and folds the 66 individual scanners into
 `p3-scan:{core,erc,aa,crypto}` sub-groups you opt into on demand. Starting the
 server with `--phase p3` or `AUDIT_CORE_MCP_PHASES=p3` does the same up front.
 Nothing is removed — it's one `set_phase` away.

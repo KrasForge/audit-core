@@ -280,11 +280,18 @@ def _enclosing_function_body(text: str, pos: int) -> str:
     return text[start:]
 
 
-def scan_integration_hazards(
+def scan_integrations_and_hazards(
     repo: Path,
     scope: dict,
-) -> list[IntegrationHazard]:
-    """Scan sources for version-specific integration hazards."""
+) -> tuple[list[tuple[str, str]], list[IntegrationHazard]]:
+    """Scan sources for the integrated ``(protocol, version)`` pairs *and* the
+    version-specific hazards.
+
+    The two travel together because the pack set that decides applicability is
+    exactly the set of detected integrations — a caller that wants "what does
+    this target compose with" must not have to re-walk and re-read the sources
+    to get it. (#3068)
+    """
     from audit_core.phases.p1_fingerprinting.fork_delta import (
         _blank_block_comments,
     )
@@ -296,8 +303,17 @@ def scan_integration_hazards(
 
     # An explicit ``null`` in scope.json is not an absent key, so ``or []``
     # rather than a ``get`` default — otherwise the filter iterates None.
-    in_scope: list[str] = scope.get("inScope") or []
-    out_scope: list[str] = scope.get("outOfScope") or []
+    # Individual entries need the same treatment: a partially-filled scope
+    # (``{"outOfScope": [null]}``) handed a non-str to ``startswith`` and aborted
+    # the whole phase with a TypeError, so no integration-hazards.json was
+    # written at all. Drop non-str entries the way ``skeleton._in_scope``
+    # does. (#3066)
+    in_scope: list[str] = [
+        s for s in (scope.get("inScope") or []) if isinstance(s, str)
+    ]
+    out_scope: list[str] = [
+        s for s in (scope.get("outOfScope") or []) if isinstance(s, str)
+    ]
 
     # Read and comment-strip every in-scope file up front. The walk is sorted so
     # the result — and in particular which hazards survive the array cap — is
@@ -333,7 +349,10 @@ def scan_integration_hazards(
     ]
 
     hazards: list[IntegrationHazard] = []
-    seen: set[tuple[str, str, int, str]] = set()
+    # Keyed on the PROTOCOL, not the version, and mapped to the hazard already
+    # emitted so a second pack for the same protocol merges into it rather than
+    # appending a duplicate. (#3067)
+    seen: dict[tuple[str, str, int, str], IntegrationHazard] = {}
 
     for rel, cleaned in sources:
         for pack in applicable:
@@ -355,10 +374,25 @@ def scan_integration_hazards(
                         if next_semi != -1 and (next_brace == -1 or next_semi < next_brace):
                             continue
                     line_no = cleaned.count("\n", 0, tm.start()) + 1
-                    key = (rel, pack["version"], line_no, hz["hazard"])
-                    if key in seen:
+                    # The key carried the version, so a migration adapter that
+                    # imports both ``ILendingPool`` (v2) and
+                    # ``IPoolAddressesProvider`` (v3) made the aave v2 and v3
+                    # packs — whose hazard text is identical — each emit the same
+                    # ``executeOperation`` critical at the same file:line,
+                    # inflating summary.total/critical and listing one bug twice
+                    # in the report. Key on the protocol and collapse the
+                    # duplicate into a single hazard that names both candidate
+                    # versions; which one this callsite belongs to is not
+                    # decidable from the source. (#3067)
+                    key = (rel, pack["protocol"], line_no, hz["hazard"])
+                    prior = seen.get(key)
+                    if prior is not None:
+                        versions = prior.version.split("/")
+                        if pack["version"] not in versions:
+                            prior.version = "/".join(sorted(
+                                versions + [pack["version"]]
+                            ))
                         continue
-                    seen.add(key)
                     # Scope the guard search to the trigger's own function body,
                     # so an unrelated require/onlyOwner elsewhere in the file does
                     # not downgrade an unguarded callback critical→low. (#898)
@@ -368,7 +402,7 @@ def scan_integration_hazards(
                     note = hz["note"]
                     if guard_found:
                         note = f"{note} (mitigating guard present)"
-                    hazards.append(IntegrationHazard(
+                    hazard = IntegrationHazard(
                         protocol=pack["protocol"],
                         version=pack["version"],
                         file=rel,
@@ -378,15 +412,32 @@ def scan_integration_hazards(
                         guardFound=guard_found,
                         risk=risk,
                         note=note,
-                    ))
+                    )
+                    # Packs that collapse here share their hazard text, hence the
+                    # same guard shape, so the first pack's guard verdict stands
+                    # for the merged entry; only ``version`` accumulates. (#3067)
+                    seen[key] = hazard
+                    hazards.append(hazard)
 
     # Order most-severe-first before anyone slices this list: the artifact array
     # is capped, and keeping whichever hazards the filesystem walk yielded first
     # silently dropped criticals behind 200 low/high entries from earlier
     # files. (#2852)
     hazards.sort(key=_hazard_order)
-    _log(f"found {len(hazards)} integration hazards")
-    return hazards
+    integrations = [(pack["protocol"], pack["version"]) for pack in applicable]
+    _log(
+        f"found {len(integrations)} integrations, "
+        f"{len(hazards)} integration hazards"
+    )
+    return integrations, hazards
+
+
+def scan_integration_hazards(
+    repo: Path,
+    scope: dict,
+) -> list[IntegrationHazard]:
+    """Scan sources for version-specific integration hazards."""
+    return scan_integrations_and_hazards(repo, scope)[1]
 
 
 def run_integration_packs_scan(
@@ -396,10 +447,20 @@ def run_integration_packs_scan(
     output_dir: Path | None = None,
 ) -> dict:
     """Standalone runner → dict ready for JSON serialisation."""
-    # ``scan_integration_hazards`` returns the set already severity-ordered, so
-    # the cap keeps the criticals rather than evicting them. (#2852)
-    hazards = scan_integration_hazards(repo, scope)
-    protocols = sorted({f"{h.protocol}-{h.version}" for h in hazards})
+    # ``scan_integrations_and_hazards`` returns the set already severity-ordered,
+    # so the cap keeps the criticals rather than evicting them. (#2852)
+    integrations, hazards = scan_integrations_and_hazards(repo, scope)
+    # ``protocols`` was derived from the hazard list, so a protocol the target
+    # demonstrably composes with but happens to use *correctly* — a Uniswap-v3
+    # price read through ``observe()``, no callbacks — vanished: the artifact
+    # claimed the target composes with nothing while ``detect_integrations`` on
+    # the same source returns ``uniswap v3``, and the composability/threat-model
+    # consumers that read this key saw no dependency at all. Derive it from the
+    # packs that actually matched, and keep the (narrower) "produced a hazard"
+    # view under its own key so neither question needs the other's answer.
+    # (#3068)
+    protocols = sorted({f"{p}-{v}" for p, v in integrations})
+    hazard_protocols = sorted({f"{h.protocol}-{h.version}" for h in hazards})
     emitted = hazards[:_HAZARD_CAP]
     return {
         "integrationHazards": [asdict(h) for h in emitted],
@@ -414,6 +475,9 @@ def run_integration_packs_scan(
             "unguarded": sum(1 for h in hazards if not h.guardFound),
             "returned": len(emitted),
             "truncated": len(hazards) > _HAZARD_CAP,
+            # Every detected integration, hazard or not (#3068); the subset that
+            # produced at least one hazard stays available separately.
             "protocols": protocols,
+            "hazardProtocols": hazard_protocols,
         },
     }

@@ -338,3 +338,109 @@ class TestPhase3Invariants:
             "matchesRiskCluster": "Fund Drain", "reason": "r",
             "confidence": 0.9}])
         assert validate_audit_output(out)["errorCount"] == 0
+
+
+class TestPhase4Invariants:
+    """`_check_invariants` covered p0/p1/p2/p3/p6 but no p4 artefact at all, and
+    `_check_findings_invariants` was wired only into the pack subtree path — so a
+    p4 findings ledger whose `findings` array held strings, nulls or a row with a
+    numeric id and a made-up severity passed `audit-core validate` with zero
+    errors, and the corruption only surfaced when p6/p7/p8 crashed on it.
+    (#2470)"""
+
+    def _p4(self, out: Path, name: str, data: dict) -> None:
+        (out / "p4_manual_review" / name).write_text(json.dumps(data))
+
+    def _issues(self, out: Path, sev: str) -> list[dict]:
+        return [i for i in validate_audit_output(out)["issues"]
+                if i["severity"] == sev]
+
+    def test_corrupt_findings_ledger_is_not_clean(self, tmp_path):
+        # The issue's own reproduction: strings, nulls and a row with a numeric
+        # id and an invalid severity all validated clean. (#2470)
+        out = _init(tmp_path)
+        self._p4(out, "findings.json", {
+            "findings": ["F-001", None, {"id": 3, "severity": "CRITICAL!!"}],
+            "notes": "",
+        })
+        errors = self._issues(out, "error")
+        paths = [i["path"] for i in errors]
+        assert "findings[0]" in paths
+        assert "findings[1]" in paths
+        assert "findings[2].id" in paths
+        assert "findings[2].severity" in paths
+
+    def test_non_numeric_finding_line_is_an_error(self, tmp_path):
+        out = _init(tmp_path)
+        self._p4(out, "findings.json", {"findings": [
+            {"id": "F-001", "severity": "high", "file": "src/V.sol",
+             "line": "42"}]})
+        assert any(i["path"] == "findings[0].line"
+                   for i in self._issues(out, "error"))
+
+    def test_reporting_ladder_severities_are_accepted(self, tmp_path):
+        # A manual finding is graded on the p7/p8 ladder (Critical …
+        # Informational), not the four-value detector vocabulary — flagging an
+        # ordinary Critical would be a false alarm. (#2470)
+        out = _init(tmp_path)
+        self._p4(out, "findings.json", {"findings": [
+            {"id": f"F-{n:03d}", "severity": sev, "file": "src/V.sol", "line": 1}
+            for n, sev in enumerate(
+                ("Critical", "high", "medium", "LOW", "info", "informational"))]})
+        assert self._issues(out, "error") == []
+
+    def test_ungraded_finding_is_not_flagged(self, tmp_path):
+        # `add_finding` may record a finding before it is graded; an empty
+        # severity is "not graded yet", not an invalid one. (#2470)
+        out = _init(tmp_path)
+        self._p4(out, "findings.json", {"findings": [
+            {"id": "F-001", "severity": "", "file": "src/V.sol", "line": 7}]})
+        assert self._issues(out, "error") == []
+
+    def test_suspicious_site_elements_are_checked(self, tmp_path):
+        out = _init(tmp_path)
+        self._p4(out, "suspicious-sites.json", {"sites": [
+            "src/V.sol:withdraw",
+            {"file": "src/V.sol", "function": "withdraw", "severity": "bogus"},
+        ]})
+        paths = [i["path"] for i in self._issues(out, "error")]
+        assert "sites[0]" in paths
+        assert "sites[1].severity" in paths
+
+    def test_unlocated_suspicious_site_is_a_warning(self, tmp_path):
+        # A site may be located by function/reason alone, so a blank file is a
+        # warning — withhold the hard signal rather than guess. (#2470)
+        out = _init(tmp_path)
+        self._p4(out, "suspicious-sites.json", {"sites": [
+            {"file": "", "function": "withdraw", "reason": "unchecked"}]})
+        result = validate_audit_output(out)
+        assert result["errorCount"] == 0
+        assert any(i["path"] == "sites[0].file" for i in result["issues"])
+
+    def test_exploit_candidate_elements_are_checked(self, tmp_path):
+        out = _init(tmp_path)
+        self._p4(out, "exploit-candidates.json", {"candidates": [
+            None,
+            {"findingId": ["F-001"], "severity": "high"},
+        ]})
+        paths = [i["path"] for i in self._issues(out, "error")]
+        assert "candidates[0]" in paths
+        assert "candidates[1].findingId" in paths
+
+    def test_a_real_clean_phase4_still_validates(self, tmp_path):
+        out = _init(tmp_path)
+        self._p4(out, "findings.json", {"findings": [
+            {"id": "F-001", "lane": "accounting", "status": "confirmed",
+             "severity": "high", "title": "Share rounding drains the vault",
+             "file": "src/Vault.sol", "line": 42, "description": "d"}],
+            "notes": ""})
+        self._p4(out, "suspicious-sites.json", {"sites": [
+            {"file": "src/Vault.sol", "function": "withdraw",
+             "reason": "unchecked transfer", "lane": "accounting",
+             "severity": "medium"}]})
+        self._p4(out, "exploit-candidates.json", {"candidates": [
+            {"findingId": "F-001", "lane": "accounting", "title": "t",
+             "severity": "high", "attackPath": "p", "readyForPoc": True}]})
+        result = validate_audit_output(out)
+        assert result["errorCount"] == 0, result["issues"]
+        assert result["warningCount"] == 0, result["issues"]

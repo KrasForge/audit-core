@@ -17,7 +17,7 @@ from datetime import date
 from pathlib import Path
 
 from audit_core.models import EffortEstimate, EffortSegment
-from audit_core.runner import log
+from audit_core.runner import log, save_raw
 
 PHASE = "0.5"
 
@@ -553,6 +553,38 @@ def _zero_work_lever(scope: dict, est: EffortEstimate) -> str:
     )
 
 
+def _render_summary(est: EffortEstimate) -> str:
+    """A human-readable digest for ``raw/`` — deliberately *not* the JSON
+    artefact (the caller owns the canonical ``effort-estimate.json`` write)."""
+    lines = [
+        "Phase 0.5 — effort estimate (nSLOC × complexity)",
+        "",
+        f"nSLOC total               : {est.nslocTotal} ({est.nslocSource})",
+        f"baseline nSLOC/auditor-day: {est.baselineNslocPerDay}",
+        f"segments                  : {len(est.segments)}",
+    ]
+    for s in est.segments:
+        lines.append(
+            f"  - {s.name}  {s.nsloc} nSLOC  ×{s.multiplier} "
+            f"[{s.complexityTier}]  {s.auditorDays}d"
+            + (f"  ({', '.join(s.factors)})" if s.factors else "")
+        )
+    lines.extend([
+        f"review-days               : {est.reviewDaysTotal}",
+        f"auditor-days              : {est.auditorDaysTotal} "
+        f"(review × {1 + est.overheadFraction:.2f})",
+        f"calendar-days needed      : {est.calendarDaysNeeded} "
+        f"({est.auditors} auditor(s), efficiency {est.parallelEfficiency})",
+        f"usable capacity           : {est.usableCapacityDays}d of "
+        f"{est.windowBusinessDays} business day(s) / {est.windowDays} calendar",
+        f"coverage gate             : {est.coverageGate.upper()}",
+        f"levers                    : {len(est.levers)}",
+    ])
+    for lever in est.levers:
+        lines.append(f"  - {lever}")
+    return "\n".join(lines) + "\n"
+
+
 def run_effort_estimate(
     repo: Path,
     scope: dict,
@@ -586,6 +618,13 @@ def run_effort_estimate(
         Parsed target-profile.json — its ``selection`` signals
         (``forkedFromKnown``, ``previousAuditsAvailable``, ``zkOrMathHeavy``)
         feed the per-segment complexity multipliers.
+    output_dir:
+        Phase-0 output directory. Both wrappers already pass it, but it was
+        accepted and never read *and* never documented, so nothing said whether
+        it was inert on purpose (#3122). It now carries the same meaning as in
+        the sibling 0.B runner: a human-readable segment digest is written to
+        ``<output_dir>/raw/effort-estimate-summary.txt``. ``None`` writes no
+        digest; the caller still owns the canonical ``effort-estimate.json``.
     """
     _log("starting effort estimate")
     est = EffortEstimate(baselineNslocPerDay=BASELINE_NSLOC_PER_DAY)
@@ -692,6 +731,16 @@ def run_effort_estimate(
             f"add auditors: ~{fit:.1f}× current headcount fits the window",
             "or cut scope to the highest-value segments",
         ])
+
+    # Persist the digest only once the estimate is final — the gate and levers
+    # above are part of what makes it worth reading (#3122). The digest is
+    # ancillary to the estimate, so an unwritable output dir degrades to "no
+    # digest" rather than throwing the computed estimate away.
+    if output_dir is not None:
+        try:
+            save_raw(output_dir, "effort-estimate-summary", _render_summary(est))
+        except OSError as exc:
+            _log(f"could not write raw digest to {output_dir}: {exc}")
 
     _log(
         f"nSLOC={est.nslocTotal} ({est.nslocSource}), "

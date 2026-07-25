@@ -19,10 +19,12 @@ Call `set_phase("p4")` first. **Run every tool below whose precondition the targ
 - [ ] `review_workspace` — Phase 4B — Semi-automated review: accounting equations, diff targets, MEV surface, fuzz scaffolds, cross-contract accounting.
 - [ ] `surface_sweep` — Phase 4 — Enumerate every downstream consequence of each attacker-controlled / privileged entrypoint.
 
-## External binaries this phase invokes (3)
+## External binaries this phase invokes (5)
 
 From `tools_report` / the Phase-0 pre-flight. A missing binary degrades gracefully (its tool records a `skippedReason`); install it to un-degrade.
 
 - [ ] `cargo-audit` (cargo-audit) — install: `cargo install cargo-audit`
+- [ ] `forge` (Foundry (forge)) — install: `curl -L https://foundry.paradigm.xyz | bash && foundryup   (or bash scripts/install-audit-toolchains.sh)`
+- [ ] `npm` (npm) — install: `install Node.js 18+ — npm ships with Node.js`
 - [ ] `osv-scanner` (osv-scanner) — install: `go install github.com/google/osv-scanner/cmd/osv-scanner@latest`
 - [ ] `slither` (Slither) — install: `pipx install slither-analyzer   (or bash scripts/install-audit-toolchains.sh)`

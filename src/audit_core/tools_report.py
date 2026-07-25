@@ -104,7 +104,14 @@ TOOLS: list[ToolSpec] = [
     # reproducible` then fell through to `buildReproducible: false`, which reads
     # as a provenance red flag rather than as the missing binary the pre-flight
     # exists to install. (#3104)
-    ToolSpec("Foundry (forge)", "forge", "Dynamic", ("p0", "p1", "p3", "p5", "p6"),
+    # p4 too: `check_upgradeability` shells `forge build` / `forge inspect` for
+    # the storage-layout upgrade check, but the p4 tag was missing — so the
+    # generated p4 checklist named only three binaries, `/doctor` filed Foundry
+    # under every phase *but* manual review, and an auditor reconciling that
+    # checklist read the phase's binary surface as satisfied while the upgrade
+    # check was running degraded. (#2469)
+    ToolSpec("Foundry (forge)", "forge", "Dynamic",
+             ("p0", "p1", "p3", "p4", "p5", "p6"),
              install=f"curl -L https://foundry.paradigm.xyz | bash && foundryup   (or {_INSTALLER})"),
     ToolSpec("Echidna", "echidna", "Dynamic", ("p2", "p5"),
              install=_INSTALLER),
@@ -196,6 +203,15 @@ TOOLS: list[ToolSpec] = [
     # while the build/coverage lanes silently no-oped. (#3104)
     ToolSpec("Hardhat (npx)", "npx", "Toolchain", ("p0", "p1", "p3", "p5"),
              install="install Node.js 18+ — npx ships with npm"),
+    # `npm` had no ToolSpec either, so the binary three lanes shell out to was
+    # invisible to the same surfaces: p1 `dependency_scan` and p4
+    # `check_dependency_cves` both run `npm audit`, and p3
+    # `bytecode_evm_analysis` gates the WhatsABI runner on `npm`. Without a spec
+    # the p4 checklist claimed three binaries and a container without Node
+    # reconciled those lanes as complete while they silently no-oped — a missing
+    # dependency-CVE scan reading as "no CVEs". (#2469)
+    ToolSpec("npm", "npm", "Toolchain", ("p1", "p3", "p4"),
+             install="install Node.js 18+ — npm ships with Node.js"),
     ToolSpec("Bulloak", "bulloak", "Toolchain", ("p1", "p2"),
              install="cargo install bulloak"),
     ToolSpec("git-cliff", "git-cliff", "Toolchain", ("p1",),

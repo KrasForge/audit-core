@@ -453,12 +453,69 @@ _RISK_FAMILIES: dict[str, tuple[str, tuple[str, ...]]] = {
 }
 
 
+# ── mitigation polarity ────────────────────────────────────────────────────
+#
+# Substring matching is presence-only, so a boundary whose text states a
+# defence IS in place fired the cluster describing that defence's ABSENCE. p1
+# `control_plane_scan` emits the literal boundary "reentrancy guard → contract
+# (nonReentrant / ReentrancyGuard present)" for any repo that uses a guard, and
+# 2.1.2 turned it into a "Reentrancy via token callback" cluster (plus a
+# DeFiHackLabs reentrancy cluster) on protocols with no token callbacks at all
+# — and that phantom boundary counted toward the >=2-boundary promotion into
+# `topBugClasses`. Blanking the defence's own NAME before matching drops the
+# accidental keyword and leaves the rest of the boundary text intact. (#2532)
+
+#: Phrases that NAME a defence rather than describe a risky crossing.
+_MITIGATION_PHRASES: tuple[str, ...] = (
+    "reentrancy guard", "reentrancy_guard", "reentrancyguard",
+    "nonreentrant", "non-reentrant",
+)
+
+#: A defence named as absent or broken is a real risk signal, so it is left in
+#: place — "nonReentrant missing on withdraw" must still raise the cluster.
+_ABSENCE_MARKERS: tuple[str, ...] = (
+    "missing", "absent", "without", "lacks", "lacking", "unguarded",
+    "removed", "bypass", "no ", "not ",
+)
+
+#: characters of local context searched for an absence marker — polarity is a
+#: property of the phrase's neighbourhood, not of the whole boundary (a global
+#: check would also suppress "self-destruct present — … metamorphic risk").
+_POLARITY_WINDOW = 48
+
+
+def _mask_mitigations(text: str) -> str:
+    """Blank the spans of lower-cased *text* that only name a defence in place.
+
+    Each phrase is replaced by spaces of the same length, so every other
+    keyword keeps its position and its match. (#2532)
+    """
+    for phrase in _MITIGATION_PHRASES:
+        start = 0
+        while True:
+            idx = text.find(phrase, start)
+            if idx < 0:
+                break
+            end = idx + len(phrase)
+            window = text[max(0, idx - _POLARITY_WINDOW):end + _POLARITY_WINDOW]
+            if any(marker in window for marker in _ABSENCE_MARKERS):
+                start = end
+                continue
+            text = text[:idx] + " " * len(phrase) + text[end:]
+            start = end
+    return text
+
+
 def _boundary_text(boundary: dict | str) -> str:
     """Searchable text for a trust boundary: name + crossingData + validation +
     assumptions (2.1.1 emits generic NAMES, so the specific detector keywords —
-    twap/ecrecover/answeredInRound/… — only ever appear in crossingData)."""
+    twap/ecrecover/answeredInRound/… — only ever appear in crossingData).
+
+    Mitigation names are masked out first, so a boundary that merely records a
+    guard as present does not read as the risk that guard defends against.
+    (#2532)"""
     if not isinstance(boundary, dict):
-        return str(boundary).lower()
+        return _mask_mitigations(str(boundary).lower())
     parts: list[str] = [str(boundary.get("name", ""))]
     for key in ("crossingData", "validation", "assumptions"):
         v = boundary.get(key)
@@ -466,7 +523,7 @@ def _boundary_text(boundary: dict | str) -> str:
             parts.append(" ".join(str(x) for x in v))
         elif v:
             parts.append(str(v))
-    return " ".join(parts).lower()
+    return _mask_mitigations(" ".join(parts).lower())
 
 
 def _match_boundary_to_patterns(
@@ -562,10 +619,19 @@ def run_boundary_analysis(
         if count < 2:
             continue
         swc = _classify_swc(bc)
-        swc_note = f" [{swc[0]}]" if swc else ""
+        # `bugClass` is an IDENTIFIER, not a display string. p3
+        # `custom_pattern_matching.select_rule_categories` matches
+        # `topBugClasses` against its category triggers by exact set
+        # intersection, so the old tagged form ("price-manipulation [SWC-120]")
+        # matched nothing and the oracle / signature rule packs were never
+        # activated — while the sibling promoter
+        # `threat_tooling.run_stride_matrix` emits the name bare, making p3's
+        # behaviour depend on which producer won the dedup. The SWC id now
+        # rides in the rationale, still rendered beside the class. (#2531)
+        swc_note = f" [{swc[0]}: {swc[1]}]" if swc else ""
         top_bug_classes.append(BugClass(
-            bugClass=f"{bc}{swc_note}",
-            rationale=f"Appears across {count} trust boundaries",
+            bugClass=bc,
+            rationale=f"Appears across {count} trust boundaries{swc_note}",
         ))
 
     _log(f"risk clusters: {len(clusters)}, top bug classes: {len(top_bug_classes)}")

@@ -91,11 +91,33 @@ _HIGH_KEYWORDS: list[tuple[str, str]] = [
 ]
 
 
+def _refining_high_tier(critical_kw: str, name_lower: str) -> str | None:
+    """Return the HIGH tier when a HIGH keyword refines *critical_kw*.
+
+    A HIGH keyword that *contains* the critical keyword that matched is a
+    more specific spelling of the same token: ``previewDeposit`` is ERC-4626
+    preview math, not a deposit.  Because the critical list is scanned first
+    and matches on a bare substring, the four ``preview*`` HIGH entries were
+    unreachable and pure-view previews were queued as CRITICAL. (#2552)
+    Only a superstring counts — ``execute``/``pause`` do not contain
+    ``swap``/``emergency``, so ``executeSwap`` and ``emergencyPause`` stay
+    critical as documented above.
+    """
+    for high_kw, tier in _HIGH_KEYWORDS:
+        if len(high_kw) > len(critical_kw) and critical_kw in high_kw:
+            if high_kw in name_lower:
+                return tier
+    return None
+
+
 def _classify_entry_point(name: str) -> tuple[int, str]:
     """Return (priority, tier) for a function name.  Lower = higher priority."""
     name_lower = name.lower().replace("_", "")
     for kw, tier in _CRITICAL_KEYWORDS:
         if kw in name_lower:
+            refined = _refining_high_tier(kw, name_lower)
+            if refined is not None:
+                return 2, refined
             return 1, tier
     for kw, tier in _HIGH_KEYWORDS:
         if kw in name_lower:
@@ -125,12 +147,29 @@ def _extract_entry_points(
     # From fingerprint structural data
     for sf in fingerprint.get("structuralFingerprints", []):
         for fb in sf.get("functionBoundaries", []):
-            name = fb.get("name", fb.get("selector", ""))
-            if name:
+            # `FunctionBoundary.name` is a dataclass field defaulting to "" and
+            # is serialised via `asdict`, so the key is ALWAYS present — the
+            # `dict.get` default only fires on an absent key and the
+            # selector fallback never ran. Every boundary of a contract with no
+            # recovered ABI (no `abi` in the build artefact, an unverified
+            # on-chain target) was therefore dropped from the review queue
+            # instead of being queued under its selector. (#3221)
+            name = fb.get("name") or ""
+            selector = (fb.get("selector") or "").strip()
+            if selector and not selector.startswith("0x"):
+                selector = f"0x{selector}"
+            entry_point = name or selector
+            if entry_point:
                 entries.append({
-                    "entryPoint": name,
+                    "entryPoint": entry_point,
                     "rationale": "structural fingerprint",
                     "accessControl": "",
+                    # A boundary known only by its 4-byte selector carries no
+                    # semantics to tier on: hex digits spell keywords by
+                    # accident (`0x1feeab12` contains "fee"), which would
+                    # invent a CRITICAL entry out of coincidence. Flag it so
+                    # the queue leaves it at the medium default. (#3221)
+                    "unnamed": not name,
                 })
 
     # From ABI fingerprints
@@ -176,7 +215,12 @@ def _build_review_queue(
             continue
         seen.add(name)
 
-        priority, tier = _classify_entry_point(name)
+        if ep.get("unnamed"):
+            # Selector-only entry point — no name to classify, so it stays at
+            # the medium default rather than being tiered off hex. (#3221)
+            priority = 3
+        else:
+            priority, _tier = _classify_entry_point(name)
         queue.append(ReviewQueueEntry(
             priority=priority,
             entryPoint=name,
@@ -331,6 +375,42 @@ def _run_solidity_metrics(
     return complexity
 
 
+def _best_complexity_match(
+    ep_lower: str,
+    complexity: dict[str, int],
+) -> int | None:
+    """Return the complexity score of the contract best matching *ep_lower*.
+
+    An entry point like ``VaultManager.deposit`` substring-matches both
+    ``Vault`` and ``VaultManager``.  The old code took whichever key the
+    metrics JSON happened to emit first and then broke out of the loop, so a
+    prefix-named contract shadowed the real one and the high-complexity
+    contract never got boosted — the outcome depended on tool output
+    ordering. (#2534)
+
+    Prefer the contract name that *appears in* the entry point, longest
+    (most specific) first; only fall back to the reverse containment (a bare
+    ``Vault`` entry against a ``VaultManager`` metrics key) when no name is
+    contained.  Equal-length names tie-break on the higher score so the
+    result never depends on dict order.
+    """
+    contained: list[tuple[int, int]] = []   # (len(name), score)
+    reverse: list[tuple[int, int]] = []
+    for contract_name, score in complexity.items():
+        cn_lower = contract_name.lower()
+        if not cn_lower:
+            continue
+        if cn_lower in ep_lower:
+            contained.append((len(cn_lower), score))
+        elif ep_lower in cn_lower:
+            reverse.append((len(cn_lower), score))
+
+    candidates = contained or reverse
+    if not candidates:
+        return None
+    return max(candidates)[1]
+
+
 def _boost_by_complexity(
     queue: list[ReviewQueueEntry],
     complexity: dict[str, int],
@@ -344,12 +424,11 @@ def _boost_by_complexity(
     threshold = scores[len(scores) // 4] if scores else 0
 
     for entry in queue:
-        ep_lower = entry.entryPoint.lower()
-        for contract_name, score in complexity.items():
-            if contract_name.lower() in ep_lower or ep_lower in contract_name.lower():
-                if score >= threshold and entry.priority > 1:
-                    entry.priority = max(1, entry.priority - 1)
-                break
+        if entry.priority <= 1:
+            continue
+        score = _best_complexity_match(entry.entryPoint.lower(), complexity)
+        if score is not None and score >= threshold:
+            entry.priority = max(1, entry.priority - 1)
 
     queue.sort(key=lambda e: e.priority)
     return queue

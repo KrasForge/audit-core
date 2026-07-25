@@ -2748,3 +2748,115 @@ class TestSelectorCollisionDetection:
         raw = list(outdir.rglob("*selector-collisions*"))
         assert raw, "no selector-collisions raw artifact written"
         assert "f851a440" in raw[0].read_text()
+
+
+# ── raw-dump filename safety (#3162) ──────────────────────────────────────
+
+class TestRawDumpFilenames:
+    @staticmethod
+    def _patch_resolvers(monkeypatch, sfmod, fetch):
+        monkeypatch.setattr(sfmod, "which", lambda tool: True)
+        monkeypatch.setattr(sfmod, "_fetch_bytecode_cast", fetch)
+        monkeypatch.setattr(sfmod, "_resolve_selector_cast", lambda sel, repo: [])
+        monkeypatch.setattr(
+            sfmod, "_resolve_selector_4byte_directory", lambda sel, repo: [],
+        )
+        monkeypatch.setattr(
+            sfmod, "_resolve_selector_openchain", lambda sel, repo: [],
+        )
+        monkeypatch.setattr(
+            sfmod, "_resolve_selector_etherface", lambda sel, repo: [],
+        )
+
+    def test_slash_in_scope_label_does_not_abort_phase(self, tmp_path, monkeypatch):
+        # A scope.json address label carrying a "/" ("vault/v2", or a forge
+        # fully-qualified name) was interpolated straight into the save_raw
+        # filename; save_raw only creates raw/, so the write raised an uncaught
+        # FileNotFoundError that killed Phase 1.3.2 *after* every selector had
+        # been resolved — the auditor lost the whole phase to a label. (#3162)
+        import audit_core.phases.p1_fingerprinting.selector_fingerprint as sfmod
+
+        self._patch_resolvers(
+            monkeypatch, sfmod, lambda addr, rpc, repo: "63a9059cbb1461010057"
+        )
+
+        scope = {
+            "chains": [
+                {
+                    "chainId": 1,
+                    "rpcUrl": "https://eth.llamarpc.com",
+                    "addresses": {"vault/v2": "0xABC"},
+                }
+            ]
+        }
+        outdir = tmp_path / "audit-output"
+        sfs = sfmod.run_selector_fingerprint(
+            tmp_path, scope=scope, fingerprint={}, environment={},
+            output_dir=outdir, skip_tools=False,
+        )
+
+        assert [d.selector for d in sfs[0].detectedSelectors] == ["a9059cbb"]
+        names = {p.name for p in (outdir / "raw").iterdir()}
+        assert "selectors-1-vault-v2.txt" in names
+
+    def test_traversal_label_stays_inside_raw_dir(self, tmp_path, monkeypatch):
+        # The same interpolation let a hostile label ("../../pwned") steer the
+        # dump outside output_dir entirely. (#3162)
+        import audit_core.phases.p1_fingerprinting.selector_fingerprint as sfmod
+
+        self._patch_resolvers(
+            monkeypatch, sfmod, lambda addr, rpc, repo: "63a9059cbb1461010057"
+        )
+
+        scope = {
+            "chains": [
+                {
+                    "chainId": 1,
+                    "rpcUrl": "https://eth.llamarpc.com",
+                    "addresses": {"../../pwned": "0xABC"},
+                }
+            ]
+        }
+        outdir = tmp_path / "audit-output"
+        sfmod.run_selector_fingerprint(
+            tmp_path, scope=scope, fingerprint={}, environment={},
+            output_dir=outdir, skip_tools=False,
+        )
+
+        written = list(outdir.rglob("*.txt"))
+        assert written
+        for p in written:
+            assert p.parent == outdir / "raw"
+        assert not (tmp_path / "pwned.txt").exists()
+
+    def test_same_label_on_two_chains_keeps_both_dumps(self, tmp_path, monkeypatch):
+        # One deployment label reused across chains ("vault" on mainnet and on
+        # Optimism) produced one filename, so the second chain's dump silently
+        # overwrote the first and the auditor reviewed one chain's selectors
+        # believing they had both. The chain id now disambiguates. (#3162)
+        import audit_core.phases.p1_fingerprinting.selector_fingerprint as sfmod
+
+        def _fake_fetch(addr, rpc, repo):
+            # transfer(address,uint256) on chain 1, approve(...) on chain 10
+            return {
+                "0xA": "63a9059cbb1461010057",
+                "0xB": "63095ea7b31461010057",
+            }[addr]
+
+        self._patch_resolvers(monkeypatch, sfmod, _fake_fetch)
+
+        scope = {
+            "chains": [
+                {"chainId": 1, "rpcUrl": "u", "addresses": {"vault": "0xA"}},
+                {"chainId": 10, "rpcUrl": "u", "addresses": {"vault": "0xB"}},
+            ]
+        }
+        outdir = tmp_path / "audit-output"
+        sfmod.run_selector_fingerprint(
+            tmp_path, scope=scope, fingerprint={}, environment={},
+            output_dir=outdir, skip_tools=False,
+        )
+
+        raw = outdir / "raw"
+        assert "a9059cbb" in (raw / "selectors-1-vault.txt").read_text()
+        assert "095ea7b3" in (raw / "selectors-10-vault.txt").read_text()

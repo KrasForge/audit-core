@@ -1085,9 +1085,15 @@ pub fn mint(env: Env, amount: i128) {
 """)
         # No .sol files: the EVM path would find nothing; the Soroban path
         # (activated via scope.target.framework) scans the .rs file.
+        # The assertion used to be `isinstance(result, list)`, which the EVM
+        # path's empty list satisfies just as well — so the scope.target →
+        # Soroban dispatch could be deleted outright and this test stayed
+        # green. Name the variable the .rs scan is the only path that finds.
+        # (#2471)
         result = extract_accounting_equations(
             tmp_path, scope={"target": {"framework": "soroban"}})
-        assert isinstance(result, list)
+        names = {v.name for eq in result for v in eq.variables}
+        assert "total_supply" in names, result
 
     def test_orchestrator_soroban_from_environment(self, tmp_path: Path) -> None:
         _write(tmp_path / "src" / "lib.rs", "pub fn transfer(env: Env, a: i128) {}")
@@ -1127,14 +1133,23 @@ pub fn deposit(env: Env, caller: Address, amount: i128) {
         assert any(v.name == "total_supply" for v in eq.variables)
 
     def test_detects_rounding_pattern(self, tmp_path: Path) -> None:
+        # The fixture never had a rounding site at all — `_RS_ROUNDING_RE`
+        # needs the division to close on `;`/`)`, and the assertion was
+        # `isinstance(result, list)`, so a test named "detects rounding
+        # pattern" asserted nothing about rounding and passed on an empty
+        # list. Give it a real division site and pin both the flagged line and
+        # the share equation the same scan derives. (#2471)
         _write(tmp_path / "src" / "lib.rs", """
 pub fn calc(amount: i128, shares: i128) -> i128 {
-    amount * shares / total_supply
+    let price: i128 = amount * shares / total_supply;
+    price
 }
 """)
         result = _extract_rs_accounting(tmp_path, None, None)
-        # Not all repos will have rounding — just verify no crash
-        assert isinstance(result, list)
+        assert len(result) == 1, result
+        eq = result[0]
+        assert any("total_supply" in hit for hit in eq.suspiciousRounding), eq
+        assert eq.shareEquation == "shares / total_supply", eq
 
 
 class TestExtractAccountingEquationsSoroban:
@@ -1145,10 +1160,20 @@ pub fn mint(env: Env, amount: i128) {
     set_total(&env, total_supply + amount);
 }
 """)
+        # `isinstance(result, list)` is what the dataclass default already is:
+        # stubbing the whole `if is_soroban:` branch out with `return []` left
+        # this test green, so the fingerprint → Soroban dispatch was unguarded.
+        # Assert a variable only the .rs scanner can produce. (#2471)
         result = extract_accounting_equations(tmp_path, fingerprint=_FP_SOROBAN)
-        assert isinstance(result, list)
+        names = {v.name for eq in result for v in eq.variables}
+        assert "total_supply" in names, result
+        roles = {v.role for eq in result for v in eq.variables}
+        assert "totalSupply" in roles, result
 
     def test_evm_path_unchanged(self, tmp_path: Path) -> None:
+        # Same vacuous assertion on the other arm: the EVM path has to keep
+        # deriving its variables from the .sol declarations, so name them.
+        # (#2471)
         _write(tmp_path / "src" / "Token.sol", """
 contract Token {
     uint256 public totalSupply;
@@ -1156,7 +1181,10 @@ contract Token {
 }
 """)
         result = extract_accounting_equations(tmp_path)
-        assert isinstance(result, list)
+        assert [eq.contract for eq in result] == ["Token"], result
+        by_name = {v.name: v for eq in result for v in eq.variables}
+        assert by_name["totalSupply"].varType == "uint256"
+        assert by_name["balanceOf"].role == "balance"
 
 
 class TestDetectMevSurfacesSoroban:
@@ -1171,8 +1199,12 @@ contract A {
     function swap(address t, uint a) external { pool.exchange(t, a); }
 }
 """)
+        # `isinstance(result, list)` also holds for the Soroban early return,
+        # so this test could not tell the two arms apart — name the swap the
+        # EVM scan is the only path that reaches. (#2471)
         result = detect_mev_surfaces(tmp_path)
-        assert isinstance(result, list)
+        assert [m.function for m in result] == ["swap"], result
+        assert result[0].isValueChanging is True
 
 
 class TestGenerateFuzzScaffoldsSoroban:
@@ -1237,8 +1269,11 @@ contract A {
     function keeperAction() external { oracle.update(); }
 }
 """)
+        # Same vacuous shape assertion: pin the role the EVM pattern set
+        # derives, so the .sol arm cannot be stubbed out silently. (#2471)
         result = map_offchain_actors(tmp_path)
-        assert isinstance(result, list)
+        assert any(e.role == "oracle-updater" for e in result), result
+        assert all(e.trustAssumption for e in result), result
 
 
 class TestRsOffchainPatternsExported:
@@ -1772,7 +1807,22 @@ contract Bridge {
         report = analyze_cross_contract_accounting(
             tmp_path, graph_analysis=ga, code_scan=cs,
         )
-        assert isinstance(report.crossChainMessageRisks, list)
+        # `isinstance(..., list)` is the dataclass default, so replacing the
+        # whole `_pass6_cross_chain_message_accounting(...)` call with `[]`
+        # left this test green — the code_scan → pass-6 wiring was unprotected.
+        # Assert both halves of pass 6 actually reach the report: the
+        # message endpoint with no accounting equation, and the scanner
+        # bugCandidate that escalates the flow it sits on. (#2471)
+        risks = report.crossChainMessageRisks
+        assert any(
+            r.startswith("cross-chain-receiver-no-accounting: Bridge")
+            for r in risks
+        ), risks
+        assert any(
+            "missing-peer-check" in r and r.startswith("flow-with-scanner-bug:")
+            for r in risks
+        ), risks
+        assert [f.risk for f in report.flows] == ["high"], report.flows
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -2864,9 +2914,62 @@ def test_conservation_note_is_deterministic(tmp_path: Path) -> None:
               ["Alpha", "Bravo", "Charlie", "Delta", "Echo"]}]
     note = _pass1_token_flow_conservation(tmp_path, chain, False)[0].note
     assert note == (
-        "Transfer at ['Alpha', 'Bravo', 'Charlie', 'Delta'] "
-        "but not all contracts (['Echo'])"
+        "Transfer at Alpha, Bravo, Charlie, Delta "
+        "but not all contracts (Echo)"
     ), note
+
+
+# ── #2458 / #2481 ────────────────────────────────────────────────────────
+# The cross-contract accounting passes must report a contract's fee surface
+# once, and their client-facing notes must read as contract names.
+
+
+def test_conservation_note_carries_no_python_literal_syntax(
+    tmp_path: Path,
+) -> None:
+    # The 'suspicious' conservation note interpolated its two containers whole,
+    # so review-workspace.json and the rendered markdown carried Python literal
+    # syntax — `Transfer at ['Alpha'] but not all contracts (['Echo'])` — into
+    # a note the client reads. (#2481)
+    d = tmp_path / "src"
+    for name in ("Alpha", "Bravo"):
+        _write(d / f"{name}.sol",
+               f"contract {name} {{ function f(address t, address to, uint a) "
+               "external { IERC20(t).transfer(to, a); } }\n")
+    _write(d / "Echo.sol", "contract Echo { function poke() external {} }\n")
+    chain = [{"path": "c", "contractsCrossed": ["Alpha", "Bravo", "Echo"]}]
+    note = _pass1_token_flow_conservation(tmp_path, chain, False)[0].note
+    assert note == "Transfer at Alpha, Bravo but not all contracts (Echo)", note
+    for ch in ("[", "]", "{", "}", "'"):
+        assert ch not in note, note
+
+
+def test_fee_points_report_each_fee_variable_once() -> None:
+    # `extract_accounting_equations` appends one AccountingVar per matching
+    # source line, so a `fee` read on three lines of Vault.sol rendered as
+    # `feePoints: ["Vault: fee, fee, fee"]` — the reviewer reading the chain's
+    # fee surface saw an occurrence count where the distinct fee variables
+    # belong, and a two-fee contract was indistinguishable from a
+    # one-fee-mentioned-twice contract. (#2458)
+    eqs = [
+        AccountingEquation(contract="Vault", variables=[
+            AccountingVar(contract="Vault", name="fee", role="fee-reward"),
+            AccountingVar(contract="Vault", name="fee", role="fee-reward"),
+            AccountingVar(contract="Vault", name="perfFee", role="fee-reward"),
+            AccountingVar(contract="Vault", name="fee", role="fee-reward"),
+        ]),
+        AccountingEquation(contract="Router", variables=[
+            AccountingVar(contract="Router", name="fee", role="fee-reward"),
+        ]),
+    ]
+    flows = [CrossContractAccountingFlow(
+        chain=["Vault → Router"], contracts=["Vault", "Router"],
+    )]
+    _pass2_fee_propagation(flows, eqs)
+    # First-seen order preserved, each name once.
+    assert flows[0].feePoints == ["Vault: fee, perfFee", "Router: fee"], (
+        flows[0].feePoints
+    )
 
 
 def test_absent_slither_and_missing_upstream_are_recorded_in_notes(
@@ -2980,3 +3083,114 @@ def test_scaffold_write_degrades_when_output_dir_is_unwritable(
     )
     assert targets[0].diffuscScaffold == ""
     assert targets[0].reference == "lib/oz"
+
+
+# ══════════════════════════════════════════════════════════════════════
+#  #2417 — the phase3-synthesis branch is the production path
+# ══════════════════════════════════════════════════════════════════════
+
+# mcp_server loads p3_automated_triage/phase3-synthesis.json and threads it
+# through review_workspace, so `if syn:` in aggregate_coverage_gaps and in
+# _infer_relevant_objectives is what actually runs on a real audit. Every
+# existing test that reached those branches passed all-null queue / cluster /
+# hypothesis lists, so the loop bodies never iterated: gutting either branch
+# left the whole suite green and the reviewer's blind-spot map could have
+# silently become empty. These fixtures exercise the bodies. (#2417)
+_SYNTHESIS: dict = {
+    "reviewPriorityQueue": [
+        # no boostReasons → unresolved: a suspicious entry point with no
+        # confirmed lead behind it
+        {"entryPoint": "Vault.withdraw", "accessControl": "onlyOwner"},
+        # boosted by a confirmed lead → resolved, must NOT be listed
+        {"entryPoint": "Vault.deposit", "accessControl": "none",
+         "boostReasons": ["confirmed reentrancy lead"]},
+        # unresolved with no accessControl → bare entry point, no `[...]`
+        {"entryPoint": "Router.swap"},
+        {"entryPoint": None},          # unlabelable → dropped, never ""
+        "not-a-dict",
+    ],
+    "uncoveredRiskClusters": ["oracle-manipulation", "reentrancy", "", 7],
+    "unvalidatedHypotheses": [
+        # already an uncovered cluster → must not be repeated as a blind spot
+        {"riskCluster": "reentrancy"},
+        {"riskCluster": "", "hypothesis": "Vault share price can be inflated"},
+        {"riskCluster": None, "hypothesis": None},
+        None,
+    ],
+}
+
+
+def test_synthesis_unresolved_labels_are_built_from_the_priority_queue() -> None:
+    # The `if syn:` branch builds `unresolvedSuspicious` as
+    # "<entryPoint> [<accessControl>]" for every queue entry with no
+    # boostReasons — that list is what tells the reviewer which suspicious
+    # entry points no confirmed lead accounts for. Emptying the loop left the
+    # suite green, i.e. an auditor could have been handed a blank map. (#2417)
+    gaps = aggregate_coverage_gaps(phase3_synthesis=_SYNTHESIS)
+    assert gaps.unresolvedSuspicious == ["Vault.withdraw [onlyOwner]", "Router.swap"]
+
+
+def test_synthesis_clusters_and_blind_spots_are_populated() -> None:
+    # `untestedRiskClusters` comes from synthesis `uncoveredRiskClusters`
+    # (already cross-referenced), and `synthesisBlindSpots` from the
+    # unvalidated hypotheses that are not already an uncovered cluster — the
+    # audit dead zones. Both loop bodies were unexercised. (#2417)
+    gaps = aggregate_coverage_gaps(phase3_synthesis=_SYNTHESIS)
+    assert gaps.untestedRiskClusters == ["oracle-manipulation", "reentrancy"]
+    # "reentrancy" is already an untested cluster — a blind spot is what the
+    # cluster list does *not* already say
+    assert gaps.synthesisBlindSpots == ["Vault share price can be inflated"]
+
+
+def test_synthesis_is_preferred_over_raw_triage() -> None:
+    # The branch is an either/or: when synthesis is present the raw-triage
+    # fallback must not also contribute, or the reviewer sees the same lead
+    # twice under two different labels. (#2417)
+    gaps = aggregate_coverage_gaps(
+        triage={"suspicious": [{"title": "raw lead", "category": "reentrancy"}]},
+        threat_model={"riskClusters": [{"name": "access-control"}]},
+        phase3_synthesis=_SYNTHESIS,
+    )
+    assert all("raw lead" not in x for x in gaps.unresolvedSuspicious), gaps
+    assert "access-control" not in gaps.untestedRiskClusters, gaps
+
+
+def test_attack_checklist_objectives_come_from_the_priority_queue() -> None:
+    # `_infer_relevant_objectives` reads a queue entry's `accessControl` and
+    # `boostReasons` for category keywords; with the loop emptied every
+    # objective fell back to `relevant=True` (the "no signal → check
+    # everything" default), which is indistinguishable from a working
+    # inference and hides that the synthesis signal was never read. (#2417)
+    checklist = generate_attack_checklist(
+        attack_surface={"topRiskContracts": [{"name": "Vault"}]},
+        phase3_synthesis={
+            "reviewPriorityQueue": [
+                {"entryPoint": "Vault.withdraw",
+                 "accessControl": "access-control gap",
+                 "boostReasons": ["oracle price staleness"]},
+                # a different contract's entry point must not leak in
+                {"entryPoint": "Router.swap", "accessControl": "reentrancy"},
+            ],
+        },
+    )
+    relevant = {i.objective for i in checklist if i.relevant}
+    # access-control → {4, 9}; oracle → {6, 11}; reentrancy ({1, 2, 7}) is
+    # Router's, not Vault's
+    assert relevant == {4, 6, 9, 11}, sorted(relevant)
+
+
+def test_attack_checklist_objectives_come_from_unvalidated_hypotheses() -> None:
+    # The dead-zone arm of the same branch: an unvalidated hypothesis naming
+    # the contract flags the objectives no tool has covered yet. (#2417)
+    checklist = generate_attack_checklist(
+        attack_surface={"topRiskContracts": [{"name": "Vault"}]},
+        phase3_synthesis={
+            "unvalidatedHypotheses": [
+                {"riskCluster": "Vault upgrade path",
+                 "hypothesis": "initializer can be re-run"},
+                {"riskCluster": "Router front-running"},
+            ],
+        },
+    )
+    relevant = {i.objective for i in checklist if i.relevant}
+    assert relevant == {8}, sorted(relevant)

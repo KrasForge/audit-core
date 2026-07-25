@@ -243,7 +243,7 @@ def _role_to_actor(role_const: str) -> str:
 
 # ── per-file scan result ───────────────────────────────────────────────────
 
-@dataclass
+@dataclass  # mutable builder: per-file accumulator filled in _scan_file (#3226)
 class _FileScanResult:
     path: str = ""
     modifiers_found: list[str] = field(default_factory=list)
@@ -1050,7 +1050,7 @@ SOROBAN_PANIC_PATTERN = re.compile(
 )
 
 
-@dataclass
+@dataclass  # mutable builder: per-file accumulator filled in _scan_rs_file (#3226)
 class _RsFileScanResult:
     path: str = ""
     auth_calls: list[str] = field(default_factory=list)

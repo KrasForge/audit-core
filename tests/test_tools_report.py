@@ -55,6 +55,37 @@ class TestRegistry:
         assert npx.install, "npx needs an install hint to be actionable"
         assert set(npx.phases) == {"p0", "p1", "p3", "p5"}
 
+    def test_forge_is_tagged_p4(self):
+        # `check_upgradeability` shells out to `forge build` / `forge inspect`
+        # for the storage-layout upgrade check, but Foundry was tagged
+        # p0/p1/p3/p5/p6 only — so the generated p4 checklist listed 3 binaries
+        # (slither, cargo-audit, osv-scanner) and `/doctor` never filed forge
+        # under Phase 4. An auditor reconciling that checklist read the phase's
+        # binary surface as satisfied while the upgrade check ran degraded.
+        # (#2469)
+        forge = next(t for t in TOOLS if t.binary == "forge")
+        assert "p4" in forge.phases
+
+    def test_npm_is_registered_for_the_phases_that_probe_it(self):
+        # `npm` had no ToolSpec at all, so the binary behind p1
+        # `dependency_scan`'s and p4 `check_dependency_cves`'s `npm audit` and
+        # p3 `bytecode_evm_analysis`'s WhatsABI runner was invisible to
+        # `tools_report` and to every generated checklist — a container without
+        # Node reconciled those lanes as complete while the dependency-CVE scan
+        # silently produced nothing, which reads as "no CVEs". (#2469)
+        npm = next(t for t in TOOLS if t.binary == "npm")
+        assert npm.install, "npm needs an install hint to be actionable"
+        assert set(npm.phases) == {"p1", "p3", "p4"}
+
+    def test_p4_phase_summary_names_forge_and_npm(self):
+        # The per-phase pre-flight view is what the p4 completeness contract is
+        # reconciled against; with forge untagged and npm unregistered it
+        # reported a 3-binary Phase 4. (#2469)
+        with patch("audit_core.tools_report.which", return_value=False):
+            d = report_dict()
+        p4 = next(s for s in d["phaseSummary"] if s["phase"] == "p4")
+        assert {"forge", "npm"} <= set(p4["missingTools"])
+
     def test_load_bearing_tools_carry_install_hints(self):
         # The static-analysis / fuzzing / formal workhorses must tell the
         # pre-flight how to install them when they are missing.

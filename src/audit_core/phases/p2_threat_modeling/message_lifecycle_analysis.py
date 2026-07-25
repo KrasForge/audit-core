@@ -198,7 +198,8 @@ def _detect_duplicate_transitions(
 # ---------------------------------------------------------------------------
 
 _EdgeCaseGen = Callable[
-    [MessageLifecycleInput, list[MsgLifecycleState], list[MsgTransition], dict[str, MsgLifecycleState]],
+    [MessageLifecycleInput, list[MsgLifecycleState], list[MsgTransition],
+     dict[str, MsgLifecycleState], list[str]],
     list[EdgeCaseScenario],
 ]
 
@@ -279,8 +280,53 @@ def _has_encoding_evidence(inp: MessageLifecycleInput) -> bool:
     return _has_encoding_hint(blob)
 
 
-def _has_config_evidence(inp: MessageLifecycleInput) -> bool:
-    """True when the input shows a versioned / configurable validation surface."""
+def _config_surface_labels(surfaces: object) -> list[str]:
+    """Normalise a scanned config-surface signal into display labels.
+
+    Accepts the ``ConfigSurfaceHit``-shaped objects the cross-chain code scan
+    produces, plain names, a single bare name, or ``None``. Anything unusable
+    is dropped rather than raised on, so a malformed caller degrades instead
+    of killing the phase. A hit with neither name nor setter is still evidence
+    that a config setter exists, so it is kept as ``(unnamed)`` rather than
+    silently lost. (#2525)
+    """
+    if surfaces is None or isinstance(surfaces, bytes):
+        return []
+    # A lone name is one surface, not a sequence of characters.
+    if isinstance(surfaces, str):
+        return [surfaces.strip()] if surfaces.strip() else []
+    try:
+        items = list(surfaces)  # type: ignore[call-overload]
+    except TypeError:
+        return []
+    labels: list[str] = []
+    for s in items:
+        if isinstance(s, str):
+            label = s.strip()
+        else:
+            name = getattr(s, "name", "") or getattr(s, "setter", "") or ""
+            label = str(name).strip()
+        labels.append(label or "(unnamed)")
+    return labels
+
+
+def _has_config_evidence(
+    inp: MessageLifecycleInput,
+    config_surfaces: list[str] | None = None,
+) -> bool:
+    """True when the input shows a versioned / configurable validation surface.
+
+    ``config_surfaces`` carries the setters the cross-chain code scan actually
+    found. It is a separate argument because ``MessageLifecycleInput`` has no
+    field for them and none of the shipped entry points populate the free-text
+    fields the hints below read — so before #2525 the config-era hypothesis
+    could only fire from a hand-written input, never from a real run. The
+    signal is passed structurally rather than smuggled through ``notes``,
+    which would also leak into the encoding hints and fire those generators on
+    a setter name like ``setEncodingLib``.
+    """
+    if config_surfaces:
+        return True
     if inp.channel.version.strip():
         return True
     blob = f"{inp.notes} {inp.channel.notes}".lower()
@@ -302,6 +348,7 @@ def _gen_verify_twice(
     states: list[MsgLifecycleState],
     transitions: list[MsgTransition],
     idx: dict[str, MsgLifecycleState],
+    config_surfaces: list[str],
 ) -> list[EdgeCaseScenario]:
     if not _has_state("verified", idx):
         return []
@@ -323,6 +370,7 @@ def _gen_commit_twice(
     states: list[MsgLifecycleState],
     transitions: list[MsgTransition],
     idx: dict[str, MsgLifecycleState],
+    config_surfaces: list[str],
 ) -> list[EdgeCaseScenario]:
     if not _has_state("committed", idx):
         return []
@@ -344,6 +392,7 @@ def _gen_clear_twice(
     states: list[MsgLifecycleState],
     transitions: list[MsgTransition],
     idx: dict[str, MsgLifecycleState],
+    config_surfaces: list[str],
 ) -> list[EdgeCaseScenario]:
     if not _has_state("cleared", idx):
         return []
@@ -365,6 +414,7 @@ def _gen_replay_same_nonce(
     states: list[MsgLifecycleState],
     transitions: list[MsgTransition],
     idx: dict[str, MsgLifecycleState],
+    config_surfaces: list[str],
 ) -> list[EdgeCaseScenario]:
     if not inp.nonceSemantics:
         return []
@@ -386,6 +436,7 @@ def _gen_replay_same_guid(
     states: list[MsgLifecycleState],
     transitions: list[MsgTransition],
     idx: dict[str, MsgLifecycleState],
+    config_surfaces: list[str],
 ) -> list[EdgeCaseScenario]:
     if not inp.guidSemantics:
         return []
@@ -407,6 +458,7 @@ def _gen_same_payload_different_guid(
     states: list[MsgLifecycleState],
     transitions: list[MsgTransition],
     idx: dict[str, MsgLifecycleState],
+    config_surfaces: list[str],
 ) -> list[EdgeCaseScenario]:
     if not inp.guidSemantics:
         return []
@@ -428,6 +480,7 @@ def _gen_out_of_order_nonce(
     states: list[MsgLifecycleState],
     transitions: list[MsgTransition],
     idx: dict[str, MsgLifecycleState],
+    config_surfaces: list[str],
 ) -> list[EdgeCaseScenario]:
     if not inp.nonceSemantics:
         return []
@@ -449,12 +502,25 @@ def _gen_config_change_mid_flight(
     states: list[MsgLifecycleState],
     transitions: list[MsgTransition],
     idx: dict[str, MsgLifecycleState],
+    config_surfaces: list[str],
 ) -> list[EdgeCaseScenario]:
-    if not _has_config_evidence(inp):
+    if not _has_config_evidence(inp, config_surfaces):
         return []
+    preconditions = [
+        "Message M sent under config-era E1",
+        "Config updated to era E2 before delivery",
+    ]
+    if config_surfaces:
+        # Name the setters the scan found so the auditor knows which surface
+        # creates the era boundary, instead of a generic hypothesis. (#2525)
+        shown = ", ".join(config_surfaces[:5])
+        extra = len(config_surfaces) - 5
+        if extra > 0:
+            shown += f" (+{extra} more)"
+        preconditions.append(f"Config surfaces in scope: {shown}")
     return [EdgeCaseScenario(
         id="", title="Config change mid-flight",
-        preconditions=["Message M sent under config-era E1", "Config updated to era E2 before delivery"],
+        preconditions=preconditions,
         transitionSequence=["send(config=E1)", "config_update(E2)", "deliver(config=E2, msg_from_E1)"],
         safetyInvariant="Messages must be validated against the config era they were created under",
         failureMode="Config-era mismatch may validate stale proofs or reject valid messages",
@@ -470,6 +536,7 @@ def _gen_malformed_encoding(
     states: list[MsgLifecycleState],
     transitions: list[MsgTransition],
     idx: dict[str, MsgLifecycleState],
+    config_surfaces: list[str],
 ) -> list[EdgeCaseScenario]:
     if not _has_encoding_evidence(inp):
         return []
@@ -491,6 +558,7 @@ def _gen_truncated_payload(
     states: list[MsgLifecycleState],
     transitions: list[MsgTransition],
     idx: dict[str, MsgLifecycleState],
+    config_surfaces: list[str],
 ) -> list[EdgeCaseScenario]:
     if not _has_encoding_evidence(inp):
         return []
@@ -512,6 +580,7 @@ def _gen_dual_valid_encoding(
     states: list[MsgLifecycleState],
     transitions: list[MsgTransition],
     idx: dict[str, MsgLifecycleState],
+    config_surfaces: list[str],
 ) -> list[EdgeCaseScenario]:
     if not _has_encoding_evidence(inp):
         return []
@@ -534,6 +603,7 @@ def _gen_callback_replay(
     states: list[MsgLifecycleState],
     transitions: list[MsgTransition],
     idx: dict[str, MsgLifecycleState],
+    config_surfaces: list[str],
 ) -> list[EdgeCaseScenario]:
     if not _has_state("retried", idx):
         return []
@@ -775,6 +845,7 @@ def _render_markdown(report: MessageLifecycleReport) -> str:
 def analyze_message_lifecycle(
     inp: MessageLifecycleInput,
     *,
+    config_surfaces: object = None,
     output_dir: Path | None = None,
 ) -> MessageLifecycleReport:
     """Analyse a cross-chain message lifecycle and identify edge cases.
@@ -783,6 +854,12 @@ def analyze_message_lifecycle(
     ----------
     inp:
         Protocol metadata with optional code-level evidence.
+    config_surfaces:
+        Config surfaces the cross-chain code scan found — ``ConfigSurfaceHit``
+        objects or bare names. The evidence for the config-era hypothesis,
+        which ``MessageLifecycleInput`` has no field to carry. Callers that
+        ran the scan should pass ``scan_report.configSurfaces``; omitting it
+        keeps the config-era scenario gated off. (#2525)
     output_dir:
         Directory for raw artefacts.
 
@@ -791,6 +868,10 @@ def analyze_message_lifecycle(
     MessageLifecycleReport
     """
     _log("starting message lifecycle analysis")
+
+    surfaces = _config_surface_labels(config_surfaces)
+    if surfaces:
+        _log(f"config surfaces supplied: {len(surfaces)}")
 
     # Resolve states and transitions: user-provided > protocol registry > defaults
     states = list(inp.states) if inp.states else []
@@ -830,7 +911,7 @@ def analyze_message_lifecycle(
     edge_cases: list[EdgeCaseScenario] = []
     idx = 1
     for gen in _EDGE_CASE_GENERATORS:
-        hits = gen(inp, states, transitions, state_idx)
+        hits = gen(inp, states, transitions, state_idx, surfaces)
         for ec in hits:
             ec.id = f"MLA-{idx:03d}"
             edge_cases.append(ec)

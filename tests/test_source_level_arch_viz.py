@@ -1433,9 +1433,11 @@ class TestTraitDiagramGeneratorRealRun:
     def test_exact_class_diagram_body(self, tmp_path):
         # Every call site patched _generate_soroban_mermaid_trait_diagram out, so
         # 49 of its 57 statements never executed: a regression in the supertrait
-        # split or the prose filter would emit `::`-qualified paths or English
-        # words as Mermaid class names — an unparseable diagram — with the whole
-        # suite still green. This pins the real output. (#3161)
+        # split or in comment stripping would emit `::`-qualified paths or
+        # doc-comment words as Mermaid class names — an unparseable diagram —
+        # with the whole suite still green. This pins the real output. (#3161;
+        # the prose words are held out by _strip_rs_comments, not by a word
+        # table — see #3252)
         f = _make_rs(
             tmp_path, "lib.rs",
             "/// A trait implementation that provides the definition.\n"
@@ -1619,3 +1621,84 @@ class TestPerFileToolDiagnosticsAndSkipNotes:
         )
 
         assert "skipped (--skip-tools)" in result.notes
+
+
+class TestDeadCodeAndDocAccuracy:
+    """#3251 / #3252: code and comments that describe behaviour the module
+    does not have."""
+
+    @staticmethod
+    def _module():
+        import audit_core.phases.p1_fingerprinting.source_level_arch_viz as m
+
+        return m
+
+    def test_unreferenced_rust_regexes_are_gone(self):
+        # `_RS_FN_DEF` and `_RS_USE_IMPORT` were compiled but referenced nowhere
+        # in the repo, and `_RS_FN_DEF` was the only thing behind the call
+        # graph's advertised "public entry points" — an auditor read the
+        # flowchart as an entry-point map when no node has ever come from a
+        # `pub fn`. (#3251)
+        m = self._module()
+
+        assert not hasattr(m, "_RS_FN_DEF")
+        assert not hasattr(m, "_RS_USE_IMPORT")
+
+    def test_module_header_does_not_document_a_missing_tool_table(self):
+        # The header described a `(binary, output_kind, format,
+        # run_args_builder)` tuple table that does not exist in the module, so a
+        # maintainer looking for the tool registry looks for something that was
+        # never written. (#3251)
+        src = Path(self._module().__file__).read_text()
+        header = src.split("_SOURCE_DIRS =")[0]
+
+        assert "no tool dispatch table" in header
+
+    def test_call_graph_docstring_disclaims_entry_points(self):
+        # The docstring must state which edges it actually draws (client calls
+        # and `invoke_contract`) and that the flowchart carries no entry-point
+        # nodes, so an absent module reads as "no cross-contract call found"
+        # rather than "no public API". (#3251)
+        doc = _generate_soroban_mermaid_call_graph.__doc__ or ""
+
+        assert "no entry-point nodes" in doc
+        assert "invoke_contract" in doc
+
+    def test_trait_diagram_docstring_credits_the_real_stripper(self):
+        # The docstring credited "line comments" alone for keeping prose out,
+        # which stopped being true at #3157 — comments *and* string literals are
+        # blanked — so it pointed a maintainer at the wrong mechanism when
+        # chasing a fabricated trait. (#3252)
+        doc = _generate_soroban_mermaid_trait_diagram.__doc__ or ""
+
+        assert "string literals" in doc
+        assert "_strip_rs_comments" in doc
+
+    def test_unreachable_common_words_filter_is_gone(self):
+        # Every `_COMMON_WORDS` entry was lowercase but the table was only ever
+        # consulted as `name[0].isupper() and name not in _COMMON_WORDS`, so the
+        # clause could never be False: the advertised "exclude English words
+        # captured from doc comments" behaviour did not exist, and the 40-entry
+        # table gave maintainers false confidence that prose was filtered. (#3252)
+        m = self._module()
+
+        assert not hasattr(m, "_COMMON_WORDS")
+
+    def test_std_trait_impl_still_yields_an_edge_and_a_node(self, tmp_path):
+        # Reviving the table case-insensitively — the other fix on offer — would
+        # have been worse than dead code: `From`/`Into`/`Type`/`Self` are real
+        # Rust traits, so ordinary `impl From<Error> for ContractError` would
+        # have lost both its `..|>` edge and the `ContractError` node, silently
+        # deleting a relationship from the inheritance model. (#3252)
+        f = _make_rs(
+            tmp_path, "lib.rs",
+            "impl From<Error> for ContractError {}\n"
+            "impl Into<Val> for Amount {}\n",
+        )
+
+        diagram = _generate_soroban_mermaid_trait_diagram(tmp_path, [f])
+
+        assert "    class ContractError" in diagram
+        assert "    ContractError ..|> From" in diagram
+        assert "    class Amount" in diagram
+        assert "    Amount ..|> Into" in diagram

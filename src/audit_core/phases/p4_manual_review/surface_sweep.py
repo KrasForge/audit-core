@@ -485,3 +485,113 @@ def run_surface_sweep(
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
     return result.to_dict()
+
+
+# ── Markdown view ────────────────────────────────────────────────────────────
+# ``surface-sweep.json`` was the only registered p4 artifact with no entry in
+# ``render._RENDERERS``: no ``.md`` sibling was ever written, and the CLI had to
+# drop ``--markdown`` outright because the flag could only ever be a silent
+# no-op. The body lives here, in the module that owns the artifact's shape, so
+# wiring it up is a one-line registration in ``render._RENDERERS``.
+# (#2464, #2484)
+_SWEEP_HEADERS = (
+    "Contract", "Function", "File:line", "Vis", "Attacker", "Priv", "Sinks",
+)
+
+
+def _cell(value: object) -> str:
+    """One GFM table cell — the two characters that break a row neutralised.
+
+    Same rule ``render._cell`` applies: an unescaped ``|`` ends the cell (even
+    inside backticks) and a newline shatters the row. Backslashes are escaped
+    first, so a value ending in ``\\`` right before a ``|`` cannot leave the pipe
+    live.
+    """
+    text = str(value).replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
+    return text.replace("\\", "\\\\").replace("|", "\\|")
+
+
+def _table(headers: tuple[str, ...], rows: list[list[str]]) -> str:
+    if not rows:
+        return "_None._\n"
+    lines = ["| " + " | ".join(_cell(h) for h in headers) + " |",
+             "| " + " | ".join("---" for _ in headers) + " |"]
+    lines += ["| " + " | ".join(_cell(c) for c in row) + " |" for row in rows]
+    return "\n".join(lines) + "\n"
+
+
+def _rank(e: dict) -> int:
+    """The artifact's own ranking, re-applied to a loaded dict.
+
+    ``run_surface_sweep`` already sorts, but a renderer is handed whatever JSON
+    it is given — a re-serialised or hand-edited artifact must still put the
+    attacker-controlled multi-consequence entrypoints at the top, because that
+    ordering *is* the signal. (#2484)
+    """
+    if e.get("attackerControlled") and e.get("multiConsequence"):
+        return 0
+    if e.get("multiConsequence"):
+        return 1
+    return 2 if e.get("attackerControlled") else 3
+
+
+def render_markdown(d: dict) -> str:
+    """Markdown for ``surface-sweep.json`` — the review-completeness map.
+
+    Lists *every* consequence of each entrypoint, multi-consequence ones first:
+    a view that showed only a per-entrypoint count would reproduce the
+    under-enumeration gap the sweep exists to close (#1968). Present-but-null
+    ``entrypoints`` / ``consequences`` degrade to empty rather than raising —
+    ``.get(k, default)`` covers an absent key, not an explicit ``null``.
+    (#2464, #2484)
+    """
+    d = d or {}
+    eps = [e for e in (d.get("entrypoints") or []) if isinstance(e, dict)]
+    eps.sort(key=_rank)
+    parts: list[str] = ["# Surface Sweep — Entrypoint Consequences\n"]
+    parts.append(
+        f"**Entrypoints:** {d.get('entrypointCount', len(eps))} | "
+        f"**Multi-consequence:** {d.get('multiConsequenceCount', 0)} | "
+        f"**Status:** {d.get('status', '')}"
+    )
+    # "empty ≠ clean": a sweep that could not run must never render as a repo
+    # with no attacker-reachable consequences.
+    if d.get("skippedReason"):
+        parts.append(f"\n**Skipped:** {d['skippedReason']}")
+
+    rows: list[list[str]] = []
+    for e in eps:
+        cons = [c for c in (e.get("consequences") or []) if isinstance(c, dict)]
+        kinds = sorted({
+            str(c.get("kind", "")) for c in cons if c.get("kind") != _GUARD_KIND
+        })
+        rows.append([
+            e.get("contract", ""), e.get("function", ""),
+            f"{e.get('file', '')}:{e.get('line', 0)}",
+            e.get("visibility", ""),
+            "yes" if e.get("attackerControlled") else "",
+            "yes" if e.get("privileged") else "",
+            ", ".join(k for k in kinds if k),
+        ])
+    parts.append("\n## Entrypoints\n")
+    parts.append(_table(_SWEEP_HEADERS, rows))
+
+    parts.append("\n## Consequences per entrypoint\n")
+    if not eps:
+        parts.append("_None._\n")
+    for e in eps:
+        cons = [c for c in (e.get("consequences") or []) if isinstance(c, dict)]
+        flag = (" — **multi-consequence: enumerate ALL of these**"
+                if e.get("multiConsequence") else "")
+        parts.append(
+            f"\n### `{e.get('contract', '')}.{e.get('function', '')}` "
+            f"({e.get('file', '')}:{e.get('line', 0)}){flag}\n"
+        )
+        for c in cons:
+            parts.append(
+                f"- **{c.get('kind', '')}** L{c.get('line', 0)} — "
+                f"`{c.get('snippet', '')}` — {c.get('note', '')}"
+            )
+    if d.get("notes"):
+        parts.append(f"\n---\n**Notes:** {d['notes']}\n")
+    return "\n".join(parts)

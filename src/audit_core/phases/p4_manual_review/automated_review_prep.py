@@ -650,8 +650,22 @@ _AUTH_MODIFIER_RE = re.compile(
 # external/public, non-view/pure and modifier-free, check its body for a state
 # write. Downstream 4B.4 turns such empty-``modifiers`` entries into
 # ``unguardedStateWriters``.
+#
+# ``receive``/``fallback`` are declared *without* the ``function`` keyword, so the
+# old ``function\s+(?P<name>\w+)`` prefix never matched them: their bodies were
+# never inspected and a contract whose only state writes live in
+# ``receive() external payable { fee = msg.value; }`` produced an empty auth
+# surface — the most attacker-reachable entry points on the contract read as if
+# they did not exist. They are matched as a second alternative, anchored to a
+# declaration position (line start or after ``;``/``{``/``}``) so a *call*
+# — ``_fallback();``, ``x.receive(...)``, ``if (receive(a)) { fee = 1; }`` —
+# cannot be read as a declaration and fabricate an unguarded writer.
+# ``constructor`` stays out: it runs once at deploy time, so flagging its writes
+# would be noise. (#2457)
 _FUNC_SIG_RE = re.compile(
-    r"function\s+(?P<name>\w+)\s*\([^)]*\)(?P<tail>[^{;]*)(?P<delim>[{;])",
+    r"(?:function\s+(?P<name>\w+)|(?:^|[;{}])\s*(?P<special>receive|fallback))"
+    r"\s*\([^)]*\)(?P<tail>[^{;]*)(?P<delim>[{;])",
+    re.M,
 )
 
 # Tokens that may sit between the parameter list and the body without being an
@@ -1126,6 +1140,15 @@ def _collect_writes(fragment: str, written: list[str]) -> None:
             written.append(base)
 
 
+def _sig_name(m: re.Match) -> str:
+    """The declared name of a ``_FUNC_SIG_RE`` match.
+
+    ``name`` is unset on the ``receive``/``fallback`` alternative, which carries
+    its name in ``special`` instead. (#2457)
+    """
+    return m.group("name") or m.group("special")
+
+
 def _guarded_functions(text: str, rel: str) -> list[AuthEntry]:
     """Functions carrying a known access-control modifier, with the *full* list.
 
@@ -1140,7 +1163,7 @@ def _guarded_functions(text: str, rel: str) -> list[AuthEntry]:
             if mod not in mods:
                 mods.append(mod)
         if mods:
-            out.append(AuthEntry(file=rel, function=m.group("name"), modifiers=mods))
+            out.append(AuthEntry(file=rel, function=_sig_name(m), modifiers=mods))
     return out
 
 
@@ -1155,6 +1178,11 @@ def _scan_unguarded_writers(text: str, rel: str) -> list[AuthEntry]:
         if m.group("delim") != "{":
             continue  # interface / abstract declaration — no body to inspect
         is_ext_pub, is_view_pure, modifiers = _parse_signature_tail(m.group("tail"))
+        # ``receive``/``fallback`` are externally reachable by definition, so they
+        # count as external even when the tail spells it differently (or not at
+        # all, as in pre-0.8 sources). (#2457)
+        if m.group("special"):
+            is_ext_pub = True
         if not is_ext_pub or is_view_pure or modifiers:
             continue
         # m.group(0) carries the parameter list and the signature tail, so the
@@ -1163,7 +1191,7 @@ def _scan_unguarded_writers(text: str, rel: str) -> list[AuthEntry]:
         if written:
             out.append(AuthEntry(
                 file=rel,
-                function=m.group("name"),
+                function=_sig_name(m),
                 modifiers=[],
                 stateVarsWritten=written[:5],
             ))

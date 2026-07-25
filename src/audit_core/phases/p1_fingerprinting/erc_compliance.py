@@ -15,7 +15,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from audit_core.models import ErcComplianceCheck, ErcComplianceMatrix, ErcConformance
-from audit_core.runner import log, save_raw
+from audit_core.runner import log
 
 PHASE = "1-erc"
 
@@ -587,6 +587,12 @@ def _event_present(source: str, name: str) -> bool:
 
 # Canonical interface: required function selectors + events per standard, used
 # for the selector/event conformance diff emitted in ``ercConformance[]``.
+# Only ERC-20 and ERC-721 had a spec, so `build_erc_conformance` returned None
+# for the other four standards `detect_standards` reports: a repo whose only
+# standard is ERC-4626 emitted `detectedStandards: ["ERC-4626"]` with an empty
+# `ercConformance`, and a consumer reading that array could not tell "the vault
+# conforms" from "the vault was never checked" — a vault missing
+# `maxDeposit`/`previewMint`/`asset` was never reported. (#3233)
 _INTERFACE_SPEC: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "ERC-20": (
         ("totalSupply", "balanceOf", "transfer", "transferFrom", "approve",
@@ -599,6 +605,58 @@ _INTERFACE_SPEC: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
          "supportsInterface"),
         ("Transfer", "Approval", "ApprovalForAll"),
     ),
+    # EIP-4626 §"Methods": the ERC-20 base is checked under "ERC-20" (a vault
+    # share token is detected as one in its own right), so this spec holds the
+    # vault-specific surface only.
+    "ERC-4626": (
+        ("asset", "totalAssets", "convertToShares", "convertToAssets",
+         "maxDeposit", "previewDeposit", "deposit",
+         "maxMint", "previewMint", "mint",
+         "maxWithdraw", "previewWithdraw", "withdraw",
+         "maxRedeem", "previewRedeem", "redeem"),
+        ("Deposit", "Withdraw"),
+    ),
+    "ERC-1155": (
+        ("safeTransferFrom", "safeBatchTransferFrom", "balanceOf",
+         "balanceOfBatch", "setApprovalForAll", "isApprovedForAll",
+         "supportsInterface"),
+        ("TransferSingle", "TransferBatch", "ApprovalForAll", "URI"),
+    ),
+    # EIP-2612 defines three selectors and no events.
+    "ERC-2612": (
+        ("permit", "nonces", "DOMAIN_SEPARATOR"),
+        (),
+    ),
+}
+
+#: Selectors whose presence identifies a file as an *implementation* of the
+#: standard rather than a consumer of it.
+#:
+#: Detection is deliberately loose — a zapper calling `vault.convertToShares()`
+#: and `vault.convertToAssets()` scores two ERC-4626 hits, and an EIP-712 helper
+#: holding only `nonces` + `DOMAIN_SEPARATOR` scores two ERC-2612 hits (the
+#: #2787 shape). Diffing those against the full interface reports 14 "missing"
+#: selectors against a router, which describes a zapper exactly as well as it
+#: describes a broken vault. Where the file declares no anchor and inherits no
+#: base that could supply one, withhold the diff rather than emit the guess;
+#: the orchestrator records the withheld standard as `not-applicable` so it
+#: still cannot read as clean. (#3233)
+_INTERFACE_ANCHORS: dict[str, tuple[str, ...]] = {
+    "ERC-4626": ("convertToShares", "convertToAssets", "totalAssets"),
+    "ERC-1155": ("balanceOfBatch", "safeBatchTransferFrom"),
+    "ERC-2612": ("permit",),
+}
+
+#: Standards with no canonical single interface to diff against. An ERC-4337
+#: file may be an account (`validateUserOp`), a paymaster
+#: (`validatePaymasterUserOp`), a factory or an EntryPoint consumer — each with
+#: a different required surface — so asserting one of them would fire on the
+#: other three. The per-check ERC-4337 rules in `_check_erc4337_validation`
+#: carry that lane instead. (#3233)
+_NO_INTERFACE_SPEC_REASON: dict[str, str] = {
+    "ERC-4337": "no single canonical interface — an account, paymaster, factory "
+                "and EntryPoint consumer each expose a different surface; see "
+                "the ERC4337-VALIDATE-* checks",
 }
 
 # Functions that EIP-20 requires to return bool. USDT & friends omit the
@@ -755,13 +813,26 @@ def build_erc_conformance(
 ) -> ErcConformance | None:
     """Compute the interface/selector/event conformance diff for a standard.
 
-    Only ERC-20 and ERC-721 have canonical interface specs here; returns
-    ``None`` for standards without one.
+    Returns ``None`` when no sound diff can be produced — the standard has no
+    canonical interface spec (ERC-4337), or the file merely *references* the
+    standard without implementing any of it. Callers must record that as
+    "not checked" rather than treat the absent record as clean. (#3233)
     """
     spec = _INTERFACE_SPEC.get(standard)
     if spec is None:
         return None
     functions, events = spec
+
+    # A file that declares none of the standard's anchor selectors and inherits
+    # no base that could supply them is a consumer, not an implementation —
+    # every required selector would be reported "missing". (#3233)
+    anchors = _INTERFACE_ANCHORS.get(standard, ())
+    if (
+        anchors
+        and not any(_fn_present(source, a) for a in anchors)
+        and not _inherits_base(source)
+    ):
+        return None
 
     missing_selectors = [fn for fn in functions if not _fn_present(source, fn)]
     missing_events = [ev for ev in events if not _event_present(source, ev)]
@@ -818,6 +889,37 @@ def build_erc_conformance(
     )
 
 
+def unchecked_conformance(
+    standard: str, source: str, contract: str,
+) -> ErcComplianceCheck:
+    """The explicit "conformance not established" record for a detected standard.
+
+    ``ercConformance[]`` carries no status field, so a standard with no diff
+    used to leave *nothing* behind — indistinguishable from a standard that was
+    checked and found conformant. Emit a `not-applicable` check (which counts
+    towards neither pass, fail nor warning) naming the standard and the reason,
+    so an unchecked interface is a recorded decision. (#3233)
+    """
+    reason = _NO_INTERFACE_SPEC_REASON.get(standard)
+    if reason is None:
+        anchors = _INTERFACE_ANCHORS.get(standard, ())
+        reason = (
+            "file references the standard but declares none of its "
+            f"selectors ({', '.join(anchors)}) and inherits no base that could "
+            "provide them — likely a consumer, not an implementation"
+        )
+    return ErcComplianceCheck(
+        checkId="ERC-CONFORMANCE-UNCHECKED",
+        ercStandard=standard,
+        requirement="Interface conformance (selectors + events) SHOULD be "
+                    "diffed against the canonical spec",
+        contract=contract,
+        function="(interface)",
+        status="not-applicable",
+        detail=f"no ercConformance record produced for {standard}: {reason}",
+    )
+
+
 _CHECK_DISPATCHERS: dict[str, Callable[..., list]] = {
     "ERC-20": _check_erc20_conformance,
     "ERC-721": _check_erc721_conformance,
@@ -833,6 +935,53 @@ _CHECK_DISPATCHERS: dict[str, Callable[..., list]] = {
 _SOURCE_DIRS = ("src", "contracts", "solidity", "protocol")
 
 
+def _fingerprint_ercs(fingerprint: dict) -> list[str]:
+    """The ``ercsDetected`` list of fingerprint.json, normalised to our names.
+
+    fingerprint.json spells the standards both ways in practice ("ERC-4626" and
+    "ERC4626"), so compare on the hyphen-less form. ``or []`` — an explicit
+    ``null`` is not covered by ``get()``'s default.
+    """
+    out: list[str] = []
+    known = {s.replace("-", "").upper(): s for s in _ERC_PATTERNS}
+    for raw in ((fingerprint or {}).get("ercsDetected") or []):
+        std = known.get(str(raw).replace("-", "").upper())
+        if std and std not in out:
+            out.append(std)
+    return out
+
+
+def _write_artefact(
+    output_dir: Path | None, result: ErcComplianceMatrix,
+) -> None:
+    """Write ``erc-compliance.json`` under ``output_dir``.
+
+    The full artefact JSON used to go through ``save_raw``, the helper for raw
+    *external-tool* output — so `output_dir` produced only
+    ``raw/erc-compliance.txt`` and the documented
+    ``p1_fingerprinting/erc-compliance.json`` was never written by this
+    function. Every caller other than the MCP wrapper (which writes the JSON
+    itself) got no artefact at all, and each MCP run duplicated the payload on
+    disk under two names. Write the documented path, as the other artefact
+    producers do. (#3239)
+    """
+    if output_dir is None:
+        return
+    import json
+    out = output_dir / "erc-compliance.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
+
+
+def _scope_paths(scope: dict, key: str) -> list[str]:
+    """The non-empty ``inScope``/``outOfScope`` entries of scope.json.
+
+    ``or []`` — an explicit ``null`` in scope.json is not covered by ``get()``'s
+    default.
+    """
+    return [str(x) for x in ((scope or {}).get(key) or []) if x]
+
+
 def run_erc_compliance(
     repo: Path,
     scope: dict,
@@ -841,6 +990,13 @@ def run_erc_compliance(
     output_dir: Path | None = None,
 ) -> ErcComplianceMatrix:
     """Scan source files for ERC compliance issues.
+
+    ``scope`` narrows the file set to the engagement's declared
+    ``inScope``/``outOfScope``, and ``fingerprint``'s ``ercsDetected`` is
+    reconciled against what this scan localised. Both were accepted and never
+    read: the MCP wrapper loaded scope.json and fingerprint.json on every call
+    only to discard them, so this was the one p1 module that reported ERC
+    deviations against explicitly out-of-scope contracts. (#3235)
 
     Returns an :class:`ErcComplianceMatrix` with per-check results.
     """
@@ -854,14 +1010,33 @@ def run_erc_compliance(
             source_root = candidate
             break
 
+    in_scope = _scope_paths(scope, "inScope")
+    out_scope = _scope_paths(scope, "outOfScope")
+
     # Collect Solidity files (skip test/script/lib)
     sol_files: list[Path] = []
     excluded = 0
-    for sol in source_root.rglob("*.sol"):
+    out_of_scope = 0
+    # `rglob` yields directory-entry order, which is not stable across
+    # filesystems or re-clones, so two runs over identical sources emitted
+    # `checks`/`ercConformance` in different orders — a spurious diff in the
+    # compared artefact and in any downstream reaudit-delta/report diff. Sort,
+    # as the sibling p1 modules do. (#3237)
+    for sol in sorted(source_root.rglob("*.sol")):
+        rel = str(sol.relative_to(repo))
         parts = sol.relative_to(repo).parts
         if any(p in ("test", "tests", "mock", "mocks", "script", "scripts",
                       "lib", "node_modules") for p in parts):
             excluded += 1
+            continue
+        # Honour the engagement's declared scope. Counted separately from the
+        # test/mock exclusions so "out of scope" never reads as "no ERC
+        # surface". (#3235)
+        if in_scope and not any(s in rel for s in in_scope):
+            out_of_scope += 1
+            continue
+        if out_scope and any(s in rel for s in out_scope):
+            out_of_scope += 1
             continue
         # A bare `Test` *prefix* is not a test-file convention: it dropped
         # in-scope production contracts — `TestnetUSDC.sol`, `TestableVault.sol`
@@ -879,10 +1054,17 @@ def run_erc_compliance(
         # "no source files" and "every source file was excluded as a test" are
         # different answers to an auditor — say which one this is. (#3121)
         note = "no Solidity source files found"
+        reasons = []
         if excluded:
-            note += f" ({excluded} test/mock/script file(s) excluded)"
+            reasons.append(f"{excluded} test/mock/script file(s) excluded")
+        if out_of_scope:                                          # (#3235)
+            reasons.append(f"{out_of_scope} file(s) excluded by scope.json")
+        if reasons:
+            note += " (" + ", ".join(reasons) + ")"
         _log(note)
-        return ErcComplianceMatrix(notes=note)
+        result = ErcComplianceMatrix(notes=note)
+        _write_artefact(output_dir, result)                       # (#3239)
+        return result
 
     _log(f"scanning {len(sol_files)} files")
 
@@ -909,10 +1091,38 @@ def run_erc_compliance(
             conformance = build_erc_conformance(std, text, contract_name)
             if conformance is not None:
                 all_conformance.append(conformance)
+            else:
+                # An absent ercConformance record is indistinguishable from a
+                # conformant one; say explicitly that nothing was diffed. (#3233)
+                all_checks.append(
+                    unchecked_conformance(std, text, contract_name)
+                )
 
     pass_count = sum(1 for c in all_checks if c.status == "pass")
     fail_count = sum(1 for c in all_checks if c.status == "fail")
     warn_count = sum(1 for c in all_checks if c.status == "warning")
+
+    # Standards p1 fingerprinting reported that this scan never localised to an
+    # in-scope file — a coverage gap (an out-of-scope path, an unparsed layout),
+    # not a clean result. (#3235)
+    unlocalised = sorted(
+        std for std in _fingerprint_ercs(fingerprint) if std not in all_standards
+    )
+
+    notes = (
+        f"scanned {len(sol_files)} files, {len(all_standards)} standards detected"
+        + (f", {excluded} test/mock/script file(s) excluded" if excluded else "")
+        + (f", {out_of_scope} file(s) excluded by scope.json"
+           if out_of_scope else "")
+    )
+    if unlocalised:
+        notes += (
+            "; fingerprint reports " + ", ".join(unlocalised)
+            + " but no scanned file was identified as implementing "
+            + ("them" if len(unlocalised) > 1 else "it") + " — not checked here"
+        )
+    notes += ("; docCoverage (doc↔code drift, 1B.3) deferred pending doc/NatSpec "
+              "parsing — see #916")
 
     result = ErcComplianceMatrix(
         detectedStandards=sorted(all_standards),
@@ -921,20 +1131,10 @@ def run_erc_compliance(
         passCount=pass_count,
         failCount=fail_count,
         warningCount=warn_count,
-        notes=(
-            f"scanned {len(sol_files)} files, {len(all_standards)} standards detected"
-            + (f", {excluded} test/mock/script file(s) excluded" if excluded else "")
-            + "; docCoverage (doc↔code drift, 1B.3) deferred pending doc/NatSpec "
-              "parsing — see #916"
-        ),
+        notes=notes,
     )
 
-    if output_dir:
-        import json
-        save_raw(
-            output_dir, "erc-compliance",
-            json.dumps(result.to_dict(), indent=2),
-        )
+    _write_artefact(output_dir, result)
 
     _log(f"done — {pass_count} pass, {fail_count} fail, {warn_count} warning")
     return result

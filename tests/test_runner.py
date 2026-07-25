@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import sys
@@ -11,6 +12,7 @@ from unittest.mock import patch
 
 import pytest
 
+import audit_core
 from audit_core.runner import (
     ENV_INHERIT_VAR,
     ENV_PASSTHROUGH_VAR,
@@ -22,6 +24,7 @@ from audit_core.runner import (
     child_env,
     result_skip_reason,
     run,
+    save_raw,
     tool_envelope,
     tool_skip_reason,
     which,
@@ -430,3 +433,90 @@ def test_tool_envelope_shape_unchanged_for_ordinary_tools():
     with patch("audit_core.runner.which", return_value=True):
         env, _ = tool_envelope("slither", "slither")
     assert "sandbox" not in env
+
+
+# ── save_raw: the raw/ write must not depend on the host locale (#3232) ──────
+
+#: Runs in a child interpreter so the locale can actually be non-UTF-8: the
+#: default `open()` encoding is resolved in C and cannot be monkeypatched.
+_NON_UTF8_PROBE = '''\
+import pathlib, sys
+
+from audit_core.runner import save_raw
+
+out = pathlib.Path(sys.argv[1])
+content = "value flow \\u2014 em dash"
+save_raw(out, "doc-recon", content)
+back = (out / "raw" / "doc-recon.txt").read_text(encoding="utf-8")
+assert back == content, repr(back)
+print("ok")
+'''
+
+_NON_UTF8_ENV = {
+    "LC_ALL": "C",
+    # PEP 538 coerces a plain C locale to C.UTF-8, which hides the bug; the
+    # reported reproduction disables the coercion and UTF-8 mode with it.
+    "PYTHONCOERCECLOCALE": "0",
+    "PYTHONUTF8": "0",
+}
+
+
+def _run_probe(script: Path, out_dir: Path) -> subprocess.CompletedProcess:
+    """Run *script* in a child whose locale encoding is not UTF-8."""
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        # Works whether audit_core is installed or imported from src/.
+        "PYTHONPATH": str(Path(audit_core.__file__).resolve().parents[1]),
+        **_NON_UTF8_ENV,
+    }
+    return subprocess.run(
+        [sys.executable, str(script), str(out_dir)],
+        capture_output=True, text=True, errors="replace", env=env, timeout=120,
+    )
+
+
+@pytest.mark.skipif(os.name != "posix", reason="needs a POSIX C locale")
+def test_save_raw_survives_a_non_utf8_locale(tmp_path: Path):
+    # `save_raw` wrote with no `encoding=`, so it encoded with
+    # locale.getpreferredencoding(False): on a host whose locale is not UTF-8 a
+    # single em-dash in a README or in a tool's captured output raised
+    # UnicodeEncodeError straight out of a p1 module. That is not a
+    # skippedReason degradation — it aborted the phase with no artifact
+    # written, so an auditor lost the whole run to a punctuation mark. (#3232)
+    probe = tmp_path / "encoding_probe.py"
+    probe.write_text(_NON_UTF8_PROBE, encoding="utf-8")
+
+    check = tmp_path / "locale_check.py"
+    check.write_text(
+        "import locale; print(locale.getpreferredencoding(False))", encoding="utf-8"
+    )
+    preferred = _run_probe(check, tmp_path / "unused").stdout.strip().lower()
+    if preferred.replace("-", "").replace("_", "") in ("utf8", "cp65001"):
+        pytest.skip(f"host forces a UTF-8 locale encoding ({preferred})")
+
+    proc = _run_probe(probe, tmp_path / "out")
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip() == "ok"
+
+
+def test_save_raw_degrades_on_content_that_utf8_cannot_encode(tmp_path: Path):
+    # A lone surrogate (what a surrogateescape-decoded read yields) is not
+    # encodable even under UTF-8, so a strict write still aborted the phase.
+    # Raw output is evidence, not a signal: it degrades to a replacement
+    # character the same way run() decodes with errors="replace". (#3232)
+    save_raw(tmp_path, "solc-out", "warning: \udcff byte")
+
+    written = (tmp_path / "raw" / "solc-out.txt").read_text(encoding="utf-8")
+    assert written.startswith("warning: ")
+    assert written.endswith(" byte")
+
+
+def test_save_raw_writes_utf8_bytes_regardless_of_locale(tmp_path: Path):
+    # The bytes on disk are UTF-8, so a later phase reading the artifact back
+    # with the repo's utf-8 convention gets the characters the tool emitted
+    # rather than mojibake from whatever the writer's locale happened to be.
+    # (#3232)
+    save_raw(tmp_path, "doc-recon", "README — em dash")
+
+    raw = (tmp_path / "raw" / "doc-recon.txt").read_bytes()
+    assert raw == "README — em dash".encode()

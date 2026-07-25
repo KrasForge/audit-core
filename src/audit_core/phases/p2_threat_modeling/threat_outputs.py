@@ -55,6 +55,30 @@ _KEYWORD_SUFFIX_EXCLUSIONS: dict[str, tuple[str, ...]] = {
     "transfer": ("ownership",),
 }
 
+# Phase 1 annotates every power with its defining file — `"initialize
+# (contracts/upgradeable/Vault.sol)"` — so matching the dangerous keywords
+# against the whole power string let *directory and file names* decide
+# canSteal/canFreeze/canBrick: a plain `initialize` under `contracts/upgradeable/`
+# came back STEAL+FREEZE+BRICK, `setConfig (src/mint/Params.sol)` came back
+# STEAL, and the path even re-armed the exclusion above — `(?!ownership)` blocked
+# the match at index 0 of `transferOwnership` and the regex then re-matched
+# "transfer" inside `src/TokenTransfer.sol`, seeding exactly the bogus
+# instant-steal escalation path the exclusion exists to prevent. Match the
+# function part only. (#2500)
+_POWER_ANNOTATION_RE = re.compile(r"\s*\([^()]*\)\s*$")
+
+
+def _power_function(power: str) -> str:
+    """Return *power* with Phase 1's trailing ``(path)`` annotation stripped.
+
+    Powers arrive as ``"<function> (<relative/path.sol>)"``; unannotated forms
+    (``"emergency fund movement: sweep, rescue"``) pass through untouched. A
+    power that is *nothing but* an annotation normalises to the empty string —
+    with no function name there is no soundly attributable keyword, so it stays
+    unflagged rather than inheriting the path's words. (#2500)
+    """
+    return _POWER_ANNOTATION_RE.sub("", power).strip()
+
 
 def _build_privilege_matrix(actors: dict) -> list[PrivilegeMatrixEntry]:
     """Build a privilege matrix from actors.json data."""
@@ -70,7 +94,10 @@ def _build_privilege_matrix(actors: dict) -> list[PrivilegeMatrixEntry]:
             can_freeze = False
             can_brick = False
 
-            power_lower = power.lower().replace(" ", "").replace("_", "")
+            # The file annotation is stripped first — otherwise the path, not
+            # the function, decides the danger flags. (#2500)
+            fn_part = _power_function(power)
+            power_lower = fn_part.lower().replace(" ", "").replace("_", "")
             for kw, (steal, freeze, brick) in _DANGEROUS_POWER_KEYWORDS.items():
                 # `kw in power` mis-fires on negations (unpause⊃pause,
                 # unfreeze⊃freeze) — a remediation power isn't a dangerous one —
@@ -210,7 +237,10 @@ def _generate_escalation_paths(
     # → insolvency), distinct from direct single-call extraction (doc 2.4 §4.5).
     _cascade_params = ("oracle", "price")
     for pm in privilege_matrix:
-        fn_norm = pm.function.lower().replace(" ", "").replace("_", "")
+        # Same annotation strip as the keyword loop: without it any power
+        # defined under `src/oracle/` or `contracts/pricing/` claimed a
+        # price-manipulation cascade it has no part in. (#2500)
+        fn_norm = _power_function(pm.function).lower().replace(" ", "").replace("_", "")
         if any(kw in fn_norm for kw in _cascade_params):
             hypotheses.append(Hypothesis(
                 hypothesis=f"{pm.actor} calls {pm.function}() to manipulate the price/oracle feed → mispriced positions → liquidation cascade → protocol insolvency — parameter cascading",
@@ -488,6 +518,78 @@ def score_privilege_matrix_risk(
     return results
 
 
+# Keep 3-char protocol acronyms (DVN, ULN, AMM, NFT) — they are meaningful
+# enforcement locations — but drop file-extension / stop-word noise that a
+# >2 threshold would otherwise let match almost every confirmed lead (`.sol`).
+_LOC_STOPWORDS = frozenset({
+    "sol", "abi", "bin", "txt", "cfg", "yml", "xml", "the", "and",
+    "for", "are", "not", "via", "all", "any", "has", "was", "its",
+})
+
+# Assumptions are prose sentences, so their token filter has to be wider than
+# the enforcement-location one: an assumption and a confirmed lead share words
+# like "expected", "state" or "contract" constantly, and matching on those
+# would report every assumption against every lead. (#2501)
+_PROSE_STOPWORDS = _LOC_STOPWORDS | frozenset({
+    "across", "actual", "after", "block", "cannot", "code", "contract",
+    "data", "does", "each", "expected", "from", "function", "have", "into",
+    "must", "only", "other", "over", "protocol", "same", "single", "state",
+    "than", "that", "their", "them", "these", "this", "token", "tokens",
+    "type", "used", "user", "users", "value", "values", "when", "which",
+    "with", "within", "without",
+})
+
+_TOKEN_SPLIT_RE = re.compile(r"[^0-9a-z]+")
+
+# Standard identifiers are written `ERC-20` in assumption prose but `erc20` in
+# detector names (`erc20_scan`, `eip7702_scan`). Splitting on the hyphen yields
+# `erc` + a 2-char number that the length filter then drops, so the two sides
+# could never line up; collapse them to one token first. (#2501)
+_STANDARD_ID_RE = re.compile(r"\b(erc|eip|sep|bip|rfc)[-_ ]?(\d+)")
+
+# A quoted producer-supplied name (`'oracle'`), a call form (`transfer()`), a
+# mixedCase identifier (`totalSupply`) or a dotted path (`block.timestamp`,
+# `Vault.sol`) is a *code-shaped* mention: the assumption names a concrete
+# protocol symbol, so one shared token is a real pointer. The call form
+# deliberately forbids a space before `(` — otherwise an English parenthetical
+# ("standard transfer behaviour (no fee-on-transfer)") promotes "behaviour" to
+# a code symbol. (#2501)
+_STRONG_TOKEN_RES: tuple[re.Pattern[str], ...] = (
+    re.compile(r"['\"`]([^'\"`]{3,})['\"`]"),
+    re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\("),
+    re.compile(r"\b([a-z][a-z0-9]*[A-Z][A-Za-z0-9]*)\b"),
+    re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+)\b"),
+)
+
+
+def _text_tokens(text: str, stopwords: frozenset[str]) -> set[str]:
+    """Lowercase alphanumeric tokens of *text*, minus short/noise words."""
+    normalised = _STANDARD_ID_RE.sub(r"\1\2", text.lower())
+    return {
+        t for t in _TOKEN_SPLIT_RE.split(normalised)
+        if len(t) > 2 and t not in stopwords
+    }
+
+
+def _assumption_match_tokens(assumption: dict) -> tuple[set[str], set[str]]:
+    """Split an assumption's routing tokens into ``(strong, weak)``.
+
+    ``enforcementLocation`` tokens are strong because a location is a direct
+    pointer at the code; so are code-shaped mentions inside the assumption
+    text. Everything else is prose and only counts in pairs. (#2501)
+    """
+    text = assumption.get("assumption") or ""
+    loc = assumption.get("enforcementLocation") or ""
+
+    strong = _text_tokens(loc, _LOC_STOPWORDS)
+    for pattern in _STRONG_TOKEN_RES:
+        for m in pattern.findall(text):
+            strong |= _text_tokens(m, _PROSE_STOPWORDS)
+
+    weak = _text_tokens(text, _PROSE_STOPWORDS) - strong
+    return strong, weak
+
+
 def find_violated_environment_assumptions(
     threat_model: dict,
     triage: dict,
@@ -496,8 +598,24 @@ def find_violated_environment_assumptions(
 
     An assumption is considered *violated* when:
     - ``enforcedInCode=False`` (no on-chain enforcement found)
-    - AND at least one confirmed lead's file/reason text contains a keyword
-      from ``enforcementLocation``
+    - AND at least one confirmed lead's file/reason/detector text shares
+      routing tokens with the assumption
+
+    Matching used to key off ``enforcementLocation`` alone. That field is only
+    ever written at the moment ``enforcedInCode`` is flipped True
+    (``environment_audit._detect_enforcement``), so every assumption that
+    survived the first filter carried ``""``, produced no tokens, and the
+    function returned ``[]`` unconditionally — a false all-clear on every real
+    artifact, which is worse than no helper at all. Unenforced assumptions are
+    now matched on their own text too. (#2501)
+
+    Tokens are graded, because one shared English word is not evidence:
+
+    - *strong* — an ``enforcementLocation`` token, or a code-shaped token in
+      the assumption text (see ``_assumption_match_tokens``). One suffices.
+    - *weak* — any other content word. Two distinct ones must line up, so a
+      lead about an unchecked ``transfer`` no longer drags in all dozen
+      ERC-20 behaviour assumptions on the shared word "erc20" alone.
 
     A violated, code-unenforced assumption is a design-level bug proven by
     static analysis.
@@ -509,22 +627,15 @@ def find_violated_environment_assumptions(
             "assumption": str,
             "breakageConsequence": str,
             "enforcementLocation": str,
+            "matchedOn": [str],
             "matchingFindings": [{"detector": str, "file": str, "line": int}]
         }
     """
-    env_assumptions: list[dict] = threat_model.get("environmentAssumptions", [])
-    confirmed: list[dict] = triage.get("confirmedLeads", [])
+    env_assumptions: list[dict] = threat_model.get("environmentAssumptions") or []
+    confirmed: list[dict] = triage.get("confirmedLeads") or []
 
     _HIGH_CONSEQUENCE = frozenset({
         "drain", "steal", "loss", "theft", "arbitrary", "unauthorized",
-    })
-
-    # Keep 3-char protocol acronyms (DVN, ULN, AMM, NFT) — they are meaningful
-    # enforcement locations — but drop file-extension / stop-word noise that a
-    # >2 threshold would otherwise let match almost every confirmed lead (`.sol`).
-    _LOC_STOPWORDS = frozenset({
-        "sol", "abi", "bin", "txt", "cfg", "yml", "xml", "the", "and",
-        "for", "are", "not", "via", "all", "any", "has", "was", "its",
     })
 
     results: list[dict] = []
@@ -532,33 +643,39 @@ def find_violated_environment_assumptions(
         if assumption.get("enforcedInCode", True):
             continue  # has code enforcement — skip
 
-        loc = assumption.get("enforcementLocation", "")
-        loc_tokens = {
-            w.lower()
-            for w in loc.replace("/", " ").replace(".", " ").split()
-            if len(w) > 2 and w.lower() not in _LOC_STOPWORDS
-        }
+        strong, weak = _assumption_match_tokens(assumption)
+        if not strong and not weak:
+            continue  # nothing to route on — withhold rather than guess
 
+        matched_on: set[str] = set()
         matching: list[dict] = []
         for lead in confirmed:
             lead_text = " ".join([
-                lead.get("file", ""),
-                lead.get("reason", ""),
-                lead.get("detector", ""),
-            ]).lower()
-            if loc_tokens and any(t in lead_text for t in loc_tokens):
-                matching.append({
-                    "detector": lead.get("detector", ""),
-                    "file": lead.get("file", ""),
-                    "line": lead.get("line", 0),
-                })
+                lead.get("file") or "",
+                lead.get("reason") or "",
+                lead.get("detector") or "",
+            ])
+            # Token equality, not substring containment: `.sol`-style
+            # fragments used to match half the corpus by accident.
+            lead_tokens = _text_tokens(lead_text, frozenset())
+            hit_strong = strong & lead_tokens
+            hit_weak = weak & lead_tokens
+            if not hit_strong and len(hit_weak) < 2:
+                continue
+            matched_on |= hit_strong | hit_weak
+            matching.append({
+                "detector": lead.get("detector", ""),
+                "file": lead.get("file", ""),
+                "line": lead.get("line", 0),
+            })
 
         if matching:
-            consequence = assumption.get("breakageConsequence", "").lower()
+            consequence = (assumption.get("breakageConsequence") or "").lower()
             results.append({
                 "assumption": assumption.get("assumption", ""),
                 "breakageConsequence": assumption.get("breakageConsequence", ""),
-                "enforcementLocation": loc,
+                "enforcementLocation": assumption.get("enforcementLocation", ""),
+                "matchedOn": sorted(matched_on),
                 "matchingFindings": matching,
                 "_severity": any(kw in consequence for kw in _HIGH_CONSEQUENCE),
             })

@@ -10,7 +10,6 @@ Records the auditor/client agreement on the engagement boundary:
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 from audit_core.models import OutOfScopeAck, ScopeSignoff
@@ -52,6 +51,46 @@ def _as_str_list(value: object) -> list[str]:
     one yields its characters.
     """
     return [s for s in value if isinstance(s, str)] if isinstance(value, list) else []
+
+
+def _render_summary(signoff: ScopeSignoff, missing: list[str]) -> str:
+    """A human-readable digest for ``raw/`` — deliberately *not* the JSON
+    artefact (the caller owns the canonical ``scope-signoff.json`` write).
+
+    ``raw/`` used to receive a byte-identical re-serialisation of that artefact,
+    which wasted the one slot meant to hold the readable view and broke the
+    convention the 0B sibling establishes. (#3081)
+    """
+    def _field(value: str) -> str:
+        return value or "(unspecified)"
+
+    lines = [
+        "Phase 0C — manual scoping sign-off",
+        "",
+        f"client   : {_field(signoff.client)}",
+        f"auditor  : {_field(signoff.auditor)}",
+        f"date     : {_field(signoff.date)}",
+        f"commit   : {_field(signoff.commit)}",
+        f"signed   : {'yes' if signoff.signed else 'no'}",
+    ]
+    if missing:
+        # Name the blanks so an unsigned record explains itself. (#3123)
+        lines.append(f"  unsigned — missing: {', '.join(missing)}")
+    lines += [
+        "",
+        f"agreed in-scope           : {len(signoff.agreedInScope)}",
+    ]
+    for path in signoff.agreedInScope:
+        lines.append(f"  - {path}")
+    lines.append(
+        f"out-of-scope acks         : {len(signoff.outOfScopeAcknowledgements)}"
+    )
+    for ack in signoff.outOfScopeAcknowledgements:
+        lines.append(f"  - {ack.item}" + (f"  ({ack.reason})" if ack.reason else ""))
+    lines.append(f"assumptions               : {len(signoff.assumptions)}")
+    for assumption in signoff.assumptions:
+        lines.append(f"  - {assumption}")
+    return "\n".join(lines) + "\n"
 
 
 def run_manual_scoping(
@@ -141,6 +180,24 @@ def run_manual_scoping(
     resolved_client = client or _as_str(
         _as_dict(scope.get("engagement")).get("client")
     )
+    # The gate was ``auditor and resolved_client`` alone, so a record with no
+    # commit, no date and nothing agreed in scope was still emitted as
+    # ``signed: true`` — a sign-off on an empty surface at an unspecified
+    # revision on an unspecified date. ``signed`` is documented as "gate
+    # satisfied", and the commit is the field that actually freezes the
+    # reviewed surface, so every field that makes the record mean something is
+    # part of the gate now; the blanks are named in the log and the raw/ digest
+    # so an incomplete record reads as incomplete rather than as a signature.
+    # (#3123)
+    missing = [
+        name for name, value in (
+            ("client", resolved_client),
+            ("auditor", auditor),
+            ("date", date),
+            ("commit", resolved_commit),
+            ("agreedInScope", agreed),
+        ) if not value
+    ]
     signoff = ScopeSignoff(
         client=resolved_client,
         auditor=auditor,
@@ -149,18 +206,18 @@ def run_manual_scoping(
         agreedInScope=agreed,
         outOfScopeAcknowledgements=acks,
         assumptions=combined_assumptions,
-        signed=bool(auditor and resolved_client),
+        signed=not missing,
     )
 
     if output_dir:
         save_raw(
-            output_dir, "scope-signoff-summary",
-            json.dumps(signoff.to_dict(), indent=2),
+            output_dir, "scope-signoff-summary", _render_summary(signoff, missing),
         )
 
     _log(
         f"sign-off: inScope={len(signoff.agreedInScope)} "
         f"acks={len(signoff.outOfScopeAcknowledgements)} "
         f"signed={signoff.signed}"
+        + (f" (missing: {', '.join(missing)})" if missing else "")
     )
     return signoff

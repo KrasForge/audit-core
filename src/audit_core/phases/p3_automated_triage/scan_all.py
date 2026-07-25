@@ -109,7 +109,13 @@ _PASSES: tuple[tuple[str, str, str], ...] = (
 #                           zero-FP confirmed vulns; opt-in standalone, folded in
 #                           via fold_into_static_analysis rather than the aggregate.
 #   * taint_scan          — inter-procedural source-to-sink reachability, run on
-#                           demand rather than in the sweep. (It lives in taint.py,
+#                           demand rather than in the sweep.
+#   * interval_scan       — semantics-track abstract interpretation (K2): its
+#                           verdicts are proven-safe / violable / unknown over an
+#                           interval domain, and an "unknown" folded into the
+#                           curated aggregate would read as a confirmed vuln.
+#                           Opt-in standalone, like conservation_scan /
+#                           effect_scan. (#3080) (It lives in taint.py,
 #                           so unlike the others it is not a *_scan.py module.)
 # This list had drifted to four entries while six detectors were excluded, and
 # docs/phases.md repeated the short version. (#2668) It then drifted again:

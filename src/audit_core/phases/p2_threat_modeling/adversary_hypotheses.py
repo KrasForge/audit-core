@@ -185,15 +185,25 @@ def _collusion_hypotheses(
     parties = [a for a in actors if _name(a)]
     if len(parties) < 2:
         return []
-    names = [_name(a) for a in parties]
     trusted_set = bool(signals["trustedSet"])
     custody = bool(signals["custody"])
     est = _clamp(0.5 + (0.25 if custody else 0.0) + (0.1 if trusted_set else 0.0))
     out: list[AdversaryHypothesis] = []
     seen_ids: set[str] = set()
-    for a in parties:
+    for i, a in enumerate(parties):
         who = _name(a)
-        others = [n for n in names if n != who]
+        # Partners are picked by *identity* (position), not by name string. The
+        # old `n != who` filter also dropped a same-named twin, so two actors
+        # both called "Operator" removed each other: the coalition collapsed to
+        # a lone actor and the strategy sentence rendered a dangling
+        # "coordinates off-protocol with  to act in lockstep" straight into the
+        # report's Strategy column. Two distinct parties sharing a name are two
+        # cartel partners — usually the most obvious pair. (#2537)
+        others = [_name(b) for j, b in enumerate(parties) if j != i]
+        if not others:
+            # A lone actor cannot form a cartel — withhold rather than emit a
+            # partnerless "coalition".
+            continue
         plaus = _clamp(0.55 + (0.12 if trusted_set else 0.0)
                        - 0.04 * max(0, len(parties) - 2))
         hid = f"adv-22.3-{_uniquify(_slug(who), seen_ids)}"

@@ -109,6 +109,28 @@ def _has_real_poc(finding: dict) -> bool:
     return bool(poc)
 
 
+# Bare phase designators mapped to a detection origin. The keyword match in
+# ``_origin`` only ever recognised prose forms ("p4", "manual", "triage"), but
+# the vocabulary the pipeline actually writes into ``sourcePhase`` for a
+# review-derived finding is "4C" / "4.x" / "4S" / "4.1" (automated_exploit_prep
+# → ValidatedFinding → p7), and "3" / "3.x" for triage — none of which contain
+# those words. So every real p4 finding fell through to the ``unknown`` prior
+# (0.40) and ``_DETECTION_BASE_MANUAL`` (0.55) was unreachable in production,
+# with the rationale reading "unknown" for a human-confirmed bug. (#2375)
+_PHASE_NUMBER_ORIGIN = {"3": "static", "4": "manual"}
+
+
+def _phase_number(value: object) -> str:
+    """Leading phase number of a designator like ``4C`` / ``4.x`` / ``p3_triage``."""
+    tok = str(value or "").strip().lower().lstrip("p")
+    digits = ""
+    for ch in tok:
+        if not ch.isdigit():
+            break
+        digits += ch
+    return digits
+
+
 def _origin(finding: dict) -> str:
     """Classify detection origin as ``manual`` | ``static`` | ``unknown``."""
     src = " ".join(
@@ -119,7 +141,14 @@ def _origin(finding: dict) -> str:
         return "manual"
     if "static" in src or "p3" in src or "triage" in src or "detector" in src:
         return "static"
-    return "unknown"
+    # Fall back to the bare phase designator. Only phases 3 and 4 map: a p5
+    # violation ("5.x") stays ``unknown`` on purpose — neither a static
+    # detector nor a human eyeball found it, and its dynamic evidence is
+    # already scored by the validation phase, so guessing a detection prior
+    # here would double-count it. (#2375)
+    return _PHASE_NUMBER_ORIGIN.get(
+        _phase_number(finding.get("sourcePhase")), "unknown",
+    )
 
 
 def _detector_count(finding: dict) -> int:

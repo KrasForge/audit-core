@@ -2554,3 +2554,73 @@ def test_context_gas_labels_agree_between_the_rg_and_python_paths(
     ]
     assert "push-over-pull-payout" in {p.pattern for p in rg_patterns}
     assert "storage-array-delete" in {p.pattern for p in rg_patterns}
+
+
+def test_auth_py_scans_receive_and_fallback_bodies(tmp_path: Path) -> None:
+    # #2457: `_FUNC_SIG_RE` required the `function` keyword, so `receive()` and
+    # `fallback()` — the most attacker-reachable entry points a contract has —
+    # were never inspected. A contract whose only state writes live in those two
+    # bodies produced an empty auth surface, hiding two unguarded writers from
+    # the reviewer.
+    _write(tmp_path / "contracts" / "Sink.sol", """
+pragma solidity ^0.8.0;
+contract Sink {
+    uint256 public fee;
+    uint256 public cap;
+
+    receive() external payable { fee = msg.value; }
+
+    fallback() external payable { cap = 1; }
+}
+""")
+    entries = _auth_py(tmp_path, [tmp_path / "contracts"])
+    by_func = {e.function: e for e in entries}
+
+    assert by_func["receive"].modifiers == []
+    assert "fee" in by_func["receive"].stateVarsWritten
+    assert by_func["fallback"].modifiers == []
+    assert "cap" in by_func["fallback"].stateVarsWritten
+
+
+def test_auth_py_records_modifiers_on_receive_and_fallback(tmp_path: Path) -> None:
+    # #2457: the guarded half of the auth surface missed them too — a
+    # `fallback()` carrying an access-control modifier never appeared, so 4B
+    # could not tell a guarded fallback from an absent one.
+    _write(tmp_path / "contracts" / "Guarded.sol", """
+pragma solidity ^0.8.0;
+contract Guarded {
+    uint256 public cap;
+
+    fallback() external payable onlyOwner whenNotPaused { cap = 1; }
+}
+""")
+    entries = _auth_py(tmp_path, [tmp_path / "contracts"])
+    by_func = {e.function: e for e in entries}
+    assert by_func["fallback"].modifiers == ["onlyOwner", "whenNotPaused"]
+
+
+def test_auth_py_receive_call_is_not_read_as_a_declaration(tmp_path: Path) -> None:
+    # #2457: widening `_FUNC_SIG_RE` must not turn a *call* into a declaration —
+    # `_fallback();`, `other.receive(x)` and `if (receive(a)) { … }` would each
+    # otherwise fabricate an unguarded `receive`/`fallback` writer that does not
+    # exist, which costs a reviewer as much as the missed one did.
+    _write(tmp_path / "contracts" / "Proxy.sol", """
+pragma solidity ^0.8.0;
+contract Proxy {
+    uint256 public fee;
+
+    function poke(address other) external {
+        if (receive(1)) { fee = 2; }
+        _fallback();
+        Sink(other).receive(3);
+    }
+
+    function _fallback() internal { fee = 3; }
+}
+""")
+    entries = _auth_py(tmp_path, [tmp_path / "contracts"])
+    funcs = {e.function for e in entries}
+    assert "receive" not in funcs
+    assert "fallback" not in funcs
+    # the real external writer is still surfaced
+    assert "poke" in funcs

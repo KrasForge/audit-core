@@ -161,7 +161,7 @@ invariants, attack trees, review lanes. Most p2 producers fold into a shared
 | `threat-tooling` | `tt` | Run threat-modeling tools (threagile/pytm/…) → `threat-model.json` |
 | `adversary-hypotheses` | `adv-hyp` | Ranked adversary-hypothesis elicitation → `adversary-hypotheses.json` (`--top-k`) |
 | `review-planning` | `rp` | Review lanes + risk-ordered sequencing (**the plan `/review` executes**) → `threat-model.json` |
-| `spec-reconstruction` | `sr` | Invariants (stated/inferred/broken/untested) → `threat-model.json` + `invariants.json` |
+| `spec-reconstruction` | `sr` | Invariants bucketed accounting/authorization/lifecycle/economic, with a machine-checkable `expression` where one exists → `threat-model.json` + `invariants.json` |
 | `threat-outputs` | `to` | Consolidate everything into the final `threat-model.json` |
 | `checklist` | `cl` | Protocol-specific historical-findings checklist → `checklist.json` |
 | `cross-chain-code-scan` | `ccs` | Cross-chain code-pattern scan → `cross-chain-code-scan.json` |
@@ -375,11 +375,12 @@ run hygiene. These are where a run usually starts and ends.
 
 ## Source-level detectors (`*-scan`)
 
-The **~58 curated source-level detectors** are the `*-scan` producers that fold
+The **66 source-level detectors** are the `*-scan` producers that fold
 their findings into `p3_automated_triage/static-analysis.json`. **`scan-all` runs
-them all** in one zero-false-positive sweep; run an individual one only for a
-targeted re-run. A few standalone passes (`code-hygiene-scan`,
-`process-defect-scan`, `vyper-scan`, `pause-coverage-scan`) are kept **out** of the curated aggregate so
+60 of them** in one zero-false-positive sweep; run an individual one only for a
+targeted re-run. Six standalone passes (`code-hygiene-scan`,
+`process-defect-scan`, `vyper-scan`, `pause-coverage-scan`,
+`spec-conformance-scan`, `taint-scan`) are kept **out** of the curated aggregate so
 `scan-all` stays zero-FP. Under MCP phase gating they split into four
 `p3-scan:{core,erc,aa,crypto}` sub-groups (see [tool surface](tool-surface.md)).
 

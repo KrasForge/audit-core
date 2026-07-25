@@ -5,7 +5,10 @@ procedural; expressing it as rules over fingerprint/threat *facts*
 (``logic/rules/review_lanes.dl``) makes lane selection auditable — each selected
 lane carries the signals that selected it (why-provenance) — and easy to extend
 (add a rule, not a branch). :func:`signals_from_fingerprint` distills a
-fingerprint/threat artifact into the ``signal(...)`` facts the rules consume.
+fingerprint/threat artifact into the ``signal(...)`` facts the rules consume, and
+:func:`lane_routing_block` is the artifact-facing entry point a Phase-4 producer
+records in ``review-prep.json`` so the selected lanes — and the signals behind
+them — travel with the audit rather than living only in the reviewer's head.
 """
 
 from __future__ import annotations
@@ -145,3 +148,55 @@ def signals_from_fingerprint(fingerprint: dict, threat: dict | None = None) -> s
 def route_from_artifacts(fingerprint: dict, threat: dict | None = None) -> list[LaneDecision]:
     """Distill signals from the artifacts and route the review lanes."""
     return route_lanes(signals_from_fingerprint(fingerprint, threat))
+
+
+# ── the p4 hand-off ─────────────────────────────────────────────────────
+#
+# The router had no artifact-facing half at all: nothing outside this module
+# and its own tests called `route_from_artifacts`, so no audit ever recorded a
+# `LaneDecision`, the routing rules were never evaluated on real pipeline data,
+# and the p4 fan-out stayed procedural prose — the auditable why-provenance the
+# module exists to provide was never realised. (That is also why #2363 and
+# #2365 above survived: only synthetic inputs ever reached the distiller.)
+# `lane_routing_block` is the shape a Phase-4 producer records under
+# `LANE_ROUTING_KEY` in `review-prep.json`, so a reviewer reads each selected
+# lane next to the signals that selected it. (#2415)
+
+LANE_ROUTING_KEY = "laneRouting"
+
+
+def _routing_skip(reason: str) -> dict:
+    """A ``laneRouting`` block for routing that did not run, carrying why. (#2415)"""
+    return {"signals": [], "lanes": [], "skippedReason": reason}
+
+
+def lane_routing_block(fingerprint: dict | None, threat: dict | None = None) -> dict:
+    """The ``laneRouting`` block for ``review-prep.json``.
+
+    Carries the distilled ``signals``, one ``{lane, because}`` entry per selected
+    lane, and a ``skippedReason`` that is empty exactly when routing was actually
+    evaluated. Empty ≠ clean applies to lane selection too: handed no p1/p2
+    artifact the router selects nothing, and a bare empty ``lanes`` list would
+    tell a p4 reader "no review lane applies to this target" — the opposite of
+    the truth, which is that lane selection never ran. A ruleset/engine failure
+    degrades the same way instead of taking the phase down with it; a lane hint
+    is not worth failing an audit over. (#2415)
+    """
+    fp = fingerprint or {}
+    th = threat or {}
+    if not fp and not th:
+        return _routing_skip(
+            "no fingerprint/threat-model artifact available — review lanes were "
+            "not routed (an empty lane list here is 'not evaluated', not "
+            "'no lane applies')"
+        )
+    try:
+        signals = signals_from_fingerprint(fp, th)
+        decisions = route_lanes(signals)
+    except Exception as exc:  # ruleset missing/malformed, engine failure
+        return _routing_skip(f"review-lane routing failed: {exc}")
+    return {
+        "signals": sorted(signals),
+        "lanes": [d.to_dict() for d in decisions],
+        "skippedReason": "",
+    }

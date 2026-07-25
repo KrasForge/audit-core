@@ -850,16 +850,26 @@ class TestDASPCategoryPreservation:
         # May or may not match a DASP category, but field is set
         assert isinstance(s.category, str)
 
-    def test_category_empty_for_unknown_detector(self):
+    def test_unknown_detector_maps_to_dasp10_unknown(self):
+        # Was `test_category_empty_for_unknown_detector`, which asserted nothing
+        # about the category it was named for: it looped `isinstance(category,
+        # str)` over the items, which passes vacuously when triage produces no
+        # items at all, and the real contract is not an empty category — an
+        # unrecognised detector is tagged "DASP-10: Unknown" so it still reaches
+        # the auditor as a triaged item instead of dropping out of the queue.
+        # Pin the count and the exact label. (#2700)
         sa = _static_analysis(_run("slither", [
             _finding(detector="totally-unknown-xyz", severity="High", file="src/X.sol"),
         ]))
         tm = {"riskClusters": [], "reviewQueue": []}
         result = run_triage_workflow(sa, tm, {}, {})
-        # Should still work — empty category is fine
         items = result.confirmedLeads + result.suspicious
-        for item in items:
-            assert isinstance(item.category, str)
+        assert len(items) == 1
+        assert items[0].detector == "totally-unknown-xyz"
+        assert items[0].category == "DASP-10: Unknown"
+        # An unclassified detector must stay inert for correlation — grouping on
+        # "DASP-10: Unknown" would fuse findings that merely failed to classify.
+        assert items[0].correlationGroup == ""
 
 
 class TestCorrelationGrouping:

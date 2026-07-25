@@ -927,3 +927,262 @@ def test_all_files_excluded_is_not_reported_as_no_sources(tmp_path):
 
     result = run_erc_compliance(tmp_path, {}, {})
     assert "1 test/mock/script file(s) excluded" in result.notes
+
+
+# ── Phase 1 review: conformance coverage, scope wiring, artefact write ─────
+
+_STANDALONE_VAULT = """
+pragma solidity ^0.8.20;
+contract Vault {
+    address public asset;
+    function totalAssets() public view returns (uint256) {}
+    function convertToShares(uint256 a) public view returns (uint256) {}
+    function convertToAssets(uint256 s) public view returns (uint256) {}
+    function deposit(uint256 a, address r) public returns (uint256) {}
+    function withdraw(uint256 a, address r, address o) public returns (uint256) {}
+    event Deposit(address indexed s, address indexed o, uint256 a, uint256 sh);
+}
+"""
+
+
+def test_erc4626_vault_gets_a_conformance_record(tmp_path):
+    # `_INTERFACE_SPEC` held only ERC-20/ERC-721, so a repo whose only standard
+    # is ERC-4626 emitted `detectedStandards: ["ERC-4626"]` with an empty
+    # `ercConformance` — an auditor could not tell "the vault conforms" from
+    # "the vault was never checked", and a vault missing
+    # maxDeposit/previewMint/redeem was never reported. (#3233)
+    from audit_core.phases.p1_fingerprinting.erc_compliance import (
+        build_erc_conformance,
+        run_erc_compliance,
+    )
+
+    conf = build_erc_conformance("ERC-4626", _STANDALONE_VAULT, "Vault")
+    assert conf is not None
+    assert conf.conformant is False
+    assert "maxDeposit" in conf.missingSelectors
+    assert "previewMint" in conf.missingSelectors
+    assert "redeem" in conf.missingSelectors
+    assert "Withdraw" in conf.missingEvents
+
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "Vault.sol").write_text(_STANDALONE_VAULT)
+    result = run_erc_compliance(tmp_path, {}, {})
+    assert result.detectedStandards == ["ERC-4626"]
+    assert [c.ercStandard for c in result.ercConformance] == ["ERC-4626"]
+
+
+def test_erc1155_and_erc2612_get_conformance_records():
+    # Same gap for the other two standards with a canonical interface: an
+    # ERC-1155 missing balanceOfBatch/URI and an EIP-2612 token missing
+    # DOMAIN_SEPARATOR produced no conformance record at all. (#3233)
+    from audit_core.phases.p1_fingerprinting.erc_compliance import (
+        build_erc_conformance,
+    )
+
+    game = """
+    contract Game {
+        mapping(uint256 => mapping(address => uint256)) public balanceOf;
+        function safeTransferFrom(address f, address t, uint256 i, uint256 v,
+                                  bytes memory d) public {}
+        function safeBatchTransferFrom(address f, address t, uint256[] memory i,
+                                       uint256[] memory v, bytes memory d) public {}
+        function setApprovalForAll(address o, bool a) public {}
+        function isApprovedForAll(address a, address b) public view returns (bool) {}
+        event TransferSingle(address indexed o, address indexed f,
+                             address indexed t, uint256 i, uint256 v);
+    }
+    """
+    conf = build_erc_conformance("ERC-1155", game, "Game")
+    assert conf is not None
+    assert conf.conformant is False
+    assert "balanceOfBatch" in conf.missingSelectors
+    assert "supportsInterface" in conf.missingSelectors
+    assert "URI" in conf.missingEvents
+
+    token = """
+    contract Tok {
+        mapping(address => uint256) public nonces;
+        function permit(address o, address s, uint256 v, uint256 deadline,
+                        uint8 vv, bytes32 r, bytes32 ss) external {}
+    }
+    """
+    conf2 = build_erc_conformance("ERC-2612", token, "Tok")
+    assert conf2 is not None
+    assert conf2.missingSelectors == ["DOMAIN_SEPARATOR"]
+
+
+def test_conformance_is_withheld_from_consumers_not_guessed():
+    # Detection is loose: a zapper calling `vault.convertToShares()`/
+    # `convertToAssets()` scores two ERC-4626 hits, and an EIP-712 helper
+    # holding only nonces + DOMAIN_SEPARATOR scores two ERC-2612 hits. Diffing
+    # those against the full interface reports every selector "missing" against
+    # a contract that never claimed to implement the standard. (#3233)
+    from audit_core.phases.p1_fingerprinting.erc_compliance import (
+        build_erc_conformance,
+        detect_standards,
+    )
+
+    zapper = """
+    contract Zapper {
+        function zap(address v, uint256 a) external {
+            uint256 s = IERC4626(v).convertToShares(a);
+            uint256 b = IERC4626(v).convertToAssets(s);
+        }
+    }
+    """
+    assert "ERC-4626" in detect_standards(zapper)
+    assert build_erc_conformance("ERC-4626", zapper, "Zapper") is None
+
+    helper = """
+    contract Sigs {
+        mapping(address => uint256) public nonces;
+        bytes32 public DOMAIN_SEPARATOR;
+        function _hash(bytes32 x) internal view returns (bytes32) {}
+    }
+    """
+    assert "ERC-2612" in detect_standards(helper)
+    assert build_erc_conformance("ERC-2612", helper, "Sigs") is None
+
+
+def test_unchecked_conformance_is_recorded_not_silent(tmp_path):
+    # A standard with no conformance diff left *nothing* behind, and
+    # `ercConformance[]` carries no status field — so "not checked" read
+    # exactly like "checked and clean". ERC-4337 has no single canonical
+    # interface (account/paymaster/factory differ), so it must say so. (#3233)
+    from audit_core.phases.p1_fingerprinting.erc_compliance import (
+        run_erc_compliance,
+    )
+
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "Account.sol").write_text("""
+    contract Account is IAccount {
+        address public entryPoint;
+        function validateUserOp(UserOperation calldata op, bytes32 h, uint256 f)
+            external returns (uint256 validationData) {}
+    }
+    """)
+
+    result = run_erc_compliance(tmp_path, {}, {})
+    assert "ERC-4337" in result.detectedStandards
+    na = [c for c in result.checks if c.checkId == "ERC-CONFORMANCE-UNCHECKED"]
+    assert [c.ercStandard for c in na] == ["ERC-4337"]
+    assert na[0].status == "not-applicable"
+    assert "no single canonical interface" in na[0].detail
+    # not-applicable must not inflate any of the three verdict counters.
+    assert na[0].status not in ("pass", "fail", "warning")
+
+
+def test_scope_out_of_scope_files_are_not_erc_checked(tmp_path):
+    # `scope` was accepted and never read — the MCP/CLI wrappers loaded
+    # scope.json on every call only to discard it — so this was the one p1
+    # module that reported ERC deviations against contracts the engagement had
+    # explicitly declared out of scope. (#3235)
+    from audit_core.phases.p1_fingerprinting.erc_compliance import (
+        run_erc_compliance,
+    )
+
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "InScope.sol").write_text(_COMPLIANT_ERC20)
+    (src / "Legacy.sol").write_text(_USDT_STYLE_ERC20)
+
+    result = run_erc_compliance(tmp_path, {"outOfScope": ["Legacy.sol"]}, {})
+    assert not any(c.contract == "Legacy" for c in result.checks)
+    # …and the drop is a recorded decision, not silence.
+    assert "1 file(s) excluded by scope.json" in result.notes
+
+    # an explicit null is not covered by get()'s default
+    both = run_erc_compliance(tmp_path, {"outOfScope": None, "inScope": None}, {})
+    assert {c.contract for c in both.checks} == {"InScope", "Legacy"}
+
+
+def test_fingerprint_standards_not_localised_are_reported(tmp_path):
+    # `fingerprint` was accepted and never read. A standard p1 fingerprinting
+    # found but this scan never localised to a scanned file is a coverage gap —
+    # an empty result for it must not read as a clean one. (#3235)
+    from audit_core.phases.p1_fingerprinting.erc_compliance import (
+        run_erc_compliance,
+    )
+
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "Token.sol").write_text(_COMPLIANT_ERC20)
+
+    result = run_erc_compliance(
+        tmp_path, {}, {"ercsDetected": ["ERC-20", "ERC4626"]},
+    )
+    assert "ERC-4626" not in result.detectedStandards
+    assert "fingerprint reports ERC-4626" in result.notes
+    assert "not checked here" in result.notes
+    # a standard this scan *did* localise is not reported as a gap
+    assert "fingerprint reports ERC-20" not in result.notes
+
+
+def test_file_order_is_stable_regardless_of_directory_order(tmp_path, monkeypatch):
+    # `rglob` yields directory-entry order, which is not stable across
+    # filesystems or re-clones, so two runs over identical sources emitted
+    # `checks`/`ercConformance` in different orders — a spurious diff in the
+    # compared artefact and in any downstream reaudit-delta/report diff. (#3237)
+    import pathlib
+
+    from audit_core.phases.p1_fingerprinting.erc_compliance import (
+        run_erc_compliance,
+    )
+
+    src = tmp_path / "src"
+    src.mkdir()
+    for name in ("Alpha", "Bravo", "Charlie"):
+        (src / f"{name}.sol").write_text(_COMPLIANT_ERC20)
+
+    real_rglob = pathlib.Path.rglob
+
+    def descending_rglob(self, pattern, *a, **kw):
+        return iter(sorted(real_rglob(self, pattern, *a, **kw), reverse=True))
+
+    monkeypatch.setattr(pathlib.Path, "rglob", descending_rglob)
+
+    result = run_erc_compliance(tmp_path, {}, {})
+    contracts = [c.contract for c in result.checks]
+    assert contracts == sorted(contracts)
+    assert [c.contract for c in result.ercConformance] == ["Alpha", "Bravo", "Charlie"]
+
+
+def test_output_dir_writes_the_json_artifact_not_a_raw_txt(tmp_path):
+    # The full artefact JSON went through `save_raw`, the helper for raw
+    # *external-tool* output, so `output_dir` produced only
+    # `raw/erc-compliance.txt`: every caller other than the MCP wrapper got no
+    # `erc-compliance.json` at all, and each MCP run duplicated the payload on
+    # disk under two names. (#3239)
+    import json
+
+    from audit_core.phases.p1_fingerprinting.erc_compliance import (
+        run_erc_compliance,
+    )
+
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "TetherToken.sol").write_text(_USDT_STYLE_ERC20)
+    out = tmp_path / "out"
+
+    result = run_erc_compliance(tmp_path, {}, {}, output_dir=out)
+
+    assert (out / "erc-compliance.json").is_file()
+    assert not (out / "raw" / "erc-compliance.txt").exists()
+    assert json.loads((out / "erc-compliance.json").read_text()) == result.to_dict()
+
+
+def test_empty_run_still_writes_the_artifact(tmp_path):
+    # The early "no Solidity source files" return skipped the write entirely,
+    # so a run that established "nothing to check" left no artefact — a missing
+    # file and a clean file are not the same answer. (#3239)
+    from audit_core.phases.p1_fingerprinting.erc_compliance import (
+        run_erc_compliance,
+    )
+
+    out = tmp_path / "out"
+    result = run_erc_compliance(tmp_path, {}, {}, output_dir=out)
+
+    assert (out / "erc-compliance.json").is_file()
+    assert "no Solidity" in result.notes

@@ -338,6 +338,40 @@ def _check_invariants(output_dir: Path) -> list[ValidationIssue]:
                         "empty file — a lead with no location cannot be reviewed",
                     ))
 
+    # Phase 4 — the three hand-appended ledgers every later phase keys off had
+    # no element-level rule at all, so a `findings` array holding strings, nulls
+    # or a row with a numeric id and a made-up severity validated clean and the
+    # corruption only surfaced when p6/p7/p8 crashed on it. The check existed
+    # (`_check_findings_invariants`) but was wired only into the pack subtree
+    # path, and `_check_template_shapes` compares these arrays at the JSON
+    # *category* level only, so elements were never inspected. (#2470)
+    issues += _check_p4_ledger(
+        art("p4_manual_review", "findings.json"),
+        "p4_manual_review/findings.json", "findings", locator="id",
+        blank_severity="error",
+        blank_message="empty id — p6/p7/p8 reference a finding by its id",
+        check_line=True,
+    )
+    issues += _check_p4_ledger(
+        art("p4_manual_review", "suspicious-sites.json"),
+        "p4_manual_review/suspicious-sites.json", "sites", locator="file",
+        # A site is allowed to be located by `function`/`reason` alone (that is
+        # what `_content_skip_reason` accepts), so a blank `file` is a warning,
+        # not an error — withhold the hard signal rather than guess.
+        blank_severity="warning",
+        blank_message="empty file — a site with no location cannot be tested",
+    )
+    issues += _check_p4_ledger(
+        art("p4_manual_review", "exploit-candidates.json"),
+        "p4_manual_review/exploit-candidates.json", "candidates",
+        locator="findingId",
+        # `promote_to_exploit_candidate` deliberately tolerates an empty
+        # findingId (it just can't dedupe), so this stays a warning.
+        blank_severity="warning",
+        blank_message="empty findingId — the candidate cannot be traced back "
+                      "to its finding",
+    )
+
     # validated-findings.findings[].poc must be an object (PoCInfo), not a str.
     vf = art("p6_exploit_development", "validated-findings.json")
     if isinstance(vf, dict):
@@ -356,6 +390,76 @@ def _check_invariants(output_dir: Path) -> list[ValidationIssue]:
 
 
 _VALID_SEVERITIES = {"high", "medium", "low", "info"}
+
+# The ladder the Phase-4 ledger actually speaks. `_VALID_SEVERITIES` is the
+# four-value *detector* vocabulary the packs and the p3 analyzers normalise to;
+# a manual finding is graded on the p7/p8 reporting ladder, and the
+# finding-proposal schema hint offers "Critical | High | Medium | Low | Info".
+# Validating p4 against the narrow set would turn every ordinary Critical into a
+# validator error, and a false alarm costs an auditor as much as a miss. (#2470)
+_REPORT_SEVERITIES = _VALID_SEVERITIES | {"critical", "informational"}
+
+
+def _check_p4_ledger(
+    data: object,
+    rel: str,
+    key: str,
+    *,
+    locator: str,
+    blank_severity: str,
+    blank_message: str,
+    check_line: bool = False,
+) -> list[ValidationIssue]:
+    """Element-level invariants for one hand-appended Phase-4 ledger array.
+
+    The 4C recorders load-and-append *raw* rows and hand-editing these files is
+    the norm, so a corrupt element survives every later ``add_*`` and travels on
+    into p6/p7/p8. Shared by findings / suspicious-sites / exploit-candidates so
+    the three ledgers stay checked identically. An absent or ``null`` array is
+    the legitimate "nothing recorded yet" case, not a violation. (#2470)
+    """
+    issues: list[ValidationIssue] = []
+    if not isinstance(data, dict):
+        return issues
+
+    for i, row in enumerate(data.get(key) or []):
+        where = f"{key}[{i}]"
+        if not isinstance(row, dict):
+            issues.append(ValidationIssue(
+                "error", rel, where,
+                f"expected an object, got {_category(row)}",
+            ))
+            continue
+
+        value = row.get(locator)
+        if value is not None and not isinstance(value, str):
+            issues.append(ValidationIssue(
+                "error", rel, f"{where}.{locator}",
+                f"expected a string, got {_category(value)}",
+            ))
+        elif not str(value or "").strip():
+            issues.append(ValidationIssue(
+                blank_severity, rel, f"{where}.{locator}", blank_message,
+            ))
+
+        # An unset severity is the recorder's default — the auditor simply has
+        # not graded it yet — so only a *filled* one is held to the ladder.
+        sev = str(row.get("severity") or "").strip().lower()
+        if sev and sev not in _REPORT_SEVERITIES:
+            issues.append(ValidationIssue(
+                "error", rel, f"{where}.severity",
+                f"invalid severity {row['severity']!r}",
+            ))
+
+        line = row.get("line")
+        if check_line and line is not None and (
+                isinstance(line, bool) or not isinstance(line, (int, float))):
+            issues.append(ValidationIssue(
+                "error", rel, f"{where}.line",
+                f"expected a number, got {_category(line)}",
+            ))
+
+    return issues
 
 
 def _check_pack(

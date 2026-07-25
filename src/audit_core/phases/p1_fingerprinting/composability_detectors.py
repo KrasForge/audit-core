@@ -1,7 +1,7 @@
 """
 Composability Bug Detectors — standalone entry points.
 
-Exposes three focused composability analyses that also run as part of
+Exposes five focused composability analyses that also run as part of
 the broader value-flow scan (Phase 1.2.3) and graph analysis (Phase 1.7.5).
 These standalone variants produce dedicated JSON artifacts and can be
 invoked independently for quick composability-focused reviews.
@@ -9,10 +9,20 @@ invoked independently for quick composability-focused reviews.
   1. return-value-assumptions  → composability-assumptions.json
   2. token-compatibility       → token-compatibility.json
   3. read-only-reentrancy      → read-only-reentrancy.json
+  4. permit2                   → permit2-usage.json
+  5. composability (aggregate) → composability.json
+
+The list stopped at 3 while five entry points existed, so a reader looking
+for the Permit2 scan or the aggregate concluded this module did not own
+them. Note also where the reentrancy-lock-scope analysis lands: only the
+aggregate emits it, into ``composability.json``'s ``reentrancyLockScope``.
+``read-only-reentrancy.json`` carries the view-function surface map alone.
+(#3224)
 """
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Sequence
 from dataclasses import asdict
@@ -409,17 +419,23 @@ def run_composability_scan(
     *,
     output_dir: Path | None = None,
     fingerprint: dict | None = None,
+    value_flow: dict | None = None,
+    attack_surface: dict | None = None,
 ) -> dict:
     """Run all composability detectors and return a consolidated artifact.
 
     Aggregates the source-level composability passes (return-value assumptions,
     token-compatibility matrix, read-only reentrancy, Permit2 usage, integration
-    version packs), the ERC-compliance diff, and reentrancy-lock-scope into one
-    ``composability.json``-shaped dict with a rolled-up summary.
+    version packs), the ERC-compliance diff, reentrancy-lock-scope, and the
+    cross-artifact ``correlations`` section into one ``composability.json``-shaped
+    dict with a rolled-up summary.
 
     ``output_dir`` is accepted for signature parity with the CLI/MCP wrapper
     (which owns artifact writing) and forwarded to the sub-scans; none of them
-    write here, so it is effectively unused.
+    write here. It is also where the sibling Phase-1 artifacts the correlation
+    helpers consume are looked up — ``value-flow.json`` (custody) and
+    ``attack-surface.json`` (dependencies); pass ``value_flow`` /
+    ``attack_surface`` to supply them directly instead. (#3224)
     """
     from audit_core.phases.p1_fingerprinting.integration_version_packs import (
         run_integration_packs_scan,
@@ -462,6 +478,18 @@ def run_composability_scan(
     ]
     lock_scope = asdict(scan_reentrancy_lock_scope(repo, scope))
 
+    # The three correlation helpers below this function were reachable from
+    # nothing but their own tests, so the custody / risky-dependency
+    # cross-reference they perform — the only place in the phase where a
+    # composability finding is tied back to "this file actually holds funds"
+    # or "this view reads a Curve/Balancer slot" — never reached an artifact.
+    # Fold them into the aggregate. (#3224)
+    if value_flow is None:
+        value_flow = _load_upstream(output_dir, "value-flow.json")
+    if attack_surface is None:
+        attack_surface = _load_upstream(output_dir, "attack-surface.json")
+    correlations = _correlate(rva, tcm, ror, value_flow, attack_surface)
+
     def _sev(entries: list[dict], field: str, *vals: str) -> int:
         return sum(1 for e in entries if e.get(field) in vals)
 
@@ -498,6 +526,7 @@ def run_composability_scan(
         "integrationHazards": integrations,
         "ercComplianceDiff": erc_diff,
         "reentrancyLockScope": lock_scope,
+        "correlations": correlations,
         "summary": {
             "returnValueAssumptions": rva["summary"].get("total", 0),
             # Only functions with ≥1 unsafe check are gaps; a fully
@@ -517,6 +546,23 @@ def run_composability_scan(
             "criticalCount": critical_count,
             "highCount": high_count,
             "highestSeverityCount": highest,
+            # Correlation counts. These re-project findings the counters above
+            # already cover, so they deliberately do NOT feed criticalCount /
+            # highCount — that would count the same finding twice. (#3224)
+            "manipulationSensitiveArithmetic": len(
+                correlations["manipulationSensitiveArithmetic"]
+            ),
+            "custodyConfirmedArithmetic": sum(
+                1 for e in correlations["manipulationSensitiveArithmetic"]
+                if e["custodyConfirmed"]
+            ),
+            "dangerousTokenProperties": len(
+                correlations["dangerousTokenProperties"]
+            ),
+            "readOnlyReentrancyExposed": sum(
+                1 for e in correlations["readOnlyReentrancyExposure"]
+                if e["hasExternalDepMatch"]
+            ),
         },
     }
 
@@ -524,6 +570,83 @@ def run_composability_scan(
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+def _load_upstream(output_dir: Path | None, name: str) -> dict | None:
+    """Best-effort read of a sibling Phase-1 artifact the correlations need.
+
+    Returns ``None`` — not ``{}`` — when the artifact is absent, unreadable or
+    malformed, so the caller can tell "we have no custody/dependency data" from
+    "the data says nothing". A missing upstream artifact degrades the
+    correlation section; it never raises. The wrappers pass the
+    ``p1_fingerprinting`` directory itself, but the audit-output root is
+    accepted too so a caller does not have to know which. (#3224)
+    """
+    if output_dir is None:
+        return None
+    for path in (output_dir / name, output_dir / "p1_fingerprinting" / name):
+        if not path.is_file():
+            continue
+        try:
+            data = json.loads(path.read_text(errors="replace"))
+        except (OSError, ValueError):
+            return None
+        return data if isinstance(data, dict) else None
+    return None
+
+
+def _correlate(
+    rva: dict,
+    tcm: dict,
+    ror: dict,
+    value_flow: dict | None,
+    attack_surface: dict | None,
+) -> dict:
+    """Cross-reference the sub-scan results against the sibling p1 artifacts.
+
+    Custody is an *annotation* on findings that stand on their own (risky
+    return handling, a dangerous token property), so those two lists are
+    emitted either way and ``inputs.valueFlow`` records whether the
+    ``custodyConfirmed`` / ``inCustody`` flags mean anything — without
+    ``value-flow.json`` every flag is false, which must not be read as "no file
+    holds funds".
+
+    The read-only-reentrancy exposure list is different: its entire content
+    beyond the surface map is the risky-dependency cross-reference, and with no
+    ``attack-surface.json`` every view scores a uniform "medium" — a fabricated
+    ranking that reads as a clean assessment. Withhold it with a reason instead
+    of guessing. (#3224)
+    """
+    custody_ok = isinstance(value_flow, dict)
+    deps_ok = isinstance(attack_surface, dict)
+
+    notes: list[str] = []
+    if not custody_ok:
+        notes.append(
+            "value-flow.json unavailable: custodyConfirmed/inCustody are "
+            "undetermined, not 'this file holds no funds'"
+        )
+    if not deps_ok:
+        notes.append(
+            "attack-surface.json unavailable: read-only-reentrancy exposure "
+            "scoring withheld rather than scored against zero dependencies"
+        )
+
+    return {
+        "manipulationSensitiveArithmetic": find_manipulation_sensitive_arithmetic(
+            rva, value_flow or {},
+        ),
+        "dangerousTokenProperties": find_token_compatibility_gaps(
+            tcm, value_flow or {},
+        ),
+        "readOnlyReentrancyExposure": (
+            score_ro_reentrancy_exposure(ror, attack_surface or {})
+            if deps_ok else []
+        ),
+        "inputs": {"valueFlow": custody_ok, "attackSurface": deps_ok},
+        "degraded": bool(notes),
+        "notes": notes,
+    }
 
 
 def _count_by(

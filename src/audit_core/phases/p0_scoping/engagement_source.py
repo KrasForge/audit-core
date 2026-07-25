@@ -33,20 +33,34 @@ def _log(msg: str) -> None:
 
 
 # ── platform detection ──────────────────────────────────────────────────────
-# host substring → platform slug. Ordered longest-first so a more specific host
-# (codehawks.cyfrin.io) matches before a broader one. The slug is what lands in
-# scope.source.platform / scope.engagement.platform.
-_PLATFORM_HOSTS: tuple[tuple[str, str], ...] = (
-    ("codehawks.cyfrin.io", "codehawks"),
-    ("codehawks.com", "codehawks"),
-    ("cantina.xyz", "cantina"),
-    ("code4rena.com", "code4rena"),
-    ("sherlock.xyz", "sherlock"),
-    ("audits.sherlock.xyz", "sherlock"),
-    ("immunefi.com", "immunefi"),
-    ("hackenproof.com", "hackenproof"),
-    ("hats.finance", "hats"),
-    ("secure3.io", "secure3"),
+# host → platform slug, matched on a host-label boundary (see detect_platform).
+# The slug is what lands in scope.source.platform / scope.engagement.platform.
+#
+# Longest-first ordering is *enforced* by the sort below rather than asserted by
+# a comment over a hand-ordered literal. The hand-ordering had already drifted:
+# ``audits.sherlock.xyz`` sat after the broader ``sherlock.xyz`` that suffix-
+# matches it, so that entry could never be reached. Harmless while both map to
+# the same slug, but a future subdomain with a *different* slug placed after its
+# parent would silently never fire — and the slug picks the p7 severity rubric
+# and the p8 disclosure policy. The redundant ``audits.sherlock.xyz`` entry is
+# dropped outright: the boundary-anchored suffix match already covers it.
+# (#3100)
+_PLATFORM_HOSTS: tuple[tuple[str, str], ...] = tuple(
+    sorted(
+        (
+            ("codehawks.cyfrin.io", "codehawks"),
+            ("codehawks.com", "codehawks"),
+            ("cantina.xyz", "cantina"),
+            ("code4rena.com", "code4rena"),
+            ("sherlock.xyz", "sherlock"),
+            ("immunefi.com", "immunefi"),
+            ("hackenproof.com", "hackenproof"),
+            ("hats.finance", "hats"),
+            ("secure3.io", "secure3"),
+        ),
+        key=lambda entry: len(entry[0]),
+        reverse=True,
+    )
 )
 
 
@@ -148,7 +162,8 @@ def record_engagement_source(
     Non-destructive: merges into ``scope["source"]`` field-by-field and
     back-fills ``engagement.platform`` / ``target.repository`` only when those
     are empty, so running this before *or* after ``scope_recon`` never clobbers
-    repo-derived metadata. Returns the same (mutated) dict for convenience.
+    repo-derived metadata. Returns a *new* dict — the caller's ``scope``, down
+    to its nested ``engagement`` / ``target`` blocks, is left untouched.
     """
     scope = dict(scope) if isinstance(scope, dict) else {}
     src = build_engagement_source(competition_url, repo_url)
@@ -179,9 +194,14 @@ def record_engagement_source(
     }
 
     # Reflect the platform into engagement meta when it isn't already set.
+    # Copy the nested block before writing into it: ``dict(scope)`` above is
+    # shallow, so this used to reach straight through into the *caller's* own
+    # engagement dict and mutate it in place — a "non-destructive" merge that
+    # silently edited its input, leaving a caller that held the pre-merge scope
+    # (to diff what this step changed, or to re-record from a clean baseline)
+    # already carrying the new values. (#3092)
     eng = scope.get("engagement")
-    if not isinstance(eng, dict):
-        eng = {}
+    eng = dict(eng) if isinstance(eng, dict) else {}
     if platform and not _as_str(eng.get("platform")):
         eng["platform"] = platform
     if eng:
@@ -190,8 +210,7 @@ def record_engagement_source(
     # Back-fill the target repository from the resolved link when absent.
     if repository:
         tgt = scope.get("target")
-        if not isinstance(tgt, dict):
-            tgt = {}
+        tgt = dict(tgt) if isinstance(tgt, dict) else {}  # copy, don't mutate (#3092)
         if not _as_str(tgt.get("repository")):
             tgt["repository"] = repository
         scope["target"] = tgt

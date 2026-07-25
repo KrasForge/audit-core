@@ -4,7 +4,8 @@ The circom/snarkjs toolchain is absent in the sandbox, so these tests exercise:
  - the degraded path (no toolchain / no circuit sources → "unknown", not clean),
  - the pure VK-constant extraction + match/mismatch logic over a fixture verifier,
  - a toolchain-present orchestration with regeneration monkeypatched to a baked
-   VK hash (match and injected mismatch), never actually running circom.
+   verification_key.json (match, substitution and partial disagreement), never
+   actually running circom.
 """
 
 from __future__ import annotations
@@ -44,6 +45,75 @@ contract Verifier {
 # the `uint256(0x1a)` sentinel: sentinel-width constants are no longer key
 # material and are excluded from the fingerprint. (#2935)
 _ANOTHER_VERIFIER = _VERIFIER_SOL.replace("be6df2e2", "be6df2e3")
+
+
+# ── a matched VK-JSON / Solidity-verifier pair for the domain-aligned diff ────
+#
+# 18 distinct 254-bit-shaped field elements, laid out once as a snarkjs
+# `verification_key.json` and once as the `Groth16Verifier.sol` snarkjs emits
+# from it. The two encodings share nothing byte-wise — that is the whole reason
+# the hash-vs-hash comparison could never work. (#3219)
+
+_BASE = 0x2D4D9AA7E302D9DF41749D5507949D05DBEA33FBB16C643B22F599A2BE6DF200
+_E = [_BASE + i for i in range(18)]
+# The GT element of vk_alphabeta_12: present in the JSON, never in the contract.
+_GT = [str(_BASE + 100 + i) for i in range(12)]
+
+#: The snarkjs Groth16 Solidity template's constant names, in the order the VK
+#: JSON walk yields them.
+_VK_CONST_NAMES = [
+    "alphax", "alphay",
+    "betax1", "betax2", "betay1", "betay2",
+    "gammax1", "gammax2", "gammay1", "gammay2",
+    "deltax1", "deltax2", "deltay1", "deltay2",
+    "IC0x", "IC0y", "IC1x", "IC1y",
+]
+
+
+def _vk_json(elements: list[int]) -> dict:
+    """A snarkjs-shaped verification_key.json over *elements*."""
+    def g2(a: int, b: int, c: int, d: int) -> list[list[str]]:
+        return [[str(a), str(b)], [str(c), str(d)], ["1", "0"]]
+
+    e = elements
+    return {
+        "protocol": "groth16",
+        "curve": "bn128",
+        "nPublic": 1,
+        "vk_alpha_1": [str(e[0]), str(e[1]), "1"],
+        "vk_beta_2": g2(e[2], e[3], e[4], e[5]),
+        "vk_gamma_2": g2(e[6], e[7], e[8], e[9]),
+        "vk_delta_2": g2(e[10], e[11], e[12], e[13]),
+        # Never embedded in the Solidity verifier — demanding it would turn every
+        # genuine match into a mismatch.
+        "vk_alphabeta_12": [[_GT[0:2], _GT[2:4], _GT[4:6]],
+                            [_GT[6:8], _GT[8:10], _GT[10:12]]],
+        "IC": [[str(e[14]), str(e[15]), "1"], [str(e[16]), str(e[17]), "1"]],
+    }
+
+
+def _snarkjs_verifier_sol(elements: list[int]) -> str:
+    """The `Groth16Verifier.sol` snarkjs emits for a VK over *elements*."""
+    consts = "\n".join(
+        f"    uint256 constant {name} = {value};"
+        for name, value in zip(_VK_CONST_NAMES, elements, strict=True)
+    )
+    # The field moduli snarkjs always emits: extra deployed constants that are
+    # not key material and must not break the containment check.
+    moduli = "\n".join(
+        f"    uint256 constant {name} = {value};"
+        for name, value in (
+            ("r", "0x30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000001"),
+            ("q", "0x30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd47"),
+        )
+    )
+    return f"contract Groth16Verifier {{\n{moduli}\n{consts}\n}}\n"
+
+
+_MATCHING_VK = _vk_json(_E)
+_MATCHING_VERIFIER_SOL = _snarkjs_verifier_sol(_E)
+# A wholly different key: exactly the taxonomy-16.6 substitution.
+_SUBSTITUTED_VERIFIER_SOL = _snarkjs_verifier_sol([v + 0x1000 for v in _E])
 
 
 def _write(path: Path, content: str) -> None:
@@ -113,18 +183,38 @@ def test_vk_json_hash_order_independent() -> None:
 # ── pure match/mismatch logic ────────────────────────────────────────────────
 
 
-def test_compare_vk_match() -> None:
-    assert compare_vk("deadbeef", "deadbeef") is True
+# These three used to compare two *hashes* — `compare_vk("deadbeef", "deadbeef")`
+# — which is a cross-domain compare that no genuine match could ever satisfy.
+# That is why the function was never called from `run_zk_provenance` at all.
+# They are rewritten against the domain-aligned comparator. (#3219)
 
 
-def test_compare_vk_mismatch() -> None:
-    assert compare_vk("deadbeef", "feedface") is False
+def test_compare_vk_proves_a_match_across_domains() -> None:
+    # The regenerated VK JSON and the deployed verifier share no bytes, yet every
+    # one of the key's field elements is embedded in the contract — the proof
+    # that the on-chain verifying key is the audited circuit's. (#3219)
+    verdict, note = compare_vk(_MATCHING_VK, _MATCHING_VERIFIER_SOL)
+    assert verdict is True
+    assert "18" in note
+    # The two digests are still different domains — a hash compare says nothing.
+    assert vk_json_hash(_MATCHING_VK) != deployed_vk_hash(_MATCHING_VERIFIER_SOL)
 
 
-def test_compare_vk_unknown_when_either_side_missing() -> None:
-    assert compare_vk("unknown", "deadbeef") == "unknown"
-    assert compare_vk("deadbeef", "unknown") == "unknown"
-    assert compare_vk("", "deadbeef") == "unknown"
+def test_compare_vk_detects_a_substituted_verifying_key() -> None:
+    # Taxonomy 16.6: the deployed verifier embeds a complete, well-formed snarkjs
+    # key that is simply not this circuit's. This is the bug the Phase-1.9
+    # harness exists for, and it used to come back "unknown". (#3219)
+    verdict, note = compare_vk(_MATCHING_VK, _SUBSTITUTED_VERIFIER_SOL)
+    assert verdict is False
+    assert "MISMATCH" in note
+
+
+def test_compare_vk_unknown_when_either_side_has_no_field_elements() -> None:
+    # Nothing to diff on one side is not evidence either way — "unknown", never
+    # a match and never a mismatch. (#3219)
+    assert compare_vk({}, _MATCHING_VERIFIER_SOL)[0] == "unknown"
+    assert compare_vk({"protocol": "groth16", "nPublic": 1}, "")[0] == "unknown"
+    assert compare_vk(_MATCHING_VK, "contract Empty {}")[0] == "unknown"
 
 
 # ── degraded path (no toolchain in sandbox) ──────────────────────────────────
@@ -176,40 +266,67 @@ def _setup_fixture(tmp_path: Path) -> Path:
     return tmp_path
 
 
-def test_run_records_both_fingerprints_no_false_match(tmp_path: Path, monkeypatch) -> None:
-    # regeneratedVkHash (VK JSON canonical hash) and deployedVkHash (verifier
-    # constants hash) are different domains and can never be byte-equal even for a
-    # genuine match, so the offline path records both as independent fingerprints
-    # and reports vkMatch as "unknown" rather than a spurious verdict. (#1835 re-review)
-    _setup_fixture(tmp_path)
+def test_run_reports_a_proven_vk_match(tmp_path: Path, monkeypatch) -> None:
+    # This used to bake `_regenerate_vk` to a hash and assert vkMatch stayed
+    # "unknown" — the interface promised a diff that no branch ever performed.
+    # With a regenerated key whose field elements are all embedded in the
+    # deployed verifier, the harness must now say so. (#3219)
+    _write(tmp_path / "circuits" / "main.circom", "template Main() {}")
+    _write(tmp_path / "src" / "Groth16Verifier.sol", _MATCHING_VERIFIER_SOL)
     monkeypatch.setattr(zkp, "toolchain_available", lambda **_: True)
-    monkeypatch.setattr(zkp, "_regenerate_vk", lambda *a, **k: "a" * 64)
+    monkeypatch.setattr(zkp, "_regenerate_vk", lambda *a, **k: _MATCHING_VK)
     monkeypatch.setattr(zkp, "_verify_ceremony", lambda *a, **k: True)
     monkeypatch.setattr(zkp, "_find_zkey", lambda *a, **k: tmp_path / "final.zkey")
 
     prov = run_zk_provenance(tmp_path)
 
     assert prov.degraded is False
-    assert prov.regeneratedVkHash == "a" * 64
+    assert prov.regeneratedVkHash == vk_json_hash(_MATCHING_VK)
     assert prov.deployedVkHash != "unknown"
-    assert prov.vkMatch == "unknown"      # not a false mismatch, not a false match
+    assert prov.vkMatch is True
     assert prov.ceremonyVerified is True
 
 
-def test_run_reproduced_vk_does_not_emit_false_mismatch(tmp_path: Path, monkeypatch) -> None:
-    # Even when the regenerated hash differs from the deployed one, the cross-domain
-    # comparison must not be reported as a MISMATCH (the pre-fix false negative).
-    _setup_fixture(tmp_path)
+def test_run_reports_a_substituted_on_chain_vk_as_a_mismatch(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    # The failure this harness exists for (taxonomy 16.6): the deployed verifier
+    # embeds a complete snarkjs key that is not the audited circuit's. vkMatch was
+    # hard-wired to "unknown" on every branch, so the substitution was invisible
+    # and an operator had to read the notes to learn nothing was compared. (#3219)
+    _write(tmp_path / "circuits" / "main.circom", "template Main() {}")
+    _write(tmp_path / "src" / "Groth16Verifier.sol", _SUBSTITUTED_VERIFIER_SOL)
     monkeypatch.setattr(zkp, "toolchain_available", lambda **_: True)
-    monkeypatch.setattr(zkp, "_regenerate_vk", lambda *a, **k: "0" * 64)
+    monkeypatch.setattr(zkp, "_regenerate_vk", lambda *a, **k: _MATCHING_VK)
     monkeypatch.setattr(zkp, "_verify_ceremony", lambda *a, **k: True)
     monkeypatch.setattr(zkp, "_find_zkey", lambda *a, **k: tmp_path / "final.zkey")
 
     prov = run_zk_provenance(tmp_path)
 
     assert prov.degraded is False
-    assert prov.vkMatch == "unknown"      # was a false `False` before the fix
-    assert prov.regeneratedVkHash != prov.deployedVkHash
+    assert prov.vkMatch is False
+    assert "MISMATCH" in prov.notes
+
+
+def test_run_withholds_the_verdict_on_a_partial_disagreement(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    # A couple of elements missing is far more often a different verifier
+    # encoding than a substituted key, and a fabricated "the on-chain VK is not
+    # the audited circuit's" costs an auditor as much as a miss — so the verdict
+    # is withheld, with the exact count in the notes. (#3219)
+    partial = _snarkjs_verifier_sol([_E[0] + 0x1000, *_E[1:]])
+    _write(tmp_path / "circuits" / "main.circom", "template Main() {}")
+    _write(tmp_path / "src" / "Groth16Verifier.sol", partial)
+    monkeypatch.setattr(zkp, "toolchain_available", lambda **_: True)
+    monkeypatch.setattr(zkp, "_regenerate_vk", lambda *a, **k: _MATCHING_VK)
+    monkeypatch.setattr(zkp, "_verify_ceremony", lambda *a, **k: True)
+    monkeypatch.setattr(zkp, "_find_zkey", lambda *a, **k: tmp_path / "final.zkey")
+
+    prov = run_zk_provenance(tmp_path)
+
+    assert prov.vkMatch == "unknown"
+    assert "1 of 18" in prov.notes
 
 
 def test_run_regeneration_failure_is_unknown_not_clean(
@@ -291,9 +408,11 @@ def test_regenerate_vk_exports_from_supplied_zkey(tmp_path: Path, monkeypatch) -
 
     monkeypatch.setattr(zkp, "run", fake_run)
 
-    h = zkp._regenerate_vk(tmp_path, circuit, None, zkey)
+    # `_regenerate_vk` now returns the parsed verification_key.json rather than
+    # its digest: the deployed-VK diff needs the individual field elements. (#3219)
+    vk = zkp._regenerate_vk(tmp_path, circuit, None, zkey)
 
-    assert h is not None and len(h) == 64
+    assert vk == {"protocol": "groth16"}
     # It exports from the supplied ceremony zkey, not a never-created final.zkey.
     assert exported_from["zkey"] == zkey
 
@@ -306,9 +425,9 @@ def test_regenerate_vk_runs_groth16_setup_from_ptau(tmp_path: Path, monkeypatch)
     setup_calls: list[list[str]] = []
     _fake_toolchain(monkeypatch, on_setup=setup_calls.append)
 
-    h = zkp._regenerate_vk(tmp_path, circuit, None, None)
+    vk = zkp._regenerate_vk(tmp_path, circuit, None, None)
 
-    assert h is not None and len(h) == 64
+    assert vk is not None and vk["protocol"] == "groth16"
     assert len(setup_calls) == 1  # groth16 setup materialised final.zkey
 
 
@@ -334,8 +453,8 @@ def test_run_uses_toolchain_to_reproduce_vk_end_to_end(tmp_path: Path, monkeypat
 
     assert prov.degraded is False
     assert prov.regeneratedVkHash != "unknown"
-    # both fingerprints are recorded; the cross-domain comparison is reported as
-    # "unknown" (not a spurious mismatch). (#1835 re-review)
+    # The faked export yields a stub VK with no field-element-width constants, so
+    # there is nothing to diff and the verdict is withheld rather than guessed.
     assert prov.vkMatch == "unknown"
 
 
@@ -555,9 +674,9 @@ def test_regenerate_vk_does_not_seed_groth16_setup_from_a_vendored_ptau(
     setup_calls: list[list[str]] = []
     _fake_toolchain(monkeypatch, on_setup=setup_calls.append)
 
-    h = zkp._regenerate_vk(tmp_path, circuit, None, None)
+    vk = zkp._regenerate_vk(tmp_path, circuit, None, None)
 
-    assert h is not None and len(h) == 64
+    assert vk is not None and vk["protocol"] == "groth16"
     assert len(setup_calls) == 1
     assert setup_calls[0][4].endswith("zk/pot16.ptau")
 
@@ -622,3 +741,118 @@ def test_verify_ceremony_still_false_on_a_real_verification_failure(
         lambda *a, **k: subprocess.CompletedProcess(a[0], 1, "", "invalid zkey"),
     )
     assert zkp._verify_ceremony(tmp_path, zkey, None) is False
+
+
+# ── #3217: the harness must not build inside the code under audit ────────────
+
+
+def test_regenerate_vk_keeps_build_output_out_of_the_audited_repo(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    # `work = (output_dir or repo) / "raw" / "zk-vk"` fell back to the target
+    # repo, so a caller with no output_dir had circom and `groth16 setup` write
+    # the r1cs, the wasm witness generator, final.zkey and verification_key.json
+    # into the checkout — dirtying the working tree and seeding this module's own
+    # *.r1cs/*.ptau globs with files the harness produced. (#3217)
+    circuit = tmp_path / "circuits" / "main.circom"
+    _write(circuit, "template Main() {}")
+    _write(tmp_path / "pot12_final.ptau", "PTAU")
+
+    setup_calls: list[list[str]] = []
+    _fake_toolchain(monkeypatch, on_setup=setup_calls.append)
+
+    vk = zkp._regenerate_vk(tmp_path, circuit, None, None)
+
+    assert vk is not None
+    work = Path(setup_calls[0][5]).parent
+    assert tmp_path not in work.parents and work != tmp_path
+    assert not (tmp_path / "raw").exists()
+    # The compiled r1cs must not become a candidate ceremony transcript.
+    assert list(tmp_path.rglob("*.r1cs")) == []
+    # And the scratch directory is cleaned up once the VK has been read.
+    assert not work.exists()
+
+
+def test_regenerate_vk_still_builds_under_an_explicit_output_dir(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    # The fallback is what was wrong, not the artefact layout: with an output
+    # directory the build still lands beside the raw tool logs. (#3217)
+    repo = tmp_path / "repo"
+    out = tmp_path / "audit-output" / "p1_fingerprinting"
+    circuit = repo / "circuits" / "main.circom"
+    _write(circuit, "template Main() {}")
+    _write(repo / "pot12_final.ptau", "PTAU")
+
+    setup_calls: list[list[str]] = []
+    _fake_toolchain(monkeypatch, on_setup=setup_calls.append)
+
+    assert zkp._regenerate_vk(repo, circuit, out, None) is not None
+    assert Path(setup_calls[0][5]).parent == out / "raw" / "zk-vk"
+    assert not (repo / "raw").exists()
+
+
+# ── #3219: the promised VK diff, performed on a shared domain ────────────────
+
+
+def test_vk_field_elements_skips_the_alphabeta_pairing_result() -> None:
+    # vk_alphabeta_12 is the precomputed e(alpha, beta) GT element, which the
+    # snarkjs Solidity template never embeds — counting it would leave 12
+    # elements permanently "missing" and turn every genuine match into a
+    # mismatch. (#3219)
+    elements = zkp.vk_field_elements(_MATCHING_VK)
+
+    assert len(elements) == 18                       # 2 + 4 + 4 + 4 + 4
+    assert all(format(v, "x") in elements for v in _E)
+    assert not any(format(int(g), "x") in elements for g in _GT)
+    # The projective normalisers and nPublic are not key material either.
+    assert "1" not in elements and "0" not in elements
+
+
+def test_compare_vk_withholds_mismatch_for_a_non_snarkjs_verifier() -> None:
+    # A hand-written verifier may store negated or re-encoded points, so "the
+    # element is not in the source" is not proof of a substituted key unless the
+    # contract is recognisably snarkjs-generated. Withhold rather than guess.
+    # (#3219)
+    hand_written = "\n".join(
+        f"    uint256 private constant _K{i} = {v + 0x1000};"
+        for i, v in enumerate(_E)
+    )
+    verdict, _ = compare_vk(_MATCHING_VK, f"contract Verify {{\n{hand_written}\n}}")
+    assert verdict == "unknown"
+
+
+def test_run_degraded_path_still_reports_unknown_not_a_match(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    # The new verdict must not leak into the degraded branch: with no toolchain
+    # nothing was regenerated, so there is nothing to diff. "Empty ≠ clean".
+    # (#3219)
+    monkeypatch.setattr(zkp, "toolchain_available", lambda **_: False)
+    _write(tmp_path / "circuits" / "main.circom", "template Main() {}")
+    _write(tmp_path / "src" / "Groth16Verifier.sol", _MATCHING_VERIFIER_SOL)
+
+    prov = run_zk_provenance(tmp_path)
+
+    assert prov.degraded is True
+    assert prov.vkMatch == "unknown"
+
+
+# ── #3215: the directory skip compares path components, not substrings ───────
+
+
+def test_find_circuit_does_not_read_latest_or_contest_as_test_dirs(
+    tmp_path: Path,
+) -> None:
+    # A substring skip over `test/` also swallows `latest/`, `contest/` and
+    # `pretest/`, degrading a perfectly reviewable target to "circuit sources
+    # absent". `_is_excluded` compares path components, so these survive while a
+    # real `test/` directory is still skipped. (#3215)
+    for rel in ("circuits/latest/main.circom", "contest/circuits/main.circom"):
+        repo = tmp_path / rel.replace("/", "_")
+        _write(repo / rel, "template Main() {}")
+        assert zkp._find_circuit(repo, None) == repo / rel
+
+    skipped = tmp_path / "skipped"
+    _write(skipped / "test" / "circuits" / "main.circom", "template Main() {}")
+    assert zkp._find_circuit(skipped, None) is None

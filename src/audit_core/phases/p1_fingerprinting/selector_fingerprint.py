@@ -487,6 +487,27 @@ def _extract_addresses(scope: dict) -> list[dict]:
     return entries
 
 
+#: Raw-output filenames are built from free-text ``scope.json`` labels; anything
+#: outside this class is collapsed so the name can never carry a path
+#: separator. (#3162)
+_SLUG_RE = re.compile(r"[^a-z0-9]+")
+
+
+def _slug(text: str) -> str:
+    """Filename-safe slug for a scope address label. (#3162)
+
+    ``scope.chains[].addresses`` keys are free text — a forge fully-qualified
+    name (``src/Vault.sol:Vault``) is the natural label form — and they used to
+    be interpolated straight into the ``save_raw`` filename. ``save_raw`` only
+    creates ``raw/``, so a ``/`` in a label aimed the write at a directory that
+    does not exist: the uncaught ``FileNotFoundError`` aborted the phase after
+    every selector had already been resolved (and a label like ``x/../pwned``
+    could write outside ``output_dir``). Mirrors the sibling
+    ``abi_fingerprint._slug``. (#3162)
+    """
+    return _SLUG_RE.sub("-", str(text or "").lower()).strip("-")
+
+
 #: A per-contract Foundry artifact is at most a few MB (bytecode + ABI + AST).
 #: Anything far past that under ``out/`` is a whole-project blob, not a
 #: contract artifact, and json-parsing it costs several GB of peak RSS for a
@@ -1733,6 +1754,16 @@ def run_selector_fingerprint(
         name = entry.get("name", "")
         _log(f"processing {name or address} (chain {chain_id})")
 
+        # Raw-output filename stem. The label and the address are free text out
+        # of scope.json, so slug them, and lead with the chain id: a "/" in a
+        # label (a forge fully-qualified name such as "src/Vault.sol:Vault")
+        # aimed save_raw at a non-existent directory and the FileNotFoundError
+        # killed the whole phase, while the *same* label on two chains silently
+        # left only the last chain's dump on disk. (#3162)
+        chain_slug = _slug(str(chain_id)) or "0"
+        addr_slug = _slug(name) or _slug(address) or "unnamed"
+        raw_label = f"{chain_slug}-{addr_slug}"
+
         sf = SelectorFingerprint(address=address, chainId=chain_id)
 
         # Fetch bytecode and extract selectors
@@ -1793,7 +1824,7 @@ def run_selector_fingerprint(
             ]
             save_raw(
                 output_dir,
-                f"selectors-{name or address}",
+                f"selectors-{raw_label}",
                 "\n".join(sel_lines),
             )
 
@@ -1803,7 +1834,7 @@ def run_selector_fingerprint(
             ]
             save_raw(
                 output_dir,
-                f"interfaces-{name or address}",
+                f"interfaces-{raw_label}",
                 "\n".join(iface_lines),
             )
 

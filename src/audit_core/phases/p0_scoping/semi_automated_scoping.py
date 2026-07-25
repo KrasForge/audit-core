@@ -43,6 +43,17 @@ _DEP_PREFIXES = ("@", "lib/", "node_modules/", "forge-std/")
 # files whose imports this module cannot read anyway. (#2622)
 _SCAN_GLOBS: tuple[str, ...] = ("*.sol",)
 
+# Cap per-file reads so a hostile/oversized ``inScope`` entry (a 300 MB flattened
+# or data-embedding .sol, or a symlink to something like /dev/zero) can't trigger
+# an unbounded read that `_strip_comments` then walks one character at a time —
+# the same cap the sibling ``target_profile._MAX_READ_BYTES`` puts on the same
+# untrusted ``inScope`` input. Only ``import`` statements are extracted and those
+# live in the file header, so a bounded prefix is enough. (#3084)
+_MAX_READ_BYTES = 5_000_000
+
+# ``rel path → import targets`` memo, shared for the length of one 0B run.
+ImportCache = dict[str, list[str]]
+
 
 def _log(msg: str) -> None:
     log(PHASE, msg)
@@ -87,13 +98,15 @@ def _safe_is_file(repo: Path, rel: str) -> bool:
 
 
 def _read_source(repo: Path, rel: str) -> str | None:
-    """Read a repo-relative source file through the containment guard. ``None``
-    when the path is unsafe, missing, or unreadable — never raises."""
+    """Read at most ``_MAX_READ_BYTES`` chars of a repo-relative source file
+    through the containment guard. ``None`` when the path is unsafe, missing, or
+    unreadable — never raises. The read used to be unbounded (#3084)."""
     f = _within_repo(repo, rel)
     if f is None or not f.is_file():
         return None
     try:
-        return f.read_text(errors="replace")
+        with f.open("r", errors="replace") as fh:
+            return fh.read(_MAX_READ_BYTES)
     except OSError:
         return None
 
@@ -262,6 +275,25 @@ def _extract_imports(text: str) -> list[str]:
     return [m.group(1) for m in _IMPORT_RE.finditer(_strip_comments(text))]
 
 
+def _imports_of(repo: Path, rel: str, cache: ImportCache) -> list[str]:
+    """The import targets of one repo-relative source file, memoised in *cache*.
+
+    0B.1 and 0B.2 walk the same in-scope file set, so every in-scope file was
+    read whole and comment-stripped *twice* per run — and ``_strip_comments`` is
+    a per-character Python loop, the dominant cost of the phase. The read+strip
+    now happens once per file per run and both halves consume the same result; a
+    file that is unreadable (or unsafe) memoises as "no imports", which is what
+    the old ``text is None → continue`` did. (#3084)
+    """
+    hit = cache.get(rel)
+    if hit is not None:
+        return hit
+    text = _read_source(repo, rel)
+    imports = [] if text is None else _extract_imports(text)
+    cache[rel] = imports
+    return imports
+
+
 # ── 0B.1 / 0B.3  conflict + boundary detection ─────────────────────────
 
 
@@ -270,10 +302,13 @@ def detect_scope_conflicts(
     in_scope: list[str],
     *,
     remaps: Sequence[tuple[str, str]] | None = None,
+    cache: ImportCache | None = None,
 ) -> tuple[list[ScopeConflict], list[ScopeConflict]]:
     """Return (out-of-scope-referenced, boundary-suggestions)."""
     if remaps is None:
         remaps = _load_remappings(repo)
+    if cache is None:
+        cache = {}
     in_scope_set = {_norm_rel(s) for s in in_scope if isinstance(s, str)}
     seeds = _scan_seeds(repo, in_scope)
 
@@ -289,10 +324,7 @@ def detect_scope_conflicts(
     queue: deque[tuple[str, int]] = deque((rel, 0) for rel in seeds)
     while queue:
         rel, depth = queue.popleft()
-        text = _read_source(repo, rel)
-        if text is None:
-            continue
-        for imp in _extract_imports(text):
+        for imp in _imports_of(repo, rel, cache):
             # External dependencies are handled by 0B.2, not flagged here.
             if _is_import_dependency(repo, rel, imp, remaps):
                 continue
@@ -406,10 +438,13 @@ def reconcile_dependencies(
     in_scope: list[str],
     *,
     remaps: Sequence[tuple[str, str]] | None = None,
+    cache: ImportCache | None = None,
 ) -> list[DependencyScopeReconciliation]:
     """Flag vendored / submodule deps that should be in or out of scope."""
     if remaps is None:
         remaps = _load_remappings(repo)
+    if cache is None:
+        cache = {}
     in_scope_set = {_norm_rel(s) for s in in_scope if isinstance(s, str)}
     out_of_scope_raw = scope.get("outOfScope") if isinstance(scope, dict) else None
     out_of_scope_set = {
@@ -421,10 +456,7 @@ def reconcile_dependencies(
     # Which dependency paths does in-scope code actually import?
     imported_deps: set[str] = set()
     for rel in _scan_seeds(repo, in_scope):
-        text = _read_source(repo, rel)
-        if text is None:
-            continue
-        for imp in _extract_imports(text):
+        for imp in _imports_of(repo, rel, cache):
             if not _is_import_dependency(repo, rel, imp, remaps):
                 continue
             imported_deps.add(imp)
@@ -521,8 +553,16 @@ def run_semi_automated_scoping(
     # Parse the remapping table once and share it, so both halves of the
     # artefact classify the same import the same way. (#2619, #2835)
     remaps = _load_remappings(repo)
-    out_of_scope, boundary = detect_scope_conflicts(repo, in_scope, remaps=remaps)
-    dep_recon = reconcile_dependencies(repo, scope, in_scope, remaps=remaps)
+    # …and share one import cache across both halves for the same reason plus a
+    # second one: they walk the same in-scope files, which were read whole and
+    # comment-stripped once per half. (#3084)
+    cache: ImportCache = {}
+    out_of_scope, boundary = detect_scope_conflicts(
+        repo, in_scope, remaps=remaps, cache=cache,
+    )
+    dep_recon = reconcile_dependencies(
+        repo, scope, in_scope, remaps=remaps, cache=cache,
+    )
 
     result = ScopeConflicts(
         outOfScopeReferenced=out_of_scope,
@@ -540,3 +580,117 @@ def run_semi_automated_scoping(
         f"deps={len(dep_recon)}"
     )
     return result
+
+
+# ── scope-conflicts.json markdown renderer ─────────────────────────────
+# docs/artifacts.md promises every artefact a rendered ``.md`` sibling, but
+# scope-conflicts.json had no entry in ``render._RENDERERS``: ``render()``
+# returned ``""``, and both the CLI ``_emit`` and the MCP writer treat that as
+# "nothing to write", so the artefact an auditor hands the client to argue the
+# scope boundary shipped JSON-only. The body lives next to the producer that
+# owns the schema; ``render.py`` only has to dispatch to it. (#3078)
+
+
+def _md_cell(value: object) -> str:
+    """One GitHub-Flavored-Markdown table cell. Newlines are flattened and
+    ``\\`` / ``|`` escaped (backslash first) so a suggestion or note carrying
+    either renders as one intact cell instead of shattering the row — same
+    treatment ``render._cell`` gives every other artefact."""
+    text = str(value).replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
+    return text.replace("\\", "\\\\").replace("|", "\\|")
+
+
+def _md_table(headers: Sequence[str], rows: Sequence[Sequence[object]]) -> str:
+    if not rows:
+        return "_None._\n"
+    lines = [
+        "| " + " | ".join(_md_cell(h) for h in headers) + " |",
+        "| " + " | ".join("---" for _ in headers) + " |",
+    ]
+    for row in rows:
+        lines.append("| " + " | ".join(_md_cell(c) for c in row) + " |")
+    return "\n".join(lines) + "\n"
+
+
+def _as_json_list(value: object) -> list:
+    """A list, or ``[]`` for a present-but-null / wrong-typed field. The artefact
+    reaching a renderer has been through ``json.loads`` and may be hand-edited,
+    so an explicit ``null`` must degrade rather than raise half-way through the
+    markdown — ``.get(k, [])`` would only cover an *absent* key."""
+    return value if isinstance(value, list) else []
+
+
+def _conflict_rows(entries: object) -> list[list[object]]:
+    """Table rows for a ``ScopeConflict`` list, tolerating an arbitrary JSON
+    shape — a non-object element degrades to a blank row, never an exception."""
+    rows: list[list[object]] = []
+    for entry in _as_json_list(entries):
+        d = entry if isinstance(entry, dict) else {}
+        ref = d.get("referencedFile") or ""
+        by = _as_json_list(d.get("referencedBy"))
+        rows.append([
+            f"`{ref}`" if ref else "",
+            ", ".join(f"`{b}`" for b in by),
+            d.get("suggestion") or "",
+            d.get("note") or "",
+        ])
+    return rows
+
+
+def _dependency_rows(entries: object) -> list[list[object]]:
+    """Table rows for a ``DependencyScopeReconciliation`` list."""
+    rows: list[list[object]] = []
+    for entry in _as_json_list(entries):
+        d = entry if isinstance(entry, dict) else {}
+        path = d.get("path") or ""
+        rows.append([
+            d.get("name") or "",
+            f"`{path}`" if path else "",
+            d.get("type") or "unknown",
+            d.get("currentScope") or "unlisted",
+            d.get("recommendation") or "",
+            d.get("reason") or "",
+        ])
+    return rows
+
+
+def render_scope_conflicts(data: dict) -> str:
+    """Markdown for a ``scope-conflicts.json`` artefact dict.
+
+    Registered from ``render._RENDERERS`` under ``"scope-conflicts.json"``.
+    A zero-conflict artefact still renders — the counts and an explicit
+    ``_None._`` say "0B ran and found nothing", which is not the same signal as
+    a missing file, so the reader can tell a clean reconciliation from one that
+    never happened.
+    """
+    d = data if isinstance(data, dict) else {}
+    out_of_scope = _as_json_list(d.get("outOfScopeReferenced"))
+    deps = _as_json_list(d.get("dependencyReconciliation"))
+    boundary = _as_json_list(d.get("boundarySuggestions"))
+
+    parts: list[str] = [
+        "# Scope Conflicts\n",
+        f"**Out-of-scope references:** {len(out_of_scope)}",
+        f"**Dependency reconciliation:** {len(deps)}",
+        f"**Boundary suggestions:** {len(boundary)}",
+        "\n## Out-of-Scope References\n",
+        _md_table(
+            ["File", "Referenced by", "Suggestion", "Note"],
+            _conflict_rows(out_of_scope),
+        ),
+        "\n## Dependency Reconciliation\n",
+        _md_table(
+            ["Dependency", "Path", "Type", "Current scope", "Recommendation",
+             "Reason"],
+            _dependency_rows(deps),
+        ),
+        "\n## Boundary Suggestions\n",
+        _md_table(
+            ["File", "Referenced by", "Suggestion", "Note"],
+            _conflict_rows(boundary),
+        ),
+    ]
+    notes = d.get("notes") or ""
+    if notes:
+        parts.append(f"\n---\n**Notes:** {notes}\n")
+    return "\n".join(parts)

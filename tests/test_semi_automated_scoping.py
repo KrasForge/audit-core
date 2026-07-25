@@ -5,11 +5,13 @@ from __future__ import annotations
 import json
 
 from audit_core.models import ScopeConflicts
+from audit_core.phases.p0_scoping import semi_automated_scoping as scoping
 from audit_core.phases.p0_scoping.semi_automated_scoping import (
     _extract_imports,
     _within_repo,
     detect_scope_conflicts,
     reconcile_dependencies,
+    render_scope_conflicts,
     run_semi_automated_scoping,
 )
 
@@ -496,3 +498,129 @@ def test_transitive_walk_stops_at_dependency_boundary(tmp_path):
     _write(tmp_path, "lib/solmate/src/ERC20.sol", 'import "./Foo.sol";\n')
     out_of_scope, _ = detect_scope_conflicts(tmp_path, ["src/Vault.sol"])
     assert {c.referencedFile for c in out_of_scope} == {"src/Lib.sol"}
+
+
+# ── scope-conflicts.json markdown renderer (#3078) ─────────────────────────
+
+
+def test_scope_conflicts_artefact_renders_markdown(tmp_path):
+    # scope-conflicts.json was one of only two p0 artefacts with no renderer, so
+    # `render()` returned "" and both the CLI `_emit` and the MCP writer skipped
+    # the .md sibling docs/artifacts.md promises — the auditor's scope-boundary
+    # evidence shipped JSON-only. (#3078)
+    _write(tmp_path, "src/Vault.sol", 'import "./Lib.sol";\ncontract Vault {}\n')
+    _write(tmp_path, "src/Lib.sol", "library Lib {}\n")
+    result = run_semi_automated_scoping(
+        tmp_path,
+        {
+            "inScope": ["src/Vault.sol"],
+            "dependencies": [{"name": "solmate", "type": "git-submodule"}],
+        },
+    )
+    md = render_scope_conflicts(result.to_dict())
+    assert md.startswith("# Scope Conflicts")
+    assert "## Out-of-Scope References" in md
+    assert "## Dependency Reconciliation" in md
+    assert "## Boundary Suggestions" in md
+    # the actual finding, not just the headings
+    assert "`src/Lib.sol`" in md
+    assert "solmate" in md
+
+
+def test_scope_conflicts_render_of_empty_artefact_is_not_blank(tmp_path):
+    # A zero-conflict reconciliation must still render: an empty .md reads the
+    # same as "0B never ran", and empty is not clean. (#3078)
+    md = render_scope_conflicts(ScopeConflicts().to_dict())
+    assert "**Out-of-scope references:** 0" in md
+    assert "_None._" in md
+
+
+def test_scope_conflicts_render_tolerates_null_and_malformed_fields():
+    # The artefact reaches the renderer straight from json.loads and may be
+    # hand-edited: an explicit `null` list or a non-object element must degrade
+    # to an empty table rather than raise out of the render. (#3078)
+    md = render_scope_conflicts({
+        "outOfScopeReferenced": None,
+        "dependencyReconciliation": ["not-an-object"],
+        "boundarySuggestions": {"not": "a list"},
+        "notes": None,
+    })
+    assert "**Out-of-scope references:** 0" in md
+    assert "**Boundary suggestions:** 0" in md
+    assert "Notes" not in md
+
+
+def test_scope_conflicts_render_escapes_pipes_in_cells():
+    # A suggestion or note carrying `|` or a newline would end the cell early
+    # and shatter the GFM row, silently dropping columns from the rendered
+    # conflict table. (#3078)
+    md = render_scope_conflicts({
+        "outOfScopeReferenced": [{
+            "referencedFile": "src/A.sol",
+            "referencedBy": ["src/Vault.sol"],
+            "suggestion": "add to in-scope | or justify",
+            "note": "line one\nline two",
+        }],
+    })
+    row = [ln for ln in md.splitlines() if "src/A.sol" in ln][0]
+    assert row.count("|") - row.count("\\|") == 5  # 4 cells → 5 delimiters
+    assert "line one line two" in row
+
+
+# ── bounded, single-pass source reads (#3084) ──────────────────────────────
+
+
+def test_source_read_is_capped(tmp_path, monkeypatch):
+    # Every in-scope file was read whole with no size cap, then walked one
+    # character at a time by `_strip_comments`: an `inScope` entry that
+    # accidentally names a huge generated/flattened .sol (a bounty supplies
+    # scope.json) stalled the phase on a multi-GB intermediate. The read is now
+    # bounded the way the sibling target_profile bounds the same input. (#3084)
+    monkeypatch.setattr(scoping, "_MAX_READ_BYTES", 64)
+    _write(
+        tmp_path, "src/Vault.sol",
+        'import "./Near.sol";\n'
+        + "// padding\n" * 200
+        + 'import "./Far.sol";\ncontract Vault {}\n',
+    )
+    _write(tmp_path, "src/Near.sol", "library Near {}\n")
+    _write(tmp_path, "src/Far.sol", "library Far {}\n")
+    out_of_scope, _ = detect_scope_conflicts(tmp_path, ["src/Vault.sol"])
+    # the header import is still seen; nothing past the cap was ever read
+    assert {c.referencedFile for c in out_of_scope} == {"src/Near.sol"}
+
+
+def test_each_source_file_is_read_once_per_run(tmp_path):
+    # 0B.1 and 0B.2 each read + comment-stripped the whole in-scope set
+    # independently, paying the per-character strip twice for identical results.
+    # One shared import pass now serves both halves of the artefact. (#3084)
+    reads = []
+    real_read = scoping._read_source
+
+    def _counting_read(repo, rel):
+        reads.append(rel)
+        return real_read(repo, rel)
+
+    _write(
+        tmp_path, "src/Vault.sol",
+        'import "./Lib.sol";\n'
+        'import "lib/solmate/src/ERC20.sol";\ncontract Vault {}\n',
+    )
+    _write(tmp_path, "src/Lib.sol", "library Lib {}\n")
+    _write(tmp_path, "lib/solmate/src/ERC20.sol", "contract ERC20 {}\n")
+    scoping._read_source = _counting_read
+    try:
+        result = run_semi_automated_scoping(
+            tmp_path,
+            {
+                "inScope": ["src/Vault.sol"],
+                "dependencies": [{"name": "solmate", "type": "git-submodule"}],
+            },
+        )
+    finally:
+        scoping._read_source = real_read
+    assert len(reads) == len(set(reads))
+    assert reads.count("src/Vault.sol") == 1
+    # the shared pass must not cost the artefact any signal
+    assert {c.referencedFile for c in result.outOfScopeReferenced} == {"src/Lib.sol"}
+    assert result.dependencyReconciliation[0].recommendation == "review"

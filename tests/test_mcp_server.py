@@ -1040,3 +1040,53 @@ def test_startup_phase_selector_drops_unknown_tokens(capsys: object) -> None:
     assert _resolve_phase_selector("p3-scan") == ({"p3-scan"}, [])
     assert _resolve_phase_selector("p3-scan:erc") == ({"p3-scan:erc"}, [])
     assert _resolve_phase_selector("p2,nope") == ({"p2"}, ["nope"])
+
+
+def test_phase9_tools_all_reach_the_content_based_fallback(tmp_path: Path) -> None:
+    # The content-based rule lives in one helper, but nothing held the three p9
+    # tools to it: reverting any single call site to a bare `_upstream(o,
+    # "p4_manual_review", "findings.json")` restores the presence-based read for
+    # that tool alone, so 9A, 9B and 9C would then disagree about the fix set
+    # *within one run* — remediation-check verifying the p7 findings while
+    # remediation-finalize signs off on an empty set. Pin all three. (#2437)
+    import audit_core.mcp_server as mod
+    from audit_core.phases.p9_remediation import (
+        automated_remediation,
+        manual_remediation,
+        semi_automated_remediation,
+    )
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    out = repo / "audit-output"
+    _write(out / "p4_manual_review" / "findings.json",
+           json.dumps({"findings": [], "notes": ""}))
+    _write(out / "p7_severity_triage" / "triaged-findings.json",
+           json.dumps({"findings": [{"id": "F-1", "title": "real bug"}]}))
+
+    seen: dict[str, list[str]] = {}
+
+    class _Stub:
+        def to_dict(self) -> dict:
+            return {}
+
+    def _spy(name: str, positional: int | None):
+        def _fn(*args: object, **kwargs: object) -> _Stub:
+            findings = kwargs.get("findings")
+            if findings is None and positional is not None:
+                findings = args[positional]
+            seen[name] = [f["id"] for f in (findings or {}).get("findings", [])]
+            return _Stub()
+        return _fn
+
+    with patch.object(automated_remediation, "run_automated_remediation",
+                      _spy("9A", 1)), \
+         patch.object(semi_automated_remediation,
+                      "run_semi_automated_remediation", _spy("9B", None)), \
+         patch.object(manual_remediation, "run_manual_remediation",
+                      _spy("9C", None)):
+        asyncio.run(mod.remediation_check(repo=str(repo), skip_tools=True))
+        asyncio.run(mod.remediation_review(repo=str(repo), skip_tools=True))
+        asyncio.run(mod.remediation_finalize(repo=str(repo)))
+
+    assert seen == {"9A": ["F-1"], "9B": ["F-1"], "9C": ["F-1"]}

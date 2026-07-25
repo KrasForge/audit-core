@@ -60,10 +60,31 @@ def _layerzero_hooks(protocol: str) -> list[IntegrationSurface]:
             description="Compose hook for multi-step message delivery",
             callerRestriction="Endpoint only", canRevert=True, mutatesState=True,
         ),
+        # `lzReceiveAlert` was inventoried as a MessageLib-called OApp
+        # "pre-hook message inspector" that can revert. Every field was wrong:
+        # in LayerZero v2 it is an unrestricted `external` function on
+        # EndpointV2 whose whole body emits `LzReceiveAlert`, called by the
+        # Executor from a *separate* transaction to report an lzReceive that
+        # already failed. The OApp does not implement it, MessageLib never
+        # calls it, and it cannot inspect or reject anything. Meanwhile the
+        # real inspector surface was absent, so `_gen_inspector_reject`
+        # targeted a hook no inventory row described. (#2527)
         IntegrationSurface(
-            name="lzReceiveAlert", hookType="inspector", module="MessageLib",
-            description="Pre-hook message inspector",
-            callerRestriction="MessageLib", canRevert=True, mutatesState=False,
+            name="lzReceiveAlert", hookType="event", module="Endpoint",
+            description=(
+                "Permissionless EndpointV2 alert emitter; the Executor "
+                "reports an already-failed lzReceive out of band"
+            ),
+            callerRestriction="none", canRevert=False, mutatesState=False,
+        ),
+        IntegrationSurface(
+            name="inspect", hookType="inspector", module="OApp",
+            description=(
+                "IOAppMsgInspector.inspect(message, options), called by the "
+                "OApp on its own send path; set by setMsgInspector (onlyOwner)"
+            ),
+            callerRestriction="self (send path)", canRevert=True,
+            mutatesState=False,
         ),
         IntegrationSurface(
             name="setPeer", hookType="config", module="OApp",
@@ -101,6 +122,19 @@ _DEFAULT_SURFACES: list[IntegrationSurface] = [
         callerRestriction="Endpoint only", canRevert=True, mutatesState=True,
     ),
 ]
+
+
+def _is_synthetic(surface: IntegrationSurface) -> bool:
+    """True when *surface* is a `_DEFAULT_SURFACES` placeholder, not a real find.
+
+    The fallback surface is a stand-in used so the report is never empty; it
+    asserts nothing about the target. Generators whose severity depends on a
+    surface actually existing must not treat it as evidence — see
+    `_gen_receiver_partial_mutation`. Identity comparison is enough because
+    `analyze_oapp_integration_misuse` copies the *list*, not the elements.
+    (#2529)
+    """
+    return any(surface is default for default in _DEFAULT_SURFACES)
 
 
 # ── Scenario generators ──────────────────────────────────────────────
@@ -156,24 +190,42 @@ def _gen_receiver_partial_mutation(
     surfaces: list[IntegrationSurface],
     inp: OAppIntegrationInput,
 ) -> list[MisuseScenario]:
-    """Receiver partially mutates state then reverts."""
-    recv = [s for s in surfaces if s.hookType == "receive" and s.mutatesState]
+    """Receiver commits state in one frame and fails in a later one."""
+    # This used to accept the synthetic `_DEFAULT_SURFACES` receive hook, so a
+    # target with zero detected OApp features still scored `critical` — the
+    # generator fired on its own placeholder. It also described an outcome the
+    # EVM cannot produce: the endpoint calls `lzReceive` with no try/catch, so
+    # a revert unwinds `_clearPayload` too and the message is *not* marked
+    # delivered, and the recommended harness ("check if storage A persists
+    # despite revert") had exactly one possible answer. The real hazard is
+    # partial mutation across *separate* frames. (#2529)
+    recv = [
+        s for s in surfaces
+        if s.hookType == "receive" and s.mutatesState and not _is_synthetic(s)
+    ]
     if not recv:
         return []
     return [MisuseScenario(
         id="receiver-partial-mutation",
-        title="Receiver partially mutates state then fails",
+        title="Receiver partially mutates state across separate delivery frames",
         targetHook=recv[0].name,
-        violatedAssumption="State changes are atomic with message delivery",
+        violatedAssumption="All state changes for a message commit or revert together",
         category="partial-mutation",
         severity="critical",
-        protocolConsequence="Protocol marks message delivered but OApp state is inconsistent",
+        protocolConsequence=(
+            "Revert bubbles up through the endpoint; the payload is not "
+            "cleared and the message stays retryable over committed state"
+        ),
         oappConsequence="Partial state leads to incorrect balances or stuck logic",
-        preconditions=["OApp performs multiple state writes before reverting",
-                       "Protocol uses try/catch around receive"],
+        preconditions=[
+            "OApp commits state in one frame and finishes the work in another "
+            "(lzCompose, a retry, or its own try/catch around an inner call)",
+            "The committed frame is not re-checked when the later frame reverts",
+        ],
         recommendedHarness=(
-            "Deploy OApp that writes storage A, then reverts; "
-            "check if storage A persists despite revert"
+            "Deploy an OApp that writes storage A in the receive frame and "
+            "defers the rest to compose (or try/catches an inner call); revert "
+            "the second frame, retry the message, assert A is not re-applied"
         ),
         mitigationNote="Use checks-effects-interactions or aggregate state changes",
         faultClass="application-bug",
@@ -213,25 +265,38 @@ def _gen_inspector_reject(
     surfaces: list[IntegrationSurface],
     inp: OAppIntegrationInput,
 ) -> list[MisuseScenario]:
-    """Message inspector rejects unexpectedly."""
+    """Configured inspector rejects the OApp's own outbound send."""
     if not inp.hasMessageInspector:
         return []
+    # Modelled as inbound censorship ("valid messages censored or delayed",
+    # bucketed under stuck-message), which the surface cannot produce: the OApp
+    # calls `IOAppMsgInspector.inspect` itself inside `_buildMsgAndOptions`
+    # *before* `_lzSend`, so a rejection reverts the sender's own transaction —
+    # no packet is emitted, nothing is verified, and nothing on the receive side
+    # is touched. The real risk is send-side availability plus the owner's
+    # ability to swap `msgInspector` at will. (#2528)
     return [MisuseScenario(
         id="inspector-unexpected-reject",
         title="Message inspector rejects valid message",
-        targetHook="messageInspector",
-        violatedAssumption="Inspector only rejects truly malicious messages",
+        targetHook="inspect",
+        violatedAssumption="Inspector accepts every legitimate outbound payload",
         category="inspector-reject",
         severity="high",
-        protocolConsequence="Valid messages censored or delayed",
-        oappConsequence="Legitimate traffic blocked; potential DDoS of service",
-        preconditions=["OApp configures message inspector",
+        protocolConsequence="No packet is emitted; the sender's transaction reverts",
+        oappConsequence=(
+            "All outbound sends brick while the inspector rejects; the owner "
+            "can swap msgInspector at any time"
+        ),
+        preconditions=["OApp sets msgInspector via setMsgInspector (onlyOwner)",
                        "Inspector logic has false-positive path"],
         recommendedHarness=(
-            "Deploy inspector that rejects based on payload length; "
-            "send valid message matching rejection criteria"
+            "Set msgInspector to a reverting contract and assert send() "
+            "reverts; assert setMsgInspector is onlyOwner"
         ),
-        mitigationNote="Inspectors should be tested against full payload corpus",
+        mitigationNote=(
+            "Inspectors should be tested against full payload corpus; treat "
+            "setMsgInspector as send-availability-critical"
+        ),
         faultClass="dangerous-integration-assumption",
     )]
 
@@ -344,8 +409,13 @@ def _gen_decimal_conversion(
             "to 6-dec chain); verify dust handling"
         ),
         mitigationNote=(
+            # Was `amountSent >= amountReceived + dust`, which every
+            # value-destroying bug satisfies — an OFT that mints half the sent
+            # amount passes it. Quote the equality the invariant actually
+            # checks. (#2530)
             "Implement explicit dust accounting; emit event for truncated amounts; "
-            "consider value-conservation invariant: amountSent >= amountReceived + dust"
+            "consider value-conservation invariant: "
+            "amountSent == amountReceived + dustAccounted"
         ),
         faultClass="dangerous-integration-assumption",
     )]
@@ -528,7 +598,13 @@ def _value_conservation_invariants(inp: OAppIntegrationInput) -> list[ProtocolAs
     return [
         ProtocolAssumption(
             id="value-conservation-send-receive",
-            assumption="amountSent >= amountReceived + dust on every transfer",
+            # The `assumption` text is what a Phase-5 engineer encodes, and it
+            # read `amountSent >= amountReceived + dust` while the `invariant`
+            # right below it stated the `==` form. The inequality holds for
+            # every value-destroying bug this record claims to cover, so the
+            # property passed while funds vanished. Both fields now state the
+            # same relation. (#2530)
+            assumption="amountSent == amountReceived + dustAccounted on every transfer",
             surface="send/receive",
             violationImpact="Value created or destroyed across chains",
             checkType="protocol-assumption-check",
@@ -650,12 +726,16 @@ def _render_markdown(report: OAppIntegrationReport) -> str:
     # ── Outcome summary
     lines.append("## Likely Outcomes")
     lines.append("")
+    # `inspector-reject` used to sit in both stuck-message and censorship. The
+    # inspector runs on the OApp's own send path, so a rejection never produces
+    # a message to be stuck or censored — it only bricks outbound sends. (#2528)
     outcome_cats = {
         "unauthorized-action": ["identity-trust", "delegate-misuse"],
         "state-corruption": ["partial-mutation"],
         "loss": ["decimal-conversion", "refund-handling"],
-        "stuck-message": ["receiver-revert", "compose-failure", "inspector-reject"],
-        "censorship": ["inspector-reject", "ordering-misuse"],
+        "stuck-message": ["receiver-revert", "compose-failure"],
+        "send-availability": ["inspector-reject"],
+        "censorship": ["ordering-misuse"],
         "duplication": ["replay-misuse"],
     }
     for outcome, cats in outcome_cats.items():
@@ -757,16 +837,19 @@ def analyze_oapp_integration_misuse(
         notes=inp.notes,
     )
 
-    # Write artefacts
+    # Write artefacts. Only the JSON: both shipped callers (`cli._emit` and
+    # the MCP `_write_and_return`) render `oapp-integration-misuse.md` from
+    # `audit_core.render` immediately after this returns, so the module's own
+    # `.md` was overwritten in every real run — a wasted write that made the
+    # module look like it produced an artefact it never delivered. One
+    # renderer, render.py's, matching every other Phase-2 producer.
+    # `_render_markdown` stays as the reference for the richer sections
+    # (preconditions / harness / mitigation / outcomes / risk summary) still
+    # owed to `render._render_oapp_integration_misuse`. (#2551)
     if output_dir:
         output_dir.mkdir(parents=True, exist_ok=True)
         raw_path = output_dir / "oapp-integration-misuse.json"
         raw_path.write_text(json.dumps(report.to_dict(), indent=2))
         _log(f"Wrote {raw_path}")
-
-        md = _render_markdown(report)
-        md_path = output_dir / "oapp-integration-misuse.md"
-        md_path.write_text(md)
-        _log(f"Wrote {md_path}")
 
     return report

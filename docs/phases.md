@@ -36,7 +36,7 @@ complete tool/artifact set, subagent team, and gotchas:
 
 The framework makes **no LLM API calls** — the agent (you) is the reasoning layer that
 sequences the tools and interprets the artifacts. The surface is large: **219 MCP tools**
-and **218 core CLI subcommands** (371 with the 11 non-EVM packs), including **58
+and **218 core CLI subcommands** (371 with the 11 non-EVM packs), including **66
 source-level `*_scan` detectors**. Don't enumerate it — pick by phase.
 
 ## Reading conventions
@@ -49,7 +49,7 @@ source-level `*_scan` detectors**. Don't enumerate it — pick by phase.
   phase you're in. The `core` group (control + cross-phase utilities) is always on;
   nothing is ever removed, a hidden tool is one `set_phase` away. `list_tool_groups`
   shows the groups; you can also start pre-gated with `--phase p3` /
-  `AUDIT_CORE_MCP_PHASES=p3`. **p3 is the one fat phase** — its 58 `*_scan` producers are
+  `AUDIT_CORE_MCP_PHASES=p3`. **p3 is the one fat phase** — its 66 `*_scan` producers are
   split into `p3-scan:{core,erc,aa,crypto}` sub-groups you opt into only for a targeted
   single-scanner re-run; `scan_all` stays visible in plain `p3`. The gating flags, the
 terse-return env vars, and the `.mcp.json` knobs are catalogued in
@@ -248,7 +248,7 @@ p7 can dispute bounty claims later.
 
 ## p3 — Automated triage · `p3_automated_triage/`
 
-**Purpose.** Run the wrapped static analyzers + the **58 source-level `*_scan`
+**Purpose.** Run the wrapped static analyzers + the **66 source-level `*_scan`
 detectors**, fold everything into `static-analysis.json`, then dedup / cross-reference /
 FP-classify into a risk-ordered manual-review queue.
 
@@ -301,6 +301,7 @@ hand, hunt business-logic and composition bugs, and record findings with evidenc
 |---|---|
 | `review_prep` | Transfer sites, auth surface, dependency CVEs, upgrade-safety & gas checks → `review-prep.json` |
 | `review_workspace` | Accounting equations, cross-contract accounting, MEV surface, fuzz scaffolds → `review-workspace.json` |
+| `surface_sweep` | Every downstream consequence per attacker-controlled/privileged entrypoint — the enumerate-them-all completeness map → `surface-sweep.json` |
 | `business_logic_review` · `lifecycle_review` · `async_composition` | Per-lane checklists, invariants to verify, and the specific loci to inspect |
 | `add_finding` · `add_suspicious_site` · `promote_to_exploit_candidate` · `add_untested_invariant` | The finding recorders — nothing lives only in your head |
 | `prepare_finding_proposals` / `apply_finding_proposals` | The propose→apply bridge for finding write-ups |
@@ -308,16 +309,18 @@ hand, hunt business-logic and composition bugs, and record findings with evidenc
 **Consumes:** the review lanes from `p2_threat_modeling/threat-model.json` (built by
 `review_planning`), the triaged queue from `p3_automated_triage/triage.json`,
 `p1_fingerprinting/skeleton.md`, and the actual source at the cited loci.
-**Produces:** `review-prep.json`, `review-workspace.json`, `findings.json`,
-`suspicious-sites.json`, `exploit-candidates.json`, `untested-invariants.json`. See
-[artifacts](artifacts.md) for the schema of every file this phase reads and writes.
+**Produces:** `review-prep.json`, `review-workspace.json`, `surface-sweep.json`,
+`business-logic-review.json`, `lifecycle-review.json`, `async-composition.json`,
+`findings.json`, `suspicious-sites.json`, `exploit-candidates.json`,
+`untested-invariants.json`. See [artifacts](artifacts.md) for the schema of every
+file this phase reads and writes.
 
-**Subagents (review lanes).** `manual-reviewer` fans out **in parallel** to eight lane
+**Subagents (review lanes).** `manual-reviewer` fans out **in parallel** to nine lane
 specialists, then dedups and consolidates: `access-control-reviewer`,
 `accounting-reviewer`, `oracle-pricing-reviewer`, `reentrancy-composition-reviewer`,
 `upgradeability-reviewer`, `cross-chain-reviewer`, `mev-ordering-reviewer`,
-`business-logic-reviewer`. See [subagents](subagents.md) for each lane's brief and
-least-privilege tool scope.
+`business-logic-reviewer`, `spec-conformance-reviewer`. See
+[subagents](subagents.md) for each lane's brief and least-privilege tool scope.
 
 **Tools.** The table above names the load-bearing tools; the phase's full MCP/CLI surface
 is catalogued in the [MCP reference](mcp-reference.md) and [CLI reference](cli-reference.md).

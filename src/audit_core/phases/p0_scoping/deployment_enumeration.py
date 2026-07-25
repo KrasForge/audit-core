@@ -435,6 +435,52 @@ def enumerate_deployment_artifacts(repo: Path) -> list[ContractInstance]:
     return instances
 
 
+#: Foundry ``transactionType`` values that denote a *deterministic* deploy.
+#: CREATE3 is CREATE2 with a proxy in front, so it lands in the same bucket.
+_CREATE2_TX_TYPES = {"CREATE2", "CREATE3"}
+
+
+def _create2_provenance(repo: Path) -> dict[str, bool]:
+    """Per-address deterministic-deploy provenance from broadcast artifacts.
+
+    Foundry records a ``transactionType`` per deployment in
+    ``broadcast/<Script>/<chainId>/run-latest.json`` — ``CREATE2`` for a
+    deterministic deploy, ``CREATE`` for a nonce-derived one. That is the only
+    authoritative per-address answer available offline, and it settles the
+    question in BOTH directions: two independent nonce-0 deployments from the
+    same EOA collide at the same address on two chains with plain CREATE, so
+    "same address on ≥2 chains" is on its own no proof of CREATE2. An address
+    with no deploy record is left OUT of the mapping (unknown) rather than
+    reported as ``False`` — absent evidence is not evidence of absence. (#3102)
+    """
+    broadcast = repo / "broadcast"
+    if not broadcast.is_dir():
+        return {}
+    seen: dict[str, set[str]] = {}
+    for run_json in sorted(broadcast.rglob("run-latest.json")):
+        if "dry-run" in run_json.parts:
+            continue          # simulated, never deployed (#2762)
+        # Untrusted repo file — mirror the defensive shape guards
+        # ``enumerate_deployment_artifacts`` applies to the same artifact.
+        try:
+            data = json.loads(run_json.read_text(errors="replace"))
+        except (json.JSONDecodeError, OSError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        txs = data.get("transactions")
+        for tx in txs if isinstance(txs, list) else []:
+            if not isinstance(tx, dict):
+                continue
+            addr = tx.get("contractAddress")
+            ttype = tx.get("transactionType")
+            if not isinstance(addr, str) or not addr:
+                continue
+            if isinstance(ttype, str) and ttype.strip():
+                seen.setdefault(addr.lower(), set()).add(ttype.strip().upper())
+    return {a: bool(t & _CREATE2_TX_TYPES) for a, t in seen.items()}
+
+
 # ── on-chain probing (optional) ─────────────────────────────────────────────
 
 @dataclass
@@ -1032,15 +1078,36 @@ def run_deployment_set(
         if disc.address and disc.chain:
             addr_chains.setdefault(
                 disc.address.lower(), {})[_canon(disc.chain)] = "unknown"
+    # ``likelyCreate2`` used to be left at its dataclass default, so every group
+    # rendered "Yes" unconditionally — including a pair that is demonstrably NOT
+    # a deterministic deploy (two nonce-0 deployments from one EOA collide at
+    # the same address on two chains under plain CREATE). Prefer the broadcast
+    # artifact's recorded transaction type, which settles it in both directions,
+    # and fall back to the documented heuristic only where no deploy record
+    # exists — recording there that the answer was assumed, not measured, so a
+    # "Yes" an auditor acts on is traceable to evidence. (#3102)
+    create2_by_addr = _create2_provenance(repo)
+    assumed: list[str] = []
     for addr, chains in addr_chains.items():
         if len(chains) < 2:
             continue
         kinds = {k for k in chains.values() if k and k != "unknown"}
+        # `.get` alone cannot distinguish "no record" from a recorded False.
+        measured = create2_by_addr.get(addr)
+        if measured is None:
+            assumed.append(addr)
         dset.sameAddressMap.append(SameAddressGroup(
             address=addr,
             chains=sorted(chains),
             kind=next(iter(kinds)) if len(kinds) == 1 else "unknown",
+            likelyCreate2=True if measured is None else measured,
         ))
+    if assumed:
+        dset.unresolved.append(
+            "CREATE2 provenance assumed (no broadcast deploy record) for: "
+            + ", ".join(sorted(assumed))
+            + " — confirm the deploy is deterministic before relying on the "
+              "same-address grouping")
 
     dset.notes = "; ".join(notes)
     _log(

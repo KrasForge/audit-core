@@ -465,3 +465,63 @@ def test_negative_overhead_is_clamped(tmp_path: Path) -> None:
     assert est.auditorDaysTotal >= est.reviewDaysTotal > 0
     assert est.calendarDaysNeeded > 0
     assert est.coverageGate == "fail"  # was a silent "pass" on negative days
+
+
+def test_output_dir_writes_a_human_readable_segment_digest(tmp_path: Path) -> None:
+    # `output_dir` was accepted, passed by both wrappers, and never read — no
+    # digest was written and nothing marked the argument as a deliberate no-op,
+    # so an auditor got only the JSON and a maintainer got no signal either way.
+    # It now writes the raw segment digest the sibling 0.B runner writes. (#3122)
+    repo = tmp_path / "repo"
+    _write(repo / "src" / "core" / "Vault.sol",
+           "contract Vault {\n uint256 x;\n"
+           " function f() external { assembly { mstore(0,1) } }\n}\n")
+    out = tmp_path / "audit-output" / "p0_scoping"
+    scope = {
+        "inScope": ["src/core"],
+        "engagement": {"startDate": "2026-07-01", "endDate": "2026-07-30"},
+    }
+    est = run_effort_estimate(repo, scope, output_dir=out)
+
+    digest = out / "raw" / "effort-estimate-summary.txt"
+    assert digest.is_file()  # nothing was written at all before the fix
+    text = digest.read_text()
+    assert "core" in text                       # the segment name
+    assert "inline-assembly" in text            # the factor that drove ×2.0
+    assert str(est.nslocTotal) in text
+    assert est.coverageGate.upper() in text
+
+
+def test_output_dir_is_documented_as_a_parameter() -> None:
+    # The Parameters block documented every argument except `output_dir`, so the
+    # docstring itself was the reason a maintainer could not tell whether the
+    # argument was inert on purpose. (#3122)
+    doc = run_effort_estimate.__doc__ or ""
+    assert "output_dir:" in doc
+
+
+def test_unwritable_output_dir_still_returns_the_estimate(
+        tmp_path: Path, monkeypatch) -> None:
+    # The digest is ancillary: an output dir that cannot be written must degrade
+    # to "no digest", never throw the computed estimate away. (#3122)
+    from audit_core.phases.p0_scoping import effort_estimation as ee
+
+    def _boom(*_a, **_kw):
+        raise OSError("read-only file system")
+
+    monkeypatch.setattr(ee, "save_raw", _boom)
+    _write(tmp_path / "src" / "S.sol", "contract S {\n uint256 x;\n}\n")
+    est = ee.run_effort_estimate(
+        tmp_path, {"inScope": ["src/S.sol"]}, output_dir=tmp_path / "out")
+    assert est.nslocTotal == 3
+
+
+def test_digest_omits_the_factor_list_when_a_segment_has_none(
+        tmp_path: Path) -> None:
+    # A plain segment must not render a dangling empty "()" in the digest — the
+    # raw file is read by hand, so it has to stay scannable. (#3122)
+    out = tmp_path / "p0"
+    _write(tmp_path / "src" / "Plain.sol", "contract Plain {\n uint256 x;\n}\n")
+    run_effort_estimate(tmp_path, {"inScope": ["src/Plain.sol"]}, output_dir=out)
+    text = (out / "raw" / "effort-estimate-summary.txt").read_text()
+    assert "()" not in text

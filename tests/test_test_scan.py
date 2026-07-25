@@ -12,6 +12,7 @@ from audit_core.phases.p1_fingerprinting.test_scan import (
     _INVARIANT_TEST,
     _MAKE_ADDR,
     _REVERT_TEST,
+    _RS_CATEGORY_PATTERNS,
     _RS_TEST_FUNC,
     _RS_TOKIO_TEST,
     _TEST_FUNC,
@@ -21,6 +22,7 @@ from audit_core.phases.p1_fingerprinting.test_scan import (
     _find_rs_test_files,
     _find_test_files,
     _match_categories,
+    _match_rs_categories,
     _parse_forge_coverage,
     _run_bulloak_check,
     _scan_js_test_file,
@@ -1294,3 +1296,100 @@ mod tests {
 
     ts = run_test_scan(tmp_path, {}, {}, {"framework": "soroban"}, skip_tools=True)
     assert ts.testCount == 2
+
+
+# ── Rust category attribution (#3186) ──────────────────────────────────────
+
+
+def test_rs_categories_ignore_body_unwrap_and_the_word_author(tmp_path):
+    # The Rust category regexes searched whole-file text with boundary-free
+    # alternations, so bare `unwrap` made "panic" fire on essentially every Rust
+    # file (one `.unwrap()` anywhere) and bare `auth` fired on the word "author"
+    # in a header comment. An auditor reading `categoriesTested` would skip the
+    # panic and authorization lanes for a suite that tests neither. (#3186)
+    rs = tmp_path / "lib.rs"
+    rs.write_text(
+        """
+// author: alice
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn t() {
+        let x = env.storage().get(&k).unwrap();
+    }
+}
+"""
+    )
+    result = _scan_rs_test_file(rs, "lib.rs")
+    assert result.test_names == ["t"]
+    assert result.categories == []
+
+
+def test_rs_category_patterns_are_word_bounded():
+    # `_RS_CATEGORY_PATTERNS["auth"]` matched the substring "auth" inside
+    # "author" and `["panic"]` matched any `.unwrap()`; both now need a whole
+    # word, so a header byline and a body unwrap claim nothing. (#3186)
+    assert not _RS_CATEGORY_PATTERNS["auth"].search("author bob")
+    assert not _RS_CATEGORY_PATTERNS["panic"].search("let x = foo unwrap")
+    assert _RS_CATEGORY_PATTERNS["auth"].search("test deposit requires auth")
+    assert _RS_CATEGORY_PATTERNS["auth"].search("test unauthorized caller")
+    assert _RS_CATEGORY_PATTERNS["panic"].search("test transfer panics")
+
+
+def test_rs_categories_come_from_test_names_not_the_contract_body(tmp_path):
+    # The Rust lane reads source files that merely *contain* a `#[cfg(test)]`
+    # module, so the contract body used to decide the categories: a
+    # `require_auth()` call and an `invoke_contract` helper in the implementation
+    # claimed that authorization and cross-contract calls are tested when the
+    # only test is a deposit happy path. (#3186)
+    rs = tmp_path / "lib.rs"
+    rs.write_text(
+        """
+#[contractimpl]
+impl Vault {
+    pub fn withdraw(env: Env, from: Address) {
+        from.require_auth();
+        env.invoke_contract(&token, &symbol_short!("burn"), args);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn test_deposit_credits_balance() { }
+}
+"""
+    )
+    result = _scan_rs_test_file(rs, "lib.rs")
+    assert result.categories == []
+
+
+def test_rs_should_panic_still_reports_the_panic_category(tmp_path):
+    # Withholding must not cost the real signal: `#[should_panic]` is a
+    # structural test attribute asserting panic behaviour, so it reports "panic"
+    # even when no test name says so. (#3186)
+    rs = tmp_path / "lib.rs"
+    rs.write_text(
+        """
+#[cfg(test)]
+mod tests {
+    #[test]
+    #[should_panic(expected = "insufficient balance")]
+    fn test_withdraw_too_much() { }
+}
+"""
+    )
+    result = _scan_rs_test_file(rs, "lib.rs")
+    assert result.categories == ["panic"]
+
+
+def test_match_rs_categories_still_detects_snake_case_test_names():
+    # Anchoring must not cost the real signal: a snake_case Rust name is
+    # tokenized before matching, so the genuine categories still surface. (#3186)
+    cats = _match_rs_categories([
+        "test_transfer_reverts_on_overflow",
+        "test_admin_upgrade_wasm_update",
+        "test_unauthorized_withdraw_fails",
+        "test_reentrant_call_is_rejected",
+    ])
+    assert set(cats) == {"overflow", "upgrade", "auth", "reentrancy"}

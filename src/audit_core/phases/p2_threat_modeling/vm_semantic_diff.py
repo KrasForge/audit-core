@@ -115,7 +115,15 @@ register_framework_profile("soroban", ChainSemanticProfile(
     feeModel="resource fees (CPU + memory + ledger IO + bandwidth)",
     encodingModel="XDR (de)serialisation",
     failureModel="trap + full rollback",
-    upgradeModel="Wasm upload + set_upgrade flag",
+    # Soroban has no "set_upgrade flag": the running Wasm is swapped by the
+    # contract calling ``env.deployer().update_current_contract_wasm``, gated
+    # only by whatever ``require_auth`` its own body performs. The old string
+    # sent auditors hunting a nonexistent flag instead of that call site — the
+    # mechanism the Soroban pack detectors actually search for (#2555).
+    upgradeModel=(
+        "env.deployer().update_current_contract_wasm(wasm_hash) — guarded by "
+        "the contract's own require_auth"
+    ),
 ))
 
 register_framework_profile("cosmwasm", ChainSemanticProfile(
@@ -164,6 +172,19 @@ _COMPARATORS: dict[str, ComparatorFn] = {}
 def register_comparator(category: str, fn: ComparatorFn) -> None:
     """Register a custom comparator for *category*."""
     _COMPARATORS[category] = fn
+
+
+def _diff_categories() -> list[str]:
+    """Return every category the diff walks, built-ins first.
+
+    The diff used to iterate ``_CATEGORIES`` alone, so a comparator registered
+    under any other name — the extension point for opcode/precompile
+    availability and friends — was stored and never invoked, and the caller got
+    an apparently clean report that silently omitted it. Registered extras are
+    appended (sorted, so IDs don't depend on registration order) rather than
+    dropped (#2536).
+    """
+    return _CATEGORIES + sorted(c for c in _COMPARATORS if c not in _CATEGORIES)
 
 
 def _default_comparator(
@@ -430,7 +451,12 @@ def build_vm_semantic_diff(
     mismatches: list[SemanticMismatch] = []
     idx = 1
 
-    for category in _CATEGORIES:
+    categories = _diff_categories()
+    extra = [c for c in categories if c not in _CATEGORIES]
+    if extra:
+        _log(f"including registered extension category(ies): {', '.join(extra)}")
+
+    for category in categories:
         comparator = _COMPARATORS.get(category, _default_comparator)
         hits = comparator(src, dst, category, idx)
         for h in hits:

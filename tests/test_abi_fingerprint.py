@@ -1565,3 +1565,151 @@ def test_artefact_fingerprints_carry_the_contract_name(tmp_path) -> None:
     bare.write_text(_json.dumps({"abi": []}))
     assert _artifact_contract_name(bare) == "Thing"
     assert _artifact_contract_name(tmp_path / "missing.json") == "missing"
+
+
+# ── #3220: the runtime is disassembled once per address, not twice ─────────
+
+
+#: PUSH1 0x00; GAS; DELEGATECALL; STOP — a real 0xf4 opcode, so the
+#: delegatecall fallback in detect_proxy_pattern fires.
+DELEGATECALL_BYTECODE = "60005af400"
+
+
+def _counting_disassemble(monkeypatch) -> list[str]:
+    """Patch structural_fingerprint.disassemble to record every pass. (#3220)"""
+    from audit_core.phases.p1_fingerprinting import structural_fingerprint as sf_mod
+
+    calls: list[str] = []
+    real = sf_mod.disassemble
+
+    def counting(bytecode_hex):
+        calls.append(bytecode_hex)
+        return real(bytecode_hex)
+
+    monkeypatch.setattr(sf_mod, "disassemble", counting)
+    return calls
+
+
+def test_detect_proxy_pattern_reuses_precomputed_bytecode_info(monkeypatch):
+    # detect_proxy_pattern re-disassembled the runtime just to read the one
+    # delegatecall flag the caller had already computed. For a 24 KB contract
+    # matching no proxy selector table — the common case, which is exactly what
+    # reaches the fallback — that walked ~24 000 bytes and materialised ~20 000
+    # instruction tuples a second time for an identical result. (#3220)
+    info = infer_mutability_from_bytecode(DELEGATECALL_BYTECODE)
+    assert info["hasDelegatecall"]
+
+    calls = _counting_disassemble(monkeypatch)
+    assert detect_proxy_pattern(
+        ["5c60da1b"], DELEGATECALL_BYTECODE, info
+    ) == "transparent"
+    assert calls == []
+
+
+def test_detect_proxy_pattern_without_info_still_disassembles(monkeypatch):
+    # A falsy mapping means "not precomputed", never "no delegatecall": an empty
+    # dict must not silently suppress the fallback and downgrade a real proxy to
+    # "none". Omitting the argument keeps the original behaviour. (#3220)
+    assert detect_proxy_pattern(
+        ["5c60da1b"], DELEGATECALL_BYTECODE
+    ) == "transparent"
+    assert detect_proxy_pattern(
+        ["5c60da1b"], DELEGATECALL_BYTECODE, {}
+    ) == "transparent"
+
+    calls = _counting_disassemble(monkeypatch)
+    detect_proxy_pattern(["5c60da1b"], DELEGATECALL_BYTECODE, {})
+    assert len(calls) == 1
+
+
+def test_run_disassembles_each_address_once(tmp_path, monkeypatch):
+    # run_abi_fingerprint computed infer_mutability_from_bytecode for its
+    # mutability summary and then handed the same string to detect_proxy_pattern,
+    # which disassembled it again — 2N full pure-Python passes for N on-chain
+    # addresses in scope. (#3220)
+    calls = _counting_disassemble(monkeypatch)
+    monkeypatch.setattr(abi_mod, "which", lambda tool: tool == "cast")
+    monkeypatch.setattr(
+        abi_mod,
+        "_fetch_bytecode_cast",
+        lambda address, rpc_url, repo: DELEGATECALL_BYTECODE,
+    )
+
+    scope = {
+        "chains": [
+            {
+                "chainId": 1,
+                "rpcUrl": "https://rpc.example",
+                "addresses": {"vault": "0xABC"},
+            }
+        ]
+    }
+    fingerprint = {
+        "selectorFingerprints": [
+            {
+                "address": "0xABC",
+                "detectedSelectors": [
+                    {"selector": "5c60da1b", "signatures": ["implementation()"]}
+                ],
+            }
+        ]
+    }
+    afs = run_abi_fingerprint(
+        tmp_path,
+        scope=scope,
+        fingerprint=fingerprint,
+        environment={},
+        skip_tools=False,
+    )
+    # The verdict is unchanged — only the number of passes is.
+    assert afs[0].proxyPattern == "transparent"
+    assert calls == [DELEGATECALL_BYTECODE]
+
+
+# ── #3222: header and source table describe only implemented sub-layers ────
+
+
+def test_module_docstring_lists_only_implemented_sublayers():
+    # The header advertised four sub-layers, including "Calldata/revert decoders
+    # (cast 4byte-decode)" and solc source extraction. No code path in the module
+    # produces either, so an operator reading the header — or a checklist derived
+    # from it — could close Phase 1 believing revert data had been decoded and
+    # solc ABIs extracted, without running an equivalent step. (#3222)
+    import re as _re
+
+    doc = abi_mod.__doc__ or ""
+    numbered = [
+        ln.strip() for ln in doc.splitlines() if _re.match(r"^\s*\d+\.\s", ln)
+    ]
+    assert len(numbered) == 3
+    listed = " ".join(numbered)
+    assert "4byte-decode" not in listed
+    assert "solc" not in listed
+
+
+def test_source_priority_table_has_no_unreachable_rows():
+    # "solc": 5, "etherscan": 4 and "cast-4byte-decode": 2 sat in the priority
+    # table, and solc/etherscan in _score_confidence's `authoritative` set, yet
+    # nothing in this module ever emits those sources — dead rows that read as
+    # implemented capability. (#3222)
+    assert "solc" not in abi_mod._SOURCE_PRIORITY
+    assert "etherscan" not in abi_mod._SOURCE_PRIORITY
+    assert "cast-4byte-decode" not in abi_mod._SOURCE_PRIORITY
+    # No source the phase cannot produce may earn a "high" confidence.
+    assert _score_confidence([AbiEntry(source="solc")]) == "low"
+    assert _score_confidence([AbiEntry(source="etherscan")]) == "low"
+
+
+def test_reachable_sources_keep_their_ranking():
+    # Dropping the dead rows must not reorder the sources the module really
+    # produces — the surviving levels keep their original numbering. (#3222)
+    assert _primary_source(
+        [AbiEntry(source="selector-only"), AbiEntry(source="foundry-artifact")]
+    ) == "foundry-artifact"
+    assert _primary_source(
+        [AbiEntry(source="offline"), AbiEntry(source="evmole")]
+    ) == "evmole"
+    assert _score_confidence([AbiEntry(source="foundry-artifact")]) == "high"
+    assert _score_confidence([AbiEntry(source="hardhat-artifact")]) == "high"
+    assert _score_confidence([AbiEntry(source="heimdall")]) == "medium"
+    assert _score_confidence([AbiEntry(source="selector-only")]) == "low"

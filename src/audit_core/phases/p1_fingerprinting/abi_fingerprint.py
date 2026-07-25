@@ -5,11 +5,17 @@ Recovers the most plausible contract interface from bytecode, build
 artefacts, and on-chain data.  Populates fingerprint.abiFingerprints[]
 with recoveredABI, mutability, and proxyPattern.
 
-Four sub-layers:
-  1. Signature databases (offline selector → name mapping)
-  2. Calldata/revert decoders (cast 4byte-decode)
-  3. Bytecode-to-ABI inference (EVMole, Heimdall)
-  4. Source-artefact extraction (Foundry / Hardhat / solc)
+Three sub-layers:
+  1. Selector data from 1.3.2 (offline signature DBs and online resolvers)
+  2. Bytecode-to-ABI inference (EVMole, Heimdall)
+  3. Build-artefact extraction (Foundry / Hardhat)
+
+The header used to advertise a fourth "Calldata/revert decoders (cast
+4byte-decode)" sub-layer plus solc source extraction. Neither exists — ``cast``
+is only ever invoked here as ``cast code``, and ``_extract_abi_solc`` was
+deleted — so an operator reading this header (or a checklist derived from it)
+could close Phase 1 believing revert data had been decoded and solc ABIs
+extracted, without running an equivalent step. (#3222)
 """
 
 from __future__ import annotations
@@ -414,8 +420,15 @@ def infer_mutability_from_bytecode(bytecode_hex: str) -> dict:
 def detect_proxy_pattern(
     selectors: list[str],
     bytecode_hex: str = "",
+    bytecode_info: dict | None = None,
 ) -> str:
     """Detect proxy pattern from selectors and bytecode.
+
+    ``bytecode_info`` is an already-computed
+    :func:`infer_mutability_from_bytecode` result for ``bytecode_hex``. Pass it
+    when the caller already holds one so the runtime is not disassembled a
+    second time for the single delegatecall flag the fallback below reads.
+    (#3220)
 
     Returns one of: 'transparent', 'uups', 'beacon', 'diamond',
                     'minimal-proxy', 'none'.
@@ -467,9 +480,16 @@ def detect_proxy_pattern(
     if raw_code.startswith("363d3d373d3d3d363d73"):
         return "minimal-proxy"
 
-    # Check bytecode for delegatecall as a fallback hint
+    # Check bytecode for delegatecall as a fallback hint. Reuse the caller's
+    # disassembly when it has one: run_abi_fingerprint computes the identical
+    # dict for its mutability summary, so a 24 KB runtime matching no proxy
+    # selector table — the common case, which is exactly what reaches this
+    # line — was walked twice per address, materialising ~20 000 instruction
+    # tuples each pass for a result that could not differ. A falsy dict counts
+    # as "not precomputed" and is recomputed, so an empty mapping can never
+    # silently suppress the delegatecall check. (#3220)
     if bytecode_hex:
-        info = infer_mutability_from_bytecode(bytecode_hex)
+        info = bytecode_info or infer_mutability_from_bytecode(bytecode_hex)
         if info.get("hasDelegatecall") and proxy_overlap:
             return "transparent"
 
@@ -747,9 +767,14 @@ def compute_mutability_summary(entries: list[AbiEntry]) -> dict:
 def _score_confidence(entries: list[AbiEntry]) -> str:
     """Score confidence based on primary ABI source.
 
-    high   — source artefact (Foundry, Hardhat, solc, Etherscan)
+    high   — build artefact (Foundry, Hardhat)
     medium — bytecode inference (EVMole, Heimdall)
     low    — selector-only mapping
+
+    ``solc`` and ``etherscan`` used to sit in ``authoritative`` beside the two
+    artefact readers, but this module has no producer for either source, so
+    those members were unreachable and the docstring overstated the sub-layers
+    that can earn a "high". (#3222)
     """
     if not entries:
         return "low"
@@ -758,8 +783,6 @@ def _score_confidence(entries: list[AbiEntry]) -> str:
     authoritative = {
         "foundry-artifact",
         "hardhat-artifact",
-        "solc",
-        "etherscan",
     }
     inferential = {"evmole", "heimdall"}
 
@@ -859,12 +882,19 @@ def run_abi_fingerprint(
                     _log(f"  Heimdall recovered {len(heimdall_entries)} entries")
                     all_entries = _merge_entries(all_entries, heimdall_entries)
 
+            # Infer mutability from bytecode once. Proxy detection needs only
+            # the delegatecall flag out of this very disassembly, so hand it the
+            # computed dict rather than letting it walk the runtime again —
+            # otherwise every on-chain address costs two full pure-Python
+            # disassembly passes over the same string. (#3220)
+            bytecode_info = infer_mutability_from_bytecode(bytecode)
+
             # Detect proxy pattern
             sel_list = [e.selector for e in all_entries if e.selector]
-            af.proxyPattern = detect_proxy_pattern(sel_list, bytecode)
+            af.proxyPattern = detect_proxy_pattern(
+                sel_list, bytecode, bytecode_info
+            )
 
-            # Infer mutability from bytecode
-            bytecode_info = infer_mutability_from_bytecode(bytecode)
             save_raw(
                 output_dir,
                 f"bytecode-analysis-{raw_label}",
@@ -970,15 +1000,17 @@ def run_abi_fingerprint(
 
 # ── merge helpers ──────────────────────────────────────────────────────────
 
-# Source priority: higher value = more authoritative
+# Source priority: higher value = more authoritative. Only sources this module
+# can actually produce appear here — the "solc": 5 / "etherscan": 4 /
+# "cast-4byte-decode": 2 rows named sub-layers that were never implemented, so
+# no lookup could ever reach them; they read as capability the phase has. The
+# surviving levels keep their original numbering, so relative ordering between
+# the reachable sources is unchanged. (#3222)
 _SOURCE_PRIORITY = {
     "foundry-artifact": 5,
     "hardhat-artifact": 5,
-    "solc": 5,
-    "etherscan": 4,
     "evmole": 3,
     "heimdall": 3,
-    "cast-4byte-decode": 2,
     "offline": 1,
     "selector-lookup": 1,
     "selector-only": 0,

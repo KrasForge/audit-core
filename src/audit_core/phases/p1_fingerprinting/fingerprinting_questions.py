@@ -676,6 +676,10 @@ GOV_CROSS_CHAIN_VOTE = re.compile(r"crossChainVote|voteAggregator|aggregateVotes
 # ── per-file scan ───────────────────────────────────────────────────────────
 
 
+# mutable builder: per-file accumulator filled field-by-field by scan_text /
+# scan_rs_text — ~120 assignments across the Q5/Q13–Q18/Q20 rules — so it stays
+# a plain @dataclass rather than the frozen+slots value-object shape the p3
+# detector records use. The marker makes the mutability a decision. (#3240)
 @dataclass
 class _FileScan:
     path: str = ""
@@ -785,14 +789,17 @@ class _FileScan:
     external_calls: int = 0
 
 
-def _scan_file(path: Path, rel: str) -> _FileScan:
-    """Scan a Solidity file for patterns related to Q5, Q13–Q18, Q20."""
-    result = _FileScan(path=rel)
-    try:
-        text = path.read_text(errors="replace")
-    except OSError:
-        return result
+def scan_text(text: str, rel: str) -> _FileScan:
+    """Pure core: scan Solidity *source text* for Q5, Q13–Q18, Q20 patterns.
 
+    The analysis used to sit behind ``path.read_text()``, so none of the ~120
+    rules in this module could be exercised without writing a file to disk —
+    a pattern that never fires is indistinguishable from one that does when
+    every test only ever asserts against synthetic source it just wrote. The
+    rules now take text and ``_scan_file`` is the only thing that reads the
+    filesystem, per the functional-core / imperative-shell rule. (#3243)
+    """
+    result = _FileScan(path=rel)
     result.line_count = text.count("\n") + 1
 
     # Q5: Async boundaries
@@ -1024,6 +1031,19 @@ def _scan_file(path: Path, rel: str) -> _FileScan:
     return result
 
 
+def _scan_file(path: Path, rel: str) -> _FileScan:
+    """I/O shell: read a Solidity file and hand its text to ``scan_text``.
+
+    An unreadable file still degrades to an empty scan rather than raising —
+    it contributes nothing, exactly as before. (#3243)
+    """
+    try:
+        text = path.read_text(errors="replace")
+    except OSError:
+        return _FileScan(path=rel)
+    return scan_text(text, rel)
+
+
 # ── Soroban / Rust source helpers & scanner ─────────────────────────────────
 
 _RS_SOURCE_DIRS = ("src", "contracts", "crates", "programs")
@@ -1151,13 +1171,13 @@ def _strip_cfg_test_modules(text: str) -> str:
     return "".join(out)
 
 
-def _scan_rs_file(path: Path, rel: str) -> _FileScan:
-    """Scan a Rust/Soroban source file, populating _FileScan for the builders."""
+def scan_rs_text(text: str, rel: str) -> _FileScan:
+    """Pure core: scan Rust/Soroban *source text*, populating _FileScan.
+
+    Same split as ``scan_text`` — the Soroban rules are now reachable from a
+    string, with the read confined to ``_scan_rs_file``. (#3243)
+    """
     result = _FileScan(path=rel)
-    try:
-        text = path.read_text(errors="replace")
-    except OSError:
-        return result
 
     # Strip test modules (brace-matched, so code after them survives — a greedy
     # `.*` to EOF dropped real code following an inline #[cfg(test)] mod). (#943)
@@ -1225,6 +1245,18 @@ def _scan_rs_file(path: Path, rel: str) -> _FileScan:
     result.external_calls = len(_SOL_FP_INVOKE.findall(text_no_tests))
 
     return result
+
+
+def _scan_rs_file(path: Path, rel: str) -> _FileScan:
+    """I/O shell: read a Rust file and hand its text to ``scan_rs_text``.
+
+    Degrades to an empty scan on an unreadable file, as before. (#3243)
+    """
+    try:
+        text = path.read_text(errors="replace")
+    except OSError:
+        return _FileScan(path=rel)
+    return scan_rs_text(text, rel)
 
 
 # ── Governance & Voting: build governance risks (10.2-10.5) ───────────────

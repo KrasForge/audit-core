@@ -17,6 +17,7 @@ from audit_core.cli import build_parser
 from audit_core.mcp_server import mcp
 from audit_core.models import EngagementSource, ScopeArtefact
 from audit_core.phases.p0_scoping.engagement_source import (
+    _PLATFORM_HOSTS,
     build_engagement_source,
     detect_platform,
     normalize_repo_url,
@@ -435,3 +436,62 @@ def test_record_tolerates_null_prior_source_fields() -> None:
     # a non-dict prior source is replaced rather than merged
     s2 = record_engagement_source({"source": "nope"}, "https://sherlock.xyz/x")
     assert s2["source"]["platform"] == "sherlock"
+
+
+# ── regression: genuinely non-destructive merge (#3092) ─────────────────────
+
+
+def test_record_does_not_mutate_callers_nested_blocks() -> None:
+    # The "non-destructive" copy was shallow: dict(scope) copied the top level
+    # but engagement.platform / target.repository were written straight through
+    # into the caller's own nested dicts, so a caller holding the pre-merge
+    # scope saw it silently carry the merged values. (#3092)
+    orig = {"engagement": {"client": "Acme"}, "target": {"commit": "abc"}}
+    out = record_engagement_source(
+        orig, "https://cantina.xyz/x", "https://github.com/O/R"
+    )
+    assert orig == {"engagement": {"client": "Acme"}, "target": {"commit": "abc"}}
+    assert orig["engagement"] is not out["engagement"]
+    assert orig["target"] is not out["target"]
+    # the merged copy still carries the back-filled metadata
+    assert out["engagement"] == {"client": "Acme", "platform": "cantina"}
+    assert out["target"] == {"commit": "abc", "repository": "https://github.com/O/R"}
+
+
+def test_record_leaves_caller_scope_without_source_key() -> None:
+    # The docstring claimed the input dict is returned "mutated", yet dict(scope)
+    # already prevented the caller from ever seeing the new "source" key. Pin the
+    # contract that actually holds: the input is untouched, the return is new.
+    # (#3092)
+    orig: dict = {}
+    out = record_engagement_source(orig, "https://code4rena.com/audits/x")
+    assert orig == {}
+    assert out is not orig
+    assert out["source"]["platform"] == "code4rena"
+
+
+# ── regression: platform table ordering (#3100) ─────────────────────────────
+
+
+def test_platform_table_is_ordered_longest_first() -> None:
+    # The table's comment asserted longest-first ordering but nothing enforced
+    # it, and it had already drifted: ("audits.sherlock.xyz", "sherlock") sat
+    # after the broader "sherlock.xyz" that suffix-matches it, so that entry was
+    # unreachable. A later subdomain with a *different* slug placed after its
+    # parent would silently never fire. (#3100)
+    lengths = [len(needle) for needle, _ in _PLATFORM_HOSTS]
+    assert lengths == sorted(lengths, reverse=True)
+    # no entry may be unreachable: an earlier, broader needle that this one is a
+    # subdomain of would always win the boundary-anchored match first.
+    for i, (needle, _) in enumerate(_PLATFORM_HOSTS):
+        for earlier, _slug in _PLATFORM_HOSTS[:i]:
+            assert not needle.endswith("." + earlier), (
+                f"{needle!r} is shadowed by the earlier {earlier!r}"
+            )
+
+
+def test_sherlock_subdomain_still_detected_without_its_own_entry() -> None:
+    # Dropping the unreachable ("audits.sherlock.xyz", ...) row must not lose the
+    # host: the boundary-anchored suffix match on "sherlock.xyz" covers it. (#3100)
+    assert "audits.sherlock.xyz" not in {n for n, _ in _PLATFORM_HOSTS}
+    assert detect_platform("https://audits.sherlock.xyz/contests/123") == "sherlock"

@@ -211,6 +211,41 @@ def test_parse_remappings_flags_submodule(tmp_path: Path) -> None:
     assert remaps[0].resolvesToSubmodule is True
 
 
+def test_parse_remappings_from_foundry_toml(tmp_path: Path) -> None:
+    # parse_remappings was only ever driven through remappings.txt, so the
+    # foundry.toml remappings-array branch never executed. A regression there —
+    # notably on the near-universal multi-line array form — yields zero
+    # remappings for a foundry-only layout, and the SBOM then records an import
+    # graph the compiler never uses while reading as a clean result. (#2934)
+    _write(tmp_path / "foundry.toml",
+           '[profile.default]\n'
+           'remappings = [\n'
+           '  "@openzeppelin/=lib/openzeppelin-contracts/contracts/",\n'
+           '  "forge-std/=lib/forge-std/src/",\n'
+           ']\n')
+    remaps = {r.prefix: r for r in parse_remappings(tmp_path)}
+    assert set(remaps) == {"@openzeppelin/", "forge-std/"}
+    assert remaps["@openzeppelin/"].target == "lib/openzeppelin-contracts/contracts/"
+    assert all(r.resolvesToSubmodule is True for r in remaps.values())
+
+
+def test_parse_remappings_txt_wins_over_foundry_toml(tmp_path: Path) -> None:
+    # forge reads remappings.txt in preference to the foundry.toml array, which
+    # is what the `entries.setdefault` overlay encodes. Recording the
+    # foundry.toml target for a shared prefix instead would point the whole
+    # dependency review at a tree the build never compiles. (#2934)
+    _write(tmp_path / "remappings.txt",
+           "@openzeppelin/=lib/openzeppelin-contracts/contracts/\n")
+    _write(tmp_path / "foundry.toml",
+           '[profile.default]\n'
+           'remappings = ["@openzeppelin/=node_modules/@openzeppelin/contracts/",\n'
+           '              "solmate/=lib/solmate/src/"]\n')
+    remaps = {r.prefix: r.target for r in parse_remappings(tmp_path)}
+    assert remaps["@openzeppelin/"] == "lib/openzeppelin-contracts/contracts/"
+    # ...and a prefix declared only in foundry.toml still comes through.
+    assert remaps["solmate/"] == "lib/solmate/src/"
+
+
 def test_parse_package_json_detects_ranges(tmp_path: Path) -> None:
     _write(tmp_path / "package.json",
            '{"dependencies":{"a":"^5.0.0","b":"~1.2.3","c":"1.0.0"}}')
@@ -248,12 +283,23 @@ def test_sbom_no_lockfile_flagged(tmp_path: Path) -> None:
 
 
 def test_sbom_known_compiler_bug_matched(tmp_path: Path) -> None:
-    _write(tmp_path / "foundry.toml", '[profile.default]\nsolc = "0.8.20"\n')
+    # This pinned solc 0.8.20, so both assertions were satisfied by the
+    # unrelated PUSH0 *range* branch and never touched the _SOLC_KNOWN_BUGS
+    # table it is named for — the whole table could be deleted with the suite
+    # still green, while a target pinned to the 0.8.13-0.8.15 calldata
+    # head-overflow miscompilation silently stopped being flagged. 0.8.13 sits
+    # below the PUSH0 floor, so only the table can answer here. (#2654)
+    _write(tmp_path / "foundry.toml", '[profile.default]\nsolc = "0.8.13"\n')
     _write(tmp_path / "package-lock.json", "{}")
     sbom = run_sbom(tmp_path, {})
-    assert sbom.compiler == "0.8.20"
-    assert sbom.compilerKnownBugs
-    assert any(a.dependency == "solc" for a in sbom.advisoriesMatched)
+    assert sbom.compiler == "0.8.13"
+    assert any("Head-overflow" in b for b in sbom.compilerKnownBugs)
+    assert not any("PUSH0" in b for b in sbom.compilerKnownBugs)
+    # `note` is what distinguishes the two code paths in the client artifact.
+    from_table = [a for a in sbom.advisoriesMatched
+                  if a.dependency == "solc" and a.note == "solc known-bugs list"]
+    assert from_table
+    assert from_table[0].version == "0.8.13"
 
 
 # ── 0.6 deployment enumeration ──────────────────────────────────────────────
@@ -354,6 +400,39 @@ def test_run_engagement_terms_scalar_over_nested_dataclass_ignored() -> None:
     assert terms.nda.signed is False  # dataclass preserved, not the string
     gate, _gaps = compute_roe_gate(terms)  # must not raise
     assert gate == "fail"
+
+
+def test_run_engagement_terms_malformed_scope_no_crash() -> None:
+    # p0.8 receives scope.json as raw JSON read off disk with no shape
+    # coercion, so a hand-edited or client-supplied `{"engagement": null}`, a
+    # bare list, or a scalar where an object belongs aborted the whole phase
+    # with AttributeError instead of degrading — `.get(k, default)` only covers
+    # an *absent* key. Every sibling p0 module guards this; p0.8 had no test
+    # pinning it. The gate must still come back "fail" — never a crash, and
+    # never a silent pass on input the gate exists to read. (#2648, #2626)
+    for scope in ({"engagement": None}, None, [], {"engagement": "Acme"},
+                  {"engagement": ["Acme"]}):
+        terms = run_engagement_terms(scope)
+        assert terms.roeGate == "fail", scope
+        assert terms.blockingGaps, scope
+
+    # The intake path carries the same hazard one level deeper: a scalar
+    # `questionnaire` must not take down the authorized-contacts seed.
+    terms = run_engagement_terms({}, None, None, {"questionnaire": "x"})
+    assert terms.roeGate == "fail"
+    assert terms.authorizedContacts == []
+
+    # ...while a well-formed questionnaire still seeds contacts (deduped), so
+    # the coercion withholds nothing it should have kept.
+    terms = run_engagement_terms(
+        {}, None, None,
+        {"questionnaire": {"authorizedContacts": ["a@acme.io", "a@acme.io",
+                                                  "b@acme.io"]}})
+    assert terms.authorizedContacts == ["a@acme.io", "b@acme.io"]
+
+    # A null `effort` must not defeat the schedule note either.
+    terms = run_engagement_terms({}, None, None, None)
+    assert terms.roeGate == "fail"
 
 
 # ── 0.9 client intake ───────────────────────────────────────────────────────

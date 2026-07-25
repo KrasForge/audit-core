@@ -59,10 +59,13 @@ from audit_core.phases.p1_fingerprinting.value_flow_scan import (
     _build_token_compatibility_matrix,
     _build_token_surface,
     _build_value_custody,
+    _build_value_entry_points,
+    _collect_rs_source_files_vf,
     _collect_source_files,
     _detect_accounting_model,
     _FileScanResult,
     _latest_round_data_vars,
+    _RsValueFlowResult,
     _scan_approval_exposure,
     _scan_file,
     _scan_permit2_usage,
@@ -3541,3 +3544,127 @@ contract Router {
                     if e.kind == "approve-permit2"]
     assert len(bare_entries) == 1
     assert bare_entries[0].amount == "type(uint256).max"
+
+
+def test_value_entry_points_reach_an_artifact(tmp_path):
+    # `_scan_file` filled `value_functions` and counted `low_level_calls`, but
+    # no EVM builder read either field, so a vault exposing deposit/withdraw/
+    # redeem/harvest emitted no "where does value enter and leave" signal at
+    # all — the Phase-2/Phase-4 lanes that consume the entry/exit surface got
+    # nothing, while the Soroban branch surfaced its own value_functions.
+    # (#3211)
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "Vault.sol").write_text(
+        """
+pragma solidity ^0.8.0;
+
+contract Vault {
+    function deposit(uint256 amount) external {
+        IERC20(asset).safeTransferFrom(msg.sender, address(this), amount);
+    }
+
+    function withdraw(uint256 shares) external {
+        (bool ok, ) = msg.sender.call{value: shares}("");
+        require(ok);
+    }
+
+    function harvest() external {
+        strategy.delegatecall(abi.encodeWithSignature("harvest()"));
+    }
+}
+"""
+    )
+
+    out = tmp_path / "audit-output"
+    run_value_flow_scan(
+        tmp_path,
+        scope={},
+        fingerprint={},
+        environment={},
+        output_dir=out,
+        skip_tools=True,
+    )
+
+    summary = (out / "raw" / "evm-value-entry-points.txt").read_text()
+    assert "deposit (src/Vault.sol)" in summary
+    assert "withdraw (src/Vault.sol)" in summary
+    assert "harvest (src/Vault.sol)" in summary
+    # Two low-level call sites: the `call{value:}` payout and the delegatecall.
+    assert "Low-level call sites: 2" in summary
+
+
+def test_build_value_entry_points_dedupes_across_files():
+    # The aggregator must not report the same `fn (file)` twice when a contract
+    # declares an overload of a value-moving function. (#3211)
+    a = _FileScanResult(path="src/A.sol", value_functions=["deposit", "withdraw"])
+    b = _FileScanResult(path="src/B.sol", value_functions=["deposit"])
+    assert _build_value_entry_points([a, b, a]) == [
+        "deposit (src/A.sol)",
+        "withdraw (src/A.sol)",
+        "deposit (src/B.sol)",
+    ]
+
+
+def _reverse_rglob(monkeypatch):
+    """Force `rglob` to yield reverse-sorted order.
+
+    `os.scandir` order is not guaranteed on ext4/overlayfs, but on any one test
+    box it usually *is* sorted — so the collectors have to be exercised against
+    a hostile walk order for the determinism guarantee to mean anything.
+    """
+    from pathlib import Path
+
+    real_rglob = Path.rglob
+    monkeypatch.setattr(
+        Path, "rglob", lambda self, pat: iter(sorted(real_rglob(self, pat), reverse=True))
+    )
+
+
+def test_collect_source_files_is_sorted(tmp_path, monkeypatch):
+    # `_collect_source_files` returned `rglob` order, i.e. `os.scandir` order,
+    # which ext4/overlayfs do not guarantee. Because every aggregator truncates
+    # ([:200]/[:100]/[:50]/[:30]/[:20]), the same commit kept a different tail
+    # of approvalExposure / roundingStrategy.sensitivePaths after a re-clone,
+    # and the Phase-9 re-audit diff reported that churn as findings that had
+    # appeared or disappeared. (#3213)
+    src = tmp_path / "src"
+    src.mkdir()
+    for name in ("Zeta.sol", "Alpha.sol", "Mid.sol"):
+        (src / name).write_text("contract C {}\n")
+    (src / "nested").mkdir()
+    (src / "nested" / "Beta.sol").write_text("contract D {}\n")
+
+    _reverse_rglob(monkeypatch)
+    collected = _collect_source_files(tmp_path)
+    assert collected == sorted(collected)
+    # Path order, so the nested `src/nested/Beta.sol` sorts after `src/Zeta.sol`.
+    assert [f.name for f in collected] == ["Alpha.sol", "Mid.sol", "Zeta.sol", "Beta.sol"]
+
+
+def test_collect_rs_source_files_vf_is_sorted(tmp_path, monkeypatch):
+    # Same filesystem-order determinism defect on the Soroban collector, whose
+    # aggregators cap too (`sensitivePaths[:20]`). (#3213)
+    src = tmp_path / "src"
+    src.mkdir()
+    for name in ("zeta.rs", "alpha.rs", "mid.rs"):
+        (src / name).write_text("pub fn f() {}\n")
+
+    _reverse_rglob(monkeypatch)
+    collected = _collect_rs_source_files_vf(tmp_path)
+    assert collected == sorted(collected)
+    assert [f.name for f in collected] == ["alpha.rs", "mid.rs", "zeta.rs"]
+
+
+def test_scan_accumulators_carry_mutable_builder_marker():
+    # AGENTS.md requires a genuinely-mutable accumulator to carry a
+    # `# mutable builder: <why>` marker so a reader can tell an intentional
+    # builder from a value object that was never migrated to
+    # frozen/slots — neither per-file accumulator here had one. (#3258)
+    import inspect
+
+    for cls in (_FileScanResult, _RsValueFlowResult):
+        decorator_line = inspect.getsource(cls).splitlines()[0]
+        assert "# mutable builder:" in decorator_line, cls.__name__
+        # Still a plain (mutable) dataclass — the marker documents that choice.
+        assert not cls.__dataclass_params__.frozen

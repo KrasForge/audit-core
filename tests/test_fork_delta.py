@@ -10,6 +10,9 @@ the two provenances are distinguishable.
 
 from __future__ import annotations
 
+from dataclasses import replace
+from pathlib import Path
+
 import pytest
 
 from audit_core.keccak import function_selector
@@ -28,14 +31,18 @@ from audit_core.phases.p1_fingerprinting.fork_delta import (
     declares_implementation,
     diff_sources,
     extract_selectors,
+    fork_base_index,
+    gather_sources,
     identify_forks,
     load_fork_bases,
     match_contract,
     rank_hunks,
+    review_order,
     risk_tags,
     run_fork_delta,
     score_hunk,
 )
+from audit_core.phases.p1_fingerprinting.similarity_fingerprint import source_hash
 
 
 def test_pure_removal_uses_fork_side_line_number():
@@ -500,3 +507,115 @@ def test_fork_delta_value_objects_are_frozen_and_slotted(cls):
     # were registered in no guard, allocating a __dict__ per hunk. (#3054)
     assert cls.__dataclass_params__.frozen, f"{cls.__name__} must be frozen"
     assert "__slots__" in vars(cls), f"{cls.__name__} must use slots=True"
+
+
+# -- #3060: a removal at end-of-file must anchor inside the fork file ---------
+
+
+def test_end_of_file_removal_is_anchored_to_a_real_fork_line():
+    # A deletion that runs to end-of-file has no "line that now follows", so the
+    # hunk was anchored at j1 + 1 — one past the last fork line. A fork that
+    # drops a base's trailing functions (a real "removed surface" delta) then
+    # emitted a locator an editor/CI annotation jumps nowhere to. (#3060)
+    fork = "a\nb\n"
+    hunks = diff_sources("a\nb\nc\nd\n", fork, "f.sol")
+
+    removed = [h for h in hunks if h.kind == "removed"]
+    assert len(removed) == 1
+    hunk = removed[0]
+
+    fork_lines = len(fork.splitlines())
+    assert hunk.start_line <= fork_lines and hunk.end_line <= fork_lines
+    assert hunk.start_line == hunk.end_line == 2
+    assert review_order(rank_hunks([hunk])) == ["f.sol:2-2"]
+
+
+def test_removal_of_the_whole_file_still_anchors_at_line_one():
+    # Degenerate end-of-file removal: an empty fork side has no line at all, so
+    # the clamp must not produce line 0 (or a negative). (#3060)
+    hunks = diff_sources("a\nb\n", "", "f.sol")
+    assert [(h.kind, h.start_line, h.end_line) for h in hunks] == [("removed", 1, 1)]
+
+
+# -- #3059: the exact-source-hash fast path must actually be reachable -------
+
+
+def test_vendored_base_carries_the_hash_of_its_snapshot():
+    # Every shipped descriptor spells ``sourceHash: ""``, so match_contract's
+    # documented "an exact normalised-source-hash match wins outright" branch
+    # could never fire — while every source file was hashed to feed it. The
+    # hash is now derived from the vendored snapshot at load time. (#3059)
+    uni = fork_base_index()["uniswap-v2-core@1.0.0"]
+    erc20 = next(c for c in uni.contracts if c.name == "UniswapV2ERC20")
+    snapshot = base_source("uniswap-v2-core", "1.0.0", "UniswapV2ERC20")
+    assert snapshot is not None
+    assert erc20.source_hash == source_hash(snapshot) != ""
+
+
+def test_exact_source_hash_wins_without_any_selector_coverage():
+    # The fast path is what makes an unmodified copy an outright confidence-1.0
+    # identification rather than a coverage score that a coincidental tie can
+    # beat. Passing no selectors isolates it: before the base carried a hash
+    # this returned None. (#3059)
+    snapshot = base_source("uniswap-v2-core", "1.0.0", "UniswapV2ERC20")
+    m = match_contract("Token", (), source_hash(snapshot))
+    assert m is not None
+    assert (m.fork_base, m.version, m.base_contract) == (
+        "uniswap-v2-core", "1.0.0", "UniswapV2ERC20",
+    )
+    assert m.confidence == 1.0 and m.alternatives == ()
+
+
+def test_unmodified_copy_is_identified_by_hash_not_coverage():
+    # End to end: a byte-for-byte copy of the vendored base is identified at
+    # confidence 1.0 with no ambiguity and no hunks. (#3059)
+    snapshot = base_source("uniswap-v2-core", "1.0.0", "UniswapV2ERC20")
+    art = run_fork_delta([("src/Token.sol", snapshot)])
+    entry = art["forks"][0]
+    assert entry["confidence"] == 1.0
+    assert entry["alternativeBases"] == []
+    assert entry["changedHunks"] == [] and art["reviewOrder"] == []
+
+
+def test_files_are_not_hashed_when_no_base_can_be_hash_matched(monkeypatch):
+    # The other half of the same defect: hashing every .sol file is only worth
+    # paying for when some base carries a hash to compare against. (#3059)
+    import audit_core.phases.p1_fingerprinting.fork_delta as fd
+
+    hashless = tuple(
+        replace(b, contracts=tuple(replace(c, source_hash="") for c in b.contracts))
+        for b in load_fork_bases()
+    )
+    monkeypatch.setattr(fd, "load_fork_bases", lambda: hashless)
+    monkeypatch.setattr(
+        fd, "source_hash", lambda _t: pytest.fail("hashed with no hashable base"),
+    )
+    assert fd._target_hash("contract A { function f() public {} }") == ""
+
+
+# -- #3244: gather_sources must degrade, not raise, on a relative_to failure --
+
+
+def test_gather_sources_survives_a_relative_to_failure(tmp_path, monkeypatch):
+    # The ValueError fallback recomputed ``p.relative_to(repo)`` four lines
+    # later under a handler that catches only OSError, so the very failure it
+    # defends against escaped and aborted gather_sources — the shared source
+    # enumerator for the later phases — instead of degrading. (#3244)
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "A.sol").write_text("contract A { function f() public {} }\n")
+
+    real_relative_to = Path.relative_to
+
+    def refusing(self, *other, **kwargs):
+        if self.suffix == ".sol":
+            raise ValueError(f"{self} is not in the subpath of {other}")
+        return real_relative_to(self, *other, **kwargs)
+
+    monkeypatch.setattr(Path, "relative_to", refusing)
+
+    out = gather_sources(repo)
+    assert len(out) == 1
+    path, text = out[0]
+    assert path.endswith("A.sol")
+    assert text == "contract A { function f() public {} }\n"

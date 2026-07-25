@@ -14,6 +14,7 @@ with a reason.  Every dismissal must have a documented reason.
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 
@@ -25,6 +26,7 @@ from audit_core.models import (
     SuspiciousItem,
     Triage,
 )
+from audit_core.phase_inputs import phase_output_dir
 from audit_core.phases.p3_automated_triage.triage_output import (
     _as_list,
     _coerce_fields,
@@ -162,6 +164,29 @@ _INFORMATIONAL_SEVERITIES = ("informational", "info", "optimization", "gas")
 
 
 # ── context extractors ────────────────────────────────────────────────────
+
+
+def _read_sibling(output_dir: Path | None, phase_dir: str, filename: str) -> dict | None:
+    """Best-effort read of an upstream artefact from the audit-output tree.
+
+    ``environment`` and ``scope`` have been declared parameters since #2731 /
+    #2718, but no entrypoint passes them — so in a real pipeline run
+    ``chainChecks`` and ``framework`` were still resolved from fingerprint.json
+    alone, which carries neither, and every chain/framework probe kept returning
+    its default. Resolve them from the tree this phase is already writing into so
+    the signals are live no matter who calls; an explicitly passed artefact still
+    wins. Declaring them in ``phase_inputs`` and wiring both entrypoints is the
+    canonical fix — see SHARED-EDITS. A missing, unreadable or non-dict artefact
+    degrades to "no signal", never a raise. (#3223)
+    """
+    if output_dir is None:
+        return None
+    path = phase_output_dir(output_dir, phase_dir) / filename
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig", errors="replace"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
 
 
 def _chain_checks(fingerprint: dict, environment: dict | None = None) -> dict:
@@ -691,6 +716,17 @@ def run_fp_classification(
     Returns an enriched :class:`Triage`.
     """
     _log("starting false positive classification")
+
+    # Optional in the signature but not optional in effect: no caller passes
+    # them, so the chain/framework probes were reading an artefact that carries
+    # neither key and always fell back to their defaults. Fill them in from the
+    # audit-output tree when the caller left them out. (#3223)
+    if environment is None:
+        environment = _read_sibling(
+            output_dir, "p1_fingerprinting", "environment.json",
+        )
+    if scope is None:
+        scope = _read_sibling(output_dir, "p0_scoping", "scope.json")
 
     context = extract_context(
         fingerprint, actors, environment=environment, scope=scope,

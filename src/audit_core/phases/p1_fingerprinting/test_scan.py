@@ -885,15 +885,63 @@ _RS_CFG_TEST = re.compile(r"#\[cfg\(test\)\]")
 # test of this lane. (#2953)
 _RS_PROPTEST = re.compile(r"\bproptest\s*!|#\[proptest\]")
 
+# Matched against a test's *name* reduced to whitespace-joined word tokens (see
+# `_match_rs_categories`), never against whole-file text, and every token is
+# `\b`-anchored — the Rust twin of the Solidity fix in #3169. The old
+# boundary-free alternations searched the whole file, and the Rust lane reads
+# source files that merely *contain* a `#[cfg(test)]` module, so the contract
+# body decided the categories: bare `unwrap` made "panic" fire on essentially
+# every Rust file (one `.unwrap()` anywhere), and bare `auth` fired on the word
+# "author" in a header comment. `categoriesTested` then told the auditor that
+# panic behaviour and authorization are already covered when no such test
+# exists, which suppresses those review lanes. `#[should_panic]` is kept as
+# evidence for "panic" because it is a structural test attribute, not an
+# incidental identifier. (#3186)
 _RS_CATEGORY_PATTERNS: dict[str, re.Pattern] = {
-    "overflow": re.compile(r"(overflow|underflow|wrapping|saturating)", re.IGNORECASE),
-    "auth": re.compile(r"(require_auth|auth|unauthorized|forbidden)", re.IGNORECASE),
-    "reentrancy": re.compile(r"(reentrancy|reentrant)", re.IGNORECASE),
-    "rounding": re.compile(r"(rounding|precision|truncat)", re.IGNORECASE),
-    "upgrade": re.compile(r"(upgrade|wasm_update|update_current_contract)", re.IGNORECASE),
-    "panic": re.compile(r"(panic|should_panic|unwrap)", re.IGNORECASE),
-    "cross-contract": re.compile(r"(invoke_contract|cross[_-]contract|inter[_-]contract)", re.IGNORECASE),
+    "overflow": re.compile(
+        r"\b(?:(?:over|under)flows?|wrapping|saturating)\b", re.IGNORECASE
+    ),
+    "auth": re.compile(
+        r"\b(?:auth|authori[sz]\w*|unauthori[sz]\w*|forbidden)\b", re.IGNORECASE
+    ),
+    "reentrancy": re.compile(r"\breentran(?:cy|t)\b", re.IGNORECASE),
+    "rounding": re.compile(
+        r"\b(?:rounding|precision|dust|truncat(?:e|ed|es|ion))\b", re.IGNORECASE
+    ),
+    "upgrade": re.compile(
+        r"\b(?:upgrade(?:s|d|able|ability)?|wasm update|"
+        r"update current contract)\b",
+        re.IGNORECASE,
+    ),
+    "panic": re.compile(r"\bpanic(?:s|ked|king)?\b", re.IGNORECASE),
+    "cross-contract": re.compile(
+        r"\b(?:invoke contract|cross contract|inter contract)\b", re.IGNORECASE
+    ),
 }
+
+
+def _match_rs_categories(
+    test_names: list[str], *, should_panic_count: int = 0
+) -> list[str]:
+    """Security categories a Rust suite actually *tests*, from its test names.
+
+    Mirrors `_match_categories` for the Solidity lane: each name is reduced to
+    its ordered word tokens and joined with spaces, so `test_requires_auth` and
+    `prop_deposit_never_overflows` are both matched by the same `\\b`-anchored
+    patterns, while an identifier in the surrounding contract body no longer
+    claims a category. A `#[should_panic]` test is a direct assertion about
+    panic behaviour, so it still contributes "panic" on its own. (#3186)
+    """
+    cats: list[str] = []
+    if test_names:
+        haystack = "\n".join(" ".join(_camel_tokens(n)) for n in test_names)
+        cats = [
+            cat for cat, pat in _RS_CATEGORY_PATTERNS.items()
+            if pat.search(haystack)
+        ]
+    if should_panic_count and "panic" not in cats:
+        cats.append("panic")
+    return cats
 
 
 @dataclass
@@ -918,10 +966,9 @@ def _scan_rs_test_file(fpath: Path, rel: str) -> _RsTestFileScan:
     should_panics = len(_RS_SHOULD_PANIC.findall(content))
     has_proptest = bool(_RS_PROPTEST.search(content))
 
-    categories: list[str] = []
-    for cat, pat in _RS_CATEGORY_PATTERNS.items():
-        if pat.search(content):
-            categories.append(cat)
+    categories = _match_rs_categories(
+        test_names, should_panic_count=should_panics
+    )
 
     return _RsTestFileScan(
         path=rel,

@@ -15,6 +15,14 @@ when a real, compiling assertion exists; everything else is a ranked descriptive
 fuzzing target. That closes the loop with ``gen_invariants`` (which can read the
 machine-checkable expressions straight into a runnable suite) instead of leaving
 a review-me stub.
+
+A sound analysis can also *hand over* invariants it established: reachable-state
+samples go through the F3 relational synthesizer
+(``logic/absint/invariant_synth``) and any already-proven seed from another sound
+pass folds in beside the Datalog candidates, each citing the analysis that
+produced it. Before #3079 the synthesizer had no production caller at all, so the
+documented "synthesized invariants seed derive_invariants" path did not exist and
+a run silently used the syntactic path alone.
 """
 
 from __future__ import annotations
@@ -24,6 +32,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from audit_core.logic import Datalog
+from audit_core.logic.absint.invariant_synth import synthesized_seeds
 from audit_core.logic.datalog import Const
 from audit_core.logic.provenance import leaf_facts
 from audit_core.logic.rules import load as load_ruleset
@@ -214,15 +223,77 @@ def _expression_for(
     return "", _DESCRIPTIONS.get(template_id, template_id), False
 
 
+# A sound-analysis seed carries no taxonomy weight — the severities in the ruleset
+# are the taxonomy's, and a synthesized relation has none — so seeds rank after the
+# derived templates instead of being handed an invented weight. (#3079)
+_SEED_SEVERITY = 0
+
+
+def _seeded_invariants(seeds: list[dict]) -> list[DerivedInvariant]:
+    """Sound-analysis seeds as candidates, each citing the pass that produced it.
+
+    A seed is the ``{"invariant", "kind", "source"}`` dict the F3 synthesizer (and
+    the model-check miner) emit. Its predicate is over analysis variables, not
+    Solidity, so a seed is never ``machineCheckable``: it is a ranked
+    fuzzing/review target and ``gen_invariants`` keeps compiling only vetted
+    expressions. Provenance travels in ``preconditions`` — rendered like a ground
+    fact, ``invariant-synthesis("fees + totalAssets == 100")`` — so a seeded
+    invariant can never be read as a taxonomy-derived one. (#3079)
+    """
+    out: list[DerivedInvariant] = []
+    counts: dict[str, int] = {}
+    for seed in sorted(seeds, key=lambda s: (str(s.get("kind") or ""),
+                                             str(s.get("invariant") or ""))):
+        predicate = str(seed.get("invariant") or "").strip()
+        if not predicate:
+            continue  # a seed with no predicate asserts nothing — drop it
+        kind = str(seed.get("kind") or "").strip() or "invariant"
+        source = str(seed.get("source") or "").strip() or "sound-analysis"
+        counts[kind] = counts.get(kind, 0) + 1
+        out.append(DerivedInvariant(
+            id=f"synthesized_{kind}_{counts[kind]}",
+            contract=str(seed.get("contract") or ""),
+            family=f"synthesized-{kind}",
+            severity=_SEED_SEVERITY,
+            expression="",
+            machineCheckable=False,
+            description=predicate,
+            preconditions=[f'{source}("{predicate}")'],
+        ))
+    return out
+
+
 def run_invariant_derivation(
     repo: Path,
     sources: list[tuple[str, str]],
     fingerprint: dict | None = None,
     value_flow: dict | None = None,
     ruleset_text: str | None = None,
+    *,
+    state_samples: list[dict] | None = None,
+    ordered_samples: bool = False,
+    seeds: list[dict] | None = None,
 ) -> InvariantDerivation:
-    """Derive ranked candidate invariants + harness skeletons for a target."""
+    """Derive ranked candidate invariants + harness skeletons for a target.
+
+    *state_samples* are reachable-state samples (one ``variable -> value`` dict per
+    state) handed to the F3 relational synthesizer, whose conservation / ordering /
+    bound relations fold in beside the Datalog candidates; *ordered_samples* treats
+    them as a step sequence so monotonicity is mined too. *seeds* takes invariants
+    another sound pass already established, in the same seed shape. Supplying
+    samples is recorded in ``factSources`` even when nothing is synthesized —
+    "the synthesizer ran and found nothing" must not read like it never ran. (#3079)
+    """
     facts, sources_used, contracts = extract_facts(sources, fingerprint, value_flow)
+    synthesized = synthesized_seeds(state_samples, ordered=ordered_samples) \
+        if state_samples else []
+    if state_samples:
+        sources_used.append("invariant-synthesis")
+    for seed in seeds or []:
+        tag = str(seed.get("source") or "").strip() or "sound-analysis"
+        if tag not in sources_used:
+            sources_used.append(tag)
+    seeded = _seeded_invariants(synthesized + list(seeds or []))
     # `extract_facts` skips test/mock/script paths, but this map was built over
     # ALL sources — so `test/mocks/Vault.sol` shadowed `src/Vault.sol` (the later
     # entry wins) and a derived invariant's expression was bound against the
@@ -239,10 +310,21 @@ def run_invariant_derivation(
         source_by_contract.setdefault(name, text)
 
     if not facts:
+        if not seeded:
+            return InvariantDerivation(
+                status="no-target", rulesetVersion=RULESET_VERSION,
+                factSources=sources_used, contractsAnalyzed=contracts,
+                notes="no protocol-typed contracts found to derive invariants for")
+        # The rules found no protocol-typed contract, but a sound pass handed over
+        # invariants — dropping them would discard an established result because the
+        # *syntactic* classifier came up empty. Emit them, and say in the notes that
+        # nothing here is taxonomy-derived. (#3079)
         return InvariantDerivation(
-            status="no-target", rulesetVersion=RULESET_VERSION,
+            status="run", rulesetVersion=RULESET_VERSION,
             factSources=sources_used, contractsAnalyzed=contracts,
-            notes="no protocol-typed contracts found to derive invariants for")
+            candidateInvariants=seeded, descriptiveCount=len(seeded),
+            notes=("no protocol-typed contracts found; the candidates are "
+                   "sound-analysis seeds, not taxonomy-derived"))
 
     engine = Datalog().add_rules(ruleset_text or load_ruleset(RULESET))
     for pred, args in facts:
@@ -262,6 +344,9 @@ def run_invariant_derivation(
             preconditions=leaf_facts(proof),
         ))
     # Rank: highest severity first, then family, contract, id — deterministic.
+    # The sound-analysis seeds rank in the same order (severity 0 → after the
+    # taxonomy templates), so one ranked queue covers both origins. (#3079)
+    invariants.extend(seeded)
     invariants.sort(key=lambda i: (-i.severity, i.family, i.contract, i.id))
 
     harnesses = [

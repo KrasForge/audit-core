@@ -860,3 +860,206 @@ class TestRawFilenameSanitisation:
         assert fps[0].sourcifyMatch == ""
         assert "not queried" in fps[0].notes
         assert fps[1].sourcifyMatch == "perfect"
+
+
+# ── #3069: the solc-0.4.x bzzr0 Swarm footer must decode ──────────────────
+
+# map(2): {"solc": bytes(0,4,24), "bzzr0": bytes(32)} — the canonical footer of
+# a contract compiled with solc 0.4.24.  footer len = 0x0032 (50 bytes).
+BYTECODE_BZZR0 = (
+    "60800000000000000000000000000000000000000000"
+    "a264736f6c634300041865627a7a72305820"
+    "abababababababababababababababababababababababababababababababab"
+    "0032"
+)
+
+
+class TestBzzr0Footer:
+    def test_decode_bzzr0(self):
+        # bzzr0 was not in the recognised key set, so it fell into the generic
+        # skip branch: a legacy 0.4.x contract — whose Swarm hash is the only
+        # metadata it carries — decoded to an entirely empty CborMetadata, i.e.
+        # no compiler *and* no metadata hash, which reads downstream as
+        # "metadata stripped / unverifiable deployment". (#3069)
+        cbor = decode_cbor_metadata(BYTECODE_BZZR0)
+        assert cbor.solcVersion == "0.4.24"
+        assert cbor.bzzr1Hash == "ab" * 32
+        assert cbor.ipfsHash == ""
+
+    def test_decode_bzzr0_only_footer(self):
+        # The 0.4.x footer where the Swarm hash is the *whole* map: before the
+        # fix this decoded to CborMetadata(), i.e. no compiler and no metadata
+        # hash for a contract whose metadata is present and parseable. (#3069)
+        body = "60806040" * 8
+        footer = "a165627a7a72305820" + "ab" * 32
+        cbor = decode_cbor_metadata(body + footer + "0029")
+        assert cbor.bzzr1Hash == "ab" * 32
+
+    def test_decode_bzzr0_with_0x_prefix(self):
+        # Same framing path as the other footers. (#3069)
+        cbor = decode_cbor_metadata("0x" + BYTECODE_BZZR0)
+        assert cbor.solcVersion == "0.4.24"
+
+    def test_bzzr1_still_reported_as_bzzr1(self):
+        # Both Swarm variants share CborMetadata's one hash slot, so the key
+        # they came from must be carried separately — a bzzr1 footer must not
+        # start being labelled bzzr0. (#3069)
+        cbor, key = mfmod._decode_cbor_metadata_typed(BYTECODE_BZZR1)
+        assert key == "bzzr1"
+        assert cbor.bzzr1Hash != ""
+
+    def test_no_swarm_hash_reports_no_key(self):
+        # An ipfs-only footer carries no Swarm key at all. (#3069)
+        _, key = mfmod._decode_cbor_metadata_typed(BYTECODE_IPFS)
+        assert key == ""
+
+    def test_metadata_hash_type_is_bzzr0_not_bzzr1(self, tmp_path, monkeypatch):
+        # The recovered hash must be labelled with the key that produced it: a
+        # 0.4.x deployment reported as "bzzr1" would send an auditor comparing
+        # it against the wrong published-metadata scheme. (#3069)
+        monkeypatch.setattr(mfmod, "which", lambda tool: tool == "cast")
+        monkeypatch.setattr(
+            mfmod, "_fetch_bytecode_cast", lambda a, r, p: BYTECODE_BZZR0
+        )
+        scope = {
+            "chains": [
+                {
+                    "chainId": 1,
+                    "rpcUrl": "https://eth.example",
+                    "addresses": {"vault": VALID_ADDRESS},
+                }
+            ]
+        }
+        fps = run_metadata_fingerprint(tmp_path, scope=scope, environment={})
+        assert len(fps) == 1
+        assert fps[0].compilerVersion == "0.4.24"
+        assert fps[0].metadataHash == "ab" * 32
+        assert fps[0].metadataHashType == "bzzr0"
+
+
+# ── #3070: a contract whose name contains "debug" is still in scope ────────
+
+
+class TestDebugNamedArtifacts:
+    def test_contract_named_debug_is_not_dropped(self, tmp_path):
+        # The discovery filter substring-tested the whole filename for "debug",
+        # so a real in-scope contract (DebugToken.sol, Debuggable.sol) was
+        # excluded from metadataFingerprints[] — hiding exactly the
+        # compiler-version / optimizer divergence Phase 1.3.1 exists to
+        # surface. Only the ".dbg." sidecar may be skipped. (#3070)
+        for name in ("DebugToken", "Debuggable", "SafeDebug", "Vault"):
+            d = tmp_path / "out" / f"{name}.sol"
+            d.mkdir(parents=True)
+            (d / f"{name}.json").touch()
+        (tmp_path / "out" / "Vault.sol" / "Vault.dbg.json").touch()
+
+        names = [a.name for a in _find_foundry_artifacts(tmp_path)]
+        assert names == [
+            "DebugToken.json",
+            "Debuggable.json",
+            "SafeDebug.json",
+            "Vault.json",
+        ]
+
+    def test_debug_named_contract_reaches_the_fingerprints(self, tmp_path):
+        # End-to-end: the dropped artifact never reached the inventory. (#3070)
+        meta = {
+            "compiler": {"version": "0.8.20"},
+            "language": "Solidity",
+            "settings": {"evmVersion": "paris"},
+        }
+        _make_foundry_artifact(tmp_path, "DebugToken", meta)
+        fps = run_metadata_fingerprint(
+            tmp_path, scope={}, environment={}, skip_tools=True
+        )
+        assert [fp.notes for fp in fps] == ["out/DebugToken.sol/DebugToken.json"]
+
+
+# ── #3071: a malformed scope.json chains entry must not kill the phase ─────
+
+
+class TestMalformedChainEntries:
+    def test_extract_addresses_skips_non_dict_chain(self):
+        # scope.json is hand-editable and /scope accepts partial input, so a
+        # chains entry can be a bare address string or null; `chain.get(...)`
+        # raised AttributeError instead of skipping it. (#3071)
+        scope = {"chains": ["0xdeadbeef", None, 42]}
+        assert _extract_addresses(scope) == []
+
+    def test_extract_addresses_keeps_the_well_formed_chains(self):
+        # A single malformed sibling must not cost the valid entries. (#3071)
+        scope = {
+            "chains": [
+                "0xdeadbeef",
+                {"chainId": 1, "rpcUrl": "https://eth.example",
+                 "addresses": {"vault": VALID_ADDRESS}},
+            ]
+        }
+        entries = _extract_addresses(scope)
+        assert [e["address"] for e in entries] == [VALID_ADDRESS]
+
+    def test_null_chains_degrades(self):
+        # An explicit null chains is not covered by get()'s default. (#3071)
+        assert _extract_addresses({"chains": None}) == []
+
+    def test_phase_still_parses_local_artifacts(self, tmp_path):
+        # The AttributeError propagated out of run_metadata_fingerprint, so a
+        # single bad scope entry aborted Phase 1.3.1 before the local
+        # build-artifact parsing — which does not depend on scope at all —
+        # could run. (#3071)
+        meta = {
+            "compiler": {"version": "0.8.20"},
+            "language": "Solidity",
+            "settings": {"evmVersion": "paris"},
+        }
+        _make_foundry_artifact(tmp_path, "Vault", meta)
+        fps = run_metadata_fingerprint(
+            tmp_path,
+            scope={"chains": ["0xdeadbeef"]},
+            environment={},
+            skip_tools=True,
+        )
+        assert [fp.compilerVersion for fp in fps] == ["0.8.20"]
+
+
+# ── #3246: each fingerprint owns its Optimizer ────────────────────────────
+
+
+class TestOptimizerNotShared:
+    def test_optimizer_is_per_fingerprint(self, tmp_path):
+        # One Optimizer instance was built per build-info file and handed to
+        # every fingerprint from it, so all contracts of a compilation unit
+        # aliased one mutable value object: a later per-contract normalisation
+        # (fp.optimizer.runs = 0) silently rewrote the optimizer settings
+        # reported for contracts it never touched. (#3246)
+        data = {
+            "solcVersion": "0.8.20",
+            "input": {
+                "settings": {
+                    "evmVersion": "paris",
+                    "optimizer": {"enabled": True, "runs": 200},
+                }
+            },
+            "output": {
+                "contracts": {"a.sol": {"A": {}}, "b.sol": {"B": {}}},
+            },
+        }
+        path = _make_hardhat_build_info(tmp_path, "shared", data)
+        fps = parse_hardhat_build_info(path)
+        assert len(fps) == 2
+        assert fps[0].optimizer is not fps[1].optimizer
+        fps[0].optimizer.runs = 1
+        assert fps[1].optimizer.runs == 200
+
+    def test_fallback_entry_owns_its_optimizer(self, tmp_path):
+        # The no-output-contracts fallback shared the same instance. (#3246)
+        data = {
+            "solcVersion": "0.8.20",
+            "input": {"settings": {"optimizer": {"enabled": True, "runs": 999}}},
+        }
+        path = _make_hardhat_build_info(tmp_path, "nooutput", data)
+        fps = parse_hardhat_build_info(path)
+        assert len(fps) == 1
+        assert fps[0].optimizer.runs == 999
+        fps[0].optimizer.runs = 0
+        assert parse_hardhat_build_info(path)[0].optimizer.runs == 999

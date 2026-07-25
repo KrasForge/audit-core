@@ -7,6 +7,7 @@ from audit_core.phases.p1_fingerprinting.integration_version_packs import (
     detect_integrations,
     run_integration_packs_scan,
     scan_integration_hazards,
+    scan_integrations_and_hazards,
 )
 from audit_core.phases.p2_threat_modeling.environment_audit import (
     _classify_temporal,
@@ -547,3 +548,106 @@ class TestTruncationOrdering:
         assert [f for r, f, _, _ in forward if r == "critical"] == [
             "src/A.sol", "src/B.sol", "src/C.sol",
         ]
+
+
+AAVE_V2_PLUS_V3_ADAPTER_SOL = """\
+pragma solidity ^0.8.0;
+import {ILendingPool} from "@aave/protocol-v2/contracts/ILendingPool.sol";
+import {IPoolAddressesProvider} from "@aave/core-v3/contracts/IPoolAddressesProvider.sol";
+contract MigrationAdapter {
+    function executeOperation(address a, uint256 amt, uint256 fee, address initiator, bytes calldata p)
+        external returns (bool) {
+        return true; // no msg.sender / initiator validation
+    }
+}
+"""
+
+
+class TestMalformedScopeDegrades:
+    def test_null_scope_entry_does_not_abort_the_phase(self, tmp_path):
+        # A hand-written / partially-filled scope.json — `{"outOfScope": [null]}`,
+        # which the CLI happily loads — put a non-str into `startswith` and the
+        # whole phase died with `TypeError: startswith first arg must be str`, so
+        # no integration-hazards.json was written at all. Malformed scope input
+        # must degrade (ignore the junk entry), never raise. (#3066)
+        (tmp_path / "src").mkdir()
+        (tmp_path / "src" / "B.sol").write_text(AAVE_FLASHLOAN_SOL)
+        result = run_integration_packs_scan(
+            tmp_path, {"inScope": ["src/", None], "outOfScope": [None, 7]},
+        )
+        assert result["summary"]["total"] >= 1
+
+    def test_explicit_null_scope_keys_do_not_abort_the_phase(self, tmp_path):
+        # Same shape one level up: `{"inScope": null, "outOfScope": null}` is a
+        # present key, not an absent one, so a `get(k, [])` default would still
+        # iterate None. (#3066)
+        (tmp_path / "src").mkdir()
+        (tmp_path / "src" / "B.sol").write_text(AAVE_FLASHLOAN_SOL)
+        result = run_integration_packs_scan(
+            tmp_path, {"inScope": None, "outOfScope": None},
+        )
+        assert result["summary"]["total"] >= 1
+
+
+class TestSameProtocolVersionDedup:
+    def test_aave_v2_and_v3_do_not_double_report_one_callsite(self, tmp_path):
+        # The dedup key carried the pack VERSION, so a migration adapter that
+        # imports both `ILendingPool` (v2) and `IPoolAddressesProvider` (v3)
+        # emitted the identical `executeOperation` critical twice at the same
+        # file:line — `summary.total`/`critical` said 2 and the report listed the
+        # same bug twice, which reads to an auditor as two distinct findings.
+        # (#3067)
+        (tmp_path / "src").mkdir()
+        (tmp_path / "src" / "M.sol").write_text(AAVE_V2_PLUS_V3_ADAPTER_SOL)
+        result = run_integration_packs_scan(tmp_path, {})
+        assert result["summary"]["total"] == 1
+        assert result["summary"]["critical"] == 1
+        (hazard,) = result["integrationHazards"]
+        assert hazard["protocol"] == "aave"
+        # The one hazard names both candidate versions — which pack this
+        # callsite belongs to is not decidable from the source. (#3067)
+        assert hazard["version"] == "v2/v3"
+
+    def test_distinct_hazards_at_one_line_are_still_separate(self, tmp_path):
+        # The collapse must only merge packs whose hazard text is identical; two
+        # genuinely different hazards must not fold into one. (#3067)
+        (tmp_path / "src").mkdir()
+        (tmp_path / "src" / "P.sol").write_text(UNIV3_UNGUARDED_SOL)
+        hz = scan_integration_hazards(tmp_path, {})
+        assert len({h.hazard for h in hz}) == len(hz)
+
+
+class TestDetectedIntegrationsSurvive:
+    def test_guarded_integration_still_reported_as_composed_with(self, tmp_path):
+        # `summary.protocols` was derived from the hazard list, so a contract
+        # that reads Uniswap-v3 prices *correctly* via `pool.observe(...)` — no
+        # slot0, no callback — produced `protocols == []`, i.e. the artifact
+        # stated the target composes with nothing, while `detect_integrations`
+        # on the same source returns [("uniswap", "v3")]. Downstream
+        # composability/threat-model consumers saw no Uniswap dependency at
+        # all. (#3068)
+        (tmp_path / "src").mkdir()
+        (tmp_path / "src" / "P.sol").write_text(UNIV3_GUARDED_SOL)
+        summary = run_integration_packs_scan(tmp_path, {})["summary"]
+        assert summary["total"] == 0
+        assert summary["protocols"] == ["uniswap-v3"]
+        # The narrower "produced a hazard" view stays available separately, so
+        # neither question needs the other's answer. (#3068)
+        assert summary["hazardProtocols"] == []
+
+    def test_scan_returns_integrations_alongside_hazards(self, tmp_path):
+        # The pack set that decides applicability *is* the detected integration
+        # set; a caller must be able to read it without re-walking the sources.
+        # (#3068)
+        (tmp_path / "src").mkdir()
+        (tmp_path / "src" / "P.sol").write_text(UNIV3_GUARDED_SOL)
+        integrations, hazards = scan_integrations_and_hazards(tmp_path, {})
+        assert integrations == [("uniswap", "v3")]
+        assert hazards == []
+
+    def test_no_integration_reports_no_protocols(self, tmp_path):
+        # Deriving protocols from the packs must not fabricate a dependency on a
+        # repo where no detect token appears anywhere. (#3068)
+        (tmp_path / "src").mkdir()
+        (tmp_path / "src" / "A.sol").write_text("contract A { function f() external {} }\n")
+        assert run_integration_packs_scan(tmp_path, {})["summary"]["protocols"] == []

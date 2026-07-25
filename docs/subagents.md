@@ -81,12 +81,12 @@ threat model, order the review queue. Command: `/triage`.
 
 ## p4 — Manual review
 
-Human-in-the-loop review across eight bug-class lanes; record confirmed findings.
+Human-in-the-loop review across nine bug-class lanes; record confirmed findings.
 Command: `/review`.
 
 | Agent | Role | Key tools |
 |---|---|---|
-| ★ `manual-reviewer` | Lead — reads prioritized loci, checks each invariant by hand, fans out the 8 lanes, dedups/consolidates | `Agent`, `mcp__audit-core` |
+| ★ `manual-reviewer` | Lead — reads prioritized loci, checks each invariant by hand, fans out the 9 lanes, dedups/consolidates | `Agent`, `mcp__audit-core` |
 | `access-control-reviewer` | Missing/incorrect auth checks, privilege escalation, unprotected init, role confusion | finding-recording ¹ |
 | `accounting-reviewer` | Share/asset math — rounding direction, precision loss, inflation attacks, fee math | finding-recording ¹ |
 | `oracle-pricing-reviewer` | Price manipulation, stale/bounds checks, sequencer/decimals issues | finding-recording ¹ |
@@ -95,6 +95,7 @@ Command: `/review`.
 | `cross-chain-reviewer` | Bridge/messaging replay, trusted-remote misconfig, decimals mismatch; L2 address aliasing, cross-domain messenger trust, retryable tickets | finding-recording ¹ |
 | `mev-ordering-reviewer` | Front-running, sandwich, ordering dependence — missing slippage/deadline, unprotected liquidations, commit-reveal gaps | finding-recording ¹ |
 | `business-logic-reviewer` | Protocol-specific spec-vs-impl gaps, state-machine errors, edge cases no generic detector catches | finding-recording ¹ |
+| `spec-conformance-reviewer` | Implementation vs the reconstructed intended policy (`p2_threat_modeling/expected-policies.json`) — wrong reward basis, loss allocation, fee routing, access intent | finding-recording ¹ + `business_logic_review` |
 
 ¹ Each lane shares the same recording tools: `add_finding`, `add_suspicious_site`,
 `promote_to_exploit_candidate`, `add_untested_invariant`.

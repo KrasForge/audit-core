@@ -65,7 +65,25 @@ class TestPureCoreDoesNoIO:
 class TestShellOwnsIO:
     def test_scan_repo_reads_from_disk(self, tmp_path):
         # The shell reads real files; the pure core it delegates to does not.
-        src = tmp_path / "C.sol"
-        src.write_text(_BAD)
+        #
+        # The fixture goes under ``src/`` because that is where the shared source
+        # enumerator (``fork_delta.gather_sources``) actually looks — it walks
+        # ``src/`` and ``contracts/`` only. Writing it at the repo root left
+        # ``scan_repo`` with nothing to read, so this guard passed against an
+        # empty result and would have kept passing if the whole shell were
+        # replaced with ``return []`` (#2581). Assert on the finding, not on its
+        # container type, so the read is what the test proves.
+        (tmp_path / "src").mkdir()
+        (tmp_path / "src" / "C.sol").write_text(_BAD)
         findings = rounding_scan.scan_repo(tmp_path)
-        assert isinstance(findings, list)
+        assert any(f.detector == "rounding-direction" for f in findings)
+        # The path travels from disk through the shell into the finding, which
+        # only holds if the shell really enumerated and read the file.
+        assert {f.file for f in findings} == {"src/C.sol"}
+
+    def test_scan_repo_finds_nothing_without_sources(self, tmp_path):
+        # Negative control for the guard above: an empty repo yields ``[]``, so
+        # the non-empty assertion there is load-bearing rather than something
+        # ``scan_repo`` would satisfy for any input (#2581).
+        (tmp_path / "src").mkdir()
+        assert rounding_scan.scan_repo(tmp_path) == []

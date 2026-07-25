@@ -18,6 +18,8 @@ from audit_core.models import (
 from audit_core.phases.p2_threat_modeling.config_interaction_analysis import (
     _SCENARIO_GENERATORS,
     PHASE,
+    TIER_DEFAULT,
+    TIER_OVERRIDE,
     _render_markdown,
     _setter_trusted,
     _validate_input,
@@ -28,7 +30,9 @@ from audit_core.phases.p2_threat_modeling.config_interaction_analysis import (
     export_config_graph,
     precedence_rank,
     resolve_config,
+    tier_for_era,
     trace_message_config,
+    trace_message_config_across_eras,
 )
 
 # ── Fixtures ─────────────────────────────────────────────────────────
@@ -1008,3 +1012,140 @@ class TestLibraryDeregistrationBehaviour:
         report = analyze_config_interactions(inp)
         ids = {s.id for s in report.scenarios}
         assert "library-deregistration" in ids
+
+
+# ── Resolution traces are era-consistent (#2526) ──────────────────────
+
+
+def _supplying_node_id(trace) -> str:
+    """Return the graph node id whose chain entry supplied `resolvedValue`."""
+    for entry in trace.chain:
+        node_id, _, value = entry.partition("=")
+        if value == trace.resolvedValue:
+            return node_id
+    return ""
+
+
+class TestEraConsistentResolution:
+    def test_trace_era_matches_era_of_supplying_node(self):
+        # A trace stamped eras[0] used to report the override value that
+        # build_config_graph places in eras[-1], so the report claimed the old
+        # era resolved to the new era's library — an auditor reading it would
+        # model in-flight messages against the wrong config. (#2526)
+        inp = ConfigInteractionInput(
+            surfaces=[ConfigSurface(
+                name="sendLib", defaultValue="UlnV2", overrideValue="UlnV3",
+                setterRole="owner", setter="owner",
+            )],
+            eras=["era-old", "era-new"],
+        )
+        report = analyze_config_interactions(inp)
+        node_era = {n.id: n.era for n in report.nodes}
+        assert node_era["sendLib::default"] == "era-old"
+        assert node_era["sendLib::override"] == "era-new"
+
+        for t in report.resolutionTraces:
+            src = _supplying_node_id(t)
+            assert src, f"no chain entry supplied {t.resolvedValue!r}"
+            assert node_era[src] == t.era
+
+    def test_one_trace_per_era_with_that_eras_value(self):
+        # Both eras must be represented, each resolving to its own tier's
+        # value — the old single trace hid the pre-transition value. (#2526)
+        inp = ConfigInteractionInput(
+            surfaces=[ConfigSurface(
+                name="sendLib", defaultValue="UlnV2", overrideValue="UlnV3",
+                setterRole="owner", setter="owner",
+            )],
+            eras=["era-old", "era-new"],
+        )
+        report = analyze_config_interactions(inp)
+        by_era = {t.era: t for t in report.resolutionTraces
+                  if t.configKey == "sendLib"}
+        assert set(by_era) == {"era-old", "era-new"}
+        assert by_era["era-old"].resolvedValue == "UlnV2"
+        assert by_era["era-new"].resolvedValue == "UlnV3"
+
+    def test_production_default_override_eras_not_mislabelled(self):
+        # build_config_input_from_scan emits eras=["default","override"], so
+        # every rendered trace used to read 'Era: default' next to an
+        # '[OVERRIDE:...]' value. (#2526)
+        inp = ConfigInteractionInput(
+            surfaces=[ConfigSurface(
+                name="sendLib", defaultValue="[DEFAULT:UlnV2]",
+                overrideValue="[OVERRIDE:UlnV3]", setterRole="owner",
+                setter="owner",
+            )],
+            eras=["default", "override"],
+        )
+        report = analyze_config_interactions(inp)
+        default_trace = next(t for t in report.resolutionTraces
+                             if t.era == "default")
+        assert default_trace.resolvedValue == "[DEFAULT:UlnV2]"
+
+    def test_override_only_surface_unset_in_earlier_era_is_explained(self):
+        # An override-only surface has no value at the default tier; the empty
+        # resolution must carry a reason rather than read as "no such config"
+        # (empty ≠ clean). (#2526)
+        inp = ConfigInteractionInput(
+            surfaces=[ConfigSurface(
+                name="dvnSet", overrideValue="dvn-B", setterRole="owner",
+                setter="owner",
+            )],
+            eras=["era-old", "era-new"],
+        )
+        report = analyze_config_interactions(inp)
+        by_era = {t.era: t for t in report.resolutionTraces}
+        assert by_era["era-old"].resolvedValue == ""
+        assert by_era["era-old"].chain == []
+        assert "override tier" in by_era["era-old"].notes
+        assert by_era["era-new"].resolvedValue == "dvn-B"
+
+    def test_tier_for_era_mapping(self):
+        # Only the last era owns the override node, mirroring the era stamping
+        # in build_config_graph. (#2526)
+        eras = ["era-old", "era-mid", "era-new"]
+        assert tier_for_era("era-old", eras) == TIER_DEFAULT
+        assert tier_for_era("era-mid", eras) == TIER_DEFAULT
+        assert tier_for_era("era-new", eras) == TIER_OVERRIDE
+        # No era model (or an unknown era) → full precedence chain applies.
+        assert tier_for_era("", []) == TIER_OVERRIDE
+        assert tier_for_era("era-x", eras) == TIER_OVERRIDE
+
+    def test_no_eras_yields_single_unlabelled_full_chain_trace(self):
+        # Without an era model there is nothing to split by — one trace, no
+        # era label, full precedence chain (the pre-#2526 behaviour).
+        surfaces = [ConfigSurface(
+            name="sendLib", defaultValue="UlnV2", overrideValue="UlnV3",
+        )]
+        traces = trace_message_config_across_eras("m1", surfaces, [])
+        assert len(traces) == 1
+        assert traces[0].era == ""
+        assert traces[0].resolvedValue == "UlnV3"
+
+    def test_single_era_still_resolves_override(self):
+        # eras[0] is also eras[-1], so the one era carries the override node
+        # and must resolve to it. (#2526)
+        inp = ConfigInteractionInput(
+            surfaces=[ConfigSurface(
+                name="sendLib", defaultValue="UlnV2", overrideValue="UlnV3",
+            )],
+            eras=["v1"],
+        )
+        report = analyze_config_interactions(inp)
+        assert len(report.resolutionTraces) == 1
+        assert report.resolutionTraces[0].era == "v1"
+        assert report.resolutionTraces[0].resolvedValue == "UlnV3"
+
+    def test_markdown_distinguishes_traces_per_era(self):
+        # Two traces for one key need distinguishable headings, else the
+        # report shows the same section twice with different values. (#2526)
+        inp = ConfigInteractionInput(
+            surfaces=[ConfigSurface(
+                name="sendLib", defaultValue="UlnV2", overrideValue="UlnV3",
+            )],
+            eras=["era-old", "era-new"],
+        )
+        md = _render_markdown(analyze_config_interactions(inp))
+        assert "### sendLib @ era-old" in md
+        assert "### sendLib @ era-new" in md

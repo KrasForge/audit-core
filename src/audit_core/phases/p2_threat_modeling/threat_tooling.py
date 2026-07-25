@@ -21,7 +21,11 @@ and elements that recur across boundaries are promoted to ``topBugClasses``
 
 from __future__ import annotations
 
+import importlib.util
 import json
+import os
+import re
+import sys
 from pathlib import Path
 from typing import cast
 
@@ -81,10 +85,17 @@ def _find_rs_source_root(repo: Path) -> Path:
 
 
 def _collect_rs_source_files(root: Path) -> list[Path]:
-    """Collect .rs files under *root*, excluding ``target/``."""
+    """Collect .rs files under *root*, excluding ``target/``.
+
+    The exclusion is tested against the path *relative to root*: ``rglob``
+    yields absolute paths, so checking ``p.parts`` also matched ancestors of
+    the checkout and dropped every source file when the target happened to sit
+    under a directory called ``target``. Same defect as the spec-file filters
+    below. (#2509)
+    """
     return sorted(
         p for p in root.rglob("*.rs")
-        if "target" not in p.parts
+        if "target" not in p.relative_to(root).parts
     )
 
 
@@ -150,33 +161,96 @@ def run_threagile(
     return clusters
 
 
+# ── untrusted target-script safety ──────────────────────────────────────────
+# ``run_pytm`` is the one Phase-2 tool that *executes* a file taken from the
+# audit target, i.e. arbitrary code execution on the auditor's host — the same
+# hazard Phase 1 gates before building the target. It is therefore gated the
+# same way: explicit operator consent, and only for a file that shows positive
+# evidence of being a pytm model. (#2486)
+
+def _target_scripts_allowed() -> bool:
+    """Whether the operator explicitly opted into executing target-supplied
+    scripts. Off by default; enabled via ``AUDIT_CORE_ALLOW_UNTRUSTED_BUILD``
+    (ideally inside a container/VM/unprivileged sandbox) — the same consent
+    Phase 1's untrusted build requires."""
+    return os.environ.get(
+        "AUDIT_CORE_ALLOW_UNTRUSTED_BUILD", ""
+    ).strip().lower() in ("1", "true", "on", "yes", "allow")
+
+
+def _pytm_installed() -> bool:
+    """Whether the ``pytm`` package is importable by this interpreter."""
+    try:
+        return importlib.util.find_spec("pytm") is not None
+    except (ImportError, ValueError):  # partial / broken install
+        return False
+
+
+#: A top-level ``import pytm`` / ``from pytm import …``: the positive evidence
+#: that a candidate really is a pytm model and not some unrelated module that
+#: merely happens to be named ``tm.py``. (#2486)
+_PYTM_IMPORT_RE = re.compile(r"^\s*(?:from|import)\s+pytm\b", re.MULTILINE)
+
+
+def _is_pytm_model(path: Path) -> bool:
+    """Whether *path* imports pytm; an unreadable file is not a model."""
+    try:
+        return bool(_PYTM_IMPORT_RE.search(path.read_text(errors="replace")))
+    except OSError:
+        return False
+
+
 def run_pytm(
     repo: Path,
     output_dir: Path,
 ) -> str | None:
-    """Run a ``pytm`` model script if present."""
-    if not which("python3"):
-        _log("python3 not found, skipping pytm")
+    """Run a ``pytm`` model script if present.
+
+    Gated on pytm itself rather than on ``python3``: the old guard passed on any
+    host with an interpreter, so a host *without* pytm still executed the target
+    script, watched it die with ``ModuleNotFoundError`` and logged "pytm
+    produced no output" — an absent tool reading as a tool that found nothing.
+    Selection also demands the file actually import pytm, and execution demands
+    operator consent, because the file comes from the untrusted target. (#2486)
+    """
+    if not _pytm_installed():
+        _log("pytm not installed, skipping")
         return None
 
-    # Look for pytm model script
-    model_candidates = [
-        repo / "threat_model.py",
-        repo / "tm.py",
-        repo / "pytm_model.py",
-    ]
+    # Look for pytm model script. A name match alone is not enough — this file
+    # gets executed, and ``tm.py`` is a generic module name. (#2486)
     model_file = None
-    for c in model_candidates:
-        if c.is_file():
-            model_file = c
-            break
+    for c in (repo / "threat_model.py", repo / "tm.py", repo / "pytm_model.py"):
+        if not c.is_file():
+            continue
+        if not _is_pytm_model(c):
+            _log(f"{c.name} does not import pytm — not executing it")
+            continue
+        model_file = c
+        break
 
     if not model_file:
         _log("no pytm model script found, skipping")
         return None
 
+    if not _target_scripts_allowed():
+        # Record *why* nothing ran: a model exists, so a silent None here would
+        # read as "the target has no threat-model-as-code". (#2486)
+        reason = (
+            f"pytm model {model_file.name} NOT executed — running "
+            "target-supplied scripts is DISABLED (default): it is arbitrary "
+            "code execution on this host. Set "
+            "AUDIT_CORE_ALLOW_UNTRUSTED_BUILD=1 to opt in, ideally inside a "
+            "container/VM/unprivileged sandbox."
+        )
+        save_raw(output_dir, "pytm", reason)
+        _log(reason)
+        return None
+
+    # The pytm probe above describes *this* interpreter's import path, so run
+    # the model with it rather than with whatever ``python3`` resolves to.
     result = run(
-        ["python3", str(model_file), "--dfd"],
+        [sys.executable or "python3", str(model_file), "--dfd"],
         cwd=repo,
         timeout=120,
     )
@@ -189,7 +263,12 @@ def run_pytm(
         _log("pytm DFD generated")
         return str(out_file.relative_to(output_dir))
 
-    _log("pytm produced no output")
+    # pytm IS installed, so distinguish a crashing model from a silent one
+    # instead of reporting both as "no output". (#2486)
+    if result.returncode != 0:
+        _log(f"pytm model script failed (exit {result.returncode}), no DFD")
+    else:
+        _log("pytm produced no output")
     return None
 
 
@@ -331,10 +410,14 @@ def run_certora_check(
 
     # Look for .spec or .cvl files
     spec_files = list(repo.rglob("*.spec")) + list(repo.rglob("*.cvl"))
-    # Exclude node_modules and lib
+    # Exclude node_modules and lib — tested on the path *relative to repo*.
+    # ``rglob`` yields absolute paths, so matching ``f.parts`` also matched
+    # ancestors of the checkout: a target cloned under e.g. ``/work/lib/proto``
+    # had every spec dropped and reported "no Certora CVL specs found", a false
+    # "no formal coverage" signal for a repo that has specs. (#2509)
     spec_files = [
         f for f in spec_files
-        if "node_modules" not in f.parts and "lib" not in f.parts
+        if not {"node_modules", "lib"} & set(f.relative_to(repo).parts)
     ]
 
     if not spec_files:
@@ -720,9 +803,10 @@ def run_kontrol(
 
     # Look for Kontrol/KEVM spec files
     spec_candidates = list(repo.rglob("*.k")) + list(repo.rglob("kontrol.toml"))
+    # Relative to repo, not absolute — see run_certora_check. (#2509)
     spec_candidates = [
         f for f in spec_candidates
-        if "node_modules" not in f.parts and "lib" not in f.parts
+        if not {"node_modules", "lib"} & set(f.relative_to(repo).parts)
     ]
 
     if not spec_candidates:
@@ -1699,9 +1783,20 @@ def run_threat_tooling(
 
     result = ThreatModel(riskClusters=merged_clusters)
 
+    # Preserve existing fields. ``externalStateDependencies`` belongs here even
+    # though 2.1.4 never computes it: 2.1.3 (environment-audit) is its only
+    # producer, and omitting the key meant this fresh ThreatModel re-emitted the
+    # dataclass default ``[]`` that both call sites' ``existing.copy();
+    # update(to_dict())`` then wrote over 2.1.3's output — and 2.1.4 is the very
+    # next canonical step. The shipped threat model claimed zero external state
+    # dependencies, so boundary-analysis' external-state risk scoring and the
+    # renderer's section both saw nothing and the oracle/sandwich surface
+    # silently vanished. Matches the sibling producers' tuples (2.1.2 / 2.2 /
+    # 2.3 / 2.4). (#2487)
     if existing_tm:
         for key in ("protocol", "date", "auditor", "trustBoundaries",
-                     "environmentAssumptions", "topBugClasses", "reviewQueue",
+                     "environmentAssumptions", "externalStateDependencies",
+                     "topBugClasses", "reviewQueue",
                      "traceSpecs", "flowSpecs", "specDriftFindings",
                      "privilegeMatrix", "hypotheses", "attackTrees", "notes"):
             val = existing_tm.get(key)

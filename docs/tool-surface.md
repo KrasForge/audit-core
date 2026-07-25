@@ -103,7 +103,7 @@ and **the skeleton** (fewer code-reading tokens).
 
 Every tool is tagged into a **group** by the `Phase N` marker in its docstring
 (`mcp_phases.group_for`): one group per phase (`p0`..`p10`), plus a `core` group
-for the always-visible utilities. Phase 3 is the one fat phase — its ~58
+for the always-visible utilities. Phase 3 is the one fat phase — its 66
 source-level `*_scan` producers are split off by vulnerability domain into four
 **`p3-scan:*` sub-groups** so `p3` itself stays a small orchestration set:
 
@@ -119,7 +119,7 @@ The selector is comma/space-separated and accepts a phase (`p0`..`p10`), a
 sub-group (`p3-scan:erc`, or `p3-scan` for all four), `core`, or `all` to ungate:
 
 ```text
-set_phase("p3")           → p3 orchestration + core  (the ~58 scanners hide)
+set_phase("p3")           → p3 orchestration + core  (the 66 scanners hide)
 set_phase("p3-scan:erc")  → just the ERC-family scanners + core
 set_phase("p1,p2")        → two phases at once
 set_phase("all")          → restore the full 219-tool surface
@@ -214,9 +214,9 @@ disk, and also exposed by the MCP server as **resources** at `audit://<name>`
 
 ## Detectors & the CLI ↔ MCP parity guarantee
 
-The **58 source-level detectors** are the `*_scan` producers that fold their
-findings into `p3_automated_triage/static-analysis.json`; `scan_all` runs the
-curated vulnerability passes together as a zero-false-positive sweep. See
+The **66 source-level detectors** are the `*_scan` producers that fold their
+findings into `p3_automated_triage/static-analysis.json`; `scan_all` runs 60 of
+them together as a zero-false-positive sweep. See
 [detectors.md](detectors.md) for the family-by-family list.
 
 The scan surface is kept in lockstep across the two front-ends by two tables and

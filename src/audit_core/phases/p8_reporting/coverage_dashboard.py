@@ -130,15 +130,24 @@ def _scan_static(static_analysis: dict, contracts: dict[str, _Acc]) -> list[str]
     return sorted(detectors_run)
 
 
+#: ``(ReviewWorkspace field, entry key holding the contract ref, lane tag)``.
+#: Every field name here MUST be one a 4B producer actually writes:
+#: ``accessControlMatrix`` sat in this table but is not a ReviewWorkspace field
+#: at all, so the access-control lane tag could never reach coverage.json, while
+#: two keys 4B *does* write went unread. A generated scaffold is review-lane
+#: coverage only — it must never touch the ``fuzzed`` tier, which requires an
+#: executed run with a verdict (#2241). (#2485)
+_REVIEW_LANE_FIELDS = (
+    ("accountingEquations", "contract", "accounting"),
+    ("mevSurfaces", "file", "mev"),
+    ("attackChecklist", "contract", "attack-checklist"),
+    ("fuzzScaffolds", "contract", "fuzz-scaffold"),
+)
+
+
 def _scan_review(review_workspace: dict, contracts: dict[str, _Acc]) -> None:
     """p4 review-workspace → which contracts a reviewer actually opened."""
-    lane_fields = (
-        ("accountingEquations", "contract", "accounting"),
-        ("mevSurfaces", "file", "mev"),
-        ("attackChecklist", "contract", "attack-checklist"),
-        ("accessControlMatrix", "contract", "access-control"),
-    )
-    for field_name, key_field, lane in lane_fields:
+    for field_name, key_field, lane in _REVIEW_LANE_FIELDS:
         for entry in _as_list(review_workspace.get(field_name)):
             if not isinstance(entry, dict):
                 continue
@@ -148,6 +157,27 @@ def _scan_review(review_workspace: dict, contracts: dict[str, _Acc]) -> None:
             acc = contracts.setdefault(key, _Acc(key))
             acc.manuallyReviewed = True
             acc.reviewLanes.add(lane)
+
+
+def _scan_diff_targets(review_workspace: dict, contracts: dict[str, _Acc]) -> None:
+    """4B.2 fork-diff loci → the ``fork-diff`` review lane (#2485).
+
+    ``DiffTarget`` carries no ``file`` key — the changed paths live in the
+    list-valued ``modifiedFiles`` — so it cannot ride ``_REVIEW_LANE_FIELDS``.
+    Those paths point *into a vendored dependency*, so a path is only folded
+    onto a contract the matrix already knows about: seeding a fresh row from
+    out-of-scope dependency code would manufacture an "uncovered contract" gap
+    for code nobody was ever asked to audit.
+    """
+    for entry in _as_list(review_workspace.get("diffTargets")):
+        if not isinstance(entry, dict):
+            continue
+        for raw in _as_list(entry.get("modifiedFiles")):
+            acc = contracts.get(_contract_key(raw))
+            if acc is None:
+                continue
+            acc.manuallyReviewed = True
+            acc.reviewLanes.add("fork-diff")
 
 
 #: SuiteRun.result values that are NOT a verdict: the deliberate placeholders
@@ -337,6 +367,9 @@ def build_coverage_dashboard(
     _scan_tests(test_results, contracts)
     mutation_score = _scan_mutation(mutation_results, coverage_analysis, contracts)
     _scan_monitoring(monitoring, contracts)
+    # Last: the fork-diff lane only tags contracts the matrix already knows, so
+    # it has to see the full universe every other scan contributed. (#2485)
+    _scan_diff_targets(review_workspace, contracts)
 
     # Contracts flagged critical: any high/critical static finding, or on the
     # coverage-analysis zero-coverage list.

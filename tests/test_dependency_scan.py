@@ -1274,3 +1274,87 @@ def test_cargo_audit_no_such_command_output_is_not_persisted(tmp_path, monkeypat
     out = tmp_path / "out"
     _run_cargo_audit(tmp_path, out)
     assert not (out / "raw" / "cargo-audit.txt").exists()
+
+# ── hardcoded-address sweep: comment tails and code lines (#3227) ───────────
+
+
+def test_documented_address_in_a_trailing_comment_is_not_hardcoded(tmp_path):
+    # The sweep skipped only lines whose *stripped* form began with `//` or `*`,
+    # so an address documented in a trailing `//` tail or on the opening `/*`
+    # line was recorded in raw/hardcoded-addresses.txt as a chain-specific
+    # assumption — an auditor chases a chain-portability risk in a file that
+    # holds no address literal at all. (#3227)
+    from audit_core.phases.p1_fingerprinting.dependency_scan import _scan_file
+
+    f = tmp_path / "Feed.sol"
+    f.write_text(
+        "contract Feed {\n"
+        "    address public feed; "
+        "// mainnet was 0x5FbDB2315678afecb367f032d93F642f64180aa3\n"
+        "    /* decommissioned: 0x1111111111111111111111111111111111111111 */\n"
+        "}\n"
+    )
+    assert _scan_file(f, "Feed.sol").hardcoded_addresses == []
+
+
+def test_hardcoded_address_on_a_continuation_line_is_reported(tmp_path):
+    # The mirror of the same unsound filter: every line whose stripped form
+    # starts with `*` was dropped wholesale, and a wrapped arithmetic expression
+    # continues with exactly that — so a real address literal never reached
+    # raw/hardcoded-addresses.txt and the chain-specific assumption read as
+    # absent. (#3227)
+    from audit_core.phases.p1_fingerprinting.dependency_scan import _scan_file
+
+    f = tmp_path / "Rate.sol"
+    f.write_text(
+        "contract Rate {\n"
+        "    uint256 public y = scale\n"
+        "        * uint256(uint160(0x5FbDB2315678afecb367f032d93F642f64180aa3));\n"
+        "}\n"
+    )
+    assert _scan_file(f, "Rate.sol").hardcoded_addresses == [
+        "0x5FbDB2315678afecb367f032d93F642f64180aa3"
+    ]
+
+
+# ── the logged source root is the root actually scanned (#3229) ─────────────
+
+
+def test_scan_is_confined_to_the_detected_source_root(tmp_path):
+    # `_find_source_root` was computed and logged and then ignored:
+    # `_collect_source_files(repo)` swept the whole repository, so a Hardhat repo
+    # logged `source root: contracts` while an unrelated `examples/Legacy.sol`
+    # was scanned anyway and its Uniswap V2 dependency (and four bug families)
+    # merged into fingerprint.dependencies — the operator reading the log
+    # believed the scan was confined to `contracts/`. (#3229)
+    contracts = tmp_path / "contracts"
+    contracts.mkdir()
+    (contracts / "Vault.sol").write_text(
+        "contract Vault { AggregatorV3Interface feed; }\n"
+    )
+    examples = tmp_path / "examples"
+    examples.mkdir()
+    (examples / "Legacy.sol").write_text("contract Legacy { IUniswapV2Router r; }\n")
+
+    rels = {
+        str(f.relative_to(tmp_path))
+        for f in _collect_source_files(tmp_path, contracts)
+    }
+    assert rels == {"contracts/Vault.sol"}
+
+    deps = run_dependency_scan(
+        tmp_path, scope={}, fingerprint={}, provenance={}, skip_tools=True,
+    )
+    assert [d.name for d in deps] == ["Chainlink"]
+
+
+def test_collect_source_files_without_a_source_root_still_sweeps_the_repo(tmp_path):
+    # The `source_root` parameter defaults to the repo, so the callers that have
+    # not resolved a root keep the repo-wide sweep they had. (#3229)
+    (tmp_path / "Root.sol").write_text("contract Root {}")
+    nested = tmp_path / "packages" / "core"
+    nested.mkdir(parents=True)
+    (nested / "Main.sol").write_text("contract Main {}")
+
+    rels = {str(f.relative_to(tmp_path)) for f in _collect_source_files(tmp_path)}
+    assert rels == {"Root.sol", "packages/core/Main.sol"}

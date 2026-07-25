@@ -9,6 +9,7 @@ trust boundaries.  Each boundary becomes a threat vector for 2.1.2.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
 from audit_core.models import ThreatModel, TrustBoundary
@@ -392,15 +393,50 @@ def _boundaries_from_attack_surface(attack_surface: dict) -> list[TrustBoundary]
     return results
 
 
+# Ranking used to pick the strictest riskLevel when two boundaries collide on
+# name; an unknown/empty level ranks below every real one so it never wins.
+_RISK_RANK: dict[str, int] = {"low": 1, "medium": 2, "high": 3, "critical": 4}
+
+
+def _merge_text(existing: str, addition: str) -> str:
+    """Union two boundary text fields, dropping empties and repeats."""
+    parts = [p for p in existing.split("; ") if p]
+    for p in addition.split("; "):
+        if p and p not in parts:
+            parts.append(p)
+    return "; ".join(parts)
+
+
 def _dedup_boundaries(boundaries: list[TrustBoundary]) -> list[TrustBoundary]:
-    """Remove exact-name duplicates, keeping the first occurrence."""
-    seen: set[str] = set()
-    result: list[TrustBoundary] = []
+    """Collapse same-name boundaries by *merging* them, not first-wins.
+
+    ``_ACTOR_BOUNDARY_TEMPLATES`` deliberately maps several actors onto one
+    boundary name (owner and admin both → "Privileged role ↔ configuration"),
+    so keeping only the first occurrence discarded everything the later actors
+    contributed. actors.json is emitted sorted by name, so a non-instant
+    ``admin`` (riskLevel "medium") preceding an instant ``owner`` (riskLevel
+    "high") silently downgraded the boundary to medium and dropped the owner
+    from ``validation`` — the auditor never saw the higher-risk actor at all.
+    Merge instead: strictest riskLevel wins and the text/assumption fields
+    union, so a name collision can only ever add signal. (#2533)
+    """
+    merged: dict[str, TrustBoundary] = {}
+    order: list[str] = []
     for b in boundaries:
-        if b.name not in seen:
-            seen.add(b.name)
-            result.append(b)
-    return result
+        prior = merged.get(b.name)
+        if prior is None:
+            # Copy so merging never mutates the caller's boundary objects.
+            merged[b.name] = replace(b, assumptions=list(b.assumptions))
+            order.append(b.name)
+            continue
+        if _RISK_RANK.get(b.riskLevel, 0) > _RISK_RANK.get(prior.riskLevel, 0):
+            prior.riskLevel = b.riskLevel
+        prior.crossingData = _merge_text(prior.crossingData, b.crossingData)
+        prior.validation = _merge_text(prior.validation, b.validation)
+        for assumption in b.assumptions:
+            if assumption not in prior.assumptions:
+                prior.assumptions.append(assumption)
+    return [merged[name] for name in order]
 
 
 # ── orchestrator ────────────────────────────────────────────────────────────
@@ -453,12 +489,21 @@ def run_trust_boundaries(
 
     result = ThreatModel(trustBoundaries=boundaries)
 
-    # Preserve existing fields
+    # Preserve existing fields. ``externalStateDependencies`` is owned by 2.1.3
+    # (environment_audit) and only ever populated there; omitting it here meant
+    # the read-modify-write merge at the CLI/MCP call sites
+    # (``out = existing_tm.copy(); out.update(result.to_dict())``) overwrote a
+    # populated array with this fresh ThreatModel's empty default. A targeted
+    # re-run of 2.1.1 after 2.1.3 therefore erased the oracle-manipulation
+    # surface: boundary_analysis's unvalidated-oracle filter and the renderer's
+    # "External State Dependencies" table both then read empty as clean rather
+    # than as never-produced. Mirrors boundary_analysis's preserve tuple. (#2499)
     if existing_tm:
         for key in ("protocol", "date", "auditor", "environmentAssumptions",
                      "riskClusters", "topBugClasses", "reviewQueue",
                      "traceSpecs", "flowSpecs", "specDriftFindings",
-                     "privilegeMatrix", "hypotheses", "attackTrees", "notes"):
+                     "privilegeMatrix", "externalStateDependencies",
+                     "hypotheses", "attackTrees", "notes"):
             val = existing_tm.get(key)
             if val is not None:
                 setattr(result, key, val)
