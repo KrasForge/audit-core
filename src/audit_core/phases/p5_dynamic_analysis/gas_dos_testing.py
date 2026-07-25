@@ -32,6 +32,7 @@ import re
 from pathlib import Path
 
 from audit_core import runner
+from audit_core.dyn_dedupe import dedupe_dynamic_results
 from audit_core.exploit_chaining import severity_rank
 from audit_core.models import (
     DynamicAnalysisResults,
@@ -864,4 +865,7 @@ def fold_into_test_results(existing: dict | None, result: dict) -> dict:
     summary = summarize_for_test_results(result)
     if summary is not None:
         data["gasDosSummary"] = summary
-    return data
+    # Idempotent: folding the same run twice (halmos_check then
+    # formal_verify, or a re-run while tuning) must not duplicate a
+    # violation or a proven property. (#2254, #2295)
+    return dedupe_dynamic_results(data)

@@ -25,6 +25,7 @@ import shutil
 import time
 from pathlib import Path
 
+from audit_core.dyn_dedupe import dedupe_dynamic_results
 from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
     EntryPoint,
     Invariant,
@@ -755,4 +756,7 @@ def fold_into_test_results(existing: dict | None, result: dict) -> dict:
     proven = list(data.get("provenProperties") or [])
     proven.extend(result.get("provenProperties") or [])
     data["provenProperties"] = proven
-    return data
+    # Idempotent: folding the same run twice (halmos_check then
+    # formal_verify, or a re-run while tuning) must not duplicate a
+    # violation or a proven property. (#2254, #2295)
+    return dedupe_dynamic_results(data)

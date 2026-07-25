@@ -15,6 +15,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from audit_core.dyn_dedupe import dedupe_dynamic_results
 from audit_core.runner import run, which
 
 _UINT_RE = re.compile(r"^uint\d*$")
@@ -1596,4 +1597,7 @@ def fold_into_test_results(existing: dict | None, result: dict) -> dict:
     viols = list(data.get("violations") or [])
     viols.extend(result.get("violations") or [])
     data["violations"] = viols
-    return data
+    # Idempotent: folding the same run twice (halmos_check then
+    # formal_verify, or a re-run while tuning) must not duplicate a
+    # violation or a proven property. (#2254, #2295)
+    return dedupe_dynamic_results(data)

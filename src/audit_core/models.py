@@ -2833,11 +2833,18 @@ class InvariantVerdict:
     # tautology | contradiction | contingent | unparsed
     verdict: str = ""
     # True for tautology / contradiction — a degenerate candidate (trivially true
-    # or vacuous) that would give a false-green if only fuzzed.
+    # or vacuous) that would give a false-green if only fuzzed. NOT set for a
+    # tautology that only holds over unbounded reals (a subtraction the
+    # abstraction cannot underflow): over uint256 that is a real property. (#2314)
     degenerate: bool = False
-    # Non-empty when a z3 Fixedpoint (CHC) preservation lemma applies (monotone
-    # lower/upper-bound family).
+    # Non-empty when the invariant's SHAPE is eligible for the z3 Fixedpoint
+    # (CHC) monotone preservation lemma. The lemma is input-independent, so this
+    # is not a proof about this invariant or this protocol's transition
+    # relation. (#2313)
     preservation: str = ""
+    # Why a verdict should be read with a caveat (e.g. a reals-only tautology
+    # that is a genuine uint256 underflow property). (#2314)
+    note: str = ""
 
 
 @dataclass

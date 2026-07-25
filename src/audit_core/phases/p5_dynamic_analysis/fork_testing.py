@@ -20,6 +20,7 @@ import re
 from pathlib import Path
 
 from audit_core import runner
+from audit_core.dyn_dedupe import dedupe_dynamic_results
 from audit_core.keccak import keccak256
 from audit_core.models import (
     BoundAddress,
@@ -159,6 +160,46 @@ def _scenarios(value_flow: dict, bound: list[BoundAddress]) -> list[ForkScenario
     return scenarios
 
 
+#: Keys a fork-results interchange file may use for its per-scenario outcomes.
+_FORK_RESULT_KEYS = ("results", "scenarios", "runs", "testRuns", "forkRuns")
+
+
+def _fork_results_present(path: Path) -> bool:
+    """True when *path* is a fork-results file carrying at least one outcome. (#2253)"""
+    if not path.is_file():
+        return False
+    try:
+        data = json.loads(path.read_text(errors="replace"))
+    except (json.JSONDecodeError, ValueError, OSError):
+        return False
+    if isinstance(data, list):
+        return bool(data)
+    if not isinstance(data, dict):
+        return False
+    return any(
+        isinstance(data.get(k), list) and data[k] for k in _FORK_RESULT_KEYS
+    )
+
+
+def _constant_ident(name: str, used: set[str]) -> str:
+    """A unique, valid Solidity constant identifier for *name*. (#2251, #2252)
+
+    Non-identifier characters become ``_``; a digit-leading name is prefixed with
+    ``A_`` (a bare ``_`` prefix would collide with the Solidity convention for
+    internals); collisions get a numeric suffix so a label repeated across chains
+    cannot redeclare.
+    """
+    ident = re.sub(r"[^A-Za-z0-9_]", "_", name or "").upper().strip("_") or "TARGET"
+    if ident[0].isdigit():
+        ident = f"A_{ident}"
+    base, n = ident, 1
+    while ident in used:
+        n += 1
+        ident = f"{base}_{n}"
+    used.add(ident)
+    return ident
+
+
 def _harness(bound: list[BoundAddress], scenarios: list[ForkScenario], block: int) -> str:
     lines = [
         "// SPDX-License-Identifier: MIT",
@@ -173,8 +214,17 @@ def _harness(bound: list[BoundAddress], scenarios: list[ForkScenario], block: in
         "    uint256 internal forkId;",
         "",
     ]
+    # The constant name was `b.name.upper()` while `_bound_addresses` dedupes on
+    # (name, address), so the same label on two chains — or two case variants of
+    # one label — produced two `address internal constant WETH = …` declarations
+    # in one contract (`DeclarationError: Identifier already declared`). And a
+    # digit-leading label such as `1inch-router` became `1INCH_ROUTER`, not a
+    # valid identifier at all (`ParserError: Expected identifier`) — the same
+    # compilability class as the EIP-55 fix #1816, which addressed the value side
+    # only. (#2251, #2252)
+    used: set[str] = set()
     for b in bound:
-        ident = re.sub(r"[^A-Za-z0-9_]", "_", b.name).upper() or "TARGET"
+        ident = _constant_ident(b.name, used)
         addr = _solidity_address(b.address)
         lines.append(f"    address internal constant {ident} = {addr}; // {b.role}")
     lines += [
@@ -254,11 +304,16 @@ def run_fork_testing(
             build_ok = False
         tool_invoked = True
 
-    # A fork-results interchange file (produced by a CI fork run) flips to "run".
+    # A fork-results interchange file flips to "run" — but only when it actually
+    # carries results. Its mere existence was enough, and `reproduced` derives
+    # from `status == "run"`, so an empty `{}` from an errored CI job, or a stale
+    # file surviving from a previous engagement in the same output dir, folded
+    # into `test-results.json.forkSummary` as fork-reproduced evidence listing
+    # the *planned* scenarios as if they had been exercised. (#2253)
     status = "planned"
     if output_dir is not None:
         results = phase_output_dir(output_dir, "p5_dynamic_analysis") / "fork-results.json"
-        if results.is_file():
+        if _fork_results_present(results):
             status = "run"
 
     rpc_required = not rpc_url
@@ -335,4 +390,7 @@ def fold_into_test_results(existing: dict | None, result: dict) -> dict:
     summary = summarize_for_test_results(result)
     if summary is not None:
         data["forkSummary"] = summary
-    return data
+    # Idempotent: folding the same run twice (halmos_check then
+    # formal_verify, or a re-run while tuning) must not duplicate a
+    # violation or a proven property. (#2254, #2295)
+    return dedupe_dynamic_results(data)
