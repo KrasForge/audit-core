@@ -798,3 +798,47 @@ def test_sol_sweep_does_not_prune_target_dir():
     Solidity, so it must not be pruned from the .sol sweep (the .rs sweep keeps it)."""
     assert "target" not in depmod._SOL_PRUNE_DIRS
     assert "target" in depmod._ALWAYS_PRUNE_DIRS
+
+
+def test_natspec_prose_does_not_register_a_dependency(tmp_path):
+    # Patterns were matched against the raw file, comments included — unlike the
+    # sibling p1 detectors — so ordinary NatSpec prose registered a dependency
+    # the contract does not use. (#3010)
+    from audit_core.phases.p1_fingerprinting.dependency_scan import _scan_file
+
+    f = tmp_path / "Vault.sol"
+    f.write_text(
+        "// TODO: migrate off Uniswap and use the Chainlink oracle instead\n"
+        "/* Aave-style accounting is described in the docs */\n"
+        "contract Vault {\n"
+        "    uint256 public total;\n"
+        "}\n"
+    )
+    assert _scan_file(f, "Vault.sol").deps_found == []
+
+
+def test_import_paths_are_still_detected(tmp_path):
+    # The import PATH is a string literal and is the primary evidence for most
+    # dependency patterns, so literals must survive the blanking. (#3010)
+    from audit_core.phases.p1_fingerprinting.dependency_scan import _scan_file
+
+    f = tmp_path / "Vault.sol"
+    f.write_text(
+        '// no real dependency named here\n'
+        'import "@openzeppelin/contracts/access/AccessControl.sol";\n'
+        "contract Vault is AccessControl {}\n"
+    )
+    res = _scan_file(f, "Vault.sol")
+    assert "OpenZeppelin AccessControl" in res.deps_found
+    assert res.oz_imports == ["@openzeppelin/contracts/access/AccessControl.sol"]
+
+
+def test_comment_blanking_preserves_offsets():
+    from audit_core.phases.p1_fingerprinting.dependency_scan import _blank_comments
+
+    src = "// Uniswap\ncontract C { /* Aave */ uint x; }\n"
+    out = _blank_comments(src)
+    assert len(out) == len(src)
+    assert out.count("\n") == src.count("\n")
+    assert "Uniswap" not in out and "Aave" not in out
+    assert "contract C" in out

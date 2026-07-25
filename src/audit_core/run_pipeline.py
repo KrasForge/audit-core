@@ -40,7 +40,20 @@ PIPELINE: list[tuple[int, str]] = [
     (1, "similarity-fingerprint"),
     (1, "fingerprinting-questions"),
     (1, "doc-recon"),
+    (1, "skeleton"),
+    (1, "ercc"),   # erc-compliance
+    (1, "value-flow-completeness"),
+    (1, "zk-provenance"),
+    (1, "forge-coverage"),
+    (1, "hardhat-coverage"),
     (1, "graph-analysis"),
+    # Phase 1 — visualizations. All three `visualizations.json` producers were
+    # omitted, so `audit-core run` left that artefact empty and `graph-analysis`
+    # (which reads it) had nothing to parse — the whole graph leg produced
+    # nothing on a pipeline run, while a hand-driven run worked. (#2689)
+    (1, "source-level-arch-viz"),
+    (1, "storage-layout-viz"),
+    (1, "bytecode-arch-viz"),
     # Phase 1 — composability & integration surface (offline, run after graph/value-flow)
     (1, "fork-delta"),
     (1, "return-value-assumptions"),

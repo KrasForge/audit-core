@@ -874,22 +874,32 @@ def _render_graph_analysis(d: dict) -> str:
         deep = [o for o in inh["overrideDepth"] if o.get("depth", 0) > 2]
         if deep:
             parts.append(_h2("Deep Override Chains"))
+            # `OverrideDepthEntry` is {function, contracts, depth} — the old
+            # `contract`/`chain` reads never matched, so every row rendered
+            # blank. The legacy names are still accepted. (#2865)
             parts.append(_table(
-                ["Contract", "Depth", "Chain"],
-                [[o.get("contract", ""), o.get("depth", 0),
-                  " \u2192 ".join(o.get("chain", []))]
+                ["Function", "Depth", "Override chain"],
+                [[o.get("function", "") or o.get("contract", ""), o.get("depth", 0),
+                  " \u2192 ".join(o.get("contracts") or o.get("chain") or [])]
                  for o in deep],
             ))
 
     seq = d.get("sequenceDiagrams", {})
     if seq.get("callbackPatterns"):
         parts.append(_h2("Callback Patterns"))
+        # `CallbackPattern` is {source, reEntrantParticipant, callChain} — the
+        # old caller/callee reads never matched. (#2865)
         for cb in seq["callbackPatterns"]:
-            parts.append(
-                f"- **{cb.get('caller', '')}** \u2192 "
-                f"{cb.get('callee', '')} \u2192 callback "
-                f"(depth: {cb.get('depth', 0)})"
+            chain = cb.get("callChain") or []
+            tail = (
+                " \u2192 ".join(chain) if chain
+                else f"depth: {cb.get('depth', 0)}"
             )
+            source = cb.get("source", "") or cb.get("caller", "")
+            participant = (
+                cb.get("reEntrantParticipant", "") or cb.get("callee", ""))
+            parts.append(
+                f"- **{source}** \u2192 {participant} \u2192 callback ({tail})")
 
     cfgs = d.get("cfgFacts", [])
     if cfgs:

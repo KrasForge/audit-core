@@ -63,10 +63,71 @@ def nodes_in_cycles(adj: dict[str, list[str]]) -> set[str]:
     return {str(x) for (x,) in model.query("in_cycle")}
 
 
+#: Above this many nodes the unindexed 4-literal `diamond` join in graph.dl is
+#: too slow to run on a whole-project inheritance graph (measured: 57 s on 222
+#: contracts). The direct computation below is the same relation, evaluated with
+#: an explicit index. (#2723)
+_DATALOG_DIAMOND_MAX_NODES = 60
+
+
 def diamond_pairs(adj: dict[str, list[str]]) -> list[tuple[str, str]]:
-    """Sorted ``(descendant, sharedAncestor)`` diamond apex pairs over *adj*."""
-    model = _engine(adj).run()
-    pairs = {(str(d), str(a)) for (d, a) in model.query("diamond")}
+    """Sorted ``(descendant, sharedAncestor)`` diamond apex pairs over *adj*.
+
+    Semantics are exactly ``graph.dl``'s ``diamond(D, A) :- edge(P1, D),
+    edge(P2, D), ne(P1, P2), up(P1, A), up(P2, A)`` with ``up`` reflexive. The
+    rule engine evaluates that join with no indexing, and production
+    ``graph_analysis.find_diamonds`` runs it on an uncapped whole-project
+    inheritance graph — 57 s on a 222-contract input. Small graphs still go
+    through the ruleset (so the declarative definition stays the reference and
+    why-provenance keeps working); larger ones use the indexed equivalent
+    below. (#2723)
+    """
+    if len(_nodes_of(adj)) <= _DATALOG_DIAMOND_MAX_NODES:
+        model = _engine(adj).run()
+        return sorted({(str(d), str(a)) for (d, a) in model.query("diamond")})
+    return _diamond_pairs_indexed(adj)
+
+
+def _nodes_of(adj: dict[str, list[str]]) -> set[str]:
+    nodes = set(adj)
+    for kids in adj.values():
+        nodes.update(kids)
+    return nodes
+
+
+def _up_sets(adj: dict[str, list[str]]) -> dict[str, set[str]]:
+    """``node -> {itself} | ancestors`` over reversed edges (reflexive ``up``)."""
+    parents = _parents_of(adj)
+    up: dict[str, set[str]] = {}
+
+    def walk(n: str) -> set[str]:
+        cached = up.get(n)
+        if cached is not None:
+            return cached
+        up[n] = {n}                      # guards cycles while expanding
+        acc = {n}
+        for parent in parents.get(n, []):
+            acc |= walk(parent)
+        up[n] = acc
+        return acc
+
+    for n in _nodes_of(adj):
+        walk(n)
+    return up
+
+
+def _diamond_pairs_indexed(adj: dict[str, list[str]]) -> list[tuple[str, str]]:
+    """``diamond`` evaluated with an ancestor index instead of a blind join. (#2723)"""
+    parents = _parents_of(adj)
+    up = _up_sets(adj)
+    pairs: set[tuple[str, str]] = set()
+    for desc, ps in parents.items():
+        uniq = sorted(set(ps))
+        if len(uniq) < 2:
+            continue
+        for i, p1 in enumerate(uniq):
+            for p2 in uniq[i + 1:]:
+                pairs.update((desc, a) for a in up.get(p1, set()) & up.get(p2, set()))
     return sorted(pairs)
 
 

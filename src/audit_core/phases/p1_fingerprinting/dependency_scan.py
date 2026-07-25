@@ -379,13 +379,65 @@ class _FileScanResult:
     hardcoded_addresses: list[str] = field(default_factory=list)
 
 
+def _blank_comments(text: str) -> str:
+    """Blank ``//`` and ``/* */`` comments to spaces, preserving length. (#3010)
+
+    Offsets and line numbers are unchanged, so a caller can still map a match
+    back to the real source.
+
+    String literals are deliberately KEPT: an import path is a string literal
+    (``import "@openzeppelin/contracts/access/AccessControl.sol"``) and is the
+    primary evidence for most dependency patterns, so blanking literals would
+    trade a prose false positive for losing every import-based detection. A
+    quote-aware scan still prevents a ``//`` inside a literal from starting a
+    comment.
+    """
+    out = list(text)
+    i, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        if c in "\"'":
+            quote = c
+            i += 1
+            while i < n and text[i] != quote:
+                if text[i] == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                i += 1
+            i += 1                      # step past the closing quote
+            continue
+        if c == "/" and i + 1 < n and text[i + 1] == "/":
+            while i < n and text[i] != "\n":
+                out[i] = " "
+                i += 1
+            continue
+        if c == "/" and i + 1 < n and text[i + 1] == "*":
+            end = text.find("*/", i + 2)
+            end = n if end == -1 else end + 2
+            for j in range(i, end):
+                if text[j] != "\n":
+                    out[j] = " "
+            i = end
+            continue
+        i += 1
+    return "".join(out)
+
+
 def _scan_file(path: Path, rel: str) -> _FileScanResult:
     """Scan a single Solidity file for dependency patterns."""
     result = _FileScanResult(path=rel)
     try:
-        text = path.read_text(errors="replace")
+        raw_text = path.read_text(errors="replace")
     except OSError:
         return result
+
+    # Dependency patterns were matched against the RAW file, comments included —
+    # unlike the sibling p1 detectors, which strip first — so ordinary NatSpec
+    # prose ("see the Chainlink oracle docs", "TODO: migrate off Uniswap")
+    # registered a dependency the contract does not use. Blanking is
+    # length-preserving, so every offset/line the rest of this function derives
+    # still points at the real source. (#3010)
+    text = _blank_comments(raw_text)
 
     for dep_def in _DEP_DEFS:
         if dep_def.pattern.search(text):
@@ -397,7 +449,8 @@ def _scan_file(path: Path, rel: str) -> _FileScanResult:
         if imp not in result.oz_imports:
             result.oz_imports.append(imp)
 
-    # Hardcoded addresses (skip comment lines)
+    # Hardcoded addresses: the blanked text has already dropped comments, so a
+    # documented example address no longer counts as a hardcoded dependency.
     for line in text.splitlines():
         stripped = line.strip()
         if stripped.startswith("//") or stripped.startswith("*"):
