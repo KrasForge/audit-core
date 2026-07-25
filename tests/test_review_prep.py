@@ -297,8 +297,11 @@ contract T {
     by_func: dict[str, set[str]] = {}
     for s in sites:
         by_func.setdefault(s.function, set()).add(s.transferType)
-    # (a) nested-call first arg of a 2-arg transfer → NOT native
+    # (a) nested-call first arg of a 2-arg transfer → NOT native, but it IS an
+    # ERC20 transfer. Only the negative half was pinned here, so the site
+    # silently falling out of *both* buckets went unnoticed. (#2386, #2388)
     assert "native-transfer" not in by_func.get("a", set())
+    assert "ERC20-transfer" in by_func.get("a", set())
     # (b) single arg with one nested-paren group → still native
     assert "native-transfer" in by_func.get("b", set())
     # (c) plain single-arg → still native
@@ -1661,3 +1664,249 @@ pub fn set_admin_wrapped(
     names = {e.function for e in _auth_rs(tmp_path)}
     assert "set_admin" in names
     assert "set_admin_wrapped" in names, "rustfmt-wrapped fn was dropped"
+
+
+# ── #2386 / #2388 — ERC20 transfer with a parenthesised first argument ────
+
+
+def test_erc20_transfer_with_parenthesised_first_arg(tmp_path: Path) -> None:
+    # The ERC20 arm's first-arg class `[^)]+` could not cross the inner `)` of a
+    # cast or call, and the native arm refuses a top-level comma — so an everyday
+    # sweep/withdraw idiom (`token.transfer(address(this), bal)`,
+    # `token.transfer(owner(), amount)`) produced NO transfer site at all, and the
+    # value moved by those lines never reached 4A.1's value-flow map. (#2386, #2388)
+    _write(tmp_path / "src" / "V.sol", """
+contract V {
+    function a() external { token.transfer(address(vault), amount); }
+    function b() external { token.transfer(owner(), fee); }
+    function c() external { IERC20(token).transfer(getRecipient(), amount); }
+    function d() external { token.transfer(address(this), bal); }
+}
+""")
+    sites = _scan_transfer_py(tmp_path, [tmp_path / "src"])
+    by_func: dict[str, set[str]] = {}
+    for s in sites:
+        by_func.setdefault(s.function, set()).add(s.transferType)
+    for fn in ("a", "b", "c", "d"):
+        assert "ERC20-transfer" in by_func.get(fn, set()), fn
+        assert "native-transfer" not in by_func.get(fn, set()), fn
+
+
+def test_native_transfer_still_excludes_two_arg_forms(tmp_path: Path) -> None:
+    # Guard the other direction of #2386/#2388: widening the ERC20 arm must not
+    # let a single-argument native transfer (with or without a nested paren group)
+    # fall into the ERC20 bucket, or every ETH payout would be mislabelled a token
+    # move.
+    _write(tmp_path / "src" / "N.sol", """
+contract N {
+    function a() external { payable(msg.sender).transfer(amount); }
+    function b() external { to.transfer(address(this).balance); }
+}
+""")
+    sites = _scan_transfer_py(tmp_path, [tmp_path / "src"])
+    by_func: dict[str, set[str]] = {}
+    for s in sites:
+        by_func.setdefault(s.function, set()).add(s.transferType)
+    for fn in ("a", "b"):
+        assert by_func.get(fn) == {"native-transfer"}, fn
+
+
+# ── #2391 / #2392 — Soroban clients bound to a local ─────────────────────
+
+
+def test_soroban_bound_token_client_yields_transfer_sites(tmp_path: Path) -> None:
+    # Every SEP-41 pattern required `token::Client` on the call's own line, so the
+    # idiomatic two-statement form (bind the client, then call it) produced zero
+    # transferSites — 4A.1's value-flow map and 4B's untracedTransferSites came
+    # back empty for a contract that plainly moves value. (#2391, #2392)
+    _write(tmp_path / "src" / "lib.rs", """
+pub fn withdraw(env: Env, from: Address, to: Address, amount: i128) {
+    let client = token::Client::new(&env, &get_token(&env));
+    client.transfer(&from, &to, &amount);
+    client.burn(&from, &amount);
+    client.mint(&to, &amount);
+}
+""")
+    sites = scan_transfer_sites(tmp_path, skip_tools=True, fingerprint=_FP_SOROBAN)
+    types = {s.transferType for s in sites}
+    assert "SEP41-transfer" in types
+    assert "SEP41-burn" in types
+    assert "SEP41-mint" in types
+    assert all(s.function == "withdraw" for s in sites)
+
+
+def test_soroban_bound_client_handles_sep41_arg_order(tmp_path: Path) -> None:
+    # The only unanchored fallback was `.transfer(&env`, which requires the FIRST
+    # argument to be the env — the real SEP-41 signature `transfer(&from, &to,
+    # &amount)` never is, so a deposit into the contract was invisible. (#2392)
+    from audit_core.phases.p4_manual_review.automated_review_prep import (
+        _scan_transfer_rs,
+    )
+    _write(tmp_path / "src" / "lib.rs", """
+pub fn deposit(env: Env, from: Address, amount: i128) {
+    from.require_auth();
+    let client = token::Client::new(&env, &Self::token_id(&env));
+    client.transfer(&from, &env.current_contract_address(), &amount);
+}
+""")
+    sites = _scan_transfer_rs(tmp_path)
+    assert any(
+        s.transferType == "SEP41-transfer" and s.function == "deposit"
+        for s in sites
+    )
+
+
+def test_soroban_bound_client_scope_is_the_function(tmp_path: Path) -> None:
+    # Soundness half of #2391: the binding is what makes a `.transfer(` a *token*
+    # move, so a same-named local in another function — never bound to a token
+    # client — must not be credited a SEP-41 site. A fabricated value-flow edge
+    # costs an auditor as much as a missed one.
+    from audit_core.phases.p4_manual_review.automated_review_prep import (
+        _scan_transfer_rs,
+    )
+    _write(tmp_path / "src" / "lib.rs", """
+pub fn moves(env: Env) {
+    let client = token::Client::new(&env, &addr);
+    client.transfer(&a, &b, &amount);
+}
+pub fn unrelated(env: Env) {
+    client.transfer(&a, &b, &amount);
+}
+""")
+    sites = _scan_transfer_rs(tmp_path)
+    assert {s.function for s in sites} == {"moves"}
+
+
+# ── #2395 / #2397 — rg fast paths must strip block comments too ──────────
+
+
+def _fake_rg(repo: Path):
+    """A ``run`` side-effect that emulates ``rg --no-heading -n -e PAT DIRS``."""
+    import re as _re
+
+    def _side_effect(cmd, *args, **kwargs):
+        pattern = cmd[cmd.index("-e") + 1]
+        regex = _re.compile(pattern)
+        out: list[str] = []
+        for d in cmd[cmd.index("-e") + 2:]:
+            for sol in sorted(Path(d).rglob("*.sol")):
+                lines = sol.read_text().split("\n")
+                for i, line in enumerate(lines, 1):
+                    if regex.search(line):
+                        out.append(f"{sol}:{i}:{line}")
+        return CompletedProcess(
+            cmd, returncode=0 if out else 1, stdout="\n".join(out), stderr="",
+        )
+
+    return _side_effect
+
+
+_BLOCK_COMMENT_SRC = """contract T {
+    function f() external {
+        /* token.transferFrom(a, b, c);
+           selfdestruct(payable(owner)); */
+        token.safeTransfer(to, amount);
+        require(tx.origin == owner);
+    }
+}
+"""
+
+
+def test_scan_transfer_rg_drops_block_commented_sites(tmp_path: Path) -> None:
+    # The rg path (the default whenever ripgrep is installed) re-checked a hit
+    # with `_strip_line_comment`, which only knows `//` — so a transfer call
+    # inside a `/* … */` block was emitted as a live site, while the Python
+    # fallback dropped it. The same repo produced different transfer sites
+    # depending only on whether rg happened to be on PATH. (#2395, #2397)
+    from audit_core.phases.p4_manual_review.automated_review_prep import (
+        _scan_transfer_rg,
+    )
+    _write(tmp_path / "src" / "T.sol", _BLOCK_COMMENT_SRC)
+    dirs = [tmp_path / "src"]
+    mod = "audit_core.phases.p4_manual_review.automated_review_prep"
+    with patch(f"{mod}.run", side_effect=_fake_rg(tmp_path)):
+        rg_sites = _scan_transfer_rg(tmp_path, dirs)
+    py_sites = _scan_transfer_py(tmp_path, dirs)
+    assert {(s.transferType, s.line) for s in rg_sites} == {
+        (s.transferType, s.line) for s in py_sites
+    }
+    assert {s.transferType for s in rg_sites} == {"ERC20-safeTransfer"}
+
+
+def test_gas_rg_drops_block_commented_patterns(tmp_path: Path) -> None:
+    # Same divergence on 4A.5: a `selfdestruct(`/`delegatecall(` inside a
+    # `/* … */` block was reported as a real gas/DoS site on the rg path and
+    # dropped on the Python path. (#2395, #2397)
+    from audit_core.phases.p4_manual_review.automated_review_prep import _gas_rg
+
+    _write(tmp_path / "src" / "T.sol", _BLOCK_COMMENT_SRC)
+    dirs = [tmp_path / "src"]
+    mod = "audit_core.phases.p4_manual_review.automated_review_prep"
+    with patch(f"{mod}.run", side_effect=_fake_rg(tmp_path)):
+        rg_patterns = _gas_rg(tmp_path, dirs)
+    py_patterns = _gas_py(tmp_path, dirs)
+    assert {(p.pattern, p.line) for p in rg_patterns} == {
+        (p.pattern, p.line) for p in py_patterns
+    }
+    assert "selfdestruct" not in {p.pattern for p in rg_patterns}
+
+
+# ── #2398 / #2400 — _MODIFIER_RE must stop at a `;` ──────────────────────
+
+
+def test_modifier_not_credited_to_a_declaration_only_function(
+    tmp_path: Path,
+) -> None:
+    # `_MODIFIER_RE`'s `[^{]*` tail spanned the `;` of a body-less declaration and
+    # took the NEXT function's modifier, so `pendingReward` was reported as
+    # onlyOwner-guarded while `setFee` — the function actually carrying the guard
+    # — disappeared from the auth surface (finditer matches are non-overlapping,
+    # and `_scan_unguarded_writers` skips anything with a modifier). (#2398)
+    _write(tmp_path / "src" / "C.sol", """
+abstract contract C {
+    function pendingReward(address u) external view returns (uint256);
+    function setFee(uint256 f) external onlyOwner { fee = f; }
+}
+""")
+    entries = _auth_py(tmp_path, [tmp_path / "src"])
+    guarded = {e.function: e.modifiers for e in entries if e.modifiers}
+    assert guarded == {"setFee": ["onlyOwner"]}
+    assert "pendingReward" not in guarded
+
+
+def test_abstract_declaration_does_not_absorb_the_next_guard(
+    tmp_path: Path,
+) -> None:
+    # Same `[^{;]*` gap, upgrade flavour: an abstract `_authorizeUpgrade`
+    # declaration absorbed `setImplementation`'s `onlyOwner`, so the Auth Surface
+    # table rendered a fabricated guard on the declaration and showed no guard at
+    # all on the function that upgrades the implementation. (#2400)
+    _write(tmp_path / "src" / "B.sol", """
+abstract contract Base {
+    function _authorizeUpgrade(address n) internal virtual;
+
+    function setImplementation(address n) external onlyOwner {
+        impl = n;
+    }
+}
+""")
+    entries = _auth_py(tmp_path, [tmp_path / "src"])
+    guarded = {e.function: e.modifiers for e in entries if e.modifiers}
+    assert guarded == {"setImplementation": ["onlyOwner"]}
+
+
+def test_modifier_on_a_body_less_declaration_is_still_recorded(
+    tmp_path: Path,
+) -> None:
+    # An abstract function may legally carry a modifier on a `;`-terminated
+    # declaration; tightening the tail to `[^{;]*` must not lose that guard.
+    # (#2398, #2400)
+    _write(tmp_path / "src" / "A.sol", """
+abstract contract A {
+    function sweep(address t) external virtual onlyOwner;
+}
+""")
+    entries = _auth_py(tmp_path, [tmp_path / "src"])
+    assert {e.function: e.modifiers for e in entries if e.modifiers} == {
+        "sweep": ["onlyOwner"],
+    }

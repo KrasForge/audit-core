@@ -134,6 +134,34 @@ def _strip_line_comment(line: str) -> str:
     return line[:idx] if idx != -1 else line
 
 
+def _stripped_source_line(
+    full: Path, lineno: int, cache: dict[Path, list[str] | None],
+) -> str | None:
+    """Comment-blanked text of 1-based *lineno* in *full*, ``None`` if unreadable.
+
+    The ripgrep paths see one matched line at a time, so they re-checked hits
+    with ``_strip_line_comment`` — which removes a trailing ``//`` but knows
+    nothing about ``/* … */``. A call living inside a block comment therefore
+    survived on the (default) rg path while the pure-Python fallback dropped it,
+    so the very same repo produced different transfer/gas sites depending only on
+    whether ripgrep happened to be installed. Blank the whole file's comments
+    once per scan and re-check the hit's own line instead;
+    ``_strip_sol_comments`` preserves offsets, so 1-based numbering still lines
+    up. Split on ``"\\n"`` only, matching rg's ``-n`` numbering. (#2395, #2397)
+    """
+    if full not in cache:
+        try:
+            text = full.read_text(errors="replace")
+        except OSError:
+            cache[full] = None
+        else:
+            cache[full] = _strip_sol_comments(text).split("\n")
+    lines = cache[full]
+    if lines is None or not 1 <= lineno <= len(lines):
+        return None
+    return lines[lineno - 1]
+
+
 # ── 4A.1  Transfer Site Mapping ─────────────────────────────────────────
 
 _TRANSFER_PATTERNS: list[tuple[str, str]] = [
@@ -151,7 +179,15 @@ _TRANSFER_PATTERNS: list[tuple[str, str]] = [
     (r"\btransferFrom\s*\(", "ERC20-transferFrom"),
     (r"\bsafeTransferFrom\s*\(", "ERC20-safeTransferFrom"),
     (r"\.safeTransfer\s*\(", "ERC20-safeTransfer"),
-    (r"\.transfer\s*\(\s*[^)]+,\s*[^)]+\)", "ERC20-transfer"),
+    # Two-arg ERC20 ``transfer``. The first argument gets the same balanced
+    # ``(...)`` allowance the native arm above has: the old first-arg class
+    # ``[^)]+`` could not cross the inner ``)`` of a cast or call, so an everyday
+    # sweep/withdraw idiom (``token.transfer(address(this), bal)``,
+    # ``token.transfer(owner(), amount)``) matched neither this pattern nor the
+    # native one and produced *no* transfer site at all. Terminating at the
+    # top-level comma (rather than demanding the closing paren) keeps a second
+    # argument that itself contains parens in scope. (#2386, #2388)
+    (r"\.transfer\s*\(\s*(?:[^,()]|\([^()]*\))+,", "ERC20-transfer"),
     # mint/burn: match the internal underscore form (``_mint``/``_burn``) *and*
     # the bare method-call form (``.mint(``/``.burn(``). External value-creation
     # calls such as ``IToken(a).mint(...)`` and the Soroban-style one-line
@@ -176,6 +212,50 @@ _RS_TRANSFER_PATTERNS: list[tuple[str, str]] = [
     (r"\.transfer\(&env\b|\.transfer\(env\b", "SEP41-transfer"),
     (r"\bbalance\s*\+\s*=|\bbalance\s*-\s*=", "balance-mutation"),
 ]
+
+# Every ``token::Client``-anchored pattern above needs the constructor on the
+# *call's own line*, which only the chained one-liner
+# ``token::Client::new(&env, &a).transfer(...)`` satisfies. The idiomatic Soroban
+# shape binds the client to a local first and calls it on later lines, so a
+# contract that plainly moves value produced zero ``transferSites`` — leaving
+# 4A.1's value-flow map and 4B's ``untracedTransferSites`` empty. Record the
+# local a *token* client is bound to and match the SEP-41 methods on it: the
+# binding is what makes the call a token transfer, so tracking it keeps the
+# signal sound instead of labelling every bare ``.transfer(`` in a Rust repo.
+# (#2391, #2392)
+_RS_CLIENT_BIND_RE = re.compile(
+    r"\blet\s+(?:mut\s+)?(\w+)\s*(?::[^=]+)?=\s*"
+    r"(?:\w+\s*::\s*)*(?:token\s*::\s*Client|TokenClient|StellarAssetClient)"
+    r"\s*::\s*new\s*\(",
+)
+
+_RS_CLIENT_METHOD_LABELS: dict[str, str] = {
+    "transfer": "SEP41-transfer",
+    "transfer_from": "SEP41-transfer-from",
+    "burn": "SEP41-burn",
+    "burn_from": "SEP41-burn-from",
+    "mint": "SEP41-mint",
+    "approve": "SEP41-approve",
+}
+
+# Longest first so ``transfer_from``/``burn_from`` win over their prefixes.
+_RS_CLIENT_METHOD_ALT = "|".join(
+    sorted(_RS_CLIENT_METHOD_LABELS, key=len, reverse=True)
+)
+
+
+def _rs_bound_client_labels(line: str, bound: set[str]) -> list[str]:
+    """SEP-41 labels for calls made on a local bound to a token client. (#2391)"""
+    if not bound:
+        return []
+    names = "|".join(re.escape(n) for n in sorted(bound))
+    # ``re`` caches compiled patterns internally, so the per-line lookup here is
+    # a dict hit rather than a recompile.
+    pattern = rf"\b(?:{names})\s*\.\s*(?P<m>{_RS_CLIENT_METHOD_ALT})\s*\("
+    return [
+        _RS_CLIENT_METHOD_LABELS[m.group("m")]
+        for m in re.finditer(pattern, line)
+    ]
 
 
 def _resolve_is_soroban(
@@ -250,19 +330,29 @@ def _scan_transfer_rs(repo: Path) -> list[TransferSite]:
             rel = rs.name
 
         current_fn = ""
+        # Locals bound to a token client, cleared at each function header — a
+        # ``let`` binding is function-scoped, so a client bound in one function
+        # must not credit a same-named local in the next. (#2391, #2392)
+        bound: set[str] = set()
         for i, line in enumerate(text.splitlines(), 1):
+            if _RS_ANY_FN_RE.search(line):
+                bound = set()
             fm = fn_re.search(line)
             if fm:
                 current_fn = fm.group(1)
-            for regex, ttype in compiled:
-                if regex.search(line):
-                    sites.append(TransferSite(
-                        file=rel,
-                        line=i,
-                        function=current_fn,
-                        transferType=ttype,
-                        snippet=line.strip(),
-                    ))
+            bm = _RS_CLIENT_BIND_RE.search(line)
+            if bm:
+                bound.add(bm.group(1))
+            ttypes = [t for regex, t in compiled if regex.search(line)]
+            ttypes.extend(_rs_bound_client_labels(line, bound))
+            for ttype in ttypes:
+                sites.append(TransferSite(
+                    file=rel,
+                    line=i,
+                    function=current_fn,
+                    transferType=ttype,
+                    snippet=line.strip(),
+                ))
     return _dedup_sites(sites)
 
 
@@ -283,6 +373,7 @@ def _rg_failed(returncode: int, pattern: str) -> bool:
 def _scan_transfer_rg(repo: Path, dirs: list[Path]) -> list[TransferSite]:
     """Use ripgrep for fast multi-pattern scan."""
     sites: list[TransferSite] = []
+    stripped: dict[Path, list[str] | None] = {}
     for pattern, ttype in _TRANSFER_PATTERNS:
         dir_args: list[str] = []
         for d in dirs:
@@ -304,9 +395,17 @@ def _scan_transfer_rg(repo: Path, dirs: list[Path]) -> list[TransferSite]:
             parsed = _parse_rg_line(line, ttype, repo)
             if not parsed:
                 continue
-            # Drop hits that live only inside a line comment — the auth/value
-            # paths are otherwise comment-stripped and must agree. (#1918)
-            if not compiled.search(_strip_line_comment(parsed.snippet)):
+            # Drop hits that live only inside a comment — the auth/value paths
+            # are otherwise comment-stripped and must agree (#1918). Re-check
+            # against the whole file's comment-blanked text so a ``/* … */``
+            # block is dropped here too, exactly as ``_scan_transfer_py`` does;
+            # fall back to the single-line strip when the file can't be re-read,
+            # so an unreadable file degrades rather than losing the hit.
+            # (#2395, #2397)
+            probe = _stripped_source_line(repo / parsed.file, parsed.line, stripped)
+            if probe is None:
+                probe = _strip_line_comment(parsed.snippet)
+            if not compiled.search(probe):
                 continue
             sites.append(parsed)
     return _resolve_functions(_dedup_sites(sites), repo)
@@ -407,8 +506,17 @@ def _dedup_sites(sites: list[TransferSite]) -> list[TransferSite]:
 
 # ── 4A.2  Auth Surface Extraction ───────────────────────────────────────
 
+# The signature tail stops at ``;`` as well as ``{``, mirroring ``_FUNC_SIG_RE``
+# below. ``[^{]*`` matched ``;`` and newlines, so a body-less declaration
+# (``function _authorizeUpgrade(address) internal virtual;``) swallowed the gap
+# up to the *next* function's modifier: the unguarded declaration was reported as
+# ``onlyOwner``-guarded and — ``finditer`` matches being non-overlapping — the
+# genuinely guarded function vanished from the auth surface entirely (it also
+# can't reappear via ``_scan_unguarded_writers``, which skips anything with a
+# modifier). A real signature never contains a ``;`` between ``)`` and its body,
+# so excluding it costs nothing. (#2398, #2400)
 _MODIFIER_RE = re.compile(
-    r"function\s+(\w+)\s*\([^)]*\)[^{]*\b(onlyOwner|onlyRole|onlyAdmin"
+    r"function\s+(\w+)\s*\([^)]*\)[^{;]*\b(onlyOwner|onlyRole|onlyAdmin"
     r"|requiresAuth|auth|whenNotPaused|initializer|reinitializer)\b",
 )
 
@@ -1456,6 +1564,7 @@ def _gas_rs(repo: Path) -> list[GasPattern]:
 
 def _gas_rg(repo: Path, dirs: list[Path]) -> list[GasPattern]:
     results: list[GasPattern] = []
+    stripped: dict[Path, list[str] | None] = {}
     for pattern, label in _GAS_PATTERNS:
         dir_args = [str(d) for d in dirs]
         if not dir_args:
@@ -1476,17 +1585,27 @@ def _gas_rg(repo: Path, dirs: list[Path]) -> list[GasPattern]:
             if not m:
                 continue
             snippet = m.group(3).strip()
-            # Drop hits that live only inside a line comment (keep parity with
-            # the comment-stripped Python path). (#1918)
-            if not compiled.search(_strip_line_comment(snippet)):
-                continue
-            if not _gas_pattern_hit(label, snippet):
-                continue
             fpath = m.group(1)
             try:
                 fpath = str(Path(fpath).relative_to(repo))
             except ValueError:
                 pass
+            # Drop hits that live only inside a comment (keep parity with the
+            # comment-stripped Python path) (#1918). The single-line strip only
+            # knew ``//``, so a ``selfdestruct(``/``delegatecall(`` inside a
+            # ``/* … */`` block was reported as a live site here while
+            # ``_gas_py`` dropped it — re-check the file's comment-blanked line
+            # instead, degrading to the old check if it can't be read.
+            # (#2395, #2397)
+            probe = _stripped_source_line(repo / fpath, int(m.group(2)), stripped)
+            if probe is None:
+                probe = _strip_line_comment(snippet)
+            if not compiled.search(probe):
+                continue
+            # Judge the gas-cap exclusion on the same comment-blanked text the
+            # Python path uses, so both agree on a commented-out ``gas:``.
+            if not _gas_pattern_hit(label, probe):
+                continue
             results.append(GasPattern(
                 file=fpath,
                 line=int(m.group(2)),

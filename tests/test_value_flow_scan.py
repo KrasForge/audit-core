@@ -5,6 +5,7 @@ from __future__ import annotations
 from audit_core.models import (
     ApprovalExposureEntry,
     ReturnValueAssumption,
+    TokenCompatibilityCheck,
     TokenCompatibilityEntry,
     ValueFlow,
 )
@@ -15,6 +16,7 @@ from audit_core.phases.p1_fingerprinting.value_flow_scan import (
     BLOCK_SENSITIVE_TIMING_PATTERN,
     BLOCKLIST_PATTERN,
     BPS_CONSTANT_PATTERN,
+    BRIDGE_CUSTODY_PATTERN,
     CALLBACK_TRIGGER_PATTERN,
     DECIMALS_CALL_PATTERN,
     DEVIATION_CHECK_PATTERN,
@@ -28,8 +30,10 @@ from audit_core.phases.p1_fingerprinting.value_flow_scan import (
     GRACE_PERIOD_PATTERN,
     HARDCODED_DECIMAL_PATTERN,
     LATEST_ROUND_DATA_PATTERN,
+    LOW_LEVEL_CALL_PATTERN,
     MEV_FRONTRUN_PATTERN,
     MEV_SANDWICH_PATTERN,
+    MULTI_ENTRY_POINT_PATTERN,
     PAUSABLE_TOKEN_PATTERN,
     PHANTOM_OVERFLOW_PATTERN,
     REBASING_PATTERN,
@@ -58,8 +62,10 @@ from audit_core.phases.p1_fingerprinting.value_flow_scan import (
     _collect_source_files,
     _detect_accounting_model,
     _FileScanResult,
+    _latest_round_data_vars,
     _scan_approval_exposure,
     _scan_file,
+    _scan_permit2_usage,
     _scan_return_value_assumptions,
     _scan_rs_value_flow,
     _scan_signature_semantics,
@@ -2376,11 +2382,12 @@ contract Strategy {
         assert entries[0].risk == "low"
 
     def test_upgradeable_spender_critical(self):
+        # Rewritten for #3207: the spender identifier — not the scanned file's
+        # own proxy plumbing — is what makes an approval critical.
         src = """
-import {TransparentUpgradeableProxy} from "openzeppelin/proxy/transparent/TransparentUpgradeableProxy.sol";
 contract Strategy {
     function initialize() external {
-        asset.approve(lendingPool, type(uint256).max);
+        asset.approve(upgradeableLendingPool, type(uint256).max);
     }
 }
 """
@@ -3196,3 +3203,341 @@ def test_domain_separator_cached_still_flagged_when_really_cached() -> None:
         "}\n"
     )
     assert DOMAIN_SEP_CACHED_PATTERN.search(src)
+
+
+def test_eth_transfer_call_value_tolerates_whitespace() -> None:
+    # `to.call{ value: amt }("")` — a valid and used formatting — matched
+    # neither the ETH-transfer nor the low-level-call pattern, so a payout
+    # contract whose only ETH egress is written that way scanned with
+    # eth_transfers = 0 and the whole native-ETH lane was skipped. (#3201)
+    for src in (
+        'to.call{value: amt}("");',
+        'to.call{ value: amt }("");',
+        'to.call{value : amt}("");',
+        '(bool ok, ) = payable(to).call{ value: amt }("");',
+    ):
+        assert ETH_TRANSFER_PATTERN.search(src), src
+        assert LOW_LEVEL_CALL_PATTERN.search(src), src
+    # The ERC-20 exclusion from #921 must survive.
+    assert not ETH_TRANSFER_PATTERN.search("token.transfer(to, amount);")
+
+
+def test_low_level_call_pattern_matches_call_options() -> None:
+    # `.call(` was required literally, so every value-carrying / gas-capped
+    # low-level call — the ones that matter most for reentrancy — was missing
+    # from low_level_calls. (#3201)
+    assert LOW_LEVEL_CALL_PATTERN.search('to.call{value: amt}("");')
+    assert LOW_LEVEL_CALL_PATTERN.search("impl.delegatecall{gas: g}(data);")
+    assert LOW_LEVEL_CALL_PATTERN.search("target.staticcall(data);")
+    assert not LOW_LEVEL_CALL_PATTERN.search("recall(data);")
+
+
+def test_scan_file_native_eth_via_spaced_call_value(tmp_path) -> None:
+    # tokenSurface.nativeEth stayed false for a payout contract whose only ETH
+    # egress is `to.call{ value: amt }("")`, silently dropping the force-sent
+    # ETH / receive-fallback / ETH-reentrancy lane. (#3201)
+    sol = tmp_path / "Payout.sol"
+    sol.write_text(
+        """
+pragma solidity ^0.8.0;
+contract Payout {
+    function pay(address to, uint256 amt) external {
+        (bool ok, ) = to.call{ value: amt }("");
+        require(ok, "fail");
+    }
+}
+"""
+    )
+    result = _scan_file(sol, "Payout.sol")
+    assert result.eth_transfers >= 1
+    assert result.native_eth is True
+    assert result.low_level_calls >= 1
+    assert _build_token_surface([result], {}).nativeEth is True
+
+
+def test_bridge_custody_nonce_increment_matches() -> None:
+    # The `nonce++` alternative sat inside a `\b(...)\b` group, so it demanded a
+    # word char right after `++`; real Solidity writes `nonce++;`/`nonce++)`, so
+    # the arm never fired and a bridge whose only replay marker is `nonce++`
+    # produced no custody signal. (#3202)
+    for src in ("nonce++;", "nonce ++;", "processed[id] = nonce++;", "f(nonce++)"):
+        assert BRIDGE_CUSTODY_PATTERN.search(src), src
+
+
+def test_scan_file_bridge_custody_from_nonce_increment(tmp_path) -> None:
+    # With `nonce++` as its only listed identifier the file recorded
+    # bridge_custody_signals = [], so _build_value_custody never filed it under
+    # valueCustody.direct as bridge custody. (#3202)
+    sol = tmp_path / "Bridge.sol"
+    sol.write_text(
+        """
+pragma solidity ^0.8.0;
+contract Bridge {
+    uint256 public nonce;
+    function send(bytes calldata payload) external {
+        emit Sent(nonce++, payload);
+    }
+}
+"""
+    )
+    result = _scan_file(sol, "Bridge.sol")
+    assert result.bridge_custody_signals == ["nonce++"]
+    custody = _build_value_custody([result])
+    assert any("bridge custody: nonce++" in d for d in custody.direct)
+
+
+def test_latest_round_data_binding_handles_cast_receiver() -> None:
+    # `AggregatorV3Interface(oracle).latestRoundData()` — the dominant Chainlink
+    # idiom — has a receiver ending in `)`, which the destructure regex could not
+    # match, so the renamed-variable binding from #948 never engaged. (#3203)
+    src = (
+        "(, int256 assetPrice, , uint256 lastUpdate, ) = "
+        "AggregatorV3Interface(oracle).latestRoundData();"
+    )
+    price_vars, updated_vars = _latest_round_data_vars(src)
+    assert price_vars == {"assetPrice"}
+    assert updated_vars == {"lastUpdate"}
+
+
+def test_oracle_staleness_not_flagged_for_cast_idiom(tmp_path) -> None:
+    # A feed read through the cast idiom with a correct staleness guard was still
+    # reported under oracleRisks.timeStalenessGaps — a false alarm on the most
+    # common Chainlink integration there is. (#3203)
+    sol = tmp_path / "O.sol"
+    sol.write_text(
+        """
+pragma solidity ^0.8.0;
+contract O {
+    function price(address oracle) external view returns (int256) {
+        (, int256 assetPrice, , uint256 lastUpdate, ) =
+            AggregatorV3Interface(oracle).latestRoundData();
+        require(block.timestamp - lastUpdate <= 3600, "stale");
+        require(assetPrice > 0, "bad price");
+        return assetPrice;
+    }
+}
+"""
+    )
+    result = _scan_file(sol, "O.sol")
+    assert result.has_oracle_staleness_check is True
+    assert result.has_oracle_zero_price_check is True
+    risks = _build_oracle_risks([result])
+    assert risks.timeStalenessGaps == []
+    assert risks.unvalidatedZeroPrice == []
+
+
+def test_multi_entry_point_pattern_ignores_bare_target() -> None:
+    # `target` is one of the commonest identifiers in Solidity, so a timelock or
+    # executor that also moved tokens got a fabricated Sai-style dual-address
+    # warning; `token[A-Z]` was neutralised by re.IGNORECASE. (#3204)
+    assert not MULTI_ENTRY_POINT_PATTERN.search(
+        "function execute(address target, bytes calldata data) external {"
+    )
+    assert not MULTI_ENTRY_POINT_PATTERN.search("// pick the target contract")
+    assert not MULTI_ENTRY_POINT_PATTERN.search(
+        "address tokenaddress; address tokenaddress2;"
+    )
+    # The real dual-address shapes must still fire.
+    assert MULTI_ENTRY_POINT_PATTERN.search("address public legacyToken;")
+    assert MULTI_ENTRY_POINT_PATTERN.search(
+        "address public tokenA; address public tokenB;"
+    )
+
+
+def test_build_multi_entry_point_no_risk_for_timelock(tmp_path) -> None:
+    # End-to-end: a timelock with an `address target` argument that also does an
+    # ERC-20 transfer produced tokenSurface.multiEntryPointRisks entries out of
+    # thin air. (#3204)
+    sol = tmp_path / "T2.sol"
+    sol.write_text(
+        """
+pragma solidity ^0.8.0;
+contract T2 {
+    function execute(address target, bytes calldata data, address token) external {
+        IERC20(token).transfer(target, 1);
+    }
+}
+"""
+    )
+    result = _scan_file(sol, "T2.sol")
+    assert result.multi_entry_point_risk is False
+    assert _build_token_surface([result], {}).multiEntryPointRisks == []
+
+
+def test_token_compatibility_matrix_keeps_overloads() -> None:
+    # Keying dedup on (file, function) collapsed Solidity overloads: a vault
+    # with `deposit(uint256,address)` using safeTransfer and `deposit(uint256)`
+    # using a raw transfer reported noReturnTransfer.safe = true for a file that
+    # contains an unsafe raw transfer — a missed finding shown as a clean cell.
+    # (#3205)
+    safe_row = TokenCompatibilityEntry(
+        function="deposit", file="Vault.sol",
+        noReturnTransfer=TokenCompatibilityCheck(safe=True, pattern="safeTransfer"),
+    )
+    unsafe_row = TokenCompatibilityEntry(
+        function="deposit", file="Vault.sol",
+        noReturnTransfer=TokenCompatibilityCheck(
+            safe=False, pattern="raw: .transfer(",
+        ),
+    )
+    matrix = _build_token_compatibility_matrix([
+        _FileScanResult(path="Vault.sol", token_compatibility=[safe_row, unsafe_row]),
+    ])
+    assert len(matrix) == 2
+    assert any(not e.noReturnTransfer.safe for e in matrix)
+
+
+def test_token_compatibility_matrix_still_dedupes_identical_rows() -> None:
+    # An identical row seen twice (same file scanned through two results) must
+    # still collapse to one — the overload fix must not turn into duplication.
+    # (#3205)
+    row = TokenCompatibilityEntry(
+        function="withdraw", file="Vault.sol",
+        noReturnTransfer=TokenCompatibilityCheck(safe=True, pattern="safeTransfer"),
+    )
+    matrix = _build_token_compatibility_matrix([
+        _FileScanResult(path="Vault.sol", token_compatibility=[row]),
+        _FileScanResult(path="Vault.sol", token_compatibility=[row]),
+    ])
+    assert len(matrix) == 1
+
+
+def test_scan_token_compatibility_emits_both_overloads() -> None:
+    # The scan already emits one entry per declaration; the aggregator was what
+    # dropped the second. Both must survive end-to-end. (#3205)
+    src = """
+contract Vault {
+    function deposit(uint256 assets, address receiver) external {
+        IERC20(asset).safeTransferFrom(msg.sender, address(this), assets);
+    }
+    function deposit(uint256 assets) external {
+        IERC20(asset).transferFrom(msg.sender, address(this), assets);
+    }
+}
+"""
+    entries = _scan_token_compatibility(src, "Vault.sol")
+    assert len(entries) == 2
+    matrix = _build_token_compatibility_matrix([
+        _FileScanResult(path="Vault.sol", token_compatibility=entries),
+    ])
+    assert len(matrix) == 2
+    assert any(not e.noReturnTransfer.safe for e in matrix)
+
+
+def test_block_sensitive_require_arm_matches_normal_formatting() -> None:
+    # The arm ended in `\b` right after a single operator char, so the ordinary
+    # `require(block.timestamp <= x)` / `require(block.number < y)` spellings
+    # never matched and the hard-deadline signal was invisible to the
+    # block-stuffing lane. (#3206)
+    for src in (
+        "require(block.timestamp <= x);",
+        "require(block.number < y);",
+        "require(block.timestamp >= start);",
+        "require(block.number == snapshot);",
+    ):
+        assert BLOCK_SENSITIVE_TIMING_PATTERN.search(src), src
+    assert not BLOCK_SENSITIVE_TIMING_PATTERN.search("require(msg.sender == owner);")
+
+
+def test_scan_file_block_sensitive_timing_from_require(tmp_path) -> None:
+    # An auction whose only timing guard is `require(block.timestamp <= closeAt)`
+    # recorded no block_sensitive_timings at all. (#3206)
+    sol = tmp_path / "A.sol"
+    sol.write_text(
+        """
+pragma solidity ^0.8.0;
+contract A {
+    uint256 public closeAt;
+    function bid() external payable {
+        require(block.timestamp <= closeAt, "closed");
+    }
+}
+"""
+    )
+    result = _scan_file(sol, "A.sol")
+    assert result.block_sensitive_timings
+
+
+def test_approval_exposure_own_upgradeability_is_not_spender_risk() -> None:
+    # A UUPS vault approving an immutable strategy was emitted as
+    # risk="critical", spenderUpgradeable=True, "implementation change can
+    # drain" — a fabricated critical, and upgradeable vaults are the norm.
+    # (#3207)
+    src = """
+contract Vault is UUPSUpgradeable, OwnableUpgradeable {
+    function invest(address token, address strategy, uint256 amt) external {
+        IERC20(token).approve(strategy, type(uint256).max);
+    }
+}
+"""
+    entries = _scan_approval_exposure(src, "Vault.sol")
+    assert len(entries) == 1
+    assert entries[0].spenderUpgradeable is False
+    assert entries[0].risk == "high"
+    assert "upgradeable strategy" not in entries[0].note
+    # The contract's own upgradeability is still surfaced, as context not risk.
+    assert "granting contract is itself upgradeable" in entries[0].note
+
+
+def test_approval_exposure_upgradeable_spender_still_critical() -> None:
+    # The true positive must survive: an infinite approval to a spender that is
+    # itself a proxy stays critical. (#3207)
+    src = """
+contract Vault {
+    function invest(uint256 amt) external {
+        IERC20(token).approve(strategyProxy, type(uint256).max);
+    }
+}
+"""
+    entries = _scan_approval_exposure(src, "Vault.sol")
+    assert len(entries) == 1
+    assert entries[0].spenderUpgradeable is True
+    assert entries[0].risk == "critical"
+
+
+def test_permit2_allowance_own_upgradeability_is_not_spender_risk() -> None:
+    # Same file-level flag drove Permit2Entry risk: an upgradeable router
+    # granting a bounded Permit2 allowance to a plain spender was escalated.
+    # (#3207)
+    src = """
+contract Router is UUPSUpgradeable {
+    function fund(address token, address spender) external {
+        PERMIT2.approve(token, spender, type(uint160).max, expiry);
+    }
+}
+"""
+    entries = [e for e in _scan_permit2_usage(src, "Router.sol")
+               if e.kind == "allowance-transfer"]
+    assert len(entries) == 1
+    assert entries[0].risk == "medium"
+    assert "upgradeable spender" not in entries[0].note
+
+
+def test_approve_permit2_matches_cast_and_full_amount() -> None:
+    # `IERC20(token).approve(address(PERMIT2), type(uint256).max)` — the
+    # canonical way to fund Permit2 — produced no approve-permit2 entry at all,
+    # and the bare-receiver spelling recorded amount="type(uint256" because the
+    # amount group stopped at the first `)`. (#3209)
+    src = """
+contract Router {
+    function fund(address token) external {
+        IERC20(token).approve(address(PERMIT2), type(uint256).max);
+    }
+}
+"""
+    entries = [e for e in _scan_permit2_usage(src, "Router.sol")
+               if e.kind == "approve-permit2"]
+    assert len(entries) == 1
+    assert entries[0].amount == "type(uint256).max"
+
+    bare = """
+contract Router {
+    function fund() external {
+        token.approve(PERMIT2, type(uint256).max);
+    }
+}
+"""
+    bare_entries = [e for e in _scan_permit2_usage(bare, "Router.sol")
+                    if e.kind == "approve-permit2"]
+    assert len(bare_entries) == 1
+    assert bare_entries[0].amount == "type(uint256).max"
