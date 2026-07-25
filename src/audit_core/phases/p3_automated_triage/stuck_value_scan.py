@@ -74,6 +74,82 @@ _TRANSFER_RE = re.compile(
 )
 
 
+# A contract / library / interface header, with its inheritance list. The
+# credited-vs-drained decision has to be scoped to a *contract*, not a file:
+# scoping it to the file made an outflow in another file invisible (the
+# ubiquitous base/derived split fired `value-sink-no-drain` on the base), while
+# two unrelated contracts sharing one file silenced each other's real sinks.
+# (#2575)
+_CONTRACT_RE = re.compile(
+    r"\b(?:abstract\s+)?(?:contract|library|interface)\s+(\w+)\s*"
+    r"(?:is\s+([^{]*?))?\{",
+)
+
+
+@dataclass(frozen=True)
+class _Contract:
+    """One contract body plus the names it inherits from. (#2575)"""
+
+    name: str
+    bases: tuple[str, ...]
+    body: str
+    start: int      # absolute offset of the header keyword, for line anchoring
+    brace: int      # absolute offset of the body's opening `{`
+
+
+def _bases_of(clause: str | None) -> tuple[str, ...]:
+    """Base-contract names from an ``is A, B(arg)`` clause."""
+    if not clause:
+        return ()
+    return tuple(m.group(1) for m in re.finditer(r"\b([A-Za-z_]\w*)", clause))
+
+
+def _contracts(text: str) -> list[_Contract]:
+    """Every contract/library/interface body in *text*, with its bases. (#2575)"""
+    out: list[_Contract] = []
+    for m in _CONTRACT_RE.finditer(text):
+        brace = text.index("{", m.end() - 1)
+        depth, j = 0, brace
+        while j < len(text):
+            if text[j] == "{":
+                depth += 1
+            elif text[j] == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            j += 1
+        out.append(_Contract(
+            m.group(1), _bases_of(m.group(2)), text[brace:j + 1], m.start(), brace))
+    return out
+
+
+def _related_text(name: str, by_name: dict[str, _Contract]) -> str:
+    """The inheritance closure of *name* — its bases and everything deriving
+    from it — concatenated.
+
+    Egress for a value sink declared in a base contract routinely lives in a
+    derived one (and vice versa), so both directions belong to the same
+    reasoning unit; an unrelated contract that merely shares a file does not.
+    (#2575)
+    """
+    closure: set[str] = set()
+    stack = [name]
+    while stack:                       # ancestors
+        cur = stack.pop()
+        if cur in closure or cur not in by_name:
+            continue
+        closure.add(cur)
+        stack.extend(by_name[cur].bases)
+    changed = True
+    while changed:                     # descendants, transitively
+        changed = False
+        for cname, c in by_name.items():
+            if cname not in closure and closure.intersection(c.bases):
+                closure.add(cname)
+                changed = True
+    return "\n".join(by_name[c].body for c in sorted(closure) if c in by_name)
+
+
 @dataclass(frozen=True)
 class StuckValueIssue:
     """A value sink that is credited but has no reachable outflow."""
@@ -139,6 +215,23 @@ def _has_egress(text: str, name: str) -> bool:
     return False
 
 
+def _decl_line(text: str, contract: _Contract, name: str) -> int:
+    """The line of *name*'s own declaration inside *contract*.
+
+    The old anchor required a bare ``<type> NAME ;``, so an initialised state
+    variable (``uint256 public escrowTotal = 1;``) never matched and the finding
+    fell back to the *first* value-holding declaration anywhere in the file —
+    pointing the auditor at an unrelated variable. Both declaration regexes
+    already tolerate an ``= …`` initializer, so re-run them and take the match
+    that actually captures this name. (#2680)
+    """
+    for rx in (_MAPPING_DECL_RE, _SCALAR_DECL_RE):
+        for m in rx.finditer(contract.body):
+            if m.group(1) == name:
+                return _line_of(text, contract.brace + m.start())
+    return _line_of(text, contract.start)
+
+
 def _candidate_names(text: str) -> list[str]:
     """Value-holding state-variable names worth checking for a missing drain."""
     names: list[str] = []
@@ -177,6 +270,11 @@ def find_stuck_value_issues(sources: list[tuple[str, str]]) -> list[StuckValueIs
     """
     issues: list[StuckValueIssue] = []
     ruleset = load_ruleset("negative_space")
+    # Parse every source once, then reason per *contract* over its inheritance
+    # closure. Reasoning per file made the outflow in a derived contract's own
+    # file invisible to the base that declares the sink. (#2575)
+    stripped: list[tuple[str, str]] = []
+    by_name: dict[str, _Contract] = {}
     for entry in sources or ():
         if not isinstance(entry, (tuple, list)) or len(entry) != 2:
             continue  # malformed row — skip, never crash
@@ -187,36 +285,42 @@ def find_stuck_value_issues(sources: list[tuple[str, str]]) -> list[StuckValueIs
         # line-number-preserving) so a match inside a comment/string is never
         # mistaken for live code.
         text = strip_noncode(text)
-        names = _candidate_names(text)
-        # A candidate is a stuck sink iff credited (inflow) with no egress (outflow).
-        engine = Datalog().add_rules(ruleset)
-        for name in names:
-            if _has_inflow(text, name):
-                engine.add_fact("inflow", (name, _SITE))
-            if _has_egress(text, name):
-                engine.add_fact("outflow", (name, _SITE))
-        model = engine.run()
-        for name in names:  # declaration order, matching the pre-migration output
-            if not model.contains("sink_no_drain", (name,)):
-                continue
-            decl = _MAPPING_DECL_RE.search(text) or _SCALAR_DECL_RE.search(text)
-            # anchor at the variable's own declaration
-            m = re.search(rf"\b\w[\w\s()=>,]*\b{re.escape(name)}\s*;", text)
-            line = _line_of(text, m.start()) if m else (
-                _line_of(text, decl.start()) if decl else 1)
-            issues.append(StuckValueIssue(
-                shape="value-sink-no-drain",
-                file=path,
-                line=line,
-                snippet=name,
-                rationale=(
-                    f"'{name}' is credited (incremented) but has no reachable "
-                    f"outflow in this contract — no decrement, reset, delete, or "
-                    f"transfer that spends it. If the credited value is meant to "
-                    f"be recoverable this is a permanent fund lock; confirm "
-                    f"recoverability (a deliberate burn/donation looks identical)."
-                ),
-            ))
+        stripped.append((path, text))
+        for contract in _contracts(text):
+            by_name.setdefault(contract.name, contract)
+
+    for path, text in stripped:
+        for contract in _contracts(text):
+            names = _candidate_names(contract.body)
+            # Egress may live anywhere in the inheritance closure; an unrelated
+            # contract that merely shares the file is not part of it. (#2575)
+            scope = _related_text(contract.name, by_name) or contract.body
+            # A candidate is a stuck sink iff credited (inflow) with no egress.
+            engine = Datalog().add_rules(ruleset)
+            for name in names:
+                if _has_inflow(scope, name):
+                    engine.add_fact("inflow", (name, _SITE))
+                if _has_egress(scope, name):
+                    engine.add_fact("outflow", (name, _SITE))
+            model = engine.run()
+            for name in names:  # declaration order, as the pre-migration output
+                if not model.contains("sink_no_drain", (name,)):
+                    continue
+                line = _decl_line(text, contract, name)
+                issues.append(StuckValueIssue(
+                    shape="value-sink-no-drain",
+                    file=path,
+                    line=line,
+                    snippet=name,
+                    rationale=(
+                        f"'{name}' is credited (incremented) but has no reachable "
+                        f"outflow in this contract — no decrement, reset, delete, "
+                        f"or transfer that spends it. If the credited value is "
+                        f"meant to be recoverable this is a permanent fund lock; "
+                        f"confirm recoverability (a deliberate burn/donation looks "
+                        f"identical)."
+                    ),
+                ))
     return issues
 
 
