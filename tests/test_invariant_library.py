@@ -105,6 +105,19 @@ ROUTER = """
 contract Router {
     function swapExactTokensForTokens(
         uint256 amountIn, uint256 minOut, address[] calldata path, address to
+    ) external payable returns (uint256[] memory) {}
+    function multicall(bytes[] calldata data) external payable {}
+    receive() external payable {}
+}
+"""
+
+# The same router with no way to receive ETH: `address(target).balance == 0` can
+# never be falsified there, so the invariant must be withheld rather than banked
+# as a machine-checked tautology. (#2316)
+ROUTER_NON_PAYABLE = """
+contract Router {
+    function swapExactTokensForTokens(
+        uint256 amountIn, uint256 minOut, address[] calldata path, address to
     ) external returns (uint256[] memory) {}
     function multicall(bytes[] calldata data) external {}
 }
@@ -354,7 +367,11 @@ def test_has_getter_distinguishes_public_getters_from_noise():
     assert _has_getter(src, "totalAssets")        # public function
     assert _has_getter(src, "sharesToUnderlying")  # external function w/ arg
     assert _has_getter(src, "totalIdle")          # public state variable
-    assert _has_getter(src, "balances")           # public mapping getter
+    # A public mapping's compiler-generated getter takes a KEY, so
+    # `target.balances()` does not compile ("0 arguments given but expected
+    # 1") and took the whole generated suite with it. #1803 covered
+    # visibility; this is the arity half. (#2270)
+    assert not _has_getter(src, "balances")
     assert not _has_getter(src, "totalDebt")       # internal var + comment only
     assert not _has_getter(src, "_helper")         # internal function
     assert not _has_getter(src, "secret")          # private function
@@ -406,3 +423,76 @@ def test_target_own_getters_still_emit_with_sibling_present():
     # the file — the scoping drops only foreign getters, not real ones. (#1819)
     ids = _ids(LENDING_WITH_SIBLING)
     assert "lending_borrows_le_supply" in ids
+
+
+# ── Phase 5 review: invariant-library regressions ────────────────────────
+
+
+def test_public_mapping_is_not_a_zero_arg_getter():
+    # The public-state-variable branch matched a public mapping, so the library
+    # emitted `target.queuedShares()` — "0 arguments given but expected 1" — and
+    # `forge build` failed, taking the whole generated suite with it. #1803
+    # covered visibility; this is the arity half of the same class. (#2270)
+    src = """
+    contract Pool {
+        mapping(address => uint256) public queuedShares;
+        uint256[] public tranches;
+        uint256 public totalUnderlying;
+        function totalShares() public view returns (uint256) {}
+        function sharesToUnderlying(uint256 s) public view returns (uint256) {}
+    }
+    """
+    assert not _has_getter(src, "queuedShares")
+    assert not _has_getter(src, "tranches")
+    assert _has_getter(src, "totalUnderlying")
+    # and nothing emitted references the keyed members
+    for inv in library_invariants(src):
+        assert "queuedShares()" not in inv.expression
+        assert "tranches()" not in inv.expression
+
+
+def test_erc20_mention_in_a_comment_does_not_emit_getters():
+    # `_is_erc20`/`_is_erc4626` classify on a loose textual match that does not
+    # strip comments, and the emission site was not re-gated on the getters being
+    # callable — so a file whose only `ERC20` is a comment got
+    # `erc20_balance_within_supply` and `forge build` failed with
+    # `Member "balanceOf" not found`. (#2315)
+    src = """
+    // this vault wraps an ERC20 asset
+    contract Wrapper {
+        function wrap(uint256 a) external {}
+    }
+    """
+    assert "erc20_balance_within_supply" not in _ids(src)
+
+
+def test_inherited_getters_are_still_trusted():
+    # The loose classifier is load-bearing: `contract MyVault is ERC4626` with
+    # the base in another file compiles clean, so the getter check is skipped
+    # exactly when a base list is present. (#2315)
+    assert "erc4626_share_solvency" in _ids(VAULT)
+    assert "erc20_balance_within_supply" in _ids(VAULT)
+
+
+def test_amm_with_a_burn_path_gets_a_burn_safe_invariant():
+    # `reserve0 * reserve1 >= kLast` does not hold across a liquidity burn:
+    # removing liquidity lowers k, and kLast is only refreshed when the protocol
+    # fee is on — so fuzzing any pool with a burn path produced a violation that
+    # was not a bug. (#2317)
+    burnable = AMM.replace(
+        "contract Pair {",
+        "contract Pair {\n    function burn(address to) external returns (uint256) {}\n"
+        "    function totalSupply() public view returns (uint256) {}\n")
+    ids = _ids(burnable)
+    assert "amm_constant_product" not in ids
+    assert "amm_reserves_back_supply" in ids
+    # a pool with no burn path keeps the (sound) constant-product bound
+    assert "amm_constant_product" in _ids(AMM)
+
+
+def test_router_bound_is_withheld_when_it_cannot_be_falsified():
+    # `address(target).balance == 0` is a permanent `0 == 0` for a router that
+    # cannot receive ETH, yet it was reported in `machineChecked` — an
+    # unfalsifiable MEV-family invariant counted as asserted. (#2316)
+    assert "router_no_leftover_native" not in _ids(ROUTER_NON_PAYABLE)
+    assert "router_no_leftover_native" in _ids(ROUTER)

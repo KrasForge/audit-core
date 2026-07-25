@@ -75,6 +75,13 @@ def _scaffold_source(
         f"{_comment_safe(i.get('expression'))}"
         for i in invariants
     ) or "    //   (no cross-instance invariants supplied)"
+    # `asserted` (the invariant ids the manifest advertises) read as if it shaped
+    # the scaffold but was never used. Emit it, so the file and the manifest
+    # cannot disagree about what this harness claims to assert. (#2331)
+    asserted_line = (
+        "    // Manifest assertedInvariants: "
+        + (", ".join(_comment_safe(a) for a in asserted if a) or "(none)")
+    )
 
     return f"""// SPDX-License-Identifier: MIT
 pragma solidity ^0.8.19;
@@ -86,6 +93,7 @@ pragma solidity ^0.8.19;
 //
 // Cross-instance invariants asserted:
 {inv_comment}
+{asserted_line}
 
 import {{Test}} from "forge-std/Test.sol";
 
