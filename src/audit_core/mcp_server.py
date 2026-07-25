@@ -3076,7 +3076,10 @@ async def halmos_check(
     p5 = o / "p5_dynamic_analysis"
     inv = _upstream(o, "p2_threat_modeling", "invariants.json")
     result = run_halmos(
-        r, invariants_data=inv or None, target_name=target, skip_tools=skip_tools,
+        r, invariants_data=inv or None, target_name=target,
+        # Raw halmos output under `raw/`, so "inspect the halmos output" is
+        # actionable. (#2340)
+        output_dir=p5, skip_tools=skip_tools,
     )
     existing_tr = _upstream(o, "p5_dynamic_analysis", "test-results.json")
     tr = fold_into_test_results(existing_tr or None, result)
@@ -3110,7 +3113,10 @@ async def certora_prep(
     fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
     result = run_certora(
         r, invariants_data=inv or None, fingerprint=fp or None,
-        target_name=target, skip_tools=skip_tools,
+        # certoraRun's console output (report URL + rule verdicts) under `raw/`,
+        # so the skippedReason's "inspect the Certora report" is actionable.
+        # (#2340)
+        target_name=target, output_dir=p5, skip_tools=skip_tools,
     )
     existing_tr = _upstream(o, "p5_dynamic_analysis", "test-results.json")
     tr = fold_into_test_results(existing_tr or None, result)

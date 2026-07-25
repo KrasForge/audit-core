@@ -4584,8 +4584,24 @@ class UntestedInvariant:
 
 
 @dataclass
+class ProvenInvariant:
+    """A property Phase 5 actually proved/verified, carried back to Phase 4.
+
+    Kept in its own list rather than appended to ``invariants``: a consumer
+    counting ``len(invariants)`` — the natural reading of the filename — counted
+    proven properties as untested and inverted the metric. (#2292)
+    """
+
+    property: str = ""
+    tool: str = ""
+    scope: str = ""
+    status: str = "proven"
+
+
+@dataclass
 class UntestedInvariants(_Artefact):
     invariants: list[UntestedInvariant] = field(default_factory=list)
+    provenProperties: list[ProvenInvariant] = field(default_factory=list)
 
 
 # ── Phase 8.6 — Disclosure & Embargo ─────────────────────────────────────

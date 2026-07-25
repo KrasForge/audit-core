@@ -40,6 +40,28 @@ PHASE_DIRS: tuple[str, ...] = (
 )
 
 
+def audit_root(output_dir: Path) -> Path:
+    """The audit-output **root**, given either the root or a phase directory.
+
+    Phase 5 split the convention: ``gas_dos``, ``fork_testing``,
+    ``mutation_testing``, ``incentive_simulation`` and ``formal_verify`` receive
+    the root and append ``p5_dynamic_analysis/`` themselves, while ``test_prep``,
+    ``test_workspace`` and ``test_results`` are handed the p5 directory and treat
+    it as their base. A caller following the wrong one wrote to
+    ``…/p5_dynamic_analysis/p5_dynamic_analysis/…`` or resolved a sibling phase
+    from the wrong parent — and the write was then silently skipped by an
+    ``if …parent.is_dir()`` guard, so the feedback never landed and no error
+    surfaced. Normalising here makes either convention resolve to the same
+    place. (#2290)
+    """
+    return output_dir.parent if output_dir.name in PHASE_DIRS else output_dir
+
+
+def phase_output_dir(output_dir: Path, phase: str) -> Path:
+    """``<audit-output root>/<phase>``, accepting either convention. (#2290)"""
+    return audit_root(output_dir) / phase
+
+
 @dataclass(frozen=True)
 class Artifact:
     """One upstream artifact a phase consumes.

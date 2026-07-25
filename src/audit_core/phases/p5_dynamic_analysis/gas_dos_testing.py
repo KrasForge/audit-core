@@ -42,6 +42,7 @@ from audit_core.models import (
     GasRegressionReport,
     GasScalingResult,
 )
+from audit_core.phase_inputs import phase_output_dir
 
 PHASE = "gas-dos-test"
 
@@ -341,7 +342,7 @@ def _load_curves(output_dir: Path | None, block_gas_limit: int) -> list[GasScali
     """
     if output_dir is None:
         return []
-    path = output_dir / "p5_dynamic_analysis" / "gas-curves.json"
+    path = phase_output_dir(output_dir, "p5_dynamic_analysis") / "gas-curves.json"
     if not path.is_file():
         return []
     try:
@@ -437,7 +438,7 @@ def _load_gas_baseline(repo: Path, output_dir: Path | None) -> dict[str, int]:
     """
     if output_dir is not None:
         figures = _read_gas_figures(
-            output_dir / "p5_dynamic_analysis" / "gas-baseline.json"
+            phase_output_dir(output_dir, "p5_dynamic_analysis") / "gas-baseline.json"
         )
         if figures:
             return figures
@@ -489,7 +490,7 @@ def _gas_regression(
     both present -> ``compared`` with per-function deltas and regression flags.
     """
     current = (
-        _read_gas_figures(output_dir / "p5_dynamic_analysis" / "gas-snapshot.json")
+        _read_gas_figures(phase_output_dir(output_dir, "p5_dynamic_analysis") / "gas-snapshot.json")
         if output_dir is not None else {}
     )
     if not current:
@@ -559,7 +560,7 @@ def run_gas_dos_testing(
 
     harness_path = ""
     if output_dir is not None and hotspots:
-        hdir = output_dir / "p5_dynamic_analysis" / "gas-harness"
+        hdir = phase_output_dir(output_dir, "p5_dynamic_analysis") / "gas-harness"
         hdir.mkdir(parents=True, exist_ok=True)
         hpath = hdir / "GasScaling.t.sol"
         hpath.write_text(_harness(hotspots[:20]))

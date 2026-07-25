@@ -3573,6 +3573,10 @@ def _cmd_halmos_check(args: argparse.Namespace) -> None:
         repo,
         invariants_data=invariants_data or None,
         target_name=args.target,
+        # Persist the raw halmos output under `raw/`; the skippedReason tells the
+        # auditor to inspect it, which was impossible while nothing was saved.
+        # (#2340)
+        output_dir=p5_dir,
         skip_tools=args.skip_tools,
     )
 
@@ -3617,6 +3621,9 @@ def _cmd_certora_prep(args: argparse.Namespace) -> None:
         invariants_data=invariants_data or None,
         fingerprint=fingerprint or None,
         target_name=args.target,
+        # Persist certoraRun's console output (it carries the report URL) under
+        # `raw/`; the skippedReason points at it. (#2340)
+        output_dir=p5_dir,
         skip_tools=args.skip_tools,
     )
 

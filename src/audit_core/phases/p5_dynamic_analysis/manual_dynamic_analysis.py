@@ -28,6 +28,7 @@ from audit_core.models import (
     SuiteRun,
     Violation,
 )
+from audit_core.phase_inputs import phase_output_dir
 from audit_core.phases.p4_manual_review.automated_review_prep import (
     _resolve_is_soroban,
 )
@@ -52,6 +53,41 @@ _SOROBAN_RUNNERS = ("cargo",)
 _INPROGRESS_STATUSES = frozenset({"fuzzing", "in_progress", "inprogress", "running"})
 #: Result value recorded for an in-progress / unresolved run.
 _INCONCLUSIVE = "inconclusive"
+#: Every run result that is **not a verdict**. A `timeout` (budget exhausted) and
+#: an `error` (Medusa ``not_started``, forge ``Skipped``/unknown status) are as
+#: undecided as an explicit `inconclusive`, but only the latter was excluded from
+#: the "tested" set — so a property the fuzzer never decided was deleted from
+#: untested-invariants.json and the report showed 0 untested invariants when
+#: several were never checked. (#2240)
+_UNDECIDED_RESULTS = frozenset({_INCONCLUSIVE, "timeout", "error"})
+
+#: audit-core's own artefact basenames. Matched EXACTLY (plus the ``-summary``
+#: style suffixes below), never as a substring: a substring match dropped every
+#: result file whose name merely *contained* one of these words —
+#: ``echidna-invariant-run.json``, ``invariants-fuzz.json``,
+#: ``medusa-invariant.json`` are the most natural names for an invariant-fuzzing
+#: campaign's output, and a solved (broken) property in any of them never
+#: produced a Violation. (#2247)
+_SKIP_ARTEFACT_STEMS = frozenset({
+    "scope", "scope-conflicts", "fingerprint", "structural-fingerprint",
+    "threat-model", "invariants", "untested-invariants", "provenance",
+    "attack-surface", "attack-trees", "actors", "findings", "test-prep",
+    "test-workspace", "test-results", "exploit-scaffolds", "exploit-chains",
+    "severity", "severity-calibration", "report", "remediation",
+    "package", "package-lock", "tsconfig", "hardhat.config",
+    # 5B.2's own generated tool config: structurally indistinguishable from a
+    # medusa *result* file to `_detect_format`. (#1810)
+    "medusa",
+})
+#: Artefact stems that also appear with a descriptive suffix (``test-results``
+#: is written alongside ``test-results-summary`` via ``save_raw``). Matched as a
+#: prefix so the aggregator does not re-ingest its own output. (#1805)
+_SKIP_ARTEFACT_PREFIXES = ("test-results", "untested-invariants")
+#: audit-core's own raw tool-output dump. 5A persists its runner stdout here
+#: (``save_raw(output_dir, "cargo-test", …)``), which 5C then re-parsed as a
+#: result file — the project's own unit tests reappeared as 5C SuiteRuns,
+#: double-counted against ``test-prep.json.existingSuiteResults``. (#2330)
+_RAW_DIR_NAME = "raw"
 
 
 def _no_test_runner(is_soroban: bool) -> bool:
@@ -214,7 +250,17 @@ def parse_echidna_results(raw: str) -> tuple[list[SuiteRun], list[Violation]]:
             continue
         name = entry.get("name", "") or entry.get("property", "")
         status = (entry.get("status") or "").lower()
-        ce = entry.get("counterexample") or entry.get("reproducer") or ""
+        # Echidna's `--format json` carries the failing call sequence under
+        # `transactions` (beside contract/name/status/error). Only
+        # `counterexample`/`reproducer` were read, so a solved property shipped a
+        # Violation with an empty counterexample — precisely the reproduction
+        # sequence a p6 PoC needs. (#2291)
+        ce = (
+            entry.get("counterexample")
+            or entry.get("reproducer")
+            or entry.get("transactions")
+            or ""
+        )
         ce_str = json.dumps(ce) if isinstance(ce, (dict, list)) else str(ce) if ce else ""
         # Carry the originating finding id if a finding-targeted harness tagged
         # the property, so a failed property joins back to its finding by id
@@ -473,6 +519,16 @@ def _detect_format(data: dict | list) -> str:
             sample = tests[0] if isinstance(tests[0], dict) else {}
             if "name" in sample and "status" in sample:
                 return "echidna"
+    # `forge test --json` emits {"<path>:<Suite>": {"test_results": {...}}}. Its
+    # indicator is a real structural key, so check it BEFORE the medusa/echidna
+    # substring sniff: those were tested first against a 2000-char blob of the
+    # whole document, so a forge result whose suite id merely contained
+    # "echidna" or "medusa" — an Echidna/Medusa handler contract kept beside the
+    # Foundry tests, a routine layout — was handed to the wrong parser, which
+    # found no `tests`/`results` key and returned nothing. Every run in the file
+    # was silently dropped. (#2248)
+    if isinstance(data, dict) and _has_forge_suite(data):
+        return "forge"
     raw_str = json.dumps(data)[:2000].lower()
     if any(ind in raw_str for ind in _MEDUSA_INDICATORS):
         return "medusa"
@@ -483,9 +539,47 @@ def _detect_format(data: dict | list) -> str:
     return "unknown"
 
 
+def _has_forge_suite(data: dict) -> bool:
+    """True when *data* carries a ``forge test --json`` suite entry. (#2248)
+
+    Structural, not textual: at least one top-level value must be a mapping with
+    a ``test_results`` key — the shape ``parse_forge_results`` consumes.
+    """
+    return any(
+        isinstance(v, dict) and "test_results" in v for v in data.values()
+    )
+
+
 def _detect_cargo_text_format(raw: str) -> bool:
     """Return True if *raw* looks like ``cargo test`` stdout output."""
     return bool(_CARGO_TEST_LINE_RE.search(raw) or _CARGO_SUMMARY_RE.search(raw))
+
+
+def _is_own_artefact(path: Path, root: Path) -> bool:
+    """True when *path* is audit-core's own output rather than a tool result.
+
+    Two rules, both deliberately narrow:
+
+    - the file's stem is an audit-core artefact name (exact match, or one of the
+      few that carry a descriptive suffix). The previous *substring* match
+      dropped any result file whose name merely contained "invariant",
+      "findings", "report", "exploit", "severity", "threat" or "scope" — so an
+      Echidna run saved as ``echidna-invariant-run.json`` was silently skipped
+      and the broken property it found never became a Violation (#2247);
+    - the file sits under a ``raw/`` directory, where every audit-core tool dumps
+      its own stdout. 5A's ``raw/cargo-test.txt`` was being re-parsed as a result
+      file, so the project's own unit tests reappeared as 5C SuiteRuns (#2330).
+    """
+    try:
+        rel = path.relative_to(root)
+    except ValueError:
+        rel = Path(path.name)
+    if _RAW_DIR_NAME in rel.parts[:-1]:
+        return True
+    stem = path.stem.lower()
+    if stem in _SKIP_ARTEFACT_STEMS:
+        return True
+    return any(stem.startswith(p) for p in _SKIP_ARTEFACT_PREFIXES)
 
 
 def scan_result_files(directory: Path) -> list[tuple[Path, str]]:
@@ -498,33 +592,9 @@ def scan_result_files(directory: Path) -> list[tuple[Path, str]]:
     if not directory.is_dir():
         return results
 
-    _SKIP_NAMES = (
-        "scope", "fingerprint", "threat", "invariant", "provenance",
-        "attack-surface", "actors", "findings", "test-prep",
-        "test-workspace", "exploit", "severity", "report", "remediation",
-        "package", "tsconfig", "hardhat.config",
-        # Our own aggregate artefact: every sibling p5 tool folds into
-        # test-results.json (and test-results-summary via save_raw). Skipping it
-        # stops the aggregator re-ingesting its output as a `generic` file on
-        # re-run, which double-counted runs/violations into p7/p8. The
-        # "test-results" substring also matches "test-results-summary". (#1805)
-        "test-results",
-    )
-
-    # 5B.2's own generated tool config `medusa.json` is structurally
-    # indistinguishable from a medusa *result* file to _detect_format, so it
-    # gets misdetected as a "medusa" result here. Skip it by EXACT basename —
-    # a substring "medusa" in _SKIP_NAMES would also wrongly drop legitimate
-    # result files like "medusa-results.json". (echidna.yaml is not scanned;
-    # only .json/.txt are, so only medusa.json needs guarding.) (#1810)
-    _SKIP_EXACT = frozenset({"medusa.json"})
-
     # JSON result files (forge, echidna, medusa, generic)
     for path in sorted(directory.rglob("*.json")):
-        if not path.is_file():
-            continue
-        name_lower = path.name.lower()
-        if name_lower in _SKIP_EXACT or any(skip in name_lower for skip in _SKIP_NAMES):
+        if not path.is_file() or _is_own_artefact(path, directory):
             continue
         try:
             data = json.loads(path.read_text(errors="replace"))
@@ -536,10 +606,7 @@ def scan_result_files(directory: Path) -> list[tuple[Path, str]]:
 
     # Text result files (cargo test stdout)
     for path in sorted(directory.rglob("*.txt")):
-        if not path.is_file():
-            continue
-        name_lower = path.name.lower()
-        if name_lower in _SKIP_EXACT or any(skip in name_lower for skip in _SKIP_NAMES):
+        if not path.is_file() or _is_own_artefact(path, directory):
             continue
         try:
             raw = path.read_text(errors="replace")
@@ -751,9 +818,22 @@ def update_untested_invariants(
         if isinstance(it, dict) and (it.get("property", "") or it.get("id", "")).strip().lower() not in tested_lower
     ]
 
-    # Append proven properties as "verified"
+    # Proven properties used to be appended to `invariants` itself, so a
+    # consumer counting `len(untested["invariants"])` — the natural reading of
+    # the filename — counted proven properties as untested and inverted the
+    # metric. They get their own key; `invariants` is strictly untested. (#2292)
+    proven_key = untested.get("provenProperties")
+    proven = list(proven_key) if isinstance(proven_key, list) else []
+    seen_proven = {
+        (str(p.get("property") or "").strip().lower(), str(p.get("tool") or ""))
+        for p in proven if isinstance(p, dict)
+    }
     for pp in newly_discovered:
-        remaining.append({
+        key = (pp.property.strip().lower(), pp.tool)
+        if key in seen_proven:
+            continue
+        seen_proven.add(key)
+        proven.append({
             "property": pp.property,
             "tool": pp.tool,
             "scope": pp.scope,
@@ -761,6 +841,7 @@ def update_untested_invariants(
         })
 
     untested["invariants"] = remaining
+    untested["provenProperties"] = proven
     return untested
 
 
@@ -1044,22 +1125,35 @@ def run_manual_dynamic_analysis(
     # collected. This lets p6/p8 treat the empty violations/provenProperties set
     # as "unknown", not "nothing violated / nothing proven". A real run that
     # collected results, or an environment with runners present, is not flagged.
+    # Binary *presence* was the proxy for "a run could have happened", so a
+    # container with `forge` installed but a non-Foundry target — zero result
+    # files, no autorun — produced `degraded: false` with empty
+    # violations/provenProperties, and p6/p8 read "nothing violated" instead of
+    # "unknown". Nothing collected IS unknown, whatever is on PATH. (#2246)
     collected_anything = bool(all_runs or all_violations or all_proven)
-    result.degraded = (
-        (skip_tools or _no_test_runner(is_soroban)) and not collected_anything
-    )
+    result.degraded = not collected_anything
     if result.degraded:
-        result.notes += (
-            " Test runners did not execute (skipped/absent) — empty results are "
-            "unknown, not a clean pass."
-        )
+        if skip_tools or _no_test_runner(is_soroban):
+            result.notes += (
+                " Test runners did not execute (skipped/absent) — empty results "
+                "are unknown, not a clean pass."
+            )
+        else:
+            result.notes += (
+                " A test runner is installed but produced no results (no result "
+                "files, no campaign run) — empty results are unknown, not a "
+                "clean pass."
+            )
 
     # ── Feedback: update findings.json ──────────────────────────────
     if findings is not None and all_violations:
         _log(f"updating findings with {len(all_violations)} violations")
         updated = update_findings_with_violations(findings, all_violations)
         if output_dir:
-            findings_path = output_dir.parent / "p4_manual_review" / "findings.json"
+            findings_path = (
+                phase_output_dir(output_dir, "p4_manual_review")
+                / "findings.json"
+            )
             if findings_path.parent.is_dir():
                 # Route through Phase 4's own persist path: `_save` does the
                 # atomic temp+fsync+replace AND `_refuse_to_overwrite`, the
@@ -1076,16 +1170,24 @@ def run_manual_dynamic_analysis(
     if untested_invariants is not None:
         # An in-progress/inconclusive run is not a verdict, so it must NOT count
         # as "tested" and drop its property from untested-invariants.json. (#1805)
+        # `timeout` (budget exhausted) and `error` (Medusa `not_started`, forge
+        # `Skipped`) are no more a verdict than an explicit `inconclusive`, but
+        # only the latter was excluded — so a property the fuzzer never decided
+        # was deleted from untested-invariants.json and the report showed 0
+        # untested invariants when several were never checked. (#2240)
         tested = {
             r.property.strip()
             for r in all_runs
-            if r.property and r.result != _INCONCLUSIVE
+            if r.property and r.result not in _UNDECIDED_RESULTS
         }
         if tested or all_proven:
             _log(f"updating untested invariants ({len(tested)} tested)")
             update_untested_invariants(untested_invariants, tested, all_proven)
             if output_dir:
-                ui_path = output_dir.parent / "p4_manual_review" / "untested-invariants.json"
+                ui_path = (
+                    phase_output_dir(output_dir, "p4_manual_review")
+                    / "untested-invariants.json"
+                )
                 if ui_path.parent.is_dir():
                     ui_path.write_text(
                         json.dumps(untested_invariants, indent=2) + "\n"

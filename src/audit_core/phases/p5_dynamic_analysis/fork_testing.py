@@ -27,6 +27,7 @@ from audit_core.models import (
     ForkScenario,
     ForkTesting,
 )
+from audit_core.phase_inputs import phase_output_dir
 
 PHASE = "fork-test"
 
@@ -225,7 +226,7 @@ def run_fork_testing(
 
     harness_path = ""
     if output_dir is not None and scenarios:
-        hdir = output_dir / "p5_dynamic_analysis" / "fork-harness"
+        hdir = phase_output_dir(output_dir, "p5_dynamic_analysis") / "fork-harness"
         hdir.mkdir(parents=True, exist_ok=True)
         hpath = hdir / "ForkHarness.t.sol"
         hpath.write_text(_harness(bound, scenarios, block_number))
@@ -242,7 +243,7 @@ def run_fork_testing(
     # A fork-results interchange file (produced by a CI fork run) flips to "run".
     status = "planned"
     if output_dir is not None:
-        results = output_dir / "p5_dynamic_analysis" / "fork-results.json"
+        results = phase_output_dir(output_dir, "p5_dynamic_analysis") / "fork-results.json"
         if results.is_file():
             status = "run"
 

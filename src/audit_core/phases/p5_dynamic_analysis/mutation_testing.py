@@ -41,6 +41,7 @@ from audit_core.models import (
     MutationSurvivor,
     TruncatedFile,
 )
+from audit_core.phase_inputs import phase_output_dir
 
 PHASE = "mutation-test"
 
@@ -309,7 +310,7 @@ def _load_verdicts(output_dir: Path | None) -> dict[str, str]:
     """
     if output_dir is None:
         return {}
-    vpath = output_dir / "p5_dynamic_analysis" / "mutation-verdicts.json"
+    vpath = phase_output_dir(output_dir, "p5_dynamic_analysis") / "mutation-verdicts.json"
     if not vpath.is_file():
         return {}
     try:
