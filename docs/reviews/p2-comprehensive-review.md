@@ -26,7 +26,10 @@ Verifiers ran code rather than reading it: regexes were executed, dataclasses in
 producers called end-to-end, and the test-coverage claims were proven by **mutation** — breaking
 the feature and confirming the suite stays green.
 
-**Result: 76 findings confirmed (consolidated to ~60 distinct defects), 14 refuted, 0 unresolved.**
+**Result: 76 findings confirmed (73 distinct defects after merging exact duplicates), 14 refuted, 0 unresolved.**
+
+Per-finding detail — file, line, claim, reproduction and suggested fix for each of the 73 — is in
+[`docs/p2-review-findings.md`](../p2-review-findings.md); each section there has a tracking issue.
 
 Standard applied: default-to-refuted. Style nits, unused parameters with correct output, and
 speculative hardening were refuted regardless of whether the code matched the description.
