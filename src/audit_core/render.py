@@ -584,7 +584,17 @@ def _render_environment(d: dict) -> str:
                  if opt.get("enabled") else "**Optimizer:** disabled")
     parts.append(f"**via-IR:** {'Yes' if d.get('viaIR') else 'No'}")
     parts.append(f"**Framework:** {d.get('framework', '')}")
-    parts.append(f"**Build Success:** {'Yes' if d.get('buildSuccess') else 'No'}")
+    # "No" alone conflated "does not compile" with "never attempted"; report
+    # the tri-state when the producer set it. (#3111, #3127)
+    _status = str(d.get("buildStatus") or "")
+    if _status == "not-attempted":
+        parts.append("**Build:** not attempted (untrusted-build execution "
+                     "disabled) — this is UNKNOWN, not a failure")
+    elif _status:
+        parts.append(f"**Build:** {'succeeded' if _status == 'ok' else _status}")
+    else:
+        parts.append(
+            f"**Build Success:** {'Yes' if d.get('buildSuccess') else 'No'}")
 
     warnings = [str(w) for w in _as_list(d.get("buildWarnings"))]
     if warnings:

@@ -486,3 +486,43 @@ class TestCLI:
             with pytest.raises(SystemExit) as exc:
                 main()
             assert exc.value.code == 0
+
+
+def _dep(file: str, risk: str) -> dict:
+    return {"file": file, "function": "settleOrder", "externalCall": "oracle.read",
+            "inTxManipulable": True, "validationFound": False, "risk": risk}
+
+
+def _lead(file: str) -> dict:
+    return {"file": file, "function": "settleOrder", "line": 1,
+            "detector": "d", "reason": "settleOrder reads the oracle"}
+
+
+def test_critical_external_dependency_sorts_first():
+    """`environment_audit._classify_risk` returns "critical" for an unvalidated
+    high-risk method, but `_RISK_ORDER` listed only high/medium/low — so
+    "critical" fell into the default bucket and the single most severe
+    dependency sorted *behind* every "low" one, i.e. to the bottom of a list the
+    auditor reads top-down. (#2516)"""
+    from audit_core.phases.p2_threat_modeling.boundary_analysis import (
+        score_external_state_dependency_risk,
+    )
+    tm = {"externalStateDependencies": [
+        _dep("a.sol", "low"), _dep("b.sol", "critical"), _dep("c.sol", "high"),
+    ]}
+    triage = {"confirmedLeads": [_lead("a.sol"), _lead("b.sol"), _lead("c.sol")]}
+    out = score_external_state_dependency_risk(tm, triage)
+    assert [e["risk"] for e in out] == ["critical", "high", "low"]
+
+
+def test_unknown_risk_label_still_sorts_last():
+    """The control: an unrecognised label keeps the default bucket."""
+    from audit_core.phases.p2_threat_modeling.boundary_analysis import (
+        score_external_state_dependency_risk,
+    )
+    tm = {"externalStateDependencies": [
+        _dep("a.sol", "weird"), _dep("b.sol", "critical"),
+    ]}
+    triage = {"confirmedLeads": [_lead("a.sol"), _lead("b.sol")]}
+    out = score_external_state_dependency_risk(tm, triage)
+    assert [e["risk"] for e in out] == ["critical", "weird"]

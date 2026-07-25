@@ -662,6 +662,13 @@ class Environment(_Artefact):
     optimizer: Optimizer = field(default_factory=Optimizer)
     viaIR: bool = False
     buildSuccess: bool = False
+    # Why `buildSuccess` is False: "ok" | "failed" | "not-attempted".
+    # The bool alone cannot distinguish "the target does not compile" from
+    # "no compiler was ever invoked" (untrusted-build execution is off by
+    # default), and a note in prose does not reach a consumer that reads the
+    # field. Empty ≠ clean: a not-attempted build must not read as a failed
+    # one. (#3111, #3127)
+    buildStatus: str = "not-attempted"
     buildWarnings: list[str] = field(default_factory=list)
     testResults: TestResults = field(default_factory=TestResults)
     coverage: Coverage = field(default_factory=Coverage)

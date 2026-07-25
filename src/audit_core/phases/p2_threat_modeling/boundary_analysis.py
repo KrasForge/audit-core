@@ -632,7 +632,13 @@ def score_external_state_dependency_risk(
     ext_deps: list[dict] = threat_model.get("externalStateDependencies", [])
     confirmed: list[dict] = triage.get("confirmedLeads", [])
 
-    _RISK_ORDER = {"high": 0, "medium": 1, "low": 2}
+    # The producer's vocabulary, not a subset of it. `environment_audit.
+    # _classify_risk` returns "critical" for an unvalidated high-risk method,
+    # but "critical" was missing here and fell into the default bucket — so the
+    # single most severe dependency sorted *behind* every "low" one, i.e. to the
+    # bottom of the list an auditor reads top-down. (#2516)
+    _RISK_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3,
+                   "info": 4, "informational": 4}
 
     results: list[dict] = []
     for dep in ext_deps:

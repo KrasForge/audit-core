@@ -903,3 +903,44 @@ def test_not_attempted_build_does_not_read_as_a_failed_build(
     assert "BUILD NOT ATTEMPTED" in env.notes
     assert "NOT that the target failed to compile" in env.notes
     assert "UNKNOWN, not zero" in env.notes
+
+
+class TestBuildStatusTriState:
+    """`buildSuccess` alone cannot distinguish "the target does not compile"
+    from "no compiler was ever invoked" — untrusted-build execution is off by
+    default, so a normal run leaves the bool at False having never built. Both
+    the artifact and render's "**Build Success:** No" then read as a compile
+    failure, which is a fabricated finding: empty ≠ clean. The prose note added
+    in-module does not reach a consumer that reads the field, so the artifact
+    carries the tri-state itself. (#3111, #3127)"""
+
+    def test_default_is_not_attempted(self):
+        from audit_core.models import Environment
+        assert Environment().buildStatus == "not-attempted"
+
+    def test_tri_state_reaches_the_artifact(self):
+        from audit_core.models import Environment
+        assert Environment().to_dict()["buildStatus"] == "not-attempted"
+
+    def test_no_compiler_run_leaves_not_attempted(self, tmp_path, monkeypatch):
+        """Whether the build is skipped because untrusted-build execution is
+        disabled or because the toolchain is absent, nothing compiled — so the
+        status must stay `not-attempted`, never `failed`."""
+        monkeypatch.delenv("AUDIT_CORE_ALLOW_UNTRUSTED_BUILD", raising=False)
+        (tmp_path / "foundry.toml").write_text("[profile.default]\n")
+        (tmp_path / "src").mkdir()
+        env = run_environment_setup(tmp_path, {}, {}, output_dir=tmp_path / "out")
+        assert env.buildStatus == "not-attempted"
+        assert env.buildSuccess is False
+
+    def test_renderer_distinguishes_not_attempted_from_failed(self):
+        from audit_core.models import Environment
+        from audit_core.render import render
+        e = Environment()
+        md = render("environment.json", e.to_dict())
+        assert "not attempted" in md
+        assert "UNKNOWN, not a failure" in md
+        e.buildStatus, e.buildSuccess = "failed", False
+        assert "not attempted" not in render("environment.json", e.to_dict())
+        e.buildStatus, e.buildSuccess = "ok", True
+        assert "succeeded" in render("environment.json", e.to_dict())

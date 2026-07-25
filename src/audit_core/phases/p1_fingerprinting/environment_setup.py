@@ -252,6 +252,7 @@ def _foundry_build(env: Environment, repo: Path) -> str:
     _log("forge build")
     r = run(["forge", "build"], cwd=repo, timeout=300)
     env.buildSuccess = r.returncode == 0
+    env.buildStatus = "ok" if env.buildSuccess else "failed"
 
     # `redact()` before the line reaches the model: the identical byte stream
     # written to raw/forge-build.txt is redacted, but environment.json — which
@@ -435,6 +436,7 @@ def _hardhat_build(
     _log("npx hardhat compile")
     r = run(["npx", "hardhat", "compile"], cwd=repo, timeout=300, env=node_env)
     env.buildSuccess = r.returncode == 0
+    env.buildStatus = "ok" if env.buildSuccess else "failed"
 
     for line in (r.stderr or "").splitlines() + (r.stdout or "").splitlines():
         stripped = line.strip()
@@ -666,6 +668,7 @@ def _soroban_build(env: Environment, repo: Path) -> str:
 
     stderr = r.stderr or ""
     env.buildSuccess = r.returncode == 0
+    env.buildStatus = "ok" if env.buildSuccess else "failed"
 
     for line in stderr.splitlines():
         stripped = line.strip()
@@ -1235,6 +1238,9 @@ def run_environment_setup(
                    if ok is not None]
             if oks:
                 env.buildSuccess = all(oks)
+                # Reconcile the tri-state with the same all-toolchains rule the
+                # bool uses, so the two can never disagree. (#3111, #3127)
+                env.buildStatus = "ok" if env.buildSuccess else "failed"
 
             # tests
             if not skip_tests:
