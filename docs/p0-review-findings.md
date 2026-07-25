@@ -245,7 +245,7 @@ for c in chain_names:
 
 ---
 
-### 10. [P0 effort-estimate] When the pre-scan resolves only tiny segments, per-segment rounding zeroes reviewDaysTotal and the
+### 10. [P0 effort-estimate] When the pre-scan resolves only tiny segments, per-segment rounding zeroes reviewDaysTotal
 
 **File:** `src/audit_core/phases/p0_scoping/effort_estimation.py:403`
 
@@ -270,7 +270,7 @@ line 437-438:  if (est.coverageGate == "pass" and est.nslocTotal <= 0
 
 ---
 
-### 11. [P0 effort-estimate] A non-string entry in scope.json's inScope raises TypeError out of run_effort_estimate, violating the
+### 11. [P0 effort-estimate] A non-string entry in scope.json's inScope raises TypeError out of run_effort_estimate
 
 **File:** `src/audit_core/phases/p0_scoping/effort_estimation.py:153`
 
@@ -589,7 +589,7 @@ No `_as_dict`/`or {}` guard, unlike intake_readiness.py:41 `_as_dict`, target_pr
 
 ---
 
-### 23. [P0 tests] `test_sbom_known_compiler_bug_matched` does not test the `_SOLC_KNOWN_BUGS` cross-reference it is named for
+### 23. [P0 tests] `test_sbom_known_compiler_bug_matched` does not test the `_SOLC_KNOWN_BUGS` cross-reference it is named
 
 **File:** `tests/test_phase0_expansion.py:241`
 
@@ -684,7 +684,7 @@ docs/phases/p0-scoping.md:113 "The p0 MCP tool group (snake_case) mirrors the CL
 
 ---
 
-### 27. [P0 docs] docs/artifacts.md declares its class→file mapping "authoritative (from the server's artifact map)" and
+### 27. [P0 docs] docs/artifacts.md declares its class→file mapping "authoritative (from the server's artifact map)"
 
 **File:** `docs/artifacts.md:21`
 
@@ -831,7 +831,7 @@ if audit_dir.is_dir():
 
 ---
 
-### 33. [P0 scope-recon] `detect_rust_source_files` searches only `src/`, `contracts/`, `protocol/`, missing the `crates/` and
+### 33. [P0 scope-recon] `detect_rust_source_files` searches only `src/`, `contracts/`, `protocol/`, missing the `crates/`
 
 **File:** `src/audit_core/phases/p0_scoping/scope_recon.py:119`
 
@@ -955,7 +955,7 @@ for line in text.splitlines():
 
 ---
 
-### 38. [P0 sbom] An unparseable package.json is swallowed and returned as "no dependencies" with nothing recorded in the
+### 38. [P0 sbom] An unparseable package.json is swallowed and returned as "no dependencies" with nothing recorded
 
 **File:** `src/audit_core/phases/p0_scoping/sbom_ingestion.py:235`
 
@@ -1128,7 +1128,7 @@ broadcast = repo / "broadcast"
 
 ---
 
-### 45. [P0 deployment-set] Cross-chain probing issues one sequential `cast` subprocess per (candidate chain x seed address) with no
+### 45. [P0 deployment-set] Cross-chain probing issues one sequential `cast` subprocess per (candidate chain x seed address)
 
 **File:** `src/audit_core/phases/p0_scoping/deployment_enumeration.py:318`
 
@@ -1202,7 +1202,7 @@ in_scope = scope.get("inScope", [])
 
 ---
 
-### 48. [P0 effort-estimate] _business_days walks the engagement window one day at a time and raises an unhandled OverflowError when
+### 48. [P0 effort-estimate] _business_days walks the engagement window one day at a time and raises an unhandled OverflowError
 
 **File:** `src/audit_core/phases/p0_scoping/effort_estimation.py:294`
 
@@ -1319,7 +1319,7 @@ surface_scan.py:240-245 (the only comment forms handled):
 
 ---
 
-### 52. [P0 effort-estimate] Rounding each segment to 2 dp before the fp_nsloc/prescan_nsloc rescale amplifies the rounding error by the
+### 52. [P0 effort-estimate] Rounding each segment to 2 dp before the fp_nsloc/prescan_nsloc rescale amplifies the rounding error
 
 **File:** `src/audit_core/phases/p0_scoping/effort_estimation.py:402`
 
@@ -1369,7 +1369,7 @@ line 48-51:
 
 ---
 
-### 54. [P0 effort-estimate] inScope entries that escape the repo (absolute paths or ../ traversal) are read and regex-scanned with an
+### 54. [P0 effort-estimate] inScope entries that escape the repo (absolute paths or ../ traversal) are read and regex-scanned
 
 **File:** `src/audit_core/phases/p0_scoping/effort_estimation.py:153`
 
@@ -1459,7 +1459,7 @@ Contrast multi_target.py:101-102, which does guard the analogous case:
 
 ---
 
-### 57. [P0 scope-conflicts] A relative import into a dependency tree makes the two halves of the same artefact directly contradict each
+### 57. [P0 scope-conflicts] A relative import into a dependency tree makes the two halves of the same artefact directly contradict
 
 **File:** `src/audit_core/phases/p0_scoping/semi_automated_scoping.py:95`
 
@@ -1614,7 +1614,7 @@ Repo layout contracts/token/Cargo.toml (with soroban-sdk) + contracts/token/src/
 
 ---
 
-### 63. [P0 MCP] The MCP engagement_terms tool hard-codes terms_input=None and exposes no parameter for it
+### 63. [P0 MCP] The MCP engagement_terms tool hard-codes terms_input=None and exposes no parameter
 
 **File:** `src/audit_core/mcp_server.py:470`
 
@@ -1634,7 +1634,7 @@ result = run_engagement_terms(scope, None, effort, intake, output_dir=p0)
 
 ---
 
-### 64. [P0 intake] _locked_commit accepts ordinary moving branch names as pinned revisions because _TAG_RE is applied with
+### 64. [P0 intake] _locked_commit accepts ordinary moving branch names as pinned revisions because _TAG_RE is applied
 
 **File:** `src/audit_core/phases/p0_scoping/intake_readiness.py:316`
 
@@ -1827,7 +1827,7 @@ for phase in PHASE_DIRS:
 
 ---
 
-### 72. [P0 render] `_render_scope` dereferences `d["engagement"]` and `d["target"]` without the present-but-null guard it
+### 72. [P0 render] `_render_scope` dereferences `d["engagement"]` and `d["target"]` without the present-but-null guard
 
 **File:** `src/audit_core/render.py:111`
 
@@ -1879,7 +1879,7 @@ eng = scope.get("engagement", {})
 
 ---
 
-### 74. [P0 MCP] The MCP `engagement_terms` tool hard-codes `terms_input=None` and exposes no parameter for it
+### 74. [P0 MCP] The MCP `engagement_terms` tool hard-codes `terms_input=None` and exposes no parameter
 
 **File:** `src/audit_core/mcp_server.py:470`
 
@@ -2093,7 +2093,7 @@ mcp_server.py:446  provenance = _upstream(o, "p0_scoping", "provenance.json") or
 
 ---
 
-### 82. [P0 CLI] In `_cmd_targets`, a nonexistent `--engagement` path becomes an explicit *empty* override that blanks the
+### 82. [P0 CLI] In `_cmd_targets`, a nonexistent `--engagement` path becomes an explicit *empty* override that blanks
 
 **File:** `src/audit_core/cli.py:688`
 
@@ -2174,7 +2174,7 @@ The test file's only scope shapes are `{}`, `{"engagement": {"client": "Acme"}}`
 
 ---
 
-### 85. [P0 tests] `test_run_deployment_set_tolerates_malformed_scope_and_intake` covers malformed `scope.chains` and
+### 85. [P0 tests] `test_run_deployment_set_tolerates_malformed_scope_and_intake` covers malformed `scope.chains`
 
 **File:** `tests/test_deployment_enumeration.py:360`
 
@@ -2227,7 +2227,7 @@ Coverage line list for sbom_ingestion.py includes 153-156.
 
 ---
 
-### 87. [P0 docs] The checklist advertised as the phase's *exhaustive* tool list omits `tools_report` and
+### 87. [P0 docs] The checklist advertised as the phase's *exhaustive* tool list omits `tools_report`
 
 **File:** `.claude/skills/p0-scope/checklist.md:7`
 
@@ -2247,7 +2247,7 @@ An agent follows .claude/commands/scope.md:10 — "load this phase's checklist �
 
 ---
 
-### 88. [P0 docs] "All artifacts land under `audit-output/p0_scoping/` as `.json` (+ rendered `.md`)" is false for
+### 88. [P0 docs] "All artifacts land under `audit-output/p0_scoping/` as `.json` (+ rendered `.md`)" is false
 
 **File:** `docs/phases/p0-scoping.md:138`
 
@@ -2267,7 +2267,7 @@ docs/phases/p0-scoping.md:138 "All artifacts land under `audit-output/p0_scoping
 
 ---
 
-### 89. [P0 docs] `multi_target` is documented as a p0 tool (snake_case = MCP naming per the same page) producing
+### 89. [P0 docs] `multi_target` is documented as a p0 tool (snake_case = MCP naming per the same page)
 
 **File:** `docs/phases/p0-scoping.md:104`
 
@@ -2327,7 +2327,7 @@ docs/phases.md:38-40 "The surface is large: **212 MCP tools**\nand **214 core CL
 
 ---
 
-### 92. [P0 docs] CLAUDE.md's gotcha points at `audit-core doctor` for external-tool availability, but `doctor` is the
+### 92. [P0 docs] CLAUDE.md's gotcha points at `audit-core doctor` for external-tool availability, but `doctor`
 
 **File:** `CLAUDE.md:202`
 
@@ -2389,7 +2389,7 @@ m = re.match(r'^([\w-]+)\s*=', stripped)
 
 ---
 
-### 95. [P0 scope-recon] `run_scope_recon` computes exactly which Solidity files it excluded (lib/, test/, mocks/, script/) but
+### 95. [P0 scope-recon] `run_scope_recon` computes exactly which Solidity files it excluded (lib/, test/, mocks/, script/)
 
 **File:** `src/audit_core/phases/p0_scoping/scope_recon.py:556`
 
@@ -2412,7 +2412,7 @@ else:
 
 ---
 
-### 96. [P0 scope-conflicts] Conflict detection is one level deep only
+### 96. [P0 scope-conflicts] Conflict detection is one level deep
 
 **File:** `src/audit_core/phases/p0_scoping/semi_automated_scoping.py:149`
 
@@ -2846,7 +2846,7 @@ ERC1967_ADMIN_SLOT = (
 
 ---
 
-### 113. [P0 render] _render_deployment_set renders chains, pairs, factories, discoveredChains, enumeratedChildren and
+### 113. [P0 render] _render_deployment_set renders chains, pairs, factories, discoveredChains, enumeratedChildren
 
 **File:** `src/audit_core/render.py:281`
 
@@ -2901,7 +2901,7 @@ line 280-292 (inclusive):
 
 ---
 
-### 115. [P0 effort-estimate] A negative overhead is accepted unvalidated and produces negative auditor-days, calendar-days and an
+### 115. [P0 effort-estimate] A negative overhead is accepted unvalidated and produces negative auditor-days, calendar-days
 
 **File:** `src/audit_core/phases/p0_scoping/effort_estimation.py:326`
 
@@ -2949,7 +2949,7 @@ Nothing between this loop and cli.py:689 `artefact = build_targets(scopes, engag
 
 ---
 
-### 117. [P0 multi-target] divergentAddresses compares only the flattened *set* of address values, discarding the role key each
+### 117. [P0 multi-target] divergentAddresses compares only the flattened *set* of address values, discarding the role key
 
 **File:** `src/audit_core/phases/p0_scoping/multi_target.py:246`
 
@@ -3086,7 +3086,7 @@ for dep in conflicts.get("dependencyReconciliation") or []:
 
 ---
 
-### 122. [P0 scope-conflicts] scope-conflicts.json and scope-signoff.json are the only two of the six p0 artifacts with no renderer in
+### 122. [P0 scope-conflicts] scope-conflicts.json and scope-signoff.json are the only two of the six p0 artifacts with no renderer
 
 **File:** `src/audit_core/phases/p0_scoping/semi_automated_scoping.py:10`
 
@@ -3109,7 +3109,7 @@ docs/artifacts.md:10-12 states "Every tool writes a .json artifact under audit-o
 
 ---
 
-### 123. [P0 scope-signoff] The raw/ digest written by 0C is a byte-identical duplicate of the canonical scope-signoff.json rather than
+### 123. [P0 scope-signoff] The raw/ digest written by 0C is a byte-identical duplicate of the canonical scope-signoff.json rather
 
 **File:** `src/audit_core/phases/p0_scoping/manual_scoping.py:100`
 
@@ -3133,7 +3133,7 @@ if output_dir:
 
 ---
 
-### 124. [P0 scope-conflicts] Every in-scope file is read whole and comment-stripped by a per-character Python loop, twice per run, with
+### 124. [P0 scope-conflicts] Every in-scope file is read whole and comment-stripped by a per-character Python loop, twice per run
 
 **File:** `src/audit_core/phases/p0_scoping/semi_automated_scoping.py:164`
 
@@ -3502,7 +3502,7 @@ docs/mcp-reference.md:123 "### `p0` — Scoping (10)" followed by 11 `| \`tool\`
 
 ---
 
-### 139. [P0 docs] Five Phase-0 prose surfaces describe `tools_report` as returning a ✓/✗ table "grouped by the phase that
+### 139. [P0 docs] Five Phase-0 prose surfaces describe `tools_report` as returning a ✓/✗ table "grouped by the phase
 
 **File:** `docs/phases/p0-scoping.md:118`
 
@@ -3562,7 +3562,7 @@ docs/artifacts.md:71-82 lists `nslocTotal`/`nslocSource`, `segments`, `reviewDay
 
 ---
 
-### 142. [P0 docs] CLAUDE.md claims each subagent is scoped to "its phase's audit-core tools … and nothing else", but
+### 142. [P0 docs] CLAUDE.md claims each subagent is scoped to "its phase's audit-core tools … and nothing else"
 
 **File:** `CLAUDE.md:148`
 
