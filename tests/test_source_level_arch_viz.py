@@ -8,9 +8,13 @@ from unittest.mock import patch
 from audit_core.models import VisualizationEntry, Visualizations
 from audit_core.phases.p1_fingerprinting.source_level_arch_viz import (
     _generate_soroban_mermaid_call_graph,
+    _generate_soroban_mermaid_trait_diagram,
+    _in_scope_sol_files,
+    _rs_module_name,
     _run_soroban_arch_viz,
     _scope_contracts,
     find_source_root,
+    merge_visualizations,
     run_forge_flatten,
     run_slither_call_graph,
     run_slither_inheritance_graph,
@@ -580,12 +584,15 @@ class TestMermaidCallGraphEscaping:
 
 
 class TestSorobanCargoCallStack:
-    """#1768 MEDIUM: cargo-call-stack entry path must be relative to
-    output_dir (like its siblings), not repo."""
+    """#1768 MEDIUM: cargo-call-stack entry path must follow the same
+    convention as its siblings, not be built from repo."""
 
     @patch(f"{_MOD}.run")
     @patch(f"{_MOD}.which")
-    def test_cargo_path_relative_to_output_dir(self, mock_which, mock_run, tmp_path):
+    def test_cargo_path_relative_to_viz_dir(self, mock_which, mock_run, tmp_path):
+        # Rewritten for #2660/#2903: this used to assert the old, broken
+        # output-dir-relative form ("visualizations/cargo-call-stack.dot"),
+        # which graph_analysis resolves to visualizations/visualizations/...
         repo = tmp_path / "repo"
         repo.mkdir()
         out = repo / "audit-output"
@@ -596,8 +603,8 @@ class TestSorobanCargoCallStack:
 
         cargo = [e for e in result.callGraphs if e.tool == "cargo-call-stack"]
         assert len(cargo) == 1
-        # Sibling entries use relative_to(output_dir); this must match.
-        assert cargo[0].path == "visualizations/cargo-call-stack.dot"
+        # Sibling EVM entries are relative to viz_dir; this must match.
+        assert cargo[0].path == "cargo-call-stack.dot"
 
     @patch(f"{_MOD}.run")
     @patch(f"{_MOD}.which")
@@ -614,4 +621,436 @@ class TestSorobanCargoCallStack:
 
         cargo = [e for e in result.callGraphs if e.tool == "cargo-call-stack"]
         assert len(cargo) == 1
-        assert cargo[0].path == "visualizations/cargo-call-stack.dot"
+        assert cargo[0].path == "cargo-call-stack.dot"
+
+
+# ── #2660 / #2892 / #2893 / #2896 / #2897 / #2900 / #2903 / #2906 / #2909 ────
+
+
+def _fake_run_fail(stdout: str = "", stderr: str = "", code: int = 1):
+    """Fake CompletedProcess for a tool that exited non-zero."""
+    import subprocess
+
+    return subprocess.CompletedProcess([], code, stdout=stdout, stderr=stderr)
+
+
+def _make_rs(repo: Path, rel: str, body: str) -> Path:
+    f = repo / rel
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(body)
+    return f
+
+
+class TestSorobanEntryPathConvention:
+    """#2660 / #2903: Soroban entries recorded a path relative to the base
+    output dir while Phase 1.7.5 resolves it under ``<output_dir>/
+    visualizations`` — every Soroban graph resolved to a doubled
+    ``visualizations/visualizations/…`` and was dropped."""
+
+    def test_call_graph_path_resolves_under_viz_dir(self, tmp_path):
+        # graph_analysis joins output_dir/"visualizations" + entry.path; with
+        # the doubled prefix it logged "call graph not found" and the whole
+        # Soroban cross-contract analysis produced nothing. (#2660)
+        repo = tmp_path / "repo"
+        _make_rs(repo, "src/pool.rs",
+                 "pub fn f(e: Env, a: Address) "
+                 "{ let c = OracleClient::new(&e, &a); }\n")
+        _make_rs(repo, "src/oracle.rs", "pub fn price() -> u32 { 1 }\n")
+        out = tmp_path / "out"
+
+        result = _run_soroban_arch_viz(repo, {}, {}, {}, output_dir=out,
+                                       skip_tools=True)
+
+        assert len(result.callGraphs) == 1
+        entry = result.callGraphs[0]
+        assert entry.path == "soroban-call-graph.mmd"
+        assert (out / "visualizations" / entry.path).is_file()
+
+    def test_trait_diagram_path_resolves_under_viz_dir(self, tmp_path):
+        # Same defect on the inheritance side: graph_analysis logged "trait
+        # diagram not found" and returned an empty traitAnalysis. (#2903)
+        repo = tmp_path / "repo"
+        _make_rs(repo, "src/traits.rs",
+                 "pub trait Vault { fn deposit(&self); }\n"
+                 "impl Vault for MyVault { fn deposit(&self) {} }\n")
+        out = tmp_path / "out"
+
+        result = _run_soroban_arch_viz(repo, {}, {}, {}, output_dir=out,
+                                       skip_tools=True)
+
+        assert len(result.inheritanceGraphs) == 1
+        entry = result.inheritanceGraphs[0]
+        assert entry.path == "soroban-trait-diagram.mmd"
+        assert (out / "visualizations" / entry.path).is_file()
+
+
+class TestRunnerExitCodes:
+    """#2892: success was inferred from output presence, never the exit code."""
+
+    @patch(f"{_MOD}.run")
+    @patch(f"{_MOD}.which", return_value=True)
+    def test_sol2uml_failure_does_not_report_stale_svg(
+        self, mock_which, mock_run, tmp_path,
+    ):
+        # A failed sol2uml left last run's SVG on disk, so the phase logged
+        # "class diagram generated" and handed the auditor a diagram of the
+        # *previous* source as if it described the code under review. (#2892)
+        out_dir = tmp_path / "viz"
+        out_dir.mkdir()
+        (out_dir / "sol2uml-class.svg").write_text("STALE DIAGRAM FROM LAST WEEK")
+        mock_run.return_value = _fake_run_fail(
+            stderr="Error: Failed to parse solidity code",
+        )
+
+        result = run_sol2uml_class(tmp_path, tmp_path / "src", out_dir)
+
+        assert result is None
+        # The stale diagram is cleared, not left to be picked up next time.
+        assert not (out_dir / "sol2uml-class.svg").exists()
+
+    @patch(f"{_MOD}.run")
+    @patch(f"{_MOD}.which", return_value=True)
+    def test_surya_graph_partial_output_on_failure_not_recorded(
+        self, mock_which, mock_run, tmp_path,
+    ):
+        # surya streamed a partial DOT then bailed; recording it advertises an
+        # incomplete call graph as a complete one. (#2892)
+        _make_sol(tmp_path)
+        out_dir = tmp_path / "viz"
+        out_dir.mkdir()
+        mock_run.return_value = _fake_run_fail(
+            stdout="digraph { A -> ", stderr="parse error",
+        )
+
+        assert run_surya_graph(tmp_path, tmp_path / "src", out_dir) is None
+
+    @patch(f"{_MOD}.run")
+    @patch(f"{_MOD}.which", return_value=True)
+    def test_surya_inheritance_partial_output_on_failure_not_recorded(
+        self, mock_which, mock_run, tmp_path,
+    ):
+        # (#2892)
+        _make_sol(tmp_path)
+        out_dir = tmp_path / "viz"
+        out_dir.mkdir()
+        mock_run.return_value = _fake_run_fail(stdout="digraph { A -> ")
+
+        assert run_surya_inheritance(tmp_path, tmp_path / "src", out_dir) is None
+
+    @patch(f"{_MOD}.run")
+    @patch(f"{_MOD}.which", return_value=True)
+    def test_solgraph_and_sol2seq_skip_failed_files(
+        self, mock_which, mock_run, tmp_path,
+    ):
+        # (#2892)
+        _make_sol(tmp_path)
+        out_dir = tmp_path / "viz"
+        out_dir.mkdir()
+        mock_run.return_value = _fake_run_fail(stdout="digraph { f1 -> ")
+
+        assert run_solgraph(tmp_path, tmp_path / "src", out_dir) == []
+        assert run_sol2seq(tmp_path, tmp_path / "src", out_dir) == []
+
+
+class TestPerFileToolsSkipVendoredDirs:
+    """#2893: solgraph / sol2seq / forge-flatten used a raw ``rglob("*.sol")``,
+    so a repo-root fallback source root graphed every dependency file."""
+
+    @staticmethod
+    def _monorepo(repo: Path) -> None:
+        _make_sol(repo, "packages/core/contracts/Vault.sol")
+        _make_sol(repo, "lib/forge-std/src/Test.sol")
+        _make_sol(repo, "node_modules/@openzeppelin/contracts/ERC20.sol")
+        _make_sol(repo, "out/Compiled.sol")
+
+    @patch(f"{_MOD}.run")
+    @patch(f"{_MOD}.which", return_value=True)
+    def test_solgraph_only_in_scope_files(self, mock_which, mock_run, tmp_path):
+        # One 60-second subprocess per vendored file, and the dependency graphs
+        # then skew every Phase 1.7.5 cross-contract statistic. (#2893)
+        self._monorepo(tmp_path)
+        out_dir = tmp_path / "viz"
+        out_dir.mkdir()
+        mock_run.return_value = _fake_run_ok("digraph { f1 -> f2 }")
+
+        entries = run_solgraph(tmp_path, tmp_path, out_dir)
+
+        assert [e.scope for e in entries] == ["packages/core/contracts/Vault.sol"]
+        assert mock_run.call_count == 1
+
+    @patch(f"{_MOD}.run")
+    @patch(f"{_MOD}.which", return_value=True)
+    def test_sol2seq_only_in_scope_files(self, mock_which, mock_run, tmp_path):
+        # (#2893)
+        self._monorepo(tmp_path)
+        out_dir = tmp_path / "viz"
+        out_dir.mkdir()
+        mock_run.return_value = _fake_run_ok("sequenceDiagram\nA->>B: call")
+
+        entries = run_sol2seq(tmp_path, tmp_path, out_dir)
+
+        assert [e.scope for e in entries] == ["packages/core/contracts/Vault.sol"]
+        assert mock_run.call_count == 1
+
+    @patch(f"{_MOD}.run")
+    @patch(f"{_MOD}.which", return_value=True)
+    def test_forge_flatten_only_in_scope_files(self, mock_which, mock_run, tmp_path):
+        # (#2893)
+        self._monorepo(tmp_path)
+        out_dir = tmp_path / "viz"
+        out_dir.mkdir()
+
+        def _side_effect(cmd, cwd, timeout):
+            Path(cmd[cmd.index("--output") + 1]).write_text("// flattened")
+            return _fake_run_ok("ok")
+
+        mock_run.side_effect = _side_effect
+
+        entries = run_forge_flatten(tmp_path, tmp_path, out_dir)
+
+        assert [e.scope for e in entries] == ["packages/core/contracts/Vault.sol"]
+        assert mock_run.call_count == 1
+
+    def test_directory_named_dot_sol_is_not_a_contract(self, tmp_path):
+        # Foundry's artifact layout creates directories called ``Vault.sol``;
+        # rglob matches them and they were handed to per-file tools as if they
+        # were contracts. (#2893)
+        _make_sol(tmp_path, "src/Vault.sol")
+        (tmp_path / "src" / "Artifacts.sol").mkdir(parents=True)
+
+        files = _in_scope_sol_files(tmp_path, tmp_path / "src")
+
+        assert [f.name for f in files] == ["Vault.sol"]
+
+
+class TestSorobanModuleIdentity:
+    """#2896: module identity was the bare file stem, so a Cargo workspace —
+    every crate is ``<crate>/src/lib.rs`` — collapsed onto one node."""
+
+    def test_workspace_crates_are_distinct_modules(self, tmp_path):
+        # Every crate mapping to the stem "lib" meant no XxxClient::new could
+        # resolve, so the call graph of a workspace whose cross-contract calls
+        # are the entire point came out empty. (#2896)
+        repo = tmp_path / "repo"
+        oapp = _make_rs(
+            repo, "contracts/oapp/src/lib.rs",
+            "pub fn send(e: Env, a: Address) "
+            "{ let c = EndpointClient::new(&e, &a); }\n",
+        )
+        endpoint = _make_rs(repo, "contracts/endpoint/src/lib.rs",
+                            "pub fn recv() {}\n")
+
+        assert _rs_module_name(oapp) == "oapp"
+        assert _rs_module_name(endpoint) == "endpoint"
+
+        graph = _generate_soroban_mermaid_call_graph(repo, [oapp, endpoint])
+
+        assert "oapp --> endpoint" in graph
+
+    def test_mod_rs_takes_its_directory_name(self, tmp_path):
+        # (#2896)
+        repo = tmp_path / "repo"
+        mod = _make_rs(repo, "src/pool/mod.rs", "pub fn f() {}\n")
+        assert _rs_module_name(mod) == "pool"
+
+    def test_two_crates_callers_not_merged(self, tmp_path):
+        # Both crates' clients used to land in one module_clients["lib"]
+        # bucket, misattributing which crate makes the call. (#2896)
+        repo = tmp_path / "repo"
+        a = _make_rs(repo, "contracts/a/src/lib.rs",
+                     "pub fn f(e: Env, x: Address) { OracleClient::new(&e, &x); }\n")
+        b = _make_rs(repo, "contracts/b/src/lib.rs",
+                     "pub fn g(e: Env, x: Address) { RouterClient::new(&e, &x); }\n")
+        _make_rs(repo, "contracts/oracle/src/lib.rs", "pub fn price() {}\n")
+        _make_rs(repo, "contracts/router/src/lib.rs", "pub fn route() {}\n")
+        oracle = repo / "contracts/oracle/src/lib.rs"
+        router = repo / "contracts/router/src/lib.rs"
+
+        graph = _generate_soroban_mermaid_call_graph(repo, [a, b, oracle, router])
+
+        assert "a --> oracle" in graph
+        assert "b --> router" in graph
+        assert "a --> router" not in graph
+        assert "b --> oracle" not in graph
+
+
+class TestResolveClientNoLoosePrefix:
+    """#2897: the ``startswith`` fallback invented cross-contract edges."""
+
+    def test_sdk_token_client_not_bound_to_local_module(self, tmp_path):
+        # soroban_sdk's ubiquitous TokenClient::new was attached to any module
+        # whose name merely starts with "token", asserting a trust boundary —
+        # and a cross-contract call — that does not exist. (#2897)
+        repo = tmp_path / "repo"
+        vault = _make_rs(repo, "src/vault.rs",
+                         "pub fn d(e: Env, a: Address) "
+                         "{ let t = TokenClient::new(&e, &a); }\n")
+        token_utils = _make_rs(repo, "src/token_utils.rs", "pub fn scale() {}\n")
+
+        graph = _generate_soroban_mermaid_call_graph(repo, [vault, token_utils])
+
+        assert "vault --> token_utils" not in graph
+        assert "soroban-sdk" in graph  # recorded as an explicit external node
+
+    def test_unresolvable_client_is_withheld(self, tmp_path):
+        # "PoolManagerClient" used to prefix-match the unrelated module "pool".
+        # An edge that cannot be established soundly is withheld. (#2897)
+        repo = tmp_path / "repo"
+        router = _make_rs(
+            repo, "src/router.rs",
+            "pub fn f(e: Env, a: Address) { PoolManagerClient::new(&e, &a); }\n",
+        )
+        pool = _make_rs(repo, "src/pool.rs", "pub fn p() {}\n")
+
+        assert _generate_soroban_mermaid_call_graph(repo, [router, pool]) == ""
+
+    def test_exact_match_still_resolves(self, tmp_path):
+        # The sound matches must survive the fallback removal. (#2897)
+        repo = tmp_path / "repo"
+        a = _make_rs(repo, "src/vault.rs",
+                     "pub fn f(e: Env, x: Address) { OracleClient::new(&e, &x); }\n")
+        b = _make_rs(repo, "src/oracle.rs", "pub fn price() {}\n")
+
+        assert "vault --> oracle" in _generate_soroban_mermaid_call_graph(repo, [a, b])
+
+
+class TestTraitDiagramMermaidValidity:
+    """#2900: a ``where`` clause was emitted verbatim as a Mermaid class name."""
+
+    @staticmethod
+    def _assert_renderable(diagram: str) -> None:
+        import re as _re
+
+        for line in diagram.splitlines()[1:]:
+            stripped = line.strip()
+            if stripped.startswith("class "):
+                ident = stripped.split()[1]
+                assert _re.fullmatch(r"[A-Za-z0-9_]+", ident), stripped
+            else:
+                parts = stripped.split()
+                assert len(parts) == 3, stripped
+                assert _re.fullmatch(r"[A-Za-z0-9_]+", parts[0]), stripped
+                assert _re.fullmatch(r"[A-Za-z0-9_]+", parts[2]), stripped
+
+    def test_where_clause_not_emitted_as_class_name(self, tmp_path):
+        # `trait Vault: Base where Self: Sized,` wrote the whole where clause —
+        # spaces, commas, newlines — into `class … { <<trait>> }`, so the file
+        # was unrenderable and the entire inheritance diagram was lost while
+        # inheritanceGraphs still advertised it as generated. (#2900)
+        f = _make_rs(
+            tmp_path, "traits.rs",
+            "pub trait Vault: Base\n"
+            "where\n"
+            "    Self: Sized,\n"
+            "{ fn deposit(&self); }\n"
+            "impl Vault for MyVault { fn deposit(&self) {} }\n",
+        )
+
+        diagram = _generate_soroban_mermaid_trait_diagram(tmp_path, [f])
+
+        assert "where" not in diagram
+        assert "Self: Sized" not in diagram
+        assert "    class Base { <<trait>> }" in diagram
+        assert "    Vault --|> Base" in diagram
+        self._assert_renderable(diagram)
+
+    def test_multiline_bounds_still_collected(self, tmp_path):
+        # Cutting at the `where` must not throw away bounds that legitimately
+        # wrap onto the next line. (#2900)
+        f = _make_rs(
+            tmp_path, "traits.rs",
+            "pub trait Vault:\n"
+            "    Base\n"
+            "    + Auth\n"
+            "{ fn deposit(&self); }\n",
+        )
+
+        diagram = _generate_soroban_mermaid_trait_diagram(tmp_path, [f])
+
+        assert "    Vault --|> Base" in diagram
+        assert "    Vault --|> Auth" in diagram
+        self._assert_renderable(diagram)
+
+
+class TestVisualizationsFieldPreservation:
+    """#2906 / #2909: re-running Phase 1.7.1 wiped the fields it does not own."""
+
+    _EXISTING = {
+        "storageMaps": [{"tool": "slither", "contract": "Vault",
+                         "format": "md", "path": "storage/Vault.md"}],
+        "cfgs": [{"tool": "slither", "address": "0xabc", "format": "dot",
+                  "path": "cfg/Vault.dot"}],
+        "dfgs": [{"tool": "slither", "address": "0xabc", "format": "dot",
+                  "path": "dfg/Vault.dot"}],
+        "decompilations": [{"tool": "heimdall", "address": "0xabc",
+                            "format": "sol", "path": "decomp/0xabc.sol"}],
+        "flattenedFiles": [{"tool": "forge-flatten", "scope": "src/Vault.sol",
+                            "format": "sol", "path": "flattened/Vault.flat.sol"}],
+        "notes": "keep me",
+    }
+
+    def test_rerun_preserves_other_phases_artifacts(self, tmp_path):
+        # Re-running /fingerprint after installing a missing binary overwrote
+        # visualizations.json and destroyed the storage maps, CFGs, DFGs,
+        # decompilations and flattened files written by 1.7.2 / 1.7.3 / 3.1.4 —
+        # Phase 1.7.5 and the Phase 8 report then saw no such artefacts.
+        # (#2906)
+        _make_sol(tmp_path)
+        result = run_source_level_arch_viz(
+            tmp_path, scope={}, environment={}, fingerprint={},
+            existing_viz=dict(self._EXISTING),
+            output_dir=tmp_path / "out", skip_tools=True,
+        )
+
+        assert [e.contract for e in result.storageMaps] == ["Vault"]
+        assert [e.path for e in result.cfgs] == ["cfg/Vault.dot"]
+        assert [e.path for e in result.dfgs] == ["dfg/Vault.dot"]
+        assert [e.path for e in result.decompilations] == ["decomp/0xabc.sol"]
+        assert [e.path for e in result.flattenedFiles] == ["flattened/Vault.flat.sol"]
+        assert result.notes == "keep me"
+        # …and the re-hydrated entries survive serialization back to disk.
+        d = result.to_dict()
+        assert d["cfgs"][0]["address"] == "0xabc"
+        assert d["storageMaps"][0]["contract"] == "Vault"
+
+    def test_soroban_rerun_preserves_other_phases_artifacts(self, tmp_path):
+        # The Soroban branch had the same defect and additionally hardcoded
+        # flattenedFiles=[]. (#2906)
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        result = _run_soroban_arch_viz(
+            repo, {}, {}, dict(self._EXISTING),
+            output_dir=tmp_path / "out", skip_tools=True,
+        )
+
+        assert [e.path for e in result.cfgs] == ["cfg/Vault.dot"]
+        assert [e.path for e in result.dfgs] == ["dfg/Vault.dot"]
+        assert [e.path for e in result.flattenedFiles] == ["flattened/Vault.flat.sol"]
+        assert result.notes == "keep me"
+
+    def test_produced_field_wins_over_existing(self):
+        # A field this run populated must not be shadowed by the old one.
+        # (#2909)
+        produced = Visualizations(callGraphs=[
+            VisualizationEntry("surya", "src", "dot", "surya-call-graph.dot"),
+        ])
+        merged = merge_visualizations(
+            {"callGraphs": [{"tool": "stale", "scope": "old", "format": "dot",
+                             "path": "old.dot"}]},
+            produced,
+        )
+        assert [e.tool for e in merged.callGraphs] == ["surya"]
+
+    def test_explicit_null_and_unknown_shape_degrade(self):
+        # An explicit JSON null is not an absent key, and an entry carrying
+        # fields the model does not declare must be carried through rather than
+        # raise or be silently dropped. (#2909)
+        merged = merge_visualizations(
+            {"cfgs": None,
+             "dfgs": [{"tool": "slither", "address": "0x1", "format": "dot",
+                       "path": "d.dot", "unexpected": 1}]},
+            Visualizations(),
+        )
+        assert merged.cfgs == []
+        assert len(merged.dfgs) == 1
+        assert merged.to_dict()["dfgs"][0]["path"] == "d.dot"

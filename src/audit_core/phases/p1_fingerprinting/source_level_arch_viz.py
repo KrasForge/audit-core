@@ -9,10 +9,18 @@ call graphs, inheritance graphs, and sequence diagrams.
 
 from __future__ import annotations
 
+import dataclasses
 import re
 from pathlib import Path
 
-from audit_core.models import VisualizationEntry, Visualizations
+from audit_core.models import (
+    CfgEntry,
+    DecompilationEntry,
+    DfgEntry,
+    StorageMapEntry,
+    VisualizationEntry,
+    Visualizations,
+)
 from audit_core.runner import log, run, save_raw, which
 
 PHASE = "1.7.1"
@@ -81,6 +89,12 @@ def _in_scope_sol_files(repo: Path, source_root: Path) -> list[Path]:
     Filtering these keeps out-of-scope dependencies out of the call/inheritance
     graphs and, when ``find_source_root`` has fallen back to *repo*, keeps the
     file list off the argv small enough to stay under ``ARG_MAX``. (#1768)
+
+    ``rglob("*.sol")`` also matches *directories* whose name ends in ``.sol`` —
+    Foundry's artifact layout (``out/Vault.sol/Vault.json``) creates exactly
+    that — and handing a directory to a per-file tool as if it were a contract
+    wasted a subprocess and produced a bogus entry, so non-files are dropped
+    here. (#2893)
     """
     files: list[Path] = []
     for f in source_root.rglob("*.sol"):
@@ -89,6 +103,8 @@ def _in_scope_sol_files(repo: Path, source_root: Path) -> list[Path]:
         except ValueError:
             parts = f.parts
         if _SKIP_DIRS.intersection(parts):
+            continue
+        if not f.is_file():
             continue
         files.append(f)
     return files
@@ -109,6 +125,74 @@ def _rel_out_stem(path: Path, repo: Path) -> str:
     return "_".join(rel.with_suffix("").parts)
 
 
+# ── visualizations.json merge ──────────────────────────────────────────────
+
+# Every ``Visualizations`` list field and the entry dataclass it holds, so a
+# field carried forward from a previously written ``visualizations.json`` is
+# re-hydrated into the same model type this run produces.
+_VIZ_ENTRY_TYPES: dict[str, type] = {
+    "callGraphs": VisualizationEntry,
+    "inheritanceGraphs": VisualizationEntry,
+    "sequenceDiagrams": VisualizationEntry,
+    "flattenedFiles": VisualizationEntry,
+    "storageMaps": StorageMapEntry,
+    "cfgs": CfgEntry,
+    "dfgs": DfgEntry,
+    "decompilations": DecompilationEntry,
+}
+
+
+def _coerce_viz_entries(raw: list, entry_type: type) -> list:
+    """Re-hydrate serialized entries into *entry_type*, keeping unknown shapes.
+
+    A dict carrying keys the model does not declare (an older or newer artefact
+    schema) is passed through verbatim rather than raising — ``to_dict`` handles
+    plain dicts, and dropping the entry would lose a real artefact.
+    """
+    out: list = []
+    for e in raw:
+        if not isinstance(e, dict):
+            out.append(e)
+            continue
+        try:
+            out.append(entry_type(**e))
+        except TypeError:
+            out.append(e)
+    return out
+
+
+def merge_visualizations(existing: dict, produced: Visualizations) -> Visualizations:
+    """Carry forward every ``visualizations.json`` field *produced* left empty.
+
+    ``visualizations.json`` has three writers — Phase 1.7.1 (this module),
+    1.7.2 ``storage_layout_viz`` and 1.7.3 ``bytecode_arch_viz`` — plus 3.1.4
+    ``viz_arch_extraction``, and each overwrites the whole file. This module
+    used to copy only ``notes`` forward, so re-running Phase 1.7.1 (a normal
+    thing to do after installing a missing binary) silently wiped the
+    ``storageMaps`` / ``cfgs`` / ``dfgs`` / ``decompilations`` written by the
+    later phases and, under ``skip_tools``, the ``flattenedFiles`` from the
+    previous run too. (#2906, #2909)
+
+    A field this run actually populated wins; a field it left empty falls back
+    to whatever the previous artefact recorded — "produced nothing" must never
+    read as "there is nothing", which is the same "empty ≠ clean" rule the rest
+    of the pipeline follows.
+    """
+    existing = existing or {}
+    for f in dataclasses.fields(Visualizations):
+        if getattr(produced, f.name, None):
+            continue
+        prior = existing.get(f.name)
+        if not prior:
+            continue
+        entry_type = _VIZ_ENTRY_TYPES.get(f.name)
+        if entry_type is None:  # ``notes`` — a plain string
+            setattr(produced, f.name, prior)
+        elif isinstance(prior, list):
+            setattr(produced, f.name, _coerce_viz_entries(prior, entry_type))
+    return produced
+
+
 # ── tool runners ────────────────────────────────────────────────────────────
 
 def run_sol2uml_class(
@@ -122,12 +206,26 @@ def run_sol2uml_class(
         return None
 
     out_file = output_dir / "sol2uml-class.svg"
+    # Success used to be inferred from "the file exists and is non-empty" alone,
+    # so a sol2uml that exited 1 on unparseable source left the *previous* run's
+    # SVG in place and the phase reported a stale architecture picture as freshly
+    # generated — the auditor then reviews a diagram of code that is no longer
+    # under review.  Clear the target first and require a clean exit. (#2892)
+    out_file.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        out_file.unlink(missing_ok=True)
+    except OSError:
+        pass
     result = run(
         ["sol2uml", "class", str(source_root), "-o", str(out_file)],
         cwd=repo,
         timeout=120,
     )
     save_raw(output_dir, "sol2uml-class", result.stdout + result.stderr)
+
+    if result.returncode != 0:
+        _log(f"sol2uml class diagram failed (exit {result.returncode})")
+        return None
 
     if out_file.exists() and out_file.stat().st_size > 0:
         _log("sol2uml class diagram generated")
@@ -163,6 +261,13 @@ def run_surya_graph(
         timeout=120,
     )
     save_raw(output_dir, "surya-graph", result.stdout + result.stderr)
+
+    # A non-zero exit means surya bailed partway through; the partial DOT it had
+    # already streamed to stdout is not a complete call graph and must not be
+    # recorded as one. (#2892)
+    if result.returncode != 0:
+        _log(f"surya call graph failed (exit {result.returncode})")
+        return None
 
     if result.stdout.strip():
         out_file.parent.mkdir(parents=True, exist_ok=True)
@@ -200,6 +305,12 @@ def run_surya_inheritance(
         timeout=120,
     )
     save_raw(output_dir, "surya-inheritance", result.stdout + result.stderr)
+
+    # Same as the call graph: a partial DOT from a failed run is not a graph.
+    # (#2892)
+    if result.returncode != 0:
+        _log(f"surya inheritance graph failed (exit {result.returncode})")
+        return None
 
     if result.stdout.strip():
         out_file.parent.mkdir(parents=True, exist_ok=True)
@@ -303,16 +414,26 @@ def run_solgraph(
         _log("solgraph not found, skipping")
         return []
 
-    sol_files = list(source_root.rglob("*.sol"))
+    # ``_in_scope_sol_files`` rather than a raw rglob: with a repo-root fallback
+    # source root this used to spawn one 60-second solgraph per ``lib/`` /
+    # ``node_modules/`` / ``out/`` file and fold the resulting dependency graphs
+    # into ``callGraphs``, skewing every downstream cross-contract statistic.
+    # (#2893)
+    sol_files = _in_scope_sol_files(repo, source_root)
     if not sol_files:
         return []
 
     entries: list[VisualizationEntry] = []
+    failed = 0
     for sol in sol_files:
         out_file = output_dir / "solgraph" / f"{_rel_out_stem(sol, repo)}.dot"
         out_file.parent.mkdir(parents=True, exist_ok=True)
 
         result = run(["solgraph", str(sol)], cwd=repo, timeout=60)
+        # A non-zero exit means the DOT on stdout is partial, not a graph. (#2892)
+        if result.returncode != 0:
+            failed += 1
+            continue
         if result.stdout.strip():
             out_file.write_text(result.stdout)
             entries.append(VisualizationEntry(
@@ -322,8 +443,12 @@ def run_solgraph(
                 path=str(out_file.relative_to(output_dir)),
             ))
 
-    save_raw(output_dir, "solgraph", f"generated {len(entries)} per-file call graphs")
-    _log(f"solgraph: {len(entries)} graphs generated")
+    save_raw(
+        output_dir, "solgraph",
+        f"generated {len(entries)} per-file call graphs "
+        f"({len(sol_files)} in-scope files, {failed} failed)",
+    )
+    _log(f"solgraph: {len(entries)} graphs generated, {failed} failed")
     return entries
 
 
@@ -337,16 +462,24 @@ def run_sol2seq(
         _log("sol2seq not found, skipping sequence diagrams")
         return []
 
-    sol_files = list(source_root.rglob("*.sol"))
+    # Same dependency/build-output filter as solgraph — a sequence diagram of
+    # ``node_modules/@openzeppelin`` is out-of-scope noise, and one subprocess
+    # per dependency file is pure wall time. (#2893)
+    sol_files = _in_scope_sol_files(repo, source_root)
     if not sol_files:
         return []
 
     entries: list[VisualizationEntry] = []
+    failed = 0
     for sol in sol_files:
         out_file = output_dir / "sol2seq" / f"{_rel_out_stem(sol, repo)}.mmd"
         out_file.parent.mkdir(parents=True, exist_ok=True)
 
         result = run(["sol2seq", str(sol)], cwd=repo, timeout=60)
+        # A truncated diagram from a failed run is not a diagram. (#2892)
+        if result.returncode != 0:
+            failed += 1
+            continue
         if result.stdout.strip():
             out_file.write_text(result.stdout)
             entries.append(VisualizationEntry(
@@ -356,8 +489,12 @@ def run_sol2seq(
                 path=str(out_file.relative_to(output_dir)),
             ))
 
-    save_raw(output_dir, "sol2seq", f"generated {len(entries)} sequence diagrams")
-    _log(f"sol2seq: {len(entries)} diagrams generated")
+    save_raw(
+        output_dir, "sol2seq",
+        f"generated {len(entries)} sequence diagrams "
+        f"({len(sol_files)} in-scope files, {failed} failed)",
+    )
+    _log(f"sol2seq: {len(entries)} diagrams generated, {failed} failed")
     return entries
 
 
@@ -375,11 +512,13 @@ def run_forge_flatten(
         _log("forge not found, skipping flatten")
         return []
 
-    # Use scope contracts if provided, otherwise all .sol in source_root
+    # Use scope contracts if provided, otherwise every in-scope .sol under
+    # source_root — flattening ``lib/`` / ``node_modules/`` / ``out/`` costs one
+    # forge subprocess per dependency file and emits out-of-scope entries. (#2893)
     if scope_contracts:
         sol_files = [repo / c for c in scope_contracts if c.endswith(".sol")]
     else:
-        sol_files = list(source_root.rglob("*.sol"))
+        sol_files = _in_scope_sol_files(repo, source_root)
 
     if not sol_files:
         return []
@@ -425,6 +564,10 @@ _RS_IMPL_FOR = re.compile(r"impl(?:<[^>]*>)?\s+(\w+)(?:<[^>]*>)?\s+for\s+(\w+)")
 _RS_IMPL_PLAIN = re.compile(r"impl(?:<[^>]*>)?\s+(\w+)(?:<[^>]*>)?\s*\{")
 # Matches `SomeClient::new` cross-contract calls
 _RS_CLIENT_CALL = re.compile(r"(\w+)Client::new")
+# The `Xxx` of `XxxClient::new` for clients the soroban-sdk itself provides.
+# These name no module in the target, so they get an explicit external node
+# instead of being resolved against local module names. (#2897)
+_RS_SDK_CLIENTS = frozenset({"Token", "TokenAdmin", "StellarAsset"})
 _RS_USE_IMPORT = re.compile(r"use\s+([\w:]+)")
 _RS_TRAIT_DEF = re.compile(r"\btrait\s+(\w+)")
 # Matches `trait TraitName: SuperA + SuperB + ...` (supertrait bounds)
@@ -458,6 +601,31 @@ def _collect_rs_source_files_viz(repo: Path) -> list[Path]:
             continue
         files.append(rs)
     return sorted(files)
+
+
+# Rust file stems that name a *file role*, not a module: the surrounding
+# directory carries the real identity. (#2896)
+_RS_ROLE_STEMS = frozenset({"lib", "mod", "main"})
+
+
+def _rs_module_name(path: Path) -> str:
+    """Module/crate identity for a Rust source file.
+
+    The bare file stem used to be the node id, so the canonical Cargo workspace
+    layout — every crate is ``contracts/<crate>/src/lib.rs`` — collapsed every
+    crate onto the single node ``lib``: no ``XxxClient::new`` could resolve to a
+    target, the call graph came out empty, and the callers of two different
+    crates were merged into one bucket.  ``lib.rs``/``main.rs`` therefore take
+    the crate directory (the parent of ``src/``) and ``mod.rs`` takes its own
+    directory. (#2896)
+    """
+    stem = path.stem
+    if stem not in _RS_ROLE_STEMS:
+        return stem
+    parent = path.parent
+    if parent.name == "src":
+        return parent.parent.name or stem
+    return parent.name or stem
 
 
 def _pascal_to_snake(name: str) -> str:
@@ -497,9 +665,9 @@ def _mermaid_label(text: str) -> str:
 def _generate_soroban_mermaid_call_graph(repo: Path, files: list[Path]) -> str:
     """Generate a Mermaid flowchart at module level showing cross-contract call edges.
 
-    One node per module (file stem). Edges are drawn when a module calls
-    another via ``XxxClient::new`` (Soroban cross-contract client pattern)
-    or the low-level ``invoke_contract`` builtin.
+    One node per module (see :func:`_rs_module_name`). Edges are drawn when a
+    module calls another via ``XxxClient::new`` (Soroban cross-contract client
+    pattern) or the low-level ``invoke_contract`` builtin.
     """
     # Collect module → {clients called}
     module_clients: dict[str, set[str]] = {}
@@ -511,7 +679,7 @@ def _generate_soroban_mermaid_call_graph(repo: Path, files: list[Path]) -> str:
         except OSError:
             continue
         code = _strip_rs_comments(text)
-        mod_name = fpath.stem
+        mod_name = _rs_module_name(fpath)
 
         clients = set(_RS_CLIENT_CALL.findall(code))
         if clients:
@@ -520,8 +688,8 @@ def _generate_soroban_mermaid_call_graph(repo: Path, files: list[Path]) -> str:
         if _RS_INVOKE_CONTRACT.search(code):
             module_uses_invoke.add(mod_name)
 
-    # Build a lookup: snake_case name → module stem
-    all_mods = {fpath.stem for fpath in files}
+    # Build a lookup: snake_case name → module name
+    all_mods = {_rs_module_name(fpath) for fpath in files}
     snake_to_mod: dict[str, str] = {}
     for m in all_mods:
         snake_to_mod[m] = m
@@ -531,7 +699,16 @@ def _generate_soroban_mermaid_call_graph(repo: Path, files: list[Path]) -> str:
                 snake_to_mod[m[len(prefix):]] = m
 
     def _resolve_client(client_pascal: str) -> str | None:
-        """Map a PascalCase client name to a module stem."""
+        """Map a PascalCase client name to a module name, or ``None``.
+
+        Only exact / prefix-stripped / underscore-collapsed matches count.  A
+        loose ``startswith`` fallback used to attach a client to any module
+        whose name merely shares a prefix — the ubiquitous soroban-sdk
+        ``TokenClient::new`` landed on an unrelated ``token_utils`` module and
+        the diagram asserted a cross-contract call, and hence a trust boundary,
+        that does not exist.  An unresolvable client is now withheld rather than
+        guessed. (#2897)
+        """
         snake = _pascal_to_snake(client_pascal)
         # Direct match
         if snake in snake_to_mod:
@@ -550,22 +727,17 @@ def _generate_soroban_mermaid_call_graph(repo: Path, files: list[Path]) -> str:
         for key, mod in snake_to_mod.items():
             if key.replace("_", "") == collapsed:
                 return mod
-        # Prefix matching: "send_uln302" starts with module stem "send_uln"
-        best: str | None = None
-        best_len = 0
-        for key, mod in snake_to_mod.items():
-            if snake.startswith(key) and len(key) > best_len:
-                best = mod
-                best_len = len(key)
-            elif key.startswith(snake) and len(snake) > best_len:
-                best = mod
-                best_len = len(snake)
-        return best
+        return None
 
     # Build edge set
     edges: list[tuple[str, str]] = []
     for caller, clients in module_clients.items():
         for client_pascal in clients:
+            # SDK-provided clients correspond to no local module — give them an
+            # explicit external node instead of resolving them locally. (#2897)
+            if client_pascal in _RS_SDK_CLIENTS:
+                edges.append((caller, f"{client_pascal}Client (soroban-sdk)"))
+                continue
             target = _resolve_client(client_pascal)
             if target and target != caller:
                 edges.append((caller, target))
@@ -604,6 +776,40 @@ _COMMON_WORDS = frozenset({
 })
 
 
+# A supertrait bound is a single identifier once generics and paths are gone;
+# anything else in the captured text (a `where` clause, `Self: Sized`, a
+# lifetime) is not a trait name. (#2900)
+_RS_TRAIT_IDENT = re.compile(r"[A-Za-z_]\w*")
+_RS_WHERE_CLAUSE = re.compile(r"\bwhere\b")
+
+
+def _parse_supertrait_bounds(bounds_str: str) -> list[str]:
+    """Trait identifiers from the bound list of ``trait A: B + C``.
+
+    ``_RS_TRAIT_SUPER`` captures everything up to the opening ``{``, which for
+    valid Rust such as ``trait Vault: Base where Self: Sized, { … }`` includes
+    the whole ``where`` clause.  The old per-part cleanup only stripped generics
+    and ``::`` paths, so that text — spaces, commas and newlines included — was
+    written straight into ``class … { <<trait>> }`` and ``--|>``, producing a
+    file that no Mermaid renderer will display: the entire inheritance diagram
+    was lost while ``inheritanceGraphs`` still advertised it as generated.  Cut
+    at the ``where`` and validate each remaining bound as an identifier,
+    dropping anything that is not one. (#2900)
+    """
+    head = _RS_WHERE_CLAUSE.split(bounds_str, maxsplit=1)[0]
+    parents: list[str] = []
+    for part in head.split("+"):
+        parent = part.strip().split("<")[0].strip()
+        # Handle fully-qualified paths: take last segment
+        if "::" in parent:
+            parent = parent.rsplit("::", 1)[-1]
+        parent = parent.strip()
+        if not _RS_TRAIT_IDENT.fullmatch(parent):
+            continue
+        parents.append(parent)
+    return parents
+
+
 def _generate_soroban_mermaid_trait_diagram(repo: Path, files: list[Path]) -> str:
     """Generate a Mermaid class diagram showing trait definitions and impl relationships.
 
@@ -635,13 +841,8 @@ def _generate_soroban_mermaid_trait_diagram(repo: Path, files: list[Path]) -> st
             bounds_str = m.group(2)
             if not child or not child[0].isupper() or child in _COMMON_WORDS:
                 continue
-            # Split on '+', strip each, take the identifier (before any '<')
-            for part in bounds_str.split("+"):
-                parent = part.strip().split("<")[0].strip()
-                # Handle fully-qualified paths: take last segment
-                if "::" in parent:
-                    parent = parent.rsplit("::", 1)[-1]
-                if parent and parent[0].isupper() and parent not in _COMMON_WORDS:
+            for parent in _parse_supertrait_bounds(bounds_str):
+                if parent[0].isupper() and parent not in _COMMON_WORDS:
                     seen_traits[child] = None
                     seen_traits[parent] = None
                     supertrait_edges.append((child, parent))
@@ -669,23 +870,29 @@ def _generate_soroban_mermaid_trait_diagram(repo: Path, files: list[Path]) -> st
         return ""
 
     lines = ["classDiagram"]
+    # Every classDiagram identifier goes through _mermaid_node_id, exactly as
+    # the flowchart path already did — the Rust name regexes use ``\w``, which
+    # matches non-ASCII word characters Mermaid will not accept as a class
+    # name. (#2900)
+    trait_ids = {name: _mermaid_node_id(name) for name in seen_traits}
+    struct_ids = {name: _mermaid_node_id(name) for name in seen_structs}
     for trait_name in seen_traits:
-        lines.append(f"    class {trait_name} {{ <<trait>> }}")
+        lines.append(f"    class {trait_ids[trait_name]} {{ <<trait>> }}")
     for struct_name in seen_structs:
         if struct_name not in seen_traits:
-            lines.append(f"    class {struct_name}")
+            lines.append(f"    class {struct_ids[struct_name]}")
     # Inheritance arrows: struct implements trait
     emitted: set[tuple[str, str]] = set()
     for trait_name, struct_name in impl_for:
         key = (trait_name, struct_name)
         if key not in emitted:
-            lines.append(f"    {struct_name} ..|> {trait_name}")
+            lines.append(f"    {struct_ids[struct_name]} ..|> {trait_ids[trait_name]}")
             emitted.add(key)
     # Supertrait arrows: child trait extends parent trait
     for child, parent in supertrait_edges:
         key = (parent, child)  # reuse same emitted set (parent, child) direction
         if key not in emitted:
-            lines.append(f"    {child} --|> {parent}")
+            lines.append(f"    {trait_ids[child]} --|> {trait_ids[parent]}")
             emitted.add(key)
 
     return "\n".join(lines) if len(lines) > 1 else ""
@@ -709,6 +916,14 @@ def _run_soroban_arch_viz(
     viz_dir = output_dir / "visualizations" if output_dir else repo / "visualizations"
     viz_dir.mkdir(parents=True, exist_ok=True)
 
+    # Entry paths below are recorded relative to *viz_dir*, matching every EVM
+    # runner (which is handed viz_dir as its ``output_dir``).  They used to be
+    # relative to the base output dir, i.e. ``visualizations/soroban-…``, while
+    # the only consumer — Phase 1.7.5 ``graph_analysis`` — resolves them as
+    # ``<output_dir>/visualizations/<path>``: every Soroban graph resolved to a
+    # doubled ``visualizations/visualizations/…``, was logged as "not found",
+    # and the whole Soroban architecture/trait analysis silently produced
+    # nothing. (#2660, #2903)
     call_graphs: list[VisualizationEntry] = []
     inheritance_graphs: list[VisualizationEntry] = []
     sequence_diagrams: list[VisualizationEntry] = []
@@ -724,7 +939,7 @@ def _run_soroban_arch_viz(
         call_graphs.append(VisualizationEntry(
             tool="source-parse",
             scope="all-contracts",
-            path=str(out_path.relative_to(output_dir) if output_dir else out_path),
+            path=str(out_path.relative_to(viz_dir)),
             format="mermaid",
         ))
         _log("generated Mermaid call graph")
@@ -737,7 +952,7 @@ def _run_soroban_arch_viz(
         inheritance_graphs.append(VisualizationEntry(
             tool="source-parse",
             scope="all-contracts",
-            path=str(out_path.relative_to(output_dir) if output_dir else out_path),
+            path=str(out_path.relative_to(viz_dir)),
             format="mermaid",
         ))
         _log("generated Mermaid trait diagram")
@@ -757,7 +972,7 @@ def _run_soroban_arch_viz(
             call_graphs.append(VisualizationEntry(
                 tool="cargo-call-stack",
                 scope="all-targets",
-                path=str(out_path.relative_to(output_dir) if output_dir else out_path),
+                path=str(out_path.relative_to(viz_dir)),
                 format="dot",
             ))
             _log("cargo-call-stack: generated DOT call graph")
@@ -766,11 +981,9 @@ def _run_soroban_arch_viz(
         callGraphs=call_graphs,
         inheritanceGraphs=inheritance_graphs,
         sequenceDiagrams=sequence_diagrams,
-        flattenedFiles=[],
     )
 
-    if existing_viz and existing_viz.get("notes"):
-        result.notes = existing_viz["notes"]
+    result = merge_visualizations(existing_viz, result)
 
     lines = [
         "=== Phase 1.7.1 — Soroban Architecture Visualization ===",
@@ -869,10 +1082,9 @@ def run_source_level_arch_viz(
         flattenedFiles=flatten_entries,
     )
 
-    # Preserve existing fields
-    if existing_viz:
-        if existing_viz.get("notes"):
-            result.notes = existing_viz["notes"]
+    # Preserve every field this phase did not populate — not just ``notes``.
+    # (#2906, #2909)
+    result = merge_visualizations(existing_viz, result)
 
     # Raw summary
     lines = [

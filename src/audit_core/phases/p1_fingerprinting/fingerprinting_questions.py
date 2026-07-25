@@ -190,9 +190,13 @@ EVM_MSG_VALUE_IN_LOOP = re.compile(
     r"(for|while)\s*\([^)]*\)\s*\{.{0,2000}?msg\.value",
     re.DOTALL,
 )
-# 14.3: State transition guard (require(state == ...) near state assignment)
+# 14.3: State transition guard. Covers both the classic `require(state == ...)`
+# and the Solidity >=0.8.4 custom-error form `if (state != State.Open) revert
+# NotOpen();` — recognising only require() left the now-dominant revert idiom
+# invisible, so a fully guarded state machine was reported as "transitions
+# without guards" and omitted from the guarded list. (#2810)
 LOGIC_STATE_TRANSITION_GUARD = re.compile(
-    r"require\s*\([^)]*(?:state|status)\s*==\s*",
+    r"(?:require|if)\s*\([^)]*\b(?:state|status)\s*(?:==|!=)",
     re.MULTILINE,
 )
 # 14.3: State assignment (state = State.X)
@@ -200,6 +204,37 @@ LOGIC_STATE_ASSIGNMENT = re.compile(
     r"\b(?:state|status)\s*=\s*(?:State|Status)\.",
     re.MULTILINE,
 )
+
+
+def _state_machine_signals(text: str, enum_types: list[str]) -> tuple[bool, bool]:
+    """Return ``(has_assignment, has_guard)`` for the 14.3 state-machine check.
+
+    The two module-level patterns above hardcode the identifiers ``state`` /
+    ``status`` and the enum types ``State.`` / ``Status.``, so the #947 widening
+    of ``LIFECYCLE_STATE_VAR`` (which captures *any* enum) could never reach
+    14.3: an ``enum Phase { … }`` / ``phase = Phase.Settled;`` state machine set
+    ``logic_has_state_enum`` but neither assignment nor guard, and landed in
+    *neither* 14.3 output list — a genuinely unguarded auction/epoch state
+    machine was silently skipped.  Derive the patterns from the enum type names
+    actually declared in this file so the widening does what it claims. (#2815)
+    """
+    has_assign = bool(LOGIC_STATE_ASSIGNMENT.search(text))
+    has_guard = bool(LOGIC_STATE_TRANSITION_GUARD.search(text))
+    if enum_types and not (has_assign and has_guard):
+        alt = "|".join(re.escape(t) for t in enum_types)
+        if not has_assign:
+            has_assign = bool(
+                re.search(rf"\b\w+\s*=\s*(?:{alt})\s*\.", text, re.MULTILINE)
+            )
+        if not has_guard:
+            has_guard = bool(re.search(
+                rf"(?:require|if)\s*\([^)]*(?:==|!=)\s*(?:{alt})\s*\.",
+                text,
+                re.MULTILINE,
+            ))
+    return has_assign, has_guard
+
+
 # 14.4: Staking/validator contract indicators
 LOGIC_STAKING_FUNC = re.compile(
     r"function\s+(stake|deposit|delegate|registerValidator|createValidator)\s*\(",
@@ -340,10 +375,31 @@ LIFECYCLE_MIGRATION = re.compile(
 # lifecycles whose enums are commonly named Phase/Round/Epoch/Mode, not just
 # *State*/*Status* — restricting to "stat" missed them and the 14.3
 # state-guard check. (#947)
+# Group 1 is the enum *type* name, group 2 the member body: 14.3 needs the type
+# name to recognise assignments/guards on enums that aren't literally
+# State/Status (#2815), and Q13 labels each member with its type (#2827).
 LIFECYCLE_STATE_VAR = re.compile(
-    r"\benum\s+\w+\s*\{([^}]+)\}",
+    r"\benum\s+(\w+)\s*\{([^}]*)\}",
     re.MULTILINE,
 )
+# Q13 — Solidity comments inside an enum body.  The body used to be split on
+# raw commas, so a comma in a trailing `// accepting bids, no fills yet` comment
+# became two bogus "lifecycle states" and swallowed the member that followed
+# it; the real member never appeared as its own state. (#2827)
+_ENUM_COMMENT = re.compile(r"//[^\n]*|/\*.*?\*/", re.DOTALL)
+_ENUM_MEMBER = re.compile(r"^[A-Za-z_]\w*$")
+
+
+def _enum_members(body: str) -> list[str]:
+    """Return the identifier members of an enum body, comments removed. (#2827)"""
+    cleaned = _ENUM_COMMENT.sub("", body)
+    members: list[str] = []
+    for part in cleaned.split(","):
+        name = part.strip()
+        if _ENUM_MEMBER.match(name):
+            members.append(name)
+    return members
+
 
 # Q14: Timing dependencies
 TIMING_TIMESTAMP = re.compile(
@@ -430,8 +486,14 @@ ERROR_UNCHECKED_RETURN = re.compile(
     r"\.transfer\(|\.send\(",
     re.MULTILINE,
 )
+# Q17 — an empty catch *body*.  Solidity's only catch forms are `catch {}`,
+# `catch Error(string memory r) {}`, `catch Panic(uint) {}` and
+# `catch (bytes memory d) {}`; `catch ()` is a syntax error, so the old
+# `catch\s*\(\s*\)\s*\{` could never match on real source and Q17's
+# highest-signal check (`try oracle.getPrice() … catch {}`) was inert on every
+# target.  Match the optional catch parameter and require an empty body. (#2820)
 ERROR_EMPTY_CATCH = re.compile(
-    r"catch\s*\(\s*\)\s*\{",
+    r"catch\s*(?:\w+\s*\([^)]*\)|\([^)]*\))?\s*\{\s*\}",
     re.MULTILINE,
 )
 ERROR_FALLBACK = re.compile(
@@ -568,6 +630,9 @@ class _FileScan:
     has_migration: bool = False
     migration_funcs: list[str] = field(default_factory=list)
     state_enums: list[str] = field(default_factory=list)
+    # Enum *type* names declared in the file, so 14.3 can key its assignment /
+    # guard patterns off the real types rather than literal State/Status. (#2815)
+    state_enum_types: list[str] = field(default_factory=list)
     # Q14
     has_timestamp: bool = False
     has_block_number: bool = False
@@ -703,8 +768,16 @@ def _scan_file(path: Path, rel: str) -> _FileScan:
             result.migration_funcs.append(fn)
     result.has_migration = bool(result.migration_funcs)
     for m in LIFECYCLE_STATE_VAR.finditer(text):
-        states = [s.strip() for s in m.group(1).split(",") if s.strip()]
-        result.state_enums.extend(states)
+        enum_name = m.group(1)
+        if enum_name not in result.state_enum_types:
+            result.state_enum_types.append(enum_name)
+        # Qualify each member with its enum type: comments are stripped first so
+        # comment fragments no longer become states, and `OrderType.Buy` reads as
+        # the order-type enum it is instead of a bare protocol lifecycle
+        # state. (#2827)
+        result.state_enums.extend(
+            f"{enum_name}.{member}" for member in _enum_members(m.group(2))
+        )
 
     # Q14: Timing
     result.has_timestamp = bool(TIMING_TIMESTAMP.search(text))
@@ -848,9 +921,10 @@ def _scan_file(path: Path, rel: str) -> _FileScan:
     result.evm_msg_value_in_loop = bool(EVM_MSG_VALUE_IN_LOOP.search(text))
 
     # Logic errors (14.3, 14.4, 14.5, 14.6)
-    result.logic_has_state_enum = bool(LIFECYCLE_STATE_VAR.search(text))
-    result.logic_has_state_guard = bool(LOGIC_STATE_TRANSITION_GUARD.search(text))
-    result.logic_has_state_assign = bool(LOGIC_STATE_ASSIGNMENT.search(text))
+    result.logic_has_state_enum = bool(result.state_enum_types)
+    result.logic_has_state_assign, result.logic_has_state_guard = (
+        _state_machine_signals(text, result.state_enum_types)
+    )
     result.logic_has_staking = bool(LOGIC_STAKING_FUNC.search(text))
     result.logic_has_slash = bool(LOGIC_SLASH_FUNC.search(text))
     result.logic_has_rate_func = bool(LOGIC_RATE_FUNC.search(text))
@@ -936,8 +1010,15 @@ _SOL_FP_DEADLINE = re.compile(
 _SOL_FP_SOLVENCY = re.compile(
     r"\b(total_supply|total_balance|reserve|collateral|balance)\b", re.MULTILINE | re.IGNORECASE
 )
+# Q16 — a real share-conversion entrypoint.  The old DOTALL
+# `(deposit.*withdraw|mint.*burn|…)` fired on any file mentioning both words and
+# fabricated ERC-4626 round-trip invariants for contracts that have no share
+# conversion at all. (#2833)
 _SOL_FP_SHARE_ROUNDTRIP = re.compile(
-    r"(deposit.*withdraw|withdraw.*deposit|mint.*burn|burn.*mint)", re.DOTALL
+    r"\bfn\s+(?:convert_to_shares|convert_to_assets|shares_to_assets"
+    r"|assets_to_shares|preview_deposit|preview_redeem|preview_mint"
+    r"|preview_withdraw)\b",
+    re.MULTILINE,
 )
 _SOL_FP_UNWRAP = re.compile(r"\.unwrap\(\)", re.MULTILINE)
 _SOL_FP_EXPECT = re.compile(r"\.expect\(", re.MULTILINE)
@@ -951,8 +1032,10 @@ _SOL_FP_LZ_RECEIVE = re.compile(
 _SOL_FP_SRC_CHAIN_CHECK = re.compile(
     r"(src_chain|source_chain|origin_chain|src_eid|source_eid)", re.MULTILINE
 )
+# Word-anchored so `nonce` only matches as its own identifier — unanchored it
+# also hit `nonces`, `nonce_key` and any prose containing the substring. (#2830)
 _SOL_FP_NONCE_SEQ = re.compile(
-    r"(nonce|sequence_number|msg_nonce|next_nonce)", re.MULTILINE
+    r"\b(nonce|sequence_number|msg_nonce|next_nonce)\b", re.MULTILINE
 )
 _SOL_FP_STAKING = re.compile(
     r"\b(stake|unstake|staking|staked_balance)\b", re.MULTILINE | re.IGNORECASE
@@ -1077,51 +1160,64 @@ def _scan_rs_file(path: Path, rel: str) -> _FileScan:
 
 
 # ── Governance & Voting: build governance risks (10.2-10.5) ───────────────
+
+# Every ``build_*_risks`` family below reports *risks only*.  The former
+# "mitigation present" counterparts ("… with timelock (delay present)",
+# "Bridge receiver with source chain verification", …) were appended to the same
+# list and then folded into ``attack-surface.json``'s ``encodingRisks``, where
+# Phase 2 turns each element into a RiskCluster labelled "calldata decoding
+# mismatch / type confusion" and a review-queue entry — so three correct
+# mitigations became three fabricated encoding-risk clusters, and Q18 counted as
+# "answered" on a target with zero real encoding risk.  Good news is not a
+# risk: it is no longer emitted. (#2843)
+
+
+def _has_governance_context(s: _FileScan) -> bool:
+    """True when the file carries an actual proposal/vote/governor construct.
+
+    ``execute*`` on its own is not a governance signal — an ERC-4337 account's
+    ``execute(address,uint256,bytes)`` or a router's ``executeSwap`` matches
+    GOV_EXECUTE_FUNCTION just as well. (#2824)
+    """
+    return (
+        s.gov_has_vote
+        or s.gov_has_delegate
+        or s.gov_snapshot_at_creation
+        or s.gov_snapshot_future
+        or s.gov_quorum_totalsupply
+        or s.gov_quorum_snapshot
+        or s.gov_cross_chain_vote
+    )
+
+
 def build_governance_risks(scans: list[_FileScan]) -> list[EncodingRisk]:
     """Detect governance/voting risks: 10.2-10.5."""
     risks: list[EncodingRisk] = []
     # 10.2: Proposal snapshot timing
     files_snapshot_at_creation = [s.path for s in scans if s.gov_snapshot_at_creation]
-    files_snapshot_future = [s.path for s in scans if s.gov_snapshot_future]
     if files_snapshot_at_creation:
         risks.append(EncodingRisk(
             pattern="Proposal snapshot at creation (may be front-runnable)",
             files=_unique(files_snapshot_at_creation),
         ))
-    if files_snapshot_future:
-        risks.append(EncodingRisk(
-            pattern="Proposal snapshot at future block (less front-running risk)",
-            files=_unique(files_snapshot_future),
-        ))
     # 10.3: Quorum manipulation
     files_quorum_totalsupply = [s.path for s in scans if s.gov_quorum_totalsupply]
-    files_quorum_snapshot = [s.path for s in scans if s.gov_quorum_snapshot]
     if files_quorum_totalsupply:
         risks.append(EncodingRisk(
             pattern="Quorum based on totalSupply (manipulable)",
             files=_unique(files_quorum_totalsupply),
         ))
-    if files_quorum_snapshot:
-        risks.append(EncodingRisk(
-            pattern="Quorum based on snapshot (less manipulable)",
-            files=_unique(files_quorum_snapshot),
-        ))
-    # 10.4: Timelock bypass — flag execute functions without timelock references
+    # 10.4: Timelock bypass — an execute function in a *governance* file with no
+    # timelock reference. (#2824)
     files_execute_no_timelock = [
-        s.path for s in scans if s.gov_has_execute and not s.gov_has_timelock
-    ]
-    files_execute_with_timelock = [
-        s.path for s in scans if s.gov_has_execute and s.gov_has_timelock
+        s.path for s in scans
+        if s.gov_has_execute and _has_governance_context(s)
+        and not s.gov_has_timelock
     ]
     if files_execute_no_timelock:
         risks.append(EncodingRisk(
             pattern="Governance execute without timelock (delay bypass risk)",
             files=_unique(files_execute_no_timelock),
-        ))
-    if files_execute_with_timelock:
-        risks.append(EncodingRisk(
-            pattern="Governance execute with timelock (delay present)",
-            files=_unique(files_execute_with_timelock),
         ))
     # 10.5: Vote double-counting — flag when both delegation AND voting present
     files_delegate_and_vote = [
@@ -1148,35 +1244,25 @@ def build_bridge_risks(scans: list[_FileScan]) -> list[EncodingRisk]:
     files_receiver_no_src = [
         s.path for s in scans if s.bridge_has_receiver and not s.bridge_has_src_check
     ]
-    files_receiver_with_src = [
-        s.path for s in scans if s.bridge_has_receiver and s.bridge_has_src_check
-    ]
     if files_receiver_no_src:
         risks.append(EncodingRisk(
             pattern="Bridge receiver without source chain/sender verification (spoofing risk)",
             files=_unique(files_receiver_no_src),
         ))
-    if files_receiver_with_src:
-        risks.append(EncodingRisk(
-            pattern="Bridge receiver with source chain verification",
-            files=_unique(files_receiver_with_src),
-        ))
-    # 11.5: Sequential nonce without non-blocking / retry
+    # 11.5: Sequential nonce without non-blocking / retry — gated on the bridge
+    # receiver the check is *about*, like 11.3 above.  BRIDGE_NONCE_SEQ matches
+    # `_nonces`, `messageNonce` and `nonce++`, so an EIP-2612 permit token with
+    # no cross-chain code at all was reported as a bridge that drops
+    # messages. (#2830)
     files_nonce_no_retry = [
-        s.path for s in scans if s.bridge_has_nonce_seq and not s.bridge_has_nonblocking
-    ]
-    files_nonce_with_retry = [
-        s.path for s in scans if s.bridge_has_nonce_seq and s.bridge_has_nonblocking
+        s.path for s in scans
+        if s.bridge_has_receiver and s.bridge_has_nonce_seq
+        and not s.bridge_has_nonblocking
     ]
     if files_nonce_no_retry:
         risks.append(EncodingRisk(
             pattern="Sequential nonce without retry/non-blocking (message drop risk)",
             files=_unique(files_nonce_no_retry),
-        ))
-    if files_nonce_with_retry:
-        risks.append(EncodingRisk(
-            pattern="Sequential nonce with non-blocking/retry pattern",
-            files=_unique(files_nonce_with_retry),
         ))
     return risks
 
@@ -1204,18 +1290,10 @@ def build_flash_loan_risks(scans: list[_FileScan]) -> list[EncodingRisk]:
         ))
     # 12.4: Flash fee zero — no fee charged
     files_fee_zero = [s.path for s in scans if s.flash_fee_zero]
-    files_fee_nonzero = [
-        s.path for s in scans if s.flash_has_fee_func and not s.flash_fee_zero
-    ]
     if files_fee_zero:
         risks.append(EncodingRisk(
             pattern="Flash loan fee returns zero (no-cost flash loan risk)",
             files=_unique(files_fee_zero),
-        ))
-    if files_fee_nonzero:
-        risks.append(EncodingRisk(
-            pattern="Flash loan fee function present (non-zero)",
-            files=_unique(files_fee_nonzero),
         ))
     return risks
 
@@ -1256,54 +1334,28 @@ def build_logic_risks(scans: list[_FileScan]) -> list[EncodingRisk]:
         if s.logic_has_state_enum and s.logic_has_state_assign
         and not s.logic_has_state_guard
     ]
-    files_state_with_guard = [
-        s.path for s in scans
-        if s.logic_has_state_enum and s.logic_has_state_assign
-        and s.logic_has_state_guard
-    ]
     if files_state_no_guard:
         risks.append(EncodingRisk(
             pattern="State machine transitions without guards (invalid transition risk)",
             files=_unique(files_state_no_guard),
         ))
-    if files_state_with_guard:
-        risks.append(EncodingRisk(
-            pattern="State machine with transition guards present",
-            files=_unique(files_state_with_guard),
-        ))
     # 14.4: Staking contract without slash/penalty
     files_staking_no_slash = [
         s.path for s in scans if s.logic_has_staking and not s.logic_has_slash
-    ]
-    files_staking_with_slash = [
-        s.path for s in scans if s.logic_has_staking and s.logic_has_slash
     ]
     if files_staking_no_slash:
         risks.append(EncodingRisk(
             pattern="Staking/validator without slash or penalty function",
             files=_unique(files_staking_no_slash),
         ))
-    if files_staking_with_slash:
-        risks.append(EncodingRisk(
-            pattern="Staking/validator with slash mechanism present",
-            files=_unique(files_staking_with_slash),
-        ))
     # 14.5: Rate model without boundary clamping
     files_rate_no_clamp = [
         s.path for s in scans if s.logic_has_rate_func and not s.logic_has_rate_clamp
-    ]
-    files_rate_with_clamp = [
-        s.path for s in scans if s.logic_has_rate_func and s.logic_has_rate_clamp
     ]
     if files_rate_no_clamp:
         risks.append(EncodingRisk(
             pattern="Interest rate model without boundary clamping (edge case risk)",
             files=_unique(files_rate_no_clamp),
-        ))
-    if files_rate_with_clamp:
-        risks.append(EncodingRisk(
-            pattern="Interest rate model with boundary clamping",
-            files=_unique(files_rate_with_clamp),
         ))
     # 14.6: Withdrawal queue without FIFO/partial fill or unbounded
     files_queue_no_fifo = [
@@ -1335,38 +1387,20 @@ def build_info_disclosure_risks(scans: list[_FileScan]) -> list[EncodingRisk]:
         s.path for s in scans
         if s.info_has_commit and s.info_has_reveal and not s.info_has_commit_salt
     ]
-    files_commit_with_salt = [
-        s.path for s in scans
-        if s.info_has_commit and s.info_has_reveal and s.info_has_commit_salt
-    ]
     if files_commit_no_salt:
         risks.append(EncodingRisk(
             pattern="Commit-reveal without salt/nonce (predictable commitment)",
             files=_unique(files_commit_no_salt),
-        ))
-    if files_commit_with_salt:
-        risks.append(EncodingRisk(
-            pattern="Commit-reveal with salt/nonce present",
-            files=_unique(files_commit_with_salt),
         ))
     # 15.3: Sensitive calldata without private submission
     files_sensitive_no_private = [
         s.path for s in scans
         if s.info_has_sensitive_param and not s.info_has_private_submit
     ]
-    files_sensitive_with_private = [
-        s.path for s in scans
-        if s.info_has_sensitive_param and s.info_has_private_submit
-    ]
     if files_sensitive_no_private:
         risks.append(EncodingRisk(
             pattern="Sensitive parameters in calldata without private submission (front-runnable)",
             files=_unique(files_sensitive_no_private),
-        ))
-    if files_sensitive_with_private:
-        risks.append(EncodingRisk(
-            pattern="Sensitive parameters with private/encrypted submission",
-            files=_unique(files_sensitive_with_private),
         ))
     return risks
 
@@ -1379,38 +1413,20 @@ def build_upgrade_proxy_risks(scans: list[_FileScan]) -> list[EncodingRisk]:
         s.path for s in scans
         if s.proxy_has_transparent and not s.proxy_has_admin_isolated
     ]
-    files_transparent_with_admin = [
-        s.path for s in scans
-        if s.proxy_has_transparent and s.proxy_has_admin_isolated
-    ]
     if files_transparent_no_admin:
         risks.append(EncodingRisk(
             pattern="Transparent proxy without ProxyAdmin isolation (selector clash risk)",
             files=_unique(files_transparent_no_admin),
-        ))
-    if files_transparent_with_admin:
-        risks.append(EncodingRisk(
-            pattern="Transparent proxy with ProxyAdmin isolation present",
-            files=_unique(files_transparent_with_admin),
         ))
     # 7.5: Beacon proxy without staged rollout
     files_beacon_no_staged = [
         s.path for s in scans
         if s.proxy_has_beacon and not s.proxy_has_beacon_staged
     ]
-    files_beacon_with_staged = [
-        s.path for s in scans
-        if s.proxy_has_beacon and s.proxy_has_beacon_staged
-    ]
     if files_beacon_no_staged:
         risks.append(EncodingRisk(
             pattern="Beacon proxy without staged rollout (shared upgrade risk across all proxies)",
             files=_unique(files_beacon_no_staged),
-        ))
-    if files_beacon_with_staged:
-        risks.append(EncodingRisk(
-            pattern="Beacon proxy with staged/canary rollout mechanism",
-            files=_unique(files_beacon_with_staged),
         ))
     # 7.7: Immutable variables in upgradeable contracts
     files_immutable_upgradeable = [
@@ -1580,19 +1596,35 @@ def derive_invariants(
     scans: list[_FileScan],
     fingerprint: dict,
     value_flow: dict,
+    *,
+    is_soroban: bool = False,
 ) -> list[str]:
-    """Q16: Derive plausible core invariants from code patterns."""
+    """Q16: Derive plausible core invariants from code patterns.
+
+    The solvency names and the share-round-trip wording are framework-aware.
+    The Rust/Soroban scanner captures snake_case names (``total_supply``) and
+    has no ERC-4626 ``convertToShares``, so keying off the camelCase EVM names
+    silently ignored every solvency variable that was actually scanned while
+    the old deposit/withdraw round-trip heuristic emitted two uncheckable
+    EVM-vault invariants — which then flowed into Phase 2 invariant derivation
+    and Phase 5 harness generation. (#2833)
+    """
     invs: list[str] = []
 
     # Filter out None values from scans
     scans = [s for s in scans if s is not None]
-    # Solvency
-    has_total_assets = any("totalAssets" in s.solvency_vars for s in scans)
-    has_total_debt = any(
-        "totalDebt" in s.solvency_vars or "totalBorrowed" in s.solvency_vars
-        for s in scans
-    )
-    has_total_supply = any("totalSupply" in s.solvency_vars for s in scans)
+    # Solvency. _SOL_FP_SOLVENCY matches case-insensitively, so compare lowered.
+    solvency = {v.lower() for s in scans for v in s.solvency_vars}
+    if is_soroban:
+        # No total-assets / total-debt equivalent is scanned on the Rust path,
+        # so only the supply invariant can be established soundly. (#2833)
+        has_total_assets = False
+        has_total_debt = False
+        has_total_supply = "total_supply" in solvency
+    else:
+        has_total_assets = "totalassets" in solvency
+        has_total_debt = "totaldebt" in solvency or "totalborrowed" in solvency
+        has_total_supply = "totalsupply" in solvency
 
     if has_total_assets and has_total_debt:
         invs.append("totalAssets() >= totalDebt() (protocol solvency)")
@@ -1602,19 +1634,32 @@ def derive_invariants(
             "(no claims exceed backing)"
         )
     if has_total_supply:
-        invs.append("totalSupply == sum(balanceOf[i]) for all i")
+        invs.append(
+            "total_supply == sum(balances) for all holders" if is_soroban
+            else "totalSupply == sum(balanceOf[i]) for all i"
+        )
 
     # Share round-trip
     has_roundtrip = any(s.share_roundtrip for s in scans)
     if has_roundtrip:
-        invs.append(
-            "convertToShares(convertToAssets(shares)) <= shares "
-            "(round-trip does not create value)"
-        )
-        invs.append(
-            "convertToAssets(convertToShares(assets)) <= assets "
-            "(round-trip does not create value)"
-        )
+        if is_soroban:
+            invs.append(
+                "convert_to_shares(convert_to_assets(shares)) <= shares "
+                "(round-trip does not create value)"
+            )
+            invs.append(
+                "convert_to_assets(convert_to_shares(assets)) <= assets "
+                "(round-trip does not create value)"
+            )
+        else:
+            invs.append(
+                "convertToShares(convertToAssets(shares)) <= shares "
+                "(round-trip does not create value)"
+            )
+            invs.append(
+                "convertToAssets(convertToShares(assets)) <= assets "
+                "(round-trip does not create value)"
+            )
 
     # ERC-4626. Coerce with `or ""` so an explicit JSON null (accountingModel:
     # null in a hand-edited/external artifact) doesn't raise on `in` / .lower().
@@ -1622,7 +1667,9 @@ def derive_invariants(
     accounting = value_flow.get("accountingModel") or ""
     if "4626" in accounting or "vault" in accounting.lower():
         invs.append(
-            "totalSupply == 0 ↔ totalAssets == 0 "
+            "total_supply == 0 ↔ total_assets == 0 "
+            "(shares exist iff assets exist)" if is_soroban
+            else "totalSupply == 0 ↔ totalAssets == 0 "
             "(shares exist iff assets exist)"
         )
 
@@ -1773,6 +1820,9 @@ def build_encoding_risks(scans: list[_FileScan]) -> list[EncodingRisk]:
 
 # ── Q20: build attack surface summary ──────────────────────────────────────
 
+_MAX_ATTACK_SURFACE_ENTRIES = 15
+
+
 def build_attack_surface_summary(
     scans: list[_FileScan],
     fingerprint: dict,
@@ -1781,6 +1831,14 @@ def build_attack_surface_summary(
 ) -> list[AttackSurfaceEntry]:
     """Q20: Synthesize prioritized attack surface from all available data."""
     entries: list[AttackSurfaceEntry] = []
+    seen: set[str] = set()
+
+    def _add(bucket: list[AttackSurfaceEntry], entry: AttackSurfaceEntry) -> None:
+        """Append *entry* unless its target was already recorded. (#2836)"""
+        if entry.target in seen:
+            return
+        seen.add(entry.target)
+        bucket.append(entry)
 
     # Highest-complexity files (line count + external calls)
     complex_files = sorted(
@@ -1790,7 +1848,7 @@ def build_attack_surface_summary(
     )
     for s in complex_files[:5]:
         if s.line_count > 50 or s.external_calls > 0:
-            entries.append(AttackSurfaceEntry(
+            _add(entries, AttackSurfaceEntry(
                 target=s.path,
                 priority="high" if s.external_calls > 2 else "medium",
                 rationale=(
@@ -1798,51 +1856,56 @@ def build_attack_surface_summary(
                 ),
             ))
 
-    # Files with error-handling concerns
+    # Files with error-handling concerns.  Candidates already carried by the
+    # complexity pass are filtered out *before* the [:3] slice — slicing first
+    # let the big files consume all three slots as no-ops, so the files that
+    # actually motivated the check never appeared. (#2836)
     error_files = [
         s for s in scans
-        if s.empty_catches > 0 or s.low_level_calls > 2
+        if s.path not in seen and (s.empty_catches > 0 or s.low_level_calls > 2)
     ]
     for s in error_files[:3]:
-        entry = AttackSurfaceEntry(
+        _add(entries, AttackSurfaceEntry(
             target=s.path,
             priority="high",
             rationale="error-handling complexity (empty catches or many low-level calls)",
-        )
-        if entry.target not in {e.target for e in entries}:
-            entries.append(entry)
+        ))
 
-    # Files with encoding risks
+    # Files with encoding risks (same filter-then-slice ordering) (#2836)
     encoding_files = [
         s for s in scans
-        if s.encode_packed > 0 or s.calldata_slice > 0 or s.has_multicall
+        if s.path not in seen
+        and (s.encode_packed > 0 or s.calldata_slice > 0 or s.has_multicall)
     ]
     for s in encoding_files[:3]:
-        entry = AttackSurfaceEntry(
+        _add(entries, AttackSurfaceEntry(
             target=s.path,
             priority="medium",
             rationale="encoding/parsing complexity",
-        )
-        if entry.target not in {e.target for e in entries}:
-            entries.append(entry)
+        ))
 
     # Value-moving files (from value-flow data). `or {}` / `or []` tolerate an
     # explicit null nested value, not just an absent key. (#1766)
     custody = value_flow.get("valueCustody") or {}
     direct = custody.get("direct") or []
     for path in direct[:3]:
-        entry = AttackSurfaceEntry(
+        _add(entries, AttackSurfaceEntry(
             target=path,
             priority="high",
             rationale="holds tokens directly (balanceOf(address(this)))",
-        )
-        if entry.target not in {e.target for e in entries}:
-            entries.append(entry)
+        ))
+
+    # Aggregate/synthesis signals — trust boundaries, unusual patterns and
+    # zero-coverage paths.  They are collected separately and get *reserved*
+    # slots in the cap below: appended after up to 15 per-file entries they were
+    # always truncated away by the cap on any mid-size target, discarding the
+    # highest-value pointers the phase has. (#2839)
+    reserved: list[AttackSurfaceEntry] = []
 
     # Trust boundary crossings (from actors data)
     boundaries = actors.get("trustBoundaries") or []
     if boundaries:
-        entries.append(AttackSurfaceEntry(
+        _add(reserved, AttackSurfaceEntry(
             target="trust-boundaries",
             priority="high",
             rationale=f"{len(boundaries)} trust boundary crossings identified",
@@ -1851,7 +1914,7 @@ def build_attack_surface_summary(
     # Unusual patterns (from fingerprint)
     unusual = fingerprint.get("unusualPatterns") or []
     if unusual:
-        entries.append(AttackSurfaceEntry(
+        _add(reserved, AttackSurfaceEntry(
             target="unusual-patterns",
             priority="medium",
             rationale=f"{len(unusual)} unusual patterns flagged",
@@ -1860,17 +1923,15 @@ def build_attack_surface_summary(
     # Untested paths (from fingerprint test scan)
     test_scan = fingerprint.get("testScan") or {}
     untested = test_scan.get("untestedPaths") or []
-    if untested:
-        for path in untested[:3]:
-            entry = AttackSurfaceEntry(
-                target=path,
-                priority="medium",
-                rationale="zero test coverage",
-            )
-            if entry.target not in {e.target for e in entries}:
-                entries.append(entry)
+    for path in untested[:3]:
+        _add(reserved, AttackSurfaceEntry(
+            target=path,
+            priority="medium",
+            rationale="zero test coverage",
+        ))
 
-    return entries[:15]
+    budget = max(_MAX_ATTACK_SURFACE_ENTRIES - len(reserved), 0)
+    return entries[:budget] + reserved
 
 
 # ── gap detection ───────────────────────────────────────────────────────────
@@ -2104,7 +2165,9 @@ def run_fingerprinting_questions(
     _log(f"Q15: {len(liveness_deps)} liveness/off-chain-actor dependencies")
 
     # Q16: Core invariants
-    invariants = derive_invariants(scans, fingerprint, value_flow)
+    invariants = derive_invariants(
+        scans, fingerprint, value_flow, is_soroban=is_soroban,
+    )
     _log(f"Q16: {len(invariants)} derived invariants")
 
     # Q17: Error handling

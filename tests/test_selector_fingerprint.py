@@ -15,6 +15,7 @@ from audit_core.phases.p1_fingerprinting.selector_fingerprint import (
     _ERC4626_SELECTORS,
     _KNOWN_INTERFACES,
     _PROXY_SELECTORS,
+    _all_overload_bodies,
     _check_erc20,
     _check_erc165,
     _check_erc721,
@@ -25,8 +26,10 @@ from audit_core.phases.p1_fingerprinting.selector_fingerprint import (
     _check_erc6909,
     _check_erc7540,
     _check_erc7683,
+    _collect_sol_files,
     _detect_ercs_in_source,
     _extract_addresses,
+    _extract_function_bodies,
     _extract_function_body,
     _has_return_bool,
     _strip_comments,
@@ -1949,3 +1952,416 @@ class TestOnlineSourceProvenance:
         ][0]
         assert ds.signatures == ["foo()"]
         assert ds.source == "4byte-api"  # not "cast"
+
+
+# ── P1 review regressions (#2639 #2644 #2650 #2737 #2858 #2861 #2864 #2867 #2871)
+
+ERC721_DELEGATING_OVERLOAD_SOL = """\
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+contract MyNFT {
+    mapping(uint256 => address) _owners;
+    event Transfer(address indexed from, address indexed to, uint256 indexed id);
+
+    function safeTransferFrom(address from, address to, uint256 id) public {
+        safeTransferFrom(from, to, id, "");
+    }
+
+    function safeTransferFrom(
+        address from, address to, uint256 id, bytes memory data
+    ) public {
+        require(_isApprovedOrOwner(msg.sender, id), "not approved");
+        _owners[id] = to;
+        require(_checkOnERC721Received(from, to, id, data), "bad receiver");
+        emit Transfer(from, to, id);
+    }
+}
+"""
+
+IERC20_INTERFACE_SOL = """\
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+interface IERC20 {
+    function totalSupply() external view returns (uint256);
+    function balanceOf(address account) external view returns (uint256);
+    function transfer(address to, uint256 amount) external returns (bool);
+    function allowance(address o, address s) external view returns (uint256);
+    function approve(address spender, uint256 amount) external returns (bool);
+    function transferFrom(
+        address from, address to, uint256 amount
+    ) external returns (bool);
+}
+"""
+
+SAFE_TRANSFER_LIB_SOL = """\
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+library SafeTransferLib {
+    function transfer(address token, address to, uint256 amount) internal {
+        (bool ok, ) = token.call(
+            abi.encodeWithSelector(0xa9059cbb, to, amount)
+        );
+        require(ok, "transfer failed");
+    }
+}
+"""
+
+STAKING_SOL = """\
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+contract Staking {
+    mapping(address => uint256) staked;
+    event Staked(address indexed user, uint256 amount);
+
+    function deposit(uint256 amount) external {
+        staked[msg.sender] += amount;
+        emit Staked(msg.sender, amount);
+    }
+}
+"""
+
+ERC7540_SPEC_SHAPED_BAD_SOL = """\
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+contract SpecShapedAsyncVault {
+    mapping(address => mapping(address => bool)) public isOperator;
+    mapping(address => uint256) _pending;
+
+    function setOperator(address op, bool ok) external {
+        isOperator[msg.sender][op] = ok;
+    }
+
+    function pendingDepositRequest(uint256 id, address c)
+        external view returns (uint256) { return _pending[c]; }
+
+    function requestDeposit(uint256 assets, address controller, address owner)
+        external
+    {
+        _pending[controller] += assets;
+    }
+}
+"""
+
+ERC4626_SPACED_ROUNDUP_SOL = """\
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+contract UpVault is ERC4626 {
+    function convertToShares(uint256 assets) public view returns (uint256) {
+        return (assets * totalSupply() + 1) / totalAssets();
+    }
+
+    function totalAssets() public view returns (uint256) { return 1000; }
+}
+"""
+
+ERC4626_DONATION_CONVERTER_SOL = """\
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+contract DonationVault is ERC4626 {
+    IERC20 public asset;
+    uint256 _supply;
+
+    function convertToAssets(uint256 shares) public view returns (uint256) {
+        return shares * asset.balanceOf(address(this)) / _supply;
+    }
+}
+"""
+
+ERC4626_PLUS_ONE_OFFSET_SOL = """\
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+contract OffsetVault is ERC4626 {
+    function convertToShares(uint256 assets) public view returns (uint256) {
+        return assets * (totalSupply() + 1) / (totalAssets() + 1);
+    }
+
+    function deposit(uint256 assets, address receiver) public returns (uint256) {
+        require(assets > 0, "zero");
+        uint256 shares = convertToShares(assets);
+        _deposit(msg.sender, receiver, assets, shares);
+        return shares;
+    }
+
+    function totalAssets() public view returns (uint256) { return 1000; }
+}
+"""
+
+
+class TestOverloadAwareBodies:
+    def test_all_overloads_extracted(self):
+        # `_extract_function_body` returned only the first declaration, so for
+        # Solidity's ubiquitous overloads the body carrying the logic was never
+        # inspected. (#2639)
+        bodies = _extract_function_bodies(
+            ERC721_DELEGATING_OVERLOAD_SOL, "safeTransferFrom"
+        )
+        assert len(bodies) == 2
+        joined = _all_overload_bodies(
+            ERC721_DELEGATING_OVERLOAD_SOL, "safeTransferFrom"
+        )
+        assert "_checkOnERC721Received" in joined
+        assert "emit Transfer" in joined
+
+    def test_delegating_overload_no_false_positive(self):
+        # The canonical NFT shape — a 3-arg `safeTransferFrom` forwarding to the
+        # 4-arg overload that holds the receiver check and the Transfer event —
+        # was reported HIGH "does not call onERC721Received" plus MEDIUM "does
+        # not emit Transfer event" on a correct contract. (#2639)
+        diffs = _check_erc721("MyNFT.sol", ERC721_DELEGATING_OVERLOAD_SOL)
+        assert [d.issue for d in diffs if "onERC721Received" in d.issue] == []
+        assert [d.issue for d in diffs if "Transfer event" in d.issue] == []
+
+    def test_super_delegation_receiver_escape(self):
+        # A `safeTransferFrom` that forwards to the inherited implementation has
+        # no receiver check of its own; the event checks already had this
+        # delegation escape, the HIGH receiver check did not. (#2639)
+        src = (
+            "contract N is ERC721 {\n"
+            "    function safeTransferFrom(address f, address t, uint256 i)"
+            " public override {\n"
+            "        super.safeTransferFrom(f, t, i);\n"
+            "    }\n"
+            "}\n"
+        )
+        diffs = _check_erc721("N.sol", src)
+        assert [d.issue for d in diffs if "onERC721Received" in d.issue] == []
+
+
+class TestErc7540OperatorGate:
+    def test_spec_shaped_vault_still_flagged(self):
+        # EIP-7540 *mandates* setOperator/isOperator, and their mere presence
+        # anywhere in the file suppressed the per-function check — so on every
+        # real async vault the "anyone can open or front-run another
+        # controller's request" detector could never fire. (#2644)
+        diffs = _check_erc7540("SpecShaped.sol", ERC7540_SPEC_SHAPED_BAD_SOL)
+        auth = [d for d in diffs if "authorization" in d.issue]
+        assert len(auth) == 1
+        assert auth[0].risk == "high"
+
+    def test_body_level_operator_check_still_clean(self):
+        # A request that authorizes in its own body stays clean — the gate is
+        # the in-body check, not the file-wide operator model. (#2644)
+        assert _check_erc7540("AsyncVault.sol", ERC7540_GOOD_SOL) == []
+
+
+class TestInterfaceReturnBool:
+    def test_bodiless_declaration_returns_bool(self):
+        # `_RE_FUNC_DECL` required a `{` body, so `_has_return_bool` was
+        # structurally unable to see an interface's `returns (bool)`. (#2737)
+        assert _has_return_bool(IERC20_INTERFACE_SOL, "transfer") is True
+        assert _has_return_bool(IERC20_INTERFACE_SOL, "approve") is True
+        assert _has_return_bool(IERC20_INTERFACE_SOL, "transferFrom") is True
+
+    def test_canonical_interface_file_is_clean(self, tmp_path):
+        # A perfectly compliant IERC20.sol produced three HIGH "does not return
+        # bool" diffs; on a real engagement every interface directory
+        # manufactured high-severity noise. (#2737)
+        src_dir = tmp_path / "src" / "interfaces"
+        src_dir.mkdir(parents=True)
+        (src_dir / "IERC20.sol").write_text(IERC20_INTERFACE_SOL)
+        diffs = scan_erc_compliance_diff(tmp_path, {})
+        assert [d.issue for d in diffs if "return bool" in d.issue] == []
+
+    def test_missing_return_bool_still_flagged(self):
+        # The true positive survives: a bodiless declaration with no
+        # `returns (bool)` is still non-compliant. (#2737)
+        src = (
+            "interface IBad {\n"
+            "    function transfer(address to, uint256 amount) external;\n"
+            "}\n"
+        )
+        diffs = _check_erc20("IBad.sol", src)
+        assert any("does not return bool" in d.issue for d in diffs)
+
+
+class TestUpstreamErcsNotCrossContaminating:
+    def test_staking_contract_not_judged_as_vault(self, tmp_path):
+        # surface_scan's repo-wide ERC-4626 hit was unioned into every file, so
+        # a plain staking contract was reported HIGH "no first-depositor /
+        # inflation attack protection" plus two more. (#2650)
+        src_dir = tmp_path / "src"
+        src_dir.mkdir()
+        (src_dir / "Staking.sol").write_text(STAKING_SOL)
+        diffs = scan_erc_compliance_diff(tmp_path, {"ercsDetected": ["ERC-4626"]})
+        assert diffs == []
+
+    def test_transfer_helper_library_not_judged_as_token(self, tmp_path):
+        # The near-universal upstream ERC-20 hit turned an internal
+        # SafeTransferLib into HIGH "transfer(address,uint256) does not return
+        # bool". (#2650)
+        src_dir = tmp_path / "src"
+        src_dir.mkdir()
+        (src_dir / "SafeTransferLib.sol").write_text(SAFE_TRANSFER_LIB_SOL)
+        diffs = scan_erc_compliance_diff(tmp_path, {"ercsDetected": ["ERC-20"]})
+        assert diffs == []
+
+    def test_self_evidenced_file_still_scanned(self, tmp_path):
+        # Dropping the union must not disarm the scanner: a file that names or
+        # implements the standard itself is still checked. (#2650)
+        src_dir = tmp_path / "src"
+        src_dir.mkdir()
+        (src_dir / "BadToken.sol").write_text(ERC20_NO_RETURN_SOL)
+        diffs = scan_erc_compliance_diff(tmp_path, {"ercsDetected": ["ERC-4626"]})
+        assert len([d for d in diffs if "does not return bool" in d.issue]) == 3
+
+
+class TestNestedDependencyExclusion:
+    def test_workspace_node_modules_excluded(self, tmp_path):
+        # `dep_dirs` was root-anchored, so a pnpm/yarn-workspace repo's
+        # `packages/*/node_modules` vendored OpenZeppelin tree was treated as
+        # in-scope target source. (#2858)
+        dep = tmp_path / "packages" / "core" / "node_modules" / "@openzeppelin"
+        dep.mkdir(parents=True)
+        (dep / "IERC20.sol").write_text(IERC20_INTERFACE_SOL)
+        assert _collect_sol_files(tmp_path) == []
+
+    def test_nested_lib_excluded_from_scan(self, tmp_path):
+        # Same for a nested `contracts/lib` forge dependency tree — a diff
+        # against a dependency the auditor cannot change is pure noise. (#2858)
+        dep = tmp_path / "contracts" / "lib" / "solmate" / "src"
+        dep.mkdir(parents=True)
+        (dep / "BadToken.sol").write_text(ERC20_NO_RETURN_SOL)
+        assert scan_erc_compliance_diff(tmp_path, {}) == []
+
+    def test_real_source_still_collected(self, tmp_path):
+        src_dir = tmp_path / "src"
+        src_dir.mkdir()
+        (src_dir / "BadToken.sol").write_text(ERC20_NO_RETURN_SOL)
+        assert [p.name for p in _collect_sol_files(tmp_path)] == ["BadToken.sol"]
+
+
+class TestRoundingWhitespaceIndependence:
+    def test_spaced_plus_one_detected(self):
+        # The group-leading `\b` sat immediately before `+`, so the round-up-by-
+        # one idiom only matched when a word char directly preceded the
+        # operator: `(a*b+1)/c` fired, the identical `(a * b + 1) / c` did not.
+        # (#2861)
+        diffs = _check_erc4626("UpVault.sol", ERC4626_SPACED_ROUNDUP_SOL)
+        rounding = [d for d in diffs if "rounds up" in d.issue]
+        assert len(rounding) == 1
+        assert rounding[0].function == "convertToShares(uint256)"
+
+    def test_verdict_independent_of_spacing(self):
+        # `return x + 1;` and `return x+1;` used to disagree — the same code
+        # reformatted must produce the same verdict, output must not depend on
+        # the project's spacing style. (#2861)
+        spaced = (
+            "contract V is ERC4626 {\n"
+            "    function convertToShares(uint256 assets)"
+            " public view returns (uint256) {\n"
+            "        uint256 t = _supply;\n"
+            "        return (assets * t + 1) / _assets;\n"
+            "    }\n"
+            "}\n"
+        )
+        tight = spaced.replace("(assets * t + 1) / _assets", "(assets*t+1)/_assets")
+        spaced_issues = {d.issue for d in _check_erc4626("V.sol", spaced)}
+        tight_issues = {d.issue for d in _check_erc4626("V.sol", tight)}
+        assert spaced_issues == tight_issues
+        assert "rounds up instead of down" in spaced_issues
+
+
+class TestConverterPurityQualifiedCalls:
+    def test_external_balance_read_detected(self):
+        # The strip pass removed `balanceOf(` / `totalAssets(` call heads before
+        # the search ran, so those alternatives were dead code and the textbook
+        # donation-attackable converter was never flagged. (#2864)
+        diffs = _check_erc4626("Donation.sol", ERC4626_DONATION_CONVERTER_SOL)
+        impure = [d for d in diffs if "external state" in d.issue]
+        assert len(impure) == 1
+        assert impure[0].risk == "high"
+
+    def test_self_calls_still_excluded(self):
+        # Bare `totalAssets()` / `totalSupply()` are expected self-calls and
+        # must not read as external state. (#2864)
+        diffs = _check_erc4626("Vault.sol", ERC4626_VAULT_SOL)
+        assert [d for d in diffs if "external state" in d.issue] == []
+
+
+class TestInflationOffsetDirection:
+    def test_plus_one_offset_not_flagged(self):
+        # `has_virtual` spelled the offset digit-then-operator (`1\s*[+*]`), so
+        # the canonical `totalAssets() + 1` never matched and a vault with
+        # correct first-depositor protection was reported HIGH. (#2867)
+        diffs = _check_erc4626("Offset.sol", ERC4626_PLUS_ONE_OFFSET_SOL)
+        assert [d for d in diffs if "inflation" in d.issue] == []
+
+    def test_unrelated_one_times_x_no_longer_suppresses(self):
+        # Conversely `1*x` used to satisfy `has_virtual` and silently suppress
+        # the check on a vault with no protection at all. (#2867)
+        src = ERC4626_NO_INFLATION_PROTECTION_SOL.replace(
+            "return shares * totalAssets() / totalSupply();",
+            "uint256 y = 1*shares;\n        return y * totalAssets() / totalSupply();",
+        )
+        diffs = _check_erc4626("Naive.sol", src)
+        inflation = [d for d in diffs if "inflation" in d.issue]
+        assert len(inflation) == 1
+        assert inflation[0].risk == "high"
+
+
+class TestOnChainRpcFromScope:
+    def test_extract_addresses_carries_rpc_url(self):
+        # The RPC was read only from `environment["rpcEndpoints"]`, a key the
+        # Environment model and environment.json never define, so the bytecode
+        # path was dead. scope.chains[].rpcUrl is the field that is actually
+        # populated. (#2871)
+        scope = {
+            "chains": [
+                {
+                    "chainId": 1,
+                    "rpcUrl": "https://eth.llamarpc.com",
+                    "addresses": {"vault": "0xABC"},
+                }
+            ]
+        }
+        entries = _extract_addresses(scope)
+        assert entries[0]["rpcUrl"] == "https://eth.llamarpc.com"
+
+    def test_bytecode_fetched_with_scope_rpc(self, tmp_path, monkeypatch):
+        # With the standard p1 environment.json the whole `if bytecode:` block
+        # was skipped and the auditor saw "no selectors" for a live, verified
+        # contract. (#2871)
+        import audit_core.phases.p1_fingerprinting.selector_fingerprint as sfmod
+
+        seen: list[str] = []
+
+        def _fake_fetch(addr, rpc, repo):
+            seen.append(rpc)
+            return "63a9059cbb1461010057"
+
+        monkeypatch.setattr(sfmod, "which", lambda tool: True)
+        monkeypatch.setattr(sfmod, "_fetch_bytecode_cast", _fake_fetch)
+        monkeypatch.setattr(sfmod, "_resolve_selector_cast", lambda sel, repo: [])
+        monkeypatch.setattr(
+            sfmod, "_resolve_selector_4byte_directory", lambda sel, repo: [],
+        )
+        monkeypatch.setattr(
+            sfmod, "_resolve_selector_openchain", lambda sel, repo: [],
+        )
+        monkeypatch.setattr(
+            sfmod, "_resolve_selector_etherface", lambda sel, repo: [],
+        )
+
+        scope = {
+            "chains": [
+                {
+                    "chainId": 1,
+                    "rpcUrl": "https://eth.llamarpc.com",
+                    "addresses": {"vault": "0xABC"},
+                }
+            ]
+        }
+        sfs = sfmod.run_selector_fingerprint(
+            tmp_path, scope=scope, fingerprint={}, environment={},
+            skip_tools=False,
+        )
+        assert seen == ["https://eth.llamarpc.com"]
+        assert [d.selector for d in sfs[0].detectedSelectors] == ["a9059cbb"]
