@@ -575,3 +575,253 @@ def test_classify_testnet_contract_kept_as_source(tmp_path: Path) -> None:
     test_names = {p.name for p in test}
     assert {"TestnetBridge.sol", "TestableVault.sol", "Vault.sol"} <= src_names
     assert {"VaultTest.sol", "Vault.t.sol"} <= test_names
+
+
+# ── Phase 1 review: surface-scan regressions ───────────────────────────────
+
+def test_nested_vendored_deps_are_not_project_source(tmp_path: Path) -> None:
+    # `_find_dep_dirs` only looked at the repo-ROOT lib/ and node_modules/, so in
+    # a monorepo every vendored .sol counted as project source: nSLOC (which
+    # sizes review-days), scope.contracts, category and ERC routing were all
+    # computed over the dependency tree, and a plain vault came back as
+    # implementing ERC-721 purely from OpenZeppelin's ERC721.sol. (#2674)
+    from audit_core.phases.p1_fingerprinting.surface_scan import (
+        _classify_sol_files,
+        run_surface_scan,
+    )
+
+    (tmp_path / "packages/core/contracts").mkdir(parents=True)
+    (tmp_path / "packages/core/node_modules/@openzeppelin/token").mkdir(parents=True)
+    (tmp_path / "packages/core/lib/forge-std").mkdir(parents=True)
+    (tmp_path / "packages/core/contracts/Vault.sol").write_text(
+        "contract Vault { function deposit() external {} }")
+    (tmp_path / "packages/core/node_modules/@openzeppelin/token/ERC721.sol").write_text(
+        "contract ERC721 { function ownerOf(uint256 id) public view returns (address){} }")
+    (tmp_path / "packages/core/lib/forge-std/Vm.sol").write_text("interface Vm {}")
+
+    src, _test, dep = _classify_sol_files(tmp_path, tmp_path / "contracts")
+    assert [p.name for p in src] == ["Vault.sol"]
+    assert len(dep) == 2
+
+    fp = run_surface_scan(tmp_path, {}, {}, skip_tools=True)
+    assert fp.scope.sourceContracts == 1
+    assert fp.scope.dependencyContracts == 2
+    assert fp.ercsDetected == []
+
+
+def test_timelock_and_masterchef_are_classifiable(tmp_path: Path) -> None:
+    # governance-timelock required `quorum` (a standalone Compound Timelock has
+    # none) and staking-rewards required Synthetix's `rewardPerToken`/`earned`
+    # (MasterChef uses `pendingRewards`/`accRewardPerShare`), so both classes
+    # came back unclassified and lost all category-driven routing. (#2919)
+    from audit_core.phases.p1_fingerprinting.surface_scan import (
+        _scan_source_content,
+    )
+
+    f = tmp_path / "x.sol"
+    f.write_text("contract Timelock { function queueTransaction() public {}"
+                 " function cancelTransaction() public {}"
+                 " function executeTransaction() public {}"
+                 " function setDelay() public {} }")
+    assert _scan_source_content([f])[0] == ["governance-timelock"]
+
+    f.write_text("contract StakingPool { function stake() external {}"
+                 " function unstake() external {} function claim() external {}"
+                 " function pendingRewards() public view returns (uint) {}"
+                 " uint accRewardPerShare; }")
+    assert _scan_source_content([f])[0] == ["staking-rewards"]
+
+
+def test_bucket_discriminators_are_matchable_signals() -> None:
+    # A discriminator that is not also a BUCKET_SIGNALS token can never appear in
+    # the `seen` set, so the bucket becomes unassertable. (#2919)
+    from audit_core.phases.p1_fingerprinting.surface_scan import (
+        BUCKET_DISCRIMINATORS,
+        BUCKET_SIGNALS,
+        SOROBAN_BUCKET_DISCRIMINATORS,
+        SOROBAN_BUCKET_SIGNALS,
+    )
+
+    for bucket, discriminators in BUCKET_DISCRIMINATORS.items():
+        assert set(discriminators) <= set(BUCKET_SIGNALS[bucket]), bucket
+    for bucket, discriminators in SOROBAN_BUCKET_DISCRIMINATORS.items():
+        assert set(discriminators) <= set(SOROBAN_BUCKET_SIGNALS[bucket]), bucket
+
+
+def test_safeerc20_and_msgsender_do_not_assert_721_or_2771(tmp_path: Path) -> None:
+    # The bare `safeTransferFrom` token is also SafeERC20's ERC-20 helper, and
+    # `_msgSender` is OZ Context's, used by everything inheriting Ownable — so a
+    # pure ERC-20 lending pool was fingerprinted ERC-721 + ERC-2771 and every
+    # ercsDetected consumer routed lanes that do not exist. (#2920, #2922)
+    from audit_core.phases.p1_fingerprinting.surface_scan import (
+        _scan_source_content,
+    )
+
+    f = tmp_path / "Pool.sol"
+    f.write_text("using SafeERC20 for IERC20;\n"
+                 "contract Pool is Ownable { function supply(IERC20 t, uint a)"
+                 " external { t.safeTransferFrom(_msgSender(), address(this), a); } }")
+    assert _scan_source_content([f])[1] == ["ERC-20"]
+
+    # …a real ERC-721 and a real ERC-2771 forwarder still register.
+    f.write_text("contract NFT { function ownerOf(uint256 id) public view"
+                 " returns (address) {} }")
+    assert "ERC-721" in _scan_source_content([f])[1]
+    f.write_text("contract Meta is ERC2771Context { address public trustedForwarder; }")
+    assert "ERC-2771" in _scan_source_content([f])[1]
+
+
+def test_memory_safe_assembly_is_detected(tmp_path: Path) -> None:
+    # `assembly ("memory-safe") { … }` — the dominant modern spelling — never
+    # matched, so an assembly-heavy library reported assemblyUsed=False and
+    # Phase 2 dropped the inline-assembly environment assumption. (#2925)
+    from audit_core.phases.p1_fingerprinting.surface_scan import (
+        _scan_source_content,
+    )
+
+    f = tmp_path / "L.sol"
+    f.write_text('library SafeTransferLib { function safeTransfer() internal {'
+                 ' assembly ("memory-safe") { mstore(0x14, to) } } }')
+    assert _scan_source_content([f])[2] is True
+    f.write_text("library L { function f() internal { assembly { pop(0) } } }")
+    assert _scan_source_content([f])[2] is True
+    f.write_text("contract C { uint x; }")
+    assert _scan_source_content([f])[2] is False
+
+
+def test_root_level_rust_tests_are_tests(tmp_path: Path) -> None:
+    # `"/tests/" in rel` never matched the canonical single-crate Cargo layout,
+    # whose integration tests sit at the repo root — so their `.unwrap()`s
+    # inflated the panic/unwrap counts Phase 2 builds the panic-DoS boundary
+    # from. (#2928)
+    from audit_core.phases.p1_fingerprinting.surface_scan import _classify_rs_files
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "src/lib.rs").write_text("pub fn f() {}")
+    (tmp_path / "tests/integration.rs").write_text("fn t() { x.unwrap(); }")
+    src, test, _dep = _classify_rs_files(tmp_path, tmp_path / "src")
+    assert [p.name for p in src] == ["lib.rs"]
+    assert [p.name for p in test] == ["integration.rs"]
+
+
+def test_nsloc_block_comment_state_is_per_file(tmp_path: Path) -> None:
+    # `in_block_comment` was initialised once before the file loop, so one file
+    # ending inside an unterminated `/*` made every subsequent file count 0 —
+    # and rglob order is arbitrary, so which files vanished was not even stable.
+    # (#2931)
+    from audit_core.phases.p1_fingerprinting.surface_scan import _count_nsloc_native
+
+    a = tmp_path / "A.sol"
+    a.write_text("contract A {\n/* unterminated")
+    b = tmp_path / "B.sol"
+    b.write_text("contract B {\nuint x;\nuint y;\n}")
+    assert _count_nsloc_native([a]) == 1
+    assert _count_nsloc_native([b]) == 4
+    assert _count_nsloc_native([a, b]) == 5
+
+
+def test_nsloc_tracks_a_block_comment_opened_after_code(tmp_path: Path) -> None:
+    # A `/*` following code on the same line never set the flag, so the comment
+    # body was counted as code. (#2931)
+    from audit_core.phases.p1_fingerprinting.surface_scan import _count_nsloc_native
+
+    c = tmp_path / "C.sol"
+    c.write_text("uint x = 1; /* start\nstill comment */\nuint y = 2;")
+    assert _count_nsloc_native([c]) == 2
+
+
+def test_soroban_categories_need_distinct_discriminating_signals(tmp_path):
+    # A raw per-(file, signal) counter let two unrelated files each matching one
+    # generic token assert a whole protocol category, and a doc comment alone
+    # set both category and upgradeModel — which p2 threat_tooling turns into
+    # the target type. The Solidity path was fixed for this in #1963. (#2933)
+    from audit_core.phases.p1_fingerprinting.surface_scan import (
+        _scan_soroban_content,
+    )
+
+    f1 = tmp_path / "one.rs"
+    f1.write_text("pub fn transfer_admin_role() {}")
+    f2 = tmp_path / "two.rs"
+    f2.write_text("pub fn balance_check() {}")
+    assert _scan_soroban_content([f1, f2])[0] == []
+
+    f3 = tmp_path / "three.rs"
+    f3.write_text("/// This contract can be upgraded via upgrade() and set_admin()\n"
+                  "pub fn go() {}")
+    cats, _unsafe, upgrades = _scan_soroban_content([f3])
+    assert cats == []
+    assert upgrades == []
+
+    # …a real upgradeable contract still registers.
+    f4 = tmp_path / "four.rs"
+    f4.write_text("pub fn update_wasm(e: Env, hash: BytesN<32>) {}\n"
+                  "pub fn set_admin(e: Env, a: Address) {}")
+    assert _scan_soroban_content([f4])[0] == ["upgradeable"]
+
+
+def test_nsloc_never_measures_outside_the_classified_sources(tmp_path, monkeypatch):
+    # tokei/cloc measured a DIRECTORY while every other metric measured the
+    # classified source_files; with no top-level src/contracts dir the source
+    # root falls back to the repo root, so nSLOC counted node_modules/ and the
+    # engagement was over-scoped by an order of magnitude. (#2936)
+    from audit_core.phases.p1_fingerprinting import surface_scan as ss
+
+    (tmp_path / "packages/core/contracts").mkdir(parents=True)
+    (tmp_path / "node_modules/oz").mkdir(parents=True)
+    (tmp_path / "packages/core/contracts/Vault.sol").write_text(
+        "contract Vault {\nuint x;\n}")
+    (tmp_path / "node_modules/oz/ERC20.sol").write_text(
+        "contract ERC20 {\n" + "uint y;\n" * 500 + "}")
+
+    called: list[str] = []
+    monkeypatch.setattr(ss, "_run_tokei",
+                        lambda root: called.append(str(root)) or None)
+    monkeypatch.setattr(ss, "_run_cloc",
+                        lambda root: called.append(str(root)) or None)
+
+    fp = ss.run_surface_scan(tmp_path, {}, {}, skip_tools=False)
+    assert called == []                      # the repo root is never measured
+    assert fp.scope.nsloc == 3               # only the in-scope contract
+
+
+def test_null_and_string_chains_do_not_crash(tmp_path: Path) -> None:
+    # `"chains": null` raised TypeError and the natural hand-written
+    # `"chains": ["ethereum"]` raised AttributeError, aborting Phase 1.2.1 —
+    # and CLAUDE.md tells the agent to author scope.json itself. (#2942)
+    from audit_core.phases.p1_fingerprinting.surface_scan import run_surface_scan
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src/V.sol").write_text("contract V {}")
+    assert run_surface_scan(tmp_path, {"chains": None}, {}, skip_tools=True).chains == []
+    assert run_surface_scan(
+        tmp_path, {"chains": ["ethereum"]}, {}, skip_tools=True).chains == ["ethereum"]
+    assert run_surface_scan(
+        tmp_path, {"chains": [{"name": "base"}]}, {}, skip_tools=True).chains == ["base"]
+
+
+def test_slither_summary_does_not_re_mine_ercs(tmp_path: Path, monkeypatch) -> None:
+    # slither compiles the WHOLE tree, so its summary named
+    # `lib/openzeppelin-contracts/…/ERC721.sol` and carried a `Contract ERC721`
+    # row, re-adding ERC-721 to a scope-filtered ERC-20-only vault *after* the
+    # filtered source scan had correctly excluded it. (#2943)
+    from audit_core.phases.p1_fingerprinting import surface_scan as ss
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src/Vault.sol").write_text(
+        "contract Vault { function totalSupply() public view returns (uint) {} }")
+    blob = ("Compilation warnings/errors on "
+            "lib/openzeppelin-contracts/contracts/token/ERC721/ERC721.sol:\n"
+            "INFO:Printers:\nContract ERC721\n")
+    monkeypatch.setattr(ss, "_run_slither_summary", lambda repo: blob)
+    monkeypatch.setattr(ss, "_run_sol2uml", lambda *a, **k: None)
+    monkeypatch.setattr(ss, "_run_forge_doc", lambda *a, **k: None)
+    monkeypatch.setattr(ss, "_run_solidity_metrics", lambda *a, **k: None)
+    monkeypatch.setattr(ss, "_run_tokei", lambda root: None)
+    monkeypatch.setattr(ss, "_run_cloc", lambda root: None)
+
+    fp = ss.run_surface_scan(tmp_path, {}, {}, output_dir=tmp_path / "out",
+                             skip_tools=False)
+    assert "ERC-721" not in fp.ercsDetected
+    # the raw capture is still persisted for the reviewer
+    assert (tmp_path / "out" / "raw" / "slither-human-summary.txt").is_file()

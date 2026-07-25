@@ -949,3 +949,27 @@ class TestBundledSemgrepRules:
         assert "audit-core-read-only-reentrancy" in args
         assert "audit-core-unsynced-accumulator" in args
         assert "audit-core-callback-auth" in args
+
+
+def test_fingerprint_category_atoms_activate_rule_categories():
+    # `surface_scan` is the only producer of fingerprint.category and emits
+    # compound hyphenated bucket names joined with ", ", while CATEGORY_TRIGGERS
+    # holds the bare atoms its own comments annotate as `# fingerprint.category`
+    # — adding the whole string as one token meant no surface_scan value could
+    # ever activate a rule category, so the entire routing axis was dead. (#2939)
+    from audit_core.phases.p3_automated_triage.custom_pattern_matching import (
+        select_rule_categories,
+    )
+
+    def _cats(category: str) -> set[str]:
+        return {a["category"] for a in select_rule_categories(
+            {"category": category, "ercsDetected": []}, {}, {})}
+
+    assert "mev-ordering" in _cats("amm-dex")
+    assert "defi-math" in _cats("amm-dex")
+    assert "erc4626" in _cats("vault-erc4626")
+    assert "oracle" in _cats("lending-cdp")
+    assert "bridge" in _cats("bridge-messaging")
+    # two categories: both must route
+    both = _cats("amm-dex, lending-cdp")
+    assert {"mev-ordering", "oracle"} <= both

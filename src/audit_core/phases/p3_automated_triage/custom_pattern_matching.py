@@ -354,10 +354,22 @@ def _collect_tokens(
     """Collect all activation tokens from input artefacts (lowercased)."""
     tokens: set[str] = set()
 
-    # fingerprint.category
+    # fingerprint.category — `surface_scan` is its only producer and emits
+    # compound bucket names joined with ", " ("amm-dex", "amm-dex, lending-cdp"),
+    # while CATEGORY_TRIGGERS holds the bare atoms its own comments annotate as
+    # `# fingerprint.category` ("amm", "dex", "vault", "lending", "bridge").
+    # Adding the whole string as one token meant NO surface_scan category value
+    # could ever activate a rule category — the entire category routing axis was
+    # dead. Split on ", " and on "-" so both the compound name and its atoms are
+    # available. (#2939)
     cat = fingerprint.get("category", "")
-    if cat:
-        tokens.add(cat.lower())
+    if isinstance(cat, str) and cat:
+        for raw_bucket in cat.lower().split(","):
+            bucket = raw_bucket.strip()
+            if not bucket:
+                continue
+            tokens.add(bucket)
+            tokens.update(part for part in bucket.split("-") if part)
 
     # fingerprint.ercsDetected
     for erc in fingerprint.get("ercsDetected", []):
