@@ -1,0 +1,20 @@
+{
+  "channel": {
+    "channelId": "",
+    "sourceChain": "",
+    "destChain": "",
+    "protocol": "",
+    "version": "",
+    "identityFields": [],
+    "notes": ""
+  },
+  "packetFields": [],
+  "states": [],
+  "transitions": [],
+  "replayClasses": [],
+  "edgeCases": [],
+  "validationErrors": [],
+  "unreachableStates": [],
+  "riskSummary": "",
+  "notes": ""
+}

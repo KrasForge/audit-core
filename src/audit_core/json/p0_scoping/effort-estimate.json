@@ -1,0 +1,18 @@
+{
+  "nslocTotal": 0,
+  "nslocSource": "",
+  "segments": [],
+  "baselineNslocPerDay": 500,
+  "reviewDaysTotal": 0.0,
+  "overheadFraction": 0.35,
+  "auditors": 1,
+  "parallelEfficiency": 1.0,
+  "auditorDaysTotal": 0.0,
+  "calendarDaysNeeded": 0.0,
+  "windowDays": 0,
+  "windowBusinessDays": 0,
+  "usableCapacityDays": 0.0,
+  "coverageGate": "unknown",
+  "levers": [],
+  "notes": ""
+}

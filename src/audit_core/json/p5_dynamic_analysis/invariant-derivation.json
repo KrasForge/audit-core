@@ -1,0 +1,12 @@
+{
+  "status": "run",
+  "rulesetVersion": "",
+  "factSources": [],
+  "factsExtracted": 0,
+  "contractsAnalyzed": [],
+  "candidateInvariants": [],
+  "candidateHarnesses": [],
+  "machineCheckableCount": 0,
+  "descriptiveCount": 0,
+  "notes": ""
+}

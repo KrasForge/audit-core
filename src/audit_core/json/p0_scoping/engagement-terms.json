@@ -1,0 +1,40 @@
+{
+  "nda": {
+    "signed": false,
+    "effectiveDate": "",
+    "term": "",
+    "coversSubcontractors": false,
+    "retention": ""
+  },
+  "disclosure": {
+    "policy": "",
+    "embargoDays": 0,
+    "publicationRights": "",
+    "securityContact": ""
+  },
+  "safeHarbor": {
+    "exists": false,
+    "reference": "",
+    "scopeMatchesEngagement": false
+  },
+  "testing": {
+    "mainnetWritesPermitted": false,
+    "testnetPermitted": false,
+    "forkTestingOnly": false,
+    "liveExploitReproduction": false,
+    "rateLimitClause": ""
+  },
+  "infraAccess": {
+    "archiveRpc": false,
+    "explorerApiKey": false,
+    "repoAccess": "",
+    "privilegedTestnetKeys": false,
+    "outOfBandChannel": ""
+  },
+  "authorizedContacts": [],
+  "escalationPath": "",
+  "signedBeforeTechnicalWork": false,
+  "roeGate": "fail",
+  "blockingGaps": [],
+  "notes": ""
+}

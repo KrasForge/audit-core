@@ -19,6 +19,15 @@ def _init(tmp_path: Path) -> Path:
     return out
 
 
+def _templated_artefact_count() -> int:
+    """How many artefacts `init_output` can seed — i.e. those with a template."""
+    from audit_core.validate import PHASE_DIRS, _templates_root
+
+    root = _templates_root()
+    return sum(len(list((root / p).glob("*.json")))
+               for p in PHASE_DIRS if (root / p).is_dir())
+
+
 def _write(path: Path, mutate) -> None:
     data = json.loads(path.read_text())
     mutate(data)
@@ -31,8 +40,37 @@ class TestCleanTree:
         result = validate_audit_output(out)
         assert result["errorCount"] == 0
         assert result["warningCount"] == 0
-        assert result["artefactsPresent"] == result["artefactsExpected"]
         assert result["artefactsPresent"] > 0
+        # `init_output` seeds from the golden templates, so the declared
+        # artefacts that ship no template cannot be seeded — they are genuinely
+        # absent until a real run writes them. They still count toward
+        # `artefactsExpected`: leaving them out of the total is what let a
+        # structurally broken untemplated artefact read as a clean report.
+        # (#2881, #2970)
+        assert result["artefactsPresent"] <= result["artefactsExpected"]
+        assert result["artefactsPresent"] == _templated_artefact_count()
+
+    def test_untemplated_artefacts_are_counted(self, tmp_path):
+        """Every declared artefact counts, template or not. (#2881, #2970)"""
+        out = _init(tmp_path)
+        result = validate_audit_output(out)
+        assert result["artefactsExpected"] > _templated_artefact_count()
+
+    def test_broken_untemplated_artefact_is_not_clean(self, tmp_path):
+        """A structurally broken untemplated artefact used to yield "No schema
+        or cross-phase issues found ✓" — it was neither validated nor counted.
+        (#2881, #2970)"""
+        out = _init(tmp_path)
+        (out / "p1_fingerprinting" / "skeleton.json").write_text("[1, 2, 3]")
+        result = validate_audit_output(out)
+        assert result["errorCount"] >= 1
+        assert any(i["artefact"].endswith("skeleton.json")
+                   for i in result["issues"])
+
+    def test_unparseable_untemplated_artefact_is_reported(self, tmp_path):
+        out = _init(tmp_path)
+        (out / "p1_fingerprinting" / "skeleton.json").write_text("{not json")
+        assert validate_audit_output(out)["errorCount"] >= 1
 
     def test_empty_dir_reports_none_present(self, tmp_path):
         result = validate_audit_output(tmp_path)
@@ -218,3 +256,85 @@ class TestMCP:
         result = validate_tool(str(out))
         assert result["errorCount"] >= 1
         assert any(i["path"] == "findings[0].poc" for i in result["issues"])
+
+
+class TestPhase3Invariants:
+    """Phase 3 had no element-level rules at all: static-analysis.json and
+    triage.json got only the top-level JSON-category check, so an empty `file`,
+    `line: 0`, an arbitrary severity string, and a string in the float
+    `confidence` field all validated clean. A finding with no location is one an
+    auditor cannot act on. (#2693)"""
+
+    def _sa(self, out: Path, findings: list[dict]) -> None:
+        (out / "p3_automated_triage" / "static-analysis.json").write_text(
+            json.dumps({"runs": [{"tool": "slither", "command": "",
+                                  "pathFilters": [], "findings": findings}]}))
+
+    def _tri(self, out: Path, **kw) -> None:
+        data = {"confirmedLeads": [], "suspicious": [], "dismissed": [],
+                "extraReviewTargets": [], "notes": ""}
+        data.update(kw)
+        (out / "p3_automated_triage" / "triage.json").write_text(json.dumps(data))
+
+    def _errors(self, out: Path) -> list[dict]:
+        return [i for i in validate_audit_output(out)["issues"]
+                if i["severity"] == "error"]
+
+    def test_empty_file_is_an_error(self, tmp_path):
+        out = _init(tmp_path)
+        self._sa(out, [{"detector": "reentrancy", "severity": "high",
+                        "file": "", "line": 12, "description": "x"}])
+        assert any(i["path"].endswith(".file") for i in self._errors(out))
+
+    def test_zero_line_is_a_warning(self, tmp_path):
+        out = _init(tmp_path)
+        self._sa(out, [{"detector": "reentrancy", "severity": "high",
+                        "file": "src/V.sol", "line": 0, "description": "x"}])
+        result = validate_audit_output(out)
+        assert any(i["severity"] == "warning" and i["path"].endswith(".line")
+                   for i in result["issues"])
+
+    def test_arbitrary_severity_is_an_error(self, tmp_path):
+        out = _init(tmp_path)
+        self._sa(out, [{"detector": "reentrancy", "severity": "catastrophic",
+                        "file": "src/V.sol", "line": 12, "description": "x"}])
+        assert any(i["path"].endswith(".severity") for i in self._errors(out))
+
+    def test_canonical_severities_are_accepted(self, tmp_path):
+        out = _init(tmp_path)
+        self._sa(out, [{"detector": "d", "severity": sev, "file": "src/V.sol",
+                        "line": 3, "description": "x"}
+                       for sev in ("high", "Medium", "LOW", "info")])
+        assert self._errors(out) == []
+
+    def test_string_confidence_is_an_error(self, tmp_path):
+        out = _init(tmp_path)
+        self._tri(out, confirmedLeads=[{
+            "detector": "d", "file": "src/V.sol", "line": 1,
+            "matchesRiskCluster": "", "reason": "r", "confidence": "high"}])
+        assert any(i["path"].endswith(".confidence") for i in self._errors(out))
+
+    def test_numeric_confidence_is_accepted(self, tmp_path):
+        out = _init(tmp_path)
+        self._tri(out, confirmedLeads=[{
+            "detector": "d", "file": "src/V.sol", "line": 1,
+            "matchesRiskCluster": "", "reason": "r", "confidence": 0.8}])
+        assert self._errors(out) == []
+
+    def test_lead_with_no_file_is_an_error(self, tmp_path):
+        out = _init(tmp_path)
+        self._tri(out, suspicious=[{"detector": "d", "file": "", "line": 1,
+                                    "reason": "r", "confidence": 0.3}])
+        assert any(i["path"].startswith("suspicious[0]")
+                   for i in self._errors(out))
+
+    def test_a_real_clean_phase3_still_validates(self, tmp_path):
+        out = _init(tmp_path)
+        self._sa(out, [{"detector": "reentrancy-eth", "severity": "high",
+                        "file": "src/Vault.sol", "line": 42,
+                        "description": "state after call"}])
+        self._tri(out, confirmedLeads=[{
+            "detector": "reentrancy-eth", "file": "src/Vault.sol", "line": 42,
+            "matchesRiskCluster": "Fund Drain", "reason": "r",
+            "confidence": 0.9}])
+        assert validate_audit_output(out)["errorCount"] == 0

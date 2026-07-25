@@ -1,0 +1,37 @@
+{
+  "source": {
+    "chain": "",
+    "addressFormat": "",
+    "integerModel": "",
+    "authModel": "",
+    "replayProtection": "",
+    "storageModel": "",
+    "callbackModel": "",
+    "txOrdering": "",
+    "feeModel": "",
+    "encodingModel": "",
+    "failureModel": "",
+    "upgradeModel": "",
+    "notes": ""
+  },
+  "dest": {
+    "chain": "",
+    "addressFormat": "",
+    "integerModel": "",
+    "authModel": "",
+    "replayProtection": "",
+    "storageModel": "",
+    "callbackModel": "",
+    "txOrdering": "",
+    "feeModel": "",
+    "encodingModel": "",
+    "failureModel": "",
+    "upgradeModel": "",
+    "notes": ""
+  },
+  "mismatches": [],
+  "suggestedInvariants": [],
+  "suggestedHarnesses": [],
+  "riskSummary": "",
+  "notes": ""
+}

@@ -33,6 +33,25 @@ class ValidationIssue:
         return asdict(self)
 
 
+def _untemplated_artefacts(templates: Path) -> dict[str, set[str]]:
+    """Declared output artefacts, by phase, that ship no golden template.
+
+    The artefact registry — not the template directory — is the authoritative
+    list of what the pipeline writes. Import failure degrades to "none known"
+    rather than breaking validation. (#2881, #2970)
+    """
+    try:
+        from audit_core.mcp_server import _ARTIFACT_MAP
+    except Exception:  # pragma: no cover - optional MCP dependency
+        return {}
+    out: dict[str, set[str]] = {}
+    for filename, value in _ARTIFACT_MAP.items():
+        phase = value[0] if isinstance(value, (tuple, list)) else value
+        if not (templates / phase / filename).is_file():
+            out.setdefault(phase, set()).add(filename)
+    return out
+
+
 def _templates_root() -> Path:
     return Path(str(resources.files("audit_core") / "json"))
 
@@ -99,7 +118,31 @@ def _check_template_shapes(output_dir: Path) -> tuple[list[ValidationIssue], int
     present = 0
     expected = 0
 
+    # Artefacts that are declared output but ship no golden template. Driving
+    # the walk off the templates alone made them invisible: they were neither
+    # validated nor counted, so a structurally broken one still produced a clean
+    # "No schema or cross-phase issues found" report. They get the checks that
+    # do not need a schema — parses as JSON, top level is an object — and, just
+    # as importantly, they count toward `expected`. (#2881, #2970)
+    untemplated = _untemplated_artefacts(templates)
+
     for phase in PHASE_DIRS:
+        for name in sorted(untemplated.get(phase, ())):
+            expected += 1
+            rel = f"{phase}/{name}"
+            out_path = output_dir / phase / name
+            if not out_path.exists():
+                continue
+            present += 1
+            data, err = _load_json(out_path)
+            if err:
+                issues.append(ValidationIssue("error", rel, "", err))
+            elif not isinstance(data, dict):
+                issues.append(ValidationIssue(
+                    "error", rel, "",
+                    f"top-level type is {_category(data)}, expected object",
+                ))
+
         tdir = templates / phase
         if not tdir.is_dir():
             continue
@@ -144,9 +187,21 @@ def _check_invariants(output_dir: Path) -> list[ValidationIssue]:
     from an (empty) template."""
     issues: list[ValidationIssue] = []
 
+    templates = _templates_root()
+
     def art(phase: str, name: str) -> object:
         data, err = _load_json(output_dir / phase / name)
-        return data if not err else None
+        if err:
+            return None
+        # An artefact still byte-identical to its golden template has not been
+        # produced yet — the template's example rows document the shape, they
+        # are not data. Element-level invariants would otherwise fire on every
+        # freshly `init`ed tree, which is the "not-yet-run phase is normal" case
+        # the shape walk already skips. (#2693)
+        tmpl, terr = _load_json(templates / phase / name)
+        if not terr and tmpl == data:
+            return None
+        return data
 
     # threat-model.topBugClasses[] must be objects with a "bugClass" key.
     tm = art("p2_threat_modeling", "threat-model.json")
@@ -227,6 +282,61 @@ def _check_invariants(output_dir: Path) -> list[ValidationIssue]:
                 "error", "p2_threat_modeling/checklist.json", "counts",
                 "expected an object of severity -> count",
             ))
+
+    # Phase 3 had no element-level rules at all: static-analysis.json and
+    # triage.json got only the top-level JSON-category check, so an empty
+    # `file`, `line: 0`, an arbitrary severity string, and a string in the
+    # `float` `confidence` field all validated clean — and a finding with no
+    # file is one an auditor cannot act on. (#2693)
+    sa = art("p3_automated_triage", "static-analysis.json")
+    if isinstance(sa, dict):
+        for r, run in enumerate(sa.get("runs") or []):
+            if not isinstance(run, dict):
+                continue
+            for i, f in enumerate(run.get("findings") or []):
+                if not isinstance(f, dict):
+                    continue
+                where = f"runs[{r}].findings[{i}]"
+                if not str(f.get("file") or "").strip():
+                    issues.append(ValidationIssue(
+                        "error", "p3_automated_triage/static-analysis.json",
+                        f"{where}.file",
+                        "empty file — a finding with no location cannot be "
+                        "reviewed",
+                    ))
+                line = f.get("line")
+                if not isinstance(line, int) or isinstance(line, bool) or line < 1:
+                    issues.append(ValidationIssue(
+                        "warning", "p3_automated_triage/static-analysis.json",
+                        f"{where}.line", f"expected a line >= 1, got {line!r}",
+                    ))
+                sev = str(f.get("severity") or "").strip().lower()
+                if sev and sev not in _VALID_SEVERITIES:
+                    issues.append(ValidationIssue(
+                        "error", "p3_automated_triage/static-analysis.json",
+                        f"{where}.severity", f"invalid severity {f['severity']!r}",
+                    ))
+
+    tri = art("p3_automated_triage", "triage.json")
+    if isinstance(tri, dict):
+        for key in ("confirmedLeads", "suspicious"):
+            for i, item in enumerate(tri.get(key) or []):
+                if not isinstance(item, dict):
+                    continue
+                conf = item.get("confidence")
+                if conf is not None and (
+                        isinstance(conf, bool) or not isinstance(conf, (int, float))):
+                    issues.append(ValidationIssue(
+                        "error", "p3_automated_triage/triage.json",
+                        f"{key}[{i}].confidence",
+                        f"expected a number, got {_category(conf)}",
+                    ))
+                if not str(item.get("file") or "").strip():
+                    issues.append(ValidationIssue(
+                        "error", "p3_automated_triage/triage.json",
+                        f"{key}[{i}].file",
+                        "empty file — a lead with no location cannot be reviewed",
+                    ))
 
     # validated-findings.findings[].poc must be an object (PoCInfo), not a str.
     vf = art("p6_exploit_development", "validated-findings.json")

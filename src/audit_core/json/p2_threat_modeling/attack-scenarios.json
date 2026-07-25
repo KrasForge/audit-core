@@ -1,0 +1,9 @@
+{
+  "status": "run",
+  "solver": "clingo",
+  "skippedReason": "",
+  "scenarios": [],
+  "treesAnalyzed": 0,
+  "truncated": [],
+  "notes": ""
+}

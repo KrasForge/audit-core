@@ -1,0 +1,9 @@
+{
+  "questionnaire": {},
+  "documentationReadiness": {
+    "items": [],
+    "gate": "fail",
+    "blockingGaps": []
+  },
+  "notes": ""
+}
