@@ -18,8 +18,9 @@ left to ``nft_scan`` so the two passes never double-report the same function.
 Precision is kept high by three gates: the function must declare **at least two**
 dynamic-array parameters, it must actually **iterate** (a ``for`` / ``while``
 loop is present) and **co-index** two of those arrays by the same variable, and
-it must carry **no** length-equality assertion (``a.length == b.length`` or the
-``a.length != b.length`` revert form). Any of those missing and the function is
+the co-indexed arrays must carry **no** length-equality assertion tying *them*
+together (``a.length == b.length``, the ``a.length != b.length`` revert form, or
+both compared against one shared bound). Any of those missing and the function is
 left silent. Source-level pass, folds into triage.
 """
 
@@ -42,10 +43,16 @@ _ARRAY_PARAM_RE = re.compile(
 # ``NAME[idx]`` with an identifier index (a loop variable), never a literal or an
 # expression — a constant index (``a[0]``) is not co-indexing.
 _INDEX_RE = re.compile(r"\b([A-Za-z_]\w*)\s*\[\s*([A-Za-z_]\w*)\s*\]")
-# A length-equality assertion tying two arrays together, in either the
-# ``a.length == b.length`` (require) or ``a.length != b.length`` (revert) form.
-_LENGTH_CHECK_RE = re.compile(
-    r"\.length\s*(?:==|!=)|(?:==|!=)\s*[A-Za-z_]\w*\.length")
+# An equality comparison with a ``.length`` on at least one side, capturing both
+# operands so the guard can be resolved pair-by-pair. Only an *identifier* is
+# accepted opposite the ``.length`` — a numeric bound never ties two arrays
+# together. The previous pattern matched any ``.length ==`` at all and was applied
+# as a whole-function veto, so a bare non-empty guard such as
+# ``if (to.length == 0) revert EmptyArray();`` — which says nothing about the
+# second array — silenced the detector completely (#2678).
+_LENGTH_CMP_RE = re.compile(
+    r"\b([A-Za-z_]\w*)\.length\s*(?:==|!=)\s*([A-Za-z_]\w*(?:\.length)?)"
+    r"|\b([A-Za-z_]\w*)\s*(?:==|!=)\s*([A-Za-z_]\w*)\.length")
 _LOOP_RE = re.compile(r"\bfor\s*\(|\bwhile\s*\(")
 # nft_scan already owns the ERC-1155 ``*batch*`` ids/amounts case.
 _BATCH_RE = re.compile(r"batch", re.IGNORECASE)
@@ -116,6 +123,41 @@ def _functions(text: str) -> list[_Func]:
     return funcs
 
 
+def _length_ties(body: str, arrays: set[str]) -> dict[str, str]:
+    """Map each array param to the id of the length-group its guards put it in.
+
+    Two arrays share a group when an assertion ties their lengths — directly
+    (``a.length == b.length``) or transitively through a common operand, be it a
+    third array (``a.length == x.length`` plus ``b.length == x.length``) or a
+    shared bound (``a.length == n`` plus ``b.length == n``). An array named by no
+    such comparison keeps a group of its own, so it never reads as guarded
+    against another array (#2678).
+    """
+    parent: dict[str, str] = {}
+
+    def find(key: str) -> str:
+        parent.setdefault(key, key)
+        while parent[key] != key:
+            parent[key] = parent[parent[key]]
+            key = parent[key]
+        return key
+
+    def union(a: str, b: str) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[ra] = rb
+
+    for m in _LENGTH_CMP_RE.finditer(body):
+        if m.group(1) is not None:
+            rhs = m.group(2)
+            other = (f"len:{rhs[:-len('.length')]}" if rhs.endswith(".length")
+                     else f"bound:{rhs}")
+            union(f"len:{m.group(1)}", other)
+        else:
+            union(f"len:{m.group(4)}", f"bound:{m.group(3)}")
+    return {name: find(f"len:{name}") for name in arrays}
+
+
 def find_array_length_issues(
     sources: list[tuple[str, str]],
 ) -> list[ArrayLengthIssue]:
@@ -129,8 +171,6 @@ def find_array_length_issues(
                 continue  # need at least two arrays to mismatch
             if not _LOOP_RE.search(f.body):
                 continue  # the bug bites during iteration
-            if _LENGTH_CHECK_RE.search(f.body):
-                continue  # lengths are tied together — safe
             # Defer the ERC-1155 *batch* ids/amounts case to nft_scan so the two
             # passes never double-report the same function.
             if (_BATCH_RE.search(f.name) and _IDS_RE.search(f.body)
@@ -140,11 +180,25 @@ def find_array_length_issues(
             for name, idx in _INDEX_RE.findall(f.body):
                 if name in arrays:
                     by_index.setdefault(idx, set()).add(name)
-            paired = sorted({
-                n for names in by_index.values() if len(names) >= 2
-                for n in names})
-            if len(paired) < 2:
-                continue  # no two arrays share a loop index
+            # A set of arrays sharing one loop index is safe only when the guards
+            # put *all* of them in one length-group. Resolving that per group
+            # rather than vetoing the whole function on any ``.length ==`` keeps
+            # a function that ties (a, b) but co-indexes an unchecked c in
+            # scope (#2678).
+            groups = _length_ties(f.body, arrays)
+            unguarded = [
+                sorted(names) for names in by_index.values()
+                if len(names) >= 2 and len({groups[n] for n in names}) > 1]
+            if not unguarded:
+                continue  # no two arrays share an unguarded loop index
+            paired = sorted({n for names in unguarded for n in names})
+            # Name two arrays the guards actually leave untied, not just the
+            # first two of the group — in ``a.length == b.length`` with a third
+            # co-indexed c, the missing check is against c (#2678).
+            group = unguarded[0]
+            pair = next(
+                (a, b) for i, a in enumerate(group) for b in group[i + 1:]
+                if groups[a] != groups[b])
             issues.append(ArrayLengthIssue(
                 "mismatched-array-length", path, f.line, f"function {f.name}",
                 f"function {f.name}(...) iterates co-indexed dynamic arrays "
@@ -152,7 +206,7 @@ def find_array_length_issues(
                 f"passing arrays of different lengths reverts the batch partway "
                 f"(griefing / batch DoS) or, under unchecked/assembly indexing, "
                 f"pairs mismatched elements — require "
-                f"{paired[0]}.length == {paired[1]}.length before the loop"))
+                f"{pair[0]}.length == {pair[1]}.length before the loop"))
     return issues
 
 

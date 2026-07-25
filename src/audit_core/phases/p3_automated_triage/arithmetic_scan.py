@@ -8,7 +8,10 @@ This is a medium-confidence heuristic: the detector cannot fully infer operand
 types, so it resolves the operand width best-effort from local/state declarations
 and inline casts to suppress the common *widening* false positives (e.g.
 ``uint128(uint64Var)`` or a re-widening ``uint128(uint64(x))`` cannot truncate).
-When the operand width cannot be resolved, the cast is still reported.
+Width resolution covers the fixed-width *non-integer* types too — an ``address``
+is exactly 160 bits and a Solidity ``enum`` is uint8-backed — so the canonical
+``uint256(uint160(who))`` / ``uint8(status)`` idioms are not reported as silent
+truncation. When the operand width cannot be resolved, the cast is still reported.
 """
 
 from __future__ import annotations
@@ -41,34 +44,97 @@ _INT_DECL_RE = re.compile(
 # A bare integer type name, i.e. an operand that is itself a cast target.
 _INT_TYPE_RE = re.compile(r"^u?int(\d{1,3})?$")
 
+# Fixed-width *non-integer* Solidity types. Resolving only integer declarations
+# left the two canonical lossless conversions reading as truncation (#2671): an
+# ``address`` is exactly 160 bits, so ``uint256(uint160(who))`` — the standard
+# address->uint idiom — cannot lose a bit, and an ``enum`` is uint8-backed (at
+# most 256 members), so ``uint8(status)`` cannot either.
+_ADDRESS_BITS = 160
+_ENUM_BITS = 8
 
-def _declared_int_widths(text: str) -> dict[str, int]:
-    """Map each declared integer identifier to its widest observed bit width.
+# ``address`` / ``address payable`` declarations, resolving the declared
+# identifier to 160 bits. ``indexed`` is accepted so an event's
+# ``address indexed from`` binds *from* rather than *indexed*. A declaration
+# needs whitespace then an identifier, so neither the ``address(...)`` cast nor
+# ``mapping(address => ...)`` matches here.
+_ADDR_DECL_RE = re.compile(
+    r"\baddress\b(?:\s+payable)?"
+    r"(?:\s+(?:public|private|internal|external|constant|immutable|indexed))*"
+    r"\s+([A-Za-z_]\w*)\b"
+)
+
+# ``enum Name { ... }`` definitions; the captured type names then drive both the
+# per-type declaration scan below and the ``Name.Member`` operand form.
+_ENUM_DEF_RE = re.compile(r"\benum\s+([A-Za-z_]\w*)")
+
+# Type names whose call form yields an address: ``address(this)``,
+# ``address(token)``, ``payable(recipient)``.
+_ADDR_CAST_NAMES = frozenset({"address", "payable"})
+
+# Globals that are always address-typed. Matched against the operand identifier
+# plus its trailing line text, since the capture stops at ``msg`` / ``tx``.
+_ADDR_GLOBAL_RE = re.compile(r"^(?:msg\s*\.\s*sender|tx\s*\.\s*origin)\b")
+
+
+def _enum_decl_re(type_name: str) -> re.Pattern[str]:
+    """Declaration regex for a variable of the user-defined enum *type_name*."""
+    return re.compile(
+        rf"\b{re.escape(type_name)}\b"
+        r"(?:\s+(?:public|private|internal|external|constant|immutable"
+        r"|memory|storage|calldata))*"
+        r"\s+([A-Za-z_]\w*)\b"
+    )
+
+
+def _declared_widths(text: str) -> tuple[dict[str, int], frozenset[str]]:
+    """Resolve declared identifiers to a bit width, plus the enum type names.
 
     Taking the maximum width across (re)declarations keeps the widening filter
     conservative: an operand is only skipped when every declaration of it is
     narrow enough that the cast cannot truncate, so a genuine downcast is never
-    silently dropped.
+    silently dropped. That rule spans the type kinds too — a name declared both
+    ``address`` and ``uint256`` resolves to 256, so its downcast still flags.
     """
     widths: dict[str, int] = {}
-    for m in _INT_DECL_RE.finditer(text):
-        name = m.group(3)
-        w = int(m.group(2)) if m.group(2) else 256
+
+    def _note(name: str, w: int) -> None:
         if w > widths.get(name, 0):
             widths[name] = w
-    return widths
+
+    for m in _INT_DECL_RE.finditer(text):
+        _note(m.group(3), int(m.group(2)) if m.group(2) else 256)
+    for m in _ADDR_DECL_RE.finditer(text):
+        _note(m.group(1), _ADDRESS_BITS)
+    enum_types = frozenset(m.group(1) for m in _ENUM_DEF_RE.finditer(text))
+    for type_name in enum_types:
+        for m in _enum_decl_re(type_name).finditer(text):
+            _note(m.group(1), _ENUM_BITS)
+    return widths, enum_types
 
 
-def _operand_width(name: str, tail: str, decl_widths: dict[str, int]) -> int | None:
+def _operand_width(
+    name: str, tail: str, decl_widths: dict[str, int],
+    enum_types: frozenset[str] = frozenset(),
+) -> int | None:
     """Best-effort bit width of a cast operand, or None when unresolved.
 
     *tail* is the line text immediately following *name*; a leading ``(`` there
-    means the operand is itself an integer cast (``uint128(uint64(x))``) whose
-    width is read directly from the type name.
+    means the operand is itself a cast (``uint128(uint64(x))``,
+    ``uint160(address(this))``) whose width is read directly from the type name.
+    A leading ``.`` on an enum type name is a member access (``Status.Active``)
+    and carries that enum's width.
     """
+    rest = tail.lstrip()
     type_m = _INT_TYPE_RE.match(name)
-    if type_m and tail.lstrip().startswith("("):
-        return int(type_m.group(1)) if type_m.group(1) else 256
+    if rest.startswith("("):
+        if type_m:
+            return int(type_m.group(1)) if type_m.group(1) else 256
+        if name in _ADDR_CAST_NAMES:
+            return _ADDRESS_BITS
+    if _ADDR_GLOBAL_RE.match(name + tail):
+        return _ADDRESS_BITS
+    if name in enum_types and rest.startswith("."):
+        return _ENUM_BITS
     return decl_widths.get(name)
 
 
@@ -97,7 +163,7 @@ def find_unsafe_downcast(sources: list[tuple[str, str]]) -> list[ArithmeticIssue
     issues: list[ArithmeticIssue] = []
     for path, text in sources:
         stripped = strip_noncode(text)
-        decl_widths = _declared_int_widths(stripped)
+        decl_widths, enum_types = _declared_widths(stripped)
         for i, line in enumerate(stripped.splitlines(), 1):
             if line.lstrip().startswith(("import", "pragma")):
                 continue
@@ -105,7 +171,8 @@ def find_unsafe_downcast(sources: list[tuple[str, str]]) -> list[ArithmeticIssue
                 width = int(m.group(2))
                 if not 0 < width < 256:
                     continue
-                operand_w = _operand_width(m.group(3), line[m.end(3):], decl_widths)
+                operand_w = _operand_width(
+                    m.group(3), line[m.end(3):], decl_widths, enum_types)
                 if operand_w is not None and operand_w <= width:
                     # Widening or same-width cast: no high bits can be lost.
                     continue

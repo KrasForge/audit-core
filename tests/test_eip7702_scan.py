@@ -154,6 +154,33 @@ contract DelegateTarget {
 """
 
 
+# A stateless EIP-7702 batch-executor delegate: it declares NO storage at all.
+# `address to;` / `uint256 value;` / `bytes data;` are members of `struct Call`
+# and `uint256 total` / `uint256 i` are function locals. The file-wide
+# `^\s*`-anchored state-var regex matched all of them, so
+# `redelegation-storage-collision` fired on a delegate that cannot collide with
+# a prior delegate's slots — a pure false alarm on the single most common 7702
+# target shape. (#2613)
+STATELESS_BATCH_7702 = """
+contract Batch7702 {
+    struct Call {
+        address to;
+        uint256 value;
+        bytes data;
+    }
+    function setCode(bytes calldata code) external {}
+    function execute(Call[] calldata calls) external {
+        require(msg.sender == address(this), "only self");
+        uint256 total;
+        for (uint256 i; i < calls.length; i++) {
+            (bool ok, ) = calls[i].to.call{value: calls[i].value}(calls[i].data);
+            require(ok, "call failed");
+        }
+    }
+}
+"""
+
+
 def _shapes(src: str) -> set[str]:
     return {i.shape for i in find_eip7702_issues([("D.sol", src)])}
 
@@ -218,6 +245,24 @@ def test_real_7702_signal_still_in_scope():
     # A real 7702 marker (`setCode`) with no `7702` literal must still put the
     # file in delegation scope so the unguarded init is flagged. (#1883)
     assert "unprotected-delegation-init" in _shapes(REAL_7702_SIGNAL)
+
+
+def test_stateless_delegate_no_storage_collision():
+    # A stateless 7702 batch executor declares no storage — its only type names
+    # are struct members and function locals. Reporting a re-delegation slot
+    # collision there is a false alarm an auditor pays for. (#2613)
+    assert "redelegation-storage-collision" not in _shapes(STATELESS_BATCH_7702)
+    assert _shapes(STATELESS_BATCH_7702) == set()
+
+
+def test_real_state_var_still_collides_at_correct_line():
+    # Blanking nested blocks must preserve offsets: a genuine contract-level
+    # state variable still fires, anchored to its own line. (#2613)
+    issues = [i for i in find_eip7702_issues([("D.sol", REAL_7702_SIGNAL)])
+              if i.shape == "redelegation-storage-collision"]
+    assert len(issues) == 1
+    assert REAL_7702_SIGNAL.splitlines()[issues[0].line - 1].strip() \
+        == "address owner;"
 
 
 def _repo(tmp_path: Path) -> Path:

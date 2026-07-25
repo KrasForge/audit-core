@@ -142,3 +142,51 @@ def test_empty_and_blank_sources_do_not_crash():
     assert find_oracle_guard_issues([]) == []
     assert find_oracle_guard_issues([("C.sol", "")]) == []
     assert scan_findings([("C.sol", "")]) == []
+
+
+# -- Medium: bound-token naming variants (#2634) -----------------------------
+
+# One template, only the bound constant names varied; each declares the two
+# constants and executes the circuit-breaker comparison, so none of them is
+# missing the bound check. A sequencer feed is present so only the bounds shape
+# is in play.
+BOUND_NAMES_TPL = """
+contract C {{
+    AggregatorV3Interface feed;
+    AggregatorV2V3Interface sequencerUptimeFeed;
+    int256 public {lo};
+    int256 public {hi};
+    function price() external view returns (int256) {{
+        (, int256 answer,,,) = feed.latestRoundData();
+        require(answer > {lo} && answer < {hi}, "circuit breaker bounds");
+        return answer;
+    }}
+}}
+"""
+
+
+def test_bound_guard_recognised_under_naming_variants():
+    # _BOUND_TOKENS was case-sensitive and \b-anchored, so a contract that DID
+    # implement the min/max circuit-breaker check with idiomatic MIN_ANSWER /
+    # _minAnswer / maxAnswer_ naming was still reported as
+    # unchecked-chainlink-bounds -- a false alarm on already-correct code, which
+    # costs an auditor as much as a missed bug. (#2634)
+    for lo, hi in [
+        ("minAnswer", "maxAnswer"),
+        ("MIN_ANSWER", "MAX_ANSWER"),
+        ("_minAnswer", "_maxAnswer"),
+        ("minAnswer_", "maxAnswer_"),
+        ("min_answer", "max_answer"),
+        ("MinAnswer", "MaxAnswer"),
+        ("MINANSWER", "MAXANSWER"),
+    ]:
+        src = BOUND_NAMES_TPL.format(lo=lo, hi=hi)
+        assert _shapes(src) == [], f"{lo}/{hi} misreported as unguarded"
+
+
+def test_bound_guard_absence_still_fires_after_widening():
+    # The widened token must not swallow the true positive: a read with no bound
+    # constant anywhere in the file still reports unchecked-chainlink-bounds.
+    # (#2634)
+    src = BOUND_NAMES_TPL.format(lo="floorPrice", hi="ceilingPrice")
+    assert _shapes(src) == ["unchecked-chainlink-bounds"]

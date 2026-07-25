@@ -157,6 +157,93 @@ def test_unterminated_header_does_not_crash():
     assert isinstance(find_identifier_issues([("C.sol", src)]), list)
 
 
+# -- the shadowing pass reads code only, never comments / strings ------------
+
+def test_commented_out_state_var_is_not_a_state_var():
+    # A state variable that exists only in a commented-out legacy declaration
+    # made every later parameter of that name read as shadowing storage, so an
+    # auditor chased a storage write that no storage slot backs. (#2577)
+    src = (
+        "contract C {\n"
+        "    // legacy, removed in v2:\n"
+        "    // uint256 public fee;\n"
+        "    uint256 internal rate;\n"
+        "    function setRate(uint256 fee) external { rate = fee; }\n"
+        "}\n"
+    )
+    assert _shapes(src) == []
+
+
+def test_function_header_quoted_in_natspec_is_not_a_header():
+    # A signature quoted in NatSpec prose ('mirrors function pay(uint256
+    # amount)') was walked as a real parameter list and reported shadowing on a
+    # contract whose only function takes no parameters at all. (#2577)
+    src = (
+        "contract C {\n"
+        "    uint256 public amount;\n"
+        "    /// @dev mirrors function pay(uint256 amount) on the router\n"
+        "    function ping() external {}\n"
+        "}\n"
+    )
+    assert _shapes(src) == []
+
+
+def test_function_header_in_string_literal_is_not_a_header():
+    # Same phantom header from a selector / signature string literal, which is
+    # ordinary Solidity, not a code smell. (#2577)
+    src = (
+        "contract C {\n"
+        "    uint256 public amount;\n"
+        '    string constant SIG = "function pay(uint256 amount)";\n'
+        "    function ping() external {}\n"
+        "}\n"
+    )
+    assert _shapes(src) == []
+
+
+def test_commented_out_parameter_is_not_a_parameter():
+    # A parameter commented out inside the list ('/*, address owner */') split
+    # on its own comma and was walked as a live parameter, so removing an
+    # argument but keeping the note reported shadowing. (#2577)
+    src = (
+        "contract C {\n"
+        "    address public owner;\n"
+        "    function f(uint256 x /*, address owner */) external {}\n"
+        "}\n"
+    )
+    assert _shapes(src) == []
+
+
+def test_shadow_snippet_comes_from_the_raw_source():
+    # Stripping is only an analysis view: the reported snippet must still show
+    # the real source, comments included, not a run of blanks. (#2577)
+    src = (
+        "contract C {\n"
+        "    address public owner;\n"
+        "    function setOwner(address owner /* new owner */) external {\n"
+        "        owner = owner;\n"
+        "    }\n"
+        "}\n"
+    )
+    shadows = [i for i in find_identifier_issues([("C.sol", src)])
+               if i.shape == "state-variable-shadowing"]
+    assert len(shadows) == 1
+    assert "/* new owner */" in shadows[0].snippet
+
+
+def test_homoglyph_still_scans_comments_and_strings():
+    # Comments and string literals are the homoglyph pass's deliberate surface,
+    # so stripping them for the shadowing pass must not blind it. (#2577)
+    src = (
+        "contract C {\n"
+        "    // role " + FULLWIDTH_ADMIN + "\n"
+        '    string constant ROLE = "p' + CYR_A + 'yload";\n'
+        "}\n"
+    )
+    hits = _homoglyphs(src)
+    assert [h.line for h in hits] == [2, 3]
+
+
 # -- static-analysis wiring: shapes / severities preserved -------------------
 
 def test_scan_findings_preserves_detectors_and_severity():

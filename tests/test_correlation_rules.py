@@ -92,3 +92,81 @@ def test_correlate_from_threat_model_dict() -> None:
     res = correlate(
         [{"id": "F", "file": "src/Vault.sol:9", "detector": "d"}], tm)
     assert [d.id for d in res.promoted] == ["F"]
+
+
+# ── canonical threat-model.json shapes (#2606) ───────────────────────────────
+
+def _canonical_review_entry(entry_point: str) -> dict:
+    """A reviewQueue entry with the exact fields ReviewQueueEntry defines."""
+    return {
+        "priority": 1, "entryPoint": entry_point, "callChain": [],
+        "stateVarsReadWritten": [], "externalCalls": [],
+        "accessControl": "onlyOwner", "crossFunctionDeps": [],
+    }
+
+
+def test_review_queue_entry_point_puts_finding_in_threat_scope() -> None:
+    # A canonical threat-model.json reviewQueue entry carries only ``entryPoint``
+    # — never file/files/contract/contracts/location/path — so the old key tuple
+    # emitted no threat_review_lane facts and the in_threat_scope half of
+    # correlation.dl was dead on every real audit: a finding sitting on the p2
+    # review queue's own entry point silently fell through to needs-review. (#2606)
+    tm = {
+        "reviewQueue": [_canonical_review_entry("Vault.withdraw")],
+        "riskClusters": [{"name": "Withdrawal accounting", "description": "",
+                          "risks": [], "relatedBoundaries": []}],
+    }
+    res = correlate([{"id": "F1", "file": "src/Vault.sol:42", "detector": "d"}], tm)
+    assert [d.id for d in res.promoted] == ["F1"]
+    assert any("threat_review_lane" in w for w in res.promoted[0].why)
+
+
+def test_entry_point_path_form_joins_case_insensitively() -> None:
+    # ``entryPoint`` is equally often a path; the old bare-basename join key kept
+    # the extension and the case, so ``src/vault.sol`` never met a finding in
+    # ``contracts/Vault.sol``. Stem matching mirrors the imperative
+    # match_critical_function. (#2606)
+    tm = {"reviewQueue": [_canonical_review_entry("src/vault.sol")]}
+    res = correlate([{"id": "F2", "file": "contracts/Vault.sol:7", "detector": "d"}], tm)
+    assert [d.id for d in res.promoted] == ["F2"]
+
+
+def test_risk_cluster_prose_source_reference_is_harvested() -> None:
+    # RiskCluster is (name, description, risks, relatedBoundaries) — no file
+    # field at all, so a cluster that explicitly names a source file in its prose
+    # produced no risk_cluster_file fact and the finding it points at went
+    # unpromoted. (#2606)
+    tm = {"riskClusters": [{
+        "name": "Oracle staleness",
+        "description": "TWAP read in src/Oracle.sol lacks a freshness check",
+        "risks": ["stale price accepted by Oracle.sol"], "relatedBoundaries": [],
+    }]}
+    res = correlate([{"id": "F3", "file": "contracts/Oracle.sol:10", "detector": "d"}], tm)
+    assert [d.id for d in res.promoted] == ["F3"]
+    assert any("risk_cluster_file" in w for w in res.promoted[0].why)
+
+
+def test_risk_cluster_name_alone_is_not_treated_as_a_file() -> None:
+    # A cluster name / trust-boundary name is free text, not a file reference;
+    # promoting every finding whose stem happens to equal one would be a guessed
+    # signal, and a false promotion costs an auditor as much as a missed bug —
+    # so it is withheld and the finding stays queued for review. (#2606)
+    tm = {"riskClusters": [{"name": "Vault", "description": "reentrancy risk",
+                            "risks": [], "relatedBoundaries": ["Vault"]}]}
+    res = correlate([{"id": "F4", "file": "src/Vault.sol", "detector": "d"}], tm)
+    assert [d.id for d in res.needsReview] == ["F4"]
+    assert not res.promoted
+
+
+def test_threat_scope_files_reads_entry_points_and_prose_refs() -> None:
+    # threat_scope_files must surface the references a canonical threat model
+    # really carries, not only the file/contract keys it never has. (#2606)
+    tm = {
+        "reviewQueue": [_canonical_review_entry("Vault.withdraw")],
+        "riskClusters": [{"name": "Pricing", "description": "see src/Pair.sol",
+                          "risks": [], "relatedBoundaries": ["User <-> Pair"]}],
+    }
+    review, clusters = threat_scope_files(tm)
+    assert "Vault.withdraw" in review
+    assert "src/Pair.sol" in clusters
+    assert "User <-> Pair" not in clusters

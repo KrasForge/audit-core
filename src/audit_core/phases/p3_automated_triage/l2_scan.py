@@ -16,8 +16,9 @@ an **L2 rollup** differs from L1 at the execution layer. This pass covers four:
   reads ``xDomainMessageSender()`` to identify its L1 caller must **first**
   require ``msg.sender == <the L2 CrossDomainMessenger>``; otherwise any account
   can call the function directly and the cross-domain sender check is
-  meaningless. Flagged when ``xDomainMessageSender`` is consumed but no
-  ``msg.sender == <messenger>`` guard appears in the file.
+  meaningless. Flagged when ``xDomainMessageSender`` is *called* but no
+  ``msg.sender == <messenger>`` guard appears in the file — a ``function`` header
+  declaring it is not a call (see ``_DECL_PREFIX``).
 
 * **Unsafe retryable tickets (Arbitrum).** ``unsafeCreateRetryableTicket`` skips
   the check that the supplied value covers the ticket's submission + redemption
@@ -51,8 +52,18 @@ _L1_COUNTERPART = re.compile(r"(?i)^(?:l1\w*|\w*counterpart\w*)$")
 _ALIAS_HELPER = re.compile(
     r"applyL1ToL2Alias|undoL1ToL2Alias|AddressAliasHelper")
 
+# A ``function`` keyword directly in front of the matched name — i.e. the match is
+# a function *declaration* / definition header, not a call of it. The two
+# call-shaped detectors below carry this as an optional leading group and drop the
+# matches that hold it: a vendored ``ICrossDomainMessenger`` / ``IInbox``
+# interface (which by construction has no bodies, and so can never carry a
+# msg.sender guard) previously self-reported on its own header — the snippet in the
+# finding was literally the declaration (#2604). Written as a group rather than a
+# look-behind so any amount of whitespace (or a newline) after ``function`` counts.
+_DECL_PREFIX = r"(?P<decl>\bfunction\s+)?"
+
 # OP-Stack cross-domain sender read, and the caller guard that must precede it.
-_XDOMAIN_READ = re.compile(r"\bxDomainMessageSender\s*\(")
+_XDOMAIN_READ = re.compile(_DECL_PREFIX + r"\bxDomainMessageSender\s*\(")
 # ``msg.sender == <a messenger>`` or the equivalent ``msg.sender != <messenger>``
 # revert-guard. Both comparison forms are accepted (matching the sibling
 # ``_MSGSENDER_CMP`` above): the ``if (msg.sender != messenger) revert`` custom-
@@ -65,8 +76,11 @@ _XDOMAIN_READ = re.compile(r"\bxDomainMessageSender\s*\(")
 _MESSENGER_GUARD = re.compile(
     r"msg\.sender\s*[=!]=\s*(?:address\s*\(\s*)?[\w.]*(?i:messenger)")
 
-# The explicitly-unsafe Arbitrum retryable-ticket creator.
-_UNSAFE_RETRYABLE = re.compile(r"\bunsafeCreateRetryableTicket\s*\(")
+# The explicitly-unsafe Arbitrum retryable-ticket creator. Declaration-gated the
+# same way: declaring the function in an ``IInbox`` interface is not a *use* of it
+# (#2604).
+_UNSAFE_RETRYABLE = re.compile(
+    _DECL_PREFIX + r"\bunsafeCreateRetryableTicket\s*\(")
 
 # block.number used as a duration / deadline (arithmetic or comparison), not a
 # bare read.
@@ -136,6 +150,8 @@ def find_l2_issues(sources: list[tuple[str, str]]) -> list[L2Issue]:
         # 2. OP-Stack cross-domain sender read without a messenger caller guard.
         if not has_messenger_guard:
             for m in _XDOMAIN_READ.finditer(text):
+                if m.group("decl"):
+                    continue  # a `function xDomainMessageSender(` header, not a call
                 line = _line_of(text, m.start())
                 issues.append(L2Issue(
                     "l2-xdomain-sender-unvalidated", path, line, _snippet(text, m.start()),
@@ -147,6 +163,8 @@ def find_l2_issues(sources: list[tuple[str, str]]) -> list[L2Issue]:
 
         # 3. Arbitrum unsafe retryable-ticket creation.
         for m in _UNSAFE_RETRYABLE.finditer(text):
+            if m.group("decl"):
+                continue  # an interface declaration of the creator, not a call
             line = _line_of(text, m.start())
             issues.append(L2Issue(
                 "l2-retryable-unsafe", path, line, _snippet(text, m.start()),

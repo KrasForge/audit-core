@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import subprocess
 import sys
 
 import pytest
@@ -152,3 +153,31 @@ def test_mcp_tool_returns_metrics():
     result = asyncio.run(detector_benchmark())
     assert result["micro"]["recall"] == 1.0
     assert isinstance(result["shapes"], list)
+
+
+def test_corpus_module_importable_first():
+    # #2777: the harness imported the corpus at module scope while the corpus
+    # imports ``BenchmarkCase`` back from the harness, so importing
+    # ``_benchmark_corpus`` first re-entered a half-built module and raised
+    # ImportError instead of loading the corpus. Import it in a fresh
+    # interpreter, corpus first, and require the labeled cases to load.
+    code = (
+        "import audit_core.phases.p3_automated_triage._benchmark_corpus as m;"
+        "print(len(m.CORPUS))"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    assert int(proc.stdout.strip()) > 0
+
+
+def test_corpus_still_exported_from_harness():
+    # #2777: breaking the cycle must not drop ``CORPUS`` from the harness's
+    # public surface -- it is in ``__all__`` and callers import it from here.
+    from audit_core.phases.p3_automated_triage.detector_benchmark import CORPUS
+
+    assert "CORPUS" in db.__all__
+    assert CORPUS is db.CORPUS
+    assert len(CORPUS) > 0
+    with pytest.raises(AttributeError):
+        _ = db.definitely_not_an_attribute
