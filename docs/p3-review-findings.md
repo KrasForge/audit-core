@@ -3,19 +3,20 @@
 Per-finding detail behind the Phase-3 comprehensive review. Narrative, themes and the
 refuted ledger live in [`docs/reviews/phase-3-review.md`](reviews/phase-3-review.md).
 
-**132 confirmed defects.** The first 77 were adjudicated by a dedicated adversarial verify
-stage instructed to refute (77 of 78 upheld, 1 refuted as a duplicate, with severity
-recalibrated downward across the board). The remainder come from the six areas reviewed
-last and carry single-pass agent evidence; the highest-impact of those were re-verified
-directly and are marked as such. Verifiers executed code rather than reading it:
-detectors were run against real library sources, regexes exercised, and registration
-tables reconciled by script.
+**132 confirmed defects** — 23 high, 61 medium, 48 low. The first 77 were adjudicated by a
+dedicated adversarial verify stage instructed to refute (77 of 78 upheld, 1 refuted as a
+duplicate, with severity recalibrated downward across the board). The remainder come from the
+six areas reviewed last and carry single-pass agent evidence; the highest-impact of those were
+re-verified directly and are marked as such. Verifiers executed code rather than reading it:
+detectors were run against real library sources (OpenZeppelin, Uniswap Permit2 and V4, Circle
+FiatTokenV2, Lido, snarkjs), regexes exercised and timed, and registration tables reconciled by
+script.
 
 Ordered by severity, then discovery order.
 
 ---
 
-### 1. [P3 standard-static-analyzers] `_RE_FUNC_SIG`'s qualifier group `((?:(?:\w+(?:\s*\([^)]*\))?|returns\s*\([^)]*\))\s*)*)` backtracks
+### 1. [P3 standard-static-analyzers] `_RE_FUNC_SIG` backtracks catastrophically on bodyless declarations, hanging Phase 3.1
 
 **File:** `src/audit_core/phases/p3_automated_triage/standard_static_analyzers.py:1420`
 
@@ -43,7 +44,7 @@ Exponential in qualifier length, measured on `{ function f() external virtual <n
 
 ---
 
-### 2. [P3 fiat-shamir-scan] The absorption check requires the calldata identifier to appear literally inside the challenge-deriver body
+### 2. [P3 fiat-shamir-scan] The absorption check requires the calldata identifier to appear literally inside the…
 
 **File:** `src/audit_core/phases/p3_automated_triage/fiat_shamir_scan.py:296`
 
@@ -63,7 +64,7 @@ Reproduced on a reduced-but-faithful snarkjs PlonkVerifier: output was two findi
 
 ---
 
-### 3. [P3 hook-scan] hook_scan is the only non-lexical detector in scan_all._PASSES that never calls _solparse.strip_noncode, so
+### 3. [P3 hook-scan] hook_scan is the only non-lexical detector in scan_all._PASSES that never calls _solparse.strip_noncode
 
 **File:** `src/audit_core/phases/p3_automated_triage/hook_scan.py:111`
 
@@ -108,7 +109,7 @@ in _PASSES but no strip_noncode: ['unicode_scan', 'identifier_scan', 'token_sign
 
 ---
 
-### 4. [P3 governance-scan] `proposal-double-execution` fires on OpenZeppelin Governor v5's `_executeOperations`, because the
+### 4. [P3 governance-scan] `proposal-double-execution` fires on OpenZeppelin Governor v5's `_executeOperations`, because…
 
 **File:** `src/audit_core/phases/p3_automated_triage/governance_scan.py:105`
 
@@ -131,7 +132,7 @@ line 36 is `function _executeOperations(` — a purely internal helper that is u
 
 ---
 
-### 5. [P3 access-scan] `_AUTH_GUARD_RE` is a closed whitelist of `only*` names and misses OpenZeppelin v5 `AccessManaged`'s
+### 5. [P3 access-scan] `_AUTH_GUARD_RE` is a closed whitelist of `only*` names and misses OpenZeppelin v5 `AccessManaged`'s…
 
 **File:** `src/audit_core/phases/p3_automated_triage/access_scan.py:39`
 
@@ -174,7 +175,7 @@ access_scan   _AUTH_GUARD_RE recognises them:                       False False
 
 ---
 
-### 6. [P3 erc2771-scan] `_LENGTH_GUARD_RE` only recognises a numeric-literal calldata bound (`msg.data.length >= 20`), so the
+### 6. [P3 erc2771-scan] `_LENGTH_GUARD_RE` only recognises a numeric-literal calldata bound (`msg.data.length >= 20`)
 
 **File:** `src/audit_core/phases/p3_automated_triage/erc2771_scan.py:56`
 
@@ -207,7 +208,7 @@ A genuinely unguarded override (`assembly { s := shr(96, calldataload(sub(callda
 
 ---
 
-### 7. [P3 permit-scan] `permit2-sigtransfer-nonce-not-consumed` searches only the entry point's own body, so the canonical Uniswap
+### 7. [P3 permit-scan] `permit2-sigtransfer-nonce-not-consumed` searches only the entry point's own body
 
 **File:** `src/audit_core/phases/p3_automated_triage/permit_scan.py:148`
 
@@ -235,7 +236,7 @@ The file DOES consume the nonce — `_permitTransferFrom(...)` calls `_useUnorde
 
 ---
 
-### 8. [P3 nft-scan] `_SAFE_HOOK_RE` treats every `safeTransferFrom(` as an ERC-721 receiver-hook call, so SafeERC20's
+### 8. [P3 nft-scan] `_SAFE_HOOK_RE` treats every `safeTransferFrom(` as an ERC-721 receiver-hook call
 
 **File:** `src/audit_core/phases/p3_automated_triage/nft_scan.py:18`
 
@@ -269,7 +270,7 @@ The same shape without the fee-on-transfer accounting (`token.safeTransferFrom(.
 
 ---
 
-### 9. [P3 checkpoint-scan] `_NONSTRICT_CMP_RE` judges the comparator without looking at which branch it drives, so a correct upper-bound
+### 9. [P3 checkpoint-scan] `_NONSTRICT_CMP_RE` judges the comparator without looking at which branch it drives
 
 **File:** `src/audit_core/phases/p3_automated_triage/checkpoint_scan.py:48`
 
@@ -294,7 +295,7 @@ Two mirrored formulations of the same search, both returning the index of the la
 
 ---
 
-### 10. [P3 checkpoint-scan] Rule 10.8b ("delegation defined but no move-on-transfer hook") fires on OpenZeppelin v5 `Votes.sol`, the
+### 10. [P3 checkpoint-scan] Rule 10.8b ("delegation defined but no move-on-transfer hook") fires on OpenZeppelin v5…
 
 **File:** `src/audit_core/phases/p3_automated_triage/checkpoint_scan.py:218`
 
@@ -319,7 +320,7 @@ OpenZeppelin v5.1.0 `contracts/governance/utils/Votes.sol` fetched verbatim:
 
 ---
 
-### 11. [P3 xerc20-scan] `xerc20-mint-no-rate-limit` checks only the `mint`/`burn` body, so the canonical defi-wonderland xERC20
+### 11. [P3 xerc20-scan] `xerc20-mint-no-rate-limit` checks only the `mint`/`burn` body
 
 **File:** `src/audit_core/phases/p3_automated_triage/xerc20_scan.py:94`
 
@@ -345,7 +346,7 @@ The file contains `_useMinterLimits`, `_useBurnerLimits`, `mintingCurrentLimitOf
 
 ---
 
-### 12. [P3 erc3009-scan] `erc3009-auth-not-consumed` and `erc3009-missing-validity-window` scan only the named entry point's body, so
+### 12. [P3 erc3009-scan] `erc3009-auth-not-consumed` and `erc3009-missing-validity-window` scan only the named entry point's…
 
 **File:** `src/audit_core/phases/p3_automated_triage/erc3009_scan.py:115`
 
@@ -373,7 +374,7 @@ The same repo's `contracts/v2/EIP3009.sol` — which inlines `_requireValidAutho
 
 ---
 
-### 13. [P3 docs] The p3-triage skill (and every doc/command/agent that echoes it) asserts `scan_all` runs every detector on
+### 13. [P3 docs] The p3-triage skill (and every doc/command/agent that echoes it) asserts `scan_all` runs every detector on…
 
 **File:** `.claude/skills/p3-triage/SKILL.md:21`
 
@@ -419,7 +420,7 @@ The same false claim is repeated at: .claude/skills/p3-triage/SKILL.md:21, :27-3
 
 ---
 
-### 14. [P3 vyper-scan] `_gather_vyper_sources` intersects `_SKIP_DIRS` with the **absolute** `p.parts` instead of the repo-relative
+### 14. [P3 vyper-scan] `_gather_vyper_sources` intersects `_SKIP_DIRS` with the **absolute** `p.parts` instead of the…
 
 **File:** `src/audit_core/phases/p3_automated_triage/vyper_scan.py:145`
 
@@ -454,7 +455,7 @@ The repo root passed in is `.../demo/lib/myrepo`; `p.parts` therefore contains `
 
 ---
 
-### 15. [P3 stuck-value-scan] The credited-vs-drained decision is evaluated **per source file** (the `for entry in sources` loop builds a
+### 15. [P3 stuck-value-scan] The credited-vs-drained decision is evaluated **per source file** (the `for entry in sources`…
 
 **File:** `src/audit_core/phases/p3_automated_triage/stuck_value_scan.py:180`
 
@@ -485,7 +486,7 @@ same-file cross-contract: []                <-- A's genuinely undrained sink is 
 
 ---
 
-### 16. [P3 identifier-scan] `find_identifier_issues` runs `_STATE_VAR_RE` and `_FUNC_RE` over the **raw** source — it is the only scanner
+### 16. [P3 identifier-scan] `find_identifier_issues` runs `_STATE_VAR_RE` and `_FUNC_RE` over the **raw** source
 
 **File:** `src/audit_core/phases/p3_automated_triage/identifier_scan.py:194`
 
@@ -516,7 +517,7 @@ The module imports only `line_of` from `._solparse` (line 26); `strip_noncode` i
 
 ---
 
-### 17. [P3 frontend] `_parse_state_vars` skips every line starting with `mapping(`, so no mapping state variable is ever parsed
+### 17. [P3 frontend] `_parse_state_vars` skips every line starting with `mapping(`
 
 **File:** `src/audit_core/frontend.py:294`
 
@@ -551,7 +552,7 @@ Contrast: `reentrancy_pass._state_vars` (src/.../reentrancy_pass.py:121-126) exp
 
 ---
 
-### 18. [P3 custom-pattern-matching] `run_codeql` (and `run_semgrep_category`, `run_slither_custom_detector`, and every `StaticAnalysisRun` built
+### 18. [P3 custom-pattern-matching] `run_codeql` (and `run_semgrep_category`, `run_slither_custom_detector`, and every…
 
 **File:** `src/audit_core/phases/p3_automated_triage/custom_pattern_matching.py:574`
 
@@ -593,7 +594,7 @@ AST sweep of every `StaticAnalysisRun(...)` construction shows the 5 in custom_p
 
 ---
 
-### 19. [P3 test-pure-core-shell] `TestShellOwnsIO::test_scan_repo_reads_from_disk` — the repo's ONLY dedicated guard for the imperative-shell
+### 19. [P3 test-pure-core-shell] `TestShellOwnsIO::test_scan_repo_reads_from_disk`
 
 **File:** `tests/test_pure_core_shell.py:70`
 
@@ -627,7 +628,7 @@ $ PYTHONPATH=. python -m pytest tests/test_pure_core_shell.py -q -p nullshell
 
 ---
 
-### 20. [P3 stuck-value-scan] Nine registered detector modules have a `scan_repo` shell whose body is never executed by any test in the
+### 20. [P3 stuck-value-scan] Nine registered detector modules have a `scan_repo` shell whose body is never executed by any…
 
 **File:** `src/audit_core/phases/p3_automated_triage/stuck_value_scan.py:253`
 
@@ -668,7 +669,7 @@ Direct mutation proof — a pytest plugin replacing `mod.scan_repo` with a funct
 
 ---
 
-### 21. [P3 bytecode-evm-analysis] Six public cross-reference/risk-scoring functions in `bytecode_evm_analysis.py` (L2893-3249) have 142 body
+### 21. [P3 bytecode-evm-analysis] Six public cross-reference/risk-scoring functions in `bytecode_evm_analysis.py`…
 
 **File:** `src/audit_core/phases/p3_automated_triage/bytecode_evm_analysis.py:2893`
 
@@ -698,7 +699,7 @@ $ grep -rn 'find_transient_storage_risks\|score_high_entropy_contracts\|cross_re
 
 ---
 
-### 22. [P3 test-evm-precision] The zero-false-positive floor's coverage bookkeeping (`REQUIRED` ∪ `UNEXERCISED`) accounts for only 33 of
+### 22. [P3 test-evm-precision] The zero-false-positive floor's coverage bookkeeping (`REQUIRED` ∪ `UNEXERCISED`) accounts…
 
 **File:** `tests/test_evm_precision.py:36`
 
@@ -729,7 +730,7 @@ Cross-check with corpus traversal: re-importing every pass module under a fresh 
 
 ---
 
-### 23. [P3 evm-clean] The 25-contract `CLEAN` corpus that drives the zero-false-positive floor is missing most mainstream idiomatic
+### 23. [P3 evm-clean] The 25-contract `CLEAN` corpus that drives the zero-false-positive floor is missing most mainstream…
 
 **File:** `tests/evm_clean.py:58`
 
@@ -780,7 +781,7 @@ Cross-check: 17 `_PASSES` detectors have NEITHER a `_benchmark_corpus` seed NOR 
 
 ---
 
-### 24. [P3 standard-static-analyzers] `_strip_comments` is not string-literal aware, so a `//` inside a Solidity string literal truncates the rest
+### 24. [P3 standard-static-analyzers] `_strip_comments` is not string-literal aware
 
 **File:** `src/audit_core/phases/p3_automated_triage/standard_static_analyzers.py:1462`
 
@@ -803,7 +804,7 @@ So a genuine critical unguarded-external-call on the sibling `withdraw()` is sil
 
 ---
 
-### 25. [P3 standard-static-analyzers] `_RE_STATE_WRITE` matches any assignment including local-variable declarations, so `state_writes` is
+### 25. [P3 standard-static-analyzers] `_RE_STATE_WRITE` matches any assignment including local-variable declarations
 
 **File:** `src/audit_core/phases/p3_automated_triage/standard_static_analyzers.py:1428`
 
@@ -829,7 +830,7 @@ REPRODUCED, both halves.
 
 ---
 
-### 26. [P3 standard-static-analyzers] `_RE_FUNC_SIG` fails to match a function whose modifier takes a nested-paren argument
+### 26. [P3 standard-static-analyzers] `_RE_FUNC_SIG` fails to match a function whose modifier takes a nested-paren argument…
 
 **File:** `src/audit_core/phases/p3_automated_triage/standard_static_analyzers.py:1419`
 
@@ -853,7 +854,7 @@ The contract block itself is still extracted; only the function is lost, so it a
 
 ---
 
-### 27. [P3 fp-classification] 3.2.3 re-applies the blanket (empty-context) static FP rules with no severity gate, dismissing Medium
+### 27. [P3 fp-classification] 3.2.3 re-applies the blanket (empty-context) static FP rules with no severity gate, dismissing…
 
 **File:** `src/audit_core/phases/p3_automated_triage/fp_classification.py:635`
 
@@ -879,7 +880,7 @@ Derated from claimed 'high' to medium: the concrete lost findings are Medium-sev
 
 ---
 
-### 28. [P3 triage-workflow] `_matches_risk_cluster` promotes on a single >3-char token from a risk-cluster description, so ordinary
+### 28. [P3 triage-workflow] `_matches_risk_cluster` promotes on a single >3-char token from a risk-cluster description
 
 **File:** `src/audit_core/phases/p3_automated_triage/triage_workflow.py:410`
 
@@ -908,7 +909,7 @@ Severity kept at medium: the consequence is triage noise / a polluted priority-1
 
 ---
 
-### 29. [P3 triage-output] `run_phase3_synthesis` writes `raw/phase3-synthesis.txt` (never `phase3-synthesis.json`) and has zero
+### 29. [P3 triage-output] `run_phase3_synthesis` writes `raw/phase3-synthesis.txt` (never `phase3-synthesis.json`) and has…
 
 **File:** `src/audit_core/phases/p3_automated_triage/triage_output.py:625`
 
@@ -936,7 +937,7 @@ Read cli.py:5033-5049 — the reader degrades gracefully (`if syn_path.exists()`
 
 ---
 
-### 30. [P3 process-defect-scan] The `*/` branch of `_natspec_block_above` never stops at a blank or non-comment line, so it absorbs arbitrary
+### 30. [P3 process-defect-scan] The `*/` branch of `_natspec_block_above` never stops at a blank or non-comment line
 
 **File:** `src/audit_core/phases/p3_automated_triage/process_defect_scan.py:201`
 
@@ -976,7 +977,7 @@ Severity re-derived down from the claimed "high" to medium: process_defect_scan 
 
 ---
 
-### 31. [P3 token-assumptions] `_TOKEN_OP_RE`'s `\btransfer\s*\(` also matches the 1-arg native-ETH send `payable(x).transfer(amount)`, so
+### 31. [P3 token-assumptions] `_TOKEN_OP_RE`'s `\btransfer\s*\(` also matches the 1-arg native-ETH send…
 
 **File:** `src/audit_core/phases/p3_automated_triage/token_assumptions.py:45`
 
@@ -1017,7 +1018,7 @@ Severity held at medium: it is a genuine breach of the repo's stated zero-FP flo
 
 ---
 
-### 32. [P3 custom-pattern-matching] None of the three tool wrappers here populate `StaticAnalysisRun.returnCode`/`status`/`error`, so a tool that
+### 32. [P3 custom-pattern-matching] None of the three tool wrappers here populate…
 
 **File:** `src/audit_core/phases/p3_automated_triage/custom_pattern_matching.py:593`
 
@@ -1051,7 +1052,7 @@ Severity medium, not high: in a normal pipeline `standard_static_analyzers` also
 
 ---
 
-### 33. [P3 spec-conformance-scan] The `natspec-access-contradiction` loop matches `function <name>(` against the RAW line instead of the
+### 33. [P3 spec-conformance-scan] The `natspec-access-contradiction` loop matches `function <name>(` against the RAW line…
 
 **File:** `src/audit_core/phases/p3_automated_triage/spec_conformance_scan.py:250`
 
@@ -1093,7 +1094,7 @@ Severity medium (kept): spec_conformance_scan is outside `_PASSES` so the zero-F
 
 ---
 
-### 34. [P3 token-assumptions] The `fee-on-transfer` shape keys on the literal substring `"transferFrom("`, which never matches
+### 34. [P3 token-assumptions] The `fee-on-transfer` shape keys on the literal substring `"transferFrom("`
 
 **File:** `src/audit_core/phases/p3_automated_triage/token_assumptions.py:213`
 
@@ -1133,7 +1134,7 @@ Severity medium (kept): a documented-scope miss on the dominant real-world spell
 
 ---
 
-### 35. [P3 reentrancy-pass] `_makes_external_call` consults ONLY the call graph when `facts` is supplied, while
+### 35. [P3 reentrancy-pass] `_makes_external_call` consults ONLY the call graph when `facts` is supplied, while…
 
 **File:** `src/audit_core/phases/p3_automated_triage/reentrancy_pass.py:205`
 
@@ -1153,7 +1154,7 @@ Read lines 202-206 (`if facts is not None: return _short(func.name) in facts.ext
 
 ---
 
-### 36. [P3 reentrancy-pass] `_write_re`'s assignment alternative allows only ONE `[...]` index before the write operator, so a nested
+### 36. [P3 reentrancy-pass] `_write_re`'s assignment alternative allows only ONE `[...]` index before the write operator
 
 **File:** `src/audit_core/phases/p3_automated_triage/reentrancy_pass.py:224`
 
@@ -1173,7 +1174,7 @@ Regex level: `python -c "import re; from ...reentrancy_pass import _write_re; ..
 
 ---
 
-### 37. [P3 l2-scan] `_XDOMAIN_READ` matches a function DECLARATION as well as a call, so a bare `ICrossDomainMessenger` interface
+### 37. [P3 l2-scan] `_XDOMAIN_READ` matches a function DECLARATION as well as a call
 
 **File:** `src/audit_core/phases/p3_automated_triage/l2_scan.py:138`
 
@@ -1193,7 +1194,7 @@ Ran `find_l2_issues([('ICrossDomainMessenger.sol', IFACE)])` on exactly the 3-li
 
 ---
 
-### 38. [P3 intent-scan] `_REPLAY_BIND_RE` does not recognise two of the four bindings the docstring and the emitted rationale
+### 38. [P3 intent-scan] `_REPLAY_BIND_RE` does not recognise two of the four bindings the docstring and the emitted…
 
 **File:** `src/audit_core/phases/p3_automated_triage/intent_scan.py:66`
 
@@ -1213,7 +1214,7 @@ Ran `find_intent_issues` on exactly that settler: `unbound-settlement-oracle 11 
 
 ---
 
-### 39. [P3 correlation-rules] `_files_of` reads only file/files/contract/contracts/location/path — keys the canonical threat-model.json
+### 39. [P3 correlation-rules] `_files_of` reads only file/files/contract/contracts/location/path
 
 **File:** `src/audit_core/phases/p3_automated_triage/correlation_rules.py:85`
 
@@ -1231,7 +1232,7 @@ Read models.py:1922-1943: RiskCluster = (name, description, risks, relatedBounda
 
 ---
 
-### 40. [P3 cross-referencing] `is_zero_coverage` does a raw `in` membership test on zeroCoverage entries, so a dict-shaped entry — the
+### 40. [P3 cross-referencing] `is_zero_coverage` does a raw `in` membership test on zeroCoverage entries
 
 **File:** `src/audit_core/phases/p3_automated_triage/cross_referencing.py:383`
 
@@ -1249,7 +1250,7 @@ Ran: `X.run_cross_referencing({'confirmedLeads':[], 'suspicious':[{'detector':'x
 
 ---
 
-### 41. [P3 cross-referencing] `match_invariant` matches invariant `related[]` entries by raw substring with no minimum length
+### 41. [P3 cross-referencing] `match_invariant` matches invariant `related[]` entries by raw substring with no minimum…
 
 **File:** `src/audit_core/phases/p3_automated_triage/cross_referencing.py:495`
 
@@ -1267,7 +1268,7 @@ Read cross_referencing.py:492-495: `for rel in related: if rel and str(rel).lowe
 
 ---
 
-### 42. [P3 safe-module-scan] `_unconditional_revert` treats any statement-initial top-level `revert(...)` as unconditional, so the
+### 42. [P3 safe-module-scan] `_unconditional_revert` treats any statement-initial top-level `revert(...)` as unconditional
 
 **File:** `src/audit_core/phases/p3_automated_triage/safe_module_scan.py:178`
 
@@ -1285,7 +1286,7 @@ Read safe_module_scan.py:149-189. `stmt_start` is reset after every depth-1 `;` 
 
 ---
 
-### 43. [P3 aa-scan] The `paymaster-drain` check keys on the exact name `validatePaymasterUserOp`, which in the canonical
+### 43. [P3 aa-scan] The `paymaster-drain` check keys on the exact name `validatePaymasterUserOp`
 
 **File:** `src/audit_core/phases/p3_automated_triage/aa_scan.py:149`
 
@@ -1303,7 +1304,7 @@ Read aa_scan.py:149-155 — `if name == "validatePaymasterUserOp" and not _SPONS
 
 ---
 
-### 44. [P3 eip7702-scan] `_STATE_VAR_RE` is anchored with `^\s*` under `re.MULTILINE` over the whole file, so it matches struct
+### 44. [P3 eip7702-scan] `_STATE_VAR_RE` is anchored with `^\s*` under `re.MULTILINE` over the whole file
 
 **File:** `src/audit_core/phases/p3_automated_triage/eip7702_scan.py:70`
 
@@ -1321,7 +1322,7 @@ Read eip7702_scan.py:70-73 and :165-174 — the regex is applied to the whole st
 
 ---
 
-### 45. [P3 modular-account-scan] The same `^\s*`-anchored `_STATE_VAR_RE` copy matches struct members and function locals, so
+### 45. [P3 modular-account-scan] The same `^\s*`-anchored `_STATE_VAR_RE` copy matches struct members and function locals
 
 **File:** `src/audit_core/phases/p3_automated_triage/modular_account_scan.py:73`
 
@@ -1339,7 +1340,7 @@ Read modular_account_scan.py:73-76 and :162-173 — identical regex to eip7702_s
 
 ---
 
-### 46. [P3 viz-arch-extraction] The Soroban/Rust branch of run_viz_arch_extraction is unreachable: routing reads fingerprint["framework"]
+### 46. [P3 viz-arch-extraction] The Soroban/Rust branch of run_viz_arch_extraction is unreachable: routing reads…
 
 **File:** `src/audit_core/phases/p3_automated_triage/viz_arch_extraction.py:335`
 
@@ -1366,7 +1367,7 @@ Severity downgraded from high to medium: run_viz_arch_extraction carries existin
 
 ---
 
-### 47. [P3 coverage-analysis] The Soroban (and the hardhat-first) branch of run_coverage_analysis is unreachable: framework is read from
+### 47. [P3 coverage-analysis] The Soroban (and the hardhat-first) branch of run_coverage_analysis is unreachable: framework…
 
 **File:** `src/audit_core/phases/p3_automated_triage/coverage_analysis.py:912`
 
@@ -1391,7 +1392,7 @@ Partial mitigation noted: the CLI has `--fingerprint <path>`, so a hand-written 
 
 ---
 
-### 48. [P3 bytecode-evm-analysis] dispatcher-payable-branch reports 100% of a contract's functions as payable whenever the contract has NO
+### 48. [P3 bytecode-evm-analysis] dispatcher-payable-branch reports 100% of a contract's functions as payable whenever the…
 
 **File:** `src/audit_core/phases/p3_automated_triage/bytecode_evm_analysis.py:1641`
 
@@ -1418,7 +1419,7 @@ Not pinned by an intended test: tests/test_bytecode_evm_analysis.py:877-895 exer
 
 ---
 
-### 49. [P3 bytecode-evm-analysis] _has_callvalue_guard scans a fixed 48-byte raw window from the branch target without stopping at the block
+### 49. [P3 bytecode-evm-analysis] _has_callvalue_guard scans a fixed 48-byte raw window from the branch target without…
 
 **File:** `src/audit_core/phases/p3_automated_triage/bytecode_evm_analysis.py:1583`
 
@@ -1446,7 +1447,7 @@ Same line-1583 window is the shared root cause of the line-1641 false positive, 
 
 ---
 
-### 50. [P3 lowlevel-scan] `_receiver` collapses a member-access receiver to its last identifier, so `payable(msg.sender).call` /
+### 50. [P3 lowlevel-scan] `_receiver` collapses a member-access receiver to its last identifier
 
 **File:** `src/audit_core/phases/p3_automated_triage/lowlevel_scan.py:170`
 
@@ -1473,7 +1474,7 @@ function refundTo(address sender) external {
 
 ---
 
-### 51. [P3 ethvalue-scan] `_PAYABLE_FN_RE` matches a bodiless `function … external payable;` declaration, so every interface / abstract
+### 51. [P3 ethvalue-scan] `_PAYABLE_FN_RE` matches a bodiless `function … external payable;` declaration
 
 **File:** `src/audit_core/phases/p3_automated_triage/ethvalue_scan.py:20`
 
@@ -1492,7 +1493,7 @@ function refundTo(address sender) external {
 
 ---
 
-### 52. [P3 lowlevel-scan] `_ACCESS_CTRL_BODY_RE` enumerates only `require(msg.sender ==` and `msg.sender == owner`, so the modern
+### 52. [P3 lowlevel-scan] `_ACCESS_CTRL_BODY_RE` enumerates only `require(msg.sender ==` and `msg.sender == owner`
 
 **File:** `src/audit_core/phases/p3_automated_triage/lowlevel_scan.py:71`
 
@@ -1519,7 +1520,7 @@ The custom-error and reversed-operand forms are indistinguishable from the fully
 
 ---
 
-### 53. [P3 encoding-scan] `extcodesize-eoa-check` fires on any occurrence of `.code.length` / `isContract(` / `extcodesize(` with no
+### 53. [P3 encoding-scan] `extcodesize-eoa-check` fires on any occurrence of `.code.length` / `isContract(` / `extcodesize(`…
 
 **File:** `src/audit_core/phases/p3_automated_triage/encoding_scan.py:399`
 
@@ -1546,7 +1547,7 @@ The emitted rationale ("code size / isContract used to block contracts; a caller
 
 ---
 
-### 54. [P3 lowlevel-scan] The `unchecked-call` pass looks for the capturing assignment only on the physical line of the `.call`, so a
+### 54. [P3 lowlevel-scan] The `unchecked-call` pass looks for the capturing assignment only on the physical line of the…
 
 **File:** `src/audit_core/phases/p3_automated_triage/lowlevel_scan.py:248`
 
@@ -1575,7 +1576,7 @@ Also reproduced inside a realistic escrow contract (`unchecked-call medium 12` f
 
 ---
 
-### 55. [P3 encoding-scan] `_dynamic_arg` treats any argument containing `[` as dynamic, so array/mapping *indexing* (a fixed-width
+### 55. [P3 encoding-scan] `_dynamic_arg` treats any argument containing `[` as dynamic
 
 **File:** `src/audit_core/phases/p3_automated_triage/encoding_scan.py:177`
 
@@ -1604,7 +1605,7 @@ keccak256(abi.encodePacked(_accounts, _amounts))         # WHOLE arrays — the 
 
 ---
 
-### 56. [P3 slippage-scan] `_rhs_is_spot` iterates an unordered `set()` while mutating a shared `seen` set before recursing, so
+### 56. [P3 slippage-scan] `_rhs_is_spot` iterates an unordered `set()` while mutating a shared `seen` set before recursing
 
 **File:** `src/audit_core/phases/p3_automated_triage/slippage_scan.py:275`
 
@@ -1632,7 +1633,7 @@ and twelve default-seed processes gave `001000010011`. Mechanism, read at 275-28
 
 ---
 
-### 57. [P3 oracle-guard-scan] `_BOUND_TOKENS` is case-sensitive and `\b`-anchored, so a contract that *does* implement the min/max
+### 57. [P3 oracle-guard-scan] `_BOUND_TOKENS` is case-sensitive and `\b`-anchored
 
 **File:** `src/audit_core/phases/p3_automated_triage/oracle_guard_scan.py:34`
 
@@ -1658,7 +1659,7 @@ min_answer/max_answer -> []
 
 ---
 
-### 58. [P3 oracle-scan] `_PYTH_READ_RE` matches any bare `getPrice(` call, so a function that calls the contract's own already-safe
+### 58. [P3 oracle-scan] `_PYTH_READ_RE` matches any bare `getPrice(` call
 
 **File:** `src/audit_core/phases/p3_automated_triage/oracle_scan.py:223`
 
@@ -1690,7 +1691,7 @@ The genuinely-safe `getPrice` at line 4 is correctly silent (it has `.conf` and 
 
 ---
 
-### 59. [P3 oracle-scan] `_TRUST_ASSIGN_RE`'s unanchored `dataFeedId\s*=` / `dapiName\s*=` / `proxy\s*=` alternatives match an
+### 59. [P3 oracle-scan] `_TRUST_ASSIGN_RE`'s unanchored `dataFeedId\s*=` / `dapiName\s*=` / `proxy\s*=` alternatives match…
 
 **File:** `src/audit_core/phases/p3_automated_triage/oracle_scan.py:381`
 
@@ -1726,7 +1727,7 @@ The emitted rationale claims "anyone can point the feed at an attacker-controlle
 
 ---
 
-### 60. [P3 vault-scan] `preview-rounding` is gated on a literal `"/" in body`, so the two idiomatic ways of writing the exact bug it
+### 60. [P3 vault-scan] `preview-rounding` is gated on a literal `"/" in body`
 
 **File:** `src/audit_core/phases/p3_automated_triage/vault_scan.py:121`
 
@@ -1750,7 +1751,7 @@ Only the hand-written raw division trips the gate, yet `_ROUND_UP_RE` (line 50-5
 
 ---
 
-### 61. [P3 proxy-scan] `_STATE_VAR_RE` is only line-anchored and never excludes function bodies or struct definitions, so
+### 61. [P3 proxy-scan] `_STATE_VAR_RE` is only line-anchored and never excludes function bodies or struct definitions
 
 **File:** `src/audit_core/phases/p3_automated_triage/proxy_scan.py:33`
 
@@ -1787,7 +1788,7 @@ erc7201: [('missing-storage-gap', 2, '[proxy-safety] upgradeable contract with s
 
 ---
 
-### 62. [P3 validation-scan] `missing-zero-address-check` never checks that the address argument is actually stored, although its
+### 62. [P3 validation-scan] `missing-zero-address-check` never checks that the address argument is actually stored, although…
 
 **File:** `src/audit_core/phases/p3_automated_triage/validation_scan.py:156`
 
@@ -1822,7 +1823,7 @@ $ python - <<'PY'
 
 ---
 
-### 63. [P3 access-scan] `_INIT_NAME_RE = r"^(?:initialize|initialise|__?init)"` requires at least one leading underscore before
+### 63. [P3 access-scan] `_INIT_NAME_RE = r"^(?:initialize|initialise|__?init)"` requires at least one leading underscore…
 
 **File:** `src/audit_core/phases/p3_automated_triage/access_scan.py:17`
 
@@ -1853,7 +1854,7 @@ None
 
 ---
 
-### 64. [P3 pause-coverage-scan] `_chain_privileged` requires every value-moving function in the call chain to carry its own access check, so
+### 64. [P3 pause-coverage-scan] `_chain_privileged` requires every value-moving function in the call chain to carry its own…
 
 **File:** `src/audit_core/phases/p3_automated_triage/pause_coverage_scan.py:181`
 
@@ -1880,7 +1881,7 @@ inline admin path     : []      # same code, transfer inlined into adminWithdraw
 
 ---
 
-### 65. [P3 permit-scan] `permit2-allowance-expiration-ignored` requires the word `expiration` inside the `permit` body, so canonical
+### 65. [P3 permit-scan] `permit2-allowance-expiration-ignored` requires the word `expiration` inside the `permit` body
 
 **File:** `src/audit_core/phases/p3_automated_triage/permit_scan.py:170`
 
@@ -1906,7 +1907,7 @@ Both bodies are `if (block.timestamp > …sigDeadline) revert …; signature.ver
 
 ---
 
-### 66. [P3 nft-scan] `erc1155-length-mismatch` demands the `ids`/`values` length-equality check inside the same function, so all
+### 66. [P3 nft-scan] `erc1155-length-mismatch` demands the `ids`/`values` length-equality check inside the same function
 
 **File:** `src/audit_core/phases/p3_automated_triage/nft_scan.py:142`
 
@@ -1934,7 +1935,7 @@ OpenZeppelin v5.1.0 `contracts/token/ERC1155/ERC1155.sol` fetched verbatim:
 
 ---
 
-### 67. [P3 docs] All three p3 subphase skills instruct the agent to call `scan_all` after `set_phase("p3-scan:<group>")`, but
+### 67. [P3 docs] All three p3 subphase skills instruct the agent to call `scan_all` after `set_phase("p3-scan:<group>")`…
 
 **File:** `.claude/skills/p3-triage-erc/SKILL.md:13`
 
@@ -1966,7 +1967,7 @@ docs/mcp-reference.md:56-57 states the correct rule ("`scan_all` lives in `p3`, 
 
 ---
 
-### 68. [P3 docs] The `p3-scan:*` sub-group labels in docs/cli-reference.md's detector section disagree with the live MCP
+### 68. [P3 docs] The `p3-scan:*` sub-group labels in docs/cli-reference.md's detector section disagree with the live MCP…
 
 **File:** `docs/cli-reference.md:409`
 
@@ -2000,7 +2001,7 @@ l2_scan visible under p3-scan:crypto? False
 
 ---
 
-### 69. [P3 docs] docs/mcp-reference.md lists `taint_scan` in the `p3` orchestration table — the set the same page says stays
+### 69. [P3 docs] docs/mcp-reference.md lists `taint_scan` in the `p3` orchestration table
 
 **File:** `docs/mcp-reference.md:219`
 
@@ -2037,7 +2038,7 @@ and the page's own sub-counts do not sum: 35+12+7+11 = 65, not the 63 stated at 
 
 ---
 
-### 70. [P3 docs] The "Standalone (not in `scan_all`)" row in the Phase-3 table lists only 4 of the 6 detectors that `scan_all`
+### 70. [P3 docs] The "Standalone (not in `scan_all`)" row in the Phase-3 table lists only 4 of the 6 detectors that…
 
 **File:** `docs/phases.md:264`
 
@@ -2064,7 +2065,7 @@ $ grep -n "spec_conformance\|spec-conformance\|taint" docs/phases.md
 
 ---
 
-### 71. [P3 arithmetic-scan] `_operand_width` resolves widths only from integer declarations and inline integer casts, so operands of
+### 71. [P3 arithmetic-scan] `_operand_width` resolves widths only from integer declarations and inline integer casts
 
 **File:** `src/audit_core/phases/p3_automated_triage/arithmetic_scan.py:72`
 
@@ -2097,7 +2098,7 @@ Control (the detector is otherwise correct): a widening `uint256(x)` on a `uint1
 
 ---
 
-### 72. [P3 pragma-scan] The SOL-2023-1 trigger pattern `\.selector\b[^;\n{}]*\b\w+\s*\(` matches *any* call-shaped token later in the
+### 72. [P3 pragma-scan] The SOL-2023-1 trigger pattern `\.selector\b[^;\n{}]*\b\w+\s*\(` matches *any* call-shaped token…
 
 **File:** `src/audit_core/phases/p3_automated_triage/pragma_scan.py:191`
 
@@ -2134,7 +2135,7 @@ False | bytes4 s = IERC20.approve.selector;
 
 ---
 
-### 73. [P3 pragma-scan] `_is_floating` recognises only `^` and an unbounded `>`/`>=`; a tilde range (`pragma solidity ~0.8.0;`) is
+### 73. [P3 pragma-scan] `_is_floating` recognises only `^` and an unbounded `>`/`>=`; a tilde range (`pragma solidity…
 
 **File:** `src/audit_core/phases/p3_automated_triage/pragma_scan.py:45`
 
@@ -2162,7 +2163,7 @@ Inconsistency inside the repo: `vyper_scan._FLOATING_RE = re.compile(r"[\^~<>*]|
 
 ---
 
-### 74. [P3 array-length-scan] `_LENGTH_CHECK_RE` matches any `.length ==` / `.length !=` comparison, not the two-array length-equality
+### 74. [P3 array-length-scan] `_LENGTH_CHECK_RE` matches any `.length ==` / `.length !=` comparison, not the two-array…
 
 **File:** `src/audit_core/phases/p3_automated_triage/array_length_scan.py:47`
 
@@ -2192,7 +2193,7 @@ $ python -c "print(L._LENGTH_CHECK_RE.search('if (to.length == 0) revert EmptyAr
 
 ---
 
-### 75. [P3 stuck-value-scan] The declaration-anchoring regex requires `<name>\s*;`, so it never matches a state variable declared with an
+### 75. [P3 stuck-value-scan] The declaration-anchoring regex requires `<name>\s*;`
 
 **File:** `src/audit_core/phases/p3_automated_triage/stuck_value_scan.py:204`
 
@@ -2223,7 +2224,7 @@ actual decl line: 4
 
 ---
 
-### 76. [P3 models] `StaticAnalysisFinding.severity` declares a Title-case canonical vocabulary
+### 76. [P3 models] `StaticAnalysisFinding.severity` declares a Title-case canonical vocabulary…
 
 **File:** `src/audit_core/models.py:2213`
 
@@ -2256,7 +2257,7 @@ And on a real scan of a temp repo (scan_all.scan_repo -> fold_into_static_analys
 
 ---
 
-### 77. [P3 conservation-scan] `conservation_scan` treats any `++`/`+=` on any state variable as a value credit (`_MINT_RE`
+### 77. [P3 conservation-scan] `conservation_scan` treats any `++`/`+=` on any state variable as a value credit (`_MINT_RE`…
 
 **File:** `src/audit_core/phases/p3_automated_triage/conservation_scan.py:48`
 
@@ -2294,7 +2295,7 @@ FP: high asset-conservation 17 [DASP-Value Conservation] Registry.propose: credi
 
 ---
 
-### 78. [P3 render] `_render_static_analysis` and `_render_triage` crash with a `TypeError` on a null list field, which
+### 78. [P3 render] `_render_static_analysis` and `_render_triage` crash with a `TypeError` on a null list field
 
 **File:** `src/audit_core/render.py:1484`
 
@@ -2333,7 +2334,7 @@ Also crashes: {'runs':[{'tool':'x','findings':None}]} -> TypeError; {'runs':[Non
 
 ---
 
-### 79. [P3 render] The Phase-3 renderers drop `StaticAnalysis.degraded`, `StaticAnalysisRun.status`/`error`, and
+### 79. [P3 render] The Phase-3 renderers drop `StaticAnalysis.degraded`, `StaticAnalysisRun.status`/`error`, and…
 
 **File:** `src/audit_core/render.py:1480`
 
@@ -2368,7 +2369,7 @@ No mention of degraded / error / returnCode anywhere. The repo's own convention 
 
 ---
 
-### 80. [P3 validate] `_check_invariants` has no Phase-3 rules at all: `static-analysis.json` / `triage.json` get only the
+### 80. [P3 validate] `_check_invariants` has no Phase-3 rules at all: `static-analysis.json` / `triage.json` get only the…
 
 **File:** `src/audit_core/validate.py:245`
 
@@ -2399,7 +2400,7 @@ Reading validate.py:150-243 confirms the invariant set covers p2 threat-model, p
 
 ---
 
-### 81. [P3 aa-scan] 55 of the ~60 Phase-3 detector value objects define a `to_dict()` that is executed by no test and called from
+### 81. [P3 aa-scan] 55 of the ~60 Phase-3 detector value objects define a `to_dict()` that is executed by no test and called…
 
 **File:** `src/audit_core/phases/p3_automated_triage/aa_scan.py:114`
 
@@ -2423,7 +2424,7 @@ The five that ARE covered are exactly the ones with a `test_issue_to_dict_shape`
 
 ---
 
-### 82. [P3 test-triage-workflow] `test_category_empty_for_unknown_detector` asserts nothing about the category it is named for: the actual
+### 82. [P3 test-triage-workflow] `test_category_empty_for_unknown_detector` asserts nothing about the category it is named…
 
 **File:** `tests/test_triage_workflow.py:853`
 
@@ -2450,7 +2451,7 @@ tests/test_triage_workflow.py:859-862:
 
 ---
 
-### 83. [P3 known-exploit-matcher] `prioritize_exploit_matches` — the public ranking function for known-exploit matches — has all 18 of its body
+### 83. [P3 known-exploit-matcher] `prioritize_exploit_matches` — the public ranking function for known-exploit matches — has…
 
 **File:** `src/audit_core/phases/p3_automated_triage/known_exploit_matcher.py:339`
 
@@ -2474,7 +2475,7 @@ $ name-scan of every file under tests/ -> known_exploit_matcher.py UNREFERENCED-
 
 ---
 
-### 84. [P3 cross-referencing] `cross_ref_custody_with_triage` has all 16 of its body statements missed by the full suite and appears in no
+### 84. [P3 cross-referencing] `cross_ref_custody_with_triage` has all 16 of its body statements missed by the full suite and…
 
 **File:** `src/audit_core/phases/p3_automated_triage/cross_referencing.py:1166`
 
@@ -2498,7 +2499,7 @@ $ name-scan of tests/ -> cross_referencing.py UNREFERENCED-IN-TESTS: ['cross_ref
 
 ---
 
-### 85. [P3 standard-static-analyzers] `_parse_functions` classifies visibility/mutability with raw substring tests on the qualifier tail, so
+### 85. [P3 standard-static-analyzers] `_parse_functions` classifies visibility/mutability with raw substring tests on the…
 
 **File:** `src/audit_core/phases/p3_automated_triage/standard_static_analyzers.py:1512`
 
@@ -2524,7 +2525,7 @@ So a textbook unguarded external call with a state write becomes invisible. Seve
 
 ---
 
-### 86. [P3 standard-static-analyzers] `_in_scope_rs_files` excludes test/build paths with substring matching (`"test/" in rel`), silently dropping
+### 86. [P3 standard-static-analyzers] `_in_scope_rs_files` excludes test/build paths with substring matching (`"test/" in…
 
 **File:** `src/audit_core/phases/p3_automated_triage/standard_static_analyzers.py:192`
 
@@ -2544,7 +2545,7 @@ REPRODUCED. Line 192: `if any(seg in rel for seg in ("target/", "test/", "tests/
 
 ---
 
-### 87. [P3 standard-static-analyzers] `run_aderyn` reads the report with a bare `out_file.read_text()` (no `errors=`/`encoding=`), so a decode
+### 87. [P3 standard-static-analyzers] `run_aderyn` reads the report with a bare `out_file.read_text()` (no…
 
 **File:** `src/audit_core/phases/p3_automated_triage/standard_static_analyzers.py:423`
 
@@ -2567,7 +2568,7 @@ Consequence confirmed by reading callers: `run_standard_static_analyzers` calls 
 
 ---
 
-### 88. [P3 standard-static-analyzers] A multi-target runner that had zero targets records a `StaticAnalysisRun` with `status="ok"` (because
+### 88. [P3 standard-static-analyzers] A multi-target runner that had zero targets records a `StaticAnalysisRun` with…
 
 **File:** `src/audit_core/phases/p3_automated_triage/standard_static_analyzers.py:265`
 
@@ -2593,7 +2594,7 @@ So `degraded = not any(r.status != "error" …)` (line 2342) is False although n
 
 ---
 
-### 89. [P3 standard-static-analyzers] `_parse_pyrometer_text` drops the description of a finding on the last line of the buffer: `raw.find("\n"
+### 89. [P3 standard-static-analyzers] `_parse_pyrometer_text` drops the description of a finding on the last line of the…
 
 **File:** `src/audit_core/phases/p3_automated_triage/standard_static_analyzers.py:928`
 
@@ -2616,7 +2617,7 @@ The finding is still emitted, only its description degrades to the placeholder, 
 
 ---
 
-### 90. [P3 fp-classification] `extract_context` derives `is_soroban` from `fingerprint["framework"]` — the exact dead-key bug already fixed
+### 90. [P3 fp-classification] `extract_context` derives `is_soroban` from `fingerprint["framework"]`
 
 **File:** `src/audit_core/phases/p3_automated_triage/fp_classification.py:217`
 
@@ -2642,7 +2643,7 @@ NUANCE (why I derated severity to low, and why 'wholly unreachable' is slightly 
 
 ---
 
-### 91. [P3 triage-workflow] The in-scope confidence boost reads `fingerprint["sourceFiles"]`, a key no producer writes (the in-scope list
+### 91. [P3 triage-workflow] The in-scope confidence boost reads `fingerprint["sourceFiles"]`, a key no producer writes (the…
 
 **File:** `src/audit_core/phases/p3_automated_triage/triage_workflow.py:672`
 
@@ -2667,7 +2668,7 @@ DERATED from claimed medium to low: I grepped every consumer of `.confidence` / 
 
 ---
 
-### 92. [P3 fp-classification] `_has_loop_bounds` reads `lifecycle` off fingerprint.json (it is an AttackSurface field) and looks for a
+### 92. [P3 fp-classification] `_has_loop_bounds` reads `lifecycle` off fingerprint.json (it is an AttackSurface field) and…
 
 **File:** `src/audit_core/phases/p3_automated_triage/fp_classification.py:169`
 
@@ -2693,7 +2694,7 @@ Not pinned as intended: tests/test_fp_classification.py:804 only asserts `"has_l
 
 ---
 
-### 93. [P3 fp-classification] The "initializer findings in non-upgradeable contracts" branch is unreachable — `_is_upgrade_detector`
+### 93. [P3 fp-classification] The "initializer findings in non-upgradeable contracts" branch is unreachable
 
 **File:** `src/audit_core/phases/p3_automated_triage/fp_classification.py:339`
 
@@ -2719,7 +2720,7 @@ Severity low: purely a dead reason string — the finding is dismissed either wa
 
 ---
 
-### 94. [P3 fp-classification] `_is_l2_target` raises AttributeError on a `chains` dict entry with a missing or null `name` — the
+### 94. [P3 fp-classification] `_is_l2_target` raises AttributeError on a `chains` dict entry with a missing or null `name`
 
 **File:** `src/audit_core/phases/p3_automated_triage/fp_classification.py:185`
 
@@ -2744,7 +2745,7 @@ Severity low (I derated the reachability, not the mechanism): `Fingerprint.chain
 
 ---
 
-### 95. [P3 fp-classification] `_has_transient_storage` and `_is_l2_target` read `chainChecks` off fingerprint.json (it is an Environment
+### 95. [P3 fp-classification] `_has_transient_storage` and `_is_l2_target` read `chainChecks` off fingerprint.json (it is an…
 
 **File:** `src/audit_core/phases/p3_automated_triage/fp_classification.py:154`
 
@@ -2772,7 +2773,7 @@ Severity low: both helpers still work via their fallbacks (unusualPatterns text 
 
 ---
 
-### 96. [P3 custom-pattern-matching] `parse_sarif` guards only `json.JSONDecodeError`/`TypeError` from `json.loads` and then assumes every level
+### 96. [P3 custom-pattern-matching] `parse_sarif` guards only `json.JSONDecodeError`/`TypeError` from `json.loads` and then…
 
 **File:** `src/audit_core/phases/p3_automated_triage/custom_pattern_matching.py:85`
 
@@ -2807,7 +2808,7 @@ Severity downgraded to low (claim already said low; I concur, and I additionally
 
 ---
 
-### 97. [P3 spec-conformance-scan] `_SPEC_MARKER_RE` requires a `//` prefix, so `spec-todo-marker` misses every requirement-bearing marker
+### 97. [P3 spec-conformance-scan] `_SPEC_MARKER_RE` requires a `//` prefix, so `spec-todo-marker` misses every…
 
 **File:** `src/audit_core/phases/p3_automated_triage/spec_conformance_scan.py:112`
 
@@ -2836,7 +2837,7 @@ Severity low (concur with claim): spec_conformance_scan is outside `_PASSES`, th
 
 ---
 
-### 98. [P3 scan-all] The `_PASSES` exclusion NOTE lists 4 of the 7 modules actually pinned as intentional exclusions and points at
+### 98. [P3 scan-all] The `_PASSES` exclusion NOTE lists 4 of the 7 modules actually pinned as intentional exclusions and…
 
 **File:** `src/audit_core/phases/p3_automated_triage/scan_all.py:103`
 
@@ -2866,7 +2867,7 @@ Severity low (concur): pure documentation drift with no runtime effect — the t
 
 ---
 
-### 99. [P3 conservation-scan] `contract.state_vars` from the frontend never contains mapping variables, so a debit written to a mapping is
+### 99. [P3 conservation-scan] `contract.state_vars` from the frontend never contains mapping variables
 
 **File:** `src/audit_core/phases/p3_automated_triage/conservation_scan.py:44`
 
@@ -2886,7 +2887,7 @@ Ran `find_conservation_issues` over every entry of `tests/evm_clean.py::CLEAN`: 
 
 ---
 
-### 100. [P3 effect-scan] Same mapping blind spot: because `contract.state_vars` omits mappings, the flagship CEI violation
+### 100. [P3 effect-scan] Same mapping blind spot: because `contract.state_vars` omits mappings, the flagship CEI violation…
 
 **File:** `src/audit_core/phases/p3_automated_triage/effect_scan.py:44`
 
@@ -2906,7 +2907,7 @@ Ran a contract A with BOTH shapes side by side: `withdraw` (mapping debit after 
 
 ---
 
-### 101. [P3 taint] `_param_list` uses `_last_identifier(decl)` as the parameter name, so an UNNAMED parameter gets its type
+### 101. [P3 taint] `_param_list` uses `_last_identifier(decl)` as the parameter name
 
 **File:** `src/audit_core/phases/p3_automated_triage/taint.py:224`
 
@@ -2926,7 +2927,7 @@ Reproduced exactly: `parse_functions(src,'C.sol')[0].params` -> `[('address','')
 
 ---
 
-### 102. [P3 signature-replay] `has_nonce` is a bare word-presence test over the function body, not a consumption test — merely naming an
+### 102. [P3 signature-replay] `has_nonce` is a bare word-presence test over the function body, not a consumption test
 
 **File:** `src/audit_core/phases/p3_automated_triage/signature_replay.py:274`
 
@@ -2946,7 +2947,7 @@ Reproduced the A/B: a `Payout.claim(...uint256 nonce...)` that signs over `nonce
 
 ---
 
-### 103. [P3 taint] `_return_names` treats any 2-token return declaration as `<type> <name>`, so an unnamed return with a data
+### 103. [P3 taint] `_return_names` treats any 2-token return declaration as `<type> <name>`
 
 **File:** `src/audit_core/phases/p3_automated_triage/taint.py:242`
 
@@ -2966,7 +2967,7 @@ Ran the sweep: `returns (bytes memory)` -> `('memory',)`; `returns (uint256[] me
 
 ---
 
-### 104. [P3 selfdestruct-scan] A `selfdestruct` in a `receive()` / `fallback()` / `modifier` body falls outside every `_functions()` span
+### 104. [P3 selfdestruct-scan] A `selfdestruct` in a `receive()` / `fallback()` / `modifier` body falls outside every…
 
 **File:** `src/audit_core/phases/p3_automated_triage/selfdestruct_scan.py:140`
 
@@ -2986,7 +2987,7 @@ Ran the five-case matrix through `find_selfdestruct_issues`: normal function `fu
 
 ---
 
-### 105. [P3 cross-referencing] `run_cross_referencing` rebuilds ConfirmedLead / SuspiciousItem / DismissedItem field-by-field and silently
+### 105. [P3 cross-referencing] `run_cross_referencing` rebuilds ConfirmedLead / SuspiciousItem / DismissedItem field-by-field…
 
 **File:** `src/audit_core/phases/p3_automated_triage/cross_referencing.py:912`
 
@@ -3004,7 +3005,7 @@ Read models.py:2452-2484 — ConfirmedLead and SuspiciousItem both carry `llmRea
 
 ---
 
-### 106. [P3 cross-referencing] The `e if isinstance(e, str) else ""` default in the extra-review-target loop is unreachable — `e.get` is
+### 106. [P3 cross-referencing] The `e if isinstance(e, str) else ""` default in the extra-review-target loop is unreachable
 
 **File:** `src/audit_core/phases/p3_automated_triage/cross_referencing.py:1054`
 
@@ -3022,7 +3023,7 @@ Read cross_referencing.py:1053-1056: `for e in existing_extra: f = e.get("file",
 
 ---
 
-### 107. [P3 cross-referencing] `find_unvalidated_hypotheses` crashes on a JSON-null `riskCluster`, in the same function whose surrounding
+### 107. [P3 cross-referencing] `find_unvalidated_hypotheses` crashes on a JSON-null `riskCluster`, in the same function whose…
 
 **File:** `src/audit_core/phases/p3_automated_triage/cross_referencing.py:1542`
 
@@ -3040,7 +3041,7 @@ Read cross_referencing.py:1522-1542. Lines 1523-1526 carry the comment 'Null con
 
 ---
 
-### 108. [P3 cross-referencing] `match_recon_exploit`'s threshold contradicts the comment directly above it: the comment says every token of
+### 108. [P3 cross-referencing] `match_recon_exploit`'s threshold contradicts the comment directly above it: the comment says…
 
 **File:** `src/audit_core/phases/p3_automated_triage/cross_referencing.py:629`
 
@@ -3058,7 +3059,7 @@ Read cross_referencing.py:621-631. Comment: 'require every token of a multi-word
 
 ---
 
-### 109. [P3 aa-scan] `aggregate-batch-unverified` requires an ECDSA/EIP-1271-flavoured token inside `validateSignatures`, so the
+### 109. [P3 aa-scan] `aggregate-batch-unverified` requires an ECDSA/EIP-1271-flavoured token inside `validateSignatures`
 
 **File:** `src/audit_core/phases/p3_automated_triage/aa_scan.py:203`
 
@@ -3076,7 +3077,7 @@ Read aa_scan.py:94-98 and :203-213: `_SIG_VERIFY_RE = ecrecover|isValidSignature
 
 ---
 
-### 110. [P3 aa-ext-scan] `_INSTALL_FN` omits the public ERC-6900 entry points `installValidation` / `installExecution` while including
+### 110. [P3 aa-ext-scan] `_INSTALL_FN` omits the public ERC-6900 entry points `installValidation` / `installExecution` while…
 
 **File:** `src/audit_core/phases/p3_automated_triage/aa_ext_scan.py:49`
 
@@ -3094,11 +3095,11 @@ Read aa_ext_scan.py:49-50 (`_INSTALL_FN = ("installModule", "_installModule", "i
 
 ---
 
-### 111. [P3 account-compat-scan] `unsafe-erc721-transfer` line numbers come from `enumerate(text.splitlines())`, which splits on
+### 111. [P3 account-compat-scan] `unsafe-erc721-transfer` line numbers come from `enumerate(text.splitlines())`
 
 **File:** `src/audit_core/phases/p3_automated_triage/account_compat_scan.py:102`
 
-**Claim.** `unsafe-erc721-transfer` line numbers come from `enumerate(text.splitlines())`, which splits on `\f`/`\v`/`\x1c`-`\x1e`/`\x85`/` `/` ` as well as `\n`, so such sources report a line number that disagrees with `_solparse.line_of`.
+**Claim.** `unsafe-erc721-transfer` line numbers come from `enumerate(text.splitlines())`, which splits on `\f`/`\v`/`\x1c`-`\x1e`/`\x85`/` `/` ` as well as `\n`, so such sources report a line number that disagrees with `_solparse.line_of`.
 
 **Evidence.**
 
@@ -3112,7 +3113,7 @@ Read account_compat_scan.py:101-110 — the ERC721 loop uses `for lineno, line i
 
 ---
 
-### 112. [P3 coverage-analysis] The gambit target filter uses a bare substring test (`"test/" in rel`), silently excluding production
+### 112. [P3 coverage-analysis] The gambit target filter uses a bare substring test (`"test/" in rel`), silently excluding…
 
 **File:** `src/audit_core/phases/p3_automated_triage/coverage_analysis.py:999`
 
@@ -3137,7 +3138,7 @@ Severity downgraded to low: gambit is additionally capped at max_targets=10 and 
 
 ---
 
-### 113. [P3 coverage-analysis] classify_zero_coverage_functions is the only blind-spot classifier without the _is_production_path filter, so
+### 113. [P3 coverage-analysis] classify_zero_coverage_functions is the only blind-spot classifier without the…
 
 **File:** `src/audit_core/phases/p3_automated_triage/coverage_analysis.py:372`
 
@@ -3162,7 +3163,7 @@ Severity low: the consequence is noise in an advisory blind-spot list/count, not
 
 ---
 
-### 114. [P3 detector-benchmark] detector_benchmark and _benchmark_corpus form an import cycle, so _benchmark_corpus cannot be imported first
+### 114. [P3 detector-benchmark] detector_benchmark and _benchmark_corpus form an import cycle
 
 **File:** `src/audit_core/phases/p3_automated_triage/detector_benchmark.py:198`
 
@@ -3188,7 +3189,7 @@ Severity low: no current consumer triggers it; the defect is a genuine fragility
 
 ---
 
-### 115. [P3 viz-arch-extraction] run_slither_cfg copies collected .dot files with a bare read_text() (no errors="replace") and no try/finally
+### 115. [P3 viz-arch-extraction] run_slither_cfg copies collected .dot files with a bare read_text() (no errors="replace")…
 
 **File:** `src/audit_core/phases/p3_automated_triage/viz_arch_extraction.py:248`
 
@@ -3213,7 +3214,7 @@ Severity low (not medium): the `before` snapshot means only *newly created* .dot
 
 ---
 
-### 116. [P3 coverage-analysis] parse_tarpaulin_json reports 0.0% line/statement/function coverage for a file with zero coverable lines, so
+### 116. [P3 coverage-analysis] parse_tarpaulin_json reports 0.0% line/statement/function coverage for a file with zero…
 
 **File:** `src/audit_core/phases/p3_automated_triage/coverage_analysis.py:662`
 
@@ -3239,7 +3240,7 @@ Severity low, and reachability is currently double-blocked: the only production 
 
 ---
 
-### 117. [P3 bytecode-evm-analysis] _worst_case_gas_path resolves a JUMP target only from the immediately-preceding PUSH, so the walk aborts at
+### 117. [P3 bytecode-evm-analysis] _worst_case_gas_path resolves a JUMP target only from the immediately-preceding PUSH
 
 **File:** `src/audit_core/phases/p3_automated_triage/bytecode_evm_analysis.py:2517`
 
@@ -3268,7 +3269,7 @@ Severity low: it is an Informational/heuristic gas profile, not a security detec
 
 ---
 
-### 118. [P3 bytecode-evm-analysis] _parse_whatsabi_output calls data.get(...) without checking the decoded JSON is a dict, so
+### 118. [P3 bytecode-evm-analysis] _parse_whatsabi_output calls data.get(...) without checking the decoded JSON is a dict
 
 **File:** `src/audit_core/phases/p3_automated_triage/bytecode_evm_analysis.py:698`
 
@@ -3296,7 +3297,7 @@ Severity downgraded from medium to low because the trigger is not reachable thro
 
 ---
 
-### 119. [P3 bytecode-evm-analysis] Bytecode hex is never case-normalised, so an upper-case hex bytecode silently defeats the EIP-1167
+### 119. [P3 bytecode-evm-analysis] Bytecode hex is never case-normalised, so an upper-case hex bytecode silently defeats the…
 
 **File:** `src/audit_core/phases/p3_automated_triage/bytecode_evm_analysis.py:1371`
 
@@ -3321,7 +3322,7 @@ Severity low: the realistic feeders are solc build artifacts and block explorers
 
 ---
 
-### 120. [P3 bytecode-evm-analysis] _collect_bytecodes fully json.loads every *.json under out/ and artifacts/, including Foundry/Hardhat
+### 120. [P3 bytecode-evm-analysis] _collect_bytecodes fully json.loads every *.json under out/ and artifacts/, including…
 
 **File:** `src/audit_core/phases/p3_automated_triage/bytecode_evm_analysis.py:72`
 
@@ -3345,7 +3346,7 @@ Severity low rather than a hard OOM claim: the read is one file at a time so pea
 
 ---
 
-### 121. [P3 encoding-scan] The `extcodesize-eoa-check` line scan runs over text produced by `strip_noncode(text, strings=False)`, so a
+### 121. [P3 encoding-scan] The `extcodesize-eoa-check` line scan runs over text produced by `strip_noncode(text…
 
 **File:** `src/audit_core/phases/p3_automated_triage/encoding_scan.py:383`
 
@@ -3370,7 +3371,7 @@ The finding points at a revert-message literal, not code. The `strings=False` ch
 
 ---
 
-### 122. [P3 rounding-scan] `_DIVMUL_RE` requires the divisor to be immediately followed by `*`, so the parenthesised
+### 122. [P3 rounding-scan] `_DIVMUL_RE` requires the divisor to be immediately followed by `*`
 
 **File:** `src/audit_core/phases/p3_automated_triage/rounding_scan.py:269`
 
@@ -3396,7 +3397,7 @@ And end-to-end through `scan_findings`: `(amount / total) * price` -> `[]` vs `a
 
 ---
 
-### 123. [P3 validation-scan] Only the FIRST address parameter is ever examined (`addr_params[0]`), and the inline guard test
+### 123. [P3 validation-scan] Only the FIRST address parameter is ever examined (`addr_params[0]`), and the inline guard test…
 
 **File:** `src/audit_core/phases/p3_automated_triage/validation_scan.py:158`
 
@@ -3422,7 +3423,7 @@ validation_scan.py:157  and not _ZERO_ADDR_RE.search(f.body)         # body-wide
 
 ---
 
-### 124. [P3 governance-scan] `live-balance-voting` fires on any function in a governance-scoped file that calls `balanceOf` and merely
+### 124. [P3 governance-scan] `live-balance-voting` fires on any function in a governance-scoped file that calls `balanceOf`…
 
 **File:** `src/audit_core/phases/p3_automated_triage/governance_scan.py:93`
 
@@ -3453,7 +3454,7 @@ contract GovernorTreasury {
 
 ---
 
-### 125. [P3 restaking-scan] `collateral-depeg` fires on Lido's `WstETH.sol` — the wrapper that *defines* the stETH conversion, where a
+### 125. [P3 restaking-scan] `collateral-depeg` fires on Lido's `WstETH.sol`
 
 **File:** `src/audit_core/phases/p3_automated_triage/restaking_scan.py:177`
 
@@ -3478,7 +3479,7 @@ The detector's own docstring scopes this shape to "a dependent protocol that val
 
 ---
 
-### 126. [P3 docs] The Phase-3 detector count is stated five different ways across README / CLAUDE.md / docs / commands (58
+### 126. [P3 docs] The Phase-3 detector count is stated five different ways across README / CLAUDE.md / docs / commands (58…
 
 **File:** `README.md:30`
 
@@ -3516,7 +3517,7 @@ $ PYTHONPATH=src python .claude/skills/sync-references/generate_references.py | 
 
 ---
 
-### 127. [P3 docs] The p3-triage-crypto skill description and its "Applies when" clause route cross-chain-messaging targets to
+### 127. [P3 docs] The p3-triage-crypto skill description and its "Applies when" clause route cross-chain-messaging targets to…
 
 **File:** `.claude/skills/p3-triage-crypto/SKILL.md:3`
 
@@ -3547,7 +3548,7 @@ p3-scan:core p3-scan:core
 
 ---
 
-### 128. [P3 render] `_render_visualizations` iterates `storageMaps`, `cfgs`, `decompilations` but omits `dfgs`, so the DFG
+### 128. [P3 render] `_render_visualizations` iterates `storageMaps`, `cfgs`, `decompilations` but omits `dfgs`
 
 **File:** `src/audit_core/render.py:803`
 
@@ -3572,7 +3573,7 @@ mentions dfg? False
 
 ---
 
-### 129. [P3 schema] The golden templates lag the models on nested fields: `static-analysis.json` `runs[]` omits
+### 129. [P3 schema] The golden templates lag the models on nested fields: `static-analysis.json` `runs[]` omits…
 
 **File:** `src/audit_core/json/p3_automated_triage/static-analysis.json:3`
 
@@ -3606,7 +3607,7 @@ And the produced artefacts DO carry them (real scan_all.scan_repo -> fold_into_s
 
 ---
 
-### 130. [P3 docs] docs/artifacts.md states that `coverage-analysis.json` "uses the `CoverageAnalysis` element type", but the
+### 130. [P3 docs] docs/artifacts.md states that `coverage-analysis.json` "uses the `CoverageAnalysis` element type", but the…
 
 **File:** `docs/artifacts.md:423`
 
@@ -3635,7 +3636,7 @@ CoverageAnalysis(zeroCoverage=[], lowBranchCoverage=[], untestedCriticalPaths=[]
 
 ---
 
-### 131. [P3 standard-static-analyzers] `run_semgrep_rust` has all 8 of its body statements missed by the full suite and is not named in any test, so
+### 131. [P3 standard-static-analyzers] `run_semgrep_rust` has all 8 of its body statements missed by the full suite and is…
 
 **File:** `src/audit_core/phases/p3_automated_triage/standard_static_analyzers.py:1278`
 
@@ -3659,7 +3660,7 @@ $ name-scan of tests/ -> standard_static_analyzers.py UNREFERENCED-IN-TESTS: ['r
 
 ---
 
-### 132. [P3 viz-arch-extraction] `run_slither_dfg` has 14 of its 17 body statements missed and is not named in any test, even though
+### 132. [P3 viz-arch-extraction] `run_slither_dfg` has 14 of its 17 body statements missed and is not named in any test, even…
 
 **File:** `src/audit_core/phases/p3_automated_triage/viz_arch_extraction.py:266`
 
