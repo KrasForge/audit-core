@@ -30,6 +30,13 @@ def run(
     are caught and returned as a return-code-127 ``CompletedProcess`` — the
     conventional "command not found" code — so a stale/incorrect ``which`` guard
     can never abort the phase. (#1060)
+
+    Decoding uses ``errors="replace"``. ``UnicodeDecodeError`` is not an
+    ``OSError`` and not a ``TimeoutExpired``, so strict decoding let a single
+    non-UTF-8 byte anywhere in a tool's output (a Latin-1 source line echoed
+    back by solc, say) propagate straight out of the phase — breaking the
+    never-crash degradation contract. Mirrors the ``errors="replace"``
+    convention every file read in the phases already uses. (#3046)
     """
     merged_env = {**os.environ, **(env or {})}
     try:
@@ -38,6 +45,7 @@ def run(
             cwd=cwd,
             capture_output=True,
             text=True,
+            errors="replace",
             timeout=timeout,
             env=merged_env,
         )

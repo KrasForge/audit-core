@@ -449,3 +449,314 @@ def test_env_scrub_keeps_proxy_and_ssh_agent():
         assert _env_is_safe(keep)
     assert not _env_is_safe("ETHERSCAN_API_KEY")
     assert not _env_is_safe("PRIVATE_KEY")
+
+
+# ── Phase 1 review: environment-setup regressions ──────────────────────────
+
+def test_scope_framework_hint_outranks_the_soroban_probe(tmp_path: Path) -> None:
+    # A monorepo whose Solidity lives in `evm/` (no root foundry.toml) but which
+    # also ships a soroban-sdk crate was forced to "soroban" despite the
+    # operator explicitly scoping it as foundry — so the phase built, tested and
+    # extracted compiler settings for the wrong subtree, and `_chain_checks`
+    # never ran at all. (#3041)
+    _write(tmp_path / "crates" / "token" / "Cargo.toml",
+           '[dependencies]\nsoroban-sdk = "21"\n')
+    assert detect_framework(tmp_path, "foundry") == "foundry"
+    # …with no hint the probe still wins.
+    assert detect_framework(tmp_path, "") == "soroban"
+
+
+def test_evm_version_comes_from_the_active_profile(tmp_path: Path) -> None:
+    # The regex took the first `evm_version` anywhere in foundry.toml, so a
+    # non-default profile listed first decided the PUSH0 verdict. (#2760)
+    from audit_core.phases.p1_fingerprinting.environment_setup import (
+        _foundry_evm_version,
+    )
+
+    (tmp_path / "foundry.toml").write_text(
+        '[profile.zksync]\nevm_version = "paris"\n\n'
+        '[profile.default]\nevm_version = "cancun"\n'
+    )
+    assert _foundry_evm_version(tmp_path) == "cancun"
+    with patch.dict("os.environ", {"FOUNDRY_PROFILE": "zksync"}):
+        assert _foundry_evm_version(tmp_path) == "paris"
+
+
+def test_evm_version_falls_back_to_the_regex_on_broken_toml(tmp_path: Path) -> None:
+    # tomllib is the primary parser, but a foundry.toml it rejects must still
+    # yield the old regex answer rather than nothing. (#2760)
+    from audit_core.phases.p1_fingerprinting.environment_setup import (
+        _foundry_evm_version,
+    )
+
+    (tmp_path / "foundry.toml").write_text(
+        '[profile.default\nevm_version = "shanghai"\n')
+    assert _foundry_evm_version(tmp_path) == "shanghai"
+
+
+def test_push0_risk_fires_without_the_untrusted_build(tmp_path: Path) -> None:
+    # compilerVersions was only ever populated inside the default-disabled
+    # untrusted-build block, so on a default run `_chain_checks` had no compiler
+    # version and the high-risk "compiler ↔ chain EVM version" boundary Phase 2
+    # keys off could essentially never fire. (#2764)
+    (tmp_path / "hardhat.config.js").write_text(
+        'module.exports = { solidity: { version: "0.8.24" } }')
+    _write(tmp_path / "contracts" / "V.sol",
+           "pragma solidity ^0.8.24;\ncontract V {}\n")
+    with patch.dict("os.environ", {"AUDIT_CORE_ALLOW_UNTRUSTED_BUILD": ""}), \
+            patch(f"{_ES}.which", return_value=True), patch(f"{_ES}.run", MagicMock()):
+        env = run_environment_setup(
+            tmp_path, {"chains": [{"name": "zkSync Era"}]}, {})
+    assert env.compilerVersions == ["0.8.24"]
+    assert env.chainChecks.push0Risk is True
+
+
+def test_push0_risk_from_pragmas_alone(tmp_path: Path) -> None:
+    # The common case: no pinned solc_version / evm_version, just the sources'
+    # own pragmas. (#2764)
+    (tmp_path / "foundry.toml").write_text("[profile.default]\n")
+    _write(tmp_path / "src" / "V.sol",
+           "pragma solidity 0.8.26;\ncontract V {}\n")
+    with patch.dict("os.environ", {"AUDIT_CORE_ALLOW_UNTRUSTED_BUILD": ""}), \
+            patch(f"{_ES}.which", return_value=True), patch(f"{_ES}.run", MagicMock()):
+        env = run_environment_setup(tmp_path, {"chains": ["polygon-zkevm"]}, {})
+    assert "0.8.26" in env.compilerVersions
+    assert env.chainChecks.push0Risk is True
+
+
+def test_explicit_nulls_in_scope_do_not_crash(tmp_path: Path) -> None:
+    # `dict.get`'s default only applies to an ABSENT key: `{"target": null}`
+    # aborted the phase with AttributeError, `{"chains": null}` with TypeError,
+    # before any output was produced. (#2768)
+    (tmp_path / "foundry.toml").write_text("[profile.default]\n")
+    for scope in ({"target": None},
+                  {"target": {}, "chains": None, "inScope": None},
+                  {"target": None, "chains": None, "inScope": None}):
+        with patch.dict("os.environ", {"AUDIT_CORE_ALLOW_UNTRUSTED_BUILD": ""}), \
+                patch(f"{_ES}.which", return_value=True), \
+                patch(f"{_ES}.run", MagicMock()):
+            env = run_environment_setup(tmp_path, scope, {"submodules": None})
+        assert env.framework == "foundry"
+
+
+def test_build_warnings_are_redacted_in_the_artifact(tmp_path: Path) -> None:
+    # raw/forge-build.txt was redacted but environment.json was not — and
+    # `_emit` prints that JSON to the terminal. (#2834)
+    from audit_core.phases.p1_fingerprinting.environment_setup import _foundry_build
+
+    secret = "0x" + "deadbeef" * 8
+    env = Environment(framework="foundry")
+    with patch(f"{_ES}.run", return_value=subprocess.CompletedProcess(
+            [], 1, stdout="", stderr=f"Warning (2072): unused; key {secret}\n")):
+        _foundry_build(env, tmp_path)
+    assert env.buildWarnings
+    assert secret not in env.buildWarnings[0]
+    assert "[REDACTED]" in env.buildWarnings[0]
+
+
+def test_failed_test_run_is_not_reported_as_zero(tmp_path: Path) -> None:
+    # "the run crashed" used to be emitted as "zero tests, zero failures" —
+    # exactly the "empty ≠ clean" hazard. (#2837)
+    from audit_core.phases.p1_fingerprinting.environment_setup import (
+        _foundry_coverage,
+        _foundry_test,
+    )
+
+    env = Environment(framework="foundry")
+    with patch(f"{_ES}.run", return_value=subprocess.CompletedProcess(
+            [], 1, stdout="", stderr="Error: Compiler run failed: ParserError")):
+        _foundry_test(env, tmp_path)
+        _foundry_coverage(env, tmp_path)
+    assert "forge test exited 1" in env.notes
+    assert "forge coverage exited 1" in env.notes
+    assert "UNKNOWN, not zero" in env.notes
+
+
+def test_branchless_file_is_not_low_branch_coverage(tmp_path: Path) -> None:
+    # forge renders a branchless file's branch cell as `0.00% (0/0)`;
+    # `parse_forge_coverage` already maps that to the -1 N/A sentinel, but this
+    # module re-implemented the row loop without it, so every fully-covered
+    # interface/library was reported as under-tested. (#2840)
+    from audit_core.phases.p1_fingerprinting.environment_setup import (
+        _foundry_coverage,
+    )
+
+    out = (
+        "| File        | % Lines       | % Statements  | % Branches  | % Funcs |\n"
+        "| src/Lib.sol | 100.00% (7/7) | 100.00% (9/9) | 0.00% (0/0) | 100.00% (2/2) |\n"
+    )
+    env = Environment(framework="foundry")
+    with patch(f"{_ES}.run",
+               return_value=subprocess.CompletedProcess([], 0, stdout=out, stderr="")):
+        _foundry_coverage(env, tmp_path)
+    assert env.coverage.lowBranchCoverage == []
+    assert env.coverage.zeroCoverage == []
+
+
+def test_istanbul_aggregates_skipped_and_paths_rebuilt(tmp_path: Path) -> None:
+    # `All files` and the per-directory rows landed in zeroCoverage as if they
+    # were contracts, and real file rows lost their directory prefix. (#2842)
+    from audit_core.phases.p1_fingerprinting.environment_setup import (
+        _hardhat_coverage,
+    )
+
+    out = (
+        "--------------|---------|----------|---------|---------|-------\n"
+        "File          | % Stmts | % Branch | % Funcs | % Lines | Uncovered\n"
+        "--------------|---------|----------|---------|---------|-------\n"
+        "All files     |       0 |        0 |       0 |       0 |\n"
+        " contracts/   |       0 |        0 |       0 |       0 |\n"
+        "  Vault.sol   |       0 |        0 |       0 |       0 | 1-100\n"
+        "  Fee.sol     |     100 |       10 |     100 |     100 | 4\n"
+        "--------------|---------|----------|---------|---------|-------\n"
+    )
+    env = Environment(framework="hardhat")
+    with patch(f"{_ES}.run",
+               return_value=subprocess.CompletedProcess([], 0, stdout=out, stderr="")):
+        _hardhat_coverage(env, tmp_path)
+    assert env.coverage.zeroCoverage == ["contracts/Vault.sol"]
+    assert env.coverage.lowBranchCoverage == ["contracts/Fee.sol"]
+
+
+def test_install_failure_is_recorded(tmp_path: Path) -> None:
+    # Yarn 2+ rejects `--ignore-scripts`, so nothing gets installed; the
+    # discarded CompletedProcess made that invisible and the subsequent "Cannot
+    # find module hardhat" was blamed on the target. (#3044)
+    (tmp_path / "hardhat.config.js").write_text("module.exports = {}")
+    (tmp_path / "yarn.lock").write_text("")
+    out_dir = tmp_path / "out"
+    fake = _fake_run({"yarn install": (1, "", "Unsupported option name")})
+    with patch.dict("os.environ", {"AUDIT_CORE_ALLOW_UNTRUSTED_BUILD": "1"}), \
+            patch(f"{_ES}.which", return_value=True), patch(f"{_ES}.run", fake):
+        env = run_environment_setup(tmp_path, {}, {}, output_dir=out_dir,
+                                    skip_tests=True, skip_coverage=True)
+    assert "yarn install exited 1" in env.notes
+    assert (out_dir / "raw" / "yarn-install.txt").is_file()
+
+
+def test_non_utf8_tool_output_does_not_abort_the_phase(tmp_path: Path) -> None:
+    # UnicodeDecodeError is neither an OSError nor a TimeoutExpired, so strict
+    # decoding let one stray byte in a tool's output propagate out of the whole
+    # phase. (#3046)
+    import sys
+
+    from audit_core.runner import run
+
+    r = run([sys.executable, "-c",
+             "import sys; sys.stdout.buffer.write(b'ok\\xff\\xfe')"],
+            cwd=tmp_path, timeout=30)
+    assert r.returncode == 0
+    assert r.stdout.startswith("ok")
+
+
+def test_mocks_flag_ignores_vendored_dependencies(tmp_path: Path) -> None:
+    # The five "signals" all contain "mock", so the check was exactly
+    # `"mock" in combined.lower()` — a repo with no mocks of its own but with
+    # OpenZeppelin under lib/ set the flag from a `Compiling
+    # lib/…/mocks/ERC20Mock.sol` line. (#3048)
+    from audit_core.phases.p1_fingerprinting.environment_setup import _foundry_test
+
+    vendored = "Compiling lib/openzeppelin-contracts/contracts/mocks/ERC20Mock.sol\n"
+    env = Environment(framework="foundry")
+    with patch(f"{_ES}.run", return_value=subprocess.CompletedProcess(
+            [], 0, stdout=vendored + "Suite result: ok. 1 passed; 0 failed; 0 skipped",
+            stderr="")):
+        _foundry_test(env, tmp_path)
+    assert env.testResults.mocksCriticalDeps is False
+
+    # …but the target's own mock declaration still sets it.
+    _write(tmp_path / "test" / "Mocks.sol", "contract MockOracle is IOracle {}\n")
+    env2 = Environment(framework="foundry")
+    with patch(f"{_ES}.run", return_value=subprocess.CompletedProcess(
+            [], 0, stdout="Suite result: ok. 1 passed; 0 failed; 0 skipped", stderr="")):
+        _foundry_test(env2, tmp_path)
+    assert env2.testResults.mocksCriticalDeps is True
+
+
+def test_compiler_versions_deduplicated(tmp_path: Path) -> None:
+    # The membership test used the unsplit `0.8.20+commit.abc` while the
+    # appended value was `0.8.20`, so the de-duplication never matched. (#3050)
+    from audit_core.phases.p1_fingerprinting.environment_setup import (
+        _extract_hardhat_compiler_settings,
+    )
+
+    bi = tmp_path / "artifacts" / "build-info"
+    bi.mkdir(parents=True)
+    for n in ("a", "b"):
+        (bi / f"{n}.json").write_text('{"solcLongVersion": "0.8.20+commit.abc"}')
+    env = Environment(framework="hardhat")
+    _extract_hardhat_compiler_settings(env, tmp_path)
+    assert env.compilerVersions == ["0.8.20"]
+
+
+def test_mocha_broken_tests_are_test_names(tmp_path: Path) -> None:
+    # The numbered summary line holds the SUITE title and the test name is on
+    # the following indented line, so one failure yielded
+    # ['should revert on zero', 'Vault'] — a duplicate plus a non-test. (#3053)
+    from audit_core.phases.p1_fingerprinting.environment_setup import _hardhat_test
+
+    out = (
+        "  Vault\n"
+        "    ✓ deposits\n"
+        "    1) should revert on zero\n"
+        "\n"
+        "  5 passing (12ms)\n"
+        "  1 failing\n"
+        "\n"
+        "  1) Vault\n"
+        "       should revert on zero:\n"
+        "     AssertionError: expected 0 to equal 1\n"
+    )
+    env = Environment(framework="hardhat")
+    with patch(f"{_ES}.run",
+               return_value=subprocess.CompletedProcess([], 1, stdout=out, stderr="")):
+        _hardhat_test(env, tmp_path)
+    assert env.testResults.brokenTests == ["Vault should revert on zero"]
+
+
+def test_missing_env_vars_need_a_failure_context(tmp_path: Path) -> None:
+    # A Node stack frame quoting `url: process.env.ALCHEMY_MAINNET_URL` made the
+    # artifact report a configured variable as missing. (#3055)
+    from audit_core.phases.p1_fingerprinting.environment_setup import _hardhat_test
+
+    quoted = (
+        "/repo/hardhat.config.ts:12\n"
+        "      url: process.env.ALCHEMY_MAINNET_URL,\n"
+        "           ^\n"
+        "TypeError: something else entirely\n"
+    )
+    env = Environment(framework="hardhat")
+    with patch(f"{_ES}.run", return_value=subprocess.CompletedProcess(
+            [], 1, stdout=quoted, stderr="")):
+        _hardhat_test(env, tmp_path)
+    assert env.testResults.missingEnvVars == []
+
+    env2 = Environment(framework="hardhat")
+    with patch(f"{_ES}.run", return_value=subprocess.CompletedProcess(
+            [], 1, stdout="Error: process.env.RPC_URL is not defined\n", stderr="")):
+        _hardhat_test(env2, tmp_path)
+    assert env2.testResults.missingEnvVars == ["RPC_URL"]
+
+
+def test_capture_is_bounded(tmp_path: Path) -> None:
+    # `forge test -vvv` on a large protocol emits 100+ MB; the phase held the
+    # capture, the concatenation, up to five lowercased copies and the redacted
+    # copy at once, and redact() runs at ~1.4 MB/s. (#3058)
+    from audit_core.phases.p1_fingerprinting.environment_setup import (
+        _MAX_CAPTURE_BYTES,
+        _bound,
+        _foundry_test,
+    )
+
+    assert len(_bound("x" * (10 * _MAX_CAPTURE_BYTES))) < _MAX_CAPTURE_BYTES + 200
+    assert _bound("short") == "short"
+
+    huge = "Suite result: ok. 1 passed; 0 failed; 0 skipped\n" + "y" * (
+        3 * _MAX_CAPTURE_BYTES)
+    env = Environment(framework="foundry")
+    with patch(f"{_ES}.run",
+               return_value=subprocess.CompletedProcess([], 0, stdout=huge, stderr="")):
+        combined = _foundry_test(env, tmp_path)
+    assert len(combined) < _MAX_CAPTURE_BYTES + 200
+    # the head is kept, so the summary line at the top still parses
+    assert env.testResults.passed == 1

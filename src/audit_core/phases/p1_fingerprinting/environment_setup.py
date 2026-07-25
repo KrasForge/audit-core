@@ -10,6 +10,7 @@ import contextlib
 import json
 import os
 import re
+import tomllib
 from pathlib import Path
 
 from audit_core.models import Environment, Optimizer
@@ -21,6 +22,89 @@ PHASE = "1.1"
 
 def _log(msg: str) -> None:
     log(PHASE, msg)
+
+
+#: Cap on how much subprocess output this phase keeps in memory / writes to the
+#: raw capture. A large protocol's ``forge test -vvv`` easily emits 100+ MB of
+#: traces; unbounded, the phase held the capture, the concatenation, the
+#: lowercased copies and the redacted copy at once and spent ~70 s inside
+#: ``redact()`` alone. Head+tail keeps both the summary (tail) and the first
+#: errors (head). (#3058)
+_MAX_CAPTURE_BYTES = 4 * 1024 * 1024
+
+
+def _bound(text: str) -> str:
+    """Truncate *text* to a head+tail window of ``_MAX_CAPTURE_BYTES``. (#3058)"""
+    if len(text) <= _MAX_CAPTURE_BYTES:
+        return text
+    half = _MAX_CAPTURE_BYTES // 2
+    dropped = len(text) - 2 * half
+    return (f"{text[:half]}\n"
+            f"…[audit-core truncated {dropped} characters]…\n"
+            f"{text[-half:]}")
+
+
+def _combine(r: object) -> str:
+    """The bounded ``stdout + stderr`` of a CompletedProcess. (#3058)"""
+    stdout = getattr(r, "stdout", "") or ""
+    stderr = getattr(r, "stderr", "") or ""
+    return _bound(stdout + "\n" + stderr)
+
+
+def _mocks_own_tests(repo: Path, combined: str) -> bool:
+    """Whether the *target's own* suite mocks critical dependencies.
+
+    The old check was a case-insensitive scan for five spellings that all
+    contain "mock", i.e. exactly ``"mock" in combined.lower()`` — a Foundry repo
+    with no mocks of its own but with OpenZeppelin vendored under ``lib/`` set
+    the flag purely from a ``Compiling lib/…/mocks/ERC20Mock.sol`` line. Look
+    for mock *declarations* in the repo's own test sources instead. (#3048)
+    """
+    for test_dir in ("test", "tests"):
+        base = repo / test_dir
+        if not base.is_dir():
+            continue
+        for f in base.rglob("*"):
+            if f.suffix not in (".sol", ".rs", ".ts", ".js") or not f.is_file():
+                continue
+            if any(part in ("node_modules", "lib", "target", "out")
+                   for part in f.relative_to(repo).parts):
+                continue
+            try:
+                text = f.read_text(errors="replace")
+            except OSError:
+                continue
+            if _MOCK_DECL_RE.search(text):
+                return True
+    # Fall back to the tool output, but only where it names a path under the
+    # repo's own test tree — never a vendored dependency's.
+    return bool(_MOCK_OWN_PATH_RE.search(combined))
+
+
+_MOCK_DECL_RE = re.compile(
+    r"(?:contract|struct|impl|class|abstract\s+contract)\s+\w*Mock\w*\b"
+    r"|\bmock_(?:env|auth|price|oracle)\b",
+    re.IGNORECASE,
+)
+_MOCK_OWN_PATH_RE = re.compile(r"(?<![\w/])tests?/[\w./-]*mock", re.IGNORECASE)
+
+
+def _note_failure(env: Environment, label: str, rc: int, stderr: str) -> None:
+    """Record that *label* exited non-zero, so "unknown" never reads as "clean".
+
+    ``_foundry_test``/``_hardhat_test``/``_soroban_test`` and the three coverage
+    parsers used to parse whatever text came back and record nothing when the
+    tool failed, so "the run crashed" was emitted as "zero tests, zero failures,
+    no coverage gaps" — the "empty ≠ clean" hazard the codebase makes explicit
+    elsewhere. (#2837)
+    """
+    if rc == 0:
+        return
+    first = next((ln.strip() for ln in stderr.splitlines() if ln.strip()), "")
+    env.notes += (
+        f"{label} exited {rc} — its tallies are UNKNOWN, not zero"
+        + (f" ({redact(_bound(first))[:200]})" if first else "") + ".\n"
+    )
 
 
 # ── framework detection ────────────────────────────────────────────────────
@@ -43,12 +127,17 @@ def detect_framework(repo: Path, scope_framework: str) -> str:
     if has_hardhat:
         return "hardhat"
 
+    # The operator's explicit scope.json hint outranks the soroban *probe*: a
+    # monorepo whose Solidity lives in `evm/` (so no root foundry.toml) but that
+    # also ships a soroban-sdk crate was forced to "soroban", and the whole
+    # phase then built and tested the wrong subtree. Config-file detection above
+    # stays first — that is direct evidence, not a probe. (#3041)
+    if scope_framework:
+        return scope_framework
+
     # Soroban / Stellar smart contracts (Rust + soroban-sdk)
     if _is_soroban_project(repo):
         return "soroban"
-
-    if scope_framework:
-        return scope_framework
 
     pkg = repo / "package.json"
     if pkg.exists():
@@ -120,9 +209,18 @@ def _extract_foundry_compiler_settings(env: Environment, repo: Path) -> None:
     env.viaIR = cfg.get("via_ir", False)
 
 
-def _foundry_install(repo: Path) -> None:
+def _foundry_install(env: Environment, repo: Path, output_dir: Path | None) -> None:
+    # The result used to be discarded entirely: a `forge install` that fails
+    # behind a proxy left the repo without libs, and the resulting "file not
+    # found" compile errors were then attributed to the audited code. (#3044)
     _log("forge install")
-    run(["forge", "install", "--no-commit"], cwd=repo, timeout=300)
+    r = run(["forge", "install", "--no-commit"], cwd=repo, timeout=300)
+    save_raw(output_dir, "forge-install", redact(_combine(r)))
+    if r.returncode != 0:
+        env.notes += (
+            f"forge install exited {r.returncode} — the build below ran without "
+            "(all) dependencies; compile errors may not be the target's.\n"
+        )
 
 
 def _foundry_build(env: Environment, repo: Path) -> str:
@@ -130,15 +228,19 @@ def _foundry_build(env: Environment, repo: Path) -> str:
     r = run(["forge", "build"], cwd=repo, timeout=300)
     env.buildSuccess = r.returncode == 0
 
+    # `redact()` before the line reaches the model: the identical byte stream
+    # written to raw/forge-build.txt is redacted, but environment.json — which
+    # `_emit` also prints to stdout — used to carry the raw text, API keys and
+    # private RPC URLs included. (#2834)
     for line in (r.stderr or "").splitlines():
         stripped = line.strip()
         if stripped and "warning" in stripped.lower():
-            env.buildWarnings.append(stripped)
+            env.buildWarnings.append(redact(stripped))
 
     if not env.buildSuccess:
         _log(f"build failed:\n{r.stderr}")
 
-    return (r.stdout or "") + "\n" + (r.stderr or "")
+    return _combine(r)
 
 
 def _foundry_test(env: Environment, repo: Path) -> str:
@@ -149,9 +251,8 @@ def _foundry_test(env: Environment, repo: Path) -> str:
         timeout=600,
     )
 
-    stdout = r.stdout or ""
-    stderr = r.stderr or ""
-    combined = stdout + "\n" + stderr
+    combined = _combine(r)
+    _note_failure(env, "forge test", r.returncode, r.stderr or "")
 
     # Forge prints one "N passed; M failed; K skipped" line PER suite. Sum ONLY
     # those per-suite "Suite result:" lines — the final grand-total line
@@ -176,7 +277,7 @@ def _foundry_test(env: Environment, repo: Path) -> str:
     env.testResults.skipped += skipped
 
     for m_fail in re.finditer(r"\[FAIL[^\]]*\]\s+(\S+)", combined):
-        env.testResults.brokenTests.append(m_fail.group(1))
+        env.testResults.brokenTests.append(redact(m_fail.group(1)))  # (#2834)
 
     # forge's real message is `environment variable "X" not found`; accept the
     # shorter `env var "X"` form too. The old `env var` only regex never matched
@@ -189,12 +290,8 @@ def _foundry_test(env: Environment, repo: Path) -> str:
         if var not in env.testResults.missingEnvVars:
             env.testResults.missingEnvVars.append(var)
 
-    for mock_signal in (
-        "MockOracle", "MockToken", "MockBridge", "MockPriceFeed", "mock",
-    ):
-        if mock_signal.lower() in combined.lower():
-            env.testResults.mocksCriticalDeps = True
-            break
+    if _mocks_own_tests(repo, combined):
+        env.testResults.mocksCriticalDeps = True
 
     return combined
 
@@ -202,26 +299,24 @@ def _foundry_test(env: Environment, repo: Path) -> str:
 def _foundry_coverage(env: Environment, repo: Path) -> str:
     _log("forge coverage")
     r = run(["forge", "coverage"], cwd=repo, timeout=600)
+    _note_failure(env, "forge coverage", r.returncode, r.stderr or "")
 
-    # Reuse forge_coverage._COV_LINE, which parses the `NN.NN% (x/y)` cell shape.
-    # The old `float(parts[2].replace("%",""))` choked on `85.71% (6/7)` and
-    # `continue`d every row, leaving coverage.zero / lowBranch always empty. (#920)
-    from audit_core.phases.p1_fingerprinting.forge_coverage import _COV_LINE
+    # Reuse `parse_forge_coverage`, which already applies the `-1` branchless
+    # sentinel (#1827/#925). Re-implementing the row loop here meant a fully
+    # covered branchless library — forge renders its branch cell as
+    # `0.00% (0/0)` — was reported as low-branch-coverage, flooding the field
+    # with false positives on any repo with many interfaces. (#2840)
+    from audit_core.phases.p1_fingerprinting.forge_coverage import (
+        parse_forge_coverage,
+    )
 
-    for line in (r.stdout or "").splitlines():
-        m = _COV_LINE.search(line)
-        if not m:
-            continue
-        fname = m.group(1)
-        pct_lines = float(m.group(2))     # % Lines
-        pct_branches = float(m.group(4))  # % Branches
+    for rec in parse_forge_coverage(r.stdout or ""):
+        if rec["line"] == 0.0:
+            env.coverage.zeroCoverage.append(rec["file"])
+        elif 0.0 <= rec["branch"] < 20.0:
+            env.coverage.lowBranchCoverage.append(rec["file"])
 
-        if pct_lines == 0.0:
-            env.coverage.zeroCoverage.append(fname)
-        elif pct_branches < 20.0:
-            env.coverage.lowBranchCoverage.append(fname)
-
-    return r.stdout or ""
+    return _bound(r.stdout or "")
 
 
 # ── Hardhat helpers ─────────────────────────────────────────────────────────
@@ -234,14 +329,23 @@ def _detect_pkg_manager(repo: Path) -> str:
     return "npm"
 
 
-def _hardhat_install(repo: Path) -> None:
+def _hardhat_install(env: Environment, repo: Path, output_dir: Path | None) -> None:
     mgr = _detect_pkg_manager(repo)
     _log(f"{mgr} install --ignore-scripts")
     # --ignore-scripts blocks the target's (untrusted) pre/post-install lifecycle
     # scripts — a common arbitrary-code-execution vector via a malicious
     # package.json or any transitive dependency. npm/yarn/pnpm all honour it.
     # (#1800)
-    run([mgr, "install", "--ignore-scripts"], cwd=repo, timeout=300)
+    r = run([mgr, "install", "--ignore-scripts"], cwd=repo, timeout=300)
+    # Yarn 2+ rejects `--ignore-scripts` outright ("Unsupported option name"), so
+    # nothing gets installed; discarding the result made that invisible and the
+    # subsequent "Cannot find module hardhat" was blamed on the target. (#3044)
+    save_raw(output_dir, f"{mgr}-install", redact(_combine(r)))
+    if r.returncode != 0:
+        env.notes += (
+            f"{mgr} install exited {r.returncode} — the build below ran without "
+            "(all) dependencies; compile errors may not be the target's.\n"
+        )
 
 
 def _extract_hardhat_compiler_settings(env: Environment, repo: Path) -> None:
@@ -267,9 +371,14 @@ def _extract_hardhat_compiler_settings(env: Environment, repo: Path) -> None:
                 env.optimizer.runs = opt.get("runs", 200)
                 env.viaIR = settings.get("viaIR", False)
 
+            # Normalise BEFORE the membership test: the old code compared the
+            # unsplit `0.8.20+commit.abc` against a list holding `0.8.20`, so
+            # two build-info files carrying only `solcLongVersion` produced
+            # `["0.8.20", "0.8.20"]`. (#3050)
             solc_ver = data.get("solcVersion") or data.get("solcLongVersion", "")
-            if isinstance(solc_ver, str) and solc_ver and solc_ver not in env.compilerVersions:
-                env.compilerVersions.append(solc_ver.split("+")[0])
+            ver = solc_ver.split("+")[0] if isinstance(solc_ver, str) else ""
+            if ver and ver not in env.compilerVersions:
+                env.compilerVersions.append(ver)
 
     if not env.compilerVersions:
         for ext in ("js", "ts", "cjs", "mjs"):
@@ -297,19 +406,20 @@ def _hardhat_build(env: Environment, repo: Path) -> str:
     for line in (r.stderr or "").splitlines() + (r.stdout or "").splitlines():
         stripped = line.strip()
         if stripped and "warning" in stripped.lower():
-            env.buildWarnings.append(stripped)
+            env.buildWarnings.append(redact(stripped))  # (#2834)
 
     if not env.buildSuccess:
         _log(f"build failed:\n{r.stderr}")
 
-    return (r.stdout or "") + "\n" + (r.stderr or "")
+    return _combine(r)
 
 
 def _hardhat_test(env: Environment, repo: Path) -> str:
     _log("npx hardhat test")
     r = run(["npx", "hardhat", "test"], cwd=repo, timeout=600)
 
-    combined = (r.stdout or "") + "\n" + (r.stderr or "")
+    combined = _combine(r)
+    _note_failure(env, "npx hardhat test", r.returncode, r.stderr or "")
 
     m_pass = re.search(r"(\d+)\s+passing", combined)
     m_fail = re.search(r"(\d+)\s+failing", combined)
@@ -322,56 +432,141 @@ def _hardhat_test(env: Environment, repo: Path) -> str:
     env.testResults.failed += int(m_fail.group(1)) if m_fail else 0
     env.testResults.skipped += int(m_pend.group(1)) if m_pend else 0
 
-    for m_name in re.finditer(r"^\s+\d+\)\s+(.+)$", combined, re.MULTILINE):
-        env.testResults.brokenTests.append(m_name.group(1).strip())
+    for title in _mocha_broken_tests(combined):
+        env.testResults.brokenTests.append(redact(title))  # (#2834)
 
-    for m_env in re.finditer(
-        r"(?:process\.env\.(\w+)|env\s+var\s+[`'\"](\w+)[`'\"])",
-        combined,
-        re.IGNORECASE,
-    ):
-        var = m_env.group(1) or m_env.group(2)
-        if var and var not in env.testResults.missingEnvVars:
+    for var in _missing_env_vars(combined):
+        if var not in env.testResults.missingEnvVars:
             env.testResults.missingEnvVars.append(var)
 
-    for mock_signal in (
-        "MockOracle", "MockToken", "MockBridge", "MockPriceFeed", "mock",
-    ):
-        if mock_signal.lower() in combined.lower():
-            env.testResults.mocksCriticalDeps = True
-            break
+    if _mocks_own_tests(repo, combined):
+        env.testResults.mocksCriticalDeps = True
 
     return combined
+
+
+_MOCHA_FAILING_RE = re.compile(r"^\s*\d+\s+failing\b", re.MULTILINE)
+_MOCHA_ENTRY_RE = re.compile(r"^\s*(\d+)\)\s+(.*)$")
+
+
+def _mocha_broken_tests(combined: str) -> list[str]:
+    """Failing-test titles from mocha's failure *summary*.
+
+    ``^\\s+\\d+\\)\\s+(.+)$`` matched both mocha's inline marker in the progress
+    output and the first line of each summary entry — where the numbered line
+    holds the *suite* title and the test name is on the following indented
+    line. One failing test in suite ``Vault`` yielded
+    ``['should revert on zero', 'Vault']``, and a suite with 12 failures yielded
+    12 entries all reading ``Vault``. Parse only the summary (after the
+    ``N failing`` line) and join each entry's continuation lines up to the
+    trailing ``:`` to reconstruct the full ``suite → test`` title. (#3053)
+    """
+    m = _MOCHA_FAILING_RE.search(combined)
+    if not m:
+        return []
+    lines = combined[m.end():].splitlines()
+    titles: list[str] = []
+    i = 0
+    while i < len(lines):
+        entry = _MOCHA_ENTRY_RE.match(lines[i])
+        i += 1
+        if not entry:
+            continue
+        first = entry.group(2).strip()
+        parts = [first.rstrip(":")]
+        if not first.endswith(":"):
+            while i < len(lines):
+                stripped = lines[i].strip()
+                if not stripped or _MOCHA_ENTRY_RE.match(lines[i]):
+                    break
+                parts.append(stripped.rstrip(":"))
+                i += 1
+                if stripped.endswith(":"):
+                    break
+        title = " ".join(p for p in parts if p).strip()
+        if title and title not in titles:
+            titles.append(title)
+    return titles
+
+
+_ENV_REF_RE = re.compile(
+    r"(?:process\.env\.(\w+)|env(?:ironment)?\s+var(?:iable)?\s+[`'\"](\w+)[`'\"])",
+    re.IGNORECASE,
+)
+_ENV_MISSING_CTX_RE = re.compile(
+    r"\bnot\s+(?:defined|set|found|configured)\b|\bundefined\b|\bmissing\b"
+    r"|\bHH8\d*\b|\bis\s+required\b|\bunset\b",
+    re.IGNORECASE,
+)
+
+
+def _missing_env_vars(combined: str) -> list[str]:
+    """Environment variables the output says are *missing*, not merely mentioned.
+
+    The old pattern recorded any ``process.env.X`` anywhere in stdout/stderr, so
+    a Node stack frame quoting ``url: process.env.ALCHEMY_MAINNET_URL`` reported
+    a configured variable as missing. Require a failure context on the same
+    line. (#3055)
+    """
+    out: list[str] = []
+    for line in combined.splitlines():
+        if not _ENV_MISSING_CTX_RE.search(line):
+            continue
+        for m in _ENV_REF_RE.finditer(line):
+            var = m.group(1) or m.group(2)
+            if var and var not in out:
+                out.append(var)
+    return out
+
+
+def _parse_istanbul_table(text: str) -> list[tuple[str, float, float]]:
+    """``(path, %stmts, %branch)`` rows from an istanbul/solidity-coverage table.
+
+    The old loop filtered only ``-``-prefixed, empty, ``File`` and ``%``-bearing
+    names, so the ``All files`` aggregate and every per-directory row landed in
+    coverage.zeroCoverage as if they were contracts — and real file rows, which
+    istanbul prints with only their basename, were stored without the directory
+    prefix every downstream consumer matches on. (#2842)
+    """
+    rows: list[tuple[str, float, float]] = []
+    current_dir = ""
+    dir_indent = -1
+    for line in text.splitlines():
+        cells = line.split("|")
+        if len(cells) < 6:
+            continue
+        offset = 1 if not cells[0].strip() else 0
+        raw_name = cells[offset]
+        name = raw_name.strip()
+        indent = len(raw_name) - len(raw_name.lstrip())
+        if (not name or name.startswith("-") or name == "File" or "%" in name
+                or name.lower() == "all files"):
+            continue
+        if name.endswith("/"):
+            current_dir, dir_indent = name, indent
+            continue
+        try:
+            pct_stmts = float(cells[offset + 1].strip())
+            pct_branch = float(cells[offset + 2].strip())
+        except (ValueError, IndexError):
+            continue
+        path = f"{current_dir}{name}" if current_dir and indent > dir_indent else name
+        rows.append((path, pct_stmts, pct_branch))
+    return rows
 
 
 def _hardhat_coverage(env: Environment, repo: Path) -> str:
     _log("npx hardhat coverage")
     r = run(["npx", "hardhat", "coverage"], cwd=repo, timeout=900)
 
-    combined = (r.stdout or "") + "\n" + (r.stderr or "")
+    combined = _combine(r)
+    _note_failure(env, "npx hardhat coverage", r.returncode, r.stderr or "")
 
-    for line in combined.splitlines():
-        if not line.startswith(" ") and "|" not in line:
-            continue
-        parts = [p.strip() for p in line.split("|")]
-        if len(parts) < 6:
-            continue
-
-        fname = parts[1] if parts[0] == "" else parts[0]
-        fname = fname.strip()
-        if not fname or fname.startswith("-") or fname == "File" or "%" in fname:
-            continue
-
-        try:
-            pct_stmts = float(parts[2] if parts[0] == "" else parts[1])
-            pct_branch = float(parts[3] if parts[0] == "" else parts[2])
-        except (ValueError, IndexError):
-            continue
-
+    for path, pct_stmts, pct_branch in _parse_istanbul_table(combined):
         if pct_stmts == 0.0:
-            env.coverage.zeroCoverage.append(fname)
+            env.coverage.zeroCoverage.append(path)
         elif pct_branch < 20.0:
-            env.coverage.lowBranchCoverage.append(fname)
+            env.coverage.lowBranchCoverage.append(path)
 
     return combined
 
@@ -408,19 +603,18 @@ def _soroban_build(env: Environment, repo: Path) -> str:
             cwd=ws, timeout=600,
         )
 
-    stdout = r.stdout or ""
     stderr = r.stderr or ""
     env.buildSuccess = r.returncode == 0
 
     for line in stderr.splitlines():
         stripped = line.strip()
         if stripped and "warning" in stripped.lower():
-            env.buildWarnings.append(stripped)
+            env.buildWarnings.append(redact(stripped))  # (#2834)
 
     if not env.buildSuccess:
         _log(f"build failed:\n{stderr}")
 
-    return stdout + "\n" + stderr
+    return _combine(r)
 
 
 def _extract_soroban_compiler_settings(env: Environment, repo: Path) -> None:
@@ -440,9 +634,8 @@ def _soroban_test(env: Environment, repo: Path) -> str:
     _log("cargo test")
     r = run(["cargo", "test"], cwd=ws, timeout=600)
 
-    stdout = r.stdout or ""
-    stderr = r.stderr or ""
-    combined = stdout + "\n" + stderr
+    combined = _combine(r)
+    _note_failure(env, "cargo test", r.returncode, r.stderr or "")
 
     # Parse Rust test output: "test result: ok. 42 passed; 0 failed; 0 ignored".
     # A cargo workspace reports one such line PER test binary, so always
@@ -458,16 +651,12 @@ def _soroban_test(env: Environment, repo: Path) -> str:
 
     # Collect individual failures: "test <name> ... FAILED"
     for m_fail in re.finditer(r"test\s+(\S+)\s+\.\.\.\s+FAILED", combined):
-        env.testResults.brokenTests.append(m_fail.group(1))
+        env.testResults.brokenTests.append(redact(m_fail.group(1)))  # (#2834)
 
-    # Mock detection (common Soroban test patterns)
-    for mock_signal in (
-        "MockEnv", "mock_env", "mock_auth", "register_stellar_asset",
-        "MockPriceOracle", "mock",
-    ):
-        if mock_signal.lower() in combined.lower():
-            env.testResults.mocksCriticalDeps = True
-            break
+    # Mock detection over the target's own tests, not any "mock" substring in a
+    # vendored crate's output. (#3048)
+    if _mocks_own_tests(repo, combined) or "register_stellar_asset" in combined:
+        env.testResults.mocksCriticalDeps = True
 
     return combined
 
@@ -489,7 +678,8 @@ def _soroban_coverage(env: Environment, repo: Path) -> str:
         cwd=ws, timeout=900,
     )
 
-    combined = (r.stdout or "") + "\n" + (r.stderr or "")
+    combined = _combine(r)
+    _note_failure(env, "cargo tarpaulin", r.returncode, r.stderr or "")
 
     # Parse tarpaulin output: "src/foo.rs: 0/20 lines, 0.00%"
     for m_line in re.finditer(
@@ -532,17 +722,101 @@ def _norm_chain(name: str) -> str:
 
 
 def _foundry_evm_version(repo: Path) -> str:
-    """Read ``evm_version`` from foundry.toml directly (no forge subprocess, so
-    it works offline and for hardhat-only repos)."""
+    """Read the *active profile's* ``evm_version`` from foundry.toml.
+
+    No forge subprocess, so it works offline and for hardhat-only repos. Parsed
+    with ``tomllib`` and keyed on the active profile (``FOUNDRY_PROFILE``, else
+    ``default``): the old regex took the first ``evm_version`` anywhere in the
+    file, so a ``[profile.zksync] evm_version = "paris"`` block sitting above
+    the default profile suppressed the PUSH0 verdict for a build that actually
+    targets cancun — and the mirror case produced a false positive. Falls back
+    to the regex only when the TOML does not parse. (#2760)
+    """
     toml = repo / "foundry.toml"
     if not toml.is_file():
         return ""
     try:
-        text = toml.read_text(errors="replace")
+        raw = toml.read_bytes()
     except OSError:
         return ""
-    m = re.search(r'(?m)^\s*evm_version\s*=\s*["\']([^"\']+)["\']', text)
+
+    profile = os.environ.get("FOUNDRY_PROFILE", "").strip() or "default"
+    try:
+        data = tomllib.loads(raw.decode("utf-8", "replace"))
+    except (tomllib.TOMLDecodeError, ValueError):
+        data = None
+    if isinstance(data, dict):
+        profiles = data.get("profile")
+        if isinstance(profiles, dict):
+            for name in (profile, "default"):
+                section = profiles.get(name)
+                if isinstance(section, dict):
+                    ver = section.get("evm_version")
+                    if isinstance(ver, str) and ver:
+                        return ver
+        # A profile-less foundry.toml puts the keys at the top level.
+        top = data.get("evm_version")
+        return top if isinstance(top, str) else ""
+
+    m = re.search(r'(?m)^\s*evm_version\s*=\s*["\']([^"\']+)["\']',
+                  raw.decode("utf-8", "replace"))
     return m.group(1) if m else ""
+
+
+_PRAGMA_RE = re.compile(r"pragma\s+solidity\s+([^;]+);")
+_VERSION_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)")
+
+
+def _declared_compiler_versions(repo: Path, scope: dict) -> list[str]:
+    """Compiler versions declared by config/pragmas — without building anything.
+
+    ``env.compilerVersions`` is only ever populated inside the ``elif
+    want_build:`` block, which is gated off by default, so on a default run
+    ``_chain_checks`` had no compiler version to reason about and ``push0Risk``
+    could essentially never fire — silently dropping the high-risk
+    "compiler ↔ chain EVM version" boundary Phase 2 keys off. (#2764)
+    """
+    versions: list[str] = []
+
+    def _add(v: str) -> None:
+        m = _VERSION_RE.search(v)
+        if m and m.group(0) not in versions:
+            versions.append(m.group(0))
+
+    toml = repo / "foundry.toml"
+    if toml.is_file():
+        try:
+            text = toml.read_text(errors="replace")
+        except OSError:
+            text = ""
+        for m in re.finditer(r'(?m)^\s*solc(?:_version)?\s*=\s*["\']([^"\']+)["\']',
+                             text):
+            _add(m.group(1))
+
+    for ext in ("js", "ts", "cjs", "mjs"):
+        cfg = repo / f"hardhat.config.{ext}"
+        if not cfg.is_file():
+            continue
+        try:
+            text = cfg.read_text(errors="replace")
+        except OSError:
+            continue
+        for m in re.finditer(r"""version\s*:\s*["'](\d+\.\d+\.\d+)["']""", text):
+            _add(m.group(1))
+
+    # Fall back to the in-scope sources' own pragmas — the common case, since a
+    # repo that does not pin `evm_version` or `solc_version` still declares a
+    # floating range per file.
+    for f in _evm_source_files(repo, scope)[:400]:
+        try:
+            text = f.read_text(errors="replace")
+        except OSError:
+            continue
+        pragma = _PRAGMA_RE.search(text)
+        if pragma:
+            for candidate in _VERSION_RE.findall(pragma.group(1)):
+                _add(".".join(candidate))
+    return versions
 
 
 def _solc_emits_push0(versions: list[str]) -> bool:
@@ -564,7 +838,10 @@ def _within(child: Path, parent: Path) -> bool:
 
 
 def _evm_source_files(repo: Path, scope: dict) -> list[Path]:
-    in_scope = scope.get("inScope", [])
+    # `or []` rather than a `get` default: `dict.get`'s default only applies to
+    # an *absent* key, so an explicit `"inScope": null` in a hand-written
+    # scope.json used to raise TypeError. (#2768)
+    in_scope = scope.get("inScope") or []
     if in_scope:
         # scope.inScope may be untrusted; keep every entry contained under repo
         # so an ``../../etc/hosts`` entry can't be read into the chain checks.
@@ -592,13 +869,18 @@ def _chain_checks(env: Environment, repo: Path, scope: dict) -> None:
     analysis (which reads chainChecks) was permanently empty. (#913)
     """
     cc = env.chainChecks
-    chains = scope.get("chains", [])
+    chains = scope.get("chains") or []          # explicit null → [] (#2768)
     cc.targetChains = [
         c.get("name", "") if isinstance(c, dict) else str(c) for c in chains
     ]
     cc.targetChains = [c for c in cc.targetChains if c]
 
     cc.evmVersion = _foundry_evm_version(repo)
+
+    # Declared (not built) compiler versions, so the PUSH0 verdict below works
+    # on a default run where the untrusted-build block never executes. (#2764)
+    if not env.compilerVersions:
+        env.compilerVersions = _declared_compiler_versions(repo, scope)
 
     block_props: dict[str, int] = {}
     hardcoded: set[str] = set()
@@ -727,7 +1009,10 @@ def run_environment_setup(
 ) -> Environment:
     env = Environment()
 
-    scope_framework = scope.get("target", {}).get("framework", "")
+    # `(… or {})`: `dict.get`'s default only covers an absent key, so a
+    # scope.json carrying `"target": null` used to abort the phase with an
+    # AttributeError before any output was produced. (#2768)
+    scope_framework = (scope.get("target") or {}).get("framework", "")
     env.framework = detect_framework(repo, scope_framework)
     _log(f"detected framework: {env.framework}")
 
@@ -811,9 +1096,9 @@ def run_environment_setup(
         with _scrubbed_environ():
             # install dependencies (npm lifecycle scripts suppressed)
             if is_foundry:
-                _foundry_install(repo)
+                _foundry_install(env, repo, output_dir)
             if is_hardhat:
-                _hardhat_install(repo)
+                _hardhat_install(env, repo, output_dir)
 
             # build — track each toolchain's result so a mixed repo's
             # buildSuccess reflects ALL toolchains, not just the last. (#1800)
@@ -863,9 +1148,10 @@ def run_environment_setup(
                              redact(_hardhat_coverage(env, repo)))
 
     # submodule notes
-    submodules = provenance.get("submodules", [])
+    submodules = provenance.get("submodules") or []       # explicit null (#2768)
     if submodules:
-        unpinned = [s["path"] for s in submodules if not s.get("verified")]
+        unpinned = [s["path"] for s in submodules
+                    if isinstance(s, dict) and not s.get("verified") and "path" in s]
         if unpinned:
             env.notes += f"Unverified submodules: {', '.join(unpinned)}\n"
 
