@@ -363,6 +363,32 @@ def test_template_documents_every_model_field(
 # posture-B artefacts specifically — those now ship templates and are absent
 # from this list. (#2238)
 _TEMPLATE_BACKLOG: set[tuple[str, str]] = {
+    # Declared in `_ARTIFACT_MAP` so their `audit://` URI resolves and
+    # `list_artifacts` lists them (#2638, #2733). They were always written
+    # without a golden template — being reachable does not create the template
+    # retroactively, it just makes the existing gap visible.
+    ("p0_scoping", "deployment-set.json"),
+    ("p0_scoping", "effort-estimate.json"),
+    ("p0_scoping", "engagement-terms.json"),
+    ("p0_scoping", "intake.json"),
+    ("p0_scoping", "sbom.json"),
+    ("p1_fingerprinting", "composability.json"),
+    ("p1_fingerprinting", "composability-assumptions.json"),
+    ("p1_fingerprinting", "erc-compliance.json"),
+    ("p1_fingerprinting", "integration-hazards.json"),
+    ("p1_fingerprinting", "known-exploit-matches.json"),
+    ("p1_fingerprinting", "permit2-usage.json"),
+    ("p1_fingerprinting", "read-only-reentrancy.json"),
+    ("p1_fingerprinting", "storage-layout-diff.json"),
+    ("p1_fingerprinting", "token-compatibility.json"),
+    ("p2_threat_modeling", "attack-scenarios.json"),
+    ("p2_threat_modeling", "correlation.json"),
+    ("p2_threat_modeling", "formal-verification.json"),
+    ("p3_automated_triage", "taint.json"),
+    ("p5_dynamic_analysis", "invariant-derivation.json"),
+    ("p5_dynamic_analysis", "invariant-discharge.json"),
+    ("p6_exploit_development", "economic-optimum.json"),
+    ("p6_exploit_development", "optimal-exploit-chains.json"),
     ("p2_threat_modeling", "assumption-liveness.json"),
     ("p6_exploit_development", "author-field-proposals.json"),
     ("p6_exploit_development", "author-field-tasks.json"),

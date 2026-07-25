@@ -205,6 +205,9 @@ def test_mcp_pack_bridge_tool(tmp_path) -> None:
 
     out = tmp_path / "out"
     _write_findings(out)
+    # The repo path must exist: `_resolve` now rejects a non-directory rather
+    # than fabricating an empty artefact under it. (#2729)
+    (tmp_path / "prog").mkdir()
     payload = asyncio.run(pack_bridge("solana", str(tmp_path / "prog"), str(out)))
     assert payload["findingCount"] == 2
     assert (out / "p6_exploit_development" / "validated-findings.json").is_file()

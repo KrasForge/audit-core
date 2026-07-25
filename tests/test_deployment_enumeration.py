@@ -33,6 +33,9 @@ def _word(addr: str) -> str:
     return "0x" + "0" * 24 + addr[2:]
 
 
+_ZERO_WORD = "0x" + "0" * 64
+
+
 # ── 1. same-address cross-chain probing ─────────────────────────────────────
 
 
@@ -95,9 +98,13 @@ def test_beacon_child_impl_enumerated(tmp_path, monkeypatch):
     insts = [ContractInstance(address=_A_SEED, chain="ethereum")]
 
     def _fake_run(cmd, cwd, timeout=600, env=None):
+        if cmd[1] == "chain-id":
+            return _Proc(stdout="1")                        # rpc reachable
         if cmd[1] == "implementation":
             return _Proc(stdout="", returncode=1)          # not a UUPS proxy
-        if cmd[1] == "storage":
+        if cmd[1] == "storage" and mod.ERC1967_IMPL_SLOT in cmd:
+            return _Proc(stdout=_ZERO_WORD)                 # impl slot empty
+        if cmd[1] == "storage" and mod.ERC1967_BEACON_SLOT in cmd:
             return _Proc(stdout=_word(_A_BEACON))          # beacon slot set
         if cmd[1] == "call" and "implementation()(address)" in cmd:
             return _Proc(stdout=_A_IMPL)                    # beacon impl
@@ -141,6 +148,8 @@ def test_factory_children_extracted_from_logs(tmp_path, monkeypatch):
     )
 
     def _fake_run(cmd, cwd, timeout=600, env=None):
+        if cmd[1] == "chain-id":
+            return _Proc(stdout="1")            # rpc reachable
         if cmd[1] == "logs":
             return _Proc(stdout=logs)
         return _Proc(stdout="", returncode=1)   # no proxy/beacon/diamond
@@ -201,6 +210,8 @@ def test_run_deployment_set_wires_probe_and_declared_not_discovered(
     client DID declare (in scope.chains) is never flagged as discovered even
     when it has an rpcUrl and live code — only truly undeclared chains are."""
     def _fake_run(cmd, cwd, timeout=600, env=None):
+        if cmd[1] == "chain-id":
+            return _Proc(stdout="1")        # rpc reachable
         if cmd[1] == "code":
             return _Proc(stdout="0x6001")   # live everywhere probed
         return _Proc(stdout="", returncode=1)
@@ -212,7 +223,8 @@ def test_run_deployment_set_wires_probe_and_declared_not_discovered(
         {"name": "ethereum", "addresses": {"vault": _A_SEED}},
         {"name": "base", "rpcUrl": "https://base.example"},
     ]}
-    dset = mod.run_deployment_set(tmp_path, scope, rpc="https://eth.example")
+    dset = mod.run_deployment_set(tmp_path, scope, rpc="https://eth.example",
+                                  allow_public_rpc=True)
     assert dset.onchainProbed is True
     # Both ethereum and base are declared in scope.chains → neither is an
     # "undeclared" discovery; candidate RPCs are drawn from chains the client
@@ -282,6 +294,8 @@ def test_diamond_facets_enumerated_from_plain_addresses(tmp_path, monkeypatch):
     facets_out = f"[{_A_CHILD1}, {_A_CHILD2}]"
 
     def _fake_run(cmd, cwd, timeout=600, env=None):
+        if cmd[1] == "chain-id":
+            return _Proc(stdout="1")            # rpc reachable
         if cmd[1] == "call" and "facetAddresses()(address[])" in cmd:
             return _Proc(stdout=facets_out)
         return _Proc(stdout="", returncode=1)   # not proxy/beacon
@@ -313,17 +327,22 @@ def test_addresses_from_call_vs_logs_parsers():
 
 def test_build_chain_rpcs_sources_undeclared_registry_chains():
     """_build_chain_rpcs draws candidate RPCs from the registry (via the public
-    fallback) so undeclared chains are actually probeable — previously empty."""
-    rpcs = mod._build_chain_rpcs({"chains": []}, "https://eth.example")
+    fallback) so undeclared chains are actually probeable — previously empty.
+    The public fallback is now opt-in (allow_public), so the default map carries
+    only registry-/scope-supplied endpoints. (#2776)"""
+    rpcs = mod._build_chain_rpcs(
+        {"chains": []}, "https://eth.example", allow_public=True)
     assert rpcs.get("arbitrum") == mod._PUBLIC_RPC["arbitrum"]
     assert rpcs.get("base") == mod._PUBLIC_RPC["base"]
     # a client-supplied rpcUrl overrides the registry fallback
     rpcs2 = mod._build_chain_rpcs(
-        {"chains": [{"name": "base", "rpcUrl": "https://custom.base"}]}, "d")
+        {"chains": [{"name": "base", "rpcUrl": "https://custom.base"}]}, "d",
+        allow_public=True)
     assert rpcs2["base"] == "https://custom.base"
     # a non-dict scope.chains entry is skipped, not crashed on
     rpcs3 = mod._build_chain_rpcs(
-        {"chains": ["ethereum", {"name": "base", "rpcUrl": "u"}]}, "d")
+        {"chains": ["ethereum", {"name": "base", "rpcUrl": "u"}]}, "d",
+        allow_public=True)
     assert rpcs3["base"] == "u"
 
 
@@ -333,6 +352,8 @@ def test_run_deployment_set_discovers_undeclared_chain_end_to_end(
     address that has live bytecode on an UNDECLARED registry chain is recorded
     in discoveredChains — the headline 0.6 defense actually fires."""
     def _fake_run(cmd, cwd, timeout=600, env=None):
+        if cmd[1] == "chain-id":
+            return _Proc(stdout="1")               # rpc reachable
         if cmd[1] == "code":
             rpc = cmd[cmd.index("--rpc-url") + 1]
             if rpc == mod._PUBLIC_RPC["arbitrum"]:
@@ -344,7 +365,8 @@ def test_run_deployment_set_discovers_undeclared_chain_end_to_end(
     monkeypatch.setattr(mod, "run", _fake_run)
 
     scope = {"chains": [{"name": "ethereum", "addresses": {"vault": _A_SEED}}]}
-    dset = mod.run_deployment_set(tmp_path, scope, rpc="https://eth.example")
+    dset = mod.run_deployment_set(tmp_path, scope, rpc="https://eth.example",
+                                  allow_public_rpc=True)
 
     discovered = {d.chain: d for d in dset.discoveredChains}
     assert "arbitrum" in discovered
@@ -458,6 +480,8 @@ def test_declared_alias_chain_not_reported_as_discovered(tmp_path, monkeypatch):
     ("ethereum") in chain_rpcs; without it the ethereum public-RPC candidate
     fires and wrongly reports the client's own declared chain as discovered."""
     def _fake_run(cmd, cwd, timeout=600, env=None):
+        if cmd[1] == "chain-id":
+            return _Proc(stdout="1")           # rpc reachable
         if cmd[1] == "code":
             return _Proc(stdout="0x6001")      # live code wherever probed
         return _Proc(stdout="", returncode=1)
@@ -466,7 +490,8 @@ def test_declared_alias_chain_not_reported_as_discovered(tmp_path, monkeypatch):
     monkeypatch.setattr(mod, "run", _fake_run)
 
     scope = {"chains": [{"name": "mainnet", "addresses": {"vault": _A_SEED}}]}
-    dset = mod.run_deployment_set(tmp_path, scope, rpc="https://eth.example")
+    dset = mod.run_deployment_set(tmp_path, scope, rpc="https://eth.example",
+                                  allow_public_rpc=True)
     assert dset.onchainProbed is True
     assert all(c.chain != "ethereum" for c in dset.discoveredChains)
 
@@ -484,3 +509,487 @@ def test_chain_56_maps_to_canonical_bsc() -> None:
         prof = chain_registry.resolve(int(cid))
         if prof is not None:
             assert prof.name == name, f"{cid} -> {name} != canonical {prof.name}"
+
+
+# ── 9. p0 review round: reachability, canonicalisation, egress ──────────────
+
+
+def _write(path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+
+
+_FACTORY_SRC = (
+    "contract Factory {\n"
+    "  event VaultDeployed(address vault, address owner);\n"
+    "  function createVault(address owner) external returns (address v) {\n"
+    "    v = Clones.clone(impl); emit VaultDeployed(v, owner);\n"
+    "  }\n"
+    "}\n"
+)
+
+
+def test_factory_children_enumerated_through_run_deployment_set(
+        tmp_path, monkeypatch):
+    # detect_source_shapes is the only FactoryEntry producer and always set
+    # address="", while probe_onchain skips every factory whose address fails
+    # _valid_addr — so documented 0.6 step 4 (factory child enumeration) was
+    # unreachable through run_deployment_set: zero `cast logs` calls and
+    # childCount stuck at -1 on every real run. (#2579)
+    factory_addr = "0x6666666666666666666666666666666666666666"
+    _write(tmp_path / "src" / "Factory.sol", _FACTORY_SRC)
+    _write_broadcast(tmp_path, "Deploy.s.sol", "1", {
+        "chain": 1,
+        "transactions": [
+            {"contractAddress": factory_addr, "contractName": "Factory"},
+        ],
+    })
+    logs = (
+        "- address: " + factory_addr + "\n"
+        "  data: " + _word(_A_CHILD1) + "\n"
+        "- address: " + factory_addr + "\n"
+        "  data: " + _word(_A_CHILD2) + "\n"
+    )
+    calls = []
+
+    def _fake_run(cmd, cwd, timeout=600, env=None):
+        calls.append(cmd)
+        if cmd[1] == "chain-id":
+            return _Proc(stdout="1")
+        if cmd[1] == "logs":
+            return _Proc(stdout=logs)
+        return _Proc(stdout="", returncode=1)
+
+    monkeypatch.setattr(mod, "which", lambda name: True)
+    monkeypatch.setattr(mod, "run", _fake_run)
+
+    dset = mod.run_deployment_set(
+        tmp_path, {"chains": []}, rpc="https://eth.example")
+
+    assert any(c[1] == "logs" for c in calls)      # step 4 actually ran
+    assert dset.factories[0].address == factory_addr
+    assert dset.factories[0].chain == "ethereum"
+    assert dset.factories[0].childCount == 2
+    kids = {c.address for c in dset.enumeratedChildren
+            if c.source == "onchain-factory"}
+    assert kids == {_A_CHILD1, _A_CHILD2}
+
+
+def test_unjoined_factory_records_that_step4_did_not_run(tmp_path, monkeypatch):
+    # A factory seen only in source (no deployed address to join to) cannot be
+    # enumerated; childCount -1 plus an empty child list must not read as "this
+    # factory spawned nothing" — the gap is recorded. (#2579)
+    _write(tmp_path / "src" / "Factory.sol", _FACTORY_SRC)
+
+    def _fake_run(cmd, cwd, timeout=600, env=None):
+        if cmd[1] == "chain-id":
+            return _Proc(stdout="1")
+        return _Proc(stdout="", returncode=1)
+
+    monkeypatch.setattr(mod, "which", lambda name: True)
+    monkeypatch.setattr(mod, "run", _fake_run)
+
+    dset = mod.run_deployment_set(
+        tmp_path, {"chains": []}, rpc="https://eth.example")
+    assert dset.factories[0].childCount == -1
+    assert any("child enumeration" in u for u in dset.unresolved)
+
+
+def test_broadcast_same_address_two_chains_kept(tmp_path):
+    # enumerate_deployment_artifacts deduped by address ALONE, so one
+    # deterministic deploy script run on two chains collapsed to a single
+    # instance — the second chain vanished from the artifact and the CREATE2
+    # sameAddressMap was empty for the most common address source. (#2582)
+    payload = {"transactions": [
+        {"contractAddress": _A_SEED, "contractName": "Vault"}]}
+    _write_broadcast(tmp_path, "Deploy.s.sol", "1", {"chain": 1, **payload})
+    _write_broadcast(tmp_path, "Deploy.s.sol", "42161",
+                     {"chain": 42161, **payload})
+
+    instances = mod.enumerate_deployment_artifacts(tmp_path)
+    assert {(i.address, i.chain) for i in instances} == {
+        (_A_SEED, "ethereum"), (_A_SEED, "arbitrum")}
+
+    dset = mod.run_deployment_set(tmp_path, {"chains": []})   # offline
+    groups = {g.address: g for g in dset.sameAddressMap}
+    assert sorted(groups[_A_SEED].chains) == ["arbitrum", "ethereum"]
+
+
+def test_deployments_network_directory_becomes_the_chain(tmp_path):
+    # deployments/<network>/<Name>.json ingestion discarded the network
+    # directory, so every hardhat-deploy address filed under chain "unknown"
+    # with chainId 0 and was excluded from the same-address grouping (which
+    # skips "unknown"). (#2586)
+    for net in ("mainnet", "arbitrum"):
+        _write(tmp_path / "deployments" / net / "Vault.json",
+               json.dumps({"address": _A_SEED}))
+    # hardhat-deploy compiler-input sidecars are not deployment records
+    _write(tmp_path / "deployments" / "mainnet" / "solcInputs" / "abc.json",
+           json.dumps({"address": _A_IMPL}))
+
+    instances = mod.enumerate_deployment_artifacts(tmp_path)
+    assert {(i.address, i.chain) for i in instances} == {
+        (_A_SEED, "ethereum"), (_A_SEED, "arbitrum")}
+
+    dset = mod.run_deployment_set(tmp_path, {"chains": []})   # offline
+    ids = {c.name: c.chainId for c in dset.chains}
+    assert ids == {"ethereum": 1, "arbitrum": 42161}
+    groups = {g.address: g for g in dset.sameAddressMap}
+    assert sorted(groups[_A_SEED].chains) == ["arbitrum", "ethereum"]
+
+
+def test_deployments_chain_id_field_wins_over_directory(tmp_path):
+    # hardhat-deploy writes the numeric chainId into the artifact; it is
+    # authoritative when the directory is a local nickname. (#2586)
+    _write(tmp_path / "deployments" / "l2" / "Vault.json",
+           json.dumps({"address": _A_SEED, "chainId": "8453"}))
+    instances = mod.enumerate_deployment_artifacts(tmp_path)
+    assert instances[0].chain == "base"
+
+
+def test_alias_chain_and_broadcast_chain_id_are_one_row(tmp_path):
+    # A chain declared under a registry alias ("mainnet") plus the same chain
+    # derived from a broadcast chain-id ("ethereum") produced TWO
+    # DeploymentChain rows with the same chainId, a duplicated instance, a
+    # duplicated unresolved lead, and a FALSE sameAddressMap CREATE2 group
+    # spanning one physical chain. (#2588)
+    _write_broadcast(tmp_path, "Deploy.s.sol", "1", {
+        "chain": 1,
+        "transactions": [{"contractAddress": _A_SEED, "contractName": "Vault"}],
+    })
+    scope = {"chains": [
+        {"name": "mainnet", "chainId": 1, "addresses": {"vault": _A_SEED}}]}
+
+    dset = mod.run_deployment_set(tmp_path, scope)            # offline
+    assert [(c.name, c.chainId, len(c.instances)) for c in dset.chains] == [
+        ("ethereum", 1, 1)]
+    assert dset.sameAddressMap == []
+    assert len([u for u in dset.unresolved if _A_SEED in u]) == 1
+
+
+def test_failed_probe_is_not_reported_as_a_clean_probe(tmp_path, monkeypatch):
+    # Every cast call failing (typo'd host, expired key, rate limit) produced an
+    # artifact identical to a successful probe that found nothing: onchainProbed
+    # True, no failure recorded, and the offline "classify via RPC" leads
+    # suppressed — leaving the auditor with LESS than a run with no --rpc. (#2590)
+    def _fake_run(cmd, cwd, timeout=600, env=None):
+        return _Proc(stdout="", returncode=1)
+
+    monkeypatch.setattr(mod, "which", lambda name: True)
+    monkeypatch.setattr(mod, "run", _fake_run)
+
+    scope = {"chains": [{"name": "ethereum", "addresses": {"vault": _A_SEED}}]}
+    dset = mod.run_deployment_set(tmp_path, scope, rpc="https://typo.example")
+
+    assert dset.onchainProbed is False
+    assert any("classify" in u for u in dset.unresolved)
+    assert "treated as offline" in dset.notes
+
+
+def test_absent_cast_with_rpc_is_not_reported_as_probed(tmp_path, monkeypatch):
+    # cast missing entirely still set onchainProbed True, i.e. an artifact that
+    # claims an on-chain probe that never happened. (#2590)
+    monkeypatch.setattr(mod, "which", lambda name: False)
+    scope = {"chains": [{"name": "ethereum", "addresses": {"vault": _A_SEED}}]}
+    dset = mod.run_deployment_set(tmp_path, scope, rpc="https://eth.example")
+    assert dset.onchainProbed is False
+    assert "cast not installed" in dset.notes
+    assert any("classify" in u for u in dset.unresolved)
+
+
+def test_free_text_chain_label_with_chain_id_is_declared(tmp_path, monkeypatch):
+    # A scope chain named with a human label ("Ethereum Mainnet") resolved to
+    # nothing, so the client's OWN declared chain — and every other candidate —
+    # was reported as an UNDECLARED cross-chain discovery. The declared numeric
+    # chainId is authoritative. (#2593)
+    def _fake_run(cmd, cwd, timeout=600, env=None):
+        if cmd[1] == "chain-id":
+            return _Proc(stdout="1")
+        if cmd[1] == "code":
+            return _Proc(stdout="0x6001")      # live wherever probed
+        return _Proc(stdout="", returncode=1)
+
+    monkeypatch.setattr(mod, "which", lambda name: True)
+    monkeypatch.setattr(mod, "run", _fake_run)
+
+    scope = {"chains": [{"name": "Ethereum Mainnet", "chainId": 1,
+                         "addresses": {"vault": _A_SEED}}]}
+    dset = mod.run_deployment_set(tmp_path, scope, rpc="https://eth.example",
+                                  allow_public_rpc=True)
+    assert all(d.chain != "ethereum" for d in dset.discoveredChains)
+    assert [c.name for c in dset.chains] == ["ethereum"]
+
+
+def test_unresolvable_declared_chain_is_surfaced(tmp_path):
+    # Without a chainId a free-text label cannot be canonicalised at all, so the
+    # cross-chain probe may still flag the client's own chain — say so instead
+    # of letting it silently inflate discoveredChains. (#2593)
+    scope = {"chains": [{"name": "Our Staging Rollup",
+                         "addresses": {"vault": _A_SEED}}]}
+    dset = mod.run_deployment_set(tmp_path, scope)            # offline
+    assert "not in the registry" in dset.notes
+    assert "our staging rollup" in dset.notes
+
+
+def test_log_words_walked_not_anchored_on_0x_prefix():
+    # _addresses_from_logs anchored on a literal "0x", so in a concatenated
+    # `cast logs` data blob it saw only the FIRST 32-byte word: a leading uint
+    # param was reported as a deployed child and the real child address was
+    # never returned. (#2759)
+    blob = "  data: 0x" + "0" * 63 + "5" + "0" * 24 + _A_CHILD1[2:]
+    assert mod._addresses_from_logs(blob) == [_A_CHILD1]
+
+
+def test_broadcast_dry_run_artifacts_are_not_deployed_instances(tmp_path):
+    # `forge script` without --broadcast writes simulation-predicted addresses
+    # to broadcast/<script>/<id>/dry-run/run-latest.json; rglob matched them, so
+    # contracts that were never deployed were ingested as real instances with
+    # the same source="broadcast" as a genuine one. (#2762)
+    _write_broadcast(tmp_path, "Deploy.s.sol", "1", {
+        "chain": 1,
+        "transactions": [{"contractAddress": _A_SEED, "contractName": "Vault"}],
+    })
+    _write(tmp_path / "broadcast" / "Deploy.s.sol" / "1" / "dry-run"
+           / "run-latest.json",
+           json.dumps({"chain": 1, "transactions": [
+               {"contractAddress": _A_IMPL, "contractName": "NeverDeployed"}]}))
+
+    instances = mod.enumerate_deployment_artifacts(tmp_path)
+    assert {i.address for i in instances} == {_A_SEED}
+
+
+def test_cross_chain_probe_uses_a_short_timeout(tmp_path, monkeypatch):
+    # Every probe call inherited the runner's 600 s default, so one unresponsive
+    # public RPC could stall Phase 0 for hours. (#2769)
+    seen: list[int] = []
+
+    def _fake_run(cmd, cwd, timeout=600, env=None):
+        seen.append(timeout)
+        if cmd[1] == "chain-id":
+            return _Proc(stdout="1")
+        return _Proc(stdout="0x")
+
+    monkeypatch.setattr(mod, "which", lambda name: True)
+    monkeypatch.setattr(mod, "run", _fake_run)
+
+    mod.probe_onchain(
+        [ContractInstance(address=_A_SEED, chain="ethereum")],
+        tmp_path, rpc="https://eth.example",
+        declared_chains={"ethereum"},
+        chain_rpcs={"base": "https://base.example"},
+    )
+    assert seen and max(seen) <= mod._LOGS_TIMEOUT
+    assert all(t <= mod._PROBE_TIMEOUT for t in seen)
+
+
+def test_cross_chain_probe_abandons_a_dead_chain(tmp_path, monkeypatch):
+    # A dead endpoint fails for EVERY address, so the uncapped loop spent
+    # len(seed_addrs) x timeout on one chain that could never answer. (#2769)
+    insts = [ContractInstance(address=f"0x{i:040x}", chain="ethereum")
+             for i in range(1000, 1010)]
+    code_calls = []
+
+    def _fake_run(cmd, cwd, timeout=600, env=None):
+        if cmd[1] == "chain-id":
+            return _Proc(stdout="1")
+        if cmd[1] == "code":
+            code_calls.append(cmd)
+            return _Proc(stdout="", returncode=1)
+        return _Proc(stdout="", returncode=1)
+
+    monkeypatch.setattr(mod, "which", lambda name: True)
+    monkeypatch.setattr(mod, "run", _fake_run)
+
+    result = mod.probe_onchain(
+        insts, tmp_path, rpc="https://eth.example",
+        declared_chains={"ethereum"},
+        chain_rpcs={"base": "https://dead.example"},
+    )
+    assert len(code_calls) == mod._PROBE_CHAIN_FAILURE_LIMIT
+    assert any("abandoned for base" in n for n in result.notes)
+
+
+def test_cross_chain_probe_caps_the_seed_list(tmp_path, monkeypatch):
+    # Nothing capped seed_addrs, so a mid-size protocol's instance list turned
+    # into hundreds of sequential subprocesses; the truncation is recorded. (#2769)
+    insts = [ContractInstance(address=f"0x{i:040x}", chain="ethereum")
+             for i in range(1000, 1040)]
+    code_calls = []
+
+    def _fake_run(cmd, cwd, timeout=600, env=None):
+        if cmd[1] == "chain-id":
+            return _Proc(stdout="1")
+        if cmd[1] == "code":
+            code_calls.append(cmd)
+            return _Proc(stdout="0x")
+        return _Proc(stdout="", returncode=1)
+
+    monkeypatch.setattr(mod, "which", lambda name: True)
+    monkeypatch.setattr(mod, "run", _fake_run)
+
+    result = mod.probe_onchain(
+        insts, tmp_path, rpc="https://eth.example",
+        declared_chains={"ethereum"},
+        chain_rpcs={"base": "https://base.example"},
+    )
+    assert len(code_calls) == mod._PROBE_SEED_CAP
+    assert any("limited to the first" in n for n in result.notes)
+
+
+def test_public_rpc_fallback_is_opt_in(tmp_path, monkeypatch):
+    # _PUBLIC_RPC sent every deployed address of a confidential target to 12
+    # third-party hosts with no way to disable the fallback, even when the
+    # auditor supplied their own node. It is now opt-in, and the resulting gap
+    # in the "missing chain" defense is recorded rather than read as "no
+    # undeclared chains". (#2776)
+    assert mod._build_chain_rpcs({"chains": []}, "https://eth.example") == {}
+
+    contacted: list[str] = []
+
+    def _fake_run(cmd, cwd, timeout=600, env=None):
+        if "--rpc-url" in cmd:
+            contacted.append(cmd[cmd.index("--rpc-url") + 1])
+        if cmd[1] == "chain-id":
+            return _Proc(stdout="1")
+        return _Proc(stdout="", returncode=1)
+
+    monkeypatch.setattr(mod, "which", lambda name: True)
+    monkeypatch.setattr(mod, "run", _fake_run)
+
+    scope = {"chains": [{"name": "ethereum", "addresses": {"vault": _A_SEED}}]}
+    dset = mod.run_deployment_set(
+        tmp_path, scope, rpc="https://my-private-node.example")
+
+    assert set(contacted) == {"https://my-private-node.example"}
+    assert not any(u in contacted for u in mod._PUBLIC_RPC.values())
+    assert "public-endpoint fallback is off" in dset.notes
+
+
+def test_in_scope_entries_are_type_and_containment_checked(tmp_path):
+    # detect_source_shapes built paths straight from scope["inScope"], so a
+    # non-string entry raised TypeError out of the whole phase and an absolute
+    # or ../ entry read files outside the repo. (#2781)
+    outside = tmp_path.parent / f"outside-{tmp_path.name}"
+    _write(outside / "Evil.sol", "contract E is UUPSUpgradeable {}")
+    repo = tmp_path / "repo"
+    _write(repo / "src" / "Good.sol", "contract G { }")
+
+    scope = {"inScope": [None, 123, {"path": "src/Good.sol"},
+                         str(outside / "Evil.sol"),
+                         f"../outside-{tmp_path.name}/Evil.sol",
+                         "src/Good.sol"]}
+    proxy_types, factories = mod.detect_source_shapes(repo, scope)  # no raise
+    assert proxy_types == []          # the out-of-repo UUPS file was not read
+    assert factories == []
+
+
+def test_in_scope_directory_entry_is_expanded(tmp_path):
+    # A directory entry used to be dropped by the later is_file() gate. (#2781)
+    _write(tmp_path / "src" / "Proxy.sol",
+           "contract P is UUPSUpgradeable { }")
+    proxy_types, _ = mod.detect_source_shapes(tmp_path, {"inScope": ["src"]})
+    assert "uups" in proxy_types
+
+
+def _proxy_probe(monkeypatch, admin_word: str, admin_rc: int = 0):
+    """Mock a UUPS/transparent proxy whose ERC-1967 admin slot is admin_word."""
+    def _fake_run(cmd, cwd, timeout=600, env=None):
+        if cmd[1] == "chain-id":
+            return _Proc(stdout="1")
+        if cmd[1] == "implementation":
+            return _Proc(stdout=_A_IMPL)
+        if cmd[1] == "storage" and mod.ERC1967_ADMIN_SLOT in cmd:
+            return _Proc(stdout=admin_word, returncode=admin_rc)
+        return _Proc(stdout="", returncode=1)
+
+    monkeypatch.setattr(mod, "which", lambda name: True)
+    monkeypatch.setattr(mod, "run", _fake_run)
+
+
+def test_proxy_type_distinguishes_transparent_from_uups(tmp_path, monkeypatch):
+    # ERC1967_ADMIN_SLOT was defined but never read, so every on-chain-resolved
+    # proxy was emitted as proxyType="erc1967" — a distinction the Phase-4
+    # upgradeability lane depends on. (#3026)
+    _proxy_probe(monkeypatch, _word(_A_BEACON))
+    insts = [ContractInstance(address=_A_SEED, chain="ethereum")]
+    res = mod.probe_onchain(insts, tmp_path, rpc="https://eth.example")
+    assert res.pairs[0].proxyType == "transparent"
+
+    _proxy_probe(monkeypatch, _ZERO_WORD)
+    insts = [ContractInstance(address=_A_SEED, chain="ethereum")]
+    res = mod.probe_onchain(insts, tmp_path, rpc="https://eth.example")
+    assert res.pairs[0].proxyType == "uups"
+
+
+def test_proxy_type_withheld_when_the_admin_slot_read_fails(
+        tmp_path, monkeypatch):
+    # An unreadable admin slot must not be reported as "no admin" (i.e. UUPS) —
+    # a failed call is not evidence. (#3026)
+    _proxy_probe(monkeypatch, "", admin_rc=1)
+    insts = [ContractInstance(address=_A_SEED, chain="ethereum")]
+    res = mod.probe_onchain(insts, tmp_path, rpc="https://eth.example")
+    assert res.pairs[0].proxyType == "erc1967"
+
+
+def test_erc1967_impl_slot_is_read_when_implementation_fails(
+        tmp_path, monkeypatch):
+    # ERC1967_IMPL_SLOT was dead code: with `cast implementation` unavailable or
+    # reverting (a transparent proxy called by a non-admin) the proxy was never
+    # classified at all. (#3026)
+    def _fake_run(cmd, cwd, timeout=600, env=None):
+        if cmd[1] == "chain-id":
+            return _Proc(stdout="1")
+        if cmd[1] == "storage" and mod.ERC1967_IMPL_SLOT in cmd:
+            return _Proc(stdout=_word(_A_IMPL))
+        if cmd[1] == "storage" and mod.ERC1967_ADMIN_SLOT in cmd:
+            return _Proc(stdout=_word(_A_BEACON))
+        return _Proc(stdout="", returncode=1)
+
+    monkeypatch.setattr(mod, "which", lambda name: True)
+    monkeypatch.setattr(mod, "run", _fake_run)
+
+    insts = [ContractInstance(address=_A_SEED, chain="ethereum")]
+    res = mod.probe_onchain(insts, tmp_path, rpc="https://eth.example")
+    assert insts[0].kind == "proxy"
+    assert res.pairs[0].implementation == _A_IMPL
+    assert res.pairs[0].proxyType == "transparent"
+
+
+def test_factory_join_withholds_an_ambiguous_contract_name(tmp_path):
+    # The factory-address join must not attach the address of the CHILD the
+    # factory deploys: a file declaring both `contract VaultFactory` and
+    # `contract Vault` gives no sound key, and enumerating the vault's logs as
+    # factory children would fabricate a child set. (#2579)
+    _write(tmp_path / "src" / "Pair.sol",
+           "contract VaultFactory { function createVault() external "
+           "{ emit VaultDeployed(address(0)); } }\n"
+           "contract Vault { }\n")
+    _write_broadcast(tmp_path, "Deploy.s.sol", "1", {
+        "chain": 1,
+        "transactions": [{"contractAddress": _A_SEED, "contractName": "Vault"}],
+    })
+    _proxy_types, found = mod._scan_factory_sources(tmp_path, {})
+    assert found[0].names == {"Pair"}      # neither declared name is usable
+    mod._correlate_factory_addresses(
+        found, mod.enumerate_deployment_artifacts(tmp_path))
+    assert found[0].entry.address == ""
+
+
+def test_probe_failure_note_redacts_the_rpc_url(tmp_path, monkeypatch):
+    # The recorded failure reason must not carry the RPC url back into the
+    # artifact: cast echoes the failing url (which may embed an API key) and
+    # this phase's contract is that RPC secrets never reach disk. (#2590)
+    def _fake_run(cmd, cwd, timeout=600, env=None):
+        p = _Proc(stdout="", returncode=1)
+        p.stderr = ("Error: error sending request for url "
+                    "(https://eth.example/v2/SECRETKEY123)")
+        return p
+
+    monkeypatch.setattr(mod, "which", lambda name: True)
+    monkeypatch.setattr(mod, "run", _fake_run)
+
+    scope = {"chains": [{"name": "ethereum", "addresses": {"vault": _A_SEED}}]}
+    dset = mod.run_deployment_set(
+        tmp_path, scope, rpc="https://eth.example/v2/SECRETKEY123")
+    assert "SECRETKEY123" not in dset.notes
+    assert "<rpc>" in dset.notes

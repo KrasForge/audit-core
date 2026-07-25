@@ -13,7 +13,7 @@ paid APIs. Produces ``effort-estimate.json``.
 from __future__ import annotations
 
 import re
-from datetime import date, timedelta
+from datetime import date
 from pathlib import Path
 
 from audit_core.models import EffortEstimate, EffortSegment
@@ -45,9 +45,17 @@ _MULTIPLIER_FLOOR = 0.5
 _COMPLEXITY_SIGNALS: list[tuple[re.Pattern[str], float, str]] = [
     (re.compile(r"\bassembly\s*(?:\(\s*\"memory-safe\"\s*\))?\s*\{"), 2.0,
      "inline-assembly"),
+    # ×3.0 is the single largest amplifier in the model, so its alternatives are
+    # anchored (#2819): the old unanchored `pairing` fired on the English
+    # participles in `// repairing the accounting bug` / `// despairing about
+    # gas`, and a bare case-insensitive `Verifier` scored a plain ECDSA
+    # `SignatureVerifier` as novel crypto — tripling a segment's review-days off
+    # prose. Only ZK-flavoured verifier names (Groth16Verifier, PlonkVerifier,
+    # IVerifier, …) count now.
     (re.compile(
-        r"Verifier|verify_?proof|snark|plonk|groth16|circom|pairing|bn254"
-        r"|zk[_-]?proof|ecPairing",
+        r"\bverify_?proof\b|snarks?\b|\bplonk|\bgroth16\b|\bcircom\b"
+        r"|\bpairing\b|ecpairing|\bbn254\b|\bzk[_-]?proof\b|\bIVerifier\b"
+        r"|\b(?:zk|snark|plonk|groth16|halo2|stark|nova|risc0|sp1)\w*verifier\b",
         re.IGNORECASE), 3.0, "novel-crypto-zk"),
     (re.compile(
         r"mulDiv|FullMath|PRBMath|FixedPoint|UD60x18|SD59x18|\bWAD\b|\bRAY\b"
@@ -104,6 +112,30 @@ _EXT_BY_FRAMEWORK: dict[str, tuple[str, ...]] = {
 }
 _DEFAULT_SOURCE_EXTS: tuple[str, ...] = ("*.sol",)
 
+# Source dirs globbed when the scope declares no explicit ``inScope`` list.
+_SOURCE_DIRS: tuple[str, ...] = ("src", "contracts", "solidity", "protocol")
+
+# Cap on a single source read, mirroring ``target_profile._MAX_READ_BYTES``
+# (#1749). An in-repo multi-GB blob — or a symlink to one — listed in ``inScope``
+# used to be slurped whole into memory by the complexity scan (#2825).
+_MAX_READ_BYTES = 5_000_000
+
+# Comment syntax by source extension: ``(line markers, (open, close) blocks)``.
+# The Phase 1 counter only knows ``//`` and ``/* */``, so the Vyper/FunC
+# extensions ``_EXT_BY_FRAMEWORK`` deliberately globs had their ``#``, ``"""``
+# and ``;;`` comment lines counted as logical code — a 17× nSLOC overstatement on
+# a comment-heavy Vyper file, straight into the review-day budget (#2807).
+_C_STYLE_PROFILE: tuple[tuple[str, ...], tuple[tuple[str, str], ...]] = (
+    ("//",), (("/*", "*/"),),
+)
+_COMMENT_PROFILES: dict[
+    str, tuple[tuple[str, ...], tuple[tuple[str, str], ...]]
+] = {
+    ".vy": (("#",), (('"""', '"""'), ("'''", "'''"))),
+    ".fc": ((";;",), (("{-", "-}"),)),
+    ".func": ((";;",), (("{-", "-}"),)),
+}
+
 
 def _log(msg: str) -> None:
     log(PHASE, msg)
@@ -128,14 +160,121 @@ def _int(value: object, default: int = 0) -> int:
         return default
 
 
+def _read_capped(path: Path) -> str | None:
+    """Read up to ``_MAX_READ_BYTES`` chars of ``path``; ``None`` on OSError."""
+    try:
+        with path.open("r", errors="replace") as fh:
+            return fh.read(_MAX_READ_BYTES)
+    except OSError:
+        return None
+
+
+def _profile_for(path: Path) -> tuple[tuple[str, ...], tuple[tuple[str, str], ...]]:
+    """Comment syntax for ``path``, defaulting to the C-style ``//`` + ``/* */``."""
+    return _COMMENT_PROFILES.get(path.suffix.lower(), _C_STYLE_PROFILE)
+
+
+def _strip_line(
+    line: str,
+    closing: str,
+    line_markers: tuple[str, ...],
+    block_pairs: tuple[tuple[str, str], ...],
+) -> tuple[str, str]:
+    """Return ``(code outside comments, still-open block delimiter)`` (#2807)."""
+    out: list[str] = []
+    i, n = 0, len(line)
+    while i < n:
+        if closing:
+            end = line.find(closing, i)
+            if end == -1:
+                return "".join(out), closing
+            i, closing = end + len(closing), ""
+            continue
+        cut, opener, close_tok = -1, "", ""
+        for mark in line_markers:
+            pos = line.find(mark, i)
+            if pos != -1 and (cut == -1 or pos < cut):
+                cut, opener, close_tok = pos, mark, ""
+        for open_tok, close in block_pairs:
+            pos = line.find(open_tok, i)
+            if pos != -1 and (cut == -1 or pos < cut):
+                cut, opener, close_tok = pos, open_tok, close
+        if cut == -1:
+            out.append(line[i:])
+            break
+        out.append(line[i:cut])
+        if not close_tok:  # line comment — the rest of the line is prose
+            break
+        i, closing = cut + len(opener), close_tok
+    return "".join(out), closing
+
+
+def _count_nsloc_profiled(
+    files: list[Path],
+    line_markers: tuple[str, ...],
+    block_pairs: tuple[tuple[str, str], ...],
+) -> int:
+    """Count non-blank, non-comment lines under a non-C-style comment syntax."""
+    total = 0
+    for f in files:
+        text = _read_capped(f)
+        if text is None:
+            continue
+        closing = ""  # block-comment state is per file, as in Phase 1
+        for line in text.splitlines():
+            code, closing = _strip_line(line, closing, line_markers, block_pairs)
+            if code.strip():
+                total += 1
+    return total
+
+
 def count_nsloc(files: list[Path]) -> int:
-    """Non-blank, non-comment logical line count over Solidity/Rust files."""
-    # Reuse the Phase 1 counter so pre-scan and locked estimates agree.
+    """Non-blank, non-comment logical line count over the in-scope source.
+
+    C-style sources (Solidity/Rust/Cairo/Move/Sway/Tact/Aiken) go through the
+    Phase 1 counter so pre-scan and locked estimates agree; the extensions whose
+    comment syntax it does not model — hash/docstring-commented Vyper,
+    ``;;``-commented FunC — are counted here against their own profile instead
+    of having every comment line billed as reviewable code (#2807).
+    """
     from audit_core.phases.p1_fingerprinting.surface_scan import (
         _count_nsloc_native,
     )
 
-    return _count_nsloc_native(files)
+    c_style: list[Path] = []
+    by_suffix: dict[str, list[Path]] = {}
+    for f in files:
+        suffix = f.suffix.lower()
+        if suffix in _COMMENT_PROFILES:
+            by_suffix.setdefault(suffix, []).append(f)
+        else:
+            c_style.append(f)
+
+    total = _count_nsloc_native(c_style) if c_style else 0
+    for suffix, group in by_suffix.items():
+        line_markers, block_pairs = _COMMENT_PROFILES[suffix]
+        total += _count_nsloc_profiled(group, line_markers, block_pairs)
+    return total
+
+
+def _code_text(path: Path) -> str | None:
+    """Comment-stripped source for signal matching; ``None`` when unreadable.
+
+    Complexity multipliers are meant to reflect *code*, not prose: matching the
+    raw text let an English participle in a comment fire the ×3.0
+    novel-crypto-zk factor and triple a segment's review-days (#2819). The read
+    is capped, so an oversized in-scope blob can't exhaust memory (#2825).
+    """
+    text = _read_capped(path)
+    if text is None:
+        return None
+    line_markers, block_pairs = _profile_for(path)
+    out: list[str] = []
+    closing = ""
+    for line in text.splitlines():
+        code, closing = _strip_line(line, closing, line_markers, block_pairs)
+        out.append(code)
+    return "\n".join(out)
 
 
 def _tier_for(multiplier: float) -> str:
@@ -146,14 +285,42 @@ def _tier_for(multiplier: float) -> str:
 
 
 def _in_scope_files(repo: Path, scope: dict) -> list[Path]:
-    """Resolve the in-scope source files, or fall back to source dirs."""
+    """Resolve the in-scope source files, or fall back to source dirs.
+
+    Mirrors the hardened ``target_profile._resolve_source_files`` (#1749), which
+    this used to be a weaker copy of. ``inScope`` is untrusted: a non-string
+    entry (an object-shaped scope table, a stray ``null``) crashed the whole tool
+    on ``repo / entry`` instead of degrading (#2612); a directory entry — what
+    competition scope tables actually list — was dropped by the later
+    ``is_file()`` gate, collapsing the estimate to 0 nSLOC (#2794); and an
+    absolute path or ``..`` traversal escaped the repo and was read and scanned
+    (#2825).
+    """
     framework = str(_dict(scope.get("target")).get("framework", "")).lower()
-    in_scope = scope.get("inScope", [])
-    if in_scope:
-        return [repo / f for f in in_scope]
     exts = _EXT_BY_FRAMEWORK.get(framework, _DEFAULT_SOURCE_EXTS)
-    files: list[Path] = []
-    for d in ("src", "contracts", "solidity", "protocol"):
+    in_scope = scope.get("inScope")
+    if isinstance(in_scope, list) and in_scope:
+        repo_root = repo.resolve()
+        files: list[Path] = []
+        for entry in in_scope:
+            if not isinstance(entry, str):
+                continue
+            candidate = repo / entry
+            try:
+                resolved = candidate.resolve()
+            except OSError:
+                continue
+            if not resolved.is_relative_to(repo_root):
+                continue  # absolute path or ../ traversal escapes the repo
+            if resolved.is_dir():
+                for ext in exts:
+                    files.extend(sorted(resolved.rglob(ext)))
+            else:
+                files.append(candidate)
+        return files
+
+    files = []
+    for d in _SOURCE_DIRS:
         src = repo / d
         if src.is_dir():
             for ext in exts:
@@ -162,18 +329,24 @@ def _in_scope_files(repo: Path, scope: dict) -> list[Path]:
 
 
 def _segment_key(repo: Path, path: Path) -> str:
-    """Group files into a review segment by their top-level source subdir."""
+    """Group files into a review segment by their top-level source subdir.
+
+    A file sitting directly under the source root belongs to a shared "root"
+    segment. The old pair of branches both returned ``parts[0]``, so such a file
+    became its own single-file segment — and because complexity factors compose
+    multiplicatively *within* a segment, byte-identical code scored ×2.0 twice
+    when flat in ``src/`` but ×4.0 once under ``src/core/``, i.e. the estimate
+    tracked directory nesting rather than the code (#2799).
+    """
     try:
         rel = path.resolve().relative_to(repo.resolve())
     except (ValueError, OSError):
         rel = path
     parts = rel.parts
     # Strip a leading src/contracts/ wrapper so segments are meaningful.
-    if parts and parts[0] in ("src", "contracts", "solidity", "protocol"):
+    if parts and parts[0] in _SOURCE_DIRS:
         parts = parts[1:]
-    if len(parts) >= 2:
-        return parts[0]
-    return parts[0] if parts else "root"
+    return parts[0] if len(parts) >= 2 else "root"
 
 
 def _codebase_factors(
@@ -222,9 +395,8 @@ def build_segments(
         matched: list[tuple[float, str]] = []
         seen: set[str] = set()
         for f in files:
-            try:
-                text = f.read_text(errors="replace")
-            except OSError:
+            text = _code_text(f)
+            if text is None:
                 continue
             for pat, mult, label in _COMPLEXITY_SIGNALS:
                 if label not in seen and pat.search(text):
@@ -272,9 +444,15 @@ def _window_dates(scope: dict) -> tuple[date, date] | None:
 
 
 def _window_days(scope: dict) -> int:
-    """Calendar days between engagement start and end dates, if both present."""
+    """Calendar days in the *inclusive* engagement window, if both dates present.
+
+    Inclusive to agree with ``_business_days`` (#3032): the exclusive count made
+    a single-day engagement report ``windowDays=0`` next to
+    ``windowBusinessDays=1``, two contradictory numbers in the client-facing
+    terms that ``rules_of_engagement`` reads side by side.
+    """
     dates = _window_dates(scope)
-    return (dates[1] - dates[0]).days if dates else 0
+    return (dates[1] - dates[0]).days + 1 if dates else 0
 
 
 def _business_days(scope: dict) -> int:
@@ -282,17 +460,20 @@ def _business_days(scope: dict) -> int:
 
     The coverage gate is measured in usable *business* days, not raw calendar
     days — a 10-calendar-day window spanning a weekend is not 10 review-days.
+
+    Closed-form rather than a day-by-day walk (#2786): the old loop was O(window)
+    and raised an unhandled ``OverflowError`` when the cursor stepped past
+    ``date.max``, aborting the tool on the schema-valid open-ended sentinel
+    ``endDate: "9999-12-31"``.
     """
     dates = _window_dates(scope)
     if not dates:
         return 0
     d0, d1 = dates
-    days, cur = 0, d0
-    while cur <= d1:
-        if cur.weekday() < 5:  # Mon–Fri
-            days += 1
-        cur += timedelta(days=1)
-    return days
+    total = (d1 - d0).days + 1
+    full_weeks, rem = divmod(total, 7)
+    return full_weeks * 5 + sum(
+        1 for i in range(rem) if (d0.weekday() + i) % 7 < 5)
 
 
 def _parallel_efficiency(auditors: int) -> float:
@@ -323,6 +504,11 @@ def compute_coverage(
         GATE           = calendar_days ≤ usable ? PASS : FAIL
     """
     auditors = max(1, auditors)
+    # Overhead is additive slack on top of review, so it can never be negative.
+    # ``--overhead -2`` (argparse has no bounds) used to produce negative
+    # auditor-days and calendar-days and hence an automatic PASS on any window,
+    # with the report printing "review × -1.00" (#3037).
+    overhead = max(0.0, overhead)
     auditor_days = round(review_days * (1 + overhead), 2)
     eff = _parallel_efficiency(auditors)
     calendar_days = round(auditor_days / (auditors * eff), 2)
@@ -332,6 +518,39 @@ def compute_coverage(
     else:
         gate = "pass" if calendar_days <= usable else "fail"
     return auditor_days, eff, calendar_days, usable, gate
+
+
+def _zero_work_lever(scope: dict, est: EffortEstimate) -> str:
+    """Diagnostic for a coverage gate that would otherwise PASS on 0 review-days.
+
+    Names the actual reason the size axis came out empty so the operator can fix
+    it, instead of the artifact reading as a clean green-light (#2615).
+    """
+    if est.nslocTotal > 0:
+        return (
+            f"gate would PASS on 0 review-days although the model counted "
+            f"{est.nslocTotal} nSLOC ({est.nslocSource}) — the size and effort "
+            f"axes contradict each other; cannot gate coverage"
+        )
+    in_scope = scope.get("inScope")
+    entries = in_scope if isinstance(in_scope, list) else []
+    if entries:
+        declared = [s for s in entries if isinstance(s, str)]
+        if declared:
+            return (
+                f"pre-scan resolved no reviewable code although scope declares "
+                f"{len(declared)} in-scope path(s) — cannot gate coverage; "
+                f"resolve the scope paths or run Phase 1 first"
+            )
+        return (
+            f"scope.inScope holds {len(entries)} entry/entries but none is a "
+            f"path string — cannot gate coverage; fix the scope table"
+        )
+    return (
+        "no inScope declared and the fallback glob found no source under "
+        f"{'/'.join(_SOURCE_DIRS)} — cannot gate coverage; point the scope at "
+        "the real source root or run Phase 1 first"
+    )
 
 
 def run_effort_estimate(
@@ -371,6 +590,14 @@ def run_effort_estimate(
     _log("starting effort estimate")
     est = EffortEstimate(baselineNslocPerDay=BASELINE_NSLOC_PER_DAY)
     est.auditors = max(1, auditors)
+    # Clamp here too, so the artifact records the overhead actually applied
+    # rather than the negative one the caller passed (#3037).
+    if overhead < 0:
+        est.levers.append(
+            f"overhead {overhead} is negative — clamped to 0.0; overhead is "
+            f"additive slack on review time, so it cannot reduce auditor-days"
+        )
+        overhead = 0.0
     est.overheadFraction = overhead
 
     est.segments = build_segments(repo, scope, target_profile)
@@ -393,14 +620,23 @@ def run_effort_estimate(
         est.nslocTotal = prescan_nsloc
         est.nslocSource = "pre-scan"
 
-    est.reviewDaysTotal = round(sum(s.auditorDays for s in est.segments), 2)
+    # Aggregate the *unrounded* per-segment review-days and round once at the
+    # end; ``EffortSegment.auditorDays`` stays rounded for display only. Rounding
+    # each segment to 2 dp first threw the total away on small segments — a
+    # 4-nSLOC segment rounded to 0.0 days, and the fingerprint rescale below then
+    # multiplied 0.0 by anything, PASSing the gate on a 20 000-nSLOC target
+    # (#2609) — and on larger ones the residual was amplified by the scale
+    # factor, so *adding* in-scope code could lower the estimate by 40% (#2813).
+    review_days_exact = sum(
+        s.nsloc * s.multiplier / BASELINE_NSLOC_PER_DAY for s in est.segments)
+    est.reviewDaysTotal = round(review_days_exact, 2)
     if est.nslocSource == "fingerprint" and fp_nsloc:
         if prescan_nsloc:
             # Fingerprint nSLOC differs from the segment sum: scale review days
             # so the total tracks the authoritative count while preserving the
             # complexity mix.
             est.reviewDaysTotal = round(
-                est.reviewDaysTotal * fp_nsloc / prescan_nsloc, 2)
+                review_days_exact * fp_nsloc / prescan_nsloc, 2)
         else:
             # Pre-scan resolved zero in-scope files (a non-Solidity target the
             # fallback glob can't see, or inScope paths that don't resolve at
@@ -428,23 +664,17 @@ def run_effort_estimate(
         overhead=overhead,
     )
 
-    # A zero-work "pass" is a self-contradictory false green-light: when the
-    # pre-scan resolved no reviewable code AND no Phase 1 fingerprint supplied a
-    # count, calendar-days is 0 and the gate PASSes against any window even
-    # though the scope declares files we simply failed to measure. Force the gate
-    # to "unknown" so the engagement isn't silently cleared (mirrors the
-    # fingerprint-path guard, #1745).
-    if (est.coverageGate == "pass" and est.nslocTotal <= 0
-            and est.nslocSource != "fingerprint"):
-        declared = [s for s in (scope.get("inScope") or []) if isinstance(s, str)]
-        if declared:
-            est.coverageGate = "unknown"
-            est.levers.append(
-                f"pre-scan resolved no reviewable code although scope declares "
-                f"{len(declared)} in-scope path(s) and no Phase 1 fingerprint was "
-                f"supplied — cannot gate coverage; resolve the scope paths or run "
-                f"Phase 1 first"
-            )
+    # A zero-work "pass" is a self-contradictory false green-light: calendar-days
+    # is 0, so the gate clears any window even though we simply failed to measure
+    # the code. Force "unknown" for *every* such case and vary only the
+    # diagnostic. The old guard fired only when ``inScope`` was declared — a repo
+    # whose sources sit outside src/contracts/solidity/protocol with no inScope
+    # was cleared silently, with no levers at all (#2615) — and skipped the
+    # fingerprint path entirely, so a mis-declared scope on a large target slipped
+    # through as well (#2609).
+    if est.coverageGate == "pass" and est.reviewDaysTotal <= 0:
+        est.coverageGate = "unknown"
+        est.levers.append(_zero_work_lever(scope, est))
 
     if est.coverageGate == "unknown" and est.windowBusinessDays <= 0:
         # "unknown" specifically because no engagement window was set (the

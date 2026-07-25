@@ -140,13 +140,22 @@ def test_effort_formula_matches_docs_5_5_worked_example() -> None:
 
 
 def test_effort_coverage_gate_pass(tmp_path: Path) -> None:
-    _write(tmp_path / "src" / "S.sol", "contract S { uint256 x; }")
+    # A PASS now has to be earned on non-zero review-days: the one-liner this
+    # used to use scored 0.0 review-days, i.e. exactly the zero-work green-light
+    # the gate must refuse (#2609). windowDays is inclusive, matching
+    # windowBusinessDays — 2026-07-01..07-30 is a 30-day window (#3032).
+    _write(tmp_path / "src" / "S.sol",
+           "contract S {\n"
+           "    uint256 x;\n"
+           "    function set(uint256 v) external { x = v; }\n"
+           "}")
     scope = {
         "inScope": ["src/S.sol"],
         "engagement": {"startDate": "2026-07-01", "endDate": "2026-07-30"},
     }
     est = run_effort_estimate(tmp_path, scope)
-    assert est.windowDays == 29
+    assert est.windowDays == 30
+    assert est.reviewDaysTotal > 0
     assert est.coverageGate == "pass"
     assert est.nslocSource == "pre-scan"
 
