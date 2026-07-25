@@ -5360,6 +5360,24 @@ def _cmd_review_workspace(args: argparse.Namespace) -> None:
 # ── Phase 4C — Manual Findings Collection (Human-in-the-Loop) ───────────
 
 
+def _emit_persisted(path: Path, fallback: dict, *, markdown: bool = False) -> None:
+    """Emit the artifact **as `manual_findings._save` wrote it**.
+
+    The 4C recorders persist a key-preserving merge (atomic temp+fsync+replace),
+    then the shell re-serialized the *typed* return value over it — deleting
+    every key outside the dataclass field set, including p5's
+    `dynamicallyConfirmed`/`tool`/`counterexample`/`method` feedback that p6
+    consumes and any top-level key other than findings/notes, and downgrading
+    the atomic replace to a truncating write_text. Read back what was actually
+    written and render from that. (#2347, #2349)
+    """
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        data = fallback
+    _emit(path, data, markdown=markdown)
+
+
 def _cmd_add_finding(args: argparse.Namespace) -> None:
     from audit_core.phases.p4_manual_review.manual_findings import add_finding
 
@@ -5385,7 +5403,7 @@ def _cmd_add_finding(args: argparse.Namespace) -> None:
         needsFormal=args.needs_formal,
         finding_id=args.finding_id,
     )
-    _emit(p4 / "findings.json", result.to_dict())
+    _emit_persisted(p4 / "findings.json", result.to_dict())
 
 
 def _cmd_add_suspicious_site(args: argparse.Namespace) -> None:
@@ -5408,7 +5426,7 @@ def _cmd_add_suspicious_site(args: argparse.Namespace) -> None:
         hypothesis=args.hypothesis,
         riskCluster=args.risk_cluster,
     )
-    _emit(p4 / "suspicious-sites.json", result.to_dict())
+    _emit_persisted(p4 / "suspicious-sites.json", result.to_dict())
 
 
 def _cmd_promote_candidate(args: argparse.Namespace) -> None:
@@ -5430,7 +5448,7 @@ def _cmd_promote_candidate(args: argparse.Namespace) -> None:
         attackPath=args.attack_path,
         readyForPoc=args.ready_for_poc,
     )
-    _emit(p4 / "exploit-candidates.json", result.to_dict())
+    _emit_persisted(p4 / "exploit-candidates.json", result.to_dict())
 
 
 def _cmd_add_untested_invariant(args: argparse.Namespace) -> None:
@@ -5450,7 +5468,7 @@ def _cmd_add_untested_invariant(args: argparse.Namespace) -> None:
         source=args.source,
         invariant_id=args.invariant_id,
     )
-    _emit(p4 / "untested-invariants.json", result.to_dict())
+    _emit_persisted(p4 / "untested-invariants.json", result.to_dict())
 
 
 def _cmd_remediation_check(args: argparse.Namespace) -> None:
@@ -8895,16 +8913,19 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_af.add_argument("--title", type=str, required=True)
     p_af.add_argument("--severity", type=str, required=True)
     p_af.add_argument("--description", type=str, required=True)
-    p_af.add_argument("--file", type=str, default="")
-    p_af.add_argument("--line", type=int, default=0)
-    p_af.add_argument("--lane", type=str, default="")
-    p_af.add_argument("--status", type=str, default="open")
-    p_af.add_argument("--risk-cluster", type=str, default="", dest="risk_cluster")
-    p_af.add_argument("--attack-objective", type=int, default=0, dest="attack_objective")
-    p_af.add_argument("--hypothesis", type=str, default="")
-    p_af.add_argument("--needs-poc", action="store_true", dest="needs_poc")
-    p_af.add_argument("--needs-fuzz", action="store_true", dest="needs_fuzz")
-    p_af.add_argument("--needs-formal", action="store_true", dest="needs_formal")
+    # Optional 4C fields default to None = "not supplied", so a re-touch of an
+    # existing record overlays only what the user actually passed instead of
+    # resetting the rest to argparse defaults. (#2351)
+    p_af.add_argument("--file", type=str, default=None)
+    p_af.add_argument("--line", type=int, default=None)
+    p_af.add_argument("--lane", type=str, default=None)
+    p_af.add_argument("--status", type=str, default=None)
+    p_af.add_argument("--risk-cluster", type=str, default=None, dest="risk_cluster")
+    p_af.add_argument("--attack-objective", type=int, default=None, dest="attack_objective")
+    p_af.add_argument("--hypothesis", type=str, default=None)
+    p_af.add_argument("--needs-poc", action="store_true", default=None, dest="needs_poc")
+    p_af.add_argument("--needs-fuzz", action="store_true", default=None, dest="needs_fuzz")
+    p_af.add_argument("--needs-formal", action="store_true", default=None, dest="needs_formal")
     p_af.add_argument("--finding-id", type=str, default="", dest="finding_id")
     p_af.add_argument(
         "--output-dir", type=Path, default=None,
@@ -8922,10 +8943,10 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_ss.add_argument("--file", type=str, required=True)
     p_ss.add_argument("--function", type=str, required=True)
     p_ss.add_argument("--reason", type=str, required=True)
-    p_ss.add_argument("--lane", type=str, default="")
-    p_ss.add_argument("--severity", type=str, default="")
-    p_ss.add_argument("--hypothesis", type=str, default="")
-    p_ss.add_argument("--risk-cluster", type=str, default="", dest="risk_cluster")
+    p_ss.add_argument("--lane", type=str, default=None)
+    p_ss.add_argument("--severity", type=str, default=None)
+    p_ss.add_argument("--hypothesis", type=str, default=None)
+    p_ss.add_argument("--risk-cluster", type=str, default=None, dest="risk_cluster")
     p_ss.add_argument(
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
@@ -8943,8 +8964,8 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_pc.add_argument("--title", type=str, required=True)
     p_pc.add_argument("--severity", type=str, required=True)
     p_pc.add_argument("--attack-path", type=str, required=True, dest="attack_path")
-    p_pc.add_argument("--lane", type=str, default="")
-    p_pc.add_argument("--ready-for-poc", action="store_true", dest="ready_for_poc")
+    p_pc.add_argument("--lane", type=str, default=None)
+    p_pc.add_argument("--ready-for-poc", action="store_true", default=None, dest="ready_for_poc")
     p_pc.add_argument(
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
@@ -8959,8 +8980,8 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_ui.add_argument("repo", type=Path, help="Path to the target repository")
     p_ui.add_argument("--description", type=str, required=True)
-    p_ui.add_argument("--category", type=str, default="")
-    p_ui.add_argument("--source", type=str, default="")
+    p_ui.add_argument("--category", type=str, default=None)
+    p_ui.add_argument("--source", type=str, default=None)
     p_ui.add_argument("--invariant-id", type=str, default="", dest="invariant_id")
     p_ui.add_argument(
         "--output-dir", type=Path, default=None,

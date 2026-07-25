@@ -4241,6 +4241,12 @@ class UpgradeCheck:
     tool: str = ""
     passed: bool = False
     findings: list[str] = field(default_factory=list)
+    # Why the validator did not run (binary absent, precondition unmet). A
+    # check that never executed is NOT a pass: `passed=False` with a
+    # skippedReason is "unknown", and the renderer shows "skipped" rather than
+    # a pass/fail cell, so an unvalidated upgradeable target cannot render as
+    # two green rows. "" = the check actually ran. (#2354)
+    skippedReason: str = ""
 
 
 @dataclass
@@ -4458,6 +4464,13 @@ class FindingProposalApplyResult(_Artefact):
     skipped: list = field(default_factory=list)
     addedCount: int = 0
     notes: str = ""
+    # The accumulating apply history and the agent's proposals, declared here so
+    # the shell's write of this model no longer destroys them. Previously
+    # `_append_apply_provenance` persisted both and the CLI/MCP callers
+    # immediately rewrote the file with a model that declared neither, so the
+    # audit trail never survived a single run. (#2364)
+    proposals: list = field(default_factory=list)
+    runs: list = field(default_factory=list)
 
 
 # ── surface-sweep.json (#1968) ───────────────────────────────────────────────

@@ -30,7 +30,8 @@
     {
       "tool": "",
       "passed": false,
-      "findings": []
+      "findings": [],
+      "skippedReason": ""
     }
   ],
   "gasPatterns": [

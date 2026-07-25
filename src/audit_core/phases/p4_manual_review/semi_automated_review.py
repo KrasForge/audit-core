@@ -167,6 +167,10 @@ _FEE_RE = re.compile(
 # pre-``//`` code slice so a trailing comment word can't false-positive.
 _ROUNDING_RE = re.compile(r"(?<![/*])/\s*[\w(]")
 
+# Lines that cannot contain arithmetic: an import path's `/` and a pragma's
+# version `/` are not rounding. (#2353)
+_NON_ARITHMETIC_LINE_RE = re.compile(r"^\s*(?:import\b|pragma\b|//|\*|/\*)")
+
 # Regex to extract Solidity types from state variable declarations and
 # function return types.  Matches patterns like:
 #   uint256 public totalAssets;
@@ -267,8 +271,21 @@ def extract_accounting_equations(
         acct_hits: list[AccountingVar] = []
         rounding_hits: list[str] = []
         share_equations: list[str] = []
+        # Tracks whether the current line sits inside a `/* … */` block, so a
+        # `/` in NatSpec prose ("proposals and/or vetoes") is not a rounding
+        # site. Cheap single-pass state, not a full lexer. (#2353)
+        in_block_comment = False
 
         for i, line in enumerate(text.splitlines(), 1):
+            was_in_block = in_block_comment
+            opens, closes = line.count("/*"), line.count("*/")
+            if opens > closes:
+                in_block_comment = True
+            elif closes > 0 and closes >= opens:
+                in_block_comment = False
+            # A line that *starts* inside a block comment is comment text, even
+            # if it also closes the block.
+            in_block_comment_line = was_in_block or (opens > 0 and closes == 0)
             if _ACCOUNTING_RE.search(line):
                 m = _ACCOUNTING_RE.search(line)
                 name = m.group(1) if m else ""
@@ -291,7 +308,18 @@ def extract_accounting_equations(
             # trailing comment word can't false-positive, and match a division
             # whose denominator is a word or ``(`` (parenthesised denominator).
             code = line.split("//", 1)[0]
-            if _ROUNDING_RE.search(code):
+            # `_ROUNDING_RE` records any `/` followed by a word char or `(` as a
+            # suspicious-rounding site. The `//`-slice above and the `(?<![/*])`
+            # lookbehind cover line and block *delimiters*, but not the `/` in a
+            # relative import path (`"./interfaces/IVault.sol"`) nor a `/` inside
+            # a block-comment *body* ("proposals and/or vetoes") — so contracts
+            # with zero arithmetic got an AccountingEquation, and
+            # `_pass3_rounding_propagation` escalated the flow's risk from low
+            # to medium on it. Imports/pragmas carry no arithmetic, and
+            # comment bodies are not code. (#2353)
+            if (not _NON_ARITHMETIC_LINE_RE.match(code)
+                    and not in_block_comment_line
+                    and _ROUNDING_RE.search(code)):
                 rounding_hits.append(f"{rel}:{i}: {line.strip()}")
             # Detect share-price equations (e.g. amount * totalSupply / totalAssets)
             seq = _SHARE_EQUATION_RE.search(line)
@@ -371,8 +399,21 @@ def _extract_rs_accounting(
         acct_hits: list[AccountingVar] = []
         rounding_hits: list[str] = []
         share_equations: list[str] = []
+        # Tracks whether the current line sits inside a `/* … */` block, so a
+        # `/` in NatSpec prose ("proposals and/or vetoes") is not a rounding
+        # site. Cheap single-pass state, not a full lexer. (#2353)
+        in_block_comment = False
 
         for i, line in enumerate(text.splitlines(), 1):
+            was_in_block = in_block_comment
+            opens, closes = line.count("/*"), line.count("*/")
+            if opens > closes:
+                in_block_comment = True
+            elif closes > 0 and closes >= opens:
+                in_block_comment = False
+            # A line that *starts* inside a block comment is comment text, even
+            # if it also closes the block.
+            in_block_comment_line = was_in_block or (opens > 0 and closes == 0)
             if _RS_ACCOUNTING_RE.search(line):
                 m = _RS_ACCOUNTING_RE.search(line)
                 name = m.group(1) if m else ""
@@ -384,7 +425,11 @@ def _extract_rs_accounting(
                     varType=var_type,
                     role=_classify_rs_accounting_role(name),
                 ))
-            if _RS_ROUNDING_RE.search(line) and "/=" not in line and not line.strip().startswith("//"):
+            # Same guard as the Solidity path: a `/` inside a `/* … */` body is
+            # prose, not a rounding site. (#2353)
+            if (_RS_ROUNDING_RE.search(line) and "/=" not in line
+                    and not line.strip().startswith("//")
+                    and not in_block_comment_line):
                 rounding_hits.append(f"{rel}:{i}: {line.strip()}")
             seq = _RS_SHARE_EQ_RE.search(line)
             if seq:
@@ -1512,7 +1557,8 @@ def _contract_files(repo: Path, contract_name: str, is_soroban: bool) -> list[Pa
     ``Vault`` by the substring match."""
     ext = "*.rs" if is_soroban else "*.sol"
     lc = contract_name.lower()
-    results: list[Path] = []
+    exact: list[Path] = []
+    fuzzy: list[Path] = []
     for p in repo.rglob(ext):
         if is_soroban:
             if "target" in p.parts or any(
@@ -1521,9 +1567,21 @@ def _contract_files(repo: Path, contract_name: str, is_soroban: bool) -> list[Pa
                 continue
         elif _is_excluded_sol(p, repo):
             continue
-        if p.stem.lower() == lc or lc in p.stem.lower():
-            results.append(p)
-    return results
+        stem = p.stem.lower()
+        if stem == lc:
+            exact.append(p)
+        elif lc in stem and stem != f"i{lc}":
+            # Skip the `I<Name>` interface companion: an interface's bodyless
+            # `function transfer(...) external;` was accepted as a real transfer
+            # edge, flipping a conservation violation to "verified". (#2355)
+            fuzzy.append(p)
+    # Exact stem wins outright. The substring arm used to attribute a sibling's
+    # file to the queried contract — `Vault` picking up `VaultFactory.sol`
+    # (Pool/PoolManager, Token/TokenVault, Bridge/BridgeAdapter) — so a
+    # transfer-free contract was silently credited with its neighbour's
+    # transfers and the chain reported "verified"/"low". Fall back to substring
+    # only when nothing matches exactly. (#2357, #2355)
+    return exact or fuzzy
 
 
 def _pass1_token_flow_conservation(
@@ -1547,11 +1605,21 @@ def _pass1_token_flow_conservation(
         all_edges: list[TokenFlowEdge] = []
         contracts_with_transfers: set[str] = set()
 
+        seen_edges: set[tuple] = set()
         for cname in contracts:
             for fpath in _contract_files(repo, cname, is_soroban):
                 edges = _scan_file_for_transfers(fpath, repo, is_soroban)
-                all_edges.extend(edges)
-                if edges:
+                for e in edges:
+                    key = (e.file, e.line, e.transferType)
+                    if key in seen_edges:
+                        continue  # the same file reached via two names (#2357)
+                    seen_edges.add(key)
+                    all_edges.append(e)
+                # Credit the *producing file*, not the queried name: a fuzzy
+                # match used to mark a transfer-free contract as having
+                # transfers, so the "transfer at some but not all contracts"
+                # rule never fired. (#2357)
+                if edges and fpath.stem.lower() == cname.lower():
                     contracts_with_transfers.add(cname)
 
         # Determine conservation status. Compare transferType case-insensitively:

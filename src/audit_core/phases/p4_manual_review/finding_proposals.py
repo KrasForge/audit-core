@@ -229,7 +229,7 @@ def _match_proposal_index(
 
 def _append_apply_provenance(
     output_dir: Path, result: dict, proposals: list[dict],
-) -> None:
+) -> dict:
     """Append this run's provenance to ``finding-proposals-applied.json`` instead
     of overwriting it, so earlier runs' audit trails are not lost. The top-level
     fields mirror the latest run (backward-compatible); ``runs`` accumulates every
@@ -257,6 +257,12 @@ def _append_apply_provenance(
     payload = {**result, "proposals": proposals, "runs": [*prior_runs, this_run]}
     applied_path.parent.mkdir(parents=True, exist_ok=True)
     applied_path.write_text(json.dumps(payload, indent=2) + "\n")
+    # Returned so the caller can hand the *accumulated* payload back to its
+    # shell. Both entrypoints used to rewrite this path with the bare result,
+    # whose model declared neither `runs` nor `proposals`, so the apply history
+    # and the record of what the agent proposed were destroyed after every
+    # single run and never survived on disk. (#2364)
+    return payload
 
 
 def apply_finding_proposals(
@@ -361,5 +367,7 @@ def apply_finding_proposals(
         findingsAdded=added, sitesAdded=sites_added, skipped=skipped,
         addedCount=len(added) + len(sites_added), notes=notes,
     )
-    _append_apply_provenance(output_dir, result.to_dict(), proposals_rows)
-    return result.to_dict()
+    # The persisted payload carries `runs`/`proposals`; both are declared on
+    # FindingProposalApplyResult so the CLI/MCP shells can no longer drop
+    # them. (#2364)
+    return _append_apply_provenance(output_dir, result.to_dict(), proposals_rows)

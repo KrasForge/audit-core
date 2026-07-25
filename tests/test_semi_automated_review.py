@@ -26,6 +26,7 @@ from audit_core.phases.p4_manual_review.semi_automated_review import (
     _OBJECTIVES,
     _classify_accounting_role,
     _extract_sol_type,
+    _pass1_token_flow_conservation,
     _pass6_cross_chain_message_accounting,
     aggregate_coverage_gaps,
     analyze_cross_contract_accounting,
@@ -2143,3 +2144,91 @@ def test_invariant_link_dedup_keeps_distinct_relationships(tmp_path: Path) -> No
     rels = {link.relationship for link in report.invariantLinks}
     assert {"must-equal", "must-not-exceed"} <= rels
     assert len(report.invariantLinks) == 2
+
+
+# ── #2353 / #2355 / #2357 — cross-contract accounting false verdicts ────
+
+
+def test_rounding_ignores_imports_and_block_comments(tmp_path: Path) -> None:
+    """#2353: `_ROUNDING_RE` recorded any `/` followed by a word char as a
+    suspicious-rounding site, so relative-import paths (`./`, `../`) and slashes
+    inside `/* */` NatSpec bodies fabricated hits — giving contracts with zero
+    arithmetic an AccountingEquation and, via `_pass3_rounding_propagation`, a
+    bogus `compounding-rounding` risk that escalated the flow from low to
+    medium."""
+    d = tmp_path / "contracts"
+    d.mkdir(parents=True)
+    (d / "Governor.sol").write_text('''pragma solidity ^0.8.0;
+import "./interfaces/IGovernor.sol";
+import {Ownable} from "../access/Ownable.sol";
+/**
+ * @notice Handles proposals and/or vetoes.
+ */
+contract Governor { function poke() external {} }
+''')
+    eqs = {e.contract: e for e in extract_accounting_equations(tmp_path)}
+    assert "Governor" not in eqs, (
+        f"import/comment slashes fabricated rounding: "
+        f"{eqs.get('Governor').suspiciousRounding if 'Governor' in eqs else ''}"
+    )
+
+
+def test_genuine_division_is_still_a_rounding_site(tmp_path: Path) -> None:
+    d = tmp_path / "contracts"
+    d.mkdir(parents=True)
+    (d / "Vault.sol").write_text(
+        "contract Vault {\n"
+        "  function shares(uint a) external returns (uint) "
+        "{ return a * total / assets; }\n}\n",
+    )
+    eqs = {e.contract: e for e in extract_accounting_equations(tmp_path)}
+    assert eqs["Vault"].suspiciousRounding
+
+
+def test_contract_files_prefers_an_exact_stem(tmp_path: Path) -> None:
+    """#2357: the substring arm attributed a sibling's file to the queried
+    contract — `Vault` picking up `VaultFactory.sol` (Pool/PoolManager,
+    Token/TokenVault, Bridge/BridgeAdapter)."""
+    d = tmp_path / "src"
+    d.mkdir(parents=True)
+    (d / "Vault.sol").write_text("contract Vault { function poke() external {} }\n")
+    (d / "VaultFactory.sol").write_text(
+        "contract VaultFactory { function f(address t, address to, uint a) external "
+        "{ IERC20(t).transfer(to, a); } }\n",
+    )
+    assert [p.name for p in _contract_files(tmp_path, "Vault", False)] == ["Vault.sol"]
+
+
+def test_contract_files_skips_the_interface_companion(tmp_path: Path) -> None:
+    """#2355: `IPool.sol` was attributed to `Pool`, and a bodyless interface
+    declaration was accepted as a real transfer edge."""
+    d = tmp_path / "src"
+    d.mkdir(parents=True)
+    (d / "Pool.sol").write_text("contract Pool { function credit(uint a) external {} }\n")
+    (d / "IPool.sol").write_text(
+        "interface IPool { function transfer(address to, uint256 amount) external; }\n",
+    )
+    names = [p.name for p in _contract_files(tmp_path, "Pool", False)]
+    assert names == ["Pool.sol"], names
+
+
+def test_transfer_free_contract_in_a_chain_is_still_suspicious(tmp_path: Path) -> None:
+    """The end-to-end consequence of #2357: the conservation check reported
+    `verified`/`low` where the real answer is `suspicious`/`high`."""
+    d = tmp_path / "src"
+    d.mkdir(parents=True)
+    (d / "Vault.sol").write_text("contract Vault { function poke() external {} }\n")
+    (d / "VaultFactory.sol").write_text(
+        "contract VaultFactory { function f(address t, address to, uint a) external "
+        "{ IERC20(t).transfer(to, a); } }\n",
+    )
+    flows = _pass1_token_flow_conservation(
+        tmp_path,
+        [{"path": "Vault -> VaultFactory", "contractsCrossed": ["Vault", "VaultFactory"]}],
+        False,
+    )
+    assert flows[0].conservationStatus == "suspicious", flows[0].note
+    assert flows[0].risk == "high"
+    # …and the shared file's edge is not duplicated into tokenTransfers.
+    keys = [(e.file, e.line, e.transferType) for e in flows[0].tokenTransfers]
+    assert len(keys) == len(set(keys))

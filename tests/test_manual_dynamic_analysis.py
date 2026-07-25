@@ -1309,14 +1309,53 @@ class TestDynIdFromMax1805:
 
 
 class TestMalformedContainerGracefulDegradation1805:
-    def test_findings_non_list_coerced(self):
-        # Low: a malformed non-list "findings" must degrade gracefully, not raise
-        # AttributeError on items.append(...).
-        findings = {"findings": {"not": "a list"}}
+    def test_empty_non_list_findings_coerced(self):
+        # #1805: a malformed non-list "findings" must degrade gracefully, not
+        # raise AttributeError on items.append(...). An *empty* one carries no
+        # content, so coercing it loses nothing.
+        findings = {"findings": {}}
         viols = [Violation(property="bug")]
         result = update_findings_with_violations(findings, viols)
         assert isinstance(result["findings"], list)
         assert result["findings"][0]["title"] == "bug"
+
+    def test_non_empty_non_list_findings_are_never_overwritten(self):
+        """#2361: coercing a NON-EMPTY non-list to [] and then writing the
+        violation rows over it destroyed every manual finding — and the p5
+        write-back persisted that with a plain write_text, bypassing Phase 4's
+        atomic replace and its _refuse_to_overwrite backup, exiting 0 with no
+        warning. Real content in an unrecognised shape is left for a human."""
+        findings = {
+            "meta": {"id": "findings"},
+            "findings": {
+                "F-001": {"title": "Reentrancy", "severity": "critical"},
+                "F-002": {"title": "Rounding"},
+            },
+            "notes": "reviewer notes",
+        }
+        result = update_findings_with_violations(findings, [Violation(property="bug")])
+        assert result["findings"] == {
+            "F-001": {"title": "Reentrancy", "severity": "critical"},
+            "F-002": {"title": "Rounding"},
+        }
+        assert result["notes"] == "reviewer notes"
+
+    def test_bare_list_findings_json_does_not_crash(self):
+        """#2359: `mcp_server._load_findings` documents and supports a bare-list
+        findings.json, but both entrypoints passed it straight in and `.get` on
+        a list raised — aborting the whole Phase-5 collection with no artifact
+        written."""
+        result = update_findings_with_violations(
+            [{"id": "F-001", "title": "Reentrancy", "severity": "critical"}],
+            [Violation(property="bug")],
+        )
+        assert isinstance(result["findings"], list)
+        assert any(r.get("id") == "F-001" for r in result["findings"])
+
+    def test_wholly_unparseable_findings_degrade(self):
+        assert update_findings_with_violations("not-json", [Violation(property="b")]) == {
+            "findings": [],
+        }
 
     def test_invariants_non_list_coerced(self):
         untested = {"invariants": {"bad": 1}}

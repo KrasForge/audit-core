@@ -52,14 +52,62 @@ def signals_from_fingerprint(fingerprint: dict, threat: dict | None = None) -> s
     th = threat or {}
     signals: set[str] = set()
 
+    def _values(obj: object, out: list[str]) -> None:
+        """Collect only the *values* of an artifact, never its key names."""
+        if isinstance(obj, dict):
+            for v in obj.values():
+                _values(v, out)
+        elif isinstance(obj, (list, tuple, set)):
+            for v in obj:
+                _values(v, out)
+        elif isinstance(obj, str):
+            out.append(obj)
+        elif isinstance(obj, (int, float)) and not isinstance(obj, bool):
+            out.append(str(obj))
+
     def blob() -> str:
-        import json
-        return (json.dumps(fp) + json.dumps(th)).lower()
+        """Lowercased text of every *value* in the two artifacts.
+
+        Previously this `json.dumps`ed the whole objects, so **key names**
+        were part of the haystack and declared-but-empty schema fields selected
+        lanes on any target: `testScan.formalSpecs`/`specialistModule` contain
+        "spec" → lane `spec-conformance`; threat-model's `accessControl` key →
+        `privileged-role` → lane `access-control`; its `externalCalls`/`calls`
+        keys satisfied `"external" in text and "call" in text` →
+        `reentrancy-composition`. Three lanes were therefore selected for the
+        *golden empty templates* — a target where nothing was found — and the
+        module's advertised why-provenance attributed the choice to facts that
+        came from empty scaffolding. (#2363)
+        """
+        parts: list[str] = []
+        _values(fp, parts)
+        _values(th, parts)
+        return " ".join(parts).lower()
 
     text = blob()
-    ercs = {str(e).lower() for e in (fp.get("ercs") or fp.get("standards") or [])}
+    # Read the fields the real `models.Fingerprint` actually emits. `ercs`,
+    # `standards`, `contracts`, `contractCount`, `usesOracle` and `hasSpec` are
+    # on no model and in no golden artifact — the contract list lives at
+    # `scope.contracts` and the ERC list at `ercsDetected` — so the `contracts`
+    # signal never fired on real pipeline data, and with it the rule the ruleset
+    # calls "the always-on default lane whenever there is code to review"
+    # (`lane("business-logic") :- signal("contracts")`) could never fire. (#2365)
+    raw_scope = fp.get("scope")
+    scope: dict = raw_scope if isinstance(raw_scope, dict) else {}
+    contracts = (
+        fp.get("contracts")
+        or fp.get("contractCount")
+        or scope.get("contracts")
+        or scope.get("sourceContracts")
+    )
+    ercs = {
+        str(e).lower()
+        for e in (
+            fp.get("ercsDetected") or fp.get("ercs") or fp.get("standards") or []
+        )
+    }
 
-    if fp.get("contracts") or fp.get("contractCount") or ercs:
+    if contracts or ercs:
         signals.add("contracts")
     if "oracle" in text or fp.get("usesOracle"):
         signals.add("oracle")

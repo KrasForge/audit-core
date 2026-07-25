@@ -487,3 +487,71 @@ def test_add_finding_upsert_preserves_unknown_lineage_key(tmp_path: Path) -> Non
     raw = json.loads((tmp_path / "findings.json").read_text())
     assert raw["findings"][0]["lineage"] == ["seed"]     # unknown key survives
     assert raw["findings"][0]["severity"] == "High"      # changed field applied
+
+
+# ── #2351 — a partial re-add must not reset the fields it omits ─────────
+
+
+def test_partial_re_add_preserves_omitted_fields(tmp_path: Path) -> None:
+    """`add_finding` overlaid the full `asdict(Finding(...))`, so a re-touch of
+    an existing finding silently reset every field the caller did not supply to
+    its signature default — most damagingly `status` back to "open" and
+    `needsPoc`/`needsFuzz`/`needsFormal` back to False, plus `lane`,
+    `hypothesis`, `riskCluster` and `description`. (#2351)"""
+    add_finding(
+        tmp_path, title="Reentrancy", file="V.sol", line=10, severity="High",
+        description="full write-up", hypothesis="drain vault", lane="4.1",
+        riskCluster="reentrancy", needsPoc=True, status="confirmed",
+    )
+    add_finding(tmp_path, title="Reentrancy", file="V.sol", line=10, severity="Critical")
+
+    row = json.loads((tmp_path / "findings.json").read_text())["findings"][0]
+    assert row["severity"] == "Critical", "the supplied field must be applied"
+    assert row["status"] == "confirmed"
+    assert row["description"] == "full write-up"
+    assert row["hypothesis"] == "drain vault"
+    assert row["lane"] == "4.1"
+    assert row["riskCluster"] == "reentrancy"
+    assert row["needsPoc"] is True
+
+
+def test_new_finding_still_defaults_status_open(tmp_path: Path) -> None:
+    add_finding(tmp_path, title="T", file="V.sol", line=1, severity="Low")
+    row = json.loads((tmp_path / "findings.json").read_text())["findings"][0]
+    assert row["status"] == "open"
+
+
+def test_partial_re_add_preserves_sites_candidates_and_invariants(tmp_path: Path) -> None:
+    """The same overlay bug in the three sibling recorders. (#2351)"""
+    add_suspicious_site(
+        tmp_path, file="V.sol", function="withdraw", reason="unchecked",
+        lane="4.2", severity="High", hypothesis="drain", riskCluster="reentrancy",
+    )
+    add_suspicious_site(
+        tmp_path, file="V.sol", function="withdraw", reason="unchecked",
+        severity="Critical",
+    )
+    site = json.loads((tmp_path / "suspicious-sites.json").read_text())["sites"][0]
+    assert (site["severity"], site["lane"], site["hypothesis"]) == (
+        "Critical", "4.2", "drain",
+    )
+
+    promote_to_exploit_candidate(
+        tmp_path, findingId="F-001", title="Drain", severity="High",
+        attackPath="deposit→withdraw", lane="4.2", readyForPoc=True,
+    )
+    promote_to_exploit_candidate(tmp_path, findingId="F-001", severity="Critical")
+    cand = json.loads((tmp_path / "exploit-candidates.json").read_text())["candidates"][0]
+    assert (cand["severity"], cand["title"], cand["attackPath"], cand["readyForPoc"]) == (
+        "Critical", "Drain", "deposit→withdraw", True,
+    )
+
+    add_untested_invariant(
+        tmp_path, description="sum(balances)==totalSupply",
+        category="accounting", source="p2",
+    )
+    add_untested_invariant(
+        tmp_path, description="sum(balances)==totalSupply", category="accounting",
+    )
+    inv = json.loads((tmp_path / "untested-invariants.json").read_text())["invariants"][0]
+    assert inv["source"] == "p2"

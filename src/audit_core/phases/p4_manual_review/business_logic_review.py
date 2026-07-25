@@ -209,7 +209,13 @@ def _strip_comments(text: str) -> str:
     text = re.sub(r"/\*.*?\*/", " ", text, flags=re.DOTALL)
     text = re.sub(r"//[^\n]*", " ", text)
     text = re.sub(r'"(?:\\.|[^"\\])*"', ' "" ', text)
-    text = re.sub(r"'(?:\\.|[^'\\])*'", " '' ", text)
+    # Only a *complete one-character* literal ('a', '\n', '\'') — not any pair of
+    # apostrophes. Rust lifetimes (`<'a>`, `&'a T`, `<'info>`) are unpaired, so
+    # the greedy rule treated two of them as delimiters and blanked everything
+    # between — deleting guards, emits and braces (across file boundaries, since
+    # this runs on the joined text) and fabricating `unenforced`/high
+    # flow-conformance items against code that does enforce the spec. (#2360)
+    text = re.sub(r"'(?:\\.|[^'\\\n])'", " '' ", text)
     return text
 
 
@@ -301,10 +307,23 @@ def _function_body(source: str, name: str) -> str | None:
     """
     if not name:
         return None
-    m = re.search(rf"\b(?:function|fn)\s+{re.escape(name)}\b", source)
-    if not m:
-        return None
-    brace = source.find("{", m.end())
+    # Accept only a declaration that HAS a body. The first match used to win
+    # even when it was a bodyless interface/abstract declaration
+    # (`interface IVault { function deposit(uint256) external; }`), and brace
+    # matching then started at the *next* `{` — returning an unrelated enclosing
+    # body. That defeats the per-function locality guarantee (#1920) whenever an
+    # interface declares the flow's function, so a completely unguarded,
+    # eventless implementation was reported `enforced`/`informational`. (#2362)
+    brace = -1
+    for m in re.finditer(rf"\b(?:function|fn)\s+{re.escape(name)}\b", source):
+        candidate = source.find("{", m.end())
+        semi = source.find(";", m.end())
+        if candidate == -1:
+            continue
+        if semi != -1 and semi < candidate:
+            continue  # bodyless declaration — keep looking for the real one
+        brace = candidate
+        break
     if brace == -1:
         return None
     depth = 0

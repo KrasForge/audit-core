@@ -643,9 +643,32 @@ def update_findings_with_violations(
     ``findings["findings"]`` is the real top-level list key (``ManualFindings``
     has no ``items``).
     """
-    # Graceful degradation: a malformed non-list `findings` (e.g. a dict) must
-    # not survive the `or []` and later crash `items.append(...)`. (#1805)
+    # `mcp_server._load_findings` documents and supports a **bare list**
+    # findings.json, so that shape is sanctioned inside this codebase — but both
+    # entrypoints passed whatever JSON was on disk straight in, and `.get` on a
+    # list raised, aborting the whole Phase-5 collection with no artifact
+    # written. Normalise instead of crashing. (#2359)
+    if isinstance(findings, list):
+        findings = {"findings": findings}
+    elif not isinstance(findings, dict):
+        return {"findings": []}
+
     raw_items = findings.get("findings")
+    # A `findings` value that is present but NOT a list is real content in a
+    # shape we do not understand (a hand-edit, a third-party writer). Replacing
+    # it with the violation rows would discard the auditor's file, so refuse:
+    # the violations are still returned, but the existing mapping is left
+    # untouched for a human to reconcile. (#2361)
+    if raw_items is not None and not isinstance(raw_items, list) and raw_items:
+        # Non-EMPTY: real content in a shape we do not understand. #1805 coerced
+        # it to `[]` and then wrote the violation rows over it, which silently
+        # destroyed every manual finding. An *empty* non-list carries nothing, so
+        # it still degrades to `[]` as #1805 intended. (#2361, #1805)
+        _log(
+            "findings.json 'findings' is not a list — refusing to overwrite it "
+            "with violation rows; leaving the artifact untouched",
+        )
+        return findings
     items = raw_items if isinstance(raw_items, list) else []
     by_id = {
         str(it.get("id") or "").strip(): it
@@ -1034,11 +1057,19 @@ def run_manual_dynamic_analysis(
     # ── Feedback: update findings.json ──────────────────────────────
     if findings is not None and all_violations:
         _log(f"updating findings with {len(all_violations)} violations")
-        update_findings_with_violations(findings, all_violations)
+        updated = update_findings_with_violations(findings, all_violations)
         if output_dir:
             findings_path = output_dir.parent / "p4_manual_review" / "findings.json"
             if findings_path.parent.is_dir():
-                findings_path.write_text(json.dumps(findings, indent=2) + "\n")
+                # Route through Phase 4's own persist path: `_save` does the
+                # atomic temp+fsync+replace AND `_refuse_to_overwrite`, the
+                # guard that exists for exactly this corruption class. The
+                # previous plain `write_text` bypassed both, took no backup, and
+                # exited 0 while destroying the auditor's findings. (#2361)
+                from audit_core.phases.p4_manual_review.manual_findings import (
+                    _save,
+                )
+                _save(findings_path, updated)
                 _log("wrote updated findings.json")
 
     # ── Feedback: update untested-invariants.json ───────────────────

@@ -1769,11 +1769,19 @@ def _render_review_prep(d: dict) -> str:
 
     upgrades = d.get("upgradeChecks", [])
     if upgrades:
-        parts.append(_h2(f"Upgrade Checks ({len(upgrades)})"))
+        skipped = sum(1 for u in upgrades if u.get("skippedReason"))
+        heading = f"Upgrade Checks ({len(upgrades)})"
+        if skipped:
+            heading += f" — {skipped} skipped, NOT validated"
+        parts.append(_h2(heading))
         parts.append(_table(
-            ["Tool", "Passed", "Findings"],
-            [[u.get("tool", ""), "Yes" if u.get("passed") else "No",
-              "; ".join(u.get("findings", []))] for u in upgrades],
+            ["Tool", "Result", "Findings"],
+            # A check that never ran shows "skipped", not a pass/fail cell: an
+            # unvalidated upgradeable target used to render as green rows. (#2354)
+            [[u.get("tool", ""),
+              "skipped" if u.get("skippedReason") else ("Yes" if u.get("passed") else "No"),
+              u.get("skippedReason") or "; ".join(u.get("findings", []))]
+             for u in upgrades],
         ))
 
     gas = d.get("gasPatterns", [])

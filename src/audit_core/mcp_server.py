@@ -2677,22 +2677,38 @@ async def business_logic_review(
 # ── Phase 4C Tools (Human-in-the-Loop Findings Collection) ────────────
 
 
+async def _notify_persisted(path: Path, fallback: dict, ctx: Context | None) -> dict:
+    """Return + notify with the artifact **as `manual_findings._save` wrote it**.
+
+    The 4C recorders persist a key-preserving merge; re-serializing the typed
+    model over it deleted every non-dataclass key — the Phase-5 feedback fields
+    (`dynamicallyConfirmed`, `tool`, `counterexample`, `method`) that p6
+    consumes, and, for untested-invariants, it blanked p5-written rows to empty
+    records. Read back what was actually written. (#2349, #2347)
+    """
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        data = fallback
+    return await _write_and_return(path, data, ctx)
+
+
 @mcp.tool()
 async def add_finding(
     repo: str,
     title: str,
     severity: str,
     description: str,
-    file: str = "",
-    line: int = 0,
-    lane: str = "",
-    status: str = "open",
-    riskCluster: str = "",
-    attackObjective: int = 0,
-    hypothesis: str = "",
-    needsPoc: bool = False,
-    needsFuzz: bool = False,
-    needsFormal: bool = False,
+    file: str | None = None,
+    line: int | None = None,
+    lane: str | None = None,
+    status: str | None = None,
+    riskCluster: str | None = None,
+    attackObjective: int | None = None,
+    hypothesis: str | None = None,
+    needsPoc: bool | None = None,
+    needsFuzz: bool | None = None,
+    needsFormal: bool | None = None,
     finding_id: str = "",
     output_dir: str | None = None,
     ctx: Context | None = None,
@@ -2701,6 +2717,10 @@ async def add_finding(
 
     Call this whenever you identify a vulnerability during manual review.
     Auto-generates an ID (F-001, F-002, …) unless finding_id is provided.
+
+    Re-calling it for the same finding updates in place and overlays **only the
+    fields you pass** — omit a field and its stored value survives, rather than
+    being reset to a default. (#2351)
     """
     from audit_core.phases.p4_manual_review.manual_findings import (
         add_finding as _add_finding,
@@ -2725,7 +2745,7 @@ async def add_finding(
         needsFormal=needsFormal,
         finding_id=finding_id,
     )
-    return await _write_and_return(p4 / "findings.json", result.to_dict(), ctx)
+    return await _notify_persisted(p4 / "findings.json", result.to_dict(), ctx)
 
 
 @mcp.tool()
@@ -2734,10 +2754,10 @@ async def add_suspicious_site(
     file: str,
     function: str,
     reason: str,
-    lane: str = "",
-    severity: str = "",
-    hypothesis: str = "",
-    riskCluster: str = "",
+    lane: str | None = None,
+    severity: str | None = None,
+    hypothesis: str | None = None,
+    riskCluster: str | None = None,
     output_dir: str | None = None,
     ctx: Context | None = None,
 ) -> dict:
@@ -2762,7 +2782,7 @@ async def add_suspicious_site(
         hypothesis=hypothesis,
         riskCluster=riskCluster,
     )
-    return await _write_and_return(p4 / "suspicious-sites.json", result.to_dict(), ctx)
+    return await _notify_persisted(p4 / "suspicious-sites.json", result.to_dict(), ctx)
 
 
 @mcp.tool()
@@ -2772,8 +2792,8 @@ async def promote_to_exploit_candidate(
     title: str,
     severity: str,
     attackPath: str,
-    lane: str = "",
-    readyForPoc: bool = False,
+    lane: str | None = None,
+    readyForPoc: bool | None = None,
     output_dir: str | None = None,
     ctx: Context | None = None,
 ) -> dict:
@@ -2796,15 +2816,15 @@ async def promote_to_exploit_candidate(
         attackPath=attackPath,
         readyForPoc=readyForPoc,
     )
-    return await _write_and_return(p4 / "exploit-candidates.json", result.to_dict(), ctx)
+    return await _notify_persisted(p4 / "exploit-candidates.json", result.to_dict(), ctx)
 
 
 @mcp.tool()
 async def add_untested_invariant(
     repo: str,
     description: str,
-    category: str = "",
-    source: str = "",
+    category: str | None = None,
+    source: str | None = None,
     invariant_id: str = "",
     output_dir: str | None = None,
     ctx: Context | None = None,
@@ -2827,7 +2847,7 @@ async def add_untested_invariant(
         source=source,
         invariant_id=invariant_id,
     )
-    return await _write_and_return(
+    return await _notify_persisted(
         p4 / "untested-invariants.json", result.to_dict(), ctx,
     )
 

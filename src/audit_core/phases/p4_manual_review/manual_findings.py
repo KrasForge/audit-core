@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import asdict
+from dataclasses import asdict, fields
 from pathlib import Path
 
 from audit_core.models import (
@@ -176,25 +176,54 @@ def _rows_to_models(rows: list, model: type) -> list:
 # ── public API ──────────────────────────────────────────────────────────
 
 
+def _overlay(model_cls: type, supplied: dict, *, fid: str, is_new: bool) -> dict:
+    """The fields to write for an upsert: only what the caller actually supplied.
+
+    ``asdict(Model(**supplied))`` always contains *every* field, so overlaying it
+    onto an existing row reset each value the caller omitted back to its
+    signature default — most damagingly ``status`` back to "open" and
+    ``needsPoc``/``needsFuzz``/``needsFormal`` back to False, plus
+    ``lane``/``hypothesis``/``riskCluster``/``description``. A re-touch that
+    meant to change one field silently wiped the rest.
+
+    On the **append** path the row must still be complete, so the dataclass
+    fills the remainder; on the **update** path only the supplied keys overlay.
+    Callers signal "not supplied" with ``None``. (#2351)
+    """
+    clean = {k: v for k, v in supplied.items() if v is not None}
+    if is_new:
+        return asdict(model_cls(id=fid, **clean)) if "id" in {
+            f.name for f in fields(model_cls)
+        } else asdict(model_cls(**clean))
+    return {"id": fid, **clean}
+
+
+
+
 def add_finding(
     output_dir: Path,
     *,
-    lane: str = "",
-    status: str = "open",
-    severity: str = "",
-    title: str = "",
-    file: str = "",
-    line: int = 0,
-    description: str = "",
-    riskCluster: str = "",
-    attackObjective: int = 0,
-    hypothesis: str = "",
-    needsPoc: bool = False,
-    needsFuzz: bool = False,
-    needsFormal: bool = False,
+    lane: str | None = None,
+    status: str | None = None,
+    severity: str | None = None,
+    title: str | None = None,
+    file: str | None = None,
+    line: int | None = None,
+    description: str | None = None,
+    riskCluster: str | None = None,
+    attackObjective: int | None = None,
+    hypothesis: str | None = None,
+    needsPoc: bool | None = None,
+    needsFuzz: bool | None = None,
+    needsFormal: bool | None = None,
     finding_id: str = "",
 ) -> ManualFindings:
-    """Append a finding to ``findings.json`` and return the full collection."""
+    """Append a finding to ``findings.json`` and return the full collection.
+
+    Every optional field defaults to ``None`` meaning *not supplied*: on a
+    re-touch of an existing finding only the supplied fields are overlaid, so a
+    partial re-add no longer resets the rest. (#2351)
+    """
     path = output_dir / "findings.json"
     raw = _load(path)
     existing = raw.get("findings", [])
@@ -206,31 +235,36 @@ def add_finding(
     # findings with no location/title both key to ("", 0, "") and the second would
     # otherwise silently overwrite the first. (#1923)
     if idx is None and (file or line or title):
-        idx = _match_index(existing, ("file", "line", "title"), (file, line, title))
+        idx = _match_index(
+            existing, ("file", "line", "title"), (file or "", line or 0, title or ""),
+        )
     fid = (
         finding_id
         or (existing[idx].get("id") if idx is not None and isinstance(existing[idx], dict) else "")
         or _next_id("F-", existing)
     )
-    entry = Finding(
-        id=fid,
-        lane=lane,
-        status=status,
-        severity=severity,
-        title=title,
-        file=file,
-        line=line,
-        description=description,
-        riskCluster=riskCluster,
-        attackObjective=attackObjective,
-        hypothesis=hypothesis,
-        needsPoc=needsPoc,
-        needsFuzz=needsFuzz,
-        needsFormal=needsFormal,
-    )
+    supplied = {
+        "lane": lane,
+        # A brand-new finding defaults to "open"; a re-touch that does not
+        # mention status leaves the stored value alone. (#2351)
+        "status": status if status is not None else ("open" if idx is None else None),
+        "severity": severity,
+        "title": title,
+        "file": file,
+        "line": line,
+        "description": description,
+        "riskCluster": riskCluster,
+        "attackObjective": attackObjective,
+        "hypothesis": hypothesis,
+        "needsPoc": needsPoc,
+        "needsFuzz": needsFuzz,
+        "needsFormal": needsFormal,
+    }
 
     # Key-preserving upsert: overlay onto the raw dict so unknown keys survive.
-    rows = _upsert_raw(existing, asdict(entry), idx)
+    rows = _upsert_raw(
+        existing, _overlay(Finding, supplied, fid=fid, is_new=idx is None), idx,
+    )
     _save(path, {**raw, "findings": rows, "notes": raw.get("notes", "")})
     return ManualFindings(
         findings=_rows_to_models(rows, Finding), notes=raw.get("notes", ""),
@@ -240,32 +274,38 @@ def add_finding(
 def add_suspicious_site(
     output_dir: Path,
     *,
-    file: str = "",
-    function: str = "",
-    reason: str = "",
-    lane: str = "",
-    severity: str = "",
-    hypothesis: str = "",
-    riskCluster: str = "",
+    file: str | None = None,
+    function: str | None = None,
+    reason: str | None = None,
+    lane: str | None = None,
+    severity: str | None = None,
+    hypothesis: str | None = None,
+    riskCluster: str | None = None,
 ) -> SuspiciousSites:
-    """Append a suspicious site to ``suspicious-sites.json``."""
+    """Append a suspicious site to ``suspicious-sites.json``.
+
+    Optional fields default to ``None`` = *not supplied*, so a re-touch overlays
+    only what the caller passed. (#2351)
+    """
     path = output_dir / "suspicious-sites.json"
     raw = _load(path)
     existing = raw.get("sites", [])
 
-    entry = SuspiciousSite(
-        file=file,
-        function=function,
-        reason=reason,
-        lane=lane,
-        severity=severity,
-        hypothesis=hypothesis,
-        riskCluster=riskCluster,
-    )
+    supplied = {
+        "file": file, "function": function, "reason": reason, "lane": lane,
+        "severity": severity, "hypothesis": hypothesis, "riskCluster": riskCluster,
+    }
 
     # Idempotency: the same (file, function, reason) site updates in place. (#1084)
-    idx = _match_index(existing, ("file", "function", "reason"), (file, function, reason))
-    rows = _upsert_raw(existing, asdict(entry), idx)
+    idx = _match_index(
+        existing, ("file", "function", "reason"),
+        (file or "", function or "", reason or ""),
+    )
+    rows = _upsert_raw(
+        existing,
+        _overlay(SuspiciousSite, supplied, fid="", is_new=idx is None),
+        idx,
+    )
     _save(path, {**raw, "sites": rows})
     return SuspiciousSites(sites=_rows_to_models(rows, SuspiciousSite))
 
@@ -274,30 +314,33 @@ def promote_to_exploit_candidate(
     output_dir: Path,
     *,
     findingId: str = "",
-    lane: str = "",
-    title: str = "",
-    severity: str = "",
-    attackPath: str = "",
-    readyForPoc: bool = False,
+    lane: str | None = None,
+    title: str | None = None,
+    severity: str | None = None,
+    attackPath: str | None = None,
+    readyForPoc: bool | None = None,
 ) -> ReviewExploitCandidates:
-    """Append an exploit candidate to ``exploit-candidates.json``."""
+    """Append an exploit candidate to ``exploit-candidates.json``.
+
+    Optional fields default to ``None`` = *not supplied*. (#2351)
+    """
     path = output_dir / "exploit-candidates.json"
     raw = _load(path)
     existing = raw.get("candidates", [])
 
-    entry = ReviewExploitCandidate(
-        findingId=findingId,
-        lane=lane,
-        title=title,
-        severity=severity,
-        attackPath=attackPath,
-        readyForPoc=readyForPoc,
-    )
+    supplied = {
+        "findingId": findingId, "lane": lane, "title": title,
+        "severity": severity, "attackPath": attackPath, "readyForPoc": readyForPoc,
+    }
 
     # Idempotency: never promote the same findingId twice — update in place.
     # (An empty findingId can't be deduped, so it always appends.) (#1084)
     idx = _match_index(existing, ("findingId",), (findingId,)) if findingId else None
-    rows = _upsert_raw(existing, asdict(entry), idx)
+    overlay = _overlay(
+        ReviewExploitCandidate, supplied, fid="", is_new=idx is None,
+    )
+    overlay.pop("id", None)  # ReviewExploitCandidate keys on findingId
+    rows = _upsert_raw(existing, overlay, idx)
     _save(path, {**raw, "candidates": rows})
     return ReviewExploitCandidates(
         candidates=_rows_to_models(rows, ReviewExploitCandidate),
@@ -307,12 +350,15 @@ def promote_to_exploit_candidate(
 def add_untested_invariant(
     output_dir: Path,
     *,
-    description: str = "",
-    category: str = "",
-    source: str = "",
+    description: str | None = None,
+    category: str | None = None,
+    source: str | None = None,
     invariant_id: str = "",
 ) -> UntestedInvariants:
-    """Append an untested invariant to ``untested-invariants.json``."""
+    """Append an untested invariant to ``untested-invariants.json``.
+
+    Optional fields default to ``None`` = *not supplied*. (#2351)
+    """
     path = output_dir / "untested-invariants.json"
     raw = _load(path)
     existing = raw.get("invariants", [])
@@ -321,19 +367,20 @@ def add_untested_invariant(
     # updates in place instead of appending a duplicate. (#1084)
     idx = _match_index(existing, ("id",), (invariant_id,)) if invariant_id else None
     if idx is None and (description or category):
-        idx = _match_index(existing, ("description", "category"), (description, category))
+        idx = _match_index(
+            existing, ("description", "category"),
+            (description or "", category or ""),
+        )
     iid = (
         invariant_id
         or (existing[idx].get("id") if idx is not None and isinstance(existing[idx], dict) else "")
         or _next_id("UI-", existing)
     )
-    entry = UntestedInvariant(
-        id=iid,
-        description=description,
-        category=category,
-        source=source,
+    supplied = {"description": description, "category": category, "source": source}
+    rows = _upsert_raw(
+        existing,
+        _overlay(UntestedInvariant, supplied, fid=iid, is_new=idx is None),
+        idx,
     )
-
-    rows = _upsert_raw(existing, asdict(entry), idx)
     _save(path, {**raw, "invariants": rows})
     return UntestedInvariants(invariants=_rows_to_models(rows, UntestedInvariant))

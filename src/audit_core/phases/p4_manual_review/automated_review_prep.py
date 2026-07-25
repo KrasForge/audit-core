@@ -32,7 +32,7 @@ from audit_core.models import (
     TransferSite,
     UpgradeCheck,
 )
-from audit_core.runner import log, run, save_raw, which
+from audit_core.runner import log, run, save_raw, tool_skip_reason, which
 
 PHASE = "4A"
 
@@ -574,7 +574,11 @@ def _auth_rs(repo: Path) -> list[AuthEntry]:
     neighbour's ``require_auth`` / state write can't be miscredited. (#1918)
     """
     entries: list[AuthEntry] = []
-    fn_body_re = re.compile(r"pub(?:\s+\w+)?\s+fn\s+(\w+)\s*\(([^)]*)\)")
+    # Header only: requiring the closing paren on the same line dropped every
+    # rustfmt-wrapped `pub fn` (params on their own lines) — emitted neither as
+    # guarded nor as an unguarded storage writer. `pub(crate) fn` is matched too.
+    # The body window still comes from `_rs_fn_end`. (#2348)
+    fn_body_re = re.compile(r"pub(?:\s*\([^)]*\)|\s+\w+)?\s+fn\s+(\w+)\s*\(")
 
     for rs in _rs_source_files(repo):
         try:
@@ -671,11 +675,51 @@ def _auth_slither(repo: Path, dirs: list[Path]) -> list[AuthEntry]:
     return entries
 
 
-def _function_body(text: str, brace_idx: int) -> str:
-    """Return the brace-matched body beginning at ``text[brace_idx] == '{'``."""
-    depth = 0
-    for i in range(brace_idx, len(text)):
+def _blank_sol_literals(text: str) -> str:
+    """Blank the *contents* of Solidity string/char literals, length-preserving.
+
+    ``_strip_sol_comments`` is literal-aware but deliberately leaves literal
+    contents intact, so an unbalanced brace inside a string (``require(x, "bad }
+    addr")``) survives into the brace matcher and moves the computed end of a
+    function body — truncating it (losing that function's real unguarded state
+    write) or extending it into the next function (crediting a neighbour's write
+    to it). Blanking is length-preserving, so offsets computed against the result
+    stay valid against the original. (#2350)
+    """
+    out = list(text)
+    i, n = 0, len(text)
+    quote = ""
+    while i < n:
         c = text[i]
+        if quote:
+            if c == "\\":
+                # Escape: blank both the backslash and the escaped char.
+                out[i] = " "
+                if i + 1 < n and text[i + 1] != "\n":
+                    out[i + 1] = " "
+                i += 2
+                continue
+            if c == quote:
+                quote = ""
+            elif c != "\n":
+                out[i] = " "
+        elif c in ('"', "'"):
+            quote = c
+        i += 1
+    return "".join(out)
+
+
+def _function_body(text: str, brace_idx: int) -> str:
+    """Return the brace-matched body beginning at ``text[brace_idx] == '{'``.
+
+    Brace matching runs over a literal-blanked copy so a ``{``/``}`` inside a
+    string literal cannot move the body boundary; the slice is taken from the
+    original text, which the length-preserving blanking keeps aligned. (#2350)
+    """
+    scan = _blank_sol_literals(text)
+    depth = 0
+    for i in range(brace_idx, len(scan)):
+        c = scan[i]
         if c == "{":
             depth += 1
         elif c == "}":
@@ -706,11 +750,103 @@ def _parse_signature_tail(tail: str) -> tuple[bool, bool, list[str]]:
     return is_ext_pub, is_view_pure, modifiers
 
 
-def _state_vars_written(body: str) -> list[str]:
-    """Best-effort list of distinct state variables assigned in a function body."""
+# Splits a line into statement fragments so a write is recognised even when it
+# is not the first token on its line. `_SOL_STATE_WRITE_RE` is `^\s*`-anchored,
+# so `if (c) x = 1;`, a one-line `unchecked { total += v; }` and `} else { fee =
+# 1; }` were all invisible — and since `_scan_unguarded_writers` only emits an
+# AuthEntry when `written` is non-empty, a function whose writes all take those
+# forms disappeared from the auth surface entirely. (#2346)
+_STMT_SPLIT_RE = re.compile(r"[;{}]")
+
+
+# Declarations *inside* a function body: `uint256 r;`, `uint256[] memory tmp =
+# …`, `address payable to = …`. A write to one of these is a local write, not a
+# state write.
+_LOCAL_DECL_RE = re.compile(
+    r"^\s*(?:mapping\s*\([^;]*?\)|[A-Za-z_]\w*(?:\.\w+)?(?:\[[^\]]*\])*)"
+    r"(?:\s+(?:memory|storage|calldata|payable))*"
+    r"\s+([A-Za-z_]\w*)\s*(?:=|;|$)",
+)
+
+
+def _local_names(body: str, signature: str = "") -> set[str]:
+    """Identifiers that are local to a function: body declarations, parameters
+    and named return values.
+
+    `_state_vars_written` has no notion of which identifiers are state
+    variables, so assignments to locals and named returns were counted as state
+    writes and the enclosing external non-view function was emitted as an
+    `unguardedStateWriters` entry on fabricated evidence (`quote()` writing only
+    `r` and `tmp`). Excluding *locals* is the sound direction: requiring
+    membership in the contract's own state-var set would instead drop genuine
+    unguarded writers on any contract that inherits its state. (#2352)
+    """
+    names: set[str] = set()
+    for line in body.splitlines():
+        for frag in _STMT_SPLIT_RE.split(line):
+            dm = _LOCAL_DECL_RE.match(frag)
+            if dm:
+                names.add(dm.group(1))
+    # Parameters and named return values from the signature tail.
+    for group in re.findall(r"\(([^)]*)\)", signature or ""):
+        for part in group.split(","):
+            pm = re.match(
+                r"\s*[A-Za-z_]\w*(?:\[[^\]]*\])*"
+                r"(?:\s+(?:memory|storage|calldata|payable|indexed))*"
+                r"\s+([A-Za-z_]\w*)\s*$",
+                part,
+            )
+            if pm:
+                names.add(pm.group(1))
+    return names
+
+
+def _state_vars_written(body: str, signature: str = "") -> list[str]:
+    """Best-effort list of distinct state variables assigned in a function body.
+
+    Identifiers declared locally in *body* — and, when *signature* is given, the
+    function's parameters and named return values — are excluded, so locals stop
+    producing fabricated unguarded-writer evidence. (#2346, #2352)
+    """
     written: list[str] = []
     for line in body.splitlines():
-        m = _SOL_STATE_WRITE_RE.match(line)
+        for frag in _STMT_SPLIT_RE.split(line):
+            _collect_writes(frag, written)
+    locals_ = _local_names(body, signature)
+    return [w for w in written if w not in locals_]
+
+
+# A braceless control-flow header preceding the write on the same line:
+# `if (c) x = 1;`, `else if (c) x = 1;`, `for (...) total += 1;`. Splitting on
+# `;{}` alone leaves the header attached, and the anchored write pattern cannot
+# see past it. (#2346)
+_CTRL_PREFIX_RE = re.compile(
+    r"^\s*(?:\}\s*)?(?:else\s+)?(?:if|for|while|do)\s*\([^)]*\)\s*"
+    r"|^\s*(?:\}\s*)?(?:else|do|unchecked|try)\b\s*",
+)
+_CTRL_KEYWORD_RE = re.compile(r"^\s*(?:\}\s*)?(?:else\s+)?(?:if|for|while|do)\b")
+
+
+def _write_candidates(fragment: str):
+    """The fragment, plus the tails left after stripping a control-flow header."""
+    yield fragment
+    prev, cur = None, fragment
+    while cur != prev:
+        prev = cur
+        cur = _CTRL_PREFIX_RE.sub("", cur, count=1)
+        if cur != prev:
+            yield cur
+    # `for (uint i; i < n; ++i) total += 1` — the header's own `;`s survive the
+    # statement split, so fall back to whatever follows its last `)`. Tried
+    # last, after the whole fragment, so a tuple assignment still matches first.
+    if ")" in fragment:
+        yield fragment[fragment.rindex(")") + 1:]
+
+
+def _collect_writes(fragment: str, written: list[str]) -> None:
+    """Append the state-write targets in one statement *fragment* to *written*."""
+    for candidate in _write_candidates(fragment):
+        m = _SOL_STATE_WRITE_RE.match(candidate)
         if not m:
             continue
         tup = m.group("tuple")
@@ -725,7 +861,6 @@ def _state_vars_written(body: str) -> list[str]:
         base = m.group("del") or m.group("push") or m.group("name")
         if base and base not in written:
             written.append(base)
-    return written
 
 
 def _scan_unguarded_writers(text: str, rel: str) -> list[AuthEntry]:
@@ -741,7 +876,9 @@ def _scan_unguarded_writers(text: str, rel: str) -> list[AuthEntry]:
         is_ext_pub, is_view_pure, modifiers = _parse_signature_tail(m.group("tail"))
         if not is_ext_pub or is_view_pure or modifiers:
             continue
-        written = _state_vars_written(_function_body(text, m.end() - 1))
+        # m.group(0) carries the parameter list and the signature tail, so the
+        # function's params and named returns are excluded as locals. (#2352)
+        written = _state_vars_written(_function_body(text, m.end() - 1), m.group(0))
         if written:
             out.append(AuthEntry(
                 file=rel,
@@ -950,13 +1087,32 @@ def check_upgradeability(
 
     if is_soroban:
         checks.append(_wasm_upgrade_check(repo))
-    elif which("slither"):
-        contract = _resolve_upgrade_contract(fingerprint, scope)
-        checks.append(_slither_upgrade_check(repo, contract))
+    else:
+        # A validator that never ran is NOT a pass. Previously an absent slither
+        # silently omitted both EVM upgrade validators, leaving only the two
+        # graph/role checks — which default to passed=True with "no unsafe …
+        # found" text on empty input — so review-prep.md rendered two green rows
+        # for an entirely unvalidated upgradeable target. (#2354)
+        if which("slither"):
+            contract = _resolve_upgrade_contract(fingerprint, scope)
+            checks.append(_slither_upgrade_check(repo, contract))
+        else:
+            checks.append(UpgradeCheck(
+                tool="slither-upgradeability",
+                passed=False,
+                skippedReason=tool_skip_reason("slither"),
+            ))
 
-        # Forge storage layout check
+        # The forge build check was nested inside the slither branch, so on a
+        # Foundry repo without slither it never ran at all. (#2356)
         if which("forge"):
-            checks.append(_forge_storage_layout_check(repo))
+            checks.append(_forge_build_check(repo))
+        else:
+            checks.append(UpgradeCheck(
+                tool="forge-build",
+                passed=False,
+                skippedReason=tool_skip_reason("forge"),
+            ))
 
     # 2-step role check + Graph Analysis
     checks.append(_two_step_role_check(repo, ga))
@@ -1594,30 +1750,38 @@ def run_automated_review_prep(
     _log("done")
     return prep
 
-def _forge_storage_layout_check(repo: Path) -> UpgradeCheck:
-    """Run `forge inspect <Contract> storage-layout` to check storage collisions."""
-    findings = []
-    passed = True
+def _forge_build_check(repo: Path) -> UpgradeCheck:
+    """Verify the target compiles, so storage layouts are extractable at all.
 
-    # Collect all .sol files to inspect
-    contracts_dir = repo / "src" if (repo / "src").exists() else repo / "contracts"
-    if not contracts_dir.exists():
-        contracts_dir = repo
-
-    # Attempt to extract storage layouts using forge (a full diffing mechanism would compare with previous version if available)
-    # Here we just dump layouts and see if there are any obvious collisions
-    # This acts as the automated integration of `forge inspect <Contract> storage-layout`
+    This was named ``forge-storage-layout`` and its docstring claimed to "run
+    ``forge inspect <Contract> storage-layout`` to check storage collisions" —
+    but it only ever ran ``forge build`` and reported ``passed=True`` on any
+    successful compile, so a genuine storage collision between proxy
+    implementations was recorded as a *passed layout check*. It is renamed to
+    what it actually does. A real collision check needs a baseline to diff
+    against, which p4 does not have; that comparison lives in p9's
+    ``storage_layout_diff`` (``storage-layout-viz``), against the audited
+    implementation. (#2356, #2358)
+    """
     result = run(["forge", "build"], cwd=repo, timeout=120)
     if result.returncode != 0:
-        findings.append("forge build failing, could not run full storage layout checks.")
-        passed = False
-    else:
-        findings.append("forge build succeeded, layouts extractable.")
-
+        return UpgradeCheck(
+            tool="forge-build",
+            passed=False,
+            findings=[
+                "forge build failed — storage layouts are not extractable, so "
+                "no layout check is possible on this target.",
+            ],
+        )
     return UpgradeCheck(
-        tool="forge-storage-layout",
-        passed=passed,
-        findings=findings[:50]
+        tool="forge-build",
+        passed=True,
+        findings=[
+            "forge build succeeded — storage layouts are extractable. NOTE: "
+            "this is a compile check, not a storage-collision check; diff the "
+            "layout against the deployed implementation with p9 "
+            "storage-layout-viz.",
+        ],
     )
 
 # A privileged-role *transfer* method: the transfer verb and the

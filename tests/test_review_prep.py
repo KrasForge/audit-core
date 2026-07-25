@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from subprocess import CompletedProcess
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from audit_core.models import (
@@ -26,6 +27,7 @@ from audit_core.phases.p4_manual_review.automated_review_prep import (
     _resolve_is_soroban,
     _rg_failed,
     _scan_transfer_py,
+    _state_vars_written,
     check_upgradeability,
     extract_auth_surface,
     run_automated_review_prep,
@@ -551,11 +553,58 @@ def test_check_upgradeability_skip_tools(tmp_path: Path) -> None:
 
 
 def test_check_upgradeability_no_slither(tmp_path: Path) -> None:
+    """#2354: an absent slither/forge used to silently *omit* both EVM upgrade
+    validators, leaving only the two graph/role checks — which default to
+    passed=True with "no unsafe … found" text on empty input. review-prep.md
+    then rendered two green rows for an entirely unvalidated upgradeable
+    target. A validator that never ran is now recorded, not dropped."""
     with patch("audit_core.phases.p4_manual_review.automated_review_prep.which", return_value=None):
         checks = check_upgradeability(tmp_path, skip_tools=False)
-    assert len(checks) == 2
-    assert checks[0].tool == "two-step-role-scan"
-    assert checks[1].tool == "graph-analysis-upgrade"
+    by_tool = {c.tool: c for c in checks}
+    assert {"slither-upgradeability", "forge-build"} <= set(by_tool)
+    for tool in ("slither-upgradeability", "forge-build"):
+        assert by_tool[tool].skippedReason, f"{tool} must record why it did not run"
+        assert by_tool[tool].passed is False, f"{tool} must not read as a pass"
+    assert "two-step-role-scan" in by_tool
+    assert "graph-analysis-upgrade" in by_tool
+
+
+def test_forge_build_check_runs_without_slither(tmp_path: Path) -> None:
+    """#2356: the forge branch was nested inside `elif which("slither")`, so on
+    a Foundry repo without slither it never ran at all."""
+    def _which(name: str, *a, **k):
+        return "/usr/bin/forge" if name == "forge" else None
+
+    with patch("audit_core.phases.p4_manual_review.automated_review_prep.which", side_effect=_which), \
+         patch("audit_core.phases.p4_manual_review.automated_review_prep.run") as mock_run:
+        mock_run.return_value = SimpleNamespace(returncode=0, stdout="", stderr="")
+        checks = check_upgradeability(tmp_path, skip_tools=False)
+    forge = next(c for c in checks if c.tool == "forge-build")
+    assert forge.skippedReason == ""
+    assert forge.passed is True
+
+
+def test_forge_check_does_not_claim_a_storage_layout_conclusion(tmp_path: Path) -> None:
+    """#2356/#2358: it was named `forge-storage-layout` and its docstring
+    claimed to run `forge inspect … storage-layout`, but it only ran
+    `forge build` — so a genuine storage collision was reported as a *passed
+    layout check*. No tool may now assert a layout conclusion it did not
+    compute."""
+    from audit_core.phases.p4_manual_review.automated_review_prep import (
+        _forge_build_check,
+    )
+    with patch("audit_core.phases.p4_manual_review.automated_review_prep.run") as mock_run:
+        mock_run.return_value = SimpleNamespace(returncode=0, stdout="", stderr="")
+        check = _forge_build_check(tmp_path)
+    assert check.tool == "forge-build"
+    text = " ".join(check.findings)
+    assert "not a storage-collision check" in text
+    assert "layouts are extractable" in text
+
+    with patch("audit_core.phases.p4_manual_review.automated_review_prep.run") as mock_run:
+        mock_run.return_value = SimpleNamespace(returncode=1, stdout="", stderr="err")
+        failed = _forge_build_check(tmp_path)
+    assert failed.passed is False
 
 
 def test_check_upgradeability_skips_when_no_upgrade_model(tmp_path: Path) -> None:
@@ -568,7 +617,7 @@ def test_check_upgradeability_runs_on_unknown_upgrade_model(tmp_path: Path) -> N
     # An empty/unknown upgradeModel still runs (only literal "none" skips).
     with patch("audit_core.phases.p4_manual_review.automated_review_prep.which", return_value=None):
         checks = check_upgradeability(tmp_path, fingerprint={})
-    assert len(checks) == 2
+    assert {c.tool for c in checks} >= {"two-step-role-scan", "graph-analysis-upgrade"}
 
 
 def test_two_step_role_missing_accept_flagged(tmp_path: Path) -> None:
@@ -1484,3 +1533,131 @@ pub fn transfer(env: Env, caller: Address, amount: i128) {
         assert result.cveScan == []
         # Gas patterns detected via Rust scanner
         assert len(result.gasPatterns) >= 1
+
+
+# ── #2346 / #2350 / #2352 — state-write detection ───────────────────────
+
+
+class TestStateWriteDetection:
+    """`_state_vars_written` matched `_SOL_STATE_WRITE_RE` only at the start of
+    a line, so a write preceded on the same line by a braceless `if (...)`, a
+    one-line `unchecked { … }`, `} else {` or a loop header was invisible — and
+    since `_scan_unguarded_writers` only emits an AuthEntry when `written` is
+    non-empty, the whole function disappeared from the auth surface. (#2346)"""
+
+    def test_braceless_if_write_is_seen(self):
+        assert _state_vars_written("if (a) fee = 1;") == ["fee"]
+
+    def test_one_line_unchecked_write_is_seen(self):
+        assert _state_vars_written("unchecked { rate = r; }") == ["rate"]
+        assert _state_vars_written(
+            "unchecked { balances[msg.sender] -= amt; }",
+        ) == ["balances"]
+
+    def test_else_block_write_is_seen(self):
+        assert _state_vars_written("} else { fee = 1; }") == ["fee"]
+
+    def test_loop_body_write_is_seen(self):
+        assert _state_vars_written("for (uint i; i < n; ++i) total += 1;") == ["total"]
+
+    def test_tuple_assignment_still_works(self):
+        assert _state_vars_written("(reserve0, reserve1) = (a, b);") == [
+            "reserve0", "reserve1",
+        ]
+
+    def test_local_declaration_is_not_a_write(self):
+        assert _state_vars_written("uint256 x = 5;") == []
+
+
+class TestLocalsAreNotStateWrites:
+    """#2352: `_state_vars_written` had no notion of which identifiers are state
+    variables, so locals and named returns were counted — and the enclosing
+    external non-view function was emitted as an `unguardedStateWriters` entry
+    on fabricated evidence."""
+
+    def test_locals_and_named_returns_excluded(self, tmp_path: Path) -> None:
+        _write(tmp_path / "contracts" / "D.sol", """
+contract D {
+    function quote(uint256 a, uint256 b) external returns (uint256) {
+        uint256 r;
+        r = a * b;
+        uint256[] memory tmp = new uint256[](2);
+        tmp[0] = a;
+        return r;
+    }
+}
+""")
+        assert _auth_py(tmp_path, [tmp_path / "contracts"]) == []
+
+    def test_inherited_state_write_is_still_surfaced(self, tmp_path: Path) -> None:
+        # The sound direction is excluding *locals*, not requiring membership in
+        # the contract's own state-var set — the latter would drop every genuine
+        # unguarded writer on a contract that inherits its state.
+        _write(tmp_path / "contracts" / "C.sol", """
+contract C is Base {
+    function open() external { inheritedVar = 1; }
+}
+""")
+        entries = _auth_py(tmp_path, [tmp_path / "contracts"])
+        assert [e.function for e in entries] == ["open"]
+        assert entries[0].stateVarsWritten == ["inheritedVar"]
+
+
+class TestFunctionBodyIsLiteralAware:
+    """#2350: `_function_body` brace-matched over text whose string literals
+    were intact, so an unbalanced brace inside a literal moved the computed end
+    of the body — truncating it (losing the real write) or extending it into the
+    next function (crediting a neighbour's write)."""
+
+    def test_brace_in_string_literal_does_not_truncate(self, tmp_path: Path) -> None:
+        _write(tmp_path / "contracts" / "P.sol", """
+contract P {
+    function pay(address a) external {
+        require(a != address(0), "bad } addr");
+        owner = a;
+    }
+}
+""")
+        entries = _auth_py(tmp_path, [tmp_path / "contracts"])
+        assert [e.function for e in entries] == ["pay"]
+        assert entries[0].stateVarsWritten == ["owner"]
+
+    def test_brace_in_literal_does_not_credit_a_neighbour(self, tmp_path: Path) -> None:
+        _write(tmp_path / "contracts" / "M.sol", """
+contract M {
+    function meta(uint256 id) external returns (string memory) {
+        emit Log("{");
+        return "x";
+    }
+    function setOwner(address o) external onlyOwner {
+        owner = o;
+    }
+}
+""")
+        entries = _auth_py(tmp_path, [tmp_path / "contracts"])
+        by_fn = {e.function: e for e in entries}
+        # `meta` writes nothing; it must not be credited with setOwner's write.
+        assert "meta" not in by_fn or by_fn["meta"].stateVarsWritten == []
+
+
+def test_auth_rs_handles_rustfmt_wrapped_signatures(tmp_path: Path) -> None:
+    """#2348: `fn_body_re` required the closing paren of the parameter list on
+    the same line as `pub fn`, so every rustfmt-wrapped Soroban entry point was
+    skipped entirely — emitted neither as guarded nor as an unguarded writer."""
+    from audit_core.phases.p4_manual_review.automated_review_prep import _auth_rs
+
+    (tmp_path / "src").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "src" / "lib.rs").write_text("""
+pub fn set_admin(env: Env, new_admin: Address) {
+    env.storage().instance().set(&DataKey::Admin, &new_admin);
+}
+pub fn set_admin_wrapped(
+    env: Env,
+    new_admin: Address,
+) {
+    env.storage().instance().set(&DataKey::Admin, &new_admin);
+}
+""")
+    names = {e.function for e in _auth_rs(tmp_path)}
+    assert "set_admin" in names
+    assert "set_admin_wrapped" in names, "rustfmt-wrapped fn was dropped"
