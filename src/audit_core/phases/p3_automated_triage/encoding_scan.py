@@ -30,7 +30,62 @@ _KECCAK_PACKED_RE = re.compile(r"keccak256\s*\(\s*abi\.encodePacked\s*\(")
 _STR_BYTES_PARAM_RE = re.compile(
     r"\b(?:string|bytes)\b(?!\d)\s*(?:memory|calldata|storage)?\s+(\w+)")
 _ARRAY_PARAM_RE = re.compile(r"\b\w+\s*\[\s*\]\s*(?:memory|calldata|storage)?\s+(\w+)")
+# A trailing index expression — `_accounts[i]`, `balances[msg.sender]`. Anchored
+# at the end so it is the *read* that is indexed, not a type name. (#2631)
+_INDEX_TAIL_RE = re.compile(r"\[[^\]]*\]\s*$")
+# Dynamic-typed declarations at file scope (state variables) and inside a body
+# (locals), which the parameter-only `dynamic` set missed — so packing two whole
+# state arrays, the real collision, went unreported. A declaration is
+# distinguished from a parameter by its terminating `=` or `;`. (#2631)
+_DECL_MODIFIERS = (
+    r"(?:\s+(?:public|internal|private|constant|immutable"
+    r"|memory|calldata|storage|override))*")
+_STATE_STR_BYTES_RE = re.compile(
+    r"\b(?:string|bytes)\b(?!\d)" + _DECL_MODIFIERS + r"\s+(\w+)\s*(?:=|;)")
+_STATE_ARRAY_RE = re.compile(
+    r"\b\w+\s*\[\s*\]" + _DECL_MODIFIERS + r"\s+(\w+)\s*(?:=|;)")
 _CODESIZE_RE = re.compile(r"\bextcodesize\s*\(|\.\s*code\s*\.\s*length|\bisContract\s*\(")
+# The *blocking* sense of a code-size guard — the only sense that is a bypassable
+# EOA gate. A code-size expression compared for emptiness (`== 0`, `<= 0`, `< 1`)
+# or a negated `isContract` rejects contracts; the opposite direction
+# (`> 0`, `!= 0`, `>= 1`, a bare `isContract`) is a code-*existence* check — the
+# exact remediation `codeless_call_scan` prescribes — and reporting it told an
+# auditor the recommended fix was itself a vulnerability. (#2628)
+_CODESIZE_EXPR = r"(?:\bextcodesize\s*\([^)]*\)|\.\s*code\s*\.\s*length)"
+_CODESIZE_BLOCKS_RE = re.compile(
+    _CODESIZE_EXPR + r"\s*(?:==|<=)\s*0"
+    + r"|" + _CODESIZE_EXPR + r"\s*<\s*1"
+    + r"|0\s*(?:==|>=)\s*(?:\bextcodesize\s*\(|\w+\s*\.\s*code\s*\.\s*length)"
+    + r"|!\s*\bisContract\s*\(")
+# The size is routinely captured first and compared later — the canonical
+# assembly gate is `size := extcodesize(caller())` on one line and
+# `require(size == 0)` on the next — so a line-local test alone would lose the
+# very shape this detector exists for. (#2628)
+_CODESIZE_CAPTURE_RE = re.compile(r"(\w+)\s*(?::=|=)(?!=)\s*[^;]*$")
+
+
+def _blocks_downstream(text: str, var: str) -> bool:
+    """Whether *var* is later compared in the contract-blocking sense. (#2628)"""
+    return re.search(
+        rf"\b{re.escape(var)}\b\s*(?:==|<=)\s*0"
+        rf"|\b{re.escape(var)}\b\s*<\s*1"
+        rf"|0\s*(?:==|>=)\s*\b{re.escape(var)}\b"
+        rf"|!\s*\b{re.escape(var)}\b",
+        text,
+    ) is not None
+
+
+def _codesize_blocks(text: str, line: str, pos: int) -> bool:
+    """Whether the code-size read at *pos* on *line* gates *against* contracts.
+
+    Reported only in the blocking sense; a code-existence check in the opposite
+    direction is the prescribed remediation, not a finding. (#2628)
+    """
+    if _CODESIZE_BLOCKS_RE.search(line):
+        return True
+    cap = _CODESIZE_CAPTURE_RE.match(line.strip()) or _CODESIZE_CAPTURE_RE.search(
+        line[:pos])
+    return cap is not None and _blocks_downstream(text, cap.group(1))
 # A dynamic-typed argument expression: a string literal, a `string` / dynamic
 # `bytes` value or cast. A fixed-width bytesNN (bytes32, ...) is NOT dynamic and
 # must not count toward a packed-encoding collision. (#1063)
@@ -174,6 +229,15 @@ def _functions(text: str) -> list[_Func]:
 
 def _dynamic_arg(arg: str, dynamic: frozenset[str]) -> bool:
     arg = _HEX_LITERAL_RE.sub("", arg)  # fixed-width byte literal, not dynamic
+    # Indexing an array or reading a mapping (`_accounts[i]`, `balances[u]`)
+    # yields one fixed-width *element*, so it cannot make a packed encoding
+    # ambiguous. Treating any argument containing `[` as dynamic reported the
+    # canonical Merkle leaf `encodePacked(_accounts[i], _amounts[i])` as a
+    # collision, while missing the case that really is one — packing the whole
+    # arrays. An element's own type is not knowable at the source level, so the
+    # indexed read is withheld rather than guessed. (#2631)
+    if _INDEX_TAIL_RE.search(arg):
+        return False
     if (_DYNAMIC_EXPR_RE.search(arg) is not None or "[" in arg
             or arg in dynamic):
         return True
@@ -381,12 +445,18 @@ def find_encoding_issues(sources: list[tuple[str, str]]) -> list[EncodingIssue]:
         # detections read type strings (a `TYPEHASH` literal, `EIP712Domain`),
         # so stripping strings here would blind them.
         text = strip_noncode(text, strings=False)
+        # State-variable and local declarations of dynamic type, which the
+        # parameter-only set never held. (#2631)
+        declared = frozenset(
+            set(_STATE_STR_BYTES_RE.findall(text))
+            | set(_STATE_ARRAY_RE.findall(text)))
         for f in _functions(text):
+            dynamic = f.dynamic | declared
             for km in _KECCAK_PACKED_RE.finditer(f.body):
                 packed = f.body.find("(", km.end() - 1)
                 close = _match(f.body, packed, "(", ")")
                 args = _split_top_level(f.body[packed + 1:close])
-                if sum(1 for a in args if _dynamic_arg(a, f.dynamic)) >= 2:
+                if sum(1 for a in args if _dynamic_arg(a, dynamic)) >= 2:
                     issues.append(EncodingIssue(
                         "encodepacked-collision", path,
                         _line_of(text, f.brace + km.start()),
@@ -395,9 +465,15 @@ def find_encoding_issues(sources: list[tuple[str, str]]) -> list[EncodingIssue]:
                         "the packed encoding is ambiguous so different inputs can "
                         "collide, use abi.encode for hashing"))
 
-        for i, line in enumerate(text.splitlines(), 1):
+        # The codesize loop is the one detection here that does not need string
+        # literals, and keeping them let a revert message ("use isContract(a)
+        # instead") fabricate a finding — so it runs over its own fully-stripped
+        # text while the EIP-712 detections keep the string-preserving one.
+        # (#2797)
+        codesize_text = strip_noncode(text)
+        for i, line in enumerate(codesize_text.splitlines(), 1):
             m = _CODESIZE_RE.search(line)
-            if m:
+            if m and _codesize_blocks(codesize_text, line, m.start()):
                 issues.append(EncodingIssue(
                     "extcodesize-eoa-check", path, i, m.group(0).strip(),
                     "code size / isContract used to block contracts; a caller "

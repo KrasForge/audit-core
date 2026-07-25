@@ -68,10 +68,16 @@ _SELF_BAL_RE = re.compile(
 _ACCESS_CTRL_SIG_RE = re.compile(
     r"\b(?:onlyOwner|onlyRole|onlyAdmin|onlyGovernance|onlyGov|onlyManager"
     r"|onlyOperator|onlyKeeper|requiresAuth|restricted|authorized)\b")
+# Any in-body caller gate, however spelled. Enumerating only
+# ``require(msg.sender ==`` and ``msg.sender == owner`` missed the two most
+# common modern forms — the custom-error guard
+# ``if (msg.sender != owner) revert NotOwner();`` and the reversed-operand
+# ``require(owner == msg.sender, …)`` — and reported both as an unguarded
+# ``router-permissionless-sweep``. Match the comparison in either direction and
+# with either operator, as ``callback_auth_scan._CALLER_GUARD_RE`` does. (#2627)
 _ACCESS_CTRL_BODY_RE = re.compile(
-    r"require\s*\(\s*msg\.sender\s*==|_checkOwner\s*\(|_checkRole\s*\("
-    r"|hasRole\s*\(|owner\s*\(\s*\)\s*==\s*msg\.sender"
-    r"|msg\.sender\s*==\s*owner")
+    r"msg\.sender\s*(?:==|!=)|(?:==|!=)\s*msg\.sender"
+    r"|_checkOwner\s*\(|_checkRole\s*\(|hasRole\s*\(")
 
 # -- payable-multicall value reuse (class 13.7) ------------------------------
 # The function accepts native value.
@@ -151,6 +157,27 @@ def _functions(text: str) -> list[_Func]:
     return funcs
 
 
+def _tail_identifier(expr: str) -> str:
+    """The identifier a receiver expression names, or ``""`` for a member access.
+
+    ``msg.sender`` / ``tx.origin`` / ``a.b`` end in an identifier that does *not*
+    name the receiver, so returning that tail let ``msg.sender.call`` and
+    ``payable(msg.sender).call`` both resolve to ``sender`` — and any function
+    that happened to declare a parameter called ``sender`` (an escrow's
+    ``refundTo(address sender)``) then matched the caller-controlled-target test
+    and drew a spurious high-severity ``arbitrary-call``. Reject the tail when
+    the text immediately preceding it is a ``.``, exactly as
+    ``slippage_scan._calls_spot_helper`` does. (#2623)
+    """
+    expr = expr.rstrip()
+    m = _IDENT_TAIL_RE.search(expr)
+    if not m:
+        return ""
+    if expr[:m.start(1)].rstrip().endswith("."):
+        return ""
+    return m.group(1)
+
+
 def _receiver(body: str, dot_pos: int) -> str:
     """Resolve the receiver identifier of a `<recv>.call(...)`."""
     j = dot_pos - 1
@@ -166,11 +193,8 @@ def _receiver(body: str, dot_pos: int) -> str:
                 if depth == 0:
                     break
             k -= 1
-        inner = body[k + 1:j].strip()          # e.g. `to` in address(to)
-        m = _IDENT_TAIL_RE.search(inner)
-        return m.group(1) if m else ""
-    m = _IDENT_TAIL_RE.search(body[:j + 1])
-    return m.group(1) if m else ""
+        return _tail_identifier(body[k + 1:j])  # e.g. `to` in address(to)
+    return _tail_identifier(body[:j + 1])
 
 
 def _success_var(lhs: str) -> str:
@@ -186,6 +210,21 @@ def _success_var(lhs: str) -> str:
         return m.group(1) if m else ""
     m = _IDENT_TAIL_RE.search(lhs)
     return m.group(1) if m else ""
+
+
+_STMT_BOUNDARY = ";{}"
+
+
+def _statement_start(text: str, call_off: int) -> int:
+    """Offset just past the statement boundary preceding *call_off*.
+
+    Scans back to the nearest ``;`` / ``{`` / ``}``, so a tuple assignment
+    wrapped onto an earlier line is still part of the call's statement. (#2630)
+    """
+    i = call_off - 1
+    while i >= 0 and text[i] not in _STMT_BOUNDARY:
+        i -= 1
+    return i + 1
 
 
 def _captured_success_var(line: str, call_pos: int) -> str | None:
@@ -245,9 +284,16 @@ def find_lowlevel_issues(sources: list[tuple[str, str]]) -> list[LowLevelIssue]:
             ls = text.rfind("\n", 0, call_off) + 1
             le = text.find("\n", call_off)
             line = text[ls:(le if le != -1 else len(text))]
-            var = _captured_success_var(line, call_off - ls)
+            # Resolve the capturing assignment over the enclosing *statement*,
+            # not the call's physical line: `forge fmt` routinely wraps a tuple
+            # assignment onto the previous line, and searching only the call's
+            # line found no `=`, so a call with `require(ok)` right after it was
+            # reported as unchecked. (#2630)
+            ss = _statement_start(text, call_off)
+            stmt = text[ss:(le if le != -1 else len(text))]
+            var = _captured_success_var(stmt, call_off - ss)
             if var is None:
-                consumed = bool(_DIRECT_CHECK_RE.search(line))
+                consumed = bool(_DIRECT_CHECK_RE.search(stmt))
             else:
                 consumed = var != "" and _checked_downstream(text, call_off, var)
             if not consumed:
