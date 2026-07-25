@@ -4078,13 +4078,54 @@ async def pack_bridge(
     return await _write_and_return(vf_path, payload, ctx)
 
 
+def _finding_dicts(artefact: dict | None) -> list[dict]:
+    """The ``findings`` list of an artefact dict, or ``[]``. (#2222)"""
+    items = (artefact or {}).get("findings")
+    return [f for f in items if isinstance(f, dict)] if isinstance(items, list) else []
+
+
+def _params(o: Path, repo: Path, explicit: dict | None = None) -> dict | None:
+    """Operator-tunable platform thresholds for the p7 orchestrators. (#2226)
+
+    Resolution, low → high: a conventional ``params.json`` (audit-output root,
+    then repo root) → an explicit ``params`` object passed by the caller. Both
+    absent → ``None``, i.e. the documented defaults.
+
+    Without this the MCP path silently pinned the Immunefi payout bands and the
+    Sherlock loss floors to their defaults — and the Sherlock floors *invalidate*
+    findings, so a contest running non-default thresholds had findings
+    downgraded to ``invalid`` against the wrong bar on the interface CLAUDE.md
+    designates as primary.
+    """
+    for candidate in (o / "params.json", Path(repo) / "params.json"):
+        try:
+            if candidate.is_file():
+                data = json.loads(candidate.read_text())
+                if isinstance(data, dict):
+                    return {**data, **(explicit or {})} if explicit else data
+        except (OSError, ValueError):
+            continue
+    return explicit or None
+
+
 @mcp.tool()
 async def severity_prep(
     repo: str,
     output_dir: str | None = None,
+    prior_findings: list | None = None,
+    engagement: str = "",
     ctx: Context | None = None,
 ) -> dict:
-    """Phase 7A — Severity prep: impact pre-fill, confidence scoring, platform rubrics."""
+    """Phase 7A — Severity prep: impact pre-fill, confidence scoring, platform rubrics.
+
+    ``prior_findings`` is a past engagement's finding list for cross-engagement
+    known-issue matching (#1295): a finding recurring at the same locus is
+    flagged ``prior-engagement`` and seeds a suggested remediation. When not
+    passed inline it is resolved from ``<output-dir>/prior/triaged-findings.json``
+    (or ``report.json``) and degrades to none. ``engagement`` labels the prior
+    engagement in ``priorEngagementRef``; it defaults to scope.engagement's
+    client/platform. (#2222)
+    """
     from audit_core.phases.p7_severity_triage.automated_severity_prep import (
         run_automated_severity_prep,
     )
@@ -4113,9 +4154,25 @@ async def severity_prep(
         corpus = []
 
     econ_paths = _upstream(o, "p6_exploit_development", "economic-attack-paths.json")
+    # Cross-engagement known-issue matching (#1295): resolve a prior
+    # engagement's findings from a conventional location, degrading to None when
+    # absent — the same optional-upstream pattern the phase already uses. Before
+    # this, neither entry point supplied prior_findings/engagement, so
+    # matchSource == "prior-engagement" was unreachable from the shipped
+    # pipeline while the docs described it as active. (#2222)
+    prior = prior_findings or _finding_dicts(
+        _upstream(o, "prior", "triaged-findings.json")
+        or _upstream(o, "prior", "report.json")
+    )
+    label = engagement or str(
+        ((scope or {}).get("engagement") or {}).get("client", "")
+        or ((scope or {}).get("engagement") or {}).get("platform", "")
+        if isinstance((scope or {}).get("engagement"), dict) else ""
+    )
     result = run_automated_severity_prep(
         r, vf, test_results, scope, tm, output_dir=p7, corpus=corpus,
         economic_paths=econ_paths or None,
+        prior_findings=prior or None, engagement=label,
     )
     return await _write_and_return(p7 / "severity-prep.json", result.to_dict(), ctx)
 
@@ -4124,6 +4181,7 @@ async def severity_prep(
 async def severity_calibration(
     repo: str,
     output_dir: str | None = None,
+    params: dict | None = None,
     ctx: Context | None = None,
 ) -> dict:
     """Phase 7B — Severity calibration: chain detection, condition annotation, design vs impl."""
@@ -4138,7 +4196,7 @@ async def severity_calibration(
     tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
     scope = _upstream(o, "p0_scoping", "scope.json")
     result = run_semi_automated_calibration(
-        r, sp, vf, tm, scope, output_dir=p7,
+        r, sp, vf, tm, scope, output_dir=p7, params=_params(o, r, params),
     )
     return await _write_and_return(p7 / "severity-calibration.json", result.to_dict(), ctx)
 
@@ -4147,9 +4205,16 @@ async def severity_calibration(
 async def severity_triage(
     repo: str,
     output_dir: str | None = None,
+    params: dict | None = None,
     ctx: Context | None = None,
 ) -> dict:
-    """Phase 7C — Severity triage: final severity judgment → triaged-findings.json."""
+    """Phase 7C — Severity triage: final severity judgment → triaged-findings.json.
+
+    ``params`` overrides the platform defaults — ``params["sherlock"]`` carries
+    the loss floors (medRel/medAbs/highRel/highAbs) that decide whether a
+    Medium/High drops to ``invalid``. Resolved from a conventional params.json
+    when not passed inline. (#2226, #1189)
+    """
     from audit_core.phases.p7_severity_triage.manual_severity_judgment import (
         merge_triaged,
         run_manual_severity_judgment,
@@ -4168,6 +4233,7 @@ async def severity_triage(
     mf = _upstream(o, "p4_manual_review", "findings.json")
     result = run_manual_severity_judgment(
         r, sp, sc, vf, tm, scope, output_dir=p7, manual_findings=mf or None,
+        params=_params(o, r, params),
     )
     # merge over any existing file so a re-run preserves the auditor's edits (#1187)
     existing_tf = _upstream(o, "p7_severity_triage", "triaged-findings.json")
@@ -4182,10 +4248,16 @@ async def severity_triage(
 async def report_prep(
     repo: str,
     output_dir: str | None = None,
+    report_date: str = "",
     ctx: Context | None = None,
 ) -> dict:
     """Phase 8A — Report prep: finding IDs, pre-filled write-ups, platform template.
 
+    ``report_date`` (YYYY-MM-DD) stamps the report deterministically instead of
+    embedding a fresh wall-clock ``now()``, so a re-run of the same engagement is
+    byte-stable. It defaults to the disclosure plan's report date when one has
+    been written, so report-prep.json and disclosure.json cannot disagree about
+    the report date. (#2205, #1781)
     """
     from audit_core.phases.p8_reporting.automated_report_prep import (
         run_automated_report_prep,
@@ -4201,8 +4273,14 @@ async def report_prep(
     vf = _upstream(o, "p6_exploit_development", "validated-findings.json")
     # p4 findings.json carries the source file:line for "Affected Code" (#1967)
     mf = _upstream(o, "p4_manual_review", "findings.json")
+    # Single engagement-level report date: prefer the explicit argument, else
+    # the one 8.6 already stamped into disclosure.json. (#2205)
+    stamped = report_date or str(
+        (_upstream(o, "p8_reporting", "disclosure.json") or {}).get("reportDate", "")
+    )
     result = run_automated_report_prep(
         r, triaged, scope, fp, tm, tr, vf, output_dir=p8, manual_findings=mf or None,
+        report_date=stamped,
     )
     return await _write_and_return(p8 / "report-prep.json", result.to_dict(), ctx)
 
@@ -4284,6 +4362,8 @@ async def disclosure(
     today: str = "",
     vendor_ack_days: int = 3,
     fix_days: int = 30,
+    platform: str = "",
+    disclosure_policy: str | None = None,
     ctx: Context | None = None,
 ) -> dict:
     """Phase 8.6 — Disclosure & embargo plan.
@@ -4294,20 +4374,37 @@ async def disclosure(
     timeline (report → vendor-ack → fix-deployed → public-release), the parties
     to notify, and a public-release gate that stays CLOSED until the embargo
     elapses. Dates are inputs (report_date, today), so the plan is deterministic.
-    Writes p8_reporting/disclosure.json.
+
+    The repo's ``disclosure-policy.{json,toml}`` is discovered and applied, the
+    same way the CLI does (#1294) — it carries the platform, the per-severity
+    embargo windows, the safe-harbor template and the #1246 escalation chain.
+    ``platform`` / ``disclosure_policy`` mirror the CLI's ``--platform`` /
+    ``--disclosure-policy`` overrides. Writes p8_reporting/disclosure.json.
     """
     from audit_core.phases.p8_reporting.disclosure_embargo import (
         run_disclosure_embargo,
+    )
+    from audit_core.phases.p8_reporting.disclosure_policy import (
+        load_disclosure_policy,
     )
 
     r, o = _resolve(repo, output_dir)
     p8 = o / "p8_reporting"
     triaged = _upstream(o, "p7_severity_triage", "triaged-findings.json")
     terms = _upstream(o, "p0_scoping", "engagement-terms.json")
+    # Without this the MCP path silently fell back to default_policy(): a 30-day
+    # embargo where the repo's policy said 7, no escalation chain and no
+    # safe-harbor template — on the interface CLAUDE.md designates as primary.
+    # (#2196, #1294, #1246)
+    overrides = {"platform": platform} if platform else None
+    policy = load_disclosure_policy(
+        r, Path(disclosure_policy) if disclosure_policy else None, overrides,
+    )
     result = run_disclosure_embargo(
         triaged or None, terms or None,
         report_date=report_date, today=today,
         vendor_ack_days=vendor_ack_days, fix_days=fix_days,
+        policy=policy,
     )
     return await _write_and_return(p8 / "disclosure.json", result, ctx)
 

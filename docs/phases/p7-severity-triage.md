@@ -80,7 +80,22 @@ deduplicates the set, scores duplicate-likelihood, and prepares dispute material
 **trusted-admin** ("documented admin power, not a trust bug") and **out-of-scope** claims —
 so a platform can't invalidate a correct finding on a technicality.
 
-### 4. The severity-decision loop — `prepare_severity_decisions` → `apply_severity_decisions`
+### 4. Triaged findings (7C) — `severity_triage`
+
+Final judgment: applies the suggestions + calibration, validates conditions against the
+threat model, resolves each chain to **one** escalated representative (a two-Medium chain
+surfaces as a single High, not two), applies the **platform label map**, and re-grades
+edge cases → `triaged-findings.json`, the input to [reporting](p8-reporting.md).
+
+### 5. The severity-decision loop — `prepare_severity_decisions` → `apply_severity_decisions`
+
+> **`severity_triage` must run first.** `apply_severity_decisions` matches proposals
+> against the finding records `severity_triage` writes into `triaged-findings.json`; run
+> before it and every proposal is skipped, because the file holds no records yet — the
+> tool says so (`"triaged-findings.json has no finding records — run severity_triage (7C)
+> before apply_severity_decisions"`). It also *writes* `triaged-findings.json` itself, so
+> running it first leaves a records-less file that the subsequent `severity_triage` merges
+> over. (#1959)
 
 The **posture-B** bridge that lets you (the connected agent) own the accountable grade
 *without the framework ever calling an LLM API*: `prepare_severity_decisions` emits one
@@ -88,13 +103,6 @@ task per finding carrying the 7A prep + 7B calibration signals; you decide; then
 `apply_severity_decisions` writes `finalSeverity` / `justification` / `overrides` onto the
 triaged set — **never clobbering an auditor's already-set value**. Prefer the pipeline's
 confidence `band` as a prior; override only with a written reason.
-
-### 5. Triaged findings (7C) — `severity_triage`
-
-Final judgment: applies the suggestions + calibration, validates conditions against the
-threat model, resolves each chain to **one** escalated representative (a two-Medium chain
-surfaces as a single High, not two), applies the **platform label map**, and re-grades
-edge cases → `triaged-findings.json`, the input to [reporting](p8-reporting.md).
 
 ## Tools
 
@@ -112,7 +120,15 @@ and [CLI reference — `p7`](../cli-reference.md).
 
 `--params` (7B/7C) overrides the platform defaults — the Immunefi payout percentages/TVL
 tiers and the Sherlock loss floors are tunable via `params["immunefi"]` /
-`params["sherlock"]`. **Terse returns are on** (`AUDIT_CORE_MCP_TERSE=1`): each tool writes
+`params["sherlock"]`. The MCP tools take the same overrides: pass a `params` object
+inline, or drop a `params.json` in the audit-output (or repo) root and both tools pick it
+up. Previously they accepted neither, so an MCP-driven run silently used the documented
+defaults — and the Sherlock floors *invalidate* findings, so a contest on non-default
+thresholds graded against the wrong bar. (#2226)
+`severity-prep` additionally takes `--prior-findings` (a past engagement's
+`triaged-findings.json` / `report.json`) and `--engagement`, which turn on
+cross-engagement known-issue matching; the MCP tool resolves the same from
+`<output-dir>/prior/` or accepts them inline. (#2222) **Terse returns are on** (`AUDIT_CORE_MCP_TERSE=1`): each tool writes
 its artifact and returns a digest + `audit://<name>` resource URI.
 
 ## Outputs
@@ -152,10 +168,11 @@ Equivalently, step through the tools (MCP shown; CLI twins are dash-cased):
 set_phase("p7")
 severity_prep(repo=…)                 # 7A → severity-prep.json
 severity_calibration(repo=…)          # 7B → severity-calibration.json
-# delegate to severity-analyst → dedup-dispute-analyst, then own the grade:
+# delegate to severity-analyst → dedup-dispute-analyst, then:
+severity_triage(repo=…)               # 7C → triaged-findings.json  ← MUST precede
+# …then own the accountable grade (apply matches the 7C records):
 prepare_severity_decisions(repo=…)    # one task per finding (no LLM call)
 apply_severity_decisions(repo=…)      # write finalSeverity / justification
-severity_triage(repo=…)               # 7C → triaged-findings.json
 ```
 
 Read `severity-calibration.json` and `triaged-findings.json`, then report the finding table
@@ -179,9 +196,13 @@ review rather than silently shipped.
   get the same severity — inconsistency is the fastest way to lose a dispute.
 - **No PoC + lone detector → not High.** Say what evidence would raise it. A reproduced
   exploit is realistic on objective evidence; prose is not.
-- **The economics rule is load-bearing.** An explicit "not profitable" verdict genuinely
-  lowers severity; a bare `{"profitable": false}` default is *unobserved*, not a ruling —
-  weight the Phase-6 verdict only when p6 actually assessed the finding.
+- **The economics rule is load-bearing, and it runs both ways.** An explicit "not
+  profitable" verdict genuinely lowers severity; a bare `{"profitable": false}` default is
+  *unobserved*, not a ruling — weight the Phase-6 verdict only when p6 actually assessed
+  the finding. Symmetrically, a p6 economic path proven **net-profitable** against a
+  Critical/High sink raises every finding it cites (via `crossRefs`) to that severity as an
+  `impactFloor`, so a corroborated value-at-risk is not capped away for lack of an authored
+  PoC. Only the lowering direction had a mechanism before #2225.
 - **Platform rubrics differ — grade to the destination.** Code4rena/CodeHawks have **no
   Critical tier** (top is High) and no Low (sub-Medium → QA); **Sherlock** has no Low
   bucket (sub-Medium is *invalid*) and enforces a **strict-Medium loss floor** — a correct

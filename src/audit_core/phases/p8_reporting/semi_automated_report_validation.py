@@ -90,7 +90,7 @@ def check_hardening(pre_filled: list[dict]) -> list[HardeningFlag]:
                 suggestion="Add a specific root cause referencing the vulnerable code path",
             ))
         else:
-            for pat, pat_re in zip(_VAGUE_ROOT_CAUSE_PATTERNS, _VAGUE_ROOT_CAUSE_RES):
+            for pat_re in _VAGUE_ROOT_CAUSE_RES:
                 # Doc 8B.1: vague = empty, <10 words, or a weak phrase.
                 if pat_re.search(rc) and len(rc.split()) < 10:
                     flags.append(HardeningFlag(
@@ -150,7 +150,7 @@ def check_hardening(pre_filled: list[dict]) -> list[HardeningFlag]:
         title = (f.get("title") or "").lower()
         scenario = (f.get("attackScenario") or "").lower()
         combined = f"{title} {scenario} {impact.lower()}"
-        for pat, pat_re in zip(_AMBIGUOUS_PATTERNS, _AMBIGUOUS_RES):
+        for pat, pat_re in zip(_AMBIGUOUS_PATTERNS, _AMBIGUOUS_RES, strict=True):
             if pat_re.search(combined):
                 flags.append(HardeningFlag(
                     assignedId=aid,

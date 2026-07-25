@@ -4188,6 +4188,108 @@ def _cmd_economic_optimum(args: argparse.Namespace) -> None:
           markdown=getattr(args, "markdown", False))
 
 
+def _cmd_erc_compliance(args: argparse.Namespace) -> None:
+    from audit_core.phases.p1_fingerprinting.erc_compliance import (
+        run_erc_compliance,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p1_dir = output_dir / "p1_fingerprinting"
+    scope = _load_json(
+        args.scope, output_dir / "p0_scoping" / "scope.json", None, "scope.json",
+    )
+    fingerprint = _load_json(
+        args.fingerprint, p1_dir / "fingerprint.json", None, "fingerprint.json",
+    )
+    result = run_erc_compliance(repo, scope or {}, fingerprint or {}, output_dir=p1_dir)
+    _emit(p1_dir / "erc-compliance.json", result.to_dict(),
+          markdown=getattr(args, "markdown", False))
+
+
+def _cmd_known_exploits(args: argparse.Namespace) -> None:
+    from audit_core.phases.p3_automated_triage.known_exploit_matcher import (
+        run_known_exploit_matching,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p1_dir = output_dir / "p1_fingerprinting"
+    p3_dir = output_dir / "p3_automated_triage"
+
+    triage = _load_json(args.triage, p3_dir / "triage.json", None, "triage.json")
+    attack_surface = _load_json(
+        args.attack_surface, p1_dir / "attack-surface.json", None,
+        "attack-surface.json",
+    )
+    composability = _load_json(
+        None, p1_dir / "composability-assumptions.json", None,
+        "composability-assumptions.json",
+    )
+    value_flow = _load_json(
+        None, p1_dir / "value-flow.json", None, "value-flow.json",
+    )
+    graph_analysis = _load_json(
+        None, p1_dir / "graph-analysis.json", None, "graph-analysis.json",
+    )
+
+    result = run_known_exploit_matching(
+        triage or {}, attack_surface or {}, composability=composability or None,
+        value_flow=value_flow or None, graph_analysis_data=graph_analysis or None,
+        output_dir=p3_dir,
+    )
+    _emit(p3_dir / "known-exploit-matches.json", result.to_dict(),
+          markdown=getattr(args, "markdown", False))
+
+
+def _cmd_economic_modeling(args: argparse.Namespace) -> None:
+    from audit_core.phases.p6_exploit_development.economic_modeling import (
+        run_economic_modeling,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p6_dir = output_dir / "p6_exploit_development"
+
+    exploit_prep = _load_json(
+        args.exploit_prep, p6_dir / "exploit-prep.json", None, "exploit-prep.json",
+    )
+    value_flow = _load_json(
+        args.value_flow, output_dir / "p1_fingerprinting" / "value-flow.json",
+        None, "value-flow.json",
+    )
+    fingerprint = _load_json(
+        args.fingerprint, output_dir / "p1_fingerprinting" / "fingerprint.json",
+        None, "fingerprint.json",
+    )
+    threat_model = _load_json(
+        args.threat_model, output_dir / "p2_threat_modeling" / "threat-model.json",
+        None, "threat-model.json",
+    )
+    scope = _load_json(
+        args.scope, output_dir / "p0_scoping" / "scope.json", None, "scope.json",
+    )
+
+    result = run_economic_modeling(
+        repo,
+        exploit_prep or {},
+        value_flow or {},
+        fingerprint or {},
+        threat_model or {},
+        scope or {},
+        output_dir=p6_dir,
+    )
+
+    out_path = p6_dir / "economic-modeling.json"
+    _emit(out_path, result.to_dict(), markdown=getattr(args, "markdown", False))
+
+
 def _cmd_economic_paths(args: argparse.Namespace) -> None:
     from audit_core.phases.p6_exploit_development.economic_paths import (
         run_economic_paths,
@@ -4580,9 +4682,30 @@ def _cmd_severity_prep(args: argparse.Namespace) -> None:
         "economic-attack-paths.json",
     )
 
+    # Cross-engagement known-issue matching (#1295). 7A.5 accepted
+    # `prior_findings` / `engagement` and threaded them into the known-issue
+    # store, but no entry point ever supplied them — so
+    # `known_issue_from_prior_finding` was never called from the pipeline,
+    # `matchSource == "prior-engagement"` was unreachable and
+    # `DuplicateLikelihood.priorEngagementRef` was always "", while the docs
+    # described the feature as live. (#2222)
+    prior_raw = _load_json(
+        getattr(args, "prior_findings", None), None, None,
+        "prior-engagement findings",
+    )
+    prior_findings = _findings_list(prior_raw) if prior_raw else []
+    engagement_label = str(
+        ((scope or {}).get("engagement") or {}).get("client", "")
+        or ((scope or {}).get("engagement") or {}).get("platform", "")
+        or getattr(args, "engagement", "") or ""
+    ) if isinstance((scope or {}).get("engagement"), dict) else str(
+        getattr(args, "engagement", "") or ""
+    )
+
     result = run_automated_severity_prep(
         repo, validated_findings, test_results, scope, threat_model,
         output_dir=p7_dir, corpus=corpus, economic_paths=economic_paths or None,
+        prior_findings=prior_findings or None, engagement=engagement_label,
     )
 
     sp_path = p7_dir / "severity-prep.json"
@@ -4741,10 +4864,23 @@ def _cmd_report_prep(args: argparse.Namespace) -> None:
         None, "findings.json",
     )
 
+    # #1781 threaded `report_date` through so a re-run of the same engagement is
+    # byte-stable rather than embedding a fresh wall-clock now() — but no caller
+    # could pass one. Prefer the explicit flag, else the date 8.6 already
+    # stamped into disclosure.json, so the two p8 artefacts cannot disagree
+    # about the report date. (#2205)
+    disclosure_plan = _load_json(
+        None, p8_dir / "disclosure.json", None, "disclosure.json",
+    )
+    report_date = getattr(args, "report_date", "") or str(
+        (disclosure_plan or {}).get("reportDate", "")
+    )
+
     result = run_automated_report_prep(
         repo, triaged_findings, scope, fingerprint, threat_model,
         test_results, validated_findings, output_dir=p8_dir,
         manual_findings=manual_findings or None,
+        report_date=report_date,
     )
 
     rp_path = p8_dir / "report-prep.json"
@@ -8100,6 +8236,75 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_eo.set_defaults(func=_cmd_economic_optimum)
 
+    # ── p1 ext erc-compliance / p3.2 ext known-exploits ───────────────────
+    # Both were MCP-only, the same dual-surface gap as #2208; surfaced by the
+    # global CLI<->MCP parity guard added with it.
+    p_ercc = sub.add_parser(
+        "erc-compliance-diff",
+        aliases=["ercc"],
+        help="Phase 1 ext — ERC compliance matrix (4626 rounding, 2612 replay, "
+             "4337 validation, 1155 batch) → erc-compliance.json",
+    )
+    p_ercc.add_argument("repo", type=Path, help="Path to the target repository")
+    p_ercc.add_argument("--scope", type=Path, default=None)
+    p_ercc.add_argument("--fingerprint", type=Path, default=None)
+    p_ercc.add_argument(
+        "--markdown", action="store_true", help="Also write a Markdown sibling",
+    )
+    p_ercc.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_ercc.set_defaults(func=_cmd_erc_compliance)
+
+    p_kem = sub.add_parser(
+        "known-exploits",
+        aliases=["kem"],
+        help="Phase 3.2 ext — match artifacts against known historical DeFi "
+             "exploits (Euler, Curve, Nomad, Wormhole, …) → known-exploit-matches.json",
+    )
+    p_kem.add_argument("repo", type=Path, help="Path to the target repository")
+    p_kem.add_argument("--triage", type=Path, default=None)
+    p_kem.add_argument(
+        "--attack-surface", type=Path, default=None, dest="attack_surface",
+    )
+    p_kem.add_argument(
+        "--markdown", action="store_true", help="Also write a Markdown sibling",
+    )
+    p_kem.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_kem.set_defaults(func=_cmd_known_exploits)
+
+    # ── 6D economic-modeling ──────────────────────────────────────────────
+    # The only p6 orchestrator that had no CLI subcommand, so a CLI-only
+    # consumer (CI, scripted, non-MCP) could not reach Phase 6D at all even
+    # though its renderer and model ship in the repo. (#2208)
+    p_em = sub.add_parser(
+        "economic-modeling",
+        aliases=["em"],
+        help="Phase 6D — economic modeling: profitability, liquidation cascades, "
+             "governance cost, MEV, token emission → economic-modeling.json",
+    )
+    p_em.add_argument("repo", type=Path, help="Path to the target repository")
+    p_em.add_argument(
+        "--exploit-prep", type=Path, default=None, dest="exploit_prep",
+        help="exploit-prep.json (defaults to the p6 output)",
+    )
+    p_em.add_argument("--value-flow", type=Path, default=None, dest="value_flow")
+    p_em.add_argument("--fingerprint", type=Path, default=None)
+    p_em.add_argument("--threat-model", type=Path, default=None, dest="threat_model")
+    p_em.add_argument("--scope", type=Path, default=None)
+    p_em.add_argument(
+        "--markdown", action="store_true", help="Also write a Markdown sibling",
+    )
+    p_em.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_em.set_defaults(func=_cmd_economic_modeling)
+
     # ── 6.8 economic-paths ────────────────────────────────────────────────
     p_ep = sub.add_parser(
         "economic-paths",
@@ -8362,6 +8567,18 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_sp.add_argument("--scope", type=Path, default=None)
     p_sp.add_argument("--threat-model", type=Path, default=None, dest="threat_model")
     p_sp.add_argument(
+        "--prior-findings", type=Path, default=None, dest="prior_findings",
+        help="A past engagement's triaged-findings.json / report.json, for "
+             "cross-engagement known-issue matching (#1295): a finding that "
+             "recurs at the same locus is flagged prior-engagement and seeds a "
+             "suggested remediation.",
+    )
+    p_sp.add_argument(
+        "--engagement", type=str, default="", dest="engagement",
+        help="Label for the prior engagement (defaults to scope.engagement's "
+             "client/platform), recorded as priorEngagementRef.",
+    )
+    p_sp.add_argument(
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
@@ -8425,6 +8642,15 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_rep.add_argument("--test-results", type=Path, default=None, dest="test_results")
     p_rep.add_argument("--validated-findings", type=Path, default=None, dest="validated_findings")
     p_rep.add_argument("--findings", type=Path, default=None, dest="findings")
+    p_rep.add_argument(
+        "--report-date", type=str, default="", dest="report_date",
+        help="Report date (YYYY-MM-DD) stamped into report-prep.json. Makes a "
+             "re-run byte-stable; defaults to disclosure.json's reportDate, "
+             "then today.",
+    )
+    p_rep.add_argument(
+        "--markdown", action="store_true", help="Also write a Markdown sibling",
+    )
     p_rep.add_argument(
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",

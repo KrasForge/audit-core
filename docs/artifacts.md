@@ -665,21 +665,21 @@ The final calibrated finding set that feeds reporting.
 
 | Field | Type | Notes |
 |---|---|---|
-| `findings` | `list[TriagedFinding]` | Final severity, impact, economics |
+| `findings` | `list[TriagedFinding]` | Final severity, impact, economics. `suggestedSeverity` preserves the 7A/7B heuristic next to the auditor's prior (#1960); `sourceId` is the **original p4** finding id, not the p6 candidate id — `id` carries the `CAND-###` chain forward, so cross-phase joins use `id` (#2218) |
 
 ### `severity-prep.json` — `SeverityPrep`
 Impact categorisation, confidence scoring, platform-rubric prefill.
 
 | Field | Type | Notes |
 |---|---|---|
-| `findings` | `list[SeverityPrepFinding]` | Pre-calibration signals |
+| `findings` | `list[SeverityPrepFinding]` | Pre-calibration signals. `impactFloor` is the severity a finding is worth *at least* — from the threat model (#1964) or from a profitable p6 economic path that cites it (#2225); it suppresses the low-confidence and no-PoC caps. `platformRubric.appliedRules` is the per-rule audit trail that makes a grade explainable |
 
 ### `severity-calibration.json` — `SeverityCalibration`
 Impact × likelihood, chain severity, condition annotation, payout bands.
 
 | Field | Type | Notes |
 |---|---|---|
-| `findings` | `list[SeverityCalibrationFinding]` | Calibrated per-finding decisions |
+| `findings` | `list[SeverityCalibrationFinding]` | Calibrated per-finding decisions. `chainDetection.chainRationale` names the constituents behind every chain escalation. **Removed in #2223:** `llmSeverity` / `severityReasoning` — residue from a posture-A LLM path the framework no longer has; no producer ever wrote them |
 
 ---
 
@@ -694,10 +694,10 @@ The final report: executive summary, per-finding write-ups, traceability. Render
 
 | Field | Type | Notes |
 |---|---|---|
-| `meta` | `ReportMeta` | Client, scope, dates |
+| `meta` | `ReportMeta` | Client, scope, dates. `coverageLimitations` carries the #1279 degradation notes through 8A→8C, so a degraded run cannot render as a clean pass (#2194) |
 | `executiveSummary` / `systemOverview` | `str` | Prose sections |
-| `findings` | `list[ReportFinding]` | Per-finding write-ups |
-| `informationals` | `list[str]` | Non-severity notes |
+| `findings` | `list[ReportFinding]` | Per-finding write-ups. Carries `description` (the narrative body, #1664), `cwe`/`swc` taxonomy tags (8A.6, #1208) and `mergedFrom` — the cross-tier merge provenance naming which tiers corroborated the finding (#1305, #2197). All four are rendered in `report.md` / `report.html` (#2199) |
+| `informationals` | `list[str]` | Items deliberately **not** in the numbered finding set: the p6 *discarded* candidates, each with its discard reason. An informational-severity **finding** keeps its `I-` id and stays in `findings`, so nothing is listed twice (#2198) |
 | `submissionOrder` | `list[str]` | Platform submission sort |
 | `traceability` | `list[TraceLink]` | Claim → artifact/code |
 | `chainedExploits` / `tokenCompatibility` | `list[dict]` / `dict` | Cross-refs |
@@ -705,23 +705,30 @@ The final report: executive summary, per-finding write-ups, traceability. Render
 
 *(+3 more; see `models.py`)*
 
+> **Artefact-level key with no model field.** 8.6's `merge_embargo_into_report`
+> (#1207) overlays a per-finding `disclosure` block — `track`, `embargoDays`,
+> `publicOn`, `safeHarbor` — onto each `report.json` finding it can match by id.
+> It is deliberately *not* a `ReportFinding` field: the key's **absence** is the
+> signal that no embargo matched that finding, which a dataclass default would
+> erase. Both renderers surface it (#2199, #2202).
+
 ### `report-prep.json` — `ReportPrep`
 Marshalled findings + scope into the report skeleton with assigned IDs.
 
 | Field | Type | Notes |
 |---|---|---|
-| `meta` | `ReportMeta` | Report header |
+| `meta` | `ReportMeta` | Report header (incl. `coverageLimitations`) |
 | `findingIds` | `list[FindingIdMapping]` | Cross-phase id → report id |
-| `preFilled` | `list[PreFilledFinding]` | Pre-populated write-ups |
+| `preFilled` | `list[PreFilledFinding]` | Pre-populated write-ups (incl. `description` and `mergedFrom`) |
 | `platformTemplate` | `str` | Target platform format |
-| `submissionPreSort` | `list[str]` | Draft submission order |
+| `submissionPreSort` | `list[str]` | Draft submission order, each entry carrying its 8A.5 flags (`low-confidence-review`, `low-value-pattern`, `possible-duplicate:<id>`). `build_submission_order` strips the flags for `report.json.submissionOrder`, so `report-prep.md` is where they are read (#2200) |
 
 ### `report-validation.json` — `ReportValidation`
 Completeness/hardening/compliance checks before a report ships.
 
 | Field | Type | Notes |
 |---|---|---|
-| `hardeningFlags` | `list[HardeningFlag]` | Secret/leak/hardening flags |
+| `hardeningFlags` | `list[HardeningFlag]` | 8B.1 **prose-quality** flags — vague root cause, unquantified impact, missing PoC, missing code link, ambiguous wording, unstated precondition. Nothing to do with secrets; redaction is a separate pass (`finalize_report_hygiene`) |
 | `completenessChecks` | `list[CompletenessCheck]` | Required-field checks |
 | `packagingWarnings` | `list[PackagingWarning]` | Packaging issues |
 | `platformCompliance` | `list[PlatformComplianceCheck]` | Rubric compliance |

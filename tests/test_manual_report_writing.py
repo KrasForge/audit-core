@@ -1430,6 +1430,7 @@ class TestCoverageLimitationsCarry:
 
     def test_meta_is_rebuilt_wholesale_so_no_field_can_be_dropped(self):
         import dataclasses
+
         from audit_core.models import ReportMeta as _RM
         raw = {}
         for f in dataclasses.fields(_RM):

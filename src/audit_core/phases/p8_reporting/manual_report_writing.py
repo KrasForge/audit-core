@@ -26,15 +26,14 @@ from audit_core.models import (
     RunProvenance,
     ToolRun,
     TraceLink,
-    effective_severity,
 )
 from audit_core.phases.p8_reporting.cwe_swc import cwe_swc_for
-from audit_core.redact import RedactedMapping, redact_mapping
 from audit_core.phases.p8_reporting.platform import (
     DEFAULT_TEMPLATE,
     PLATFORM_TEMPLATES,
     resolve_template,
 )
+from audit_core.redact import RedactedMapping, redact_mapping
 from audit_core.runner import log, save_raw
 
 PHASE = "8C"

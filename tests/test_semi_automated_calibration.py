@@ -6,7 +6,6 @@ import json
 from pathlib import Path
 
 from audit_core.models import (
-    ChainDetection,
     ConditionAnnotation,
     DesignVsImpl,
     SeverityCalibration,
@@ -15,15 +14,15 @@ from audit_core.models import (
 from audit_core.phases.p7_severity_triage.semi_automated_calibration import (
     _clamp_severity,
     _extract_code_tokens,
-    _read_poc_sources,
     _finding_funds_at_risk_usd,
     _parse_usd,
+    _read_poc_sources,
     _scope_tvl_usd,
     annotate_conditions,
     annotate_immunefi_payout,
     check_calibration_mistakes,
-    compute_immunefi_payout_band,
     compute_chain_severity,
+    compute_immunefi_payout_band,
     detect_chains,
     extract_poc_assumptions,
     flag_design_vs_impl,

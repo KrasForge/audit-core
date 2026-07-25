@@ -59,6 +59,11 @@ class _Join:
     producer: str        # "phase/artefact.json"
     producer_list: str   # top-level list field holding the produced items
     id_field: str        # per-item field holding the id
+    # Extra per-item fields tried, in order, when ``ref_field`` is absent or
+    # blank on an item. Mirrors the dual-key resolution p8 already does
+    # (``automated_report_prep``: ``for key in (vf.get("id"), vf.get("sourceId"))``)
+    # so an older or partially-written artefact still joins. (#2218)
+    ref_fallbacks: tuple[str, ...] = ()
 
 
 # The finding threaded down the pipeline: manual review → exploitation →
@@ -70,15 +75,25 @@ _JOINS: tuple[_Join, ...] = (
         "p6_exploit_development/validated-findings.json", "findings", "sourceId",
         "p4_manual_review/findings.json", "findings", "id",
     ),
+    # 7C copies the p6 record's `sourceId` — the *p4* finding id — onto
+    # TriagedFinding.sourceId, while `TriagedFinding.id` carries the p6
+    # `CAND-###` forward. Joining sourceId against p6 ids therefore compared two
+    # namespaces that never intersect and reported a RED broken join on every
+    # complete pipeline run, training readers to ignore a check whose whole job
+    # is catching real 0%-hit-rate joins. `id` is the p6 carry. (#2218)
     _Join(
         "triage→exploitation",
-        "p7_severity_triage/triaged-findings.json", "findings", "sourceId",
+        "p7_severity_triage/triaged-findings.json", "findings", "id",
         "p6_exploit_development/validated-findings.json", "findings", "id",
+        ref_fallbacks=("findingId",),
     ),
+    # Same mismatch one hop later: p8 copies the triaged record's `sourceId`
+    # (still the p4 id) while `findingId` carries the triaged/candidate id. (#2218)
     _Join(
         "report→triage",
-        "p8_reporting/report.json", "findings", "sourceId",
+        "p8_reporting/report.json", "findings", "findingId",
         "p7_severity_triage/triaged-findings.json", "findings", "id",
+        ref_fallbacks=("id", "sourceId"),
     ),
     _Join(
         "remediation→report",
@@ -137,8 +152,13 @@ def _check_contracts(run_dir: Path) -> list[DoctorFinding]:
     return findings
 
 
-def _collect_ids(data: object, list_field: str, id_field: str) -> list[str]:
-    """Return the truthy string ids at ``data[list_field][*][id_field]``."""
+def _collect_ids(data: object, list_field: str, id_field: str,
+                 fallbacks: tuple[str, ...] = ()) -> list[str]:
+    """Truthy string ids at ``data[list_field][*][id_field]``.
+
+    *fallbacks* are extra per-item fields tried, in order, when ``id_field`` is
+    absent or blank on that item — one id per item, never several. (#2218)
+    """
     if not isinstance(data, dict):
         return []
     items = data.get(list_field)
@@ -146,10 +166,13 @@ def _collect_ids(data: object, list_field: str, id_field: str) -> list[str]:
         return []
     out: list[str] = []
     for item in items:
-        if isinstance(item, dict):
-            val = item.get(id_field)
+        if not isinstance(item, dict):
+            continue
+        for key in (id_field, *fallbacks):
+            val = item.get(key)
             if isinstance(val, str) and val:
                 out.append(val)
+                break
     return out
 
 
@@ -168,7 +191,9 @@ def _check_joins(run_dir: Path) -> list[DoctorFinding]:
         producer = _load_artefact(run_dir, join.producer)
         if consumer is None or producer is None:
             continue  # a phase that has not run yet is not an inconsistency
-        refs = _collect_ids(consumer, join.consumer_list, join.ref_field)
+        refs = _collect_ids(
+            consumer, join.consumer_list, join.ref_field, join.ref_fallbacks,
+        )
         producer_ids = _collect_ids(producer, join.producer_list, join.id_field)
         if not producer_ids:
             continue

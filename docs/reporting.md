@@ -70,7 +70,7 @@ The rendered report follows this order:
 4. **System overview** — architecture, trust boundaries, key dependencies (from
    fingerprint + threat model).
 5. **Findings**, ordered by severity (then confidence). Anatomy below.
-6. **Informationals** — discarded/low-severity notes.
+6. **Informationals** — the p6 *discarded* candidates (each with its discard reason), i.e. items deliberately **not** in the numbered finding set. An informational-severity *finding* keeps its `I-` id and stays in **Findings**, so nothing appears in both sections (#2198).
 7. **Chained exploits** — p6.7's multi-step chains (often the highest-severity
    narrative: individually-Medium findings that compose into a Critical).
 8. **Token & signature compatibility** — p1's weird-ERC20 matrix, approval /
@@ -79,9 +79,13 @@ The rendered report follows this order:
 
 ### Per-finding anatomy
 
-Each finding carries: title, **severity + confidence**, affected `file:line`,
-**impact**, **root cause**, **attack scenario**, **proof of concept** (or "no PoC
-— \<what's missing\>"), **concrete remediation**, and CWE/SWC tags. 8B's
+Each finding carries: title, **severity + confidence**, affected `file:line`, a
+**narrative description**, **impact**, **root cause**, **attack scenario**,
+**proof of concept** (or "no PoC — \<what's missing\>"), **concrete
+remediation**, CWE/SWC tags, its cross-tier **corroboration** (`mergedFrom`, when
+two tiers reported the same locus) and its **disclosure track** (when 8.6 matched
+an embargo to it). All of them render in both `report.md` and `report.html`
+(#2199, #2197). 8B's
 completeness check enforces the eight required fields:
 
 | # | Field | # | Field |

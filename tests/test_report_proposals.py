@@ -179,7 +179,6 @@ def test_prose_is_still_stored_verbatim_apart_from_paths(tmp_path):
 
 
 def test_no_roots_is_a_no_op(tmp_path):
-    import json as _json
 
     out = tmp_path / "p8_reporting"
     out.mkdir(parents=True)

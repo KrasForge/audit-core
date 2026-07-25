@@ -8,8 +8,11 @@ registry) and CWE id (MITRE common weakness enumeration).
 The map is deliberately conservative: it covers the common smart-contract
 weakness classes and the p7 impact-classification vocabulary, and returns
 empty strings for anything it does not recognise (so findings without a known
-mapping degrade to blank tags rather than a wrong one). A future SARIF exporter
-(8A.7, tracked in #1293) consumes these tags; this module only produces them.
+mapping degrade to blank tags rather than a wrong one). The SARIF exporter
+(8A.7, #1293) consumes these tags: ``audit_core.sarif`` joins them onto matching
+results by finding id and emits them as ``properties.tags`` plus a CWE ``taxa``
+entry, which GitHub code scanning surfaces. This module only produces them.
+(Consumer wired in #2201 — before that, the tags reached no reader at all.)
 """
 
 from __future__ import annotations

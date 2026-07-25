@@ -22,13 +22,6 @@ from pathlib import Path
 
 from audit_core.dedup import merge_findings_by_locus
 from audit_core.exploit_chaining import severity_rank
-from audit_core.phases.p8_reporting.platform import (
-    DEFAULT_TEMPLATE,
-    PLATFORM_TEMPLATES,
-    engagement,
-    resolve_platform,
-    resolve_template,
-)
 from audit_core.models import (
     FindingIdMapping,
     PreFilledFinding,
@@ -36,6 +29,12 @@ from audit_core.models import (
     ReportPrep,
     canonical_finding_id,
     effective_severity,
+)
+from audit_core.phases.p8_reporting.platform import (
+    DEFAULT_TEMPLATE,
+    PLATFORM_TEMPLATES,
+    engagement,
+    resolve_template,
 )
 from audit_core.runner import log, save_raw
 

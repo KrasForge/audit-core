@@ -147,3 +147,98 @@ class TestReportFormatting:
         assert "🔴" in text
         assert "🟡" in text
         assert "blocking" in text
+
+
+# ── #2218 — the triage→exploitation join, built from REAL phase output ───
+
+
+def test_triage_to_exploitation_join_resolves_on_real_phase_output(tmp_path: Path):
+    """`TriagedFinding.sourceId` carries the *p4* finding id (copied verbatim
+    from the p6 record's own back-ref), but the join resolved it against p6
+    `validated-findings.json` **ids** — two namespaces that never intersect. So
+    doctor reported a RED broken join on every complete pipeline run, which
+    trains readers to ignore a check whose whole job is catching real 0%-hit-rate
+    joins.
+
+    Built from real 7C output (`assign_severity` on a p6-shaped artefact) rather
+    than hand-written fixtures, so the id contract is exercised end to end —
+    `tests/test_doctor.py`'s other join fixtures are hand-built, which is exactly
+    why no test caught this. (#2218)
+    """
+    from dataclasses import asdict
+
+    from audit_core.phases.p7_severity_triage.manual_severity_judgment import (
+        assign_severity,
+    )
+
+    # The canonical p4 → p6 → p7 chain: F-01 → CAND-001 → triaged.
+    validated = {"findings": [{
+        "id": "CAND-001", "sourceId": "F-01", "sourcePhase": "p4_manual_review",
+        "title": "Reentrancy in withdraw", "severity": "high",
+        "classification": "theft",
+    }]}
+    triaged = assign_severity({"findings": []}, {"findings": []}, validated)
+    assert triaged, "assign_severity produced no records"
+    # The contract this join rests on: `id` carries the p6 candidate id forward,
+    # `sourceId` is the original p4 back-ref.
+    assert triaged[0].id == "CAND-001"
+    assert triaged[0].sourceId == "F-01"
+
+    out = tmp_path / "audit-output"
+    (out / "p6_exploit_development").mkdir(parents=True)
+    (out / "p7_severity_triage").mkdir(parents=True)
+    (out / "p6_exploit_development" / "validated-findings.json").write_text(
+        json.dumps(validated)
+    )
+    (out / "p7_severity_triage" / "triaged-findings.json").write_text(
+        json.dumps({"findings": [asdict(t) for t in triaged]})
+    )
+
+    report = run_doctor(out)
+    broken = [
+        f for f in report["findings"]
+        if f["check"] == "id-join" and "triage→exploitation" in f["message"]
+    ]
+    assert broken == [], [f["message"] for f in broken]
+
+
+def test_report_to_triage_join_resolves_on_real_phase_output(tmp_path: Path):
+    """The same copy propagates into p8 (`automated_report_prep` sets
+    `sourceId` from the triaged record), so `report→triage` had the identical
+    mismatch. Nothing noticed because p8's own resolver indexes both keys. (#2218)
+    """
+    out = tmp_path / "audit-output"
+    (out / "p7_severity_triage").mkdir(parents=True)
+    (out / "p8_reporting").mkdir(parents=True)
+    (out / "p7_severity_triage" / "triaged-findings.json").write_text(json.dumps(
+        {"findings": [{"id": "CAND-001", "sourceId": "F-01", "severity": "high"}]}
+    ))
+    (out / "p8_reporting" / "report.json").write_text(json.dumps(
+        {"findings": [{"id": "H-01", "findingId": "CAND-001", "sourceId": "F-01"}]}
+    ))
+
+    report = run_doctor(out)
+    broken = [
+        f for f in report["findings"]
+        if f["check"] == "id-join" and "report→triage" in f["message"]
+    ]
+    assert broken == [], [f["message"] for f in broken]
+
+
+def test_a_genuinely_broken_join_is_still_red(tmp_path: Path):
+    """The check must keep catching what it exists for."""
+    out = tmp_path / "audit-output"
+    (out / "p6_exploit_development").mkdir(parents=True)
+    (out / "p7_severity_triage").mkdir(parents=True)
+    (out / "p6_exploit_development" / "validated-findings.json").write_text(json.dumps(
+        {"findings": [{"id": "CAND-001", "sourceId": "F-01"}]}
+    ))
+    (out / "p7_severity_triage" / "triaged-findings.json").write_text(json.dumps(
+        {"findings": [{"id": "NOPE-999", "sourceId": "F-01", "severity": "high"}]}
+    ))
+    report = run_doctor(out)
+    assert any(
+        f["check"] == "id-join" and "triage→exploitation" in f["message"]
+        and f["severity"] == RED
+        for f in report["findings"]
+    ), [f["message"] for f in report["findings"]]
