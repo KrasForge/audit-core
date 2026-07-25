@@ -1313,7 +1313,7 @@ class TestWorstCaseGasPath:
         # #1041: a back-edge (loop) is counted once, not re-traversed to the
         # depth limit.  JUMPDEST PUSH1 0 JUMP  (jumps back to itself).
         bc = bytes([0x5b, 0x60, 0x00, 0x56])
-        gas = _worst_case_gas_path(bc, 0, {0})
+        gas, _complete = _worst_case_gas_path(bc, 0, {0})
         # One iteration ≈ JUMPDEST(1) + PUSH1(3) + JUMP(8); without the back-edge
         # cut it would accumulate loop*depth gas.
         assert gas < 100
@@ -1322,7 +1322,7 @@ class TestWorstCaseGasPath:
         # A straight-line block still accumulates opcode gas.
         # PUSH1 0 PUSH1 0 ADD STOP
         bc = bytes([0x60, 0x00, 0x60, 0x00, 0x01, 0x00])
-        assert _worst_case_gas_path(bc, 0, set()) > 0
+        assert _worst_case_gas_path(bc, 0, set())[0] > 0
 
 
 # ── DOT CFG parsing: evm-cfg-builder + EtherSolve (#1038) ──────────────────
@@ -1733,3 +1733,259 @@ class TestWhatsabiOrchestratorGating:
                 tmp_path, self._SCOPE, {}, {}, output_dir=tmp_path,
             )
         assert "whatsabi" not in {r.tool for r in result.runs}
+
+
+# ── Phase 3 review: bytecode-evm-analysis regressions ──────────────────────
+
+def _sa(*findings: dict, tool: str = "builtin") -> dict:
+    return {"runs": [{"tool": tool, "findings": list(findings)}]}
+
+
+def _f(detector: str, label: str, severity: str = "High", **kw) -> dict:
+    return {"detector": detector, "file": label, "severity": severity,
+            "line": 0, "description": kw.pop("description", "d"), **kw}
+
+
+class TestBytecodeEvmAnalysisReview:
+    def test_build_info_dumps_are_not_parsed(self, tmp_path):
+        # `build-info/*.json` is the compiler's full standard-JSON dump — every
+        # source plus every AST, routinely hundreds of MB — and carries no
+        # contract bytecode at that level, so fully json.loads-ing it was an
+        # unbounded-memory read on an ordinary repo. (#2792)
+        from audit_core.phases.p3_automated_triage.bytecode_evm_analysis import (
+            _collect_bytecodes,
+        )
+
+        out = tmp_path / "out"
+        (out / "build-info").mkdir(parents=True)
+        # a dump that WOULD match the artifact shape if it were read
+        (out / "build-info" / "abc.json").write_text(
+            '{"deployedBytecode": {"object": "0x6080604052"}}')
+        (out / "Vault.sol").mkdir()
+        (out / "Vault.sol" / "Vault.json").write_text(
+            '{"deployedBytecode": {"object": "0x60806040523480"}}')
+        labels = {t["label"] for t in _collect_bytecodes(tmp_path, {}, {})}
+        assert labels == {"Vault"}
+
+    def test_oversized_artifact_is_skipped(self, tmp_path):
+        # Belt-and-braces size ceiling for any other oversized artifact. (#2792)
+        from audit_core.phases.p3_automated_triage import bytecode_evm_analysis as m
+
+        out = tmp_path / "out"
+        out.mkdir()
+        big = out / "Huge.json"
+        big.write_text('{"deployedBytecode": {"object": "0x6080"}, "pad": "'
+                       + "x" * (m._MAX_ARTIFACT_BYTES + 10) + '"}')
+        assert _collect_labels(m, tmp_path) == set()
+
+    def test_uppercase_bytecode_still_detects_a_minimal_proxy(self):
+        # Hex was never case-normalised, so an upper-case bytecode — which a
+        # hand-written scope.json `addresses[].bytecode` may well be — silently
+        # defeated the EIP-1167 detector (its pattern is lower-case) and made
+        # the clone-hash comparison miss identical contracts. (#2790)
+        from audit_core.phases.p3_automated_triage.bytecode_evm_analysis import (
+            _clean_hex,
+        )
+
+        proxy = "363d3d373d3d3d363d73" + "aa" * 20 + "5af43d82803e903d91602b57fd5bf3"
+        assert _clean_hex("0X" + proxy.upper()).startswith("363d3d373d3d3d363d73")
+        assert _clean_hex(proxy) == _clean_hex(proxy.upper())
+
+    def test_whatsabi_non_object_json_does_not_abort_the_phase(self):
+        # Valid-but-non-object JSON decodes cleanly, so it slipped past the
+        # except clause and hit `data.get(...)`; the AttributeError escaped
+        # `run_whatsabi` and aborted the whole Phase 3.1.3 orchestrator, losing
+        # every other target's analysis. (#2788)
+        from audit_core.phases.p3_automated_triage.bytecode_evm_analysis import (
+            _parse_whatsabi_output,
+        )
+
+        for payload in ("[1,2,3]", '"a string"', "42", "null", "true"):
+            assert _parse_whatsabi_output(payload, "Vault") == []
+        # …and the regex fallback still fires on a non-object whose text
+        # carries the proxy marker the fallback looks for.
+        assert _parse_whatsabi_output('[{"isProxy": true}]', "Vault")
+
+    def test_callvalue_guard_stops_at_the_block_terminator(self):
+        # A fixed 48-byte raw window ran past the end of a short dispatch block
+        # and absorbed the CALLVALUE guard of the NEXT block, so a genuinely
+        # payable function was classified non-payable. (#2621)
+        from audit_core.phases.p3_automated_triage.bytecode_evm_analysis import (
+            _has_callvalue_guard,
+        )
+
+        # block A: JUMPDEST, PUSH1 0, JUMP  (payable — no guard of its own)
+        # block B: JUMPDEST, CALLVALUE, ISZERO, ...  (the next function's guard)
+        bc = bytes([0x5B, 0x60, 0x00, 0x56, 0x5B, 0x34, 0x15, 0x60, 0x00])
+        assert _has_callvalue_guard(bc, 0) is False      # A must not see B's guard
+        assert _has_callvalue_guard(bc, 4) is True       # B has its own
+
+    def test_push_immediate_is_not_read_as_callvalue(self):
+        # Decoding opcode-by-opcode also means a PUSH's immediate data can no
+        # longer be mistaken for a CALLVALUE (0x34) byte. (#2621)
+        from audit_core.phases.p3_automated_triage.bytecode_evm_analysis import (
+            _has_callvalue_guard,
+        )
+
+        # JUMPDEST, PUSH1 0x34, ISZERO — the 0x34 is DATA, not CALLVALUE
+        bc = bytes([0x5B, 0x60, 0x34, 0x15, 0x00])
+        assert _has_callvalue_guard(bc, 0) is False
+
+    def test_hoisted_prologue_guard_means_nothing_is_payable(self):
+        # When NO function is payable, solc emits one CALLVALUE/ISZERO guard in
+        # the global prologue instead of repeating it at each dispatch target —
+        # so reading payability only at the targets found no guard anywhere and
+        # reported 100% of functions payable on a contract with none. (#2620)
+        from audit_core.phases.p3_automated_triage.bytecode_evm_analysis import (
+            _has_hoisted_callvalue_guard,
+        )
+
+        # prologue: CALLVALUE, ISZERO, PUSH1 tgt, JUMPI, ... then PUSH4 selector
+        hoisted = bytes([0x34, 0x15, 0x60, 0x10, 0x57, 0x00,
+                         0x63, 0xa9, 0x05, 0x9c, 0xbb])
+        assert _has_hoisted_callvalue_guard(hoisted) is True
+        # a contract WITH a payable function has no prologue guard
+        plain = bytes([0x60, 0x80, 0x60, 0x40, 0x52,
+                       0x63, 0xa9, 0x05, 0x9c, 0xbb])
+        assert _has_hoisted_callvalue_guard(plain) is False
+
+    def test_stack_passed_jump_target_resolves(self):
+        # The target came only from the immediately-preceding PUSH, so the walk
+        # aborted at Solidity's first stack-passed return jump and the body of
+        # any argument-taking function was never reached — its worst-case gas
+        # was reported as a few hundred. (#2784)
+        from audit_core.phases.p3_automated_triage.bytecode_evm_analysis import (
+            _build_prev_push_map,
+            _jump_target,
+        )
+
+        # PUSH1 0x08; PUSH1 0x00; POP; JUMP  → target is 0x08, not the 0x00
+        bc = bytes([0x60, 0x08, 0x60, 0x00, 0x50, 0x56, 0x00, 0x00, 0x5B])
+        jump_pc = 5
+        assert _jump_target(bc, jump_pc, _build_prev_push_map(bc)) == 0x08
+
+        # PUSH1 0x08; DUP1; JUMP → DUP1 duplicates the target
+        bc2 = bytes([0x60, 0x08, 0x80, 0x56, 0x00, 0x00, 0x00, 0x00, 0x5B])
+        assert _jump_target(bc2, 3, _build_prev_push_map(bc2)) == 0x08
+
+    def test_incomplete_gas_walk_is_reported_as_a_lower_bound(self):
+        # "empty != clean": a truncated walk must not read as a cheap function.
+        # (#2784)
+        from audit_core.phases.p3_automated_triage.bytecode_evm_analysis import (
+            _worst_case_gas_path,
+        )
+
+        # JUMP whose target is genuinely unknowable (came from CALLDATALOAD)
+        bc = bytes([0x35, 0x56])          # CALLDATALOAD; JUMP
+        gas, complete = _worst_case_gas_path(bc, 0, {0})
+        assert gas > 0
+        assert complete is False
+
+        # a self-contained function completes
+        bc2 = bytes([0x60, 0x01, 0x00])   # PUSH1 1; STOP
+        _gas, complete2 = _worst_case_gas_path(bc2, 0, set())
+        assert complete2 is True
+
+
+def _collect_labels(mod, repo):
+    return {t["label"] for t in mod._collect_bytecodes(repo, {}, {})}
+
+
+class TestBytecodeCrossReferenceFunctions:
+    """The six cross-reference / risk-scoring functions had 142 body statements
+    of which 142 were never executed by any test, and none was even named
+    under tests/. (#2584)"""
+
+    def test_cross_ref_bytecode_with_triage(self):
+        from audit_core.phases.p3_automated_triage.bytecode_evm_analysis import (
+            cross_ref_bytecode_with_triage,
+        )
+
+        sa = _sa(_f("delegatecall-detected", "Vault", "High"))
+        triage = {"confirmedLeads": [
+            {"file": "Vault", "detector": "slither/reentrancy", "severity": "Medium"}]}
+        out = cross_ref_bytecode_with_triage(sa, triage)
+        assert len(out) == 1
+        assert out[0]["label"] == "Vault"
+        assert out[0]["bytecodeDetectors"] == ["delegatecall-detected"]
+        assert out[0]["highestSeverity"] == "High"
+        # no confirmed leads → nothing to corroborate
+        assert cross_ref_bytecode_with_triage(sa, {"confirmedLeads": []}) == []
+        # informational bytecode findings are not corroboration
+        assert cross_ref_bytecode_with_triage(
+            _sa(_f("bytecode-hash", "Vault", "Informational")), triage) == []
+
+    def test_find_metamorphic_custody_risk(self):
+        from audit_core.phases.p3_automated_triage.bytecode_evm_analysis import (
+            find_metamorphic_custody_risk,
+        )
+
+        vf = {"valueCustody": {"direct": ["Vault"]}}
+        sa = _sa(_f("metamorphic-create2-selfdestruct", "Vault", "High"),
+                 _f("metamorphic-create2-selfdestruct", "Other", "High"))
+        out = find_metamorphic_custody_risk(sa, vf)
+        assert [r["label"] for r in out] == ["Vault"]      # Other holds no funds
+        assert out[0]["inCustody"] is True
+        assert find_metamorphic_custody_risk(sa, {"valueCustody": {}}) == []
+
+    def test_find_dangerous_opcode_in_custody(self):
+        from audit_core.phases.p3_automated_triage.bytecode_evm_analysis import (
+            find_dangerous_opcode_in_custody,
+        )
+
+        vf = {"valueCustody": {"direct": ["src/Vault.sol"]}}
+        sa = _sa(_f("delegatecall-detected", "Vault.sol", "High"),
+                 _f("bytecode-hash", "Vault.sol", "Informational"),
+                 tool="heimdall")
+        out = find_dangerous_opcode_in_custody(sa, vf)
+        assert len(out) == 1
+        assert out[0]["tool"] == "heimdall"
+        assert out[0]["detector"] == "delegatecall-detected"
+
+    def test_find_upgrade_diff_risks(self):
+        from audit_core.phases.p3_automated_triage.bytecode_evm_analysis import (
+            find_upgrade_diff_risks,
+        )
+
+        sa = _sa(_f("bytecode-upgrade-gained-selfdestruct", "Vault", "High"))
+        triage = {"confirmedLeads": [
+            {"file": "Vault", "detector": "access-control", "severity": "Medium"}]}
+        out = find_upgrade_diff_risks(sa, triage)
+        assert len(out) == 1
+        assert out[0]["severity"] == "High"
+        assert out[0]["triageDetectors"] == ["access-control"]
+        # no upgrade-diff findings at all → nothing to cross
+        assert find_upgrade_diff_risks(_sa(_f("bytecode-hash", "V")), triage) == []
+
+    def test_score_high_entropy_contracts(self):
+        from audit_core.phases.p3_automated_triage.bytecode_evm_analysis import (
+            score_high_entropy_contracts,
+        )
+
+        vf = {"valueCustody": {"direct": ["Vault"]}}
+        sa = _sa(
+            _f("opcode-frequency", "Vault", "Informational",
+               description="top=PUSH1,DUP1 entropy=5.90"),
+            _f("opcode-frequency", "Plain", "Informational",
+               description="top=PUSH1 entropy=4.10"),
+        )
+        out = score_high_entropy_contracts(sa, vf)
+        assert [r["label"] for r in out] == ["Vault", "Plain"]   # sorted desc
+        assert out[0]["entropy"] == 5.90
+        assert out[0]["inCustody"] is True and out[0]["highEntropy"] is True
+        assert out[1]["highEntropy"] is False
+
+    def test_find_transient_storage_risks(self):
+        from audit_core.phases.p3_automated_triage.bytecode_evm_analysis import (
+            find_transient_storage_risks,
+        )
+
+        sa = _sa(_f("transient-storage-reentrancy-risk", "Vault", "High"))
+        triage = {"confirmedLeads": [
+            {"file": "Vault", "detector": "reentrancy-eth", "severity": "High"},
+            {"file": "Vault", "detector": "unused-return", "severity": "Low"},
+        ]}
+        out = find_transient_storage_risks(sa, triage)
+        assert len(out) == 1
+        assert out[0]["reentrancyTriageHits"] >= 1
+        assert "transient-storage-reentrancy-risk" in out[0]["transientDetectors"]

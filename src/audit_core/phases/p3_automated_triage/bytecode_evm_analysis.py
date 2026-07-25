@@ -39,6 +39,11 @@ def _log(msg: str) -> None:
 
 # ── bytecode target helpers ────────────────────────────────────────────────
 
+#: Ceiling on a single build-artifact read. A contract artifact is a few hundred
+#: KB at most; anything larger is a compiler dump, not a source of bytecode. (#2792)
+_MAX_ARTIFACT_BYTES = 8 * 1024 * 1024
+
+
 def _collect_bytecodes(
     repo: Path, scope: dict, fingerprint: dict,
 ) -> list[dict]:
@@ -70,7 +75,17 @@ def _collect_bytecodes(
         if not artifacts_dir.is_dir():
             continue
         for jf in artifacts_dir.rglob("*.json"):
+            # `build-info/*.json` is the compiler's full standard-JSON dump —
+            # every source file plus every AST, routinely hundreds of MB on a
+            # real target — and it carries no contract bytecode at this level.
+            # Fully `json.loads`-ing it was an unbounded-memory read on an
+            # ordinary repo. Skipped by directory, plus a size ceiling for any
+            # other oversized artifact. (#2792)
+            if "build-info" in jf.parts:
+                continue
             try:
+                if jf.stat().st_size > _MAX_ARTIFACT_BYTES:
+                    continue
                 data = json.loads(jf.read_text())
             except (json.JSONDecodeError, OSError, ValueError, UnicodeDecodeError):
                 # ValueError/UnicodeDecodeError: a non-UTF-8 ``.json`` file makes
@@ -101,11 +116,19 @@ def _collect_bytecodes(
 
 
 def _clean_hex(raw: str) -> str:
-    """Strip 0x prefix and whitespace from a hex string."""
-    cleaned = raw.strip()
+    """Strip the 0x prefix and whitespace from a hex string, and lower-case it.
+
+    Case normalisation is the single chokepoint for every downstream comparison.
+    Without it an upper-case bytecode — which a hand-written `scope.json`
+    `addresses[].bytecode` may well be — silently defeated the EIP-1167
+    minimal-proxy detector (whose pattern is lower-case) and made the
+    `bytecode-clone` hash comparison miss two identical contracts recorded in
+    different cases. Hex is case-insensitive, so this loses nothing. (#2790)
+    """
+    cleaned = raw.strip() if isinstance(raw, str) else ""
     if cleaned.startswith(("0x", "0X")):
         cleaned = cleaned[2:]
-    return cleaned
+    return cleaned.lower()
 
 
 # ── heimdall-rs ────────────────────────────────────────────────────────────
@@ -683,6 +706,23 @@ def _parse_whatsabi_output(raw: str, label: str) -> list[StaticAnalysisFinding]:
         data = json.loads(raw)
     except (json.JSONDecodeError, ValueError):
         # Fall back to regex scanning if JSON parse fails
+        if _WHATSABI_PROXY_RE.search(raw):
+            findings.append(StaticAnalysisFinding(
+                detector="whatsabi-proxy",
+                severity="Informational",
+                file=label,
+                line=0,
+                description=f"Proxy pattern detected in bytecode for {label}",
+                confidence="High",
+            ))
+        return findings
+
+    # Valid JSON that is not an object — a bare list, string or number — still
+    # decodes cleanly, so it slipped past the except clause and then hit
+    # `data.get(...)`. The AttributeError escaped `run_whatsabi` and aborted the
+    # whole Phase 3.1.3 orchestrator, losing every other target's analysis.
+    # Degrade to the same regex fallback a parse failure uses. (#2788)
+    if not isinstance(data, dict):
         if _WHATSABI_PROXY_RE.search(raw):
             findings.append(StaticAnalysisFinding(
                 detector="whatsabi-proxy",
@@ -1580,10 +1620,73 @@ def _has_callvalue_guard(bc: bytes, target: int, window: int = 48) -> bool:
     """
     if target < 0 or target >= len(bc):
         return False
-    seg = bc[target:target + window]
-    cv = seg.find(0x34)  # CALLVALUE
-    # An ISZERO shortly after CALLVALUE is the `msg.value == 0` check.
-    return cv != -1 and 0x15 in seg[cv:cv + 6]
+    # Stop at the block terminator. A fixed raw window ran straight past the
+    # end of a short dispatch block and absorbed the CALLVALUE guard belonging
+    # to the NEXT function, so a genuinely payable function was classified
+    # non-payable. Walking opcode-by-opcode also means a PUSH's immediate data
+    # can no longer be mistaken for a CALLVALUE (0x34) byte. (#2621)
+    seg = _block_opcodes(bc, target, window)
+    for i, (op, _pc) in enumerate(seg):
+        if op != 0x34:                      # CALLVALUE
+            continue
+        # An ISZERO shortly after CALLVALUE is the `msg.value == 0` check.
+        if any(o == 0x15 for o, _ in seg[i:i + 6]):
+            return True
+    return False
+
+
+#: Opcodes that end a basic block — nothing after them belongs to it.
+_BLOCK_TERMINATORS = frozenset({
+    0x56,  # JUMP
+    0x00,  # STOP
+    0xF3,  # RETURN
+    0xFD,  # REVERT
+    0xFE,  # INVALID
+    0xFF,  # SELFDESTRUCT
+})
+
+
+def _block_opcodes(bc: bytes, start: int, limit: int) -> list[tuple[int, int]]:
+    """``[(opcode, pc)]`` from *start* to the end of its basic block. (#2621)
+
+    Decodes properly, so PUSH immediates are skipped rather than read as
+    opcodes, and stops at the first terminator or at a JUMPDEST that begins the
+    next block.
+    """
+    out: list[tuple[int, int]] = []
+    pc = start
+    end = min(len(bc), start + limit)
+    while pc < end:
+        op = bc[pc]
+        if op == 0x5B and pc != start:      # JUMPDEST — next block starts here
+            break
+        out.append((op, pc))
+        if op in _BLOCK_TERMINATORS:
+            break
+        pc += 1 + (op - 0x5F if 0x60 <= op <= 0x7F else 0)
+    return out
+
+
+def _has_hoisted_callvalue_guard(bc: bytes) -> bool:
+    """Whether the contract-wide non-payable guard sits in the global prologue.
+
+    When NO function is payable, solc emits one ``CALLVALUE; ISZERO; PUSH; JUMPI;
+    …REVERT`` in the prologue instead of repeating it at each dispatch target.
+    Reading payability only at the targets therefore found no guard anywhere and
+    reported every function payable — 100% payable on a contract with none.
+    The prologue is everything before the first PUSH4 selector comparison. (#2620)
+    """
+    end = len(bc)
+    pc = 0
+    while pc < min(len(bc), _DISPATCHER_SCAN_LIMIT * 4):
+        op = bc[pc]
+        if op == 0x63:                       # PUSH4 — the selector table starts
+            end = pc
+            break
+        pc += 1 + (op - 0x5F if 0x60 <= op <= 0x7F else 0)
+    if end <= 0:
+        return False
+    return _has_callvalue_guard(bc, 0, window=end)
 
 
 def _extract_dispatcher_selectors(opcodes: list[int], raw_bc: bytes) -> list[dict]:
@@ -1615,6 +1718,8 @@ def _extract_dispatcher_selectors(opcodes: list[int], raw_bc: bytes) -> list[dic
     except Exception:  # noqa: BLE001
         return entries
 
+    hoisted_guard = _has_hoisted_callvalue_guard(bc)
+
     # Rebuild selector scan directly from bytes (more reliable than opcode list)
     byte_pos = 0
     while byte_pos < len(bc) and byte_pos < _DISPATCHER_SCAN_LIMIT * 4:
@@ -1638,7 +1743,15 @@ def _extract_dispatcher_selectors(opcodes: list[int], raw_bc: bytes) -> list[dic
             # Payability: follow the branch target and look for the non-payable
             # CALLVALUE/ISZERO/REVERT guard there. When the target can't be
             # resolved, default to non-payable rather than over-reporting. (#1037)
-            payable = target >= 0 and not _has_callvalue_guard(bc, target)
+            # …unless the guard was HOISTED into the global prologue, which solc
+            # does whenever no function is payable: there is then no per-target
+            # guard to find, so every function read as payable and the detector
+            # reported 100% payable on a contract with none. (#2620)
+            payable = (
+                not hoisted_guard
+                and target >= 0
+                and not _has_callvalue_guard(bc, target)
+            )
 
             seen_selectors.add(last_selector)
             entries.append({
@@ -2473,7 +2586,16 @@ def _worst_case_gas_path(
 
     Uses a simple DFS that always takes the more expensive branch at JUMPI.
     Stops at STOP/RETURN/REVERT/INVALID/SELFDESTRUCT or exceeds depth limit.
-    Returns total accumulated gas cost.
+    Returns ``(gas, complete)`` — *complete* is False when any JUMP target could
+    not be resolved, so the number is a LOWER BOUND, not the worst case.
+
+    The target used to come only from the immediately-preceding PUSH, so the
+    walk aborted at Solidity's first stack-passed return jump and the body of
+    any argument-taking function was never reached — its worst-case gas was
+    reported as a few hundred, and an expensive function read as cheap. A
+    bounded symbolic stack now resolves the common `PUSH …; DUP/SWAP…; JUMP`
+    shapes, and whatever still cannot be resolved is reported as incomplete
+    rather than silently truncating the estimate. (#2784)
     """
     _TERM_OPS = frozenset({0x00, 0xf3, 0xfd, 0xfe, 0xff})
 
@@ -2482,6 +2604,7 @@ def _worst_case_gas_path(
 
     best_gas: dict[int, int] = {}  # pc → max gas seen
     result = [0]
+    complete = [True]
 
     def _dfs(pc: int, depth: int, accumulated: int, path: frozenset[int]) -> None:
         if depth > _MAX_PATH_DEPTH or pc >= len(bc) or pc < 0:
@@ -2513,26 +2636,82 @@ def _worst_case_gas_path(
         next_pc = pc + 1 + push_size
         new_path = path | {pc}
 
-        if op == 0x56:  # JUMP — target from preceding PUSH
-            target = prev_push_map.get(pc)
+        if op == 0x56:  # JUMP
+            target = _jump_target(bc, pc, prev_push_map)
             if target is not None and target in jumpdest_pcs:
                 _dfs(target, depth + 1, new_acc, new_path)
             else:
+                # Unresolved (typically a stack-passed return address): the walk
+                # stops here, so what we have is a floor, not the worst case.
+                complete[0] = False
                 result[0] = max(result[0], new_acc)
             return
 
         if op == 0x57:  # JUMPI — take both branches, keep max
             fall_through = next_pc
             _dfs(fall_through, depth + 1, new_acc, new_path)
-            target = prev_push_map.get(pc)
+            target = _jump_target(bc, pc, prev_push_map)
             if target is not None and target in jumpdest_pcs:
                 _dfs(target, depth + 1, new_acc, new_path)
+            else:
+                complete[0] = False
             return
 
         _dfs(next_pc, depth + 1, new_acc, new_path)
 
     _dfs(start_pc, 0, 0, frozenset())
-    return result[0]
+    return result[0], complete[0]
+
+
+#: How far back a symbolic stack walk looks for the value a JUMP consumes.
+_JUMP_RESOLVE_WINDOW = 256
+
+
+def _jump_target(
+    bc: bytes, jump_pc: int, prev_push_map: dict[int, int | None],
+) -> int | None:
+    """The JUMPDEST a ``JUMP``/``JUMPI`` at *jump_pc* transfers to, or None.
+
+    Tries the immediately-preceding PUSH first (the overwhelmingly common
+    shape), then replays a bounded symbolic stack over the preceding bytes so
+    the `PUSH addr; …; DUPn; JUMP` and `PUSH addr; SWAPn; JUMP` forms Solidity
+    emits for internal calls resolve too. Returns None rather than a guess when
+    the value cannot be established. (#2784)
+    """
+    direct = prev_push_map.get(jump_pc)
+    if direct is not None:
+        return direct
+
+    start = max(0, jump_pc - _JUMP_RESOLVE_WINDOW)
+    # Re-align to a real instruction boundary by decoding forward from `start`.
+    pc, stack = start, []
+    while pc < jump_pc:
+        op = bc[pc]
+        if 0x60 <= op <= 0x7F:                       # PUSHn
+            n = op - 0x5F
+            stack.append(int.from_bytes(bc[pc + 1:pc + 1 + n], "big"))
+            pc += 1 + n
+            continue
+        if 0x80 <= op <= 0x8F:                       # DUPn
+            n = op - 0x7F
+            stack.append(stack[-n] if len(stack) >= n else None)
+        elif 0x90 <= op <= 0x9F:                     # SWAPn
+            n = op - 0x8F
+            if len(stack) >= n + 1:
+                stack[-1], stack[-n - 1] = stack[-n - 1], stack[-1]
+            else:
+                stack = []
+        elif op == 0x50:                             # POP
+            if stack:
+                stack.pop()
+        elif op == 0x5B:                             # JUMPDEST — a join point;
+            stack = []                               # incoming stack is unknown
+        else:
+            # Unknown net stack effect: anything below is no longer trustworthy.
+            stack = []
+        pc += 1
+    top = stack[-1] if stack else None
+    return top if isinstance(top, int) else None
 
 
 def run_function_gas_analysis(
@@ -2590,16 +2769,21 @@ def run_function_gas_analysis(
             entry_points = [("(root)", 0)]
 
         results_per_fn: list[tuple[str, int]] = []
+        incomplete: list[str] = []
         for sel_label, start_pc in entry_points:
-            gas = _worst_case_gas_path(bc, start_pc, all_jd, prev_push_map)
+            gas, walk_complete = _worst_case_gas_path(
+                bc, start_pc, all_jd, prev_push_map)
             results_per_fn.append((sel_label, gas))
+            if not walk_complete:
+                incomplete.append(sel_label)
 
         safe_label = re.sub(r"[^a-zA-Z0-9_-]", "_", label)
         save_raw(
             output_dir,
             f"function-gas-{safe_label}",
             "\n".join(
-                f"  {sel}: {gas:,} gas (worst-case)"
+                f"  {sel}: {gas:,} gas"
+                f"{' (LOWER BOUND — walk incomplete)' if sel in incomplete else ' (worst-case)'}"
                 for sel, gas in sorted(results_per_fn, key=lambda x: -x[1])
             ) or "(no entry points)",
         )
@@ -2618,8 +2802,13 @@ def run_function_gas_analysis(
             description=(
                 f"Gas profile: {len(results_per_fn)} function(s), "
                 f"worst-case {max_gas:,} gas (selector {max_sel})"
+                # "empty ≠ clean": a truncated walk must not read as a cheap
+                # function. Say so, and drop the confidence accordingly. (#2784)
+                + (f" — LOWER BOUND for {len(incomplete)} function(s) whose walk "
+                   f"hit an unresolved stack-passed jump: "
+                   + ", ".join(incomplete[:5]) if incomplete else "")
             ),
-            confidence="Medium",
+            confidence="Low" if incomplete else "Medium",
         ))
 
         high_gas_fns = [(s, g) for s, g in results_per_fn if g > gas_threshold]
