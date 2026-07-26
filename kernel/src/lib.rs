@@ -11,6 +11,7 @@
 //! Python fallback exactly. The precise Solidity/Yul lexer + typed AST lands
 //! with #2054; later children migrate one analysis at a time behind the shim.
 
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
 mod typestate;
@@ -25,96 +26,115 @@ fn version() -> &'static str {
 ///
 /// The result is produced through the [`typestate::Redacted`] typestate: the value
 /// crossing this PyO3 seam is, by construction, one that passed the redaction
-/// guard — the kernel cannot hand un-scrubbed bytes to an outward writer. The
-/// `.expect` holds because `scrub` removes every secret before the guard runs; a
-/// future change that broke the scrub would trip the guard here rather than leak a
-/// secret into a published artifact.
+/// guard — the kernel cannot hand un-scrubbed bytes to an outward writer.
+///
+/// A tripped guard is a *value* error, not a bug: the scrub cannot remove a secret
+/// that the mask itself contains (`redact_for_output("xEDx", ["ED"])`), so the guard
+/// legitimately refuses to emit. It is raised as `ValueError`, byte-for-byte the
+/// message the pure-Python fallback raises, so both paths honour one contract. It
+/// must *not* be a `panic!`/`.expect`: PyO3 surfaces those as `PanicException`,
+/// which derives from `BaseException` and so escapes both the caller's
+/// `except ValueError` and the shim's own `except Exception` degrade-to-fallback.
 #[pyfunction]
-fn redact_for_output(src: &str, secrets: Vec<String>) -> String {
+fn redact_for_output(src: &str, secrets: Vec<String>) -> PyResult<String> {
     typestate::scrub(src, &secrets)
-        .expect("scrub removes every secret before the guard")
-        .into_inner()
+        .map(typestate::Redacted::into_inner)
+        .map_err(|_| PyValueError::new_err("redaction guard failed: a secret survived the scrub"))
 }
 
 /// Blank out `//` line comments, `/* ... */` block comments and (when `strings`
 /// is true) `"..."` / `'...'` string literals, replacing each non-newline byte
 /// of a non-code span with a space.
 ///
-/// Length- and newline-preserving, so every byte offset (and hence every line
-/// number) is unchanged — the native counterpart of `_solparse.strip_noncode`.
+/// Newline-preserving and **character**-for-character length-preserving, so every
+/// line number is unchanged — the native counterpart of `_solparse.strip_noncode`.
 /// Unterminated spans that run to end-of-input are still blanked, matching the
 /// EOF-tolerant Python pass.
+///
+/// Iterates over `char`s, not bytes. The byte-oriented version this replaces was
+/// wrong twice over on any non-ASCII input, which Solidity sources routinely
+/// carry (NatSpec prose, and the homoglyph/zero-width characters `unicode_scan`
+/// exists to hunt):
+///
+/// * copying a code byte with `&src[i..i + 1]` sliced a `str` at a byte offset
+///   and **panicked** the moment that offset fell inside a multi-byte character
+///   (`end byte index 31 is not a char boundary`). Being a `panic!`, PyO3 raised
+///   `PanicException` — a `BaseException`, so it escaped the shim's
+///   `except Exception` and took the analysis down instead of degrading;
+/// * inside a blanked span it emitted one space *per byte*, where the Python
+///   pass emits one *per character* — so a 3-byte character silently shifted
+///   every subsequent column by two.
 #[pyfunction]
 fn strip_noncode(src: &str, strings: bool) -> String {
-    let bytes = src.as_bytes();
+    let chars: Vec<char> = src.chars().collect();
     let mut out = String::with_capacity(src.len());
     let mut i = 0usize;
-    while i < bytes.len() {
-        let c = bytes[i];
-        let next = bytes.get(i + 1).copied();
-        if c == b'/' && next == Some(b'/') {
+    while i < chars.len() {
+        let c = chars[i];
+        let next = chars.get(i + 1).copied();
+        if c == '/' && next == Some('/') {
             // line comment: blank to end of line (keep the newline)
-            while i < bytes.len() && bytes[i] != b'\n' {
+            while i < chars.len() && chars[i] != '\n' {
                 out.push(' ');
                 i += 1;
             }
-        } else if c == b'/' && next == Some(b'*') {
+        } else if c == '/' && next == Some('*') {
             // block comment: blank until */ or EOF, keeping newlines
             out.push(' ');
             out.push(' ');
             i += 2;
-            while i < bytes.len() {
-                if bytes[i] == b'*' && bytes.get(i + 1).copied() == Some(b'/') {
+            while i < chars.len() {
+                if chars[i] == '*' && chars.get(i + 1).copied() == Some('/') {
                     out.push(' ');
                     out.push(' ');
                     i += 2;
                     break;
                 }
-                out.push(if bytes[i] == b'\n' { '\n' } else { ' ' });
+                out.push(if chars[i] == '\n' { '\n' } else { ' ' });
                 i += 1;
             }
-        } else if c == b'"' || c == b'\'' {
+        } else if c == '"' || c == '\'' {
             let quote = c;
             if strings {
                 out.push(' ');
             } else {
-                out.push(c as char);
+                out.push(c);
             }
             i += 1;
-            while i < bytes.len() {
-                let ch = bytes[i];
-                if ch == b'\\' && i + 1 < bytes.len() {
+            while i < chars.len() {
+                let ch = chars[i];
+                if ch == '\\' && i + 1 < chars.len() {
                     // escaped char: consume both
                     for _ in 0..2 {
-                        push_span_byte(&mut out, bytes[i], strings);
+                        push_span_char(&mut out, chars[i], strings);
                         i += 1;
                     }
                     continue;
                 }
-                push_span_byte(&mut out, ch, strings);
+                push_span_char(&mut out, ch, strings);
                 i += 1;
-                if ch == quote || ch == b'\n' {
+                if ch == quote || ch == '\n' {
                     break;
                 }
             }
         } else {
-            // ordinary code byte: copy verbatim (handles UTF-8 continuation too)
-            out.push_str(&src[i..i + 1]);
+            // ordinary code character: copy verbatim
+            out.push(c);
             i += 1;
         }
     }
     out
 }
 
-/// Emit one byte of a string-literal span: a space when scrubbing, else verbatim.
-/// Newlines are always preserved so offsets do not drift.
-fn push_span_byte(out: &mut String, b: u8, strings: bool) {
-    if b == b'\n' {
+/// Emit one character of a string-literal span: a space when scrubbing, else
+/// verbatim. Newlines are always preserved so line numbers do not drift.
+fn push_span_char(out: &mut String, c: char, strings: bool) {
+    if c == '\n' {
         out.push('\n');
     } else if strings {
         out.push(' ');
     } else {
-        out.push(b as char);
+        out.push(c);
     }
 }
 

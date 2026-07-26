@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import re
+import tempfile
 from pathlib import Path
 
 from audit_core.keccak import function_selector
@@ -700,28 +701,121 @@ def _run_heimdall_decompile(
 # ── Ethpector integration ─────────────────────────────────────────────────
 
 
-def _run_ethpector(
-    bytecode_hex: str, repo: Path, output_dir: Path | None
+#: Ethpector writes one directory per input under ``--output_dir``, named
+#: ``H-<hash of the bytecode>``. The hash is an implementation detail, so the
+#: reader globs for the ``H-*`` child instead of recomputing it.
+_ETHPECTOR_SUMMARY_GLOB = "H-*/summary.json"
+
+#: Symbolic-execution timeout. Ethpector drives Mythril's engine, which is far
+#: slower than the decompilers alongside it — the previous 60s cut real contracts
+#: off mid-analysis.
+_ETHPECTOR_TIMEOUT = 180
+
+
+def run_ethpector_summary(
+    bytecode_hex: str, *, timeout: int = _ETHPECTOR_TIMEOUT
 ) -> dict:
-    """Run Ethpector for contract classification and feature extraction."""
+    """Run Ethpector over *bytecode_hex* and return its parsed ``summary.json``.
+
+    Ethpector has **no** ``--bytecode`` or ``--json`` flag — the pair this was
+    invoked with for its whole existence, which argparse rejected outright, so
+    the call never produced anything. Three parts of its real CLI matter:
+
+    * the bytecode is a **positional** argument, not an option;
+    * it must precede ``--output``, whose ``nargs="+"`` otherwise swallows it and
+      leaves argparse reporting a missing ``contract``;
+    * the report is written **to disk** under ``--output_dir`` (``-f``). stdout
+      carries a human-readable, log-decorated dump with ``----`` section banners,
+      so ``json.loads(stdout)`` could not have succeeded even had the flags been
+      right.
+
+    Shared with the phase-3 ``bytecode_evm_analysis`` runner so the two callers
+    cannot drift back apart. Returns ``{}`` on any failure, per the framework's
+    degrade-with-a-reason contract.
+    """
     raw = bytecode_hex.strip()
     if raw.startswith(("0x", "0X")):
         raw = raw[2:]
-
-    result = run(
-        ["ethpector", "--bytecode", raw, "--json"],
-        cwd=repo,
-        timeout=60,
-    )
-    if result.returncode != 0 or not result.stdout:
+    if not raw:
         return {}
 
-    save_raw(output_dir, "ethpector", result.stdout)
+    with tempfile.TemporaryDirectory() as tmp:
+        result = run(
+            [
+                "ethpector",
+                "--offline",      # bytecode input: no RPC/Etherscan lookup to do
+                "--nodotenv",     # don't let a stray .env change the analysis
+                "-f",
+                "--output_dir", tmp,
+                raw,              # positional, before --output — see docstring
+                "--output", "all",
+            ],
+            # Run in the scratch dir, not the target repo: ethpector drops an
+            # `ethpector-lookup-cache/` directory into its cwd, which would leave
+            # tool droppings inside the audited tree (and in `git status`). The
+            # bytecode is passed inline, so cwd carries no input.
+            cwd=Path(tmp),
+            timeout=timeout,
+        )
+        if result.returncode != 0:
+            return {}
+
+        summaries = sorted(Path(tmp).glob(_ETHPECTOR_SUMMARY_GLOB))
+        if not summaries:
+            return {}
+        try:
+            text = summaries[0].read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return {}
 
     try:
-        return json.loads(result.stdout)
-    except json.JSONDecodeError:
+        data = json.loads(text)
+    except (json.JSONDecodeError, ValueError):
         return {}
+    return data if isinstance(data, dict) else {}
+
+
+#: ``summary.json`` lists under ``symbolic`` whose length maps onto a
+#: :class:`StructuralFingerprint` counter.
+_ETHPECTOR_COUNTS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("selfdestructs", ("selfdestructs",)),
+    ("creates", ("creates", "create2s")),
+    ("logCount", ("logs",)),
+)
+
+
+def _apply_ethpector(sf: StructuralFingerprint, epdata: dict) -> None:
+    """Fold Ethpector's symbolic counters into *sf*, filling only what is empty.
+
+    The previous code read ``epdata["classification"]`` — a key Ethpector has
+    never emitted — so even a working run could not have enriched anything. What
+    it does emit is a ``symbolic`` section whose lists line up with the counters
+    :func:`_analyze_bytecode` derives from a linear opcode scan. Symbolic
+    execution reaches sites a linear scan misses, so a non-zero count is written
+    back **only where the scan found nothing**; an existing count is left alone
+    rather than overwritten by a run whose coverage may be partial.
+    """
+    symbolic = epdata.get("symbolic")
+    if not isinstance(symbolic, dict):
+        return
+    for attr, keys in _ETHPECTOR_COUNTS:
+        if getattr(sf, attr, 0):
+            continue
+        total = sum(
+            len(symbolic[k]) for k in keys if isinstance(symbolic.get(k), list)
+        )
+        if total:
+            setattr(sf, attr, total)
+
+
+def _run_ethpector(
+    bytecode_hex: str, repo: Path, output_dir: Path | None
+) -> dict:
+    """Run Ethpector and persist its summary alongside the other raw tool output."""
+    data = run_ethpector_summary(bytecode_hex)
+    if data:
+        save_raw(output_dir, "ethpector", json.dumps(data, indent=2))
+    return data
 
 
 # ── address / bytecode helpers ────────────────────────────────────────────
@@ -1098,9 +1192,7 @@ def run_structural_fingerprint(
             if has_ethpector:
                 epdata = _run_ethpector(bytecode, repo, output_dir)
                 if epdata:
-                    classification = epdata.get("classification", "")
-                    if classification:
-                        sf.classification = classification
+                    _apply_ethpector(sf, epdata)
                     source = "ethpector"
 
             sf.source = source

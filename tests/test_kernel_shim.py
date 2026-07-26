@@ -1,8 +1,10 @@
 """The optional native-kernel shim and its regex fallback (#2053).
 
 In CI the native `audit_core._kernel` extension is not built, so these tests run
-the fallback path: the shim must report `fallback`, must not crash, and its
-`strip_noncode` seam must be byte-identical to the pure-Python core it wraps.
+the fallback path; on a box where `kernel/` has been built they run the native
+one. They must pass either way — the shim must report its backend consistently,
+must not crash, and its `strip_noncode` seam must be byte-identical to the
+pure-Python core it wraps whichever path is live.
 """
 
 from __future__ import annotations
@@ -13,11 +15,17 @@ from audit_core.tools_report import report_dict
 
 
 class TestPresence:
-    def test_backend_is_fallback_without_native_build(self):
-        # The Rust extension is not built in CI.
-        assert kernel.backend() == kernel.FALLBACK
-        assert kernel.is_available() is False
-        assert kernel.version() is None
+    def test_presence_fields_agree(self):
+        # CI does not build the Rust extension, but a developer box may (see
+        # kernel/README.md), so assert the three presence fields stay *consistent*
+        # rather than pinning the backend — pinning made a successful local build
+        # look like a test failure.
+        if kernel.is_available():
+            assert kernel.backend() == kernel.NATIVE
+            assert kernel.version() is not None
+        else:
+            assert kernel.backend() == kernel.FALLBACK
+            assert kernel.version() is None
 
     def test_kernel_info_shape(self):
         info = kernel.kernel_info()
@@ -34,6 +42,19 @@ class TestSeamMatchesFallback:
         'a = "unterminated string',
         "// only a line comment\ncode();",
         "",
+        # Non-ASCII. Every sample above is pure ASCII, which is why the native
+        # seam shipped two bugs nothing caught: it sliced `&src[i..i + 1]` at a
+        # byte offset (panicking with "not a char boundary" the moment a code
+        # character was multi-byte) and blanked spans one space *per byte*
+        # rather than per character, drifting every later column. Solidity
+        # sources carry these routinely — NatSpec prose, and the homoglyph /
+        # zero-width characters `unicode_scan` exists to find.
+        "uint x; // цена в рублях\ncode();",          # multi-byte in a comment
+        "contract Ω { uint π; }",                     # multi-byte in *code*
+        'string s = "héllo wörld"; // ünïcode',       # multi-byte in a string
+        "a​ = 1; /* zero​width */ b();",    # zero-width space (3 bytes)
+        "/* 🔥 emoji in a block comment 🔥 */ f();",   # 4-byte characters
+        'x = "\\u00e9scaped"; // trailing',            # escape next to non-ASCII
     ]
 
     def test_strip_noncode_matches_solparse(self):
@@ -55,7 +76,7 @@ class TestToolsReportIntegration:
     def test_report_dict_includes_kernel(self):
         d = report_dict()
         assert "kernel" in d
-        assert d["kernel"]["backend"] == "fallback"
+        assert d["kernel"] == kernel.kernel_info()
 
     def test_format_report_mentions_kernel(self):
         from audit_core.tools_report import format_report

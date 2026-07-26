@@ -499,52 +499,71 @@ def detect_proxy_pattern(
 # ── EVMole integration ─────────────────────────────────────────────────────
 
 
-def _run_evmole(bytecode_hex: str, repo: Path) -> list[AbiEntry]:
-    """Run EVMole to infer function selectors, arguments, and mutability."""
-    raw = bytecode_hex.strip()
-    if raw.startswith(("0x", "0X")):
-        raw = raw[2:]
+def evmole_available() -> bool:
+    """Whether the EVMole bindings are importable."""
+    from importlib.util import find_spec
 
-    result = run(
-        ["evmole", "-s", "-a", raw],
-        cwd=repo,
-        timeout=30,
-    )
-    if result.returncode != 0 or not result.stdout:
+    try:
+        return find_spec("evmole") is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def _run_evmole(bytecode_hex: str) -> list[AbiEntry]:
+    """Recover selectors, argument types and mutability with EVMole.
+
+    Consumed as a **library**, not a subprocess. EVMole has never published an
+    executable — its npm, PyPI and crates.io packages are all bindings, and
+    ``cargo install evmole`` fails outright with "has no binaries" — so the
+    previous ``evmole -s -a <hex>`` subprocess (and the ``which("evmole")`` gate
+    in front of it) could never fire on any machine, however the tool was
+    installed. Going through the bindings also yields ``mutability``, which the
+    line-oriented stdout parse threw away.
+
+    Note EVMole cannot recover *names* — they are not in the bytecode — so
+    entries carry a selector, argument types and mutability, and are merged with
+    a name-bearing source (heimdall, a fetched ABI) downstream.
+    """
+    try:
+        from evmole import contract_info
+    except ImportError:
+        return []
+
+    raw = bytecode_hex.strip()
+    if not raw:
+        return []
+    if not raw.startswith(("0x", "0X")):
+        raw = f"0x{raw}"
+
+    try:
+        info = contract_info(
+            raw, selectors=True, arguments=True, state_mutability=True
+        )
+    except Exception:  # malformed bytecode — degrade, never crash
         return []
 
     entries: list[AbiEntry] = []
-    for line in result.stdout.strip().splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        # EVMole outputs: selector\tsignature or just selector
-        parts = line.split("\t")
-        sel = parts[0].strip()
+    for fn in getattr(info, "functions", None) or []:
+        sel = str(getattr(fn, "selector", "") or "").strip().lower()
         # Strip a 0x prefix without lstrip("0x"), which would also eat leading
         # 0/x chars of selectors like 06fdde03 (name()).
-        if sel[:2].lower() == "0x":
+        if sel[:2] == "0x":
             sel = sel[2:]
-        sel = sel.lower()
-        sig = parts[1].strip() if len(parts) > 1 else ""
+        if not sel:
+            continue
 
-        name = ""
-        inputs: list[dict] = []
-        if sig:
-            m = re.match(r"^([^(]+)\(([^)]*)\)", sig)
-            if m:
-                name = m.group(1)
-                for t in m.group(2).split(","):
-                    t = t.strip()
-                    if t:
-                        inputs.append({"name": "", "type": t})
+        args = str(getattr(fn, "arguments", "") or "")
+        inputs = [
+            {"name": "", "type": t.strip()} for t in args.split(",") if t.strip()
+        ]
 
         entries.append(
             AbiEntry(
                 selector=sel,
-                name=name,
+                name="",
                 type="function",
                 inputs=inputs,
+                mutability=str(getattr(fn, "state_mutability", "") or ""),
                 source="evmole",
             )
         )
@@ -820,7 +839,8 @@ def run_abi_fingerprint(
     rpc_endpoints = environment.get("rpcEndpoints", [])
     default_rpc = rpc_endpoints[0] if rpc_endpoints else ""
     has_cast = not skip_tools and which("cast")
-    has_evmole = not skip_tools and which("evmole")
+    # Library, not a binary — a PATH probe can never succeed (see _run_evmole).
+    has_evmole = not skip_tools and evmole_available()
     has_heimdall = not skip_tools and which("heimdall")
 
     selector_fps = fingerprint.get("selectorFingerprints", [])
@@ -863,7 +883,7 @@ def run_abi_fingerprint(
         if bytecode:
             # Bytecode-to-ABI inference tools
             if has_evmole:
-                evmole_entries = _run_evmole(bytecode, repo)
+                evmole_entries = _run_evmole(bytecode)
                 if evmole_entries:
                     _log(f"  EVMole recovered {len(evmole_entries)} entries")
                     all_entries = _merge_entries(all_entries, evmole_entries)

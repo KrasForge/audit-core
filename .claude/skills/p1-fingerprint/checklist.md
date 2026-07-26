@@ -51,13 +51,13 @@ From `tools_report` / the Phase-0 pre-flight. A missing binary degrades graceful
 - [ ] `cast` (cast) — install: `curl -L https://foundry.paradigm.xyz | bash && foundryup`
 - [ ] `cloc` (cloc) — install: `npm install -g cloc`
 - [ ] `cosmwasm-check` (cosmwasm-check) — install: `cargo install cosmwasm-check`
-- [ ] `diffyscan` (Diffyscan) — install: `pipx install diffyscan`
+- [ ] `diffyscan` (Diffyscan) — install: `pipx install git+https://github.com/lidofinance/diffyscan`
 - [ ] `erever` (Erever) — install: `pipx install erever   (or bash scripts/install-audit-toolchains.sh)`
-- [ ] `ethersolve` (Ethersolve)
+- [ ] `ethersolve` (Ethersolve) — install: `git clone https://github.com/SeUniVr/EtherSolve && install -D EtherSolve/artifact/EtherSolve.jar ~/.local/lib/ethersolve/ && printf '#!/bin/sh\nexec java -jar $HOME/.local/lib/ethersolve/EtherSolve.jar "$@"\n' > ~/.local/bin/ethersolve && chmod +x ~/.local/bin/ethersolve`
 - [ ] `ethersplay` (Ethersplay)
-- [ ] `ethpector` (Ethpector) — install: `pipx install ethpector   (or bash scripts/install-audit-toolchains.sh)`
+- [ ] `ethpector` (Ethpector) — install: `pipx install --python 3.10 --pip-args=--prerelease=allow ethpector && pipx inject ethpector 'setuptools<81'`
 - [ ] `evm-cfg-builder` (evm-cfg-builder) — install: `pipx install evm-cfg-builder   (or bash scripts/install-audit-toolchains.sh)`
-- [ ] `evmole` (EVMole) — install: `npm install -g evmole   (or bash scripts/install-audit-toolchains.sh)`
+- [ ] `evmole` (EVMole) — install: `pip install evmole`
 - [ ] `forge` (Foundry (forge)) — install: `curl -L https://foundry.paradigm.xyz | bash && foundryup   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `git-cliff` (git-cliff) — install: `cargo install git-cliff`
 - [ ] `heimdall` (Heimdall) — install: `curl -L https://get.heimdall.rs | bash && bifrost   (or bash scripts/install-audit-toolchains.sh)`
@@ -66,7 +66,7 @@ From `tools_report` / the Phase-0 pre-flight. A missing binary degrades graceful
 - [ ] `pyrometer` (Pyrometer) — install: `cargo install --git https://github.com/nascentxyz/pyrometer`
 - [ ] `scarb` (Scarb (Cairo)) — install: `curl --proto '=https' --tlsv1.2 -sSf https://docs.swmansion.com/scarb/install.sh | sh`
 - [ ] `slither` (Slither) — install: `pipx install slither-analyzer   (or bash scripts/install-audit-toolchains.sh)`
-- [ ] `sol2seq` (sol2seq) — install: `pipx install sol2seq   (or bash scripts/install-audit-toolchains.sh)`
+- [ ] `sol2seq` (sol2seq)
 - [ ] `sol2uml` (sol2uml) — install: `npm install -g sol2uml   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `solgraph` (Solgraph) — install: `npm install -g solgraph   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `solidity-metrics` (solidity-metrics) — install: `npm install -g solidity-code-metrics`

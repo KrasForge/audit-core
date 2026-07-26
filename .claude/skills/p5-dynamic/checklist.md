@@ -49,4 +49,4 @@ From `tools_report` / the Phase-0 pre-flight. A missing binary degrades graceful
 - [ ] `solc` (solc SMTChecker) — install: `pipx install solc-select && solc-select install 0.8.26 && solc-select use 0.8.26`
 - [ ] `trace2inv` (Trace2Inv)
 - [ ] `vertigo` (Vertigo) — install: `pipx install eth-vertigo`
-- [ ] `vertigo-rs` (Vertigo-rs) — install: `pipx install vertigo-rs`
+- [ ] `vertigo-rs` (Vertigo-rs) — install: `pipx install git+https://github.com/RareSkills/vertigo-rs`
