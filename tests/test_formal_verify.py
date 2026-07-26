@@ -10,6 +10,9 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+from pathlib import Path
+
+import pytest
 
 from audit_core.cli import main
 from audit_core.phases.p5_dynamic_analysis import formal_verify as fv
@@ -349,3 +352,62 @@ def test_mcp_tool(monkeypatch, tmp_path) -> None:
     summary = asyncio.run(mcp_formal_verify(str(repo), output_dir=str(out)))
     assert summary["counts"]["proven"] == 4
     assert (out / "p5_dynamic_analysis" / "formal-verification.json").is_file()
+
+
+# ── Phase 5 review: formal-verify regressions ────────────────────────────
+
+
+def test_folds_are_idempotent(tmp_path):
+    # The checklist lists `halmos_check` AND `formal_verify` as separate must-run
+    # items, and `formal_verify` runs halmos again — so following the phase's own
+    # completeness contract doubled every formal violation and proven property
+    # p7/p8 read (#2254). Re-running while tuning appended a fresh copy each time
+    # (#2295). Folding the same run twice must be a no-op.
+    from audit_core.phases.p5_dynamic_analysis.halmos_harness import (
+        fold_into_test_results as fold_halmos,
+    )
+
+    result = {
+        "violations": [{
+            "property": "check_solvency", "method": "symbolic", "tool": "halmos",
+            "counterexample": "p_x = 1", "severity": "high", "findingId": "",
+        }],
+        "provenProperties": [
+            {"property": "check_supply", "tool": "halmos", "scope": "symbolic"}],
+        "testRuns": [{
+            "method": "symbolic", "tool": "halmos", "target": "Vault",
+            "property": "check_supply", "result": "pass", "counterexample": "",
+            "duration": "", "coverage": "", "notes": "",
+        }],
+    }
+    once = fold_halmos(None, result)
+    twice = fold_halmos(once, result)
+    thrice = fold_halmos(twice, result)
+    assert len(thrice["violations"]) == 1
+    assert len(thrice["provenProperties"]) == 1
+    assert len(thrice["testRuns"]) == 1
+
+
+def test_distinct_observations_are_kept():
+    from audit_core.dyn_dedupe import dedupe_dynamic_results
+
+    data = dedupe_dynamic_results({"violations": [
+        {"property": "a", "tool": "halmos", "counterexample": "x = 1"},
+        {"property": "a", "tool": "halmos", "counterexample": "x = 2"},
+        {"property": "a", "tool": "certora", "counterexample": "x = 1"},
+    ]})
+    assert len(data["violations"]) == 3
+
+
+def test_tools_registry_is_an_ordered_tuple():
+    # The registry was a `name -> callable` dict whose values were never
+    # dereferenced, so adding a fifth entry silently never ran it and patching
+    # `TOOLS["halmos"]` still ran the real halmos. (#2336)
+    from audit_core.phases.p5_dynamic_analysis import formal_verify as fv
+
+    assert isinstance(fv.TOOLS, tuple)
+    assert fv.TOOLS == ("halmos", "certora", "scribble", "smtcheck")
+    with pytest.raises(KeyError, match="no branch"):
+        fv._call_tool(
+            "nope", Path("."), invariants=[], engine="chc",
+            output_dir=None, skip_tools=True)

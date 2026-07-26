@@ -39,11 +39,17 @@ from pathlib import Path
 from audit_core.logic import Datalog
 from audit_core.logic.rules import load as load_ruleset
 from audit_core.models import NegativeSpaceFinding, ValueFlowCompleteness
+from audit_core.phases.p1_fingerprinting.composability_detectors import (
+    _path_in_scope,
+    _scope_paths,
+)
 from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
 from audit_core.phases.p3_automated_triage._solparse import line_of as _line_of
 from audit_core.phases.p3_automated_triage._solparse import strip_noncode
 from audit_core.phases.p3_automated_triage.stuck_value_scan import (
     _ACCUMULATOR_RE,
+    _MAPPING_DECL_RE,
+    _SCALAR_DECL_RE,
     _candidate_names,
     _has_egress,
     _has_inflow,
@@ -52,16 +58,59 @@ from audit_core.runner import log
 
 PHASE = "1-value-flow-completeness"
 
-_FUNC_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
+# ``receive()`` / ``fallback()`` / a ``constructor`` / a ``modifier`` all hold
+# value-crediting code, and the old ``function``-only pattern made every one of
+# them invisible: the canonical stuck-ETH sink
+# (``receive() external payable { pendingFees += msg.value; }``) produced no
+# inflow at all, so the node was dropped by the "never credited" guard and
+# sink-no-drain could never fire on it — while the byte-identical body written
+# as a named function was flagged. The anonymous bodies are named after their
+# keyword. (#2966)
+_FUNC_RE = re.compile(
+    r"(?<![.\w])(?:function\s+(\w+)|modifier\s+(\w+)"
+    r"|(receive|fallback|constructor))\s*\("
+)
 _CONTRACT_RE = re.compile(r"\b(?:contract|library|abstract\s+contract)\s+(\w+)")
+
+# A ``struct``/``enum`` body. Its members are not state variables, so it is
+# blanked out of the declaration space along with the callable bodies before the
+# lock template looks for a toggle flag. (#3188)
+_BLOCK_RE = re.compile(r"\b(?:struct|enum)\s+\w+\s*\{")
+
+# A crediting site the function parser could not attribute to a body — used as
+# the inflow site for the corpus-level backstop below, so a node that is
+# demonstrably credited is never silently dropped for want of an owning
+# function. (#2966)
+_CORPUS_SITE = "<corpus>"
 
 # A toggle flag meant to alternate — a stuck one is a permanent DoS/freeze. Names
 # are restricted to genuine toggles; a one-time ``used``/``claimed`` nullifier is
 # *supposed* never to clear, so those are deliberately excluded to stay zero-FP.
+#
+# The visibility keyword is *optional*: Solidity state variables default to
+# ``internal`` when it is omitted, and ``bool locked;`` — the most common way a
+# reentrancy guard is written — is exactly that spelling. Requiring an explicit
+# ``public|private|internal`` made every default-visibility guard invisible, so a
+# genuinely stuck lock (set true, never released → permanent DoS on every call
+# after the first) emitted nothing, while the byte-identical ``bool private
+# locked;`` was flagged. Locals and struct members, which the keyword used to
+# exclude by accident, are now excluded structurally instead — the pattern only
+# runs over ``_state_var_text``, the declaration space outside every callable and
+# struct/enum body. (#3188)
 _LOCK_DECL_RE = re.compile(
-    r"\bbool\s+(?:public|private|internal)\s+"
+    r"\bbool\s+(?:(?:public|private|internal)\s+)?"
     r"(\w*(?:locked|_lock|entered|paused|frozen|halted|suspended|stopped)\w*)"
     r"\s*(?:=[^;]*)?;",
+    re.IGNORECASE,
+)
+# ...but that alternation also matches the *negated* spellings — ``unlocked``,
+# ``unpaused``, ``notFrozen`` — whose intended lifecycle is exactly
+# set-true-once-and-never-cleared (a one-way trading/launch switch). Flagging one
+# inverted the semantics and reported correct code as a "permanent lock/freeze"
+# at severity high, so they are excluded the same way the one-time
+# ``used``/``claimed`` nullifiers already are. (#2956)
+_NEGATED_LOCK_RE = re.compile(
+    r"(?:un|not)_?(?:lock|paus|freez|frozen|halt|suspend|stop)",
     re.IGNORECASE,
 )
 # A private/internal value mapping — public mappings have an auto getter, so
@@ -81,31 +130,96 @@ _INTENTIONAL_SINK_WORDS = (
     "sink", "forfeit", "one-way", "one way", "sacrifice",
 )
 
+# Clause boundaries inside a policy statement. Intent binds to the clause it is
+# written in, not to the whole sentence — "the burn() function destroys tokens;
+# protocolFees accrue to the treasury and MUST be withdrawable" declares an
+# intentional sink in its *first* clause only. (#2960)
+_CLAUSE_SPLIT_RE = re.compile(r"[;.!?\n]|\bbut\b|\bwhile\b|\bwhereas\b|\bhowever\b")
+
 
 def _log(msg: str) -> None:
     log(PHASE, msg)
 
 
-def _func_bodies(text: str) -> list[tuple[str, str, int]]:
-    """(name, sig+body, 1-based line) for each function via brace matching."""
-    out: list[tuple[str, str, int]] = []
+def _match_brace(text: str, brace: int) -> int:
+    """Offset of the ``}`` closing the ``{`` at *brace* (last offset if unbalanced)."""
+    depth, j = 0, brace
+    while j < len(text):
+        if text[j] == "{":
+            depth += 1
+        elif text[j] == "}":
+            depth -= 1
+            if depth == 0:
+                return j
+        j += 1
+    return len(text) - 1
+
+
+def _func_bodies(text: str) -> list[tuple[str, str, int, int]]:
+    """(name, sig+body, 1-based line, start offset) for each callable, brace-matched.
+
+    "Callable" covers functions, modifiers and the anonymous
+    ``receive``/``fallback``/``constructor`` bodies (#2966) — all of them can
+    credit a value node. The start offset lets the lock template blank these
+    spans out of the source to get at the contract-level declaration space
+    without a second parse. (#3188)
+    """
+    out: list[tuple[str, str, int, int]] = []
     for m in _FUNC_RE.finditer(text):
         brace = text.find("{", m.end())
         semi = text.find(";", m.end())
         if brace == -1 or (semi != -1 and semi < brace):
             continue  # interface / abstract declaration, no body
-        depth, j = 0, brace
-        while j < len(text):
-            if text[j] == "{":
-                depth += 1
-            elif text[j] == "}":
-                depth -= 1
-                if depth == 0:
-                    break
-            j += 1
-        out.append((m.group(1), text[m.start():j + 1],
-                    text.count("\n", 0, m.start()) + 1))
+        j = _match_brace(text, brace)
+        name = m.group(1) or m.group(2) or m.group(3)
+        out.append((name, text[m.start():j + 1],
+                    text.count("\n", 0, m.start()) + 1, m.start()))
     return out
+
+
+def _state_var_text(text: str, bodies: list[tuple[str, str, int, int]]) -> str:
+    """*text* with every callable and ``struct``/``enum`` body blanked to spaces.
+
+    What is left is the contract-level declaration space — where state variables
+    actually live. Newlines are preserved so offsets and therefore ``_line_of`` /
+    ``_contract_at`` still resolve against the original source. (#3188)
+    """
+    spans = [(start, start + len(body)) for _n, body, _ln, start in bodies]
+    for m in _BLOCK_RE.finditer(text):
+        spans.append((m.start(), _match_brace(text, m.end() - 1) + 1))
+    if not spans:
+        return text
+    out: list[str] = []
+    pos = 0
+    for a, b in sorted(spans):
+        if b <= pos:
+            continue  # already inside a blanked span
+        a = max(a, pos)
+        out.append(text[pos:a])
+        out.append(re.sub(r"[^\n]", " ", text[a:b]))
+        pos = b
+    out.append(text[pos:])
+    return "".join(out)
+
+
+def _decl_match(text: str, name: str) -> re.Match[str] | None:
+    """The declaration site of value node *name*, or None.
+
+    Locating it with ``\\b\\w[\\w\\s()=>,]*\\b<name>\\s*;`` matched *any* statement
+    made of word/whitespace/``()=>,`` characters, so an earlier
+    ``return protocolFees;`` in an unrelated (often abstract) contract won the
+    ``re.search`` and the finding was anchored to that line and attributed to
+    that contract — a reviewer opening it landed on a pure function that does not
+    even declare the node, and the ``contract`` field used downstream for lane
+    routing named the wrong contract. The declaration is now found with the same
+    patterns ``_candidate_names`` used to find the node in the first place, so
+    the two can no longer disagree. (#3196)
+    """
+    for rx in (_MAPPING_DECL_RE, _SCALAR_DECL_RE):
+        for m in rx.finditer(text):
+            if m.group(1) == name:
+                return m
+    return None
 
 
 def _contract_at(text: str, pos: int) -> str:
@@ -118,27 +232,85 @@ def _contract_at(text: str, pos: int) -> str:
     return name
 
 
-def _intentional_sink_nodes(expected_policies: dict | None) -> set[str]:
-    """Lower-cased node names a policy marks as an intentional (non-recoverable) sink."""
+def _intentional_sink_nodes(
+    expected_policies: dict | None, known_nodes: set[str],
+) -> set[str]:
+    """Lower-cased node names a policy marks as an intentional (non-recoverable) sink.
+
+    Intent binds to the *clause* that carries the sink word and to tokens that
+    are really declared value nodes (*known_nodes*, lower-cased). The old version
+    tokenised the **whole** statement as soon as any sink word appeared anywhere
+    in it, so "the burn() function destroys tokens; protocolFees accrue to the
+    treasury and MUST be withdrawable by the owner" turned every 4+-char word —
+    ``protocolfees`` included — into a suppression key and silenced a genuine
+    permanent fund lock the same sentence said had to be recoverable. Suppressing
+    a real stuck-value finding is the expensive direction, so the binding is now
+    narrow. (#2960)
+    """
     out: set[str] = set()
     for p in (expected_policies or {}).get("policies") or []:
         if not isinstance(p, dict):
             continue
         stmt = str(p.get("statement", "") or "").lower()
-        if not any(w in stmt for w in _INTENTIONAL_SINK_WORDS):
-            continue
-        # bind the intent to the node it names: any identifier-ish token in the
-        # statement is a candidate node name to suppress.
-        for tok in re.findall(r"[A-Za-z_]\w{3,}", stmt):
-            out.add(tok.lower())
+        for clause in _CLAUSE_SPLIT_RE.split(stmt):
+            if not any(w in clause for w in _INTENTIONAL_SINK_WORDS):
+                continue
+            for tok in re.findall(r"[A-Za-z_]\w{3,}", clause):
+                name = tok.lower()
+                if name in known_nodes:
+                    out.add(name)
+    return out
+
+
+def _index_chain_end(text: str, pos: int) -> int:
+    """Offset just past the balanced ``[..][..]`` index chain at *pos*, else -1.
+
+    Both mapping predicates used to delimit the key with ``\\[[^\\]]*\\]``, which
+    stops at the *first* ``]`` and so cannot span a nested index: in
+    ``_ledger[owners[id]] = a`` the match ended at the inner bracket, the next
+    character was ``]`` rather than ``=``, and a pure write was therefore
+    classified as a *read* while no ``writes`` fact was asserted at all — the
+    write-only-mapping template went silent on exactly the mis-keyed accounting
+    bug it exists to catch, though the flat-key spelling was reported. Depth
+    counting spans the whole key expression, the way ``_func_bodies`` already
+    does for braces. (#3190)
+    """
+    n, i = len(text), pos
+    while i < n and text[i].isspace():
+        i += 1
+    if i >= n or text[i] != "[":
+        return -1
+    while i < n and text[i] == "[":
+        depth = 0
+        while i < n:
+            if text[i] == "[":
+                depth += 1
+            elif text[i] == "]":
+                depth -= 1
+                if depth == 0:
+                    i += 1
+                    break
+            i += 1
+        if depth != 0:
+            return -1  # unbalanced — no honest end offset, treat as no use
+        while i < n and text[i].isspace():
+            i += 1
+    return i
+
+
+def _index_uses(text: str, name: str) -> list[str]:
+    """The text immediately following each ``name[...]`` index use of *name*."""
+    out: list[str] = []
+    for m in re.finditer(rf"\b{re.escape(name)}\b", text):
+        end = _index_chain_end(text, m.end())
+        if end != -1:
+            out.append(text[end:end + 8].lstrip())
     return out
 
 
 def _reads_mapping(text: str, name: str) -> bool:
     """True when mapping *name* is read (appears in a non-write ``name[...]`` position)."""
-    n = re.escape(name)
-    for m in re.finditer(rf"\b{n}\s*(\[[^\]]*\])+", text):
-        after = text[m.end():m.end() + 8].lstrip()
+    for after in _index_uses(text, name):
         # a write is name[..] =|+=|-=  ; anything else is a read.
         if after.startswith(("=", "+=", "-=")) and not after.startswith("=="):
             continue
@@ -147,8 +319,24 @@ def _reads_mapping(text: str, name: str) -> bool:
 
 
 def _writes_mapping(text: str, name: str) -> bool:
-    n = re.escape(name)
-    return bool(re.search(rf"\b{n}\s*(\[[^\]]*\])+\s*(?:=|\+=|-=)", text))
+    for after in _index_uses(text, name):
+        # ``==`` is a comparison, not an assignment — the read side already
+        # excluded it, so counting it as a write here made the two predicates
+        # disagree about the same occurrence. (#3190)
+        if after.startswith(("+=", "-=")):
+            return True
+        if after.startswith("=") and not after.startswith("=="):
+            return True
+    return False
+
+
+def _emit(result: ValueFlowCompleteness, output_dir: Path | None) -> dict:
+    """Write ``value-flow-completeness.json`` when *output_dir* is given."""
+    if output_dir is not None:
+        out = output_dir / "value-flow-completeness.json"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
+    return result.to_dict()
 
 
 def run_value_flow_completeness(
@@ -161,25 +349,75 @@ def run_value_flow_completeness(
 ) -> dict:
     """Phase 1 — build the value-flow completeness map and flag negative-space gaps.
 
-    Deterministic — no LLM call. Consumes ``expected-policies.json`` (when passed)
-    to suppress intentional sinks. Writes ``value-flow-completeness.json`` when
-    *output_dir* is given.
+    Deterministic — no LLM call. Restricts the analysed corpus to *scope*'s
+    ``inScope``/``outOfScope`` paths when given, and consumes
+    ``expected-policies.json`` (when passed) to suppress intentional sinks.
+    Writes ``value-flow-completeness.json`` when *output_dir* is given.
     """
     _log("building value-flow completeness graph")
     raw_sources = gather_sources(Path(repo))
     # (path, stripped-text) for every in-scope source.
+    #
+    # *scope* was accepted, loaded from disk by both the CLI (``--scope``) and
+    # the MCP tool, and then never read: the corpus was unconditionally whatever
+    # ``.sol`` lives under src/ and contracts/. An engagement that excludes
+    # vendored code still had it analysed — producing findings the client
+    # rejects — and worse, an out-of-scope contract's drain cleared an in-scope
+    # sink through the corpus-level egress backstop, hiding real stuck value.
+    # The parameter now does what its name promises. (#3192)
+    in_scope = _scope_paths(scope, "inScope")
+    out_scope = _scope_paths(scope, "outOfScope")
     sources = [
         (path, strip_noncode(text))
         for path, text in (raw_sources or ())
-        if isinstance(text, str)
+        if isinstance(text, str) and _path_in_scope(path, in_scope, out_scope)
     ]
+
+    # "empty ≠ clean": ``gather_sources`` only looks under src/ and contracts/,
+    # so a monorepo laid out as packages/core/contracts/Vault.sol (or a scope
+    # that excludes everything) read *no source at all* — and the run still
+    # emitted status "run", findingCount 0 and "no negative-space gaps found
+    # across 0 value node(s)", an affirmative clean verdict for code it never
+    # opened. A reviewer or a downstream consumer cannot tell that apart from a
+    # real all-clear, so it degrades instead. (#3194)
+    if not sources:
+        why = (
+            "every candidate source is excluded by scope"
+            if raw_sources else
+            "no Solidity found under src/ or contracts/"
+        )
+        note = (
+            f"value-flow completeness did not run: {why} — the negative-space "
+            f"result is UNKNOWN, not clean"
+        )
+        _log(note)
+        return _emit(
+            ValueFlowCompleteness(status="degraded", notes=note), output_dir,
+        )
+
     corpus = "\n".join(text for _, text in sources)
 
-    suppress = _intentional_sink_nodes(expected_policies)
+    # Candidate value nodes per file, resolved once: the sink loop walks them and
+    # the policy-intent binding needs the set of *real* node names so a stray word
+    # in a policy sentence cannot suppress a finding (#2960).
+    candidates = [(path, text, _candidate_names(text)) for path, text in sources]
+    known_nodes = {n.lower() for _, _, names in candidates for n in names}
+
+    suppress = _intentional_sink_nodes(expected_policies, known_nodes)
 
     findings: list[NegativeSpaceFinding] = []
     suppressed: list[NegativeSpaceFinding] = []
+    # ``nodesAnalyzed`` is how much of the value surface was actually examined,
+    # so it now counts the nodes of all three templates and only the ones that
+    # survived their filters. It used to be populated solely inside the sink loop
+    # and *above* the "never credited" guard, so a run that flagged a stuck lock
+    # reported "1 negative-space gap(s) across 0 value node(s)" — self-
+    # contradictory, and read as zero coverage by anything using the field —
+    # while candidates dropped for having no inflow still inflated it elsewhere.
+    # Dedup keeps its own set so the count cannot double as a visited marker
+    # again. (#3199)
     nodes_seen: set[str] = set()
+    seen_keys: set[str] = set()
 
     # The three #1980 templates are now *decided* by the declarative negative-space
     # ruleset (#1990/#2018): fact extraction and the rich finding construction
@@ -194,29 +432,43 @@ def run_value_flow_completeness(
     # ── template 1 facts: sink-no-drain (cross-contract inflow/outflow accounting)
     # A node's name may recur across contracts; analyse each (file, name) decl but
     # check egress against the whole corpus so a sibling-contract drain clears it.
+    #
+    # Every source's callable bodies are brace-parsed **once**, before the
+    # candidate loop, and reused for every node. The parse used to sit inside the
+    # per-candidate loop, so the whole corpus was re-parsed once per candidate —
+    # measurably quadratic (96 s on a 1 MB / 600-candidate target). The
+    # per-function ``outflow`` facts that loop also built are gone: ``outflows``
+    # is reported empty anyway, and any drain inside a body is by construction
+    # also a drain in the corpus that contains it, so the corpus-level backstop
+    # below already decides ``has_drain`` — same verdict, half the work. (#2963)
+    parsed = [(path, text, _func_bodies(text)) for path, text in sources]
+
     sink_records: list[tuple[str, str, str, int, list[str]]] = []
-    for path, text in sources:
-        for name in _candidate_names(text):
+    for path, text, names in candidates:
+        for name in names:
             key = f"{path}::{name}"
-            if key in nodes_seen:
+            if key in seen_keys:
                 continue
-            nodes_seen.add(key)
+            seen_keys.add(key)
 
             inflow_fns: list[str] = []
-            outflow_fns: list[str] = []
-            for fpath, ftext in sources:
-                for fn_name, body, _ln in _func_bodies(ftext):
-                    if _has_inflow(body, name):
+            for fpath, _ftext, bodies in parsed:
+                for fn_name, body, _ln, _start in bodies:
+                    # cheap substring reject before the regex work (#2963)
+                    if name in body and _has_inflow(body, name):
                         inflow_fns.append(f"{fpath}:{fn_name}")
-                    if _has_egress(body, name):
-                        outflow_fns.append(f"{fpath}:{fn_name}")
+            # Corpus-level inflow backstop, mirroring the egress one: a node the
+            # corpus shows being credited is credited, even when the crediting
+            # site is not inside a body this parser recognises. "No attributable
+            # function" must not read as "never credited". (#2966)
+            if not inflow_fns and _has_inflow(corpus, name):
+                inflow_fns.append(_CORPUS_SITE)
 
             if not inflow_fns:
                 continue  # never credited — not a value sink, no fact
+            nodes_seen.add(key)
             for fn in inflow_fns:
                 engine.add_fact("inflow", (name, fn))
-            for fn in outflow_fns:
-                engine.add_fact("outflow", (name, fn))
             # Corpus-level egress backstop (module-level delete/reset, or a drain
             # outside any parsed function body) — conservative, avoids false sinks.
             if _has_egress(corpus, name):
@@ -224,19 +476,26 @@ def run_value_flow_completeness(
             if name.lower() in suppress:
                 engine.add_fact("intentional_sink", (name,))
 
-            m = re.search(rf"\b\w[\w\s()=>,]*\b{re.escape(name)}\s*;", text)
+            m = _decl_match(text, name)
             line = _line_of(text, m.start()) if m else 1
             sink_records.append(
                 (name, _contract_at(text, m.start() if m else 0), path, line,
                  inflow_fns))
 
     # ── template 2 facts: lock-never-cleared (stuck toggle → permanent DoS/freeze)
+    # The declaration space (callable and struct/enum bodies blanked) is what the
+    # toggle pattern runs over, so a default-visibility ``bool locked;`` state
+    # variable is a candidate while a same-named local or struct member is not.
+    # (#3188)
     lock_records: list[tuple[str, str, str, int]] = []
-    for path, text in sources:
-        for m in _LOCK_DECL_RE.finditer(text):
+    for path, text, bodies in parsed:
+        for m in _LOCK_DECL_RE.finditer(_state_var_text(text, bodies)):
             name = m.group(1)
             if _ACCUMULATOR_RE.search(name):
                 continue
+            if _NEGATED_LOCK_RE.search(name):
+                continue  # one-way ``unlocked``/``unpaused`` switch, not a lock
+            nodes_seen.add(f"{path}::{name}")
             n = re.escape(name)
             idx = r"(?:\[[^\]]*\])*"
             if re.search(rf"\b{n}{idx}\s*=\s*(?:true|1)\b", corpus):
@@ -255,6 +514,7 @@ def run_value_flow_completeness(
             name = m.group(1)
             if _ACCUMULATOR_RE.search(name):
                 continue
+            nodes_seen.add(f"{path}::{name}")
             if _writes_mapping(corpus, name):
                 engine.add_fact("writes", ("corpus", name))
             if _reads_mapping(corpus, name):
@@ -348,16 +608,11 @@ def run_value_flow_completeness(
         f"no negative-space gaps found across {len(nodes_seen)} value node(s)"
     )
     _log(note)
-    result = ValueFlowCompleteness(
+    return _emit(ValueFlowCompleteness(
         status="run",
         nodesAnalyzed=len(nodes_seen),
         findingCount=len(findings),
         findings=findings,
         suppressed=suppressed,
         notes=note,
-    )
-    if output_dir is not None:
-        out = output_dir / "value-flow-completeness.json"
-        out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
-    return result.to_dict()
+    ), output_dir)

@@ -850,16 +850,26 @@ class TestDASPCategoryPreservation:
         # May or may not match a DASP category, but field is set
         assert isinstance(s.category, str)
 
-    def test_category_empty_for_unknown_detector(self):
+    def test_unknown_detector_maps_to_dasp10_unknown(self):
+        # Was `test_category_empty_for_unknown_detector`, which asserted nothing
+        # about the category it was named for: it looped `isinstance(category,
+        # str)` over the items, which passes vacuously when triage produces no
+        # items at all, and the real contract is not an empty category — an
+        # unrecognised detector is tagged "DASP-10: Unknown" so it still reaches
+        # the auditor as a triaged item instead of dropping out of the queue.
+        # Pin the count and the exact label. (#2700)
         sa = _static_analysis(_run("slither", [
             _finding(detector="totally-unknown-xyz", severity="High", file="src/X.sol"),
         ]))
         tm = {"riskClusters": [], "reviewQueue": []}
         result = run_triage_workflow(sa, tm, {}, {})
-        # Should still work — empty category is fine
         items = result.confirmedLeads + result.suspicious
-        for item in items:
-            assert isinstance(item.category, str)
+        assert len(items) == 1
+        assert items[0].detector == "totally-unknown-xyz"
+        assert items[0].category == "DASP-10: Unknown"
+        # An unclassified detector must stay inert for correlation — grouping on
+        # "DASP-10: Unknown" would fuse findings that merely failed to classify.
+        assert items[0].correlationGroup == ""
 
 
 class TestCorrelationGrouping:
@@ -1271,3 +1281,110 @@ class TestDegradationProvenance:
     def test_degraded_propagates_through_to_dict(self, tmp_path):
         result = self._run({}, tmp_path)
         assert result.to_dict()["degraded"] is True
+
+
+# ── review-defect regressions (#2595, #2721) ───────────────────────────────
+
+
+class TestRiskClusterPromotionBar:
+    """`_matches_risk_cluster` promoted on a single >3-char token from a risk
+    cluster's prose description, so ordinary English words turned
+    Informational/Optimization findings into priority-1 confirmed leads that
+    nothing downstream can demote. (#2595)"""
+
+    # The verbatim cluster boundary_analysis emits.
+    COMPOSABILITY = {
+        "name": "Composability risk",
+        "description": ("External position or strategy can change behaviour or "
+                        "become insolvent"),
+        "risks": [],
+        "relatedBoundaries": [],
+    }
+
+    def test_single_english_word_no_longer_promotes(self):
+        finding = {
+            "detector": "missing-natspec",
+            "description": ("function `name` has no NatSpec documentation "
+                            "describing behaviour"),
+        }
+        assert _matches_risk_cluster(finding, [self.COMPOSABILITY]) == ""
+
+    def test_two_distinctive_terms_still_match(self):
+        finding = {
+            "detector": "strategy-insolvency",
+            "description": "the external strategy can become insolvent on loss",
+        }
+        assert _matches_risk_cluster(
+            finding, [self.COMPOSABILITY]) == "Composability risk"
+
+    def test_cluster_name_substring_still_matches(self):
+        finding = {"detector": "x", "description": "composability risk in hook"}
+        assert _matches_risk_cluster(
+            finding, [self.COMPOSABILITY]) == "Composability risk"
+
+    def test_curated_risk_phrase_still_matches_on_one_hit(self):
+        """`risks[]` / `relatedBoundaries[]` are curated phrases, not prose — a
+        single whole-phrase hit there is real evidence. (#2595)"""
+        cluster = {
+            "name": "Oracle Manipulation",
+            "description": "Spot price feed",
+            "risks": ["flashloan"],
+            "relatedBoundaries": [],
+        }
+        finding = {"detector": "arbitrary-send",
+                   "description": "flashloan drains the pool"}
+        assert _matches_risk_cluster(finding, [cluster]) == "Oracle Manipulation"
+
+    def test_generic_stopword_alone_does_not_match(self):
+        cluster = {"name": "Access control bypass",
+                   "description": ("Privileged role boundary may have escalation "
+                                   "or missing guards"),
+                   "risks": [], "relatedBoundaries": []}
+        finding = {"detector": "missing-natspec",
+                   "description": "external function has no documentation"}
+        assert _matches_risk_cluster(finding, [cluster]) == ""
+
+
+class TestInScopeConfidenceBoost:
+    """The in-scope +0.1 boost read `fingerprint["sourceFiles"]`, a key no
+    producer writes — the in-scope list is `fingerprint["scope"]["contracts"]`.
+    `scope_files` was empty in every real run, so the boost never applied and
+    every suspicious item was under-scored. (#2721)"""
+
+    def _run(self, fingerprint):
+        return run_triage_workflow(
+            static_analysis={"runs": [{
+                "tool": "slither", "findings": [{
+                    "detector": "arbitrary-send-eth", "severity": "high",
+                    "file": "src/Vault.sol", "line": 10,
+                    "description": "unrestricted eth transfer to a caller target",
+                }],
+            }]},
+            threat_model={"riskClusters": [], "reviewQueue": []},
+            fingerprint=fingerprint,
+            attack_surface={},
+        )
+
+    def _confidence(self, triage):
+        items = list(triage.suspicious) + list(triage.confirmedLeads)
+        assert items, "expected the finding to survive triage"
+        return max(i.confidence for i in items)
+
+    def test_scope_contracts_raises_confidence(self):
+        with_scope = self._confidence(
+            self._run({"scope": {"contracts": ["src/Vault.sol"]}}))
+        without = self._confidence(self._run({"scope": {"contracts": []}}))
+        assert with_scope > without
+
+    def test_dict_shaped_scope_entries_are_read(self):
+        c = self._confidence(
+            self._run({"scope": {"contracts": [{"path": "src/Vault.sol"}]}}))
+        assert c > self._confidence(self._run({"scope": {"contracts": []}}))
+
+    def test_out_of_scope_file_gets_no_boost(self):
+        assert self._confidence(
+            self._run({"scope": {"contracts": ["src/Other.sol"]}})
+        ) == self._confidence(self._run({"scope": {"contracts": []}}))
+
+    def test_null_scope_block_does_not_raise(self):
+        assert self._run({"scope": None}) is not None

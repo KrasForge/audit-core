@@ -10,7 +10,6 @@ spec drift across documentation layers, and extracts formal invariants.
 
 from __future__ import annotations
 
-import re
 from pathlib import Path
 
 from audit_core.models import (
@@ -20,6 +19,17 @@ from audit_core.models import (
     SpecDriftFinding,
     ThreatModel,
 )
+
+# p5 is the *consumer* of the ``expression`` field this phase promotes — it
+# asserts the string verbatim in the generated Invariants suite — so p5's gate is
+# the only correct definition of "checkable" here. This file used to carry its
+# own copy, which drifted: it accepted the bare word ``target`` where p5 (#1801)
+# requires a real ``target.`` member access, so an arrow-style boundary name
+# ("Vault -> target settlement queue") had its prose promoted into ``expression``
+# and p5 emitted ``assertTrue(<prose>)`` — a ParserError that takes the whole
+# generated suite out of the run while coverage still counts it machine-checked.
+# Import the one gate so the two cannot drift apart again. (#2518)
+from audit_core.phases.p5_dynamic_analysis.invariant_harness import _looks_checkable
 from audit_core.runner import log, run, save_raw, which
 
 PHASE = "2.3"
@@ -29,16 +39,46 @@ def _log(msg: str) -> None:
     log(PHASE, msg)
 
 
+def _as_str_list(value: object) -> list[str]:
+    """Coerce *value* to a list of strings; a bare string is one element.
+
+    ``entryFunctions: "open"`` becomes ``["open"]`` rather than being
+    char-iterated into ``['o', 'p', 'e', 'n']`` (or crashing the phase on
+    ``[state] + entries``); anything else degrades to ``[]``. Mirrors the p4
+    twin (``lifecycle_review._as_str_list``), which already coerces the identical
+    attack-surface field. (#2517)
+    """
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, list):
+        return [x for x in value if isinstance(x, str)]
+    if isinstance(value, tuple):
+        return [x for x in value if isinstance(x, str)]
+    return []
+
+
 # ── scribble docgen — spec coverage check ──────────────────────────────────
 
 def _run_scribble_docgen(
     repo: Path,
     output_dir: Path,
-) -> list[str]:
-    """Extract Scribble annotations from source and return annotated flows."""
-    if not which("scribble"):
-        _log("scribble not found for docgen, skipping")
-        return []
+) -> tuple[list[str], str | None]:
+    """Extract Scribble annotations from source.
+
+    Returns ``(annotated_flows, skipped_reason)``; *skipped_reason* is non-``None``
+    only when the ``scribble`` binary is absent.
+
+    The annotation extraction is a pure text scan that never needed the binary,
+    but the whole function used to be gated on ``which("scribble")`` and return
+    ``[]`` — indistinguishable from "this repo carries no annotations". The
+    caller turned that empty list into low-severity spec-drift findings, so an
+    uninstalled tool (the normal case — ``doctor`` lists scribble as missing) was
+    reported to the client as protocol spec drift against flows that *are*
+    annotated. Scan the sources unconditionally and skip only the subprocess.
+    (#2519)
+    """
+    have_scribble = bool(which("scribble"))
+    skipped_reason = None if have_scribble else "scribble not installed"
 
     source_dirs = ("src", "contracts", "solidity", "protocol")
     source_root = repo
@@ -61,7 +101,7 @@ def _run_scribble_docgen(
         except OSError:
             continue
 
-    if annotated_flows:
+    if annotated_flows and have_scribble:
         result = run(
             ["scribble", "--output-mode", "json"] + [str(f) for f in list(source_root.rglob("*.sol"))[:20]],
             cwd=repo,
@@ -69,20 +109,35 @@ def _run_scribble_docgen(
         )
         save_raw(output_dir, "scribble-docgen", result.stdout + result.stderr)
         _log(f"scribble docgen found {len(annotated_flows)} annotations")
+    elif annotated_flows:
+        _log(f"scribble absent; text scan found {len(annotated_flows)} annotations")
+    elif not have_scribble:
+        _log("scribble absent and no annotations in the scanned source root")
     else:
         _log("no scribble annotations found for docgen")
 
-    return annotated_flows
+    return annotated_flows, skipped_reason
 
 
 def _check_scribble_spec_coverage(
     annotated_flows: list[str],
     flow_specs: list[FlowSpec],
+    skipped_reason: str | None = None,
 ) -> list[SpecDriftFinding]:
     """Check if flow specs have matching Scribble annotations."""
     findings: list[SpecDriftFinding] = []
 
     if not flow_specs:
+        return findings
+
+    # Withhold rather than guess: with the binary absent *and* the text scan
+    # finding nothing, "the repo uses no Scribble" is indistinguishable from
+    # "the annotations live outside the single source root this scan picked",
+    # and the docgen run that would have settled it never happened. Emitting one
+    # low-severity finding per flow on that basis is a wall of false alarms.
+    # Annotations that *were* found are a sound signal, so drift is still
+    # reported against them even when the binary is missing. (#2519)
+    if skipped_reason and not annotated_flows:
         return findings
 
     # Normalise separators on both sides so multiword flows ("reward claim")
@@ -735,10 +790,17 @@ def _detect_spec_drift(
     fee_points = value_flow.get("feeExtractionPoints", [])
     if fee_points:
         # Check if there's a fee-related actor
-        actor_powers = []
-        for a in actors.get("actors", []):
-            actor_powers.extend(a.get("powers", []))
-        fee_powers = [p for p in actor_powers if "fee" in p.lower()]
+        actor_powers: list[object] = []
+        for a in actors.get("actors") or []:
+            if isinstance(a, dict):
+                actor_powers.extend(a.get("powers") or [])
+        # Coerce with ``str`` like every other consumer of the powers list
+        # (:614, :944). A structured power (``{"action": "setFee"}``) is an
+        # ordinary hand-written actors.json shape and crashed this path with
+        # ``AttributeError: 'dict' object has no attribute 'lower'``, aborting
+        # the whole 2.3 phase before any artefact was written — while the
+        # invariant-extraction path over the very same list survived. (#2547)
+        fee_powers = [p for p in actor_powers if "fee" in str(p).lower()]
         if not fee_powers:
             findings.append(SpecDriftFinding(
                 layer="value-flow vs actors",
@@ -775,24 +837,6 @@ def _detect_spec_drift(
 
 # ── formal-expression derivation (#1308) ───────────────────────────────────
 
-# A comparison / logical operator — the shape of a checkable boolean.
-_CHECKABLE_OP_RE = re.compile(r"==|!=|<=|>=|<|>|&&|\|\|")
-
-
-def _looks_checkable(text: str) -> bool:
-    """True when *text* is a Solidity boolean expression p5 can assert verbatim.
-
-    Mirrors the p5 harness gate (``invariant_harness._looks_checkable``): a
-    comparison/logical operator plus a reference to the deployed ``target``
-    instance, so the promoted assertion evaluates in the generated ``Invariants``
-    scope. Free-form prose ("Only admin can upgrade") references no in-scope
-    symbol and must stay ``expression == ""`` (a reviewer stub), never a
-    fabricated assertion that would not compile. (#1308)
-    """
-    e = text.strip()
-    return bool(_CHECKABLE_OP_RE.search(e)) and re.search(r"\btarget\b", e) is not None
-
-
 def _derive_expression(entry: InvariantEntry) -> str:
     """Best-effort formal expression for *entry*, or ``""`` when only prose.
 
@@ -801,6 +845,10 @@ def _derive_expression(entry: InvariantEntry) -> str:
     ``target`` (the #1254 shape) to the first-class ``expression`` field so p5
     asserts it and coverage counts it as machine-checked. Anything else is left
     empty for the auditor to fill in. (#1308)
+
+    The gate is p5's own ``_looks_checkable``, imported at the top of this module
+    rather than re-implemented: p2 promoting on a *looser* test than the phase
+    that has to compile the result is what produced uncompilable asserts. (#2518)
     """
     if entry.expression.strip():
         return entry.expression
@@ -987,9 +1035,15 @@ def _extract_invariants(
     if not lifecycle_states:
         lifecycle_states = threat_model.get("attackSurface", {}).get("lifecycle", [])
     for ls in (lifecycle_states if isinstance(lifecycle_states, list) else []):
-        state = ls.get("state", "") if isinstance(ls, dict) else ""
-        entries = ls.get("entryFunctions", []) if isinstance(ls, dict) else []
-        exits = ls.get("exitFunctions", []) if isinstance(ls, dict) else []
+        # The isinstance guards only ever type-checked the *container*: a scalar
+        # ``entryFunctions: "open"`` reached ``[state] + entries`` and raised
+        # ``TypeError: can only concatenate list (not "str") to list``, aborting
+        # 2.3 before threat-model.json or invariants.json was written — and short
+        # of the crash it char-iterated the name into "[o, p, e]". Coerce the
+        # fields themselves, as p4 already does for this artefact. (#2517)
+        state = str(ls.get("state") or "") if isinstance(ls, dict) else ""
+        entries = _as_str_list(ls.get("entryFunctions")) if isinstance(ls, dict) else []
+        exits = _as_str_list(ls.get("exitFunctions")) if isinstance(ls, dict) else []
         if state:
             entries_str = ", ".join(entries[:3]) if entries else "unknown"
             exits_str = ", ".join(exits[:3]) if exits else "none"
@@ -1003,7 +1057,7 @@ def _extract_invariants(
     terminal = [ls for ls in (lifecycle_states if isinstance(lifecycle_states, list) else [])
                 if isinstance(ls, dict) and not ls.get("exitFunctions")]
     for ts in terminal:
-        st = ts.get("state", "")
+        st = str(ts.get("state") or "")
         if st:
             lifecycle.append(InvariantEntry(
                 id=f"lc-terminal-{st[:20].lower().replace(' ', '-')}",
@@ -1107,8 +1161,10 @@ def run_spec_reconstruction(
         tool_dir = output_dir / "spec-tools" if output_dir else repo / "spec-tools"
         tool_dir.mkdir(parents=True, exist_ok=True)
 
-        annotated_flows = _run_scribble_docgen(repo, tool_dir)
-        drift_findings.extend(_check_scribble_spec_coverage(annotated_flows, flow_specs))
+        annotated_flows, scribble_skipped = _run_scribble_docgen(repo, tool_dir)
+        drift_findings.extend(_check_scribble_spec_coverage(
+            annotated_flows, flow_specs, scribble_skipped,
+        ))
 
         missing_branches = _run_bulloak_check(repo, tool_dir)
         drift_findings.extend(_check_bulloak_spec_coverage(missing_branches, flow_specs))
@@ -1131,9 +1187,19 @@ def run_spec_reconstruction(
         specDriftFindings=drift_findings,
     )
 
+    # Preserve existing fields. ``externalStateDependencies`` belongs here even
+    # though 2.3 never computes it: 2.1.3 (environment-audit) is its only
+    # producer, and omitting the key meant this fresh ThreatModel re-emitted the
+    # dataclass default ``[]`` that both call sites' ``existing.copy();
+    # update(to_dict())`` then wrote over 2.1.3's output. The shipped threat
+    # model claimed zero external state dependencies, so the renderer dropped the
+    # section and boundary-analysis' ``_flag_unvalidated_external_state`` saw an
+    # empty list — oracle-manipulation and sandwich surfaces silently never
+    # flagged. Matches the sibling producers' tuples (2.1.2 / 2.2 / 2.4). (#2492)
     if existing_tm:
         for key in ("protocol", "date", "auditor", "trustBoundaries",
-                     "environmentAssumptions", "riskClusters", "topBugClasses",
+                     "environmentAssumptions", "externalStateDependencies",
+                     "riskClusters", "topBugClasses",
                      "reviewQueue", "traceSpecs", "privilegeMatrix",
                      "hypotheses", "attackTrees", "notes"):
             val = existing_tm.get(key)

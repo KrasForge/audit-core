@@ -12,7 +12,13 @@ detection → validation → economics:
 
 from __future__ import annotations
 
-from audit_core.confidence import band_for, compute_confidence
+from audit_core.confidence import (
+    _DETECTION_BASE_MANUAL,
+    _DETECTION_BASE_STATIC,
+    _origin,
+    band_for,
+    compute_confidence,
+)
 from audit_core.models import CalibratedConfidence
 
 
@@ -175,6 +181,48 @@ class TestDegradeGracefully:
             reproduced=True, p5_ran=True,
         )
         assert r.flaggedForReview is False
+
+
+class TestOriginVocabulary:
+    """The origin classifier must speak the vocabulary the pipeline emits.
+
+    ``sourcePhase`` for a review-derived finding is written as "4C" / "4.x" /
+    "4S" / "4.1" by automated_exploit_prep and carried through
+    ValidatedFinding into p7 — not as the prose "p4" / "manual" the keyword
+    match looked for. (#2375)
+    """
+
+    def test_pipeline_phase4_literals_are_manual(self):
+        # The literals automated_exploit_prep actually writes ("4C", "4.x",
+        # "4S", "4.1") all classified as `unknown`, so a human-confirmed p4
+        # finding was scored with the unknown prior (0.40) instead of the
+        # manual one (0.55) and its rationale read "unknown". (#2375)
+        for phase in ("4C", "4.x", "4S", "4.1"):
+            assert _origin({"sourcePhase": phase}) == "manual", phase
+            r = compute_confidence({"sourcePhase": phase})
+            assert r.detection == _DETECTION_BASE_MANUAL
+            assert any("manual" in line for line in r.rationale)
+
+    def test_pipeline_phase3_literals_are_static(self):
+        # A bare triage designator ("3", "3.x") likewise carried no keyword,
+        # so a lone static hit was scored ABOVE its own prior (0.40 > 0.35) —
+        # the unknown fallback flattered automated noise. (#2375)
+        for phase in ("3", "3.x"):
+            assert _origin({"sourcePhase": phase}) == "static", phase
+            assert compute_confidence({"sourcePhase": phase}).detection == (
+                _DETECTION_BASE_STATIC
+            )
+
+    def test_manual_phase4_literal_outranks_static_phase3_literal(self):
+        manual = compute_confidence({"sourcePhase": "4C"})
+        static = compute_confidence({"sourcePhase": "3.x"})
+        assert manual.detection > static.detection
+
+    def test_unmappable_phase_stays_unknown(self):
+        # Only phases 3 and 4 imply a detection prior. A p5 violation, a pack
+        # bridge import and an absent phase must not be guessed at. (#2375)
+        for phase in ("5.x", "pack-bridge", "", "10", None):
+            assert _origin({"sourcePhase": phase}) == "unknown", phase
 
 
 class TestBands:

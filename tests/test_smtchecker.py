@@ -368,7 +368,12 @@ class TestProvenSafe:
         monkeypatch.setattr(smt.shutil, "which", lambda name: "/usr/bin/solc")
         monkeypatch.setattr(smt, "_run_solc", lambda *a, **k: _Proc())
         res = smt.run_smtchecker(_repo(tmp_path))
-        assert res["ran"] is True and res["ok"] is True
+        # ...and `ok` is False too: with neither a warning nor a proved-safe
+        # diagnostic nothing was discharged, so this is not a clean formal
+        # result — the same recognised-verdict guard halmos (#1819) and certora
+        # (#1139) already have. (#2321)
+        assert res["ran"] is True and res["ok"] is False
+        assert "no SMTChecker verdicts" in res["skippedReason"]
         assert res["violations"] == []
         assert res["provenProperties"] == []
         assert res["testRuns"] == []
@@ -452,3 +457,63 @@ def test_mcp_tool_folds_results(tmp_path, monkeypatch):
     monkeypatch.setattr(smt, "_run_solc", lambda *a, **k: _Proc())
     tr = asyncio.run(smtcheck(str(repo), str(out)))
     assert any(p["property"] == "assert" for p in tr["provenProperties"])
+
+
+# ── Phase 5 review: smtchecker regressions ───────────────────────────────
+
+
+class TestSolcIdInParentheses2322:
+    def test_warning_with_a_diagnostic_id_is_parsed(self):
+        # solc's formatter prints the id BEFORE the colon —
+        # `Warning (6328): CHC: Assertion violation happens here.` — so the
+        # `^(Warning|Error):` pattern matched nothing and the whole plain-text
+        # path returned no findings even for a real CHC violation. (#2322)
+        out = (
+            "Warning (6328): CHC: Assertion violation happens here.\n"
+            " --> src/Vault.sol:12:9:\n"
+            "Counterexample:\n"
+            "x = 0\n"
+        )
+        findings = smt.parse_smtchecker_output(out)["findings"]
+        assert len(findings) == 1
+        assert findings[0]["code"] == "6328"
+        assert findings[0]["line"] == 12
+
+    def test_legacy_shape_still_parses(self):
+        out = (
+            "Warning: CHC: Assertion violation happens here. (6328)\n"
+            " --> src/Vault.sol:12:9:\n"
+        )
+        findings = smt.parse_smtchecker_output(out)["findings"]
+        assert len(findings) == 1 and findings[0]["code"] == "6328"
+
+    def test_error_with_an_id_trips_the_1118_guard(self):
+        # `Error (6275): Source "…" not found.` — the id sits between the
+        # severity and the colon, so `^Error:` never fired and the guard that
+        # stops an empty findings list reading as "everything proven" was
+        # bypassed. (#2322)
+        assert smt._has_solc_error('Error (6275): Source "a.sol" not found.')
+        assert smt._has_solc_error("Error: legacy shape")
+        assert not smt._has_solc_error("Warning (6328): something")
+
+
+class TestProofNoteCitesThePositiveSignal2343:
+    def test_note_does_not_claim_absence_of_a_warning(self, tmp_path, monkeypatch):
+        # Since #1817 a target is proven only when solc POSITIVELY reported it
+        # safe; the note stated the absent-warning rationale #1817 removed,
+        # re-legitimising exactly the inference it deleted. (#2343)
+        class _Proc:
+            returncode = 0
+            stdout = (
+                "Info: CHC: Overflow (resulting value larger than 2**256 - 1) "
+                "check is safe!\n"
+            )
+            stderr = ""
+
+        monkeypatch.setattr(smt.shutil, "which", lambda name: "/usr/bin/solc")
+        monkeypatch.setattr(smt, "_run_solc", lambda *a, **k: _Proc())
+        res = smt.run_smtchecker(_repo(tmp_path))
+        notes = {r["notes"] for r in res["testRuns"] if r["result"] == "pass"}
+        assert notes
+        assert all("no SMTChecker warning" not in n for n in notes)
+        assert all("showProvedSafe" in n for n in notes)

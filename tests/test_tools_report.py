@@ -36,6 +36,56 @@ class TestRegistry:
         assert slither.category == "Static analysis"
         assert "p3" in slither.phases
 
+    def test_forge_is_tagged_p0(self):
+        # Phase 0's `provenance_check` runs `forge build`, but Foundry was
+        # tagged p1/p3/p5/p6 only — so the p0 pre-flight never reported it as a
+        # Phase-0 dependency and a Foundry repo without Foundry installed
+        # produced `buildReproducible: false`, which an auditor reconciling the
+        # p0 checklist reads as a provenance red flag instead of a missing
+        # binary. (#3104)
+        forge = next(t for t in TOOLS if t.binary == "forge")
+        assert "p0" in forge.phases
+
+    def test_hardhat_npx_is_registered_for_the_phases_that_probe_it(self):
+        # Hardhat had no ToolSpec at all, so `npx` — probed by p0
+        # `provenance_check`, p1 `environment_setup`/`hardhat_coverage`, p3
+        # `coverage_analysis` and p5 `automated_test_prep` — was invisible to
+        # the pre-flight and to every generated checklist. (#3104)
+        npx = next(t for t in TOOLS if t.binary == "npx")
+        assert npx.install, "npx needs an install hint to be actionable"
+        assert set(npx.phases) == {"p0", "p1", "p3", "p5"}
+
+    def test_forge_is_tagged_p4(self):
+        # `check_upgradeability` shells out to `forge build` / `forge inspect`
+        # for the storage-layout upgrade check, but Foundry was tagged
+        # p0/p1/p3/p5/p6 only — so the generated p4 checklist listed 3 binaries
+        # (slither, cargo-audit, osv-scanner) and `/doctor` never filed forge
+        # under Phase 4. An auditor reconciling that checklist read the phase's
+        # binary surface as satisfied while the upgrade check ran degraded.
+        # (#2469)
+        forge = next(t for t in TOOLS if t.binary == "forge")
+        assert "p4" in forge.phases
+
+    def test_npm_is_registered_for_the_phases_that_probe_it(self):
+        # `npm` had no ToolSpec at all, so the binary behind p1
+        # `dependency_scan`'s and p4 `check_dependency_cves`'s `npm audit` and
+        # p3 `bytecode_evm_analysis`'s WhatsABI runner was invisible to
+        # `tools_report` and to every generated checklist — a container without
+        # Node reconciled those lanes as complete while the dependency-CVE scan
+        # silently produced nothing, which reads as "no CVEs". (#2469)
+        npm = next(t for t in TOOLS if t.binary == "npm")
+        assert npm.install, "npm needs an install hint to be actionable"
+        assert set(npm.phases) == {"p1", "p3", "p4"}
+
+    def test_p4_phase_summary_names_forge_and_npm(self):
+        # The per-phase pre-flight view is what the p4 completeness contract is
+        # reconciled against; with forge untagged and npm unregistered it
+        # reported a 3-binary Phase 4. (#2469)
+        with patch("audit_core.tools_report.which", return_value=False):
+            d = report_dict()
+        p4 = next(s for s in d["phaseSummary"] if s["phase"] == "p4")
+        assert {"forge", "npm"} <= set(p4["missingTools"])
+
     def test_load_bearing_tools_carry_install_hints(self):
         # The static-analysis / fuzzing / formal workhorses must tell the
         # pre-flight how to install them when they are missing.
@@ -72,6 +122,25 @@ class TestReportDict:
         # every phase-summary row has available == total when all installed
         assert all(s["available"] == s["total"] for s in d["phaseSummary"])
 
+    def test_phase_summary_names_the_tools_per_phase(self):
+        # The MCP payload documented as "grouped by the phase that invokes
+        # each" was a flat tool list plus aggregate counts, so every caller had
+        # to re-derive the grouping from each record's `phases` list — and one
+        # that trusted the documented shape lost the per-phase gap call-out
+        # entirely. (#3106)
+        def fake_which(binary: str) -> bool:
+            return binary == "forge"
+
+        with patch("audit_core.tools_report.which", side_effect=fake_which):
+            d = report_dict()
+        p0 = next(s for s in d["phaseSummary"] if s["phase"] == "p0")
+        assert p0["availableTools"] == ["forge"]
+        assert "cast" in p0["missingTools"]
+        # The names must still reconcile with the counts they sit beside.
+        for s in d["phaseSummary"]:
+            assert len(s["availableTools"]) == s["available"]
+            assert len(s["availableTools"]) + len(s["missingTools"]) == s["total"]
+
     def test_phase_summary_ordered(self):
         with patch("audit_core.tools_report.which", return_value=False):
             d = report_dict()
@@ -91,6 +160,22 @@ class TestFormatReport:
         assert "✗" in text
         assert "Per-phase availability:" in text
         assert "external tools installed" in text
+
+    def test_per_phase_section_marks_each_tool(self):
+        # Five Phase-0 prose surfaces describe this report as a ✓/✗ table
+        # "grouped by the phase that invokes each", and `/scope` tells the agent
+        # to present it that way and call out the load-bearing gaps per phase.
+        # The per-phase section was bare counts, so an agent taking the
+        # documented shape at face value could only print "Phase 3: 4/24
+        # available" with no names. (#3106)
+        def fake_which(binary: str) -> bool:
+            return binary == "forge"
+
+        with patch("audit_core.tools_report.which", side_effect=fake_which):
+            text = format_report()
+        section = text[text.index("Per-phase availability:"):]
+        assert "✓ forge" in section
+        assert "✗ slither" in section
 
     def test_missing_tool_shows_install_hint(self):
         # Mythril absent → its install hint is surfaced; nothing installed for

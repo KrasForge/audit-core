@@ -14,6 +14,7 @@ constants as the imperative path, so the two stay in lock-step.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -23,6 +24,7 @@ from audit_core.logic.rules import load as load_ruleset
 from audit_core.phases.p3_automated_triage.cross_referencing import (
     _HIGH_SIGNAL_DETECTORS,
     _NEVER_PROMOTE_DETECTORS,
+    _entry_point_stem,
 )
 
 if TYPE_CHECKING:
@@ -71,39 +73,86 @@ def _finding_files(f: dict) -> list[str]:
     return out
 
 
+# Keys a review-lane entry can carry a file / contract reference under.
+# ``entryPoint`` is the *only* one the canonical ``ReviewQueueEntry`` actually
+# has (priority / entryPoint / callChain / stateVarsReadWritten / externalCalls
+# / accessControl / crossFunctionDeps).  Reading just the file/contract keys
+# meant a real threat-model.json emitted no ``threat_review_lane`` facts at all,
+# so the whole ``in_threat_scope`` half of correlation.dl was dead in production
+# and every ordinary finding fell through to needs-review. (#2606)
+_REVIEW_FILE_KEYS = (
+    "entryPoint", "file", "files", "contract", "contracts", "location", "path",
+)
+
+# The canonical ``RiskCluster`` (name / description / risks / relatedBoundaries)
+# carries no file reference either; the file/contract keys stay for the looser
+# cluster shapes other producers emit. (#2606)
+_CLUSTER_FILE_KEYS = (
+    "file", "files", "contract", "contracts", "location", "path",
+)
+
+# An *explicit* source-file reference embedded in a risk cluster's prose, e.g.
+# "rounding in src/Vault.sol::withdraw".  Only extension-bearing tokens count:
+# feeding a bare cluster name or a trust-boundary name into a file-typed
+# predicate would promote every finding whose stem happened to equal it, and a
+# guessed promotion costs an auditor as much as a missed one — so an
+# unestablishable file reference is withheld, not invented. (#2606)
+_SOURCE_REF_RE = re.compile(
+    r"[\w./\\-]+\.(?:sol|rs|vy|cairo|move|fe|huff|yul)\b", re.IGNORECASE,
+)
+
+_CLUSTER_TEXT_KEYS = ("name", "description", "risks", "relatedBoundaries")
+
+
+def _strings_of(entry: dict, keys: tuple[str, ...]) -> list[str]:
+    """Every string *entry* carries under *keys* (scalar or list-valued)."""
+    out: list[str] = []
+    for k in keys:
+        v = entry.get(k)
+        if isinstance(v, str) and v:
+            out.append(v)
+        elif isinstance(v, list):
+            out += [x for x in v if isinstance(x, str) and x]
+    return out
+
+
 def threat_scope_files(threat_model: dict) -> tuple[set[str], set[str]]:
     """Extract ``(review_lane_files, risk_cluster_files)`` from a threat model.
 
-    Tolerant of the threat-model.json shape: pulls file/contract references from
-    the review queue / review lanes and from the risk clusters.
+    Tolerant of the threat-model.json shape: pulls the review queue / review
+    lanes' ``entryPoint`` (plus any file/contract reference a looser lane shape
+    carries) and the risk clusters' file references — including the source files
+    a cluster's prose names explicitly.  References are returned *raw*;
+    :func:`_join_key` normalises them, so a ``Vault.withdraw`` entry point and a
+    ``src/Vault.sol`` path both key on the same source unit. (#2606)
     """
     review: set[str] = set()
     clusters: set[str] = set()
 
-    def _files_of(entry: dict) -> list[str]:
-        out: list[str] = []
-        for k in ("file", "files", "contract", "contracts", "location", "path"):
-            v = entry.get(k)
-            if isinstance(v, str) and v:
-                out.append(v)
-            elif isinstance(v, list):
-                out += [x for x in v if isinstance(x, str)]
-        return out
-
     for key in ("reviewQueue", "reviewLanes", "lanes"):
         for entry in threat_model.get(key) or []:
             if isinstance(entry, dict):
-                review.update(_files_of(entry))
+                review.update(_strings_of(entry, _REVIEW_FILE_KEYS))
     for entry in threat_model.get("riskClusters") or []:
         if isinstance(entry, dict):
-            clusters.update(_files_of(entry))
+            clusters.update(_strings_of(entry, _CLUSTER_FILE_KEYS))
+            for text in _strings_of(entry, _CLUSTER_TEXT_KEYS):
+                clusters.update(_SOURCE_REF_RE.findall(text))
     return review, clusters
 
 
-def _basename(path: str) -> str:
-    # Basename, minus a trailing ``:line`` / ``:line:col`` locator so a finding's
-    # ``src/Vault.sol:42`` joins a threat-model ``Vault.sol`` reference.
-    return path.rsplit("/", 1)[-1].split(":", 1)[0]
+def _join_key(ref: str) -> str:
+    """Normalise a file / contract / entry-point reference to the join key.
+
+    Strips a trailing ``:line`` / ``:line:col`` locator, then reuses the
+    imperative path's ``_entry_point_stem`` so a finding's ``src/Vault.sol:42``,
+    a review-queue ``Vault.withdraw`` and a bare ``Vault`` all key on ``vault``.
+    The old key was the bare basename, which kept the extension and the case —
+    it could never match an ``entryPoint``, the one reference a real review
+    queue actually carries. (#2606)
+    """
+    base = ref.replace("\\", "/").rsplit("/", 1)[-1].split(":", 1)[0]
+    return _entry_point_stem(base)
 
 
 def correlate(
@@ -115,15 +164,16 @@ def correlate(
 ) -> CorrelationResult:
     """Correlate findings against the threat model, declaratively.
 
-    File matching is by basename (a finding's ``src/Vault.sol:42`` matches a
-    threat-model ``Vault.sol`` reference), mirroring the imperative path's
-    stem-based matching but done as a fact-normalisation step so the join logic
-    stays clean.
+    File matching is by extension-stripped, case-folded basename stem (a
+    finding's ``src/Vault.sol:42`` matches a threat-model ``Vault.sol`` path,
+    ``Vault`` contract or ``Vault.withdraw`` entry point), mirroring the
+    imperative path's stem-based matching but done as a fact-normalisation step
+    so the join logic stays clean.
     """
     if threat_model is not None and review_lane_files is None and risk_cluster_files is None:
         review_lane_files, risk_cluster_files = threat_scope_files(threat_model)
-    review_bn = {_basename(f) for f in (review_lane_files or set())}
-    cluster_bn = {_basename(f) for f in (risk_cluster_files or set())}
+    review_bn = {k for k in map(_join_key, review_lane_files or set()) if k}
+    cluster_bn = {k for k in map(_join_key, risk_cluster_files or set()) if k}
 
     engine = Datalog().add_rules(load_ruleset(RULESET))
     for d in sorted(_HIGH_SIGNAL_DETECTORS):
@@ -140,8 +190,9 @@ def correlate(
         fid = _finding_field(f, "id", "findingId", "check") or f"F{i}"
         detector = _finding_field(f, "detector", "check", "rule")
         files = _finding_files(f)
-        # Use the basename as the join key; keep the first full file for reporting.
-        file_key = _basename(files[0]) if files else ""
+        # Use the normalised stem as the join key; keep the first full file for
+        # reporting.
+        file_key = _join_key(files[0]) if files else ""
         meta[fid] = {"detector": detector, "file": files[0] if files else ""}
         engine.add_fact("finding", (fid, file_key, detector))
 

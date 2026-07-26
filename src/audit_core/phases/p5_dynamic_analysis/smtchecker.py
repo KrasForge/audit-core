@@ -28,6 +28,8 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from audit_core.dyn_dedupe import dedupe_dynamic_results
+
 # The built-in safety targets we ask the SMTChecker to discharge by default.
 _DEFAULT_TARGETS: tuple[str, ...] = (
     "assert",
@@ -216,11 +218,19 @@ def _finding_from_entry(entry: dict) -> dict:
 
 # -- parsing -----------------------------------------------------------------
 
-# Fallback text scanner: "Warning: <msg> (CODE)" style blocks in CLI output.
+# Fallback text scanner for CLI output. solc's formatter prints the diagnostic
+# id in parentheses BEFORE the colon — `Warning (6328): CHC: Assertion violation
+# happens here.` — so a pattern requiring the severity to be followed
+# immediately by `:` matched nothing at all and the whole plain-text path
+# returned no findings even for a real CHC violation with a counterexample.
+# Both shapes are accepted. (#2322)
 _TEXT_WARNING_RE = re.compile(
-    r"^(?P<sev>Warning|Error):\s*(?P<msg>.*?)(?:\s*\((?P<code>\d+)\))?\s*$",
+    r"^(?P<sev>Warning|Error)\s*(?:\((?P<idcode>\d+)\))?\s*:\s*"
+    r"(?P<msg>.*?)(?:\s*\((?P<code>\d+)\))?\s*$",
     re.MULTILINE,
 )
+#: `Error` / `Error (NNNN)` at the start of a line. (#2322)
+_TEXT_ERROR_RE = re.compile(r"^Error\s*(?:\(\d+\))?\s*:", re.MULTILINE)
 
 
 def _parse_text(text: str) -> list[dict]:
@@ -232,7 +242,9 @@ def _parse_text(text: str) -> list[dict]:
         if not m or m.group("sev") == "Error":
             continue
         msg = m.group("msg") or ""
-        code = m.group("code") or ""
+        # The id may be attached either before the colon (`Warning (6328):`) or
+        # trailing the message (`… (6328)`). (#2322)
+        code = m.group("idcode") or m.group("code") or ""
         block = "\n".join(lines[i:i + 6])
         if not (code in _SMT_CODES or _SMT_PHRASE_RE.search(msg + "\n" + block)):
             continue
@@ -341,7 +353,10 @@ def _has_solc_error(text_or_json: str | dict) -> bool:
             for e in data["errors"]
         )
     text = text_or_json if isinstance(text_or_json, str) else ""
-    return bool(re.search(r"^Error:", text, re.MULTILINE))
+    # `Error (6275): Source "…" not found.` — the id sits between the severity
+    # and the colon, so an `^Error:` pattern never fired and the #1118 guard
+    # ("SMTChecker never ran → don't report proven") was bypassed. (#2322)
+    return bool(_TEXT_ERROR_RE.search(text))
 
 
 def proven_targets(
@@ -462,7 +477,13 @@ def _to_test_runs(findings: list[dict], proven: list[str], engine: str) -> list[
         runs.append({
             "method": "formal", "tool": "smtchecker", "target": engine.upper(),
             "property": t, "result": "pass", "counterexample": "",
-            "duration": "", "coverage": "", "notes": "no SMTChecker warning",
+            # Since #1817 a target is proven only when solc POSITIVELY reported
+            # it safe via `showProvedSafe` — `proven_targets` returns [] when
+            # `proved_safe is None`. The old note stated the absent-warning
+            # rationale #1817 removed, misleading anyone auditing the evidence
+            # trail. (#2343)
+            "duration": "", "coverage": "",
+            "notes": "solc reported this check safe (modelChecker.showProvedSafe)",
         })
     for f in findings:
         loc = f.get("file", "")
@@ -558,7 +579,20 @@ def run_smtchecker(
     result["violations"] = _to_violations(findings)
     result["provenProperties"] = _to_proven(proven, engine)
     result["testRuns"] = _to_test_runs(findings, proven, engine)
-    result["ok"] = not findings
+    # `ok = not findings` had no "at least one recognised verdict" requirement,
+    # unlike run_halmos (#1819) and run_certora (#1139): solc could run with the
+    # model checker enabled and emit neither a warning nor a `showProvedSafe`
+    # info line (older solc, unsupported option, every target skipped) and
+    # smtcheck would report `ok: true` having discharged nothing. (#2321)
+    recognised = bool(findings or proven)
+    result["ok"] = not findings and recognised
+    if not recognised and not result.get("skippedReason"):
+        result["skippedReason"] = (
+            "solc ran but emitted no SMTChecker verdicts (no warning and no "
+            "proved-safe diagnostic); nothing was discharged, so this is not a "
+            "clean result — enable modelChecker.showProvedSafe and confirm the "
+            "compiler ships an SMT solver"
+        )
     return result
 
 
@@ -579,4 +613,7 @@ def fold_into_test_results(existing: dict | None, result: dict) -> dict:
     proven = list(data.get("provenProperties") or [])
     proven.extend(result.get("provenProperties") or [])
     data["provenProperties"] = proven
-    return data
+    # Idempotent: folding the same run twice (halmos_check then
+    # formal_verify, or a re-run while tuning) must not duplicate a
+    # violation or a proven property. (#2254, #2295)
+    return dedupe_dynamic_results(data)

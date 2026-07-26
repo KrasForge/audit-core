@@ -69,11 +69,60 @@ _IS_MODULE_RE = re.compile(
     r"function\s+onInstall\b|function\s+onUninstall\b|function\s+isModuleType\b"
     r"|\bis\s+[^{]*\bI(?:Validator|Executor|Hook|Module|ExecutionModule"
     r"|ValidationModule)\b")
-# Plain state-variable declarations (fixed low slots).
+# Plain state-variable declarations (fixed low slots). Only meaningful at
+# contract-body top level — see `_blank_nested_blocks`. The indentation is
+# `[ \t]*`, not `\s*`: `\s` spans newlines, so the leading run walked over the
+# blank lines the blanking leaves behind and anchored the finding (and its
+# snippet) to one of those instead of the declaration's own line. (#2614)
 _STATE_VAR_RE = re.compile(
-    r"^\s*(?:mapping\s*\([^)]*\)|uint\d*|int\d*|address|bool|bytes\d*)\s+"
+    r"^[ \t]*(?:mapping\s*\([^)]*\)|uint\d*|int\d*|address|bool|bytes\d*)\s+"
     r"(?:public|private|internal|external\s+)?\s*\w+\s*(?:=|;)",
     re.MULTILINE)
+
+# Blocks whose contents are *not* storage: function / constructor / modifier /
+# receive / fallback bodies declare locals, and `struct` / `enum` blocks declare
+# members. `_STATE_VAR_RE` is `^\s*`-anchored under re.MULTILINE over the whole
+# file, so it matched those too and `unnamespaced-module-storage` fired on a
+# module that holds no storage at all — e.g. a stateless ERC-7579 validator
+# whose only `uint256 v;` / `address signer;` are members of a `struct Sig` and
+# whose `uint256 ok` is a local in `validateUserOp`. Blank these spans before
+# searching. (#2614)
+_NESTED_BLOCK_RE = re.compile(
+    r"\b(?:function\s+\w*|constructor|receive|fallback)\s*\("
+    r"|\bmodifier\s+\w+"
+    r"|\b(?:struct|enum)\s+\w+")
+
+
+def _blank_nested_blocks(text: str) -> str:
+    """Blank every non-storage brace block, preserving offsets.
+
+    Each `{ ... }` body of a function/constructor/modifier/struct/enum is
+    replaced character-for-character with spaces (newlines kept), so the result
+    has the same length as *text* and every `line_of` result stays correct —
+    what survives is the contract-body top level, where storage actually
+    lives. (#2614)
+    """
+    chars = list(text)
+    for m in _NESTED_BLOCK_RE.finditer(text):
+        brace = text.find("{", m.end())
+        semi = text.find(";", m.end())
+        if brace == -1 or (semi != -1 and semi < brace):
+            continue  # bodyless declaration (`function f() external;`)
+        depth, j = 0, brace
+        while j < len(text):
+            if text[j] == "{":
+                depth += 1
+            elif text[j] == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            j += 1
+        for k in range(brace, min(j + 1, len(text))):
+            if chars[k] != "\n":
+                chars[k] = " "
+    return "".join(chars)
+
+
 # Namespaced-storage markers that make a module's storage collision-safe. A bare
 # keccak256( is NOT one — role hashes and mapping keys compute keccaks without
 # namespacing storage — so require an ERC-7201-shaped marker. (#1069)
@@ -159,18 +208,21 @@ def find_modular_account_issues(
                     "validation — check the routed module is set and of the "
                     "validator type"))
 
-        # 4. module with unnamespaced (fixed-slot) storage.
-        if is_module and _STATE_VAR_RE.search(text) \
-                and not _NAMESPACED_RE.search(text):
-            m = _STATE_VAR_RE.search(text)
-            assert m is not None  # guarded by the search() in the if above
-            issues.append(ModularAccountIssue(
-                "unnamespaced-module-storage", path, _line_of(text, m.start()),
-                m.group(0).strip()[:80],
-                "module writes fixed (non-namespaced) storage slots; under "
-                "ERC-7579 a module shares the account's storage with sibling "
-                "modules, so unnamespaced slots collide — use ERC-7201 "
-                "namespaced storage"))
+        # 4. module with unnamespaced (fixed-slot) storage. Search the
+        # contract-body top level only: struct members and function locals are
+        # not storage and must not stand in for it. The namespace markers stay
+        # searched over the whole text — `.slot :=` lives inside an assembly
+        # block that the blanking removes. (#2614)
+        if is_module and not _NAMESPACED_RE.search(text):
+            m = _STATE_VAR_RE.search(_blank_nested_blocks(text))
+            if m:
+                issues.append(ModularAccountIssue(
+                    "unnamespaced-module-storage", path,
+                    _line_of(text, m.start()), m.group(0).strip()[:80],
+                    "module writes fixed (non-namespaced) storage slots; under "
+                    "ERC-7579 a module shares the account's storage with sibling "
+                    "modules, so unnamespaced slots collide — use ERC-7201 "
+                    "namespaced storage"))
     return issues
 
 

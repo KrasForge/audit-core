@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from audit_core.models import CoverageDashboard
+from audit_core.phases.p8_reporting import coverage_dashboard as cd
 from audit_core.phases.p8_reporting.coverage_dashboard import (
     _contract_key,
     build_coverage_dashboard,
@@ -254,3 +255,118 @@ def test_render_produces_matrix() -> None:
     assert "Vault" in md
     assert "Gaps" in md
     assert "Static" in md and "Monitored" in md
+
+
+# ── Phase 5 review: placeholder runs are not exercise (#2241) ────────────
+
+
+def test_carried_forward_placeholders_do_not_claim_coverage():
+    # `carry_forward_workspace` emits SuiteRuns with result "configured" /
+    # "generated" / "pending" precisely to preserve a PLAN that never executed,
+    # but the tier was decided from `method` alone — so with no fuzzer installed
+    # p8 told the client `Vault: fuzzed=True, invariantTested=True` for a
+    # campaign that never ran. (#2241)
+    contracts: dict = {}
+    cd._scan_tests({"testRuns": [
+        {"method": "invariant-fuzz", "tool": "echidna", "target": "Vault",
+         "result": "configured"},
+        {"method": "invariant-fuzz", "tool": "foundry-invariant", "target": "Vault",
+         "result": "generated"},
+        {"method": "invariant-fuzz", "tool": "triage", "target": "Vault",
+         "result": "pending"},
+    ]}, contracts)
+    assert contracts == {} or not contracts["Vault"].fuzzed
+
+
+def test_a_real_run_still_counts():
+    contracts: dict = {}
+    cd._scan_tests({"testRuns": [
+        {"method": "invariant-fuzz", "tool": "forge", "target": "Vault",
+         "result": "pass"},
+    ]}, contracts)
+    assert contracts["Vault"].fuzzed is True
+    assert contracts["Vault"].invariantTested is True
+
+
+def test_undecided_runs_do_not_count():
+    contracts: dict = {}
+    cd._scan_tests({"testRuns": [
+        {"method": "symbolic", "tool": "halmos", "target": "Vault",
+         "result": "inconclusive"},
+        {"method": "invariant-fuzz", "tool": "forge", "target": "Vault",
+         "result": "timeout"},
+    ]}, contracts)
+    assert contracts == {} or not contracts["Vault"].fuzzed
+
+
+# ── #2485: review lanes must key off fields a 4B producer really writes ──────
+
+
+def test_review_lane_fields_all_exist_on_review_workspace() -> None:
+    # The lane table scanned `accessControlMatrix`, a key no producer has ever
+    # written (ReviewWorkspace has no such field), so the access-control tag was
+    # unreachable dead wiring while real 4B output went unread. Every scanned
+    # field must be a genuine ReviewWorkspace key or its lane silently never
+    # appears in coverage.json. (#2485)
+    from dataclasses import fields as dc_fields
+
+    from audit_core.models import ReviewWorkspace
+
+    ws_fields = {f.name for f in dc_fields(ReviewWorkspace)}
+    for field_name, _key_field, _lane in cd._REVIEW_LANE_FIELDS:
+        assert field_name in ws_fields, field_name
+
+
+def test_fuzz_scaffolds_tag_the_review_lane() -> None:
+    # `fuzzScaffolds` is a key 4B.5 actually writes and FuzzScaffold carries a
+    # `contract`, but the dashboard never read it — a contract whose only p4
+    # output was a generated harness scaffold read as never reviewed. (#2485)
+    contracts: dict = {}
+    cd._scan_review({"fuzzScaffolds": [
+        {"contract": "Vault", "tool": "echidna", "scaffoldPath": "h/Vault.sol"},
+    ]}, contracts)
+    assert contracts["Vault"].manuallyReviewed is True
+    assert contracts["Vault"].reviewLanes == {"fuzz-scaffold"}
+    # A scaffold is not an executed run: the fuzz/invariant tiers stay off.
+    assert contracts["Vault"].fuzzed is False
+    assert contracts["Vault"].invariantTested is False
+
+
+def test_diff_targets_tag_known_contracts_from_modified_files() -> None:
+    # DiffTarget has no `file` key — the changed paths live in the list-valued
+    # `modifiedFiles` — so 4B.2's fork-diff loci contributed no coverage signal
+    # at all. (#2485)
+    dash = build_coverage_dashboard(
+        static_analysis=STATIC,
+        review_workspace={"diffTargets": [
+            {"reference": "lib/oz", "modifiedFiles": ["lib/oz/src/Vault.sol"]},
+        ]},
+    )
+    vault = {c.contract: c for c in dash.contracts}["Vault"]
+    assert "fork-diff" in vault.reviewLanes
+    assert vault.manuallyReviewed is True
+
+
+def test_diff_targets_do_not_seed_rows_for_out_of_scope_deps() -> None:
+    # A diff target's paths point into a vendored dependency: seeding a matrix
+    # row from one would invent an "uncovered contract" gap for code nobody was
+    # asked to audit, which costs the auditor exactly what a false alarm
+    # costs. (#2485)
+    dash = build_coverage_dashboard(
+        static_analysis=STATIC,
+        review_workspace={"diffTargets": [
+            {"reference": "lib/oz", "modifiedFiles": ["lib/oz/src/ERC20.sol", None]},
+        ]},
+    )
+    assert "ERC20" not in {c.contract for c in dash.contracts}
+    assert "ERC20" not in dash.uncovered
+
+
+def test_malformed_diff_targets_degrade() -> None:
+    # A null/non-list `modifiedFiles` (or a non-dict entry) must degrade, not
+    # raise — p8 assembles the report from whatever p4 managed to write. (#2485)
+    contracts: dict = {}
+    cd._scan_diff_targets(
+        {"diffTargets": ["oops", {"modifiedFiles": None}, {}]}, contracts,
+    )
+    assert contracts == {}

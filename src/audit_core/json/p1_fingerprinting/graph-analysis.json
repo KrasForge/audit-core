@@ -1,0 +1,78 @@
+{
+  "callGraph": {
+    "entryPoints": [],
+    "sinks": [],
+    "externalCalls": [],
+    "fanMetrics": [],
+    "cycles": [],
+    "reachability": [],
+    "crossContractChains": [],
+    "criticalPathDepth": 0,
+    "centralityScores": []
+  },
+  "inheritanceGraph": {
+    "diamondPatterns": [],
+    "overrideDepth": [],
+    "rootContracts": [],
+    "leafContracts": [],
+    "multiParent": []
+  },
+  "sequenceDiagrams": {
+    "interactionChains": [],
+    "callbackPatterns": []
+  },
+  "cfgFacts": [],
+  "dfgFacts": [],
+  "taintedValueFlows": [],
+  "crossReferences": {
+    "entryPointCoverage": {
+      "gaps": [],
+      "stale": [],
+      "covered": 0,
+      "total": 0
+    },
+    "externalCallTrust": [],
+    "valueCycles": [],
+    "unprotectedHighFanIn": [],
+    "diamondUpgradeRisks": [],
+    "contractReachability": [],
+    "summary": {
+      "entryPointGaps": 0,
+      "unknownExternals": 0,
+      "valueCycles": 0,
+      "unprotectedHighFanIn": 0,
+      "diamondUpgradeRisks": 0,
+      "unexpectedReachability": 0,
+      "totalCorrelations": 0,
+      "criticalCount": 0,
+      "highCount": 0,
+      "mediumCount": 0,
+      "lowCount": 0
+    }
+  },
+  "readOnlyReentrancy": [],
+  "hookInventory": [],
+  "traitAnalysis": {
+    "hierarchy": {
+      "supertraits": {},
+      "depth": {},
+      "roots": [],
+      "leaves": []
+    },
+    "authGraph": {
+      "entries": [],
+      "unprotectedStructs": []
+    },
+    "traitSurface": [],
+    "privilegeEscalation": [],
+    "interfaceCompleteness": [],
+    "crossContractTrust": [],
+    "upgradeTopology": [],
+    "notes": ""
+  },
+  "parsedGraphs": [],
+  "cfgHotspots": [],
+  "externalCallCycles": [],
+  "deadCodeHotspots": [],
+  "notes": ""
+}

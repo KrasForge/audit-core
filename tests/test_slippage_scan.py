@@ -539,3 +539,111 @@ class TestFieldValue:
     def test_stops_at_struct_close_brace(self):
         assert _field_value("vault.convertToAssets(shares)}", 0) == (
             "vault.convertToAssets(shares)")
+
+
+# -- scan_repo wiring (#2583) ------------------------------------------------
+# The `scan_repo` shell — the entire CLI/MCP entry path for this detector — had
+# every body statement missed by the full suite, so a regression in how the repo
+# is read (a changed gather_sources signature, a lost in-scope filter) would have
+# reached a real audit with the detector silently finding nothing. "Empty" would
+# have read as "clean". (#2583)
+
+
+def test_scan_repo_reads_repo_sources(tmp_path):
+    from audit_core.phases.p3_automated_triage.slippage_scan import scan_repo
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "Sample.sol").write_text(INLINE_GETAMOUNTSOUT)
+    findings = scan_repo(tmp_path)
+    assert findings, "scan_repo found nothing in a repo the pure core flags"
+    assert {f.detector for f in findings} == {
+        f.detector for f in scan_findings([("src/Sample.sol", INLINE_GETAMOUNTSOUT)])
+    }
+
+
+def test_scan_repo_on_an_empty_repo_is_quiet(tmp_path):
+    from audit_core.phases.p3_automated_triage.slippage_scan import scan_repo
+
+    (tmp_path / "src").mkdir()
+    assert scan_repo(tmp_path) == []
+
+
+def test_scan_repo_folds_into_static_analysis(tmp_path):
+    from audit_core.phases.p3_automated_triage.slippage_scan import scan_repo
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "Sample.sol").write_text(INLINE_GETAMOUNTSOUT)
+    data = fold_into_static_analysis(None, scan_repo(tmp_path))
+    assert data["runs"], "the scan_repo path must reach static-analysis.json"
+    assert data["runs"][-1]["findings"]
+
+
+# -- deterministic transitive resolution (#2633) ------------------------------
+# ``minOut`` reads two locals that both lead back to the same quoter read: one
+# branch needs more hops than the budget allows, the other reaches the spot read
+# with hops to spare. The resolver used to iterate the bound's identifiers in
+# hash order and mark every local a dead branch touched as visited, so the long
+# branch poisoned the short one — whether this sandwich-able swap was reported
+# depended on the process's string-hash seed. (#2633)
+BRANCHING_LOCAL_CHAIN = """
+contract Trader {
+    function go(uint256 amtIn, bytes memory path) external {
+        uint256 quoted = quoter.quoteExactInput(path);
+        uint256 mid = quoted;
+        uint256 bb = mid;
+        uint256 aa = bb;
+        uint256 zz = mid;
+        uint256 minOut = aa + zz;
+        router.swapExactTokensForTokens(amtIn, minOut, path, to, dl);
+    }
+}
+"""
+
+
+def test_branching_local_chain_is_flagged():
+    # A bound whose short resolution path reaches the quoter read must fire even
+    # when a longer path off the same bound exhausts the hop budget first. (#2633)
+    issues = find_slippage_issues([("t.sol", BRANCHING_LOCAL_CHAIN)])
+    assert len(issues) == 1, issues
+    assert issues[0].shape == "spoofable-slippage"
+
+
+def test_branching_local_chain_flags_under_every_hash_seed():
+    # Same source, different string-hash seeds: the detector must return the
+    # same verdict on every process. It used to alternate 1/0 across seeds, so a
+    # re-run of the same audit silently dropped the finding. (#2633)
+    import subprocess
+    import sys
+
+    script = (
+        "from audit_core.phases.p3_automated_triage.slippage_scan "
+        "import find_slippage_issues;"
+        f"print(len(find_slippage_issues([('t.sol', {BRANCHING_LOCAL_CHAIN!r})])))"
+    )
+    counts = set()
+    for seed in ("0", "1", "2", "3", "4", "5"):
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            env={"PYTHONHASHSEED": seed, "PATH": "/usr/bin:/bin"},
+        )
+        counts.add(proc.stdout.strip())
+    assert counts == {"1"}, counts
+
+
+def test_seen_memo_reexplores_a_local_reached_with_more_budget():
+    # The visit memo is depth-aware: a local first explored by a nearly-exhausted
+    # branch (depth 3) must be walked again when a shorter path reaches it
+    # (depth 2), otherwise the dead branch hides the spot read. At an equal or
+    # shallower recorded depth it still short-circuits. (#2633)
+    from audit_core.phases.p3_automated_triage._solparse import strip_noncode
+    from audit_core.phases.p3_automated_triage.slippage_scan import (
+        _local_func_bodies,
+        _rhs_is_spot,
+    )
+
+    text = strip_noncode(BRANCHING_LOCAL_CHAIN)
+    funcs = _local_func_bodies(text)
+    assert _rhs_is_spot("mid", text, 0, len(text), funcs, 2, {"mid": 3})
+    assert not _rhs_is_spot("mid", text, 0, len(text), funcs, 2, {"mid": 2})

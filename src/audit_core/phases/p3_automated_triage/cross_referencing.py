@@ -12,6 +12,7 @@ leads when a cross-reference matches.
 from __future__ import annotations
 
 import re
+from dataclasses import replace
 from pathlib import Path
 
 from audit_core.models import (
@@ -374,12 +375,29 @@ def match_critical_function(
     return False
 
 
+def _file_entry_path(entry: object) -> str:
+    """The file path of a file-list entry, or ``""`` for an unusable one.
+
+    ``zeroCoverage`` and ``valueCustody.direct`` entries may be plain paths or
+    ``{"file": ...}`` dicts — the sibling ``triage_workflow._is_zero_coverage``
+    was hardened for the dict shape in #1846; this module did a raw ``in``
+    membership test and raised ``TypeError``, aborting the whole 3.2.2 pass.
+    (#2607, #2705)
+    """
+    if isinstance(entry, dict):
+        entry = entry.get("file", "")
+    return entry if isinstance(entry, str) else ""
+
+
 def is_zero_coverage(
     file: str,
     zero_coverage_files: list[str],
 ) -> bool:
     """Return True if the file is in a zero-coverage area."""
-    for zc in zero_coverage_files:
+    for entry in zero_coverage_files:
+        zc = _file_entry_path(entry)
+        if not zc:
+            continue
         if zc in file or file in zc:
             return True
     return False
@@ -490,9 +508,12 @@ def match_invariant(
         for inv in (invariants.get(category) or []):
             inv_desc = (inv.get("description") or "").lower()
             related = inv.get("related") or []
-            # Match by related keywords
+            # Match by related keywords.  Whole-word, like the sibling
+            # ``find_invariants_threatened_by_triage``: a raw substring test with
+            # no length floor let a one-character ``related`` entry match every
+            # finding and auto-promote it. (#1048, #2608)
             for rel in related:
-                if rel and str(rel).lower() in combined:
+                if rel and _word_in(str(rel), combined):
                     return inv.get("description") or ""
             # Match by description tokens
             tokens = [t for t in inv_desc.split() if len(t) > 4]
@@ -624,9 +645,12 @@ def match_recon_exploit(
         # is too weak to auto-confirm a lead, so require every token of a
         # multi-word category to hit; a single-word category (its one token
         # being the whole category) is already a full-category match. (#1049)
+        # ``min_hits`` is the full token count, as the comment above states — a
+        # ``2 if len(cat_tokens) >= 2 else 1`` floor accepted 2-of-N for a
+        # 3+-token category, contradicting it. (#2763)
         cat_tokens = [t for t in category.split() if len(t) > 3]
         hits = sum(1 for t in cat_tokens if t in combined)
-        min_hits = 2 if len(cat_tokens) >= 2 else 1
+        min_hits = len(cat_tokens)
         if cat_tokens and hits >= min_hits:
             return f"matches historical exploit on {protocol} ({category})"
         # Also check relevance field
@@ -909,15 +933,14 @@ def run_cross_referencing(
             reason = reason + "; " + "; ".join(new_parts) if reason else "; ".join(new_parts)
 
         cluster = c.matchesRiskCluster or xref.risk_cluster
-        enriched_confirmed.append(ConfirmedLead(
-            detector=c.detector,
-            file=c.file,
-            line=c.line,
+        # ``replace`` rather than a field-by-field rebuild: the explicit form
+        # silently dropped ``llmReasoning`` and ``tool`` — data 3.2.1 writes and
+        # 3.2.3 reads — and would drop any field added later. (#2755)
+        enriched_confirmed.append(replace(
+            c,
             matchesRiskCluster=cluster,
             reason=reason,
             confidence=max(c.confidence, xref.confidence_score()),
-            category=c.category,
-            correlationGroup=c.correlationGroup,
         ))
 
     # ── build unguarded-write file set from printers ──────────────────
@@ -946,6 +969,9 @@ def run_cross_referencing(
                 file=s.file,
                 line=s.line,
                 dismissalReason=dismiss_reason,
+                # Carried, not dropped: 3.2.3 reads the reasoning 3.2.1
+                # attached to the item. (#2755)
+                llmReasoning=s.llmReasoning,
             ))
             continue
 
@@ -1007,6 +1033,12 @@ def run_cross_referencing(
                 confidence=max(s.confidence, xref.confidence_score()),
                 category=s.category,
                 correlationGroup=s.correlationGroup,
+                # Promotion changes the item's *class*, not its provenance: the
+                # reasoning and reporting tool 3.2.1 recorded must survive it,
+                # or 3.2.3's independent-corroboration check loses its input.
+                # (#1051, #2755)
+                llmReasoning=s.llmReasoning,
+                tool=s.tool,
             ))
             promoted_count += 1
         else:
@@ -1014,16 +1046,14 @@ def run_cross_referencing(
             reason = s.reason
             if xref.in_zero_coverage and "zero-coverage" not in reason:
                 reason += " — in zero-coverage area"
-            remaining_suspicious.append(SuspiciousItem(
-                detector=s.detector,
-                file=s.file,
-                line=s.line,
+            # ``replace`` rather than a field-by-field rebuild, so ``llmReasoning``
+            # / ``tool`` (and any field added later) survive. (#2755)
+            remaining_suspicious.append(replace(
+                s,
                 reason=reason,
                 # Preserve the upstream confidence; a suspicious item matching
                 # no cross-ref must not silently drop to 0.0. (#1042)
                 confidence=max(s.confidence, xref.confidence_score()),
-                category=s.category,
-                correlationGroup=s.correlationGroup,
             ))
 
     _log(
@@ -1050,15 +1080,20 @@ def run_cross_referencing(
         tracked_files.add(c.file)
     for s in remaining_suspicious:
         tracked_files.add(s.file)
-    for e in existing_extra:
-        f = e.get("file", e if isinstance(e, str) else "")
-        if f:
-            tracked_files.add(f)
+    # ``e.get(...)`` is evaluated on ``e`` before the default expression is even
+    # considered, so the old ``e.get("file", e if isinstance(e, str) else "")``
+    # raised AttributeError on a bare-string entry instead of taking its
+    # ``isinstance`` branch — the branch was unreachable. Dispatch on the shape
+    # first. (#2756)
+    normalised_extra: list[ExtraReviewTarget] = [
+        _reconstruct_extra_target(e) for e in existing_extra
+    ]
+    for target in normalised_extra:
+        if target.file:
+            tracked_files.add(target.file)
     tracked_stems: set[str] = {_basename_stem(f) for f in tracked_files if f}
 
-    extra_review: list[ExtraReviewTarget] = [
-        ExtraReviewTarget(**e) for e in existing_extra
-    ]
+    extra_review: list[ExtraReviewTarget] = list(normalised_extra)
     # Newly-added top-risk targets dedup against each other by *full path*, not
     # stem: two distinct source units that merely share a basename
     # (``core/Vault.sol`` vs ``periphery/Vault.sol``) must both survive. Folding
@@ -1118,6 +1153,27 @@ def run_cross_referencing(
 
 # ── internal helpers ───────────────────────────────────────────────────────
 
+_EXTRA_TARGET_FIELDS = ("file", "function", "reason")
+
+
+def _reconstruct_extra_target(e: object) -> ExtraReviewTarget:
+    """Rebuild an ``ExtraReviewTarget`` from a dict *or* a bare path string.
+
+    ``extraReviewTargets`` entries in the wild are sometimes plain paths.
+    ``ExtraReviewTarget(**e)`` raised on those (and on a dict carrying an
+    unknown key), so normalise the shape and keep only known fields. (#2756)
+    """
+    if isinstance(e, str):
+        return ExtraReviewTarget(file=e)
+    if isinstance(e, ExtraReviewTarget):
+        return e
+    if isinstance(e, dict):
+        return ExtraReviewTarget(**{
+            k: e[k] for k in _EXTRA_TARGET_FIELDS if isinstance(e.get(k), str)
+        })
+    return ExtraReviewTarget()
+
+
 def _reconstruct_dismissed(d: dict):
     """Rebuild a DismissedItem from a dict (carry forward)."""
     return DismissedItem(
@@ -1125,6 +1181,9 @@ def _reconstruct_dismissed(d: dict):
         file=d.get("file", ""),
         line=d.get("line", 0),
         dismissalReason=d.get("dismissalReason", ""),
+        # Carried forward means *all* of it — dropping ``llmReasoning`` here
+        # wiped the reasoning 3.2.1 wrote on every round-trip. (#2755)
+        llmReasoning=d.get("llmReasoning", ""),
     )
 
 
@@ -1177,15 +1236,20 @@ def cross_ref_custody_with_triage(value_flow: dict, triage: dict) -> list[dict]:
             "findings": [{"detector": str, "line": int, "reason": str}, ...]
         }
     """
-    custody_files: list[str] = (
-        value_flow.get("valueCustody", {}).get("direct", [])
-    )
-    confirmed: list[dict] = triage.get("confirmedLeads", [])
+    # A null ``valueCustody`` / ``direct`` / ``confirmedLeads`` slips past the
+    # ``.get(k, default)`` defaults, and ``direct`` entries are sometimes
+    # ``{"file": ...}`` dicts rather than paths — coerce every level so a
+    # degraded value-flow yields ``[]`` instead of raising. (#1847, #2705)
+    custody_raw = (value_flow.get("valueCustody") or {}).get("direct") or []
+    custody_files: list[str] = [
+        p for p in (_file_entry_path(e) for e in custody_raw) if p
+    ]
+    confirmed: list[dict] = triage.get("confirmedLeads") or []
 
     # Build index: file → list[finding]
     file_to_findings: dict[str, list[dict]] = {}
     for lead in confirmed:
-        f = lead.get("file", "")
+        f = lead.get("file") or ""
         if f:
             file_to_findings.setdefault(f, []).append({
                 "detector": lead.get("detector", ""),
@@ -1435,7 +1499,11 @@ def synthesize_review_priority_queue(
         if f and not _is_mock_or_test_file(f):
             file_index.setdefault(_basename_stem(f), []).append(lead)
 
-    zero_cov_stems: set[str] = {_basename_stem(f) for f in zero_cov}
+    # Dict-shaped ``zeroCoverage`` entries reach here too — normalise before
+    # taking the stem, or ``_basename_stem`` raises on the dict. (#2607)
+    zero_cov_stems: set[str] = {
+        _basename_stem(p) for p in (_file_entry_path(f) for f in zero_cov) if p
+    }
 
     # High-confidence KEX keyword sets
     high_kex: list[set[str]] = []
@@ -1539,7 +1607,10 @@ def find_unvalidated_hypotheses(
 
     results: list[dict] = []
     for hypo in hypotheses:
-        cluster = hypo.get("riskCluster", "").strip()
+        # A JSON-null ``riskCluster`` defeats the ``.get(k, default)`` default
+        # exactly as the confirmedLeads/dismissed nulls above do — the #1847
+        # coercion stopped one line short of it. (#2758)
+        cluster = (hypo.get("riskCluster") or "").strip()
         cluster_lower = cluster.lower()
         # Consider validated if cluster name appears anywhere in covered text
         if cluster_lower and cluster_lower not in covered_clusters:
@@ -1655,10 +1726,12 @@ def build_audit_synopsis(
 
     # Cluster coverage
     clusters: list[dict] = threat_model.get("riskClusters", [])
+    # ``or ""`` — a null ``matchesRiskCluster`` slips past ``.get(k, default)``
+    # and raises on ``.strip()``. (#2758)
     covered_cluster_names: set[str] = {
-        lead.get("matchesRiskCluster", "").strip()
+        (lead.get("matchesRiskCluster") or "").strip()
         for lead in confirmed
-        if lead.get("matchesRiskCluster", "").strip()
+        if (lead.get("matchesRiskCluster") or "").strip()
     }
     cluster_coverage: dict[str, bool] = {
         c.get("name", ""): c.get("name", "") in covered_cluster_names

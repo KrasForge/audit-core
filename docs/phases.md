@@ -35,8 +35,8 @@ complete tool/artifact set, subagent team, and gotchas:
 [p10 Monitoring](phases/p10-monitoring.md).
 
 The framework makes **no LLM API calls** — the agent (you) is the reasoning layer that
-sequences the tools and interprets the artifacts. The surface is large: **212 MCP tools**
-and **217 core CLI subcommands** (350 with the 11 non-EVM packs), including **58
+sequences the tools and interprets the artifacts. The surface is large: **219 MCP tools**
+and **218 core CLI subcommands** (371 with the 11 non-EVM packs), including **66
 source-level `*_scan` detectors**. Don't enumerate it — pick by phase.
 
 ## Reading conventions
@@ -49,7 +49,7 @@ source-level `*_scan` detectors**. Don't enumerate it — pick by phase.
   phase you're in. The `core` group (control + cross-phase utilities) is always on;
   nothing is ever removed, a hidden tool is one `set_phase` away. `list_tool_groups`
   shows the groups; you can also start pre-gated with `--phase p3` /
-  `AUDIT_CORE_MCP_PHASES=p3`. **p3 is the one fat phase** — its 58 `*_scan` producers are
+  `AUDIT_CORE_MCP_PHASES=p3`. **p3 is the one fat phase** — its 66 `*_scan` producers are
   split into `p3-scan:{core,erc,aa,crypto}` sub-groups you opt into only for a targeted
   single-scanner re-run; `scan_all` stays visible in plain `p3`. The gating flags, the
 terse-return env vars, and the `.mcp.json` knobs are catalogued in
@@ -163,6 +163,7 @@ Orient the audit here before anyone reads a contract top-to-bottom.
 | Coverage / viz | `forge_coverage`, `hardhat_coverage`, `source_level_arch_viz`, `storage_layout_viz`, `storage_layout_diff`, `bytecode_arch_viz`, `graph_analysis` |
 | Compliance / composability | `erc_compliance`, and the composability suite — `return_value_assumptions`, `token_compatibility_matrix`, `read_only_reentrancy`, `permit2_scan`, `integration_packs_scan`, `composability_scan` |
 | Lineage | `fork_delta`, `zk_provenance` |
+| Negative space | `value_flow_completeness` — sinks with no drain, locks never cleared: the missing-mechanism class |
 
 **Route detectors by what `surface_scan` finds** — access/privilege → `control_plane_scan`;
 value-moving → `value_flow_scan` / `token_compatibility_matrix` / `read_only_reentrancy` /
@@ -173,7 +174,8 @@ value-moving → `value_flow_scan` / `token_compatibility_matrix` / `read_only_r
 **Consumes:** `p0_scoping/*.json`.
 **Produces:** `fingerprint.json`, `actors.json`, `value-flow.json`, `attack-surface.json`,
 `graph-analysis.json`, `visualizations.json`, `erc-compliance.json`, `fork-delta.json`,
-`skeleton.json` (+ `skeleton.md`), and the composability outputs. See [artifacts](artifacts.md)
+`recon.json`, `value-flow-completeness.json`, `skeleton.json` (+ `skeleton.md`), and the
+composability outputs. See [artifacts](artifacts.md)
 for the schema of every file this phase reads and writes.
 
 **Subagents.** `fingerprint-analyst` fans out (parallel) to `value-flow-analyst`
@@ -246,7 +248,7 @@ p7 can dispute bounty claims later.
 
 ## p3 — Automated triage · `p3_automated_triage/`
 
-**Purpose.** Run the wrapped static analyzers + the **58 source-level `*_scan`
+**Purpose.** Run the wrapped static analyzers + the **66 source-level `*_scan`
 detectors**, fold everything into `static-analysis.json`, then dedup / cross-reference /
 FP-classify into a risk-ordered manual-review queue.
 
@@ -261,7 +263,7 @@ FP-classify into a risk-ordered manual-review queue.
 | `coverage_analysis` | Test-coverage gaps over the in-scope surface → `coverage-analysis.json` |
 | `triage_workflow` | Dedup, cluster, FP-classify → `triage.json` (+ `triage-summary.md`) |
 | Individual scanners | `oracle_scan`, `access_scan`, `arithmetic_scan`, `proxy_scan`, `mev_scan`, `bridge_scan`, `governance_scan`, … — opt in via `set_phase("p3-scan:<domain>")` for a targeted re-run |
-| Standalone (not in `scan_all`) | `code_hygiene_scan`, `process_defect_scan`, `vyper_scan`, `pause_coverage_scan` — opt-in passes kept out of the curated aggregate so it stays zero-FP |
+| Standalone (not in `scan_all`) | `code_hygiene_scan`, `process_defect_scan`, `vyper_scan`, `pause_coverage_scan`, `spec_conformance_scan`, `taint_scan` — opt-in passes kept out of the curated aggregate so it stays zero-FP |
 
 **Consumes:** `p1_fingerprinting/*.json`, `p2_threat_modeling/*.json`.
 **Produces:** `static-analysis.json`, `triage.json` (+ `triage-summary.md`),
@@ -299,6 +301,7 @@ hand, hunt business-logic and composition bugs, and record findings with evidenc
 |---|---|
 | `review_prep` | Transfer sites, auth surface, dependency CVEs, upgrade-safety & gas checks → `review-prep.json` |
 | `review_workspace` | Accounting equations, cross-contract accounting, MEV surface, fuzz scaffolds → `review-workspace.json` |
+| `surface_sweep` | Every downstream consequence per attacker-controlled/privileged entrypoint — the enumerate-them-all completeness map → `surface-sweep.json` |
 | `business_logic_review` · `lifecycle_review` · `async_composition` | Per-lane checklists, invariants to verify, and the specific loci to inspect |
 | `add_finding` · `add_suspicious_site` · `promote_to_exploit_candidate` · `add_untested_invariant` | The finding recorders — nothing lives only in your head |
 | `prepare_finding_proposals` / `apply_finding_proposals` | The propose→apply bridge for finding write-ups |
@@ -306,16 +309,18 @@ hand, hunt business-logic and composition bugs, and record findings with evidenc
 **Consumes:** the review lanes from `p2_threat_modeling/threat-model.json` (built by
 `review_planning`), the triaged queue from `p3_automated_triage/triage.json`,
 `p1_fingerprinting/skeleton.md`, and the actual source at the cited loci.
-**Produces:** `review-prep.json`, `review-workspace.json`, `findings.json`,
-`suspicious-sites.json`, `exploit-candidates.json`, `untested-invariants.json`. See
-[artifacts](artifacts.md) for the schema of every file this phase reads and writes.
+**Produces:** `review-prep.json`, `review-workspace.json`, `surface-sweep.json`,
+`business-logic-review.json`, `lifecycle-review.json`, `async-composition.json`,
+`findings.json`, `suspicious-sites.json`, `exploit-candidates.json`,
+`untested-invariants.json`. See [artifacts](artifacts.md) for the schema of every
+file this phase reads and writes.
 
-**Subagents (review lanes).** `manual-reviewer` fans out **in parallel** to eight lane
+**Subagents (review lanes).** `manual-reviewer` fans out **in parallel** to nine lane
 specialists, then dedups and consolidates: `access-control-reviewer`,
 `accounting-reviewer`, `oracle-pricing-reviewer`, `reentrancy-composition-reviewer`,
 `upgradeability-reviewer`, `cross-chain-reviewer`, `mev-ordering-reviewer`,
-`business-logic-reviewer`. See [subagents](subagents.md) for each lane's brief and
-least-privilege tool scope.
+`business-logic-reviewer`, `spec-conformance-reviewer`. See
+[subagents](subagents.md) for each lane's brief and least-privilege tool scope.
 
 **Tools.** The table above names the load-bearing tools; the phase's full MCP/CLI surface
 is catalogued in the [MCP reference](mcp-reference.md) and [CLI reference](cli-reference.md).

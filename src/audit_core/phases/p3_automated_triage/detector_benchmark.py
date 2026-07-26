@@ -99,7 +99,7 @@ def _f1(precision: float, recall: float) -> float:
 
 def run_benchmark(cases: list[BenchmarkCase] | None = None) -> BenchmarkResult:
     """Score every detector shape over the corpus."""
-    corpus = cases if cases is not None else CORPUS
+    corpus = cases if cases is not None else _load_corpus()
     # ``detected`` is keyed by case name; duplicate names would silently collide
     # (a later case would overwrite an earlier one's detections and both would
     # then be scored against the survivor). Reject them loudly instead.
@@ -194,8 +194,37 @@ def format_report(result: BenchmarkResult) -> str:
 # listed in ``expected``. Positive cases guard recall (a detector regression
 # turns one into a miss); near-miss negative cases guard precision (an
 # over-firing regression turns one into an unexpected detection).
+#
+# The corpus lives in ``_benchmark_corpus``, which imports ``BenchmarkCase`` from
+# here. Importing it back at module scope closed that loop, so whichever module
+# was imported *first* decided whether the pair loaded at all: importing
+# ``_benchmark_corpus`` directly re-entered this module, hit the bottom import
+# against a half-built corpus module and raised ImportError. Resolve the corpus
+# lazily instead, so nothing here imports ``_benchmark_corpus`` at import time
+# and either module is independently importable. (#2777)
 
-from audit_core.phases.p3_automated_triage._benchmark_corpus import CORPUS  # noqa: E402
+
+# Annotation only: it declares the type of the lazily served ``CORPUS`` for
+# static checkers without binding a module attribute, so ``__getattr__`` below
+# still runs on first access.
+CORPUS: list[BenchmarkCase]
+
+
+def _load_corpus() -> list[BenchmarkCase]:
+    """The seed corpus, imported on use so the two modules stay acyclic."""
+    from audit_core.phases.p3_automated_triage._benchmark_corpus import CORPUS
+
+    return CORPUS
+
+
+def __getattr__(name: str) -> object:
+    # ``CORPUS`` stays a public attribute of this module (it is in ``__all__``
+    # and callers import it from here); PEP 562 lets it resolve on first access
+    # rather than at import time. (#2777)
+    if name == "CORPUS":
+        return _load_corpus()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 __all__ = [
     "BenchmarkCase", "BenchmarkResult", "ShapeMetric", "CORPUS",

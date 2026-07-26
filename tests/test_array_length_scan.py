@@ -205,3 +205,139 @@ class TestFold:
             base, scan_findings([("a.sol", GOV_EXECUTE)]))
         assert sum(
             1 for r in merged["runs"] if r["tool"] == "array-length-scan") == 2
+
+
+# -- scan_repo wiring (#2583) ------------------------------------------------
+# The `scan_repo` shell — the entire CLI/MCP entry path for this detector — had
+# every body statement missed by the full suite, so a regression in how the repo
+# is read (a changed gather_sources signature, a lost in-scope filter) would have
+# reached a real audit with the detector silently finding nothing. "Empty" would
+# have read as "clean". (#2583)
+
+
+def test_scan_repo_reads_repo_sources(tmp_path):
+    from audit_core.phases.p3_automated_triage.array_length_scan import scan_repo
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "Sample.sol").write_text(AIRDROP)
+    findings = scan_repo(tmp_path)
+    assert findings, "scan_repo found nothing in a repo the pure core flags"
+    assert {f.detector for f in findings} == {
+        f.detector for f in scan_findings([("src/Sample.sol", AIRDROP)])
+    }
+
+
+def test_scan_repo_on_an_empty_repo_is_quiet(tmp_path):
+    from audit_core.phases.p3_automated_triage.array_length_scan import scan_repo
+
+    (tmp_path / "src").mkdir()
+    assert scan_repo(tmp_path) == []
+
+
+def test_scan_repo_folds_into_static_analysis(tmp_path):
+    from audit_core.phases.p3_automated_triage.array_length_scan import scan_repo
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "Sample.sol").write_text(AIRDROP)
+    data = fold_into_static_analysis(None, scan_repo(tmp_path))
+    assert data["runs"], "the scan_repo path must reach static-analysis.json"
+    assert data["runs"][-1]["findings"]
+
+
+# -- the guard must tie the co-indexed arrays together (#2678) ----------------
+# The old `_LENGTH_CHECK_RE` matched *any* `.length ==` / `.length !=` and vetoed
+# the whole function on it, so an unrelated bound on one array silenced the pass.
+
+
+def test_non_empty_guard_does_not_silence_the_pass():
+    # `if (to.length == 0) revert EmptyArray();` says nothing about `amt`, yet it
+    # matched the old one-sided `.length ==` pattern and silenced the detector on
+    # a textbook unguarded airdrop — a missed bug on a real batch entry point.
+    # (#2678)
+    src = """
+contract Air {
+    IERC20 token;
+    error EmptyArray();
+    function airdrop(address[] calldata to, uint256[] calldata amt) external {
+        if (to.length == 0) revert EmptyArray();
+        for (uint256 i; i < to.length; ++i) {
+            token.transfer(to[i], amt[i]);
+        }
+    }
+}
+"""
+    assert _shapes(src) == {"mismatched-array-length"}
+
+
+def test_batch_size_bound_on_one_array_does_not_silence_the_pass():
+    # A max-batch bound (`amt.length == MAX_BATCH`) constrains one array only; the
+    # other is still free to be a different length. (#2678)
+    src = """
+contract Air {
+    IERC20 token;
+    uint256 constant MAX_BATCH = 100;
+    function airdrop(address[] calldata to, uint256[] calldata amt) external {
+        require(amt.length == MAX_BATCH, "too big");
+        for (uint256 i; i < to.length; ++i) {
+            token.transfer(to[i], amt[i]);
+        }
+    }
+}
+"""
+    assert _shapes(src) == {"mismatched-array-length"}
+
+
+def test_third_co_indexed_array_left_out_of_the_check_is_flagged():
+    # `require(a.length == b.length)` leaves `c` — co-indexed by the same `i` —
+    # unchecked. The old whole-function veto dropped the function on the first
+    # length check it saw, hiding the array the guard forgot. (#2678)
+    src = """
+contract Gov {
+    function exec(address[] calldata a, uint256[] calldata b, bytes[] calldata c) external {
+        require(a.length == b.length, "len");
+        for (uint256 i; i < a.length; ++i) {
+            (bool ok, ) = a[i].call{value: b[i]}(c[i]);
+            require(ok);
+        }
+    }
+}
+"""
+    issue = find_array_length_issues([("T.sol", src)])[0]
+    # the suggested check must name a pair the guard actually leaves untied
+    assert "a.length == c.length" in issue.rationale
+
+
+def test_transitive_length_check_stays_silent():
+    # `a.length == b.length && b.length == c.length` ties all three; resolving the
+    # guard pair-by-pair must not invent a finding for the (a, c) pair. (#2678)
+    src = """
+contract Gov {
+    function exec(address[] calldata a, uint256[] calldata b, bytes[] calldata c) external {
+        require(a.length == b.length && b.length == c.length, "len");
+        for (uint256 i; i < a.length; ++i) {
+            (bool ok, ) = a[i].call{value: b[i]}(c[i]);
+            require(ok);
+        }
+    }
+}
+"""
+    assert find_array_length_issues([("T.sol", src)]) == []
+
+
+def test_shared_length_bound_stays_silent():
+    # Both arrays pinned to the same bound (`n`, in either operand order) are as
+    # tied as `a.length == b.length` — withhold rather than emit a false alarm.
+    # (#2678)
+    src = """
+contract Gov {
+    function exec(address[] calldata a, uint256[] calldata b, uint256 n) external {
+        require(a.length == n, "a");
+        require(n == b.length, "b");
+        for (uint256 i; i < n; ++i) {
+            _go(a[i], b[i]);
+        }
+    }
+    function _go(address, uint256) internal {}
+}
+"""
+    assert find_array_length_issues([("T.sol", src)]) == []

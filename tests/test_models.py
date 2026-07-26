@@ -4,9 +4,18 @@ from __future__ import annotations
 
 import dataclasses
 import inspect
+import json
+from pathlib import Path
 
 import audit_core.models as models
-from audit_core.models import LineageEvent, RunProvenance, ToolRun, _Artefact
+from audit_core.models import (
+    LineageEvent,
+    Provenance,
+    RunProvenance,
+    ScopeArtefact,
+    ToolRun,
+    _Artefact,
+)
 
 
 def _artefact_dataclasses() -> list[type]:
@@ -58,3 +67,54 @@ def test_lineage_event_keeps_custom_to_dict() -> None:
     assert out["from"] == "high"
     assert out["to"] == "low"
     assert "fromState" not in out
+
+
+# ── scope.json degradation provenance (#2985) ──────────────────────────────
+
+
+def _scope_template() -> dict:
+    root = Path(models.__file__).resolve().parent / "json" / "p0_scoping"
+    return json.loads((root / "scope.json").read_text())
+
+
+def test_scope_artefact_carries_degradation_triple() -> None:
+    # scope.json had no way to say "git never ran". A recon on a tarball
+    # checkout (no `.git`), or with `skip_tools=True`, emitted an artefact
+    # byte-identical to one where git ran and the client had pinned no commit —
+    # so the readiness gate, the sign-off record and the report header all read
+    # UNKNOWN as "nothing to pin". The artefact must be able to say it is
+    # degraded, mirroring what Provenance already does. (#2985)
+    d = ScopeArtefact().to_dict()
+    assert d["degraded"] is False
+    assert d["completeness"] == 1.0
+    assert d["notes"] == ""
+
+    degraded = ScopeArtefact(
+        degraded=True,
+        completeness=0.5,
+        notes="no .git directory — git metadata not collected",
+    ).to_dict()
+    assert degraded["degraded"] is True
+    assert degraded["completeness"] == 0.5
+    assert "no .git" in degraded["notes"]
+
+
+def test_scope_degradation_defaults_match_provenance() -> None:
+    # The triple is the cross-phase "empty ≠ clean" idiom; a scope artefact that
+    # defaulted to `degraded=True` or `completeness=0.0` would make every clean
+    # recon read as unusable, so the defaults must be the same safe pair
+    # Provenance ships. (#2985)
+    scope = ScopeArtefact().to_dict()
+    prov = Provenance().to_dict()
+    for key in ("degraded", "completeness", "notes"):
+        assert scope[key] == prov[key], key
+
+
+def test_scope_template_declares_the_degradation_triple() -> None:
+    # The shipped scope.json template is what `validate`/`doctor` contract-check
+    # and what a hand-written scope.json is copied from; if it omits the triple
+    # the field exists in the dataclass but never reaches an auditor. (#2985)
+    tmpl = _scope_template()
+    assert tmpl["degraded"] is False
+    assert tmpl["completeness"] == 1.0
+    assert tmpl["notes"] == ""

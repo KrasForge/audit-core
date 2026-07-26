@@ -28,6 +28,13 @@ from audit_core.phases.p3_automated_triage.scan_all import (
 from tests.evm_clean import CLEAN
 from tests.test_evm_corpus_recall import CASES, exercised_shapes
 
+# Every registered scan_all pass lands in exactly one of the three buckets
+# below, and test_every_registered_pass_is_classified asserts that partition
+# holds. Before #2585 only REQUIRED and UNEXERCISED existed and nothing checked
+# them against registered_tools(), so 26 of the 60 passes sat outside *both*
+# guards: a new _PASSES row joined the pipeline with neither a coverage claim nor
+# a recorded reason for not having one.
+
 # The curated high-value passes the clean corpus must positively EXERCISE: for
 # each, the recall table (tests/test_evm_corpus_recall.py) carries a case whose
 # guard, when mutated away, re-arms the pass -- proof the corpus traverses that
@@ -41,7 +48,7 @@ REQUIRED: frozenset[str] = frozenset({
     "validation-scan", "storage-scan", "emergency-scan", "governance-scan",
     "nft-scan", "ethvalue-scan", "balance-scan", "restaking-scan",
     "async-vault-scan", "rounding-scan", "account-compat-scan",
-    "slippage-scan", "vrf-scan",
+    "slippage-scan", "vrf-scan", "pragma-scan",
 })
 
 # Passes intentionally left UNEXERCISED: their only trigger is a contrived
@@ -52,6 +59,46 @@ REQUIRED: frozenset[str] = frozenset({
 #   * unicode-scan   -- bidirectional-control / invisible Unicode code points
 #   * identifier-scan -- Latin/Cyrillic homoglyphs and shadowing warnings
 UNEXERCISED: frozenset[str] = frozenset({"unicode-scan", "identifier-scan"})
+
+# Passes the corpus does not yet positively exercise, each with the reason why.
+# Unlike UNEXERCISED these are *not* a deliberate permanent exception -- they are
+# a declared backlog. They still run over every clean contract, so they remain
+# inside the zero-false-positive floor, and they keep full recall via their own
+# detector-benchmark seeds; what is missing is a recall case proving the corpus
+# traverses their risky-but-guarded safe path. Promote an entry to REQUIRED by
+# adding the guarded shape to tests/evm_clean.py plus its RecallCase (#2585).
+UNCOVERED: dict[str, str] = {
+    # Shapes the clean corpus does not model at all yet.
+    "aa-ext-scan": "no batched-approval / spend-limit account extension",
+    "account-sig-scan": "no ERC-6492 / ERC-7739 wrapped-signature validator",
+    "attested-settlement-scan": "no Merkle-distributor / attested reward claim",
+    "callback-auth-scan": "no flash-loan or DEX-pool callback receiver",
+    "checkpoint-scan": "the governor reads snapshots; it writes no checkpoints",
+    "codeless-call-scan": "no extcodesize / code.length guard before a call",
+    "erc2771-scan": "no trusted-forwarder / _msgSender() context",
+    "erc3009-scan": "no transferWithAuthorization implementation",
+    "fiat-shamir-scan": "no ZK verifier or Fiat-Shamir transcript",
+    "permit-scan": "no EIP-2612 or Permit2 permit path",
+    "safe-module-scan": "no Safe module or transaction guard",
+    "selfdestruct-scan": "no SELFDESTRUCT path; EIP-6780 makes one unidiomatic",
+    "tba-scan": "no ERC-6551 token-bound account",
+    "token-standard-scan": "no ERC-6909 / ERC-2981 / ERC-4907 token",
+    "transient-scan": "no EIP-1153 tstore/tload path",
+    "xerc20-scan": "no ERC-7281 / ERC-7802 crosschain mint-burn token",
+    # Shapes the corpus DOES carry, but whose load-bearing guard is already
+    # claimed by another pass's case (one case per pass -- see
+    # test_every_case_shape_is_unique) or has no single guard to mutate.
+    "accrual-scan": "StakingRewards syncs before mutating; no case pins it",
+    "array-length-scan": "the parallel-array guard is pinned by the nft-scan case",
+    "context-hazard-scan": "latent-context heuristics have no one guard to mutate",
+    "encoding-scan": "the EIP-712 / ERC-7201 encodings are fixed, guardless idioms",
+    "erc20-scan": "return-value safety is pinned by the token-scan case",
+    "gasparam-scan": "the fixed-stipend shape is pinned by the gas-scan case",
+    "l2-scan": "the sequencer-uptime guard is pinned by the oracle-guard-scan case",
+    "precompile-crypto-scan": "no case yet mutates the ecrecover zero-address guard",
+    "signature-scan": "SignatureEscrow's ECDSA guards have no mutation case yet",
+    "stuck-value-scan": "sink-with-no-drain is pinned by the ethvalue-scan case",
+}
 
 # Escape hatch (kept empty on purpose): (contract-index, detector-shape) pairs
 # that are a legitimate low-confidence lead which genuinely cannot be removed
@@ -189,6 +236,15 @@ def test_corpus_exercises_required_passes(capsys: pytest.CaptureFixture[str]) ->
     leaked = sorted(UNEXERCISED & exercised)
     assert not leaked, f"lexical passes unexpectedly exercised: {leaked}"
 
+    # UNCOVERED is a backlog, not a permanent exception: once the recall table
+    # gains a firing case for one of its entries the pass is genuinely exercised
+    # and must be promoted, so the bookkeeping cannot drift behind it (#2585).
+    promotable = sorted(set(UNCOVERED) & exercised)
+    assert not promotable, (
+        f"UNCOVERED passes are now exercised by the recall table -- move them "
+        f"to REQUIRED: {promotable}"
+    )
+
 
 def test_required_passes_are_real_tools() -> None:
     """Every REQUIRED entry is a real scan_all tool, except the "reentrancy"
@@ -202,3 +258,42 @@ def test_required_passes_are_real_tools() -> None:
     assert REQUIRED <= case_shapes, (
         f"REQUIRED passes with no recall case at all: {sorted(REQUIRED - case_shapes)}"
     )
+
+
+def test_every_registered_pass_is_classified() -> None:
+    # The coverage bookkeeping used to account for only 33 of the 60 registered
+    # scan_all passes, and nothing asserted the buckets covered the pass set --
+    # so 26 detectors sat outside BOTH the precision-coverage and the recall
+    # guard, and a new _PASSES row could join the pipeline silently uncovered.
+    # Every registered pass must now be classified, so an unexercised detector
+    # is a recorded decision rather than an oversight. (#2585)
+    tools = set(registered_tools()) | {"reentrancy"}
+    classified = REQUIRED | UNEXERCISED | set(UNCOVERED)
+    unclassified = sorted(tools - classified)
+    assert not unclassified, (
+        f"scan_all passes outside the coverage bookkeeping -- classify each as "
+        f"REQUIRED (with a recall case), UNEXERCISED, or UNCOVERED (with a "
+        f"written reason): {unclassified}"
+    )
+    stale = sorted(classified - tools)
+    assert not stale, (
+        f"coverage bookkeeping names passes scan_all no longer registers: {stale}"
+    )
+
+
+def test_coverage_buckets_are_disjoint_and_reasoned() -> None:
+    # The three-way partition only means anything if a pass cannot be in two
+    # buckets at once (REQUIRED wins by accident of set-union order otherwise,
+    # hiding an entry that was meant to be promoted) and if every UNCOVERED
+    # entry actually carries the written reason the bucket promises. (#2585)
+    uncovered = set(UNCOVERED)
+    for left, right, names in (
+        (REQUIRED, UNEXERCISED, "REQUIRED/UNEXERCISED"),
+        (REQUIRED, uncovered, "REQUIRED/UNCOVERED"),
+        (UNEXERCISED, uncovered, "UNEXERCISED/UNCOVERED"),
+    ):
+        overlap = sorted(left & right)
+        assert not overlap, f"{names} overlap (a pass has two classifications): {overlap}"
+
+    unreasoned = sorted(name for name, why in UNCOVERED.items() if not why.strip())
+    assert not unreasoned, f"UNCOVERED entries with no written reason: {unreasoned}"

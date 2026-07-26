@@ -1,9 +1,10 @@
-"""Regression tests for reentrancy_pass fixes (#1854).
+"""Regression tests for reentrancy_pass fixes (#1854, #2602, #2603).
 
 Covers: comment/string stripping before matching, the broadened write regex
 (``++``/``--``/``delete``/``.push``/``.pop``/member writes), the cross-function
 detector gating on writes-*after*-the-external-call, whole-word ``_is_reachable``,
-and the read-only detector's reachability filter.
+the read-only detector's reachability filter, graph facts being additive rather
+than authoritative, and nested (2-D) mapping writes.
 """
 
 from __future__ import annotations
@@ -11,6 +12,7 @@ from __future__ import annotations
 from audit_core.phases.p3_automated_triage.reentrancy_pass import (
     find_cross_function_reentrancy,
     find_read_only_reentrancy,
+    graph_facts_from_artefact,
 )
 
 
@@ -272,3 +274,149 @@ def test_public_view_getter_still_flagged():
     findings = _ro(PUBLIC_VIEW_GETTER)
     assert findings and findings[0].function == "reserve"
     assert findings[0].state_var == "_reserve"
+
+
+# -- graph facts are additive, not authoritative (#2602) ----------------------
+
+LOWLEVEL_CALL_MISSED_BY_GRAPH = """
+contract Vault {
+    mapping(address => uint256) public balance;
+    function balanceOf(address a) external view returns (uint256) {
+        return balance[a];
+    }
+    function withdraw(uint256 amount) external {
+        (bool ok,) = msg.sender.call{value: amount}("");
+        require(ok);
+        balance[msg.sender] -= amount;
+    }
+    function transfer(address to, uint256 amount) external {
+        balance[msg.sender] -= amount;
+    }
+}
+"""
+
+# A realistic partial call graph: it resolved an unrelated interface call but not
+# withdraw's low-level `.call`, which graph builders routinely cannot attribute.
+PARTIAL_GRAPH = {
+    "callGraph": {
+        "externalCalls": [{"fromFunction": "Vault.notifyKeeper"}],
+        "sinks": [],
+        "cycles": [],
+    }
+}
+
+
+def test_partial_graph_does_not_suppress_source_visible_external_call():
+    # A call graph that missed withdraw's low-level `.call` was treated as
+    # authoritative, so the graph-backed CLI/MCP path silently dropped the
+    # cross-function pair the offline path reports — a pipeline run showed the
+    # auditor fewer findings than running the detector on its own. (#2602)
+    facts = graph_facts_from_artefact(PARTIAL_GRAPH)
+    findings = find_cross_function_reentrancy(
+        [("Vault.sol", LOWLEVEL_CALL_MISSED_BY_GRAPH)], facts)
+    assert [(f.function, f.sibling, f.state_var) for f in findings] == [
+        ("withdraw", "transfer", "balance")]
+
+
+def test_both_detectors_agree_on_a_lowlevel_call_under_graph_facts():
+    # The read-only detector checks the source first and always fired here, so
+    # the two detectors disagreed about whether withdraw calls out at all: one
+    # reported the callback, the other said the code was clean. (#2602)
+    sources = [("Vault.sol", LOWLEVEL_CALL_MISSED_BY_GRAPH)]
+    facts = graph_facts_from_artefact(PARTIAL_GRAPH)
+    assert find_read_only_reentrancy(sources, facts)
+    assert (find_cross_function_reentrancy(sources, facts)
+            == find_cross_function_reentrancy(sources))
+
+
+# -- nested (2-D) mapping writes (#2603) --------------------------------------
+
+NESTED_MAPPING_WRITE_RO = """
+contract Token {
+    mapping(address => mapping(address => uint256)) private allowed;
+    function allowance(address o, address s) external view returns (uint256) {
+        return allowed[o][s];
+    }
+    function settle(address o, address s, uint256 v) external {
+        (bool ok,) = msg.sender.call("");
+        require(ok);
+        allowed[o][s] = v;
+    }
+}
+"""
+
+NESTED_MAPPING_WRITE_XFN = """
+contract Chef {
+    mapping(uint256 => mapping(address => uint256)) public userAmount;
+    function withdraw(uint256 pid, uint256 amount) external {
+        (bool ok,) = msg.sender.call{value: amount}("");
+        require(ok);
+        userAmount[pid][msg.sender] -= amount;
+    }
+    function emergencyWithdraw(uint256 pid) external {
+        userAmount[pid][msg.sender] = 0;
+    }
+}
+"""
+
+NESTED_ARRAY_PUSH = """
+contract Book {
+    mapping(uint256 => mapping(address => uint256[])) private lots;
+    function lotCount(uint256 pid, address u) external view returns (uint256) {
+        return lots[pid][u].length;
+    }
+    function open(uint256 pid, uint256 size) external {
+        (bool ok,) = msg.sender.call("");
+        require(ok);
+        lots[pid][msg.sender].push(size);
+    }
+}
+"""
+
+NESTED_STRICT_CEI = """
+contract Chef {
+    mapping(uint256 => mapping(address => uint256)) public userAmount;
+    function harvest(uint256 pid) external {
+        uint256 amt = userAmount[pid][msg.sender];
+        userAmount[pid][msg.sender] = 0;
+        (bool ok,) = msg.sender.call{value: amt}("");
+        require(ok && userAmount[pid][msg.sender] == 0);
+    }
+    function set(uint256 pid, address u, uint256 v) external {
+        userAmount[pid][u] = v;
+    }
+}
+"""
+
+
+def test_nested_mapping_write_after_call_flags_read_only():
+    # `allowed[o][s] = v` after an external call was not recognised as a state
+    # write at all — only one `[...]` index was allowed — so a getter over a 2-D
+    # allowance mapping read mid-callback went unreported. (#2603)
+    findings = _ro(NESTED_MAPPING_WRITE_RO)
+    assert findings and findings[0].state_var == "allowed"
+    assert findings[0].function == "allowance" and findings[0].sibling == "settle"
+
+
+def test_nested_mapping_write_after_call_flags_cross_function():
+    # `userAmount[pid][msg.sender] -= amount` is the write shape of every
+    # MasterChef-style staking pool; missing it hid the classic cross-function
+    # reentrancy between withdraw and emergencyWithdraw. (#2603)
+    findings = _xf(NESTED_MAPPING_WRITE_XFN)
+    assert findings and findings[0].state_var == "userAmount"
+    assert findings[0].function == "withdraw"
+    assert findings[0].sibling == "emergencyWithdraw"
+
+
+def test_nested_index_array_push_after_call_flags_read_only():
+    # The `.push`/`.pop` alternative allowed one index too, so a push onto an
+    # array reached through two mapping keys read as a non-write. (#2603)
+    findings = _ro(NESTED_ARRAY_PUSH)
+    assert findings and findings[0].state_var == "lots"
+
+
+def test_nested_mapping_read_after_call_is_not_a_write():
+    # Negative control for the repeated-index regex: harvest writes the 2-D
+    # mapping BEFORE its call and only compares it afterwards, so `==` must not
+    # read as an assignment and pair it with set(). (#2603)
+    assert _xf(NESTED_STRICT_CEI) == []

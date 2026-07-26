@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 
 import audit_core.phases.p1_fingerprinting.hardhat_coverage as hc
@@ -266,7 +267,11 @@ class TestRunHardhatCoverage:
         assert result.zeroCoverage == []
 
     def test_cross_ref_with_actors(self, tmp_path):
-        """When skip_tools, no coverage data → no untested flagged."""
+        """With skip_tools there are no records, so nothing can be flagged.
+
+        This asserts the *degradation* side only — the populated path is covered
+        by TestActorCrossReferenceEndToEnd below. (#3238)
+        """
         actors = {
             "actors": [{"name": "owner", "powers": ["setFee", "upgrade"]}],
         }
@@ -550,3 +555,372 @@ class TestScrubbedCoverageRun:
         assert isinstance(result, CoverageAnalysis)
         assert "AWS_SECRET_ACCESS_KEY" not in seen["env"]
         assert "leakme" not in seen["env"].values()
+
+
+# ── #2895: a malformed percentage cell skips its row, never aborts the phase ──
+
+# ``npx hardhat coverage`` stdout is captured verbatim from the untrusted
+# target, and the ``[\d.]+`` cell pattern matches strings that are not valid
+# floats (a lone ".", "1.2.3"). The unguarded float() raised ValueError out of
+# parse_hardhat_coverage, through run_hardhat_coverage, and aborted Phase 1.5.2.
+
+SAMPLE_GARBLED_CELL_OUTPUT = """\
+-------------|---------|----------|---------|---------|---
+File         | % Stmts | % Branch | % Funcs | % Lines |
+-------------|---------|----------|---------|---------|---
+ contracts/  |         |          |         |         |
+  Vault.sol  |   85.71 |    41.67 |     100 |   83.33 | 45,67
+  Evil.sol   |       . |        0 |       0 |       0 |
+  Odd.sol    |   1.2.3 |    50.00 |     100 |   90.00 |
+  Token.sol  |     100 |      100 |     100 |     100 |
+-------------|---------|----------|---------|---------|---
+"""
+
+
+class TestMalformedPercentCell:
+    def test_lone_dot_cell_does_not_raise(self):
+        # A row whose percentage cell is a lone "." matches the table shape and
+        # reached an unguarded float(), raising ValueError out of the parser and
+        # killing the whole of Phase 1.5.2 — an auditor lost every contract's
+        # coverage to one garbled line of untrusted reporter output. (#2895)
+        records = parse_hardhat_coverage(SAMPLE_GARBLED_CELL_OUTPUT)
+        files = [r["file"] for r in records]
+        assert "contracts/Evil.sol" not in files
+
+    def test_valid_rows_still_parse_around_garbled_ones(self):
+        # The garbled rows are skipped, not the whole table: the good contracts
+        # around them must still reach the coverage cross-reference. (#2895)
+        records = parse_hardhat_coverage(SAMPLE_GARBLED_CELL_OUTPUT)
+        files = [r["file"] for r in records]
+        assert files == ["contracts/Vault.sol", "contracts/Token.sol"]
+        vault = next(r for r in records if "Vault" in r["file"])
+        assert vault["statement"] == 85.71
+        assert vault["branch"] == 41.67
+
+    def test_multi_dot_cell_skipped(self):
+        # "1.2.3" is likewise matched by ``[\d.]+`` and is not a float. (#2895)
+        records = parse_hardhat_coverage(SAMPLE_GARBLED_CELL_OUTPUT)
+        assert "contracts/Odd.sol" not in [r["file"] for r in records]
+
+    def test_orchestrator_degrades_on_garbled_stdout(self, tmp_path, monkeypatch):
+        # End to end: garbled stdout must degrade to the parsable records, not
+        # propagate ValueError out of run_hardhat_coverage. (#2895)
+        monkeypatch.setattr(hc, "which", lambda _: True)
+
+        def fake(cmd, **kwargs):
+            return subprocess.CompletedProcess(
+                cmd, returncode=0, stdout=SAMPLE_GARBLED_CELL_OUTPUT, stderr="",
+            )
+        monkeypatch.setattr(hc.subprocess, "run", fake)
+
+        result = run_hardhat_coverage(
+            tmp_path, scope={}, fingerprint={}, attack_surface={}, actors={},
+        )
+        assert isinstance(result, CoverageAnalysis)
+        assert [e.contract for e in result.lowBranchCoverage] == [
+            "contracts/Vault.sol",
+        ]
+
+
+# ── #2898: absolute Istanbul JSON keys are made repo-relative ────────────────
+
+# coverage-final.json keys are absolute paths, but attackSurface[].target,
+# lifecycle[].files and asyncBoundaries[].files are repo-relative, so the
+# exact-match cross-reference in find_untested_critical_paths never fired.
+
+
+class TestJSONPathNormalisation:
+    def _write(self, repo, cov):
+        p = repo / "coverage" / "coverage-final.json"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(cov))
+        return p
+
+    def test_absolute_key_becomes_repo_relative(self, tmp_path):
+        # The absolute filesystem key was stored verbatim, so the record's file
+        # never matched the repo-relative paths every consumer holds — and the
+        # auditor's own directory layout leaked into the client report. (#2898)
+        repo = tmp_path / "proto"
+        repo.mkdir()
+        cov = {
+            str(repo / "contracts" / "Vault.sol"): {
+                "s": {"0": 0, "1": 0}, "b": {"0": [0, 0]}, "f": {"0": 0},
+            },
+        }
+        records = parse_hardhat_coverage_json(self._write(repo, cov), repo)
+        assert [r["file"] for r in records] == ["contracts/Vault.sol"]
+
+    def test_relative_key_left_alone(self, tmp_path):
+        # solidity-coverage sometimes writes relative keys; those already match
+        # and must not be mangled. (#2898)
+        repo = tmp_path / "proto"
+        repo.mkdir()
+        cov = {"contracts/Vault.sol": {"s": {"0": 1}, "b": {}, "f": {"0": 1}}}
+        records = parse_hardhat_coverage_json(self._write(repo, cov), repo)
+        assert [r["file"] for r in records] == ["contracts/Vault.sol"]
+
+    def test_key_outside_repo_is_not_guessed(self, tmp_path):
+        # A dependency compiled from outside the repo cannot be made relative;
+        # withhold a guess and keep the key as-is rather than inventing a
+        # path that would cross-reference against the wrong contract. (#2898)
+        repo = tmp_path / "proto"
+        repo.mkdir()
+        outside = tmp_path / "elsewhere" / "Lib.sol"
+        cov = {str(outside): {"s": {"0": 1}, "b": {}, "f": {"0": 1}}}
+        records = parse_hardhat_coverage_json(self._write(repo, cov), repo)
+        assert [r["file"] for r in records] == [str(outside)]
+
+    def test_cross_reference_fires_for_absolute_keys(self, tmp_path, monkeypatch):
+        # End to end: a zero-coverage, high-priority, lifecycle-critical
+        # contract reported untestedCriticalPaths == [] because the absolute
+        # coverage key never matched 'contracts/Vault.sol'. (#2898)
+        repo = tmp_path / "proto"
+        repo.mkdir()
+        self._write(repo, {
+            str(repo / "contracts" / "Vault.sol"): {
+                "s": {"0": 0, "1": 0}, "b": {"0": [0, 0]}, "f": {"0": 0},
+            },
+        })
+
+        monkeypatch.setattr(hc, "which", lambda _: True)
+        monkeypatch.setattr(hc.subprocess, "run", lambda cmd, **kw:
+                            subprocess.CompletedProcess(
+                                cmd, returncode=0, stdout="", stderr="",
+                            ))
+
+        attack_surface = {
+            "attackSurface": [
+                {"target": "contracts/Vault.sol", "priority": "high"},
+            ],
+            "lifecycle": [
+                {"state": "Emergency", "files": ["contracts/Vault.sol"]},
+            ],
+        }
+        result = run_hardhat_coverage(
+            repo, scope={}, fingerprint={}, attack_surface=attack_surface,
+            actors={},
+        )
+        assert result.zeroCoverage == ["contracts/Vault.sol"]
+        assert any("high-priority target" in p for p in result.untestedCriticalPaths)
+        assert any("Emergency lifecycle" in p for p in result.untestedCriticalPaths)
+
+
+# ── #3238: the actor cross-reference must be driven by real coverage records ──
+
+# Every orchestrator test ran with skip_tools=True, so `records` was always empty
+# and untestedPrivilegedFunctions was asserted `[]` by construction. The whole
+# record → classify → cross-reference tail of run_hardhat_coverage was never
+# executed: a broken wiring between parse_hardhat_coverage_json and
+# find_untested_privileged_functions would leave the field silently empty and the
+# Phase-1 report would claim no untested privileged functions on a Hardhat target.
+
+
+class TestActorCrossReferenceEndToEnd:
+    def _write(self, repo, cov):
+        p = repo / "coverage" / "coverage-final.json"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(cov))
+        return p
+
+    def _run(self, tmp_path, monkeypatch, *, attack_surface, actors):
+        repo = tmp_path / "proto"
+        repo.mkdir()
+        self._write(repo, {
+            # Admin.sol: 0% statements and 0% functions → zeroCoverage.
+            str(repo / "contracts" / "Admin.sol"): {
+                "s": {"0": 0, "1": 0}, "b": {"0": [0, 0]}, "f": {"0": 0},
+            },
+            # Vault.sol: covered statements/functions but 1 of 4 branches hit
+            # (25% < the 50% threshold) → lowBranchCoverage.
+            str(repo / "contracts" / "Vault.sol"): {
+                "s": {"0": 1, "1": 1}, "b": {"0": [1, 0], "1": [0, 0]},
+                "f": {"0": 1},
+            },
+        })
+        monkeypatch.setattr(hc, "which", lambda _: True)
+        monkeypatch.setattr(hc.subprocess, "run", lambda cmd, **kw:
+                            subprocess.CompletedProcess(
+                                cmd, returncode=0, stdout="", stderr="",
+                            ))
+        return run_hardhat_coverage(
+            repo, scope={}, fingerprint={}, attack_surface=attack_surface,
+            actors=actors,
+        )
+
+    def test_untested_privileged_function_is_flagged(self, tmp_path, monkeypatch):
+        # A privileged power whose defining file has zero coverage must reach
+        # untestedPrivilegedFunctions — asserted only as `[]` until now. (#3238)
+        result = self._run(
+            tmp_path, monkeypatch,
+            attack_surface={
+                "attackSurface": [
+                    {"target": "contracts/Admin.sol", "priority": "high"},
+                ],
+            },
+            actors={
+                "actors": [
+                    {"name": "owner", "powers": ["upgrade (contracts/Admin.sol)"]},
+                ],
+            },
+        )
+        assert result.zeroCoverage == ["contracts/Admin.sol"]
+        assert [e.contract for e in result.lowBranchCoverage] == [
+            "contracts/Vault.sol",
+        ]
+        assert any(
+            "high-priority target" in p for p in result.untestedCriticalPaths
+        )
+        assert result.untestedPrivilegedFunctions == [
+            "upgrade (contracts/Admin.sol)",
+        ]
+
+    def test_covered_privileged_function_not_flagged(self, tmp_path, monkeypatch):
+        # The counterpart: a power defined in a well-covered file must NOT be
+        # flagged, so the populated path cannot pass by flagging everything.
+        # A false alarm costs the auditor as much as a missed gap. (#3238)
+        result = self._run(
+            tmp_path, monkeypatch,
+            attack_surface={},
+            actors={
+                "actors": [
+                    {"name": "owner", "powers": ["setFee (contracts/Token.sol)"]},
+                ],
+            },
+        )
+        assert result.zeroCoverage == ["contracts/Admin.sol"]
+        assert result.untestedPrivilegedFunctions == []
+
+
+# ── #3065: a run that could not execute must not consume a repo-supplied report ─
+
+# The non-zero-exit JSON fallback fired on any failure, including exit 127 (npx
+# missing / not executable) and 124 (timeout), so a coverage/coverage-final.json
+# the target ships in git — or one a previous run left behind — was reported as
+# this run's measured coverage. The forge sibling has no such hole.
+
+# A fixed pre-run mtime (2001-09-09) so "did this run rewrite the report?" does
+# not depend on the filesystem's timestamp granularity.
+_STALE_NS = 1_000_000_000 * 10**9
+
+
+class TestFailedRunDoesNotConsumeStaleReport:
+    def _write_full_coverage(self, repo):
+        """A committed report claiming 100% coverage of a real contract."""
+        p = repo / "coverage" / "coverage-final.json"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps({
+            str(repo / "contracts" / "Vault.sol"): {
+                "s": {"0": 1, "1": 1}, "b": {"0": [1, 1]}, "f": {"0": 1},
+            },
+        }))
+        return p
+
+    def _run(self, repo, monkeypatch, *, returncode, output_dir=None):
+        monkeypatch.setattr(hc, "which", lambda _: True)
+        monkeypatch.setattr(hc.subprocess, "run", lambda cmd, **kw:
+                            subprocess.CompletedProcess(
+                                cmd, returncode=returncode, stdout="", stderr="",
+                            ))
+        return run_hardhat_coverage(
+            repo, scope={}, fingerprint={}, attack_surface={}, actors={},
+            output_dir=output_dir,
+        )
+
+    def test_unusable_npx_ignores_committed_report(self, tmp_path, monkeypatch):
+        # npx on PATH but not executable → _run_hardhat_coverage returns 127 and
+        # nothing was measured, yet the stale coverage-final.json was parsed and
+        # its 100% coverage reported. The auditor reads "no coverage gaps" from a
+        # file the target wrote. (#3065)
+        repo = tmp_path / "proto"
+        repo.mkdir()
+        self._write_full_coverage(repo)
+
+        monkeypatch.setattr(hc, "which", lambda _: True)
+
+        def boom(cmd, **kw):
+            raise FileNotFoundError(2, "No such file or directory: 'npx'")
+        monkeypatch.setattr(hc.subprocess, "run", boom)
+
+        out = tmp_path / "output"
+        result = run_hardhat_coverage(
+            repo, scope={}, fingerprint={}, attack_surface={}, actors={},
+            output_dir=out,
+        )
+        assert isinstance(result, CoverageAnalysis)
+        assert result.zeroCoverage == []
+        text = (out / "raw" / "hardhat-coverage-analysis.txt").read_text()
+        assert "Contracts scanned: 0" in text
+        # Empty ≠ clean: the raw summary must say coverage is unknown.
+        assert "could not run (exit 127)" in text
+        assert "UNKNOWN here, not clean" in text
+
+    def test_timeout_ignores_committed_report(self, tmp_path, monkeypatch):
+        # A killed run (124) measured nothing either — same hole. (#3065)
+        repo = tmp_path / "proto"
+        repo.mkdir()
+        self._write_full_coverage(repo)
+        out = tmp_path / "output"
+        result = self._run(repo, monkeypatch, returncode=124, output_dir=out)
+        assert result.zeroCoverage == []
+        text = (out / "raw" / "hardhat-coverage-analysis.txt").read_text()
+        assert "Contracts scanned: 0" in text
+        assert "could not run (exit 124)" in text
+
+    def test_stale_report_ignored_on_ordinary_failure(self, tmp_path, monkeypatch):
+        # Exit 1 with a coverage-final.json this run did not touch is still a
+        # stale report — existence alone was the old gate. (#3065)
+        repo = tmp_path / "proto"
+        repo.mkdir()
+        self._write_full_coverage(repo)
+        out = tmp_path / "output"
+        result = self._run(repo, monkeypatch, returncode=1, output_dir=out)
+        assert result.zeroCoverage == []
+        text = (out / "raw" / "hardhat-coverage-analysis.txt").read_text()
+        assert "Contracts scanned: 0" in text
+        assert "wrote no coverage report this run" in text
+
+    def test_report_written_by_this_run_is_still_used(self, tmp_path, monkeypatch):
+        # The counterpart: hardhat exits non-zero whenever any test in the target
+        # suite fails, yet still writes a complete report. Withholding that would
+        # turn a genuinely untested contract into "no coverage gaps". (#3065)
+        repo = tmp_path / "proto"
+        repo.mkdir()
+        self._write_full_coverage(repo)
+
+        def fake(cmd, **kw):
+            # solidity-coverage rewrites the report before hardhat exits 1.
+            p = repo / "coverage" / "coverage-final.json"
+            p.write_text(json.dumps({
+                str(repo / "contracts" / "Vault.sol"): {
+                    "s": {"0": 0, "1": 0}, "b": {"0": [0, 0]}, "f": {"0": 0},
+                },
+            }))
+            os.utime(p, ns=(_STALE_NS + 10**9, _STALE_NS + 10**9))
+            return subprocess.CompletedProcess(cmd, returncode=1, stdout="", stderr="")
+
+        # Pin the pre-run mtime so the rewrite is detectable regardless of the
+        # filesystem's timestamp granularity.
+        os.utime(repo / "coverage" / "coverage-final.json", ns=(_STALE_NS, _STALE_NS))
+        monkeypatch.setattr(hc, "which", lambda _: True)
+        monkeypatch.setattr(hc.subprocess, "run", fake)
+
+        out = tmp_path / "output"
+        result = run_hardhat_coverage(
+            repo, scope={}, fingerprint={}, attack_surface={}, actors={},
+            output_dir=out,
+        )
+        assert result.zeroCoverage == ["contracts/Vault.sol"]
+        text = (out / "raw" / "hardhat-coverage-analysis.txt").read_text()
+        assert "coverage-final.json this run still wrote" in text
+
+    def test_missing_npx_records_why_coverage_is_absent(self, tmp_path):
+        # npx absent already produced no records, but the raw summary read like a
+        # clean bill of health with no reason attached. (#3065)
+        out = tmp_path / "output"
+        run_hardhat_coverage(
+            tmp_path, scope={}, fingerprint={}, attack_surface={}, actors={},
+            output_dir=out, skip_tools=True,
+        )
+        text = (out / "raw" / "hardhat-coverage-analysis.txt").read_text()
+        assert "--skip-tools" in text
+        assert "UNKNOWN here, not clean" in text

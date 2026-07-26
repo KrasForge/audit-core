@@ -16,7 +16,7 @@ classifies every site it covers as **proven-safe / violable / unknown**, and the
 |---|---|---|
 | `logic/absint/engine.py`, `sign.py` | F1 | The abstract-interpretation engine core: a CFG fixpoint with widening over pluggable abstract domains. |
 | `logic/absint/interval.py` | F2 | A sound wrapped-interval domain with checked arithmetic + `prove_no_overflow` — `arithmetic_scan`'s heuristic becomes a proof for the sites it covers. |
-| `logic/absint/invariant_synth.py` | F3 | Synthesizes conservation / ordering / bound / monotonicity invariants from reachable-state samples, as seeds for `derive_invariants` / SpecIR / p5. |
+| `logic/absint/invariant_synth.py` | F3 | Synthesizes conservation / ordering / bound / monotonicity invariants from reachable-state samples; `run_invariant_derivation(..., state_samples=…)` folds them in as `derive_invariants` candidates (#3079). |
 | `logic/typed_ir.py` | G1 | The typed-IR substrate over SlithIR — effect / linear / refinement layers on one `TypedFunction`. |
 | `phases/p3_automated_triage/conservation_scan.py` | G2 | Linear/affine asset-conservation checking. |
 | `phases/p3_automated_triage/effect_scan.py` | G3 | Reentrancy as a *typing rule* (extcall-before-write), not a pattern. |
@@ -40,8 +40,14 @@ bidirectional:
 - **p3/p4 ← F/G**: `interval_scan` (F2), `conservation_scan` (G2), `effect_scan`
   (G3), and `refinement_check` (G4) are sound passes whose `proven-safe` verdicts
   shrink the triage/review queue.
-- **p2/p5 ← F3/G4**: synthesized and refinement-checked invariants become
-  `derive_invariants` / SpecIR seeds and p5 harness properties.
+- **p2/p5 ← F3/G4**: synthesized and refinement-checked invariants fold into
+  `derive_invariants` through its seed seam — `run_invariant_derivation(...,
+  state_samples=…, seeds=…)` ranks them beside the Datalog candidates, each
+  citing the pass that produced it, and never as `machineCheckable` (a
+  synthesized predicate is over analysis variables, not Solidity). **Planned:**
+  the CLI/MCP `derive_invariants` entry points do not pass samples or seeds yet,
+  so an out-of-the-box run still derives from the syntactic path alone — the seam
+  is reachable from the library API only (#3079).
 - **p6 ← H2/J1**: a model-check counterexample or a solved symbolic witness becomes
   a runnable PoC scaffold.
 - **p10 ← I-group**: p2 invariants (I3) and p6/H exploit scenarios (I4) lower to

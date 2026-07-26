@@ -525,12 +525,8 @@ def bfs_reachable(
     return visited, max_depth
 
 
-def longest_path_dag(adj: dict[str, list[str]]) -> int:
-    """Longest path in a DAG via topological sort + DP.
-
-    Falls back to max BFS depth from entry points if cycles exist.
-    """
-    # Kahn's topological sort
+def _topo_order(adj: dict[str, list[str]]) -> list[str]:
+    """Kahn's topological sort. A shorter result than ``len(adj)`` means cycles."""
     in_deg: dict[str, int] = defaultdict(int)
     for targets in adj.values():
         for t in targets:
@@ -548,14 +544,63 @@ def longest_path_dag(adj: dict[str, list[str]]) -> int:
             in_deg[neighbor] -= 1
             if in_deg[neighbor] == 0:
                 queue.append(neighbor)
+    return order
 
+
+def _longest_path_weighted(
+    adj: dict[str, list[str]], weights: dict[str, int]
+) -> int:
+    """Longest path over an acyclic *adj* where nodes carry an internal weight.
+
+    A path is worth ``sum(node weights) + edge count``; a node missing from
+    *weights* counts 0, so passing ``{}`` gives the plain edge-count longest
+    path. *adj* is assumed acyclic (an SCC condensation always is); a node left
+    unordered by Kahn's sort is still appended and scored so a malformed graph
+    degrades to an approximation rather than silently dropping nodes.
+    """
+    order = _topo_order(adj)
     if len(order) != len(adj):
+        ordered = set(order)
+        order.extend(sorted(n for n in adj if n not in ordered))
+
+    # DP longest path, seeded with each node's own internal depth
+    dist: dict[str, int] = {n: weights.get(n, 0) for n in order}
+    for n in order:
+        for neighbor in adj.get(n, []):
+            if neighbor not in dist:  # dangling target, not a graph node
+                continue
+            candidate = dist[n] + 1 + weights.get(neighbor, 0)
+            if dist[neighbor] < candidate:
+                dist[neighbor] = candidate
+    return max(dist.values()) if dist else 0
+
+
+def longest_path_dag(adj: dict[str, list[str]]) -> int:
+    """Longest path (edge count) through the call graph *adj*.
+
+    Acyclic input is exact — topological sort + DP. Cyclic input is condensed
+    into its SCC DAG and each condensed node carries ``len(scc) - 1`` as its
+    weight, so a cycle contributes its own size to the depth. That weight is an
+    estimate, not a measurement: the nodes of an SCC are all mutually reachable
+    so a *walk* through every one of them exists, but a simple path through
+    every one of them need not (a hub with several disjoint back-edges), and
+    exact longest-simple-path is NP-hard. Over-stating a cycle's internal depth
+    by a node is far less misleading than the old behaviour: condensing without
+    the weights collapsed a cycle to a point, so a mutually recursive
+    ``a→b, b→a`` pair (a proxy/implementation pair, two contracts calling back
+    into each other) reported ``criticalPathDepth == 0`` — "no call chain at
+    all" — and ``a→b, b→a, b→c, c→d`` reported 2 where the chain is 3. (#3061)
+    """
+    if len(_topo_order(adj)) != len(adj):
         # Cycles present — condense SCCs and take the longest path over the
-        # acyclic condensation. BFS shortest-depth understated it and a
-        # fully-cyclic graph returned 0. (#936)
+        # acyclic condensation. BFS shortest-depth understated it. (#936)
+        # Each condensed node keeps its SCC's internal depth as a weight so the
+        # cycle still contributes its own size. (#3061)
         sccs = tarjan_scc(adj)
         comp: dict[str, int] = {}
+        weights: dict[str, int] = {}
         for i, scc in enumerate(sccs):
+            weights[str(i)] = len(scc) - 1
             for node in scc:
                 comp[node] = i
         next_id = len(sccs)
@@ -573,15 +618,9 @@ def longest_path_dag(adj: dict[str, list[str]]) -> int:
                     cond[str(cs)].append(str(ct))
         for c in set(comp.values()):
             cond.setdefault(str(c), [])
-        return longest_path_dag(dict(cond))
+        return _longest_path_weighted(dict(cond), weights)
 
-    # DP longest path
-    dist: dict[str, int] = dict.fromkeys(order, 0)
-    for n in order:
-        for neighbor in adj.get(n, []):
-            if dist[neighbor] < dist[n] + 1:
-                dist[neighbor] = dist[n] + 1
-    return max(dist.values()) if dist else 0
+    return _longest_path_weighted(adj, {})
 
 
 def find_diamonds(
@@ -682,7 +721,16 @@ def extract_call_graph_facts(
     # External calls
     scope_lower = {c.lower() for c in scope_contracts}
     external_calls: list[GraphExternalCall] = []
+    # Iterate the DE-DUPLICATED edge set: `norm_edges` is the raw concatenation
+    # across tools, so an edge reported by both surya and slither produced two
+    # identical GraphExternalCall rows (and two ExternalCallTrust rows
+    # downstream) — the duplication class #938 fixed for the adjacency but not
+    # here. Order-stable. (#2863)
+    seen_edges: set[tuple[str, str]] = set()
     for src, tgt in norm_edges:
+        if (src, tgt) in seen_edges:
+            continue
+        seen_edges.add((src, tgt))
         tgt_contract = _contract_of(tgt).lower()
         if tgt_contract and tgt_contract not in scope_lower:
             external_calls.append(GraphExternalCall(
@@ -1177,7 +1225,12 @@ def _xref_dfg_value_flow(
                 visited.add(dep)
 
                 # Check if this dependency is a taint source
-                if dep in _TAINT_SOURCES or dep.startswith("_"):
+                # `_`-prefixing is the dominant convention for PRIVATE STATE in
+                # OZ-derived code (`_balances`, `_totalSupply`, `_owner`), not a
+                # marker of caller control — treating every underscore-prefixed
+                # dependency as user-controllable flagged the whole contract.
+                # Only the real caller-controlled sources count. (#2868)
+                if dep in _TAINT_SOURCES:
                     dedup_key = (contract, function, variable, dep)
                     if dedup_key not in seen:
                         seen.add(dedup_key)
@@ -1274,7 +1327,8 @@ def cross_reference(
     val_cycles = _xref_value_cycles(call_facts, value_flow)
 
     # 4. Fan-in × auth model
-    unprotected = _xref_fan_in_auth(call_facts, fingerprint, dict(predecessors))
+    unprotected = _xref_fan_in_auth(
+        call_facts, fingerprint, dict(predecessors), actors)
 
     # 5. Diamond × upgrade model
     diamond_risks = _xref_diamond_upgrade(inheritance_facts, fingerprint)
@@ -1329,17 +1383,39 @@ def cross_reference(
 def _xref_entry_points(
     call_facts: CallGraphFacts, attack_surface: dict
 ) -> EntryPointCoverage:
-    """Match graph entry points against attack-surface.json."""
+    """Match graph entry points against attack-surface.json.
+
+    An ``AttackSurfaceEntry`` is ``{target, priority, rationale}`` — there is no
+    ``functions`` key, so the surface set was ALWAYS empty: every call-graph
+    entry point became an ``EntryPointGap(severity="high")``, ``covered`` was
+    always 0 and ``stale`` always empty, for every audit. ``target`` is the real
+    field, and it carries either a contract or a ``Contract.function`` /
+    ``Contract.function(args)`` reference, so matching is done on both the exact
+    function and the contract stem. (#2686)
+    """
     graph_entries = {ep.function for ep in call_facts.entryPoints}
 
-    # Collect functions from attack surface
     surface_funcs: set[str] = set()
-    for entry in attack_surface.get("attackSurface", []):
-        for func in entry.get("functions", []):
+    surface_contracts: set[str] = set()
+    for entry in attack_surface.get("attackSurface") or []:
+        if not isinstance(entry, dict):
+            continue
+        target = str(entry.get("target") or "").strip()
+        if not target:
+            continue
+        surface_funcs.add(target.split("(", 1)[0])
+        stem = _contract_stem(target)
+        if stem:
+            surface_contracts.add(stem)
+        # Tolerate a richer shape from a future producer rather than ignoring it.
+        for func in entry.get("functions") or []:
             if isinstance(func, str):
                 surface_funcs.add(func)
             elif isinstance(func, dict):
-                surface_funcs.add(func.get("name", ""))
+                surface_funcs.add(str(func.get("name") or ""))
+
+    def _covered(fn: str) -> bool:
+        return fn in surface_funcs or _contract_stem(fn) in surface_contracts
 
     gaps = [
         EntryPointGap(
@@ -1347,7 +1423,7 @@ def _xref_entry_points(
             reason="entry-point in call graph but missing from attack-surface.json",
             severity="high",
         )
-        for f in sorted(graph_entries - surface_funcs)
+        for f in sorted(graph_entries) if not _covered(f)
     ]
     stale = [
         StaleEntry(
@@ -1355,9 +1431,9 @@ def _xref_entry_points(
             reason="in attack-surface.json but unreachable from call graph",
         )
         for f in sorted(surface_funcs - graph_entries)
-        if f  # skip empty strings
+        if f and _contract_stem(f) not in {_contract_stem(g) for g in graph_entries}
     ]
-    covered = len(graph_entries & surface_funcs)
+    covered = sum(1 for f in graph_entries if _covered(f))
     return EntryPointCoverage(
         gaps=gaps,
         stale=stale,
@@ -1369,14 +1445,36 @@ def _xref_entry_points(
 def _xref_external_calls(
     call_facts: CallGraphFacts, actors: dict
 ) -> list[ExternalCallTrust]:
-    """Resolve trust level of each external call via actors.json."""
-    # Build contract → actor mapping
+    """Resolve trust level of each external call via actors.json.
+
+    ``Actor`` is ``{name, trustLevel, powers, instant, timelocked,
+    timelockDelay, type}`` — there is no ``contracts`` field, so the map was
+    always empty and every ``ExternalCallTrust`` got
+    ``resolvedActor="", trustLevel="unknown"``. The actor's ``name`` is the
+    contract/role label the rest of p1 uses, and ``powers`` name the
+    contracts/functions it controls, so both are indexed. (#2691)
+    """
     contract_to_actor: dict[str, tuple[str, str]] = {}
-    for actor in actors.get("actors", []):
-        name = actor.get("name", "")
-        trust = actor.get("trustLevel", "unknown")
-        for c in actor.get("contracts", []):
-            contract_to_actor[c.lower()] = (name, trust)
+    for actor in actors.get("actors") or []:
+        if not isinstance(actor, dict):
+            continue
+        name = str(actor.get("name") or "")
+        trust = str(actor.get("trustLevel") or "unknown")
+        if not name:
+            continue
+        for key in {_contract_stem(name), name.lower()}:
+            if key:
+                contract_to_actor.setdefault(key, (name, trust))
+        for power in actor.get("powers") or []:
+            stem = _contract_stem(str(power))
+            if stem:
+                contract_to_actor.setdefault(stem, (name, trust))
+        # A future producer may add an explicit contracts list; honour it.
+        for c in actor.get("contracts") or []:
+            if isinstance(c, str) and c:
+                contract_to_actor[c.lower()] = (name, trust)
+                if _contract_stem(c):
+                    contract_to_actor[_contract_stem(c)] = (name, trust)
 
     results: list[ExternalCallTrust] = []
     for ext in call_facts.externalCalls:
@@ -1400,17 +1498,35 @@ def _xref_external_calls(
 def _xref_value_cycles(
     call_facts: CallGraphFacts, value_flow: dict
 ) -> list[ValueCycle]:
-    """Overlay value-flow onto call graph cycles."""
+    """Overlay value-flow onto call graph cycles.
+
+    ``ValueFlow`` has no ``flows`` field, so the set was always empty, no
+    ``ValueCycle`` was ever produced, and ``summary.criticalCount`` (which is
+    ``summary.valueCycles``) was hardcoded to 0 for every audit. The real
+    value-bearing labels are the custody contracts and the fee-extraction
+    points; a `flows` list is still honoured if a producer supplies one. (#2696)
+    """
     flow_functions: set[str] = set()
-    flows = value_flow.get("flows", [])
+    flows = value_flow.get("flows") or []
     for flow in flows:
-        flow_functions.add(flow.get("from", ""))
-        flow_functions.add(flow.get("to", ""))
+        if isinstance(flow, dict):
+            flow_functions.add(str(flow.get("from") or ""))
+            flow_functions.add(str(flow.get("to") or ""))
+    value_labels = {
+        _contract_stem(c)
+        for c in _graph_custody_labels(value_flow)
+        if _contract_stem(c)
+    }
+    for fee in value_flow.get("feeExtractionPoints") or []:
+        if isinstance(fee, str) and fee:
+            flow_functions.add(fee.split("(", 1)[0])
 
     results: list[ValueCycle] = []
     for cycle in call_facts.cycles:
         cycle_set = set(cycle.nodes)
         overlap = cycle_set & flow_functions
+        if not overlap and value_labels:
+            overlap = {n for n in cycle_set if _contract_stem(n) in value_labels}
         if overlap:
             related_flows = [
                 f for f in flows
@@ -1429,9 +1545,17 @@ def _xref_fan_in_auth(
     call_facts: CallGraphFacts,
     fingerprint: dict,
     predecessors: dict[str, list[str]] | None = None,
+    actors: dict | None = None,
 ) -> list[UnprotectedHighFanIn]:
     """Flag high-fan-in functions without access control."""
-    auth = fingerprint.get("authModel", {})
+    # `authModel` is `Actors.authModel` — a plain string such as "ownable" — not
+    # a Fingerprint field, so this was always `{}` and `protected` always empty:
+    # EVERY function with fanIn >= threshold was reported unprotected. Read the
+    # actors artefact, and treat its per-actor `powers` as the protected set.
+    # (#2698)
+    auth: object = (actors or {}).get("authModel", "")
+    if not auth:
+        auth = fingerprint.get("authModel", {})
     # auth may be a dict mapping function → modifier/role
     protected: set[str] = set()
     if isinstance(auth, dict):
@@ -1439,8 +1563,18 @@ def _xref_fan_in_auth(
             if info:
                 protected.add(func)
     elif isinstance(auth, str) and auth:
-        # Simple string — assume all have some auth
-        return []
+        # A named auth model (e.g. "ownable") says the protocol HAS access
+        # control but not which functions carry it, so the protected set comes
+        # from the actors' declared powers rather than blanket-suppressing every
+        # finding. (#2698)
+        for actor in (actors or {}).get("actors") or []:
+            if not isinstance(actor, dict):
+                continue
+            for power in actor.get("powers") or []:
+                name = str(power).split("(", 1)[0].strip()
+                if name:
+                    protected.add(name)
+                    protected.add(name.rsplit(".", 1)[-1])
 
     # callers = the function's DIRECT predecessors in the call graph, so the list
     # (and its length) matches fanIn. The old reachability-based population listed
@@ -1479,7 +1613,14 @@ def _xref_diamond_upgrade(
     else:
         return []
 
-    if upgrade_type == "none":
+    # `Fingerprint.upgradeModel` is "" whenever surface_scan finds no upgrade
+    # pattern, and the early-return only matched the exact string "none" — so on
+    # a NON-upgradeable target the empty model fell through and, with an empty
+    # `upgrade_contracts` set, every diamond pattern was reported as an
+    # upgrade-storage-collision risk. An absent model is "no evidence of
+    # upgradeability", which is not a risk. (#2870)
+    if not str(upgrade_type).strip() or str(upgrade_type).strip().lower() in (
+            "none", "immutable", "non-upgradeable", "n/a", "unknown"):
         return []
 
     results: list[DiamondUpgradeRisk] = []
@@ -1531,7 +1672,8 @@ def _xref_reachability(
 
 # ── Read-only reentrancy surface scanning ──────────────────────────────────
 
-_SOURCE_DIRS = ("src", "contracts", "solidity", "protocol")
+# `_SOURCE_DIRS` used to live here but nothing read it — `_collect_sol_files`
+# below walks the repo and filters with `_EXCLUDED_SOURCE_DIRS`. (#3245)
 
 # Known view functions that are classic read-only reentrancy targets
 _KNOWN_RISKY_VIEW_METHODS: set[str] = {
@@ -1551,16 +1693,29 @@ _RE_CONTRACT_DECL = re.compile(
     r"(?:\s+is\s+([^{]+))?\s*\{",
 )
 
-# Function declaration — captures name, params, qualifiers, and opening brace
+# Function declaration — captures name, params, qualifiers, and opening brace.
+# The qualifier run used to be a FIXED alternation of built-in keywords, so any
+# function carrying a user-defined modifier — `nonReentrant`, `onlyOwner`, the
+# canonical read-only-reentrancy shape — was never parsed at all and the
+# detector could not fire on it. Accept any modifier-shaped token (an
+# identifier, optionally with an argument list) alongside the built-ins.
+# (#2625, #2695)
 _RE_FUNC_DECL = re.compile(
-    r"\bfunction\s+(\w+)\s*\(([^)]*)\)\s+"
+    r"\bfunction\s+(\w+)\s*\(((?:[^()]|\([^()]*\))*)\)\s+"
     r"((?:(?:external|public|internal|private|view|pure|payable"
-    r"|virtual|override|returns\s*\([^)]*\))\s*)+)\{",
+    r"|virtual|override(?:\s*\([^)]*\))?"
+    r"|returns\s*\([^)]*\)"
+    r"|\w+\s*\((?:[^()]|\([^()]*\))*\)"
+    r"|\w+)\s*)+)\{",
 )
 
-# State variable assignment patterns
+# State variable assignment patterns. The bare `identifier =` form missed the
+# dominant Solidity accounting mutation — `balances[key] = v`, `queue[i] += v`,
+# `s.field = v` — so `_dirty_state_at` and the read-only-reentrancy scan were
+# blank for every mapping/array write. The base identifier is captured, with any
+# index/member suffix consumed. (#2636)
 _RE_STATE_WRITE = re.compile(
-    r"\b(\w+)\s*(?:=(?!=)|(?:\+|-|\*|/|%|\||\&|\^)=)",
+    r"\b(\w+)\s*(?:\[[^\]]*\]|\.\w+)*\s*(?:=(?!=)|(?:\+|-|\*|/|%|\||\&|\^)=)",
 )
 
 # External call patterns (the reentrancy window)
@@ -1582,29 +1737,76 @@ _RE_EXTERNAL_CALL = re.compile(
     r")",
 )
 
-# State variable declaration at contract level
+# State variable declaration at contract level. The old pattern only accepted a
+# scalar built-in followed by whitespace, so it missed a nested mapping (the
+# inner `[^)]*` stopped at the first `)`), any array (`uint256[] public queue`),
+# and every user-defined type (`IERC20 public asset`, `Order[] public orders`) —
+# i.e. most of a real contract's state. (#2873)
 _RE_STATE_VAR_DECL = re.compile(
-    r"^\s+(?:uint\d*|int\d*|address|bool|bytes\d*|string"
-    r"|mapping\s*\([^)]*\))\s+"
-    r"(?:(?:public|private|internal|constant|immutable)\s+)*"
+    r"^\s+(?:"
+    r"mapping\s*\((?:[^()]|\([^()]*(?:\([^()]*\))?[^()]*\))*\)"
+    r"|(?:uint\d*|int\d*|address|bool|bytes\d*|string)"
+    r"|[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*"
+    r")(?:\s*\[[^\]]*\])*\s+"
+    r"(?:(?:public|private|internal|constant|immutable|payable|transient)\s+)*"
     r"(\w+)\s*[;=]",
     re.MULTILINE,
 )
+#: Keywords a declaration line can start with that are NOT a state variable.
+_DECL_KEYWORDS = frozenset({
+    "function", "modifier", "event", "error", "struct", "enum", "constructor",
+    "using", "import", "pragma", "contract", "interface", "library", "return",
+    "returns", "if", "for", "while", "do", "else", "emit", "require", "assert",
+    "revert", "new", "delete", "type", "receive", "fallback",
+})
+
+
+#: Path segments that are never target source, matched anywhere in the relative
+#: path (not just at the repo root). (#2876)
+_EXCLUDED_SOURCE_DIRS = frozenset({
+    "lib", "libs", "node_modules", "test", "tests", "mock", "mocks",
+    "script", "scripts", "out", "cache", "artifacts", "forge-std",
+})
+
+
+#: A diagram filename stem that reads like a Solidity contract identifier.
+_RE_CONTRACT_LIKE = re.compile(r"^[A-Za-z_]\w*$")
+#: Diagram-filename stems that are tool names, never contract names. (#2708)
+_TOOL_FILENAME_HINTS = frozenset({
+    "slither", "surya", "solgraph", "sol2uml", "panoramix", "evm-cfg",
+    "call-graph", "callgraph", "inheritance", "graph", "cfg",
+})
+
+
+def _contract_hint_from_filename(rel_path: str) -> str:
+    """A contract-name hint from a diagram filename, or ``""``. (#2708)"""
+    stem = Path(rel_path).name.split(".")[0]
+    # solgraph flattens the source path into the filename: `src_Vault` → `Vault`.
+    if "_" in stem and not stem.startswith("_"):
+        tail = stem.rsplit("_", 1)[-1]
+        if _RE_CONTRACT_LIKE.match(tail) and tail[:1].isupper():
+            stem = tail
+    low = stem.lower()
+    if not _RE_CONTRACT_LIKE.match(stem) or low in _TOOL_FILENAME_HINTS:
+        return ""
+    if any(tool in low for tool in _TOOL_FILENAME_HINTS):
+        return ""
+    return stem
 
 
 def _collect_sol_files(repo: Path) -> list[Path]:
     """Collect in-scope .sol files from the repo, excluding tests and deps."""
     all_sol = list(repo.rglob("*.sol"))
-    dep_dirs = [repo / d for d in ("lib", "node_modules") if (repo / d).is_dir()]
-    test_dirs = [repo / d for d in ("test", "tests") if (repo / d).is_dir()]
     source_files: list[Path] = []
     for f in all_sol:
         parts = f.relative_to(repo).parts
-        if any(f.is_relative_to(d) for d in dep_dirs):
-            continue
-        if any(f.is_relative_to(d) for d in test_dirs):
-            continue
-        if any(p in ("test", "tests", "mock", "mocks") for p in parts):
+        # `lib` / `node_modules` were only excluded at the REPO ROOT, while the
+        # per-part filter covered test/mock/script names only — so in a monorepo,
+        # where the dependency trees live one level down
+        # (`packages/core/node_modules/…`, `contracts/lib/…`), every third-party
+        # source was scanned as if it were the target. Match the segment
+        # anywhere in the path, like the test/mock filter already did. (#2876)
+        if any(p in _EXCLUDED_SOURCE_DIRS for p in parts[:-1]):
             continue
         if f.name.endswith(".t.sol") or f.name.startswith("Test"):
             continue
@@ -1932,16 +2134,12 @@ _RE_FALLBACK_RECEIVE = re.compile(
     r"(?:(?:external|payable|virtual|override)\s*)+\{",
 )
 
-# Guard patterns to detect reentrancy protection.
-_RE_GUARD = re.compile(
-    r"\bnonReentrant\b"
-    r"|\bReentrancyGuard\b"
-    r"|\b_status\s*!=\s*_ENTERED\b"
-    r"|\btstore\b"
-    r"|\btload\b"
-    r"|\block\b",
-    re.IGNORECASE,
-)
+# `_RE_GUARD` used to sit here as a combined guard regex, but nothing read it —
+# `_detect_guards` names each guard it finds, which one alternation can't do. It
+# read as the intended guard detector, so extending it changed no behaviour at
+# all, and its `\block\b`/IGNORECASE arm would have widened guard detection
+# (matching a bare `lock`/`Lock`) — which *downgrades* hook risk, the wrong
+# direction for a signal that can't be established soundly. Deleted. (#3245)
 
 # Pattern matching hook method calls (receiver.hookMethod(...)).
 # Handles both `receiver.method(` and `TypeCast(expr).method(` patterns.
@@ -1958,8 +2156,14 @@ _RE_FUNC_DECL_RELAXED = re.compile(
 )
 
 
-def _detect_guards(func_body: str, contract_body: str, func_qualifiers: str) -> list[str]:
-    """Detect reentrancy guards on a function."""
+def _detect_guards(func_body: str, func_qualifiers: str) -> list[str]:
+    """Detect *reentrancy* guards on a function.
+
+    Only re-entry protection belongs here — this list is what ``_hook_risk``
+    reads to decide a hook site is defended. Caller-identity checks moved out to
+    :func:`_detect_access_control`; the unused ``contract_body`` parameter went
+    with them. (#3062)
+    """
     guards: list[str] = []
     if "nonReentrant" in func_qualifiers or "nonReentrant" in func_body:
         guards.append("nonReentrant")
@@ -1967,9 +2171,23 @@ def _detect_guards(func_body: str, contract_body: str, func_qualifiers: str) -> 
         guards.append("ReentrancyGuard (manual check)")
     if re.search(r"\btstore\b|\btload\b", func_body, re.IGNORECASE):
         guards.append("transient-storage-lock")
-    if re.search(r"\brequire\s*\(\s*msg\.sender\s*==", func_body):
-        guards.append("msg.sender check")
     return guards
+
+
+def _detect_access_control(func_body: str) -> list[str]:
+    """Detect caller-identity checks on a function.
+
+    Deliberately separate from :func:`_detect_guards`: ``require(msg.sender ==
+    …)`` restricts *who* may call, not *re-entry* — a permitted caller still
+    re-enters freely through the hook. Counting it as a guard sent ``_hook_risk``
+    down the guarded branch, so an unguarded `repay()` that checks its borrower
+    and then transfers came back "medium" instead of "critical", hiding a real
+    reentrancy window behind an unrelated check. (#3062)
+    """
+    checks: list[str] = []
+    if re.search(r"\brequire\s*\(\s*msg\.sender\s*==", func_body):
+        checks.append("msg.sender check")
+    return checks
 
 
 def _find_public_functions(contract_body: str) -> list[str]:
@@ -2046,7 +2264,8 @@ def _scan_hook_inventory(
                 func_body_stripped = _strip_comments(func_body)
 
                 func_sig = f"{func_name}({func_params})"
-                guards = _detect_guards(func_body_stripped, contract_body, func_qualifiers)
+                guards = _detect_guards(func_body_stripped, func_qualifiers)
+                access_control = _detect_access_control(func_body_stripped)
 
                 # Find state writes before and after each hook site
                 func_lines = func_body_stripped.splitlines()
@@ -2093,7 +2312,10 @@ def _scan_hook_inventory(
                             callbackReach=callback_reach,
                             valueAtRisk=val_at_risk,
                             risk=risk,
-                            note=_hook_note(contract_name, func_name, hook_type, guards, dirty),
+                            note=_hook_note(
+                                contract_name, func_name, hook_type, guards,
+                                dirty, access_control,
+                            ),
                         ))
 
                     # Low-level .call/.delegatecall to user-controlled address
@@ -2221,6 +2443,7 @@ def _hook_note(
     hook_type: str,
     guards: list[str],
     dirty: list[str],
+    access_control: list[str] | None = None,
 ) -> str:
     """Generate a human-readable note for a hook site."""
     parts: list[str] = []
@@ -2228,6 +2451,14 @@ def _hook_note(
         parts.append(f"guarded by {', '.join(guards)}")
     else:
         parts.append("no reentrancy guard")
+    if access_control:
+        # Caller checks are reported, not counted: an auditor still wants to see
+        # them, but naming them as access control keeps them from reading as
+        # reentrancy protection. (#3062)
+        parts.append(
+            f"caller-restricted by {', '.join(access_control)} "
+            f"(access control, not a reentrancy guard)"
+        )
     if dirty:
         parts.append(f"state dirty: {', '.join(dirty)}")
     if hook_type == "token-transfer":
@@ -2256,9 +2487,9 @@ _MERMAID_CLASS_INHERIT = re.compile(
 _MERMAID_CLASS_DECL = re.compile(
     r"^\s*class\s+(\S+)\s*[\{~]", re.MULTILINE
 )
-_MERMAID_CLASS_ANNOTATION = re.compile(
-    r"^\s*<<(\w+)>>\s*$", re.MULTILINE
-)
+# `_MERMAID_CLASS_ANNOTATION` (`<<interface>>` stereotypes) was defined here and
+# never read — the parser below classifies traits vs structs from the edges
+# alone. Deleted. (#3245)
 
 
 def parse_mermaid_class_diagram(content: str) -> MermaidClassDiagram:
@@ -2727,6 +2958,27 @@ _RE_AUTH_FN = re.compile(
 _CFG_PREFIX_RE = re.compile(r"^cfg/\.-?|\.dot$")
 
 
+def _is_function_cfg(raw: str) -> bool:
+    """True when a cfgFact names a real function CFG rather than an overview.
+
+    The gate used to be a bare ``".-" not in fact.function``, matching only the
+    ``cfg/.-Name.dot`` shape one exporter happens to emit. Real CFG keys are the
+    DOT **digraph name** or the artifact path (``evm-cfg-0xabcd.dot``,
+    ``out/Vault.dot``, ``Vault::deposit``), none of which carry ``".-"`` — so
+    cfgHotspots, deadCodeHotspots and the CFG enrichment in
+    ``find_external_call_cycles`` skipped every fact and were always empty.
+    Exclude the overview/whole-graph artifacts by name instead. (#2703)
+    """
+    name = (raw or "").strip()
+    if not name:
+        return False
+    low = Path(name).name.lower()
+    return not any(
+        marker in low
+        for marker in ("call-graph", "callgraph", "inheritance", "overview", "all")
+    )
+
+
 def _clean_cfg_name(raw: str) -> str:
     """Strip ``cfg/.-`` prefix and ``.dot`` suffix from a cfgFact function name."""
     return _CFG_PREFIX_RE.sub("", raw)
@@ -2752,8 +3004,8 @@ def analyze_cfg_hotspots(
     results: list[CfgComplexityHotspot] = []
 
     for fact in cfg_facts:
-        # Only real-function CFGs; call-graph overview files lack ".-" in name
-        if ".-" not in fact.function:
+        # Only real-function CFGs, not the call-graph/inheritance overviews.
+        if not _is_function_cfg(fact.function):
             continue
 
         clean = _clean_cfg_name(fact.function)
@@ -2855,7 +3107,7 @@ def find_external_call_cycles(
     # Build a CFG lookup keyed by clean name and by contract.function
     cfg_by_name: dict[str, CfgFact] = {}
     for f in cfg_facts:
-        if ".-" not in f.function:
+        if not _is_function_cfg(f.function):
             continue
         clean = _clean_cfg_name(f.function)
         cfg_by_name[clean] = f
@@ -2935,7 +3187,7 @@ def analyze_dead_code_hotspots(
     results: list[DeadCodeHotspot] = []
 
     for fact in cfg_facts:
-        if ".-" not in fact.function:
+        if not _is_function_cfg(fact.function):
             continue
         if fact.unreachableBlocks < _UNREACHABLE_THRESHOLD:
             continue
@@ -3007,6 +3259,25 @@ def _extract_scope_contracts(scope: dict) -> set[str]:
     return contracts
 
 
+def _as_mapping(raw: object) -> dict:
+    """An artefact dict with every ``None``-valued key dropped. (#2880)
+
+    ``d.get("k", [])`` yields ``None`` for ``{"k": null}`` — a shape a
+    hand-edited or partially-written artefact really produces — so the default
+    never applies and the consumer iterates ``None``. Dropping null keys makes
+    every existing ``.get(k, default)`` behave as intended, one level deep and
+    recursively for nested dicts.
+    """
+    if not isinstance(raw, dict):
+        return {}
+    out: dict = {}
+    for k, v in raw.items():
+        if v is None:
+            continue
+        out[k] = _as_mapping(v) if isinstance(v, dict) else v
+    return out
+
+
 def run_graph_analysis(
     visualizations: dict,
     scope: dict,
@@ -3018,8 +3289,22 @@ def run_graph_analysis(
     repo: Path | None = None,
     output_dir: Path | None = None,
 ) -> GraphAnalysis:
-    """Phase 1.7.5 — parse graph artifacts and extract structural facts."""
+    """Phase 1.7.5 — parse graph artifacts and extract structural facts.
+
+    Every upstream artefact is normalised first: ``.get(k, default)`` returns
+    ``None`` when the key is PRESENT with a JSON ``null`` (``{"callGraphs":
+    null}``), and the phase then raised ``TypeError``/``AttributeError`` on
+    iteration instead of degrading — breaking the graceful-degradation contract
+    the rest of p1 honours. (#2880)
+    """
     _log("starting graph analysis")
+
+    visualizations = _as_mapping(visualizations)
+    scope = _as_mapping(scope)
+    fingerprint = _as_mapping(fingerprint)
+    actors = _as_mapping(actors)
+    attack_surface = _as_mapping(attack_surface)
+    value_flow = _as_mapping(value_flow)
 
     viz_dir = output_dir / "visualizations" if output_dir else Path(".")
     scope_contracts = _extract_scope_contracts(scope)
@@ -3048,7 +3333,13 @@ def run_graph_analysis(
         # Prefix bare (dotless) function nodes with a contract hint from the file
         # name so solgraph-style call graphs aren't left dotless (which zeroed
         # cross-contract detection). Already-qualified nodes are unchanged. (#937)
-        hint = Path(rel_path).name.split(".")[0]
+        # The hint is a CONTRACT name, so a diagram filename that is not one
+        # must not be used: `slither-call-graph.dot` labelled every dotless node
+        # `slither-call-graph.f`, and solgraph's `src_Vault.dot` labelled them
+        # `src_Vault.f` — mislabelling every internal call in the graph. Only a
+        # filename that reads like a Solidity identifier is trusted, and a
+        # `src_`-style path-flattened stem is reduced to its last segment. (#2708)
+        hint = _contract_hint_from_filename(rel_path)
         if hint:
             edges = [
                 (normalize_node(s, hint)[0], normalize_node(t, hint)[0])
@@ -3171,9 +3462,18 @@ def run_graph_analysis(
             continue
         blocks = parse_dot_blocks(cfg_content)
         for name, edges in blocks.items():
-            # Prefix block nodes with function name
-            key = name or rel_path
+            # Keyed on the digraph block name ALONE across every CFG artifact:
+            # `parse_dot_blocks` de-duplicates within one file, but nothing did
+            # across files, so two contracts whose CFG exporter emits the same
+            # digraph name (`CFG`, `main`, a shared function name) silently
+            # overwrote each other — the last file won and the earlier
+            # contract's blocks vanished. Qualify with the source path, and keep
+            # the bare name as an alias when it is unambiguous so existing
+            # lookups still resolve. (#2882)
+            key = f"{rel_path}::{name}" if name else rel_path
             all_cfg_blocks[key] = edges
+            if name:
+                all_cfg_blocks.setdefault(name, edges)
         total_edges = sum(len(e) for e in blocks.values())
         parsed_graphs.append(ParsedGraphMeta(
             source=rel_path,
@@ -3429,6 +3729,32 @@ def _graph_custody_labels(value_flow: dict) -> set[str]:
     return set(value_flow.get("valueCustody", {}).get("direct", []))
 
 
+def _contract_stem(ref: str) -> str:
+    """The bare contract name for a path / label / qualified function reference.
+
+    ``src/Vault.sol`` → ``vault``; ``Vault.sol`` → ``vault``;
+    ``src/Vault.sol:Vault`` → ``vault``; ``Vault.deposit`` → ``vault``;
+    ``Vault`` → ``vault``.
+
+    Every triage / custody cross-reference used to key on ``x.split(".")[-1]``,
+    which takes the file **extension**: for ``src/Vault.sol`` that is ``"sol"``.
+    So a triage index was keyed ``{"sol": [...]}`` and matched every Solidity
+    file (`inCustody=True` for every hook in every file), while a bare contract
+    name never matched a custody path at all. (#2712, #2717, #2891)
+    """
+    s = str(ref or "").strip()
+    if not s:
+        return ""
+    if ":" in s:                      # path:Contract
+        s = s.rsplit(":", 1)[1].strip() or s.rsplit(":", 1)[0].strip()
+    s = s.rsplit("/", 1)[-1]          # drop directories
+    if s.lower().endswith(".sol"):
+        s = s[: -len(".sol")]
+    if "." in s:                      # Contract.function → Contract
+        s = s.split(".", 1)[0]
+    return s.strip().lower()
+
+
 def _label_matches(label: str, candidates: set[str]) -> bool:
     """True if *label* matches any candidate by stem/suffix.
 
@@ -3438,12 +3764,13 @@ def _label_matches(label: str, candidates: set[str]) -> bool:
     """
     if not label:
         return False
-    lbl_stem = label.split(".")[-1].lower()
+    lbl_stem = _contract_stem(label)
+    if not lbl_stem:
+        return False
     for c in candidates:
         if not c:
             continue
-        c_stem = c.split(".")[-1].lower()
-        if lbl_stem == c_stem or label.endswith(c) or c.endswith(label):
+        if lbl_stem == _contract_stem(c) or label.endswith(c) or c.endswith(label):
             return True
     return False
 
@@ -3477,7 +3804,7 @@ def cross_ref_cfg_hotspots_with_triage(
     triage_by_contract: dict[str, list[dict]] = {}
     for lead in confirmed:
         f = lead.get("file", "")
-        stem = f.split(".")[-1].lower() if f else ""
+        stem = _contract_stem(f)   # NOT the file extension (#2717, #2891)
         if stem:
             triage_by_contract.setdefault(stem, []).append(lead)
 
@@ -3652,7 +3979,7 @@ def find_ro_reentrancy_with_triage(
     triage_by_contract: dict[str, list[dict]] = {}
     for lead in confirmed:
         f = lead.get("file", "")
-        stem = f.split(".")[-1].lower() if f else ""
+        stem = _contract_stem(f)   # NOT the file extension (#2717, #2891)
         if stem:
             triage_by_contract.setdefault(stem, []).append(lead)
 
@@ -3662,7 +3989,7 @@ def find_ro_reentrancy_with_triage(
         if _GRAPH_SEV_ORDER.get(risk, 0) < 1:
             continue
         view_fn = entry.get("viewFunction", "")
-        contract_stem = view_fn.split(".")[0].lower() if "." in view_fn else view_fn.lower()
+        contract_stem = _contract_stem(view_fn)   # (#2891)
         matching: list[dict] = []
         for t_stem, t_findings in triage_by_contract.items():
             if t_stem == contract_stem or t_stem in contract_stem or contract_stem in t_stem:
@@ -3804,7 +4131,7 @@ def correlate_taint_flows_with_triage(
     triage_by_contract: dict[str, list[dict]] = {}
     for lead in confirmed:
         f = lead.get("file", "")
-        stem = f.split(".")[-1].lower() if f else ""
+        stem = _contract_stem(f)   # NOT the file extension (#2717, #2891)
         if stem:
             triage_by_contract.setdefault(stem, []).append(lead)
 
@@ -3815,8 +4142,8 @@ def correlate_taint_flows_with_triage(
             continue
         contract = tf.get("contract", "")
         function = tf.get("function", "")
-        c_stem = contract.split(".")[-1].lower()
-        fn_stem = function.split(".")[-1].lower() if function else ""
+        c_stem = _contract_stem(contract)   # (#2717)
+        fn_stem = _contract_stem(function) if function else ""
 
         matching: list[dict] = []
         for t_stem, t_findings in triage_by_contract.items():
@@ -3874,7 +4201,7 @@ def find_dead_code_in_security_context(
     triage_by_contract: dict[str, list[dict]] = {}
     for lead in confirmed:
         f = lead.get("file", "")
-        stem = f.split(".")[-1].lower() if f else ""
+        stem = _contract_stem(f)   # NOT the file extension (#2717, #2891)
         if stem:
             triage_by_contract.setdefault(stem, []).append(lead)
 

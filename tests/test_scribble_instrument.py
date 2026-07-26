@@ -246,7 +246,9 @@ class TestRun:
             skip_tools=True)
         assert res["available"] is False and res["ran"] is False
         assert res["skippedReason"] == "skipped (--skip-tools)"
-        annotated = repo / "scribble" / "Vault.sol"
+        # The annotated copy mirrors the source path so its relative
+        # imports still resolve. (#2274)
+        annotated = repo / "scribble" / "src" / "Vault.sol"
         assert annotated.is_file()
         assert "/// #" in annotated.read_text()
 
@@ -256,7 +258,7 @@ class TestRun:
         res = si.run_scribble(repo)
         assert res["available"] is False and res["ran"] is False
         assert "not found" in res["skippedReason"]
-        assert (repo / "scribble" / "Vault.sol").is_file()
+        assert (repo / "scribble" / "src" / "Vault.sol").is_file()
 
     def test_arm_success_produces_instrumented_manifest(self, tmp_path, monkeypatch):
         repo = _repo(tmp_path)
@@ -271,7 +273,7 @@ class TestRun:
         res = si.run_scribble(
             repo, invariants=[Invariant("cap", "totalSupply <= 1", "cap")])
         assert res["available"] is True and res["ran"] is True and res["ok"] is True
-        assert "scribble/Vault.sol" in res["instrumentedFiles"]
+        assert "scribble/src/Vault.sol" in res["instrumentedFiles"]
         assert res["annotationCount"] >= 1
         assert res["testRuns"][0]["tool"] == "scribble"
         assert res["testRuns"][0]["result"] == "pass"
@@ -324,7 +326,7 @@ def test_cli_folds_scribble_into_test_results(tmp_path, monkeypatch):
         ["audit-core", "scribble-arm", str(repo), "--output-dir", str(out)],
     )
     main()
-    assert (repo / "scribble" / "Vault.sol").is_file()
+    assert (repo / "scribble" / "src" / "Vault.sol").is_file()
     tr = json.loads((out / "p5_dynamic_analysis" / "test-results.json").read_text())
     assert any(r["tool"] == "scribble" for r in tr["testRuns"])
     assert "scribble" in (tr.get("notes") or "")
@@ -340,7 +342,7 @@ def test_cli_skip_tools_writes_annotations(tmp_path, monkeypatch):
          "--output-dir", str(out), "--skip-tools"],
     )
     main()
-    assert (repo / "scribble" / "Vault.sol").is_file()
+    assert (repo / "scribble" / "src" / "Vault.sol").is_file()
 
 
 def test_mcp_tool_folds_results(tmp_path, monkeypatch):
@@ -359,4 +361,113 @@ def test_mcp_tool_folds_results(tmp_path, monkeypatch):
     monkeypatch.setattr(si, "run", lambda *a, **k: _Proc())
     tr = asyncio.run(scribble_arm(str(repo), str(out)))
     assert any(r["tool"] == "scribble" for r in tr["testRuns"])
-    assert (repo / "scribble" / "Vault.sol").is_file()
+    assert (repo / "scribble" / "src" / "Vault.sol").is_file()
+
+
+# ── Phase 5 review: scribble regressions ─────────────────────────────────
+
+
+class TestAnchorsAreContractScoped2272:
+    def test_annotation_does_not_land_on_a_sibling_interface(self):
+        # `_insert_above` searched the WHOLE source, so an `#if_succeeds` could
+        # land on a bodyless `interface IERC20 { function transfer(...); }`
+        # declared above the target — `scribble --arm` then errors or
+        # instruments the wrong contract, and the property silently never guards
+        # the target. (#2272)
+        src = (
+            "interface IERC20 {\n"
+            "    function transfer(address to, uint256 v) external returns (bool);\n"
+            "}\n"
+            "contract Vault {\n"
+            "    function transfer(address to, uint256 v) external returns (bool) {}\n"
+            "}\n"
+        )
+        manifest = {
+            "contract": "Vault",
+            "annotations": [{
+                "kind": "if_succeeds", "target": "transfer", "id": "x",
+                "expr": "true", "text": "/// #if_succeeds {:msg \"x\"} true;",
+            }],
+        }
+        out = si.render_annotated_source(src, manifest)
+        lines = out.splitlines()
+        anno = next(i for i, ln in enumerate(lines) if "#if_succeeds" in ln)
+        # the annotation sits inside `contract Vault`, after its header
+        header = next(i for i, ln in enumerate(lines) if ln.startswith("contract Vault"))
+        assert anno > header
+
+    def test_state_var_anchor_is_contract_scoped(self):
+        src = (
+            "contract Other {\n"
+            "    uint256 public total;\n"
+            "}\n"
+            "contract Vault {\n"
+            "    uint256 public total;\n"
+            "}\n"
+        )
+        manifest = {
+            "contract": "Vault",
+            "annotations": [{
+                "kind": "if_updated", "target": "total", "id": "x",
+                "expr": "true", "text": "/// #if_updated {:msg \"x\"} true;",
+            }],
+        }
+        out = si.render_annotated_source(src, manifest)
+        lines = out.splitlines()
+        anno = next(i for i, ln in enumerate(lines) if "#if_updated" in ln)
+        vault = next(i for i, ln in enumerate(lines) if ln.startswith("contract Vault"))
+        assert anno > vault
+
+
+class TestPublicVariablesAreNotCalled2273:
+    def test_erc20_public_variable_shape_degrades_to_a_todo(self):
+        # `_scribble_expression` strips the `target.` handle, so
+        # `target.balanceOf(x)` becomes `balanceOf(x)` — a call. But a public
+        # state variable is not callable in-contract, and the armed source fails
+        # with `TypeError: This expression is not callable`. Since essentially
+        # every ERC20 uses the public-variable form, the whole lane produced
+        # nothing for the most common target shape. (#2273)
+        src = (
+            "contract Token {\n"
+            "    mapping(address => uint256) public balanceOf;\n"
+            "    uint256 public totalSupply;\n"
+            "}\n"
+        )
+        manifest = si.generate_annotations(
+            [Invariant("erc20_balance_within_supply",
+                       "target.balanceOf(address(0xA11CE)) <= target.totalSupply()",
+                       "")],
+            [], "Token", [], src)
+        kinds = {a["kind"] for a in manifest["annotations"]}
+        assert kinds == {"todo"}
+        assert "not callable" in manifest["annotations"][0]["text"]
+        assert "balanceOf" in manifest["annotations"][0]["text"]
+
+    def test_real_getter_functions_are_still_armed(self):
+        src = (
+            "contract Token {\n"
+            "    function balanceOf(address a) public view returns (uint256) {}\n"
+            "    function totalSupply() public view returns (uint256) {}\n"
+            "}\n"
+        )
+        manifest = si.generate_annotations(
+            [Invariant("erc20_balance_within_supply",
+                       "target.balanceOf(address(0xA11CE)) <= target.totalSupply()",
+                       "")],
+            [], "Token", [], src)
+        assert manifest["count"] == 1
+        assert {a["kind"] for a in manifest["annotations"]} == {"invariant"}
+
+
+class TestAnnotatedCopyMirrorsTheSourcePath2274:
+    def test_nested_source_keeps_its_depth(self, tmp_path):
+        # A copy flattened to `scribble/<Contract>.sol` broke every relative
+        # import: `import "../interfaces/IFoo.sol"` resolved to
+        # `/interfaces/IFoo.sol`, so `scribble --arm` failed to parse the file
+        # and no annotation was ever instrumented. (#2274)
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        rel = si.write_annotated_source(
+            repo, "Vault", "contract Vault {}\n", "src/vault/Vault.sol")
+        assert rel == "scribble/src/vault/Vault.sol"
+        assert (repo / rel).is_file()

@@ -44,17 +44,15 @@ from audit_core.phases.p5_dynamic_analysis.smtchecker import (
 )
 from audit_core.phases.p5_dynamic_analysis.smtchecker import run_smtchecker
 
-# Registry of the four EVM formal tools: name -> its ``run_*`` callable. The
-# order fixes the default run order and the per-tool table layout. smtcheck
-# takes an ``engine`` rather than invariants; :func:`_call_tool` handles the
-# signature difference. The callables are looked up late (via module globals)
-# at dispatch time so tests can monkeypatch each ``run_*`` in place.
-TOOLS: dict[str, Callable[..., dict]] = {
-    "halmos": run_halmos,
-    "certora": run_certora,
-    "scribble": run_scribble,
-    "smtcheck": run_smtchecker,
-}
+# The four EVM formal tools, in run order (which also fixes the per-tool table
+# layout). This used to be a `name -> run_* callable` dict whose VALUES were
+# never dereferenced — `_call_tool` hardcoded the four calls — so adding a fifth
+# entry silently never ran it (`_call_tool` raised KeyError) and patching
+# `TOOLS["halmos"]` still ran the real halmos. A plain ordered tuple cannot
+# mislead: the dispatch table is `_call_tool` and nothing else. Bare-name calls
+# there resolve through module globals, so monkeypatching `run_*` in place still
+# works. (#2336)
+TOOLS: tuple[str, ...] = ("halmos", "certora", "scribble", "smtcheck")
 
 # name -> the module global holding its ``fold_into_test_results``.
 _FOLDERS: dict[str, Callable[[dict | None, dict], dict]] = {
@@ -96,7 +94,10 @@ def _call_tool(
         return run_smtchecker(
             repo, output_dir=output_dir, engine=engine, skip_tools=skip_tools,
         )
-    raise KeyError(name)
+    # Unreachable for a name in TOOLS; a new entry added there without a branch
+    # here fails loudly rather than being silently skipped. (#2336)
+    raise KeyError(
+        f"{name!r} is listed in TOOLS but _call_tool has no branch for it")
 
 
 def _proven_key(prop: dict) -> str:

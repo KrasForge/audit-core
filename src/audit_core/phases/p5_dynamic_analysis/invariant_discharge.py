@@ -166,9 +166,23 @@ def _to_formula(expr: str, env: dict[str, Any]) -> Any | None:
     }[op]
 
 
+#: Returned by :func:`classify` when z3 is not installed. `classify` is a
+#: module-level public function that referenced ``z3.Solver()`` with no
+#: ``HAS_Z3`` guard — only ``run_invariant_discharge`` checked — so any caller
+#: importing it directly in a z3-less environment got
+#: ``NameError: name 'z3' is not defined`` instead of the documented graceful
+#: degradation. (#2341)
+UNAVAILABLE = "unavailable"
+
+
 def classify(expression: str) -> str:
-    """z3-classify an invariant expression: tautology | contradiction | contingent
-    | unparsed."""
+    """z3-classify an invariant expression.
+
+    Returns ``tautology | contradiction | contingent | unparsed``, or
+    :data:`UNAVAILABLE` when z3 is not installed. (#2341)
+    """
+    if not HAS_Z3:
+        return UNAVAILABLE
     env: dict[str, Any] = {}
     try:
         formula = _to_formula(expression, env)
@@ -208,6 +222,29 @@ def _monotone_preservation_proven() -> bool:
     return fp.query(z3.And(reach(x), x < 0)) == z3.unsat
 
 
+def _has_subtraction(expression: str) -> bool:
+    """True when *expression* contains a binary ``-`` anywhere. (#2314)
+
+    Distinguishes "a tautology over ℝ because nothing can go negative" from a
+    genuine uint256 underflow property, which the unbounded-reals abstraction
+    cannot see. Nesting is irrelevant — a subtraction inside parentheses can
+    underflow just as well — so this is depth-agnostic; only a *unary* minus is
+    excluded.
+    """
+    for i, c in enumerate(expression):
+        if c == "-" and i > 0:
+            # Look back past whitespace: `a() - b()` has a space before the `-`.
+            j = i - 1
+            while j >= 0 and expression[j].isspace():
+                j -= 1
+            prev = expression[j] if j >= 0 else ""
+            nxt = expression[i + 1] if i + 1 < len(expression) else ""
+            # A unary minus (`x <= -1`) and `->` / `--` are not subtraction.
+            if prev and prev not in "(<>=!+-*/%&|^," and nxt not in (">", "-"):
+                return True
+    return False
+
+
 def run_invariant_discharge(invariant_derivation: dict | None) -> InvariantDischarge:
     """Statically discharge the machine-checkable derived invariants (#2014).
 
@@ -232,20 +269,42 @@ def run_invariant_discharge(invariant_derivation: dict | None) -> InvariantDisch
         expr = str(c["expression"])
         kind = classify(expr)
         counts[kind] += 1
-        # A contingent monotone lower/upper bound gets the CHC preservation lemma.
+        # `_monotone_preservation_proven()` discharges a FIXED lemma that
+        # mentions nothing about the target — it takes no arguments and its
+        # query is constant — so stamping each contingent bound
+        # "preserved-under-monotone-transition" advertised a per-invariant proof
+        # that was never made: nothing verified that THIS protocol's transition
+        # relation is monotone. The label now says what was actually
+        # established, and names the assumption it rests on. (#2313)
         preservation = (
-            "preserved-under-monotone-transition"
+            "shape-eligible-for-monotone-preservation-lemma "
+            "(assumes a monotone transition; not verified for this protocol)"
             if kind == "contingent" and monotone_ok
             and _split_top(expr, ("<=", ">=")) is not None
             else "")
+        # The abstraction models every opaque call term as a fresh non-negative
+        # *real* with no upper bound and no wraparound/revert semantics, so an
+        # invariant whose whole content is "this subtraction does not underflow"
+        # (`totalAssets() >= totalAssets() - fees()`) is a tautology over ℝ —
+        # while over uint256 it is exactly the property worth fuzzing. Calling
+        # it degenerate told the reviewer and the fuzz lane to discard a genuine
+        # property, so a subtraction makes the tautology verdict non-degenerate.
+        # (#2314)
+        subtractive = kind == "tautology" and _has_subtraction(expr)
         verdicts.append(InvariantVerdict(
             id=str(c.get("id", "")),
             contract=str(c.get("contract", "")),
             family=str(c.get("family", "")),
             expression=expr,
             verdict=kind,
-            degenerate=kind in ("tautology", "contradiction"),
+            degenerate=kind in ("tautology", "contradiction") and not subtractive,
             preservation=preservation,
+            note=(
+                "tautology only over unbounded reals: the abstraction has no "
+                "uint256 wraparound, so this is a real underflow property — "
+                "keep it for the fuzz lane"
+                if subtractive else ""
+            ),
         ))
 
     degen = counts["tautology"] + counts["contradiction"]

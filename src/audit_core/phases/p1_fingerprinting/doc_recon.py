@@ -7,6 +7,7 @@ spec-drift sources, git history → recon.json
 
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 
@@ -38,6 +39,22 @@ def _git_recent_changes(repo: Path, months: int = 3) -> list[str]:
     ]
 
 
+def _has_git_history(repo: Path) -> bool:
+    """Whether git history is readable for *repo*.
+
+    ``.git`` is a **file** holding ``gitdir: …`` in a worktree checkout or a
+    submodule — both standard ways to pin the audited commit — so testing
+    ``is_dir()`` dropped recent changes, contributors and the changelog for a
+    target whose history was perfectly readable, and logged it as a source
+    snapshot. Accept either shape, and otherwise ask git itself; a git that is
+    absent or refuses returns non-zero and we degrade as before. (#3039)
+    """
+    if (repo / ".git").exists():
+        return True
+    result = run(["git", "rev-parse", "--is-inside-work-tree"], cwd=repo, timeout=30)
+    return result.returncode == 0 and (result.stdout or "").strip() == "true"
+
+
 def _git_contributor_count(repo: Path) -> int:
     """Count unique contributors via ``git log --format=%ae``."""
     result = run(
@@ -52,37 +69,80 @@ def _git_contributor_count(repo: Path) -> int:
     })
 
 
+# Both word boundaries are anchored. With only the trailing ``\b`` any
+# identifier *ending* in a marker word matched, so ``emit Debug(x);``,
+# ``bool public debug;`` and ``function whack()`` were all reported as
+# developer-flagged concerns — inventing markers that don't exist and burying
+# the real TODO/FIXME a reviewer has to act on. (#3027)
 _TODO_PATTERN = re.compile(
-    r"(TODO|FIXME|HACK|XXX|BUG|TEMP|WORKAROUND|UNSAFE|DANGER)\b", re.IGNORECASE,
+    r"\b(TODO|FIXME|HACK|XXX|BUG|TEMP|WORKAROUND|UNSAFE|DANGER)\b", re.IGNORECASE,
 )
+
+#: Source extensions the marker scan reads — Solidity plus the brace-based
+#: ecosystem packs, mirroring what ``skeleton`` walks.
+_MARKER_SUFFIXES = (
+    ".sol", ".rs", ".cairo", ".move", ".sw", ".ak", ".tact", ".fc", ".func",
+)
+
+#: Directories that never hold in-scope source: vendored dependencies, build
+#: output, git internals.
+_SKIP_DIRS = {
+    "node_modules", "lib", "out", "artifacts", "cache", "coverage",
+    "typechain", "typechain-types", "broadcast", "target", ".git",
+}
+
+#: Path components that hold scaffolding rather than the audited system — a
+#: TODO in a mock or a deploy script is not a concern about the target.
+_SKIP_HINTS = ("/test/", "/tests/", "/script/", "/scripts/", "/mock/", "/mocks/")
+
+
+def _is_source_path(rel: Path) -> bool:
+    """Whether *rel* (repo-relative) is in-scope source for the marker scan."""
+    if {p.lower() for p in rel.parts} & _SKIP_DIRS:
+        return False
+    posix = "/" + rel.as_posix().lstrip("/").lower() + "/"
+    return not any(h in posix for h in _SKIP_HINTS)
+
+
+def _scan_markers(repo: Path, suffixes: tuple[str, ...]) -> list[str]:
+    """Scan every in-scope *suffixes* file under *repo* for TODO/FIXME/HACK.
+
+    Probing four hard-coded top-level directory names and stopping at the first
+    one that held *any* matching file meant a monorepo (contracts under
+    ``packages/core/contracts/``) reported no markers at all, and a ``src/test/``
+    tree shadowed the real contracts under ``contracts/`` — test scaffolding's
+    TODOs surfaced as target concerns while the target's own never were. Walk
+    the tree once instead (as ``skeleton`` does), pruning vendored deps and
+    build output in place, and drop test/mock/script paths. (#3031)
+    """
+    candidates: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(repo):
+        dirnames[:] = [d for d in dirnames if d.lower() not in _SKIP_DIRS]
+        for name in filenames:
+            if Path(name).suffix.lower() in suffixes:
+                candidates.append(Path(dirpath) / name)
+
+    hits: list[str] = []
+    for path in sorted(candidates):
+        try:
+            rel = path.relative_to(repo)
+        except ValueError:
+            continue
+        if not _is_source_path(rel):
+            continue
+        try:
+            text = path.read_text(errors="replace")
+        except OSError:
+            continue
+        for i, line in enumerate(text.splitlines(), 1):
+            if _TODO_PATTERN.search(line):
+                hits.append(f"{rel.as_posix()}:{i}: {line.strip()}")
+    return hits
 
 
 def _scan_todo_fixme_hack(repo: Path) -> list[str]:
-    """Scan source files for TODO/FIXME/HACK/XXX markers."""
-    hits: list[str] = []
-    source_dirs = ["src", "contracts", "solidity", "protocol"]
-    for d in source_dirs:
-        src = repo / d
-        if not src.is_dir():
-            continue
-        found_sol = False
-        for sol in src.rglob("*.sol"):
-            found_sol = True
-            try:
-                text = sol.read_text(errors="replace")
-            except OSError:
-                continue
-            for i, line in enumerate(text.splitlines(), 1):
-                m = _TODO_PATTERN.search(line)
-                if m:
-                    try:
-                        rel = str(sol.relative_to(repo))
-                    except ValueError:
-                        rel = sol.name
-                    hits.append(f"{rel}:{i}: {line.strip()}")
-        if found_sol:
-            break  # stop at the first dir that actually holds .sol files
-    return hits
+    """Scan Solidity source files for TODO/FIXME/HACK/XXX markers."""
+    return _scan_markers(repo, (".sol",))
 
 
 # ── git-cliff ──────────────────────────────────────────────────────────────
@@ -148,72 +208,66 @@ def _detect_spec_drift_sources(repo: Path) -> SpecDriftSources:
     return sds
 
 
-# ── Soroban / Rust source helpers ──────────────────────────────────────────
-
-_RS_SOURCE_DIRS = ("src", "contracts", "crates", "programs")
+# ── Rust source helpers ────────────────────────────────────────────────────
 
 
 def _scan_todo_fixme_hack_rs(repo: Path) -> list[str]:
-    """Scan Rust source files for TODO/FIXME/HACK/XXX markers."""
-    hits: list[str] = []
-    source_dirs = list(_RS_SOURCE_DIRS)
-    for d in source_dirs:
-        src = repo / d
-        if not src.is_dir():
-            continue
-        found_rs = False
-        for rs in src.rglob("*.rs"):
-            parts = rs.relative_to(repo).parts
-            if "target" in parts:
-                continue
-            found_rs = True
-            try:
-                text = rs.read_text(errors="replace")
-            except OSError:
-                continue
-            for i, line in enumerate(text.splitlines(), 1):
-                m = _TODO_PATTERN.search(line)
-                if m:
-                    try:
-                        rel = str(rs.relative_to(repo))
-                    except ValueError:
-                        rel = rs.name
-                    hits.append(f"{rel}:{i}: {line.strip()}")
-        if found_rs:
-            break  # stop at the first dir that actually holds (non-target) .rs files
-    return hits
+    """Scan Rust source files for TODO/FIXME/HACK/XXX markers.
+
+    Kept as the Rust-only entry point for callers that want just that language;
+    the orchestrator scans every supported extension in one pass. (#3035)
+    """
+    return _scan_markers(repo, (".rs",))
+
+
+#: Appended to a document clipped at the collection budget, so a consumer can
+#: tell "the spec was read and clipped" from "the target ships no spec".
+_TRUNCATION_MARKER = "\n\n… [truncated at the documentation collection budget]"
+
+
+def _clip(text: str, budget: int) -> str:
+    """Clip *text* to *budget* chars, marking the clip.
+
+    A document bigger than the whole budget used to be dropped entirely, so a
+    70k-char README that inlines the protocol spec produced an *empty*
+    collected-docs — indistinguishable from a target with no documentation at
+    all, and the downstream spec-drift work then ran against no specification.
+    Keep the leading *budget* chars and say the tail was cut. (#3034)
+    """
+    if len(text) <= budget:
+        return text
+    return text[: max(budget - len(_TRUNCATION_MARKER), 0)] + _TRUNCATION_MARKER
 
 
 def _collect_docs(repo: Path, sds: SpecDriftSources, *, max_chars: int = 60_000) -> str:
     """Concatenate documentation content for the LLM prompt."""
+    # README first, then the whitepaper — and only a text-based one, a .pdf has
+    # no readable text here.
+    candidates = [sds.readme]
+    if sds.whitepaper and sds.whitepaper.endswith(".md"):
+        candidates.append(sds.whitepaper)
+
     parts: list[str] = []
     total = 0
-
-    # README
-    if sds.readme:
-        readme_path = repo / sds.readme
-        if readme_path.exists():
-            try:
-                text = readme_path.read_text(errors="replace")
-                header = f"## {sds.readme}\n\n"
-                if total + len(header) + len(text) <= max_chars:
-                    parts.append(header + text)
-                    total += len(header) + len(text)
-            except OSError:
-                pass
-
-    # Whitepaper (only if text-based)
-    if sds.whitepaper and sds.whitepaper.endswith(".md"):
-        wp_path = repo / sds.whitepaper
-        if wp_path.exists():
-            try:
-                text = wp_path.read_text(errors="replace")
-                header = f"## {sds.whitepaper}\n\n"
-                if total + len(header) + len(text) <= max_chars:
-                    parts.append(header + text)
-                    total += len(header) + len(text)
-            except OSError:
-                pass
+    for rel in candidates:
+        if not rel:
+            continue
+        path = repo / rel
+        if not path.exists():
+            continue
+        try:
+            text = path.read_text(errors="replace")
+        except OSError:
+            continue
+        header = f"## {rel}\n\n"
+        budget = max_chars - total - len(header)
+        # Too little room left to say anything the marker wouldn't swallow:
+        # drop this document rather than overshoot the budget.
+        if budget <= len(_TRUNCATION_MARKER):
+            continue
+        body = _clip(text, budget)
+        parts.append(header + body)
+        total += len(header) + len(body)
 
     return "\n\n".join(parts)
 
@@ -234,23 +288,19 @@ def run_doc_recon(
 
     recon = Recon()
 
-    # Detect Soroban
-    framework = fingerprint.get("framework", "")
-    if not framework:
-        framework = scope.get("target", {}).get("framework", "")
-    is_soroban = "soroban" in framework.lower() if framework else False
-
     # ── source markers (TODO/FIXME/HACK) ────────────────────────────────
     # Independent of git presence: a target delivered as a source snapshot
     # (no .git) must still surface developer-flagged concerns. (#953)
-    todos = (
-        _scan_todo_fixme_hack_rs(repo) if is_soroban
-        else _scan_todo_fixme_hack(repo)
-    )
+    # Every supported source language is scanned in one pass. Routing on the
+    # framework string ran the Rust scanner only for Soroban — and
+    # ``detect_framework`` never returns anything else Rust-shaped — so an
+    # Anchor / CosmWasm / ink! / Stylus (or Cairo / Move) target reported zero
+    # markers with its sources sitting right there. (#3035)
+    todos = _scan_markers(repo, _MARKER_SUFFIXES)
     save_raw(output_dir, "todo-fixme-hack", "\n".join(todos))
 
     # ── git history ─────────────────────────────────────────────────────
-    has_git = (repo / ".git").is_dir()
+    has_git = _has_git_history(repo)
     recent: list[str] = []
     contrib_count = 0
     changelog = ""
@@ -273,7 +323,7 @@ def run_doc_recon(
             changelog = _run_git_cliff(repo, output_dir)
     else:
         _log(
-            f"no .git directory — skipping git history "
+            f"not a git work tree — skipping git history "
             f"({len(todos)} TODO/FIXME/HACK markers still scanned)"
         )
 
@@ -302,9 +352,12 @@ def run_doc_recon(
     # artefact to avoid bloating it).
     summary_parts: list[str] = []
     if docs:
-        summary_parts.append(
-            f"collected {len(docs)} chars of docs (raw/collected-docs.txt)"
-        )
+        note = f"collected {len(docs)} chars of docs (raw/collected-docs.txt)"
+        # A clipped doc is still a doc: say so, so a consumer never reads the
+        # budget-limited excerpt as the complete specification. (#3034)
+        if _TRUNCATION_MARKER in docs:
+            note += " (clipped at the collection budget)"
+        summary_parts.append(note)
     if changelog:
         summary_parts.append(
             f"changelog: {len(changelog.splitlines())} lines (raw/git-cliff.txt)"

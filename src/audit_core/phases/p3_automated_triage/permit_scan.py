@@ -73,6 +73,11 @@ _PERMIT_CALL_RE = re.compile(r"\.\s*permit\s*\(")
 # permit (owner, permitSingle, signature) does not. Distinguishes the two calls.
 _EIP2612_ARGS_RE = re.compile(r"\bv\s*,\s*r\s*,\s*s\b|\bdeadline\b")
 
+# An intra-file call to a bare (non-method) identifier, e.g. an internal helper
+# `_permitTransferFrom(...)`. The lookbehind drops method calls (`permit.hash()`)
+# so only functions defined in this source resolve. (mirrors pause_coverage_scan)
+_CALL_RE = re.compile(r"(?<!\.)\b(\w+)\s*\(")
+
 
 @dataclass(frozen=True)
 class PermitIssue:
@@ -107,6 +112,34 @@ def _matching_paren(text: str, open_idx: int) -> int:
     return len(text) - 1
 
 
+def _call_closure(inner: str, name: str, bodies: dict[str, list[str]]) -> str:
+    """*inner* plus the body of every same-file function it transitively calls.
+
+    Permit2 implementations delegate the security-relevant step out of the entry
+    point: canonical `SignatureTransfer` consumes the unordered nonce in the
+    shared private `_permitTransferFrom` (via `_useUnorderedNonce`), and canonical
+    `AllowanceTransfer.permit` writes the signed `expiration` in the private
+    `_updateApproval`. Searching only the entry point's own body therefore read
+    Uniswap's own Permit2 as unsafe — four HIGH `nonce-not-consumed` findings on
+    `SignatureTransfer.sol` (#2565) and both `permit` overloads of
+    `AllowanceTransfer.sol` flagged as ignoring `expiration` (#2653). Walking the
+    intra-file call graph lets those token checks see through the delegation.
+    Cycles (self / mutual recursion) terminate via *seen*, keyed by function name.
+    """
+    seen: set[str] = {name}
+    parts: list[str] = [inner]
+    stack: list[str] = [inner]
+    while stack:
+        for callee in _CALL_RE.findall(stack.pop()):
+            if callee in seen or callee not in bodies:
+                continue
+            seen.add(callee)
+            for callee_body in bodies[callee]:
+                parts.append(callee_body)
+                stack.append(callee_body)
+    return "\n".join(parts)
+
+
 def find_permit_issues(sources: list[tuple[str, str]]) -> list[PermitIssue]:
     """Flag Permit2 / EIP-2612 permit hazards."""
     issues: list[PermitIssue] = []
@@ -115,7 +148,15 @@ def find_permit_issues(sources: list[tuple[str, str]]) -> list[PermitIssue]:
         if not _SCOPE_RE.search(text):
             continue
 
-        for name, body, line in _func_bodies(text):
+        funcs = _func_bodies(text)
+        # name -> the brace-delimited body of every same-file definition (a name
+        # can carry several overloads), so a token check can follow delegation
+        # into an internal helper instead of stopping at the entry point.
+        bodies: dict[str, list[str]] = {}
+        for fname, fbody, _fline in funcs:
+            bodies.setdefault(fname, []).append(fbody[fbody.find("{"):])
+
+        for name, body, line in funcs:
             inner = body[body.find("{"):]
 
             # 9.30 — EIP-2612 permit(...)-then-act with no try/catch (and no
@@ -144,8 +185,12 @@ def find_permit_issues(sources: list[tuple[str, str]]) -> list[PermitIssue]:
                     break  # one front-run finding per function
 
             # 9.10 — SignatureTransfer implementation doesn't consume the
-            # unordered nonce → the signed transfer is replayable.
-            if name in _SIG_IMPL_FN and not _NONCE_CONSUME_RE.search(inner):
+            # unordered nonce → the signed transfer is replayable. Searched over
+            # the same-file call closure, not just `inner`: the canonical Permit2
+            # entry points are pure delegations to `_permitTransferFrom`, which is
+            # where `_useUnorderedNonce` lives (#2565).
+            if name in _SIG_IMPL_FN and not _NONCE_CONSUME_RE.search(
+                    _call_closure(inner, name, bodies)):
                 issues.append(PermitIssue(
                     "permit2-sigtransfer-nonce-not-consumed", path, line,
                     f"function {name}",
@@ -166,9 +211,13 @@ def find_permit_issues(sources: list[tuple[str, str]]) -> list[PermitIssue]:
                     "EIP-712 struct hash that is verified"))
 
             # 9.11 — AllowanceTransfer permit ignores expiration → a standing,
-            # effectively unlimited allowance.
+            # effectively unlimited allowance. Searched over the same-file call
+            # closure for the same reason as 9.10: canonical `permit` (both the
+            # PermitSingle and PermitBatch overloads) honours `expiration` in the
+            # private `_updateApproval`, not in its own body (#2653).
             if name == "permit" and _ALLOWANCE_PERMIT_SIG_RE.search(body) \
-                    and not _EXPIRATION_RE.search(inner):
+                    and not _EXPIRATION_RE.search(
+                        _call_closure(inner, name, bodies)):
                 issues.append(PermitIssue(
                     "permit2-allowance-expiration-ignored", path, line,
                     f"function {name}",

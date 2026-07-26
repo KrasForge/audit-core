@@ -499,7 +499,12 @@ def test_equilibrium_prisoners_dilemma_honest_not_dominant():
     assert (1, 1) in res.pure_nash
     assert (0, 0) not in res.pure_nash
     # pure-Python path is exercised whenever nashpy is absent
-    assert res.method in ("pure-python", "nashpy")
+    # The verdict is always the pure-Python computation: `solve_game` decides
+    # dominance/Nash/IESDS before calling `mixed_equilibria` and never uses its
+    # result, so labelling the run "nashpy" attributed the verdict to a library
+    # that only annotated `mixed_equilibria_count`. (#2334)
+    assert res.method == "pure-python"
+    assert res.nashpy_used is (res.mixed_equilibria_count is not None)
 
 
 def test_equilibrium_stable_game_returns_honest_dominant():

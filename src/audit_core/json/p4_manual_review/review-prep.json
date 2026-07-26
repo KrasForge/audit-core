@@ -30,7 +30,8 @@
     {
       "tool": "",
       "passed": false,
-      "findings": []
+      "findings": [],
+      "skippedReason": ""
     }
   ],
   "gasPatterns": [
@@ -42,5 +43,15 @@
     }
   ],
   "notes": "",
-  "synthesisLeads": []
+  "synthesisLeads": [],
+  "laneRouting": {
+    "signals": [],
+    "lanes": [
+      {
+        "lane": "",
+        "because": []
+      }
+    ],
+    "skippedReason": ""
+  }
 }

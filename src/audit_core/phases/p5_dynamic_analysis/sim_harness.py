@@ -156,6 +156,47 @@ _GENERIC_BODY = """\
             "{bug_class} {sid} reproduces: adversarial best response beats honest");
     }}"""
 
+#: Where a runnable harness must live for Foundry to compile it. (#2276)
+_HARNESS_REL_DIR = "test/audit-core/sim-harnesses"
+
+#: Revert/skip reason marking a harness whose payoffs still come from the
+#: abstract engine rather than the target. (#2275)
+_UNWIRED_SENTINEL = "audit-core sim-harness not wired to the target"
+
+#: Injected at the top of every emitted test body. Every race body asserts
+#: `assertLe(adversarial, honest)` over compile-time constants copied from the
+#: abstract engine — and a strategy is only SURFACED when
+#: `adversarial - honest > 0` (`incentive_simulation`: `if delta <= 0: continue`)
+#: — so the assertion failed by construction whatever the target, and posture B
+#: recorded `forkValidation="reproduced"`: evidence that the exploit reproduces
+#: on the target, derived from numbers that never touched it. Skipping keeps the
+#: harness compilable and readable while making the unwired state resolve to
+#: `unknown` (degraded), which is the honest verdict. (#2275)
+_UNWIRED_GUARD = (
+    "        // Payoffs below are the ABSTRACT engine's own numbers; asserting\n"
+    "        // over them fails by construction and is NOT target evidence.\n"
+    "        // Wire the measurements, then set WIRED_TO_TARGET = true. (#2275)\n"
+    "        vm.skip(!WIRED_TO_TARGET);\n"
+)
+
+_WIRED_FLAG_DECL = (
+    "    // TODO(auditor): set true once the payoffs below are read from the\n"
+    "    // deployed/forked target rather than the abstract engine's constants.\n"
+    "    bool internal constant WIRED_TO_TARGET = false;\n"
+)
+
+_TEST_FN_OPEN_RE = re.compile(r"(function\s+test\w*\s*\([^)]*\)\s*public\s*\{)")
+
+
+def _guard_unwired(body: str) -> str:
+    """Inject the skip guard at the top of every ``test*`` function. (#2275)"""
+    return _TEST_FN_OPEN_RE.sub(lambda m: m.group(1) + "\n" + _UNWIRED_GUARD.rstrip("\n"), body)
+
+
+def _safe_filename(name: str) -> str:
+    """A filesystem- and match-path-safe basename for a strategy id."""
+    return re.sub(r"[^A-Za-z0-9._-]", "_", name or "strategy") or "strategy"
+
 _HARNESS_TEMPLATE = """\
 // SPDX-License-Identifier: MIT
 // audit-core Phase 5D — posture-C economic-race harness for strategy `{sid}` ({bug_class})
@@ -239,13 +280,16 @@ def _write_sim_harness(
     bug_class = str(strategy.get("bugClass") or "22")
     target_ref = _sanitize_target(target)
 
-    harness_dir = output_dir / "p5_dynamic_analysis" / "sim-harnesses"
+    # Foundry only compiles `src` / `test` / `script`, so a harness written under
+    # the audit output dir was NEVER discovered: posture B's
+    # `forge test --match-path <path>` matched nothing and `forkValidation` was
+    # structurally always "unknown" with degraded=True, whatever the target.
+    # Write into the repo's `test/audit-core/` like `gen_invariants` and
+    # `two_instance_harness` already do. (#2276)
+    harness_dir = Path(repo) / _HARNESS_REL_DIR
     harness_dir.mkdir(parents=True, exist_ok=True)
-    harness_file = harness_dir / f"{sid}.t.sol"
-    rel_path = (
-        str(harness_file.relative_to(repo))
-        if repo in harness_file.parents else str(harness_file)
-    )
+    harness_file = harness_dir / f"{_safe_filename(sid)}.t.sol"
+    rel_path = f"{_HARNESS_REL_DIR}/{harness_file.name}"
 
     honest = _scaled(strategy.get("honestPayoff"))
     adversarial = _scaled(strategy.get("adversarialPayoff"))
@@ -257,6 +301,8 @@ def _write_sim_harness(
         honest=honest, adversarial=adversarial,
         bug_class=bug_class, title=str(strategy.get("title") or ""), sid=sid,
     )
+
+    body = _WIRED_FLAG_DECL + "\n" + _guard_unwired(body)
 
     content = _HARNESS_TEMPLATE.format(
         sid=sid, bug_class=bug_class, target=target_ref, rel_path=rel_path,
@@ -288,6 +334,12 @@ def parse_validation_output(text: str) -> str:
     if not text or not text.strip():
         return "unknown"
     low = text.lower()
+
+    # A harness that is still reading the abstract engine's constants proves
+    # nothing about the target, whichever way it lands. Belt-and-braces for a
+    # forge-std without `vm.skip`, where the guard surfaces as a failure. (#2275)
+    if _UNWIRED_SENTINEL.lower() in low:
+        return "unknown"
 
     repro = (
         "[fail" in low                 # forge: [FAIL. Reason: ...]

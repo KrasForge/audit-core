@@ -33,6 +33,7 @@ import re
 from pathlib import Path
 
 from audit_core import runner
+from audit_core.dyn_dedupe import dedupe_dynamic_results
 from audit_core.models import (
     DynamicAnalysisResults,
     FileMutationSummary,
@@ -41,6 +42,8 @@ from audit_core.models import (
     MutationSurvivor,
     TruncatedFile,
 )
+from audit_core.phase_inputs import phase_output_dir
+from audit_core.sol_scope import in_scope_sol_files, select_sol_sources
 
 PHASE = "mutation-test"
 
@@ -168,6 +171,12 @@ def _mutants_for_line(rel: str, lineno: int, line: str) -> list[Mutant]:
     # original source line; guard detection stays on `line` (it is anchored at
     # the line start, and full-line comments are already dropped above).
     code = _strip_noncode(line)
+    # `mapping(address => uint256) public balances;` has no comparison, but the
+    # bare `code.find(">")` matched the `=>` arrow and emitted an ROR (and a
+    # BOR) mutant on every mapping declaration — phantoms that evict real
+    # mutants under the per-file cap. Blank the arrow tokens (length-preserving,
+    # so the displayed snippet and columns are unaffected). (#2342)
+    code = code.replace("=>", "  ").replace("->", "  ")
 
     # guard-removal: drop a whole require/assert guard. We do NOT return early:
     # the condition *inside* the guard must also be mutated. Relational and
@@ -233,21 +242,30 @@ def _mutants_for_line(rel: str, lineno: int, line: str) -> list[Mutant]:
 
 
 def _in_scope_sol_files(repo: Path, scope: dict | None) -> list[str]:
-    """In-scope .sol files relative to *repo* (skips test/lib/node_modules)."""
-    scope = scope or {}
-    in_scope: list[str] = scope.get("inScope", []) or []
-    out_scope: list[str] = scope.get("outOfScope", []) or []
-    files: list[str] = []
-    for p in repo.rglob("*.sol"):
-        rel = str(p.relative_to(repo))
-        if any(seg in rel for seg in ("test/", "tests/", "lib/", "node_modules/", "mock")):
-            continue
-        if out_scope and any(o in rel for o in out_scope):
-            continue
-        if in_scope and not any(s in rel for s in in_scope):
-            continue
-        files.append(rel)
-    return sorted(files)
+    """In-scope ``.sol`` files, relative to *repo*. See :mod:`audit_core.sol_scope`.
+
+    The exclusion list used to be matched as an unanchored, case-sensitive
+    substring of the whole path, so ``src/latest/…``, ``src/mylib/…`` and
+    ``src/protest/…`` were silently dropped while ``src/Mocks/…`` was kept.
+    (#2318)
+    """
+    return in_scope_sol_files(repo, scope)
+
+
+_BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
+
+
+def _blank_block_comments(text: str) -> str:
+    """Blank ``/* … */`` spans to spaces, preserving newlines and length. (#2319)
+
+    Line numbers and columns survive, so a mutant's reported ``line`` still
+    points at the real source line. Only *complete* blocks are blanked; a
+    single-line ``/* … */`` is handled by :func:`_strip_noncode` as before.
+    """
+    def _blank(m: re.Match[str]) -> str:
+        return "".join("\n" if c == "\n" else " " for c in m.group(0))
+
+    return _BLOCK_COMMENT_RE.sub(_blank, text)
 
 
 def _generate_plan(
@@ -263,7 +281,16 @@ def _generate_plan(
         except OSError:
             continue
         file_mutants: list[Mutant] = []
-        for lineno, line in enumerate(text.splitlines(), start=1):
+        # `_strip_noncode` is single-line and `_SKIP_LINE_RE` only skips lines
+        # that *start* with a comment marker, so the body lines of a multi-line
+        # `/* … */` block were mutated as if they were code — including
+        # guard-removal on a `require(` that does not exist in the compiled
+        # contract. Because `_generate_plan` truncates to the FIRST
+        # `max_per_file` mutants in line order, phantoms near the top of a file
+        # evicted real mutants from the plan. Blank block comments across the
+        # whole file first, length-preservingly so line numbers still line up.
+        # (#2319)
+        for lineno, line in enumerate(_blank_block_comments(text).splitlines(), 1):
             file_mutants.extend(_mutants_for_line(rel, lineno, line))
         generated = len(file_mutants)
         if generated > max_per_file:
@@ -309,7 +336,7 @@ def _load_verdicts(output_dir: Path | None) -> dict[str, str]:
     """
     if output_dir is None:
         return {}
-    vpath = output_dir / "p5_dynamic_analysis" / "mutation-verdicts.json"
+    vpath = phase_output_dir(output_dir, "p5_dynamic_analysis") / "mutation-verdicts.json"
     if not vpath.is_file():
         return {}
     try:
@@ -379,11 +406,16 @@ def run_mutation_testing(
     Returns a ``MutationResults`` payload as a dict. Degrades gracefully with no
     engine (status ``planned``) and never invokes tools when *skip_tools*.
     """
-    sol_files = _in_scope_sol_files(repo, scope)
+    # Surface what the scope filter dropped: a silent exclusion made
+    # `filesAnalyzed` under-report with no indication anything was skipped. (#2318)
+    selection = select_sol_sources(repo, scope)
+    sol_files = selection.files
     mutants, truncated = _generate_plan(repo, sol_files, max_per_file)
 
     engine, binary, available = _detect_engine()
     tool_invoked = False
+    engine_rc: int | None = None
+    engine_error = ""
     status = "planned"
 
     if available and not skip_tools and runner.which("forge"):
@@ -392,11 +424,23 @@ def run_mutation_testing(
         # in below. Invoke the detected *binary* with its engine-appropriate
         # subcommand (issue #1826). A failure here never aborts the plan.
         cmd = [binary, *_ENGINE_SUBCOMMANDS.get(engine, [])]
+        # The command carries no target, config or output path, so e.g.
+        # `vertigo run` fails immediately — and the outcome was swallowed by a
+        # bare `except: pass` while `toolInvoked: true` implied a campaign had
+        # been meaningfully attempted. Capture the return code and surface a
+        # failure in the notes; only claim `toolInvoked` when the process
+        # actually started. (#2320)
         try:
-            runner.run(cmd, cwd=repo, timeout=1800)
-        except Exception:  # noqa: BLE001 — engine failure must not break the plan
-            pass
-        tool_invoked = True
+            proc = runner.run(cmd, cwd=repo, timeout=1800)
+            # The process started, which is all `toolInvoked` ever meant.
+            tool_invoked = True
+            engine_rc = getattr(proc, "returncode", None)
+            tail = (
+                getattr(proc, "stderr", "") or getattr(proc, "stdout", "") or ""
+            ).strip().splitlines()
+            engine_error = tail[-1][:200] if tail else ""
+        except Exception as exc:  # noqa: BLE001 — engine failure must not break the plan
+            engine_rc, engine_error = -1, f"{type(exc).__name__}: {exc}"[:200]
 
     verdicts = _load_verdicts(output_dir)
     if verdicts and _apply_verdicts(mutants, verdicts) > 0:
@@ -412,9 +456,16 @@ def run_mutation_testing(
         for m in mutants if m.status == "survived"
     ]
 
+    # The score used to divide by the *verdicted* mutants only, so a partial or
+    # crashed engine run (one verdict against a 40-mutant plan) reported perfect
+    # test adequacy — 100% — which `fold_into_test_results` handed to p7/p8 as
+    # suite adequacy. Score over the whole plan: an unverdicted mutant is not a
+    # kill. When the run is partial, say so rather than quietly rescaling. (#2271)
     scored = counts["killed"] + counts["survived"]
+    total = len(mutants)
+    partial = status == "run" and total > 0 and scored < total
     score: float | None = (
-        round(counts["killed"] / scored, 4) if status == "run" and scored else None
+        round(counts["killed"] / total, 4) if status == "run" and total else None
     )
 
     if status == "run":
@@ -423,12 +474,27 @@ def run_mutation_testing(
             f"{counts['killed']} killed, {counts['survived']} survived"
             + (f", mutation score {score:.1%}" if score is not None else "")
         )
+        if partial:
+            notes += (
+                f" — PARTIAL: only {scored} of {total} planned mutant(s) carry a "
+                f"verdict; the {total - scored} unverdicted one(s) count as "
+                f"not-killed, so the score is a lower bound on adequacy"
+            )
     elif available:
         notes = (
             f"{engine} available but no verdicts produced; showing the static "
             f"mutation plan ({len(mutants)} candidate mutants). Drop per-mutant "
             f"verdicts in p5_dynamic_analysis/mutation-verdicts.json to score."
         )
+        if tool_invoked and engine_rc:
+            # audit-core invokes the engine with no target/config, so this is
+            # the expected outcome rather than a surprise — say so. (#2320)
+            notes += (
+                f" `{' '.join(cmd)}` exited {engine_rc}"
+                + (f": {engine_error}" if engine_error else "")
+                + " — audit-core does not pass the engine a target or output "
+                "path; run it yourself and drop the verdicts in."
+            )
     else:
         notes = (
             f"no mutation engine on PATH; static mutation plan only "
@@ -442,6 +508,9 @@ def run_mutation_testing(
         toolInvoked=tool_invoked,
         status=status,
         filesAnalyzed=len(sol_files),
+        excludedFiles=[
+            f"{path} ({reason})" for path, reason in sorted(selection.excluded.items())
+        ],
         operators=list(_OPERATORS),
         totalMutants=len(mutants),
         killed=counts["killed"],
@@ -503,4 +572,7 @@ def fold_into_test_results(existing: dict | None, result: dict) -> dict:
     summary = summarize_for_test_results(result)
     if summary is not None:
         data["mutationSummary"] = summary
-    return data
+    # Idempotent: folding the same run twice (halmos_check then
+    # formal_verify, or a re-run while tuning) must not duplicate a
+    # violation or a proven property. (#2254, #2295)
+    return dedupe_dynamic_results(data)

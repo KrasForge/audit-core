@@ -1,27 +1,13 @@
 {
   "dependencies": [],
-  "asyncBoundaries": [
-    { "pattern": "", "files": [] }
-  ],
-  "lifecycle": [
-    { "state": "", "entryFunctions": [], "exitFunctions": [], "files": [] }
-  ],
-  "timingDeps": [
-    { "pattern": "", "files": [] }
-  ],
+  "asyncBoundaries": [],
+  "lifecycle": [],
+  "timingDeps": [],
   "invariants": [],
-  "errorHandling": [
-    { "pattern": "", "files": [] }
-  ],
-  "encodingRisks": [
-    { "pattern": "", "files": [] }
-  ],
-  "livenessDeps": [
-    { "actor": "", "files": [], "impact": "" }
-  ],
-  "attackSurface": [
-    { "target": "", "priority": "", "rationale": "" }
-  ],
+  "errorHandling": [],
+  "encodingRisks": [],
+  "livenessDeps": [],
+  "attackSurface": [],
   "testCoverage": {
     "zeroCoverage": [],
     "lowBranchCoverage": [],

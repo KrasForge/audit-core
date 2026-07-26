@@ -51,6 +51,23 @@ def _qual(hit: dict) -> str:
     return f"{c}.{f}".strip(".") or str(hit.get("file", "") or "?")
 
 
+def _is_local_handler(send: dict, recv: dict) -> bool:
+    """Whether *recv* can handle the message *send* emits, in the same module.
+
+    Pairing is per *send*, not repo-global: a ``send`` in ``Router.sol`` is not
+    delivered to a handler declared in ``OApp.sol`` merely because both exist
+    somewhere in the repo. Contract identity decides when both hits carry one,
+    otherwise the file does. (#2504)
+    """
+    sc = str(send.get("contract", "") or "")
+    rc = str(recv.get("contract", "") or "")
+    if sc and rc:
+        return sc == rc
+    sf = str(send.get("file", "") or "")
+    rf = str(recv.get("file", "") or "")
+    return bool(sf) and sf == rf
+
+
 def run_message_catalog(
     repo: Path,
     *,
@@ -87,9 +104,13 @@ def run_message_catalog(
     }
 
     sends = [p for p in patterns if isinstance(p, dict) and p.get("pattern") == "send"]
+    # Only a `receive` hit is a message *handler*. A bare `decode` hit is an
+    # `abi.decode` anywhere in the repo — a codec/parse helper included — so
+    # admitting it into the handler set paired every send with every payload
+    # parser in the tree and reported `Lib.parse` as a cross-chain destination.
+    # (#2504)
     receives = [
-        p for p in patterns
-        if isinstance(p, dict) and p.get("pattern") in ("receive", "decode")
+        p for p in patterns if isinstance(p, dict) and p.get("pattern") == "receive"
     ]
     encodes = [p for p in patterns if isinstance(p, dict) and p.get("pattern") == "encode"]
 
@@ -107,10 +128,22 @@ def run_message_catalog(
         isinstance(p, dict) and p.get("pattern") == "verify" for p in patterns
     )
     peer_auth = has_verify and "missing-peer-check" not in bug_cats
-    failable = (
-        "hasRetryMechanism" in features
-        or any(isinstance(p, dict) and p.get("pattern") == "retry" for p in patterns)
-        or True  # cross-chain messages are failable unless proven atomic
+    # A cross-chain message is failable unless proven atomic: asynchronous
+    # delivery can revert, run out of gas or be censored regardless of what the
+    # source contract does, so this is a property of the transport, not of the
+    # code. The flag used to be a disjunction ending in `or True`, which made
+    # the two retry probes dead code *and* discarded the retry evidence the
+    # scan computed (#2556). The conservative default stands — but the retry
+    # evidence now travels on the edge notes, so a consumer deciding whether to
+    # model a stuck-message / liveness scenario can still read it.
+    failable = True
+    has_retry = "hasRetryMechanism" in features or any(
+        isinstance(p, dict) and p.get("pattern") == "retry" for p in patterns
+    )
+    retry_note = (
+        "retry/recovery path detected — a failed message can be re-driven locally"
+        if has_retry else
+        "no retry/recovery path detected — a failed message may wedge the channel"
     )
 
     # Best-effort payload shape: the nearest encode site (same file as the send).
@@ -123,16 +156,33 @@ def run_message_catalog(
 
     edges: list[MessageEdge] = []
     cross_instance_sends: list[str] = []
+    # (src site, dst contract+handler) pairs already emitted. Two receive hits
+    # in one handler — a `_lzReceive` matched on its header and again on a
+    # keyword inside its body — described the same edge twice. (#2504)
+    seen: set[tuple] = set()
     for send in sends:
         src = _qual(send)
-        if receives:
-            for recv in receives:
+        src_key = (
+            str(send.get("contract", "") or ""),
+            str(send.get("function", "") or ""),
+            str(send.get("file", "") or ""),
+            int(send.get("line", 0) or 0),
+        )
+        # Handlers reachable from THIS send, not every handler in the repo.
+        local = [r for r in receives if _is_local_handler(send, r)]
+        if local:
+            for recv in local:
+                key = (*src_key, str(recv.get("contract", "") or ""),
+                       str(recv.get("function", "") or ""))
+                if key in seen:
+                    continue
+                seen.add(key)
                 edges.append(MessageEdge(
                     id=f"MSG-{len(edges) + 1:03d}",
-                    srcContract=str(send.get("contract", "") or ""),
-                    srcFunction=str(send.get("function", "") or ""),
-                    srcFile=str(send.get("file", "") or ""),
-                    srcLine=int(send.get("line", 0) or 0),
+                    srcContract=src_key[0],
+                    srcFunction=src_key[1],
+                    srcFile=src_key[2],
+                    srcLine=src_key[3],
                     dstContract=str(recv.get("contract", "") or ""),
                     dstHandler=str(recv.get("function", "") or ""),
                     dstFile=str(recv.get("file", "") or ""),
@@ -142,18 +192,21 @@ def run_message_catalog(
                     replayProtected=replay_protected,
                     peerAuthenticated=peer_auth,
                     failable=failable,
-                    notes="",
+                    notes=retry_note,
                 ))
         else:
             # A send with no local receive handler is delivered to another
             # instance — the cross-instance edge a single-contract view misses.
+            # This is decided per send against the *filtered* candidate list, so
+            # a send in a module with no handler of its own stays cross-instance
+            # even when some other module in the repo receives. (#2504)
             cross_instance_sends.append(src)
             edges.append(MessageEdge(
                 id=f"MSG-{len(edges) + 1:03d}",
-                srcContract=str(send.get("contract", "") or ""),
-                srcFunction=str(send.get("function", "") or ""),
-                srcFile=str(send.get("file", "") or ""),
-                srcLine=int(send.get("line", 0) or 0),
+                srcContract=src_key[0],
+                srcFunction=src_key[1],
+                srcFile=src_key[2],
+                srcLine=src_key[3],
                 dstContract="(other instance)",
                 dstHandler="(remote handler)",
                 payloadShape=_payload_for(send),
@@ -161,14 +214,18 @@ def run_message_catalog(
                 replayProtected=replay_protected,
                 peerAuthenticated=peer_auth,
                 failable=failable,
-                notes="no local receive handler — delivered to a remote instance",
+                notes=(
+                    "no local receive handler — delivered to a remote instance; "
+                    + retry_note
+                ),
             ))
 
     note = (
         f"{len(edges)} message edge(s) from {len(sends)} send / "
-        f"{len(receives)} receive site(s); "
+        f"{len(receives)} receive site(s), "
+        f"{len(cross_instance_sends)} of them cross-instance; "
         f"ordered={ordered} replayProtected={replay_protected} "
-        f"peerAuth={peer_auth}"
+        f"peerAuth={peer_auth} retryPath={has_retry}"
         if edges else "no cross-chain message patterns found"
     )
     _log(note)

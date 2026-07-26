@@ -119,13 +119,38 @@ def _load_collect_mcp():
     return mod.collect_mcp
 
 
-def _mcp_tools_for(grouped: dict, group_ids) -> list[tuple[str, str]]:
-    """(name, one-line desc) for the given gating group ids, sorted by name."""
+#: Tools from the always-on ``core`` group that are genuine *phase* work items.
+#: The checklist advertised as Phase 0's exhaustive tool list omitted both,
+#: because the generator only read the gated ``p0`` group and these live in
+#: ``core`` — so a checklist-driven agent had no line item for the
+#: report→install→re-verify pre-flight and could close Phase 0 having never
+#: probed the toolchain, which is exactly the silently-thinned-later-phase
+#: failure the pre-flight exists to prevent. The rest of ``core``
+#: (``export_sarif``, ``run_pipeline``, ``set_verbosity``, the ``list_*``
+#: helpers, …) are cross-phase utilities, not per-phase steps, and listing them
+#: on all eleven checklists would manufacture spurious unreconciled items.
+#: (#2937)
+_CORE_PREFLIGHT = ("tools_report", "check_external_server_env")
+
+
+def _mcp_tools_for(grouped: dict, group_ids, extra: tuple[str, ...] = ()) -> \
+        list[tuple[str, str]]:
+    """(name, one-line desc) for the given gating group ids, sorted by name.
+
+    *extra* names tools from other groups (in practice the ``core`` pre-flight
+    pair) that belong on this phase's list. (#2937)
+    """
     rows: list[tuple[str, str]] = []
     for grp in group_ids:
         for name, desc, _params in grouped.get(grp, []):
             rows.append((name, desc))
-    return sorted(rows)
+    if extra:
+        wanted = set(extra)
+        for rows_in_group in grouped.values():
+            for name, desc, _params in rows_in_group:
+                if name in wanted:
+                    rows.append((name, desc))
+    return sorted(set(rows))
 
 
 def _external_bins_for(phase: str | None) -> list[tuple[str, str, str]]:
@@ -136,6 +161,42 @@ def _external_bins_for(phase: str | None) -> list[tuple[str, str, str]]:
 
     out = [(t.name, t.binary, t.install) for t in TOOLS if phase in t.phases]
     return sorted(out, key=lambda r: r[1])
+
+
+#: How the preamble tells the agent to decide which of the phase's tools apply.
+#: The p1/p2-derived wording was emitted unconditionally for all 14 skills, so
+#: the p0 checklist — the pipeline entry point, whose own docs say its inputs
+#: are "almost entirely external" — routed tool selection by artifacts that
+#: cannot exist yet (`audit-output/p1_fingerprinting/`, `p2_threat_modeling/`).
+#: The agent either stalled looking for them or ignored the only routing
+#: guidance it had and fell back to hand-picking, which is the exact failure
+#: the completeness contract targets. p0/p1 now route by what the repo itself
+#: shows; p2 routes by p1 alone (p1 has run, p2 is what p2 produces); p3+ keep
+#: the fingerprint + threat-model routing. (#3107)
+_ROUTE_BY_REPO = (
+    "route by what the target repo itself shows (framework and build system, "
+    "contract layout, upgrade model, engagement type, whether an RPC endpoint "
+    "or client answers are available)"
+)
+_ROUTE_BY_P1 = (
+    "route by what p1 fingerprinting found (protocol category, ERCs, upgrade "
+    "model, cross-chain/bridge surface, oracle/AMM usage)"
+)
+_ROUTE_BY_P1_P2 = (
+    "route by what p1 fingerprinting and the p2 threat model found (protocol "
+    "category, ERCs, upgrade model, cross-chain/bridge surface, oracle/AMM "
+    "usage)"
+)
+
+
+def _routing_clause(spec: SkillSpec) -> str:
+    """The "how do I decide which tools apply" clause for this skill's phase."""
+    phase = spec.set_phase.split(":")[0]
+    if phase in ("p0", "p1"):
+        return _ROUTE_BY_REPO
+    if phase == "p2":
+        return _ROUTE_BY_P1
+    return _ROUTE_BY_P1_P2
 
 
 def _header_note(spec: SkillSpec) -> list[str]:
@@ -164,7 +225,9 @@ def _header_note(spec: SkillSpec) -> list[str]:
 
 
 def render_checklist(spec: SkillSpec, grouped: dict) -> str:
-    mcp_tools = _mcp_tools_for(grouped, spec.mcp_groups)
+    mcp_tools = _mcp_tools_for(
+        grouped, spec.mcp_groups,
+        _CORE_PREFLIGHT if spec.set_phase == "p0" else ())
     bins = _external_bins_for(spec.ext_phase)
     # "p3-scan:erc" → "3", "p10" → "10", "p3" → "3".
     phase_num = spec.set_phase.split(":")[0].removeprefix("p").removesuffix("-scan")
@@ -186,11 +249,9 @@ def render_checklist(spec: SkillSpec, grouped: dict) -> str:
     L.append("")
     L.append(
         f"Call `set_phase(\"{spec.set_phase}\")` first. **Run every tool below whose "
-        "precondition the target meets** — route by what p1 fingerprinting and the "
-        "p2 threat model found (protocol category, ERCs, upgrade model, "
-        "cross-chain/bridge surface, oracle/AMM usage). A tool is left unrun only "
-        "when it is genuinely **N/A** for the target (record why) or its external "
-        "binary is **absent** (it no-ops with a `skippedReason`). Close the "
+        f"precondition the target meets** — {_routing_clause(spec)}. A tool is left "
+        "unrun only when it is genuinely **N/A** for the target (record why) or its "
+        "external binary is **absent** (it no-ops with a `skippedReason`). Close the "
         f"{label} by reconciling **run / N/A / skipped**. Lead: `{spec.lead}` · "
         f"command: `{spec.command}`."
     )

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from pathlib import Path
 
 from audit_core.models import SimilarityMatch
+from audit_core.phases.p1_fingerprinting import similarity_fingerprint as sfp
 from audit_core.phases.p1_fingerprinting.similarity_fingerprint import (
     _build_local_registry,
     _compare_to_registry,
@@ -903,3 +905,932 @@ class TestSelectorSetCaching:
         )
         assert len(similar) == 1
         assert similar[0].matchType == "selector-overlap"
+
+
+# ── #2655 regression tests ────────────────────────────────────────────────
+
+
+def _fake_run(recorder: list, code: str = "0x608060405200"):
+    """A ``run`` stand-in: ``cast code`` returns *code*, everything else fails."""
+    def _run(cmd, cwd=None, timeout=None, **kwargs):
+        recorder.append(list(cmd))
+        if list(cmd[:2]) == ["cast", "code"]:
+            return subprocess.CompletedProcess(cmd, 0, code + "\n", "")
+        return subprocess.CompletedProcess(cmd, 1, "", "")
+    return _run
+
+
+class TestOnChainLayerUsesScopeRpcUrl:
+    """#2655: the RPC came from environment["rpcEndpoints"], a key no producer
+    writes, so ``if has_cast and default_rpc`` was never true and the whole
+    on-chain sub-layer never ran — every address-based audit silently got a
+    selector-only verdict with bytecodeHash="" and codeSize=0."""
+
+    def test_extract_addresses_carries_rpc_url(self):
+        scope = {
+            "chains": [
+                {
+                    "chainId": 1,
+                    "rpcUrl": "https://eth.example",
+                    "addresses": {"vault": "0xAAA"},
+                },
+                {"chainId": 10, "rpcUrl": "https://op.example",
+                 "addresses": ["0xBBB"]},
+            ]
+        }
+        entries = _extract_addresses(scope)
+        assert [e["rpcUrl"] for e in entries] == [
+            "https://eth.example", "https://op.example",
+        ]
+
+    def test_non_dict_chain_entry_degrades(self):
+        # A malformed chains[] element must not raise out of the phase.
+        scope = {"chains": [None, "junk", {"chainId": 1,
+                                           "addresses": {"v": "0xAAA"}}]}
+        assert len(_extract_addresses(scope)) == 1
+
+    def test_bytecode_fetched_from_scope_rpc(self, tmp_path, monkeypatch):
+        calls: list[list[str]] = []
+        monkeypatch.setattr(sfp, "which", lambda name: name == "cast")
+        monkeypatch.setattr(sfp, "run", _fake_run(calls))
+
+        scope = {"chains": [{
+            "chainId": 1,
+            "rpcUrl": "https://eth.example",
+            "addresses": {"vault": "0xAAA"},
+        }]}
+        result = run_similarity_fingerprint(
+            tmp_path, scope=scope, fingerprint={}, environment={},
+            skip_tools=False,
+        )
+        assert len(result) == 1
+        # Before the fix: bytecodeHash "" and codeSize 0 for every address.
+        assert result[0].bytecodeHash != ""
+        assert result[0].codeSize == 6
+        assert ["cast", "code", "0xAAA", "--rpc-url",
+                "https://eth.example"] in calls
+
+    def test_environment_rpc_endpoints_still_honoured(self, tmp_path, monkeypatch):
+        # The legacy key remains a fallback for a hand-written environment.
+        calls: list[list[str]] = []
+        monkeypatch.setattr(sfp, "which", lambda name: name == "cast")
+        monkeypatch.setattr(sfp, "run", _fake_run(calls))
+
+        scope = {"chains": [{"chainId": 1, "addresses": {"vault": "0xAAA"}}]}
+        result = run_similarity_fingerprint(
+            tmp_path, scope=scope, fingerprint={},
+            environment={"rpcEndpoints": ["https://legacy.example"]},
+            skip_tools=False,
+        )
+        assert result[0].bytecodeHash != ""
+        assert ["cast", "code", "0xAAA", "--rpc-url",
+                "https://legacy.example"] in calls
+
+
+# ── #2874 regression tests ────────────────────────────────────────────────
+
+
+class TestLineCommentInsideStringLiteral:
+    """#2874: ``//`` inside a string literal (an ``ipfs://`` base URI) made the
+    comment regex delete the rest of that line, so two token contracts
+    differing only in that URI hashed equal and were reported as a
+    confidence-1.0 source clone."""
+
+    _SRC = (
+        "contract T {\n"
+        '  string public constant BASE_URI = "ipfs://QmAAAAAAAA";\n'
+        "  uint x;\n"
+        "}"
+    )
+
+    def test_uri_and_line_remainder_preserved(self):
+        norm = normalise_source(self._SRC)
+        assert 'BASE_URI = "ipfs://QmAAAAAAAA";' in norm
+        assert "uint x;" in norm
+
+    def test_differing_uris_hash_differently(self):
+        other = self._SRC.replace("QmAAAAAAAA", "QmBBBBBBBB")
+        assert source_hash(self._SRC) != source_hash(other)
+
+    def test_real_comment_after_a_string_still_stripped(self):
+        src = 'contract T { string s = "https://x"; // secret note\n uint y; }'
+        norm = normalise_source(src)
+        assert "secret note" not in norm
+        assert '"https://x";' in norm
+        assert "uint y;" in norm
+
+    def test_escaped_quote_does_not_leak_string_state(self):
+        src = 'contract T { string s = "a\\"b"; // note\n uint y; }'
+        norm = normalise_source(src)
+        assert "note" not in norm
+        assert "uint y;" in norm
+
+    def test_unterminated_quote_does_not_swallow_file(self):
+        # A newline closes the literal state, so a stray quote cannot make the
+        # rest of the file look like one string.
+        src = 'contract T { string s = "oops;\n uint y; }'
+        assert "uint y;" in normalise_source(src)
+
+    def test_block_comment_still_stripped_and_separates_tokens(self):
+        assert normalise_source("uint/*c*/x;") == "uint x;"
+
+    def test_no_false_source_clone_for_differing_uris(self, tmp_path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "TokenA.sol").write_text(self._SRC)
+        (src / "TokenB.sol").write_text(
+            self._SRC.replace("QmAAAAAAAA", "QmBBBBBBBB")
+        )
+        result = run_similarity_fingerprint(
+            tmp_path, scope={}, fingerprint={}, environment={},
+            skip_tools=True,
+        )
+        assert result == []
+
+
+# ── #2879 regression tests ────────────────────────────────────────────────
+
+
+def _make_lib_tree(tmp_path: Path) -> None:
+    """A Foundry layout with first-party src/ and a vendored lib/ tree."""
+    (tmp_path / "src").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "src" / "Vault.sol").write_text("contract Vault { uint a; }")
+    dep = tmp_path / "lib" / "forge-std" / "src"
+    dep.mkdir(parents=True)
+    (dep / "Test.sol").write_text("contract Test { uint t; }")
+    # Foundry vendors nested copies of the same dependency.
+    nested = tmp_path / "lib" / "openzeppelin-contracts" / "lib" / "forge-std" / "src"
+    nested.mkdir(parents=True)
+    (nested / "Test.sol").write_text("contract Test { uint t; }")
+
+
+class TestFirstPartySourcesOnly:
+    """#2879: ``lib/`` was walked despite the docstring and sorts before
+    ``src/``, so diffyscan compared the deployed contract against
+    forge-std/Test.sol and slither-simil burned its 5-file budget on
+    dependencies — and Foundry's nested vendored copies were emitted as
+    confidence-1.0 source clones."""
+
+    def test_lib_not_scanned(self, tmp_path):
+        _make_lib_tree(tmp_path)
+        sols = _find_solidity_sources(tmp_path)
+        assert [p.name for p in sols] == ["Vault.sol"]
+
+    def test_vendored_duplicates_are_not_source_clones(self, tmp_path):
+        _make_lib_tree(tmp_path)
+        result = run_similarity_fingerprint(
+            tmp_path, scope={}, fingerprint={}, environment={},
+            skip_tools=True,
+        )
+        assert result == []
+
+    def test_diffyscan_targets_first_party_source(self, tmp_path, monkeypatch):
+        _make_lib_tree(tmp_path)
+        configs: list[dict] = []
+
+        def _run(cmd, cwd=None, timeout=None, **kwargs):
+            if list(cmd[:2]) == ["cast", "code"]:
+                return subprocess.CompletedProcess(cmd, 0, "0x608060405200\n", "")
+            if cmd and cmd[0] == "diffyscan":
+                # The config is deleted once the run returns, so read it here.
+                configs.append(json.loads(Path(cmd[2]).read_text()))
+            return subprocess.CompletedProcess(cmd, 1, "", "")
+
+        monkeypatch.setattr(
+            sfp, "which", lambda name: name in ("cast", "diffyscan")
+        )
+        monkeypatch.setattr(sfp, "run", _run)
+
+        scope = {"chains": [{
+            "chainId": 1,
+            "rpcUrl": "https://eth.example",
+            "addresses": {"vault": "0xAAA"},
+        }]}
+        run_similarity_fingerprint(
+            tmp_path, scope=scope, fingerprint={}, environment={},
+            skip_tools=False,
+        )
+        assert len(configs) == 1
+        # Before the fix this named lib/forge-std/src/Test.sol — a guaranteed
+        # meaningless "deployed != source" verdict.
+        target = next(iter(configs[0]["contracts"].values()))
+        assert target.endswith("src/Vault.sol")
+
+
+# ── #2883 regression tests ────────────────────────────────────────────────
+
+
+def _make_hardhat_artifact(
+    tmp_path: Path, name: str, bytecode: str, abi: list | None = None,
+) -> Path:
+    arts = tmp_path / "artifacts" / "contracts" / f"{name}.sol"
+    arts.mkdir(parents=True, exist_ok=True)
+    art = arts / f"{name}.json"
+    data: dict = {
+        "_format": "hh-sol-artifact-1",
+        "deployedBytecode": bytecode,
+        "bytecode": bytecode,
+    }
+    if abi is not None:
+        data["abi"] = abi
+    art.write_text(json.dumps(data))
+    return art
+
+
+class TestSameContractTwoToolchains:
+    """#2883: self-exclusion keyed on the artefact *path*, so the Foundry and
+    Hardhat builds of one contract were two registry entries and each was
+    reported as a 0.95-confidence ``normalised-bytecode`` clone of the other —
+    a clone verdict where nothing was cloned."""
+
+    _CODE = "608060405260" * 5
+
+    def _build_hybrid(self, tmp_path: Path) -> None:
+        meta_f = "a2646970667358" + "aa" * 3 + "000a"
+        meta_h = "a2646970667358" + "bb" * 3 + "000a"
+        _make_foundry_artifact(tmp_path, "Token", self._CODE + meta_f, abi=[])
+        _make_hardhat_artifact(
+            tmp_path, "Token", "0x" + self._CODE + meta_h, abi=[],
+        )
+
+    def test_registry_folds_the_duplicate_build(self, tmp_path):
+        self._build_hybrid(tmp_path)
+        reg = _build_local_registry(tmp_path)
+        assert len(reg) == 1
+        assert reg[0]["contract"] == "Token"
+        # The alternate artefact path is kept, not discarded.
+        assert any("artifacts" in p for p in reg[0]["alsoBuiltAs"])
+
+    def test_no_self_clone_reported(self, tmp_path):
+        self._build_hybrid(tmp_path)
+        result = run_similarity_fingerprint(
+            tmp_path, scope={}, fingerprint={}, environment={},
+            skip_tools=True,
+        )
+        assert result == []
+
+    def test_same_name_different_code_still_compared(self, tmp_path):
+        # Over-suppression guard: two genuinely different contracts that happen
+        # to share a name must stay separate registry entries.
+        _make_foundry_artifact(tmp_path, "Token", "608060405200", abi=[])
+        _make_hardhat_artifact(tmp_path, "Token", "0x608060405201", abi=[])
+        reg = _build_local_registry(tmp_path)
+        assert len(reg) == 2
+
+    def test_distinct_contracts_still_clone_matched(self, tmp_path):
+        # Over-suppression guard: a real clone between differently-named
+        # contracts is still reported.
+        _make_foundry_artifact(tmp_path, "Token", "608060405200")
+        _make_foundry_artifact(tmp_path, "TokenClone", "608060405200")
+        result = run_similarity_fingerprint(
+            tmp_path, scope={}, fingerprint={}, environment={},
+            skip_tools=True,
+        )
+        assert [r for r in result if r.cloneOf]
+
+
+# ── #2886 regression tests ────────────────────────────────────────────────
+
+
+_ERC20_ABI = [
+    {"type": "function", "name": "transfer",
+     "inputs": [{"type": "address"}, {"type": "uint256"}]},
+    {"type": "function", "name": "approve",
+     "inputs": [{"type": "address"}, {"type": "uint256"}]},
+    {"type": "function", "name": "balanceOf",
+     "inputs": [{"type": "address"}]},
+]
+
+
+class TestSelfComparisonCaps:
+    """#2886: the O(n²) self-comparison appended an uncapped ``similarTo``
+    list, so a selector-similar cluster of build artefacts produced
+    quadratically many matches (1200 artefacts → 1.4M matches → a 199 MB
+    fingerprint.json every later phase re-reads)."""
+
+    def test_matches_capped_and_truncation_recorded(self, tmp_path):
+        for i in range(40):
+            _make_foundry_artifact(
+                tmp_path, f"Mock{i}", f"60806040{i:04x}", _ERC20_ABI,
+            )
+        result = run_similarity_fingerprint(
+            tmp_path, scope={}, fingerprint={}, environment={},
+            skip_tools=True,
+        )
+        assert len(result) == 40
+        for r in result:
+            # Before the fix each entry carried all 39 pairwise matches.
+            assert len(r.similarTo) == 25
+            assert r.selectorOverlap["matchesTruncated"] == 14
+            assert "similarTo capped" in r.notes
+
+    def test_selector_scan_skipped_above_registry_cap(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(sfp, "_MAX_SELECTOR_OVERLAP_ARTEFACTS", 2)
+        _make_foundry_artifact(tmp_path, "A", "608060405200", _ERC20_ABI)
+        _make_foundry_artifact(tmp_path, "B", "608060405200", _ERC20_ABI)
+        _make_foundry_artifact(tmp_path, "C", "608060405201", _ERC20_ABI)
+
+        result = run_similarity_fingerprint(
+            tmp_path, scope={}, fingerprint={}, environment={},
+            skip_tools=True,
+        )
+        # A/B still match on bytecode hash; C's selector-only match is dropped.
+        assert len(result) == 2
+        for r in result:
+            assert all(m.matchType == "exact-bytecode" for m in r.similarTo)
+            # A comparison that did not fully run must say so.
+            assert "selector-overlap comparison skipped" in r.notes
+            assert r.selectorOverlap["selectorComparisonSkipped"] is True
+
+    def test_skip_recorded_even_when_nothing_matched(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(sfp, "_MAX_SELECTOR_OVERLAP_ARTEFACTS", 1)
+        _make_foundry_artifact(tmp_path, "A", "608060405200", _ERC20_ABI)
+        _make_foundry_artifact(tmp_path, "B", "608060405201", _ERC20_ABI)
+
+        out = tmp_path / "output"
+        result = run_similarity_fingerprint(
+            tmp_path, scope={}, fingerprint={}, environment={},
+            output_dir=out, skip_tools=True,
+        )
+        # "empty ≠ clean": a half-run comparison must not look like a clean one.
+        assert len(result) == 1
+        assert "selector-overlap comparison skipped" in result[0].notes
+        raw = (out / "raw" / "artefact-similarity.txt").read_text()
+        assert "skipped" in raw
+
+    def test_cap_keeps_the_strongest_matches(self):
+        matches = [
+            SimilarityMatch(name=f"m{i}", matchType="selector-overlap",
+                            similarity=0.5)
+            for i in range(30)
+        ]
+        matches.append(SimilarityMatch(
+            name="clone", matchType="exact-bytecode", similarity=1.0,
+        ))
+        kept, dropped = sfp._cap_matches(matches)
+        assert dropped == 6
+        assert kept[0].matchType == "exact-bytecode"
+
+
+# ── #3109 regression tests ────────────────────────────────────────────────
+
+
+class TestArtefactFilterKeepsDebugNamedContracts:
+    """#3109: the ``.dbg.json`` exclusion was the substring test ``"debug" in
+    p.name.lower()`` over the whole filename, so legitimately named contracts
+    were silently removed from the clone registry."""
+
+    def test_debug_named_contracts_are_kept(self, tmp_path):
+        # DebugToken.json and SafeCastDebugger.json used to vanish from the
+        # registry, so a DebugToken that is a byte-identical copy of an upstream
+        # contract was never flagged as a clone. (#3109)
+        for name in ("DebugToken", "Vault", "SafeCastDebugger"):
+            _make_foundry_artifact(tmp_path, name, "608060405200")
+        names = [p.name for p in _find_foundry_artifacts(tmp_path)]
+        assert names == [
+            "DebugToken.json", "SafeCastDebugger.json", "Vault.json",
+        ]
+
+    def test_hardhat_debug_named_contract_is_kept(self, tmp_path):
+        # The Hardhat finder carried the same substring test. (#3109)
+        _make_hardhat_artifact(tmp_path, "DebugToken", "0x608060405200")
+        assert [p.name for p in _find_hardhat_artifacts(tmp_path)] == [
+            "DebugToken.json",
+        ]
+
+    def test_dbg_sidecar_still_skipped(self, tmp_path):
+        # Over-suppression guard: the real Hardhat debug sidecar must still go.
+        out = tmp_path / "out" / "Token.sol"
+        out.mkdir(parents=True)
+        (out / "Token.json").write_text(json.dumps({"abi": []}))
+        (out / "Token.dbg.json").write_text("{}")
+        assert [p.name for p in _find_foundry_artifacts(tmp_path)] == [
+            "Token.json",
+        ]
+
+    def test_repo_below_a_cache_directory_is_still_scanned(self, tmp_path):
+        # ``"cache" in p.parts`` tested the *absolute* path, so a repo checked
+        # out below any directory named ``cache`` lost its entire registry —
+        # no clone comparison at all, reported as a clean result. (#3109)
+        repo = tmp_path / "cache" / "repo"
+        _make_foundry_artifact(repo, "Vault", "608060405200")
+        assert [p.name for p in _find_foundry_artifacts(repo)] == ["Vault.json"]
+
+    def test_debug_named_clone_is_detected(self, tmp_path):
+        # End to end: the dropped artefact means a real clone goes unreported.
+        _make_foundry_artifact(tmp_path, "DebugToken", "608060405200")
+        _make_foundry_artifact(tmp_path, "Upstream", "608060405200")
+        result = run_similarity_fingerprint(
+            tmp_path, scope={}, fingerprint={}, environment={},
+            skip_tools=True,
+        )
+        assert [r for r in result if r.cloneOf]
+
+
+# ── #3112 regression tests ────────────────────────────────────────────────
+
+
+class TestBuildInfoDumpsNotIngested:
+    """#3112: the finders returned the toolchains' ``build-info/*.json`` solc
+    dumps, which ``_build_local_registry`` then fully read + ``json.loads``-ed
+    (50-500 MB each on a mid-size project) only to discard for having no
+    top-level bytecode key."""
+
+    def test_foundry_build_info_skipped(self, tmp_path):
+        _make_foundry_artifact(tmp_path, "Token", "608060405200")
+        bi = tmp_path / "out" / "build-info"
+        bi.mkdir(parents=True)
+        (bi / "deadbeef.json").write_text(json.dumps({"solcVersion": "0.8.24"}))
+        assert [p.name for p in _find_foundry_artifacts(tmp_path)] == [
+            "Token.json",
+        ]
+
+    def test_hardhat_build_info_skipped_in_artifacts_fallback(self, tmp_path):
+        # paths.sources = "./src" → artifacts/contracts is absent, the fallback
+        # selects artifacts/, and the rglob walked into build-info/. (#3112)
+        d = tmp_path / "artifacts" / "src" / "Token.sol"
+        d.mkdir(parents=True)
+        (d / "Token.json").write_text(json.dumps({"abi": []}))
+        bi = tmp_path / "artifacts" / "build-info"
+        bi.mkdir(parents=True)
+        (bi / "deadbeef.json").write_text(json.dumps({"solcVersion": "0.8.24"}))
+        assert [p.name for p in _find_hardhat_artifacts(tmp_path)] == [
+            "Token.json",
+        ]
+
+    def test_repo_below_a_build_info_directory_is_still_scanned(self, tmp_path):
+        # The skip is matched relative to the artefact root, so it cannot repeat
+        # the absolute-path mistake the "cache" test made. (#3109, #3112)
+        repo = tmp_path / "build-info" / "repo"
+        _make_foundry_artifact(repo, "Vault", "608060405200")
+        assert [p.name for p in _find_foundry_artifacts(repo)] == ["Vault.json"]
+
+    def test_build_info_never_parsed_into_registry(self, tmp_path):
+        _make_foundry_artifact(tmp_path, "Token", "608060405200")
+        bi = tmp_path / "out" / "build-info"
+        bi.mkdir(parents=True)
+        (bi / "deadbeef.json").write_text(json.dumps({"solcVersion": "0.8.24"}))
+        reg = _build_local_registry(tmp_path)
+        assert [e["contract"] for e in reg] == ["Token"]
+
+
+# ── #3113 regression tests ────────────────────────────────────────────────
+
+
+class TestChainsIsNotAList:
+    """#3113: ``_extract_addresses`` iterated ``scope["chains"]`` with no guard
+    that it is a list, so a scope.json carrying a non-iterable shape raised
+    TypeError out of the orchestrator and phase 1.3.5 produced nothing."""
+
+    def test_non_iterable_chains_degrades(self):
+        # A hand-edited scope.json with a scalar ``chains`` aborted the whole
+        # phase instead of degrading to "no on-chain targets". (#3113)
+        assert _extract_addresses({"chains": 1}) == []
+
+    def test_chain_id_keyed_map_degrades(self):
+        # The map-keyed-by-chain-id shape is not understood, but it must
+        # degrade rather than raise. (#3113)
+        scope = {"chains": {"1": {"addresses": {"vault": "0xAAA"}}}}
+        assert _extract_addresses(scope) == []
+
+    def test_well_formed_chains_still_extracted(self):
+        # Over-suppression guard: the real shape still yields its addresses.
+        scope = {"chains": [{"chainId": 1, "addresses": {"vault": "0xAAA"}}]}
+        assert len(_extract_addresses(scope)) == 1
+
+    def test_phase_survives_non_iterable_chains(self, tmp_path):
+        result = run_similarity_fingerprint(
+            tmp_path, scope={"chains": 1}, fingerprint={}, environment={},
+            skip_tools=True,
+        )
+        assert result == []
+
+
+# ── #3117 regression tests ────────────────────────────────────────────────
+
+
+_IERC20_ABI = [
+    {"type": "function", "name": n, "inputs": [{"type": "address"}]}
+    for n in ("transfer", "approve", "balanceOf", "allowance", "totalSupply",
+              "transferFrom")
+]
+
+
+class TestInterfaceArtefactsAreNotCloneCandidates:
+    """#3117: an interface/abstract artefact's ``deployedBytecode`` is the
+    *truthy* string "0x", so ``if not bc: continue`` did not filter it — it
+    entered the registry with bytecodeHash=""/codeSize=0 but a full selector
+    set and then matched its own implementation on selector overlap."""
+
+    def _build(self, tmp_path):
+        _make_foundry_artifact(tmp_path, "IERC20", "0x", _IERC20_ABI)
+        _make_foundry_artifact(
+            tmp_path, "Token", "0x" + "60" * 120,
+            _IERC20_ABI + [{"type": "function", "name": "mint", "inputs": []}],
+        )
+
+    def test_interface_not_registered(self, tmp_path):
+        # The IERC20 entry carried bytecodeHash="" and codeSize=0 — an artefact
+        # with no deployed code says nothing about cloning. (#3117)
+        self._build(tmp_path)
+        reg = _build_local_registry(tmp_path)
+        assert [e["contract"] for e in reg] == ["Token"]
+
+    def test_no_selector_match_against_own_interface(self, tmp_path):
+        # Token was reported as 0.8571 selector-overlap similar to its own
+        # IERC20 declaration, at confidenceScore 0.6857 — a "resembles a known
+        # contract" hit that costs an auditor as much as a missed bug. (#3117)
+        self._build(tmp_path)
+        result = run_similarity_fingerprint(
+            tmp_path, scope={}, fingerprint={}, environment={},
+            skip_tools=True,
+        )
+        assert result == []
+
+    def test_real_selector_clone_still_detected(self, tmp_path):
+        # Over-suppression guard: two contracts that both have deployed code
+        # and overlapping selectors are still matched.
+        _make_foundry_artifact(tmp_path, "TokenA", "0x" + "60" * 120,
+                               _IERC20_ABI)
+        _make_foundry_artifact(tmp_path, "TokenB", "0x" + "61" * 120,
+                               _IERC20_ABI)
+        result = run_similarity_fingerprint(
+            tmp_path, scope={}, fingerprint={}, environment={},
+            skip_tools=True,
+        )
+        assert [
+            r for r in result
+            if any(m.matchType == "selector-overlap" for m in r.similarTo)
+        ]
+
+
+# ── #3120 regression tests ────────────────────────────────────────────────
+
+
+class TestEtherscanSourceFormats:
+    """#3120: only the standard-json ``sources`` shape was implemented, so
+    Etherscan's legacy multi-file map hit the dict branch, found no ``sources``
+    key and returned [] having written nothing and warned nobody."""
+
+    def test_legacy_multifile_map_written(self, tmp_path):
+        # Nothing reached disk, so the clone comparison found no local source
+        # for the address and reported no source-clone match — a silent false
+        # negative indistinguishable from a clean result. (#3120)
+        payload = json.dumps({
+            "Vault.sol": {"content": "contract V {}"},
+            "lib/Lib.sol": {"content": "library L {}"},
+        })
+        written = _write_etherscan_source_to_disk(tmp_path, "Vault", payload)
+        assert sorted(written) == ["src/Vault.sol", "src/lib/Lib.sol"]
+        assert (tmp_path / "src" / "Vault.sol").read_text() == "contract V {}"
+
+    def test_legacy_multifile_map_confines_path_traversal(self, tmp_path):
+        # The legacy branch gets the same src/ confinement as the tested one.
+        payload = json.dumps({
+            "Vault.sol": {"content": "contract V {}"},
+            "../evil_escape.sol": {"content": "PWNED"},
+        })
+        written = _write_etherscan_source_to_disk(tmp_path, "Vault", payload)
+        assert written == ["src/Vault.sol"]
+        assert not (tmp_path / "evil_escape.sol").exists()
+
+    def test_standard_json_still_written(self, tmp_path):
+        payload = json.dumps({
+            "language": "Solidity",
+            "sources": {"contracts/Vault.sol": {"content": "contract V {}"}},
+        })
+        written = _write_etherscan_source_to_disk(tmp_path, "Vault", payload)
+        assert written == ["src/contracts/Vault.sol"]
+
+    def test_double_braced_standard_json_written(self, tmp_path):
+        # Format 3 of the docstring: Etherscan wraps the JSON in extra braces.
+        inner = json.dumps({
+            "language": "Solidity",
+            "sources": {"Vault.sol": {"content": "contract V {}"}},
+        })
+        written = _write_etherscan_source_to_disk(
+            tmp_path, "Vault", "{" + inner + "}",
+        )
+        assert written == ["src/Vault.sol"]
+
+    def test_plain_solidity_string_written(self, tmp_path):
+        written = _write_etherscan_source_to_disk(
+            tmp_path, "Vault", "contract Vault {}",
+        )
+        assert written == ["src/Vault.sol"]
+        assert (tmp_path / "src" / "Vault.sol").exists()
+
+    def test_unrecognised_json_object_writes_nothing(self, tmp_path):
+        # A JSON object that is neither shape must degrade to "nothing
+        # written", never raise or write a bogus .sol.
+        written = _write_etherscan_source_to_disk(
+            tmp_path, "Vault", json.dumps({"language": "Solidity"}),
+        )
+        assert written == []
+
+
+# ── #3137 regression tests ────────────────────────────────────────────────
+
+
+class TestEtherscanSourceKeyNamesNoFile:
+    """#3137: a ``sources`` key that resolves to ``src/`` itself passed the
+    ``is_relative_to(src_root)`` containment check — a path is relative to
+    itself — and ``write_text`` then targeted a directory, raising an uncaught
+    IsADirectoryError out of the p1.3.5 orchestrator: fingerprint.json was never
+    written and the whole phase was lost."""
+
+    @staticmethod
+    def _payload(key: str) -> str:
+        return json.dumps({
+            "language": "Solidity",
+            "sources": {
+                key: {"content": "junk"},
+                "Vault.sol": {"content": "contract V {}"},
+            },
+        })
+
+    def test_empty_key_does_not_abort_the_phase(self, tmp_path):
+        # An adversarial verified-source payload with a "" key aborted phase
+        # 1.3.5 outright; the good sibling file must still land. (#3137)
+        written = _write_etherscan_source_to_disk(
+            tmp_path, "Vault", self._payload(""),
+        )
+        assert written == ["src/Vault.sol"]
+
+    def test_dot_keys_do_not_abort_the_phase(self, tmp_path):
+        # "." and "./" resolve to src/ exactly as "" does. (#3137)
+        for key in (".", "./"):
+            repo = tmp_path / f"repo{key.strip('./') or 'dot'}{len(key)}"
+            repo.mkdir()
+            written = _write_etherscan_source_to_disk(
+                repo, "Vault", self._payload(key),
+            )
+            assert written == ["src/Vault.sol"]
+
+    def test_trailing_slash_key_writes_no_bogus_file(self, tmp_path):
+        # ``{"contracts/": …}`` produced ['src/contracts', 'src/Vault.sol'] — a
+        # *file* named ``contracts`` where a directory was meant, which then
+        # broke any later ``contracts/Foo.sol`` key with NotADirectoryError.
+        # (#3137)
+        written = _write_etherscan_source_to_disk(
+            tmp_path, "Vault", self._payload("contracts/"),
+        )
+        assert written == ["src/Vault.sol"]
+        assert not (tmp_path / "src" / "contracts").is_file()
+
+    def test_unwritable_key_skipped_not_fatal(self, tmp_path):
+        # An existing directory sitting where a .sol file should go must be one
+        # skipped key, not a dead phase. (#3137)
+        (tmp_path / "src" / "Locked.sol").mkdir(parents=True)
+        payload = json.dumps({
+            "language": "Solidity",
+            "sources": {
+                "Locked.sol": {"content": "contract L {}"},
+                "Vault.sol": {"content": "contract V {}"},
+            },
+        })
+        written = _write_etherscan_source_to_disk(tmp_path, "Vault", payload)
+        assert written == ["src/Vault.sol"]
+
+    def test_nested_real_paths_still_written(self, tmp_path):
+        # Over-suppression guard: legitimate nested keys are unaffected.
+        payload = json.dumps({
+            "language": "Solidity",
+            "sources": {"contracts/core/Vault.sol": {"content": "contract V {}"}},
+        })
+        written = _write_etherscan_source_to_disk(tmp_path, "Vault", payload)
+        assert written == ["src/contracts/core/Vault.sol"]
+
+
+# ── #3139 regression tests ────────────────────────────────────────────────
+
+
+class TestDiffyscanTempConfigLocation:
+    """#3139: the diffyscan config was created with ``dir=str(repo)`` — inside
+    the audited repository — and outside the try block, so a read-only checkout
+    raised PermissionError straight out of ``run_similarity_fingerprint`` and
+    aborted phase 1.3.5, while a writable one got a stray tmpXXXX.json in its
+    root for the length of the run."""
+
+    def test_config_is_not_written_into_the_audited_repo(self, tmp_path, monkeypatch):
+        # A stray tmpXXXX.json in the repo root is visible to ``git status`` and
+        # to any other detector walking the tree. (#3139)
+        seen: list[str] = []
+
+        def _run(cmd, cwd=None, timeout=None, **kwargs):
+            seen.append(cmd[2])
+            return subprocess.CompletedProcess(cmd, 0, "ok", "")
+
+        monkeypatch.setattr(sfp, "which", lambda name: True)
+        monkeypatch.setattr(sfp, "run", _run)
+        sfp._run_diffyscan(tmp_path, "0xAAA", "src/V.sol", "https://x", None)
+        assert len(seen) == 1
+        assert not Path(seen[0]).is_relative_to(tmp_path)
+
+    def test_unwritable_temp_dir_degrades(self, tmp_path, monkeypatch):
+        # On a read-only mount (a normal way to guarantee an audit cannot mutate
+        # its target) the OSError propagated out and killed the phase; every
+        # other tool wrapper here degrades instead. (#3139)
+        import tempfile as _tempfile
+
+        def _boom(*args, **kwargs):
+            raise PermissionError(13, "Read-only file system")
+
+        monkeypatch.setattr(sfp, "which", lambda name: True)
+        monkeypatch.setattr(_tempfile, "NamedTemporaryFile", _boom)
+        monkeypatch.setattr(
+            sfp, "run",
+            lambda *a, **k: subprocess.CompletedProcess(["x"], 0, "", ""),
+        )
+        assert sfp._run_diffyscan(
+            tmp_path, "0xAAA", "src/V.sol", "https://x", None,
+        ) == ""
+
+    def test_phase_survives_unwritable_repo(self, tmp_path, monkeypatch):
+        # End to end: the whole of phase 1.3.5 used to be lost. (#3139)
+        import tempfile as _tempfile
+
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "Vault.sol").write_text("contract Vault { uint a; }")
+
+        def _boom(*args, **kwargs):
+            raise PermissionError(13, "Read-only file system")
+
+        def _run(cmd, cwd=None, timeout=None, **kwargs):
+            if list(cmd[:2]) == ["cast", "code"]:
+                return subprocess.CompletedProcess(cmd, 0, "0x608060405200\n", "")
+            return subprocess.CompletedProcess(cmd, 1, "", "")
+
+        monkeypatch.setattr(
+            sfp, "which", lambda name: name in ("cast", "diffyscan"),
+        )
+        monkeypatch.setattr(sfp, "run", _run)
+        monkeypatch.setattr(_tempfile, "NamedTemporaryFile", _boom)
+
+        scope = {"chains": [{
+            "chainId": 1,
+            "rpcUrl": "https://eth.example",
+            "addresses": {"vault": "0xAAA"},
+        }]}
+        result = run_similarity_fingerprint(
+            tmp_path, scope=scope, fingerprint={}, environment={},
+            skip_tools=False,
+        )
+        assert [r for r in result if r.address == "0xAAA"]
+
+
+# ── #3248 regression tests ────────────────────────────────────────────────
+
+
+class TestScoreConfidenceDocMatchesImplementation:
+    """#3248: the docstring promised "Normalised clone → 0.9" and "multiple weak
+    signals with agreement → boosted"; the code returns 0.95 and never reads
+    ``len(similar_to)``, so a severity/report reader calibrating against the
+    documented scale mis-read every normalised-clone verdict."""
+
+    def test_normalised_clone_is_pinned_at_the_documented_value(self):
+        # The existing test only asserted >= 0.9, leaving the discrepancy
+        # unpinned; the real scale point is 0.95. (#3248)
+        matches = [SimilarityMatch(
+            name="Token", matchType="normalised-bytecode", similarity=0.95,
+        )]
+        assert score_confidence("Token", matches) == 0.95
+        # The scale is documented where it is claimed — the bullet list.
+        doc = score_confidence.__doc__ or ""
+        assert "- Normalised clone" in doc and "→ 0.95" in doc
+        assert "- Normalised clone → 0.9\n" not in doc
+
+    def test_agreement_does_not_boost_and_is_not_claimed_to(self):
+        # Three independent 0.6 selector-overlap hits score exactly the same
+        # 0.48 as one; the docstring must not promise a boost it never
+        # implemented. (#3248)
+        weak = [
+            SimilarityMatch(name=str(i), matchType="selector-overlap",
+                            similarity=0.6)
+            for i in range(3)
+        ]
+        assert score_confidence("", weak) == score_confidence("", weak[:1])
+        assert "- Multiple weak signals" not in (score_confidence.__doc__ or "")
+
+
+# ── #3249 regression tests ────────────────────────────────────────────────
+
+
+class TestSlitherSimilReachesTheArtifact:
+    """#3249: ``_run_slither_simil``'s parsed results were passed only to
+    ``_log()`` — no SimilarityMatch was built from them, so the module's
+    advertised "function-level similarity" bucket contributed nothing to
+    similarityFingerprints while every consumer saw the tool as run."""
+
+    _HITS = [
+        {"contract": "Vault.withdraw", "similarity": 0.91},
+        {"contract": "Vault.deposit", "similarity": 0.72},
+    ]
+
+    def _setup(self, tmp_path: Path, monkeypatch, payload) -> list:
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "Vault.sol").write_text("contract Vault { uint a; }")
+
+        def _run(cmd, cwd=None, timeout=None, **kwargs):
+            if cmd and cmd[0] == "slither-simil":
+                return subprocess.CompletedProcess(
+                    cmd, 0, json.dumps(payload), "",
+                )
+            return subprocess.CompletedProcess(cmd, 1, "", "")
+
+        monkeypatch.setattr(sfp, "which", lambda name: name == "slither-simil")
+        monkeypatch.setattr(sfp, "run", _run)
+        return run_similarity_fingerprint(
+            tmp_path, scope={}, fingerprint={}, environment={},
+            skip_tools=False,
+        )
+
+    def test_matches_are_emitted_as_fingerprint_entries(self, tmp_path, monkeypatch):
+        # 40 function-level matches used to reach the log and raw/ and nothing
+        # else; they must now be structured evidence an auditor can read off
+        # similarityFingerprints. (#3249)
+        result = self._setup(tmp_path, monkeypatch, self._HITS)
+        entries = [
+            r for r in result
+            if any(m.matchType == "function-similarity" for m in r.similarTo)
+        ]
+        assert len(entries) == 1
+        entry = entries[0]
+        assert entry.source == "slither-simil"
+        assert {m.name for m in entry.similarTo} == {
+            "Vault.withdraw", "Vault.deposit",
+        }
+        assert entry.confidenceScore > 0
+        assert "slither-simil" in entry.notes
+
+    def test_unscorable_hits_are_counted_not_invented(self, tmp_path, monkeypatch):
+        # A hit with no readable name/score is not evidence at a made-up
+        # strength — it is counted in the notes instead. (#3249)
+        result = self._setup(
+            tmp_path, monkeypatch,
+            [{"contract": "Vault.withdraw", "similarity": 0.91},
+             {"noise": True}, "junk", {"contract": "X", "similarity": 42}],
+        )
+        entry = next(r for r in result if r.source == "slither-simil")
+        assert len(entry.similarTo) == 1
+        assert "3 carried no readable name/score" in entry.notes
+
+    def test_missing_binary_is_recorded_not_silent(self, tmp_path, monkeypatch):
+        # "empty ≠ clean": a bucket that could not run must not be
+        # indistinguishable from one that ran and found nothing. (#3249)
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "Vault.sol").write_text("contract Vault { uint a; }")
+        monkeypatch.setattr(sfp, "which", lambda name: False)
+        result = run_similarity_fingerprint(
+            tmp_path, scope={}, fingerprint={}, environment={},
+            skip_tools=False,
+        )
+        assert [
+            r for r in result
+            if r.source == "slither-simil" and "not installed" in r.notes
+        ]
+
+    def test_skip_tools_emits_nothing(self, tmp_path):
+        # Over-suppression guard: an explicit --skip-tools run is a caller
+        # decision, not a degraded one, and must stay silent. (#3249)
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "Vault.sol").write_text("contract Vault { uint a; }")
+        result = run_similarity_fingerprint(
+            tmp_path, scope={}, fingerprint={}, environment={},
+            skip_tools=True,
+        )
+        assert result == []
+
+    def test_diffyscan_run_is_recorded_on_the_address_entry(self, tmp_path, monkeypatch):
+        # ``_run_diffyscan``'s return value was discarded the same way, so a run
+        # that produced a verdict left no trace outside raw/. (#3249)
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "Vault.sol").write_text("contract Vault { uint a; }")
+
+        def _run(cmd, cwd=None, timeout=None, **kwargs):
+            if list(cmd[:2]) == ["cast", "code"]:
+                return subprocess.CompletedProcess(cmd, 0, "0x608060405200\n", "")
+            if cmd and cmd[0] == "diffyscan":
+                return subprocess.CompletedProcess(cmd, 0, "bytecode differs", "")
+            return subprocess.CompletedProcess(cmd, 1, "", "")
+
+        monkeypatch.setattr(
+            sfp, "which", lambda name: name in ("cast", "diffyscan"),
+        )
+        monkeypatch.setattr(sfp, "run", _run)
+        scope = {"chains": [{
+            "chainId": 1,
+            "rpcUrl": "https://eth.example",
+            "addresses": {"vault": "0xAAA"},
+        }]}
+        result = run_similarity_fingerprint(
+            tmp_path, scope=scope, fingerprint={}, environment={},
+            skip_tools=False,
+        )
+        entry = next(r for r in result if r.address == "0xAAA")
+        assert "diffyscan compared Vault.sol" in entry.notes

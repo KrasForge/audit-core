@@ -32,7 +32,10 @@ from ._solparse import strip_noncode
 _SCOPE_RE = re.compile(
     r"ERC-?7710|ERC-?7715|ERC-?7484|ERC-?7674|redeemDelegation|DelegationManager"
     r"|IERC7484|trustAttesters|temporaryApprove|transientApprove|\bCaveat\b"
-    r"|installModule")
+    # ERC-6900 names its install entry points installValidation / installExecution
+    # / installPlugin; scoping on installModule alone dropped a whole ERC-6900
+    # account out of the pass unless it happened to mention IERC7484. (#2767)
+    r"|install(?:Module|Validation|Validator|Execution|Plugin)")
 
 # Caveat enforcement on a delegation redemption.
 _CAVEAT_RE = re.compile(
@@ -46,8 +49,23 @@ _REGISTRY_SCOPE_RE = re.compile(r"ERC-?7484|IERC7484|trustAttesters|registry",
 _REGISTRY_CHECK_RE = re.compile(
     r"\.check\s*\(|\.checkN\s*\(|_checkRegistry|trustAttesters|\battest",
     re.IGNORECASE)
-_INSTALL_FN = ("installModule", "_installModule", "installValidator",
-               "_installValidation")
+# An install entry point is matched by *prefix*, not by an exact-name tuple — the
+# same test modular_account_scan uses. The old tuple listed the internal
+# ``_installValidation`` but not the public ``installValidation`` (nor
+# ``installExecution`` / ``installPlugin``), so on an ERC-6900 account the
+# attestation check never ran on the path an attacker actually calls: the identical
+# body was flagged under the internal name and silent under the public one. (#2767)
+_INSTALL_PREFIX = "install"
+# ``installed`` is a state getter, not an install path — excluding it keeps the
+# prefix test from manufacturing a false alarm on a read-only accessor.
+_NOT_INSTALL_FN = ("installed",)
+
+
+def _is_install_fn(name: str) -> bool:
+    """True for a module-install entry point, public or internal. (#2767)"""
+    bare = name.lstrip("_").lower()
+    return bare.startswith(_INSTALL_PREFIX) and bare not in _NOT_INSTALL_FN
+
 
 # Transient approval + a same-function external call, with no clear.
 _TRANSIENT_APPROVE_RE = re.compile(r"temporaryApprove|transientApprove|ERC-?7674")
@@ -109,7 +127,7 @@ def find_aa_ext_issues(sources: list[tuple[str, str]]) -> list[AaExtIssue]:
                     "executing"))
 
             # 2. module install with no registry attestation check.
-            if has_registry and name in _INSTALL_FN \
+            if has_registry and _is_install_fn(name) \
                     and not _REGISTRY_CHECK_RE.search(body):
                 issues.append(AaExtIssue(
                     "erc7484-module-no-attestation", path, line,

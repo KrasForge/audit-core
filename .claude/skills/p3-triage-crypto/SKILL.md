@@ -11,7 +11,7 @@ transient storage, Vyper).
 
 **These already run as part of `scan_all` in the parent [`p3-triage`](../p3-triage/SKILL.md).**
 Reach for this subphase only to **re-run just this group** on a crypto/cross-chain target —
-`set_phase("p3-scan:crypto")`, then run the detectors (or `scan_all` for the whole surface).
+`set_phase("p3-scan:crypto")`, then run the detectors. **`scan_all` is gated to `p3`, so it is not visible under `p3-scan:crypto`** — to run the whole surface instead, go back to `set_phase("p3")` first. (#2658)
 Findings fold into `p3_automated_triage/static-analysis.json`; triage via the
 **`triage-analyst`** lead.
 
@@ -20,6 +20,14 @@ Findings fold into `p3_automated_triage/static-analysis.json`; triage via the
 The target does on-chain cryptography or cross-domain composition — crypto precompiles /
 ZK verifiers / Fiat-Shamir, cross-chain messaging, Uniswap-V4 hooks, restaking, intents,
 transient storage, Vyper. If none are in the fingerprint, this group is N/A (record why).
+
+> **Cross-chain messaging is not in this group.** The two cross-chain-messaging
+> detectors — `bridge_scan` and `l2_scan` — are gated to **`p3-scan:core`**, so they
+> are invisible under `set_phase("p3-scan:crypto")`. For a bridge / L2 target run
+> `set_phase("p3-scan:core")` (or `set_phase("p3")` + `scan_all`) instead; this
+> group covers the crypto-primitive side — precompiles, ZK verifiers, Fiat-Shamir,
+> hooks, restaking, intents, transient storage, Vyper. (#2812)
+
 
 ## Completeness
 

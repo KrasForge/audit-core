@@ -236,7 +236,9 @@ class TestBoundariesFromAttackSurface:
 
 
 class TestDedupBoundaries:
-    def test_removes_duplicates(self):
+    def test_collapses_duplicate_names(self):
+        # Was "keeps first and discards the rest"; a collision now merges so the
+        # later entry's crossingData survives instead of being thrown away. (#2533)
         boundaries = [
             TrustBoundary(name="a", crossingData="x"),
             TrustBoundary(name="a", crossingData="y"),
@@ -244,7 +246,8 @@ class TestDedupBoundaries:
         ]
         result = _dedup_boundaries(boundaries)
         assert len(result) == 2
-        assert result[0].crossingData == "x"  # Keeps first
+        assert result[0].name == "a"
+        assert result[0].crossingData == "x; y"
 
     def test_empty(self):
         assert _dedup_boundaries([]) == []
@@ -718,6 +721,101 @@ class TestSorobanP1ToP2Integration:
                 "Cross-contract invoke boundary",
             )
         )
+
+
+# ── #2499 / #2533: preserve-tuple and name-collision merge ──────────────────
+
+
+class TestPreservesExternalStateDependencies:
+    """2.1.3 (environment-audit) is the only producer of
+    ``externalStateDependencies``. 2.1.1's preserve tuple omitted the key, so a
+    targeted re-run of trust-boundaries after environment-audit re-emitted the
+    dataclass default [] and the call sites' ``existing.copy(); update(to_dict())``
+    merge wiped the oracle-manipulation surface off threat-model.json. (#2499)
+    """
+
+    _EXT_DEPS = [
+        {
+            "contract": "PriceOracle",
+            "dependency": "oracle.latestAnswer()",
+            "manipulable": True,
+            "validated": False,
+        },
+    ]
+
+    def test_preserved_on_the_returned_model(self, tmp_path):
+        existing = {"protocol": "MyProto", "externalStateDependencies": self._EXT_DEPS}
+        result = run_trust_boundaries(
+            tmp_path, {}, {}, {}, existing, output_dir=tmp_path)
+        assert result.externalStateDependencies == self._EXT_DEPS
+
+    def test_survives_the_call_site_merge(self, tmp_path):
+        # The exact read-modify-write the CLI and MCP wrappers perform: an empty
+        # default in to_dict() is what clobbered 2.1.3's array.
+        existing = {"externalStateDependencies": self._EXT_DEPS}
+        result = run_trust_boundaries(
+            tmp_path, {}, {}, {}, existing, output_dir=tmp_path)
+        out = existing.copy()
+        out.update(result.to_dict())
+        assert out["externalStateDependencies"] == self._EXT_DEPS
+
+    def test_absent_stays_empty(self, tmp_path):
+        # Nothing upstream produced it → still the honest empty default, not a guess.
+        result = run_trust_boundaries(tmp_path, {}, {}, {}, {"protocol": "P"},
+                                      output_dir=tmp_path)
+        assert result.externalStateDependencies == []
+
+
+class TestBoundaryNameCollisionMerge:
+    """``_ACTOR_BOUNDARY_TEMPLATES`` maps owner and admin onto the same boundary
+    name, and actors.json is emitted sorted by name — so first-wins dedup dropped
+    a later instant ``owner`` (high) behind an earlier ``admin`` (medium),
+    downgrading the risk and erasing the owner's actor attribution. (#2533)
+    """
+
+    def test_higher_risk_actor_survives_the_collision(self, tmp_path):
+        actors = _actors(actors_list=[
+            {"name": "admin", "trustLevel": "trusted", "instant": False},
+            {"name": "owner", "trustLevel": "trusted", "instant": True},
+        ])
+        result = run_trust_boundaries(tmp_path, actors, {}, {}, {}, output_dir=tmp_path)
+        priv = [b for b in result.trustBoundaries
+                if b.name == "Privileged role ↔ configuration"]
+        assert len(priv) == 1
+        assert priv[0].riskLevel == "high"
+        assert "admin" in priv[0].validation
+        assert "owner" in priv[0].validation
+
+    def test_crossing_data_and_assumptions_union(self):
+        merged = _dedup_boundaries([
+            TrustBoundary(name="B", crossingData="admin controls state",
+                          validation="Actor: admin", assumptions=["a1"],
+                          riskLevel="medium"),
+            TrustBoundary(name="B", crossingData="owner sets params",
+                          validation="Actor: owner", assumptions=["a1", "a2"],
+                          riskLevel="high"),
+        ])
+        assert len(merged) == 1
+        assert merged[0].crossingData == "admin controls state; owner sets params"
+        assert merged[0].assumptions == ["a1", "a2"]  # union, no repeats
+        assert merged[0].riskLevel == "high"
+
+    def test_lower_risk_does_not_downgrade(self):
+        merged = _dedup_boundaries([
+            TrustBoundary(name="B", riskLevel="high"),
+            TrustBoundary(name="B", riskLevel="medium"),
+        ])
+        assert merged[0].riskLevel == "high"
+
+    def test_inputs_are_not_mutated(self):
+        first = TrustBoundary(name="B", crossingData="x", assumptions=["a1"],
+                              riskLevel="medium")
+        second = TrustBoundary(name="B", crossingData="y", assumptions=["a2"],
+                               riskLevel="high")
+        _dedup_boundaries([first, second])
+        assert first.crossingData == "x"
+        assert first.assumptions == ["a1"]
+        assert first.riskLevel == "medium"
 
 
 def test_explicit_null_list_fields_do_not_crash() -> None:

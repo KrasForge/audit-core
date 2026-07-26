@@ -8,13 +8,20 @@ document the abstract-domain interface; the load-bearing domains are the interva
 
 from __future__ import annotations
 
+from audit_core.logic.absint.engine import Lattice
+
 BOTTOM = "bottom"
 TOP = "top"
 _ELEMS = (BOTTOM, "neg", "zero", "pos", TOP)
 
 
-class SignDomain:
-    """A :class:`~audit_core.logic.absint.engine.Lattice` over signs."""
+class SignDomain(Lattice[str]):
+    """A :class:`~audit_core.logic.absint.engine.Lattice` over signs.
+
+    The conformance is declared, not merely structural: the domain interface had
+    no importer outside its own tests, so a drifting signature broke nothing and
+    the engine core read as dead code. (#3079)
+    """
 
     def bottom(self) -> str:
         return BOTTOM

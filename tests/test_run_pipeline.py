@@ -106,3 +106,30 @@ class TestRunPipelineFunctional:
         assert summary_path.exists()
         data = json.loads(summary_path.read_text())
         assert data["phasesRun"] == [0]
+
+
+class TestPhase0Completeness:
+    def test_offline_p0_producers_are_swept(self):
+        # The sweep claims to run "the fully-automated phases (0 → 3)" but its
+        # phase-0 leg only ran scope-recon/provenance-check/target-profile/
+        # scope-conflicts. sbom, effort-estimate and deployment-set are offline
+        # and need no operator input, so leaving them out is an omission, not a
+        # gating decision. (#2988)
+        p0 = [c for p, c in PIPELINE if p == 0]
+        assert {"sbom", "effort-estimate", "deployment-set"} <= set(p0)
+        # they must land after the scope/provenance artefacts they read
+        for cmd in ("sbom", "effort-estimate", "deployment-set"):
+            assert p0.index(cmd) > p0.index("provenance-check")
+
+    def test_phase0_sweep_writes_sbom_and_deployment_set(self, tmp_path):
+        # `audit-output/p0_scoping/` after a full sweep lacked sbom.json and
+        # deployment-set.json, so the p2/p5 handlers that read the deployment
+        # set silently degraded to `None` on a pipeline run. (#2988)
+        repo = _make_repo(tmp_path)
+        out = repo / "audit-output"
+        summary = run_pipeline(repo, out, only=0, skip_tools=True, keep_going=True)
+        p0 = out / "p0_scoping"
+        assert (p0 / "sbom.json").exists()
+        assert (p0 / "effort-estimate.json").exists()
+        assert (p0 / "deployment-set.json").exists()
+        assert summary["failed"] == 0, summary["steps"]

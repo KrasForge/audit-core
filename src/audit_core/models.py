@@ -68,6 +68,13 @@ class ChainEntry:
     name: str = ""
     chainId: int = 0
     addresses: dict = field(default_factory=dict)
+    # Five phase modules (p0 provenance_check / deployment_enumeration, p1
+    # abi_fingerprint / selector_fingerprint, p5 automated_test_prep) read
+    # `scope.chains[].rpcUrl` as a raw dict key, but a scope.json round-tripped
+    # through this dataclass silently dropped it — which made the on-chain
+    # bytecode paths dead for exactly the engagements that configured an RPC.
+    # (#2871)
+    rpcUrl: str = ""
 
 
 @dataclass
@@ -138,6 +145,20 @@ class ScopeArtefact(_Artefact):
     # Populated by a diff-aware run (--since/--until): records the base/head refs
     # and the changed files that inScope was narrowed to. Empty for a full audit.
     diffScope: dict = field(default_factory=dict)
+    # Degradation provenance for the recon itself: "empty ≠ clean". Without
+    # these, a scope recon that never ran git (no `.git`, `skip_tools`, no git
+    # binary) emitted a scope.json byte-identical to one where git ran and the
+    # client had pinned nothing — the only signal was a stderr line that dies
+    # with the process. Every downstream consumer of `target.commit` (the
+    # blocking "locked commit" readiness gate, the client sign-off record, the
+    # report header) then reads UNKNOWN as "no commit pinned". ``degraded`` is
+    # True and ``completeness`` < 1.0 whenever a recon input could not be
+    # collected, with ``notes`` carrying the reason — mirroring the sibling
+    # Provenance / RunProvenance triple, and surfacing in scope.md for free via
+    # `_render_scope`'s `_notes(d)`. (#2985)
+    degraded: bool = False
+    completeness: float = 1.0
+    notes: str = ""
 
 
 # ── Phase 0M — targets.json (multi-target / monorepo engagement) ───────────
@@ -362,7 +383,7 @@ class EffortEstimate(_Artefact):
     parallelEfficiency: float = 1.0
     auditorDaysTotal: float = 0.0  # review × (1 + overhead)
     calendarDaysNeeded: float = 0.0  # auditorDaysTotal / (auditors × parallelEff)
-    windowDays: int = 0  # calendar days from engagement start/end dates
+    windowDays: int = 0  # INCLUSIVE calendar days from engagement start/end (#3032)
     windowBusinessDays: int = 0  # weekdays in the engagement window (docs §5.4)
     usableCapacityDays: float = 0.0  # windowBusinessDays × 0.80 (20% slack)
     coverageGate: str = "unknown"  # pass | fail | unknown
@@ -655,6 +676,13 @@ class Environment(_Artefact):
     optimizer: Optimizer = field(default_factory=Optimizer)
     viaIR: bool = False
     buildSuccess: bool = False
+    # Why `buildSuccess` is False: "ok" | "failed" | "not-attempted".
+    # The bool alone cannot distinguish "the target does not compile" from
+    # "no compiler was ever invoked" (untrusted-build execution is off by
+    # default), and a note in prose does not reach a consumer that reads the
+    # field. Empty ≠ clean: a not-attempted build must not read as a failed
+    # one. (#3111, #3127)
+    buildStatus: str = "not-attempted"
     buildWarnings: list[str] = field(default_factory=list)
     testResults: TestResults = field(default_factory=TestResults)
     coverage: Coverage = field(default_factory=Coverage)
@@ -726,6 +754,14 @@ class AbiEntry:
 @dataclass
 class AbiFingerprint:
     address: str = ""
+    #: Contract name, for a fingerprint recovered from a BUILD ARTEFACT rather
+    #: than from a deployed address. Without it those entries carry an empty
+    #: `address`, which every consumer treated as a wildcard: their selectors
+    #: were merged into the label map of every address, one dependency
+    #: artefact's `proxyPattern` became the whole target's verdict, and p5's
+    #: handler generator resolved every contract to "Unknown", emitting
+    #: `Handler_Unknown.t.sol`, `Handler_Unknown_2.t.sol`, … (#2757)
+    name: str = ""
     chainId: int = 0
     recoveredABI: list[AbiEntry] = field(default_factory=list)
     proxyPattern: str = ""
@@ -894,6 +930,13 @@ class IntegrationHazard:
 class Fingerprint(_Artefact):
     protocol: str = ""
     category: str = ""
+    #: Target framework — "foundry" | "hardhat" | "soroban" | "ape" | … .
+    #: 14 call sites read `fingerprint.get("framework")` and five have no
+    #: fallback, so their Soroban branches could never execute: the model (and
+    #: the template) declared no such field, so `run_surface_scan` — which
+    #: resolves the framework from environment.json/scope.json — had nowhere to
+    #: record it. (#2742)
+    framework: str = ""
     chains: list[str] = field(default_factory=list)
     scope: Scope = field(default_factory=Scope)
     compiler: Compiler = field(default_factory=Compiler)
@@ -1234,6 +1277,14 @@ class ErrorHandlingIssue:
 class EncodingRisk:
     pattern: str = ""
     files: list[str] = field(default_factory=list)
+    # Which risk family this entry belongs to. Every non-encoding family
+    # (governance, bridge, flash-loan, EVM, logic, info-disclosure, upgrade) is
+    # collected into `AttackSurface.encodingRisks`, so without a discriminator
+    # a bridge or proxy risk reached Phase 2 tagged as an ABI/calldata risk and
+    # `boundary_analysis` built a "calldata decoding mismatch" cluster around
+    # it. Defaults to the encoding family so existing producers are unchanged.
+    # (#2843)
+    category: str = "encoding"
 
 
 @dataclass
@@ -2541,7 +2592,8 @@ class AsyncReviewItem:
     id: str = ""
     site: str = ""                # the async pattern / boundary
     files: list[str] = field(default_factory=list)
-    # request | pending | claim | settle | callback | unknown
+    # request | pending | claim | settle | callback | unknown — `_phase_fallback`
+    # may also substitute a named upstream lifecycle state for `unknown`. (#2479)
     lifecyclePhase: str = ""
     # reentrancy | ordering | stale-read | double-claim
     hazard: str = ""
@@ -2566,7 +2618,12 @@ class LifecycleReviewItem:
     state: str = ""
     entryFunctions: list[str] = field(default_factory=list)
     exitFunctions: list[str] = field(default_factory=list)
-    # no-exit | unreachable-state | transition-guard
+    # Where the state lives. Without it a reviewer given a lifecycle item has
+    # the state's name and nothing to open — the sibling `AsyncReviewItem`
+    # carries the same field for the same reason. (#2426)
+    files: list[str] = field(default_factory=list)
+    # no-exit | unreachable-state | transition-guard | terminal-state
+    # | no-transitions        (kept in step with `lifecycle_review._classify`)
     hazard: str = ""
     invariant: str = ""
     reviewerPrompt: str = ""
@@ -2619,8 +2676,16 @@ class ExistingSuiteResults:
     # Run health, distinct from the pass/fail outcome. "ok" = the suite executed
     # and produced parseable results (even if some tests failed — those live in
     # ``failed``); "compile-failed" = the build/test tool errored and yielded no
-    # results, so 0 failed must NOT be read as a clean baseline. (#1123)
+    # results, so 0 failed must NOT be read as a clean baseline (#1123);
+    # "not-run" = the suite was never executed (--skip-tools, no runner binary,
+    # unsupported/undetected framework) — 0/0/0 with status "ok" was
+    # indistinguishable from a genuinely passing empty suite (#2244);
+    # "timeout" = the suite compiled and started but exceeded its budget, which
+    # was previously mislabelled "compile-failed" (#2327).
     status: str = "ok"
+    #: Why the suite did not produce a verdict, when ``status`` is not "ok".
+    #: Empty for a real run. (#2244)
+    skippedReason: str = ""
 
 
 @dataclass
@@ -2665,8 +2730,14 @@ class FuzzCampaign:
     tool: str = ""
     config: dict = field(default_factory=dict)
     targets: list[str] = field(default_factory=list)
+    #: configured = a real campaign for an installed tool; not-configured = the
+    #: placeholder recorded when no fuzzer could be configured. The placeholder
+    #: used to claim ``configured``, so ``--skip-tools`` on a machine with every
+    #: fuzzer installed wrote a "configured" Foundry campaign. (#2284)
     status: str = "configured"
     resultsPath: str = ""
+    #: Why no real campaign was configured. Empty for a real one. (#2284)
+    skippedReason: str = ""
 
 
 @dataclass
@@ -2819,11 +2890,18 @@ class InvariantVerdict:
     # tautology | contradiction | contingent | unparsed
     verdict: str = ""
     # True for tautology / contradiction — a degenerate candidate (trivially true
-    # or vacuous) that would give a false-green if only fuzzed.
+    # or vacuous) that would give a false-green if only fuzzed. NOT set for a
+    # tautology that only holds over unbounded reals (a subtraction the
+    # abstraction cannot underflow): over uint256 that is a real property. (#2314)
     degenerate: bool = False
-    # Non-empty when a z3 Fixedpoint (CHC) preservation lemma applies (monotone
-    # lower/upper-bound family).
+    # Non-empty when the invariant's SHAPE is eligible for the z3 Fixedpoint
+    # (CHC) monotone preservation lemma. The lemma is input-independent, so this
+    # is not a proof about this invariant or this protocol's transition
+    # relation. (#2313)
     preservation: str = ""
+    # Why a verdict should be read with a caveat (e.g. a reals-only tautology
+    # that is a genuine uint256 underflow property). (#2314)
+    note: str = ""
 
 
 @dataclass
@@ -2913,6 +2991,10 @@ class MutationResults(_Artefact):
     survivors: list[MutationSurvivor] = field(default_factory=list)
     byFile: list[FileMutationSummary] = field(default_factory=list)
     truncatedFiles: list[TruncatedFile] = field(default_factory=list)
+    #: Candidate sources the scope filter dropped, with the reason. Recorded so
+    #: an over-broad exclusion is visible rather than silently shrinking
+    #: ``filesAnalyzed``. (#2318)
+    excludedFiles: list[str] = field(default_factory=list)
     notes: str = ""
 
 
@@ -2949,7 +3031,14 @@ class GasScalingResult:
     hotspotId: str = ""
     function: str = ""
     curve: list[GasCurvePoint] = field(default_factory=list)
-    crossesLimitAt: int = 0   # input size where gas exceeds the gate, 0 if never
+    #: Input size at which gas first exceeds the gate. Meaningful only when
+    #: ``crossesLimit`` is true — 0 is a real input size (a function already over
+    #: the gate at size 0 is the *worst* DoS result), and reading 0 as "never"
+    #: made that case indistinguishable from a clean curve, then dropped it via a
+    #: truthiness filter. (#2308)
+    crossesLimitAt: int = 0
+    #: Whether the curve crosses the gate at all. (#2308)
+    crossesLimit: bool = False
     blockGasLimit: int = 0
 
 
@@ -2992,6 +3081,8 @@ class GasDosResults(_Artefact):
     scalingResults: list[GasScalingResult] = field(default_factory=list)
     gasRegression: GasRegressionReport = field(default_factory=GasRegressionReport)
     harnessScaffoldPath: str = ""
+    #: Candidate sources the scope filter dropped, with the reason. (#2318)
+    excludedFiles: list[str] = field(default_factory=list)
     notes: str = ""
 
 
@@ -4241,6 +4332,12 @@ class UpgradeCheck:
     tool: str = ""
     passed: bool = False
     findings: list[str] = field(default_factory=list)
+    # Why the validator did not run (binary absent, precondition unmet). A
+    # check that never executed is NOT a pass: `passed=False` with a
+    # skippedReason is "unknown", and the renderer shows "skipped" rather than
+    # a pass/fail cell, so an unvalidated upgradeable target cannot render as
+    # two green rows. "" = the check actually ran. (#2354)
+    skippedReason: str = ""
 
 
 @dataclass
@@ -4252,6 +4349,35 @@ class GasPattern:
 
 
 @dataclass
+class LaneDecisionEntry:
+    """One selected p4 review lane, with the signals that selected it."""
+
+    lane: str = ""
+    #: Why-provenance: the leaf ``signal(...)`` facts the routing rules used.
+    because: list[str] = field(default_factory=list)
+
+
+@dataclass
+class LaneRouting:
+    """The p2→p4 review-lane routing recorded in ``review-prep.json``.
+
+    The Datalog router (``audit_core.review_routing``) was dead code — no CLI,
+    MCP tool or phase module called it, so no audit ever recorded a lane
+    decision, the rules were never evaluated on real pipeline data, and the
+    Phase-4 fan-out stayed procedural prose in the agent file. Recording the
+    decisions here is what makes lane selection auditable.
+
+    Empty ≠ clean applies to lane selection too: an empty ``lanes`` list with a
+    non-empty ``skippedReason`` means routing did not run, which is not the same
+    as "no review lane applies to this target". (#2415)
+    """
+
+    signals: list[str] = field(default_factory=list)
+    lanes: list[LaneDecisionEntry] = field(default_factory=list)
+    skippedReason: str = ""
+
+
+@dataclass
 class ReviewPrep(_Artefact):
     transferSites: list[TransferSite] = field(default_factory=list)
     authSurface: list[AuthEntry] = field(default_factory=list)
@@ -4259,6 +4385,7 @@ class ReviewPrep(_Artefact):
     upgradeChecks: list[UpgradeCheck] = field(default_factory=list)
     gasPatterns: list[GasPattern] = field(default_factory=list)
     synthesisLeads: list[dict] = field(default_factory=list)
+    laneRouting: LaneRouting = field(default_factory=lambda: LaneRouting())
     notes: str = ""
 
 
@@ -4458,6 +4585,13 @@ class FindingProposalApplyResult(_Artefact):
     skipped: list = field(default_factory=list)
     addedCount: int = 0
     notes: str = ""
+    # The accumulating apply history and the agent's proposals, declared here so
+    # the shell's write of this model no longer destroys them. Previously
+    # `_append_apply_provenance` persisted both and the CLI/MCP callers
+    # immediately rewrote the file with a model that declared neither, so the
+    # audit trail never survived a single run. (#2364)
+    proposals: list = field(default_factory=list)
+    runs: list = field(default_factory=list)
 
 
 # ── surface-sweep.json (#1968) ───────────────────────────────────────────────
@@ -4571,8 +4705,24 @@ class UntestedInvariant:
 
 
 @dataclass
+class ProvenInvariant:
+    """A property Phase 5 actually proved/verified, carried back to Phase 4.
+
+    Kept in its own list rather than appended to ``invariants``: a consumer
+    counting ``len(invariants)`` — the natural reading of the filename — counted
+    proven properties as untested and inverted the metric. (#2292)
+    """
+
+    property: str = ""
+    tool: str = ""
+    scope: str = ""
+    status: str = "proven"
+
+
+@dataclass
 class UntestedInvariants(_Artefact):
     invariants: list[UntestedInvariant] = field(default_factory=list)
+    provenProperties: list[ProvenInvariant] = field(default_factory=list)
 
 
 # ── Phase 8.6 — Disclosure & Embargo ─────────────────────────────────────
@@ -5288,7 +5438,11 @@ class CrossInstanceInvariants(_Artefact):
 
 @dataclass
 class TwoInstanceHarness(_Artefact):
-    status: str = "scaffolded"       # scaffolded | wired | run
+    #: scaffolded = the .t.sol was written; not-applicable = the target has no
+    #: cross-instance surface; not-scaffolded = deliberately skipped
+    #: (``--skip-tools``). The last two used to also report "scaffolded" with an
+    #: empty scaffoldPath, so a consumer could not tell them apart. (#2326)
+    status: str = "scaffolded"       # scaffolded | not-applicable | not-scaffolded | wired | run
     srcInstance: str = ""            # e.g. "chain A"
     dstInstance: str = ""            # e.g. "chain B"
     relayerAdversary: list[str] = field(default_factory=list)  # delay/reorder/drop/…
@@ -5296,6 +5450,8 @@ class TwoInstanceHarness(_Artefact):
     scaffoldPath: str = ""           # generated .t.sol relative path
     generatedFiles: list[str] = field(default_factory=list)
     wiringTodos: list[str] = field(default_factory=list)
+    #: Why nothing was scaffolded, when ``status`` is not "scaffolded". (#2326)
+    skippedReason: str = ""
     notes: str = ""
 
 

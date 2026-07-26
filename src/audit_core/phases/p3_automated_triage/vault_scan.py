@@ -49,6 +49,15 @@ _MITIGATION_RE = re.compile(
 # Rounding up, which previewMint / previewWithdraw must do.
 _ROUND_UP_RE = re.compile(
     r"mulDivUp|ceilDiv|Rounding\.Up|Rounding\.Ceil|\+\s*\w+\s*-\s*1|roundUp")
+# A preview body only needs the round-up check when it actually divides — but
+# vault code writes division three ways: a literal ``/``, a ``mulDiv*`` helper
+# (solmate ``mulDivDown``, OZ ``Math.mulDiv(..., Math.Rounding.Floor)``), or a
+# SafeMath-style ``.div(...)``. Gating on the literal ``/`` alone (the old
+# behaviour) let both idiomatic *round-down* forms past without ever reaching
+# ``_ROUND_UP_RE`` — i.e. it missed exactly the bug this shape promises to
+# detect. ``mulDivUp`` still matches here but is then suppressed by the
+# round-up check, so widening the gate adds no false positives (#2643).
+_DIVIDES_RE = re.compile(r"/|mulDiv|\bdiv\b")
 
 
 @dataclass(frozen=True)
@@ -118,7 +127,8 @@ def find_vault_issues(sources: list[tuple[str, str]]) -> list[VaultIssue]:
                 "depositor can inflate the price and steal later deposits"))
 
         for name, body, line in _func_bodies(text):
-            if name in ("previewMint", "previewWithdraw") and "/" in body \
+            if name in ("previewMint", "previewWithdraw") \
+                    and _DIVIDES_RE.search(body) \
                     and not _ROUND_UP_RE.search(body):
                 issues.append(VaultIssue(
                     "preview-rounding", path, line, f"function {name}",

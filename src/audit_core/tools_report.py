@@ -96,10 +96,30 @@ TOOLS: list[ToolSpec] = [
     ToolSpec("sol2seq", "sol2seq", "Visualization", ("p1",),
              install=f"pipx install sol2seq   (or {_INSTALLER})"),
     # ── Dynamic / fuzzing ────────────────────────────────────────────────
-    ToolSpec("Foundry (forge)", "forge", "Dynamic", ("p1", "p3", "p5", "p6"),
+    # p0 too: Phase 0's `provenance_check` compiles a Foundry target with
+    # `forge build`, but the p0 tag was missing — so the pre-flight filed
+    # Foundry under *later* phases only, the generated p0 checklist listed just
+    # `cargo`/`cast`/`stellar`, and an auditor who reconciled that checklist
+    # concluded the phase's binary surface was satisfied. `check_build_
+    # reproducible` then fell through to `buildReproducible: false`, which reads
+    # as a provenance red flag rather than as the missing binary the pre-flight
+    # exists to install. (#3104)
+    # p4 too: `check_upgradeability` shells `forge build` / `forge inspect` for
+    # the storage-layout upgrade check, but the p4 tag was missing — so the
+    # generated p4 checklist named only three binaries, `/doctor` filed Foundry
+    # under every phase *but* manual review, and an auditor reconciling that
+    # checklist read the phase's binary surface as satisfied while the upgrade
+    # check was running degraded. (#2469)
+    ToolSpec("Foundry (forge)", "forge", "Dynamic",
+             ("p0", "p1", "p3", "p4", "p5", "p6"),
              install=f"curl -L https://foundry.paradigm.xyz | bash && foundryup   (or {_INSTALLER})"),
     ToolSpec("Echidna", "echidna", "Dynamic", ("p2", "p5"),
              install=_INSTALLER),
+    # `sim_harness`'s posture-B gate requires anvil alongside forge; without a
+    # ToolSpec it was never surfaced as a missing p5 dependency and the lane
+    # silently never validated. Ships with Foundry. (#2323)
+    ToolSpec("Anvil", "anvil", "Dynamic", ("p5", "p6"),
+             install=f"curl -L https://foundry.paradigm.xyz | bash && foundryup   (or {_INSTALLER})"),
     ToolSpec("Medusa", "medusa", "Dynamic", ("p2", "p5"),
              install=f"go install github.com/crytic/medusa@latest   (or {_INSTALLER})"),
     ToolSpec("fuzz-utils", "fuzz-utils", "Dynamic", ("p5",),
@@ -122,7 +142,10 @@ TOOLS: list[ToolSpec] = [
              install="kup install kontrol"),
     ToolSpec("Kani", "kani", "Formal verification", ("p5",),
              install="cargo install --locked kani-verifier && cargo kani setup"),
-    ToolSpec("Scribble", "scribble", "Formal verification", ("p2",),
+    # p5 too: `scribble_arm` is a Phase-5 MCP tool that invokes this binary, but
+    # the tag omitted p5 — so the p5 checklist never listed it and the phase's
+    # completeness contract never prompted the auditor to install it. (#2325)
+    ToolSpec("Scribble", "scribble", "Formal verification", ("p2", "p5"),
              install="npm install -g eth-scribble"),
     ToolSpec("solc SMTChecker", "solc", "Formal verification", ("p3", "p5"),
              install="pipx install solc-select && solc-select install 0.8.26 && solc-select use 0.8.26"),
@@ -144,8 +167,22 @@ TOOLS: list[ToolSpec] = [
     ToolSpec("erc20-verifier", "erc20-verifier", "Threat modeling", ("p2",),
              install="pipx install slither-analyzer   (slither-check-erc)"),
     # ── Coverage / mutation / dependencies ───────────────────────────────
-    ToolSpec("Gambit", "gambit", "Coverage / mutation", ("p3",),
+    # p5 too: `mutation_testing._ENGINES` lists gambit as a mutation engine with
+    # a p5 invocation, but the p3-only tag kept it off the p5 checklist — so an
+    # auditor following the phase contract never installed a mutation engine and
+    # `mutation_test` silently stayed at status `planned`. (#2324)
+    ToolSpec("Gambit", "gambit", "Coverage / mutation", ("p3", "p5"),
              install="cargo install --git https://github.com/Certora/gambit"),
+    # `run_mutation_testing`'s own notes tell the user to "Install vertigo /
+    # gambit / universalmutator to score the suite", but none of the three had a
+    # ToolSpec, so the instruction was unfollowable through /doctor or the p5
+    # checklist. (#2323)
+    ToolSpec("Vertigo-rs", "vertigo-rs", "Coverage / mutation", ("p5",),
+             install="pipx install vertigo-rs"),
+    ToolSpec("Vertigo", "vertigo", "Coverage / mutation", ("p5",),
+             install="pipx install eth-vertigo"),
+    ToolSpec("universalmutator", "mutate", "Coverage / mutation", ("p5",),
+             install="pipx install universalmutator"),
     ToolSpec("cargo-tarpaulin", "cargo-tarpaulin", "Coverage / mutation", ("p1",),
              install="cargo install cargo-tarpaulin"),
     ToolSpec("cargo-audit", "cargo-audit", "Dependencies", ("p3", "p4"),
@@ -157,6 +194,24 @@ TOOLS: list[ToolSpec] = [
     # ── Toolchain (EVM + non-EVM packs) ──────────────────────────────────
     ToolSpec("cast", "cast", "Toolchain", ("p0", "p1", "p9"),
              install="curl -L https://foundry.paradigm.xyz | bash && foundryup"),
+    # Hardhat had no ToolSpec at all, so the binary every Hardhat lane shells
+    # out to was invisible to `tools_report` and to every generated checklist:
+    # p0 `provenance_check` (`npx hardhat compile`), p1 `environment_setup` /
+    # `storage_layout_viz` / `hardhat_coverage`, p3 `coverage_analysis` and p5
+    # `automated_test_prep` all gate on `which("npx")`. A Hardhat target on a
+    # container without Node therefore reconciled those phases as complete
+    # while the build/coverage lanes silently no-oped. (#3104)
+    ToolSpec("Hardhat (npx)", "npx", "Toolchain", ("p0", "p1", "p3", "p5"),
+             install="install Node.js 18+ — npx ships with npm"),
+    # `npm` had no ToolSpec either, so the binary three lanes shell out to was
+    # invisible to the same surfaces: p1 `dependency_scan` and p4
+    # `check_dependency_cves` both run `npm audit`, and p3
+    # `bytecode_evm_analysis` gates the WhatsABI runner on `npm`. Without a spec
+    # the p4 checklist claimed three binaries and a container without Node
+    # reconciled those lanes as complete while they silently no-oped — a missing
+    # dependency-CVE scan reading as "no CVEs". (#2469)
+    ToolSpec("npm", "npm", "Toolchain", ("p1", "p3", "p4"),
+             install="install Node.js 18+ — npm ships with Node.js"),
     ToolSpec("Bulloak", "bulloak", "Toolchain", ("p1", "p2"),
              install="cargo install bulloak"),
     ToolSpec("git-cliff", "git-cliff", "Toolchain", ("p1",),
@@ -201,19 +256,35 @@ def probe_tools(tools: list[ToolSpec] | None = None) -> list[dict]:
 
 
 def _phase_summary(results: list[dict]) -> list[dict]:
-    """Per-phase available/total counts, in pipeline order."""
+    """Per-phase ✓/✗ split + available/total counts, in pipeline order.
+
+    Every Phase-0 prose surface (docs/phases/p0-scoping.md, docs/phases.md, the
+    `/doctor` and `/scope` commands, the `scope-analyst` agent) describes this
+    report as a ✓/✗ table "grouped by the phase that invokes each", and
+    `/scope` tells the agent to present it that way and call out the
+    load-bearing gaps per phase. The payload only ever grouped by *category*
+    and appended bare per-phase counts, so an agent that took the documented
+    shape at face value could print no more than "Phase 3: 4/24 available" —
+    losing exactly the per-phase gap call-out the pre-flight exists for, and
+    forcing every other caller to re-derive the grouping from each tool's
+    `phases` list. Each row now also names the binaries present and missing in
+    that phase, so the phase-grouped view is real data. (#3106)
+    """
     summary: list[dict] = []
     for phase, label in PHASE_LABELS.items():
         in_phase = [r for r in results if phase in r["phases"]]
         if not in_phase:
             continue
-        available = sum(1 for r in in_phase if r["available"])
+        available = [r["binary"] for r in in_phase if r["available"]]
+        missing = [r["binary"] for r in in_phase if not r["available"]]
         summary.append(
             {
                 "phase": phase,
                 "label": label,
-                "available": available,
+                "available": len(available),
                 "total": len(in_phase),
+                "availableTools": available,
+                "missingTools": missing,
             }
         )
     return summary
@@ -237,7 +308,7 @@ def report_dict(tools: list[ToolSpec] | None = None) -> dict:
 
 
 def format_report(tools: list[ToolSpec] | None = None) -> str:
-    """Human-readable ✓/✗ table grouped by category, with per-phase summary."""
+    """Human-readable ✓/✗ table, grouped by category *and* by phase."""
     results = probe_tools(tools)
     lines: list[str] = []
 
@@ -260,10 +331,18 @@ def format_report(tools: list[ToolSpec] | None = None) -> str:
                 lines.append(f"      → install: {r['install']}")
         lines.append("")
 
-    # Per-phase summary.
+    # Per-phase ✓/✗ view. This section used to be counts only, so the report
+    # the docs call "grouped by the phase that invokes each" never actually
+    # named a phase's tools and the reader had to re-derive them from the
+    # category table's `phases` column. (#3106)
     lines.append("Per-phase availability:")
     for s in _phase_summary(results):
         lines.append(f"  {s['label']}: {s['available']}/{s['total']} tools available")
+        # Missing first — the gaps are the actionable half of the pre-flight.
+        for mark, binaries in (("✗", s["missingTools"]), ("✓", s["availableTools"])):
+            for i in range(0, len(binaries), 6):
+                row = "  ".join(f"{mark} {b}" for b in binaries[i:i + 6])
+                lines.append(f"    {row}")
 
     available = sum(1 for r in results if r["available"])
     lines.append("")

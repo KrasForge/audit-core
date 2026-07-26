@@ -404,24 +404,118 @@ def _clusters_from_attack_surface(attack_surface: dict) -> list[RiskCluster]:
                 risks=["stale data exploitation", "deadline manipulation"],
             ))
 
-    for enc in attack_surface.get("encodingRisks", []):
+    # `encodingRisks` carries seven non-encoding families too (governance,
+    # bridge, flash-loan, EVM, logic, info-disclosure, upgrade). Naming every
+    # one of them an "Encoding risk" and attaching `calldata decoding mismatch`
+    # / `type confusion` mislabelled a proxy or bridge finding as an ABI problem
+    # and sent the review lane after the wrong bug class. Each family now gets
+    # its own cluster name and risk vocabulary. (#2843)
+    for enc in attack_surface.get("encodingRisks") or []:
+        if not isinstance(enc, dict):
+            continue
         pattern = enc.get("pattern", "")
-        if pattern:
-            clusters.append(RiskCluster(
-                name=f"Encoding risk: {pattern}",
-                description=f"Data encoding boundary: {pattern}",
-                risks=["calldata decoding mismatch", "type confusion"],
-            ))
+        if not pattern:
+            continue
+        category = enc.get("category") or "encoding"
+        label, risks = _RISK_FAMILIES.get(
+            category, _RISK_FAMILIES["encoding"])
+        clusters.append(RiskCluster(
+            name=f"{label}: {pattern}",
+            description=f"{label} boundary: {pattern}",
+            risks=list(risks),
+        ))
 
     return clusters
+
+
+#: risk family → (cluster label, the risks that family actually carries). (#2843)
+_RISK_FAMILIES: dict[str, tuple[str, tuple[str, ...]]] = {
+    "encoding": ("Encoding risk",
+                 ("calldata decoding mismatch", "type confusion")),
+    "governance": ("Governance risk",
+                   ("proposal manipulation", "vote escrow abuse",
+                    "timelock bypass")),
+    "bridge": ("Bridge risk",
+               ("cross-chain replay", "trusted-remote misconfiguration",
+                "unhandled failed message")),
+    "flash-loan": ("Flash-loan risk",
+                   ("price manipulation", "atomic composability abuse")),
+    "evm": ("EVM-level risk",
+            ("low-level call failure", "assembly memory safety",
+             "delegatecall context confusion")),
+    "logic": ("Logic risk",
+              ("state-machine error", "accounting error", "edge-case handling")),
+    "info-disclosure": ("Information-disclosure risk",
+                        ("private data on-chain", "predictable secret")),
+    "upgrade": ("Upgrade risk",
+                ("storage-layout collision", "uninitialized implementation",
+                 "unsafe delegatecall")),
+}
+
+
+# ── mitigation polarity ────────────────────────────────────────────────────
+#
+# Substring matching is presence-only, so a boundary whose text states a
+# defence IS in place fired the cluster describing that defence's ABSENCE. p1
+# `control_plane_scan` emits the literal boundary "reentrancy guard → contract
+# (nonReentrant / ReentrancyGuard present)" for any repo that uses a guard, and
+# 2.1.2 turned it into a "Reentrancy via token callback" cluster (plus a
+# DeFiHackLabs reentrancy cluster) on protocols with no token callbacks at all
+# — and that phantom boundary counted toward the >=2-boundary promotion into
+# `topBugClasses`. Blanking the defence's own NAME before matching drops the
+# accidental keyword and leaves the rest of the boundary text intact. (#2532)
+
+#: Phrases that NAME a defence rather than describe a risky crossing.
+_MITIGATION_PHRASES: tuple[str, ...] = (
+    "reentrancy guard", "reentrancy_guard", "reentrancyguard",
+    "nonreentrant", "non-reentrant",
+)
+
+#: A defence named as absent or broken is a real risk signal, so it is left in
+#: place — "nonReentrant missing on withdraw" must still raise the cluster.
+_ABSENCE_MARKERS: tuple[str, ...] = (
+    "missing", "absent", "without", "lacks", "lacking", "unguarded",
+    "removed", "bypass", "no ", "not ",
+)
+
+#: characters of local context searched for an absence marker — polarity is a
+#: property of the phrase's neighbourhood, not of the whole boundary (a global
+#: check would also suppress "self-destruct present — … metamorphic risk").
+_POLARITY_WINDOW = 48
+
+
+def _mask_mitigations(text: str) -> str:
+    """Blank the spans of lower-cased *text* that only name a defence in place.
+
+    Each phrase is replaced by spaces of the same length, so every other
+    keyword keeps its position and its match. (#2532)
+    """
+    for phrase in _MITIGATION_PHRASES:
+        start = 0
+        while True:
+            idx = text.find(phrase, start)
+            if idx < 0:
+                break
+            end = idx + len(phrase)
+            window = text[max(0, idx - _POLARITY_WINDOW):end + _POLARITY_WINDOW]
+            if any(marker in window for marker in _ABSENCE_MARKERS):
+                start = end
+                continue
+            text = text[:idx] + " " * len(phrase) + text[end:]
+            start = end
+    return text
 
 
 def _boundary_text(boundary: dict | str) -> str:
     """Searchable text for a trust boundary: name + crossingData + validation +
     assumptions (2.1.1 emits generic NAMES, so the specific detector keywords —
-    twap/ecrecover/answeredInRound/… — only ever appear in crossingData)."""
+    twap/ecrecover/answeredInRound/… — only ever appear in crossingData).
+
+    Mitigation names are masked out first, so a boundary that merely records a
+    guard as present does not read as the risk that guard defends against.
+    (#2532)"""
     if not isinstance(boundary, dict):
-        return str(boundary).lower()
+        return _mask_mitigations(str(boundary).lower())
     parts: list[str] = [str(boundary.get("name", ""))]
     for key in ("crossingData", "validation", "assumptions"):
         v = boundary.get(key)
@@ -429,7 +523,7 @@ def _boundary_text(boundary: dict | str) -> str:
             parts.append(" ".join(str(x) for x in v))
         elif v:
             parts.append(str(v))
-    return " ".join(parts).lower()
+    return _mask_mitigations(" ".join(parts).lower())
 
 
 def _match_boundary_to_patterns(
@@ -525,10 +619,19 @@ def run_boundary_analysis(
         if count < 2:
             continue
         swc = _classify_swc(bc)
-        swc_note = f" [{swc[0]}]" if swc else ""
+        # `bugClass` is an IDENTIFIER, not a display string. p3
+        # `custom_pattern_matching.select_rule_categories` matches
+        # `topBugClasses` against its category triggers by exact set
+        # intersection, so the old tagged form ("price-manipulation [SWC-120]")
+        # matched nothing and the oracle / signature rule packs were never
+        # activated — while the sibling promoter
+        # `threat_tooling.run_stride_matrix` emits the name bare, making p3's
+        # behaviour depend on which producer won the dedup. The SWC id now
+        # rides in the rationale, still rendered beside the class. (#2531)
+        swc_note = f" [{swc[0]}: {swc[1]}]" if swc else ""
         top_bug_classes.append(BugClass(
-            bugClass=f"{bc}{swc_note}",
-            rationale=f"Appears across {count} trust boundaries",
+            bugClass=bc,
+            rationale=f"Appears across {count} trust boundaries{swc_note}",
         ))
 
     _log(f"risk clusters: {len(clusters)}, top bug classes: {len(top_bug_classes)}")
@@ -595,7 +698,13 @@ def score_external_state_dependency_risk(
     ext_deps: list[dict] = threat_model.get("externalStateDependencies", [])
     confirmed: list[dict] = triage.get("confirmedLeads", [])
 
-    _RISK_ORDER = {"high": 0, "medium": 1, "low": 2}
+    # The producer's vocabulary, not a subset of it. `environment_audit.
+    # _classify_risk` returns "critical" for an unvalidated high-risk method,
+    # but "critical" was missing here and fell into the default bucket — so the
+    # single most severe dependency sorted *behind* every "low" one, i.e. to the
+    # bottom of the list an auditor reads top-down. (#2516)
+    _RISK_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3,
+                   "info": 4, "informational": 4}
 
     results: list[dict] = []
     for dep in ext_deps:

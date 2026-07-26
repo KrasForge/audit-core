@@ -324,3 +324,144 @@ def test_real_spend_gate_still_suppresses_paymaster_drain():
         }
     }"""
     assert "paymaster-drain" not in _shapes(src)
+
+
+# -- #2611: paymaster policy lives in the wrapper *or* the internal impl -------
+
+# The canonical eth-infinitism BasePaymaster layout: an EntryPoint-gated
+# external wrapper that dispatches straight to the internal impl holding the
+# real (here: unbounded) sponsorship policy.
+BASE_PAYMASTER = """
+import {IPaymaster} from "account-abstraction/interfaces/IPaymaster.sol";
+contract BasePaymaster is IPaymaster {
+    function validatePaymasterUserOp(PackedUserOperation calldata userOp, bytes32 h, uint256 maxCost)
+        external returns (bytes memory context, uint256 validationData) {
+        _requireFromEntryPoint();
+        return _validatePaymasterUserOp(userOp, h, maxCost);
+    }
+    function _validatePaymasterUserOp(PackedUserOperation calldata userOp, bytes32 h, uint256 maxCost)
+        internal returns (bytes memory, uint256) {
+        return ("", 0);
+    }
+}
+"""
+
+
+def _issues(src: str) -> list:
+    return find_aa_issues([("A.sol", src)])
+
+
+def test_paymaster_drain_reported_on_internal_impl_not_the_wrapper():
+    # #2611: paymaster-drain keyed on the exact external name, so the canonical
+    # BasePaymaster wrapper (which only dispatches and decides nothing) was
+    # reported high-severity while the internal _validatePaymasterUserOp holding
+    # the unbounded sponsorship was never examined. The finding must land on the
+    # body that actually makes the sponsorship decision.
+    drains = [i for i in _issues(BASE_PAYMASTER) if i.shape == "paymaster-drain"]
+    assert len(drains) == 1
+    assert "_validatePaymasterUserOp" in drains[0].rationale
+
+
+def test_paymaster_drain_quiet_when_internal_impl_gates_spend():
+    # #2611: with the policy in the internal impl honoured, a BasePaymaster whose
+    # _validatePaymasterUserOp enforces a real spend gate must stay silent —
+    # previously the dispatch-only wrapper was flagged regardless.
+    src = BASE_PAYMASTER.replace(
+        '        return ("", 0);\n    }\n}',
+        '        require(maxCost <= spendingCap, "cap");\n'
+        '        return ("", 0);\n    }\n}')
+    assert "paymaster-drain" not in _shapes(src)
+
+
+def test_internal_paymaster_impl_not_flagged_missing_entrypoint_check():
+    # #2611: normalising the name for the sponsorship check must not leak into
+    # the caller gate — an internal _validatePaymasterUserOp is unreachable from
+    # outside and is gated by its wrapper, so flagging it would be a false alarm.
+    shapes = _shapes(BASE_PAYMASTER)
+    assert "missing-entrypoint-check" not in shapes
+
+
+# -- #2766: aggregate (BLS) batch verification --------------------------------
+
+# The canonical eth-infinitism BLSSignatureAggregator: it loops over every op to
+# build the message/pubkey arrays and verifies the whole batch with one pairing
+# check (BLSOpen.verifyMultiple) rather than a per-op ecrecover.
+BLS_AGGREGATOR = """
+import {IAggregator} from "account-abstraction/interfaces/IAggregator.sol";
+contract BLSSignatureAggregator is IAggregator {
+    function validateSignatures(PackedUserOperation[] calldata userOps, bytes calldata signature)
+        external view {
+        uint256[2] memory blsSignature = abi.decode(signature, (uint256[2]));
+        uint256[4][] memory blsPublicKeys = new uint256[4][](userOps.length);
+        uint256[2][] memory messages = new uint256[2][](userOps.length);
+        for (uint256 i = 0; i < userOps.length; i++) {
+            blsPublicKeys[i] = getUserOpPublicKey(userOps[i]);
+            messages[i] = _userOpToMessage(userOps[i], _getPublicKeyHash(blsPublicKeys[i]));
+        }
+        require(BLSOpen.verifyMultiple(blsSignature, blsPublicKeys, messages), "BLS");
+    }
+}
+"""
+
+
+def test_bls_aggregator_not_flagged_batch_unverified():
+    # #2766: aggregate-batch-unverified demanded an ECDSA/EIP-1271 token, so the
+    # canonical BLSSignatureAggregator — which verifies the whole batch with a
+    # pairing check — was reported as verifying nothing. A false alarm on the
+    # reference implementation costs the auditor as much as a missed bug.
+    assert "aggregate-batch-unverified" not in _shapes(BLS_AGGREGATOR)
+
+
+def test_batch_unverified_rationale_names_only_the_missing_half():
+    # #2766: the rationale asserted both halves were missing ("lacks a loop
+    # over the ops and/or a per-op signature check") even when only one was.
+    # An aggregator that verifies but never loops must be described as such.
+    src = """
+    import {IAggregator} from "account-abstraction/interfaces/IAggregator.sol";
+    contract A is IAggregator {
+        function validateSignatures(PackedUserOperation[] calldata ops, bytes calldata sig)
+            external view {
+            require(ecrecover(hash, v, r, s) == ops[0].sender, "sig");
+        }
+    }
+    """
+    found = [i for i in _issues(src) if i.shape == "aggregate-batch-unverified"]
+    assert len(found) == 1
+    assert "without looping over every op" in found[0].rationale
+    assert "neither" not in found[0].rationale
+
+
+def test_batch_unverified_rationale_names_missing_verification():
+    # #2766: the mirror case — a loop over the batch with no verification call at
+    # all must say the signature check is missing, not that the loop is too.
+    src = """
+    import {IAggregator} from "account-abstraction/interfaces/IAggregator.sol";
+    contract A is IAggregator {
+        function validateSignatures(PackedUserOperation[] calldata ops, bytes calldata sig)
+            external view {
+            for (uint256 i = 0; i < ops.length; i++) {
+                total += ops[i].nonce;
+            }
+        }
+    }
+    """
+    found = [i for i in _issues(src) if i.shape == "aggregate-batch-unverified"]
+    assert len(found) == 1
+    assert "loops over the ops but performs no signature check" in found[0].rationale
+
+
+# -- #2694: AaIssue.to_dict() had no test executing it ------------------------
+
+
+def test_aa_issue_to_dict_matches_dataclass_fields():
+    # #2694: AaIssue.to_dict() was executed by no test and called from nowhere in
+    # src/, yet has to stay hand-in-sync with the dataclass fields — a field
+    # added to AaIssue and forgotten here would silently drop from any consumer
+    # that serialises an issue. Pin the two together.
+    from dataclasses import asdict, fields
+
+    from audit_core.phases.p3_automated_triage.aa_scan import AaIssue
+
+    issue = next(i for i in _issues(BAD) if i.shape == "paymaster-drain")
+    assert set(issue.to_dict()) == {f.name for f in fields(AaIssue)}
+    assert issue.to_dict() == asdict(issue)

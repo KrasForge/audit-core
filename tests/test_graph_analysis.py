@@ -592,9 +592,12 @@ class TestLongestPath:
         assert longest_path_dag(adj) == 2  # A→B→D
 
     def test_cycle_fallback(self):
+        # Rewritten: this asserted 0 for a fully cyclic graph, the very defect
+        # of #3061. No node has in-degree 0, so the SCC condensation is a single
+        # weightless node — the depth of the A→B→C chain inside it was thrown
+        # away and the call graph read as having no depth at all. (#3061)
         adj = {"A": ["B"], "B": ["C"], "C": ["A"]}
-        # No entry points with in-degree 0 — all in cycle
-        assert longest_path_dag(adj) == 0
+        assert longest_path_dag(adj) == 2  # A→B→C
 
     def test_empty(self):
         assert longest_path_dag({}) == 0
@@ -2146,3 +2149,111 @@ def test_parse_dot_no_phantom_edge_from_quoted_arrow():
     assert parse_dot('"send -> recv"') == []
     assert parse_dot('n1 [label="foo -> bar"]') == []
     assert parse_dot("A -> B -> C") == [("A", "B"), ("B", "C")]
+
+
+def test_longest_path_mutual_recursion_has_nonzero_depth():
+    # A mutually recursive pair (`a→b`, `b→a` — a proxy/implementation pair, or
+    # two contracts calling back into each other) condensed to one weightless
+    # SCC node, so criticalPathDepth came back 0 and the protocol read as having
+    # no call chain at all. (#3061)
+    assert longest_path_dag(build_adjacency([("a", "b"), ("b", "a")])) == 1
+
+
+def test_longest_path_counts_chain_through_a_cycle():
+    # `a→b, b→a, b→c, c→d` reported 2 because the a/b cycle collapsed to a
+    # point; the longest chain a→b→c→d is 3, and understating call depth
+    # understates how deep an auditor has to trace a value flow. (#3061)
+    adj = build_adjacency([("a", "b"), ("b", "a"), ("b", "c"), ("c", "d")])
+    assert longest_path_dag(adj) == 3
+
+
+def test_longest_path_acyclic_still_exact():
+    # The SCC-weighting for #3061 must not perturb the acyclic path, which is an
+    # exact longest-simple-path. (#3061)
+    assert longest_path_dag({"A": ["B"], "B": ["C"], "C": ["D"], "D": []}) == 3
+    assert longest_path_dag({"A": ["B", "C"], "B": ["D"], "C": [], "D": []}) == 2
+    assert longest_path_dag({"A": []}) == 0
+    assert longest_path_dag({}) == 0
+
+
+def test_msg_sender_check_is_not_a_reentrancy_guard(tmp_path):
+    # `require(msg.sender == borrower)` was appended to `guards`, so `_hook_risk`
+    # took its guarded branch and a dirty-state token transfer came back
+    # "medium" instead of "critical" — a real reentrancy window hidden behind an
+    # access-control check that stops nobody from re-entering. (#3062)
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "Lend.sol").write_text("""\
+pragma solidity ^0.8.0;
+
+contract Lend {
+    mapping(address => uint256) public debt;
+    address public borrower;
+
+    function repay(uint256 a) external {
+        require(msg.sender == borrower);
+        debt[msg.sender] -= a;
+        token.safeTransfer(borrower, a);
+    }
+}
+""")
+    hooks = [
+        h for h in _scan_hook_inventory(tmp_path, {})
+        if h.hookType == "token-transfer"
+    ]
+    assert len(hooks) == 1
+    assert hooks[0].guards == []
+    assert hooks[0].risk == "critical"
+    # The caller check is still reported — as access control, not protection.
+    assert "msg.sender check" in hooks[0].note
+    assert "not a reentrancy guard" in hooks[0].note
+
+
+def test_real_reentrancy_guards_still_downgrade_risk(tmp_path):
+    # Splitting caller checks out of `guards` (#3062) must not stop a genuine
+    # `nonReentrant` from being credited.
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "Guarded.sol").write_text("""\
+pragma solidity ^0.8.0;
+
+contract Guarded {
+    uint256 public totalAssets;
+
+    function withdraw(uint256 amount, address to) external nonReentrant {
+        require(msg.sender == owner);
+        totalAssets -= amount;
+        asset.safeTransfer(to, amount);
+    }
+}
+""")
+    hooks = [
+        h for h in _scan_hook_inventory(tmp_path, {})
+        if h.hookType == "token-transfer"
+    ]
+    assert len(hooks) == 1
+    assert hooks[0].guards == ["nonReentrant"]
+    assert hooks[0].risk in ("low", "medium")
+
+
+def test_detect_guards_drops_unused_contract_body_arg():
+    # `_detect_guards` took a `contract_body` it never read; the caller check now
+    # lives in `_detect_access_control`, which `_hook_risk` never sees. (#3062)
+    from audit_core.phases.p1_fingerprinting.graph_analysis import (
+        _detect_access_control,
+        _detect_guards,
+    )
+    body = "require(msg.sender == borrower);\ndebt -= a;"
+    assert _detect_guards(body, "external") == []
+    assert _detect_access_control(body) == ["msg.sender check"]
+    assert _detect_guards("", "external nonReentrant") == ["nonReentrant"]
+
+
+def test_no_dead_guard_and_source_dir_constants():
+    # `_RE_GUARD`, `_SOURCE_DIRS` and `_MERMAID_CLASS_ANNOTATION` were defined
+    # and never read. `_RE_GUARD` in particular read as the intended guard
+    # detector, so a maintainer extending it would see no behaviour change while
+    # the live `_detect_guards` drifted away from it. (#3245)
+    from audit_core.phases.p1_fingerprinting import graph_analysis as ga
+    for name in ("_RE_GUARD", "_SOURCE_DIRS", "_MERMAID_CLASS_ANNOTATION"):
+        assert not hasattr(ga, name), f"{name} is dead code — see #3245"

@@ -66,9 +66,17 @@ def test_registry_covers_expected_tools():
 #                           zero-FP confirmed vulns; opt-in standalone, folded into
 #                           static-analysis via fold_into_static_analysis, not the
 #                           curated scan_all aggregate.
+#   * interval_scan       — the same semantics-track category as the two above:
+#                           an abstract-interpretation pass (K2) whose verdicts
+#                           are proven-safe / violable / unknown over an interval
+#                           domain. #3079/#3080 asked for it on the CLI/MCP
+#                           surface so its verdicts reach static-analysis.json —
+#                           which is not the same as joining the curated zero-FP
+#                           aggregate, where an "unknown" would read as a
+#                           confirmed vuln. Opt-in standalone.
 _INTENTIONALLY_UNREGISTERED = {
     "vyper_scan", "code_hygiene_scan", "process_defect_scan", "pause_coverage_scan",
-    "spec_conformance_scan", "conservation_scan", "effect_scan",
+    "spec_conformance_scan", "conservation_scan", "effect_scan", "interval_scan",
 }
 
 
@@ -112,6 +120,43 @@ def test_scan_findings_modules_registration_is_accounted_for():
         "allowlisted module is actually registered — remove it from the "
         f"exclusion list: {sorted(_INTENTIONALLY_UNREGISTERED & registered)}"
     )
+
+
+def test_passes_exclusion_note_matches_the_pinned_allowlist():
+    """The ``_PASSES`` exclusion NOTE is the comment an auditor reads to learn why a
+    detector is absent from the curated aggregate, so it must name exactly the set
+    this guard pins: it silently omitted ``conservation_scan``/``effect_scan`` and
+    closed by citing ``test_every_scan_findings_module_is_registered``, a test that
+    exists nowhere in the repo — a dead pointer to the guard. (#2739)
+    """
+    import pathlib
+    import re
+
+    import audit_core.phases.p3_automated_triage.scan_all as scan_all
+
+    src = pathlib.Path(scan_all.__file__).resolve()
+    lines = src.read_text().splitlines()
+    start = next(
+        i for i, ln in enumerate(lines) if ln.startswith("# NOTE: a few source-level"))
+    end = next(
+        (i for i in range(start, len(lines)) if not lines[i].startswith("#")),
+        len(lines))
+    note = "\n".join(lines[start:end])
+
+    missing = sorted(m for m in _INTENTIONALLY_UNREGISTERED if m not in note)
+    assert not missing, (
+        "exclusion NOTE in scan_all.py does not name every pinned exclusion: "
+        f"{missing}")
+
+    # Every test the NOTE cites must actually exist — either as a test module under
+    # tests/ or as a function in this one. A pointer to a nonexistent test reads as
+    # a guarantee that nothing guards.
+    tests_dir = pathlib.Path(__file__).resolve().parent
+    dangling = sorted(
+        name for name in set(re.findall(r"\btest_[a-z0-9_]+", note))
+        if name not in globals() and not (tests_dir / f"{name}.py").exists())
+    assert not dangling, (
+        f"exclusion NOTE cites tests that do not exist: {dangling}")
 
 
 def test_run_findings_returns_one_entry_per_pass():

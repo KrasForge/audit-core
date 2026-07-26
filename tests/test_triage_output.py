@@ -17,6 +17,7 @@ from audit_core.phases.p3_automated_triage.triage_output import (
     build_review_queue_additions,
     compute_stats,
     generate_summary_report,
+    run_phase3_synthesis,
     run_triage_output,
     validate_triage,
 )
@@ -693,3 +694,75 @@ class TestBuildReviewQueueContext:
         )
         additions = build_review_queue_additions(t)
         assert additions[0]["reason"] == "only lead"
+
+
+# ── phase 3 synthesis persistence ──────────────────────────────────────────
+
+
+class TestPhase3SynthesisArtifact:
+    """Regression: the synthesis must land as phase3-synthesis.json (#2596)."""
+
+    @staticmethod
+    def _triage():
+        return {
+            "confirmedLeads": [
+                _confirmed(detector="reent", file="src/V.sol", line=10,
+                           reason="reentrancy in withdraw"),
+            ],
+            "suspicious": [_suspicious()],
+            "dismissed": [],
+            "extraReviewTargets": [],
+            "notes": "",
+        }
+
+    def test_writes_phase3_synthesis_json(self, tmp_path):
+        # run_phase3_synthesis only ever wrote raw/phase3-synthesis.txt, so the
+        # phase3-synthesis.json that Phase 4 (4A.6 / 4B.4) loads never existed
+        # and both fell back to the degraded raw-triage path. (#2596)
+        result = run_phase3_synthesis(
+            self._triage(), {}, {}, {}, {}, {}, {}, output_dir=tmp_path,
+        )
+        artifact = tmp_path / "phase3-synthesis.json"
+        assert artifact.is_file()
+        assert json.loads(artifact.read_text()) == result
+
+    def test_artifact_carries_the_p4_consumed_keys(self, tmp_path):
+        # Phase 4 reads reviewPriorityQueue / triageStats off the artifact —
+        # an artifact missing them reads as "no leads" to the reviewer. (#2596)
+        run_phase3_synthesis(
+            self._triage(), {}, {}, {}, {}, {}, {}, output_dir=tmp_path,
+        )
+        data = json.loads((tmp_path / "phase3-synthesis.json").read_text())
+        assert "reviewPriorityQueue" in data
+        assert data["meta"]["triageStats"]["confirmedLeads"] == 1
+
+    def test_creates_missing_output_dir(self, tmp_path):
+        # The p3 directory may not exist yet when synthesis runs first. (#2596)
+        p3 = tmp_path / "p3_automated_triage"
+        run_phase3_synthesis(
+            self._triage(), {}, {}, {}, {}, {}, {}, output_dir=p3,
+        )
+        assert (p3 / "phase3-synthesis.json").is_file()
+
+    def test_raw_holds_a_digest_not_a_second_copy(self, tmp_path):
+        # raw/ keeps a human digest of the synthesis, not a duplicate dump of
+        # the artifact JSON that nobody reads. (#2596)
+        run_phase3_synthesis(
+            self._triage(), {}, {}, {}, {}, {}, {}, output_dir=tmp_path,
+        )
+        digest = tmp_path / "raw" / "phase3-synthesis-summary.txt"
+        assert digest.is_file()
+        text = digest.read_text()
+        assert "confirmedLeads=1" in text
+        assert "reviewPriorityQueue:" in text
+        with pytest.raises(json.JSONDecodeError):
+            json.loads(text)
+
+    def test_no_output_dir_does_not_raise(self, tmp_path):
+        # Graceful degradation: with no output_dir the synthesis still returns
+        # its result instead of blowing up on a path write. (#2596)
+        result = run_phase3_synthesis(
+            self._triage(), {}, {}, {}, {}, {}, {}, output_dir=None,
+        )
+        assert isinstance(result, dict)
+        assert not list(tmp_path.iterdir())

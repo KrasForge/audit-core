@@ -9,14 +9,14 @@ This file provides guidance to agents when working with code in this repository.
 - **Key dependencies**: MCP (Model Context Protocol) for LLM agent integration
 
 ## Non-Obvious Commands
-- Main CLI: `audit-core` or `python -m audit_core.cli` (217 subcommands)
+- Main CLI: `audit-core` or `python -m audit_core.cli` (218 subcommands)
 - MCP server: `audit-core-mcp` or `python -m audit_core.mcp_server` (exposes tools to LLM agents)
 - Install in dev mode: `pip install -e .` (required for MCP server to find local modules)
 - Test single test: `python -m pytest tests/test_scope_recon.py::test_scope_defaults -v`
 - Run all tests: `python -m pytest tests/`
 
 ## Project-Specific Patterns
-- **JSON artifacts**: All phase outputs go to `audit-output/{phase_name}/` with `.json` and `.md` versions
+- **JSON artifacts**: All phase outputs go to `audit-output/p{N}_{phase}/` with `.json` and `.md` versions
 - **Phase structure**: Each phase lives in `src/audit_core/phases/p{phase_number}_{name}/`
 - **MCP integration**: Tools are defined in `src/audit_core/mcp_server.py` and map to CLI subcommands
 - **Claude Code commands**: One slash command per phase in `.claude/commands/` (`/audit` orchestrates all; `/scope`, `/fingerprint`, `/threat-model`, `/triage`, `/review`, `/dynamic`, `/exploit`, `/severity`, `/report`, `/remediate`, `/monitor` run a single phase). The exhaustive per-phase playbooks live in `docs/phases.md`.
@@ -42,7 +42,7 @@ This file provides guidance to agents when working with code in this repository.
 - **Type hints**: Extensive use of Python type hints (dataclass models in `src/audit_core/models.py`)
 - **Imports**: Follow standard Python conventions; no unusual import patterns
 - **Formatting**: No specific formatter config; follow PEP 8
-- **Naming**: CLI commands use snake_case; MCP tools match CLI command names
+- **Naming**: CLI subcommands are kebab-case; the mirroring MCP tool is the same name snake-cased (`scope-recon` ⇄ `scope_recon`)
 
 ## Testing Specifics
 - **Framework**: pytest with configuration in `pyproject.toml`

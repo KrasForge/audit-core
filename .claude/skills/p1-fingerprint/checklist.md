@@ -2,7 +2,7 @@
 
 > **Generated** from the live MCP + external-tool registries by `.claude/skills/_generate_phase_checklists.py`. Do not edit by hand — re-run the generator after changing the tool surface, then commit.
 
-Call `set_phase("p1")` first. **Run every tool below whose precondition the target meets** — route by what p1 fingerprinting and the p2 threat model found (protocol category, ERCs, upgrade model, cross-chain/bridge surface, oracle/AMM usage). A tool is left unrun only when it is genuinely **N/A** for the target (record why) or its external binary is **absent** (it no-ops with a `skippedReason`). Close the phase by reconciling **run / N/A / skipped**. Lead: `fingerprint-analyst` · command: `/fingerprint`.
+Call `set_phase("p1")` first. **Run every tool below whose precondition the target meets** — route by what the target repo itself shows (framework and build system, contract layout, upgrade model, engagement type, whether an RPC endpoint or client answers are available). A tool is left unrun only when it is genuinely **N/A** for the target (record why) or its external binary is **absent** (it no-ops with a `skippedReason`). Close the phase by reconciling **run / N/A / skipped**. Lead: `fingerprint-analyst` · command: `/fingerprint`.
 
 ## MCP tools (31)
 
@@ -26,7 +26,7 @@ Call `set_phase("p1")` first. **Run every tool below whose precondition the targ
 - [ ] `return_value_assumptions` — Phase 1.2.6 — Detect unchecked/mishandled external-call return values.
 - [ ] `selector_fingerprint` — Phase 1.3.2 — Function selector collision & shadow detection.
 - [ ] `similarity_fingerprint` — Phase 1.3.5 — Cross-contract similarity detection.
-- [ ] `skeleton` — Phase 1 — Signature-level source skeleton: every contract/interface/module with
+- [ ] `skeleton` — Phase 1 — Signature-level source skeleton: every contract/interface/module with its declarations and function/modifier **signatures + doc comments**, but with the bodies elided to ``{ /* N lines */ }``.
 - [ ] `source_level_arch_viz` — Phase 1.7.1 — Call graphs, inheritance graphs, sequence diagrams.
 - [ ] `storage_layout_diff` — Phase 1.7.2 extension — Diff two storage layout JSONs for upgrade safety.
 - [ ] `storage_layout_viz` — Phase 1.7.2 — Storage layout extraction and upgrade baseline.
@@ -38,7 +38,7 @@ Call `set_phase("p1")` first. **Run every tool below whose precondition the targ
 - [ ] `value_flow_scan` — Phase 1.2.3 — Token surface, custody, fees, MEV exposure.
 - [ ] `zk_provenance` — Phase 1.9 — ZK verifier-key / ceremony provenance (taxonomy 16.6).
 
-## External binaries this phase invokes (30)
+## External binaries this phase invokes (32)
 
 From `tools_report` / the Phase-0 pre-flight. A missing binary degrades gracefully (its tool records a `skippedReason`); install it to un-degrade.
 
@@ -61,6 +61,8 @@ From `tools_report` / the Phase-0 pre-flight. A missing binary degrades graceful
 - [ ] `forge` (Foundry (forge)) — install: `curl -L https://foundry.paradigm.xyz | bash && foundryup   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `git-cliff` (git-cliff) — install: `cargo install git-cliff`
 - [ ] `heimdall` (Heimdall) — install: `curl -L https://get.heimdall.rs | bash && bifrost   (or bash scripts/install-audit-toolchains.sh)`
+- [ ] `npm` (npm) — install: `install Node.js 18+ — npm ships with Node.js`
+- [ ] `npx` (Hardhat (npx)) — install: `install Node.js 18+ — npx ships with npm`
 - [ ] `pyrometer` (Pyrometer) — install: `cargo install --git https://github.com/nascentxyz/pyrometer`
 - [ ] `scarb` (Scarb (Cairo)) — install: `curl --proto '=https' --tlsv1.2 -sSf https://docs.swmansion.com/scarb/install.sh | sh`
 - [ ] `slither` (Slither) — install: `pipx install slither-analyzer   (or bash scripts/install-audit-toolchains.sh)`

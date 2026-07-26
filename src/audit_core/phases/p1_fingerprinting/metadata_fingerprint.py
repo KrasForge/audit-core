@@ -8,6 +8,7 @@ parse local build artifacts → populates fingerprint.metadataFingerprints[]
 from __future__ import annotations
 
 import json
+import re
 import struct
 from pathlib import Path
 
@@ -16,9 +17,47 @@ from audit_core.runner import log, run, save_raw, which
 
 PHASE = "1.3.1"
 
+#: Raw-output filenames are built from free-text ``scope.json`` labels and
+#: addresses; anything outside this class is collapsed so the name can never
+#: contain a path separator. (#2855)
+_SLUG_RE = re.compile(r"[^a-z0-9]+")
+
+#: A canonical ``0x``-prefixed 20-byte hex EVM address. Used to guard the value
+#: before it is interpolated into the Sourcify query string. (#2855)
+_ADDRESS_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
+
+#: The Swarm metadata-hash keys solc has emitted: ``bzzr0`` in 0.4.x (and early
+#: 0.5.x), ``bzzr1`` from 0.5.x on. Only ``bzzr1`` was recognised, so a legacy
+#: 0.4.x footer — where the Swarm hash is the *only* metadata the contract
+#: carries — decoded to an entirely empty CborMetadata, which downstream reads
+#: as "metadata stripped / unverifiable deployment". (#3069)
+_SWARM_KEYS = ("bzzr1", "bzzr0")
+
 
 def _log(msg: str) -> None:
     log(PHASE, msg)
+
+
+def _slug(text: str) -> str:
+    """Filename-safe slug for a scope address label. (#2855)
+
+    ``scope.chains[].addresses`` keys are free text — a hierarchical label such
+    as ``periphery/Router`` is the natural form. Interpolating one straight into
+    the ``save_raw`` filename made the write target a non-existent directory, so
+    ``FileNotFoundError`` aborted the whole of Phase 1.3.1 (and a label like
+    ``../../pwned`` could write outside ``output_dir``).
+    """
+    return _SLUG_RE.sub("-", str(text or "").lower()).strip("-")
+
+
+def _valid_address(address: object) -> bool:
+    """True when *address* is a canonical ``0x``-prefixed 20-byte hex string.
+
+    ``scope.json`` is only semi-trusted, so an address that reaches a URL is
+    validated first — the same guard ``bytecode_arch_viz`` applies before an
+    address reaches a path (#1823). (#2855)
+    """
+    return isinstance(address, str) and bool(_ADDRESS_RE.match(address))
 
 
 # ── CBOR footer parsing ────────────────────────────────────────────────────
@@ -34,38 +73,53 @@ def decode_cbor_metadata(bytecode_hex: str) -> CborMetadata:
 
     The last 2 bytes encode the footer length.  We then do minimal
     CBOR map parsing — enough for the fields solc actually emits
-    (solc, ipfs, bzzr1, experimental).  This avoids a third-party
+    (solc, ipfs, bzzr1/bzzr0, experimental).  This avoids a third-party
     CBOR dependency while covering the real-world encoding.
+    """
+    return _decode_cbor_metadata_typed(bytecode_hex)[0]
+
+
+def _decode_cbor_metadata_typed(bytecode_hex: str) -> tuple[CborMetadata, str]:
+    """Decode the footer, also reporting which Swarm key carried the hash.
+
+    ``CborMetadata`` has a single Swarm-hash slot, so both ``bzzr0`` (solc
+    0.4.x) and ``bzzr1`` (0.5.x+) land in ``bzzr1Hash``; the caller needs the
+    key that actually produced it to label ``metadataHashType`` honestly rather
+    than reporting every legacy footer as ``bzzr1``. Empty when the footer
+    carried no Swarm hash. (#3069)
     """
     raw = _strip_0x(bytecode_hex)
     if len(raw) < 4:
-        return CborMetadata()
+        return CborMetadata(), ""
 
     try:
         data = bytes.fromhex(raw)
     except ValueError:
-        return CborMetadata()
+        return CborMetadata(), ""
 
     if len(data) < 2:
-        return CborMetadata()
+        return CborMetadata(), ""
 
     footer_len = struct.unpack(">H", data[-2:])[0]
     if footer_len == 0 or footer_len + 2 > len(data):
-        return CborMetadata()
+        return CborMetadata(), ""
 
     cbor_bytes = data[-(footer_len + 2) : -2]
     return _parse_cbor_map(cbor_bytes)
 
 
-def _parse_cbor_map(data: bytes) -> CborMetadata:
+def _parse_cbor_map(data: bytes) -> tuple[CborMetadata, str]:
     """Minimal CBOR map parser for solc metadata footer.
 
     Solc emits a small top-level map with text-string keys.
-    We parse just enough CBOR to extract the known fields.
+    We parse just enough CBOR to extract the known fields.  Returns the
+    metadata plus the Swarm key it was keyed under (see
+    ``_decode_cbor_metadata_typed``). (#3069)
     """
     result = CborMetadata()
+    swarm_key = ""
     if not data:
-        return result
+        return result, swarm_key
 
     pos = 0
 
@@ -89,7 +143,7 @@ def _parse_cbor_map(data: bytes) -> CborMetadata:
         pos += 1
         major = first >> 5
         if major != 5:  # not a map
-            return result
+            return result, swarm_key
 
         n_items, pos = _read_uint(first, pos)
 
@@ -127,9 +181,12 @@ def _parse_cbor_map(data: bytes) -> CborMetadata:
                 v_len, pos = _read_uint(vb, pos)
                 result.ipfsHash = data[pos : pos + v_len].hex()
                 pos += v_len
-            elif key == "bzzr1" and v_major == 2:
+            elif key in _SWARM_KEYS and v_major == 2:
                 v_len, pos = _read_uint(vb, pos)
+                # Both Swarm variants share the one bzzr1Hash slot; remember
+                # which key it came from so the type isn't invented. (#3069)
                 result.bzzr1Hash = data[pos : pos + v_len].hex()
+                swarm_key = key
                 pos += v_len
             elif key == "experimental" and v_major == 7:
                 # simple value: true (0xf5) / false (0xf4)
@@ -149,7 +206,7 @@ def _parse_cbor_map(data: bytes) -> CborMetadata:
     except (IndexError, struct.error):
         pass
 
-    return result
+    return result, swarm_key
 
 
 # ── bytecode fetching ──────────────────────────────────────────────────────
@@ -290,10 +347,14 @@ def parse_hardhat_build_info(build_info_path: Path) -> list[ContractMetadataFing
     settings = inp.get("settings") or {}
     evm_version = settings.get("evmVersion", "")
     opt = settings.get("optimizer") or {}
-    optimizer = Optimizer(
-        enabled=opt.get("enabled", False),
-        runs=opt.get("runs", 0),
-    )
+    # Keep the settings, not one shared Optimizer: a single instance handed to
+    # every fingerprint from this build-info aliased them all, so a later
+    # per-contract normalisation (``fp.optimizer.runs = 0``) rewrote the
+    # optimizer settings of every other contract in the same compilation unit —
+    # exactly the aliasing ContractMetadataFingerprint's default_factory is
+    # there to prevent. (#3246)
+    opt_enabled = opt.get("enabled", False)
+    opt_runs = opt.get("runs", 0)
 
     # Create one fingerprint per contract in output
     output = data.get("output") or {}
@@ -306,7 +367,7 @@ def parse_hardhat_build_info(build_info_path: Path) -> list[ContractMetadataFing
                 fp = ContractMetadataFingerprint(
                     compilerVersion=solc_version,
                     evmVersion=evm_version,
-                    optimizer=optimizer,
+                    optimizer=Optimizer(enabled=opt_enabled, runs=opt_runs),
                     language="Solidity",
                     notes=f"{source_file}:{contract_name}",
                 )
@@ -317,7 +378,7 @@ def parse_hardhat_build_info(build_info_path: Path) -> list[ContractMetadataFing
         fp = ContractMetadataFingerprint(
             compilerVersion=solc_version,
             evmVersion=evm_version,
-            optimizer=optimizer,
+            optimizer=Optimizer(enabled=opt_enabled, runs=opt_runs),
             language="Solidity",
         )
         results.append(fp)
@@ -335,8 +396,14 @@ def _find_foundry_artifacts(repo: Path) -> list[Path]:
         return []
     artifacts = []
     for p in out_dir.rglob("*.json"):
-        # Skip debug files and cache
-        if ".dbg." in p.name or "debug" in p.name.lower() or "cache" in p.parts:
+        # Skip the debug sidecar (``Foo.dbg.json``) and cache. The substring
+        # test ``"debug" in p.name.lower()`` that used to sit here also dropped
+        # every real in-scope contract whose name contains "debug"
+        # (DebugToken.sol, Debuggable.sol, SafeDebug.sol), silently omitting it
+        # — and any compiler/optimizer divergence it carried — from the
+        # metadata inventory. The precise ``.dbg.`` check already covers the
+        # genuine sidecar. (#3070)
+        if ".dbg." in p.name or "cache" in p.parts:
             continue
         artifacts.append(p)
     return sorted(artifacts)
@@ -356,23 +423,50 @@ def _find_hardhat_build_info(repo: Path) -> list[Path]:
 def _extract_addresses(scope: dict) -> list[dict]:
     """Extract address entries from scope.json chains[] structure.
 
-    Returns list of dicts: {address, chainId, name?}
+    Returns list of dicts: {address, chainId, name?, rpcUrl}
+
+    Each entry also carries its chain's ``rpcUrl`` (``scope.chains[].rpcUrl``,
+    the field the p0 provenance/deployment steps already read). The endpoint the
+    orchestrator used to read — ``environment["rpcEndpoints"]`` — is a key the
+    ``Environment`` model and the environment.json template never contain, so it
+    was always empty and the whole documented bytecode-only path was dead code:
+    every on-chain address was emitted with an empty CBOR footer, i.e. a
+    contract whose metadata is intact read exactly like one whose metadata was
+    stripped. Carrying the per-chain URL also stops a multi-chain scope from
+    querying an L2 address against the L1 endpoint. (#2732)
     """
     entries: list[dict] = []
-    chains = scope.get("chains", [])
+    # ``or []`` — an explicit null chains is not covered by get()'s default.
+    chains = scope.get("chains") or []
     for chain in chains:
+        # scope.json is hand-editable and /scope accepts partial input, so an
+        # entry may be a bare address string or null; ``chain.get`` then raised
+        # an AttributeError that killed Phase 1.3.1 before the local
+        # build-artifact parsing — which needs no scope at all — could run.
+        # Skip the malformed entry and keep going, as abi_fingerprint
+        # already does. (#3071)
+        if not isinstance(chain, dict):
+            continue
         chain_id = chain.get("chainId", 0)
+        # ``or ""`` — an explicit null rpcUrl is not covered by get()'s default.
+        rpc_url = chain.get("rpcUrl", "") or ""
+        if not isinstance(rpc_url, str):
+            rpc_url = ""
         addrs = chain.get("addresses", {})
         if isinstance(addrs, dict):
             for name, addr in addrs.items():
                 if isinstance(addr, str) and addr:
-                    entries.append(
-                        {"address": addr, "chainId": chain_id, "name": name}
-                    )
+                    entries.append({
+                        "address": addr, "chainId": chain_id,
+                        "name": name, "rpcUrl": rpc_url,
+                    })
         elif isinstance(addrs, list):
             for addr in addrs:
                 if isinstance(addr, str) and addr:
-                    entries.append({"address": addr, "chainId": chain_id})
+                    entries.append({
+                        "address": addr, "chainId": chain_id,
+                        "rpcUrl": rpc_url,
+                    })
     return entries
 
 
@@ -392,7 +486,10 @@ def run_metadata_fingerprint(
     _log("starting metadata & compiler fingerprinting")
 
     results: list[ContractMetadataFingerprint] = []
-    rpc_endpoints = environment.get("rpcEndpoints", [])
+    # RPC comes from scope.chains[].rpcUrl (see _extract_addresses); the legacy
+    # environment["rpcEndpoints"] key — never populated on the Environment model
+    # — is kept only as a backward-compatible fallback. (#2732)
+    rpc_endpoints = environment.get("rpcEndpoints", []) or []
     default_rpc = rpc_endpoints[0] if rpc_endpoints else ""
     has_cast = not skip_tools and which("cast")
     has_curl = not skip_tools and which("curl")
@@ -407,24 +504,34 @@ def run_metadata_fingerprint(
         name = entry.get("name", "")
         _log(f"processing {name or address} (chain {chain_id})")
 
+        # Raw-output filename stem. Both the label and the address are free text
+        # out of scope.json, so slug them: a "/" in a label (a hierarchical name
+        # such as "periphery/Router") aimed save_raw at a directory that does not
+        # exist and the FileNotFoundError killed the whole phase. (#2855)
+        raw_label = _slug(name) or _slug(address) or "unnamed"
+
         fp = ContractMetadataFingerprint(
             address=address,
             chainId=chain_id,
         )
 
-        # Fetch bytecode
+        # Fetch bytecode — prefer this chain's own rpcUrl from scope.json,
+        # falling back to the legacy environment endpoint. (#2732)
         bytecode = ""
-        if has_cast and default_rpc:
-            bytecode = _fetch_bytecode_cast(address, default_rpc, repo)
+        rpc_url = entry.get("rpcUrl") or default_rpc
+        if has_cast and rpc_url:
+            bytecode = _fetch_bytecode_cast(address, rpc_url, repo)
             save_raw(
                 output_dir,
-                f"bytecode-{name or address}",
+                f"bytecode-{raw_label}",
                 bytecode,
             )
 
         # Decode CBOR metadata footer
         if bytecode:
-            cbor = decode_cbor_metadata(bytecode)
+            # The Swarm key travels with the metadata so a solc-0.4.x footer is
+            # reported as bzzr0, not relabelled bzzr1. (#3069)
+            cbor, swarm_key = _decode_cbor_metadata_typed(bytecode)
             fp.cbor = cbor
             if cbor.solcVersion:
                 fp.compilerVersion = cbor.solcVersion
@@ -434,31 +541,39 @@ def run_metadata_fingerprint(
                 fp.metadataHashType = "ipfs"
             elif cbor.bzzr1Hash:
                 fp.metadataHash = cbor.bzzr1Hash
-                fp.metadataHashType = "bzzr1"
+                fp.metadataHashType = swarm_key or "bzzr1"
 
             save_raw(
                 output_dir,
-                f"cbor-{name or address}",
+                f"cbor-{raw_label}",
                 (
                     f"solcVersion: {cbor.solcVersion}\n"
                     f"ipfsHash: {cbor.ipfsHash}\n"
-                    f"bzzr1Hash: {cbor.bzzr1Hash}\n"
+                    f"{swarm_key or 'bzzr1'}Hash: {cbor.bzzr1Hash}\n"
                     f"experimental: {cbor.experimental}\n"
                 ),
             )
 
-        # Query Sourcify
-        if has_curl and chain_id:
+        # Query Sourcify. The address is interpolated into the query string, so
+        # only a canonical 0x address is sent: a crafted scope value such as
+        # "0xabc&chainIds=137" would otherwise rewrite the chain the lookup asks
+        # about, and its answer would be recorded against the wrong one. (#2855)
+        if has_curl and chain_id and _valid_address(address):
             sourcify = _query_sourcify(address, chain_id, repo)
             match_status = _sourcify_match_status(sourcify)
             fp.sourcifyMatch = match_status
             save_raw(
                 output_dir,
-                f"sourcify-{name or address}",
+                f"sourcify-{raw_label}",
                 json.dumps(sourcify, indent=2),
             )
             if match_status:
                 _log(f"  Sourcify: {match_status}")
+        elif has_curl and chain_id:
+            # Not queried ≠ "not verified": say why, so an empty sourcifyMatch
+            # can't be read as a real negative result. (#2855)
+            fp.notes = "sourcify not queried: address is not a canonical 0x address"
+            _log(f"  skipping Sourcify: non-canonical address {address}")
 
         results.append(fp)
 

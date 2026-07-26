@@ -4,7 +4,7 @@
       "id": "",
       "site": "",
       "files": [],
-      "lifecyclePhase": "request | pending | claim | settle | callback | unknown",
+      "lifecyclePhase": "request | pending | claim | settle | callback | unknown, or a named upstream lifecycle state substituted for unknown",
       "hazard": "reentrancy | ordering | stale-read | double-claim",
       "invariant": "",
       "reviewerPrompt": "",

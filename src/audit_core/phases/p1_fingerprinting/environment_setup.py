@@ -10,6 +10,7 @@ import contextlib
 import json
 import os
 import re
+import tomllib
 from pathlib import Path
 
 from audit_core.models import Environment, Optimizer
@@ -21,6 +22,89 @@ PHASE = "1.1"
 
 def _log(msg: str) -> None:
     log(PHASE, msg)
+
+
+#: Cap on how much subprocess output this phase keeps in memory / writes to the
+#: raw capture. A large protocol's ``forge test -vvv`` easily emits 100+ MB of
+#: traces; unbounded, the phase held the capture, the concatenation, the
+#: lowercased copies and the redacted copy at once and spent ~70 s inside
+#: ``redact()`` alone. Head+tail keeps both the summary (tail) and the first
+#: errors (head). (#3058)
+_MAX_CAPTURE_BYTES = 4 * 1024 * 1024
+
+
+def _bound(text: str) -> str:
+    """Truncate *text* to a head+tail window of ``_MAX_CAPTURE_BYTES``. (#3058)"""
+    if len(text) <= _MAX_CAPTURE_BYTES:
+        return text
+    half = _MAX_CAPTURE_BYTES // 2
+    dropped = len(text) - 2 * half
+    return (f"{text[:half]}\n"
+            f"…[audit-core truncated {dropped} characters]…\n"
+            f"{text[-half:]}")
+
+
+def _combine(r: object) -> str:
+    """The bounded ``stdout + stderr`` of a CompletedProcess. (#3058)"""
+    stdout = getattr(r, "stdout", "") or ""
+    stderr = getattr(r, "stderr", "") or ""
+    return _bound(stdout + "\n" + stderr)
+
+
+def _mocks_own_tests(repo: Path, combined: str) -> bool:
+    """Whether the *target's own* suite mocks critical dependencies.
+
+    The old check was a case-insensitive scan for five spellings that all
+    contain "mock", i.e. exactly ``"mock" in combined.lower()`` — a Foundry repo
+    with no mocks of its own but with OpenZeppelin vendored under ``lib/`` set
+    the flag purely from a ``Compiling lib/…/mocks/ERC20Mock.sol`` line. Look
+    for mock *declarations* in the repo's own test sources instead. (#3048)
+    """
+    for test_dir in ("test", "tests"):
+        base = repo / test_dir
+        if not base.is_dir():
+            continue
+        for f in base.rglob("*"):
+            if f.suffix not in (".sol", ".rs", ".ts", ".js") or not f.is_file():
+                continue
+            if any(part in ("node_modules", "lib", "target", "out")
+                   for part in f.relative_to(repo).parts):
+                continue
+            try:
+                text = f.read_text(errors="replace")
+            except OSError:
+                continue
+            if _MOCK_DECL_RE.search(text):
+                return True
+    # Fall back to the tool output, but only where it names a path under the
+    # repo's own test tree — never a vendored dependency's.
+    return bool(_MOCK_OWN_PATH_RE.search(combined))
+
+
+_MOCK_DECL_RE = re.compile(
+    r"(?:contract|struct|impl|class|abstract\s+contract)\s+\w*Mock\w*\b"
+    r"|\bmock_(?:env|auth|price|oracle)\b",
+    re.IGNORECASE,
+)
+_MOCK_OWN_PATH_RE = re.compile(r"(?<![\w/])tests?/[\w./-]*mock", re.IGNORECASE)
+
+
+def _note_failure(env: Environment, label: str, rc: int, stderr: str) -> None:
+    """Record that *label* exited non-zero, so "unknown" never reads as "clean".
+
+    ``_foundry_test``/``_hardhat_test``/``_soroban_test`` and the three coverage
+    parsers used to parse whatever text came back and record nothing when the
+    tool failed, so "the run crashed" was emitted as "zero tests, zero failures,
+    no coverage gaps" — the "empty ≠ clean" hazard the codebase makes explicit
+    elsewhere. (#2837)
+    """
+    if rc == 0:
+        return
+    first = next((ln.strip() for ln in stderr.splitlines() if ln.strip()), "")
+    env.notes += (
+        f"{label} exited {rc} — its tallies are UNKNOWN, not zero"
+        + (f" ({redact(_bound(first))[:200]})" if first else "") + ".\n"
+    )
 
 
 # ── framework detection ────────────────────────────────────────────────────
@@ -43,12 +127,17 @@ def detect_framework(repo: Path, scope_framework: str) -> str:
     if has_hardhat:
         return "hardhat"
 
+    # The operator's explicit scope.json hint outranks the soroban *probe*: a
+    # monorepo whose Solidity lives in `evm/` (so no root foundry.toml) but that
+    # also ships a soroban-sdk crate was forced to "soroban", and the whole
+    # phase then built and tested the wrong subtree. Config-file detection above
+    # stays first — that is direct evidence, not a probe. (#3041)
+    if scope_framework:
+        return scope_framework
+
     # Soroban / Stellar smart contracts (Rust + soroban-sdk)
     if _is_soroban_project(repo):
         return "soroban"
-
-    if scope_framework:
-        return scope_framework
 
     pkg = repo / "package.json"
     if pkg.exists():
@@ -72,12 +161,37 @@ def detect_framework(repo: Path, scope_framework: str) -> str:
     return "unknown"
 
 
+#: Directories whose Cargo.toml is build output / vendored, never the target's.
+_CARGO_SKIP_DIRS = frozenset({"target", ".cargo", "node_modules"})
+
+
+def _cargo_manifests(repo: Path) -> list[Path]:
+    """Every non-vendored ``Cargo.toml`` under *repo*, in a stable order.
+
+    Both callers used to walk ``repo.rglob("Cargo.toml")`` inline, which yields
+    directories in ``os.scandir`` order — filesystem/inode dependent, so the
+    crate this phase built and tested could differ between machines or after a
+    re-clone. They also excluded build output with the substring test
+    ``"target/" in rel``, which additionally dropped any crate whose directory
+    merely *ends* in ``target`` (``build-target/Cargo.toml``). Sort, and match
+    the exclusions against path *components*. (#3103)
+    """
+    out: list[Path] = []
+    for cargo in sorted(repo.rglob("Cargo.toml")):
+        try:
+            parts = cargo.relative_to(repo).parts
+        except ValueError:                      # pragma: no cover - defensive
+            continue
+        # parts[:-1] is the directory chain; the file name itself never matches.
+        if any(part in _CARGO_SKIP_DIRS for part in parts[:-1]):
+            continue
+        out.append(cargo)
+    return out
+
+
 def _is_soroban_project(repo: Path) -> bool:
     """Return True when the repo (or a sub-crate) uses the soroban-sdk."""
-    for cargo in repo.rglob("Cargo.toml"):
-        rel = str(cargo.relative_to(repo))
-        if any(part in rel for part in ("target/", ".cargo/", "node_modules/")):
-            continue
+    for cargo in _cargo_manifests(repo):
         try:
             text = cargo.read_text(errors="replace")
         except OSError:
@@ -120,25 +234,39 @@ def _extract_foundry_compiler_settings(env: Environment, repo: Path) -> None:
     env.viaIR = cfg.get("via_ir", False)
 
 
-def _foundry_install(repo: Path) -> None:
+def _foundry_install(env: Environment, repo: Path, output_dir: Path | None) -> None:
+    # The result used to be discarded entirely: a `forge install` that fails
+    # behind a proxy left the repo without libs, and the resulting "file not
+    # found" compile errors were then attributed to the audited code. (#3044)
     _log("forge install")
-    run(["forge", "install", "--no-commit"], cwd=repo, timeout=300)
+    r = run(["forge", "install", "--no-commit"], cwd=repo, timeout=300)
+    save_raw(output_dir, "forge-install", redact(_combine(r)))
+    if r.returncode != 0:
+        env.notes += (
+            f"forge install exited {r.returncode} — the build below ran without "
+            "(all) dependencies; compile errors may not be the target's.\n"
+        )
 
 
 def _foundry_build(env: Environment, repo: Path) -> str:
     _log("forge build")
     r = run(["forge", "build"], cwd=repo, timeout=300)
     env.buildSuccess = r.returncode == 0
+    env.buildStatus = "ok" if env.buildSuccess else "failed"
 
+    # `redact()` before the line reaches the model: the identical byte stream
+    # written to raw/forge-build.txt is redacted, but environment.json — which
+    # `_emit` also prints to stdout — used to carry the raw text, API keys and
+    # private RPC URLs included. (#2834)
     for line in (r.stderr or "").splitlines():
         stripped = line.strip()
         if stripped and "warning" in stripped.lower():
-            env.buildWarnings.append(stripped)
+            env.buildWarnings.append(redact(stripped))
 
     if not env.buildSuccess:
         _log(f"build failed:\n{r.stderr}")
 
-    return (r.stdout or "") + "\n" + (r.stderr or "")
+    return _combine(r)
 
 
 def _foundry_test(env: Environment, repo: Path) -> str:
@@ -149,9 +277,8 @@ def _foundry_test(env: Environment, repo: Path) -> str:
         timeout=600,
     )
 
-    stdout = r.stdout or ""
-    stderr = r.stderr or ""
-    combined = stdout + "\n" + stderr
+    combined = _combine(r)
+    _note_failure(env, "forge test", r.returncode, r.stderr or "")
 
     # Forge prints one "N passed; M failed; K skipped" line PER suite. Sum ONLY
     # those per-suite "Suite result:" lines — the final grand-total line
@@ -176,7 +303,7 @@ def _foundry_test(env: Environment, repo: Path) -> str:
     env.testResults.skipped += skipped
 
     for m_fail in re.finditer(r"\[FAIL[^\]]*\]\s+(\S+)", combined):
-        env.testResults.brokenTests.append(m_fail.group(1))
+        env.testResults.brokenTests.append(redact(m_fail.group(1)))  # (#2834)
 
     # forge's real message is `environment variable "X" not found`; accept the
     # shorter `env var "X"` form too. The old `env var` only regex never matched
@@ -189,12 +316,8 @@ def _foundry_test(env: Environment, repo: Path) -> str:
         if var not in env.testResults.missingEnvVars:
             env.testResults.missingEnvVars.append(var)
 
-    for mock_signal in (
-        "MockOracle", "MockToken", "MockBridge", "MockPriceFeed", "mock",
-    ):
-        if mock_signal.lower() in combined.lower():
-            env.testResults.mocksCriticalDeps = True
-            break
+    if _mocks_own_tests(repo, combined):
+        env.testResults.mocksCriticalDeps = True
 
     return combined
 
@@ -202,26 +325,24 @@ def _foundry_test(env: Environment, repo: Path) -> str:
 def _foundry_coverage(env: Environment, repo: Path) -> str:
     _log("forge coverage")
     r = run(["forge", "coverage"], cwd=repo, timeout=600)
+    _note_failure(env, "forge coverage", r.returncode, r.stderr or "")
 
-    # Reuse forge_coverage._COV_LINE, which parses the `NN.NN% (x/y)` cell shape.
-    # The old `float(parts[2].replace("%",""))` choked on `85.71% (6/7)` and
-    # `continue`d every row, leaving coverage.zero / lowBranch always empty. (#920)
-    from audit_core.phases.p1_fingerprinting.forge_coverage import _COV_LINE
+    # Reuse `parse_forge_coverage`, which already applies the `-1` branchless
+    # sentinel (#1827/#925). Re-implementing the row loop here meant a fully
+    # covered branchless library — forge renders its branch cell as
+    # `0.00% (0/0)` — was reported as low-branch-coverage, flooding the field
+    # with false positives on any repo with many interfaces. (#2840)
+    from audit_core.phases.p1_fingerprinting.forge_coverage import (
+        parse_forge_coverage,
+    )
 
-    for line in (r.stdout or "").splitlines():
-        m = _COV_LINE.search(line)
-        if not m:
-            continue
-        fname = m.group(1)
-        pct_lines = float(m.group(2))     # % Lines
-        pct_branches = float(m.group(4))  # % Branches
+    for rec in parse_forge_coverage(r.stdout or ""):
+        if rec["line"] == 0.0:
+            env.coverage.zeroCoverage.append(rec["file"])
+        elif 0.0 <= rec["branch"] < 20.0:
+            env.coverage.lowBranchCoverage.append(rec["file"])
 
-        if pct_lines == 0.0:
-            env.coverage.zeroCoverage.append(fname)
-        elif pct_branches < 20.0:
-            env.coverage.lowBranchCoverage.append(fname)
-
-    return r.stdout or ""
+    return _bound(r.stdout or "")
 
 
 # ── Hardhat helpers ─────────────────────────────────────────────────────────
@@ -234,14 +355,29 @@ def _detect_pkg_manager(repo: Path) -> str:
     return "npm"
 
 
-def _hardhat_install(repo: Path) -> None:
+def _hardhat_install(
+    env: Environment, repo: Path, output_dir: Path | None,
+    node_env: dict | None = None,
+) -> None:
     mgr = _detect_pkg_manager(repo)
     _log(f"{mgr} install --ignore-scripts")
     # --ignore-scripts blocks the target's (untrusted) pre/post-install lifecycle
     # scripts — a common arbitrary-code-execution vector via a malicious
     # package.json or any transitive dependency. npm/yarn/pnpm all honour it.
     # (#1800)
-    run([mgr, "install", "--ignore-scripts"], cwd=repo, timeout=300)
+    # *node_env* carries the PATH override for a node install a version manager
+    # keeps off PATH, per call rather than by mutating os.environ. (#3108)
+    r = run([mgr, "install", "--ignore-scripts"], cwd=repo, timeout=300,
+            env=node_env)
+    # Yarn 2+ rejects `--ignore-scripts` outright ("Unsupported option name"), so
+    # nothing gets installed; discarding the result made that invisible and the
+    # subsequent "Cannot find module hardhat" was blamed on the target. (#3044)
+    save_raw(output_dir, f"{mgr}-install", redact(_combine(r)))
+    if r.returncode != 0:
+        env.notes += (
+            f"{mgr} install exited {r.returncode} — the build below ran without "
+            "(all) dependencies; compile errors may not be the target's.\n"
+        )
 
 
 def _extract_hardhat_compiler_settings(env: Environment, repo: Path) -> None:
@@ -267,9 +403,14 @@ def _extract_hardhat_compiler_settings(env: Environment, repo: Path) -> None:
                 env.optimizer.runs = opt.get("runs", 200)
                 env.viaIR = settings.get("viaIR", False)
 
+            # Normalise BEFORE the membership test: the old code compared the
+            # unsplit `0.8.20+commit.abc` against a list holding `0.8.20`, so
+            # two build-info files carrying only `solcLongVersion` produced
+            # `["0.8.20", "0.8.20"]`. (#3050)
             solc_ver = data.get("solcVersion") or data.get("solcLongVersion", "")
-            if isinstance(solc_ver, str) and solc_ver and solc_ver not in env.compilerVersions:
-                env.compilerVersions.append(solc_ver.split("+")[0])
+            ver = solc_ver.split("+")[0] if isinstance(solc_ver, str) else ""
+            if ver and ver not in env.compilerVersions:
+                env.compilerVersions.append(ver)
 
     if not env.compilerVersions:
         for ext in ("js", "ts", "cjs", "mjs"):
@@ -289,27 +430,33 @@ def _extract_hardhat_compiler_settings(env: Environment, repo: Path) -> None:
                         env.compilerVersions.append(ver)
 
 
-def _hardhat_build(env: Environment, repo: Path) -> str:
+def _hardhat_build(
+    env: Environment, repo: Path, node_env: dict | None = None
+) -> str:
     _log("npx hardhat compile")
-    r = run(["npx", "hardhat", "compile"], cwd=repo, timeout=300)
+    r = run(["npx", "hardhat", "compile"], cwd=repo, timeout=300, env=node_env)
     env.buildSuccess = r.returncode == 0
+    env.buildStatus = "ok" if env.buildSuccess else "failed"
 
     for line in (r.stderr or "").splitlines() + (r.stdout or "").splitlines():
         stripped = line.strip()
         if stripped and "warning" in stripped.lower():
-            env.buildWarnings.append(stripped)
+            env.buildWarnings.append(redact(stripped))  # (#2834)
 
     if not env.buildSuccess:
         _log(f"build failed:\n{r.stderr}")
 
-    return (r.stdout or "") + "\n" + (r.stderr or "")
+    return _combine(r)
 
 
-def _hardhat_test(env: Environment, repo: Path) -> str:
+def _hardhat_test(
+    env: Environment, repo: Path, node_env: dict | None = None
+) -> str:
     _log("npx hardhat test")
-    r = run(["npx", "hardhat", "test"], cwd=repo, timeout=600)
+    r = run(["npx", "hardhat", "test"], cwd=repo, timeout=600, env=node_env)
 
-    combined = (r.stdout or "") + "\n" + (r.stderr or "")
+    combined = _combine(r)
+    _note_failure(env, "npx hardhat test", r.returncode, r.stderr or "")
 
     m_pass = re.search(r"(\d+)\s+passing", combined)
     m_fail = re.search(r"(\d+)\s+failing", combined)
@@ -322,74 +469,185 @@ def _hardhat_test(env: Environment, repo: Path) -> str:
     env.testResults.failed += int(m_fail.group(1)) if m_fail else 0
     env.testResults.skipped += int(m_pend.group(1)) if m_pend else 0
 
-    for m_name in re.finditer(r"^\s+\d+\)\s+(.+)$", combined, re.MULTILINE):
-        env.testResults.brokenTests.append(m_name.group(1).strip())
+    for title in _mocha_broken_tests(combined):
+        env.testResults.brokenTests.append(redact(title))  # (#2834)
 
-    for m_env in re.finditer(
-        r"(?:process\.env\.(\w+)|env\s+var\s+[`'\"](\w+)[`'\"])",
-        combined,
-        re.IGNORECASE,
-    ):
-        var = m_env.group(1) or m_env.group(2)
-        if var and var not in env.testResults.missingEnvVars:
+    for var in _missing_env_vars(combined):
+        if var not in env.testResults.missingEnvVars:
             env.testResults.missingEnvVars.append(var)
 
-    for mock_signal in (
-        "MockOracle", "MockToken", "MockBridge", "MockPriceFeed", "mock",
-    ):
-        if mock_signal.lower() in combined.lower():
-            env.testResults.mocksCriticalDeps = True
-            break
+    if _mocks_own_tests(repo, combined):
+        env.testResults.mocksCriticalDeps = True
 
     return combined
 
 
-def _hardhat_coverage(env: Environment, repo: Path) -> str:
-    _log("npx hardhat coverage")
-    r = run(["npx", "hardhat", "coverage"], cwd=repo, timeout=900)
+_MOCHA_FAILING_RE = re.compile(r"^\s*\d+\s+failing\b", re.MULTILINE)
+_MOCHA_ENTRY_RE = re.compile(r"^\s*(\d+)\)\s+(.*)$")
 
-    combined = (r.stdout or "") + "\n" + (r.stderr or "")
 
+def _mocha_broken_tests(combined: str) -> list[str]:
+    """Failing-test titles from mocha's failure *summary*.
+
+    ``^\\s+\\d+\\)\\s+(.+)$`` matched both mocha's inline marker in the progress
+    output and the first line of each summary entry — where the numbered line
+    holds the *suite* title and the test name is on the following indented
+    line. One failing test in suite ``Vault`` yielded
+    ``['should revert on zero', 'Vault']``, and a suite with 12 failures yielded
+    12 entries all reading ``Vault``. Parse only the summary (after the
+    ``N failing`` line) and join each entry's continuation lines up to the
+    trailing ``:`` to reconstruct the full ``suite → test`` title. (#3053)
+    """
+    m = _MOCHA_FAILING_RE.search(combined)
+    if not m:
+        return []
+    lines = combined[m.end():].splitlines()
+    titles: list[str] = []
+    i = 0
+    while i < len(lines):
+        entry = _MOCHA_ENTRY_RE.match(lines[i])
+        i += 1
+        if not entry:
+            continue
+        first = entry.group(2).strip()
+        parts = [first.rstrip(":")]
+        if not first.endswith(":"):
+            while i < len(lines):
+                stripped = lines[i].strip()
+                if not stripped or _MOCHA_ENTRY_RE.match(lines[i]):
+                    break
+                parts.append(stripped.rstrip(":"))
+                i += 1
+                if stripped.endswith(":"):
+                    break
+        title = " ".join(p for p in parts if p).strip()
+        if title and title not in titles:
+            titles.append(title)
+    return titles
+
+
+_ENV_REF_RE = re.compile(
+    r"(?:process\.env\.(\w+)|env(?:ironment)?\s+var(?:iable)?\s+[`'\"](\w+)[`'\"])",
+    re.IGNORECASE,
+)
+_ENV_MISSING_CTX_RE = re.compile(
+    r"\bnot\s+(?:defined|set|found|configured)\b|\bundefined\b|\bmissing\b"
+    r"|\bHH8\d*\b|\bis\s+required\b|\bunset\b",
+    re.IGNORECASE,
+)
+
+
+def _missing_env_vars(combined: str) -> list[str]:
+    """Environment variables the output says are *missing*, not merely mentioned.
+
+    The old pattern recorded any ``process.env.X`` anywhere in stdout/stderr, so
+    a Node stack frame quoting ``url: process.env.ALCHEMY_MAINNET_URL`` reported
+    a configured variable as missing. Require a failure context on the same
+    line. (#3055)
+    """
+    out: list[str] = []
     for line in combined.splitlines():
-        if not line.startswith(" ") and "|" not in line:
+        if not _ENV_MISSING_CTX_RE.search(line):
             continue
-        parts = [p.strip() for p in line.split("|")]
-        if len(parts) < 6:
-            continue
+        for m in _ENV_REF_RE.finditer(line):
+            var = m.group(1) or m.group(2)
+            if var and var not in out:
+                out.append(var)
+    return out
 
-        fname = parts[1] if parts[0] == "" else parts[0]
-        fname = fname.strip()
-        if not fname or fname.startswith("-") or fname == "File" or "%" in fname:
-            continue
 
+def _parse_istanbul_table(text: str) -> list[tuple[str, float, float]]:
+    """``(path, %stmts, %branch)`` rows from an istanbul/solidity-coverage table.
+
+    The old loop filtered only ``-``-prefixed, empty, ``File`` and ``%``-bearing
+    names, so the ``All files`` aggregate and every per-directory row landed in
+    coverage.zeroCoverage as if they were contracts — and real file rows, which
+    istanbul prints with only their basename, were stored without the directory
+    prefix every downstream consumer matches on. (#2842)
+    """
+    rows: list[tuple[str, float, float]] = []
+    current_dir = ""
+    dir_indent = -1
+    for line in text.splitlines():
+        cells = line.split("|")
+        if len(cells) < 6:
+            continue
+        offset = 1 if not cells[0].strip() else 0
+        raw_name = cells[offset]
+        name = raw_name.strip()
+        indent = len(raw_name) - len(raw_name.lstrip())
+        if (not name or name.startswith("-") or name == "File" or "%" in name
+                or name.lower() == "all files"):
+            continue
+        if name.endswith("/"):
+            current_dir, dir_indent = name, indent
+            continue
         try:
-            pct_stmts = float(parts[2] if parts[0] == "" else parts[1])
-            pct_branch = float(parts[3] if parts[0] == "" else parts[2])
+            pct_stmts = float(cells[offset + 1].strip())
+            pct_branch = float(cells[offset + 2].strip())
         except (ValueError, IndexError):
             continue
+        path = f"{current_dir}{name}" if current_dir and indent > dir_indent else name
+        rows.append((path, pct_stmts, pct_branch))
+    return rows
 
+
+def _hardhat_coverage(
+    env: Environment, repo: Path, node_env: dict | None = None
+) -> str:
+    _log("npx hardhat coverage")
+    r = run(["npx", "hardhat", "coverage"], cwd=repo, timeout=900, env=node_env)
+
+    combined = _combine(r)
+    _note_failure(env, "npx hardhat coverage", r.returncode, r.stderr or "")
+
+    for path, pct_stmts, pct_branch in _parse_istanbul_table(combined):
         if pct_stmts == 0.0:
-            env.coverage.zeroCoverage.append(fname)
+            env.coverage.zeroCoverage.append(path)
         elif pct_branch < 20.0:
-            env.coverage.lowBranchCoverage.append(fname)
+            env.coverage.lowBranchCoverage.append(path)
 
     return combined
 
 
 # ── Soroban / Stellar helpers ───────────────────────────────────────────────
 
+#: A real ``[workspace]`` table header — line-anchored, so neither a
+#: ``[workspace.dependencies]`` section nor a commented-out header matches.
+_WORKSPACE_RE = re.compile(r"(?m)^[ \t]*\[workspace\][ \t]*(?:#.*)?$")
+
+
 def _find_soroban_workspace(repo: Path) -> Path:
-    """Return the directory containing the root Cargo.toml with soroban deps."""
-    for cargo in repo.rglob("Cargo.toml"):
-        rel = str(cargo.relative_to(repo))
-        if any(part in rel for part in ("target/", ".cargo/", "node_modules/")):
-            continue
+    """The directory to run ``cargo build``/``cargo test`` from.
+
+    The old loop returned the *first* ``rglob`` hit whose manifest mentioned
+    ``soroban-sdk`` **or** ``[workspace]``, so on a repo with no root manifest
+    (``contracts/token`` + ``contracts/pool``) the crate that got built and
+    tested was whichever one ``os.scandir`` happened to return first — one
+    machine's environment.json reported the token crate's results, another's
+    the pool crate's, and the other crate was never built at all. Prefer a
+    ``[workspace]`` manifest (building it builds every member, so no crate is
+    dropped) and otherwise take the shallowest soroban crate, breaking ties
+    lexicographically so the answer is the same everywhere. (#3103)
+    """
+    workspaces: list[Path] = []
+    crates: list[Path] = []
+    for cargo in _cargo_manifests(repo):
         try:
             text = cargo.read_text(errors="replace")
         except OSError:
             continue
-        if "soroban-sdk" in text or "[workspace]" in text:
-            return cargo.parent
+        if _WORKSPACE_RE.search(text):
+            workspaces.append(cargo.parent)
+        elif "soroban-sdk" in text:
+            crates.append(cargo.parent)
+
+    def _depth(p: Path) -> tuple[int, str]:
+        return (len(p.relative_to(repo).parts), str(p))
+
+    for group in (workspaces, crates):
+        if group:
+            return min(group, key=_depth)
     return repo
 
 
@@ -408,19 +666,19 @@ def _soroban_build(env: Environment, repo: Path) -> str:
             cwd=ws, timeout=600,
         )
 
-    stdout = r.stdout or ""
     stderr = r.stderr or ""
     env.buildSuccess = r.returncode == 0
+    env.buildStatus = "ok" if env.buildSuccess else "failed"
 
     for line in stderr.splitlines():
         stripped = line.strip()
         if stripped and "warning" in stripped.lower():
-            env.buildWarnings.append(stripped)
+            env.buildWarnings.append(redact(stripped))  # (#2834)
 
     if not env.buildSuccess:
         _log(f"build failed:\n{stderr}")
 
-    return stdout + "\n" + stderr
+    return _combine(r)
 
 
 def _extract_soroban_compiler_settings(env: Environment, repo: Path) -> None:
@@ -440,9 +698,8 @@ def _soroban_test(env: Environment, repo: Path) -> str:
     _log("cargo test")
     r = run(["cargo", "test"], cwd=ws, timeout=600)
 
-    stdout = r.stdout or ""
-    stderr = r.stderr or ""
-    combined = stdout + "\n" + stderr
+    combined = _combine(r)
+    _note_failure(env, "cargo test", r.returncode, r.stderr or "")
 
     # Parse Rust test output: "test result: ok. 42 passed; 0 failed; 0 ignored".
     # A cargo workspace reports one such line PER test binary, so always
@@ -458,16 +715,12 @@ def _soroban_test(env: Environment, repo: Path) -> str:
 
     # Collect individual failures: "test <name> ... FAILED"
     for m_fail in re.finditer(r"test\s+(\S+)\s+\.\.\.\s+FAILED", combined):
-        env.testResults.brokenTests.append(m_fail.group(1))
+        env.testResults.brokenTests.append(redact(m_fail.group(1)))  # (#2834)
 
-    # Mock detection (common Soroban test patterns)
-    for mock_signal in (
-        "MockEnv", "mock_env", "mock_auth", "register_stellar_asset",
-        "MockPriceOracle", "mock",
-    ):
-        if mock_signal.lower() in combined.lower():
-            env.testResults.mocksCriticalDeps = True
-            break
+    # Mock detection over the target's own tests, not any "mock" substring in a
+    # vendored crate's output. (#3048)
+    if _mocks_own_tests(repo, combined) or "register_stellar_asset" in combined:
+        env.testResults.mocksCriticalDeps = True
 
     return combined
 
@@ -489,7 +742,8 @@ def _soroban_coverage(env: Environment, repo: Path) -> str:
         cwd=ws, timeout=900,
     )
 
-    combined = (r.stdout or "") + "\n" + (r.stderr or "")
+    combined = _combine(r)
+    _note_failure(env, "cargo tarpaulin", r.returncode, r.stderr or "")
 
     # Parse tarpaulin output: "src/foo.rs: 0/20 lines, 0.00%"
     for m_line in re.finditer(
@@ -532,17 +786,101 @@ def _norm_chain(name: str) -> str:
 
 
 def _foundry_evm_version(repo: Path) -> str:
-    """Read ``evm_version`` from foundry.toml directly (no forge subprocess, so
-    it works offline and for hardhat-only repos)."""
+    """Read the *active profile's* ``evm_version`` from foundry.toml.
+
+    No forge subprocess, so it works offline and for hardhat-only repos. Parsed
+    with ``tomllib`` and keyed on the active profile (``FOUNDRY_PROFILE``, else
+    ``default``): the old regex took the first ``evm_version`` anywhere in the
+    file, so a ``[profile.zksync] evm_version = "paris"`` block sitting above
+    the default profile suppressed the PUSH0 verdict for a build that actually
+    targets cancun — and the mirror case produced a false positive. Falls back
+    to the regex only when the TOML does not parse. (#2760)
+    """
     toml = repo / "foundry.toml"
     if not toml.is_file():
         return ""
     try:
-        text = toml.read_text(errors="replace")
+        raw = toml.read_bytes()
     except OSError:
         return ""
-    m = re.search(r'(?m)^\s*evm_version\s*=\s*["\']([^"\']+)["\']', text)
+
+    profile = os.environ.get("FOUNDRY_PROFILE", "").strip() or "default"
+    try:
+        data = tomllib.loads(raw.decode("utf-8", "replace"))
+    except (tomllib.TOMLDecodeError, ValueError):
+        data = None
+    if isinstance(data, dict):
+        profiles = data.get("profile")
+        if isinstance(profiles, dict):
+            for name in (profile, "default"):
+                section = profiles.get(name)
+                if isinstance(section, dict):
+                    ver = section.get("evm_version")
+                    if isinstance(ver, str) and ver:
+                        return ver
+        # A profile-less foundry.toml puts the keys at the top level.
+        top = data.get("evm_version")
+        return top if isinstance(top, str) else ""
+
+    m = re.search(r'(?m)^\s*evm_version\s*=\s*["\']([^"\']+)["\']',
+                  raw.decode("utf-8", "replace"))
     return m.group(1) if m else ""
+
+
+_PRAGMA_RE = re.compile(r"pragma\s+solidity\s+([^;]+);")
+_VERSION_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)")
+
+
+def _declared_compiler_versions(repo: Path, scope: dict) -> list[str]:
+    """Compiler versions declared by config/pragmas — without building anything.
+
+    ``env.compilerVersions`` is only ever populated inside the ``elif
+    want_build:`` block, which is gated off by default, so on a default run
+    ``_chain_checks`` had no compiler version to reason about and ``push0Risk``
+    could essentially never fire — silently dropping the high-risk
+    "compiler ↔ chain EVM version" boundary Phase 2 keys off. (#2764)
+    """
+    versions: list[str] = []
+
+    def _add(v: str) -> None:
+        m = _VERSION_RE.search(v)
+        if m and m.group(0) not in versions:
+            versions.append(m.group(0))
+
+    toml = repo / "foundry.toml"
+    if toml.is_file():
+        try:
+            text = toml.read_text(errors="replace")
+        except OSError:
+            text = ""
+        for m in re.finditer(r'(?m)^\s*solc(?:_version)?\s*=\s*["\']([^"\']+)["\']',
+                             text):
+            _add(m.group(1))
+
+    for ext in ("js", "ts", "cjs", "mjs"):
+        cfg = repo / f"hardhat.config.{ext}"
+        if not cfg.is_file():
+            continue
+        try:
+            text = cfg.read_text(errors="replace")
+        except OSError:
+            continue
+        for m in re.finditer(r"""version\s*:\s*["'](\d+\.\d+\.\d+)["']""", text):
+            _add(m.group(1))
+
+    # Fall back to the in-scope sources' own pragmas — the common case, since a
+    # repo that does not pin `evm_version` or `solc_version` still declares a
+    # floating range per file.
+    for f in _evm_source_files(repo, scope)[:400]:
+        try:
+            text = f.read_text(errors="replace")
+        except OSError:
+            continue
+        pragma = _PRAGMA_RE.search(text)
+        if pragma:
+            for candidate in _VERSION_RE.findall(pragma.group(1)):
+                _add(".".join(candidate))
+    return versions
 
 
 def _solc_emits_push0(versions: list[str]) -> bool:
@@ -564,7 +902,10 @@ def _within(child: Path, parent: Path) -> bool:
 
 
 def _evm_source_files(repo: Path, scope: dict) -> list[Path]:
-    in_scope = scope.get("inScope", [])
+    # `or []` rather than a `get` default: `dict.get`'s default only applies to
+    # an *absent* key, so an explicit `"inScope": null` in a hand-written
+    # scope.json used to raise TypeError. (#2768)
+    in_scope = scope.get("inScope") or []
     if in_scope:
         # scope.inScope may be untrusted; keep every entry contained under repo
         # so an ``../../etc/hosts`` entry can't be read into the chain checks.
@@ -592,13 +933,18 @@ def _chain_checks(env: Environment, repo: Path, scope: dict) -> None:
     analysis (which reads chainChecks) was permanently empty. (#913)
     """
     cc = env.chainChecks
-    chains = scope.get("chains", [])
+    chains = scope.get("chains") or []          # explicit null → [] (#2768)
     cc.targetChains = [
         c.get("name", "") if isinstance(c, dict) else str(c) for c in chains
     ]
     cc.targetChains = [c for c in cc.targetChains if c]
 
     cc.evmVersion = _foundry_evm_version(repo)
+
+    # Declared (not built) compiler versions, so the PUSH0 verdict below works
+    # on a default run where the untrusted-build block never executes. (#2764)
+    if not env.compilerVersions:
+        env.compilerVersions = _declared_compiler_versions(repo, scope)
 
     block_props: dict[str, int] = {}
     hardcoded: set[str] = set()
@@ -714,6 +1060,71 @@ def _node_version_key(entry: Path) -> tuple[int, int, int]:
     return (a, b, c)
 
 
+def _node_manager_dirs() -> list[tuple[str, Path]]:
+    """Candidate node-manager roots as ``(layout, directory)`` pairs.
+
+    ``"versioned"`` roots hold one directory per installed node version, each
+    with its own ``bin/`` (nvm, fnm); ``"flat"`` roots hold the shims directly
+    (volta). Carrying the layout alongside the path is what lets
+    :func:`_find_npx_bin` stop guessing it from the path text. (#3108)
+    """
+    nvm_dir = os.environ.get("NVM_DIR", "").strip()
+    candidates: list[tuple[str, Path]] = [
+        ("versioned", Path.home() / ".nvm" / "versions" / "node"),
+    ]
+    if nvm_dir:
+        candidates.append(("versioned", Path(nvm_dir) / "versions" / "node"))
+    candidates.append(("versioned", Path.home() / ".fnm" / "node-versions"))
+    candidates.append(("flat", Path.home() / ".volta" / "bin"))
+    return candidates
+
+
+def _find_npx_bin() -> Path | None:
+    """The bin directory of an ``npx`` a version manager installed off PATH.
+
+    The branch used to be chosen by ``"volta" in str(node_mgr_dir)``, a
+    substring test over the whole absolute path rather than over the candidate
+    we actually knew to be volta's. An auditor whose home directory contains
+    that substring (``/home/volta``) therefore sent the *nvm* candidate down
+    the volta branch: it looked for ``~/.nvm/versions/node/npx``, which never
+    exists, skipped the per-version scan entirely, and disabled hardhat with
+    "npx not found on PATH" on a machine with a perfectly good nvm install.
+    Dispatch on the candidate's declared layout instead. (#3108)
+    """
+    for layout, base in _node_manager_dirs():
+        if not base.is_dir():
+            continue
+        if layout == "flat":
+            if (base / "npx").exists():
+                return base
+            continue
+        try:
+            # Sort node versions numerically (v20 > v8), not lexically. (#1800)
+            entries = sorted(base.iterdir(), key=_node_version_key, reverse=True)
+        except OSError:
+            continue
+        for ver_dir in entries:
+            bin_dir = ver_dir / "bin"
+            if (bin_dir / "npx").exists():
+                return bin_dir
+    return None
+
+
+def _path_env(bin_dir: Path | None) -> dict | None:
+    """A per-call ``PATH`` override prepending *bin_dir*, or ``None``.
+
+    Handed to ``run(..., env=…)`` so the discovered node install reaches the
+    hardhat subprocesses *only*. The old code assigned
+    ``os.environ["PATH"] = f"{bin_dir}:…"`` instead, which mutated the audit
+    process's own PATH for every later phase in the same process and was never
+    undone — ``_scrubbed_environ`` snapshots ``os.environ`` after the mutation,
+    so its ``finally`` restores the mutated value too. (#3108)
+    """
+    if bin_dir is None:
+        return None
+    return {"PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"}
+
+
 # ── orchestration ───────────────────────────────────────────────────────────
 
 def run_environment_setup(
@@ -727,7 +1138,10 @@ def run_environment_setup(
 ) -> Environment:
     env = Environment()
 
-    scope_framework = scope.get("target", {}).get("framework", "")
+    # `(… or {})`: `dict.get`'s default only covers an absent key, so a
+    # scope.json carrying `"target": null` used to abort the phase with an
+    # AttributeError before any output was produced. (#2768)
+    scope_framework = (scope.get("target") or {}).get("framework", "")
     env.framework = detect_framework(repo, scope_framework)
     _log(f"detected framework: {env.framework}")
 
@@ -749,41 +1163,15 @@ def run_environment_setup(
             "Install Foundry: curl -L https://foundry.paradigm.xyz | bash && foundryup\n"
         )
         is_foundry = False
+    # bin dir of an npx a version manager keeps off PATH; handed to the hardhat
+    # steps as a per-call env override rather than mutating os.environ. (#3108)
+    node_bin: Path | None = None
     if is_hardhat and not which("npx"):
-        # Try to find npx via nvm, fnm, or volta before giving up
-        _node_found = False
-        for node_mgr_dir in (
-            Path.home() / ".nvm" / "versions" / "node",
-            Path(os.environ.get("NVM_DIR", "")) / "versions" / "node" if os.environ.get("NVM_DIR") else None,
-            Path.home() / ".fnm" / "node-versions",
-            Path.home() / ".volta" / "bin",
-        ):
-            if node_mgr_dir is None or not node_mgr_dir.is_dir():
-                continue
-            # For nvm/fnm: find latest installed version's bin/
-            if "volta" in str(node_mgr_dir):
-                npx_path = node_mgr_dir / "npx"
-                if npx_path.exists():
-                    os.environ["PATH"] = f"{node_mgr_dir}:{os.environ.get('PATH', '')}"
-                    env.notes += f"npx found via volta: {node_mgr_dir}\n"
-                    _node_found = True
-                    break
-            else:
-                # Sort node versions numerically (v20 > v8), not lexically. (#1800)
-                versions = sorted(
-                    node_mgr_dir.iterdir(), key=_node_version_key, reverse=True
-                )
-                for ver_dir in versions:
-                    bin_dir = ver_dir / "bin"
-                    if (bin_dir / "npx").exists():
-                        os.environ["PATH"] = f"{bin_dir}:{os.environ.get('PATH', '')}"
-                        env.notes += f"npx found via node manager: {bin_dir}\n"
-                        _node_found = True
-                        break
-            if _node_found:
-                break
-
-        if not _node_found:
+        # Try to find npx via nvm, fnm, or volta before giving up.
+        node_bin = _find_npx_bin()
+        if node_bin is not None:
+            env.notes += f"npx found via node manager: {node_bin}\n"
+        else:
             env.notes += "npx not found on PATH. Install Node.js.\n"
             is_hardhat = False
     if is_soroban and not which("cargo"):
@@ -800,8 +1188,17 @@ def run_environment_setup(
     # they touch disk. (#1800)
     want_build = is_foundry or is_hardhat or is_soroban
     if want_build and not _untrusted_build_allowed():
+        # Lead with the disambiguation: because the gate is off by default, the
+        # normal run leaves `buildSuccess` at its `False` default having never
+        # invoked a compiler, and both the artifact and render.py's
+        # "**Build Success:** No" then read as "this target does not compile".
+        # Same "empty ≠ clean" hazard `_note_failure` guards for the test
+        # tallies, so say it in the same words. (#3111)
         env.notes += (
-            "Untrusted-build execution is DISABLED (default). Building/testing "
+            "BUILD NOT ATTEMPTED — buildSuccess=false below means no compiler "
+            "was ever invoked, NOT that the target failed to compile; the test "
+            "and coverage tallies are likewise UNKNOWN, not zero. "
+            "Untrusted-build execution is DISABLED (default): building/testing "
             "the target runs its build, test, and dependency (postinstall) "
             "scripts on this host with your environment — arbitrary code "
             "execution. Set AUDIT_CORE_ALLOW_UNTRUSTED_BUILD=1 to opt in, "
@@ -809,11 +1206,15 @@ def run_environment_setup(
         )
     elif want_build:
         with _scrubbed_environ():
+            # Built inside the scrub so the override prepends to the *scrubbed*
+            # PATH the child would otherwise inherit. (#3108)
+            node_env = _path_env(node_bin)
+
             # install dependencies (npm lifecycle scripts suppressed)
             if is_foundry:
-                _foundry_install(repo)
+                _foundry_install(env, repo, output_dir)
             if is_hardhat:
-                _hardhat_install(repo)
+                _hardhat_install(env, repo, output_dir, node_env)
 
             # build — track each toolchain's result so a mixed repo's
             # buildSuccess reflects ALL toolchains, not just the last. (#1800)
@@ -830,13 +1231,16 @@ def run_environment_setup(
                 _extract_foundry_compiler_settings(env, repo)
             if is_hardhat:
                 save_raw(output_dir, "hardhat-compile",
-                         redact(_hardhat_build(env, repo)))
+                         redact(_hardhat_build(env, repo, node_env)))
                 hardhat_ok = env.buildSuccess
                 _extract_hardhat_compiler_settings(env, repo)
             oks = [ok for ok in (soroban_ok, foundry_ok, hardhat_ok)
                    if ok is not None]
             if oks:
                 env.buildSuccess = all(oks)
+                # Reconcile the tri-state with the same all-toolchains rule the
+                # bool uses, so the two can never disagree. (#3111, #3127)
+                env.buildStatus = "ok" if env.buildSuccess else "failed"
 
             # tests
             if not skip_tests:
@@ -848,7 +1252,7 @@ def run_environment_setup(
                              redact(_foundry_test(env, repo)))
                 if is_hardhat:
                     save_raw(output_dir, "hardhat-test",
-                             redact(_hardhat_test(env, repo)))
+                             redact(_hardhat_test(env, repo, node_env)))
 
             # coverage
             if not skip_coverage:
@@ -860,12 +1264,13 @@ def run_environment_setup(
                              redact(_foundry_coverage(env, repo)))
                 elif is_hardhat:
                     save_raw(output_dir, "hardhat-coverage",
-                             redact(_hardhat_coverage(env, repo)))
+                             redact(_hardhat_coverage(env, repo, node_env)))
 
     # submodule notes
-    submodules = provenance.get("submodules", [])
+    submodules = provenance.get("submodules") or []       # explicit null (#2768)
     if submodules:
-        unpinned = [s["path"] for s in submodules if not s.get("verified")]
+        unpinned = [s["path"] for s in submodules
+                    if isinstance(s, dict) and not s.get("verified") and "path" in s]
         if unpinned:
             env.notes += f"Unverified submodules: {', '.join(unpinned)}\n"
 

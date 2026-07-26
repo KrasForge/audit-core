@@ -26,6 +26,7 @@ import re
 import shutil
 from pathlib import Path
 
+from audit_core.dyn_dedupe import dedupe_dynamic_results
 from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
     EntryPoint,
     Invariant,
@@ -55,6 +56,40 @@ _STATE_VAR_RE = re.compile(
 
 
 # -- annotation generation ---------------------------------------------------
+
+
+#: A public state variable declaration, used to tell a real zero-arg getter
+#: (``function totalSupply()``) from a public variable of the same name
+#: (``uint256 public totalSupply``). (#2273)
+_PUBLIC_MEMBER_RE = r"(?:mapping\s*\([^;{{}}]*\)|[\w.]+)(?:\[[^\]]*\])*\s+(?:public\s+)"
+
+
+def _public_state_var_names(source_text: str) -> frozenset[str]:
+    """Names declared as ``... public <name>`` state variables. (#2273)"""
+    if not source_text:
+        return frozenset()
+    return frozenset(
+        m.group("name") for m in _STATE_VAR_RE.finditer(source_text)
+        if "public" in m.group(0) and m.group("name") not in (
+            "memory", "storage", "calldata", "returns")
+    )
+
+
+def _uncallable_member(expr: str, public_vars: frozenset[str]) -> str:
+    """The first ``name(...)`` in *expr* that names a public state variable.
+
+    ``_scribble_expression`` strips the ``target.`` handle, so
+    ``target.balanceOf(x)`` becomes ``balanceOf(x)``. Injected INSIDE the
+    contract that is a call — but a public *state variable* is not callable
+    (``balanceOf`` is a mapping, ``totalSupply`` a uint256), and the armed source
+    never compiles: ``TypeError: This expression is not callable``. Since
+    essentially every ERC20 uses the public-variable form, the whole scribble
+    lane produced nothing for the most common target shape. (#2273)
+    """
+    for m in re.finditer(r"\b(\w+)\s*\(", expr):
+        if m.group(1) in public_vars:
+            return m.group(1)
+    return ""
 
 
 def _scribble_expression(expr: str) -> str:
@@ -151,6 +186,7 @@ def generate_annotations(
     entry_points: list[EntryPoint],
     contract: str,
     state_vars: list[str] | None = None,
+    source_text: str = "",
 ) -> dict:
     """Derive a manifest of Scribble annotations from the discovered invariants.
 
@@ -166,12 +202,33 @@ def generate_annotations(
         ep.name for ep in entry_points if ep.mutability not in ("view", "pure")
     }
     svars = set(state_vars or [])
+    public_vars = _public_state_var_names(source_text)
 
     annotations: list[dict] = []
     armed = 0
     todo = 0
     for inv in invariants:
         expr = _scribble_expression(inv.expression)
+        # A rewritten member that names a public STATE VARIABLE is not callable
+        # in-contract, so the armed source would not compile and the whole
+        # scribble lane would produce nothing. Degrade that invariant to a TODO
+        # instead of emitting an annotation that breaks the build. (#2273)
+        bad_member = _uncallable_member(expr, public_vars) if expr else ""
+        if bad_member:
+            annotations.append({
+                "kind": "todo",
+                "target": contract,
+                "id": inv.id,
+                "expr": "",
+                "text": (
+                    f"// TODO: Scribble annotation for '{inv.id}' references "
+                    f"'{bad_member}', a public state variable — in-contract it is "
+                    f"not callable, so rewrite the expression to read it directly "
+                    f"(e.g. {bad_member} or {bad_member}[key])."
+                ),
+            })
+            todo += 1
+            continue
         if not expr:
             desc = inv.description.replace("\n", " ").strip() or inv.id
             annotations.append({
@@ -205,10 +262,44 @@ def generate_annotations(
 # -- source rendering --------------------------------------------------------
 
 
-def _insert_above(text: str, pattern: str, lines: list[str]) -> str:
-    """Insert *lines* (with matched indentation) above the first *pattern* hit."""
+def _contract_span(text: str, contract: str) -> tuple[int, int]:
+    """``(start, end)`` offsets of *contract*'s body in *text*, else the whole text.
+
+    Anchors were searched across the WHOLE source, so an ``#if_succeeds`` could
+    land on a bodyless ``interface IERC20 { function transfer(...) external; }``
+    declared above the target — ``scribble --arm`` then errors or instruments the
+    wrong contract, and the property silently never guards the target. Scoping
+    the search to the target's own body fixes both that and the sibling
+    function-local variable case. (#2272)
+    """
+    m = re.search(
+        rf"^[ \t]*(?:abstract\s+)?contract\s+{re.escape(contract)}\b[^{{]*\{{",
+        text, re.MULTILINE,
+    )
+    if m is None:
+        return 0, len(text)
+    depth = 0
+    for i in range(m.end() - 1, len(text)):
+        if text[i] == "{":
+            depth += 1
+        elif text[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return m.start(), i + 1
+    return m.start(), len(text)
+
+
+def _insert_above(
+    text: str, pattern: str, lines: list[str], span: tuple[int, int] | None = None,
+) -> str:
+    """Insert *lines* (with matched indentation) above the first *pattern* hit.
+
+    *span*, when given, restricts the search to ``text[start:end]`` so an anchor
+    outside the target contract is never chosen. (#2272)
+    """
     rx = re.compile(pattern, re.MULTILINE)
-    m = rx.search(text)
+    start, end = span or (0, len(text))
+    m = rx.search(text, start, end)
     if m is None:
         return text
     indent = m.groupdict().get("indent") or ""
@@ -251,11 +342,15 @@ def render_annotated_source(source_text: str, annotations: dict) -> str:
             var_map.setdefault(ann["target"], []).append(text)
 
     out = source_text
+    # Every anchor is resolved inside the TARGET contract's body. The span is
+    # recomputed after each insertion because the offsets shift. (#2272)
     for name, lines in func_map.items():
         out = _insert_above(
-            out, rf"^(?P<indent>[ \t]*)function\s+{re.escape(name)}\b", lines)
+            out, rf"^(?P<indent>[ \t]*)function\s+{re.escape(name)}\b", lines,
+            _contract_span(out, contract))
     for name, lines in var_map.items():
-        out = _insert_above(out, _statevar_pattern(name), lines)
+        out = _insert_above(
+            out, _statevar_pattern(name), lines, _contract_span(out, contract))
     if contract_lines:
         out = _insert_above(
             out,
@@ -291,14 +386,21 @@ def parse_scribble_output(text: str) -> dict:
 def _select_target(
     sources: list[tuple[str, str]], target_name: str | None,
 ) -> tuple[str, str, list[EntryPoint]] | None:
-    """Pick the source with the most state-changing entry points (or a named one)."""
+    """Pick the source with the most state-changing entry points (or a named one).
+
+    Extraction is scoped to the file's resolved target contract. Unscoped, a
+    function declared only on a sibling ``interface`` or helper contract in the
+    same file was attributed to the target, inflating the state-changing count
+    (so the "busiest target" slot could go to the wrong file) and feeding
+    downstream generators methods the target does not expose. (#2269)
+    """
     best: tuple[str, str, list[EntryPoint]] | None = None
     best_count = -1
     for path, text in sources:
-        eps = extract_entry_points(text)
         contract = _primary_contract(text, Path(path).stem)
         if target_name and contract != target_name:
             continue
+        eps = extract_entry_points(text, contract)
         state_changing = sum(
             1 for e in eps if e.mutability not in ("view", "pure"))
         if state_changing > best_count:
@@ -309,12 +411,22 @@ def _select_target(
 
 
 def write_annotated_source(
-    repo: Path, contract: str, annotated: str,
+    repo: Path, contract: str, annotated: str, source_rel: str = "",
 ) -> str:
-    """Write the annotated Solidity under ``scribble/`` and return its rel path."""
+    """Write the annotated Solidity under ``scribble/`` and return its rel path.
+
+    The copy MIRRORS the original file's path under the workspace
+    (``scribble/src/vault/Vault.sol`` for ``src/vault/Vault.sol``). Flattening it
+    to ``scribble/<Contract>.sol`` discarded the source's directory depth, so
+    every relative import resolved from the wrong directory —
+    ``import "../interfaces/IFoo.sol"`` became ``/interfaces/IFoo.sol``, which
+    does not exist, and ``scribble --arm`` failed to parse the file so no
+    annotation was ever instrumented. (#2274)
+    """
     repo = Path(repo)
-    rel = f"{_WORKSPACE_REL_DIR}/{contract}.sol"
-    (repo / _WORKSPACE_REL_DIR).mkdir(parents=True, exist_ok=True)
+    rel_source = (source_rel or f"{contract}.sol").lstrip("/")
+    rel = f"{_WORKSPACE_REL_DIR}/{rel_source}"
+    (repo / rel).parent.mkdir(parents=True, exist_ok=True)
     (repo / rel).write_text(annotated)
     return rel
 
@@ -381,9 +493,9 @@ def run_scribble(
         invs = _augment_with_library(invs, text)
 
     state_vars = extract_state_vars(text)
-    manifest = generate_annotations(invs, eps, contract, state_vars)
+    manifest = generate_annotations(invs, eps, contract, state_vars, text)
     annotated = render_annotated_source(text, manifest)
-    rel = write_annotated_source(repo, contract, annotated)
+    rel = write_annotated_source(repo, contract, annotated, path)
 
     result["contract"] = contract
     result["annotationCount"] = manifest["count"]
@@ -416,8 +528,11 @@ def _instrumented_manifest(repo: Path) -> list[str]:
     ws = Path(repo) / _WORKSPACE_REL_DIR
     if not ws.is_dir():
         return []
+    # Recursive: the annotated copy now MIRRORS the source's path under the
+    # workspace so its relative imports still resolve, so a flat `*.sol` glob
+    # missed `scribble/src/vault/Vault.sol` entirely. (#2274)
     return sorted(
-        str(p.relative_to(repo)) for p in ws.glob("*.sol")
+        str(p.relative_to(repo)) for p in ws.rglob("*.sol")
     )
 
 
@@ -442,4 +557,7 @@ def fold_into_test_results(existing: dict | None, result: dict) -> dict:
     if note:
         existing_note = (data.get("notes") or "").strip()
         data["notes"] = f"{existing_note}\n{note}".strip() if existing_note else note
-    return data
+    # Idempotent: folding the same run twice (halmos_check then
+    # formal_verify, or a re-run while tuning) must not duplicate a
+    # violation or a proven property. (#2254, #2295)
+    return dedupe_dynamic_results(data)

@@ -1,0 +1,18 @@
+{
+  "protocol": "",
+  "date": "",
+  "auditor": "",
+  "trustBoundaries": [],
+  "environmentAssumptions": [],
+  "riskClusters": [],
+  "topBugClasses": [],
+  "reviewQueue": [],
+  "traceSpecs": [],
+  "flowSpecs": [],
+  "specDriftFindings": [],
+  "privilegeMatrix": [],
+  "hypotheses": [],
+  "attackTrees": [],
+  "externalStateDependencies": [],
+  "notes": ""
+}

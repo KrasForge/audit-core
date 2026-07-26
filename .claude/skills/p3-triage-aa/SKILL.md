@@ -10,7 +10,7 @@ modules, EIP-7702, Safe modules, ERC-6492/7739 signatures).
 
 **These already run as part of `scan_all` in the parent [`p3-triage`](../p3-triage/SKILL.md).**
 Reach for this subphase only to **re-run just this group** on an account-abstraction target —
-`set_phase("p3-scan:aa")`, then run the detectors (or `scan_all` for the whole surface).
+`set_phase("p3-scan:aa")`, then run the detectors. **`scan_all` is gated to `p3`, so it is not visible under `p3-scan:aa`** — to run the whole surface instead, go back to `set_phase("p3")` first. (#2658)
 Findings fold into `p3_automated_triage/static-analysis.json`; triage via the
 **`triage-analyst`** lead.
 

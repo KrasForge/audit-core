@@ -394,16 +394,25 @@ MOD = "audit_core.phases.p2_threat_modeling.spec_reconstruction"
 class TestRunScribbleDocgen:
     @mock_patch(f"{MOD}.which", return_value=None)
     def test_not_installed(self, mock_which, tmp_path):
-        result = _run_scribble_docgen(tmp_path, tmp_path)
-        assert result == []
+        # Rewritten for #2519: the old assertion (`result == []`) encoded the bug
+        # — the annotation extraction is a pure text scan that never needed the
+        # binary, so a missing scribble must still report the annotations it can
+        # see, flagged with a skipped reason.
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "Vault.sol").write_text(
+            "/// #invariant totalSupply > 0\ncontract Vault {}"
+        )
+        flows, skipped = _run_scribble_docgen(tmp_path, tmp_path)
+        assert any("#invariant" in f for f in flows)
+        assert skipped == "scribble not installed"
 
     @mock_patch(f"{MOD}.which", return_value="/usr/bin/scribble")
     def test_no_annotations(self, mock_which, tmp_path):
         src = tmp_path / "src"
         src.mkdir()
         (src / "Vault.sol").write_text("contract Vault {}")
-        result = _run_scribble_docgen(tmp_path, tmp_path)
-        assert result == []
+        assert _run_scribble_docgen(tmp_path, tmp_path) == ([], None)
 
     @mock_patch(f"{MOD}.run")
     @mock_patch(f"{MOD}.which", return_value="/usr/bin/scribble")
@@ -412,9 +421,10 @@ class TestRunScribbleDocgen:
         src = tmp_path / "src"
         src.mkdir()
         (src / "Vault.sol").write_text("/// #invariant totalSupply > 0\ncontract Vault {}")
-        result = _run_scribble_docgen(tmp_path, tmp_path)
-        assert len(result) >= 1
-        assert any("#invariant" in r for r in result)
+        flows, skipped = _run_scribble_docgen(tmp_path, tmp_path)
+        assert len(flows) >= 1
+        assert any("#invariant" in r for r in flows)
+        assert skipped is None
 
 
 # ── _check_scribble_spec_coverage ─────────────────────────────────────────
@@ -530,7 +540,7 @@ class TestSpecReconstructionNewFeatures:
         assert isinstance(inv, Invariants)
 
     @mock_patch(f"{MOD}._run_bulloak_check", return_value=[])
-    @mock_patch(f"{MOD}._run_scribble_docgen", return_value=[])
+    @mock_patch(f"{MOD}._run_scribble_docgen", return_value=([], None))
     def test_tools_called_when_not_skipped(self, mock_scribble, mock_bulloak, tmp_path):
         run_spec_reconstruction(
             tmp_path, {}, {}, {}, {}, {},
@@ -540,7 +550,7 @@ class TestSpecReconstructionNewFeatures:
         mock_bulloak.assert_called_once()
 
     @mock_patch(f"{MOD}._run_bulloak_check", return_value=["missing: test_x"])
-    @mock_patch(f"{MOD}._run_scribble_docgen", return_value=[])
+    @mock_patch(f"{MOD}._run_scribble_docgen", return_value=([], None))
     def test_bulloak_findings_added(self, mock_scribble, mock_bulloak, tmp_path):
         tm, _ = run_spec_reconstruction(
             tmp_path, {}, {}, {}, {}, {},
@@ -1035,3 +1045,185 @@ def test_acc_round_withdraw_states_shares_up() -> None:
     assert "previewWithdraw" in w.related
     # sibling invariants remain correct
     assert "down" in entries["acc-round-deposit"].description.lower()
+
+
+# ── #2492: the 2.3 merge must not clobber 2.1.3's external state deps ───────
+
+
+def test_preserves_external_state_dependencies(tmp_path) -> None:
+    # 2.1.3 (environment-audit) is the only producer of externalStateDependencies
+    # and runs before 2.3; omitting the key from 2.3's preserve tuple made the
+    # fresh ThreatModel re-emit the default [], which the call sites'
+    # `existing.copy(); update(to_dict())` wrote over 2.1.3's output. The shipped
+    # threat model then claimed zero external state dependencies, so the renderer
+    # dropped the section and boundary-analysis never flagged the oracle /
+    # sandwich surfaces. (#2492)
+    ext_deps = [
+        {"contract": "PriceOracle", "dependency": "Chainlink ETH/USD",
+         "risk": "manipulation"},
+    ]
+    existing = {"protocol": "Acme", "externalStateDependencies": ext_deps}
+    tm_result, _ = run_spec_reconstruction(
+        tmp_path, {}, {}, {}, {}, existing, output_dir=tmp_path, skip_tools=True,
+    )
+    assert tm_result.externalStateDependencies == ext_deps
+    # And it must survive the to_dict() merge the CLI/MCP call sites perform.
+    merged = existing.copy()
+    merged.update(tm_result.to_dict())
+    assert merged["externalStateDependencies"] == ext_deps
+
+
+# ── #2517 / #2547: scalar and structured artefact fields must degrade ───────
+
+
+def test_scalar_entry_functions_do_not_abort_the_phase(tmp_path) -> None:
+    # attack-surface.json carrying `entryFunctions: "open"` (a scalar rather than
+    # a list) raised `TypeError: can only concatenate list (not "str") to list`,
+    # aborting 2.3 before threat-model.json or invariants.json was written — and
+    # short of the crash the name was char-iterated into "[o, p, e]". (#2517)
+    surface = {"lifecycle": [
+        {"state": "Open", "entryFunctions": "open", "exitFunctions": ["close"]},
+    ]}
+    inv = _extract_invariants({}, {}, {}, {}, attack_surface=surface)
+    sm = next(i for i in inv.lifecycle if i.id == "lc-sm-open")
+    assert "[open]" in sm.description
+    assert "open" in sm.related and "o" not in sm.related
+
+
+def test_null_lifecycle_functions_degrade_to_defaults() -> None:
+    # An explicit `null` (not an absent key) is what a hand-written or
+    # LLM-produced attack-surface.json emits for "none"; `.get(k, [])` does not
+    # cover it, so the phase must coerce rather than raise. (#2517)
+    surface = {"lifecycle": [
+        {"state": "Closed", "entryFunctions": None, "exitFunctions": None},
+    ]}
+    inv = _extract_invariants({}, {}, {}, {}, attack_surface=surface)
+    sm = next(i for i in inv.lifecycle if i.id == "lc-sm-closed")
+    assert "unknown" in sm.description and "none" in sm.description
+    # No exits → still recognised as a terminal state.
+    assert any(i.id == "lc-terminal-closed" for i in inv.lifecycle)
+
+
+def test_structured_actor_power_does_not_crash_fee_drift(tmp_path) -> None:
+    # `_detect_spec_drift` called `p.lower()` on each actor power while the
+    # invariant-extraction path over the same list used `str(power)`, so a
+    # structured power ({"action": "setFee"}) plus a non-empty
+    # feeExtractionPoints raised AttributeError and no artefact was written.
+    # (#2547, #2517)
+    actors = {"actors": [{"name": "Owner", "powers": [{"action": "setFee"}]}]}
+    value_flow = {"feeExtractionPoints": ["Vault.harvest"]}
+    findings = _detect_spec_drift({}, {}, actors, value_flow)
+    # The power *is* a fee power once coerced, so no fee-governance drift.
+    assert not any("fee" in f.layer for f in findings)
+    tm_result, _ = run_spec_reconstruction(
+        tmp_path, {}, value_flow, actors, {}, {},
+        output_dir=tmp_path, skip_tools=True,
+    )
+    assert isinstance(tm_result, ThreatModel)
+
+
+def test_non_dict_actor_and_null_powers_degrade() -> None:
+    # A list-of-strings actors.json (or `powers: null`) must be skipped, not
+    # crash the fee-drift check — graceful degradation, same as the sibling
+    # isinstance guards elsewhere in this file. (#2547)
+    actors = {"actors": ["Owner", {"name": "Keeper", "powers": None}]}
+    findings = _detect_spec_drift({}, {}, actors, {"feeExtractionPoints": ["x"]})
+    assert any("value-flow vs actors" == f.layer for f in findings)
+
+
+# ── #2518: p2's promotion gate must be p5's, not a looser copy ──────────────
+
+
+def test_promotion_gate_is_the_p5_gate() -> None:
+    # p2 promotes a description into the first-class `expression`, and p5 asserts
+    # that string verbatim. p2's local copy only required the bare word `target`
+    # where p5 (#1801) requires a real `target.` member access, so prose reached
+    # `assertTrue(...)` and the generated Invariants.t.sol did not compile.
+    # The two must be the same function, not two that agree today. (#2518)
+    from audit_core.phases.p2_threat_modeling import spec_reconstruction as p2
+    from audit_core.phases.p5_dynamic_analysis import invariant_harness as p5
+
+    assert p2._looks_checkable is p5._looks_checkable
+
+
+def test_arrow_boundary_name_is_not_promoted_to_expression() -> None:
+    # A trust boundary named "Vault -> target settlement queue" hits the
+    # queue/settlement lifecycle filter; the derived prose contains ">" (from the
+    # arrow) and the word "target", which the old gate accepted — p5 then emitted
+    # `assertTrue(State transitions in 'Vault -> target settlement queue' only
+    # move forward, "...")`, a ParserError that takes the whole suite out of the
+    # run while coverage still reports it machine-checked. (#2518)
+    from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
+        invariants_from_artefacts,
+    )
+
+    tm = {"trustBoundaries": [{"name": "Vault -> target settlement queue"}]}
+    inv = _populate_invariant_expressions(_extract_invariants({}, {}, {}, tm))
+    entry = next(i for i in inv.lifecycle if i.id.startswith("lc-vault"))
+    assert "target settlement queue" in entry.description
+    assert entry.expression == ""
+    # And p5 leaves it a reviewer stub rather than an assertion.
+    assert all(not i.expression for i in invariants_from_artefacts(inv.to_dict()))
+
+
+# ── #2519: a missing scribble binary must not fabricate spec drift ──────────
+
+
+@mock_patch(f"{MOD}.which", return_value=None)
+def test_missing_scribble_does_not_fabricate_drift_for_annotated_flows(
+    mock_which, tmp_path,
+) -> None:
+    # `_run_scribble_docgen` returned [] whenever the binary was absent — the
+    # normal case — which is indistinguishable from "the repo has no
+    # annotations", so an annotated ERC-4626 vault was reported to the client as
+    # spec drift on deposit/withdraw/redeem. The extraction is a pure text scan
+    # that never needed the binary. (#2519)
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "Vault.sol").write_text(
+        "/// #invariant totalSupply > 0\n"
+        "/// #if_succeeds deposit(uint256) old(totalAssets) < totalAssets;\n"
+        "/// #if_succeeds withdraw(uint256) true;\n"
+        "/// #if_succeeds redeem(uint256) true;\n"
+        "contract Vault {}\n"
+    )
+    surface = {"attackSurface": [
+        {"target": "deposit"}, {"target": "withdraw"}, {"target": "redeem"},
+    ]}
+    tm_result, _ = run_spec_reconstruction(
+        tmp_path, {}, {}, {}, surface, {}, output_dir=tmp_path,
+    )
+    assert not [f for f in tm_result.specDriftFindings if "scribble" in f.layer]
+
+
+@mock_patch(f"{MOD}.which", return_value=None)
+def test_missing_scribble_with_no_annotations_withholds_rather_than_guesses(
+    mock_which, tmp_path,
+) -> None:
+    # With the binary absent *and* the text scan finding nothing, "this repo uses
+    # no Scribble" cannot be told apart from "the annotations sit outside the one
+    # source root the scan picked", and the docgen that would settle it never
+    # ran. Withhold instead of emitting one low-severity finding per flow — a
+    # wall of false alarms costs the auditor as much as a missed bug. (#2519)
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "Vault.sol").write_text("contract Vault {}\n")
+    surface = {"attackSurface": [{"target": "deposit"}, {"target": "withdraw"}]}
+    tm_result, _ = run_spec_reconstruction(
+        tmp_path, {}, {}, {}, surface, {}, output_dir=tmp_path,
+    )
+    assert not [f for f in tm_result.specDriftFindings if "scribble" in f.layer]
+
+
+def test_scribble_drift_still_reported_when_the_tool_ran() -> None:
+    # The withhold above is keyed on the skipped reason only: annotations that
+    # were found are a sound signal, and a real scribble run that found none is
+    # real evidence — neither may be suppressed. (#2519)
+    specs = [FlowSpec(flow="deposit"), FlowSpec(flow="withdraw")]
+    ran = _check_scribble_spec_coverage(["V.sol: /// #if_succeeds deposit"], specs)
+    assert [f.expected for f in ran] == ["Scribble annotation for flow 'withdraw'"]
+    # Same annotations, binary missing: the found annotation still gates drift.
+    skipped = _check_scribble_spec_coverage(
+        ["V.sol: /// #if_succeeds deposit"], specs, "scribble not installed",
+    )
+    assert [f.expected for f in skipped] == ["Scribble annotation for flow 'withdraw'"]

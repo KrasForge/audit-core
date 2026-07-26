@@ -234,6 +234,93 @@ contract Relayed is ERC2771Context {
 """
 
 
+# Good: verbatim OpenZeppelin v5.x `ERC2771Context`. v5 hoists the calldata
+# length into a local and compares it to a *virtual* suffix length
+# (`calldataLength >= contextSuffixLength`) instead of the v4
+# `msg.data.length >= 20` literal — the guard is there, just spelled with
+# variables. (#2564)
+GOOD_OZ_V5_CONTEXT = """
+abstract contract ERC2771Context is Context {
+    address private immutable _trustedForwarder;
+
+    constructor(address trustedForwarder_) {
+        _trustedForwarder = trustedForwarder_;
+    }
+
+    function trustedForwarder() public view virtual returns (address) {
+        return _trustedForwarder;
+    }
+
+    function isTrustedForwarder(address forwarder) public view virtual returns (bool) {
+        return forwarder == trustedForwarder();
+    }
+
+    function _contextSuffixLength() internal view virtual override returns (uint256) {
+        return 20;
+    }
+
+    function _msgSender() internal view virtual override returns (address) {
+        uint256 calldataLength = msg.data.length;
+        uint256 contextSuffixLength = _contextSuffixLength();
+        if (isTrustedForwarder(msg.sender) && calldataLength >= contextSuffixLength) {
+            return address(bytes20(msg.data[calldataLength - contextSuffixLength:]));
+        } else {
+            return super._msgSender();
+        }
+    }
+
+    function _msgData() internal view virtual override returns (bytes calldata) {
+        uint256 calldataLength = msg.data.length;
+        uint256 contextSuffixLength = _contextSuffixLength();
+        if (isTrustedForwarder(msg.sender) && calldataLength >= contextSuffixLength) {
+            return msg.data[:calldataLength - contextSuffixLength];
+        } else {
+            return super._msgData();
+        }
+    }
+}
+"""
+
+# Good: the Yul spelling of the same bound — `lt(calldatasize(), 20)` reverts
+# before the slice. The comma form is a comparison, not a `<`/`>` token. (#2564)
+GOOD_YUL_CALLDATASIZE_GUARD = """
+contract MetaTx is ERC2771Context {
+    function _msgSender() internal view returns (address sender) {
+        assembly {
+            if lt(calldatasize(), 20) { revert(0, 0) }
+            sender := shr(96, calldataload(sub(calldatasize(), 20)))
+        }
+    }
+}
+"""
+
+# Good: an early-revert guard on a named constant rather than a literal. (#2564)
+GOOD_REVERT_ON_SHORT_CALLDATA = """
+contract MetaTx is ERC2771Context {
+    uint256 private constant _SUFFIX = 20;
+
+    function _msgSender() internal view returns (address sender) {
+        if (msg.data.length < _SUFFIX) revert ShortCalldata();
+        assembly {
+            sender := shr(96, calldataload(sub(calldatasize(), 20)))
+        }
+    }
+}
+"""
+
+# Still bad: hoisting the calldata length into a local is not a guard on its own
+# — the alias is never *compared* before the slice, so the override remains
+# unbounded and must still fire. (#2564)
+BAD_HOISTED_LENGTH_NO_COMPARISON = """
+contract MetaTx is ERC2771Context {
+    function _msgSender() internal view returns (address) {
+        uint256 calldataLength = msg.data.length;
+        return address(bytes20(msg.data[calldataLength - 20:]));
+    }
+}
+"""
+
+
 def _shapes(src: str) -> set[str]:
     return {i.shape for i in find_erc2771_issues([("C.sol", src)])}
 
@@ -329,6 +416,41 @@ def test_reinitializer_forwarder_set_not_flagged():
     # A `reinitializer(N)` upgrade hook is a genuine (version-gated) one-time
     # initializer and must be carved out even though its name is not init-like.
     assert "erc2771-mutable-forwarder" not in _shapes(REINITIALIZER_FORWARDER_SET)
+
+
+def test_oz_v5_variable_length_guard_not_flagged():
+    # Verbatim OpenZeppelin v5.x ERC2771Context bounds the slice with
+    # `calldataLength >= contextSuffixLength` — a hoisted local compared against a
+    # virtual suffix length, not the v4 `msg.data.length >= 20` literal. Matching
+    # only a numeric-literal bound made that guard invisible and fired
+    # erc2771-msgsender-no-length-guard on BOTH overrides of the canonical
+    # upstream contract — a false alarm on the reference implementation. (#2564)
+    assert "erc2771-msgsender-no-length-guard" not in _shapes(GOOD_OZ_V5_CONTEXT)
+    assert _shapes(GOOD_OZ_V5_CONTEXT) == set()
+
+
+def test_yul_calldatasize_guard_not_flagged():
+    # `if lt(calldatasize(), 20) { revert(0, 0) }` is the assembly spelling of the
+    # minimum-length guard; the old pattern demanded a `<`/`>` immediately after
+    # `calldatasize()`, so the comma form read as unguarded. (#2564)
+    assert ("erc2771-msgsender-no-length-guard"
+            not in _shapes(GOOD_YUL_CALLDATASIZE_GUARD))
+
+
+def test_revert_on_short_calldata_not_flagged():
+    # An early `if (msg.data.length < _SUFFIX) revert ...` bounds the slice just
+    # as well as `>= 20`; the old pattern accepted neither the `<` direction nor a
+    # named constant on the right-hand side. (#2564)
+    assert ("erc2771-msgsender-no-length-guard"
+            not in _shapes(GOOD_REVERT_ON_SHORT_CALLDATA))
+
+
+def test_hoisted_length_without_comparison_still_flagged():
+    # Resolving the `uint256 calldataLength = msg.data.length` alias must not
+    # suppress the real hazard: an override that hoists the length but never
+    # compares it still slices unbounded calldata. (#2564)
+    assert ("erc2771-msgsender-no-length-guard"
+            in _shapes(BAD_HOISTED_LENGTH_NO_COMPARISON))
 
 
 def _repo(tmp_path: Path) -> Path:

@@ -47,10 +47,30 @@ ethvalue / balance / storage / emergency), an inflation-safe ERC4626 vault
 (oracle-guard-scan), a batch distributor (dos-scan) and a snapshot governor
 (governance-scan).
 
+Contracts 23-34 close the *mainstream-idiom* gap: the first 22 covered the
+protocol archetypes but skipped the everyday Solidity shapes an auditor meets in
+almost every engagement, so whole detector families were never traversed here and
+their false positives could not be caught -- exactly the mechanism by which the
+known signature / encoding / transient / randomness / rounding false alarms
+shipped. Each entry carries one of those absent surfaces, still fully defensive:
+OpenZeppelin AccessControl (roles, ``hasRole`` / ``_grantRole`` / ``onlyRole`` /
+``DEFAULT_ADMIN_ROLE``), a UUPS (ERC-1967) implementation with an owner-gated
+``_authorizeUpgrade``, an OZ Merkle distributor, an ERC-3156 flash lender /
+borrower pair, an Optimism ``CrossDomainMessenger`` consumer with
+``AddressAliasHelper``, a *real* ERC-20 carrying EIP-2612 ``permit`` (with
+``_useNonce``), an EIP-1271 path and the EIP-3009 authorization flow, an ERC-2771
+forwarder-aware contract, an EIP-1153 transient-storage lock, a CREATE2 / EIP-1167
+``Clones`` factory, a Safe{Core} allowance module, a Groth16 verifier with a bound
+Fiat-Shamir transcript over the bn254 precompile, and an xERC20 with per-bridge
+rate limits. They also bring the everyday *language* shapes the corpus lacked:
+custom ``error`` declarations, NatSpec, ``unchecked`` blocks, ``try``/``catch``,
+``staticcall``, ``library`` and ``abstract contract`` declarations. (#2587)
+
 ``tests/test_evm_precision.py`` runs the full ``scan_all`` pass set over each
 entry here and asserts zero findings; ``tests/test_evm_corpus_recall.py`` mutates
-each guard away and asserts the matching pass fires again. See
-``docs/ecosystem-packs.md``.
+each guard away and asserts the matching pass fires again;
+``tests/test_evm_clean_review.py`` pins the idiom coverage itself, so a shape
+cannot silently fall back out of the corpus. See ``docs/ecosystem-packs.md``.
 """
 
 from __future__ import annotations
@@ -1996,6 +2016,1351 @@ contract VrfLottery {
 
     function winner() external view returns (address) {
         return lastWinner;
+    }
+}
+""",
+    # 23. An OpenZeppelin AccessControl-gated protocol config: every write is
+    #     behind a named role (onlyRole), roles are administered by
+    #     DEFAULT_ADMIN_ROLE and seeded with _grantRole, membership is read with
+    #     hasRole, and the batch setter is bounded by a calldata array with a hard
+    #     cap. Carries the mainstream idioms the corpus previously lacked
+    #     entirely: role-based access control, custom errors, NatSpec and an
+    #     `unchecked` loop increment.
+    """
+// SPDX-License-Identifier: MIT
+pragma solidity 0.8.24;
+
+import {AccessControl} from "@openzeppelin/contracts/access/AccessControl.sol";
+
+/// @title RoleManagedConfig
+/// @notice Protocol configuration behind OpenZeppelin AccessControl: every write
+/// is gated on a named role, each role is administered by DEFAULT_ADMIN_ROLE, and
+/// the batch setter is bounded by a calldata array with a hard cap.
+/// @dev Role membership is read with hasRole and seeded with _grantRole in the
+/// constructor; there is no ungated setter anywhere on the surface.
+contract RoleManagedConfig is AccessControl {
+    bytes32 public constant PARAM_SETTER_ROLE = keccak256("PARAM_SETTER_ROLE");
+    bytes32 public constant PAUSER_ROLE = keccak256("PAUSER_ROLE");
+    uint256 public constant MAX_FEE_BPS = 1000;
+    uint256 public constant MAX_BATCH = 64;
+
+    error ZeroAddress();
+    error FeeTooHigh(uint256 feeBps);
+    error LengthMismatch();
+    error BatchTooLarge();
+
+    uint256 public feeBps;
+    address public treasury;
+    bool public paused;
+    mapping(bytes32 => uint256) public limits;
+
+    event FeeUpdated(uint256 feeBps);
+    event TreasuryUpdated(address indexed treasury);
+    event LimitUpdated(bytes32 indexed key, uint256 value);
+
+    /// @param admin_ the DEFAULT_ADMIN_ROLE holder, which administers every role
+    /// @param treasury_ the fee recipient
+    constructor(address admin_, address treasury_) {
+        if (admin_ == address(0) || treasury_ == address(0)) revert ZeroAddress();
+        _grantRole(DEFAULT_ADMIN_ROLE, admin_);
+        _grantRole(PARAM_SETTER_ROLE, admin_);
+        _grantRole(PAUSER_ROLE, admin_);
+        treasury = treasury_;
+    }
+
+    /// @notice Update the protocol fee, capped at MAX_FEE_BPS.
+    function setFeeBps(uint256 feeBps_) external onlyRole(PARAM_SETTER_ROLE) {
+        if (feeBps_ > MAX_FEE_BPS) revert FeeTooHigh(feeBps_);
+        feeBps = feeBps_;
+        emit FeeUpdated(feeBps_);
+    }
+
+    /// @notice Point the fee stream at a new treasury.
+    function setTreasury(address treasury_) external onlyRole(DEFAULT_ADMIN_ROLE) {
+        if (treasury_ == address(0)) revert ZeroAddress();
+        treasury = treasury_;
+        emit TreasuryUpdated(treasury_);
+    }
+
+    /// @notice Set several named limits at once; the loop is bounded by the
+    /// caller-supplied calldata array and moves no value.
+    function setLimits(bytes32[] calldata keys_, uint256[] calldata values_)
+        external
+        onlyRole(PARAM_SETTER_ROLE)
+    {
+        if (keys_.length != values_.length) revert LengthMismatch();
+        if (keys_.length > MAX_BATCH) revert BatchTooLarge();
+        for (uint256 i = 0; i < keys_.length;) {
+            limits[keys_[i]] = values_[i];
+            emit LimitUpdated(keys_[i], values_[i]);
+            unchecked {
+                ++i;
+            }
+        }
+    }
+
+    /// @notice Halt or resume the protocol; restricted to PAUSER_ROLE.
+    function setPaused(bool paused_) external onlyRole(PAUSER_ROLE) {
+        paused = paused_;
+    }
+
+    /// @notice Whether an account may change parameters.
+    function isParamSetter(address account_) external view returns (bool) {
+        return hasRole(PARAM_SETTER_ROLE, account_);
+    }
+}
+""",
+    # 24. A UUPS (ERC-1967) upgradeable implementation: the upgrade-authorisation
+    #     hook _authorizeUpgrade is owner-gated and rejects a zero
+    #     implementation, the implementation disables its own initializers in the
+    #     constructor, the initializer is guarded, storage carries a __gap and
+    #     nothing is immutable behind the proxy -- the UUPS half of proxy-scan,
+    #     which the transparent-proxy escrow (#6) does not reach.
+    """
+// SPDX-License-Identifier: MIT
+pragma solidity 0.8.24;
+
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import {Initializable} from "@openzeppelin/contracts-upgradeable/proxy/utils/Initializable.sol";
+import {UUPSUpgradeable} from
+    "@openzeppelin/contracts-upgradeable/proxy/utils/UUPSUpgradeable.sol";
+
+/// @title UUPSTreasury
+/// @notice A UUPS (ERC-1967) implementation whose upgrade authorisation hook is
+/// owner-gated: _authorizeUpgrade is onlyOwner and rejects a zero
+/// implementation, the implementation disables its own initializers in the
+/// constructor, the initializer is guarded, storage carries a __gap and nothing
+/// is immutable behind the proxy.
+contract UUPSTreasury is Initializable, UUPSUpgradeable {
+    using SafeERC20 for IERC20;
+
+    error ZeroAddress();
+    error NotOwner();
+
+    IERC20 public assetToken;
+    address public owner;
+    address public pendingOwner;
+    uint256 public totalReserved;
+    mapping(address => uint256) public reserved;
+
+    uint256[50] private __gap;
+
+    event Reserved(address indexed account, uint256 amount);
+    event Released(address indexed account, uint256 amount);
+
+    modifier onlyOwner() {
+        if (msg.sender != owner) revert NotOwner();
+        _;
+    }
+
+    /// @dev The implementation itself must never be initializable.
+    constructor() {
+        _disableInitializers();
+    }
+
+    function initialize(address owner_, address assetToken_) external initializer {
+        if (owner_ == address(0) || assetToken_ == address(0)) revert ZeroAddress();
+        __UUPSUpgradeable_init();
+        owner = owner_;
+        assetToken = IERC20(assetToken_);
+    }
+
+    /// @notice Reserve tokens for an account.
+    function reserve(address account_, uint256 amount_) external onlyOwner {
+        if (account_ == address(0)) revert ZeroAddress();
+        require(amount_ > 0, "zero amount");
+        totalReserved += amount_;
+        reserved[account_] += amount_;
+        assetToken.safeTransferFrom(msg.sender, address(this), amount_);
+        emit Reserved(account_, amount_);
+    }
+
+    /// @notice Pull an account's own reservation (pull payment).
+    function release(uint256 amount_) external {
+        require(amount_ > 0, "zero amount");
+        require(reserved[msg.sender] >= amount_, "insufficient reservation");
+        totalReserved -= amount_;
+        reserved[msg.sender] -= amount_;
+        assetToken.safeTransfer(msg.sender, amount_);
+        emit Released(msg.sender, amount_);
+    }
+
+    function transferOwnership(address newOwner_) external onlyOwner {
+        if (newOwner_ == address(0)) revert ZeroAddress();
+        pendingOwner = newOwner_;
+    }
+
+    function acceptOwnership() external {
+        require(msg.sender == pendingOwner, "not pending owner");
+        owner = pendingOwner;
+        pendingOwner = address(0);
+    }
+
+    /// @dev Only the owner may authorise a new implementation.
+    function _authorizeUpgrade(address newImplementation_) internal override onlyOwner {
+        if (newImplementation_ == address(0)) revert ZeroAddress();
+    }
+}
+""",
+    # 25. An OpenZeppelin-style Merkle distributor: the root is immutable, the
+    #     leaf is double-hashed over abi.encode(index, account, amount) so an
+    #     internal node can never be replayed as a leaf, the claimed bitmap is
+    #     written before the transfer, and payout uses SafeERC20 -- the
+    #     MerkleProof / merkleRoot surface the corpus previously had nowhere.
+    """
+// SPDX-License-Identifier: MIT
+pragma solidity 0.8.24;
+
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import {MerkleProof} from "@openzeppelin/contracts/utils/cryptography/MerkleProof.sol";
+
+/// @title MerkleAirdrop
+/// @notice An OpenZeppelin-style Merkle distributor. The root is immutable, each
+/// leaf is double-hashed over (index, account, amount) so an internal node can
+/// never be replayed as a leaf, the claimed bitmap is written before the
+/// transfer (checks-effects-interactions), and payout uses SafeERC20.
+contract MerkleAirdrop {
+    using SafeERC20 for IERC20;
+
+    error AlreadyClaimed(uint256 index);
+    error InvalidProof();
+    error ZeroAddress();
+    error ClaimWindowClosed();
+
+    IERC20 public immutable token;
+    bytes32 public immutable merkleRoot;
+    uint256 public immutable claimDeadline;
+    mapping(uint256 => uint256) private _claimedBitMap;
+
+    event Claimed(uint256 indexed index, address indexed account, uint256 amount);
+
+    constructor(IERC20 token_, bytes32 merkleRoot_, uint256 claimDeadline_) {
+        if (address(token_) == address(0)) revert ZeroAddress();
+        require(merkleRoot_ != bytes32(0), "zero root");
+        require(claimDeadline_ > block.timestamp, "deadline in the past");
+        token = token_;
+        merkleRoot = merkleRoot_;
+        claimDeadline = claimDeadline_;
+    }
+
+    /// @notice Whether the leaf at `index_` has already been claimed.
+    function isClaimed(uint256 index_) public view returns (bool) {
+        uint256 word = index_ / 256;
+        uint256 bit = index_ % 256;
+        return (_claimedBitMap[word] >> bit) & 1 == 1;
+    }
+
+    function _setClaimed(uint256 index_) private {
+        uint256 word = index_ / 256;
+        uint256 bit = index_ % 256;
+        _claimedBitMap[word] = _claimedBitMap[word] | (1 << bit);
+    }
+
+    /// @notice Claim an allocation proven against the immutable root.
+    function claim(uint256 index_, address account_, uint256 amount_, bytes32[] calldata proof_)
+        external
+    {
+        if (block.timestamp > claimDeadline) revert ClaimWindowClosed();
+        if (account_ == address(0)) revert ZeroAddress();
+        if (isClaimed(index_)) revert AlreadyClaimed(index_);
+        bytes32 leaf =
+            keccak256(bytes.concat(keccak256(abi.encode(index_, account_, amount_))));
+        if (!MerkleProof.verifyCalldata(proof_, merkleRoot, leaf)) revert InvalidProof();
+        _setClaimed(index_);
+        token.safeTransfer(account_, amount_);
+        emit Claimed(index_, account_, amount_);
+    }
+}
+""",
+    # 26. An ERC-3156 flash lender / borrower pair: the lender tracks liquidity
+    #     internally (never from a live balance), rounds its fee UP so a dust loan
+    #     is never free, requires the canonical CALLBACK_SUCCESS magic return, and
+    #     pulls principal + fee back with SafeERC20; the borrower authenticates
+    #     BOTH the lender (msg.sender) and the initiator, so a third party cannot
+    #     push an unsolicited loan through its callback.
+    """
+// SPDX-License-Identifier: MIT
+pragma solidity 0.8.24;
+
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
+import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
+
+interface IERC3156FlashBorrower {
+    function onFlashLoan(
+        address initiator,
+        address token,
+        uint256 amount,
+        uint256 fee,
+        bytes calldata data
+    ) external returns (bytes32);
+}
+
+/// @title FlashLender
+/// @notice An ERC-3156 flash lender. Liquidity is tracked internally, the fee is
+/// booked before the callback, the borrower must return the canonical
+/// CALLBACK_SUCCESS magic value, and principal + fee are pulled back with
+/// SafeERC20 under a reentrancy guard.
+contract FlashLender is ReentrancyGuard {
+    using SafeERC20 for IERC20;
+
+    bytes32 private constant CALLBACK_SUCCESS = keccak256("ERC3156FlashBorrower.onFlashLoan");
+    uint256 public constant FEE_BPS = 9;
+
+    error UnsupportedToken(address token);
+    error CallbackFailed();
+    error ZeroAddress();
+
+    IERC20 public immutable lentToken;
+    address public owner;
+    uint256 public totalLiquidity;
+
+    event FlashLoanTaken(address indexed receiver, uint256 amount, uint256 fee);
+
+    modifier onlyOwner() {
+        require(msg.sender == owner, "not owner");
+        _;
+    }
+
+    constructor(IERC20 lentToken_) {
+        if (address(lentToken_) == address(0)) revert ZeroAddress();
+        lentToken = lentToken_;
+        owner = msg.sender;
+    }
+
+    /// @notice The maximum loan available for `token_`.
+    function maxFlashLoan(address token_) public view returns (uint256) {
+        return token_ == address(lentToken) ? totalLiquidity : 0;
+    }
+
+    /// @notice The fee charged on a loan of `amount_`, rounded up so a dust loan
+    /// can never be taken for free.
+    function flashFee(address token_, uint256 amount_) public view returns (uint256) {
+        if (token_ != address(lentToken)) revert UnsupportedToken(token_);
+        return Math.mulDiv(amount_, FEE_BPS, 10000, Math.Rounding.Ceil);
+    }
+
+    function provideLiquidity(uint256 amount_) external onlyOwner {
+        require(amount_ > 0, "zero amount");
+        totalLiquidity += amount_;
+        lentToken.safeTransferFrom(msg.sender, address(this), amount_);
+    }
+
+    /// @notice Lend `amount_` for the length of one call.
+    function flashLoan(
+        IERC3156FlashBorrower receiver_,
+        address token_,
+        uint256 amount_,
+        bytes calldata data_
+    ) external nonReentrant returns (bool) {
+        if (token_ != address(lentToken)) revert UnsupportedToken(token_);
+        require(amount_ > 0 && amount_ <= totalLiquidity, "bad amount");
+        uint256 fee = flashFee(token_, amount_);
+        totalLiquidity += fee;
+        lentToken.safeTransfer(address(receiver_), amount_);
+        if (receiver_.onFlashLoan(msg.sender, token_, amount_, fee, data_) != CALLBACK_SUCCESS) {
+            revert CallbackFailed();
+        }
+        lentToken.safeTransferFrom(address(receiver_), address(this), amount_ + fee);
+        emit FlashLoanTaken(address(receiver_), amount_, fee);
+        return true;
+    }
+}
+
+/// @notice The matching borrower: the callback trusts only its configured lender
+/// and only loans this contract itself started.
+contract FlashBorrower is IERC3156FlashBorrower {
+    using SafeERC20 for IERC20;
+
+    bytes32 private constant CALLBACK_SUCCESS = keccak256("ERC3156FlashBorrower.onFlashLoan");
+
+    FlashLender public immutable lender;
+    address public owner;
+
+    constructor(FlashLender lender_) {
+        require(address(lender_) != address(0), "zero lender");
+        lender = lender_;
+        owner = msg.sender;
+    }
+
+    function borrow(address token_, uint256 amount_) external {
+        require(msg.sender == owner, "not owner");
+        lender.flashLoan(this, token_, amount_, "");
+    }
+
+    function onFlashLoan(address initiator, address token, uint256 amount, uint256 fee, bytes calldata)
+        external
+        override
+        returns (bytes32)
+    {
+        require(msg.sender == address(lender), "untrusted lender");
+        require(initiator == address(this), "untrusted initiator");
+        IERC20(token).forceApprove(address(lender), amount + fee);
+        return CALLBACK_SUCCESS;
+    }
+}
+""",
+    # 27. An Optimism-style L2 consumer of a CrossDomainMessenger: a relayed
+    #     message is accepted only when the messenger is the caller AND its
+    #     xDomainMessageSender is the single L1 counterpart, and a message the
+    #     portal delivers directly is accepted only when undoing the L1->L2
+    #     AddressAliasHelper alias yields that same counterpart. Payouts are
+    #     pull-based, so a reverting recipient cannot strand the channel.
+    """
+// SPDX-License-Identifier: MIT
+pragma solidity 0.8.24;
+
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+
+interface ICrossDomainMessenger {
+    function xDomainMessageSender() external view returns (address);
+    function sendMessage(address target, bytes calldata message, uint32 minGasLimit) external;
+}
+
+/// @notice The Optimism alias offset applied to an L1 sender when the portal
+/// calls an L2 contract directly.
+library AddressAliasHelper {
+    uint160 internal constant OFFSET = uint160(0x1111000000000000000000000000000000001111);
+
+    function applyL1ToL2Alias(address l1Address_) internal pure returns (address) {
+        unchecked {
+            return address(uint160(l1Address_) + OFFSET);
+        }
+    }
+
+    function undoL1ToL2Alias(address l2Address_) internal pure returns (address) {
+        unchecked {
+            return address(uint160(l2Address_) - OFFSET);
+        }
+    }
+}
+
+/// @title L2MessengerConsumer
+/// @notice An L2 contract that accepts cross-domain deposits from a single L1
+/// counterpart, through either the messenger (checked caller + checked
+/// xDomainMessageSender) or a direct portal call (checked against the undone
+/// address alias). Payouts are pull-based.
+contract L2MessengerConsumer {
+    using SafeERC20 for IERC20;
+
+    error NotMessenger();
+    error NotCounterpart();
+    error ZeroAddress();
+
+    ICrossDomainMessenger public immutable messenger;
+    address public immutable l1Counterpart;
+    IERC20 public immutable token;
+    mapping(address => uint256) public creditOf;
+
+    event DepositFinalized(address indexed account, uint256 amount);
+    event WithdrawalInitiated(address indexed account, uint256 amount);
+
+    modifier onlyFromCounterpart() {
+        if (msg.sender != address(messenger)) revert NotMessenger();
+        if (messenger.xDomainMessageSender() != l1Counterpart) revert NotCounterpart();
+        _;
+    }
+
+    /// @dev The portal delivers a direct L1->L2 call with the sender aliased, so
+    /// the alias must be undone before it is compared to the counterpart.
+    modifier onlyAliasedCounterpart() {
+        if (AddressAliasHelper.undoL1ToL2Alias(msg.sender) != l1Counterpart) {
+            revert NotCounterpart();
+        }
+        _;
+    }
+
+    constructor(ICrossDomainMessenger messenger_, address l1Counterpart_, IERC20 token_) {
+        if (address(messenger_) == address(0) || l1Counterpart_ == address(0)) {
+            revert ZeroAddress();
+        }
+        if (address(token_) == address(0)) revert ZeroAddress();
+        messenger = messenger_;
+        l1Counterpart = l1Counterpart_;
+        token = token_;
+    }
+
+    /// @notice Credit a deposit relayed through the messenger.
+    function finalizeDeposit(address account_, uint256 amount_) external onlyFromCounterpart {
+        if (account_ == address(0)) revert ZeroAddress();
+        creditOf[account_] += amount_;
+        emit DepositFinalized(account_, amount_);
+    }
+
+    /// @notice Credit a deposit the portal delivered directly, where the L1
+    /// sender arrives aliased rather than through xDomainMessageSender.
+    function finalizeAliasedDeposit(address account_, uint256 amount_)
+        external
+        onlyAliasedCounterpart
+    {
+        if (account_ == address(0)) revert ZeroAddress();
+        creditOf[account_] += amount_;
+        emit DepositFinalized(account_, amount_);
+    }
+
+    /// @notice Burn credit on L2 and ask the counterpart to release on L1.
+    function withdrawTo(address recipient_, uint256 amount_) external {
+        if (recipient_ == address(0)) revert ZeroAddress();
+        require(creditOf[msg.sender] >= amount_, "insufficient credit");
+        creditOf[msg.sender] -= amount_;
+        messenger.sendMessage(
+            l1Counterpart, abi.encodeCall(this.finalizeDeposit, (recipient_, amount_)), 200000
+        );
+        emit WithdrawalInitiated(msg.sender, amount_);
+    }
+
+    /// @notice Claim credit that was already funded on this chain.
+    function claim(uint256 amount_) external {
+        require(creditOf[msg.sender] >= amount_, "insufficient credit");
+        creditOf[msg.sender] -= amount_;
+        token.safeTransfer(msg.sender, amount_);
+    }
+}
+""",
+    # 28. A complete ERC-20 carrying an EIP-2612 permit and the EIP-3009
+    #     authorization flow -- the mainstream token surface the corpus had only
+    #     ever *consumed* through an IERC20 interface. The domain separator is
+    #     rebuilt from block.chainid on every call (no cached separator), permit
+    #     consumes a per-owner nonce through _useNonce and rejects a zero
+    #     recovered signer, the EIP-1271 path lets a smart-contract wallet
+    #     authorize, each EIP-3009 authorization is bound to a random nonce marked
+    #     used before the transfer and to a validAfter/validBefore window, and
+    #     receiveWithAuthorization is restricted to the payee so it cannot be
+    #     front-run.
+    """
+// SPDX-License-Identifier: MIT
+pragma solidity 0.8.24;
+
+import {SignatureChecker} from "@openzeppelin/contracts/utils/cryptography/SignatureChecker.sol";
+
+/// @title PermitToken
+/// @notice A complete ERC-20 with an EIP-2612 permit and EIP-3009 transfer
+/// authorizations. Every transfer path checks the zero address and the sender's
+/// balance and returns true; every signed path rebuilds its EIP-712 domain
+/// separator from block.chainid, consumes a nonce, and enforces a deadline.
+contract PermitToken {
+    error ZeroAddress();
+    error InsufficientBalance(uint256 available, uint256 needed);
+    error ExpiredSignature(uint256 deadline);
+    error InvalidSigner();
+    error AuthorizationNotYetValid(uint256 validAfter);
+    error AuthorizationExpired(uint256 validBefore);
+    error AuthorizationUsed(bytes32 nonce);
+    error CallerNotPayee();
+
+    string public constant name = "Permit Token";
+    string public constant symbol = "PT";
+    uint8 public constant decimals = 18;
+
+    bytes32 private constant EIP712_DOMAIN_TYPEHASH = keccak256(
+        "EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"
+    );
+    bytes32 private constant PERMIT_TYPEHASH = keccak256(
+        "Permit(address owner,address spender,uint256 value,uint256 nonce,uint256 deadline)"
+    );
+    bytes32 private constant TRANSFER_WITH_AUTHORIZATION_TYPEHASH = keccak256(
+        "TransferWithAuthorization(address from,address to,uint256 value,uint256 validAfter,uint256 validBefore,bytes32 nonce)"
+    );
+    bytes32 private constant RECEIVE_WITH_AUTHORIZATION_TYPEHASH = keccak256(
+        "ReceiveWithAuthorization(address from,address to,uint256 value,uint256 validAfter,uint256 validBefore,bytes32 nonce)"
+    );
+    bytes32 private constant CANCEL_AUTHORIZATION_TYPEHASH =
+        keccak256("CancelAuthorization(address authorizer,bytes32 nonce)");
+
+    uint256 public totalSupply;
+    mapping(address => uint256) public balanceOf;
+    mapping(address => mapping(address => uint256)) public allowance;
+    mapping(address => mapping(bytes32 => bool)) public authorizationState;
+    mapping(address => uint256) private _nonces;
+
+    event Transfer(address indexed from, address indexed to, uint256 value);
+    event Approval(address indexed owner, address indexed spender, uint256 value);
+    event AuthorizationUsedUp(address indexed authorizer, bytes32 indexed nonce);
+    event AuthorizationCanceled(address indexed authorizer, bytes32 indexed nonce);
+
+    constructor(address recipient_, uint256 supply_) {
+        if (recipient_ == address(0)) revert ZeroAddress();
+        totalSupply = supply_;
+        balanceOf[recipient_] = supply_;
+        emit Transfer(address(0), recipient_, supply_);
+    }
+
+    /// @notice The next unused permit nonce for `owner_`.
+    function nonces(address owner_) external view returns (uint256) {
+        return _nonces[owner_];
+    }
+
+    /// @notice The EIP-712 domain separator, always bound to the live chain id.
+    function DOMAIN_SEPARATOR() public view returns (bytes32) {
+        return keccak256(
+            abi.encode(
+                EIP712_DOMAIN_TYPEHASH,
+                keccak256(bytes(name)),
+                keccak256(bytes("1")),
+                block.chainid,
+                address(this)
+            )
+        );
+    }
+
+    function transfer(address to_, uint256 value_) external returns (bool) {
+        _transfer(msg.sender, to_, value_);
+        return true;
+    }
+
+    function approve(address spender_, uint256 value_) external returns (bool) {
+        if (spender_ == address(0)) revert ZeroAddress();
+        allowance[msg.sender][spender_] = value_;
+        emit Approval(msg.sender, spender_, value_);
+        return true;
+    }
+
+    function transferFrom(address from_, address to_, uint256 value_) external returns (bool) {
+        uint256 allowed = allowance[from_][msg.sender];
+        if (allowed != type(uint256).max) {
+            if (allowed < value_) revert InsufficientBalance(allowed, value_);
+            allowance[from_][msg.sender] = allowed - value_;
+        }
+        _transfer(from_, to_, value_);
+        return true;
+    }
+
+    /// @notice Set an allowance from an off-chain EIP-712 signature (EIP-2612).
+    function permit(
+        address owner_,
+        address spender_,
+        uint256 value_,
+        uint256 deadline_,
+        uint8 v_,
+        bytes32 r_,
+        bytes32 s_
+    ) external {
+        if (block.timestamp > deadline_) revert ExpiredSignature(deadline_);
+        if (owner_ == address(0) || spender_ == address(0)) revert ZeroAddress();
+        bytes32 structHash = keccak256(
+            abi.encode(PERMIT_TYPEHASH, owner_, spender_, value_, _useNonce(owner_), deadline_)
+        );
+        bytes32 digest = _hashTypedData(structHash);
+        address signer = ecrecover(digest, v_, r_, s_);
+        if (signer == address(0) || signer != owner_) revert InvalidSigner();
+        allowance[owner_][spender_] = value_;
+        emit Approval(owner_, spender_, value_);
+    }
+
+    /// @notice The same permit, taking an opaque signature so an EIP-1271
+    /// smart-contract wallet can authorize as well as an EOA.
+    function permitWithContractSig(
+        address owner_,
+        address spender_,
+        uint256 value_,
+        uint256 deadline_,
+        bytes calldata signature_
+    ) external {
+        if (block.timestamp > deadline_) revert ExpiredSignature(deadline_);
+        if (owner_ == address(0) || spender_ == address(0)) revert ZeroAddress();
+        bytes32 structHash = keccak256(
+            abi.encode(PERMIT_TYPEHASH, owner_, spender_, value_, _useNonce(owner_), deadline_)
+        );
+        _requireValidSignature(owner_, _hashTypedData(structHash), signature_);
+        allowance[owner_][spender_] = value_;
+        emit Approval(owner_, spender_, value_);
+    }
+
+    /// @notice EIP-3009: move tokens on the authorizer's behalf.
+    function transferWithAuthorization(
+        address from_,
+        address to_,
+        uint256 value_,
+        uint256 validAfter_,
+        uint256 validBefore_,
+        bytes32 nonce_,
+        bytes calldata signature_
+    ) external {
+        _requireUnusedAuthorization(from_, nonce_, validAfter_, validBefore_);
+        bytes32 structHash = keccak256(
+            abi.encode(
+                TRANSFER_WITH_AUTHORIZATION_TYPEHASH,
+                from_,
+                to_,
+                value_,
+                validAfter_,
+                validBefore_,
+                nonce_
+            )
+        );
+        _requireValidSignature(from_, _hashTypedData(structHash), signature_);
+        _markAuthorizationUsed(from_, nonce_);
+        _transfer(from_, to_, value_);
+    }
+
+    /// @notice EIP-3009: the front-running-safe variant -- only the payee may
+    /// submit it, so nobody can race the authorization into a different context.
+    function receiveWithAuthorization(
+        address from_,
+        address to_,
+        uint256 value_,
+        uint256 validAfter_,
+        uint256 validBefore_,
+        bytes32 nonce_,
+        bytes calldata signature_
+    ) external {
+        if (msg.sender != to_) revert CallerNotPayee();
+        _requireUnusedAuthorization(from_, nonce_, validAfter_, validBefore_);
+        bytes32 structHash = keccak256(
+            abi.encode(
+                RECEIVE_WITH_AUTHORIZATION_TYPEHASH,
+                from_,
+                to_,
+                value_,
+                validAfter_,
+                validBefore_,
+                nonce_
+            )
+        );
+        _requireValidSignature(from_, _hashTypedData(structHash), signature_);
+        _markAuthorizationUsed(from_, nonce_);
+        _transfer(from_, to_, value_);
+    }
+
+    /// @notice EIP-3009: burn an authorization nonce before it is used.
+    function cancelAuthorization(address authorizer_, bytes32 nonce_, bytes calldata signature_)
+        external
+    {
+        if (authorizationState[authorizer_][nonce_]) revert AuthorizationUsed(nonce_);
+        bytes32 structHash =
+            keccak256(abi.encode(CANCEL_AUTHORIZATION_TYPEHASH, authorizer_, nonce_));
+        _requireValidSignature(authorizer_, _hashTypedData(structHash), signature_);
+        authorizationState[authorizer_][nonce_] = true;
+        emit AuthorizationCanceled(authorizer_, nonce_);
+    }
+
+    function _requireUnusedAuthorization(
+        address authorizer_,
+        bytes32 nonce_,
+        uint256 validAfter_,
+        uint256 validBefore_
+    ) internal view {
+        if (authorizer_ == address(0)) revert ZeroAddress();
+        if (block.timestamp <= validAfter_) revert AuthorizationNotYetValid(validAfter_);
+        if (block.timestamp >= validBefore_) revert AuthorizationExpired(validBefore_);
+        if (authorizationState[authorizer_][nonce_]) revert AuthorizationUsed(nonce_);
+    }
+
+    function _markAuthorizationUsed(address authorizer_, bytes32 nonce_) internal {
+        authorizationState[authorizer_][nonce_] = true;
+        emit AuthorizationUsedUp(authorizer_, nonce_);
+    }
+
+    function _requireValidSignature(address signer_, bytes32 digest_, bytes calldata signature_)
+        internal
+        view
+    {
+        if (!SignatureChecker.isValidSignatureNow(signer_, digest_, signature_)) {
+            revert InvalidSigner();
+        }
+    }
+
+    function _hashTypedData(bytes32 structHash_) internal view returns (bytes32) {
+        return keccak256(abi.encodePacked(hex"1901", DOMAIN_SEPARATOR(), structHash_));
+    }
+
+    function _useNonce(address owner_) internal returns (uint256 current) {
+        current = _nonces[owner_];
+        _nonces[owner_] = current + 1;
+    }
+
+    function _transfer(address from_, address to_, uint256 value_) internal {
+        if (to_ == address(0)) revert ZeroAddress();
+        uint256 fromBalance = balanceOf[from_];
+        if (fromBalance < value_) revert InsufficientBalance(fromBalance, value_);
+        balanceOf[from_] = fromBalance - value_;
+        balanceOf[to_] += value_;
+        emit Transfer(from_, to_, value_);
+    }
+}
+""",
+    # 29. An ERC-2771 (trusted-forwarder) meta-transaction consumer: every
+    #     authorisation and accounting read goes through _msgSender(), never a raw
+    #     msg.sender, so a relayed call is credited to the signer rather than to
+    #     the forwarder, and the appended-sender decode is taken only when the
+    #     trusted forwarder is the caller and the calldata is long enough to carry
+    #     it.
+    """
+// SPDX-License-Identifier: MIT
+pragma solidity 0.8.24;
+
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+
+/// @notice The ERC-2771 context: when the trusted forwarder is the caller and the
+/// calldata is long enough to carry the appended sender, the real sender is read
+/// from the last 20 bytes; otherwise msg.sender is used unchanged.
+abstract contract ERC2771Context {
+    address private immutable _trustedForwarder;
+
+    constructor(address trustedForwarder_) {
+        require(trustedForwarder_ != address(0), "zero forwarder");
+        _trustedForwarder = trustedForwarder_;
+    }
+
+    function trustedForwarder() public view returns (address) {
+        return _trustedForwarder;
+    }
+
+    function isTrustedForwarder(address forwarder_) public view returns (bool) {
+        return forwarder_ == _trustedForwarder;
+    }
+
+    function _msgSender() internal view virtual returns (address sender) {
+        if (isTrustedForwarder(msg.sender) && msg.data.length >= 20) {
+            return address(bytes20(msg.data[msg.data.length - 20:]));
+        }
+        return msg.sender;
+    }
+
+    function _msgData() internal view virtual returns (bytes calldata) {
+        if (isTrustedForwarder(msg.sender) && msg.data.length >= 20) {
+            return msg.data[:msg.data.length - 20];
+        }
+        return msg.data;
+    }
+}
+
+/// @title MetaTxTipJar
+/// @notice A gasless tip jar behind an ERC-2771 forwarder. Every authorisation
+/// and accounting read goes through _msgSender(), never a raw msg.sender, so a
+/// relayed call is credited to the signer rather than to the forwarder.
+contract MetaTxTipJar is ERC2771Context {
+    using SafeERC20 for IERC20;
+
+    error ZeroAddress();
+    error NothingToWithdraw();
+
+    IERC20 public immutable token;
+    address public immutable admin;
+    mapping(address => uint256) public tipsReceived;
+    mapping(address => uint256) public tipsGiven;
+
+    event Tipped(address indexed from, address indexed to, uint256 amount);
+    event Withdrawn(address indexed account, uint256 amount);
+
+    constructor(IERC20 token_, address forwarder_, address admin_) ERC2771Context(forwarder_) {
+        if (address(token_) == address(0) || admin_ == address(0)) revert ZeroAddress();
+        token = token_;
+        admin = admin_;
+    }
+
+    /// @notice Tip another account; the tipper is the ERC-2771 sender.
+    function tip(address to_, uint256 amount_) external {
+        if (to_ == address(0)) revert ZeroAddress();
+        require(amount_ > 0, "zero amount");
+        address from = _msgSender();
+        tipsGiven[from] += amount_;
+        tipsReceived[to_] += amount_;
+        token.safeTransferFrom(from, address(this), amount_);
+        emit Tipped(from, to_, amount_);
+    }
+
+    /// @notice Withdraw the caller's own tips (pull payment).
+    function withdraw() external {
+        address account = _msgSender();
+        uint256 amount = tipsReceived[account];
+        if (amount == 0) revert NothingToWithdraw();
+        tipsReceived[account] = 0;
+        token.safeTransfer(account, amount);
+        emit Withdrawn(account, amount);
+    }
+
+    /// @notice The raw calldata with the appended ERC-2771 sender removed.
+    function forwardedCalldataLength() external view returns (uint256) {
+        return _msgData().length;
+    }
+}
+""",
+    # 30. A singleton router whose reentrancy lock and in-flight delta live in
+    #     EIP-1153 transient storage: every transient slot written during a call
+    #     is cleared before that call returns (the lock in the modifier's tail,
+    #     the delta in settle), so nothing leaks into the next transaction in the
+    #     same block -- transient-scan's risky-but-guarded shape, which the corpus
+    #     previously did not carry at all.
+    """
+// SPDX-License-Identifier: MIT
+pragma solidity 0.8.24;
+
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+
+/// @title TransientLockRouter
+/// @notice A singleton router whose reentrancy lock and in-flight balance delta
+/// live in EIP-1153 transient storage. Every transient slot written during a
+/// call is cleared before that call returns, and the unlocked section refuses to
+/// end with a non-zero delta.
+contract TransientLockRouter {
+    using SafeERC20 for IERC20;
+
+    error Reentrancy();
+    error DeltaOutstanding(uint256 delta);
+    error NotUnlocked();
+    error ZeroAddress();
+
+    bytes32 private constant LOCK_SLOT = keccak256("audit-core.router.lock");
+    bytes32 private constant DELTA_SLOT = keccak256("audit-core.router.delta");
+
+    IERC20 public immutable token;
+    mapping(address => uint256) public balanceOf;
+
+    event Settled(address indexed account, uint256 amount);
+
+    modifier nonReentrant() {
+        bytes32 slot = LOCK_SLOT;
+        uint256 locked;
+        assembly ("memory-safe") {
+            locked := tload(slot)
+        }
+        if (locked != 0) revert Reentrancy();
+        assembly ("memory-safe") {
+            tstore(slot, 1)
+        }
+        _;
+        // Clear the transient lock before returning: a slot left set would make
+        // the next call in the same transaction look reentrant.
+        assembly ("memory-safe") {
+            tstore(slot, 0)
+        }
+    }
+
+    constructor(IERC20 token_) {
+        if (address(token_) == address(0)) revert ZeroAddress();
+        token = token_;
+    }
+
+    function _delta() private view returns (uint256 delta) {
+        bytes32 slot = DELTA_SLOT;
+        assembly ("memory-safe") {
+            delta := tload(slot)
+        }
+    }
+
+    function _setDelta(uint256 delta_) private {
+        bytes32 slot = DELTA_SLOT;
+        assembly ("memory-safe") {
+            tstore(slot, delta_)
+        }
+    }
+
+    /// @notice Open a credit the caller must settle before the call returns.
+    function take(uint256 amount_) external nonReentrant {
+        require(amount_ > 0, "zero amount");
+        require(balanceOf[msg.sender] >= amount_, "insufficient balance");
+        _setDelta(amount_);
+        balanceOf[msg.sender] -= amount_;
+        token.safeTransfer(msg.sender, amount_);
+        // The delta must be settled (and the transient slot zeroed) in the same
+        // call, so nothing is carried into a later transaction.
+        if (_delta() != 0) revert DeltaOutstanding(_delta());
+    }
+
+    /// @notice Settle the open delta and clear its transient slot.
+    function settle(uint256 amount_) external {
+        uint256 delta = _delta();
+        if (delta == 0) revert NotUnlocked();
+        require(amount_ >= delta, "under-settled");
+        _setDelta(0);
+        balanceOf[msg.sender] += amount_;
+        token.safeTransferFrom(msg.sender, address(this), amount_);
+        emit Settled(msg.sender, amount_);
+    }
+
+    /// @notice Deposit into the router's internal accounting.
+    function deposit(uint256 amount_) external nonReentrant {
+        require(amount_ > 0, "zero amount");
+        balanceOf[msg.sender] += amount_;
+        token.safeTransferFrom(msg.sender, address(this), amount_);
+    }
+}
+""",
+    # 31. A CREATE2 / EIP-1167 minimal-proxy factory: the deployment salt is bound
+    #     to msg.sender, so one account cannot front-run another's chosen salt to
+    #     take the address it predicted, and the clone is initialized in the same
+    #     call that creates it (no window in which an uninitialized clone is
+    #     claimable), with the initialization failure surfaced through try/catch
+    #     rather than swallowed.
+    """
+// SPDX-License-Identifier: MIT
+pragma solidity 0.8.24;
+
+import {Clones} from "@openzeppelin/contracts/proxy/Clones.sol";
+
+interface IManagedVault {
+    function initialize(address owner) external;
+}
+
+/// @title CloneVaultFactory
+/// @notice A CREATE2 (EIP-1167 minimal proxy) factory whose salt is bound to the
+/// caller and whose clones are initialized in the same call that creates them.
+contract CloneVaultFactory {
+    error ZeroAddress();
+    error AlreadyDeployed(address vault);
+    error InitializationFailed(address vault);
+
+    address public immutable implementation;
+    mapping(address => bool) public isVault;
+    address[] private _vaults;
+
+    event VaultCreated(address indexed owner, address vault);
+
+    constructor(address implementation_) {
+        if (implementation_ == address(0)) revert ZeroAddress();
+        implementation = implementation_;
+    }
+
+    function _salt(address owner_, bytes32 userSalt_) private pure returns (bytes32) {
+        return keccak256(abi.encode(owner_, userSalt_));
+    }
+
+    /// @notice Deploy the caller's vault at a deterministic address.
+    function createVault(bytes32 userSalt_) external returns (address vault) {
+        bytes32 salt = _salt(msg.sender, userSalt_);
+        address predicted = Clones.predictDeterministicAddress(implementation, salt);
+        if (isVault[predicted]) revert AlreadyDeployed(predicted);
+        vault = Clones.cloneDeterministic(implementation, salt);
+        isVault[vault] = true;
+        _vaults.push(vault);
+        try IManagedVault(vault).initialize(msg.sender) {
+            emit VaultCreated(msg.sender, vault);
+        } catch {
+            // A half-initialized clone must not survive the transaction.
+            revert InitializationFailed(vault);
+        }
+    }
+
+    /// @notice The address `owner_`'s vault will occupy for `userSalt_`.
+    function predictVault(address owner_, bytes32 userSalt_) external view returns (address) {
+        if (owner_ == address(0)) revert ZeroAddress();
+        return Clones.predictDeterministicAddress(implementation, _salt(owner_, userSalt_));
+    }
+
+    /// @notice Read the deployed set by index; the array is never iterated.
+    function vaultAt(uint256 index_) external view returns (address) {
+        require(index_ < _vaults.length, "index out of range");
+        return _vaults[index_];
+    }
+
+    function vaultCount() external view returns (uint256) {
+        return _vaults.length;
+    }
+}
+""",
+    # 32. A Safe{Core} allowance module: the module refuses to act unless the Safe
+    #     has actually enabled it, only the Safe itself or a delegate the Safe
+    #     registered may spend, the allowance is decremented before the Safe call,
+    #     and it always executes with operation 0 (CALL) -- never DELEGATECALL,
+    #     which would run arbitrary code against the Safe's own storage.
+    """
+// SPDX-License-Identifier: MIT
+pragma solidity 0.8.24;
+
+interface ISafe {
+    function execTransactionFromModule(
+        address to,
+        uint256 value,
+        bytes calldata data,
+        uint8 operation
+    ) external returns (bool);
+    function isModuleEnabled(address module) external view returns (bool);
+}
+
+/// @title SafeAllowanceModule
+/// @notice A Gnosis Safe module that lets a Safe delegate spend a capped
+/// allowance, gated on the Safe having enabled the module and on the caller
+/// being the Safe itself or one of its registered delegates.
+contract SafeAllowanceModule {
+    uint8 private constant OPERATION_CALL = 0;
+
+    error NotDelegate();
+    error ModuleNotEnabled();
+    error AllowanceExceeded(uint256 available, uint256 requested);
+    error ZeroAddress();
+    error ExecutionFailed();
+
+    mapping(address => mapping(address => bool)) public isDelegate;
+    mapping(address => mapping(address => uint256)) public allowanceOf;
+
+    event DelegateSet(address indexed safe, address indexed delegate, bool allowed);
+    event AllowanceSet(address indexed safe, address indexed delegate, uint256 amount);
+    event Spent(address indexed safe, address indexed delegate, uint256 amount);
+
+    /// @dev The Safe itself may always spend out of itself; anyone else must be
+    /// a delegate that Safe registered.
+    modifier onlySafeOrDelegate(ISafe safe_) {
+        if (msg.sender != address(safe_) && !isDelegate[address(safe_)][msg.sender]) {
+            revert NotDelegate();
+        }
+        _;
+    }
+
+    /// @notice Only the Safe itself may register one of its delegates.
+    function setDelegate(address delegate_, bool allowed_) external {
+        if (delegate_ == address(0)) revert ZeroAddress();
+        isDelegate[msg.sender][delegate_] = allowed_;
+        emit DelegateSet(msg.sender, delegate_, allowed_);
+    }
+
+    /// @notice Only the Safe itself may set one of its allowances.
+    function setAllowance(address delegate_, uint256 amount_) external {
+        if (delegate_ == address(0)) revert ZeroAddress();
+        if (!isDelegate[msg.sender][delegate_]) revert NotDelegate();
+        allowanceOf[msg.sender][delegate_] = amount_;
+        emit AllowanceSet(msg.sender, delegate_, amount_);
+    }
+
+    /// @notice Spend part of the caller's allowance out of `safe_`.
+    function executeTransfer(ISafe safe_, address token_, address to_, uint256 amount_)
+        external
+        onlySafeOrDelegate(safe_)
+    {
+        if (to_ == address(0) || token_ == address(0)) revert ZeroAddress();
+        if (!safe_.isModuleEnabled(address(this))) revert ModuleNotEnabled();
+        uint256 available = allowanceOf[address(safe_)][msg.sender];
+        if (available < amount_) revert AllowanceExceeded(available, amount_);
+        allowanceOf[address(safe_)][msg.sender] = available - amount_;
+        bytes memory payload =
+            abi.encodeWithSignature("transfer(address,uint256)", to_, amount_);
+        if (!safe_.execTransactionFromModule(token_, 0, payload, OPERATION_CALL)) {
+            revert ExecutionFailed();
+        }
+        emit Spent(address(safe_), msg.sender, amount_);
+    }
+
+    /// @notice The remaining allowance of `delegate_` on `safe_`.
+    function remaining(address safe_, address delegate_) external view returns (uint256) {
+        return allowanceOf[safe_][delegate_];
+    }
+}
+""",
+    # 33. A Groth16 verifier driving the bn254 pairing precompile: every proof
+    #     point and public input is range-checked against its field before the
+    #     precompile sees it, the Fiat-Shamir challenge binds the domain tag, the
+    #     chain id, this verifier, the verifying-key hash, the proof AND every
+    #     public input, each accepted statement is recorded so a proof cannot be
+    #     replayed, and both the staticcall success flag and the precompile's
+    #     returned word are checked -- the on-chain-crypto surface (verifier,
+    #     transcript, precompile) the corpus previously had nowhere.
+    """
+// SPDX-License-Identifier: MIT
+pragma solidity 0.8.24;
+
+/// @title Groth16Verifier
+/// @notice A Groth16 proof verifier driving the bn254 pairing precompile, with
+/// field range checks, a fully-bound Fiat-Shamir transcript, replay protection
+/// on each accepted statement, and a checked precompile result.
+contract Groth16Verifier {
+    uint256 private constant SCALAR_FIELD =
+        21888242871839275222246405745257275088548364400416034343698204186575808495617;
+    uint256 private constant BASE_FIELD =
+        21888242871839275222246405745257275088696311157297823662689037894645226208583;
+    uint256 public constant MAX_PUBLIC_INPUTS = 16;
+    bytes32 public constant TRANSCRIPT_DOMAIN = keccak256("audit-core.groth16.v1");
+
+    error TooManyInputs(uint256 count);
+    error InputOutOfField(uint256 index);
+    error ProofPointOutOfField(uint256 index);
+    error TranscriptMismatch();
+    error AlreadyProven(bytes32 statement);
+    error PairingFailed();
+
+    bytes32 public immutable verifyingKeyHash;
+    mapping(bytes32 => bool) public provenStatements;
+
+    event ProofAccepted(bytes32 indexed statement);
+
+    constructor(bytes32 verifyingKeyHash_) {
+        require(verifyingKeyHash_ != bytes32(0), "zero verifying key");
+        verifyingKeyHash = verifyingKeyHash_;
+    }
+
+    /// @notice The Fiat-Shamir challenge, bound to every element of the claim.
+    function challengeOf(uint256[8] calldata proof_, uint256[] calldata publicInputs_)
+        public
+        view
+        returns (bytes32)
+    {
+        bytes memory context =
+            abi.encode(TRANSCRIPT_DOMAIN, block.chainid, address(this), verifyingKeyHash);
+        return keccak256(abi.encode(context, proof_, publicInputs_));
+    }
+
+    /// @notice Verify a proof against the pinned verifying key.
+    function verifyProof(
+        uint256[8] calldata proof_,
+        uint256[] calldata publicInputs_,
+        bytes32 expectedChallenge_
+    ) external returns (bool) {
+        if (publicInputs_.length > MAX_PUBLIC_INPUTS) {
+            revert TooManyInputs(publicInputs_.length);
+        }
+        for (uint256 i = 0; i < proof_.length; ++i) {
+            if (proof_[i] >= BASE_FIELD) revert ProofPointOutOfField(i);
+        }
+        for (uint256 i = 0; i < publicInputs_.length; ++i) {
+            if (publicInputs_[i] >= SCALAR_FIELD) revert InputOutOfField(i);
+        }
+        bytes32 challenge = challengeOf(proof_, publicInputs_);
+        if (challenge != expectedChallenge_) revert TranscriptMismatch();
+        if (provenStatements[challenge]) revert AlreadyProven(challenge);
+        provenStatements[challenge] = true;
+        if (!_pairingCheck(proof_)) revert PairingFailed();
+        emit ProofAccepted(challenge);
+        return true;
+    }
+
+    /// @dev The bn254 pairing precompile lives at 0x08; a failed staticcall
+    /// returns no data, so the success flag and the returned word are both
+    /// required to hold.
+    function _pairingCheck(uint256[8] calldata proof_) private view returns (bool) {
+        uint256[8] memory input;
+        for (uint256 i = 0; i < proof_.length; ++i) {
+            input[i] = proof_[i];
+        }
+        uint256[1] memory out;
+        bool success;
+        assembly ("memory-safe") {
+            success := staticcall(gas(), 0x08, input, 256, out, 0x20)
+        }
+        return success && out[0] == 1;
+    }
+}
+""",
+    # 34. An xERC20 (ERC-7281) token whose bridges hold rate-limited mint / burn
+    #     rights rather than unlimited ones: each bridge's current limit refills
+    #     linearly toward its maximum and is spent on every mint / burn, only the
+    #     owner may set a limit, and the limits are read back through the
+    #     mintingMaxLimitOf / burningCurrentLimitOf accessors the standard
+    #     requires -- xerc20-scan's risky-but-guarded shape.
+    """
+// SPDX-License-Identifier: MIT
+pragma solidity 0.8.24;
+
+/// @title XERC20Token
+/// @notice An xERC20 (ERC-7281) token: a bridge may mint and burn only inside a
+/// per-bridge rate limit that refills linearly toward its maximum, so a
+/// compromised bridge cannot mint the supply in one transaction.
+contract XERC20Token {
+    struct BridgeLimit {
+        uint256 maxLimit;
+        uint256 currentLimit;
+        uint256 lastUpdate;
+        uint256 ratePerSecond;
+    }
+
+    error NotOwner();
+    error NotBridge();
+    error ZeroAddress();
+    error LimitExceeded(uint256 available, uint256 requested);
+    error InsufficientBalance(uint256 available, uint256 needed);
+
+    uint256 public constant DURATION = 1 days;
+
+    address public owner;
+    uint256 public totalSupply;
+    mapping(address => uint256) public balanceOf;
+    mapping(address => bool) public isBridge;
+    mapping(address => BridgeLimit) private _mintingLimits;
+    mapping(address => BridgeLimit) private _burningLimits;
+
+    event Transfer(address indexed from, address indexed to, uint256 value);
+    event BridgeLimitsSet(address indexed bridge, uint256 mintingLimit, uint256 burningLimit);
+
+    modifier onlyOwner() {
+        if (msg.sender != owner) revert NotOwner();
+        _;
+    }
+
+    /// @dev Issuance is permissioned: only a bridge the owner granted limits to
+    /// may mint or burn, and then only inside those limits.
+    modifier onlyBridge() {
+        if (!isBridge[msg.sender]) revert NotBridge();
+        _;
+    }
+
+    constructor(address owner_) {
+        if (owner_ == address(0)) revert ZeroAddress();
+        owner = owner_;
+    }
+
+    /// @notice Grant a bridge a rate-limited mint / burn allowance.
+    function setLimits(address bridge_, uint256 mintingLimit_, uint256 burningLimit_)
+        external
+        onlyOwner
+    {
+        if (bridge_ == address(0)) revert ZeroAddress();
+        _mintingLimits[bridge_] = BridgeLimit({
+            maxLimit: mintingLimit_,
+            currentLimit: mintingLimit_,
+            lastUpdate: block.timestamp,
+            ratePerSecond: mintingLimit_ / DURATION
+        });
+        _burningLimits[bridge_] = BridgeLimit({
+            maxLimit: burningLimit_,
+            currentLimit: burningLimit_,
+            lastUpdate: block.timestamp,
+            ratePerSecond: burningLimit_ / DURATION
+        });
+        isBridge[bridge_] = mintingLimit_ > 0 || burningLimit_ > 0;
+        emit BridgeLimitsSet(bridge_, mintingLimit_, burningLimit_);
+    }
+
+    function mintingMaxLimitOf(address bridge_) external view returns (uint256) {
+        return _mintingLimits[bridge_].maxLimit;
+    }
+
+    function mintingCurrentLimitOf(address bridge_) public view returns (uint256) {
+        return _currentLimit(_mintingLimits[bridge_]);
+    }
+
+    function burningMaxLimitOf(address bridge_) external view returns (uint256) {
+        return _burningLimits[bridge_].maxLimit;
+    }
+
+    function burningCurrentLimitOf(address bridge_) public view returns (uint256) {
+        return _currentLimit(_burningLimits[bridge_]);
+    }
+
+    /// @notice Mint against the caller bridge's rate-limited allowance.
+    function mint(address to_, uint256 amount_) external onlyBridge {
+        if (to_ == address(0)) revert ZeroAddress();
+        _spendLimit(_mintingLimits[msg.sender], amount_);
+        totalSupply += amount_;
+        balanceOf[to_] += amount_;
+        emit Transfer(address(0), to_, amount_);
+    }
+
+    /// @notice Burn against the caller bridge's rate-limited allowance.
+    function burn(address from_, uint256 amount_) external onlyBridge {
+        _spendLimit(_burningLimits[msg.sender], amount_);
+        uint256 balance = balanceOf[from_];
+        if (balance < amount_) revert InsufficientBalance(balance, amount_);
+        balanceOf[from_] = balance - amount_;
+        totalSupply -= amount_;
+        emit Transfer(from_, address(0), amount_);
+    }
+
+    function _currentLimit(BridgeLimit storage limit_) private view returns (uint256) {
+        if (limit_.currentLimit >= limit_.maxLimit) return limit_.maxLimit;
+        uint256 refilled =
+            limit_.currentLimit + (block.timestamp - limit_.lastUpdate) * limit_.ratePerSecond;
+        return refilled > limit_.maxLimit ? limit_.maxLimit : refilled;
+    }
+
+    function _spendLimit(BridgeLimit storage limit_, uint256 amount_) private {
+        uint256 available = _currentLimit(limit_);
+        if (available < amount_) revert LimitExceeded(available, amount_);
+        limit_.currentLimit = available - amount_;
+        limit_.lastUpdate = block.timestamp;
     }
 }
 """,

@@ -195,3 +195,120 @@ def test_widening_does_not_suppress_a_separate_downcast_on_same_line():
         "}\n"
     )
     assert _count(src) == 1
+
+
+# -- fixed-width non-integer operands: address and enum (#2671) ---------------
+
+def test_uint160_of_address_param_quiet():
+    # An address is exactly 160 bits, so uint256(uint160(who)) -- the canonical
+    # address->uint key idiom -- cannot lose a bit. Width resolution only looked
+    # at integer declarations, so the address param resolved to None and every
+    # such line was reported as silent truncation. (#2671)
+    src = (
+        "contract C {\n"
+        "    function accountKey(address who) external pure returns (uint256) {\n"
+        "        return uint256(uint160(who));\n"
+        "    }\n"
+        "}\n"
+    )
+    assert _shapes(src) == set()
+
+
+def test_uint160_of_address_state_var_quiet():
+    # Same lossless conversion off an `address` state variable. (#2671)
+    src = (
+        "contract C {\n"
+        "    address owner;\n"
+        "    address payable treasury;\n"
+        "    function f() external view returns (uint256) {\n"
+        "        return uint256(uint160(owner)) + uint256(uint160(treasury));\n"
+        "    }\n"
+        "}\n"
+    )
+    assert _shapes(src) == set()
+
+
+def test_uint160_of_address_cast_and_globals_quiet():
+    # address(this) / payable(x) yield addresses, and msg.sender / tx.origin are
+    # always address-typed -- none of these can truncate at 160 bits. The operand
+    # capture stops at `address` / `msg` / `tx`, so all four used to fire. (#2671)
+    src = (
+        "contract C {\n"
+        "    function f(address to) external view returns (uint256) {\n"
+        "        uint256 a = uint256(uint160(address(this)));\n"
+        "        uint256 b = uint256(uint160(msg.sender));\n"
+        "        uint256 c = uint256(uint160(tx.origin));\n"
+        "        uint256 d = uint256(uint160(payable(to)));\n"
+        "        return a + b + c + d;\n"
+        "    }\n"
+        "}\n"
+    )
+    assert _shapes(src) == set()
+
+
+def test_uint8_of_enum_variable_quiet():
+    # A Solidity enum is uint8-backed (at most 256 members), so uint8(status)
+    # truncates nothing. The enum-typed variable resolved to None. (#2671)
+    src = (
+        "contract C {\n"
+        "    enum Status { Idle, Active }\n"
+        "    Status public status;\n"
+        "    function f(Status kind) external view returns (uint8) {\n"
+        "        return uint8(status) + uint8(kind);\n"
+        "    }\n"
+        "}\n"
+    )
+    assert _shapes(src) == set()
+
+
+def test_uint8_of_enum_member_access_quiet():
+    # `Status.Active` is a value of the enum type, also 8 bits wide. (#2671)
+    src = (
+        "contract C {\n"
+        "    enum Status { Idle, Active }\n"
+        "    function f() external pure returns (uint8) {\n"
+        "        return uint8(Status.Active);\n"
+        "    }\n"
+        "}\n"
+    )
+    assert _shapes(src) == set()
+
+
+def test_narrowing_below_address_width_still_flags():
+    # The suppression is width-based, not type-based: 160 bits into a uint128 is
+    # a genuine truncation and must still be reported. (#2671)
+    src = (
+        "contract C {\n"
+        "    address owner;\n"
+        "    function f() external view returns (uint128) {\n"
+        "        return uint128(uint160(owner));\n"
+        "    }\n"
+        "}\n"
+    )
+    assert _shapes(src) == {"unsafe-downcast"}
+    assert _count(src) == 1
+
+
+def test_address_and_int_declarations_take_max_width():
+    # A name declared both `address` and `uint256` stays conservative at 256, so
+    # its narrowing cast is still flagged rather than suppressed by the address
+    # declaration. (#2671)
+    src = (
+        "contract C {\n"
+        "    function a(address v) external pure { uint160 x = uint160(v); }\n"
+        "    function b() external pure { uint256 v = 0; uint160 y = uint160(v); }\n"
+        "}\n"
+    )
+    assert "unsafe-downcast" in _shapes(src)
+
+
+def test_mapping_address_key_is_not_a_declaration():
+    # `mapping(address => uint256)` declares no address identifier, so an
+    # unrelated unresolved operand must keep flagging. (#2671)
+    src = (
+        "contract C {\n"
+        "    mapping(address => uint256) balances;\n"
+        "    function f() external { uint128 x = uint128(amount); }\n"
+        "}\n"
+    )
+    assert "unsafe-downcast" in _shapes(src)

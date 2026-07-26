@@ -10,6 +10,7 @@ CFGs and decompilations. Used when source is unavailable.
 from __future__ import annotations
 
 import json
+import os
 import re
 from pathlib import Path
 
@@ -69,40 +70,91 @@ def _extract_addresses(scope: dict) -> list[dict]:
                 })
 
     # scope.chains[].addresses pattern
-    for chain in scope.get("chains", []):
+    for chain in scope.get("chains") or []:
         _collect(chain.get("addresses", {}), chain.get("chainId", chain.get("id", 0)))
 
+    # The fallbacks are gated on what SURVIVES the final filter, not on the raw
+    # list: a placeholder chain entry (`addresses: {"vault": ""}` — the p0
+    # template ships `addresses: {}`, and partly-filled placeholders are common)
+    # appended an empty-address row, which suppressed both fallbacks and was then
+    # removed by the filter, leaving Phase 1.7.3 with nothing to analyse. (#3006)
+    def _kept() -> list[dict]:
+        return [r for r in results if r.get("address")]
+
     # scope.target.addresses fallback
-    if not results:
-        _collect(scope.get("target", {}).get("addresses", {}), 0)
+    if not _kept():
+        _collect((scope.get("target") or {}).get("addresses", {}), 0)
 
     # Flat addresses[] fallback
-    if not results:
+    if not _kept():
         _collect(scope.get("addresses", {}), 0)
 
-    return [r for r in results if r.get("address")]
+    return _kept()
 
 
-def _extract_proxy_pattern(fingerprint: dict) -> str:
-    """Pull proxy pattern from fingerprint.json (from Phase 1.3.3)."""
-    # Check abiFingerprints for proxyPattern
-    for abi_fp in fingerprint.get("abiFingerprints", []):
-        pattern = abi_fp.get("proxyPattern", "")
-        if pattern:
-            return pattern
-    return fingerprint.get("proxyPattern", "")
+def _extract_proxy_pattern(fingerprint: dict, address: str = "") -> str:
+    """The proxy pattern recorded for *address* (from Phase 1.3.3).
+
+    Per address, not global: the first non-empty `proxyPattern` found across ALL
+    `abiFingerprints` used to be stamped onto every address in cfg-labels.json,
+    so a reviewer reading the labelled CFG of a plain implementation contract was
+    told it is a UUPS proxy. With no *address* (the summary line) the first
+    pattern is still reported, since that is a whole-target statement. (#3024)
+    """
+    entries = [e for e in (fingerprint.get("abiFingerprints") or [])
+               if isinstance(e, dict)]
+    if not address:
+        for entry in entries:
+            if entry.get("proxyPattern"):
+                return str(entry["proxyPattern"])
+        return str(fingerprint.get("proxyPattern") or "")
+
+    own = [e for e in entries if _same_address(e.get("address"), address)]
+    for entry in own:
+        if entry.get("proxyPattern"):
+            return str(entry["proxyPattern"])
+    # A `proxyPattern` key PRESENT and empty is a positive "not a proxy" for
+    # this address; only when nothing is known about it does the target-wide
+    # value apply.
+    if any("proxyPattern" in e for e in own):
+        return ""
+    return str(fingerprint.get("proxyPattern") or "")
+
+
+def _same_address(candidate: object, address: str) -> bool:
+    """Case-insensitive address match.
+
+    `.get("address", "")` returns the default only when the KEY IS ABSENT, so a
+    present-but-null address returned None and `.lower()` raised — aborting the
+    phase during label enrichment, i.e. *after* minutes of ghidra work, with
+    visualizations.json never written. (#3009)
+
+    A blank candidate no longer matches everything: artefact-derived
+    `AbiFingerprint`s have no address (they carry `name` instead), and treating
+    that as a wildcard merged every artefact's selectors into every address's
+    label map and let one dependency artefact's `proxyPattern` become the whole
+    target's verdict. (#2757)
+    """
+    if not isinstance(candidate, str) or not candidate:
+        return False
+    return candidate.lower() == address.lower()
 
 
 def _extract_recovered_selectors(fingerprint: dict, address: str) -> dict[str, str]:
     """Pull selector→name mapping from fingerprint.json for labeling."""
     mapping: dict[str, str] = {}
-    for abi_fp in fingerprint.get("abiFingerprints", []):
-        if abi_fp.get("address", "").lower() == address.lower() or not abi_fp.get("address"):
-            for entry in abi_fp.get("recoveredABI", []):
-                sel = entry.get("selector", "")
-                name = entry.get("name", "")
-                if sel and name:
-                    mapping[sel] = name
+    for abi_fp in fingerprint.get("abiFingerprints") or []:
+        if not isinstance(abi_fp, dict) or not _same_address(
+            abi_fp.get("address"), address
+        ):
+            continue
+        for entry in abi_fp.get("recoveredABI") or []:
+            if not isinstance(entry, dict):
+                continue
+            sel = entry.get("selector", "")
+            name = entry.get("name", "")
+            if sel and name:
+                mapping[sel] = name
     return mapping
 
 
@@ -201,9 +253,16 @@ def run_ethersolve(
 #: Prefixes of ``analyzeHeadless`` progress-log lines. Ghidra prints its
 #: INFO/WARN analysis log to stdout even when ``EVMDecompile.py`` recovers no
 #: source, so these lines must never be mistaken for decompiled C. (#1823)
+#
+# `REPORT:` is matched WITHOUT a trailing `\b`: `:` is a non-word character, so
+# the boundary only held when the next character was a word one — and the normal
+# `REPORT: <text>` form has a space there. The line therefore survived, and
+# since it contains `;` and `:` it passed the C-like-token gate below, so
+# visualizations.json claimed a decompilation for an address where nothing was
+# decompiled. (#3012)
 _GHIDRA_LOG_RE = re.compile(
-    r"^\s*(?:INFO|WARN|WARNING|ERROR|DEBUG|TRACE|FATAL"
-    r"|analyzeHeadless|HEADLESS|REPORT:)\b"
+    r"^\s*(?:(?:INFO|WARN|WARNING|ERROR|DEBUG|TRACE|FATAL"
+    r"|analyzeHeadless|HEADLESS)\b|REPORT:)"
 )
 
 
@@ -344,7 +403,14 @@ def run_ethersplay_disasm(
             path=str(out_file.relative_to(output_dir)),
         )
 
-    if result.stdout.strip():
+    # Gate the stdout fallback on the exit code AND on the text actually looking
+    # like a disassembly, as the sibling runners do (`digraph` marker, log-line
+    # stripping). Accepting any stdout meant an `ethersplay: error: unrecognized
+    # arguments` usage message was written out and recorded as a
+    # `DecompilationEntry`, so Phase 1.7.3 reported a disassembly that is an
+    # error string — and p1.7.5 / the report then counted it as recovered
+    # bytecode coverage. (#3015)
+    if result.returncode == 0 and _looks_like_disassembly(result.stdout):
         out_file.parent.mkdir(parents=True, exist_ok=True)
         out_file.write_text(result.stdout)
         _log(f"ethersplay disassembly for {address} (stdout)")
@@ -355,14 +421,49 @@ def run_ethersplay_disasm(
             path=str(out_file.relative_to(output_dir)),
         )
 
-    _log(f"ethersplay produced no output for {address}")
+    if result.returncode != 0:
+        _log(f"ethersplay exited {result.returncode} for {address}")
+    else:
+        _log(f"ethersplay produced no output for {address}")
     return None
+
+
+#: EVM mnemonics that any real disassembly contains within its first lines.
+_DISASM_MARKERS = (
+    "PUSH", "JUMPDEST", "SSTORE", "SLOAD", "CALLDATALOAD", "MSTORE", "STOP",
+    "RETURN", "REVERT",
+)
+
+
+def _looks_like_disassembly(text: str) -> bool:
+    """True when *text* carries EVM mnemonics rather than usage/error prose."""
+    if not text or not text.strip():
+        return False
+    if re.search(r"(?im)^\s*(?:usage:|error:|traceback)", text):
+        return False
+    return any(marker in text for marker in _DISASM_MARKERS)
 
 
 # ── bytecode file helpers ───────────────────────────────────────────────────
 
+#: Never searched for bytecode: vendored deps and VCS metadata. Build output
+#: (`out/`, `artifacts/`) IS searched — that is where compiled bytecode lives.
+_SKIP_SEARCH_DIRS = frozenset({
+    "node_modules", "lib", "libs", ".git", "vendor",
+})
+
+
 def find_bytecode_file(repo: Path, address: str) -> Path | None:
-    """Try to locate a local bytecode file for the given address."""
+    """Try to locate a local bytecode file for the given address.
+
+    Deterministic and cheap. `list(repo.rglob(p))[0]` picked an arbitrary match —
+    `rglob` yields `os.scandir` order — so a repo holding both
+    `deployments/mainnet/0x…12345678.bin` and `test/fixtures/stub-12345678.bin`
+    produced the CFG of the real contract on one machine and of the test stub on
+    another, with nothing in the artifact saying which. The two rglobs also
+    walked the entire tree once per pattern per address. One sorted walk now
+    covers both suffixes and skips vendored/build directories. (#3018)
+    """
     candidates = [
         repo / "bytecode" / f"{address}.bin",
         repo / "bytecode" / f"{address}.hex",
@@ -372,12 +473,56 @@ def find_bytecode_file(repo: Path, address: str) -> Path | None:
     for c in candidates:
         if c.is_file():
             return c
-    # Search in common artifact directories
-    for pattern in (f"*{address[-8:]}*.bin", f"*{address[-8:]}*.hex"):
-        found = list(repo.rglob(pattern))
-        if found:
-            return found[0]
-    return None
+
+    suffix = address[-8:].lower()
+    matches: list[Path] = []
+    for path in repo.rglob("*"):
+        if path.suffix.lower() not in (".bin", ".hex") or not path.is_file():
+            continue
+        rel = path.relative_to(repo)
+        if any(part in _SKIP_SEARCH_DIRS for part in rel.parts[:-1]):
+            continue
+        if suffix in path.name.lower():
+            matches.append(path)
+    return sorted(matches)[0] if matches else None
+
+
+def fetch_bytecode(
+    address: str, chain_id: int, dest: Path, *, skip_tools: bool = False,
+) -> Path | None:
+    """Fetch runtime bytecode for *address* via ``cast code``, or ``None``.
+
+    Every tool this module drives — ``evm-cfg-builder``, ``ethersolve -r``,
+    ``analyzeHeadless -import``, ``ethersplay`` — takes a FILE path, but with no
+    local `.bin`/`.hex` the module handed them the bare 42-char address. Ghidra
+    reported "import file does not exist", exited non-zero, and the empty result
+    was logged as "produced no CFG" rather than as an input error — so every
+    bytecode-only target, exactly the case this phase exists for, yielded an
+    empty Phase 1.7.3. The sibling p1 modules already fetch this way. (#2761)
+    """
+    if skip_tools or not which("cast"):
+        return None
+    rpc = _rpc_url(chain_id)
+    cmd = ["cast", "code", address]
+    if rpc:
+        cmd += ["--rpc-url", rpc]
+    result = run(cmd, cwd=dest.parent if dest.parent.is_dir() else Path.cwd(),
+                 timeout=60)
+    code = (result.stdout or "").strip()
+    if result.returncode != 0 or not code.startswith("0x") or len(code) <= 2:
+        return None
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(code)
+    return dest
+
+
+def _rpc_url(chain_id: int) -> str:
+    """An RPC URL for *chain_id* from the environment, or ``""``."""
+    for var in (f"AUDIT_CORE_RPC_{chain_id}", "AUDIT_CORE_RPC_URL", "ETH_RPC_URL"):
+        url = os.environ.get(var, "").strip()
+        if url:
+            return url
+    return ""
 
 
 # ── labeling ─────────────────────────────────────────────────────────────────
@@ -421,6 +566,7 @@ def run_bytecode_arch_viz(
     proxy_pattern = _extract_proxy_pattern(fingerprint)
 
     _log(f"addresses: {len(addresses)}, proxy pattern: {proxy_pattern or '(none)'}")
+    notes: list[str] = []
 
     viz_dir = output_dir / "visualizations" if output_dir else repo / "visualizations"
     viz_dir.mkdir(parents=True, exist_ok=True)
@@ -440,61 +586,106 @@ def run_bytecode_arch_viz(
                 _log(f"skipping malformed address: {addr!r}")
                 continue
 
+            chain_id = int(addr_info.get("chainId") or 0)
+            # Per-(address, chain) artifact key: keying on the address alone made
+            # the same contract on two chains — an ordinary CREATE2 deploy —
+            # overwrite its own outputs while still emitting two entries, so a
+            # reviewer comparing mainnet and Optimism CFGs to spot a
+            # chain-specific divergence saw the same graph twice. (#3021)
+            slot = f"{addr}-chain{chain_id}" if chain_id else addr
+
             bytecode_file = find_bytecode_file(repo, addr)
 
             if bytecode_file:
                 _log(f"found local bytecode for {addr}: {bytecode_file}")
             else:
-                _log(f"no local bytecode for {addr}, tools will use address")
+                bytecode_file = fetch_bytecode(
+                    addr, chain_id, viz_dir / "bytecode" / f"{slot}.hex",
+                )
+                if bytecode_file:
+                    _log(f"fetched bytecode for {addr} (chain {chain_id})")
+                else:
+                    # Every tool below takes a FILE; handing them a bare address
+                    # is an input error, not an empty result. (#2761)
+                    msg = (f"no bytecode for {addr}: no local .bin/.hex and "
+                           f"`cast code` unavailable or returned none — the "
+                           f"tools take a file, so this address was skipped")
+                    _log(msg)
+                    notes.append(msg)
+                    continue
 
             # CFG extraction
-            entry = run_evm_cfg_builder(repo, viz_dir, addr, bytecode_file)
+            entry = run_evm_cfg_builder(repo, viz_dir, slot, bytecode_file)
             if entry:
                 cfgs.append(entry)
 
-            entry = run_ethersolve(repo, viz_dir, addr, bytecode_file)
+            entry = run_ethersolve(repo, viz_dir, slot, bytecode_file)
             if entry:
                 cfgs.append(entry)
 
             # Decompilation / advanced analysis
             cfg_e, decomp_e = run_ghidra_evm(
-                repo, viz_dir, addr, bytecode_file,
+                repo, viz_dir, slot, bytecode_file,
             )
             if cfg_e:
                 cfgs.append(cfg_e)
             if decomp_e:
                 decompilations.append(decomp_e)
 
-            disasm_entry = run_ethersplay_disasm(repo, viz_dir, addr, bytecode_file)
+            disasm_entry = run_ethersplay_disasm(repo, viz_dir, slot, bytecode_file)
             if disasm_entry:
                 decompilations.append(disasm_entry)
 
             # Enrichment: recovered selector→name mapping + proxy pattern, so the
-            # raw CFGs above can be read with meaningful labels. (#1823)
+            # raw CFGs above can be read with meaningful labels. (#1823) The
+            # pattern is looked up PER ADDRESS — a global one told the reader
+            # that a plain implementation contract is a UUPS proxy. (#3024)
             selectors = _extract_recovered_selectors(fingerprint, addr)
-            if selectors or proxy_pattern:
-                label_index[addr] = {
-                    "proxyPattern": proxy_pattern,
+            addr_proxy = _extract_proxy_pattern(fingerprint, addr)
+            if selectors or addr_proxy:
+                label_index[slot] = {
+                    "address": addr,
+                    "chainId": chain_id,
+                    "proxyPattern": addr_proxy,
                     "selectors": selectors,
                 }
     elif skip_tools:
         _log("skip-tools: all external tools skipped")
+        notes.append("skip-tools: no bytecode tool ran — cfgs/decompilations "
+                     "are UNKNOWN, not empty")
     else:
         _log("no addresses to analyse")
+        notes.append("no on-chain addresses in scope.json — nothing to analyse")
 
     labels_file = _write_cfg_labels(viz_dir, label_index)
     if labels_file:
         _log(f"wrote CFG labels for {len(label_index)} address(es): {labels_file.name}")
 
-    # Build result, preserving existing viz fields
+    # Build result, preserving existing viz fields. `flattenedFiles` and `dfgs`
+    # were silently dropped from the preservation loop despite the docstring's
+    # "Other Visualizations fields are preserved", and `cfgs`/`decompilations`
+    # were replaced with the (usually empty) fresh result and written back to the
+    # same path — so a re-run with the four binaries absent, or the `--skip-tools`
+    # the p1 lead uses routinely, wiped everything a previous run produced. The
+    # emptiness also carried no reason, so a consumer could not tell "no tools"
+    # from "nothing found" — the "empty ≠ clean" guarantee. (#3028)
     result = Visualizations(cfgs=cfgs, decompilations=decompilations)
 
     if existing_viz:
         for key in ("callGraphs", "inheritanceGraphs", "sequenceDiagrams",
-                     "storageMaps", "notes"):
+                    "storageMaps", "flattenedFiles", "dfgs"):
             val = existing_viz.get(key)
             if val is not None:
                 setattr(result, key, val)
+        # Never trade populated cfgs/decompilations for an empty fresh run.
+        for key in ("cfgs", "decompilations"):
+            if not getattr(result, key) and existing_viz.get(key):
+                setattr(result, key, existing_viz[key])
+                notes.append(f"{key} carried forward from the previous run "
+                             f"(this run produced none)")
+
+    prior_notes = (existing_viz or {}).get("notes") or ""
+    result.notes = "; ".join(x for x in [prior_notes, *notes] if x)
 
     # Raw summary
     labelled_selectors = sum(len(v["selectors"]) for v in label_index.values())

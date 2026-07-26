@@ -429,7 +429,12 @@ class TestProxyPatternDetection:
         assert result == "diamond"
 
     def test_beacon_proxy(self):
-        sels = ["5c60da1b"]  # just implementation()
+        # #2753: this used to assert that implementation() *alone* means
+        # "beacon" — the old `len(proxy_overlap) <= 1` rule, which fired on
+        # every factory with a public `implementation` variable. A beacon now
+        # needs a beacon-specific signal: the UpgradeableBeacon triple
+        # {implementation(), upgradeTo(address), owner()}.
+        sels = ["5c60da1b", "3659cfe6", "8da5cb5b"]
         result = detect_proxy_pattern(sels)
         assert result == "beacon"
 
@@ -687,11 +692,13 @@ def test_run_with_proxy_artifact(tmp_path):
         tmp_path, scope={}, fingerprint={}, environment={}, skip_tools=True
     )
     assert len(afs) >= 1
-    # Proxy pattern detection uses selector text, which is the signature string
-    # from abi_to_entries (e.g. "implementation()")
-    # The detect_proxy_pattern works with hex selectors, so proxy won't be
-    # detected from ABI signatures alone — proxyPattern defaults to "none"
-    assert afs[0].proxyPattern in ("transparent", "none")
+    # `in ("transparent", "none")` passed both when detection worked and when it
+    # was completely broken — including the exact #911 regression this file
+    # guards (abi_to_entries no longer deriving real 4-byte selectors), which
+    # reverts the verdict to "none". The stale comment claiming "proxy won't be
+    # detected from ABI signatures alone" described that broken behaviour.
+    # Detection is deterministic here, so pin the verdict. (#3234)
+    assert afs[0].proxyPattern == "transparent"
 
 
 def test_run_with_selector_fingerprints(tmp_path):
@@ -1070,3 +1077,639 @@ def test_dead_code_removed():
     # unsafe argv) were deleted.
     assert not hasattr(abi_mod, "_selector_from_signature")
     assert not hasattr(abi_mod, "_extract_abi_solc")
+
+
+# ── #2746: build-info JSONs are never read whole ──────────────────────────
+
+
+class TestBuildInfoNotRead:
+    def test_foundry_skips_build_info(self, tmp_path):
+        # A solc build-info JSON is the whole standard-json input+output for the
+        # source tree — routinely tens to hundreds of MB — and has no top-level
+        # "abi" key, yet both finders returned it and the reader loaded it whole
+        # just to return []. (#2746)
+        _make_foundry_artifact(tmp_path, "Vault", SAMPLE_ABI)
+        bi = tmp_path / "out" / "build-info"
+        bi.mkdir(parents=True)
+        (bi / "7f3a.json").write_text(json.dumps({"input": {}, "output": {}}))
+        arts = _find_foundry_artifacts(tmp_path)
+        assert [p.name for p in arts] == ["Vault.json"]
+
+    def test_hardhat_skips_build_info(self, tmp_path):
+        # Hardhat with paths.sources != "contracts" makes the finder fall back
+        # to repo/artifacts, which is exactly where build-info/ lives. (#2746)
+        src = tmp_path / "artifacts" / "src" / "Vault.sol"
+        src.mkdir(parents=True)
+        (src / "Vault.json").write_text(json.dumps({"abi": SAMPLE_ABI}))
+        bi = tmp_path / "artifacts" / "build-info"
+        bi.mkdir(parents=True)
+        (bi / "abc.json").write_text(json.dumps({"input": {}, "output": {}}))
+        arts = _find_hardhat_artifacts(tmp_path)
+        assert [p.name for p in arts] == ["Vault.json"]
+
+    def test_oversized_artifact_not_read(self, tmp_path):
+        # Guard the readers too: a build-info-sized file reached by any other
+        # path must not be materialised in memory. (#2746)
+        art = tmp_path / "huge.json"
+        art.write_text(json.dumps({"abi": SAMPLE_ABI}))
+        assert extract_abi_from_foundry_artifact(art) != []
+        with open(art, "a") as fh:
+            fh.write(" " * (abi_mod._MAX_ARTIFACT_BYTES + 1))
+        assert extract_abi_from_foundry_artifact(art) == []
+        assert extract_abi_from_hardhat_artifact(art) == []
+
+    def test_size_cap_on_missing_file_degrades(self, tmp_path):
+        # An unstattable path must degrade through the reader's own except,
+        # never raise out of the size check. (#2746)
+        assert abi_mod._artifact_exceeds_size_cap(tmp_path / "gone.json") is False
+        assert extract_abi_from_foundry_artifact(tmp_path / "gone.json") == []
+
+
+# ── #2995: "debug" in a contract name is not a debug sidecar ──────────────
+
+
+class TestDebugNamedArtifacts:
+    def test_foundry_keeps_debug_named_contract(self, tmp_path):
+        # A target shipping src/DebugToken.sol was silently dropped by the
+        # `"debug" in p.name.lower()` clause: no AbiFingerprint, no selectors
+        # for proxy detection, no log line, no skippedReason. (#2995)
+        _make_foundry_artifact(tmp_path, "DebugToken", SAMPLE_ABI)
+        arts = _find_foundry_artifacts(tmp_path)
+        assert [p.name for p in arts] == ["DebugToken.json"]
+
+    def test_hardhat_keeps_debug_named_contract(self, tmp_path):
+        # Same defect in the Hardhat finder. (#2995)
+        _make_hardhat_artifact(tmp_path, "Debugger", SAMPLE_ABI)
+        arts = _find_hardhat_artifacts(tmp_path)
+        assert [p.name for p in arts] == ["Debugger.json"]
+
+    def test_dbg_sidecar_still_dropped(self, tmp_path):
+        # `.dbg.json` is the real Hardhat sidecar convention and stays out —
+        # even for a contract whose name contains "Debug". (#2995)
+        out = tmp_path / "out" / "DebugToken.sol"
+        out.mkdir(parents=True)
+        (out / "DebugToken.json").write_text(json.dumps({"abi": SAMPLE_ABI}))
+        (out / "DebugToken.dbg.json").write_text("{}")
+        arts = _find_foundry_artifacts(tmp_path)
+        assert [p.name for p in arts] == ["DebugToken.json"]
+
+
+# ── #2747: tuple/struct params in a resolved selector signature ───────────
+
+
+class TestSelectorSignatureTupleParams:
+    def test_diamond_cut_struct_param_not_shredded(self):
+        # The old r"\(([^)]*)\)" stopped at the first inner ")", turning
+        # diamondCut((address,uint8,bytes4[])[],address,bytes) into the bogus
+        # types ["(address", "uint8", "bytes4[]"] and silently dropping
+        # ",address,bytes" — which then reaches p5 as an uncompilable handler
+        # signature. (#2747)
+        sfs = [
+            {
+                "detectedSelectors": [
+                    {
+                        "selector": "1f931c1c",
+                        "signatures": [
+                            "diamondCut((address,uint8,bytes4[])[],"
+                            "address,bytes)"
+                        ],
+                        "source": "offline",
+                    }
+                ]
+            }
+        ]
+        entry = selectors_to_abi_entries(sfs)[0]
+        assert entry.name == "diamondCut"
+        assert [i["type"] for i in entry.inputs] == [
+            "(address,uint8,bytes4[])[]",
+            "address",
+            "bytes",
+        ]
+
+    def test_nested_tuple_param_kept_whole(self):
+        # Nested components must not split either. (#2747)
+        sfs = [
+            {
+                "detectedSelectors": [
+                    {
+                        "selector": "deadbeef",
+                        "signatures": ["fill(((address,uint256),bytes32),uint8)"],
+                    }
+                ]
+            }
+        ]
+        entry = selectors_to_abi_entries(sfs)[0]
+        assert [i["type"] for i in entry.inputs] == [
+            "((address,uint256),bytes32)",
+            "uint8",
+        ]
+
+    def test_flat_signature_unchanged(self):
+        # The common flat case keeps behaving exactly as before. (#2747)
+        sfs = [
+            {
+                "detectedSelectors": [
+                    {
+                        "selector": "a9059cbb",
+                        "signatures": ["transfer(address,uint256)"],
+                    }
+                ]
+            }
+        ]
+        entry = selectors_to_abi_entries(sfs)[0]
+        assert entry.name == "transfer"
+        assert [i["type"] for i in entry.inputs] == ["address", "uint256"]
+
+    def test_no_arg_signature_has_no_inputs(self):
+        sfs = [
+            {
+                "detectedSelectors": [
+                    {"selector": "5c60da1b", "signatures": ["implementation()"]}
+                ]
+            }
+        ]
+        assert selectors_to_abi_entries(sfs)[0].inputs == []
+
+    def test_malformed_signature_degrades(self):
+        # The index-based parse replacing the regex must still degrade an
+        # unbalanced signature to "no inputs" rather than raise or slice
+        # backwards. (#2747)
+        sfs = [
+            {
+                "detectedSelectors": [
+                    {"selector": "00000000", "signatures": ["broken(address"]}
+                ]
+            }
+        ]
+        entry = selectors_to_abi_entries(sfs)[0]
+        assert entry.inputs == []
+
+
+# ── #2751: unsanitised scope labels in raw-output filenames ───────────────
+
+
+class TestRawOutputLabelSlug:
+    def test_slash_in_address_label_does_not_crash(self, tmp_path):
+        # A forge fully-qualified label ("src/Vault.sol:Vault") is the natural
+        # form of a scope.chains[].addresses key; interpolated straight into the
+        # save_raw filename it aimed the write at a non-existent directory and
+        # FileNotFoundError killed the entire ABI-fingerprinting phase. (#2751)
+        scope = {
+            "chains": [
+                {"chainId": 1, "addresses": {"src/Vault.sol:Vault": "0xAAA"}}
+            ]
+        }
+        fingerprint = {
+            "selectorFingerprints": [
+                {
+                    "address": "0xAAA",
+                    "detectedSelectors": [
+                        {
+                            "selector": "a9059cbb",
+                            "signatures": ["transfer(address,uint256)"],
+                        }
+                    ],
+                }
+            ]
+        }
+        out = tmp_path / "output"
+        afs = run_abi_fingerprint(
+            tmp_path,
+            scope=scope,
+            fingerprint=fingerprint,
+            environment={},
+            output_dir=out,
+            skip_tools=True,
+        )
+        assert [a.address for a in afs] == ["0xAAA"]
+        written = [p.name for p in (out / "raw").glob("*.txt")]
+        assert written == ["abi-src-vault-sol-vault.txt"]
+
+    def test_traversal_label_cannot_escape_output_dir(self, tmp_path):
+        # "x/../../pwned" additionally wrote outside output_dir wherever the
+        # intermediate directories happened to exist. (#2751)
+        scope = {
+            "chains": [{"chainId": 1, "addresses": {"../../pwned": "0xAAA"}}]
+        }
+        fingerprint = {
+            "selectorFingerprints": [
+                {
+                    "address": "0xAAA",
+                    "detectedSelectors": [{"selector": "a9059cbb"}],
+                }
+            ]
+        }
+        out = tmp_path / "a" / "b" / "output"
+        run_abi_fingerprint(
+            tmp_path,
+            scope=scope,
+            fingerprint=fingerprint,
+            environment={},
+            output_dir=out,
+            skip_tools=True,
+        )
+        assert not (tmp_path / "pwned.txt").exists()
+        assert [p.name for p in (out / "raw").glob("*.txt")] == ["abi-pwned.txt"]
+
+    def test_slug_collapses_path_separators(self):
+        assert abi_mod._slug("src/Vault.sol:Vault") == "src-vault-sol-vault"
+        assert abi_mod._slug("Vault/Impl") == "vault-impl"
+        assert abi_mod._slug("///") == ""
+
+
+# ── #2753: beacon detection needs a beacon-specific signal ────────────────
+
+
+class TestBeaconDetection:
+    def test_plain_factory_getter_is_not_a_beacon(self):
+        # `contract Factory { address public implementation; ... }` yields
+        # selectors ['5c60da1b', ...] and was declared a beacon proxy, which
+        # bytecode_arch_viz then propagated as the whole target's upgrade
+        # model. A lone getter is not evidence — withhold the verdict. (#2753)
+        assert detect_proxy_pattern(["5c60da1b", "64f2d4b9"]) == "none"
+        assert detect_proxy_pattern(["5c60da1b"]) == "none"
+
+    def test_upgradeable_beacon_detected(self):
+        # The canonical OpenZeppelin UpgradeableBeacon — implementation() +
+        # upgradeTo(address) + owner() — used to report "none" because
+        # `len(proxy_overlap) <= 1` was false. (#2753)
+        sels = ["5c60da1b", "3659cfe6", "8da5cb5b"]
+        assert detect_proxy_pattern(sels) == "beacon"
+
+    def test_erc1967_beacon_slot_in_bytecode_detected(self):
+        # A BeaconProxy carries the ERC-1967 beacon slot as a PUSH32 constant —
+        # the one hard on-chain beacon signal. (#2753)
+        code = "0x7f" + abi_mod._ERC1967_BEACON_SLOT + "5460"
+        assert detect_proxy_pattern([], code) == "beacon"
+
+    def test_transparent_proxy_not_relabelled_beacon(self):
+        # admin() present → transparent, not beacon, even with the triple.
+        sels = list(_PROXY_SELECTORS.keys()) + ["8da5cb5b"]
+        assert detect_proxy_pattern(sels) == "transparent"
+
+    def test_uups_not_relabelled_beacon(self):
+        # proxiableUUID present → UUPS, not beacon. (#2753)
+        sels = ["5c60da1b", "3659cfe6", "8da5cb5b", "52d1902d"]
+        assert detect_proxy_pattern(sels) == "uups"
+
+
+# ── #2992: anonymous events emit no topic0 ────────────────────────────────
+
+
+class TestAnonymousEventTopic0:
+    def test_anonymous_event_has_no_topic0(self):
+        # An anonymous event's first log topic is its first indexed argument,
+        # not keccak256(signature) — recording the hash fabricates a value that
+        # p10 monitors and p6 log assertions can never match. (#2992)
+        abi = [
+            {
+                "type": "event",
+                "name": "Secret",
+                "anonymous": True,
+                "inputs": [{"name": "a", "type": "address"}],
+            }
+        ]
+        entry = abi_to_entries(abi, "foundry-artifact")[0]
+        assert entry.name == "Secret"
+        assert entry.topic0 == ""
+
+    def test_non_anonymous_event_keeps_topic0(self):
+        abi = [
+            {
+                "type": "event",
+                "name": "Secret",
+                "anonymous": False,
+                "inputs": [{"name": "a", "type": "address"}],
+            }
+        ]
+        entry = abi_to_entries(abi, "foundry-artifact")[0]
+        assert entry.topic0 == keccak256(b"Secret(address)").hex()
+
+
+# ── #2998: cast "0x" means no code at this address ────────────────────────
+
+
+class TestCodelessAddress:
+    def test_fetch_bytecode_returns_empty_for_0x(self, tmp_path, monkeypatch):
+        # `cast code` on an EOA / undeployed address exits 0 with stdout "0x\n";
+        # returning that truthy string sent the phase down the bytecode
+        # branch. (#2998)
+        import subprocess
+
+        def fake_run(cmd, **kwargs):
+            return subprocess.CompletedProcess(cmd, 0, stdout="0x\n", stderr="")
+
+        monkeypatch.setattr(abi_mod, "run", fake_run)
+        assert abi_mod._fetch_bytecode_cast("0xEOA", "http://rpc", tmp_path) == ""
+
+    def test_fetch_bytecode_returns_real_code(self, tmp_path, monkeypatch):
+        import subprocess
+
+        def fake_run(cmd, **kwargs):
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout="0x6080604052\n", stderr=""
+            )
+
+        monkeypatch.setattr(abi_mod, "run", fake_run)
+        code = abi_mod._fetch_bytecode_cast("0xC0DE", "http://rpc", tmp_path)
+        assert code == "0x6080604052"
+
+    def test_codeless_address_skips_bytecode_sublayers(self, tmp_path, monkeypatch):
+        # No evmole/heimdall run and no bytecode-analysis-*.txt claiming an
+        # all-false analysis for an address that simply has no code. (#2998)
+        import subprocess
+
+        calls: list[str] = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append(cmd[0])
+            if cmd[0] == "cast":
+                return subprocess.CompletedProcess(cmd, 0, stdout="0x\n", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        monkeypatch.setattr(abi_mod, "run", fake_run)
+        monkeypatch.setattr(abi_mod, "which", lambda tool: True)
+
+        scope = {
+            "chains": [
+                {
+                    "chainId": 1,
+                    "rpcUrl": "http://rpc",
+                    "addresses": {"owner": "0xEOA"},
+                }
+            ]
+        }
+        out = tmp_path / "output"
+        run_abi_fingerprint(
+            tmp_path,
+            scope=scope,
+            fingerprint={},
+            environment={},
+            output_dir=out,
+            skip_tools=False,
+        )
+        assert calls == ["cast"]
+        assert not (out / "raw" / "bytecode-analysis-owner.txt").exists()
+
+
+# ── #3000: merge must not delete keyless / same-named entries ─────────────
+
+
+class TestMergeKeylessEntries:
+    def test_fallback_survives_merge(self):
+        # abi_to_entries leaves selector and name empty for fallback/receive, so
+        # the dict-only result dropped them entirely — the presence of a payable
+        # fallback vanished from recoveredABI. (#3000)
+        existing = [
+            AbiEntry(name="", selector="", type="fallback", source="heimdall")
+        ]
+        result = _merge_entries(existing, [])
+        assert [e.type for e in result] == ["fallback"]
+
+    def test_receive_from_new_survives_merge(self):
+        result = _merge_entries(
+            [AbiEntry(selector="a9059cbb", type="function", source="offline")],
+            [AbiEntry(type="receive", mutability="payable", source="heimdall")],
+        )
+        types = sorted(e.type for e in result)
+        assert types == ["function", "receive"]
+
+    def test_function_and_event_of_same_name_do_not_collide(self):
+        # Both key on the bare name "Transfer" under the old scheme, so only
+        # one survived. (#3000)
+        fn = AbiEntry(name="Transfer", type="function", source="evmole")
+        ev = AbiEntry(
+            name="Transfer", topic0="ddf252ad", type="event", source="heimdall"
+        )
+        result = _merge_entries([fn], [ev])
+        assert sorted(e.type for e in result) == ["event", "function"]
+
+    def test_keyless_entries_are_not_deduped_away(self):
+        # Two entries with no type, no selector and no name are both kept
+        # rather than silently collapsed. (#3000)
+        result = _merge_entries(
+            [AbiEntry(source="heimdall")], [AbiEntry(source="evmole")]
+        )
+        assert len(result) == 2
+
+
+# ── #3003: _primary_source tie-break is stable ────────────────────────────
+
+
+class TestPrimarySourceDeterminism:
+    def test_equal_priority_tie_is_stable(self):
+        # {"evmole", "heimdall"} are both priority 3; the old set scan returned
+        # whichever came first in iteration order, so af.source flipped between
+        # runs for byte-identical input and churned the committed artifact.
+        # (#3003)
+        entries = [AbiEntry(source="evmole"), AbiEntry(source="heimdall")]
+        first = _primary_source(entries)
+        assert first == _primary_source(list(reversed(entries)))
+        assert first in ("evmole", "heimdall")
+
+    def test_tie_independent_of_hash_seed(self):
+        # Same value under a different string-hash seed. (#3003)
+        import subprocess
+        import sys
+
+        script = (
+            "from audit_core.models import AbiEntry;"
+            "from audit_core.phases.p1_fingerprinting.abi_fingerprint "
+            "import _primary_source;"
+            "print(_primary_source([AbiEntry(source='evmole'),"
+            "AbiEntry(source='heimdall'),AbiEntry(source='offline')]))"
+        )
+        seen = set()
+        for seed in ("0", "1", "2", "3"):
+            proc = subprocess.run(
+                [sys.executable, "-c", script],
+                capture_output=True,
+                text=True,
+                env={"PYTHONHASHSEED": seed, "PATH": "/usr/bin:/bin"},
+            )
+            seen.add(proc.stdout.strip())
+        assert len(seen) == 1, seen
+
+    def test_priority_still_wins_over_name(self):
+        entries = [AbiEntry(source="selector-only"), AbiEntry(source="evmole")]
+        assert _primary_source(entries) == "evmole"
+
+
+def test_artefact_fingerprints_carry_the_contract_name(tmp_path) -> None:
+    # Artefact-derived fingerprints had only an empty `address`, which every
+    # consumer read as a wildcard: their selectors merged into the label map of
+    # every address, one dependency artefact's proxyPattern became the whole
+    # target's verdict, and p5's handler generator resolved every contract to
+    # "Unknown" — emitting Handler_Unknown.t.sol, Handler_Unknown_2.t.sol, …
+    # for the whole repo. (#2757)
+    import json as _json
+
+    from audit_core.models import AbiFingerprint
+    from audit_core.phases.p1_fingerprinting.abi_fingerprint import (
+        _artifact_contract_name,
+    )
+
+    assert "name" in {f.name for f in __import__("dataclasses").fields(AbiFingerprint)}
+
+    hardhat = tmp_path / "Vault.json"
+    hardhat.write_text(_json.dumps({"contractName": "Vault", "abi": []}))
+    assert _artifact_contract_name(hardhat) == "Vault"
+
+    foundry = tmp_path / "Router.json"
+    foundry.write_text(_json.dumps({"abi": [], "metadata": {"settings": {
+        "compilationTarget": {"src/Router.sol": "Router"}}}}))
+    assert _artifact_contract_name(foundry) == "Router"
+
+    # no declared name → the file stem, never blank
+    bare = tmp_path / "Thing.json"
+    bare.write_text(_json.dumps({"abi": []}))
+    assert _artifact_contract_name(bare) == "Thing"
+    assert _artifact_contract_name(tmp_path / "missing.json") == "missing"
+
+
+# ── #3220: the runtime is disassembled once per address, not twice ─────────
+
+
+#: PUSH1 0x00; GAS; DELEGATECALL; STOP — a real 0xf4 opcode, so the
+#: delegatecall fallback in detect_proxy_pattern fires.
+DELEGATECALL_BYTECODE = "60005af400"
+
+
+def _counting_disassemble(monkeypatch) -> list[str]:
+    """Patch structural_fingerprint.disassemble to record every pass. (#3220)"""
+    from audit_core.phases.p1_fingerprinting import structural_fingerprint as sf_mod
+
+    calls: list[str] = []
+    real = sf_mod.disassemble
+
+    def counting(bytecode_hex):
+        calls.append(bytecode_hex)
+        return real(bytecode_hex)
+
+    monkeypatch.setattr(sf_mod, "disassemble", counting)
+    return calls
+
+
+def test_detect_proxy_pattern_reuses_precomputed_bytecode_info(monkeypatch):
+    # detect_proxy_pattern re-disassembled the runtime just to read the one
+    # delegatecall flag the caller had already computed. For a 24 KB contract
+    # matching no proxy selector table — the common case, which is exactly what
+    # reaches the fallback — that walked ~24 000 bytes and materialised ~20 000
+    # instruction tuples a second time for an identical result. (#3220)
+    info = infer_mutability_from_bytecode(DELEGATECALL_BYTECODE)
+    assert info["hasDelegatecall"]
+
+    calls = _counting_disassemble(monkeypatch)
+    assert detect_proxy_pattern(
+        ["5c60da1b"], DELEGATECALL_BYTECODE, info
+    ) == "transparent"
+    assert calls == []
+
+
+def test_detect_proxy_pattern_without_info_still_disassembles(monkeypatch):
+    # A falsy mapping means "not precomputed", never "no delegatecall": an empty
+    # dict must not silently suppress the fallback and downgrade a real proxy to
+    # "none". Omitting the argument keeps the original behaviour. (#3220)
+    assert detect_proxy_pattern(
+        ["5c60da1b"], DELEGATECALL_BYTECODE
+    ) == "transparent"
+    assert detect_proxy_pattern(
+        ["5c60da1b"], DELEGATECALL_BYTECODE, {}
+    ) == "transparent"
+
+    calls = _counting_disassemble(monkeypatch)
+    detect_proxy_pattern(["5c60da1b"], DELEGATECALL_BYTECODE, {})
+    assert len(calls) == 1
+
+
+def test_run_disassembles_each_address_once(tmp_path, monkeypatch):
+    # run_abi_fingerprint computed infer_mutability_from_bytecode for its
+    # mutability summary and then handed the same string to detect_proxy_pattern,
+    # which disassembled it again — 2N full pure-Python passes for N on-chain
+    # addresses in scope. (#3220)
+    calls = _counting_disassemble(monkeypatch)
+    monkeypatch.setattr(abi_mod, "which", lambda tool: tool == "cast")
+    monkeypatch.setattr(
+        abi_mod,
+        "_fetch_bytecode_cast",
+        lambda address, rpc_url, repo: DELEGATECALL_BYTECODE,
+    )
+
+    scope = {
+        "chains": [
+            {
+                "chainId": 1,
+                "rpcUrl": "https://rpc.example",
+                "addresses": {"vault": "0xABC"},
+            }
+        ]
+    }
+    fingerprint = {
+        "selectorFingerprints": [
+            {
+                "address": "0xABC",
+                "detectedSelectors": [
+                    {"selector": "5c60da1b", "signatures": ["implementation()"]}
+                ],
+            }
+        ]
+    }
+    afs = run_abi_fingerprint(
+        tmp_path,
+        scope=scope,
+        fingerprint=fingerprint,
+        environment={},
+        skip_tools=False,
+    )
+    # The verdict is unchanged — only the number of passes is.
+    assert afs[0].proxyPattern == "transparent"
+    assert calls == [DELEGATECALL_BYTECODE]
+
+
+# ── #3222: header and source table describe only implemented sub-layers ────
+
+
+def test_module_docstring_lists_only_implemented_sublayers():
+    # The header advertised four sub-layers, including "Calldata/revert decoders
+    # (cast 4byte-decode)" and solc source extraction. No code path in the module
+    # produces either, so an operator reading the header — or a checklist derived
+    # from it — could close Phase 1 believing revert data had been decoded and
+    # solc ABIs extracted, without running an equivalent step. (#3222)
+    import re as _re
+
+    doc = abi_mod.__doc__ or ""
+    numbered = [
+        ln.strip() for ln in doc.splitlines() if _re.match(r"^\s*\d+\.\s", ln)
+    ]
+    assert len(numbered) == 3
+    listed = " ".join(numbered)
+    assert "4byte-decode" not in listed
+    assert "solc" not in listed
+
+
+def test_source_priority_table_has_no_unreachable_rows():
+    # "solc": 5, "etherscan": 4 and "cast-4byte-decode": 2 sat in the priority
+    # table, and solc/etherscan in _score_confidence's `authoritative` set, yet
+    # nothing in this module ever emits those sources — dead rows that read as
+    # implemented capability. (#3222)
+    assert "solc" not in abi_mod._SOURCE_PRIORITY
+    assert "etherscan" not in abi_mod._SOURCE_PRIORITY
+    assert "cast-4byte-decode" not in abi_mod._SOURCE_PRIORITY
+    # No source the phase cannot produce may earn a "high" confidence.
+    assert _score_confidence([AbiEntry(source="solc")]) == "low"
+    assert _score_confidence([AbiEntry(source="etherscan")]) == "low"
+
+
+def test_reachable_sources_keep_their_ranking():
+    # Dropping the dead rows must not reorder the sources the module really
+    # produces — the surviving levels keep their original numbering. (#3222)
+    assert _primary_source(
+        [AbiEntry(source="selector-only"), AbiEntry(source="foundry-artifact")]
+    ) == "foundry-artifact"
+    assert _primary_source(
+        [AbiEntry(source="offline"), AbiEntry(source="evmole")]
+    ) == "evmole"
+    assert _score_confidence([AbiEntry(source="foundry-artifact")]) == "high"
+    assert _score_confidence([AbiEntry(source="hardhat-artifact")]) == "high"
+    assert _score_confidence([AbiEntry(source="heimdall")]) == "medium"
+    assert _score_confidence([AbiEntry(source="selector-only")]) == "low"

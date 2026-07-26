@@ -1434,3 +1434,323 @@ contract Bridge {
             "cross-chain-relay-risk",
         }
         assert len(graph_cats) > 0
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  Regression — bodyless declarations, auth idioms, setter naming,
+#  call-site matching, inspector surface, candidate function names
+# ═══════════════════════════════════════════════════════════════════════
+
+
+class TestBodylessReceiveDeclarations:
+    def test_vendored_interface_yields_no_receive_findings(
+        self, tmp_path: Path,
+    ) -> None:
+        # A repo vendoring its own `src/interfaces/IMessageRecipient.sol` earned
+        # 2 criticals + 2 highs (missing-nonce / missing-peer /
+        # unguarded-receive / missing-eid) off a bodyless declaration, which can
+        # hold no peer check, no nonce consume and no auth modifier at all —
+        # four guaranteed false positives per interface header. (#2488)
+        p = tmp_path / "src" / "interfaces" / "IMessageRecipient.sol"
+        p.parent.mkdir(parents=True)
+        p.write_text(
+            "// SPDX-License-Identifier: MIT\n"
+            "pragma solidity ^0.8.0;\n"
+            "interface IMessageRecipient {\n"
+            "    function onMessageReceived(\n"
+            "        uint32 _origin,\n"
+            "        bytes32 _sender,\n"
+            "        bytes calldata _message\n"
+            "    ) external payable;\n"
+            "}\n"
+        )
+        report = scan_cross_chain_code(tmp_path)
+        assert [b.category for b in report.bugCandidates] == []
+
+    def test_one_line_interface_declaration_also_skipped(
+        self, tmp_path: Path,
+    ) -> None:
+        # Same declaration written on one line: the interface's own `{` precedes
+        # the declaration's `;`, so a body check anchored at the line start read
+        # it as a real handler. (#2488)
+        p = tmp_path / "src" / "IRecipient.sol"
+        p.parent.mkdir(parents=True)
+        p.write_text(
+            "pragma solidity ^0.8.0;\n"
+            "interface IRecipient { function onReceive(bytes calldata m)"
+            " external; }\n"
+        )
+        report = scan_cross_chain_code(tmp_path)
+        assert [b.category for b in report.bugCandidates] == []
+
+    def test_real_handler_beside_interface_still_flagged(
+        self, tmp_path: Path,
+    ) -> None:
+        # Counterpart: dropping bodyless declarations must not silence a genuine
+        # unguarded handler that ships in the same repo. (#2488)
+        iface = tmp_path / "src" / "interfaces" / "IRecipient.sol"
+        iface.parent.mkdir(parents=True)
+        iface.write_text(
+            "interface IRecipient {\n"
+            "    function onReceive(bytes calldata m) external;\n"
+            "}\n"
+        )
+        (tmp_path / "src" / "Bridge.sol").write_text(
+            "contract Bridge {\n"
+            "    function onReceive(bytes calldata m) external {\n"
+            "        (uint256 a) = abi.decode(m, (uint256));\n"
+            "        _use(a);\n"
+            "    }\n"
+            "    function _use(uint256 a) internal {}\n"
+            "}\n"
+        )
+        report = scan_cross_chain_code(tmp_path)
+        flagged = {(b.category, b.file) for b in report.bugCandidates}
+        assert ("unguarded-receive", "src/Bridge.sol") in flagged
+        assert not any(f.startswith("src/interfaces/") for _, f in flagged)
+
+
+class TestReceiveAuthIdioms:
+    def test_custom_error_endpoint_guard_not_flagged(
+        self, tmp_path: Path,
+    ) -> None:
+        # The `if (address(endpoint) != msg.sender) revert OnlyEndpoint()` guard
+        # — what LayerZero-v2's own OAppReceiver.lzReceive uses — was not
+        # recognised as authorization, so a fully authorized handler was
+        # reported as a `critical` unguarded-receive "callable by anyone".
+        # (#2489)
+        from audit_core.phases.p2_threat_modeling.cross_chain_code_scan import (
+            _detect_unguarded_receive,
+        )
+        _write_sol(tmp_path, "MyApp.sol", (
+            "// SPDX-License-Identifier: MIT\n"
+            "pragma solidity ^0.8.0;\n"
+            "contract MyApp {\n"
+            "    address endpoint;\n"
+            "    error OnlyEndpoint();\n"
+            "    function lzReceive(\n"
+            "        Origin calldata _origin,\n"
+            "        bytes32 _guid,\n"
+            "        bytes calldata _message,\n"
+            "        address _executor,\n"
+            "        bytes calldata _extraData\n"
+            "    ) public payable virtual {\n"
+            "        if (address(endpoint) != msg.sender) revert OnlyEndpoint();\n"
+            "        _handle(_message);\n"
+            "    }\n"
+            "    function _handle(bytes calldata m) internal {}\n"
+            "}\n"
+        ))
+        hits = scan_message_patterns(tmp_path)
+        files = list(tmp_path.rglob("*.sol"))
+        bugs = _detect_unguarded_receive(tmp_path, hits, files)
+        assert not any(b.category == "unguarded-receive" for b in bugs)
+
+    def test_msg_sender_on_right_hand_side_not_flagged(
+        self, tmp_path: Path,
+    ) -> None:
+        # `require(address(endpoint) == msg.sender, …)` was missed too: the old
+        # pattern only accepted `msg.sender` as the require's FIRST token. (#2489)
+        from audit_core.phases.p2_threat_modeling.cross_chain_code_scan import (
+            _detect_unguarded_receive,
+        )
+        _write_sol(tmp_path, "MyApp.sol", (
+            "contract MyApp {\n"
+            "    address endpoint;\n"
+            "    function onReceive(bytes calldata m) external {\n"
+            "        require(address(endpoint) == msg.sender, \"only endpoint\");\n"
+            "        _handle(m);\n"
+            "    }\n"
+            "    function _handle(bytes calldata m) internal {}\n"
+            "}\n"
+        ))
+        hits = scan_message_patterns(tmp_path)
+        files = list(tmp_path.rglob("*.sol"))
+        bugs = _detect_unguarded_receive(tmp_path, hits, files)
+        assert not any(b.category == "unguarded-receive" for b in bugs)
+
+    def test_handler_with_no_sender_check_still_flagged(
+        self, tmp_path: Path,
+    ) -> None:
+        # Counterpart: widening the auth idioms must not swallow a handler that
+        # authenticates nothing at all. (#2489)
+        from audit_core.phases.p2_threat_modeling.cross_chain_code_scan import (
+            _detect_unguarded_receive,
+        )
+        _write_sol(tmp_path, "MyApp.sol", (
+            "contract MyApp {\n"
+            "    function onReceive(bytes calldata m) external {\n"
+            "        (uint256 a) = abi.decode(m, (uint256));\n"
+            "        _handle(a);\n"
+            "    }\n"
+            "    function _handle(uint256 a) internal {}\n"
+            "}\n"
+        ))
+        hits = scan_message_patterns(tmp_path)
+        files = list(tmp_path.rglob("*.sol"))
+        bugs = _detect_unguarded_receive(tmp_path, hits, files)
+        assert any(b.category == "unguarded-receive" for b in bugs)
+
+
+class TestConfigSetterNaming:
+    def test_settle_and_setup_are_not_config_surfaces(
+        self, tmp_path: Path,
+    ) -> None:
+        # `set\w+` matched any identifier merely BEGINNING with "set", so a
+        # permissionless intent-settlement `settle()` (and `setup()`/`setUp()`)
+        # became a config surface and, lacking an owner modifier, was emitted as
+        # a `critical` unguarded-config-setter on code that writes no
+        # configuration at all. (#2510)
+        _write_sol(tmp_path, "Settler.sol", (
+            "// SPDX-License-Identifier: MIT\n"
+            "pragma solidity ^0.8.0;\n"
+            "contract Settler {\n"
+            "    function settle(bytes32 orderId, bytes calldata proof)"
+            " external {\n"
+            "        _verifyProof(orderId, proof);\n"
+            "        _payout(orderId);\n"
+            "    }\n"
+            "    function setup(address token) external {\n"
+            "        _init(token);\n"
+            "    }\n"
+            "    function setUp() public {\n"
+            "        _init(address(0));\n"
+            "    }\n"
+            "    function _verifyProof(bytes32 o, bytes calldata p)"
+            " internal {}\n"
+            "    function _payout(bytes32 o) internal {}\n"
+            "    function _init(address t) internal {}\n"
+            "}\n"
+        ))
+        assert scan_config_surfaces(tmp_path) == []
+        report = scan_cross_chain_code(tmp_path)
+        assert not any(
+            b.category == "unguarded-config-setter" for b in report.bugCandidates
+        )
+
+    def test_real_setters_still_detected(self, tmp_path: Path) -> None:
+        # Counterpart: camel-case and snake_case setters stay config surfaces —
+        # the camel-case boundary must not cost a real attack surface. (#2510)
+        _write_sol(tmp_path, "Cfg.sol", (
+            "contract Cfg {\n"
+            "    function setPeer(uint32 e, bytes32 p) external onlyOwner {}\n"
+            "    function updateFeeLib(address l) external onlyOwner {}\n"
+            "    function set_gas_limit(uint256 g) external onlyOwner {}\n"
+            "}\n"
+        ))
+        names = {h.name for h in scan_config_surfaces(tmp_path)}
+        assert names == {"setPeer", "updateFeeLib", "set_gas_limit"}
+
+
+class TestCallSiteMatching:
+    def test_multiline_spaced_and_zero_arg_calls_are_matched(
+        self, tmp_path: Path,
+    ) -> None:
+        # A trailing `\b` closing an alternation whose alternatives end in `\(`
+        # demands a word character right after the `(`, so multi-line, spaced
+        # and zero-argument calls never matched: only the `function _send(`
+        # DECLARATION produced a hit and the `clear` lifecycle stage produced
+        # none at all — which also dropped the contract from `senders` and with
+        # it the relay/bridge findings. (#2511)
+        _write_sol(tmp_path, "Bridge.sol", (
+            "// SPDX-License-Identifier: MIT\n"
+            "pragma solidity ^0.8.0;\n"
+            "contract Bridge {\n"
+            "    function bridge(uint32 dstEid, bytes memory payload) external {\n"
+            "        _send(\n"
+            "            dstEid, payload, msg.sender\n"
+            "        );\n"
+            "        endpoint.clear(\n"
+            "            address(this), origin\n"
+            "        );\n"
+            "        router.send();\n"
+            "        retry( failedGuid );\n"
+            "    }\n"
+            "}\n"
+        ))
+        seen = {(h.pattern, h.line) for h in scan_message_patterns(tmp_path)}
+        assert ("send", 5) in seen       # multi-line `_send(` CALL site
+        assert ("clear", 8) in seen      # the `clear` stage is no longer lost
+        assert ("send", 11) in seen      # zero-argument `router.send()`
+        assert ("retry", 12) in seen     # spaced argument list
+
+
+class TestInspectorFeature:
+    def test_receive_handler_is_not_a_message_inspector(
+        self, tmp_path: Path,
+    ) -> None:
+        # `onMessageReceived` is a generic cross-chain receive-handler name (it
+        # is a `_MSG_RECV_SOL` alternative too), not a LayerZero inspector hook.
+        # Setting hasMessageInspector off it makes
+        # oapp_integration_misuse_analysis fabricate a `high`
+        # inspector-unexpected-reject scenario for a protocol that has no
+        # inspector. (#2512)
+        _write_sol(tmp_path, "Bridge.sol", (
+            "// SPDX-License-Identifier: MIT\n"
+            "pragma solidity ^0.8.0;\n"
+            "contract Bridge {\n"
+            "    function onMessageReceived(\n"
+            "        uint32 srcEid,\n"
+            "        uint64 nonce,\n"
+            "        bytes calldata message\n"
+            "    ) external {\n"
+            "        _handle(message);\n"
+            "    }\n"
+            "    function _handle(bytes calldata m) internal {}\n"
+            "}\n"
+        ))
+        features = {h.feature for h in scan_oapp_features(tmp_path)}
+        assert "hasMessageInspector" not in features
+        report = scan_cross_chain_code(tmp_path)
+        inp = build_oapp_input_from_scan(report, protocol="layerzero")
+        assert not inp.hasMessageInspector
+
+    def test_real_inspector_surface_still_detected(self, tmp_path: Path) -> None:
+        # Counterpart: the actual inspector surface still sets the flag. (#2512)
+        _write_sol(tmp_path, "Insp.sol", (
+            "contract Insp {\n"
+            "    address public msgInspector;\n"
+            "    function setMsgInspector(address i) external onlyOwner {\n"
+            "        msgInspector = i;\n"
+            "    }\n"
+            "}\n"
+        ))
+        features = {h.feature for h in scan_oapp_features(tmp_path)}
+        assert "hasMessageInspector" in features
+
+
+class TestUnguardedReceiveFunctionName:
+    def test_function_names_the_reported_handler(self, tmp_path: Path) -> None:
+        # The candidate's file/line/snippet came from the `_RECEIVE_SIG_RE`
+        # match but its `function` came from the contract's FIRST receive hit —
+        # here the internal `unlockTokens` helper — so a finding pointed at one
+        # function and named another, and every consumer keying on
+        # contract+function (report write-up, p6 PoC scaffolding) targeted code
+        # that is not the reported attack surface. (#2545)
+        from audit_core.phases.p2_threat_modeling.cross_chain_code_scan import (
+            _detect_unguarded_receive,
+        )
+        repo = _write_sol(tmp_path, "Bridge.sol", (
+            "// SPDX-License-Identifier: MIT\n"
+            "pragma solidity ^0.8.0;\n"
+            "contract Bridge {\n"
+            "    function unlockTokens(address to, uint256 amount) internal {\n"
+            "        _transfer(to, amount);\n"
+            "    }\n"
+            "    function onMessageReceived(uint32 e, bytes calldata m)"
+            " external {\n"
+            "        _transfer(address(1), 1);\n"
+            "    }\n"
+            "    function _transfer(address to, uint256 amount) internal {}\n"
+            "}\n"
+        ))
+        hits = scan_message_patterns(repo)
+        files = list(repo.rglob("*.sol"))
+        bugs = [
+            b for b in _detect_unguarded_receive(repo, hits, files)
+            if b.category == "unguarded-receive"
+        ]
+        assert bugs
+        for b in bugs:
+            assert b.function == "onMessageReceived"
+            assert b.function in b.snippet

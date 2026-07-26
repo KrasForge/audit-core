@@ -142,7 +142,16 @@ def _gather_vyper_sources(repo: Path) -> list[tuple[str, str]]:
     and test directories."""
     out: list[tuple[str, str]] = []
     for p in sorted(repo.rglob("*.vy")):
-        if _SKIP_DIRS & set(p.parts):
+        # Only path components INSIDE the repo may prune. Testing the absolute
+        # ``p.parts`` let a *parent* directory named lib/test/out/vendor/… (e.g. a
+        # checkout under /audits/lib/myrepo) match _SKIP_DIRS and silently drop
+        # every in-scope .vy source, so the pass returned an empty — i.e. clean —
+        # result for a whole repo. Same bug fork_delta.gather_sources fixed. (#2572)
+        try:
+            rel_parts = set(p.relative_to(repo).parts)
+        except ValueError:
+            rel_parts = set(p.parts)
+        if _SKIP_DIRS & rel_parts:
             continue
         try:
             out.append((str(p.relative_to(repo)), p.read_text(errors="replace")))

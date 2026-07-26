@@ -9,6 +9,7 @@ into confirmed leads, suspicious items, and dismissed false positives.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from audit_core.exploit_chaining import SEVERITY_RANK as _CANONICAL_RANK
@@ -379,6 +380,27 @@ def _is_informational(finding: dict) -> bool:
 
 # ── risk cluster matching ──────────────────────────────────────────────────
 
+_DESC_TOKEN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+# Words that carry no discriminating power in a threat-model cluster
+# description — every Solidity finding mentions most of them, so a single hit
+# proved nothing. Promotion is the one triage decision nothing downstream can
+# undo, so the bar for it must be evidence, not vocabulary overlap. (#2595)
+_CLUSTER_STOPWORDS = frozenset({
+    "this", "that", "with", "from", "into", "over", "when", "then", "than",
+    "them", "they", "their", "there", "these", "those", "have", "has", "had",
+    "been", "being", "will", "would", "could", "should", "must", "may", "can",
+    "does", "done", "each", "such", "some", "any", "all", "not", "and", "but",
+    "for", "the", "are", "was", "were", "which", "while", "where", "what",
+    "function", "functions", "contract", "contracts", "external", "internal",
+    "public", "private", "value", "values", "state", "call", "calls", "data",
+    "user", "users", "code", "case", "cases", "type", "types", "check",
+    "checks", "return", "returns", "address", "addresses", "block", "risk",
+    "risks", "attack", "attacker", "issue", "issues", "behaviour", "behavior",
+    "protocol", "system", "logic", "input", "output", "result", "results",
+    "without", "before", "after", "other", "same", "more", "less", "only",
+})
+
+
 def _matches_risk_cluster(finding: dict, risk_clusters: list[dict]) -> str:
     """Return the name of a matching risk cluster, or empty string."""
     if not risk_clusters:
@@ -399,16 +421,25 @@ def _matches_risk_cluster(finding: dict, risk_clusters: list[dict]) -> str:
         # lists).
         if name.lower() in combined:
             return name
-        terms: list[str] = []
-        if rc.get("description"):
-            terms.extend(str(rc["description"]).lower().split())
+        # A cluster's prose description is ordinary English, so a single
+        # >3-char token from it ("function", "external", "state") matched
+        # almost any finding and promoted Informational/Optimization noise to a
+        # priority-1 confirmed lead that nothing downstream can demote. Require
+        # a *distinctive* term: stop-words are dropped, and a description token
+        # must corroborate a second one before it counts. The risks /
+        # relatedBoundaries lists are curated phrases, not prose, so a single
+        # whole-phrase hit there still stands. (#2595)
         for key in ("risks", "relatedBoundaries"):
             for item in rc.get(key) or []:
-                terms.append(str(item).lower())
-        for term in terms:
-            term = term.strip()
-            if len(term) > 3 and term in combined:
-                return name
+                phrase = str(item).strip().lower()
+                if len(phrase) > 3 and phrase in combined:
+                    return name
+        desc_terms = {
+            t for t in _DESC_TOKEN_RE.findall(str(rc.get("description") or "").lower())
+            if len(t) > 3 and t not in _CLUSTER_STOPWORDS
+        }
+        if sum(1 for t in desc_terms if t in combined) >= 2:
+            return name
 
     return ""
 
@@ -668,12 +699,20 @@ def run_triage_workflow(
     assign_correlation_groups(confirmed, suspicious)
 
     # ── heuristic confidence scoring for suspicious items ───────────────
+    # The in-scope list lives at ``fingerprint["scope"]["contracts"]``; reading
+    # a ``sourceFiles`` key no producer writes left ``scope_files`` empty in
+    # every real run, so the +0.1 in-scope boost never applied and every
+    # suspicious item was under-scored. (#2721)
     scope_files: set[str] = set()
-    for sf in fingerprint.get("sourceFiles") or []:
+    scope_block = fingerprint.get("scope")
+    contracts = (scope_block or {}).get("contracts") if isinstance(
+        scope_block, dict) else None
+    for sf in (contracts or []) or (fingerprint.get("sourceFiles") or []):
         if isinstance(sf, str):
             scope_files.add(sf)
         elif isinstance(sf, dict):
-            scope_files.add(sf.get("path", ""))
+            scope_files.add(sf.get("path") or sf.get("file") or "")
+    scope_files.discard("")
     zero_cov_files: set[str] = set()
     for zc in zero_coverage:
         if isinstance(zc, dict):

@@ -174,3 +174,40 @@ class TestFold:
             None, scan_findings([("m.sol", PARAM_TARGET)]))
         run = next(r for r in data["runs"] if r["tool"] == "codeless-call-scan")
         assert run["findings"]
+
+
+# -- scan_repo wiring (#2583) ------------------------------------------------
+# The `scan_repo` shell — the entire CLI/MCP entry path for this detector — had
+# every body statement missed by the full suite, so a regression in how the repo
+# is read (a changed gather_sources signature, a lost in-scope filter) would have
+# reached a real audit with the detector silently finding nothing. "Empty" would
+# have read as "clean". (#2583)
+
+
+def test_scan_repo_reads_repo_sources(tmp_path):
+    from audit_core.phases.p3_automated_triage.codeless_call_scan import scan_repo
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "Sample.sol").write_text(PARAM_TARGET)
+    findings = scan_repo(tmp_path)
+    assert findings, "scan_repo found nothing in a repo the pure core flags"
+    assert {f.detector for f in findings} == {
+        f.detector for f in scan_findings([("src/Sample.sol", PARAM_TARGET)])
+    }
+
+
+def test_scan_repo_on_an_empty_repo_is_quiet(tmp_path):
+    from audit_core.phases.p3_automated_triage.codeless_call_scan import scan_repo
+
+    (tmp_path / "src").mkdir()
+    assert scan_repo(tmp_path) == []
+
+
+def test_scan_repo_folds_into_static_analysis(tmp_path):
+    from audit_core.phases.p3_automated_triage.codeless_call_scan import scan_repo
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "Sample.sol").write_text(PARAM_TARGET)
+    data = fold_into_static_analysis(None, scan_repo(tmp_path))
+    assert data["runs"], "the scan_repo path must reach static-analysis.json"
+    assert data["runs"][-1]["findings"]

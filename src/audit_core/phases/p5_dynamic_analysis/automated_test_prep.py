@@ -149,8 +149,53 @@ def parse_forge_test_json(raw: str) -> ExistingSuiteResults:
     return results
 
 
+def _json_object_in(raw: str) -> dict | None:
+    """The first complete top-level JSON object in *raw*, else ``None``. (#2282)
+
+    ``npx hardhat test --reporter json`` prefixes stdout with compile output
+    ("Compiled 3 Solidity files successfully (evm target: paris)."), which broke
+    ``json.loads`` outright. The #1123 compile-failed guard only fires on a
+    non-zero exit, so a fully passing suite was recorded as
+    ``totalTests=0, passed=0, failed=0, status="ok"`` — an empty baseline 5B
+    then inherited. Scan for the first ``{`` and take the brace-balanced span,
+    ignoring braces inside string literals.
+    """
+    start = raw.find("{")
+    while start != -1:
+        depth = 0
+        in_str = False
+        escaped = False
+        for i in range(start, len(raw)):
+            c = raw[i]
+            if in_str:
+                if escaped:
+                    escaped = False
+                elif c == "\\":
+                    escaped = True
+                elif c == '"':
+                    in_str = False
+                continue
+            if c == '"':
+                in_str = True
+            elif c == "{":
+                depth += 1
+            elif c == "}":
+                depth -= 1
+                if depth == 0:
+                    try:
+                        obj = json.loads(raw[start:i + 1])
+                    except json.JSONDecodeError:
+                        break
+                    return obj if isinstance(obj, dict) else None
+        start = raw.find("{", start + 1)
+    return None
+
+
 def parse_hardhat_test_json(raw: str) -> ExistingSuiteResults:
-    """Parse Hardhat mocha JSON reporter output."""
+    """Parse Hardhat mocha JSON reporter output.
+
+    Tolerates the compile preamble hardhat writes before the JSON body. (#2282)
+    """
     results = ExistingSuiteResults(framework="hardhat")
     if not raw or not raw.strip():
         return results
@@ -158,6 +203,10 @@ def parse_hardhat_test_json(raw: str) -> ExistingSuiteResults:
     try:
         data = json.loads(raw)
     except json.JSONDecodeError:
+        data = _json_object_in(raw)
+        if data is None:
+            return results
+    if not isinstance(data, dict):
         return results
 
     stats = data.get("stats") or {}
@@ -190,7 +239,23 @@ def parse_ape_test_json(raw: str) -> ExistingSuiteResults:
     results.passed = _count("passed")
     results.failed = _count("failed")
     results.skipped = _count("skipped")
+    # pytest/ape reports collection and fixture failures under `error(s)` — a
+    # test module that failed to import never ran at all. Those were neither
+    # counted nor surfaced, and because totalTests was > 0 the #1123 non-zero
+    # exit guard did not fire either: `1 passed, 3 errors` was recorded as a
+    # clean run with zero failures while three quarters of the suite never
+    # executed. Count them as failures (they are not passes) and flag the run.
+    # (#2283)
+    errors = _count("errors") or _count("error")
+    results.failed += errors
     results.totalTests = results.passed + results.failed + results.skipped
+    if errors:
+        results.status = "errored"
+        results.skippedReason = (
+            f"{errors} pytest collection/fixture error(s) — those tests never "
+            "executed, so the suite result is incomplete"
+        )
+        results.failedTests.append(f"<{errors} collection/fixture error(s)>")
 
     # Collect FAILED lines
     for line in raw.splitlines():
@@ -306,7 +371,24 @@ def _collect_coverage(
         result = run(cmd, cwd=repo)
         combined = (result.stdout or "") + "\n" + (result.stderr or "")
         save_raw(output_dir, "forge-coverage", combined)
-        cov = records_to_test_coverage(parse_forge_coverage(result.stdout or ""))[0]
+        records = parse_forge_coverage(result.stdout or "")
+        if not records:
+            # `records_to_test_coverage([])` defaults every percentage to 0.0, so
+            # a coverage run that produced no parseable table was indistinguishable
+            # from a genuine 0% — exactly the distinction #1122 exists to preserve.
+            # 5B's `_baseline_coverage_pct` then read 0.0 (not None) and the report
+            # claimed the existing suite had 0% coverage rather than that coverage
+            # could not be measured. (#2245)
+            _log("forge coverage produced no parseable summary table")
+            return {
+                "tool": "forge coverage",
+                "collected": False,
+                "skippedReason": (
+                    f"forge coverage exited {result.returncode} with no parseable "
+                    "summary table — coverage is unmeasured, not 0%"
+                ),
+            }
+        cov = records_to_test_coverage(records)[0]
         return {
             "tool": "forge coverage",
             "collected": True,
@@ -332,6 +414,35 @@ def _collect_coverage(
     return {"tool": f"{framework or 'unknown'} coverage", "collected": False}
 
 
+#: Frameworks audit-core knows how to run, mapped to the binary each needs.
+#: `scope_recon.detect_framework` can also emit truffle/brownie/…, which have no
+#: runner here — those used to fall through to a default-``ok`` empty result.
+#: (#2244)
+_SUPPORTED_SUITE_FRAMEWORKS = {
+    "foundry": "forge",
+    "hardhat": "npx",
+    "ape": "ape",
+    "soroban": "cargo",
+    "cargo": "cargo",
+}
+#: `runner.run` reports a killed-on-timeout process with the conventional 124.
+_TIMEOUT_RC = 124
+#: Budget for the project's own suite. The bare 600s default killed large
+#: protocols' suites mid-run (12+ minutes is normal for a big Foundry repo) and
+#: the truncated output then parsed to zero tests. (#2327)
+_SUITE_TIMEOUT = 1800
+
+
+def _not_run(framework: str, reason: str) -> ExistingSuiteResults:
+    """An explicitly *not executed* suite result. (#2244)
+
+    Zero counts with ``status="ok"`` read downstream as a passing empty suite;
+    ``not-run`` plus a reason says the baseline was never established.
+    """
+    return ExistingSuiteResults(
+        framework=framework, status="not-run", skippedReason=reason)
+
+
 def run_existing_test_suite(
     repo: Path,
     scope: dict,
@@ -350,14 +461,31 @@ def run_existing_test_suite(
     framework = _detect_framework(repo, scope)
     _log(f"detected framework: {framework or '(none)'}")
 
-    if skip_tools or not framework:
-        return ExistingSuiteResults(framework=framework)
+    # Every not-run path used to return the default `status="ok"` with zero
+    # counts, empty coverage and no reason — indistinguishable from a genuinely
+    # passing empty suite. 5B's `_finalise_agg` then copied
+    # `existingSuitePassed=0, existingSuiteFailed=0` into test-workspace.json and
+    # downstream phases read a clean baseline that was never established. (#2244)
+    if skip_tools:
+        return _not_run(framework, "skipped (--skip-tools)")
+    if not framework:
+        return _not_run(
+            framework,
+            "no supported test framework detected — the project's own suite was "
+            "not run, so 0 passed / 0 failed is unknown, not clean",
+        )
+    if framework not in _SUPPORTED_SUITE_FRAMEWORKS:
+        return _not_run(
+            framework,
+            f"framework '{framework}' has no audit-core suite runner — the "
+            "project's own suite was not run",
+        )
 
     results: ExistingSuiteResults | None = None
     if framework == "foundry" and which("forge"):
         cmd = ["forge", "test", "--json"]
         _log(f"running: {' '.join(cmd)}")
-        result = run(cmd, cwd=repo)
+        result = run(cmd, cwd=repo, timeout=_SUITE_TIMEOUT)
         combined = (result.stdout or "") + "\n" + (result.stderr or "")
         save_raw(output_dir, "forge-test", combined)
         results = parse_forge_test_json(result.stdout or "")
@@ -365,7 +493,7 @@ def run_existing_test_suite(
     elif framework == "hardhat" and which("npx"):
         cmd = ["npx", "hardhat", "test", "--reporter", "json"]
         _log(f"running: {' '.join(cmd)}")
-        result = run(cmd, cwd=repo)
+        result = run(cmd, cwd=repo, timeout=_SUITE_TIMEOUT)
         combined = (result.stdout or "") + "\n" + (result.stderr or "")
         save_raw(output_dir, "hardhat-test", combined)
         results = parse_hardhat_test_json(result.stdout or "")
@@ -373,7 +501,7 @@ def run_existing_test_suite(
     elif framework == "ape" and which("ape"):
         cmd = ["ape", "test", "-q"]
         _log(f"running: {' '.join(cmd)}")
-        result = run(cmd, cwd=repo)
+        result = run(cmd, cwd=repo, timeout=_SUITE_TIMEOUT)
         combined = (result.stdout or "") + "\n" + (result.stderr or "")
         save_raw(output_dir, "ape-test", combined)
         results = parse_ape_test_json(combined)
@@ -386,14 +514,18 @@ def run_existing_test_suite(
         # (false negative into 5B/5C). (#1793)
         cmd = ["cargo", "test", "--all"]
         _log(f"running: {' '.join(cmd)}")
-        result = run(cmd, cwd=repo, timeout=300)
+        result = run(cmd, cwd=repo, timeout=_SUITE_TIMEOUT)
         combined = (result.stdout or "") + "\n" + (result.stderr or "")
         save_raw(output_dir, "cargo-test", combined)
         results = parse_cargo_test_output(combined)
 
     if results is None:
         _log(f"framework {framework} detected but tool not on PATH")
-        return ExistingSuiteResults(framework=framework)
+        return _not_run(
+            framework,
+            f"{_SUPPORTED_SUITE_FRAMEWORKS[framework]} not found on PATH — the "
+            "project's own suite was not run",
+        )
 
     # A non-zero exit with zero parsed tests means the build/test tool errored —
     # a compile failure (or hardhat's "Compiled…" preamble breaking json.loads) —
@@ -401,8 +533,23 @@ def run_existing_test_suite(
     # baseline: a false all-clear into 5B/5C. A non-zero exit *with* parsed tests
     # is just a normal failing run (captured in `failed`), so it stays "ok".
     # `result` is bound here: reaching this point means one branch above ran. (#1123)
-    if result.returncode != 0 and results.totalTests == 0:
+    if result.returncode == _TIMEOUT_RC:
+        # `runner.run` converts a timeout into rc 124. A suite that compiled
+        # fine and simply exceeded its budget was reported as a *compilation*
+        # failure, so 5B/5C and the report described a healthy suite as one that
+        # does not compile. (#2327)
+        results.status = "timeout"
+        results.skippedReason = (
+            f"the suite exceeded its {_SUITE_TIMEOUT}s budget and was killed; "
+            "partial output is not a verdict (raise the timeout to complete it)"
+        )
+        _log(f"suite tool timed out after {_SUITE_TIMEOUT}s → timeout")
+    elif result.returncode != 0 and results.totalTests == 0:
         results.status = "compile-failed"
+        results.skippedReason = (
+            f"the suite tool exited {result.returncode} and produced no parseable "
+            "tests; 0 failed is not a clean baseline"
+        )
         _log(f"suite tool exited {result.returncode} with no parsed tests → compile-failed")
 
     # Coverage report (doc 5A.1): zero-coverage entries feed 5B's gap agg.
@@ -647,8 +794,28 @@ _ERC4626_SCAFFOLD = textwrap.dedent("""\
     }}
 
     contract DiffPreviewVsExecution_{target_name} is Test {{
+        // TODO(auditor): wire these before running. Left at address(0) every
+        // test below reverts on the extcodesize check of the first high-level
+        // call, so the whole differential lane produces reverts instead of a
+        // rounding-direction check. Either set the two addresses to a fork's
+        // real deployment (and run with --fork-url), or deploy the vault and
+        // its asset in setUp() and assign them here. (#2279)
         IERC4626 vault = IERC4626({vault_address});
         IERC20 token = IERC20({token_address});
+
+        function setUp() public {{
+            // TODO(auditor): fund and approve this test contract, e.g.
+            //   deal(address(token), address(this), 1_000_000e18);
+            //   token.approve(address(vault), type(uint256).max);
+            require(
+                address(vault) != address(0) && address(token) != address(0),
+                "DiffPreviewVsExecution: wire vault/token addresses first (see TODO)"
+            );
+            require(
+                token.balanceOf(address(this)) > 0,
+                "DiffPreviewVsExecution: fund this contract with the vault asset"
+            );
+        }}
 
         function test_diff_previewDeposit(uint256 assets) public {{
             assets = bound(assets, 1, token.balanceOf(address(this)));
@@ -758,8 +925,19 @@ def _is_sep41(fingerprint: dict) -> bool:
     )
 
 
-def _extract_erc4626_targets(fingerprint: dict) -> list[str]:
-    """Extract contract names that implement ERC-4626 from fingerprint data."""
+def _extract_erc4626_targets(
+    fingerprint: dict, attack_surface: dict | None = None,
+) -> list[str]:
+    """ERC-4626 contract names from the fingerprint + attack surface.
+
+    The per-contract list lives on ``attack-surface.json`` under
+    ``attackSurface``, not on ``fingerprint.json`` — the wrong-artefact read
+    #1119 fixed for ``semi_automated_testing`` and never applied here, so the
+    per-contract branch never fired and the scaffold was always named after
+    ``fingerprint["category"]`` or the literal "Vault". The legacy
+    ``fingerprint["topRiskContracts"]`` read is kept as a fallback so a caller
+    that has not threaded the artefact through is no worse off. (#2281)
+    """
     ercs = fingerprint.get("ercsDetected") or []
     targets: list[str] = []
 
@@ -769,9 +947,12 @@ def _extract_erc4626_targets(fingerprint: dict) -> list[str]:
         targets.append(category or "Vault")
 
     # Check per-contract
-    for contract in fingerprint.get("topRiskContracts") or []:
+    per_contract = (attack_surface or {}).get("attackSurface")
+    if not isinstance(per_contract, list) or not per_contract:
+        per_contract = fingerprint.get("topRiskContracts") or []
+    for contract in per_contract:
         if isinstance(contract, dict):
-            name = contract.get("name", "")
+            name = contract.get("name", "") or contract.get("contract", "")
             contract_ercs = contract.get("ercsDetected") or []
             if ("ERC-4626" in contract_ercs or "ERC4626" in contract_ercs) and name:
                 if name not in targets:
@@ -814,12 +995,17 @@ _BOA_FORK_SCAFFOLD = textwrap.dedent("""\
     import os
     import boa
 
-    # Fork the network at the latest block
+    # Fork the network at the latest block.
+    # NB: `boa.fork(url)`, NOT `boa.set_network_env(url)` — the latter puts boa in
+    # LIVE-network mode, where a property test that calls a state-changing method
+    # attempts a real transaction (raising for the missing EOA, or broadcasting
+    # one if an account is configured) instead of simulating against forked
+    # state. (#2280)
     FORK_URL = os.environ.get("FORK_URL", "")
     if not FORK_URL:
         raise EnvironmentError("Set FORK_URL to an RPC endpoint (e.g. Infura/Alchemy)")
 
-    boa.set_network_env(FORK_URL)
+    boa.fork(FORK_URL)
 
     # Load each in-scope contract directly from Etherscan (requires ETHERSCAN_API_KEY)
     {contract_lines}
@@ -890,8 +1076,13 @@ def run_differential_scaffold_generation(
     *,
     output_dir: Path | None = None,
     scope: dict | None = None,
+    attack_surface: dict | None = None,
 ) -> list[DifferentialScaffold]:
     """5A.3 — Generate differential test scaffolds from fingerprint/provenance.
+
+    *attack_surface* is ``attack-surface.json``, where the per-contract ERC list
+    actually lives (#1119); without it the per-contract ERC-4626 branch cannot
+    fire. (#2281)
 
     For Soroban repos with SEP-41 tokens, generates a Rust ``#[test]``
     scaffold covering transfer/approve invariants.  For EVM repos, generates
@@ -967,7 +1158,7 @@ def run_differential_scaffold_generation(
         return scaffolds
 
     # ERC-4626 preview-vs-execution scaffolds
-    erc4626_targets = _extract_erc4626_targets(fingerprint)
+    erc4626_targets = _extract_erc4626_targets(fingerprint, attack_surface)
     for target_name in erc4626_targets:
         scaffold_code = generate_erc4626_scaffold(target_name)
         scaffold_filename = f"DiffPreviewVsExecution_{re.sub(r'[^a-zA-Z0-9_]', '_', target_name)}.t.sol"
@@ -1020,8 +1211,13 @@ def run_automated_test_prep(
     *,
     output_dir: Path | None = None,
     skip_tools: bool = False,
+    attack_surface: dict | None = None,
 ) -> SuitePrep:
-    """Phase 5A orchestrator — run all automated test prep modules."""
+    """Phase 5A orchestrator — run all automated test prep modules.
+
+    *attack_surface* is ``attack-surface.json``; its per-contract ERC list is
+    where the ERC-4626 scaffold targets actually live (#1119/#2281).
+    """
     _log("starting automated test prep")
 
     # 5A.1
@@ -1045,6 +1241,7 @@ def run_automated_test_prep(
     _log("── 5A.3 Differential Test Scaffold Generation ──")
     scaffolds = run_differential_scaffold_generation(
         repo, fingerprint, provenance, output_dir=output_dir, scope=scope,
+        attack_surface=attack_surface,
     )
     _log(f"generated {len(scaffolds)} differential scaffolds")
 

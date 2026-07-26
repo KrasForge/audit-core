@@ -497,6 +497,109 @@ def test_groth16_re_dead_constant_removed():
     assert not hasattr(m, "_GROTH16_RE")
 
 
+# ── Nested Yul (snarkjs-generated) challenge deriver ─────────────────────────
+# The canonical snarkjs PLONK verifier: one flat ``uint256[24] calldata _proof``,
+# and the whole verification lives in an ``assembly`` block whose Yul function
+# ``calculateChallenges(pMem, pPublic)`` receives the transcript through Yul
+# parameters and reads calldata through raw pointers. The transcript here IS
+# complete — every public input and the proof commitments are absorbed before
+# beta is squeezed — but a Yul function can never name ``_proof`` /
+# ``_pubSignals``, so identifier absorption is structurally guaranteed to fail.
+SNARKJS_YUL_PLONK = """
+contract PlonkVerifier {
+    uint256 constant q =
+        21888242871839275222246405745257275088548364400416034343698204186575808495617;
+    uint16 constant pBeta = 32;
+    function verifyProof(uint256[24] calldata _proof, uint256[] calldata _pubSignals)
+        public view returns (bool)
+    {
+        assembly {
+            function checkInput(pProof) {
+                if iszero(eq(mload(pProof), 0x300)) { mstore(0, 0) return(0, 0x20) }
+            }
+            // Absorbs every public input and every proof commitment, then
+            // squeezes beta / gamma — a COMPLETE transcript.
+            function calculateChallenges(pMem, pPublic) {
+                mstore(add(pMem, 0), calldataload(pPublic))
+                mstore(add(pMem, 32), calldataload(add(pPublic, 32)))
+                mstore(add(pMem, 64), calldataload(4))
+                mstore(add(pMem, pBeta), mod(keccak256(pMem, 576), q))
+                mstore(add(pMem, 96), mod(keccak256(add(pMem, pBeta), 32), q))
+            }
+            let pMem := mload(0x40)
+            mstore(0x40, add(pMem, 2048))
+            checkInput(_proof)
+            calculateChallenges(pMem, _pubSignals)
+            mstore(0, 1)
+            return(0, 0x20)
+        }
+    }
+}
+"""
+
+
+def test_snarkjs_yul_deriver_no_incomplete_transcript():
+    # The canonical snarkjs PLONK verifier derives its challenges in a nested
+    # Yul function, which by language rule can never name `_proof` /
+    # `_pubSignals`; the identifier-absorption join therefore reported a
+    # COMPLETE transcript as two HIGH `fiat-shamir-incomplete-transcript`
+    # findings — a guaranteed false alarm on the most common verifier shape,
+    # which costs an auditor as much as a missed bug. (#2560)
+    shapes = _shapes(SNARKJS_YUL_PLONK)
+    assert "fiat-shamir-incomplete-transcript" not in shapes
+
+
+def test_snarkjs_yul_deriver_degrades_to_checklist():
+    # The absorbed set is unrecoverable in a Yul deriver in BOTH directions, so
+    # the pass must withhold the hard signal and degrade to the lower-confidence
+    # expert-review checklist — never a silent pass either. (#2560)
+    issues = find_fiat_shamir_issues([("Verifier.sol", SNARKJS_YUL_PLONK)])
+    assert [i.shape for i in issues] == ["fiat-shamir-review-checklist"]
+    checklist = issues[0]
+    # It names the Yul deriver as the reason and still lists the expected
+    # absorbs so the reviewer knows what to check by hand.
+    assert "calculateChallenges" in checklist.rationale
+    assert "Yul" in checklist.rationale
+    assert "_pubSignals" in checklist.rationale and "_proof" in checklist.rationale
+    assert checklist.snippet == "function calculateChallenges"
+
+
+# ── A real top-level deriver still wins over a nested Yul helper ─────────────
+# Same complete PLONK verifier as GOOD_PLONK, plus an unrelated Yul helper named
+# `challengeScratch` inside an assembly block. Degrading the whole file to a
+# checklist because *some* nested function matched first would lose a real,
+# reconstructable check.
+TOPLEVEL_DERIVER_WITH_YUL_HELPER = GOOD_PLONK.replace(
+    "    // Fiat-Shamir transcript\n    function deriveChallenges(",
+    """    function _hashScratch(uint256 x) internal pure returns (uint256 r) {
+        assembly {
+            function challengeScratch(v) -> h {
+                mstore(0, v)
+                h := keccak256(0, 32)
+            }
+            r := challengeScratch(x)
+        }
+    }
+    // Fiat-Shamir transcript
+    function deriveChallenges(""",
+)
+
+
+def test_toplevel_deriver_preferred_over_nested_yul_helper():
+    # A file with BOTH a reconstructable top-level deriver and a nested Yul
+    # function matching the challenge/hash criterion must still use the
+    # top-level one — otherwise the Yul degradation would silently drop a real
+    # transcript check. (#2560)
+    assert _shapes(TOPLEVEL_DERIVER_WITH_YUL_HELPER) == set()
+    bad = TOPLEVEL_DERIVER_WITH_YUL_HELPER.replace(
+        "abi.encodePacked(publicInputs, proof.A, proof.B, proof.C)",
+        "abi.encodePacked(proof.A, proof.B, proof.C)")
+    issues = find_fiat_shamir_issues([("C.sol", bad)])
+    assert any(
+        i.shape == "fiat-shamir-incomplete-transcript"
+        and "public inputs" in i.rationale for i in issues)
+
+
 # ── CLI + MCP wiring ────────────────────────────────────────────────────────
 
 

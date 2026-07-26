@@ -40,6 +40,28 @@ PHASE_DIRS: tuple[str, ...] = (
 )
 
 
+def audit_root(output_dir: Path) -> Path:
+    """The audit-output **root**, given either the root or a phase directory.
+
+    Phase 5 split the convention: ``gas_dos``, ``fork_testing``,
+    ``mutation_testing``, ``incentive_simulation`` and ``formal_verify`` receive
+    the root and append ``p5_dynamic_analysis/`` themselves, while ``test_prep``,
+    ``test_workspace`` and ``test_results`` are handed the p5 directory and treat
+    it as their base. A caller following the wrong one wrote to
+    ``…/p5_dynamic_analysis/p5_dynamic_analysis/…`` or resolved a sibling phase
+    from the wrong parent — and the write was then silently skipped by an
+    ``if …parent.is_dir()`` guard, so the feedback never landed and no error
+    surfaced. Normalising here makes either convention resolve to the same
+    place. (#2290)
+    """
+    return output_dir.parent if output_dir.name in PHASE_DIRS else output_dir
+
+
+def phase_output_dir(output_dir: Path, phase: str) -> Path:
+    """``<audit-output root>/<phase>``, accepting either convention. (#2290)"""
+    return audit_root(output_dir) / phase
+
+
 @dataclass(frozen=True)
 class Artifact:
     """One upstream artifact a phase consumes.
@@ -75,16 +97,15 @@ class PhaseInputSpec:
         return tuple(a.filename for a in self.artifacts)
 
 
-def _spec(spec: PhaseInputSpec) -> PhaseInputSpec:
-    return spec
-
-
 # ── The spec ────────────────────────────────────────────────────────────────
 #
 # Each entry names the CLI handler and MCP tool that implement the phase so the
 # parity test can hold them to the same artifact set. Keep the artifact list in
 # sync with the phase's ``run_*`` signature; the parity test enforces that both
-# entrypoints reference every filename declared here.
+# entrypoints reference every filename declared here. A new phase is a plain
+# ``PhaseInputSpec(...)`` entry in this dict — there is no registration step to
+# route it through; an unused identity helper ``_spec(spec) -> spec``, left over
+# from a decorator design that was never adopted, used to imply otherwise. (#3218)
 
 PHASE_INPUTS: dict[str, PhaseInputSpec] = {
     # Phase 2.11 — State machine analysis (#1261: MCP-only hypotheses were the
@@ -144,6 +165,43 @@ PHASE_INPUTS: dict[str, PhaseInputSpec] = {
             Artifact("existing_remediation", "p9_remediation", "remediation.json"),
         ),
         scalar_args=("fix_branch", "base_branch", "skip_tools"),
+    ),
+    # Phase 9B — Fix-diff review. Declared so the parity test covers it: the two
+    # entrypoints had drifted — only the CLI fell back to p3 triage.json (which
+    # `detect_incomplete_fix` has dedicated handling and tests for) and to a
+    # repo-root scope.json, so incomplete-fix detection went dark and
+    # `upgradeable` was misdetected on the MCP path. (#2230)
+    "remediation_review": PhaseInputSpec(
+        key="remediation_review",
+        output_phase="p9_remediation",
+        output_file="remediation-review.json",
+        cli_handler="_cmd_remediation_review",
+        mcp_tool="remediation_review",
+        artifacts=(
+            Artifact("remediation", "p9_remediation", "remediation.json"),
+            Artifact("findings", "p4_manual_review", "findings.json"),
+            Artifact("triage", "p7_severity_triage", "triaged-findings.json"),
+            Artifact("scope", "p0_scoping", "scope.json"),
+        ),
+        scalar_args=("skip_tools",),
+    ),
+    # Phase 9C — Finalisation. `status-overrides.json` is auditor-authored
+    # *input* that lives in an output directory, and is the sole manual lever of
+    # the manual tier; the MCP tool never read it. (#2230, #1228)
+    "remediation_finalize": PhaseInputSpec(
+        key="remediation_finalize",
+        output_phase="p9_remediation",
+        output_file="remediation.json",
+        cli_handler="_cmd_remediation_finalize",
+        mcp_tool="remediation_finalize",
+        artifacts=(
+            Artifact("remediation", "p9_remediation", "remediation.json"),
+            Artifact("review", "p9_remediation", "remediation-review.json"),
+            Artifact("findings", "p4_manual_review", "findings.json"),
+            Artifact("scope", "p0_scoping", "scope.json"),
+            Artifact("status_overrides", "p9_remediation", "status-overrides.json"),
+            Artifact("rootcause_verdicts", "p9_remediation", "rootcause-verdicts.json"),
+        ),
     ),
     # Phase 10 — Monitoring setup: derives the monitoring plan from the terminal
     # remediation artifact plus upstream context.

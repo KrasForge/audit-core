@@ -48,9 +48,17 @@ def _with_invariants(out: Path) -> None:
     d = out / "p2_threat_modeling"
     d.mkdir(parents=True)
     (d / "invariants.json").write_text(json.dumps({
-        "accounting": [{"id": "solvency",
-                        "expression": "target.totalAssets() >= 0",
-                        "description": "assets non-negative"}],
+        "accounting": [
+            {"id": "solvency",
+             "expression": "target.totalAssets() >= 0",
+             "description": "assets non-negative"},
+            # A second declared rule, so the console fixtures below name rules
+            # the generated spec really contains — only those may become
+            # verdicts now. (#2293)
+            {"id": "no_free_withdraw",
+             "expression": "target.totalAssets() >= target.totalSupply()",
+             "description": "withdrawals are not free"},
+        ],
         "authorization": [], "lifecycle": [], "economic": [],
     }))
 
@@ -511,3 +519,97 @@ def test_mcp_tool_folds_results(tmp_path, monkeypatch):
     tr = asyncio.run(certora_prep(str(repo), str(out)))
     assert any(p["property"] == "solvency" for p in tr["provenProperties"])
     assert (repo / "certora" / "specs" / "Vault.spec").is_file()
+
+
+# ── Phase 5 review: certora regressions ──────────────────────────────────
+
+
+class TestPublicStateGettersAreDeclared2249:
+    def test_public_variable_getter_reaches_the_methods_block(self):
+        # `_methods_block` was built only from `extract_entry_points`, which
+        # parses explicit `function` declarations — so `uint256 public
+        # totalAssets;` was never declared, and a CVL invariant calling
+        # `totalAssets()` bare (which requires `envfree`) made the Prover reject
+        # the whole spec: the Certora lane produced nothing. (#2249)
+        from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
+            Invariant,
+            extract_entry_points,
+        )
+
+        src = (
+            "contract Vault {\n"
+            "    uint256 public totalAssets;\n"
+            "    address public owner;\n"
+            "    mapping(address => uint256) public bal;\n"
+            "    uint256[] public tranches;\n"
+            "    function deposit(uint256 a) external {}\n"
+            "}\n"
+        )
+        spec = cs.generate_cvl_spec(
+            [Invariant("INV_1", "totalAssets() >= 0", "")], "Vault",
+            extract_entry_points(src, "Vault"), src)
+        assert "function totalAssets() external returns (uint256) envfree;" in spec
+        assert "function owner() external returns (address) envfree;" in spec
+        # a keyed getter's CVL signature is not derivable from the declaration,
+        # and a wrong one is as fatal as a missing one — so it is not emitted.
+        assert "function bal()" not in spec
+        assert "function tranches()" not in spec
+
+
+class TestSetupErrorsAreNotViolations2250:
+    def test_compilation_error_is_inconclusive_not_a_high_finding(self):
+        # `[ERROR]` matches anywhere in the console log, and ERROR was in the
+        # FAIL set — so `[ERROR] Compilation failed: could not find solc8.19`
+        # became a violated rule named `Compilation` with severity high. (#2250)
+        out = "[ERROR] Compilation failed: could not find solc8.19 on PATH\n"
+        parsed = cs.parse_certora_output(out)
+        assert parsed["violations"] == []
+        assert [u["name"] for u in parsed["inconclusive"]] == ["Compilation"]
+
+    def test_timeout_is_inconclusive(self):
+        parsed = cs.parse_certora_output("[TIMEOUT] solvency\n")
+        assert parsed["violations"] == []
+        assert parsed["inconclusive"] == [
+            {"name": "solvency", "verdict": "timeout"}]
+
+    def test_real_violation_is_still_a_violation(self):
+        parsed = cs.parse_certora_output("[VIOLATED] solvency\n")
+        assert [v["name"] for v in parsed["violations"]] == ["solvency"]
+        assert parsed["inconclusive"] == []
+
+    def test_report_json_error_verdict_is_inconclusive(self, tmp_path):
+        repo = _repo(tmp_path)
+        _plant_report(repo, {"solvency": "ERROR"})
+        parsed = cs.parse_certora_results(repo, "")
+        assert parsed["violations"] == []
+        assert [u["name"] for u in parsed["inconclusive"]] == ["solvency"]
+
+
+class TestProvenPropertiesAreRealRules2293:
+    def test_json_progress_line_does_not_become_a_proof(self):
+        # `_KV_RE` matched any `identifier: STATUS` line, so a JSON progress
+        # payload containing `"status": "VERIFIED"` produced `proven: ["status"]`
+        # — a fabricated proof that also satisfied the #1139 recognised-verdict
+        # guard and let `ok: true` through. (#2293)
+        out = '  "status": "VERIFIED"\n  solvency: SUCCESS\n'
+        parsed = cs.parse_certora_output(out, known_rules={"solvency"})
+        assert parsed["proven"] == ["solvency"]
+
+    def test_no_known_rules_fails_open(self):
+        out = "  solvency: SUCCESS\n"
+        assert cs.parse_certora_output(out, known_rules=set())["proven"] == [
+            "solvency"]
+
+
+class TestConfPathsAreRepoRelative2331:
+    def test_absolute_paths_are_re_expressed(self, tmp_path):
+        # `repo` was accepted and never used, while the docstring said paths are
+        # kept relative to it. (#2331)
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        conf = cs.generate_certora_conf(
+            repo, "Vault",
+            source_rel=str(repo / "src" / "Vault.sol"),
+            spec_rel=str(repo / "certora" / "specs" / "Vault.spec"))
+        assert conf["files"] == ["src/Vault.sol"]
+        assert conf["verify"] == "Vault:certora/specs/Vault.spec"

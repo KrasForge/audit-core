@@ -61,10 +61,27 @@ _ORDER_VALIDATION_RE = re.compile(
     r"|\b_?(?:validate|verify|check|assert)\w*[Oo]rder\w*\s*\(")
 
 # Replay / source binding on a settlement: a consumed-order map, a nonce, or a
-# chain/order id check.
+# chain/order id check. The consumed-map alternatives are name-prefix/suffix
+# forms: the old literals required the map to be named exactly `filled` /
+# `used` / `settled`, so the `settledOrders[orderId]` / `usedOrders[orderId]`
+# a real settler writes did not count and a correctly replay-protected settler
+# was still flagged `unbound-settlement-oracle` at HIGH. `orderId` — named by
+# the docstring and the emitted rationale as one of the bindings — now counts
+# too, but only where it is actually *checked* (compared, or used as a map
+# key on a *consumed-order* map); a bare parameter mention such as
+# `_release(orderId)` binds nothing and must not silence the detector. (#2605)
+#
+# The map's *name* has to carry the consumed-order sense. A bare `[orderId]`
+# alternative also matched `orderData[orderId] = attestation` — storing the
+# attestation under the id is a data write, not a replay guard, and accepting it
+# silenced the labeled `intent_settle_oracle` benchmark case, which is exactly
+# the bug this detector exists for: the attestation is verified but never bound
+# to the order, so an attestation for order A settles order B.
 _REPLAY_BIND_RE = re.compile(
-    r"filled\s*\[|processed\s*\[|used\s*\[|consumed\s*\[|seen\s*\[|executed\s*\["
-    r"|settled\s*\[|\bnonce\b|chainId|require\s*\(\s*!|_markUsed|_consume")
+    r"\b\w*(?:filled|processed|used|consumed|seen|executed|settled|claimed)"
+    r"\w*\s*\["
+    r"|\borderId\s*==|==\s*orderId\b"
+    r"|\bnonce\b|chainId|require\s*\(\s*!|_markUsed|_consume")
 
 # A cross-chain oracle / attestation the settlement trusts.
 _ORACLE_RE = re.compile(

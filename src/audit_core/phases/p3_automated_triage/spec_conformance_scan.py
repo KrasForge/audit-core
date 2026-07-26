@@ -109,12 +109,23 @@ _ROLE_KEYWORD_BUCKETS: tuple[tuple[str, str], ...] = (
 )
 
 # TODO/FIXME markers that state an unmet REQUIREMENT (a spec seed), not cosmetics.
+#
+# The prefix alternation covers all three ways Solidity carries a comment: a
+# ``//`` line comment, a ``/* ... */`` block opener, and a ``*`` continuation
+# line inside a NatSpec block. It used to anchor on ``//+`` alone, so every
+# requirement-bearing marker written in a block comment — the form a
+# ``/** ... */`` NatSpec header naturally produces — was missed outright and the
+# seed never reached the review queue. The tail is ``(?!\*/)``-guarded so a
+# block marker's snippet stops at the closing delimiter instead of spilling into
+# whatever follows it on the same line. (#2736)
 _SPEC_MARKER_RE = re.compile(
-    r"//+\s*(?:TODO|FIXME|BUG|HACK|XXX)\b[^\n]*"
+    r"(?://+|/\*+|^[ \t]*\*+)\s*(?:TODO|FIXME|BUG|HACK|XXX)\b"
+    r"(?:(?!\*/)[^\n])*"
     r"(?:compulsor|mandator|must\b|should\b|require|enforce|missing|"
     r"before|not\s+safe|unsafe|vulnerab|incorrect|wrong|verify|check\b|"
-    r"snapshot|reentran|overflow|underflow|validate)[^\n]*",
-    re.IGNORECASE,
+    r"snapshot|reentran|overflow|underflow|validate)"
+    r"(?:(?!\*/)[^\n])*",
+    re.IGNORECASE | re.MULTILINE,
 )
 
 _FUNC_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
@@ -246,8 +257,17 @@ def find_spec_conformance_issues(
         code = strip_noncode(raw)
         raw_lines = raw.splitlines()
         code_lines = code.splitlines()
-        for i, line in enumerate(raw_lines):
-            fm = _FUNC_RE.search(line)
+        for i in range(len(raw_lines)):
+            # The declaration search reads the COMMENT-STRIPPED line, the same
+            # split the doc side already relies on. It used to search the raw
+            # line, so a doc line that merely *mentions* a function ("mirrors
+            # function configure() on the peer chain") was taken for a
+            # declaration: _signature_span then walked down into the real
+            # function below and supplied its enforcement, emitting a second,
+            # duplicate contradiction anchored to the comment — and naming
+            # whatever function the prose mentioned, which need not even exist
+            # in the file. (#2600)
+            fm = _FUNC_RE.search(code_lines[i] if i < len(code_lines) else "")
             if not fm:
                 continue
             doc = _preceding_doc(raw_lines, i)

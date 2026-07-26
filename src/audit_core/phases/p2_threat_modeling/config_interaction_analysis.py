@@ -158,23 +158,49 @@ def _setter_trusted(role: str, annotations: dict[str, str]) -> bool:
 
 # ── Resolution tracer ─────────────────────────────────────────────────
 
+# Precedence tiers a trace can resolve through. `build_config_graph` stamps
+# the "<surface>::default" node with eras[0] and the "<surface>::override"
+# node with eras[-1], so an override node only exists in the *last* era —
+# every earlier era sees the default tier alone. (#2526)
+TIER_DEFAULT = "default"
+TIER_OVERRIDE = "override"
+
+
+def tier_for_era(era: str, eras: list[str]) -> str:
+    """Return the precedence tier the config graph models for `era`.
+
+    Mirrors the era stamping in :func:`build_config_graph`. With no era model
+    (empty `eras`), or for an era the model doesn't know about, the full
+    precedence chain applies — there is nothing to narrow it by.
+    """
+    if not eras or era not in eras:
+        return TIER_OVERRIDE
+    return TIER_OVERRIDE if era == eras[-1] else TIER_DEFAULT
+
 
 def resolve_config(
     config_key: str,
     surfaces: list[ConfigSurface],
     era: str = "",
     message_id: str = "",
+    *,
+    tier: str = TIER_OVERRIDE,
 ) -> ResolutionTrace:
     """For a given config key, walk surfaces to find the resolved value.
 
-    The highest-precedence surface with a non-empty value wins.
+    The highest-precedence surface with a non-empty value wins. `tier` caps
+    that precedence: at `TIER_DEFAULT` the override values are not yet in
+    effect, so resolution stops at the default tier. `era` is only the label
+    stamped on the trace — it used to be *purely* decorative, letting a trace
+    claim one era while reporting another era's value (#2526); callers pick
+    the tier with :func:`tier_for_era` so the two agree.
     """
     chain: list[str] = []
     resolved = ""
     for s in surfaces:
         if s.name != config_key:
             continue
-        if s.overrideValue:
+        if s.overrideValue and tier == TIER_OVERRIDE:
             chain.append(f"{s.name}::override={s.overrideValue}")
             resolved = s.overrideValue
         elif s.defaultValue:
@@ -182,12 +208,25 @@ def resolve_config(
             if not resolved:
                 resolved = s.defaultValue
 
+    # An override-only surface resolves to nothing at the default tier. Say so
+    # — a bare empty value reads as "no such config", which is a different (and
+    # much less interesting) fact than "unset until the override lands". (#2526)
+    notes = ""
+    if not resolved and tier == TIER_DEFAULT and any(
+        s.name == config_key and s.overrideValue for s in surfaces
+    ):
+        notes = (
+            f"no default value for '{config_key}' — it is only set by the "
+            f"override tier, which is not in effect in era '{era}'"
+        )
+
     return ResolutionTrace(
         messageId=message_id,
         configKey=config_key,
         resolvedValue=resolved,
         chain=chain,
         era=era,
+        notes=notes,
     )
 
 
@@ -195,10 +234,39 @@ def trace_message_config(
     message_id: str,
     surfaces: list[ConfigSurface],
     era: str = "",
+    *,
+    tier: str = TIER_OVERRIDE,
 ) -> list[ResolutionTrace]:
     """Trace resolution for every unique config key in the surfaces."""
     keys = sorted({s.name for s in surfaces})
-    return [resolve_config(k, surfaces, era=era, message_id=message_id) for k in keys]
+    return [
+        resolve_config(k, surfaces, era=era, message_id=message_id, tier=tier)
+        for k in keys
+    ]
+
+
+def trace_message_config_across_eras(
+    message_id: str,
+    surfaces: list[ConfigSurface],
+    eras: list[str],
+) -> list[ResolutionTrace]:
+    """Trace resolution once per era, each resolved at that era's tier.
+
+    A single trace stamped `eras[0]` used to report the override value that
+    `build_config_graph` places in `eras[-1]`, so every rendered trace read
+    "Era: <old>" next to the *new* era's value (#2526). Emitting one trace per
+    era keeps `trace.era` and the era of the node supplying `resolvedValue` in
+    agreement. With no eras declared there is nothing to split by, so a single
+    unlabelled trace over the full precedence chain is returned.
+    """
+    if not eras:
+        return trace_message_config(message_id, surfaces)
+    out: list[ResolutionTrace] = []
+    for era in eras:
+        out.extend(trace_message_config(
+            message_id, surfaces, era=era, tier=tier_for_era(era, eras),
+        ))
+    return out
 
 
 # ── Scenario generators ──────────────────────────────────────────────
@@ -607,10 +675,18 @@ def _render_markdown(report: ConfigInteractionReport) -> str:
         lines.append("## Resolution Traces")
         lines.append("")
         for t in report.resolutionTraces:
-            lines.append(f"### {t.configKey} (message: {t.messageId or 'any'})")
-            lines.append(f"- **Resolved:** {t.resolvedValue}")
+            # The era belongs in the heading: there is now one trace per era
+            # per key, so identical headings would be indistinguishable. (#2526)
+            era_tag = f" @ {t.era}" if t.era else ""
+            lines.append(
+                f"### {t.configKey}{era_tag} (message: {t.messageId or 'any'})"
+            )
+            # "unset" ≠ "no such config" — spell the empty resolution out.
+            lines.append(f"- **Resolved:** {t.resolvedValue or '(unset)'}")
             lines.append(f"- **Era:** {t.era}")
             lines.append(f"- **Chain:** {' → '.join(t.chain)}")
+            if t.notes:
+                lines.append(f"- **Note:** {t.notes}")
             lines.append("")
 
     # ── In-flight transition scenarios
@@ -736,8 +812,10 @@ def analyze_config_interactions(
     # Build config graph
     nodes, edges = build_config_graph(inp)
 
-    # Generate resolution traces (one per surface key)
-    traces = trace_message_config("generic", inp.surfaces, era=inp.eras[0] if inp.eras else "")
+    # Generate resolution traces (one per surface key *per era*) — a single
+    # trace stamped inp.eras[0] resolved through the override tier that lives
+    # in inp.eras[-1], mislabelling every trace on a multi-era input. (#2526)
+    traces = trace_message_config_across_eras("generic", inp.surfaces, inp.eras)
 
     # Generate scenarios from all generators
     scenarios: list[ConfigScenario] = []

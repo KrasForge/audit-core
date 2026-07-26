@@ -219,8 +219,12 @@ _PULL_SCOPE_RE = re.compile(
 # The explicitly-unsafe reads (skip the publish-time staleness check entirely).
 _PYTH_UNSAFE_RE = re.compile(r"\bget(?:Ema)?PriceUnsafe\s*\(")
 # A plain price read (getPrice / getEmaPrice) — not the age-bounded NoOlderThan
-# variant and not the Unsafe variant (both carry their own suffix).
-_PYTH_READ_RE = re.compile(r"\bget(?:Ema)?Price\s*\(")
+# variant and not the Unsafe variant (both carry their own suffix). Anchored on
+# the receiver: without one, a bare `getPrice(` matched a call to the contract's
+# *own* already-safe helper, so a correct Pyth adapter was reported twice for
+# reading its own guarded wrapper. Requiring `<recv>.` keeps the detector on
+# reads of the Pyth contract itself. (#2637)
+_PYTH_READ_RE = re.compile(r"\.\s*get(?:Ema)?Price\s*\(")
 # The confidence band being consulted.
 _PYTH_CONF_RE = re.compile(r"\.conf\b|\bconf\b")
 # The freshness guards: a same-tx update, or an age-bounded read.
@@ -373,15 +377,22 @@ _PUBLISHER_SCOPE_RE = re.compile(
     re.IGNORECASE)
 # The trust set being assigned: signer allow-list / unique-signer threshold, or
 # the API3 dAPI-name / data-feed-id / proxy mapping.
+# The bare `dapiName =` / `dataFeedId =` / `proxy =` alternatives carried no
+# anchor tying the write to a *state* slot, so an ordinary local declaration
+# (`bytes32 dataFeedId = id;`, `address proxy = proxies[dapi];` — the canonical
+# API3 reader idiom) read as a publisher-trust assignment. Require the name to
+# start the statement, i.e. no preceding type token. (#2640)
 _TRUST_ASSIGN_RE = re.compile(
     r"authorisedSigners\s*\[[^\]]*\]\s*=(?!=)"
     r"|uniqueSignersThreshold\s*=(?!=)"
     r"|dapiNameToDataFeedId\s*\[[^\]]*\]\s*=(?!=)"
-    r"|dapiName\s*=(?!=)"
-    r"|dataFeedId\s*=(?!=)"
-    r"|\bproxy\s*=(?!=)"
+    r"|(?:^|[;{}])\s*(?:dapiName|dataFeedId|proxy)\s*=(?!=)"
     r"|setProxy\s*\(",
-    re.IGNORECASE)
+    re.IGNORECASE | re.MULTILINE)
+# A read-only function cannot assign state at all, so it can never be a trust
+# setter — the loop never filtered these, and every `view` API3 reader was
+# reported as an unguarded publisher-trust setter. (#2640)
+_VIEW_FN_RE = re.compile(r"\b(?:view|pure)\b")
 # An access-control / verification guard on the setter (modifier or inline).
 _TRUST_GUARD_RE = re.compile(
     r"onlyOwner|onlyRole|onlyGovernance|onlyAdmin|onlyManager|_checkOwner"
@@ -399,6 +410,11 @@ def find_pull_oracle_publisher_trust(
         if not _PUBLISHER_SCOPE_RE.search(text):
             continue
         for name, body, line in _func_sig_bodies(text):
+            # `body` here includes the signature, so the state-mutability keyword
+            # is visible. (#2640)
+            sig = body[:body.find("{")] if "{" in body else body
+            if _VIEW_FN_RE.search(sig):
+                continue
             if not _TRUST_ASSIGN_RE.search(body):
                 continue
             if _TRUST_GUARD_RE.search(body):

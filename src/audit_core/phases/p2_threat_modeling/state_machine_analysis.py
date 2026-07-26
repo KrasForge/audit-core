@@ -10,7 +10,8 @@ Extracts state machines from Solidity source code by:
 
 Then assembles a transition graph and runs six risk analyses:
   A1. Unguarded transitions (no require/if on current state)
-  A2. Missing transitions (enum members with no outgoing edge)
+  A2. Unused states (enum members with no transitions at all; the dead-end half
+      was unsatisfiable by construction — see `_analyze_missing_transitions`)
   A3. Backward transitions (edges that go "up" in enum order)
   A4. Access-control gaps on state-changing functions
   A5. Temporal ordering issues (block.timestamp in guards)
@@ -324,6 +325,32 @@ def _discover_state_vars(
 # ── Pass 3: Transition extraction ──────────────────────────────────────────
 
 
+def _func_header(text: str, fm: re.Match[str], end: int) -> str:
+    """Return a function's header — signature plus attribute/modifier list.
+
+    The header used to be "match start + 200 characters", capped only at the
+    *next function* match. `_RE_FUNCTION` never matches `modifier`, so anything
+    declared between two functions bled into the header: a
+    `modifier onlyOwner() { require(msg.sender == owner ...` following a
+    permissionless function landed inside it, `_RE_ACCESS_MODIFIER` matched the
+    modifier *definition*, and the function was recorded as access-controlled —
+    silently suppressing its high-severity A4 no-access-control finding. The
+    attribute list always sits between the parameter `)` and the body `{` (or
+    the `;` of a bodyless interface/abstract declaration), so those are the
+    sound bounds. Source with neither degrades to the old bounded window rather
+    than swallowing the rest of the file. (#2495)
+    """
+    brace = text.find("{", fm.end())
+    semi = text.find(";", fm.end())
+    if brace != -1 and (semi == -1 or brace < semi):
+        header_end = brace
+    elif semi != -1:
+        header_end = semi
+    else:
+        header_end = fm.end() + 200
+    return text[fm.start():min(header_end, end)]
+
+
 def _extract_transitions(
     files: list[Path], repo: Path, var_names: set[str], enum_names: set[str],
 ) -> list[dict]:
@@ -346,10 +373,8 @@ def _extract_transitions(
             end = func_matches[i + 1].start() if i + 1 < len(func_matches) else len(text)
             # group(1) is None for constructor/receive/fallback
             fname = fm.group(1) or fm.group(0).split("(")[0].strip()
-            # Grab lines from function start to next function
-            header_end = min(fm.end() + 200, end)
-            header_text = text[fm.start():header_end]
-            func_ranges.append((start, end, fname, header_text))
+            # Header = signature + attribute list, bounded at the body brace.
+            func_ranges.append((start, end, fname, _func_header(text, fm, end)))
 
         for m in _RE_STATE_ASSIGNMENT.finditer(text):
             var_name = m.group(1)
@@ -409,7 +434,7 @@ def _extract_transitions(
 def _extract_guards(
     files: list[Path], repo: Path, var_names: set[str],
 ) -> list[dict]:
-    """Return list of {varName, fromState, function, type, file, line}."""
+    """Return list of {varName, fromState, function, contract, type, file, line}."""
     guards: list[dict] = []
     for fpath in files:
         try:
@@ -418,6 +443,8 @@ def _extract_guards(
             continue
         rel = str(fpath.relative_to(repo))
 
+        contracts_pos = [(m.start(), m.group(1)) for m in _RE_CONTRACT.finditer(text)]
+
         func_matches = list(_RE_FUNCTION.finditer(text))
         func_ranges: list[tuple[int, int, str]] = []
         for i, fm in enumerate(func_matches):
@@ -425,6 +452,19 @@ def _extract_guards(
             end = func_matches[i + 1].start() if i + 1 < len(func_matches) else len(text)
             fname = fm.group(1) or fm.group(0).split("(")[0].strip()
             func_ranges.append((start, end, fname))
+
+        # Modifier bodies are carved out of those ranges. `_RE_FUNCTION` never
+        # matches `modifier`, so a modifier declared *after* a function extended
+        # that function's range and its `require(state == X)` was booked to the
+        # (unrelated) preceding function — suppressing that function's
+        # unguarded-transition finding and drawing a phantom guarded edge, purely
+        # as a function of declaration order. A modifier's own state guard is
+        # already extracted by `_extract_modifier_guards`. (#2524)
+        mod_spans: list[tuple[int, int]] = []
+        for md in _RE_MODIFIER_DEF.finditer(text):
+            body_start = md.end()
+            body = _modifier_body(text, body_start)
+            mod_spans.append((md.start(), body_start + len(body)))
 
         for pattern, guard_type in [
             (_RE_STATE_GUARD, "require"),
@@ -435,6 +475,8 @@ def _extract_guards(
                 var_name = m.group(1)
                 if var_name not in var_names:
                     continue
+                if any(s <= m.start() < e for s, e in mod_spans):
+                    continue  # modifier-body guard — not this function's (#2524)
                 member = m.group(3)
                 # A negative check (`state != X`) excludes X — it does not
                 # assert the current state IS X, so its member must not be used
@@ -453,11 +495,23 @@ def _extract_guards(
                         func_name = fname
                         break
                 line_no = text[:m.start()].count("\n") + 1
+
+                # Enclosing contract — a guard is only ever this contract's, so
+                # record it (as `_extract_transitions` does) and let assembly
+                # key on it instead of the bare function name. (#2496)
+                enclosing = ""
+                for cpos, cname in contracts_pos:
+                    if cpos < m.start():
+                        enclosing = cname
+                    else:
+                        break
+
                 guards.append({
                     "varName": var_name,
                     "fromState": member,
                     "negated": negated,
                     "function": func_name,
+                    "contract": enclosing,
                     "type": guard_type,
                     "file": rel,
                     "line": line_no,
@@ -539,10 +593,15 @@ def _assemble_machines(
     for sv in state_vars:
         var_to_enum[sv["varName"]] = enum_index.get(sv["enumName"], {})
 
-    # Index: function → guards
-    func_guards: dict[str, list[dict]] = {}
+    # Index: (contract, file, function) → guards. Keying on the bare function
+    # name made guards global across every contract and file, so a guard in one
+    # contract was attached to a same-named function in an unrelated one —
+    # inventing a fromState that isn't even a member of that machine's enum and
+    # suppressing its unguarded-transition finding. (#2496)
+    func_guards: dict[tuple[str, str, str], list[dict]] = {}
     for g in guards:
-        func_guards.setdefault(g["function"], []).append(g)
+        guard_key = (g.get("contract", ""), g.get("file", ""), g["function"])
+        func_guards.setdefault(guard_key, []).append(g)
 
     # Group transitions by enum
     enum_transitions: dict[str, list[dict]] = {}
@@ -550,7 +609,7 @@ def _assemble_machines(
         enum_transitions.setdefault(t["enumName"], []).append(t)
 
     machines: list[StateMachine] = []
-    seen: set[tuple[str, str]] = set()
+    seen: set[tuple[str, str, str, str]] = set()
 
     # Build modifier usage index: scan raw transitions for modifier names in headers
     # We need raw file data for this, so we'll do a lightweight cross-ref here.
@@ -559,9 +618,13 @@ def _assemble_machines(
     for sv in state_vars:
         enum_name = sv["enumName"]
         contract = sv.get("contract", "")
-        # Key machines on (contract, enum): a shared enum (e.g. `enum Phase`)
-        # used by two contracts must not collapse into a single machine. (#985)
-        key = (contract, enum_name)
+        # Key machines on (file, contract, enum, variable): a shared enum (e.g.
+        # `enum Phase`) used by two contracts must not collapse into a single
+        # machine (#985), and neither must two state variables of the SAME enum
+        # inside one contract (`Status buyerState; Status sellerState;`) — the
+        # old (contract, enum) key dropped every variable after the first, and
+        # with it that variable's whole machine and all of its risks. (#2494)
+        key = (sv.get("file", ""), contract, enum_name, sv["varName"])
         if key in seen:
             continue
         seen.add(key)
@@ -583,11 +646,18 @@ def _assemble_machines(
 
         built_transitions: list[StateMachineTransition] = []
         for t in raw_trans:
-            # Find guard (fromState) for this transition's function
-            func_g = func_guards.get(t["function"], [])
+            # Find guard (fromState) for this transition's own contract+file+
+            # function — never another contract's same-named function. (#2496)
+            func_g = func_guards.get(
+                (t.get("contract", ""), t.get("file", ""), t["function"]), [],
+            )
             from_state = ""
             guard_str = ""
             for g in func_g:
+                # A guard whose state isn't a member of THIS enum belongs to a
+                # different machine; it can never be this one's fromState. (#2496)
+                if g["fromState"] not in members:
+                    continue
                 if g.get("negated"):
                     # Negative guard: record the != sense and leave fromState
                     # unset (it excludes a state, not asserts one). (#984)
@@ -602,7 +672,11 @@ def _assemble_machines(
             mod_guard = ""
             func_header = t.get("funcHeader", "")
             for mod_name, required_state in modifier_guards.items():
-                if mod_name in func_header:
+                # Word-boundary match: a bare substring test let a modifier name
+                # that merely appears inside a longer identifier (or, before
+                # #2495 bounded the header, inside the following declaration)
+                # invent a phantom modifierGuard. (#2495)
+                if re.search(rf"\b{re.escape(mod_name)}\b", func_header):
                     mod_guard = f"{mod_name}(requires {required_state})"
                     if not from_state:
                         from_state = required_state
@@ -643,7 +717,9 @@ def _assemble_machines(
             (t.fromState, t.toState) if t.fromState else (entry_state, t.toState)
             for t in built_transitions
         ]
-        unreachable = analyze_states(members, _edges, entry_state).unreachable
+        # `.unreachable` is an immutable tuple (#2550); StateMachine declares a
+        # list, so materialise one rather than storing the value object's field.
+        unreachable = list(analyze_states(members, _edges, entry_state).unreachable)
 
         machines.append(StateMachine(
             enumName=enum_name,
@@ -685,12 +761,24 @@ def _analyze_unguarded_transitions(machines: list[StateMachine]) -> list[StateMa
 
 
 def _analyze_missing_transitions(machines: list[StateMachine]) -> list[StateMachineRisk]:
-    """A2: Enum members with no outgoing transition edge.
+    """A2: Enum members with no transitions at all (``unused-state``).
 
-    The dead-end / unused decisions are the ``statemachine.dl`` negation rules
-    (``st_dead_end`` / ``st_unused``, #2017) — "has an incoming edge but no
-    outgoing one" / "has no transitions at all" as negation-as-failure over the
+    The unused decision is the ``statemachine.dl`` negation rule (``st_unused``,
+    #2017) — "has no transitions at all" as negation-as-failure over the
     transition edges, rather than hand-rolled set arithmetic.
+
+    There is deliberately no ``missing-outgoing-transition`` risk. It used to be
+    emitted for a dead end that was "not declared terminal", but
+    ``_assemble_machines`` derives ``terminalStates`` from exactly the same
+    dead-end condition (``m in to_states and m not in from_states and m != entry``,
+    which is ``st_dead_end`` restricted to declared members), so
+    ``deadEnds ∩ members ⊆ terminalStates ∪ {entryState}`` and the branch was
+    unsatisfiable — dead code that only ever looked like coverage. (#2549)
+    Solidity carries no "this state is final" declaration, so the intentional
+    terminal state (``Closed``) and the accidental dead end are indistinguishable
+    here; guessing from the member's *name* would emit a low-severity false alarm
+    on every ordinary terminal state, so the signal is withheld instead. Re-add
+    it only alongside a real declaration signal (an annotation or a spec).
     """
     from audit_core.phases.p2_threat_modeling.statemachine_datalog import (
         analyze_states,
@@ -700,26 +788,10 @@ def _analyze_missing_transitions(machines: list[StateMachine]) -> list[StateMach
     for sm in machines:
         # Include unguarded transitions (fromState "") so their target still counts
         # as "has incoming" — matching the prior to_states set. "" is not a declared
-        # state, so it never becomes a dead-end/unused finding itself.
+        # state, so it never becomes an unused finding itself.
         edges = [(t.fromState, t.toState) for t in sm.transitions]
         derived = analyze_states(sm.enumMembers, edges, sm.entryState)
         for member in sm.enumMembers:
-            if member in derived.deadEnds:
-                # Has incoming but no outgoing — could be terminal (OK) or dead-end (risk).
-                # Only flag if it's NOT in terminalStates.
-                if member not in sm.terminalStates and member != sm.entryState:
-                    risks.append(StateMachineRisk(
-                        category="missing-outgoing-transition",
-                        severity="low",
-                        contract=sm.contract,
-                        function="",
-                        fromState=member,
-                        toState="",
-                        description=(
-                            f"State {member} in {sm.enumName} has incoming transitions "
-                            f"but no outgoing transitions — may be unintentional dead-end"
-                        ),
-                    ))
             if member in derived.unused and member != sm.entryState:
                 risks.append(StateMachineRisk(
                     category="unused-state",

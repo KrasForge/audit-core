@@ -13,6 +13,7 @@ Two shapes are covered:
 
 from __future__ import annotations
 
+from audit_core.phases.p3_automated_triage._solparse import line_of
 from audit_core.phases.p3_automated_triage.account_compat_scan import (
     find_account_compat_issues,
     scan_findings,
@@ -238,6 +239,65 @@ contract C {
     assert hits[0].line == 4
     # the snippet is taken from the raw source line
     assert "transferFrom" in hits[0].snippet
+
+
+# -- line numbering agrees with ``_solparse.line_of`` ------------------------
+
+def test_erc721_line_number_matches_line_of_on_form_feed_source():
+    # A source carrying a form feed reported the NFT-transfer finding one line
+    # too high: the loop numbered with ``str.splitlines()``, which breaks on
+    # ``\f`` as well as ``\n``, while ``_solparse.line_of`` counts ``\n`` only.
+    # The auditor opening the reported line lands on the wrong statement. (#2770)
+    src = (
+        "contract C {\n"
+        "\x0c    function move(address nft, address to, uint256 id) external {\n"
+        "        IERC721(nft).transferFrom(msg.sender, to, id);\n"
+        "    }\n"
+        "}\n"
+    )
+    hits = [i for i in _issues(src) if i.shape == "unsafe-erc721-transfer"]
+    assert len(hits) == 1
+    assert hits[0].line == line_of(src, src.index(".transferFrom"))
+    assert hits[0].line == 3
+    assert "transferFrom" in hits[0].snippet
+
+
+def test_both_shapes_use_the_same_line_scheme_on_form_feed_source():
+    # Both shapes in one form-feed-carrying file must anchor on the same
+    # ``\n``-based numbering; previously the NFT hit was shifted by the form feed
+    # while the ecrecover hit (``line_of``) was not, so the same file reported two
+    # disagreeing line numbers for adjacent statements. (#2770)
+    src = (
+        "contract C {\n"
+        "\x0c    function f(address nft, address to, uint256 id,\n"
+        "               bytes32 h, uint8 v, bytes32 r, bytes32 s) external {\n"
+        "        IERC721(nft).transferFrom(msg.sender, to, id);\n"
+        "        address signer = ecrecover(h, v, r, s);\n"
+        "    }\n"
+        "}\n"
+    )
+    lines = {i.shape: i.line for i in _issues(src)}
+    assert lines["unsafe-erc721-transfer"] == line_of(src, src.index(".transferFrom"))
+    assert lines["missing-erc1271-support"] == line_of(src, src.index("ecrecover("))
+    assert lines["missing-erc1271-support"] - lines["unsafe-erc721-transfer"] == 1
+
+
+def test_snippet_tracks_the_reported_line_on_form_feed_source():
+    # The raw snippet is indexed by the reported line number, so the raw-line list
+    # has to be split the same way; a ``splitlines()``-built list paired with a
+    # ``line_of`` line number quoted the wrong source line back to the auditor for
+    # the ecrecover shape. (#2770)
+    src = (
+        "contract C {\n"
+        "\x0c    function auth(bytes32 h, uint8 v, bytes32 r, bytes32 s) external {\n"
+        "        address signer = ecrecover(h, v, r, s);\n"
+        "    }\n"
+        "}\n"
+    )
+    hits = [i for i in _issues(src) if i.shape == "missing-erc1271-support"]
+    assert len(hits) == 1
+    assert hits[0].line == 3
+    assert hits[0].snippet.startswith("address signer = ecrecover(")
 
 
 # -- static-analysis output shape --------------------------------------------

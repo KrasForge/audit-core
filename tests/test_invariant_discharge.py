@@ -90,3 +90,55 @@ def test_mcp_wiring(tmp_path) -> None:
     assert data["status"] == "run"
     assert data["tautologies"] == 1
     assert (p5 / "invariant-discharge.md").exists()
+
+
+# ── Phase 5 review: invariant-discharge regressions ──────────────────────
+
+
+def test_classify_degrades_without_z3(monkeypatch):
+    # `classify` is a module-level public function that referenced `z3.Solver()`
+    # with no HAS_Z3 guard — only `run_invariant_discharge` checked — so a
+    # direct caller in a z3-less environment got `NameError: name 'z3' is not
+    # defined` instead of the module's documented graceful degradation. (#2341)
+    monkeypatch.setattr(idis, "HAS_Z3", False)
+    assert idis.classify("a <= b") == idis.UNAVAILABLE
+
+
+def test_subtraction_detection_distinguishes_unary_minus():
+    # An invariant whose whole content is "this subtraction does not underflow"
+    # is a tautology over unbounded reals but a genuine uint256 property. (#2314)
+    assert idis._has_subtraction("totalAssets() >= totalAssets() - fees()")
+    assert idis._has_subtraction("x >= (a - b)")
+    assert not idis._has_subtraction("a <= b")
+    assert not idis._has_subtraction("a <= -1")
+
+
+@pytest.mark.skipif(not idis.HAS_Z3, reason="requires z3")
+def test_reals_only_tautology_is_not_degenerate():
+    # `t0 >= t0 - t1` with `t1 >= 0` is unsat-to-falsify over ℝ, so it was
+    # flagged degenerate and the reviewer/fuzz lane were told to discard it —
+    # although over uint256 it is exactly the underflow property worth fuzzing.
+    # (#2314)
+    res = idis.run_invariant_discharge({"candidateInvariants": [{
+        "id": "INV-1", "machineCheckable": True,
+        "expression": "totalAssets() >= totalAssets() - fees()",
+    }]})
+    v = res.verdicts[0]
+    assert v.verdict == "tautology"
+    assert v.degenerate is False
+    assert "underflow" in v.note
+
+
+@pytest.mark.skipif(not idis.HAS_Z3, reason="requires z3")
+def test_preservation_label_does_not_claim_a_per_invariant_proof():
+    # The CHC lemma is input-independent — it takes no arguments and its query
+    # is constant — so labelling each contingent bound
+    # "preserved-under-monotone-transition" advertised a proof about that
+    # invariant that was never made. (#2313)
+    res = idis.run_invariant_discharge({"candidateInvariants": [{
+        "id": "INV-1", "machineCheckable": True,
+        "expression": "totalBorrows() <= totalSupply()",
+    }]})
+    label = res.verdicts[0].preservation
+    assert label
+    assert "not verified for this protocol" in label

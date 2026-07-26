@@ -74,8 +74,32 @@ def _has_getter(source: str, name: str) -> bool:
     # A public state variable: `... public [constant|immutable] <name> (=|;)`;
     # the `[^;{}()]*` gap keeps the match inside a single declaration so an
     # internal var after a public one, or a param inside a body, cannot leak in.
-    return re.search(
-        r"\bpublic\b[^;{}()]*\b" + esc + r"\b\s*(?:=|;)", src) is not None
+    #
+    # ...but only when its compiler-generated getter takes NO arguments. A
+    # public `mapping(address => uint256) queuedShares` also matched, so the
+    # library emitted `target.queuedShares()` — `TypeError: Wrong argument
+    # count for function call: 0 arguments given but expected 1` — and the whole
+    # generated suite failed to build. Same exposure for `debt`, `cap`, `line`,
+    # `Art`, `supply` and any public array. #1803 covered visibility; this is the
+    # arity half of the same compilability class. (#2270)
+    for m in re.finditer(r"\bpublic\b[^;{}()]*\b" + esc + r"\b\s*(?:=|;)", src):
+        decl = _declaration_around(src, m.start())
+        if not _KEYED_GETTER_RE.search(decl):
+            return True
+    return False
+
+
+#: A declaration whose compiler-generated getter takes a key/index argument:
+#: any `mapping(...)` and any array (`T[]` / `T[N]`), including nested forms.
+_KEYED_GETTER_RE = re.compile(r"\bmapping\s*\(|\]\s")
+
+
+def _declaration_around(src: str, index: int) -> str:
+    """The single `;`-terminated declaration containing *index*. (#2270)"""
+    start = src.rfind(";", 0, index) + 1
+    start = max(start, src.rfind("}", 0, index) + 1, src.rfind("{", 0, index) + 1)
+    end = src.find(";", index)
+    return src[start:end if end != -1 else len(src)]
 
 
 def _actor_holdings(instance: str) -> str:
@@ -185,6 +209,60 @@ def _first_present(s: str, names: tuple[str, ...]) -> str | None:
     return None
 
 
+def _has_burn_path(source: str) -> bool:
+    """True when the pool exposes a liquidity-removal entry point. (#2317)"""
+    scope = _strip_comments(_contract_body(source, _primary_contract(source, "")))
+    return bool(re.search(
+        r"\bfunction\s+(?:burn|removeLiquidity\w*|withdraw\w*|exit\w*)\s*\(",
+        scope,
+    ))
+
+
+def _has_payable_entry(source: str) -> bool:
+    """True when the target has a payable entry point / receive fallback. (#2316)"""
+    scope = _strip_comments(_contract_body(source, _primary_contract(source, "")))
+    if re.search(r"\breceive\s*\(\s*\)\s*external\s+payable", scope):
+        return True
+    if re.search(r"\bfallback\s*\([^)]*\)[^{;]*\bpayable\b", scope):
+        return True
+    return bool(re.search(
+        r"\bfunction\s+\w+\s*\((?:[^()]|\([^()]*\))*\)[^{;]*\bpayable\b", scope))
+
+
+_INHERITS_RE = re.compile(r"\bcontract\s+\w+\s+is\s+[^{]+\{")
+
+
+def _may_inherit_getters(source: str) -> bool:
+    """True when the primary contract has a base list. (#2315)
+
+    ``_is_erc20`` / ``_is_erc4626`` classify on a loose textual ``_has()`` match
+    (which does not strip comments), but the emission site was not re-gated on
+    the getters being callable — so a file whose only occurrence of ``ERC20`` is
+    the comment ``// this vault wraps an ERC20 asset`` got
+    ``erc20_balance_within_supply``, and ``forge build`` failed with
+    ``Member "balanceOf" not found``, taking the whole suite with it.
+
+    The loose classifier is load-bearing and must stay: the common inheritance
+    shape (``contract MyVault is ERC4626`` with the base in another file, so the
+    body-scoped ``_has_getter`` sees nothing) compiles clean. So the getter check
+    is skipped exactly when a base is present, and applied otherwise.
+    """
+    body = _contract_body(source, _primary_contract(source, ""))
+    # `_contract_body` returns the body; the base list is on the header, so look
+    # at the whole source for a header whose contract name matches.
+    name = _primary_contract(source, "")
+    if not name:
+        return False
+    header = re.search(rf"\bcontract\s+{re.escape(name)}\b([^{{]*)\{{", source)
+    return bool(header and header.group(1).strip().startswith("is")) or bool(
+        _INHERITS_RE.search(body))
+
+
+def _callable_or_inherited(source: str, *names: str) -> bool:
+    """Every *name* is a real zero-arg getter, or a base may supply it. (#2315)"""
+    return all(_has_getter(source, n) for n in names) or _may_inherit_getters(source)
+
+
 def library_invariants(source_text: str, instance: str = "target") -> list[Invariant]:
     """Return protocol-type invariant templates for a target's source.
 
@@ -198,6 +276,11 @@ def library_invariants(source_text: str, instance: str = "target") -> list[Invar
     is_4626 = _is_erc4626(source_text)
     is_ve = _is_vetoken(source_text)
 
+    # Only emit when the getters are actually callable on the target, or a base
+    # contract may supply them (see `_callable_or_inherited`). (#2315)
+    if is_4626 and not _callable_or_inherited(
+            source_text, "convertToAssets", "totalSupply", "totalAssets"):
+        is_4626 = False
     if is_4626:
         invs.append(Invariant(
             "erc4626_share_solvency",
@@ -213,7 +296,8 @@ def library_invariants(source_text: str, instance: str = "target") -> list[Invar
     # voting power, not a fungible unit; it emits its own lock-conservation
     # invariant below (same bound, ve-appropriate framing), so skip the generic
     # ERC20 one here to avoid a byte-identical duplicate assertion.
-    if (is_4626 or _is_erc20(source_text)) and not is_ve:
+    if ((is_4626 or _is_erc20(source_text)) and not is_ve
+            and _callable_or_inherited(source_text, "balanceOf", "totalSupply")):
         invs.append(Invariant(
             "erc20_balance_within_supply",
             f"{_actor_holdings(t)} <= {t}.totalSupply()",
@@ -222,11 +306,28 @@ def library_invariants(source_text: str, instance: str = "target") -> list[Invar
             "test contract, so the bound is not vacuously true)"))
 
     if _is_amm(source_text):
-        invs.append(Invariant(
-            "amm_constant_product",
-            f"{t}.reserve0() * {t}.reserve1() >= {t}.kLast()",
-            "the constant product does not fall below the last checkpoint "
-            "(fees only grow it)"))
+        # `reserve0 * reserve1 >= kLast` does NOT hold across a liquidity burn:
+        # removing liquidity lowers k, and in Uniswap-V2 `kLast` is only
+        # refreshed when the protocol fee is on. Fuzzing any pool with a
+        # burn/withdraw path produced a violation that was not a bug, consuming
+        # triage effort and landing in test-results.json as a real invariant
+        # break. Emit the bound only for a pool with no burn path; otherwise
+        # emit the burn-safe reserves-back-the-supply property instead. (#2317)
+        if not _has_burn_path(source_text):
+            invs.append(Invariant(
+                "amm_constant_product",
+                f"{t}.reserve0() * {t}.reserve1() >= {t}.kLast()",
+                "the constant product does not fall below the last checkpoint "
+                "(fees only grow it); emitted only because this pool exposes no "
+                "liquidity-burn path, across which k legitimately falls"))
+        elif _has_getter(source_text, "totalSupply"):
+            invs.append(Invariant(
+                "amm_reserves_back_supply",
+                f"{t}.totalSupply() == 0 || "
+                f"({t}.reserve0() > 0 && {t}.reserve1() > 0)",
+                "a pool with outstanding LP shares holds reserves on both sides "
+                "(burn-safe: unlike a kLast bound, this survives a liquidity "
+                "removal, which legitimately lowers k)"))
 
     if _is_lending(source_text):
         # Pick the getter actually exposed on each side; only emit when both are
@@ -421,10 +522,20 @@ def library_invariants(source_text: str, instance: str = "target") -> list[Invar
     if _is_router(source_text):
         # A swap router should custody no funds at rest; leftover native ETH is
         # sweepable by anyone (31.3), so every call must end zero-balance.
-        invs.append(Invariant(
-            "router_no_leftover_native",
-            f"address({t}).balance == 0",
-            "the router holds no native ETH at rest; a leftover balance is "
-            "sweepable by anyone, so every call must end zero-balance"))
+        #
+        # This is only falsifiable if the campaign can actually send the target
+        # ETH. The fuzz harness funds the actors and now passes `{value: pValue}`
+        # on payable entry points (#2302), so a payable router can strand ETH and
+        # trip this. A router with no payable entry point cannot receive any, so
+        # the assertion would be a permanent `0 == 0` that is nevertheless
+        # reported in `machineChecked` — an unfalsifiable MEV-family invariant
+        # counted as asserted, while a router that really strands ETH goes
+        # undetected. Withhold it there rather than bank a tautology. (#2316)
+        if _has_payable_entry(source_text):
+            invs.append(Invariant(
+                "router_no_leftover_native",
+                f"address({t}).balance == 0",
+                "the router holds no native ETH at rest; a leftover balance is "
+                "sweepable by anyone, so every call must end zero-balance"))
 
     return invs

@@ -44,14 +44,21 @@ _MID_INDEX_RE = re.compile(r"\[\s*mid\s*\]")
 
 # Divergences from the OZ reference (`ckpts[mid].fromBlock > blockNumber` →
 # `high = mid` else `low = mid + 1`; `return high == 0 ? 0 : ckpts[high-1]`).
-# A non-strict boundary comparator on the checkpoint key selects the wrong side.
+# A non-strict boundary comparator on the checkpoint key selects the wrong side —
+# but only when it is the *upper* update it guards (see `_nonstrict_drives_upper`).
 _NONSTRICT_CMP_RE = re.compile(
     r"\.(?:fromBlock|key|_?blockNumber)\s*(?:>=|<=)"
     r"|(?:>=|<=)\s*(?:blockNumber|_blockNumber|_key\b)")
 # `low = mid;` drops the `+ 1` (infinite loop / off-by-one).
 _LOW_EQ_MID_RE = re.compile(r"\blow\s*=\s*mid\s*;")
+# `high = mid;` — the OZ upper-bound update. Written with the `+ 1` variant below
+# excluded by construction: `mid` must be followed by the statement terminator.
+_HIGH_EQ_MID_RE = re.compile(r"\b(?:high|upper|hi)\s*=\s*mid\s*;")
 # `high = mid + 1;` overshoots the upper bound (OZ uses `high = mid`).
 _HIGH_EQ_MID_PLUS_RE = re.compile(r"\bhigh\s*=\s*mid\s*\+")
+# The `if (` head of a conditional, used to pair a comparator with the branch it
+# actually drives.
+_IF_RE = re.compile(r"\bif\s*\(")
 # An empty-history dereference `ckpts[high - 1]` with no `high == 0` / length
 # guard underflows / reads the wrong slot when there are no checkpoints.
 _HIGH_MINUS1_RE = re.compile(r"\[\s*(?:high|upper|hi)\s*-\s*1\s*\]")
@@ -88,6 +95,15 @@ _SUPER_MOVE_CALL_RE = re.compile(
 # A delegation entry point is defined (for the "delegation defined but no hook"
 # case).
 _DELEGATE_DEF_RE = re.compile(r"\bfunction\s+_?delegate(?:BySig)?\s*\(")
+# An abstract votes *base* — OZ v5 `Votes.sol`, the canonical ERC-5805 base. It
+# owns the delegation + checkpoint machinery but deliberately holds no token
+# balances: it *defines* `_transferVotingUnits` for the derived token's `_update`
+# to call, and/or leaves the voting-unit supply abstract (`_getVotingUnits`
+# declared with no body). The move-on-transfer hook lives in the consumer's file
+# by design, so 10.8b previously read that split as a missing hook and flagged the
+# reference implementation itself at high severity (#2568).
+_VOTES_BASE_DEF_RE = re.compile(r"\bfunction\s+_transferVotingUnits\s*\(")
+_ABSTRACT_UNITS_RE = re.compile(r"\bfunction\s+_getVotingUnits\s*\([^)]*\)[^{;]*;")
 # The transfer hooks that must move voting power.
 _HOOK_NAMES = ("_afterTokenTransfer", "_update")
 _HOOK_DEF_RE = re.compile(r"\bfunction\s+(?:_afterTokenTransfer|_update)\s*\(")
@@ -135,16 +151,76 @@ def _func_bodies(text: str) -> list[tuple[str, str, int]]:
     return out
 
 
+def _if_branches(body: str) -> list[tuple[str, str]]:
+    """``(condition, then-branch)`` text pairs for every ``if`` in *body*.
+
+    Needed because a comparator only means something together with the branch it
+    drives — see `_nonstrict_drives_upper` (#2567). An unbalanced / truncated
+    conditional is skipped rather than guessed at.
+    """
+    out: list[tuple[str, str]] = []
+    for m in _IF_RE.finditer(body):
+        depth, j = 0, m.end() - 1
+        while j < len(body):
+            if body[j] == "(":
+                depth += 1
+            elif body[j] == ")":
+                depth -= 1
+                if depth == 0:
+                    break
+            j += 1
+        if j >= len(body):
+            continue
+        cond = body[m.end():j]
+        k = j + 1
+        while k < len(body) and body[k].isspace():
+            k += 1
+        if k < len(body) and body[k] == "{":
+            depth, e = 0, k
+            while e < len(body):
+                if body[e] == "{":
+                    depth += 1
+                elif body[e] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                e += 1
+            then = body[k:e + 1]
+        else:
+            semi = body.find(";", k)
+            then = body[k:semi + 1] if semi != -1 else body[k:]
+        out.append((cond, then))
+    return out
+
+
+def _nonstrict_drives_upper(body: str) -> bool:
+    """True if a non-strict boundary comparator guards the *upper* update.
+
+    The OZ upper-lookup narrows with `if (key > q) high = mid; else low = mid + 1`.
+    Its mirror image — `if (key <= q) low = mid + 1; else high = mid` — is the same
+    search written the other way round and is equally correct, so judging the
+    comparator on its own (as this rule used to, matching `>=`/`<=` anywhere in the
+    function) reported a correct search as a high-severity off-by-one (#2567). The
+    comparator is a divergence only when the branch it actually guards is
+    `high = mid`: that narrows on `key >= q` and drops the checkpoint written at
+    exactly `q`. When no conditional pairs the two, the signal cannot be
+    established soundly and is withheld rather than guessed.
+    """
+    return any(_NONSTRICT_CMP_RE.search(cond) and _HIGH_EQ_MID_RE.search(then)
+               for cond, then in _if_branches(body))
+
+
 def _binary_search_divergence(body: str) -> str | None:
     """Return a description of how a hand-rolled checkpoint search diverges from
     the OZ ``Checkpoints`` reference, or ``None`` if it matches."""
     if not (_LOOP_RE.search(body) and _MID_ASSIGN_RE.search(body)
             and _MID_INDEX_RE.search(body)):
         return None
-    if _NONSTRICT_CMP_RE.search(body):
+    if _nonstrict_drives_upper(body):
         return ("the boundary comparator on the checkpoint key is non-strict "
-                "(`>=` / `<=`) where OZ `Checkpoints` uses a strict `>`, so a "
-                "query landing exactly on a checkpoint block picks the wrong side")
+                "(`>=` / `<=`) where OZ `Checkpoints` uses a strict `>`, and it "
+                "drives the `high = mid` branch, so a query landing exactly on a "
+                "checkpoint block picks the wrong side")
     if _LOW_EQ_MID_RE.search(body):
         return ("the lower bound is updated `low = mid` without the `+ 1` the OZ "
                 "reference uses, so the search fails to converge / skips a block")
@@ -176,6 +252,10 @@ def find_checkpoint_issues(sources: list[tuple[str, str]]) -> list[CheckpointIss
         # writer), rather than only holding a `checkpoints`-named member while
         # deferring the move to a votes-aware super.
         implements_votes = bool(_OWN_MACHINERY_RE.search(text))
+        # The file is the abstract votes base, not the token that must hold the
+        # move-on-transfer hook (#2568).
+        is_votes_base = bool(_VOTES_BASE_DEF_RE.search(text)
+                             or _ABSTRACT_UNITS_RE.search(text))
         has_hook_def = bool(_HOOK_DEF_RE.search(text))
 
         for name, body, line in _func_bodies(text):
@@ -214,8 +294,11 @@ def find_checkpoint_issues(sources: list[tuple[str, str]]) -> list[CheckpointIss
         # 10.8b delegation is defined but there is no move-on-transfer hook at all.
         # Requires the file to implement its own votes machinery: a thin subclass
         # that merely holds a `checkpoints` member defers the hook to a votes-aware
-        # parent and is not a finding.
-        if (votes_scope and implements_votes and _DELEGATE_DEF_RE.search(text)
+        # parent and is not a finding. An abstract votes base is excluded for the
+        # mirror-image reason — it hands the hook *down* to the token that inherits
+        # it, so the hook's absence here is the design, not a bug (#2568).
+        if (votes_scope and implements_votes and not is_votes_base
+                and _DELEGATE_DEF_RE.search(text)
                 and not has_hook_def
                 and not _has_move_in_hook(text)):
             m = _DELEGATE_DEF_RE.search(text)

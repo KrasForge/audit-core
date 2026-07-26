@@ -20,7 +20,10 @@ exchange-rate. Several of their bug classes are cheap to flag from source:
   staker withdraw slightly more underlying than their shares are worth.
 * ``collateral-depeg``: a dependent protocol that values LST collateral off a
   live rate (``stEthPerToken`` / ``getPooledEthByShares`` / ``getRate``) with no
-  depeg / deviation guard, so a collateral depeg is not handled.
+  depeg / deviation guard, so a collateral depeg is not handled. Only reported
+  where the file actually consumes the rate for valuation (a lending /
+  collateral surface, or a price-feed adapter) — the LST or wrapper that
+  *defines* the rate is not a consumer.
 
 Scoped to restaking-like files. Heuristic, folds into triage. Separate from and
 does not touch the ERC-4626 ``vault_scan`` or ERC-7540 ``async_vault_scan``
@@ -117,6 +120,21 @@ _DEPEG_GUARD_RE = re.compile(
     r"|staleness|lowerBound|upperBound"
     r"|require\s*\([^;{}]*\brate\w*\b\s*(?:<=?|>=?)\s*[A-Za-z_]"
     r"|require\s*\([^;{}]*[A-Za-z_]\w*\s*(?:<=?|>=?)\s*\brate\w*\b")
+# The rationale for this shape is about a *dependent* protocol — bad debt
+# accrues "before liquidation can react" — so reading the rate is not on its own
+# enough to fire. The read alone flagged the LST itself: Lido's ``WstETH.sol``
+# calls ``stETH.getPooledEthByShares(...)`` because it *defines* the stETH
+# conversion, and a deviation guard there is neither possible nor meaningful.
+# Require the consuming context in the same file: a lending / collateral
+# surface, or a price-feed adapter that publishes the rate onward. With no such
+# context the exposure cannot be established, so the signal is withheld rather
+# than guessed. Matched against the comment-stripped text, so a "collateral"
+# mentioned only in a comment does not qualify. (#2808)
+_COLLATERAL_CTX_RE = re.compile(
+    r"collateral|liquidat|borrow|\bdebts?\b|health_?factor|\bLTV\b|\bloan\w*"
+    r"|repay|solvenc|\bmargin\w*"
+    r"|latestAnswer|latestRoundData|AggregatorV3|priceFeed|getAssetPrice"
+    r"|\boracle\w*", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -174,7 +192,8 @@ def find_restaking_issues(
 
         # 5. Collateral depeg in a dependent protocol (file-level, once).
         depeg = _LST_RATE_READ_RE.search(text)
-        if depeg and not _DEPEG_GUARD_RE.search(text):
+        if depeg and _COLLATERAL_CTX_RE.search(text) \
+                and not _DEPEG_GUARD_RE.search(text):
             issues.append(RestakingIssue(
                 "collateral-depeg", path, _line_of(text, depeg.start()),
                 depeg.group(0).strip(),

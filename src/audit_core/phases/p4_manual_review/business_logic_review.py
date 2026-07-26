@@ -32,8 +32,13 @@ PHASE = "business-logic-review"
 _VALID_SEV = set(SEVERITY_RANK)
 
 
-def _norm_sev(sev: str, default: str = "medium") -> str:
-    s = (sev or "").strip().lower()
+def _norm_sev(sev: object, default: str = "medium") -> str:
+    # ``str(...)`` first: ``(sev or "")`` short-circuits to the *original* truthy
+    # value, so a hand-edited / LLM-authored non-string severity in recon
+    # ``specDrift[]`` or threat-model ``specDriftFindings[]`` (``severity: 3``,
+    # ``severity: ["high"]``) raised AttributeError and aborted the whole lane
+    # instead of degrading to *default*. (#2420)
+    s = str(sev or "").strip().lower()
     if s not in _VALID_SEV:
         return default
     # Standardise the info-spelling at this write boundary: "info" is a tolerated
@@ -209,12 +214,34 @@ def _strip_comments(text: str) -> str:
     text = re.sub(r"/\*.*?\*/", " ", text, flags=re.DOTALL)
     text = re.sub(r"//[^\n]*", " ", text)
     text = re.sub(r'"(?:\\.|[^"\\])*"', ' "" ', text)
-    text = re.sub(r"'(?:\\.|[^'\\])*'", " '' ", text)
+    # Only a *complete one-character* literal ('a', '\n', '\'') — not any pair of
+    # apostrophes. Rust lifetimes (`<'a>`, `&'a T`, `<'info>`) are unpaired, so
+    # the greedy rule treated two of them as delimiters and blanked everything
+    # between — deleting guards, emits and braces (across file boundaries, since
+    # this runs on the joined text) and fabricating `unenforced`/high
+    # flow-conformance items against code that does enforce the spec. (#2360)
+    text = re.sub(r"'(?:\\.|[^'\\\n])'", " '' ", text)
     return text
 
 
 def _signal_tokens(text: str) -> set[str]:
     return {t for t in _TOKEN_RE.findall(text or "") if t.lower() not in _STOPWORDS}
+
+
+# A code slice is tokenised *once* into the set a spec item is matched against.
+# ``_item_found`` used to run a fresh ``re.search`` over the slice per signal
+# token — O(spec tokens x haystack) per flow, and every catalog flow whose name
+# has no function body ("reward claim", "bridge receive", "emergency pause", …)
+# falls back to the whole-source haystack, so the real 12-flow catalog took 13.2 s
+# on a 17.8 MB tree. The leading ``\b`` reproduces the old ``\b{token}\b``
+# semantics exactly — a run starting mid-word (``0xdeposit``) matched neither
+# before nor now — and the greedy tail keeps ``depositFor`` from satisfying a
+# ``deposit`` spec token. (#2422)
+_HAYSTACK_TOKEN_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]{2,}")
+
+
+def _haystack_tokens(text: str) -> frozenset[str]:
+    return frozenset(_HAYSTACK_TOKEN_RE.findall(text or ""))
 
 
 # Directory segments (relative to the repo root) that hold non-production
@@ -254,18 +281,34 @@ def _is_test_or_mock_file(name: str) -> bool:
     )
 
 
-def _gather_source(repo: Path | None) -> str:
-    """Concatenate (comment/literal-stripped) production Solidity/Rust source.
+# Size caps for the flow-diff haystack. Hand-written production Solidity/Rust is
+# a few MB; past these caps a file is a generated/vendored blob and pulling the
+# tree into one string is pure cost. Hitting either cap means the source we could
+# gather is *partial* — and a partial haystack manufactures ``unenforced``/high
+# flow items against code that does enforce the spec — so the lane withholds the
+# flow diff (and says so) rather than diffing a truncated tree. The budget is
+# spent on ``st_size`` *before* reading, so an oversized tree is never
+# materialised. (#2422)
+_MAX_SOURCE_FILE_BYTES = 4 * 1024 * 1024
+_MAX_SOURCE_TOTAL_BYTES = 48 * 1024 * 1024
+
+
+def _gather_source_status(repo: Path | None) -> tuple[str, str | None]:
+    """Gather production source, plus the reason when a size cap withheld it.
 
     Recursively globs ``*.sol`` and ``*.rs`` under *repo* — so contracts under a
     monorepo's ``packages/*/src`` or a non-standard top-level dir are still
     found — while excluding test/mock/dependency directories (relative to the
     repo root) and test/mock filenames. (#1920)
+
+    Returns ``(source, None)`` normally, or ``("", reason)`` when the tree blows
+    the per-file/total cap — an unsound haystack is withheld, not truncated. (#2422)
     """
     if repo is None:
-        return ""
+        return "", None
     seen: set[Path] = set()
     texts: list[str] = []
+    total = 0
     for pattern in ("*.sol", "*.rs"):
         for f in sorted(repo.rglob(pattern)):
             try:
@@ -284,10 +327,30 @@ def _gather_source(repo: Path | None) -> str:
                 continue
             seen.add(f)
             try:
+                size = f.stat().st_size
+            except OSError:
+                continue
+            if size > _MAX_SOURCE_FILE_BYTES:
+                return "", (
+                    f"{f.name} exceeds the "
+                    f"{_MAX_SOURCE_FILE_BYTES // (1024 * 1024)}MB per-file source cap"
+                )
+            total += size
+            if total > _MAX_SOURCE_TOTAL_BYTES:
+                return "", (
+                    f"production source exceeds the "
+                    f"{_MAX_SOURCE_TOTAL_BYTES // (1024 * 1024)}MB total cap"
+                )
+            try:
                 texts.append(f.read_text(encoding="utf-8", errors="ignore"))
             except OSError:
                 continue
-    return _strip_comments("\n".join(texts))
+    return _strip_comments("\n".join(texts)), None
+
+
+def _gather_source(repo: Path | None) -> str:
+    """Text-only view of :func:`_gather_source_status`."""
+    return _gather_source_status(repo)[0]
 
 
 def _function_body(source: str, name: str) -> str | None:
@@ -301,10 +364,23 @@ def _function_body(source: str, name: str) -> str | None:
     """
     if not name:
         return None
-    m = re.search(rf"\b(?:function|fn)\s+{re.escape(name)}\b", source)
-    if not m:
-        return None
-    brace = source.find("{", m.end())
+    # Accept only a declaration that HAS a body. The first match used to win
+    # even when it was a bodyless interface/abstract declaration
+    # (`interface IVault { function deposit(uint256) external; }`), and brace
+    # matching then started at the *next* `{` — returning an unrelated enclosing
+    # body. That defeats the per-function locality guarantee (#1920) whenever an
+    # interface declares the flow's function, so a completely unguarded,
+    # eventless implementation was reported `enforced`/`informational`. (#2362)
+    brace = -1
+    for m in re.finditer(rf"\b(?:function|fn)\s+{re.escape(name)}\b", source):
+        candidate = source.find("{", m.end())
+        semi = source.find(";", m.end())
+        if candidate == -1:
+            continue
+        if semi != -1 and semi < candidate:
+            continue  # bodyless declaration — keep looking for the real one
+        brace = candidate
+        break
     if brace == -1:
         return None
     depth = 0
@@ -319,15 +395,19 @@ def _function_body(source: str, name: str) -> str | None:
     return source[brace + 1:]
 
 
-def _item_found(spec_item: str, haystack: str) -> bool:
-    """True if any code-signal token of *spec_item* appears in *haystack*."""
+def _item_found(spec_item: str, haystack: frozenset[str]) -> bool:
+    """True if any code-signal token of *spec_item* appears in *haystack*.
+
+    *haystack* is the pre-tokenised code slice (``_haystack_tokens``), so this is
+    a set intersection instead of one whole-source regex scan per token. (#2422)
+    """
     toks = _signal_tokens(spec_item)
     if not toks:
         return False
-    return any(re.search(rf"\b{re.escape(t)}\b", haystack) for t in toks)
+    return not toks.isdisjoint(haystack)
 
 
-def _layer_missing(layer: object, haystack: str) -> bool:
+def _layer_missing(layer: object, haystack: frozenset[str]) -> bool:
     """True if the layer is populated but at least one *checkable* item is absent.
 
     An item made only of stopwords/operators (``"amount > 0"``, ``"caller is the
@@ -356,8 +436,15 @@ def _flow_items(flow_specs: object, source: str) -> list[SpecConformanceItem]:
     items: list[SpecConformanceItem] = []
     if not source.strip():
         return items
-    guards = "\n".join(ln for ln in source.splitlines() if _GUARD_RE.search(ln))
-    emits = "\n".join(ln for ln in source.splitlines() if _EMIT_RE.search(ln))
+    lines = source.splitlines()
+    guards = "\n".join(ln for ln in lines if _GUARD_RE.search(ln))
+    emits = "\n".join(ln for ln in lines if _EMIT_RE.search(ln))
+    # Tokenise the three whole-source slices once up front: they are the fallback
+    # haystack for every flow whose name has no function body, and re-scanning
+    # them per spec token is what made the real catalog take 13.2 s. (#2422)
+    src_tokens = _haystack_tokens(source)
+    guard_tokens = _haystack_tokens(guards)
+    emit_tokens = _haystack_tokens(emits)
     for fs in _as_list(flow_specs):
         if not isinstance(fs, dict):
             continue
@@ -370,17 +457,21 @@ def _flow_items(flow_specs: object, source: str) -> list[SpecConformanceItem]:
         # source when the function can't be located. (#1920)
         body = _function_body(source, flow)
         if body is not None:
-            local_source = body
-            local_guards = "\n".join(
-                ln for ln in body.splitlines() if _GUARD_RE.search(ln)
+            body_lines = body.splitlines()
+            local_source = _haystack_tokens(body)
+            local_guards = _haystack_tokens(
+                "\n".join(ln for ln in body_lines if _GUARD_RE.search(ln))
             )
-            local_emits = "\n".join(
-                ln for ln in body.splitlines() if _EMIT_RE.search(ln)
+            local_emits = _haystack_tokens(
+                "\n".join(ln for ln in body_lines if _EMIT_RE.search(ln))
             )
         else:
-            local_source, local_guards, local_emits = source, guards, emits
-        # (layer label, spec items, code slice the layer must show up in). Each
-        # layer is coerced so a bare-string layer is one item, not char-iterated.
+            local_source = src_tokens
+            local_guards = guard_tokens
+            local_emits = emit_tokens
+        # (layer label, spec items, token set of the code slice the layer must show
+        # up in). Each layer is coerced so a bare-string layer is one item, not
+        # char-iterated.
         layers = (
             ("preconditions", _as_spec_list(fs.get("preconditions")), local_guards),
             ("state-transitions", _as_spec_list(fs.get("stateTransitions")),
@@ -474,9 +565,8 @@ def run_business_logic_review(
             by_key[key] = it
     drift_items = [by_key[k] for k in order]
 
-    flow_items = _flow_items(
-        threat_model.get("flowSpecs"), _gather_source(repo),
-    )
+    source, source_withheld = _gather_source_status(repo)
+    flow_items = _flow_items(threat_model.get("flowSpecs"), source)
     # drift + unenforced flows are the real gaps → front of the list
     items = drift_items + flow_items + inv_items
 
@@ -503,6 +593,10 @@ def run_business_logic_review(
             "no invariants or spec-drift signals available; run "
             "spec-reconstruction / doc-recon upstream to populate this lane"
         )
+    # A size-capped haystack means the flow diff did not run — that must never
+    # read as "the flows are fine", so the withheld diff is recorded. (#2422)
+    if source_withheld and _as_list(threat_model.get("flowSpecs")):
+        notes += f"; flowSpec conformance withheld — {source_withheld}"
 
     result = BusinessLogicReview(
         items=items,

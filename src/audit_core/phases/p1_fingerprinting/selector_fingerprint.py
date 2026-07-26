@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Callable
+from functools import lru_cache
 from pathlib import Path
 
 from audit_core.models import (
@@ -189,13 +190,27 @@ def _resolve_selector_openchain(
         return []
     try:
         data = json.loads(result.stdout)
-        fn_results = data.get("result", {}).get("function", {}).get(
-            f"0x{selector}", []
-        )
+        # A rate-limited/error payload is ``{"ok":false,"result":null}`` and a
+        # bare JSON array is also served on occasion; ``.get(k, {})`` only covers
+        # an *absent* key, so an explicit ``null`` (or a list) made ``.get``
+        # raise AttributeError. That escaped the per-selector loop in
+        # ``run_selector_fingerprint``, which has no try/except, and killed the
+        # whole phase before fingerprint.json was written — the same bug already
+        # fixed for the 4byte resolver. Coerce each level and catch
+        # AttributeError as a backstop. (#3073)
+        if not isinstance(data, dict):
+            return []
+        res = data.get("result") or {}
+        fns = res.get("function") or {} if isinstance(res, dict) else {}
+        fn_results = fns.get(f"0x{selector}") or [] if isinstance(fns, dict) else []
         if isinstance(fn_results, list):
-            return [r.get("name", "") for r in fn_results if r.get("name")]
+            return [
+                r.get("name", "")
+                for r in fn_results
+                if isinstance(r, dict) and r.get("name")
+            ]
         return []
-    except (json.JSONDecodeError, KeyError, TypeError):
+    except (json.JSONDecodeError, KeyError, TypeError, AttributeError):
         return []
 
 
@@ -213,9 +228,16 @@ def _resolve_selector_etherface(
     try:
         data = json.loads(result.stdout)
         if isinstance(data, list):
-            return [r.get("text", "") for r in data if r.get("text")]
+            # A list of scalars (``[1,2,3]``) made ``r.get`` raise
+            # AttributeError, which aborted the whole phase rather than
+            # degrading this one lookup to "unresolved". (#3073)
+            return [
+                r.get("text", "")
+                for r in data
+                if isinstance(r, dict) and r.get("text")
+            ]
         return []
-    except (json.JSONDecodeError, KeyError, TypeError):
+    except (json.JSONDecodeError, KeyError, TypeError, AttributeError):
         return []
 
 
@@ -226,11 +248,20 @@ def resolve_selectors_offline(
 
     Returns {selector: [signature, ...]} for any matches.
     """
-    # Build reverse lookup: selector → list of known signatures
+    # Build reverse lookup: selector → list of known signatures.
+    # A selector carried by two interface tables under the *same* signature
+    # (``approve(address,uint256)`` is in both ERC-20 and ERC-721, likewise
+    # ``balanceOf``/``setApprovalForAll``/``isApprovedForAll``) used to be
+    # appended once per table, so DetectedSelector.signatures and the raw dump
+    # read ``0x095ea7b3: approve(address,uint256), approve(address,uint256)``.
+    # De-duplicate on append rather than sorting at the end, which keeps
+    # insertion order and so keeps the output deterministic. (#3074)
     all_known: dict[str, list[str]] = {}
     for _iface_name, sigs in _KNOWN_INTERFACES.items():
         for sel, sig in sigs.items():
-            all_known.setdefault(sel, []).append(sig)
+            known = all_known.setdefault(sel, [])
+            if sig not in known:
+                known.append(sig)
 
     resolved: dict[str, list[str]] = {}
     for sel in selectors:
@@ -280,6 +311,105 @@ def match_candidate_interfaces(
     return candidates
 
 
+# ── selector collision & shadow detection ─────────────────────────────────
+
+#: Signature sources trustworthy enough to found a collision claim on. The
+#: directory resolvers (``cast``/``4byte-api``/``openchain``/``etherface``)
+#: return *every* published preimage of a selector, so two signatures from them
+#: mean "the directory knows two candidates", not "this deployment dispatches
+#: two functions to one selector" — asserting a collision from a directory guess
+#: would fire on every selector anyone ever registered a second preimage for.
+_AUTHORITATIVE_SIGNATURE_SOURCES = frozenset({"foundry-artifact", "offline"})
+
+
+def detect_selector_collisions(
+    results: list[SelectorFingerprint],
+) -> list[dict]:
+    """Detect 4-byte selector collisions and proxy-shadowed functions.
+
+    Phase 1.3.2 is advertised — in the MCP tool and the generated reference — as
+    "function-selector collision & shadow detection", but the module only
+    extracted, resolved and interface-matched selectors; the sole cross-selector
+    operation was ``set`` de-duplication. So an auditor running ``/fingerprint``
+    on a transparent proxy whose implementation collides with ``admin()`` /
+    ``upgradeTo(address)`` got two ordinary selector rows, no finding, and a
+    phase checklist that recorded the bug class as covered while nothing had
+    looked for it. (#3160)
+
+    Two signals, both drawn only from authoritative signatures so that an
+    unresolved or directory-guessed selector yields silence rather than a guess:
+
+    * ``signature-collision`` — one selector, two or more *distinct* signatures
+      across the fingerprinted set. The dispatcher can only reach one of them;
+      the other is unreachable/shadowed.
+    * ``proxy-shadow`` — an entry that is not itself proxy-shaped exposing a
+      canonical proxy-admin selector under a *different* signature. Behind a
+      transparent proxy the admin branch consumes that call and the
+      implementation's function is never reached. A signature that *equals* the
+      canonical one is a genuine implementation of it (UUPS), not a clash, and
+      is not reported.
+    """
+    # selector → {signature: [owning entry labels]}
+    by_selector: dict[str, dict[str, list[str]]] = {}
+    for sf in results:
+        label = sf.notes or sf.address or "?"
+        for ds in sf.detectedSelectors:
+            if ds.source not in _AUTHORITATIVE_SIGNATURE_SOURCES:
+                continue
+            for sig in ds.signatures:
+                owners = by_selector.setdefault(ds.selector, {}).setdefault(sig, [])
+                if label not in owners:
+                    owners.append(label)
+
+    collisions: list[dict] = []
+    for selector, sigs in sorted(by_selector.items()):
+        if len(sigs) > 1:
+            collisions.append({
+                "kind": "signature-collision",
+                "selector": selector,
+                "signatures": sorted(sigs),
+                "contracts": sorted({o for owners in sigs.values() for o in owners}),
+                "risk": "high",
+                "detail": (
+                    f"selector 0x{selector} resolves to {len(sigs)} distinct "
+                    "signatures; only one can be dispatched, the rest are shadowed"
+                ),
+            })
+
+    proxy_shaped = {
+        sf.notes or sf.address or "?"
+        for sf in results
+        if any(ci.name == "Proxy" for ci in sf.candidateInterfaces)
+    }
+    for sf in results:
+        label = sf.notes or sf.address or "?"
+        if label in proxy_shaped:
+            continue
+        for ds in sf.detectedSelectors:
+            if ds.source not in _AUTHORITATIVE_SIGNATURE_SOURCES:
+                continue
+            canonical = _PROXY_SELECTORS.get(ds.selector)
+            if not canonical:
+                continue
+            clashing = [s for s in ds.signatures if s != canonical]
+            if not clashing:
+                continue
+            collisions.append({
+                "kind": "proxy-shadow",
+                "selector": ds.selector,
+                "signatures": sorted(clashing),
+                "contracts": [label],
+                "risk": "high",
+                "detail": (
+                    f"0x{ds.selector} is the proxy-admin selector for "
+                    f"{canonical}; behind a transparent proxy the admin branch "
+                    f"consumes the call and {clashing[0]} is unreachable"
+                ),
+            })
+
+    return collisions
+
+
 # ── Foundry artifact selector extraction ──────────────────────────────────
 
 
@@ -290,9 +420,18 @@ def extract_selectors_from_foundry_artifact(
 
     Returns {selector: signature} from the authoritative compiler output.
     """
+    # ``out/`` is globbed indiscriminately, so a truncated or latin-1 ``.json``
+    # lands here too. ``read_text()`` decoded with the platform default and
+    # ``UnicodeDecodeError`` is a ValueError, not an OSError, so one corrupt
+    # artifact escaped this handler and aborted the phase instead of degrading
+    # to "no selectors from this file". ``errors="replace"`` matches
+    # ``scan_erc_compliance_diff``; ValueError covers JSONDecodeError too.
+    # (#3075)
     try:
-        data = json.loads(artifact_path.read_text())
-    except (json.JSONDecodeError, OSError):
+        data = json.loads(artifact_path.read_text(errors="replace"))
+    except (ValueError, OSError):
+        return {}
+    if not isinstance(data, dict):
         return {}
 
     method_ids = data.get("methodIdentifiers", {})
@@ -311,33 +450,96 @@ def extract_selectors_from_foundry_artifact(
 
 
 def _extract_addresses(scope: dict) -> list[dict]:
-    """Extract address entries from scope.json chains[] structure."""
+    """Extract address entries from scope.json chains[] structure.
+
+    Each entry also carries the chain's ``rpcUrl`` (``scope.chains[].rpcUrl``).
+    The RPC used to be taken solely from ``environment["rpcEndpoints"]``, a key
+    the ``Environment`` model and ``environment.json`` template never define —
+    so ``default_rpc`` was always "" and the whole bytecode path silently
+    produced empty ``detectedSelectors[]`` for live, verified contracts. The
+    sibling ``abi_fingerprint`` already reads the scope field. (#2871)
+    """
     entries: list[dict] = []
-    chains = scope.get("chains", [])
+    chains = scope.get("chains") or []
     for chain in chains:
+        if not isinstance(chain, dict):
+            continue
         chain_id = chain.get("chainId", 0)
-        addrs = chain.get("addresses", {})
+        rpc_url = chain.get("rpcUrl") or ""
+        addrs = chain.get("addresses") or {}
         if isinstance(addrs, dict):
             for name, addr in addrs.items():
                 if isinstance(addr, str) and addr:
                     entries.append(
-                        {"address": addr, "chainId": chain_id, "name": name}
+                        {
+                            "address": addr,
+                            "chainId": chain_id,
+                            "name": name,
+                            "rpcUrl": rpc_url,
+                        }
                     )
         elif isinstance(addrs, list):
             for addr in addrs:
                 if isinstance(addr, str) and addr:
-                    entries.append({"address": addr, "chainId": chain_id})
+                    entries.append(
+                        {"address": addr, "chainId": chain_id, "rpcUrl": rpc_url}
+                    )
     return entries
 
 
+#: Raw-output filenames are built from free-text ``scope.json`` labels; anything
+#: outside this class is collapsed so the name can never carry a path
+#: separator. (#3162)
+_SLUG_RE = re.compile(r"[^a-z0-9]+")
+
+
+def _slug(text: str) -> str:
+    """Filename-safe slug for a scope address label. (#3162)
+
+    ``scope.chains[].addresses`` keys are free text — a forge fully-qualified
+    name (``src/Vault.sol:Vault``) is the natural label form — and they used to
+    be interpolated straight into the ``save_raw`` filename. ``save_raw`` only
+    creates ``raw/``, so a ``/`` in a label aimed the write at a directory that
+    does not exist: the uncaught ``FileNotFoundError`` aborted the phase after
+    every selector had already been resolved (and a label like ``x/../pwned``
+    could write outside ``output_dir``). Mirrors the sibling
+    ``abi_fingerprint._slug``. (#3162)
+    """
+    return _SLUG_RE.sub("-", str(text or "").lower()).strip("-")
+
+
+#: A per-contract Foundry artifact is at most a few MB (bytecode + ABI + AST).
+#: Anything far past that under ``out/`` is a whole-project blob, not a
+#: contract artifact, and json-parsing it costs several GB of peak RSS for a
+#: dict that is discarded a line later. Skipping is logged, never silent.
+_MAX_ARTIFACT_BYTES = 64 * 1024 * 1024
+
+
 def _find_foundry_artifacts(repo: Path) -> list[Path]:
-    """Find Foundry build artifacts in out/."""
+    """Find Foundry build artifacts in out/.
+
+    ``out/build-info/*.json`` is excluded: those are the standard-JSON compiler
+    input+output for the *whole project*, routinely tens to hundreds of MB, and
+    they carry no ``methodIdentifiers`` — every byte read was thrown away. They
+    matched none of the ``.dbg.``/``debug``/``cache`` filters, so on a project
+    built with ``forge build --build-info`` (standard for verification/CI) the
+    phase read a ~200 MB blob into a dict and could be OOM-killed on a
+    memory-capped runner. (#3082)
+    """
     out_dir = repo / "out"
     if not out_dir.is_dir():
         return []
     artifacts = []
     for p in out_dir.rglob("*.json"):
         if ".dbg." in p.name or "debug" in p.name.lower() or "cache" in p.parts:
+            continue
+        if "build-info" in p.parts:
+            continue
+        try:
+            if p.stat().st_size > _MAX_ARTIFACT_BYTES:
+                _log(f"skipping oversized artifact {p.name} ({p.stat().st_size} bytes)")
+                continue
+        except OSError:
             continue
         artifacts.append(p)
     return sorted(artifacts)
@@ -361,6 +563,36 @@ _RE_FUNC_DECL = re.compile(
     r"([^{;]*?)\{",
 )
 
+# Same shape but terminated by ``{`` *or* ``;``, so a bodiless declaration
+# (``function transfer(address,uint256) external returns (bool);`` in an
+# interface or abstract contract) is matched too. ``_has_return_bool`` used
+# ``_RE_FUNC_DECL`` alone and was therefore structurally unable to see an
+# interface's ``returns (bool)`` — every canonical ``IERC20.sol`` in a repo
+# manufactured three HIGH "does not return bool" false positives. (#2737)
+_RE_FUNC_DECL_ANY = re.compile(
+    r"\bfunction\s+(\w+)\s*\(([^)]*)\)\s*"
+    r"([^{;]*?)[{;]",
+)
+
+
+@lru_cache(maxsize=8)
+def _blank_cached(src: str) -> str:
+    """Memoized ``_blank_noncode``.
+
+    ``scan_erc_compliance_diff`` blanks a file once, then hands the *blanked*
+    text to the checkers — and every ``_extract_function_bodies`` /
+    ``_has_return_bool`` call blanked that same string all over again, ~20-50
+    full ``list(src)`` rebuilds per file (3.4 s for a single 300 KB flattened
+    contract, minutes on a realistic multi-MB target). Caching on the string
+    itself is behaviour-preserving by construction — it returns exactly what a
+    recomputation would — and CPython caches a str's hash after the first
+    lookup, so the repeated hits are essentially free. The cache is small on
+    purpose: it only has to span one file's checkers. (#3088)
+    """
+    from audit_core.phases.p1_fingerprinting.skeleton import _blank_noncode
+
+    return _blank_noncode(src)
+
 
 def _strip_comments(src: str) -> str:
     """Blank Solidity comments *and* string literals to spaces.
@@ -372,24 +604,29 @@ def _strip_comments(src: str) -> str:
     braces. Blanking preserves length and newlines, so downstream offsets and
     line counts stay valid.
     """
-    from audit_core.phases.p1_fingerprinting.skeleton import _blank_noncode
+    return _blank_cached(src)
 
-    return _blank_noncode(src)
+
+#: Path components that are never the audit target: vendored dependency trees,
+#: build output, tests and mocks. Matched on *every* component rather than as a
+#: repo-root prefix — a monorepo/workspace keeps its dependencies in
+#: ``packages/*/node_modules`` and ``contracts/lib``, and the old root-anchored
+#: ``repo/"lib"`` / ``repo/"node_modules"`` check let those through, so every
+#: vendored OpenZeppelin interface was run through the ERC compliance checkers
+#: and reported against a dependency the auditor cannot change. (#2858)
+_NON_TARGET_PARTS = frozenset({
+    "lib", "libs", "node_modules", "dependencies", "forge-std",
+    "out", "cache", "test", "tests", "mock", "mocks",
+})
 
 
 def _collect_sol_files(repo: Path) -> list[Path]:
     """Collect in-scope .sol files, excluding tests and deps."""
     all_sol = list(repo.rglob("*.sol"))
-    dep_dirs = [repo / d for d in ("lib", "node_modules") if (repo / d).is_dir()]
-    test_dirs = [repo / d for d in ("test", "tests") if (repo / d).is_dir()]
     source_files: list[Path] = []
     for f in all_sol:
         parts = f.relative_to(repo).parts
-        if any(f.is_relative_to(d) for d in dep_dirs):
-            continue
-        if any(f.is_relative_to(d) for d in test_dirs):
-            continue
-        if any(p in ("test", "tests", "mock", "mocks") for p in parts):
+        if any(p in _NON_TARGET_PARTS for p in parts):
             continue
         if f.name.endswith(".t.sol") or f.name.startswith("Test"):
             continue
@@ -469,16 +706,25 @@ def _detect_ercs_in_source(src: str) -> set[str]:
     return ercs
 
 
-def _extract_function_body(src: str, func_name: str) -> str | None:
-    """Extract the body of a named function (between outermost braces).
+def _extract_function_bodies(src: str, func_name: str) -> list[str]:
+    """Extract the body of *every* overload of a named function.
+
+    Solidity overloads the exact function names these checkers care about
+    (``safeTransferFrom``, ``deposit``, ``withdraw``, ``permit``), and the
+    canonical shape delegates: ``safeTransferFrom(a,b,c)`` forwards to
+    ``safeTransferFrom(a,b,c,"")`` which holds the receiver check and the
+    event. Inspecting only the first match reported HIGH "does not call
+    onERC721Received" on a correct contract while never looking at the overload
+    that carries the logic. (#2639)
 
     The declaration match and the brace-depth scan both run over
     string/comment-blanked code, so a ``{`` or ``}`` inside a string literal
     (``require(a > 0, "bad }")``) can't prematurely close the body. The returned
-    slice is taken from the original ``src`` to preserve real content; offsets
+    slices are taken from the original ``src`` to preserve real content; offsets
     line up because blanking keeps length identical.
     """
     blanked = _strip_comments(src)
+    bodies: list[str] = []
     for m in _RE_FUNC_DECL.finditer(blanked):
         if m.group(1) != func_name:
             continue
@@ -490,15 +736,40 @@ def _extract_function_body(src: str, func_name: str) -> str | None:
             elif blanked[i] == "}":
                 depth -= 1
                 if depth == 0:
-                    return src[start : i + 1]
-    return None
+                    bodies.append(src[start : i + 1])
+                    break
+    return bodies
+
+
+def _extract_function_body(src: str, func_name: str) -> str | None:
+    """Extract the body of the first declaration of a named function."""
+    bodies = _extract_function_bodies(src, func_name)
+    return bodies[0] if bodies else None
+
+
+def _all_overload_bodies(src: str, func_name: str) -> str | None:
+    """Every overload's body joined, or ``None`` when the function has none.
+
+    The compliance checkers ask "does this function do X?"; with overloads the
+    honest answer is "does *any* overload do X?" — flagging because the thin
+    delegating overload doesn't is a false alarm, and a false alarm costs an
+    auditor as much as a missed bug. (#2639)
+    """
+    bodies = _extract_function_bodies(src, func_name)
+    if not bodies:
+        return None
+    return "\n".join(bodies)
 
 
 def _has_return_bool(src: str, func_name: str) -> bool:
-    """Check whether a function's signature declares ``returns (bool)``."""
+    """Check whether a function's signature declares ``returns (bool)``.
+
+    Considers bodiless declarations too (``_RE_FUNC_DECL_ANY``) so an interface
+    or abstract member counts, and accepts *any* overload declaring it. (#2737)
+    """
     # Match over blanked code so a ``function`` keyword inside a string/comment
     # isn't mistaken for a real declaration.
-    for m in _RE_FUNC_DECL.finditer(_strip_comments(src)):
+    for m in _RE_FUNC_DECL_ANY.finditer(_strip_comments(src)):
         if m.group(1) != func_name:
             continue
         qualifiers = m.group(3)
@@ -553,7 +824,7 @@ def _check_erc20(contract: str, src: str) -> list[ErcComplianceDiff]:
             ))
 
     # approve requires zero-first (USDT-style)
-    body = _extract_function_body(src, "approve")
+    body = _all_overload_bodies(src, "approve")
     if body and re.search(r"require\s*\(.*(?:==\s*0|allowance)", body):
         diffs.append(ErcComplianceDiff(
             contract=contract,
@@ -566,8 +837,8 @@ def _check_erc20(contract: str, src: str) -> list[ErcComplianceDiff]:
         ))
 
     # transfer fee-on-transfer detection
-    body = _extract_function_body(src, "transfer") or ""
-    body_from = _extract_function_body(src, "transferFrom") or ""
+    body = _all_overload_bodies(src, "transfer") or ""
+    body_from = _all_overload_bodies(src, "transferFrom") or ""
     combined = body + body_from
     if re.search(r"\b(?:fee|tax|burn)\b", combined, re.IGNORECASE) and re.search(
         r"balances?\s*\[", combined
@@ -585,7 +856,7 @@ def _check_erc20(contract: str, src: str) -> list[ErcComplianceDiff]:
     # ── event emission checks ──────────────────────────────────────────
     # ERC-20: MUST emit Transfer event on transfer/transferFrom
     for fn in ("transfer", "transferFrom"):
-        fn_body = _extract_function_body(src, fn)
+        fn_body = _all_overload_bodies(src, fn)
         if fn_body and not re.search(r"\bemit\s+Transfer\b|Transfer\s*\(", fn_body):
             # Exclude if it delegates to a helper that likely emits
             if not re.search(r"\b_transfer\b|\bsuper\.", fn_body):
@@ -600,7 +871,7 @@ def _check_erc20(contract: str, src: str) -> list[ErcComplianceDiff]:
                 ))
 
     # ERC-20: MUST emit Approval event on approve
-    approve_body = _extract_function_body(src, "approve")
+    approve_body = _all_overload_bodies(src, "approve")
     if approve_body and not re.search(r"\bemit\s+Approval\b|Approval\s*\(", approve_body):
         if not re.search(r"\b_approve\b|\bsuper\.", approve_body):
             diffs.append(ErcComplianceDiff(
@@ -631,13 +902,39 @@ def _check_erc20(contract: str, src: str) -> list[ErcComplianceDiff]:
     return diffs
 
 
+#: Round-up idioms inside a converter/preview body. The old
+#: ``\b(?:roundUp|[Rr]ound[Uu]p|mulDivUp|\+\s*1\b|\+\s*(?:rounding|1))`` put the
+#: word boundary in front of the *whole* group, so it was evaluated immediately
+#: before ``+`` and the ``+1`` offset only matched when a word character
+#: directly preceded the operator: ``(a*b+1)/c`` fired while the identical
+#: ``(a * b + 1) / c`` did not — the verdict depended on the project's spacing
+#: style. The boundary now belongs to the identifier alternatives only. (#2861)
+_RE_ROUND_UP = re.compile(
+    r"\b[Rr]ound[Uu]p\b|\bmulDiv[Uu]p\b|\+\s*1\b|\+\s*rounding\b"
+)
+
+#: First-depositor / inflation protection: virtual shares, a decimals offset, or
+#: the canonical ``totalAssets() + 1`` / ``totalSupply() + 1`` offset. The old
+#: alternative spelled that offset backwards (``1\s*[+*]``, digit-then-operator)
+#: so ``totalAssets() + 1`` never matched and a properly protected vault was
+#: reported HIGH, while unrelated arithmetic such as ``1*x`` suppressed the
+#: check on a vault with no protection at all. (#2867)
+_RE_VIRTUAL_OFFSET = re.compile(
+    r"\b_?[Vv]irtual[Ss]hares\b"
+    r"|\b_?[Vv]irtual[Aa]ssets\b"
+    r"|\b_DECIMALS_OFFSET\b"
+    r"|\b_?decimalsOffset\b"
+    r"|(?:totalAssets|totalSupply)\s*\(\s*\)\s*\+\s*(?:1\b|10\s*\*\*)"
+)
+
+
 def _check_erc4626(contract: str, src: str) -> list[ErcComplianceDiff]:
     """Check ERC-4626 behavioral compliance."""
     diffs: list[ErcComplianceDiff] = []
 
     # convertToAssets / convertToShares should not revert
     for fn in ("convertToAssets", "convertToShares"):
-        body = _extract_function_body(src, fn)
+        body = _all_overload_bodies(src, fn)
         if body and re.search(r"\brevert\b|\brequire\s*\(", body):
             diffs.append(ErcComplianceDiff(
                 contract=contract,
@@ -650,8 +947,8 @@ def _check_erc4626(contract: str, src: str) -> list[ErcComplianceDiff]:
             ))
 
     # roundUp in convertToAssets → should round down
-    body = _extract_function_body(src, "convertToAssets")
-    if body and re.search(r"\b(?:roundUp|[Rr]ound[Uu]p|mulDivUp|\+\s*1\b|\+\s*(?:rounding|1))", body):
+    body = _all_overload_bodies(src, "convertToAssets")
+    if body and _RE_ROUND_UP.search(body):
         diffs.append(ErcComplianceDiff(
             contract=contract,
             standard="ERC-4626",
@@ -663,8 +960,8 @@ def _check_erc4626(contract: str, src: str) -> list[ErcComplianceDiff]:
         ))
 
     # convertToShares → should round down
-    body = _extract_function_body(src, "convertToShares")
-    if body and re.search(r"\b(?:roundUp|[Rr]ound[Uu]p|mulDivUp|\+\s*1\b|\+\s*(?:rounding|1))", body):
+    body = _all_overload_bodies(src, "convertToShares")
+    if body and _RE_ROUND_UP.search(body):
         diffs.append(ErcComplianceDiff(
             contract=contract,
             standard="ERC-4626",
@@ -676,9 +973,9 @@ def _check_erc4626(contract: str, src: str) -> list[ErcComplianceDiff]:
         ))
 
     # previewMint → should round up
-    body = _extract_function_body(src, "previewMint")
+    body = _all_overload_bodies(src, "previewMint")
     if body and re.search(r"\b(?:roundDown|[Rr]ound[Dd]own|mulDivDown|mulDiv\b)", body):
-        if not re.search(r"\b(?:roundUp|[Rr]ound[Uu]p|mulDivUp)", body):
+        if not _RE_ROUND_UP.search(body):
             diffs.append(ErcComplianceDiff(
                 contract=contract,
                 standard="ERC-4626",
@@ -690,9 +987,9 @@ def _check_erc4626(contract: str, src: str) -> list[ErcComplianceDiff]:
             ))
 
     # previewWithdraw → should round up
-    body = _extract_function_body(src, "previewWithdraw")
+    body = _all_overload_bodies(src, "previewWithdraw")
     if body and re.search(r"\b(?:roundDown|[Rr]ound[Dd]own|mulDivDown|mulDiv\b)", body):
-        if not re.search(r"\b(?:roundUp|[Rr]ound[Uu]p|mulDivUp)", body):
+        if not _RE_ROUND_UP.search(body):
             diffs.append(ErcComplianceDiff(
                 contract=contract,
                 standard="ERC-4626",
@@ -704,7 +1001,7 @@ def _check_erc4626(contract: str, src: str) -> list[ErcComplianceDiff]:
             ))
 
     # maxDeposit returns type(uint256).max when vault has cap logic
-    body = _extract_function_body(src, "maxDeposit")
+    body = _all_overload_bodies(src, "maxDeposit")
     if body:
         has_max = re.search(r"type\s*\(\s*uint256\s*\)\s*\.\s*max", body)
         has_cap = re.search(r"\b(?:cap|limit|max[Ss]upply|depositLimit)\b", src)
@@ -723,7 +1020,7 @@ def _check_erc4626(contract: str, src: str) -> list[ErcComplianceDiff]:
     for fn in ("deposit", "mint", "withdraw", "redeem"):
         if not re.search(rf"\bfunction\s+{fn}\b", src):
             continue
-        body = _extract_function_body(src, fn)
+        body = _all_overload_bodies(src, fn)
         if body and not re.search(r"\brequire\s*\(|revert\b|assert\b", body):
             diffs.append(ErcComplianceDiff(
                 contract=contract,
@@ -738,7 +1035,7 @@ def _check_erc4626(contract: str, src: str) -> list[ErcComplianceDiff]:
     # ── event emission: Deposit / Withdraw ─────────────────────────────
     for fn, event in (("deposit", "Deposit"), ("mint", "Deposit"),
                       ("withdraw", "Withdraw"), ("redeem", "Withdraw")):
-        fn_body = _extract_function_body(src, fn)
+        fn_body = _all_overload_bodies(src, fn)
         if fn_body and not re.search(
             rf"\bemit\s+{event}\b|{event}\s*\(", fn_body
         ):
@@ -758,14 +1055,21 @@ def _check_erc4626(contract: str, src: str) -> list[ErcComplianceDiff]:
     # depend on external mutable state. If they call external contracts,
     # the return value is donation-attackable / manipulable.
     for fn in ("convertToAssets", "convertToShares"):
-        fn_body = _extract_function_body(src, fn)
+        fn_body = _all_overload_bodies(src, fn)
         if fn_body and re.search(
             r"\.\w+\s*\(|I\w+\s*\(\s*\w+\s*\)\s*\.\w+",
             fn_body,
         ):
-            # Exclude self-calls (totalAssets, totalSupply) which are expected
+            # Exclude *self* calls (bare ``totalAssets()``/``totalSupply()``)
+            # which are expected. The old ``\b(?:…)\s*\(`` strip also removed
+            # the qualified ``asset.balanceOf(`` / ``vault.totalAssets(`` heads,
+            # so the ``balanceOf`` and ``totalAssets`` alternatives of the search
+            # below could never match — the textbook donation-attackable
+            # converter (``shares * asset.balanceOf(address(this)) / _supply``)
+            # was never flagged. A lookbehind keeps qualified calls intact.
+            # (#2864)
             stripped = re.sub(
-                r"\b(?:totalAssets|totalSupply|balanceOf)\s*\(",
+                r"(?<![.\w])(?:totalAssets|totalSupply|balanceOf)\s*\(",
                 "",
                 fn_body,
             )
@@ -786,10 +1090,7 @@ def _check_erc4626(contract: str, src: str) -> list[ErcComplianceDiff]:
     # ── first-depositor / inflation attack protection ──────────────────
     # ERC-4626 vaults without virtual shares/assets or minimum deposit are
     # vulnerable to share-price inflation (first depositor donates to vault).
-    has_virtual = bool(re.search(
-        r"\b(?:_?virtual[Ss]hares|_?virtual[Aa]ssets|_DECIMALS_OFFSET|_?decimalsOffset|1\s*[+*])\b",
-        src,
-    ))
+    has_virtual = bool(_RE_VIRTUAL_OFFSET.search(src))
     has_min_deposit = bool(re.search(
         r"\brequire\s*\(.*(?:shares|assets)\s*(?:>=\s*[2-9]\d*|>=\s*1[0-9]+|>\s*[1-9]\d*)",
         src,
@@ -814,7 +1115,7 @@ def _check_erc2612(contract: str, src: str) -> list[ErcComplianceDiff]:
     """Check ERC-2612 (permit) behavioral compliance."""
     diffs: list[ErcComplianceDiff] = []
 
-    body = _extract_function_body(src, "permit")
+    body = _all_overload_bodies(src, "permit")
     if body:
         # Must check deadline
         if not re.search(r"\bdeadline\b", body):
@@ -854,7 +1155,7 @@ def _check_erc2612(contract: str, src: str) -> list[ErcComplianceDiff]:
                 ))
 
     # DOMAIN_SEPARATOR should incorporate chainId to prevent cross-chain replay
-    ds_body = _extract_function_body(src, "DOMAIN_SEPARATOR")
+    ds_body = _all_overload_bodies(src, "DOMAIN_SEPARATOR")
     if ds_body:
         if not re.search(r"\bchainId\b|\bblock\.chainid\b|chain_id", ds_body, re.IGNORECASE):
             diffs.append(ErcComplianceDiff(
@@ -883,12 +1184,31 @@ def _check_erc2612(contract: str, src: str) -> list[ErcComplianceDiff]:
     return diffs
 
 
+#: ``contract Vault is ERC165`` / ``is ERC165Upgradeable`` — a *concrete*
+#: ERC-165 base whose ``supportsInterface`` this file inherits and therefore
+#: never declares itself. ``\bERC165`` deliberately does not match ``IERC165``:
+#: inheriting the bare interface leaves the member abstract, so that contract
+#: really must implement it and is still flagged.
+_RE_INHERITS_ERC165 = re.compile(r"\bcontract\s+\w+\s+is\b[^{]*\bERC165\w*")
+
+
 def _check_erc165(contract: str, src: str) -> list[ErcComplianceDiff]:
     """Check ERC-165 behavioral compliance."""
     diffs: list[ErcComplianceDiff] = []
 
-    # If contract claims ERC-165 but has no supportsInterface
+    # If contract claims ERC-165 but has no supportsInterface.
+    # ``_detect_ercs_in_source`` flags ERC-165 on any file that merely *mentions*
+    # erc165 — including via ``import ".../ERC165.sol"`` and the inheritance
+    # list — and this check then demanded the declaration in the same file. So
+    # ``contract Vault is ERC165 {}``, a correct consumer of OpenZeppelin's
+    # implementation, was reported medium-risk "missing supportsInterface". The
+    # inherited body is not visible here, so the claim cannot be established
+    # soundly and is withheld rather than guessed. Only this one diff is
+    # withheld — a file that *does* declare supportsInterface is still checked
+    # for the 0x01ffc9a7 / 0xffffffff bodies below. (#3094)
     if not re.search(r"\bfunction\s+supportsInterface\b", src):
+        if _RE_INHERITS_ERC165.search(src):
+            return diffs
         diffs.append(ErcComplianceDiff(
             contract=contract,
             standard="ERC-165",
@@ -899,7 +1219,7 @@ def _check_erc165(contract: str, src: str) -> list[ErcComplianceDiff]:
             risk="medium",
         ))
     else:
-        body = _extract_function_body(src, "supportsInterface")
+        body = _all_overload_bodies(src, "supportsInterface")
         if body:
             # Must return true for 0x01ffc9a7 (ERC-165 interface ID)
             if not re.search(r"0x01ffc9a7", body):
@@ -932,9 +1252,20 @@ def _check_erc721(contract: str, src: str) -> list[ErcComplianceDiff]:
     """Check ERC-721 behavioral compliance."""
     diffs: list[ErcComplianceDiff] = []
 
-    # safeTransferFrom must check onERC721Received
-    body = _extract_function_body(src, "safeTransferFrom")
-    if body and not re.search(r"onERC721Received|_checkOnERC721Received", body):
+    # safeTransferFrom must check onERC721Received. The delegation escape the
+    # event checks below already had was missing here, so an overload that
+    # simply forwards (``super.safeTransferFrom(...)`` / ``_safeTransfer(...)``
+    # / the other overload) was reported HIGH. (#2639)
+    body = _all_overload_bodies(src, "safeTransferFrom")
+    delegates = bool(
+        body
+        and re.search(
+            r"\bsuper\.|\b_safeTransfer\b|\bsafeTransferFrom\s*\(", body,
+        )
+    )
+    if body and not delegates and not re.search(
+        r"onERC721Received|_checkOnERC721Received", body,
+    ):
         diffs.append(ErcComplianceDiff(
             contract=contract,
             standard="ERC-721",
@@ -962,7 +1293,7 @@ def _check_erc721(contract: str, src: str) -> list[ErcComplianceDiff]:
             ))
 
     # transferFrom must validate ownership / approval
-    body = _extract_function_body(src, "transferFrom")
+    body = _all_overload_bodies(src, "transferFrom")
     if body and not re.search(r"\b(?:require|revert|assert)\b", body):
         diffs.append(ErcComplianceDiff(
             contract=contract,
@@ -976,7 +1307,7 @@ def _check_erc721(contract: str, src: str) -> list[ErcComplianceDiff]:
 
     # Transfer event emission
     for fn in ("transferFrom", "safeTransferFrom"):
-        fn_body = _extract_function_body(src, fn)
+        fn_body = _all_overload_bodies(src, fn)
         if fn_body and not re.search(r"\bemit\s+Transfer\b|Transfer\s*\(", fn_body):
             if not re.search(r"\b_transfer\b|\b_safeTransfer\b|\bsuper\.", fn_body):
                 diffs.append(ErcComplianceDiff(
@@ -990,7 +1321,7 @@ def _check_erc721(contract: str, src: str) -> list[ErcComplianceDiff]:
                 ))
 
     # Approval event emission
-    approve_body = _extract_function_body(src, "approve")
+    approve_body = _all_overload_bodies(src, "approve")
     if approve_body and not re.search(r"\bemit\s+Approval\b|Approval\s*\(", approve_body):
         if not re.search(r"\b_approve\b|\bsuper\.", approve_body):
             diffs.append(ErcComplianceDiff(
@@ -1011,7 +1342,7 @@ def _check_erc1155(contract: str, src: str) -> list[ErcComplianceDiff]:
     diffs: list[ErcComplianceDiff] = []
 
     # safeTransferFrom must check onERC1155Received
-    body = _extract_function_body(src, "safeTransferFrom")
+    body = _all_overload_bodies(src, "safeTransferFrom")
     if body and not re.search(r"onERC1155Received|_doSafeTransferAcceptanceCheck", body):
         diffs.append(ErcComplianceDiff(
             contract=contract,
@@ -1040,7 +1371,7 @@ def _check_erc1155(contract: str, src: str) -> list[ErcComplianceDiff]:
             ))
 
     # safeBatchTransferFrom must check onERC1155BatchReceived
-    body = _extract_function_body(src, "safeBatchTransferFrom")
+    body = _all_overload_bodies(src, "safeBatchTransferFrom")
     if body and not re.search(r"onERC1155BatchReceived|_doSafeBatchTransferAcceptanceCheck", body):
         diffs.append(ErcComplianceDiff(
             contract=contract,
@@ -1069,7 +1400,7 @@ def _check_erc1155(contract: str, src: str) -> list[ErcComplianceDiff]:
             ))
 
     # TransferSingle / TransferBatch event emission
-    st_body = _extract_function_body(src, "safeTransferFrom")
+    st_body = _all_overload_bodies(src, "safeTransferFrom")
     if st_body and not re.search(r"\bemit\s+TransferSingle\b|TransferSingle\s*\(", st_body):
         if not re.search(r"\b_safeTransferFrom\b|\b_doSafe|\bsuper\.", st_body):
             diffs.append(ErcComplianceDiff(
@@ -1082,7 +1413,7 @@ def _check_erc1155(contract: str, src: str) -> list[ErcComplianceDiff]:
                 risk="medium",
             ))
 
-    bt_body = _extract_function_body(src, "safeBatchTransferFrom")
+    bt_body = _all_overload_bodies(src, "safeBatchTransferFrom")
     if bt_body and not re.search(r"\bemit\s+TransferBatch\b|TransferBatch\s*\(", bt_body):
         if not re.search(r"\b_safeBatchTransferFrom\b|\b_doSafe|\bsuper\.", bt_body):
             diffs.append(ErcComplianceDiff(
@@ -1137,10 +1468,15 @@ def _check_erc7540(contract: str, src: str) -> list[ErcComplianceDiff]:
         ))
 
     # Operator model: request/claim on behalf of a controller must be gated
-    # by an operator/controller authorization check.
-    has_operator = bool(re.search(r"\b(setOperator|isOperator)\b", src))
+    # by an operator/controller authorization check *inside the function*.
+    # A file-wide ``setOperator``/``isOperator`` presence check used to suppress
+    # this unconditionally — but EIP-7540 *mandates* those, so every
+    # spec-shaped async vault silenced the detector and the exact bug it
+    # describes (an unauthorized requestDeposit) could never be reported.
+    # ``gates_owner`` already accepts ``isOperator``/``_checkOperator`` in the
+    # body, which is the sound signal. (#2644)
     for fn in ("requestDeposit", "requestRedeem"):
-        body = _extract_function_body(src, fn)
+        body = _all_overload_bodies(src, fn)
         if not body:
             continue
         gates_owner = re.search(
@@ -1148,7 +1484,7 @@ def _check_erc7540(contract: str, src: str) -> list[ErcComplianceDiff]:
             r"|isOperator|_checkOperator|require\s*\(\s*controller)\b",
             body,
         )
-        if not has_operator and not gates_owner:
+        if not gates_owner:
             diffs.append(ErcComplianceDiff(
                 contract=contract,
                 standard="ERC-7540",
@@ -1172,7 +1508,7 @@ def _check_erc6909(contract: str, src: str) -> list[ErcComplianceDiff]:
     src = _strip_comments(src)
     diffs: list[ErcComplianceDiff] = []
 
-    body = _extract_function_body(src, "transferFrom")
+    body = _all_overload_bodies(src, "transferFrom")
     if body is None:
         return diffs
 
@@ -1229,7 +1565,7 @@ def _check_erc7683(contract: str, src: str) -> list[ErcComplianceDiff]:
 
     if re.search(r"\bfunction\s+openFor\b|\bfunction\s+resolveFor\b", src):
         for fn in ("openFor", "resolveFor"):
-            body = _extract_function_body(src, fn)
+            body = _all_overload_bodies(src, fn)
             if body and not re.search(r"\bnonce\b", body):
                 diffs.append(ErcComplianceDiff(
                     contract=contract,
@@ -1308,8 +1644,15 @@ def scan_erc_compliance_diff(
 ) -> list[ErcComplianceDiff]:
     """Scan source files for ERC behavioral non-compliance.
 
-    Combines ERCs detected from upstream ``fingerprint.ercsDetected`` with
-    source-level detection, then runs per-ERC compliance checkers.
+    Each file is judged only against the standards *it* names or implements.
+    ``fingerprint.ercsDetected`` is a repo-wide set, so unioning it into every
+    file cross-contaminated unrelated contracts: one vault mentioning
+    ``totalAssets`` made surface_scan report ERC-4626 repo-wide and a plain
+    staking contract was then flagged HIGH "no first-depositor / inflation
+    attack protection"; the near-universal ERC-20 hit turned an internal
+    ``library SafeTransferLib`` into HIGH "transfer does not return bool". It is
+    now only a hint — upstream ERCs no evidence was found for are logged, not
+    applied. (#2650)
     """
     _log("starting ERC compliance diff scan")
 
@@ -1320,7 +1663,7 @@ def scan_erc_compliance_diff(
 
     # ERCs from upstream fingerprint
     upstream_ercs: set[str] = set()
-    for e in fingerprint.get("ercsDetected", []):
+    for e in fingerprint.get("ercsDetected") or []:
         normed = str(e).upper().replace("ERC", "ERC-").replace("ERC--", "ERC-")
         if not normed.startswith("ERC-"):
             normed = f"ERC-{normed}"
@@ -1328,6 +1671,7 @@ def scan_erc_compliance_diff(
 
     diffs: list[ErcComplianceDiff] = []
     seen: set[tuple[str, str, str]] = set()
+    evidenced_ercs: set[str] = set()
 
     for f in sol_files:
         try:
@@ -1344,8 +1688,10 @@ def scan_erc_compliance_diff(
         except ValueError:
             rel = f.name
 
-        # Detect ERCs in this file (union with upstream)
-        file_ercs = _detect_ercs_in_source(src) | upstream_ercs
+        # Per-file evidence only — see the docstring for why upstream is not
+        # unioned in here. (#2650)
+        file_ercs = _detect_ercs_in_source(src)
+        evidenced_ercs |= file_ercs
 
         for erc in file_ercs:
             checker = _ERC_CHECKERS.get(erc)
@@ -1356,6 +1702,17 @@ def scan_erc_compliance_diff(
                 if key not in seen:
                     seen.add(key)
                     diffs.append(d)
+
+    # Surface the gap rather than silently applying (or silently dropping) an
+    # upstream standard no source file corroborates. (#2650)
+    unevidenced = sorted(
+        e for e in upstream_ercs - evidenced_ercs if e in _ERC_CHECKERS
+    )
+    if unevidenced:
+        _log(
+            "upstream ercsDetected with no per-file evidence, not applied: "
+            + ", ".join(unevidenced)
+        )
 
     _log(f"done: {len(diffs)} compliance issues found")
     return diffs
@@ -1379,7 +1736,10 @@ def run_selector_fingerprint(
     _log("starting interface & selector fingerprinting")
 
     results: list[SelectorFingerprint] = []
-    rpc_endpoints = environment.get("rpcEndpoints", [])
+    # RPC comes from scope.chains[].rpcUrl (see _extract_addresses); the legacy
+    # environment["rpcEndpoints"] key — never populated on the Environment model
+    # — is kept only as a backward-compatible fallback. (#2871)
+    rpc_endpoints = environment.get("rpcEndpoints") or []
     default_rpc = rpc_endpoints[0] if rpc_endpoints else ""
     has_cast = not skip_tools and which("cast")
     has_curl = not skip_tools and which("curl")
@@ -1394,12 +1754,23 @@ def run_selector_fingerprint(
         name = entry.get("name", "")
         _log(f"processing {name or address} (chain {chain_id})")
 
+        # Raw-output filename stem. The label and the address are free text out
+        # of scope.json, so slug them, and lead with the chain id: a "/" in a
+        # label (a forge fully-qualified name such as "src/Vault.sol:Vault")
+        # aimed save_raw at a non-existent directory and the FileNotFoundError
+        # killed the whole phase, while the *same* label on two chains silently
+        # left only the last chain's dump on disk. (#3162)
+        chain_slug = _slug(str(chain_id)) or "0"
+        addr_slug = _slug(name) or _slug(address) or "unnamed"
+        raw_label = f"{chain_slug}-{addr_slug}"
+
         sf = SelectorFingerprint(address=address, chainId=chain_id)
 
         # Fetch bytecode and extract selectors
+        rpc_url = entry.get("rpcUrl") or default_rpc
         bytecode = ""
-        if has_cast and default_rpc:
-            bytecode = _fetch_bytecode_cast(address, default_rpc, repo)
+        if has_cast and rpc_url:
+            bytecode = _fetch_bytecode_cast(address, rpc_url, repo)
 
         if bytecode:
             raw_selectors = extract_selectors_from_bytecode(bytecode)
@@ -1453,7 +1824,7 @@ def run_selector_fingerprint(
             ]
             save_raw(
                 output_dir,
-                f"selectors-{name or address}",
+                f"selectors-{raw_label}",
                 "\n".join(sel_lines),
             )
 
@@ -1463,7 +1834,7 @@ def run_selector_fingerprint(
             ]
             save_raw(
                 output_dir,
-                f"interfaces-{name or address}",
+                f"interfaces-{raw_label}",
                 "\n".join(iface_lines),
             )
 
@@ -1505,6 +1876,26 @@ def run_selector_fingerprint(
             )
 
         save_raw(output_dir, "foundry-selectors", "\n".join(artifact_lines))
+
+    # ── selector collision & shadow detection ───────────────────────────
+    # The capability this phase is advertised as providing; it ran nowhere
+    # before. Reported through the raw artifact and the log because
+    # SelectorFingerprint has no field to carry it. (#3160)
+    collisions = detect_selector_collisions(results)
+    if collisions:
+        _log(f"found {len(collisions)} selector collisions / shadowed functions")
+        save_raw(
+            output_dir,
+            "selector-collisions",
+            "\n".join(
+                f"[{c['kind']}] 0x{c['selector']} "
+                f"({', '.join(c['signatures'])}) in {', '.join(c['contracts'])}: "
+                f"{c['detail']}"
+                for c in collisions
+            ),
+        )
+    else:
+        _log("no selector collisions detected")
 
     _log(f"done: {len(results)} selector fingerprint entries")
     return results

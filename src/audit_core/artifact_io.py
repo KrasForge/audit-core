@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
 import typing
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -226,6 +227,41 @@ def schema_report(data: dict[str, Any], model: type) -> SchemaReport:
 # ── public I/O ──────────────────────────────────────────────────────────────
 
 
+def atomic_write_text(path: str | Path, text: str) -> None:
+    """Write ``text`` to ``path`` atomically: temp sibling, fsync, ``os.replace``.
+
+    ``Path.write_text`` opens the target with ``"w"``, so the file is truncated
+    to zero *before* the first byte of the new content lands.  An interruption
+    in that window — OOM kill on a multi-MB ``static-analysis.json`` fold,
+    ``Ctrl-C``, the container being reclaimed, ``ENOSPC`` — left the artefact
+    torn: the previous, valid version destroyed and the next phase loading
+    truncated JSON.  "All state is on disk" only makes the pipeline resumable if
+    a reader sees either the old artefact or the new one, never half of either.
+
+    The temp file is a *sibling* (same directory ⇒ same filesystem), so
+    ``os.replace`` is a real atomic rename on POSIX and on Windows rather than a
+    cross-device copy; the flush+fsync before it makes the new content durable,
+    not merely atomic across a process crash. (#2890)
+    """
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(f".{p.name}.tmp.{os.getpid()}")
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, p)
+    finally:
+        # os.replace consumes tmp on success; on a failed write drop the
+        # leftover sibling so a crash never strands a partial file next to the
+        # artefact it was meant to become.
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+
+
 def loads_artifact(text: str, model: type[T], *, strict: bool = False) -> T:
     """Deserialise a JSON *string* into ``model`` (see :func:`load_artifact`)."""
     try:
@@ -266,7 +302,52 @@ def dump_artifact(obj: Any, path: str | Path | None = None) -> dict[str, Any]:
         raise TypeError(f"dump_artifact expects a dataclass instance, got {obj!r}")
     data = dataclasses.asdict(obj)
     if path is not None:
-        p = Path(path)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(json.dumps(data, indent=2) + "\n")
+        # Atomic replace rather than truncate-in-place: every typed artefact
+        # flows through here, so a crash mid-write must leave the previous
+        # version whole instead of a half-written file. (#2890)
+        atomic_write_text(path, json.dumps(data, indent=2) + "\n")
     return data
+
+
+def blank_exemplar(model: type, _seen: frozenset = frozenset()) -> dict[str, Any]:
+    """The canonical *documented* shape of ``model``: defaults, one element deep.
+
+    ``dataclasses.asdict(Model())`` leaves every list empty, and an empty list
+    declares no element shape — so a golden template built that way documents
+    none of the fields the elements actually carry, and a consumer written
+    against the template does not learn that ``lifecycle[].files`` or
+    ``tokenSurface.hasReceive`` exist. This fills each ``list[Dataclass]`` field
+    with exactly one blank element (recursively), which is the shape the p4
+    recorder goldens already ship by hand.
+
+    Recursion stops at a model already on the path, so a self-referential
+    element (an attack-tree node holding children of its own type) documents one
+    level rather than looping. (#2478, #3214, #3216)
+    """
+    if not dataclasses.is_dataclass(model) or isinstance(model, type) is False:
+        raise TypeError(f"blank_exemplar expects a dataclass type, got {model!r}")
+    seen = _seen | {model}
+    hints = _hints(model)
+    out: dict[str, Any] = {}
+    for f in dataclasses.fields(model):
+        tp = hints.get(f.name, f.type)
+        inner = _dataclass_arg(tp)
+        if inner is not None and inner not in seen:
+            exemplar = blank_exemplar(inner, seen)
+            out[f.name] = [exemplar] if _is_list_of_dataclass(tp) else exemplar
+            continue
+        if inner is not None:  # self-referential — stop, keep the shape empty
+            out[f.name] = [] if _is_list_of_dataclass(tp) else {}
+            continue
+        default = _field_default(f)
+        out[f.name] = default
+    return out
+
+
+def _field_default(f: dataclasses.Field) -> Any:
+    """A JSON-ready default for a non-dataclass field."""
+    if f.default is not dataclasses.MISSING:
+        return f.default
+    if f.default_factory is not dataclasses.MISSING:  # type: ignore[misc]
+        return f.default_factory()  # type: ignore[misc]
+    return ""

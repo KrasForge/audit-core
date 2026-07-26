@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -71,7 +72,13 @@ def test_harness_scaffold_written(tmp_path, monkeypatch):
     out = tmp_path / "out"
     res = run_fork_testing(_SCOPE, value_flow=_VALUE_FLOW, output_dir=out, skip_tools=True,
                            block_number=19000000)
-    path = Path(res["harnessScaffoldPath"])
+    # Relative to the audit-output root, not an absolute local path: the fully
+    # resolved path leaked the auditor's directory layout (and the client name
+    # in it) into an artefact that feeds p8 report assembly. (#2339)
+    rel = res["harnessScaffoldPath"]
+    assert not Path(rel).is_absolute()
+    assert rel == "p5_dynamic_analysis/fork-harness/ForkHarness.t.sol"
+    path = out / rel
     assert path.is_file()
     code = path.read_text()
     assert "createSelectFork" in code and "19000000" in code
@@ -97,9 +104,22 @@ def test_run_status_when_results_present(tmp_path, monkeypatch):
     _no_forge(monkeypatch)
     out = tmp_path / "out"
     (out / "p5_dynamic_analysis").mkdir(parents=True)
-    (out / "p5_dynamic_analysis" / "fork-results.json").write_text("{}")
+    # The file must actually carry outcomes: its mere existence used to flip the
+    # status, and `reproduced` derives from it — so an empty `{}` from an errored
+    # CI job (or a stale file from a previous engagement) folded into
+    # forkSummary as fork-reproduced evidence. (#2253)
+    results = out / "p5_dynamic_analysis" / "fork-results.json"
+    results.write_text("{}")
+    res = run_fork_testing(_SCOPE, value_flow=_VALUE_FLOW, output_dir=out, skip_tools=True)
+    assert res["status"] == "planned"
+    assert ft.summarize_for_test_results(res)["reproduced"] is False
+
+    results.write_text(json.dumps({"results": [
+        {"id": "FT-001", "outcome": "reproduced"},
+    ]}))
     res = run_fork_testing(_SCOPE, value_flow=_VALUE_FLOW, output_dir=out, skip_tools=True)
     assert res["status"] == "run"
+    assert ft.summarize_for_test_results(res)["reproduced"] is True
 
 
 def test_skip_tools_never_invokes_forge(tmp_path, monkeypatch):
@@ -190,7 +210,7 @@ def test_harness_checksums_lowercase_address(tmp_path, monkeypatch):
     out = tmp_path / "out"
     res = run_fork_testing(scope, value_flow=_VALUE_FLOW, output_dir=out,
                            skip_tools=True)
-    code = Path(res["harnessScaffoldPath"]).read_text()
+    code = (out / res["harnessScaffoldPath"]).read_text()
     assert checksummed in code       # emitted checksummed
     assert lower not in code         # never the raw lowercase literal
     # and the checksum helper is idempotent on an already-checksummed value
@@ -217,7 +237,7 @@ def test_harness_malformed_address_still_scaffolds(tmp_path, monkeypatch):
     out = tmp_path / "out"
     res = run_fork_testing(scope, value_flow=_VALUE_FLOW, output_dir=out,
                            skip_tools=True)
-    code = Path(res["harnessScaffoldPath"]).read_text()
+    code = (out / res["harnessScaffoldPath"]).read_text()
     assert "address internal constant WEIRD = address(0);" in code
 
 
@@ -241,3 +261,45 @@ def test_cli_fork_test_folds_into_test_results(tmp_path, monkeypatch):
     tr = json.loads(
         (out / "p5_dynamic_analysis" / "test-results.json").read_text())
     assert tr["forkSummary"]["scenarioCount"] >= 1
+
+
+# ── Phase 5 review: fork-harness identifier regressions ──────────────────
+
+
+def test_same_label_on_two_chains_gets_distinct_constants(tmp_path, monkeypatch):
+    # The constant name was `b.name.upper()` while `_bound_addresses` dedupes on
+    # (name, address), so one label across two chains — or two case variants of
+    # it — produced repeated `address internal constant WETH = …` declarations
+    # and `DeclarationError: Identifier already declared`. (#2251)
+    _no_forge(monkeypatch)
+    scope = {"chains": [
+        {"name": "ethereum", "chainId": 1,
+         "addresses": {"WETH": "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"}},
+        {"name": "arbitrum", "chainId": 42161,
+         "addresses": {"WETH": "0x82aF49447D8a07e3bd95BD0d56f35241523fBab1",
+                       "weth": "0x82aF49447D8a07e3bd95BD0d56f35241523fBab1"}},
+    ]}
+    out = tmp_path / "out"
+    res = run_fork_testing(scope, value_flow=_VALUE_FLOW, output_dir=out,
+                           skip_tools=True)
+    code = (out / res["harnessScaffoldPath"]).read_text()
+    names = re.findall(r"address internal constant (\w+) =", code)
+    assert len(names) == len(set(names)), names
+
+
+def test_digit_leading_label_is_a_valid_identifier(tmp_path, monkeypatch):
+    # `1inch-router` became `1INCH_ROUTER`, which does not parse
+    # (`ParserError: Expected identifier`) — the same compilability class as the
+    # EIP-55 fix #1816, which addressed the value side only. (#2252)
+    _no_forge(monkeypatch)
+    scope = {"chains": [{
+        "name": "ethereum", "chainId": 1,
+        "addresses": {"1inch-router": "0x1111111254EEB25477B68fb85Ed929f73A960582"},
+    }]}
+    out = tmp_path / "out"
+    res = run_fork_testing(scope, value_flow=_VALUE_FLOW, output_dir=out,
+                           skip_tools=True)
+    code = (out / res["harnessScaffoldPath"]).read_text()
+    names = re.findall(r"address internal constant (\w+) =", code)
+    assert names == ["A_1INCH_ROUTER"]
+    assert not any(n[0].isdigit() for n in names)

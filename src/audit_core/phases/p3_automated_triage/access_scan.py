@@ -14,7 +14,15 @@ from dataclasses import dataclass
 from ._solparse import strip_noncode
 
 _FUNC_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
-_INIT_NAME_RE = re.compile(r"^(?:initialize|initialise|__?init)", re.IGNORECASE)
+# `init` on its own is the canonical minimal-proxy / clone initializer name, but
+# the old pattern (`__?init`) required at least one leading underscore, so a bare
+# `init(...)` was never recognised as an initializer at all. The trailing
+# lookahead keeps the widening honest: `init` counts when the name ends there or
+# continues with a separator/digit (`init`, `_init`, `__init_unchained`, `init2`),
+# never when it merely starts a longer word — an `initiateWithdrawal` anyone may
+# call is normal protocol flow, not a seizable initializer. (#2649)
+_INIT_NAME_RE = re.compile(
+    r"^_{0,2}(?:initiali[sz]e|init(?![A-Za-z]))", re.IGNORECASE)
 _INITIALIZER_GUARD_RE = re.compile(
     r"\binitializer\b|\breinitializer\b|onlyInitializing|"
     r"require\s*\([^;]*!?\s*initialized|_disableInitializers")
@@ -44,6 +52,15 @@ _AUTH_GUARD_RE = re.compile(
     rf"msg\.sender\s*!=\s*[\w.]*(?:{_PRIV_PRINCIPAL})|"
     rf"(?:{_PRIV_PRINCIPAL})[\w.]*\s*!=\s*msg\.sender",
     re.IGNORECASE)
+# A modifier-position auth guard. `_AUTH_GUARD_RE` is a closed whitelist of
+# `only*` names, so it missed OpenZeppelin v5 `AccessManaged`'s `restricted`,
+# solmate/solady `Auth`'s `requiresAuth`, and any project-local `onlyGov` /
+# `onlyDAO` — a fully guarded setter read as unprotected. In the modifier section
+# a bare identifier can only be a modifier, so the generic shape (the one
+# pause_coverage_scan already uses) is sound there. It is deliberately
+# case-sensitive and is never applied to a body, where `restricted[msg.sender]`
+# is a blacklist lookup and not authorization. (#2563)
+_AUTH_MOD_RE = re.compile(r"\bonly[A-Z]\w*|\brestricted\b|\brequiresAuth\b")
 
 
 @dataclass(frozen=True)
@@ -110,6 +127,11 @@ def _functions(text: str) -> list[_Func]:
 
 def _reachable(f: _Func) -> bool:
     return "external" in f.mods or "public" in f.mods
+
+
+def _mods_guarded(mods: str) -> bool:
+    """True when the modifier section carries an access-control modifier."""
+    return bool(_AUTH_MOD_RE.search(mods) or _AUTH_GUARD_RE.search(mods))
 
 
 # A contract-scope (state) variable declaration: `<type> [vis/mut]* NAME [= …];`.
@@ -189,7 +211,7 @@ def find_access_issues(sources: list[tuple[str, str]]) -> list[AccessIssue]:
             # 1. unprotected initializer
             if (_INIT_NAME_RE.match(f.name) and _reachable(f)
                     and not _INITIALIZER_GUARD_RE.search(f.mods + f.body)
-                    and not _AUTH_GUARD_RE.search(f.mods)):
+                    and not _mods_guarded(f.mods)):
                 issues.append(AccessIssue(
                     "unprotected-initializer", path, f.line, f"function {f.name}",
                     "initializer has no initializer modifier or already-initialized "
@@ -205,7 +227,8 @@ def find_access_issues(sources: list[tuple[str, str]]) -> list[AccessIssue]:
             # 3. unguarded privileged setter
             if (_reachable(f) and "view" not in f.mods and "pure" not in f.mods
                     and not _INIT_NAME_RE.match(f.name)
-                    and not _AUTH_GUARD_RE.search(f.mods + f.body)):
+                    and not _mods_guarded(f.mods)
+                    and not _AUTH_GUARD_RE.search(f.body)):
                 var = _writes_privileged(f.body, state_vars)
                 if var:
                     issues.append(AccessIssue(

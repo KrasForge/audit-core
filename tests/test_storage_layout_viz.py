@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import subprocess
 from pathlib import Path
@@ -9,12 +10,15 @@ from unittest.mock import patch
 
 from audit_core.models import StorageMapEntry, Visualizations
 from audit_core.phases.p1_fingerprinting.storage_layout_viz import (
+    _NAMESPACE_SLOT_THRESHOLD,
     _contract_names_from_files,
     _detect_framework,
     _extract_enum_variants,
     _find_source_root,
+    _gap_capacity,
     _is_upgradeable,
     _parse_storage_json,
+    _run_soroban_storage_viz,
     _scope_contract_names,
     _scope_contracts,
     detect_erc7201_collisions,
@@ -816,3 +820,728 @@ def test_erc7201_true_overlap_still_flagged() -> None:
         {"slot": base, "offset": 0, "label": "y", "contract": "D"},
     ]
     assert len(detect_erc7201_collisions(overlap)) == 1
+
+
+# ── #2910: solc AST ids in type identifiers are not layout changes ─────────
+
+
+def test_ast_id_shift_is_not_a_type_change() -> None:
+    # solc encodes the declaration's AST id into a user-defined type identifier
+    # (t_contract(IERC20)1234) and that id moves whenever anything earlier in
+    # the compilation unit changes, so an untouched `IERC20 token` at the same
+    # slot was reported as a critical type-changed slot collision and the whole
+    # layout-preserving upgrade was declared unsafe. (#2910)
+    def _layout_with(typ: str) -> dict:
+        return {"storage": [{
+            "contract": "src/V.sol:V", "slot": "0", "offset": 0,
+            "label": "token", "type": typ,
+        }]}
+
+    report = diff_storage_layouts(
+        _layout_with("t_contract(IERC20)1234"),
+        _layout_with("t_contract(IERC20)1290"),
+    )
+    assert report.diffs == []
+    assert report.newSlotCollisions == []
+    assert report.safe is True
+
+
+def test_ast_id_stripped_for_structs_enums_and_udvts() -> None:
+    # Same AST-id churn for struct / enum / user-defined-value-type variables,
+    # including a struct reached through a mapping value. (#2910)
+    def _layout_with(sid: str, eid: str, uid: str) -> dict:
+        return {"storage": [
+            {"contract": "C", "slot": "0", "offset": 0, "label": "pos",
+             "type": f"t_struct(Position){sid}_storage"},
+            {"contract": "C", "slot": "3", "offset": 0, "label": "status",
+             "type": f"t_enum(Status){eid}"},
+            {"contract": "C", "slot": "4", "offset": 0, "label": "amt",
+             "type": f"t_userDefinedValueType(Amount){uid}"},
+            {"contract": "C", "slot": "5", "offset": 0, "label": "byId",
+             "type": f"t_mapping(t_uint256,t_struct(Position){sid}_storage)"},
+        ]}
+
+    report = diff_storage_layouts(
+        _layout_with("11", "12", "13"), _layout_with("91", "92", "93"),
+    )
+    assert report.diffs == []
+    assert report.safe is True
+
+
+def test_fixed_array_length_change_still_type_changed() -> None:
+    # The digits in t_array(t_uint256)10_storage are the array *length*, a real
+    # layout property — stripping them along with AST ids would silently pass a
+    # uint256[10] -> uint256[20] resize that overruns 10 downstream slots.
+    # (#2910)
+    def _layout_with(typ: str) -> dict:
+        return {"storage": [{
+            "contract": "C", "slot": "0", "offset": 0, "label": "buf",
+            "type": typ,
+        }]}
+
+    report = diff_storage_layouts(
+        _layout_with("t_array(t_uint256)10_storage"),
+        _layout_with("t_array(t_uint256)20_storage"),
+    )
+    assert [(d.change, d.risk) for d in report.diffs] == [
+        ("type-changed", "critical"),
+    ]
+    assert report.safe is False
+
+
+def test_genuine_contract_type_change_still_flagged() -> None:
+    # Normalisation must only drop the AST id: swapping the declared contract
+    # type of a slot is still a critical collision. (#2910)
+    def _layout_with(typ: str) -> dict:
+        return {"storage": [{
+            "contract": "C", "slot": "0", "offset": 0, "label": "token",
+            "type": typ,
+        }]}
+
+    report = diff_storage_layouts(
+        _layout_with("t_contract(IERC20)1234"),
+        _layout_with("t_contract(IERC721)1234"),
+    )
+    assert [(d.change, d.risk) for d in report.diffs] == [
+        ("type-changed", "critical"),
+    ]
+    assert report.newSlotCollisions
+    assert report.safe is False
+
+
+# ── #2911: wholesale __gap add/remove is a footprint change ────────────────
+
+
+def test_wholesale_gap_removal_is_unsafe() -> None:
+    # Deleting a contract's __gap[50] outright drops its reserved footprint
+    # from 51 slots to 1, shifting every variable of anything that inherits it
+    # by 50 slots. The wholesale-gap fallback only tested `shrink < added`, so
+    # a pure deletion (shrink 50, added 0) never fired and the report came back
+    # safe=True with nothing in gapUndersized. (#2911)
+    base = _layout([
+        {"slot": "0", "label": "owner", "type": "t_address"},
+        {"slot": "1", "label": "__gap", "type": _GAP.format(50)},
+    ])
+    head = _layout([{"slot": "0", "label": "owner", "type": "t_address"}])
+    report = diff_storage_layouts(base, head)
+    assert report.gapUndersized, "deleted gap should be reported"
+    assert "shrinks by 50" in report.gapUndersized[0]
+    assert report.safe is False
+
+
+def test_wholesale_gap_addition_is_unsafe() -> None:
+    # The mirror case: a __gap[50] appearing where none existed grows the
+    # contract's reserved footprint by 50 slots, shifting every downstream
+    # slot. The one-directional fallback missed this too. (#2911)
+    base = _layout([{"slot": "0", "label": "owner", "type": "t_address"}])
+    head = _layout([
+        {"slot": "0", "label": "owner", "type": "t_address"},
+        {"slot": "1", "label": "__gap", "type": _GAP.format(50)},
+    ])
+    report = diff_storage_layouts(base, head)
+    assert report.gapUndersized, "added gap should be reported"
+    assert "grows by 50" in report.gapUndersized[0]
+    assert report.safe is False
+
+
+def test_gap_fully_consumed_is_not_flagged() -> None:
+    # No false alarm for the footprint-preserving case: the gap disappears
+    # because all 50 reserved slots were filled with real variables, so the
+    # reserved slot count is unchanged. (#2911)
+    base = _layout([
+        {"slot": "0", "label": "owner", "type": "t_address"},
+        {"slot": "1", "label": "__gap", "type": _GAP.format(50)},
+    ])
+    head = _layout(
+        [{"slot": "0", "label": "owner", "type": "t_address"}]
+        + [{"slot": str(i), "label": f"v{i}", "type": "t_uint256"}
+           for i in range(1, 51)]
+    )
+    report = diff_storage_layouts(base, head)
+    assert report.gapUndersized == []
+
+
+# ── #2913: 1.7.2 must not erase the other visualizations.json fields ───────
+
+
+def test_orchestrator_preserves_all_unproduced_viz_fields(tmp_path):
+    # 1.7.1 (source-level-arch-viz) writes flattenedFiles into
+    # visualizations.json and the bytecode/p3 passes add cfgs/dfgs/
+    # decompilations; 1.7.2 rebuilt the artifact and copied back only the
+    # graphs and notes, and the CLI/MCP entry points overwrite the file
+    # wholesale — so running the documented next phase silently erased the
+    # flattened-source inventory for every downstream consumer. (#2913)
+    _make_sol(tmp_path)
+    existing = {
+        "callGraphs": [{"tool": "surya"}],
+        "inheritanceGraphs": [{"tool": "surya-inheritance"}],
+        "sequenceDiagrams": [{"tool": "surya-ftrace"}],
+        "flattenedFiles": [{"tool": "forge-flatten", "path": "flat/V.sol"}],
+        "cfgs": [{"tool": "evm-cfg"}],
+        "dfgs": [{"tool": "slither-dfg"}],
+        "decompilations": [{"tool": "heimdall"}],
+        "notes": "keep this",
+    }
+    result = run_storage_layout_viz(
+        tmp_path, scope={}, environment={}, fingerprint={},
+        existing_viz=existing, output_dir=tmp_path / "out", skip_tools=True,
+    )
+    assert result.flattenedFiles == existing["flattenedFiles"]
+    assert result.cfgs == existing["cfgs"]
+    assert result.dfgs == existing["dfgs"]
+    assert result.decompilations == existing["decompilations"]
+    assert result.inheritanceGraphs == existing["inheritanceGraphs"]
+    assert result.sequenceDiagrams == existing["sequenceDiagrams"]
+    assert result.callGraphs == existing["callGraphs"]
+    assert result.notes == "keep this"
+
+
+def test_soroban_path_preserves_unproduced_viz_fields(tmp_path):
+    # The Soroban branch rebuilds Visualizations twice (early return + normal
+    # return) and dropped the same fields. (#2913)
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "lib.rs").write_text("pub fn noop() {}\n")
+    existing = {
+        "flattenedFiles": [{"tool": "forge-flatten", "path": "flat/V.sol"}],
+        "decompilations": [{"tool": "heimdall"}],
+    }
+    result = run_storage_layout_viz(
+        tmp_path, scope={}, environment={"framework": "soroban"},
+        fingerprint={}, existing_viz=existing, output_dir=tmp_path / "out",
+    )
+    assert result.flattenedFiles == existing["flattenedFiles"]
+    assert result.decompilations == existing["decompilations"]
+
+
+# ── #3163: a source root outside the repo must degrade, not abort ──────────
+
+
+def _fail(rc: int = 127, stdout: str = "", stderr: str = ""):
+    return subprocess.CompletedProcess([], rc, stdout=stdout, stderr=stderr)
+
+
+def test_absolute_source_root_outside_repo_is_rejected(tmp_path):
+    # environment.json recording an absolute sourceRoot ("/work/monorepo/
+    # protocol") made `repo / env_root` resolve to that absolute path, i.e.
+    # outside the checkout, and the auto-detect walk then died on
+    # `sol.relative_to(repo)` with an uncaught ValueError that aborted the whole
+    # phase. The configured root must be contained under the repo. (#3163)
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    (outside / "C.sol").write_text("contract C {}")
+    repo = tmp_path / "checkout"
+    repo.mkdir()
+    assert _find_source_root(repo, {"sourceRoot": str(outside)}) == repo
+
+
+def test_contract_names_from_files_survives_root_outside_repo(tmp_path):
+    # Belt and braces for the same abort: even handed a source root outside the
+    # repo (an absolute or symlinked sourceRoot), name extraction degrades to
+    # the absolute path components instead of raising ValueError. (#3163)
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    (outside / "Vault.sol").write_text("contract Vault {}")
+    repo = tmp_path / "checkout"
+    repo.mkdir()
+    assert _contract_names_from_files(outside, repo) == ["Vault"]
+
+
+# ── #3164: only real contracts are storage targets ────────────────────────
+
+
+def test_interfaces_libraries_and_comments_are_not_storage_targets(tmp_path):
+    # Every name returned here costs a 120 s `sol2uml storage` run (and another
+    # under hardhat), and an interface/library has no storage while a
+    # commented-out contract does not exist at all — so a 50-file scope burned
+    # hours on diagrams that can never be produced. (#3164)
+    from audit_core.phases.p1_fingerprinting.storage_layout_viz import (
+        _sol_path_to_names,
+    )
+    f = tmp_path / "V.sol"
+    f.write_text(
+        "/*\ncontract LegacyVault {}\n*/\n"
+        "interface IVault {}\n"
+        "library Math {}\n"
+        "// contract Ghost {}\n"
+        "abstract contract Base {}\n"
+        "contract Vault {}\n"
+    )
+    assert _sol_path_to_names("V.sol", tmp_path) == ["Base", "Vault"]
+
+
+def test_interface_only_file_names_nothing(tmp_path):
+    # A file we parsed successfully that declares only an interface has no
+    # storage to diagram: withhold the name rather than falling back to the
+    # stem and paying a subprocess for it. (#3164)
+    from audit_core.phases.p1_fingerprinting.storage_layout_viz import (
+        _sol_path_to_names,
+    )
+    (tmp_path / "IVault.sol").write_text("interface IVault { function f() external; }")
+    assert _sol_path_to_names("IVault.sol", tmp_path) == []
+
+
+def test_unparseable_file_still_falls_back_to_stem(tmp_path):
+    # The fallback must survive: a file with no declaration we recognise is
+    # "parsed nothing", not "declares no contract". (#3164)
+    from audit_core.phases.p1_fingerprinting.storage_layout_viz import (
+        _sol_path_to_names,
+    )
+    (tmp_path / "Vault.sol").write_text("pragma solidity ^0.8.0;\n")
+    assert _sol_path_to_names("Vault.sol", tmp_path) == ["Vault"]
+
+
+# ── #3165: hardhat must auto-detect when the scope names no contracts ──────
+
+
+class TestHardhatAutoDetect:
+    @patch(f"{MOD}.run")
+    @patch(f"{MOD}.which", return_value=True)
+    def test_empty_scope_falls_back_to_files(self, mock_w, mock_run, tmp_path):
+        # An empty inScope means "audit everything", not "audit nothing": with
+        # no fallback the per-contract loop never ran and a hardhat target whose
+        # scope.json lists no contracts produced zero storage layouts even
+        # though every contract could be enumerated from disk. (#3165)
+        (tmp_path / "hardhat.config.ts").write_text("export default {}")
+        _make_sol(tmp_path, "src/Vault.sol")
+        out_dir = tmp_path / "viz"
+        out_dir.mkdir()
+        seen: list[str] = []
+
+        def side_effect(cmd, cwd, timeout):
+            seen.append(cmd[cmd.index("--contract") + 1])
+            return _ok(json.dumps({"storage": []}))
+
+        mock_run.side_effect = side_effect
+        entries = run_hardhat_storage_layout(
+            tmp_path, out_dir, [], source_root=tmp_path / "src",
+        )
+        assert seen == ["Vault"]
+        assert [e.contract for e in entries] == ["Vault"]
+
+    @patch(f"{MOD}.run_oz_upgrades_validate", return_value=None)
+    @patch(f"{MOD}.run_slither_storage_order", return_value=None)
+    @patch(f"{MOD}.run_hardhat_storage_layout", return_value=[])
+    @patch(f"{MOD}.run_sol2uml_storage", return_value=[])
+    def test_orchestrator_forwards_source_root(
+        self, mock_sol2uml, mock_hh, mock_sl, mock_oz, tmp_path,
+    ):
+        # The orchestrator must hand hardhat the same source root sol2uml gets,
+        # otherwise the auto-detect above walks the whole repo. (#3165)
+        _make_sol(tmp_path, "src/Vault.sol")
+        run_storage_layout_viz(
+            tmp_path, scope={}, environment={"framework": "hardhat"},
+            fingerprint={}, existing_viz={}, output_dir=tmp_path / "out",
+        )
+        assert mock_hh.call_args.kwargs["source_root"] == tmp_path / "src"
+
+
+# ── #3166: a failed run is not a storage map ──────────────────────────────
+
+
+class TestFailedRunsAreNotStorageMaps:
+    @patch(f"{MOD}.run")
+    @patch(f"{MOD}.which", return_value=True)
+    def test_oz_failure_is_not_an_upgrade_baseline(self, mock_w, mock_run, tmp_path):
+        # Without @openzeppelin/upgrades-core installed, npx exits non-zero and
+        # prints "could not determine executable to run" to stderr. Gating on
+        # the text alone persisted that npm error log as a storage map with
+        # upgradeBaseline=True — the artifact asserted an upgrade baseline that
+        # was never validated. (#3166)
+        out_dir = tmp_path / "viz"
+        out_dir.mkdir()
+        mock_run.return_value = _fail(
+            127, stderr="npm ERR! could not determine executable to run",
+        )
+        assert run_oz_upgrades_validate(tmp_path, out_dir) is None
+        assert not (out_dir / "oz-upgrades-validate.txt").exists()
+        # The evidence is still kept: degraded, not erased.
+        assert (out_dir / "raw" / "oz-upgrades-validate.txt").exists()
+
+    @patch(f"{MOD}.run")
+    @patch(f"{MOD}.which", return_value=True)
+    def test_slither_timeout_is_not_a_storage_map(self, mock_w, mock_run, tmp_path):
+        # runner.run reports rc 124 with a timeout note on stderr; recording it
+        # handed the auditor a timeout log where a variable order should be.
+        # (#3166)
+        out_dir = tmp_path / "viz"
+        out_dir.mkdir()
+        mock_run.return_value = _fail(124, stderr="[runner] slither timed out")
+        assert run_slither_storage_order(tmp_path, out_dir) is None
+        assert (out_dir / "raw" / "slither-variable-order.txt").exists()
+
+
+# ── #3168 / #3170: Rust enum variant extraction ───────────────────────────
+
+
+class TestEnumVariantsCommentsAndAttributes:
+    def test_closing_brace_in_comment_does_not_truncate(self):
+        # Braces were counted over the raw text and comments stripped only
+        # afterwards, so a '}' inside a comment ended the enum body at depth 0;
+        # the body then held no identifiers and the caller's `if variants:`
+        # guard dropped the enum, taking the whole ledger key set out of
+        # soroban-storage-layout.mmd. (#3168)
+        text = "enum DataKey {\n    // note: closing } here\n    Admin,\n    Total,\n}"
+        start = text.index("{") + 1
+        assert _extract_enum_variants(text, start) == ["Admin", "Total"]
+
+    def test_closing_brace_in_block_comment_and_string(self):
+        # Same truncation for a '}' in a /* … */ block or a string literal.
+        # (#3168)
+        text = 'enum DataKey {\n    /* legacy } key */\n    A,\n    B("}"),\n}'
+        start = text.index("{") + 1
+        assert _extract_enum_variants(text, start) == ["A", "B"]
+
+    def test_attribute_does_not_swallow_its_variant(self):
+        # Segments split on top-level commas, so an attribute stays glued to the
+        # variant after it; skipping any segment starting with '#' discarded the
+        # attribute *and* the variant, so the Admin storage key disappeared from
+        # the diagram. (#3170)
+        text = "enum DataKey {\n    #[default]\n    Admin,\n    Balance(Address),\n}"
+        start = text.index("{") + 1
+        assert _extract_enum_variants(text, start) == ["Admin", "Balance"]
+
+    def test_multi_argument_attribute_stripped(self):
+        # The commas inside #[serde(rename = "a", alias = "b")] are bracketed,
+        # so the whole attribute rides along in one segment. (#3170)
+        text = 'enum K {\n    #[serde(rename = "a", alias = "b")]\n    Admin,\n    Total,\n}'
+        start = text.index("{") + 1
+        assert _extract_enum_variants(text, start) == ["Admin", "Total"]
+
+
+# ── #3172: "ran and found nothing" must still leave evidence ──────────────
+
+
+def test_soroban_writes_raw_summary_when_no_datakey_enum(tmp_path):
+    # The `if not data_keys:` early return skipped save_raw and the "done" log,
+    # so a Soroban target whose storage keys are declared under a name the regex
+    # misses (`pub enum State`) left no raw/storage-layout-viz.txt at all — the
+    # phase-completeness reconciliation then cannot tell "ran and found nothing"
+    # from "never ran". (#3172)
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "lib.rs").write_text("pub enum State {\n    A,\n    B,\n}\n")
+    out = tmp_path / "out"
+    result = run_storage_layout_viz(
+        tmp_path, scope={}, environment={"framework": "soroban"},
+        fingerprint={}, existing_viz={}, output_dir=out,
+    )
+    raw = out / "raw" / "storage-layout-viz.txt"
+    assert raw.exists()
+    text = raw.read_text()
+    assert "DataKey enums found: 0" in text
+    assert "Rust files scanned: 1" in text
+    assert result.storageMaps == []
+
+
+# ── #3174: astId is not a contract identity ───────────────────────────────
+
+
+def test_ast_id_is_not_used_as_contract_identity() -> None:
+    # astId is a per-compilation integer that differs between the base and head
+    # builds, so using it as the contract identity made an untouched variable
+    # miss both the (contract,label) and the (contract,slot,offset) match: it
+    # was reported as removed(high) + added(low) and the upgrade declared
+    # unsafe, and contractsCompared (declared list[str]) held ints. (#3174)
+    def _layout_with(ast_id: int) -> dict:
+        return {"storage": [{
+            "astId": ast_id, "slot": "0", "offset": 0,
+            "label": "owner", "type": "t_address",
+        }]}
+
+    report = diff_storage_layouts(_layout_with(12), _layout_with(77))
+    assert report.diffs == []
+    assert report.safe is True
+    assert report.contractsCompared == []
+
+
+def test_mixed_contract_and_ast_id_layouts_do_not_crash() -> None:
+    # A forge layout (with "contract") compared against a hardhat-plugin dump
+    # (only "astId") mixed ints and strs in the sort key and aborted the whole
+    # diff with `TypeError: '<' not supported between 'int' and 'str'`. (#3174)
+    base = {"storage": [{
+        "contract": "src/C.sol:C", "slot": "0", "offset": 0,
+        "label": "owner", "type": "t_address",
+    }]}
+    head = {"storage": [{
+        "astId": 77, "slot": "0", "offset": 0,
+        "label": "x", "type": "t_uint256",
+    }]}
+    report = diff_storage_layouts(base, head)
+    assert sorted(d.change for d in report.diffs) == ["added", "removed"]
+    assert all(isinstance(c, str) for c in report.contractsCompared)
+
+
+def test_explicit_null_contract_degrades_to_empty() -> None:
+    # `dict.get(k, default)` only covers an ABSENT key: an explicit null
+    # contract must not become the string "None" (or a None identity). (#3174)
+    entries = _parse_storage_json({"storage": [
+        {"contract": None, "slot": "0", "offset": 0, "label": "a", "type": "t_uint256"},
+    ]})
+    assert entries[0]["contract"] == ""
+
+
+# ── #3175 / #3177 / #3179 / #3253: gap footprint, gap renames, Soroban TTL ──
+
+
+class TestErc7201SequentialSignalRemoved:
+    def test_namespace_root_can_never_hit_sequential_storage(self):
+        # The docstring advertised a third signal — "a namespace's base slot
+        # lands on a declared sequential-storage slot" — that no input could
+        # reach: the candidate set only ever held slots below 2**64 while an
+        # ERC-7201 root is a keccak-derived ~256-bit value. Advertising a check
+        # that never fires reads to an auditor as coverage they do not have.
+        # (#3175)
+        assert erc7201_slot("proto.storage.A") >= _NAMESPACE_SLOT_THRESHOLD
+        source = inspect.getsource(detect_erc7201_collisions)
+        assert "seq_slots" not in source
+        # The docstring must document the removal, not promise the signal.
+        doc = detect_erc7201_collisions.__doc__ or ""
+        assert "Two independent signals" in doc
+        assert "used to be advertised" in doc
+
+    def test_reachable_signals_survive_the_removal(self):
+        # Removing the dead branch must not disturb the two signals that do
+        # fire: declared-layout overlap and duplicate/colliding namespace ids.
+        # (#3175)
+        slot = str(erc7201_slot("proto.storage.A"))
+        overlap = detect_erc7201_collisions({"storage": [
+            {"slot": slot, "label": "x", "type": "t_uint256",
+             "contract": "A", "offset": 0},
+            {"slot": slot, "label": "y", "type": "t_uint256",
+             "contract": "B", "offset": 0},
+        ]})
+        assert overlap and "overlaps" in overlap[0]
+        dupes = detect_erc7201_collisions(
+            {}, namespaces=["proto.storage.V", "proto.storage.V"],
+        )
+        assert dupes and "more than once" in dupes[0]
+
+    def test_sequential_layout_plus_namespace_stays_clean(self):
+        # The issue's exact reproduction: a plain slot-0 variable and one
+        # namespace id. It reported nothing before and must still report
+        # nothing — the point is that the code no longer pretends to check it.
+        # (#3175)
+        layout = {"storage": [
+            {"slot": "0", "label": "owner", "type": "t_address",
+             "contract": "C", "offset": 0},
+        ]}
+        assert detect_erc7201_collisions(
+            layout, namespaces=["proto.storage.A"],
+        ) == []
+
+
+class TestGapElementTypeChange:
+    def test_narrowed_gap_element_is_not_no_changes_detected(self):
+        # `uint256[50]` -> `uint128[50]` halves the reserved footprint (50 slots
+        # -> 25), shifting every inheriting contract's storage by 25 slots. Pass
+        # 1 skipped on the `__gap` label alone, so the type was never compared
+        # and the report came back safe=True / "no changes detected". (#3177)
+        base = _layout([
+            {"slot": "0", "label": "owner", "type": "t_address"},
+            {"slot": "1", "label": "__gap",
+             "type": "t_array(t_uint256)50_storage"},
+        ])
+        head = _layout([
+            {"slot": "0", "label": "owner", "type": "t_address"},
+            {"slot": "1", "label": "__gap",
+             "type": "t_array(t_uint128)50_storage"},
+        ])
+        report = diff_storage_layouts(base, head)
+        assert report.safe is False
+        assert any(d.change == "type-changed" for d in report.diffs)
+        assert report.gapUndersized, "halved gap footprint must be reported"
+        assert report.notes != "no changes detected"
+
+    def test_gap_capacity_counts_slots_not_array_length(self):
+        # `_gap_capacity` returned the array *length*, so a gap whose element
+        # narrowed kept the same reported capacity and the footprint change was
+        # invisible to the size-adequacy check. Two uint128 pack into one slot.
+        # (#3177)
+        assert _gap_capacity(
+            {"label": "__gap", "type": "t_array(t_uint128)50_storage"},
+        ) == 25
+        assert _gap_capacity(
+            {"label": "__gap", "type": "t_array(t_uint256)50_storage"},
+        ) == 50
+        # A 20-byte element cannot pack two to a slot.
+        assert _gap_capacity(
+            {"label": "__gap", "type": "t_array(t_address)50_storage"},
+        ) == 50
+        # 32 bools per slot.
+        assert _gap_capacity(
+            {"label": "__gap", "type": "t_array(t_bool)64_storage"},
+        ) == 2
+        # The plain `uint128[50]` spelling some tools emit resolves the same way.
+        assert _gap_capacity({"label": "__gap", "type": "uint128[50]"}) == 25
+
+    def test_gap_capacity_prefers_solc_number_of_bytes(self):
+        # A struct element's width cannot be read off the type identifier, but
+        # solc reports the array's `numberOfBytes` — 3200 bytes is 100 slots,
+        # not the 50 the array length suggests. (#3177)
+        typ = "t_array(t_struct(Point)7_storage)50_storage"
+        types = {typ: {"numberOfBytes": "3200"}}
+        assert _gap_capacity({"label": "__gap", "type": typ}, types) == 100
+        # Without the types map it degrades to the length rather than to 0 —
+        # a zero capacity would read as "no gap" and silence the check.
+        assert _gap_capacity({"label": "__gap", "type": typ}) == 50
+
+    def test_gap_length_only_resize_is_still_exempt(self):
+        # The exemption must survive for its intended case: same element type,
+        # shorter array, which is the canonical append+shrink upgrade. (#3177)
+        base = _layout([
+            {"slot": "0", "label": "owner", "type": "t_address"},
+            {"slot": "1", "label": "__gap", "type": _GAP.format(50)},
+        ])
+        head = _layout([
+            {"slot": "0", "label": "owner", "type": "t_address"},
+            {"slot": "1", "label": "a", "type": "t_uint256"},
+            {"slot": "2", "label": "__gap", "type": _GAP.format(49)},
+        ])
+        report = diff_storage_layouts(base, head)
+        assert not any(d.change == "type-changed" for d in report.diffs)
+        assert report.safe is True
+
+
+class TestGapRenameSplitPass2:
+    def test_layout_preserving_gap_split_is_not_a_critical_collision(self):
+        # Splitting `__gap` uint256[50] into `__gapA` uint256[25] + `__gapB`
+        # uint256[25] reserves byte-for-byte identical slots, but pass 2 had no
+        # gap exemption: the two matched on (contract, slot, offset), differed
+        # only in array length, and the upgrade was reported unsafe with a
+        # critical newSlotCollision — blocking a safe upgrade. (#3179)
+        base = _layout([
+            {"slot": "0", "label": "owner", "type": "t_address"},
+            {"slot": "1", "label": "__gap", "type": _GAP.format(50)},
+        ])
+        head = _layout([
+            {"slot": "0", "label": "owner", "type": "t_address"},
+            {"slot": "1", "label": "__gapA", "type": _GAP.format(25)},
+            {"slot": "26", "label": "__gapB", "type": _GAP.format(25)},
+        ])
+        report = diff_storage_layouts(base, head)
+        assert report.newSlotCollisions == []
+        assert report.gapUndersized == []
+        assert not any(d.risk == "critical" for d in report.diffs)
+        assert report.safe is True
+        renamed = [d for d in report.diffs if d.change == "renamed"]
+        assert [(d.oldLabel, d.newLabel) for d in renamed] == [
+            ("__gap", "__gapA"),
+        ]
+
+    def test_renamed_gap_with_narrowed_element_stays_critical(self):
+        # The pass-2 downgrade is for a length-only change. A rename that also
+        # narrows the element still changes the reserved footprint, so it must
+        # not be laundered into a harmless `renamed`. (#3179)
+        base = _layout([
+            {"slot": "0", "label": "__gap", "type": "t_array(t_uint256)50_storage"},
+        ])
+        head = _layout([
+            {"slot": "0", "label": "__gapA",
+             "type": "t_array(t_uint128)50_storage"},
+        ])
+        report = diff_storage_layouts(base, head)
+        assert any(d.change == "type-changed" for d in report.diffs)
+        assert report.safe is False
+
+    def test_non_gap_rename_with_type_change_still_collides(self):
+        # The exemption must be keyed on both labels being gaps — an ordinary
+        # variable renamed *and* retyped on the same slot is still a genuine
+        # collision. (#3179)
+        base = _layout([{"slot": "0", "label": "a", "type": "t_uint256"}])
+        head = _layout([{"slot": "0", "label": "b", "type": "t_address"}])
+        report = diff_storage_layouts(base, head)
+        assert any(d.change == "type-changed" for d in report.diffs)
+        assert report.newSlotCollisions
+        assert report.safe is False
+
+
+class TestSorobanDurabilityScan:
+    def _repo(self, tmp_path: Path) -> Path:
+        src = tmp_path / "src"
+        src.mkdir(parents=True, exist_ok=True)
+        (src / "storage.rs").write_text(
+            "#[contracttype]\n"
+            "pub enum DataKey { Admin, Balance }\n"
+            "pub fn save(env: &Env, k: DataKey) {\n"
+            "    env.storage().persistent().set(&k, &1i128);\n"
+            "    env.storage().persistent().extend_ttl(&k, 100, 200);\n"
+            "    env.storage().instance().set(&k, &1i128);\n"
+            "}\n"
+            "pub fn cache(env: &Env, k: DataKey) {\n"
+            "    env.storage().temporary().set(&k, &0i128);\n"
+            "}\n"
+        )
+        return tmp_path
+
+    def test_durability_and_ttl_usage_reaches_the_artifact(self, tmp_path):
+        # The docstring promised a persistent/temporary/instance picture but the
+        # regexes were never referenced, so a Soroban audit reading phase 1.7.2
+        # got DataKey names only — nothing about which keys are ledger-persistent,
+        # which expire, or where TTL is extended. (#3253)
+        repo = self._repo(tmp_path)
+        out = repo / "out"
+        result = _run_soroban_storage_viz(repo, {}, {}, {}, output_dir=out)
+        entry = [
+            e for e in result.storageMaps
+            if e.contract == "soroban-storage-durability"
+        ]
+        assert entry, "durability map must be registered as a storage map"
+        text = (out / "visualizations" / entry[0].path).read_text()
+        assert "persistent (2 call site(s))" in text
+        assert "temporary (1 call site(s))" in text
+        assert "instance (1 call site(s))" in text
+        assert "extend_ttl (1 call site(s))" in text
+
+    def test_commented_out_durability_call_is_not_evidence(self, tmp_path):
+        # Counting on raw source would let a `.persistent()` in a doc comment
+        # stand in for a real persistent write — a signal the auditor cannot
+        # act on. (#3253)
+        src = tmp_path / "src"
+        src.mkdir(parents=True)
+        (src / "lib.rs").write_text(
+            "// env.storage().persistent().set(&k, &v);\n"
+            "pub fn cache(env: &Env) {\n"
+            "    env.storage().temporary().set(&k, &v);\n"
+            "}\n"
+        )
+        out = tmp_path / "out"
+        result = _run_soroban_storage_viz(tmp_path, {}, {}, {}, output_dir=out)
+        entry = [
+            e for e in result.storageMaps
+            if e.contract == "soroban-storage-durability"
+        ]
+        assert entry
+        text = (out / "visualizations" / entry[0].path).read_text()
+        assert "persistent (0 call site(s))" in text
+        assert "temporary (1 call site(s))" in text
+
+    def test_raw_summary_records_a_scan_that_found_nothing(self, tmp_path):
+        # "empty" must stay distinguishable from "never ran": a Soroban target
+        # with no durability calls still gets the counts in the raw summary, so
+        # the phase reconciliation can close the tool. (#3253)
+        src = tmp_path / "src"
+        src.mkdir(parents=True)
+        (src / "lib.rs").write_text("pub fn noop() {}\n")
+        out = tmp_path / "out"
+        result = _run_soroban_storage_viz(tmp_path, {}, {}, {}, output_dir=out)
+        assert not [
+            e for e in result.storageMaps
+            if e.contract == "soroban-storage-durability"
+        ]
+        raw = next(out.rglob("*storage-layout-viz*")).read_text()
+        assert "Storage durability / TTL call sites:" in raw
+        assert "persistent: 0" in raw
+
+    def test_unused_generic_storage_regexes_are_gone(self, tmp_path):
+        # `.get`/`.set`/`.has`/`.remove` matched any Rust receiver, so wiring
+        # them up would have produced noise rather than a storage picture; they
+        # were dead code and are deleted, not left compiled-but-unused. (#3253)
+        import audit_core.phases.p1_fingerprinting.storage_layout_viz as mod
+        for name in (
+            "_RS_STORAGE_GET", "_RS_STORAGE_SET",
+            "_RS_STORAGE_HAS", "_RS_STORAGE_REMOVE",
+        ):
+            assert not hasattr(mod, name)
+        # The durability patterns that remain are actually referenced.
+        assert [k for k, _ in mod._RS_DURABILITY] == [
+            "persistent", "temporary", "instance", "extend_ttl",
+        ]

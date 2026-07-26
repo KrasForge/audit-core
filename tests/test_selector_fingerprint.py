@@ -15,6 +15,7 @@ from audit_core.phases.p1_fingerprinting.selector_fingerprint import (
     _ERC4626_SELECTORS,
     _KNOWN_INTERFACES,
     _PROXY_SELECTORS,
+    _all_overload_bodies,
     _check_erc20,
     _check_erc165,
     _check_erc721,
@@ -25,8 +26,10 @@ from audit_core.phases.p1_fingerprinting.selector_fingerprint import (
     _check_erc6909,
     _check_erc7540,
     _check_erc7683,
+    _collect_sol_files,
     _detect_ercs_in_source,
     _extract_addresses,
+    _extract_function_bodies,
     _extract_function_body,
     _has_return_bool,
     _strip_comments,
@@ -1414,6 +1417,33 @@ contract BadPermitNoRecover {
 }
 """
 
+# The compliant counterpart to ERC2612_NO_ECRECOVER_SOL: a real `ecrecover(...)`
+# call in the permit body, not merely the word in a comment, so the false-positive
+# side of the ecrecover check is exercised against genuine code. (#3261)
+ERC2612_ECRECOVER_SOL = """\
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+contract GoodPermit {
+    bytes32 public DOMAIN_SEPARATOR;
+    mapping(address => uint256) public nonces;
+
+    function permit(
+        address owner, address spender, uint256 value,
+        uint256 deadline, uint8 v, bytes32 r, bytes32 s
+    ) external {
+        require(block.timestamp <= deadline, "expired");
+        bytes32 digest = keccak256(
+            abi.encodePacked("\\x19\\x01", DOMAIN_SEPARATOR,
+                keccak256(abi.encode(owner, spender, value, nonces[owner]++, deadline)))
+        );
+        address signer = ecrecover(digest, v, r, s);
+        require(signer == owner, "bad sig");
+        _approve(owner, spender, value);
+    }
+}
+"""
+
 ERC2612_IMMUTABLE_DOMAIN_SOL = """\
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.0;
@@ -1470,11 +1500,12 @@ class TestCheckErc2612Deep:
         assert ecr_diffs[0].risk == "critical"
 
     def test_ecrecover_present_ok(self):
-        _check_erc2612("Good.sol", ERC2612_PERMIT_SOL)
-        # Compliant permit has ecrecover comment; the check looks for ecrecover keyword
-        # In the fixture, the body doesn't have ecrecover (it has a comment)
-        # so this might flag — that's intentional, the checker needs actual ecrecover
-        pass  # covered by existing test_compliant_permit
+        # The body used to discard the result and end in `pass`, so the
+        # false-positive side of the ecrecover check was unasserted: inverting
+        # the condition would emit a critical "missing ecrecover" diff on every
+        # compliant permit and this test would still pass. (#3261)
+        diffs = _check_erc2612("Good.sol", ERC2612_ECRECOVER_SOL)
+        assert [d for d in diffs if "ecrecover" in d.issue] == []
 
     def test_immutable_domain_separator(self):
         diffs = _check_erc2612("Immutable.sol", ERC2612_IMMUTABLE_DOMAIN_SOL)
@@ -1949,3 +1980,883 @@ class TestOnlineSourceProvenance:
         ][0]
         assert ds.signatures == ["foo()"]
         assert ds.source == "4byte-api"  # not "cast"
+
+
+# ── P1 review regressions (#2639 #2644 #2650 #2737 #2858 #2861 #2864 #2867 #2871)
+
+ERC721_DELEGATING_OVERLOAD_SOL = """\
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+contract MyNFT {
+    mapping(uint256 => address) _owners;
+    event Transfer(address indexed from, address indexed to, uint256 indexed id);
+
+    function safeTransferFrom(address from, address to, uint256 id) public {
+        safeTransferFrom(from, to, id, "");
+    }
+
+    function safeTransferFrom(
+        address from, address to, uint256 id, bytes memory data
+    ) public {
+        require(_isApprovedOrOwner(msg.sender, id), "not approved");
+        _owners[id] = to;
+        require(_checkOnERC721Received(from, to, id, data), "bad receiver");
+        emit Transfer(from, to, id);
+    }
+}
+"""
+
+IERC20_INTERFACE_SOL = """\
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+interface IERC20 {
+    function totalSupply() external view returns (uint256);
+    function balanceOf(address account) external view returns (uint256);
+    function transfer(address to, uint256 amount) external returns (bool);
+    function allowance(address o, address s) external view returns (uint256);
+    function approve(address spender, uint256 amount) external returns (bool);
+    function transferFrom(
+        address from, address to, uint256 amount
+    ) external returns (bool);
+}
+"""
+
+SAFE_TRANSFER_LIB_SOL = """\
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+library SafeTransferLib {
+    function transfer(address token, address to, uint256 amount) internal {
+        (bool ok, ) = token.call(
+            abi.encodeWithSelector(0xa9059cbb, to, amount)
+        );
+        require(ok, "transfer failed");
+    }
+}
+"""
+
+STAKING_SOL = """\
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+contract Staking {
+    mapping(address => uint256) staked;
+    event Staked(address indexed user, uint256 amount);
+
+    function deposit(uint256 amount) external {
+        staked[msg.sender] += amount;
+        emit Staked(msg.sender, amount);
+    }
+}
+"""
+
+ERC7540_SPEC_SHAPED_BAD_SOL = """\
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+contract SpecShapedAsyncVault {
+    mapping(address => mapping(address => bool)) public isOperator;
+    mapping(address => uint256) _pending;
+
+    function setOperator(address op, bool ok) external {
+        isOperator[msg.sender][op] = ok;
+    }
+
+    function pendingDepositRequest(uint256 id, address c)
+        external view returns (uint256) { return _pending[c]; }
+
+    function requestDeposit(uint256 assets, address controller, address owner)
+        external
+    {
+        _pending[controller] += assets;
+    }
+}
+"""
+
+ERC4626_SPACED_ROUNDUP_SOL = """\
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+contract UpVault is ERC4626 {
+    function convertToShares(uint256 assets) public view returns (uint256) {
+        return (assets * totalSupply() + 1) / totalAssets();
+    }
+
+    function totalAssets() public view returns (uint256) { return 1000; }
+}
+"""
+
+ERC4626_DONATION_CONVERTER_SOL = """\
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+contract DonationVault is ERC4626 {
+    IERC20 public asset;
+    uint256 _supply;
+
+    function convertToAssets(uint256 shares) public view returns (uint256) {
+        return shares * asset.balanceOf(address(this)) / _supply;
+    }
+}
+"""
+
+ERC4626_PLUS_ONE_OFFSET_SOL = """\
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+contract OffsetVault is ERC4626 {
+    function convertToShares(uint256 assets) public view returns (uint256) {
+        return assets * (totalSupply() + 1) / (totalAssets() + 1);
+    }
+
+    function deposit(uint256 assets, address receiver) public returns (uint256) {
+        require(assets > 0, "zero");
+        uint256 shares = convertToShares(assets);
+        _deposit(msg.sender, receiver, assets, shares);
+        return shares;
+    }
+
+    function totalAssets() public view returns (uint256) { return 1000; }
+}
+"""
+
+
+class TestOverloadAwareBodies:
+    def test_all_overloads_extracted(self):
+        # `_extract_function_body` returned only the first declaration, so for
+        # Solidity's ubiquitous overloads the body carrying the logic was never
+        # inspected. (#2639)
+        bodies = _extract_function_bodies(
+            ERC721_DELEGATING_OVERLOAD_SOL, "safeTransferFrom"
+        )
+        assert len(bodies) == 2
+        joined = _all_overload_bodies(
+            ERC721_DELEGATING_OVERLOAD_SOL, "safeTransferFrom"
+        )
+        assert "_checkOnERC721Received" in joined
+        assert "emit Transfer" in joined
+
+    def test_delegating_overload_no_false_positive(self):
+        # The canonical NFT shape — a 3-arg `safeTransferFrom` forwarding to the
+        # 4-arg overload that holds the receiver check and the Transfer event —
+        # was reported HIGH "does not call onERC721Received" plus MEDIUM "does
+        # not emit Transfer event" on a correct contract. (#2639)
+        diffs = _check_erc721("MyNFT.sol", ERC721_DELEGATING_OVERLOAD_SOL)
+        assert [d.issue for d in diffs if "onERC721Received" in d.issue] == []
+        assert [d.issue for d in diffs if "Transfer event" in d.issue] == []
+
+    def test_super_delegation_receiver_escape(self):
+        # A `safeTransferFrom` that forwards to the inherited implementation has
+        # no receiver check of its own; the event checks already had this
+        # delegation escape, the HIGH receiver check did not. (#2639)
+        src = (
+            "contract N is ERC721 {\n"
+            "    function safeTransferFrom(address f, address t, uint256 i)"
+            " public override {\n"
+            "        super.safeTransferFrom(f, t, i);\n"
+            "    }\n"
+            "}\n"
+        )
+        diffs = _check_erc721("N.sol", src)
+        assert [d.issue for d in diffs if "onERC721Received" in d.issue] == []
+
+
+class TestErc7540OperatorGate:
+    def test_spec_shaped_vault_still_flagged(self):
+        # EIP-7540 *mandates* setOperator/isOperator, and their mere presence
+        # anywhere in the file suppressed the per-function check — so on every
+        # real async vault the "anyone can open or front-run another
+        # controller's request" detector could never fire. (#2644)
+        diffs = _check_erc7540("SpecShaped.sol", ERC7540_SPEC_SHAPED_BAD_SOL)
+        auth = [d for d in diffs if "authorization" in d.issue]
+        assert len(auth) == 1
+        assert auth[0].risk == "high"
+
+    def test_body_level_operator_check_still_clean(self):
+        # A request that authorizes in its own body stays clean — the gate is
+        # the in-body check, not the file-wide operator model. (#2644)
+        assert _check_erc7540("AsyncVault.sol", ERC7540_GOOD_SOL) == []
+
+
+class TestInterfaceReturnBool:
+    def test_bodiless_declaration_returns_bool(self):
+        # `_RE_FUNC_DECL` required a `{` body, so `_has_return_bool` was
+        # structurally unable to see an interface's `returns (bool)`. (#2737)
+        assert _has_return_bool(IERC20_INTERFACE_SOL, "transfer") is True
+        assert _has_return_bool(IERC20_INTERFACE_SOL, "approve") is True
+        assert _has_return_bool(IERC20_INTERFACE_SOL, "transferFrom") is True
+
+    def test_canonical_interface_file_is_clean(self, tmp_path):
+        # A perfectly compliant IERC20.sol produced three HIGH "does not return
+        # bool" diffs; on a real engagement every interface directory
+        # manufactured high-severity noise. (#2737)
+        src_dir = tmp_path / "src" / "interfaces"
+        src_dir.mkdir(parents=True)
+        (src_dir / "IERC20.sol").write_text(IERC20_INTERFACE_SOL)
+        diffs = scan_erc_compliance_diff(tmp_path, {})
+        assert [d.issue for d in diffs if "return bool" in d.issue] == []
+
+    def test_missing_return_bool_still_flagged(self):
+        # The true positive survives: a bodiless declaration with no
+        # `returns (bool)` is still non-compliant. (#2737)
+        src = (
+            "interface IBad {\n"
+            "    function transfer(address to, uint256 amount) external;\n"
+            "}\n"
+        )
+        diffs = _check_erc20("IBad.sol", src)
+        assert any("does not return bool" in d.issue for d in diffs)
+
+
+class TestUpstreamErcsNotCrossContaminating:
+    def test_staking_contract_not_judged_as_vault(self, tmp_path):
+        # surface_scan's repo-wide ERC-4626 hit was unioned into every file, so
+        # a plain staking contract was reported HIGH "no first-depositor /
+        # inflation attack protection" plus two more. (#2650)
+        src_dir = tmp_path / "src"
+        src_dir.mkdir()
+        (src_dir / "Staking.sol").write_text(STAKING_SOL)
+        diffs = scan_erc_compliance_diff(tmp_path, {"ercsDetected": ["ERC-4626"]})
+        assert diffs == []
+
+    def test_transfer_helper_library_not_judged_as_token(self, tmp_path):
+        # The near-universal upstream ERC-20 hit turned an internal
+        # SafeTransferLib into HIGH "transfer(address,uint256) does not return
+        # bool". (#2650)
+        src_dir = tmp_path / "src"
+        src_dir.mkdir()
+        (src_dir / "SafeTransferLib.sol").write_text(SAFE_TRANSFER_LIB_SOL)
+        diffs = scan_erc_compliance_diff(tmp_path, {"ercsDetected": ["ERC-20"]})
+        assert diffs == []
+
+    def test_self_evidenced_file_still_scanned(self, tmp_path):
+        # Dropping the union must not disarm the scanner: a file that names or
+        # implements the standard itself is still checked. (#2650)
+        src_dir = tmp_path / "src"
+        src_dir.mkdir()
+        (src_dir / "BadToken.sol").write_text(ERC20_NO_RETURN_SOL)
+        diffs = scan_erc_compliance_diff(tmp_path, {"ercsDetected": ["ERC-4626"]})
+        assert len([d for d in diffs if "does not return bool" in d.issue]) == 3
+
+
+class TestNestedDependencyExclusion:
+    def test_workspace_node_modules_excluded(self, tmp_path):
+        # `dep_dirs` was root-anchored, so a pnpm/yarn-workspace repo's
+        # `packages/*/node_modules` vendored OpenZeppelin tree was treated as
+        # in-scope target source. (#2858)
+        dep = tmp_path / "packages" / "core" / "node_modules" / "@openzeppelin"
+        dep.mkdir(parents=True)
+        (dep / "IERC20.sol").write_text(IERC20_INTERFACE_SOL)
+        assert _collect_sol_files(tmp_path) == []
+
+    def test_nested_lib_excluded_from_scan(self, tmp_path):
+        # Same for a nested `contracts/lib` forge dependency tree — a diff
+        # against a dependency the auditor cannot change is pure noise. (#2858)
+        dep = tmp_path / "contracts" / "lib" / "solmate" / "src"
+        dep.mkdir(parents=True)
+        (dep / "BadToken.sol").write_text(ERC20_NO_RETURN_SOL)
+        assert scan_erc_compliance_diff(tmp_path, {}) == []
+
+    def test_real_source_still_collected(self, tmp_path):
+        src_dir = tmp_path / "src"
+        src_dir.mkdir()
+        (src_dir / "BadToken.sol").write_text(ERC20_NO_RETURN_SOL)
+        assert [p.name for p in _collect_sol_files(tmp_path)] == ["BadToken.sol"]
+
+
+class TestRoundingWhitespaceIndependence:
+    def test_spaced_plus_one_detected(self):
+        # The group-leading `\b` sat immediately before `+`, so the round-up-by-
+        # one idiom only matched when a word char directly preceded the
+        # operator: `(a*b+1)/c` fired, the identical `(a * b + 1) / c` did not.
+        # (#2861)
+        diffs = _check_erc4626("UpVault.sol", ERC4626_SPACED_ROUNDUP_SOL)
+        rounding = [d for d in diffs if "rounds up" in d.issue]
+        assert len(rounding) == 1
+        assert rounding[0].function == "convertToShares(uint256)"
+
+    def test_verdict_independent_of_spacing(self):
+        # `return x + 1;` and `return x+1;` used to disagree — the same code
+        # reformatted must produce the same verdict, output must not depend on
+        # the project's spacing style. (#2861)
+        spaced = (
+            "contract V is ERC4626 {\n"
+            "    function convertToShares(uint256 assets)"
+            " public view returns (uint256) {\n"
+            "        uint256 t = _supply;\n"
+            "        return (assets * t + 1) / _assets;\n"
+            "    }\n"
+            "}\n"
+        )
+        tight = spaced.replace("(assets * t + 1) / _assets", "(assets*t+1)/_assets")
+        spaced_issues = {d.issue for d in _check_erc4626("V.sol", spaced)}
+        tight_issues = {d.issue for d in _check_erc4626("V.sol", tight)}
+        assert spaced_issues == tight_issues
+        assert "rounds up instead of down" in spaced_issues
+
+
+class TestConverterPurityQualifiedCalls:
+    def test_external_balance_read_detected(self):
+        # The strip pass removed `balanceOf(` / `totalAssets(` call heads before
+        # the search ran, so those alternatives were dead code and the textbook
+        # donation-attackable converter was never flagged. (#2864)
+        diffs = _check_erc4626("Donation.sol", ERC4626_DONATION_CONVERTER_SOL)
+        impure = [d for d in diffs if "external state" in d.issue]
+        assert len(impure) == 1
+        assert impure[0].risk == "high"
+
+    def test_self_calls_still_excluded(self):
+        # Bare `totalAssets()` / `totalSupply()` are expected self-calls and
+        # must not read as external state. (#2864)
+        diffs = _check_erc4626("Vault.sol", ERC4626_VAULT_SOL)
+        assert [d for d in diffs if "external state" in d.issue] == []
+
+
+class TestInflationOffsetDirection:
+    def test_plus_one_offset_not_flagged(self):
+        # `has_virtual` spelled the offset digit-then-operator (`1\s*[+*]`), so
+        # the canonical `totalAssets() + 1` never matched and a vault with
+        # correct first-depositor protection was reported HIGH. (#2867)
+        diffs = _check_erc4626("Offset.sol", ERC4626_PLUS_ONE_OFFSET_SOL)
+        assert [d for d in diffs if "inflation" in d.issue] == []
+
+    def test_unrelated_one_times_x_no_longer_suppresses(self):
+        # Conversely `1*x` used to satisfy `has_virtual` and silently suppress
+        # the check on a vault with no protection at all. (#2867)
+        src = ERC4626_NO_INFLATION_PROTECTION_SOL.replace(
+            "return shares * totalAssets() / totalSupply();",
+            "uint256 y = 1*shares;\n        return y * totalAssets() / totalSupply();",
+        )
+        diffs = _check_erc4626("Naive.sol", src)
+        inflation = [d for d in diffs if "inflation" in d.issue]
+        assert len(inflation) == 1
+        assert inflation[0].risk == "high"
+
+
+class TestOnChainRpcFromScope:
+    def test_extract_addresses_carries_rpc_url(self):
+        # The RPC was read only from `environment["rpcEndpoints"]`, a key the
+        # Environment model and environment.json never define, so the bytecode
+        # path was dead. scope.chains[].rpcUrl is the field that is actually
+        # populated. (#2871)
+        scope = {
+            "chains": [
+                {
+                    "chainId": 1,
+                    "rpcUrl": "https://eth.llamarpc.com",
+                    "addresses": {"vault": "0xABC"},
+                }
+            ]
+        }
+        entries = _extract_addresses(scope)
+        assert entries[0]["rpcUrl"] == "https://eth.llamarpc.com"
+
+    def test_bytecode_fetched_with_scope_rpc(self, tmp_path, monkeypatch):
+        # With the standard p1 environment.json the whole `if bytecode:` block
+        # was skipped and the auditor saw "no selectors" for a live, verified
+        # contract. (#2871)
+        import audit_core.phases.p1_fingerprinting.selector_fingerprint as sfmod
+
+        seen: list[str] = []
+
+        def _fake_fetch(addr, rpc, repo):
+            seen.append(rpc)
+            return "63a9059cbb1461010057"
+
+        monkeypatch.setattr(sfmod, "which", lambda tool: True)
+        monkeypatch.setattr(sfmod, "_fetch_bytecode_cast", _fake_fetch)
+        monkeypatch.setattr(sfmod, "_resolve_selector_cast", lambda sel, repo: [])
+        monkeypatch.setattr(
+            sfmod, "_resolve_selector_4byte_directory", lambda sel, repo: [],
+        )
+        monkeypatch.setattr(
+            sfmod, "_resolve_selector_openchain", lambda sel, repo: [],
+        )
+        monkeypatch.setattr(
+            sfmod, "_resolve_selector_etherface", lambda sel, repo: [],
+        )
+
+        scope = {
+            "chains": [
+                {
+                    "chainId": 1,
+                    "rpcUrl": "https://eth.llamarpc.com",
+                    "addresses": {"vault": "0xABC"},
+                }
+            ]
+        }
+        sfs = sfmod.run_selector_fingerprint(
+            tmp_path, scope=scope, fingerprint={}, environment={},
+            skip_tools=False,
+        )
+        assert seen == ["https://eth.llamarpc.com"]
+        assert [d.selector for d in sfs[0].detectedSelectors] == ["a9059cbb"]
+
+
+# ── resolver robustness against malformed API payloads ────────────────────
+
+class TestOnlineResolverMalformedPayloads:
+    def test_openchain_null_result_no_crash(self, monkeypatch):
+        # openchain serves `{"ok":false,"result":null}` when rate-limited.
+        # `.get("result", {})` only covers an *absent* key, so the explicit null
+        # made `.get("function", {})` raise AttributeError, which escaped the
+        # un-guarded per-selector loop and aborted Phase 1.3.2 before
+        # fingerprint.json was written. (#3073)
+        import audit_core.phases.p1_fingerprinting.selector_fingerprint as sfmod
+
+        class _R:
+            returncode = 0
+            stdout = '{"ok":false,"result":null}'
+
+        monkeypatch.setattr(sfmod, "run", lambda *a, **k: _R())
+        assert sfmod._resolve_selector_openchain("a9059cbb", Path(".")) == []
+
+    def test_openchain_json_array_no_crash(self, monkeypatch):
+        # A bare JSON array body made `data.get` raise AttributeError and kill
+        # the phase instead of degrading this one lookup to "unresolved". (#3073)
+        import audit_core.phases.p1_fingerprinting.selector_fingerprint as sfmod
+
+        class _R:
+            returncode = 0
+            stdout = "[1, 2, 3]"
+
+        monkeypatch.setattr(sfmod, "run", lambda *a, **k: _R())
+        assert sfmod._resolve_selector_openchain("a9059cbb", Path(".")) == []
+
+    def test_etherface_scalar_list_no_crash(self, monkeypatch):
+        # etherface returning a list of scalars made `r.get("text")` raise
+        # AttributeError on an int, aborting the whole run. (#3073)
+        import audit_core.phases.p1_fingerprinting.selector_fingerprint as sfmod
+
+        class _R:
+            returncode = 0
+            stdout = "[1, 2, 3]"
+
+        monkeypatch.setattr(sfmod, "run", lambda *a, **k: _R())
+        assert sfmod._resolve_selector_etherface("a9059cbb", Path(".")) == []
+
+    def test_well_formed_payloads_still_resolve(self, monkeypatch):
+        # The hardening must not cost real resolutions. (#3073)
+        import audit_core.phases.p1_fingerprinting.selector_fingerprint as sfmod
+
+        class _ROpen:
+            returncode = 0
+            stdout = json.dumps(
+                {
+                    "ok": True,
+                    "result": {
+                        "function": {
+                            "0xa9059cbb": [{"name": "transfer(address,uint256)"}]
+                        }
+                    },
+                }
+            )
+
+        monkeypatch.setattr(sfmod, "run", lambda *a, **k: _ROpen())
+        assert sfmod._resolve_selector_openchain("a9059cbb", Path(".")) == [
+            "transfer(address,uint256)"
+        ]
+
+        class _REth:
+            returncode = 0
+            stdout = json.dumps([{"text": "transfer(address,uint256)"}])
+
+        monkeypatch.setattr(sfmod, "run", lambda *a, **k: _REth())
+        assert sfmod._resolve_selector_etherface("a9059cbb", Path(".")) == [
+            "transfer(address,uint256)"
+        ]
+
+
+# ── offline resolution de-duplication ─────────────────────────────────────
+
+class TestOfflineResolutionDeduplication:
+    def test_shared_selector_signature_not_duplicated(self):
+        # approve/balanceOf/setApprovalForAll/isApprovedForAll appear in two
+        # interface tables under the *same* signature, and each table appended
+        # it again — so fingerprint.json and the raw dump read
+        # `0x095ea7b3: approve(address,uint256), approve(address,uint256)`. (#3074)
+        resolved = resolve_selectors_offline(
+            ["095ea7b3", "a22cb465", "e985e9c5", "70a08231"]
+        )
+        for sel, sigs in resolved.items():
+            assert len(sigs) == len(set(sigs)), f"{sel} has duplicate signatures"
+        assert resolved["095ea7b3"] == ["approve(address,uint256)"]
+        assert resolved["70a08231"] == ["balanceOf(address)"]
+
+
+# ── malformed / oversized Foundry artifacts ───────────────────────────────
+
+class TestFoundryArtifactRobustness:
+    def test_non_utf8_artifact_no_crash(self, tmp_path):
+        # `out/**/*.json` is globbed indiscriminately, so a latin-1 or truncated
+        # .json lands here. UnicodeDecodeError is a ValueError, not an OSError,
+        # so it escaped the handler and aborted the phase rather than degrading
+        # to "no selectors from this file". (#3075)
+        art = tmp_path / "Weird.json"
+        art.write_bytes(b'{"methodIdentifiers": {"tr\xe9(address)": "a9059cbb"}}')
+        result = extract_selectors_from_foundry_artifact(art)
+        assert "a9059cbb" in result
+
+    def test_non_dict_artifact_json(self, tmp_path):
+        # A JSON array artifact must degrade, not raise. (#3075)
+        art = tmp_path / "Arr.json"
+        art.write_text("[1, 2, 3]")
+        assert extract_selectors_from_foundry_artifact(art) == {}
+
+    def test_build_info_blobs_are_not_read(self, tmp_path):
+        # Foundry's out/build-info/*.json is the whole-project standard-JSON
+        # input+output (routinely 100s of MB) and carries no methodIdentifiers,
+        # but matched none of the .dbg./debug/cache filters — so the phase
+        # json-parsed it in full and could be OOM-killed for a dict it discards.
+        # (#3082)
+        import audit_core.phases.p1_fingerprinting.selector_fingerprint as sfmod
+
+        out = tmp_path / "out"
+        (out / "build-info").mkdir(parents=True)
+        (out / "Token.sol").mkdir(parents=True)
+        (out / "build-info" / "a1b2.json").write_text('{"solcVersion": "0.8.20"}')
+        (out / "Token.sol" / "Token.json").write_text(
+            json.dumps({"methodIdentifiers": {"transfer(address,uint256)": "a9059cbb"}})
+        )
+
+        found = sfmod._find_foundry_artifacts(tmp_path)
+        names = [str(p.relative_to(tmp_path)) for p in found]
+        assert names == ["out/Token.sol/Token.json"]
+
+    def test_oversized_artifact_skipped(self, tmp_path, monkeypatch):
+        # A whole-project blob outside build-info is still never parsed. (#3082)
+        import audit_core.phases.p1_fingerprinting.selector_fingerprint as sfmod
+
+        out = tmp_path / "out" / "Huge.sol"
+        out.mkdir(parents=True)
+        (out / "Huge.json").write_text('{"methodIdentifiers": {}}')
+        monkeypatch.setattr(sfmod, "_MAX_ARTIFACT_BYTES", 4)
+        assert sfmod._find_foundry_artifacts(tmp_path) == []
+
+
+# ── ERC-165 inherited implementation ──────────────────────────────────────
+
+class TestErc165InheritedImplementation:
+    def test_inheriting_concrete_erc165_base_not_flagged(self):
+        # `contract Vault is ERC165 {}` inherits OpenZeppelin's supportsInterface
+        # and is a correct ERC-165 consumer, but _detect_ercs_in_source flagged
+        # ERC-165 off the import/inheritance mention and this check then demanded
+        # the declaration in the *same* file — reporting medium-risk "missing
+        # supportsInterface" on compliant code. (#3094)
+        src = _strip_comments(
+            'import "@openzeppelin/contracts/utils/introspection/ERC165.sol";\n'
+            "contract Vault is ERC165 {\n"
+            "    function foo() external {}\n"
+            "}\n"
+        )
+        assert "ERC-165" in _detect_ercs_in_source(src)
+        missing = [d for d in _check_erc165("Vault.sol", src) if "missing" in d.issue]
+        assert missing == []
+
+    def test_inheriting_upgradeable_erc165_base_not_flagged(self):
+        # Same for the Upgradeable variant of the base. (#3094)
+        src = _strip_comments(
+            "contract Vault is Ownable, ERC165Upgradeable {\n"
+            "    function foo() external {}\n"
+            "}\n"
+        )
+        assert [d for d in _check_erc165("Vault.sol", src) if "missing" in d.issue] == []
+
+    def test_inheriting_bare_interface_still_flagged(self):
+        # Inheriting only IERC165 leaves supportsInterface abstract — that
+        # contract really must implement it, so the diff must survive. (#3094)
+        src = _strip_comments(
+            'import "@openzeppelin/contracts/utils/introspection/IERC165.sol";\n'
+            "contract BadContract is IERC165 {\n}\n"
+        )
+        missing = [d for d in _check_erc165("Bad.sol", src) if "missing" in d.issue]
+        assert len(missing) == 1
+
+    def test_body_checks_still_run_for_inheriting_contract(self):
+        # Only the "missing implementation" diff is withheld; a file that does
+        # declare supportsInterface is still checked for 0x01ffc9a7. (#3094)
+        src = _strip_comments(
+            "contract Vault is ERC165 {\n"
+            "    function supportsInterface(bytes4 id) public view returns (bool) {\n"
+            "        return id == 0xdeadbeef;\n"
+            "    }\n"
+            "}\n"
+        )
+        issues = [d.issue for d in _check_erc165("Vault.sol", src)]
+        assert any("0x01ffc9a7" in i for i in issues)
+
+
+# ── source blanking is not repeated per checker ───────────────────────────
+
+class TestBlankingNotRepeatedPerFile:
+    def test_blanking_passes_bounded_per_file(self, tmp_path, monkeypatch):
+        # _extract_function_bodies and _has_return_bool each re-blanked the
+        # already-blanked source, so a single file cost ~20-50 full list(src)
+        # rebuilds (3.4 s for one 300 KB flattened contract, minutes on a real
+        # multi-MB target). Blanking is now memoized on the string itself. (#3088)
+        import audit_core.phases.p1_fingerprinting.selector_fingerprint as sfmod
+        import audit_core.phases.p1_fingerprinting.skeleton as skmod
+
+        src = (
+            "pragma solidity ^0.8.0;\n"
+            "// ERC20 ERC165 ERC4626\n"
+            "contract Big {\n"
+            "    function transfer(address a, uint256 b) external returns (bool)"
+            " { return true; }\n"
+            "    function transferFrom(address a, address c, uint256 b) external"
+            " returns (bool) { return true; }\n"
+            "    function approve(address a, uint256 b) external returns (bool)"
+            " { return true; }\n"
+            "    function supportsInterface(bytes4 i) public view returns (bool)"
+            " { return i == 0x01ffc9a7; }\n"
+            "}\n"
+        )
+        (tmp_path / "src").mkdir()
+        (tmp_path / "src" / "Big.sol").write_text(src)
+
+        calls = []
+        real = skmod._blank_noncode
+        monkeypatch.setattr(
+            skmod, "_blank_noncode", lambda s: (calls.append(1), real(s))[1]
+        )
+        sfmod._blank_cached.cache_clear()
+        scan_erc_compliance_diff(tmp_path, {})
+
+        # One pass for the raw file, one for the blanked text handed to the
+        # checkers — everything after that is a cache hit.
+        assert len(calls) <= 2, f"{len(calls)} blanking passes for one file"
+
+    def test_memoized_blanking_matches_uncached(self):
+        # The cache must be behaviour-preserving: same text, same length. (#3088)
+        import audit_core.phases.p1_fingerprinting.selector_fingerprint as sfmod
+        from audit_core.phases.p1_fingerprinting.skeleton import _blank_noncode
+
+        src = 'contract C { string s = "// not a comment"; /* real */ uint x; }'
+        sfmod._blank_cached.cache_clear()
+        first = _strip_comments(src)
+        second = _strip_comments(src)
+        assert first == second == _blank_noncode(src)
+        assert len(first) == len(src)
+
+
+# ── selector collision & shadow detection ─────────────────────────────────
+
+class TestSelectorCollisionDetection:
+    def test_proxy_implementation_selector_clash_reported(self):
+        # The tool is advertised as "function-selector collision & shadow
+        # detection" but nothing ever compared selectors across contracts, so
+        # the classic transparent-proxy clash (an implementation function whose
+        # selector equals the proxy's admin()) produced no finding while the
+        # phase checklist recorded the bug class as covered. (#3160)
+        from audit_core.models import (
+            CandidateInterface,
+            DetectedSelector,
+            SelectorFingerprint,
+        )
+        from audit_core.phases.p1_fingerprinting.selector_fingerprint import (
+            detect_selector_collisions,
+        )
+
+        results = [
+            SelectorFingerprint(
+                notes="Proxy.sol",
+                detectedSelectors=[
+                    DetectedSelector("f851a440", ["admin()"], "foundry-artifact")
+                ],
+                candidateInterfaces=[
+                    CandidateInterface(
+                        name="Proxy", selectors=["f851a440"], confidence="low"
+                    )
+                ],
+            ),
+            SelectorFingerprint(
+                notes="Impl.sol",
+                detectedSelectors=[
+                    DetectedSelector(
+                        "f851a440", ["collide_7912()"], "foundry-artifact"
+                    )
+                ],
+            ),
+        ]
+        kinds = {c["kind"] for c in detect_selector_collisions(results)}
+        assert kinds == {"signature-collision", "proxy-shadow"}
+
+    def test_uupsstyle_genuine_implementation_not_flagged(self):
+        # A contract that really implements upgradeTo(address) exposes the
+        # *canonical* signature — that is the same function, not a clash, and
+        # must not be reported as shadowed. (#3160)
+        from audit_core.models import DetectedSelector, SelectorFingerprint
+        from audit_core.phases.p1_fingerprinting.selector_fingerprint import (
+            detect_selector_collisions,
+        )
+
+        results = [
+            SelectorFingerprint(
+                notes="UUPS.sol",
+                detectedSelectors=[
+                    DetectedSelector(
+                        "3659cfe6", ["upgradeTo(address)"], "foundry-artifact"
+                    )
+                ],
+            )
+        ]
+        assert detect_selector_collisions(results) == []
+
+    def test_directory_guessed_signatures_withheld(self):
+        # 4byte/openchain/etherface return every published preimage of a
+        # selector; two of those mean the directory knows two candidates, not
+        # that this deployment dispatches two functions. Claiming a collision
+        # from a directory guess would fire on every selector with a public
+        # preimage collision, so it is withheld. (#3160)
+        from audit_core.models import DetectedSelector, SelectorFingerprint
+        from audit_core.phases.p1_fingerprinting.selector_fingerprint import (
+            detect_selector_collisions,
+        )
+
+        results = [
+            SelectorFingerprint(
+                notes="A.sol",
+                detectedSelectors=[
+                    DetectedSelector("aabbccdd", ["x()", "y()"], "4byte-api")
+                ],
+            )
+        ]
+        assert detect_selector_collisions(results) == []
+
+    def test_run_emits_collision_raw_artifact(self, tmp_path):
+        # The pass has to actually run inside run_selector_fingerprint, not just
+        # exist as a helper. (#3160)
+        out = tmp_path / "out"
+        for name, ids in (
+            ("Proxy", {"admin()": "f851a440", "implementation()": "5c60da1b",
+                       "upgradeTo(address)": "3659cfe6",
+                       "upgradeToAndCall(address,bytes)": "4f1ef286",
+                       "changeAdmin(address)": "8f283970"}),
+            ("Impl", {"collide_7912()": "f851a440"}),
+        ):
+            d = out / f"{name}.sol"
+            d.mkdir(parents=True)
+            (d / f"{name}.json").write_text(json.dumps({"methodIdentifiers": ids}))
+
+        outdir = tmp_path / "audit-output"
+        run_selector_fingerprint(
+            tmp_path, scope={}, fingerprint={}, environment={},
+            output_dir=outdir, skip_tools=True,
+        )
+        raw = list(outdir.rglob("*selector-collisions*"))
+        assert raw, "no selector-collisions raw artifact written"
+        assert "f851a440" in raw[0].read_text()
+
+
+# ── raw-dump filename safety (#3162) ──────────────────────────────────────
+
+class TestRawDumpFilenames:
+    @staticmethod
+    def _patch_resolvers(monkeypatch, sfmod, fetch):
+        monkeypatch.setattr(sfmod, "which", lambda tool: True)
+        monkeypatch.setattr(sfmod, "_fetch_bytecode_cast", fetch)
+        monkeypatch.setattr(sfmod, "_resolve_selector_cast", lambda sel, repo: [])
+        monkeypatch.setattr(
+            sfmod, "_resolve_selector_4byte_directory", lambda sel, repo: [],
+        )
+        monkeypatch.setattr(
+            sfmod, "_resolve_selector_openchain", lambda sel, repo: [],
+        )
+        monkeypatch.setattr(
+            sfmod, "_resolve_selector_etherface", lambda sel, repo: [],
+        )
+
+    def test_slash_in_scope_label_does_not_abort_phase(self, tmp_path, monkeypatch):
+        # A scope.json address label carrying a "/" ("vault/v2", or a forge
+        # fully-qualified name) was interpolated straight into the save_raw
+        # filename; save_raw only creates raw/, so the write raised an uncaught
+        # FileNotFoundError that killed Phase 1.3.2 *after* every selector had
+        # been resolved — the auditor lost the whole phase to a label. (#3162)
+        import audit_core.phases.p1_fingerprinting.selector_fingerprint as sfmod
+
+        self._patch_resolvers(
+            monkeypatch, sfmod, lambda addr, rpc, repo: "63a9059cbb1461010057"
+        )
+
+        scope = {
+            "chains": [
+                {
+                    "chainId": 1,
+                    "rpcUrl": "https://eth.llamarpc.com",
+                    "addresses": {"vault/v2": "0xABC"},
+                }
+            ]
+        }
+        outdir = tmp_path / "audit-output"
+        sfs = sfmod.run_selector_fingerprint(
+            tmp_path, scope=scope, fingerprint={}, environment={},
+            output_dir=outdir, skip_tools=False,
+        )
+
+        assert [d.selector for d in sfs[0].detectedSelectors] == ["a9059cbb"]
+        names = {p.name for p in (outdir / "raw").iterdir()}
+        assert "selectors-1-vault-v2.txt" in names
+
+    def test_traversal_label_stays_inside_raw_dir(self, tmp_path, monkeypatch):
+        # The same interpolation let a hostile label ("../../pwned") steer the
+        # dump outside output_dir entirely. (#3162)
+        import audit_core.phases.p1_fingerprinting.selector_fingerprint as sfmod
+
+        self._patch_resolvers(
+            monkeypatch, sfmod, lambda addr, rpc, repo: "63a9059cbb1461010057"
+        )
+
+        scope = {
+            "chains": [
+                {
+                    "chainId": 1,
+                    "rpcUrl": "https://eth.llamarpc.com",
+                    "addresses": {"../../pwned": "0xABC"},
+                }
+            ]
+        }
+        outdir = tmp_path / "audit-output"
+        sfmod.run_selector_fingerprint(
+            tmp_path, scope=scope, fingerprint={}, environment={},
+            output_dir=outdir, skip_tools=False,
+        )
+
+        written = list(outdir.rglob("*.txt"))
+        assert written
+        for p in written:
+            assert p.parent == outdir / "raw"
+        assert not (tmp_path / "pwned.txt").exists()
+
+    def test_same_label_on_two_chains_keeps_both_dumps(self, tmp_path, monkeypatch):
+        # One deployment label reused across chains ("vault" on mainnet and on
+        # Optimism) produced one filename, so the second chain's dump silently
+        # overwrote the first and the auditor reviewed one chain's selectors
+        # believing they had both. The chain id now disambiguates. (#3162)
+        import audit_core.phases.p1_fingerprinting.selector_fingerprint as sfmod
+
+        def _fake_fetch(addr, rpc, repo):
+            # transfer(address,uint256) on chain 1, approve(...) on chain 10
+            return {
+                "0xA": "63a9059cbb1461010057",
+                "0xB": "63095ea7b31461010057",
+            }[addr]
+
+        self._patch_resolvers(monkeypatch, sfmod, _fake_fetch)
+
+        scope = {
+            "chains": [
+                {"chainId": 1, "rpcUrl": "u", "addresses": {"vault": "0xA"}},
+                {"chainId": 10, "rpcUrl": "u", "addresses": {"vault": "0xB"}},
+            ]
+        }
+        outdir = tmp_path / "audit-output"
+        sfmod.run_selector_fingerprint(
+            tmp_path, scope=scope, fingerprint={}, environment={},
+            output_dir=outdir, skip_tools=False,
+        )
+
+        raw = outdir / "raw"
+        assert "a9059cbb" in (raw / "selectors-1-vault.txt").read_text()
+        assert "095ea7b3" in (raw / "selectors-10-vault.txt").read_text()

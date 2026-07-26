@@ -12,13 +12,16 @@ class TestGovernanceVoting:
         assert any("snapshot at creation" in r.pattern for r in risks)
 
     def test_snapshot_future(self, tmp_path):
+        # A future-block snapshot is a *mitigation*; it is no longer emitted as
+        # a risk because everything build_governance_risks returns is folded
+        # into encodingRisks and re-labelled by Phase 2. (#2843)
         f = _write_sol(tmp_path, "Gov.sol", """
             uint256 public snapshotBlock;
         """)
         scan = _scan_file(f, "src/Gov.sol")
         assert scan.gov_snapshot_future
         risks = build_governance_risks([scan])
-        assert any("snapshot at future block" in r.pattern for r in risks)
+        assert not any("snapshot" in r.pattern for r in risks)
 
     def test_quorum_totalsupply(self, tmp_path):
         f = _write_sol(tmp_path, "Gov.sol", """
@@ -36,10 +39,14 @@ class TestGovernanceVoting:
         scan = _scan_file(f, "src/Gov.sol")
         assert scan.gov_quorum_snapshot
         risks = build_governance_risks([scan])
-        assert any("Quorum based on snapshot" in r.pattern for r in risks)
+        # Snapshot-based quorum is the mitigated form — not a risk entry. (#2843)
+        assert not any("Quorum" in r.pattern for r in risks)
 
     def test_execute_no_timelock(self, tmp_path):
+        # 10.4 now needs a governance construct in the same file, so the fixture
+        # carries a vote function alongside the execute entrypoint. (#2824)
         f = _write_sol(tmp_path, "Gov.sol", """
+            function castVote(uint256 proposalId, uint8 support) public {}
             function executeProposal(address target) public {}
         """)
         scan = _scan_file(f, "src/Gov.sol")
@@ -50,6 +57,7 @@ class TestGovernanceVoting:
 
     def test_execute_with_timelock(self, tmp_path):
         f = _write_sol(tmp_path, "Gov.sol", """
+            function castVote(uint256 proposalId, uint8 support) public {}
             function execute(uint256 proposalId) public {}
             TimelockController public timelock;
         """)
@@ -57,8 +65,8 @@ class TestGovernanceVoting:
         assert scan.gov_has_execute
         assert scan.gov_has_timelock
         risks = build_governance_risks([scan])
-        assert any("with timelock" in r.pattern for r in risks)
-        assert not any("without timelock" in r.pattern for r in risks)
+        # The "delay present" mitigation is no longer emitted as a risk. (#2843)
+        assert not any("timelock" in r.pattern for r in risks)
 
     def test_delegate_and_direct(self, tmp_path):
         f = _write_sol(tmp_path, "Gov.sol", """
@@ -115,19 +123,24 @@ class TestBridgeRisks:
         assert scan.bridge_has_receiver
         assert scan.bridge_has_src_check
         risks = build_bridge_risks([scan])
-        assert any("with source chain verification" in r.pattern for r in risks)
-        assert not any("without source chain" in r.pattern for r in risks)
+        # A verified receiver is a mitigation, not a risk entry. (#2843)
+        assert not any("source chain" in r.pattern for r in risks)
 
     def test_nonce_no_retry(self, tmp_path):
-        """11.5: Sequential nonce without non-blocking/retry pattern."""
+        """11.5: Sequential nonce without non-blocking/retry pattern.
+
+        The fixture carries a real bridge receiver — 11.5 is now gated on one,
+        so a bare nonce mapping is not enough to fire. (#2830)
+        """
         f = _write_sol(tmp_path, "Bridge.sol", """
             mapping(uint16 => uint64) public inboundNonce;
-            function receive(uint16 srcChain, uint64 nonce) external {
+            function _lzReceive(uint16 srcChain, uint64 nonce) internal {
                 require(nonce == inboundNonce[srcChain] + 1);
                 inboundNonce[srcChain]++;
             }
         """)
         scan = _scan_file(f, "src/Bridge.sol")
+        assert scan.bridge_has_receiver
         assert scan.bridge_has_nonce_seq
         assert not scan.bridge_has_nonblocking
         risks = build_bridge_risks([scan])
@@ -147,7 +160,8 @@ class TestBridgeRisks:
         assert scan.bridge_has_nonce_seq
         assert scan.bridge_has_nonblocking
         risks = build_bridge_risks([scan])
-        assert any("non-blocking/retry" in r.pattern for r in risks)
+        # The retry mitigation is no longer emitted as a risk. (#2843)
+        assert not any("non-blocking/retry" in r.pattern for r in risks)
         assert not any("message drop risk" in r.pattern for r in risks)
 
     def test_no_bridge_no_risks(self, tmp_path):
@@ -212,8 +226,8 @@ class TestFlashLoanRisks:
         assert scan.flash_has_fee_func
         assert not scan.flash_fee_zero
         risks = build_flash_loan_risks([scan])
-        assert any("non-zero" in r.pattern for r in risks)
-        assert not any("fee returns zero" in r.pattern for r in risks)
+        # A non-zero fee is a mitigation, not a risk entry. (#2843)
+        assert not any("fee" in r.pattern for r in risks)
 
     def test_no_flash_no_risks(self, tmp_path):
         """Non-flash-loan contract produces no flash loan risks."""
@@ -350,8 +364,8 @@ class TestLogicRisks:
         assert scan.logic_has_state_assign
         assert scan.logic_has_state_guard
         risks = build_logic_risks([scan])
-        assert any("guards present" in r.pattern for r in risks)
-        assert not any("without guards" in r.pattern for r in risks)
+        # The "guards present" mitigation is no longer emitted as a risk. (#2843)
+        assert not any("guards" in r.pattern for r in risks)
 
     def test_staking_no_slash(self, tmp_path):
         """14.4: Staking contract without slash function."""
@@ -378,8 +392,8 @@ class TestLogicRisks:
         assert scan.logic_has_staking
         assert scan.logic_has_slash
         risks = build_logic_risks([scan])
-        assert any("slash mechanism present" in r.pattern for r in risks)
-        assert not any("without slash" in r.pattern for r in risks)
+        # A present slash mechanism is a mitigation, not a risk entry. (#2843)
+        assert not any("slash" in r.pattern for r in risks)
 
     def test_rate_model_no_clamp(self, tmp_path):
         """14.5: Rate model without boundary clamping."""
@@ -408,8 +422,8 @@ class TestLogicRisks:
         assert scan.logic_has_rate_func
         assert scan.logic_has_rate_clamp
         risks = build_logic_risks([scan])
-        assert any("with boundary clamping" in r.pattern for r in risks)
-        assert not any("without boundary clamping" in r.pattern for r in risks)
+        # Boundary clamping is a mitigation, not a risk entry. (#2843)
+        assert not any("boundary clamping" in r.pattern for r in risks)
 
     def test_withdrawal_queue_no_fifo(self, tmp_path):
         """14.6: Withdrawal queue without FIFO enforcement."""
@@ -499,8 +513,8 @@ class TestInfoDisclosureRisks:
         assert scan.info_has_reveal
         assert scan.info_has_commit_salt
         risks = build_info_disclosure_risks([scan])
-        assert any("salt/nonce present" in r.pattern for r in risks)
-        assert not any("without salt" in r.pattern for r in risks)
+        # A salted commitment is a mitigation, not a risk entry. (#2843)
+        assert not any("salt" in r.pattern for r in risks)
 
     def test_sensitive_param_no_private(self, tmp_path):
         """15.3: Bid function with visible calldata — front-runnable."""
@@ -526,7 +540,8 @@ class TestInfoDisclosureRisks:
         assert scan.info_has_sensitive_param
         assert scan.info_has_private_submit
         risks = build_info_disclosure_risks([scan])
-        assert any("private/encrypted" in r.pattern for r in risks)
+        # Private/encrypted submission is a mitigation, not a risk entry. (#2843)
+        assert not any("private" in r.pattern for r in risks)
         assert not any("front-runnable" in r.pattern for r in risks)
 
     def test_no_info_disclosure(self, tmp_path):
@@ -568,7 +583,8 @@ class TestUpgradeProxyRisks:
         assert scan.proxy_has_transparent
         assert scan.proxy_has_admin_isolated
         risks = build_upgrade_proxy_risks([scan])
-        assert any("ProxyAdmin isolation present" in r.pattern for r in risks)
+        # ProxyAdmin isolation is a mitigation, not a risk entry. (#2843)
+        assert not any("ProxyAdmin" in r.pattern for r in risks)
         assert not any("selector clash" in r.pattern for r in risks)
 
     def test_beacon_no_staged(self, tmp_path):
@@ -603,7 +619,8 @@ class TestUpgradeProxyRisks:
         assert scan.proxy_has_beacon
         assert scan.proxy_has_beacon_staged
         risks = build_upgrade_proxy_risks([scan])
-        assert any("staged/canary" in r.pattern for r in risks)
+        # A staged/canary rollout is a mitigation, not a risk entry. (#2843)
+        assert not any("staged" in r.pattern for r in risks)
         assert not any("shared upgrade risk" in r.pattern for r in risks)
 
     def test_immutable_in_upgradeable(self, tmp_path):
@@ -696,6 +713,8 @@ from audit_core.phases.p1_fingerprinting.fingerprinting_questions import (
     derive_invariants,
     detect_gaps,
     run_fingerprinting_questions,
+    scan_rs_text,
+    scan_text,
 )
 
 # ── helpers ────────────────────────────────────────────────────────────────
@@ -855,13 +874,15 @@ class TestLifecycle:
         assert scan.has_migration
 
     def test_state_enum(self, tmp_path):
+        # Members are recorded qualified by their enum type so a non-lifecycle
+        # enum is legible as such downstream. (#2827)
         f = _write_sol(tmp_path, "Pool.sol", """
             enum Status { Active, Paused, Deprecated }
         """)
         scan = _scan_file(f, "src/Pool.sol")
-        assert "Active" in scan.state_enums
-        assert "Paused" in scan.state_enums
-        assert "Deprecated" in scan.state_enums
+        assert "Status.Active" in scan.state_enums
+        assert "Status.Paused" in scan.state_enums
+        assert "Status.Deprecated" in scan.state_enums
 
     def test_state_enum_non_status_name(self, tmp_path):
         # #947: lifecycle enums named Phase/Round/Epoch/Mode (no "stat") must
@@ -870,10 +891,11 @@ class TestLifecycle:
             enum Phase { Open, Accepting, Settled }
         """)
         scan = _scan_file(f, "src/Auction.sol")
-        assert "Open" in scan.state_enums
-        assert "Accepting" in scan.state_enums
-        assert "Settled" in scan.state_enums
+        assert "Phase.Open" in scan.state_enums
+        assert "Phase.Accepting" in scan.state_enums
+        assert "Phase.Settled" in scan.state_enums
         assert scan.logic_has_state_enum
+        assert scan.state_enum_types == ["Phase"]
 
     def test_build_lifecycle(self, tmp_path):
         _write_sol(tmp_path, "A.sol", """
@@ -1009,7 +1031,7 @@ class TestInvariants:
 class TestErrorHandling:
     def test_empty_catch(self, tmp_path):
         f = _write_sol(tmp_path, "Safe.sol", """
-            try target.foo() {} catch () {}
+            try target.foo() {} catch {}
         """)
         scan = _scan_file(f, "src/Safe.sol")
         assert scan.empty_catches >= 1
@@ -1050,7 +1072,7 @@ class TestErrorHandling:
 
     def test_build_error_handling(self, tmp_path):
         _write_sol(tmp_path, "A.sol", """
-            try x.foo() {} catch () {}
+            try x.foo() {} catch (bytes memory) {}
             (bool ok,) = y.call("");
             payable(z).transfer(1);
             fallback() external {}
@@ -1417,7 +1439,7 @@ class TestRunFingerprintingQuestions:
             require(block.timestamp > x);
             uint256 totalAssets;
             uint256 totalSupply;
-            try x.foo() {} catch () {}
+            try x.foo() {} catch (bytes memory) {}
             (bool ok,) = y.call("");
             abi.encodePacked(a);
         """)
@@ -1460,7 +1482,7 @@ class TestRunFingerprintingQuestions:
             uint256 totalSupply;
             function convertToShares(uint256 a) public view {}
             function convertToAssets(uint256 s) public view {}
-            try oracle.getPrice() {} catch () {}
+            try oracle.getPrice() {} catch {}
             (bool ok,) = target.call{value: 1}("");
             payable(user).transfer(amount);
             fallback() external payable {}
@@ -1996,12 +2018,18 @@ class TestSorobanNoReceiveGuard1766:
     Soroban/Rust targets. (#1766)"""
 
     def test_soroban_skips_no_receive(self):
-        scan = _FileScan(path="src/lib.rs", external_calls=1)  # has_receive False
+        # handles_eth is set so the Soroban guard is what suppresses the issue,
+        # not the #3150 ETH-handling gate.
+        scan = _FileScan(path="src/lib.rs", external_calls=1, handles_eth=True)
         patterns = {i.pattern for i in build_error_handling([scan], is_soroban=True)}
         assert not any("no receive()" in p for p in patterns)
 
     def test_evm_still_emits_no_receive(self):
-        scan = _FileScan(path="src/A.sol", external_calls=1)  # has_receive False
+        # Was `_FileScan(path="src/A.sol", external_calls=1)` — an EVM file with
+        # no ETH evidence at all, which the #3150 gate now (correctly) drops.
+        # The issue is for contracts meant to receive ETH, so the fixture states
+        # that. (#3150)
+        scan = _FileScan(path="src/A.sol", external_calls=1, handles_eth=True)
         patterns = {i.pattern for i in build_error_handling([scan])}
         assert any("no receive()" in p for p in patterns)
 
@@ -2016,7 +2044,11 @@ class TestLifecycleEntryFunctions1766:
         """)
         scans = [_scan_file(f, "src/Pool.sol")]
         states = build_lifecycle(scans)
-        enum_states = [s for s in states if s.state in ("Open", "Closed", "Settled")]
+        # Enum-derived states are type-qualified now. (#2827)
+        enum_states = [
+            s for s in states
+            if s.state in ("Status.Open", "Status.Closed", "Status.Settled")
+        ]
         assert enum_states
         for s in states:
             assert not any(".sol" in fn for fn in s.entryFunctions)
@@ -2171,3 +2203,662 @@ def test_future_annotations_is_a_live_import():
     assert hasattr(fq, "annotations")
     assert fq.__doc__ is not None
     assert "from __future__" not in fq.__doc__
+
+
+# ── P1 review round 3 regressions ──────────────────────────────────────────
+
+class TestStateMachineGuards2810_2815:
+    """14.3 must see the guard idioms and enum names real contracts use."""
+
+    def test_custom_error_revert_counts_as_a_state_guard(self, tmp_path):
+        # A state machine guarded the Solidity >=0.8.4 way — `if (state !=
+        # State.Open) revert NotOpen();` — was reported as "transitions without
+        # guards" and omitted from the guarded list, because only the
+        # `require(state == …)` form was recognised. The artifact asserted the
+        # opposite of the truth for a fully guarded contract. (#2810)
+        f = _write_sol(tmp_path, "Escrow.sol", """
+            enum State { Open, Closed }
+            State public state;
+            function close() external {
+                if (state != State.Open) revert NotOpen();
+                state = State.Closed;
+            }
+        """)
+        scan = _scan_file(f, "src/Escrow.sol")
+        assert scan.logic_has_state_assign
+        assert scan.logic_has_state_guard
+        risks = build_logic_risks([scan])
+        assert not any("without guards" in r.pattern for r in risks)
+
+    def test_unguarded_phase_enum_state_machine_is_flagged(self, tmp_path):
+        # #947 widened the enum capture to Phase/Round/Epoch/Mode, but 14.3
+        # still required the variable to be literally `state`/`status` and the
+        # enum literally `State.`/`Status.`, so `phase = Phase.Settled;` set
+        # logic_has_state_enum yet neither assignment nor guard — the file
+        # landed in *neither* 14.3 list and a genuinely unguarded auction state
+        # machine was silently skipped. (#2815)
+        f = _write_sol(tmp_path, "Auction.sol", """
+            enum Phase { Open, Bidding, Settled }
+            Phase public phase;
+            function settle() external { phase = Phase.Settled; }
+        """)
+        scan = _scan_file(f, "src/Auction.sol")
+        assert scan.logic_has_state_enum
+        assert scan.logic_has_state_assign
+        assert not scan.logic_has_state_guard
+        risks = build_logic_risks([scan])
+        assert any("without guards" in r.pattern for r in risks)
+
+    def test_guarded_phase_enum_state_machine_is_not_flagged(self, tmp_path):
+        # Same non-State-named enum, but guarded — must not be flagged. (#2815)
+        f = _write_sol(tmp_path, "Auction.sol", """
+            enum Phase { Open, Bidding, Settled }
+            Phase public phase;
+            function settle() external {
+                require(phase == Phase.Bidding);
+                phase = Phase.Settled;
+            }
+        """)
+        scan = _scan_file(f, "src/Auction.sol")
+        assert scan.logic_has_state_assign
+        assert scan.logic_has_state_guard
+        risks = build_logic_risks([scan])
+        assert not any("without guards" in r.pattern for r in risks)
+
+
+class TestEnumMemberParsing2827:
+    """Enum bodies are comment-stripped and type-qualified before becoming
+    lifecycle states."""
+
+    def test_comment_commas_do_not_become_lifecycle_states(self, tmp_path):
+        # The raw enum body was split on commas, so a comma inside a trailing
+        # `// accepting bids, no fills yet` comment produced two bogus states
+        # ("// accepting bids", "no fills yet\n        Settled") and the real
+        # member `Settled` never appeared — Phase 2 then queued a review item
+        # literally named `lifecycle:// accepting bids`. (#2827)
+        f = _write_sol(tmp_path, "Book.sol", """
+            enum OrderType { Buy, Sell }
+            enum Status {
+                Open,     // accepting bids, no fills yet
+                Settled
+            }
+        """)
+        scan = _scan_file(f, "src/Book.sol")
+        assert scan.state_enums == [
+            "OrderType.Buy",
+            "OrderType.Sell",
+            "Status.Open",
+            "Status.Settled",
+        ]
+        names = [s.state for s in build_lifecycle([scan])]
+        assert "Status.Settled" in names
+        assert not any("//" in n for n in names)
+
+    def test_block_comment_in_enum_body_is_stripped(self, tmp_path):
+        # Same defect via a `/* … */` comment carrying a comma. (#2827)
+        f = _write_sol(tmp_path, "Vault.sol", """
+            enum Mode { Idle, /* warm, then */ Active }
+        """)
+        scan = _scan_file(f, "src/Vault.sol")
+        assert scan.state_enums == ["Mode.Idle", "Mode.Active"]
+
+
+class TestEmptyCatchDetection2820:
+    """ERROR_EMPTY_CATCH must match the catch forms Solidity actually has."""
+
+    def test_bare_and_parameterised_empty_catches_are_detected(self, tmp_path):
+        # The old regex demanded `catch ()`, which is a syntax error in
+        # Solidity, so empty_catches was always 0: the textbook silent-failure
+        # pattern `try oracle.getPrice() … catch {}` never produced the
+        # "empty catch blocks (silent failures)" issue and Q17 lost its
+        # highest-signal check on every real target. (#2820)
+        f = _write_sol(tmp_path, "Oracle.sol", """
+            function poke() external {
+                try oracle.getPrice() returns (uint256 p) { price = p; } catch {}
+                try oracle.peek() returns (uint256 q) { price = q; }
+                catch (bytes memory) {}
+                try oracle.read() returns (uint256 r) { price = r; }
+                catch Error(string memory) {}
+            }
+        """)
+        scan = _scan_file(f, "src/Oracle.sol")
+        assert scan.empty_catches == 3
+        issues = build_error_handling([scan])
+        assert any("empty catch" in i.pattern for i in issues)
+
+    def test_handled_catch_body_is_not_an_empty_catch(self, tmp_path):
+        # A catch that actually handles the failure must stay unflagged. (#2820)
+        f = _write_sol(tmp_path, "Oracle.sol", """
+            function poke() external {
+                try oracle.getPrice() returns (uint256 p) { price = p; }
+                catch { revert PriceUnavailable(); }
+            }
+        """)
+        scan = _scan_file(f, "src/Oracle.sol")
+        assert scan.empty_catches == 0
+
+
+class TestGovernanceExecuteGating2824:
+    def test_smart_account_execute_is_not_a_timelock_bypass(self, tmp_path):
+        # GOV_EXECUTE_FUNCTION matches any `execute*` function, and 10.4 was
+        # gated on nothing else, so an ERC-4337 account's
+        # `execute(address,uint256,bytes)` — a contract with no governance at
+        # all — was reported as "Governance execute without timelock". (#2824)
+        f = _write_sol(tmp_path, "Account.sol", """
+            function execute(address t, uint256 v, bytes calldata d)
+                external onlyOwner {}
+        """)
+        scan = _scan_file(f, "src/Account.sol")
+        assert scan.gov_has_execute
+        assert not scan.gov_has_timelock
+        risks = build_governance_risks([scan])
+        assert not any("without timelock" in r.pattern for r in risks)
+
+    def test_router_execute_swap_is_not_a_timelock_bypass(self, tmp_path):
+        # Same for a DEX router's `executeSwap(...)`. (#2824)
+        f = _write_sol(tmp_path, "Router.sol", """
+            function executeSwap(address pool, uint256 amountIn) external {}
+        """)
+        scan = _scan_file(f, "src/Router.sol")
+        assert scan.gov_has_execute
+        risks = build_governance_risks([scan])
+        assert not any("without timelock" in r.pattern for r in risks)
+
+
+class TestBridgeNonceGating2830:
+    def test_permit_token_nonce_is_not_a_bridge_message_drop(self, tmp_path):
+        # BRIDGE_NONCE_SEQ matches `_nonces`, `messageNonce` and `nonce++`, and
+        # 11.5 was not gated on a bridge receiver, so a plain EIP-2612 permit
+        # token with no cross-chain code whatsoever was reported with
+        # "Sequential nonce without retry/non-blocking (message drop
+        # risk)". (#2830)
+        f = _write_sol(tmp_path, "T.sol", """
+            mapping(address => uint256) private _nonces;
+            function permit(address o) external {
+                uint256 nonce = _nonces[o]++;
+            }
+        """)
+        scan = _scan_file(f, "src/T.sol")
+        assert scan.bridge_has_nonce_seq
+        assert not scan.bridge_has_receiver
+        assert build_bridge_risks([scan]) == []
+
+    def test_soroban_nonce_without_receiver_is_not_a_bridge_risk(self, tmp_path):
+        # The Rust path is worse: `_SOL_FP_NONCE_SEQ` was unanchored and
+        # `bridge_has_nonblocking` is never set by `_scan_rs_file`, so every
+        # Rust file containing the substring "nonce" fired 11.5. (#2830)
+        from audit_core.phases.p1_fingerprinting.fingerprinting_questions import (
+            _SOL_FP_NONCE_SEQ,
+            _scan_rs_file,
+        )
+
+        src = tmp_path / "src"
+        src.mkdir()
+        f = src / "a.rs"
+        f.write_text("pub fn permit(env: Env, nonce: u64) { /* replay */ }\n")
+        scan = _scan_rs_file(f, "src/a.rs")
+        assert not scan.bridge_has_receiver
+        assert build_bridge_risks([scan]) == []
+        # Word-anchored: a `nonces` map alone is not a sequential message nonce.
+        assert not _SOL_FP_NONCE_SEQ.search("let nonces = Map::new(&env);")
+
+
+class TestSorobanInvariants2833:
+    def test_soroban_supply_invariant_is_derived_and_not_erc4626(self, tmp_path):
+        # derive_invariants keyed off the camelCase names totalAssets/
+        # totalSupply, which `_scan_rs_file` never produces (it captures
+        # `total_supply` via _SOL_FP_SOLVENCY), while the DOTALL
+        # deposit/withdraw round-trip heuristic fired on any Rust file
+        # mentioning both words — so a minimal Soroban token got two
+        # uncheckable ERC-4626 convertToShares/convertToAssets invariants and
+        # *no* supply invariant, and those flowed into Phase 2 invariant
+        # derivation and Phase 5 harness generation. (#2833)
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "lib.rs").write_text(
+            "pub fn deposit(env: Env, amount: i128) {}\n"
+            "pub fn withdraw(env: Env, amount: i128) {}\n"
+            "pub fn total_supply(env: Env) -> i128 { 0 }\n"
+        )
+        result = run_fingerprinting_questions(
+            tmp_path,
+            scope={"target": {"framework": "soroban"}},
+            fingerprint={},
+            actors={},
+            value_flow={},
+        )
+        assert "total_supply == sum(balances) for all holders" in result.invariants
+        assert not any("convertTo" in inv for inv in result.invariants)
+
+    def test_soroban_roundtrip_needs_a_real_conversion_function(self, tmp_path):
+        # With an actual share-conversion entrypoint the round-trip invariants
+        # are emitted — snake_case, so they name functions that exist. (#2833)
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "lib.rs").write_text(
+            "pub fn convert_to_shares(env: Env, assets: i128) -> i128 { 0 }\n"
+            "pub fn convert_to_assets(env: Env, shares: i128) -> i128 { 0 }\n"
+        )
+        result = run_fingerprinting_questions(
+            tmp_path,
+            scope={"target": {"framework": "soroban"}},
+            fingerprint={},
+            actors={},
+            value_flow={},
+        )
+        assert any("convert_to_shares(convert_to_assets" in i for i in result.invariants)
+        assert not any("convertTo" in inv for inv in result.invariants)
+
+    def test_evm_invariants_are_unchanged(self, tmp_path):
+        # The EVM path keeps its camelCase wording. (#2833)
+        scans = [_FileScan(path="src/V.sol", solvency_vars=["totalSupply"])]
+        invs = derive_invariants(scans, {}, {})
+        assert "totalSupply == sum(balanceOf[i]) for all i" in invs
+
+
+class TestAttackSurfaceBudget2836_2839:
+    def test_error_handling_targets_survive_the_complexity_pass(self):
+        # `error_files[:3]` sliced before de-duplicating: when the first three
+        # candidates were already carried by the complexity pass, all three
+        # slots were consumed by no-ops and the files that actually motivated
+        # the check — the error-handling hot spots — never appeared in Q20 at
+        # all. (#2836)
+        scans = [
+            _FileScan(
+                path=f"src/Big{i}.sol", line_count=202,
+                low_level_calls=3, external_calls=3,
+            )
+            for i in range(5)
+        ] + [
+            _FileScan(path=f"src/Err{i}.sol", line_count=10, low_level_calls=4)
+            for i in range(3)
+        ]
+        targets = {e.target for e in build_attack_surface_summary(scans, {}, {}, {})}
+        assert {"src/Err0.sol", "src/Err1.sol", "src/Err2.sol"} <= targets
+
+    def test_aggregate_signals_are_not_truncated_by_the_cap(self):
+        # 5 complexity + 3 error + 3 encoding + 3 custody + 1 trust-boundary
+        # filled the 15-entry budget before the unusual-patterns and
+        # zero-test-coverage entries were ever appended, so `entries[:15]` cut
+        # exactly the two highest-value pointers the phase has. (#2839)
+        scans = (
+            [
+                _FileScan(path=f"src/Big{i}.sol", line_count=202, external_calls=3)
+                for i in range(5)
+            ]
+            + [
+                _FileScan(path=f"src/Err{i}.sol", line_count=10, low_level_calls=4)
+                for i in range(3)
+            ]
+            + [
+                _FileScan(path=f"src/Enc{i}.sol", line_count=10, encode_packed=1)
+                for i in range(3)
+            ]
+        )
+        entries = build_attack_surface_summary(
+            scans,
+            {
+                "unusualPatterns": ["assembly rebase math"],
+                "testScan": {"untestedPaths": ["src/UntestedCritical.sol"]},
+            },
+            {"trustBoundaries": [{"actor": "admin"}]},
+            {
+                "valueCustody": {
+                    "direct": ["src/Vault.sol", "src/Pool.sol", "src/Treasury.sol"],
+                },
+            },
+        )
+        targets = [e.target for e in entries]
+        assert len(entries) == 15
+        assert "trust-boundaries" in targets
+        assert "unusual-patterns" in targets
+        assert "src/UntestedCritical.sol" in targets
+
+
+class TestMitigationsAreNotRisks2843:
+    def test_mitigations_are_not_folded_into_encoding_risks(self, tmp_path):
+        # Every "mitigation present" positive was appended to the same list as
+        # the risks and folded into encodingRisks, where Phase 2
+        # `_clusters_from_attack_surface` turns each element into a RiskCluster
+        # labelled "calldata decoding mismatch / type confusion" and
+        # review_planning emits an `encoding-risk:` queue entry — so three
+        # correct mitigations became three fabricated encoding-risk clusters,
+        # and count_answered marked Q18 answered on a target with zero real
+        # encoding risk. (#2843)
+        _write_sol(tmp_path, "Bridge.sol", """
+            function _lzReceive(bytes calldata payload) internal {
+                require(isTrustedRemote(srcChainId, _srcAddress));
+            }
+            function stake(uint256 amount) external {}
+            function slash(address v, uint256 a) external onlyOwner {}
+            function flashFee(address token, uint256 amount)
+                external view returns (uint256) { return 1; }
+        """)
+        result = run_fingerprinting_questions(
+            tmp_path, scope={}, fingerprint={}, actors={}, value_flow={},
+        )
+        assert [r.pattern for r in result.encodingRisks] == []
+
+
+class TestExtcodesizePolarity3136:
+    def test_positive_is_contract_check_is_not_an_eoa_check(self, tmp_path):
+        # `require(token.isContract())` asserts the target *is* a contract — the
+        # opposite of the EOA-check idiom — but the polarity-blind alternative
+        # matched it, so build_evm_risks reported the file under
+        # "extcodesize/code.length == 0 as EOA check (bypassable in
+        # constructor)", a claim that is false for that code. (#3136)
+        f = _write_sol(tmp_path, "Registry.sol", """
+            function register(address token) external {
+                require(token.isContract(), "not a contract");
+            }
+        """)
+        scan = _scan_file(f, "src/Registry.sol")
+        assert not scan.evm_extcodesize_check
+        risks = build_evm_risks([scan])
+        assert not any("bypassable in constructor" in r.pattern for r in risks)
+
+    def test_negated_is_contract_still_detected(self, tmp_path):
+        # The genuine EOA idiom must keep firing in both spellings. (#3136)
+        f = _write_sol(tmp_path, "Guard.sol", """
+            require(!Address.isContract(msg.sender));
+        """)
+        assert _scan_file(f, "src/Guard.sol").evm_extcodesize_check
+        g = _write_sol(tmp_path, "Guard2.sol", """
+            require(isContract(msg.sender) == false, "no contracts");
+        """)
+        assert _scan_file(g, "src/Guard2.sol").evm_extcodesize_check
+
+
+class TestMsgValueLoopHeaderNesting3138:
+    def test_loop_header_with_a_call_is_still_a_loop(self, tmp_path):
+        # `[^)]*` could not span the nested paren pair in `i < count()`, so the
+        # header never reached the `{` and the msg.value-in-loop check skipped a
+        # genuine value-duplication bug — the very same loop written
+        # `i < to.length` was detected, making the finding depend on an
+        # irrelevant syntactic detail. (#3138)
+        f = _write_sol(tmp_path, "Payer.sol", """
+            function pay(address[] calldata to) external payable {
+                for (uint256 i = 0; i < count(); i++) {
+                    payable(to[i]).transfer(msg.value);
+                }
+            }
+        """)
+        scan = _scan_file(f, "src/Payer.sol")
+        assert scan.evm_msg_value_in_loop
+        risks = build_evm_risks([scan])
+        assert any("msg.value" in r.pattern and "loop" in r.pattern for r in risks)
+
+    def test_while_header_with_a_call_is_still_a_loop(self, tmp_path):
+        # Same defect on the `while` spelling. (#3138)
+        f = _write_sol(tmp_path, "Drain.sol", """
+            function drain() external payable {
+                while (i < queue.length()) {
+                    _send(msg.value);
+                }
+            }
+        """)
+        assert _scan_file(f, "src/Drain.sol").evm_msg_value_in_loop
+
+    def test_msg_value_before_loop_is_still_not_a_risk(self, tmp_path):
+        # Widening the header must not turn the correct pre-loop check into a
+        # false positive. (#3138)
+        f = _write_sol(tmp_path, "Batch.sol", """
+            function batchMint(uint256 count) external payable {
+                require(msg.value >= price * count);
+                for (uint256 i = 0; i < items.length(); i++) {
+                    _mint(msg.sender, i);
+                }
+            }
+        """)
+        assert not _scan_file(f, "src/Batch.sol").evm_msg_value_in_loop
+
+
+class TestSensitiveParamPrefix3140:
+    def test_suffixed_swap_and_bid_names_are_matched(self, tmp_path):
+        # The alternation required the function name to end exactly at `bid`/
+        # `swap`, so the standard spellings every real DEX and auction uses
+        # (`swapExactTokensForTokens`, `placeBidFor`) never set
+        # info_has_sensitive_param and Q15.3 never flagged the most
+        # front-runnable functions in the protocol. (#3140)
+        f = _write_sol(tmp_path, "Router.sol", """
+            function swapExactTokensForTokens(uint256 amountIn, uint256 amountOutMin)
+                external returns (uint256) {}
+        """)
+        scan = _scan_file(f, "src/Router.sol")
+        assert scan.info_has_sensitive_param
+        risks = build_info_disclosure_risks([scan])
+        assert any("front-runnable" in r.pattern for r in risks)
+
+        g = _write_sol(tmp_path, "Auction.sol", """
+            function placeBidFor(uint256 auctionId, uint256 amount) external {}
+        """)
+        assert _scan_file(g, "src/Auction.sol").info_has_sensitive_param
+
+
+class TestMigrationEntryFunctions3142:
+    def test_comment_word_is_not_a_lifecycle_entry_function(self, tmp_path):
+        # The loose keyword regex matched the nouns/adjectives `migration`,
+        # `deprecated`, `shutdown` and every match was written to
+        # LifecycleState.entryFunctions, so a contract carrying only the NatSpec
+        # line `/// @notice deprecated, use V2` produced an
+        # Emergency/Migration state whose entry "function" was a comment word —
+        # a lifecycle state that does not exist, which Phase 2 review_planning
+        # then turned into a review-queue entry. (#3142)
+        f = _write_sol(tmp_path, "Old.sol", """
+            /// @notice deprecated, use V2
+            contract Old {
+                function totalSupply() external view returns (uint256) {}
+            }
+        """)
+        scan = _scan_file(f, "src/Old.sol")
+        assert scan.migration_funcs == []
+        states = build_lifecycle([scan])
+        assert not any("Migration" in s.state for s in states)
+
+    def test_declared_migration_functions_still_populate_entry_functions(self, tmp_path):
+        # Real migration/emergency declarations must still be captured. (#3142)
+        f = _write_sol(tmp_path, "Vault.sol", """
+            function migrateTo(address newVault) external onlyOwner {}
+            function emergencyWithdraw() external onlyOwner {}
+            function shutdown() external onlyOwner {}
+        """)
+        scan = _scan_file(f, "src/Vault.sol")
+        states = build_lifecycle([scan])
+        mig = [s for s in states if "Migration" in s.state]
+        assert mig
+        assert set(mig[0].entryFunctions) == {
+            "migrateTo", "emergencyWithdraw", "shutdown",
+        }
+        assert mig[0].files == ["src/Vault.sol"]
+
+
+class TestGuardianRoleConstants3144:
+    def test_openzeppelin_role_constants_are_a_guardian_dependency(self, tmp_path):
+        # The pattern was case-sensitive lowercase, but the dominant real
+        # spelling is the uppercase AccessControl role constant, so an OZ
+        # contract guarding pause() with `onlyRole(PAUSER_ROLE)` produced
+        # liveness_guardian=False and Q15 omitted the guardian-pauser
+        # LivenessDependency entirely — the availability dependency on the
+        # emergency responder went unrecorded. (#3144)
+        f = _write_sol(tmp_path, "Vault.sol", """
+            bytes32 public constant PAUSER_ROLE = keccak256("PAUSER_ROLE");
+            function pause() external onlyRole(PAUSER_ROLE) { _pause(); }
+        """)
+        scan = _scan_file(f, "src/Vault.sol")
+        assert scan.liveness_guardian
+        deps = build_liveness_deps([scan])
+        assert any(d.actor == "guardian-pauser" for d in deps)
+
+    def test_guardian_role_constant_is_matched(self, tmp_path):
+        # GUARDIAN_ROLE is the same spelling problem. (#3144)
+        f = _write_sol(tmp_path, "Gov.sol", """
+            bytes32 public constant GUARDIAN_ROLE = keccak256("GUARDIAN_ROLE");
+        """)
+        assert _scan_file(f, "src/Gov.sol").liveness_guardian
+
+
+class TestMulticallWordBoundary3146:
+    def test_multi_line_delegatecall_is_detected(self, tmp_path):
+        # The single trailing `\b` sat immediately after `(`, so the
+        # delegatecall/batch branches only matched when the next character was a
+        # word character; the standard multi-line proxy/batch idiom left
+        # has_multicall False and build_encoding_risks never emitted the
+        # msg.value-reuse-in-delegatecall-loop risk for a contract that does
+        # exactly that. (#3146)
+        f = _write_sol(tmp_path, "Proxy.sol", """
+            function forward(bytes calldata data) external {
+                (bool ok, bytes memory r) = impl.delegatecall(
+                    data
+                );
+            }
+        """)
+        scan = _scan_file(f, "src/Proxy.sol")
+        assert scan.has_multicall
+        assert any("multicall" in r.pattern for r in build_encoding_risks([scan]))
+
+    def test_space_after_paren_is_detected(self, tmp_path):
+        # `delegatecall( data)` failed the same way. (#3146)
+        f = _write_sol(tmp_path, "Proxy2.sol", """
+            impl.delegatecall( data);
+        """)
+        assert _scan_file(f, "src/Proxy2.sol").has_multicall
+
+    def test_plain_multicall_still_detected(self, tmp_path):
+        f = _write_sol(tmp_path, "Router.sol", """
+            function multicall(bytes[] calldata data) external {}
+        """)
+        assert _scan_file(f, "src/Router.sol").has_multicall
+
+
+class TestQuorumSnapshotGrouping3148:
+    def test_erc20_snapshot_without_governance_is_not_a_quorum(self, tmp_path):
+        # The ungrouped `|` split the whole pattern, so the bare `snapshot\\s*\\(`
+        # branch matched any snapshot() call: an OpenZeppelin ERC20Snapshot token
+        # with no governance whatsoever set gov_quorum_snapshot=True and
+        # build_governance_risks emitted "Quorum based on snapshot (less
+        # manipulable)" — a governance verdict about a contract that has no
+        # quorum. (#3148)
+        f = _write_sol(tmp_path, "Token.sol", """
+            function snapshot() external onlyOwner { _snapshot(); }
+        """)
+        scan = _scan_file(f, "src/Token.sol")
+        assert not scan.gov_quorum_snapshot
+        assert not any(
+            "snapshot" in r.pattern for r in build_governance_risks([scan])
+        )
+
+    def test_real_snapshot_quorum_still_detected(self, tmp_path):
+        # Both in-context spellings must keep firing. (#3148)
+        f = _write_sol(tmp_path, "Gov.sol", """
+            uint256 public quorum = snapshotTotalSupply;
+        """)
+        assert _scan_file(f, "src/Gov.sol").gov_quorum_snapshot
+        g = _write_sol(tmp_path, "Gov2.sol", """
+            uint256 quorum = token.snapshot(blockNumber) / 4;
+        """)
+        assert _scan_file(g, "src/Gov2.sol").gov_quorum_snapshot
+
+
+class TestNoReceiveNeedsEthEvidence3150:
+    def test_erc20_only_contract_is_not_an_error_handling_issue(self, tmp_path):
+        # external_calls counts `.transfer(`/`.send(` as well as low-level calls,
+        # so any contract calling `token.transfer(...)` without a receive() — the
+        # correct shape for an ERC-20-only vault that should not accept ETH — was
+        # listed under "contracts with external calls but no receive()", and the
+        # [:10] truncation then reported an arbitrary ten of them. (#3150)
+        f = _write_sol(tmp_path, "TokenVault.sol", """
+            function withdraw(address to, uint256 amt) external {
+                token.transfer(to, amt);
+            }
+        """)
+        scan = _scan_file(f, "src/TokenVault.sol")
+        assert scan.external_calls > 0
+        assert not scan.handles_eth
+        patterns = [i.pattern for i in build_error_handling([scan])]
+        assert not any("no receive()" in p for p in patterns)
+
+    def test_eth_handling_contract_without_receive_is_still_flagged(self, tmp_path):
+        # A contract that genuinely deals in ETH and declares no receive() keeps
+        # the issue — the gate withholds the guess, it does not disable the
+        # check. (#3150)
+        f = _write_sol(tmp_path, "EthVault.sol", """
+            function payout(address payable to) external payable {
+                to.transfer(msg.value);
+            }
+        """)
+        scan = _scan_file(f, "src/EthVault.sol")
+        assert scan.handles_eth
+        patterns = [i.pattern for i in build_error_handling([scan])]
+        assert any("no receive()" in p for p in patterns)
+
+
+class TestFunctionalCoreSplit3243:
+    def test_solidity_rules_run_on_text_without_touching_the_filesystem(self):
+        # The Q5/Q13-Q18/Q20 rules used to sit behind `path.read_text()`, so a
+        # detector could only be exercised by writing a .sol file to tmp_path —
+        # which is how a dead pattern can survive review unnoticed. The pure
+        # `scan_text` core takes source text directly. (#3243)
+        scan = scan_text(
+            """
+            function requestWithdraw(uint256 amount) external {}
+            function claimWithdrawal(uint256 id) external {}
+            uint256 public quorum = totalSupply();
+            """,
+            "src/Vault.sol",
+        )
+        assert scan.path == "src/Vault.sol"
+        assert len(scan.async_withdrawal) >= 1
+        assert scan.gov_quorum_totalsupply
+        assert scan.line_count > 1
+
+    def test_rust_rules_run_on_text_without_touching_the_filesystem(self):
+        # Same split for the Soroban scanner: the Rust rules (including the
+        # #[cfg(test)] stripping) are reachable from a string. (#3243)
+        scan = scan_rs_text(
+            """
+            pub fn set_paused(e: Env, p: bool) {}
+            #[cfg(test)]
+            mod test { fn helper() { env.invoke_contract(&id, &sym, args); } }
+            """,
+            "src/lib.rs",
+        )
+        assert scan.path == "src/lib.rs"
+        assert scan.has_pause
+        # The invoke sits inside the stripped test module, so it is not counted.
+        assert scan.external_calls == 0
+
+    def test_pure_core_matches_the_file_shell(self, tmp_path):
+        # The shell must be a pure read-and-delegate: scanning a file and
+        # scanning its text produce the same _FileScan apart from nothing. (#3243)
+        source = """
+            function lzReceive(uint16 srcChainId, bytes calldata payload) external {}
+            function claimWithdrawal(uint256 id) external {}
+        """
+        f = _write_sol(tmp_path, "Bridge.sol", source)
+        assert _scan_file(f, "src/Bridge.sol") == scan_text(source, "src/Bridge.sol")
+
+    def test_unreadable_file_still_degrades_to_an_empty_scan(self, tmp_path):
+        # Graceful degradation survives the split: a file that cannot be read
+        # contributes an empty scan rather than raising out of the phase. (#3243)
+        missing = tmp_path / "src" / "Gone.sol"
+        scan = _scan_file(missing, "src/Gone.sol")
+        assert scan == _FileScan(path="src/Gone.sol")
+        assert scan.line_count == 0
+
+
+class TestFileScanMutableBuilderMarker3240:
+    def test_filescan_is_marked_as_a_mutable_builder(self):
+        # _FileScan is assembled field-by-field across ~120 assignments, so it
+        # is a builder and not a frozen value object — AGENTS.md (#2046)
+        # requires the `# mutable builder:` marker so a reader can tell the
+        # mutability was a decision rather than an oversight. (#3240)
+        import inspect
+
+        from audit_core.phases.p1_fingerprinting import fingerprinting_questions as fq
+
+        src = inspect.getsource(fq)
+        head = src.split("class _FileScan:")[0]
+        decl = head.rsplit("@dataclass", 1)[0]
+        assert "# mutable builder:" in decl.rsplit("\n\n", 1)[-1]
+        # It must stay mutable — freezing it would break the accumulator.
+        assert not fq._FileScan.__dataclass_params__.frozen

@@ -1,68 +1,11 @@
 {
-  "callGraphs": [
-    {
-      "tool": "",
-      "scope": "",
-      "format": "",
-      "path": ""
-    }
-  ],
-  "inheritanceGraphs": [
-    {
-      "tool": "",
-      "scope": "",
-      "format": "",
-      "path": ""
-    }
-  ],
-  "sequenceDiagrams": [
-    {
-      "tool": "",
-      "scope": "",
-      "format": "",
-      "path": ""
-    }
-  ],
-  "flattenedFiles": [
-    {
-      "tool": "",
-      "scope": "",
-      "format": "",
-      "path": ""
-    }
-  ],
-  "storageMaps": [
-    {
-      "tool": "",
-      "contract": "",
-      "format": "",
-      "path": "",
-      "upgradeBaseline": false
-    }
-  ],
-  "cfgs": [
-    {
-      "tool": "",
-      "address": "",
-      "format": "",
-      "path": ""
-    }
-  ],
-  "dfgs": [
-    {
-      "tool": "",
-      "address": "",
-      "format": "",
-      "path": ""
-    }
-  ],
-  "decompilations": [
-    {
-      "tool": "",
-      "address": "",
-      "format": "",
-      "path": ""
-    }
-  ],
+  "callGraphs": [],
+  "inheritanceGraphs": [],
+  "sequenceDiagrams": [],
+  "flattenedFiles": [],
+  "storageMaps": [],
+  "cfgs": [],
+  "dfgs": [],
+  "decompilations": [],
   "notes": ""
 }

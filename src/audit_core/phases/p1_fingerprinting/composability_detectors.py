@@ -1,7 +1,7 @@
 """
 Composability Bug Detectors — standalone entry points.
 
-Exposes three focused composability analyses that also run as part of
+Exposes five focused composability analyses that also run as part of
 the broader value-flow scan (Phase 1.2.3) and graph analysis (Phase 1.7.5).
 These standalone variants produce dedicated JSON artifacts and can be
 invoked independently for quick composability-focused reviews.
@@ -9,14 +9,24 @@ invoked independently for quick composability-focused reviews.
   1. return-value-assumptions  → composability-assumptions.json
   2. token-compatibility       → token-compatibility.json
   3. read-only-reentrancy      → read-only-reentrancy.json
+  4. permit2                   → permit2-usage.json
+  5. composability (aggregate) → composability.json
+
+The list stopped at 3 while five entry points existed, so a reader looking
+for the Permit2 scan or the aggregate concluded this module did not own
+them. Note also where the reentrancy-lock-scope analysis lands: only the
+aggregate emits it, into ``composability.json``'s ``reentrancyLockScope``.
+``read-only-reentrancy.json`` carries the view-function surface map alone.
+(#3224)
 """
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Sequence
 from dataclasses import asdict
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from audit_core.models import (
     Permit2Entry,
@@ -28,9 +38,87 @@ from audit_core.runner import log
 
 PHASE = "1.2.6"
 
+# Artifact arrays are capped so a huge target cannot produce a multi-megabyte
+# JSON. The summary counters are computed over the FULL set, so the cap used to
+# be invisible: a consumer could not tell "200 findings" from "200 of 900".
+# Every summary now carries ``returned``/``truncated``, the convention the
+# sibling integration scan established. (#3033)
+_ENTRY_CAP = 200
+
 
 def _log(msg: str) -> None:
     log(PHASE, msg)
+
+
+# ---------------------------------------------------------------------------
+# Scope handling — shared by every entry point
+# ---------------------------------------------------------------------------
+
+
+def _scope_paths(scope: object, key: str) -> list[str]:
+    """Return the string scope paths declared under ``key``.
+
+    ``scope`` is user-supplied (``_load_json`` will happily pick up the target
+    repo's own ``scope.json``), so the value can be a JSON ``null``, a bare
+    string, or a list of objects. The entry points used to iterate it
+    unconditionally: ``null`` raised ``TypeError: 'NoneType' object is not
+    iterable`` and aborted the phase, a dict entry raised inside
+    ``str.startswith``, and a bare ``"src/"`` degraded to per-character prefix
+    matching so every path starting with ``s``/``r``/``c`` counted as in-scope.
+    A malformed value now degrades to "no constraint" — over-inclusive, but it
+    never silently drops findings or kills the run. (#2765)
+    """
+    if not isinstance(scope, dict):
+        return []
+    raw = scope.get(key)
+    if not isinstance(raw, list):
+        return []
+    return [s for s in raw if isinstance(s, str) and s]
+
+
+def _path_in_scope(
+    rel: str, in_scope: list[str], out_scope: list[str],
+) -> bool:
+    """Path-prefix in/out-of-scope test shared by all the sub-scans."""
+    if in_scope and not any(rel.startswith(s) for s in in_scope):
+        return False
+    return not any(rel.startswith(s) for s in out_scope)
+
+
+def _collect_scoped_sources(repo: Path, scope: dict) -> list[tuple[str, str]]:
+    """Collect ``(rel_path, text)`` for every in-scope source file — once.
+
+    The aggregate used to hand each sub-scan the repo and let every one of them
+    re-walk the tree and re-read every file, so a single logical pass cost seven
+    ``rglob`` walks and seven ``read_text`` calls per file. Collecting here lets
+    the source-level sub-scans share one walk and one read. (#3038)
+    """
+    from audit_core.phases.p1_fingerprinting.value_flow_scan import (
+        _collect_source_files,
+    )
+
+    in_scope = _scope_paths(scope, "inScope")
+    out_scope = _scope_paths(scope, "outOfScope")
+
+    sources: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for f in _collect_source_files(repo):
+        rel = str(f.relative_to(repo))
+        if not _path_in_scope(rel, in_scope, out_scope):
+            continue
+        # Guard the one thing the old per-entry dedup keys were protecting
+        # against — the same file being scanned twice — at the file level, so
+        # the scanners' genuinely distinct findings within one file survive.
+        # (#3030, #2771)
+        if rel in seen:
+            continue
+        seen.add(rel)
+        try:
+            text = f.read_text(errors="replace")
+        except OSError:
+            continue
+        sources.append((rel, text))
+    return sources
 
 
 # ---------------------------------------------------------------------------
@@ -43,6 +131,7 @@ def run_return_value_assumptions(
     scope: dict,
     *,
     output_dir: Path | None = None,
+    sources: list[tuple[str, str]] | None = None,
 ) -> dict:
     """Scan for external-call return-value handling issues.
 
@@ -52,51 +141,40 @@ def run_return_value_assumptions(
 
     ``output_dir`` is accepted for signature parity with the CLI/MCP wrapper
     (which owns artifact writing); this in-memory scan writes nothing and so
-    ignores it.
+    ignores it. ``sources`` lets the aggregate pass in already-collected
+    ``(rel_path, text)`` pairs instead of re-walking the repo. (#3038)
     """
     from audit_core.phases.p1_fingerprinting.value_flow_scan import (
-        _collect_source_files,
         _scan_return_value_assumptions,
     )
 
     _log("starting return-value assumption analysis")
 
-    source_files = _collect_source_files(repo)
-    in_scope: list[str] = scope.get("inScope", [])
-    out_scope: list[str] = scope.get("outOfScope", [])
+    if sources is None:
+        sources = _collect_scoped_sources(repo, scope)
 
-    all_findings: list[ReturnValueAssumption] = []
-    for f in source_files:
-        rel = str(f.relative_to(repo))
-        if in_scope and not any(rel.startswith(s) for s in in_scope):
-            continue
-        if any(rel.startswith(s) for s in out_scope):
-            continue
-        try:
-            text = f.read_text(errors="replace")
-        except OSError:
-            continue
-        all_findings.extend(_scan_return_value_assumptions(text, rel))
+    # No per-entry dedup: the scanner emits one finding per external call, so
+    # ``token.transfer(a, x); token.transfer(b, y);`` on one line is two
+    # findings. Keying on (file, line) discarded the second from both the array
+    # and ``summary.total`` — an unchecked transfer reported as absent. Files
+    # are collected exactly once, so cross-file duplicates cannot arise. (#3030)
+    findings: list[ReturnValueAssumption] = []
+    for rel, text in sources:
+        findings.extend(_scan_return_value_assumptions(text, rel))
 
-    # Deduplicate by (file, line)
-    seen: set[tuple[str, int]] = set()
-    unique: list[ReturnValueAssumption] = []
-    for a in all_findings:
-        key = (a.file, a.line)
-        if key not in seen:
-            seen.add(key)
-            unique.append(a)
+    _log(f"found {len(findings)} return-value assumption issues")
 
-    _log(f"found {len(unique)} return-value assumption issues")
-
+    emitted = findings[:_ENTRY_CAP]
     data = {
-        "returnValueAssumptions": [asdict(a) for a in unique[:200]],
+        "returnValueAssumptions": [asdict(a) for a in emitted],
         "summary": {
-            "total": len(unique),
-            "high": sum(1 for a in unique if a.risk == "high"),
-            "medium": sum(1 for a in unique if a.risk == "medium"),
-            "low": sum(1 for a in unique if a.risk == "low"),
-            "byHandling": _count_by(unique, "returnHandling"),
+            "total": len(findings),
+            "high": sum(1 for a in findings if a.risk == "high"),
+            "medium": sum(1 for a in findings if a.risk == "medium"),
+            "low": sum(1 for a in findings if a.risk == "low"),
+            "returned": len(emitted),
+            "truncated": len(findings) > _ENTRY_CAP,
+            "byHandling": _count_by(findings, "returnHandling"),
         },
     }
     return data
@@ -112,6 +190,7 @@ def run_token_compatibility_matrix(
     scope: dict,
     *,
     output_dir: Path | None = None,
+    sources: list[tuple[str, str]] | None = None,
 ) -> dict:
     """Check each value-moving function against 7 token weird-behaviour classes.
 
@@ -121,42 +200,29 @@ def run_token_compatibility_matrix(
 
     ``output_dir`` is accepted for signature parity with the CLI/MCP wrapper
     (which owns artifact writing); this in-memory scan writes nothing and so
-    ignores it.
+    ignores it. ``sources`` lets the aggregate pass in already-collected
+    ``(rel_path, text)`` pairs instead of re-walking the repo. (#3038)
     """
     from audit_core.phases.p1_fingerprinting.value_flow_scan import (
-        _collect_source_files,
         _scan_token_compatibility,
     )
 
     _log("starting token compatibility matrix analysis")
 
-    source_files = _collect_source_files(repo)
-    in_scope: list[str] = scope.get("inScope", [])
-    out_scope: list[str] = scope.get("outOfScope", [])
+    if sources is None:
+        sources = _collect_scoped_sources(repo, scope)
 
-    all_entries: list[TokenCompatibilityEntry] = []
-    for f in source_files:
-        rel = str(f.relative_to(repo))
-        if in_scope and not any(rel.startswith(s) for s in in_scope):
-            continue
-        if any(rel.startswith(s) for s in out_scope):
-            continue
-        try:
-            text = f.read_text(errors="replace")
-        except OSError:
-            continue
-        all_entries.extend(_scan_token_compatibility(text, rel))
+    # No dedup on (file, function): Solidity overloads share a name, so the key
+    # collapsed the ERC-4626 ``withdraw(uint256)`` / ``withdraw(uint256,address,
+    # address)`` pair to whichever came first — an unsafe raw-``transfer``
+    # overload was dropped from the matrix and from ``unsafeCounts``, reporting
+    # it as token-safe. Files are collected exactly once, so the key was only
+    # ever guarding against a repeated file scan. (#2771)
+    entries: list[TokenCompatibilityEntry] = []
+    for rel, text in sources:
+        entries.extend(_scan_token_compatibility(text, rel))
 
-    # Deduplicate by (file, function)
-    seen: set[tuple[str, str]] = set()
-    unique: list[TokenCompatibilityEntry] = []
-    for e in all_entries:
-        key = (e.file, e.function)
-        if key not in seen:
-            seen.add(key)
-            unique.append(e)
-
-    _log(f"analysed {len(unique)} value-moving functions")
+    _log(f"analysed {len(entries)} value-moving functions")
 
     checks = [
         "feeOnTransfer", "rebasing", "erc777Callback",
@@ -165,18 +231,21 @@ def run_token_compatibility_matrix(
     unsafe_counts: dict[str, int] = {}
     for check in checks:
         unsafe_counts[check] = sum(
-            1 for e in unique if not getattr(e, check).safe
+            1 for e in entries if not getattr(e, check).safe
         )
 
+    emitted = entries[:_ENTRY_CAP]
     data = {
-        "tokenCompatibilityMatrix": [asdict(e) for e in unique[:200]],
+        "tokenCompatibilityMatrix": [asdict(e) for e in emitted],
         "summary": {
-            "functionsAnalysed": len(unique),
+            "functionsAnalysed": len(entries),
             "unsafeCounts": unsafe_counts,
             "fullyCompatible": sum(
-                1 for e in unique
+                1 for e in entries
                 if all(getattr(e, c).safe for c in checks)
             ),
+            "returned": len(emitted),
+            "truncated": len(entries) > _ENTRY_CAP,
         },
     }
     return data
@@ -212,8 +281,8 @@ def run_read_only_reentrancy_scan(
     findings: list[ReadOnlyReentrancyEntry] = _scan_read_only_reentrancy(repo)
 
     # Scope filter — only keep findings in-scope
-    in_scope: list[str] = scope.get("inScope", [])
-    out_scope: list[str] = scope.get("outOfScope", [])
+    in_scope = _scope_paths(scope, "inScope")
+    out_scope = _scope_paths(scope, "outOfScope")
     if in_scope or out_scope:
         filtered: list[ReadOnlyReentrancyEntry] = []
         for entry in findings:
@@ -222,15 +291,24 @@ def run_read_only_reentrancy_scan(
             src = entry.sourceFile
 
             def _covers(s: str, src: str = src, contract: str = contract) -> bool:
-                # Prefer a file-path prefix match on the source file — the same
-                # test the sibling detectors use — so a directory-style scope
-                # ("src/") or a same-file base contract is handled correctly. A
-                # bare contract-name scope entry ("Vault") still matches by name.
-                # ``src``/``contract`` are bound as defaults so the closure
-                # captures each iteration's value (not the last), per flake8-B023.
-                if src and src.startswith(s):
-                    return True
-                return contract == s or contract in s
+                # A scope entry that names a PATH is decided on the path alone.
+                # The old fallback (``contract in s``) matched the contract NAME
+                # as a substring of any scope path, so the everyday declaration
+                # ``outOfScope: ["test/mocks/MockPool.sol"]`` excluded every
+                # finding for the in-scope contract ``Pool``, and symmetrically
+                # ``inScope: ["src/Pool.sol"]`` kept findings from
+                # ``periphery/Pool.sol`` — a file the scope never included. A
+                # *bare* contract-name entry ("Vault") still matches, but only
+                # by exact name, never as a substring. ``src``/``contract`` are
+                # bound as defaults so the closure captures each iteration's
+                # value (not the last), per flake8-B023. (#2651, #944)
+                if _looks_like_path(s):
+                    if src:
+                        return src.startswith(s)
+                    # No sourceFile to test against: fall back to the entry's
+                    # file stem, an exact name match rather than a substring.
+                    return PurePosixPath(s).stem == contract
+                return contract == s
 
             # Inclusion filter: with a narrowed inScope, drop findings not
             # covered by any inScope entry. Previously matched the contract NAME
@@ -245,15 +323,23 @@ def run_read_only_reentrancy_scan(
 
     _log(f"found {len(findings)} read-only reentrancy surfaces")
 
+    emitted = findings[:_ENTRY_CAP]
     data = {
-        "readOnlyReentrancy": [asdict(e) for e in findings[:200]],
+        "readOnlyReentrancy": [asdict(e) for e in emitted],
         "summary": {
             "total": len(findings),
             "critical": sum(1 for e in findings if e.risk == "critical"),
             "high": sum(1 for e in findings if e.risk == "high"),
             "medium": sum(1 for e in findings if e.risk == "medium"),
-            "viewFunctions": list({e.viewFunction for e in findings}),
-            "mutatingFunctions": list(
+            "returned": len(emitted),
+            "truncated": len(findings) > _ENTRY_CAP,
+            # ``sorted`` — these were ``list(set)``, whose order follows the
+            # per-process string hash seed, so two runs over an unchanged repo
+            # emitted different JSON and every artifact diff (re-audit delta,
+            # committed audit-output, golden tests) showed a spurious change.
+            # (#3036)
+            "viewFunctions": sorted({e.viewFunction for e in findings}),
+            "mutatingFunctions": sorted(
                 {e.dirtyDuring.mutatingFunction for e in findings}
             ),
         },
@@ -271,6 +357,7 @@ def run_permit2_scan(
     scope: dict,
     *,
     output_dir: Path | None = None,
+    sources: list[tuple[str, str]] | None = None,
 ) -> dict:
     """Scan for Permit2 allowance-transfer / signature-transfer usage.
 
@@ -280,50 +367,42 @@ def run_permit2_scan(
 
     ``output_dir`` is accepted for signature parity with the CLI/MCP wrapper
     (which owns artifact writing); this in-memory scan writes nothing and so
-    ignores it.
+    ignores it. ``sources`` lets the aggregate pass in already-collected
+    ``(rel_path, text)`` pairs instead of re-walking the repo. (#3038)
     """
     from audit_core.phases.p1_fingerprinting.value_flow_scan import (
-        _collect_source_files,
         _scan_permit2_usage,
     )
 
     _log("starting Permit2 usage scan")
 
-    source_files = _collect_source_files(repo)
-    in_scope: list[str] = scope.get("inScope", [])
-    out_scope: list[str] = scope.get("outOfScope", [])
+    if sources is None:
+        sources = _collect_scoped_sources(repo, scope)
 
-    all_entries: list[Permit2Entry] = []
-    for f in source_files:
-        rel = str(f.relative_to(repo))
-        if in_scope and not any(rel.startswith(s) for s in in_scope):
-            continue
-        if any(rel.startswith(s) for s in out_scope):
-            continue
-        try:
-            text = f.read_text(errors="replace")
-        except OSError:
-            continue
-        all_entries.extend(_scan_permit2_usage(text, rel))
+    # No dedup on (file, line, kind): two ``permit2.approve(...)`` calls of the
+    # same kind on one source line are two distinct approvals, and the key
+    # collapsed them. Files are collected exactly once. (#3030)
+    entries: list[Permit2Entry] = []
+    for rel, text in sources:
+        entries.extend(_scan_permit2_usage(text, rel))
 
-    seen: set[tuple[str, int, str]] = set()
-    unique: list[Permit2Entry] = []
-    for e in all_entries:
-        key = (e.file, e.line, e.kind)
-        if key not in seen:
-            seen.add(key)
-            unique.append(e)
+    _log(f"found {len(entries)} Permit2 usage sites")
 
-    _log(f"found {len(unique)} Permit2 usage sites")
-
+    emitted = entries[:_ENTRY_CAP]
     data = {
-        "permit2Usage": [asdict(e) for e in unique[:200]],
+        "permit2Usage": [asdict(e) for e in emitted],
         "summary": {
-            "total": len(unique),
-            "high": sum(1 for e in unique if e.risk == "high"),
-            "medium": sum(1 for e in unique if e.risk == "medium"),
-            "low": sum(1 for e in unique if e.risk == "low"),
-            "byKind": _count_by(unique, "kind"),
+            "total": len(entries),
+            # ``critical`` is a documented Permit2Entry risk level; counting it
+            # keeps the aggregate severity roll-up sound instead of silently
+            # dropping a critical entry. (#3042)
+            "critical": sum(1 for e in entries if e.risk == "critical"),
+            "high": sum(1 for e in entries if e.risk == "high"),
+            "medium": sum(1 for e in entries if e.risk == "medium"),
+            "low": sum(1 for e in entries if e.risk == "low"),
+            "returned": len(emitted),
+            "truncated": len(entries) > _ENTRY_CAP,
+            "byKind": _count_by(entries, "kind"),
         },
     }
     return data
@@ -340,17 +419,23 @@ def run_composability_scan(
     *,
     output_dir: Path | None = None,
     fingerprint: dict | None = None,
+    value_flow: dict | None = None,
+    attack_surface: dict | None = None,
 ) -> dict:
     """Run all composability detectors and return a consolidated artifact.
 
     Aggregates the source-level composability passes (return-value assumptions,
     token-compatibility matrix, read-only reentrancy, Permit2 usage, integration
-    version packs), the ERC-compliance diff, and reentrancy-lock-scope into one
-    ``composability.json``-shaped dict with a rolled-up summary.
+    version packs), the ERC-compliance diff, reentrancy-lock-scope, and the
+    cross-artifact ``correlations`` section into one ``composability.json``-shaped
+    dict with a rolled-up summary.
 
     ``output_dir`` is accepted for signature parity with the CLI/MCP wrapper
     (which owns artifact writing) and forwarded to the sub-scans; none of them
-    write here, so it is effectively unused.
+    write here. It is also where the sibling Phase-1 artifacts the correlation
+    helpers consume are looked up — ``value-flow.json`` (custody) and
+    ``attack-surface.json`` (dependencies); pass ``value_flow`` /
+    ``attack_surface`` to supply them directly instead. (#3224)
     """
     from audit_core.phases.p1_fingerprinting.integration_version_packs import (
         run_integration_packs_scan,
@@ -364,24 +449,74 @@ def run_composability_scan(
 
     _log("running aggregate composability scan")
 
-    rva = run_return_value_assumptions(repo, scope, output_dir=output_dir)
-    tcm = run_token_compatibility_matrix(repo, scope, output_dir=output_dir)
+    # One walk + one read for the three source-level sub-scans that live here,
+    # instead of one each. (#3038)
+    sources = _collect_scoped_sources(repo, scope)
+
+    rva = run_return_value_assumptions(
+        repo, scope, output_dir=output_dir, sources=sources,
+    )
+    tcm = run_token_compatibility_matrix(
+        repo, scope, output_dir=output_dir, sources=sources,
+    )
     ror = run_read_only_reentrancy_scan(repo, scope, output_dir=output_dir)
-    permit2 = run_permit2_scan(repo, scope, output_dir=output_dir)
+    permit2 = run_permit2_scan(
+        repo, scope, output_dir=output_dir, sources=sources,
+    )
     integrations = run_integration_packs_scan(repo, scope, output_dir=output_dir)
-    erc_diff = [asdict(d) for d in scan_erc_compliance_diff(repo, fingerprint or {})]
+    # ``scan_erc_compliance_diff`` takes no scope and walks every .sol in the
+    # repo, so this section used to hand the auditor findings from files the
+    # engagement explicitly excluded while every other section of the same
+    # artifact honoured the scope. Filter on the diff's ``contract`` (a
+    # repo-relative path) with the same prefix test the sub-scans use. (#2775)
+    in_scope = _scope_paths(scope, "inScope")
+    out_scope = _scope_paths(scope, "outOfScope")
+    erc_diff = [
+        asdict(d)
+        for d in scan_erc_compliance_diff(repo, fingerprint or {})
+        if _path_in_scope(d.contract, in_scope, out_scope)
+    ]
     lock_scope = asdict(scan_reentrancy_lock_scope(repo, scope))
+
+    # The three correlation helpers below this function were reachable from
+    # nothing but their own tests, so the custody / risky-dependency
+    # cross-reference they perform — the only place in the phase where a
+    # composability finding is tied back to "this file actually holds funds"
+    # or "this view reads a Curve/Balancer slot" — never reached an artifact.
+    # Fold them into the aggregate. (#3224)
+    if value_flow is None:
+        value_flow = _load_upstream(output_dir, "value-flow.json")
+    if attack_surface is None:
+        attack_surface = _load_upstream(output_dir, "attack-surface.json")
+    correlations = _correlate(rva, tcm, ror, value_flow, attack_surface)
 
     def _sev(entries: list[dict], field: str, *vals: str) -> int:
         return sum(1 for e in entries if e.get(field) in vals)
 
     erc_high = _sev(erc_diff, "risk", "critical", "high")
-    critical = (
+    # Roll up by severity LEVEL, the same way for every detector. The old
+    # ``critical`` sum added Permit2's *high* entries to everyone else's
+    # *critical* ones and never looked at return-value or read-only-reentrancy
+    # ``high`` at all, so a repo with 5 unchecked-transfer highs and 3
+    # read-only-reentrancy highs reported "0" while a single Permit2 high
+    # elsewhere reported "1". Token compatibility carries no severity and is
+    # deliberately absent from both counters. (#3042)
+    critical_count = (
         ror["summary"].get("critical", 0)
-        + permit2["summary"].get("high", 0)
+        + permit2["summary"].get("critical", 0)
         + integrations["summary"].get("critical", 0)
         + _sev(erc_diff, "risk", "critical")
     )
+    high_count = (
+        rva["summary"].get("high", 0)
+        + ror["summary"].get("high", 0)
+        + permit2["summary"].get("high", 0)
+        + integrations["summary"].get("high", 0)
+        + _sev(erc_diff, "risk", "high")
+    )
+    # ``highestSeverityCount`` means what its name says: how many findings sit
+    # at the highest severity level actually present.
+    highest = critical_count or high_count
 
     return {
         "returnValueAssumptions": rva,
@@ -391,6 +526,7 @@ def run_composability_scan(
         "integrationHazards": integrations,
         "ercComplianceDiff": erc_diff,
         "reentrancyLockScope": lock_scope,
+        "correlations": correlations,
         "summary": {
             "returnValueAssumptions": rva["summary"].get("total", 0),
             # Only functions with ≥1 unsafe check are gaps; a fully
@@ -407,7 +543,26 @@ def run_composability_scan(
             "integrationHazards": integrations["summary"].get("total", 0),
             "ercComplianceIssues": len(erc_diff),
             "ercComplianceHighOrCritical": erc_high,
-            "highestSeverityCount": critical,
+            "criticalCount": critical_count,
+            "highCount": high_count,
+            "highestSeverityCount": highest,
+            # Correlation counts. These re-project findings the counters above
+            # already cover, so they deliberately do NOT feed criticalCount /
+            # highCount — that would count the same finding twice. (#3224)
+            "manipulationSensitiveArithmetic": len(
+                correlations["manipulationSensitiveArithmetic"]
+            ),
+            "custodyConfirmedArithmetic": sum(
+                1 for e in correlations["manipulationSensitiveArithmetic"]
+                if e["custodyConfirmed"]
+            ),
+            "dangerousTokenProperties": len(
+                correlations["dangerousTokenProperties"]
+            ),
+            "readOnlyReentrancyExposed": sum(
+                1 for e in correlations["readOnlyReentrancyExposure"]
+                if e["hasExternalDepMatch"]
+            ),
         },
     }
 
@@ -415,6 +570,83 @@ def run_composability_scan(
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+def _load_upstream(output_dir: Path | None, name: str) -> dict | None:
+    """Best-effort read of a sibling Phase-1 artifact the correlations need.
+
+    Returns ``None`` — not ``{}`` — when the artifact is absent, unreadable or
+    malformed, so the caller can tell "we have no custody/dependency data" from
+    "the data says nothing". A missing upstream artifact degrades the
+    correlation section; it never raises. The wrappers pass the
+    ``p1_fingerprinting`` directory itself, but the audit-output root is
+    accepted too so a caller does not have to know which. (#3224)
+    """
+    if output_dir is None:
+        return None
+    for path in (output_dir / name, output_dir / "p1_fingerprinting" / name):
+        if not path.is_file():
+            continue
+        try:
+            data = json.loads(path.read_text(errors="replace"))
+        except (OSError, ValueError):
+            return None
+        return data if isinstance(data, dict) else None
+    return None
+
+
+def _correlate(
+    rva: dict,
+    tcm: dict,
+    ror: dict,
+    value_flow: dict | None,
+    attack_surface: dict | None,
+) -> dict:
+    """Cross-reference the sub-scan results against the sibling p1 artifacts.
+
+    Custody is an *annotation* on findings that stand on their own (risky
+    return handling, a dangerous token property), so those two lists are
+    emitted either way and ``inputs.valueFlow`` records whether the
+    ``custodyConfirmed`` / ``inCustody`` flags mean anything — without
+    ``value-flow.json`` every flag is false, which must not be read as "no file
+    holds funds".
+
+    The read-only-reentrancy exposure list is different: its entire content
+    beyond the surface map is the risky-dependency cross-reference, and with no
+    ``attack-surface.json`` every view scores a uniform "medium" — a fabricated
+    ranking that reads as a clean assessment. Withhold it with a reason instead
+    of guessing. (#3224)
+    """
+    custody_ok = isinstance(value_flow, dict)
+    deps_ok = isinstance(attack_surface, dict)
+
+    notes: list[str] = []
+    if not custody_ok:
+        notes.append(
+            "value-flow.json unavailable: custodyConfirmed/inCustody are "
+            "undetermined, not 'this file holds no funds'"
+        )
+    if not deps_ok:
+        notes.append(
+            "attack-surface.json unavailable: read-only-reentrancy exposure "
+            "scoring withheld rather than scored against zero dependencies"
+        )
+
+    return {
+        "manipulationSensitiveArithmetic": find_manipulation_sensitive_arithmetic(
+            rva, value_flow or {},
+        ),
+        "dangerousTokenProperties": find_token_compatibility_gaps(
+            tcm, value_flow or {},
+        ),
+        "readOnlyReentrancyExposure": (
+            score_ro_reentrancy_exposure(ror, attack_surface or {})
+            if deps_ok else []
+        ),
+        "inputs": {"valueFlow": custody_ok, "attackSurface": deps_ok},
+        "degraded": bool(notes),
+        "notes": notes,
+    }
 
 
 def _count_by(
@@ -425,6 +657,60 @@ def _count_by(
         val = getattr(item, attr, "")
         counts[val] = counts.get(val, 0) + 1
     return counts
+
+
+def _looks_like_path(entry: str) -> bool:
+    """True when a scope entry names a file/directory rather than a contract.
+
+    ``src/``, ``test/mocks/MockPool.sol`` and ``Pool.sol`` are paths; ``Vault``
+    is a bare contract name. (#2651)
+    """
+    return "/" in entry or "\\" in entry or entry.endswith(".sol")
+
+
+def _custody_paths(value_flow: dict) -> list[str]:
+    """Repo-relative paths that hold value, per the value-flow scan.
+
+    ``valueCustody.direct`` entries are *annotated*: ``_build_value_custody``
+    appends bridge-custody files as ``"<path> (bridge custody: <signals>)"``
+    (and the sibling lists use ``"<path> → <protocols>"`` / ``"<path>: <vars>"``),
+    so a raw comparison never matched a bridge/lock-unlock contract — the very
+    files whose whole purpose is custody were reported as not holding funds.
+    Strip the annotation and drop empty entries. (#3045)
+    """
+    if not isinstance(value_flow, dict):
+        return []
+    custody = value_flow.get("valueCustody") or {}
+    if not isinstance(custody, dict):
+        return []
+    raw = custody.get("direct") or []
+    if not isinstance(raw, list):
+        return []
+    paths: list[str] = []
+    for entry in raw:
+        if not isinstance(entry, str):
+            continue
+        path = entry.split(" (")[0].split(" → ")[0].split(": ")[0].strip()
+        if path:
+            paths.append(path)
+    return paths
+
+
+def _same_file(a: str, b: str) -> bool:
+    """True when two repo-relative paths denote the same file.
+
+    Compares whole path components: ``src/Vault.sol`` matches ``Vault.sol`` but
+    not ``src/MyVault.sol``, which a bare ``endswith`` did match. An empty
+    string never matches — ``f.endswith("")`` is true for every path, so a
+    single empty custody entry used to mark every finding custody-confirmed.
+    (#3045)
+    """
+    if not a or not b:
+        return False
+    pa = PurePosixPath(a.replace("\\", "/")).parts
+    pb = PurePosixPath(b.replace("\\", "/")).parts
+    n = min(len(pa), len(pb))
+    return bool(n) and pa[-n:] == pb[-n:]
 
 
 # ---------------------------------------------------------------------------
@@ -457,15 +743,13 @@ def find_manipulation_sensitive_arithmetic(
     assumptions = composability.get("returnValueAssumptions", [])
     if not isinstance(assumptions, list):
         assumptions = []
-    custody_files: set[str] = set(
-        value_flow.get("valueCustody", {}).get("direct", [])
-    )
+    custody_files = _custody_paths(value_flow)
 
     filtered: list[dict] = []
     for entry in assumptions:
         if entry.get("returnHandling") in _SENSITIVE and entry.get("risk") in _RISKY:
             f = entry.get("file", "")
-            in_custody = any(f.endswith(c) or c.endswith(f) for c in custody_files)
+            in_custody = any(_same_file(f, c) for c in custody_files)
             filtered.append({
                 "file": f,
                 "line": entry.get("line", 0),
@@ -508,9 +792,9 @@ def find_token_compatibility_gaps(
     matrix = token_compat.get("tokenCompatibilityMatrix", [])
     if not isinstance(matrix, list):
         matrix = []
-    custody_files: set[str] = set(
-        value_flow.get("valueCustody", {}).get("direct", [])
-    )
+    # Annotation-stripped, component-wise custody match — see _custody_paths /
+    # _same_file for what the raw `endswith` comparison got wrong. (#3045)
+    custody_files = _custody_paths(value_flow)
 
     results: list[dict] = []
     for entry in matrix:
@@ -522,7 +806,7 @@ def find_token_compatibility_gaps(
         if not dangerous:
             continue
         f = entry.get("file", "")
-        in_custody = any(f.endswith(c) or c.endswith(f) for c in custody_files)
+        in_custody = any(_same_file(f, c) for c in custody_files)
         results.append({
             "function": entry.get("function", ""),
             "file": f,
@@ -569,8 +853,18 @@ def score_ro_reentrancy_exposure(
                 return tok
         return ""
 
-    view_entries: list[dict] = ro_reentrancy.get("readOnlyReentrancy", [])
-    deps: list[dict] = attack_surface.get("dependencies", [])
+    # Same aggregate-shape guard the two sibling helpers carry: this consumes
+    # the *individual-scan* shape, where the key holds a plain list. Handed the
+    # aggregate composability.json — where run_composability_scan nests
+    # {"readOnlyReentrancy": [...], "summary": {...}} under the same key — the
+    # loop bound `entry` to a dict KEY and crashed on `str.get`. Degrade to an
+    # empty result instead. (#2986, #1818)
+    view_entries = ro_reentrancy.get("readOnlyReentrancy", [])
+    if not isinstance(view_entries, list):
+        view_entries = []
+    deps = attack_surface.get("dependencies", [])
+    if not isinstance(deps, list):
+        deps = []
 
     # Find deps with read-only reentrancy / virtual price bug families, or a
     # high-risk protocol family. Prefix-match so "uniswap-v3" / "curve-fi"

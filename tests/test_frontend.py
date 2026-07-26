@@ -8,6 +8,7 @@ from audit_core.frontend import (
     ContractNode,
     FunctionNode,
     SourceUnit,
+    _is_state_var_type,
     parse,
     parse_sources,
 )
@@ -142,3 +143,55 @@ class TestRobustness:
 
 def test_node_types_exported():
     assert issubclass(ContractNode, object) and issubclass(FunctionNode, object)
+
+
+MAPPING_SRC = """
+contract Ledger {
+    uint256 public total;
+    mapping(address => uint256) public balances;
+    mapping (address => uint256) internal spaced;
+    mapping(address => mapping(address => uint256)) private allowances;
+    address owner;
+}
+"""
+
+
+class TestMappingStateVars:
+    def test_mapping_state_vars_are_parsed(self):
+        # `_parse_state_vars` skipped every line starting with `mapping(`, so no
+        # mapping state variable ever reached `ContractNode.state_vars` — the
+        # accounting storage of most protocols was invisible to the detectors
+        # built on the frontend (conservation/effect). (#2578)
+        c = parse(MAPPING_SRC).contracts[0]
+        by_name = {v.name: v for v in c.state_vars}
+        assert set(by_name) == {"total", "balances", "spaced", "allowances", "owner"}
+        assert by_name["balances"].type == "mapping(address => uint256)"
+        assert by_name["balances"].visibility == "public"
+        assert by_name["balances"].line == 4
+
+    def test_nested_and_spaced_mapping_types_survive(self):
+        # The `mapping\\s*\\(.*?\\)` alternative of `_STATEVAR_RE` was dead code: the
+        # paren guard rejected every type it matched, including `mapping (` with a
+        # space and nested value mappings. (#2578)
+        c = parse(MAPPING_SRC).contracts[0]
+        by_name = {v.name: v for v in c.state_vars}
+        assert by_name["spaced"].type == "mapping (address => uint256)"
+        assert by_name["spaced"].visibility == "internal"
+        nested = by_name["allowances"].type
+        assert nested == "mapping(address => mapping(address => uint256))"
+        assert nested.count("(") == nested.count(")")
+
+    def test_mapping_state_vars_reach_the_normalized_ir(self):
+        # Downstream passes read the IR, not the AST, so a dropped mapping stayed
+        # dropped in `to_dict()` too. (#2578)
+        blob = json.loads(json.dumps(parse(MAPPING_SRC, "L.sol").to_dict()))
+        names = {v["name"] for v in blob["contracts"][0]["stateVars"]}
+        assert "balances" in names and "allowances" in names
+
+    def test_paren_shaped_non_declaration_is_still_withheld(self):
+        # Relaxing the mapping guard must not turn call-shaped lines into state
+        # vars — an unbalanced or non-mapping paren type is not a declaration. (#2578)
+        assert _is_state_var_type("mapping(address => uint256)") is True
+        assert _is_state_var_type("uint256") is True
+        assert _is_state_var_type("mapping(address => uint256") is False
+        assert _is_state_var_type("doSomething(x)") is False

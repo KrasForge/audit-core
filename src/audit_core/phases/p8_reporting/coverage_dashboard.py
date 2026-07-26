@@ -130,15 +130,24 @@ def _scan_static(static_analysis: dict, contracts: dict[str, _Acc]) -> list[str]
     return sorted(detectors_run)
 
 
+#: ``(ReviewWorkspace field, entry key holding the contract ref, lane tag)``.
+#: Every field name here MUST be one a 4B producer actually writes:
+#: ``accessControlMatrix`` sat in this table but is not a ReviewWorkspace field
+#: at all, so the access-control lane tag could never reach coverage.json, while
+#: two keys 4B *does* write went unread. A generated scaffold is review-lane
+#: coverage only — it must never touch the ``fuzzed`` tier, which requires an
+#: executed run with a verdict (#2241). (#2485)
+_REVIEW_LANE_FIELDS = (
+    ("accountingEquations", "contract", "accounting"),
+    ("mevSurfaces", "file", "mev"),
+    ("attackChecklist", "contract", "attack-checklist"),
+    ("fuzzScaffolds", "contract", "fuzz-scaffold"),
+)
+
+
 def _scan_review(review_workspace: dict, contracts: dict[str, _Acc]) -> None:
     """p4 review-workspace → which contracts a reviewer actually opened."""
-    lane_fields = (
-        ("accountingEquations", "contract", "accounting"),
-        ("mevSurfaces", "file", "mev"),
-        ("attackChecklist", "contract", "attack-checklist"),
-        ("accessControlMatrix", "contract", "access-control"),
-    )
-    for field_name, key_field, lane in lane_fields:
+    for field_name, key_field, lane in _REVIEW_LANE_FIELDS:
         for entry in _as_list(review_workspace.get(field_name)):
             if not isinstance(entry, dict):
                 continue
@@ -150,6 +159,38 @@ def _scan_review(review_workspace: dict, contracts: dict[str, _Acc]) -> None:
             acc.reviewLanes.add(lane)
 
 
+def _scan_diff_targets(review_workspace: dict, contracts: dict[str, _Acc]) -> None:
+    """4B.2 fork-diff loci → the ``fork-diff`` review lane (#2485).
+
+    ``DiffTarget`` carries no ``file`` key — the changed paths live in the
+    list-valued ``modifiedFiles`` — so it cannot ride ``_REVIEW_LANE_FIELDS``.
+    Those paths point *into a vendored dependency*, so a path is only folded
+    onto a contract the matrix already knows about: seeding a fresh row from
+    out-of-scope dependency code would manufacture an "uncovered contract" gap
+    for code nobody was ever asked to audit.
+    """
+    for entry in _as_list(review_workspace.get("diffTargets")):
+        if not isinstance(entry, dict):
+            continue
+        for raw in _as_list(entry.get("modifiedFiles")):
+            acc = contracts.get(_contract_key(raw))
+            if acc is None:
+                continue
+            acc.manuallyReviewed = True
+            acc.reviewLanes.add("fork-diff")
+
+
+#: SuiteRun.result values that are NOT a verdict: the deliberate placeholders
+#: `carry_forward_workspace` emits for a merely configured campaign, a generated
+#: scaffold or a triaged-but-unrun property, plus the undecided outcomes. None of
+#: them means the contract was exercised. (#2241)
+_NON_VERDICT_RESULTS = frozenset({
+    "configured", "not-configured", "generated", "scaffolded", "pending",
+    "planned", "skip", "skipped", "inconclusive", "timeout", "error",
+    "not-run", "compile-failed",
+})
+
+
 def _scan_tests(test_results: dict, contracts: dict[str, _Acc]) -> None:
     """p5 test-results → fuzz / invariant exercise per contract."""
     for run in _as_list(test_results.get("testRuns")):
@@ -159,8 +200,16 @@ def _scan_tests(test_results: dict, contracts: dict[str, _Acc]) -> None:
         key = _contract_key(run.get("target"))
         if not key:
             continue
+        # A 5B placeholder is NOT an executed run. `carry_forward_workspace`
+        # emits SuiteRuns with `result` of "configured" / "generated" /
+        # "pending" precisely to preserve a *plan* that never executed — but the
+        # tier was decided from `method` alone, so with no fuzzer installed p8
+        # told the client `Vault: fuzzed=True, invariantTested=True` for a
+        # campaign that never ran. Only a real verdict counts. (#2241)
+        if str(run.get("result") or "").strip().lower() in _NON_VERDICT_RESULTS:
+            continue
         acc = contracts.setdefault(key, _Acc(key))
-        # Classified on the run's ``method`` alone: a "fuzz"-ish method counts as
+        # Classified on the run's ``method``: a "fuzz"-ish method counts as
         # dynamic exercise, ``invariant``/``formal`` additionally flags the
         # invariant tier. The docstring used to also promise "any run carrying a
         # checked property" — no property field was ever read. (#2206)
@@ -318,6 +367,9 @@ def build_coverage_dashboard(
     _scan_tests(test_results, contracts)
     mutation_score = _scan_mutation(mutation_results, coverage_analysis, contracts)
     _scan_monitoring(monitoring, contracts)
+    # Last: the fork-diff lane only tags contracts the matrix already knows, so
+    # it has to see the full universe every other scan contributed. (#2485)
+    _scan_diff_targets(review_workspace, contracts)
 
     # Contracts flagged critical: any high/critical static finding, or on the
     # coverage-analysis zero-coverage list.

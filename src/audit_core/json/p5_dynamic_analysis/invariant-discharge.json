@@ -1,0 +1,13 @@
+{
+  "status": "run",
+  "solver": "z3",
+  "skippedReason": "",
+  "verdicts": [],
+  "candidatesConsidered": 0,
+  "machineCheckable": 0,
+  "tautologies": 0,
+  "contradictions": 0,
+  "contingent": 0,
+  "unparsed": 0,
+  "notes": ""
+}

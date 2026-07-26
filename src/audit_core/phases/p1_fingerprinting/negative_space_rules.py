@@ -12,11 +12,22 @@ Facts come from the value-flow graph; the intent signal (#1979) suppresses
 deliberate sinks. Output reuses the #1980 :class:`NegativeSpaceFinding` shape, so
 this is a drop-in alternative producer, and each finding carries the sites that
 credited it (why-provenance, #1989).
+
+Both halves of the driver are table-driven so that promise holds literally
+(#3072): fact loading walks the dataclass fields (field name = predicate name)
+and surfacing walks :data:`_SURFACED`. They used to be seven hand-written
+``add_fact`` lines and four hard-coded query blocks, so the four rules the
+ruleset grew in #2071 — ``read_never_written``, ``unguarded_sink``,
+``oracle_no_staleness``, ``unpausable_mutation`` — were derived into the model
+and then dropped on the floor. ``read_never_written`` even fired from facts this
+module already fed, so an uninitialized / mis-keyed storage read was computed and
+discarded; the other three had no fact fields to fire from at all.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from collections.abc import Callable
+from dataclasses import dataclass, fields
 
 from audit_core.logic import Datalog
 from audit_core.logic.rules import load as load_ruleset
@@ -24,42 +35,155 @@ from audit_core.models import NegativeSpaceFinding
 
 RULESET = "negative_space"
 
-_TEMPLATE_SEVERITY: dict[str, tuple[str, str]] = {
-    "sink-no-drain": ("high", "low"),
-    "lock-never-cleared": ("high", "low"),
-    "write-only-mapping": ("medium", "low"),
+
+@dataclass(frozen=True, slots=True)
+class _Surfaced:
+    """How one derived predicate of the ruleset becomes a finding."""
+
+    template: str
+    severity: str
+    confidence: str
+    rationale: Callable[[str, list[str]], str]
+    intent_suppressed: bool = False
+    inflow_provenance: bool = False   # only the sink templates carry inflow sites
+
+
+# Derived predicate → the finding it surfaces, one row per rule. This table is
+# the p1 counterpart of ``logic/negative_space.py::_FAMILY`` and is what makes
+# "adding a missing-mechanism template is adding a rule" actually true (#3072):
+# surfacing a new rule is a row here, not a fifth hard-coded query block.
+_SURFACED: dict[str, _Surfaced] = {
+    "sink_no_drain": _Surfaced(
+        template="sink-no-drain", severity="high", confidence="low",
+        inflow_provenance=True,
+        rationale=lambda n, credits: (
+            f"'{n}' is credited by {credits} but no site anywhere in scope "
+            f"drains it (no decrement, reset, delete, or transfer). If the "
+            f"value is meant to be recoverable this is a permanent fund lock; "
+            f"confirm recoverability."),
+    ),
+    "suppressed_sink": _Surfaced(
+        template="sink-no-drain", severity="high", confidence="low",
+        intent_suppressed=True, inflow_provenance=True,
+        rationale=lambda n, credits: (
+            f"'{n}' has no drain, but a documented policy marks it an "
+            f"intentional sink (burn/donation/protocol-owned) — surfaced as "
+            f"suppressed, confirm the policy is authoritative."),
+    ),
+    "lock_never_cleared": _Surfaced(
+        template="lock-never-cleared", severity="high", confidence="low",
+        rationale=lambda n, credits: (
+            f"toggle flag '{n}' is set but never reset/deleted anywhere in "
+            f"scope — a path that sets it and reverts/returns before clearing "
+            f"leaves it stuck, a permanent lock/freeze. Confirm every set has a "
+            f"matching clear."),
+    ),
+    "write_only_mapping": _Surfaced(
+        template="write-only-mapping", severity="medium", confidence="low",
+        rationale=lambda n, credits: (
+            f"mapping '{n}' is written but never read on any key anywhere in "
+            f"scope — a dead write, often a mis-keyed accounting bug. Confirm "
+            f"the intended reader exists and uses the same key."),
+    ),
+    # ── the #2071 family extension: derived by the ruleset all along, surfaced
+    # here since #3072. Severities stay at the family's structural-signal level
+    # (confidence "low"): these are absence-of-mechanism hints for a reviewer,
+    # not confirmed bugs.
+    "read_never_written": _Surfaced(
+        template="uninitialized-read", severity="medium", confidence="low",
+        rationale=lambda n, credits: (
+            f"mapping '{n}' is read but never written on any key anywhere in "
+            f"scope — every read returns the zero default. Either the writer is "
+            f"missing or reader and writer disagree on the key."),
+    ),
+    "unguarded_sink": _Surfaced(
+        template="unguarded-sink", severity="high", confidence="low",
+        rationale=lambda n, credits: (
+            f"'{n}' is a sensitive sink (external call / value transfer) with no "
+            f"dominating access or reentrancy guard — confirm the caller is "
+            f"authorised on some other path, or the egress is open."),
+    ),
+    "oracle_no_staleness": _Surfaced(
+        template="missing-staleness-check", severity="medium", confidence="low",
+        rationale=lambda n, credits: (
+            f"'{n}' reads an oracle price without checking its staleness or "
+            f"round — a halted or lagging feed keeps pricing at the last answer. "
+            f"Confirm updatedAt / answeredInRound are validated."),
+    ),
+    "unpausable_mutation": _Surfaced(
+        template="missing-pause-coverage", severity="low", confidence="low",
+        rationale=lambda n, credits: (
+            f"'{n}' mutates state from an externally-reachable entry with no "
+            f"pause gate — it cannot be halted during an incident. Confirm the "
+            f"pause surface is meant to exclude it."),
+    ),
 }
 
+# Ruleset heads that are *projections*, not defects: they exist only to make the
+# negation range over a fully-bound predicate (a safe, stratified rule), so they
+# are deliberately not surfaced. Together with `_SURFACED` these must cover every
+# head in ``negative_space.dl`` — the guard in the tests is what stops a newly
+# added rule from going silently dead the way the #2071 four did (#3072).
+_PROJECTIONS = frozenset({
+    "has_drain", "has_clear", "is_read", "is_written",
+    "guarded_site", "has_staleness", "pause_gated",
+})
 
-@dataclass
+
+@dataclass(frozen=True, slots=True)
 class NegativeSpaceFacts:
-    """The value-flow facts the rules reason over (each row is a fact tuple)."""
+    """The value-flow facts the rules reason over (each row is a fact tuple).
 
-    inflow: list[tuple[str, str]] = field(default_factory=list)       # (node, site)
-    outflow: list[tuple[str, str]] = field(default_factory=list)      # (node, site)
-    intentional_sink: list[str] = field(default_factory=list)         # node
-    sets_lock: list[tuple[str, str]] = field(default_factory=list)    # (site, lock)
-    clears_lock: list[tuple[str, str]] = field(default_factory=list)  # (site, lock)
-    writes: list[tuple[str, str]] = field(default_factory=list)       # (site, mapping)
-    reads: list[tuple[str, str]] = field(default_factory=list)        # (site, mapping)
+    A value object — constructed then only read — so it is frozen/slotted per the
+    #2046 convention (#3247). It was a plain dataclass over lists, which left the
+    caller's list aliased into it: ``facts.inflow.append(…)`` silently changed
+    what an already-analysed run was built from. Rows are copied to tuples in
+    ``__post_init__``, so passing lists stays convenient without reopening that
+    hole and the facts stay hashable for set-based dedup.
+
+    The field *name* is the ruleset's predicate name, so adding a fact family to
+    ``negative_space.dl`` is adding a field here — nothing else to wire (#3072).
+    """
+
+    inflow: tuple[tuple[str, str], ...] = ()        # (node, site)
+    outflow: tuple[tuple[str, str], ...] = ()       # (node, site)
+    intentional_sink: tuple[str, ...] = ()          # node
+    sets_lock: tuple[tuple[str, str], ...] = ()     # (site, lock)
+    clears_lock: tuple[tuple[str, str], ...] = ()   # (site, lock)
+    writes: tuple[tuple[str, str], ...] = ()        # (site, mapping)
+    reads: tuple[tuple[str, str], ...] = ()         # (site, mapping)
+    # ── facts for the #2071 family extension (#3072). Without these fields the
+    # four rules that ruleset block adds could never fire through this producer.
+    sensitive_sink: tuple[str, ...] = ()            # site: external call / transfer
+    has_guard: tuple[str, ...] = ()                 # site dominated by a guard
+    oracle_read: tuple[str, ...] = ()               # site reading an oracle price
+    staleness_check: tuple[str, ...] = ()           # site checking staleness / round
+    mutating_entry: tuple[str, ...] = ()            # externally-reachable mutator
+    has_pause_gate: tuple[str, ...] = ()            # fn gated by a pause check
+
+    def __post_init__(self) -> None:
+        # Frozen, so assign through object.__setattr__. Copying each family to a
+        # tuple of tuples is what actually closes the aliasing hole: a caller's
+        # list is snapshotted rather than shared. Unary families are bare strings
+        # and stay strings. (#3247)
+        for f in fields(self):
+            rows = getattr(self, f.name)
+            object.__setattr__(self, f.name, tuple(
+                row if isinstance(row, str) else tuple(row) for row in rows))
 
 
 def _engine(facts: NegativeSpaceFacts) -> Datalog:
+    """Load every fact family into the engine — one dataclass field, one predicate.
+
+    Driven off ``dataclasses.fields`` rather than a hand-written ``add_fact`` line
+    per family (#3072), so a family added for a new rule is fed the moment its
+    field exists. Unary families are written as bare strings and re-wrapped into
+    1-tuples here.
+    """
     eng = Datalog().add_rules(load_ruleset(RULESET))
-    for node, site in facts.inflow:
-        eng.add_fact("inflow", (node, site))
-    for node, site in facts.outflow:
-        eng.add_fact("outflow", (node, site))
-    for node in facts.intentional_sink:
-        eng.add_fact("intentional_sink", (node,))
-    for site, lock in facts.sets_lock:
-        eng.add_fact("sets_lock", (site, lock))
-    for site, lock in facts.clears_lock:
-        eng.add_fact("clears_lock", (site, lock))
-    for site, mp in facts.writes:
-        eng.add_fact("writes", (site, mp))
-    for site, mp in facts.reads:
-        eng.add_fact("reads", (site, mp))
+    for f in fields(facts):
+        for row in getattr(facts, f.name):
+            eng.add_fact(f.name, (row,) if isinstance(row, str) else tuple(row))
     return eng
 
 
@@ -68,7 +192,9 @@ def derive_negative_space(facts: NegativeSpaceFacts) -> list[NegativeSpaceFindin
 
     Returns findings (and, with ``intentSuppressed=True``, the deliberate sinks a
     policy marks) in the #1980 shape. Each ``sink-no-drain`` finding lists the
-    inflow sites that credited the node — its provenance.
+    inflow sites that credited the node — its provenance. The loop walks
+    :data:`_SURFACED`, so every defect the ruleset derives is reported instead of
+    only the four the old hard-coded blocks happened to query (#3072).
     """
     model = _engine(facts).run()
     inflow_sites: dict[str, list[str]] = {}
@@ -76,56 +202,17 @@ def derive_negative_space(facts: NegativeSpaceFacts) -> list[NegativeSpaceFindin
         inflow_sites.setdefault(node, []).append(site)
 
     findings: list[NegativeSpaceFinding] = []
-
-    for (raw,) in model.query("sink_no_drain"):
-        n = str(raw)
-        credits = sorted(set(inflow_sites.get(n, [])))
-        sev, conf = _TEMPLATE_SEVERITY["sink-no-drain"]
-        findings.append(NegativeSpaceFinding(
-            template="sink-no-drain", node=n, inflows=credits, outflows=[],
-            severity=sev, confidence=conf,
-            rationale=(
-                f"'{n}' is credited by {credits} but no site anywhere in scope "
-                f"drains it (no decrement, reset, delete, or transfer). If the "
-                f"value is meant to be recoverable this is a permanent fund lock; "
-                f"confirm recoverability."),
-        ))
-
-    for (raw,) in model.query("suppressed_sink"):
-        n = str(raw)
-        credits = sorted(set(inflow_sites.get(n, [])))
-        sev, conf = _TEMPLATE_SEVERITY["sink-no-drain"]
-        findings.append(NegativeSpaceFinding(
-            template="sink-no-drain", node=n, inflows=credits, outflows=[],
-            severity=sev, confidence=conf, intentSuppressed=True,
-            rationale=(
-                f"'{n}' has no drain, but a documented policy marks it an "
-                f"intentional sink (burn/donation/protocol-owned) — surfaced as "
-                f"suppressed, confirm the policy is authoritative."),
-        ))
-
-    for (lock,) in model.query("lock_never_cleared"):
-        sev, conf = _TEMPLATE_SEVERITY["lock-never-cleared"]
-        findings.append(NegativeSpaceFinding(
-            template="lock-never-cleared", node=str(lock), severity=sev,
-            confidence=conf,
-            rationale=(
-                f"toggle flag '{lock}' is set but never reset/deleted anywhere in "
-                f"scope — a path that sets it and reverts/returns before clearing "
-                f"leaves it stuck, a permanent lock/freeze. Confirm every set has a "
-                f"matching clear."),
-        ))
-
-    for (mp,) in model.query("write_only_mapping"):
-        sev, conf = _TEMPLATE_SEVERITY["write-only-mapping"]
-        findings.append(NegativeSpaceFinding(
-            template="write-only-mapping", node=str(mp), severity=sev,
-            confidence=conf,
-            rationale=(
-                f"mapping '{mp}' is written but never read on any key anywhere in "
-                f"scope — a dead write, often a mis-keyed accounting bug. Confirm "
-                f"the intended reader exists and uses the same key."),
-        ))
+    for pred, spec in _SURFACED.items():
+        for row in model.query(pred):
+            node = str(row[0]) if row else ""
+            credits = sorted(set(inflow_sites.get(node, [])))
+            findings.append(NegativeSpaceFinding(
+                template=spec.template, node=node,
+                inflows=credits if spec.inflow_provenance else [], outflows=[],
+                severity=spec.severity, confidence=spec.confidence,
+                intentSuppressed=spec.intent_suppressed,
+                rationale=spec.rationale(node, credits),
+            ))
 
     findings.sort(key=lambda f: (f.template, f.node))
     return findings

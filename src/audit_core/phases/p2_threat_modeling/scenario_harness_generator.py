@@ -35,10 +35,21 @@ def _load_artifact(path: str | Path) -> dict:
         _log(f"Artifact not found: {p}")
         return {}
     try:
-        return json.loads(p.read_text())
+        data = json.loads(p.read_text())
     except (json.JSONDecodeError, OSError):
         _log(f"Cannot parse artifact: {p}")
         return {}
+    if not isinstance(data, dict):
+        # A syntactically valid JSON file whose top level is an array or a
+        # scalar (a raw analyzer dump handed to --prior-artifacts, which the
+        # CLI help does not forbid) used to be appended to `artifacts` as-is,
+        # and the first `art.get(...)` killed the whole phase with an
+        # AttributeError. Degrade like an unparsable file instead — every
+        # scenario list inside this module is already isinstance-guarded, only
+        # the top-level payload was not. (#2553)
+        _log(f"Artifact is not a JSON object, skipping: {p}")
+        return {}
+    return data
 
 
 def _load_all_artifacts(paths: list[str]) -> list[dict]:
@@ -234,6 +245,22 @@ def _gen_from_config_interactions(
     return harnesses
 
 
+def _norm_severity(value: object) -> str:
+    """Lower-case a severity label read off an upstream artifact.
+
+    message_lifecycle_analysis emits ``severityHypothesis`` title-cased
+    ("Critical" / "High" / "Medium") while every other p2 producer emits lower
+    case, so passing it through verbatim put both "High" and "high" in the same
+    report and any consumer bucketing on the exact string (render's
+    ``_SEVERITY_ORDER``, the severity rank ladders) split one band in two. A
+    non-string or blank yields "" so the caller keeps its explicit default
+    rather than inventing a band. (#2497)
+    """
+    if not isinstance(value, str):
+        return ""
+    return value.strip().lower()
+
+
 @_register
 def _gen_from_message_lifecycle(
     artifacts: list[dict],
@@ -246,14 +273,27 @@ def _gen_from_message_lifecycle(
     for art in artifacts:
         # Only this generator's own key — no generic "scenarios" fallback that
         # would re-emit an assumption-liveness artifact as H-msg-*. (#992)
-        edges = art.get("edgeCases", [])
+        edges = art.get("edgeCases") or []
         if not isinstance(edges, list):
             continue
         for edge in edges:
             if not isinstance(edge, dict):
                 continue
-            desc = str(edge.get("description", edge.get("title", f"edge-{idx}")))
-            severity = edge.get("severity", "medium")
+            # ``EdgeCaseScenario`` (models.py) carries `title` / `failureMode` /
+            # `severityHypothesis` — it has no `description` and no `severity`,
+            # so `.get("severity", "medium")` flattened *every* real
+            # message-lifecycle edge case to medium and p5 harness
+            # prioritisation saw a critical replay case as medium. Read the real
+            # fields first; the legacy hand-built keys stay as a fallback. The
+            # hypothesis is title-cased at the producer, so normalise it — an
+            # unnormalised "Critical" is a different bucket from the "critical"
+            # every other generator here emits. (#2506, #2497)
+            desc = str(edge.get("description") or edge.get("title")
+                       or edge.get("failureMode") or f"edge-{idx}")
+            severity = (_norm_severity(edge.get("severity"))
+                        or _norm_severity(edge.get("severityHypothesis"))
+                        or "medium")
+            src_id = str(edge.get("id") or f"edge-{idx}")
             harnesses.append(HarnessScenario(
                 id=f"H-msg-{idx}",
                 title=f"Harness: message edge — {desc[:60]}",
@@ -264,11 +304,27 @@ def _gen_from_message_lifecycle(
                 actionSteps=[f"Trigger edge case: {desc}"],
                 assertionSteps=[f"Verify message lifecycle handles: {desc}"],
                 sourcePhase="message-lifecycle",
-                sourceArtifact=f"edge-{idx}",
+                sourceArtifact=src_id,
                 framework=inp.framework,
             ))
             idx += 1
     return harnesses
+
+
+def _severity_from_risk(score: object) -> str:
+    """Map a ``SemanticMismatch.riskScore`` (0.0-1.0) onto a severity band.
+
+    Uses vm_semantic_diff's own ``>= 0.8`` "high-risk" threshold rather than
+    inventing a second scale. A missing / zero / non-numeric score yields "" so
+    the caller keeps its explicit default instead of guessing a band. (#2506)
+    """
+    if not isinstance(score, (int, float)) or isinstance(score, bool):
+        return ""
+    if score >= 0.8:
+        return "high"
+    if score >= 0.5:
+        return "medium"
+    return "low" if score > 0 else ""
 
 
 @_register
@@ -281,14 +337,40 @@ def _gen_from_vm_diff(
     # Run-global counter so ids stay unique across multiple artifacts. (#1809)
     idx = 0
     for art in artifacts:
-        diffs = art.get("diffs", art.get("mismatches", []))
+        # `.get("diffs", ...)` returns the stored value for a present-but-null
+        # "diffs" key, which then discarded the real "mismatches" list. (#2506)
+        diffs = art.get("diffs") or art.get("mismatches") or []
         if not isinstance(diffs, list):
             continue
         for diff in diffs:
             if not isinstance(diff, dict):
                 continue
-            desc = str(diff.get("description", diff.get("mismatch", f"diff-{idx}")))
-            severity = diff.get("severity", "medium")
+            # ``SemanticMismatch`` (models.py) carries `difference` / `impact` /
+            # `riskScore` — never `description`, `mismatch` or `severity`. The
+            # old chain therefore fell through to the "diff-N" placeholder and a
+            # flat "medium" on every real vm-semantic-diff artifact, dropping the
+            # mismatch's whole content and its risk band. (#2506)
+            desc = str(diff.get("description") or diff.get("mismatch")
+                       or diff.get("difference") or f"diff-{idx}")
+            impact = str(diff.get("impact") or "")
+            severity = (_norm_severity(diff.get("severity"))
+                        or _severity_from_risk(diff.get("riskScore"))
+                        or "medium")
+            src_id = str(diff.get("id") or f"diff-{idx}")
+            # ``SemanticMismatch.testIdeas`` is the producer's own concrete
+            # test list ("Fuzz address boundary values on both EVM and
+            # Solana"); it was dropped entirely and p5 received the generic
+            # "Verify consistent behavior across VMs" line instead, so the
+            # harness said nothing about what to actually assert. (#2502)
+            ideas = diff.get("testIdeas")
+            if not isinstance(ideas, list):
+                ideas = []
+            assertions = [t.strip() for t in ideas
+                          if isinstance(t, str) and t.strip()]
+            if not assertions:
+                assertions = [f"Verify consistent behavior across VMs: {desc}"]
+            if impact:
+                assertions.append(f"Assert the impact does not occur: {impact}")
             harnesses.append(HarnessScenario(
                 id=f"H-vm-{idx}",
                 title=f"Harness: VM mismatch — {desc[:60]}",
@@ -296,9 +378,9 @@ def _gen_from_vm_diff(
                 severity=severity,
                 setupSteps=["Deploy contracts targeting both VM environments"],
                 actionSteps=[f"Exercise boundary: {desc}"],
-                assertionSteps=[f"Verify consistent behavior across VMs: {desc}"],
+                assertionSteps=assertions,
                 sourcePhase="vm-semantic-diff",
-                sourceArtifact=f"diff-{idx}",
+                sourceArtifact=src_id,
                 framework=inp.framework,
             ))
             idx += 1

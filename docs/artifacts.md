@@ -18,8 +18,13 @@ and the [phases](phases.md) playbook.
   still deserialises through the dataclass (`artifact_io.load_artifact`). `validate` checks
   each artifact against its golden template shape and verifies cross-phase id-joins resolve
   (see [tool surface](tool-surface.md)).
-- Class → file mapping below is authoritative (from the server's artifact map); a `.md`
-  sibling is rendered alongside each `.json`.
+- Class → file mapping below is authoritative (from the server's artifact map).
+- **Most** artifacts also get a rendered `.md` sibling, but not all: 21 have no
+  renderer registered (`scope-conflicts`, `scope-signoff`, `erc-compliance`,
+  `storage-layout-diff`, `value-flow-completeness`, `zk-provenance`, `monitoring`,
+  `remediation-review`, and the p2/p4/p6 propose-then-commit task files among
+  them). For those, read the JSON directly — the doc used to promise an `.md`
+  beside every `.json`. (#2941, #2675)
 
 ---
 
@@ -79,7 +84,9 @@ nSLOC-driven hour/coverage budget for a formal engagement.
 | `coverageGate` | `str` | Pass/fail vs window |
 | `levers` | `list[str]` | Scope-cut options |
 
-*(+9 more; see `models.py`)*
+*(+6 more; see `models.py`: `baselineNslocPerDay`, `overheadFraction`, `windowDays`,
+`windowBusinessDays`, `usableCapacityDays`, `notes` — the window/capacity trio is what
+`coverageGate` is decided against)*
 
 ### `sbom.json` — `Sbom`
 Software bill of materials: lockfiles, dependency pins, compiler, matched advisories.
@@ -337,6 +344,12 @@ Concrete, checkable protocol properties, bucketed by domain.
 | `lifecycle` | `list[InvariantEntry]` | State-machine properties |
 | `economic` | `list[InvariantEntry]` | Incentive/economic properties |
 
+Each `InvariantEntry` is `id` / `description` / `category` / `related`, plus `expression`
+(+ `expressionLang`) when the property is machine-checkable and `confidence` / `source`
+for provenance. There is **no** `stated`/`inferred`/`broken`/`untested` status field —
+whether a test exercises an invariant is recorded in p4's
+[`untested-invariants.json`](#finding-recorder-artifacts) (#2542).
+
 ### `adversary-hypotheses.json` — `AdversaryHypotheses`
 Ranked adversary-strategy hypotheses (collusion / sybil / principal-agent lenses).
 
@@ -345,6 +358,18 @@ Ranked adversary-strategy hypotheses (collusion / sybil / principal-agent lenses
 | `status` | `str` | Run status |
 | `lensesEvaluated` / `topK` | `int` | Coverage/ranking |
 | `hypotheses` | `list[AdversaryHypothesis]` | Candidate strategies |
+
+### `expected-policies.json` — `ExpectedPolicies`
+The *intended* policy reconstructed from NatSpec / docs / `TODO` comments into checkable
+expectations (#1979) — what p4's spec-conformance lane diffs the code against, and what
+lets a deliberate sink (burn, donation) be recognised instead of reported. Value-affecting
+policies are ordered first.
+
+| Field | Type | Notes |
+|---|---|---|
+| `status` | `str` | Run status |
+| `policyCount` / `valueAffectingCount` | `int` | Totals; the second is the p4-priority subset |
+| `policies` | `list[ExpectedPolicy]` | `id`, `source` (`natspec`/`doc`/`comment-todo`), `locus`, `function`, `statement`, `category`, `valueAffecting`, `checkHint` |
 
 ### `checklist.json`
 Protocol-specific historical-findings checklist (produced by `checklist`; no dedicated
@@ -360,6 +385,8 @@ top-level `_Artefact` class — see [phases](phases.md)).
 | `config-interactions.json` | `ConfigInteractionReport` | `surfaces`, `nodes`/`edges`, `resolutionTraces`, `suspiciousTransitions` |
 | `oapp-integration-misuse.json` | `OAppIntegrationReport` | `surfaces`, `scenarios`, `hostileProfiles`, `assumptions` |
 | `assumption-liveness.json` | `AssumptionLivenessReport` | `ledger` (`AssumptionLedgerRow`), `scenarios`, `riskSummary` |
+| `message-catalog.json` | `MessageCatalog` | `edges` (`MessageEdge`: `srcContract`/`srcFunction` → `payloadShape` → `dstContract`/`dstHandler`, with `ordered`/`replayProtected`/`peerAuthenticated`/`failable`), `sendSites`, `receiveSites`, `crossInstanceSends` (#1977) |
+| `cross-instance-invariants.json` | `CrossInstanceInvariants` | `invariants` (`CrossInstanceInvariant`: `family` conservation/valuation/ordering/round-trip/liveness, `expression`, `scope`, `relatedMessages`, `tested`), `instanceCount` — built from `message-catalog.json` + `deployment-set.json` (#1977) |
 | `state-machine-analysis.json` | `StateMachineReport` | `machines`, `risks`, `diagrams`, enum/transition tallies |
 | `scenario-harnesses.json` | `ScenarioHarnessReport` | `scenarios` (`HarnessScenario`), `validationErrors`, `summary` |
 
@@ -420,9 +447,14 @@ Loci matched against a known-exploit corpus.
 | `matches` | `list[KnownExploitMatch]` | Matched patterns |
 | `patternsChecked` / `highConfidenceCount` | `int` | Coverage/confidence |
 
-*Note: `coverage-analysis.json` (`coverage_analysis`) uses the `CoverageAnalysis` element
-type, which is nested (also carried in `AttackSurface.testCoverage`), not a top-level
-`_Artefact`.*
+*Note: `coverage-analysis.json` (`coverage_analysis`) is **schemaless** — it has no
+backing dataclass. It shares only `zeroCoverage` and `lowBranchCoverage` with the
+nested `CoverageAnalysis` element type (which `AttackSurface.testCoverage` does carry),
+and adds `happyPathOnly`, `zeroCoverageFunctions`, `reviewTargets`, `mutationScore`,
+`gasSnapshot`, `contractsScanned`, `summary`, `tool` and `notes` of its own.
+`tests/test_init.py::_NO_MODEL` records it as "schemaless P3 cov" — the claim that it
+"uses the `CoverageAnalysis` element type" sent a reader to the wrong five fields.
+(#2818)*
 
 ---
 
@@ -474,6 +506,19 @@ rather than as a standalone file.
 | `callbackHazards` | `list[CallbackAccountingHazard]` | Callback accounting risk |
 | `feePropagationRisks` / `roundingPropagationRisks` / `crossChainMessageRisks` | `list[str]` | Propagation hazards |
 | `suspiciousFlows` | `int` | Flagged count |
+
+### `surface-sweep.json` — `SurfaceSweep`
+The review-completeness map: every downstream consequence of each attacker-controlled
+or privileged entrypoint, so a single flagship finding doesn't leave the rest of an
+entrypoint's reachable effects unreviewed.
+
+| Field | Type | Notes |
+|---|---|---|
+| `status` | `str` | `run`, or the degraded state when no entrypoints could be parsed |
+| `entrypointCount` | `int` | External/public entrypoints swept |
+| `multiConsequenceCount` | `int` | Entrypoints with >1 distinct consequence — review all of them |
+| `entrypoints` | `list[EntrypointSweep]` | Per-entrypoint `consequences`, `attackerControlled`/`privileged` flags, `file:line` |
+| `notes` | `str` | Sweep narrative / coverage caveats |
 
 ### Lane-review artifacts
 

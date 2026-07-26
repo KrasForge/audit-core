@@ -32,6 +32,7 @@ import re
 from pathlib import Path
 
 from audit_core import runner
+from audit_core.dyn_dedupe import dedupe_dynamic_results
 from audit_core.exploit_chaining import severity_rank
 from audit_core.models import (
     DynamicAnalysisResults,
@@ -42,6 +43,9 @@ from audit_core.models import (
     GasRegressionReport,
     GasScalingResult,
 )
+from audit_core.phase_inputs import phase_output_dir
+from audit_core.phases.p5_dynamic_analysis.invariant_harness import _blank_sol
+from audit_core.sol_scope import in_scope_sol_files, select_sol_sources
 
 PHASE = "gas-dos-test"
 
@@ -81,20 +85,14 @@ def _line_of(text: str, index: int) -> int:
 
 
 def _in_scope_sol_files(repo: Path, scope: dict | None) -> list[str]:
-    scope = scope or {}
-    in_scope: list[str] = scope.get("inScope", []) or []
-    out_scope: list[str] = scope.get("outOfScope", []) or []
-    files: list[str] = []
-    for p in repo.rglob("*.sol"):
-        rel = str(p.relative_to(repo))
-        if any(seg in rel for seg in ("test/", "tests/", "lib/", "node_modules/", "mock")):
-            continue
-        if out_scope and any(o in rel for o in out_scope):
-            continue
-        if in_scope and not any(s in rel for s in in_scope):
-            continue
-        files.append(rel)
-    return sorted(files)
+    """In-scope ``.sol`` files, relative to *repo*. See :mod:`audit_core.sol_scope`.
+
+    The exclusion list used to be matched as an unanchored, case-sensitive
+    substring of the whole path, so ``src/latest/…``, ``src/mylib/…`` and
+    ``src/protest/…`` were silently dropped while ``src/Mocks/…`` was kept.
+    (#2318)
+    """
+    return in_scope_sol_files(repo, scope)
 
 
 def _brace_body(text: str, from_index: int) -> tuple[str, int, int] | None:
@@ -213,17 +211,75 @@ def _array_length_capped(text: str, arr: str) -> bool:
     )
 
 
-def _scan_file(rel: str, text: str) -> list[GasHotspot]:
+_MEMORY_ARRAY_DECL = re.compile(r"[\w.]+\[\]\s+memory\s+(\w+)")
+_FN_VISIBILITY_RE = re.compile(
+    r"\bfunction\s+(\w+)\s*\((?:[^()]|\([^()]*\))*\)([^{;]*)")
+
+
+def _externally_reachable_at(text: str, index: int) -> bool:
+    """True when the function containing *index* is ``public``/``external``. (#2307)
+
+    ``has_public`` used to be true if the *file* contained any public/external
+    function — not the one performing the ``.push`` — while the emitted rationale
+    asserted the array "is grown by a public/external function … an attacker can
+    inflate it". A contract whose only external entry point is a ``view`` and
+    whose array is grown solely by an ``internal`` helper got a hotspot claiming
+    attacker-controlled growth that cannot occur, stated as a checked fact.
+    """
+    visibility = ""
+    for m in _FN_VISIBILITY_RE.finditer(text):
+        if m.start() > index:
+            break
+        visibility = m.group(2)
+    return bool(re.search(r"\b(?:public|external)\b", visibility)) and not re.search(
+        r"\b(?:view|pure)\b", visibility)
+
+
+def _memory_arrays(text: str, index: int) -> set[str]:
+    """Names of ``T[] memory`` locals declared in the function around *index*.
+
+    ``_STORAGE_WRITE`` matches any indexed assignment, so the idiomatic
+    map-over-calldata ``out[i] = xs[i] * 2`` over a locally allocated
+    ``uint256[] memory out`` was reported as ``storage-write-in-loop`` with a
+    rationale asserting "storage write per iteration" — and, because that branch
+    sits ahead of the unbounded-loop one, it also masked the real concern. (#2304)
+    """
+    start = text.rfind("function", 0, index)
+    if start == -1:
+        start = 0
+    return {m.group(1) for m in _MEMORY_ARRAY_DECL.finditer(text[start:index + 1])}
+
+
+def _writes_storage(body: str, memory_names: set[str]) -> bool:
+    """True when *body* writes storage, ignoring writes into memory locals. (#2304)"""
+    if re.search(r"\.push\s*\(|\bdelete\s+\w", body):
+        return True
+    for m in re.finditer(r"(\w+)\[[^\]]*\]\s*=(?!=)", body):
+        if m.group(1) not in memory_names:
+            return True
+    return False
+
+
+def _scan_file(rel: str, raw_text: str) -> list[GasHotspot]:
     hotspots: list[GasHotspot] = []
+    # Blank comments and string literals before any pattern matching, so a
+    # commented-out design note does not become a hotspot. A
+    # `// for (…) { payable(queue[i]).transfer(1); }` line produced a
+    # high-severity external-call-in-loop hotspot with the push-payment-DoS
+    # rationale, ranked first in gas-dos.json — and `_enclosing_function` then
+    # attributed it to whatever function last appeared, possibly a `view`.
+    # Blanking is length-preserving, so every `_line_of` offset still points at
+    # the real source line. (#2263)
+    text = _blank_sol(raw_text)
     # State arrays that a caller can grow (a public/external fn pushes to them).
     growable: set[str] = set()
-    has_public = bool(_PUBLIC_FN.search(text))
     state_arrays = {
         m.group(0).strip().rstrip(";").split()[-1]
         for m in _STATE_ARRAY.finditer(text)
     }
     for pm in _PUSH.finditer(text):
-        if pm.group(1) in state_arrays and has_public:
+        # Externally reachable at the *push site*, not anywhere in the file. (#2307)
+        if pm.group(1) in state_arrays and _externally_reachable_at(text, pm.start()):
             growable.add(pm.group(1))
 
     # Loop-based hotspots.
@@ -259,7 +315,7 @@ def _scan_file(rel: str, text: str) -> list[GasHotspot]:
                     "(push-payment DoS)"
                 ),
             ))
-        elif _STORAGE_WRITE.search(body):
+        elif _writes_storage(body, _memory_arrays(text, lm.start())):
             hotspots.append(GasHotspot(
                 file=rel, line=line, kind="storage-write-in-loop",
                 growthClass=growth, function=fn, snippet=header_snip,
@@ -277,24 +333,30 @@ def _scan_file(rel: str, text: str) -> list[GasHotspot]:
     # Uncapped growth: a public/external fn pushes to a state array with no
     # length cap *on that array* (a `require(...other.length...)` elsewhere must
     # not suppress a genuinely uncapped array).
-    if has_public:
-        for arr in sorted(growable):
-            if _array_length_capped(text, arr):
-                continue
-            push_m = re.search(rf"\b{re.escape(arr)}\.push\s*\(", text)
-            if push_m is None:
-                continue
-            hotspots.append(GasHotspot(
-                file=rel, line=_line_of(text, push_m.start()), kind="unbounded-growth",
-                growthClass="O(n)-user",
-                function=_enclosing_function(text, push_m.start()),
-                snippet=text[push_m.start():push_m.end()].strip(),
-                severity="medium",
-                rationale=(
-                    f"'{arr}' is grown by a public/external function with no "
-                    f"length cap; an attacker can inflate it to brick iterators"
-                ),
-            ))
+    # `growable` is now scoped to pushes that are reachable from a
+    # public/external non-view function, so the rationale below states a fact
+    # that was actually checked. (#2307)
+    for arr in sorted(growable):
+        if _array_length_capped(text, arr):
+            continue
+        push_m = next(
+            (m for m in re.finditer(rf"\b{re.escape(arr)}\.push\s*\(", text)
+             if _externally_reachable_at(text, m.start())),
+            None,
+        )
+        if push_m is None:
+            continue
+        hotspots.append(GasHotspot(
+            file=rel, line=_line_of(text, push_m.start()), kind="unbounded-growth",
+            growthClass="O(n)-user",
+            function=_enclosing_function(text, push_m.start()),
+            snippet=text[push_m.start():push_m.end()].strip(),
+            severity="medium",
+            rationale=(
+                f"'{arr}' is grown by a public/external function with no "
+                f"length cap; an attacker can inflate it to brick iterators"
+            ),
+        ))
     return hotspots
 
 
@@ -315,8 +377,23 @@ def _harness(hotspots: list[GasHotspot]) -> str:
         "        // TODO: deploy the target and any prerequisite state",
         "    }",
     ]
+    seen: set[str] = set()
     for h in hotspots:
-        ident = re.sub(r"[^A-Za-z0-9_]", "_", f"{h.function}_{h.line}") or "hotspot"
+        # File-qualified: `test_gasScaling_{function}_{line}` omitted the file, so
+        # two hotspots in different files sharing a function name and line number
+        # produced two identically-named functions in one contract and the whole
+        # harness failed to compile (`DeclarationError: Function with same name
+        # and parameter types defined twice`). The trailing counter covers the
+        # residual case of two hotspots at the same file:line. (#2305)
+        stem = Path(h.file).stem if h.file else ""
+        ident = re.sub(
+            r"[^A-Za-z0-9_]", "_", f"{stem}_{h.function}_{h.line}").strip("_")
+        ident = ident or "hotspot"
+        base, n = ident, 1
+        while ident in seen:
+            n += 1
+            ident = f"{base}_{n}"
+        seen.add(ident)
         lines += [
             "",
             f"    // {h.kind} [{h.growthClass}] at {h.file}:{h.line} — {h.function}()",
@@ -341,7 +418,7 @@ def _load_curves(output_dir: Path | None, block_gas_limit: int) -> list[GasScali
     """
     if output_dir is None:
         return []
-    path = output_dir / "p5_dynamic_analysis" / "gas-curves.json"
+    path = phase_output_dir(output_dir, "p5_dynamic_analysis") / "gas-curves.json"
     if not path.is_file():
         return []
     try:
@@ -353,22 +430,41 @@ def _load_curves(output_dir: Path | None, block_gas_limit: int) -> list[GasScali
     for c in (raw.get("curves") if isinstance(raw, dict) else raw) or []:
         if not isinstance(c, dict):
             continue
-        points = [
-            GasCurvePoint(inputSize=int(p.get("inputSize", 0)), gasUsed=int(p.get("gasUsed", 0)))
-            for p in c.get("points", []) if isinstance(p, dict)
-        ]
+        points: list[GasCurvePoint] = []
+        for pt in c.get("points", []) or []:
+            if not isinstance(pt, dict):
+                continue
+            # The int() coercions sat outside the json.loads try/except, so a
+            # `null` or non-numeric field raised straight out of
+            # `run_gas_dos_testing` and aborted the whole gas-DoS tool instead
+            # of degrading past one malformed point. (#2303)
+            try:
+                points.append(GasCurvePoint(
+                    inputSize=int(pt.get("inputSize", 0)),
+                    gasUsed=int(pt.get("gasUsed", 0)),
+                ))
+            except (TypeError, ValueError):
+                continue
         # Sort by input size so `crossesLimitAt` is the *minimal* crossing input,
         # not whichever point the interchange file happened to list first.
         points.sort(key=lambda p: p.inputSize)
+        # `crossesLimitAt` alone cannot express "crosses at input size 0": it was
+        # initialised to 0 and 0 also meant "never", so a function already over
+        # the gate at its smallest measured point — the *worst* DoS result — was
+        # indistinguishable from a clean curve and then dropped by the caller's
+        # truthiness filter. The boolean carries the fact; the int carries the
+        # size. (#2308)
         crosses = 0
+        crossed = False
         for p in points:
             if p.gasUsed >= gate:
-                crosses = p.inputSize
+                crosses, crossed = p.inputSize, True
                 break
         out.append(GasScalingResult(
             hotspotId=str(c.get("hotspotId", "")),
             function=str(c.get("function", "")),
-            curve=points, crossesLimitAt=crosses, blockGasLimit=block_gas_limit,
+            curve=points, crossesLimitAt=crosses, crossesLimit=crossed,
+            blockGasLimit=block_gas_limit,
         ))
     return out
 
@@ -437,7 +533,7 @@ def _load_gas_baseline(repo: Path, output_dir: Path | None) -> dict[str, int]:
     """
     if output_dir is not None:
         figures = _read_gas_figures(
-            output_dir / "p5_dynamic_analysis" / "gas-baseline.json"
+            phase_output_dir(output_dir, "p5_dynamic_analysis") / "gas-baseline.json"
         )
         if figures:
             return figures
@@ -450,6 +546,33 @@ def _load_gas_baseline(repo: Path, output_dir: Path | None) -> dict[str, int]:
     return {}
 
 
+def _gas_key(name: str) -> str:
+    """Normalise a gas figure's label so the two sources actually join. (#2262)
+
+    ``.gas-snapshot`` labels a figure ``VaultTest:test_deposit()`` while the
+    ``gas-snapshot.json`` interchange file typically uses the bare
+    ``test_deposit``. Joining on the exact string meant the two key spaces never
+    intersected, and ``_compare_gas`` treats every non-matching function as a
+    *new measurement* (delta 0, never a regression) — so a zero-overlap join was
+    reported as ``status="compared" … 0 gas regression(s)``, a real regression
+    reported as clean. Drop the ``Contract:`` prefix, the argument list, and
+    case.
+    """
+    key = name.strip()
+    if ":" in key:
+        key = key.rsplit(":", 1)[-1]
+    key = key.split("(", 1)[0]
+    return key.strip().lower()
+
+
+def _index_by_key(figures: dict[str, int]) -> dict[str, int]:
+    """``figures`` re-keyed by :func:`_gas_key`, first entry winning. (#2262)"""
+    out: dict[str, int] = {}
+    for name, gas in figures.items():
+        out.setdefault(_gas_key(name), gas)
+    return out
+
+
 def _compare_gas(
     current: dict[str, int], baseline: dict[str, int], tolerance_pct: float,
 ) -> tuple[list[GasRegressionEntry], int]:
@@ -457,13 +580,17 @@ def _compare_gas(
 
     A function is a regression when its gas grows by more than *tolerance_pct*.
     Functions with no baseline entry are recorded (delta 0, never a regression) —
-    they are new measurements, not regressions.
+    they are new measurements, not regressions. Both sides are matched on the
+    normalised key (:func:`_gas_key`) so a Foundry-style
+    ``VaultTest:test_deposit()`` baseline label joins the interchange file's
+    ``test_deposit``. (#2262)
     """
     entries: list[GasRegressionEntry] = []
     regressions = 0
+    indexed = _index_by_key(baseline)
     for fn in sorted(current):
         cur = current[fn]
-        base = baseline.get(fn)
+        base = indexed.get(_gas_key(fn))
         if base is None:
             entries.append(GasRegressionEntry(function=fn, currentGas=cur))
             continue
@@ -489,7 +616,7 @@ def _gas_regression(
     both present -> ``compared`` with per-function deltas and regression flags.
     """
     current = (
-        _read_gas_figures(output_dir / "p5_dynamic_analysis" / "gas-snapshot.json")
+        _read_gas_figures(phase_output_dir(output_dir, "p5_dynamic_analysis") / "gas-snapshot.json")
         if output_dir is not None else {}
     )
     if not current:
@@ -511,14 +638,53 @@ def _gas_regression(
         )
 
     entries, regressions = _compare_gas(current, baseline, tolerance_pct)
+    matched = sum(1 for e in entries if e.baselineGas)
+    if not matched:
+        # Every current function was recorded as a "new measurement", i.e. the
+        # two key spaces did not intersect at all. Reporting that as a completed
+        # comparison with 0 regressions hides a real regression behind a clean
+        # verdict. (#2262)
+        return GasRegressionReport(
+            status="no-overlap", tolerancePct=tolerance_pct,
+            baselineFunctions=len(baseline), entries=entries, regressions=0,
+            notes=(
+                f"no function matched between the {len(baseline)} baseline and "
+                f"{len(entries)} current figure(s) — nothing was compared; check "
+                "that the two files name functions the same way"
+            ),
+        )
     return GasRegressionReport(
         status="compared", tolerancePct=tolerance_pct,
         baselineFunctions=len(baseline), entries=entries, regressions=regressions,
         notes=(
             f"{regressions} gas regression(s) over {tolerance_pct:g}% across "
-            f"{len(entries)} function(s) vs the committed baseline"
+            f"{matched} compared function(s) vs the committed baseline "
+            f"({len(entries) - matched} unmatched, recorded only)"
         ),
     )
+
+
+def _relative_harness_path(
+    hpath: Path, repo: Path | None, output_dir: Path | None,
+) -> str:
+    """A portable, relative path for a generated harness. (#2339)
+
+    Prefers relative-to-the-audit-output-root, then relative-to-repo, and falls
+    back to the basename — never the fully resolved local path, which carries
+    the auditor's directory layout (and often the client's name) into artefacts
+    that p8 assembles into client-facing output.
+    """
+    from audit_core.phase_inputs import audit_root
+
+    bases = [audit_root(output_dir)] if output_dir else []
+    if repo is not None:
+        bases.append(repo)
+    for base in bases:
+        try:
+            return str(hpath.relative_to(base))
+        except ValueError:
+            continue
+    return hpath.name
 
 
 def run_gas_dos_testing(
@@ -542,7 +708,11 @@ def run_gas_dos_testing(
     (status ``planned``), records without flagging when no baseline is provided,
     and never invokes tools when *skip_tools*.
     """
-    sol_files = _in_scope_sol_files(repo, scope)
+    # Surface what the scope filter dropped: a silent exclusion made
+    # `filesAnalyzed` under-report with no indication anything was skipped.
+    # (#2318)
+    selection = select_sol_sources(repo, scope)
+    sol_files = selection.files
     hotspots: list[GasHotspot] = []
     for rel in sol_files:
         try:
@@ -559,23 +729,39 @@ def run_gas_dos_testing(
 
     harness_path = ""
     if output_dir is not None and hotspots:
-        hdir = output_dir / "p5_dynamic_analysis" / "gas-harness"
+        hdir = phase_output_dir(output_dir, "p5_dynamic_analysis") / "gas-harness"
         hdir.mkdir(parents=True, exist_ok=True)
         hpath = hdir / "GasScaling.t.sol"
         hpath.write_text(_harness(hotspots[:20]))
-        harness_path = str(hpath)
+        # Repo-/output-relative, like every other p5 harness writer. The fully
+        # resolved local path leaked the auditor's directory layout — and the
+        # client name in it — into gas-dos.json, which p8 assembles into
+        # client-facing output. (#2339)
+        harness_path = _relative_harness_path(hpath, repo, output_dir)
 
     tool_invoked = False
+    build_ok: bool | None = None
     if not skip_tools and runner.which("forge") and hotspots:
+        # NB: this builds the TARGET REPO, not the harness above — the harness is
+        # written under the audit output dir, outside the compiled source paths,
+        # so it is not part of this build and this is not a smoke test of it.
+        # The outcome used to be discarded inside a bare `except: pass` while
+        # `toolInvoked: true` implied the harness had been exercised. (#2335)
         try:
-            runner.run(["forge", "build"], cwd=repo, timeout=600)
+            proc = runner.run(["forge", "build"], cwd=repo, timeout=600)
+            build_ok = proc.returncode == 0
         except Exception:  # noqa: BLE001 — tool failure must not break the plan
-            pass
+            build_ok = False
         tool_invoked = True
 
     scaling = _load_curves(output_dir, block_gas_limit)
     regression = _gas_regression(repo, output_dir, gas_regression_tolerance_pct)
-    status = "run" if (scaling or regression.status != "none") else "planned"
+    # `regression.status != "none"` treated "recorded" — the first-run case that
+    # explicitly makes NO comparison — as a completed run, so a repo with a
+    # gas-snapshot but no committed baseline read as an executed DoS lane even
+    # though nothing was measured and nothing compared. Only a measured curve or
+    # a real comparison counts. (#2306)
+    status = "run" if (scaling or regression.status == "compared") else "planned"
 
     high = sum(1 for h in hotspots if h.severity == "high")
     notes = (
@@ -585,7 +771,7 @@ def run_gas_dos_testing(
     if dropped:
         notes += f"; {dropped} lower-severity hotspot(s) beyond the cap not shown"
     if scaling:
-        crossed = [s for s in scaling if s.crossesLimitAt]
+        crossed = [s for s in scaling if s.crossesLimit]
         notes += (
             f"; harness ran, {len(crossed)} hotspot(s) cross the gas gate"
         )
@@ -594,7 +780,16 @@ def run_gas_dos_testing(
     if regression.status == "compared":
         notes += f"; {regression.regressions} gas regression(s) vs baseline"
     elif regression.status == "recorded":
-        notes += "; gas baseline recorded (first run)"
+        notes += "; gas baseline recorded (first run), nothing compared"
+    elif regression.status == "no-overlap":
+        notes += "; baseline and current figures share no function — not compared"
+    if tool_invoked:
+        # Say what was actually built. (#2335)
+        notes += (
+            "; `forge build` ran on the target repo"
+            + ("" if build_ok else " and failed")
+            + " — the generated harness is not part of that build"
+        )
 
     result = GasDosResults(
         status=status,
@@ -605,6 +800,9 @@ def run_gas_dos_testing(
         scalingResults=scaling,
         gasRegression=regression,
         harnessScaffoldPath=harness_path,
+        excludedFiles=[
+            f"{path} ({reason})" for path, reason in sorted(selection.excluded.items())
+        ],
         notes=notes,
     )
     return result.to_dict()
@@ -647,6 +845,9 @@ def summarize_for_test_results(result: dict | None) -> dict | None:
                 "hotspotId": s.get("hotspotId") or "",
                 "function": s.get("function") or "",
                 "crossesLimitAt": int(s.get("crossesLimitAt") or 0),
+                # Carried so a downstream consumer can tell "crosses at input
+                # size 0" from "never crosses" — 0 means both in the int. (#2308)
+                "crossesLimit": bool(s.get("crossesLimit")),
                 "blockGasLimit": int(s.get("blockGasLimit") or 0),
             }
             for s in scaling
@@ -664,4 +865,7 @@ def fold_into_test_results(existing: dict | None, result: dict) -> dict:
     summary = summarize_for_test_results(result)
     if summary is not None:
         data["gasDosSummary"] = summary
-    return data
+    # Idempotent: folding the same run twice (halmos_check then
+    # formal_verify, or a re-run while tuning) must not duplicate a
+    # violation or a proven property. (#2254, #2295)
+    return dedupe_dynamic_results(data)

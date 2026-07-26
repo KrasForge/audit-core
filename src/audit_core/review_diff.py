@@ -153,6 +153,8 @@ def review_diff(
     from audit_core.phases.p3_automated_triage.scan_all import run_findings
 
     all_sources = _gather_sources(repo, head)
+    # `UnresolvableRef` propagates: a PR-review over a base ref that does not
+    # exist must fail loudly, not report "no changed Solidity". (#2904)
     changed = [p for p in changed_files(repo, base, head) if p.endswith(_SOL)]
     changed_set = set(changed)
 

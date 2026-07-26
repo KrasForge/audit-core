@@ -20,11 +20,13 @@ from audit_core.phases.p2_threat_modeling.assumption_liveness_analysis import (
     _classify_detectability,
     _classify_impact,
     _classify_recoverability,
+    _gen_no_traffic,
     _render_markdown,
     _validate_input,
     analyze_assumption_liveness,
     build_ledger,
     compute_risk_summary,
+    import_assumption_records_from_artifacts,
     import_assumptions_from_artifacts,
 )
 
@@ -549,7 +551,9 @@ class TestImpactClassSeparation:
 
 class TestRiskScoring:
     def test_no_scenarios_low(self):
-        s = compute_risk_summary([], [])
+        # A ledger that was analysed and tripped nothing is genuinely "low".
+        # (An *empty* ledger is not — see test_empty_ledger_is_not_low, #2493.)
+        s = compute_risk_summary([], [AssumptionLedgerRow(statement="X")])
         assert "low" in s
 
     def test_critical_scenario(self):
@@ -970,3 +974,288 @@ def test_impact_theft_beats_privileged_actor_words() -> None:
     assert _classify_impact(
         "Requires manual operator intervention"
     ) == "operational-friction"
+
+
+# ── #2493 / #2520: prior-phase artefact import ───────────────────────
+
+
+def _threat_model_json():
+    """A threat-model.json as this very phase writes it (models.ThreatModel)."""
+    return {
+        "protocol": "vault",
+        "trustBoundaries": [
+            {
+                "name": "user → vault",
+                "crossingData": "deposit amount",
+                "assumptions": ["Caller supplies a fresh price"],
+                "riskLevel": "high",
+            },
+        ],
+        "environmentAssumptions": [
+            {
+                "assumption": "Keeper bot pokes the vault every hour",
+                "enforcedInCode": False,
+                "enforcementLocation": "",
+                "breakageConsequence": "positions go unliquidated",
+            },
+            {
+                "assumption": "Sequencer stays live",
+                "enforcedInCode": False,
+                "enforcementLocation": "",
+                "breakageConsequence": "no one can exit",
+            },
+        ],
+    }
+
+
+class TestThreatModelImport:
+    def test_environment_assumptions_key_imported(self, tmp_path):
+        # The importer's key tuple omitted `environmentAssumptions` — the actual
+        # top-level key of threat-model.json, this phase's own artefact — so
+        # pointing the tool at the threat model imported nothing. (#2493)
+        art = tmp_path / "threat-model.json"
+        art.write_text(json.dumps(_threat_model_json()))
+        result = import_assumptions_from_artifacts([str(art)])
+        assert "Keeper bot pokes the vault every hour" in result
+        assert "Sequencer stays live" in result
+
+    def test_nested_trust_boundary_assumptions_imported(self, tmp_path):
+        # trustBoundaries[].assumptions is the other place a threat model keeps
+        # assumptions; a top-level-only scan never saw them. (#2493)
+        art = tmp_path / "threat-model.json"
+        art.write_text(json.dumps(_threat_model_json()))
+        result = import_assumptions_from_artifacts([str(art)])
+        assert "Caller supplies a fresh price" in result
+
+    def test_threat_model_produces_a_ledger(self, tmp_path):
+        # End-to-end of #2493: the run used to write an empty ledger, no
+        # validation error, and a "low — no weird-condition scenarios" summary
+        # for a protocol whose assumptions were never analysed.
+        art = tmp_path / "threat-model.json"
+        art.write_text(json.dumps(_threat_model_json()))
+        inp = AssumptionLivenessInput(priorPhaseArtifacts=[str(art)])
+        report = analyze_assumption_liveness(inp)
+        statements = [r.statement for r in report.ledger]
+        assert "Keeper bot pokes the vault every hour" in statements
+        assert len(report.ledger) == 3
+
+    def test_empty_import_is_not_a_clean_bill_of_health(self, tmp_path):
+        # Naming prior-phase artefacts used to suppress the "No assumptions"
+        # error outright, so an import that yielded nothing wrote an all-clear
+        # artifact to disk with no complaint at all. Empty ≠ clean. (#2493)
+        art = tmp_path / "unrelated.json"
+        art.write_text(json.dumps({"somethingElse": [1, 2, 3]}))
+        inp = AssumptionLivenessInput(priorPhaseArtifacts=[str(art)])
+        report = analyze_assumption_liveness(inp)
+        assert report.ledger == []
+        assert any("No assumptions" in e for e in report.validationErrors)
+        assert not report.riskSummary.startswith("low")
+
+    def test_empty_ledger_is_not_low(self):
+        # compute_risk_summary reported "low" for a ledger that was never
+        # populated, which is the artifact-level face of the same bug. (#2493)
+        assert not compute_risk_summary([], []).startswith("low")
+
+
+class TestObjectValuedAssumptions:
+    def test_statement_is_the_assumption_not_a_dict_repr(self, tmp_path):
+        # Object-valued assumption entries (oapp-integration-misuse.json's
+        # ProtocolAssumption) were run through str(), so the ledger's statement
+        # became a Python dict repr rendered verbatim into the .md table. (#2520)
+        art = tmp_path / "oapp-integration-misuse.json"
+        art.write_text(json.dumps({"assumptions": [{
+            "id": "PA-001",
+            "assumption": "lzReceive is only callable by the endpoint",
+            "surface": "lzReceive",
+            "violationImpact": "spoofed messages",
+            "checkType": "access-control",
+            "invariant": "msg.sender == endpoint",
+            "notes": "",
+        }]}))
+        result = import_assumptions_from_artifacts([str(art)])
+        assert result == ["lzReceive is only callable by the endpoint"]
+
+    def test_classifiers_ignore_violation_impact(self, tmp_path):
+        # impactClass was chosen by the keyword "spoof" sitting inside
+        # *violationImpact*, not by the assumption itself. (#2520)
+        art = tmp_path / "oapp-integration-misuse.json"
+        art.write_text(json.dumps({"assumptions": [{
+            "id": "PA-001",
+            "assumption": "lzReceive is only callable by the endpoint",
+            "violationImpact": "spoofed messages",
+        }]}))
+        inp = AssumptionLivenessInput(priorPhaseArtifacts=[str(art)])
+        report = analyze_assumption_liveness(inp)
+        assert report.ledger[0].impactClass != "exploitability"
+
+    def test_violation_impact_carried_in_notes(self, tmp_path):
+        # The consequence-of-violation is preserved, just out of the statement.
+        # (#2520)
+        art = tmp_path / "oapp-integration-misuse.json"
+        art.write_text(json.dumps({"assumptions": [{
+            "assumption": "lzReceive is only callable by the endpoint",
+            "violationImpact": "spoofed messages",
+        }]}))
+        inp = AssumptionLivenessInput(priorPhaseArtifacts=[str(art)])
+        report = analyze_assumption_liveness(inp)
+        assert "spoofed messages" in report.ledger[0].notes
+
+    def test_no_dict_repr_in_markdown(self, tmp_path):
+        # The repr leaked verbatim into the assumption-liveness.md ledger table.
+        # (#2520)
+        art = tmp_path / "oapp-integration-misuse.json"
+        art.write_text(json.dumps({"assumptions": [{
+            "id": "PA-001",
+            "assumption": "lzReceive is only callable by the endpoint",
+            "violationImpact": "spoofed messages",
+        }]}))
+        inp = AssumptionLivenessInput(priorPhaseArtifacts=[str(art)])
+        md = _render_markdown(analyze_assumption_liveness(inp))
+        assert "'id':" not in md
+        assert "lzReceive is only callable by the endpoint" in md
+
+    def test_records_expose_statement_and_impact(self, tmp_path):
+        art = tmp_path / "a.json"
+        art.write_text(json.dumps({"environmentAssumptions": [
+            {"assumption": "Sequencer stays live",
+             "breakageConsequence": "no one can exit"},
+        ]}))
+        recs = import_assumption_records_from_artifacts([str(art)])
+        assert recs == [{"statement": "Sequencer stays live",
+                         "violationImpact": "no one can exit"}]
+
+    def test_object_without_statement_is_withheld(self, tmp_path):
+        # An object with no recognisable assumption text yields nothing rather
+        # than a repr row — a false ledger entry costs the auditor real time.
+        # (#2520)
+        art = tmp_path / "a.json"
+        art.write_text(json.dumps({"assumptions": [{"enforcedInCode": False}]}))
+        assert import_assumptions_from_artifacts([str(art)]) == []
+
+
+# ── #2521 / #2522: over-matching liveness keywords ───────────────────
+
+
+class TestLivenessKeywordOverMatch:
+    def test_bare_verb_lock_not_liveness(self):
+        # `\block(ed|s)?\b` made the (ed|s) group optional, so the benign verb
+        # "lock"/"locks" matched and vote-escrow staking read as a liveness
+        # failure. (#2521)
+        assert (_classify_impact("Users lock tokens for 4 years")
+                != "liveness-failure")
+        assert (_classify_impact("The vault locks deposits per epoch")
+                != "liveness-failure")
+
+    def test_locked_participle_still_liveness(self):
+        assert (_classify_impact("User funds are locked indefinitely")
+                == "liveness-failure")
+
+    def test_vote_escrow_no_expensive_recovery(self):
+        # Headline of #2521: "lock" + "owner" made the row liveness-failure +
+        # privileged-recovery, emitting a High expensive-recovery-path scenario
+        # for a plain vote-escrow staking assumption.
+        inp = AssumptionLivenessInput(
+            manualAssumptions=[
+                "Users lock tokens for 4 years; the owner sets the multiplier",
+            ],
+        )
+        report = analyze_assumption_liveness(inp)
+        ids = {s.id for s in report.scenarios}
+        assert "expensive-recovery-path" not in ids
+
+    def test_plural_block_production_not_liveness(self):
+        # "blocks" was a plain substring, so the plural chain-block noun
+        # re-introduced exactly the mislabel #982 removed for bare "block" —
+        # the guard test only ever covered the singular phrasing. (#2522)
+        assert (_classify_impact("Blocks are produced every 12 seconds")
+                != "liveness-failure")
+
+    def test_blocks_verb_sense_still_liveness(self):
+        # The verb sense the keyword was there for still classifies. (#2522)
+        assert (_classify_impact("The guard blocks all withdrawals")
+                == "liveness-failure")
+        assert (_classify_impact("A paused module blocks the users")
+                == "liveness-failure")
+
+    def test_block_time_assumption_no_expensive_recovery(self):
+        # Escalation of #2522: a normal block-time assumption naming an admin
+        # produced a High expensive-recovery-path scenario.
+        inp = AssumptionLivenessInput(
+            environmentAssumptions=[
+                "The sequencer admin ensures blocks are produced every 2 seconds",
+            ],
+        )
+        report = analyze_assumption_liveness(inp)
+        ids = {s.id for s in report.scenarios}
+        assert "expensive-recovery-path" not in ids
+
+
+# ── #2523: import mutation and the duplicate check ───────────────────
+
+
+class TestImportPurity:
+    def test_analyze_does_not_mutate_input(self, tmp_path):
+        # The import wrote back onto inp.environmentAssumptions, so a second
+        # call on the same (plain mutable dataclass) input kept growing the
+        # ledger. (#2523)
+        art = tmp_path / "prior.json"
+        art.write_text(json.dumps({"assumptions": ["Oracle price feed is fresh"]}))
+        inp = AssumptionLivenessInput(priorPhaseArtifacts=[str(art)])
+        first = analyze_assumption_liveness(inp)
+        second = analyze_assumption_liveness(inp)
+        assert inp.environmentAssumptions == []
+        assert ([r.statement for r in first.ledger]
+                == [r.statement for r in second.ledger])
+
+    def test_imported_duplicates_reported_and_collapsed(self, tmp_path):
+        # Validation ran before the import, so an imported statement that
+        # duplicated a manual one produced three identical ledger rows and an
+        # empty validationErrors. (#2523)
+        a = tmp_path / "a.json"
+        a.write_text(json.dumps({"assumptions": ["Oracle price feed is always fresh"]}))
+        b = tmp_path / "b.json"
+        b.write_text(json.dumps({"assumptions": ["Oracle price feed is always fresh"]}))
+        inp = AssumptionLivenessInput(
+            manualAssumptions=["Oracle price feed is always fresh"],
+            priorPhaseArtifacts=[str(a), str(b)],
+        )
+        report = analyze_assumption_liveness(inp)
+        assert len(report.ledger) == 1
+        assert any("Duplicate" in e for e in report.validationErrors)
+
+    def test_distinct_imports_still_merged(self, tmp_path):
+        art = tmp_path / "prior.json"
+        art.write_text(json.dumps(
+            {"assumptions": ["Relayer is online", "Fees are paid"]}))
+        inp = AssumptionLivenessInput(
+            manualAssumptions=["Oracle is fresh"],
+            priorPhaseArtifacts=[str(art)],
+        )
+        report = analyze_assumption_liveness(inp)
+        assert len(report.ledger) == 3
+        assert report.validationErrors == []
+
+
+# ── #2548: unreachable guard after the timing fallback ───────────────
+
+
+def test_no_traffic_fallback_guard_is_not_dead_code():
+    # The second `if not triggered: return []` after the timing/environment
+    # fallback could never fire — the fallback selects a strict superset of the
+    # timing rows `_has_timing` just asserted — so it read as a real
+    # degradation path that an auditor could waste time reasoning about. (#2548)
+    import inspect
+    code = [ln for ln in inspect.getsource(_gen_no_traffic).splitlines()
+            if not ln.strip().startswith("#")]
+    assert "\n".join(code).count("return []") == 1
+
+
+def test_no_traffic_always_fires_for_a_timing_ledger():
+    # The invariant that makes the removed guard dead: any ledger with a timing
+    # row yields the scenario. (#2548)
+    for stmt in ("Message expiry is 7 days", "Deadline of 24 hours for claim",
+                 "Message TTL is 60 seconds"):
+        inp = AssumptionLivenessInput(timingAssumptions=[stmt])
+        ledger = build_ledger(inp)
+        assert any(r.dependencyType == "timing" for r in ledger)
+        assert _gen_no_traffic(ledger, inp)

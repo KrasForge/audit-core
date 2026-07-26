@@ -394,3 +394,147 @@ def test_mcp_tool_folds(tmp_path):
     out = tmp_path / "out"
     payload = asyncio.run(checkpoint_scan(str(repo), str(out)))
     assert any(r["tool"] == "checkpoint-scan" for r in payload["runs"])
+
+
+# -- #2567 regression: the comparator is judged with the branch it drives -----
+
+# FP: the mirror image of the OZ upper-lookup — `if (key <= q) low = mid + 1;
+# else high = mid;` — is the same search written the other way round and returns
+# the identical index. Judging the comparator on its own flagged it as an
+# off-by-one. Must stay quiet.
+MIRRORED_LOOKUP = """
+contract Mirrored {
+    struct Checkpoint { uint32 fromBlock; uint224 votes; }
+
+    function _checkpointsLookup(Checkpoint[] storage ckpts, uint256 blockNumber)
+        private view returns (uint256)
+    {
+        uint256 high = ckpts.length;
+        uint256 low = 0;
+        while (low < high) {
+            uint256 mid = (low + high) / 2;
+            if (ckpts[mid].fromBlock <= blockNumber) {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        return high == 0 ? 0 : ckpts[high - 1].votes;
+    }
+}
+"""
+
+# Still a bug, written without braces: the non-strict `>=` drives `high = mid`,
+# so the checkpoint written at exactly `blockNumber` is dropped. Must stay flagged.
+BAD_NONSTRICT_BRACELESS = """
+contract BadCmpBraceless {
+    struct Checkpoint { uint32 fromBlock; uint224 votes; }
+
+    function getPastVotes(Checkpoint[] storage ckpts, uint256 blockNumber)
+        internal view returns (uint256)
+    {
+        uint256 high = ckpts.length;
+        uint256 low = 0;
+        while (low < high) {
+            uint256 mid = (low + high) / 2;
+            if (ckpts[mid].fromBlock >= blockNumber) high = mid;
+            else low = mid + 1;
+        }
+        return high == 0 ? 0 : ckpts[high - 1].votes;
+    }
+}
+"""
+
+
+def test_mirrored_upper_lookup_quiet():
+    # `if (fromBlock <= blockNumber) low = mid + 1; else high = mid;` is logically
+    # identical to the OZ reference, but the comparator was matched anywhere in the
+    # function without checking which branch it drove, so a correct checkpoint
+    # search was reported as a high-severity off-by-one. (#2567)
+    assert _shapes(MIRRORED_LOOKUP) == set()
+
+
+def test_nonstrict_driving_upper_still_flagged_braceless():
+    # The narrowing fix must not silence the real bug: a non-strict `>=` guarding
+    # `high = mid` drops the checkpoint at exactly `blockNumber`, brace-less
+    # branches included. (#2567)
+    assert "checkpoint-binary-search-offbyone" in _shapes(BAD_NONSTRICT_BRACELESS)
+
+
+# -- #2568 regression: an abstract votes base is not a missing hook -----------
+
+# FP: OZ v5 `contracts/governance/utils/Votes.sol`, the canonical ERC-5805 base.
+# It owns delegation and the checkpoint machinery but holds no token balances —
+# it defines `_transferVotingUnits` for the derived token's `_update` to call and
+# leaves `_getVotingUnits` abstract. The hook lives in `ERC20Votes.sol`, a
+# different file, so its absence here is the design. Must stay quiet.
+OZ_V5_VOTES_BASE = """
+abstract contract Votes is Context, EIP712, Nonces, IERC5805 {
+    mapping(address account => address) private _delegatee;
+    mapping(address delegatee => Checkpoints.Trace208) private _delegateCheckpoints;
+
+    function delegates(address account) public view virtual returns (address) {
+        return _delegatee[account];
+    }
+
+    function delegate(address delegatee) public virtual {
+        address account = _msgSender();
+        _delegate(account, delegatee);
+    }
+
+    function _delegate(address account, address delegatee) internal virtual {
+        address oldDelegate = delegates(account);
+        _delegatee[account] = delegatee;
+        _moveDelegateVotes(oldDelegate, delegatee, _getVotingUnits(account));
+    }
+
+    function _transferVotingUnits(address from, address to, uint256 amount)
+        internal virtual
+    {
+        _moveDelegateVotes(delegates(from), delegates(to), amount);
+    }
+
+    function _moveDelegateVotes(address from, address to, uint256 amount) private {
+        _push(_delegateCheckpoints[from], _subtract, SafeCast.toUint208(amount));
+    }
+
+    function _writeCheckpoint(uint256 amount) private {}
+
+    function _getVotingUnits(address) internal view virtual returns (uint256);
+}
+"""
+
+# Still a bug: this contract only *calls* `_transferVotingUnits` (it defines no
+# such primitive and no abstract voting-unit accessor), so it is the consumer, not
+# an abstract base — delegation with no move-on-transfer hook stays flagged.
+CALLS_TRANSFER_UNITS_NO_HOOK = """
+contract CallsUnits {
+    struct Checkpoint { uint32 fromBlock; uint224 votes; }
+    mapping(address => address) private _delegates;
+    mapping(address => Checkpoint[]) private _checkpoints;
+    mapping(address => uint256) private _balances;
+
+    function delegate(address delegatee) public {
+        _delegates[msg.sender] = delegatee;
+        _transferVotingUnits(msg.sender, delegatee, _balances[msg.sender]);
+    }
+
+    function _writeCheckpoint(Checkpoint[] storage ckpts, uint256 a) private {}
+}
+"""
+
+
+def test_oz_v5_votes_base_quiet():
+    # Rule 10.8b fired on OZ v5 `Votes.sol` itself: it defines `_delegate` /
+    # `_moveDelegateVotes` and deliberately exposes `_transferVotingUnits` for the
+    # derived token's `_update`, which lives in `ERC20Votes.sol` — a high-severity
+    # false alarm on the canonical ERC-5805 base. (#2568)
+    assert _shapes(OZ_V5_VOTES_BASE) == set()
+
+
+def test_calling_transfer_voting_units_without_hook_still_flagged():
+    # The abstract-base carve-out keys on *defining* the primitive: a contract that
+    # merely calls `_transferVotingUnits` is the consumer that owes the
+    # move-on-transfer hook, so it must stay flagged. (#2568)
+    assert ("delegation-not-moved-on-transfer"
+            in _shapes(CALLS_TRANSFER_UNITS_NO_HOOK))

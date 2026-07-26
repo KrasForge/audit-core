@@ -25,16 +25,18 @@ import shutil
 import time
 from pathlib import Path
 
+from audit_core.dyn_dedupe import dedupe_dynamic_results
 from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
     EntryPoint,
     Invariant,
     _augment_with_library,
+    _contract_body,
     _ident,
     _primary_contract,
     extract_entry_points,
     invariants_from_artefacts,
 )
-from audit_core.runner import run
+from audit_core.runner import run, save_raw
 
 _SPEC_REL_DIR = "certora/specs"
 _CONF_REL_DIR = "certora"
@@ -129,6 +131,48 @@ def _cvl_return_clause(ep: EntryPoint) -> str:
     return f"returns ({', '.join(types)})"
 
 
+#: A public state variable whose compiler-generated getter takes NO argument:
+#: not a mapping, not an array. Those getters are exactly what a discovered or
+#: seeded invariant calls, and they were never declared. (#2249, #2270)
+_PUBLIC_VAR_RE = re.compile(
+    r"^[ \t]*(?P<type>[A-Za-z_]\w*(?:\s*\.\s*\w+)?)\s+"
+    r"(?:public)\s+(?:constant\s+|immutable\s+)?(?P<name>\w+)\s*(?:=|;)",
+    re.MULTILINE,
+)
+#: Solidity value types whose CVL return type is the same token.
+_CVL_VALUE_TYPES = re.compile(r"^(?:u?int\d*|address|bool|bytes\d+)$")
+
+
+def _public_state_getters(source_text: str, contract: str) -> list[EntryPoint]:
+    """Zero-arg getters generated for the target's public state variables. (#2249)
+
+    ``_methods_block`` was built only from ``extract_entry_points``, which parses
+    explicit ``function`` declarations — so ``uint256 public totalAssets;`` was
+    never declared, and a CVL ``invariant`` body calling ``totalAssets()`` bare
+    (env-less, which requires an ``envfree`` declaration) made the Prover reject
+    the whole spec: the Certora lane then produced nothing at all.
+
+    Only value-typed variables are emitted: a struct/mapping/array getter's CVL
+    signature is not derivable from the declaration alone, and a wrong one is as
+    fatal as a missing one.
+    """
+    if not source_text or not contract:
+        return []
+    body = _contract_body(source_text, contract)
+    out: list[EntryPoint] = []
+    seen: set[str] = set()
+    for m in _PUBLIC_VAR_RE.finditer(body):
+        sol_type = m.group("type").replace(" ", "")
+        name = m.group("name")
+        if name in seen or not _CVL_VALUE_TYPES.match(sol_type):
+            continue
+        seen.add(name)
+        out.append(EntryPoint(
+            name=name, param_types=(), mutability="view",
+            return_types=(sol_type,)))
+    return out
+
+
 def _methods_block(entry_points: list[EntryPoint]) -> list[str]:
     """Declare view/pure getters so invariants can call them.
 
@@ -164,6 +208,7 @@ def generate_cvl_spec(
     invariants: list[Invariant],
     contract: str,
     entry_points: list[EntryPoint] | None = None,
+    source_text: str = "",
 ) -> str:
     """Emit a ``<Contract>.spec`` CVL scaffold from the discovered invariants.
 
@@ -173,7 +218,16 @@ def generate_cvl_spec(
     ABI return types (``envfree`` so invariant expressions can call them
     directly), covering both zero-arg and arg-taking getters.
     """
-    eps = entry_points or []
+    # Public state variables generate zero-arg getters that discovered and seeded
+    # invariants overwhelmingly reference, but `extract_entry_points` only parses
+    # explicit `function` declarations — so they were never declared `envfree`
+    # and the Prover rejected the whole spec. (#2249)
+    eps = list(entry_points or [])
+    declared = {ep.name for ep in eps}
+    eps += [
+        g for g in _public_state_getters(source_text, contract)
+        if g.name not in declared
+    ]
     lines = [
         "// SPDX-License-Identifier: UNLICENSED",
         f"// Certora CVL specification for {contract}.",
@@ -234,8 +288,20 @@ def generate_certora_conf(
 
     ``verify`` binds the contract to its generated spec; ``solc`` is derived from
     *solc_version* (a fingerprint compiler version) when supplied. Paths are kept
-    relative to *repo* so ``certoraRun`` resolves them from the repo root.
+    relative to *repo* so ``certoraRun`` resolves them from the repo root — an
+    absolute *source_rel*/*spec_rel* is re-expressed relative to *repo*, which
+    the parameter previously only implied. (#2331)
     """
+    def _rel(path: str) -> str:
+        if not path:
+            return path
+        try:
+            return str(Path(path).relative_to(Path(repo)))
+        except ValueError:
+            return path
+
+    source_rel = _rel(source_rel)
+    spec_rel = _rel(spec_rel)
     spec = spec_rel or f"{_SPEC_REL_DIR}/{contract}.spec"
     conf: dict = {
         "files": [source_rel] if source_rel else [],
@@ -254,8 +320,13 @@ def generate_certora_conf(
 # -- run integration ---------------------------------------------------------
 
 _STATUS_PASS = ("SUCCESS", "SUCCEEDED", "PASSED", "VERIFIED", "PASS")
-_STATUS_FAIL = ("VIOLATED", "FAILED", "FAIL", "ERROR", "TIMEOUT", "UNKNOWN")
-_ALL_STATUSES = _STATUS_PASS + _STATUS_FAIL
+_STATUS_FAIL = ("VIOLATED", "FAILED", "FAIL")
+#: "Not proven" is not "violated". ERROR/TIMEOUT/UNKNOWN mean the rule was never
+#: decided — and `[ERROR]` also matches a *setup* failure line, so a
+#: `[ERROR] Compilation failed: could not find solc8.19 on PATH` became a
+#: high-severity formal-verification finding named `Compilation`. (#2250)
+_STATUS_INCONCLUSIVE = ("ERROR", "TIMEOUT", "UNKNOWN")
+_ALL_STATUSES = _STATUS_PASS + _STATUS_FAIL + _STATUS_INCONCLUSIVE
 _STATUS_ALT = "|".join(_ALL_STATUSES)
 # "name: STATUS" / "name = STATUS" (Certora verification summary lines).
 _KV_RE = re.compile(
@@ -271,15 +342,27 @@ _RULE_RE = re.compile(
     re.IGNORECASE)
 
 
-def parse_certora_output(text: str) -> dict:
-    """Extract per-rule pass/fail from ``certoraRun`` output.
+def parse_certora_output(
+    text: str, known_rules: set[str] | frozenset[str] | None = None,
+) -> dict:
+    """Extract per-rule pass/fail/undecided from ``certoraRun`` output.
 
-    Returns ``{"proven": [...names], "violations": [{"name", "counterexample"}]}``.
-    Several console shapes are tolerated (``name: SUCCESS``, ``[VIOLATED] name``,
-    ``rule name VIOLATED``); the first status seen for a name wins.
+    Returns ``{"proven": [...names], "violations": [{"name", "counterexample"}],
+    "inconclusive": [{"name", "verdict"}]}``. Several console shapes are
+    tolerated (``name: SUCCESS``, ``[VIOLATED] name``, ``rule name VIOLATED``);
+    the first status seen for a name wins.
+
+    *known_rules*, when given, is the set of rule/invariant names the generated
+    spec actually declares. ``_KV_RE`` matches ANY ``identifier: STATUS`` line
+    anywhere in the console stream, so a JSON progress payload containing
+    ``"status": "VERIFIED"`` produced ``proven: ["status"]`` — a fabricated proof
+    that also satisfied the #1139 "recognised verdict" guard and let ``ok: true``
+    through. Cross-checking against the spec's own rule names removes that whole
+    class. (#2293)
     """
     proven: list[str] = []
     violations: list[dict] = []
+    inconclusive: list[dict] = []
     seen: set[str] = set()
     for line in text.splitlines():
         m = _KV_RE.match(line) or _BRACKET_RE.search(line) or _RULE_RE.search(line)
@@ -288,13 +371,24 @@ def parse_certora_output(text: str) -> dict:
         name = m.group("name")
         if name in seen:
             continue
+        # Fail open on an empty set (nothing declared ⇒ nothing to cross-check
+        # against); otherwise only a name the generated spec actually declares
+        # may become a verdict. (#2293)
+        if known_rules and name not in known_rules:
+            continue
         status = m.group("status").upper()
         seen.add(name)
         if status in _STATUS_PASS:
             proven.append(name)
+        elif status in _STATUS_INCONCLUSIVE:
+            inconclusive.append({"name": name, "verdict": status.lower()})
         else:
             violations.append({"name": name, "counterexample": line.strip()})
-    return {"proven": proven, "violations": violations}
+    return {
+        "proven": proven,
+        "violations": violations,
+        "inconclusive": inconclusive,
+    }
 
 
 def _verdict_status(verdict: object) -> str:
@@ -330,14 +424,22 @@ def _parse_certora_report_json(report: dict) -> dict | None:
         return None
     proven: list[str] = []
     violations: list[dict] = []
+    inconclusive: list[dict] = []
     for name, verdict in rules.items():
         status = _verdict_status(verdict)
         if status in _STATUS_PASS:
             proven.append(str(name))
+        elif status in _STATUS_INCONCLUSIVE or not status:
+            # ERROR / TIMEOUT / an unrecognised verdict means the rule was never
+            # *decided*. Calling it a violation manufactured a high-severity
+            # formal finding out of a setup failure. (#2250)
+            inconclusive.append(
+                {"name": str(name), "verdict": (status or "unknown").lower()})
         else:
             violations.append(
-                {"name": str(name), "counterexample": f"{name}: {status or 'UNKNOWN'}"})
-    return {"proven": proven, "violations": violations}
+                {"name": str(name), "counterexample": f"{name}: {status}"})
+    return {
+        "proven": proven, "violations": violations, "inconclusive": inconclusive}
 
 
 # Clock / mtime-granularity slack when scoping reports to the current run start.
@@ -382,7 +484,10 @@ def _find_certora_report(repo: Path, min_mtime: float | None = None) -> Path | N
 
 
 def parse_certora_results(
-    repo: Path, text: str, min_mtime: float | None = None,
+    repo: Path,
+    text: str,
+    min_mtime: float | None = None,
+    known_rules: set[str] | frozenset[str] | None = None,
 ) -> dict:
     """Parse rule results, preferring Certora's JSON report over console text.
 
@@ -408,7 +513,7 @@ def parse_certora_results(
             parsed = _parse_certora_report_json(report)
             if parsed is not None:
                 return parsed
-    return parse_certora_output(text)
+    return parse_certora_output(text, known_rules)
 
 
 def _to_violations(violations: list[dict]) -> list[dict]:
@@ -447,20 +552,37 @@ def _to_test_runs(parsed: dict, contract: str) -> list[dict]:
             "counterexample": v.get("counterexample", ""),
             "duration": "", "coverage": "", "notes": "",
         })
+    # An undecided rule is recorded so it is not silently absent, but with
+    # `result: inconclusive`, which the p5 consumers exclude from the
+    # tested/verified sets. It is neither a proof nor a violation. (#2250)
+    for u in parsed.get("inconclusive") or []:
+        runs.append({
+            "method": "formal", "tool": "certora", "target": contract,
+            "property": u["name"], "result": "inconclusive", "counterexample": "",
+            "duration": "", "coverage": "",
+            "notes": f"certora reported {u['verdict']}: rule not decided",
+        })
     return runs
 
 
 def _select_target(
     sources: list[tuple[str, str]], target_name: str | None,
 ) -> tuple[str, str, list[EntryPoint]] | None:
-    """Pick the source with the most state-changing entry points (or a named one)."""
+    """Pick the source with the most state-changing entry points (or a named one).
+
+    Extraction is scoped to the file's resolved target contract. Unscoped, a
+    function declared only on a sibling ``interface`` or helper contract in the
+    same file was attributed to the target, inflating the state-changing count
+    (so the "busiest target" slot could go to the wrong file) and feeding
+    downstream generators methods the target does not expose. (#2269)
+    """
     best: tuple[str, str, list[EntryPoint]] | None = None
     best_count = -1
     for path, text in sources:
-        eps = extract_entry_points(text)
         contract = _primary_contract(text, Path(path).stem)
         if target_name and contract != target_name:
             continue
+        eps = extract_entry_points(text, contract)
         state_changing = sum(
             1 for e in eps if e.mutability not in ("view", "pure"))
         if state_changing > best_count:
@@ -477,6 +599,7 @@ def write_certora_scaffold(
     entry_points: list[EntryPoint],
     invariants: list[Invariant],
     solc_version: str = "",
+    source_text: str = "",
 ) -> dict:
     """Write ``<Contract>.spec`` and ``<Contract>.conf`` under ``certora/``.
 
@@ -491,7 +614,7 @@ def write_certora_scaffold(
     (repo / _SPEC_REL_DIR).mkdir(parents=True, exist_ok=True)
     (repo / _CONF_REL_DIR).mkdir(parents=True, exist_ok=True)
     (repo / spec_rel).write_text(
-        generate_cvl_spec(invariants, contract, entry_points))
+        generate_cvl_spec(invariants, contract, entry_points, source_text))
     conf = generate_certora_conf(
         repo, contract, solc_version, source_rel=source_rel, spec_rel=spec_rel)
     (repo / conf_rel).write_text(json.dumps(conf, indent=2) + "\n")
@@ -534,7 +657,8 @@ def run_certora(
     result: dict = {
         "tool": "certora", "available": False, "ran": False, "ok": False,
         "skippedReason": "", "contract": "", "generatedFiles": [],
-        "violations": [], "provenProperties": [], "testRuns": [],
+        "violations": [], "provenProperties": [], "inconclusiveProperties": [],
+        "testRuns": [],
     }
 
     selected = _select_target(gather_sources(repo), target_name)
@@ -550,7 +674,8 @@ def run_certora(
         invs = _augment_with_library(invs, text)
 
     solc_version = _solc_from_fingerprint(fingerprint)
-    manifest = write_certora_scaffold(repo, contract, path, eps, invs, solc_version)
+    manifest = write_certora_scaffold(
+        repo, contract, path, eps, invs, solc_version, source_text=text)
     result["contract"] = contract
     result["generatedFiles"] = manifest["generatedFiles"]
     result["specPath"] = manifest["specPath"]
@@ -572,21 +697,45 @@ def run_certora(
     run_start = time.time()
     proc = run(["certoraRun", manifest["confPath"]], cwd=repo, timeout=timeout)
     out = (proc.stdout or "") + "\n" + (proc.stderr or "")
-    parsed = parse_certora_results(repo, out, min_mtime=run_start)
+    # certoraRun's console output carries the report URL and the rule verdicts;
+    # `output_dir` existed purely for interface parity, so the only copy was
+    # discarded after parsing and the "inspect the Certora report" instruction
+    # below could not be followed. Persist it under `raw/`. (#2340)
+    save_raw(output_dir, "certora", out)
+    # Only the rule names the generated spec declares may become verdicts: the
+    # console parser otherwise matched any `identifier: STATUS` line and invented
+    # proven properties from JSON progress payloads. (#2293)
+    known_rules = {_ident(inv.id) for inv in invs} | {inv.id for inv in invs}
+    parsed = parse_certora_results(
+        repo, out, min_mtime=run_start, known_rules=known_rules)
     result["ran"] = True
     result["violations"] = _to_violations(parsed["violations"])
     result["provenProperties"] = _to_proven(parsed["proven"])
+    result["inconclusiveProperties"] = [
+        {"property": u["name"], "tool": "certora", "verdict": u["verdict"]}
+        for u in parsed.get("inconclusive") or []
+    ]
     result["testRuns"] = _to_test_runs(parsed, contract)
-    recognised = bool(parsed["proven"] or parsed["violations"])
+    recognised = bool(
+        parsed["proven"] or parsed["violations"] or parsed.get("inconclusive"))
     # A returncode of 0 with no recognised verdicts is NOT a clean result:
     # certoraRun's console output is a progress log + report URL that may name
     # no rules, which would otherwise let a genuinely VIOLATED run read as clean
     # (#1139). Require at least one recognised verdict and no violations.
-    result["ok"] = proc.returncode == 0 and not parsed["violations"] and recognised
+    # An undecided rule is not a clean result either. (#2250)
+    result["ok"] = (
+        proc.returncode == 0
+        and not parsed["violations"]
+        and not parsed.get("inconclusive")
+        and bool(parsed["proven"])
+    )
     if proc.returncode == 0 and not recognised:
         result["skippedReason"] = (
             "certoraRun exited 0 but emitted no parseable rule verdicts; "
-            "not treating as clean (inspect the Certora report)")
+            "not treating as clean (inspect the Certora report"
+            + (f"; console output saved under {output_dir / 'raw' / 'certora.txt'}"
+               if output_dir else "")
+            + ")")
     return result
 
 
@@ -607,4 +756,7 @@ def fold_into_test_results(existing: dict | None, result: dict) -> dict:
     proven = list(data.get("provenProperties") or [])
     proven.extend(result.get("provenProperties") or [])
     data["provenProperties"] = proven
-    return data
+    # Idempotent: folding the same run twice (halmos_check then
+    # formal_verify, or a re-run while tuning) must not duplicate a
+    # violation or a proven property. (#2254, #2295)
+    return dedupe_dynamic_results(data)

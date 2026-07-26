@@ -14,7 +14,12 @@ from ._solparse import line_of as _line_of
 from ._solparse import strip_noncode
 
 _PRAGMA_RE = re.compile(r"pragma\s+solidity\s+([^;]+);")
-_CARET_RE = re.compile(r"\^")
+# ``^`` floats within the minor version, ``~`` within the patch version. Both
+# are range operators, and ``_resolve_range`` below already resolves them to the
+# SAME interval (``~0.8.0`` and ``^0.8.0`` are both ``[0.8.0, 0.9.0)``), so the
+# two halves of this module used to disagree: a tilde range read as pinned and
+# was never reported. The Vyper sibling counts ``~`` as floating too (#2676).
+_RANGE_OP_RE = re.compile(r"[\^~]")
 _GT_RE = re.compile(r">")
 _LT_RE = re.compile(r"<")
 _OUTDATED_RE = re.compile(r"0\s*\.\s*[0-7]\s*\.")
@@ -41,8 +46,9 @@ class PragmaIssue:
 
 
 def _is_floating(constraint: str) -> bool:
-    # A caret floats within the minor version; an unbounded >= / > floats above.
-    if _CARET_RE.search(constraint):
+    # A caret/tilde floats within the minor/patch version; an unbounded >= / >
+    # floats above. An explicitly bounded range (>=x <y) stays pinned enough.
+    if _RANGE_OP_RE.search(constraint):
         return True
     return bool(_GT_RE.search(constraint) and not _LT_RE.search(constraint))
 
@@ -176,6 +182,30 @@ class MiscompIssue:
     severity: str
 
 
+# SOL-2023-1 trigger (solc ``MissingSideEffectsOnSelectorAccess``). The bug
+# drops the side effects of the expression the ``.selector`` is READ FROM --
+# ``h().f.selector`` never runs ``h()`` -- so the trigger has to look at that
+# base expression, not at whatever follows the read. The old pattern
+# ``\.selector\b[^;\n{}]*\b\w+\s*\(`` matched ANY call-shaped token later in the
+# same statement, so canonical OpenZeppelin SafeERC20 --
+# ``abi.encodeWithSelector(IERC20.transferFrom.selector, from, address(this), v)``
+# -- raised a medium/high-confidence finding off the ``address(`` conversion
+# (#2673). We now require a call in the base member chain whose callee is a
+# whole, lowercase-initial identifier and not an elementary-type conversion: by
+# the Solidity naming convention a PascalCase ``IERC20(token).transfer.selector``
+# is a cast, which has no side effects to lose, and casts are what dominate real
+# code. The argument span excludes parentheses so an ENCLOSING call cannot lend
+# its ``(`` to a cast base (``g(IERC20(t).transfer.selector)``); a nested-call
+# base is withheld with it. A base we cannot show is side-effecting is withheld,
+# not guessed.
+_SELECTOR_SIDE_EFFECT = (
+    r"(?<![\w$.])"                                    # a whole identifier ...
+    r"(?!(?:address|payable|bool|string|u?int\d*|bytes\d*|type)\s*\()"
+    r"[a-z_$][\w$]*\s*\([^;{}()]*\)"                  # ... that is called ...
+    r"(?:\s*\.\s*[A-Za-z_$][\w$]*)*"                  # ... member chain ...
+    r"\s*\.\s*selector\b"                             # ... then .selector
+)
+
 # The advisory matrix. Rows mirror taxonomy class 35 (35.1 - 35.10). Forbidden
 # ranges are half-open ``[lo, hi)``; an empty ``patterns`` tuple is a blanket
 # (version-only) advisory such as the compiler floors.
@@ -185,12 +215,12 @@ _ADVISORIES: tuple[Advisory, ...] = (
         "SOL-2023-3", (0, 8, 5), (0, 8, 23), (r"\bverbatim_\d+i",),
         "Yul verbatim blocks may be wrongly deduplicated; storage/memory side "
         "effects of an assembly verbatim block can be dropped"),
-    # 35.2 -- SOL-2023-1: ``.selector`` in a side-effecting compound expression.
+    # 35.2 -- SOL-2023-1: ``.selector`` read from a side-effecting expression.
     Advisory(
         "SOL-2023-1", (0, 6, 2), (0, 8, 21),
-        (r"\.selector\b[^;\n{}]*\b\w+\s*\(",),
-        "a function-type .selector read inside a side-effecting expression is "
-        "mis-evaluated without via-IR; pin an advisory-clean solc or use viaIR"),
+        (_SELECTOR_SIDE_EFFECT,),
+        "a .selector read from a call result drops that call's side effects "
+        "without via-IR; pin an advisory-clean solc or use viaIR"),
     # 35.3 -- SOL-2022-7: storage writes lost before inline-asm return/stop.
     Advisory(
         "SOL-2022-7", (0, 8, 13), (0, 8, 17),

@@ -24,6 +24,7 @@ import re
 from dataclasses import dataclass
 
 from ._solparse import line_of as _line_of
+from ._solparse import strip_noncode
 
 # A state variable: an identifier that immediately follows a visibility keyword
 # (with optional constant / immutable) and ends the declaration. Function
@@ -190,15 +191,25 @@ def find_identifier_issues(
 ) -> list[IdentifierIssue]:
     """Flag parameters shadowing state variables and homoglyph tokens."""
     issues: list[IdentifierIssue] = []
-    for path, text in sources:
-        state_vars = set(_STATE_VAR_RE.findall(text))
+    for path, raw in sources:
+        # The shadowing pass reads *code only*. Run over the raw text, a
+        # commented-out ``// uint256 public fee;`` fabricated a state variable and
+        # a ``function pay(uint256 amount)`` quoted in NatSpec or in a selector
+        # string fabricated a whole function header, so a clean contract reported
+        # shadowing that does not exist (#2577). strip_noncode blanks each
+        # comment / string span to spaces of the same length, so offsets — and
+        # hence every ``_line_of`` result and the raw-source snippet below — are
+        # unchanged. The homoglyph pass below stays on the raw text: comments and
+        # string literals are deliberately its surface.
+        code = strip_noncode(raw)
+        state_vars = set(_STATE_VAR_RE.findall(code))
 
-        for m in _FUNC_RE.finditer(text):
-            line = _line_of(text, m.start())
+        for m in _FUNC_RE.finditer(code):
+            line = _line_of(code, m.start())
             open_idx = m.end() - 1
-            close_idx = _matching_paren(text, open_idx)
-            snippet = text[m.start():min(close_idx + 1, len(text))].strip()[:120]
-            for param in _split_top_level(text[open_idx + 1:close_idx]):
+            close_idx = _matching_paren(code, open_idx)
+            snippet = raw[m.start():min(close_idx + 1, len(raw))].strip()[:120]
+            for param in _split_top_level(code[open_idx + 1:close_idx]):
                 name = _param_name(param)
                 if name and name in state_vars:
                     issues.append(IdentifierIssue(
@@ -207,12 +218,12 @@ def find_identifier_issues(
                         "assignment inside the body updates the parameter, not "
                         "storage, rename the parameter"))
 
-        for m in _WORD_RE.finditer(text):
+        for m in _WORD_RE.finditer(raw):
             word = m.group(0)
             bad = _homoglyph_of(word)
             if bad is not None:
                 issues.append(IdentifierIssue(
-                    "confusable-homoglyph", path, _line_of(text, m.start()),
+                    "confusable-homoglyph", path, _line_of(raw, m.start()),
                     word,
                     f"token contains '{bad}' (U+{ord(bad):04X}), a non-Latin "
                     f"code point that renders as Latin '{_CONFUSABLES[bad]}'; a "

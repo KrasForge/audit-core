@@ -266,8 +266,15 @@ def classify_rounding(source_text: str, file: str = "") -> list[RoundingIssue]:
 # * price` (a real divide-before-multiply once the scaling denominator is applied)
 # is still caught, while the bare `amount / 10 ** 18` idiom stays quiet.
 # (re-review of #1867)
+# Closing parens between the divisor and the `*` are also skipped, so the
+# parenthesised form `(a / b) * c` - the way the shape is most often written -
+# is caught rather than silently missed; the character class already admitted
+# `]` (`arr[i / n] * m`), so `)` only makes the two brackets symmetric. The
+# `(?!\*)` exponent guard still runs after the parens, so `(a / 10 ** 18)` on
+# its own stays quiet. (#2800)
 _DIVMUL_RE = re.compile(
-    r"/\s*[A-Za-z0-9_.\[\]]+(?:\s*\*\*\s*[A-Za-z0-9_.\[\]]+)?\s*\*(?!\*)")
+    r"/\s*[A-Za-z0-9_.\[\]]+(?:\s*\*\*\s*[A-Za-z0-9_.\[\]]+)?"
+    r"(?:\s*\))*\s*\*(?!\*)")
 _UNCHECKED_RE = re.compile(r"\bunchecked\s*\{")
 _SUB_RE = re.compile(r"[\w)\]]\s*-\s*[\w(]")
 # A first-deposit branch (share price is undefined when supply is zero).

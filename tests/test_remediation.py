@@ -246,7 +246,7 @@ def test_verify_deployment_commit_mismatch(tmp_path: Path) -> None:
 
 
 def test_operational_readiness_empty(tmp_path: Path) -> None:
-    op = assess_operational_readiness(tmp_path, skip_tools=True)
+    op = assess_operational_readiness(tmp_path)
     assert isinstance(op, OperationalReadiness)
     assert op.keyManagement == ""
     assert op.monitoring == []
@@ -267,7 +267,7 @@ contract Gov is Ownable, Pausable {
     }
 }
 """)
-    op = assess_operational_readiness(tmp_path, skip_tools=True)
+    op = assess_operational_readiness(tmp_path)
     assert "Ownable" in op.keyManagement or "access control" in op.keyManagement.lower()
     assert "emergency" in op.emergencyProcedures.lower() or len(op.emergencyProcedures) > 0
     assert "FeeUpdated" in op.monitoring
@@ -284,7 +284,7 @@ contract E {
     }
 }
 """)
-    op = assess_operational_readiness(tmp_path, skip_tools=True)
+    op = assess_operational_readiness(tmp_path)
     assert "A" in op.monitoring
     assert "B" in op.monitoring
 
@@ -595,3 +595,59 @@ def test_run_remediation_sets_storage_layout_safe_from_review(tmp_path: Path) ->
             tmp_path, {}, report=report, prior_review=prior_review, skip_tools=True,
         )
     assert result.fixes[0].storageLayoutSafe is False
+
+
+# ── the fix set is chosen by content, identically at both entrypoints ─────────
+
+
+def _seed_fix_set(out: Path, p4: dict | None, p7: dict | None) -> None:
+    if p4 is not None:
+        (out / "p4_manual_review").mkdir(parents=True, exist_ok=True)
+        (out / "p4_manual_review" / "findings.json").write_text(json.dumps(p4))
+    if p7 is not None:
+        (out / "p7_severity_triage").mkdir(parents=True, exist_ok=True)
+        (out / "p7_severity_triage" / "triaged-findings.json").write_text(json.dumps(p7))
+
+
+def test_select_fix_set_falls_back_on_emptiness_not_absence() -> None:
+    """A findings.json that exists but holds nothing is an *empty* fix set, not
+    the fix set — `apply_finding_proposals([])` writes exactly that shape, so a
+    first-existing-path rule would verify a fix branch against zero findings
+    while the triaged set sat right next to it. (#2437)"""
+    from audit_core.phases.p9_remediation.fix_set import select_fix_set
+
+    triaged = {"findings": [{"id": "H-01"}]}
+    assert select_fix_set({"findings": []}, triaged) == triaged
+    assert select_fix_set({}, triaged) == triaged
+    assert select_fix_set({"findings": [{"id": "M-02"}]}, triaged)["findings"][0]["id"] == "M-02"
+
+
+def test_cli_and_mcp_agree_on_the_fix_set(tmp_path: Path) -> None:
+    """Same audit-output, same fix set — whichever entrypoint drives Phase 9.
+
+    The CLI used `_load_json`'s first-existing-path fallback while the MCP tools
+    fell back on emptiness, so an empty-but-present p4 findings.json made the
+    two produce different remediation verdicts from identical inputs. (#2437)
+    """
+    from audit_core.cli import _load_fix_set
+    from audit_core.mcp_server import _load_findings_with_fallback
+
+    triaged = {"findings": [{"id": "H-01", "title": "t", "severity": "High"}]}
+    for p4 in ({"findings": []}, None, {"findings": [{"id": "M-02"}]}):
+        out = tmp_path / f"out{abs(hash(json.dumps(p4)))}"
+        _seed_fix_set(out, p4, triaged)
+        cli_set = _load_fix_set(None, out / "p4_manual_review", out / "p7_severity_triage")
+        assert cli_set == _load_findings_with_fallback(out), p4
+
+
+def test_cli_fix_set_honours_an_explicit_findings_path(tmp_path: Path) -> None:
+    """Naming a file is naming the fix set — no content fallback past it. (#2437)"""
+    from audit_core.cli import _load_fix_set
+
+    out = tmp_path / "out"
+    _seed_fix_set(out, {"findings": [{"id": "M-02"}]}, {"findings": [{"id": "H-01"}]})
+    explicit = tmp_path / "chosen.json"
+    explicit.write_text(json.dumps({"findings": []}))
+    assert _load_fix_set(explicit, out / "p4_manual_review", out / "p7_severity_triage") == {
+        "findings": []
+    }

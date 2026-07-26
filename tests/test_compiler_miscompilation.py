@@ -69,11 +69,16 @@ def test_sol_2023_3_quiet_on_safe():
 
 
 def _selector(ver: str) -> str:
+    # SOL-2023-1 drops the side effects of the expression the `.selector` is
+    # READ FROM: `mutate().g.selector` never runs `mutate()`. The old fixture
+    # put the call on the other side of the read (`reg(this.f.selector,
+    # mutate())`), encoding a trigger that matched any call-shaped token in the
+    # statement — and so fired on canonical SafeERC20's `address(this)` (#2673).
     return (f"pragma solidity {ver};\ncontract C {{\n"
-            "  function f(bytes4 a) external {\n"
-            "    reg(this.f.selector, mutate());\n"
-            "  }\n  function mutate() internal returns (uint) {}\n"
-            "  function reg(bytes4 s, uint u) internal {}\n}\n")
+            "  function f() external {\n"
+            "    reg(mutate().g.selector);\n"
+            "  }\n  function mutate() internal returns (C) {}\n"
+            "  function reg(bytes4 s) internal {}\n}\n")
 
 
 def test_sol_2023_1_fires_on_forbidden():

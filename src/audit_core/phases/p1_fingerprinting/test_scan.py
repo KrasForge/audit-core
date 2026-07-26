@@ -18,6 +18,7 @@ from audit_core.phases.p1_fingerprinting.forge_coverage import (
     records_to_test_coverage,
 )
 from audit_core.runner import log, run, save_raw, which
+from audit_core.sol_scope import in_scope_sol_files
 
 PHASE = "1.2.5"
 
@@ -38,22 +39,55 @@ _FORK_USAGE = re.compile(
 )
 _MAKE_ADDR = re.compile(r'makeAddr\(\s*"([^"]+)"\s*\)')
 
+# Matched against a test's *name* reduced to whitespace-joined word tokens
+# (see `_match_categories`), never against whole-file text, and every token is
+# `\b`-anchored. The old boundary-free alternations searched the whole file, so
+# ordinary identifiers and imports claimed a category as tested: `mev` matched
+# the substring "meV" in `someVault`, and `reentr` matched the `ReentrancyGuard`
+# import in any file that merely uses OZ's guard — telling the auditor that
+# MEV/front-running and reentrancy are already covered by the suite when no such
+# test exists, which suppresses a whole review lane. Claiming a category is
+# tested is the expensive direction to get wrong, so the evidence is now the
+# test name alone; a category named only in a body idiom is withheld. (#3169)
 _CATEGORY_PATTERNS: dict[str, re.Pattern] = {
-    "reentrancy": re.compile(r"(reentrancy|reentrant|reentr)", re.IGNORECASE),
-    "replay": re.compile(r"replay", re.IGNORECASE),
-    "rounding": re.compile(r"(rounding|precision|dust)", re.IGNORECASE),
-    "upgrade": re.compile(r"(upgrade|upgradeability|upgradeable)", re.IGNORECASE),
+    "reentrancy": re.compile(r"\breentran(?:cy|t)\b", re.IGNORECASE),
+    "replay": re.compile(r"\breplay\b", re.IGNORECASE),
+    "rounding": re.compile(r"\b(?:rounding|precision|dust)\b", re.IGNORECASE),
+    "upgrade": re.compile(r"\bupgrade(?:s|d|able|ability)?\b", re.IGNORECASE),
     "access-control": re.compile(
-        r"(onlyOwner|unauthorized|accessControl|onlyRole)", re.IGNORECASE
+        r"\b(?:only ?owner|only ?role|unauthori[sz]ed|access ?control)\b",
+        re.IGNORECASE,
     ),
-    "overflow": re.compile(r"(overflow|underflow)", re.IGNORECASE),
-    "flash-loan": re.compile(r"(flashloan|flashLoan|flash_loan)", re.IGNORECASE),
-    "frontrun": re.compile(r"(frontrun|sandwich|mev)", re.IGNORECASE),
+    "overflow": re.compile(r"\b(?:overflow|underflow)\b", re.IGNORECASE),
+    "flash-loan": re.compile(r"\bflash ?loans?\b", re.IGNORECASE),
+    "frontrun": re.compile(
+        r"\b(?:mev|frontrun(?:ning)?|sandwich)\b", re.IGNORECASE
+    ),
 }
+
+
+def _match_categories(test_names: list[str]) -> list[str]:
+    """Security categories the suite actually *tests*, from its test names.
+
+    Each name is reduced to its ordered word tokens and joined with spaces, so a
+    camelCase Foundry name (``testFlashLoanAttack`` → ``test flash loan
+    attack``) and an English mocha title (``"reverts on reentrancy"``) are both
+    matched by the same `\\b`-anchored patterns. (#3169)
+    """
+    if not test_names:
+        return []
+    haystack = "\n".join(" ".join(_camel_tokens(n)) for n in test_names)
+    return [cat for cat, pat in _CATEGORY_PATTERNS.items() if pat.search(haystack)]
+
 
 # ── formal spec / invariant artifact patterns ──────────────────────────────
 
-_CERTORA_PATTERN = re.compile(r"@custom:certora|rule\s+\w+|invariant\s+\w+")
+# Narrowed to the one unambiguous in-source marker. The pattern also carried
+# `rule\s+\w+` / `invariant\s+\w+`, which fire on ordinary Solidity prose (a
+# `// invariant: totalSupply == sum(balances)` comment is not a Certora
+# artifact); CVL's own `rule`/`invariant` declarations live in the `.spec`/
+# `.cvl` files that `_detect_formal_specs` discovers by extension. (#3171)
+_CERTORA_PATTERN = re.compile(r"@custom:certora")
 _SCRIBBLE_PATTERN = re.compile(r"///\s*#if_succeeds|///\s*#invariant")
 _SMT_PATTERN = re.compile(r"pragma\s+experimental\s+SMTChecker")
 _HALMOS_PATTERN = re.compile(r"\bcheck_\w+|\bhalmos\b")
@@ -87,10 +121,7 @@ def _scan_test_file(fpath: Path, rel: str) -> _TestFileScan:
     fork_refs = len(_FORK_USAGE.findall(content))
     actor_labels = list(dict.fromkeys(_MAKE_ADDR.findall(content)))
 
-    categories: list[str] = []
-    for cat, pat in _CATEGORY_PATTERNS.items():
-        if pat.search(content):
-            categories.append(cat)
+    categories = _match_categories(test_names)
 
     return _TestFileScan(
         path=rel,
@@ -119,6 +150,110 @@ def _find_test_files(repo: Path) -> list[Path]:
         if d.is_dir():
             files.extend(d.rglob("*.t.sol"))
     return sorted(set(files))
+
+
+# ── JS/TS (Hardhat / Truffle) test discovery ───────────────────────────────
+
+# A Hardhat/Truffle suite lives in `test/*.{js,ts}`, not in Solidity, so the
+# *.sol-only discovery above reported a fully tested protocol as having zero
+# tests, `adversarialTestsExist=False`, and *every* contract untested — which
+# downstream turns into a bogus "zero test coverage" attack-surface entry. The
+# mocha/chai suite now gets the same treatment as a Foundry suite. (#2948)
+
+# `it(` / `test(` / `specify(` with a string-literal title. The lookbehind
+# rejects a *method* call — `/re/.test(s)` and `obj.it(` are not test cases.
+_JS_TEST_CASE = re.compile(
+    r"(?<![\w.$])(?:it|test|specify)"
+    r"\s*(?:\.\s*(?:only|skip|failing|concurrent)\s*)?"
+    r"\(\s*[\"'`]([^\"'`]*)"
+)
+# chai/waffle/hardhat-chai-matchers + OpenZeppelin test-helpers revert idioms.
+_JS_REVERT = re.compile(
+    r"\b(?:be\.reverted\w*|revertedWith\w*|expectRevert\w*|rejectedWith"
+    r"|assert\.throws)\b"
+)
+# Deliberately narrow: only the two idioms that unambiguously mean "this test
+# runs against a fork". A loose match here would claim fork coverage the suite
+# does not have, which costs an auditor as much as missing it. (#2948)
+_JS_FORK = re.compile(r"\bhardhat_reset\b|\bforking\s*:")
+# `const [owner, alice] = await ethers.getSigners()` — the JS analogue of
+# Foundry's `makeAddr("alice")` actor labels.
+_JS_SIGNERS = re.compile(
+    r"\[([^\]]*)\]\s*=\s*await\s+[\w.]*ethers\.getSigners\s*\(\s*\)"
+)
+
+_JS_TEST_SUFFIXES = (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs")
+
+# Vendored / generated trees that can sit under a test dir; their contents are
+# not this repo's test suite. (#2948)
+_JS_PRUNE_DIRS = frozenset({
+    "node_modules", "dist", "build", "out", "artifacts", "cache", "coverage",
+    "typechain", "typechain-types", ".git",
+})
+
+
+def _find_js_test_files(repo: Path) -> list[Path]:
+    """Collect JavaScript/TypeScript test files (Hardhat/Truffle mocha suites)
+    from the common test directories. (#2948)
+
+    Every JS/TS file under a test dir is collected, not just ``*.test.*`` —
+    `test/Vault.ts` is the plain Hardhat convention. Counting is content-based
+    (`it(`/`test(`), so a helper file that holds no test case contributes zero.
+    """
+    files: list[Path] = []
+    for name in ("test", "tests", "t", "spec"):
+        d = repo / name
+        if not d.is_dir():
+            continue
+        for ext in _JS_TEST_SUFFIXES:
+            for f in d.rglob(f"*{ext}"):
+                if not f.is_file() or f.name.endswith(".d.ts"):
+                    continue
+                if any(p in _JS_PRUNE_DIRS for p in f.relative_to(repo).parts):
+                    continue
+                files.append(f)
+    return sorted(set(files))
+
+
+def _scan_js_test_file(fpath: Path, rel: str) -> _TestFileScan:
+    """Extract test metadata from a single JS/TS (mocha/chai) test file.
+
+    Returns the same ``_TestFileScan`` shape as the Solidity path so the
+    aggregates and the untested-path heuristic treat both suites alike — a
+    contract named by an `it("… Vault …")` title or by `test/Vault.test.ts`
+    counts as referenced. (#2948)
+    """
+    try:
+        content = fpath.read_text(errors="replace")
+    except OSError:
+        return _TestFileScan(path=rel)
+
+    test_names = [t.strip() for t in _JS_TEST_CASE.findall(content)]
+    revert_count = len(_JS_REVERT.findall(content))
+    fork_refs = len(_JS_FORK.findall(content))
+
+    actor_labels: list[str] = []
+    for group in _JS_SIGNERS.findall(content):
+        for raw in group.split(","):
+            label = raw.strip()
+            # Skips `[, alice]` holes and `...rest` — neither is an actor name.
+            if label.isidentifier():
+                actor_labels.append(label)
+    actor_labels = list(dict.fromkeys(actor_labels))
+
+    categories = _match_categories(test_names)
+
+    return _TestFileScan(
+        path=rel,
+        test_names=test_names,
+        revert_count=revert_count,
+        # A mocha suite carries no invariant-test idiom — withhold rather than
+        # guess one from an English test title.
+        invariant_count=0,
+        fork_refs=fork_refs,
+        actor_labels=actor_labels,
+        categories=categories,
+    )
 
 
 # ── coverage parsing ───────────────────────────────────────────────────────
@@ -243,16 +378,44 @@ def _run_bulloak_check(
 
     missing: list[str] = []
     lines: list[str] = []
+    unparsed: list[str] = []
     for tf in tree_files:
         result = run(["bulloak", "check", str(tf)], cwd=repo, timeout=60)
         raw = (result.stdout or "") + (result.stderr or "")
-        lines.append(f"--- {tf.relative_to(repo)} ---")
+        rel = str(tf.relative_to(repo))
+        lines.append(f"--- {rel} ---")
         lines.append(raw)
-        if result.returncode != 0 and raw.strip():
-            for line in raw.splitlines():
-                stripped = line.strip()
-                if stripped and not stripped.startswith("---"):
-                    missing.append(stripped)
+        if result.returncode == 0:
+            continue
+        # Keep only the lines that actually name a missing branch, mirroring the
+        # p2 parser (`spec_reconstruction._run_bulloak`). Appending every
+        # non-empty line inflated the count several-fold — one real gap emits a
+        # `warn:` line, a `-->` location line and a `warn: 1 check failed …`
+        # summary, i.e. 3 entries for 1 branch — and, when bulloak exited
+        # non-zero for an unrelated reason (an unparseable .tree), fabricated
+        # "missing branches" out of pure error text. The `startswith("---")`
+        # guard could never fire: the separators go into `lines`, not `raw`.
+        # Diagnostics stay in the raw dump. (#3173)
+        matched = 0
+        for line in raw.splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith(("-->", "---")):
+                continue
+            low = stripped.lower()
+            if "missing" in low or "not found" in low:
+                missing.append(stripped)
+                matched += 1
+        if not matched:
+            unparsed.append(rel)
+
+    if unparsed:
+        # empty ≠ clean: bulloak failed on these trees without naming a branch,
+        # so their BTT coverage is unknown, not complete. (#3173)
+        _log(
+            f"bulloak: {len(unparsed)} tree file(s) failed without a "
+            f"missing-branch report (see raw bulloak-check): "
+            f"{', '.join(unparsed[:5])}"
+        )
 
     save_raw(output_dir, "bulloak-check", "\n".join(lines))
     _log(f"bulloak: {len(tree_files)} tree files, {len(missing)} missing branches")
@@ -348,7 +511,18 @@ def _determine_untested(
     # If forge coverage data exists, use it as authoritative source (normalized
     # onto scope-contract paths so the result lines up with the scope).
     if zero_coverage:
-        return _normalize_zero_coverage(zero_coverage, scope_contracts)
+        normalized = _normalize_zero_coverage(zero_coverage, scope_contracts)
+        if not scope_contracts:
+            return normalized
+        # `untestedPaths` means *scope contracts* with no coverage, per this
+        # function's contract. forge also reports 0% for deploy scripts and
+        # test mocks, which are never exercised by design; letting those
+        # through put `script/Deploy.s.sol` and `test/mocks/MockToken.sol` on
+        # the attack surface with rationale "zero test coverage" and crowded
+        # out real targets. They stay on `testCoverage.zeroCoverage`, which
+        # already carries the unfiltered forge list. (#2950)
+        scope_set = set(scope_contracts)
+        return [p for p in normalized if p in scope_set]
 
     # Heuristic fallback: check whether any test file/name references each
     # contract. Match on whole word tokens rather than a raw substring so that
@@ -359,18 +533,34 @@ def _determine_untested(
 
     name_token_lists: list[list[str]] = []
     file_token_lists: list[list[str]] = []
+    dir_token_lists: list[list[str]] = []
     for scan in scans:
         for tn in scan.test_names:
             name_token_lists.append(_camel_tokens(tn))
-        file_token_lists.append(_camel_tokens(Path(scan.path).stem))
+        path = Path(scan.path)
+        file_token_lists.append(_camel_tokens(path.stem))
+        # Only the file *stem* was considered, so the per-function layout
+        # `test/unit/<contract>/<fn>/<fn>.t.sol` (Sablier/PRB style) — where the
+        # contract is named by a directory and never by the filename — matched
+        # nothing and p1 published a fully tested contract as an attack-surface
+        # item with rationale "zero test coverage". Directory tokens are matched
+        # as a contiguous subsequence (a directory genuinely scopes the tests
+        # under it) while the stem keeps the stricter affix-tolerant prefix/
+        # suffix rule, so `test/OtherVaultThing.t.sol` still does not claim
+        # `Vault.sol`. Generic suite-dir tokens are dropped so a contract
+        # literally named `Test.sol` cannot match every path. (#3176)
+        dir_token_lists.append([
+            t for t in _camel_tokens(str(path.parent))
+            if t not in _TEST_AFFIX_TOKENS
+        ])
 
     untested: list[str] = []
     for contract in scope_contracts:
         c_tokens = _camel_tokens(Path(contract).stem)
-        referenced = any(
-            _seq_contains(c_tokens, nt) for nt in name_token_lists
-        ) or any(
-            _file_names_contract(c_tokens, ft) for ft in file_token_lists
+        referenced = (
+            any(_seq_contains(c_tokens, nt) for nt in name_token_lists)
+            or any(_file_names_contract(c_tokens, ft) for ft in file_token_lists)
+            or any(_seq_contains(c_tokens, dt) for dt in dir_token_lists)
         )
         if not referenced:
             untested.append(contract)
@@ -380,17 +570,45 @@ def _determine_untested(
 # ── formal spec detection ───────────────────────────────────────────────────
 
 
+# Vendored / build trees whose `.sol` files are not this repo's source. Checked
+# against every directory segment of the relative path — the old code compared
+# against exactly two *top-level* dirs (`repo/lib`, `repo/node_modules`), so a
+# monorepo whose dependencies live under `packages/*/node_modules` (or any
+# nested `lib/`) read and scanned every dependency contract and attributed its
+# annotations to the audited code: a clean target reported "scribble
+# annotations (3 files)" it does not ship. Same shape as `_RS_PRUNE_DIRS`.
+# (#3178)
+_SOL_PRUNE_DIRS = frozenset({
+    "lib", "node_modules", "out", "cache", "artifacts", ".git",
+})
+
+
+def _is_vendored(path: Path, repo: Path) -> bool:
+    """True if any *directory* segment of ``path`` under ``repo`` is a vendored
+    or build tree. The filename is excluded from the check so a real source file
+    named ``out.sol`` is not pruned. (#3178)"""
+    try:
+        parts = path.relative_to(repo).parts[:-1]
+    except ValueError:
+        return False
+    return any(p in _SOL_PRUNE_DIRS for p in parts)
+
+
 def _detect_formal_specs(repo: Path) -> list[str]:
     """Detect existing formal verification artifacts in the repo."""
     specs: list[str] = []
 
-    # Certora spec directories
-    for name in ("spec", "certora"):
-        d = repo / name
-        if d.is_dir():
-            cvl_files = list(d.rglob("*.spec")) + list(d.rglob("*.cvl"))
-            if cvl_files:
-                specs.append(f"certora ({len(cvl_files)} spec files in {name}/)")
+    # Certora CVL specs, anywhere in the repo rather than only under a
+    # top-level `spec/`/`certora/`: a repo that keeps them in `certora-specs/`
+    # or `formal/` reported no formal artifacts at all, so the audit concluded
+    # no formal verification exists and skipped the p5 formal lane. (#3171)
+    cvl_files = [
+        f
+        for f in list(repo.rglob("*.spec")) + list(repo.rglob("*.cvl"))
+        if not _is_vendored(f, repo)
+    ]
+    if cvl_files:
+        specs.append(f"certora ({len(cvl_files)} spec files)")
 
     # Echidna / Medusa config files
     if (repo / "echidna.yaml").exists():
@@ -400,15 +618,15 @@ def _detect_formal_specs(repo: Path) -> list[str]:
 
     # Scan source files for inline formal spec annotations
     all_sol = list(repo.rglob("*.sol"))
-    dep_dirs = [repo / d for d in ("lib", "node_modules") if (repo / d).is_dir()]
 
+    certora_files: list[str] = []
     scribble_files: list[str] = []
     smt_files: list[str] = []
     halmos_files: list[str] = []
     echidna_files: list[str] = []
 
     for f in all_sol:
-        if any(f.is_relative_to(d) for d in dep_dirs):
+        if _is_vendored(f, repo):
             continue
         try:
             text = f.read_text(errors="replace")
@@ -416,6 +634,10 @@ def _detect_formal_specs(repo: Path) -> list[str]:
             continue
         rel = str(f.relative_to(repo))
 
+        # `_CERTORA_PATTERN` was compiled and then never applied, so an
+        # `@custom:certora` annotated source was invisible to this pass. (#3171)
+        if _CERTORA_PATTERN.search(text):
+            certora_files.append(rel)
         if _SCRIBBLE_PATTERN.search(text):
             scribble_files.append(rel)
         if _SMT_PATTERN.search(text):
@@ -425,6 +647,8 @@ def _detect_formal_specs(repo: Path) -> list[str]:
         if _ECHIDNA_PATTERN.search(text):
             echidna_files.append(rel)
 
+    if certora_files:
+        specs.append(f"certora annotations ({len(certora_files)} files)")
     if scribble_files:
         specs.append(f"scribble annotations ({len(scribble_files)} files)")
     if smt_files:
@@ -435,6 +659,30 @@ def _detect_formal_specs(repo: Path) -> list[str]:
         specs.append(f"echidna/medusa properties ({len(echidna_files)} files)")
 
     return specs
+
+
+def _scope_contracts(repo: Path, scope: dict, fingerprint: dict) -> list[str]:
+    """The in-scope contract paths for the untested-path check. (#3180)
+
+    ``run_test_scan`` is handed ``scope.json`` by the CLI but read only
+    ``fingerprint.scope.contracts``, so running ``test-scan`` before
+    ``surface-scan`` populated that block produced an empty ``untestedPaths``
+    with no indication the check was a no-op — indistinguishable from "every
+    contract is tested". The scope artifact is now the documented fallback.
+    """
+    # `or {}` guards an explicit ``"scope": null`` in fingerprint.json, and
+    # `or []` an explicit ``"contracts": null`` — `.get(k, default)` covers only
+    # an *absent* key.
+    contracts = (fingerprint.get("scope") or {}).get("contracts") or []
+    known = [c for c in contracts if isinstance(c, str) and c]
+    if known:
+        return known
+    # Only when scope.json actually declares an in-scope list: an empty
+    # `inScope` means "the whole repo", and resolving that here would put the
+    # test contracts themselves on `untestedPaths`.
+    if scope.get("inScope") or []:
+        return in_scope_sol_files(repo, scope)
+    return []
 
 
 # ── orchestrator ────────────────────────────────────────────────────────────
@@ -462,16 +710,27 @@ def run_test_scan(
 
     # ── discover test files ─────────────────────────────────────────────
     test_files = _find_test_files(repo)
-    _log(f"found {len(test_files)} test files")
+    # The JS/TS suite is scanned unconditionally rather than gated on
+    # `environment.framework`: `environment` is often `{}` (environment.json
+    # absent), and a Foundry target can still ship a mocha suite. (#2948)
+    js_test_files = _find_js_test_files(repo)
+    _log(
+        f"found {len(test_files)} Solidity and {len(js_test_files)} "
+        f"JS/TS test files"
+    )
 
     # ── per-file scan ───────────────────────────────────────────────────
+    def _rel(fpath: Path) -> str:
+        try:
+            return str(fpath.relative_to(repo))
+        except ValueError:
+            return fpath.name
+
     scans: list[_TestFileScan] = []
     for fpath in test_files:
-        try:
-            rel = str(fpath.relative_to(repo))
-        except ValueError:
-            rel = fpath.name
-        scans.append(_scan_test_file(fpath, rel))
+        scans.append(_scan_test_file(fpath, _rel(fpath)))
+    for fpath in js_test_files:
+        scans.append(_scan_js_test_file(fpath, _rel(fpath)))
 
     # ── aggregate ───────────────────────────────────────────────────────
     total_tests = sum(len(s.test_names) for s in scans)
@@ -563,9 +822,16 @@ def run_test_scan(
         _log(f"found {len(tree_files)} .tree files (skipping bulloak check)")
 
     # ── untested paths ──────────────────────────────────────────────────
-    # `or {}` guards an explicit ``"scope": null`` in fingerprint.json, which
-    # would otherwise raise AttributeError on ``.get("contracts", ...)``.
-    scope_contracts = (fingerprint.get("scope") or {}).get("contracts", [])
+    scope_contracts = _scope_contracts(repo, scope, fingerprint)
+    if not scope_contracts and not zero_cov:
+        # empty ≠ clean: with neither a contract list nor coverage data there is
+        # nothing to judge, so record that `untestedPaths` is unknown rather
+        # than letting `[]` read as "every contract is tested". (#3180)
+        _log(
+            "no in-scope contract list (fingerprint.scope.contracts and "
+            "scope.inScope both empty) and no coverage data — untestedPaths "
+            "not computed"
+        )
     untested = _determine_untested(scope_contracts, zero_cov, scans)
 
     # ── formal spec / invariant artifact detection ──────────────────────
@@ -599,22 +865,83 @@ def run_test_scan(
 
 # ── Soroban / Rust test scanning ───────────────────────────────────────────
 
-_RS_TEST_FUNC = re.compile(r"#\[test\]\s*(?:#\[.*\]\s*)*fn\s+(\w+)")
-_RS_TOKIO_TEST = re.compile(r"#\[tokio::test\]\s*(?:#\[.*\]\s*)*fn\s+(\w+)")
+# `#[tokio::test]` only ever compiles on an `async fn`, so requiring `fn`
+# immediately after the attribute list made the whole tokio alternative dead:
+# every async integration test was invisible, and a crate whose tests are all
+# tokio tests reported `testCount=0, adversarialTestsExist=False`, skewing
+# `untestedPaths` toward "untested". Both regexes now tolerate the `pub` and
+# `async` keywords, and the attribute may carry arguments
+# (`#[tokio::test(flavor = "multi_thread")]`). (#3182, #3184)
+_RS_FN_HEAD = r"\s*(?:#\[.*\]\s*)*(?:pub\s+)?(?:async\s+)?fn\s+(\w+)"
+_RS_TEST_FUNC = re.compile(r"#\[test\]" + _RS_FN_HEAD)
+_RS_TOKIO_TEST = re.compile(r"#\[tokio::test[^\]]*\]" + _RS_FN_HEAD)
 _RS_SHOULD_PANIC = re.compile(r"#\[should_panic")
 _RS_EXPECTED_ERR = re.compile(r"(unwrap_err|is_err|assert!.*Err|expect_err)")
 _RS_CFG_TEST = re.compile(r"#\[cfg\(test\)\]")
-_RS_PROPTEST = re.compile(r"\bproptest!\b|#\[proptest\]")
+# The trailing `\b` after `proptest!` made the macro alternative dead — `!` is
+# already a non-word char, so `proptest! {` / `proptest!(` never matched and a
+# property-based Soroban suite reported `formalSpecs=[]` and lost its
+# contribution to `adversarialTestsExist`. Surfaced by the first end-to-end
+# test of this lane. (#2953)
+_RS_PROPTEST = re.compile(r"\bproptest\s*!|#\[proptest\]")
 
+# Matched against a test's *name* reduced to whitespace-joined word tokens (see
+# `_match_rs_categories`), never against whole-file text, and every token is
+# `\b`-anchored — the Rust twin of the Solidity fix in #3169. The old
+# boundary-free alternations searched the whole file, and the Rust lane reads
+# source files that merely *contain* a `#[cfg(test)]` module, so the contract
+# body decided the categories: bare `unwrap` made "panic" fire on essentially
+# every Rust file (one `.unwrap()` anywhere), and bare `auth` fired on the word
+# "author" in a header comment. `categoriesTested` then told the auditor that
+# panic behaviour and authorization are already covered when no such test
+# exists, which suppresses those review lanes. `#[should_panic]` is kept as
+# evidence for "panic" because it is a structural test attribute, not an
+# incidental identifier. (#3186)
 _RS_CATEGORY_PATTERNS: dict[str, re.Pattern] = {
-    "overflow": re.compile(r"(overflow|underflow|wrapping|saturating)", re.IGNORECASE),
-    "auth": re.compile(r"(require_auth|auth|unauthorized|forbidden)", re.IGNORECASE),
-    "reentrancy": re.compile(r"(reentrancy|reentrant)", re.IGNORECASE),
-    "rounding": re.compile(r"(rounding|precision|truncat)", re.IGNORECASE),
-    "upgrade": re.compile(r"(upgrade|wasm_update|update_current_contract)", re.IGNORECASE),
-    "panic": re.compile(r"(panic|should_panic|unwrap)", re.IGNORECASE),
-    "cross-contract": re.compile(r"(invoke_contract|cross[_-]contract|inter[_-]contract)", re.IGNORECASE),
+    "overflow": re.compile(
+        r"\b(?:(?:over|under)flows?|wrapping|saturating)\b", re.IGNORECASE
+    ),
+    "auth": re.compile(
+        r"\b(?:auth|authori[sz]\w*|unauthori[sz]\w*|forbidden)\b", re.IGNORECASE
+    ),
+    "reentrancy": re.compile(r"\breentran(?:cy|t)\b", re.IGNORECASE),
+    "rounding": re.compile(
+        r"\b(?:rounding|precision|dust|truncat(?:e|ed|es|ion))\b", re.IGNORECASE
+    ),
+    "upgrade": re.compile(
+        r"\b(?:upgrade(?:s|d|able|ability)?|wasm update|"
+        r"update current contract)\b",
+        re.IGNORECASE,
+    ),
+    "panic": re.compile(r"\bpanic(?:s|ked|king)?\b", re.IGNORECASE),
+    "cross-contract": re.compile(
+        r"\b(?:invoke contract|cross contract|inter contract)\b", re.IGNORECASE
+    ),
 }
+
+
+def _match_rs_categories(
+    test_names: list[str], *, should_panic_count: int = 0
+) -> list[str]:
+    """Security categories a Rust suite actually *tests*, from its test names.
+
+    Mirrors `_match_categories` for the Solidity lane: each name is reduced to
+    its ordered word tokens and joined with spaces, so `test_requires_auth` and
+    `prop_deposit_never_overflows` are both matched by the same `\\b`-anchored
+    patterns, while an identifier in the surrounding contract body no longer
+    claims a category. A `#[should_panic]` test is a direct assertion about
+    panic behaviour, so it still contributes "panic" on its own. (#3186)
+    """
+    cats: list[str] = []
+    if test_names:
+        haystack = "\n".join(" ".join(_camel_tokens(n)) for n in test_names)
+        cats = [
+            cat for cat, pat in _RS_CATEGORY_PATTERNS.items()
+            if pat.search(haystack)
+        ]
+    if should_panic_count and "panic" not in cats:
+        cats.append("panic")
+    return cats
 
 
 @dataclass
@@ -639,10 +966,9 @@ def _scan_rs_test_file(fpath: Path, rel: str) -> _RsTestFileScan:
     should_panics = len(_RS_SHOULD_PANIC.findall(content))
     has_proptest = bool(_RS_PROPTEST.search(content))
 
-    categories: list[str] = []
-    for cat, pat in _RS_CATEGORY_PATTERNS.items():
-        if pat.search(content):
-            categories.append(cat)
+    categories = _match_rs_categories(
+        test_names, should_panic_count=should_panics
+    )
 
     return _RsTestFileScan(
         path=rel,
@@ -689,7 +1015,14 @@ def _find_rs_test_files(repo: Path) -> list[Path]:
             text = rs_file.read_text(errors="replace")
         except OSError:
             continue
-        if _RS_CFG_TEST.search(text) or _RS_TEST_FUNC.search(text):
+        # `_RS_TOKIO_TEST` joins the gate so a source file whose only tests are
+        # async tokio tests, without a `#[cfg(test)]` module, is still
+        # discovered. (#3182)
+        if (
+            _RS_CFG_TEST.search(text)
+            or _RS_TEST_FUNC.search(text)
+            or _RS_TOKIO_TEST.search(text)
+        ):
             _add(rs_file)
     return sorted(files)
 
@@ -707,6 +1040,11 @@ def _run_soroban_test_scan(
 
     test_files = _find_rs_test_files(repo)
     _log(f"found {len(test_files)} Rust test files")
+
+    # empty ≠ clean: the Rust lane emits `untestedPaths=[]` unconditionally —
+    # it has no coverage source to judge against — so say so rather than let
+    # the empty list read as "every contract is tested". (#3180)
+    _log("untestedPaths not computed for the Rust lane (no coverage source)")
 
     scans: list[_RsTestFileScan] = []
     for fpath in test_files:
@@ -755,7 +1093,14 @@ def _run_soroban_test_scan(
 
     ts = SuiteScan(
         testCount=total_tests,
-        revertTestCount=total_errors,
+        # `#[should_panic]` is the Rust negative-path idiom — the direct
+        # analogue of `vm.expectRevert`. It was counted into the `adversarial`
+        # boolean and then dropped, so a Soroban suite whose only failure tests
+        # are `#[should_panic]` reported `revertTestCount=0` and p5/p7/p8
+        # under-reported the adversarial surface. Mirrors the Solidity lane,
+        # where `_REVERT_TEST` folds naming and `expectRevert` into one
+        # count. (#2953)
+        revertTestCount=total_errors + total_panics,
         invariantTestCount=0,
         forkTestCount=0,
         testActors=[],

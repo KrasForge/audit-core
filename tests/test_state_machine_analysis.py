@@ -880,24 +880,77 @@ class TestUnreachableStates:
 
 
 class TestMissingOutgoingTransition:
-    def test_dead_end_detected(self):
+    def test_unused_state_detected(self):
+        # A2 keeps the `unused-state` half: D has no edges at all. Driven through
+        # `_assemble_machines` rather than a hand-built StateMachine, so the shape
+        # under test is one the extractor can actually produce. (#2549)
+        enums = [{"name": "S", "members": ["A", "B", "C", "D"],
+                  "file": "X.sol", "contract": "X"}]
+        svars = [{"varName": "s", "enumName": "S", "contract": "X", "file": "X.sol"}]
+        trans = [
+            {"varName": "s", "enumName": "S", "toState": "B", "function": "f1",
+             "funcHeader": "", "contract": "X", "file": "X.sol", "line": 1},
+            {"varName": "s", "enumName": "S", "toState": "C", "function": "f2",
+             "funcHeader": "", "contract": "X", "file": "X.sol", "line": 2},
+        ]
+        guards = [
+            {"varName": "s", "fromState": "A", "negated": False, "function": "f1",
+             "contract": "X", "type": "require", "file": "X.sol", "line": 1},
+            {"varName": "s", "fromState": "B", "negated": False, "function": "f2",
+             "contract": "X", "type": "require", "file": "X.sol", "line": 2},
+        ]
+        machines = _assemble_machines(enums, svars, trans, guards, {})
+        risks = _analyze_missing_transitions(machines)
+        cats = {(r.category, r.fromState) for r in risks}
+        assert ("unused-state", "D") in cats
+
+    def test_terminal_dead_end_emits_no_risk(self):
+        # C has incoming but no outgoing — a terminal state. `terminalStates` is
+        # derived from exactly that dead-end condition, so the old
+        # `missing-outgoing-transition` branch was unsatisfiable from the real
+        # pipeline; it is gone rather than pretending to be coverage, and no
+        # low-severity false alarm is emitted for an ordinary terminal. (#2549)
+        enums = [{"name": "S", "members": ["A", "B", "C"],
+                  "file": "X.sol", "contract": "X"}]
+        svars = [{"varName": "s", "enumName": "S", "contract": "X", "file": "X.sol"}]
+        trans = [
+            {"varName": "s", "enumName": "S", "toState": "B", "function": "f1",
+             "funcHeader": "", "contract": "X", "file": "X.sol", "line": 1},
+            {"varName": "s", "enumName": "S", "toState": "C", "function": "f2",
+             "funcHeader": "", "contract": "X", "file": "X.sol", "line": 2},
+        ]
+        guards = [
+            {"varName": "s", "fromState": "A", "negated": False, "function": "f1",
+             "contract": "X", "type": "require", "file": "X.sol", "line": 1},
+            {"varName": "s", "fromState": "B", "negated": False, "function": "f2",
+             "contract": "X", "type": "require", "file": "X.sol", "line": 2},
+        ]
+        machines = _assemble_machines(enums, svars, trans, guards, {})
+        assert machines[0].terminalStates == ["C"]
+        risks = _analyze_missing_transitions(machines)
+        assert all(r.category != "missing-outgoing-transition" for r in risks)
+
+    def test_missing_outgoing_category_removed(self):
+        # Rewritten from the test that pinned the old behaviour: it hand-built a
+        # StateMachine with `terminalStates=[]`, a shape `_assemble_machines`
+        # never produces, so the risk looked covered while being unreachable in
+        # every real run. The category is gone, so even that shape stays quiet
+        # rather than emitting a signal the pipeline cannot ground. (#2549)
         sm = StateMachine(
             enumName="S",
             enumMembers=["A", "B", "C", "D"],
             stateVariable="s",
             contract="X",
             entryState="A",
-            terminalStates=[],  # No declared terminals
+            terminalStates=[],  # unreachable from the extractor
             transitions=[
                 StateMachineTransition(fromState="A", toState="B", function="f1"),
                 StateMachineTransition(fromState="B", toState="C", function="f2"),
-                # C has incoming but no outgoing, D has nothing
             ],
         )
         risks = _analyze_missing_transitions([sm])
-        cats = {(r.category, r.fromState) for r in risks}
-        assert ("missing-outgoing-transition", "C") in cats
-        assert ("unused-state", "D") in cats
+        assert all(r.category != "missing-outgoing-transition" for r in risks)
+        assert ("unused-state", "D") in {(r.category, r.fromState) for r in risks}
 
 
 # ── Modifier guard propagation ─────────────────────────────────────────────
@@ -1587,3 +1640,288 @@ def test_initialized_state_var_after_function_is_discovered(tmp_path):
     )
     svs = _discover_state_vars([sol], tmp_path, {"St"})
     assert any(sv.get("varName") == "s" for sv in svs)
+
+
+# ── P2 state-machine review regressions (#2494, #2495, #2496, #2524) ───────
+
+
+class TestTwoStateVarsSameEnum:
+    """HIGH: two state variables of the same enum inside one contract each own
+    a machine — the (contract, enum) dedup key dropped the second one."""
+
+    _SRC = """\
+pragma solidity ^0.8.0;
+contract Escrow {
+    enum Status { Created, Active, Closed }
+    Status public buyerState;
+    Status public sellerState;
+
+    function buyerActivate() external {
+        buyerState = Status.Active;
+    }
+
+    function sellerClose() external {
+        sellerState = Status.Closed;
+    }
+}
+"""
+
+    def test_second_state_var_keeps_its_machine(self, tmp_path: Path):
+        # `Status buyerState; Status sellerState;` share an enum inside one
+        # contract, so the (contract, enum) key deduped sellerState away —
+        # deleting its whole machine, its transition, and every risk on it. (#2494)
+        _write(tmp_path, "Escrow.sol", self._SRC)
+        report = run_state_machine_analysis(tmp_path)
+        state_vars = {m.stateVariable for m in report.machines}
+        assert state_vars == {"buyerState", "sellerState"}
+        assert report.totalTransitionsExtracted == 2
+
+    def test_dropped_machine_risks_are_reported(self, tmp_path: Path):
+        # sellerClose() is permissionless and unguarded; with sellerState's
+        # machine deleted the auditor saw neither the high-severity
+        # no-access-control nor the unguarded-transition risk. (#2494)
+        _write(tmp_path, "Escrow.sol", self._SRC)
+        report = run_state_machine_analysis(tmp_path)
+        assert ("no-access-control", "sellerClose") in {
+            (r.category, r.function) for r in report.risks
+        }
+        assert ("unguarded-transition", "sellerClose") in {
+            (r.category, r.function) for r in report.risks
+        }
+
+
+class TestFuncHeaderBounds:
+    """HIGH: the function header is the signature + attribute list, bounded at
+    the body brace — not "start + 200 chars", which swallowed whatever was
+    declared next."""
+
+    _SRC = """\
+pragma solidity ^0.8.0;
+contract Vault {
+    enum Status { Created, Active, Closed }
+    Status public state;
+    address owner;
+
+    function openToAll() external {
+        state = Status.Active;
+    }
+
+    modifier onlyOwner() {
+        require(msg.sender == owner, "not owner");
+        _;
+    }
+
+    modifier onlyActive() {
+        require(state == Status.Active, "not active");
+        _;
+    }
+
+    function shut() external onlyOwner onlyActive {
+        state = Status.Closed;
+    }
+}
+"""
+
+    def test_header_stops_at_body_brace(self, tmp_path: Path):
+        # The 200-char window ran past openToAll()'s body into the following
+        # `modifier onlyOwner() { ... }`, so the modifier *definition* landed in
+        # the header. (#2495)
+        _write(tmp_path, "Vault.sol", self._SRC)
+        files = _collect_sol_files(tmp_path)
+        enums = _discover_enums(files, tmp_path)
+        svars = _discover_state_vars(files, tmp_path, {e["name"] for e in enums})
+        trans = _extract_transitions(
+            files, tmp_path, {sv["varName"] for sv in svars},
+            {e["name"] for e in enums},
+        )
+        header = next(t["funcHeader"] for t in trans if t["function"] == "openToAll")
+        assert "modifier" not in header
+        assert header.strip() == "function openToAll() external"
+
+    def test_permissionless_function_still_reported(self, tmp_path: Path):
+        # `_RE_ACCESS_MODIFIER` matched the swallowed `modifier onlyOwner`, so a
+        # permissionless setter read as access-controlled and its high-severity
+        # A4 finding was never emitted. (#2495)
+        _write(tmp_path, "Vault.sol", self._SRC)
+        report = run_state_machine_analysis(tmp_path)
+        assert ("no-access-control", "openToAll") in {
+            (r.category, r.function) for r in report.risks
+        }
+
+    def test_no_phantom_modifier_guard_from_window(self, tmp_path: Path):
+        # The same window put `onlyActive`'s definition in openToAll()'s header,
+        # inventing a modifierGuard (and a fromState) for a function that uses no
+        # modifier — masking its unguarded transition. (#2495)
+        _write(tmp_path, "Vault.sol", self._SRC)
+        report = run_state_machine_analysis(tmp_path)
+        sm = next(m for m in report.machines if m.stateVariable == "state")
+        open_t = next(t for t in sm.transitions if t.function == "openToAll")
+        assert open_t.modifierGuard == ""
+        assert open_t.fromState == ""
+        assert ("unguarded-transition", "openToAll") in {
+            (r.category, r.function) for r in report.risks
+        }
+
+    def test_real_attribute_list_still_read(self, tmp_path: Path):
+        # Positive control: modifiers that genuinely sit between `)` and `{` are
+        # still picked up for both access control and the modifier guard.
+        _write(tmp_path, "Vault.sol", self._SRC)
+        report = run_state_machine_analysis(tmp_path)
+        sm = next(m for m in report.machines if m.stateVariable == "state")
+        shut_t = next(t for t in sm.transitions if t.function == "shut")
+        assert shut_t.accessRole == "restricted"
+        assert "onlyActive" in shut_t.modifierGuard
+        assert shut_t.fromState == "Active"
+
+
+class TestModifierNameWordBoundary:
+    """HIGH: a modifier name is matched on word boundaries — a bare substring
+    test fired on any identifier that merely contains it."""
+
+    def test_prefix_named_function_gets_no_modifier_guard(self, tmp_path: Path):
+        # `function onlyOpenReset()` contains "onlyOpen" as a substring, so the
+        # bare `mod_name in func_header` test attached onlyOpen's state guard to
+        # a function that does not use it, hiding an unguarded transition. (#2495)
+        _write(tmp_path, "Gate.sol", """\
+pragma solidity ^0.8.0;
+contract Gate {
+    enum St { Open, Closed }
+    St public state;
+
+    modifier onlyOpen() {
+        require(state == St.Open, "closed");
+        _;
+    }
+
+    function onlyOpenReset() external {
+        state = St.Closed;
+    }
+}
+""")
+        report = run_state_machine_analysis(tmp_path)
+        sm = report.machines[0]
+        t = next(t for t in sm.transitions if t.function == "onlyOpenReset")
+        assert t.modifierGuard == ""
+        assert t.fromState == ""
+        assert ("unguarded-transition", "onlyOpenReset") in {
+            (r.category, r.function) for r in report.risks
+        }
+
+
+class TestGuardContractScoping:
+    """HIGH: guards are scoped to their own contract + file — keying them on the
+    bare function name leaked one contract's guard into another's machine."""
+
+    _SRC = """\
+pragma solidity ^0.8.0;
+contract Guarded {
+    enum Phase { Open, Live, Done }
+    Phase public phaseA;
+
+    function finish() external {
+        require(phaseA == Phase.Live, "not live");
+        phaseA = Phase.Done;
+    }
+}
+
+contract Unguarded {
+    enum Stage { Start, Running, Ended }
+    Stage public stageB;
+
+    function finish() external {
+        stageB = Stage.Ended;
+    }
+}
+"""
+
+    def test_guard_does_not_leak_across_contracts(self, tmp_path: Path):
+        # Guarded.finish's `require(phaseA == Phase.Live)` was attached to
+        # Unguarded.finish, giving it a fromState ("Live") that isn't even a
+        # member of `Stage` and drawing a phantom edge. (#2496)
+        _write(tmp_path, "Both.sol", self._SRC)
+        report = run_state_machine_analysis(tmp_path)
+        sm = next(m for m in report.machines if m.contract == "Unguarded")
+        t = next(t for t in sm.transitions if t.function == "finish")
+        assert t.fromState == ""
+        assert t.guard == ""
+
+    def test_unguarded_transition_not_suppressed(self, tmp_path: Path):
+        # The leaked guard made the genuinely unguarded Unguarded.finish look
+        # guarded, so its finding disappeared. (#2496)
+        _write(tmp_path, "Both.sol", self._SRC)
+        report = run_state_machine_analysis(tmp_path)
+        assert ("unguarded-transition", "Unguarded") in {
+            (r.category, r.contract) for r in report.risks
+        }
+
+    def test_reachability_not_computed_from_phantom_state(self, tmp_path: Path):
+        # The phantom "Live" source made Ended look unreachable from the entry —
+        # `unreachableStates` listed a state that finish() plainly sets. (#2496)
+        _write(tmp_path, "Both.sol", self._SRC)
+        report = run_state_machine_analysis(tmp_path)
+        sm = next(m for m in report.machines if m.contract == "Unguarded")
+        assert sm.unreachableStates == ["Running"]
+
+    def test_own_contract_guard_still_applied(self, tmp_path: Path):
+        # Positive control: Guarded.finish keeps its own guard.
+        _write(tmp_path, "Both.sol", self._SRC)
+        report = run_state_machine_analysis(tmp_path)
+        sm = next(m for m in report.machines if m.contract == "Guarded")
+        t = next(t for t in sm.transitions if t.function == "finish")
+        assert t.fromState == "Live"
+
+
+class TestGuardRangesExcludeModifierBodies:
+    """MEDIUM: a modifier's `require(state == X)` belongs to the modifier, not
+    to whichever function happens to be declared above it."""
+
+    _SRC = """\
+pragma solidity ^0.8.0;
+contract Vault {
+    enum Status { Created, Active, Closed }
+    Status public state;
+
+    function emergencyClose() external {
+        state = Status.Closed;
+    }
+
+    modifier onlyActive() {
+        require(state == Status.Active, "not active");
+        _;
+    }
+
+    function pause() external onlyActive {
+        state = Status.Created;
+    }
+}
+"""
+
+    def test_modifier_require_not_booked_to_preceding_function(self, tmp_path: Path):
+        # `_RE_FUNCTION` never matches `modifier`, so the function range ran
+        # through onlyActive's body and its require was attributed to
+        # emergencyClose — purely because of declaration order. (#2524)
+        _write(tmp_path, "Vault.sol", self._SRC)
+        files = _collect_sol_files(tmp_path)
+        enums = _discover_enums(files, tmp_path)
+        svars = _discover_state_vars(files, tmp_path, {e["name"] for e in enums})
+        guards = _extract_guards(files, tmp_path, {sv["varName"] for sv in svars})
+        assert [g for g in guards if g["function"] == "emergencyClose"] == []
+
+    def test_unguarded_transition_reported_regardless_of_order(self, tmp_path: Path):
+        # emergencyClose() is genuinely unguarded; the mis-booked guard made the
+        # finding appear or vanish depending on where the modifier was declared. (#2524)
+        _write(tmp_path, "Vault.sol", self._SRC)
+        report = run_state_machine_analysis(tmp_path)
+        assert ("unguarded-transition", "emergencyClose") in {
+            (r.category, r.function) for r in report.risks
+        }
+
+    def test_modifier_guard_still_flows_to_its_user(self, tmp_path: Path):
+        # Positive control: pause() uses onlyActive, so it keeps the modifier's
+        # required state — the guard is moved, not lost.
+        _write(tmp_path, "Vault.sol", self._SRC)
+        report = run_state_machine_analysis(tmp_path)
+        sm = report.machines[0]
+        t = next(t for t in sm.transitions if t.function == "pause")
+        assert "onlyActive" in t.modifierGuard
+        assert t.fromState == "Active"

@@ -496,3 +496,285 @@ def test_aave_ipool_still_classified_as_lending(tmp_path: Path) -> None:
            "import {IPool} from 'aave/IPool.sol';\n"
            "contract L { IPool pool; function borrow() external {} }")
     assert detect_protocol_type(tmp_path, {"inScope": ["src/Lend.sol"]}) == "lending"
+
+
+# ── #2877: a Merkle inclusion proof is not a ZK proof ───────────────────────
+
+_MERKLE_DISTRIBUTOR = """
+    import {MerkleProof} from
+        "@openzeppelin/contracts/utils/cryptography/MerkleProof.sol";
+    contract MerkleDistributor {
+        bytes32 public merkleRoot;
+        function claim(address account, uint256 amount, bytes32[] calldata merkleProof)
+            external
+        {
+            bytes32 node = keccak256(abi.encodePacked(account, amount));
+            require(MerkleProof.verify(merkleProof, merkleRoot, node), "bad proof");
+        }
+    }
+"""
+
+
+def test_merkle_airdrop_not_classified_as_zk(tmp_path: Path) -> None:
+    # A stock OpenZeppelin MerkleProof airdrop/allowlist contains no proof system
+    # at all, but ``merkle_?proof`` sat in the zk alternation and was the only
+    # pattern that hit, so it classified as 'zk'. (#2877)
+    _write(tmp_path / "src" / "MerkleDistributor.sol", _MERKLE_DISTRIBUTOR)
+    scope = {"target": {"framework": "foundry"},
+             "inScope": ["src/MerkleDistributor.sol"]}
+    assert detect_protocol_type(tmp_path, scope) == ""
+
+
+def test_merkle_airdrop_gets_no_zk_objectives(tmp_path: Path) -> None:
+    # The mis-classification propagated: run_target_profile emitted the ZK/circuit
+    # attacker objectives ['1','5','9','11'], steering later-phase review lanes at
+    # proof-system soundness for a plain Merkle airdrop. (#2877)
+    _write(tmp_path / "src" / "MerkleDistributor.sol", _MERKLE_DISTRIBUTOR)
+    scope = {"target": {"framework": "foundry"},
+             "inScope": ["src/MerkleDistributor.sol"]}
+    profile = run_target_profile(tmp_path, scope)
+    assert profile.protocolType == ""
+    assert profile.priorityObjectives == []
+
+
+def test_merkle_mentions_do_not_outvote_real_classification(tmp_path: Path) -> None:
+    # Merkle-proof hits used to accrue to 'zk' and could outvote the protocol the
+    # contract actually is — here a vault whose allowlist mentions merkleProof
+    # more often than it mentions its ERC-4626 surface. (#2877)
+    _write(tmp_path / "src" / "Vault.sol", """
+        contract Vault {
+            function totalAssets() external view returns (uint256) {}
+            function claimA(bytes32[] calldata merkleProof) external {}
+            function claimB(bytes32[] calldata merkleProof) external {}
+            function claimC(bytes32[] calldata merkleProof) external {}
+        }
+    """)
+    scope = {"target": {"framework": "foundry"}, "inScope": ["src/Vault.sol"]}
+    assert detect_protocol_type(tmp_path, scope) == "vault"
+
+
+def test_zk_verifier_with_merkle_proof_still_zk(tmp_path: Path) -> None:
+    """Positive: merkle proofs still corroborate a genuine proof system."""
+    _write(tmp_path / "src" / "Verifier.sol", """
+        contract Groth16Verifier {
+            function verifyProof(bytes calldata proof, bytes32[] calldata merkleProof)
+                external returns (bool) {}
+        }
+    """)
+    scope = {"target": {"framework": "foundry"}, "inScope": ["src/Verifier.sol"]}
+    assert detect_protocol_type(tmp_path, scope) == "zk"
+
+
+# ── #2872: blank previousAudits placeholders are not audits ─────────────────
+
+
+def test_criteria_blank_previous_audits_placeholder(tmp_path: Path) -> None:
+    # ``previousAuditsAvailable`` was set from list length alone, so the single
+    # all-blank placeholder that ``audit-core init`` copies from the scope.json
+    # template flipped it True with zero audits behind it — earning the 0.8x
+    # 'well-documented-prior-audits' factor and a 20% effort under-estimate. (#2872)
+    scope = {"previousAudits": [
+        {"auditor": "", "date": "", "url": "", "reportPath": ""},
+    ]}
+    crit = detect_selection_criteria(tmp_path, scope)
+    assert crit.previousAuditsAvailable is False
+
+
+def test_criteria_shipped_scope_template_has_no_prior_audits(tmp_path: Path) -> None:
+    # End-to-end shape of #2872: the shipped template is copied verbatim by
+    # ``audit-core init``, so profiling a freshly-initialised engagement must not
+    # report prior audits. Guards the template placeholder itself. (#2872)
+    import json
+
+    tmpl = (Path(__file__).resolve().parent.parent
+            / "src" / "audit_core" / "json" / "p0_scoping" / "scope.json")
+    scope = json.loads(tmpl.read_text())
+    profile = run_target_profile(tmp_path, scope)
+    assert profile.selection.previousAuditsAvailable is False
+
+
+def test_criteria_blank_string_previous_audit_entry(tmp_path: Path) -> None:
+    """A whitespace-only entry carries no audit either (#2872)."""
+    crit = detect_selection_criteria(tmp_path, {"previousAudits": ["", "   ", None]})
+    assert crit.previousAuditsAvailable is False
+
+
+def test_criteria_partially_filled_previous_audit_counts(tmp_path: Path) -> None:
+    """Positive: one filled field in a mostly-blank entry still counts (#2872)."""
+    scope = {"previousAudits": [
+        {"auditor": "", "date": "", "url": "", "reportPath": ""},
+        {"auditor": "Spearbit", "date": "", "url": "", "reportPath": ""},
+    ]}
+    crit = detect_selection_criteria(tmp_path, scope)
+    assert crit.previousAuditsAvailable is True
+
+
+def test_criteria_previous_audit_string_entry_counts(tmp_path: Path) -> None:
+    """Positive: a bare URL string entry is a real audit reference (#2872)."""
+    crit = detect_selection_criteria(
+        tmp_path, {"previousAudits": ["https://example.com/report.pdf"]})
+    assert crit.previousAuditsAvailable is True
+
+
+# ── #3089: the protocol-type tie-break must not follow inScope ordering ─────
+
+
+def _tie_repo(tmp_path: Path) -> None:
+    """Two files with an exact 2-vs-2 tie between amm and aggregator-router."""
+    _write(tmp_path / "src" / "Pool.sol",
+           "function getAmountOut(uint x) external {} "
+           "function addLiquidity() external {}")
+    _write(tmp_path / "src" / "Router.sol",
+           "contract AggregationRouter { struct SwapDescription { uint a; } }")
+
+
+def test_protocol_tie_break_independent_of_inscope_order(tmp_path: Path) -> None:
+    # ``max(hits, key=hits.get)`` kept the first key it saw, so a tie was
+    # decided by ``hits`` insertion order — the order files were iterated. The
+    # same repo classified as "amm" or "aggregator-router" purely from how
+    # ``inScope`` happened to be listed, contradicting the pattern table's
+    # documented "aggregator-router placed before amm wins the tie". (#3089)
+    _tie_repo(tmp_path)
+    pool_first = detect_protocol_type(
+        tmp_path, {"inScope": ["src/Pool.sol", "src/Router.sol"]})
+    router_first = detect_protocol_type(
+        tmp_path, {"inScope": ["src/Router.sol", "src/Pool.sol"]})
+    assert pool_first == router_first == "aggregator-router"
+
+
+def test_protocol_tie_break_keeps_priority_objectives_stable(tmp_path: Path) -> None:
+    # The auditor-visible cost of #3089: a flipped tie-break swaps
+    # priorityObjectives ([1,4,7,9] vs [1,3,7,9]), silently dropping objective 4
+    # from the review plan for the very same repo and scope contents. (#3089)
+    _tie_repo(tmp_path)
+    both = [
+        run_target_profile(
+            tmp_path, {"inScope": order}).priorityObjectives
+        for order in (["src/Pool.sol", "src/Router.sol"],
+                      ["src/Router.sol", "src/Pool.sol"])
+    ]
+    assert both[0] == both[1] == ["1", "4", "7", "9"]
+
+
+def test_protocol_clear_winner_still_wins_over_table_order(tmp_path: Path) -> None:
+    """Positive: the tie-break only applies on a tie, never overrides counts."""
+    _write(tmp_path / "src" / "Pool.sol", """
+        function getAmountOut(uint x) external {}
+        function addLiquidity() external {}
+        function removeLiquidity() external {}
+        contract UniswapV2Pair { function swap(uint a) external {} }
+    """)
+    _write(tmp_path / "src" / "Router.sol", "contract AggregationRouter {}")
+    assert detect_protocol_type(
+        tmp_path, {"inScope": ["src/Router.sol", "src/Pool.sol"]}) == "amm"
+
+
+# ── #3095: durationDays / forkedFromKnown had no producer ───────────────────
+
+
+def test_criteria_duration_days_from_engagement_window(tmp_path: Path) -> None:
+    # ``durationDays`` was written by no producer in the tree, so every
+    # target-profile.json reported 0 days even when scope.json declared a full
+    # engagement window. Inclusive, matching effort_estimation's window. (#3095)
+    scope = {"engagement": {"startDate": "2026-03-02", "endDate": "2026-03-16"}}
+    crit = detect_selection_criteria(tmp_path, scope)
+    assert crit.durationDays == 15
+
+
+def test_criteria_duration_days_unknown_window_stays_zero(tmp_path: Path) -> None:
+    """A missing / malformed / inverted window degrades to 0, never raises."""
+    for eng in (
+        {},
+        {"startDate": "", "endDate": ""},
+        {"startDate": "2026-03-02"},
+        {"startDate": None, "endDate": 7},
+        {"startDate": "not-a-date", "endDate": "2026-03-16"},
+        {"startDate": "2026-03-16", "endDate": "2026-03-02"},
+    ):
+        crit = detect_selection_criteria(tmp_path, {"engagement": eng})
+        assert crit.durationDays == 0, eng
+
+
+def test_criteria_shipped_scope_template_has_no_duration(tmp_path: Path) -> None:
+    """The blank shipped template must not fabricate an engagement window."""
+    import json
+
+    tmpl = (Path(__file__).resolve().parent.parent
+            / "src" / "audit_core" / "json" / "p0_scoping" / "scope.json")
+    profile = run_target_profile(tmp_path, json.loads(tmpl.read_text()))
+    assert profile.selection.durationDays == 0
+    assert profile.selection.forkedFromKnown == ""
+
+
+def test_criteria_forked_from_known_from_fork_delta(tmp_path: Path) -> None:
+    # ``forkedFromKnown`` had no producer anywhere, so effort_estimation's
+    # 0.6x "forked-from-audited" branch was unreachable: a Compound/Aave fork
+    # that fork_delta had already identified was still estimated as novel code,
+    # ~67% over the model's number. (#3095)
+    fd = {"forks": [
+        {"file": "src/Pool.sol", "forkBase": "uniswap-v2-core",
+         "version": "1.0.0", "confidence": 0.91},
+    ]}
+    crit = detect_selection_criteria(tmp_path, {}, fork_delta=fd)
+    assert crit.forkedFromKnown == "uniswap-v2-core@1.0.0"
+
+
+def test_criteria_forked_from_known_picks_highest_confidence(tmp_path: Path) -> None:
+    """The dominant base wins, and the answer ignores ``forks[]`` order."""
+    entries = [
+        {"forkBase": "solmate", "version": "", "confidence": 0.4},
+        {"forkBase": "compound-v2", "version": "2.8.1", "confidence": 0.95},
+    ]
+    a = detect_selection_criteria(tmp_path, {}, fork_delta={"forks": entries})
+    b = detect_selection_criteria(
+        tmp_path, {}, fork_delta={"forks": list(reversed(entries))})
+    assert a.forkedFromKnown == b.forkedFromKnown == "compound-v2@2.8.1"
+
+
+def test_criteria_forked_from_known_withheld_when_unestablished(
+    tmp_path: Path,
+) -> None:
+    """No fork-delta, a degraded one, or junk shapes yield "" — never a guess."""
+    for fd in (
+        None,
+        {},
+        {"forks": None},
+        {"forks": []},
+        {"forks": "uniswap"},
+        {"forks": [None, 3, {"file": "src/A.sol"}, {"forkBase": "  "}]},
+    ):
+        crit = detect_selection_criteria(tmp_path, {}, fork_delta=fd)
+        assert crit.forkedFromKnown == "", fd
+
+
+def test_run_target_profile_threads_fork_delta(tmp_path: Path) -> None:
+    """The orchestrator passes fork-delta through to the selection criteria."""
+    fd = {"forks": [{"forkBase": "aave-v3-core", "confidence": 0.88}]}
+    profile = run_target_profile(tmp_path, {}, fork_delta=fd)
+    assert profile.selection.forkedFromKnown == "aave-v3-core"
+
+
+# ── #3097: output_dir is signature parity only ─────────────────────────────
+
+
+def test_run_target_profile_output_dir_documented_as_write_nothing(
+    tmp_path: Path,
+) -> None:
+    # The docstring advertised output_dir as a "phase working directory for raw
+    # output", but no line of the body ever read it — a maintainer would
+    # reasonably assume raw-output persistence already worked. Mirror
+    # engagement_source's parity wording instead. (#3097)
+    doc = run_target_profile.__doc__ or ""
+    assert "signature parity" in doc
+    assert "writes nothing" in doc
+
+
+def test_run_target_profile_writes_nothing_to_output_dir(tmp_path: Path) -> None:
+    """Behavioural half of #3097: the documented contract is 'writes nothing'."""
+    out = tmp_path / "audit-output" / "p0_scoping"
+    out.mkdir(parents=True)
+    _write(tmp_path / "src" / "Vault.sol", "function totalAssets() external {}")
+    profile = run_target_profile(
+        tmp_path, {"inScope": ["src/Vault.sol"]}, output_dir=out)
+    assert profile.protocolType == "vault"
+    assert list(out.iterdir()) == []

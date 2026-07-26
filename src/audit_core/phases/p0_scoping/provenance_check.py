@@ -76,7 +76,30 @@ def _is_git_worktree(repo: Path) -> bool:
 # ── commit verification ────────────────────────────────────────────────────
 
 
-def verify_commit(repo: Path, expected_commit: str) -> tuple[bool, str]:
+def _head_matches(expected_commit: str, actual: str) -> bool:
+    """True when a non-empty pinned commit is a prefix of the resolved HEAD.
+
+    Shared by ``verify_commit`` and the orchestrator's mismatch note so the two
+    can never disagree about *why* a commit came back unverified — a hash
+    mismatch and a dirty work tree both clear ``verified``. (#2719)
+
+    ``actual`` is stripped by the caller; strip ``expected`` too so a pinned
+    commit carrying trailing whitespace/newline in scope.json doesn't break the
+    prefix match and raise a false "unverified" against a HEAD that matches.
+    """
+    expected = expected_commit.strip()
+    if not expected:
+        return False
+    return actual.lower().startswith(expected.lower())
+
+
+def verify_commit(
+    repo: Path,
+    expected_commit: str,
+    *,
+    dirty: list[str] | None = None,
+    degraded: list[str] | None = None,
+) -> tuple[bool, str]:
     """Verify that the repo HEAD matches the expected commit hash.
 
     Returns ``(verified, actual)``. ``verified`` is only ever ``True`` when a
@@ -86,19 +109,40 @@ def verify_commit(repo: Path, expected_commit: str) -> tuple[bool, str]:
     whereas the build/bytecode checks collapse the same unknown to the safe
     ``False``. The three-state distinction (verified / unverified / not-checked)
     is derived from the return by ``_commit_status``. (#1750)
+
+    A matching HEAD says nothing about the *bytes* under review: uncommitted
+    edits to tracked source are audited but are not in the pinned commit, so
+    ``verified`` additionally requires a clean work tree — the old check
+    compared HEAD alone and reported a backdoored working copy as "verified".
+    Modified paths are appended to *dirty* (for the caller's note) and a
+    ``git status`` that could not run is appended to *degraded*, in which case
+    cleanliness is UNKNOWN and ``verified`` stays False. (#2573)
     """
     result = _run(["git", "rev-parse", "HEAD"], cwd=repo, timeout=10)
     if result.returncode != 0:
         return False, ""
     actual = result.stdout.strip()
-    expected = expected_commit.strip()
-    if not expected:
+    matched = _head_matches(expected_commit, actual)
+
+    # ``-uno`` skips untracked files on purpose: the default ``audit-output/``
+    # directory is untracked and would otherwise mark every run dirty. Tracked
+    # modifications are what breaks the "the audited bytes are the pinned
+    # commit" claim. (#2573)
+    status = _run(["git", "status", "--porcelain", "-uno"], cwd=repo, timeout=15)
+    if status.returncode != 0:
+        if degraded is not None:
+            degraded.append(
+                f"`git status` exited {status.returncode} — could not confirm the "
+                "work tree is clean at the reviewed commit",
+            )
+        return False, actual  # cleanliness unknown → never report verified
+    # porcelain v1 lines are "XY <path>"; keep the path for the caller's note.
+    modified = [ln[3:].strip() for ln in status.stdout.splitlines() if ln.strip()]
+    if modified and dirty is not None:
+        dirty.extend(modified)
+    if not expected_commit.strip():
         return False, actual  # no expectation → nothing was verified
-    # ``actual`` is stripped above; strip ``expected`` too so a pinned commit
-    # carrying trailing whitespace/newline in scope.json doesn't break the
-    # prefix match and raise a false "unverified" against a HEAD that matches.
-    verified = actual.lower().startswith(expected.lower())
-    return verified, actual
+    return matched and not modified, actual
 
 
 def _commit_status(expected_commit: str, actual: str, verified: bool) -> str:
@@ -116,6 +160,16 @@ def _commit_status(expected_commit: str, actual: str, verified: bool) -> str:
 
 
 # ── submodule verification ──────────────────────────────────────────────────
+
+
+# ``git submodule status`` prints "<sha> <path>[ (<describe>)]". A submodule
+# path may legally contain spaces, so the path is matched non-greedily up to an
+# optional trailing describe suffix instead of being whitespace-split — the old
+# ``split(None, 2)`` recorded "lib/my dep (v5)" under the truncated path
+# "lib/my", attributing the pin verdict to a path that does not exist. (#3019)
+_SUBMODULE_STATUS_RE = re.compile(
+    r"^(?P<sha>[0-9a-fA-F]+)\s+(?P<path>.*?)(?:\s+\([^()]*\))?$",
+)
 
 
 def verify_submodules(
@@ -154,13 +208,11 @@ def verify_submodules(
         # the checkout does not match the pin. Only the clean state is verified —
         # the old ``startswith("+")`` test marked '-'/'U' entries verified=True.
         unverified = line[:1] in "+-U"
-        parts = line.lstrip("+-U ").split(None, 2)
-        if len(parts) >= 2:
-            sha = parts[0]
-            path = parts[1]
+        match = _SUBMODULE_STATUS_RE.match(line.lstrip("+-U "))
+        if match and match.group("path").strip():
             entries.append(SubmoduleEntry(
-                path=path,
-                pinnedTo=sha,
+                path=match.group("path").strip(),
+                pinnedTo=match.group("sha"),
                 verified=not unverified,
             ))
     return entries
@@ -178,6 +230,8 @@ def check_vendored_deps(
     command for some dependency could not complete (binary absent, timeout, or
     other error) — otherwise the failed run's empty output collapses to
     ``locallyModified=False``, indistinguishable from "checked, clean". (#1750)
+    A dep that is not its own git work tree has no reference to compare against
+    at all, so it is likewise recorded as unverifiable rather than clean. (#3016)
     """
     deps: list[VendoredDep] = []
     lib_dir = repo / "lib"
@@ -199,12 +253,21 @@ def check_vendored_deps(
                 cwd=child,
                 timeout=15,
             )
+            unverifiable = False
         else:
+            # A plain vendored directory has no in-repo reference to diff
+            # against: an audit target is a fresh clone, so working tree ==
+            # index and the old `git diff --stat` was empty *by construction* —
+            # recording a positive "clean" for the very case this check exists
+            # to catch. `git status` still proves modification when it reports
+            # something, but an empty result here is UNVERIFIABLE, not clean, so
+            # it degrades instead of asserting a clean dep. (#3016)
             result = _run(
-                ["git", "diff", "--stat", "--", child.name],
+                ["git", "status", "--porcelain", "--", child.name],
                 cwd=lib_dir,
                 timeout=15,
             )
+            unverifiable = result.returncode == 0 and not (result.stdout or "").strip()
         if result.returncode != 0 and degraded is not None:
             degraded.append(
                 f"`git` exited {result.returncode} for lib/{child.name} — "
@@ -212,6 +275,17 @@ def check_vendored_deps(
             )
         modified = bool(result.stdout and result.stdout.strip())
         diff_summary = result.stdout.strip() if modified else None
+        if unverifiable:
+            if degraded is not None:
+                degraded.append(
+                    f"lib/{child.name} is not a git work tree — local "
+                    "modifications relative to the upstream release could not "
+                    "be established",
+                )
+            diff_summary = (
+                "not a git work tree — no upstream reference to diff against; "
+                "local modification is UNVERIFIABLE, not clean"
+            )
         deps.append(VendoredDep(
             path=f"lib/{child.name}",
             locallyModified=modified,
@@ -262,6 +336,28 @@ def detect_generated_files(repo: Path) -> list[str]:
 # ── build reproducibility ───────────────────────────────────────────────────
 
 
+def _build_outcome(label: str, rc: int, timeout: int) -> tuple[bool, str]:
+    """Map a build process exit code to ``(reproducible, notes)``.
+
+    Only rc 0 says anything about whether the sources compile. rc 124 (the
+    runner's timeout), 126 (output that could not be decoded) and 127 (the
+    binary could not be executed) mean the build never produced a verdict — the
+    old code mapped every non-zero code to "build failed to compile" and so told
+    the client their source does not compile when nothing was learned. A cold
+    `forge build` that must fetch solc and compile a full dependency tree
+    routinely blows the 120s budget. (#2714)
+    """
+    if rc == 0:
+        return False, "build compiles; reproducibility not verified"
+    if rc == 124:
+        return False, f"build not verified — `{label}` timed out after {timeout}s"
+    if rc in (126, 127):
+        return False, (
+            f"build not verified — `{label}` could not be executed (exited {rc})"
+        )
+    return False, "build failed to compile"
+
+
 def check_build_reproducible(
     repo: Path, framework: str, *, skip_tools: bool = False,
 ) -> tuple[bool, str]:
@@ -273,40 +369,37 @@ def check_build_reproducible(
     ``reproducible`` is never reported True on compile-success alone; absent
     that evidence we degrade to False with an explanatory note, mirroring the
     framework's "never claim clean without evidence" pattern. (#1670)
+
+    The exit code (not just "was it zero") decides the note, so a timeout or an
+    unrunnable toolchain is reported as an unknown rather than as a compile
+    failure. (#2714)
     """
     if skip_tools:
         return False, "build reproducibility check skipped (skip_tools)"
 
-    compiled = False
     if framework == "foundry" and which("forge"):
         _log("verifying build compiles with forge build")
         result = _run(["forge", "build"], cwd=repo, timeout=120)
-        compiled = result.returncode == 0
-    elif framework == "hardhat" and which("npx"):
+        return _build_outcome("forge build", result.returncode, 120)
+    if framework == "hardhat" and which("npx"):
         _log("verifying build compiles with hardhat compile")
         result = _run(["npx", "hardhat", "compile"], cwd=repo, timeout=120)
-        compiled = result.returncode == 0
-    elif framework == "soroban":
+        return _build_outcome("hardhat compile", result.returncode, 120)
+    if framework == "soroban":
         ws = _find_soroban_workspace(repo)
         if which("stellar"):
             _log("verifying build compiles with stellar contract build")
             result = _run(["stellar", "contract", "build"], cwd=ws, timeout=300)
-            compiled = result.returncode == 0
-        elif which("cargo"):
+            return _build_outcome("stellar contract build", result.returncode, 300)
+        if which("cargo"):
             _log("verifying build compiles with cargo build --target wasm32-unknown-unknown")
             result = _run(
                 ["cargo", "build", "--target", "wasm32-unknown-unknown", "--release"],
                 cwd=ws, timeout=300,
             )
-            compiled = result.returncode == 0
-        else:
-            return False, "build not verified — no soroban build toolchain found"
-    else:
-        return False, "build not verified — no supported build toolchain found"
-
-    if compiled:
-        return False, "build compiles; reproducibility not verified"
-    return False, "build failed to compile"
+            return _build_outcome("cargo build", result.returncode, 300)
+        return False, "build not verified — no soroban build toolchain found"
+    return False, "build not verified — no supported build toolchain found"
 
 
 def _find_soroban_workspace(repo: Path) -> Path:
@@ -413,7 +506,7 @@ def verify_deployed_bytecode(
             )
             continue
         retrieved = True
-        for _label, addr in addrs.items():
+        for label, addr in addrs.items():
             # The address comes from the (untrusted) scope.json; pass it after a
             # `--` separator so an address like ``--rpc-url``/``-h`` is treated as
             # the positional WHO, never parsed as an option. (#1750)
@@ -421,6 +514,19 @@ def verify_deployed_bytecode(
                 ["cast", "code", "--rpc-url", rpc, "--", str(addr)],
                 cwd=repo, timeout=30,
             )
+            # Split "could not ask the chain" from "the chain says nothing is
+            # there", as the soroban branch above does: an unreachable RPC, a
+            # timeout (rc 124) or a vanished binary (rc 127) also produces empty
+            # stdout, and the old code reported all of them as the factual claim
+            # "No deployed bytecode at <addr>". That is an unknown, not a
+            # negative. (#2574)
+            if result.returncode != 0:
+                notes.append(
+                    f"Could not fetch bytecode for {label} ({addr}) on '{name}' — "
+                    f"cast exited {result.returncode}",
+                )
+                retrieved = False
+                continue
             on_chain = (result.stdout or "").strip()
             if not on_chain or on_chain == "0x":
                 notes.append(f"No deployed bytecode at {addr} on {name}")
@@ -478,7 +584,11 @@ def run_provenance_check(
     if not isinstance(expected_commit, str):
         expected_commit = ""
     if has_git:
-        verified, actual = verify_commit(repo, expected_commit)
+        dirty_paths: list[str] = []
+        commit_failed: list[str] = []
+        verified, actual = verify_commit(
+            repo, expected_commit, dirty=dirty_paths, degraded=commit_failed,
+        )
         prov.commit = actual
         prov.commitVerified = verified
         prov.commitVerificationStatus = _commit_status(expected_commit, actual, verified)
@@ -486,12 +596,36 @@ def run_provenance_check(
         save_raw(output_dir, "commit-verify", (
             f"expected: {expected_commit}\nactual: {actual}\n"
             f"verified: {verified}\nstatus: {prov.commitVerificationStatus}\n"
+            f"dirtyPaths: {len(dirty_paths)}\n"
         ))
+        # A dirty work tree and a pin mismatch are *findings*, not degradations,
+        # and both used to live only in the log and the boolean: the renderer
+        # collapses commitVerificationStatus to "Verified: Yes/No", so a report
+        # on a tree that is not the client's pinned commit came out
+        # byte-identical to one where nothing was pinned. Write both into notes
+        # so the distinction survives into the report. (#2573, #2719)
+        if dirty_paths:
+            shown = ", ".join(dirty_paths[:5])
+            more = f" (+{len(dirty_paths) - 5} more)" if len(dirty_paths) > 5 else ""
+            prov.notes = (prov.notes + "\n" + (
+                f"WORKING TREE DIRTY — {len(dirty_paths)} tracked file(s) modified "
+                f"since HEAD: {shown}{more}. The reviewed bytes are not commit "
+                f"{actual or 'HEAD'}."
+            )).strip()
+        if expected_commit.strip() and actual and not _head_matches(
+            expected_commit, actual,
+        ):
+            prov.notes = (prov.notes + "\n" + (
+                f"COMMIT MISMATCH — scope.json pins {expected_commit.strip()} but "
+                f"HEAD is {actual}; the reviewed tree is not the pinned commit."
+            )).strip()
         if git_binary:
-            if actual:
-                git_checks_ok += 1
-            else:
+            if not actual:
                 degrade_notes.append("git could not resolve HEAD (rev-parse failed)")
+            elif commit_failed:
+                degrade_notes.extend(commit_failed)
+            else:
+                git_checks_ok += 1
     else:
         _log("no git worktree — skipping commit verification")
 
@@ -519,6 +653,10 @@ def run_provenance_check(
         modified = [v for v in prov.vendoredDeps if v.locallyModified]
         if modified:
             _log(f"WARNING: {len(modified)} vendored dep(s) locally modified")
+        elif vendored_failed:
+            # "none modified" would over-claim when a dep could not be checked
+            # against any reference at all (plain dir / failed git run). (#3016)
+            _log(f"vendored deps: {len(prov.vendoredDeps)} (integrity unverified)")
         else:
             _log(f"vendored deps: {len(prov.vendoredDeps)} (none modified)")
         if git_binary:

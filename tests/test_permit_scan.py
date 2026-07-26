@@ -442,3 +442,182 @@ def test_allowance_token_in_comment_still_flagged():
 
 def test_witness_token_in_string_still_flagged():
     assert "permit2-witness-unbound" in _shapes(WITNESS_TOKEN_IN_STRING)
+
+
+# -- delegation to same-file internal helpers (#2565, #2653) -------------------
+#
+# Real Permit2 implementations move the security-relevant step out of the entry
+# point: the nonce is consumed, and the signed `expiration` written, in a shared
+# private helper. A body-local token search read the canonical Uniswap sources as
+# unsafe; the checks now search the same-file call closure.
+
+# Canonical Uniswap Permit2 `SignatureTransfer.sol` shape: both entry points are
+# pure delegations to the private `_permitTransferFrom`, which is where
+# `_useUnorderedNonce` (and hence the `nonceBitmap` flip) actually happens.
+PERMIT2_SIGTRANSFER_DELEGATES = """
+contract SignatureTransfer is ISignatureTransfer, EIP712 {
+    mapping(address => mapping(uint256 => uint256)) public nonceBitmap;
+
+    function permitTransferFrom(
+        PermitTransferFrom memory permit,
+        SignatureTransferDetails calldata transferDetails,
+        address owner,
+        bytes calldata signature
+    ) external {
+        _permitTransferFrom(
+            permit, transferDetails, owner, permit.hash(), signature);
+    }
+
+    function permitWitnessTransferFrom(
+        PermitTransferFrom memory permit,
+        SignatureTransferDetails calldata transferDetails,
+        address owner,
+        bytes32 witness,
+        string calldata witnessTypeString,
+        bytes calldata signature
+    ) external {
+        _permitTransferFrom(
+            permit, transferDetails, owner,
+            permit.hashWithWitness(witness, witnessTypeString), signature);
+    }
+
+    function _permitTransferFrom(
+        PermitTransferFrom memory permit,
+        SignatureTransferDetails calldata transferDetails,
+        address owner,
+        bytes32 dataHash,
+        bytes calldata signature
+    ) private {
+        uint256 requestedAmount = transferDetails.requestedAmount;
+        if (block.timestamp > permit.deadline) revert SignatureExpired();
+        _useUnorderedNonce(owner, permit.nonce);
+        signature.verify(_hashTypedData(dataHash), owner);
+        ERC20(permit.permitted.token).safeTransferFrom(
+            owner, transferDetails.to, requestedAmount);
+    }
+
+    function _useUnorderedNonce(address from, uint256 nonce) internal {
+        (uint256 wordPos, uint256 bitPos) = bitmapPositions(nonce);
+        uint256 bit = 1 << bitPos;
+        uint256 flipped = nonceBitmap[from][wordPos] ^= bit;
+        if (flipped & bit == 0) revert InvalidNonce();
+    }
+}
+"""
+
+# The genuinely-replayable delegation: the entry point hands off to a same-file
+# helper that never touches the nonce. Following the call closure must not turn
+# 9.10 off wholesale.
+BAD_SIGTRANSFER_DELEGATES_NO_NONCE = """
+contract SignatureTransferBroken {
+    function permitTransferFrom(
+        PermitTransferFrom memory permit,
+        SignatureTransferDetails calldata transferDetails,
+        address owner,
+        bytes calldata signature
+    ) external {
+        _doTransfer(permit, transferDetails, owner, signature);
+    }
+
+    function _doTransfer(
+        PermitTransferFrom memory permit,
+        SignatureTransferDetails calldata transferDetails,
+        address owner,
+        bytes calldata signature
+    ) private {
+        require(_recover(_hashTypedData(permit), signature) == owner, "bad sig");
+        ERC20(permit.permitted.token).safeTransferFrom(
+            owner, transferDetails.to, transferDetails.requestedAmount);
+    }
+}
+"""
+
+# Canonical Uniswap Permit2 `AllowanceTransfer.sol` shape: both `permit`
+# overloads delegate the allowance write to the private `_updateApproval`, which
+# is where the signed `expiration` is read and stored.
+PERMIT2_ALLOWANCE_DELEGATES = """
+contract AllowanceTransfer is IAllowanceTransfer, EIP712 {
+    mapping(address => mapping(address => mapping(address => PackedAllowance)))
+        public allowance;
+
+    function permit(
+        address owner, PermitSingle memory permitSingle, bytes calldata signature
+    ) external {
+        if (block.timestamp > permitSingle.sigDeadline) revert SignatureExpired();
+        signature.verify(_hashTypedData(permitSingle.hash()), owner);
+        _updateApproval(permitSingle.details, owner, permitSingle.spender);
+    }
+
+    function permit(
+        address owner, PermitBatch memory permitBatch, bytes calldata signature
+    ) external {
+        if (block.timestamp > permitBatch.sigDeadline) revert SignatureExpired();
+        signature.verify(_hashTypedData(permitBatch.hash()), owner);
+        address spender = permitBatch.spender;
+        for (uint256 i = 0; i < permitBatch.details.length; ++i) {
+            _updateApproval(permitBatch.details[i], owner, spender);
+        }
+    }
+
+    function _updateApproval(
+        PermitDetails memory details, address owner, address spender
+    ) private {
+        uint48 nonce = details.nonce;
+        uint48 expiration = details.expiration;
+        PackedAllowance storage allowed = allowance[owner][details.token][spender];
+        if (allowed.nonce != nonce) revert InvalidNonce();
+        allowed.updateAll(details.amount, expiration, nonce);
+    }
+}
+"""
+
+# The genuinely-standing allowance: `permit` delegates to a same-file helper that
+# writes the amount and drops the signed expiration on the floor.
+BAD_ALLOWANCE_DELEGATES_NO_EXPIRATION = """
+contract AllowanceTransferBroken {
+    function permit(
+        address owner, PermitSingle memory permitSingle, bytes calldata signature
+    ) external {
+        signature.verify(_hashTypedData(permitSingle.hash()), owner);
+        _store(permitSingle.details, owner, permitSingle.spender);
+    }
+
+    function _store(
+        PermitDetails memory details, address owner, address spender
+    ) private {
+        allowance[owner][details.token][spender].amount = details.amount;
+    }
+}
+"""
+
+
+def test_sigtransfer_nonce_consumed_in_helper_quiet():
+    # Canonical Uniswap Permit2 SignatureTransfer.sol consumes the unordered
+    # nonce in the shared private `_permitTransferFrom`, so a body-local search
+    # reported the reference implementation as replayable — four HIGH false
+    # positives on the file every Permit2 integrator vendors. (#2565)
+    assert _shapes(PERMIT2_SIGTRANSFER_DELEGATES) == set()
+
+
+def test_sigtransfer_helper_without_nonce_still_flagged():
+    # Following the call closure must not blanket-silence 9.10: an entry point
+    # delegating to a helper that never touches the nonce is still replayable.
+    # (#2565)
+    assert "permit2-sigtransfer-nonce-not-consumed" in _shapes(
+        BAD_SIGTRANSFER_DELEGATES_NO_NONCE)
+
+
+def test_allowance_expiration_honored_in_helper_quiet():
+    # Canonical Uniswap Permit2 AllowanceTransfer.sol honours the signed
+    # `expiration` in the private `_updateApproval`, so requiring the token
+    # inside the `permit` body flagged both overloads of the reference
+    # implementation. (#2653)
+    assert _shapes(PERMIT2_ALLOWANCE_DELEGATES) == set()
+
+
+def test_allowance_helper_without_expiration_still_flagged():
+    # The converse guard for 9.11: a `permit` that delegates the allowance write
+    # to a helper which drops `expiration` still yields a standing allowance.
+    # (#2653)
+    assert "permit2-allowance-expiration-ignored" in _shapes(
+        BAD_ALLOWANCE_DELEGATES_NO_EXPIRATION)

@@ -487,9 +487,12 @@ class TestKnownExploitMatcher:
         triage = {}
         report = match_known_exploits(attack_surface, triage)
         euler_matches = [m for m in report.matches if "Euler" in m.exploitName]
-        if euler_matches:
-            assert euler_matches[0].confidence == "high"
-            assert report.highConfidenceCount >= 1
+        # `if euler_matches:` made this — the only coverage of the "high" tier —
+        # vacuous: emptying the Euler pattern list or renaming its keywords
+        # produces no matches at all and the test still passed. (#3242)
+        assert euler_matches, "Euler donation-attack pattern produced no match"
+        assert euler_matches[0].confidence == "high"
+        assert report.highConfidenceCount >= 1
 
     def test_single_pattern_hit_is_low_confidence(self):
         # #1052: one pattern hit must score "low", not "medium" — and must not

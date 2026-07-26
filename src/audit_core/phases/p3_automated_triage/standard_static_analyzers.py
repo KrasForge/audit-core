@@ -24,6 +24,7 @@ from audit_core.models import (
     StaticAnalysisFinding,
     StaticAnalysisRun,
 )
+from audit_core.phases.p3_automated_triage._solparse import strip_noncode
 from audit_core.runner import log, run, save_raw, which
 
 PHASE = "3.1.1"
@@ -189,7 +190,12 @@ def _in_scope_rs_files(repo: Path, scope: dict) -> list[str]:
     rs_files: list[str] = []
     for p in repo.rglob("*.rs"):
         rel = str(p.relative_to(repo))
-        if any(seg in rel for seg in ("target/", "test/", "tests/")):
+        # Skip build output and tests by whole path *segment*, as
+        # `_in_scope_sol_files` already does: the substring test
+        # (`"test/" in rel`) also dropped in-scope sources under directories
+        # whose name merely ends in "test" (`contracts/latest/`) or contains
+        # "target" (`contracts/subtarget/`). (#2710)
+        if {"target", "test", "tests"} & set(p.relative_to(repo).parts):
             continue
         if out_scope and any(o in rel for o in out_scope):
             continue
@@ -273,6 +279,26 @@ def _run_meta(
         "status": "error" if failed else "ok",
         "error": (getattr(result, "stderr", "") or "").strip()[:200] if failed else "",
     }
+
+
+def _no_target_run(tool: str, command: str, what: str) -> StaticAnalysisRun:
+    """A run record for a multi-target tool that had nothing to analyse.
+
+    ``_run_meta(None)`` reads ``returncode=None`` as "no failure" and files
+    ``status="ok"``, so a runner that never launched the tool once looked
+    exactly like a clean scan — and the artefact-level ``degraded`` flag stayed
+    False even though no analyzer examined a single line. Empty ≠ clean: record
+    the run as ``skipped`` with the reason instead. (#2713)"""
+    _log(f"{tool}: no {what} — nothing analysed")
+    return StaticAnalysisRun(
+        returnCode=None,
+        status="skipped",
+        error=f"no {what} to analyse",
+        tool=tool,
+        command=command,
+        pathFilters=[],
+        findings=[],
+    )
 
 
 def _worst_result(current: object, candidate: object) -> object:
@@ -420,7 +446,11 @@ def run_aderyn(
 
     raw_json = ""
     if out_file.is_file():
-        raw_json = out_file.read_text()
+        # `errors="replace"`, like every other file read in this module: a bare
+        # `read_text()` let a single non-UTF-8 byte in aderyn's report raise
+        # `UnicodeDecodeError` out of the wrapper and abort the whole Phase 3.1
+        # orchestrator instead of degrading to zero findings. (#2711)
+        raw_json = out_file.read_text(encoding="utf-8", errors="replace")
         save_raw(output_dir, "aderyn-report", raw_json)
 
     findings = _parse_aderyn_json(raw_json)
@@ -647,7 +677,7 @@ def run_mythril(
     address on-chain via ``myth analyze -a <address>``.
     """
     all_findings: list[StaticAnalysisFinding] = []
-    worst = None  # no run recorded when there are no targets to analyse
+    worst = None
 
     # ── address-only / on-chain mode ────────────────────────────────────
     if not sol_files and addresses:
@@ -674,6 +704,10 @@ def run_mythril(
 
     # ── source-file mode ────────────────────────────────────────────────
     targets = sol_files[:max_targets]
+    if not targets:
+        return _no_target_run(
+            "mythril", "myth analyze <contracts>", "in-scope contracts or addresses",
+        )
     if len(sol_files) > max_targets:
         _log(f"WARNING: mythril capped at {max_targets}/{len(sol_files)} files — {len(sol_files) - max_targets} files will NOT be analysed")
 
@@ -922,10 +956,16 @@ def _parse_pyrometer_text(raw: str) -> list[StaticAnalysisFinding]:
     """Parse pyrometer text output into findings."""
     findings: list[StaticAnalysisFinding] = []
     for m in _PYRO_LINE_RE.finditer(raw):
-        # Get description from the rest of the line
+        # Get description from the rest of the line. `find` returns -1 on the
+        # last line of an unterminated buffer, and the old `end > start` guard
+        # then threw the description away and filed the generic placeholder —
+        # so whether a real finding kept its text depended on nothing but a
+        # trailing newline. Clamp to end-of-buffer instead. (#2716)
         start = m.end()
         end = raw.find("\n", start)
-        desc = raw[start:end].strip(" :-") if end > start else ""
+        if end == -1:
+            end = len(raw)
+        desc = raw[start:end].strip(" :-")
         native_sev = m.group("severity")  # pyrometer native: warn / error / info
         canon_sev = _PYRO_SEV_MAP.get(native_sev.lower(), "Low")
         findings.append(StaticAnalysisFinding(
@@ -949,8 +989,12 @@ def run_pyrometer(
 ) -> StaticAnalysisRun:
     """Run ``pyrometer analyze`` on contracts and parse findings."""
     all_findings: list[StaticAnalysisFinding] = []
-    worst = None  # no run recorded when there are no targets to analyse
+    worst = None
     targets = sol_files[:20]
+    if not targets:
+        return _no_target_run(
+            "pyrometer", "pyrometer analyze <contracts>", "in-scope contracts",
+        )
 
     for sol in targets:
         cmd = ["pyrometer", "analyze", sol]
@@ -1404,20 +1448,28 @@ def run_semgrep_custom(
 
 # ── reentrancy lock scope analysis ────────────────────────────────────────
 
-_RE_COMMENT = re.compile(r"//[^\n]*|/\*.*?\*/", re.DOTALL)
-
 _RE_CONTRACT = re.compile(
     r"\bcontract\s+(\w+)\s+(?:is\s+[^{]+)?\{",
 )
 
-# The qualifier tail allows parameterized modifiers / overrides
-# (``onlyRole(ADMIN)``, ``override(IA, IB)``) via the optional ``(...)`` group —
-# a bare ``\w+`` made such a signature fail to match, hiding the function from
-# the reentrancy-lock analysis (missed criticals on AccessControl / multi-
-# inheritance code).
+# The qualifier tail is "everything between the parameter list and the body's
+# opening brace that is not a statement terminator". The previous
+# ``((?:(?:\w+(?:\s*\([^)]*\))?|returns\s*\([^)]*\))\s*)*)`` alternation had two
+# defects. Its nested ``(\w+\s*)*`` quantifier is ambiguous (``\s*`` matches
+# empty, so an identifier can be split into arbitrarily many ``\w+`` pieces) and
+# backtracked exponentially whenever the trailing ``\{`` could not match — i.e.
+# on any bodyless ``function …;`` declaration, so an ordinary ``interface`` /
+# ``abstract contract`` hung Phase 3.1 for minutes (#2559). And its
+# modifier-argument group ``\([^)]*\)`` could not span an inner ``)``, so the
+# textbook ``onlyRole(keccak256("PAY"))`` signature failed to match at all and
+# hid the function from the reentrancy-lock analysis (#2592).
+#
+# ``[^;{}]*`` fixes both: it cannot cross the ``;`` that ends a declaration (so
+# a bodyless one fails after a linear number of one-character give-backs), and
+# it spans any nesting depth inside a modifier argument. Parameterized
+# modifiers / overrides (``onlyRole(ADMIN)``, ``override(IA, IB)``) still match.
 _RE_FUNC_SIG = re.compile(
-    r"\bfunction\s+(\w+)\s*\(([^)]*)\)\s+"
-    r"((?:(?:\w+(?:\s*\([^)]*\))?|returns\s*\([^)]*\))\s*)*)\{",
+    r"\bfunction\s+(\w+)\s*\(([^)]*)\)([^;{}]*)\{",
 )
 
 # The assignment operator must not swallow the first ``=`` of an equality: the
@@ -1459,7 +1511,16 @@ _NON_STATE_VARS = frozenset({
 
 
 def _strip_comments(src: str) -> str:
-    return _RE_COMMENT.sub("", src)
+    """Blank out comments — and string literals — in Solidity source.
+
+    Was a bare ``//[^\\n]*|/\\*.*?\\*/`` substitution over raw source, which is
+    not string-literal aware: a ``//`` inside a literal (``"https://api…"``)
+    truncated the rest of that line, so the function's closing brace vanished,
+    the contract block came out unbalanced and whole contracts silently dropped
+    out of the reentrancy-lock analysis. Delegate to the module-wide
+    ``strip_noncode``, which skips over literals (and blanks them) and is
+    length-preserving, so every byte offset stays exact. (#2589)"""
+    return strip_noncode(src)
 
 
 def _extract_contract_blocks(src: str) -> list[tuple[str, str]]:
@@ -1493,12 +1554,142 @@ def _extract_function_body(src: str, func_start_end: int) -> str:
     return ""
 
 
-def _parse_functions(contract_body: str) -> list[dict]:
+#: A single parenthesised group with no nesting of its own — applied repeatedly
+#: it flattens an arbitrarily nested argument list from the inside out.
+_RE_PAREN_GROUP = re.compile(r"\([^()]*\)")
+
+
+def _flatten_parens(text: str) -> str:
+    """Blank out every parenthesised group, innermost first."""
+    prev = ""
+    while text != prev:
+        prev = text
+        text = _RE_PAREN_GROUP.sub(" ", text)
+    return text
+
+
+def _qualifier_tokens(qualifiers: str) -> set[str]:
+    """Return the bare keyword tokens of a function's qualifier tail.
+
+    Visibility and mutability are keyword *tokens*, not substrings. Testing
+    ``"view" in qualifiers.lower()`` dropped any function whose modifier or
+    return parameter merely contained the word — ``onlyReviewer``,
+    ``returns (uint256 reviewCount)`` — out of the whole reentrancy analysis,
+    and the same substring test for ``internal``/``private`` silently skipped
+    external functions. Argument groups (``onlyRole(...)``) and the
+    ``returns (...)`` clause are flattened away first so an identifier inside
+    them can never be read as a qualifier keyword. (#2706)"""
+    return set(re.findall(r"\w+", _flatten_parens(qualifiers)))
+
+
+#: Statement heads that introduce something other than a state variable.
+_DECL_NON_STATE_HEADS = frozenset({
+    "function", "modifier", "constructor", "receive", "fallback",
+    "event", "error", "struct", "enum", "using", "import", "pragma", "type",
+    "contract", "interface", "library", "abstract",
+})
+
+
+def _contract_level_statements(contract_body: str) -> list[str]:
+    """Split a contract body into its contract-level (depth-1) statements.
+
+    Nested blocks — function/modifier bodies, structs, enums — are dropped
+    entirely, and a block's opening brace also terminates the statement in
+    front of it, so a ``function f() external { … }`` header cannot swallow the
+    declaration that follows it. (#2591)"""
+    statements: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    for ch in contract_body:
+        if ch == "{":
+            depth += 1
+            if depth <= 2:
+                statements.append("".join(buf))
+                buf = []
+        elif ch == "}":
+            depth -= 1
+            if depth <= 1:
+                statements.append("".join(buf))
+                buf = []
+        elif depth == 1:
+            if ch == ";":
+                statements.append("".join(buf))
+                buf = []
+            else:
+                buf.append(ch)
+    statements.append("".join(buf))
+    return [s for s in (x.strip() for x in statements) if s]
+
+
+def _declared_state_vars(contract_body: str) -> set[str]:
+    """Collect the names of the state variables declared at contract level.
+
+    Only a declaration at the contract's own brace depth is a storage slot;
+    anything inside a function or modifier body is a local. Parenthesised
+    groups are flattened first so the ``=>`` of ``mapping(address => uint256)``
+    is not mistaken for an initialiser. (#2591)"""
+    names: set[str] = set()
+    for stmt in _contract_level_statements(contract_body):
+        head = _flatten_parens(stmt).split("=", 1)[0]
+        tokens = re.findall(r"[A-Za-z_]\w*", head)
+        # A state variable declaration is at least a type and a name.
+        if len(tokens) < 2 or tokens[0] in _DECL_NON_STATE_HEADS:
+            continue
+        names.add(tokens[-1])
+    return names
+
+
+#: The root of a member/index access chain (``positions[id].amount`` → ``positions``).
+_RE_MEMBER_ROOT = re.compile(
+    r"(\w+)(?:\s*\[[^\[\]]*\]|\s*\.\s*\w+)+\s*$",
+)
+
+
+def _write_root(body: str, start: int, end: int) -> str:
+    """Resolve the write target at ``body[start:end]`` back to its root name.
+
+    A write to a struct field or a mapping entry (``positions[id].amount = x``)
+    touches the storage slot the access chain *starts* at, but the write regex
+    only sees the trailing member. Walk back over the ``.member`` / ``[index]``
+    accessors so the recorded slot is the state variable rather than a field
+    name that resolves to nothing. (#2591)"""
+    m = _RE_MEMBER_ROOT.search(body[max(0, start - 200):end])
+    return m.group(1) if m else body[start:end]
+
+
+def _is_local_declaration(body: str, start: int) -> bool:
+    """True when the identifier at *start* is the name of a local declaration.
+
+    A declaration (``uint256 amtOut = quote(…)``, ``bool ok = …``) is preceded
+    by its type token, so the previous non-space character is part of an
+    identifier; an assignment to an existing variable is preceded by a
+    statement boundary (``;`` / ``{`` / ``}`` / ``)``) instead. Catches the
+    local that happens to share a name with a state variable. (#2591)"""
+    i = start - 1
+    while i >= 0 and body[i].isspace():
+        i -= 1
+    if i < 0:
+        return False
+    return body[i].isalnum() or body[i] in "_]"
+
+
+def _parse_functions(
+    contract_body: str,
+    state_vars: set[str] | None = None,
+) -> list[dict]:
     """Parse functions in a contract body.
 
     Returns list of dicts with keys:
     name, qualifiers, body, guarded (bool), state_writes (set of var names).
+
+    *state_vars* is the set of names that resolve to storage slots; it defaults
+    to the ones this contract declares, but a caller with the whole source unit
+    should pass the union so a slot inherited from a base contract still
+    resolves. (#2591)
     """
+    if state_vars is None:
+        state_vars = _declared_state_vars(contract_body)
+
     functions: list[dict] = []
     for m in _RE_FUNC_SIG.finditer(contract_body):
         name = m.group(1)
@@ -1508,12 +1699,12 @@ def _parse_functions(contract_body: str) -> list[dict]:
             continue
 
         # Determine visibility — skip pure/view since they don't write state
-        qual_lower = qualifiers.lower()
-        if "view" in qual_lower or "pure" in qual_lower:
+        quals = _qualifier_tokens(qualifiers)
+        if "view" in quals or "pure" in quals:
             continue
 
         # Check reentrancy guard
-        guarded = bool(_RE_NON_REENTRANT_MOD.search(qualifiers))
+        guarded = "nonReentrant" in quals
         if not guarded:
             guarded = bool(
                 _RE_NON_REENTRANT_MOD.search(body)
@@ -1521,16 +1712,25 @@ def _parse_functions(contract_body: str) -> list[dict]:
                 or _RE_LOCK_TSTORE.search(body)
             )
 
-        # Detect state variable writes
+        # Detect state variable writes. Recording *every* assignment meant a
+        # local (`uint256 amtOut = quote(amtIn);`) counted as a storage write,
+        # so a stateless router that merely forwards a token transfer earned a
+        # critical unguarded-external-call and a high cross-function-reentrancy
+        # finding. Only a write that resolves to a declared state variable is a
+        # reentrancy-relevant effect. (#2591)
         writes: set[str] = set()
         for wm in _RE_STATE_WRITE.finditer(body):
-            var = wm.group(1)
-            if var not in _NON_STATE_VARS and not var[0].isupper():
+            if _is_local_declaration(body, wm.start(1)):
+                continue
+            var = _write_root(body, wm.start(1), wm.end(1))
+            if var in _NON_STATE_VARS or var[0].isupper():
+                continue
+            if var in state_vars:
                 writes.add(var)
 
         # Only include external/public state-mutating functions
-        is_external = "external" in qual_lower or "public" in qual_lower
-        is_internal = "internal" in qual_lower or "private" in qual_lower
+        is_external = "external" in quals or "public" in quals
+        is_internal = "internal" in quals or "private" in quals
         if is_internal:
             continue
 
@@ -1907,6 +2107,8 @@ def scan_reentrancy_lock_scope(
     lock_types_found: set[str] = set()
     all_sources: list[str] = []
 
+    blocks: list[tuple[str, str, str]] = []  # (file, contract, contract body)
+
     for rel in sol_rels:
         fpath = repo / rel
         try:
@@ -1923,17 +2125,28 @@ def scan_reentrancy_lock_scope(
         contracts = _extract_contract_blocks(src)
         for cname, cbody in contracts:
             all_contracts.append((cname, cbody))
+            blocks.append((rel, cname, cbody))
 
             lock = _detect_lock_type(cbody)
             if lock != "none":
                 lock_types_found.add(lock)
 
-            functions = _parse_functions(cbody)
-            for fn in functions:
-                fn["contract"] = cname
-                fn["file"] = rel
+    # Collect the declared storage slots across *every* in-scope contract before
+    # parsing a single function: a derived contract writes slots declared in its
+    # base, which is a separate contract block (usually in another file), so a
+    # per-contract set alone would discard those writes as if they were locals.
+    # (#2591)
+    state_vars: set[str] = set()
+    for _rel, _cname, cbody in blocks:
+        state_vars |= _declared_state_vars(cbody)
 
-            contract_functions.setdefault(cname, []).extend(functions)
+    for rel, cname, cbody in blocks:
+        functions = _parse_functions(cbody, state_vars)
+        for fn in functions:
+            fn["contract"] = cname
+            fn["file"] = rel
+
+        contract_functions.setdefault(cname, []).extend(functions)
 
     if not contract_functions:
         _log("no contracts found")
@@ -2337,9 +2550,10 @@ def run_standard_static_analyzers(
         sorobanAuthScope=soroban_auth_scope,
         notes=notes,
         # Degraded when not a single scanner executed successfully — no runs at
-        # all, or every run errored out (#1027 status). A clean run (a scanner
-        # ran and simply found nothing) keeps degraded=False. (#1279)
-        degraded=not any(r.status != "error" for r in runs),
+        # all, every run errored out (#1027 status), or every run was skipped for
+        # want of a target (#2713). A clean run (a scanner ran and simply found
+        # nothing) reports status "ok" and keeps degraded=False. (#1279)
+        degraded=not any(r.status == "ok" for r in runs),
     )
 
     # ── save summary ────────────────────────────────────────────────────

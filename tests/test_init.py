@@ -13,50 +13,87 @@ from audit_core.init import PHASE_DIRS, _templates_root, init_output
 from audit_core.models import (
     Actors,
     AdversaryHypotheses,
+    AssumptionLivenessReport,
     AsyncCompositionReview,
+    AttackScenarios,
     AttackSurface,
+    AuthorFieldTasks,
     BusinessLogicReview,
+    ConfigInteractionReport,
+    Correlation,
     CoverageDashboard,
+    CrossInstanceInvariants,
+    DeploymentSet,
     DisclosurePlan,
     DynamicAnalysisResults,
+    EconomicAttackPaths,
+    EconomicModelingReport,
+    EconomicOptimum,
+    EffortEstimate,
+    EngagementTerms,
     Environment,
+    ErcComplianceMatrix,
+    ExpectedPolicies,
     ExploitChains,
     ExploitPrep,
     ExploitValidation,
+    FindingProposalTasks,
     Fingerprint,
     ForkTesting,
     GasDosResults,
+    GraphAnalysis,
     IncentiveSimResults,
+    Intake,
+    InvariantDerivation,
+    InvariantDischarge,
     Invariants,
+    KnownExploitReport,
     LifecycleReview,
+    MessageCatalog,
+    MessageLifecycleReport,
     Monitoring,
     MutationResults,
+    OAppIntegrationReport,
+    OptimalExploitChains,
     ProfitabilityLedger,
     Provenance,
     Recon,
+    RefutationTasks,
     Remediation,
     RemediationReview,
     Report,
     ReportPrep,
     ReportValidation,
+    ReportWriteupTasks,
     ReviewPrep,
     ReviewWorkspace,
+    RootCauseVerdictApplyResult,
+    RootCauseVerdictTasks,
+    Sbom,
+    ScenarioHarnessReport,
     ScopeArtefact,
     ScopeConflicts,
     ScopeSignoff,
     SeverityCalibration,
+    SeverityDecisionTasks,
     SeverityPrep,
     StaticAnalysis,
+    StorageLayoutDiffReport,
     SuitePrep,
     SuiteWorkspace,
+    SurfaceSweep,
+    TaintScan,
     TargetProfile,
     TargetsArtefact,
     ThreatModel,
     Triage,
     TriagedFindings,
+    TwoInstanceHarness,
     ValidatedFindings,
     ValueFlow,
+    ValueFlowCompleteness,
     Visualizations,
+    VmSemanticDiffReport,
     ZkProvenance,
 )
 
@@ -107,10 +144,63 @@ _TEMPLATE_MODEL_MAP: dict[tuple[str, str], type] = {
     ("p8_reporting", "disclosure.json"): DisclosurePlan,
     ("p9_remediation", "remediation.json"): Remediation,
     ("p9_remediation", "remediation-review.json"): RemediationReview,
+    # Posture-B artefacts. They shipped no golden template, so neither
+    # `validate._check_template_shapes` nor `doctor._check_contracts` — both of
+    # which walk the *template* directory — could contract-check them, and
+    # `test_every_template_accounted_for` is one-directional so CI could not see
+    # the absence either. `rootcause-verdicts.json` is a durable overlay that
+    # accumulates across runs and is explicitly protected from clobbering
+    # (#1761), so it is exactly the artefact where a shape regression should be
+    # caught mechanically. (#2238)
+    ("p9_remediation", "rootcause-verdict-tasks.json"): RootCauseVerdictTasks,
+    ("p9_remediation", "rootcause-verdicts.json"): RootCauseVerdictApplyResult,
     ("p10_monitoring", "monitoring.json"): Monitoring,
     ("p0_scoping", "scope-conflicts.json"): ScopeConflicts,
     ("p0_scoping", "scope-signoff.json"): ScopeSignoff,
     ("p0_scoping", "targets.json"): TargetsArtefact,
+    # Worked off the template backlog: every one of these is a declared
+    # output artefact whose golden template is now generated from its
+    # dataclass defaults, so `validate._check_template_shapes` and
+    # `doctor._check_contracts` — both of which walk the template directory
+    # — can finally contract-check them. Without a template a structurally
+    # broken artefact produced a clean "no issues found" report.
+    # (#2881, #2970)
+    ("p0_scoping", "deployment-set.json"): DeploymentSet,
+    ("p0_scoping", "effort-estimate.json"): EffortEstimate,
+    ("p0_scoping", "engagement-terms.json"): EngagementTerms,
+    ("p0_scoping", "intake.json"): Intake,
+    ("p0_scoping", "sbom.json"): Sbom,
+    ("p1_fingerprinting", "erc-compliance.json"): ErcComplianceMatrix,
+    ("p1_fingerprinting", "graph-analysis.json"): GraphAnalysis,
+    ("p1_fingerprinting", "known-exploit-matches.json"): KnownExploitReport,
+    ("p1_fingerprinting", "storage-layout-diff.json"): StorageLayoutDiffReport,
+    ("p1_fingerprinting", "value-flow-completeness.json"): ValueFlowCompleteness,
+    ("p2_threat_modeling", "assumption-liveness.json"): AssumptionLivenessReport,
+    ("p2_threat_modeling", "attack-scenarios.json"): AttackScenarios,
+    ("p2_threat_modeling", "config-interactions.json"): ConfigInteractionReport,
+    ("p2_threat_modeling", "correlation.json"): Correlation,
+    ("p2_threat_modeling", "cross-instance-invariants.json"): CrossInstanceInvariants,
+    ("p2_threat_modeling", "expected-policies.json"): ExpectedPolicies,
+    ("p2_threat_modeling", "message-catalog.json"): MessageCatalog,
+    ("p2_threat_modeling", "message-lifecycle.json"): MessageLifecycleReport,
+    ("p2_threat_modeling", "oapp-integration-misuse.json"): OAppIntegrationReport,
+    ("p2_threat_modeling", "scenario-harnesses.json"): ScenarioHarnessReport,
+    ("p2_threat_modeling", "state-machine-analysis.json"): ThreatModel,
+    ("p2_threat_modeling", "vm-semantic-diff.json"): VmSemanticDiffReport,
+    ("p3_automated_triage", "taint.json"): TaintScan,
+    ("p4_manual_review", "finding-proposal-tasks.json"): FindingProposalTasks,
+    ("p4_manual_review", "surface-sweep.json"): SurfaceSweep,
+    ("p5_dynamic_analysis", "invariant-derivation.json"): InvariantDerivation,
+    ("p5_dynamic_analysis", "invariant-discharge.json"): InvariantDischarge,
+    ("p5_dynamic_analysis", "two-instance-harness.json"): TwoInstanceHarness,
+    ("p6_exploit_development", "author-field-tasks.json"): AuthorFieldTasks,
+    ("p6_exploit_development", "economic-attack-paths.json"): EconomicAttackPaths,
+    ("p6_exploit_development", "economic-modeling.json"): EconomicModelingReport,
+    ("p6_exploit_development", "economic-optimum.json"): EconomicOptimum,
+    ("p6_exploit_development", "optimal-exploit-chains.json"): OptimalExploitChains,
+    ("p6_exploit_development", "refutation-tasks.json"): RefutationTasks,
+    ("p7_severity_triage", "severity-decision-tasks.json"): SeverityDecisionTasks,
+    ("p8_reporting", "report-writeup-tasks.json"): ReportWriteupTasks,
 }
 
 # Templates without a backing model (human-populated P4C, schemaless P3 cov)
@@ -338,6 +428,78 @@ def test_template_documents_every_model_field(
     )
 
 
+# Declared output artefacts that ship no golden template yet. Both contract
+# checkers walk the *template* directory — `validate._check_template_shapes`
+# (validate.py) and `doctor._check_contracts` — so an artefact with no template
+# is invisible to them: doctor's "a top-level key present in the run artefact
+# but absent from the golden template is undeclared output" rule never runs, and
+# validate's shape check never runs.
+#
+# This list is the enumerated backlog, not an exemption: it fails the build the
+# moment a NEW artefact is added without a template, and each entry here is a
+# recorded decision that can be worked off. #2238 called out the two p9
+# posture-B artefacts specifically — those now ship templates and are absent
+# from this list. (#2238)
+_TEMPLATE_BACKLOG: set[tuple[str, str]] = {
+    # Declared in `_ARTIFACT_MAP` so their `audit://` URI resolves and
+    # `list_artifacts` lists them (#2638, #2733). They were always written
+    # without a golden template — being reachable does not create the template
+    # retroactively, it just makes the existing gap visible.
+    ("p1_fingerprinting", "composability.json"),
+    ("p1_fingerprinting", "composability-assumptions.json"),
+    ("p1_fingerprinting", "integration-hazards.json"),
+    ("p1_fingerprinting", "permit2-usage.json"),
+    ("p1_fingerprinting", "read-only-reentrancy.json"),
+    ("p1_fingerprinting", "token-compatibility.json"),
+    ("p2_threat_modeling", "formal-verification.json"),
+    ("p6_exploit_development", "author-field-proposals.json"),
+    ("p2_threat_modeling", "cross-chain-code-scan.json"),
+    ("p4_manual_review", "finding-proposals-applied.json"),
+    ("p3_automated_triage", "p3-visualizations.json"),
+    ("p6_exploit_development", "refutations.json"),
+    ("p8_reporting", "report-writeups-applied.json"),
+    ("p7_severity_triage", "severity-decisions-applied.json"),
+    ("p1_fingerprinting", "skeleton.json"),
+}
+
+
+def test_every_declared_artefact_has_a_template() -> None:
+    """The complementary direction of `test_every_template_accounted_for`.
+
+    That test asserts template→model and never model→template, so an artefact
+    written to disk with no golden template was not a failure. This asserts the
+    other direction against the MCP artefact registry — the authoritative list
+    of what the pipeline actually writes. (#2238)
+    """
+    from audit_core.mcp_server import _ARTIFACT_MAP
+
+    root = _templates_root()
+    missing: list[str] = []
+    for filename, value in sorted(_ARTIFACT_MAP.items()):
+        phase = value[0] if isinstance(value, (tuple, list)) else value
+        if (phase, filename) in _TEMPLATE_BACKLOG:
+            continue
+        if not (root / phase / filename).is_file():
+            missing.append(f"{phase}/{filename}")
+
+    assert not missing, (
+        f"declared artefacts with no golden template: {missing}. Add one under "
+        f"src/audit_core/json/<phase>/ (and map it in _TEMPLATE_MODEL_MAP when it "
+        f"has a model), or add it to _TEMPLATE_BACKLOG with the others. Without a "
+        f"template neither validate nor doctor can contract-check the artefact."
+    )
+
+
+def test_template_backlog_is_accurate() -> None:
+    """A backlog entry that now has a template must be removed from the list."""
+    root = _templates_root()
+    stale = [
+        f"{phase}/{name}" for phase, name in sorted(_TEMPLATE_BACKLOG)
+        if (root / phase / name).is_file()
+    ]
+    assert not stale, f"_TEMPLATE_BACKLOG lists artefacts that now have templates: {stale}"
+
+
 def test_init_output_creates_all_templates(tmp_path: Path) -> None:
     """init_output() scaffolds every template into the output directory."""
     out = init_output(tmp_path / "audit-output")
@@ -377,3 +539,221 @@ def test_severity_prep_template_documents_calibrated_blocks(block: str) -> None:
         f"severity-prep.json omits {block} sub-fields SeverityPrepFinding emits: "
         f"{sorted(missing)}"
     )
+
+
+# ── Phase-4C recorder templates ────────────────────────────────────────
+
+
+def test_recorder_templates_scaffold_no_phantom_record(tmp_path: Path) -> None:
+    """Regression (#2427): the three 4C recorder goldens each shipped one
+    all-blank example element. Every other phase's producer *overwrites* its
+    artefact so the placeholder disappears on the first run, but the 4C
+    recorders load-and-append — so after ``audit-core init`` the blank row was
+    permanent: ``add_finding`` left findings.json with two rows and findings.md
+    rendered a phantom empty finding (``###  — ``) above the real one, a bug
+    that does not exist presented to the auditor as one that does.
+
+    An empty list is the documented, exempt template form for a record
+    collection (see ``test_template_documents_every_model_field``), so the
+    record shape now lives in the model / docs/artifacts.md rather than in a
+    row the recorders can never remove.
+    """
+    from audit_core.phases.p4_manual_review.manual_findings import (
+        add_finding,
+        add_suspicious_site,
+        promote_to_exploit_candidate,
+    )
+    from audit_core.render import render
+
+    out = init_output(tmp_path / "audit-output") / "p4_manual_review"
+    add_finding(
+        out, lane="access-control", title="Missing onlyOwner on setFee",
+        severity="high", file="Vault.sol", line=10, status="confirmed",
+    )
+    add_suspicious_site(
+        out, file="Vault.sol", function="setFee", reason="unguarded setter",
+        lane="access-control",
+    )
+    promote_to_exploit_candidate(
+        out, findingId="F-001", lane="access-control",
+        title="Missing onlyOwner on setFee",
+    )
+
+    findings = json.loads((out / "findings.json").read_text())
+    assert [f["title"] for f in findings["findings"]] == [
+        "Missing onlyOwner on setFee",
+    ]
+    sites = json.loads((out / "suspicious-sites.json").read_text())
+    assert [s["function"] for s in sites["sites"]] == ["setFee"]
+    candidates = json.loads((out / "exploit-candidates.json").read_text())
+    assert [c["findingId"] for c in candidates["candidates"]] == ["F-001"]
+
+    md = render("findings.json", findings)
+    assert "###  — " not in md, f"phantom empty finding rendered:\n{md}"
+
+
+def test_lifecycle_template_documents_every_hazard_the_lane_emits() -> None:
+    """Regression (#2479): the golden's ``hazard`` enum listed only
+    ``no-exit | unreachable-state | transition-guard``, omitting
+    ``terminal-state`` — the one value that means "this end state is by design,
+    not a stuck-fund bug". A reviewer reading the scaffolded template saw an
+    enum the lane can step outside of.
+    """
+    from audit_core.phases.p4_manual_review.lifecycle_review import _DEFAULT_INVARIANT
+
+    tmpl = json.loads(
+        (_templates_root() / "p4_manual_review" / "lifecycle-review.json").read_text()
+    )
+    documented = {h.strip() for h in tmpl["items"][0]["hazard"].split("|")}
+    missing = set(_DEFAULT_INVARIANT) - documented
+    assert not missing, (
+        f"lifecycle-review.json omits hazards the lane emits: {sorted(missing)}"
+    )
+
+
+def test_async_template_documents_upstream_lifecycle_phase() -> None:
+    """Regression (#2479): the golden documented ``lifecyclePhase`` as a closed
+    enum, but ``_phase_fallback`` substitutes a *named upstream lifecycle
+    state* for ``unknown`` — so the lane routinely emits a value the documented
+    enum never lists, and a consumer written against the template would treat a
+    real phase as malformed.
+    """
+    from audit_core.phases.p4_manual_review.async_composition_review import (
+        _phase_fallback,
+    )
+
+    emitted = _phase_fallback("claimActive withdrawal", ["ACTIVE"])
+    assert emitted == "ACTIVE", "the fallback no longer borrows an upstream state"
+
+    doc = json.loads(
+        (_templates_root() / "p4_manual_review" / "async-composition.json").read_text()
+    )["items"][0]["lifecyclePhase"]
+    assert emitted not in {v.strip() for v in doc.split("|")}
+    assert "upstream lifecycle state" in doc, (
+        f"async-composition.json documents lifecyclePhase as a closed enum: {doc}"
+    )
+
+
+# ── Phase-1 fingerprinting templates ───────────────────────────────────
+
+
+def _seeded_lists(data: object, prefix: str = "") -> list[str]:
+    """Dotted paths of every *non-empty* list reachable in a decoded artefact."""
+    found: list[str] = []
+    if isinstance(data, dict):
+        for k, v in data.items():
+            found += _seeded_lists(v, f"{prefix}.{k}" if prefix else k)
+    elif isinstance(data, list):
+        if data:
+            found.append(prefix)
+        for item in data:
+            found += _seeded_lists(item, prefix)
+    return found
+
+
+def test_p1_templates_scaffold_no_phantom_record(tmp_path: Path) -> None:
+    """Regression (#2984): four p1 goldens seeded a record list with one
+    all-blank example element instead of ``[]``, so a freshly scaffolded tree
+    already contained records nobody produced. ``audit-output/p1_fingerprinting``
+    rendered ``## Actors (1)``, ``## Previous Audits (1)``, eight ``(1)``
+    visualization sections and a blank ``lifecycle`` / ``livenessDeps`` /
+    ``attackSurface`` entry that the p2/p3/p4 consumers iterate — an empty
+    artefact reading as a populated one, which is the inverse of "empty ≠
+    clean" and costs an auditor exactly what a false alarm costs.
+
+    Same resolution as the 4C recorders (#2427): ``[]`` is the documented,
+    exempt template form for a record collection (see
+    ``test_template_documents_every_model_field``), so the element shape lives
+    in the model / docs/artifacts.md rather than in a phantom row.
+    """
+    out = init_output(tmp_path / "audit-output") / "p1_fingerprinting"
+    seeded: list[str] = []
+    for tmpl in sorted((_templates_root() / "p1_fingerprinting").glob("*.json")):
+        data = json.loads((out / tmpl.name).read_text())
+        seeded += [f"{tmpl.name}:{path}" for path in _seeded_lists(data)]
+
+    assert not seeded, (
+        f"p1 golden templates seed placeholder records: {seeded}. A scaffolded "
+        f"list must be [] so a phase that never ran cannot read as one that did."
+    )
+
+
+def test_p1_scaffold_renders_no_phantom_sections(tmp_path: Path) -> None:
+    """Regression (#2984): the auditor-facing half of the same bug. Rendering a
+    scaffolded p1 tree produced eight phantom sections headed ``(1)`` above a
+    row of empty table cells — a reviewer skimming the markdown sees actors,
+    prior audits and call graphs that were never discovered.
+    """
+    from audit_core.render import render
+
+    out = init_output(tmp_path / "audit-output") / "p1_fingerprinting"
+    for name in ("actors.json", "recon.json", "visualizations.json",
+                 "attack-surface.json"):
+        md = render(name, json.loads((out / name).read_text()))
+        assert "(1)" not in md, f"{name} renders a phantom record:\n{md}"
+        assert "|  |  |" not in md, f"{name} renders a blank table row:\n{md}"
+
+
+# ── the canonical *element* shape lives in the model (#3214, #3216) ───────────
+
+
+@pytest.mark.parametrize(
+    "phase,name,model_cls",
+    [
+        pytest.param(phase, name, cls, id=f"{phase}/{name}")
+        for (phase, name), cls in sorted(_TEMPLATE_MODEL_MAP.items())
+    ],
+)
+def test_blank_exemplar_documents_every_model_field(
+    phase: str, name: str, model_cls: type,
+) -> None:
+    """The nested shape a template cannot carry must still be derivable.
+
+    A golden template serialises every record collection as ``[]`` — a seeded
+    example element makes a freshly scaffolded tree read as a populated one
+    (#2984, #2427) — so the template genuinely is not the canonical shape below
+    the top level, and `validate.py` used to claim otherwise. The answer is not
+    a phantom row: it is that the element shape lives in the model and is
+    obtainable mechanically. This pins that `artifact_io.blank_exemplar` really
+    yields it, at every depth, for every artefact that has a model — so a field
+    added to a nested dataclass cannot leave the canonical shape undocumented
+    the way `lifecycle[].files` and nine `tokenSurface` fields did. (#3214, #3216)
+    """
+    from audit_core.artifact_io import blank_exemplar, schema_report
+
+    exemplar = blank_exemplar(model_cls)
+    report = schema_report(exemplar, model_cls)
+    assert report.missing_keys == [], (
+        f"blank_exemplar({model_cls.__name__}) omits {report.missing_keys}"
+    )
+    assert report.unknown_keys == [], (
+        f"blank_exemplar({model_cls.__name__}) invents {report.unknown_keys}"
+    )
+    # …and it is a strict superset of what the template documents, so the two
+    # can never disagree about a field's name or nesting.
+    tmpl_data = json.loads((_templates_root() / phase / name).read_text())
+    if "meta" not in _model_top_keys(model_cls):
+        tmpl_data.pop("meta", None)
+    stray = _collect_keys(tmpl_data) - _collect_keys(exemplar)
+    assert not stray, f"{phase}/{name} declares keys the model does not: {sorted(stray)}"
+
+
+def test_blank_exemplar_stops_at_a_self_referential_element() -> None:
+    """A recursive element type must document one level, not loop forever.
+
+    `AttackTreeNode.children` holds nodes of its own type; a naive fill would
+    recurse until the stack ran out. (#3216)
+    """
+    from audit_core.artifact_io import blank_exemplar
+    from audit_core.models import AttackTree
+
+    tree = blank_exemplar(AttackTree)
+    assert tree["root"]["goal"] == ""
+    assert tree["root"]["children"] == []
+
+
+def test_blank_exemplar_rejects_a_non_dataclass() -> None:
+    from audit_core.artifact_io import blank_exemplar
+
+    with pytest.raises(TypeError):
+        blank_exemplar(dict)  # type: ignore[arg-type]

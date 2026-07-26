@@ -11,6 +11,7 @@ from audit_core.models import VisualizationEntry, Visualizations
 from audit_core.phases.p3_automated_triage.viz_arch_extraction import (
     _has_tool,
     run_slither_cfg,
+    run_slither_dfg,
     run_soroban_call_graph,
     run_soroban_cargo_tree,
     run_soroban_trait_diagram,
@@ -611,7 +612,13 @@ class TestRunVizArchExtractionSoroban:
         assert (tmp_path / "raw" / "phase-3.1.4-summary.txt").exists()
         # And the entry's recorded path is relative to the base (repo).
         assert len(result.callGraphs) == 1
-        assert result.callGraphs[0].path == "visualizations/soroban-call-graph.mmd"
+        # …and the recorded path is relative to `viz_dir`, because that is what
+        # `graph_analysis` resolves against (`viz_dir / rel_path`,
+        # graph_analysis.py:3240,3254). #1861 fixed the doubled directory ON
+        # DISK but pinned the base-relative path form, which made the consumer
+        # look for `visualizations/visualizations/…` and log the artefact as
+        # not found. (#2660)
+        assert result.callGraphs[0].path == "soroban-call-graph.mmd"
 
     def test_soroban_helpers_receive_base_not_viz_dir(self, tmp_path):
         """The Soroban helpers must be handed the output base, so they append
@@ -630,3 +637,210 @@ class TestRunVizArchExtractionSoroban:
         assert mock_cg.call_args.args[1] == out
         assert mock_td.call_args.args[1] == out
         assert mock_ct.call_args.args[1] == out
+
+
+# ── run_slither_cfg — malformed .dot degradation (#2779) ────────────────────
+
+
+class TestRunSlitherCfgUndecodable:
+    @patch(f"{_MOD}.run")
+    @patch(f"{_MOD}.which", return_value=True)
+    def test_non_utf8_dot_does_not_abort_the_phase(self, _w, mock_run, tmp_path):
+        # A slither .dot containing a non-UTF-8 byte used to raise
+        # UnicodeDecodeError out of phase 3.1.4, so the CFG step aborted and
+        # every valid sibling .dot was lost — an auditor saw a crash instead of
+        # the control-flow graphs. (#2779)
+        out_dir = tmp_path / "viz"
+        out_dir.mkdir()
+
+        def _side_effect(cmd, cwd, timeout):
+            (Path(cwd) / "A.dot").write_bytes(b'digraph { "\xff\xfeX" }')
+            (Path(cwd) / "B.dot").write_text("digraph { entry -> body }")
+            return _fake_run_ok("printed cfg")
+
+        mock_run.side_effect = _side_effect
+
+        entries = run_slither_cfg(tmp_path, out_dir)
+        # Both files are captured; the undecodable one is copied lossily.
+        assert sorted(e.address for e in entries) == ["A", "B"]
+        assert "�" in (out_dir / "cfg" / "A.dot").read_text()
+
+    @patch(f"{_MOD}.run")
+    @patch(f"{_MOD}.which", return_value=True)
+    def test_non_utf8_dot_still_cleans_up_the_repo(self, _w, mock_run, tmp_path):
+        # The bare read_text() aborted before the unlink, leaving slither's
+        # generated .dot files in the target repo — where the next run's
+        # snapshot treats them as pre-existing and silently drops them. (#2779)
+        out_dir = tmp_path / "viz"
+        out_dir.mkdir()
+
+        def _side_effect(cmd, cwd, timeout):
+            (Path(cwd) / "A.dot").write_bytes(b'digraph { "\xff\xfeX" }')
+            (Path(cwd) / "B.dot").write_text("digraph { entry -> body }")
+            return _fake_run_ok("printed cfg")
+
+        mock_run.side_effect = _side_effect
+
+        run_slither_cfg(tmp_path, out_dir)
+        assert list(tmp_path.glob("*.dot")) == []
+
+
+# ── run_slither_dfg (#2823) ─────────────────────────────────────────────────
+
+
+class TestRunSlitherDfg:
+    @patch(f"{_MOD}.which", return_value=False)
+    def test_skip_when_not_installed(self, _w, tmp_path):
+        # A missing slither binary must degrade to no DFG entries rather than
+        # raise; the sibling run_slither_cfg was covered, this one was executed
+        # by no test at all. (#2823)
+        assert run_slither_dfg(tmp_path, tmp_path) == []
+
+    @patch(f"{_MOD}.run")
+    @patch(f"{_MOD}.which", return_value=True)
+    def test_success_writes_entry_and_file(self, _w, mock_run, tmp_path):
+        # The data-dependency text must land in dfg/data-dependency.txt with an
+        # entry whose path is relative to the output dir — otherwise the
+        # artefact an auditor is pointed at cannot be opened. (#2823)
+        out_dir = tmp_path / "viz"
+        out_dir.mkdir()
+        mock_run.return_value = _fake_run_ok(
+            "Contract Token\n  balances (state variable) depends on: amount\n"
+        )
+
+        entries = run_slither_dfg(tmp_path, out_dir)
+        assert len(entries) == 1
+        assert entries[0].tool == "slither"
+        assert entries[0].address == "all"
+        assert entries[0].format == "text"
+        assert entries[0].path == "dfg/data-dependency.txt"
+        dest = out_dir / entries[0].path
+        assert dest.exists()
+        assert "balances" in dest.read_text()
+
+    @patch(f"{_MOD}.run", return_value=_fake_run_empty())
+    @patch(f"{_MOD}.which", return_value=True)
+    def test_empty_output_produces_no_entries(self, _w, _r, tmp_path):
+        # No stdout means slither produced no dependency info — that must stay
+        # empty rather than record an entry pointing at an empty file. (#2823)
+        out_dir = tmp_path / "viz"
+        out_dir.mkdir()
+        assert run_slither_dfg(tmp_path, out_dir) == []
+        assert not (out_dir / "dfg").exists()
+
+    @patch(f"{_MOD}.run")
+    @patch(f"{_MOD}.which", return_value=True)
+    def test_raw_output_saved(self, _w, mock_run, tmp_path):
+        # The raw stdout+stderr must be saved so a failed/partial printer run is
+        # inspectable after the fact. (#2823)
+        out_dir = tmp_path / "viz"
+        out_dir.mkdir()
+        mock_run.return_value = _fake_run_ok("deps", "warning: reduced output")
+        run_slither_dfg(tmp_path, out_dir)
+        raw = out_dir / "raw" / "slither-dfg.txt"
+        assert raw.exists()
+        assert "warning: reduced output" in raw.read_text()
+
+
+# ── orchestrator — framework routing (#2617) ───────────────────────────────
+
+
+def _soroban_patches():
+    """Patch every Soroban runner; returns the three mocks' patchers."""
+    return (
+        patch(f"{_MOD}.run_soroban_call_graph", return_value=[]),
+        patch(f"{_MOD}.run_soroban_trait_diagram", return_value=None),
+        patch(f"{_MOD}.run_soroban_cargo_tree", return_value=None),
+    )
+
+
+class TestFrameworkRouting:
+    def test_scope_target_framework_routes_to_soroban(self, tmp_path):
+        # Routing only read fingerprint["framework"], and no caller passes
+        # fingerprint= at all, so a Soroban target was driven down the Solidity
+        # path and the whole phase produced nothing. scope IS passed by both
+        # callers, so scope.target.framework must route. (#2617)
+        _make_rs(tmp_path)
+        out = tmp_path / "out"
+        p_cg, p_td, p_ct = _soroban_patches()
+        with p_cg as mock_cg, p_td as mock_td, p_ct as mock_ct:
+            run_viz_arch_extraction(
+                tmp_path, scope={"target": {"framework": "soroban"}},
+                existing_viz={}, output_dir=out, skip_tools=False,
+            )
+        mock_cg.assert_called_once()
+        mock_td.assert_called_once()
+        mock_ct.assert_called_once()
+
+    def test_environment_kwarg_routes_to_soroban(self, tmp_path):
+        # The framework lives on Environment (environment.json), not on the
+        # Fingerprint — an explicit environment= must route, and a compound
+        # value like "soroban-workspace" must not fall through to Solidity.
+        # (#2617)
+        _make_rs(tmp_path)
+        out = tmp_path / "out"
+        p_cg, p_td, p_ct = _soroban_patches()
+        with p_cg as mock_cg, p_td, p_ct:
+            run_viz_arch_extraction(
+                tmp_path, scope={}, existing_viz={}, output_dir=out,
+                skip_tools=False,
+                environment={"framework": "Soroban-workspace"},
+            )
+        mock_cg.assert_called_once()
+
+    def test_environment_artefact_routes_to_soroban(self, tmp_path):
+        # With neither kwarg supplied, environment.json sitting next to the
+        # phase dir is the authority the CLI/MCP callers actually write — read
+        # it rather than silently defaulting to the Solidity toolchain. (#2617)
+        _make_rs(tmp_path)
+        base = tmp_path / "audit-output"
+        (base / "p1_fingerprinting").mkdir(parents=True)
+        (base / "p1_fingerprinting" / "environment.json").write_text(
+            json.dumps({"framework": "soroban"})
+        )
+        p_cg, p_td, p_ct = _soroban_patches()
+        with p_cg as mock_cg, p_td, p_ct:
+            run_viz_arch_extraction(
+                tmp_path, scope={}, existing_viz={},
+                output_dir=base / "p3_automated_triage", skip_tools=False,
+            )
+        mock_cg.assert_called_once()
+
+    def test_repo_config_routes_to_soroban(self, tmp_path):
+        # Last resort: a soroban-sdk crate in the repo is direct evidence of the
+        # toolchain, so the branch is reachable even when no upstream artefact
+        # recorded a framework. (#2617)
+        _make_rs(tmp_path)
+        (tmp_path / "Cargo.toml").write_text(
+            '[dependencies]\nsoroban-sdk = "21.0.0"\n'
+        )
+        out = tmp_path / "out"
+        p_cg, p_td, p_ct = _soroban_patches()
+        with p_cg as mock_cg, p_td, p_ct:
+            run_viz_arch_extraction(
+                tmp_path, scope={}, existing_viz={}, output_dir=out,
+                skip_tools=False,
+            )
+        mock_cg.assert_called_once()
+
+    @patch(f"{_MOD}.run_surya_describe", return_value=None)
+    @patch(f"{_MOD}.run_slither_cfg", return_value=[])
+    @patch(f"{_MOD}.run_slither_inheritance_graph", return_value=None)
+    @patch(f"{_MOD}.run_slither_call_graph", return_value=None)
+    @patch(f"{_MOD}.run_surya_inheritance", return_value=None)
+    @patch(f"{_MOD}.run_surya_graph", return_value=None)
+    @patch(f"{_MOD}.run_sol2uml_class", return_value=None)
+    def test_malformed_environment_artefact_degrades_to_solidity(
+        self, mock_sol2uml, _sg, _si, _scg, _sig, _cfg, _sd, tmp_path,
+    ):
+        # A truncated/malformed environment.json must degrade the lookup, not
+        # raise out of the phase — the Solidity default still runs. (#2617)
+        _make_sol(tmp_path)
+        base = tmp_path / "audit-output"
+        (base / "p1_fingerprinting").mkdir(parents=True)
+        (base / "p1_fingerprinting" / "environment.json").write_text("{not json")
+        run_viz_arch_extraction(
+            tmp_path, scope={"target": None}, existing_viz={},
+            output_dir=base / "p3_automated_triage", skip_tools=False,
+        )
+        mock_sol2uml.assert_called_once()

@@ -33,26 +33,59 @@ def _log(msg: str) -> None:
 
 
 # ── platform detection ──────────────────────────────────────────────────────
-# host substring → platform slug. Ordered longest-first so a more specific host
-# (codehawks.cyfrin.io) matches before a broader one. The slug is what lands in
-# scope.source.platform / scope.engagement.platform.
-_PLATFORM_HOSTS: tuple[tuple[str, str], ...] = (
-    ("codehawks.cyfrin.io", "codehawks"),
-    ("codehawks.com", "codehawks"),
-    ("cantina.xyz", "cantina"),
-    ("code4rena.com", "code4rena"),
-    ("sherlock.xyz", "sherlock"),
-    ("audits.sherlock.xyz", "sherlock"),
-    ("immunefi.com", "immunefi"),
-    ("hackenproof.com", "hackenproof"),
-    ("hats.finance", "hats"),
-    ("secure3.io", "secure3"),
+# host → platform slug, matched on a host-label boundary (see detect_platform).
+# The slug is what lands in scope.source.platform / scope.engagement.platform.
+#
+# Longest-first ordering is *enforced* by the sort below rather than asserted by
+# a comment over a hand-ordered literal. The hand-ordering had already drifted:
+# ``audits.sherlock.xyz`` sat after the broader ``sherlock.xyz`` that suffix-
+# matches it, so that entry could never be reached. Harmless while both map to
+# the same slug, but a future subdomain with a *different* slug placed after its
+# parent would silently never fire — and the slug picks the p7 severity rubric
+# and the p8 disclosure policy. The redundant ``audits.sherlock.xyz`` entry is
+# dropped outright: the boundary-anchored suffix match already covers it.
+# (#3100)
+_PLATFORM_HOSTS: tuple[tuple[str, str], ...] = tuple(
+    sorted(
+        (
+            ("codehawks.cyfrin.io", "codehawks"),
+            ("codehawks.com", "codehawks"),
+            ("cantina.xyz", "cantina"),
+            ("code4rena.com", "code4rena"),
+            ("sherlock.xyz", "sherlock"),
+            ("immunefi.com", "immunefi"),
+            ("hackenproof.com", "hackenproof"),
+            ("hats.finance", "hats"),
+            ("secure3.io", "secure3"),
+        ),
+        key=lambda entry: len(entry[0]),
+        reverse=True,
+    )
 )
 
 
 def _as_str(value: object) -> str:
     """Coerce an untrusted value to a stripped str — ``""`` for non-strings."""
     return value.strip() if isinstance(value, str) else ""
+
+
+def _host_of(url: str) -> str:
+    """Lowercased bare host of ``url`` — no user-info, no port, no path.
+
+    Isolated from :func:`detect_platform` so the platform match runs against a
+    real host string rather than the whole URL (#2866).
+    """
+    host = (urlparse(url).netloc or "").lower()
+    if not host:
+        # Bare host with no scheme (``cantina.xyz/...``) — urlparse puts it in
+        # the path, so take the first path segment as the host.
+        host = url.lower().split("/")[0].split("?")[0].split("#")[0]
+    host = host.split("@")[-1]  # drop any user-info prefix
+    if host.startswith("["):
+        host = host.partition("]")[0].lstrip("[")  # IPv6 literal
+    elif ":" in host:
+        host = host.split(":", 1)[0]  # drop the :port
+    return host.strip().rstrip(".")  # tolerate a trailing FQDN root dot
 
 
 def detect_platform(url: str) -> str:
@@ -64,14 +97,17 @@ def detect_platform(url: str) -> str:
     url = _as_str(url)
     if not url:
         return ""
-    host = (urlparse(url).netloc or "").lower()
-    if not host:
-        # Bare host with no scheme (``cantina.xyz/...``) — urlparse puts it in
-        # the path, so fall back to matching the raw string.
-        host = url.lower()
-    host = host.split("@")[-1]  # drop any user-info prefix
+    host = _host_of(url)
     for needle, slug in _PLATFORM_HOSTS:
-        if needle in host:
+        # Match on a host-label boundary, not a bare substring: the old
+        # ``needle in host`` test classified any lookalike domain that merely
+        # *contained* a platform host as that platform — ``code4rena.com.evil.io``
+        # and ``notcantina.xyz`` both scored a platform slug. That slug picks the
+        # p7 severity rubric and the p8 disclosure policy, so a typosquatted
+        # competition link silently swapped both. ``endswith("." + needle)``
+        # still lets ``audits.sherlock.xyz`` hit the ``sherlock.xyz`` entry.
+        # (#2866)
+        if host == needle or host.endswith("." + needle):
             return slug
     return ""
 
@@ -123,36 +159,60 @@ def record_engagement_source(
 ) -> dict:
     """Merge a ``source`` block into a (possibly empty) scope dict.
 
-    Non-destructive: writes ``scope["source"]`` and back-fills
-    ``engagement.platform`` / ``target.repository`` only when those are empty, so
-    running this before *or* after ``scope_recon`` never clobbers repo-derived
-    metadata. Returns the same (mutated) dict for convenience.
+    Non-destructive: merges into ``scope["source"]`` field-by-field and
+    back-fills ``engagement.platform`` / ``target.repository`` only when those
+    are empty, so running this before *or* after ``scope_recon`` never clobbers
+    repo-derived metadata. Returns a *new* dict — the caller's ``scope``, down
+    to its nested ``engagement`` / ``target`` blocks, is left untouched.
     """
     scope = dict(scope) if isinstance(scope, dict) else {}
     src = build_engagement_source(competition_url, repo_url)
 
+    # Merge the source block field-by-field rather than replacing it wholesale.
+    # The documented two-step workflow — record the competition link first, then
+    # record the repo link once the agent has resolved it from that page — used
+    # to erase competitionUrl/platform on step two, because that call supplies
+    # only a repo URL. The provenance of *how* the target was found was then
+    # gone from scope.json for intake, scope_recon and every later phase. An
+    # explicit ``null`` in a hand-edited block is not an absent key, so read the
+    # prior values through ``_as_str`` rather than ``get(k, "")``. (#2869)
+    prior = scope.get("source")
+    prior = prior if isinstance(prior, dict) else {}
+    if src.competitionUrl:
+        # ``platform`` is derived from ``competitionUrl`` — keep the pair in
+        # lockstep so a new (unrecognised) competition link never inherits the
+        # previous link's slug.
+        competition, platform = src.competitionUrl, src.platform
+    else:
+        competition = _as_str(prior.get("competitionUrl"))
+        platform = _as_str(prior.get("platform"))
+    repository = src.repositoryUrl or _as_str(prior.get("repositoryUrl"))
     scope["source"] = {
-        "competitionUrl": src.competitionUrl,
-        "platform": src.platform,
-        "repositoryUrl": src.repositoryUrl,
+        "competitionUrl": competition,
+        "platform": platform,
+        "repositoryUrl": repository,
     }
 
     # Reflect the platform into engagement meta when it isn't already set.
+    # Copy the nested block before writing into it: ``dict(scope)`` above is
+    # shallow, so this used to reach straight through into the *caller's* own
+    # engagement dict and mutate it in place — a "non-destructive" merge that
+    # silently edited its input, leaving a caller that held the pre-merge scope
+    # (to diff what this step changed, or to re-record from a clean baseline)
+    # already carrying the new values. (#3092)
     eng = scope.get("engagement")
-    if not isinstance(eng, dict):
-        eng = {}
-    if src.platform and not _as_str(eng.get("platform")):
-        eng["platform"] = src.platform
+    eng = dict(eng) if isinstance(eng, dict) else {}
+    if platform and not _as_str(eng.get("platform")):
+        eng["platform"] = platform
     if eng:
         scope["engagement"] = eng
 
     # Back-fill the target repository from the resolved link when absent.
-    if src.repositoryUrl:
+    if repository:
         tgt = scope.get("target")
-        if not isinstance(tgt, dict):
-            tgt = {}
+        tgt = dict(tgt) if isinstance(tgt, dict) else {}  # copy, don't mutate (#3092)
         if not _as_str(tgt.get("repository")):
-            tgt["repository"] = src.repositoryUrl
+            tgt["repository"] = repository
         scope["target"] = tgt
 
     return scope

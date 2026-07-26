@@ -14,6 +14,7 @@ with a reason.  Every dismissal must have a documented reason.
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 
@@ -25,6 +26,7 @@ from audit_core.models import (
     SuspiciousItem,
     Triage,
 )
+from audit_core.phase_inputs import phase_output_dir
 from audit_core.phases.p3_automated_triage.triage_output import (
     _as_list,
     _coerce_fields,
@@ -145,16 +147,73 @@ _UNUSED_RETURN_VALUE_MOVE = (
     "transfer", "transferfrom", "approve", ".send(", " send(",
 )
 
+# 3.2.1 keeps High/Medium findings suspicious on purpose and dismisses the
+# informational/optimization ones itself. ``SuspiciousItem`` carries no severity
+# field, so the band 3.2.1 decided survives only inside the ``reason`` string it
+# wrote ("high/medium finding" / "low severity, no clear FP match"). Recover it
+# here so 3.2.3 cannot re-dismiss a Medium through a blanket (empty-context)
+# style rule: "jumpdest-dead-code" matched the "dead-code" rule and
+# "outdated-pragma" matched the "pragma" rule, silently burying two Medium
+# findings 3.2.1 had deliberately preserved. The complete fix is a real
+# ``severity`` field on ``SuspiciousItem`` — see SHARED-EDITS; ``_severity_band``
+# already prefers it when it exists. (#2594)
+_HIGH_MED_REASON_MARKERS = ("high/medium finding", "high/medium")
+_LOW_REASON_MARKERS = ("low severity",)
+_HIGH_MED_SEVERITIES = ("critical", "high", "medium", "med")
+_INFORMATIONAL_SEVERITIES = ("informational", "info", "optimization", "gas")
+
 
 # ── context extractors ────────────────────────────────────────────────────
 
 
+def _read_sibling(output_dir: Path | None, phase_dir: str, filename: str) -> dict | None:
+    """Best-effort read of an upstream artefact from the audit-output tree.
+
+    ``environment`` and ``scope`` have been declared parameters since #2731 /
+    #2718, but no entrypoint passes them — so in a real pipeline run
+    ``chainChecks`` and ``framework`` were still resolved from fingerprint.json
+    alone, which carries neither, and every chain/framework probe kept returning
+    its default. Resolve them from the tree this phase is already writing into so
+    the signals are live no matter who calls; an explicitly passed artefact still
+    wins. Declaring them in ``phase_inputs`` and wiring both entrypoints is the
+    canonical fix — see SHARED-EDITS. A missing, unreadable or non-dict artefact
+    degrades to "no signal", never a raise. (#3223)
+    """
+    if output_dir is None:
+        return None
+    path = phase_output_dir(output_dir, phase_dir) / filename
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig", errors="replace"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _chain_checks(fingerprint: dict, environment: dict | None = None) -> dict:
+    """The 1.1.3 L2/chain checklist, from whichever artefact carries it.
+
+    ``chainChecks`` is a field of ``environment.json`` (the ``Environment``
+    model, populated by 1.1.3), *not* of ``fingerprint.json`` — reading it off
+    the fingerprint alone always came back empty, so every chain-derived signal
+    below was dead. Read the environment first and fall back to the fingerprint
+    for hand-authored/older artifacts, the same precedence
+    ``trust_boundaries._boundaries_from_chain_checks`` and
+    ``environment_audit._assumptions_from_chain_checks`` already use. (#2731)
+    """
+    cc = (environment or {}).get("chainChecks") or fingerprint.get("chainChecks") or {}
+    return cc if isinstance(cc, dict) else {}
+
+
 def _has_transient_storage(fingerprint: dict) -> bool:
-    """Check if the fingerprint indicates transient storage usage (tstore/tload)."""
-    chain_checks = fingerprint.get("chainChecks", {})
-    if chain_checks.get("transientStorage"):
-        return True
-    unusual = fingerprint.get("unusualPatterns", [])
+    """Check if the fingerprint indicates transient storage usage (tstore/tload).
+
+    The old ``chainChecks["transientStorage"]`` probe is gone: ``ChainChecks``
+    declares no such field on any artefact, so it could never be true and only
+    made the signal look better sourced than it was. ``unusualPatterns`` is the
+    real (and only) transient-storage signal — the same one p2
+    ``environment_audit`` reads. (#2731)
+    """
+    unusual = fingerprint.get("unusualPatterns") or []
     for pat in unusual:
         # A dict entry without a "description" key (or with a null one) must not
         # crash: default to "" and coerce, never fall back to the dict itself. (#1850)
@@ -164,32 +223,63 @@ def _has_transient_storage(fingerprint: dict) -> bool:
     return False
 
 
-def _has_loop_bounds(fingerprint: dict) -> bool:
-    """Check if fingerprint notes bounded loops / known iteration limits."""
-    lifecycle = fingerprint.get("lifecycle", [])
-    for entry in lifecycle:
-        if isinstance(entry, dict) and entry.get("bounded"):
-            return True
-    return False
-
-
-def _is_l2_target(fingerprint: dict) -> bool:
+def _is_l2_target(fingerprint: dict, environment: dict | None = None) -> bool:
     """Check if the target deploys on an L2 / rollup."""
-    chain_checks = fingerprint.get("chainChecks", {})
-    if chain_checks.get("sequencerDependency"):
+    cc = _chain_checks(fingerprint, environment)
+    # Real ``ChainChecks`` field names. The old probes read "sequencerDependency"
+    # and "push0Support is False"; neither key is declared on any model, so both
+    # were permanently dead on top of being read off the wrong artefact. (#2731)
+    if cc.get("sequencerAware"):
         return True
-    if chain_checks.get("push0Support") is False:
-        return True  # explicit push0 incompatibility suggests L2 awareness
-    fp_chains = fingerprint.get("chains", [])
+    if cc.get("push0Risk"):
+        return True  # PUSH0 emitted for a chain that lacks it — L2/altchain target
+    # ``environment.chainChecks.targetChains`` is the populated chain list; the
+    # fingerprint's own ``chains`` stays as a fallback. ``.get(k, [])`` only
+    # defaults on an ABSENT key, so coerce an explicit null with ``or []``.
+    fp_chains = list(cc.get("targetChains") or [])
+    fp_chains += list(fingerprint.get("chains") or [])
     for ch in fp_chains:
-        name = ch.get("name", ch) if isinstance(ch, dict) else str(ch)
+        # ``.get("name", ch)`` returned the dict itself when "name" was absent and
+        # None when it was explicitly null — both crash ``.lower()``, defeating the
+        # very branch added to tolerate dict entries. Coerce with ``or ""``, the
+        # idiom ``_has_transient_storage`` already uses. (#2727)
+        name = str(ch.get("name") or "") if isinstance(ch, dict) else str(ch)
         if any(kw in name.lower() for kw in _L2_KEYWORDS):
             return True
     return False
 
+
+def _resolve_is_soroban(
+    fingerprint: dict,
+    environment: dict | None = None,
+    scope: dict | None = None,
+) -> bool:
+    """Whether the target is a Soroban/Rust repo.
+
+    ``framework`` is produced by P1 ``detect_framework``, written to
+    ``environment.json`` and mirrored onto ``scope.target``; the fingerprint only
+    carries a copy once 1.2 ``surface_scan`` has run. Resolving it from the
+    fingerprint alone left ``is_soroban`` False on any run where p1's surface
+    scan is missing or predates that copy, so the 15 Soroban static rules and the
+    4 Soroban context rules silently ran the EVM logic on a Rust repo. Use the
+    same environment → fingerprint → scope.target precedence as the p4/p5
+    resolvers. (#2718)
+    """
+    framework = (
+        (environment or {}).get("framework")
+        or fingerprint.get("framework")
+        or ((scope or {}).get("target") or {}).get("framework")
+        or ""
+    ).lower()
+    return "soroban" in framework
+
+
 def extract_context(
     fingerprint: dict,
     actors: dict,
+    *,
+    environment: dict | None = None,
+    scope: dict | None = None,
 ) -> dict:
     """Extract relevant context for FP classification.
 
@@ -214,9 +304,14 @@ def extract_context(
         if name:
             actor_names.add(name.lower())
 
-    framework = (fingerprint.get("framework") or "").lower()
-    is_soroban = framework == "soroban"
+    is_soroban = _resolve_is_soroban(fingerprint, environment, scope)
 
+    # ``has_loop_bounds`` is gone with the bounded-loop dismissal rule it fed:
+    # it read ``lifecycle[].bounded`` off fingerprint.json, but ``lifecycle`` is
+    # an ``AttackSurface`` field and ``LifecycleState`` declares no ``bounded``
+    # key, so the signal was doubly dead and no artefact can establish it. A
+    # dismissal of an unbounded-loop/DoS finding needs real evidence, so it is
+    # withheld rather than guessed. (#2722)
     return {
         "authModel": auth_model,
         "upgradeModel": upgrade_model,
@@ -225,8 +320,7 @@ def extract_context(
         "is_upgradeable": upgrade_model not in ("", "none", "immutable"),
         "actor_names": actor_names,
         "uses_transient_storage": _has_transient_storage(fingerprint),
-        "has_loop_bounds": _has_loop_bounds(fingerprint),
-        "is_l2": _is_l2_target(fingerprint),
+        "is_l2": _is_l2_target(fingerprint, environment),
         "is_soroban": is_soroban,
     }
 
@@ -239,8 +333,14 @@ def classify_static_fp(
     reason: str,
     *,
     is_soroban: bool = False,
+    allow_blanket_rules: bool = True,
 ) -> str | None:
-    """Match against static FP rules.  Returns dismissal reason or None."""
+    """Match against static FP rules.  Returns dismissal reason or None.
+
+    ``allow_blanket_rules=False`` disables the rules with no context pattern —
+    the "this detector is always style/informational noise" rows — for a finding
+    whose severity is known to be High/Medium. (#2594)
+    """
     det_lower = detector.lower()
     # Match detector + description only — NOT the file path. Including `file`
     # dismissed a High reentrancy in src/PriceView.sol via the ("reentrancy",
@@ -250,6 +350,15 @@ def classify_static_fp(
     rules = _SOROBAN_STATIC_FP_RULES if is_soroban else _STATIC_FP_RULES
     for det_pattern, ctx_pattern, fp_reason in rules:
         if det_pattern and det_pattern not in det_lower:
+            continue
+        # A rule with no context pattern is a blanket "this detector is always
+        # style/informational noise" dismissal, and it matches on a SUBSTRING of
+        # the detector name — so "dead-code" swallows "jumpdest-dead-code" and
+        # "pragma" swallows "outdated-pragma". 3.2.1 gates exactly these rows on
+        # informational/optimization severity (``_is_informational``); re-applying
+        # them here ungated dismissed Medium findings 3.2.1 had deliberately kept
+        # suspicious. (#2594)
+        if not ctx_pattern and not allow_blanket_rules:
             continue
         # unused-return has an empty context pattern, so it would blanket-dismiss
         # EVERY unused-return item — including a real unchecked token.transfer().
@@ -319,6 +428,15 @@ def classify_context_fp(
                             f"— auth model is '{auth}'"
                         )
 
+    # ── initializer findings in non-upgradeable contracts ─────────────
+    # Checked BEFORE the generic upgrade branch below: ``_is_upgrade_detector``
+    # already matches "initializ", so with the generic rule first this more
+    # specific rationale was unreachable and every initializer finding got the
+    # generic reason instead. (#2726)
+    if context.get("upgradeModel") and not context.get("is_upgradeable"):
+        if "initializ" in det_lower:
+            return "Initializer finding in non-upgradeable contract — constructor suffices"
+
     # ── upgrade-related findings in non-upgradeable contracts ──────────
     if context.get("upgradeModel") and not context.get("is_upgradeable"):
         if _is_upgrade_detector(det_lower):
@@ -333,11 +451,6 @@ def classify_context_fp(
                     f"Low-level call in {comp} architecture — "
                     f"likely trusted internal dispatch"
                 )
-
-    # ── initializer findings in non-upgradeable contracts ─────────────
-    if context.get("upgradeModel") and not context.get("is_upgradeable"):
-        if "initializ" in det_lower:
-            return "Initializer finding in non-upgradeable contract — constructor suffices"
 
     # ── transient-storage reentrancy guard ─────────────────────────────
     if context.get("uses_transient_storage"):
@@ -357,14 +470,13 @@ def classify_context_fp(
                     "block.timestamp, documented as accepted assumption"
                 )
 
-    # ── bounded-loop DoS dismissal ────────────────────────────────────
-    if context.get("has_loop_bounds"):
-        if "unbounded" in det_lower or "dos" in det_lower:
-            if "loop" in combined or "iteration" in combined:
-                return (
-                    "Unbounded-loop / DoS finding in contract with "
-                    "documented loop bounds — verify bound is enforced"
-                )
+    # The bounded-loop DoS dismissal used to sit here. It fired on
+    # ``context["has_loop_bounds"]``, which read ``lifecycle[].bounded`` off
+    # fingerprint.json — but ``lifecycle`` belongs to ``AttackSurface`` and
+    # ``LifecycleState`` has no ``bounded`` field, so the signal never existed
+    # and nothing in the pipeline can supply it. Rather than guess a substitute,
+    # withhold the dismissal: an unbounded-loop/DoS finding stays suspicious for
+    # a human to bound. (#2722)
 
     # ── Soroban-specific context rules ────────────────────────────────
     if context.get("is_soroban"):
@@ -556,12 +668,39 @@ def _match_text(item) -> str:
     return " ".join(p for p in parts if p)
 
 
+def _severity_band(item) -> str:
+    """Severity band of a triage item: ``"highmed"``, ``"low"``, ``"info"`` or ``""``.
+
+    ``""`` means *unknown* and must not be read as informational. Prefer an
+    explicit ``severity`` field when the model grows one (see SHARED-EDITS);
+    until then recover 3.2.1's decision from the ``reason`` string it wrote —
+    3.2.2 only ever appends to that string, so the marker survives. (#2594)
+    """
+    sev = str(getattr(item, "severity", "") or "").lower().strip()
+    if sev:
+        if sev in _INFORMATIONAL_SEVERITIES:
+            return "info"
+        if sev == "low":
+            return "low"
+        if sev in _HIGH_MED_SEVERITIES:
+            return "highmed"
+        return ""
+    reason = str(getattr(item, "reason", "") or "").lower()
+    if any(m in reason for m in _HIGH_MED_REASON_MARKERS):
+        return "highmed"
+    if any(m in reason for m in _LOW_REASON_MARKERS):
+        return "low"
+    return ""
+
+
 def run_fp_classification(
     triage: dict,
     fingerprint: dict,
     actors: dict,
     *,
     threat_model: dict | None = None,
+    environment: dict | None = None,
+    scope: dict | None = None,
     output_dir: Path | None = None,
 ) -> Triage:
     """Phase 3.2.3 — false positive classification.
@@ -570,11 +709,28 @@ def run_fp_classification(
     data (auth model, upgrade model, composition model) and known
     FP patterns. Moves matching items to ``dismissed[]``.
 
+    ``environment`` (environment.json) and ``scope`` (scope.json) are optional:
+    they carry the ``framework`` and ``chainChecks`` that fingerprint.json does
+    not, so without them the Soroban and L2 rules run blind. (#2718, #2731)
+
     Returns an enriched :class:`Triage`.
     """
     _log("starting false positive classification")
 
-    context = extract_context(fingerprint, actors)
+    # Optional in the signature but not optional in effect: no caller passes
+    # them, so the chain/framework probes were reading an artefact that carries
+    # neither key and always fell back to their defaults. Fill them in from the
+    # audit-output tree when the caller left them out. (#3223)
+    if environment is None:
+        environment = _read_sibling(
+            output_dir, "p1_fingerprinting", "environment.json",
+        )
+    if scope is None:
+        scope = _read_sibling(output_dir, "p0_scoping", "scope.json")
+
+    context = extract_context(
+        fingerprint, actors, environment=environment, scope=scope,
+    )
     _log(
         f"context: authModel={context['authModel']!r}, "
         f"upgradeModel={context['upgradeModel']!r}, "
@@ -631,10 +787,13 @@ def run_fp_classification(
         # reason. (#1850)
         s_text = _match_text(s)
 
-        # 2. Static FP rules
+        # 2. Static FP rules — the blanket (empty-context) rows stay off for an
+        # item 3.2.1 classified High/Medium, which it deliberately kept
+        # suspicious instead of dismissing as informational. (#2594)
         fp_reason = classify_static_fp(
             s.detector, s.file, s_text,
             is_soroban=context.get("is_soroban", False),
+            allow_blanket_rules=_severity_band(s) != "highmed",
         )
         if fp_reason:
             new_dismissed.append(DismissedItem(

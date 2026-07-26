@@ -320,8 +320,12 @@ def test_lifecycle_non_iterable_collections_safe():
     surface = {"lifecycle": [
         {"state": "Active", "entryFunctions": 7, "exitFunctions": None},
     ]}
-    # entryFunctions=7 coerces to [] (not a crash); with no entry/exit → skipped.
-    assert run_lifecycle_review(surface)["items"] == []
+    # entryFunctions=7 coerces to [] (not a crash); the state is now reviewed as
+    # an unmapped one rather than silently dropped (#2370).
+    item = run_lifecycle_review(surface)["items"][0]
+    assert item["entryFunctions"] == []
+    assert item["exitFunctions"] == []
+    assert item["hazard"] == "no-transitions"
 
 
 def test_lifecycle_entry_functions_as_string():
@@ -342,16 +346,20 @@ def test_lifecycle_words_matches_all_caps():
 
 
 def test_lifecycle_state_count_counts_reviewed_only():
-    # Low: stateCount must count reviewed states, not raw entries (skipped
-    # non-dict / no-entry-no-exit entries must not inflate it).
+    # Low: stateCount must count reviewed states, not raw entries (a skipped
+    # non-dict / nameless entry must not inflate it). An entry/exit-less state
+    # is no longer skipped — it is reviewed as no-transitions (#2370) — so it
+    # legitimately counts.
     surface = {"lifecycle": [
         {"state": "Active", "entryFunctions": ["open"], "exitFunctions": ["close"]},
         "not-a-dict",
-        {"state": "Empty"},  # no entry/exit → skipped
+        {"state": ""},  # nameless → skipped
+        {"state": "Empty"},  # no entry/exit → reviewed as no-transitions
     ]}
     res = run_lifecycle_review(surface)
-    assert len(res["items"]) == 1
-    assert res["stateCount"] == 1
+    assert len(res["items"]) == 2
+    assert res["stateCount"] == 2
+    assert {i["state"] for i in res["items"]} == {"Active", "Empty"}
 
 
 # ── #1920 business-logic-review regressions ──────────────────────────────
@@ -593,3 +601,186 @@ def test_lifecycle_redeem_queue_not_terminal():
     # ...but a genuine past-participle end state is not newly declassified.
     assert by_state["Redeemed"]["hazard"] == "terminal-state"
     assert by_state["Redeemed"]["severity"] == "informational"
+
+
+# ── #2368 / #2370 / #2424 lifecycle-review regressions ───────────────────
+
+
+def test_lifecycle_one_way_init_pseudo_state_not_high():
+    # #2368: p1 emits the one-way pseudo-state "Uninitialized → Initialized"
+    # with an entry and no exit *by construction*, so classifying it no-exit/high
+    # handed every target with an initialize() a deterministic false-positive
+    # high and told the auditor to hunt an exit transition that cannot exist.
+    surface = {"lifecycle": [
+        {"state": "Uninitialized → Initialized",
+         "entryFunctions": ["initialize()"], "exitFunctions": []},
+        {"state": "Paused", "entryFunctions": ["pause()"],
+         "exitFunctions": ["unpause()"]},
+    ]}
+    res = run_lifecycle_review(surface)
+    by_state = {i["state"]: i for i in res["items"]}
+    init = by_state["Uninitialized → Initialized"]
+    assert init["hazard"] == "terminal-state"
+    assert init["severity"] == "informational"
+    assert "(0 high)" in res["notes"]
+    # ...and an ASCII-arrow one-way state is treated the same way.
+    ascii_res = run_lifecycle_review({"lifecycle": [
+        {"state": "Unregistered -> Registered", "entryFunctions": ["register"],
+         "exitFunctions": []},
+    ]})
+    assert ascii_res["items"][0]["severity"] == "informational"
+
+
+def test_lifecycle_enum_states_from_build_lifecycle_survive(tmp_path):
+    # #2370: build_lifecycle leaves entry/exit empty for enum-derived states, and
+    # the lane's no-entry/no-exit skip dropped 100% of the target's real state
+    # machine — an enum-only target got the factually wrong note "no lifecycle
+    # states in the attack surface" while lifecycle[] was non-empty. Pipe the
+    # real p1 producer into the real p4 consumer.
+    from dataclasses import asdict
+
+    from audit_core.phases.p1_fingerprinting.fingerprinting_questions import (
+        _scan_file,
+        build_lifecycle,
+    )
+
+    sol = tmp_path / "Escrow.sol"
+    sol.write_text("contract Escrow { enum Status { Created, Funded, Settled } }")
+    lifecycle = [asdict(s) for s in build_lifecycle([_scan_file(sol, tmp_path)])]
+    assert lifecycle, "producer must emit the enum states"
+    res = run_lifecycle_review({"lifecycle": lifecycle})
+    by_state = {i["state"]: i for i in res["items"]}
+    assert set(by_state) == {"Status.Created", "Status.Funded", "Status.Settled"}
+    created = by_state["Status.Created"]
+    assert created["hazard"] == "no-transitions"
+    # Transitions *unknown* is not a hazard to report — it stays informational
+    # and asks the reviewer to map them by hand.
+    assert created["severity"] == "informational"
+    assert "transitions" in created["reviewerPrompt"]
+    assert res["stateCount"] == 3
+    assert "nothing to review" not in res["notes"]
+
+
+def test_lifecycle_compound_terminal_names_not_high():
+    # #2424: _is_terminal regex-searched the lowercased name with \b-anchored
+    # stems, so every compound end-state name (PositionClosed, VaultSettled,
+    # POSITION_CLOSED) failed the terminal check and was forced to no-exit/high.
+    names = [
+        "PositionClosed", "VaultSettled", "LoanLiquidated", "OrderCancelled",
+        "AuctionEnded", "POSITION_CLOSED", "position_closed", "Position_Closed",
+    ]
+    surface = {"lifecycle": [
+        {"state": n, "entryFunctions": ["closePosition"], "exitFunctions": []}
+        for n in names
+    ]}
+    res = run_lifecycle_review(surface)
+    by_state = {i["state"]: i for i in res["items"]}
+    for n in names:
+        assert by_state[n]["hazard"] == "terminal-state", n
+        assert by_state[n]["severity"] == "informational", n
+    assert "(0 high)" in res["notes"]
+
+
+def test_lifecycle_compound_names_keep_non_terminal_and_in_progress_hazards():
+    # #2424: tokenising must not over-fire — a compound name with no terminal
+    # token (VaultLocked), a token that merely contains a stem (Incomplete), and
+    # a compound in-progress state (PositionClosing / SETTLE_PENDING) all keep
+    # the entry-only no-exit/high stuck-fund hazard.
+    surface = {"lifecycle": [
+        {"state": "VaultLocked", "entryFunctions": ["lock"], "exitFunctions": []},
+        {"state": "Incomplete", "entryFunctions": ["begin"], "exitFunctions": []},
+        {"state": "PositionClosing", "entryFunctions": ["beginClose"],
+         "exitFunctions": []},
+        {"state": "SETTLE_PENDING", "entryFunctions": ["requestSettle"],
+         "exitFunctions": []},
+    ]}
+    res = run_lifecycle_review(surface)
+    by_state = {i["state"]: i for i in res["items"]}
+    for n in ("VaultLocked", "Incomplete", "PositionClosing", "SETTLE_PENDING"):
+        assert by_state[n]["hazard"] == "no-exit", n
+        assert by_state[n]["severity"] == "high", n
+
+
+# ── #2420 / #2422 business-logic lane regressions ────────────────────────
+
+
+def test_business_logic_non_string_severity_degrades():
+    # #2420: `(sev or "").strip()` short-circuits to the *original* truthy value,
+    # so a hand-edited / LLM-authored non-string `severity` (an int in recon
+    # specDrift[], a list in threat-model specDriftFindings[]) raised
+    # AttributeError and aborted the whole lane — one malformed field cost the
+    # auditor every invariant prompt and drift gap the lane would have emitted.
+    res = run_business_logic_review(
+        {}, recon={"specDrift": [{"claim": "x", "actual": "y", "severity": 3}]})
+    assert [i["severity"] for i in res["items"]] == ["high"]
+    res2 = run_business_logic_review(
+        {}, threat_model={"specDriftFindings": [
+            {"expected": "x", "severity": ["high"]}]})
+    assert [i["severity"] for i in res2["items"]] == ["high"]
+    # ...and a genuine string severity still normalises rather than defaulting.
+    res3 = run_business_logic_review(
+        {}, recon={"specDrift": [{"claim": "x", "severity": " Info "}]})
+    assert res3["items"][0]["severity"] == "informational"
+
+
+def test_business_logic_flow_diff_withheld_over_source_cap(tmp_path, monkeypatch):
+    # #2422: _gather_source had no size cap and pulled the whole tree into one
+    # string. A cap must *withhold* the flow diff, not truncate it — a partial
+    # haystack manufactures `unenforced`/high items against code that does
+    # enforce the spec — and the unrun diff has to be recorded, never read as
+    # "the flows are fine".
+    import audit_core.phases.p4_manual_review.business_logic_review as blr
+
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "Vault.sol").write_text(
+        "contract Vault { function deposit(uint256 a) external {"
+        " require(a > 0); total += a; emit Deposited(a); } }")
+    tm = {"flowSpecs": [{"flow": "deposit", "preconditions": ["require a"],
+                         "events": ["Deposited"]}]}
+    ok = run_business_logic_review({}, threat_model=tm, repo=tmp_path)
+    assert ok["flowCount"] == 1
+    assert "withheld" not in ok["notes"]
+    monkeypatch.setattr(blr, "_MAX_SOURCE_TOTAL_BYTES", 1)
+    capped = run_business_logic_review({}, threat_model=tm, repo=tmp_path)
+    assert capped["flowCount"] == 0
+    assert "withheld" in capped["notes"]
+    # ...and an oversized single file withholds too, rather than being skipped
+    # and leaving the rest of the tree to answer for it.
+    monkeypatch.setattr(blr, "_MAX_SOURCE_TOTAL_BYTES", 48 * 1024 * 1024)
+    monkeypatch.setattr(blr, "_MAX_SOURCE_FILE_BYTES", 1)
+    assert blr._gather_source(tmp_path) == ""
+
+
+def test_business_logic_flow_diff_does_not_rescan_source_per_token():
+    # #2422: _item_found ran a fresh whole-source `re.search` per signal token of
+    # every spec item, so each flow whose name resolves to no function body (the
+    # catalog's "reward claim", "bridge receive", "emergency pause", …) re-scanned
+    # the entire tree once per token — 13.2 s for the real 12-flow catalog on a
+    # 17.8 MB repo. The slice is tokenised once now; this input took >7 s under
+    # the per-token scan.
+    import time
+
+    from audit_core.phases.p4_manual_review.business_logic_review import _flow_items
+
+    source = "\n".join(
+        f"contract C{i} {{ function helper{i}(uint256 a) internal {{"
+        f" require(a > 0); emit Helper{i}(a); }} }}"
+        for i in range(12000))
+    absent = " ".join(f"absentToken{i}" for i in range(400))
+    flows = [{"flow": "reward claim", "stateTransitions": [absent],
+              "postconditions": [absent]}]
+    started = time.perf_counter()
+    items = _flow_items(flows, source)
+    elapsed = time.perf_counter() - started
+    assert [i.status for i in items] == ["unenforced"]
+    assert elapsed < 2.0, f"flow diff took {elapsed:.2f}s"
+    # ...and tokenising must not loosen matching: a spec token occurring only as
+    # a *prefix* of a longer identifier stays absent, exactly as the \b-anchored
+    # search had it, while an exact identifier still resolves.
+    partial = _flow_items(
+        [{"flow": "reward claim", "postconditions": ["helper"]}], source)
+    assert [i.status for i in partial] == ["unenforced"]
+    matched = _flow_items(
+        [{"flow": "reward claim", "postconditions": ["helper42"]}], source)
+    assert [i.status for i in matched] == ["enforced"]

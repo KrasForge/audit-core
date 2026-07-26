@@ -50,7 +50,14 @@ class GameAnalysis:
     honest_payoff: float           # payoff at the all-honest profile
     best_payoff: float             # best payoff attainable when the field plays honest
     pure_nash: tuple[tuple[int, int], ...] = ()  # pure Nash profiles (row, col)
+    #: How the VERDICT was computed. Always "pure-python": `solve_game` computes
+    #: dominance / Nash / IESDS before calling `mixed_equilibria` and never uses
+    #: its result. Labelling the run "nashpy" whenever nashpy happened to count
+    #: mixed equilibria attributed the dominance verdict to a library that only
+    #: annotated `mixed_equilibria_count`. (#2334)
     method: str = "pure-python"
+    #: Whether nashpy was available and enriched `mixed_equilibria_count`. (#2334)
+    nashpy_used: bool = False
     detail: str = ""
     mixed_equilibria_count: int | None = None
     labels: tuple[str, ...] = field(default_factory=tuple)
@@ -245,7 +252,10 @@ def solve_game(
         honest_payoff=round(honest_payoff, 6),
         best_payoff=round(best_payoff, 6),
         pure_nash=nash,
-        method="nashpy" if mix is not None else "pure-python",
+        # The verdict above is the pure-Python computation in every case; nashpy
+        # only annotates the mixed-equilibrium count. (#2334)
+        method="pure-python",
+        nashpy_used=mix is not None,
         detail=detail,
         mixed_equilibria_count=mix,
         labels=lbls,

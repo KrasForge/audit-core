@@ -54,9 +54,19 @@ class TestChangedFiles:
         changed = changed_files(repo, base, "HEAD")
         assert set(changed) == {"src/A.sol", "src/C.sol", "README.md"}
 
-    def test_bad_ref_degrades(self, tmp_path):
+    def test_bad_ref_raises_rather_than_reading_as_no_changes(self, tmp_path):
+        # Collapsing "that ref does not exist" to `[]` made
+        # `scope-recon --since <typo>` narrow the in-scope set to nothing and
+        # exit 0 — a valid-looking scope.json with `inScope: []`, i.e. an empty
+        # audit that reads as a clean one. The two facts are different. (#2904)
+        import pytest
+
+        from audit_core.gitdiff import UnresolvableRef
+
         repo, _ = _make_repo(tmp_path)
-        assert changed_files(repo, "no-such-ref") == []
+        with pytest.raises(UnresolvableRef) as exc:
+            changed_files(repo, "no-such-ref")
+        assert exc.value.ref == "no-such-ref"
 
 
 class TestApplyDiffScope:

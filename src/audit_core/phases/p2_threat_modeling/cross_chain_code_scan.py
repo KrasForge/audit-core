@@ -113,20 +113,32 @@ def _line_of(text: str, offset: int) -> int:
 #  Regex patterns — Message Lifecycle
 # ---------------------------------------------------------------------------
 
+# A trailing `\b` must never close an alternation that contains `…\(`
+# alternatives: a word boundary immediately after `(` demands a word character
+# next, so a multi-line call (`_send(` at end of line), a spaced call
+# (`_send( a, b )`) and a zero-argument call (`bridge.send();`) all failed to
+# match — only the declaration `function _send(uint32 a` did. That silently
+# dropped whole lifecycle stages (`clear`, `retry`) and, via the missing `send`
+# hit, the relay/bridge findings in `_detect_cross_chain_relay_risk`. The
+# word-final and `(`-final alternatives are therefore split, and only the
+# word-final group carries the trailing `\b`. (#2511)
+
 # Solidity cross-chain message sending
 _MSG_SEND_SOL = re.compile(
-    r"\b(_lzSend|lzSend|send\s*\(|_send\s*\(|endpoint\.send|"
+    r"\b(?:(?:_lzSend|lzSend|endpoint\.send|"
     r"ILayerZeroEndpoint.*\.send|sendMessage|ccipSend|"
-    r"IBridge.*\.send|IMailbox.*\.dispatch|_dispatch\s*\(|"
-    r"bridgeTokens|bridgeTo|sendTokens|lockTokens|relayTokens)\b",
+    r"IBridge.*\.send|IMailbox.*\.dispatch|"
+    r"bridgeTokens|bridgeTo|sendTokens|lockTokens|relayTokens)\b"
+    r"|(?:send|_send|_dispatch)\s*\()",
     re.IGNORECASE,
 )
 # Solidity cross-chain message receiving
 _MSG_RECV_SOL = re.compile(
-    r"\b(lzReceive|_lzReceive|onReceive|_blockingLzReceive|"
+    r"\b(?:(?:lzReceive|_lzReceive|onReceive|_blockingLzReceive|"
     r"_nonblockingLzReceive|ccipReceive|handleReceiveMessage|handleReceive|"
-    r"handle\s*\(\s*uint32|onOFTReceived|_execute\s*\(|sgReceive|_credit|"
-    r"receiveTokens|bridgeFrom|unlockTokens|onMessageReceived)\b",
+    r"handle\s*\(\s*uint32|onOFTReceived|sgReceive|_credit|"
+    r"receiveTokens|bridgeFrom|unlockTokens|onMessageReceived)\b"
+    r"|_execute\s*\()",
 )
 # Nonce checking
 _NONCE_CHECK_SOL = re.compile(
@@ -165,12 +177,14 @@ _COMMIT_SOL = re.compile(
     re.IGNORECASE,
 )
 _CLEAR_SOL = re.compile(
-    r"\b(clear\s*\(|_clearPayload|nilify|_nilify|"
-    r"burnMessage|skipPayload|retryPayload)\b",
+    r"\b(?:(?:_clearPayload|nilify|_nilify|"
+    r"burnMessage|skipPayload|retryPayload)\b"
+    r"|clear\s*\()",
 )
 _RETRY_SOL = re.compile(
-    r"\b(retry\s*\(|retryMessage|_retry|failedMessages|"
-    r"storedPayload.*retry|recoverToken)\b",
+    r"\b(?:(?:retryMessage|_retry|failedMessages|"
+    r"storedPayload.*retry|recoverToken)\b"
+    r"|retry\s*\()",
     re.IGNORECASE,
 )
 
@@ -190,9 +204,17 @@ _NONCE_CHECK_RS = re.compile(
 #  Regex patterns — Config Surfaces
 # ---------------------------------------------------------------------------
 
+# `set\w+` matched any identifier merely *beginning* with the letters "set", so
+# permissionless business functions such as `settle()` and `setup()` became
+# config surfaces and — having no owner modifier — were emitted as `critical`
+# unguarded-config-setter findings on code that writes no configuration.
+# Require a camel-case (or snake_case) boundary after the verb. (#2510)
 _CONFIG_SETTER_SOL = re.compile(
-    r"\bfunction\s+(set\w+|update\w+|configure\w+)\s*\(",
+    r"\bfunction\s+(set[A-Z_]\w*|update[A-Z_]\w*|configure[A-Z_]\w*)\s*\(",
 )
+# `setUp`/`setup` clear the camel-case boundary but are test fixtures /
+# one-shot initialisers, never a cross-chain config surface. (#2510)
+_CONFIG_SETTER_DENY: frozenset[str] = frozenset({"setup"})
 # Anchored on a `function` definition so interface declarations, `iface.setPeer(…)`
 # calls, and internal `_setPeer` calls don't yield false CRITICALs.
 _CONFIG_SURFACE_SOL = re.compile(
@@ -222,9 +244,15 @@ _COMPOSE_HOOK_SOL = re.compile(
     r"\b(lzCompose|composeMsg|_lzCompose|sendCompose|"
     r"OFTComposeMsgCodec|composeSend|composeReceive)\b",
 )
+# `onMessageReceived` is a generic cross-chain *receive handler* name (it is an
+# alternative of _MSG_RECV_SOL too), not a LayerZero message-inspector hook, so
+# every bridge carrying one was reported as configuring an inspector — and
+# `oapp_integration_misuse_analysis._gen_inspector_reject` then fabricated a
+# `high` inspector-unexpected-reject scenario for a protocol with no inspector.
+# Matched on the real inspector surface instead. (#2512)
 _INSPECTOR_SOL = re.compile(
     r"\b(lzReceiveAlert|MessageInspector|inspectMessage|"
-    r"preReceive|onMessageReceived)\b",
+    r"preReceive|setMsgInspector|msgInspector|IOAppMsgInspector)\b",
 )
 _ORDERED_NONCE_SOL = re.compile(
     r"\b(orderedNonce|nextNonce|enforceOrdering|"
@@ -268,9 +296,21 @@ _RECEIVE_SIG_RE = re.compile(
     r"(external|public)\b",
     re.DOTALL,
 )
+# Authorization was recognised only as one of five `onlyX` modifiers or a
+# `require(` whose FIRST token is `msg.sender`, so the modern custom-error idiom
+# `if (address(endpoint) != msg.sender) revert OnlyEndpoint(…)` — what
+# LayerZero-v2's own `OAppReceiver.lzReceive` uses — and even
+# `require(address(endpoint) == msg.sender, …)` (msg.sender on the right-hand
+# side) read as unauthenticated, yielding a `critical` unguarded-receive on a
+# fully guarded handler. `msg.sender` anywhere in a require/if condition, or in
+# a comparison either way round, now counts. (#2489)
 _RECEIVE_AUTH_RE = re.compile(
     r"\b(onlyEndpoint|onlyRouter|onlyBridge|onlyRelayer|onlyValidator)\b"
-    r"|require\s*\(\s*msg\.sender",
+    r"|require\s*\([^;{}]*msg\.sender"
+    r"|if\s*\([^;{}]*msg\.sender"
+    r"|msg\.sender\s*[!=]="
+    r"|[!=]=\s*msg\.sender"
+    r"|\b(?:_checkOwner|_checkRole|_checkAuthorized)\s*\(",
 )
 _EID_CHECK_RE = re.compile(
     r"\b(_srcEid|srcEid|_eid|sourceChainId|srcChainId)\b",
@@ -424,17 +464,22 @@ def scan_message_patterns(
 #  Scanner: Config Surfaces
 # ---------------------------------------------------------------------------
 
-def _function_has_body(lines: list[str], idx0: int) -> bool:
+def _function_has_body(lines: list[str], idx0: int, col0: int = 0) -> bool:
     """Whether the `function …` at 0-based line *idx0* opens a body ({) rather
     than being an interface/abstract declaration (ends in ;).
 
     Scans forward to the first `{` or `;` rather than a fixed 4-line window, so
     a setter with a long multi-line signature (opening brace on line 5+) is not
     mistaken for a bodyless declaration and silently dropped. (#1812)
+
+    *col0* trims the first scanned line so the scan starts at the `function`
+    keyword: a one-line `interface I { function f(…) external; }` otherwise hits
+    the interface's own `{` first and the declaration reads as a body. (#2488)
     """
     for j in range(idx0, min(len(lines), idx0 + 40)):
-        brace = lines[j].find("{")
-        semi = lines[j].find(";")
+        segment = lines[j][col0:] if j == idx0 else lines[j]
+        brace = segment.find("{")
+        semi = segment.find(";")
         if brace == -1 and semi == -1:
             continue
         if brace == -1:
@@ -456,6 +501,25 @@ def _enclosing_function_start(lines: list[str], idx0: int) -> int:
         if re.match(r"\s*function\s+\w+", lines[j]):
             return j
     return idx0
+
+
+_FUNCTION_KW_RE = re.compile(r"\bfunction\s+\w+")
+
+
+def _hit_in_function_body(lines: list[str], line_1: int) -> bool:
+    """Whether the hit at 1-based *line_1* sits in a function that has a body.
+
+    A bodyless `function onMessageReceived(…) external payable;` — an interface
+    or abstract header — can carry no peer check, no nonce consume and no auth
+    modifier, so running the receive detectors over one yields a guaranteed
+    2 criticals + 2 highs for every interface a repo vendors under
+    `src/interfaces/` (which `_sol_files` does not exclude). (#2488)
+    """
+    idx0 = _enclosing_function_start(lines, line_1 - 1)
+    if idx0 >= len(lines):
+        return False
+    kw = _FUNCTION_KW_RE.search(lines[idx0])
+    return _function_has_body(lines, idx0, kw.start() if kw else 0)
 
 
 def _setter_visibility(extent: str) -> str:
@@ -513,6 +577,8 @@ def scan_config_surfaces(
         for i, line in enumerate(lines, 1):
             m = _CONFIG_SURFACE_SOL.search(line) or _CONFIG_SETTER_SOL.search(line)
             if not m:
+                continue
+            if m.group(1).lower() in _CONFIG_SETTER_DENY:
                 continue
             # Skip interface/abstract declarations (no body).
             if not _function_has_body(lines, i - 1):
@@ -603,21 +669,56 @@ def scan_oapp_features(
 #  Bug Detection Passes
 # ---------------------------------------------------------------------------
 
+def _hit_lines(
+    repo: Path,
+    hit: MessagePatternHit,
+    files: list[Path],
+    by_rel: dict[str, Path],
+    cache: dict[str, list[str] | None],
+) -> list[str] | None:
+    """Source lines of the file holding *hit*, cached by relative path."""
+    fpath = by_rel.get(hit.file)
+    if fpath is None:
+        fpath = next((f for f in files if f.stem == hit.contract), None)
+    if fpath is None:
+        return None
+    rel = _rel(fpath, repo)
+    if rel not in cache:
+        try:
+            cache[rel] = _lines(fpath.read_text(errors="replace"))
+        except OSError:
+            cache[rel] = None
+    return cache[rel]
+
+
 def _receive_hits_by_contract(
+    repo: Path,
     msg_hits: list[MessagePatternHit],
+    files: list[Path],
 ) -> dict[str, list[MessagePatternHit]]:
-    """Group *every* ``receive`` hit by contract (first-seen order preserved).
+    """Group every body-carrying ``receive`` hit by contract (first-seen order).
 
     The missing-peer/eid/nonce detectors must consider all receive handlers of
     a contract, not just the first ``_MSG_RECV_SOL`` alternative — anchoring to
     the first hit flags a guarded contract whenever an unguarded *helper*
     happens to be declared earlier (false-positive `critical`) and misses a
     second unguarded handler when the first is guarded. (#1812)
+
+    Bodyless declarations are dropped here: an interface header has nowhere to
+    put a guard, so scanning it can only ever produce false positives. A hit
+    whose source cannot be re-read keeps its old (unfiltered) behaviour — a file
+    we could not open must not read as a clean one. (#2488)
     """
+    by_rel = {_rel(f, repo): f for f in files}
+    cache: dict[str, list[str] | None] = {}
     grouped: dict[str, list[MessagePatternHit]] = {}
     for h in msg_hits:
-        if h.pattern == "receive":
-            grouped.setdefault(h.contract, []).append(h)
+        if h.pattern != "receive":
+            continue
+        lns = _hit_lines(repo, h, files, by_rel, cache)
+        if lns is not None and not _hit_in_function_body(lns, h.line):
+            continue
+        grouped.setdefault(h.contract, []).append(h)
     return grouped
 
 
@@ -688,7 +789,7 @@ def _detect_missing_nonce_check(
     bugs: list[CrossChainBugCandidate] = []
     by_rel = {_rel(f, repo): f for f in files}
 
-    for contract, hits in _receive_hits_by_contract(msg_hits).items():
+    for contract, hits in _receive_hits_by_contract(repo, msg_hits, files).items():
         bodies, file_texts = _receive_handler_bodies(repo, hits, files, by_rel)
         # Endpoint-dedup OApps (LZ-v2 `_lzReceive(Origin …)`) delegate replay
         # protection to the Endpoint — never flag them.
@@ -737,7 +838,7 @@ def _detect_missing_peer_check(
     bugs: list[CrossChainBugCandidate] = []
     by_rel = {_rel(f, repo): f for f in files}
 
-    for contract, hits in _receive_hits_by_contract(msg_hits).items():
+    for contract, hits in _receive_hits_by_contract(repo, msg_hits, files).items():
         bodies, _ = _receive_handler_bodies(repo, hits, files, by_rel)
         if any(_PEER_CHECK_IN_RECEIVE_RE.search(b) for b in bodies):
             continue
@@ -772,12 +873,7 @@ def _detect_unguarded_receive(
     """Detect message-receive handlers callable by anyone (no onlyEndpoint/…)."""
     bugs: list[CrossChainBugCandidate] = []
 
-    receive_contracts: dict[str, MessagePatternHit] = {}
-    for h in msg_hits:
-        if h.pattern == "receive":
-            receive_contracts.setdefault(h.contract, h)
-
-    for contract, hit in receive_contracts.items():
+    for contract in _receive_hits_by_contract(repo, msg_hits, files):
         for fpath in files:
             if fpath.stem != contract:
                 continue
@@ -792,6 +888,11 @@ def _detect_unguarded_receive(
             # unrelated later function mask a genuinely-unguarded handler. (#1812)
             for m in _RECEIVE_SIG_RE.finditer(text):
                 start0 = _line_of(text, m.start()) - 1
+                col0 = m.start() - (text.rfind("\n", 0, m.start()) + 1)
+                # A bodyless interface/abstract header carries no guard and is
+                # not callable at all — reporting it is a guaranteed FP. (#2488)
+                if not _function_has_body(lines, start0, col0):
+                    continue
                 if _RECEIVE_AUTH_RE.search(_function_extent(lines, start0)):
                     continue  # this handler is guarded
                 line_num = start0 + 1
@@ -802,7 +903,11 @@ def _detect_unguarded_receive(
                     file=_rel(fpath, repo),
                     line=line_num,
                     contract=contract,
-                    function=hit.function,
+                    # The candidate's file/line/snippet come from `m`, so its
+                    # function must too: naming the contract's *first* receive
+                    # hit pointed report write-ups and p6 PoC scaffolding at a
+                    # different (often internal) function. (#2545)
+                    function=m.group(1),
                     snippet=m.group(0).split("\n")[0].strip()[:200],
                     description=(
                         f"Contract {contract} has a message-receive handler with "
@@ -835,7 +940,7 @@ def _detect_missing_eid_check(
     bugs: list[CrossChainBugCandidate] = []
     by_rel = {_rel(f, repo): f for f in files}
 
-    for contract, hits in _receive_hits_by_contract(msg_hits).items():
+    for contract, hits in _receive_hits_by_contract(repo, msg_hits, files).items():
         bodies, _ = _receive_handler_bodies(repo, hits, files, by_rel)
         if any(_EID_COMPARE_RE.search(b) for b in bodies):
             continue

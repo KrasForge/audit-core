@@ -1865,3 +1865,331 @@ class TestWholeWordMatching:
         result = match_privilege_matrix(
             "x", "src/T.sol", "mint lacks access control", matrix)
         assert "mint" in result
+
+
+# ── review-defect regressions (#2607, #2608, #2705, #2755, #2756, #2758, #2763) ──
+
+
+class TestZeroCoverageDictEntries:
+    """Medium · `is_zero_coverage` raised TypeError on a dict-shaped entry.
+
+    `zeroCoverage` entries may be plain paths or `{"file": ...}` dicts. The raw
+    `in` membership test raised TypeError on the dict shape and aborted the whole
+    3.2.2 pass, while the sibling `triage_workflow._is_zero_coverage` — hardened
+    for exactly this in #1846 — survived the identical input. (#2607)
+    """
+
+    def test_dict_shaped_entry_does_not_raise(self):
+        assert is_zero_coverage("src/Vault.sol", [{"file": "src/Vault.sol"}]) is True
+
+    def test_dict_shaped_entry_no_match(self):
+        assert is_zero_coverage("src/Other.sol", [{"file": "src/Vault.sol"}]) is False
+
+    def test_unusable_entries_are_skipped_not_fatal(self):
+        # None / int / a dict with no "file" key must be skipped, not raise.
+        assert is_zero_coverage(
+            "src/Vault.sol", [None, 7, {}, {"path": "x"}, "src/Vault.sol"],
+        ) is True
+
+    def test_mixed_shapes_in_full_pass(self):
+        """The whole 3.2.2 pass survives a dict-shaped zeroCoverage list."""
+        triage = _triage_dict(suspicious=[_suspicious(file="src/Vault.sol")])
+        result = run_cross_referencing(
+            triage,
+            {"riskClusters": []},
+            {"testCoverage": {"zeroCoverage": [{"file": "src/Vault.sol"}, "src/B.sol"]}},
+            {},
+            skip_tools=True,
+        )
+        assert isinstance(result, Triage)
+
+    def test_synthesize_queue_survives_dict_zero_coverage(self):
+        """`zero_cov_stems` took `_basename_stem` of the raw entry. (#2607)"""
+        queue = synthesize_review_priority_queue(
+            threat_model={
+                "riskClusters": [],
+                "reviewQueue": [{"entryPoint": "Vault.withdraw", "priority": 1}],
+            },
+            triage=_triage_dict(confirmed=[_confirmed(file="src/Vault.sol")]),
+            coverage={"zeroCoverage": [{"file": "src/Vault.sol"}]},
+            kex={"matches": []},
+        )
+        assert [e["entryPoint"] for e in queue] == ["Vault.withdraw"]
+
+
+class TestMatchInvariantWholeWord:
+    """Medium · `match_invariant` matched `related[]` by raw substring.
+
+    A short `related` entry substring-matched every finding and auto-promoted it;
+    the sibling reading the same field uses whole-word matching for exactly this
+    reason. (#1048, #2608)
+    """
+
+    def test_related_substring_no_longer_matches(self):
+        invariants = {"accounting": [
+            {"description": "total supply is conserved", "related": ["mint"]},
+        ]}
+        # "minting" is not a whole-word "mint".
+        assert match_invariant(
+            "det", "src/Token.sol", "minting schedule is linear", invariants) == ""
+
+    def test_related_whole_word_still_matches(self):
+        invariants = {"accounting": [
+            {"description": "total supply is conserved", "related": ["mint"]},
+        ]}
+        assert match_invariant(
+            "det", "src/Token.sol", "mint has no cap", invariants,
+        ) == "total supply is conserved"
+
+    def test_single_character_related_does_not_match_everything(self):
+        invariants = {"authorization": [
+            {"description": "only owner may pause", "related": ["a"]},
+        ]}
+        assert match_invariant(
+            "reentrancy-eth", "src/Vault.sol", "state written after call", invariants,
+        ) == ""
+
+
+class TestMatchReconExploitThreshold:
+    """Low · the 2-of-N floor contradicted the comment above it.
+
+    The comment says every token of a multi-word category must hit; the code
+    accepted any 2, so a 3-token category auto-confirmed on 2 hits. (#2763)
+    """
+
+    def test_three_token_category_needs_all_three(self):
+        exploits = [{"category": "oracle price manipulation", "protocol": "P"}]
+        # Two of three tokens present — must NOT match.
+        assert match_recon_exploit(
+            "det", "src/Feed.sol", "oracle price feed is stale", exploits) == ""
+
+    def test_three_token_category_matches_on_all_three(self):
+        exploits = [{"category": "oracle price manipulation", "protocol": "P"}]
+        result = match_recon_exploit(
+            "det", "src/Feed.sol", "oracle price manipulation via flashloan",
+            exploits)
+        assert "P" in result
+
+    def test_single_word_category_still_matches(self):
+        exploits = [{"category": "reentrancy", "protocol": "P"}]
+        assert "P" in match_recon_exploit(
+            "det", "src/V.sol", "reentrancy in withdraw", exploits)
+
+
+class TestItemFieldsSurviveRebuild:
+    """Low · the field-by-field rebuilds dropped `tool` and `llmReasoning`.
+
+    Both fields are written by 3.2.1 and read by 3.2.3's
+    independent-corroboration check; rebuilding ConfirmedLead / SuspiciousItem /
+    DismissedItem field by field silently wiped them. (#1051, #2755)
+    """
+
+    def test_confirmed_lead_keeps_tool_and_reasoning(self):
+        lead = _confirmed(file="src/V.sol")
+        lead["tool"] = "slither"
+        lead["llmReasoning"] = "reads storage after the external call"
+        result = run_cross_referencing(
+            _triage_dict(confirmed=[lead]),
+            {"riskClusters": []}, {}, {}, skip_tools=True,
+        )
+        assert result.confirmedLeads[0].tool == "slither"
+        assert result.confirmedLeads[0].llmReasoning.startswith("reads storage")
+
+    def test_unpromoted_suspicious_keeps_tool_and_reasoning(self):
+        item = _suspicious(file="src/V.sol")
+        item["tool"] = "aderyn"
+        item["llmReasoning"] = "probably a false positive"
+        result = run_cross_referencing(
+            _triage_dict(suspicious=[item]),
+            {"riskClusters": []}, {}, {}, skip_tools=True,
+        )
+        assert result.suspicious, "item should not have been promoted"
+        assert result.suspicious[0].tool == "aderyn"
+        assert result.suspicious[0].llmReasoning == "probably a false positive"
+
+    def test_promoted_suspicious_keeps_tool_and_reasoning(self):
+        item = _suspicious(detector="arbitrary-send", file="src/Vault.sol",
+                           reason="unrestricted transfer")
+        item["tool"] = "slither"
+        item["llmReasoning"] = "no access check on the sink"
+        result = run_cross_referencing(
+            _triage_dict(suspicious=[item]),
+            {"riskClusters": [{"name": "Fund Drain",
+                               "description": "unrestricted transfer of funds",
+                               "risks": ["unrestricted"], "relatedBoundaries": []}]},
+            {}, {}, skip_tools=True,
+        )
+        assert result.confirmedLeads, "item should have been promoted"
+        assert result.confirmedLeads[0].tool == "slither"
+        assert result.confirmedLeads[0].llmReasoning == "no access check on the sink"
+
+    def test_carried_dismissed_keeps_reasoning(self):
+        item = _dismissed()
+        item["llmReasoning"] = "guarded by nonReentrant"
+        result = run_cross_referencing(
+            _triage_dict(dismissed=[item]),
+            {"riskClusters": []}, {}, {}, skip_tools=True,
+        )
+        assert result.dismissed[0].llmReasoning == "guarded by nonReentrant"
+
+    def test_custom_rule_dismissal_keeps_reasoning(self):
+        item = _suspicious(detector="noisy-det", file="src/V.sol")
+        item["llmReasoning"] = "matches the vendored library pattern"
+        result = run_cross_referencing(
+            _triage_dict(suspicious=[item]),
+            {"riskClusters": []}, {}, {},
+            custom_rules=[{"pattern": "noisy-det", "action": "dismiss",
+                           "reason": "known noise"}],
+            skip_tools=True,
+        )
+        assert result.dismissed
+        assert result.dismissed[0].llmReasoning == "matches the vendored library pattern"
+
+
+class TestExtraReviewTargetShapes:
+    """Low · the `e if isinstance(e, str) else ""` default was unreachable.
+
+    Python evaluates `e.get` before the default expression matters, so a bare
+    string entry raised AttributeError instead of taking the isinstance branch.
+    (#2756)
+    """
+
+    def test_bare_string_entry_does_not_raise(self):
+        result = run_cross_referencing(
+            _triage_dict(extra=["src/Legacy.sol"]),
+            {"riskClusters": []}, {}, {}, skip_tools=True,
+        )
+        assert [t.file for t in result.extraReviewTargets] == ["src/Legacy.sol"]
+
+    def test_dict_entry_still_round_trips(self):
+        result = run_cross_referencing(
+            _triage_dict(extra=[{"file": "src/V.sol", "function": "withdraw",
+                                 "reason": "holds value"}]),
+            {"riskClusters": []}, {}, {}, skip_tools=True,
+        )
+        target = result.extraReviewTargets[0]
+        assert (target.file, target.function, target.reason) == (
+            "src/V.sol", "withdraw", "holds value")
+
+    def test_unknown_key_is_dropped_not_fatal(self):
+        """`ExtraReviewTarget(**e)` raised TypeError on an unknown key. (#2756)"""
+        result = run_cross_referencing(
+            _triage_dict(extra=[{"file": "src/V.sol", "priority": "high"}]),
+            {"riskClusters": []}, {}, {}, skip_tools=True,
+        )
+        assert result.extraReviewTargets[0].file == "src/V.sol"
+
+    def test_string_entry_still_dedups_a_top_risk_target(self):
+        """A string entry must reach `tracked_files`, or the same source unit is
+        re-added as a duplicate top-risk target."""
+        result = run_cross_referencing(
+            _triage_dict(extra=["src/Vault.sol"]),
+            {"riskClusters": []},
+            {"topRiskContracts": [{"contract": "Vault", "reason": "holds funds"}]},
+            {}, skip_tools=True,
+        )
+        assert [t.file for t in result.extraReviewTargets] == ["src/Vault.sol"]
+
+
+class TestNullRiskCluster:
+    """Low · a JSON-null `riskCluster` crashed the unvalidated-hypothesis pass.
+
+    The #1847 coercion covered `confirmedLeads` / `dismissed` but stopped one
+    line short of `riskCluster` itself. (#2758)
+    """
+
+    def test_find_unvalidated_hypotheses_survives_null_cluster(self):
+        from audit_core.phases.p3_automated_triage.cross_referencing import (
+            find_unvalidated_hypotheses,
+        )
+        out = find_unvalidated_hypotheses(
+            {"hypotheses": [{"hypothesis": "h", "riskCluster": None,
+                             "testStrategy": "fuzz"}]},
+            {"confirmedLeads": [], "dismissed": []},
+        )
+        assert isinstance(out, list)
+
+    def test_build_audit_synopsis_survives_null_matches_risk_cluster(self):
+        synopsis = build_audit_synopsis(
+            {"riskClusters": [{"name": "Fund Drain"}]},
+            {},
+            {"confirmedLeads": [{"detector": "d", "file": "src/V.sol",
+                                 "matchesRiskCluster": None, "reason": "r"}],
+             "suspicious": [], "dismissed": []},
+            {},
+            {},
+        )
+        assert isinstance(synopsis, dict)
+
+
+class TestCrossRefCustody:
+    """Medium · `cross_ref_custody_with_triage` was executed by no test.
+
+    All 16 body statements were missed by the full suite, so its null- and
+    dict-shape handling was entirely unverified. (#2705)
+    """
+
+    def test_string_custody_entries_intersect_confirmed_leads(self):
+        from audit_core.phases.p3_automated_triage.cross_referencing import (
+            cross_ref_custody_with_triage,
+        )
+        out = cross_ref_custody_with_triage(
+            {"valueCustody": {"direct": ["src/Vault.sol"]}},
+            {"confirmedLeads": [
+                {"detector": "reentrancy-eth", "file": "src/Vault.sol",
+                 "line": 42, "reason": "state after call"},
+                {"detector": "other", "file": "src/Router.sol", "line": 7,
+                 "reason": "unrelated"},
+            ]},
+        )
+        assert len(out) == 1
+        assert out[0]["file"] == "src/Vault.sol"
+        assert out[0]["custodyType"] == "direct"
+        assert [f["detector"] for f in out[0]["findings"]] == ["reentrancy-eth"]
+        assert out[0]["findings"][0]["line"] == 42
+
+    def test_dict_shaped_custody_entries(self):
+        from audit_core.phases.p3_automated_triage.cross_referencing import (
+            cross_ref_custody_with_triage,
+        )
+        out = cross_ref_custody_with_triage(
+            {"valueCustody": {"direct": [{"file": "src/Vault.sol"}]}},
+            {"confirmedLeads": [{"detector": "d", "file": "src/Vault.sol",
+                                 "line": 1, "reason": "r"}]},
+        )
+        assert [e["file"] for e in out] == ["src/Vault.sol"]
+
+    def test_null_and_absent_value_custody_return_empty(self):
+        from audit_core.phases.p3_automated_triage.cross_referencing import (
+            cross_ref_custody_with_triage,
+        )
+        leads = {"confirmedLeads": [{"detector": "d", "file": "src/Vault.sol",
+                                     "line": 1, "reason": "r"}]}
+        assert cross_ref_custody_with_triage({"valueCustody": None}, leads) == []
+        assert cross_ref_custody_with_triage({}, leads) == []
+        assert cross_ref_custody_with_triage(
+            {"valueCustody": {"direct": None}}, leads) == []
+        assert cross_ref_custody_with_triage(
+            {"valueCustody": {"direct": ["src/Vault.sol"]}},
+            {"confirmedLeads": None}) == []
+
+    def test_custody_file_without_findings_is_omitted(self):
+        from audit_core.phases.p3_automated_triage.cross_referencing import (
+            cross_ref_custody_with_triage,
+        )
+        assert cross_ref_custody_with_triage(
+            {"valueCustody": {"direct": ["src/Empty.sol"]}},
+            {"confirmedLeads": [{"detector": "d", "file": "src/Vault.sol",
+                                 "line": 1, "reason": "r"}]},
+        ) == []
+
+    def test_custody_path_missing_repo_prefix_still_matches(self):
+        from audit_core.phases.p3_automated_triage.cross_referencing import (
+            cross_ref_custody_with_triage,
+        )
+        out = cross_ref_custody_with_triage(
+            {"valueCustody": {"direct": ["Vault.sol"]}},
+            {"confirmedLeads": [{"detector": "d", "file": "contracts/src/Vault.sol",
+                                 "line": 3, "reason": "r"}]},
+        )
+        assert len(out) == 1 and out[0]["findings"][0]["line"] == 3

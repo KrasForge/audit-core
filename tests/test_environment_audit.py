@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from audit_core.models import EnvironmentAssumption, ThreatModel
+from audit_core.models import EnvironmentAssumption, Fingerprint, ThreatModel
 from audit_core.phases.p2_threat_modeling.environment_audit import (
     _assumptions_from_actors,
     _assumptions_from_attack_surface,
@@ -19,6 +19,7 @@ from audit_core.phases.p2_threat_modeling.environment_audit import (
     _assumptions_from_value_flow,
     _assumptions_from_weird_erc20,
     _classify_risk,
+    _collect_rs_source_files,
     _dedup_assumptions,
     _detect_enforcement,
     _extract_function_name,
@@ -1463,3 +1464,357 @@ contract Permit {
     )
     _detect_enforcement([a], tmp_path, {}, is_soroban=False)
     assert a.enforcedInCode is True
+
+
+# ── #2490 framework provenance ─────────────────────────────────────────────
+
+
+def test_soroban_detected_from_environment_artifact(tmp_path: Path) -> None:
+    # `framework` travels on environment.json, not fingerprint.json — reading it
+    # only off the fingerprint left `is_soroban` False on a Soroban engagement,
+    # so the target got zero TTL / panic / require_auth assumptions and no Rust
+    # dependency scan, running the EVM path against `*.sol` files that don't
+    # exist. (#2490)
+    d = tmp_path / "contracts" / "vault" / "src"
+    d.mkdir(parents=True)
+    (d / "lib.rs").write_text("""
+impl Vault {
+    pub fn withdraw(env: Env, user: Address, amount: i128) {
+        let client = token::Client::new(&env, &token_id);
+        client.transfer(&contract, &user, &amount);
+    }
+}
+""")
+    fp = Fingerprint(
+        ercsDetected=["SEP-41"],
+        storagePatterns={"persistent": 3, "temporary": 1},
+        panicCount=2,
+        unwrapCount=5,
+    ).to_dict()
+    assert not fp.get("framework")  # the fingerprint carries no framework here
+
+    result = run_environment_audit(
+        tmp_path, fp, {}, {}, {}, {}, {},
+        environment={"framework": "soroban"},
+        output_dir=tmp_path, skip_tools=True,
+    )
+    assumptions = [a.assumption.lower() for a in result.environmentAssumptions]
+    assert any("ttl" in a for a in assumptions)
+    assert any("require_auth" in a for a in assumptions)
+    assert any("panic" in a for a in assumptions)
+    assert not any("erc-20" in a for a in assumptions)
+    assert any(dep.dependencyType == "token-client"
+               for dep in result.externalStateDependencies)
+
+
+# ── #2491 enforcement guards must match a use, not a declaration ───────────
+
+
+def test_unused_initialized_flag_is_not_enforcement(tmp_path: Path) -> None:
+    # A `bool public initialized;` that is never read or written is not a guard:
+    # the initialiser is genuinely re-callable, yet the bare identifier flipped
+    # the assumption to enforced with a fabricated location — a false clean on
+    # exactly the bug the assumption exists to catch. (#2491)
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "Proxy.sol").write_text("""
+pragma solidity ^0.8.0;
+contract Impl {
+    bool public initialized;
+    address public owner;
+    function initialize(address _o) external {
+        owner = _o;
+    }
+}
+""")
+    a = EnvironmentAssumption(
+        assumption="Initialiser cannot be re-called after upgrade",
+        enforcedInCode=False,
+        breakageConsequence="State re-initialisation resets critical variables",
+    )
+    _detect_enforcement([a], tmp_path, {}, is_soroban=False)
+    assert a.enforcedInCode is False
+    assert a.enforcementLocation == ""
+
+
+def test_initializer_modifier_is_enforcement(tmp_path: Path) -> None:
+    # The tightened guard must still recognise a real gate — the OZ
+    # `initializer` modifier on the signature. (#2491)
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "Impl.sol").write_text("""
+pragma solidity ^0.8.0;
+contract Impl is Initializable {
+    address public owner;
+    function initialize(address _o) external initializer {
+        owner = _o;
+    }
+}
+""")
+    a = EnvironmentAssumption(
+        assumption="Initialiser cannot be re-called after upgrade",
+        enforcedInCode=False,
+        breakageConsequence="State re-initialisation resets critical variables",
+    )
+    _detect_enforcement([a], tmp_path, {}, is_soroban=False)
+    assert a.enforcedInCode is True
+    assert a.enforcementLocation.startswith("src/Impl.sol:")
+
+
+def test_reinitialized_flag_check_is_enforcement(tmp_path: Path) -> None:
+    # A hand-rolled flag still enforces the assumption when it is actually
+    # CHECKED, not merely declared. (#2491)
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "Manual.sol").write_text("""
+pragma solidity ^0.8.0;
+contract Manual {
+    bool public initialized;
+    function initialize(address _o) external {
+        require(!initialized, "already init");
+        initialized = true;
+    }
+}
+""")
+    a = EnvironmentAssumption(
+        assumption="Initialiser cannot be re-called after upgrade",
+        enforcedInCode=False,
+        breakageConsequence="State re-initialisation resets critical variables",
+    )
+    _detect_enforcement([a], tmp_path, {}, is_soroban=False)
+    assert a.enforcedInCode is True
+
+
+def test_declared_nonce_without_mutation_is_not_replay_enforced(
+    tmp_path: Path,
+) -> None:
+    # A `mapping(address => uint256) public nonces;` that is never incremented
+    # does not stop replay — the signature is fully replayable, so the bare
+    # identifier must not satisfy the replay-protection assumption. (#2491)
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "Claim.sol").write_text("""
+pragma solidity ^0.8.0;
+contract Claim {
+    mapping(address => uint256) public nonces;
+    function claim(address owner, uint8 v, bytes32 r, bytes32 s) external {
+        address signer = ecrecover(keccak256(abi.encode(owner)), v, r, s);
+        require(signer == owner, "bad sig");
+    }
+}
+""")
+    a = EnvironmentAssumption(
+        assumption="Signatures include domain separator, deadline, and nonce to prevent replay",
+        enforcedInCode=False,
+        breakageConsequence="Signature replay across chains or past expiry",
+    )
+    _detect_enforcement([a], tmp_path, {}, is_soroban=False)
+    assert a.enforcedInCode is False
+    assert a.enforcementLocation == ""
+
+
+# ── #2513 scope filters key on inScope / outOfScope ────────────────────────
+
+
+def test_scope_filter_uses_in_scope_key(tmp_path: Path) -> None:
+    # scope.json (ScopeArtefact) has no `files` key — it uses `inScope`. Keying
+    # the filter on `files` meant it never fired, so a mock Phase 0 put out of
+    # scope was reported as a critical unvalidated price-feed dependency. (#2513)
+    src = tmp_path / "src"
+    (src / "mocks").mkdir(parents=True)
+    (src / "Vault.sol").write_text("""
+contract Vault {
+    function price() external view returns (uint256) { return oracle.latestAnswer(); }
+}
+""")
+    (src / "mocks" / "MockOracle.sol").write_text("""
+contract MockOracle {
+    function spot() external view returns (uint256) { return feed.latestAnswer(); }
+}
+""")
+    scope = {"inScope": ["src/Vault.sol"], "outOfScope": ["src/mocks/MockOracle.sol"]}
+    deps = _scan_external_state_dependencies(tmp_path, scope)
+    assert [d.file for d in deps] == ["src/Vault.sol"]
+
+
+def test_out_of_scope_only_filter_drops_excluded_file(tmp_path: Path) -> None:
+    # With no `inScope` narrowing, an explicit `outOfScope` entry must still
+    # keep the excluded file out of the dependency scan. (#2513)
+    src = tmp_path / "src"
+    (src / "mocks").mkdir(parents=True)
+    (src / "Vault.sol").write_text("""
+contract Vault {
+    function price() external view returns (uint256) { return oracle.latestAnswer(); }
+}
+""")
+    (src / "mocks" / "MockOracle.sol").write_text("""
+contract MockOracle {
+    function spot() external view returns (uint256) { return feed.latestAnswer(); }
+}
+""")
+    deps = _scan_external_state_dependencies(
+        tmp_path, {"outOfScope": ["src/mocks/"]},
+    )
+    assert [d.file for d in deps] == ["src/Vault.sol"]
+
+
+def test_enforcement_sources_honour_in_scope(tmp_path: Path) -> None:
+    # The same dead filter let _detect_enforcement satisfy an assumption from a
+    # guard living in an out-of-scope file. (#2513)
+    src = tmp_path / "src"
+    (src / "mocks").mkdir(parents=True)
+    (src / "Vault.sol").write_text("""
+contract Vault {
+    function initialize(address _o) external { owner = _o; }
+}
+""")
+    (src / "mocks" / "MockImpl.sol").write_text("""
+contract MockImpl {
+    function initialize(address _o) external initializer { owner = _o; }
+}
+""")
+    a = EnvironmentAssumption(
+        assumption="Initialiser cannot be re-called after upgrade",
+        enforcedInCode=False,
+        breakageConsequence="State re-initialisation resets critical variables",
+    )
+    _detect_enforcement([a], tmp_path, {"inScope": ["src/Vault.sol"]}, is_soroban=False)
+    assert a.enforcedInCode is False
+
+
+# ── #2514 Rust test code is not production code ────────────────────────────
+
+
+def test_rs_test_files_are_not_collected(tmp_path: Path) -> None:
+    # `_collect_rs_source_files` promised to exclude test directories but only
+    # skipped `target/`, so test-only Rust was scanned like production code.
+    # (#2514)
+    crate = tmp_path / "contracts" / "vault"
+    (crate / "src").mkdir(parents=True)
+    (crate / "tests").mkdir()
+    (crate / "src" / "lib.rs").write_text("pub fn a() {}\n")
+    (crate / "src" / "test.rs").write_text("pub fn t() {}\n")
+    (crate / "src" / "vault_test.rs").write_text("pub fn t() {}\n")
+    (crate / "tests" / "integration.rs").write_text("pub fn t() {}\n")
+    collected = {p.name for p in _collect_rs_source_files(tmp_path)}
+    assert collected == {"lib.rs"}
+
+
+def test_enforcement_not_located_in_rs_test_file(tmp_path: Path) -> None:
+    # The production `transfer` has no require_auth (the real bug) while a
+    # test helper calls it; enforcement reported from the test file is a
+    # fabricated clean result. (#2514)
+    d = tmp_path / "contracts" / "vault" / "src"
+    d.mkdir(parents=True)
+    (d / "lib.rs").write_text("""
+impl Vault {
+    pub fn transfer(env: Env, from: Address, to: Address, amount: i128) {
+        // unauthenticated — anyone can move tokens
+    }
+}
+""")
+    (d / "test.rs").write_text("""
+#[cfg(test)]
+mod tests {
+    pub fn transfer(env: Env, from: Address) {
+        from.require_auth();
+    }
+}
+""")
+    a = EnvironmentAssumption(
+        assumption="All token mutation functions call require_auth on the appropriate Address",
+        enforcedInCode=False,
+        breakageConsequence="Unauthorized transfers",
+    )
+    _detect_enforcement([a], tmp_path, {}, is_soroban=True)
+    assert a.enforcedInCode is False
+    assert a.enforcementLocation == ""
+
+
+def test_enforcement_not_located_in_cfg_test_module(tmp_path: Path) -> None:
+    # Same for a `#[cfg(test)]` module inside the production file — the
+    # dependency scan already stripped it, the enforcement reader did not.
+    # (#2514)
+    d = tmp_path / "contracts" / "vault" / "src"
+    d.mkdir(parents=True)
+    (d / "lib.rs").write_text("""
+impl Vault {
+    pub fn mint(env: Env, to: Address, amount: i128) {
+        // unauthenticated mint
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    pub fn mint(env: Env, admin: Address) {
+        admin.require_auth();
+    }
+}
+""")
+    a = EnvironmentAssumption(
+        assumption="All token mutation functions call require_auth on the appropriate Address",
+        enforcedInCode=False,
+        breakageConsequence="Unauthorized transfers",
+    )
+    _detect_enforcement([a], tmp_path, {}, is_soroban=True)
+    assert a.enforcedInCode is False
+
+
+# ── #2515 EIP-1153 revert semantics ────────────────────────────────────────
+
+
+def test_transient_storage_assumption_states_revert_semantics() -> None:
+    # The old pair claimed a reverted sub-call leaves stale transient data
+    # observable by the caller — the inverse of EIP-1153, so the p4 lane it
+    # drove could only ever close as a non-finding. The real hazard is the
+    # silent discard of a lock/cache set in a frame that reverts. (#2515)
+    result = _assumptions_from_chain_checks({"unusualPatterns": ["tstore in Vault.sol"]})
+    texts = [a.assumption.lower() for a in result]
+    assert not any("do not clear transient storage" in t for t in texts)
+    reverted = [a for a in result
+                if "reverted with the frame" in a.assumption.lower()]
+    assert len(reverted) == 1
+    consequence = reverted[0].breakageConsequence.lower()
+    assert "silently discarded" in consequence
+    assert "stale transient data observable" not in consequence
+
+
+# ── #2546 token::Client::new is one dependency, not two ────────────────────
+
+
+def test_token_client_new_not_double_reported(tmp_path: Path) -> None:
+    # `token::Client::new(&env, &addr)` matched both the `token::Client` and the
+    # generic `Client::new` probe, so one call site was emitted twice with
+    # contradictory inTxManipulable/risk fields. (#2546)
+    d = tmp_path / "contracts" / "vault" / "src"
+    d.mkdir(parents=True)
+    (d / "lib.rs").write_text("""
+impl Vault {
+    pub fn withdraw(env: Env, user: Address, amount: i128) {
+        let c = token::Client::new(&env, &token_id);
+        c.transfer(&contract, &user, &amount);
+    }
+}
+""")
+    deps = _scan_soroban_external_state_dependencies(tmp_path, {})
+    withdraw = [d for d in deps if d.function == "withdraw"]
+    assert len(withdraw) == 1
+    assert withdraw[0].dependencyType == "token-client"
+    assert withdraw[0].inTxManipulable is True
+
+
+def test_generic_client_new_still_reported(tmp_path: Path) -> None:
+    # A non-token client instantiation must keep its own dependency type — the
+    # de-overlap must not swallow it. (#2546)
+    d = tmp_path / "contracts" / "pool" / "src"
+    d.mkdir(parents=True)
+    (d / "lib.rs").write_text("""
+impl Pool {
+    pub fn quote(env: Env, other: Address) -> i128 {
+        let c = pool::Client::new(&env, &other);
+        c.price()
+    }
+}
+""")
+    deps = _scan_soroban_external_state_dependencies(tmp_path, {})
+    assert [d.dependencyType for d in deps] == ["client-instantiation"]

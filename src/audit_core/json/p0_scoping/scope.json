@@ -23,7 +23,8 @@
     {
       "name": "",
       "chainId": 0,
-      "addresses": {}
+      "addresses": {},
+      "rpcUrl": ""
     }
   ],
   "actors": [
@@ -61,5 +62,8 @@
     }
   ],
   "assumptions": [],
-  "diffScope": {}
+  "diffScope": {},
+  "degraded": false,
+  "completeness": 1.0,
+  "notes": ""
 }

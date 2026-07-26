@@ -1,6 +1,6 @@
 # CLI reference
 
-The complete `audit-core` command surface — **370 subcommands** (217 core +
+The complete `audit-core` command surface — **371 subcommands** (218 core +
 153 ecosystem-pack). This is the exhaustive lookup companion to the
 [tool surface](tool-surface.md) overview; for what each phase *does* see
 [phases](phases.md), for the source-level detectors see [detectors](detectors.md),
@@ -70,7 +70,7 @@ parallel skins over the same phase modules — a result is identical whichever w
 you drive it. Two guard tests
 (`tests/test_cli_mcp_scan_parity.py`, `tests/test_readme_counts.py`) recompute
 both surfaces from the live registries and fail CI if they drift. The MCP surface
-is **212 tools**; the extra CLI subcommands are the ecosystem-pack commands, which
+is **219 tools**; the extra CLI subcommands are the ecosystem-pack commands, which
 are CLI-only (their sole MCP entry point is `pack_bridge`). See the
 [tool surface](tool-surface.md) for the full parity story.
 
@@ -97,7 +97,7 @@ provenance integrity, staffing. See [phases › p0](phases.md).
 | `intake` | `ik` | Kickoff questionnaire + readiness gate → `intake.json` (blocks on unsigned terms) |
 | `scope-conflicts` | `scc` | Semi-automated scope reconciliation → `scope-conflicts.json` |
 | `scope-signoff` | `sso` | Client scope sign-off record → `scope-signoff.json` |
-| `multi-target` | `targets` | Fold per-target scopes into a roll-up → `targets.json` (repeat `--scope` per target) |
+| `targets` | `multi-target` | Fold per-target scopes into a roll-up → `targets.json` (repeat `--scope` per target). CLI-only — no MCP twin |
 
 ---
 
@@ -123,13 +123,15 @@ architecture, lineage — plus the signature-level `skeleton`. See
 | `similarity-fingerprint` | `cf` | Similarity & clone detection → `fingerprint.json` |
 | `fingerprinting-questions` | `fq` | The 20 fingerprinting questions → `attack-surface.json` |
 | `forge-coverage` | `fc` | Forge coverage analysis → `attack-surface.json` |
+| `value-flow-completeness` | `vfc` | Negative-space value flow: sinks with no drain, locks never cleared → `value-flow-completeness.json` |
 | `hardhat-coverage` | `hc` | Hardhat coverage analysis → `attack-surface.json` |
 | `doc-recon` | `recon` | Documentation & ecosystem recon → `recon.json` |
 | `source-level-arch-viz` | `slv`, `source-level-viz` | Source-level architecture visualization → `visualizations.json` |
 | `storage-layout-viz` | `stv` | Storage layout visualization → `visualizations.json` |
+| `storage-layout-diff` | `sld` | Diff two storage layouts for upgrade safety → `storage-layout-diff.json` |
 | `bytecode-arch-viz` | `bav` | Bytecode-side architecture visualization → `visualizations.json` |
 | `graph-analysis` | `ga` | Parse graph artifacts, extract structural facts → `graph-analysis.json` |
-| `erc-compliance-diff` | `ercc` | ERC compliance matrix (4626 rounding, 2612 replay, 4337 validation, 1155 batch) → `erc-compliance.json` |
+| `erc-compliance-diff` | `ercc`, `erc-compliance` | ERC compliance matrix (4626 rounding, 2612 replay, 4337 validation, 1155 batch) → `erc-compliance.json` |
 | `read-only-reentrancy` | `ror` | Read-only reentrancy surface map → `read-only-reentrancy.json` |
 | `composability-scan` | `composability` | Aggregate all composability detectors → `composability.json` |
 | `return-value-assumptions` | `rva` | External-call return-value handling → `composability-assumptions.json` |
@@ -159,7 +161,7 @@ invariants, attack trees, review lanes. Most p2 producers fold into a shared
 | `threat-tooling` | `tt` | Run threat-modeling tools (threagile/pytm/…) → `threat-model.json` |
 | `adversary-hypotheses` | `adv-hyp` | Ranked adversary-hypothesis elicitation → `adversary-hypotheses.json` (`--top-k`) |
 | `review-planning` | `rp` | Review lanes + risk-ordered sequencing (**the plan `/review` executes**) → `threat-model.json` |
-| `spec-reconstruction` | `sr` | Invariants (stated/inferred/broken/untested) → `threat-model.json` + `invariants.json` |
+| `spec-reconstruction` | `sr` | Invariants bucketed accounting/authorization/lifecycle/economic, with a machine-checkable `expression` where one exists → `threat-model.json` + `invariants.json` |
 | `threat-outputs` | `to` | Consolidate everything into the final `threat-model.json` |
 | `checklist` | `cl` | Protocol-specific historical-findings checklist → `checklist.json` |
 | `cross-chain-code-scan` | `ccs` | Cross-chain code-pattern scan → `cross-chain-code-scan.json` |
@@ -170,6 +172,9 @@ invariants, attack trees, review lanes. Most p2 producers fold into a shared
 | `assumption-liveness` | `al` | Assumption liveness analysis → `assumption-liveness.json` |
 | `scenario-harness` | `sh` | Scenario harness generator → `scenario-harnesses.json` |
 | `state-machine-analysis` | `sma` | State-machine extraction and risk analysis → `state-machine-analysis.json` |
+| `expected-policies` | `exp-pol` | Reconstruct the intended policy from NatSpec/docs into checkable expectations → `expected-policies.json` |
+| `message-catalog` | `msgcat` | Typed cross-chain message edges (srcFn→payload→dstHandler) + delivery semantics → `message-catalog.json` |
+| `cross-instance-invariants` | `xinv` | Cross-instance invariant schemas (conservation/valuation/ordering/round-trip/liveness) → `cross-instance-invariants.json` |
 
 ---
 
@@ -218,6 +223,7 @@ record findings with evidence. See [phases › p4](phases.md).
 | `promote-candidate` | `prc` | Promote a finding to exploit candidate → `exploit-candidates.json` |
 | `finding-proposals-prepare` | `fpp` | Prepare finding-proposal tasks from the review queue → `finding-proposal-tasks.json` (no LLM call) |
 | `finding-proposals-apply` | `fpa` | Apply agent-proposed findings into `findings.json` as `status=proposed` |
+| `surface-sweep` | `ssw` | Every downstream consequence per attacker-controlled/privileged entrypoint → `surface-sweep.json` |
 
 The `*-prepare` / `*-apply` pairs are the **propose → apply bridge**: `prepare`
 marshals tasks for the agent (you) to draft, `apply` folds the drafted output
@@ -248,6 +254,7 @@ counterexamples. See [phases › p5](phases.md).
 | `gas-dos-test` | `gdt` | Dynamic gas & DoS testing → `gas-dos.json` (`--block-gas-limit`, `--gas-regression-tolerance`) |
 | `fork-test` | `ft` | Mainnet-fork test harness + scenarios → `fork-testing.json` (`--rpc-url`, `--fork-block`) |
 | `incentive-sim` | — | Incentive / agent-strategy simulation → `incentive-simulation.json` (`--params`) |
+| `two-instance-harness` | `2ih` | Scaffold a two-instance adversarial cross-chain harness (2 instances + a controllable relayer) → `two-instance-harness.json` |
 
 ---
 
@@ -368,18 +375,23 @@ run hygiene. These are where a run usually starts and ends.
 
 ## Source-level detectors (`*-scan`)
 
-The **~58 curated source-level detectors** are the `*-scan` producers that fold
+The **66 source-level detectors** are the `*-scan` producers that fold
 their findings into `p3_automated_triage/static-analysis.json`. **`scan-all` runs
-them all** in one zero-false-positive sweep; run an individual one only for a
-targeted re-run. A few standalone passes (`code-hygiene-scan`,
-`process-defect-scan`, `vyper-scan`, `pause-coverage-scan`) are kept **out** of the curated aggregate so
+60 of them** in one zero-false-positive sweep; run an individual one only for a
+targeted re-run. Six standalone passes (`code-hygiene-scan`,
+`process-defect-scan`, `vyper-scan`, `pause-coverage-scan`,
+`spec-conformance-scan`, `taint-scan`) are kept **out** of the curated aggregate so
 `scan-all` stays zero-FP. Under MCP phase gating they split into four
 `p3-scan:{core,erc,aa,crypto}` sub-groups (see [tool surface](tool-surface.md)).
 
 Each takes `<repo>` and `--output-dir` (no other flags). See
-[detectors](detectors.md) for the family-by-family list of what each finds — the
-grouping below is by theme; the exact `p3-scan:*` sub-group membership lives in
-the detector registry.
+[detectors](detectors.md) for the family-by-family list of what each finds.
+
+The grouping below is **by theme**, which is not the same partition as the MCP
+`p3-scan:*` phase gates — several detectors sit in a different sub-group from the
+theme they read under. For gating membership use the generated per-group lists in
+the [MCP reference](mcp-reference.md#the-p3-scan-scanner-sub-groups-63), which are
+reconciled against the live registry; never infer a sub-group from this section.
 
 **Access, arithmetic & validation:**
 `access-scan` · `arithmetic-scan` · `rounding-scan` · `array-length-scan` ·
@@ -405,18 +417,21 @@ the detector registry.
 **Spec conformance (advisory, not in `scan_all`):**
 `spec-conformance-scan`
 
-**Token / vault / permit standards (`p3-scan:erc`):**
+**Token / vault / permit standards:**
 `erc20-scan` · `erc3009-scan` · `token-scan` · `token-standard-scan` ·
 `nft-scan` · `vault-scan` · `async-vault-scan` · `permit-scan` · `xerc20-scan`
 
-**Account abstraction & smart accounts (`p3-scan:aa`):**
+**Account abstraction & smart accounts:**
 `aa-scan` · `aa-ext-scan` · `account-compat-scan` · `account-sig-scan` ·
 `eip7702-scan` · `modular-account-scan` · `safe-module-scan` · `tba-scan` ·
 `erc2771-scan`
 
-**Cross-chain, ZK & precompiles (`p3-scan:crypto`):**
+**Cross-chain, ZK & precompiles:**
 `bridge-scan` · `l2-scan` · `intent-scan` · `hook-scan` · `restaking-scan` ·
 `precompile-crypto-scan` · `fiat-shamir-scan`
+
+**Inter-procedural taint:**
+`taint-scan`
 
 ---
 

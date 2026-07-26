@@ -47,9 +47,17 @@ VALUE_MOVE_PATTERN = re.compile(
     re.MULTILINE,
 )
 
-# Token transfer sites
+# Token transfer sites. The bare `.transfer(` arm requires a *second* argument
+# (lookahead to a top-level comma) so it matches ERC-20 `token.transfer(to, amt)`
+# but NOT native `payable(x).transfer(amt)` — the same arity distinction
+# ETH_TRANSFER_PATTERN already makes. Without it an ETH-only payout contract was
+# listed in `tokenSurface.erc20s` and its `noReturnTransfer` compatibility cell
+# was marked unsafe with `pattern="raw: .transfer("`. (#2924)
+# Group 1 = the multi-arg methods, group 2 = the two-arg bare `transfer`.
 TOKEN_TRANSFER_PATTERN = re.compile(
-    r"\.(transfer|transferFrom|safeTransfer|safeTransferFrom)\s*\(", re.MULTILINE
+    r"\.(transferFrom|safeTransfer|safeTransferFrom)\s*\("
+    r"|\.(transfer)\s*\(\s*(?=(?:[^(),]|\([^()]*\))*,)",
+    re.MULTILINE,
 )
 
 # ERC-721/1155 callback trigger sites (grant execution to receiver)
@@ -62,16 +70,25 @@ CALLBACK_TRIGGER_PATTERN = re.compile(
 # argument so it matches native `payable(x).transfer(amount)` but NOT ERC-20
 # `token.transfer(to, amount)` (two args) — otherwise every pure-ERC20 protocol
 # reports tokenSurface.nativeEth = true. (#921)
+# The call-options arm tolerates whitespace inside the braces: the literal
+# `\.call\{value:` missed the equally common `to.call{ value: amt }("")` /
+# `to.call{value : amt}("")` spellings, so a payout contract whose only ETH
+# egress is written that way scanned with eth_transfers = 0 and
+# tokenSurface.nativeEth = false — the whole native-ETH lane (force-sent ETH,
+# receive/fallback reasoning, ETH reentrancy) was skipped. (#3201)
 ETH_TRANSFER_PATTERN = re.compile(
-    r"\.call\{value:"
+    r"\.call\s*\{\s*value\s*:"
     r"|\.send\("
     r"|\.transfer\(\s*(?:[^(),]|\([^()]*\))*\)",  # 1-arg .transfer = native ETH
     re.MULTILINE,
 )
 
-# Low-level calls
+# Low-level calls. The optional `{…}` group matches the call-options form
+# `to.call{value: amt}("")` / `to.delegatecall{gas: g}(data)`: requiring `(`
+# immediately after the method name meant the value-carrying spelling — the one
+# that matters most for reentrancy — never counted as a low-level call. (#3201)
 LOW_LEVEL_CALL_PATTERN = re.compile(
-    r"\.(call|delegatecall|staticcall)\s*\(", re.MULTILINE
+    r"\.(call|delegatecall|staticcall)\s*(?:\{[^}]*\}\s*)?\(", re.MULTILINE
 )
 
 # Direct custody: balanceOf(address(this))
@@ -87,12 +104,19 @@ EXTERNAL_PROTOCOL_PATTERN = re.compile(
     re.MULTILINE,
 )
 
-# Bridge-specific custody: lock/unlock, mint/burn relay, rate limiting
+# Bridge-specific custody: lock/unlock, mint/burn relay, rate limiting.
+# `nonce++` lives in its *own* arm (group 2) rather than inside the `\b(…)\b`
+# group: the trailing `\b` demanded a word character right after `++`, but real
+# Solidity writes `nonce++;` / `nonce++)` / `nonce++ `, all non-word, so the arm
+# never fired and a bridge whose only replay marker is `nonce++` produced no
+# custody signal at all. Same trailing-`\b` defect already fixed for
+# SOROBAN_PANIC_VALUE_PATTERN (#1763). (#3202)
 BRIDGE_CUSTODY_PATTERN = re.compile(
     r"\b(dailyLimit|dailyVolume|maxDailyAmount|rateLimitAmount"
     r"|lockTokens|unlockTokens|lockedBalance|bridgeBalance"
     r"|relayer|validateSignatures|signaturesRequired"
-    r"|mapId|externalId|nonce\s*\+\+|processedNonces)\b",
+    r"|mapId|externalId|processedNonces)\b"
+    r"|(\bnonce\s*\+\+)",
     re.MULTILINE,
 )
 
@@ -172,10 +196,17 @@ IMMUTABLE_TOKEN_ADDR_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
-# 6.10 Multiple entry-point tokens: dual address or legacy proxy tokens
+# 6.10 Multiple entry-point tokens: dual address or legacy proxy tokens.
+# The bare `target` alternative is gone: it is one of the commonest identifiers
+# in Solidity (`function execute(address target, bytes calldata data)`), so any
+# timelock/executor that also moved tokens — or any comment containing the word
+# — got a fabricated Sai/Synthetix-style dual-address warning in
+# tokenSurface.multiEntryPointRisks. The camelCase arm is scoped `(?-i:…)`
+# because the enclosing re.IGNORECASE neutralised the `[A-Z]` it was written
+# for, letting plain lowercase prose match too. (#3204)
 MULTI_ENTRY_POINT_PATTERN = re.compile(
-    r"\b(target|legacyToken|proxyToken|secondaryAddress)\b"
-    r"|\baddress\s+.*token[A-Z].*address\s+.*token[A-Z]",
+    r"\b(legacyToken|proxyToken|secondaryAddress)\b"
+    r"|\baddress\s+.*(?-i:token[A-Z]).*address\s+.*(?-i:token[A-Z])",
     re.IGNORECASE,
 )
 
@@ -217,20 +248,32 @@ SLIPPAGE_PATTERN = re.compile(
 # (zero slack), or block.timestamp passed as the deadline arg of a swap call.
 # NOTE: no bare `deadline.*block.timestamp` arm — that matched valid expiry
 # enforcement like `require(deadline >= block.timestamp)`. (#949)
+# The third arm is anchored to a swap/router call name and cannot cross a
+# statement or block boundary (`[^;{}]*`): unanchored, it matched the last
+# argument of *any* call or event, so the ubiquitous
+# `emit Deposited(msg.sender, amount, block.timestamp);` became an MEV/timing
+# finding and filled the 20-entry uselessDeadlines cap. (#2968)
 USELESS_DEADLINE_PATTERN = re.compile(
     r"deadline\s*[:=]\s*block\.timestamp(?!\s*[+\-*/])"
     r"|deadline\s*[:=]\s*type\s*\(\s*uint256\s*\)\s*\.max"
-    r"|,\s*block\.timestamp\s*[,)]",  # block.timestamp passed as a swap deadline arg
+    r"|(?:swap\w*|addLiquidity\w*|removeLiquidity\w*|exactInput\w*|exactOutput\w*)"
+    r"\s*\([^;{}]*,\s*block\.timestamp\s*[,)]",
     re.IGNORECASE,
 )
 
-# 5.6 Block stuffing: time-sensitive operations with hard block/timestamp deadlines
+# 5.6 Block stuffing: time-sensitive operations with hard block/timestamp deadlines.
+# The `require(...)` arm used to end in `\b` right after a *single* operator
+# character, so it demanded a word char immediately after `<`/`>`/`=`: the normal
+# spellings `require(block.timestamp <= x)` and `require(block.number < y)` both
+# missed it (only the unusual `require(block.timestamp <x)` matched), leaving the
+# hard-deadline check invisible to the block-stuffing lane. Spell the comparison
+# operators out instead. (#3206)
 BLOCK_SENSITIVE_TIMING_PATTERN = re.compile(
     r"\b(auctionEnd|auctionDeadline|endBlock|expiryBlock|windowEnd"
     r"|biddingEnd|revealEnd|vestingEnd|lockEnd|maturity"
     r"|block\.number\s*[<>=]+.*deadline"
     r"|block\.timestamp\s*[<>=]+.*(?:end|expir|deadline))"
-    r"|\brequire\s*\([^)]*block\.(?:number|timestamp)\s*[<>=]\b",
+    r"|\brequire\s*\([^)]*block\.(?:number|timestamp)\s*(?:<=|>=|==|<|>)",
     re.IGNORECASE,
 )
 GRACE_PERIOD_PATTERN = re.compile(
@@ -244,6 +287,14 @@ ROUNDING_DIV_PATTERN = re.compile(
     r"(\w+)\s*/\s*(\w+)|mulDiv\w*|FullMath|Math\.ceil|Math\.floor"
     r"|roundUp|roundDown|divUp|divDown|ceilDiv|mulDivRoundingUp",
     re.MULTILINE,
+)
+
+# A rounding site that names an explicit rounding helper carries far more signal
+# than a bare `a / b`; used to order `sensitivePaths` so the 20-entry cap can no
+# longer evict the named helpers behind incidental divisions. (#2971)
+ROUNDING_HELPER_PATTERN = re.compile(
+    r"mulDiv\w*|FullMath|Math\.ceil|Math\.floor"
+    r"|roundUp|roundDown|divUp|divDown|ceilDiv",
 )
 
 # Unsafe casting: raw narrowing casts without SafeCast
@@ -349,8 +400,14 @@ ORACLE_TRY_CATCH_PATTERN = re.compile(
 # staleness/zero-price checks can be bound to the *actual* destructured names
 # (which are often renamed, e.g. `assetPrice` / `lastUpdate`) rather than
 # requiring the literals answer/updatedAt/price. (#948)
+# The optional non-capturing ``(...)`` mirrors the _EXT_CALL_PATTERN fix: a
+# receiver ending in ``)`` — i.e. the dominant Chainlink idiom
+# ``AggregatorV3Interface(oracle).latestRoundData()`` — never matched, so the
+# renamed-variable binding never engaged for it and a feed with a correct
+# ``require(block.timestamp - lastUpdate <= MAX_AGE)`` was still reported under
+# oracleRisks.timeStalenessGaps / unvalidatedZeroPrice. (#3203)
 _LATEST_ROUND_DESTRUCTURE_RE = re.compile(
-    r"\(\s*([^()]*?)\)\s*=\s*[\w.]+\.latestRoundData\s*\(\s*\)",
+    r"\(\s*([^()]*?)\)\s*=\s*[\w.]+(?:\s*\([^()]*\))?\.latestRoundData\s*\(\s*\)",
 )
 
 
@@ -457,6 +514,17 @@ PERMIT_PATTERN = re.compile(
     re.MULTILINE,
 )
 
+# 7.3a Permit *implementation* — the contract itself owns the nonce/deadline.
+# For EIP-2612 the nonce lives in the token, so a router that merely forwards
+# `IERC20Permit(token).permit(...)` can never satisfy a local nonce-increment
+# check; scoring every permit hit against it produced two HIGH false positives
+# ("permit without nonce increment" + "signature use without nonce or replay
+# context") on the commonest permit integration there is. (#2684)
+PERMIT_IMPL_PATTERN = re.compile(
+    r"\bfunction\s+permit\s*\(",
+    re.MULTILINE,
+)
+
 # 7.4 Signature malleability guards — s-value checks
 SIG_MALLEABILITY_PATTERN = re.compile(
     r"0x7FFFFFFF"    # upper-half s-value boundary
@@ -479,11 +547,17 @@ DOMAIN_SEPARATOR_PATTERN = re.compile(
     re.MULTILINE,
 )
 
-# 7.5a Domain separator cached in constructor (immutable → not fork-safe)
+# 7.5a Domain separator cached in constructor (immutable → not fork-safe).
+# The `immutable` arm is bound to a *single declaration* of a DOMAIN_SEPARATOR
+# variable. It used to be `immutable\s+.*DOMAIN_SEPARATOR` under re.DOTALL, so
+# `.*` spanned newlines and linked any unrelated `immutable` field to a
+# `DOMAIN_SEPARATOR` token dozens of lines later — e.g. a router with
+# `address public immutable asset;` that merely reads
+# `IERC20Permit(token).DOMAIN_SEPARATOR()` was reported as caching one. (#2974)
 DOMAIN_SEP_CACHED_PATTERN = re.compile(
     r"(?:constructor|initialize)\s*\([^)]*\)\s*[^}]*DOMAIN_SEPARATOR\s*="
-    r"|immutable\s+.*DOMAIN_SEPARATOR",
-    re.DOTALL,
+    r"|immutable\s+(?:public\s+|private\s+|internal\s+)*\w*DOMAIN_SEPARATOR\w*"
+    r"\s*[;=]",
 )
 
 # 7.5b Dynamic domain separator (fork-safe)
@@ -581,8 +655,19 @@ _INLINE_RETURN_WRAP_PATTERN = re.compile(
     r"\b(?:require|assert)\s*\([^;]*\.\w+\s*\("
     r"|\bif\s*\(\s*!?[^;{]*\.\w+\s*\(",
 )
+# The optional non-capturing ``(...)`` mirrors the _EXT_CALL_PATTERN fix: without
+# it the cast idiom ``bool ok = IERC20(token).transfer(...)`` never matched, so a
+# correctly-checked transfer written the dominant way was reported as a discarded
+# return while the bare-receiver spelling was suppressed. (#2921)
 _RETURN_CAPTURE_PATTERN = re.compile(
-    r"\b(?:bool\s+)?(\w+)\s*=\s*[\w.]+\.\w+\s*\(",
+    r"\b(?:bool\s+)?(\w+)\s*=\s*[\w.]+(?:\s*\([^()]*\))?\.\w+\s*\(",
+)
+
+# Native ETH send: `.transfer(` whose argument list holds no top-level comma.
+# `address payable.transfer(amt)` returns nothing and reverts on failure, so it
+# is not an ERC-20 bool return that could be silently dropped. (#2924)
+_SINGLE_ARG_TRANSFER_PATTERN = re.compile(
+    r"\.transfer\s*\(\s*(?:[^(),]|\([^()]*\))*\)",
 )
 
 
@@ -651,6 +736,16 @@ def _scan_return_value_assumptions(
             # 1. SafeERC20 wrapper in use — skip (already safe)
             if method in ("safeTransfer", "safeTransferFrom",
                           "safeApprove", "forceApprove"):
+                continue
+
+            # 1b. A one-argument `.transfer(` is a native-ETH send, whatever the
+            # receiver is named — `recipient.transfer(amt)` on an
+            # `address payable` reverts on failure and returns nothing, so
+            # reporting "ERC-20 transfer return value not checked" on it is a
+            # false positive. Only the cast spellings were excluded above. (#2924)
+            if method == "transfer" and _SINGLE_ARG_TRANSFER_PATTERN.match(
+                stripped, m.start(2) - 1,
+            ):
                 continue
 
             # 2. Check if return is discarded for sensitive methods
@@ -738,6 +833,24 @@ _WRAP_NON_REBASING_PATTERN = re.compile(
 )
 
 
+def _blank_comments(text: str) -> str:
+    """Blank out comments, preserving every newline and character offset.
+
+    Deleting a ``/* … */`` block collapses the newlines inside it, so every
+    subsequent ``line = i + 1`` in the approval-exposure / Permit2 /
+    signature-semantics scans pointed at the wrong source line — a finding on
+    real line 11 was reported at line 7 after a 5-line NatSpec header, and every
+    real Solidity file has NatSpec. Replacing the comment body with spaces keeps
+    the line indices (and the brace offsets used by ``_extract_brace_block``)
+    aligned with the original file. (#2927)
+    """
+    def _blank(m: re.Match[str]) -> str:
+        return re.sub(r"[^\n]", " ", m.group(0))
+
+    blanked = re.sub(r"/\*.*?\*/", _blank, text, flags=re.DOTALL)
+    return re.sub(r"//[^\n]*", _blank, blanked)
+
+
 def _extract_brace_block(text: str, start: int) -> str:
     """Extract substring between braces starting at *start* (the ``{``)."""
     depth = 0
@@ -758,9 +871,8 @@ def _scan_token_compatibility(
 ) -> list[TokenCompatibilityEntry]:
     """Scan source for value-moving functions and check 7 token behaviors."""
     entries: list[TokenCompatibilityEntry] = []
-    # Strip comments to avoid false positives
-    cleaned = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
-    cleaned = re.sub(r"//[^\n]*", "", cleaned)
+    # Blank (not delete) comments to avoid false positives — see #2927.
+    cleaned = _blank_comments(text)
 
     for m in _FUNC_DECL_PATTERN.finditer(cleaned):
         func_name = m.group(1)
@@ -883,15 +995,40 @@ def _scan_token_compatibility(
     return entries
 
 
+def _token_compatibility_key(
+    entry: TokenCompatibilityEntry,
+) -> tuple[str, ...]:
+    """Dedup identity of one compatibility row: file, function *and* verdicts.
+
+    Keying on ``(file, function)`` alone collapsed Solidity **overloads** —
+    `_scan_token_compatibility` emits one entry per declaration, so an ERC-4626
+    vault declaring both ``deposit(uint256,address)`` and ``deposit(uint256)``
+    kept only the first. If the surviving overload used ``safeTransfer`` and the
+    dropped one a raw ``transfer``, the artifact reported
+    ``noReturnTransfer.safe = true`` for a file that contains an unsafe raw
+    transfer — a missed finding rendered as a clean cell. Folding the seven
+    verdicts into the key keeps genuinely different overloads while an identical
+    row seen twice is still deduped. (#3205)
+    """
+    checks = (
+        entry.feeOnTransfer, entry.rebasing, entry.erc777Callback,
+        entry.zeroDecimals, entry.noReturnTransfer, entry.pausable,
+        entry.blocklist,
+    )
+    return (entry.file, entry.function) + tuple(
+        f"{c.safe}:{c.pattern}" for c in checks
+    )
+
+
 def _build_token_compatibility_matrix(
     results: list[_FileScanResult],
 ) -> list[TokenCompatibilityEntry]:
     """F3: Aggregate token-compatibility entries across all scanned files."""
     out: list[TokenCompatibilityEntry] = []
-    seen: set[tuple[str, str]] = set()
+    seen: set[tuple[str, ...]] = set()
     for r in results:
         for entry in r.token_compatibility:
-            key = (entry.file, entry.function)
+            key = _token_compatibility_key(entry)
             if key not in seen:
                 seen.add(key)
                 out.append(entry)
@@ -908,7 +1045,12 @@ _APPROVAL_CALL_PATTERN = re.compile(
     # missed every infinite approval written that way. Group indices unchanged.
     r"(\w+)(?:\s*\([^()]*\))?\.(approve|safeApprove|forceApprove|increaseAllowance)"
     r"\s*\(\s*"
-    r"([^,)]+)"        # spender (first arg — no commas or parens)
+    # spender (first arg). Same unrolled nested-paren form as the amount: the old
+    # `[^,)]+` excluded `)` but not `(`, so `approve(address(router), max)` — the
+    # commonest way to grant a contract-typed spender an allowance — swallowed
+    # `address(router`, left the amount group unmatched, and reported the
+    # infinite approval as `amount="unknown", risk="low"`. (#2679)
+    r"([^,()]+(?:\([^)]*\)[^,()]*)*)"
     r"(?:\s*,\s*"
     # amount (second arg — allows nested parens). Unrolled form (no `(a+)+`
     # nesting) so an unbalanced/unclosed paren in the amount can't trigger
@@ -940,11 +1082,16 @@ def _scan_approval_exposure(
 ) -> list[ApprovalExposureEntry]:
     """Scan source for approval calls and assess exposure risk."""
     entries: list[ApprovalExposureEntry] = []
-    # Strip comments
-    cleaned = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
-    cleaned = re.sub(r"//[^\n]*", "", cleaned)
+    # Blank (not delete) comments so the reported line stays the real one (#2927)
+    cleaned = _blank_comments(text)
 
-    # Check file-level upgradeability context
+    # The *scanned contract's own* upgradeability (`UUPSUpgradeable`,
+    # `upgradeTo`, `ERC1967Proxy`, …). It says nothing about who the approval is
+    # granted to, so it must never feed `spenderUpgradeable` — doing so made
+    # every approval in an upgradeable vault (the norm) read as "infinite
+    # approval to upgradeable <spender> — implementation change can drain",
+    # i.e. a fabricated critical against an immutable strategy. It is recorded
+    # as a note on the entry instead. (#3207)
     file_has_upgradeable = bool(UPGRADEABLE_TOKEN_PATTERN.search(cleaned))
 
     # Collect the spenders that are actually revoked — a spender is revocable
@@ -972,8 +1119,9 @@ def _scan_approval_exposure(
             if amount_raw == "0":
                 continue
 
-            # Check if spender is upgradeable
-            spender_upgradeable = file_has_upgradeable or bool(
+            # Check if spender is upgradeable — only the spender identifier
+            # itself carries that signal (#3207).
+            spender_upgradeable = bool(
                 _UPGRADEABLE_SPENDER_PATTERN.search(spender)
             )
 
@@ -1005,6 +1153,12 @@ def _scan_approval_exposure(
             else:
                 risk = "low"
                 note = f"bounded approval to {spender}"
+
+            # The granting contract's own upgradeability is real context for the
+            # reviewer (a new implementation can re-point the spender) but it is
+            # not the spender's risk, so it rides along as a note. (#3207)
+            if file_has_upgradeable and not spender_upgradeable:
+                note += " (granting contract is itself upgradeable)"
 
             entries.append(ApprovalExposureEntry(
                 file=rel_path,
@@ -1050,10 +1204,18 @@ _PERMIT2_CONTEXT_PATTERN = re.compile(
 )
 
 # token.approve(PERMIT2, amount)  — granting the Permit2 intermediary allowance.
+# The optional non-capturing ``(...)`` mirrors the _APPROVAL_CALL_PATTERN fix
+# (#2679): without it the canonical way to fund Permit2,
+# ``IERC20(token).approve(address(PERMIT2), type(uint256).max)``, produced no
+# `approve-permit2` entry at all, so permit2Usage listed signature transfers with
+# no record of where the underlying allowance came from. The amount group uses
+# the same unrolled nested-paren form, because `([^)]+)` stopped at the `)` inside
+# `type(uint256).max` and recorded `amount="type(uint256"` — a string
+# _INFINITE_AMOUNT_PATTERN can no longer recognise as infinite. (#3209)
 _APPROVE_PERMIT2_PATTERN = re.compile(
-    r"(\w+)\.(?:approve|safeApprove|forceApprove)\s*\(\s*"
+    r"(\w+)(?:\s*\([^()]*\))?\.(?:approve|safeApprove|forceApprove)\s*\(\s*"
     r"(PERMIT2|permit2|" + re.escape(_PERMIT2_ADDRESS) + r"|address\s*\(\s*PERMIT2\s*\))"
-    r"\s*,\s*([^)]+)\)",
+    r"\s*,\s*([^()]*(?:\([^)]*\)[^()]*)*)\)",
     re.IGNORECASE,
 )
 
@@ -1084,8 +1246,8 @@ def _scan_permit2_usage(text: str, rel_path: str) -> list[Permit2Entry]:
       * unbounded / non-expiring Permit2 allowances (esp. to upgradeable spenders)
       * SignatureTransfer consumed without a visible deadline / nonce check (replay)
     """
-    cleaned = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
-    cleaned = re.sub(r"//[^\n]*", "", cleaned)
+    # Blank (not delete) comments so the reported line stays the real one (#2927)
+    cleaned = _blank_comments(text)
 
     if not _PERMIT2_CONTEXT_PATTERN.search(cleaned):
         return []
@@ -1128,7 +1290,11 @@ def _scan_permit2_usage(text: str, rel_path: str) -> list[Permit2Entry]:
                 bool(_UINT48_MAX_PATTERN.search(expiration))
                 or expiration.strip() == "0"
             )
-            spender_upgradeable = file_has_upgradeable or bool(
+            # Only the spender identifier decides spender upgradeability; the
+            # scanned contract's own proxy plumbing said nothing about the
+            # grantee and escalated every allowance an upgradeable router
+            # granted. (#3207)
+            spender_upgradeable = bool(
                 _UPGRADEABLE_SPENDER_PATTERN.search(spender)
             )
             if unbounded and spender_upgradeable:
@@ -1145,6 +1311,8 @@ def _scan_permit2_usage(text: str, rel_path: str) -> list[Permit2Entry]:
                 )
             else:
                 risk, note = "low", f"bounded Permit2 allowance to {spender}"
+            if file_has_upgradeable and not spender_upgradeable:
+                note += " (granting contract is itself upgradeable)"
             entries.append(Permit2Entry(
                 file=rel_path, line=i + 1, kind="allowance-transfer",
                 token=token, spender=spender, amount=amount,
@@ -1205,15 +1373,13 @@ def _scan_signature_semantics(
 ) -> list[SignatureSemanticEntry]:
     """F5: Scan source for signature/permit/intent patterns and assess risks."""
     entries: list[SignatureSemanticEntry] = []
-    # Strip comments for analysis
-    cleaned = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
-    cleaned = re.sub(r"//[^\n]*", "", cleaned)
+    # Blank (not delete) comments so the reported line stays the real one (#2927)
+    cleaned = _blank_comments(text)
 
     lines = cleaned.splitlines()
 
     has_ecrecover = bool(ECRECOVER_PATTERN.search(cleaned))
     has_erc1271 = bool(ERC1271_PATTERN.search(cleaned))
-    has_permit = bool(PERMIT_PATTERN.search(cleaned))
     has_malleability = bool(SIG_MALLEABILITY_PATTERN.search(cleaned))
     has_domain_sep = bool(DOMAIN_SEPARATOR_PATTERN.search(cleaned))
     domain_cached = bool(DOMAIN_SEP_CACHED_PATTERN.search(cleaned))
@@ -1221,6 +1387,10 @@ def _scan_signature_semantics(
     has_nonce = bool(NONCE_INCREMENT_PATTERN.search(cleaned))
     has_deadline = bool(SIG_DEADLINE_PATTERN.search(cleaned))
     has_replay = bool(REPLAY_PROTECTION_PATTERN.search(cleaned))
+    # A file only owns the nonce/deadline when it *implements* permit (declares
+    # `function permit(`) or manages nonces itself; otherwise its permit hits are
+    # call sites forwarding to the token, which owns both. (#2684)
+    has_permit_impl = bool(PERMIT_IMPL_PATTERN.search(cleaned)) or has_nonce
 
     # Find line-level signature-recovery sites. Only raw builtin `ecrecover`
     # needs a caller-supplied malleability guard; OZ's ECDSA/SignatureChecker
@@ -1255,7 +1425,10 @@ def _scan_signature_semantics(
         if PERMIT_PATTERN.search(line):
             risk = "info"
             note = "permit call"
-            if not has_nonce:
+            if not has_permit_impl:
+                note = ("forwards permit to the token, which owns "
+                        "the nonce/deadline")
+            elif not has_nonce:
                 risk = "high"
                 note = "permit without nonce increment — replay risk"
             elif not has_deadline:
@@ -1289,8 +1462,10 @@ def _scan_signature_semantics(
                 note="DOMAIN_SEPARATOR computed dynamically — fork-safe",
             ))
 
-    # Replay risks: ecrecover/permit without replay protection
-    if (has_ecrecover or has_permit) and not has_replay and not has_nonce:
+    # Replay risks: ecrecover / a *local* permit implementation without replay
+    # protection. Gating on has_permit alone fired on plain permit forwarding,
+    # where the token — not this contract — enforces nonce and deadline. (#2684)
+    if (has_ecrecover or has_permit_impl) and not has_replay and not has_nonce:
         entries.append(SignatureSemanticEntry(
             file=rel_path, line=0, category="replay",
             pattern="missing nonce+context", risk="high",
@@ -1363,7 +1538,7 @@ def _build_signature_semantics(
 
 # ── per-file scan result ───────────────────────────────────────────────────
 
-@dataclass
+@dataclass  # mutable builder: per-file accumulator filled in _scan_file (#3258)
 class _FileScanResult:
     path: str = ""
     value_functions: list[str] = field(default_factory=list)
@@ -1468,9 +1643,9 @@ def _scan_file(path: Path, rel: str) -> _FileScanResult:
         if fn not in result.value_functions:
             result.value_functions.append(fn)
 
-    # Token transfers
+    # Token transfers (group 2 is the two-arg bare `transfer` arm — #2924)
     for m in TOKEN_TRANSFER_PATTERN.finditer(text):
-        t = m.group(1)
+        t = m.group(1) or m.group(2)
         if t not in result.token_transfers:
             result.token_transfers.append(t)
 
@@ -1496,10 +1671,12 @@ def _scan_file(path: Path, rel: str) -> _FileScanResult:
         if p not in result.external_protocols:
             result.external_protocols.append(p)
 
-    # Bridge custody signals
+    # Bridge custody signals. Group 2 is the `nonce++` arm that had to move out
+    # of the word-boundary group; collapse its inner whitespace so `nonce ++`
+    # and `nonce++` record one signal rather than two. (#3202)
     for m in BRIDGE_CUSTODY_PATTERN.finditer(text):
-        v = m.group(1)
-        if v not in result.bridge_custody_signals:
+        v = m.group(1) or re.sub(r"\s+", "", m.group(2) or "")
+        if v and v not in result.bridge_custody_signals:
             result.bridge_custody_signals.append(v)
 
     # Accounting variables
@@ -1565,10 +1742,12 @@ def _scan_file(path: Path, rel: str) -> _FileScanResult:
         if s not in result.slippage_params:
             result.slippage_params.append(s)
 
-    # 5.4 Useless deadline
+    # 5.4 Useless deadline. Record the whole matched call fragment (whitespace
+    # collapsed, truncated) — the bare `, block.timestamp)` evidence string gave
+    # the reviewer no way to tell a router deadline from anything else. (#2968)
     for m in USELESS_DEADLINE_PATTERN.finditer(text):
-        site = m.group(0).strip()
-        if site and len(site) < 120 and site not in result.useless_deadlines:
+        site = " ".join(m.group(0).split())[:120]
+        if site and site not in result.useless_deadlines:
             result.useless_deadlines.append(site)
 
     # 5.6 Block stuffing / censorship griefing
@@ -1578,11 +1757,20 @@ def _scan_file(path: Path, rel: str) -> _FileScanResult:
             result.block_sensitive_timings.append(site)
     result.has_grace_period = bool(GRACE_PERIOD_PATTERN.search(text))
 
-    # Rounding sites
-    for m in ROUNDING_DIV_PATTERN.finditer(text):
-        site = m.group(0).strip()
-        if site and site not in result.rounding_sites and len(site) < 80:
-            result.rounding_sites.append(site)
+    # Rounding sites. Run over comment-blanked code lines and skip
+    # import/pragma: `import "@openzeppelin/contracts/token/ERC20/..."` otherwise
+    # yields "rounding sites" like `openzeppelin/contracts` and `token/ERC20`,
+    # which fill the 20-entry sensitivePaths cap ahead of the real
+    # `shares * totalAssets / totalSupply` — and make a division-free contract
+    # report `direction = "default (Solidity truncation)"`. (#2971)
+    for rline in _blank_comments(text).splitlines():
+        rstripped = rline.strip()
+        if rstripped.startswith("import ") or rstripped.startswith("pragma "):
+            continue
+        for m in ROUNDING_DIV_PATTERN.finditer(rstripped):
+            site = m.group(0).strip()
+            if site and site not in result.rounding_sites and len(site) < 80:
+                result.rounding_sites.append(site)
 
     # BPS/precision constants
     for m in BPS_CONSTANT_PATTERN.finditer(text):
@@ -1650,19 +1838,20 @@ def _scan_file(path: Path, rel: str) -> _FileScanResult:
 
     # 4.4 Multi-oracle inconsistency
     agg_matches = AGGREGATOR_DECL_PATTERN.findall(text)
-    result.aggregator_count = len(set(agg_matches)) if agg_matches else (
-        len(AGGREGATOR_DECL_PATTERN.findall(text))
-    )
     # Count unique aggregator *variable declarations* (not just type mentions).
     # Allow visibility plus `immutable`/`constant` qualifiers in any order/count
     # so `AggregatorV3Interface immutable priceFeed` captures the var name, not
     # the `immutable` keyword — otherwise multiple immutable feeds all capture
     # "immutable", collapse to one, and the multi-oracle (>= 2) check never
     # fires (false negative). (#1763)
+    # The trailing `[;=]` keeps this to statement-level declarations: without it
+    # a setter/constructor parameter (`function setFeed(AggregatorV3Interface
+    # newFeed)`) counted as a second feed, so the near-universal single-feed +
+    # admin-setter contract got a fabricated "2 feeds, no deviation check". (#2929)
     agg_vars = re.findall(
         r"AggregatorV[23](?:V3)?Interface\s+"
         r"(?:public\s+|private\s+|internal\s+|immutable\s+|constant\s+)*"
-        r"(\w+)",
+        r"(\w+)\s*[;=]",
         text,
     )
     result.aggregator_count = len(set(agg_vars)) if agg_vars else (
@@ -1743,6 +1932,13 @@ def _scan_file(path: Path, rel: str) -> _FileScanResult:
 
 _SOURCE_DIRS = ("src", "contracts", "solidity", "protocol")
 
+# Dependency / build directories, matched as a *path component* anywhere in the
+# tree. Only checking `repo/lib` and `repo/node_modules` left a monorepo's
+# `packages/core/node_modules/@openzeppelin/...` and `packages/core/lib/forge-std/...`
+# in scope, so vendored OpenZeppelin/forge-std code filled the 200/100/50/20-entry
+# artifact caps and pushed the in-scope findings out. (#2932)
+_DEP_DIR_PARTS = ("lib", "node_modules", ".git", "out", "artifacts", "cache")
+
 
 def _find_source_root(repo: Path) -> Path:
     for d in _SOURCE_DIRS:
@@ -1755,13 +1951,12 @@ def _find_source_root(repo: Path) -> Path:
 def _collect_source_files(repo: Path) -> list[Path]:
     """Collect source .sol files, excluding tests and deps."""
     all_sol = list(repo.rglob("*.sol"))
-    dep_dirs = [repo / d for d in ("lib", "node_modules") if (repo / d).is_dir()]
     test_dirs = [repo / d for d in ("test", "tests") if (repo / d).is_dir()]
 
     source_files = []
     for f in all_sol:
         parts = f.relative_to(repo).parts
-        if any(f.is_relative_to(d) for d in dep_dirs):
+        if any(p in _DEP_DIR_PARTS for p in parts):
             continue
         if any(f.is_relative_to(d) for d in test_dirs):
             continue
@@ -1772,7 +1967,14 @@ def _collect_source_files(repo: Path) -> list[Path]:
         if "script" in parts or "scripts" in parts:
             continue
         source_files.append(f)
-    return source_files
+    # Sorted: `rglob` yields `os.scandir` order, which ext4/overlayfs do not
+    # guarantee, and every aggregator below truncates ([:200]/[:100]/[:50]/
+    # [:30]/[:20]). Scanning the same commit after a re-clone or on another
+    # machine therefore kept a *different* 200-entry `approvalExposure` and a
+    # different 20-entry `roundingStrategy.sensitivePaths`, and the Phase-9
+    # re-audit diff reported those churned tails as findings that had appeared
+    # or disappeared. Sibling p1 modules already sort for this reason. (#3213)
+    return sorted(source_files)
 
 
 # ── assembly helpers ────────────────────────────────────────────────────────
@@ -2145,9 +2347,17 @@ def _build_rounding_strategy(results: list[_FileScanResult]) -> RoundingStrategy
     else:
         direction = ""
 
+    # Named rounding helpers (mulDiv / divUp / ceilDiv / …) first: they carry the
+    # rounding-direction signal, and the 20-entry cap must not evict them behind
+    # incidental `a / b` sites. (#2971)
+    ordered = (
+        [s for s in all_sites if ROUNDING_HELPER_PATTERN.search(s)]
+        + [s for s in all_sites if not ROUNDING_HELPER_PATTERN.search(s)]
+    )
+
     return RoundingStrategy(
         direction=direction,
-        sensitivePaths=all_sites[:20],  # cap to avoid noise
+        sensitivePaths=ordered[:20],  # cap to avoid noise
         consistent=not (has_round_up and has_round_down),
         unsafeCasts=_build_unsafe_casts(results),
         phantomOverflowSites=_build_phantom_overflows(results),
@@ -2195,6 +2405,27 @@ def _build_return_value_assumptions(
                 seen.add(key)
                 out.append(a)
     return out[:100]  # cap to avoid noise
+
+
+def _build_value_entry_points(results: list[_FileScanResult]) -> list[str]:
+    """Aggregate the value-moving entry points as ``fn (file)``.
+
+    `_scan_file` has always filled `value_functions` (VALUE_MOVE_PATTERN) and
+    counted `low_level_calls` (LOW_LEVEL_CALL_PATTERN), but no builder on the
+    EVM path read either field, so the module docstring's promised "entry/exit
+    points" were computed and then dropped — a vault exposing
+    deposit/withdraw/redeem/harvest scanned clean of any "where does value
+    enter and leave" signal for the Phase-2/Phase-4 lanes that consume it. The
+    Soroban branch surfaced its own `value_functions` all along, which is what
+    made the EVM omission clearly unintentional. (#3211)
+    """
+    out: list[str] = []
+    for r in results:
+        for fn in r.value_functions:
+            entry = f"{fn} ({r.path})"
+            if entry not in out:
+                out.append(entry)
+    return out
 
 
 # ── optional tool runners ──────────────────────────────────────────────────
@@ -2282,7 +2513,7 @@ SOROBAN_STORAGE_GET_PATTERN = re.compile(
 )
 
 
-@dataclass
+@dataclass  # mutable builder: per-file accumulator filled in _scan_rs_value_flow (#3258)
 class _RsValueFlowResult:
     path: str = ""
     value_functions: list[str] = field(default_factory=list)
@@ -2392,7 +2623,9 @@ def _collect_rs_source_files_vf(repo: Path) -> list[Path]:
         if f.name.startswith("test_") or f.name == "tests.rs":
             continue
         source_files.append(f)
-    return source_files
+    # Same filesystem-order determinism fix as `_collect_source_files`: the
+    # Soroban aggregators cap too (`sensitivePaths[:20]`). (#3213)
+    return sorted(source_files)
 
 
 def _run_soroban_value_flow_scan(
@@ -2564,6 +2797,8 @@ def run_value_flow_scan(
     approval_exposure = _build_approval_exposure(scan_results)
     permit2_usage = _build_permit2_usage(scan_results)
     sig_semantics = _build_signature_semantics(scan_results)
+    value_entry_points = _build_value_entry_points(scan_results)
+    low_level_call_sites = sum(r.low_level_calls for r in scan_results)
 
     _log(f"direct custody: {len(value_custody.direct)} contracts")
     _log(f"external custody: {len(value_custody.external)} integrations")
@@ -2576,6 +2811,22 @@ def run_value_flow_scan(
     _log(f"token compatibility matrix: {len(token_compat_matrix)} entries")
     _log(f"approval exposure: {len(approval_exposure)} entries")
     _log(f"signature semantics: ecrecover={len(sig_semantics.ecrecoverSites)}, permit={len(sig_semantics.permitSites)}, malleability={len(sig_semantics.malleabilityRisks)}, replay={len(sig_semantics.replayRisks)}")
+    _log(f"value entry points: {len(value_entry_points)}, low-level calls: {low_level_call_sites}")
+
+    # Entry/exit points as a raw sidecar, mirroring the Soroban branch's
+    # `soroban-value-flow` summary. `ValueFlow` has no field to carry them, so
+    # until it grows one this is where the scanned entry/exit surface actually
+    # lands instead of being discarded. Not gated on `skip_tools`: it is
+    # derived from the regex scan, not from an external binary. (#3211)
+    entry_lines = [
+        "=== EVM Value-Flow Entry/Exit Points ===",
+        f"Files scanned: {len(source_files)}",
+        f"Value-moving entry points: {len(value_entry_points)}",
+        f"Low-level call sites: {low_level_call_sites}",
+        "",
+        *value_entry_points[:200],  # cap to avoid noise
+    ]
+    save_raw(output_dir, "evm-value-entry-points", "\n".join(entry_lines))
 
     # Optional tool runs
     if not skip_tools:

@@ -66,11 +66,60 @@ _NAMESPACED_RE = re.compile(
     r"erc7201|ERC-?7201|\.slot\s*:?=\s*[A-Za-z_]"
     r"|StorageSlot|namespace|DiamondStorage|struct\s+\w*Storage\b"
     r"|custom:storage-location")
-# Plain state-variable declarations (fixed low slots).
+# Plain state-variable declarations (fixed low slots). Only meaningful at
+# contract-body top level — see `_blank_nested_blocks`.
+#
+# The leading indent run is `[ \t]*`, not `\s*`: `\s` spans newlines, so once
+# the nested blocks are blanked the run walks back across the blank lines they
+# leave behind and anchors the match — and the reported line and snippet — to a
+# blanked line above the real declaration. Same one-token fix as the sibling
+# `modular_account_scan`. (#2613)
 _STATE_VAR_RE = re.compile(
-    r"^\s*(?:mapping\s*\([^)]*\)|uint\d*|int\d*|address|bool|bytes\d*)\s+"
+    r"^[ \t]*(?:mapping\s*\([^)]*\)|uint\d*|int\d*|address|bool|bytes\d*)\s+"
     r"(?:public|private|internal|external\s+)?\s*\w+\s*(?:=|;)",
     re.MULTILINE)
+
+# Blocks whose contents are *not* storage: function / constructor / modifier /
+# receive / fallback bodies declare locals, and `struct` / `enum` blocks declare
+# members. `_STATE_VAR_RE` is `^\s*`-anchored under re.MULTILINE over the whole
+# file, so it matched those too and `redelegation-storage-collision` fired on
+# delegates holding no storage at all — e.g. a stateless 7702 batch executor
+# whose only `address to;` / `uint256 value;` are members of a `struct Call` and
+# whose `uint256 i` is a loop local. Blank these spans before searching. (#2613)
+_NESTED_BLOCK_RE = re.compile(
+    r"\b(?:function\s+\w*|constructor|receive|fallback)\s*\("
+    r"|\bmodifier\s+\w+"
+    r"|\b(?:struct|enum)\s+\w+")
+
+
+def _blank_nested_blocks(text: str) -> str:
+    """Blank every non-storage brace block, preserving offsets.
+
+    Each `{ ... }` body of a function/constructor/modifier/struct/enum is
+    replaced character-for-character with spaces (newlines kept), so the result
+    has the same length as *text* and every `line_of` result stays correct —
+    what survives is the contract-body top level, where storage actually
+    lives. (#2613)
+    """
+    chars = list(text)
+    for m in _NESTED_BLOCK_RE.finditer(text):
+        brace = text.find("{", m.end())
+        semi = text.find(";", m.end())
+        if brace == -1 or (semi != -1 and semi < brace):
+            continue  # bodyless declaration (`function f() external;`)
+        depth, j = 0, brace
+        while j < len(text):
+            if text[j] == "{":
+                depth += 1
+            elif text[j] == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            j += 1
+        for k in range(brace, min(j + 1, len(text))):
+            if chars[k] != "\n":
+                chars[k] = " "
+    return "".join(chars)
 
 # ERC-7914 native-ETH allowance surface (pull native ETH from a 7702 EOA).
 _ERC7914_RE = re.compile(r"transferFromNative|approveNative|ERC-?7914"
@@ -162,12 +211,16 @@ def find_eip7702_issues(sources: list[tuple[str, str]]) -> list[Eip7702Issue]:
                     "the owner and call the initialiser to seize the account"))
 
         # 3. Re-delegation storage collision (non-namespaced fixed slots).
-        if _STATE_VAR_RE.search(text) and not _NAMESPACED_RE.search(text):
-            m = _STATE_VAR_RE.search(text)
-            assert m is not None  # guarded by the search() in the if above
+        # Search only the contract-body top level: struct members and function
+        # locals are not storage slots and can never collide across a
+        # re-delegation. Offsets are preserved, so the reported line is
+        # unchanged for a genuine state variable. (#2613)
+        toplevel = _blank_nested_blocks(text)
+        m = _STATE_VAR_RE.search(toplevel)
+        if m and not _NAMESPACED_RE.search(text):
             issues.append(Eip7702Issue(
                 "redelegation-storage-collision", path,
-                _line_of(text, m.start()), m.group(0).strip()[:80],
+                _line_of(toplevel, m.start()), m.group(0).strip()[:80],
                 "delegation target writes fixed (non-namespaced) storage "
                 "slots; re-delegating the EOA to a different implementation "
                 "reuses the same slots, so leftover state from a prior delegate "

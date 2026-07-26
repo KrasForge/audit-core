@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 
+from audit_core import models
 from audit_core.render import _RENDERERS, render
 
 # ---------------------------------------------------------------------------
@@ -63,6 +64,10 @@ class TestRegistry:
             "environment.json", "fingerprint.json", "skeleton.json", "actors.json",
             "value-flow.json", "attack-surface.json", "recon.json",
             "visualizations.json", "graph-analysis.json",
+            # zk-provenance.json is a declared p1 artefact; this set used to
+            # omit it, pinning the "no renderer, so no .md is ever written"
+            # bug in place. (#3230)
+            "zk-provenance.json",
             "fork-delta.json", "reaudit-delta.json",
             "composability-assumptions.json", "token-compatibility.json",
             "read-only-reentrancy.json",
@@ -104,6 +109,9 @@ class TestRegistry:
             "coverage.json",
             "disclosure.json",
             "remediation.json",
+            # The sweep's view landed with the renderer registration (#2464,
+            # #2484); its body lives in the producing module.
+            "surface-sweep.json",
         }
         assert set(_RENDERERS.keys()) == expected
 
@@ -140,6 +148,49 @@ class TestScope:
         assert "UUPS" in md
         assert "Trail of Bits" in md
 
+    @pytest.mark.parametrize("key", ["engagement", "target", "source", "inScope",
+                                     "actors", "dependencies", "previousAudits"])
+    def test_present_but_null_field_does_not_crash(self, key):
+        # `record_engagement_source` only rewrites `engagement` when the bounty
+        # host is recognised, so a scope.json carrying `"engagement": null`
+        # reaches the renderer — and `validate._compatible` declares a null
+        # actual to be a field left unset. The Phase-0.0 `engagement_source`
+        # tool used to raise AttributeError instead of writing scope.md. (#2885)
+        md = render("scope.json", {key: None})
+        assert "# Scope" in md
+
+
+class TestIntake:
+    def test_engagement_source_provenance_reaches_the_markdown(self):
+        # `build_questionnaire` seeds the engagement entry point specifically so
+        # the provenance of *how* the target was found travels with the audit —
+        # the renderer's hardcoded 7-key whitelist dropped all three URLs, and
+        # would silently drop any future questionnaire field too. (#2983)
+        md = _non_empty_md("intake.json", {"questionnaire": {
+            "client": "Acme",
+            "bountyCompetitionUrl": "https://cantina.xyz/competitions/x",
+            "githubRepoUrl": "https://github.com/o/r",
+            "platform": "cantina",
+            "someNewFieldAddedLater": "kept",
+        }})
+        assert "cantina.xyz/competitions/x" in md
+        assert "github.com/o/r" in md
+        assert "someNewFieldAddedLater" in md
+
+
+class TestDeploymentSet:
+    def test_same_address_map_reaches_the_markdown(self):
+        # The CREATE2 multi-chain grouping Phase 2's world model and Phase 5's
+        # two-instance harness are built on was produced but never rendered.
+        # (#3029)
+        md = _non_empty_md("deployment-set.json", {"sameAddressMap": [
+            {"address": "0xabc", "chains": ["arbitrum", "ethereum"],
+             "kind": "vault", "likelyCreate2": True}]})
+        assert "Same address across chains (1)" in md
+        assert "0xabc" in md
+        assert "arbitrum, ethereum" in md
+        assert "Yes" in md
+
 
 class TestProvenance:
     def test_empty(self):
@@ -175,41 +226,59 @@ class TestTargetProfile:
 # ---------------------------------------------------------------------------
 
 class TestEnvironment:
+    # The fixture is built from the producer's own model, so the renderer can
+    # never again drift onto key names the artifact does not have. (#2946, #2949)
     def test_populated(self):
-        data = {
-            "compiler": {"name": "solc", "version": "0.8.21", "optimizer": {"enabled": True, "runs": 200}},
-            "framework": "foundry",
-            "buildCommand": "forge build",
-            "buildSuccess": True,
-            "testResults": {"total": 42, "passed": 40, "failed": 1, "skipped": 1},
-            "coverage": {"line": "85%", "branch": "70%", "function": "90%"},
-        }
-        md = _non_empty_md("environment.json", data)
-        assert "solc" in md
+        env = models.Environment(
+            framework="foundry",
+            compilerVersions=["0.8.24"],
+            optimizer=models.Optimizer(enabled=True, runs=200),
+            viaIR=True,
+            buildSuccess=True,
+            buildWarnings=["unused local"],
+            testResults=models.TestResults(passed=40, failed=1, skipped=1),
+            coverage=models.Coverage(zeroCoverage=["src/Vault.sol"]),
+            chainChecks=models.ChainChecks(targetChains=["mainnet"], push0Risk=True),
+        )
+        md = _non_empty_md("environment.json", env.to_dict())
+        assert "0.8.24" in md
         assert "200 runs" in md
-        assert "40" in md
+        assert "**Total:** 42" in md
+        assert "src/Vault.sol" in md
+        assert "**PUSH0 risk:** Yes" in md
+        assert "unused local" in md
 
 
 class TestFingerprint:
+    # Built from `models.Fingerprint`, not a hand-written dict: the old fixture
+    # fed phantom keys (`protocolCategory`, `testScan.testFileCount`, …) that no
+    # producer emits, so it passed while the real pipeline rendered zeros.
+    # (#2951, #2955)
     def test_populated(self):
-        data = {
-            "protocolCategory": "lending",
-            "scope": {"totalContracts": 12, "totalNsloc": 3400, "complexity": "medium"},
-            "ercs": ["ERC-20", "ERC-4626"],
-            "dependencies": [{"name": "oz", "type": "npm", "bugFamilies": ["reentrancy"]}],
-            "testScan": {
-                "framework": "forge",
-                "testFileCount": 8,
-                "testFunctionCount": 42,
-                "hasFuzzing": True,
-                "hasInvariantTests": True,
-                "hasForkTests": False,
-            },
-        }
-        md = _non_empty_md("fingerprint.json", data)
+        fp = models.Fingerprint(
+            protocol="Acme",
+            category="lending",
+            framework="foundry",
+            chains=["mainnet"],
+            upgradeModel="UUPS",
+            scope=models.Scope(contracts=["a.sol"], nsloc=3400, sourceContracts=12),
+            ercsDetected=["ERC-20", "ERC-4626"],
+            dependencies=[models.Dependency(name="oz", type="npm",
+                                            bugFamilies=["reentrancy"])],
+            testScan=models.SuiteScan(testCount=42, invariantTestCount=3,
+                                      forkTestCount=5, adversarialTestsExist=True),
+            unusualPatterns=["assembly in withdraw"],
+        )
+        md = _non_empty_md("fingerprint.json", fp.to_dict())
         assert "lending" in md
         assert "ERC-4626" in md
         assert "reentrancy" in md
+        assert "**nSLOC:** 3400" in md
+        assert "**Tests:** 42" in md
+        assert "**Invariant Tests:** 3" in md
+        assert "**Fork Tests:** 5" in md
+        assert "UUPS" in md
+        assert "assembly in withdraw" in md
 
 
 class TestActors:
@@ -224,28 +293,52 @@ class TestActors:
 
 
 class TestValueFlow:
+    # Fed from `models.ValueFlow`, so the renderer's key names are pinned to
+    # the producer's. The old fixture used `custody`/`mevExposure.sandwich`,
+    # which no producer emits. (#2959, #2962)
     def test_populated(self):
-        data = {
-            "tokenSurface": {"nativeETH": True, "erc20s": ["USDC", "WETH"]},
-            "custody": {"holdsFunds": True, "escrowPattern": "pull"},
-            "mevExposure": {"sandwich": True, "frontrun": False, "backrun": False, "jit": False},
-        }
-        md = _non_empty_md("value-flow.json", data)
+        vf = models.ValueFlow(
+            valueCustody=models.ValueCustody(direct=["Vault.sol"]),
+            tokenSurface=models.TokenSurface(erc20s=["USDC", "WETH"],
+                                             nativeEth=True, erc721=True),
+            mevExposure=models.MevExposure(sandwichTargets=["swap"],
+                                           frontrunTargets=["liquidate"]),
+        )
+        md = _non_empty_md("value-flow.json", vf.to_dict())
         assert "Token Surface" in md
-        assert "Sandwich" in md
+        assert "Value Custody" in md
+        assert "Vault.sol" in md
+        assert "native ETH" in md
+        assert "**Sandwich (1):** swap" in md
+        assert "**Frontrun (1):** liquidate" in md
 
 
 class TestAttackSurface:
+    # The ranked review targets live under `attackSurface`, not `entries`; the
+    # old fixture asserted against a key the module never emits. (#2965, #2969)
     def test_populated(self):
-        data = {
-            "entries": [{"file": "Vault.sol", "function": "deposit", "category": "value-entry", "riskLevel": "high"}],
-            "testCoverage": {
-                "lowBranchCoverage": [{"contract": "Vault.sol", "branch": "40%", "statement": "60%"}],
-            },
-        }
-        md = _non_empty_md("attack-surface.json", data)
-        assert "deposit" in md
-        assert "40%" in md
+        asf = models.AttackSurface(
+            attackSurface=[models.AttackSurfaceEntry(
+                target="Vault.deposit", priority="high", rationale="value entry")],
+            asyncBoundaries=[models.AsyncBoundary(pattern="bridge-message",
+                                                  files=["src/B.sol"])],
+            lifecycle=[models.LifecycleState(state="Paused", files=["src/V.sol"])],
+            invariants=["totalSupply == sum(balanceOf)"],
+            gaps=["Q10: none flagged"],
+            questionsAnswered=17,
+            testCoverage=models.CoverageAnalysis(
+                lowBranchCoverage=[models.CoverageBranchEntry(
+                    contract="Vault.sol", branch=40.0, statement=60.0)]),
+        )
+        md = _non_empty_md("attack-surface.json", asf.to_dict())
+        assert "Vault.deposit" in md
+        assert "value entry" in md
+        assert "40" in md
+        assert "bridge-message" in md
+        assert "Paused" in md
+        assert "totalSupply == sum(balanceOf)" in md
+        assert "Q10: none flagged" in md
+        assert "**Questions answered:** 17" in md
 
 
 class TestRecon:
@@ -271,6 +364,16 @@ class TestVisualizations:
         assert "surya" in md
         assert "Call Graphs" in md
         assert "Storage Maps" in md
+
+    def test_dfgs_are_rendered(self):
+        # `viz_arch_extraction` produces dfgs and `graph_analysis` consumes
+        # them, but the renderer's second section list omitted the key, so the
+        # DFG section never appeared. (#2814)
+        data = {"dfgs": [{"tool": "heimdall", "address": "0xabc",
+                          "format": "dot", "path": "viz/dfg.dot"}]}
+        md = _non_empty_md("visualizations.json", data)
+        assert "DFGs (1)" in md
+        assert "viz/dfg.dot" in md
 
 
 # ---------------------------------------------------------------------------
@@ -339,6 +442,34 @@ class TestStaticAnalysis:
         assert "reentrancy-eth" in md
         assert "Total Findings:** 2" in md
 
+    @pytest.mark.parametrize("payload", [
+        {"runs": None},
+        {"runs": [{"tool": "slither", "findings": None}]},
+        {"runs": [None]},
+        {"reentrancyLockScope": {"lockType": "mutex", "guarded": None,
+                                 "sharedStateConflicts": None}},
+    ])
+    def test_null_list_field_does_not_crash(self, payload):
+        # `validate._compatible` explicitly declares a null actual valid ("a
+        # field left unset"), and `scan_all.fold_into_static_analysis` already
+        # uses the `d.get(k) or []` idiom — the renderer raised TypeError.
+        # (#2688)
+        assert "# Static Analysis" in render("static-analysis.json", payload)
+
+    def test_degraded_run_is_flagged(self):
+        # A run where every analyzer crashed used to render byte-identically to
+        # a clean run — "empty ≠ clean". (#2690)
+        md = render("static-analysis.json", {
+            "runs": [{"tool": "slither", "findings": [], "status": "error",
+                      "returnCode": 255, "error": "solc not found"}],
+            "degraded": True,
+        })
+        assert "Degraded run" in md
+        assert "ERROR (exit 255)" in md
+        assert "solc not found" in md
+        assert md != render("static-analysis.json", {
+            "runs": [{"tool": "slither", "findings": []}]})
+
 
 class TestTriage:
     def test_populated(self):
@@ -362,6 +493,22 @@ class TestTriage:
         assert "Dismissed:** 1" in md
         assert "Vault.sol" in md
         assert "Oracle.sol" in md
+
+    def test_null_list_field_does_not_crash(self):
+        # Same null-tolerance contract as static-analysis.json. (#2688)
+        assert "# Triage" in render("triage.json", {"confirmedLeads": None,
+                                                    "suspicious": None,
+                                                    "dismissed": None,
+                                                    "extraReviewTargets": None})
+
+    def test_degraded_triage_is_flagged(self):
+        # An empty queue over a degraded upstream analysis is not a clean
+        # result, and used to render as one. (#2690)
+        base = {"confirmedLeads": [], "suspicious": [], "dismissed": [],
+                "extraReviewTargets": [], "notes": ""}
+        md = render("triage.json", {**base, "degraded": True})
+        assert "Degraded run" in md
+        assert md != render("triage.json", base)
 
 
 class TestCoverageAnalysis:
@@ -912,3 +1059,315 @@ def test_report_validation_renders_platform_compliance_and_rebuttals():
     assert "Platform Compliance" in md
     assert "requires inline PoC" in md
     assert "The role is not timelocked" in md
+
+
+def test_recon_renders_git_history_spec_drift_and_sources():
+    # `_render_recon` emitted only previousAudits/relatedExploits/
+    # activeBountyProgram, so the TODO/FIXME/HACK markers `run_doc_recon`
+    # scans even without a `.git` dir (#953), the spec-drift items and the
+    # README/whitepaper paths it read were all dropped from recon.md — the
+    # auditor's human-readable deliverable hid developer-flagged concerns the
+    # producer went out of its way to collect. (#3225)
+    md = render("recon.json", {
+        "gitHistory": {
+            "recentChanges": ["a1b2c3 rework fee accrual"],
+            "contributorCount": 4,
+            "todoFixmeHack": ["Vault.sol:88: TODO check rounding before launch"],
+        },
+        "specDrift": [{
+            "docSource": "README.md", "claim": "withdrawals are instant",
+            "actual": "7-day timelock", "severity": "medium",
+            "location": "Vault.sol:210",
+        }],
+        "specDriftSources": {
+            "readme": "README.md", "whitepaper": "docs/wp.pdf",
+            "mismatches": ["fee stated as 0.3%, code uses 0.5%"],
+        },
+        "activeBountyProgram": False,
+    })
+    assert "Git History" in md
+    assert "**Contributors:** 4" in md
+    assert "TODO check rounding before launch" in md
+    assert "a1b2c3 rework fee accrual" in md
+    assert "Spec Drift (1)" in md
+    assert "7-day timelock" in md
+    assert "Spec-Drift Sources" in md
+    assert "docs/wp.pdf" in md
+    assert "fee stated as 0.3%" in md
+
+
+def test_recon_tolerates_null_recon_subobjects():
+    # A present-but-null `gitHistory`/`specDriftSources` is "a field left
+    # unset" per validate._compatible; the new sections must degrade, not
+    # raise part-way through building the markdown. (#3225)
+    md = render("recon.json", {
+        "gitHistory": None, "specDrift": None, "specDriftSources": None,
+        "activeBountyProgram": True,
+    })
+    assert "Git History" not in md
+    assert "Active Bounty Program:** Yes" in md
+
+
+def test_graph_analysis_sinks_table_has_no_dead_type_column():
+    # `CallGraphSink` is only {function, contract} and nothing emits a
+    # `sinkType`, so the Sinks table's "Type" column was blank on every row —
+    # reading to an auditor as "sink type unknown" rather than "no such
+    # field". (#3228)
+    md = render("graph-analysis.json", {
+        "callGraph": {"sinks": [{"function": "transfer", "contract": "Vault"}]},
+    })
+    header = next(ln for ln in md.splitlines() if ln.startswith("| Function"))
+    assert header == "| Function | Contract |"
+    assert "| transfer | Vault |" in md
+
+
+def test_zk_provenance_renders_and_keeps_unknown_verdicts_unknown():
+    # zk-provenance.json had no `_RENDERERS` entry, so render() returned ""
+    # and no zk-provenance.md was ever written — the vkMatch verdict, the
+    # whole point of the check, was readable only as raw JSON. An unproven
+    # "unknown" verdict must render as Unknown, never collapse to "No".
+    # (#3230)
+    md = _non_empty_md("zk-provenance.json", {
+        "circuitHash": "unknown", "regeneratedVkHash": "unknown",
+        "deployedVkHash": "unknown", "vkMatch": "unknown",
+        "ceremonyVerified": "unknown", "degraded": True, "notes": "",
+    })
+    assert "ZK Verifier-Key Provenance" in md
+    assert "Degraded run" in md
+    assert "| VK match | Unknown |" in md
+    assert "| Ceremony verified | Unknown |" in md
+    assert "| VK match | No |" not in md
+
+
+def test_zk_provenance_renders_a_proven_mismatch():
+    # A real, proven verifier-key mismatch must render as an explicit "No"
+    # with both hashes, and carry no degradation banner. (#3230)
+    md = _non_empty_md("zk-provenance.json", {
+        "circuitHash": "0xc1", "regeneratedVkHash": "0xaa",
+        "deployedVkHash": "0xbb", "vkMatch": False,
+        "ceremonyVerified": True, "degraded": False,
+        "notes": "deployed verifier predates the current circuit",
+    })
+    assert "| VK match | No |" in md
+    assert "| Ceremony verified | Yes |" in md
+    assert "0xaa" in md and "0xbb" in md
+    assert "Degraded run" not in md
+    assert "deployed verifier predates" in md
+
+
+# ── #2413 / #2465 / #2466 / #2467 / #2468 — p4 renderers that dropped data ──
+
+
+class TestReviewWorkspaceDroppedFields:
+    """`_render_review_workspace` rendered 4 of `ReviewWorkspace`'s 8 content
+    fields and 5 of `CoverageGapAgg`'s 6 keys, so a fully populated workspace —
+    fuzz scaffolds, the attack checklist, off-chain actors and the entire
+    embedded cross-contract accounting report — rendered as a title plus an
+    empty Coverage Gaps heading. (#2413)"""
+
+    _WS = {
+        "coverageGaps": {"untestedRiskClusters": ["oracle"],
+                         "synthesisBlindSpots": ["settlement-accounting"]},
+        "fuzzScaffolds": [{"contract": "Vault", "tool": "echidna",
+                           "scaffoldPath": "test/VaultInvariants.sol",
+                           "invariantsCovered": ["totalAssets-ge-supply"]}],
+        "attackChecklist": [{"contract": "Vault", "objective": 3,
+                             "objectiveLabel": "drain-collateral",
+                             "relevant": True, "notes": "no deadline"},
+                            {"contract": "Vault", "objective": 4,
+                             "objectiveLabel": "brick-withdrawals",
+                             "relevant": False, "notes": ""}],
+        "offChainActors": [{"role": "keeper", "file": "bots/keeper.ts",
+                            "line": 12, "pattern": "signs rebalance",
+                            "trustAssumption": "keeper is honest"}],
+        "crossContractAccounting": {
+            "flows": [{"chain": ["Vault", "Strategy"], "feePoints": ["perfFee"],
+                       "roundingSites": ["convertToShares"],
+                       "conservationStatus": "suspicious", "risk": "high",
+                       "note": "fee taken twice"}],
+            "invariantLinks": [{"contractA": "Vault", "variableA": "totalAssets",
+                                "contractB": "Strategy", "variableB": "deployed",
+                                "relationship": "must-equal", "verified": False}],
+            "callbackHazards": [{"contract": "Vault",
+                                 "callbackPoint": "onFlashLoan",
+                                 "staleVariable": "totalAssets", "risk": "high"}],
+            "feePropagationRisks": ["fee compounds across the hop"],
+            "roundingPropagationRisks": ["dust accrues to the last redeemer"],
+            "crossChainMessageRisks": ["replay on the L2 leg"],
+            "totalFlowsAnalyzed": 1, "suspiciousFlows": 1,
+        },
+    }
+
+    def _md(self) -> str:
+        return _non_empty_md("review-workspace.json", self._WS)
+
+    def test_synthesis_blind_spots_are_rendered(self):
+        # The sixth CoverageGapAgg key was missing from the renderer's key
+        # tuple, so the risk clusters no review lane ever reached — the gap
+        # class an auditor most needs — rendered nowhere. (#2413)
+        assert "settlement-accounting" in self._md()
+
+    def test_fuzz_scaffolds_are_rendered(self):
+        md = self._md()
+        assert "Fuzz Scaffolds" in md
+        assert "test/VaultInvariants.sol" in md
+
+    def test_attack_checklist_is_rendered_with_relevant_count(self):
+        md = self._md()
+        # 1 of 2 cells is relevant; the count is what turns into review work.
+        assert "Attack Checklist (1/2 relevant)" in md
+        assert "drain-collateral" in md
+
+    def test_off_chain_actors_are_rendered(self):
+        md = self._md()
+        assert "Off-Chain Actors" in md
+        assert "keeper is honest" in md
+
+    def test_cross_contract_accounting_report_is_rendered(self):
+        # An entire embedded report (flows / invariantLinks / callbackHazards /
+        # the three propagation-risk lists) had no rendered representation at
+        # all. (#2413)
+        md = self._md()
+        assert "Cross-Contract Accounting" in md
+        assert "Vault → Strategy" in md
+        assert "fee taken twice" in md
+        assert "onFlashLoan" in md
+        assert "fee compounds across the hop" in md
+        assert "dust accrues to the last redeemer" in md
+        assert "replay on the L2 leg" in md
+
+    def test_unverified_invariant_link_does_not_read_as_verified(self):
+        # A cross-contract link nothing proved is a live assumption; it must
+        # render "No", never an empty cell that reads as checked. (#2413)
+        md = self._md()
+        row = next(ln for ln in md.splitlines() if "must-equal" in ln)
+        assert row.rstrip().endswith("| No |")
+
+    def test_empty_coverage_gaps_say_none_not_a_bare_heading(self):
+        # An all-empty aggregate used to emit "## Coverage Gaps" followed by
+        # nothing, which reads as a truncated document rather than "no gaps".
+        md = _non_empty_md("review-workspace.json",
+                           {"coverageGaps": {"untestedRiskClusters": []}})
+        assert "## Coverage Gaps" in md
+        assert "_None._" in md
+
+
+class TestReviewPrepSynthesisLeads:
+    def test_synthesis_leads_are_rendered_priority_first(self):
+        # `_render_review_prep` rendered 5 of ReviewPrep's 6 content fields and
+        # dropped `synthesisLeads`, so the risk-ordered entry-point review work
+        # queue produced by the 4A.6 synthesis bridge never reached the human
+        # reader of review-prep.md — only the proposal builder consumed it.
+        # (#2465)
+        md = _non_empty_md("review-prep.json", {"synthesisLeads": [
+            {"entryPoint": "Vault.deposit", "finalPriority": 2,
+             "riskCluster": "accounting"},
+            {"entryPoint": "Vault.withdraw", "finalPriority": 9,
+             "riskCluster": "accounting", "forkChanged": True,
+             "boostReasons": ["fork-modified", "untraced transfer"]},
+        ]})
+        assert "Synthesis Leads (2)" in md
+        assert "Vault.withdraw" in md
+        assert "fork-modified" in md
+        # The queue is worked top-down, so the highest priority must sort first.
+        assert md.index("Vault.withdraw") < md.index("Vault.deposit")
+
+    def test_non_numeric_priority_does_not_break_the_queue(self):
+        # Ordering the queue must never be able to kill the whole page. (#2465)
+        md = _non_empty_md("review-prep.json", {"synthesisLeads": [
+            {"entryPoint": "A.f", "finalPriority": None},
+            {"entryPoint": "B.g", "finalPriority": "high"},
+            {"entryPoint": "C.h", "finalPriority": 5},
+        ]})
+        assert md.index("C.h") < md.index("A.f")
+
+
+class TestBusinessLogicReviewerPrompts:
+    def test_reviewer_prompts_are_rendered(self):
+        # `_render_business_logic_review` emitted only the table, omitting the
+        # "Reviewer prompts" section both sibling lane renderers emit — so the
+        # code side of every spec drift and the missing-layer list of every
+        # unenforced flow never reached business-logic-review.md. (#2467)
+        md = _non_empty_md("business-logic-review.json", {"items": [
+            {"id": "BL001", "severity": "high", "status": "drift",
+             "category": "spec-drift", "spec": "vesting is linear",
+             "reviewerPrompt": "docs say linear but Vesting.sol:44 implements a cliff"},
+        ]})
+        assert "## Reviewer prompts" in md
+        assert "implements a cliff" in md
+
+    def test_null_spec_and_enforced_at_do_not_crash(self):
+        # `i["spec"][:60]` and `i["enforcedAt"][:3]` assumed non-null. (#2467)
+        md = _non_empty_md("business-logic-review.json", {"items": [
+            {"id": "BL002", "spec": None, "enforcedAt": None},
+        ]})
+        assert "BL002" in md
+
+
+@pytest.mark.parametrize("name,key", [
+    # `d.get(k, [])` only covers an ABSENT key. `validate._compatible` declares
+    # an explicit JSON null to be a legal "field left unset" placeholder, so
+    # these artefacts validated green and then killed their renderer with
+    # `len(None)` / `"x" in None` — a crash in place of a degraded page. (#2466)
+    ("async-composition.json", "items"),
+    ("lifecycle-review.json", "items"),
+    ("business-logic-review.json", "items"),
+    ("validated-findings.json", "findings"),
+    ("validated-findings.json", "discarded"),
+    ("severity-prep.json", "findings"),
+    ("triaged-findings.json", "findings"),
+    ("provenance.json", "notes"),
+])
+def test_null_list_field_degrades_instead_of_raising(name: str, key: str):
+    md = render(name, {key: None})
+    assert isinstance(md, str)
+    assert md.lstrip().startswith("#")
+
+
+class TestAllRenderersWithNullFields:
+    """A repo-wide sweep of the `{key: None}` shape across every renderer, so a
+    newly added renderer cannot reintroduce the `d.get(k, [])` crash. (#2466)"""
+
+    _NULL_KEYS = ("items", "findings", "discarded", "notes", "entrypoints",
+                  "coverageGaps", "synthesisLeads", "crossContractAccounting",
+                  "attackChecklist", "fuzzScaffolds", "offChainActors")
+
+    @pytest.mark.parametrize("name", sorted(_RENDERERS.keys()))
+    def test_renders_without_error(self, name: str):
+        for key in self._NULL_KEYS:
+            md = render(name, {key: None})
+            assert isinstance(md, str)
+            assert md.lstrip().startswith("#"), f"{name} with {key}=None"
+
+
+class TestVmSemanticDiffHarnesses:
+    def test_harness_table_has_no_empty_cells(self):
+        # `_render_vm_semantic_diff` read `title`/`category` off each harness,
+        # but `SuggestedHarness` carries mismatchId/description/testStrategy —
+        # so every row of the "Suggested Harnesses" table rendered as
+        # `| HARNESS-… |  |  |` and the auditor never saw what to test. (#2535)
+        from audit_core.phases.p2_threat_modeling.vm_semantic_diff import (
+            build_vm_semantic_diff_from_names,
+        )
+
+        report = build_vm_semantic_diff_from_names("evm", "solana")
+        data = report.to_dict()
+        assert data["suggestedHarnesses"], "fixture produced no harnesses"
+
+        md = _non_empty_md("vm-semantic-diff.json", data)
+        start = md.index("## Suggested Harnesses")
+        rows = [ln for ln in md[start:].splitlines() if ln.startswith("| HARNESS-")]
+        assert len(rows) == len(data["suggestedHarnesses"])
+        for row in rows:
+            cells = [c.strip() for c in row.strip().strip("|").split("|")]
+            assert all(cells), f"empty cell in harness row: {row!r}"
+
+    def test_harness_null_fields_render_blank_not_none(self):
+        # An explicit JSON null validates green, and `.get(k, "")` only covers
+        # an ABSENT key — the cell would otherwise read the literal "None". (#2535)
+        md = _non_empty_md("vm-semantic-diff.json", {"suggestedHarnesses": [
+            {"id": "HARNESS-X-0", "mismatchId": None, "description": None,
+             "testStrategy": None},
+        ]})
+        row = next(ln for ln in md.splitlines() if ln.startswith("| HARNESS-X-0"))
+        assert "None" not in row

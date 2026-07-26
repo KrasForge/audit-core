@@ -98,17 +98,36 @@ def _count_label(items: list, label: str) -> str:
     return f"**{label}:** {len(items)}"
 
 
+def _as_dict(value: object) -> dict:
+    """A mapping, or ``{}`` for a present-but-null / wrong-typed field.
+
+    ``validate._compatible`` explicitly declares a ``null`` *actual* to be "a
+    field left unset", so a renderer must degrade on one rather than raise
+    ``AttributeError`` half-way through building the markdown. (#2688, #2885)
+    """
+    return value if isinstance(value, dict) else {}
+
+
+def _as_list(value: object) -> list:
+    """A list, or ``[]`` for a present-but-null / wrong-typed field. (#2688)"""
+    return value if isinstance(value, list) else []
+
+
 # ---------------------------------------------------------------------------
 # Phase 0
 # ---------------------------------------------------------------------------
 
 def _render_scope(d: dict) -> str:
     parts: list[str] = []
-    target = d.get("target", {})
+    # `engagement`/`target` get the same present-but-null guard `source` already
+    # had: `record_engagement_source` leaves a `"engagement": null` in place when
+    # the bounty host is unrecognised, and the Phase-0.0 `engagement_source`
+    # tool — the very first step of an audit — renders that dict. (#2885)
+    target = _as_dict(d.get("target"))
     repo = target.get("repository", "")
     parts.append(_h1(f"Scope — {repo}" if repo else "Scope"))
 
-    eng = d.get("engagement", {})
+    eng = _as_dict(d.get("engagement"))
     kvs = [
         _kv("Client", eng.get("client")),
         _kv("Type", eng.get("type")),
@@ -119,7 +138,7 @@ def _render_scope(d: dict) -> str:
     if any(kvs):
         parts.append("\n".join(k for k in kvs if k))
 
-    source = d.get("source", {}) or {}
+    source = _as_dict(d.get("source"))
     src_kvs = [
         _kv("Competition", source.get("competitionUrl")),
         _kv("Platform", source.get("platform")),
@@ -136,26 +155,26 @@ def _render_scope(d: dict) -> str:
     if d.get("upgradeModel"):
         parts.append(f"**Upgrade Model:** {d['upgradeModel']}")
 
-    in_scope = d.get("inScope", [])
+    in_scope = _as_list(d.get("inScope"))
     if in_scope:
         parts.append(_h2(f"In-Scope Files ({len(in_scope)})"))
         parts.append(_list_items([_code(f) for f in in_scope]))
 
-    out_scope = d.get("outOfScope", [])
+    out_scope = _as_list(d.get("outOfScope"))
     if out_scope:
         parts.append(_h2(f"Out-of-Scope ({len(out_scope)})"))
         parts.append(_list_items([_code(f) for f in out_scope]))
 
-    actors = d.get("actors", [])
+    actors = [_as_dict(a) for a in _as_list(d.get("actors"))]
     if actors:
         parts.append(_h2("Actors"))
         parts.append(_table(
             ["Name", "Trust Level", "Powers"],
             [[a.get("name", ""), a.get("trustLevel", ""),
-              ", ".join(a.get("powers", []))] for a in actors],
+              ", ".join(_as_list(a.get("powers")))] for a in actors],
         ))
 
-    deps = d.get("dependencies", [])
+    deps = [_as_dict(x) for x in _as_list(d.get("dependencies"))]
     if deps:
         parts.append(_h2("Dependencies"))
         parts.append(_table(
@@ -164,7 +183,7 @@ def _render_scope(d: dict) -> str:
              for dp in deps],
         ))
 
-    prev = d.get("previousAudits", [])
+    prev = [_as_dict(x) for x in _as_list(d.get("previousAudits"))]
     if prev:
         parts.append(_h2("Previous Audits"))
         parts.append(_table(
@@ -173,7 +192,7 @@ def _render_scope(d: dict) -> str:
              for p in prev],
         ))
 
-    assumptions = d.get("assumptions", [])
+    assumptions = _as_list(d.get("assumptions"))
     if assumptions:
         parts.append(_h2("Assumptions"))
         parts.append(_list_items(assumptions))
@@ -190,7 +209,9 @@ def _render_provenance(d: dict) -> str:
     parts.append(f"**Build Reproducible:** {'Yes' if d.get('buildReproducible') else 'No'}")
 
     bytecode_match = d.get("deployedBytecodeMatch")
-    notes = d.get("notes", "")
+    # An explicit null `notes` is a legal unfilled placeholder; `"x" in None`
+    # raised and took the whole provenance page with it. (#2466)
+    notes = d.get("notes") or ""
     if bytecode_match:
         parts.append("**Deployed Bytecode Match:** Yes")
     elif "Source-only audit" in notes:
@@ -326,6 +347,18 @@ def _render_deployment_set(d: dict) -> str:
             [[_code(c.get("address", "")), c.get("kind", ""),
               c.get("chain", ""), c.get("label", ""), c.get("source", "")]
              for c in children]))
+
+    # The CREATE2 multi-chain grouping Phase 2's world model and Phase 5's
+    # two-instance harness are built on — it was produced but never rendered,
+    # so an auditor reading deployment-set.md never saw it. (#3029)
+    same = d.get("sameAddressMap", [])
+    if same:
+        parts.append(_h2(f"Same address across chains ({len(same)})"))
+        parts.append(_table(
+            ["Address", "Chains", "Kind", "Likely CREATE2"],
+            [[_code(s.get("address", "")),
+              ", ".join(s.get("chains", [])), s.get("kind", ""),
+              "Yes" if s.get("likelyCreate2") else "No"] for s in same]))
 
     unresolved = d.get("unresolved", [])
     if unresolved:
@@ -503,16 +536,29 @@ def _render_intake(d: dict) -> str:
         parts.append(_h2(f"⚠ Blocking Gaps ({len(gaps)})"))
         parts.append(_list_items(gaps))
 
-    q = d.get("questionnaire", {})
+    q = _as_dict(d.get("questionnaire"))
     if q:
         parts.append(_h2("Kickoff Questionnaire"))
-        for key in ("client", "commit", "protocolTypes", "deploymentTargets",
-                    "coreInvariants", "specAvailable", "natspecCoverage"):
-            if key in q:
-                val = q[key]
-                if isinstance(val, list):
-                    val = ", ".join(str(v) for v in val) or "—"
-                parts.append(_kv(key, val or "—") or f"**{key}:** —")
+        # The old hardcoded 7-key whitelist dropped the engagement-source
+        # provenance (`bountyCompetitionUrl` / `githubRepoUrl` / `platform`)
+        # that `build_questionnaire` deliberately seeds — the human-readable
+        # artifact is exactly where that provenance is supposed to surface.
+        # Preferred keys lead; every remaining key still renders, in insertion
+        # order, so a new questionnaire field can never be silently dropped
+        # from intake.md again. (#2983)
+        preferred = ("bountyCompetitionUrl", "githubRepoUrl", "platform",
+                     "client", "commit", "protocolTypes", "deploymentTargets",
+                     "coreInvariants", "specAvailable", "natspecCoverage")
+        for key in [k for k in preferred if k in q] + \
+                   [k for k in q if k not in preferred]:
+            val = q[key]
+            if isinstance(val, bool):
+                val = "yes" if val else "no"
+            elif isinstance(val, list):
+                val = ", ".join(str(v) for v in val) or "—"
+            elif isinstance(val, dict):
+                val = ", ".join(f"{k}={v}" for k, v in val.items()) or "—"
+            parts.append(_kv(key, val or "—") or f"**{key}:** —")
     parts.append(_notes(d))
     return "\n".join(parts)
 
@@ -522,73 +568,208 @@ def _render_intake(d: dict) -> str:
 # ---------------------------------------------------------------------------
 
 def _render_environment(d: dict) -> str:
+    """Render environment.json against the real ``models.Environment`` schema.
+
+    The previous renderer read a `compiler` object, `buildCommand`,
+    `testResults.total` and `coverage.line/branch/function` — none of which the
+    Environment artifact has — while never rendering the keys that do exist. A
+    run that found a PUSH0 risk and three zero-coverage contracts produced an
+    environment.md of blanks and zeros. (#2946, #2949)
+    """
     parts: list[str] = [_h1("Environment")]
 
-    compiler = d.get("compiler", {})
-    parts.append(f"**Compiler:** {compiler.get('name', '')} {compiler.get('version', '')}")
+    versions = [str(v) for v in _as_list(d.get("compilerVersions"))]
+    parts.append(f"**Compiler Versions:** {', '.join(versions) or '—'}")
 
-    opt = compiler.get("optimizer", {})
-    if opt.get("enabled"):
-        parts.append(f"**Optimizer:** enabled, {opt.get('runs', '')} runs")
-
+    opt = _as_dict(d.get("optimizer"))
+    parts.append(f"**Optimizer:** enabled, {opt.get('runs', 0)} runs"
+                 if opt.get("enabled") else "**Optimizer:** disabled")
+    parts.append(f"**via-IR:** {'Yes' if d.get('viaIR') else 'No'}")
     parts.append(f"**Framework:** {d.get('framework', '')}")
-    parts.append(f"**Build Command:** {_code(d.get('buildCommand', ''))}")
-    parts.append(f"**Build Success:** {'Yes' if d.get('buildSuccess') else 'No'}")
+    # "No" alone conflated "does not compile" with "never attempted"; report
+    # the tri-state when the producer set it. (#3111, #3127)
+    _status = str(d.get("buildStatus") or "")
+    if _status == "not-attempted":
+        parts.append("**Build:** not attempted (untrusted-build execution "
+                     "disabled) — this is UNKNOWN, not a failure")
+    elif _status:
+        parts.append(f"**Build:** {'succeeded' if _status == 'ok' else _status}")
+    else:
+        parts.append(
+            f"**Build Success:** {'Yes' if d.get('buildSuccess') else 'No'}")
 
-    tr = d.get("testResults", {})
+    warnings = [str(w) for w in _as_list(d.get("buildWarnings"))]
+    if warnings:
+        parts.append(_h2(f"Build Warnings ({len(warnings)})"))
+        parts.append(_list_items(warnings[:20]))
+        if len(warnings) > 20:
+            parts.append(f"\n_…and {len(warnings) - 20} more._\n")
+
+    tr = _as_dict(d.get("testResults"))
     if tr:
+        passed = tr.get("passed", 0) or 0
+        failed = tr.get("failed", 0) or 0
+        skipped = tr.get("skipped", 0) or 0
         parts.append(_h2("Test Results"))
-        parts.append(f"- **Total:** {tr.get('total', 0)}")
-        parts.append(f"- **Passed:** {tr.get('passed', 0)}")
-        parts.append(f"- **Failed:** {tr.get('failed', 0)}")
-        parts.append(f"- **Skipped:** {tr.get('skipped', 0)}")
+        parts.append(f"- **Total:** {passed + failed + skipped}")
+        parts.append(f"- **Passed:** {passed}")
+        parts.append(f"- **Failed:** {failed}")
+        parts.append(f"- **Skipped:** {skipped}")
+        for key, label in (("brokenTests", "Broken tests"),
+                           ("missingEnvVars", "Missing env vars"),
+                           ("mocksCriticalDeps", "Mocks critical deps")):
+            vals = [str(v) for v in _as_list(tr.get(key))]
+            if vals:
+                parts.append(f"- **{label} ({len(vals)}):** {', '.join(vals)}")
 
-    cov = d.get("coverage", {})
-    if cov:
+    cov = _as_dict(d.get("coverage"))
+    cov_lines = [
+        (label, [_cov_entry(v) for v in _as_list(cov.get(key))])
+        for key, label in (("zeroCoverage", "Zero coverage"),
+                           ("lowBranchCoverage", "Low branch coverage"),
+                           ("untestedPaths", "Untested paths"))
+    ]
+    if any(vals for _, vals in cov_lines):
         parts.append(_h2("Coverage"))
-        parts.append(f"- **Line:** {cov.get('line', '')}")
-        parts.append(f"- **Branch:** {cov.get('branch', '')}")
-        parts.append(f"- **Function:** {cov.get('function', '')}")
+        for label, vals in cov_lines:
+            if vals:
+                parts.append(f"- **{label} ({len(vals)}):** {', '.join(vals)}")
+
+    cc = _as_dict(d.get("chainChecks"))
+    if cc:
+        parts.append(_h2("Chain Checks"))
+        chains = [str(c) for c in _as_list(cc.get("targetChains"))]
+        parts.append(f"- **Target chains:** {', '.join(chains) or '—'}")
+        parts.append(f"- **EVM version:** {cc.get('evmVersion', '') or '—'}")
+        parts.append(f"- **PUSH0 risk:** {'Yes' if cc.get('push0Risk') else 'No'}")
+        parts.append(
+            f"- **Sequencer aware:** {'Yes' if cc.get('sequencerAware') else 'No'}")
+        for key, label in (("blockPropertyUsage", "Block-property usage"),
+                           ("hardcodedAddresses", "Hardcoded addresses"),
+                           ("gasModelRisks", "Gas-model risks")):
+            vals = [str(v) for v in _as_list(cc.get(key))]
+            if vals:
+                parts.append(f"- **{label} ({len(vals)}):** {', '.join(vals)}")
+        if cc.get("notes"):
+            parts.append(f"- **Notes:** {cc['notes']}")
 
     parts.append(_notes(d))
     return "\n".join(parts)
 
 
+def _cov_entry(value: object) -> str:
+    """One coverage entry — a bare path, or a ``CoverageBranchEntry``. (#2946)"""
+    if isinstance(value, dict):
+        contract = value.get("contract", "")
+        branch = value.get("branch", "")
+        return f"{contract} ({branch}% branch)" if branch != "" else str(contract)
+    return str(value)
+
+
 def _render_fingerprint(d: dict) -> str:
+    """Render fingerprint.json against the real ``models.Fingerprint`` schema.
+
+    Every field the previous renderer read (`protocolCategory`,
+    `scope.totalContracts/totalNsloc/complexity`, `ercs`, and six phantom
+    `testScan` keys) is absent from the model, so the p1 headline artefact
+    rendered as an empty shell — "Test Files: 0 / Invariant Tests: No" for a
+    target with 42 tests — while `upgradeModel`, `chains`, `assemblyUsed`,
+    `compositionModel`, `unusualPatterns` and the five fingerprint families
+    were never rendered at all. (#2951, #2955)
+    """
     parts: list[str] = [_h1("Fingerprint")]
 
-    parts.append(f"**Protocol Category:** {d.get('protocolCategory', '')}")
+    if d.get("protocol"):
+        parts.append(f"**Protocol:** {d['protocol']}")
+    parts.append(f"**Category:** {d.get('category', '')}")
+    parts.append(f"**Framework:** {d.get('framework', '')}")
+    chains = [str(c) for c in _as_list(d.get("chains"))]
+    if chains:
+        parts.append(f"**Chains:** {', '.join(chains)}")
+    if d.get("upgradeModel"):
+        parts.append(f"**Upgrade Model:** {d['upgradeModel']}")
+    if d.get("compositionModel"):
+        parts.append(f"**Composition Model:** {d['compositionModel']}")
+    parts.append(f"**Assembly Used:** {'Yes' if d.get('assemblyUsed') else 'No'}")
+    if d.get("specialistModule"):
+        parts.append(f"**Specialist Module:** {d['specialistModule']}")
 
-    scope = d.get("scope", {})
+    compiler = _as_dict(d.get("compiler"))
+    cvs = [str(v) for v in _as_list(compiler.get("versions"))]
+    if cvs or compiler.get("viaIR") or _as_dict(compiler.get("optimizer")):
+        opt = _as_dict(compiler.get("optimizer"))
+        parts.append(f"**Compiler:** {', '.join(cvs) or '—'}"
+                     + (f" (optimizer: {opt.get('runs', 0)} runs)"
+                        if opt.get("enabled") else "")
+                     + (" (via-IR)" if compiler.get("viaIR") else ""))
+
+    scope = _as_dict(d.get("scope"))
     if scope:
         parts.append(_h2("Scope"))
-        parts.append(f"- **Total Contracts:** {scope.get('totalContracts', 0)}")
-        parts.append(f"- **Total nSLOC:** {scope.get('totalNsloc', 0)}")
-        parts.append(f"- **Complexity:** {scope.get('complexity', '')}")
+        parts.append(f"- **Contracts:** {len(_as_list(scope.get('contracts')))}")
+        parts.append(f"- **Source Contracts:** {scope.get('sourceContracts', 0)}")
+        parts.append(f"- **Dependency Contracts:** {scope.get('dependencyContracts', 0)}")
+        parts.append(f"- **Test Contracts:** {scope.get('testContracts', 0)}")
+        parts.append(f"- **nSLOC:** {scope.get('nsloc', 0)}")
 
-    ercs = d.get("ercs", [])
+    ercs = _as_list(d.get("ercsDetected"))
     if ercs:
         parts.append(_h2("Detected ERCs"))
-        parts.append(_list_items(ercs))
+        parts.append(_list_items([str(e) for e in ercs]))
 
-    deps = d.get("dependencies", [])
+    deps = [_as_dict(x) for x in _as_list(d.get("dependencies"))]
     if deps:
         parts.append(_h2("Dependencies"))
         parts.append(_table(
             ["Name", "Type", "Bug Families"],
             [[dp.get("name", ""), dp.get("type", ""),
-              ", ".join(dp.get("bugFamilies", []))] for dp in deps],
+              ", ".join(_as_list(dp.get("bugFamilies")))] for dp in deps],
         ))
 
-    ts = d.get("testScan", {})
+    ts = _as_dict(d.get("testScan"))
     if ts:
         parts.append(_h2("Test Scan"))
-        parts.append(f"- **Framework:** {ts.get('framework', '')}")
-        parts.append(f"- **Test Files:** {ts.get('testFileCount', 0)}")
-        parts.append(f"- **Test Functions:** {ts.get('testFunctionCount', 0)}")
-        parts.append(f"- **Fuzzing:** {'Yes' if ts.get('hasFuzzing') else 'No'}")
-        parts.append(f"- **Invariant Tests:** {'Yes' if ts.get('hasInvariantTests') else 'No'}")
-        parts.append(f"- **Fork Tests:** {'Yes' if ts.get('hasForkTests') else 'No'}")
+        parts.append(f"- **Tests:** {ts.get('testCount', 0)}")
+        parts.append(f"- **Revert Tests:** {ts.get('revertTestCount', 0)}")
+        parts.append(f"- **Invariant Tests:** {ts.get('invariantTestCount', 0)}")
+        parts.append(f"- **Fork Tests:** {ts.get('forkTestCount', 0)}")
+        parts.append("- **Adversarial Tests:** "
+                     f"{'Yes' if ts.get('adversarialTestsExist') else 'No'}")
+        tcov = _as_dict(ts.get("testCoverage"))
+        if any(tcov.get(k) for k in
+               ("linePercent", "branchPercent", "functionPercent")):
+            parts.append(f"- **Coverage:** line {tcov.get('linePercent', 0)}%, "
+                         f"branch {tcov.get('branchPercent', 0)}%, "
+                         f"function {tcov.get('functionPercent', 0)}%")
+        untested = [str(u) for u in _as_list(ts.get("untestedPaths"))]
+        if untested:
+            parts.append(f"- **Untested Paths ({len(untested)}):** "
+                         f"{', '.join(untested)}")
+
+    unusual = [str(u) for u in _as_list(d.get("unusualPatterns"))]
+    if unusual:
+        parts.append(_h2(f"Unusual Patterns ({len(unusual)})"))
+        parts.append(_list_items(unusual))
+
+    families = [(key, label) for key, label in (
+        ("metadataFingerprints", "Metadata"),
+        ("selectorFingerprints", "Selector"),
+        ("abiFingerprints", "ABI"),
+        ("structuralFingerprints", "Structural"),
+        ("similarityFingerprints", "Similarity"),
+    ) if _as_list(d.get(key))]
+    if families:
+        parts.append(_h2("Bytecode Fingerprints"))
+        parts.append(_table(
+            ["Family", "Address", "Chain", "Classification", "Source"],
+            [[label, _code(_as_dict(e).get("address", "")),
+              str(_as_dict(e).get("chainId", "")),
+              _as_dict(e).get("classification", "")
+              or _as_dict(e).get("cloneOf", "")
+              or _as_dict(e).get("proxyPattern", ""),
+              _as_dict(e).get("source", "")]
+             for key, label in families for e in _as_list(d.get(key))],
+        ))
 
     ecd = d.get("ercComplianceDiff", [])
     if ecd:
@@ -615,11 +796,20 @@ def _render_actors(d: dict) -> str:
     actors = d.get("actors", [])
     if actors:
         parts.append(_h2(f"Actors ({len(actors)})"))
+        # `models.Actor` carries the privileged capabilities in `powers`, plus
+        # the timelock/instant fields — the old Functions/Modifiers columns read
+        # keys the model never emits, so every actor rendered with two blank
+        # columns and the whole privileged-capability surface was absent from
+        # the report. The legacy keys are still shown when a producer supplies
+        # them. (#2957)
         parts.append(_table(
-            ["Name", "Trust Level", "Functions", "Modifiers"],
-            [[a.get("name", ""), a.get("trustLevel", ""),
-              ", ".join(a.get("functions", [])),
-              ", ".join(a.get("modifiers", []))] for a in actors],
+            ["Name", "Trust Level", "Type", "Timelocked", "Powers"],
+            [[a.get("name", ""), a.get("trustLevel", ""), a.get("type", ""),
+              "yes" if a.get("timelocked") else "no",
+              ", ".join(
+                  a.get("powers")
+                  or (a.get("functions") or []) + (a.get("modifiers") or []))]
+             for a in actors],
         ))
 
     parts.append(_notes(d))
@@ -627,35 +817,156 @@ def _render_actors(d: dict) -> str:
 
 
 def _render_value_flow(d: dict) -> str:
+    """Render value-flow.json against the real ``models.ValueFlow`` schema.
+
+    The previous renderer read `custody`, `mevExposure.sandwich/frontrun/
+    backrun/jit` and `tokenSurface.nativeETH/erc721s/erc1155s` — the producer
+    emits `valueCustody`, `mevExposure.*Targets` (no `jit` at all) and
+    `nativeEth`/`erc721`/`erc1155`. A router with three detected sandwich
+    targets rendered "**Sandwich:** No": the inverse of the scan's verdict, in
+    a client-facing deliverable. `roundingStrategy`, `oracleRisks`,
+    `economicParams`, `permit2Usage` and `signatureSemantics` were never
+    rendered at all. (#2959, #2962)
+    """
     parts: list[str] = [_h1("Value Flow")]
 
-    tokens = d.get("tokenSurface", {})
+    custody = _as_dict(d.get("valueCustody"))
+    if any(_as_list(custody.get(k))
+           for k in ("direct", "external", "accountingOnly")):
+        parts.append(_h2("Value Custody"))
+        for key, label in (("direct", "Direct"), ("external", "External"),
+                           ("accountingOnly", "Accounting-only")):
+            vals = [str(v) for v in _as_list(custody.get(key))]
+            if vals:
+                parts.append(f"- **{label} ({len(vals)}):** {', '.join(vals)}")
+
+    if d.get("accountingModel"):
+        parts.append(f"**Accounting Model:** {d['accountingModel']}")
+    fees = [str(f) for f in _as_list(d.get("feeExtractionPoints"))]
+    if fees:
+        parts.append(_h2(f"Fee Extraction Points ({len(fees)})"))
+        parts.append(_list_items(fees))
+
+    tokens = _as_dict(d.get("tokenSurface"))
     if tokens:
         parts.append(_h2("Token Surface"))
-        for k in ("nativeETH", "erc20s", "erc721s", "erc1155s"):
-            v = tokens.get(k)
-            if v:
-                parts.append(f"- **{k}:** {v}")
+        erc20s = [str(t) for t in _as_list(tokens.get("erc20s"))]
+        if erc20s:
+            parts.append(f"- **ERC-20s ({len(erc20s)}):** {', '.join(erc20s)}")
+        flags = [label for key, label in (
+            ("nativeEth", "native ETH"), ("erc721", "ERC-721"),
+            ("erc1155", "ERC-1155"), ("erc4626", "ERC-4626"),
+            ("feeOnTransfer", "fee-on-transfer"), ("rebasing", "rebasing"),
+        ) if tokens.get(key)]
+        if flags:
+            parts.append(f"- **Surfaces:** {', '.join(flags)}")
+        if tokens.get("approvalPattern"):
+            parts.append(f"- **Approval pattern:** {tokens['approvalPattern']}")
+        for key, label in (
+            ("callbackTriggers", "Callback triggers"),
+            ("pausableRisks", "Pausable risks"),
+            ("blocklistRisks", "Blocklist risks"),
+            ("upgradeableTokenRisks", "Upgradeable-token risks"),
+            ("multiEntryPointRisks", "Multi-entry-point risks"),
+            ("flashMintRisks", "Flash-mint risks"),
+            ("forceSentEthRisks", "Force-sent ETH risks"),
+        ):
+            vals = [str(v) for v in _as_list(tokens.get(key))]
+            if vals:
+                parts.append(f"- **{label} ({len(vals)}):** {', '.join(vals)}")
         if tokens.get("hasReceive") or tokens.get("hasFallback"):
             parts.append(
                 f"- **ETH entry points:** receive={tokens.get('hasReceive', False)} "
                 f"fallback={tokens.get('hasFallback', False)}")
-        for risk in tokens.get("forceSentEthRisks", []):
-            parts.append(f"- **Force-sent ETH:** {risk}")
 
-    custody = d.get("custody", {})
-    if custody:
-        parts.append(_h2("Custody"))
-        parts.append(f"- **Holds Funds:** {'Yes' if custody.get('holdsFunds') else 'No'}")
-        parts.append(f"- **Escrow Pattern:** {custody.get('escrowPattern', '')}")
-
-    mev = d.get("mevExposure", {})
+    mev = _as_dict(d.get("mevExposure"))
     if mev:
         parts.append(_h2("MEV Exposure"))
-        parts.append(f"- **Sandwich:** {'Yes' if mev.get('sandwich') else 'No'}")
-        parts.append(f"- **Frontrun:** {'Yes' if mev.get('frontrun') else 'No'}")
-        parts.append(f"- **Backrun:** {'Yes' if mev.get('backrun') else 'No'}")
-        parts.append(f"- **JIT:** {'Yes' if mev.get('jit') else 'No'}")
+        for key, label in (("sandwichTargets", "Sandwich"),
+                           ("frontrunTargets", "Frontrun"),
+                           ("backrunTargets", "Backrun"),
+                           ("uselessDeadlines", "Useless deadlines"),
+                           ("blockStuffingRisks", "Block-stuffing risks")):
+            vals = [str(v) for v in _as_list(mev.get(key))]
+            parts.append(f"- **{label} ({len(vals)}):** {', '.join(vals) or 'none'}")
+        if mev.get("sequencerRisk"):
+            parts.append(f"- **Sequencer risk:** {mev['sequencerRisk']}")
+        slippage = [str(v) for v in _as_list(mev.get("slippageProtection"))]
+        if slippage:
+            parts.append(f"- **Slippage protection:** {', '.join(slippage)}")
+
+    rounding = _as_dict(d.get("roundingStrategy"))
+    if rounding:
+        parts.append(_h2("Rounding"))
+        parts.append(f"- **Direction:** {rounding.get('direction', '') or '—'}")
+        parts.append(f"- **Consistent:** {'Yes' if rounding.get('consistent') else 'No'}")
+        for key, label in (("sensitivePaths", "Sensitive paths"),
+                           ("unsafeCasts", "Unsafe casts"),
+                           ("phantomOverflowSites", "Phantom-overflow sites"),
+                           ("divisionZeroRisks", "Division-by-zero risks")):
+            vals = [str(v) for v in _as_list(rounding.get(key))]
+            if vals:
+                parts.append(f"- **{label} ({len(vals)}):** {', '.join(vals)}")
+
+    econ = _as_dict(d.get("economicParams"))
+    econ_rows = [(label, [str(v) for v in _as_list(econ.get(key))])
+                 for key, label in (("feeRates", "Fee rates"),
+                                    ("thresholds", "Thresholds"),
+                                    ("caps", "Caps"),
+                                    ("hardcodedConstants", "Hardcoded constants"),
+                                    ("magicNumbers", "Magic numbers"))]
+    if any(vals for _, vals in econ_rows):
+        parts.append(_h2("Economic Parameters"))
+        for label, vals in econ_rows:
+            if vals:
+                parts.append(f"- **{label} ({len(vals)}):** {', '.join(vals)}")
+
+    oracle = _as_dict(d.get("oracleRisks"))
+    oracle_rows = [(label, [str(v) for v in _as_list(oracle.get(key))])
+                   for key, label in (
+                       ("multiOracleNoDeviation", "Multi-oracle, no deviation check"),
+                       ("decimalMismatches", "Decimal mismatches"),
+                       ("twapShortWindows", "Short TWAP windows"),
+                       ("roundCompletenessGaps", "Round-completeness gaps"),
+                       ("timeStalenessGaps", "Staleness gaps"),
+                       ("unvalidatedZeroPrice", "Unvalidated zero price"),
+                       ("l2GracePeriodMissing", "Missing L2 grace period"))]
+    if any(vals for _, vals in oracle_rows) or oracle.get("hasOracleFallback"):
+        parts.append(_h2("Oracle Risks"))
+        parts.append("- **Fallback oracle:** "
+                     f"{'Yes' if oracle.get('hasOracleFallback') else 'No'}")
+        for label, vals in oracle_rows:
+            if vals:
+                parts.append(f"- **{label} ({len(vals)}):** {', '.join(vals)}")
+
+    p2 = [_as_dict(x) for x in _as_list(d.get("permit2Usage"))]
+    if p2:
+        parts.append(_h2(f"Permit2 Usage ({len(p2)})"))
+        parts.append(_table(
+            ["File", "Line", "Kind", "Token", "Spender", "Amount",
+             "Expiration", "Risk", "Note"],
+            [[e.get("file", ""), str(e.get("line", "")), e.get("kind", ""),
+              e.get("token", ""), e.get("spender", ""), e.get("amount", ""),
+              str(e.get("expiration", "")), e.get("risk", ""), e.get("note", "")]
+             for e in p2],
+        ))
+
+    sig = _as_dict(d.get("signatureSemantics"))
+    sig_rows = [[label, _as_dict(e).get("file", ""),
+                 str(_as_dict(e).get("line", "")),
+                 _as_dict(e).get("pattern", ""), _as_dict(e).get("risk", ""),
+                 _as_dict(e).get("note", "")]
+                for key, label in (("ecrecoverSites", "ecrecover"),
+                                   ("erc1271Sites", "ERC-1271"),
+                                   ("permitSites", "permit"),
+                                   ("malleabilityRisks", "malleability"),
+                                   ("domainSeparatorIssues", "domain separator"),
+                                   ("replayRisks", "replay"))
+                for e in _as_list(sig.get(key))]
+    if sig_rows:
+        parts.append(_h2(f"Signature Semantics ({len(sig_rows)})"))
+        parts.append(_table(
+            ["Category", "File", "Line", "Pattern", "Risk", "Note"], sig_rows))
 
     rva = d.get("returnValueAssumptions", [])
     if rva:
@@ -709,16 +1020,61 @@ def _render_value_flow(d: dict) -> str:
 
 
 def _render_attack_surface(d: dict) -> str:
+    """Render attack-surface.json against the real ``models.AttackSurface``.
+
+    The ranked review targets live under `attackSurface` as
+    ``{target, priority, rationale}``; the renderer read `d["entries"]` with
+    file/function/category/riskLevel columns, so the prioritised list an
+    auditor is meant to read first never appeared — and there was no branch at
+    all for asyncBoundaries / lifecycle / timingDeps / invariants /
+    errorHandling / encodingRisks / gaps / questionsAnswered, i.e. 8 of the 9
+    answer fields the phase produces. (#2965, #2969)
+    """
     parts: list[str] = [_h1("Attack Surface")]
 
-    entries = d.get("entries", [])
+    answered = d.get("questionsAnswered")
+    if answered:
+        parts.append(f"**Questions answered:** {answered}")
+
+    entries = [_as_dict(e) for e in _as_list(d.get("attackSurface"))]
     if entries:
-        parts.append(_h2(f"Entries ({len(entries)})"))
+        parts.append(_h2(f"Prioritised Surface ({len(entries)})"))
         parts.append(_table(
-            ["File", "Function", "Category", "Risk Level"],
-            [[e.get("file", ""), e.get("function", ""),
-              e.get("category", ""), e.get("riskLevel", "")] for e in entries],
+            ["Target", "Priority", "Rationale"],
+            [[_code(e.get("target", "")), e.get("priority", ""),
+              e.get("rationale", "")] for e in entries],
         ))
+
+    # Q5 / Q13 / Q14 / Q17 / Q18 — pattern-plus-files answer blocks, which
+    # p2/p3/p4 consumers read but the renderer dropped entirely. (#2965)
+    for key, label in (("asyncBoundaries", "Async Boundaries"),
+                       ("timingDeps", "Timing Dependencies"),
+                       ("errorHandling", "Error Handling"),
+                       ("encodingRisks", "Encoding Risks")):
+        items = [_as_dict(x) for x in _as_list(d.get(key))]
+        if items:
+            parts.append(_h2(f"{label} ({len(items)})"))
+            parts.append(_table(
+                ["Pattern", "Files"],
+                [[i.get("pattern", ""), ", ".join(_as_list(i.get("files")))]
+                 for i in items],
+            ))
+
+    lifecycle = [_as_dict(x) for x in _as_list(d.get("lifecycle"))]
+    if lifecycle:
+        parts.append(_h2(f"Lifecycle States ({len(lifecycle)})"))
+        parts.append(_table(
+            ["State", "Entry", "Exit", "Files"],
+            [[ls.get("state", ""),
+              ", ".join(_as_list(ls.get("entryFunctions"))),
+              ", ".join(_as_list(ls.get("exitFunctions"))),
+              ", ".join(_as_list(ls.get("files")))] for ls in lifecycle],
+        ))
+
+    invariants = [str(i) for i in _as_list(d.get("invariants"))]
+    if invariants:
+        parts.append(_h2(f"Invariants ({len(invariants)})"))
+        parts.append(_list_items(invariants))
 
     tc = d.get("testCoverage", {})
     if tc:
@@ -749,6 +1105,11 @@ def _render_attack_surface(d: dict) -> str:
               ld.get("impact", "")] for ld in liveness],
         ))
 
+    gaps = [str(g) for g in _as_list(d.get("gaps"))]
+    if gaps:
+        parts.append(_h2(f"Gaps ({len(gaps)})"))
+        parts.append(_list_items(gaps))
+
     parts.append(_notes(d))
     return "\n".join(parts)
 
@@ -777,6 +1138,50 @@ def _render_recon(d: dict) -> str:
               e.get("category", ""), e.get("relevance", "")] for e in exploits],
         ))
 
+    # `run_doc_recon` scans TODO/FIXME/HACK markers even when the target has no
+    # `.git` directory (#953 — "a source snapshot must still surface
+    # developer-flagged concerns") and records the README/whitepaper/frontend
+    # paths it read, but the renderer emitted only previousAudits,
+    # relatedExploits and activeBountyProgram. Every developer-flagged concern
+    # and every spec-drift item the producer went out of its way to collect was
+    # dropped from the human-readable deliverable. (#3225)
+    git = _as_dict(d.get("gitHistory"))
+    recent = [str(c) for c in _as_list(git.get("recentChanges"))]
+    todos = [str(t) for t in _as_list(git.get("todoFixmeHack"))]
+    if recent or todos or git.get("contributorCount"):
+        parts.append(_h2("Git History"))
+        parts.append(f"**Contributors:** {git.get('contributorCount', 0)}")
+        if recent:
+            parts.append(_h3(f"Recent Changes ({len(recent)})"))
+            parts.append(_list_items(recent))
+        if todos:
+            parts.append(_h3(f"TODO / FIXME / HACK ({len(todos)})"))
+            parts.append(_list_items(todos))
+
+    drift = [_as_dict(s) for s in _as_list(d.get("specDrift"))]
+    if drift:
+        parts.append(_h2(f"Spec Drift ({len(drift)})"))
+        parts.append(_table(
+            ["Doc Source", "Claim", "Actual", "Severity", "Location"],
+            [[s.get("docSource", ""), s.get("claim", ""), s.get("actual", ""),
+              s.get("severity", ""), s.get("location", "")] for s in drift],
+        ))
+
+    srcs = _as_dict(d.get("specDriftSources"))
+    src_rows = [[label, _code(str(srcs.get(key, "")))] for key, label in (
+        ("readme", "README"), ("whitepaper", "Whitepaper"),
+        ("frontend", "Frontend"), ("testAssumptions", "Test assumptions"),
+        ("deployedConfig", "Deployed config"),
+    ) if srcs.get(key)]
+    mismatches = [str(m) for m in _as_list(srcs.get("mismatches"))]
+    if src_rows or mismatches:
+        parts.append(_h2("Spec-Drift Sources"))
+        if src_rows:
+            parts.append(_table(["Source", "Path"], src_rows))
+        if mismatches:
+            parts.append(_h3(f"Mismatches ({len(mismatches)})"))
+            parts.append(_list_items(mismatches))
+
     parts.append(f"\n**Active Bounty Program:** {'Yes' if d.get('activeBountyProgram') else 'No'}")
     parts.append(_notes(d))
     return "\n".join(parts)
@@ -803,6 +1208,10 @@ def _render_visualizations(d: dict) -> str:
     for section, label in [
         ("storageMaps", "Storage Maps"),
         ("cfgs", "CFGs"),
+        # `viz_arch_extraction` produces DFGs and `graph_analysis` consumes
+        # them, but the section was never rendered. `DfgEntry` shares the
+        # tool/address/format/path shape this loop already handles. (#2814)
+        ("dfgs", "DFGs"),
         ("decompilations", "Decompilations"),
     ]:
         items = d.get(section, [])
@@ -834,10 +1243,14 @@ def _render_graph_analysis(d: dict) -> str:
 
     if cg.get("sinks"):
         parts.append(_h2("Sinks"))
+        # `CallGraphSink` is {function, contract} and no producer anywhere
+        # emits a `sinkType`, so the old third column rendered empty on every
+        # row — a permanently blank "Type" reads as "the type is unknown for
+        # this sink" rather than "this artefact has no such field". (#3228)
         parts.append(_table(
-            ["Function", "Contract", "Type"],
-            [[s.get("function", ""), s.get("contract", ""),
-              s.get("sinkType", "")] for s in cg["sinks"]],
+            ["Function", "Contract"],
+            [[s.get("function", ""), s.get("contract", "")]
+             for s in cg["sinks"]],
         ))
 
     if cg.get("cycles"):
@@ -874,22 +1287,32 @@ def _render_graph_analysis(d: dict) -> str:
         deep = [o for o in inh["overrideDepth"] if o.get("depth", 0) > 2]
         if deep:
             parts.append(_h2("Deep Override Chains"))
+            # `OverrideDepthEntry` is {function, contracts, depth} — the old
+            # `contract`/`chain` reads never matched, so every row rendered
+            # blank. The legacy names are still accepted. (#2865)
             parts.append(_table(
-                ["Contract", "Depth", "Chain"],
-                [[o.get("contract", ""), o.get("depth", 0),
-                  " \u2192 ".join(o.get("chain", []))]
+                ["Function", "Depth", "Override chain"],
+                [[o.get("function", "") or o.get("contract", ""), o.get("depth", 0),
+                  " \u2192 ".join(o.get("contracts") or o.get("chain") or [])]
                  for o in deep],
             ))
 
     seq = d.get("sequenceDiagrams", {})
     if seq.get("callbackPatterns"):
         parts.append(_h2("Callback Patterns"))
+        # `CallbackPattern` is {source, reEntrantParticipant, callChain} — the
+        # old caller/callee reads never matched. (#2865)
         for cb in seq["callbackPatterns"]:
-            parts.append(
-                f"- **{cb.get('caller', '')}** \u2192 "
-                f"{cb.get('callee', '')} \u2192 callback "
-                f"(depth: {cb.get('depth', 0)})"
+            chain = cb.get("callChain") or []
+            tail = (
+                " \u2192 ".join(chain) if chain
+                else f"depth: {cb.get('depth', 0)}"
             )
+            source = cb.get("source", "") or cb.get("caller", "")
+            participant = (
+                cb.get("reEntrantParticipant", "") or cb.get("callee", ""))
+            parts.append(
+                f"- **{source}** \u2192 {participant} \u2192 callback ({tail})")
 
     cfgs = d.get("cfgFacts", [])
     if cfgs:
@@ -946,6 +1369,50 @@ def _render_graph_analysis(d: dict) -> str:
               "Yes" if h.get("valueAtRisk") else "No",
               h.get("risk", ""), h.get("note", "")] for h in hooks],
         ))
+
+    parts.append(_notes(d))
+    return "\n".join(parts)
+
+
+def _render_zk_provenance(d: dict) -> str:
+    """Render zk-provenance.json — the verifier-key / trusted-setup verdict.
+
+    zk-provenance.json was a declared p1 artefact with no `_RENDERERS` entry,
+    so `render()` returned "" and `_emit` silently wrote no sibling .md: the
+    vkMatch verdict — the whole point of the check — was readable only as raw
+    JSON, against the documented ".json (+ rendered .md)" contract. (#3230)
+
+    `vkMatch`/`ceremonyVerified` carry a bool once proven and the string
+    "unknown" otherwise, so an unproven verdict is rendered as "Unknown" and
+    never collapsed to "No" — a mismatch that was merely never checked must
+    not read as a mismatch that was checked and refuted. (#1621)
+    """
+    def _tri(value: object) -> str:
+        if value is True:
+            return "Yes"
+        if value is False:
+            return "No"
+        return "Unknown"
+
+    parts: list[str] = [_h1("ZK Verifier-Key Provenance")]
+
+    if d.get("degraded"):
+        # "Empty ≠ clean": when the circom/snarkjs toolchain or the circuit
+        # sources are absent the harness cannot rebuild and diff the key, and
+        # that must not read as a key that matches.
+        parts.append("> ⚠ **Degraded run** — the circuit could not be rebuilt "
+                     "and diffed against the deployed verifier; an unknown "
+                     "verdict is not evidence of a matching verifying key.\n")
+
+    parts.append(_table(
+        ["Check", "Value"],
+        [["VK match", _tri(d.get("vkMatch"))],
+         ["Ceremony verified", _tri(d.get("ceremonyVerified"))],
+         ["Circuit hash", _code(str(d.get("circuitHash", "unknown")))],
+         ["Regenerated VK hash",
+          _code(str(d.get("regeneratedVkHash", "unknown")))],
+         ["Deployed VK hash", _code(str(d.get("deployedVkHash", "unknown")))]],
+    ))
 
     parts.append(_notes(d))
     return "\n".join(parts)
@@ -1183,11 +1650,17 @@ def _render_vm_semantic_diff(d: dict) -> str:
 
     harnesses = d.get("suggestedHarnesses", [])
     if harnesses:
+        # `SuggestedHarness` carries mismatchId/description/testStrategy — it
+        # has no `title` and no `category`, so the old headers read two keys
+        # that never exist and every row rendered as `| HARNESS-… |  |  |`.
+        # The one column an auditor needs (what to actually test) was the one
+        # dropped. (#2535)
         parts.append(_h2(f"Suggested Harnesses ({len(harnesses)})"))
         parts.append(_table(
-            ["ID", "Title", "Category"],
-            [[h.get("id", ""), h.get("title", ""),
-              h.get("category", "")] for h in harnesses],
+            ["ID", "Mismatch", "Description", "Test strategy"],
+            [[h.get("id") or "", h.get("mismatchId") or "",
+              h.get("description") or "",
+              h.get("testStrategy") or ""] for h in harnesses],
         ))
 
     parts.append(_notes(d))
@@ -1480,15 +1953,30 @@ def _render_state_machine_analysis(d: dict) -> str:
 def _render_static_analysis(d: dict) -> str:
     parts: list[str] = [_h1("Static Analysis")]
 
-    runs = d.get("runs", [])
-    total_findings = sum(len(r.get("findings", [])) for r in runs)
+    # `_as_list`/`_as_dict` throughout: a `null` list field is a field left
+    # unset per `validate._compatible`, and the renderer used to raise a
+    # TypeError on one. (#2688)
+    runs = [_as_dict(r) for r in _as_list(d.get("runs"))]
+    total_findings = sum(len(_as_list(r.get("findings"))) for r in runs)
+    if d.get("degraded"):
+        # "Empty ≠ clean": a run where every analyzer crashed used to render
+        # byte-identically to a clean run. (#2690)
+        parts.append("> ⚠ **Degraded run** — the results below are incomplete; "
+                     "an empty section is not evidence of a clean result.\n")
     parts.append(f"**Tools Run:** {len(runs)}  ")
     parts.append(f"**Total Findings:** {total_findings}")
 
     for run in runs:
         tool = run.get("tool", "unknown")
-        findings = run.get("findings", [])
-        parts.append(_h2(f"{tool} ({len(findings)} findings)"))
+        findings = [_as_dict(f) for f in _as_list(run.get("findings"))]
+        status = run.get("status", "")
+        suffix = ""
+        if status and status != "ok":
+            rc = run.get("returnCode")
+            suffix = f" — {status.upper()}" + (f" (exit {rc})" if rc is not None else "")
+        parts.append(_h2(f"{tool} ({len(findings)} findings){suffix}"))
+        if run.get("error"):
+            parts.append(f"> {run['error']}\n")
         if findings:
             parts.append(_table(
                 ["Severity", "Detector", "File", "Line", "Description"],
@@ -1498,14 +1986,14 @@ def _render_static_analysis(d: dict) -> str:
             ))
 
     # ── Reentrancy Lock Scope ───────────────────────────────────────
-    rls = d.get("reentrancyLockScope", {})
+    rls = _as_dict(d.get("reentrancyLockScope"))
     if rls and (rls.get("lockType") or rls.get("guarded") or rls.get("unguarded")):
         parts.append(_h2("Reentrancy Lock Scope"))
         parts.append(f"**Lock Type:** {rls.get('lockType', 'N/A')}  ")
         parts.append(f"**Lock Scope:** {rls.get('lockScope', 'N/A')}")
 
-        guarded = rls.get("guarded", [])
-        unguarded = rls.get("unguarded", [])
+        guarded = _as_list(rls.get("guarded"))
+        unguarded = _as_list(rls.get("unguarded"))
         if guarded or unguarded:
             parts.append(_h3("Function Coverage"))
             rows = []
@@ -1515,19 +2003,19 @@ def _render_static_analysis(d: dict) -> str:
                 rows.append([_code(fn), "**UNGUARDED**"])
             parts.append(_table(["Function", "Status"], rows))
 
-        conflicts = rls.get("sharedStateConflicts", [])
+        conflicts = [_as_dict(c) for c in _as_list(rls.get("sharedStateConflicts"))]
         if conflicts:
             parts.append(_h3("Shared State Conflicts"))
             parts.append(_table(
                 ["Slot", "Guarded Writers", "Unguarded Writers", "Risk", "Note"],
                 [[c.get("slot", ""),
-                  ", ".join(c.get("guardedWriters", [])),
-                  ", ".join(c.get("unguardedWriters", [])),
+                  ", ".join(_as_list(c.get("guardedWriters"))),
+                  ", ".join(_as_list(c.get("unguardedWriters"))),
                   c.get("risk", ""),
                   c.get("note", "")] for c in conflicts],
             ))
 
-        gaps = rls.get("crossContractGaps", [])
+        gaps = [_as_dict(g) for g in _as_list(rls.get("crossContractGaps"))]
         if gaps:
             parts.append(_h3("Cross-Contract Gaps"))
             parts.append(_table(
@@ -1540,7 +2028,7 @@ def _render_static_analysis(d: dict) -> str:
                   g.get("note", "")] for g in gaps],
             ))
 
-        vulns = rls.get("lockVulnerabilities", [])
+        vulns = [_as_dict(v) for v in _as_list(rls.get("lockVulnerabilities"))]
         if vulns:
             parts.append(_h3("Lock Vulnerabilities"))
             parts.append(_table(
@@ -1559,10 +2047,18 @@ def _render_static_analysis(d: dict) -> str:
 def _render_triage(d: dict) -> str:
     parts: list[str] = [_h1("Triage")]
 
-    confirmed = d.get("confirmedLeads", [])
-    suspicious = d.get("suspicious", [])
-    dismissed = d.get("dismissed", [])
-    extra = d.get("extraReviewTargets", [])
+    # Null-tolerant reads (#2688) plus the degradation banner (#2690): a triage
+    # over a static-analysis run where every analyzer crashed used to render
+    # identically to a triage that genuinely found nothing.
+    confirmed = [_as_dict(x) for x in _as_list(d.get("confirmedLeads"))]
+    suspicious = [_as_dict(x) for x in _as_list(d.get("suspicious"))]
+    dismissed = [_as_dict(x) for x in _as_list(d.get("dismissed"))]
+    extra = [_as_dict(x) for x in _as_list(d.get("extraReviewTargets"))]
+
+    if d.get("degraded"):
+        parts.append("> ⚠ **Degraded run** — the upstream analysis was "
+                     "incomplete; an empty queue is not evidence of a clean "
+                     "result.\n")
 
     parts.append(f"**Confirmed:** {len(confirmed)} | "
                  f"**Suspicious:** {len(suspicious)} | "
@@ -1734,6 +2230,18 @@ def _render_coverage_dashboard(d: dict) -> str:
 # Phase 4
 # ---------------------------------------------------------------------------
 
+def _lead_priority(entry: dict) -> float:
+    """Numeric sort key for a synthesis lead's ``finalPriority``.
+
+    A null or non-numeric priority sorts last rather than raising mid-render —
+    ordering the work queue must never be able to kill the whole page. (#2465)
+    """
+    try:
+        return float(entry.get("finalPriority") or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def _render_review_prep(d: dict) -> str:
     parts: list[str] = [_h1("Review Prep")]
 
@@ -1769,11 +2277,19 @@ def _render_review_prep(d: dict) -> str:
 
     upgrades = d.get("upgradeChecks", [])
     if upgrades:
-        parts.append(_h2(f"Upgrade Checks ({len(upgrades)})"))
+        skipped = sum(1 for u in upgrades if u.get("skippedReason"))
+        heading = f"Upgrade Checks ({len(upgrades)})"
+        if skipped:
+            heading += f" — {skipped} skipped, NOT validated"
+        parts.append(_h2(heading))
         parts.append(_table(
-            ["Tool", "Passed", "Findings"],
-            [[u.get("tool", ""), "Yes" if u.get("passed") else "No",
-              "; ".join(u.get("findings", []))] for u in upgrades],
+            ["Tool", "Result", "Findings"],
+            # A check that never ran shows "skipped", not a pass/fail cell: an
+            # unvalidated upgradeable target used to render as green rows. (#2354)
+            [[u.get("tool", ""),
+              "skipped" if u.get("skippedReason") else ("Yes" if u.get("passed") else "No"),
+              u.get("skippedReason") or "; ".join(u.get("findings", []))]
+             for u in upgrades],
         ))
 
     gas = d.get("gasPatterns", [])
@@ -1784,6 +2300,46 @@ def _render_review_prep(d: dict) -> str:
             [[_code(g.get("file", "")), str(g.get("line", "")),
               g.get("pattern", "")] for g in gas],
         ))
+
+    # The 4A.6 synthesis bridge's risk-ordered entry-point work queue reached no
+    # human reader: review-prep.md stopped at gas patterns while `synthesisLeads`
+    # sat in the JSON, consumed only programmatically by the proposal builder. An
+    # auditor reading the .md got no work queue at all. (#2465)
+    leads = [le for le in _as_list(d.get("synthesisLeads")) if isinstance(le, dict)]
+    if leads:
+        ranked = sorted(leads, key=_lead_priority, reverse=True)
+        parts.append(_h2(f"Synthesis Leads ({len(ranked)})"))
+        parts.append(_table(
+            ["Entry Point", "Priority", "Risk Cluster", "Fork-Changed", "Boost Reasons"],
+            # Capped at the top 50 — the queue is worked top-down, and the tail
+            # stays available in review-prep.json.
+            [[_code(le.get("entryPoint", "")), str(le.get("finalPriority", "")),
+              le.get("riskCluster", ""),
+              "Yes" if le.get("forkChanged") else "",
+              ", ".join(str(b) for b in _as_list(le.get("boostReasons")))]
+             for le in ranked[:50]],
+        ))
+
+    # The p2→p4 lane routing, with the why-provenance that is the whole point of
+    # expressing it as rules: a reviewer sees which lanes the target selected and
+    # the signals behind each. A routing that did not run says so rather than
+    # rendering an empty lane list, which would read as "no lane applies". (#2415)
+    routing = d.get("laneRouting")
+    if isinstance(routing, dict) and (routing.get("lanes") or routing.get("skippedReason")):
+        parts.append(_h2("Review Lanes"))
+        if routing.get("skippedReason"):
+            parts.append(f"\n_Not routed: {routing['skippedReason']}_")
+        else:
+            lanes = [le for le in _as_list(routing.get("lanes")) if isinstance(le, dict)]
+            parts.append(_table(
+                ["Lane", "Because"],
+                [[_code(le.get("lane", "")),
+                  ", ".join(str(b) for b in _as_list(le.get("because")))]
+                 for le in lanes],
+            ))
+            signals = [str(s) for s in _as_list(routing.get("signals"))]
+            if signals:
+                parts.append("\n**Signals:** " + ", ".join(_code(s) for s in signals))
 
     parts.append(_notes(d))
     return "\n".join(parts)
@@ -1825,18 +2381,134 @@ def _render_review_workspace(d: dict) -> str:
              for m in mev],
         ))
 
-    gaps = d.get("coverageGaps", {})
+    gaps = _as_dict(d.get("coverageGaps"))
     if gaps:
-        parts.append(_h2("Coverage Gaps"))
+        # `synthesisBlindSpots` is the sixth `CoverageGapAgg` key and was missing
+        # from this tuple, so the risk clusters 4A.6 flagged as never reached by
+        # any lane rendered nowhere — the one gap class an auditor most needs to
+        # see. An all-empty aggregate now says "_None._" instead of leaving a bare
+        # heading that reads as a truncated document. (#2413)
+        gap_parts: list[str] = []
         for key in ("untestedRiskClusters", "untracedTransferSites",
                      "zeroCoverageFunctions", "unresolvedSuspicious",
-                     "unguardedStateWriters"):
-            items = gaps.get(key, [])
+                     "unguardedStateWriters", "synthesisBlindSpots"):
+            items = _as_list(gaps.get(key))
             if items:
-                parts.append(f"\n**{key}:** {len(items)}")
-                parts.append(_list_items(items[:10]))
+                gap_parts.append(f"\n**{key}:** {len(items)}")
+                gap_parts.append(_list_items([str(i) for i in items[:10]]))
+        parts.append(_h2("Coverage Gaps"))
+        parts.extend(gap_parts or ["_None._\n"])
+
+    # 4B produces fuzz scaffolds, the per-contract attack checklist, the off-chain
+    # actor inventory and an entire embedded cross-contract accounting report —
+    # all four were dropped by this renderer, so a fully populated workspace
+    # rendered as a title plus an empty Coverage Gaps heading. (#2413)
+    scaffolds = _as_list(d.get("fuzzScaffolds"))
+    if scaffolds:
+        parts.append(_h2(f"Fuzz Scaffolds ({len(scaffolds)})"))
+        parts.append(_table(
+            ["Contract", "Tool", "Scaffold", "Invariants Covered"],
+            [[s.get("contract", ""), s.get("tool", ""),
+              _code(s.get("scaffoldPath", "")),
+              ", ".join(str(i) for i in _as_list(s.get("invariantsCovered")))]
+             for s in scaffolds],
+        ))
+
+    checklist = _as_list(d.get("attackChecklist"))
+    if checklist:
+        # Relevant cells first: they are the ones that become review work.
+        relevant = [c for c in checklist if c.get("relevant")]
+        parts.append(
+            _h2(f"Attack Checklist ({len(relevant)}/{len(checklist)} relevant)")
+        )
+        parts.append(_table(
+            ["Contract", "Objective", "Label", "Relevant", "Notes"],
+            [[c.get("contract", ""), str(c.get("objective", "")),
+              c.get("objectiveLabel", ""),
+              "Yes" if c.get("relevant") else "No", c.get("notes", "")]
+             for c in checklist],
+        ))
+
+    actors = _as_list(d.get("offChainActors"))
+    if actors:
+        parts.append(_h2(f"Off-Chain Actors ({len(actors)})"))
+        parts.append(_table(
+            ["Role", "File", "Line", "Pattern", "Trust Assumption"],
+            [[a.get("role", ""), _code(a.get("file", "")),
+              str(a.get("line", "")), a.get("pattern", ""),
+              a.get("trustAssumption", "")] for a in actors],
+        ))
+
+    parts.append(_render_cross_contract_accounting(_as_dict(
+        d.get("crossContractAccounting"))))
 
     parts.append(_notes(d))
+    return "\n".join(parts)
+
+
+def _render_cross_contract_accounting(x: dict) -> str:
+    """The `CrossContractAccountingReport` embedded in review-workspace.json.
+
+    A whole sub-report — value flows, cross-contract invariant links, callback
+    hazards and the three propagation-risk lists — previously had no rendered
+    representation at all. (#2413)
+    """
+    flows = _as_list(x.get("flows"))
+    links = _as_list(x.get("invariantLinks"))
+    hazards = _as_list(x.get("callbackHazards"))
+    fee = [str(r) for r in _as_list(x.get("feePropagationRisks"))]
+    rounding = [str(r) for r in _as_list(x.get("roundingPropagationRisks"))]
+    xchain = [str(r) for r in _as_list(x.get("crossChainMessageRisks"))]
+    if not any((flows, links, hazards, fee, rounding, xchain)):
+        return ""
+
+    parts: list[str] = [_h2("Cross-Contract Accounting")]
+    parts.append(
+        f"**Flows analysed:** {x.get('totalFlowsAnalyzed', 0)} | "
+        f"**Suspicious:** {x.get('suspiciousFlows', 0)}"
+    )
+
+    if flows:
+        parts.append(_h3(f"Value Flows ({len(flows)})"))
+        parts.append(_table(
+            ["Chain", "Conservation", "Risk", "Fee Points", "Rounding Sites", "Note"],
+            [[" → ".join(str(c) for c in _as_list(f.get("chain"))),
+              f.get("conservationStatus", ""), f.get("risk", ""),
+              ", ".join(str(p) for p in _as_list(f.get("feePoints"))),
+              ", ".join(str(r) for r in _as_list(f.get("roundingSites"))),
+              f.get("note", "")] for f in flows],
+        ))
+
+    if links:
+        parts.append(_h3(f"Invariant Links ({len(links)})"))
+        parts.append(_table(
+            ["Contract A", "Variable A", "Relationship", "Contract B",
+             "Variable B", "Verified"],
+            # An unverified link is a live assumption, not a checked fact — it
+            # must not read as green.
+            [[le.get("contractA", ""), _code(le.get("variableA", "")),
+              le.get("relationship", ""), le.get("contractB", ""),
+              _code(le.get("variableB", "")),
+              "Yes" if le.get("verified") else "No"] for le in links],
+        ))
+
+    if hazards:
+        parts.append(_h3(f"Callback Hazards ({len(hazards)})"))
+        parts.append(_table(
+            ["Contract", "Callback Point", "Stale Variable", "Risk", "Note"],
+            [[h.get("contract", ""), _code(h.get("callbackPoint", "")),
+              _code(h.get("staleVariable", "")), h.get("risk", ""),
+              h.get("note", "")] for h in hazards],
+        ))
+
+    for label, risks in (("Fee propagation risks", fee),
+                         ("Rounding propagation risks", rounding),
+                         ("Cross-chain message risks", xchain)):
+        if risks:
+            parts.append(_h3(f"{label} ({len(risks)})"))
+            parts.append(_list_items(risks))
+
+    parts.append(_notes(x))
     return "\n".join(parts)
 
 
@@ -2022,7 +2694,10 @@ def _render_gas_dos(d: dict) -> str:
              for h in hotspots],
         ))
 
-    crossed = [s for s in scaling if s.get("crossesLimitAt")]
+    # `crossesLimitAt` of 0 is a real input size (already over the gate at the
+    # smallest measured point — the worst DoS result), so the truthiness filter
+    # dropped exactly the row that most needed reporting. (#2308)
+    crossed = [s for s in scaling if s.get("crossesLimit") or s.get("crossesLimitAt")]
     if crossed:
         parts.append(_h2(f"Measured DoS thresholds ({len(crossed)})"))
         parts.append(_table(
@@ -2199,8 +2874,9 @@ def _render_exploit_validation(d: dict) -> str:
 def _render_validated_findings(d: dict) -> str:
     parts: list[str] = [_h1("Validated Findings")]
 
-    findings = d.get("findings", [])
-    discarded = d.get("discarded", [])
+    # Null findings/discarded are legal unfilled placeholders, not a crash (#2466)
+    findings = _as_list(d.get("findings"))
+    discarded = _as_list(d.get("discarded"))
 
     parts.append(f"**Proven:** {len(findings)} | **Discarded:** {len(discarded)}")
 
@@ -2245,7 +2921,7 @@ def _render_validated_findings(d: dict) -> str:
 def _render_severity_prep(d: dict) -> str:
     parts: list[str] = [_h1("Severity Prep")]
 
-    findings = d.get("findings", [])
+    findings = _as_list(d.get("findings"))  # null findings is legal (#2466)
     parts.append(f"**Findings:** {len(findings)}")
 
     if findings:
@@ -2285,7 +2961,7 @@ def _render_severity_calibration(d: dict) -> str:
 def _render_triaged_findings(d: dict) -> str:
     parts: list[str] = [_h1("Triaged Findings")]
 
-    findings = d.get("findings", [])
+    findings = _as_list(d.get("findings"))  # null findings is legal (#2466)
 
     # Summary by severity
     sev_counts: dict[str, int] = {}
@@ -3097,7 +3773,10 @@ def _render_untested_invariants(d: dict) -> str:
 
 
 def _render_async_composition(d: dict) -> str:
-    items = d.get("items", [])
+    # `d.get("items", [])` only covers an *absent* key; `validate._compatible`
+    # declares an explicit null to be a legal unfilled placeholder, so a
+    # `{"items": null}` artefact reached `len(None)` and killed the render. (#2466)
+    items = _as_list(d.get("items"))
     parts: list[str] = [_h1("Async-Composition Review")]
     parts.append(
         f"**Boundaries:** {d.get('boundaryCount', 0)} | "
@@ -3117,16 +3796,32 @@ def _render_async_composition(d: dict) -> str:
     return "\n".join(parts)
 
 
+def _render_surface_sweep(d: dict) -> str:
+    """The p4 surface sweep's Markdown view. (#2464, #2484)
+
+    The body lives in the module that owns the artefact's shape, so the ranking
+    the sweep exists to produce is applied by the producer rather than
+    re-derived here. Imported lazily: render.py has no module-level
+    `audit_core.phases` import, and a top-level one would be a cycle.
+    """
+    from audit_core.phases.p4_manual_review.surface_sweep import render_markdown
+
+    return render_markdown(d)
+
+
 def _render_lifecycle_review(d: dict) -> str:
-    items = d.get("items", [])
+    items = _as_list(d.get("items"))  # null items is legal, not a crash (#2466)
     parts: list[str] = [_h1("Lifecycle-State Review")]
     parts.append(f"**States:** {d.get('stateCount', 0)} | **Review items:** {len(items)}")
     if items:
+        # `Files` matches the sibling async-composition table: a reviewer handed
+        # a state name with no path has nothing to open. (#2426)
         parts.append(_table(
-            ["ID", "Sev", "State", "Hazard", "Enter", "Exit"],
+            ["ID", "Sev", "State", "Files", "Hazard", "Enter", "Exit"],
             [[i.get("id", ""), i.get("severity", ""), i.get("state", ""),
-              i.get("hazard", ""), ", ".join(i.get("entryFunctions", [])[:3]),
-              ", ".join(i.get("exitFunctions", [])[:3])] for i in items],
+              ", ".join(_as_list(i.get("files"))[:3]),
+              i.get("hazard", ""), ", ".join(_as_list(i.get("entryFunctions"))[:3]),
+              ", ".join(_as_list(i.get("exitFunctions"))[:3])] for i in items],
         ))
         parts.append(_h2("Reviewer prompts"))
         for i in items:
@@ -3136,7 +3831,7 @@ def _render_lifecycle_review(d: dict) -> str:
 
 
 def _render_business_logic_review(d: dict) -> str:
-    items = d.get("items", [])
+    items = _as_list(d.get("items"))  # null items is legal, not a crash (#2466)
     parts: list[str] = [_h1("Business-Logic / Spec-Conformance Review")]
     parts.append(
         f"**Invariants:** {d.get('invariantCount', 0)} | "
@@ -3148,9 +3843,16 @@ def _render_business_logic_review(d: dict) -> str:
         parts.append(_table(
             ["ID", "Sev", "Status", "Category", "Spec", "Enforced at"],
             [[i.get("id", ""), i.get("severity", ""), i.get("status", ""),
-              i.get("category", ""), i.get("spec", "")[:60],
-              ", ".join(i.get("enforcedAt", [])[:3])] for i in items],
+              i.get("category", ""), (i.get("spec") or "")[:60],
+              ", ".join(_as_list(i.get("enforcedAt"))[:3])] for i in items],
         ))
+        # Both sibling lane renderers emit this section; this one did not, so the
+        # code side of every spec drift (`actual`) and the missing-layer list of
+        # every unenforced flow — the whole reason the lane ran — never reached
+        # business-logic-review.md. (#2467)
+        parts.append(_h2("Reviewer prompts"))
+        for i in items:
+            parts.append(f"- **{i.get('id', '')}** — {i.get('reviewerPrompt', '')}")
     parts.append(_notes(d))
     return "\n".join(parts)
 
@@ -4028,6 +4730,7 @@ _RENDERERS: dict[str, Callable[[dict], str]] = {
     "recon.json": _render_recon,
     "visualizations.json": _render_visualizations,
     "graph-analysis.json": _render_graph_analysis,
+    "zk-provenance.json": _render_zk_provenance,
     "fork-delta.json": _render_fork_delta,
     "reaudit-delta.json": _render_reaudit_delta,
     # Phase 1 — composability detectors
@@ -4057,6 +4760,7 @@ _RENDERERS: dict[str, Callable[[dict], str]] = {
     "review-workspace.json": _render_review_workspace,
     "async-composition.json": _render_async_composition,
     "lifecycle-review.json": _render_lifecycle_review,
+    "surface-sweep.json": _render_surface_sweep,
     "business-logic-review.json": _render_business_logic_review,
     "findings.json": _render_findings,
     "suspicious-sites.json": _render_suspicious_sites,

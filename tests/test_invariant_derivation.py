@@ -208,3 +208,172 @@ def test_mcp_tool_and_cli_subcommand_registered() -> None:
     assert "derive_invariants" in mcp._tool_manager._tools
     sub = _subparser_action(build_parser(include_packs=False))
     assert "derive-invariants" in sub.choices
+
+
+# ── Phase 5 review: derivation source-map scoping (#2312) ────────────────
+
+
+def test_mock_source_does_not_shadow_the_real_contract():
+    # `extract_facts` skips test/mock/script paths, but `source_by_contract` was
+    # built over ALL sources — so `test/mocks/Vault.sol` (the later entry) won
+    # the dict and a derived invariant's expression was bound against the MOCK's
+    # getters rather than the real target's. (#2312)
+    real = (
+        "contract Vault is ERC4626 {\n"
+        "    function totalAssets() public view returns (uint256) {}\n"
+        "    function convertToAssets(uint256 s) public view returns (uint256) {}\n"
+        "    function convertToShares(uint256 a) public view returns (uint256) {}\n"
+        "    function totalSupply() public view returns (uint256) {}\n"
+        "}\n"
+    )
+    mock = "contract Vault {\n    function nothing() external {}\n}\n"
+    res = run_invariant_derivation(
+        Path("."), [("src/Vault.sol", real), ("test/mocks/Vault.sol", mock)])
+    checkable = [c for c in res.candidateInvariants if c.machineCheckable]
+    assert checkable, "the real source must still bind machine-checkable expressions"
+    assert all("totalAssets" in c.expression or "convert" in c.expression
+               for c in checkable if c.contract == "Vault")
+
+
+def test_nameless_source_creates_no_empty_key():
+    res = run_invariant_derivation(
+        Path("."), [("src/notes.sol", "// no contract here\n")])
+    assert res.status == "no-target"
+
+
+# ── absint K1: the sound-analysis seed seam (#3079) ──────────────────────
+
+
+def test_state_samples_fold_in_as_candidates_citing_their_pass():
+    # The F3 relational synthesizer had NO production caller: the docs claimed
+    # synthesized invariants seeded `derive_invariants`, but nothing in the
+    # pipeline imported it, so a run silently used the syntactic path alone.
+    # Samples now fold in as ranked candidates that cite the analysis that
+    # produced them. (#3079)
+    res = run_invariant_derivation(
+        Path("."), [("src/Vault.sol", VAULT)],
+        state_samples=[{"totalAssets": 100, "fees": 0},
+                       {"totalAssets": 40, "fees": 60}],
+    )
+    conservation = next(
+        i for i in res.candidateInvariants if i.description == "fees + totalAssets == 100")
+    assert conservation.preconditions == ['invariant-synthesis("fees + totalAssets == 100")']
+    assert conservation.family == "synthesized-conservation"
+    # The taxonomy-derived candidates still lead the ranking.
+    assert "erc4626_share_solvency" in _ids(res, "Vault")
+    assert res.candidateInvariants[0].id == "erc4626_share_solvency"
+
+
+def test_seeded_candidates_are_never_machine_checkable():
+    # A synthesized predicate is over analysis variables, not Solidity — emitting
+    # it as machine-checkable would push an uncompilable assertion into the
+    # generated suite via `_augment_with_derivation`. (#3079)
+    res = run_invariant_derivation(
+        Path("."), [("src/Vault.sol", VAULT)],
+        state_samples=[{"totalAssets": 100, "fees": 0}, {"totalAssets": 40, "fees": 60}],
+    )
+    seeded = [i for i in res.candidateInvariants if i.family.startswith("synthesized-")]
+    assert seeded
+    assert not any(i.machineCheckable or i.expression for i in seeded)
+    merged = _augment_with_derivation([], res.to_dict(), "Vault")
+    assert not any(i.id.startswith("synthesized_") for i in merged)
+
+
+def test_external_seed_cites_its_own_pass():
+    # A seed handed over by another sound pass keeps that pass's provenance
+    # rather than being relabelled as a synthesis result. (#3079)
+    res = run_invariant_derivation(
+        Path("."), [("src/Vault.sol", VAULT)],
+        seeds=[{"invariant": "no message replays", "kind": "temporal",
+                "source": "model-check"}],
+    )
+    seeded = next(i for i in res.candidateInvariants if i.family == "synthesized-temporal")
+    assert seeded.preconditions == ['model-check("no message replays")']
+    assert "model-check" in res.factSources
+
+
+def test_seeds_survive_when_no_protocol_type_matches():
+    # The syntactic classifier coming up empty must not discard invariants a
+    # sound pass already established — that would silently drop a stronger
+    # result than anything the ruleset derives. (#3079)
+    res = run_invariant_derivation(
+        Path("."), [("src/Counter.sol", PLAIN)],
+        state_samples=[{"nonce": 0}, {"nonce": 5}],
+    )
+    assert res.status == "run"
+    assert [i.description for i in res.candidateInvariants] == ["nonce >= 0"]
+    assert "not taxonomy-derived" in res.notes
+
+
+def test_synthesis_that_finds_nothing_is_still_recorded():
+    # "empty ≠ clean": samples with no shared numeric variable synthesize nothing,
+    # and an unrecorded run reads exactly like a run where the synthesizer was
+    # never given samples at all. (#3079)
+    res = run_invariant_derivation(
+        Path("."), [("src/Vault.sol", VAULT)], state_samples=[{"a": 1}, {"b": 2}])
+    assert "invariant-synthesis" in res.factSources
+    assert not [i for i in res.candidateInvariants if i.family.startswith("synthesized-")]
+
+
+def test_seeded_candidates_render():
+    res = run_invariant_derivation(
+        Path("."), [("src/Vault.sol", VAULT)],
+        state_samples=[{"totalAssets": 100, "fees": 0}, {"totalAssets": 40, "fees": 60}],
+    )
+    md = render("invariant-derivation.json", res.to_dict())
+    assert "fees + totalAssets == 100" in md
+    assert 'invariant-synthesis("fees + totalAssets == 100")' in md
+
+
+def test_absint_layer_has_no_orphan_module():
+    # `logic/absint/` shipped as a library: engine.py, sign.py and
+    # invariant_synth.py were importable only from their own tests, so the
+    # semantics-layer docs described a pipeline integration that did not exist.
+    # Guard the whole layer by real (AST-parsed) imports, so a docstring
+    # cross-reference cannot keep an orphan looking wired. (#3079)
+    import ast
+
+    root = Path(__file__).resolve().parents[1]
+    absint = root / "src" / "audit_core" / "logic" / "absint"
+    modules = sorted(p.stem for p in absint.glob("*.py") if p.stem != "__init__")
+    assert modules, "the absint layer moved — this guard is pointing at nothing"
+
+    importers: dict[str, list[str]] = {m: [] for m in modules}
+    for path in (root / "src").rglob("*.py"):
+        text = path.read_text(encoding="utf-8", errors="replace")
+        if "absint" not in text:
+            continue
+        for node in ast.walk(ast.parse(text)):
+            imported: set[str] = set()
+            if isinstance(node, ast.ImportFrom) and node.module:
+                if node.module == "audit_core.logic.absint":
+                    imported = {a.name for a in node.names}
+                elif node.module.startswith("audit_core.logic.absint."):
+                    imported = {node.module.rsplit(".", 1)[1]}
+            elif isinstance(node, ast.Import):
+                imported = {a.name.rsplit(".", 1)[1] for a in node.names
+                            if a.name.startswith("audit_core.logic.absint.")}
+            for mod in imported & set(modules):
+                if path != absint / f"{mod}.py":
+                    importers[mod].append(str(path.relative_to(root)))
+
+    # Domains that have landed but whose wiring half has not. This is an
+    # enumerated backlog, not an exemption — mirroring `test_init._TEMPLATE_BACKLOG`
+    # — so the guard still fails the moment a NEW orphan appears, while an
+    # already-recorded gap stays visible instead of being silently allowlisted.
+    # Both carry a seam to wire into: `karr.affine_seeds` emits the
+    # `{"invariant", "kind", "source"}` seed shape `derive_invariants(seeds=...)`
+    # already accepts, and `monotonicity.analyze` takes the `TypedFunction`s
+    # `conservation_scan` / `effect_scan` already build via `lower_function`.
+    # What is missing in each case is the driver that runs the fixpoint over a
+    # target's sources. (#3079)
+    _UNWIRED_BACKLOG = {"karr", "monotonicity"}
+
+    orphans = sorted(m for m, users in importers.items() if not users)
+    unexpected = sorted(set(orphans) - _UNWIRED_BACKLOG)
+    assert unexpected == [], (
+        f"logic/absint modules with no non-test importer: {unexpected} — wire them "
+        "into the pipeline or the layer is a library, not a member")
+    stale = sorted(_UNWIRED_BACKLOG - set(orphans))
+    assert stale == [], (
+        f"_UNWIRED_BACKLOG lists modules that are now wired: {stale} — remove them")

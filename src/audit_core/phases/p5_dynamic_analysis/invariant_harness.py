@@ -15,6 +15,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from audit_core.dyn_dedupe import dedupe_dynamic_results
 from audit_core.runner import run, which
 
 _UINT_RE = re.compile(r"^uint\d*$")
@@ -39,6 +40,19 @@ _GHOST_DEPOSITS = "ghost_sumDeposits"
 _GHOST_WITHDRAWALS = "ghost_sumWithdrawals"
 _INFLOW_RE = re.compile(r"deposit|mint|stake|supply", re.IGNORECASE)
 _OUTFLOW_RE = re.compile(r"withdraw|redeem|unstake|burn", re.IGNORECASE)
+# Half of that quartet is denominated in *shares*, not assets: ERC-4626
+# `mint(shares)` / `redeem(shares)` against `deposit(assets)` /
+# `withdraw(assets)`. Adding both into one running total makes the total
+# meaningless, so a share-denominated flow is converted to assets before it is
+# accumulated (see :func:`_ghost_update`). (#2338)
+_SHARE_DENOM_RE = re.compile(r"mint|redeem|burn", re.IGNORECASE)
+# Getters that report the assets the protocol actually holds — the right-hand
+# side of the ghost conservation invariant. First present wins. (#2338)
+_ASSET_TOTAL_GETTERS = ("totalAssets", "totalUnderlying", "totalPooledEther")
+# The ERC-4626 share->asset converter. Neutral (no fee, no rounding-up), and its
+# round-down direction keeps the conservation bound conservative in both
+# directions — see :func:`ghost_invariants`. (#2338)
+_SHARE_CONVERTER = "convertToAssets"
 
 
 @dataclass(frozen=True)
@@ -78,6 +92,22 @@ class EntryPoint:
 
 def _is_fuzzable_uint(t: str) -> bool:
     return bool(_UINT_RE.match(t))
+
+
+_INT_RE = re.compile(r"^int\d*$")
+
+
+def _is_fuzzable_int(t: str) -> bool:
+    r"""A signed-integer parameter, which must be fuzzed like an unsigned one.
+
+    `_is_fuzzable_uint` matched only `uint\d*`, so an `intN` parameter fell
+    through to `_default_value` and was pinned to the literal 0 forever — a
+    perps/CLMM `modifyPosition(int256 delta, …)` was called with a no-op delta on
+    every run, so no position was ever opened and every accounting invariant
+    passed trivially, while the manifest advertised the function as driven.
+    (#2300)
+    """
+    return bool(_INT_RE.match(t))
 
 
 def _default_value(
@@ -151,23 +181,123 @@ def _amount_arg(ep: EntryPoint) -> str | None:
     return None
 
 
-def _ghost_update(ep: EntryPoint) -> str:
-    """A ghost-accumulator update for a value-flow handler, else ``""``.
+_GHOST_LOCAL = "_ghostAssets"
 
+
+def _is_share_denominated(ep: EntryPoint) -> bool:
+    """True when the entry point's amount argument is a *share* quantity. (#2338)
+
+    ERC-4626 splits its quartet by unit: ``deposit``/``withdraw`` take assets,
+    ``mint``/``redeem`` take shares. Outflow-vs-inflow is irrelevant here — only
+    the unit is.
+    """
+    return bool(_SHARE_DENOM_RE.search(ep.name))
+
+
+def _ghost_update(ep: EntryPoint, *, converter: str = "") -> tuple[list[str], str]:
+    """``(pre-call lines, success-block statement)`` for a value-flow handler.
+
+    Both are ``([], "")`` for an entry point that moves no measurable quantity.
     Outflow is tested before inflow: ``unstake`` contains ``stake`` (an inflow
     keyword), so an inflow-first check would misclassify a withdrawal.
+
+    When the amount is share-denominated and *converter* names a share->asset
+    getter the target exposes, the quantity is converted to assets **before** the
+    call (the post-call rate reflects the very state change being measured) so
+    one accumulator does not mix shares with assets. The conversion runs in its
+    own ``try`` and bails out of the handler on failure, since a reverting view
+    outside the call's ``try`` would surface as a spurious campaign revert. (#2338)
     """
     amount = _amount_arg(ep)
     if amount is None:
-        return ""
+        return [], ""
     if _OUTFLOW_RE.search(ep.name):
-        return f"{_GHOST_WITHDRAWALS} += {amount};"
-    if _INFLOW_RE.search(ep.name):
-        return f"{_GHOST_DEPOSITS} += {amount};"
-    return ""
+        ghost = _GHOST_WITHDRAWALS
+    elif _INFLOW_RE.search(ep.name):
+        ghost = _GHOST_DEPOSITS
+    else:
+        return [], ""
+    if _is_share_denominated(ep):
+        if not converter:
+            # Shares with no way to price them: accumulating the raw share count
+            # into an asset total would corrupt it, so this flow stays untracked
+            # (and :func:`ghost_invariants` withholds the conservation invariant
+            # rather than assert over an incomplete total). (#2338)
+            return [], ""
+        return (
+            [
+                f"uint256 {_GHOST_LOCAL};",
+                f"try target.{converter}({amount}) returns (uint256 _a) "
+                f"{{ {_GHOST_LOCAL} = _a; }} catch {{ return; }}",
+            ],
+            f"{ghost} += {_GHOST_LOCAL};",
+        )
+    return [], f"{ghost} += {amount};"
 
 
-def _handler_function(ep: EntryPoint, hname: str | None = None) -> list[str]:
+def _nested_types(source_text: str, target_contract: str) -> frozenset[str]:
+    """User types declared *inside* the target contract's body.
+
+    A file-level struct/enum/UDVT is reachable through a global import, but one
+    declared inside the contract must be written ``Target.Order`` /
+    ``Target.Mode`` — the bare name is undeclared. Compilation-verified: a global
+    import ALONE does not fix the nested case. (#2257)
+    """
+    if not source_text or not target_contract:
+        return frozenset()
+    body = _blank_sol(_contract_body(source_text, target_contract))
+    names = {m.group(1) for m in _STRUCT_RE.finditer(body)}
+    names |= {m.group(1) for m in _ENUM_RE.finditer(body)}
+    names |= {m.group(1) for m in _UDVT_RE.finditer(body)}
+    return frozenset(names)
+
+
+def _qualify(t: str, target_contract: str, nested: frozenset[str]) -> str:
+    """Qualify a contract-nested user type as ``Target.Type``. (#2257)"""
+    return f"{target_contract}.{t}" if t in nested else t
+
+
+def _exposes_getter(source_text: str, target_contract: str, name: str) -> bool:
+    """True when ``target.name()`` is callable on the *deploy target*. (#2338)
+
+    Matches a real ``public``/``external`` function signature, or a ``public``
+    state variable whose compiler-generated getter is callable — never a mere
+    textual occurrence, so a NatSpec mention or an ``internal`` member does not
+    produce an uncompilable ``target.name()``. Scoped to the target's own body,
+    so a getter declared on a sibling contract or interface in the same file does
+    not qualify.
+
+    Sibling of ``invariant_library._has_getter``, which answers the same question
+    for the *primary* contract; this one is parameterised by the contract the
+    suite actually deploys.
+    """
+    if not source_text or not target_contract:
+        return False
+    src = _blank_sol(_contract_body(source_text, target_contract))
+    esc = re.escape(name)
+    if re.search(r"\bfunction\s+" + esc + r"\s*\([^;{]*\b(?:public|external)\b", src):
+        return True
+    return re.search(
+        r"\bpublic\b[^;{}()]*\b" + esc + r"\b\s*(?:=|;)", src) is not None
+
+
+def _share_converter(source_text: str, target_contract: str) -> str:
+    """The target's share->asset converter, or ``""`` when it exposes none. (#2338)"""
+    return (
+        _SHARE_CONVERTER
+        if _exposes_getter(source_text, target_contract, _SHARE_CONVERTER)
+        else ""
+    )
+
+
+def _handler_function(
+    ep: EntryPoint,
+    hname: str | None = None,
+    *,
+    target_contract: str = "",
+    nested: frozenset[str] = frozenset(),
+    converter: str = "",
+) -> list[str]:
     # The handler function is named ``h_<hname>`` (disambiguated for overloads by
     # the caller); the driven call still uses the real ``ep.name``, which
     # Solidity resolves by argument types. (#1801)
@@ -192,6 +322,15 @@ def _handler_function(ep: EntryPoint, hname: str | None = None) -> list[str]:
                 # declared width. (#1801)
                 body.append(f"p{i} = {t}(bound(p{i}, 0, {_MAX_UINT_BOUND}));")
             args.append(f"p{i}")
+        elif _is_fuzzable_int(t):
+            # Signed input: bound symmetrically around zero so both directions
+            # (open/close, long/short) are reachable. (#2300)
+            sig.append(f"{t} p{i}")
+            body.append(
+                f"p{i} = {t}(bound(int256(p{i}), -int256({_MAX_UINT_BOUND}), "
+                f"int256({_MAX_UINT_BOUND})));",
+            )
+            args.append(f"p{i}")
         elif t == "bool":
             # Fuzz the bool as a handler input instead of pinning it to `true`,
             # so both branches of a bool-gated path are reachable. (#1144)
@@ -210,22 +349,42 @@ def _handler_function(ep: EntryPoint, hname: str | None = None) -> list[str]:
             # Struct / fixed-array param: emitting `0` produced e.g. an
             # uncompilable `rebalance(0)`. Bind a zero-initialised memory local
             # and pass it instead. (#1117)
-            body.append(f"{t} memory _p{i};")
+            body.append(f"{_qualify(t, target_contract, nested)} memory _p{i};")
             args.append(f"_p{i}")
         else:
-            args.append(_default_value(t, enums=enum_types, udvts=udvt_types))
+            args.append(_default_value(
+                _qualify(t, target_contract, nested),
+                enums={_qualify(e, target_contract, nested) for e in enum_types},
+                udvts={_qualify(u, target_contract, nested) for u in udvt_types},
+            ))
+    # A value-flow handler bumps its ghost accumulator inside the success block,
+    # so only committed deposits/withdrawals count toward the running total the
+    # conservation invariants compare against. doc 5.3 §3.2 (#1142)
+    # Any pre-call measurement (pricing a share amount in assets) is emitted
+    # *before* the prank — `vm.prank` applies to the very next call, and a probe
+    # placed after it would consume the prank and leave the driven call
+    # unpranked. (#2338)
+    ghost_pre, ghost = _ghost_update(ep, converter=converter)
+    body += ghost_pre
     body.append("vm.prank(actor);")
     # Wrap the call in try/catch: under a `fail_on_revert = true` invariant
     # config a precondition revert (onlyOwner hit by a pranked actor,
     # withdraw > balance, …) would otherwise be ingested as a spurious
     # high-severity invariant violation. Mirrors the Halmos harness. (#1143)
-    # A value-flow handler bumps its ghost accumulator inside the success block,
-    # so only committed deposits/withdrawals count toward the running total the
-    # conservation invariants compare against. doc 5.3 §3.2 (#1142)
-    ghost = _ghost_update(ep)
     success = f" {ghost} " if ghost else ""
+    # A `payable` entry point was called with no `{value: …}`, so no ETH ever
+    # entered the target and every value-conservation / native-balance invariant
+    # — including the library's own `router_no_leftover_native` — was trivially
+    # satisfied, even though the suite funds the actors with `vm.deal`. Bound the
+    # value to the actor's balance so the call is fundable. (#2302)
+    value_call = ""
+    if ep.mutability == "payable":
+        sig.append("uint256 pValue")
+        body.append("pValue = bound(pValue, 0, actor.balance);")
+        value_call = "{value: pValue}"
     body.append(
-        f"try target.{ep.name}({', '.join(args)}) {{{success}}} catch {{}}")
+        f"try target.{ep.name}{value_call}({', '.join(args)}) "
+        f"{{{success}}} catch {{}}")
 
     lines = [f"    function h_{hname}({', '.join(sig)}) public {{"]
     lines += [f"        {b}" for b in body]
@@ -273,8 +432,52 @@ def _driven_entry_points(entry_points: list[EntryPoint]) -> list[EntryPoint]:
     ]
 
 
+_PRAGMA_RE = re.compile(r"pragma\s+solidity\s+([^;]+);")
+_DEFAULT_PRAGMA = "^0.8.13"
+
+
+def _compatible_pragma(source_text: str) -> str:
+    """A pragma the generated file can share a compilation unit with the target.
+
+    Both generated files hardcoded ``^0.8.13`` regardless of the target's own
+    pragma, so a target pinned below that — ``pragma solidity 0.8.10;``, the
+    Aave/Uniswap-style exact pin — gave an empty version constraint once
+    Invariants.t.sol imported it: "Source file requires different compiler
+    version". The campaign then never ran on any pre-0.8.13 target. Adopt the
+    target's own constraint when it declares one. (#2298)
+    """
+    m = _PRAGMA_RE.search(_blank_sol(source_text or ""))
+    if not m:
+        return _DEFAULT_PRAGMA
+    declared = " ".join(m.group(1).split())
+    return declared or _DEFAULT_PRAGMA
+
+
+def _type_imports(source_text: str, target_contract: str) -> list[str]:
+    """Extra symbols Handler/Invariants must import from the target's file.
+
+    `generate_handler` imported only the target contract, but `_default_value`
+    and the zero-init-local branch emit bare `IOracle(address(0))`,
+    `Order memory _p0;`, `Mode(0)` and `T.wrap(0)` — none of which are in scope,
+    so any target with a struct, enum, UDVT or interface-typed parameter emitted
+    a Handler.sol that fails to build and the campaign was skipped while the
+    manifest reported a generated suite. The #1963 `unscoped_params` guard is
+    inverted for this: it skips types *absent* from the file, whereas the
+    breakage is types *present in the file yet not imported*. (#2257)
+    """
+    blanked = _blank_sol(source_text or "")
+    names: list[str] = []
+    for rx in (_DECL_KIND_RE, _ENUM_RE, _UDVT_RE, _STRUCT_RE):
+        for m in rx.finditer(blanked):
+            name = m.group(2) if rx is _DECL_KIND_RE else m.group(1)
+            if name and name != target_contract and name not in names:
+                names.append(name)
+    return names
+
+
 def generate_handler(
     target_contract: str, import_path: str, entry_points: list[EntryPoint],
+    source_text: str = "",
 ) -> str:
     """Emit ``Handler.sol`` driving the state-changing entry points.
 
@@ -287,10 +490,15 @@ def generate_handler(
     state_changing = _driven_entry_points(entry_points)
     lines = [
         "// SPDX-License-Identifier: UNLICENSED",
-        "pragma solidity ^0.8.13;",
+        f"pragma solidity {_compatible_pragma(source_text)};",
         "",
         'import {Test} from "forge-std/Test.sol";',
+        # A *global* import brings the target's structs / enums / UDVTs /
+        # interfaces into scope alongside the contract itself, so the zero-value
+        # expressions the handler emits for those parameter types resolve.
+        # Named-only import left them undeclared and the build failed. (#2257)
         f'import {{{target_contract}}} from "{import_path}";',
+        f'import "{import_path}";',
         "",
         "contract Handler is Test {",
         f"    {target_contract} internal target;",
@@ -311,7 +519,12 @@ def generate_handler(
     handler_names = _unique_handler_names(state_changing)
     for ep, hname in zip(state_changing, handler_names, strict=True):
         lines.append("")
-        lines += _handler_function(ep, hname)
+        lines += _handler_function(
+            ep, hname,
+            target_contract=target_contract,
+            nested=_nested_types(source_text, target_contract),
+            converter=_share_converter(source_text, target_contract),
+        )
     lines.append("}")
     return "\n".join(lines) + "\n"
 
@@ -326,6 +539,75 @@ class Invariant:
     id: str
     expression: str = ""   # a Solidity bool expression, e.g. "t.a() >= t.b()"
     description: str = ""
+
+
+def ghost_invariants(
+    entry_points: list[EntryPoint],
+    source_text: str,
+    target_contract: str,
+    handler: str = "handler",
+    instance: str = "target",
+) -> list[Invariant]:
+    """Conservation invariants over the handler's ghost accumulators. (#2338)
+
+    The handler maintained ``ghost_sumDeposits`` / ``ghost_sumWithdrawals`` "so
+    conservation invariants have something to compare against", but nothing ever
+    read them: no generated invariant mentioned either accumulator, so the
+    conservation check the scaffold advertised did not exist and a protocol that
+    credits a depositor without receiving the assets — the exact bug the ghosts
+    are for — passed the campaign clean.
+
+    The emitted property is::
+
+        ghost_sumDeposits() <= totalAssets() + ghost_sumWithdrawals()
+
+    i.e. every unit the handler put in is still held by the protocol or came back
+    out. Rounding works in the assertion's favour on both sides: an inflow priced
+    with the round-*down* ``convertToAssets`` under-counts what the vault pulls,
+    and an outflow priced the same way over-counts what it pays, so neither can
+    push the bound below the truth.
+
+    It is emitted only when the comparison is actually meaningful:
+
+    - the target exposes an asset-total getter (:data:`_ASSET_TOTAL_GETTERS`);
+    - at least one driven inflow is credited, so the left-hand side is not a
+      vacuous ``0 <= …``;
+    - **every** driven value-flow entry point is credited. One uncredited
+      outflow (``withdrawAll()`` with no amount argument, or a share-denominated
+      ``redeem`` on a target exposing no share converter) drains assets without
+      raising the right-hand side, which would fail the assertion on a correct
+      protocol. Withholding the invariant is the honest outcome there — a
+      generated false alarm costs an auditor as much as a missed bug.
+    """
+    driven = _driven_entry_points(entry_points)
+    converter = _share_converter(source_text, target_contract)
+    inflows = 0
+    for ep in driven:
+        if not (_INFLOW_RE.search(ep.name) or _OUTFLOW_RE.search(ep.name)):
+            continue
+        _, stmt = _ghost_update(ep, converter=converter)
+        if not stmt:
+            return []  # an untracked value flow: the totals are incomplete
+        if _GHOST_DEPOSITS in stmt:
+            inflows += 1
+    if not inflows:
+        return []
+    total = next(
+        (g for g in _ASSET_TOTAL_GETTERS
+         if _exposes_getter(source_text, target_contract, g)),
+        "",
+    )
+    if not total:
+        return []
+    return [Invariant(
+        "ghost_value_conservation",
+        f"{handler}.{_GHOST_DEPOSITS}() <= {instance}.{total}() "
+        f"+ {handler}.{_GHOST_WITHDRAWALS}()",
+        "everything the handler deposited is still held by the protocol or was "
+        "withdrawn — a credit granted without the assets arriving breaks it "
+        "(a legitimate fee or donation sink that moves assets out of "
+        f"{total}() will also trip it; triage the counterexample's trace)",
+    )]
 
 
 def _is_machine_checked(inv: Invariant) -> bool:
@@ -360,7 +642,12 @@ def invariant_coverage(invariants: list[Invariant]) -> dict:
 
 def _ident(name: str) -> str:
     """Sanitise an invariant id into a valid Solidity identifier suffix."""
-    ident = re.sub(r"\W", "_", name).strip("_")
+    # ASCII-only: Python's `\W` is unicode-aware, so a non-ASCII letter survived
+    # into `function invariant_<name>()` — "ParserError: Invalid character in
+    # identifier" — taking the whole suite out of the build. (#2299)
+    ident = re.sub(r"[^0-9A-Za-z_]", "_", name).strip("_")
+    if ident and ident[0].isdigit():
+        ident = f"_{ident}"
     return ident or "unnamed"
 
 
@@ -371,13 +658,18 @@ def _sol_string(s: str) -> str:
     unescaped ``"``/``\\`` or a newline would break the ``assertTrue(expr, "…")``
     label literal (a compile error). (#1801)
     """
-    return (
+    escaped = (
         s.replace("\\", "\\\\")
         .replace('"', '\\"')
         .replace("\n", " ")
         .replace("\r", " ")
         .replace("\t", " ")
     )
+    # Solidity's plain double-quoted literal admits printable ASCII only; a
+    # non-ASCII character there is a compile error (a `unicode"…"` literal would
+    # be needed). Labels are diagnostics, so transliterate rather than fail.
+    # (#2299)
+    return "".join(ch if 32 <= ord(ch) < 127 else "?" for ch in escaped)
 
 
 def _invariant_function(inv: Invariant, seen: set[str]) -> list[str]:
@@ -400,9 +692,16 @@ def _invariant_function(inv: Invariant, seen: set[str]) -> list[str]:
     else:
         # No machine-checkable expression yet: emit a stub so the reviewer fills
         # it in, keeping the suite compilable.
+        # An EMPTY body passes vacuously in forge and is counted as a tested
+        # invariant, so a descriptive-only invariant showed up as a passing one.
+        # `semi_automated_testing._INVARIANT_FN_TEMPLATE` already reverts for
+        # exactly this reason; the two emitters disagreed, and the suite that is
+        # actually executed was the vacuous one. (#2297)
         lines = [
             f"    function invariant_{ident}() public view {{",
             f"        // TODO: encode invariant: {desc or inv.id}",
+            f'        revert("invariant {_sol_string(str(inv.id))} not '
+            f'implemented - encode the expression above");',
             "    }",
         ]
     return lines
@@ -415,6 +714,7 @@ def generate_invariants(
     entry_points: list[EntryPoint] | None = None,
     deal_eth: str = "100 ether",
     constructor_params: tuple[str, ...] = (),
+    source_text: str = "",
 ) -> str:
     """Emit ``Invariants.t.sol`` asserting the discovered invariants.
 
@@ -432,7 +732,12 @@ def generate_invariants(
     handlers = _unique_handler_names(state_changing)
     imports = [
         'import {Test} from "forge-std/Test.sol";',
+        # A *global* import brings the target's structs / enums / UDVTs /
+        # interfaces into scope alongside the contract itself, so the zero-value
+        # expressions the handler emits for those parameter types resolve.
+        # Named-only import left them undeclared and the build failed. (#2257)
         f'import {{{target_contract}}} from "{import_path}";',
+        f'import "{import_path}";',
         'import {Handler} from "./Handler.sol";',
     ]
     # NB: do NOT import FuzzSelector — it is a struct nested inside StdInvariant,
@@ -442,7 +747,7 @@ def generate_invariants(
     # Test ⊃ StdInvariant), so FuzzSelector / targetSelector resolve already. (#1116)
     lines = [
         "// SPDX-License-Identifier: UNLICENSED",
-        "pragma solidity ^0.8.13;",
+        f"pragma solidity {_compatible_pragma(source_text)};",
         "",
         *imports,
         "",
@@ -609,6 +914,21 @@ def run_invariants(
         result["skippedReason"] = (
             "forge build/setup failed — invariant suite not executed")
         return result
+    # The "tests actually ran" guard was applied only on a NON-ZERO exit, so a
+    # `forge test` that exits 0 without executing anything — nothing matched
+    # `test/audit-core/*` because the target's foundry.toml points `test` at a
+    # different directory, or the suite was never written — was recorded as a
+    # PASSING invariant-fuzz campaign. `_campaign_to_models` then folded it into
+    # test-results.json and 5C's `collected_anything` became true, so the
+    # artefact was not even marked degraded: a clean bill of health from a
+    # campaign that ran zero tests. An empty run is "unknown", not "clean".
+    # (#2261, #1279)
+    if not failures and not _tests_executed(text):
+        result["skippedReason"] = (
+            "forge executed no tests (nothing matched the invariant suite path) "
+            "— campaign not run; an absence of violations here is unverified, "
+            "not a clean result")
+        return result
     result["ran"] = True
     result["ok"] = proc.returncode == 0 and not failures
     result["violations"] = _to_violations(failures)
@@ -663,6 +983,8 @@ def write_harness(
     entry_points: list[EntryPoint],
     invariants: list[Invariant],
     constructor_params: tuple[str, ...] = (),
+    source_text: str = "",
+    seed_ghosts: bool = True,
 ) -> dict:
     """Write ``Handler.sol`` and ``Invariants.t.sol`` under ``test/audit-core/``.
 
@@ -670,15 +992,31 @@ def write_harness(
     invariants, and the generated file paths (relative to the repo).
     *constructor_params* (the target's constructor parameter types, when it takes
     any) are threaded into the deploy line so the suite compiles. (#1801)
+    When *seed_ghosts* is set (and the target qualifies) the conservation
+    invariant over the handler's ghost accumulators is appended, so the running
+    totals the handler maintains are actually asserted against. (#2338)
     """
     repo = Path(repo)
+    # Fold the ghost conservation invariant in *before* the suite and the
+    # coverage split are computed, so it is both asserted and reported like any
+    # other invariant. (#2338)
+    if seed_ghosts:
+        seen_ids = {inv.id for inv in invariants}
+        seen_exprs = {
+            inv.expression.strip() for inv in invariants if inv.expression.strip()}
+        invariants = list(invariants) + [
+            g for g in ghost_invariants(entry_points, source_text, target_contract)
+            if g.id not in seen_ids and g.expression.strip() not in seen_exprs
+        ]
     (repo / "test" / "audit-core").mkdir(parents=True, exist_ok=True)
     (repo / _HANDLER_REL).write_text(
-        generate_handler(target_contract, import_path, entry_points))
+        generate_handler(
+            target_contract, import_path, entry_points, source_text=source_text,
+        ))
     (repo / _SUITE_REL).write_text(
         generate_invariants(
             target_contract, import_path, invariants, entry_points,
-            constructor_params=constructor_params))
+            constructor_params=constructor_params, source_text=source_text))
     coverage = invariant_coverage(invariants)
     return {
         "contract": target_contract,
@@ -724,7 +1062,12 @@ def fold_into_test_workspace(existing: dict | None, manifest: dict) -> dict:
 
 # -- artefact extraction + orchestration -------------------------------------
 
-_SRC_FUNC_RE = re.compile(r"function\s+(\w+)\s*\(([^)]*)\)([^{;]*)", re.DOTALL)
+# The parameter list is captured with a *balanced* group so a function-type
+# parameter (which contains its own parens) does not truncate the match. (#2296)
+_SRC_FUNC_RE = re.compile(
+    r"function\s+(\w+)\s*\((?P<params>(?:[^()]|\([^()]*\))*)\)([^{;]*)",
+    re.DOTALL,
+)
 _RETURNS_RE = re.compile(r"\breturns\s*\(([^)]*)\)", re.DOTALL)
 _DECL_RE = re.compile(
     r"\b(?:abstract\s+contract|contract|library|interface)\s+(\w+)")
@@ -745,13 +1088,131 @@ _CONSTRUCTOR_RE = re.compile(r"\bconstructor\s*\(([^)]*)\)", re.DOTALL)
 _INV_CATEGORIES = ("accounting", "authorization", "lifecycle", "economic")
 
 
+def _blank_sol(text: str) -> str:
+    """Blank comments and string-literal contents, length-preserving.
+
+    Every declaration scan in this module ran over raw source, which produced
+    two whole classes of broken codegen:
+
+    * ``_DECL_KIND_RE`` matched the word "contract" in NatSpec prose, so
+      "This contract implements a simple vault" was parsed as a declaration named
+      ``implements`` — which then became the import symbol, the state-variable
+      type and the ``new`` expression in both generated files. ``implements`` is
+      also a reserved keyword, so the suite could not even tokenise. (#2242)
+    * ``_contract_body``'s depth counter walked raw characters, so a ``}`` inside
+      a string literal (``revert("bad }")``) ended the body early — silently
+      dropping every later function from the harness *and* from the manifest —
+      and a ``{`` inside a comment extended it into the next contract, generating
+      handlers for functions the target does not have. (#2258)
+
+    Length-preserving, so offsets and line numbers stay valid against the
+    original text.
+    """
+    out = list(text)
+    i, n = 0, len(text)
+    state = ""  # "", "//", "/*", '"', "'"
+    while i < n:
+        c = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if state == "":
+            if c == "/" and nxt == "/":
+                state = "//"
+                out[i] = out[i + 1] = " "
+                i += 2
+                continue
+            if c == "/" and nxt == "*":
+                state = "/*"
+                out[i] = out[i + 1] = " "
+                i += 2
+                continue
+            if c in ('"', "'"):
+                state = c
+            i += 1
+            continue
+        if state == "//":
+            if c == "\n":
+                state = ""
+            else:
+                out[i] = " "
+            i += 1
+            continue
+        if state == "/*":
+            if c == "*" and nxt == "/":
+                out[i] = out[i + 1] = " "
+                state = ""
+                i += 2
+                continue
+            if c != "\n":
+                out[i] = " "
+            i += 1
+            continue
+        # inside a string/char literal
+        if c == "\\":
+            out[i] = " "
+            if i + 1 < n and text[i + 1] != "\n":
+                out[i + 1] = " "
+            i += 2
+            continue
+        if c == state:
+            state = ""
+        elif c != "\n":
+            out[i] = " "
+        i += 1
+    return "".join(out)
+
+
+def _split_top_level(decl: str, sep: str = ",") -> list[str]:
+    r"""Split *decl* on *sep* at nesting depth 0.
+
+    ``_parse_types`` split on a bare ``,``, and ``_SRC_FUNC_RE`` captured the
+    parameter list with ``\(([^)]*)\)`` — so a function-type parameter, which
+    carries its own parentheses, truncated the match and the handler emitted a
+    call with fewer arguments than the function declares. (#2296)
+    """
+    parts: list[str] = []
+    depth = 0
+    buf: list[str] = []
+    for ch in decl:
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        if ch == sep and depth == 0:
+            parts.append("".join(buf))
+            buf = []
+            continue
+        buf.append(ch)
+    parts.append("".join(buf))
+    return [p for p in parts if p.strip()]
+
+
+def _param_type(decl: str) -> str:
+    """The type of one parameter declaration, keeping meaningful qualifiers.
+
+    ``address payable to`` collapsed to ``address``, so the handler passed an
+    ``address`` where Solidity 0.8 requires an explicit ``address payable`` —
+    ``TypeError: Invalid implicit conversion``, and the build failed. Dotted
+    types (``IFoo.Order``) are kept whole so the out-of-scope-struct guard can
+    see them. (#2260, #2255)
+    """
+    toks = decl.strip().split()
+    if not toks:
+        return ""
+    if toks[0].startswith("function"):
+        # A function-type parameter: keep the whole declaration's head.
+        return "function"
+    if toks[0] == "address" and len(toks) > 1 and toks[1] == "payable":
+        return "address payable"
+    return toks[0]
+
+
 def _parse_types(decl: str) -> tuple[str, ...]:
     """Extract the leading type token from each comma-separated declaration.
 
     Handles both parameter and return lists: ``uint256 assets, address to`` →
     ``("uint256", "address")``; ``bool`` → ``("bool",)``.
     """
-    return tuple(p.strip().split()[0] for p in decl.split(",") if p.strip())
+    return tuple(_param_type(p) for p in _split_top_level(decl) if p.strip())
 
 
 _DATA_LOCATIONS = ("memory", "calldata", "storage")
@@ -765,7 +1226,7 @@ def _ref_param_indices(params_decl: str) -> tuple[int, ...]:
     not misread as a reference type.
     """
     out: list[int] = []
-    for i, p in enumerate(x for x in params_decl.split(",") if x.strip()):
+    for i, p in enumerate(x for x in _split_top_level(params_decl) if x.strip()):
         if any(loc in p.split() for loc in _DATA_LOCATIONS):
             out.append(i)
     return tuple(out)
@@ -792,12 +1253,13 @@ def _contract_body(source_text: str, name: str) -> str:
         rf"\b(?:abstract\s+contract|contract)\s+{re.escape(name)}\b", source_text)
     if not m:
         return source_text
-    start = source_text.find("{", m.end())
+    scan = _blank_sol(source_text)
+    start = scan.find("{", m.end())
     if start == -1:
         return source_text
     depth = 0
-    for i in range(start, len(source_text)):
-        c = source_text[i]
+    for i in range(start, len(scan)):
+        c = scan[i]
         if c == "{":
             depth += 1
         elif c == "}":
@@ -879,15 +1341,25 @@ def _primary_contract(source_text: str, fallback: str) -> str:
     resolve to ``Vault``, not ``IVault``. Falls back to the first declaration of
     any kind (then *fallback*) when no concrete contract is present. (#1801)
     """
-    first: str | None = None
-    for m in _DECL_KIND_RE.finditer(source_text):
-        kind = m.group(1).split()[0]
-        name = m.group(2)
-        if first is None:
-            first = name
-        if kind == "contract":
-            return name
-    return first or fallback
+    # Scan comment-blanked source: the NatSpec phrase "This contract implements
+    # …" was otherwise parsed as a declaration named `implements`, which became
+    # the import symbol, the state-variable type and the `new` expression — and
+    # is a reserved keyword, so the suite could not even tokenise. (#2242)
+    return _concrete_contracts(source_text)[0] if _concrete_contracts(source_text) \
+        else (_declared_names(source_text)[0] if _declared_names(source_text) else fallback)
+
+
+def _declared_names(source_text: str) -> list[str]:
+    """Every declaration name in *source_text*, comment-safe. (#2242)"""
+    return [m.group(2) for m in _DECL_KIND_RE.finditer(_blank_sol(source_text))]
+
+
+def _concrete_contracts(source_text: str) -> list[str]:
+    """Names of plain (instantiable) ``contract`` declarations. (#2242, #2256)"""
+    return [
+        m.group(2) for m in _DECL_KIND_RE.finditer(_blank_sol(source_text))
+        if m.group(1).split()[0] == "contract"
+    ]
 
 
 _CHECKABLE_OP_RE = re.compile(r"==|!=|<=|>=|<|>|&&|\|\|")
@@ -895,6 +1367,10 @@ _CHECKABLE_OP_RE = re.compile(r"==|!=|<=|>=|<|>|&&|\|\|")
 # shape that compiles when promoted to an assertion — not just the word
 # "target" appearing in prose. (#1801)
 _TARGET_MEMBER_RE = re.compile(r"\btarget\s*\.\s*[A-Za-z_]")
+# The character set a Solidity boolean expression may be built from. Anything
+# outside it (sentence punctuation, section marks, prose commas) means the
+# string is prose that merely *contains* an expression. (#2259, #2243)
+_EXPR_ONLY_RE = re.compile(r"^[A-Za-z0-9_\s.,()\[\]+\-*/%<>=!&|^~'\"]+$")
 
 
 def _looks_checkable(text: str) -> bool:
@@ -907,20 +1383,49 @@ def _looks_checkable(text: str) -> bool:
     the word "target" but no member access, so it stays a reviewer stub rather
     than emitting an ``assertTrue(…)`` that would not compile. (#1801)
     """
-    e = text.strip()
-    return (
-        bool(_CHECKABLE_OP_RE.search(e))
-        and _TARGET_MEMBER_RE.search(e) is not None
-    )
+    e = text.strip().rstrip(";").strip()
+    if not e:
+        return False
+    if not _CHECKABLE_OP_RE.search(e) or _TARGET_MEMBER_RE.search(e) is None:
+        return False
+    # The operator and the `target.` access only had to appear *somewhere*, so
+    # prose with an expression embedded in it — "At all times
+    # target.totalAssets() >= target.totalDebt() must hold (see docs §4)." —
+    # was emitted verbatim inside `assertTrue(...)`. One such entry is a
+    # ParserError that takes the entire generated suite out of the run while
+    # `invariant_coverage` still reports it machine-checked. Require the WHOLE
+    # string to look like an expression. (#2259, #2243)
+    if not _EXPR_ONLY_RE.match(e):
+        return False
+    # Balanced delimiters — an unbalanced tail is prose, not an expression.
+    depth = 0
+    for ch in e:
+        if ch in "([":
+            depth += 1
+        elif ch in ")]":
+            depth -= 1
+            if depth < 0:
+                return False
+    return depth == 0
 
 
 def invariants_from_artefacts(data: dict) -> list[Invariant]:
     """Map an invariants.json artefact to :class:`Invariant` objects."""
     invs: list[Invariant] = []
+    # An artefact may carry an aggregate `invariants` list alongside the
+    # categorised buckets — a shape this reader explicitly supports — so the same
+    # entry appeared twice, was emitted as `invariant_x` and `invariant_x_2`
+    # asserting byte-identical expressions, and inflated the coverage figures p8
+    # reports. De-duplicate by id and by expression. (#2337)
+    seen_ids: set[str] = set()
+    seen_exprs: set[str] = set()
     buckets = list(_INV_CATEGORIES) + ["invariants"]
     for cat in buckets:
         for i, entry in enumerate(data.get(cat) or []):
             if isinstance(entry, str):
+                if entry.strip() in seen_exprs:
+                    continue
+                seen_exprs.add(entry.strip())
                 invs.append(Invariant(f"{cat}_{i}", "", entry))
             elif isinstance(entry, dict):
                 ident = (entry.get("id") or entry.get("name")
@@ -937,6 +1442,14 @@ def invariants_from_artefacts(data: dict) -> list[Invariant]:
                 lang = str(entry.get("expressionLang") or "solidity").lower()
                 if entry.get("expression") and lang not in ("solidity", ""):
                     expr = ""
+                # Re-gate the expression itself. p2's `_looks_checkable` promotes
+                # a description into `expression` on the much looser test "an
+                # operator plus the bare word target", so free-form prose reached
+                # this field and was asserted verbatim — a ParserError that kills
+                # the whole suite while coverage still counts it. p5 asserts
+                # nothing it has not itself judged compilable. (#2243)
+                if str(expr).strip() and not _looks_checkable(str(expr)):
+                    expr = ""
                 desc = (entry.get("description") or entry.get("property")
                         or entry.get("statement") or "")
                 # p2's InvariantEntry has no expression/solidity/check field: the
@@ -946,6 +1459,13 @@ def invariants_from_artefacts(data: dict) -> list[Invariant]:
                 # that can never fail (false formal-verification signal). (#1254)
                 if not str(expr).strip() and _looks_checkable(str(desc)):
                     expr = desc
+                key_id = str(ident).strip()
+                key_expr = str(expr).strip()
+                if key_id in seen_ids or (key_expr and key_expr in seen_exprs):
+                    continue
+                seen_ids.add(key_id)
+                if key_expr:
+                    seen_exprs.add(key_expr)
                 invs.append(Invariant(str(ident), str(expr), str(desc)))
     return invs
 
@@ -1013,8 +1533,9 @@ def generate_from_repo(
     The target is the named contract if given, else the source with the most
     state-changing entry points. When *seed_library* is set, protocol-type
     invariant templates (ERC20, ERC4626, AMM, lending) detected from the target's
-    source are appended to any artefact-supplied invariants, so the suite carries
-    real assertions even without an ``invariants.json``. When *derivation* (an
+    source — plus the conservation invariant over the handler's own ghost
+    accumulators (#2338) — are appended to any artefact-supplied invariants, so
+    the suite carries real assertions even without an ``invariants.json``. When *derivation* (an
     ``invariant-derivation.json`` dict from the taxonomy derivation engine, #1986)
     is supplied, its machine-checkable candidates for the chosen target contract
     are folded in too, so a declaratively-derived invariant becomes a runnable
@@ -1024,17 +1545,30 @@ def generate_from_repo(
     best: tuple[str, str, str, list[EntryPoint]] | None = None
     best_count = -1
     for path, text in sources:
-        # Resolve the concrete contract first, then scope extraction to its body
-        # so interface/base declarations don't inflate the count or duplicate
-        # handlers. (#1801)
-        contract = _primary_contract(text, Path(path).stem)
-        if target_name and contract != target_name:
+        # Consider EVERY concrete contract the file declares, not just the first.
+        # `--target C` used to be matched against the file's single primary
+        # contract, so a non-first contract was unreachable by name (the run
+        # returned "no-target" and wrote nothing, silently ignoring the
+        # auditor's explicit target) and, without `--target`, the first-declared
+        # contract — often a mock or helper — was chosen. (#2301)
+        candidates = _concrete_contracts(text)
+        if not candidates:
+            # No instantiable contract in this file. An interface-only file must
+            # never win selection: `_primary_contract`'s concrete-over-interface
+            # preference applies only *within* a file, so an
+            # `src/interfaces/IVault.sol` whose declarations are all external
+            # non-view could outscore every concrete contract and then be
+            # emitted as `target = new IVault();` →
+            # "TypeError: Cannot instantiate an interface." (#2256)
             continue
-        eps = extract_entry_points(text, contract)
-        state_changing = sum(
-            1 for e in eps if e.mutability not in ("view", "pure"))
-        if state_changing > best_count:
-            best_count, best = state_changing, (path, contract, text, eps)
+        for contract in candidates:
+            if target_name and contract != target_name:
+                continue
+            eps = extract_entry_points(text, contract)
+            state_changing = sum(
+                1 for e in eps if e.mutability not in ("view", "pure"))
+            if state_changing > best_count:
+                best_count, best = state_changing, (path, contract, text, eps)
 
     if best is None or best_count <= 0:
         return {"contract": "", "functions": [], "invariants": [],
@@ -1048,7 +1582,8 @@ def generate_from_repo(
         invariants = _augment_with_derivation(invariants, derivation, contract)
     ctor = _constructor_params(text, contract)
     return write_harness(
-        repo, contract, path, eps, invariants, constructor_params=ctor)
+        repo, contract, path, eps, invariants, constructor_params=ctor,
+        source_text=text, seed_ghosts=seed_library)
 
 
 def fold_into_test_results(existing: dict | None, result: dict) -> dict:
@@ -1062,4 +1597,7 @@ def fold_into_test_results(existing: dict | None, result: dict) -> dict:
     viols = list(data.get("violations") or [])
     viols.extend(result.get("violations") or [])
     data["violations"] = viols
-    return data
+    # Idempotent: folding the same run twice (halmos_check then
+    # formal_verify, or a re-run while tuning) must not duplicate a
+    # violation or a proven property. (#2254, #2295)
+    return dedupe_dynamic_results(data)

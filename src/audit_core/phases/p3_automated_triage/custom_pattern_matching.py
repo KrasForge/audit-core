@@ -23,6 +23,7 @@ from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
     _as_dict,
     _as_str,
     _normalize_severity,
+    _run_meta,
 )
 from audit_core.runner import log, run, save_raw, which
 
@@ -39,17 +40,35 @@ _SARIF_LEVEL_MAP: dict[str, str] = {
 }
 
 
+def _as_list(value: object) -> list:
+    """Coerce a value to a list, treating ``null``/non-list as empty.
+
+    The array counterpart of ``_as_dict``: ``dict.get(k, [])`` only substitutes
+    its default when the *key is absent*, so an explicit ``"runs": null`` (or a
+    scalar where SARIF specifies an array) reached ``for … in None`` and raised
+    out of the parser instead of degrading to zero findings. (#2735)
+    """
+    return value if isinstance(value, list) else []
+
+
 def _sarif_rules(sarif_run: dict) -> list[dict]:
     """Rule metadata from the driver and any extension tool components."""
-    tool = sarif_run.get("tool", {}) or {}
-    rules = list(tool.get("driver", {}).get("rules", []) or [])
-    for ext in tool.get("extensions", []) or []:
-        rules.extend(ext.get("rules", []) or [])
+    tool = _as_dict(sarif_run.get("tool"))
+    rules = [
+        r for r in _as_list(_as_dict(tool.get("driver")).get("rules"))
+        if isinstance(r, dict)
+    ]
+    for ext in _as_list(tool.get("extensions")):
+        rules.extend(
+            r for r in _as_list(_as_dict(ext).get("rules"))
+            if isinstance(r, dict)
+        )
     return rules
 
 
-def _severity_from_score(props: dict | None) -> str | None:
+def _severity_from_score(props: object) -> str | None:
     """Map a SARIF ``security-severity`` (CVSS-like 0-10) to a severity band."""
+    props = _as_dict(props)
     if not props:
         return None
     raw = props.get("security-severity")
@@ -75,6 +94,14 @@ def parse_sarif(raw: str) -> list[StaticAnalysisFinding]:
     from the result ``level``, else the rule's ``defaultConfiguration.level``, else
     the ``security-severity`` property. CodeQL routinely omits the result level and
     encodes severity in ``security-severity``, and references rules by index. (#1029)
+
+    Every level is coerced through ``_as_dict``/``_as_list``/``_as_str``: the
+    parser previously guarded only ``json.loads`` and then assumed each nested
+    level was a dict/list, so valid JSON that is not an object — or a report with
+    an explicit null ``runs``/``tool``/``results``/``physicalLocation``/``region``
+    — raised out of the parser and took the whole phase down, unlike the two
+    sibling parsers in this module. Malformed input degrades to zero findings.
+    (#2735)
     """
     findings: list[StaticAnalysisFinding] = []
     try:
@@ -82,13 +109,18 @@ def parse_sarif(raw: str) -> list[StaticAnalysisFinding]:
     except (json.JSONDecodeError, TypeError):
         return findings
 
-    for sarif_run in data.get("runs", []):
-        tool_name = (
-            sarif_run.get("tool", {}).get("driver", {}).get("name", "")
+    if not isinstance(data, dict):
+        return findings
+
+    for sarif_run in _as_list(data.get("runs")):
+        sarif_run = _as_dict(sarif_run)
+        tool_name = _as_str(
+            _as_dict(_as_dict(sarif_run.get("tool")).get("driver")).get("name")
         )
         rules = _sarif_rules(sarif_run)
-        for result in sarif_run.get("results", []):
-            rule_id = result.get("ruleId", "")
+        for result in _as_list(sarif_run.get("results")):
+            result = _as_dict(result)
+            rule_id = _as_str(result.get("ruleId"))
             idx = result.get("ruleIndex")
             rule: dict = {}
             if isinstance(idx, int) and 0 <= idx < len(rules):
@@ -96,11 +128,11 @@ def parse_sarif(raw: str) -> list[StaticAnalysisFinding]:
             elif rule_id:
                 rule = next((r for r in rules if r.get("id") == rule_id), {}) or {}
             if not rule_id:
-                rule_id = rule.get("id", "") or rule.get("name", "")
+                rule_id = _as_str(rule.get("id")) or _as_str(rule.get("name"))
 
             # Severity: result level, else rule default level, else security-severity.
-            level = result.get("level")
-            dc_level = _as_dict(rule.get("defaultConfiguration")).get("level")
+            level = _as_str(result.get("level"))
+            dc_level = _as_str(_as_dict(rule.get("defaultConfiguration")).get("level"))
             severity = _SARIF_LEVEL_MAP.get(level) if level else None
             if severity is None:
                 severity = _SARIF_LEVEL_MAP.get(dc_level) if dc_level else None
@@ -111,16 +143,17 @@ def parse_sarif(raw: str) -> list[StaticAnalysisFinding]:
                 severity = "Medium"
             # #1030 traceability: retain the native SARIF level label (result
             # level, else the rule's default). Score-only results have no label.
-            raw_sev = _as_str(level) or _as_str(dc_level)
+            raw_sev = level or dc_level
 
             message = _as_str(_as_dict(result.get("message")).get("text"))
             file_path = ""
             line_no = 0
-            locations = result.get("locations", [])
+            locations = _as_list(result.get("locations"))
             if locations:
-                phys = locations[0].get("physicalLocation", {})
-                file_path = phys.get("artifactLocation", {}).get("uri", "")
-                line_no = phys.get("region", {}).get("startLine", 0)
+                phys = _as_dict(_as_dict(locations[0]).get("physicalLocation"))
+                file_path = _as_str(_as_dict(phys.get("artifactLocation")).get("uri"))
+                start = _as_dict(phys.get("region")).get("startLine", 0)
+                line_no = start if isinstance(start, int) else 0
             findings.append(StaticAnalysisFinding(
                 detector=rule_id or tool_name,
                 severity=severity,
@@ -354,10 +387,22 @@ def _collect_tokens(
     """Collect all activation tokens from input artefacts (lowercased)."""
     tokens: set[str] = set()
 
-    # fingerprint.category
+    # fingerprint.category — `surface_scan` is its only producer and emits
+    # compound bucket names joined with ", " ("amm-dex", "amm-dex, lending-cdp"),
+    # while CATEGORY_TRIGGERS holds the bare atoms its own comments annotate as
+    # `# fingerprint.category` ("amm", "dex", "vault", "lending", "bridge").
+    # Adding the whole string as one token meant NO surface_scan category value
+    # could ever activate a rule category — the entire category routing axis was
+    # dead. Split on ", " and on "-" so both the compound name and its atoms are
+    # available. (#2939)
     cat = fingerprint.get("category", "")
-    if cat:
-        tokens.add(cat.lower())
+    if isinstance(cat, str) and cat:
+        for raw_bucket in cat.lower().split(","):
+            bucket = raw_bucket.strip()
+            if not bucket:
+                continue
+            tokens.add(bucket)
+            tokens.update(part for part in bucket.split("-") if part)
 
     # fingerprint.ercsDetected
     for erc in fingerprint.get("ercsDetected", []):
@@ -468,6 +513,13 @@ def run_semgrep_category(
     _log(f"semgrep/{category}: {len(findings)} findings")
 
     return StaticAnalysisRun(
+        # A failed semgrep (unloadable rule dir, bad config, crash) used to be
+        # recorded with the default `status="ok", returnCode=None`, i.e. as a
+        # clean 0-finding run — so `triage_workflow._static_analysis_degraded`
+        # read a custom-rule pass that never ran as non-degraded. `parsed_ok`
+        # keeps semgrep's "issues found" non-zero exit from being filed as a
+        # tool failure. (#2580, #2599)
+        **_run_meta(result, parsed_ok=bool(findings)),
         tool=f"semgrep-custom/{category}",
         command=" ".join(cmd),
         pathFilters=[],
@@ -537,6 +589,10 @@ def run_slither_custom_detector(
     _log(f"slither/{detector_name}: {len(findings)} findings")
 
     return StaticAnalysisRun(
+        # Same as the semgrep wrapper: a target that will not compile exits
+        # non-zero with no JSON, and that must not be recorded as a clean run.
+        # (#2580, #2599)
+        **_run_meta(result, parsed_ok=bool(findings)),
         tool=f"slither-custom/{detector_name}",
         command=" ".join(cmd),
         pathFilters=[],
@@ -571,7 +627,11 @@ def run_codeql(
 
     if result.returncode != 0:
         _log(f"codeql database create failed (exit {result.returncode})")
+        # The failure was detected and then thrown away: the emitted run carried
+        # the defaults `status="ok", returnCode=None`, so downstream triage saw a
+        # clean 0-finding CodeQL pass instead of a degraded one. (#2580, #2599)
         return StaticAnalysisRun(
+            **_run_meta(result),
             tool="codeql", command=" ".join(create_cmd), pathFilters=[], findings=[],
         )
 
@@ -591,18 +651,27 @@ def run_codeql(
     if result.returncode != 0:
         _log(f"codeql database analyze failed (exit {result.returncode})")
         return StaticAnalysisRun(
+            **_run_meta(result),
             tool="codeql", command=" ".join(analyze_cmd), pathFilters=[], findings=[],
         )
 
     findings: list[StaticAnalysisFinding] = []
+    meta = _run_meta(result)
     if sarif_path.is_file():
         raw = sarif_path.read_text()
         save_raw(output_dir, "codeql-sarif", raw)
         findings = parse_sarif(raw)
+    else:
+        # Empty ≠ clean: a zero-exit analyze that wrote no SARIF examined
+        # nothing, so the run must not report `status="ok"` with 0 findings.
+        # (#2580)
+        _log(f"codeql analyze wrote no SARIF at {sarif_path}")
+        meta = {**meta, "status": "error", "error": "analyze produced no SARIF"}
 
     _log(f"codeql: {len(findings)} findings")
 
     return StaticAnalysisRun(
+        **meta,
         tool="codeql",
         command=" ".join(analyze_cmd),
         pathFilters=[],

@@ -266,6 +266,94 @@ def test_non_safe_ignored():
     assert _shapes(NOT_SAFE) == set()
 
 
+# -- guard-brick: an early `return` is a passing path (#2610) ----------------
+
+# Good guard, allowlist idiom: an inline early `return` on the allowed path, then
+# a trailing `revert(...)` for everything else. A passing path exists, so the
+# Safe keeps its guard-removal route and is not bricked.
+GOOD_GUARD_EARLY_RETURN = """
+contract AllowlistGuard is BaseGuard {
+    mapping(address => bool) public allowed;
+    function checkTransaction(
+        address to, uint256 value, bytes memory data,
+        Enum.Operation operation, uint256 safeTxGas, uint256 baseGas,
+        uint256 gasPrice, address gasToken, address payable refundReceiver,
+        bytes memory signatures, address msgSender
+    ) external override {
+        require(operation != Enum.Operation.DelegateCall, "no delegatecall");
+        if (allowed[to]) return;
+        revert("target not allowlisted");
+    }
+    function checkAfterExecution(bytes32 hash, bool success) external override {}
+}
+"""
+
+# Same idiom with the early exit inside a block and a `require(false, ...)` as
+# the deny arm — the closing `}` also resets the statement scan.
+GOOD_GUARD_BLOCK_RETURN = """
+contract AllowlistBlockGuard is BaseGuard {
+    mapping(address => bool) public allowed;
+    event Checked(address to);
+    function checkTransaction(
+        address to, uint256 value, bytes memory data,
+        Enum.Operation operation, uint256 safeTxGas, uint256 baseGas,
+        uint256 gasPrice, address gasToken, address payable refundReceiver,
+        bytes memory signatures, address msgSender
+    ) external override {
+        require(operation != Enum.Operation.DelegateCall, "no delegatecall");
+        if (allowed[to]) {
+            emit Checked(to);
+            return;
+        }
+        require(false, "target not allowlisted");
+    }
+    function checkAfterExecution(bytes32 hash, bool success) external override {}
+}
+"""
+
+# A real brick whose body happens to declare a `returnData` local: the exit
+# search is word-bounded, so an identifier merely starting with `return` must not
+# excuse the unconditional revert.
+BRICK_GUARD_RETURNDATA = """
+contract BrickGuardReturnData is BaseGuard {
+    function checkTransaction(
+        address to, uint256 value, bytes memory data,
+        Enum.Operation operation, uint256 safeTxGas, uint256 baseGas,
+        uint256 gasPrice, address gasToken, address payable refundReceiver,
+        bytes memory signatures, address msgSender
+    ) external override {
+        bytes memory returnData = abi.encode(to, operation);
+        revert("frozen");
+    }
+    function checkAfterExecution(bytes32 hash, bool success) external override {}
+}
+"""
+
+
+def test_guard_early_return_before_revert_is_not_a_brick():
+    # The `if (allowed[to]) return; revert(...)` allowlist idiom has a passing
+    # path, so the Safe can still route the transaction that removes the guard.
+    # The walk reset its statement scan at the `;` after `return`, so the
+    # trailing revert read as statement-initial and unconditional — a
+    # safe-guard-brick false alarm on the most common guard shape there is.
+    # (#2610)
+    assert _shapes(GOOD_GUARD_EARLY_RETURN) == set()
+
+
+def test_guard_block_return_before_require_false_is_not_a_brick():
+    # Same passing path, with the early `return` inside an `if` block and
+    # `require(false, ...)` as the deny arm: the closing `}` reset the statement
+    # scan just as the `;` did, so this too was mis-reported as a brick. (#2610)
+    assert _shapes(GOOD_GUARD_BLOCK_RETURN) == set()
+
+
+def test_guard_brick_still_flagged_with_returndata_local():
+    # The passing-exit search must be word-bounded: a `returnData` local (or a
+    # `returns` clause) is not an exit, so a guard that really does revert on
+    # every path stays flagged. (#2610)
+    assert "safe-guard-brick" in _shapes(BRICK_GUARD_RETURNDATA)
+
+
 def _repo(tmp_path: Path) -> Path:
     repo = tmp_path / "repo"
     (repo / "src").mkdir(parents=True)

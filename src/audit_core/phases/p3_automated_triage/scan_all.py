@@ -100,7 +100,32 @@ _PASSES: tuple[tuple[str, str, str], ...] = (
 #                           users withdraw their own funds while paused is a
 #                           deliberate design), which is indistinguishable at the
 #                           source level from a forgotten guard; opt-in standalone.
-# test_every_scan_findings_module_is_registered pins this exclusion set.
+#   * spec_conformance_scan — diffs the implementation against a reconstructed
+#                           intended policy; without that policy it has no ground
+#                           truth, so it is advisory and opt-in.
+#   * conservation_scan   — sound-analysis passes (semantics track, ADR-006 G2/G3):
+#   * effect_scan           they classify proven-safe / violable / unknown and emit
+#                           the violable+unknown set as review leads for p3/p4, not
+#                           zero-FP confirmed vulns; opt-in standalone, folded in
+#                           via fold_into_static_analysis rather than the aggregate.
+#   * taint_scan          — inter-procedural source-to-sink reachability, run on
+#                           demand rather than in the sweep.
+#   * interval_scan       — semantics-track abstract interpretation (K2): its
+#                           verdicts are proven-safe / violable / unknown over an
+#                           interval domain, and an "unknown" folded into the
+#                           curated aggregate would read as a confirmed vuln.
+#                           Opt-in standalone, like conservation_scan /
+#                           effect_scan. (#3080) (It lives in taint.py,
+#                           so unlike the others it is not a *_scan.py module.)
+# This list had drifted to four entries while six detectors were excluded, and
+# docs/phases.md repeated the short version. (#2668) It then drifted again:
+# conservation_scan and effect_scan were pinned in the guard's allowlist but never
+# named here, and the closing pointer cited a test name that exists nowhere in the
+# repo — so the comment an auditor reads as the source of truth for the curated
+# boundary was both incomplete and unverifiable. (#2739)
+# tests/test_scan_all.py::test_scan_findings_modules_registration_is_accounted_for
+# pins this exclusion set; test_passes_exclusion_note_matches_the_pinned_allowlist
+# keeps this NOTE in step with it.
 
 
 def registered_tools() -> list[str]:

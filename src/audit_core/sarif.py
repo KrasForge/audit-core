@@ -1,9 +1,15 @@
 """SARIF 2.1.0 export for audit-core findings.
 
 Emitting findings as SARIF lights them up in GitHub code scanning, VS Code, and
-CI annotations. The source of truth is ``static-analysis.json`` (whose findings
-carry file + line locations); ``triaged-findings.json`` is used as a
-location-less fallback when no static-analysis findings are present.
+CI annotations. Two finding populations are *merged*: ``static-analysis.json``
+(p3 detector output, carrying file + line) and ``triaged-findings.json`` (the
+p7 severity-calibrated, human-confirmed findings), deduped by finding identity.
+The triaged records used to be a *fallback* gated on "static analysis produced
+nothing", so a single informational detector note was enough to drop every
+manually-confirmed critical from the CI surface. Triaged findings carry no
+location of their own, so ``p4_manual_review/findings.json`` — the only artefact
+that keeps a manual finding's ``file``/``line`` — is joined on the ``sourceId``
+back-ref to give them real SARIF locations. (#2366)
 
 ``report.json`` is read too, but only as an *annotation* source: the 8A.6
 CWE/SWC taxonomy tags (``cwe_swc.py``) are joined onto matching results and
@@ -94,14 +100,62 @@ def _taxonomy_tags(report: dict | None) -> dict[str, dict[str, str]]:
     return tags
 
 
+def _finding_ids(finding: dict) -> list[str]:
+    """The identity keys a finding can be joined/deduped on, in join order.
+
+    A finding travels the pipeline under up to three ids — the report id
+    (H-01), the p6 candidate id (CAND-001) and the original p4 source id
+    (F-001) — so identity has to be checked against all three, the same dual-key
+    resolution 8A already does (``automated_report_prep``). (#2366)
+    """
+    ids: list[str] = []
+    for key in ("id", "findingId", "sourceId"):
+        fid = str(finding.get(key) or "").strip()
+        if fid and fid not in ids:
+            ids.append(fid)
+    return ids
+
+
+def _manual_locations(manual: dict | None) -> dict[str, tuple[str, int]]:
+    """Map each p4 finding id → its ``(file, line)`` source location. (#2366)
+
+    ``p4_manual_review/findings.json`` is the only artefact carrying a manual
+    finding's source location; it is dropped at p6 (candidates keep only a
+    ``sourceId`` back-ref) and the p7 triaged record inherits that back-ref.
+    Without this join a human-confirmed critical reaches GitHub code scanning
+    with no location at all, i.e. unanchored to any line of the audited code.
+    Indexed under every id key so a triaged record resolves either way.
+    """
+    out: dict[str, tuple[str, int]] = {}
+    for mf in (manual or {}).get("findings") or []:
+        if not isinstance(mf, dict):
+            continue
+        file = str(mf.get("file") or "").strip()
+        if not file:
+            continue
+        try:
+            line = int(mf.get("line") or 0)
+        except (TypeError, ValueError):
+            # A malformed line ("~88", null) degrades to a file-only location
+            # rather than raising — an unanchored result still beats no result.
+            line = 0
+        for fid in _finding_ids(mf):
+            out.setdefault(fid, (file, max(line, 0)))
+    return out
+
+
 def findings_to_sarif(static_analysis: dict | None,
                       triaged: dict | None = None,
-                      report: dict | None = None) -> RedactedMapping:
+                      report: dict | None = None,
+                      manual: dict | None = None) -> RedactedMapping:
     """Build a SARIF 2.1.0 document from findings artefacts.
 
-    Prefers ``static-analysis.json`` findings (with locations); falls back to
-    ``triaged-findings.json`` (location-less) only when the former has none.
-    *report* is optional and contributes CWE/SWC tags only (#2201).
+    Merges ``static-analysis.json`` findings (with locations) and the p7
+    ``triaged-findings.json`` findings, deduped by finding identity so a triaged
+    record promoted from a detector hit is emitted once (#2366). *manual* is the
+    p4 ``findings.json``, joined on the ``sourceId`` back-ref to give triaged
+    findings their source location. *report* is optional and contributes
+    CWE/SWC tags only (#2201).
     """
     rules: list[dict] = []
     rule_index: dict[str, int] = {}
@@ -159,9 +213,13 @@ def findings_to_sarif(static_analysis: dict | None,
                 props["security-severity"] = sec
         return rule_index[rule_id]
 
+    # Every finding identity already emitted, so the two populations can be
+    # merged without double-counting the same bug.
+    seen: set[str] = set()
+
     sa = static_analysis or {}
-    for run in sa.get("runs", []):
-        for f in run.get("findings", []):
+    for run in sa.get("runs", []) or []:
+        for f in run.get("findings", []) or []:
             detector = f.get("detector") or "finding"
             severity = f.get("severity", "")
             idx = _rule(detector, severity)
@@ -170,19 +228,33 @@ def findings_to_sarif(static_analysis: dict | None,
                 f.get("description", ""), f.get("file", ""), f.get("line", 0),
             )
             _tag(result, f.get("findingId"), f.get("id"), f.get("sourceId"))
+            seen.update(_finding_ids(f))
             results.append(result)
 
-    # Fallback: triaged findings carry no file/line, so only use them when the
-    # static-analysis pass produced nothing (avoids double-counting).
-    if not results and triaged:
-        for f in triaged.get("findings", []):
-            rule_id = f.get("impactCategory") or "triaged-finding"
-            severity = f.get("severity", "")
-            idx = _rule(rule_id, severity)
-            msg = f.get("title") or f.get("impact") or rule_id
-            result = _result(rule_id, idx, _level_for(severity), msg, "", 0)
-            _tag(result, f.get("id"), f.get("sourceId"))
-            results.append(result)
+    # Merge, don't fall back. The p7 triaged findings are the human-confirmed,
+    # severity-calibrated ones a client acts on; gating them on "static analysis
+    # produced nothing" meant one informational naming-convention note was
+    # enough to omit every manually-confirmed critical from /sarif — the CI and
+    # GitHub code-scanning surface. They are emitted alongside the detector
+    # results, skipped only when a static result already carried the same
+    # finding id, and located via the p4 join. (#2366)
+    locations = _manual_locations(manual)
+    for f in (triaged or {}).get("findings") or []:
+        if not isinstance(f, dict):
+            continue
+        ids = _finding_ids(f)
+        if any(fid in seen for fid in ids):
+            continue
+        seen.update(ids)
+        rule_id = f.get("impactCategory") or "triaged-finding"
+        severity = f.get("severity", "")
+        idx = _rule(rule_id, severity)
+        msg = f.get("title") or f.get("impact") or rule_id
+        file, line = next((locations[fid] for fid in ids if fid in locations),
+                          ("", 0))
+        result = _result(rule_id, idx, _level_for(severity), msg, file, line)
+        _tag(result, f.get("id"), f.get("sourceId"))
+        results.append(result)
 
     sarif_run: dict = {
         "tool": {
@@ -233,7 +305,10 @@ def build_sarif(output_dir: Path) -> RedactedMapping:
     triaged = _load(output_dir / "p7_severity_triage" / "triaged-findings.json")
     # Annotation-only, and optional: a run that never reached p8 still exports.
     report = _load(output_dir / "p8_reporting" / "report.json")
-    return findings_to_sarif(static_analysis, triaged, report)
+    # Location source for the triaged findings; absent (no manual review yet)
+    # just means those results ship without a physical location. (#2366)
+    manual = _load(output_dir / "p4_manual_review" / "findings.json")
+    return findings_to_sarif(static_analysis, triaged, report, manual)
 
 
 def write_sarif(output_dir: Path, baseline: dict | None = None) -> Path:

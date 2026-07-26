@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from audit_core.phases.p3_automated_triage.signature_replay import (
     find_signature_issues,
 )
@@ -335,3 +337,144 @@ class TestRawComponentReplayKey:
         }
         """
         assert "malleable-signature-replay-key" not in _shapes(src)
+
+
+# ── nonce CONSUMPTION, not a nonce word ─────────────────────────────────────
+
+# A relayed claim that signs over a `nonce` parameter but has no nonce storage
+# at all: the signature is fully replayable, yet the bare word suppressed the
+# finding.
+UNCONSUMED_NONCE_PARAM = """
+contract Payout {
+    bytes32 public DOMAIN_SEPARATOR = keccak256(abi.encode(NAME, block.chainid));
+    function claim(address owner, uint256 amount, uint256 nonce, uint256 deadline,
+                   uint8 v, bytes32 r, bytes32 s) external {
+        require(block.timestamp <= deadline, "expired");
+        bytes32 d = keccak256(abi.encode(TYPEHASH, owner, amount, nonce, deadline));
+        require(ecrecover(d, v, r, s) == owner, "bad sig");
+        payable(owner).transfer(amount);
+    }
+}
+"""
+
+
+def test_unconsumed_nonce_param_still_flags_missing_nonce():
+    # `has_nonce` was a word-presence test: naming an unconsumed `uint256 nonce`
+    # parameter that is signed over but never recorded silenced missing-nonce,
+    # hiding a fully replayable signature — the exact bug the pass promises to
+    # catch. Deleting the word alone used to be the only way to get the finding.
+    # (#2748)
+    assert "missing-nonce" in _shapes(UNCONSUMED_NONCE_PARAM)
+
+
+def test_nonce_read_without_store_still_flags_missing_nonce():
+    # Reading a nonce mapping into the digest is not consuming it — without the
+    # increment the same signature replays forever. (#2748)
+    src = """
+    contract C {
+        mapping(address => uint256) public nonces;
+        bytes32 public DOMAIN_SEPARATOR = keccak256(abi.encode(NAME, block.chainid));
+        function claim(address o, uint256 deadline, uint8 v, bytes32 r, bytes32 s) external {
+            require(block.timestamp <= deadline);
+            bytes32 d = keccak256(abi.encode(TYPEHASH, o, nonces[o], deadline));
+            require(ecrecover(d, v, r, s) == o, "bad sig");
+        }
+    }
+    """
+    assert "missing-nonce" in _shapes(src)
+
+
+def test_nonce_equality_check_without_bump_still_flags():
+    # `require(nonce == nonces[o])` compares but never spends the nonce, so the
+    # authorisation is still replayable. (#2748)
+    src = """
+    contract C {
+        mapping(address => uint256) public nonces;
+        bytes32 public DOMAIN_SEPARATOR = keccak256(abi.encode(NAME, block.chainid));
+        function claim(address o, uint256 nonce, uint256 deadline, uint8 v, bytes32 r, bytes32 s)
+            external {
+            require(block.timestamp <= deadline);
+            require(nonce == nonces[o], "bad nonce");
+            require(ecrecover(keccak256(abi.encode(o, nonce, deadline)), v, r, s) == o);
+        }
+    }
+    """
+    assert "missing-nonce" in _shapes(src)
+
+
+@pytest.mark.parametrize("consume", [
+    "nonces[o]++;",                                  # counter increment
+    "nonces[o] += 1;",
+    "++nonces[o];",
+    "nonces[o] = nonces[o] + 1;",
+    "usedNonces[nonce] = true;",                     # nonce-keyed used map
+    "nonceBitmap[o][wordPos] |= bit;",               # Permit2 unordered nonce
+    "_useNonce(o);",                                 # OZ ERC20Permit
+    "_useCheckedNonce(o, nonce);",
+    "_nonces[o].increment();",                       # OZ Counters
+    "usedDigests[keccak256(abi.encode(o, nonce))] = true;",  # consumed digest
+])
+def test_real_nonce_consumption_keeps_the_pass_quiet(consume):
+    # The tightened test must still recognise every idiom that genuinely spends a
+    # nonce — a store, an in-place bump, a spend helper, or a consumed-digest map
+    # — so the fix does not trade the false negative for a false alarm. (#2748)
+    src = """
+    contract C {
+        mapping(address => uint256) public nonces;
+        bytes32 public DOMAIN_SEPARATOR = keccak256(abi.encode(NAME, block.chainid));
+        function claim(address o, uint256 nonce, uint256 deadline, uint8 v, bytes32 r, bytes32 s)
+            external {
+            require(block.timestamp <= deadline);
+            CONSUME
+            require(ecrecover(keccak256(abi.encode(o, nonce, deadline)), v, r, s) == o);
+        }
+    }
+    """.replace("CONSUME", consume)
+    assert "missing-nonce" not in _shapes(src)
+
+
+def test_nonce_store_in_a_called_helper_is_not_flagged():
+    # The verifying function reads the nonce and delegates the store to a helper
+    # in the same file — an ambiguous delegation, so the finding is withheld
+    # rather than guessed. (#2748)
+    src = """
+    contract C {
+        mapping(address => uint256) public nonces;
+        bytes32 public DOMAIN_SEPARATOR = keccak256(abi.encode(NAME, block.chainid));
+        function claim(address o, uint256 deadline, uint8 v, bytes32 r, bytes32 s) external {
+            require(block.timestamp <= deadline);
+            bytes32 d = keccak256(abi.encode(TYPEHASH, o, nonces[o], deadline));
+            require(ecrecover(d, v, r, s) == o, "bad sig");
+            _spend(o);
+        }
+        function _spend(address o) internal { nonces[o]++; }
+    }
+    """
+    assert "missing-nonce" not in _shapes(src)
+
+
+def test_validated_helper_needs_a_consumed_nonce_filewide():
+    # A validated recover-helper delegates the nonce to its caller, so the check
+    # runs file-wide — but a file that only *names* a nonce, never spending one,
+    # must still flag. (#2748)
+    src = """
+    contract C {
+        bytes32 public DOMAIN_SEPARATOR = keccak256(abi.encode(NAME, block.chainid));
+        function claim(address o, uint256 nonce, uint256 deadline, uint8 v, bytes32 r, bytes32 s)
+            external {
+            require(block.timestamp <= deadline);
+            require(_recover(keccak256(abi.encode(o, nonce, deadline)), v, r, s) == o);
+        }
+        function _recover(bytes32 d, uint8 v, bytes32 r, bytes32 s)
+            internal pure returns (address) {
+            return ecrecover(d, v, r, s);
+        }
+    }
+    """
+    assert "missing-nonce" in _shapes(src)
+
+
+def test_digest_keyed_replay_guard_is_not_a_missing_nonce():
+    # A consumed-digest map blocks the replay exactly as a counter does, so the
+    # message-keyed guard must not read as a missing nonce. (#2748)
+    assert "missing-nonce" not in _shapes(MESSAGE_KEYED_REPLAY)

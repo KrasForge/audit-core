@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import tomllib
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -37,6 +38,15 @@ class _DepDef:
     bugFamilies: list[str]
 
 
+# Every pattern must name the dependency it claims. Bare, extremely common
+# Solidity identifiers (``verify``, ``getPrice``, ``exchange``, ``IVault``,
+# ``IPool``, ``DataTypes``, ``nonces``) matched any self-contained contract, so a
+# dependency-free staking contract was reported as depending on Pyth, Curve,
+# MerkleProof, Aave and Balancer — handing Phase 2/4 whole bug-family sets
+# ("Read-only reentrancy (Vyper)", "Virtual price manipulation") for code that
+# touches none of them. A generated false alarm costs an auditor as much as a
+# missed bug, so those alternatives are dropped; each dependency keeps only the
+# tokens that actually identify it. (#2821)
 _DEP_DEFS: list[_DepDef] = [
     # ── Oracles ──────────────────────────────────────────────────────────
     _DepDef(
@@ -58,7 +68,7 @@ _DEP_DEFS: list[_DepDef] = [
         name="Pyth",
         type="oracle",
         pattern=re.compile(
-            r"\b(IPyth|PythStructs|getPrice|getPriceUnsafe|getEmaPrice"
+            r"\b(IPyth|PythStructs|getPriceUnsafe|getEmaPrice"
             r"|PythOracle|getPriceNoOlderThan)\b"
         ),
         bugFamilies=[
@@ -115,7 +125,7 @@ _DEP_DEFS: list[_DepDef] = [
         type="dex",
         pattern=re.compile(
             r"\b(IBalancerVault|IBalancerPool|BalancerFlashLoan"
-            r"|joinPool|exitPool|IVault)\b"
+            r"|joinPool|exitPool)\b"
         ),
         bugFamilies=[
             "Read-only reentrancy (rate manipulation)",
@@ -127,7 +137,7 @@ _DEP_DEFS: list[_DepDef] = [
         name="Curve",
         type="dex",
         pattern=re.compile(
-            r"\b(ICurve|ICurvePool|CurvePool|get_dy|exchange"
+            r"\b(ICurve|ICurvePool|CurvePool|get_dy"
             r"|remove_liquidity_one_coin|StableSwap)\b"
         ),
         bugFamilies=[
@@ -141,8 +151,8 @@ _DEP_DEFS: list[_DepDef] = [
         name="Aave",
         type="lending",
         pattern=re.compile(
-            r"\b(IAave|IPool|ILendingPool|IPoolAddressesProvider"
-            r"|aToken|DataTypes|FlashLoanSimpleReceiverBase)\b"
+            r"\b(IAave|ILendingPool|IPoolAddressesProvider"
+            r"|aToken|FlashLoanSimpleReceiverBase)\b"
         ),
         bugFamilies=[
             "Interest rate model assumptions",
@@ -297,7 +307,7 @@ _DEP_DEFS: list[_DepDef] = [
         type="signature",
         pattern=re.compile(
             r"\b(EIP712|permit|ECDSA\.recover|ecrecover|SignatureChecker"
-            r"|DOMAIN_SEPARATOR|nonces|_useNonce|ERC20Permit)\b"
+            r"|DOMAIN_SEPARATOR|_useNonce|ERC20Permit)\b"
         ),
         bugFamilies=[
             "Signature replay (cross-chain / cross-contract)",
@@ -310,7 +320,7 @@ _DEP_DEFS: list[_DepDef] = [
     _DepDef(
         name="MerkleProof",
         type="signature",
-        pattern=re.compile(r"\b(MerkleProof|merkleRoot|verify|multiProofVerify)\b"),
+        pattern=re.compile(r"\b(MerkleProof|merkleRoot|multiProofVerify)\b"),
         bugFamilies=[
             "Leaf vs internal node collision (second preimage)",
             "Multi-claim (no leaf uniqueness enforced)",
@@ -318,12 +328,18 @@ _DEP_DEFS: list[_DepDef] = [
         ],
     ),
     # ── OpenZeppelin modules ─────────────────────────────────────────────
+    # Matched as a *statement*, not a line: the previous ``import\s+.*openzeppelin``
+    # form used ``.``, which never crosses a newline, so the wrapped named-import
+    # shape emitted by ``forge fmt`` —
+    #   ``import {\n    AccessControl\n} from "@openzeppelin/…/AccessControl.sol";``
+    # — produced no detection at all and the target read as access-control-free /
+    # guard-free to every later phase. ``[^;]*?`` spans line breaks but stops at
+    # the statement terminator, so one ``import`` can never reach into the next.
+    # (#2826)
     _DepDef(
         name="OpenZeppelin AccessControl",
         type="access-control",
-        pattern=re.compile(
-            r"import\s+.*@openzeppelin.*AccessControl|import\s+.*openzeppelin.*AccessControl"
-        ),
+        pattern=re.compile(r"\bimport\b[^;]*?openzeppelin[^;]*?AccessControl"),
         bugFamilies=[
             "DEFAULT_ADMIN_ROLE not properly managed",
             "Role admin misconfiguration",
@@ -333,9 +349,7 @@ _DEP_DEFS: list[_DepDef] = [
     _DepDef(
         name="OpenZeppelin ReentrancyGuard",
         type="security",
-        pattern=re.compile(
-            r"import\s+.*@openzeppelin.*ReentrancyGuard|import\s+.*openzeppelin.*ReentrancyGuard"
-        ),
+        pattern=re.compile(r"\bimport\b[^;]*?openzeppelin[^;]*?ReentrancyGuard"),
         bugFamilies=[
             "Cross-contract reentrancy (guard only protects same contract)",
             "Read-only reentrancy not covered",
@@ -344,9 +358,7 @@ _DEP_DEFS: list[_DepDef] = [
     _DepDef(
         name="OpenZeppelin Pausable",
         type="security",
-        pattern=re.compile(
-            r"import\s+.*@openzeppelin.*Pausable|import\s+.*openzeppelin.*Pausable"
-        ),
+        pattern=re.compile(r"\bimport\b[^;]*?openzeppelin[^;]*?Pausable"),
         bugFamilies=[
             "Pause/unpause authorization",
             "Functions missing whenNotPaused modifier",
@@ -356,10 +368,13 @@ _DEP_DEFS: list[_DepDef] = [
 
 
 # ── OpenZeppelin import scanner ─────────────────────────────────────────────
+# Statement-scoped for the same reason as the OZ dependency patterns above: the
+# ``import`` keyword and its path sit on different physical lines in the wrapped
+# named-import form, so the old line-bound ``.*`` matched nothing and the
+# ``openzeppelin-imports`` raw artifact was silently never written. (#2826)
 
 _OZ_IMPORT_PATTERN = re.compile(
-    r"""import\s+.*["'](@openzeppelin/[^"']+|openzeppelin-[^"']+)["']""",
-    re.MULTILINE,
+    r"""\bimport\b[^;]*?["'](@openzeppelin/[^"']+|openzeppelin-[^"']+)["']""",
 )
 
 # ── Hardcoded addresses (chain-specific assumptions) ────────────────────────
@@ -379,13 +394,65 @@ class _FileScanResult:
     hardcoded_addresses: list[str] = field(default_factory=list)
 
 
+def _blank_comments(text: str) -> str:
+    """Blank ``//`` and ``/* */`` comments to spaces, preserving length. (#3010)
+
+    Offsets and line numbers are unchanged, so a caller can still map a match
+    back to the real source.
+
+    String literals are deliberately KEPT: an import path is a string literal
+    (``import "@openzeppelin/contracts/access/AccessControl.sol"``) and is the
+    primary evidence for most dependency patterns, so blanking literals would
+    trade a prose false positive for losing every import-based detection. A
+    quote-aware scan still prevents a ``//`` inside a literal from starting a
+    comment.
+    """
+    out = list(text)
+    i, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        if c in "\"'":
+            quote = c
+            i += 1
+            while i < n and text[i] != quote:
+                if text[i] == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                i += 1
+            i += 1                      # step past the closing quote
+            continue
+        if c == "/" and i + 1 < n and text[i + 1] == "/":
+            while i < n and text[i] != "\n":
+                out[i] = " "
+                i += 1
+            continue
+        if c == "/" and i + 1 < n and text[i + 1] == "*":
+            end = text.find("*/", i + 2)
+            end = n if end == -1 else end + 2
+            for j in range(i, end):
+                if text[j] != "\n":
+                    out[j] = " "
+            i = end
+            continue
+        i += 1
+    return "".join(out)
+
+
 def _scan_file(path: Path, rel: str) -> _FileScanResult:
     """Scan a single Solidity file for dependency patterns."""
     result = _FileScanResult(path=rel)
     try:
-        text = path.read_text(errors="replace")
+        raw_text = path.read_text(errors="replace")
     except OSError:
         return result
+
+    # Dependency patterns were matched against the RAW file, comments included —
+    # unlike the sibling p1 detectors, which strip first — so ordinary NatSpec
+    # prose ("see the Chainlink oracle docs", "TODO: migrate off Uniswap")
+    # registered a dependency the contract does not use. Blanking is
+    # length-preserving, so every offset/line the rest of this function derives
+    # still points at the real source. (#3010)
+    text = _blank_comments(raw_text)
 
     for dep_def in _DEP_DEFS:
         if dep_def.pattern.search(text):
@@ -397,15 +464,20 @@ def _scan_file(path: Path, rel: str) -> _FileScanResult:
         if imp not in result.oz_imports:
             result.oz_imports.append(imp)
 
-    # Hardcoded addresses (skip comment lines)
-    for line in text.splitlines():
-        stripped = line.strip()
-        if stripped.startswith("//") or stripped.startswith("*"):
-            continue
-        for m in _HARDCODED_ADDR_PATTERN.finditer(stripped):
-            addr = m.group(1)
-            if addr not in result.hardcoded_addresses:
-                result.hardcoded_addresses.append(addr)
+    # Hardcoded addresses: the blanked text has already dropped every comment —
+    # trailing ``// …`` tails and the opening ``/*`` line included — so a
+    # documented or decommissioned address no longer counts as a hardcoded
+    # dependency. The line-prefix filter that used to stand in for that
+    # (``stripped.startswith("//") or stripped.startswith("*")``) is both
+    # redundant and unsound: it never saw a comment tail, and it dropped whole
+    # lines of real code — a wrapped expression continued with ``* uint256(
+    # uint160(0x…))`` starts with ``*``, so its address literal vanished from
+    # the artifact and a chain-specific assumption read as absent. Run the
+    # pattern over the blanked text directly. (#3227)
+    for m in _HARDCODED_ADDR_PATTERN.finditer(text):
+        addr = m.group(1)
+        if addr not in result.hardcoded_addresses:
+            result.hardcoded_addresses.append(addr)
 
     return result
 
@@ -426,15 +498,26 @@ _SOURCE_DIRS = ("src", "contracts", "solidity", "protocol")
 # none can hold in-scope source.
 _ALWAYS_PRUNE_DIRS = frozenset({"node_modules", "target", ".git", ".hg", ".svn"})
 
-# For the .sol sweep, also prune (at any depth) the test/mock/script dirs that
-# ``_collect_source_files`` already discards — pruning them is result-identical
-# but avoids descending the tree. Foundry's ``lib/`` is pruned at the repo root
-# only (a nested ``lib/`` may hold real library contracts).
+# Vendored / third-party trees, recognised at ANY depth. Only a root-level
+# ``lib``/``node_modules`` counted before, and Soldeer's ``dependencies/``
+# install root (Foundry's current package manager) was neither pruned nor
+# filtered — so a monorepo's ``packages/core/lib/…`` and *every* Soldeer
+# project's vendored contracts were inventoried as project source: a plain vault
+# came back as UUPS-upgradeable on the evidence of a vendored OpenZeppelin file
+# alone, and on a real repo every vendored file landed in ``Dependency.files``.
+# Mirrors the sibling surface_scan's any-depth rule. (#3013)
+_DEP_PATH_PARTS = frozenset({
+    "lib", "libs", "node_modules", "vendor", "third_party", "dependencies",
+})
+
+# For the .sol sweep, also prune (at any depth) the vendored trees above and the
+# test/mock/script dirs that ``_collect_source_files`` already discards — pruning
+# them is result-identical but avoids descending the tree.
 # ``target`` is a Rust/Cargo build-dir concept that never holds ``.sol``; a repo
 # with a developer-named ``target/`` source dir may legitimately hold in-scope
 # Solidity, so it is excluded from the .sol prune set (the Rust/.rs sweeps keep
 # their own ``target`` guard).
-_SOL_PRUNE_DIRS = (_ALWAYS_PRUNE_DIRS - {"target"}) | {
+_SOL_PRUNE_DIRS = (_ALWAYS_PRUNE_DIRS - {"target"}) | _DEP_PATH_PARTS | {
     "test", "tests", "mock", "mocks", "script", "scripts",
 }
 
@@ -445,23 +528,18 @@ def _walk_files(
     suffix: str = "",
     name: str = "",
     prune: frozenset[str] = _ALWAYS_PRUNE_DIRS,
-    prune_top: frozenset[str] = frozenset(),
 ) -> Iterator[Path]:
     """Yield files under *root*, pruning excluded dirs; never follows symlinks.
 
-    Directory names in *prune* are pruned from the walk at any depth, and names
-    in *prune_top* are pruned at the repo root only. ``followlinks=False`` keeps
-    a directory-symlink cycle from hanging the scan. Matches by exact file
-    *name* (e.g. ``Cargo.toml``) or by *suffix* (e.g. ``.sol``); yields every
-    file when neither is given.
+    Directory names in *prune* are pruned from the walk at any depth (the
+    root-only ``prune_top`` variant is gone: vendored trees are now recognised
+    at any depth, #3013). ``followlinks=False`` keeps a directory-symlink cycle
+    from hanging the scan. Matches by exact file *name* (e.g. ``Cargo.toml``) or
+    by *suffix* (e.g. ``.sol``); yields every file when neither is given.
     """
     root_str = os.fspath(root)
     for dirpath, dirnames, filenames in os.walk(root_str, followlinks=False):
-        at_root = dirpath == root_str
-        dirnames[:] = [
-            d for d in dirnames
-            if d not in prune and not (at_root and d in prune_top)
-        ]
+        dirnames[:] = [d for d in dirnames if d not in prune]
         for fn in filenames:
             if name and fn != name:
                 continue
@@ -478,27 +556,39 @@ def _find_source_root(repo: Path) -> Path:
     return repo
 
 
-def _collect_source_files(repo: Path) -> list[Path]:
-    """Collect source .sol files, excluding tests and deps."""
-    all_sol = list(
-        _walk_files(
-            repo, suffix=".sol",
-            prune=_SOL_PRUNE_DIRS, prune_top=frozenset({"lib"}),
-        )
-    )
-    dep_dirs = [repo / d for d in ("lib", "node_modules") if (repo / d).is_dir()]
-    test_dirs = [repo / d for d in ("test", "tests") if (repo / d).is_dir()]
+def _collect_source_files(repo: Path, source_root: Path | None = None) -> list[Path]:
+    """Collect source .sol files under *source_root*, excluding tests and deps.
+
+    The walk always started at ``repo``, so the ``src``/``contracts``/… root
+    ``_find_source_root`` resolved was computed, logged and then ignored: a
+    Hardhat repo logged ``source root: contracts`` while a sibling
+    ``examples/Legacy.sol`` was scanned anyway and its dependencies merged into
+    ``fingerprint.dependencies`` — the operator reading the log believed the
+    scan was confined. Honour the root the caller resolved, the way the sibling
+    control_plane_scan already does (#3002). ``source_root`` defaults to *repo*
+    so a caller that has not resolved one keeps the repo-wide sweep. (#3229)
+    """
+    root = Path(source_root) if source_root and Path(source_root).is_dir() else repo
+    all_sol = list(_walk_files(root, suffix=".sol", prune=_SOL_PRUNE_DIRS))
 
     source_files = []
     for f in all_sol:
         parts = f.relative_to(repo).parts
-        if any(f.is_relative_to(d) for d in dep_dirs):
-            continue
-        if any(f.is_relative_to(d) for d in test_dirs):
+        # Vendored trees (Foundry ``lib/``, npm ``node_modules/``, Soldeer
+        # ``dependencies/``) at any depth — the walk prunes them, this filter
+        # catches anything reached by another route. (#3013)
+        if any(p in _DEP_PATH_PARTS for p in parts[:-1]):
             continue
         if any(p in ("test", "tests", "mock", "mocks") for p in parts):
             continue
-        if f.name.endswith(".t.sol") or f.name.startswith("Test"):
+        # Suffix-based, not a bare "Test" prefix: ``startswith("Test")`` swept up
+        # production contracts like TestnetBridge.sol / TestableVault.sol /
+        # TestToken.sol, dropping them from the whole dependency scan — a
+        # TestnetBridge's LayerZero dependency and its five bug families never
+        # reached the fingerprint, so the bridge lane was never opened. Same rule
+        # (and same defect) as surface_scan #916. (#2828)
+        if (f.name.endswith(".t.sol") or f.name.endswith("Test.sol")
+                or f.name.endswith("Tests.sol")):
             continue
         if "script" in parts or "scripts" in parts:
             continue
@@ -562,15 +652,16 @@ def _collect_oz_imports(scan_results: list[_FileScanResult]) -> list[str]:
     return sorted(imports)
 
 
-# ── vendored lib/ advisory cross-reference ──────────────────────────────────
-# Foundry projects vendor dependencies as git submodules under ``lib/`` and
-# frequently ship no ``package.json`` — so ``npm audit`` / ``yarn audit`` give
-# them zero dependency-CVE coverage. Doc 1.2.4 requires checking those pinned
-# submodule versions against known advisories. This is a small, built-in,
-# offline advisory set (no network dependency): each entry matches a vendored
-# package by its ``package.json`` name or ``lib/`` directory name and flags it
-# when the detected version is below the patched release. ``fixed_in=None``
-# marks a version-independent design caveat (flagged on presence alone).
+# ── vendored dependency advisory cross-reference ────────────────────────────
+# Foundry projects vendor dependencies as git submodules under ``lib/`` (or, with
+# Soldeer, under ``dependencies/``) and frequently ship no ``package.json`` — so
+# ``npm audit`` / ``yarn audit`` give them zero dependency-CVE coverage. Doc
+# 1.2.4 requires checking those pinned versions against known advisories. This is
+# a small, built-in, offline advisory set (no network dependency): each entry
+# matches a vendored package by its ``package.json`` name or its vendored
+# directory name and flags it when the detected version is below the patched
+# release. ``fixed_in=None`` marks a version-independent design caveat (flagged
+# on presence alone).
 
 @dataclass
 class _LibAdvisory:
@@ -683,21 +774,49 @@ def _read_lib_package(sub: Path) -> tuple[str | None, str]:
     )
 
 
-def _scan_lib_advisories(repo: Path) -> list[_LibAdvisoryHit]:
-    """Cross-reference vendored ``lib/`` submodules against the advisory set.
+def _vendored_package_dirs(repo: Path) -> list[Path]:
+    """Return every vendored package directory, across install layouts.
 
-    Degrades gracefully: returns ``[]`` when ``lib/`` is absent, and skips
+    Anchoring the advisory cross-reference to ``lib/`` alone gave Soldeer
+    projects — Foundry's current package manager, which installs to
+    ``dependencies/`` — *zero* dependency-CVE coverage: they ship no root
+    ``package.json`` either, so npm/yarn audit never runs for them and a
+    known-vulnerable pinned OpenZeppelin read as clean. Cover the three layouts:
+    Foundry submodules under ``lib/``, Soldeer under ``dependencies/``, and npm
+    under ``node_modules/`` — where a scoped package (``@openzeppelin/contracts``)
+    lives one level deeper. (#3014)
+    """
+    dirs: list[Path] = []
+    for root_name in ("lib", "dependencies", "node_modules"):
+        root = repo / root_name
+        if not root.is_dir():
+            continue
+        try:
+            subs = sorted(root.iterdir())
+        except OSError:
+            continue
+        for sub in subs:
+            if not sub.is_dir():
+                continue
+            if root_name == "node_modules" and sub.name.startswith("@"):
+                try:
+                    dirs.extend(s for s in sorted(sub.iterdir()) if s.is_dir())
+                except OSError:
+                    pass
+                continue
+            dirs.append(sub)
+    return dirs
+
+
+def _scan_lib_advisories(repo: Path) -> list[_LibAdvisoryHit]:
+    """Cross-reference vendored dependency trees against the advisory set.
+
+    Degrades gracefully: returns ``[]`` when no vendored root exists, and skips
     version-gated advisories when no version can be determined (avoids
     false positives on submodule pins that expose only a commit SHA).
     """
-    lib = repo / "lib"
-    if not lib.is_dir():
-        return []
-
     hits: list[_LibAdvisoryHit] = []
-    for sub in sorted(lib.iterdir()):
-        if not sub.is_dir():
-            continue
+    for sub in _vendored_package_dirs(repo):
         pkg_name, version = _read_lib_package(sub)
         parsed = _parse_semver(version)
         rel = str(sub.relative_to(repo))
@@ -797,8 +916,9 @@ def run_dependency_scan(
     source_root = _find_source_root(repo)
     _log(f"source root: {source_root.relative_to(repo)}")
 
-    # Collect and filter source files
-    source_files = _collect_source_files(repo)
+    # Collect and filter source files. ``source_root`` is passed, not merely
+    # logged, so the sweep is the one the log line above claims. (#3229)
+    source_files = _collect_source_files(repo, source_root)
     in_scope: list[str] = scope.get("inScope", [])
     out_scope: list[str] = scope.get("outOfScope", [])
     if in_scope:
@@ -817,8 +937,12 @@ def run_dependency_scan(
     # Scan all files
     scan_results = [_scan_file(f, str(f.relative_to(repo))) for f in source_files]
 
-    # Build dependencies
-    scope_deps = scope.get("dependencies", [])
+    # Build dependencies. A hand-edited scope.json can carry an explicit
+    # ``"dependencies": null``; ``.get(k, default)`` only covers an ABSENT key,
+    # so the bare default let None through and _build_dependencies raised
+    # TypeError, aborting Phase 1.2.4 instead of degrading — the same
+    # present-but-null class already guarded for ``target`` above. (#3017)
+    scope_deps = scope.get("dependencies") or []
     deps = _build_dependencies(scan_results, scope_deps)
 
     # Collect OZ imports for raw output
@@ -979,8 +1103,16 @@ _SOROBAN_DEP_DEFS: list[_DepDef] = [
 # locate the ``dependencies`` segment and any following ``<name>`` sub-table.
 _CARGO_SECTION_RE = re.compile(r"^\[\s*([^\]]+?)\s*\]")
 
+# A dependency line inside a bare ``[dependencies]`` table. The name may be
+# quoted (``"soroban-sdk" = "20.0"``) and may carry a dotted sub-key — the very
+# common workspace forms ``dep.workspace = true`` / ``dep.version = "…"``.
+# Requiring the bare name to be followed *directly* by ``=`` silently dropped all
+# three shapes, so those dependencies (and their bug families) vanished from the
+# inventory and from the ``cargo-dependencies`` artifact. (#3020)
 _CARGO_DEP_LINE = re.compile(
-    r'^(\w[\w-]*)\s*=', re.MULTILINE,
+    r'^("[^"]+"|\'[^\']+\'|\w[\w-]*)'
+    r'(?:\s*\.\s*(?:"[^"]+"|\'[^\']+\'|\w[\w-]*))*'
+    r'\s*='
 )
 
 
@@ -992,10 +1124,37 @@ def _strip_toml_key(seg: str) -> str:
     return seg
 
 
+def _toml_dep_names(table: object) -> list[str]:
+    """Collect dependency names from a parsed Cargo manifest.
+
+    Harvests the keys of every ``dependencies`` table wherever it sits — top
+    level, ``target.'cfg(…)'.dependencies``, ``workspace.dependencies`` — and
+    never ``dev-dependencies`` / ``build-dependencies``, matching the exclusion
+    the line parser below applies.
+    """
+    names: list[str] = []
+    if not isinstance(table, dict):
+        return names
+    for key, value in table.items():
+        if not isinstance(value, dict):
+            continue
+        if key == "dependencies":
+            names.extend(str(k) for k in value)
+        elif not key.endswith("dependencies"):
+            names.extend(_toml_dep_names(value))
+    return names
+
+
 def _parse_cargo_deps(cargo_text: str) -> list[str]:
     """Extract dependency names from Cargo.toml text (non-dev/build only).
 
-    Handles both Cargo dependency-declaration forms:
+    Parsed with ``tomllib`` first: the line scanner below cannot see a dotted or
+    quoted key (``soroban-sdk.workspace = true``, ``"serde" = "1.0"``) or a
+    multi-line inline table, and lost those dependencies outright. A manifest
+    that does not parse (a template with placeholders, a truncated file) falls
+    back to the line scanner rather than degrading to "no dependencies". (#3020)
+
+    Both Cargo dependency-declaration forms are handled either way:
 
     * the table form — a bare ``[dependencies]`` header followed by
       ``name = ...`` lines, where each key is a dependency name; and
@@ -1006,6 +1165,14 @@ def _parse_cargo_deps(cargo_text: str) -> list[str]:
     ``dev-dependencies`` / ``build-dependencies`` (including their sub-table and
     ``target.*``-scoped variants) are excluded either way.
     """
+    try:
+        return _toml_dep_names(tomllib.loads(cargo_text))
+    except (tomllib.TOMLDecodeError, ValueError, TypeError):
+        return _parse_cargo_deps_lines(cargo_text)
+
+
+def _parse_cargo_deps_lines(cargo_text: str) -> list[str]:
+    """Line-scanner fallback for a Cargo.toml ``tomllib`` cannot parse."""
     deps: list[str] = []
     in_deps_table = False  # currently inside a bare ``[dependencies]`` table
     for line in cargo_text.splitlines():
@@ -1034,7 +1201,9 @@ def _parse_cargo_deps(cargo_text: str) -> list[str]:
         if in_deps_table:
             m = _CARGO_DEP_LINE.match(stripped)
             if m:
-                deps.append(m.group(1))
+                name = _strip_toml_key(m.group(1))
+                if name:
+                    deps.append(name)
     return deps
 
 
@@ -1064,6 +1233,54 @@ _RS_USE_RE = re.compile(r"^[ \t]*(?:pub\s+)?use\s+([^;]+)", re.MULTILINE)
 _RS_EXTERN_CRATE_RE = re.compile(r"^[ \t]*extern\s+crate\s+([\w:]+)", re.MULTILINE)
 _RS_PATH_QUALIFIED_RE = re.compile(r"\b([A-Za-z_]\w*)\s*::")
 
+# ── dev-only Rust code ──────────────────────────────────────────────────────
+# A crate referenced *only* from a test/bench/example/fuzz target is a
+# dev-dependency: ``_parse_cargo_deps`` deliberately excludes those on the Cargo
+# side, but the ``.rs`` sweep walked the whole repo and put them straight back —
+# an ``ed25519-dalek`` used by ``tests/sig.rs`` alone was inventoried as a
+# production dependency, handing the fingerprint "Signature malleability" /
+# "Batch verification assumptions" that no shipped contract code can exhibit.
+# The dirs are pruned from the walk and ``#[cfg(test)]`` items are stripped from
+# the text, so an in-crate unit-test module cannot smuggle one back in. (#3023)
+_RS_PRUNE_DIRS = _ALWAYS_PRUNE_DIRS | {"tests", "benches", "examples", "fuzz"}
+
+_RS_CFG_TEST_RE = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
+
+
+def _strip_cfg_test_items(text: str) -> str:
+    """Blank ``#[cfg(test)]`` items (bodies included) from Rust source. (#3023)
+
+    The attribute may sit on a block item (``#[cfg(test)] mod tests { … }``) or
+    on a single statement (``#[cfg(test)] use foo::Bar;``); the first ``;`` or
+    ``{`` after the attribute decides which, so a statement-scoped attribute
+    never swallows the function body that happens to follow it.
+    """
+    out: list[str] = []
+    pos = 0
+    for m in _RS_CFG_TEST_RE.finditer(text):
+        if m.start() < pos:
+            continue                      # already inside a stripped item
+        semi = text.find(";", m.end())
+        brace = text.find("{", m.end())
+        if brace != -1 and (semi == -1 or brace < semi):
+            depth, end = 0, len(text)
+            for i in range(brace, len(text)):
+                if text[i] == "{":
+                    depth += 1
+                elif text[i] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        end = i + 1
+                        break
+        elif semi != -1:
+            end = semi + 1
+        else:
+            continue
+        out.append(text[pos:m.start()])
+        pos = end
+    out.append(text[pos:])
+    return "".join(out)
+
 
 def _rs_crate_references(text: str) -> str:
     """Return only crate-reference evidence from a ``.rs`` file.
@@ -1073,16 +1290,17 @@ def _rs_crate_references(text: str) -> str:
     crate reference rather than an incidental identifier in a comment or a local
     variable.
     """
+    body = _strip_cfg_test_items(text)
     parts: list[str] = []
     for pat in (_RS_USE_RE, _RS_EXTERN_CRATE_RE, _RS_PATH_QUALIFIED_RE):
-        parts.extend(m.group(1) for m in pat.finditer(text))
+        parts.extend(m.group(1) for m in pat.finditer(body))
     return "\n".join(parts)
 
 
 def _scan_rs_source_deps(repo: Path) -> list[str]:
-    """Scan .rs files for Soroban dependency usage patterns."""
+    """Scan .rs files for Soroban dependency usage patterns (non-dev only)."""
     found: list[str] = []
-    for rs_file in _walk_files(repo, suffix=".rs"):
+    for rs_file in _walk_files(repo, suffix=".rs", prune=_RS_PRUNE_DIRS):
         parts = rs_file.relative_to(repo).parts
         if "target" in parts:
             continue
@@ -1105,12 +1323,25 @@ def _scan_rs_source_deps(repo: Path) -> list[str]:
 
 def _run_cargo_audit(repo: Path, output_dir: Path | None) -> None:
     """Run ``cargo audit`` for known CVEs in Rust dependencies."""
-    if not which("cargo-audit") and not which("cargo"):
+    # Gate on the cargo-audit binary alone (``cargo install cargo-audit`` puts a
+    # ``cargo-audit`` executable on PATH). The old ``not cargo-audit and not
+    # cargo`` guard skipped only when BOTH were missing, so a normal rustup
+    # toolchain without cargo-audit ran the subcommand anyway and persisted
+    # cargo's "error: no such command: `audit`" as ``raw/cargo-audit.txt`` — an
+    # artifact that reads as a completed CVE audit. Empty ≠ clean: record the
+    # skip instead. (#3025)
+    if not which("cargo-audit"):
         _log("cargo-audit not found — skipping")
         return
     _log("cargo audit")
     r = run(["cargo", "audit", "--json"], cwd=repo, timeout=120)
     raw = (r.stdout or "") + (r.stderr or "")
+    # Defence in depth: a stale ``~/.cargo/bin`` entry can leave the binary on
+    # PATH while cargo still fails to resolve the subcommand. That error text is
+    # not an audit result — drop it rather than persist it. (#3025)
+    if "no such command" in raw:
+        _log("cargo audit subcommand unavailable — skipping")
+        return
     if raw.strip():
         # Redact any credential-bearing private-registry URL the tool may echo
         # (e.g. on a registry-auth failure) before persisting the artifact.
@@ -1135,14 +1366,24 @@ def _run_soroban_dependency_scan(
     # Match against known Soroban dep definitions
     dep_map: dict[str, Dependency] = {}
 
-    # Seed from scope.json
-    for sd in scope.get("dependencies", []):
+    # Seed from scope.json. Mirrors the EVM path: ``ScopeDependency`` has no
+    # ``bugFamilies`` field, so resolve known bug families from the registry
+    # (_SOROBAN_DEP_DEFS) at seed time — otherwise the ``if dep_def.name not in
+    # dep_map`` guard below blocks enrichment and a dependency ships with an
+    # EMPTY bugFamilies list precisely because the auditor bothered to list it in
+    # scope. ``or []`` because an explicit ``"bugFamilies": null`` raised
+    # TypeError under the bare ``.get(k, [])`` default. (#2831, #3017)
+    for sd in scope.get("dependencies") or []:
         name = sd.get("name", "")
         if name:
+            dep_def = next((d for d in _SOROBAN_DEP_DEFS if d.name == name), None)
+            bug_families = list(sd.get("bugFamilies") or [])
+            if not bug_families and dep_def:
+                bug_families = list(dep_def.bugFamilies)
             dep_map[name] = Dependency(
                 name=name,
-                type=sd.get("type", ""),
-                bugFamilies=list(sd.get("bugFamilies", [])),
+                type=sd.get("type", "") or (dep_def.type if dep_def else ""),
+                bugFamilies=bug_families,
             )
 
     # Match Cargo.toml names against known defs

@@ -53,8 +53,10 @@ from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
     run_cargo_audit,
     run_cargo_clippy,
     run_mythril,
+    run_pyrometer,
     run_semgrep,
     run_semgrep_custom,
+    run_semgrep_rust,
     run_slither,
     run_solhint,
     run_standard_static_analyzers,
@@ -1566,11 +1568,18 @@ contract BoolLock {
 
 
 class TestStripCommentsF8:
+    # _strip_comments now blanks (rather than deletes) each comment span so the
+    # result is length- and line-preserving, which is what makes it safe to run
+    # over string literals too. (#2589)
     def test_removes_single_line(self):
-        assert _strip_comments("uint x; // comment\nuint y;") == "uint x; \nuint y;"
+        out = _strip_comments("uint x; // comment\nuint y;")
+        assert "comment" not in out
+        assert out.startswith("uint x; ") and out.endswith("\nuint y;")
 
     def test_removes_multi_line(self):
-        assert _strip_comments("a /* multi\nline */ b") == "a  b"
+        out = _strip_comments("a /* multi\nline */ b")
+        assert "multi" not in out and "line" not in out
+        assert out.startswith("a ") and out.endswith(" b")
 
 
 class TestExtractContractBlocks:
@@ -3058,3 +3067,408 @@ class TestWakeRobustness:
         assert findings[0].severity == "Low"
 
 
+
+
+# ── P3 review findings: reentrancy-lock parser + runner degradation ────────
+
+
+class TestFuncSigBodylessDeclaration:
+    """`_RE_FUNC_SIG` must not backtrack catastrophically. (#2559)
+
+    The old qualifier tail `((?:\\w+(?:\\s*\\(...\\))?|returns\\s*\\(...\\))\\s*)*`
+    is exponential in the qualifier length whenever the trailing `\\{` cannot
+    match — i.e. on any bodyless `function …;` declaration — so an ordinary
+    `interface` / `abstract contract` hung Phase 3.1 indefinitely. The parse is
+    driven from a subprocess because `re` does not run signal handlers mid-match:
+    in-process the run never returns, so no timing assertion could be reached.
+    """
+
+    _SCRIPT = (
+        "import sys\n"
+        "from audit_core.phases.p3_automated_triage.standard_static_analyzers "
+        "import _extract_contract_blocks, _parse_functions, _strip_comments\n"
+        "src = open(sys.argv[1]).read()\n"
+        "blocks = _extract_contract_blocks(_strip_comments(src))\n"
+        "print(','.join(sorted(f['name'] for f in _parse_functions(blocks[0][1]))))\n"
+    )
+
+    def _parsed_names(self, tmp_path: Path, src: str) -> list[str]:
+        import subprocess
+        import sys
+
+        target = tmp_path / "T.sol"
+        target.write_text(src)
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-c", self._SCRIPT, str(target)],
+                capture_output=True, text=True, timeout=30,
+            )
+        except subprocess.TimeoutExpired:
+            raise AssertionError(
+                "_RE_FUNC_SIG did not finish in 30s on a bodyless declaration "
+                "— catastrophic backtracking (#2559)"
+            ) from None
+        assert proc.returncode == 0, proc.stderr
+        return [n for n in proc.stdout.strip().split(",") if n]
+
+    def test_bodyless_declarations_parse_in_bounded_time(self, tmp_path: Path):
+        src = (
+            "abstract contract V {\n"
+            "    function deposit(uint256 a) external payable virtual "
+            "override returns (uint256);\n"
+            "    function redeem(uint256 s) external virtual override "
+            "returns (uint256 assets);\n"
+            "}\n"
+        )
+        # A declaration has no body, so it contributes no function.
+        assert self._parsed_names(tmp_path, src) == []
+
+    def test_declaration_then_implementation_still_found(self, tmp_path: Path):
+        # The `;`-terminated declaration must not swallow the implementation
+        # that follows it. (#2559)
+        src = (
+            "contract V {\n"
+            "    uint256 public total;\n"
+            "    function preview(uint256 a) external view returns (uint256);\n"
+            "    function deposit(uint256 a) external { total += a; }\n"
+            "}\n"
+        )
+        assert self._parsed_names(tmp_path, src) == ["deposit"]
+
+
+class TestFuncSigNestedModifierArgument:
+    def test_nested_paren_modifier_matches(self):
+        # `onlyRole(keccak256("PAY"))` — the textbook AccessControl signature —
+        # did not match at all, so the function (and any unguarded external
+        # call inside it) vanished from the reentrancy analysis. (#2592)
+        src = (
+            "contract Payer {\n"
+            '    mapping(address => uint256) public owed;\n'
+            '    function payout(address to) external onlyRole(keccak256("PAY")) {\n'
+            "        owed[to] -= 1;\n"
+            "        payable(to).transfer(1);\n"
+            "    }\n"
+            "}\n"
+        )
+        cname, cbody = _extract_contract_blocks(_strip_comments(src))[0]
+        funcs = _parse_functions(cbody)
+        assert {f["name"] for f in funcs} == {"payout"}
+        for f in funcs:
+            f["contract"] = cname
+        vulns = _detect_unguarded_external_calls(funcs)
+        assert any("payout" in v.function for v in vulns)
+
+    def test_double_nested_paren_modifier_matches(self):
+        # Two levels of nesting — `onlyRole(keccak256(bytes("PAY")))`. (#2592)
+        src = (
+            "contract Payer {\n"
+            "    uint256 public paid;\n"
+            '    function payout() external onlyRole(keccak256(bytes("PAY"))) {\n'
+            "        paid += 1;\n"
+            "    }\n"
+            "}\n"
+        )
+        _cname, cbody = _extract_contract_blocks(_strip_comments(src))[0]
+        assert {f["name"] for f in _parse_functions(cbody)} == {"payout"}
+
+
+class TestStripCommentsStringAware:
+    def test_slashes_in_string_literal_do_not_eat_the_line(self):
+        # `//` inside a string literal started a line comment, truncating the
+        # rest of the line — the function's closing brace disappeared, the
+        # contract block came out unbalanced and the whole contract dropped out
+        # of the reentrancy-lock analysis. (#2589)
+        src = (
+            "contract NFT {\n"
+            "    string public base;\n"
+            "    function setURI() external { base = "
+            'string(abi.encodePacked("https://api.example.com/")); }\n'
+            '    function bump() external { base = "x"; }\n'
+            "}\n"
+        )
+        blocks = _extract_contract_blocks(_strip_comments(src))
+        assert [b[0] for b in blocks] == ["NFT"]
+        names = {f["name"] for f in _parse_functions(blocks[0][1])}
+        assert names == {"setURI", "bump"}
+
+    def test_comment_marker_inside_string_is_not_a_comment(self):
+        out = _strip_comments('a = "x // y"; b = 1;')
+        assert "b = 1;" in out
+
+    def test_quote_inside_comment_does_not_open_a_literal(self):
+        # A stray apostrophe in a comment must not swallow the following code.
+        out = _strip_comments("// it's fine\nuint256 x = 1;")
+        assert "uint256 x = 1;" in out
+
+
+class TestStateWritesResolveToStateVars:
+    def test_local_assignment_is_not_a_state_write(self):
+        # `_RE_STATE_WRITE` recorded every assignment, so the local `amtOut`
+        # counted as a storage slot and a stateless router — no state variables
+        # at all — earned a *critical* unguarded-external-call finding. (#2591)
+        src = (
+            "contract Router {\n"
+            "    function swap(address token, uint256 amtIn) external "
+            "returns (uint256) {\n"
+            "        uint256 amtOut = quote(amtIn);\n"
+            "        IERC20(token).transfer(msg.sender, amtOut);\n"
+            "        return amtOut;\n"
+            "    }\n"
+            "    function quote(uint256 x) internal pure "
+            "returns (uint256) { return x; }\n"
+            "}\n"
+        )
+        cname, cbody = _extract_contract_blocks(_strip_comments(src))[0]
+        funcs = _parse_functions(cbody)
+        for f in funcs:
+            f["contract"] = cname
+        assert funcs[0]["state_writes"] == set()
+        assert _detect_unguarded_external_calls(funcs) == []
+        assert _find_shared_state_conflicts(funcs) == []
+
+    def test_declared_state_variable_write_still_detected(self):
+        src = (
+            "contract Vault {\n"
+            "    mapping(address => uint256) public balances;\n"
+            "    uint256 public total;\n"
+            "    function withdraw(uint256 amt) external {\n"
+            "        uint256 fee = amt / 100;\n"
+            "        balances[msg.sender] -= amt;\n"
+            "        total -= amt - fee;\n"
+            "        payable(msg.sender).transfer(amt);\n"
+            "    }\n"
+            "}\n"
+        )
+        _cname, cbody = _extract_contract_blocks(_strip_comments(src))[0]
+        funcs = _parse_functions(cbody)
+        assert funcs[0]["state_writes"] == {"balances", "total"}
+
+    def test_struct_field_write_resolves_to_the_storage_slot(self):
+        # `positions[id].amount = x` writes the state slot `positions`; the
+        # write regex only sees the trailing member. (#2591)
+        src = (
+            "contract Perp {\n"
+            "    struct P { uint256 amount; }\n"
+            "    mapping(uint256 => P) public positions;\n"
+            "    function close(uint256 id) external {\n"
+            "        positions[id].amount = 0;\n"
+            "    }\n"
+            "}\n"
+        )
+        _cname, cbody = _extract_contract_blocks(_strip_comments(src))[0]
+        funcs = _parse_functions(cbody)
+        assert funcs[0]["state_writes"] == {"positions"}
+
+    def test_local_shadowing_a_state_var_name_is_not_a_write(self):
+        # Declaration form (`uint256 total = …`) is a local even when a state
+        # variable of the same name exists. (#2591)
+        src = (
+            "contract S {\n"
+            "    uint256 public total;\n"
+            "    function peek(uint256 a) external returns (uint256) {\n"
+            "        uint256 total = a + 1;\n"
+            "        return total;\n"
+            "    }\n"
+            "}\n"
+        )
+        _cname, cbody = _extract_contract_blocks(_strip_comments(src))[0]
+        assert _parse_functions(cbody)[0]["state_writes"] == set()
+
+    def test_inherited_slot_resolves_via_the_shared_state_var_set(self, tmp_path: Path):
+        # A derived contract writes slots declared in its base, which lives in
+        # another contract block — the scan passes the union so those writes are
+        # not discarded as locals. (#2591)
+        _write(tmp_path / "src" / "Base.sol", (
+            "contract Base {\n"
+            "    mapping(address => uint256) public balances;\n"
+            "}\n"
+        ))
+        _write(tmp_path / "src" / "Vault.sol", (
+            "contract Vault is Base {\n"
+            "    function withdraw(uint256 amt) external {\n"
+            "        balances[msg.sender] -= amt;\n"
+            "        payable(msg.sender).transfer(amt);\n"
+            "    }\n"
+            "}\n"
+        ))
+        result = scan_reentrancy_lock_scope(tmp_path, {})
+        assert any(
+            v.pattern == "unguarded-external-call" and "withdraw" in v.function
+            for v in result.lockVulnerabilities
+        )
+
+
+class TestQualifierTokenisation:
+    def test_modifier_containing_view_does_not_drop_the_function(self):
+        # `"view" in qualifiers.lower()` matched the modifier name
+        # `onlyReviewer`, dropping the function — and its unguarded external
+        # call — from the entire reentrancy analysis. (#2706)
+        src = (
+            "contract C {\n"
+            "    mapping(address => uint256) public balances;\n"
+            "    function withdraw(address to, uint256 amt) external onlyReviewer {\n"
+            "        balances[to] -= amt;\n"
+            '        (bool ok,) = to.call{value: amt}("");\n'
+            "    }\n"
+            "}\n"
+        )
+        cname, cbody = _extract_contract_blocks(_strip_comments(src))[0]
+        funcs = _parse_functions(cbody)
+        assert {f["name"] for f in funcs} == {"withdraw"}
+        for f in funcs:
+            f["contract"] = cname
+        vulns = _detect_unguarded_external_calls(funcs)
+        assert any("withdraw" in v.function for v in vulns)
+
+    def test_return_parameter_containing_pure_does_not_drop_the_function(self):
+        src = (
+            "contract C {\n"
+            "    uint256 public total;\n"
+            "    function bump() external returns (uint256 purestTotal) {\n"
+            "        total += 1;\n"
+            "        return total;\n"
+            "    }\n"
+            "}\n"
+        )
+        _cname, cbody = _extract_contract_blocks(_strip_comments(src))[0]
+        assert {f["name"] for f in _parse_functions(cbody)} == {"bump"}
+
+    def test_modifier_containing_internal_is_still_external(self):
+        # `"internal" in qual_lower` matched `onlyInternalRouter`, so a genuinely
+        # external function was skipped entirely. (#2706)
+        src = (
+            "contract C {\n"
+            "    uint256 public total;\n"
+            "    function poke() external onlyInternalRouter { total += 1; }\n"
+            "}\n"
+        )
+        _cname, cbody = _extract_contract_blocks(_strip_comments(src))[0]
+        funcs = _parse_functions(cbody)
+        assert [f["name"] for f in funcs] == ["poke"]
+        assert funcs[0]["is_external"] is True
+
+    def test_real_view_and_internal_keywords_are_still_honoured(self):
+        src = (
+            "contract C {\n"
+            "    uint256 public total;\n"
+            "    function peek() external view returns (uint256) { return total; }\n"
+            "    function _bump() internal { total += 1; }\n"
+            "    function bump() external { total += 1; }\n"
+            "}\n"
+        )
+        _cname, cbody = _extract_contract_blocks(_strip_comments(src))[0]
+        assert {f["name"] for f in _parse_functions(cbody)} == {"bump"}
+
+
+class TestInScopeRsFilesSegmentExclusion:
+    def test_does_not_drop_dirs_merely_containing_test_or_target(self, tmp_path: Path):
+        # `"test/" in rel` / `"target/" in rel` dropped in-scope Rust sources
+        # under `contracts/latest/` and `contracts/subtarget/`, so those
+        # contracts were never analysed and the phase read as clean. (#2710)
+        for name in ("latest", "subtarget", "token"):
+            _write(tmp_path / "contracts" / name / "lib.rs", "pub fn f() {}")
+        assert _in_scope_rs_files(tmp_path, {}) == [
+            "contracts/latest/lib.rs",
+            "contracts/subtarget/lib.rs",
+            "contracts/token/lib.rs",
+        ]
+
+    def test_still_excludes_real_test_and_target_segments(self, tmp_path: Path):
+        _write(tmp_path / "target" / "debug" / "build.rs", "pub fn f() {}")
+        _write(tmp_path / "contracts" / "tests" / "it.rs", "pub fn f() {}")
+        _write(tmp_path / "contracts" / "test" / "unit.rs", "pub fn f() {}")
+        _write(tmp_path / "contracts" / "token" / "lib.rs", "pub fn f() {}")
+        assert _in_scope_rs_files(tmp_path, {}) == ["contracts/token/lib.rs"]
+
+
+class TestRunAderynDecodeDegrades:
+    def test_undecodable_report_degrades_instead_of_raising(self, tmp_path: Path):
+        # The report was read with a bare `read_text()`, so one non-UTF-8 byte
+        # raised UnicodeDecodeError out of the wrapper and aborted the whole
+        # Phase 3.1 orchestrator instead of degrading to zero findings. (#2711)
+        (tmp_path / "aderyn-report.json").write_bytes(b'{"high_issues": \xff}')
+        with patch(f"{MOD}.run", return_value=_FakeResult(stdout="", returncode=0)):
+            result = run_aderyn(tmp_path, output_dir=tmp_path)
+        assert result.tool == "aderyn"
+        assert result.findings == []
+
+
+class TestNoTargetRunIsNotClean:
+    def test_pyrometer_without_targets_is_skipped_not_ok(self, tmp_path: Path):
+        # `_run_meta(None)` saw returncode=None and filed status="ok", so a
+        # runner that never launched the tool once looked exactly like a clean
+        # scan and left the artefact-level `degraded` flag False. (#2713)
+        result = run_pyrometer(tmp_path, [], output_dir=tmp_path)
+        assert result.status == "skipped"
+        assert result.error
+        assert result.findings == []
+
+    def test_mythril_without_targets_is_skipped_not_ok(self, tmp_path: Path):
+        result = run_mythril(tmp_path, [], output_dir=tmp_path)
+        assert result.status == "skipped"
+        assert result.error
+        assert result.findings == []
+
+    def test_orchestrator_marks_a_target_less_run_degraded(self, tmp_path: Path):
+        # Only pyrometer is installed and there is nothing for it to analyse:
+        # nothing examined any code, so the artefact must not read as clean.
+        # (#2713)
+        with patch(f"{MOD}.which", side_effect=lambda t: t == "pyrometer"):
+            result = run_standard_static_analyzers(
+                tmp_path, {}, {}, {}, {}, output_dir=tmp_path,
+            )
+        assert [r.status for r in result.runs] == ["skipped"]
+        assert result.degraded is True
+
+
+class TestParsePyrometerLastLine:
+    def test_last_line_keeps_its_description(self):
+        # `raw.find("\n", start)` returns -1 on the final line of an
+        # unterminated buffer and the `end > start` guard threw the description
+        # away, so whether a finding kept its text depended on nothing but a
+        # trailing newline. (#2716)
+        raw = "warn: Contract.sol:42 possible overflow in transfer"
+        findings = _parse_pyrometer_text(raw)
+        assert len(findings) == 1
+        assert findings[0].description == "possible overflow in transfer"
+
+    def test_trailing_newline_gives_the_same_description(self):
+        with_nl = _parse_pyrometer_text(
+            "warn: Contract.sol:42 possible overflow in transfer\n")
+        without_nl = _parse_pyrometer_text(
+            "warn: Contract.sol:42 possible overflow in transfer")
+        assert [f.description for f in with_nl] == [f.description for f in without_nl]
+
+
+class TestRunSemgrepRust:
+    def test_parses_findings(self, tmp_path: Path):
+        # run_semgrep_rust had every body statement uncovered — neither its
+        # happy path nor its degradation path was guarded. (#2822)
+        out = json.dumps({"results": [{
+            "check_id": "rust.lang.security.unsafe-block",
+            "path": "src/lib.rs",
+            "start": {"line": 12},
+            "extra": {"severity": "WARNING", "message": "unsafe block"},
+        }]})
+        with patch(f"{MOD}.run", return_value=_FakeResult(stdout=out)) as m:
+            result = run_semgrep_rust(tmp_path, output_dir=tmp_path)
+        assert m.call_args[0][0] == ["semgrep", "--config", "p/rust", "--json", "."]
+        assert result.tool == "semgrep-rust"
+        assert result.status == "ok"
+        assert len(result.findings) == 1
+        assert result.findings[0].file == "src/lib.rs"
+        assert result.findings[0].severity == "Medium"
+
+    def test_missing_binary_degrades_without_raising(self, tmp_path: Path):
+        # runner.run returns exit 127 for a binary that is not on PATH; the
+        # wrapper must record that as an errored run, never as a clean one and
+        # never as an exception. (#2822)
+        with patch(f"{MOD}.run", return_value=_FakeResult(
+                stdout="", stderr="[runner] `semgrep` could not be executed",
+                returncode=127)):
+            result = run_semgrep_rust(tmp_path, output_dir=tmp_path)
+        assert result.tool == "semgrep-rust"
+        assert result.findings == []
+        assert result.status == "error"
+        assert result.returnCode == 127
+        assert "semgrep" in result.error

@@ -64,6 +64,23 @@ class _Join:
     # (``automated_report_prep``: ``for key in (vf.get("id"), vf.get("sourceId"))``)
     # so an older or partially-written artefact still joins. (#2218)
     ref_fallbacks: tuple[str, ...] = ()
+    # Consumer items whose ``sourcePhase`` (case-folded) is listed here are
+    # dropped before the join is evaluated: their ref field names an id from a
+    # different producer's id-space entirely. (#2377)
+    foreign_source_phases: tuple[str, ...] = ()
+
+
+# ``sourcePhase`` values marking a p6 record whose ``sourceId`` does *not* live
+# in the p4 ``findings.json`` id-space: ``4S`` is a suspicious-site locus
+# (``sourceId = file or function``, the #1965 promotion path), ``5.x`` is a p5
+# violation's ``findingId``, and ``pack-bridge`` is a non-EVM pack finding's
+# source path. Joining those against p4 finding ids compares namespaces that
+# never intersect, so a healthy run whose surviving proven findings all came
+# from suspicious sites was reported as a 0%-hit-rate RED broken join — which
+# exits non-zero and gates CI. They are excluded from the join rather than
+# guessed at: an id-space this check cannot resolve yields no signal, not a
+# false alarm. (#2377)
+_FOREIGN_TO_P4_FINDINGS: tuple[str, ...] = ("4s", "5.x", "pack-bridge")
 
 
 # The finding threaded down the pipeline: manual review → exploitation →
@@ -74,6 +91,7 @@ _JOINS: tuple[_Join, ...] = (
         "exploitation→findings",
         "p6_exploit_development/validated-findings.json", "findings", "sourceId",
         "p4_manual_review/findings.json", "findings", "id",
+        foreign_source_phases=_FOREIGN_TO_P4_FINDINGS,
     ),
     # 7C copies the p6 record's `sourceId` — the *p4* finding id — onto
     # TriagedFinding.sourceId, while `TriagedFinding.id` carries the p6
@@ -153,11 +171,16 @@ def _check_contracts(run_dir: Path) -> list[DoctorFinding]:
 
 
 def _collect_ids(data: object, list_field: str, id_field: str,
-                 fallbacks: tuple[str, ...] = ()) -> list[str]:
+                 fallbacks: tuple[str, ...] = (),
+                 foreign_source_phases: tuple[str, ...] = ()) -> list[str]:
     """Truthy string ids at ``data[list_field][*][id_field]``.
 
     *fallbacks* are extra per-item fields tried, in order, when ``id_field`` is
     absent or blank on that item — one id per item, never several. (#2218)
+
+    *foreign_source_phases* names ``sourcePhase`` values whose id belongs to
+    another producer's id-space; those items contribute no id at all, so they
+    can neither resolve nor fail to resolve against this producer. (#2377)
     """
     if not isinstance(data, dict):
         return []
@@ -167,6 +190,9 @@ def _collect_ids(data: object, list_field: str, id_field: str,
     out: list[str] = []
     for item in items:
         if not isinstance(item, dict):
+            continue
+        phase = item.get("sourcePhase")
+        if isinstance(phase, str) and phase.strip().lower() in foreign_source_phases:
             continue
         for key in (id_field, *fallbacks):
             val = item.get(key)
@@ -184,6 +210,10 @@ def _check_joins(run_dir: Path) -> list[DoctorFinding]:
       threading ids that resolve to nothing).
     * producer ids referenced by *no* present, non-empty consumer → 🟡 dead
       output (produced but read by no downstream phase).
+
+    Consumer records whose ``sourcePhase`` marks a foreign id-space are dropped
+    first; a consumer made up entirely of those carries no reference this join
+    can judge, so it is left unreported rather than called broken. (#2377)
     """
     findings: list[DoctorFinding] = []
     for join in _JOINS:
@@ -193,6 +223,7 @@ def _check_joins(run_dir: Path) -> list[DoctorFinding]:
             continue  # a phase that has not run yet is not an inconsistency
         refs = _collect_ids(
             consumer, join.consumer_list, join.ref_field, join.ref_fallbacks,
+            join.foreign_source_phases,
         )
         producer_ids = _collect_ids(producer, join.producer_list, join.id_field)
         if not producer_ids:

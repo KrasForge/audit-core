@@ -30,10 +30,28 @@ _DELEGATECALL_ASM_RE = re.compile(
 # A contract that declares at least one state variable (rough). A `constant` or
 # `immutable` declaration occupies no proxy storage, so it is not a storage slot
 # a later version can collide with — the negative lookahead skips those. (#1871)
+# The pattern is only line-anchored, so it is run over a body-stripped copy of
+# the source (see _strip_member_bodies) — matched against the raw text a local
+# (`uint256 amount = 1;`) or a struct member (`uint256 totalAssets;`) read as a
+# state variable and fired missing-storage-gap on a contract that declares no
+# state at all. (#2645)
 _STATE_VAR_RE = re.compile(
     r"^\s*(?:mapping\s*\(|address\b|uint\d*\b|int\d*\b|bool\b|bytes\d*\b|string\b)"
     r"(?![^;{}()]*\b(?:constant|immutable)\b)"
     r"[^;{}()]*\b\w+\s*(?:=|;)", re.MULTILINE)
+# Declarations whose brace body holds no contract storage: a function / modifier
+# / constructor body holds locals, a struct or enum body holds member names. An
+# interface / abstract declaration ends in `;` before any `{` and has no body to
+# strip. (#2645)
+_BODY_KEYWORD_RE = re.compile(
+    r"\b(?:function|modifier|constructor|struct|enum|receive|fallback)\b")
+# ERC-7201 namespaced storage: the contract deliberately puts its state in a
+# struct at a computed slot instead of sequential slots, so there is nothing for
+# a later version to collide with and `__gap` does not apply — withhold the
+# shape rather than emit a guess. The annotation is natspec, so it is matched
+# against the *raw* text; strip_noncode has already blanked it out of `text`.
+# (#2645)
+_ERC7201_RE = re.compile(r"@custom:storage-location|erc7201:")
 # A concrete _authorizeUpgrade override (UUPS): captures the modifier / return
 # section between the parameter list and the opening brace. An abstract
 # declaration ending in `;` has no `{` and does not match.
@@ -85,8 +103,12 @@ def _delegatecall_sites(text: str) -> list[tuple[int, str, str]]:
     return sorted(sites, key=lambda s: s[0])
 
 
-def _brace_body(text: str, open_brace: int) -> str:
-    """Text between the brace at ``open_brace`` and its matching close brace."""
+def _brace_end(text: str, open_brace: int) -> int:
+    """Index of the brace matching the one at ``open_brace``.
+
+    Returns ``len(text)`` when the braces never balance — truncated or
+    non-compiling input must degrade to "body runs to EOF", never raise.
+    """
     depth = 0
     for i in range(open_brace, len(text)):
         if text[i] == "{":
@@ -94,8 +116,42 @@ def _brace_body(text: str, open_brace: int) -> str:
         elif text[i] == "}":
             depth -= 1
             if depth == 0:
-                return text[open_brace + 1:i]
-    return text[open_brace + 1:]
+                return i
+    return len(text)
+
+
+def _brace_body(text: str, open_brace: int) -> str:
+    """Text between the brace at ``open_brace`` and its matching close brace."""
+    return text[open_brace + 1:_brace_end(text, open_brace)]
+
+
+def _strip_member_bodies(text: str) -> str:
+    """``text`` with every function / modifier / constructor / struct / enum
+    body blanked out, so only contract-scope declarations survive.
+
+    Blanked spans are replaced character-for-character with spaces (newlines
+    kept), so the result is the same length as *text* and every offset and line
+    number is unchanged. The braces themselves are left in place, so the
+    ``^\\s*`` anchor of ``_STATE_VAR_RE`` cannot run out of a blanked body into
+    the declaration that follows it. (#2645)
+    """
+    out = list(text)
+    pos = 0
+    while True:
+        m = _BODY_KEYWORD_RE.search(text, pos)
+        if m is None:
+            break
+        brace = text.find("{", m.end())
+        semi = text.find(";", m.end())
+        if brace == -1 or (semi != -1 and semi < brace):
+            pos = m.end()        # no body: interface / abstract declaration
+            continue
+        end = _brace_end(text, brace)
+        for i in range(brace + 1, end):
+            if out[i] != "\n":
+                out[i] = " "
+        pos = end                # nested declarations are already blanked
+    return "".join(out)
 
 
 def find_proxy_issues(sources: list[tuple[str, str]]) -> list[ProxyIssue]:
@@ -114,8 +170,12 @@ def find_proxy_issues(sources: list[tuple[str, str]]) -> list[ProxyIssue]:
                 "upgradeable contract", "upgradeable implementation never calls "
                 "_disableInitializers; the implementation can be initialized by anyone"))
 
-        if (upgradeable and not _GAP_RE.search(text)
-                and _STATE_VAR_RE.search(text) and "contract" in text):
+        # Only contract-scope declarations occupy proxy storage, so the state-var
+        # probe runs over the body-stripped text — a local or a struct member is
+        # not a slot a later version can collide with. (#2645)
+        if (upgradeable and not _GAP_RE.search(text) and "contract" in text
+                and not _ERC7201_RE.search(raw)
+                and _STATE_VAR_RE.search(_strip_member_bodies(text))):
             issues.append(ProxyIssue(
                 "missing-storage-gap", path, _line_of(text, upgradeable.start()),
                 "upgradeable contract", "upgradeable contract with state and no "

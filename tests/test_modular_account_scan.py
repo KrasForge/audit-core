@@ -253,6 +253,78 @@ contract CommentNamespaceModule is IValidator {
 """
 
 
+# Stateless ERC-7579 validator: every `<type> <name>;` is a member of `struct Sig`
+# or a local in a function body — the module declares no storage at all, so
+# `unnamespaced-module-storage` must stay quiet. (#2614)
+STATELESS_MODULE = """
+contract StatelessValidator is IValidator {
+    struct Sig {
+        uint256 v;
+        address signer;
+        bytes32 r;
+    }
+
+    function onInstall(bytes calldata data) external {}
+
+    function onUninstall(bytes calldata data) external {}
+
+    function isModuleType(uint256 moduleTypeId) external pure returns (bool) {
+        return moduleTypeId == 1;
+    }
+
+    function validateUserOp(bytes32 h, bytes calldata s) external pure returns (uint256) {
+        address signer = ecrecover(h, 27, bytes32(0), bytes32(0));
+        uint256 ok = 1;
+        return signer == address(0) ? ok : 0;
+    }
+}
+"""
+
+# Stateless module whose only `<type> <name>;` lines are a modifier local and a
+# constructor local — neither is storage. (#2614)
+LOCALS_ONLY_MODULE = """
+contract LocalsOnlyValidator is IValidator {
+    modifier onlyFresh() {
+        uint256 stamp = block.timestamp;
+        require(stamp > 0, "stale");
+        _;
+    }
+
+    constructor() {
+        address deployer = msg.sender;
+        require(deployer != address(0), "bad deployer");
+    }
+
+    function onInstall(bytes calldata data) external onlyFresh {}
+
+    function isModuleType(uint256 moduleTypeId) external pure returns (bool) {
+        return moduleTypeId == 1;
+    }
+}
+"""
+
+# Real storage declared *after* a function body: blanking the nested blocks must
+# not blank the contract-body top level, so the fixed-slot finding still fires
+# and still points at the state variable's own line. (#2614)
+STORAGE_AFTER_FUNCTION_MODULE = """
+contract LateStorageValidator is IValidator {
+    struct Sig {
+        uint256 v;
+    }
+
+    function onInstall(bytes calldata data) external {
+        uint256 local = 1;
+    }
+
+    mapping(address => bool) public enabled;
+
+    function isModuleType(uint256 moduleTypeId) external pure returns (bool) {
+        return moduleTypeId == 1;
+    }
+}
+"""
+
+
 def _shapes(src: str) -> set[str]:
     return {i.shape for i in find_modular_account_issues([("M.sol", src)])}
 
@@ -316,6 +388,33 @@ def test_comment_namespace_marker_does_not_suppress_storage():
     # `erc7201` / `StorageSlot` only in a comment must not mark a fixed-slot module
     # as namespaced; `unnamespaced-module-storage` must still fire. (#1884)
     assert "unnamespaced-module-storage" in _shapes(COMMENT_NAMESPACE_MODULE)
+
+
+def test_struct_members_are_not_module_storage():
+    # `_STATE_VAR_RE` is `^\s*`-anchored over the whole file, so struct members
+    # and function locals read as state variables and `unnamespaced-module-storage`
+    # fired on a stateless ERC-7579 validator that declares no storage — a High-
+    # traffic false alarm on exactly the modules that got namespacing right by
+    # holding no state. (#2614)
+    assert _shapes(STATELESS_MODULE) == set()
+
+
+def test_modifier_and_constructor_locals_are_not_module_storage():
+    # Locals in a modifier / constructor body are not storage either; a module
+    # whose only declarations are those must not be flagged. (#2614)
+    assert _shapes(LOCALS_ONLY_MODULE) == set()
+
+
+def test_real_storage_after_function_still_flagged():
+    # Blanking nested blocks must not swallow the contract-body top level: a real
+    # fixed-slot mapping declared after a function body still fires, anchored to
+    # its own line. (#2614)
+    issues = [i for i in find_modular_account_issues(
+        [("M.sol", STORAGE_AFTER_FUNCTION_MODULE)])
+        if i.shape == "unnamespaced-module-storage"]
+    assert len(issues) == 1
+    line = STORAGE_AFTER_FUNCTION_MODULE.splitlines()[issues[0].line - 1]
+    assert "mapping(address => bool) public enabled;" in line
 
 
 def _repo(tmp_path: Path) -> Path:

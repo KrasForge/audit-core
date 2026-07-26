@@ -180,6 +180,103 @@ def test_real_limit_consumption_still_quiet():
     assert "xerc20-mint-no-rate-limit" not in _shapes(src)
 
 
+# --- regression: rate-limit check stopped at the mint/burn body (#2569) -------
+
+# The canonical defi-wonderland XERC20 shape: `mint`/`burn` are one-line
+# delegations and the per-bridge limit is consumed in `_mintWithCaller` /
+# `_burnWithCaller`.
+CANONICAL_XERC20 = """
+contract XERC20 is IXERC20 {
+    mapping(address => uint256) public mintingLimit;
+
+    function mint(address _user, uint256 _amount) public {
+        _mintWithCaller(msg.sender, _user, _amount);
+    }
+
+    function burn(address _user, uint256 _amount) public {
+        _burnWithCaller(msg.sender, _user, _amount);
+    }
+
+    function _mintWithCaller(address _caller, address _user, uint256 _amount)
+        internal
+    {
+        uint256 _currentLimit = mintingCurrentLimitOf(_caller);
+        if (_currentLimit < _amount) revert IXERC20_NotHighEnoughLimits();
+        _useMinterLimits(_caller, _amount);
+        _mint(_user, _amount);
+    }
+
+    function _burnWithCaller(address _caller, address _user, uint256 _amount)
+        internal
+    {
+        uint256 _currentLimit = burningCurrentLimitOf(_caller);
+        if (_currentLimit < _amount) revert IXERC20_NotHighEnoughLimits();
+        _useBurnerLimits(_caller, _amount);
+        _burn(_user, _amount);
+    }
+}
+"""
+
+# The file *defines* the limit API but `mint` never reaches it — the real bug the
+# detector is for, and the case a "does the file mention the limit API?" fix
+# would wrongly silence.
+LIMIT_API_UNREACHABLE = """
+contract LooseXERC20 is IXERC20 {
+    mapping(address => uint256) public mintingLimit;
+
+    function mint(address to, uint256 amount) external {
+        _mint(to, amount);
+    }
+
+    function _useMinterLimits(address _bridge, uint256 _amount) internal {
+        mintingLimit[_bridge] -= _amount;
+    }
+}
+"""
+
+# Mutually recursive helpers on the call path — the closure walk must terminate.
+MUTUAL_RECURSION = """
+contract RecursiveXERC20 is IXERC20 {
+    mapping(address => uint256) public mintingLimit;
+
+    function mint(address to, uint256 amount) external {
+        _a(to, amount);
+    }
+
+    function _a(address to, uint256 amount) internal {
+        _b(to, amount);
+    }
+
+    function _b(address to, uint256 amount) internal {
+        _a(to, amount);
+        _mint(to, amount);
+    }
+}
+"""
+
+
+def test_canonical_xerc20_delegation_quiet():
+    # `mint`/`burn` that delegate the per-bridge limit consumption to
+    # `_mintWithCaller` / `_burnWithCaller` were flagged HIGH because only the
+    # entry-point body was searched — the canonical xERC20 reference
+    # implementation scored two false positives, the most expensive kind of noise
+    # for an auditor triaging a real bridge token. (#2569)
+    assert "xerc20-mint-no-rate-limit" not in _shapes(CANONICAL_XERC20)
+
+
+def test_limit_api_defined_but_not_called_still_flagged():
+    # Following the call graph must not degrade into "the file mentions the limit
+    # API somewhere": a `mint` that never reaches `_useMinterLimits` mints
+    # unbounded unbacked supply and must still fire. (#2569)
+    assert "xerc20-mint-no-rate-limit" in _shapes(LIMIT_API_UNREACHABLE)
+
+
+def test_mutually_recursive_helpers_terminate():
+    # The intra-file call-closure walk must terminate on self / mutual recursion
+    # and still report the missing rate limit. (#2569)
+    assert "xerc20-mint-no-rate-limit" in _shapes(MUTUAL_RECURSION)
+
+
 def _repo(tmp_path: Path) -> Path:
     repo = tmp_path / "repo"
     (repo / "src").mkdir(parents=True)

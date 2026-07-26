@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from audit_core.phases.p1_fingerprinting import metadata_fingerprint as mfmod
 from audit_core.phases.p1_fingerprinting.metadata_fingerprint import (
     _extract_addresses,
     _find_foundry_artifacts,
@@ -15,6 +16,10 @@ from audit_core.phases.p1_fingerprinting.metadata_fingerprint import (
     parse_hardhat_build_info,
     run_metadata_fingerprint,
 )
+
+#: Canonical 0x-prefixed 20-byte addresses for the on-chain orchestration tests.
+VALID_ADDRESS = "0x1234567890abcdef1234567890abcdef12345678"
+OTHER_ADDRESS = "0xfedcba9876543210fedcba9876543210fedcba98"
 
 # ── CBOR test vectors ──────────────────────────────────────────────────────
 # Built with struct.pack + manual CBOR encoding matching solc output format.
@@ -625,3 +630,436 @@ def test_parse_foundry_artifact_non_dict_toplevel_no_crash(tmp_path):
     parse_foundry_artifact(p)  # must not raise
     p.write_text(json.dumps({"rawMetadata": "123"}))
     parse_foundry_artifact(p)  # scalar rawMetadata must not raise
+
+
+# ── #2732: the on-chain bytecode path must actually run ────────────────────
+
+
+class TestScopeRpcUrl:
+    def test_extract_addresses_carries_rpc_url(self):
+        # The RPC endpoint lives on scope.chains[].rpcUrl; _extract_addresses
+        # dropped it, so the caller had nothing to fetch bytecode with. (#2732)
+        scope = {
+            "chains": [
+                {
+                    "chainId": 1,
+                    "rpcUrl": "https://eth.example",
+                    "addresses": {"vault": "0xAbc"},
+                },
+                {
+                    "chainId": 10,
+                    "rpcUrl": "https://op.example",
+                    "addresses": ["0xDef"],
+                },
+            ]
+        }
+        entries = _extract_addresses(scope)
+        assert entries[0]["rpcUrl"] == "https://eth.example"
+        assert entries[1]["rpcUrl"] == "https://op.example"
+
+    def test_extract_addresses_null_rpc_url_degrades(self):
+        # An explicit null rpcUrl is not covered by get()'s default. (#2732)
+        scope = {
+            "chains": [
+                {"chainId": 1, "rpcUrl": None, "addresses": {"vault": "0xAbc"}}
+            ]
+        }
+        assert _extract_addresses(scope)[0]["rpcUrl"] == ""
+
+    def test_onchain_cbor_footer_is_actually_decoded(self, tmp_path, monkeypatch):
+        # Before: default_rpc came from environment["rpcEndpoints"], a key the
+        # Environment model and environment.json never carry, so `if has_cast
+        # and default_rpc` was unreachable — `cast code` never ran and every
+        # on-chain target was emitted with an empty CborMetadata, i.e. a
+        # contract with an intact metadata footer read exactly like one whose
+        # metadata was stripped (bytecodeHash: none), a real signal. (#2732)
+        calls: list[tuple[str, str]] = []
+
+        def _fake_fetch(address, rpc_url, repo):
+            calls.append((address, rpc_url))
+            return BYTECODE_IPFS
+
+        monkeypatch.setattr(mfmod, "which", lambda tool: tool == "cast")
+        monkeypatch.setattr(mfmod, "_fetch_bytecode_cast", _fake_fetch)
+
+        scope = {
+            "chains": [
+                {
+                    "chainId": 1,
+                    "rpcUrl": "https://eth.example",
+                    "addresses": {"vault": VALID_ADDRESS},
+                }
+            ]
+        }
+        fps = run_metadata_fingerprint(tmp_path, scope=scope, environment={})
+        assert calls == [(VALID_ADDRESS, "https://eth.example")]
+        assert len(fps) == 1
+        assert fps[0].compilerVersion == "0.8.20"
+        assert fps[0].metadataHashType == "ipfs"
+        assert fps[0].cbor.ipfsHash.startswith("1220")
+
+    def test_each_chain_uses_its_own_rpc(self, tmp_path, monkeypatch):
+        # A single default endpoint queried every chain's addresses, so in a
+        # multi-chain scope the L2 address was looked up on the L1 RPC. (#2732)
+        calls: list[tuple[str, str]] = []
+
+        def _fake_fetch(address, rpc_url, repo):
+            calls.append((address, rpc_url))
+            return BYTECODE_IPFS
+
+        monkeypatch.setattr(mfmod, "which", lambda tool: tool == "cast")
+        monkeypatch.setattr(mfmod, "_fetch_bytecode_cast", _fake_fetch)
+
+        scope = {
+            "chains": [
+                {"chainId": 1, "rpcUrl": "https://eth.example",
+                 "addresses": {"vault": VALID_ADDRESS}},
+                {"chainId": 10, "rpcUrl": "https://op.example",
+                 "addresses": {"vault": OTHER_ADDRESS}},
+            ]
+        }
+        run_metadata_fingerprint(tmp_path, scope=scope, environment={})
+        assert calls == [
+            (VALID_ADDRESS, "https://eth.example"),
+            (OTHER_ADDRESS, "https://op.example"),
+        ]
+
+    def test_legacy_environment_endpoint_still_honoured(
+        self, tmp_path, monkeypatch
+    ):
+        # The legacy environment["rpcEndpoints"] key stays a fallback for a
+        # chain entry that carries no rpcUrl of its own. (#2732)
+        calls: list[tuple[str, str]] = []
+
+        def _fake_fetch(address, rpc_url, repo):
+            calls.append((address, rpc_url))
+            return BYTECODE_IPFS
+
+        monkeypatch.setattr(mfmod, "which", lambda tool: tool == "cast")
+        monkeypatch.setattr(mfmod, "_fetch_bytecode_cast", _fake_fetch)
+
+        scope = {"chains": [{"chainId": 1, "addresses": {"vault": VALID_ADDRESS}}]}
+        run_metadata_fingerprint(
+            tmp_path,
+            scope=scope,
+            environment={"rpcEndpoints": ["https://legacy.example"]},
+        )
+        assert calls == [(VALID_ADDRESS, "https://legacy.example")]
+
+
+# ── #2855: scope-supplied labels must not escape into the filesystem ───────
+
+
+class TestRawFilenameSanitisation:
+    def _patched(self, monkeypatch):
+        monkeypatch.setattr(mfmod, "which", lambda tool: tool == "cast")
+        monkeypatch.setattr(
+            mfmod, "_fetch_bytecode_cast", lambda a, r, p: BYTECODE_IPFS
+        )
+
+    def test_label_with_slash_does_not_crash_the_phase(
+        self, tmp_path, monkeypatch
+    ):
+        # A hierarchical scope label ("periphery/Router") was interpolated raw
+        # into the save_raw filename, so the write targeted the non-existent
+        # directory raw/bytecode-periphery/ and the FileNotFoundError propagated
+        # out of run_metadata_fingerprint, killing Phase 1.3.1. (#2855)
+        self._patched(monkeypatch)
+        out = tmp_path / "output"
+        scope = {
+            "chains": [
+                {
+                    "chainId": 1,
+                    "rpcUrl": "https://eth.example",
+                    "addresses": {"periphery/Router": VALID_ADDRESS},
+                }
+            ]
+        }
+        fps = run_metadata_fingerprint(
+            tmp_path, scope=scope, environment={}, output_dir=out
+        )
+        assert len(fps) == 1
+        assert fps[0].compilerVersion == "0.8.20"
+        written = {p.name for p in (out / "raw").glob("*.txt")}
+        assert written == {"bytecode-periphery-router.txt", "cbor-periphery-router.txt"}
+
+    def test_traversing_label_stays_inside_output_dir(self, tmp_path, monkeypatch):
+        # A label like "../../pwned" resolves lexically, so the raw artifact was
+        # written outside output_dir entirely — the path-traversal class
+        # _valid_address was added to bytecode_arch_viz to prevent. (#2855)
+        self._patched(monkeypatch)
+        out = tmp_path / "output"
+        scope = {
+            "chains": [
+                {
+                    "chainId": 1,
+                    "rpcUrl": "https://eth.example",
+                    "addresses": {"../../pwned": VALID_ADDRESS},
+                }
+            ]
+        }
+        run_metadata_fingerprint(
+            tmp_path, scope=scope, environment={}, output_dir=out
+        )
+        written = sorted((out / "raw").glob("*.txt"))
+        assert [p.name for p in written] == [
+            "bytecode-pwned.txt",
+            "cbor-pwned.txt",
+        ]
+        for p in written:
+            assert out in p.resolve().parents
+
+    def test_unnamed_list_address_label_falls_back(self, tmp_path, monkeypatch):
+        # A list-form addresses[] entry has no label; the address itself is
+        # slugged so the filename is still well-formed. (#2855)
+        self._patched(monkeypatch)
+        out = tmp_path / "output"
+        scope = {
+            "chains": [
+                {
+                    "chainId": 1,
+                    "rpcUrl": "https://eth.example",
+                    "addresses": [VALID_ADDRESS],
+                }
+            ]
+        }
+        run_metadata_fingerprint(
+            tmp_path, scope=scope, environment={}, output_dir=out
+        )
+        assert (out / "raw" / f"bytecode-{VALID_ADDRESS.lower()}.txt").exists()
+
+    def test_sourcify_not_queried_for_non_canonical_address(
+        self, tmp_path, monkeypatch
+    ):
+        # The address is interpolated into the Sourcify query string, so a
+        # crafted scope value ("0x..&chainIds=137") could rewrite the chain the
+        # lookup asks about. It is now withheld — and said so in notes, since an
+        # empty sourcifyMatch otherwise reads as "not verified". (#2855)
+        queried: list[str] = []
+
+        def _fake_query(address, chain_id, repo):
+            queried.append(address)
+            return {"status": "perfect"}
+
+        monkeypatch.setattr(mfmod, "which", lambda tool: tool == "curl")
+        monkeypatch.setattr(mfmod, "_query_sourcify", _fake_query)
+
+        scope = {
+            "chains": [
+                {
+                    "chainId": 1,
+                    "addresses": {
+                        "evil": f"{VALID_ADDRESS}&chainIds=137",
+                        "vault": VALID_ADDRESS,
+                    },
+                }
+            ]
+        }
+        fps = run_metadata_fingerprint(tmp_path, scope=scope, environment={})
+        assert queried == [VALID_ADDRESS]
+        assert fps[0].sourcifyMatch == ""
+        assert "not queried" in fps[0].notes
+        assert fps[1].sourcifyMatch == "perfect"
+
+
+# ── #3069: the solc-0.4.x bzzr0 Swarm footer must decode ──────────────────
+
+# map(2): {"solc": bytes(0,4,24), "bzzr0": bytes(32)} — the canonical footer of
+# a contract compiled with solc 0.4.24.  footer len = 0x0032 (50 bytes).
+BYTECODE_BZZR0 = (
+    "60800000000000000000000000000000000000000000"
+    "a264736f6c634300041865627a7a72305820"
+    "abababababababababababababababababababababababababababababababab"
+    "0032"
+)
+
+
+class TestBzzr0Footer:
+    def test_decode_bzzr0(self):
+        # bzzr0 was not in the recognised key set, so it fell into the generic
+        # skip branch: a legacy 0.4.x contract — whose Swarm hash is the only
+        # metadata it carries — decoded to an entirely empty CborMetadata, i.e.
+        # no compiler *and* no metadata hash, which reads downstream as
+        # "metadata stripped / unverifiable deployment". (#3069)
+        cbor = decode_cbor_metadata(BYTECODE_BZZR0)
+        assert cbor.solcVersion == "0.4.24"
+        assert cbor.bzzr1Hash == "ab" * 32
+        assert cbor.ipfsHash == ""
+
+    def test_decode_bzzr0_only_footer(self):
+        # The 0.4.x footer where the Swarm hash is the *whole* map: before the
+        # fix this decoded to CborMetadata(), i.e. no compiler and no metadata
+        # hash for a contract whose metadata is present and parseable. (#3069)
+        body = "60806040" * 8
+        footer = "a165627a7a72305820" + "ab" * 32
+        cbor = decode_cbor_metadata(body + footer + "0029")
+        assert cbor.bzzr1Hash == "ab" * 32
+
+    def test_decode_bzzr0_with_0x_prefix(self):
+        # Same framing path as the other footers. (#3069)
+        cbor = decode_cbor_metadata("0x" + BYTECODE_BZZR0)
+        assert cbor.solcVersion == "0.4.24"
+
+    def test_bzzr1_still_reported_as_bzzr1(self):
+        # Both Swarm variants share CborMetadata's one hash slot, so the key
+        # they came from must be carried separately — a bzzr1 footer must not
+        # start being labelled bzzr0. (#3069)
+        cbor, key = mfmod._decode_cbor_metadata_typed(BYTECODE_BZZR1)
+        assert key == "bzzr1"
+        assert cbor.bzzr1Hash != ""
+
+    def test_no_swarm_hash_reports_no_key(self):
+        # An ipfs-only footer carries no Swarm key at all. (#3069)
+        _, key = mfmod._decode_cbor_metadata_typed(BYTECODE_IPFS)
+        assert key == ""
+
+    def test_metadata_hash_type_is_bzzr0_not_bzzr1(self, tmp_path, monkeypatch):
+        # The recovered hash must be labelled with the key that produced it: a
+        # 0.4.x deployment reported as "bzzr1" would send an auditor comparing
+        # it against the wrong published-metadata scheme. (#3069)
+        monkeypatch.setattr(mfmod, "which", lambda tool: tool == "cast")
+        monkeypatch.setattr(
+            mfmod, "_fetch_bytecode_cast", lambda a, r, p: BYTECODE_BZZR0
+        )
+        scope = {
+            "chains": [
+                {
+                    "chainId": 1,
+                    "rpcUrl": "https://eth.example",
+                    "addresses": {"vault": VALID_ADDRESS},
+                }
+            ]
+        }
+        fps = run_metadata_fingerprint(tmp_path, scope=scope, environment={})
+        assert len(fps) == 1
+        assert fps[0].compilerVersion == "0.4.24"
+        assert fps[0].metadataHash == "ab" * 32
+        assert fps[0].metadataHashType == "bzzr0"
+
+
+# ── #3070: a contract whose name contains "debug" is still in scope ────────
+
+
+class TestDebugNamedArtifacts:
+    def test_contract_named_debug_is_not_dropped(self, tmp_path):
+        # The discovery filter substring-tested the whole filename for "debug",
+        # so a real in-scope contract (DebugToken.sol, Debuggable.sol) was
+        # excluded from metadataFingerprints[] — hiding exactly the
+        # compiler-version / optimizer divergence Phase 1.3.1 exists to
+        # surface. Only the ".dbg." sidecar may be skipped. (#3070)
+        for name in ("DebugToken", "Debuggable", "SafeDebug", "Vault"):
+            d = tmp_path / "out" / f"{name}.sol"
+            d.mkdir(parents=True)
+            (d / f"{name}.json").touch()
+        (tmp_path / "out" / "Vault.sol" / "Vault.dbg.json").touch()
+
+        names = [a.name for a in _find_foundry_artifacts(tmp_path)]
+        assert names == [
+            "DebugToken.json",
+            "Debuggable.json",
+            "SafeDebug.json",
+            "Vault.json",
+        ]
+
+    def test_debug_named_contract_reaches_the_fingerprints(self, tmp_path):
+        # End-to-end: the dropped artifact never reached the inventory. (#3070)
+        meta = {
+            "compiler": {"version": "0.8.20"},
+            "language": "Solidity",
+            "settings": {"evmVersion": "paris"},
+        }
+        _make_foundry_artifact(tmp_path, "DebugToken", meta)
+        fps = run_metadata_fingerprint(
+            tmp_path, scope={}, environment={}, skip_tools=True
+        )
+        assert [fp.notes for fp in fps] == ["out/DebugToken.sol/DebugToken.json"]
+
+
+# ── #3071: a malformed scope.json chains entry must not kill the phase ─────
+
+
+class TestMalformedChainEntries:
+    def test_extract_addresses_skips_non_dict_chain(self):
+        # scope.json is hand-editable and /scope accepts partial input, so a
+        # chains entry can be a bare address string or null; `chain.get(...)`
+        # raised AttributeError instead of skipping it. (#3071)
+        scope = {"chains": ["0xdeadbeef", None, 42]}
+        assert _extract_addresses(scope) == []
+
+    def test_extract_addresses_keeps_the_well_formed_chains(self):
+        # A single malformed sibling must not cost the valid entries. (#3071)
+        scope = {
+            "chains": [
+                "0xdeadbeef",
+                {"chainId": 1, "rpcUrl": "https://eth.example",
+                 "addresses": {"vault": VALID_ADDRESS}},
+            ]
+        }
+        entries = _extract_addresses(scope)
+        assert [e["address"] for e in entries] == [VALID_ADDRESS]
+
+    def test_null_chains_degrades(self):
+        # An explicit null chains is not covered by get()'s default. (#3071)
+        assert _extract_addresses({"chains": None}) == []
+
+    def test_phase_still_parses_local_artifacts(self, tmp_path):
+        # The AttributeError propagated out of run_metadata_fingerprint, so a
+        # single bad scope entry aborted Phase 1.3.1 before the local
+        # build-artifact parsing — which does not depend on scope at all —
+        # could run. (#3071)
+        meta = {
+            "compiler": {"version": "0.8.20"},
+            "language": "Solidity",
+            "settings": {"evmVersion": "paris"},
+        }
+        _make_foundry_artifact(tmp_path, "Vault", meta)
+        fps = run_metadata_fingerprint(
+            tmp_path,
+            scope={"chains": ["0xdeadbeef"]},
+            environment={},
+            skip_tools=True,
+        )
+        assert [fp.compilerVersion for fp in fps] == ["0.8.20"]
+
+
+# ── #3246: each fingerprint owns its Optimizer ────────────────────────────
+
+
+class TestOptimizerNotShared:
+    def test_optimizer_is_per_fingerprint(self, tmp_path):
+        # One Optimizer instance was built per build-info file and handed to
+        # every fingerprint from it, so all contracts of a compilation unit
+        # aliased one mutable value object: a later per-contract normalisation
+        # (fp.optimizer.runs = 0) silently rewrote the optimizer settings
+        # reported for contracts it never touched. (#3246)
+        data = {
+            "solcVersion": "0.8.20",
+            "input": {
+                "settings": {
+                    "evmVersion": "paris",
+                    "optimizer": {"enabled": True, "runs": 200},
+                }
+            },
+            "output": {
+                "contracts": {"a.sol": {"A": {}}, "b.sol": {"B": {}}},
+            },
+        }
+        path = _make_hardhat_build_info(tmp_path, "shared", data)
+        fps = parse_hardhat_build_info(path)
+        assert len(fps) == 2
+        assert fps[0].optimizer is not fps[1].optimizer
+        fps[0].optimizer.runs = 1
+        assert fps[1].optimizer.runs == 200
+
+    def test_fallback_entry_owns_its_optimizer(self, tmp_path):
+        # The no-output-contracts fallback shared the same instance. (#3246)
+        data = {
+            "solcVersion": "0.8.20",
+            "input": {"settings": {"optimizer": {"enabled": True, "runs": 999}}},
+        }
+        path = _make_hardhat_build_info(tmp_path, "nooutput", data)
+        fps = parse_hardhat_build_info(path)
+        assert len(fps) == 1
+        assert fps[0].optimizer.runs == 999
+        fps[0].optimizer.runs = 0
+        assert parse_hardhat_build_info(path)[0].optimizer.runs == 999

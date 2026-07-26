@@ -357,6 +357,31 @@ class TestDetectFormat:
     def test_unknown(self):
         assert _detect_format({"foo": "bar"}) == "unknown"
 
+    def test_forge_suite_named_after_echidna_is_still_forge(self):
+        # The medusa/echidna substrings were tested against a 2000-char blob of
+        # the whole document *before* the structural forge indicator, so a forge
+        # result whose suite id merely contained "echidna" (an Echidna handler
+        # contract kept beside the Foundry tests — a routine layout) was handed
+        # to the echidna parser, which found no tests/results key and returned
+        # nothing. Every run in the file was silently dropped. (#2248)
+        data = {
+            "test/echidna/EchidnaVault.t.sol:EchidnaVaultTest": {
+                "test_results": {
+                    "test_deposit()": {"status": "Failure", "test": "test_deposit()"},
+                },
+            },
+        }
+        assert _detect_format(data) == "forge"
+        assert [r.result for r in parse_forge_test_results(json.dumps(data))] == ["fail"]
+
+    def test_medusa_suite_name_does_not_capture_forge(self):
+        data = {
+            "test/medusa/MedusaVault.t.sol:MedusaVaultTest": {
+                "test_results": {"test_x()": {"status": "Success", "test": "test_x()"}},
+            },
+        }
+        assert _detect_format(data) == "forge"
+
 
 # ── File scanner ─────────────────────────────────────────────────────────
 
@@ -393,6 +418,46 @@ class TestScanResultFiles:
         (sub / "echidna.json").write_text(ECHIDNA_JSON)
         results = scan_result_files(tmp_path)
         assert len(results) == 1
+
+    def test_campaign_output_named_after_an_artefact_word_is_kept(self, tmp_path):
+        # The skip list was matched as a *substring* of the basename, so any
+        # result file whose name merely contained "invariant", "findings",
+        # "report", "exploit", "severity", "threat" or "scope" was dropped —
+        # including the most natural names for an invariant-fuzzing campaign's
+        # own output. A solved (broken) property in one never became a
+        # Violation. (#2247)
+        for name in ("echidna-invariant-run.json", "invariants-fuzz.json",
+                     "medusa-invariant.json", "fuzz-findings.json",
+                     "campaign-report.json"):
+            (tmp_path / name).write_text(ECHIDNA_JSON)
+        found = {p.name for p, _ in scan_result_files(tmp_path)}
+        assert found == {
+            "echidna-invariant-run.json", "invariants-fuzz.json",
+            "medusa-invariant.json", "fuzz-findings.json",
+            "campaign-report.json",
+        }
+
+    def test_our_own_artefacts_are_still_skipped_by_exact_name(self, tmp_path):
+        # The narrower match must still keep the aggregator from re-ingesting
+        # its own output and the p4/p2 artefacts. (#1805, #1810, #2247)
+        for name in ("test-results.json", "test-results-summary.json",
+                     "untested-invariants.json", "findings.json",
+                     "medusa.json", "invariants.json"):
+            (tmp_path / name).write_text(ECHIDNA_JSON)
+        assert scan_result_files(tmp_path) == []
+
+    def test_raw_tool_dumps_are_not_reingested(self, tmp_path):
+        # 5A persists its runner stdout to `raw/cargo-test.txt`; 5C parsed it as
+        # a result file, so the project's own unit tests reappeared as 5C
+        # SuiteRuns and were double-counted against
+        # test-prep.json.existingSuiteResults. (#2330)
+        raw = tmp_path / "raw"
+        raw.mkdir()
+        (raw / "cargo-test.txt").write_text(
+            "test vault::tests::deposit_works ... ok\n"
+            "test result: ok. 1 passed; 0 failed; 0 ignored\n")
+        (raw / "halmos.txt").write_text("[PASS] check_x()\n")
+        assert scan_result_files(tmp_path) == []
 
 
 # ── collect_results_from_file ────────────────────────────────────────────
@@ -535,13 +600,26 @@ class TestUpdateUntestedInvariants:
         assert len(result["invariants"]) == 1
         assert result["invariants"][0]["property"] == "fee <= 100"
 
-    def test_appends_proven(self):
+    def test_proven_go_to_their_own_key_not_into_invariants(self):
+        # Proven properties used to be appended to `invariants` itself, so a
+        # consumer counting `len(untested["invariants"])` — the natural reading
+        # of the filename — counted proven properties as untested and inverted
+        # the metric. (#2292)
         untested = {"invariants": []}
         proven = [ProvenProperty(property="no overflow", tool="certora", scope="global")]
         result = update_untested_invariants(untested, set(), proven)
-        assert len(result["invariants"]) == 1
-        assert result["invariants"][0]["status"] == "proven"
-        assert result["invariants"][0]["property"] == "no overflow"
+        assert result["invariants"] == []
+        assert len(result["provenProperties"]) == 1
+        assert result["provenProperties"][0]["status"] == "proven"
+        assert result["provenProperties"][0]["property"] == "no overflow"
+
+    def test_proven_are_not_duplicated_across_runs(self):
+        # Re-running 5C must not stack the same proven property twice. (#2292)
+        untested: dict = {"invariants": []}
+        proven = [ProvenProperty(property="no overflow", tool="certora", scope="global")]
+        update_untested_invariants(untested, set(), proven)
+        update_untested_invariants(untested, set(), proven)
+        assert len(untested["provenProperties"]) == 1
 
     def test_case_insensitive_removal(self):
         untested = {"invariants": [{"property": "Balance >= 0"}]}
@@ -1029,14 +1107,19 @@ class TestDegradationProvenance:
         )
         assert result.degraded is True
 
-    def test_runner_present_empty_reads_clean(self, tmp_path, monkeypatch):
-        # A runner IS present and the run simply found nothing → clean, NOT
-        # degraded — an empty result reads exactly as before.
+    def test_runner_present_but_nothing_collected_is_still_degraded(
+            self, tmp_path, monkeypatch):
+        # Binary *presence* was the proxy for "a run could have happened", so a
+        # container with forge installed but a non-Foundry target — zero result
+        # files, no autorun — produced `degraded: false` with empty
+        # violations/provenProperties, and p6/p8 read "nothing violated"
+        # instead of "unknown". Nothing collected IS unknown. (#2246)
         monkeypatch.setattr(_mda, "which", lambda _t: "/usr/bin/forge")
         result = run_manual_dynamic_analysis(
             tmp_path, {}, output_dir=tmp_path / "out",
         )
-        assert result.degraded is False
+        assert result.degraded is True
+        assert "produced no results" in result.notes
 
     def test_collected_results_never_degraded(self, tmp_path, monkeypatch):
         # If real results were collected, degraded is False regardless of PATH /
@@ -1309,14 +1392,53 @@ class TestDynIdFromMax1805:
 
 
 class TestMalformedContainerGracefulDegradation1805:
-    def test_findings_non_list_coerced(self):
-        # Low: a malformed non-list "findings" must degrade gracefully, not raise
-        # AttributeError on items.append(...).
-        findings = {"findings": {"not": "a list"}}
+    def test_empty_non_list_findings_coerced(self):
+        # #1805: a malformed non-list "findings" must degrade gracefully, not
+        # raise AttributeError on items.append(...). An *empty* one carries no
+        # content, so coercing it loses nothing.
+        findings = {"findings": {}}
         viols = [Violation(property="bug")]
         result = update_findings_with_violations(findings, viols)
         assert isinstance(result["findings"], list)
         assert result["findings"][0]["title"] == "bug"
+
+    def test_non_empty_non_list_findings_are_never_overwritten(self):
+        """#2361: coercing a NON-EMPTY non-list to [] and then writing the
+        violation rows over it destroyed every manual finding — and the p5
+        write-back persisted that with a plain write_text, bypassing Phase 4's
+        atomic replace and its _refuse_to_overwrite backup, exiting 0 with no
+        warning. Real content in an unrecognised shape is left for a human."""
+        findings = {
+            "meta": {"id": "findings"},
+            "findings": {
+                "F-001": {"title": "Reentrancy", "severity": "critical"},
+                "F-002": {"title": "Rounding"},
+            },
+            "notes": "reviewer notes",
+        }
+        result = update_findings_with_violations(findings, [Violation(property="bug")])
+        assert result["findings"] == {
+            "F-001": {"title": "Reentrancy", "severity": "critical"},
+            "F-002": {"title": "Rounding"},
+        }
+        assert result["notes"] == "reviewer notes"
+
+    def test_bare_list_findings_json_does_not_crash(self):
+        """#2359: `mcp_server._load_findings` documents and supports a bare-list
+        findings.json, but both entrypoints passed it straight in and `.get` on
+        a list raised — aborting the whole Phase-5 collection with no artifact
+        written."""
+        result = update_findings_with_violations(
+            [{"id": "F-001", "title": "Reentrancy", "severity": "critical"}],
+            [Violation(property="bug")],
+        )
+        assert isinstance(result["findings"], list)
+        assert any(r.get("id") == "F-001" for r in result["findings"])
+
+    def test_wholly_unparseable_findings_degrade(self):
+        assert update_findings_with_violations("not-json", [Violation(property="b")]) == {
+            "findings": [],
+        }
 
     def test_invariants_non_list_coerced(self):
         untested = {"invariants": {"bad": 1}}
@@ -1386,3 +1508,149 @@ class TestSkipOwnMedusaConfig1810:
         names = {p.name for p, _ in found}
         assert "medusa.json" not in names          # own config skipped
         assert "medusa-results.json" in names       # real result still detected
+
+
+# ── Phase 5 review: 5C result-collection regressions ─────────────────────
+
+
+class TestUndecidedRunsStayUntested2240:
+    def test_timeout_and_error_are_not_counted_as_tested(self, tmp_path):
+        # The "tested" set excluded only `inconclusive`, so a run the parsers
+        # deliberately classified as `timeout` (budget exhausted) or `error`
+        # (Medusa `not_started`, forge `Skipped`) still counted as tested and
+        # its property was deleted from untested-invariants.json — the report
+        # then showed 0 untested invariants when several were never decided.
+        # (#2240)
+        out = tmp_path / "out"
+        (out / "p4_manual_review").mkdir(parents=True)
+        (out / "p5_dynamic_analysis").mkdir(parents=True)
+        (tmp_path / "echidna-run.json").write_text(json.dumps([
+            {"name": "prop_totalSupplySolvent", "status": "timeout"},
+            {"name": "prop_neverInsolvent", "status": "not_started"},
+            {"name": "prop_decided", "status": "passed"},
+        ]))
+        untested = {"invariants": [
+            {"property": "prop_totalSupplySolvent"},
+            {"property": "prop_neverInsolvent"},
+            {"property": "prop_decided"},
+        ]}
+        run_manual_dynamic_analysis(
+            tmp_path, {}, untested_invariants=untested,
+            output_dir=out / "p5_dynamic_analysis", scan_dirs=[tmp_path],
+        )
+        left = {i["property"] for i in untested["invariants"]}
+        assert left == {"prop_totalSupplySolvent", "prop_neverInsolvent"}
+
+
+class TestEchidnaCounterexample2291:
+    def test_transactions_are_read_as_the_counterexample(self):
+        # Echidna's `--format json` carries the failing call sequence under
+        # `transactions`; only counterexample/reproducer were read, so a solved
+        # property shipped a Violation with no reproduction sequence — precisely
+        # the evidence a p6 PoC needs. (#2291)
+        raw = json.dumps({"tests": [{
+            "contract": "Vault",
+            "name": "echidna_solvency",
+            "status": "solved",
+            "transactions": [{"call": "deposit(1000)"}, {"call": "withdraw(1001)"}],
+        }]})
+        runs, violations = parse_echidna_results(raw)
+        assert len(violations) == 1
+        assert "deposit(1000)" in violations[0].counterexample
+        assert "withdraw(1001)" in violations[0].counterexample
+        assert runs[0].counterexample == violations[0].counterexample
+
+    def test_explicit_counterexample_still_wins(self):
+        raw = json.dumps({"tests": [{
+            "name": "echidna_x", "status": "solved",
+            "counterexample": ["preferred"],
+            "transactions": [{"call": "ignored()"}],
+        }]})
+        _, violations = parse_echidna_results(raw)
+        assert "preferred" in violations[0].counterexample
+        assert "ignored" not in violations[0].counterexample
+
+
+class TestOutputDirConvention2290:
+    def test_p4_feedback_resolves_from_either_convention(self, tmp_path):
+        # Phase 5 split the convention: some tools get the audit-output root,
+        # others the p5 directory. A caller following the "wrong" one resolved
+        # the p4 feedback path from the wrong parent, and the write was then
+        # silently skipped by the `if …parent.is_dir()` guard — the feedback
+        # never landed and no error surfaced. (#2290)
+        from audit_core.phase_inputs import audit_root, phase_output_dir
+
+        root = tmp_path / "audit-output"
+        p5 = root / "p5_dynamic_analysis"
+        assert audit_root(root) == root
+        assert audit_root(p5) == root
+        assert phase_output_dir(root, "p4_manual_review") == root / "p4_manual_review"
+        assert phase_output_dir(p5, "p4_manual_review") == root / "p4_manual_review"
+        # and never double-nests its own phase directory
+        assert phase_output_dir(p5, "p5_dynamic_analysis") == p5
+
+    def test_findings_feedback_lands_when_given_the_root(self, tmp_path):
+        out = tmp_path / "out"
+        (out / "p4_manual_review").mkdir(parents=True)
+        (out / "p5_dynamic_analysis").mkdir(parents=True)
+        (tmp_path / "echidna-run.json").write_text(json.dumps(
+            [{"name": "prop_solvent", "status": "solved"}]))
+        run_manual_dynamic_analysis(
+            tmp_path, {}, findings={"findings": []},
+            output_dir=out, scan_dirs=[tmp_path],
+        )
+        written = json.loads(
+            (out / "p4_manual_review" / "findings.json").read_text())
+        assert [f["title"] for f in written["findings"]] == ["prop_solvent"]
+
+
+class TestUntestedInvariantDescriptionKey2411:
+    def test_p4_recorded_invariant_is_removed_once_phase_5_tests_it(self, tmp_path):
+        # Phase 4's `add_untested_invariant` writes the invariant text into
+        # `description` (UntestedInvariant has no `property` field), but the
+        # removal predicate discriminated on `property or id` — so it fell
+        # through to the synthetic `UI-00N` id and a Phase-4-recorded invariant
+        # that Phase 5 went on to test was never removed, leaving the report
+        # claiming untested coverage that had in fact been checked. (#2411)
+        from audit_core.phases.p4_manual_review.manual_findings import (
+            add_untested_invariant,
+        )
+
+        add_untested_invariant(
+            tmp_path,
+            description="totalSupply == sum(balances)",
+            category="accounting",
+        )
+        untested = json.loads((tmp_path / "untested-invariants.json").read_text())
+        assert untested["invariants"][0]["description"] == "totalSupply == sum(balances)"
+
+        result = update_untested_invariants(
+            untested, {"totalSupply == sum(balances)"}, [],
+        )
+        assert result["invariants"] == []
+
+    def test_untested_description_survives_an_unrelated_run(self, tmp_path):
+        # The converse guard: matching on `description` must not remove an
+        # invariant Phase 5 never decided. (#2411)
+        from audit_core.phases.p4_manual_review.manual_findings import (
+            add_untested_invariant,
+        )
+
+        add_untested_invariant(tmp_path, description="fee <= 100")
+        untested = json.loads((tmp_path / "untested-invariants.json").read_text())
+        result = update_untested_invariants(untested, {"balance >= 0"}, [])
+        assert [it["description"] for it in result["invariants"]] == ["fee <= 100"]
+
+    def test_explicit_id_still_matches(self):
+        # `id` stays an explicit-id match rather than a text fallback, so a run
+        # keyed by the invariant id still clears its row. (#2411)
+        untested = {"invariants": [{"id": "UI-001", "description": "no overflow"}]}
+        result = update_untested_invariants(untested, {"ui-001"}, [])
+        assert result["invariants"] == []
+
+    def test_blank_text_and_blank_id_are_not_matched_by_a_blank_tested_entry(self):
+        # An empty tested-property string must not sweep away every invariant
+        # whose text/id happen to be blank — empty is not a verdict. (#2411)
+        untested = {"invariants": [{"description": ""}, {"description": "x"}]}
+        result = update_untested_invariants(untested, {"  "}, [])
+        assert len(result["invariants"]) == 2

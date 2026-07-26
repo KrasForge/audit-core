@@ -393,6 +393,31 @@ def test_detect_upgrade_model_scans_all_source_dirs(tmp_path: Path) -> None:
     assert _detect_upgrade_model(tmp_path) == "UUPS"
 
 
+def test_detect_upgrade_model_multiple_patterns_is_deterministic(
+    tmp_path: Path, tmp_path_factory,
+) -> None:
+    # A repo carrying two upgrade families was left unpinned: with first-file-
+    # wins the reported model was decided by which source dir a pattern happened
+    # to live in, so swapping the two file bodies flipped the answer and the
+    # second surface was dropped entirely. Phase 2 trust boundaries and the
+    # phase 4 upgradeability lane route off `scope.upgradeModel`, so a dropped
+    # UUPS `_authorizeUpgrade` never gets reviewed. Both models must be reported,
+    # in a fixed order that does not depend on directory or filesystem order.
+    # (#3126)
+    diamond = "function diamondCut(IDiamondCut.FacetCut[] memory c) external {}"
+    uups = "contract P is UUPSUpgradeable { }"
+
+    _write(tmp_path / "src" / "S.sol", diamond)
+    _write(tmp_path / "contracts" / "C.sol", uups)
+    assert _detect_upgrade_model(tmp_path) == "UUPS, Diamond"
+
+    # Same repo, the two bodies swapped between the dirs — same answer.
+    other = tmp_path_factory.mktemp("swapped")
+    _write(other / "src" / "S.sol", uups)
+    _write(other / "contracts" / "C.sol", diamond)
+    assert _detect_upgrade_model(other) == "UUPS, Diamond"
+
+
 # ── orchestrator ────────────────────────────────────────────────────────────
 
 
@@ -832,3 +857,321 @@ def test_run_scope_recon_redacts_remote_credentials(tmp_path: Path) -> None:
     # The raw git-metadata artifact is redacted too.
     raw = (tmp_path / "out" / "raw" / "git-metadata.txt").read_text()
     assert "supersecrettoken" not in raw
+
+
+# ── Phase 0 review: scope-recon regressions ────────────────────────────────
+
+_SR = "audit_core.phases.p0_scoping.scope_recon"
+
+
+def test_audit_report_dates_are_real_dates(tmp_path: Path) -> None:
+    # The second alternative matched any 3-9 word characters rather than a month
+    # and, being leftmost-matching, shadowed the correct numeric parse — so
+    # `audit-2024-01.pdf` came out "2024-audit" and
+    # `trailofbits-2023-final.pdf` "2023-ailofbits". `_render_scope` prints the
+    # value verbatim in the client-facing Previous Audits table. (#2681)
+    from audit_core.phases.p0_scoping.scope_recon import detect_previous_audits
+
+    (tmp_path / "audits").mkdir()
+    for name in ("audit-2024-01.pdf", "trailofbits-2023-final.pdf",
+                 "halborn-jan-2024.pdf", "openzeppelin_2023_09.pdf"):
+        (tmp_path / "audits" / name).write_text("x")
+    dates = {e.reportPath.split("/")[-1]: e.date
+             for e in detect_previous_audits(tmp_path)}
+    assert dates["audit-2024-01.pdf"] == "2024-01"
+    assert dates["halborn-jan-2024.pdf"] == "2024-01"
+    assert dates["openzeppelin_2023_09.pdf"] == "2023-09"
+    # no month to establish → the year alone, never a fabricated one
+    assert dates["trailofbits-2023-final.pdf"] == "2023"
+
+
+def test_custom_source_layout_is_discovered(tmp_path: Path) -> None:
+    # Globbing four hard-coded top-level names left a monorepo with
+    # `inScope: []` while the framework probe still succeeded, so the caller
+    # believed recon had worked and every downstream `if in_scope:` silently
+    # fell back to whole-repo behaviour. `upgradeModel` was empty for the same
+    # reason. (#2687)
+    from audit_core.phases.p0_scoping.scope_recon import run_scope_recon
+
+    (tmp_path / "packages/core/contracts").mkdir(parents=True)
+    (tmp_path / "foundry.toml").write_text(
+        "[profile.default]\nsrc = 'packages/core/contracts'\n")
+    (tmp_path / "packages/core/contracts/Vault.sol").write_text(
+        "contract Vault is UUPSUpgradeable {}")
+    scope = run_scope_recon(tmp_path, skip_tools=True)
+    assert scope.inScope == ["packages/core/contracts/Vault.sol"]
+    assert scope.upgradeModel == "UUPS"
+
+
+def test_nested_layout_falls_back_to_a_whole_repo_walk(tmp_path: Path) -> None:
+    # No configured and no conventional directory: discover rather than yield
+    # an empty scope. (#2687)
+    from audit_core.phases.p0_scoping.scope_recon import detect_solidity_files
+
+    (tmp_path / "modules/vault").mkdir(parents=True)
+    (tmp_path / "modules/vault/Vault.sol").write_text("contract V {}")
+    assert detect_solidity_files(tmp_path) == ["modules/vault/Vault.sol"]
+
+
+def test_prior_scope_json_with_invalid_utf8_is_a_no_op(tmp_path: Path) -> None:
+    # `UnicodeDecodeError` is a ValueError — neither a json.JSONDecodeError nor
+    # an OSError — so one non-UTF-8 byte in a hand-edited scope.json escaped the
+    # guard and aborted the whole of Phase 0.1 after all the recon work,
+    # producing no scope.json at all. (#2692)
+    from audit_core.phases.p0_scoping.scope_recon import run_scope_recon
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "foundry.toml").write_text("[profile.default]")
+    (tmp_path / "src/V.sol").write_text("contract V {}")
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "scope.json").write_bytes(
+        b'{"source": {"competitionUrl": "https://cantina.xyz/c/caf\xe9"}}')
+    scope = run_scope_recon(tmp_path, output_dir=out, skip_tools=True)
+    assert scope.inScope == ["src/V.sol"]
+
+
+def test_generic_doc_dirs_need_the_audit_name_filter(tmp_path: Path) -> None:
+    # The directory branch accepted every .pdf/.md/.html under `security/` and
+    # `reports/`, so a design doc and build output were reported as prior audits
+    # with empty auditor/date — straight into the client-facing scope.md. The
+    # top-level branch always applied the filter. (#2702)
+    from audit_core.phases.p0_scoping.scope_recon import detect_previous_audits
+
+    (tmp_path / "docs/security").mkdir(parents=True)
+    (tmp_path / "reports").mkdir()
+    (tmp_path / "audits").mkdir()
+    (tmp_path / "docs/security/threat-model.md").write_text("x")
+    (tmp_path / "reports/coverage.html").write_text("x")
+    (tmp_path / "audits/whatever.pdf").write_text("x")
+    paths = {e.reportPath for e in detect_previous_audits(tmp_path)}
+    assert paths == {"audits/whatever.pdf"}
+
+
+def test_rust_scoping_covers_crates_and_excludes_mocks(tmp_path: Path) -> None:
+    # `detect_rust_source_files` searched only src/contracts/protocol, so a
+    # Soroban workspace under `crates/` got `inScope: []` — and p3's
+    # `_RS_SOURCE_DIRS` already knew about that layout, so the two modules
+    # disagreed. Its exclusion set also omitted mock/mocks, so `src/mocks/*.rs`
+    # was in scope while `src/mocks/*.sol` was not. (#2707)
+    from audit_core.phases.p0_scoping.scope_recon import detect_rust_source_files
+
+    (tmp_path / "crates/token/src").mkdir(parents=True)
+    (tmp_path / "src/mocks").mkdir(parents=True)
+    (tmp_path / "crates/token/src/lib.rs").write_text("pub fn f() {}")
+    (tmp_path / "src/mocks/fake.rs").write_text("pub fn m() {}")
+    assert detect_rust_source_files(tmp_path) == ["crates/token/src/lib.rs"]
+
+
+def test_cargo_workspace_inheritance_dependency_is_recorded(tmp_path: Path) -> None:
+    # `^([\w-]+)\s*=` required `=` immediately after the crate name, so every
+    # `crate.workspace = true` — the dominant style in multi-crate Soroban repos
+    # — was dropped, and the artifact reported a Soroban target with no
+    # soroban-sdk dependency. (#2961)
+    from audit_core.phases.p0_scoping.scope_recon import detect_dependencies_cargo
+
+    (tmp_path / "Cargo.toml").write_text(
+        '[dependencies]\nsoroban-sdk.workspace = true\nserde = "1.0"\n')
+    names = {d.name for d in detect_dependencies_cargo(tmp_path)}
+    assert names == {"soroban-sdk", "serde"}
+
+
+def test_cargo_git_and_path_deps_do_not_record_a_url_as_version(tmp_path) -> None:
+    # Taking the first quoted string on the line recorded a git URL / a local
+    # filesystem path in `version`, rendered verbatim in the outward-facing
+    # scope.md dependency table. The sub-table branch already got this right.
+    # (#3005)
+    from audit_core.phases.p0_scoping.scope_recon import detect_dependencies_cargo
+
+    (tmp_path / "Cargo.toml").write_text(
+        '[dependencies]\n'
+        'serde = { git = "https://github.com/serde-rs/serde", rev = "abc123" }\n'
+        'localdep = { path = "../local" }\n'
+        'pinned = { version = "1.2.3", features = ["x"] }\n'
+        'plain = "0.4"\n'
+    )
+    versions = {d.name: d.version for d in detect_dependencies_cargo(tmp_path)}
+    assert versions["serde"] == ""
+    assert versions["localdep"] == ""
+    assert versions["pinned"] == "1.2.3"
+    assert versions["plain"] == "0.4"
+
+
+def test_cargo_walk_skips_node_modules(tmp_path: Path) -> None:
+    # `_is_soroban_project` excluded node_modules for the identical walk;
+    # `detect_dependencies_cargo` did not, so a vendored Cargo.toml under
+    # node_modules contributed phantom first-party dependencies to scope.json,
+    # sbom.json and the client report. (#3011)
+    from audit_core.phases.p0_scoping.scope_recon import detect_dependencies_cargo
+
+    (tmp_path / "node_modules/@some/pkg").mkdir(parents=True)
+    (tmp_path / "node_modules/@some/pkg/Cargo.toml").write_text(
+        '[dependencies]\nwasm-bindgen = "0.2"\n')
+    assert detect_dependencies_cargo(tmp_path) == []
+
+
+def test_out_of_scope_is_recorded(tmp_path: Path) -> None:
+    # `run_scope_recon` computed exactly which files it excluded and then
+    # discarded that knowledge, so p3's slither `--filter-paths` was empty and
+    # triage reported findings inside vendored OpenZeppelin and mock contracts
+    # Phase 0 had already ruled out. (#2964)
+    from audit_core.phases.p0_scoping.scope_recon import run_scope_recon
+
+    (tmp_path / "foundry.toml").write_text("[profile.default]")
+    (tmp_path / "src/test").mkdir(parents=True)
+    (tmp_path / "src/mocks").mkdir()
+    (tmp_path / "lib/oz").mkdir(parents=True)
+    (tmp_path / "src/Vault.sol").write_text("contract V {}")
+    (tmp_path / "src/test/Vault.t.sol").write_text("x")
+    (tmp_path / "src/mocks/MockERC20.sol").write_text("x")
+    (tmp_path / "lib/oz/ERC20.sol").write_text("x")
+    scope = run_scope_recon(tmp_path, skip_tools=True)
+    assert scope.inScope == ["src/Vault.sol"]
+    assert "lib/" in scope.outOfScope
+    assert "src/test/Vault.t.sol" in scope.outOfScope
+    assert "src/mocks/MockERC20.sol" in scope.outOfScope
+
+
+def test_missing_repo_path_does_not_raise(tmp_path: Path) -> None:
+    # `repo.iterdir()` was unguarded, unlike every other detector in the module,
+    # so `run_scope_recon` raised FileNotFoundError — and the MCP tool, unlike
+    # the CLI, never validates the path. (#2997)
+    from audit_core.phases.p0_scoping.scope_recon import run_scope_recon
+
+    scope = run_scope_recon(tmp_path / "does-not-exist", skip_tools=True)
+    assert scope.inScope == []
+    a_file = tmp_path / "a-file"
+    a_file.write_text("x")
+    assert run_scope_recon(a_file, skip_tools=True).inScope == []
+
+
+def test_upgrade_model_is_deterministic_and_complete(tmp_path: Path) -> None:
+    # `rglob` is unsorted and the loop returned on the first hit, so a
+    # Diamond-plus-UUPS repo — a very common layout — returned one or the other
+    # roughly half the time each, and the same checkout produced a different
+    # scope.json on a different machine. (#3001)
+    from audit_core.phases.p0_scoping.scope_recon import _detect_upgrade_model
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src/A.sol").write_text(
+        "contract A { function d() public { LibDiamond.x(); } }")
+    (tmp_path / "src/B.sol").write_text("contract B is UUPSUpgradeable {}")
+    assert _detect_upgrade_model(tmp_path) == "UUPS, Diamond"
+    assert _detect_upgrade_model(tmp_path) == _detect_upgrade_model(tmp_path)
+
+
+def test_known_issue_ids_are_finding_labels_not_prose(tmp_path: Path) -> None:
+    # `[HMLQI]\w*-\d+` let `[HMLQI]` match the leading letter of an ordinary
+    # word and `\w*` swallow the rest, so `## Modifications-2024 to the vault`
+    # and `- Issue-1234 was already reported upstream` became acknowledged
+    # findings — and a genuine medium the auditor later files can then be
+    # dismissed as pre-known. (#3008)
+    from audit_core.phases.p0_scoping.scope_recon import detect_known_issues
+
+    (tmp_path / "known-issues.md").write_text(
+        "## Modifications-2024 to the vault\n"
+        "- Issue-1234 was already reported upstream\n"
+        "## M-01 Real medium finding\n"
+        "- L-2: minor thing\n"
+    )
+    found = {(k.id, k.severity) for k in detect_known_issues(tmp_path)}
+    assert found == {("M-01", "medium"), ("L-2", "low")}
+
+
+# ── acknowledged known issues (#2659) ────────────────────────────────────────
+
+
+def test_known_issues_capture_an_acknowledged_critical(tmp_path: Path) -> None:
+    # The ID class was `[HMLQI]`, so `### [C-01] Critical thing` — the
+    # Code4rena/Sherlock convention for a Critical — yielded nothing: the single
+    # most consequential acknowledged finding was the one severity silently
+    # dropped from scope.knownIssues, so `build_questionnaire` never listed it
+    # and Phase 4/8 re-reported a Critical the client had already disclosed.
+    # (#2659)
+    from audit_core.phases.p0_scoping.scope_recon import detect_known_issues
+
+    (tmp_path / "known-issues.md").write_text(
+        "### [C-01] Critical thing\n"
+        "- **[C-02]** — another critical\n"
+    )
+    found = {(k.id, k.severity) for k in detect_known_issues(tmp_path)}
+    assert found == {("C-01", "critical"), ("C-02", "critical")}
+
+
+def test_known_issues_parse_every_heading_and_bullet_form(tmp_path: Path) -> None:
+    # The heading/bullet loop had no test at all, so the accepted punctuation —
+    # brackets, `-`/`:`/em-dash separators, bold markers — was unpinned. (#2659)
+    from audit_core.phases.p0_scoping.scope_recon import detect_known_issues
+
+    (tmp_path / "known-issues.md").write_text(
+        "## [H-01] - Heading with brackets\n"
+        "## M-02: Heading with colon\n"
+        "# Q-03 — Heading with em dash\n"
+        "- **[L-04]** — Bold bracketed bullet\n"
+        "* I-05: Star bullet\n"
+        "- GAS-06 Gas note\n"
+    )
+    got = {k.id: (k.title, k.severity, k.status) for k in detect_known_issues(tmp_path)}
+    assert got["H-01"] == ("Heading with brackets", "high", "acknowledged")
+    assert got["M-02"] == ("Heading with colon", "medium", "acknowledged")
+    assert got["Q-03"] == ("Heading with em dash", "informational", "acknowledged")
+    assert got["L-04"] == ("Bold bracketed bullet", "low", "acknowledged")
+    assert got["I-05"] == ("Star bullet", "informational", "acknowledged")
+    assert got["GAS-06"][1] == ""  # no severity letter to infer from
+
+
+def test_known_issues_dedupe_a_repeated_id_across_files(tmp_path: Path) -> None:
+    # `seen_ids` spans every candidate file, so the same finding restated in
+    # docs/ must not be acknowledged twice. It is also the discovery test for
+    # the docs/ and audits/ search roots. (#2659)
+    from audit_core.phases.p0_scoping.scope_recon import detect_known_issues
+
+    (tmp_path / "known-issues.md").write_text("## [H-01] - From the root\n")
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "known-issues.md").write_text("## [H-01] - Restated\n")
+    (tmp_path / "audits").mkdir()
+    (tmp_path / "audits" / "known-bot-report.md").write_text("## [M-09] - From audits\n")
+    entries = detect_known_issues(tmp_path)
+    assert [e.id for e in entries] == ["H-01", "M-09"]
+    assert entries[0].title == "From the root"  # first wins
+    assert entries[0].source == "known-issues.md"
+    assert entries[1].source == "audits/known-bot-report.md"
+
+
+def test_known_issues_degrade_on_an_unreadable_file(tmp_path: Path) -> None:
+    # A binary/undecodable known-issues.md must not abort Phase 0.1. (#2659)
+    from audit_core.phases.p0_scoping.scope_recon import detect_known_issues
+
+    (tmp_path / "known-issues.md").write_bytes(b"\xff\xfe\n## [H-01] - Title\n")
+    assert [e.id for e in detect_known_issues(tmp_path)] == ["H-01"]
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "known-issues.md").mkdir()  # a *directory* by that name
+    assert [e.id for e in detect_known_issues(tmp_path)] == ["H-01"]
+
+
+def test_severity_from_id_covers_every_conventional_prefix() -> None:
+    # `C` was absent, so an acknowledged Critical carried an empty severity and
+    # sorted below an acknowledged QA note. (#2659)
+    from audit_core.phases.p0_scoping.scope_recon import _severity_from_id
+
+    assert _severity_from_id("C-01") == "critical"
+    assert _severity_from_id("H-01") == "high"
+    assert _severity_from_id("M-02") == "medium"
+    assert _severity_from_id("L-03") == "low"
+    assert _severity_from_id("Q-04") == "informational"
+    assert _severity_from_id("I-05") == "informational"
+    assert _severity_from_id("GAS-06") == ""
+    assert _severity_from_id("") == ""
+
+
+def test_critical_id_class_still_rejects_prose(tmp_path: Path) -> None:
+    # Widening the class to `C` must not reopen #3008: the boundary guard has to
+    # keep an ordinary `C…`-initial word out of knownIssues. (#2659)
+    from audit_core.phases.p0_scoping.scope_recon import detect_known_issues
+
+    (tmp_path / "known-issues.md").write_text(
+        "## Changes-2024 to the vault\n"
+        "- Compatibility-1234 was already reported upstream\n"
+        "## C-01 Real critical finding\n"
+    )
+    assert [k.id for k in detect_known_issues(tmp_path)] == ["C-01"]

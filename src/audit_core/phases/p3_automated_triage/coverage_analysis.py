@@ -41,6 +41,12 @@ def _log(msg: str) -> None:
 # dropping the production files under them. (#1852)
 _NON_PRODUCTION_DIRS = frozenset({"script", "scripts", "test", "tests"})
 
+# Vendored dependency trees. They are not review blind spots either, but they
+# are kept apart from ``_NON_PRODUCTION_DIRS`` so the coverage classifiers'
+# notion of "production" is unchanged — only the mutation-target list drops
+# them. (#2773)
+_VENDOR_DIRS = frozenset({"lib", "node_modules"})
+
 
 def _is_production_path(path: str) -> bool:
     """Whether *path* is a production source file (not a test/mock/script).
@@ -55,6 +61,19 @@ def _is_production_path(path: str) -> bool:
     if any(d.lower() in _NON_PRODUCTION_DIRS for d in segs[:-1]):
         return False
     return not any("mock" in s.lower() for s in segs)
+
+
+def _read_artefact(path: Path) -> dict:
+    """Best-effort read of an upstream artefact — ``{}`` when unavailable.
+
+    A missing, unreadable or malformed upstream file must degrade the lookup
+    that consumes it, never raise. (#2618)
+    """
+    try:
+        data = json.loads(path.read_text(errors="replace"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 # ── forge coverage parsing ──────────────────────────────────────────────────
@@ -119,12 +138,32 @@ def classify_zero_coverage(records: list[dict]) -> list[str]:
 
     Test / mock / script files are excluded — they are not production review
     blind spots and would otherwise inflate the count. (#1852)
+    Files with nothing to cover are skipped as well: ``0/0`` coverable lines is
+    a "no data" sentinel, not an untested file. (#2783)
     """
     return [
         r["file"] for r in records
-        if r["line"] == 0.0 and r["function"] == 0.0
+        if _has_lines(r) and r["line"] == 0.0 and r["function"] == 0.0
         and _is_production_path(r["file"])
     ]
+
+
+def _has_lines(r: dict) -> bool:
+    """Whether a record actually has coverable lines.
+
+    A file with zero coverable lines — a bare ``mod``/re-export module, an
+    interface, a file the instrumenter never reached — comes back as 0.0% from
+    tarpaulin and from LCOV's ``LF:0``, the same ``0/0`` sentinel
+    :func:`_has_branches` already guards for branches. Reading it as "0% covered"
+    put files with nothing to cover on the review queue as blind spots. Records
+    signal this via an explicit ``hasLines`` flag or an LCOV ``lf``
+    (lines-found) count; absent both, lines are assumed present. (#2783)
+    """
+    if "hasLines" in r:
+        return bool(r["hasLines"])
+    if "lf" in r:
+        return r["lf"] > 0
+    return True
 
 
 def _has_branches(r: dict) -> bool:
@@ -372,11 +411,17 @@ def parse_lcov(raw: str) -> list[dict]:
 def classify_zero_coverage_functions(lcov_records: list[dict]) -> list[dict]:
     """Return functions with zero hits from LCOV data.
 
+    Test / mock / script files are excluded, like every sibling classifier —
+    this was the only blind-spot classifier without the filter, so an unexercised
+    helper in ``test/`` or a mock counted as a production review blind spot and
+    inflated ``zeroCoverageFunctions`` / ``zeroCoverageFunctionCount``. (#2774)
+
     Returns list of ``{"file", "function", "line"}`` dicts.
     """
     return [
         {"file": r["file"], "function": r["function"], "line": r["line"]}
-        for r in lcov_records if r["hits"] == 0
+        for r in lcov_records
+        if r["hits"] == 0 and _is_production_path(r["file"])
     ]
 
 
@@ -474,6 +519,26 @@ def compute_mutation_score(mutants: list[dict]) -> dict:
         "mutantsGenerated": total_all,
         "files": file_scores,
     }
+
+
+def _gambit_target_files(repo: Path) -> list[str]:
+    """Production ``.sol`` paths worth mutation-testing, relative to *repo*.
+
+    The old filter was a bare substring test (``"test/" in rel``), so production
+    directories such as ``src/attest/``, ``src/latest/`` and ``src/contest/``
+    were silently dropped from the mutation targets — the exact bug class
+    ``_is_production_path`` was added to this file to fix (#1852). Segments are
+    matched on ``/`` boundaries now, with the vendored trees (``lib/``,
+    ``node_modules/``) excluded on top. (#2773)
+    """
+    targets: list[str] = []
+    for p in repo.rglob("*.sol"):
+        rel = p.relative_to(repo).as_posix()
+        if any(s.lower() in _VENDOR_DIRS for s in rel.split("/")[:-1]):
+            continue
+        if _is_production_path(rel):
+            targets.append(rel)
+    return sorted(targets)
 
 
 def run_gambit(
@@ -667,6 +732,8 @@ def parse_tarpaulin_json(raw: str) -> list[dict]:
             "branch": 0.0,  # tarpaulin does not report branch separately
             "function": pct,
             "hasBranch": False,  # no branch data — do not read 0.0 as 0% (#1057)
+            # 0 coverable lines is "nothing to cover", not 0% covered (#2783)
+            "hasLines": coverable > 0,
         })
 
     return records
@@ -872,6 +939,7 @@ def _try_hardhat_coverage(
                     "branch": b_pct,
                     "function": f_pct,
                     "hasBranch": b_total > 0,  # branchless files: 0.0 ≠ 0% (#1057)
+                    "hasLines": s_total > 0,  # nothing to cover ≠ 0% (#2783)
                 })
             if records:
                 _log(f"parsed {len(records)} coverage records from JSON")
@@ -893,6 +961,53 @@ def _try_hardhat_coverage(
 
 # ── orchestrator ────────────────────────────────────────────────────────────
 
+def _resolve_framework(
+    repo: Path,
+    fingerprint: dict,
+    environment: dict | None,
+    output_dir: Path | None,
+) -> str:
+    """Resolve the framework that routes the coverage tools.
+
+    The framework lives on Environment (``detect_framework`` → environment.json),
+    not on the Fingerprint, and neither caller of :func:`run_coverage_analysis`
+    passes ``environment=`` — so the Soroban and hardhat-first branches only ever
+    fired when p1 happened to copy the framework onto fingerprint.json, and a
+    Soroban target otherwise took the Solidity path (forge/hardhat instead of
+    tarpaulin and cargo-mutants) and reported no coverage at all. Resolve it in
+    decreasing order of authority: the explicit argument, the fingerprint,
+    environment.json / scope.json from the artefact tree around *output_dir*,
+    and finally the repo's own config files — so routing no longer depends on a
+    keyword argument nothing supplies. Mirrors the chain in
+    ``standard_static_analyzers`` (#1010). (#2618)
+    """
+    framework = (
+        (environment or {}).get("framework")
+        or (fingerprint or {}).get("framework")
+        or ""
+    )
+    if not framework and output_dir is not None:
+        # ``output_dir`` is the phase dir (``<out>/p3_automated_triage``); the
+        # audit-output root is accepted too so a caller that passes it resolves.
+        for root in (output_dir.parent, output_dir):
+            env = _read_artefact(root / "p1_fingerprinting" / "environment.json")
+            scope = _read_artefact(root / "p0_scoping" / "scope.json")
+            framework = (
+                env.get("framework")
+                or (scope.get("target") or {}).get("framework")
+                or ""
+            )
+            if framework:
+                break
+    if not framework:
+        # Last resort: the detector environment.json is itself built from.
+        from audit_core.phases.p1_fingerprinting.environment_setup import (
+            detect_framework,
+        )
+        framework = detect_framework(repo, "")
+    return str(framework or "").lower()
+
+
 def run_coverage_analysis(
     repo: Path,
     fingerprint: dict,
@@ -909,11 +1024,10 @@ def run_coverage_analysis(
     _log("starting coverage analysis")
 
     records: list[dict] = []
-    framework = (fingerprint.get("framework") or "").lower()
-    # Also check environment.json for framework (more reliable after build)
-    if not framework and environment:
-        framework = (environment.get("framework") or "").lower()
-    is_soroban = framework == "soroban"
+    framework = _resolve_framework(repo, fingerprint, environment, output_dir)
+    # Substring match for Soroban, consistent with the P1 dispatchers — a
+    # "soroban-workspace" style value must still route to the Rust tools. (#2618)
+    is_soroban = "soroban" in framework
     is_hardhat = framework in ("hardhat", "mixed")
     tool_used = ""
     lcov_raw = ""  # may be populated by tarpaulin for function-level analysis
@@ -992,14 +1106,10 @@ def run_coverage_analysis(
             _log("cargo not found — skipping mutation testing")
     else:
         if not skip_tools and which("gambit"):
-            # Collect sol files for gambit
-            gambit_files: list[str] = []
-            for p in repo.rglob("*.sol"):
-                rel = str(p.relative_to(repo))
-                if not any(seg in rel for seg in ("test/", "lib/", "node_modules/", "script/")):
-                    gambit_files.append(rel)
+            # Collect sol files for gambit (segment-anchored, see #2773)
+            gambit_files = _gambit_target_files(repo)
             if gambit_files:
-                mutation_score = run_gambit(repo, sorted(gambit_files), output_dir=output_dir)
+                mutation_score = run_gambit(repo, gambit_files, output_dir=output_dir)
         elif not skip_tools:
             _log("gambit not found -- skipping mutation testing")
 

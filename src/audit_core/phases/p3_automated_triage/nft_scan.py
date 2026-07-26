@@ -15,7 +15,22 @@ from ._solparse import strip_noncode
 
 _FUNC_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
 _SAFE_HOOK_RE = re.compile(
-    r"\b(?:_safeMint|safeMint|_safeTransfer|safeTransferFrom)\s*\(")
+    r"\b(_safeMint|safeMint|_safeTransfer|safeTransferFrom)\s*\(")
+# Only `_safeMint` / `safeMint` name an ERC721 mint and nothing else.
+# `safeTransferFrom` / `_safeTransfer` are NOT NFT-only names: SafeERC20's
+# `token.safeTransferFrom(from, to, amount)` (and the Uniswap-style
+# `_safeTransfer(token, to, value)` helper) have the identical call shape and
+# fire no receiver hook at all, so matching on the name alone raised a HIGH
+# erc721-safemint-reentrancy on the canonical pull-then-credit ERC20 deposit --
+# a file with no NFT code in it, where the shape is structurally impossible.
+# Those two names now need a positive NFT signal on the call itself. (#2566)
+_NFT_ONLY_HOOKS = ("_safeMint", "safeMint")
+# An ERC721/ERC1155 interface cast qualifying the call (`IERC721(nft).safe...`).
+_NFT_CAST_RE = re.compile(r"\bI?ERC(?:721|1155)[A-Za-z0-9]*\s*\(")
+# An argument named like an NFT token id. ERC721's `safeTransferFrom(from, to,
+# tokenId[, data])` carries one; SafeERC20's `(from, to, amount)` does not.
+_TOKENID_ARG_RE = re.compile(
+    r"\b\w*(?:tokenid|nftid)s?\b|\b_?ids?\b", re.IGNORECASE)
 # A state mutation: mapping/array index write, a compound assignment, or an
 # increment/decrement / counter bump (`id++`, `--x`, `counter.increment()`).
 _STATE_WRITE_RE = re.compile(
@@ -35,6 +50,26 @@ def _call_args_end(body: str, open_paren: int) -> int:
             if depth == 0:
                 return i + 1
     return len(body)
+
+
+def _is_nft_hook_call(body: str, m: re.Match) -> bool:
+    """True when the safe-transfer call matched at *m* really moves an NFT.
+
+    `_safeMint` / `safeMint` qualify on the name alone. For the ERC20-ambiguous
+    `safeTransferFrom` / `_safeTransfer` names an NFT signal has to be shown:
+    an ERC721/ERC1155 cast qualifying the call, or an argument named like a
+    token id. Without one the callee cannot be established as an NFT, and a
+    guessed HIGH finding costs the auditor as much as a missed bug -- so the
+    signal is withheld rather than invented. (#2566)
+    """
+    if m.group(1) in _NFT_ONLY_HOOKS:
+        return True
+    args = body[m.end() - 1:_call_args_end(body, m.end() - 1)]
+    line_start = body.rfind("\n", 0, m.start()) + 1
+    return bool(_TOKENID_ARG_RE.search(args)
+                or _NFT_CAST_RE.search(body[line_start:m.start()]))
+
+
 _NONREENTRANT_RE = re.compile(r"nonReentrant", re.IGNORECASE)
 # A length-equality guard in either the `==` assertion or the `!=` revert form.
 # For the `!=` form the other operand must NOT be a numeric literal: a paired
@@ -46,6 +81,15 @@ _LENGTH_EQ_RE = re.compile(
     r"|\.length\s*!=\s*[A-Za-z_]|!=\s*\w+\.length")
 _IDS_RE = re.compile(r"\bids\b")
 _AMOUNTS_RE = re.compile(r"\bamounts\b|\bvalues\b")
+# The parallel arrays have to be *indexed* in this frame for a mismatch to
+# desync anything. A batch entry point that only forwards `ids`/`values` on to
+# another function is not the hazard: OpenZeppelin v5 ERC1155 centralises the
+# length check in `_update`, so demanding the guard in the forwarding frame
+# flagged all four of its batch entry points. Where the check is genuinely
+# missing the callee that does the indexing is still flagged in its own frame,
+# which is also where the fix belongs. (#2657)
+_IDS_INDEX_RE = re.compile(r"\bids\s*\[")
+_AMOUNTS_INDEX_RE = re.compile(r"\b(?:amounts|values)\s*\[")
 
 
 @dataclass(frozen=True)
@@ -119,8 +163,12 @@ def find_nft_issues(sources: list[tuple[str, str]]) -> list[NftIssue]:
         # offset -- and hence the line numbers _functions reports -- is unchanged.
         text = strip_noncode(text)
         for f in _functions(text):
-            # 1. safe mint / transfer with a state write after the hook call
-            hook = _SAFE_HOOK_RE.search(f.body)
+            # 1. safe mint / transfer with a state write after the hook call.
+            # Take the first call that is an NFT move, not the first call whose
+            # name merely looks like one -- a function may pull ERC20 with
+            # SafeERC20 and move an NFT further down. (#2566)
+            hook = next((m for m in _SAFE_HOOK_RE.finditer(f.body)
+                         if _is_nft_hook_call(f.body, m)), None)
             # Search for the post-hook write from AFTER the call's own argument
             # list — hook.end() lands just inside `_safeMint(`, so an increment
             # in the args (`_safeMint(to, nextId++)`) is evaluated BEFORE the
@@ -139,6 +187,8 @@ def find_nft_issues(sources: list[tuple[str, str]]) -> list[NftIssue]:
             # 2. ERC1155 batch with parallel arrays and no length check
             if ("batch" in f.name.lower() and _IDS_RE.search(f.body)
                     and _AMOUNTS_RE.search(f.body)
+                    and (_IDS_INDEX_RE.search(f.body)
+                         or _AMOUNTS_INDEX_RE.search(f.body))
                     and not _LENGTH_EQ_RE.search(f.body)):
                 issues.append(NftIssue(
                     "erc1155-length-mismatch", path, f.line, f"function {f.name}",

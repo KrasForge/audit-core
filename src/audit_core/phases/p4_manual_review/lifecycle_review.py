@@ -34,15 +34,32 @@ _DEFAULT_INVARIANT = {
         "this is an intended end state; confirm the lack of an exit is by design "
         "and no assets remain locked once it is reached"
     ),
+    "no-transitions": (
+        "this state's entry and exit transitions are located in the code (the "
+        "fingerprint attached none to it), and each checks the pre-state and "
+        "caller authority before transitioning"
+    ),
 }
 
-# Names that denote a legitimate end state, where having no exit transition is
-# by design rather than a stuck-state bug. Word-start prefixes so "Closed" /
-# "Finalized" match but "Incomplete" does not. (#1106)
-_TERMINAL_STATE_RE = re.compile(
-    r"\b(clos|settl|terminat|final|complet|expir|cancel|redeem|matur|"
-    r"liquidat|withdrawn|burned|destroyed|ended|retired|archived)\w*",
+# Stems that denote a legitimate end state, where having no exit transition is
+# by design rather than a stuck-state bug. Prefix-matched against the *tokens*
+# of the state name so "Closed" / "Finalized" match but "Incomplete" does not.
+# The previous `\b`-anchored regex searched the lowercased name as one string,
+# so every compound name (``PositionClosed``, ``VaultSettled``,
+# ``POSITION_CLOSED``) had no word boundary in front of the stem and was forced
+# to no-exit/high. (#1106, #2424)
+_TERMINAL_STEMS = (
+    "clos", "settl", "terminat", "final", "complet", "expir", "cancel",
+    "redeem", "matur", "liquidat", "withdrawn", "burned", "destroyed",
+    "ended", "retired", "archived",
 )
+
+# Phase 1 emits a one-way *pseudo*-state for initialization
+# (``Uninitialized → Initialized``): an arrow name describes a transition that
+# has an entry and no exit by construction. Classifying it no-exit/high handed
+# every target with an ``initialize()`` a deterministic false-positive high and
+# told the reviewer to hunt an exit transition that cannot exist. (#2368)
+_ONE_WAY_MARKERS = ("→", "->", "=>")
 
 # An in-progress / pending marker. A state that shares a terminal stem but is
 # still mid-transition (``RedeemPending``, ``CancelRequested``, ``Finalizing``,
@@ -99,22 +116,36 @@ def _words(text: str) -> set[str]:
     }
 
 
+def _has_terminal_stem(name: str) -> bool:
+    """Whether any *token* of *name* starts with a terminal stem.
+
+    Tokenising with ``_words`` (which already splits camelCase, snake_case and
+    all-caps runs) is what makes ``PositionClosed`` / ``POSITION_CLOSED`` /
+    ``VaultSettled`` match, while a token that merely *contains* a stem
+    (``Incomplete``) still does not. (#2424)
+    """
+    return any(w.startswith(stem) for w in _words(name) for stem in _TERMINAL_STEMS)
+
+
 def _is_terminal(name: str, explicit: bool) -> bool:
     """Whether a state is an intended end state (no exit is expected).
 
-    An explicit upstream ``terminal`` flag is authoritative. Otherwise a
-    terminal stem (``clos``/``settl``/``redeem``/``final``/…) marks the state
-    terminal *unless* it also carries an in-progress marker
-    (``pending``/``requested``/``…ing``) — ``RedeemPending`` / ``Finalizing``
-    are mid-transition states, not end states, so they keep their stuck-fund
-    review rather than being silenced. (#1921)
+    An explicit upstream ``terminal`` flag is authoritative, as is a one-way
+    ``A → B`` transition pseudo-state, which has no exit by construction
+    (#2368). Otherwise a terminal stem (``clos``/``settl``/``redeem``/
+    ``final``/…) marks the state terminal *unless* it also carries an
+    in-progress marker (``pending``/``requested``/``…ing``) —
+    ``RedeemPending`` / ``Finalizing`` are mid-transition states, not end
+    states, so they keep their stuck-fund review rather than being
+    silenced. (#1921)
     """
     if explicit:
         return True
-    lowered = name.lower()
-    if not _TERMINAL_STATE_RE.search(lowered):
+    if any(marker in name for marker in _ONE_WAY_MARKERS):
+        return True
+    if not _has_terminal_stem(name):
         return False
-    if _IN_PROGRESS_RE.search(lowered):
+    if _IN_PROGRESS_RE.search(name.lower()):
         return False
     return True
 
@@ -123,6 +154,14 @@ def _classify(
     entry: list[str], exit_: list[str], *, terminal: bool = False,
 ) -> tuple[str, str]:
     """Return (hazard, severity) from a state's entry/exit function sets."""
+    if not entry and not exit_:
+        # Phase 1 derives enum states with no entry/exit functions attached, so
+        # skipping this case dropped 100% of the target's real state machine and
+        # left the lane writing "nothing to review here" on an enum-only target
+        # while `lifecycle[]` was non-empty. Transitions *unknown* is not
+        # transitions *absent*, so surface the state at informational for a
+        # manual mapping instead of guessing a hazard from nothing. (#2370)
+        return "no-transitions", "informational"
     if entry and not exit_:
         # A terminal end state (closed/settled/…) legitimately has no exit, so
         # don't force it to no-exit/high and inflate the stuck-state count. (#1106)
@@ -163,8 +202,6 @@ def run_lifecycle_review(attack_surface: dict | None) -> dict:
             continue
         entry = _as_str_list(s.get("entryFunctions"))
         exit_ = _as_str_list(s.get("exitFunctions"))
-        if not entry and not exit_:
-            continue
         terminal = _is_terminal(name, bool(s.get("terminal")))
         hazard, severity = _classify(entry, exit_, terminal=terminal)
         invariant = _pick_invariant(hazard, name, upstream_inv)
@@ -194,7 +231,8 @@ def run_lifecycle_review(attack_surface: dict | None) -> dict:
     else:
         notes = "no lifecycle states in the attack surface; nothing to review here"
 
-    # Count reviewed states, not raw entries — skipped non-dict / no-entry-no-exit
-    # entries must not inflate the count past the number actually reviewed. (#1921)
+    # Count reviewed states, not raw entries — skipped non-dict / nameless
+    # entries must not inflate the count past the number actually reviewed.
+    # (#1921; entry/exit-less states are now reviewed rather than skipped, #2370)
     result = LifecycleReview(items=items, stateCount=len(items), notes=notes)
     return result.to_dict()

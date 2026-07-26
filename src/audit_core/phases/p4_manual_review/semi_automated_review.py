@@ -24,6 +24,7 @@ import json
 import re
 from pathlib import Path
 
+from audit_core.kernel import strip_noncode
 from audit_core.models import (
     AccountingEquation,
     AccountingVar,
@@ -43,7 +44,7 @@ from audit_core.models import (
 from audit_core.phases.p4_manual_review.automated_review_prep import (
     _resolve_is_soroban,
 )
-from audit_core.runner import log, save_raw, which
+from audit_core.runner import log, save_raw, tool_skip_reason, which
 
 PHASE = "4B"
 
@@ -55,21 +56,22 @@ def _log(msg: str) -> None:
 # ── helpers ─────────────────────────────────────────────────────────────
 
 
-def _sol_dirs(repo: Path) -> list[Path]:
-    """Return existing Solidity source directories."""
-    candidates = ["src", "contracts", "solidity", "protocol"]
-    return [repo / d for d in candidates if (repo / d).is_dir()]
-
-
 # Directory segments and filename markers that denote test / mock / build
-# artifacts. Excluded from the .sol source gather (mirrors the .rs test filter)
-# so a mock's transfer/require/rounding does not pollute the accounting / auth /
-# MEV scans, and a ``MockVault.sol`` is not picked up as an implementation of
-# ``Vault`` by the substring match in ``_contract_files``.
+# artifacts, or a vendored dependency tree. Excluded from the .sol source gather
+# (mirrors the .rs test filter) so a mock's transfer/require/rounding does not
+# pollute the accounting / auth / MEV scans, and a ``MockVault.sol`` is not
+# picked up as an implementation of ``Vault`` by the substring match in
+# ``_contract_files``.
+#
+# ``lib``/``libs`` joined the set together with the repo-wide walk in
+# :func:`_sol_files`: the old four-root-dir glob never reached a Foundry
+# ``lib/`` submodule, so walking the whole repo without excluding it would have
+# scanned every vendored dependency as if it were the target. Mirrors the p1
+# graph-analysis exclusion list. (#2376)
 _SOL_EXCLUDE_DIRS: frozenset[str] = frozenset({
     "test", "tests", "mock", "mocks", "mockups", "script", "scripts",
     "node_modules", "out", "cache", "artifacts", "coverage", "target",
-    "forge-std", "ds-test",
+    "forge-std", "ds-test", "lib", "libs",
 })
 
 
@@ -92,18 +94,66 @@ def _is_excluded_sol(path: Path, repo: Path) -> bool:
     return False
 
 
-def _sol_files(dirs: list[Path], repo: Path) -> list[Path]:
-    """Return all non-test/mock ``.sol`` files under the given directories.
+def _sol_files(repo: Path, scope: dict | None = None) -> list[Path]:
+    """The in-scope, non-test/mock ``.sol`` sources of *repo* — one resolver for
+    the whole module.
 
-    Test/mock/build files are excluded (relative to *repo*) so they don't
-    pollute the accounting/auth/MEV scans — the ``.sol`` counterpart of the
-    ``.rs`` test filter in :func:`_rs_source_files`."""
+    The 4B.1 / 4B.3 / 4B.7 gather used to be a fixed root glob over
+    ``src``/``contracts``/``solidity``/``protocol`` that ignored ``scope.json``
+    entirely, while 4B.8's :func:`_contract_files` — and the upstream p1
+    graph analysis it correlates against — walked the whole repo. On any nested
+    layout (``packages/*/contracts``, ``apps/``, ``core/``, ``contracts-v2/``)
+    the accounting, MEV and off-chain-actor sections therefore came back empty
+    and *indistinguishable from a clean target*, while 4B.8 still emitted
+    conservation verdicts over contracts 4B.1 never opened. Resolve from
+    ``scope["inScope"]`` when the engagement declares one, else walk the repo.
+    (#2376)
+
+    ``inScope`` is untrusted upstream input, so the p0 resolver's filtering is
+    applied: a non-string entry is dropped, and an entry resolving *outside*
+    *repo* — an absolute path or a ``..`` traversal — is skipped rather than
+    read. An explicitly listed *file* is honoured as declared (the engagement
+    outranks the heuristic); a listed *directory* is expanded with the
+    test/mock/build filter still applied, as is the whole-repo fallback.
+    """
+    in_scope = (scope if isinstance(scope, dict) else {}).get("inScope")
     files: list[Path] = []
-    for d in dirs:
-        files.extend(
-            f for f in sorted(d.rglob("*.sol")) if not _is_excluded_sol(f, repo)
-        )
-    return files
+
+    if isinstance(in_scope, list) and in_scope:
+        repo_root = repo.resolve()
+        for entry in in_scope:
+            if not isinstance(entry, str):
+                continue
+            candidate = repo / entry
+            try:
+                resolved = candidate.resolve()
+            except OSError:
+                continue
+            if not resolved.is_relative_to(repo_root):
+                continue                    # absolute path / ../ escapes the repo
+            if resolved.is_dir():
+                files.extend(
+                    f for f in sorted(resolved.rglob("*.sol"))
+                    if not _is_excluded_sol(f, repo)
+                )
+            elif candidate.suffix == ".sol":
+                files.append(candidate)
+    else:
+        files = [
+            f for f in sorted(repo.rglob("*.sol"))
+            if not _is_excluded_sol(f, repo)
+        ]
+
+    # A file reachable both as an explicit entry and under a listed directory
+    # must be scanned once.
+    seen: set[Path] = set()
+    unique: list[Path] = []
+    for f in files:
+        if f in seen:
+            continue
+        seen.add(f)
+        unique.append(f)
+    return unique
 
 
 def _rs_source_files(repo: Path) -> list[Path]:
@@ -113,6 +163,44 @@ def _rs_source_files(repo: Path) -> list[Path]:
         if "target" not in p.parts
         and not any(seg in p.parts for seg in ("tests", "test"))
     )
+
+
+# Directory names that sit *inside* a crate and are therefore never the crate's
+# own name.
+_RS_NON_CRATE_DIRS: frozenset[str] = frozenset({
+    "src", "bin", "tests", "test", "examples", "benches",
+})
+
+
+def _rs_crate_name(rs: Path, repo: Path) -> str:
+    """The crate a Rust source belongs to.
+
+    Both the Soroban accounting extractor and the fuzz-scaffold generator took
+    the file's immediate parent (``parts[-2]``), which is ``src`` for the
+    standard ``contracts/<crate>/src/lib.rs`` workspace layout — so every crate
+    in a workspace collapsed into one bucket named ``"src"``: a single merged
+    ``AccountingEquation`` whose ``contract`` matches no name in
+    ``contractsCrossed`` (leaving 4B.8's fee, rounding, invariant-link and
+    callback passes inert on Soroban targets), and exactly one fuzz scaffold for
+    the whole workspace with the remaining crates silently getting none.
+
+    Resolve the crate as the nearest ancestor holding a ``Cargo.toml``, else the
+    nearest ancestor that is not a ``src``/``bin``/``tests``/``examples``
+    sub-directory; the walk stops at *repo* so a Cargo.toml above the target
+    can't name the crate. (#2385, #2387)
+    """
+    parents = list(rs.parents)
+    for parent in parents:
+        if (parent / "Cargo.toml").is_file():
+            return parent.name
+        if parent == repo:
+            break
+    for parent in parents:
+        if parent.name and parent.name.lower() not in _RS_NON_CRATE_DIRS:
+            return parent.name
+        if parent == repo:
+            break
+    return rs.stem
 
 
 def _as_list(value: object) -> list:
@@ -154,8 +242,13 @@ _ACCOUNTING_RE = re.compile(
     r"|totalDebt|totalBorrowed|totalCollateral)\b",
 )
 
+# Ledger keywords that mark a fee/reward accumulator. Matched case-insensitively
+# and *without* word boundaries, because the callers apply it to a declared
+# identifier, where the keyword is normally a camelCase component
+# (``protocolFee``, ``swapFee``, ``feeBps``, ``borrowIndex``) rather than the
+# whole name. (#2381)
 _FEE_RE = re.compile(
-    r"\b(fee|reward|accrued|pending|debt|liability|index)\b",
+    r"fee|reward|accrued|pending|debt|liability|index",
     re.IGNORECASE,
 )
 
@@ -166,6 +259,10 @@ _FEE_RE = re.compile(
 # ``amount / (totalAssets + 1)`` (previously a false negative). Applied to the
 # pre-``//`` code slice so a trailing comment word can't false-positive.
 _ROUNDING_RE = re.compile(r"(?<![/*])/\s*[\w(]")
+
+# Lines that cannot contain arithmetic: an import path's `/` and a pragma's
+# version `/` are not rounding. (#2353)
+_NON_ARITHMETIC_LINE_RE = re.compile(r"^\s*(?:import\b|pragma\b|//|\*|/\*)")
 
 # Regex to extract Solidity types from state variable declarations and
 # function return types.  Matches patterns like:
@@ -212,19 +309,47 @@ def _extract_sol_type(line: str, var_name: str) -> str:
     return ""
 
 
-def _is_fee_state_var(line: str, name: str) -> bool:
-    """Gate fee-reward tagging to genuine contract state variables.
+# Declared types that can hold a fee/reward *amount*: a number, or a per-account
+# ledger. An ``address public feeRecipient`` / ``bool public feePaused`` is a
+# config knob, not an amount, so feeding it to the fee-stacking correlation as
+# an ``AccountingVar`` would be a fabricated signal. (#2381)
+_FEE_TYPE_RE = re.compile(r"^(?:u?int\d*|mapping\b)")
 
-    ``_FEE_RE`` matches generic ledger words (``fee``/``reward``/``accrued``/
-    ``pending``/``debt``/``liability``/``index``); without a context gate a local
-    loop counter such as ``uint index = 0;`` was mis-tagged as an
-    ``AccountingVar(role="fee-reward")`` and fed the fee-stacking / fee-truncation
-    correlation. Only a state-variable declaration — typed, named after the
-    keyword, and carrying a visibility/mutability modifier — qualifies."""
+
+def _fee_state_var(line: str) -> tuple[str, str]:
+    """``(identifier, type)`` when *line* declares a fee/reward state variable,
+    else ``("", "")``.
+
+    The gate used to require ``_FEE_RE``'s whole-word token (``fee``/``reward``/
+    ``accrued``/``pending``/``debt``/``liability``/``index``) to be *the declared
+    identifier itself* and an ``=`` on the same line. camelCase is the ordinary
+    convention — ``protocolFee``, ``swapFee``, ``performanceFee``, ``feeBps``
+    have no word boundary before/after the keyword — and an uninitialised
+    ``uint256 public fee;`` has no ``=``, so on most real targets nothing was
+    ever tagged ``role="fee-reward"`` and ``_pass2_fee_propagation``'s
+    ``fee-stacking`` / ``fee-truncation`` detection was dead. Match the keyword
+    case-insensitively as a *substring of the declared identifier* and drop the
+    ``=`` requirement, which the state-variable gate already makes redundant.
+    (#2381)
+
+    Still gated to a genuine contract state variable — typed, carrying a
+    visibility/mutability modifier — so a local ``uint index = 0;`` loop counter
+    is not tagged (#1919), and to a numeric/mapping type so a config address
+    named after a fee is not read as an amount.
+    """
     m = _STATE_VAR_TYPE_RE.match(line)
-    if not m or m.group(2) != name:
-        return False
-    return bool(_STATE_VAR_MODIFIER_RE.search(line))
+    if not m or not _STATE_VAR_MODIFIER_RE.search(line):
+        return "", ""
+    ident, var_type = m.group(2), m.group(1).strip()
+    if not _FEE_TYPE_RE.match(var_type):
+        return "", ""
+    if not _FEE_RE.search(ident):
+        return "", ""
+    # A name the accounting classifier already owns (``totalDebt``) is recorded
+    # once, under its own role — never a second time as a fee.
+    if _classify_accounting_role(ident):
+        return "", ""
+    return ident, var_type
 
 
 def extract_accounting_equations(
@@ -248,10 +373,9 @@ def extract_accounting_equations(
         _log(f"extracted accounting equations from {len(equations)} Soroban crates")
         return equations
 
-    dirs = _sol_dirs(repo)
     per_contract: dict[str, AccountingEquation] = {}
 
-    for sol in _sol_files(dirs, repo):
+    for sol in _sol_files(repo, scope):
         try:
             text = sol.read_text(errors="replace")
         except OSError:
@@ -267,34 +391,52 @@ def extract_accounting_equations(
         acct_hits: list[AccountingVar] = []
         rounding_hits: list[str] = []
         share_equations: list[str] = []
+        # 4B.1 reads *code*, never prose: every scan below runs over a comment-
+        # and string-blanked copy of the file. Matching the raw text turned a
+        # NatSpec sentence naming totalAssets/totalSupply into AccountingVar
+        # entries for a contract that declares neither — fabricated variables
+        # that then fed `_pass4_invariant_linking` and `_pass5_callback_hazards`
+        # — and the hand-rolled `/* … */` line tracking this replaces only ever
+        # gated the rounding check. `strip_noncode` is length- and newline-
+        # preserving, so line numbers still index the raw source. (#2434)
+        code_lines = strip_noncode(text).splitlines()
 
-        for i, line in enumerate(text.splitlines(), 1):
-            if _ACCOUNTING_RE.search(line):
-                m = _ACCOUNTING_RE.search(line)
-                name = m.group(1) if m else ""
+        # ``strict=False``: `strip_noncode` is length-preserving so the two line
+        # lists agree, but a stray lone ``\r`` inside a comment span can still
+        # cost a split — degrade to the shorter list rather than raise mid-run.
+        for i, (line, code) in enumerate(
+                zip(text.splitlines(), code_lines, strict=False), 1):
+            # Every accounting term on the line, not just the first: a share
+            # equation such as `amount * totalSupply / totalAssets` recorded
+            # totalSupply and silently dropped totalAssets. (#2434)
+            for m in _ACCOUNTING_RE.finditer(code):
+                name = m.group(1)
                 acct_hits.append(AccountingVar(
                     contract=contract_name,
                     name=name,
-                    varType=_extract_sol_type(line, name),
+                    varType=_extract_sol_type(code, name),
                     role=_classify_accounting_role(name),
                 ))
-            fee_m = _FEE_RE.search(line)
-            if fee_m and "=" in line and _is_fee_state_var(line, fee_m.group(1)):
-                name = fee_m.group(1)
+            fee_name, fee_type = _fee_state_var(code)
+            if fee_name:
                 acct_hits.append(AccountingVar(
                     contract=contract_name,
-                    name=name,
-                    varType=_extract_sol_type(line, name),
+                    name=fee_name,
+                    varType=fee_type,
                     role="fee-reward",
                 ))
-            # Rounding: scan only the code slice before any ``//`` comment so a
-            # trailing comment word can't false-positive, and match a division
-            # whose denominator is a word or ``(`` (parenthesised denominator).
-            code = line.split("//", 1)[0]
-            if _ROUNDING_RE.search(code):
+            # `_ROUNDING_RE` records any `/` followed by a word char or `(` as a
+            # suspicious-rounding site. Comment and string spans are already
+            # blanked above, but the `/` in a relative import path
+            # (`"./interfaces/IVault.sol"`) or a pragma version range is still
+            # not arithmetic — without that guard contracts with zero arithmetic
+            # got an AccountingEquation and `_pass3_rounding_propagation`
+            # escalated the flow's risk from low to medium on it. (#2353)
+            if (not _NON_ARITHMETIC_LINE_RE.match(code)
+                    and _ROUNDING_RE.search(code)):
                 rounding_hits.append(f"{rel}:{i}: {line.strip()}")
             # Detect share-price equations (e.g. amount * totalSupply / totalAssets)
-            seq = _SHARE_EQUATION_RE.search(line)
+            seq = _SHARE_EQUATION_RE.search(code)
             if seq:
                 share_equations.append(seq.group(1).strip())
 
@@ -312,8 +454,44 @@ def extract_accounting_equations(
                 eq.shareEquation = share_equations[0]
 
     equations = list(per_contract.values())
+    for eq in equations:
+        eq.propertyStubs = _property_stubs(eq)
     _log(f"extracted accounting equations from {len(equations)} contracts")
     return equations
+
+
+# The property a given accounting role is worth asserting, keyed by role. Used
+# to name the per-equation stubs 4B.1 hands to Phase 5.
+_ROLE_PROPERTIES: list[tuple[str, str]] = [
+    ("totalAssets", "totalAssets_covers_liabilities"),
+    ("totalSupply", "totalSupply_matches_minted"),
+    ("sharePrice", "sharePrice_monotonic"),
+    ("balance", "sum_of_balances_eq_totalSupply"),
+    ("debt", "debt_never_exceeds_collateral"),
+    ("fee-reward", "fee_never_exceeds_principal"),
+]
+
+
+def _property_stubs(eq: AccountingEquation) -> list[str]:
+    """Names of the fuzz/formal properties this equation is worth checking with.
+
+    ``AccountingEquation.propertyStubs`` was declared, rendered
+    (``render.py`` prints a "Property stubs" line for it) and never written, so
+    the section was always blank and Phase 5 got no per-contract starting point
+    from 4B.1 at all. Derive one stub name per accounting role the extractor
+    actually found on the contract, plus a round-trip property when a share
+    equation was recovered — nothing is invented for a role that is not present,
+    so an equation with no classified role still yields ``[]``. (#2444)
+    """
+    roles = {v.role for v in eq.variables if v.role}
+    stubs = [
+        f"echidna_{prop}()" for role, prop in _ROLE_PROPERTIES if role in roles
+    ]
+    if eq.shareEquation:
+        stubs.append("echidna_deposit_redeem_round_trip_no_gain()")
+    if eq.suspiciousRounding:
+        stubs.append("echidna_rounding_always_favours_protocol()")
+    return stubs
 
 
 def _classify_accounting_role(name: str) -> str:
@@ -364,29 +542,39 @@ def _extract_rs_accounting(
         except ValueError:
             rel = rs.name
 
-        # Use crate name from directory structure
-        parts = rs.parts
-        crate_name = parts[-2] if len(parts) >= 2 else rs.stem
+        # The owning crate, not the file's parent directory — which is `src` for
+        # every crate in a workspace. (#2385, #2387)
+        crate_name = _rs_crate_name(rs, repo)
 
         acct_hits: list[AccountingVar] = []
         rounding_hits: list[str] = []
         share_equations: list[str] = []
+        # Mirror the Solidity path and scan a comment-blanked copy. The old
+        # guard only skipped a *full-line* `//` comment, so a trailing
+        # `// uses a / b;` or an inline `/* ratio a / b; */` fabricated a
+        # `suspiciousRounding` entry — and an AccountingEquation for a crate
+        # that has none, which then fed `_pass3_rounding_propagation`. String
+        # literals are kept (`strings=False`) because a Rust lifetime (`&'a T`)
+        # is not a char literal and must not be blanked away. (#2436)
+        code_lines = strip_noncode(text, strings=False).splitlines()
 
-        for i, line in enumerate(text.splitlines(), 1):
-            if _RS_ACCOUNTING_RE.search(line):
-                m = _RS_ACCOUNTING_RE.search(line)
-                name = m.group(1) if m else ""
+        # ``strict=False`` for the same degrade-never-raise reason as 4B.1.
+        for i, (line, code) in enumerate(
+                zip(text.splitlines(), code_lines, strict=False), 1):
+            m = _RS_ACCOUNTING_RE.search(code)
+            if m:
+                name = m.group(1)
                 # Determine type from i128/u128 annotations
-                var_type = "i128" if "i128" in line else ("u128" if "u128" in line else "")
+                var_type = "i128" if "i128" in code else ("u128" if "u128" in code else "")
                 acct_hits.append(AccountingVar(
                     contract=crate_name,
                     name=name,
                     varType=var_type,
                     role=_classify_rs_accounting_role(name),
                 ))
-            if _RS_ROUNDING_RE.search(line) and "/=" not in line and not line.strip().startswith("//"):
+            if _RS_ROUNDING_RE.search(code) and "/=" not in code:
                 rounding_hits.append(f"{rel}:{i}: {line.strip()}")
-            seq = _RS_SHARE_EQ_RE.search(line)
+            seq = _RS_SHARE_EQ_RE.search(code)
             if seq:
                 share_equations.append(seq.group(1).strip())
 
@@ -400,7 +588,10 @@ def _extract_rs_accounting(
             if share_equations and not eq.shareEquation:
                 eq.shareEquation = share_equations[0]
 
-    return list(per_crate.values())
+    equations = list(per_crate.values())
+    for eq in equations:
+        eq.propertyStubs = _property_stubs(eq)
+    return equations
 
 
 def _classify_rs_accounting_role(name: str) -> str:
@@ -455,14 +646,40 @@ def _parse_diff_summary(summary: str, dep_path: str) -> tuple[list[str], int, in
     return files, added, removed
 
 
+_DIFFUSC_SCAFFOLD = """\
+#!/bin/sh
+# 4B.2 differential-review scaffold for the locally-modified vendored dep
+#   {reference}
+# Modified files:
+{modified}
+#
+# diffusc builds a differential fuzzing harness between the reference version of
+# a contract and the modified one; run it against the upstream checkout to prove
+# the local delta is behaviour-preserving (or find where it is not).
+diffusc {reference} <path/to/upstream/reference> -t -V 0.8.20
+"""
+
+
 def prepare_diff_targets(
     repo: Path,
     provenance: dict | None = None,
     target_profile: dict | None = None,
+    output_dir: Path | None = None,
 ) -> list[DiffTarget]:
-    """4B.2 — Identify vendored deps that were modified from reference."""
+    """4B.2 — Identify vendored deps that were modified from reference.
+
+    Each target carries a ``diffuscScaffold``: the module docstring has always
+    promised a diffusc scaffold and the field was declared, but nothing ever
+    wrote it, so the promise was unbacked and a reviewer had no starting point
+    for the differential run. (#2444)
+    """
     targets: list[DiffTarget] = []
-    vendored = (provenance or {}).get("vendoredDeps", [])
+    # `dict.get(k, [])` only covers an ABSENT key: a provenance.json carrying an
+    # explicit `"vendoredDeps": null` returned the stored None and iterating it
+    # raised TypeError — and because 4B.2 runs second in the orchestrator, that
+    # aborted the whole run before any review-workspace.json was written. The
+    # last unguarded null sink in the module. (#2389)
+    vendored = _as_list((provenance or {}).get("vendoredDeps"))
 
     for dep in vendored:
         if not isinstance(dep, dict):
@@ -478,11 +695,21 @@ def prepare_diff_targets(
             continue
         mod_files, added, removed = _parse_diff_summary(
             str(dep.get("diffSummary") or ""), path)
+        slug = re.sub(r"[^A-Za-z0-9_]+", "_", path).strip("_") or "dep"
+        scaffold = _write_scaffold(
+            output_dir,
+            f"diffusc_{slug}.sh",
+            _DIFFUSC_SCAFFOLD.format(
+                reference=path,
+                modified="\n".join(f"#   {f}" for f in mod_files),
+            ),
+        )
         targets.append(DiffTarget(
             reference=path,
             modifiedFiles=mod_files,
             addedLines=added,
             removedLines=removed,
+            diffuscScaffold=scaffold,
         ))
 
     _log(f"identified {len(targets)} diff targets")
@@ -539,6 +766,15 @@ _SLIPPAGE_RE = re.compile(
     re.IGNORECASE,
 )
 
+# End of a function signature: the body's opening ``{``, or the ``;`` of a
+# bodyless interface/abstract declaration. Everything before it is name,
+# params, visibility, state mutability and returns.
+_SIG_END_RE = re.compile(r"[{;]")
+
+# Declared state mutability that moves no value, so slippage / deadline
+# protection is meaningless for the function. (#2394)
+_VIEW_MUTABILITY_RE = re.compile(r"\b(?:view|pure)\b")
+
 
 def _strip_comments(text: str) -> str:
     """Remove ``/* … */`` block comments (incl. NatSpec ``/** … */``) and ``//``
@@ -550,10 +786,41 @@ def _strip_comments(text: str) -> str:
     return text
 
 
+def _write_scaffold(output_dir: Path | None, filename: str, body: str) -> str:
+    """Write *body* to ``<output_dir>/scaffolds/<filename>`` and return its path.
+
+    Mirrors the p5/p6 scaffold writers so 4B's ``scaffoldPath`` /
+    ``diffuscScaffold`` fields carry the same thing every peer phase's do — a
+    path an auditor can open. Without an *output_dir* (the in-memory callers and
+    most unit tests) the bare filename is returned and nothing is written, so
+    the field still names the intended artifact rather than reading as "no
+    scaffold". Degrades to ``""`` if the write fails: an unwritable output
+    directory must not abort the review. (#2444)
+    """
+    if output_dir is None:
+        return filename
+    try:
+        scaffold_dir = output_dir / "scaffolds"
+        scaffold_dir.mkdir(parents=True, exist_ok=True)
+        path = scaffold_dir / filename
+        path.write_text(body)
+    except OSError:
+        return ""
+    return str(path)
+
+
 def _function_extent(lines: list[str], idx0: int) -> str:
     """Joined source of the function whose signature starts at 0-based line
     *idx0*, from that signature through its matching closing brace (or the
     ``;`` of a bodyless interface/abstract declaration).
+
+    *lines* must be comment- and string-blanked source (:func:`strip_noncode`).
+    Counting raw ``{``/``}`` characters let a brace inside a string literal —
+    ``emit Note("closing brace: }")`` — close the function early, truncating the
+    extent so its own ``minOut``/``deadline`` guards were never seen and a false
+    ``missingProtection="both"`` was reported; symmetrically an unbalanced ``{``
+    inside a literal ran the extent into the next function, whose guards then
+    masked a real finding. (#2438)
 
     Scoping the slippage/deadline search to a single function's own extent
     stops a neighbouring function's ``minOut``/``deadline`` param — or any
@@ -589,13 +856,16 @@ def _function_is_bodyless(lines: list[str], idx0: int) -> bool:
     Such a declaration has no body to protect, so the MEV scan must not flag it
     as missing slippage/deadline: a signature-only ``function swap(...) external;``
     otherwise always reported ``missingProtection="both"`` (false positive on
-    every interface / abstract method)."""
+    every interface / abstract method).
+
+    *lines* must be comment- and string-blanked (as for :func:`_function_extent`).
+    The old per-line ``//``/``/* */`` regex stripping could not see a block
+    comment spanning lines, so a commented-out function ran the scan on into the
+    next real function's ``{``. (#2393)"""
     for j in range(idx0, len(lines)):
-        seg = re.sub(r"//[^\n]*", "", lines[j])
-        seg = re.sub(r"/\*.*?\*/", "", seg)
-        if "{" in seg:
+        if "{" in lines[j]:
             return False
-        if ";" in seg:
+        if ";" in lines[j]:
             return True
     return False
 
@@ -668,10 +938,9 @@ def detect_mev_surfaces(
     # matches inherently value-moving verbs — preserving the previous behaviour.
     vf_funcs = _value_flow_functions(value_flow)
 
-    dirs = _sol_dirs(repo)
     surfaces: list[MevSurface] = []
 
-    for sol in _sol_files(dirs, repo):
+    for sol in _sol_files(repo, scope):
         try:
             text = sol.read_text(errors="replace")
         except OSError:
@@ -681,33 +950,51 @@ def detect_mev_surfaces(
         except ValueError:
             rel = sol.name
 
-        lines = text.splitlines()
-        for i, line in enumerate(lines, 1):
-            sig = _FUNC_SIG_RE.search(line)
+        # 4B.3 reads *code*: match signatures on a comment- and string-blanked
+        # copy, never the raw text. A commented-out
+        # ``// function withdrawAll(address to) external {`` or a NatSpec
+        # sentence naming ``function swapExactTokensForTokens()`` was reported as
+        # an unprotected MEV surface at a line holding no code, and
+        # `_function_is_bodyless` could not filter it. `strip_noncode` is length-
+        # and newline-preserving, so the reported `line` still indexes the real
+        # source. (#2393)
+        code_lines = strip_noncode(text).splitlines()
+        for i, code in enumerate(code_lines, 1):
+            sig = _FUNC_SIG_RE.search(code)
             if not sig:
                 continue
 
             func_name = sig.group(1)
-            # Scope slippage/deadline detection to THIS function's own extent and
-            # drop comments first. A fixed 30-line look-ahead spilled into a
-            # neighbouring function whose minOut/deadline param — or an in-body
-            # comment like "// add slippage later" / a NatSpec "@param deadline"
-            # — masked the missing-protection finding (false negative). (#1094)
-            window = _strip_comments(_function_extent(lines, i - 1))
+            # Scope slippage/deadline detection to THIS function's own extent. A
+            # fixed 30-line look-ahead spilled into a neighbouring function whose
+            # minOut/deadline param — or an in-body comment like "// add slippage
+            # later" / a NatSpec "@param deadline" — masked the missing-protection
+            # finding (false negative). Comments and string literals are already
+            # blanked, so no separate strip is needed here. (#1094)
+            window = _function_extent(code_lines, i - 1)
 
             # A MEV surface is either a value-moving function BY NAME, or any
             # function whose body performs a swap via an interface cast
             # (harvest/rebalance/zap calling IRouter(r).swapXxx(...)) — the
             # latter previously slipped through name-only keying (#1093).
-            name_is_swap = bool(_MEV_FUNC_RE.search(line))
+            name_is_swap = bool(_MEV_FUNC_RE.search(code))
             cast_swap = bool(_INTERFACE_SWAP_RE.search(window))
             if not (name_is_swap or cast_swap):
+                continue
+
+            # A `view`/`pure` function moves no value, so "missing slippage /
+            # deadline protection" says nothing about it — mutability was never
+            # checked, so all eight ERC-4626-mandated `max*`/`preview*` getters
+            # (and any view getter with a value verb in its name) were reported
+            # as unprotected MEV surfaces. Read the mutability off the signature
+            # text: everything before the body's `{` / a declaration's `;`. (#2394)
+            if _VIEW_MUTABILITY_RE.search(_SIG_END_RE.split(window, maxsplit=1)[0]):
                 continue
 
             # A bodyless interface/abstract declaration has no body to protect —
             # skip it so a signature-only ``function swap(...) external;`` isn't
             # false-flagged as missing slippage/deadline.
-            if _function_is_bodyless(lines, i - 1):
+            if _function_is_bodyless(code_lines, i - 1):
                 continue
 
             has_slippage = bool(_SLIPPAGE_RE.search(window))
@@ -842,13 +1129,19 @@ def aggregate_coverage_gaps(
             reverse=True,
         )
         for item in suspicious:
-            raw_label = item.get("title", item.get("detector", str(item)))
-            if isinstance(raw_label, str):
-                label = raw_label
-                cat = _as_str(item.get("category"))
-                if cat:
-                    label = f"{label} [{cat}]"
-                gaps.unresolvedSuspicious.append(label)
+            # `dict.get(k, default)` only covers an ABSENT key: an entry
+            # carrying an explicit `"title": null` returned None from the chained
+            # defaults, failed the isinstance guard and was dropped from
+            # `unresolvedSuspicious` entirely instead of falling back to its
+            # detector — silently under-reporting unresolved leads, the
+            # highest-confidence one first after the sort. (#2439)
+            label = (_as_str(item.get("title"))
+                     or _as_str(item.get("detector"))
+                     or str(item))
+            cat = _as_str(item.get("category"))
+            if cat:
+                label = f"{label} [{cat}]"
+            gaps.unresolvedSuspicious.append(label)
 
         # Risk clusters with no matching confirmed/suspicious finding. Before
         # #1103 every threat-model cluster was dumped here unconditionally,
@@ -897,6 +1190,33 @@ def aggregate_coverage_gaps(
 # ── 4B.5  Fuzz Scaffold Generation ─────────────────────────────────────
 
 
+_SLITHER_PROP_SCAFFOLD = """\
+#!/bin/sh
+# 4B.5 property scaffold for {contract}
+# Generate the ERC-20/ERC-4626 property suite, then fuzz it with Echidna.
+slither-prop . --contract {contract}
+echidna . --contract Test{contract} --config echidna.yaml
+#
+# Invariants this contract carries from the Phase-2 threat model:
+{invariants}
+"""
+
+_PROPTEST_SCAFFOLD = """\
+// 4B.5 property scaffold for crate `{contract}`
+// Drive the crate's public entry points with proptest / cargo-fuzz.
+//
+// Invariants this crate carries from the Phase-2 threat model:
+{invariants}
+proptest! {{
+    #[test]
+    fn prop_accounting_conserved(amount in 0i128..i128::MAX) {{
+        // TODO: exercise the entry points and assert the invariants above.
+        let _ = amount;
+    }}
+}}
+"""
+
+
 def generate_fuzz_scaffolds(
     repo: Path,
     invariants: dict | None = None,
@@ -905,12 +1225,17 @@ def generate_fuzz_scaffolds(
     fingerprint: dict | None = None,
     environment: dict | None = None,
     scope: dict | None = None,
+    output_dir: Path | None = None,
 ) -> list[FuzzScaffold]:
     """4B.5 — Generate fuzz harness scaffolds from invariants.
 
     For Soroban repos emits ``proptest`` and ``cargo-fuzz`` scaffolds
     targeting public ``pub fn`` entry points.  For EVM repos uses
     ``slither-prop`` if available.
+
+    Each scaffold carries a ``scaffoldPath``, as every peer phase that emits
+    scaffolds does. The field was declared and rendered but never written, so a
+    4B.5 "scaffold" named a contract and a tool and pointed at nothing. (#2444)
     """
     is_soroban = _resolve_is_soroban(fingerprint, environment, scope)
     scaffolds: list[FuzzScaffold] = []
@@ -924,8 +1249,10 @@ def generate_fuzz_scaffolds(
                 text = rs.read_text(errors="replace")
             except OSError:
                 continue
-            parts = rs.parts
-            crate_name = parts[-2] if len(parts) >= 2 else rs.stem
+            # The owning crate, not `src` — the dedupe below is keyed on this,
+            # so the whole workspace used to collapse into a single scaffold and
+            # every crate but the first silently got none. (#2385, #2387)
+            crate_name = _rs_crate_name(rs, repo)
             if crate_name in crates_seen:
                 continue
             if fn_re.search(text):
@@ -939,7 +1266,7 @@ def generate_fuzz_scaffolds(
         if not skip_tools and which("slither"):
             # Use the filtered gather so test/mock .sol files don't spawn
             # scaffolds for code that isn't in scope.
-            for sol in _sol_files(_sol_dirs(repo), repo):
+            for sol in _sol_files(repo, scope):
                 scaffolds.append(FuzzScaffold(
                     contract=sol.stem,
                     tool="slither-prop",
@@ -965,6 +1292,23 @@ def generate_fuzz_scaffolds(
                         or any(sc_name in r for r in inv_related)
                     ):
                         sc.invariantsCovered.append(inv_id)
+
+    # Written last, so each scaffold body can name the invariants the mapping
+    # above actually attached to it. (#2444)
+    for sc in scaffolds:
+        safe = re.sub(r"[^A-Za-z0-9_]+", "_", sc.contract).strip("_") or "target"
+        covered = "\n".join(f"#   {i}" for i in sc.invariantsCovered) or "#   (none)"
+        if sc.tool in ("proptest", "cargo-fuzz"):
+            body = _PROPTEST_SCAFFOLD.format(
+                contract=sc.contract,
+                invariants=covered.replace("#", "//"),
+            )
+            sc.scaffoldPath = _write_scaffold(output_dir, f"prop_{safe}.rs", body)
+        else:
+            body = _SLITHER_PROP_SCAFFOLD.format(
+                contract=sc.contract, invariants=covered,
+            )
+            sc.scaffoldPath = _write_scaffold(output_dir, f"prop_{safe}.sh", body)
 
     _log(f"generated {len(scaffolds)} fuzz scaffolds")
     return scaffolds
@@ -1217,11 +1561,28 @@ _OFFCHAIN_PATTERNS: list[tuple[str, str]] = [
     # material must be assumed compromisable (ecrecover / ERC-1271 / EIP-712).
     (r"\becrecover\b|ECDSA\.recover|isValidSignature|EIP-?712", "signer"),
     # operator / executor / resolver: privileged control-plane actors
-    # (doc 4B.7, 11.2).  Substring match catches modifiers like `onlyOperator`;
-    # the negative lookbehind drops only the ERC-721/1155 `address operator`
-    # param shape — so a genuine control site like `require(msg.sender ==
-    # operator);` (which ends in `)`) is no longer suppressed.
-    (r"(?<!address )(?:operator|executor|resolver)", "operator"),
+    # (doc 4B.7, 11.2).  Keyed on a *control site*, not on any occurrence of the
+    # word. The old `(?<!address )(?:operator|…)` had no word boundaries and one
+    # fixed-width lookbehind, so it only ever suppressed the bare `address
+    # operator` parameter: on a stock ERC-721/1155 the `ApprovalForAll` event's
+    # `address indexed operator`, the `_operatorApprovals` mapping and its
+    # indexing expressions, and every `@param operator` NatSpec line each
+    # fabricated an off-chain-actor row carrying the "privileged control-plane
+    # actor; bound/timelock setters" trust assumption — wrong for a
+    # user-delegated NFT approval, and emitted once per occurrence. Match
+    # instead the four shapes only a real control plane has: an
+    # `onlyOperator`-style gate, an `msg.sender == operator` check, a declared
+    # `address … operator` state variable, and an `operator = …` assignment.
+    # (#2446, #2448)
+    (
+        r"\bonly(?:operator|executor|resolver)\w*\b"
+        r"|msg\.sender\s*[!=]=\s*\w*(?:operator|executor|resolver)\w*\b"
+        r"|\b\w*(?:operator|executor|resolver)\w*\s*[!=]=\s*msg\.sender\b"
+        r"|\baddress\s+(?:public\s+|private\s+|internal\s+|immutable\s+"
+        r"|constant\s+|payable\s+)*(?:operator|executor|resolver)\w*\s*[;=]"
+        r"|^\s*(?:operator|executor|resolver)\w*\s*=[^=]",
+        "operator",
+    ),
     (r"\boracle\b.*\bupdate\b|\bupdate\b.*\boracle\b", "oracle-updater"),
     # 4B.7 oracle-push verbs: a push-based updater even when the literal word
     # "oracle" is absent (Chainlink-style submitAnswer/latestAnswer feeds).
@@ -1381,10 +1742,9 @@ def map_offchain_actors(
         _log(f"found {len(entries)} off-chain actor references (Soroban)")
         return entries
 
-    dirs = _sol_dirs(repo)
     compiled_sol = [(re.compile(p, re.IGNORECASE), role) for p, role in _OFFCHAIN_PATTERNS]
 
-    for sol in _sol_files(dirs, repo):
+    for sol in _sol_files(repo, scope):
         try:
             text = sol.read_text(errors="replace")
         except OSError:
@@ -1431,6 +1791,52 @@ _SOROBAN_TRANSFER_RE = re.compile(
     r"|\.(?:transfer|mint|burn)\s*\(",
 )
 
+# A Rust ``fn`` definition, for the Soroban arm of :func:`_function_line_index`.
+_RS_FN_SIG_RE = re.compile(r"\bfn\s+(\w+)\s*\(")
+
+
+def _function_line_index(text: str, is_soroban: bool) -> dict[int, str]:
+    """Map each 1-based line of *text* to the name of the function enclosing it.
+
+    ``TokenFlowEdge.function`` was hardcoded to ``""`` at all three construction
+    sites, so the cross-contract token-flow map recorded the file and line of
+    every transfer but never its call site — the one field that takes a reviewer
+    from "this chain leaks value" to "review ``withdraw``", and the field the
+    artifact contract declares. Resolve it by brace depth over comment- and
+    string-blanked source, the same way :func:`_function_extent` does, so a
+    ``{`` inside a string literal cannot close a function early and run the
+    following transfers into the wrong name. Lines outside any function (state
+    variables, events) are simply absent from the index. (#2444)
+    """
+    code_lines = strip_noncode(text).splitlines()
+    sig_re = _RS_FN_SIG_RE if is_soroban else _FUNC_SIG_RE
+    index: dict[int, str] = {}
+    i = 0
+    total = len(code_lines)
+    while i < total:
+        m = sig_re.search(code_lines[i])
+        if not m:
+            i += 1
+            continue
+        name = m.group(1)
+        depth = 0
+        started = False
+        j = i
+        while j < total:
+            index[j + 1] = name
+            depth += code_lines[j].count("{") - code_lines[j].count("}")
+            if "{" in code_lines[j]:
+                started = True
+            if started and depth <= 0:
+                break
+            # Bodyless declaration (interface/abstract/trait): stop at its
+            # terminator so the index never runs into the next function.
+            if not started and ";" in code_lines[j]:
+                break
+            j += 1
+        i = j + 1
+    return index
+
 # Accounting variable names that indicate cross-contract invariant relationships
 _INVARIANT_PAIRS = [
     ("totalAssets", "balanceOf", "must-not-exceed"),
@@ -1460,6 +1866,7 @@ def _scan_file_for_transfers(
 
     contract = fpath.stem
     edges: list[TokenFlowEdge] = []
+    func_at = _function_line_index(text, is_soroban)
 
     for i, line in enumerate(text.splitlines(), 1):
         if is_soroban:
@@ -1474,7 +1881,7 @@ def _scan_file_for_transfers(
                             break
                 edges.append(TokenFlowEdge(
                     contract=contract,
-                    function="",
+                    function=func_at.get(i, ""),
                     transferType=ttype,
                     amountTracked="amount" in line.lower(),
                     file=rel,
@@ -1486,7 +1893,7 @@ def _scan_file_for_transfers(
         if mt:
             edges.append(TokenFlowEdge(
                 contract=contract,
-                function="",
+                function=func_at.get(i, ""),
                 transferType=mt.group(1),
                 amountTracked="amount" in line.lower() or "value" in line.lower(),
                 file=rel,
@@ -1496,7 +1903,7 @@ def _scan_file_for_transfers(
         if mm:
             edges.append(TokenFlowEdge(
                 contract=contract,
-                function="",
+                function=func_at.get(i, ""),
                 transferType=mm.group(1).lstrip("_"),
                 amountTracked="amount" in line.lower(),
                 file=rel,
@@ -1506,33 +1913,91 @@ def _scan_file_for_transfers(
     return edges
 
 
-def _contract_files(repo: Path, contract_name: str, is_soroban: bool) -> list[Path]:
+# A stem that is the contract's name plus one of these conventional suffixes is
+# still an implementation *of* that contract, so the substring fallback in
+# :func:`_contract_files` keeps it. Anything else that merely contains the name
+# is a different contract. (#2450)
+_IMPL_SUFFIX_RE = r"(?:impl(?:ementation)?|logic|base|core|upgradeable|v\d+)?"
+
+
+def _source_candidates(
+    repo: Path,
+    is_soroban: bool,
+    scope: dict | None = None,
+) -> list[Path]:
+    """The source listing :func:`_contract_files` resolves contract names from.
+
+    Built once per pass and threaded in, rather than re-walked per contract per
+    chain. (#2450)
+    """
+    if is_soroban:
+        return [
+            p for p in sorted(repo.rglob("*.rs"))
+            if "target" not in p.parts
+            and not any(seg in p.parts for seg in ("tests", "test"))
+        ]
+    return _sol_files(repo, scope)
+
+
+def _contract_files(
+    repo: Path,
+    contract_name: str,
+    is_soroban: bool,
+    scope: dict | None = None,
+    candidates: list[Path] | None = None,
+) -> list[Path]:
     """Find source files matching a contract name, excluding test/mock/build
     files so a ``MockVault.sol`` isn't picked up as an implementation of
-    ``Vault`` by the substring match."""
-    ext = "*.rs" if is_soroban else "*.sol"
+    ``Vault`` by the substring match.
+
+    The ``.sol`` arm goes through the shared :func:`_sol_files` gather, so 4B.8
+    resolves contracts from exactly the file set 4B.1/4B.3/4B.7 scanned — the
+    two halves of the module used to disagree, 4B.8 walking the repo while the
+    others globbed four root directories. (#2376)
+
+    *candidates* lets a caller resolving many contracts pass the source listing
+    in once instead of re-walking the whole tree per contract per chain. (#2450)
+    """
+    if candidates is None:
+        candidates = _source_candidates(repo, is_soroban, scope)
+
     lc = contract_name.lower()
-    results: list[Path] = []
-    for p in repo.rglob(ext):
-        if is_soroban:
-            if "target" in p.parts or any(
-                seg in p.parts for seg in ("tests", "test")
-            ):
-                continue
-        elif _is_excluded_sol(p, repo):
-            continue
-        if p.stem.lower() == lc or lc in p.stem.lower():
-            results.append(p)
-    return results
+    # The substring fallback is bounded to the contract's own name plus a
+    # conventional implementation suffix. An unbounded `lc in stem` credited
+    # every sibling merely *containing* the name — `Vault` picking up
+    # `VaultRouterHelper.sol`, `C1` picking up `C10`/`C100`/`C101` — so those
+    # files' transfer edges landed in the chain's `tokenTransfers` and could
+    # flip its `conservationStatus`. The `I<Name>` interface companion falls out
+    # of the same rule: an interface's bodyless `function transfer(...)
+    # external;` was accepted as a real transfer edge, flipping a conservation
+    # violation to "verified". (#2450, #2355)
+    impl_re = re.compile(rf"{re.escape(lc)}{_IMPL_SUFFIX_RE}")
+    exact: list[Path] = []
+    fuzzy: list[Path] = []
+    for p in candidates:
+        stem = p.stem.lower()
+        if stem == lc:
+            exact.append(p)
+        elif impl_re.fullmatch(stem):
+            fuzzy.append(p)
+    # Exact stem wins outright. The substring arm used to attribute a sibling's
+    # file to the queried contract — `Vault` picking up `VaultFactory.sol`
+    # (Pool/PoolManager, Token/TokenVault, Bridge/BridgeAdapter) — so a
+    # transfer-free contract was silently credited with its neighbour's
+    # transfers and the chain reported "verified"/"low". Fall back to substring
+    # only when nothing matches exactly. (#2357, #2355)
+    return exact or fuzzy
 
 
 def _pass1_token_flow_conservation(
     repo: Path,
     chains: list[dict],
     is_soroban: bool,
+    scope: dict | None = None,
 ) -> list[CrossContractAccountingFlow]:
     """Pass 1: Check token flow conservation across cross-contract chains."""
     flows: list[CrossContractAccountingFlow] = []
+    candidates = _source_candidates(repo, is_soroban, scope)
 
     for chain in chains:
         # A malformed/null chain entry (or null contractsCrossed) must not abort
@@ -1547,11 +2012,22 @@ def _pass1_token_flow_conservation(
         all_edges: list[TokenFlowEdge] = []
         contracts_with_transfers: set[str] = set()
 
+        seen_edges: set[tuple] = set()
         for cname in contracts:
-            for fpath in _contract_files(repo, cname, is_soroban):
+            for fpath in _contract_files(
+                    repo, cname, is_soroban, scope, candidates):
                 edges = _scan_file_for_transfers(fpath, repo, is_soroban)
-                all_edges.extend(edges)
-                if edges:
+                for e in edges:
+                    key = (e.file, e.line, e.transferType)
+                    if key in seen_edges:
+                        continue  # the same file reached via two names (#2357)
+                    seen_edges.add(key)
+                    all_edges.append(e)
+                # Credit the *producing file*, not the queried name: a fuzzy
+                # match used to mark a transfer-free contract as having
+                # transfers, so the "transfer at some but not all contracts"
+                # rule never fired. (#2357)
+                if edges and fpath.stem.lower() == cname.lower():
                     contracts_with_transfers.add(cname)
 
         # Determine conservation status. Compare transferType case-insensitively:
@@ -1574,10 +2050,19 @@ def _pass1_token_flow_conservation(
         elif contracts_with_transfers != set(contracts) and len(contracts) > 1:
             status = "suspicious"
             risk = "high"
-            note = (
-                f"Transfer at {contracts_with_transfers} but not all "
-                f"contracts ({set(contracts) - contracts_with_transfers})"
-            )
+            # Sorted *and* joined, so the note text is byte-identical run to
+            # run and reads as prose. A raw set interpolates in hash order,
+            # which varies with PYTHONHASHSEED, so two runs over an unchanged
+            # repo produced a different review-workspace.json with identical
+            # content — an auditor diffing a re-run against the baseline saw
+            # phantom churn (#2453). Sorting fixed the order but still
+            # interpolated the container, so the note carried Python
+            # list-literal syntax (``Transfer at ['Vault'] but not all
+            # contracts (['Echo'])``) into review-workspace.json and the
+            # rendered markdown, where a reader expects contract names. (#2481)
+            present = ", ".join(sorted(contracts_with_transfers))
+            missing = ", ".join(sorted(set(contracts) - contracts_with_transfers))
+            note = f"Transfer at {present} but not all contracts ({missing})"
         elif has_mint and has_transfer and untracked:
             status = "suspicious"
             risk = "medium"
@@ -1603,6 +2088,29 @@ def _pass1_token_flow_conservation(
     return flows
 
 
+def _rounding_by_contract(
+    equations: list[AccountingEquation],
+) -> dict[str, list[str]]:
+    """Per-contract rounding sites, merged across every equation naming it.
+
+    ``AccountingEquation.contract`` is the file *stem*, while the extractor keys
+    its equations by relative path — so two in-scope files that share a stem
+    (``contracts/v1/Vault.sol`` and ``contracts/v2/Vault.sol``, deliberately
+    kept as separate equations) both carry ``contract="Vault"``. Both callers
+    used to *assign* into the index, so only the last equation's sites survived
+    and ``roundingSites`` undercounted the chain's real rounding surface — a
+    two-site contract was reported as one, which is exactly the signal
+    compounding-rounding review keys on. Merge instead. (#2451)
+    """
+    contract_rounding: dict[str, list[str]] = {}
+    for eq in equations:
+        if eq.suspiciousRounding:
+            contract_rounding.setdefault(eq.contract, []).extend(
+                eq.suspiciousRounding,
+            )
+    return contract_rounding
+
+
 def _pass2_fee_propagation(
     flows: list[CrossContractAccountingFlow],
     equations: list[AccountingEquation],
@@ -1610,12 +2118,24 @@ def _pass2_fee_propagation(
     """Pass 2: Detect fee stacking and fee-truncation across chains."""
     risks: list[str] = []
 
-    # Build per-contract fee-variable index
-    contract_fees: dict[str, list[str]] = {}
+    # Build the per-contract fee-variable index over the *distinct* names.
+    # `extract_accounting_equations` appends one AccountingVar per matching
+    # source line, so a `fee` variable read on three lines of Vault.sol
+    # rendered as `feePoints: ["Vault: fee, fee, fee"]` — the same
+    # one-record-per-occurrence inflation `_pass5_callback_hazards` was fixed
+    # for in #2399. A dict keyed by name dedupes while preserving first-seen
+    # order, so the fee surface a reviewer reads is the set of fee variables
+    # the chain stacks, not how often each is mentioned. (#2458)
+    contract_fees: dict[str, dict[str, None]] = {}
     for eq in equations:
         for v in eq.variables:
             if v.role == "fee-reward":
-                contract_fees.setdefault(eq.contract, []).append(v.name)
+                contract_fees.setdefault(eq.contract, {})[v.name] = None
+
+    # Hoisted out of the per-flow loop, where it was rebuilt from scratch on
+    # every iteration, and merged rather than assigned — see
+    # :func:`_pass3_rounding_propagation` for why. (#2451)
+    contract_rounding = _rounding_by_contract(equations)
 
     for flow in flows:
         fee_contracts = [c for c in flow.contracts if c in contract_fees]
@@ -1631,11 +2151,6 @@ def _pass2_fee_propagation(
                 flow.risk = "medium"
 
         # Fee + rounding at same contract
-        contract_rounding: dict[str, list[str]] = {}
-        for eq in equations:
-            if eq.suspiciousRounding:
-                contract_rounding[eq.contract] = eq.suspiciousRounding
-
         for c in fee_contracts:
             if c in contract_rounding:
                 risks.append(
@@ -1653,10 +2168,7 @@ def _pass3_rounding_propagation(
     """Pass 3: Detect compounding rounding across chains."""
     risks: list[str] = []
 
-    contract_rounding: dict[str, list[str]] = {}
-    for eq in equations:
-        if eq.suspiciousRounding:
-            contract_rounding[eq.contract] = eq.suspiciousRounding
+    contract_rounding = _rounding_by_contract(equations)
 
     for flow in flows:
         rounding_contracts = [c for c in flow.contracts if c in contract_rounding]
@@ -1695,9 +2207,21 @@ def _pass4_invariant_linking(
         contracts = [c for c in _as_list(chain.get("contractsCrossed")) if isinstance(c, str)]
         for i in range(len(contracts)):
             for j in range(i + 1, len(contracts)):
+                # Both orientations. Three of the six `_INVARIANT_PAIRS`
+                # relations are asymmetric, so enumerating each pair only in the
+                # order graph-analysis happened to list it in `contractsCrossed`
+                # made a link such as `totalSupply derived-from totalAssets`
+                # depend on traversal order rather than on the code — the core
+                # share-price invariant between a share token and an asset vault
+                # was silently absent whenever the vault was listed first. The
+                # `ca != cb` guard and the relationship-aware dedup below already
+                # handle the rest. (#2396)
                 chain_pairs.add((contracts[i], contracts[j]))
+                chain_pairs.add((contracts[j], contracts[i]))
 
-    for ca, cb in chain_pairs:
+    # Sorted, so the emitted link order is stable run to run: a set of tuples
+    # iterates in hash order, which varies with PYTHONHASHSEED. (#2396)
+    for ca, cb in sorted(chain_pairs):
         vars_a = contract_vars.get(ca, {})
         vars_b = contract_vars.get(cb, {})
         if not vars_a or not vars_b:
@@ -1743,15 +2267,27 @@ def _pass5_callback_hazards(
     chains: list[dict],
     equations: list[AccountingEquation],
     is_soroban: bool,
+    scope: dict | None = None,
 ) -> list[CallbackAccountingHazard]:
     """Pass 5: Detect callback accounting hazards in cross-contract chains."""
     hazards: list[CallbackAccountingHazard] = []
 
-    # Collect accounting variable names per contract
-    contract_acct_vars: dict[str, list[str]] = {}
+    # Collect the *distinct* accounting variable names per contract.
+    # `extract_accounting_equations` appends one AccountingVar per matching
+    # source line, so indexing them as a plain list emitted one byte-identical
+    # hazard per occurrence — 206 records for 6 distinct hazards in the reported
+    # repro, and nothing dedups them before `review-workspace.json`. No
+    # downstream phase drew a wrong conclusion from the copies; the cost was
+    # artifact bloat and reviewer noise. (#2399)
+    contract_acct_vars: dict[str, dict[str, None]] = {}
     for eq in equations:
         for v in eq.variables:
-            contract_acct_vars.setdefault(eq.contract, []).append(v.name)
+            contract_acct_vars.setdefault(eq.contract, {})[v.name] = None
+
+    # A contract reached via several files (`_contract_files` can return more
+    # than one) would otherwise re-emit the same hazard per file. (#2399)
+    seen_hazards: set[tuple] = set()
+    candidates = _source_candidates(repo, is_soroban, scope)
 
     for chain in chains:
         if not isinstance(chain, dict):
@@ -1765,11 +2301,12 @@ def _pass5_callback_hazards(
 
         # Check each contract in the chain for callback patterns
         for cname in contracts:
-            acct_vars = contract_acct_vars.get(cname, [])
+            acct_vars = list(contract_acct_vars.get(cname, {}))
             if not acct_vars:
                 continue
 
-            for fpath in _contract_files(repo, cname, is_soroban):
+            for fpath in _contract_files(
+                    repo, cname, is_soroban, scope, candidates):
                 try:
                     text = fpath.read_text(errors="replace")
                 except OSError:
@@ -1781,6 +2318,10 @@ def _pass5_callback_hazards(
                 if has_callback or has_cb:
                     for var in acct_vars:
                         if var in text:
+                            key = (tuple(str(p) for p in path), cname, var)
+                            if key in seen_hazards:
+                                continue
+                            seen_hazards.add(key)
                             hazards.append(CallbackAccountingHazard(
                                 chain=path,
                                 callbackPoint=cname,
@@ -1946,12 +2487,31 @@ def analyze_cross_contract_accounting(
         chains = _as_list(ga.get("crossContractChains"))
     equations = accounting_equations or []
 
+    # `CrossContractAccountingReport.notes` was declared and never written, so a
+    # 4B.8 that ran on nothing — no graph-analysis chains, no equations — was
+    # byte-identical to one that analysed a genuinely conservative protocol.
+    # Empty ≠ clean: say which input was missing. (#2442)
     if not chains and not equations:
         _log("no cross-contract chains or accounting equations — skipping 4B.8")
-        return CrossContractAccountingReport()
+        return CrossContractAccountingReport(
+            notes="4B.8 did not run: no cross-contract chains "
+                  "(graph-analysis absent or empty) and no accounting equations",
+        )
+
+    report_notes: list[str] = []
+    if not chains:
+        report_notes.append(
+            "no cross-contract chains from graph-analysis — the conservation, "
+            "invariant-linking and callback passes had no chain input",
+        )
+    if not equations:
+        report_notes.append(
+            "no accounting equations from 4B.1 — the fee and rounding "
+            "propagation passes had nothing to correlate",
+        )
 
     # Pass 1: Token flow conservation
-    flows = _pass1_token_flow_conservation(repo, chains, is_soroban)
+    flows = _pass1_token_flow_conservation(repo, chains, is_soroban, scope)
 
     # Pass 2: Fee propagation
     fee_risks = _pass2_fee_propagation(flows, equations)
@@ -1979,7 +2539,7 @@ def analyze_cross_contract_accounting(
     inv_links = _pass4_invariant_linking(equations, chains)
 
     # Pass 5: Callback accounting hazards
-    cb_hazards = _pass5_callback_hazards(repo, chains, equations, is_soroban)
+    cb_hazards = _pass5_callback_hazards(repo, chains, equations, is_soroban, scope)
 
     # Pass 6: Cross-chain message endpoint accounting
     cc_msg_risks = _pass6_cross_chain_message_accounting(
@@ -1997,6 +2557,7 @@ def analyze_cross_contract_accounting(
         crossChainMessageRisks=cc_msg_risks,
         totalFlowsAnalyzed=len(flows),
         suspiciousFlows=suspicious,
+        notes="; ".join(report_notes),
     )
 
     _log(
@@ -2051,6 +2612,33 @@ def run_semi_automated_review(
 
     ws = ReviewWorkspace()
 
+    # Degradation ledger. `ReviewWorkspace.notes` was declared and never
+    # written, so a run where slither was absent *and* every upstream artifact
+    # was missing wrote an all-empty review-workspace.json that a reviewer could
+    # not tell apart from "analysed and clean" — the exact confusion
+    # `runner.tool_skip_reason` exists to prevent, and neither the CLI nor the
+    # MCP wrapper filled it in afterwards. Record the tool that could not run
+    # and every input that never arrived. An explicit `null` and an empty dict
+    # are both "no signal", so both count as absent. (#2442)
+    degraded: list[str] = []
+    if not _resolve_is_soroban(fingerprint, environment, scope):
+        reason = tool_skip_reason("slither", skip_tools=skip_tools)
+        if reason:
+            degraded.append(f"4B.5 fuzz scaffolds: {reason}")
+    for label, artefact in (
+        ("review_prep", review_prep),
+        ("threat_model", threat_model),
+        ("attack_surface", attack_surface),
+        ("coverage_analysis", coverage_analysis),
+        ("phase3_synthesis", phase3_synthesis),
+        ("graph_analysis", graph_analysis),
+    ):
+        if not artefact:
+            degraded.append(f"upstream artifact absent: {label}")
+    ws.notes = "; ".join(degraded)
+    if degraded:
+        _log(f"degraded: {ws.notes}")
+
     # 4B.1
     ws.accountingEquations = extract_accounting_equations(
         repo, value_flow=value_flow, invariants=invariants, fingerprint=fingerprint,
@@ -2060,6 +2648,7 @@ def run_semi_automated_review(
     # 4B.2
     ws.diffTargets = prepare_diff_targets(
         repo, provenance=provenance, target_profile=target_profile,
+        output_dir=output_dir,
     )
 
     # 4B.3
@@ -2081,7 +2670,7 @@ def run_semi_automated_review(
     # 4B.5
     ws.fuzzScaffolds = generate_fuzz_scaffolds(
         repo, invariants=invariants, skip_tools=skip_tools, fingerprint=fingerprint,
-        environment=environment, scope=scope,
+        environment=environment, scope=scope, output_dir=output_dir,
     )
 
     # 4B.6

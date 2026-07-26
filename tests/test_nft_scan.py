@@ -272,3 +272,184 @@ def test_mcp_tool_folds(tmp_path):
     out = tmp_path / "out"
     payload = asyncio.run(nft_scan(str(repo), str(out)))
     assert any(r["tool"] == "nft-scan" for r in payload["runs"])
+
+
+# ---------------------------------------------------------------------------
+# Regression fixtures for issue #2566: `safeTransferFrom` is not NFT-only.
+# ---------------------------------------------------------------------------
+
+# The canonical pull-then-credit ERC20 deposit. SafeERC20's safeTransferFrom
+# moves fungible tokens and fires no receiver hook, so the reentrancy shape is
+# structurally impossible here — the file contains no NFT code whatsoever.
+ERC20_PULL_THEN_CREDIT = """
+contract Vault {
+    using SafeERC20 for IERC20;
+    function deposit(uint256 amount) external {
+        uint256 balBefore = token.balanceOf(address(this));
+        token.safeTransferFrom(msg.sender, address(this), amount);
+        uint256 received = token.balanceOf(address(this)) - balBefore;
+        balances[msg.sender] += received;
+    }
+}
+"""
+
+# The Uniswap-style low-level ERC20 helper shares the `_safeTransfer` name with
+# the ERC721 internal, and likewise calls no hook.
+ERC20_LOWLEVEL_SAFE_TRANSFER = """
+contract Pair {
+    function skim(address to, uint256 amount) external {
+        _safeTransfer(token0, to, amount);
+        reserves[token0] -= amount;
+    }
+}
+"""
+
+# A real NFT move via an explicit ERC721 cast — still the reentrancy shape.
+NFT_SAFE_TRANSFER_CAST = """
+contract Escrow {
+    function release(address to, uint256 tokenId) external {
+        IERC721(nft).safeTransferFrom(address(this), to, tokenId);
+        deposits[tokenId] = 0;
+    }
+}
+"""
+
+# A real NFT move with no cast, identified by its token-id argument.
+NFT_SAFE_TRANSFER_TOKENID = """
+contract Market {
+    function claim(address to, uint256 tokenId) external {
+        nft.safeTransferFrom(address(this), to, tokenId, "");
+        owners[tokenId] = to;
+    }
+}
+"""
+
+# An ERC20 pull followed further down by a genuine NFT move: the hook search
+# must not stop at the first name-matching call and conclude "ERC20, quiet".
+ERC20_PULL_THEN_NFT_MINT = """
+contract Sale {
+    using SafeERC20 for IERC20;
+    function buy(uint256 price) external {
+        token.safeTransferFrom(msg.sender, address(this), price);
+        _safeMint(msg.sender, nextId);
+        nextId++;
+    }
+}
+"""
+
+
+def test_erc20_pull_then_credit_not_safemint_reentrancy():
+    # SafeERC20's `token.safeTransferFrom(from, to, amount)` was read as an
+    # ERC-721 receiver-hook call, so the canonical ERC-20 deposit raised a HIGH
+    # erc721-safemint-reentrancy on a file with no NFT code at all. (#2566)
+    assert "erc721-safemint-reentrancy" not in _shapes(ERC20_PULL_THEN_CREDIT)
+
+
+def test_erc20_lowlevel_safe_transfer_not_safemint_reentrancy():
+    # `_safeTransfer(token, to, amount)` is the ERC-20 low-level helper, not an
+    # ERC-721 transfer; it runs no onERC721Received hook to reenter. (#2566)
+    assert "erc721-safemint-reentrancy" not in _shapes(
+        ERC20_LOWLEVEL_SAFE_TRANSFER)
+
+
+def test_nft_safe_transfer_with_cast_still_flagged():
+    # The narrowing must not silence the real shape: an IERC721 cast is a
+    # positive NFT signal, so the post-hook state write still fires. (#2566)
+    assert "erc721-safemint-reentrancy" in _shapes(NFT_SAFE_TRANSFER_CAST)
+
+
+def test_nft_safe_transfer_with_tokenid_arg_still_flagged():
+    # A tokenId argument identifies the NFT move even without a cast. (#2566)
+    assert "erc721-safemint-reentrancy" in _shapes(NFT_SAFE_TRANSFER_TOKENID)
+
+
+def test_nft_mint_after_erc20_pull_still_flagged():
+    # The ERC-20 pull comes first textually; the NFT hook further down is the
+    # one that matters, so scanning must not stop at the first name. (#2566)
+    assert "erc721-safemint-reentrancy" in _shapes(ERC20_PULL_THEN_NFT_MINT)
+
+
+# ---------------------------------------------------------------------------
+# Regression fixtures for issue #2657: forwarding is not indexing.
+# ---------------------------------------------------------------------------
+
+# OpenZeppelin v5 ERC1155 centralises the ids/values length check in `_update`;
+# the batch entry points only forward the arrays on. Demanding the guard in the
+# forwarding frame flagged all four of them.
+OZ_V5_BATCH_FORWARDING = """
+contract ERC1155 {
+    function safeBatchTransferFrom(
+        address from, address to, uint256[] memory ids,
+        uint256[] memory values, bytes memory data
+    ) public virtual {
+        address sender = _msgSender();
+        if (from != sender && !isApprovedForAll(from, sender)) {
+            revert ERC1155MissingApprovalForAll(sender, from);
+        }
+        _safeBatchTransferFrom(from, to, ids, values, data);
+    }
+
+    function _safeBatchTransferFrom(
+        address from, address to, uint256[] memory ids,
+        uint256[] memory values, bytes memory data
+    ) internal {
+        _updateWithAcceptanceCheck(from, to, ids, values, data);
+    }
+
+    function _mintBatch(
+        address to, uint256[] memory ids, uint256[] memory values,
+        bytes memory data
+    ) internal {
+        _updateWithAcceptanceCheck(address(0), to, ids, values, data);
+    }
+
+    function _burnBatch(
+        address from, uint256[] memory ids, uint256[] memory values
+    ) internal {
+        _updateWithAcceptanceCheck(from, address(0), ids, values, "");
+    }
+
+    function _update(
+        address from, address to, uint256[] memory ids,
+        uint256[] memory values
+    ) internal virtual {
+        if (ids.length != values.length) {
+            revert ERC1155InvalidArrayLength(ids.length, values.length);
+        }
+        for (uint256 i = 0; i < ids.length; ++i) {
+            _balances[ids[i]][from] -= values[i];
+        }
+    }
+}
+"""
+
+# A forwarding entry point whose callee really is unguarded: the finding must
+# survive, anchored to the frame that indexes the arrays.
+BATCH_FORWARDS_TO_UNGUARDED = """
+contract N is ERC1155 {
+    function batchMint(address to, uint256[] ids, uint256[] amounts) external {
+        _batchMint(to, ids, amounts);
+    }
+
+    function _batchMint(address to, uint256[] ids, uint256[] amounts) internal {
+        for (uint256 i; i < ids.length; i++) {
+            _mint(to, ids[i], amounts[i], "");
+        }
+    }
+}
+"""
+
+
+def test_oz_v5_batch_forwarding_quiet():
+    # OZ v5's batch entry points forward ids/values to `_update`, which holds
+    # the length check; flagging every forwarding frame is a false positive on
+    # the most-deployed ERC1155 implementation there is. (#2657)
+    assert "erc1155-length-mismatch" not in _shapes(OZ_V5_BATCH_FORWARDING)
+
+
+def test_forwarding_batch_flagged_at_the_indexing_frame():
+    # Suppressing the forwarding frame must not lose a genuinely unguarded
+    # batch: the callee that indexes ids/amounts is still reported, once. (#2657)
+    issues = [i for i in find_nft_issues([("N.sol", BATCH_FORWARDS_TO_UNGUARDED)])
+              if i.shape == "erc1155-length-mismatch"]
+    assert [i.snippet for i in issues] == ["function _batchMint"]

@@ -84,3 +84,102 @@ def test_tool_surface_doc_counts_match_source() -> None:
         f"docs/tool-surface.md must state '{n_mcp} tools'; update it when "
         f"adding/removing an MCP tool."
     )
+
+
+# ── per-group tables in the MCP reference (#2662, #2663, #2699, #2704) ──────
+# The headline "N MCP tools" was pinned, but the per-phase section headers and
+# the `p3-scan:*` sub-group lists were not — so docs/mcp-reference.md carried a
+# `p1` header saying 30 with a 30-row table while the registry had 31, listed
+# `taint_scan` under `p3` when its live gate is `p3-scan:core`, and
+# docs/cli-reference.md labelled four detectors with the wrong sub-group. The
+# reference doc is the one place that promises exhaustiveness (docs/phases.md
+# defers to it for "the phase's full MCP/CLI surface"), so an agent building a
+# run list from it silently skipped tools.
+
+_MCP_REF = _ROOT / "docs" / "mcp-reference.md"
+_CLI_REF = _ROOT / "docs" / "cli-reference.md"
+
+
+def _group_counts() -> dict[str, int]:
+    from collections import Counter
+
+    from audit_core.mcp_server import _GROUP_MAP
+
+    return Counter(_GROUP_MAP.values())
+
+
+def test_mcp_reference_section_headers_match_group_sizes() -> None:
+    import re
+
+    text = _MCP_REF.read_text()
+    live = _group_counts()
+    stale = []
+    for group, name, stated in re.findall(
+            r"### `(p\d+|core)` — ([^(]+?) \((\d+)", text):
+        if group == "p3":
+            continue  # spelled "(14 + 63 scanners)" — covered by the p3 test below
+        if int(stated) != live.get(group, 0):
+            stale.append(f"{group} ({name.strip()}): doc says {stated}, "
+                         f"registry has {live.get(group, 0)}")
+    assert not stale, "docs/mcp-reference.md section headers drifted: " + "; ".join(stale)
+
+
+def test_mcp_reference_scan_subgroups_match_registry() -> None:
+    import re
+
+    from audit_core.mcp_server import _GROUP_MAP
+
+    text = _MCP_REF.read_text()
+    for group in ("p3-scan:core", "p3-scan:erc", "p3-scan:aa", "p3-scan:crypto"):
+        live = {t for t, g in _GROUP_MAP.items() if g == group}
+        m = re.search(
+            rf"\*\*`{re.escape(group)}` \((\d+)\)\*\* — [^\n]*\n((?:(?!\n\*\*|\n#)[^\n]*\n)*)",
+            text)
+        assert m, f"docs/mcp-reference.md has no `{group}` block"
+        assert int(m.group(1)) == len(live), (
+            f"`{group}` block says {m.group(1)}, registry has {len(live)}")
+        listed = set(re.findall(r"`(\w+)`", m.group(2)))
+        assert listed == live, (
+            f"`{group}` block drifted: missing {sorted(live - listed)}, "
+            f"extra {sorted(listed - live)}")
+
+
+def test_every_mcp_tool_appears_in_the_reference() -> None:
+    from audit_core.mcp_server import _GROUP_MAP
+
+    text = _MCP_REF.read_text()
+    missing = [t for t in _GROUP_MAP if f"`{t}`" not in text]
+    assert not missing, (
+        "docs/mcp-reference.md is the catalogue docs/phases.md defers to for the "
+        f"full surface, but these tools have no entry: {sorted(missing)}")
+
+
+def test_every_core_cli_subcommand_appears_in_the_reference() -> None:
+    from audit_core.cli import build_parser
+
+    text = _CLI_REF.read_text()
+    action = next(a for a in build_parser(include_packs=False)._actions
+                  if hasattr(a, "choices") and a.choices)
+    seen: set[int] = set()
+    missing = []
+    for name, parser in action.choices.items():
+        if id(parser) in seen:
+            continue  # an alias of a command already checked
+        seen.add(id(parser))
+        if f"`{name}`" not in text:
+            missing.append(name)
+    assert not missing, (
+        "docs/cli-reference.md claims to be the subcommand catalogue, but these "
+        f"registered subcommands have no row: {sorted(missing)}")
+
+
+def test_cli_reference_does_not_relabel_scan_subgroups() -> None:
+    """The detector section groups by theme, which is not the gating partition —
+    labelling a thematic block with a `p3-scan:*` group made it a second, wrong
+    copy of the registry. (#2662)"""
+    text = _CLI_REF.read_text()
+    section = text[text.index("## Source-level detectors"):]
+    section = section[:section.index("\n## ", 10)]
+    assert "p3-scan:erc" not in section
+    assert "p3-scan:aa" not in section
+    assert "p3-scan:crypto" not in section

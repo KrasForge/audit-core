@@ -176,23 +176,49 @@ def prepare_finding_proposal_tasks(
     return result.to_dict()
 
 
+def _any_text(p: dict, keys: tuple[str, ...]) -> bool:
+    """True when at least one of *keys* holds non-blank text. An explicit ``null``
+    counts as blank — ``dict.get`` only covers an absent key. (#2367)"""
+    return any(str(p.get(k) or "").strip() for k in keys)
+
+
+def _content_skip_reason(p: dict) -> str:
+    """Why *p* claims nothing reviewable, or ``""`` when it does claim something.
+
+    A proposal must assert *something*: a finding needs a ``title`` or a
+    ``description``, a suspicious site needs a ``file``, ``function`` or
+    ``reason``. Every other key a batch may carry (``lane``, ``notes``,
+    ``severity``, …) is ancillary — a row holding only those is the agent's
+    "lane clean, nothing found" sentinel, not a proposal, and materialising it
+    would hand the auditor a blank finding to triage. (#2367)
+    """
+    if str(p.get("kind", "")) == "suspicious-site":
+        if _any_text(p, ("file", "function", "reason", "description")):
+            return ""
+        return "suspicious-site proposal has no file, function or reason"
+    if _any_text(p, ("title", "description")):
+        return ""
+    return "proposal has neither a title nor a description"
+
+
 def _normalise_proposals(proposals: object) -> list[dict]:
     """Accept ``{"proposals": [...]}``, a bare list of proposal objects, or a
     single bare proposal-shaped dict (``{"title": ..., "file": ...}``) — the last
     of which would otherwise be neither list nor wrapper and get silently dropped
     with addedCount=0. (#1924)
 
-    A lone dict is only treated as a proposal when it carries a strong content
-    signal — a ``title`` or ``description`` (a real finding must describe
-    something). A dict with only ancillary keys (``lane``/``notes``/``reason``/
-    ``severity``/…) but no title and no description is a "nothing-found" sentinel,
-    not a finding, and yields ``[]`` — otherwise it would be materialised as a
-    spurious blank proposed finding. (#1924 re-review)
+    A lone dict is only treated as a proposal when it carries real content per
+    :func:`_content_skip_reason` (a finding claim, or a locatable suspicious
+    site). A dict with only ancillary keys (``lane``/``notes``/``severity``/…) is
+    a "nothing-found" sentinel, not a finding, and yields ``[]`` — otherwise it
+    would be materialised as a spurious blank proposed finding. (#1924 re-review)
+    The same content test now also runs per element of a list/wrapped batch, in
+    :func:`apply_finding_proposals`. (#2367)
     """
     if isinstance(proposals, dict):
         if "proposals" in proposals:
             proposals = proposals["proposals"]
-        elif proposals.get("title") or proposals.get("description"):
+        elif not _content_skip_reason(proposals):
             proposals = [proposals]  # a single bare proposal with real content
         else:
             proposals = []
@@ -229,7 +255,7 @@ def _match_proposal_index(
 
 def _append_apply_provenance(
     output_dir: Path, result: dict, proposals: list[dict],
-) -> None:
+) -> dict:
     """Append this run's provenance to ``finding-proposals-applied.json`` instead
     of overwriting it, so earlier runs' audit trails are not lost. The top-level
     fields mirror the latest run (backward-compatible); ``runs`` accumulates every
@@ -257,6 +283,12 @@ def _append_apply_provenance(
     payload = {**result, "proposals": proposals, "runs": [*prior_runs, this_run]}
     applied_path.parent.mkdir(parents=True, exist_ok=True)
     applied_path.write_text(json.dumps(payload, indent=2) + "\n")
+    # Returned so the caller can hand the *accumulated* payload back to its
+    # shell. Both entrypoints used to rewrite this path with the bare result,
+    # whose model declared neither `runs` nor `proposals`, so the apply history
+    # and the record of what the agent proposed were destroyed after every
+    # single run and never survived on disk. (#2364)
+    return payload
 
 
 def apply_finding_proposals(
@@ -272,9 +304,11 @@ def apply_finding_proposals(
     (matched on ``(file, line)`` plus a title/description discriminator) with a
     status other than ``proposed`` — i.e. the auditor has confirmed/edited it, or a
     rich finding carries the model-default blank status — so agent output never
-    overwrites human work. Unknown per-finding keys (e.g. a #1292 ``lineage`` trail)
-    are preserved via the shared key-preserving upsert. Records what was
-    added/skipped for the audit trail.
+    overwrites human work. A proposal that claims nothing (no title/description,
+    or a suspicious site with no file/function/reason) is skipped with a reason
+    rather than written as a blank finding. Unknown per-finding keys (e.g. a #1292
+    ``lineage`` trail) are preserved via the shared key-preserving upsert. Records
+    what was added/skipped for the audit trail.
     """
     proposals_rows = _normalise_proposals(proposals)
     findings_path = output_dir / "findings.json"
@@ -291,6 +325,24 @@ def apply_finding_proposals(
     skipped: list[dict] = []
 
     for p in proposals_rows:
+        # Content-check every proposal, not just a lone bare dict: the sentinel
+        # guard used to live only in `_normalise_proposals`, so a "nothing found"
+        # row arriving inside a list — the MCP tool's declared parameter type —
+        # or under a {"proposals": [...]} wrapper became a blank
+        # status="proposed" finding, and re-applying the same sentinel appended
+        # another one every time (blank discriminators never match in
+        # `_match_proposal_index`, so it could not dedupe). Skip it with a
+        # reason so the audit trail says why. (#2367)
+        content_reason = _content_skip_reason(p)
+        if content_reason:
+            skipped.append({
+                "title": str(p.get("title", "") or ""),
+                "file": str(p.get("file", "") or ""),
+                "line": _as_int(p.get("line", 0)),
+                "reason": content_reason,
+            })
+            continue
+
         if p.get("kind") == "suspicious-site":
             file = str(p.get("file", ""))
             function = str(p.get("function", ""))
@@ -354,12 +406,15 @@ def apply_finding_proposals(
     sites_added = list(sites_by_key.values())
     notes = (
         f"added {len(added)} proposed finding(s), {len(sites_added)} suspicious "
-        f"site(s); {len(skipped)} skipped (already confirmed)"
+        f"site(s); {len(skipped)} skipped (already confirmed, or nothing "
+        f"claimed)"
     )
     _log(notes)
     result = FindingProposalApplyResult(
         findingsAdded=added, sitesAdded=sites_added, skipped=skipped,
         addedCount=len(added) + len(sites_added), notes=notes,
     )
-    _append_apply_provenance(output_dir, result.to_dict(), proposals_rows)
-    return result.to_dict()
+    # The persisted payload carries `runs`/`proposals`; both are declared on
+    # FindingProposalApplyResult so the CLI/MCP shells can no longer drop
+    # them. (#2364)
+    return _append_apply_provenance(output_dir, result.to_dict(), proposals_rows)

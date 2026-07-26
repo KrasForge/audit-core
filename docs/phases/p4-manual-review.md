@@ -48,7 +48,7 @@ Phase 4 degrades to reading the whole codebase blind.
 
 ## Methodology
 
-Two deterministic pre-computation tiers, then the human review across eight lanes, then recording.
+Two deterministic pre-computation tiers, then the human review across nine lanes, then recording.
 
 1. **4A — automated review prep** (`review_prep`). Pre-computes review scaffolding: transfer sites
    (`rg` for token/ETH moves), auth surface (Slither), dependency CVEs (`npm audit` / `osv-scanner`
@@ -64,15 +64,21 @@ Two deterministic pre-computation tiers, then the human review across eight lane
    function reachable in the wrong state; a state you can enter but never leave). `async_composition`
    (4.8) turns async boundaries into a ranked lane — each with its hazard, cross-gap invariant, and
    reviewer prompt.
+4. **Surface sweep** (`surface_sweep`). Enumerates every downstream consequence of each
+   attacker-controlled / privileged entrypoint, flagging the `multiConsequence` ones — the
+   completeness map that stops a single flagship finding from leaving the rest of an
+   entrypoint's reachable effects unreviewed. → `surface-sweep.json`.
 
-**The eight review lanes.** The reading itself is organised by bug class, highest risk first —
+**The nine review lanes.** The reading itself is organised by bug class, highest risk first —
 **access-control** (auth, privilege escalation, unprotected `init`), **accounting** (share/asset
 math, rounding, inflation, fees), **oracle/pricing** (spot-price manipulation, staleness/bounds),
 **reentrancy/composition** (classic / read-only / cross-fn, callbacks), **upgradeability**
 (storage collisions, uninitialized impls, `delegatecall`), **cross-chain** (replay, trusted-remote
-misconfig, L2 semantics), **MEV/ordering** (front-run, sandwich, slippage/deadline), and
-**business-logic** (spec-vs-impl gaps, state-machine errors). Each maps to a lane specialist (see
-below).
+misconfig, L2 semantics), **MEV/ordering** (front-run, sandwich, slippage/deadline),
+**business-logic** (spec-vs-impl gaps, state-machine errors), and **spec-conformance**
+(implementation vs the reconstructed intended policy in `expected-policies.json` — the wrong
+reward basis / loss allocation / fee routing, code that is self-consistent but implements the
+wrong policy). Each maps to a lane specialist (see below).
 
 **Recording — nothing lives only in your head.** Every observation goes into a typed artifact,
 idempotently (an MCP retry or lane re-run upserts in place, never duplicates):
@@ -102,6 +108,7 @@ The p4 MCP tool group (snake_case) mirrors the CLI subcommands (kebab-case); see
 |---|---|
 | `review_prep` | 4A — transfer sites, auth surface, dependency CVEs, upgrade-safety & gas checks → `review-prep.json` |
 | `review_workspace` | 4B — accounting equations, diff targets, MEV surface, fuzz scaffolds, cross-contract accounting → `review-workspace.json` |
+| `surface_sweep` | 4 — every downstream consequence per attacker-controlled/privileged entrypoint, `multiConsequence`-flagged → `surface-sweep.json` |
 | `business_logic_review` | 4.15 — per-flow spec-conformance (`enforced`/`unenforced`) review lane → `business-logic-review.json` |
 | `lifecycle_review` | 4.6 — ranked lifecycle-state review lane → `lifecycle-review.json` |
 | `async_composition` | 4.8 — ranked async-composition review lane → `async-composition.json` |
@@ -112,7 +119,7 @@ The p4 MCP tool group (snake_case) mirrors the CLI subcommands (kebab-case); see
 | `prepare_finding_proposals` | Prepare finding-proposal tasks from the review queue (prepare step) |
 | `apply_finding_proposals` | Fold your proposed findings into `findings.json` as `status=proposed` (apply step) |
 
-CLI aliases: `rwp`, `rws`, `blr`, `lcr`, `ac`, `adf`, `ass`, `prc`, `aui`, `fpp`, `fpa`.
+CLI aliases: `rwp`, `rws`, `ssw`, `blr`, `lcr`, `ac`, `adf`, `ass`, `prc`, `aui`, `fpp`, `fpa`.
 
 ## Outputs
 
@@ -130,6 +137,7 @@ All artifacts land under `audit-output/p4_manual_review/` as `.json` (+ rendered
 | `untested-invariants.json` | `UntestedInvariants` | Invariants handed to p5 dynamic testing |
 | `review-prep.json` | `ReviewPrep` | 4A scaffolding — transfer sites, auth surface, CVEs, upgrade/gas, synthesis leads |
 | `review-workspace.json` | `ReviewWorkspace` | 4B scaffolding — accounting equations, MEV surface, fuzz scaffolds, attack checklist, embedded cross-contract accounting |
+| `surface-sweep.json` | `SurfaceSweep` | Per-entrypoint consequence map — `entrypoints`, `entrypointCount`, `multiConsequenceCount` |
 | `finding-proposal-tasks.json` | `FindingProposalTasks` | The prepared author→apply task queue (`prepare` step) |
 | `finding-proposals-applied.json` | `FindingProposalApplyResult` | Per-run apply audit trail (added / skipped) |
 
@@ -143,7 +151,7 @@ Delegate the reading-heavy review to the p4 team so the main thread stays lean; 
 
 | Agent | Role |
 |---|---|
-| ★ `manual-reviewer` | **Lead** — reads the prioritised loci, checks each invariant by hand, fans out the 8 lanes **in parallel**, then dedups and consolidates |
+| ★ `manual-reviewer` | **Lead** — reads the prioritised loci, checks each invariant by hand, fans out the 9 lanes **in parallel**, then dedups and consolidates |
 | `access-control-reviewer` | Missing/incorrect auth, privilege escalation, unprotected init, role confusion |
 | `accounting-reviewer` | Share/asset math — rounding direction, precision loss, inflation attacks, fee math |
 | `oracle-pricing-reviewer` | Price manipulation, stale/bounds checks, sequencer/decimals issues |
@@ -152,10 +160,13 @@ Delegate the reading-heavy review to the p4 team so the main thread stays lean; 
 | `cross-chain-reviewer` | Bridge/messaging replay, trusted-remote misconfig, decimals mismatch; L2 semantics |
 | `mev-ordering-reviewer` | Front-running, sandwich, ordering dependence — slippage/deadline, liquidations |
 | `business-logic-reviewer` | Protocol-specific spec-vs-impl gaps, state-machine errors, edge cases |
+| `spec-conformance-reviewer` | Implementation vs the reconstructed intended policy (`p2_threat_modeling/expected-policies.json`) — wrong reward basis, loss allocation, fee routing, access intent |
 
 Each lane specialist is least-privilege — its phase's finding-recorder tools (`add_finding`,
 `add_suspicious_site`, `promote_to_exploit_candidate`, `add_untested_invariant`) plus read/search,
-and nothing else. The bug-hunting lanes **keep full reasoning effort** — do not downgrade them to
+and nothing else; `spec-conformance-reviewer` additionally holds `business_logic_review`, the
+producer of the per-flow `enforced`/`unenforced` items its lane reads. The bug-hunting lanes
+**keep full reasoning effort** — do not downgrade them to
 the procedural `effort: medium` tier; the depth *is* the value here. The lead recommends `/dynamic`
 (fuzz the untested invariants) or `/exploit` (build PoCs) next.
 
@@ -225,4 +236,4 @@ artifact via its `audit://<name>` resource only when you need field-level detail
 - [The playbook](../phases.md) — the p4 section and the full 11-phase overview
 - [MCP reference](../mcp-reference.md) · [CLI reference](../cli-reference.md) — the complete p4 tool surface
 - [Artifacts](../artifacts.md) — schemas for every file this phase reads and writes
-- [Subagents](../subagents.md) — the `manual-reviewer` lead and the eight review-lane specialists
+- [Subagents](../subagents.md) — the `manual-reviewer` lead and the nine review-lane specialists

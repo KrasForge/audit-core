@@ -31,7 +31,13 @@ from ._solparse import strip_noncode
 _CHAINLINK_READ = re.compile(
     r"\b(?:latestRoundData|latestAnswer|getRoundData|latestRound)\s*\(")
 # Tokens that indicate a min / max bound comparison is present in the file.
-_BOUND_TOKENS = re.compile(r"\b(?:minAnswer|maxAnswer|min_answer|max_answer)\b")
+# Matched case-insensitively with a \w* prefix/suffix (the same shape as
+# oracle_scan._STALE_GUARD_RE), because the old \b-anchored case-sensitive
+# alternation only recognised the four literal spellings: a contract that DID
+# implement the circuit-breaker check as MIN_ANSWER / _minAnswer / maxAnswer_
+# was still reported as unchecked-chainlink-bounds. Erring towards recognising a
+# guard withholds a finding rather than minting a false alarm. (#2634)
+_BOUND_TOKENS = re.compile(r"\w*(?:min|max)_?answer\w*", re.IGNORECASE)
 # Tokens that indicate a sequencer-uptime feed is consulted in the file.
 _SEQUENCER_TOKENS = re.compile(
     r"sequencer|uptimeFeed|gracePeriod|grace_period", re.IGNORECASE)

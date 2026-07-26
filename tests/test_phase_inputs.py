@@ -10,6 +10,7 @@ again produce different results depending on the entrypoint (#1259 / #1260 /
 from __future__ import annotations
 
 import ast
+import textwrap
 from pathlib import Path
 
 import pytest
@@ -30,16 +31,40 @@ from audit_core.phase_inputs import (
 ALL_KEYS = sorted(PHASE_INPUTS)
 
 
+def _top_level_functions(src: str, tree: ast.Module) -> dict[str, str]:
+    """name → source text, for every top-level function in *tree*."""
+    out: dict[str, str] = {}
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            seg = ast.get_source_segment(src, node)
+            if seg is not None:
+                out[node.name] = seg
+    return out
+
+
 def _function_source(module, name: str) -> str:
-    """Return the source text of the top-level function *name* in *module*."""
+    """Source of the top-level function *name*, plus the helpers it calls.
+
+    One level of module-local helper is inlined. The check greps for each
+    declared artifact filename, so factoring a load out into a helper — e.g.
+    `remediation_finalize`'s findings-with-fallback read — hid the filename from
+    the entrypoint's own text and read as "this tool stopped loading a declared
+    input". That is a refactor, not a regression, and the guard should not
+    punish it; following the call keeps the real contract enforced (the tool
+    must still reach every declared artifact) without forbidding a helper.
+    """
     src = Path(module.__file__).read_text()
     tree = ast.parse(src)
-    for node in tree.body:
-        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and node.name == name:
-            seg = ast.get_source_segment(src, node)
-            assert seg is not None
-            return seg
-    raise AssertionError(f"{name} not found in {module.__name__}")
+    funcs = _top_level_functions(src, tree)
+    if name not in funcs:
+        raise AssertionError(f"{name} not found in {module.__name__}")
+    seg = funcs[name]
+    called = {
+        n.func.id
+        for n in ast.walk(ast.parse(textwrap.dedent(seg)))
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+    }
+    return "\n".join([seg, *(funcs[c] for c in sorted(called) if c in funcs)])
 
 
 def _covers(source: str, spec: PhaseInputSpec) -> list[str]:
@@ -215,3 +240,24 @@ def test_artifact_is_frozen() -> None:
     art = Artifact("x", "p0_scoping", "x.json")
     with pytest.raises(dataclasses.FrozenInstanceError):
         art.param = "y"  # type: ignore[misc]
+
+
+def test_no_unused_private_helper_in_phase_inputs() -> None:
+    # `_spec(spec) -> spec` was left over from a registration-decorator design
+    # that was never adopted: nothing in src/ or tests/ ever called it, yet a
+    # maintainer adding a PhaseInputSpec could reasonably read it as required
+    # boilerplate and wrap the new entry in it. Adding a phase is a plain dict
+    # entry — the module must not carry a helper that suggests a ritual. (#3218)
+    import audit_core.phase_inputs as phase_inputs_mod
+
+    src = Path(phase_inputs_mod.__file__).read_text()
+    tree = ast.parse(src)
+    private = {
+        node.name
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
+        and node.name.startswith("_")
+    }
+    referenced = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
+    unused = sorted(private - referenced)
+    assert not unused, f"unused private helper(s) in phase_inputs: {unused}"

@@ -367,6 +367,62 @@ def test_cli_writes_skeleton(tmp_path, monkeypatch):
     assert "function deposit(" in (out / "p1_fingerprinting" / "skeleton.md").read_text()
 
 
+_RUST_ARRAY = '''pub fn verify(hash: [u8; 32], sig: &[u8]) -> bool {
+    let mut acc = 0u8;
+    for b in hash.iter() {
+        acc ^= b;
+    }
+    acc == 0
+}
+
+pub fn ok(x: u64) -> u64 {
+    x + 1
+}
+'''
+
+
+class TestFixedSizeArraySignatures:
+    def test_rust_fn_with_array_param_is_elided(self):
+        # The `;` inside `[u8; 32]` was read as a bodyless-declaration
+        # terminator, so `verify`'s whole body was copied into the skeleton
+        # verbatim — and `[u8; 32]`/`[u8; 64]` pubkeys, hashes and signatures
+        # are everywhere in Solana code, so the advertised token reduction
+        # collapsed on exactly the biggest Rust files. (#2889)
+        out = skeletonize(_RUST_ARRAY, ".rs")
+        assert "pub fn verify(hash: [u8; 32], sig: &[u8]) -> bool { /* 5 lines */ }" in out
+        assert "acc ^= b;" not in out                       # body gone
+        assert "pub fn ok(x: u64) -> u64 { /* 1 lines */ }" in out
+
+    def test_sway_fn_with_array_param_is_elided(self):
+        # Same bug on `.sw`: `fn hash_it(data: [u64; 4])` passed through
+        # unchanged instead of being skeletonized. (#2889)
+        src = "fn hash_it(data: [u64; 4]) -> b256 {\n    let x = 1;\n    sha256(data)\n}\n"
+        out = skeletonize(src, ".sw")
+        assert "fn hash_it(data: [u64; 4]) -> b256 { /* 2 lines */ }" in out
+        assert "sha256(data)" not in out
+
+    def test_bodyless_stub_with_array_return_still_kept(self):
+        # The depth-aware scan must not over-correct: a real trait stub ending
+        # in `;` after an array return type has no body to elide. (#2889)
+        src = (
+            "trait Hasher {\n"
+            "    fn digest(&self) -> [u8; 32];\n"
+            "    fn go(&self) -> [u8; 4] { [0; 4] }\n"
+            "}\n"
+        )
+        out = skeletonize(src, ".rs")
+        assert "fn digest(&self) -> [u8; 32];" in out       # stub kept whole
+        assert "fn go(&self) -> [u8; 4] { /* … */ }" in out
+
+    def test_functions_count_includes_array_signature_fn(self, tmp_path):
+        # `files[].functions` under-counted (1 instead of 2) because the array
+        # -typed function was never elided. (#2889)
+        (tmp_path / "lib.rs").write_text(_RUST_ARRAY)
+        data = run_skeleton(tmp_path)
+        f = next(x for x in data["files"] if x["path"] == "lib.rs")
+        assert f["functions"] == 2
+
+
 def test_functions_count_excludes_retained_struct_block_comment(tmp_path):
     """Regression (#1792 re-review): a retained struct whose body opens with a
     block comment must not inflate the elided-function count."""
@@ -380,3 +436,113 @@ def test_functions_count_excludes_retained_struct_block_comment(tmp_path):
     data = run_skeleton(tmp_path)
     c = next(f for f in data["files"] if f["path"] == "C.sol")
     assert c["functions"] == 1
+
+
+_RUST_NESTED_COMMENT = '''/* disabled for now
+   /* nested note */
+fn backdoor(ctx: Context) -> Result<()> { transfer_all(ctx); Ok(()) }
+*/
+
+fn live(x: u64) -> u64 {
+    x + 1
+}
+'''
+
+
+class TestNestedBlockComments:
+    def test_rust_nested_comment_does_not_leak_dead_code(self):
+        # `/* */` nests in Rust, but blanking closed at the first `*/`, so the
+        # commented-out `fn backdoor` after the inner terminator was scanned as
+        # live code and skeletonized — the reviewer sees a function that is not
+        # in the compiled program. (#3141)
+        out = skeletonize(_RUST_NESTED_COMMENT, ".rs")
+        assert "fn backdoor(ctx: Context) -> Result<()> { /* … */ }" not in out
+        # The dead body stays verbatim inside the comment — it is comment text.
+        assert "{ transfer_all(ctx); Ok(()) }" in out
+        assert "fn live(x: u64) -> u64 { /* 1 lines */ }" in out   # real fn still elided
+
+    def test_rust_nested_comment_not_counted_as_a_function(self, tmp_path):
+        # `files[].functions` counted the commented-out `fn` too, inflating the
+        # per-file function count with code that does not exist. (#3141)
+        (tmp_path / "lib.rs").write_text(_RUST_NESTED_COMMENT)
+        data = run_skeleton(tmp_path)
+        f = next(x for x in data["files"] if x["path"] == "lib.rs")
+        assert f["functions"] == 1
+
+    def test_rust_unbalanced_brace_in_nested_comment_does_not_eat_file(self):
+        # Mirror case: an unbalanced `{` sitting after the inner `*/` but still
+        # inside the outer comment made `_match_brace` run to EOF, so the whole
+        # rest of the file was elided into one commented-out `fn dead` body and
+        # the real `fn after` vanished from the skeleton entirely — code the
+        # reviewer never sees is worse than a phantom one. (#3141)
+        src = (
+            "/* disabled\n"
+            "   /* inner */\n"
+            "fn dead() {\n"
+            "    if x {\n"
+            "*/\n"
+            "fn after(x: u64) -> u64 {\n"
+            "    x\n"
+            "}\n"
+        )
+        out = skeletonize(src, ".rs")
+        assert "fn after(x: u64) -> u64 { /* 1 lines */ }" in out
+        assert "fn dead() { /* 5 lines */ }" not in out
+
+    def test_sway_and_move_nest_block_comments_too(self):
+        # Sway and Move are Rust-family: same nesting rule. (#3141)
+        sway = "/* a /* b */\nfn dead() { evil(); }\n*/\nfn real() {\n    ok();\n}\n"
+        assert "fn dead() { /* … */ }" not in skeletonize(sway, ".sw")
+        move_src = "/* a /* b */\nfun dead() { evil(); }\n*/\nmodule M {\n}\n"
+        assert "fun dead() { /* … */ }" not in skeletonize(move_src, ".move")
+
+    def test_solidity_block_comments_still_do_not_nest(self):
+        # Solidity does *not* nest `/* */`: code after the first `*/` is live and
+        # must still be skeletonized — the fix must stay language-scoped. (#3141)
+        src = "/* a /* b */\ncontract C {\n    function f() public {\n        g();\n    }\n}\n"
+        out = skeletonize(src, ".sol")
+        assert "function f() public { /* 1 lines */ }" in out
+
+    def test_unterminated_nested_comment_degrades(self):
+        # A malformed (never-closed) nested comment must degrade to "all comment",
+        # not raise — graceful degradation on hand-written source. (#3141)
+        out = skeletonize("/* open /* inner */\nfn x() { boom(); }\n", ".rs")
+        assert "boom();" in out          # left verbatim, treated as comment text
+        assert "{ /* … */ }" not in out
+
+
+def test_blank_noncode_runs_once_per_file(tmp_path, monkeypatch):
+    # `_skeletonize` and `_declarations` each blanked the same source
+    # independently, so every file paid twice for the module's hottest
+    # per-character loop (and a second transient `list(src)`) on every p1
+    # run. (#3143)
+    from audit_core.phases.p1_fingerprinting import skeleton as sk
+
+    real, calls = sk._blank_noncode, []
+
+    def counting(src, *args, **kwargs):
+        calls.append(src)
+        return real(src, *args, **kwargs)
+
+    monkeypatch.setattr(sk, "_blank_noncode", counting)
+    (tmp_path / "A.sol").write_text(_SRC)
+    data = sk.run_skeleton(tmp_path)
+    assert len(calls) == 1
+    # ...and the shared blanking still produces the same artifact as before.
+    f = next(x for x in data["files"] if x["path"] == "A.sol")
+    assert f["contracts"] == ["Vault", "IThing"] and f["functions"] == 3
+
+
+def test_uppercase_dep_dir_excluded(tmp_path):
+    # `_SKIP_DIRS` was compared case-sensitively, so a vendored `Lib/` (the same
+    # directory as `lib/` on macOS/Windows) was walked and skeletonized: the
+    # skeleton, the token budget and `reductionPct` all covered third-party
+    # code the engagement never scoped in. (#3147)
+    (tmp_path / "Lib").mkdir()
+    (tmp_path / "Lib" / "OZ.sol").write_text(_SRC)
+    (tmp_path / "Target").mkdir()
+    (tmp_path / "Target" / "Built.sol").write_text(_SRC)
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "A.sol").write_text(_SRC)
+    data = run_skeleton(tmp_path)
+    assert {f["path"] for f in data["files"]} == {"src/A.sol"}

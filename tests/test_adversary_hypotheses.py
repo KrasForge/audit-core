@@ -143,6 +143,42 @@ def test_duplicate_actor_names_get_unique_ids(tmp_path):
     }
 
 
+def test_same_named_parties_still_form_a_coalition(tmp_path):
+    # The collusion partner list was filtered by name, so two actors both called
+    # "Operator" removed each other and the cartel collapsed to a lone actor —
+    # emitting "Operator coordinates off-protocol with  to act in lockstep", a
+    # dangling "with" that lands verbatim in the report's Strategy column and
+    # tells an auditor to review a one-party cartel. (#2537)
+    actors = {"actors": [
+        {"name": "Operator", "trustLevel": "trusted"},
+        {"name": "Operator", "trustLevel": "trusted"},
+    ]}
+    r = run_adversary_hypotheses(tmp_path, actors=actors)
+    collusion = [h for h in r["hypotheses"] if h["lens"] == "collusion"]
+    assert len(collusion) == 2
+    for h in collusion:
+        assert h["actors"] == ["Operator", "Operator"]  # both parties named
+        assert "with Operator to" in h["strategy"]      # no dangling "with"
+
+
+def test_same_named_twin_is_kept_as_a_cartel_partner(tmp_path):
+    # With two "Operator"s and one "User", each Operator hypothesis named only
+    # "User" and omitted the other Operator — the most obvious cartel partner —
+    # because the partner filter matched on name rather than identity. (#2537)
+    actors = {"actors": [
+        {"name": "Operator", "trustLevel": "trusted"},
+        {"name": "Operator", "trustLevel": "trusted"},
+        {"name": "User", "trustLevel": "untrusted"},
+    ]}
+    r = run_adversary_hypotheses(tmp_path, actors=actors)
+    ops = [h for h in r["hypotheses"]
+           if h["lens"] == "collusion" and h["actors"][0] == "Operator"]
+    assert len(ops) == 2
+    for h in ops:
+        assert h["actors"].count("Operator") == 2
+        assert "User" in h["actors"]
+
+
 def test_uniquify_disambiguates_repeats():
     from audit_core.phases.p2_threat_modeling.adversary_hypotheses import _uniquify
 

@@ -242,6 +242,79 @@ def test_open_flow_with_origin_data_not_flagged_for_deadline():
     assert "missing-deadline-enforcement" not in _shapes(OPEN_WITH_ORIGIN_DATA)
 
 
+# --- #2605: real consumed-order map names, and a checked orderId ---
+
+# Good: settle is replay-guarded by a consumed-order map named `settledOrders`
+# (not the bare `settled` the old literal alternatives required) via an
+# `if (...) revert` rather than `require(!...)`.
+NAMED_CONSUMED_MAP = """
+contract NamedMapSettler is IDestinationSettler {
+    mapping(bytes32 => bool) public settledOrders;
+
+    function settle(bytes32 orderId, bytes calldata attestation) external {
+        if (settledOrders[orderId]) revert AlreadySettled();
+        settledOrders[orderId] = true;
+        oracle.verify(orderId, attestation);
+        _release(orderId);
+    }
+
+    function _release(bytes32 orderId) internal {}
+}
+"""
+
+# Good: same shape with a `usedOrders` map on a `finalizeOrder` settlement.
+USED_ORDERS_MAP = """
+contract UsedMapSettler is IDestinationSettler {
+    mapping(bytes32 => bool) public usedOrders;
+
+    function finalizeOrder(bytes32 orderId, bytes calldata proof) external {
+        if (usedOrders[orderId]) revert Replayed();
+        usedOrders[orderId] = true;
+        attestationVerifier.verify(orderId, proof);
+    }
+}
+"""
+
+# Good: the settlement binds the attestation to the order by comparing ids.
+ORDER_ID_COMPARED = """
+contract BoundSettler is IDestinationSettler {
+    function settle(bytes32 orderId, bytes32 attestedId, bytes calldata proof)
+        external
+    {
+        require(orderId == attestedId, "wrong order");
+        oracle.verify(proof);
+    }
+}
+"""
+
+
+def test_named_consumed_order_map_is_replay_binding():
+    # #2605: a consumed-order map named `settledOrders` (guarded with
+    # `if (...) revert`, not `require(!...)`) is real replay protection, but the
+    # literal `settled[` alternative missed it and the settler was still flagged
+    # unbound-settlement-oracle at HIGH — a HIGH false alarm on correct code.
+    assert "unbound-settlement-oracle" not in _shapes(NAMED_CONSUMED_MAP)
+
+
+def test_used_orders_map_is_replay_binding():
+    # #2605: same miss for `usedOrders[orderId]` on a finalizeOrder settlement.
+    assert "unbound-settlement-oracle" not in _shapes(USED_ORDERS_MAP)
+
+
+def test_compared_order_id_is_replay_binding():
+    # #2605: `orderId` is named by the rationale as one of the bindings, but the
+    # regex never recognised it; an attestation compared against the order id is
+    # bound to that order and must not be reported as unbound.
+    assert "unbound-settlement-oracle" not in _shapes(ORDER_ID_COMPARED)
+
+
+def test_bare_order_id_mention_is_not_replay_binding():
+    # #2605: recognising `orderId` must stay a *check* — the BAD settler only
+    # passes it along (`_release(orderId)`) with no guard at all, so widening the
+    # binding set must not turn a real HIGH into a false negative.
+    assert "unbound-settlement-oracle" in _shapes(BAD)
+
+
 def _repo(tmp_path: Path) -> Path:
     repo = tmp_path / "repo"
     (repo / "src").mkdir(parents=True)
@@ -269,3 +342,40 @@ def test_mcp_tool_folds(tmp_path):
     out = tmp_path / "out"
     payload = asyncio.run(intent_scan(str(repo), str(out)))
     assert any(r["tool"] == "intent-scan" for r in payload["runs"])
+
+
+def test_data_write_keyed_by_order_id_is_not_replay_binding():
+    """Storing something under the order id is a data write, not a guard.
+
+    Widening the replay-binding rule to a bare `[orderId]` (#2605) also matched
+    `orderData[orderId] = attestation`, silencing the labeled
+    `intent_settle_oracle` benchmark case — which is precisely the bug this
+    detector exists for: the attestation is verified but never bound to the
+    order, so an attestation for order A settles order B. Only a map whose
+    *name* carries the consumed-order sense, or an explicit comparison, counts.
+    """
+    src = """
+contract OS is IOriginSettler {
+    mapping(bytes32 => bytes) public orderData;
+    function settle(bytes32 orderId, bytes calldata attestation) external {
+        settlementOracle.verify(attestation);
+        orderData[orderId] = attestation;
+    }
+}
+"""
+    assert "unbound-settlement-oracle" in _shapes(src)
+
+
+def test_named_consumed_order_map_still_silences():
+    """The control for the #2605 widening: a real settler's replay guard."""
+    src = """
+contract OS is IOriginSettler {
+    mapping(bytes32 => bool) public settledOrders;
+    function settle(bytes32 orderId, bytes calldata attestation) external {
+        if (settledOrders[orderId]) revert AlreadySettled();
+        settledOrders[orderId] = true;
+        settlementOracle.verify(attestation);
+    }
+}
+"""
+    assert "unbound-settlement-oracle" not in _shapes(src)

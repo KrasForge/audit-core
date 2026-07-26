@@ -44,6 +44,40 @@ _CMP_AFTER_RE = re.compile(r"\s*(?:==|!=)")
 _CHAINID_RE = re.compile(
     r"block\.chainid|chainid\s*\(\s*\)|CHAIN_?ID|getChainId|_chainId", re.IGNORECASE)
 _NONCE_RE = re.compile(r"\bnonce", re.IGNORECASE)
+# The vocabulary of a replay-tracking map (`usedSignatures`, `executedHashes`,
+# `consumedNonces`, ...). Shared by the nonce-consumption test below and the
+# malleability replay keys further down, so the two stay in step.
+_REPLAY_MARK_WORDS = (
+    r"(?:used|seen|executed|processed|consumed|invalidated|"
+    r"cancell?ed|revoked|spent|replay)")
+# An assignment or in-place update. `=(?!=)` rejects `==`; `<=` / `>=` / `!=`
+# cannot match either, because every use site anchors this right after the lvalue
+# with only `\s*` between, and that never consumes the operator's first byte — so
+# a comparison against a nonce never reads as spending one.
+_ASSIGN_OP = r"(?:\+\+|--|\+=|-=|\|=|&=|\^=|=(?!=))"
+_INDEX = r"(?:\[[^\]]*\]\s*)"
+# Evidence that a nonce is actually *consumed*, not merely named. `_NONCE_RE` on
+# its own is a word-presence test, so a `uint256 nonce` parameter that is signed
+# over but never recorded suppressed missing-nonce — precisely the replay bug
+# this pass promises to catch (#2748). Consumption is a *write*: a nonce-named
+# lvalue updated (`nonces[owner]++`, `nonceBitmap[from][w] |= bit`, `s.nonce = n`),
+# a self-referential bump (`nonce = nonce + 1`), a map keyed BY the nonce being
+# marked (`_authorizationStates[from][nonce] = true`), a canonical spend helper
+# (`_useNonce` / `_useUnorderedNonce` / OZ Counters `.increment()`), or a
+# replay-tracking map write on any key (`usedDigests[digest] = true` — a consumed
+# digest blocks the replay exactly as a counter does).
+_NONCE_CONSUME_RE = re.compile(
+    r"(?i)"
+    r"\b\w*nonce\w*\s*" + _INDEX + r"+" + _ASSIGN_OP
+    + r"|\.\s*\w*nonce\w*\s*" + _ASSIGN_OP
+    + r"|(?:\+\+|--)\s*\w*nonce\w*"
+    + r"|\b\w*nonce\w*\s*(?:\+\+|--|\+=|-=|\|=|&=|\^=)"
+    + r"|\b\w*nonce\w*\s*=\s*[^;]*\b\w*nonce\w*\s*[-+]"
+    + r"|\b\w+\s*" + _INDEX + r"*\[[^\]]*\bnonce\w*[^\]]*\]\s*" + _ASSIGN_OP
+    + r"|\b_?\w*(?:use|consume|spend|invalidate|mark|burn)\w*nonce\w*\s*\("
+    + r"|\b\w*nonce\w*\s*" + _INDEX + r"*\.\s*increment\s*\("
+    + r"|\bdelete\s+\w*nonce\w*"
+    + r"|\b\w*" + _REPLAY_MARK_WORDS + r"\w*\s*" + _INDEX + r"+" + _ASSIGN_OP)
 _DEADLINE_RE = re.compile(r"\bdeadline\b|\bexpir\w*\b|\bvalidUntil\b", re.IGNORECASE)
 _FUNC_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
 # Any address(0) guard makes the ecrecover result validated. The direct ==/!=
@@ -80,9 +114,9 @@ _SIG_KEY_TOKEN = r"(?:signature|sig[Hh]ashe?s?|(?<![a-z0-9])sigs?(?![a-z0-9]))"
 # (no signature token in the key) is not malleable and is left silent.
 _SIG_AS_KEY_RE = re.compile(
     r"(?i)"
-    r"\b\w*(?:used|seen|executed|processed|consumed|invalidated|"
-    r"cancell?ed|revoked|spent|replay)\w*\s*\[[^\]]*" + _SIG_KEY_TOKEN + r"[^\]]*\]"
-    r"|\b\w+\s*\[\s*keccak256\s*\([^\]]*" + _SIG_KEY_TOKEN + r"[^\]]*\]")
+    r"\b\w*" + _REPLAY_MARK_WORDS
+    + r"\w*\s*\[[^\]]*" + _SIG_KEY_TOKEN + r"[^\]]*\]"
+    + r"|\b\w+\s*\[\s*keccak256\s*\([^\]]*" + _SIG_KEY_TOKEN + r"[^\]]*\]")
 # The same replay key, but built from the *raw* signature components ``(r, s, v)``
 # instead of a ``signature``/``sig`` token — e.g. ``used[keccak256(abi.encode
 # Packed(r, s, v))]``. Malleability lives in ``(s, v)``, so require all three as
@@ -95,9 +129,8 @@ _RSV_LOOKAHEAD = (
 )
 _SIG_RAW_KEY_RE = re.compile(
     r"(?i)"
-    r"\b\w*(?:used|seen|executed|processed|consumed|invalidated|"
-    r"cancell?ed|revoked|spent|replay)\w*\s*\[" + _RSV_LOOKAHEAD + r"[^\]]*\]"
-    r"|\b\w+\s*\[\s*keccak256\s*\(" + _RSV_LOOKAHEAD + r"[^\]]*\]")
+    r"\b\w*" + _REPLAY_MARK_WORDS + r"\w*\s*\[" + _RSV_LOOKAHEAD + r"[^\]]*\]"
+    + r"|\b\w+\s*\[\s*keccak256\s*\(" + _RSV_LOOKAHEAD + r"[^\]]*\]")
 
 
 @dataclass(frozen=True)
@@ -247,6 +280,10 @@ def find_signature_issues(sources: list[tuple[str, str]]) -> list[SignatureIssue
         # chainId is usually in a DOMAIN_SEPARATOR built elsewhere, so check
         # file-wide; nonce and deadline are consumed in the verifying function.
         has_chainid = bool(_CHAINID_RE.search(text))
+        # Whether a nonce is consumed anywhere in the file — used to withhold
+        # missing-nonce from a function that reads a nonce whose store lives in a
+        # helper it calls, rather than guessing the delegation away. (#2748)
+        file_consumes_nonce = bool(_NONCE_CONSUME_RE.search(text))
         engine = Datalog().add_rules(_SIG_RULES)
         if has_chainid:
             engine.add_fact("chainid", ("f",))
@@ -271,7 +308,16 @@ def find_signature_issues(sources: list[tuple[str, str]]) -> list[SignatureIssue
             # A validated helper delegates nonce/deadline to its public caller, so
             # check those FILE-WIDE (where the caller lives) instead of the body.
             nd_scope = text if validated_helper else body
-            if _NONCE_RE.search(nd_scope):
+            # A nonce stops a replay only when it is CONSUMED. The old test was a
+            # bare `\bnonce` word match, so naming an unconsumed `nonce` parameter
+            # — signed over, never recorded — suppressed missing-nonce on exactly
+            # the replayable shape this pass exists to find. Require a store /
+            # increment / spend-helper in scope; a scope that merely *mentions* a
+            # nonce counts only when the consumption is elsewhere in the file (the
+            # store sits in a helper this function calls), so an ambiguous
+            # delegation withholds instead of fabricating a finding. (#2748)
+            if _NONCE_CONSUME_RE.search(nd_scope) or (
+                    file_consumes_nonce and _NONCE_RE.search(nd_scope)):
                 engine.add_fact("has_nonce", (fkey,))
             if _DEADLINE_RE.search(nd_scope):
                 engine.add_fact("has_deadline", (fkey,))
