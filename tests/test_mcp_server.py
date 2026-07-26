@@ -128,7 +128,7 @@ def test_all_tools_registered() -> None:
         "standard_static_analyzers", "custom_pattern_matching",
         "bytecode_evm_analysis", "viz_arch_extraction",
         "rounding_scan", "reentrancy",
-        "oracle_scan", "arithmetic_scan", "access_scan", "proxy_scan",
+        "oracle_scan", "arithmetic_scan", "interval_scan", "access_scan", "proxy_scan",
         "dos_scan", "mev_scan", "slippage_scan", "lowlevel_scan", "randomness_scan",
         "vrf_scan", "vault_scan",
         "governance_scan", "bridge_scan", "gas_scan", "validation_scan", "nft_scan",

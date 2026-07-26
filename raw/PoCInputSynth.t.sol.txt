@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: UNLICENSED
+pragma solidity ^0.8.0;
+
+import {Test} from "forge-std/Test.sol";
+import {SymTest} from "halmos-cheatcodes/SymTest.sol";
+import {Vault} from "src/Vault.sol";
+
+contract VaultInputSynth is Test, SymTest {
+    Vault internal target;
+
+    function setUp() public {
+        target = new Vault();
+        vm.deal(address(target), 100 ether);
+    }
+
+    // Solve for the input that reaches: target.totalAssets() < target.totalLiabilities()
+    function check_reach_withdraw(uint256 amount, address to) public {
+        target.withdraw(amount, to);
+        // Halmos returns a counterexample = the triggering input.
+        assert(!(target.totalAssets() < target.totalLiabilities()));
+    }
+}

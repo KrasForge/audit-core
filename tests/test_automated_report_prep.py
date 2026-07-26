@@ -373,16 +373,20 @@ class TestPrefillFindingTemplates:
         assert m["F-2"] == m["CAND-001"]          # keyed by sourceId too
         assert m["CAND-002"] == "drains via rounding"
 
-    def test_poc_dict_extracts_file(self):
-        # TriagedFinding.poc is a TriagedPoCInfo dict {file,command,expectedOutput};
-        # PreFilledFinding.poc is a str → take poc.file. But "Affected Code" must
-        # NOT be the PoC scaffold path — it stays empty here (no source location
-        # known) rather than pointing at the generated test. (#1967)
+    def test_poc_dict_is_flattened_whole_not_reduced_to_its_path(self):
+        # TriagedFinding.poc is a TriagedPoCInfo dict {file,command,expectedOutput}
+        # and PreFilledFinding.poc is a str, so the dict is flattened to text.
+        # It previously took poc.file ALONE, which silently dropped the reproduce
+        # command that every downstream renderer looks for. (#3274)
+        #
+        # "Affected Code" must still NOT be the PoC path — it stays empty here
+        # (no source location known) rather than pointing at the test. (#1967)
         findings = [{"findingId": "F-1", "title": "Bug",
                       "poc": {"file": "test/Exploit.t.sol", "command": "forge test"}}]
         mappings = [FindingIdMapping(findingId="F-1", assignedId="H-01", severity="High")]
         result = prefill_finding_templates(findings, mappings)
-        assert result[0].poc == "test/Exploit.t.sol"
+        assert "test/Exploit.t.sol" in result[0].poc
+        assert "forge test" in result[0].poc
         assert result[0].affectedCode == ""  # not the PoC path (#1967)
 
     def test_affected_code_from_source_location(self):

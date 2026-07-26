@@ -1,6 +1,6 @@
 # Detectors
 
-Phase 3 ships **66 source-level detectors**. A detector is a `*_scan.py` module
+Phase 3 ships **67 source-level detectors**. A detector is a `*_scan.py` module
 that reads the target's source (regex + light structural parsing, **no compiler
 required**) and emits `StaticAnalysisFinding`s that fold into
 `p3_automated_triage/static-analysis.json`. Each is exposed as a CLI subcommand
@@ -651,6 +651,20 @@ Plus **normalization** of already-produced wrapped-tool findings into a single
 `deprecated-standards` / `assert-state-change`, Solhint style/naming, SMTChecker `assert`);
 it tags and deduplicates their output, it does not re-run them.
 
+**`interval_scan`** — *standalone*, tag `arithmetic`. The sound counterpart to
+`arithmetic_scan`: for every `a + b` / `a - b` / `a * b` site it runs the
+abstract-interpretation fixpoint with the **interval domain** over the enclosing
+function, reads the operands' ranges off the resulting in-states, and classifies the
+site **proven-safe / violable / unknown**. It folds into `static-analysis.json`
+*alongside* `arithmetic_scan`, not in place of it. Two rules keep a sound pass from
+trading a missed bug for a false alarm: a `violable` site is only reported where the
+wrap would be **silent** (inside `unchecked`, or under a pragma admitting a pre-0.8
+compiler — under 0.8 checked arithmetic the same site reverts, a liveness question,
+not silent value loss); and a site whose operands are both still full-range for their
+width establishes nothing, so it stays `unknown` and is withheld rather than emitted
+as a guess. Opt-in (not in `scan-all`) because the withheld-`unknown` tail is the
+manual queue, not a finding list.
+
 **`process_defect_scan`** — *standalone*. Class-36 process / specification defects →
 `process-defect` findings, deliberately **certification / informational** (never pollutes
 critical/high triage).
@@ -694,7 +708,7 @@ vulnerabilities).
   `audit-core pause-coverage-scan <repo>`, `audit-core spec-conformance-scan <repo>`,
   `audit-core taint-scan <repo>` (or the matching MCP tools).
 - **Phase gating (keep the surface small):** `set_phase("p3")` narrows the visible
-  MCP surface to the p3 triage tools and collapses the 66 individual scanners into
+  MCP surface to the p3 triage tools and collapses the 67 individual scanners into
   opt-in sub-groups **`p3-scan:{core, erc, aa, crypto}`** for targeted re-runs;
   `scan_all` stays visible. `list_tool_groups` shows the groups. Start pre-gated with
   `--phase p3` / `AUDIT_CORE_MCP_PHASES=p3`.
