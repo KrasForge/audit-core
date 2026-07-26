@@ -228,6 +228,28 @@ def _section(title: str, body: str, *, missing: str) -> str:
     return f"## {title}\n\n{content}\n"
 
 
+def _brief_intro(details: str) -> str:
+    """A genuine one-line lead-in, distinct from the full Details.
+
+    The Brief/Intro and Details are separate fields, and a finished report reads
+    badly when they are byte-identical — which is what `first paragraph` yields
+    for the common case of a description written as a single multi-sentence
+    paragraph. So: for a multi-paragraph description the first paragraph is
+    already a natural intro; for a single paragraph, take the first sentence.
+    Only a description that is itself one sentence coincides with Details — there
+    is genuinely nothing shorter to say, and repeating it keeps the report
+    self-contained rather than pointing the reader elsewhere.
+    """
+    details = (details or "").strip()
+    if not details:
+        return ""
+    paragraphs = [p.strip() for p in details.split("\n\n") if p.strip()]
+    if len(paragraphs) >= 2:
+        return paragraphs[0]
+    match = re.search(r"[.!?](?=\s)", details)
+    return details[: match.end()].strip() if match else details
+
+
 def immunefi_report(finding: dict, *, meta: dict | None = None,
                     repo: Path | None = None) -> str:
     """One finding as an Immunefi-structured markdown submission."""
@@ -235,20 +257,9 @@ def immunefi_report(finding: dict, *, meta: dict | None = None,
     fid = _text(finding.get("id") or finding.get("findingId")) or "FINDING"
     severity = _severity(finding)
 
-    state, _, caveats = submission_readiness(finding)
-
     out: list[str] = []
     # 1. Title — class + impact on one line, which is the form triagers scan.
     out.append(f"# {fid} — {_text(finding.get('title')) or 'Untitled finding'}\n")
-
-    if state == "needs-argument":
-        out.append(
-            "> **ARGUE THIS BEFORE SENDING.** The PoC runs, but the finding is\n"
-            "> not self-evidently in scope. A triager will close it unless the\n"
-            "> following is addressed in the submission itself:\n>\n"
-            + "".join(f"> - {c}\n" for c in caveats)
-            + ">\n> This banner is for you, not the programme. Remove it once the\n"
-              "> points above are argued in the text.\n")
 
     target = _text(meta.get("protocol") or meta.get("client"))
     line = [f"**Severity:** {severity}"]
@@ -270,7 +281,7 @@ def immunefi_report(finding: dict, *, meta: dict | None = None,
     description = _text(finding.get("description"))
     root_cause = _text(finding.get("rootCause"))
     details = description or root_cause
-    brief = details.split("\n\n")[0] if details else ""
+    brief = _brief_intro(details)
     out.append("## Bug Description\n")
     out.append("### Brief/Intro\n\n"
                + (brief or "*no summary recorded*") + "\n")
@@ -387,7 +398,51 @@ def _risk_breakdown(finding: dict) -> str:
         out.append(
             "\n*No attack scenario recorded — exploitation difficulty cannot be "
             "assessed, and a submission without it will be down-triaged.*")
+    scope = _scope_and_preconditions(finding)
+    if scope:
+        out.append("\n" + scope)
     return "\n".join(out)
+
+
+def _scope_and_preconditions(finding: dict) -> str:
+    """The in-scope argument, written INTO the report as standing content.
+
+    A finding gated on a privileged role, or resting on a precondition the audit
+    could not establish, needs that argument made in the report itself — not
+    parked in an author-facing "argue this before sending" banner that a reader
+    of the finished report never benefits from. This states, declaratively:
+    whether the privileged path is a genuine escalation or a trusted-role /
+    centralization risk, and any precondition carried as an assumption. Returns
+    "" when the finding is permissionless and self-contained (nothing to argue).
+    """
+    parts: list[str] = []
+    privilege = _required_privilege(finding)
+    role_gated = (privilege != "not recorded"
+                  and not privilege.startswith(("none", "conditional")))
+    if role_gated:
+        haystack = " ".join((
+            _text(finding.get("attackScenario")), _text(finding.get("impact")),
+            _text(finding.get("description")), _text(finding.get("rootCause"))))
+        if _ESCALATION_RE.search(haystack):
+            parts.append(
+                f"This attack requires the caller to hold **{privilege}**, and it is "
+                "in scope because it escapes that role's intended authority — the "
+                "finding defeats a control the role was never meant to bypass (see "
+                "the mechanism above), so it is an escalation, not sanctioned "
+                "trusted-role use.")
+        else:
+            parts.append(
+                f"This attack requires the caller to hold **{privilege}**. No "
+                "escalation past that role's intended authority is claimed, so it is "
+                "reported as a trusted-role / centralization risk: the trust "
+                "assumption it depends on, stated so the reader can weigh it.")
+    for pre in _unverified_preconditions(finding):
+        parts.append(
+            "It rests on a precondition the audit could **not** verify — carried "
+            f"here as an assumption, not an established fact: {pre}")
+    if not parts:
+        return ""
+    return "**Scope and preconditions**\n\n" + "\n\n".join(parts)
 
 
 #: Phrases in a scenario/impact that name a privilege an attacker could use.
@@ -395,6 +450,11 @@ _PRIVILEGE_PATTERNS = (
     ("risk manager / timelock", r"riskManagerTimelock|risk[- ]manager"),
     ("operator (mechanic or security council)", r"\boperator\b|mechanic"),
     ("accounting agent", r"accounting agent|isAccountingAuthorized"),
+    ("minter", r"\bminter\b|MinterRole|onlyMinter"),
+    ("pauser", r"\bpauser\b|PAUSER_ROLE"),
+    ("guardian", r"\bguardian\b"),
+    ("keeper", r"\bkeeper\b"),
+    ("owner / admin", r"\bowner\b|onlyOwner|\badmin\b|DEFAULT_ADMIN|Ownable"),
     ("governance / admin", r"\bgovernance\b|\bDAO\b"),
 )
 
@@ -402,12 +462,22 @@ _PRIVILEGE_PATTERNS = (
 def _required_privilege(finding: dict) -> str:
     """Every role the recorded scenario says could mount the attack.
 
+    An explicit ``requiredPrivilege`` / ``privilege`` field on the finding is
+    authoritative and returned verbatim — the audit knows the gating role, and
+    the renderer must not overrule it with a keyword guess (the guess omits any
+    role not in the pattern list, e.g. a token whose only role is the minter,
+    and can even mislabel a conditional finding as permissionless). Only when no
+    such field is set does the heuristic below run as a fallback.
+
     Picking a single label misreports a finding reachable by more than one role:
     naming only the *most* privileged overstates the barrier, and naming only the
     least understates what an operator can also do. A triager needs the actual
     set, so all matches are listed, least-privileged first — that ordering puts
     the easiest path, which is what prices the bounty, at the front.
     """
+    explicit = _text(finding.get("requiredPrivilege") or finding.get("privilege"))
+    if explicit:
+        return explicit
     haystack = " ".join((
         _text(finding.get("attackScenario")), _text(finding.get("impact")),
         _text(finding.get("description")), _text(finding.get("rootCause"))))

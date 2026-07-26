@@ -91,6 +91,19 @@ else skip "aderyn skipped (needs cargo) — Rust-based AST detectors stay degrad
 echo "[formal] halmos  (pip)   (mythril above covers symbolic execution)"
 py_cli halmos halmos
 
+# z3 — the SMT solver behind invariant_discharge (#2014), reachability (#2096)
+# and storage-slot aliasing (#2097). Without it those tools no-op with a
+# "z3 not installed" skippedReason. Installed into the interpreter that runs
+# the framework (audit-core[solvers]), not an isolated pipx env.
+echo "[formal] z3      (pip)   (invariant_discharge / CHC reachability solver)"
+if python -c "import z3" 2>/dev/null; then
+  ok "z3 already importable"
+elif python -m pip install --quiet z3-solver || python -m pip install --quiet --user z3-solver; then
+  ok "installed z3-solver (pip install audit-core[solvers])"
+else
+  warn "pip install z3-solver failed (network policy?) — invariant_discharge stays skipped"
+fi
+
 # 3. Python economic-sim enrichment (pip / PyPI) ------------------------------
 if [ "$mode" != "analysis" ]; then
   echo "[pip] equilibrium + radCAD enrichment (nashpy, radcad)"
