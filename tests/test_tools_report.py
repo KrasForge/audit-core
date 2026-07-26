@@ -97,13 +97,17 @@ class TestRegistry:
 
 class TestProbe:
     def test_all_available(self):
-        with patch("audit_core.tools_report.which", return_value=True):
+        # Library-only tools (EVMole) are probed by import, not PATH, so an
+        # "everything installed" world has to force both probes.
+        with patch("audit_core.tools_report.which", return_value=True), \
+             patch("audit_core.tools_report._importable", return_value=True):
             results = probe_tools()
         assert all(r["available"] for r in results)
         assert len(results) == len(TOOLS)
 
     def test_none_available(self):
-        with patch("audit_core.tools_report.which", return_value=False):
+        with patch("audit_core.tools_report.which", return_value=False), \
+             patch("audit_core.tools_report._importable", return_value=False):
             results = probe_tools()
         assert not any(r["available"] for r in results)
 
@@ -115,7 +119,8 @@ class TestProbe:
 
 class TestReportDict:
     def test_counts(self):
-        with patch("audit_core.tools_report.which", return_value=True):
+        with patch("audit_core.tools_report.which", return_value=True), \
+             patch("audit_core.tools_report._importable", return_value=True):
             d = report_dict()
         assert d["available"] == d["total"] == len(TOOLS)
         assert d["phaseSummary"]  # non-empty

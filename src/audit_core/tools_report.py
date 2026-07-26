@@ -23,6 +23,22 @@ class ToolSpec:
     category: str  # README-aligned category
     phases: tuple[str, ...]  # pipeline phases that invoke it (p0..p9)
     install: str = ""  # one-line install hint (empty = no scripted path / proprietary)
+    #: Importable module name for a tool consumed as a *library* rather than a
+    #: subprocess. When set, availability is an import probe and ``binary`` is
+    #: only a display/registry key. EVMole is the case that forced this: it
+    #: publishes bindings to npm/PyPI/crates but no executable at all, so a PATH
+    #: probe reported "missing" on a machine where the tool was perfectly usable.
+    module: str = ""
+
+
+def _importable(module: str) -> bool:
+    """Whether *module* can be located without importing it."""
+    from importlib.util import find_spec
+
+    try:
+        return find_spec(module) is not None
+    except (ImportError, ValueError):
+        return False
 
 
 # Ordered phase labels for grouping/summary.
@@ -65,7 +81,7 @@ TOOLS: list[ToolSpec] = [
     ToolSpec("4naly3er", "4naly3er", "Static analysis", ("p3",),
              install="git clone https://github.com/Picodes/4naly3er && yarn"),
     ToolSpec("c4udit", "c4udit", "Static analysis", ("p3",),
-             install="cargo install c4udit"),
+             install="go install github.com/byterocket/c4udit@latest"),
     ToolSpec("Pyrometer", "pyrometer", "Static analysis", ("p1", "p3"),
              install="cargo install --git https://github.com/nascentxyz/pyrometer"),
     ToolSpec("Olympix", "olympix", "Static analysis", ("p3",)),  # proprietary
@@ -76,13 +92,31 @@ TOOLS: list[ToolSpec] = [
              install=f"curl -L https://get.heimdall.rs | bash && bifrost   (or {_INSTALLER})"),
     ToolSpec("Panoramix", "panoramix", "Bytecode", ("p3",),
              install=f"pipx install panoramix-decompiler   (or {_INSTALLER})"),
+    # Ethpector pins mythril 0.22.40, which drags in pysha3 — unbuildable on
+    # Python 3.12+ (it includes the removed pystrhex.h) — and py-evm 0.5.0a1,
+    # which needs a pre-release of trie. Hence the explicit 3.10 + --prerelease;
+    # the venv also needs setuptools because mythril's `eth` imports
+    # pkg_resources. A bare `pipx install ethpector` cannot resolve.
     ToolSpec("Ethpector", "ethpector", "Bytecode", ("p1", "p3"),
-             install=f"pipx install ethpector   (or {_INSTALLER})"),
+             install=("pipx install --python 3.10 --pip-args=--prerelease=allow "
+                      "ethpector && pipx inject ethpector 'setuptools<81'")),
+    # EVMole ships *bindings*, never an executable: the npm/PyPI/crates packages
+    # are all libraries (`cargo install evmole` errors "has no binaries"). The
+    # old `npm install -g evmole` hint could therefore never satisfy a PATH
+    # probe, so audit-core consumes it as a Python library instead.
     ToolSpec("EVMole", "evmole", "Bytecode", ("p1", "p3"),
-             install=f"npm install -g evmole   (or {_INSTALLER})"),
+             install="pip install evmole", module="evmole"),
     ToolSpec("evm-cfg-builder", "evm-cfg-builder", "Bytecode", ("p1", "p3"),
              install=f"pipx install evm-cfg-builder   (or {_INSTALLER})"),
-    ToolSpec("Ethersolve", "ethersolve", "Bytecode", ("p1", "p3")),  # jar download
+    # No PyPI/npm package and the GitHub releases carry no assets, but the repo
+    # commits a prebuilt artifact/EtherSolve.jar that runs on a modern JDK.
+    # Building from source is not viable (gradle 6.3 + Java 8).
+    ToolSpec("Ethersolve", "ethersolve", "Bytecode", ("p1", "p3"),
+             install=("git clone https://github.com/SeUniVr/EtherSolve && install -D "
+                      "EtherSolve/artifact/EtherSolve.jar ~/.local/lib/ethersolve/ "
+                      "&& printf '#!/bin/sh\\nexec java -jar $HOME/.local/lib/"
+                      "ethersolve/EtherSolve.jar \"$@\"\\n' > ~/.local/bin/ethersolve "
+                      "&& chmod +x ~/.local/bin/ethersolve")),
     ToolSpec("Erever", "erever", "Bytecode", ("p1",),
              install=f"pipx install erever   (or {_INSTALLER})"),
     # ── Visualization ────────────────────────────────────────────────────
@@ -94,7 +128,7 @@ TOOLS: list[ToolSpec] = [
              install=f"npm install -g solgraph   (or {_INSTALLER})"),
     ToolSpec("Ethersplay", "ethersplay", "Visualization", ("p1",)),  # Binary Ninja plugin
     ToolSpec("sol2seq", "sol2seq", "Visualization", ("p1",),
-             install=f"pipx install sol2seq   (or {_INSTALLER})"),
+             install=""),  # not on PyPI; the GitHub repo ships no pyproject.toml
     # ── Dynamic / fuzzing ────────────────────────────────────────────────
     # p0 too: Phase 0's `provenance_check` compiles a Foundry target with
     # `forge build`, but the p0 tag was missing — so the pre-flight filed
@@ -178,7 +212,7 @@ TOOLS: list[ToolSpec] = [
     # ToolSpec, so the instruction was unfollowable through /doctor or the p5
     # checklist. (#2323)
     ToolSpec("Vertigo-rs", "vertigo-rs", "Coverage / mutation", ("p5",),
-             install="pipx install vertigo-rs"),
+             install="pipx install git+https://github.com/RareSkills/vertigo-rs"),
     ToolSpec("Vertigo", "vertigo", "Coverage / mutation", ("p5",),
              install="pipx install eth-vertigo"),
     ToolSpec("universalmutator", "mutate", "Coverage / mutation", ("p5",),
@@ -190,7 +224,7 @@ TOOLS: list[ToolSpec] = [
     ToolSpec("osv-scanner", "osv-scanner", "Dependencies", ("p4",),
              install="go install github.com/google/osv-scanner/cmd/osv-scanner@latest"),
     ToolSpec("Diffyscan", "diffyscan", "Dependencies", ("p1",),
-             install="pipx install diffyscan"),
+             install="pipx install git+https://github.com/lidofinance/diffyscan"),
     # ── Toolchain (EVM + non-EVM packs) ──────────────────────────────────
     ToolSpec("cast", "cast", "Toolchain", ("p0", "p1", "p9"),
              install="curl -L https://foundry.paradigm.xyz | bash && foundryup"),
@@ -240,7 +274,7 @@ TOOLS: list[ToolSpec] = [
 
 
 def probe_tools(tools: list[ToolSpec] | None = None) -> list[dict]:
-    """Probe each tool with ``which`` and return availability records."""
+    """Probe each tool — ``which`` on PATH, or an import for library-only tools."""
     registry = TOOLS if tools is None else tools
     return [
         {
@@ -248,7 +282,7 @@ def probe_tools(tools: list[ToolSpec] | None = None) -> list[dict]:
             "binary": t.binary,
             "category": t.category,
             "phases": list(t.phases),
-            "available": which(t.binary),
+            "available": _importable(t.module) if t.module else which(t.binary),
             "install": t.install,
         }
         for t in registry

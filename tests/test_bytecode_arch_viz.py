@@ -351,6 +351,18 @@ class TestRunEthersolve:
         out_dir.mkdir()
         assert run_ethersolve(tmp_path, out_dir, ADDR) is None
 
+    @patch(f"{MOD}.run", return_value=_empty())
+    @patch(f"{MOD}.which", return_value=True)
+    def test_passes_json_export_flag(self, mock_w, mock_run, tmp_path):
+        # EtherSolve's export format is a *mandatory* exclusive group
+        # ``(-j | -H | -s | -d)``; without one the real CLI exits on a usage error
+        # and writes nothing, which this module reports as "produced no CFG".
+        out_dir = tmp_path / "viz"
+        out_dir.mkdir()
+        run_ethersolve(tmp_path, out_dir, ADDR)
+        cmd = mock_run.call_args.args[0]
+        assert "-j" in cmd, f"no export-format flag in {cmd!r}"
+
     @patch(f"{MOD}.run")
     @patch(f"{MOD}.which", return_value=True)
     def test_with_bytecode_path(self, mock_w, mock_run, tmp_path):

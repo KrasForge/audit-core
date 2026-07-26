@@ -1600,12 +1600,84 @@ class TestParseEthpectorGuards:
     def test_list_payload_does_not_crash(self):
         assert _parse_ethpector_output("[]", "L") == []
 
-    def test_dict_payload_still_parsed(self):
+    def test_dict_without_symbolic_section_does_not_crash(self):
+        assert _parse_ethpector_output(json.dumps({"coverage": {}}), "L") == []
+
+    def test_non_dict_symbolic_section_does_not_crash(self):
+        assert _parse_ethpector_output(json.dumps({"symbolic": []}), "L") == []
+
+
+# ── ethpector: the real summary.json schema ────────────────────────────────
+#
+# Shape captured from `ethpector --offline -f --output_dir <d> <bytecode>
+# --output all` (0.1.8). Ethpector emits no `classification`, `proxy`,
+# `senderConstraints` or `storage` key — the keys the parser used to read — so
+# every one of these detectors fired zero times until the schema was corrected.
+
+
+def _summary(**symbolic) -> str:
+    return json.dumps({"symbolic": symbolic})
+
+
+class TestParseEthpectorRealSchema:
+    def test_delegatecall_detected_with_target(self):
         findings = _parse_ethpector_output(
-            json.dumps({"classification": "proxy"}), "L"
+            _summary(calls=[
+                {"type": "DELEGATECALL", "to": "0xbebe", "pc": 31},
+                {"type": "STATICCALL", "to": "0xcafe", "pc": 40},
+            ]),
+            "Proxy",
         )
-        detectors = [f.detector for f in findings]
-        assert "ethpector-classification" in detectors
+        hit = [f for f in findings if f.detector == "ethpector-delegatecall"]
+        assert len(hit) == 1
+        assert hit[0].severity == "Medium"
+        # Only the DELEGATECALL counts; STATICCALL is not a storage-context handover.
+        assert "1 delegatecall site(s)" in hit[0].description
+        assert "0xbebe" in hit[0].description
+        assert "0xcafe" not in hit[0].description
+
+    def test_callcode_counts_as_delegate(self):
+        findings = _parse_ethpector_output(
+            _summary(calls=[{"type": "callcode", "to": "0xabc"}]), "L"
+        )
+        assert any(f.detector == "ethpector-delegatecall" for f in findings)
+
+    def test_plain_call_is_not_flagged(self):
+        findings = _parse_ethpector_output(
+            _summary(calls=[{"type": "CALL", "to": "0xabc"}]), "L"
+        )
+        assert not any(f.detector == "ethpector-delegatecall" for f in findings)
+
+    def test_selfdestruct_is_high(self):
+        findings = _parse_ethpector_output(_summary(selfdestructs=[{"pc": 9}]), "L")
+        hit = [f for f in findings if f.detector == "ethpector-selfdestruct"]
+        assert len(hit) == 1 and hit[0].severity == "High"
+
+    def test_creates_and_create2s_are_summed(self):
+        findings = _parse_ethpector_output(
+            _summary(creates=[{"pc": 1}], create2s=[{"pc": 2}, {"pc": 3}]), "L"
+        )
+        hit = [f for f in findings if f.detector == "ethpector-contract-creation"]
+        assert len(hit) == 1
+        assert "3 contract-creation site(s)" in hit[0].description
+
+    def test_sender_constraints_and_storage(self):
+        findings = _parse_ethpector_output(
+            _summary(
+                sender_constraint_functions=[{"name": "onlyOwner"}],
+                storage_reads=[{"slot": 0}],
+                storage_writes=[{"slot": 0}, {"slot": 1}],
+            ),
+            "L",
+        )
+        detectors = {f.detector for f in findings}
+        assert "ethpector-access-control" in detectors
+        assert "ethpector-storage" in detectors
+        storage = next(f for f in findings if f.detector == "ethpector-storage")
+        assert "3 storage slot access(es)" in storage.description
+
+    def test_empty_symbolic_section_yields_nothing(self):
+        assert _parse_ethpector_output(_summary(calls=[], selfdestructs=[]), "L") == []
 
 
 # ── _collect_bytecodes: non-UTF-8 artifact does not abort collection ───────

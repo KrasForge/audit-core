@@ -1805,3 +1805,124 @@ class TestLastBlockEnd:
         code = "600100"                    # PUSH1 0x01; STOP
         _cfg, blocks = build_cfg(disassemble(code))
         assert blocks[-1]["end"] == len(bytes.fromhex(code))
+
+
+# ── ethpector: the CLI contract, and the counters it feeds ─────────────────
+#
+# `ethpector --bytecode <hex> --json` — the invocation shipped since the
+# integration landed — uses two flags ethpector has never had, so argparse
+# rejected every call and `_run_ethpector` returned {} for its whole existence.
+# The tests mocked `run` and fed it fabricated stdout, so none of them noticed.
+
+
+class TestEthpectorInvocation:
+    def _capture(self, monkeypatch, tmp_path, *, rc=0):
+        seen: dict = {}
+
+        class _Result:
+            returncode = rc
+            stdout = ""
+            stderr = ""
+
+        def fake_run(cmd, cwd=None, timeout=None):
+            seen["cmd"] = list(cmd)
+            return _Result()
+
+        monkeypatch.setattr(sfmod, "run", fake_run)
+        sfmod.run_ethpector_summary("0xdeadbeef")
+        return seen["cmd"]
+
+    def test_does_not_use_nonexistent_flags(self, monkeypatch, tmp_path):
+        cmd = self._capture(monkeypatch, tmp_path)
+        assert "--bytecode" not in cmd, "ethpector has no --bytecode flag"
+        assert "--json" not in cmd, "ethpector has no --json flag"
+
+    def test_bytecode_is_positional_and_0x_stripped(self, monkeypatch, tmp_path):
+        cmd = self._capture(monkeypatch, tmp_path)
+        assert "deadbeef" in cmd
+        assert "0xdeadbeef" not in cmd
+
+    def test_positional_precedes_output_flag(self, monkeypatch, tmp_path):
+        # --output is nargs="+", so a positional placed after it is swallowed as
+        # another output name and argparse then reports a missing `contract`.
+        cmd = self._capture(monkeypatch, tmp_path)
+        assert cmd.index("deadbeef") < cmd.index("--output")
+
+    def test_writes_report_to_a_directory(self, monkeypatch, tmp_path):
+        # stdout is a log-decorated dump, never JSON — the report must come from
+        # -f/--output_dir on disk.
+        cmd = self._capture(monkeypatch, tmp_path)
+        assert "-f" in cmd and "--output_dir" in cmd
+
+    def test_empty_bytecode_skips_the_run(self, monkeypatch, tmp_path):
+        called = False
+
+        def fake_run(cmd, cwd=None, timeout=None):
+            nonlocal called
+            called = True
+            raise AssertionError("should not run")
+
+        monkeypatch.setattr(sfmod, "run", fake_run)
+        assert sfmod.run_ethpector_summary("0x") == {}
+        assert not called
+
+    def test_reads_summary_from_the_hash_subdirectory(self, monkeypatch, tmp_path):
+        payload = {"symbolic": {"selfdestructs": [{"pc": 1}]}}
+
+        class _Result:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+
+        def fake_run(cmd, cwd=None, timeout=None):
+            out = Path(cmd[cmd.index("--output_dir") + 1]) / "H-abc123"
+            out.mkdir(parents=True, exist_ok=True)
+            (out / "summary.json").write_text(json.dumps(payload))
+            return _Result()
+
+        monkeypatch.setattr(sfmod, "run", fake_run)
+        assert sfmod.run_ethpector_summary("0xfeed") == payload
+
+    def test_missing_summary_degrades_to_empty(self, monkeypatch, tmp_path):
+        class _Result:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+
+        monkeypatch.setattr(
+            sfmod, "run", lambda cmd, cwd=None, timeout=None: _Result()
+        )
+        assert sfmod.run_ethpector_summary("0xfeed") == {}
+
+
+class TestApplyEthpector:
+    def _sf(self, **kw):
+        from audit_core.models import StructuralFingerprint
+
+        return StructuralFingerprint(**kw)
+
+    def test_fills_counters_the_opcode_scan_left_at_zero(self):
+        sf = self._sf()
+        sfmod._apply_ethpector(sf, {"symbolic": {
+            "selfdestructs": [{"pc": 1}],
+            "creates": [{"pc": 2}],
+            "create2s": [{"pc": 3}],
+            "logs": [{"pc": 4}, {"pc": 5}],
+        }})
+        assert sf.selfdestructs == 1
+        assert sf.creates == 2      # creates + create2s
+        assert sf.logCount == 2
+
+    def test_does_not_clobber_an_existing_count(self):
+        # Symbolic coverage can be partial; a count the linear scan already
+        # established must survive.
+        sf = self._sf(selfdestructs=7)
+        sfmod._apply_ethpector(sf, {"symbolic": {"selfdestructs": [{"pc": 1}]}})
+        assert sf.selfdestructs == 7
+
+    def test_missing_or_malformed_symbolic_section_is_a_no_op(self):
+        sf = self._sf()
+        sfmod._apply_ethpector(sf, {})
+        sfmod._apply_ethpector(sf, {"symbolic": None})
+        sfmod._apply_ethpector(sf, {"symbolic": {"selfdestructs": "nope"}})
+        assert sf.selfdestructs == 0 and sf.creates == 0 and sf.logCount == 0

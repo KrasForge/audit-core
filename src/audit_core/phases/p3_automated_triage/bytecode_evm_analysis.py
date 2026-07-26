@@ -25,6 +25,9 @@ from audit_core.models import (
     StaticAnalysisFinding,
     StaticAnalysisRun,
 )
+from audit_core.phases.p1_fingerprinting.structural_fingerprint import (
+    run_ethpector_summary,
+)
 from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
     _normalize_severity,
 )
@@ -988,8 +991,19 @@ def run_evmole(
 # ── ethpector ───────────────────────────────────────────────────────────────
 
 
+#: Call types that hand control to foreign code in the *caller's* storage
+#: context — the proxy / arbitrary-code-execution surface.
+_ETHPECTOR_DELEGATE_TYPES = frozenset({"DELEGATECALL", "CALLCODE"})
+
+
 def _parse_ethpector_output(raw: str, label: str) -> list[StaticAnalysisFinding]:
-    """Parse ethpector JSON output for classification and proxy patterns."""
+    """Parse an ethpector ``summary.json`` payload into findings.
+
+    Every key this used to read — ``classification``, ``proxy``/``isProxy``,
+    ``senderConstraints``, ``storage`` — is absent from ethpector's schema, so the
+    function returned an empty list for every input it was ever given. The real
+    report nests its results under ``symbolic``, whose lists are read here.
+    """
     findings: list[StaticAnalysisFinding] = []
 
     try:
@@ -1002,29 +1016,33 @@ def _parse_ethpector_output(raw: str, label: str) -> list[StaticAnalysisFinding]
     if not isinstance(data, dict):
         return findings
 
-    # Contract classification
-    classification = data.get("classification", data.get("type", ""))
-    if classification:
-        findings.append(StaticAnalysisFinding(
-            detector="ethpector-classification",
-            severity="Informational",
-            file=label,
-            line=0,
-            description=f"Contract classified as: {classification}",
-            confidence="High",
-        ))
+    symbolic = data.get("symbolic")
+    if not isinstance(symbolic, dict):
+        return findings
 
-    # Proxy detection
-    proxy_info = data.get("proxy", data.get("isProxy", False))
-    if proxy_info:
-        impl = ""
-        if isinstance(proxy_info, dict):
-            impl = proxy_info.get("implementation", "")
-        desc = f"Proxy contract detected in {label}"
-        if impl:
-            desc += f" — implementation: {impl}"
+    def _entries(*keys: str) -> list:
+        out: list = []
+        for key in keys:
+            value = symbolic.get(key)
+            if isinstance(value, list):
+                out.extend(value)
+        return out
+
+    # Delegatecall — foreign code running against this contract's storage.
+    delegatecalls = [
+        c for c in _entries("calls")
+        if isinstance(c, dict)
+        and str(c.get("type", "")).upper() in _ETHPECTOR_DELEGATE_TYPES
+    ]
+    if delegatecalls:
+        targets = sorted({
+            str(c["to"]) for c in delegatecalls if c.get("to")
+        })
+        desc = f"{len(delegatecalls)} delegatecall site(s) reached in {label}"
+        if targets:
+            desc += " — target(s): " + ", ".join(targets[:4])
         findings.append(StaticAnalysisFinding(
-            detector="ethpector-proxy",
+            detector="ethpector-delegatecall",
             severity="Medium",
             file=label,
             line=0,
@@ -1032,31 +1050,52 @@ def _parse_ethpector_output(raw: str, label: str) -> list[StaticAnalysisFinding]
             confidence="High",
         ))
 
-    # Sender constraints (access control)
-    constraints = data.get("senderConstraints", data.get("access_control", []))
+    selfdestructs = _entries("selfdestructs")
+    if selfdestructs:
+        findings.append(StaticAnalysisFinding(
+            detector="ethpector-selfdestruct",
+            severity="High",
+            file=label,
+            line=0,
+            description=(
+                f"{len(selfdestructs)} SELFDESTRUCT site(s) reachable in {label}"
+            ),
+            confidence="High",
+        ))
+
+    creates = _entries("creates", "create2s")
+    if creates:
+        findings.append(StaticAnalysisFinding(
+            detector="ethpector-contract-creation",
+            severity="Informational",
+            file=label,
+            line=0,
+            description=f"{len(creates)} contract-creation site(s) in {label}",
+            confidence="High",
+        ))
+
+    constraints = _entries("sender_constraint_functions")
     if constraints:
-        count = len(constraints) if isinstance(constraints, list) else 1
         findings.append(StaticAnalysisFinding(
             detector="ethpector-access-control",
             severity="Informational",
             file=label,
             line=0,
             description=(
-                f"{count} sender constraint(s) / access control check(s) detected"
+                f"{len(constraints)} function(s) constrained on msg.sender "
+                f"in {label}"
             ),
             confidence="Medium",
         ))
 
-    # Storage slots
-    storage = data.get("storage", data.get("storageLayout", []))
+    storage = _entries("storage_reads", "storage_writes")
     if storage:
-        count = len(storage) if isinstance(storage, list) else 1
         findings.append(StaticAnalysisFinding(
             detector="ethpector-storage",
             severity="Informational",
             file=label,
             line=0,
-            description=f"{count} storage slot(s) inferred from bytecode",
+            description=f"{len(storage)} storage slot access(es) inferred from bytecode",
             confidence="Medium",
         ))
 
@@ -1078,22 +1117,22 @@ def run_ethpector(
         if not bc:
             continue
 
-        hex_bc = bc if bc.startswith("0x") else f"0x{bc}"
-        cmd = ["ethpector", "--bytecode", hex_bc, "-o", "json"]
         _log(f"ethpector {label}")
-        result = run(cmd, cwd=repo, timeout=120)
+        # Shares p1's runner so the corrected CLI contract lives in one place —
+        # the bytecode is positional, and the report lands on disk, never stdout.
+        summary = run_ethpector_summary(bc)
 
-        combined = (result.stdout or "") + "\n" + (result.stderr or "")
+        payload = json.dumps(summary, indent=2) if summary else ""
         safe_label = re.sub(r"[^a-zA-Z0-9_-]", "_", label)
-        save_raw(output_dir, f"ethpector-{safe_label}", combined)
+        save_raw(output_dir, f"ethpector-{safe_label}", payload)
 
-        all_findings.extend(_parse_ethpector_output(result.stdout or "", label))
+        all_findings.extend(_parse_ethpector_output(payload, label))
 
     _log(f"ethpector: {len(all_findings)} findings across {len(bytecodes)} targets")
 
     return StaticAnalysisRun(
         tool="ethpector",
-        command="ethpector --bytecode <bytecode> -o json",
+        command="ethpector --offline -f --output_dir <dir> <bytecode> --output all",
         pathFilters=[],
         findings=all_findings,
     )

@@ -65,15 +65,15 @@ From `tools_report` / the Phase-0 pre-flight. A missing binary degrades graceful
 
 - [ ] `4naly3er` (4naly3er) — install: `git clone https://github.com/Picodes/4naly3er && yarn`
 - [ ] `aderyn` (Aderyn) — install: `cargo install aderyn   (or bash scripts/install-audit-toolchains.sh)`
-- [ ] `c4udit` (c4udit) — install: `cargo install c4udit`
+- [ ] `c4udit` (c4udit) — install: `go install github.com/byterocket/c4udit@latest`
 - [ ] `cargo` (cargo) — install: `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`
 - [ ] `cargo-audit` (cargo-audit) — install: `cargo install cargo-audit`
 - [ ] `cargo-call-stack` (cargo-call-stack) — install: `cargo install cargo-call-stack`
 - [ ] `codeql` (CodeQL) — install: `download from github.com/github/codeql-cli-binaries`
-- [ ] `ethersolve` (Ethersolve)
-- [ ] `ethpector` (Ethpector) — install: `pipx install ethpector   (or bash scripts/install-audit-toolchains.sh)`
+- [ ] `ethersolve` (Ethersolve) — install: `git clone https://github.com/SeUniVr/EtherSolve && install -D EtherSolve/artifact/EtherSolve.jar ~/.local/lib/ethersolve/ && printf '#!/bin/sh\nexec java -jar $HOME/.local/lib/ethersolve/EtherSolve.jar "$@"\n' > ~/.local/bin/ethersolve && chmod +x ~/.local/bin/ethersolve`
+- [ ] `ethpector` (Ethpector) — install: `pipx install --python 3.10 --pip-args=--prerelease=allow ethpector && pipx inject ethpector 'setuptools<81'`
 - [ ] `evm-cfg-builder` (evm-cfg-builder) — install: `pipx install evm-cfg-builder   (or bash scripts/install-audit-toolchains.sh)`
-- [ ] `evmole` (EVMole) — install: `npm install -g evmole   (or bash scripts/install-audit-toolchains.sh)`
+- [ ] `evmole` (EVMole) — install: `pip install evmole`
 - [ ] `forge` (Foundry (forge)) — install: `curl -L https://foundry.paradigm.xyz | bash && foundryup   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `gambit` (Gambit) — install: `cargo install --git https://github.com/Certora/gambit`
 - [ ] `heimdall` (Heimdall) — install: `curl -L https://get.heimdall.rs | bash && bifrost   (or bash scripts/install-audit-toolchains.sh)`

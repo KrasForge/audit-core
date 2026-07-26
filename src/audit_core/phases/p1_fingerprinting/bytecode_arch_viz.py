@@ -229,8 +229,14 @@ def run_ethersolve(
     target = str(bytecode_path) if bytecode_path else address
     out_file = output_dir / f"ethersolve-{address}.json"
 
+    # ``-j`` is required, not optional: EtherSolve's CLI takes the export format as
+    # a mandatory exclusive group ``(-j | -H | -s | -d)`` and exits with a usage
+    # error if none is given. Omitting it made every real run fail the argument
+    # parse, write no ``out_file``, and report the benign-looking "produced no CFG"
+    # — the p1 CFG step was a silent no-op even with ethersolve installed. The
+    # tests mock ``run`` and fabricate ``out_file``, so they could not catch it.
     result = run(
-        ["ethersolve", "-r", target, "-o", str(out_file)],
+        ["ethersolve", "-r", "-j", target, "-o", str(out_file)],
         cwd=repo,
         timeout=180,
     )
