@@ -16,14 +16,34 @@ opt-in build.
 ## Building it
 
 ```bash
-cd kernel
-maturin develop --release     # build + install into the active venv
-# or
-maturin build --release       # produce a wheel under target/wheels/
+bash kernel/build.sh            # build + install + verify (python3 by default)
+bash kernel/build.sh python3.12 # ...or against a specific interpreter
 ```
 
 Then `audit_core.kernel.is_available()` returns `True` and
 `audit-core doctor` reports the kernel as **native** instead of **fallback**.
+
+Use the script rather than a bare maturin invocation — two things bite otherwise:
+
+* **`maturin develop` installs into the *active virtualenv*.** audit-core is
+  normally driven without one (`.mcp.json` runs plain `python3` with
+  `PYTHONPATH=src`), so that recipe can succeed and still leave the shim on the
+  fallback path.
+* **The wheel is not laid out the way `module-name` implies.** maturin cannot
+  see the `audit_core` package — it lives in `../src`, outside this crate — so
+  it emits a *top-level* `_kernel/` instead of `audit_core/_kernel`. Installing
+  that wheel gives you `import _kernel`, never `import audit_core._kernel`. The
+  script copies the extension to the path the shim imports.
+
+`pyo3` must stay at a version that supports your interpreter: 0.22 refuses to
+build against Python 3.14 ("newer than PyO3's maximum supported version 3.13").
+
+A long-running MCP server imports the shim once at startup, so it keeps
+reporting `fallback` until restarted. Check a fresh process instead:
+
+```bash
+PYTHONPATH=src python3 -c "from audit_core import kernel; print(kernel.kernel_info())"
+```
 
 ## Scope of the scaffold
 

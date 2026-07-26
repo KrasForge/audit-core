@@ -15,3 +15,6 @@ coverage.xml
 .mypy_cache/
 .ruff_cache/
 audit-output/
+# built native kernel (opt-in: cd kernel && maturin build --release)
+*.so
+kernel/target/
