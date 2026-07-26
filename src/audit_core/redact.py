@@ -104,6 +104,36 @@ def _mask_group(template: str, group: int) -> Callable[[re.Match[str]], str]:
     return _repl
 
 
+#: A declaration of a variable *named* ``token`` — Solidity's ordinary word for
+#: an ERC-20, not an auth credential. ``address token = abi.decode(...)`` has the
+#: exact ``token<sep><value>`` shape the credential rule looks for, so redacting
+#: audit output that inlines Solidity rewrote working exploit code. Matching the
+#: declared type is what separates the two: a credential assignment is never
+#: preceded by a Solidity type keyword. (#3274)
+_DECL_TYPE_RE = re.compile(
+    r"(?:address|uint\d*|int\d*|bytes\d*|string|bool|mapping|contract|interface|"
+    r"struct|enum|I[A-Z]\w*|[A-Z]\w*)\s+(?:memory|calldata|storage|payable|"
+    r"immutable|constant|public|private|internal|external\s)*\s*$")
+
+
+def _mask_credential_value(group: int) -> Callable[[re.Match[str]], str]:
+    """Mask a ``name = value`` credential, unless it is a code declaration.
+
+    Skips the match when the text immediately before it is a type, i.e. the
+    line declares a variable rather than assigning a secret.
+    """
+    inner = _mask_group("", group)
+
+    def _repl(match: re.Match[str]) -> str:
+        before = match.string[:match.start(0)]
+        line_start = before.rfind("\n") + 1
+        if _DECL_TYPE_RE.search(before[line_start:]):
+            return match.group(0)
+        return inner(match)
+
+    return _repl
+
+
 # RPC endpoints reach providers over HTTP(S) *and* WebSocket (ws/wss) — the same
 # API key rides in the URL either way, and the monitoring/dynamic phases use wss
 # subscription endpoints — so every RPC-URL rule matches all four schemes. Kept
@@ -210,12 +240,18 @@ _RULES: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]] = [
             r"mnemonic|seed[_-]?phrase|password|passwd|pwd|dkey)[a-z0-9_]*"
             # Bare ``token`` WITHOUT a suffix: ``token=`` is a credential, but
             # tokenId / tokenURI / tokenAddress must not be treated as one.
-            r"|token"
+            # The lookbehind guards the OTHER end, which was unguarded: with no
+            # leading boundary this alternative matched the tail of any
+            # identifier ending in "token", so ``inputToken:``, ``outputToken:``,
+            # ``POS_TOKEN =`` and ``isInputBaseToken =`` were all read as
+            # credential assignments. Reports inline Solidity, where those are
+            # ordinary field and variable names. (#3274)
+            r"|(?<![A-Za-z0-9_])token"
             r")"
             r"(['\"]?\s*[=:]\s*)"
             r"(['\"]?)([^\s&'\"]{8,})",
         ),
-        _mask_group("", 4),
+        _mask_credential_value(4),
     ),
     # HTTP bearer / authorization tokens.
     (

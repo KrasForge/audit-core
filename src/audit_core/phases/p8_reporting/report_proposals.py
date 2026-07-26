@@ -33,8 +33,13 @@ from audit_core.runner import log
 
 PHASE = "8C-proposals"
 
+#: ``poc`` is fillable because a PoC authored after 8A — the normal case, since
+#: Phase 6 builds PoCs *after* the report skeleton exists — otherwise had no
+#: supported way into the report. It was omitted here, so the documented
+#: prepare/apply path silently dropped it and the only way to correct a PoC was
+#: to hand-edit report.json. (#3274)
 _FINDING_FIELDS = ("title", "impact", "description", "attackScenario",
-                   "recommendation")
+                   "recommendation", "poc")
 _SUMMARY_FIELDS = ("executiveSummary", "systemOverview")
 
 _SCHEMA_HINT: dict[str, str] = {

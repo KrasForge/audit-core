@@ -351,3 +351,53 @@ class TestReadinessDrivesTheOutput:
         assert "1 ready to submit" in index
         assert "needs argument" in index
         assert "What must be argued before sending" in index
+
+
+# ── orphan pruning on re-run (#3274) ──────────────────────────────────────
+
+class TestOrphanedReportsArePruned:
+    """A re-run must be able to RETRACT a report, not only add one.
+
+    A filename embeds the report id and the title slug, both of which move: a
+    severity re-grade renames H-01 to M-09. The H-01 file stayed behind, so the
+    directory held the same finding twice, under two ids and two contradictory
+    severities, with nothing marking which was current.
+    """
+
+    def _finding(self, fid, title, severity):
+        return {
+            "id": fid, "title": title, "severity": severity,
+            "poc": "Reproduced. Run `forge test --match-path test/X.t.sol -vv`.",
+            "impact": "Funds are lost.", "attackScenario": "Attacker calls f().",
+            "recommendation": "Add the check.",
+            "description": "line one\nline two\nline three",
+        }
+
+    def test_a_report_renamed_by_a_regrade_leaves_no_stale_copy(self, tmp_path):
+        first = {"meta": {}, "findings": [
+            self._finding("H-01", "Merkle leaf does not commit state length", "high")]}
+        write_immunefi_reports(first, tmp_path)
+        assert [p.name for p in (tmp_path / "immunefi").glob("H-01*.md")]
+
+        # p7 re-grades it: same finding, new id.
+        second = {"meta": {}, "findings": [
+            self._finding("M-09", "Merkle leaf does not commit state length", "medium")]}
+        result = write_immunefi_reports(second, tmp_path)
+
+        names = {p.name for p in (tmp_path / "immunefi").glob("*.md")}
+        assert not [n for n in names if n.startswith("H-01")], (
+            "the pre-regrade report survived; the directory now claims two "
+            "severities for one finding")
+        assert [n for n in names if n.startswith("M-09")]
+        assert any(n.startswith("H-01") for n in result["removedStale"])
+
+    def test_the_index_is_never_deleted_as_an_orphan(self, tmp_path):
+        report = {"meta": {}, "findings": [self._finding("M-01", "t", "medium")]}
+        write_immunefi_reports(report, tmp_path)
+        write_immunefi_reports(report, tmp_path)
+        assert (tmp_path / "immunefi" / "README.md").exists()
+
+    def test_a_rerun_with_identical_input_removes_nothing(self, tmp_path):
+        report = {"meta": {}, "findings": [self._finding("M-01", "t", "medium")]}
+        write_immunefi_reports(report, tmp_path)
+        assert write_immunefi_reports(report, tmp_path)["removedStale"] == []

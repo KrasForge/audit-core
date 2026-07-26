@@ -715,6 +715,36 @@ def prepare_dispute_material(
 # ── Orchestrator ─────────────────────────────────────────────────────────
 
 
+def _findings_to_validate(
+    report_prep: dict, authored_report: dict | None,
+) -> list[dict]:
+    """The findings 8B should check: the authored report if 8C has run. (#3274)
+
+    ``report-prep.json``'s ``preFilled`` is the *pre-authoring* skeleton — its
+    prose fields are blank by construction. Validating it once the report is
+    written reports every finding as missing Root cause / Attack scenario /
+    Impact / Recommendation no matter how complete the report actually is: an
+    alarm that always fires, and therefore one that can never flag a real gap.
+    (Observed on a run where every one of 85 findings was reported incomplete
+    and non-compliant while the authored report carried all four fields.)
+
+    8B is documented to run *after* 8C, so prefer ``report.json`` when it has
+    findings and fall back to the skeleton otherwise. Authored findings key
+    their report id as ``id``; the checks below read ``assignedId``, so it is
+    mirrored across rather than left blank.
+    """
+    authored = [
+        f for f in ((authored_report or {}).get("findings") or [])
+        if isinstance(f, dict)
+    ]
+    if not authored:
+        return [f for f in (report_prep.get("preFilled") or []) if isinstance(f, dict)]
+    return [
+        {**f, "assignedId": f.get("assignedId") or f.get("id") or ""}
+        for f in authored
+    ]
+
+
 def run_semi_automated_report_validation(
     repo: Path,
     report_prep: dict,
@@ -723,11 +753,12 @@ def run_semi_automated_report_validation(
     threat_model: dict | None = None,
     *,
     output_dir: Path | None = None,
+    authored_report: dict | None = None,
 ) -> ReportValidation:
     """Phase 8B orchestrator — run all semi-automated report validation."""
     _log("starting semi-automated report validation")
 
-    pre_filled: list[dict] = report_prep.get("preFilled") or []
+    pre_filled: list[dict] = _findings_to_validate(report_prep, authored_report)
 
     # 8B.1
     _log("── 8B.1 Report Hardening Checks ──")

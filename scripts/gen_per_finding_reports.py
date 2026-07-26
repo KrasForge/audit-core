@@ -82,9 +82,11 @@ def main() -> int:
         "|---|---|---|---|",
     ]
     written = 0
+    emitted: set[str] = set()
     for f in findings:
         fid = str(f.get("id") or f.get("findingId") or "FINDING")
         fn = f"{fid}-{_slug(f.get('title'))}.md"
+        emitted.add(fn)
         (outdir / fn).write_text(immunefi_report(f, meta=meta, repo=repo))
         index.append(
             f"| {fid} | {sev(f).title()} | "
@@ -92,8 +94,20 @@ def main() -> int:
             f"[{fn}]({fn}) |")
         written += 1
 
+    # A filename embeds the report id and title slug, both of which move when a
+    # finding is re-graded or retitled, so a re-run must delete what it no longer
+    # emits. Without this the directory accumulated a stale copy of the same
+    # finding under its old id and old severity. (#3274)
+    stale = sorted(
+        q.name for q in outdir.glob("*.md")
+        if q.name != "README.md" and q.name not in emitted
+    )
+    for name in stale:
+        (outdir / name).unlink()
+
     (outdir / "README.md").write_text("\n".join(index) + "\n")
-    print(f"wrote {written} per-finding report(s) to {outdir}")
+    print(f"wrote {written} per-finding report(s) to {outdir}"
+          + (f"; removed {len(stale)} orphaned by a previous run" if stale else ""))
     return 0
 
 

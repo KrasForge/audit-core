@@ -573,6 +573,20 @@ def write_immunefi_reports(
         if caveats:
             needs_argument.append({"id": fid, "caveats": caveats})
 
+    # Remove reports this run did not write. A finding's filename embeds its
+    # report id and title slug, both of which move: a severity re-grade renames
+    # H-01 to M-09, and the H-01 file stayed behind. The directory then held the
+    # same finding twice under two ids and two contradictory severities, and
+    # nothing said which was current — a re-run has to be able to *retract*, not
+    # only add. Only this producer's own .md output is considered, never the
+    # index or anything else in the directory. (#3274)
+    stale = sorted(
+        p.name for p in out_dir.glob("*.md")
+        if p.name != "README.md" and p.name not in set(files)
+    )
+    for name in stale:
+        (out_dir / name).unlink()
+
     ready = [f for f in written_findings
              if states.get(_text(f.get("id") or f.get("findingId"))) == "ready"]
     index = ["# Per-finding bug reports (Immunefi format)\n",
@@ -619,5 +633,8 @@ def write_immunefi_reports(
         "excluded": len(excluded),
         "excludedDetail": excluded,
         "files": [f"immunefi/{f}" for f in files],
+        # Retractions are reported, not silent: a reader comparing two runs can
+        # see which reports were withdrawn rather than inferring it. (#3274)
+        "removedStale": stale,
         "indexPath": str(index_path),
     }

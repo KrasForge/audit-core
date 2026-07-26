@@ -5425,9 +5425,15 @@ def _cmd_report_validation(args: argparse.Namespace) -> None:
         None, "threat-model.json",
     )
 
+    # 8B runs after 8C, so validate the authored report when one exists rather
+    # than the blank pre-authoring skeleton — see _findings_to_validate. (#3274)
+    authored_report = _load_json(
+        None, p8_dir / "report.json", None, "report.json",
+    )
+
     result = run_semi_automated_report_validation(
         repo, report_prep, triaged_findings, scope, threat_model,
-        output_dir=p8_dir,
+        output_dir=p8_dir, authored_report=authored_report,
     )
 
     rv_path = p8_dir / "report-validation.json"

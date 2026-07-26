@@ -261,9 +261,72 @@ def _attack_scenarios(validated_findings: dict | None) -> dict[str, str]:
         if not scenario:
             continue
         for key in (vf.get("id"), vf.get("sourceId")):
-            if key:
+            if _is_identity(key):
                 out.setdefault(str(key), scenario)
     return out
+
+
+def _is_identity(key: object) -> bool:
+    """Whether *key* can serve as a finding identity for a rejoin. (#3274)
+
+    A file path is not an identity: every suspicious site promoted from one
+    contract carried that contract's path as its ``sourceId``, so keying a
+    lookup on it silently mapped many findings onto one entry and rejoined the
+    wrong record. The producer no longer emits those, but artefacts from
+    earlier runs still contain them, so lookups refuse them here too.
+    """
+    text = str(key or "").strip()
+    return bool(text) and "/" not in text and not text.endswith(".sol")
+
+
+def _poc_texts(validated_findings: dict | None) -> dict[str, str]:
+    """Map each finding id → the PoC as *text*, from p6. (#3274)
+
+    Phase 6 is where a PoC is actually built, so it — not the p7 scaffold
+    reservation — is the authority on what a finding's PoC is. This previously
+    read only p7's ``poc.file`` and forwarded the bare path, which had two
+    consequences: a completed PoC recorded in ``validated-findings.json`` never
+    reached the report at all, and the path that *was* forwarded pointed into
+    ``poc-scaffolds/``. The Immunefi reporter rejects any PoC text matching
+    "scaffold", so every finding was excluded as having no runnable PoC while
+    the pipeline reported the reports as written.
+
+    A p6 ``poc`` may be free text (a completed PoC's reproduce command and
+    result) or the ``{file, command, expectedOutput}`` dict p6 reserves; the
+    dict is flattened to text so the renderer can find the path and command in
+    it either way. Keyed by id AND sourceId so a triaged/report finding
+    resolves it from either back-ref.
+    """
+    out: dict[str, str] = {}
+    for vf in (validated_findings or {}).get("findings") or []:
+        if not isinstance(vf, dict):
+            continue
+        text = _poc_to_text(vf.get("poc"))
+        if not text:
+            continue
+        for key in (vf.get("id"), vf.get("sourceId")):
+            if _is_identity(key):
+                out.setdefault(str(key), text)
+    return out
+
+
+def _poc_to_text(poc: object) -> str:
+    """Flatten a PoC record to the text the report carries.
+
+    A plain string is already the authored text. A ``{file, command,
+    expectedOutput}`` dict is rendered as those parts so the path and the
+    reproduce command survive into the report — forwarding only ``file`` (as
+    8A did) dropped the command every renderer looks for.
+    """
+    if isinstance(poc, str):
+        return poc.strip()
+    if not isinstance(poc, dict):
+        return ""
+    parts = [
+        str(poc.get(key) or "").strip()
+        for key in ("file", "command", "expectedOutput")
+    ]
+    return " ".join(p for p in parts if p).strip()
 
 
 def prefill_finding_templates(
@@ -271,6 +334,7 @@ def prefill_finding_templates(
     id_mappings: list[FindingIdMapping],
     source_locations: dict[str, str] | None = None,
     attack_scenarios: dict[str, str] | None = None,
+    poc_texts: dict[str, str] | None = None,
 ) -> list[PreFilledFinding]:
     """8A.3 — Pre-populate report template fields from triaged findings.
 
@@ -283,6 +347,7 @@ def prefill_finding_templates(
     """
     source_locations = source_locations or {}
     attack_scenarios = attack_scenarios or {}
+    poc_texts = poc_texts or {}
     # Build id → assigned mapping
     id_to_assigned: dict[str, FindingIdMapping] = {}
     for m in id_mappings:
@@ -305,15 +370,26 @@ def prefill_finding_templates(
             or (f.get("confidenceScore") or {}).get("autoConfidence", "")
         )
 
-        # TriagedFinding carries its PoC location in poc.file (a
-        # TriagedPoCInfo dict {file,command,expectedOutput}). That is the PoC
-        # scaffold, NOT where the bug lives — "Affected Code" must point at the
-        # source (file:line), resolved from p4 via the finding's back-refs
-        # (sourceId / id / mergedFrom). The PoC path stays in the `poc` field. Only
-        # if no source location is known does affectedCode fall back to a value the
-        # finding itself carries — never to the misleading scaffold path. (#1967)
-        poc = f.get("poc")
-        poc_file = poc.get("file", "") if isinstance(poc, dict) else (poc or "")
+        # A PoC location is NOT where the bug lives — "Affected Code" must point
+        # at the source (file:line), resolved from p4 via the finding's back-refs
+        # (sourceId / id / mergedFrom). Only if no source location is known does
+        # affectedCode fall back to a value the finding itself carries — never to
+        # the misleading scaffold path. (#1967)
+        #
+        # The PoC itself comes from p6, where PoCs are built, in preference to
+        # p7's scaffold reservation, and is carried as whole text rather than a
+        # bare path — see _poc_texts. (#3274)
+        src_ref = f.get("sourceId", "")
+        poc_text = (
+            (poc_texts.get(src_ref) if _is_identity(src_ref) else "")
+            or poc_texts.get(fid)
+            or next(
+                (poc_texts[m] for m in (f.get("mergedFrom") or [])
+                 if m in poc_texts),
+                "",
+            )
+            or _poc_to_text(f.get("poc"))
+        )
         src_loc = (
             source_locations.get(f.get("sourceId", ""))
             or source_locations.get(fid)
@@ -356,7 +432,7 @@ def prefill_finding_templates(
             # narrative the upstream finding already carries; the posture-B
             # writeup pass still overwrites it with authored prose. (#2199)
             description=f.get("description") or f.get("summary") or "",
-            poc=poc_file,
+            poc=poc_text,
             # recommendation has no upstream source on TriagedFinding or
             # ValidatedFinding — 8C / the LLM writer owns this field.
             recommendation=f.get("recommendation", ""),
@@ -576,8 +652,9 @@ def run_automated_report_prep(
     # code-derived, not a templated threat-model non-sequitur (#1966).
     source_locations = _source_locations(manual_findings)
     attack_scenarios = _attack_scenarios(validated_findings)
+    poc_texts = _poc_texts(validated_findings)
     pre_filled = prefill_finding_templates(
-        findings, id_mappings, source_locations, attack_scenarios,
+        findings, id_mappings, source_locations, attack_scenarios, poc_texts,
     )
 
     # 8A.4
