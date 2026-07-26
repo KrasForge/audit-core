@@ -183,8 +183,15 @@ def _unverified_preconditions(finding: dict) -> list[str]:
             lo = max(0, m.start() - 70)
             out.append("…" + snippet[lo:m.end() + 70].replace("\n", " ") + "…")
     # De-duplicate while preserving order; two fields often restate one caveat.
+    # Written as an explicit loop rather than the `seen.add(x)`-in-a-condition
+    # idiom: `set.add` returns None, so using it as a value is a type error.
     seen: set[str] = set()
-    return [x for x in out if not (x in seen or seen.add(x))][:4]
+    deduped: list[str] = []
+    for item in out:
+        if item not in seen:
+            seen.add(item)
+            deduped.append(item)
+    return deduped[:4]
 
 
 def submission_readiness(finding: dict) -> tuple[str, list[str], list[str]]:
@@ -276,13 +283,13 @@ def immunefi_report(finding: dict, *, meta: dict | None = None,
 
     # 3-5.
     out.append(_section(
-        "Impact", finding.get("impact"),
+        "Impact", _text(finding.get("impact")),
         missing="no impact recorded — a submission needs the loss quantified"))
     out.append(_section(
         "Risk Breakdown", _risk_breakdown(finding),
         missing="no risk breakdown recorded"))
     out.append(_section(
-        "Recommendation", finding.get("recommendation"),
+        "Recommendation", _text(finding.get("recommendation")),
         missing="no remediation recorded"))
 
     # 6. References.
