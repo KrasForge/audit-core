@@ -1365,3 +1365,102 @@ class TestMergeIsIdentityKeyed:
         out = merge_triaged(existing, rebuilt)["findings"]
         assert len(out) == 1
         assert out[0]["finalSeverity"] == "high" and out[0]["id"] == "CAND-007"
+
+
+# ── trusted-role ceiling (Code4rena / Sherlock rubrics) ────────────────────
+
+from audit_core.phases.p7_severity_triage.manual_severity_judgment import (  # noqa: E402
+    apply_trusted_role_ceiling,
+)
+
+
+def _tf(fid, severity, access):
+    from audit_core.models import TriagedFinding
+    t = TriagedFinding()
+    t.id, t.severity, t.access = fid, severity, access
+    return t
+
+
+class TestTrustedRoleCeiling:
+    """Code4rena: a privileged-function scenario "may be classified UP TO a
+    Medium severity level". Sherlock: issues requiring restricted roles "are
+    classified as Medium". The rubric layer previously only remapped LABELS, so
+    it had no notion of who the attacker has to be."""
+
+    def test_privileged_high_is_clamped_to_medium(self):
+        fs = [_tf("A", "high", "privileged")]
+        assert apply_trusted_role_ceiling(fs, "code4rena") == ["A"]
+        assert fs[0].severity == "medium"
+
+    def test_privileged_critical_is_clamped_too(self):
+        fs = [_tf("C", "critical", "privileged")]
+        apply_trusted_role_ceiling(fs, "sherlock")
+        assert fs[0].severity == "medium"
+
+    def test_permissionless_finding_is_untouched(self):
+        fs = [_tf("B", "high", "permissionless")]
+        assert apply_trusted_role_ceiling(fs, "code4rena") == []
+        assert fs[0].severity == "high"
+
+    def test_already_below_the_ceiling_is_untouched(self):
+        fs = [_tf("D", "low", "privileged")]
+        assert apply_trusted_role_ceiling(fs, "code4rena") == []
+        assert fs[0].severity == "low"
+
+    def test_platform_without_a_citable_rule_does_not_clamp(self):
+        """Cantina/Immunefi are absent on purpose — inventing a ceiling would
+        silently rewrite grades against a rubric that may not say that."""
+        fs = [_tf("A", "high", "privileged")]
+        assert apply_trusted_role_ceiling(fs, "cantina") == []
+        assert fs[0].severity == "high"
+
+    def test_engagement_override_supplies_a_ceiling(self):
+        fs = [_tf("A", "high", "privileged")]
+        apply_trusted_role_ceiling(
+            fs, "cantina", params={"trustedRoleCeiling": {"cantina": "medium"}})
+        assert fs[0].severity == "medium"
+
+    def test_downgrade_is_auditable_not_silent(self):
+        fs = [_tf("A", "high", "privileged")]
+        apply_trusted_role_ceiling(fs, "code4rena")
+        assert "trusted-role ceiling" in fs[0].platformNotes
+        assert "graded high internally" in fs[0].platformNotes
+
+
+class TestAccessInferenceDefault:
+    """`permissionless` used to be the fallback for a finding with NO access
+    signal — the severity-INFLATING direction, which then defeated every rubric
+    that caps role-gated findings."""
+
+    @staticmethod
+    def _infer(finding):
+        from audit_core.phases.p7_severity_triage.automated_severity_prep import (
+            _infer_access_level,
+        )
+        return _infer_access_level(finding)
+
+    def test_no_signal_is_unknown_not_permissionless(self):
+        assert self._infer({}) == "unknown"
+
+    def test_prose_mentioning_a_role_is_NOT_read_as_privileged(self):
+        """Regression on the validation benchmark (Karak H-01): "attacker-
+        controlled extraData drives a PRIVILEGED path" is about where the input
+        FLOWS, not who the attacker must be — the attacker there is anonymous.
+        Keying on the noun clamped a legitimate Code4rena High to Medium, so
+        `privileged` must come from an explicit actor signal only."""
+        assert self._infer(
+            {"description": "attacker-controlled extraData drives a privileged path"}
+        ) != "privileged"
+
+    def test_explicit_actor_metadata_still_reads_as_privileged(self):
+        assert self._infer({"requiredActor": "operator"}) == "privileged"
+
+    def test_negated_permissionless_does_not_read_as_permissionless(self):
+        got = self._infer({"attackScenario":
+                           "the entrypoints are not permissionless on this deployment"})
+        assert got != "permissionless"
+
+    def test_genuine_permissionless_still_detected(self):
+        assert self._infer(
+            {"attackScenario": "any unprivileged caller can trigger this"}
+        ) == "permissionless"
