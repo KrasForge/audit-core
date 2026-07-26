@@ -2459,6 +2459,8 @@ _SCAN_TOOL_SPECS: tuple[tuple[str, str, str], ...] = (
      'Phase 3.1 — code-hygiene class 34 dedicated pattern-matches: evaluation-order-dependent statements (34.3) and hardcoded constants / magic numbers (34.6). Low severity. The wrapped-tool rows (34.1/34.2/34.4/34.5/34.7/34.8) are normalized inside standard_static_analyzers.'),
     ('vyper_scan', 'audit_core.phases.p3_automated_triage.vyper_scan',
      'Phase 3.1.47 — Vyper compiler version-advisory (known-bad @nonreentrant range 0.2.15-0.3.0, floating version pragma).'),
+    ('interval_scan', 'audit_core.phases.p3_automated_triage.interval_scan',
+     'Phase 3.1.60 — interval-domain abstract interpretation over arithmetic sites: reports the proven-violable silent (pre-0.8 / unchecked) wraparound sites. Opt-in standalone — deliberately kept out of scan_all so its "unknown" residue never reads as a confirmed vuln in the curated aggregate.'),
     ('precompile_crypto_scan', 'audit_core.phases.p3_automated_triage.precompile_crypto_scan',
      'Phase 3.1.49 — crypto-precompile / on-chain-verifier missing guards (BN254 0x06/0x07/0x08 unchecked success flag / pairing not required == 1 / point not on-curve, BLS12-381 EIP-2537 subgroup check missing, P-256 RIP-7212 low-s / pubkey not validated, WebAuthn challenge not bound, ZK proof with no nullifier / public input not context-bound). The soundness half (correct pairing equation / Fiat-Shamir / trusted setup) stays 4.19 review.'),
     ('fiat_shamir_scan', 'audit_core.phases.p3_automated_triage.fiat_shamir_scan',
