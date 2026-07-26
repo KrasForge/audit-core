@@ -132,10 +132,64 @@ def run_slither_printers(
     for printer in printers:
         for el in printer.get("elements", []):
             name_value = el.get("name", "")
-            if "(no auth)" in name_value.lower() or "no modifier" in name_value.lower():
+            src_file = (el.get("source_mapping") or {}).get(
+                "filename_relative", "")
+
+            # Current Slither emits ``vars-and-auth`` as ``pretty_table``
+            # elements whose ``name`` is a dict:
+            #   {"name": "<Contract>", "content": {"fields_names": [...],
+            #    "rows": [[func, state_vars_written, msg_sender_conditions]]}}
+            # The legacy string form ("... (no auth)") no longer occurs, so the
+            # old ``name.lower()`` heuristic both crashed on the dict and, once
+            # guarded, silently matched nothing. Parse the table instead: a row
+            # that writes state variables but carries no ``msg.sender``
+            # condition is an unguarded state write.
+            if isinstance(name_value, dict):
+                contract = name_value.get("name", "") or ""
+                content = name_value.get("content") or {}
+                fields = [str(f).lower() for f in (
+                    content.get("fields_names") or [])]
+                try:
+                    i_fn = fields.index("function")
+                    i_vars = next(
+                        i for i, f in enumerate(fields)
+                        if "state variable" in f
+                    )
+                    i_auth = next(
+                        i for i, f in enumerate(fields)
+                        if "msg.sender" in f
+                    )
+                except (ValueError, StopIteration):
+                    continue
+
+                for row in content.get("rows") or []:
+                    if len(row) <= max(i_fn, i_vars, i_auth):
+                        continue
+                    written = str(row[i_vars]).strip()
+                    guards = str(row[i_auth]).strip()
+                    if written in ("", "[]"):
+                        continue  # writes nothing — not a state write
+                    if guards not in ("", "[]"):
+                        continue  # guarded by a msg.sender condition
+                    fn = str(row[i_fn]).strip()
+                    # Slither synthesises these to model constant/immutable
+                    # initialisation; they are declarations, not reachable
+                    # unguarded state writes, and swamp the real signal.
+                    if fn.startswith("slitherConstructor"):
+                        continue
+                    result_data["unguarded_writes"].append({
+                        "function": f"{contract}.{fn}" if contract else fn,
+                        "file": src_file,
+                        "stateVariablesWritten": written,
+                    })
+                continue
+
+            # Legacy string form, kept for older Slither releases.
+            name_str = name_value if isinstance(name_value, str) else ""
+            if "(no auth)" in name_str.lower() or "no modifier" in name_str.lower():
                 result_data["unguarded_writes"].append({
-                    "function": name_value,
-                    "file": el.get("source_mapping", {}).get("filename_relative", ""),
+                    "function": name_str,
+                    "file": src_file,
                 })
 
     # NOTE: the ``--print human-summary`` invocation was intentionally removed.
