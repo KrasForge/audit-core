@@ -2193,3 +2193,94 @@ class TestCrossRefCustody:
                                  "line": 3, "reason": "r"}]},
         )
         assert len(out) == 1 and out[0]["findings"][0]["line"] == 3
+
+
+# ── run_slither_printers: vars-and-auth parsing ────────────────────────────
+
+
+class _FakeRes:
+    def __init__(self, stdout):
+        self.stdout = stdout
+        self.stderr = ""
+
+
+def _printer_payload(elements):
+    return json.dumps({"results": {"printers": [{"elements": elements}]}})
+
+
+def _pretty_table(contract, rows):
+    """Element in the shape current Slither emits for ``vars-and-auth``."""
+    return {
+        "type": "pretty_table",
+        "name": {
+            "name": contract,
+            "content": {
+                "fields_names": [
+                    "Function",
+                    "State variables written",
+                    "Conditions on msg.sender",
+                ],
+                "rows": rows,
+            },
+        },
+    }
+
+
+class TestRunSlitherPrinters:
+    """Regression cover for the ``vars-and-auth`` format (#crash: dict.name)."""
+
+    def _run(self, monkeypatch, payload, tmp_path):
+        import audit_core.runner as _runner
+        monkeypatch.setattr(_runner, "which", lambda _n: "/usr/bin/slither")
+        monkeypatch.setattr(_runner, "run", lambda *a, **k: _FakeRes(payload))
+        monkeypatch.setattr(_runner, "save_raw", lambda *a, **k: None)
+        return run_slither_printers(tmp_path, output_dir=tmp_path)
+
+    def test_pretty_table_dict_name_does_not_crash(self, monkeypatch, tmp_path):
+        """A dict ``name`` used to raise AttributeError: 'dict' has no 'lower'."""
+        payload = _printer_payload([
+            _pretty_table("Caliber", [["setX", "['x']", "[]"]]),
+        ])
+        out = self._run(monkeypatch, payload, tmp_path)
+        assert out["unguarded_writes"] == [{
+            "function": "Caliber.setX",
+            "file": "",
+            "stateVariablesWritten": "['x']",
+        }]
+
+    def test_row_with_msg_sender_condition_is_guarded(self, monkeypatch, tmp_path):
+        payload = _printer_payload([
+            _pretty_table("Caliber", [["setX", "['x']", "['msg.sender == owner']"]]),
+        ])
+        assert self._run(monkeypatch, payload, tmp_path)["unguarded_writes"] == []
+
+    def test_row_writing_nothing_is_ignored(self, monkeypatch, tmp_path):
+        payload = _printer_payload([
+            _pretty_table("Caliber", [["getX", "[]", "[]"]]),
+        ])
+        assert self._run(monkeypatch, payload, tmp_path)["unguarded_writes"] == []
+
+    def test_synthetic_slither_constructor_is_filtered(self, monkeypatch, tmp_path):
+        """Constant/immutable init is a declaration, not an unguarded write."""
+        payload = _printer_payload([
+            _pretty_table("Caliber",
+                          [["slitherConstructorConstantVariables", "['C']", "[]"]]),
+        ])
+        assert self._run(monkeypatch, payload, tmp_path)["unguarded_writes"] == []
+
+    def test_legacy_string_name_still_parsed(self, monkeypatch, tmp_path):
+        """Older Slither emitted a plain string name; keep supporting it."""
+        payload = _printer_payload([
+            {"name": "Vault.setX (no auth)",
+             "source_mapping": {"filename_relative": "src/Vault.sol"}},
+        ])
+        assert self._run(monkeypatch, payload, tmp_path)["unguarded_writes"] == [
+            {"function": "Vault.setX (no auth)", "file": "src/Vault.sol"},
+        ]
+
+    def test_unknown_table_shape_is_skipped(self, monkeypatch, tmp_path):
+        payload = _printer_payload([
+            {"type": "pretty_table",
+             "name": {"name": "X", "content": {"fields_names": ["A"], "rows": [["a"]]}}},
+        ])
+        assert self._run(monkeypatch, payload, tmp_path)["unguarded_writes"] == []
