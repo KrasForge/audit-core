@@ -29,5 +29,21 @@ the counterexamples into confirmed findings. Seeded by p2 invariants and p4 find
 Drive **all three** families, not whichever is easiest — a family is skipped only when its
 whole toolchain is missing (which the Phase-0 pre-flight should have installed). See
 [`checklist.md`](checklist.md) for the exhaustive p5 tool list (MCP + external binaries with
-install hints). Close by reconciling **run / N/A / skipped**. Full playbook:
+install hints). Close by reconciling **run / N/A / skipped**.
+
+**Then reconcile PROPERTIES, because the tool tally does not.** A campaign that ran is not a
+campaign that checked anything:
+
+- `gen_invariants` emits a `revert("… not implemented")` stub for every property it cannot
+  encode. On a target outside the recognised protocol shapes that can be **all** of them — a
+  suite of 17 invariants asserting nothing. Check `encodableInvariants` /
+  `derivedInvariants` and the `familyGapSuspected` flag in `test-workspace.json`; when the
+  gap is flagged the generated suite is a scaffold, and the properties must be hand-authored
+  against the target's real interface or they are simply untested.
+- **`0 violations` + `0 provenProperties` means nothing was decided — not that the target is
+  clean.** Say "no property was decided", never "no violations found".
+- An invariant recorded `unimplemented` is *untested*, not passing.
+
+Close with a property tally — how many **asserted**, how many **unimplemented**, how many
+**decided** — alongside the tool tally. Full playbook:
 [`../../../docs/phases.md`](../../../docs/phases.md).

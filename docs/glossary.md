@@ -229,7 +229,7 @@ writes typed artifacts that later phases consume. See [phases](phases.md).
 ### Phase gating
 
 The MCP control that narrows the visible tool set to the phase you're in —
-`set_phase("p3")` drops the 219-tool surface to 27 and hides the 66 individual scanners into
+`set_phase("p3")` drops the 220-tool surface to 27 and hides the 66 individual scanners into
 opt-in `p3-scan:{core,erc,aa,crypto}` sub-groups. Nothing is deleted; a hidden tool is
 one `set_phase` away, and `core` is always on. See [tool-surface](tool-surface.md).
 

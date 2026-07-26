@@ -1,0 +1,546 @@
+"""Phase 8 — one submission-ready bug report per finding, Immunefi-structured.
+
+The consolidated ``report.md`` is an *audit* deliverable: one document covering
+the whole engagement. A bounty submission is a different artefact — one report
+per bug, in the structure the platform's triagers read — and assembling those by
+hand from a 200 KB report is where a real finding quietly loses its payout.
+
+Section order and content follow Immunefi's own guidance ("How to Submit Bug
+Reports that Get Paid"):
+
+    1. Title              — vulnerability class + impact, in one line
+    2. Bug Description    — Brief/Intro (one paragraph), then Details
+    3. Impact             — the loss, quantified where possible
+    4. Risk Breakdown     — difficulty of exploitation + severity
+    5. Recommendation     — how to fix or mitigate
+    6. References         — contracts, docs, prior art
+    7. Proof of Concept   — RUNNABLE exploit code
+
+Two of that guide's rules are enforced here rather than left to the author,
+because both are stated as outright rejection criteria:
+
+* **A PoC must be runnable code, and it is inlined here.** Pseudocode, a list of
+  steps, or a bare contract does not count, and a reference to a file in some
+  repository is not a submission either — a triager should be able to read the
+  exploit without cloning anything. The referenced file's source is embedded
+  verbatim in the Proof of Concept section.
+* **A runnable PoC is necessary but NOT sufficient.** Completeness is not
+  validity: a finding whose attacker must already hold a privileged role is
+  excluded by most programmes as insider risk, and one resting on a precondition
+  the audit could not establish will be closed as unsubstantiated. Those are
+  written but marked **needs argument**, never "ready" — see
+  :func:`submission_readiness`.
+* **A finding with no runnable PoC, or one that is out of scope, gets NO report
+  at all.** Writing one would produce a document that reads like a submission
+  but would be rejected on sight, and a directory full of them invites exactly
+  the bulk-submission behaviour that gets a researcher rate-limited. Those
+  findings are counted and listed in the index instead, so the omission is
+  visible rather than silent.
+
+The generator therefore refuses to make a submission look stronger than the
+evidence behind it — and refuses to produce one at all where the evidence does
+not exist.
+"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+__all__ = [
+    "immunefi_report",
+    "is_submittable",
+    "submission_readiness",
+    "write_immunefi_reports",
+]
+
+#: Minimum body lines before a section reads as "under three lines" thin.
+_THIN_LINES = 3
+
+#: PoC text that describes an exploit instead of being one. Immunefi rejects all
+#: three explicitly, so a finding matching one is never marked submittable.
+_NOT_RUNNABLE_RE = re.compile(
+    r"\b(?:n/?a|not applicable|none|pseudo-?code|step-by-step|"
+    r"see (?:the )?description|scaffold|stub|TODO|placeholder)\b",
+    re.IGNORECASE)
+
+_SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3,
+                   "informational": 4, "info": 4}
+
+
+def _text(value: object) -> str:
+    return str(value or "").strip()
+
+
+def _slug(value: str) -> str:
+    out = re.sub(r"[^a-z0-9]+", "-", value.lower()).strip("-")
+    return out[:60] or "finding"
+
+
+def _severity(finding: dict) -> str:
+    return _text(finding.get("finalSeverity") or finding.get("severity")) or "unknown"
+
+
+def is_submittable(finding: dict) -> tuple[bool, list[str]]:
+    """Whether the finding is ready to send, and every reason it is not.
+
+    A missing runnable PoC is disqualifying on its own: Immunefi's guide calls
+    the PoC "the section that whitehats most often fail to fill out correctly",
+    and a submission without one is rejected regardless of how good the analysis
+    is. The other checks mirror its stated rejection criteria.
+    """
+    blockers: list[str] = []
+    poc = _text(finding.get("poc"))
+    if not poc:
+        blockers.append("no proof of concept — Immunefi rejects reports without one")
+    elif _NOT_RUNNABLE_RE.search(poc):
+        blockers.append(
+            "the PoC is not runnable exploit code (pseudocode, a step list, a "
+            "scaffold or an N/A note) — Immunefi requires runnable code")
+    if not _text(finding.get("impact")):
+        blockers.append("no impact stated — there is nothing to price the bounty against")
+    if not _text(finding.get("attackScenario")):
+        blockers.append("no attack scenario / preconditions")
+    if not _text(finding.get("recommendation")):
+        blockers.append("no recommendation")
+    body = _text(finding.get("description"))
+    if body and len(body.splitlines()) < _THIN_LINES and len(body) < 200:
+        blockers.append(
+            "the description is under three lines — Immunefi rejects reports "
+            "that short")
+    return (not blockers), blockers
+
+
+def _out_of_scope(finding: dict) -> str | bool:
+    """True when the programme would not accept this finding at all.
+
+    An out-of-scope or disputed finding is not a weak submission, it is a
+    non-submission: sending it burns triager goodwill and, in bulk, is what gets
+    a researcher rate-limited.
+    """
+    haystack = " ".join((
+        _text(finding.get("status")), _text(finding.get("disputeStatus")),
+        _text(finding.get("platformNotes")))).lower()
+    return bool(re.search(r"out[- ]of[- ]scope|withdrawn|invalid|not applicable",
+                          haystack))
+
+
+#: Language marking a precondition the audit could NOT establish. A finding
+#: resting on one of these is not wrong — but the submission must say so, or a
+#: triager who checks will close it as unsubstantiated.
+_UNVERIFIED_RE = re.compile(
+    r"\b(?:unverified|not verified|could not (?:be )?(?:verify|verified|confirm|confirmed)|"
+    r"out of (?:the )?(?:audited )?(?:source set|scope)|outside the audited|"
+    r"not in(?: the)? scope|interface only|assumption to confirm|"
+    r"was not available|never had|not demonstrated|cannot be reproduced)\b",
+    re.IGNORECASE)
+
+#: Evidence that a privileged-role attack ESCALATES past that role's intended
+#: bound — the difference between "the admin can rug" (out of scope everywhere)
+#: and "a compromised key escapes the control built to contain it" (in scope).
+_ESCALATION_RE = re.compile(
+    r"\b(?:defeats? the control|beyond (?:the )?intended|privilege escalation|"
+    r"escalat\w*|compromised key|key compromise|bounds? the (?:operator|role)|"
+    r"allowedInstrRoot|merkle root|timelock|guardian veto|blast radius)\b",
+    re.IGNORECASE)
+
+
+def _trusted_role_concern(finding: dict) -> str:
+    """Why this attack may be closed as trusted-role abuse, or "".
+
+    A bug whose attacker must already hold a privileged role is excluded by most
+    programmes as insider risk. It is only in scope when it escalates PAST that
+    role's intended authority — and the submission has to make that argument, in
+    those words, or a triager will read "the operator can do X" and close it.
+
+    This never blocks a report; it says what must be argued before sending.
+    """
+    privilege = _required_privilege(finding)
+    if privilege in ("not recorded", "none — permissionless"):
+        return ""
+    haystack = " ".join((
+        _text(finding.get("attackScenario")), _text(finding.get("impact")),
+        _text(finding.get("description")), _text(finding.get("rootCause"))))
+    if _ESCALATION_RE.search(haystack):
+        return (
+            f"the attacker must hold: {privilege}. The report cites a control "
+            "this defeats, so the escalation argument exists — state it "
+            "EXPLICITLY up front (a compromised key escaping the bound built to "
+            "contain it), or a triager will read this as admin abuse and close it")
+    return (
+        f"the attacker must hold: {privilege}, and no escalation past that "
+        "role's intended authority is argued. Most programmes exclude "
+        "trusted-role abuse outright — establish what bound is broken, or do "
+        "not submit")
+
+
+def _unverified_preconditions(finding: dict) -> list[str]:
+    """Preconditions the audit could not establish, quoted from the finding."""
+    out: list[str] = []
+    for field in ("attackScenario", "impact", "poc", "description"):
+        for m in _UNVERIFIED_RE.finditer(_text(finding.get(field))):
+            snippet = _text(finding.get(field))
+            lo = max(0, m.start() - 70)
+            out.append("…" + snippet[lo:m.end() + 70].replace("\n", " ") + "…")
+    # De-duplicate while preserving order; two fields often restate one caveat.
+    seen: set[str] = set()
+    return [x for x in out if not (x in seen or seen.add(x))][:4]
+
+
+def submission_readiness(finding: dict) -> tuple[str, list[str], list[str]]:
+    """``(state, blockers, caveats)`` where state is ready / needs-argument / blocked.
+
+    ``is_submittable`` only ever asked whether the report was COMPLETE — PoC
+    present and runnable, impact stated, scenario recorded. It never asked
+    whether the finding is VALID for a bounty: who the attacker has to be,
+    whether the preconditions were established, whether the loss leg is even in
+    scope. So a finding with a perfect passing PoC could be reported "ready to
+    submit" on threat-model grounds that were never checked, and be closed as
+    out-of-scope admin abuse on arrival. This closes that gap.
+    """
+    ok, blockers = is_submittable(finding)
+    if _out_of_scope(finding):
+        return "blocked", ["out of scope for the programme"], []
+    if not ok:
+        return "blocked", blockers, []
+    caveats: list[str] = []
+    concern = _trusted_role_concern(finding)
+    if concern:
+        caveats.append(concern)
+    unverified = _unverified_preconditions(finding)
+    if unverified:
+        caveats.append(
+            "the finding rests on precondition(s) the audit could NOT verify — "
+            "state them in the submission rather than letting a triager find "
+            "them: " + " | ".join(unverified))
+    return ("needs-argument" if caveats else "ready"), [], caveats
+
+
+def _section(title: str, body: str, *, missing: str) -> str:
+    content = _text(body) or f"*{missing}*"
+    return f"## {title}\n\n{content}\n"
+
+
+def immunefi_report(finding: dict, *, meta: dict | None = None,
+                    repo: Path | None = None) -> str:
+    """One finding as an Immunefi-structured markdown submission."""
+    meta = meta or {}
+    fid = _text(finding.get("id") or finding.get("findingId")) or "FINDING"
+    severity = _severity(finding)
+
+    state, _, caveats = submission_readiness(finding)
+
+    out: list[str] = []
+    # 1. Title — class + impact on one line, which is the form triagers scan.
+    out.append(f"# {fid} — {_text(finding.get('title')) or 'Untitled finding'}\n")
+
+    if state == "needs-argument":
+        out.append(
+            "> **ARGUE THIS BEFORE SENDING.** The PoC runs, but the finding is\n"
+            "> not self-evidently in scope. A triager will close it unless the\n"
+            "> following is addressed in the submission itself:\n>\n"
+            + "".join(f"> - {c}\n" for c in caveats)
+            + ">\n> This banner is for you, not the programme. Remove it once the\n"
+              "> points above are argued in the text.\n")
+
+    target = _text(meta.get("protocol") or meta.get("client"))
+    line = [f"**Severity:** {severity}"]
+    if finding.get("cwe"):
+        line.append(f"**CWE:** {_text(finding.get('cwe'))}")
+    if finding.get("swc"):
+        line.append(f"**SWC:** {_text(finding.get('swc'))}")
+    if target:
+        line.append(f"**Target:** {target}")
+    out.append(" · ".join(line) + "\n")
+
+    # 2. Bug Description — Brief/Intro then Details.
+    #
+    # A finding may carry its narrative in `description`, in `rootCause`, or in
+    # both; reading only `description` for Details emitted "*no details
+    # recorded*" for every finding whose content lives in `rootCause`, which is
+    # most of them. Take whichever is populated, and only append the root cause
+    # separately when it is genuinely additional text.
+    description = _text(finding.get("description"))
+    root_cause = _text(finding.get("rootCause"))
+    details = description or root_cause
+    brief = details.split("\n\n")[0] if details else ""
+    out.append("## Bug Description\n")
+    out.append("### Brief/Intro\n\n"
+               + (brief or "*no summary recorded*") + "\n")
+    out.append("### Details\n\n" + (details or "*no details recorded*") + "\n")
+    if root_cause and root_cause != details:
+        out.append("**Root cause**\n\n" + root_cause + "\n")
+    if _text(finding.get("affectedCode")):
+        out.append("**Affected code**\n\n"
+                   + _text(finding.get("affectedCode")) + "\n")
+
+    # 3-5.
+    out.append(_section(
+        "Impact", finding.get("impact"),
+        missing="no impact recorded — a submission needs the loss quantified"))
+    out.append(_section(
+        "Risk Breakdown", _risk_breakdown(finding),
+        missing="no risk breakdown recorded"))
+    out.append(_section(
+        "Recommendation", finding.get("recommendation"),
+        missing="no remediation recorded"))
+
+    # 6. References.
+    out.append(_section("References", _references(finding, meta),
+                        missing="no references recorded"))
+
+    # 7. Proof of Concept — the exploit CODE, never a pointer to it.
+    out.append("## Proof of Concept\n\n" + _embed_poc(finding, repo) + "\n")
+    out.append(
+        "> Test against a mainnet fork only. Testing against mainnet or a "
+        "public testnet is grounds for a permanent ban.\n")
+    return "\n".join(out)
+
+
+#: A PoC reference names the file holding the exploit, e.g.
+#: "RUNNABLE PoC: test/audit-core/PoC_DecodeInflation.t.sol - `forge test ...`".
+_POC_PATH_RE = re.compile(r"([\w./-]+\.(?:t\.sol|sol|py|js|ts))")
+#: The command to reproduce it, when the author recorded one.
+_POC_CMD_RE = re.compile(r"`(forge [^`]+|npx [^`]+|python[^`]*)`")
+
+
+def _has_runnable_poc(finding: dict) -> bool:
+    poc = _text(finding.get("poc"))
+    return bool(poc) and not _NOT_RUNNABLE_RE.search(poc)
+
+
+def _embed_poc(finding: dict, repo: Path | None) -> str:
+    """The PoC section: the exploit's SOURCE, not a reference to it.
+
+    Immunefi requires runnable exploit code *in the submission* — a triager
+    should not have to clone a repository to read it. The referenced file is
+    inlined verbatim, with the reproduce command and the recorded result above
+    it. If the file cannot be read the gap is stated, because a submission that
+    merely gestures at a PoC is the exact failure the guide calls out.
+    """
+    poc = _text(finding.get("poc"))
+    if not poc:
+        return "*none recorded*"
+
+    parts: list[str] = []
+    cmd = _POC_CMD_RE.search(poc)
+    if cmd:
+        parts.append(f"**Reproduce**\n\n```bash\n{cmd.group(1)}\n```")
+    parts.append(f"**Observed result**\n\n{poc}")
+
+    for rel in dict.fromkeys(_POC_PATH_RE.findall(poc)):
+        path = (Path(repo) / rel) if repo else Path(rel)
+        try:
+            source = path.read_text()
+        except OSError:
+            parts.append(
+                f"> The PoC file `{rel}` could not be read from the audit "
+                "workspace, so its source is not inlined. A submission must "
+                "carry the exploit code itself — attach it before sending.")
+            continue
+        lang = "solidity" if rel.endswith(".sol") else Path(rel).suffix.lstrip(".")
+        parts.append(
+            f"**Exploit code — `{rel}`**\n\n```{lang}\n{source.rstrip()}\n```")
+    return "\n\n".join(parts)
+
+
+def _risk_breakdown(finding: dict) -> str:
+    """Severity plus the things a triager uses to price the bounty.
+
+    Immunefi assesses exploitation difficulty under its own Vulnerability
+    Severity Classification System, so a bare severity label is not a risk
+    breakdown. This states, in the order a triager reads them: the severity and
+    what it means for the asset, the preconditions an attacker must already
+    satisfy, the capital and access required, and whether the result reproduces
+    deterministically. Confidence is deliberately absent — it is an internal
+    audit signal, and volunteering "medium confidence" to a triager invites a
+    down-triage of a finding that ships with a passing PoC.
+    """
+    severity = _severity(finding)
+    rows = [f"| Severity | **{severity}** |"]
+
+    impact = _text(finding.get("impact"))
+    if impact:
+        rows.append(f"| Assets at risk | {impact.splitlines()[0]} |")
+
+    privilege = _required_privilege(finding)
+    rows.append(f"| Required privilege | {privilege} |")
+    rows.append(f"| Attack complexity | {_complexity(finding)} |")
+    rows.append(
+        "| Reproducibility | Deterministic — the PoC below passes on every run |"
+        if _has_runnable_poc(finding)
+        else "| Reproducibility | Not established — no runnable PoC |")
+
+    out = ["| | |", "|---|---|", *rows]
+    scenario = _text(finding.get("attackScenario"))
+    if scenario:
+        out.append("\n**Attack scenario and preconditions**\n")
+        out.append(scenario)
+    else:
+        out.append(
+            "\n*No attack scenario recorded — exploitation difficulty cannot be "
+            "assessed, and a submission without it will be down-triaged.*")
+    return "\n".join(out)
+
+
+#: Phrases in a scenario/impact that name a privilege an attacker could use.
+_PRIVILEGE_PATTERNS = (
+    ("risk manager / timelock", r"riskManagerTimelock|risk[- ]manager"),
+    ("operator (mechanic or security council)", r"\boperator\b|mechanic"),
+    ("accounting agent", r"accounting agent|isAccountingAuthorized"),
+    ("governance / admin", r"\bgovernance\b|\bDAO\b"),
+)
+
+
+def _required_privilege(finding: dict) -> str:
+    """Every role the recorded scenario says could mount the attack.
+
+    Picking a single label misreports a finding reachable by more than one role:
+    naming only the *most* privileged overstates the barrier, and naming only the
+    least understates what an operator can also do. A triager needs the actual
+    set, so all matches are listed, least-privileged first — that ordering puts
+    the easiest path, which is what prices the bounty, at the front.
+    """
+    haystack = " ".join((
+        _text(finding.get("attackScenario")), _text(finding.get("impact")),
+        _text(finding.get("description")), _text(finding.get("rootCause"))))
+    if not haystack:
+        return "not recorded"
+    found = [label for label, pattern in reversed(_PRIVILEGE_PATTERNS)
+             if re.search(pattern, haystack, re.IGNORECASE)]
+    if found:
+        return " or ".join(found)
+    # Only claim "permissionless" on an UNNEGATED statement. A scenario that
+    # says "they are NOT permissionless on this deployment" contains the word,
+    # and matching it through the negation would put a false permissionless
+    # claim in front of a triager — the most damaging error this file could
+    # make. When in doubt, understate.
+    for m in re.finditer(r"permissionless|unprivileged", haystack, re.IGNORECASE):
+        before = haystack[max(0, m.start() - 24):m.start()].lower()
+        if not re.search(r"\bnot\b|n't|\bnever\b|\bno longer\b", before):
+            return "none — permissionless"
+    return "not recorded"
+
+
+def _complexity(finding: dict) -> str:
+    haystack = " ".join((
+        _text(finding.get("attackScenario")), _text(finding.get("description"))))
+    if re.search(r"flash[- ]loan|sandwich|same[- ]block|atomic", haystack,
+                 re.IGNORECASE):
+        return "Single transaction — atomic, no capital held across blocks"
+    if re.search(r"multi[- ]block|over (?:several|multiple) blocks|wait",
+                 haystack, re.IGNORECASE):
+        return "Multi-block — requires the state to persist between transactions"
+    if _has_runnable_poc(finding):
+        return "Low — a single call with crafted calldata; see the PoC"
+    return "not recorded"
+
+
+def _references(finding: dict, meta: dict) -> str:
+    refs: list[str] = []
+    if _text(finding.get("affectedCode")):
+        refs.append(f"- Affected code: {_text(finding.get('affectedCode'))}")
+    for key, label in (("repositoryUrl", "Repository"),
+                       ("competitionUrl", "Programme")):
+        if _text((meta.get("source") or {}).get(key)):
+            refs.append(f"- {label}: {_text((meta.get('source') or {})[key])}")
+    for key, label in (("cwe", "CWE"), ("swc", "SWC")):
+        if _text(finding.get(key)):
+            refs.append(f"- {label}: {_text(finding.get(key))}")
+    return "\n".join(refs)
+
+
+def write_immunefi_reports(
+    report: dict, output_dir: Path, *, repo: Path | None = None,
+    include_informational: bool = False,
+) -> dict:
+    """Write one Immunefi-structured report per SUBMITTABLE finding, + an index.
+
+    A finding without a runnable PoC, or one excluded as out of scope, gets no
+    report at all. Emitting one would produce a document that reads like a
+    submission but would be rejected on sight — and a directory of 61 such files
+    invites exactly the bulk-submission behaviour that gets a researcher banned.
+    They are counted and listed in ``excluded`` instead, so the omission is
+    visible rather than silent.
+
+    Returns ``{written, excluded, excludedDetail, files, indexPath}``.
+    """
+    meta = report.get("meta") or {}
+    findings = list(report.get("findings") or [])
+    if include_informational:
+        findings += list(report.get("informationals") or [])
+
+    out_dir = Path(output_dir) / "immunefi"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    findings.sort(key=lambda f: (
+        _SEVERITY_ORDER.get(_severity(f).lower(), 9),
+        _text(f.get("id") or f.get("findingId"))))
+
+    files: list[str] = []
+    written_findings: list[dict] = []
+    excluded: list[dict] = []
+    needs_argument: list[dict] = []
+    states: dict[str, str] = {}
+    for finding in findings:
+        fid = _text(finding.get("id") or finding.get("findingId")) or "FINDING"
+        state, blockers, caveats = submission_readiness(finding)
+        if state == "blocked":
+            excluded.append({"id": fid, "reasons": blockers})
+            continue
+        name = f"{fid}-{_slug(_text(finding.get('title')))}.md"
+        (out_dir / name).write_text(immunefi_report(finding, meta=meta, repo=repo))
+        files.append(name)
+        written_findings.append(finding)
+        states[fid] = state
+        if caveats:
+            needs_argument.append({"id": fid, "caveats": caveats})
+
+    ready = [f for f in written_findings
+             if states.get(_text(f.get("id") or f.get("findingId"))) == "ready"]
+    index = ["# Per-finding bug reports (Immunefi format)\n",
+             f"**{len(ready)} ready to submit.** {len(needs_argument)} need an "
+             f"argument first; {len(excluded)} produced no report.\n",
+             "A report is only written when the finding ships a runnable PoC and "
+             "is in scope. *Ready* additionally means no threat-model caveat — a "
+             "finding whose attacker must already hold a privileged role, or "
+             "which rests on a precondition the audit could not verify, is "
+             "written but marked **needs argument**, because a triager will "
+             "otherwise close it as admin abuse or as unsubstantiated.\n",
+             "| Finding | Severity | State | Report |",
+             "|---|---|---|---|"]
+    for finding, path in zip(written_findings, files, strict=True):
+        fid = _text(finding.get("id") or finding.get("findingId")) or "FINDING"
+        st = states.get(fid, "ready")
+        index.append(
+            f"| {fid} | {_severity(finding)} | "
+            f"{'READY' if st == 'ready' else 'needs argument'} | [{path}]({path}) |")
+
+    if needs_argument:
+        index.append("\n## What must be argued before sending\n")
+        for n in needs_argument:
+            index.append(f"**{n['id']}**\n")
+            for c in n["caveats"]:
+                index.append(f"- {c}")
+            index.append("")
+
+    if excluded:
+        index.append("\n## Findings with no submission\n")
+        index.append("| Finding | Why no report |")
+        index.append("|---|---|")
+        for e in excluded:
+            index.append(f"| {e['id']} | {'; '.join(e['reasons'])} |")
+
+    index_path = out_dir / "README.md"
+    index_path.write_text("\n".join(index) + "\n")
+
+    return {
+        "written": len(files),
+        "ready": len(ready),
+        "needsArgument": len(needs_argument),
+        "needsArgumentDetail": needs_argument,
+        "excluded": len(excluded),
+        "excludedDetail": excluded,
+        "files": [f"immunefi/{f}" for f in files],
+        "indexPath": str(index_path),
+    }

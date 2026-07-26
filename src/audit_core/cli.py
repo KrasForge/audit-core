@@ -4943,6 +4943,24 @@ def _cmd_refutations_apply(args: argparse.Namespace) -> None:
           markdown=getattr(args, "markdown", False))
 
 
+def _cmd_bug_reports(args: argparse.Namespace) -> None:
+    from audit_core.phases.p8_reporting.immunefi_reports import (
+        write_immunefi_reports,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p8_dir = output_dir / "p8_reporting"
+    report = _load_json(args.report, p8_dir / "report.json", None, "report.json")
+    result = write_immunefi_reports(
+        report or {}, p8_dir, repo=repo,
+        include_informational=getattr(args, "include_informational", False))
+    _emit(p8_dir / "bug-reports.json", result,
+          markdown=getattr(args, "markdown", False))
+
+
 def _cmd_report_writeups_prepare(args: argparse.Namespace) -> None:
     from audit_core.phases.p8_reporting.report_proposals import (
         prepare_report_writeup_tasks,
@@ -9216,6 +9234,24 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         aliases=["rw"],
         help="Phase 8C — manual report writing → report.json",
     )
+    p_bugs = sub.add_parser(
+        "bug-reports",
+        aliases=["bugs"],
+        help="Phase 8D — one Immunefi-structured submission per PoC-backed "
+             "finding → p8_reporting/immunefi/",
+    )
+    p_bugs.add_argument("repo", type=Path, help="Path to the target repository")
+    p_bugs.add_argument("--report", type=Path, default=None)
+    p_bugs.add_argument(
+        "--include-informational", action="store_true",
+        dest="include_informational",
+        help="also consider informational findings",
+    )
+    p_bugs.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_bugs.set_defaults(func=_cmd_bug_reports)
     p_rw.add_argument("repo", type=Path, help="Path to the target repository")
     p_rw.add_argument("--report-prep", type=Path, default=None, dest="report_prep")
     p_rw.add_argument("--report-validation", type=Path, default=None, dest="report_validation")
