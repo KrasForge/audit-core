@@ -6,7 +6,7 @@ Call `set_phase("p3")` first. **Run every tool below whose precondition the targ
 
 > **p3 is the one fat phase.** `scan_all` runs *every* `*_scan` detector in one shot — across the **core** scanners below **and** the three specialized subphase skills (`p3-triage-erc`, `p3-triage-aa`, `p3-triage-crypto`). **Default to `scan_all`.** This checklist lists the orchestration tools + the `p3-scan:core` detectors; the specialized domains are gated into `p3-scan:{erc,aa,crypto}` and detailed in their subphase skills. Drop into a single group only for a targeted re-run.
 
-## MCP tools (50)
+## MCP tools (51)
 
 - [ ] `access_scan` — Phase 3.1.9 — Access control (unprotected init, tx.origin auth, unguarded setters).
 - [ ] `accrual_scan` — Phase 3.1.53 — Stale reward/interest accumulator ("sync before mutate").
@@ -32,6 +32,7 @@ Call `set_phase("p3")` first. **Run every tool below whose precondition the targ
 - [ ] `gasparam_scan` — Phase 3.1.29 — Gas parameter / gas dependence (hardcoded call gas, gasleft branch).
 - [ ] `governance_scan` — Phase 3.1.16 — Governance / flash-loan (live-balance voting, double execution).
 - [ ] `identifier_scan` — Phase 3.1.33 — Identifier / name safety (state-variable shadowing, confusable homoglyphs).
+- [ ] `interval_scan` — Phase 3.1.60 — interval-domain abstract interpretation over arithmetic sites: reports the proven-violable silent (pre-0.8 / unchecked) wraparound sites.
 - [ ] `known_exploit_matching` — Phase 3.2 extension — Match pipeline artifacts against known historical DeFi exploits.
 - [ ] `l2_scan` — Phase 3.1.52 — L2 / rollup execution semantics that generic bridge/oracle passes miss.
 - [ ] `lowlevel_scan` — Phase 3.1.13 — Low-level call safety (unchecked returns, caller-controlled targets).

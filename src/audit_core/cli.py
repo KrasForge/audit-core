@@ -6442,6 +6442,8 @@ _SCAN_SPECS: tuple[tuple[str, tuple[str, ...], str, str, str], ...] = (
      'audit_core.phases.p3_automated_triage.vrf_scan', 'vrf-scan'),
     ('vyper-scan', (), 'Phase 3.1.47 — Vyper compiler version-advisory (@nonreentrant miscompilation) → static-analysis.json',
      'audit_core.phases.p3_automated_triage.vyper_scan', 'vyper-scan'),
+    ('interval-scan', (), 'Phase 3.1.60 — interval-domain abstract interpretation: proven-violable silent (pre-0.8/unchecked) arithmetic wraparound → static-analysis.json',
+     'audit_core.phases.p3_automated_triage.interval_scan', 'interval-scan'),
     ('xerc20-scan', (), 'Phase 3.1.44 — ERC-7281 (xERC20) / ERC-7802 crosschain-token safety → static-analysis.json',
      'audit_core.phases.p3_automated_triage.xerc20_scan', 'xerc20-scan'),
 )

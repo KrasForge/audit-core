@@ -115,8 +115,12 @@ _PASSES: tuple[tuple[str, str, str], ...] = (
 #                           interval domain, and an "unknown" folded into the
 #                           curated aggregate would read as a confirmed vuln.
 #                           Opt-in standalone, like conservation_scan /
-#                           effect_scan. (#3080) (It lives in taint.py,
-#                           so unlike the others it is not a *_scan.py module.)
+#                           effect_scan. (#3080) Runnable on demand as
+#                           `audit-core interval-scan` / `mcp interval_scan`
+#                           (registered in _SCAN_SPECS / _SCAN_TOOL_SPECS,
+#                           deliberately absent from _PASSES); its scan_findings
+#                           reports only the violable+silent wrap sites, so the
+#                           standalone run stays zero-FP.
 # This list had drifted to four entries while six detectors were excluded, and
 # docs/phases.md repeated the short version. (#2668) It then drifted again:
 # conservation_scan and effect_scan were pinned in the guard's allowlist but never
