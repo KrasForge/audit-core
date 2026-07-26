@@ -1131,8 +1131,29 @@ def write_harness(
             target_contract, import_path, invariants, entry_points,
             constructor_params=constructor_params, source_text=source_text))
     coverage = invariant_coverage(invariants)
+    encodable = len(coverage["machineChecked"])
+    derived = len(invariants)
+    # A suite whose invariants are ALL prose-only stubs asserts nothing, yet
+    # every downstream consumer saw `status: "generated"` and a populated
+    # `invariants` list — so a campaign that checked zero properties was
+    # indistinguishable from one that checked all of them. That is exactly the
+    # shape a MISSING PROTOCOL FAMILY takes: no template matched the target, so
+    # every derived property fell through to `revert("not implemented")`.
+    # Surface it as a first-class signal rather than leaving the runtime reverts
+    # as the only evidence. (#3268)
+    family_gap = derived > 0 and encodable == 0
     return {
         "contract": target_contract,
+        "encodableInvariants": encodable,
+        "derivedInvariants": derived,
+        "familyGapSuspected": family_gap,
+        "familyGapReason": (
+            f"0 of {derived} derived invariant(s) could be encoded as a checkable "
+            f"assertion — no protocol-type template in invariant_library matched "
+            f"{target_contract}, so the generated suite asserts NOTHING. An absence "
+            f"of violations from it is unverified, not clean. Add a template family "
+            f"for this target's shape (see #3268), or encode the properties by hand."
+        ) if family_gap else "",
         # The functions actually driven — mirrors the handler's filter so the
         # manifest doesn't advertise entry points the suite skipped as
         # un-constructable (out-of-scope struct params). (#1963)
@@ -1145,7 +1166,9 @@ def write_harness(
         "invariantCoverage": coverage,
         "generatedFiles": [_HANDLER_REL, _SUITE_REL],
         "scaffoldPath": _SUITE_REL,
-        "status": "generated",
+        # `degraded` rather than `generated` when nothing is checkable: the files
+        # exist, but the campaign they describe cannot decide any property.
+        "status": "degraded" if family_gap else "generated",
     }
 
 
@@ -1163,8 +1186,18 @@ def fold_into_test_workspace(existing: dict | None, manifest: dict) -> dict:
         # artefact so downstream phases can report verification coverage. (#1308)
         "machineChecked": manifest.get("machineChecked", []),
         "descriptiveOnly": manifest.get("descriptiveOnly", []),
+        # The encodable/derived split and the family-gap verdict, so a suite that
+        # asserts nothing is visible in the artefact instead of only at runtime.
+        # (#3268)
+        "encodableInvariants": manifest.get("encodableInvariants", 0),
+        "derivedInvariants": manifest.get("derivedInvariants", 0),
+        "familyGapSuspected": manifest.get("familyGapSuspected", False),
+        "familyGapReason": manifest.get("familyGapReason", ""),
         "scaffoldPath": manifest["scaffoldPath"],
-        "status": "generated",
+        # Was hardcoded to "generated", which overwrote a degraded manifest's own
+        # status — the workspace then advertised a healthy harness for a suite
+        # that could not check anything.
+        "status": manifest.get("status", "generated"),
     })
     data["handlerScaffolds"] = scaffolds
     harnesses = list(data.get("invariantHarnesses") or [])

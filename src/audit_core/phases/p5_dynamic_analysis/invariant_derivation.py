@@ -229,7 +229,12 @@ def _expression_for(
 _SEED_SEVERITY = 0
 
 
-def _seeded_invariants(seeds: list[dict]) -> list[DerivedInvariant]:
+def _seeded_invariants(
+    seeds: list[dict],
+    *,
+    promoted_by_predicate: dict[str, str] | None = None,
+    promoted_contract: str = "",
+) -> list[DerivedInvariant]:
     """Sound-analysis seeds as candidates, each citing the pass that produced it.
 
     A seed is the ``{"invariant", "kind", "source"}`` dict the F3 synthesizer (and
@@ -250,15 +255,31 @@ def _seeded_invariants(seeds: list[dict]) -> list[DerivedInvariant]:
         kind = str(seed.get("kind") or "").strip() or "invariant"
         source = str(seed.get("source") or "").strip() or "sound-analysis"
         counts[kind] = counts.get(kind, 0) + 1
+        # A seed is promoted to a harness assertion ONLY when it cleared the
+        # whole gate in invariant_render: representable in the interval domain,
+        # every variable bound to a real zero-arg getter on the deploy target,
+        # and PROVEN inductive by Houdini against the transition model. Anything
+        # short of that keeps the original `machineCheckable=False` contract —
+        # a mined guess must never be asserted. (#3268)
+        expression = (promoted_by_predicate or {}).get(predicate, "")
+        # A promoted seed MUST carry the contract it was rendered against:
+        # `_augment_with_derivation` drops any candidate whose contract does not
+        # match the deploy target, and a mined seed has no contract of its own,
+        # so without this the assertion would be built and then silently
+        # discarded before it reached the suite.
+        contract = str(seed.get("contract") or "") or (
+            promoted_contract if expression else "")
         out.append(DerivedInvariant(
             id=f"synthesized_{kind}_{counts[kind]}",
-            contract=str(seed.get("contract") or ""),
+            contract=contract,
             family=f"synthesized-{kind}",
             severity=_SEED_SEVERITY,
-            expression="",
-            machineCheckable=False,
+            expression=expression,
+            machineCheckable=bool(expression),
             description=predicate,
-            preconditions=[f'{source}("{predicate}")'],
+            preconditions=(
+                [f'{source}("{predicate}")']
+                + ([f'houdini-proven("{predicate}")'] if expression else [])),
         ))
     return out
 
@@ -273,6 +294,7 @@ def run_invariant_derivation(
     state_samples: list[dict] | None = None,
     ordered_samples: bool = False,
     seeds: list[dict] | None = None,
+    writes_by_function: dict[str, list[str]] | None = None,
 ) -> InvariantDerivation:
     """Derive ranked candidate invariants + harness skeletons for a target.
 
@@ -293,7 +315,6 @@ def run_invariant_derivation(
         tag = str(seed.get("source") or "").strip() or "sound-analysis"
         if tag not in sources_used:
             sources_used.append(tag)
-    seeded = _seeded_invariants(synthesized + list(seeds or []))
     # `extract_facts` skips test/mock/script paths, but this map was built over
     # ALL sources — so `test/mocks/Vault.sol` shadowed `src/Vault.sol` (the later
     # entry wins) and a derived invariant's expression was bound against the
@@ -309,6 +330,38 @@ def run_invariant_derivation(
             continue
         source_by_contract.setdefault(name, text)
 
+    # Promote the seeds that clear the full soundness gate (render + Houdini).
+    # `writes_by_function` is REQUIRED for any promotion: Houdini refuses to run
+    # without transitions, because a candidate is vacuously inductive under an
+    # empty transition model. So a caller that supplies no write model gets
+    # exactly the previous behaviour — every seed descriptive-only. (#3268)
+    all_seeds = synthesized + list(seeds or [])
+    promoted_by_predicate: dict[str, str] = {}
+    discharge: dict = {}
+    if all_seeds and writes_by_function:
+        from audit_core.phases.p5_dynamic_analysis.invariant_render import (
+            discharge_and_render,
+        )
+        render_contract = next(
+            (str(s.get("contract")) for s in all_seeds if s.get("contract")
+             and str(s.get("contract")) in source_by_contract),
+            next(iter(source_by_contract), ""))
+        if render_contract:
+            discharge = discharge_and_render(
+                all_seeds,
+                source_text=source_by_contract.get(render_contract, ""),
+                target_contract=render_contract,
+                writes_by_function=writes_by_function,
+                state_samples=state_samples or [],
+            )
+            promoted_by_predicate = {
+                p["predicate"]: p["expression"] for p in discharge["promoted"]}
+            if promoted_by_predicate and "houdini" not in sources_used:
+                sources_used.append("houdini")
+    seeded = _seeded_invariants(
+        all_seeds, promoted_by_predicate=promoted_by_predicate,
+        promoted_contract=render_contract if promoted_by_predicate else "")
+
     if not facts:
         if not seeded:
             return InvariantDerivation(
@@ -319,12 +372,21 @@ def run_invariant_derivation(
         # invariants — dropping them would discard an established result because the
         # *syntactic* classifier came up empty. Emit them, and say in the notes that
         # nothing here is taxonomy-derived. (#3079)
+        # `descriptiveCount=len(seeded)` was hardcoded, which pre-dated seeds
+        # ever being promotable. A Houdini-proven seed IS machine-checkable, and
+        # counting it as descriptive here would under-report the only assertions
+        # a non-protocol-typed target has. (#3268)
+        seeded_checkable = sum(1 for i in seeded if i.machineCheckable)
         return InvariantDerivation(
             status="run", rulesetVersion=RULESET_VERSION,
             factSources=sources_used, contractsAnalyzed=contracts,
-            candidateInvariants=seeded, descriptiveCount=len(seeded),
+            candidateInvariants=seeded,
+            machineCheckableCount=seeded_checkable,
+            descriptiveCount=len(seeded) - seeded_checkable,
             notes=("no protocol-typed contracts found; the candidates are "
-                   "sound-analysis seeds, not taxonomy-derived"))
+                   "sound-analysis seeds, not taxonomy-derived"
+                   + (f" ({seeded_checkable} discharged by Houdini and promoted "
+                      "to harness assertions)" if seeded_checkable else "")))
 
     engine = Datalog().add_rules(ruleset_text or load_ruleset(RULESET))
     for pred, args in facts:

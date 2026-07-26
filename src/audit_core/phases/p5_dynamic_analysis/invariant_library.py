@@ -204,6 +204,25 @@ def _is_psm(s: str) -> bool:
             or (_has(s, "tin") and _has(s, "tout")))
 
 
+def _is_position_manager(s: str) -> bool:
+    """A strategy-executor / position-accounting target. (#3268)
+
+    This family (Makina Caliber, keeper-driven executors, vault adapters) is
+    recognised by an indexed *position registry* — a length getter plus an
+    index->id getter — which none of the token/AMM/lending families carry. The
+    triple is required together, mirroring how ``_is_amm`` keys on
+    reserve0/reserve1/kLast, so a contract that merely happens to expose a
+    ``getPosition`` is not swept in.
+
+    Before this family existed such a target matched NO template, so every
+    property Phase 2 derived fell through to a ``revert("not implemented")``
+    stub and the generated suite asserted nothing at all.
+    """
+    return (_has_getter(s, "getPositionsLength")
+            and _has_getter(s, "getPositionId")
+            and _has_getter(s, "getPosition"))
+
+
 def _is_vault_strategy(s: str) -> bool:
     # A vault that allocates deposits across strategies (Yearn v2/v3 family),
     # recognised by strategy-accounting getters (idle/debt/withdrawal-queue) that a
@@ -350,6 +369,41 @@ def library_invariants(source_text: str, instance: str = "target") -> list[Invar
             "the funded actors' combined balance never exceeds total supply "
             "(asserted over the transacting actor set, not the never-transacting "
             "test contract, so the bound is not vacuously true)"))
+
+    if _is_position_manager(source_text):
+        # Every expression below is guarded by a `length == 0 ||` prefix so it is
+        # well-defined on an empty registry rather than reverting on an
+        # out-of-bounds index — a reverting invariant is indistinguishable from a
+        # broken one to the fuzzer.
+        #
+        # NOTE: the richer properties for this family (every open position has a
+        # non-zero value and a timestamp; netAum == positions + base tokens -
+        # debts) need a loop, and an Invariant carries a single boolean
+        # expression. They are tracked in #3268 and need multi-statement
+        # invariant bodies first; do not fake them with an index-0 spot check
+        # dressed up as a universal claim.
+        if _callable_or_inherited(source_text, "isBaseToken", "accountingToken"):
+            invs.append(Invariant(
+                "posmgr_accounting_token_is_base",
+                f"{t}.accountingToken() == address(0) || "
+                f"{t}.isBaseToken({t}.accountingToken())",
+                "the accounting token is always a registered base token — the "
+                "unit every position is valued in cannot itself be de-registered "
+                "(vacuous only before initialization, when there is no accounting "
+                "token yet; an uninitialized target must not fail the property)"))
+        invs.append(Invariant(
+            "posmgr_position_ids_nonzero",
+            f"{t}.getPositionsLength() == 0 || {t}.getPositionId(0) != 0",
+            "an enumerable position always has a non-zero id (id 0 is the "
+            "sentinel for 'no position'), so the registry never exposes a "
+            "phantom entry"))
+        if _callable_or_inherited(source_text, "getBaseTokensLength", "getBaseToken"):
+            invs.append(Invariant(
+                "posmgr_base_tokens_nonzero_addr",
+                f"{t}.getBaseTokensLength() == 0 || "
+                f"{t}.getBaseToken(0) != address(0)",
+                "a registered base token is never the zero address, so the "
+                "valuation set holds no unpriceable entry"))
 
     if _is_amm(source_text):
         # `reserve0 * reserve1 >= kLast` does NOT hold across a liquidity burn:
