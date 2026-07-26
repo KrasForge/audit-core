@@ -820,34 +820,86 @@ def _merge_finding(existing: dict, rebuilt: dict) -> dict:
     return merged
 
 
+def _identity(f: dict) -> str:
+    """A finding's STABLE identity, independent of its positional id.
+
+    Upstream ids are positional (`CAND-{idx:03d}` is a running counter over the
+    candidate list), so when the candidate set changes — a finding removed
+    upstream, another added — every id from the first divergence onward refers
+    to a DIFFERENT finding. Keying the merge on the id then grafted the
+    auditor's finalSeverity/justification onto an unrelated finding and, because
+    the existing non-blank title won, hid the substitution completely.
+
+    Title is the stable handle (`sourceId` where present is stronger still);
+    file/line disambiguate two findings that share a title.
+    """
+    src = str(f.get("sourceId") or "").strip()
+    if src:
+        return f"src:{src.lower()}"
+    title = str(f.get("title") or "").strip().lower()
+    if title:
+        return f"t:{title}|{f.get('file') or ''}|{f.get('line') or ''}"
+    return f"id:{f.get('id') or ''}"
+
+
 def merge_triaged(existing: dict | None, rebuilt: dict) -> dict:
     """Merge a freshly-rebuilt 7C result over an existing triaged-findings.json.
 
     Blindly overwriting the file discarded any final-severity edits,
-    justifications, or extra keys an auditor added. This upserts by finding id
-    (existing edits preserved, rebuild fills gaps), keeps findings present only
-    in the existing file, and preserves auditor-added top-level keys. Re-running
-    with no upstream change reproduces the file. (#1187)
+    justifications, or extra keys an auditor added. This upserts by finding
+    IDENTITY (existing edits preserved, rebuild fills gaps), keeps findings
+    present only in the existing file, and preserves auditor-added top-level
+    keys. Re-running with no upstream change reproduces the file. (#1187)
+
+    Matching is by :func:`_identity`, not by id: ids are positional upstream, so
+    an id-keyed merge silently mis-attributed severity judgments across
+    findings whenever the candidate set changed. Identity-keyed matching also
+    means an auditor's judgment correctly FOLLOWS its finding when renumbering
+    shifts its id.
     """
     if not existing:
         return rebuilt
-    ex_by_id: dict = {}
+    ex_by_key: dict = {}
     for f in existing.get("findings") or []:
-        if isinstance(f, dict) and f.get("id"):
-            ex_by_id[f["id"]] = f
+        if isinstance(f, dict):
+            ex_by_key[_identity(f)] = f
 
     seen: set = set()
     merged_findings: list = []
     for rb in rebuilt.get("findings") or []:
-        fid = rb.get("id") if isinstance(rb, dict) else None
-        if fid and fid in ex_by_id:
-            merged_findings.append(_merge_finding(ex_by_id[fid], rb))
-            seen.add(fid)
+        key = _identity(rb) if isinstance(rb, dict) else None
+        if key and key in ex_by_key:
+            # Merge the auditor's record, but the REBUILT id wins: the record
+            # must keep the identity the rest of this run refers to.
+            merged = _merge_finding(ex_by_key[key], rb)
+            if isinstance(rb, dict) and rb.get("id"):
+                merged["id"] = rb["id"]
+            merged_findings.append(merged)
+            seen.add(key)
         else:
             merged_findings.append(rb)
-    for fid, ex in ex_by_id.items():
-        if fid not in seen:
-            merged_findings.append(ex)
+    # Findings only in the existing file are kept so an auditor's own additions
+    # (and their judgments) survive a rebuild. Their ids may now collide with a
+    # rebuilt record's — ids are positional upstream — so re-key any collision
+    # and mark the record, rather than emitting two findings with one id.
+    used_ids = {
+        f.get("id") for f in merged_findings
+        if isinstance(f, dict) and f.get("id")
+    }
+    for key, ex in ex_by_key.items():
+        if key in seen:
+            continue
+        orphan = dict(ex)
+        oid = orphan.get("id")
+        if oid in used_ids:
+            n = 2
+            while f"{oid}-x{n}" in used_ids:
+                n += 1
+            orphan["id"] = f"{oid}-x{n}"
+            orphan["idRekeyedFrom"] = oid
+        orphan["staleUpstream"] = True
+        used_ids.add(orphan.get("id"))
+        merged_findings.append(orphan)
 
     out = dict(rebuilt)
     out["findings"] = merged_findings

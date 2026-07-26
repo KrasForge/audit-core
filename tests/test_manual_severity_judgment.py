@@ -1296,3 +1296,72 @@ def test_impact_enum_prefers_the_classification():
 
 def test_impact_enum_unknown_prose_returns_classification():
     assert _impact_enum("", "something entirely unrelated") == ""
+
+
+# ── merge_triaged keys on identity, not on a positional id ─────────────────
+
+
+class TestMergeIsIdentityKeyed:
+    """Upstream ids are positional (`CAND-{idx:03d}` is a running counter), so
+    when the candidate set changes every id past the first divergence refers to
+    a DIFFERENT finding. An id-keyed merge grafted the auditor's finalSeverity
+    onto an unrelated finding — and because the existing non-blank title won,
+    the substitution was invisible."""
+
+    EXISTING = {"findings": [
+        {"id": "CAND-001", "title": "Phantom stub", "finalSeverity": "high",
+         "justification": "graded last run"},
+        {"id": "CAND-002", "title": "Real oracle bug", "finalSeverity": "medium",
+         "justification": "calibrated last run"},
+    ]}
+    # Upstream dropped the phantom, so the real bug renumbered 002 -> 001.
+    REBUILT = {"findings": [
+        {"id": "CAND-001", "title": "Real oracle bug"},
+        {"id": "CAND-002", "title": "Brand new fuzz finding"},
+    ]}
+
+    def _merged(self):
+        return {f["title"]: f for f in
+                merge_triaged(self.EXISTING, self.REBUILT)["findings"]}
+
+    def test_judgment_follows_its_finding_across_renumbering(self):
+        assert self._merged()["Real oracle bug"]["finalSeverity"] == "medium"
+
+    def test_judgment_is_not_grafted_onto_an_unrelated_finding(self):
+        assert self._merged()["Brand new fuzz finding"].get("finalSeverity") is None
+
+    def test_new_finding_is_added_and_left_uncalibrated(self):
+        assert "Brand new fuzz finding" in self._merged()
+
+    def test_merged_record_keeps_the_rebuilt_id(self):
+        """The rest of the run refers to findings by the rebuilt id."""
+        assert self._merged()["Real oracle bug"]["id"] == "CAND-001"
+
+    def test_ids_are_unique_after_merge(self):
+        ids = [f["id"] for f in merge_triaged(self.EXISTING, self.REBUILT)["findings"]]
+        assert len(ids) == len(set(ids))
+
+    def test_orphan_is_kept_rekeyed_and_flagged(self):
+        orphan = self._merged()["Phantom stub"]
+        assert orphan["staleUpstream"] is True
+        assert orphan["id"] != "CAND-001"
+        assert orphan["idRekeyedFrom"] == "CAND-001"
+
+    def test_unchanged_upstream_still_round_trips(self):
+        """The #1187 property: re-running with no upstream change is a no-op."""
+        same = {"findings": [{"id": "CAND-001", "title": "Real oracle bug"}]}
+        existing = {"findings": [
+            {"id": "CAND-001", "title": "Real oracle bug", "finalSeverity": "low"}]}
+        out = merge_triaged(existing, same)["findings"]
+        assert len(out) == 1 and out[0]["finalSeverity"] == "low"
+
+    def test_source_id_is_preferred_identity_over_title(self):
+        """A retitled finding still matches when sourceId is stable."""
+        existing = {"findings": [
+            {"id": "CAND-001", "sourceId": "F-031", "title": "old wording",
+             "finalSeverity": "high"}]}
+        rebuilt = {"findings": [
+            {"id": "CAND-007", "sourceId": "F-031", "title": "new wording"}]}
+        out = merge_triaged(existing, rebuilt)["findings"]
+        assert len(out) == 1
+        assert out[0]["finalSeverity"] == "high" and out[0]["id"] == "CAND-007"
