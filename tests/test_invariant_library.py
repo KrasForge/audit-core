@@ -558,3 +558,67 @@ class TestLegitimateTokenClassificationStillWorks:
                "  function balanceOf(address) external view returns (uint256) {}\n"
                "  function totalSupply() external view returns (uint256) {}\n}\n")
         assert "erc20_balance_within_supply" in _inv_ids(src)
+
+
+# ── strategy-executor / position-accounting family (#3268) ─────────────────
+
+_POSITION_MANAGER = '''\
+pragma solidity 0.8.28;
+contract Caliber {
+    function getPositionsLength() external view returns (uint256) {}
+    function getPositionId(uint256) external view returns (uint256) {}
+    function getPosition(uint256) external view returns (uint256) {}
+    function isBaseToken(address) external view returns (bool) {}
+    function accountingToken() external view returns (address) {}
+    function getBaseTokensLength() external view returns (uint256) {}
+    function getBaseToken(uint256) external view returns (address) {}
+}
+'''
+
+
+class TestPositionManagerFamily:
+    """Before this family existed a strategy-executor matched NO template, so
+    every derived property fell through to a `revert("not implemented")` stub
+    and the generated suite asserted nothing at all."""
+
+    def test_emits_real_assertions(self):
+        ids = _inv_ids(_POSITION_MANAGER)
+        assert "posmgr_accounting_token_is_base" in ids
+        assert "posmgr_position_ids_nonzero" in ids
+        assert "posmgr_base_tokens_nonzero_addr" in ids
+
+    def test_expressions_are_guarded_against_empty_registry(self):
+        """An out-of-bounds index would revert, and a reverting invariant is
+        indistinguishable from a broken one to the fuzzer."""
+        by_id = {i.id: i.expression for i in library_invariants(_POSITION_MANAGER)}
+        assert by_id["posmgr_position_ids_nonzero"].startswith(
+            "target.getPositionsLength() == 0 ||")
+        # Guarded for the pre-initialization state too: the generated harness
+        # deploys an uninitialized target, where accountingToken() is address(0).
+        # An invariant that fails for a non-bug reason is worse than none.
+        assert by_id["posmgr_accounting_token_is_base"].startswith(
+            "target.accountingToken() == address(0) ||")
+        assert by_id["posmgr_base_tokens_nonzero_addr"].startswith(
+            "target.getBaseTokensLength() == 0 ||")
+
+    def test_requires_the_full_registry_triple(self):
+        """A contract that merely exposes `getPosition` is not swept in."""
+        one = ("pragma solidity 0.8.0;\ncontract P {\n"
+               "  function getPosition(uint256) external view returns (uint256) {}\n}\n")
+        assert _inv_ids(one) == []
+
+    def test_optional_templates_are_gated_on_their_getters(self):
+        """Without isBaseToken/accountingToken the token template is omitted, so
+        the emitted expression never references a getter the target lacks."""
+        minimal = ("pragma solidity 0.8.0;\ncontract C {\n"
+                   "  function getPositionsLength() external view returns (uint256) {}\n"
+                   "  function getPositionId(uint256) external view returns (uint256) {}\n"
+                   "  function getPosition(uint256) external view returns (uint256) {}\n}\n")
+        ids = _inv_ids(minimal)
+        assert ids == ["posmgr_position_ids_nonzero"]
+
+    def test_plain_token_does_not_get_position_invariants(self):
+        tok = ("pragma solidity 0.8.0;\ncontract T {\n"
+               "  function balanceOf(address) external view returns (uint256) {}\n"
+               "  function totalSupply() external view returns (uint256) {}\n}\n")
+        assert not any(i.startswith("posmgr_") for i in _inv_ids(tok))

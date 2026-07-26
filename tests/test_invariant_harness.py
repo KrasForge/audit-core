@@ -755,3 +755,68 @@ class TestUnimplementedStubsAreNotViolations:
     def test_all_stubs_yields_no_violations(self):
         only_stubs = [self.FAILURES[0]]
         assert _to_violations(only_stubs) == []
+
+
+# ── family-gap detection: a suite that asserts nothing (#3268) ─────────────
+
+from audit_core.phases.p5_dynamic_analysis.invariant_harness import (  # noqa: E402
+    fold_into_test_workspace,
+)
+
+_PM_SRC = '''\
+pragma solidity 0.8.28;
+contract C {
+    function poke(uint256 x) external {}
+    function total() external view returns (uint256) {}
+}
+'''
+
+
+def _write(tmp_path, invariants):
+    return write_harness(
+        tmp_path, "C", "src/C.sol",
+        [EntryPoint(name="poke", param_types=("uint256",), mutability="nonpayable")],
+        invariants, source_text=_PM_SRC, seed_ghosts=False,
+    )
+
+
+class TestFamilyGapDetection:
+    """A suite whose invariants are ALL prose-only stubs asserts nothing, yet the
+    manifest reported `status: generated` with a populated invariant list — so a
+    campaign that checked zero properties looked exactly like one that checked
+    every property. That is the shape a missing protocol family takes."""
+
+    def test_all_stubs_flags_the_gap(self, tmp_path):
+        m = _write(tmp_path, [Invariant("only_prose", "", "no expression")])
+        assert m["familyGapSuspected"] is True
+        assert m["encodableInvariants"] == 0
+        assert m["derivedInvariants"] == 1
+        assert m["status"] == "degraded"
+        assert "asserts NOTHING" in m["familyGapReason"]
+
+    def test_one_real_assertion_clears_the_gap(self, tmp_path):
+        m = _write(tmp_path, [
+            Invariant("only_prose", "", "no expression"),
+            Invariant("real", "target.total() >= 0", "checkable"),
+        ])
+        assert m["familyGapSuspected"] is False
+        assert m["encodableInvariants"] == 1
+        assert m["derivedInvariants"] == 2
+        assert m["status"] == "generated"
+        assert m["familyGapReason"] == ""
+
+    def test_no_invariants_at_all_is_not_a_family_gap(self, tmp_path):
+        """Nothing derived is a different condition from nothing encodable."""
+        m = _write(tmp_path, [])
+        assert m["familyGapSuspected"] is False
+
+    def test_workspace_carries_the_gap_and_the_degraded_status(self, tmp_path):
+        """`status` was hardcoded to 'generated' when folding, which overwrote a
+        degraded manifest and advertised a healthy harness."""
+        m = _write(tmp_path, [Invariant("only_prose", "", "no expression")])
+        ws = fold_into_test_workspace(None, m)
+        s = ws["handlerScaffolds"][-1]
+        assert s["status"] == "degraded"
+        assert s["familyGapSuspected"] is True
+        assert s["encodableInvariants"] == 0
+        assert s["derivedInvariants"] == 1

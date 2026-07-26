@@ -361,13 +361,16 @@ def test_absint_layer_has_no_orphan_module():
     # enumerated backlog, not an exemption — mirroring `test_init._TEMPLATE_BACKLOG`
     # — so the guard still fails the moment a NEW orphan appears, while an
     # already-recorded gap stays visible instead of being silently allowlisted.
-    # Both carry a seam to wire into: `karr.affine_seeds` emits the
-    # `{"invariant", "kind", "source"}` seed shape `derive_invariants(seeds=...)`
-    # already accepts, and `monotonicity.analyze` takes the `TypedFunction`s
-    # `conservation_scan` / `effect_scan` already build via `lower_function`.
-    # What is missing in each case is the driver that runs the fixpoint over a
-    # target's sources. (#3079)
-    _UNWIRED_BACKLOG = {"karr", "monotonicity"}
+    #
+    # `karr` came off this list in #3268: `invariant_render` now runs the affine
+    # domain over the sampled hull to discharge conservation relations that the
+    # interval domain cannot represent, and renders the survivors into harness
+    # assertions.
+    #
+    # `monotonicity.analyze` still has no driver — it takes the `TypedFunction`s
+    # `conservation_scan` / `effect_scan` already build via `lower_function`, but
+    # nothing runs the fixpoint over a target's sources. (#3079)
+    _UNWIRED_BACKLOG = {"monotonicity"}
 
     orphans = sorted(m for m, users in importers.items() if not users)
     unexpected = sorted(set(orphans) - _UNWIRED_BACKLOG)
@@ -377,3 +380,70 @@ def test_absint_layer_has_no_orphan_module():
     stale = sorted(_UNWIRED_BACKLOG - set(orphans))
     assert stale == [], (
         f"_UNWIRED_BACKLOG lists modules that are now wired: {stale} — remove them")
+
+
+# ── Houdini-proven seeds become harness assertions (#3268) ─────────────────
+
+_RENDER_SRC = '''\
+pragma solidity 0.8.0;
+contract V {
+    function totalAssets() external view returns (uint256) {}
+    function totalDebt() external view returns (uint256) {}
+    function unrelated() external view returns (uint256) {}
+    function poke(uint256 x) external {}
+}
+'''
+_RENDER_SAMPLES = [
+    {"totalAssets": 100, "totalDebt": 10},
+    {"totalAssets": 150, "totalDebt": 20},
+    {"totalAssets": 120, "totalDebt": 5},
+]
+
+
+def _derive(writes):
+    from pathlib import Path
+    return run_invariant_derivation(
+        Path("."), [("src/V.sol", _RENDER_SRC)],
+        state_samples=_RENDER_SAMPLES, writes_by_function=writes,
+    ).to_dict()
+
+
+class TestSeedPromotion:
+    """Before this, `_seeded_invariants` hardcoded machineCheckable=False, so no
+    amount of analysis could ever produce a harness assertion — the only source
+    of a compiling expression was the hand-written template library."""
+
+    def test_no_write_model_promotes_nothing(self):
+        """Preserves the previous behaviour exactly: without transitions Houdini
+        refuses, so every seed stays descriptive."""
+        d = _derive(None)
+        assert d["machineCheckableCount"] == 0
+        assert all(not i["machineCheckable"] for i in d["candidateInvariants"])
+
+    def test_write_model_promotes_discharged_seeds(self):
+        d = _derive({"poke": ["unrelated"]})
+        promoted = [i for i in d["candidateInvariants"] if i["machineCheckable"]]
+        assert promoted, "no seed was promoted"
+        assert any(i["expression"] == "target.totalDebt() <= target.totalAssets()"
+                   for i in promoted)
+
+    def test_promoted_seed_carries_the_deploy_contract(self):
+        """`_augment_with_derivation` drops any candidate whose contract does not
+        match the target, so a promoted seed with an empty contract would be
+        built and then silently discarded before reaching the suite."""
+        d = _derive({"poke": ["unrelated"]})
+        promoted = [i for i in d["candidateInvariants"] if i["machineCheckable"]]
+        assert all(i["contract"] == "V" for i in promoted)
+
+    def test_promoted_seed_cites_houdini(self):
+        d = _derive({"poke": ["unrelated"]})
+        promoted = [i for i in d["candidateInvariants"] if i["machineCheckable"]]
+        assert any(any("houdini-proven" in p for p in i["preconditions"])
+                   for i in promoted)
+
+    def test_counts_are_not_reported_as_descriptive(self):
+        """The seeds-only return path hardcoded descriptiveCount=len(seeded)."""
+        d = _derive({"poke": ["unrelated"]})
+        assert d["machineCheckableCount"] > 0
+        assert d["machineCheckableCount"] + d["descriptiveCount"] == len(
+            d["candidateInvariants"])
