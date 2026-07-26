@@ -137,3 +137,87 @@ class TestShouldAutorun:
         (tmp_path / "foundry.toml").write_text("x\n")
         self._suite(tmp_path)
         assert ih.should_autorun_campaign(tmp_path, skip_tools=True) is False
+
+
+#: A genuine stateful-invariant break as Foundry 1.7 actually prints it: the
+#: reason stands alone on the bracket line and the failing function's name
+#: trails the shrunk counterexample. Verbatim shape from a real audit run.
+STATEFUL_FAIL_OUTPUT = """
+Ran 4 tests for test/audit-core/RealInvariants.t.sol:RealInvariantsTest
+[PASS] invariant_callSummary() (runs: 64, calls: 25600, reverts: 0)
+[FAIL: INSOLVENT: PRXVT held < staker principal owed: 47419299413182763530364000 < 48703702482174425240062389]
+\t[Sequence] (original: 9, shrunk: 9)
+\t\tsender=0x00000000000000000000000000000000000028D7 addr=[test/audit-core/RealInvariants.t.sol:StakingHandler]0xF6284 calldata=h_stake(uint256,uint256) args=[1487, 1000000000000000000000000000 [1e27]]
+\t\tsender=0x00000000000000000000000000000000000020A9 addr=[test/audit-core/RealInvariants.t.sol:StakingHandler]0xF6284 calldata=h_warp(uint256) args=[45508777352930759549279943 [4.55e25]]
+ invariant_poolCoversStakerPrincipal() (runs: 1, calls: 1, reverts: 1)
+[PASS] invariant_receiptSupplyEqualsPrincipal() (runs: 64, calls: 25600, reverts: 0)
+[FAIL: reward outflow exceeded funded reward budget: 5080844864415945253191551 > 5000000000000000000000000]
+\t[Sequence] (original: 3, shrunk: 3)
+\t\tsender=0x0000000000000000000000000000000000000bcb addr=[test/audit-core/RealInvariants.t.sol:StakingHandler]0xF6284 calldata=h_claim(uint256) args=[7]
+ invariant_rewardsNeverExceedFunding() (runs: 1, calls: 1, reverts: 1)
+Suite result: FAILED. 2 passed; 2 failed; 0 skipped
+"""
+
+#: The generated suite's own unencoded stubs. These fail during environment
+#: setup, so Foundry DOES keep the name on the bracket line.
+STUB_FAIL_OUTPUT = """
+[FAIL: failed to set up invariant testing environment: invariant acc-custody not implemented - encode the expression above] invariant_acc_custody() (runs: 0, calls: 0, reverts: 0)
+[PASS] invariant_erc20_balance_within_supply() (runs: 64, calls: 25600, reverts: 0)
+"""
+
+
+class TestStatefulInvariantParsing:
+    """The name trails the counterexample block, so a same-line-only pattern
+    matched the module's own stubs while dropping every real violation — a suite
+    reporting two broken solvency invariants folded in as ``violations: 0``."""
+
+    def test_names_recovered_past_the_sequence_block(self):
+        fails = ih.parse_invariant_failures(STATEFUL_FAIL_OUTPUT)
+        assert {f["name"] for f in fails} == {
+            "invariant_poolCoversStakerPrincipal",
+            "invariant_rewardsNeverExceedFunding",
+        }
+
+    def test_reason_is_paired_with_the_right_name(self):
+        by_name = {f["name"]: f["reason"] for f in ih.parse_invariant_failures(
+            STATEFUL_FAIL_OUTPUT)}
+        assert by_name["invariant_poolCoversStakerPrincipal"].startswith("INSOLVENT:")
+        assert by_name["invariant_rewardsNeverExceedFunding"].startswith(
+            "reward outflow exceeded")
+
+    def test_stateful_breaks_become_violations_not_unimplemented(self, tmp_path, monkeypatch):
+        class _Proc:
+            returncode = 1
+            stdout = STATEFUL_FAIL_OUTPUT
+            stderr = ""
+
+        monkeypatch.setattr(ih, "which", lambda name: True)
+        monkeypatch.setattr(ih, "run", lambda *a, **k: _Proc())
+        res = ih.run_invariants(tmp_path)
+        assert res["ran"] is True
+        assert {v["property"] for v in res["violations"]} == {
+            "invariant_poolCoversStakerPrincipal",
+            "invariant_rewardsNeverExceedFunding",
+        }
+
+    def test_stubs_still_classified_unimplemented_not_violations(self, tmp_path, monkeypatch):
+        class _Proc:
+            returncode = 1
+            stdout = STUB_FAIL_OUTPUT
+            stderr = ""
+
+        monkeypatch.setattr(ih, "which", lambda name: True)
+        monkeypatch.setattr(ih, "run", lambda *a, **k: _Proc())
+        res = ih.run_invariants(tmp_path)
+        assert res["violations"] == []
+        assert any(t.get("result") == "unimplemented" for t in res["testRuns"])
+
+    def test_real_and_stub_failures_coexist(self):
+        fails = ih.parse_invariant_failures(STUB_FAIL_OUTPUT + STATEFUL_FAIL_OUTPUT)
+        names = {f["name"] for f in fails}
+        assert "invariant_acc_custody" in names
+        assert "invariant_poolCoversStakerPrincipal" in names
+
+    def test_nameless_failure_is_skipped_not_recorded_blank(self):
+        # A [FAIL …] with no locatable name must not become a blank-property row.
+        assert ih.parse_invariant_failures("[FAIL: something odd]\nno name here\n") == []
