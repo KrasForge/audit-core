@@ -1442,10 +1442,18 @@ class TestAccessInferenceDefault:
     def test_no_signal_is_unknown_not_permissionless(self):
         assert self._infer({}) == "unknown"
 
-    def test_scenario_naming_a_role_reads_as_privileged(self):
+    def test_prose_mentioning_a_role_is_NOT_read_as_privileged(self):
+        """Regression on the validation benchmark (Karak H-01): "attacker-
+        controlled extraData drives a PRIVILEGED path" is about where the input
+        FLOWS, not who the attacker must be — the attacker there is anonymous.
+        Keying on the noun clamped a legitimate Code4rena High to Medium, so
+        `privileged` must come from an explicit actor signal only."""
         assert self._infer(
-            {"attackScenario": "the operator submits the instruction"}
-        ) == "privileged"
+            {"description": "attacker-controlled extraData drives a privileged path"}
+        ) != "privileged"
+
+    def test_explicit_actor_metadata_still_reads_as_privileged(self):
+        assert self._infer({"requiredActor": "operator"}) == "privileged"
 
     def test_negated_permissionless_does_not_read_as_permissionless(self):
         got = self._infer({"attackScenario":

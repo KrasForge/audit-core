@@ -41,7 +41,10 @@ SAMPLE_VALIDATED_FINDINGS = {
             "poc": "function test_exploit() { ... }",
             "rootCause": "totalAssets uses balanceOf instead of internal tracking",
             "affectedCode": "src/Vault.sol:deposit()",
-            "requiredActor": "attacker",
+            # "anyone", not "attacker": this finding IS permissionless, and
+            # `_extract_actor` defaults to "attacker", so that word carries no
+            # information about whether privilege is required.
+            "requiredActor": "anyone",
         },
         {
             "id": "H-02",
@@ -326,8 +329,11 @@ class TestInferAccessLevel:
     def test_admin_actor(self):
         assert _infer_access_level({"requiredActor": "admin"}) == "privileged"
 
-    def test_attacker_actor(self):
-        assert _infer_access_level({"requiredActor": "attacker"}) == "permissionless"
+    def test_attacker_actor_is_not_evidence_of_permissionlessness(self):
+        """"attacker" is the generic word for whoever mounts the attack, and
+        p6's `_extract_actor` DEFAULTS to it — so treating it as permissionless
+        mislabelled every finding with no identified actor."""
+        assert _infer_access_level({"requiredActor": "attacker"}) == "unknown"
 
     def test_conditional_preconditions(self):
         assert _infer_access_level({"conditions": "requires specific market state"}) == "conditional"
@@ -335,8 +341,12 @@ class TestInferAccessLevel:
     def test_conditional_list(self):
         assert _infer_access_level({"preconditions": ["requires oracle failure"]}) == "conditional"
 
-    def test_empty_defaults_permissionless(self):
-        assert _infer_access_level({}) == "permissionless"
+    def test_empty_defaults_to_unknown_not_permissionless(self):
+        """`permissionless` was the fallback for a finding with NO access signal
+        — the severity-INFLATING direction. An unknown actor was reported as
+        "anyone can do this", which defeated every rubric that caps role-gated
+        findings. Absence of evidence is not evidence of permissionlessness."""
+        assert _infer_access_level({}) == "unknown"
 
 
 # ── Scope inference ──────────────────────────────────────────────────────

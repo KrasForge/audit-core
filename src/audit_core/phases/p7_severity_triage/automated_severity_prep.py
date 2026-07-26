@@ -166,9 +166,13 @@ def _infer_access_level(finding: dict) -> str:
             if not re.search(r"\bnot\b|n't|\bnever\b",
                              prose[max(0, m.start() - 24):m.start()]):
                 return "permissionless"
-        for keywords, level in _ACCESS_KEYWORDS:
-            if level == "privileged" and any(kw in prose for kw in keywords):
-                return "privileged"
+        # NOT inferring `privileged` from prose. A description saying
+        # "attacker-controlled extraData drives a PRIVILEGED path" is about
+        # where the input FLOWS, not about who the attacker has to be — the
+        # attacker there is anonymous. Keying on the noun clamped a legitimate
+        # Code4rena High (Karak H-01) down to Medium. `privileged` must come
+        # from an explicit actor signal (requiredActor / privilegeFlag /
+        # actorTrustLevel), which the loop above already handles.
 
     # `permissionless` was the fallback for a finding with NO access signal at
     # all, which is the severity-INFLATING direction: an unknown actor was
