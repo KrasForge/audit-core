@@ -90,12 +90,27 @@ class TestReportStructure:
 
     def test_root_cause_not_appended_twice_when_it_is_the_details(self):
         """Both Brief and Details are populated — a submission must stand alone,
-        so a one-paragraph finding legitimately repeats itself rather than
-        pointing the triager elsewhere. What must NOT happen is a third copy
-        under a separate '**Root cause**' block."""
+        so a one-SENTENCE finding legitimately repeats itself (there is nothing
+        shorter to say for the intro) rather than pointing the triager elsewhere.
+        What must NOT happen is a third copy under a separate '**Root cause**'
+        block."""
         md = immunefi_report(_bad(description="", rootCause="Only source."))
         assert "**Root cause**" not in md
         assert md.count("Only source.") == 2  # Brief/Intro + Details
+
+    def test_brief_and_details_differ_for_a_multi_sentence_paragraph(self):
+        """The reported bug: a description written as one multi-sentence
+        paragraph must not render Brief/Intro and Details byte-identical — the
+        Brief is the lead sentence, the Details the whole thing."""
+        desc = ("The fee weights are unconstrained. Nothing checks they sum to "
+                "100. The reconciliation is commented out.")
+        md = immunefi_report(_bad(description=desc))
+        brief = md.split("### Brief/Intro")[1].split("### Details")[0]
+        details = md.split("### Details")[1].split("## Impact")[0]
+        assert "The fee weights are unconstrained." in brief
+        assert "Nothing checks they sum to 100." not in brief  # only the lead sentence
+        assert desc in details                                 # Details is the whole thing
+        assert brief.strip() != details.strip()                # not identical
 
     def test_root_cause_appended_when_it_adds_information(self):
         md = immunefi_report(_bad(
@@ -227,6 +242,23 @@ class TestRiskBreakdown:
         f = _bad(attackScenario="any unprivileged caller can trigger this")
         assert "none — permissionless" in immunefi_report(f)
 
+    def test_explicit_required_privilege_is_authoritative(self):
+        """An audit-set requiredPrivilege must win over the keyword guess, so a
+        conditional finding is never mislabelled permissionless by its prose."""
+        f = _bad(
+            requiredPrivilege="conditional — none IF the out-of-scope _dis is steerable",
+            attackScenario="an unprivileged caller could then drain the treasury",
+        )
+        md = immunefi_report(f)
+        assert "conditional — none IF the out-of-scope _dis is steerable" in md
+        assert "none — permissionless" not in md
+
+    def test_minter_role_is_recognised(self):
+        """A token whose only role is the minter must not read 'not recorded'."""
+        f = _bad(attackScenario="a minter calls sendTransfer to drain the treasury")
+        assert "minter" in immunefi_report(f)
+        assert "not recorded" not in immunefi_report(f)
+
     def test_reproducibility_reflects_the_poc(self):
         assert "Deterministic" in immunefi_report(GOOD)
 
@@ -289,19 +321,25 @@ class TestSubmissionReadiness:
 
 
 class TestReadinessDrivesTheOutput:
-    def test_needs_argument_report_is_written_with_a_banner(self, tmp_path):
+    def test_needs_argument_report_integrates_the_scope_argument(self, tmp_path):
+        """The scope argument is written INTO the report body, not parked in a
+        removable "argue this before sending" banner a finished report never
+        benefits from."""
         f = _bad(id="H-01", attackScenario="the operator submits the instruction")
         m = write_immunefi_reports({"meta": {}, "findings": [f]}, tmp_path)
         assert m["written"] == 1 and m["ready"] == 0 and m["needsArgument"] == 1
         md = next((tmp_path / "immunefi").glob("H-01*.md")).read_text()
-        assert "ARGUE THIS BEFORE SENDING" in md
+        assert "ARGUE THIS BEFORE SENDING" not in md
+        assert "Scope and preconditions" in md
+        assert "operator" in md
 
-    def test_ready_report_has_no_banner(self, tmp_path):
+    def test_ready_report_has_no_scope_caveats(self, tmp_path):
         m = write_immunefi_reports(
             {"meta": {}, "findings": [dict(PERMISSIONLESS, id="H-09")]}, tmp_path)
         assert m["ready"] == 1 and m["needsArgument"] == 0
         md = next((tmp_path / "immunefi").glob("H-09*.md")).read_text()
         assert "ARGUE THIS BEFORE SENDING" not in md
+        assert "Scope and preconditions" not in md
 
     def test_index_separates_ready_from_needs_argument(self, tmp_path):
         report = {"meta": {}, "findings": [

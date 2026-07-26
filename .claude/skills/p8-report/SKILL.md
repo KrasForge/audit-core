@@ -13,7 +13,23 @@ binaries.
 1. `set_phase("p8")`.
 2. `report_prep` → per-finding write-ups (`prepare_report_writeups` → `apply_report_writeups`)
    → `report_write`, `coverage_dashboard`, `report_validation`.
-3. Delegate to the **`report-writer`** lead; `/report` drives this flow.
+3. **Per-finding reports — every High and Medium gets its own report, with its PoC embedded.**
+   Two producers, because they cover different sets:
+   - **`bug_reports`** writes an Immunefi-structured submission per **submittable** finding —
+     one with a *runnable* PoC (`p8_reporting/immunefi/<ID>-<slug>.md`). By design it **omits**
+     trusted-admin / conformance / unproven findings that have no runnable exploit, and it
+     **skips any finding whose `description` is under three lines** (see `needsArgument` /
+     `excludedDetail` in `bug-reports.json`) — expand those to ≥3 self-contained lines and re-run.
+   - **`scripts/gen_per_finding_reports.py <target-repo>`** writes a report for **every**
+     High/Medium finding regardless of submittability (`p8_reporting/findings/<ID>-<slug>.md`
+     + index), reusing the same renderer. This is what guarantees the completeness rule.
+   Set each finding's **`poc` field to the real PoC path(s)** (relative to the repo root, e.g.
+   `test/exploit/PoCC.t.sol`) so the renderer **inlines the actual exploit source** — a bare
+   scaffold path under `audit-output/` will not resolve and renders a "could not be read"
+   stub. For a finding where a runnable exploit is genuinely N/A, put its concrete
+   demonstration in `poc` (no `*.sol` path) with the one-line N/A reason. Then reconcile the
+   `findings/` set against the p7 High/Medium list and confirm **none is missing**.
+4. Delegate to the **`report-writer`** lead; `/report` drives this flow.
 
 ## Completeness
 
