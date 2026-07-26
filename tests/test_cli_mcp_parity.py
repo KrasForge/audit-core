@@ -256,3 +256,14 @@ def test_build_targets_is_reachable_from_mcp(tmp_path) -> None:
     out = repo / "audit-output" / "p0_scoping" / "targets.json"
     assert out.is_file()
     assert "acme/vault" in out.read_text()
+
+
+def test_economic_attack_paths_is_reachable_under_the_mcp_name() -> None:
+    """The MCP tool is `economic_attack_paths` and the artefact is
+    `economic-attack-paths.json`, but the CLI subcommand was only
+    `economic-paths` — so the two surfaces disagreed and the natural guess got
+    an `invalid choice` dump of every subcommand, which reads like a tool
+    failure rather than a misnamed command."""
+    names = _cli_names()
+    assert "economic-attack-paths" in names
+    assert "economic-paths" in names

@@ -8815,7 +8815,12 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     # ── 6.8 economic-paths ────────────────────────────────────────────────
     p_ep = sub.add_parser(
         "economic-paths",
-        aliases=["eap"],
+        # `economic-attack-paths` mirrors the MCP tool name (`economic_attack_paths`)
+        # and the artefact (`economic-attack-paths.json`). Without it the two
+        # surfaces disagreed, and the CLI answered a reasonable guess with an
+        # `invalid choice` dump of every subcommand — easy to misread as the
+        # tool having failed rather than having been misnamed.
+        aliases=["eap", "economic-attack-paths"],
         help="Phase 6.8 — search profitable multi-step economic attack paths "
              "(sized) → economic-attack-paths.json",
     )
