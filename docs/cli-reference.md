@@ -1,6 +1,6 @@
 # CLI reference
 
-The complete `audit-core` command surface — **371 subcommands** (218 core +
+The complete `audit-core` command surface — **372 subcommands** (219 core +
 153 ecosystem-pack). This is the exhaustive lookup companion to the
 [tool surface](tool-surface.md) overview; for what each phase *does* see
 [phases](phases.md), for the source-level detectors see [detectors](detectors.md),
@@ -70,7 +70,7 @@ parallel skins over the same phase modules — a result is identical whichever w
 you drive it. Two guard tests
 (`tests/test_cli_mcp_scan_parity.py`, `tests/test_readme_counts.py`) recompute
 both surfaces from the live registries and fail CI if they drift. The MCP surface
-is **219 tools**; the extra CLI subcommands are the ecosystem-pack commands, which
+is **220 tools**; the extra CLI subcommands are the ecosystem-pack commands, which
 are CLI-only (their sole MCP entry point is `pack_bridge`). See the
 [tool surface](tool-surface.md) for the full parity story.
 
@@ -306,6 +306,7 @@ Assemble the client-ready report from calibrated findings. See
 | `report-prep` | `rep` | Marshal findings + scope into the report skeleton → `report-prep.json` |
 | `report-validation` | `rv` | Check every finding has required fields/evidence → `report-validation.json` |
 | `report-write` | `rw` | Render `report.json` + Markdown; `--html`/`--view`/`--theme` render themed `report.html` |
+| `bug-reports` | `bugs` | One Immunefi-structured submission per PoC-backed finding → `p8_reporting/immunefi/` |
 | `report-writeups-prepare` | `rwup` | Prepare report-writeup tasks (per-finding prose + summary) → `report-writeup-tasks.json` (no LLM call) |
 | `report-writeups-apply` | `rwa` | Apply drafted report prose into `report.json` (fill-blank-only) |
 | `coverage-dashboard` | `covdash` | Unified coverage dashboard (contract × tier) → `coverage.json` (`--markdown`) |

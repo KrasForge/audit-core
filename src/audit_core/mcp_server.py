@@ -4747,6 +4747,38 @@ async def report_validation(
 
 
 @mcp.tool()
+async def bug_reports(
+    repo: str,
+    output_dir: str | None = None,
+    include_informational: bool = False,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 8D — one Immunefi-structured submission per PoC-backed finding.
+
+    The consolidated report.md is an audit deliverable; a bounty submission is
+    one report per bug in the platform's own structure (Title / Bug Description
+    with Brief+Details / Impact / Risk Breakdown / Recommendation / References /
+    Proof of Concept, with the exploit source inlined). Writes
+    p8_reporting/immunefi/<ID>-<slug>.md plus an index.
+
+    A finding with no RUNNABLE PoC, or one out of scope, gets no report at all.
+    One whose attacker must hold a privileged role, or which rests on an
+    unverified precondition, is written but marked needs-argument — never
+    "ready" — because a triager would otherwise close it as admin abuse.
+    """
+    from audit_core.phases.p8_reporting.immunefi_reports import (
+        write_immunefi_reports,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p8 = o / "p8_reporting"
+    report = _upstream(o, "p8_reporting", "report.json")
+    result = write_immunefi_reports(
+        report or {}, p8, repo=r, include_informational=include_informational)
+    return await _write_and_return(p8 / "bug-reports.json", result, ctx)
+
+
+@mcp.tool()
 async def report_write(
     repo: str,
     output_dir: str | None = None,

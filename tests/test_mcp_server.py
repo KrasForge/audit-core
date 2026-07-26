@@ -193,7 +193,7 @@ def test_all_tools_registered() -> None:
         "apply_refutations",
         "pack_bridge",
         "severity_prep", "severity_calibration", "severity_triage",
-        "report_prep", "report_validation", "report_write",
+        "report_prep", "report_validation", "report_write", "bug_reports",
         "disclosure",
         "remediation_check", "remediation_review", "remediation_finalize",
         "monitoring_setup", "monitor_scaffold", "monitor_finalize",

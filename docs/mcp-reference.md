@@ -1,6 +1,6 @@
 # MCP tool reference
 
-The exhaustive catalog of the **219 `mcp__audit-core__*` tools** the audit-core
+The exhaustive catalog of the **220 `mcp__audit-core__*` tools** the audit-core
 MCP server registers, grouped by their phase gate. This is the companion to the
 [tool surface](tool-surface.md) overview — that doc explains the model (two
 front-ends, gating, terse returns, the skeleton); this one names every tool.
@@ -45,7 +45,7 @@ utilities, and — because Phase 3 alone owns 66 source-level scanners — four
 | `set_phase("p3")` | Narrow the live registry to Phase 3 orchestration + `core` (the scanners hide) |
 | `set_phase("p3-scan:erc")` | Expose just the ERC-family scanners + `core` |
 | `set_phase("p1,p2")` | Two phases at once (comma/space-separated) |
-| `set_phase("all")` | Restore the full 219-tool surface |
+| `set_phase("all")` | Restore the full 220-tool surface |
 
 The selector accepts a phase (`p0`..`p10`), a sub-group (`p3-scan:core`,
 `p3-scan:erc`, `p3-scan:aa`, `p3-scan:crypto`, or `p3-scan` for all four),
@@ -348,7 +348,7 @@ propose-then-commit pair.
 | `apply_severity_decisions` | 7C — Apply your proposed final severities (apply step) |
 | `severity_triage` | 7C — Final severity judgment → `triaged-findings.json` |
 
-### `p8` — Reporting (7)
+### `p8` — Reporting (8)
 
 `p8_reporting/` — assemble the client-ready report.
 `prepare_report_writeups` / `apply_report_writeups` is the propose-then-commit
@@ -362,6 +362,7 @@ first (see [reporting](reporting.md)).
 | `prepare_report_writeups` | 8C — Prepare report-writeup tasks (prepare step) |
 | `apply_report_writeups` | 8C — Apply your drafted report prose (apply step) |
 | `report_write` | 8C — Exec summary, polished findings, platform format, disputes |
+| `bug_reports` | 8D — One Immunefi-structured submission per PoC-backed finding |
 | `coverage_dashboard` | 8 — Merge static / coverage / manual / fuzz / mutation / monitor / invariant signals into one per-contract matrix → `coverage.json` |
 | `disclosure` | 8.6 — Disclosure & embargo plan |
 
@@ -400,7 +401,7 @@ call the same orchestrator function, so a result is identical whichever way you
 drive it. The two surfaces are held in lockstep by parity guard tests that
 recompute both registries and fail CI if a `*_scan` MCP tool lacks its `*-scan`
 CLI subcommand (or vice versa), and by the count guards that pin the
-`219 MCP tools` / `218 CLI subcommands` headline numbers. See the
+`220 MCP tools` / `219 CLI subcommands` headline numbers. See the
 [CLI reference](cli-reference.md) for the subcommand twins and their flags, and
 the [tool surface](tool-surface.md) for the registration tables behind the
 guarantee.

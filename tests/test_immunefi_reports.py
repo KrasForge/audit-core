@@ -1,0 +1,315 @@
+"""Tests for the per-finding Immunefi bug reports (Phase 8D)."""
+
+from __future__ import annotations
+
+import json
+
+from audit_core.phases.p8_reporting.immunefi_reports import (
+    immunefi_report,
+    is_submittable,
+    write_immunefi_reports,
+)
+
+GOOD = {
+    "id": "H-01",
+    "title": "Reentrancy in withdraw leads to total loss of funds",
+    "severity": "High",
+    "description": "A long description.\n\nWith a second paragraph of detail.\n\nAnd a third.",
+    "rootCause": "The external call precedes the balance update.",
+    "impact": "Full drain of the pool, ~$5.9M at current TVL.",
+    "attackScenario": "Attacker deposits, re-enters via the callback, withdraws twice.",
+    "recommendation": "Apply checks-effects-interactions or a reentrancy guard.",
+    "poc": "RUNNABLE PoC: test/PoC.t.sol — `forge test` -> 3 passed / 0 failed.",
+    "affectedCode": "src/Vault.sol:120-140",
+    "cwe": "CWE-841",
+}
+
+
+def _bad(**over):
+    out = dict(GOOD)
+    out.update(over)
+    return out
+
+
+class TestSubmittability:
+    """Immunefi's stated rejection criteria, enforced rather than assumed."""
+
+    def test_complete_finding_is_submittable(self):
+        ok, blockers = is_submittable(GOOD)
+        assert ok and blockers == []
+
+    def test_missing_poc_blocks(self):
+        ok, blockers = is_submittable(_bad(poc=""))
+        assert not ok
+        assert any("no proof of concept" in b for b in blockers)
+
+    def test_non_runnable_poc_blocks(self):
+        """Pseudocode, step lists and bare scaffolds are rejected outright."""
+        for text in ("N/A — informational", "See the description for steps",
+                     "pseudocode only", "scaffold at test/Exploit.t.sol",
+                     "TODO: write the exploit"):
+            ok, blockers = is_submittable(_bad(poc=text))
+            assert not ok, text
+            assert any("not runnable" in b for b in blockers), text
+
+    def test_missing_impact_blocks(self):
+        ok, blockers = is_submittable(_bad(impact=""))
+        assert any("no impact" in b for b in blockers) and not ok
+
+    def test_missing_attack_scenario_blocks(self):
+        ok, blockers = is_submittable(_bad(attackScenario=""))
+        assert any("attack scenario" in b for b in blockers) and not ok
+
+    def test_missing_recommendation_blocks(self):
+        ok, _ = is_submittable(_bad(recommendation=""))
+        assert not ok
+
+    def test_three_line_description_blocks(self):
+        ok, blockers = is_submittable(_bad(description="Too short."))
+        assert not ok
+        assert any("under three lines" in b for b in blockers)
+
+
+class TestReportStructure:
+    """Section order and content follow Immunefi's template."""
+
+    def test_all_sections_present_in_order(self):
+        md = immunefi_report(GOOD)
+        order = ["# H-01", "## Bug Description", "### Brief/Intro", "### Details",
+                 "## Impact", "## Risk Breakdown", "## Recommendation",
+                 "## References", "## Proof of Concept"]
+        positions = [md.index(s) for s in order]
+        assert positions == sorted(positions), md
+
+    def test_details_falls_back_to_root_cause(self):
+        """A finding carrying its narrative in rootCause must not render
+        '*no details recorded*'."""
+        md = immunefi_report(_bad(description="", rootCause="The real detail here."))
+        assert "no details recorded" not in md
+        assert "The real detail here." in md
+
+    def test_root_cause_not_appended_twice_when_it_is_the_details(self):
+        """Both Brief and Details are populated — a submission must stand alone,
+        so a one-paragraph finding legitimately repeats itself rather than
+        pointing the triager elsewhere. What must NOT happen is a third copy
+        under a separate '**Root cause**' block."""
+        md = immunefi_report(_bad(description="", rootCause="Only source."))
+        assert "**Root cause**" not in md
+        assert md.count("Only source.") == 2  # Brief/Intro + Details
+
+    def test_root_cause_appended_when_it_adds_information(self):
+        md = immunefi_report(_bad(
+            description="Para one.\n\nPara two.\n\nPara three.",
+            rootCause="A distinct root cause."))
+        assert "**Root cause**" in md
+        assert "A distinct root cause." in md
+
+    def test_brief_is_only_the_first_paragraph(self):
+        md = immunefi_report(_bad(
+            description="First para.\n\nSecond para.\n\nThird para."))
+        brief = md.split("### Brief/Intro")[1].split("### Details")[0]
+        assert "First para." in brief and "Second para." not in brief
+
+    def test_report_warns_about_mainnet_testing(self):
+        """The guide makes testing on mainnet/public testnet a permanent ban."""
+        assert "mainnet fork" in immunefi_report(GOOD)
+
+    def test_missing_section_is_marked_not_padded(self):
+        md = immunefi_report(_bad(recommendation=""))
+        assert "*no remediation recorded*" in md
+
+
+class TestWriteReports:
+    def test_writes_one_file_per_finding_plus_index(self, tmp_path):
+        report = {"meta": {}, "findings": [GOOD, _bad(id="M-01", poc="N/A",
+                                                     severity="Medium")]}
+        m = write_immunefi_reports(report, tmp_path)
+        # Only the submittable one is written at all.
+        assert m["written"] == 1
+        assert m["excluded"] == 1
+        assert (tmp_path / "immunefi" / "README.md").is_file()
+        assert len(list((tmp_path / "immunefi").glob("*.md"))) == 2  # 1 + index
+
+    def test_excluded_findings_get_no_file_but_are_listed(self, tmp_path):
+        """A report that would be rejected on sight must not be written — but
+        the omission has to be visible, not silent."""
+        report = {"meta": {}, "findings": [_bad(id="M-01", poc="N/A")]}
+        m = write_immunefi_reports(report, tmp_path)
+        assert m["written"] == 0 and m["excluded"] == 1
+        assert not list((tmp_path / "immunefi").glob("M-01*.md"))
+        index = (tmp_path / "immunefi" / "README.md").read_text()
+        assert "M-01" in index and "Findings with no submission" in index
+
+    def test_out_of_scope_finding_gets_no_report(self, tmp_path):
+        report = {"meta": {}, "findings": [_bad(id="M-02", status="out of scope")]}
+        m = write_immunefi_reports(report, tmp_path)
+        assert m["written"] == 0
+        assert "out of scope" in m["excludedDetail"][0]["reasons"][0]
+
+    def test_severity_ordering_puts_criticals_first(self, tmp_path):
+        report = {"meta": {}, "findings": [
+            _bad(id="L-01", severity="Low"),
+            _bad(id="C-01", severity="Critical"),
+        ]}
+        m = write_immunefi_reports(report, tmp_path)
+        assert m["files"][0].startswith("immunefi/C-01")
+
+    def test_informationals_excluded_by_default(self, tmp_path):
+        report = {"meta": {}, "findings": [GOOD],
+                  "informationals": [_bad(id="I-01")]}
+        assert write_immunefi_reports(report, tmp_path)["written"] == 1
+        assert write_immunefi_reports(
+            report, tmp_path, include_informational=True)["written"] == 2
+
+    def test_manifest_is_json_serialisable(self, tmp_path):
+        m = write_immunefi_reports({"meta": {}, "findings": [GOOD]}, tmp_path)
+        json.dumps(m)
+
+    def test_index_links_are_relative_to_the_index_directory(self, tmp_path):
+        """README.md lives inside immunefi/, so an `immunefi/`-prefixed link
+        from it resolves to immunefi/immunefi/... and 404s."""
+        write_immunefi_reports({"meta": {}, "findings": [GOOD]}, tmp_path)
+        index_dir = tmp_path / "immunefi"
+        index = (index_dir / "README.md").read_text()
+        import re as _re
+        for link in _re.findall(r"\]\(([^)]+)\)", index):
+            assert not link.startswith("immunefi/"), link
+            assert (index_dir / link).is_file(), link
+
+
+class TestPocIsEmbedded:
+    """Immunefi wants runnable code IN the submission — a triager should not
+    have to clone a repository to read the exploit."""
+
+    def test_source_is_inlined_verbatim(self, tmp_path):
+        poc_dir = tmp_path / "test"
+        poc_dir.mkdir()
+        (poc_dir / "Exploit.t.sol").write_text("contract Exploit { /* pwn */ }")
+        f = _bad(poc="RUNNABLE PoC: test/Exploit.t.sol - `forge test -vv` -> 1 passed")
+        md = immunefi_report(f, repo=tmp_path)
+        assert "```solidity" in md
+        assert "contract Exploit { /* pwn */ }" in md
+
+    def test_reproduce_command_is_extracted(self, tmp_path):
+        (tmp_path / "test").mkdir()
+        (tmp_path / "test" / "Exploit.t.sol").write_text("x")
+        f = _bad(poc="RUNNABLE PoC: test/Exploit.t.sol - `forge test -vv` -> ok")
+        md = immunefi_report(f, repo=tmp_path)
+        assert "**Reproduce**" in md and "forge test -vv" in md
+
+    def test_unreadable_poc_file_is_flagged_not_faked(self, tmp_path):
+        f = _bad(poc="RUNNABLE PoC: test/Missing.t.sol - `forge test` -> ok")
+        md = immunefi_report(f, repo=tmp_path)
+        assert "could not be read" in md
+        assert "attach it before sending" in md
+
+
+class TestRiskBreakdown:
+    def test_confidence_is_never_shown(self):
+        """An internal audit signal; volunteering it invites a down-triage."""
+        md = immunefi_report(_bad(confidence="medium"))
+        assert "onfidence" not in md
+
+    def test_lists_every_applicable_privilege(self):
+        f = _bad(attackScenario="the accounting agent or the operator can do this")
+        md = immunefi_report(f)
+        assert "accounting agent or operator" in md
+
+    def test_negated_permissionless_is_not_claimed(self):
+        """'they are NOT permissionless on this deployment' contains the word;
+        matching it through the negation would put a false permissionless claim
+        in front of a triager."""
+        f = _bad(attackScenario="the entrypoints are not permissionless on this deployment")
+        md = immunefi_report(f)
+        assert "none — permissionless" not in md
+
+    def test_genuine_permissionless_is_claimed(self):
+        f = _bad(attackScenario="any unprivileged caller can trigger this")
+        assert "none — permissionless" in immunefi_report(f)
+
+    def test_reproducibility_reflects_the_poc(self):
+        assert "Deterministic" in immunefi_report(GOOD)
+
+
+# ── threat-model readiness, not just report completeness ───────────────────
+
+from audit_core.phases.p8_reporting.immunefi_reports import (  # noqa: E402
+    submission_readiness,
+)
+
+PERMISSIONLESS = _bad(
+    attackScenario="any unprivileged caller can trigger this in one transaction")
+
+
+class TestSubmissionReadiness:
+    """`is_submittable` only ever checked whether the REPORT was complete. It
+    never asked whether the FINDING is valid for a bounty — so a finding with a
+    perfect passing PoC was reported 'ready to submit' on threat-model grounds
+    that were never checked, and would be closed as admin abuse on arrival."""
+
+    def test_permissionless_finding_is_ready(self):
+        state, blockers, caveats = submission_readiness(PERMISSIONLESS)
+        assert state == "ready" and blockers == [] and caveats == []
+
+    def test_trusted_role_finding_is_not_ready(self):
+        f = _bad(attackScenario="the operator submits the crafted instruction")
+        state, _, caveats = submission_readiness(f)
+        assert state == "needs-argument"
+        assert any("must hold" in c for c in caveats)
+
+    def test_trusted_role_without_escalation_says_do_not_submit(self):
+        f = _bad(attackScenario="the operator can drain the vault")
+        _, _, caveats = submission_readiness(f)
+        assert any("do not submit" in c for c in caveats)
+
+    def test_trusted_role_with_escalation_says_argue_it_explicitly(self):
+        """The difference between 'the admin can rug' (excluded everywhere) and
+        'a compromised key escapes the control built to contain it'."""
+        f = _bad(attackScenario=(
+            "the operator submits a mutated instruction that defeats the control "
+            "provided by allowedInstrRoot and its timelock"))
+        _, _, caveats = submission_readiness(f)
+        assert any("EXPLICITLY" in c for c in caveats)
+
+    def test_unverified_precondition_is_surfaced(self):
+        f = _bad(impact="the loss leg is out of scope and was not demonstrated",
+                 attackScenario="any unprivileged caller can do this")
+        state, _, caveats = submission_readiness(f)
+        assert state == "needs-argument"
+        assert any("could NOT verify" in c for c in caveats)
+
+    def test_no_poc_is_blocked_not_merely_caveated(self):
+        state, blockers, _ = submission_readiness(_bad(poc="N/A"))
+        assert state == "blocked" and blockers
+
+    def test_out_of_scope_is_blocked(self):
+        state, blockers, _ = submission_readiness(_bad(status="out of scope"))
+        assert state == "blocked"
+        assert "out of scope" in blockers[0]
+
+
+class TestReadinessDrivesTheOutput:
+    def test_needs_argument_report_is_written_with_a_banner(self, tmp_path):
+        f = _bad(id="H-01", attackScenario="the operator submits the instruction")
+        m = write_immunefi_reports({"meta": {}, "findings": [f]}, tmp_path)
+        assert m["written"] == 1 and m["ready"] == 0 and m["needsArgument"] == 1
+        md = next((tmp_path / "immunefi").glob("H-01*.md")).read_text()
+        assert "ARGUE THIS BEFORE SENDING" in md
+
+    def test_ready_report_has_no_banner(self, tmp_path):
+        m = write_immunefi_reports(
+            {"meta": {}, "findings": [dict(PERMISSIONLESS, id="H-09")]}, tmp_path)
+        assert m["ready"] == 1 and m["needsArgument"] == 0
+        md = next((tmp_path / "immunefi").glob("H-09*.md")).read_text()
+        assert "ARGUE THIS BEFORE SENDING" not in md
+
+    def test_index_separates_ready_from_needs_argument(self, tmp_path):
+        report = {"meta": {}, "findings": [
+            dict(PERMISSIONLESS, id="H-09"),
+            _bad(id="H-01", attackScenario="the operator submits the instruction"),
+        ]}
+        write_immunefi_reports(report, tmp_path)
+        index = (tmp_path / "immunefi" / "README.md").read_text()
+        assert "1 ready to submit" in index
+        assert "needs argument" in index
+        assert "What must be argued before sending" in index

@@ -35,8 +35,8 @@ complete tool/artifact set, subagent team, and gotchas:
 [p10 Monitoring](phases/p10-monitoring.md).
 
 The framework makes **no LLM API calls** — the agent (you) is the reasoning layer that
-sequences the tools and interprets the artifacts. The surface is large: **219 MCP tools**
-and **218 core CLI subcommands** (371 with the 11 non-EVM packs), including **66
+sequences the tools and interprets the artifacts. The surface is large: **220 MCP tools**
+and **219 core CLI subcommands** (371 with the 11 non-EVM packs), including **66
 source-level `*_scan` detectors**. Don't enumerate it — pick by phase.
 
 ## Reading conventions
