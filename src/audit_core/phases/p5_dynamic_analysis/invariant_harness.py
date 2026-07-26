@@ -252,9 +252,73 @@ def _nested_types(source_text: str, target_contract: str) -> frozenset[str]:
     return frozenset(names)
 
 
+_IMPORT_SYMBOLS_RE = re.compile(r"\bimport\s*\{([^}]*)\}")
+
+
+def _importable_names(source_text: str) -> frozenset[str]:
+    """Symbols an ``import {A, B} from "..."`` makes referenceable bare.
+
+    A test file that globally imports the target's file also sees these (a
+    global import re-exports the file's global scope), so they must NOT be
+    qualified with the target contract name.
+    """
+    names: set[str] = set()
+    for m in _IMPORT_SYMBOLS_RE.finditer(source_text or ""):
+        for part in m.group(1).split(","):
+            part = part.strip()
+            if part:
+                names.add(part.split()[-1])  # handles `A as B`
+    return frozenset(names)
+
+
+def _inherited_types(
+    source_text: str, target_contract: str, param_types: frozenset[str],
+) -> frozenset[str]:
+    """Param types that must be written ``Target.Type`` from outside.
+
+    ``_nested_types`` only sees declarations inside the target's OWN body, so a
+    struct declared in an inherited interface **in another file** was emitted
+    bare. ``Caliber is … ICaliber`` writes ``Instruction[] calldata`` in its own
+    signatures (in scope via inheritance), and the generator copied that token
+    verbatim into the handler, where it is undeclared — ``Identifier not found``
+    killed the whole generated suite.
+
+    A type the target names in a signature but that is neither declared at file
+    level here nor explicitly imported must come from the contract's own body or
+    a base, and both are reachable as ``Target.Type``.
+    """
+    if not source_text or not target_contract:
+        return frozenset()
+    importable = _importable_names(source_text)
+    # Every struct/enum/UDVT declared anywhere in this file. A file-level one is
+    # reachable through the global import; a body-nested one is already handled
+    # by `_nested_types`, and appears here too — harmless, since both routes
+    # qualify it the same way.
+    declared_here = {
+        m.group(1)
+        for rx in (_STRUCT_RE, _ENUM_RE, _UDVT_RE)
+        for m in rx.finditer(source_text)
+    }
+    return frozenset(
+        t for t in param_types
+        if t and t[:1].isupper()
+        and t not in importable
+        and t not in declared_here
+        and "." not in t  # already qualified, e.g. ISwapModule.SwapOrder
+    )
+
+
 def _qualify(t: str, target_contract: str, nested: frozenset[str]) -> str:
-    """Qualify a contract-nested user type as ``Target.Type``. (#2257)"""
-    return f"{target_contract}.{t}" if t in nested else t
+    """Qualify a contract-nested user type as ``Target.Type``. (#2257)
+
+    Array suffixes are carried through: ``Instruction[]`` must become
+    ``Target.Instruction[]``, not be left bare because the ``[]``-suffixed token
+    is absent from *nested*.
+    """
+    base, suffix = t, ""
+    while base.endswith("[]"):
+        base, suffix = base[:-2], suffix + "[]"
+    return (f"{target_contract}.{base}{suffix}") if base in nested else t
 
 
 def _exposes_getter(source_text: str, target_contract: str, name: str) -> bool:
@@ -517,12 +581,21 @@ def generate_handler(
         "    }",
     ]
     handler_names = _unique_handler_names(state_changing)
+    # Types the handler must write as `Target.T`: those declared inside the
+    # target's own body (#2257) plus those it inherits from a base declared in
+    # another file — both are out of scope for a bare reference from the test.
+    param_types = frozenset(
+        t.removesuffix("[]").removesuffix("[]")
+        for ep in state_changing for t in getattr(ep, "param_types", ()) or ()
+    )
+    nested = _nested_types(source_text, target_contract) | _inherited_types(
+        source_text, target_contract, param_types)
     for ep, hname in zip(state_changing, handler_names, strict=True):
         lines.append("")
         lines += _handler_function(
             ep, hname,
             target_contract=target_contract,
-            nested=_nested_types(source_text, target_contract),
+            nested=nested,
             converter=_share_converter(source_text, target_contract),
         )
     lines.append("}")
@@ -867,7 +940,28 @@ def parse_invariant_failures(text: str) -> list[dict]:
     return out
 
 
+#: The placeholder this module itself emits for an invariant it could not encode
+#: (``revert("invariant_<id> not implemented …")``). The revert is deliberate —
+#: an empty body would pass vacuously and be counted as a *tested* invariant —
+#: but it is NOT a property violation.
+_UNIMPLEMENTED_RE = re.compile(r"not implemented", re.IGNORECASE)
+
+
+def _is_unimplemented(failure: dict) -> bool:
+    """True when a parsed failure is our own unencoded-invariant placeholder."""
+    return bool(_UNIMPLEMENTED_RE.search(failure.get("reason") or ""))
+
+
 def _to_violations(failures: list[dict]) -> list[dict]:
+    """Real property breaks only.
+
+    Every parsed failure used to become a high-severity violation, so a suite of
+    `revert("… not implemented")` stubs — which is what gen_invariants emits for
+    any invariant it cannot encode — reported one fabricated High per stub. On a
+    real target that was 17 "violations" against a true count of 0, each of which
+    would have been triaged and could have reached a report. A stub is an
+    UNENCODED invariant, not a broken one.
+    """
     return [
         {
             "property": f["name"],
@@ -878,6 +972,21 @@ def _to_violations(failures: list[dict]) -> list[dict]:
             "findingId": "",
         }
         for f in failures
+        if not _is_unimplemented(f)
+    ]
+
+
+def _to_unimplemented_runs(failures: list[dict]) -> list[dict]:
+    """Stub failures, recorded as undecided runs so they stay visibly untested."""
+    return [
+        {
+            "method": _METHOD, "tool": "forge", "target": "Invariants",
+            "property": f["name"], "result": "unimplemented",
+            "counterexample": "", "duration": "", "coverage": "",
+            "notes": "invariant stub not encoded — not a violation",
+        }
+        for f in failures
+        if _is_unimplemented(f)
     ]
 
 
@@ -930,13 +1039,17 @@ def run_invariants(
             "not a clean result")
         return result
     result["ran"] = True
-    result["ok"] = proc.returncode == 0 and not failures
-    result["violations"] = _to_violations(failures)
+    violations = _to_violations(failures)
+    # `ok` keys on REAL violations: a suite whose only failures are unencoded
+    # stubs has not broken any property, so it must not be reported as a failed
+    # campaign either.
+    result["ok"] = proc.returncode == 0 and not violations
+    result["violations"] = violations
     result["testRuns"] = [{
         "method": _METHOD, "tool": "forge", "target": "Invariants",
         "property": "", "result": "pass" if result["ok"] else "fail",
         "counterexample": "", "duration": "", "coverage": "", "notes": "",
-    }]
+    }] + _to_unimplemented_runs(failures)
     return result
 
 

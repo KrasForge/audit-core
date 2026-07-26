@@ -663,3 +663,95 @@ def test_generate_from_repo_end_to_end(tmp_path):
     handler = (tmp_path / "test" / "audit-core" / "Handler.sol").read_text()
     # deposit is driven exactly once (interface duplicate deduped).
     assert handler.count("function h_deposit(") == 1
+
+
+# ── struct qualification + phantom-violation filtering ─────────────────────
+
+from audit_core.phases.p5_dynamic_analysis.invariant_harness import (  # noqa: E402
+    _inherited_types,
+    _importable_names,
+    _qualify,
+    _to_unimplemented_runs,
+    _to_violations,
+)
+
+_INHERITED_STRUCT_SRC = '''\
+// SPDX-License-Identifier: MIT
+pragma solidity 0.8.28;
+
+import {ICaliber} from "../interfaces/ICaliber.sol";
+import {ISwapModule} from "../interfaces/ISwapModule.sol";
+
+contract Caliber is ICaliber {
+    function accountForPositionBatch(Instruction[] calldata i, uint256[] calldata g) external {}
+}
+'''
+
+
+class TestQualifyArraySuffix:
+    """`Instruction[]` must become `Target.Instruction[]`; the []-suffixed token
+    is absent from `nested`, so the suffix has to be carried through."""
+
+    def test_array_of_nested_type_is_qualified(self):
+        assert _qualify("Instruction[]", "Caliber", frozenset({"Instruction"})) \
+            == "Caliber.Instruction[]"
+
+    def test_nested_arrays(self):
+        assert _qualify("Instruction[][]", "Caliber", frozenset({"Instruction"})) \
+            == "Caliber.Instruction[][]"
+
+    def test_scalar_still_qualified(self):
+        assert _qualify("Instruction", "Caliber", frozenset({"Instruction"})) \
+            == "Caliber.Instruction"
+
+    def test_unknown_type_untouched(self):
+        assert _qualify("uint256[]", "Caliber", frozenset({"Instruction"})) == "uint256[]"
+
+
+class TestInheritedTypesFromAnotherFile:
+    """A struct declared in an inherited interface in ANOTHER file was emitted
+    bare and failed to compile with `Identifier not found`."""
+
+    def test_inherited_struct_is_qualified(self):
+        out = _inherited_types(_INHERITED_STRUCT_SRC, "Caliber", frozenset({"Instruction"}))
+        assert "Instruction" in out
+
+    def test_explicitly_imported_symbol_is_not_qualified(self):
+        out = _inherited_types(_INHERITED_STRUCT_SRC, "Caliber", frozenset({"ICaliber"}))
+        assert "ICaliber" not in out
+
+    def test_already_qualified_type_is_left_alone(self):
+        out = _inherited_types(
+            _INHERITED_STRUCT_SRC, "Caliber", frozenset({"ISwapModule.SwapOrder"}))
+        assert out == frozenset()
+
+    def test_importable_names_parses_aliases(self):
+        assert "Bar" in _importable_names('import {Foo as Bar} from "./X.sol";')
+
+
+class TestUnimplementedStubsAreNotViolations:
+    """Every parsed forge failure became a high-severity violation, so a suite of
+    `revert("... not implemented")` stubs reported one fabricated High per stub —
+    17 against a true count of 0 on a real target."""
+
+    FAILURES = [
+        {"name": "invariant_acc_custody",
+         "reason": "invariant acc-custody not implemented - encode the expression above"},
+        {"name": "invariant_real", "reason": "assertion failed: 1 != 2"},
+    ]
+
+    def test_stub_is_excluded_from_violations(self):
+        assert [v["property"] for v in _to_violations(self.FAILURES)] == ["invariant_real"]
+
+    def test_real_failure_still_reported_high(self):
+        v = _to_violations(self.FAILURES)[0]
+        assert v["severity"] == "high" and v["tool"] == "forge"
+
+    def test_stub_recorded_as_undecided_run(self):
+        runs = _to_unimplemented_runs(self.FAILURES)
+        assert [r["property"] for r in runs] == ["invariant_acc_custody"]
+        assert runs[0]["result"] == "unimplemented"
+
+    def test_all_stubs_yields_no_violations(self):
+        only_stubs = [self.FAILURES[0]]
+        assert _to_violations(only_stubs) == []
