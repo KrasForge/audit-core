@@ -59,7 +59,20 @@ _INCONCLUSIVE = "inconclusive"
 #: the "tested" set — so a property the fuzzer never decided was deleted from
 #: untested-invariants.json and the report showed 0 untested invariants when
 #: several were never checked. (#2240)
-_UNDECIDED_RESULTS = frozenset({_INCONCLUSIVE, "timeout", "error"})
+#: Result recorded for a generated invariant stub that reverts with the
+#: generator's own "not implemented" placeholder.
+_UNIMPLEMENTED = "unimplemented"
+#: The placeholder `gen_invariants` emits for an invariant it could not encode
+#: (`revert("invariant_<id> not implemented")`). It reverts deliberately — an
+#: empty body would pass vacuously and be counted as a *tested* invariant — but
+#: the revert is not a property violation, and counting it as one reported
+#: 17 fabricated "violations" for a target whose real violation count was 0.
+#: Classified undecided instead, so the invariant correctly stays listed in
+#: untested-invariants.json rather than being reported as a broken property.
+_UNIMPLEMENTED_RE = re.compile(
+    r"invariant_\S*\s+not implemented|not implemented -", re.IGNORECASE)
+_UNDECIDED_RESULTS = frozenset(
+    {_INCONCLUSIVE, "timeout", "error", _UNIMPLEMENTED})
 
 #: audit-core's own artefact basenames. Matched EXACTLY (plus the ``-summary``
 #: style suffixes below), never as a substring: a substring match dropped every
@@ -183,6 +196,13 @@ def parse_forge_test_results(raw: str) -> list[SuiteRun]:
                 counterexample = (
                     json.dumps(ce) if isinstance(ce, (dict, list)) else str(ce)
                 )
+
+            # A generated stub that reverts "not implemented" is an unencoded
+            # invariant, not a broken one. Demote it out of `fail` so it is
+            # neither counted as a violation nor treated as tested.
+            if result_str == "fail" and _UNIMPLEMENTED_RE.search(
+                    f"{t.get('reason') or ''} {counterexample}"):
+                result_str = _UNIMPLEMENTED
 
             runs.append(SuiteRun(
                 method=method,

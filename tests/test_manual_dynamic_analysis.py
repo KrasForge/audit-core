@@ -1654,3 +1654,46 @@ class TestUntestedInvariantDescriptionKey2411:
         untested = {"invariants": [{"description": ""}, {"description": "x"}]}
         result = update_untested_invariants(untested, {"  "}, [])
         assert len(result["invariants"]) == 2
+
+
+# ── generated invariant stubs are not property violations ──────────────────
+
+class TestUnimplementedStubClassification:
+    """`gen_invariants` emits `revert("invariant_<id> not implemented")` for any
+    invariant it cannot encode. The revert is deliberate (an empty body would
+    pass vacuously and be counted as *tested*), but it is not a property break —
+    counting it as one produced fabricated high-severity violations."""
+
+    @staticmethod
+    def _raw(reason: str, status: str = "Failure") -> str:
+        return json.dumps({"test/A.t.sol:Inv": {"test_results": {
+            "invariant_x()": {
+                "status": status, "reason": reason,
+                "duration": {"secs": 0, "nanos": 1},
+            }}}})
+
+    def test_stub_revert_is_demoted_from_fail(self):
+        runs = parse_forge_test_results(
+            self._raw("invariant_econ_fee_bound not implemented"))
+        assert runs[0].result == "unimplemented"
+
+    def test_dash_suffixed_placeholder_also_matched(self):
+        runs = parse_forge_test_results(
+            self._raw("invariant acc-custody not implemented - encode the expression above"))
+        assert runs[0].result == "unimplemented"
+
+    def test_real_assertion_failure_still_fails(self):
+        runs = parse_forge_test_results(self._raw("assertion failed: 1 != 2"))
+        assert runs[0].result == "fail"
+
+    def test_pass_unaffected(self):
+        runs = parse_forge_test_results(self._raw("", status="Success"))
+        assert runs[0].result == "pass"
+
+    def test_unimplemented_counts_as_undecided(self):
+        """So the invariant stays listed in untested-invariants.json rather than
+        being dropped as if it had been verified."""
+        from audit_core.phases.p5_dynamic_analysis.manual_dynamic_analysis import (
+            _UNDECIDED_RESULTS,
+        )
+        assert "unimplemented" in _UNDECIDED_RESULTS

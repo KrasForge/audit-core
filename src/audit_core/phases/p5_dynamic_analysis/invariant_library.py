@@ -24,24 +24,44 @@ from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
 )
 
 
-def _has(source: str, name: str) -> bool:
-    """True when an identifier appears in the source (a protocol-type *marker*).
-
-    Loose textual match — used only to *classify* a target (an inherited base
-    like ``ERC4626``, an interface name, or a family keyword), never to decide
-    whether ``target.name()`` is callable. Use :func:`_has_getter` for that.
-    """
-    return re.search(rf"\b{re.escape(name)}\b", source) is not None
-
-
 _LINE_COMMENT_RE = re.compile(r"//[^\n]*")
 _BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
+_STRING_LITERAL_RE = re.compile(r"""(?:"[^"\n]*"|'[^'\n]*')""")
 
 
 def _strip_comments(source: str) -> str:
     """Drop ``//`` and ``/* */`` comments so a name mentioned only in prose (a
     NatSpec ``@return totalDebt`` line) is never mistaken for a real getter."""
     return _LINE_COMMENT_RE.sub("", _BLOCK_COMMENT_RE.sub(" ", source))
+
+
+def _strip_noncode(source: str) -> str:
+    """Comments *and* string literals removed — the text a classifier may read.
+
+    Import paths are string literals, and a path segment is word-bounded by its
+    slashes, so ``import {SafeERC20} from
+    "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";`` made
+    ``\\bERC20\\b`` match and classified a contract that merely *uses* SafeERC20
+    as being an ERC-20 itself. Combined with the inheritance escape hatch below
+    that emitted ``target.balanceOf(...)`` against a contract with no such
+    getter, and ``forge build`` failed, taking the whole generated suite with
+    it — the same failure mode #2315 fixed for comments, reached through
+    strings instead.
+    """
+    return _STRING_LITERAL_RE.sub(" ", _strip_comments(source))
+
+
+def _has(source: str, name: str) -> bool:
+    """True when an identifier appears in the source (a protocol-type *marker*).
+
+    Loose textual match — used only to *classify* a target (an inherited base
+    like ``ERC4626``, an interface name, or a family keyword), never to decide
+    whether ``target.name()`` is callable. Use :func:`_has_getter` for that.
+
+    Comments and string literals are stripped first: a marker must appear in
+    real code to classify the target.
+    """
+    return re.search(rf"\b{re.escape(name)}\b", _strip_noncode(source)) is not None
 
 
 def _has_getter(source: str, name: str) -> bool:
@@ -232,30 +252,57 @@ def _has_payable_entry(source: str) -> bool:
 _INHERITS_RE = re.compile(r"\bcontract\s+\w+\s+is\s+[^{]+\{")
 
 
-def _may_inherit_getters(source: str) -> bool:
-    """True when the primary contract has a base list. (#2315)
+# Bases that plausibly supply token getters (balanceOf/totalSupply/…). Matched
+# against each base NAME, so `ERC20Upgradeable`, `ERC4626`, `MyVaultToken` and
+# `SharesBase` all qualify.
+_TOKEN_BASE_RE = re.compile(
+    r"(ERC20|ERC4626|ERC777|ERC1363|Token|Vault|Share|Pool|LP)", re.IGNORECASE)
+# …and bases that contain a token-ish substring but supply no getters at all.
+# `ERC721Holder`/`ERC1155Receiver` only implement callback hooks.
+_NON_TOKEN_BASE_RE = re.compile(r"(Holder|Receiver|Guard|Context|Upgradeable$)")
 
-    ``_is_erc20`` / ``_is_erc4626`` classify on a loose textual ``_has()`` match
-    (which does not strip comments), but the emission site was not re-gated on
-    the getters being callable — so a file whose only occurrence of ``ERC20`` is
-    the comment ``// this vault wraps an ERC20 asset`` got
-    ``erc20_balance_within_supply``, and ``forge build`` failed with
-    ``Member "balanceOf" not found``, taking the whole suite with it.
+
+def _base_list(source: str) -> list[str]:
+    """The primary contract's declared base names, or []."""
+    name = _primary_contract(source, "")
+    if not name:
+        return []
+    header = re.search(rf"\bcontract\s+{re.escape(name)}\b([^{{]*)\{{", source)
+    if not header:
+        return []
+    tail = header.group(1).strip()
+    if not tail.startswith("is"):
+        return []
+    # Strip constructor-style base args, then split on commas.
+    bases = re.sub(r"\([^)]*\)", "", tail[2:])
+    return [b.strip() for b in bases.split(",") if b.strip()]
+
+
+def _may_inherit_getters(source: str) -> bool:
+    """True when a base could plausibly supply the getters. (#2315, refined)
+
+    Originally this returned True for *any* base list, which made the getter
+    check unconditional-pass for every contract that inherits anything at all.
+    A contract like ``contract Caliber is MakinaContext, AccessManagedUpgradeable,
+    ReentrancyGuard, ERC721Holder, ERC1155Holder, ICaliber`` has six bases and
+    not one of them defines ``balanceOf``/``totalSupply`` — yet the ERC-20
+    invariant was emitted and the suite failed to compile.
+
+    Now a base must *look like* it could carry token getters, and bases that are
+    known not to (``ERC721Holder``, ``ERC1155Holder`` — callback hooks only) are
+    excluded even though they contain an ``ERC`` substring.
 
     The loose classifier is load-bearing and must stay: the common inheritance
     shape (``contract MyVault is ERC4626`` with the base in another file, so the
-    body-scoped ``_has_getter`` sees nothing) compiles clean. So the getter check
-    is skipped exactly when a base is present, and applied otherwise.
+    body-scoped ``_has_getter`` sees nothing) still compiles clean, because
+    ``ERC4626`` matches ``_TOKEN_BASE_RE``.
     """
-    body = _contract_body(source, _primary_contract(source, ""))
-    # `_contract_body` returns the body; the base list is on the header, so look
-    # at the whole source for a header whose contract name matches.
-    name = _primary_contract(source, "")
-    if not name:
-        return False
-    header = re.search(rf"\bcontract\s+{re.escape(name)}\b([^{{]*)\{{", source)
-    return bool(header and header.group(1).strip().startswith("is")) or bool(
-        _INHERITS_RE.search(body))
+    for base in _base_list(source):
+        if _NON_TOKEN_BASE_RE.search(base):
+            continue
+        if _TOKEN_BASE_RE.search(base):
+            return True
+    return False
 
 
 def _callable_or_inherited(source: str, *names: str) -> bool:

@@ -496,3 +496,65 @@ def test_router_bound_is_withheld_when_it_cannot_be_falsified():
     # unfalsifiable MEV-family invariant counted as asserted. (#2316)
     assert "router_no_leftover_native" not in _ids(ROUTER_NON_PAYABLE)
     assert "router_no_leftover_native" in _ids(ROUTER)
+
+
+# ── classifier must not fire on import paths / non-token bases ──────────────
+
+_SAFEERC20_USER = '''\
+// SPDX-License-Identifier: MIT
+pragma solidity 0.8.28;
+
+import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import {ERC721Holder} from "@openzeppelin/contracts/token/ERC721/utils/ERC721Holder.sol";
+import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
+
+contract Caliber is ReentrancyGuard, ERC721Holder {
+    function managePosition(uint256 id) external {}
+}
+'''
+
+
+def _inv_ids(source: str) -> list[str]:
+    return [i.id for i in library_invariants(source)]
+
+
+class TestClassifierDoesNotFireOnImportPaths:
+    """An import PATH is a string literal; a path segment is word-bounded by its
+    slashes, so `\\bERC20\\b` matched `token/ERC20/utils/SafeERC20.sol` and a
+    contract that merely uses SafeERC20 was classified as an ERC-20 itself. The
+    emitted `target.balanceOf(...)` then failed to compile, taking the whole
+    generated suite with it."""
+
+    def test_safeerc20_user_is_not_an_erc20(self):
+        assert "erc20_balance_within_supply" not in _inv_ids(_SAFEERC20_USER)
+
+    def test_erc20_in_a_comment_is_not_an_erc20(self):
+        src = ("pragma solidity 0.8.0;\n"
+               "// this vault wraps an ERC20 asset\n"
+               "contract V is ReentrancyGuard { function f() external {} }\n")
+        assert "erc20_balance_within_supply" not in _inv_ids(src)
+
+    def test_holder_bases_alone_do_not_excuse_the_getter_check(self):
+        src = ("pragma solidity 0.8.0;\n"
+               "contract H is ERC721Holder, ERC1155Holder { function f() external {} }\n")
+        assert _inv_ids(src) == []
+
+
+class TestLegitimateTokenClassificationStillWorks:
+    """The loose classifier is load-bearing — these must keep emitting."""
+
+    def test_erc4626_base_in_another_file(self):
+        src = "pragma solidity 0.8.0;\ncontract MyVault is ERC4626 { function f() external {} }\n"
+        out = _inv_ids(src)
+        assert "erc4626_share_solvency" in out
+        assert "erc20_balance_within_supply" in out
+
+    def test_erc20_base_in_another_file(self):
+        src = "pragma solidity 0.8.0;\ncontract Tok is ERC20 { function f() external {} }\n"
+        assert "erc20_balance_within_supply" in _inv_ids(src)
+
+    def test_real_getters_with_no_base(self):
+        src = ("pragma solidity 0.8.0;\ncontract Tok {\n"
+               "  function balanceOf(address) external view returns (uint256) {}\n"
+               "  function totalSupply() external view returns (uint256) {}\n}\n")
+        assert "erc20_balance_within_supply" in _inv_ids(src)
