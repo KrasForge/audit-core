@@ -24,6 +24,28 @@ import re
 # cross-phase utilities are never stranded.
 ALWAYS_ON_GROUPS = frozenset({"core"})
 
+#: Tools that survive every gating, whatever phase group they belong to.
+#:
+#: Phase gating is process-global and physically removes tools from the shared
+#: server, so a ``set_phase`` from ONE agent disarms every other concurrently
+#: connected agent. When that removes a recording sink from a review lane
+#: mid-run, the lane's findings and invariants are lost outright — the work is
+#: done, the tool call fails with ``Unknown tool``, and nothing is persisted.
+#: That happened across all six Phase-4 lanes in a real audit: ~20 proposed
+#: invariants and 15 findings had to be recovered by hand from agent transcripts,
+#: and ``untested-invariants.json`` was never written at all.
+#:
+#: These are pure write sinks — cheap, side-effect-free for the surface an agent
+#: reasons about, and catastrophic to lose. They stay listed in their own phase
+#: group (so the generated phase checklists are unchanged); they are simply never
+#: gated away.
+ALWAYS_ON_TOOLS = frozenset({
+    "add_finding",
+    "add_suspicious_site",
+    "promote_to_exploit_candidate",
+    "add_untested_invariant",
+})
+
 # p3 ``*_scan`` producers are bucketed by vulnerability domain. Ordered: the
 # first matching domain wins, so more specific keys (account-abstraction) are
 # listed before the broad ERC/token ones. Anything unmatched falls to "core".
@@ -87,7 +109,11 @@ def active_tool_names(group_map: dict[str, str], active_groups: set[str]) -> set
     wanted = _normalise(active_groups) | set(ALWAYS_ON_GROUPS)
     keep: set[str] = set()
     for name, grp in group_map.items():
-        if grp in wanted or (grp.startswith("p3-scan:") and "p3-scan" in wanted):
+        if (
+            name in ALWAYS_ON_TOOLS
+            or grp in wanted
+            or (grp.startswith("p3-scan:") and "p3-scan" in wanted)
+        ):
             keep.add(name)
     return keep
 

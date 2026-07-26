@@ -820,3 +820,32 @@ class TestFamilyGapDetection:
         assert s["familyGapSuspected"] is True
         assert s["encodableInvariants"] == 0
         assert s["derivedInvariants"] == 1
+
+
+class TestFamilyGapMinorityThreshold:
+    """``encodable == 0`` let one trivial property mask a near-total gap: a real
+    run derived 7 invariants, encoded 1 (an ERC20 balance<=supply
+    near-tautology), emitted 6 reverting stubs — and still reported
+    familyGapSuspected=false / status "generated"."""
+
+    def test_one_of_seven_is_flagged(self, tmp_path):
+        invs = [Invariant("real", "target.total() >= 0", "checkable")] + [
+            Invariant(f"prose_{i}", "", "no expression") for i in range(6)
+        ]
+        m = _write(tmp_path, invs)
+        assert m["familyGapSuspected"] is True
+        assert m["status"] == "degraded"
+        assert "1 of 7" in m["familyGapReason"]
+        assert "almost nothing" in m["familyGapReason"]
+
+    def test_half_encoded_is_not_flagged(self, tmp_path):
+        m = _write(tmp_path, [
+            Invariant("a", "target.total() >= 0", "checkable"),
+            Invariant("b", "", "no expression"),
+        ])
+        assert m["familyGapSuspected"] is False
+
+    def test_none_encoded_still_says_NOTHING(self, tmp_path):
+        m = _write(tmp_path, [Invariant("a", "", "no expression")])
+        assert m["familyGapSuspected"] is True
+        assert "NOTHING" in m["familyGapReason"]

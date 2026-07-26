@@ -206,3 +206,42 @@ class TestTerseMode:
         m = terse_reset
         assert m.set_verbosity("terse") == {"mode": "terse"} and m._terse is True
         assert m.set_verbosity("full") == {"mode": "full"} and m._terse is False
+
+
+class TestRecordingSinksNeverGated:
+    """Gating is process-global and physically removes tools from the shared
+    server, so one agent's ``set_phase`` disarms every other concurrent agent.
+    When that removed a recording sink mid-review, six Phase-4 lanes lost their
+    findings and invariants outright (``Unknown tool: add_finding``) and
+    ``untested-invariants.json`` was never written. Write sinks must survive."""
+
+    _MAP = {
+        "add_finding": "p4",
+        "add_suspicious_site": "p4",
+        "promote_to_exploit_candidate": "p4",
+        "add_untested_invariant": "p4",
+        "surface_scan": "p1",
+        "scan_all": "p3",
+        "list_artifacts": "core",
+    }
+
+    @pytest.mark.parametrize("phase", ["p0", "p1", "p3", "p7", "p8", "p10"])
+    def test_sinks_survive_every_unrelated_phase(self, phase):
+        keep = mp.active_tool_names(self._MAP, {phase})
+        for sink in mp.ALWAYS_ON_TOOLS:
+            assert sink in keep, f"{sink} was gated away by set_phase({phase})"
+
+    def test_gating_still_narrows_non_sink_tools(self):
+        keep = mp.active_tool_names(self._MAP, {"p1"})
+        assert "surface_scan" in keep
+        assert "scan_all" not in keep      # p3 tool stays hidden
+        assert "list_artifacts" in keep    # always-on core group
+
+    def test_sinks_survive_even_when_their_own_phase_is_active(self):
+        keep = mp.active_tool_names(self._MAP, {"p4"})
+        assert {"add_finding", "surface_scan"} & keep == {"add_finding"}
+
+    def test_sinks_keep_their_phase_group_for_the_checklists(self):
+        # They are ungateable, NOT reclassified — the generated p4 checklist
+        # must still list them.
+        assert mp.group_for("add_finding", "Phase 4 — record a confirmed finding") == "p4"

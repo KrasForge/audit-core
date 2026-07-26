@@ -899,8 +899,29 @@ def _setup_wiring(handlers: list[str], deal_eth: str) -> list[str]:
 
 # -- run integration ---------------------------------------------------------
 
-_FAIL_RE = re.compile(
-    r"\[FAIL[.:]?\s*(?:Reason:\s*)?(?P<reason>[^\]]*)\]\s*(?P<name>\w+)\s*\(")
+_FAIL_HEAD_RE = re.compile(r"\[FAIL[.:]?\s*(?:Reason:\s*)?(?P<reason>[^\]]*)\]")
+#: The failing function's name on the SAME line as the bracket — how Foundry
+#: prints a unit test, and how it prints an invariant that failed during
+#: environment *setup*::
+#:
+#:     [FAIL: Reason: solvency] invariant_solvency() (runs: 1, calls: 1, …)
+_NAME_SAME_LINE_RE = re.compile(r"^\s*(?P<name>\w+)\s*\(")
+#: The name AFTER the shrunk counterexample block — how Foundry prints a genuine
+#: stateful-invariant break::
+#:
+#:     [FAIL: INSOLVENT: held < owed: 47419… < 48703…]
+#:             [Sequence] (original: 9, shrunk: 9)
+#:                     sender=0x…28D7 addr=[…]0xF628… calldata=h_stake(uint256,uint256) args=[…]
+#:      invariant_poolCoversStakerPrincipal() (runs: 1, calls: 1, reverts: 1)
+#:
+#: Matching only the same-line form was a silent, severity-inverting bug: setup
+#: failures kept their name and parsed fine, so this module's OWN
+#: ``revert("not implemented")`` stubs were captured — while every real property
+#: violation, whose name sits past a multi-line ``[Sequence]`` block, matched
+#: nothing and was dropped. A suite reporting two broken solvency invariants was
+#: folded into ``test-results.json`` as ``violations: 0``, i.e. the one outcome
+#: the phase exists to detect was the one it could not see.
+_NAME_AFTER_SEQ_RE = re.compile(r"^[ \t]*(?P<name>\w+)\(\)\s*\(runs:", re.MULTILINE)
 _HARNESS_GLOB = "test/audit-core/*"
 # Foundry's canonical stateful-invariant method label (a member of the
 # test-results schema's valid methods). ``forge test`` over the generated
@@ -928,12 +949,27 @@ def _tests_executed(text: str) -> bool:
 
 
 def parse_invariant_failures(text: str) -> list[dict]:
-    """Extract failing invariants / tests from ``forge test`` output."""
+    """Extract failing invariants / tests from ``forge test`` output.
+
+    Handles both shapes Foundry emits (see ``_NAME_SAME_LINE_RE`` /
+    ``_NAME_AFTER_SEQ_RE``): the name on the bracket line, and the name trailing
+    a shrunk ``[Sequence]`` counterexample. A ``[FAIL …]`` whose name cannot be
+    located under either shape is skipped rather than recorded nameless — an
+    unattributable failure cannot be triaged, and a blank ``property`` silently
+    became an unnamed row in ``test-results.json``.
+    """
     seen: set[str] = set()
     out: list[dict] = []
-    for m in _FAIL_RE.finditer(text):
-        name = m.group("name")
-        if name in seen:
+    heads = list(_FAIL_HEAD_RE.finditer(text))
+    for i, m in enumerate(heads):
+        # Search only up to the next [FAIL …] so a nameless failure cannot
+        # steal the following failure's name.
+        stop = heads[i + 1].start() if i + 1 < len(heads) else len(text)
+        rest = text[m.end():stop]
+        same = _NAME_SAME_LINE_RE.match(rest.split("\n", 1)[0])
+        after = None if same else _NAME_AFTER_SEQ_RE.search(rest)
+        name = same.group("name") if same else (after.group("name") if after else "")
+        if not name or name in seen:
             continue
         seen.add(name)
         out.append({"name": name, "reason": m.group("reason").strip()})
@@ -1141,18 +1177,26 @@ def write_harness(
     # every derived property fell through to `revert("not implemented")`.
     # Surface it as a first-class signal rather than leaving the runtime reverts
     # as the only evidence. (#3268)
-    family_gap = derived > 0 and encodable == 0
+    # Flag when the encodable properties are a STRICT MINORITY, not only when
+    # there are none. Requiring encodable == 0 let a single trivial property mask
+    # a near-total gap: a real run derived 7 invariants, encoded 1 (an ERC20
+    # balance<=supply near-tautology), emitted 6 reverting stubs — and still
+    # reported familyGapSuspected=false, status "generated", which downstream
+    # reads as a healthy campaign when the suite decides essentially nothing.
+    # Half encoded is real coverage and stays unflagged; below half is not.
+    family_gap = derived > 0 and encodable * 2 < derived
     return {
         "contract": target_contract,
         "encodableInvariants": encodable,
         "derivedInvariants": derived,
         "familyGapSuspected": family_gap,
         "familyGapReason": (
-            f"0 of {derived} derived invariant(s) could be encoded as a checkable "
-            f"assertion — no protocol-type template in invariant_library matched "
-            f"{target_contract}, so the generated suite asserts NOTHING. An absence "
-            f"of violations from it is unverified, not clean. Add a template family "
-            f"for this target's shape (see #3268), or encode the properties by hand."
+            f"only {encodable} of {derived} derived invariant(s) could be encoded as "
+            f"a checkable assertion — no protocol-type template in invariant_library "
+            f"matched {target_contract}, so the generated suite asserts "
+            f"{'NOTHING' if encodable == 0 else 'almost nothing'}. An absence of "
+            f"violations from it is unverified, not clean. Add a template family for "
+            f"this target's shape (see #3268), or encode the properties by hand."
         ) if family_gap else "",
         # The functions actually driven — mirrors the handler's filter so the
         # manifest doesn't advertise entry points the suite skipped as
