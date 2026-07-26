@@ -5740,9 +5740,13 @@ _EXTERNAL_SERVERS: list[dict] = [
     {
         "name": "solodit",
         "tier": 5,
-        "package": "mcp-solodit",
-        "install": "npx -y mcp-solodit",
-        "envVars": [],
+        # `mcp-solodit` has never existed on npm — `npx -y mcp-solodit` 404s. The
+        # real package is @marchev/claudit, and it refuses to start without
+        # SOLODIT_API_KEY, so the empty envVars list also reported this server as
+        # ready-to-use on a machine that could never start it.
+        "package": "@marchev/claudit",
+        "install": "npx -y @marchev/claudit",
+        "envVars": ["SOLODIT_API_KEY"],
         "phases": ["1.6.1 previous-audits", "3.2.2 cross-referencing", "7.3 severity-calibration"],
         "feeds": ["recon.json", "threat-model.json", "triage.json", "severity-calibration.json"],
         "description": "Solodit: search past audit findings by protocol, category, ERC, severity. Pagination + faceted search.",
@@ -5806,8 +5810,17 @@ _EXTERNAL_SERVERS: list[dict] = [
     {
         "name": "dedaub",
         "tier": 5,
-        "package": "mcp-dedaub",
-        "install": "npx -y mcp-dedaub",
+        # No `mcp-dedaub` package exists on npm or PyPI — `npx -y mcp-dedaub`
+        # 404s — so this entry advertised a server that could never be installed.
+        # There is no verified replacement: Dedaub is a REST service, but its
+        # endpoint set is not published anywhere this registry can cite, so it is
+        # deliberately *not* marked `routing: "fetch"` — that would require
+        # `fetchEndpoints`, and guessing those URLs is how this entry went wrong
+        # in the first place. Left as a documented, routeless capability: the key
+        # is real and the host is live, so a user who has Dedaub's endpoint list
+        # can add `routing: "fetch"` + `fetchEndpoints` here.
+        "package": None,
+        "install": None,
         "envVars": ["DEDAUB_API_KEY"],
         "phases": ["1.3.1 metadata", "1.3.4 structural", "1.3.5 similarity", "4.3 authorization"],
         "feeds": ["fingerprint.json", "attack-surface.json"],
