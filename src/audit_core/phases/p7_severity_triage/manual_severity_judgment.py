@@ -637,6 +637,81 @@ _PLATFORM_LABEL_MAP: dict[str, dict[str, str]] = {
 }
 
 
+#: Per-platform ceiling for a finding whose attacker must already hold a
+#: designated role. Both rulebooks state this explicitly:
+#:
+#:   Code4rena — "All roles assigned by the system are expected to be
+#:   trustworthy... Any execution scenario involving privileged functions that
+#:   can result in a vulnerability if the function is used with reasonable
+#:   assumptions may be classified UP TO A MEDIUM severity level."
+#:
+#:   Sherlock — "Admin/restricted functions are generally assumed to be used
+#:   correctly... Issues that cause loss of funds or state corruption but
+#:   require ... restricted roles are classified as MEDIUM."
+#:
+#: Only platforms with a rule we can cite appear here. Cantina, Immunefi and
+#: private engagements are deliberately ABSENT rather than guessed at: inventing
+#: a ceiling would silently rewrite grades against a rubric that may not say
+#: that. Override per engagement with ``params["trustedRoleCeiling"]``.
+_TRUSTED_ROLE_CEILING: dict[str, str] = {
+    "code4rena": "medium",
+    "codehawks": "medium",
+    "sherlock": "medium",
+}
+
+#: Access levels meaning the attacker must already hold a role the system grants.
+_PRIVILEGED_ACCESS = frozenset({"privileged", "restricted", "trusted"})
+
+def apply_trusted_role_ceiling(
+    triaged: list[TriagedFinding], platform: str, *, params: dict | None = None,
+) -> list[str]:
+    """Clamp role-gated findings to the platform's trusted-role ceiling.
+
+    The rubric layer previously only REMAPPED labels (Critical->High for C4) and
+    applied Sherlock's loss floor. It had no notion of *who the attacker has to
+    be*, so a finding reachable only by an operator or a restricted agent could
+    be reported High on a platform whose rulebook caps exactly that scenario at
+    Medium. Internal impact x likelihood is the right way to grade the defect;
+    it is not the right way to grade the *submission*.
+
+    Mutates ``severity`` in place and returns the ids it clamped. The pre-clamp
+    grade and the reason are appended to ``platformNotes``, so the auditor's own
+    judgement stays visible and the downgrade is auditable rather than silent.
+    """
+    ceilings = dict(_TRUSTED_ROLE_CEILING)
+    override = (params or {}).get("trustedRoleCeiling")
+    if isinstance(override, dict):
+        ceilings.update({str(k).lower(): str(v).lower() for k, v in override.items()})
+    ceiling = ceilings.get((platform or "").lower())
+    if not ceiling:
+        return []
+
+    # Use the canonical ladder rank; an off-ladder label (`qa`, `invalid`) has
+    # no rank and is never clamped — it is already below the reporting bar.
+    limit = _ladder_rank(ceiling)
+    if limit is None:
+        return []
+    clamped: list[str] = []
+    for f in triaged:
+        access = str(getattr(f, "access", "") or "").lower()
+        if access not in _PRIVILEGED_ACCESS:
+            continue
+        rank = _ladder_rank(str(getattr(f, "severity", "") or ""))
+        if rank is None or rank <= limit:
+            continue
+        current = _norm_sev(getattr(f, "severity", ""))
+        f.severity = ceiling
+        clamped.append(getattr(f, "id", ""))
+        note = (
+            f"[trusted-role ceiling] graded {current} internally, reported "
+            f"{ceiling}: the attack requires a designated role ({access}), and "
+            f"the {platform} rubric caps such scenarios at {ceiling}."
+        )
+        existing = str(getattr(f, "platformNotes", "") or "")
+        f.platformNotes = f"{existing} {note}".strip()
+    return clamped
+
+
 def apply_platform_overrides(
     triaged: list[TriagedFinding],
     severity_prep: dict,
@@ -688,6 +763,7 @@ def apply_platform_overrides(
 
     overridden = 0
     floored = 0
+    clamped = 0
     for tf in triaged:
         prep = prep_map.get(tf.id, {})
         rubric = prep.get("platformRubric") or {}
@@ -736,11 +812,25 @@ def apply_platform_overrides(
                 notes.append(floor_note)
                 floored += 1
 
+        # Trusted-role ceiling, applied LAST for this finding so it clamps the
+        # final platform grade. Uses the same eff_platform / mismatch guard as
+        # the label translation — the platform is resolved per finding from its
+        # own rubric, so this cannot be hoisted out of the loop.
+        if not mismatch:
+            if apply_trusted_role_ceiling([tf], eff_platform, params=params):
+                clamped += 1
+                notes.append(str(tf.platformNotes or "").strip())
+                tf.platformNotes = ""
+
         tf.platformNotes = "; ".join(n for n in notes if n)
 
+    # Trusted-role ceiling, applied LAST so it clamps the final platform grade
+    # rather than an intermediate one. Internal impact x likelihood grades the
+    # defect; the rubric decides what the SUBMISSION may claim.
     _log(
         f"platform overrides: {overridden} findings re-graded to platform label; "
-        f"{floored} Sherlock findings adjusted by loss floor"
+        f"{floored} Sherlock findings adjusted by loss floor; "
+        f"{clamped} clamped to the trusted-role ceiling"
     )
 
 

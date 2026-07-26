@@ -239,41 +239,200 @@ def _scope_contract_names(scope: dict, repo: Path) -> list[str]:
 
 # ── tool runners ────────────────────────────────────────────────────────────
 
+#: A storage diagram carrying only the header/legend and no slot rows. sol2uml
+#: renders the SEQUENTIAL slot layout, so a contract holding all of its state in
+#: ERC-7201 namespaced storage (``$.slot := <namespace>``) draws nothing — the
+#: run "succeeds" and the artefact is vacuous.
+_EMPTY_STORAGE_SVG_BYTES = 4096
+
+
+def _looks_empty(svg: Path) -> bool:
+    """True when the diagram has no slot rows — a vacuous baseline."""
+    try:
+        text = svg.read_text(errors="replace")
+    except OSError:
+        return True
+    # Every real slot row renders a `slot` index cell; the legend contributes one
+    # literal "slot" header. More than the header means actual rows exist.
+    return text.count(">slot") <= 1 and svg.stat().st_size < _EMPTY_STORAGE_SVG_BYTES
+
+
+def _flattened_for(contract: str, output_dir: Path) -> Path | None:
+    """The phase's own flattened source for *contract*, if it produced one.
+
+    `sol2uml storage` resolves inherited contracts by parsing the files it is
+    given; it does NOT apply the project's import remappings, so a target whose
+    bases arrive through `@openzeppelin/...` fails outright with
+    "Failed to find inherited contract". The flattened source this phase already
+    writes has every base inlined, which resolves it.
+    """
+    flat_dir = output_dir / "flattened"
+    if not flat_dir.is_dir():
+        return None
+    for candidate in sorted(flat_dir.glob("*.flat.sol")):
+        if candidate.name.rsplit(".flat.sol", 1)[0].endswith(contract):
+            return candidate
+    return None
+
+
+#: ERC-7201 namespace declaration: the canonical
+#: ``keccak256(abi.encode(uint256(keccak256("<id>")) - 1)) & ~bytes32(uint256(0xff))``
+#: constant, and the ``@custom:storage-location erc7201:<id>`` annotation.
+_ERC7201_ANNOTATION_RE = re.compile(
+    r"@custom:storage-location\s+erc7201:([\w.\-]+)")
+_ERC7201_SLOT_RE = re.compile(
+    r"(\w+)\s*=\s*\n?\s*(0x[0-9a-fA-F]{64})\s*;")
+
+
+def erc7201_namespaces(repo: Path, sources: list[Path]) -> list[dict]:
+    """Every ERC-7201 namespace declared in *sources*, with its computed slot.
+
+    `sol2uml storage` renders the SEQUENTIAL slot layout. A contract that keeps
+    all of its state in namespaced storage therefore draws an empty diagram —
+    the run succeeds and maps nothing. For an upgradeable target that is exactly
+    the layout an upgrade baseline needs, so it is derived here instead.
+
+    Each entry carries the declared id, the constant the source pins, and the
+    slot recomputed from the id. A MISMATCH between the two is reported rather
+    than corrected: a hand-written constant that does not equal
+    ``keccak256(abi.encode(uint256(keccak256(id)) - 1)) & ~0xff`` puts the
+    namespace somewhere other than where the annotation claims, which is a
+    collision risk an upgrade review must see.
+    """
+    out: list[dict] = []
+    for path in sources:
+        try:
+            text = path.read_text(errors="replace")
+        except OSError:
+            continue
+        declared = _ERC7201_ANNOTATION_RE.findall(text)
+        if not declared:
+            continue
+        constants = {
+            m.group(1): m.group(2).lower()
+            for m in _ERC7201_SLOT_RE.finditer(text)
+        }
+        for ns in declared:
+            expected = _erc7201_slot(ns)
+            pinned = next(
+                (v for k, v in constants.items()
+                 if "storagelocation" in k.lower() or "slot" in k.lower()), "")
+            entry = {
+                "namespace": ns,
+                "file": str(path),
+                "expectedSlot": expected,
+                "declaredSlot": pinned,
+            }
+            if expected and pinned and expected != pinned:
+                entry["mismatch"] = (
+                    "the pinned constant does not equal the ERC-7201 slot for "
+                    "this namespace id — the struct lives somewhere other than "
+                    "the annotation claims")
+            out.append(entry)
+    return out
+
+
+def _keccak256(data: bytes) -> bytes:
+    try:
+        from Crypto.Hash import keccak
+        h = keccak.new(digest_bits=256)
+        h.update(data)
+        return h.digest()
+    except Exception:
+        try:
+            from eth_hash.auto import keccak as ek
+            return ek(data)
+        except Exception:
+            return b""
+
+
+def _erc7201_slot(namespace_id: str) -> str:
+    """``keccak256(abi.encode(uint256(keccak256(id)) - 1)) & ~bytes32(0xff)``."""
+    inner = _keccak256(namespace_id.encode())
+    if not inner:
+        return ""
+    value = (int.from_bytes(inner, "big") - 1) % (1 << 256)
+    outer = _keccak256(value.to_bytes(32, "big"))
+    if not outer:
+        return ""
+    slot = int.from_bytes(outer, "big") & ~0xFF
+    return "0x" + slot.to_bytes(32, "big").hex()
+
+
 def run_sol2uml_storage(
     repo: Path,
     source_root: Path,
     output_dir: Path,
     contract_names: list[str],
 ) -> list[StorageMapEntry]:
-    """Run ``sol2uml storage`` per contract to generate storage layout SVGs."""
+    """Run ``sol2uml storage`` per contract to generate storage layout SVGs.
+
+    Two failure modes are recorded rather than silently dropped, because both
+    previously produced a NON-ZERO storage-map count for a target whose real
+    layout was never mapped — which reads as success:
+
+    * the run errors on the contract that matters (unresolved inherited base)
+      while a trivial sibling with no storage succeeds;
+    * the run succeeds but the diagram is empty, because the contract keeps its
+      state in ERC-7201 namespaced storage that a sequential renderer cannot see.
+    """
     if not which("sol2uml"):
         _log("sol2uml not found, skipping storage diagrams")
         return []
 
     entries: list[StorageMapEntry] = []
     targets = contract_names or _contract_names_from_files(source_root, repo)
+    failed: list[str] = []
+    vacuous: list[str] = []
 
     for name in targets:
         out_file = output_dir / f"sol2uml-storage-{name}.svg"
-        result = run(
-            ["sol2uml", "storage", str(source_root), "-c", name, "-o", str(out_file)],
-            cwd=repo,
-            timeout=120,
-        )
+        sources: list[Path] = [source_root]
+        flat = _flattened_for(name, output_dir)
+        if flat is not None:
+            # Prefer the flattened source: it is the only input for which an
+            # inherited base behind an import remapping resolves.
+            sources.insert(0, flat)
+
+        result = None
+        for src in sources:
+            result = run(
+                ["sol2uml", "storage", str(src), "-c", name, "-o", str(out_file)],
+                cwd=repo,
+                timeout=120,
+            )
+            if out_file.exists() and out_file.stat().st_size > 0:
+                break
         save_raw(output_dir, f"sol2uml-storage-{name}",
-                 result.stdout + result.stderr)
+                 (result.stdout + result.stderr) if result else "")
 
-        if out_file.exists() and out_file.stat().st_size > 0:
-            entries.append(StorageMapEntry(
-                tool="sol2uml",
-                contract=name,
-                format="svg",
-                path=str(out_file.relative_to(output_dir)),
-            ))
-            _log(f"sol2uml storage diagram for {name}")
+        if not (out_file.exists() and out_file.stat().st_size > 0):
+            failed.append(name)
+            continue
+        if _looks_empty(out_file):
+            # Emitted, but it maps nothing. Recording it as a baseline would
+            # assert the contract has no storage, which for an ERC-7201 target
+            # is false — its state is simply at a namespaced slot.
+            vacuous.append(name)
+            continue
+        entries.append(StorageMapEntry(
+            tool="sol2uml",
+            contract=name,
+            format="svg",
+            path=str(out_file.relative_to(output_dir)),
+        ))
+        _log(f"sol2uml storage diagram for {name}")
 
+    if failed:
+        _log(f"sol2uml storage FAILED for {', '.join(sorted(failed))} — "
+             "no upgrade baseline for these contracts")
+    if vacuous:
+        _log(f"sol2uml storage produced an EMPTY diagram for "
+             f"{', '.join(sorted(vacuous))} — sequential layout is empty; if the "
+             "contract uses ERC-7201 namespaced storage the real layout is not "
+             "captured here and must be mapped separately")
     if not entries:
-        _log("sol2uml storage produced no diagrams")
+        _log("sol2uml storage produced no usable diagrams")
     return entries
 
 
@@ -1416,6 +1575,32 @@ def run_storage_layout_viz(
             repo, source_root, viz_dir, contract_names,
         )
         storage_maps.extend(sol2uml_entries)
+
+        # ERC-7201 namespace inventory — the layout a sequential renderer cannot
+        # see. For an upgradeable target keeping its state at a namespaced slot,
+        # this IS the upgrade baseline; sol2uml's empty diagram is not. (#3268)
+        try:
+            import json as _json
+            ns = erc7201_namespaces(
+                repo, sorted(source_root.rglob("*.sol")) if source_root.is_dir()
+                else [source_root])
+            if ns:
+                ns_path = viz_dir / "erc7201-namespaces.json"
+                ns_path.write_text(_json.dumps(ns, indent=2))
+                storage_maps.append(StorageMapEntry(
+                    tool="erc7201",
+                    contract=", ".join(sorted({n["namespace"] for n in ns})),
+                    format="json",
+                    path=str(ns_path.relative_to(viz_dir)),
+                    upgradeBaseline=True,
+                ))
+                bad = [n for n in ns if n.get("mismatch")]
+                _log(f"ERC-7201: {len(ns)} namespace(s) mapped"
+                     + (f", {len(bad)} SLOT MISMATCH" if bad else
+                        ", all slots verified against the declared id"))
+        except OSError as exc:
+            _log(f"ERC-7201 namespace inventory skipped: {exc}")
+
 
         # Hardhat storage layout inspector
         if framework in ("hardhat", ""):

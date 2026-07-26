@@ -154,7 +154,11 @@ class TestRunSol2umlStorage:
 
         def side_effect(cmd, cwd, timeout):
             svg = out_dir / "sol2uml-storage-Vault.svg"
-            svg.write_text("<svg>storage</svg>")
+            # A populated diagram: real sol2uml output carries one
+            # `>slot` cell per slot row and is far larger than the
+            # header-only SVG an ERC-7201 contract produces.
+            svg.write_text("<svg>" + "<text>slot</text>" * 20
+                           + "x" * 5000 + "</svg>")
             return _ok("done")
 
         mock_run.side_effect = side_effect
@@ -180,7 +184,8 @@ class TestRunSol2umlStorage:
         def side_effect(cmd, cwd, timeout):
             name = cmd[4]  # -c <name>
             svg = out_dir / f"sol2uml-storage-{name}.svg"
-            svg.write_text("<svg/>")
+            svg.write_text("<svg>" + "<text>slot</text>" * 20
+                           + "x" * 5000 + "</svg>")
             return _ok()
 
         mock_run.side_effect = side_effect
@@ -1545,3 +1550,72 @@ class TestSorobanDurabilityScan:
         assert [k for k, _ in mod._RS_DURABILITY] == [
             "persistent", "temporary", "instance", "extend_ttl",
         ]
+
+
+# ── ERC-7201 namespace inventory + vacuous-diagram suppression (#3268) ─────
+
+from audit_core.phases.p1_fingerprinting.storage_layout_viz import (  # noqa: E402
+    _erc7201_slot,
+    _looks_empty,
+    erc7201_namespaces,
+)
+
+_NS_SRC = '''\
+pragma solidity 0.8.28;
+contract Caliber {
+    /// @custom:storage-location erc7201:makina.storage.Caliber
+    struct CaliberStorage { uint256 a; }
+    bytes32 private constant CaliberStorageLocation =
+        0x32461bf02c7aa4aa351cd04411b6c7b9348073fbccf471c7b347bdaada044b00;
+}
+'''
+
+
+class TestErc7201Slot:
+    def test_matches_the_canonical_formula(self):
+        """keccak256(abi.encode(uint256(keccak256(id)) - 1)) & ~bytes32(0xff),
+        checked against a real deployed constant."""
+        assert _erc7201_slot("makina.storage.Caliber") == (
+            "0x32461bf02c7aa4aa351cd04411b6c7b9348073fbccf471c7b347bdaada044b00")
+
+    def test_slot_is_256_byte_aligned(self):
+        assert _erc7201_slot("openzeppelin.storage.Initializable").endswith("00")
+
+
+class TestNamespaceInventory:
+    def test_extracts_namespace_and_verifies_the_pinned_constant(self, tmp_path):
+        f = tmp_path / "Caliber.sol"
+        f.write_text(_NS_SRC)
+        out = erc7201_namespaces(tmp_path, [f])
+        assert len(out) == 1
+        assert out[0]["namespace"] == "makina.storage.Caliber"
+        assert out[0]["expectedSlot"] == out[0]["declaredSlot"]
+        assert "mismatch" not in out[0]
+
+    def test_reports_a_wrong_constant_rather_than_correcting_it(self, tmp_path):
+        """A hand-written constant that is not the ERC-7201 slot puts the struct
+        somewhere other than the annotation claims — a collision risk."""
+        f = tmp_path / "Bad.sol"
+        f.write_text(_NS_SRC.replace("0x32461bf0", "0xdeadbeef"))
+        out = erc7201_namespaces(tmp_path, [f])
+        assert "mismatch" in out[0]
+
+    def test_file_without_a_namespace_yields_nothing(self, tmp_path):
+        f = tmp_path / "Plain.sol"
+        f.write_text("pragma solidity 0.8.0;\ncontract P { uint256 x; }\n")
+        assert erc7201_namespaces(tmp_path, [f]) == []
+
+
+class TestVacuousDiagramSuppression:
+    def test_header_only_svg_is_empty(self, tmp_path):
+        svg = tmp_path / "s.svg"
+        svg.write_text("<svg><text>StorageDiagram</text><text>slot</text></svg>")
+        assert _looks_empty(svg)
+
+    def test_diagram_with_slot_rows_is_not_empty(self, tmp_path):
+        svg = tmp_path / "s.svg"
+        svg.write_text("<svg>" + "<text>slot</text>" * 40 + "x" * 5000 + "</svg>")
+        assert not _looks_empty(svg)
+
+    def test_missing_file_counts_as_empty(self, tmp_path):
+        assert _looks_empty(tmp_path / "nope.svg")

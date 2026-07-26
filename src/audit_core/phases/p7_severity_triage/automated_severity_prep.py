@@ -62,7 +62,13 @@ _CLASSIFICATION_TO_IMPACT: dict[str, tuple[str, str]] = {
 
 _ACCESS_KEYWORDS: list[tuple[list[str], str]] = [
     (["admin", "owner", "governance", "operator", "keeper", "privileged"], "privileged"),
-    (["anyone", "attacker", "user", "permissionless", "untrusted"], "permissionless"),
+    # "attacker" and "user" are NOT evidence of permissionlessness — they are
+    # the generic words for whoever mounts the attack, and p6's `_extract_actor`
+    # DEFAULTS to "attacker". Treating them as permissionless meant every
+    # finding with no identified actor was reported as reachable by anyone,
+    # which is the severity-inflating direction and defeated every rubric that
+    # caps role-gated findings.
+    (["anyone", "permissionless", "untrusted", "unprivileged"], "permissionless"),
 ]
 
 _SCOPE_PROTOCOL_WIDE = frozenset({
@@ -147,7 +153,29 @@ def _infer_access_level(finding: dict) -> str:
     if any(kw in conditions_lower for kw in ("specific", "conditional", "requires")):
         return "conditional"
 
-    return "permissionless"
+    # The attack scenario names the actor far more often than `requiredActor` is
+    # populated — a manually-recorded finding usually has no actor field at all.
+    # Reading it here is what stops a role-gated finding from resolving to
+    # `permissionless` purely because the metadata was thin.
+    prose = " ".join(str(finding.get(k) or "") for k in
+                     ("attackScenario", "description", "rootCause", "impact")).lower()
+    if prose:
+        # A negated claim ("NOT permissionless on this deployment") must not
+        # read as the positive one.
+        for m in re.finditer(r"permissionless|unprivileged", prose):
+            if not re.search(r"\bnot\b|n't|\bnever\b",
+                             prose[max(0, m.start() - 24):m.start()]):
+                return "permissionless"
+        for keywords, level in _ACCESS_KEYWORDS:
+            if level == "privileged" and any(kw in prose for kw in keywords):
+                return "privileged"
+
+    # `permissionless` was the fallback for a finding with NO access signal at
+    # all, which is the severity-INFLATING direction: an unknown actor was
+    # reported as "anyone can do this", and every platform rubric that caps
+    # role-gated findings then failed to fire. Absence of evidence is not
+    # evidence of permissionlessness. (empty != clean)
+    return "unknown"
 
 
 def _infer_scope(classification: str, finding: dict) -> str:
