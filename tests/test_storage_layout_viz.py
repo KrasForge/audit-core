@@ -1555,7 +1555,6 @@ class TestSorobanDurabilityScan:
 # ── ERC-7201 namespace inventory + vacuous-diagram suppression (#3268) ─────
 
 from audit_core.phases.p1_fingerprinting.storage_layout_viz import (  # noqa: E402
-    _erc7201_slot,
     _looks_empty,
     erc7201_namespaces,
 )
@@ -1572,14 +1571,23 @@ contract Caliber {
 
 
 class TestErc7201Slot:
+    """Exercises the module's one canonical ``erc7201_slot``.
+
+    These previously called a second, private reimplementation whose keccak came
+    from an optional pycryptodome/eth-hash import. On any machine with neither
+    installed it returned "", so the whole ERC-7201 baseline degraded to empty
+    strings — green locally, red on every CI runner. ``audit_core.keccak`` is
+    pure Python and always present.
+    """
+
     def test_matches_the_canonical_formula(self):
         """keccak256(abi.encode(uint256(keccak256(id)) - 1)) & ~bytes32(0xff),
         checked against a real deployed constant."""
-        assert _erc7201_slot("makina.storage.Caliber") == (
+        assert f"0x{erc7201_slot('makina.storage.Caliber'):064x}" == (
             "0x32461bf02c7aa4aa351cd04411b6c7b9348073fbccf471c7b347bdaada044b00")
 
     def test_slot_is_256_byte_aligned(self):
-        assert _erc7201_slot("openzeppelin.storage.Initializable").endswith("00")
+        assert erc7201_slot("openzeppelin.storage.Initializable") & 0xFF == 0
 
 
 class TestNamespaceInventory:

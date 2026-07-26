@@ -313,7 +313,14 @@ def erc7201_namespaces(repo: Path, sources: list[Path]) -> list[dict]:
             for m in _ERC7201_SLOT_RE.finditer(text)
         }
         for ns in declared:
-            expected = _erc7201_slot(ns)
+            # ``erc7201_slot`` (below) is the module's canonical implementation,
+            # over the dependency-free ``audit_core.keccak``. Deriving the slot a
+            # second time here — as this function first did, behind an optional
+            # pycryptodome/eth-hash import that fell back to an empty digest —
+            # made every namespace report ``expectedSlot: ""`` wherever neither
+            # package happened to be installed, so the mismatch check silently
+            # compared nothing and always passed.
+            expected = f"0x{erc7201_slot(ns):064x}"
             pinned = next(
                 (v for k, v in constants.items()
                  if "storagelocation" in k.lower() or "slot" in k.lower()), "")
@@ -323,40 +330,13 @@ def erc7201_namespaces(repo: Path, sources: list[Path]) -> list[dict]:
                 "expectedSlot": expected,
                 "declaredSlot": pinned,
             }
-            if expected and pinned and expected != pinned:
+            if pinned and expected != pinned:
                 entry["mismatch"] = (
                     "the pinned constant does not equal the ERC-7201 slot for "
                     "this namespace id — the struct lives somewhere other than "
                     "the annotation claims")
             out.append(entry)
     return out
-
-
-def _keccak256(data: bytes) -> bytes:
-    try:
-        from Crypto.Hash import keccak
-        h = keccak.new(digest_bits=256)
-        h.update(data)
-        return h.digest()
-    except Exception:
-        try:
-            from eth_hash.auto import keccak as ek
-            return ek(data)
-        except Exception:
-            return b""
-
-
-def _erc7201_slot(namespace_id: str) -> str:
-    """``keccak256(abi.encode(uint256(keccak256(id)) - 1)) & ~bytes32(0xff)``."""
-    inner = _keccak256(namespace_id.encode())
-    if not inner:
-        return ""
-    value = (int.from_bytes(inner, "big") - 1) % (1 << 256)
-    outer = _keccak256(value.to_bytes(32, "big"))
-    if not outer:
-        return ""
-    slot = int.from_bytes(outer, "big") & ~0xFF
-    return "0x" + slot.to_bytes(32, "big").hex()
 
 
 def run_sol2uml_storage(
