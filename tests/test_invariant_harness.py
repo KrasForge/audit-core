@@ -668,8 +668,8 @@ def test_generate_from_repo_end_to_end(tmp_path):
 # ── struct qualification + phantom-violation filtering ─────────────────────
 
 from audit_core.phases.p5_dynamic_analysis.invariant_harness import (  # noqa: E402
-    _inherited_types,
     _importable_names,
+    _inherited_types,
     _qualify,
     _to_unimplemented_runs,
     _to_violations,

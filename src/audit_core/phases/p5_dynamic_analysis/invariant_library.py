@@ -23,7 +23,6 @@ from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
     _primary_contract,
 )
 
-
 _LINE_COMMENT_RE = re.compile(r"//[^\n]*")
 _BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
 _STRING_LITERAL_RE = re.compile(r"""(?:"[^"\n]*"|'[^'\n]*')""")
