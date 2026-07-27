@@ -173,14 +173,28 @@ def test_immutable_rule_covers_upgradeable_and_initializer_contexts() -> None:
 
 
 def test_immutable_rule_covers_visibility_variants() -> None:
+    # A state-variable *declaration* has no parseable semgrep pattern form for
+    # Solidity — `$T immutable $N;` and every visibility variant were rejected,
+    # invalidating the rule and taking the evm-edge ruleset down with it. The
+    # declaration is matched by regex now; assert that regex still covers every
+    # visibility variant.
+    import re as _re
+
     blob = _pattern_text(_by_shape("immutable-in-upgradeable"))
-    for variant in (
-        "$T immutable $N;",
-        "$T public immutable $N;",
-        "$T private immutable $N;",
-        "$T internal immutable $N;",
+    pattern = next(
+        (ln.split("pattern-regex:", 1)[1].strip().strip("'\"")
+         for ln in blob.splitlines() if "pattern-regex:" in ln),
+        "",
+    )
+    assert pattern, "immutable declaration must be covered by a pattern-regex"
+    rx = _re.compile(pattern)
+    for decl in (
+        "    address immutable feed;",
+        "    address public immutable feed;",
+        "    address private immutable feed;",
+        "    address internal immutable feed = msg.sender;",
     ):
-        assert variant in blob, f"missing immutable variant: {variant}"
+        assert rx.search(decl), f"regex misses immutable variant: {decl.strip()}"
 
 
 # ── tx-gasprice-dependence specifics ──────────────────────────────────────

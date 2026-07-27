@@ -10,7 +10,10 @@ structured findings, and writes ``static-analysis.json``.
 from __future__ import annotations
 
 import json
+import os
 import re
+import shutil
+import tempfile
 from pathlib import Path
 
 from audit_core.models import (
@@ -25,7 +28,7 @@ from audit_core.models import (
     StaticAnalysisRun,
 )
 from audit_core.phases.p3_automated_triage._solparse import strip_noncode
-from audit_core.runner import log, run, save_raw, which
+from audit_core.runner import log, run, save_raw, semgrep_env, which
 
 PHASE = "3.1.1"
 
@@ -301,6 +304,20 @@ def _no_target_run(tool: str, command: str, what: str) -> StaticAnalysisRun:
     )
 
 
+def _slitherin_available() -> bool:
+    """Whether the slitherin slither-plugin is installed.
+
+    slither on PATH is not enough — slitherin ships its detectors as a Python
+    entry-point plugin. Detect it by its CLI entry point or an importable
+    ``slitherin`` package, so an absent plugin degrades to a *skipped* run
+    rather than a *failed* one. (#3xxx)
+    """
+    if which("slitherin"):
+        return True
+    import importlib.util
+    return importlib.util.find_spec("slitherin") is not None
+
+
 def _worst_result(current: object, candidate: object) -> object:
     """Reduce a multi-target loop to the result that should drive run status.
 
@@ -372,7 +389,7 @@ def run_slither(
     _log(f"slither: {len(findings)} findings")
 
     return StaticAnalysisRun(
-        **_run_meta(result),
+        **_run_meta(result, parsed_ok=bool(findings)),
         tool="slither",
         command=" ".join(cmd),
         pathFilters=path_filters,
@@ -457,7 +474,7 @@ def run_aderyn(
     _log(f"aderyn: {len(findings)} findings")
 
     return StaticAnalysisRun(
-        **_run_meta(result),
+        **_run_meta(result, parsed_ok=bool(findings)),
         tool="aderyn",
         command=" ".join(cmd),
         pathFilters=[],
@@ -500,27 +517,187 @@ def _parse_wake_text(raw: str) -> list[StaticAnalysisFinding]:
     return findings
 
 
+#: Directories wake must not try to compile as target sources — the audit
+#: harness (``test/audit-core``, ``shim``), vendored deps, and build output. A
+#: Foundry test tree importing ``forge-std`` with no remapping is the classic
+#: reason wake aborts having "analysed nothing".
+#: SARIF ``level`` → wake's native three-tier dialect, which
+#: ``_normalize_severity("wake", …)`` maps onto the canonical ladder
+#: (error→High, warning→Medium, note/other→Low). wake's ``note`` tier is the
+#: code-quality detectors (unused-import/-function), correctly the low end.
+_WAKE_SARIF_LEVEL = {"error": "error", "warning": "warning", "note": "info"}
+
+
+def _parse_wake_sarif(raw: str, staged_root: Path) -> list[StaticAnalysisFinding]:
+    """Parse wake's ``--export sarif`` output.
+
+    wake 4.x emits rich box-drawing text to stdout (which the old line-anchored
+    parser could not read) but also exports a SARIF 2.1 document. That is the
+    stable, machine-readable surface: each result carries ``rule.id`` (the
+    detector — ``reentrancy`` / ``unchecked-return-value`` / ``tx-origin`` / …),
+    a ``level`` (error/warning/note), and a physical location. File URIs point
+    into the isolated staging dir, so they are rebased to the target-relative
+    path. (#3xxx)
+    """
+    findings: list[StaticAnalysisFinding] = []
+    try:
+        doc = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return findings
+    root = str(staged_root)
+    for run_ in (doc.get("runs") or []):
+        for res in (run_.get("results") or []):
+            if not isinstance(res, dict):
+                continue
+            rule = (res.get("rule") or {}).get("id") or "wake"
+            level = res.get("level")
+            raw_sev = _WAKE_SARIF_LEVEL.get(
+                level if isinstance(level, str) else "", "info")
+            loc = ((res.get("locations") or [{}])[0].get("physicalLocation")
+                   or {})
+            uri = (loc.get("artifactLocation") or {}).get("uri") or ""
+            if uri.startswith("file://"):
+                uri = uri[7:]
+            if uri.startswith(root):
+                uri = uri[len(root):].lstrip("/")
+            line = (loc.get("region") or {}).get("startLine", 0) or 0
+            desc = ((res.get("message") or {}).get("text") or "").strip()
+            findings.append(StaticAnalysisFinding(
+                detector=rule,
+                severity=_normalize_severity("wake", raw_sev),
+                rawSeverity=level if isinstance(level, str) else "note",
+                file=uri,
+                line=int(line) if isinstance(line, int) else 0,
+                description=desc[:500],
+                confidence="",
+            ))
+    return findings
+
+
+#: Files never copied into the isolated wake project — the audit harness, the
+#: vendored dep trees, and build output. Only the in-scope target sources (plus
+#: the console shim, added explicitly) should reach the compiled graph.
+_WAKE_STAGE_SKIP_PARTS = frozenset({
+    "lib", "node_modules", "out", "cache", "artifacts",
+})
+
+
+def _stage_wake_project(repo: Path, sol_files: list[str]) -> Path | None:
+    """Copy the in-scope ``.sol`` into a throwaway minimal wake project.
+
+    wake compiles the *whole discovered tree* before detecting, and its
+    ``exclude_paths`` only filters which detections are reported — not what is
+    compiled. On a repo carrying a Foundry test tree + vendored ``lib/forge-std``
+    (e.g. the audit's own harness), that meant wake compiled hundreds of files
+    and used **5.5 GB**, getting OOM-killed. Staging *only* the target's own
+    sources into a temp project bounds the compiled graph to the contracts under
+    review — dropping peak memory to ~0.5 GB — and, because nothing there imports
+    ``forge-std``, also removes the ParserError that made wake analyse nothing.
+    Returns the temp root, or ``None`` when there is nothing to stage. (#3xxx)
+    """
+    files = [
+        f for f in (sol_files or [])
+        if f and f.endswith(".sol") and (repo / f).is_file()
+        and not (set(Path(f).parts) & _WAKE_STAGE_SKIP_PARTS)
+    ]
+    if not files:
+        return None
+    root = Path(tempfile.mkdtemp(prefix="wake-iso-"))
+    try:
+        for rel in files:
+            dst = root / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(repo / rel, dst)
+        remaps: list[str] = []
+        # The console shim (hardhat/console.sol) is the one import the target's
+        # own sources commonly carry; copy it and remap so they still compile.
+        shim = repo / "shim" / "hardhat"
+        if shim.is_dir():
+            (root / "shim" / "hardhat").mkdir(parents=True, exist_ok=True)
+            for f in shim.glob("*.sol"):
+                shutil.copyfile(f, root / "shim" / "hardhat" / f.name)
+            remaps.append("hardhat/=shim/hardhat/")
+        cfg = "[compiler.solc]\n"
+        if remaps:
+            cfg += "remappings = [" + ", ".join(f'"{r}"' for r in remaps) + "]\n"
+        (root / "wake.toml").write_text(cfg)
+    except OSError:
+        shutil.rmtree(root, ignore_errors=True)
+        return None
+    return root
+
+
 def run_wake(
     repo: Path,
+    sol_files: list[str] | None = None,
     *,
     output_dir: Path | None = None,
 ) -> StaticAnalysisRun:
-    """Run ``wake detect`` and parse findings."""
-    cmd = ["wake", "detect"]
+    """Run wake's full detector set over the in-scope contracts and parse SARIF.
 
-    _log("wake detect")
-    result = run(cmd, cwd=repo)
+    Three things made wake contribute nothing before:
 
-    combined = (result.stdout or "") + "\n" + (result.stderr or "")
-    save_raw(output_dir, "wake-detect", combined)
+    * ``--ignore-errors`` is **not a valid option** in wake 4.x (`No such
+      option`), so the invocation errored outright with a usage dump;
+    * wake compiles the *whole* discovered tree, so a Foundry test harness +
+      vendored ``lib/forge-std`` blew memory to 5.5 GB → OOM kill; and
+    * the old text parser did not understand wake 4.x's box-drawing output.
 
-    findings = _parse_wake_text(combined)
+    The fix runs wake against an isolated copy of just the in-scope sources
+    (:func:`_stage_wake_project`, ~0.5 GB, no ParserError), drops the bogus
+    flag, and reads the structured ``--export sarif`` document
+    (:func:`_parse_wake_sarif`). A residual OOM/timeout still degrades to a
+    clean skip. (#3xxx)
+    """
+    staged = _stage_wake_project(repo, sol_files or [])
+    if staged is None:
+        return _no_target_run(
+            "wake", "wake detect --export sarif all", "in-scope Solidity",
+        )
+
+    cmd = ["wake", "detect", "--export", "sarif", "all"]
+    _log("wake detect --export sarif all (isolated project)")
+    try:
+        result = run(cmd, cwd=staged, timeout=900)
+        sarif_path = staged / "wake-detections.sarif"
+        raw = sarif_path.read_text(errors="replace") if sarif_path.is_file() else ""
+        findings = _parse_wake_sarif(raw, staged)
+        save_raw(
+            output_dir, "wake-detect",
+            (raw or "")[:200_000]
+            + "\n--- stderr ---\n" + (result.stderr or "")[:20_000],
+        )
+    finally:
+        shutil.rmtree(staged, ignore_errors=True)
+
     _log(f"wake: {len(findings)} findings")
 
+    # wake's detectors do whole-program dataflow analysis; even isolated it can
+    # exhaust memory (OOM → SIGKILL rc 137 / -9) or time out (rc 124) on a
+    # pathological graph. When killed with no usable output, record a graceful
+    # skip with the reason rather than a bare error. (#3xxx)
+    rc = getattr(result, "returncode", None)
+    if not findings and rc in (124, 137, -9, -15):
+        reason = (
+            "timed out" if rc == 124
+            else "killed (out of memory / signal) during whole-program analysis"
+        )
+        _log(f"wake {reason} — recording as skipped")
+        return StaticAnalysisRun(
+            returnCode=rc,
+            status="skipped",
+            error=f"wake {reason}; whole-program analysis exceeded resources "
+                  f"on this target (upstream scalability limit)",
+            tool="wake",
+            command=" ".join(cmd),
+            pathFilters=[],
+            findings=[],
+        )
+
     return StaticAnalysisRun(
-        **_run_meta(result),
+        **_run_meta(result, parsed_ok=bool(findings)),
         tool="wake",
-        command=" ".join(cmd),
+        command=" ".join(cmd) + "  (isolated in-scope project)",
         pathFilters=[],
         findings=findings,
     )
@@ -560,8 +737,48 @@ _SOLHINT_SEV_MAP: dict[int, str] = {
 }
 
 
+def _solhint_msg_severity(msg: dict) -> str:
+    """Normalise a solhint JSON message's severity to ``error``/``warning``.
+
+    solhint 6.x emits a STRING (``"Error"`` / ``"Warning"``); older versions
+    emitted the ESLint numeric code (2 = error, 1 = warning). Handle both.
+    """
+    sev = msg.get("severity")
+    if isinstance(sev, str):
+        s = sev.strip().lower()
+        return "error" if s.startswith("err") else "warning"
+    if isinstance(sev, (int, float)):
+        return _SOLHINT_SEV_MAP.get(int(sev), "warning")
+    return "warning"
+
+
+def _solhint_finding_from_msg(msg: dict, filepath: str) -> StaticAnalysisFinding:
+    raw_sev = _solhint_msg_severity(msg)
+    return StaticAnalysisFinding(
+        detector=msg.get("ruleId", ""),
+        severity=_normalize_severity("solhint", raw_sev),
+        rawSeverity=raw_sev,
+        file=msg.get("filePath") or filepath,
+        line=msg.get("line", 0),
+        description=_as_str(msg.get("message"))[:500],
+        confidence="",
+    )
+
+
 def _parse_solhint_json(raw: str) -> list[StaticAnalysisFinding]:
-    """Parse solhint ``--formatter json`` output."""
+    """Parse solhint ``--formatter json`` output.
+
+    Two on-the-wire shapes exist and both must be handled:
+
+    * **solhint 6.x** — a FLAT array of message objects, each carrying its own
+      ``filePath``, a STRING ``severity`` (``"Error"``/``"Warning"``) and
+      ``ruleId``. This is the current format; the parser previously only
+      understood the legacy shape, so it read valid JSON, found no ``messages``
+      key, returned 0 findings, and the run was recorded as an *errored* tool
+      even though solhint had succeeded. (#3xxx)
+    * **legacy / ESLint-style** — an array of per-file objects
+      ``{filePath, messages: [{severity: <int>, ...}]}``.
+    """
     findings: list[StaticAnalysisFinding] = []
     try:
         data = json.loads(raw)
@@ -571,26 +788,47 @@ def _parse_solhint_json(raw: str) -> list[StaticAnalysisFinding]:
     if not isinstance(data, list):
         return findings
 
-    for file_entry in data:
-        if not isinstance(file_entry, dict):
+    for entry in data:
+        if not isinstance(entry, dict):
             continue
-        filepath = file_entry.get("filePath", "")
-        for msg in file_entry.get("messages") or []:
-            if not isinstance(msg, dict):
-                continue
-            sev_num = msg.get("severity", 0)
-            raw_sev = _SOLHINT_SEV_MAP.get(sev_num, "warning")
-            findings.append(StaticAnalysisFinding(
-                detector=msg.get("ruleId", ""),
-                severity=_normalize_severity("solhint", raw_sev),
-                rawSeverity=raw_sev,
-                file=filepath,
-                line=msg.get("line", 0),
-                description=_as_str(msg.get("message"))[:500],
-                confidence="",
-            ))
+        # The presence of a ``messages`` key marks the legacy per-file shape —
+        # even when it is null/empty (which must yield no findings, not be
+        # misread as a flat message). Only an entry WITHOUT that key is the
+        # solhint-6.x flat shape, where the entry itself is a message.
+        if "messages" in entry:
+            filepath = entry.get("filePath", "")
+            for msg in entry.get("messages") or []:
+                if isinstance(msg, dict):
+                    findings.append(_solhint_finding_from_msg(msg, filepath))
+        else:
+            findings.append(_solhint_finding_from_msg(entry, entry.get("filePath", "")))
 
     return findings
+
+
+def _solhint_fallback_config(output_dir: Path | None, repo: Path) -> Path | None:
+    """Write a recommended-ruleset solhint config and return its path.
+
+    Prefers the run's output dir so the artefact is inspectable; falls back to
+    a temp file when there is none. Returns ``None`` if neither can be written,
+    in which case the caller runs solhint unconfigured exactly as before.
+    """
+    body = json.dumps({"extends": "solhint:recommended", "rules": {"compiler-version": "off"}})
+    for base in ([output_dir] if output_dir else []) + [None]:
+        try:
+            if base is not None:
+                base.mkdir(parents=True, exist_ok=True)
+                path = base / "solhint-fallback.json"
+                path.write_text(body, encoding="utf-8")
+            else:
+                fd, name = tempfile.mkstemp(prefix="solhint-", suffix=".json")
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(body)
+                path = Path(name)
+            return path
+        except OSError:
+            continue
+    return None
 
 
 def run_solhint(
@@ -607,29 +845,60 @@ def run_solhint(
     contributed nothing; when no in-scope files are supplied it is kept only as
     a last-resort fallback.
     """
-    targets = [f for f in (sol_files or []) if f] or ["contracts/**/*.sol"]
-    cmd = ["solhint", "--formatter", "json", *targets]
+    explicit = [f for f in (sol_files or []) if f]
+    targets = explicit or ["contracts/**/*.sol"]
 
-    _log(f"solhint --formatter json ({len(targets)} target(s))")
-    result = run(cmd, cwd=repo)
+    base = ["solhint", "--formatter", "json"]
+    # solhint refuses to run at all without a config ("Failed to load a
+    # solhint's config file.") and most audit targets do not ship one, so the
+    # tool was recorded as an errored run on every such repo. Supply a
+    # recommended-ruleset config of our own when the target has none; a config
+    # the project *does* ship always wins.
+    if not any(
+        (repo / name).exists()
+        for name in (
+            ".solhint.json", ".solhintrc", ".solhintrc.json",
+            ".solhintrc.js", "solhint.config.js",
+        )
+    ):
+        fallback = _solhint_fallback_config(output_dir, repo)
+        if fallback:
+            base = ["solhint", "--formatter", "json", "-c", str(fallback)]
 
-    combined = (result.stdout or "") + "\n" + (result.stderr or "")
-    save_raw(output_dir, "solhint", combined)
+    # solhint 6.x (Node) truncates its own `process.stdout` at ~64 KB when the
+    # output is a pipe and the buffer has not drained before `process.exit`, so
+    # a multi-file run over a real codebase emitted 65 536 bytes of *invalid*
+    # (mid-array) JSON — which parsed to nothing and recorded solhint as an
+    # errored tool despite it having succeeded. Invoke it per file (each stays
+    # well under the cap; a single Vader file is ~10 KB) and merge, exactly as
+    # mythril is already driven per file. The bulk-glob fallback (no in-scope
+    # files resolved) stays a single best-effort run. (#3xxx)
+    findings: list[StaticAnalysisFinding] = []
+    combined_parts: list[str] = []
+    last_result = None
+    run_targets = explicit if explicit else targets
+    _log(f"solhint --formatter json ({len(run_targets)} target(s), per-file)")
+    for t in run_targets:
+        cmd = base + [t]
+        result = run(cmd, cwd=repo)
+        last_result = result
+        combined_parts.append((result.stdout or "") + "\n" + (result.stderr or ""))
+        fs = _parse_solhint_json(result.stdout)
+        if not fs and result.stdout:
+            fs = _parse_solhint_text(result.stdout)
+        findings.extend(fs)
 
-    # Primary: JSON output
-    findings = _parse_solhint_json(result.stdout)
-    # Fallback: text output (if --formatter json unsupported)
-    if not findings and result.stdout:
-        findings = _parse_solhint_text(result.stdout)
-
+    save_raw(output_dir, "solhint", "\n".join(combined_parts))
     _log(f"solhint: {len(findings)} findings")
 
     # solhint exits non-zero when it finds lint errors (no --no-fail), so a run
-    # that parsed into findings is a clean run, not a tool failure.
+    # that parsed into findings is a clean run, not a tool failure. Use the last
+    # per-file invocation for run metadata but the aggregate parse for status.
+    meta_result = last_result or run(base + run_targets[:1], cwd=repo)
     return StaticAnalysisRun(
-        **_run_meta(result, parsed_ok=bool(findings)),
+        **_run_meta(meta_result, parsed_ok=bool(findings)),
         tool="solhint",
-        command=" ".join(cmd),
+        command=" ".join(base) + " <per-file>",
         pathFilters=[],
         findings=findings,
     )
@@ -776,7 +1045,7 @@ def run_semgrep(
     cmd = ["semgrep", "--config", "p/smart-contracts", "--json", "."]
 
     _log("semgrep --config p/smart-contracts")
-    result = run(cmd, cwd=repo)
+    result = run(cmd, cwd=repo, env=semgrep_env())
 
     combined = (result.stdout or "") + "\n" + (result.stderr or "")
     save_raw(output_dir, "semgrep", combined)
@@ -785,7 +1054,7 @@ def run_semgrep(
     _log(f"semgrep: {len(findings)} findings")
 
     return StaticAnalysisRun(
-        **_run_meta(result),
+        **_run_meta(result, parsed_ok=bool(findings)),
         tool="semgrep",
         command=" ".join(cmd),
         pathFilters=[],
@@ -871,7 +1140,7 @@ def run_4naly3er(
     _log(f"4naly3er: {len(findings)} findings")
 
     return StaticAnalysisRun(
-        **_run_meta(result),
+        **_run_meta(result, parsed_ok=bool(findings)),
         tool="4naly3er",
         command=" ".join(cmd),
         pathFilters=[],
@@ -930,7 +1199,7 @@ def run_c4udit(
     _log(f"c4udit: {len(findings)} findings")
 
     return StaticAnalysisRun(
-        **_run_meta(result),
+        **_run_meta(result, parsed_ok=bool(findings)),
         tool="c4udit",
         command=" ".join(cmd),
         pathFilters=[],
@@ -996,10 +1265,22 @@ def run_pyrometer(
             "pyrometer", "pyrometer analyze <contracts>", "in-scope contracts",
         )
 
+    # `pyrometer` takes the source path as its sole positional argument —
+    # `pyrometer [OPTIONS] <PATH>`. There is no `analyze` subcommand: passing
+    # one made `analyze` bind to <PATH> and the real file land as an extra
+    # positional, so every invocation died with "unexpected argument ... found"
+    # and the tool contributed nothing while still being counted as a run.
+    remappings = repo / "remappings.txt"
     for sol in targets:
-        cmd = ["pyrometer", "analyze", sol]
-        _log(f"pyrometer analyze {sol}")
-        result = run(cmd, cwd=repo, timeout=120)
+        cmd = ["pyrometer"]
+        if remappings.is_file():
+            cmd += ["-r", "remappings.txt"]
+        cmd.append(sol)
+        _log(f"pyrometer {sol}")
+        # pyrometer does whole-program range analysis and is genuinely slow on
+        # a real contract; 120s killed it mid-analysis on every file once the
+        # argv bug above was fixed and it actually started working.
+        result = run(cmd, cwd=repo, timeout=600)
         worst = _worst_result(worst, result)
 
         combined = (result.stdout or "") + "\n" + (result.stderr or "")
@@ -1039,6 +1320,26 @@ def run_slitherin(
     output_dir: Path | None = None,
 ) -> StaticAnalysisRun:
     """Run Slitherin detectors via ``slither --detect``."""
+    # slitherin is a slither *plugin* (pip ``slitherin``), not a standalone
+    # binary, and registers its extra detectors into slither through entry
+    # points. slither being on PATH does NOT mean the plugin is installed —
+    # and ``slither --detect pess-…`` without it makes slither error on unknown
+    # detector names, which was then recorded as a *failed* tool rather than an
+    # absent one. Detect the plugin and skip cleanly when it is not installed,
+    # matching the graceful-degradation contract every other optional tool
+    # follows. (#3xxx)
+    if not _slitherin_available():
+        _log("slitherin plugin not installed — skipping")
+        return StaticAnalysisRun(
+            returnCode=None,
+            status="skipped",
+            error="slitherin plugin not installed (install: pipx inject "
+                  "slither-analyzer slitherin  — or  pip install slitherin)",
+            tool="slitherin",
+            command="slither --detect <slitherin detectors>",
+            pathFilters=path_filters,
+            findings=[],
+        )
     detect_list = ",".join(SLITHERIN_DETECTORS)
     cmd = ["slither", ".", "--detect", detect_list, "--json", "-"]
     cmd += _filter_paths_arg(path_filters)
@@ -1054,7 +1355,7 @@ def run_slitherin(
     _log(f"slitherin: {len(findings)} findings")
 
     return StaticAnalysisRun(
-        **_run_meta(result),
+        **_run_meta(result, parsed_ok=bool(findings)),
         tool="slitherin",
         command=" ".join(cmd),
         pathFilters=path_filters,
@@ -1115,7 +1416,7 @@ def run_olympix(
     _log(f"olympix: {len(findings)} findings")
 
     return StaticAnalysisRun(
-        **_run_meta(result),
+        **_run_meta(result, parsed_ok=bool(findings)),
         tool="olympix",
         command=" ".join(cmd),
         pathFilters=[],
@@ -1196,7 +1497,7 @@ def run_cargo_clippy(
     _log(f"cargo clippy: {len(findings)} findings")
 
     return StaticAnalysisRun(
-        **_run_meta(result),
+        **_run_meta(result, parsed_ok=bool(findings)),
         tool="cargo-clippy",
         command=" ".join(cmd),
         pathFilters=[],
@@ -1328,7 +1629,7 @@ def run_semgrep_rust(
     cmd = ["semgrep", "--config", "p/rust", "--json", "."]
 
     _log("semgrep --config p/rust")
-    result = run(cmd, cwd=repo)
+    result = run(cmd, cwd=repo, env=semgrep_env())
 
     combined = (result.stdout or "") + "\n" + (result.stderr or "")
     save_raw(output_dir, "semgrep-rust", combined)
@@ -1337,7 +1638,7 @@ def run_semgrep_rust(
     _log(f"semgrep rust: {len(findings)} findings")
 
     return StaticAnalysisRun(
-        **_run_meta(result),
+        **_run_meta(result, parsed_ok=bool(findings)),
         tool="semgrep-rust",
         command=" ".join(cmd),
         pathFilters=[],
@@ -1368,6 +1669,41 @@ def _scope_addresses(scope: dict) -> list[str]:
     return addresses
 
 
+#: Directories that hold *generated* output rather than in-scope source. Our
+#: own ``audit-output`` tree is included: `forge-doc` mirrors every source file
+#: into it, and those copies would otherwise be re-scanned as source.
+_GENERATED_DIRS = frozenset({
+    "audit-output", "forge-doc", ".git", "cache", "out", "artifacts",
+    "typechain", "typechain-types", "coverage", "broadcast",
+})
+
+
+def _path_matches(rel: str, entry: str) -> bool:
+    """Whether repo-relative *rel* is covered by scope *entry*.
+
+    Two entry shapes, both long supported:
+
+    * a **path** (contains ``/``) — anchored at the repo root, matching the
+      file itself or anything beneath it as a directory;
+    * a **bare token** (no ``/``) — e.g. ``Vault``, matched against any whole
+      path segment or the file stem.
+
+    Anchoring matters: the old bare ``entry in rel`` substring test let a
+    *path* entry match an unrelated deeper path that merely contained it, which
+    is how `forge-doc`'s generated copy of `contracts/Admin.sol` matched the
+    scope entry naming the original and got re-scanned as source.
+    """
+    rel = rel.replace("\\", "/").strip("/")
+    entry = str(entry).replace("\\", "/").strip("/")
+    if not entry:
+        return False
+    if "/" in entry:
+        return rel == entry or rel.startswith(entry + "/")
+    segments = rel.split("/")
+    stem = segments[-1].rsplit(".", 1)[0] if segments else ""
+    return entry in segments or entry == stem
+
+
 def _in_scope_sol_files(repo: Path, scope: dict) -> list[str]:
     """Return list of in-scope .sol file paths relative to repo."""
     in_scope: list[str] = scope.get("inScope", [])
@@ -1376,14 +1712,24 @@ def _in_scope_sol_files(repo: Path, scope: dict) -> list[str]:
     sol_files: list[str] = []
     for p in repo.rglob("*.sol"):
         rel = str(p.relative_to(repo))
+        parts = set(p.relative_to(repo).parts)
         # Skip test/lib/node_modules by whole path *segment*: a substring test
         # (`"lib/" in rel`) wrongly dropped legitimate sources like
         # `src/mylib/…` whose name merely contains "lib/".
-        if {"test", "lib", "node_modules"} & set(p.relative_to(repo).parts):
+        if {"test", "lib", "node_modules"} & parts:
             continue
-        if out_scope and any(o in rel for o in out_scope):
+        # Skip our own output tree and the build/doc dirs. `forge-doc` copies
+        # each source under `audit-output/p1_fingerprinting/forge-doc/book/…`,
+        # and because the in-scope test below was a bare substring match those
+        # copies matched their own originals — so every analyzer re-scanned the
+        # generated duplicates as if they were in-scope source (pyrometer was
+        # handed `audit-output/…/book/contracts/Admin.sol`). Findings were
+        # double-counted and anchored to paths that do not exist in the repo.
+        if _GENERATED_DIRS & parts:
             continue
-        if in_scope and not any(s in rel for s in in_scope):
+        if out_scope and any(_path_matches(rel, o) for o in out_scope):
+            continue
+        if in_scope and not any(_path_matches(rel, s) for s in in_scope):
             continue
         sol_files.append(rel)
 
@@ -1429,7 +1775,7 @@ def run_semgrep_custom(
     cmd = ["semgrep", "--config", str(rules_path), "--json", "."]
 
     _log(f"semgrep --config {rules_path.name}")
-    result = run(cmd, cwd=repo)
+    result = run(cmd, cwd=repo, env=semgrep_env())
 
     combined = (result.stdout or "") + "\n" + (result.stderr or "")
     save_raw(output_dir, "semgrep-custom", combined)
@@ -1438,7 +1784,7 @@ def run_semgrep_custom(
     _log(f"semgrep custom: {len(findings)} findings")
 
     return StaticAnalysisRun(
-        **_run_meta(result),
+        **_run_meta(result, parsed_ok=bool(findings)),
         tool="semgrep-custom",
         command=" ".join(cmd),
         pathFilters=[],
@@ -2470,7 +2816,7 @@ def run_standard_static_analyzers(
             _log("aderyn not found — skipping")
 
         if which("wake"):
-            runs.append(run_wake(repo, output_dir=output_dir))
+            runs.append(run_wake(repo, sol_files, output_dir=output_dir))
         else:
             _log("wake not found — skipping")
 

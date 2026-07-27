@@ -953,21 +953,72 @@ class TestRunAderyn:
 
 
 class TestRunWake:
+    # wake is now run against an *isolated* copy of the in-scope sources
+    # (bounding memory) and its findings come from the exported SARIF doc, not
+    # stdout text. The mock therefore writes the SARIF into the staging dir it
+    # is handed as ``cwd``.
+    _SARIF = json.dumps({"runs": [{"results": [
+        {"rule": {"id": "reentrancy"}, "level": "error",
+         "message": {"text": "Possible reentrancy"},
+         "locations": [{"physicalLocation": {
+             "artifactLocation": {"uri": "contracts/V.sol"},
+             "region": {"startLine": 10}}}]},
+    ]}]})
+
+    def _seed(self, tmp_path: Path):
+        (tmp_path / "contracts").mkdir(exist_ok=True)
+        (tmp_path / "contracts" / "V.sol").write_text(
+            "pragma solidity ^0.8.0; contract V {}")
+
     def test_with_findings(self, tmp_path: Path):
-        out = "Warning: reentrancy src/V.sol:10 desc here\n"
-        with patch("audit_core.phases.p3_automated_triage.standard_static_analyzers.run") as m:
-            m.return_value = _FakeResult(stdout=out)
-            result = run_wake(tmp_path, output_dir=tmp_path)
+        self._seed(tmp_path)
+        sarif = self._SARIF
+
+        def fake_run(cmd, cwd=None, **kw):
+            Path(cwd, "wake-detections.sarif").write_text(sarif)
+            return _FakeResult(stdout="", returncode=3)
+
+        with patch(f"{MOD}.run", side_effect=fake_run):
+            result = run_wake(tmp_path, ["contracts/V.sol"], output_dir=tmp_path)
 
         assert result.tool == "wake"
         assert len(result.findings) == 1
+        assert result.findings[0].detector == "reentrancy"
+        assert result.findings[0].severity == "High"
+        assert result.findings[0].file == "contracts/V.sol"
+        assert result.findings[0].line == 10
 
     def test_no_findings(self, tmp_path: Path):
-        with patch("audit_core.phases.p3_automated_triage.standard_static_analyzers.run") as m:
-            m.return_value = _FakeResult(stdout="compiling...")
-            result = run_wake(tmp_path, output_dir=tmp_path)
+        self._seed(tmp_path)
+
+        def fake_run(cmd, cwd=None, **kw):
+            Path(cwd, "wake-detections.sarif").write_text(
+                '{"runs":[{"results":[]}]}')
+            return _FakeResult(stdout="", returncode=0)
+
+        with patch(f"{MOD}.run", side_effect=fake_run):
+            result = run_wake(tmp_path, ["contracts/V.sol"], output_dir=tmp_path)
 
         assert result.findings == []
+
+    def test_skips_without_in_scope_files(self, tmp_path: Path):
+        # Nothing to stage → a clean skip, and wake is never invoked.
+        with patch(f"{MOD}.run") as m:
+            result = run_wake(tmp_path, [], output_dir=tmp_path)
+        assert result.status == "skipped"
+        m.assert_not_called()
+
+    def test_oom_kill_degrades_to_skip(self, tmp_path: Path):
+        # A SIGKILL (OOM) with no SARIF output → skipped, not a bare error.
+        self._seed(tmp_path)
+
+        def fake_run(cmd, cwd=None, **kw):
+            return _FakeResult(stdout="", returncode=-9)
+
+        with patch(f"{MOD}.run", side_effect=fake_run):
+            result = run_wake(tmp_path, ["contracts/V.sol"], output_dir=tmp_path)
+        assert result.status == "skipped"
+        assert "memory" in (result.error or "").lower()
 
 
 class TestRunSolhint:
@@ -2844,17 +2895,23 @@ class TestFuncSigParameterizedQualifiers:
 
 class TestRunSolhintScope:
     def test_uses_in_scope_files(self, tmp_path: Path):
-        captured: dict = {}
+        # solhint is now invoked per file (to dodge its ~64 KB stdout-pipe
+        # truncation on large multi-file runs), so collect every invocation's
+        # argv and assert each in-scope file was passed across them.
+        cmds: list[list] = []
 
         def fake_run(cmd, **kw):
-            captured["cmd"] = list(cmd)
+            cmds.append(list(cmd))
             return _FakeResult(stdout="[]")
 
         with patch(f"{MOD}.run", side_effect=fake_run):
             run_solhint(tmp_path, ["src/A.sol", "src/B.sol"], output_dir=tmp_path)
-        assert "src/A.sol" in captured["cmd"]
-        assert "src/B.sol" in captured["cmd"]
-        assert "contracts/**/*.sol" not in captured["cmd"]
+        all_args = [a for c in cmds for a in c]
+        assert "src/A.sol" in all_args
+        assert "src/B.sol" in all_args
+        assert "contracts/**/*.sol" not in all_args
+        # one invocation per file, not a single bulk run
+        assert len(cmds) == 2
 
     def test_falls_back_to_glob_without_files(self, tmp_path: Path):
         captured: dict = {}
@@ -3472,3 +3529,100 @@ class TestRunSemgrepRust:
         assert result.status == "error"
         assert result.returnCode == 127
         assert "semgrep" in result.error
+
+
+def test_solhint_flat_v6_format_parses():
+    # solhint 6.x --formatter json emits a FLAT array of message objects, each
+    # with its own filePath and a STRING severity — not the legacy per-file
+    # nested shape. The parser previously only understood the nested shape and
+    # returned 0 findings from valid output, recording an errored run. (#3xxx)
+    import json as _json
+
+    from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
+        _parse_solhint_json,
+    )
+    raw = _json.dumps([
+        {"line": 5, "column": 1, "severity": "Warning",
+         "message": "global import not allowed", "ruleId": "no-global-import",
+         "filePath": "contracts/Synth.sol"},
+        {"line": 2, "column": 1, "severity": "Error",
+         "message": "compiler version", "ruleId": "compiler-version",
+         "filePath": "contracts/DAO.sol"},
+    ])
+    findings = _parse_solhint_json(raw)
+    assert len(findings) == 2
+    assert findings[0].file == "contracts/Synth.sol"
+    assert findings[0].detector == "no-global-import"
+    assert findings[0].rawSeverity == "warning"
+    assert findings[1].rawSeverity == "error"
+    assert findings[1].file == "contracts/DAO.sol"
+
+
+def test_parse_wake_sarif_maps_rule_level_and_rebases_path(tmp_path):
+    # wake 4.x SARIF: rule.id is the detector, level maps to canonical severity,
+    # and the absolute staged-dir URI is rebased to the target-relative path.
+    from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
+        _parse_wake_sarif,
+    )
+    staged = tmp_path / "wake-iso-xyz"
+    raw = json.dumps({"runs": [{"results": [
+        {"rule": {"id": "tx-origin"}, "level": "error",
+         "message": {"text": "tx.origin auth"},
+         "locations": [{"physicalLocation": {
+             "artifactLocation": {"uri": f"{staged}/contracts/USDV.sol"},
+             "region": {"startLine": 40}}}]},
+        {"rule": {"id": "unused-import"}, "level": "note",
+         "message": {"text": "unused"},
+         "locations": [{"physicalLocation": {
+             "artifactLocation": {"uri": "contracts/DAO.sol"},
+             "region": {"startLine": 3}}}]},
+    ]}]})
+    findings = _parse_wake_sarif(raw, staged)
+    assert len(findings) == 2
+    assert findings[0].detector == "tx-origin"
+    assert findings[0].severity == "High"
+    assert findings[0].file == "contracts/USDV.sol"  # rebased off staged root
+    assert findings[1].detector == "unused-import"
+    assert findings[1].severity == "Low"  # note → Low
+
+
+def test_stage_wake_project_isolates_and_skips_deps(tmp_path):
+    # Only in-scope target sources (+ the console shim) are staged; vendored
+    # lib/node_modules are never copied, so wake's compiled graph stays small.
+    from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
+        _stage_wake_project,
+    )
+    (tmp_path / "contracts").mkdir()
+    (tmp_path / "contracts" / "A.sol").write_text("contract A {}")
+    (tmp_path / "lib" / "forge-std" / "src").mkdir(parents=True)
+    (tmp_path / "lib" / "forge-std" / "src" / "Test.sol").write_text("contract T {}")
+    (tmp_path / "shim" / "hardhat").mkdir(parents=True)
+    (tmp_path / "shim" / "hardhat" / "console.sol").write_text("library console {}")
+
+    staged = _stage_wake_project(
+        tmp_path,
+        ["contracts/A.sol", "lib/forge-std/src/Test.sol"],  # dep must be skipped
+    )
+    assert staged is not None
+    try:
+        assert (staged / "contracts" / "A.sol").is_file()
+        assert not (staged / "lib").exists()          # vendored dep not staged
+        assert (staged / "shim" / "hardhat" / "console.sol").is_file()
+        cfg = (staged / "wake.toml").read_text()
+        assert "hardhat/=shim/hardhat/" in cfg
+    finally:
+        import shutil
+        shutil.rmtree(staged, ignore_errors=True)
+
+    # No in-scope files → None (caller records a skip).
+    assert _stage_wake_project(tmp_path, []) is None
+
+
+def test_slitherin_skips_when_plugin_absent(tmp_path, monkeypatch):
+    # slitherin is a slither plugin; absent → a *skipped* run, not an errored
+    # one (graceful-degradation contract). (#3xxx)
+    import audit_core.phases.p3_automated_triage.standard_static_analyzers as ssa
+    monkeypatch.setattr(ssa, "_slitherin_available", lambda: False)
+    r = ssa.run_slitherin(tmp_path, [], output_dir=tmp_path)
+    assert r.status == "skipped"
+    assert "slitherin" in (r.error or "").lower()

@@ -25,7 +25,7 @@ from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
     _normalize_severity,
     _run_meta,
 )
-from audit_core.runner import log, run, save_raw, which
+from audit_core.runner import log, run, save_raw, semgrep_env, which
 
 PHASE = "3.1.2"
 
@@ -504,7 +504,7 @@ def run_semgrep_category(
     cmd = ["semgrep", "--config", str(config_path), "--json", "."]
 
     _log(f"semgrep --config {config_path}")
-    result = run(cmd, cwd=repo)
+    result = run(cmd, cwd=repo, env=semgrep_env())
 
     combined = (result.stdout or "") + "\n" + (result.stderr or "")
     save_raw(output_dir, f"semgrep-custom-{category}", combined)

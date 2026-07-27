@@ -28,7 +28,10 @@ rules:
                   metavariable: $SWAP
                   regex: ^(swap\w*|exactInput\w*|exactOutput\w*|addLiquidity\w*|removeLiquidity\w*)$
           # named struct field: deadline: block.timestamp
-          - pattern: "deadline: block.timestamp"
+          # NOTE: a bare `field: value` is not a parseable Solidity expression,
+          # so this cannot be `pattern:` — semgrep rejects the rule and the
+          # whole ruleset with it. Regex mirrors mev_scan._DEADLINE_FIELD_RE.
+          - pattern-regex: '\bdeadline\s*:\s*block\.timestamp\b'
     message: >-
       Swap / liquidity call uses `block.timestamp` as its deadline. The block
       proposer sets `block.timestamp`, so an equal-to-now deadline provides no

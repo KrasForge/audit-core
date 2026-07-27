@@ -198,6 +198,34 @@ FUNC_WITH_ROLE_PATTERN = re.compile(
     re.MULTILINE | re.DOTALL,
 )
 
+# Project-specific role modifiers. A *declared* ``modifier onlyX() { … }`` whose
+# name is not in the generic MODIFIER_ACTORS map is a bespoke access role — the
+# THORChain/Vader family (`onlyDAO`, `onlyPOOLS`, `onlyFACTORY`), and countless
+# others (`onlyController`, `onlyVaultManager`, …). Without recognising these,
+# a protocol whose entire authorization model is hand-rolled `onlyX` modifiers
+# reported ``actors: []`` / ``authModel: "none detected"`` — which then starved
+# the downstream privilege matrix and the Phase-2 adversary-hypothesis lens.
+# We only treat a modifier as a role when it is actually DECLARED in-source, so
+# a parameter or variable merely named ``onlyFoo`` never fabricates an actor.
+CUSTOM_MODIFIER_DECL_PATTERN = re.compile(
+    r"\bmodifier\s+(only[A-Z]\w*)\s*(?:\([^)]*\))?\s*\{", re.MULTILINE
+)
+# A function header carrying an ``onlyX`` modifier token, capturing BOTH the
+# function name and the modifier (unlike FUNC_WITH_ONLY_MOD_PATTERN, which
+# captures only the function name for the unprotected-setter exclusion).
+FUNC_WITH_NAMED_ONLY_MOD_PATTERN = re.compile(
+    r"function\s+(\w+)\s*\([^)]*\)[^{;]*?\b(only[A-Z]\w*)\b[^{;]*[{;]",
+    re.MULTILINE | re.DOTALL,
+)
+
+
+def _modifier_to_actor(mod: str) -> str:
+    """``onlyDAO`` → ``dao``; ``onlyPOOLS`` → ``pools``; ``onlyVaultManager`` →
+    ``vaultmanager``. Strips the ``only`` prefix and lowercases, matching the
+    ``owner``/``admin`` convention used for the built-in modifier actors."""
+    name = mod[4:] if mod.startswith("only") else mod
+    return name.lower()
+
 # EVM upgrade authority — UUPS/proxy implementation-change surface. (#942)
 EVM_UPGRADE_PATTERN = re.compile(
     r"\b(?:upgradeTo|upgradeToAndCall|_authorizeUpgrade|_upgradeToAndCall"
@@ -268,6 +296,8 @@ class _FileScanResult:
     unprotected_setters: list[str] = field(default_factory=list)
     role_guarded_functions: list[tuple[str, str]] = field(default_factory=list)  # (func, ROLE)
     upgrade_present: bool = False
+    custom_modifiers: list[str] = field(default_factory=list)  # declared onlyX (not in MODIFIER_ACTORS)
+    custom_guarded_functions: list[tuple[str, str]] = field(default_factory=list)  # (func, onlyX)
 
 
 #: A real function DECLARATION, as opposed to `Address.functionCall(...)`. (#2789)
@@ -413,6 +443,19 @@ def _scan_file(path: Path, rel: str) -> _FileScanResult:
     # Role-specific guarded functions: onlyRole(<ROLE>) → (func, ROLE) (#941)
     for m in FUNC_WITH_ROLE_PATTERN.finditer(text):
         result.role_guarded_functions.append((m.group(1), m.group(2)))
+
+    # Project-specific onlyX modifiers: the declared modifiers and the functions
+    # that carry them, so a bespoke auth model (onlyDAO/onlyPOOLS/…) becomes
+    # actors instead of vanishing. Only names NOT already covered by the generic
+    # MODIFIER_ACTORS map are recorded here.
+    for m in CUSTOM_MODIFIER_DECL_PATTERN.finditer(text):
+        mod = m.group(1)
+        if mod not in MODIFIER_ACTORS and mod not in result.custom_modifiers:
+            result.custom_modifiers.append(mod)
+    for m in FUNC_WITH_NAMED_ONLY_MOD_PATTERN.finditer(text):
+        fname, mod = m.group(1), m.group(2)
+        if mod not in MODIFIER_ACTORS:
+            result.custom_guarded_functions.append((fname, mod))
 
     # EVM upgrade authority present? (#942)
     if EVM_UPGRADE_PATTERN.search(text):
@@ -577,6 +620,38 @@ def _build_actors(
                     name=name, instant=True, type="role-discovered"
                 )
 
+    # Discover actors from project-specific onlyX modifiers (declared in-source).
+    # A bespoke `modifier onlyDAO()` → the `dao` actor, with each function it
+    # guards attributed as a power. Gate on the declared set so a stray `onlyFoo`
+    # token that is not a real modifier never fabricates an actor.
+    declared_custom = {
+        mod for res in scan_results for mod in res.custom_modifiers
+    }
+    if declared_custom:
+        for res in scan_results:
+            for func_name, mod in res.custom_guarded_functions:
+                if mod not in declared_custom:
+                    continue
+                actor_name = _modifier_to_actor(mod)
+                if not actor_name:
+                    continue
+                if actor_name not in actor_map:
+                    actor_map[actor_name] = Actor(
+                        name=actor_name, instant=True,
+                        type="modifier-discovered",
+                    )
+                power = f"{func_name} ({res.path})"
+                if power not in actor_map[actor_name].powers:
+                    actor_map[actor_name].powers.append(power)
+        # Seed an actor for every declared custom modifier even if no function
+        # could be tied to it, so the role is still visible in the actor map.
+        for mod in sorted(declared_custom):
+            actor_name = _modifier_to_actor(mod)
+            if actor_name and actor_name not in actor_map:
+                actor_map[actor_name] = Actor(
+                    name=actor_name, instant=True, type="modifier-discovered",
+                )
+
     # Role-specific attribution: onlyRole(MINTER_ROLE) → the minter actor, not a
     # generic "role-based" bucket. Handle these first so the generic onlyRole
     # attribution below can skip them. (#941)
@@ -716,6 +791,7 @@ def _detect_auth_model(scan_results: list[_FileScanResult]) -> str:
     has_role_mgmt = any(r.role_mgmt_present for r in scan_results)
     has_ownable = any("onlyOwner" in r.modifiers_found for r in scan_results)
     has_timelock = any(r.timelock_present for r in scan_results)
+    custom_mods = sorted({m for r in scan_results for m in r.custom_modifiers})
 
     parts = []
     if has_roles or has_role_mgmt:
@@ -724,6 +800,11 @@ def _detect_auth_model(scan_results: list[_FileScanResult]) -> str:
         parts.append("Ownable")
     if has_timelock:
         parts.append("Timelocked")
+    # A hand-rolled onlyX modifier set is a real authorization model — surface
+    # it rather than reporting "none detected" on a role-gated protocol.
+    if custom_mods:
+        shown = ", ".join(custom_mods[:8]) + ("…" if len(custom_mods) > 8 else "")
+        parts.append(f"custom role modifiers ({shown})")
     if not parts:
         parts.append("none detected")
 

@@ -109,6 +109,42 @@ def child_env(
     return base
 
 
+def semgrep_env(env: dict | None = None) -> dict[str, str]:
+    """Extra environment a ``semgrep`` child needs on this host.
+
+    semgrep-core (>=1.9x) schedules its workers with Eio, whose Linux backend
+    initialises an ``io_uring``. ``io_uring_queue_init`` locks memory, so on a
+    host with a low ``RLIMIT_MEMLOCK`` it fails with ``ENOMEM`` and
+    semgrep-core dies before it parses a single rule. The wrapper then reports
+    the generic "semgrep-core rule validation failed (PatternParseError)",
+    which reads like a broken *rule* rather than an exhausted *resource* — so
+    the whole ruleset is recorded as a failed run and its coverage is silently
+    lost. (Observed on a container with an 8 MiB memlock cap and a hard limit
+    that an unprivileged process cannot raise.)
+
+    Eio can be told to use its portable backend instead, which needs no locked
+    memory. Force it only when the limit is actually too low, so a healthy host
+    keeps the faster io_uring scheduler.
+    """
+    extra = dict(env or {})
+    if extra.get("EIO_BACKEND"):
+        return extra
+    try:
+        import resource
+
+        soft, _hard = resource.getrlimit(resource.RLIMIT_MEMLOCK)
+    except (ImportError, OSError, ValueError):  # pragma: no cover - non-Linux
+        return extra
+    # RLIM_INFINITY (-1) is plenty; otherwise io_uring wants tens of MiB.
+    if soft != -1 and soft < _IO_URING_MEMLOCK_FLOOR:
+        extra["EIO_BACKEND"] = "posix"
+    return extra
+
+
+#: Locked-memory floor below which we stop trusting Eio's io_uring backend.
+_IO_URING_MEMLOCK_FLOOR = 64 * 1024 * 1024
+
+
 # ── sandbox policy (#2875) ──────────────────────────────────────────────────
 
 #: ``off`` (default) / ``auto`` (wrap when a backend is installed) / ``require``

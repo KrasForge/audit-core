@@ -17,7 +17,7 @@ rules:
   - id: enable-mapping-no-zero-guard-uint
     patterns:
       - pattern: |
-          function $FUNC(uint256 $ID, ...) ... {
+          function $FUNC(uint256 $ID, ...) {
               ...
               $MAP[$ID].$FIELD = true;
               ...
@@ -26,21 +26,21 @@ rules:
           metavariable: $FUNC
           regex: ^(enable|activate|allow|register|add|create)\w*$
       - pattern-not: |
-          function $FUNC(uint256 $ID, ...) ... {
+          function $FUNC(uint256 $ID, ...) {
               ...
               require($ID != 0, ...);
               ...
           }
       - pattern-not: |
-          function $FUNC(uint256 $ID, ...) ... {
+          function $FUNC(uint256 $ID, ...) {
               ...
               require($ID > 0, ...);
               ...
           }
       - pattern-not: |
-          function $FUNC(uint256 $ID, ...) ... {
+          function $FUNC(uint256 $ID, ...) {
               ...
-              if ($ID == 0) revert ...;
+              if ($ID == 0) revert $ERR(...);
               ...
           }
     message: >-
@@ -60,7 +60,7 @@ rules:
   - id: enable-mapping-no-zero-guard-bool
     patterns:
       - pattern: |
-          function $FUNC(uint256 $ID, ...) ... {
+          function $FUNC(uint256 $ID, ...) {
               ...
               $MAP[$ID] = true;
               ...
@@ -69,21 +69,21 @@ rules:
           metavariable: $FUNC
           regex: ^(enable|activate|allow|register|add|create|whitelist|permit)\w*$
       - pattern-not: |
-          function $FUNC(uint256 $ID, ...) ... {
+          function $FUNC(uint256 $ID, ...) {
               ...
               require($ID != 0, ...);
               ...
           }
       - pattern-not: |
-          function $FUNC(uint256 $ID, ...) ... {
+          function $FUNC(uint256 $ID, ...) {
               ...
               require($ID > 0, ...);
               ...
           }
       - pattern-not: |
-          function $FUNC(uint256 $ID, ...) ... {
+          function $FUNC(uint256 $ID, ...) {
               ...
-              if ($ID == 0) revert ...;
+              if ($ID == 0) revert $ERR(...);
               ...
           }
     message: >-

@@ -204,7 +204,8 @@ class TestSlitherin:
                  "confidence": "Medium", "description": "d", "elements": []}
             ]}
         })
-        with patch(f"{SSA}.run", return_value=_completed(stdout=slither_out)):
+        with patch(f"{SSA}.run", return_value=_completed(stdout=slither_out)), \
+             patch(f"{SSA}._slitherin_available", return_value=True):
             result = run_slitherin(tmp_path, [], output_dir=tmp_path)
         assert result.tool == "slitherin"
         assert len(result.findings) == 1

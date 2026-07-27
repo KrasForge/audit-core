@@ -154,9 +154,17 @@ def test_call_in_loop_covers_every_sink():
 
 
 def test_call_in_loop_covers_value_option_call():
-    # The low-level `.call{...}(...)` (value/gas option) shape must be present.
+    # The low-level call-with-options sink must be covered. semgrep has no
+    # ellipsis form for the Solidity call-options brace, so `$T.call{...}(...)`
+    # does not parse and invalidated the whole rule; the option shapes are
+    # enumerated instead.
     blob = _pattern_text(_call_in_loop_rule())
-    assert ".call{...}(...)" in blob, "missing .call{...}(...) value-option sink"
+    for variant in (
+        "$T.call{value: $V}(...)",
+        "$T.call{gas: $G}(...)",
+        "$T.call(...)",
+    ):
+        assert variant in blob, f"missing low-level call sink: {variant}"
 
 
 def test_call_in_loop_uses_pattern_either_for_sinks():
