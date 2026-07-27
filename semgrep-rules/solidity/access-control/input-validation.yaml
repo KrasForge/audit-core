@@ -36,7 +36,7 @@ rules:
   - id: missing-zero-address-check
     patterns:
       - pattern: |
-          function $F(..., address $A, ...) ... {
+          function $F(..., address $A, ...) {
             ...
           }
       - metavariable-regex:
@@ -44,38 +44,38 @@ rules:
           regex: ^(set|update|change|initialize|initialise|__?init|configure|register|add)
       # require(a != address(0), ...) / require(a != address(0x0), ...) → safe
       - pattern-not: |
-          function $F(..., address $A, ...) ... {
+          function $F(..., address $A, ...) {
             ...
             require($A != address(0), ...);
             ...
           }
       - pattern-not: |
-          function $F(..., address $A, ...) ... {
+          function $F(..., address $A, ...) {
             ...
             require($A != address(0));
             ...
           }
       - pattern-not: |
-          function $F(..., address $A, ...) ... {
+          function $F(..., address $A, ...) {
             ...
             require($A != address(0x0), ...);
             ...
           }
       # if (a == address(0)) revert … → safe (custom-error revert style)
       - pattern-not: |
-          function $F(..., address $A, ...) ... {
+          function $F(..., address $A, ...) {
             ...
-            if ($A == address(0)) revert $E;
+            if ($A == address(0)) revert $E();
             ...
           }
       - pattern-not: |
-          function $F(..., address $A, ...) ... {
+          function $F(..., address $A, ...) {
             ...
             if ($A == address(0)) revert $E(...);
             ...
           }
       - pattern-not: |
-          function $F(..., address $A, ...) ... {
+          function $F(..., address $A, ...) {
             ...
             if ($A == address(0)) { ... }
             ...
@@ -102,41 +102,41 @@ rules:
   - id: missing-zero-address-check-constructor
     patterns:
       - pattern: |
-          constructor(..., address $A, ...) ... {
+          constructor(..., address $A, ...) {
             ...
           }
       - pattern-not: |
-          constructor(..., address $A, ...) ... {
+          constructor(..., address $A, ...) {
             ...
             require($A != address(0), ...);
             ...
           }
       - pattern-not: |
-          constructor(..., address $A, ...) ... {
+          constructor(..., address $A, ...) {
             ...
             require($A != address(0));
             ...
           }
       - pattern-not: |
-          constructor(..., address $A, ...) ... {
+          constructor(..., address $A, ...) {
             ...
             require($A != address(0x0), ...);
             ...
           }
       - pattern-not: |
-          constructor(..., address $A, ...) ... {
+          constructor(..., address $A, ...) {
             ...
-            if ($A == address(0)) revert $E;
+            if ($A == address(0)) revert $E();
             ...
           }
       - pattern-not: |
-          constructor(..., address $A, ...) ... {
+          constructor(..., address $A, ...) {
             ...
             if ($A == address(0)) revert $E(...);
             ...
           }
       - pattern-not: |
-          constructor(..., address $A, ...) ... {
+          constructor(..., address $A, ...) {
             ...
             if ($A == address(0)) { ... }
             ...

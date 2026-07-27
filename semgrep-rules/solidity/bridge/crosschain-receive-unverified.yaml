@@ -24,7 +24,7 @@ rules:
   - id: crosschain-receive-untrusted-remote
     patterns:
       - pattern: |
-          function $FUNC(...) ... {
+          function $FUNC(...) {
               ...
           }
       - metavariable-regex:
@@ -32,32 +32,32 @@ rules:
           regex: ^(_lzReceive|lzReceive|_nonblockingLzReceive|_blockingLzReceive|sgReceive|ccipReceive|_ccipReceive|onOFTReceived|_credit)$
       # peer / trusted-remote guards (LayerZero v1 & v2)
       - pattern-not: |
-          function $FUNC(...) ... {
+          function $FUNC(...) {
               ...
               _getPeerOrRevert(...);
               ...
           }
       - pattern-not: |
-          function $FUNC(...) ... {
+          function $FUNC(...) {
               ...
               require($A == $MAP[$K], ...);
               ...
           }
       - pattern-not: |
-          function $FUNC(...) ... {
+          function $FUNC(...) {
               ...
               require($MAP[$K] == $A, ...);
               ...
           }
       # boolean allowlist-mapping guard (CCIP / generic)
       - pattern-not: |
-          function $FUNC(...) ... {
+          function $FUNC(...) {
               ...
               require($MAP[$K], ...);
               ...
           }
       - pattern-not: |
-          function $FUNC(...) ... {
+          function $FUNC(...) {
               ...
               if ($A != $MAP[$K]) revert $E(...);
               ...
@@ -89,26 +89,26 @@ rules:
   - id: crosschain-blocking-receive-no-isolation
     patterns:
       - pattern: |
-          function $FUNC(...) ... {
+          function $FUNC(...) {
               ...
           }
       - metavariable-regex:
           metavariable: $FUNC
           regex: ^(_lzReceive|lzReceive|_blockingLzReceive)$
       - pattern-not: |
-          function $FUNC(...) ... {
+          function $FUNC(...) {
               ...
               try $X { ... } catch { ... }
               ...
           }
       - pattern-not: |
-          function $FUNC(...) ... {
+          function $FUNC(...) {
               ...
               try $X returns (...) { ... } catch { ... }
               ...
           }
       - pattern-not: |
-          function $FUNC(...) ... {
+          function $FUNC(...) {
               ...
               $A.excessivelySafeCall(...);
               ...
@@ -138,7 +138,7 @@ rules:
   - id: layerzero-v2-unverified-peer
     patterns:
       - pattern: |
-          function $FUNC(...) ... {
+          function $FUNC(...) {
               ...
           }
       - metavariable-regex:
@@ -147,38 +147,38 @@ rules:
       # the handler must consume the typed Origin struct (v2 surface)
       - pattern-either:
           - pattern: |
-              function $FUNC(Origin $O, ...) ... {
+              function $FUNC(Origin $O, ...) {
                   ...
               }
           - pattern: |
-              function $FUNC(Origin calldata $O, ...) ... {
+              function $FUNC(Origin calldata $O, ...) {
                   ...
               }
           - pattern: |
-              function $FUNC(Origin memory $O, ...) ... {
+              function $FUNC(Origin memory $O, ...) {
                   ...
               }
       # peer-binding guards
       - pattern-not: |
-          function $FUNC(...) ... {
+          function $FUNC(...) {
               ...
               _getPeerOrRevert(...);
               ...
           }
       - pattern-not: |
-          function $FUNC(...) ... {
+          function $FUNC(...) {
               ...
               _assertPeer(...);
               ...
           }
       - pattern-not: |
-          function $FUNC(...) ... {
+          function $FUNC(...) {
               ...
               require($A == $B.sender, ...);
               ...
           }
       - pattern-not: |
-          function $FUNC(...) ... {
+          function $FUNC(...) {
               ...
               require($PEERS[$K] == $B.sender, ...);
               ...
@@ -207,7 +207,7 @@ rules:
   - id: ccip-unverified-source
     patterns:
       - pattern: |
-          function $FUNC(...) ... {
+          function $FUNC(...) {
               ...
           }
       - metavariable-regex:
@@ -216,42 +216,42 @@ rules:
       # the handler must consume the CCIP Any2EVMMessage struct
       - pattern-either:
           - pattern: |
-              function $FUNC(Client.Any2EVMMessage memory $M, ...) ... {
+              function $FUNC(Client.Any2EVMMessage memory $M, ...) {
                   ...
               }
           - pattern: |
-              function $FUNC(Client.Any2EVMMessage calldata $M, ...) ... {
+              function $FUNC(Client.Any2EVMMessage calldata $M, ...) {
                   ...
               }
           - pattern: |
-              function $FUNC(Any2EVMMessage memory $M, ...) ... {
+              function $FUNC(Any2EVMMessage memory $M, ...) {
                   ...
               }
           - pattern: |
-              function $FUNC(Any2EVMMessage calldata $M, ...) ... {
+              function $FUNC(Any2EVMMessage calldata $M, ...) {
                   ...
               }
       # source-chain / sender allowlist guards
       - pattern-not: |
-          function $FUNC(...) ... {
+          function $FUNC(...) {
               ...
               require($ALLOW[$M.sourceChainSelector], ...);
               ...
           }
       - pattern-not: |
-          function $FUNC(...) ... {
+          function $FUNC(...) {
               ...
               require($M.sourceChainSelector == $SEL, ...);
               ...
           }
       - pattern-not: |
-          function $FUNC(...) ... {
+          function $FUNC(...) {
               ...
               require($ALLOW[$SENDER], ...);
               ...
           }
       - pattern-not: |
-          function $FUNC(...) ... {
+          function $FUNC(...) {
               ...
               if (!$ALLOW[$M.sourceChainSelector]) revert $E(...);
               ...
@@ -284,26 +284,26 @@ rules:
   - id: wormhole-unverified-emitter
     patterns:
       - pattern-inside: |
-          function $FUNC(...) ... {
+          function $FUNC(...) {
               ...
           }
       - pattern-either:
           - pattern: $CORE.parseAndVerifyVM(...)
           - pattern: $CORE.parseVM(...)
       - pattern-not-inside: |
-          function $FUNC(...) ... {
+          function $FUNC(...) {
               ...
               require($VM.emitterAddress == $A, ...);
               ...
           }
       - pattern-not-inside: |
-          function $FUNC(...) ... {
+          function $FUNC(...) {
               ...
               require($ALLOW[$VM.emitterChainId] == $VM.emitterAddress, ...);
               ...
           }
       - pattern-not-inside: |
-          function $FUNC(...) ... {
+          function $FUNC(...) {
               ...
               require($ALLOW[$VM.emitterAddress], ...);
               ...
@@ -331,32 +331,32 @@ rules:
   - id: wormhole-vaa-replay
     patterns:
       - pattern-inside: |
-          function $FUNC(...) ... {
+          function $FUNC(...) {
               ...
           }
       - pattern-either:
           - pattern: $CORE.parseAndVerifyVM(...)
           - pattern: $CORE.parseVM(...)
       - pattern-not-inside: |
-          function $FUNC(...) ... {
+          function $FUNC(...) {
               ...
               $CONSUMED[$VM.hash] = ...;
               ...
           }
       - pattern-not-inside: |
-          function $FUNC(...) ... {
+          function $FUNC(...) {
               ...
               require(!$CONSUMED[$VM.hash], ...);
               ...
           }
       - pattern-not-inside: |
-          function $FUNC(...) ... {
+          function $FUNC(...) {
               ...
               _replayProtect(...);
               ...
           }
       - pattern-not-inside: |
-          function $FUNC(...) ... {
+          function $FUNC(...) {
               ...
               _completeTransfer(...);
               ...
@@ -386,11 +386,11 @@ rules:
     patterns:
       - pattern-either:
           - pattern: |
-              function handle(uint32 $O, bytes32 $S, bytes calldata $B) ... {
+              function handle(uint32 $O, bytes32 $S, bytes calldata $B) {
                   ...
               }
           - pattern: |
-              function handle(uint32 $O, bytes32 $S, bytes memory $B) ... {
+              function handle(uint32 $O, bytes32 $S, bytes memory $B) {
                   ...
               }
       # gated-to-mailbox guard (modifier or in-body msg.sender check)
@@ -403,20 +403,20 @@ rules:
               ...
           }
       - pattern-not: |
-          function handle(uint32 $O, bytes32 $S, bytes $B3) ... {
+          function handle(uint32 $O, bytes32 $S, bytes $B3) {
               ...
               require(msg.sender == $MAILBOX, ...);
               ...
           }
       # remote-router / trusted-sender allowlist guards
       - pattern-not: |
-          function handle(uint32 $O, bytes32 $S, bytes $B3) ... {
+          function handle(uint32 $O, bytes32 $S, bytes $B3) {
               ...
               _mustHaveRemoteRouter(...);
               ...
           }
       - pattern-not: |
-          function handle(uint32 $O, bytes32 $S, bytes $B3) ... {
+          function handle(uint32 $O, bytes32 $S, bytes $B3) {
               ...
               require($ROUTERS[$O] == $S, ...);
               ...

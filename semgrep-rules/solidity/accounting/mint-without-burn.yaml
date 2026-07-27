@@ -15,11 +15,11 @@ rules:
 
   - id: mint-without-burn-internal
     patterns:
-      - pattern: _mint($...ARGS)
+      - pattern: _mint(...)
       - pattern-not-inside: |
           function $F(...) {
             ...
-            _burn($...BARGS);
+            _burn(...);
             ...
           }
     message: >-
@@ -37,18 +37,18 @@ rules:
   - id: mint-without-burn-proxy
     patterns:
       - pattern-either:
-          - pattern: $OBJ.mintForProxy($...ARGS)
-          - pattern: $OBJ.mint($...ARGS)
+          - pattern: $OBJ.mintForProxy(...)
+          - pattern: $OBJ.mint(...)
       - pattern-not-inside: |
           function $F(...) {
             ...
-            $OBJ2.burnForProxy($...BARGS);
+            $OBJ2.burnForProxy(...);
             ...
           }
       - pattern-not-inside: |
           function $F(...) {
             ...
-            $OBJ2.burn($...BARGS);
+            $OBJ2.burn(...);
             ...
           }
     message: >-

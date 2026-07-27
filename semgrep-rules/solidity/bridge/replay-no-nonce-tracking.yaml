@@ -17,7 +17,7 @@ rules:
   - id: bridge-receive-no-nonce-write
     patterns:
       - pattern: |
-          function $FUNC(..., uint256 $EXT_ID, ...) ... {
+          function $FUNC(..., uint256 $EXT_ID, ...) {
               ...
           }
       - metavariable-regex:
@@ -27,21 +27,21 @@ rules:
           metavariable: $EXT_ID
           regex: ^(externalId|nonce|messageId|txHash|withdrawalId|transferId|requestId|batchId)$
       - pattern-not: |
-          function $FUNC(..., uint256 $EXT_ID, ...) ... {
+          function $FUNC(..., uint256 $EXT_ID, ...) {
               ...
               $MAPPING[$EXT_ID] = ...;
               ...
           }
       - pattern-not: |
-          function $FUNC(..., uint256 $EXT_ID, ...) ... {
+          function $FUNC(..., uint256 $EXT_ID, ...) {
               ...
               require(!$MAPPING[$EXT_ID], ...);
               ...
           }
       - pattern-not: |
-          function $FUNC(..., uint256 $EXT_ID, ...) ... {
+          function $FUNC(..., uint256 $EXT_ID, ...) {
               ...
-              if ($MAPPING[$EXT_ID]) revert ...;
+              if ($MAPPING[$EXT_ID]) revert $ERR(...);
               ...
           }
     message: >-
@@ -61,7 +61,7 @@ rules:
   - id: bridge-receive-no-bytes32-nonce-write
     patterns:
       - pattern: |
-          function $FUNC(..., bytes32 $EXT_ID, ...) ... {
+          function $FUNC(..., bytes32 $EXT_ID, ...) {
               ...
           }
       - metavariable-regex:
@@ -71,21 +71,21 @@ rules:
           metavariable: $EXT_ID
           regex: ^(externalId|nonce|messageId|txHash|guid|messageGuid|withdrawalId|transferId)$
       - pattern-not: |
-          function $FUNC(..., bytes32 $EXT_ID, ...) ... {
+          function $FUNC(..., bytes32 $EXT_ID, ...) {
               ...
               $MAPPING[$EXT_ID] = ...;
               ...
           }
       - pattern-not: |
-          function $FUNC(..., bytes32 $EXT_ID, ...) ... {
+          function $FUNC(..., bytes32 $EXT_ID, ...) {
               ...
               require(!$MAPPING[$EXT_ID], ...);
               ...
           }
       - pattern-not: |
-          function $FUNC(..., bytes32 $EXT_ID, ...) ... {
+          function $FUNC(..., bytes32 $EXT_ID, ...) {
               ...
-              if ($MAPPING[$EXT_ID]) revert ...;
+              if ($MAPPING[$EXT_ID]) revert $ERR(...);
               ...
           }
     message: >-

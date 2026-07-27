@@ -56,13 +56,11 @@ rules:
           - pattern: $R.removeLiquidityETHSupportingFeeOnTransferTokens($T, $L, 0, $EM, ...)
           - pattern: $R.removeLiquidityETHSupportingFeeOnTransferTokens($T, $L, $TM, 0, ...)
           # ── named-field minimum-out set to 0 (V3 struct / 1inch / custom) ──
-          - pattern: "amountOutMinimum: 0"
-          - pattern: "amountOutMin: 0"
-          - pattern: "minAmountOut: 0"
-          - pattern: "minReturn: 0"
-          - pattern: "minReturnAmount: 0"
-          - pattern: "minOut: 0"
-          - pattern: "minTokensOut: 0"
+          # NOTE: a bare `field: value` is not a parseable Solidity expression,
+          # so these cannot be `pattern:` — semgrep rejects the rule outright
+          # and takes the whole ruleset down with it. Matched by regex instead,
+          # which is what the Python floor (mev_scan._MIN_OUT_FIELD_RE) does.
+          - pattern-regex: '\b(amountOutMinimum|amountOutMin|minAmountOut|minReturn|minReturnAmount|minOut|minTokensOut)\s*:\s*0\b'
     message: >-
       Swap / liquidity call passes `0` as its minimum-out (slippage) bound.
       With no lower bound the trade accepts any output and is trivially

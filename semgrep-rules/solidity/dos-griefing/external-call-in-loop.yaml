@@ -46,7 +46,13 @@ rules:
           - pattern: $T.send(...)
           - pattern: $T.safeTransfer(...)
           - pattern: $T.safeTransferFrom(...)
-          - pattern: $T.call{...}(...)
+          # NOTE: `$T.call{...}(...)` does not parse for Solidity — semgrep has
+          # no ellipsis form for the call-options brace. Enumerate the option
+          # shapes instead; `$T.call(...)` below covers the un-braced form.
+          - pattern: "$T.call{value: $V}(...)"
+          - pattern: "$T.call{gas: $G}(...)"
+          - pattern: "$T.call{value: $V, gas: $G}(...)"
+          - pattern: "$T.call{gas: $G, value: $V}(...)"
           - pattern: $T.call(...)
     message: >-
       External transfer or low-level call performed inside a loop

@@ -81,7 +81,7 @@ rules:
       - pattern: |
           function $FUNC(...) {
             ...
-            $SETTER($...ARGS);
+            $SETTER(...);
             ...
           }
       - metavariable-regex:

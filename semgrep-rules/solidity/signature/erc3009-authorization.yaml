@@ -89,56 +89,56 @@ rules:
   - id: erc3009-auth-not-consumed
     patterns:
       - pattern: |
-          function $F(...) ... {
+          function $F(...) {
             ...
           }
       - metavariable-regex:
           metavariable: $F
           regex: ^(transferWithAuthorization|receiveWithAuthorization)$
       - pattern-not: |
-          function $F(...) ... {
+          function $F(...) {
             ...
             _authorizationStates[$A][$N] = $V;
             ...
           }
       - pattern-not: |
-          function $F(...) ... {
+          function $F(...) {
             ...
             require(!_authorizationStates[$A][$N], ...);
             ...
           }
       - pattern-not: |
-          function $F(...) ... {
+          function $F(...) {
             ...
             _authStates[$A][$N] = $V;
             ...
           }
       - pattern-not: |
-          function $F(...) ... {
+          function $F(...) {
             ...
             usedAuthorizations[$K] = $V;
             ...
           }
       - pattern-not: |
-          function $F(...) ... {
+          function $F(...) {
             ...
             nonces[$A] = $V;
             ...
           }
       - pattern-not: |
-          function $F(...) ... {
+          function $F(...) {
             ...
             _markAuthorizationAsUsed(...);
             ...
           }
       - pattern-not: |
-          function $F(...) ... {
+          function $F(...) {
             ...
             _useCheckedNonce(...);
             ...
           }
       - pattern-not: |
-          function $F(...) ... {
+          function $F(...) {
             ...
             require(!authorizationState(...), ...);
             ...
@@ -167,56 +167,56 @@ rules:
   - id: erc3009-missing-validity-window
     patterns:
       - pattern: |
-          function $F(...) ... {
+          function $F(...) {
             ...
           }
       - metavariable-regex:
           metavariable: $F
           regex: ^(transferWithAuthorization|receiveWithAuthorization)$
       - pattern-not: |
-          function $F(...) ... {
+          function $F(...) {
             ...
             require(block.timestamp > $T, ...);
             ...
           }
       - pattern-not: |
-          function $F(...) ... {
+          function $F(...) {
             ...
             require(block.timestamp < $T, ...);
             ...
           }
       - pattern-not: |
-          function $F(...) ... {
+          function $F(...) {
             ...
             require($T < block.timestamp, ...);
             ...
           }
       - pattern-not: |
-          function $F(...) ... {
+          function $F(...) {
             ...
             require($T > block.timestamp, ...);
             ...
           }
       - pattern-not: |
-          function $F(...) ... {
+          function $F(...) {
             ...
             if (block.timestamp > $T) { ... }
             ...
           }
       - pattern-not: |
-          function $F(...) ... {
+          function $F(...) {
             ...
             require(now > $T, ...);
             ...
           }
       - pattern-not: |
-          function $F(...) ... {
+          function $F(...) {
             ...
             require(now < $T, ...);
             ...
           }
       - pattern-not: |
-          function $F(...) ... {
+          function $F(...) {
             ...
             require($T < now, ...);
             ...

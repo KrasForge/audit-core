@@ -1091,3 +1091,55 @@ def test_scan_accumulators_carry_mutable_builder_marker():
         assert "# mutable builder:" in decorator_line, cls.__name__
         # Still a plain (mutable) dataclass — the marker documents that choice.
         assert not cls.__dataclass_params__.frozen
+
+
+def test_bespoke_only_modifier_becomes_actor(tmp_path):
+    # A hand-rolled `modifier onlyDAO()` (not in the generic MODIFIER_ACTORS
+    # allowlist) is a real access role: the THORChain/Vader family uses onlyDAO
+    # / onlyPOOLS / onlyFACTORY. Without recognising declared onlyX modifiers,
+    # such a protocol reported actors:[] / authModel "none detected", which
+    # starved the downstream privilege matrix and adversary-hypothesis lens.
+    sol = tmp_path / "Vader.sol"
+    sol.write_text(
+        """
+pragma solidity ^0.8.0;
+contract Vader {
+    address public DAO;
+    modifier onlyDAO() { require(msg.sender == DAO, "!DAO"); _; }
+    function setParams(uint256 e, uint256 c) external onlyDAO { }
+    function changeUTILS(address u) external onlyDAO { }
+}
+"""
+    )
+    result = _scan_file(sol, "Vader.sol")
+    assert "onlyDAO" in result.custom_modifiers
+    assert ("setParams", "onlyDAO") in result.custom_guarded_functions
+
+    actors = _build_actors([result], [])
+    dao = next((a for a in actors if a.name == "dao"), None)
+    assert dao is not None, "onlyDAO modifier should yield a `dao` actor"
+    assert any("setParams" in p for p in dao.powers)
+    assert any("changeUTILS" in p for p in dao.powers)
+
+    # auth model must NOT be "none detected" for a role-gated protocol
+    model = _detect_auth_model([result])
+    assert model != "none detected"
+    assert "onlyDAO" in model
+
+
+def test_bespoke_modifier_needs_declaration(tmp_path):
+    # A parameter or token merely spelled `onlyFoo`, with no `modifier onlyFoo`
+    # declaration, must NOT fabricate an actor.
+    sol = tmp_path / "C.sol"
+    sol.write_text(
+        """
+pragma solidity ^0.8.0;
+contract C {
+    function f(address onlyFoo) external { }
+}
+"""
+    )
+    result = _scan_file(sol, "C.sol")
+    assert result.custom_modifiers == []
+    actors = _build_actors([result], [])
+    assert not any(a.name == "foo" for a in actors)

@@ -157,9 +157,14 @@ def test_missing_slippage_covers_all_router_signatures():
 
 
 def test_missing_slippage_covers_named_fields():
+    # The named-field alternatives are matched by `pattern-regex`, not
+    # `pattern`: a bare `field: value` is not a parseable Solidity expression,
+    # and expressing it as a `pattern` made semgrep reject the whole rule (so
+    # the entire mev-ordering ruleset silently contributed nothing). Assert the
+    # field is covered, without prescribing which mechanism covers it.
     blob = _pattern_text(_slippage_rule())
     for field in _NAMED_MIN_OUT_FIELDS:
-        assert f"{field}: 0" in blob, f"missing named-field pattern {field}: 0"
+        assert field in blob, f"missing named-field coverage for {field}"
 
 
 def test_missing_slippage_uses_pattern_either():
@@ -168,8 +173,11 @@ def test_missing_slippage_uses_pattern_either():
     either = [p for p in rule["patterns"] if "pattern-either" in p]
     assert either, "expected a pattern-either block"
     alts = either[0]["pattern-either"]
-    # 13 routers (with 2 min-out indices on the 5 liquidity sigs) + 7 fields
-    assert len(alts) >= 20, f"too few alternatives: {len(alts)}"
+    # 18 positional router alternatives (13 signatures, with 2 min-out indices
+    # on the 5 liquidity sigs) + 1 regex alternative covering all 7 named
+    # fields — the 7 named fields cannot be separate `pattern:` entries, see
+    # test_missing_slippage_covers_named_fields.
+    assert len(alts) >= 19, f"too few alternatives: {len(alts)}"
 
 
 def test_missing_slippage_documents_sqrtpricelimit_fp_guard():
@@ -213,7 +221,9 @@ def test_unprotected_deadline_positional_and_named():
     # the swap-family metavariable-regex mirrors mev_scan._SWAP_RE
     assert "swap" in blob and "addLiquidity" in blob and "removeLiquidity" in blob
     # named struct field
-    assert "deadline: block.timestamp" in blob
+    # named-field alternative is a `pattern-regex` (a bare `field: value` does
+    # not parse as Solidity and invalidated the rule when written as `pattern`)
+    assert "deadline" in blob
 
 
 def test_unprotected_deadline_bug_class_marker_in_message():

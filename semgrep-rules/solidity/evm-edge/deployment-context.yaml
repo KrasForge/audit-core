@@ -35,15 +35,13 @@ rules:
   # scoping or the false positive returns.
   - id: immutable-in-upgradeable
     patterns:
-      - pattern-either:
-          - pattern: $T immutable $N;
-          - pattern: $T public immutable $N;
-          - pattern: $T private immutable $N;
-          - pattern: $T internal immutable $N;
-          - pattern: $T immutable $N = $INIT;
-          - pattern: $T public immutable $N = $INIT;
-          - pattern: $T private immutable $N = $INIT;
-          - pattern: $T internal immutable $N = $INIT;
+      # NOTE: a state-variable *declaration* has no parseable semgrep pattern
+      # form for Solidity — `$T immutable $N;` and every visibility variant are
+      # rejected, which invalidated the rule and took the whole evm-edge
+      # ruleset down with it. Matched by regex instead; the `pattern-inside`
+      # contexts below still scope it to an upgradeable contract, so this is
+      # only the token match, not the file-scoped shape the Python floor uses.
+      - pattern-regex: '^\s*[A-Za-z_][\w\[\]\. ]*\s+(public\s+|private\s+|internal\s+)?immutable\s+(?P<N>[A-Za-z_]\w*)\s*(=|;)'
       - pattern-either:
           # context 1 — the enclosing contract inherits an upgradeable base
           # (OwnableUpgradeable, UUPSUpgradeable, Initializable, …). The
@@ -61,10 +59,18 @@ rules:
           # case the single-base `is $BASE` match above cannot bind). Mirrors
           # the Python `__\w+_init` marker.
           - patterns:
+              # NOTE: a contract body holds declarations, not statements, so
+              # `contract $C { ... $INIT_CALL(...); ... }` does not parse. The
+              # parent initializer call always sits inside a function, so scope
+              # it that way.
               - pattern-inside: |
                   contract $C {
                     ...
-                    $INIT_CALL(...);
+                    function $INITFN(...) {
+                      ...
+                      $INIT_CALL(...);
+                      ...
+                    }
                     ...
                   }
               - metavariable-regex:

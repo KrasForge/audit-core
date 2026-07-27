@@ -37,74 +37,74 @@ rules:
   - id: permit2-sigtransfer-nonce-not-consumed
     patterns:
       - pattern: |
-          function $F(...) ... {
+          function $F(...) {
             ...
           }
       - metavariable-regex:
           metavariable: $F
           regex: ^(permitTransferFrom|permitWitnessTransferFrom)$
       - pattern-not: |
-          function $F(...) ... {
+          function $F(...) {
             ...
             _useUnorderedNonce(...);
             ...
           }
       - pattern-not: |
-          function $F(...) ... {
+          function $F(...) {
             ...
             $X = _useUnorderedNonce(...);
             ...
           }
       - pattern-not: |
-          function $F(...) ... {
+          function $F(...) {
             ...
             _useNonce(...);
             ...
           }
       - pattern-not: |
-          function $F(...) ... {
+          function $F(...) {
             ...
             _useCheckedNonce(...);
             ...
           }
       - pattern-not: |
-          function $F(...) ... {
+          function $F(...) {
             ...
             nonceBitmap[$K] |= $V;
             ...
           }
       - pattern-not: |
-          function $F(...) ... {
+          function $F(...) {
             ...
             nonceBitmap[$K1][$K2] |= $V;
             ...
           }
       - pattern-not: |
-          function $F(...) ... {
+          function $F(...) {
             ...
             nonceBitmap[$K] = $V;
             ...
           }
       - pattern-not: |
-          function $F(...) ... {
+          function $F(...) {
             ...
             bitmap[$K] |= $V;
             ...
           }
       - pattern-not: |
-          function $F(...) ... {
+          function $F(...) {
             ...
             bitmap[$K] = $V;
             ...
           }
       - pattern-not: |
-          function $F(...) ... {
+          function $F(...) {
             ...
             usedNonces[$K] = $V;
             ...
           }
       - pattern-not: |
-          function $F(...) ... {
+          function $F(...) {
             ...
             nonces[$A] = $V;
             ...
@@ -134,7 +134,7 @@ rules:
   - id: permit2-witness-unbound
     patterns:
       - pattern: |
-          function $F(...) ... {
+          function $F(...) {
             ...
           }
       - metavariable-regex:
@@ -142,44 +142,44 @@ rules:
           regex: ^permitWitnessTransferFrom$
       # witness hashed into the EIP-712 digest → bound (safe)
       - pattern-not: |
-          function $F(...) ... {
+          function $F(...) {
             ...
             $T $H = keccak256(abi.encode(..., witness, ...));
             ...
           }
       - pattern-not: |
-          function $F(...) ... {
+          function $F(...) {
             ...
             $H = keccak256(abi.encode(..., witness, ...));
             ...
           }
       - pattern-not: |
-          function $F(...) ... {
+          function $F(...) {
             ...
             $T $H = abi.encode(..., witness, ...);
             ...
           }
       - pattern-not: |
-          function $F(...) ... {
+          function $F(...) {
             ...
             $H = abi.encode(..., witness, ...);
             ...
           }
       - pattern-not: |
-          function $F(...) ... {
+          function $F(...) {
             ...
             abi.encode(..., witness, ...);
             ...
           }
       # witness threaded into any digest / verify helper → bound (safe)
       - pattern-not: |
-          function $F(...) ... {
+          function $F(...) {
             ...
             $HELPER(..., witness, ...);
             ...
           }
       - pattern-not: |
-          function $F(...) ... {
+          function $F(...) {
             ...
             $X = $HELPER(..., witness, ...);
             ...
@@ -210,7 +210,7 @@ rules:
   - id: permit2-allowance-expiration-ignored
     patterns:
       - pattern: |
-          function $F(..., $PT $ARG, ...) ... {
+          function $F(..., $PT $ARG, ...) {
             ...
           }
       - metavariable-regex:
@@ -221,47 +221,47 @@ rules:
           regex: ^(IAllowanceTransfer\.)?(PermitSingle|PermitBatch|PermitDetails)$
       # expiration read into a local → honoured (safe)
       - pattern-not: |
-          function $F(..., $PT $ARG, ...) ... {
+          function $F(..., $PT $ARG, ...) {
             ...
             $T $E = $D.expiration;
             ...
           }
       - pattern-not: |
-          function $F(..., $PT $ARG, ...) ... {
+          function $F(..., $PT $ARG, ...) {
             ...
             $E = $D.expiration;
             ...
           }
       # expiration stored into allowance state → honoured (safe)
       - pattern-not: |
-          function $F(..., $PT $ARG, ...) ... {
+          function $F(..., $PT $ARG, ...) {
             ...
             $MAP[$K].expiration = $V;
             ...
           }
       - pattern-not: |
-          function $F(..., $PT $ARG, ...) ... {
+          function $F(..., $PT $ARG, ...) {
             ...
             $MAP[$K1][$K2].expiration = $V;
             ...
           }
       # expiration window enforced → honoured (safe)
       - pattern-not: |
-          function $F(..., $PT $ARG, ...) ... {
+          function $F(..., $PT $ARG, ...) {
             ...
             require($D.expiration >= block.timestamp, ...);
             ...
           }
       - pattern-not: |
-          function $F(..., $PT $ARG, ...) ... {
+          function $F(..., $PT $ARG, ...) {
             ...
             require(block.timestamp <= $D.expiration, ...);
             ...
           }
       - pattern-not: |
-          function $F(..., $PT $ARG, ...) ... {
+          function $F(..., $PT $ARG, ...) {
             ...
-            if ($D.expiration < block.timestamp) revert $ERR;
+            if ($D.expiration < block.timestamp) revert $ERR();
             ...
           }
     message: >-
