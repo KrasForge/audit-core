@@ -550,7 +550,9 @@ def _parse_wake_sarif(raw: str, staged_root: Path) -> list[StaticAnalysisFinding
             if not isinstance(res, dict):
                 continue
             rule = (res.get("rule") or {}).get("id") or "wake"
-            raw_sev = _WAKE_SARIF_LEVEL.get(res.get("level"), "info")
+            level = res.get("level")
+            raw_sev = _WAKE_SARIF_LEVEL.get(
+                level if isinstance(level, str) else "", "info")
             loc = ((res.get("locations") or [{}])[0].get("physicalLocation")
                    or {})
             uri = (loc.get("artifactLocation") or {}).get("uri") or ""
@@ -563,7 +565,7 @@ def _parse_wake_sarif(raw: str, staged_root: Path) -> list[StaticAnalysisFinding
             findings.append(StaticAnalysisFinding(
                 detector=rule,
                 severity=_normalize_severity("wake", raw_sev),
-                rawSeverity=res.get("level") or "note",
+                rawSeverity=level if isinstance(level, str) else "note",
                 file=uri,
                 line=int(line) if isinstance(line, int) else 0,
                 description=desc[:500],
