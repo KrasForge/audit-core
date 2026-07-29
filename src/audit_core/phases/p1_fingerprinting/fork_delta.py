@@ -685,7 +685,8 @@ def _fetched_base_source(
 ) -> str | None:
     """Read a base contract from a fetched upstream checkout, if one resolves."""
     from audit_core.phases.p1_fingerprinting.upstream_fetch import (
-        ensure_upstream, preferred_ref,
+        ensure_upstream,
+        preferred_ref,
     )
 
     base = fork_base_index().get(f"{base_name}@{version}")
@@ -712,7 +713,8 @@ def resolved_upstreams(bases: list[tuple[str, str]]) -> dict[str, dict]:
     against or the run is not reproducible.
     """
     from audit_core.phases.p1_fingerprinting.upstream_fetch import (
-        ensure_upstream, preferred_ref,
+        ensure_upstream,
+        preferred_ref,
     )
 
     out: dict[str, dict] = {}
@@ -803,7 +805,10 @@ def _is_consistent_rename(base_text: str, fork_text: str) -> bool:
         return False
     forward: dict[str, str] = {}
     reverse: dict[str, str] = {}
-    for b, f in zip(base_ids, fork_ids):
+    # Lengths are equal by the guard above; `strict` makes that an assertion
+    # rather than a comment, so a future edit to either extractor fails loudly
+    # instead of silently comparing a truncated pair.
+    for b, f in zip(base_ids, fork_ids, strict=True):
         if forward.setdefault(b, f) != f or reverse.setdefault(f, b) != b:
             return False
     return True

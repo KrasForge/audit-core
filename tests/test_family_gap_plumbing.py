@@ -16,7 +16,6 @@ from audit_core.phases.p5_dynamic_analysis.semi_automated_testing import (
     _harness_coverage,
 )
 
-
 # -- the verdict survives the rebuild ----------------------------------------
 
 def _folded() -> dict:

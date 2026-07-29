@@ -9,7 +9,12 @@ description = "Web3 security automation framework"
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"
-dependencies = ["mcp>=1.0.0"]
+# Capped below 2.0: `mcp` 2.0.0 removed `mcp.server.fastmcp`, which
+# `mcp_server.py` imports at module scope, so an unbounded `>=1.0.0` started
+# resolving to a version the server cannot import the moment 2.0 shipped —
+# taking every test that touches the MCP surface with it. Migrating to the 2.0
+# API is real work; this restores a buildable tree meanwhile.
+dependencies = ["mcp>=1.0.0,<2"]
 keywords = [
   "security",
   "smart-contracts",
