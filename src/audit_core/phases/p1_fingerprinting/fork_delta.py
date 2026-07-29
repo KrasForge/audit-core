@@ -55,6 +55,10 @@ class ForkBaseContract:
     signatures: tuple[str, ...]
     selectors: tuple[str, ...]
     source_hash: str = ""
+    # Path of this contract inside the upstream tree, so a fetched checkout can
+    # be read without re-deriving the location from the contract name (upstream
+    # layouts nest, and a name is not a path: ``Governance/Comp.sol``).
+    path: str = ""
 
     def to_dict(self) -> dict:
         return {
@@ -62,6 +66,7 @@ class ForkBaseContract:
             "signatures": list(self.signatures),
             "selectors": list(self.selectors),
             "sourceHash": self.source_hash,
+            "path": self.path,
         }
 
 
@@ -73,6 +78,11 @@ class ForkBase:
     version: str
     source_url: str
     contracts: tuple[ForkBaseContract, ...]
+    # Where to obtain the upstream tree when no snapshot is vendored. Empty
+    # ``repo_url`` means this base is snapshot-only and is never fetched.
+    repo_url: str = ""
+    contracts_path: str = "contracts"
+    default_ref: str = ""
 
     @property
     def key(self) -> str:
@@ -113,9 +123,14 @@ def _snapshot_hash(base_name: str, version: str, contract: str) -> str:
     snapshot at load time (``load_fork_bases`` is cached, so once per process),
     which keeps the descriptors human-editable and the two in step. A base with
     no snapshot — or an unreadable one — keeps the empty hash and stays
-    coverage-matched. (``base_source`` is defined with the delta stage below.)
+    coverage-matched.
+
+    Reads the *vendored* snapshot only, never the fetched fallback: this runs
+    while ``load_fork_bases`` is still building the registry, so consulting the
+    fetch path (which looks a base up by key) would re-enter the loader, and it
+    would put a network round-trip inside registry construction.
     """
-    text = base_source(base_name, version, contract)
+    text = _vendored_source(base_name, version, contract)
     return source_hash(text) if text else ""
 
 
@@ -136,12 +151,21 @@ def _parse_base(data: dict) -> ForkBase:
             signatures=sigs,
             selectors=_selectors_for(sigs),
             source_hash=declared or _snapshot_hash(name, version, cname),
+            path=c.get("path") or "",
         ))
+    repo = data.get("repo") or {}
+    source_url = data.get("sourceUrl", "")
     return ForkBase(
         name=name,
         version=version,
-        source_url=data.get("sourceUrl", ""),
+        source_url=source_url,
         contracts=tuple(contracts),
+        repo_url=(repo.get("url") or "") if isinstance(repo, dict) else "",
+        contracts_path=(
+            (repo.get("contractsPath") or "contracts")
+            if isinstance(repo, dict) else "contracts"
+        ),
+        default_ref=(repo.get("defaultRef") or "") if isinstance(repo, dict) else "",
     )
 
 
@@ -189,6 +213,26 @@ _MIN_MATCHED = 5
 # attribute it.
 _MIN_BASE_SELECTORS = 5
 
+# ...and the match must run in BOTH directions. ``_MIN_COVERAGE`` measures only
+# how much of the *base* the target contains, so a large contract that merely
+# embeds a small base scores 1.0 on a base that explains a minority of it. On a
+# Compound V2 fork, ``Blo.sol`` — Compound's ``Comp.sol``, a governance token
+# with delegation and vote checkpoints, 11 changed lines out of 303 — matched
+# solmate ``ERC20`` at 0.833 because 10 of solmate's 12 selectors are the plain
+# ERC20 surface every token has. All three shipped bases matched it; solmate won
+# by 0.014. Only 10 of Blo's 19 selectors were explained, and the other 9
+# (``delegateBySig``, ``getPriorVotes``, ``checkpoints``, ...) are precisely the
+# ones that identify the real upstream.
+#
+# A fork *looks like* its base; it does not merely *contain* it. Requiring the
+# base to explain most of the target's surface too costs nothing on a genuine
+# fork (every legitimate case in the test corpus scores 1.0 in both directions)
+# and, importantly, makes "no confident base" the answer when the true upstream
+# is absent from the registry — which is the honest degradation. Without it a
+# missing base silently resolves to a wrong one, and a wrong lineage sends the
+# reviewer to diff against upstream code the target never derived from.
+_MIN_TARGET_COVERAGE = 0.6
+
 _TYPE_ALIASES = {"uint": "uint256", "int": "int256", "byte": "bytes1"}
 
 _FUNC_RE = re.compile(r"function\s+(\w+)\s*\(([^)]*)\)([^{;]*)", re.DOTALL)
@@ -223,6 +267,11 @@ class ForkMatch:
     confidence: float
     matched_selectors: int
     base_selectors: int
+    # Fraction of the *target's* surface the base explains. ``confidence`` is the
+    # other direction (fraction of the base present in the target); a genuine
+    # fork scores high on both, and recording it makes a near-miss legible
+    # instead of silently absent.
+    target_coverage: float = 0.0
     # Bases that tie the chosen one exactly (``name@version/Contract``). Several
     # registry entries carry byte-identical selector sets — OZ and solmate
     # ERC4626 both expose the same 16 — and the tie used to be broken silently by
@@ -239,6 +288,7 @@ class ForkMatch:
             "confidence": self.confidence,
             "matchedSelectors": self.matched_selectors,
             "baseSelectors": self.base_selectors,
+            "targetCoverage": self.target_coverage,
             "alternativeBases": list(self.alternatives),
         }
 
@@ -398,8 +448,8 @@ def _public_var_signatures(
     return sigs
 
 
-def extract_selectors(source_text: str) -> tuple[str, ...]:
-    """Derive the selector set of a source's external/public surface.
+def extract_signatures(source_text: str) -> tuple[str, ...]:
+    """Canonical signatures of a source's external/public surface.
 
     Covers both explicit external/public functions and the getters generated by
     public state variables, so a real contract (which exposes much of its ERC20
@@ -408,15 +458,19 @@ def extract_selectors(source_text: str) -> tuple[str, ...]:
     is *not* part of the ABI, but it used to add a selector — enough to push an
     unrelated contract over the coverage floor, and enough to keep a base
     function that a real fork commented out looking present (#2851).
+
+    Split out of ``extract_selectors`` so a registry descriptor can be generated
+    from a cloned upstream with the *same* extractor the matcher uses. Typing the
+    signature list by hand is how a base's recorded surface drifts from what the
+    matcher actually computes for a target.
     """
     text = _code_only(source_text)
     out: list[str] = []
     udts = _user_defined_types(text)
 
     def add(sig: str) -> None:
-        sel = function_selector(sig)
-        if sel not in out:
-            out.append(sel)
+        if sig not in out:
+            out.append(sig)
 
     for m in _FUNC_RE.finditer(text):
         name, params, mods = m.group(1), m.group(2), m.group(3)
@@ -425,6 +479,20 @@ def extract_selectors(source_text: str) -> tuple[str, ...]:
         add(f"{name}({_canonical_params(params, udts)})")
     for sig in _public_var_signatures(text, udts):
         add(sig)
+    return tuple(out)
+
+
+def extract_selectors(source_text: str) -> tuple[str, ...]:
+    """Derive the selector set of a source's external/public surface.
+
+    Deduplicates on the *selector*, not the signature: two distinct signatures
+    cannot collide in practice, but a duplicate declaration can repeat one.
+    """
+    out: list[str] = []
+    for sig in extract_signatures(source_text):
+        sel = function_selector(sig)
+        if sel not in out:
+            out.append(sel)
     return tuple(out)
 
 
@@ -490,10 +558,16 @@ def match_contract(
             coverage = matched / len(base_sels)
             if coverage < _MIN_COVERAGE or matched < _MIN_MATCHED:
                 continue
+            # Both directions, per _MIN_TARGET_COVERAGE: a base that explains a
+            # minority of the target is an embedded component, not the lineage.
+            target_coverage = matched / len(target) if target else 0.0
+            if target_coverage < _MIN_TARGET_COVERAGE:
+                continue
             cand = ForkMatch(
                 contract=name, fork_base=base.name, version=base.version,
                 base_contract=c.name, confidence=round(coverage, 4),
                 matched_selectors=matched, base_selectors=len(base_sels),
+                target_coverage=round(target_coverage, 4),
             )
             rank = (cand.confidence, cand.matched_selectors)
             if best is None or rank > (best.confidence, best.matched_selectors):
@@ -579,17 +653,84 @@ def sources_root() -> Path:
 
 
 def base_source(base_name: str, version: str, contract: str) -> str | None:
-    """Return the vendored canonical source for a base contract, if shipped.
+    """Return the canonical source for a base contract, if obtainable.
 
-    Snapshots live under ``json/forkbases/sources/<name>@<version>/<Contract>.sol``.
-    The registry grows over time, so a missing snapshot returns None and the
-    caller skips the diff gracefully.
+    Two sources, vendored first: a snapshot under
+    ``json/forkbases/sources/<name>@<version>/<Contract>.sol`` is deterministic and
+    works offline, so it wins when present. Otherwise the base's registry entry is
+    consulted for a ``repo`` block and the upstream is fetched into a local cache
+    (see :mod:`upstream_fetch`) — vendoring every base's source does not scale, and
+    an unfetchable base is what left ``reviewOrder`` empty for a correctly
+    identified fork.
+
+    Returns None when neither is available; the caller skips the diff gracefully.
     """
+    return (
+        _vendored_source(base_name, version, contract)
+        or _fetched_base_source(base_name, version, contract)
+    )
+
+
+def _vendored_source(base_name: str, version: str, contract: str) -> str | None:
+    """Read a vendored snapshot. Pure filesystem — safe during registry load."""
     path = sources_root() / f"{base_name}@{version}" / f"{contract}.sol"
     try:
         return path.read_text() if path.is_file() else None
     except OSError:
         return None
+
+
+def _fetched_base_source(
+    base_name: str, version: str, contract: str,
+) -> str | None:
+    """Read a base contract from a fetched upstream checkout, if one resolves."""
+    from audit_core.phases.p1_fingerprinting.upstream_fetch import (
+        ensure_upstream, preferred_ref,
+    )
+
+    base = fork_base_index().get(f"{base_name}@{version}")
+    if base is None or not base.repo_url:
+        return None
+    resolved = ensure_upstream(
+        base.name, base.version, base.repo_url,
+        preferred_ref(base.version, base.default_ref),
+    )
+    if resolved is None:
+        return None
+    entry = next((c for c in base.contracts if c.name == contract), None)
+    # The recorded path is authoritative; fall back to the conventional layout
+    # for descriptors written before ``path`` was carried.
+    rel = (entry.path if entry and entry.path
+           else f"{base.contracts_path}/{contract}.sol")
+    return resolved.read(rel)
+
+
+def resolved_upstreams(bases: list[tuple[str, str]]) -> dict[str, dict]:
+    """Provenance for each base whose upstream was fetched: the exact commit.
+
+    Resolution is live, so the artefact has to say which tree the delta was taken
+    against or the run is not reproducible.
+    """
+    from audit_core.phases.p1_fingerprinting.upstream_fetch import (
+        ensure_upstream, preferred_ref,
+    )
+
+    out: dict[str, dict] = {}
+    for name, version in bases:
+        base = fork_base_index().get(f"{name}@{version}")
+        if base is None or not base.repo_url:
+            continue
+        resolved = ensure_upstream(
+            base.name, base.version, base.repo_url,
+            preferred_ref(base.version, base.default_ref),
+        )
+        if resolved is not None:
+            out[base.key] = {
+                "repoUrl": base.repo_url,
+                "ref": resolved.ref,
+                "commit": resolved.commit,
+            }
+    return out
 
 
 def _blank_block_comments(text: str) -> str:
@@ -614,10 +755,83 @@ def _prep(text: str) -> tuple[list[str], list[str]]:
     return orig, norm
 
 
+# Tokens a compiler-version migration adds or rewrites without changing what the
+# code does. A fork that also moves pragma is the common case (0.5 -> 0.6 stamps
+# ``override``/``virtual`` on nearly every function), and those edits otherwise
+# outnumber the semantic delta several to one.
+_MIGRATION_TOKENS = re.compile(
+    r"\b(?:override|virtual|abstract|calldata|memory|constructor)\b|"
+    r"\breceive\s*\(|\bfallback\s*\(|\bfunction\s*\(\s*\)|"
+    r"\breturndatasize\b|\bemit\b|SPDX-License-Identifier"
+)
+_PRAGMA_RE = re.compile(r"pragma\s+solidity[^;]*;?")
+# ``xs.length--`` became ``xs.pop()`` in 0.6.
+_LENGTH_POP_RE = re.compile(r"\.pop\s*\(\s*\)|\.length\s*--")
+_STRING_LITERAL_RE = re.compile(r"'[^']*'|\"[^\"]*\"")
+_IDENT_RE = re.compile(r"[A-Za-z_$][A-Za-z0-9_$]*")
+
+
+def _migration_normalised(text: str) -> str:
+    """Text with compiler-migration syntax removed, for equivalence testing."""
+    t = _PRAGMA_RE.sub(" ", text)
+    t = _MIGRATION_TOKENS.sub(" ", t)
+    t = _LENGTH_POP_RE.sub(" ", t)
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def _is_consistent_rename(base_text: str, fork_text: str) -> bool:
+    """True when the two sides differ only by a consistent identifier renaming.
+
+    A fork that renames the upstream's token (``Comp`` -> ``Blo``) rewrites every
+    mention of it, producing hunks whose code is structurally identical. Those
+    carry no security meaning, but they touch value/auth-shaped lines and so
+    score like real changes: on a Compound fork the single highest-ranked hunk in
+    the whole run was ``Blo blo = Blo(getCompAddress())`` — a pure rename sitting
+    above an injected admin setter.
+
+    Requires a *bijection*: ``a -> b`` everywhere and nothing else maps to ``b``.
+    A one-way or many-to-one mapping is a real edit, not a rename.
+    """
+    base_tokens = _IDENT_RE.split(base_text)
+    fork_tokens = _IDENT_RE.split(fork_text)
+    # Everything that is not an identifier must be untouched.
+    if base_tokens != fork_tokens:
+        return False
+    base_ids = _IDENT_RE.findall(base_text)
+    fork_ids = _IDENT_RE.findall(fork_text)
+    if len(base_ids) != len(fork_ids) or base_ids == fork_ids:
+        return False
+    forward: dict[str, str] = {}
+    reverse: dict[str, str] = {}
+    for b, f in zip(base_ids, fork_ids):
+        if forward.setdefault(b, f) != f or reverse.setdefault(f, b) != b:
+            return False
+    return True
+
+
 def _classify_replace(base_block: list[str], fork_block: list[str]) -> str:
-    """modified-constant when only numeric/hex literals changed, else -logic."""
-    base_masked = _NUM_RE.sub("N", " ".join(base_block))
-    fork_masked = _NUM_RE.sub("N", " ".join(fork_block))
+    """Classify a replacement, cheapest-to-dismiss kinds first.
+
+    ``migration``/``cosmetic-string``/``rename`` are *noise* kinds: real edits
+    that carry no security meaning. They are classified rather than dropped —
+    ranked last, never hidden, because a suppressed hunk is how a real change
+    disappears, and the heuristics here are good but not proofs.
+    """
+    base_text = " ".join(base_block)
+    fork_text = " ".join(fork_block)
+
+    # Only string literals differ: a revert-message reword, an import path
+    # rewritten for a renamed file. The code around them is byte-identical.
+    if (_STRING_LITERAL_RE.sub('""', base_text)
+            == _STRING_LITERAL_RE.sub('""', fork_text)):
+        return "cosmetic-string"
+    if _migration_normalised(base_text) == _migration_normalised(fork_text):
+        return "migration"
+    if _is_consistent_rename(base_text, fork_text):
+        return "rename"
+
+    base_masked = _NUM_RE.sub("N", base_text)
+    fork_masked = _NUM_RE.sub("N", fork_text)
     return "modified-constant" if base_masked == fork_masked else "modified-logic"
 
 
@@ -725,7 +939,16 @@ _RISK_PATTERNS = {
 
 _KIND_WEIGHTS = {
     "modified-logic": 1.0, "added": 1.0, "removed": 0.5, "modified-constant": 0.5,
+    "cosmetic-string": 0.0, "migration": 0.0, "rename": 0.0,
 }
+
+# Kinds that are real edits carrying no security meaning. They stay in the
+# artefact and in the review queue — hiding a hunk is how a real change goes
+# missing, and these are heuristics — but they sort strictly below every
+# semantic hunk so they cannot displace one. On a Compound fork this is the
+# difference between opening the queue on a `Comp`->`Blo` rename and opening it
+# on the injected `_setCompAddress`.
+_NOISE_KINDS = frozenset({"cosmetic-string", "migration", "rename"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -736,10 +959,16 @@ class ScoredHunk:
     score: float
     risk_tags: tuple[str, ...]
 
+    @property
+    def noise(self) -> bool:
+        """A real edit with no security meaning (migration, rename, wording)."""
+        return self.hunk.kind in _NOISE_KINDS
+
     def to_dict(self) -> dict:
         d = self.hunk.to_dict()
         d["score"] = self.score
         d["riskTags"] = list(self.risk_tags)
+        d["noise"] = self.noise
         return d
 
 
@@ -782,7 +1011,9 @@ def rank_hunks(
         for h in hunks
         for s, t in [score_hunk(h, boost_files)]
     ]
-    scored.sort(key=lambda s: (-s.score, s.hunk.file, s.hunk.start_line))
+    # Noise sorts strictly below every semantic hunk, whatever it scores: a
+    # rename can touch value- and auth-shaped lines and out-score a real change.
+    scored.sort(key=lambda s: (s.noise, -s.score, s.hunk.file, s.hunk.start_line))
     return scored
 
 
@@ -828,11 +1059,28 @@ def run_fork_delta(
         entry = match.to_dict()
         entry["file"] = path
         entry["snapshotAvailable"] = base_text is not None
+        entry["baseSourcePath"] = _base_path(match)
         entry["changedHunks"] = [s.to_dict() for s in scored]
         forks.append(entry)
 
-    scored_all.sort(key=lambda s: (-s.score, s.hunk.file, s.hunk.start_line))
-    return {"forks": forks, "reviewOrder": review_order(scored_all)}
+    scored_all.sort(key=lambda s: (s.noise, -s.score, s.hunk.file, s.hunk.start_line))
+    return {
+        "forks": forks,
+        "reviewOrder": review_order(scored_all),
+        # Which upstream tree each delta was actually taken against.
+        "upstreams": resolved_upstreams(
+            sorted({(f["forkBase"], f["version"]) for f in forks})
+        ),
+    }
+
+
+def _base_path(match: ForkMatch) -> str:
+    """Upstream path the match was diffed against, for the artefact."""
+    base = fork_base_index().get(f"{match.fork_base}@{match.version}")
+    if base is None:
+        return ""
+    entry = next((c for c in base.contracts if c.name == match.base_contract), None)
+    return entry.path if entry else ""
 
 
 _SKIP_DIRS = {"lib", "node_modules", "out", ".git", "test", "tests", "mocks"}

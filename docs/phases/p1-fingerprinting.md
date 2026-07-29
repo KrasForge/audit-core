@@ -108,6 +108,36 @@ the modified hunks — **the bug usually lives in the diff** (route to
 [`/fork-delta`](../phases.md)). `zk_provenance` checks verifier-key/ceremony provenance for
 ZK targets.
 
+### Fork-delta upstream resolution
+
+The registry under `json/forkbases/` is a **lineage registry**: it records what an upstream
+is and where to get it, not a vendored copy of its source. When a matched base has no
+vendored snapshot, `fork_delta` **clones it into a local cache** and diffs against the tree
+pinned by the descriptor's `version`. This is the only p1 stage that touches the network.
+
+| | |
+|---|---|
+| `AUDIT_CORE_OFFLINE=1` | Disable fetching. A base with no vendored snapshot then reports `snapshotAvailable: false` and contributes no hunks, exactly as before. |
+| `AUDIT_CORE_FORKBASE_CACHE` | Override the cache directory (default `$XDG_CACHE_HOME/audit-core/forkbases`). |
+
+Fetching degrades gracefully — no network, no `git`, an unreachable host or a bad ref all
+leave the identification intact and the diff empty; the phase never fails on it. The
+artefact's `upstreams` block records the **resolved commit** for every base actually
+fetched, so a live resolution still yields a reproducible run.
+
+Each changed hunk carries a `noise` flag. Migration churn (`override`/`virtual` from a
+compiler bump), consistent symbol renames, and revert-message rewording are classified as
+`migration` / `rename` / `cosmetic-string` and sort strictly below every semantic hunk —
+they are **demoted, never hidden**, since the classification is a heuristic and a suppressed
+hunk is how a real change goes missing. On a Compound V2 fork this separates 30 semantic
+hunks from 99 noise ones, putting an injected admin setter at the top of the queue instead
+of a `Comp`→`Blo` rename.
+
+Add a base with `scripts/gen_fork_base.py`, which reads a checkout of the upstream and
+extracts each contract's surface with the same extractor the matcher runs against targets.
+Register the **variants** an upstream ships (Compound's `ComptrollerG1..G7`): with them in
+the registry, coverage picks the generation a fork actually derives from.
+
 ## Tools
 
 The p1 gate exposes **31 MCP tools**. Names are the MCP handles; each has a

@@ -137,3 +137,115 @@ def test_identify_forks_over_sources():
     assert "CustomPair" in by_contract
     assert "MyToken" in by_contract
     assert "Counter" not in by_contract
+
+
+# A governance token that *embeds* the plain ERC20 surface but is not a fork of
+# any ERC20 base: Compound's Comp.sol (shipped as `Blo.sol` in the Based Loans
+# fork). Delegation and vote checkpoints are the half of the surface that
+# identifies the real upstream.
+GOVERNANCE_TOKEN_CONTAINING_ERC20 = """
+pragma solidity 0.6.12;
+contract Blo {
+    function name() external view returns (string memory) {}
+    function symbol() external view returns (string memory) {}
+    function decimals() external view returns (uint8) {}
+    function totalSupply() external view returns (uint) {}
+    function balanceOf(address account) external view returns (uint) {}
+    function allowance(address account, address spender) external view returns (uint) {}
+    function approve(address spender, uint rawAmount) external returns (bool) {}
+    function transfer(address dst, uint rawAmount) external returns (bool) {}
+    function transferFrom(address src, address dst, uint rawAmount) external returns (bool) {}
+    function nonces(address account) external view returns (uint) {}
+    function delegate(address delegatee) public {}
+    function delegateBySig(address delegatee, uint nonce, uint expiry, uint8 v, bytes32 r, bytes32 s) public {}
+    function getCurrentVotes(address account) external view returns (uint96) {}
+    function getPriorVotes(address account, uint blockNumber) public view returns (uint96) {}
+    function checkpoints(address account, uint32 index) external view returns (uint32, uint96) {}
+    function numCheckpoints(address account) external view returns (uint32) {}
+    function delegates(address account) external view returns (address) {}
+    function DELEGATION_TYPEHASH() external view returns (bytes32) {}
+    function DOMAIN_TYPEHASH() external view returns (bytes32) {}
+}
+"""
+# Deliberately carries no permit()/DOMAIN_SEPARATOR: Compound's Comp.sol signs
+# delegation (delegateBySig), not approvals, so 10 of solmate ERC20's 12
+# selectors are present out of a 19-selector surface — matching the real file.
+
+
+def test_embedded_erc20_surface_is_not_attributed_to_an_erc20_base(monkeypatch):
+    """A base that explains a minority of the target is not its lineage.
+
+    Coverage used to run one way only, so this contract matched solmate ERC20 at
+    0.833 (10 of solmate's 12 selectors) even though the base accounts for barely
+    half of its own surface, and all three ERC20-shaped bases matched it —
+    solmate won the tie by 0.014. Attributing it sends a reviewer to diff against
+    upstream the target never derived from.
+
+    The registry is narrowed to the ERC20-shaped bases so this asserts the guard
+    itself: with the true base absent, the honest answer is *no* base, not the
+    least-bad one. (With compound-v2 present it resolves correctly — see below.)
+    """
+    from audit_core.phases.p1_fingerprinting import fork_delta as fd
+
+    narrowed = tuple(b for b in fd.load_fork_bases() if b.name != "compound-v2")
+    monkeypatch.setattr(fd, "load_fork_bases", lambda: narrowed)
+
+    m = fd.match_contract("Blo", extract_selectors(GOVERNANCE_TOKEN_CONTAINING_ERC20))
+    assert m is None, f"expected no confident base, got {m.fork_base}/{m.base_contract}"
+
+
+def test_governance_token_attributes_to_its_real_base():
+    """With the true upstream registered, the same contract resolves correctly.
+
+    The bidirectional floor is what makes this a clean win rather than a tie
+    against the ERC20 bases: Comp explains the whole surface (1.0/1.0) while the
+    ERC20 bases explain about half.
+    """
+    m = match_contract("Blo", extract_selectors(GOVERNANCE_TOKEN_CONTAINING_ERC20))
+    assert m is not None
+    assert m.fork_base == "compound-v2"
+    assert m.base_contract == "Comp"
+    assert m.target_coverage >= 0.9
+
+
+def test_comptroller_resolves_to_the_generation_it_forked():
+    """Compound ships G1..G7 beside Comptroller.sol; the fork's base is a sibling.
+
+    Registering the variants lets coverage discriminate them, which is what a
+    minimum-diff variant search would otherwise have to do by hand: on the Based
+    Loans fork this picks ComptrollerG5, the generation whose delta is 91 lines
+    against 385 for Comptroller.sol at HEAD.
+
+    The surface is built as G5's plus the one function the fork adds
+    (``_setCompAddress``), which is what the real target's Comptroller exposes —
+    so the assertion is that G5 beats its sibling generations, not that a
+    contract matches itself.
+    """
+    from audit_core.phases.p1_fingerprinting.fork_delta import (
+        _selectors_for, fork_base_index,
+    )
+
+    base = fork_base_index()["compound-v2@b9b1403"]
+    g5 = next(c for c in base.contracts if c.name == "ComptrollerG5")
+    forked = _selectors_for(g5.signatures + ("_setCompAddress(address)",))
+
+    m = match_contract("Comptroller", forked)
+    assert m is not None
+    assert m.fork_base == "compound-v2"
+    assert m.base_contract == "ComptrollerG5", (
+        f"expected the G5 generation, got {m.base_contract}"
+    )
+    assert not m.alternatives, f"G5 should win outright, ties: {m.alternatives}"
+
+
+def test_genuine_forks_score_high_in_both_directions():
+    """The guard must not cost anything on a real fork."""
+    for label, src in (
+        ("uniswap", PAIR_FORK),
+        ("oz-erc20", OZ_ERC20_FORK),
+        ("solmate-erc20", SOLMATE_ERC20_FORK),
+    ):
+        m = match_contract(label, extract_selectors(src))
+        assert m is not None, f"{label} lost its attribution"
+        assert m.confidence >= 0.6, f"{label} forward coverage regressed"
+        assert m.target_coverage >= 0.6, f"{label} reverse coverage {m.target_coverage}"
