@@ -401,3 +401,72 @@ class TestOrphanedReportsArePruned:
         report = {"meta": {}, "findings": [self._finding("M-01", "t", "medium")]}
         write_immunefi_reports(report, tmp_path)
         assert write_immunefi_reports(report, tmp_path)["removedStale"] == []
+
+
+# -- #3281: privilege gate, row length, blank-writeup guidance ----------------
+
+def test_permissionless_finding_is_not_labelled_trusted_role():
+    """`_required_privilege` returns the auditor's words verbatim, so the gate
+    must fold case. A capitalised "None ..." flipped four permissionless High
+    findings to "reported as a trusted-role / centralization risk".
+    """
+    from audit_core.phases.p8_reporting.immunefi_reports import immunefi_report
+
+    for spelling in ("none", "None", "NONE", "  None — permissionless", "N/A"):
+        md = immunefi_report({
+            "id": "H-01", "title": "Dead sentinel prices any cToken as tokens[0]",
+            "severity": "High", "requiredPrivilege": spelling,
+            "impact": "Arbitrary collateral mis-valuation.",
+            "attackScenario": "List a market before registering its oracle config.",
+            "recommendation": "Store index+1 and treat 0 as not-found.",
+            "description": "x\ny\nz\n" + "d" * 250,
+            "poc": "test/OracleFindings.t.sol",
+        }, meta={})
+        assert "trusted-role / centralization risk" not in md, (
+            f"{spelling!r} was treated as role-gated"
+        )
+
+
+def test_role_gated_finding_still_gets_its_paragraph():
+    from audit_core.phases.p8_reporting.immunefi_reports import immunefi_report
+
+    md = immunefi_report({
+        "id": "M-01", "title": "Oracle owner can repoint a live market",
+        "severity": "Medium", "requiredPrivilege": "oracle owner",
+        "impact": "Total loss.", "attackScenario": "Owner calls addTokens.",
+        "recommendation": "Timelock it.", "description": "a\nb\nc\n" + "d" * 250,
+        "poc": "test/OracleFindings.t.sol",
+    }, meta={})
+    assert "oracle owner" in md
+
+
+def test_assets_at_risk_row_does_not_swallow_a_paragraph():
+    """A single-paragraph impact has no newline, so `splitlines()[0]` put 900
+    characters inside one table cell."""
+    from audit_core.phases.p8_reporting.immunefi_reports import _one_liner
+
+    para = ("Arbitrary collateral mis-valuation across the whole system. "
+            "Comptroller._setCollateralFactor and borrowAllowed both rely on a "
+            "zero price to reject an unpriced market. " + "x" * 500)
+    out = _one_liner(para)
+    assert len(out) <= 181, len(out)
+    assert "\n" not in out
+    assert out.startswith("Arbitrary collateral mis-valuation across the whole system.")
+
+
+def test_one_liner_does_not_split_on_a_decimal():
+    from audit_core.phases.p8_reporting.immunefi_reports import _one_liner
+
+    assert _one_liner("Matched at 0.833 confidence. Next sentence.") == (
+        "Matched at 0.833 confidence."
+    )
+
+
+def test_all_blank_prose_reports_the_missing_authoring_step():
+    """Four per-field reasons read as though the finding were at fault."""
+    from audit_core.phases.p8_reporting.immunefi_reports import is_submittable
+
+    ok, blockers = is_submittable({"id": "H-01", "poc": "test/A.t.sol"})
+    assert ok is False
+    assert len(blockers) == 1
+    assert "apply_report_writeups" in blockers[0]
