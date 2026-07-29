@@ -108,6 +108,19 @@ def is_submittable(finding: dict) -> tuple[bool, list[str]]:
         blockers.append(
             "the description is under three lines — Immunefi rejects reports "
             "that short")
+    # Every prose field blank is not four independent omissions, it is the
+    # authoring step never having run — and the per-field reasons read as though
+    # the findings were the problem. Name the step instead: on a real engagement
+    # this produced 14 findings x 3 reasons and no indication of what to do
+    # about it. (#3281)
+    if not any(_text(finding.get(k))
+               for k in ("impact", "attackScenario", "recommendation", "description")):
+        blockers = [
+            "no write-up authored — run prepare_report_writeups then "
+            "apply_report_writeups (8C) before bug_reports; every prose field "
+            "is blank, which is the authoring step not having run rather than a "
+            "problem with the finding",
+        ] + [b for b in blockers if "proof of concept" in b or "PoC" in b]
     return (not blockers), blockers
 
 
@@ -379,7 +392,7 @@ def _risk_breakdown(finding: dict) -> str:
 
     impact = _text(finding.get("impact"))
     if impact:
-        rows.append(f"| Assets at risk | {impact.splitlines()[0]} |")
+        rows.append(f"| Assets at risk | {_one_liner(impact)} |")
 
     privilege = _required_privilege(finding)
     rows.append(f"| Required privilege | {privilege} |")
@@ -417,8 +430,16 @@ def _scope_and_preconditions(finding: dict) -> str:
     """
     parts: list[str] = []
     privilege = _required_privilege(finding)
+    # Case- and whitespace-folded: ``_required_privilege`` returns the auditor's
+    # own words verbatim (deliberately — the renderer must not overrule an
+    # explicit field with a keyword guess), so the value reaching this test is
+    # free text. A capitalised "None …" failed ``startswith`` and flipped
+    # ``role_gated`` on, stamping four permissionless High findings with "reported
+    # as a trusted-role / centralization risk" — which on a contest triage is the
+    # difference between a paid High and an out-of-scope note. (#3281)
     role_gated = (privilege != "not recorded"
-                  and not privilege.startswith(("none", "conditional")))
+                  and not privilege.strip().casefold().startswith(
+                      ("none", "conditional", "n/a", "any", "unprivileged")))
     if role_gated:
         haystack = " ".join((
             _text(finding.get("attackScenario")), _text(finding.get("impact")),
@@ -497,6 +518,32 @@ def _required_privilege(finding: dict) -> str:
         if not re.search(r"\bnot\b|n't|\bnever\b|\bno longer\b", before):
             return "none — permissionless"
     return "not recorded"
+
+
+# The risk-breakdown table is meant to be scannable at a glance.
+_ROW_CHARS = 180
+
+
+def _one_liner(text: str, limit: int = _ROW_CHARS) -> str:
+    """First sentence of *text*, bounded, for a table cell.
+
+    Taking ``splitlines()[0]`` assumed the impact was written as a short lead
+    line. A single-paragraph impact has no newline, so the whole thing — 900
+    characters on a real report — landed inside one table cell and destroyed the
+    table it was meant to summarise. (#3281)
+    """
+    lead = " ".join(text.split())
+    if not lead:
+        return ""
+    # Sentence end = period followed by a space and a capital, so "0.833." and
+    # "e.g." do not split the line.
+    m = re.search(r"\.\s+(?=[A-Z(`])", lead)
+    if m and m.start() + 1 <= limit:
+        return lead[:m.start() + 1]
+    if len(lead) <= limit:
+        return lead
+    cut = lead.rfind(" ", 0, limit)
+    return lead[:cut if cut > 0 else limit].rstrip(",;:") + "…"
 
 
 def _complexity(finding: dict) -> str:
