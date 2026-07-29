@@ -3090,7 +3090,15 @@ def _cmd_assumption_liveness(args: argparse.Namespace) -> None:
             timingAssumptions=_split(args.timing),
             feeAssumptions=_split(args.fee),
             protocol=args.protocol or "",
-            priorPhaseArtifacts=_split(args.prior_artifacts),
+            # Default to this phase's own artefacts — the importer already reads
+            # `environmentAssumptions` and `trustBoundaries[].assumptions`, which
+            # is exactly what threat-model.json carries. Nothing supplied the
+            # path, so the tool reported "no assumptions in the ledger" against a
+            # threat model holding 24 of them. (#3279)
+            priorPhaseArtifacts=_split(args.prior_artifacts) or [
+                str(p) for p in (tm_dir / "threat-model.json",
+                                 tm_dir / "expected-policies.json") if p.is_file()
+            ],
         )
     result = analyze_assumption_liveness(inp, output_dir=tm_dir)
     _check_strict(args, result.validationErrors)
@@ -3125,6 +3133,14 @@ def _cmd_scenario_harness(args: argparse.Namespace) -> None:
         artifacts: list[str] = []
         if args.prior_artifacts:
             artifacts = [s.strip() for s in args.prior_artifacts.split(";") if s.strip()]
+        else:
+            # The generators key off the sibling p2 artefacts (state machines,
+            # config interactions, message lifecycles); with no paths supplied
+            # they had nothing to read and returned 0 scenarios. (#3279)
+            artifacts = sorted(
+                str(p) for p in tm_dir.glob("*.json")
+                if p.name != "scenario-harnesses.json"
+            )
         categories: list[str] = []
         if args.categories:
             categories = [s.strip() for s in args.categories.split(",") if s.strip()]

@@ -131,9 +131,17 @@ def run_taint_scan(
     Thin wrapper over :func:`run_taint_analysis` that maps its result onto the
     :class:`~audit_core.models.TaintScan` artefact. Sources/sinks (which variables
     are attacker-influenced / security-sensitive) are caller-supplied; without
-    them Slither still runs and builds the dependency graph but no flow is flagged
-    — recorded in ``notes`` rather than silently returning empty. No-ops with a
-    ``skippedReason`` (status=``skipped``) when Slither is absent.
+    them Slither still runs and builds the dependency graph but no flow can be
+    flagged, and the run reports ``status: skipped`` with a reason rather than a
+    clean-looking empty result. No-ops the same way when Slither is absent.
+
+    **Why they are not derived from the p1 artefacts.** The obvious wiring —
+    ``value-flow.json`` and ``actors.json`` — does not fit: both are *site*-level
+    (``{file, line, externalCall}``, and trust boundaries as prose strings) while
+    the reachability join needs *variable* names from Slither's data-dependency
+    graph. Mapping one to the other is a real inference pass, not a parameter
+    hand-off, so it is left undone rather than approximated into flows that would
+    read as evidence. (#3280)
     """
     raw = run_taint_analysis(
         repo, sources=sources, sinks=sinks, skip_tools=skip_tools)
@@ -142,19 +150,29 @@ def run_taint_scan(
         for f in raw.get("flows", [])
     ]
     ran = bool(raw.get("ran"))
+    skipped_reason = str(raw.get("skippedReason", ""))
+    undecided = ran and not (sources or sinks)
     if not ran:
-        note = raw.get("skippedReason", "")
-    elif not (sources or sinks):
-        note = ("ran, but no sources/sinks supplied — provide attacker-influenced "
-                "sources and sensitive sinks (or wire them from value-flow / "
-                "control-plane) for the reachability join to flag flows")
+        note = skipped_reason
+    elif undecided:
+        # Without a source/sink pair the reachability join has nothing to join,
+        # so this pass cannot produce a flow — ever. Reporting `status: "run"`,
+        # `ran: true`, `skippedReason: ""` and `flowCount: 0` made a pass that
+        # decided nothing indistinguishable from one that found nothing, with
+        # the disclaimer in a `notes` string the terse digest truncates. Say it
+        # in the fields the coverage reconciliation actually reads. (#3280)
+        note = ("no sources/sinks supplied — the reachability join has nothing "
+                "to join, so this pass cannot flag a flow. Supply "
+                "attacker-influenced sources and sensitive sinks to decide "
+                "anything; an empty result here is UNDECIDED, not clean")
+        skipped_reason = note
     else:
         note = f"{len(rows)} source→sink flow(s)"
     return TaintScan(
-        status="run" if ran else "skipped",
+        status="run" if (ran and not undecided) else "skipped",
         tool=str(raw.get("tool", "")),
         ran=ran,
-        skippedReason=str(raw.get("skippedReason", "")),
+        skippedReason=skipped_reason,
         flows=rows,
         flowCount=len(rows),
         notes=note,

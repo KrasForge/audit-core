@@ -931,6 +931,70 @@ def _parse_mythril_json(raw: str) -> list[StaticAnalysisFinding]:
     return findings
 
 
+def prioritise_targets(
+    sol_files: list[str], *, output_dir: Path | None = None,
+) -> list[str]:
+    """Order files most-worth-analysing first, for a pass that must cap.
+
+    A capped analyser's coverage is decided by this order, and listing order is
+    an accident of the filesystem. Two rankings already exist upstream and are
+    reused in preference order:
+
+    * ``p1_fingerprinting/fork-delta.json`` ``reviewOrder`` — on a fork, the
+      modified hunks. "The bug lives in the diff" is the whole premise of that
+      artefact, so a file the fork changed outranks one it inherited verbatim.
+    * ``p2_threat_modeling/threat-model.json`` ``reviewQueue`` — the risk-ranked
+      manual-review order.
+
+    Files absent from both keep their original relative order behind those that
+    rank, so this only ever reorders — nothing is dropped here. Missing or
+    unreadable artefacts leave the input untouched. (#3280)
+    """
+    files = [f for f in (sol_files or []) if f]
+    if not files or output_dir is None:
+        return files
+
+    def _locators(rel: str, artefact: str, key: str) -> list[str]:
+        try:
+            data = json.loads((output_dir / rel / artefact).read_text())
+        except (OSError, ValueError):
+            return []
+        out: list[str] = []
+        for entry in (data.get(key) or []):
+            if isinstance(entry, str):
+                out.append(entry)
+            elif isinstance(entry, dict):
+                loc = entry.get("file") or entry.get("locator") or ""
+                if loc:
+                    out.append(str(loc))
+        return out
+
+    ranked = (
+        _locators("p1_fingerprinting", "fork-delta.json", "reviewOrder")
+        or _locators("p2_threat_modeling", "threat-model.json", "reviewQueue")
+    )
+    if not ranked:
+        return files
+
+    # Locators are `file:start-end`; match on the path, earliest rank wins.
+    rank: dict[str, int] = {}
+    for i, loc in enumerate(ranked):
+        path = loc.rsplit(":", 1)[0].strip()
+        stem = path.rsplit("/", 1)[-1]
+        for k in (path, stem):
+            if k and k not in rank:
+                rank[k] = i
+
+    def _key(f: str) -> tuple[int, int]:
+        stem = f.rsplit("/", 1)[-1]
+        for k in (f, stem):
+            if k in rank:
+                return (0, rank[k])
+        return (1, files.index(f))
+
+    return sorted(files, key=_key)
+
+
 def run_mythril(
     repo: Path,
     sol_files: list[str],
@@ -972,13 +1036,28 @@ def run_mythril(
         )
 
     # ── source-file mode ────────────────────────────────────────────────
-    targets = sol_files[:max_targets]
+    # Mythril is far too slow to run over a whole codebase, so it self-caps.
+    # Which files survive the cap therefore decides what the pass can find, and
+    # taking the first N in listing order made that an accident of alphabetical
+    # position: on one engagement it analysed the first 10 of 31 files and every
+    # High lived in the oracle package it never reached. Rank first. (#3280)
+    ordered = prioritise_targets(sol_files, output_dir=output_dir)
+    targets = ordered[:max_targets]
     if not targets:
         return _no_target_run(
             "mythril", "myth analyze <contracts>", "in-scope contracts or addresses",
         )
-    if len(sol_files) > max_targets:
-        _log(f"WARNING: mythril capped at {max_targets}/{len(sol_files)} files — {len(sol_files) - max_targets} files will NOT be analysed")
+    dropped = ordered[max_targets:]
+    limitation = ""
+    if dropped:
+        limitation = (
+            f"analysed {len(targets)} of {len(ordered)} in-scope file(s); "
+            f"{len(dropped)} not analysed (mythril target cap). Absence of "
+            f"findings in those files is UNKNOWN, not clean: "
+            + ", ".join(dropped[:8]) + (", …" if len(dropped) > 8 else "")
+        )
+        _log(f"WARNING: mythril capped at {max_targets}/{len(ordered)} files — "
+             f"{len(dropped)} files will NOT be analysed")
 
     for sol in targets:
         cmd = ["myth", "analyze", sol, "--execution-timeout", "300",
@@ -1004,6 +1083,9 @@ def run_mythril(
         command="myth analyze <contracts>",
         pathFilters=[],
         findings=all_findings,
+        coverageLimitation=limitation,
+        analysedTargets=len(targets),
+        totalTargets=len(ordered),
     )
 
 
