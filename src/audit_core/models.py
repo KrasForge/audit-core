@@ -2764,6 +2764,13 @@ class SuiteWorkspace(_Artefact):
     triagedInvariants: list[TriagedInvariant] = field(default_factory=list)
     invariantHarnesses: list[str] = field(default_factory=list)
     aggregatedResults: dict = field(default_factory=dict)
+    #: Whether the generated suite can decide anything. ``invariantHarnesses``
+    #: counts *files*, and the 5B.1b template has no assertion branch at all —
+    #: every invariant it emits is ``revert("... not implemented")`` — so a
+    #: healthy-looking count described a suite that asserts nothing. The p5 skill
+    #: tells the agent to read ``familyGapSuspected`` from this artefact, and it
+    #: was never written here. (#3279)
+    harnessCoverage: dict = field(default_factory=dict)
 
 
 # ── Phase 5 — Dynamic Analysis Results (test-results.json) ──────────────
