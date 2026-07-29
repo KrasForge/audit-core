@@ -1049,6 +1049,50 @@ def _campaign_to_models(camp: dict) -> tuple[list[SuiteRun], list[Violation]]:
     return runs, viols
 
 
+#: An invariant campaign over a real protocol is minutes, not seconds; a whole
+#: suite with `--cov`-scale fuzzing can be much longer. Bounded so a hung test
+#: degrades the phase to "no baseline" instead of stalling the audit.
+_FORGE_BASELINE_TIMEOUT = 1800
+
+
+def _run_forge_baseline(repo: Path, output_dir: Path) -> bool:
+    """Run the target's own Foundry suite and persist it for the parser.
+
+    Written as ``raw/forge-baseline.json`` because the collector discovers input
+    by globbing ``*.json`` under the scanned directories — ``save_raw`` would
+    give it a ``.txt`` extension and the JSON path would never see it.
+
+    Degrades quietly: no ``forge``, no ``foundry.toml``, or a non-zero exit with
+    unparseable output all leave the phase to aggregate whatever else it finds.
+    A *failing* suite is the interesting case and must NOT be discarded — forge
+    exits non-zero precisely when an invariant broke, which is the signal this
+    phase exists to capture.
+    """
+    if which("forge") is None or not (repo / "foundry.toml").is_file():
+        return False
+    from audit_core.runner import run
+
+    proc = run(["forge", "test", "--json"], cwd=repo,
+               timeout=_FORGE_BASELINE_TIMEOUT)
+    text = (proc.stdout or "").strip()
+    if not text:
+        return False
+    # forge prints progress on stderr and the JSON document on stdout, but a
+    # build failure puts diagnostics on stdout too; keep only if it parses.
+    start = text.find("{")
+    if start < 0:
+        return False
+    try:
+        json.loads(text[start:])
+    except ValueError:
+        return False
+    raw_dir = output_dir / "raw"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    (raw_dir / "forge-baseline.json").write_text(text[start:], encoding="utf-8")
+    _log("captured forge baseline campaign")
+    return True
+
+
 def run_manual_dynamic_analysis(
     repo: Path,
     test_workspace: dict,
@@ -1079,6 +1123,26 @@ def run_manual_dynamic_analysis(
     all_runs: list[SuiteRun] = []
     all_violations: list[Violation] = []
     all_proven: list[ProvenProperty] = []
+
+    # Run the target's OWN suite, not only the generated one.
+    #
+    # A Foundry campaign already runs here via `should_autorun_campaign` ->
+    # `run_invariants`, but that is scoped `--match-path test/audit-core/*` and
+    # gated on the generated suite existing — so it only ever exercises
+    # `gen_invariants`' output, which is all `revert("... not implemented")`
+    # stubs on any target outside the recognised protocol families. Everything
+    # else in `test/` — the project's existing suite, and any invariant an
+    # auditor hand-authored because the generator could not encode it — was
+    # never executed; the phase merely globbed `scan_dirs` for JSON someone had
+    # already left there.
+    #
+    # On the Compound V2 fork that meant `violations: 0` while `forge test` on
+    # the same tree showed three genuine ones, in a hand-written suite sitting in
+    # `test/invariants/`. An empty result reads as "campaign ran, nothing broke".
+    # `parse_forge_test_results` already existed and is well covered; it was
+    # simply never given the whole suite's output. (#3279 follow-up)
+    if not skip_tools and not is_soroban and output_dir is not None:
+        _run_forge_baseline(repo, output_dir)
 
     # Determine directories to scan
     dirs_to_scan: list[Path] = []
