@@ -60,4 +60,7 @@ def test_scored_hunk_to_dict_shape():
     value = _hunk("added", "payable(to).transfer(value);")
     d = rank_hunks([value])[0].to_dict()
     assert d["riskTags"] and "value" in d["riskTags"]
-    assert set(d) == {"file", "startLine", "endLine", "kind", "snippet", "score", "riskTags"}
+    assert set(d) == {
+        "file", "startLine", "endLine", "kind", "snippet", "score", "riskTags",
+        "noise",
+    }

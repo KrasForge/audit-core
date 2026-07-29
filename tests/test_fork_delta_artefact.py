@@ -49,7 +49,7 @@ def test_run_fork_delta_reports_fork_and_hunks():
 def test_no_match_yields_empty_artefact():
     src = "contract C { function foo() external {} function bar() external {} }"
     art = run_fork_delta([("src/C.sol", src)])
-    assert art == {"forks": [], "reviewOrder": []}
+    assert art == {"forks": [], "reviewOrder": [], "upstreams": {}}
 
 
 def test_identified_fork_without_snapshot_has_no_hunks():
