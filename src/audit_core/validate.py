@@ -315,13 +315,26 @@ def _check_invariants(output_dir: Path) -> list[ValidationIssue]:
                         "reviewed",
                     ))
                 line = f.get("line")
+                # Kept at >= 1 deliberately. Some detectors are legitimately
+                # file-scoped (pragma, function-gas, code-hygiene) and 303 of
+                # these fired on one run, but a line-anchored detector that lost
+                # its line looks identical from here, and validate cannot tell
+                # them apart. Weakening the rule would drop a real check to
+                # silence noise; the noise is a *reporting* problem, and grouping
+                # collapses these 303 to a single line. (#3282)
                 if not isinstance(line, int) or isinstance(line, bool) or line < 1:
                     issues.append(ValidationIssue(
                         "warning", "p3_automated_triage/static-analysis.json",
                         f"{where}.line", f"expected a line >= 1, got {line!r}",
                     ))
                 sev = str(f.get("severity") or "").strip().lower()
-                if sev and sev not in _VALID_SEVERITIES:
+                # The p3 analyzers normalise to their own documented vocabulary
+                # (`_CANONICAL_SEVERITIES`: Critical/High/Medium/Low/
+                # Informational). Checking them against the four-value detector
+                # set rejected every `Informational` row — 431 errors on one run,
+                # none of them about the audit — because the validator disagreed
+                # with the producer, not because the data was wrong. (#3282)
+                if sev and sev not in _ANALYZER_SEVERITIES:
                     issues.append(ValidationIssue(
                         "error", "p3_automated_triage/static-analysis.json",
                         f"{where}.severity", f"invalid severity {f['severity']!r}",
@@ -399,7 +412,29 @@ def _check_invariants(output_dir: Path) -> list[ValidationIssue]:
     return issues
 
 
+def _group_issues(issues: list[dict]) -> dict[tuple[str, str], list[dict]]:
+    """Bucket issues by (artefact, message kind), preserving order.
+
+    The kind is the message with its element-specific tail stripped, so
+    ``expected a line >= 0, got 0`` and ``… got -1`` collapse together while a
+    genuinely different problem in the same artefact stays separate.
+    """
+    out: dict[tuple[str, str], list[dict]] = {}
+    for issue in issues:
+        kind = str(issue.get("message", "")).split(",")[0].strip()
+        out.setdefault((issue.get("artefact", ""), kind), []).append(issue)
+    return out
+
+
 _VALID_SEVERITIES = {"high", "medium", "low", "info"}
+
+# What the p3 static analyzers actually emit. They normalise every wrapped tool
+# to `standard_static_analyzers._CANONICAL_SEVERITIES` — Critical / High /
+# Medium / Low / Informational — which is a *different* vocabulary from the
+# four-value detector set above. Validating one against the other made the
+# producer's own canonical output invalid. `info` stays accepted because the
+# ecosystem packs emit the short form. (#3282)
+_ANALYZER_SEVERITIES = _VALID_SEVERITIES | {"critical", "informational"}
 
 # The ladder the Phase-4 ledger actually speaks. `_VALID_SEVERITIES` is the
 # four-value *detector* vocabulary the packs and the p3 analyzers normalise to;
@@ -656,6 +691,16 @@ def format_report(result: dict) -> str:
         f"Artefacts present: {result['artefactsPresent']}/"
         f"{result['artefactsExpected']}",
     ]
+    if not result["artefactsPresent"]:
+        # `validate` defaults to ./audit-output relative to the cwd, so pointing
+        # it at the wrong directory reported "0/108" followed by a clean bill of
+        # health. Nothing examined is not nothing wrong. (#3282)
+        lines.append(
+            "No artefacts found — nothing was validated. Check the output "
+            "directory (it defaults to ./audit-output relative to the current "
+            "directory, not to the target repo)."
+        )
+        return "\n".join(lines)
     issues = result["issues"]
     if not issues:
         lines.append("No schema or cross-phase issues found. ✓")
@@ -666,9 +711,21 @@ def format_report(result: dict) -> str:
         if not group:
             continue
         lines.append(f"\n{sev.upper()}S ({len(group)}):")
-        for i in group:
-            loc = f"{i['artefact']}:{i['path']}" if i["path"] else i["artefact"]
-            lines.append(f"  {loc} — {i['message']}")
+        # One producer defect repeats once per element, so a single bad field
+        # buried everything else: 464 lines on one run, from ten `runs[]`
+        # indices, all the same three problems. Collapse identical
+        # (artefact, kind) pairs to one line with a count and an example, so a
+        # genuine one-off cross-phase failure is visible among them. (#3282)
+        for (artefact, kind), members in _group_issues(group).items():
+            first = members[0]
+            loc = f"{artefact}:{first['path']}" if first["path"] else artefact
+            if len(members) == 1:
+                lines.append(f"  {loc} — {first['message']}")
+            else:
+                lines.append(
+                    f"  {artefact} — {kind} [x{len(members)}]"
+                    f"  e.g. {first['path']}: {first['message']}"
+                )
 
     lines.append(
         f"\n{result['errorCount']} error(s), {result['warningCount']} warning(s)."

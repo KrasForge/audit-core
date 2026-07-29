@@ -444,3 +444,63 @@ class TestPhase4Invariants:
         result = validate_audit_output(out)
         assert result["errorCount"] == 0, result["issues"]
         assert result["warningCount"] == 0, result["issues"]
+
+
+class TestReportingNoise:
+    """A producer defect repeating per element must not bury a one-off (#3282)."""
+
+    def test_repeated_issues_collapse_to_one_line_with_a_count(self):
+        from audit_core.validate import format_report
+
+        issues = [
+            {"severity": "warning", "artefact": "a.json",
+             "path": f"runs[0].findings[{i}].line",
+             "message": f"expected a line >= 1, got {i}"}
+            for i in range(303)
+        ]
+        issues.append({
+            "severity": "error", "artefact": "b.json", "path": "x.y",
+            "message": "a genuine one-off cross-phase failure",
+        })
+        text = format_report({
+            "artefactsPresent": 73, "artefactsExpected": 108,
+            "errorCount": 1, "warningCount": 303, "issues": issues,
+        })
+        assert "[x303]" in text
+        assert "a genuine one-off cross-phase failure" in text
+        # 303 identical warnings must not cost 303 lines.
+        assert len(text.splitlines()) < 15, text
+
+    def test_zero_artefacts_is_not_a_clean_bill_of_health(self):
+        from audit_core.validate import format_report
+
+        text = format_report({
+            "artefactsPresent": 0, "artefactsExpected": 108,
+            "errorCount": 0, "warningCount": 0, "issues": [],
+        })
+        assert "nothing was validated" in text
+        assert "No schema or cross-phase issues found" not in text
+
+
+class TestAnalyzerSeverityVocabulary:
+    """validate must accept the vocabulary the p3 analyzers normalise to."""
+
+    def test_informational_and_critical_are_accepted(self, tmp_path):
+        out = _init(tmp_path)
+        TestPhase3Invariants()._sa(out, [
+            {"detector": "d", "severity": sev, "file": "src/V.sol",
+             "line": 3, "description": "x"}
+            for sev in ("Informational", "Critical", "informational")
+        ])
+        errs = [i for i in validate_audit_output(out)["issues"]
+                if i["severity"] == "error" and i["path"].endswith(".severity")]
+        assert not errs, errs
+
+    def test_a_genuinely_bogus_severity_is_still_an_error(self, tmp_path):
+        out = _init(tmp_path)
+        TestPhase3Invariants()._sa(out, [
+            {"detector": "d", "severity": "catastrophic", "file": "src/V.sol",
+             "line": 3, "description": "x"}])
+        assert any(i["path"].endswith(".severity")
+                   for i in validate_audit_output(out)["issues"]
+                   if i["severity"] == "error")

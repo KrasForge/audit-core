@@ -14,6 +14,7 @@ Run:  python -m audit_core.mcp_server
 
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import asdict
 from pathlib import Path
@@ -96,16 +97,27 @@ def _load_json_file(path: Path) -> dict:
     return {}
 
 
-def _json_list_param(raw: str | None) -> list | None:
-    """Parse a JSON-string tool parameter that must be a list.
+def _json_list_param(raw: str | list | None) -> list | None:
+    """Parse a list-valued tool parameter, given as a JSON string OR a real list.
 
     An agent hands structured levers across the MCP boundary as JSON strings.
     Malformed JSON — or a scalar where a list is required — degrades to "not
     supplied" (the phase then keeps its default) rather than raising out of the
     tool or being iterated character-by-character. (#2844)
+
+    A caller building structured arguments naturally passes an actual array, and
+    the parameter being typed `str` meant pydantic rejected it before the tool
+    ran, with a raw type dump for an error:
+
+        Input should be a valid string [type=string_type, input_value=[...],
+        input_type=list]
+
+    Nothing about that says "JSON-encode it". Accept both. (#3282)
     """
-    if not raw:
+    if raw is None or raw == "":
         return None
+    if isinstance(raw, list):
+        return raw
     try:
         parsed = json.loads(raw)
     except (TypeError, ValueError):
@@ -2174,14 +2186,28 @@ async def standard_static_analyzers(
     tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
     env = _upstream(o, "p1_fingerprinting", "environment.json")
 
+    # These are the longest-running tools in the pipeline — tens of minutes on a
+    # real target — and calling them synchronously inside an async handler blocks
+    # the whole event loop, so the server can service NOTHING else meanwhile. On
+    # one engagement this pass exceeded the client's 1800s no-progress limit and
+    # was aborted; `set_phase` and `list_tool_groups` then hung ~20 minutes
+    # before returning correct results, because they had been queued behind it
+    # the entire time. Offloading keeps the loop responsive, so a long analyzer
+    # no longer looks like a dead server. (#3282)
+    #
+    # Narrow by intent: every other tool still calls its phase synchronously.
+    # The same treatment generalises, but it is a change to the server's
+    # concurrency model and belongs with per-tool review rather than a sweep.
     # 3.1.1 — Standard analyzers (Slither, Aderyn, Wake, …)
-    result = run_standard_static_analyzers(
+    result = await asyncio.to_thread(
+        run_standard_static_analyzers,
         r, scope, fp, atk, tm, environment=env,
         output_dir=p3, skip_tools=skip_tools,
     )
 
     # 3.1.2 — Custom pattern matching (Semgrep categories, CodeQL, custom Slither)
-    cpm = run_custom_pattern_matching(
+    cpm = await asyncio.to_thread(
+        run_custom_pattern_matching,
         r, fp, atk, tm, output_dir=p3, skip_tools=skip_tools,
     )
     result.runs.extend(cpm.runs)
@@ -5283,9 +5309,9 @@ async def scope_signoff(
     auditor: str = "",
     date: str = "",
     commit: str = "",
-    agreed_in_scope: str | None = None,
-    assumptions: str | None = None,
-    out_of_scope_acks: str | None = None,
+    agreed_in_scope: str | list | None = None,
+    assumptions: str | list | None = None,
+    out_of_scope_acks: str | list | None = None,
     ctx: Context | None = None,
 ) -> dict:
     """Phase 0C — Client scope sign-off record: agreed in-scope set, out-of-scope acknowledgements.

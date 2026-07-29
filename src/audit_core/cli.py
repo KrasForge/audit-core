@@ -9508,7 +9508,16 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_af.add_argument("--lane", type=str, default=None)
     p_af.add_argument("--status", type=str, default=None)
     p_af.add_argument("--risk-cluster", type=str, default=None, dest="risk_cluster")
-    p_af.add_argument("--attack-objective", type=int, default=None, dest="attack_objective")
+    # The int is intentional (models.Finding.attackObjective, and the
+    # finding-proposals schema: "int — the attack-checklist objective"), but the
+    # bare flag meant you learned that by triggering `invalid int value` on a
+    # descriptive string. (#3282)
+    p_af.add_argument(
+        "--attack-objective", type=int, default=None, dest="attack_objective",
+        metavar="N",
+        help="attack-checklist objective NUMBER (an int index, not a "
+             "description) — see the objectives in p0 target-profile.json",
+    )
     p_af.add_argument("--hypothesis", type=str, default=None)
     p_af.add_argument("--needs-poc", action="store_true", default=None, dest="needs_poc")
     p_af.add_argument("--needs-fuzz", action="store_true", default=None, dest="needs_fuzz")
