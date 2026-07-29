@@ -1235,6 +1235,24 @@ _register("soroban-resource", "soroban-resource-exhaustion", _or(
 ))
 
 
+# boundary_analysis names its DeFiHackLabs matches
+# "<boundary> — known exploit pattern: <category>", and one of those categories
+# is literally "bridge-exploit". Scanning the whole cluster name for "bridge"
+# therefore read audit-core's own annotation vocabulary back as evidence the
+# target has a bridge: a Compound V2 fork whose only match was
+# "Protocol ↔ EIP-712 / Permit — known exploit pattern: bridge-exploit" got a
+# full bridge attack tree. Keep the boundary half (real evidence), drop the
+# label half. (#3292)
+_PATTERN_LABEL = " — known exploit pattern:"
+
+
+def _cluster_evidence(name: object) -> str:
+    """A risk-cluster name with audit-core's own pattern label stripped."""
+    if not isinstance(name, str):
+        return ""
+    return name.partition(_PATTERN_LABEL)[0]
+
+
 def _detect_protocol_types(
     fingerprint: dict,
     trust_boundaries: list[dict],
@@ -1287,7 +1305,8 @@ def _detect_protocol_types(
     all_text = " ".join(
         b.get("name", "") for b in trust_boundaries if isinstance(b, dict)
     ) + " " + " ".join(
-        c.get("name", "") for c in risk_clusters if isinstance(c, dict)
+        _cluster_evidence(c.get("name", "")) for c in risk_clusters
+        if isinstance(c, dict)
     )
     lower_text = all_text.lower()
     if "governance" in lower_text and "governance" not in types:
