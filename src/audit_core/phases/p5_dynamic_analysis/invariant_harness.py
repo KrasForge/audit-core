@@ -253,6 +253,8 @@ def _nested_types(source_text: str, target_contract: str) -> frozenset[str]:
 
 
 _IMPORT_SYMBOLS_RE = re.compile(r"\bimport\s*\{([^}]*)\}")
+#: `import "./CToken.sol";` — no brace list, so _IMPORT_SYMBOLS_RE never sees it.
+_GLOBAL_IMPORT_RE = re.compile(r"""\bimport\s+["']([^"']+)["']\s*;""")
 
 
 def _importable_names(source_text: str) -> frozenset[str]:
@@ -268,6 +270,24 @@ def _importable_names(source_text: str) -> frozenset[str]:
             part = part.strip()
             if part:
                 names.add(part.split()[-1])  # handles `A as B`
+    # A *global* import — `import "./CToken.sol";` — re-exports that file's whole
+    # global scope, but only the named form was parsed, so every symbol arriving
+    # this way looked un-importable and got qualified `Target.Type`. On a
+    # Compound fork (which imports globally throughout) the handler emitted
+    # `new Comptroller.CToken[](0)` for a top-level contract and the generated
+    # suite failed to compile with "Identifier not found or not unique".
+    #
+    # The imported file is not read here (the generator works from one source
+    # text), so take the conventional one-contract-per-file mapping: the path
+    # stem. That is sound for the case this fixes — a contract named after its
+    # file — and leaves the inherited-struct case above untouched, since a struct
+    # is rarely named after the file that declares it.
+    for m in _GLOBAL_IMPORT_RE.finditer(source_text or ""):
+        stem = m.group(1).rsplit("/", 1)[-1]
+        if stem.endswith(".sol"):
+            stem = stem[:-4]
+        if stem and stem[:1].isupper():
+            names.add(stem)
     return frozenset(names)
 
 
@@ -496,6 +516,10 @@ def _driven_entry_points(entry_points: list[EntryPoint]) -> list[EntryPoint]:
     ]
 
 
+from audit_core.phases.p5_dynamic_analysis.harness_shim import (  # noqa: E402
+    SHIM_FILENAME, invariant_base_import, needs_shim, shim_source, test_import,
+)
+
 _PRAGMA_RE = re.compile(r"pragma\s+solidity\s+([^;]+);")
 _DEFAULT_PRAGMA = "^0.8.13"
 
@@ -556,7 +580,7 @@ def generate_handler(
         "// SPDX-License-Identifier: UNLICENSED",
         f"pragma solidity {_compatible_pragma(source_text)};",
         "",
-        'import {Test} from "forge-std/Test.sol";',
+        test_import(_compatible_pragma(source_text)),
         # A *global* import brings the target's structs / enums / UDVTs /
         # interfaces into scope alongside the contract itself, so the zero-value
         # expressions the handler emits for those parameter types resolve.
@@ -575,7 +599,11 @@ def generate_handler(
         f"    uint256 public {_GHOST_DEPOSITS};",
         f"    uint256 public {_GHOST_WITHDRAWALS};",
         "",
-        f"    constructor({target_contract} _target) {{",
+        # Solidity <0.7 requires explicit constructor visibility; omitting it is
+        # a hard SyntaxError, not a warning, so the generated handler could never
+        # compile on a pre-0.7 target. (#3278)
+        f"    constructor({target_contract} _target)"
+        f"{' public' if needs_shim(_compatible_pragma(source_text)) else ''} {{",
         "        target = _target;",
         *[f"        actors.push(address({a}));" for a in _ACTORS],
         "    }",
@@ -804,7 +832,7 @@ def generate_invariants(
     # selectors (matching :func:`generate_handler`). (#1801)
     handlers = _unique_handler_names(state_changing)
     imports = [
-        'import {Test} from "forge-std/Test.sol";',
+        invariant_base_import(_compatible_pragma(source_text)),
         # A *global* import brings the target's structs / enums / UDVTs /
         # interfaces into scope alongside the contract itself, so the zero-value
         # expressions the handler emits for those parameter types resolve.
@@ -1158,6 +1186,12 @@ def write_harness(
             if g.id not in seen_ids and g.expression.strip() not in seen_exprs
         ]
     (repo / "test" / "audit-core").mkdir(parents=True, exist_ok=True)
+    # A pre-0.8 target cannot compile forge-std, and these files land inside the
+    # target's own `test` tree — so without the shim the generated suite breaks
+    # `forge build` for the whole repository, not just itself. (#3278)
+    pragma = _compatible_pragma(source_text)
+    if needs_shim(pragma):
+        (repo / "test" / "audit-core" / SHIM_FILENAME).write_text(shim_source(pragma))
     (repo / _HANDLER_REL).write_text(
         generate_handler(
             target_contract, import_path, entry_points, source_text=source_text,
