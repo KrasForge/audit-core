@@ -2073,6 +2073,16 @@ async def assumption_liveness_analysis(
 
     r, o = _resolve(repo, output_dir)
     p2 = o / "p2_threat_modeling"
+    # Default to this phase's own artefacts. The importer already reads
+    # `environmentAssumptions` and `trustBoundaries[].assumptions`, which is
+    # exactly what threat-model.json carries — but nothing supplied the path, so
+    # on a normal /audit sequence the tool reported "no assumptions in the
+    # ledger; nothing was analysed" against a threat model holding 24 of them.
+    # An explicit `prior_artifacts` still wins. (#3279)
+    artefacts = _split(prior_artifacts) or [
+        str(p) for p in (p2 / "threat-model.json", p2 / "expected-policies.json")
+        if p.is_file()
+    ]
     inp = AssumptionLivenessInput(
         protocol=protocol,
         manualAssumptions=_split(manual_assumptions),
@@ -2081,7 +2091,7 @@ async def assumption_liveness_analysis(
         externalActorAssumptions=_split(external_actor_assumptions),
         timingAssumptions=_split(timing_assumptions),
         feeAssumptions=_split(fee_assumptions),
-        priorPhaseArtifacts=_split(prior_artifacts),
+        priorPhaseArtifacts=artefacts,
     )
     result = analyze_assumption_liveness(inp, output_dir=p2)
     return await _write_and_return(p2 / "assumption-liveness.json", result.to_dict(), ctx)
@@ -2111,10 +2121,19 @@ async def scenario_harness_generator(
     r, o = _resolve(repo, output_dir)
     p2 = o / "p2_threat_modeling"
     cats = [c.strip() for c in focus_categories.split(",") if c.strip()] if focus_categories else []
+    # Default to every p2 artefact this phase has already written. The generators
+    # key off state machines, config interactions, message lifecycles and the
+    # rest — all of which live in sibling artefacts — but nothing supplied the
+    # paths, so on a normal /audit sequence the tool returned 0 scenarios from a
+    # populated threat model. An explicit `prior_artifacts` still wins. (#3279)
+    artefacts = _split(prior_artifacts) or sorted(
+        str(p) for p in p2.glob("*.json")
+        if p.name != "scenario-harnesses.json"
+    )
     inp = ScenarioHarnessInput(
         protocol=protocol,
         framework=framework,
-        priorArtifacts=_split(prior_artifacts),
+        priorArtifacts=artefacts,
         focusCategories=cats,
     )
     result = generate_scenario_harnesses(inp, output_dir=p2)

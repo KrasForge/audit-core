@@ -2286,6 +2286,15 @@ class StaticAnalysisRun:
     returnCode: int | None = None
     status: str = "ok"     # ok | error
     error: str = ""        # short failure detail when status == error
+    # What the run did NOT cover, when it analysed less than the in-scope set.
+    # Mythril self-caps at a target count and logged the truncation to stderr
+    # only, so the artefact recorded "mythril → 0 findings" for a pass that saw a
+    # third of the target — indistinguishable from a clean run over all of it.
+    # On one engagement the 21 skipped files were the entire oracle package,
+    # where every High lived. (#3280)
+    coverageLimitation: str = ""
+    analysedTargets: int | None = None
+    totalTargets: int | None = None
 
 
 @dataclass
