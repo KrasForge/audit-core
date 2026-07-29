@@ -542,13 +542,28 @@ def summarize_for_test_results(result: dict | None) -> dict | None:
     survivors = [s for s in (result.get("survivors") or []) if isinstance(s, dict)]
     if total == 0 and not survivors:
         return None
+    status = result.get("status") or "planned"
+    killed = int(result.get("killed") or 0)
+    survived = int(result.get("survived") or 0)
     return {
         "engine": result.get("engine") or "",
-        "status": result.get("status") or "planned",
+        "status": status,
+        # `status: planned` beside `totalMutants: 472` reads as a campaign that
+        # ran and killed nothing. It is the opposite: the plan was built and no
+        # mutant was ever executed, so the suite's adequacy is UNMEASURED, not
+        # zero. Say which, with the engine's own error when there is one. (#3279)
+        "notRun": status != "run",
+        # The engine's own error lands in `notes` on the full result, which the
+        # artefact keeps; this stays a short verdict rather than duplicating it.
+        "notRunReason": (
+            "" if status == "run" else
+            f"{total} mutant(s) enumerated, none executed — mutation adequacy is "
+            f"unmeasured, not zero; see notes for the engine's own error"
+        ),
         "mutationScore": result.get("mutationScore"),
         "totalMutants": total,
-        "killed": int(result.get("killed") or 0),
-        "survived": int(result.get("survived") or 0),
+        "killed": killed,
+        "survived": survived,
         "topSurvivors": [
             {
                 "id": s.get("id") or "",

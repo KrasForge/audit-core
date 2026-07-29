@@ -649,6 +649,43 @@ def generate_invariant_harness(
     )
 
 
+def _harness_coverage(harness_paths: list[str], triaged: list) -> dict:
+    """Whether the 5B.1b harnesses can decide any property. They cannot.
+
+    ``_INVARIANT_FN_TEMPLATE`` has no assertion branch — every invariant it emits
+    is ``revert("... not implemented")`` — so these files are scaffolds for a
+    human to complete, not a campaign. ``invariantHarnesses`` counts files, and a
+    healthy-looking count therefore described a suite asserting nothing: on a
+    real engagement 11 harnesses, 173 invariants, **zero** assertions, reported
+    as ``status: generated`` with ``totalViolations: 0``, which is
+    indistinguishable from a clean run.
+
+    Stated here rather than left to the reader because the p5 skill instructs the
+    agent to read ``familyGapSuspected`` from this artefact, and nothing wrote
+    it. (#3279)
+    """
+    count = len(harness_paths)
+    if not count:
+        return {}
+    return {
+        "harnessesGenerated": count,
+        "assertingHarnesses": 0,
+        "scaffoldOnlyHarnesses": count,
+        "derivedInvariants": len(triaged or []),
+        "encodableInvariants": 0,
+        "familyGapSuspected": True,
+        "familyGapReason": (
+            f"all {count} generated harness(es) are scaffolds: the 5B.1b template "
+            f"emits `revert(\"... not implemented\")` for every invariant and has "
+            f"no assertion branch, so this suite cannot decide any property. An "
+            f"absence of violations from it is UNVERIFIED, not clean. Complete "
+            f"the assertions by hand, or use gen_invariants (5B) whose template "
+            f"encodes the recognised protocol families."
+        ),
+        "status": "scaffold-only",
+    }
+
+
 def run_invariant_harness_generation(
     repo: Path,
     fingerprint: dict,
@@ -1966,6 +2003,7 @@ def run_semi_automated_testing(
         triagedInvariants=triaged,
         invariantHarnesses=invariant_harnesses,
         aggregatedResults=aggregated,
+        harnessCoverage=_harness_coverage(invariant_harnesses, triaged),
     )
 
     if output_dir:

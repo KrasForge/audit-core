@@ -3872,7 +3872,13 @@ def _cmd_test_workspace(args: argparse.Namespace) -> None:
 
     tw_path = p5_dir / "test-workspace.json"
     tw_path.parent.mkdir(parents=True, exist_ok=True)
-    _emit(tw_path, result.to_dict(), markdown=getattr(args, "markdown", False))
+    # Preserve a prior gen_invariants family-gap verdict: the documented order
+    # runs 5B before this, and a wholesale rebuild dropped it. (#3279)
+    from audit_core.phases.p5_dynamic_analysis.invariant_harness import merge_workspace
+
+    prior = _load_json(None, tw_path, None, "test-workspace.json") if tw_path.is_file() else None
+    _emit(tw_path, merge_workspace(prior, result.to_dict()),
+          markdown=getattr(args, "markdown", False))
 
 
 def _cmd_derive_invariants(args: argparse.Namespace) -> None:

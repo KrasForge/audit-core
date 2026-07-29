@@ -1250,6 +1250,75 @@ def write_harness(
     }
 
 
+def _scaffold_key(contract: object) -> str:
+    """Normalise a scaffold's ``contract`` for matching across producers.
+
+    The two writers disagree on what that field holds: this module records the
+    contract *name* (``Comptroller``) while the 5B orchestrator records the
+    source *path* (``contracts/Comptroller.sol``). Matching either verbatim finds
+    nothing, which is the second reason the family-gap verdict never survived —
+    the first being that the rebuild replaced the list wholesale.
+    """
+    text = str(contract or "").strip()
+    if not text:
+        return ""
+    stem = text.rsplit("/", 1)[-1]
+    if stem.endswith(".sol"):
+        stem = stem[:-4]
+    return stem.casefold()
+
+
+#: Keys `fold_into_test_workspace` adds and nothing else reproduces.
+_GAP_KEYS = (
+    "encodableInvariants", "derivedInvariants", "familyGapSuspected",
+    "familyGapReason", "machineChecked", "descriptiveOnly",
+)
+
+
+def merge_workspace(existing: dict | None, rebuilt: dict) -> dict:
+    """Carry a prior ``gen_invariants`` family-gap verdict onto a rebuilt workspace.
+
+    Two producers write ``handlerScaffolds``: this module's
+    :func:`fold_into_test_workspace` (which records the encodable/derived split
+    and the gap verdict) and the 5B orchestrator (which does not). The p5 skill
+    prescribes running ``gen_invariants`` and then ``test_workspace``, so the
+    second replaced the first's scaffolds wholesale and the verdict vanished —
+    ``grep -rl familyGapSuspected audit-output/`` returned nothing on a real run,
+    while the skill instructs the agent to read exactly that key from exactly
+    that file. The guardrail against a suite that asserts nothing could not fire.
+
+    Merged by contract name, and only the gap keys are carried: everything else
+    tracks the rebuild so a re-run still picks up new handlers and campaigns.
+    (#3279)
+    """
+    if not existing:
+        return rebuilt
+    prior = {
+        _scaffold_key(s.get("contract")): s
+        for s in (existing.get("handlerScaffolds") or [])
+        if isinstance(s, dict) and s.get("contract")
+        and any(k in s for k in _GAP_KEYS)
+    }
+    if not prior:
+        return rebuilt
+    merged = dict(rebuilt)
+    scaffolds = []
+    for s in merged.get("handlerScaffolds") or []:
+        if isinstance(s, dict) and _scaffold_key(s.get("contract")) in prior:
+            s = dict(s)
+            src = prior[_scaffold_key(s["contract"])]
+            for k in _GAP_KEYS:
+                if k in src:
+                    s[k] = src[k]
+            # A degraded manifest must not be relabelled "generated" by a rebuild
+            # that knows nothing about encodability.
+            if src.get("status") == "degraded":
+                s["status"] = "degraded"
+        scaffolds.append(s)
+    merged["handlerScaffolds"] = scaffolds
+    return merged
+
+
 def fold_into_test_workspace(existing: dict | None, manifest: dict) -> dict:
     """Record a generated harness in a ``test-workspace.json`` artefact dict."""
     from audit_core.models import SuiteWorkspace

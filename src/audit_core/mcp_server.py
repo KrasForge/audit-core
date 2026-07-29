@@ -3311,7 +3311,13 @@ async def test_workspace(
         # tokenSurface lives on value-flow.json, not the fingerprint. (#2287)
         value_flow=_upstream(o, "p1_fingerprinting", "value-flow.json") or None,
     )
-    return await _write_and_return(p5 / "test-workspace.json", result.to_dict(), ctx)
+    # Preserve a prior gen_invariants family-gap verdict: the skill runs 5B
+    # before this, and a wholesale rebuild dropped it. (#3279)
+    from audit_core.phases.p5_dynamic_analysis.invariant_harness import merge_workspace
+
+    merged = merge_workspace(
+        _upstream(o, "p5_dynamic_analysis", "test-workspace.json"), result.to_dict())
+    return await _write_and_return(p5 / "test-workspace.json", merged, ctx)
 
 
 @mcp.tool()
