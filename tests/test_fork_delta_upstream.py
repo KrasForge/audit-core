@@ -20,7 +20,6 @@ from audit_core.phases.p1_fingerprinting.upstream_fetch import (
     preferred_ref,
 )
 
-
 # -- ref pinning -------------------------------------------------------------
 
 def test_commitish_version_wins_over_default_ref():

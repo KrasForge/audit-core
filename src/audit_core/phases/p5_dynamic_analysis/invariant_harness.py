@@ -517,7 +517,11 @@ def _driven_entry_points(entry_points: list[EntryPoint]) -> list[EntryPoint]:
 
 
 from audit_core.phases.p5_dynamic_analysis.harness_shim import (  # noqa: E402
-    SHIM_FILENAME, invariant_base_import, needs_shim, shim_source, test_import,
+    SHIM_FILENAME,
+    invariant_base_import,
+    needs_shim,
+    shim_source,
+    test_import,
 )
 
 _PRAGMA_RE = re.compile(r"pragma\s+solidity\s+([^;]+);")

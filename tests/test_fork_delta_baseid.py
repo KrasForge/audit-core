@@ -222,7 +222,8 @@ def test_comptroller_resolves_to_the_generation_it_forked():
     contract matches itself.
     """
     from audit_core.phases.p1_fingerprinting.fork_delta import (
-        _selectors_for, fork_base_index,
+        _selectors_for,
+        fork_base_index,
     )
 
     base = fork_base_index()["compound-v2@b9b1403"]

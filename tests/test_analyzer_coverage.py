@@ -14,7 +14,6 @@ from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
 )
 from audit_core.phases.p3_automated_triage.taint_datalog import run_taint_scan
 
-
 # -- capped-target ordering --------------------------------------------------
 
 _FILES = [

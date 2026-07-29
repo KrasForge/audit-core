@@ -8,19 +8,18 @@ hand-written PoC with it.
 
 from __future__ import annotations
 
+from audit_core.phases.p5_dynamic_analysis import harness_shim as _shim
 from audit_core.phases.p5_dynamic_analysis.harness_shim import (
     SHIM_FILENAME,
     invariant_base_import,
     needs_shim,
     shim_source,
 )
-from audit_core.phases.p5_dynamic_analysis import harness_shim as _shim
 from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
     EntryPoint,
     _importable_names,
     generate_handler,
 )
-
 
 # -- version decision --------------------------------------------------------
 
