@@ -54,4 +54,4 @@ def test_to_dict_round_trips_shape():
     d = base.to_dict()
     assert d["name"] and d["version"]
     assert isinstance(d["contracts"], list) and d["contracts"]
-    assert set(d["contracts"][0]) == {"name", "signatures", "selectors", "sourceHash"}
+    assert set(d["contracts"][0]) == {"name", "signatures", "selectors", "sourceHash", "path"}
