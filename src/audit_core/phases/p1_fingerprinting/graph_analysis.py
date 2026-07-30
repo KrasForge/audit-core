@@ -1037,18 +1037,43 @@ def extract_cfg_facts(
 
 # ── DFG (data-dependency) parsing ──────────────────────────────────────────
 
-# Slither data-dependency output format:
-#   Contract ContractName
-#   	Function funcName(uint256,address)
-#   		varA (uint256) -> [ varB, varC ]
-#   		...
-# We also handle the "is dependent on" variant:
-#   varA is dependent on: varB, varC
+# Slither's real `--print data-dependency` output is an ASCII TABLE, and the
+# `Contract`/`Function` headers sit at column 0:
+#
+#   Contract AssetManager
+#   +---------------+--------------------------------------+
+#   | Variable      | Dependencies                         |
+#   +---------------+--------------------------------------+
+#   | _assetManager | ['_assetManager', 'newAssetManager'] |
+#   +---------------+--------------------------------------+
+#
+#   Function setAssetManager(address)
+#   +----------------------------+---------------------+
+#   | Variable                   | Dependencies        |
+#   +----------------------------+---------------------+
+#   | AssetManager._assetManager | ['newAssetManager'] |
+#   +----------------------------+---------------------+
+#
+# This parser only understood an arrow form (`varA (uint256) -> [ varB, varC ]`)
+# and required `Function` to be INDENTED, so on real output it matched nothing:
+# 13.6 MB of slither output parsed to **zero** facts. Everything downstream — the
+# whole `taint_scan` reachability pass — therefore ran over an empty dependency
+# graph and could never flag a flow, whatever sources and sinks it was given. No
+# test fed this function, so nothing caught it. (#3301)
+#
+# The arrow and "is dependent on" forms are kept: they cost two regexes, and a
+# different slither version or a hand-authored fixture may still use them.
 
-_DEP_CONTRACT_RE = re.compile(r"^Contract\s+(\S+)", re.IGNORECASE)
+_DEP_CONTRACT_RE = re.compile(r"^\s*Contract\s+(\S+)", re.IGNORECASE)
 _DEP_FUNCTION_RE = re.compile(
-    r"^\s+Function\s+(\S+)", re.IGNORECASE,
+    r"^\s*Function\s+(\S+)", re.IGNORECASE,
 )
+# `| variable | ['dep', 'dep'] |` — a table body row. The deps cell is a Python
+# list repr, which is what slither prints.
+_DEP_TABLE_ROW_RE = re.compile(
+    r"^\s*\|\s*([^|]*?)\s*\|\s*\[(.*?)\]\s*\|\s*$",
+)
+_DEP_QUOTED_RE = re.compile(r"""['"]([^'"]+)['"]""")
 _DEP_ARROW_RE = re.compile(
     r"^\s+(\S+)(?:\s+\([^)]*\))?\s*->\s*\[\s*(.*?)\s*\]",
 )
@@ -1078,6 +1103,23 @@ def parse_slither_data_dependency(text: str) -> list[DfgFact]:
             raw_fn = fm.group(1)
             # Strip parameter list for the function name
             current_function = re.sub(r"\(.*\)$", "", raw_fn)
+            continue
+
+        # Table row: | variable | ['dep', 'dep'] |   (slither's actual format)
+        tm = _DEP_TABLE_ROW_RE.match(line)
+        if tm:
+            var_name = tm.group(1).strip()
+            # Skip the header row and rows slither emits with a blank variable
+            # (an unnamed temporary); neither is a dependency edge.
+            if var_name and var_name.lower() != "variable":
+                deps = _DEP_QUOTED_RE.findall(tm.group(2))
+                if deps:
+                    facts.append(DfgFact(
+                        contract=current_contract,
+                        function=current_function,
+                        variable=var_name,
+                        dependsOn=deps,
+                    ))
             continue
 
         # Arrow format: var -> [ dep1, dep2 ]

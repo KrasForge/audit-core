@@ -3,7 +3,7 @@
 The catalogue of **bug classes audit-core covers**, and *how* it covers each across
 the pipeline. This is the conceptual map; its companions are the concrete surfaces:
 
-- **[detectors.md](detectors.md)** — the 67 Phase-3 `*_scan` detector *shapes* (the
+- **[detectors.md](detectors.md)** — the 69 Phase-3 `*_scan` detector *shapes* (the
   automated half of the coverage below), with severity/confidence per shape.
 - **[phases.md](phases.md)** — the pipeline that produces the coverage (p3 automated
   triage, p4 manual review lanes, p5 dynamic/formal, p6 exploit/economic).

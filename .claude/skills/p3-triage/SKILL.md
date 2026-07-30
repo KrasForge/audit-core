@@ -21,18 +21,28 @@ so you can re-run just one domain. The parent (this skill) owns orchestration + 
 `scan_all` runs the curated aggregate across all four groups — the subphase skills are for
 a targeted re-run of one domain, not a substitute for the full pass.
 
-**`scan_all` is not quite everything.** Seven gated detectors are deliberately kept out of
-`_PASSES` so the aggregate stays zero-false-positive: `code_hygiene_scan`, `process_defect_scan`, `vyper_scan`, `pause_coverage_scan`, `spec_conformance_scan`, `taint_scan` and `interval_scan`.
+**`scan_all` is not quite everything.** **Nine** gated detectors are deliberately kept out of
+`_PASSES` so the aggregate stays zero-false-positive: `code_hygiene_scan`, `process_defect_scan`, `vyper_scan`, `pause_coverage_scan`, `spec_conformance_scan`, `taint_scan`, `interval_scan`, `conservation_scan` and `effect_scan`.
 They are opt-in standalone passes — run each explicitly when its precondition holds, and
 record it as run / N/A in the phase reconciliation. Treating `scan_all` as exhaustive is
 how they get silently skipped in an audit. (#2571)
+
+This list said **seven** while `scan_all._PASSES` excluded nine, and the two it omitted —
+`conservation_scan` and `effect_scan` — had no CLI subcommand and no MCP tool either, so
+they were unreachable from a real audit in both directions at once. Both now register as
+standalone passes. Keep this count in step with the NOTE in `scan_all.py`; the generated
+[`checklist.md`](checklist.md) enumerates the live surface. (#3301)
+
+**`taint_scan` cannot decide anything without sources and sinks.** It reports
+`flows: 0` with a `skippedReason` saying an empty result is UNDECIDED, not clean —
+record it that way rather than as a clean pass.
 
 ## Run
 
 1. `set_phase("p3")` — keeps the orchestration tools + `scan_all` visible.
 2. `standard_static_analyzers` (the wrapped analyzers) **and `scan_all`** — `scan_all` runs
    the curated `*_scan` aggregate (core + erc + aa + crypto) in one shot. **Default to it.**
-   Then run the seven standalone passes it excludes where they apply: `code_hygiene_scan`, `process_defect_scan`, `vyper_scan`, `pause_coverage_scan`, `spec_conformance_scan`, `taint_scan` and `interval_scan`.
+   Then run the nine standalone passes it excludes where they apply: `code_hygiene_scan`, `process_defect_scan`, `vyper_scan`, `pause_coverage_scan`, `spec_conformance_scan`, `taint_scan`, `interval_scan`, `conservation_scan` and `effect_scan`.
    Drop into a `p3-scan:{core,erc,aa,crypto}` sub-group (via its subphase skill) for a
    single domain only as a targeted *re-run*, never as a substitute for the full pass.
 3. Read `static-analysis.json`; dedup and cluster by locus.

@@ -129,6 +129,37 @@ def _upstream(output_dir: Path, phase_dir: str, name: str) -> dict:
     return _load_json_file(output_dir / phase_dir / name)
 
 
+def _gate_phase(key: str, output_dir: Path) -> dict | None:
+    """Enforce *key*'s declared phase preconditions; return an error dict or None.
+
+    The MCP counterpart of the CLI's ``_gate_phase``. Gating only one entrypoint
+    would recreate exactly the correctness-by-entrypoint drift that
+    ``phase_inputs`` exists to prevent, so both resolve the same spec and produce
+    the same verdict — the CLI exits, the tool returns the report as a dict the
+    agent can act on. (#3301)
+    """
+    from audit_core.phase_inputs import GATE_REFUSE, check_preconditions
+
+    report = check_preconditions(key, output_dir, reader=_load_json_file)
+    if report.ok() or report.gate != GATE_REFUSE:
+        return None
+    return {
+        "error": f"unmet preconditions for {key}",
+        "phase": key,
+        "missingUpstream": [p.path() for p in report.missing()],
+        "incompleteUpstream": [p.path() for p in report.inherited()],
+        "producedBy": {
+            p.path(): f"audit-core {p.produced_by}"
+            for p in report.unmet if p.produced_by
+        },
+        "hint": (
+            "run the producing command(s) above, then retry; this phase turns "
+            "findings into results a human acts on, so it will not run against "
+            "an upstream phase that never finished"
+        ),
+    }
+
+
 def _load_findings_with_fallback(output_dir: Path) -> dict:
     """The Phase-9 fix set: p4 findings.json, else p7 triaged-findings.json.
 
@@ -1744,8 +1775,9 @@ async def review_planning(
     actors = _upstream(o, "p1_fingerprinting", "actors.json")
     atk = _upstream(o, "p1_fingerprinting", "attack-surface.json")
     tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
+    scope = _upstream(o, "p0_scoping", "scope.json")
     result = run_review_planning(
-        r, fp, actors, atk, tm, output_dir=p2, skip_tools=skip_tools,
+        r, fp, actors, atk, tm, scope=scope, output_dir=p2, skip_tools=skip_tools,
     )
     out = tm.copy()
     out.update(result.to_dict())
@@ -2412,6 +2444,10 @@ async def triage_output(
 # Non-uniform producers (e.g. ``reentrancy``'s graph-facts wiring) keep their
 # own explicit ``@mcp.tool()`` definitions.
 _SCAN_TOOL_SPECS: tuple[tuple[str, str, str], ...] = (
+    ('conservation_scan', 'audit_core.phases.p3_automated_triage.conservation_scan',
+     'Phase 3.1.61 — Asset conservation: value credited (mint / balance increase) with no matching debit or inflow, i.e. duplicated off the conservation law.'),
+    ('effect_scan', 'audit_core.phases.p3_automated_triage.effect_scan',
+     'Phase 3.1.62 — Effect ordering (CEI): state written after an external call.'),
     ('rounding_scan', 'audit_core.phases.p3_automated_triage.rounding_scan',
      'Phase 3.1.3 — Rounding / precision-direction findings.\n\n    Flags caller-favourable rounding and known-bad precision shapes, folding them\n    into static-analysis.json so they run through the triage and severity flow.\n    '),
     ('oracle_scan', 'audit_core.phases.p3_automated_triage.oracle_scan',
@@ -2830,6 +2866,8 @@ async def correlate(
 @mcp.tool()
 async def taint_scan(
     repo: str,
+    sources: list | None = None,
+    sinks: list | None = None,
     output_dir: str | None = None,
     skip_tools: bool = False,
     ctx: Context | None = None,
@@ -2841,12 +2879,37 @@ async def taint_scan(
     flagged flow carries the facts along its path (why-provenance). No-ops with a
     ``skippedReason`` when Slither is absent (graceful degradation). Writes
     taint.json. (#1988/#2018)
+
+    **Supply *sources* and *sinks* or this pass decides nothing.** The reachability
+    join needs both halves; without them Slither still builds the dependency graph
+    but no flow can be flagged — ever — and the result is reported as UNDECIDED
+    rather than as a clean empty scan. They were accepted by the phase from the
+    start and exposed by neither entrypoint, so every real run was undecided.
+    (#3301)
+
+    *sources* is a list of attacker-influenced variable names. *sinks* accepts a
+    name, ``[name, label]``, or ``{"variable": ..., "label": ...}``; an unlabelled
+    sink is reported under a default label. Deriving these from the p1 artefacts is
+    deliberately not attempted — see ``run_taint_scan`` (#3280).
     """
-    from audit_core.phases.p3_automated_triage.taint_datalog import run_taint_scan
+    from audit_core.phases.p3_automated_triage.taint_datalog import (
+        TaintSpecError,
+        normalise_taint_spec,
+        run_taint_scan,
+    )
 
     r, o = _resolve(repo, output_dir)
     p3 = o / "p3_automated_triage"
-    result = run_taint_scan(r, skip_tools=skip_tools)
+    try:
+        src_facts, sink_facts = normalise_taint_spec(
+            {"sources": sources or [], "sinks": sinks or []}
+        )
+    except TaintSpecError as exc:
+        return {"error": str(exc), "sources": sources, "sinks": sinks}
+    result = run_taint_scan(
+        r, sources=src_facts or None, sinks=sink_facts or None,
+        skip_tools=skip_tools,
+    )
     return await _write_and_return(p3 / "taint.json", result.to_dict(), ctx)
 
 
@@ -4301,6 +4364,8 @@ async def apply_severity_decisions(
     )
 
     r, o = _resolve(repo, output_dir)
+    if (gated := _gate_phase("severity_decisions_apply", o)) is not None:
+        return gated
     p7 = o / "p7_severity_triage"
     triaged = _upstream(o, "p7_severity_triage", "triaged-findings.json")
     result = _apply_sd(triaged, proposals, output_dir=p7)
@@ -4712,6 +4777,8 @@ async def severity_triage(
     )
 
     r, o = _resolve(repo, output_dir)
+    if (gated := _gate_phase("severity_triage", o)) is not None:
+        return gated
     p7 = o / "p7_severity_triage"
     sp = _upstream(o, "p7_severity_triage", "severity-prep.json")
     sc = _upstream(o, "p7_severity_triage", "severity-calibration.json")
@@ -6422,6 +6489,13 @@ async def set_phase(phase: str, ctx: Context | None = None) -> dict:
             "activeGroups": sorted(_active_groups) if _active_groups else "all",
             "visibleToolCount": len(mcp._tool_manager._tools),
         }
+    key = _session_key(ctx)
+    prev_groups = _groups_for_session(key)
+    previous = sorted(prev_groups) if prev_groups else None
+    _active_groups_by_session[key] = requested
+    # The process default also moves, because `tools/list` is served from a single
+    # registry FastMCP does not partition per session. Enforcement is per-session
+    # (see `_install_gated_call_diagnostic`); the *listing* is last-writer-wins.
     _active_groups = requested
     _apply_gating()
     if ctx is not None:
@@ -6429,10 +6503,30 @@ async def set_phase(phase: str, ctx: Context | None = None) -> dict:
             await ctx.session.send_tool_list_changed()
         except Exception:  # noqa: BLE001 — best-effort; static gating still applied
             pass
-    return {
+    result: dict[str, object] = {
         "activeGroups": sorted(_active_groups) if _active_groups else "all",
         "visibleToolCount": len(mcp._tool_manager._tools),
     }
+    if previous is not None and sorted(requested or ()) != previous:
+        result["replacedActiveGroups"] = previous
+    # Enforcement is per-session, but ``tools/list`` is not — so if another
+    # session is on a different phase, the *listing* it sees just changed while
+    # its calls keep being judged against its own phase. Say exactly that rather
+    # than either hiding it or overstating it as full isolation. (#3301)
+    others = {
+        k: sorted(g) if g else "all"
+        for k, g in _active_groups_by_session.items()
+        if k != key and sorted(g or ()) != sorted(requested or ())
+    }
+    if others:
+        result["otherSessionPhases"] = others
+        result["warning"] = (
+            f"{len(others)} other session(s) are on a different phase "
+            f"{list(others.values())}. Their *calls* are still judged against "
+            f"their own phase, but tools/list is served from one shared registry, "
+            f"so the surface they are advertised has changed"
+        )
+    return result
 
 
 @mcp.tool()
@@ -6455,6 +6549,47 @@ def set_verbosity(mode: str) -> dict:
 _ALL_TOOLS: dict = dict(mcp._tool_manager._tools)
 _GROUP_MAP: dict[str, str] = mcp_phases.build_group_map(_ALL_TOOLS)
 _active_groups: set[str] | None = None
+
+# Per-session phase state (#3301).
+#
+# ``_active_groups`` alone is one phase for the whole process, shared by the main
+# agent and every subagent granted this server — so a lead calling ``set_phase``
+# changed what its parent could see, and the symptom was a tool that read as
+# non-existent.
+#
+# **What is and is not fixed.** ``tools/list`` is served from a single
+# ``mcp._tool_manager._tools`` dict that FastMCP does not partition per session,
+# so the *advertised* surface still reflects whichever session called
+# ``set_phase`` last. What is now per-session is **enforcement**: a call is
+# checked against the *calling session's* phase, and a tool that session is
+# entitled to is dispatched from the ``_ALL_TOOLS`` snapshot even when another
+# session has narrowed the shared registry. So cross-session interference can no
+# longer make a permitted call fail — only the listing is shared.
+_active_groups_by_session: dict[str, set[str] | None] = {}
+
+
+def _session_key(context: object | None) -> str:
+    """A stable per-connection key, or ``"default"`` outside a session.
+
+    Identity of the session object is enough: it lives for the connection, and
+    two concurrent agents on this server hold different ones. Falling back to a
+    single default keeps the direct ``mcp.call_tool`` path (tests, in-process
+    callers) behaving exactly as before.
+    """
+    if context is None:
+        return "default"
+    try:
+        session = context.session  # type: ignore[attr-defined]
+    except Exception:  # noqa: BLE001 — no active request context
+        return "default"
+    return f"s{id(session):x}" if session is not None else "default"
+
+
+def _groups_for_session(key: str) -> set[str] | None:
+    """The phase groups active for *key*, falling back to the process default."""
+    if key in _active_groups_by_session:
+        return _active_groups_by_session[key]
+    return _active_groups
 
 
 def _known_groups() -> set[str]:
@@ -6500,6 +6635,106 @@ def _apply_gating() -> None:
         return
     keep = mcp_phases.active_tool_names(_GROUP_MAP, _active_groups)
     mcp._tool_manager._tools = {n: t for n, t in _ALL_TOOLS.items() if n in keep}
+
+
+def _groups_exposing(name: str) -> list[str]:
+    """The phase selectors that would make *name* callable again."""
+    group = _GROUP_MAP.get(name)
+    if not group:
+        return ["all"]
+    out = [group]
+    if group.startswith("p3-scan:"):
+        # A bare "p3-scan" selects every sub-group, and is usually what the
+        # caller actually wants for a targeted detector re-run.
+        out.append("p3-scan")
+    return [*out, "all"]
+
+
+def _install_gated_call_diagnostic() -> None:
+    """Make a *gated-out* tool call say so instead of "Unknown tool".
+
+    Gating removes a tool from the live registry, so ``ToolManager.call_tool``
+    raises ``Unknown tool: X`` — byte-identical to what a genuinely
+    non-existent tool produces. An agent reading that concludes the capability
+    does not exist and moves on, which is silent coverage loss: the tool is one
+    ``set_phase`` away. Observed live — ``code_hygiene_scan`` under
+    ``set_phase("p3")`` reads as missing when it is merely in ``p3-scan``.
+
+    Wrapping the lookup (rather than keeping gated tools in ``_tools``) keeps the
+    *visible* surface narrow, which is the whole point of gating, while making the
+    call path self-describing.
+
+    It is also where **per-session enforcement** happens. The decision uses the
+    *calling* session's phase, and a tool that session is entitled to is
+    dispatched from the ``_ALL_TOOLS`` snapshot even when another session has
+    narrowed the shared registry — so a concurrent agent can no longer make a
+    permitted call fail. Only ``tools/list`` remains shared, because FastMCP
+    serves it from one registry dict. (#3301)
+    """
+    tm = mcp._tool_manager
+    if getattr(tm, "_audit_core_gate_diagnostic", False):
+        return
+
+    from mcp.server.fastmcp.exceptions import ToolError
+
+    original = tm.call_tool
+
+    # Mirror ``ToolManager.call_tool``'s real signature rather than forwarding
+    # ``*args``/``**kwargs``: untyped varargs typecheck fine per-file but fail
+    # under the project-wide ``mypy`` CI runs, because the forwarded ``object``s
+    # do not match the typed ``context``/``convert_result`` parameters. Naming
+    # them also removes the ``kwargs.get("context")`` lookup below.
+    async def call_tool(
+        name: str,
+        arguments: dict,
+        context: Context | None = None,
+        convert_result: bool = False,
+    ):
+        if name not in _ALL_TOOLS:
+            # A genuinely unknown tool must keep reading as unknown.
+            return await original(
+                name, arguments, context=context, convert_result=convert_result)
+
+        if tm.get_tool(name) is not None:
+            # Advertised in the live registry, so it must be callable. Refusing a
+            # tool that `tools/list` offers would be incoherent, and checking the
+            # phase here instead made this stricter than the registry: callers
+            # that set `_active_groups` directly (without `_apply_gating`) left a
+            # narrow phase over a full registry, and a perfectly visible tool
+            # started erroring. The registry is the authority on visibility; the
+            # phase only decides what to do when a tool is *absent* from it.
+            return await original(
+                name, arguments, context=context, convert_result=convert_result)
+
+        # Absent from the live registry: either this session's phase excludes it
+        # (a real gating refusal) or another session narrowed the shared registry
+        # while this session is still entitled to it.
+        key = _session_key(context)
+        groups = _groups_for_session(key)
+        permitted = (
+            set(_ALL_TOOLS) if groups is None
+            else mcp_phases.active_tool_names(_GROUP_MAP, groups)
+        )
+        if name in permitted:
+            # Dispatch from the snapshot so cross-session interference cannot
+            # deny a call this session is entitled to make.
+            return await _ALL_TOOLS[name].run(
+                arguments, context=context, convert_result=convert_result,
+            )
+        selectors = " / ".join(f"set_phase({g!r})" for g in _groups_exposing(name))
+        active = sorted(groups) if groups else "all"
+        raise ToolError(
+            f"tool {name!r} is gated out of the active phase, not absent — "
+            f"it belongs to group {_GROUP_MAP.get(name, '?')!r} while this "
+            f"session's active group(s) are {active}. Expose it with "
+            f"{selectors}, then retry."
+        )
+
+    tm.call_tool = call_tool  # type: ignore[method-assign]
+    tm._audit_core_gate_diagnostic = True  # type: ignore[attr-defined]
+
+
+_install_gated_call_diagnostic()
 
 
 # ── Entrypoint ─────────────────────────────────────────────────────────

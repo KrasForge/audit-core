@@ -1,6 +1,6 @@
 # MCP tool reference
 
-The exhaustive catalog of the **221 `mcp__audit-core__*` tools** the audit-core
+The exhaustive catalog of the **223 `mcp__audit-core__*` tools** the audit-core
 MCP server registers, grouped by their phase gate. This is the companion to the
 [tool surface](tool-surface.md) overview — that doc explains the model (two
 front-ends, gating, terse returns, the skeleton); this one names every tool.
@@ -36,7 +36,7 @@ whole surface and are documented in full in the [tool surface](tool-surface.md).
 
 Every tool is tagged into a **group** by the `Phase N` marker in its docstring:
 one group per phase (`p0`..`p10`), an always-on **`core`** group of cross-phase
-utilities, and — because Phase 3 alone owns 67 source-level scanners — four
+utilities, and — because Phase 3 alone owns 69 source-level scanners — four
 **`p3-scan:*` sub-groups** that bucket those scanners by vulnerability domain so
 `p3` itself stays a small orchestration set.
 
@@ -45,7 +45,7 @@ utilities, and — because Phase 3 alone owns 67 source-level scanners — four
 | `set_phase("p3")` | Narrow the live registry to Phase 3 orchestration + `core` (the scanners hide) |
 | `set_phase("p3-scan:erc")` | Expose just the ERC-family scanners + `core` |
 | `set_phase("p1,p2")` | Two phases at once (comma/space-separated) |
-| `set_phase("all")` | Restore the full 221-tool surface |
+| `set_phase("all")` | Restore the full 223-tool surface |
 
 The selector accepts a phase (`p0`..`p10`), a sub-group (`p3-scan:core`,
 `p3-scan:erc`, `p3-scan:aa`, `p3-scan:crypto`, or `p3-scan` for all four),
@@ -207,11 +207,11 @@ risk-prioritised review lanes that drive the rest of the audit.
 | `message_catalog` | 2 — Typed cross-chain message catalog (srcFn → payload → dstHandler) with delivery semantics |
 | `cross_instance_invariants` | 2 — Cross-instance invariant schemas for a multi-instance (cross-chain) target |
 
-### `p3` — Automated triage (14 + 67 scanners)
+### `p3` — Automated triage (14 + 69 scanners)
 
 `p3_automated_triage/` — run the analyzers, fold their findings into
 `static-analysis.json`, and triage true positives from noise. This subsection
-lists the **orchestration** tools; the 67 source-level scanner tools are gated into
+lists the **orchestration** tools; the 69 source-level scanner tools are gated into
 the four `p3-scan:*` sub-groups below.
 
 | Tool | What it does |
@@ -231,7 +231,7 @@ the four `p3-scan:*` sub-groups below.
 | `coverage_analysis` | 3.3 — Line / branch / function coverage gaps |
 | `detector_benchmark` | 3.4 — Precision / recall of every source-level detector over the built-in labeled corpus |
 
-#### The `p3-scan:*` scanner sub-groups (67)
+#### The `p3-scan:*` scanner sub-groups (69)
 
 Each scanner is a `*_scan` producer that folds into `static-analysis.json`;
 `scan_all` runs 60 of them at once. They are bucketed by domain so you can opt into
@@ -239,10 +239,11 @@ a targeted re-run (`set_phase("p3-scan:aa")`) without the other 59 in the
 prompt. The emitted shapes, severities, and per-detector logic live in
 [detectors](detectors.md) — the names below are the handles.
 
-**`p3-scan:core` (37)** — general Solidity vuln classes:
+**`p3-scan:core` (39)** — general Solidity vuln classes:
 `access_scan`, `accrual_scan`, `arithmetic_scan`, `array_length_scan`,
 `balance_scan`, `bridge_scan`, `callback_auth_scan`, `codeless_call_scan`,
-`context_hazard_scan`, `dos_scan`, `emergency_scan`, `encoding_scan`,
+`conservation_scan`, `context_hazard_scan`, `dos_scan`, `effect_scan`,
+`emergency_scan`, `encoding_scan`,
 `ethvalue_scan`, `gas_scan`, `gasparam_scan`, `governance_scan`,
 `identifier_scan`, `interval_scan`, `l2_scan`, `lowlevel_scan`, `mev_scan`,
 `oracle_guard_scan`, `oracle_scan`, `pause_coverage_scan`, `pragma_scan`,
@@ -401,7 +402,7 @@ call the same orchestrator function, so a result is identical whichever way you
 drive it. The two surfaces are held in lockstep by parity guard tests that
 recompute both registries and fail CI if a `*_scan` MCP tool lacks its `*-scan`
 CLI subcommand (or vice versa), and by the count guards that pin the
-`221 MCP tools` / `220 CLI subcommands` headline numbers. See the
+`223 MCP tools` / `222 CLI subcommands` headline numbers. See the
 [CLI reference](cli-reference.md) for the subcommand twins and their flags, and
 the [tool surface](tool-surface.md) for the registration tables behind the
 guarantee.

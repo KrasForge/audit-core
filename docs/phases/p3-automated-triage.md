@@ -88,7 +88,7 @@ its severities, and its per-detector logic.
 ## Tools
 
 `set_phase("p3")` keeps the **orchestration** group visible (14 tools; 27 counting the
-always-on `core` utilities) and hides the 67 scanners; `scan_all` deliberately lives in
+always-on `core` utilities) and hides the 69 scanners; `scan_all` deliberately lives in
 `p3` (not `p3-scan`), so it stays visible and still runs every curated pass. Full schemas:
 [MCP reference › p3](../mcp-reference.md); CLI names:
 [CLI reference › p3](../cli-reference.md).
@@ -110,20 +110,20 @@ always-on `core` utilities) and hides the 67 scanners; `scan_all` deliberately l
 | `coverage_analysis` | Line / branch / function coverage gaps over the in-scope surface → `coverage-analysis.json` |
 | `detector_benchmark` | Precision / recall of every source-level detector over the labeled corpus |
 
-**The `p3-scan:*` scanner sub-groups (67).** Because Phase 3 alone owns the scanner
+**The `p3-scan:*` scanner sub-groups (69).** Because Phase 3 alone owns the scanner
 surface, the individual `*_scan` producers are gated into four domain sub-groups. You opt
 into **one** only for a **targeted single-scanner re-run** (e.g. after fingerprinting
 flagged a specific risk area) — otherwise `scan_all` covers them:
 
 | Sub-group | Count | Selector | Domain |
 |---|---|---|---|
-| `p3-scan:core` | 37 | `set_phase("p3-scan:core")` | General Solidity vuln classes (`access_scan`, `arithmetic_scan`, `oracle_scan`, `proxy_scan`, `mev_scan`, `dos_scan`, …) |
+| `p3-scan:core` | 39 | `set_phase("p3-scan:core")` | General Solidity vuln classes (`access_scan`, `arithmetic_scan`, `oracle_scan`, `proxy_scan`, `mev_scan`, `dos_scan`, …) |
 | `p3-scan:erc` | 12 | `set_phase("p3-scan:erc")` | Token / vault / permit / signature standards (`erc20_scan`, `vault_scan`, `permit_scan`, …) |
 | `p3-scan:aa` | 7 | `set_phase("p3-scan:aa")` | Account abstraction & smart accounts (`aa_scan`, `eip7702_scan`, `safe_module_scan`, …) |
 | `p3-scan:crypto` | 11 | `set_phase("p3-scan:crypto")` | Precompiles / ZK / hooks / cross-chain / restaking (`bridge_scan`, `restaking_scan`, `precompile_crypto_scan`, …) |
 
 `set_phase("p3-scan")` exposes all four at once; `list_tool_groups` prints every group with
-its count. The 67 scanner handles are enumerated in [MCP reference](../mcp-reference.md); what
+its count. The 69 scanner handles are enumerated in [MCP reference](../mcp-reference.md); what
 each one **finds** is documented in [detectors](../detectors.md) — this doc does not
 re-describe them.
 
@@ -211,14 +211,15 @@ A **deduped, FP-classified, risk-ordered manual-review queue** where:
   `file:line`; the label is a lead, not a verdict.
 - **Filter category-benign noise.** The classic case is a "reentrancy" hit on a function
   already inside a lock — `reentrancyLockScope` exists precisely to filter these.
-- **`scan_all` ≠ the whole scanner surface.** It runs 60 of the 67; seven passes
+- **`scan_all` ≠ the whole scanner surface.** It runs 60 of the 69; nine passes
   (`vyper_scan`, `code_hygiene_scan`, `process_defect_scan`, `pause_coverage_scan`,
-  `spec_conformance_scan`, `taint_scan`, `interval_scan`) are held out to keep the
+  `spec_conformance_scan`, `taint_scan`, `interval_scan`, `conservation_scan`,
+  `effect_scan`) are held out to keep the
   aggregate zero-FP; run them as opt-in standalone passes when you actually want
   hygiene/advisory signal — or, for `interval_scan`, a soundness proof over
   arithmetic sites rather than a heuristic.
 - **Opt into a `p3-scan:*` sub-group only for a targeted re-run.** For a full pass, `scan_all`
-  already runs the curated set — don't unhide 67 scanners you won't call.
+  already runs the curated set — don't unhide 69 scanners you won't call.
 
 ---
 

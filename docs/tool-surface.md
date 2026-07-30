@@ -8,10 +8,10 @@ The surface is large by design; **don't enumerate it, pick by phase.**
 
 | Surface | Handle | Size | Driven by |
 |---|---|---|---|
-| CLI | `audit-core <subcommand>` | **220 core subcommands** (373 with the 11 packs; 500 counting dash-aliases + packs) | humans, CI, `subprocess` |
-| MCP | `mcp__audit-core__<tool>` | **221 tools** | an LLM agent (Claude Code) |
+| CLI | `audit-core <subcommand>` | **222 core subcommands** (375 with the 11 packs; 500 counting dash-aliases + packs) | humans, CI, `subprocess` |
+| MCP | `mcp__audit-core__<tool>` | **223 tools** | an LLM agent (Claude Code) |
 
-The two headline counts (`220 CLI subcommands`, `221 MCP tools`) are not
+The two headline counts (`222 CLI subcommands`, `223 MCP tools`) are not
 hand-maintained — `tests/test_readme_counts.py` recomputes them by introspecting
 the registered surface and fails CI if the README/AGENTS numbers drift.
 
@@ -65,8 +65,8 @@ Subcommand families:
   (`solana-fingerprint`, `solana-detect`, `solana-threat-model`,
   `solana-exploit-gen`, `solana-dynamic`, `ton-misti`, `rust-wasm-clippy`, …).
   Packs are registered by `_register_language_packs` and are excluded from the
-  "192 core" count (`build_parser(include_packs=False)`); with the 11 packs the
-  surface is **373 subcommands**. See [ecosystem-packs.md](ecosystem-packs.md).
+  "222 core" count (`build_parser(include_packs=False)`); with the 11 packs the
+  surface is **375 subcommands**. See [ecosystem-packs.md](ecosystem-packs.md).
 
 Redaction is a **module** (`audit_core.redact`), not a subcommand — it is applied
 automatically by the renderer and is available to any outward-facing path.
@@ -76,7 +76,7 @@ automatically by the renderer and is available to any outward-facing path.
 ## The MCP server
 
 `audit-core-mcp` (or `python -m audit_core.mcp_server`) is a FastMCP server that
-registers **221 tools** named `mcp__audit-core__*`, one per CLI subcommand,
+registers **223 tools** named `mcp__audit-core__*`, one per CLI subcommand,
 calling the same orchestrator functions. Start it with an output dir and,
 optionally, pre-gated / pre-terse:
 
@@ -103,7 +103,7 @@ and **the skeleton** (fewer code-reading tokens).
 
 Every tool is tagged into a **group** by the `Phase N` marker in its docstring
 (`mcp_phases.group_for`): one group per phase (`p0`..`p10`), plus a `core` group
-for the always-visible utilities. Phase 3 is the one fat phase — its 67
+for the always-visible utilities. Phase 3 is the one fat phase — its 69
 source-level `*_scan` producers are split off by vulnerability domain into four
 **`p3-scan:*` sub-groups** so `p3` itself stays a small orchestration set:
 
@@ -119,10 +119,10 @@ The selector is comma/space-separated and accepts a phase (`p0`..`p10`), a
 sub-group (`p3-scan:erc`, or `p3-scan` for all four), `core`, or `all` to ungate:
 
 ```text
-set_phase("p3")           → p3 orchestration + core  (the 67 scanners hide)
+set_phase("p3")           → p3 orchestration + core  (the 69 scanners hide)
 set_phase("p3-scan:erc")  → just the ERC-family scanners + core
 set_phase("p1,p2")        → two phases at once
-set_phase("all")          → restore the full 221-tool surface
+set_phase("all")          → restore the full 223-tool surface
 ```
 
 Semantics:
@@ -214,7 +214,7 @@ disk, and also exposed by the MCP server as **resources** at `audit://<name>`
 
 ## Detectors & the CLI ↔ MCP parity guarantee
 
-The **67 source-level detectors** are the `*_scan` producers that fold their
+The **69 source-level detectors** are the `*_scan` producers that fold their
 findings into `p3_automated_triage/static-analysis.json`; `scan_all` runs 60 of
 them together as a zero-false-positive sweep. See
 [detectors.md](detectors.md) for the family-by-family list.
@@ -231,8 +231,8 @@ two guard tests:
   registries and fails if any `*-scan` subcommand lacks its `*_scan` MCP tool (or
   vice versa) — CLI names are dash-cased, MCP names snake-cased, normalized before
   comparison. This is the guard that catches a scan added on one side only.
-- **`tests/test_readme_counts.py`** holds the README/AGENTS `220 CLI subcommands`
-  / `221 MCP tools` headline numbers to the introspected surface.
+- **`tests/test_readme_counts.py`** holds the README/AGENTS `222 CLI subcommands`
+  / `223 MCP tools` headline numbers to the introspected surface.
 
 Because both counters introspect what is actually registered (not source
 literals), table-driven registration can't make the docs understate the surface.

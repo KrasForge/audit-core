@@ -1,6 +1,6 @@
 # CLI reference
 
-The complete `audit-core` command surface — **373 subcommands** (220 core +
+The complete `audit-core` command surface — **375 subcommands** (222 core +
 153 ecosystem-pack). This is the exhaustive lookup companion to the
 [tool surface](tool-surface.md) overview; for what each phase *does* see
 [phases](phases.md), for the source-level detectors see [detectors](detectors.md),
@@ -70,7 +70,7 @@ parallel skins over the same phase modules — a result is identical whichever w
 you drive it. Two guard tests
 (`tests/test_cli_mcp_scan_parity.py`, `tests/test_readme_counts.py`) recompute
 both surfaces from the live registries and fail CI if they drift. The MCP surface
-is **221 tools**; the extra CLI subcommands are the ecosystem-pack commands, which
+is **223 tools**; the extra CLI subcommands are the ecosystem-pack commands, which
 are CLI-only (their sole MCP entry point is `pack_bridge`). See the
 [tool surface](tool-surface.md) for the full parity story.
 
@@ -376,13 +376,16 @@ run hygiene. These are where a run usually starts and ends.
 
 ## Source-level detectors (`*-scan`)
 
-The **67 source-level detectors** are the `*-scan` producers that fold
+The **69 source-level detectors** are the `*-scan` producers that fold
 their findings into `p3_automated_triage/static-analysis.json`. **`scan-all` runs
 60 of them** in one zero-false-positive sweep; run an individual one only for a
-targeted re-run. Seven standalone passes (`code-hygiene-scan`,
+targeted re-run. Nine standalone passes (`code-hygiene-scan`,
 `process-defect-scan`, `vyper-scan`, `pause-coverage-scan`,
-`spec-conformance-scan`, `taint-scan`, `interval-scan`) are kept **out** of the
-curated aggregate so `scan-all` stays zero-FP. Under MCP phase gating they split into four
+`spec-conformance-scan`, `taint-scan`, `interval-scan`, `conservation-scan`,
+`effect-scan`) are kept **out** of the curated aggregate so `scan-all` stays
+zero-FP. The last two additionally had no CLI subcommand and no MCP tool until
+they were registered, so they were unreachable from a real audit rather than
+merely opt-in (#3301). Under MCP phase gating they split into four
 `p3-scan:{core,erc,aa,crypto}` sub-groups (see [tool surface](tool-surface.md)).
 
 Each takes `<repo>` and `--output-dir` (no other flags). See
