@@ -6679,10 +6679,21 @@ def _install_gated_call_diagnostic() -> None:
 
     original = tm.call_tool
 
-    async def call_tool(name: str, arguments: dict, *args: object, **kwargs: object):
+    # Mirror ``ToolManager.call_tool``'s real signature rather than forwarding
+    # ``*args``/``**kwargs``: untyped varargs typecheck fine per-file but fail
+    # under the project-wide ``mypy`` CI runs, because the forwarded ``object``s
+    # do not match the typed ``context``/``convert_result`` parameters. Naming
+    # them also removes the ``kwargs.get("context")`` lookup below.
+    async def call_tool(
+        name: str,
+        arguments: dict,
+        context: Context | None = None,
+        convert_result: bool = False,
+    ):
         if name not in _ALL_TOOLS:
             # A genuinely unknown tool must keep reading as unknown.
-            return await original(name, arguments, *args, **kwargs)
+            return await original(
+                name, arguments, context=context, convert_result=convert_result)
 
         if tm.get_tool(name) is not None:
             # Advertised in the live registry, so it must be callable. Refusing a
@@ -6692,12 +6703,13 @@ def _install_gated_call_diagnostic() -> None:
             # narrow phase over a full registry, and a perfectly visible tool
             # started erroring. The registry is the authority on visibility; the
             # phase only decides what to do when a tool is *absent* from it.
-            return await original(name, arguments, *args, **kwargs)
+            return await original(
+                name, arguments, context=context, convert_result=convert_result)
 
         # Absent from the live registry: either this session's phase excludes it
         # (a real gating refusal) or another session narrowed the shared registry
         # while this session is still entitled to it.
-        key = _session_key(kwargs.get("context"))
+        key = _session_key(context)
         groups = _groups_for_session(key)
         permitted = (
             set(_ALL_TOOLS) if groups is None
@@ -6707,9 +6719,7 @@ def _install_gated_call_diagnostic() -> None:
             # Dispatch from the snapshot so cross-session interference cannot
             # deny a call this session is entitled to make.
             return await _ALL_TOOLS[name].run(
-                arguments,
-                context=kwargs.get("context"),
-                convert_result=bool(kwargs.get("convert_result", False)),
+                arguments, context=context, convert_result=convert_result,
             )
         selectors = " / ".join(f"set_phase({g!r})" for g in _groups_exposing(name))
         active = sorted(groups) if groups else "all"
