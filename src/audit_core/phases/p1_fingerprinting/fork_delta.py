@@ -1091,13 +1091,43 @@ def _base_path(match: ForkMatch) -> str:
 _SKIP_DIRS = {"lib", "node_modules", "out", ".git", "test", "tests", "mocks"}
 
 
-def gather_sources(repo: Path) -> list[tuple[str, str]]:
+def _scope_in_scope_entries(repo: Path, scope: dict | None) -> list[str]:
+    """``scope.inScope`` for *repo*, auto-loaded from p0 output when not passed.
+
+    ``gather_sources`` is the shared source enumerator behind ~185 call sites
+    across p1/p2/p3 — every ``*_scan`` detector reaches the corpus through it —
+    and it takes no scope argument, so it could only ever apply the
+    ``_SKIP_DIRS`` heuristic. Auto-discovering the engagement scope here is what
+    makes the docstring's "in-scope Solidity sources" true. (#3301)
+    """
+    if scope is None:
+        candidate = Path(repo) / "audit-output" / "p0_scoping" / "scope.json"
+        try:
+            scope = json.loads(candidate.read_text())
+        except (OSError, ValueError):
+            return []
+    if not isinstance(scope, dict):
+        return []
+    return [s for s in (scope.get("inScope") or []) if isinstance(s, str)]
+
+
+def gather_sources(
+    repo: Path, scope: dict | None = None,
+) -> list[tuple[str, str]]:
     """Read the in-scope Solidity sources of a repo as ``(relpath, text)``.
 
     Scans ``src/`` and ``contracts/`` and skips vendored libraries and test
     directories, so the analysis matches the audited code rather than the
     upstream libraries it depends on.
+
+    A path named outright in ``scope.inScope`` overrides ``_SKIP_DIRS``: real
+    protocol source does live under a directory literally called ``lib`` —
+    Tracer's ``contracts/lib/Lib*.sol`` math libraries carry most of that
+    codebase's value logic — and the heuristic used to win unconditionally, so
+    every p3 detector silently scanned zero of those files while scope.json
+    listed them as in scope and no artifact recorded the contradiction. (#3301)
     """
+    in_scope = _scope_in_scope_entries(Path(repo), scope)
     out: list[tuple[str, str]] = []
     for d in ("src", "contracts"):
         base = repo / d
@@ -1118,7 +1148,9 @@ def gather_sources(repo: Path) -> list[tuple[str, str]]:
                 rel = p.relative_to(repo)
             except ValueError:
                 rel = p
-            if _SKIP_DIRS & set(rel.parts):
+            rel_posix = rel.as_posix()
+            explicit = any(rel_posix.startswith(s) for s in in_scope)
+            if not explicit and _SKIP_DIRS & set(rel.parts):
                 continue
             try:
                 out.append((str(rel), p.read_text(errors="replace")))

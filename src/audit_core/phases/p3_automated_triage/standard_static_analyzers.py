@@ -1725,6 +1725,74 @@ def _find_cargo_workspace_root(repo: Path) -> Path:
     return best or repo
 
 
+#: Build manifests that mark a directory as the root of a Solidity project.
+#: Ordered most-authoritative first — a ``foundry.toml`` / ``hardhat.config.*``
+#: is direct evidence, a bare ``package.json`` only a hint.
+_SOL_PROJECT_MANIFESTS: tuple[str, ...] = (
+    "foundry.toml", "hardhat.config.js", "hardhat.config.ts",
+    "hardhat.config.cjs", "hardhat.config.mjs", "remappings.txt",
+    "truffle-config.js", "brownie-config.yaml",
+)
+
+
+def _find_solidity_project_root(repo: Path) -> Path:
+    """Deepest-but-shallowest directory under *repo* holding a Solidity manifest.
+
+    The Solidity counterpart of :func:`_find_cargo_workspace_root`, and the fix
+    for the same nested-root defect on the EVM side (#3301). Every Solidity
+    analyzer ran with ``cwd=repo``; when the engagement hands over a wrapper
+    directory whose actual project lives one level down (``code/`` containing
+    ``code/src/hardhat.config.js`` — the shape of every Web3Bugs/Code4rena
+    snapshot), the tools see no build config and cannot resolve remappings.
+
+    They then fail *silently*: slither emits ``{"success": true, "results": {}}``
+    and the run is folded with ``skippedReason: None``, so the artifact records
+    a clean semantic scan while mythril/aderyn/pyrometer died on
+    ``Source "@openzeppelin/..." not found`` and slither analysed nothing. On
+    Tracer this was the difference between 0 and 420 slither results — including
+    the ``divide-before-multiply`` class that carries the real bug.
+
+    Breadth-first so the shallowest project root wins, capped at depth 3, and
+    vendored/build directories are never descended into. Falls back to *repo*.
+    """
+    from collections import deque
+    skip = {"node_modules", "lib", "out", "artifacts", "cache", "target",
+            ".git", "forge-out", "audit-output"}
+    queue: deque[tuple[Path, int]] = deque([(repo, 0)])
+    while queue:
+        d, depth = queue.popleft()
+        if any((d / m).exists() for m in _SOL_PROJECT_MANIFESTS):
+            return d
+        if depth < 3:
+            try:
+                for child in sorted(d.iterdir()):
+                    if child.is_dir() and child.name not in skip \
+                            and not child.name.startswith("."):
+                        queue.append((child, depth + 1))
+            except OSError:
+                continue
+    return repo
+
+
+def _rebase_paths(rel_files: list[str], repo: Path, root: Path) -> list[str]:
+    """Re-express *rel_files* (relative to *repo*) as relative to *root*. (#3301)
+
+    A file outside *root* keeps its ``repo``-relative path — the tool will still
+    resolve it from *root* only if it happens to lie underneath, so dropping it
+    silently would be the very coverage loss this fix exists to close; passing
+    it through means at worst the tool reports the path as unreadable, loudly.
+    """
+    if root == repo:
+        return list(rel_files)
+    out: list[str] = []
+    for f in rel_files:
+        try:
+            out.append(str((repo / f).resolve().relative_to(root.resolve())))
+        except ValueError:
+            out.append(f)
+    return out
+
+
 def run_semgrep_rust(
     repo: Path,
     *,
@@ -2909,63 +2977,75 @@ def run_standard_static_analyzers(
 
     else:
         # ── Solidity tools ──────────────────────────────────────────────
+        # Run the analyzers from the *project* root, not the handed-over repo
+        # root, so they see the build config and can resolve remappings. Mirrors
+        # the Soroban branch's ``cargo_root``; see _find_solidity_project_root
+        # for why a silent 0-finding run was the alternative. (#3301)
+        sol_root = _find_solidity_project_root(repo)
+        if sol_root != repo:
+            _log(f"detected Solidity project root: {sol_root}")
+        # ``sol_files`` are relative to *repo*; the file-list tools run with
+        # cwd=sol_root, so rebase them or every path argument misses.
+        sol_files_rooted = _rebase_paths(sol_files, repo, sol_root)
+
         # Layer 1: general-purpose
         if which("slither"):
-            runs.append(run_slither(repo, path_filters, output_dir=output_dir, scope=scope))
+            runs.append(run_slither(sol_root, path_filters, output_dir=output_dir, scope=scope))
         else:
             _log("slither not found — skipping")
 
         if which("aderyn"):
-            runs.append(run_aderyn(repo, output_dir=output_dir))
+            runs.append(run_aderyn(sol_root, output_dir=output_dir))
         else:
             _log("aderyn not found — skipping")
 
         if which("wake"):
-            runs.append(run_wake(repo, sol_files, output_dir=output_dir))
+            runs.append(run_wake(sol_root, sol_files_rooted, output_dir=output_dir))
         else:
             _log("wake not found — skipping")
 
         if which("solhint"):
-            runs.append(run_solhint(repo, sol_files, output_dir=output_dir))
+            runs.append(run_solhint(sol_root, sol_files_rooted, output_dir=output_dir))
         else:
             _log("solhint not found — skipping")
 
         # Layer 3: research / specialized
         if which("myth"):
             addr_targets = _scope_addresses(scope) if not sol_files else []
-            runs.append(run_mythril(repo, sol_files, addresses=addr_targets, output_dir=output_dir))
+            runs.append(run_mythril(
+                sol_root, sol_files_rooted, addresses=addr_targets, output_dir=output_dir))
         else:
             _log("mythril not found — skipping")
 
         # Layer 2: competition / specialised
         if which("4naly3er"):
-            runs.append(run_4naly3er(repo, output_dir=output_dir))
+            runs.append(run_4naly3er(sol_root, output_dir=output_dir))
         else:
             _log("4naly3er not found — skipping")
 
         if which("c4udit"):
-            runs.append(run_c4udit(repo, output_dir=output_dir))
+            runs.append(run_c4udit(sol_root, output_dir=output_dir))
         else:
             _log("c4udit not found — skipping")
 
         if which("pyrometer"):
-            runs.append(run_pyrometer(repo, sol_files, output_dir=output_dir))
+            runs.append(run_pyrometer(sol_root, sol_files_rooted, output_dir=output_dir))
         else:
             _log("pyrometer not found — skipping")
 
         # Slitherin runs as a slither plugin — need slither present
         if which("slither"):
-            runs.append(run_slitherin(repo, path_filters, output_dir=output_dir))
+            runs.append(run_slitherin(sol_root, path_filters, output_dir=output_dir))
 
         # AI-native analyzers
         if which("olympix"):
-            runs.append(run_olympix(repo, output_dir=output_dir))
+            runs.append(run_olympix(sol_root, output_dir=output_dir))
         else:
             _log("olympix not found — skipping")
 
         # Layer 4: meta-frameworks
         if which("semgrep"):
-            runs.append(run_semgrep(repo, output_dir=output_dir))
+            runs.append(run_semgrep(sol_root, output_dir=output_dir))
             custom_rule_sets.append("p/smart-contracts")
         else:
             _log("semgrep not found — skipping")
