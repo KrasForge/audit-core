@@ -20,7 +20,7 @@ from audit_core.models import (
     StorageSlotDiff,
     Visualizations,
 )
-from audit_core.runner import log, run, save_raw, which
+from audit_core.runner import log, run, save_raw, slither_compile_flags, which
 
 PHASE = "1.7.2"
 
@@ -542,7 +542,8 @@ def run_slither_storage_order(
         return None
 
     result = run(
-        ["slither", ".", "--print", "variable-order"],
+        ["slither", ".", "--print", "variable-order",
+         *slither_compile_flags(repo)],
         cwd=repo,
         timeout=300,
     )

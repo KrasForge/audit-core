@@ -21,7 +21,7 @@ from audit_core.logic.datalog import Const
 from audit_core.logic.provenance import leaf_facts
 from audit_core.logic.rules import load as load_ruleset
 from audit_core.models import DfgFact, TaintFlowRow, TaintScan
-from audit_core.runner import run, which
+from audit_core.runner import run, slither_compile_flags, which
 
 RULESET = "taint"
 
@@ -138,7 +138,10 @@ def run_taint_analysis(
         result["skippedReason"] = "slither not found on PATH"
         return result
 
-    proc = run(["slither", ".", "--print", "data-dependency"], cwd=repo, timeout=600)
+    proc = run(
+        ["slither", ".", "--print", "data-dependency", *slither_compile_flags(repo)],
+        cwd=repo, timeout=600,
+    )
     text = (proc.stdout or "") + "\n" + (proc.stderr or "")
     from audit_core.phases.p1_fingerprinting.graph_analysis import (
         parse_slither_data_dependency,

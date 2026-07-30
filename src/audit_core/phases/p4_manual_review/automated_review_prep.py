@@ -35,7 +35,14 @@ from audit_core.models import (
     UpgradeCheck,
 )
 from audit_core.review_routing import lane_routing_block
-from audit_core.runner import log, run, save_raw, tool_skip_reason, which
+from audit_core.runner import (
+    log,
+    run,
+    save_raw,
+    slither_compile_flags,
+    tool_skip_reason,
+    which,
+)
 
 PHASE = "4A"
 
@@ -896,7 +903,8 @@ def _auth_rs(repo: Path) -> list[AuthEntry]:
 def _auth_slither(repo: Path, dirs: list[Path]) -> list[AuthEntry]:
     """Use ``slither . --print vars-and-auth`` for precise extraction."""
     result = run(
-        ["slither", ".", "--print", "vars-and-auth", "--json", "-"],
+        ["slither", ".", "--print", "vars-and-auth", "--json", "-",
+         *slither_compile_flags(repo)],
         cwd=repo,
         timeout=120,
     )
@@ -1657,7 +1665,9 @@ def _slither_upgrade_check(
 
     # Slither upgrade-pattern detectors.
     result = run(
-        ["slither", ".", "--detect", "uninitialized-state,incorrect-modifier,suicidal,unimplemented-functions"],
+        ["slither", ".", "--detect",
+         "uninitialized-state,incorrect-modifier,suicidal,unimplemented-functions",
+         *slither_compile_flags(repo)],
         cwd=repo,
         timeout=120,
     )

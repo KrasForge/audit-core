@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from audit_core.models import Actor, Actors
-from audit_core.runner import log, run, save_raw, which
+from audit_core.runner import log, run, save_raw, slither_compile_flags, which
 
 PHASE = "1.2.2"
 
@@ -919,7 +919,8 @@ def _run_slither_vars_and_auth(repo: Path) -> str | None:
         return None
     _log("slither --print vars-and-auth")
     r = run(
-        ["slither", ".", "--print", "vars-and-auth", "--no-fail"],
+        ["slither", ".", "--print", "vars-and-auth", "--no-fail",
+         *slither_compile_flags(repo)],
         cwd=repo,
         timeout=300,
     )
@@ -932,7 +933,8 @@ def _run_slither_modifiers(repo: Path) -> str | None:
         return None
     _log("slither --print modifiers")
     r = run(
-        ["slither", ".", "--print", "modifiers", "--no-fail"],
+        ["slither", ".", "--print", "modifiers", "--no-fail",
+         *slither_compile_flags(repo)],
         cwd=repo,
         timeout=300,
     )

@@ -12,7 +12,7 @@ import re
 from pathlib import Path
 
 from audit_core.models import Compiler, Fingerprint, Optimizer, Scope
-from audit_core.runner import log, run, save_raw, which
+from audit_core.runner import log, run, save_raw, slither_compile_flags, which
 
 PHASE = "1.2.1"
 
@@ -410,7 +410,8 @@ def _run_slither_summary(repo: Path) -> str | None:
         return None
     _log("slither --print human-summary")
     r = run(
-        ["slither", ".", "--print", "human-summary", "--no-fail"],
+        ["slither", ".", "--print", "human-summary", "--no-fail",
+         *slither_compile_flags(repo)],
         cwd=repo,
         timeout=300,
     )

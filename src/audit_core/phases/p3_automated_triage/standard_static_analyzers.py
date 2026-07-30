@@ -28,7 +28,14 @@ from audit_core.models import (
     StaticAnalysisRun,
 )
 from audit_core.phases.p3_automated_triage._solparse import strip_noncode
-from audit_core.runner import log, run, save_raw, semgrep_env, which
+from audit_core.runner import (
+    log,
+    run,
+    save_raw,
+    semgrep_env,
+    slither_compile_flags,
+    which,
+)
 
 PHASE = "3.1.1"
 
@@ -378,6 +385,7 @@ def run_slither(
     cmd = ["slither", ".", "--json", "-"]
     cmd += _filter_paths_arg(path_filters)
     cmd += ["--no-fail"]
+    cmd += slither_compile_flags(repo)
 
     _log(f"slither {' '.join(cmd[1:])}")
     result = run(cmd, cwd=repo)
@@ -1449,6 +1457,7 @@ def run_slitherin(
     cmd = ["slither", ".", "--detect", detect_list, "--json", "-"]
     cmd += _filter_paths_arg(path_filters)
     cmd += ["--no-fail"]
+    cmd += slither_compile_flags(repo)
 
     _log(f"slitherin ({len(SLITHERIN_DETECTORS)} detectors)")
     result = run(cmd, cwd=repo)
