@@ -321,7 +321,43 @@ def skeletonize(src: str, suffix: str = ".sol") -> str:
     return src if lang is None else _skeletonize(src, lang)
 
 
+def _explicitly_in_scope(rel_posix: str, scope: dict | None) -> bool:
+    """True when ``scope.inScope`` names *rel_posix* outright. (#3301)
+
+    An explicit engagement-scope entry is the auditor's own judgement and
+    outranks the ``_SKIP_DIRS`` / ``_SKIP_HINTS`` heuristics below. Protocols do
+    ship real, in-scope source under a directory literally named ``lib`` —
+    Tracer's ``contracts/lib/Lib*.sol`` math libraries hold most of that
+    codebase's value logic — and the heuristic used to win unconditionally, so
+    the skeleton silently omitted them while scope.json said they were in scope.
+    """
+    if not isinstance(scope, dict):
+        return False
+    in_scope = [s for s in (scope.get("inScope") or []) if isinstance(s, str)]
+    return any(rel_posix.startswith(s) for s in in_scope)
+
+
+def _scope_reaches_into(rel_dir: str, scope: dict | None) -> bool:
+    """True when some ``scope.inScope`` entry lives under directory *rel_dir*.
+
+    The directory-walk counterpart of :func:`_explicitly_in_scope`: there the
+    file path extends the scope entry, here the scope entry extends the
+    directory path. (#3301)
+    """
+    if not isinstance(scope, dict):
+        return False
+    in_scope = [s for s in (scope.get("inScope") or []) if isinstance(s, str)]
+    return any(s.startswith(rel_dir) for s in in_scope)
+
+
 def _in_scope(path: Path, scope: dict | None) -> bool:
+    rel_posix = path.as_posix()
+    if _explicitly_in_scope(rel_posix, scope):
+        return not any(
+            rel_posix.startswith(s)
+            for s in (scope.get("outOfScope") or [])  # type: ignore[union-attr]
+            if isinstance(s, str)
+        )
     # Lower-case the parts before matching ``_SKIP_DIRS``: the exact-name compare
     # walked a vendored ``Lib/`` or a build ``Target/`` — the *same* directory as
     # the lowercase name on macOS/Windows — straight into the skeleton, so the
@@ -330,7 +366,6 @@ def _in_scope(path: Path, scope: dict | None) -> bool:
     parts = {p.lower() for p in path.parts}
     if parts & _SKIP_DIRS:
         return False
-    rel_posix = path.as_posix()
     # Case-insensitive hint match, so a ``/Test/`` or ``/Mocks/`` dir is skipped
     # too — the ``_SKIP_HINTS`` set is lower-cased.
     posix = "/" + rel_posix.lstrip("/").lower() + "/"
@@ -366,7 +401,16 @@ def run_skeleton(repo: Path, scope: dict | None = None) -> dict:
     # into node_modules/lib/target — rather than one rglob pass per language.
     candidates: list[Path] = []
     for dirpath, dirnames, filenames in os.walk(repo):
-        dirnames[:] = [d for d in dirnames if d.lower() not in _SKIP_DIRS]
+        # Prune always-noise dirs, but never prune one that ``scope.inScope``
+        # reaches into — otherwise the walk drops explicitly in-scope files
+        # before ``_in_scope`` ever gets to honour the scope. (#3301)
+        dirnames[:] = [
+            d for d in dirnames
+            if d.lower() not in _SKIP_DIRS
+            or _scope_reaches_into(
+                (Path(dirpath, d).relative_to(repo)).as_posix() + "/", scope,
+            )
+        ]
         for name in filenames:
             if Path(name).suffix.lower() in _LANGS:
                 candidates.append(Path(dirpath) / name)

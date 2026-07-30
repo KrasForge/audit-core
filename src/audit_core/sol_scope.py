@@ -61,7 +61,15 @@ def select_sol_sources(repo: Path, scope: dict | None) -> SolSelection:
     for p in sorted(repo.rglob("*.sol")):
         rel_path = p.relative_to(repo)
         rel = str(rel_path)
-        seg = _is_excluded_dir(rel_path)
+        # An explicit ``scope.inScope`` entry is the auditor's own judgement and
+        # outranks the directory-name heuristic. Protocols do ship real,
+        # in-scope source under a directory literally named ``lib`` (Tracer's
+        # ``contracts/lib/Lib*.sol`` math libraries) or ``test``; the heuristic
+        # used to win, so those files were dropped from every consumer of this
+        # selector — skeleton, scan_all, the p5 scanners — while scope.json said
+        # they were in scope and nothing surfaced the contradiction. (#3301)
+        explicit = bool(in_scope) and any(s in rel for s in in_scope)
+        seg = "" if explicit else _is_excluded_dir(rel_path)
         if seg:
             sel.excluded[rel] = f"directory segment '{seg}'"
             continue
