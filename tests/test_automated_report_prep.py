@@ -825,3 +825,128 @@ class TestReportDegradationLimitations:
             {},
         )
         assert prep.meta.coverageLimitations
+
+
+# ── 6C's authored rootCause must reach the pre-filled write-up (#3274) ───────
+
+
+def test_root_cause_carried_forward_from_validated_findings():
+    """8A must rejoin the root cause Phase 6C authored into p6.
+
+    ``rootCause`` is one of the six author fields ``prepare_author_fields`` /
+    ``apply_author_field_proposals`` exist to fill, and they write it to
+    ``validated-findings.json``. 8A read only the p7 triaged finding, which has
+    no ``rootCause``, so every write-up was pre-filled empty and 8B.1 flagged
+    *every* finding "Root cause is empty" however thoroughly 6C had been run.
+    """
+    from audit_core.phases.p8_reporting.automated_report_prep import (
+        _root_causes,
+        prefill_finding_templates,
+    )
+
+    validated = {"findings": [{
+        "id": "CAND-001",
+        "sourceId": "F-001",
+        "rootCause": "`||` where `&&` was intended at Controller.sol:357.",
+    }]}
+    triaged = [{"id": "CAND-001", "title": "Tautological guard", "severity": "high"}]
+    mappings = assign_finding_ids(triaged)
+
+    pre = prefill_finding_templates(
+        triaged, mappings, {}, {}, {}, _root_causes(validated),
+    )
+    assert pre[0].rootCause == "`||` where `&&` was intended at Controller.sol:357."
+
+
+def test_root_cause_rejoins_by_source_id_back_ref():
+    """The rejoin must work from either back-ref, like the sibling maps."""
+    from audit_core.phases.p8_reporting.automated_report_prep import (
+        _root_causes,
+        prefill_finding_templates,
+    )
+
+    validated = {"findings": [{
+        "id": "CAND-009", "sourceId": "F-033", "rootCause": "Asymmetric valuation.",
+    }]}
+    triaged = [{"id": "F-033", "title": "Emergency cycle", "severity": "high"}]
+    pre = prefill_finding_templates(
+        triaged, assign_finding_ids(triaged), {}, {}, {}, _root_causes(validated),
+    )
+    assert pre[0].rootCause == "Asymmetric valuation."
+
+
+def test_authored_root_cause_wins_over_rejoin():
+    """A root cause already on the finding is never overwritten."""
+    from audit_core.phases.p8_reporting.automated_report_prep import (
+        _root_causes,
+        prefill_finding_templates,
+    )
+
+    validated = {"findings": [
+        {"id": "CAND-001", "sourceId": "F-001", "rootCause": "from p6"},
+    ]}
+    triaged = [{
+        "id": "CAND-001", "title": "T", "severity": "high", "rootCause": "already set",
+    }]
+    pre = prefill_finding_templates(
+        triaged, assign_finding_ids(triaged), {}, {}, {}, _root_causes(validated),
+    )
+    assert pre[0].rootCause == "already set"
+
+
+def test_root_cause_rejoin_refuses_file_path_identities():
+    """A file path is not an identity — it would map many findings onto one."""
+    from audit_core.phases.p8_reporting.automated_report_prep import _root_causes
+
+    out = _root_causes({"findings": [{
+        "id": "contracts/Buoy3Pool.sol",
+        "sourceId": "contracts/Buoy3Pool.sol",
+        "rootCause": "x",
+    }]})
+    assert out == {}
+
+
+def test_affected_code_falls_back_to_a_path_like_source_id():
+    """A contract path in ``sourceId`` is a location even if not an identity.
+
+    Findings promoted from a suspicious site carry the contract they were found
+    in as ``sourceId``. ``_is_identity`` refuses it for rejoins (many findings
+    share one path), but discarding it entirely emitted "No affected code
+    reference" for a finding whose file was known all along. (#3274)
+    """
+    from audit_core.phases.p8_reporting.automated_report_prep import (
+        prefill_finding_templates,
+    )
+
+    triaged = [{
+        "id": "CAND-052", "sourceId": "contracts/vaults/BaseVaultAdaptor.sol",
+        "title": "Harvest reporting", "severity": "informational",
+    }]
+    pre = prefill_finding_templates(triaged, assign_finding_ids(triaged))
+    assert pre[0].affectedCode == "contracts/vaults/BaseVaultAdaptor.sol"
+
+
+def test_affected_code_prefers_a_real_file_line_over_the_path_fallback():
+    from audit_core.phases.p8_reporting.automated_report_prep import (
+        prefill_finding_templates,
+    )
+
+    triaged = [{
+        "id": "F-001", "sourceId": "contracts/Controller.sol",
+        "title": "T", "severity": "high",
+    }]
+    pre = prefill_finding_templates(
+        triaged, assign_finding_ids(triaged),
+        {"F-001": "contracts/Controller.sol:357"},
+    )
+    assert pre[0].affectedCode == "contracts/Controller.sol:357"
+
+
+def test_non_path_source_id_is_not_used_as_a_location():
+    from audit_core.phases.p8_reporting.automated_report_prep import (
+        prefill_finding_templates,
+    )
+
+    triaged = [{"id": "CAND-001", "sourceId": "F-001", "title": "T", "severity": "high"}]
+    pre = prefill_finding_templates(triaged, assign_finding_ids(triaged))
+    assert pre[0].affectedCode == ""

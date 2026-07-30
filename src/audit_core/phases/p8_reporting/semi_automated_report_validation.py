@@ -732,17 +732,41 @@ def _findings_to_validate(
     findings and fall back to the skeleton otherwise. Authored findings key
     their report id as ``id``; the checks below read ``assignedId``, so it is
     mirrored across rather than left blank.
+
+    The two carry *different* fields, so the authored report is layered **over**
+    the skeleton rather than replacing it: 8C authors the prose
+    (description/impact/attackScenario/recommendation) but has no ``rootCause``
+    in its schema, while 8A pre-fills ``rootCause`` (rejoined from the Phase-6C
+    author fields) and ``affectedCode``. Returning the authored finding alone
+    therefore dropped every structured field 8C cannot write, and 8B flagged
+    "Root cause is empty" on a report whose root causes were fully authored one
+    phase upstream. A non-empty authored value always wins. (#3274)
     """
     authored = [
         f for f in ((authored_report or {}).get("findings") or [])
         if isinstance(f, dict)
     ]
+    skeleton = [f for f in (report_prep.get("preFilled") or []) if isinstance(f, dict)]
     if not authored:
-        return [f for f in (report_prep.get("preFilled") or []) if isinstance(f, dict)]
-    return [
-        {**f, "assignedId": f.get("assignedId") or f.get("id") or ""}
-        for f in authored
-    ]
+        return skeleton
+
+    by_id: dict[str, dict] = {}
+    for f in skeleton:
+        key = str(f.get("assignedId") or f.get("id") or "").strip()
+        if key:
+            by_id.setdefault(key, f)
+
+    merged: list[dict] = []
+    for f in authored:
+        aid = str(f.get("assignedId") or f.get("id") or "").strip()
+        base = by_id.get(aid, {})
+        # Skeleton first, authored on top — but only where the authored value is
+        # actually populated, so an empty prose field never blanks a pre-fill.
+        row = {**base}
+        row.update({k: v for k, v in f.items() if str(v or "").strip()})
+        row["assignedId"] = aid
+        merged.append(row)
+    return merged
 
 
 def run_semi_automated_report_validation(
