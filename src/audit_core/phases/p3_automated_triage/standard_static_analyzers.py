@@ -797,13 +797,36 @@ def _parse_solhint_json(raw: str) -> list[StaticAnalysisFinding]:
         # solhint-6.x flat shape, where the entry itself is a message.
         if "messages" in entry:
             filepath = entry.get("filePath", "")
+            # No message-ness guard here: inside ``messages`` solhint has already
+            # declared the entry a diagnostic, so a sparse one is kept (defaults
+            # apply). The summary problem is specific to the flat shape below.
             for msg in entry.get("messages") or []:
                 if isinstance(msg, dict):
                     findings.append(_solhint_finding_from_msg(msg, filepath))
-        else:
+        elif _is_solhint_message(entry):
             findings.append(_solhint_finding_from_msg(entry, entry.get("filePath", "")))
 
     return findings
+
+
+#: Keys that mark a solhint 6.x *flat-shape* entry as an actual diagnostic rather
+#: than a per-file **summary**. Alongside its messages solhint emits summary objects
+#: (``{filePath, errorCount, warningCount}``), and treating every non-``messages``
+#: dict as a diagnostic turned each summary into a completely blank finding — no
+#: detector, no description, no file, ``line: 0``. On one target that produced 21
+#: unreviewable rows inside solhint's 1,055, inflating every downstream count and
+#: accounting for the bulk of ``audit-core validate``'s errors. A row with nothing
+#: to read is noise, not a finding.
+#:
+#: Scoped to the flat shape on purpose: inside a legacy ``messages`` array solhint
+#: has already declared the entry a diagnostic, so a sparse message there is kept
+#: with defaults (``test_missing_fields_defaults``). (#3290)
+_SOLHINT_MESSAGE_KEYS = ("ruleId", "message", "line", "column")
+
+
+def _is_solhint_message(entry: dict) -> bool:
+    """True when a solhint JSON entry carries a reviewable diagnostic."""
+    return any(entry.get(k) not in (None, "", 0) for k in _SOLHINT_MESSAGE_KEYS)
 
 
 def _solhint_fallback_config(output_dir: Path | None, repo: Path) -> Path | None:

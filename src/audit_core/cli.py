@@ -3508,7 +3508,17 @@ def _cmd_standard_static_analyzers(args: argparse.Namespace) -> None:
 
     sa_path = triage_dir / "static-analysis.json"
     sa_path.parent.mkdir(parents=True, exist_ok=True)
-    _emit(sa_path, result.to_dict(), markdown=getattr(args, "markdown", False))
+    # Merge rather than overwrite: the source-level ``*_scan`` detectors fold their
+    # rows into this same artefact, and writing ``result.to_dict()`` wholesale threw
+    # away all 65 of them whenever the analyzers ran after ``scan_all``. (#3290)
+    from audit_core.phases.p3_automated_triage._sa_merge import merge_into
+
+    existing = _load_json(None, sa_path, None, "static-analysis.json") if sa_path.exists() else None
+    _emit(
+        sa_path,
+        merge_into(existing, result.to_dict()),
+        markdown=getattr(args, "markdown", False),
+    )
 
 
 def _cmd_custom_pattern_matching(args: argparse.Namespace) -> None:

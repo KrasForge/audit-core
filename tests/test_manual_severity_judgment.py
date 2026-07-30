@@ -1464,3 +1464,77 @@ class TestAccessInferenceDefault:
         assert self._infer(
             {"attackScenario": "any unprivileged caller can trigger this"}
         ) == "permissionless"
+
+
+# ── #3290: p4 findings must reach triaged-findings.json on their own ─────────
+
+
+class TestManualFindingsAreARecordSource:
+    """7C used to build its record list *only* from validated-findings.json, with
+    ``manual_findings`` consulted purely as a severity-prior lookup. A finding
+    recorded by ``add_finding`` and never promoted through p6 therefore produced no
+    record at all: triaged-findings.json came back empty, severity_prep saw 0, and a
+    whole manual review reached p8 as an empty report."""
+
+    def _manual(self, fid="RC-01", sev="high"):
+        return {"findings": [{
+            "id": fid, "severity": sev,
+            "title": "Orderbook self-loop via unvalidated _prevUserAddress",
+            "file": "contracts/RCOrderbook.sol", "line": 381,
+            "description": "prev/curr storage aliasing writes node.next == node",
+        }]}
+
+    def test_manual_finding_reaches_triage_without_p6_promotion(self):
+        from audit_core.phases.p7_severity_triage.manual_severity_judgment import (
+            assign_severity,
+        )
+
+        out = assign_severity(
+            severity_prep={}, severity_calibration={},
+            validated_findings={"findings": [], "candidates": []},
+            manual_findings=self._manual(),
+        )
+        assert [t.id for t in out] == ["RC-01"], (
+            "an add_finding record must not need a p6 promotion to be triaged"
+        )
+
+    def test_auditor_severity_is_still_the_prior(self):
+        from audit_core.phases.p7_severity_triage.manual_severity_judgment import (
+            assign_severity,
+        )
+
+        out = assign_severity(
+            severity_prep={}, severity_calibration={},
+            validated_findings={"findings": [], "candidates": []},
+            manual_findings=self._manual(sev="high"),
+        )
+        assert out[0].severity == "high", "the heuristic must not overwrite the prior"
+
+    def test_p6_record_wins_over_the_manual_duplicate(self):
+        """A finding that *did* go through exploit validation has the richer record,
+        so it must not be shadowed by the p4 copy of the same id."""
+        from audit_core.phases.p7_severity_triage.manual_severity_judgment import (
+            assign_severity,
+        )
+
+        out = assign_severity(
+            severity_prep={}, severity_calibration={},
+            validated_findings={
+                "findings": [{"id": "RC-01", "title": "from p6", "severity": "high"}],
+                "candidates": [],
+            },
+            manual_findings=self._manual(),
+        )
+        assert len(out) == 1, "no duplicate row for the same id"
+        assert out[0].title == "from p6"
+
+    def test_no_manual_findings_is_still_fine(self):
+        from audit_core.phases.p7_severity_triage.manual_severity_judgment import (
+            assign_severity,
+        )
+
+        assert assign_severity(
+            severity_prep={}, severity_calibration={},
+            validated_findings={"findings": [], "candidates": []},
+            manual_findings=None,
+        ) == []
