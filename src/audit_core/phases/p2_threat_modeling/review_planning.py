@@ -197,6 +197,44 @@ def _extract_untested_paths(attack_surface: dict) -> list[str]:
     return paths
 
 
+def _scope_filter_paths(
+    paths: list[str], scope: dict | None,
+) -> tuple[list[str], str]:
+    """Narrow file-ish *paths* to the p0 scope's lists, recording the drop.
+
+    ``run_review_planning`` never took a *scope* at all, so anything that reached
+    ``attack-surface.json``'s coverage block became a review-queue entry
+    regardless of whether the engagement covered it. On a real run
+    ``environment.json`` had been generated against a *reconstructed dependency
+    workspace*, so its ``zeroCoverage`` listed 21 ``node_modules/`` files —
+    and 21 of the resulting 76 review-queue entries pointed a reviewer at
+    dependency code that was not in scope, presented identically to the audited
+    contracts. ``surface_sweep`` already guards itself this way and was
+    unaffected on the same run, which is why the semantics here are deliberately
+    identical to its ``_scope_filter`` (#2483) rather than newly invented. (#3301)
+    """
+    scope = scope or {}
+    # an explicit ``null`` in scope.json reaches ``.get`` as None, not as an
+    # absent key, so ``or []`` is required here
+    in_scope = [s for s in (scope.get("inScope") or []) if isinstance(s, str) and s]
+    out_scope = [s for s in (scope.get("outOfScope") or []) if isinstance(s, str) and s]
+    if not in_scope and not out_scope:
+        return list(paths), ""
+    kept: list[str] = []
+    for p in paths:
+        if any(o in p for o in out_scope):
+            continue
+        if in_scope and not any(s in p for s in in_scope):
+            continue
+        kept.append(p)
+    dropped = len(paths) - len(kept)
+    note = (
+        f"scope.json applied: {len(kept)} of {len(paths)} untested path(s) in "
+        f"scope, {dropped} dropped"
+    )
+    return kept, note
+
+
 # ── review-queue building ──────────────────────────────────────────────────
 
 def _build_review_queue(
@@ -539,6 +577,7 @@ def run_review_planning(
     attack_surface: dict,
     existing_tm: dict,
     *,
+    scope: dict | None = None,
     output_dir: Path | None = None,
     skip_tools: bool = False,
 ) -> ThreatModel:
@@ -546,11 +585,19 @@ def run_review_planning(
 
     Returns a :class:`ThreatModel` with ``reviewQueue`` and
     ``traceSpecs`` populated.  Other fields preserved from *existing_tm*.
+
+    *scope* (the p0 ``scope.json``) narrows the untested paths that become queue
+    entries to the engagement's ``inScope``/``outOfScope`` lists; the applied
+    filter is recorded in ``notes``, matching ``surface_sweep``. (#3301)
     """
     _log("starting review planning and prioritization")
 
     entry_points = _extract_entry_points(attack_surface, fingerprint)
-    untested = _extract_untested_paths(attack_surface)
+    untested, scope_note = _scope_filter_paths(
+        _extract_untested_paths(attack_surface), scope,
+    )
+    if scope_note:
+        _log(scope_note)
     risk_clusters = existing_tm.get("riskClusters", [])
 
     _log(f"entry points: {len(entry_points)}, untested paths: {len(untested)}")
@@ -594,6 +641,11 @@ def run_review_planning(
             val = existing_tm.get(key)
             if val is not None:
                 setattr(result, key, val)
+
+    # Record the scope filter *after* the existing-notes restore above, or the
+    # preserved value would overwrite it and a scoped run would look unscoped.
+    if scope_note:
+        result.notes = f"{result.notes}; {scope_note}" if result.notes else scope_note
 
     lines = [
         "=== Phase 2.2 — Review Planning and Prioritization ===",

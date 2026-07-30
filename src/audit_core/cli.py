@@ -221,6 +221,42 @@ def _load_required_json(path: Path, label: str) -> object:
         sys.exit(f"error: cannot read {label}: {exc}")
 
 
+def _gate_phase(key: str, output_dir: Path, args: argparse.Namespace) -> None:
+    """Enforce *key*'s declared preconditions before the phase does any work.
+
+    ``_load_required_json`` guards one path; this guards a whole *phase
+    boundary*. A ``GATE_REFUSE`` phase turns findings into the numbers or prose a
+    human acts on, so running it against an upstream phase that never finished
+    produces an authoritative-looking wrong answer. Exits 2 with the list of
+    gaps and the command that produces each. (#3301)
+
+    ``--allow-incomplete-upstream`` downgrades the refusal to a warning for the
+    deliberate partial run; it does not suppress the degrade stamp, so the result
+    still cannot be reported as clean.
+    """
+    from audit_core.phase_inputs import UnmetPreconditions, check_preconditions
+
+    report = check_preconditions(
+        key, output_dir, reader=lambda p: _load_json(None, p, None, p.name),
+    )
+    if report.ok():
+        return
+    if getattr(args, "allow_incomplete_upstream", False):
+        print(report.message(), file=sys.stderr)
+        print(
+            "warning: --allow-incomplete-upstream given; continuing on an "
+            "incomplete upstream phase",
+            file=sys.stderr,
+        )
+        return
+    try:
+        from audit_core.phase_inputs import enforce_preconditions
+
+        enforce_preconditions(report)
+    except UnmetPreconditions as exc:
+        sys.exit(f"{exc}\n\n(override: --allow-incomplete-upstream)")
+
+
 def _cmd_init(args: argparse.Namespace) -> None:
     from audit_core.init import init_output
 
@@ -2536,9 +2572,14 @@ def _cmd_review_planning(args: argparse.Namespace) -> None:
     existing_tm = _load_json(
         args.threat_model, tm_dir / "threat-model.json", None, "threat-model.json",
     )
+    scope = _load_json(
+        getattr(args, "scope", None), output_dir / "p0_scoping" / "scope.json",
+        repo / "scope.json", "scope.json",
+    )
 
     result = run_review_planning(
         repo, fingerprint, actors, attack_surface, existing_tm,
+        scope=scope,
         output_dir=tm_dir,
         skip_tools=args.skip_tools,
     )
@@ -3438,7 +3479,27 @@ def _cmd_taint_scan(args: argparse.Namespace) -> None:
         args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
     )
     triage_dir = output_dir / "p3_automated_triage"
-    result = run_taint_scan(repo, skip_tools=getattr(args, "skip_tools", False))
+    # Sources/sinks were accepted by run_taint_scan from the start but exposed by
+    # neither entrypoint, so every real run had nothing to join and could not flag
+    # a flow even in principle. (#3301)
+    from audit_core.phases.p3_automated_triage.taint_datalog import (
+        TaintSpecError,
+        normalise_taint_spec,
+    )
+
+    spec: object = None
+    if getattr(args, "taint_spec", None):
+        spec = _load_required_json(args.taint_spec, "taint spec")
+    elif getattr(args, "source", None) or getattr(args, "sink", None):
+        spec = {"sources": list(args.source or []), "sinks": list(args.sink or [])}
+    try:
+        sources, sinks = normalise_taint_spec(spec)
+    except TaintSpecError as exc:
+        sys.exit(f"error: {exc}")
+    result = run_taint_scan(
+        repo, sources=sources or None, sinks=sinks or None,
+        skip_tools=getattr(args, "skip_tools", False),
+    )
     _emit(triage_dir / "taint.json", result.to_dict(),
           markdown=getattr(args, "markdown", False))
 
@@ -4841,9 +4902,7 @@ def _cmd_author_fields_apply(args: argparse.Namespace) -> None:
         args.validated_findings, p6_dir / "validated-findings.json",
         None, "validated-findings.json",
     )
-    proposals = _load_json(
-        args.proposals, None, None, "author-field proposals",
-    )
+    proposals = _load_required_json(args.proposals, "author-field proposals")
     result = apply_author_field_proposals(
         validated or {}, proposals or [], output_dir=p6_dir,
     )
@@ -4928,9 +4987,10 @@ def _cmd_severity_decisions_apply(args: argparse.Namespace) -> None:
         args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
     )
     p7_dir = output_dir / "p7_severity_triage"
+    _gate_phase("severity_decisions_apply", output_dir, args)
     triaged = _load_json(args.triaged_findings, p7_dir / "triaged-findings.json",
                          None, "triaged-findings.json")
-    proposals = _load_json(args.proposals, None, None, "severity proposals")
+    proposals = _load_required_json(args.proposals, "severity proposals")
     result = apply_severity_decisions(triaged or {}, proposals or [], output_dir=p7_dir)
     _emit(p7_dir / "severity-decisions-applied.json", result["apply"],
           markdown=getattr(args, "markdown", False))
@@ -4969,7 +5029,7 @@ def _cmd_refutations_apply(args: argparse.Namespace) -> None:
         args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
     )
     p6_dir = output_dir / "p6_exploit_development"
-    proposals = _load_json(args.proposals, None, None, "refutation proposals")
+    proposals = _load_required_json(args.proposals, "refutation proposals")
     result = apply_refutation_verdicts(proposals or [], output_dir=p6_dir)
     _emit(p6_dir / "refutations.json", result,
           markdown=getattr(args, "markdown", False))
@@ -5021,7 +5081,7 @@ def _cmd_report_writeups_apply(args: argparse.Namespace) -> None:
     )
     p8_dir = output_dir / "p8_reporting"
     report = _load_json(args.report, p8_dir / "report.json", None, "report.json")
-    proposals = _load_json(args.proposals, None, None, "report writeups")
+    proposals = _load_required_json(args.proposals, "report writeups")
     result = apply_report_writeups(
         report or {}, proposals or [], output_dir=p8_dir, repo=repo,
     )
@@ -5064,7 +5124,7 @@ def _cmd_rootcause_verdicts_apply(args: argparse.Namespace) -> None:
         args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
     )
     p9_dir = output_dir / "p9_remediation"
-    proposals = _load_json(args.proposals, None, None, "rootcause verdicts")
+    proposals = _load_required_json(args.proposals, "rootcause verdicts")
     result = apply_rootcause_verdicts(proposals or [], output_dir=p9_dir)
     _emit(p9_dir / "rootcause-verdicts.json", result,
           markdown=getattr(args, "markdown", False))
@@ -5252,6 +5312,8 @@ def _cmd_severity_triage(args: argparse.Namespace) -> None:
     p4_dir = output_dir / "p4_manual_review"
     p6_dir = output_dir / "p6_exploit_development"
     p7_dir = output_dir / "p7_severity_triage"
+
+    _gate_phase("severity_triage", output_dir, args)
 
     severity_prep = _load_json(
         args.severity_prep, p7_dir / "severity-prep.json",
@@ -6482,6 +6544,10 @@ _SCAN_SPECS: tuple[tuple[str, tuple[str, ...], str, str, str], ...] = (
      'audit_core.phases.p3_automated_triage.vyper_scan', 'vyper-scan'),
     ('interval-scan', (), 'Phase 3.1.60 — interval-domain abstract interpretation: proven-violable silent (pre-0.8/unchecked) arithmetic wraparound → static-analysis.json',
      'audit_core.phases.p3_automated_triage.interval_scan', 'interval-scan'),
+    ('conservation-scan', (), 'Phase 3.1.61 — asset-conservation: value credited (mint / balance increase) with no matching debit or inflow → static-analysis.json',
+     'audit_core.phases.p3_automated_triage.conservation_scan', 'conservation-scan'),
+    ('effect-scan', (), 'Phase 3.1.62 — effect ordering (CEI): state written after an external call → static-analysis.json',
+     'audit_core.phases.p3_automated_triage.effect_scan', 'effect-scan'),
     ('xerc20-scan', (), 'Phase 3.1.44 — ERC-7281 (xERC20) / ERC-7802 crosschain-token safety → static-analysis.json',
      'audit_core.phases.p3_automated_triage.xerc20_scan', 'xerc20-scan'),
 )
@@ -7676,6 +7742,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_rp.add_argument("--actors", type=Path, default=None)
     p_rp.add_argument("--attack-surface", type=Path, default=None, dest="attack_surface")
     p_rp.add_argument("--threat-model", type=Path, default=None, dest="threat_model")
+    p_rp.add_argument("--scope", type=Path, default=None)
     p_rp.add_argument(
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
@@ -8096,6 +8163,23 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_taint.add_argument(
         "--skip-tools", action="store_true", dest="skip_tools",
         help="Skip Slither (no-ops with a skippedReason)",
+    )
+    p_taint.add_argument(
+        "--taint-spec", type=Path, default=None, dest="taint_spec",
+        help='JSON file naming the attacker-influenced sources and sensitive '
+             'sinks: {"sources": ["amount"], "sinks": [{"variable": "balances", '
+             '"label": "state-write"}]}. Without sources/sinks the reachability '
+             "join has nothing to join and the pass reports UNDECIDED, not clean",
+    )
+    p_taint.add_argument(
+        "--source", action="append", default=None, metavar="VAR",
+        help="an attacker-influenced variable (repeatable; alternative to "
+             "--taint-spec for a quick check)",
+    )
+    p_taint.add_argument(
+        "--sink", action="append", default=None, metavar="VAR",
+        help="a security-sensitive variable (repeatable). Use --taint-spec to "
+             "give a sink a label",
     )
     p_taint.add_argument(
         "--output-dir", type=Path, default=None,
@@ -9015,6 +9099,11 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_sda.add_argument("--triaged-findings", type=Path, default=None,
                        dest="triaged_findings")
     p_sda.add_argument("--markdown", dest="markdown_local", action="store_true")
+    p_sda.add_argument(
+        "--allow-incomplete-upstream", action="store_true",
+        dest="allow_incomplete_upstream",
+        help="downgrade the phase-precondition refusal to a warning and run against an incomplete upstream phase (the result stays marked incomplete)",
+    )
     p_sda.add_argument("--output-dir", type=Path, default=None,
                        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})")
     p_sda.set_defaults(func=_cmd_severity_decisions_apply)
@@ -9188,6 +9277,11 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_st.add_argument("--threat-model", type=Path, default=None, dest="threat_model")
     p_st.add_argument("--scope", type=Path, default=None)
     p_st.add_argument("--findings", type=Path, default=None, dest="findings")
+    p_st.add_argument(
+        "--allow-incomplete-upstream", action="store_true",
+        dest="allow_incomplete_upstream",
+        help="downgrade the phase-precondition refusal to a warning and run against an incomplete upstream phase (the result stays marked incomplete)",
+    )
     p_st.add_argument(
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",

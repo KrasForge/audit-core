@@ -129,6 +129,9 @@ def test_all_tools_registered() -> None:
         "bytecode_evm_analysis", "viz_arch_extraction",
         "rounding_scan", "reentrancy",
         "oracle_scan", "arithmetic_scan", "interval_scan", "access_scan", "proxy_scan",
+        # Registered in #3301 — sound-analysis passes that had no CLI subcommand
+        # and no MCP tool, so they were unreachable rather than opt-in.
+        "conservation_scan", "effect_scan",
         "dos_scan", "mev_scan", "slippage_scan", "lowlevel_scan", "randomness_scan",
         "vrf_scan", "vault_scan",
         "governance_scan", "bridge_scan", "gas_scan", "validation_scan", "nft_scan",
@@ -648,6 +651,13 @@ def test_severity_calibration_tool(tmp_path: Path) -> None:
 
 
 def test_severity_triage_tool(tmp_path: Path) -> None:
+    """Phase 7C refuses an unfinished upstream rather than returning an empty table.
+
+    This asserted ``"findings" in data`` against a bare tmp_path, i.e. it pinned
+    the behaviour where severity triage ran on a phase 6 that never happened and
+    reported a clean, empty severity table. It is now a refusal naming each
+    missing artifact and the command that produces it. (#3301)
+    """
     loop = asyncio.new_event_loop()
     result = loop.run_until_complete(
         mcp.call_tool("severity_triage", {
@@ -657,7 +667,9 @@ def test_severity_triage_tool(tmp_path: Path) -> None:
     loop.close()
     data = json.loads(result[0].text)
     assert isinstance(data, dict)
-    assert "findings" in data
+    assert data["error"] == "unmet preconditions for severity_triage"
+    assert "p6_exploit_development/validated-findings.json" in data["missingUpstream"]
+    assert "findings" not in data
 
 
 def test_report_prep_tool(tmp_path: Path) -> None:

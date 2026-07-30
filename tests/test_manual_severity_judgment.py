@@ -1038,17 +1038,155 @@ class TestCLIIntegration:
 # ── MCP integration ─────────────────────────────────────────────────────
 
 class TestMCPIntegration:
-    def test_severity_triage_tool(self, tmp_path: Path):
+    def _call(self, tool: str, args: dict) -> dict:
         from audit_core.mcp_server import mcp
 
         loop = asyncio.new_event_loop()
-        result = loop.run_until_complete(
-            mcp.call_tool("severity_triage", {"repo": str(tmp_path)}),
+        try:
+            result = loop.run_until_complete(mcp.call_tool(tool, args))
+        finally:
+            loop.close()
+        return json.loads(result[0].text)
+
+    def test_severity_triage_tool_refuses_an_unfinished_upstream(
+        self, tmp_path: Path,
+    ) -> None:
+        """On an empty output dir this used to return ``{"findings": []}``.
+
+        Phase 7C turns findings into the severities a client acts on, so a run
+        against a phase 6 that never finished produced an authoritative-looking
+        empty severity table instead of an error. It is now a refusal that names
+        each gap and the command that produces it. (#3301)
+        """
+        data = self._call("severity_triage", {"repo": str(tmp_path)})
+
+        assert data["error"] == "unmet preconditions for severity_triage"
+        assert "p6_exploit_development/validated-findings.json" in data["missingUpstream"]
+        assert (
+            data["producedBy"]["p6_exploit_development/validated-findings.json"]
+            == "audit-core validated-findings"
         )
-        loop.close()
-        data = json.loads(result[0].text)
-        assert isinstance(data, dict)
+        # Crucially: no result-shaped key, so a caller cannot mistake the
+        # refusal for an empty-but-valid triage.
+        assert "findings" not in data
+
+    def test_severity_triage_tool_runs_when_preconditions_are_met(
+        self, tmp_path: Path,
+    ) -> None:
+        out = tmp_path / "audit-output"
+        for phase, name, body in (
+            ("p0_scoping", "scope.json", SAMPLE_SCOPE),
+            ("p2_threat_modeling", "threat-model.json", SAMPLE_THREAT_MODEL),
+            ("p6_exploit_development", "validated-findings.json",
+             SAMPLE_VALIDATED_FINDINGS),
+            ("p7_severity_triage", "severity-prep.json", SAMPLE_SEVERITY_PREP),
+            ("p7_severity_triage", "severity-calibration.json",
+             SAMPLE_SEVERITY_CALIBRATION),
+        ):
+            d = out / phase
+            d.mkdir(parents=True, exist_ok=True)
+            (d / name).write_text(json.dumps(body))
+
+        data = self._call(
+            "severity_triage", {"repo": str(tmp_path), "output_dir": str(out)},
+        )
+        assert "error" not in data
         assert "findings" in data
+
+    def test_apply_severity_decisions_refuses_before_triage(
+        self, tmp_path: Path,
+    ) -> None:
+        """``apply`` before 7C used to report ``applied 0, skipped 0`` — a
+        success-shaped no-op that discarded every hand-written decision."""
+        data = self._call(
+            "apply_severity_decisions",
+            {"repo": str(tmp_path),
+             "proposals": [{"findingId": "F-001", "finalSeverity": "High"}]},
+        )
+        assert data["error"] == "unmet preconditions for severity_decisions_apply"
+        assert data["missingUpstream"] == ["p7_severity_triage/triaged-findings.json"]
+        assert "appliedCount" not in data
+
+
+# ── p4/p6 double-counting: dedupe on sourceId, not id alone (#3301) ────────
+
+class TestSourceIdDedupe:
+    """p6 re-IDs p4 findings as CAND-* but keeps the original as ``sourceId``.
+
+    Deduping on ``id`` alone kept both copies of the same bug: on a real run 52
+    findings became 93 records (52 F-* + 38 CAND-* + 3 DYN-*) and report.json
+    published "High 25 / Medium 39" against a true 13 high / 21 medium.
+    """
+
+    def _run(self, tmp_path: Path, manual: dict, validated: dict):
+        return run_manual_severity_judgment(
+            tmp_path, {}, {}, validated, {}, {},
+            output_dir=tmp_path, manual_findings=manual,
+        )
+
+    def test_promoted_finding_is_not_counted_twice(self, tmp_path: Path) -> None:
+        result = self._run(
+            tmp_path,
+            manual={"findings": [{"id": "F-001", "title": "b", "severity": "high"}]},
+            validated={"findings": [
+                {"id": "CAND-001", "sourceId": "F-001", "title": "b",
+                 "sourcePhase": "4.x"},
+            ]},
+        )
+        ids = [f.id for f in result.findings]
+        # The p6 record is the richer one (it carries the validation evidence),
+        # so it is the survivor.
+        assert ids == ["CAND-001"]
+        assert "F-001" not in ids
+
+    def test_unpromoted_manual_finding_still_reaches_triage(
+        self, tmp_path: Path,
+    ) -> None:
+        """The #3290 guarantee: a hand-found bug p6 never saw must not vanish."""
+        result = self._run(
+            tmp_path,
+            manual={"findings": [
+                {"id": "F-001", "title": "promoted", "severity": "high"},
+                {"id": "F-002", "title": "never promoted", "severity": "medium"},
+            ]},
+            validated={"findings": [
+                {"id": "CAND-001", "sourceId": "F-001", "title": "promoted",
+                 "sourcePhase": "4.x"},
+            ]},
+        )
+        ids = [f.id for f in result.findings]
+        assert set(ids) == {"CAND-001", "F-002"}, (
+            "expected the promoted p6 record plus the unpromoted p4 finding, "
+            "and no duplicate of the promoted one"
+        )
+
+    def test_candidates_list_is_deduped_on_source_id_too(
+        self, tmp_path: Path,
+    ) -> None:
+        """Candidate-only records carry sourceId as well, so they dedupe alike."""
+        result = self._run(
+            tmp_path,
+            manual={"findings": [{"id": "F-007", "title": "c", "severity": "low"}]},
+            validated={"candidates": [
+                {"id": "CAND-007", "sourceId": "F-007", "title": "c",
+                 "sourcePhase": "4.x"},
+            ]},
+        )
+        assert [f.id for f in result.findings] == ["CAND-007"]
+
+    def test_a_record_with_no_source_id_does_not_suppress_anything(
+        self, tmp_path: Path,
+    ) -> None:
+        """An empty sourceId must not be treated as claiming every blank id."""
+        result = self._run(
+            tmp_path,
+            manual={"findings": [{"id": "F-001", "title": "m", "severity": "high"}]},
+            validated={"findings": [
+                {"id": "CAND-099", "sourceId": "", "title": "unrelated",
+                 "sourcePhase": "5.x"},
+            ]},
+        )
+        assert {f.id for f in result.findings} == {"CAND-099", "F-001"}
 
 
 # ── merge_triaged: idempotent re-run preserves auditor edits (#1187) ───────

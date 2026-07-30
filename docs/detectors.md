@@ -1,6 +1,6 @@
 # Detectors
 
-Phase 3 ships **67 source-level detectors**. A detector is a `*_scan.py` module
+Phase 3 ships **69 source-level detectors**. A detector is a `*_scan.py` module
 that reads the target's source (regex + light structural parsing, **no compiler
 required**) and emits `StaticAnalysisFinding`s that fold into
 `p3_automated_triage/static-analysis.json`. Each is exposed as a CLI subcommand
@@ -26,9 +26,17 @@ and a file+line anchor.
 **`scan_all`** runs the **59 curated** vulnerability modules together as a single
 zero-false-positive sweep. (`token_signature_scan` is one module that exposes two
 of those passes — `token-scan` and `signature-scan` — so the curated registry
-counts **60 passes** over 59 modules.) The remaining **6 of the 66** stay
+counts **60 passes** over 59 modules.) The remaining **9 of the 69** stay
 **standalone / opt-in** so the aggregate stays high-signal:
 
+- **`conservation-scan`** — a sound analysis (proven-safe / violable / unknown) whose
+  "unknown" residue would read as a confirmed vuln inside the curated aggregate, so it is
+  folded in only on an explicit run. It had **no CLI subcommand and no MCP tool** until
+  #3301, so it was unreachable from a real audit rather than merely opt-in;
+- **`effect-scan`** — the CEI/effect-ordering sibling of the above, same reasoning and
+  same history;
+- **`interval-scan`** — interval-domain abstract interpretation, same
+  proven-safe/violable/unknown shape;
 - **`vyper-scan`** — `.vy` only (the Solidity source-gatherer skips Vyper), so it
   gathers its own files and is *not* part of the Solidity `scan_all` aggregate;
 - **`code-hygiene-scan`** — deliberately all-**LOW** class-34 hygiene, kept out of
@@ -702,13 +710,16 @@ vulnerabilities).
 - **One detector — MCP:** `mcp__audit-core__<name>_scan` (e.g. `oracle_scan`).
 - **All curated at once:** `audit-core scan-all <repo>` / `mcp__audit-core__scan_all`
   — the 59 curated modules (60 passes) as the zero-false-positive sweep
-  (`tests/test_evm_precision.py`). The **6 standalone** passes are *not* included;
+  (`tests/test_evm_precision.py`). The **9 standalone** passes are *not* included;
   run them explicitly: `audit-core vyper-scan <repo>`,
   `audit-core code-hygiene-scan <repo>`, `audit-core process-defect-scan <repo>`,
   `audit-core pause-coverage-scan <repo>`, `audit-core spec-conformance-scan <repo>`,
-  `audit-core taint-scan <repo>` (or the matching MCP tools).
+  `audit-core taint-scan <repo>`, `audit-core interval-scan <repo>`,
+  `audit-core conservation-scan <repo>`, `audit-core effect-scan <repo>`
+  (or the matching MCP tools). Note `taint-scan` needs sources/sinks to decide
+  anything — an empty result from it is UNDECIDED, not clean.
 - **Phase gating (keep the surface small):** `set_phase("p3")` narrows the visible
-  MCP surface to the p3 triage tools and collapses the 67 individual scanners into
+  MCP surface to the p3 triage tools and collapses the 69 individual scanners into
   opt-in sub-groups **`p3-scan:{core, erc, aa, crypto}`** for targeted re-runs;
   `scan_all` stays visible. `list_tool_groups` shows the groups. Start pre-gated with
   `--phase p3` / `AUDIT_CORE_MCP_PHASES=p3`.

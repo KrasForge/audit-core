@@ -335,16 +335,31 @@ def assign_severity(
     # findings[] must still reach triaged-findings.json (deduped by id).
     records: list[dict] = []
     seen_ids: set[str] = set()
+    # p6 re-IDs every p4 finding as ``CAND-NNN`` but *preserves the original* as
+    # ``sourceId``. Deduping on ``id`` alone therefore kept both copies of the
+    # same bug: on a real run 52 findings became 93 records (52 F-* + 38 CAND-* +
+    # 3 DYN-*) and report.json published "High 25 / Medium 39" against a true
+    # 13/21. The key was always available — it just was not used. Track the
+    # source ids the p6 records already represent and skip the p4 originals they
+    # stand for, while keeping a p4 finding that p6 never saw. (#3301)
+    seen_source_ids: set[str] = set()
+
+    def _remember(rec: dict, rid: str) -> None:
+        seen_ids.add(rid)
+        src = str(rec.get("sourceId") or "").strip()
+        if src:
+            seen_source_ids.add(src)
+
     for vf in validated_findings.get("findings") or []:
         if isinstance(vf, dict):
             records.append(vf)
-            seen_ids.add(vf.get("id", ""))
+            _remember(vf, vf.get("id", ""))
     for cand in validated_findings.get("candidates") or []:
         if isinstance(cand, dict):
             cid = cand.get("id", "") or cand.get("candidateId", "")
             if cid and cid not in seen_ids:
                 records.append(cand)
-                seen_ids.add(cid)
+                _remember(cand, cid)
 
     # …and the auditor's own p4 findings store. It used to be consulted *only* as
     # the ``prior_sev`` lookup above, so a finding recorded by ``add_finding`` and
@@ -358,7 +373,11 @@ def assign_severity(
     for mf in (manual_findings or {}).get("findings") or []:
         if isinstance(mf, dict):
             mid = str(mf.get("id") or mf.get("findingId") or "")
-            if mid and mid not in seen_ids:
+            # ``mid in seen_source_ids`` is the p6-already-represents-this test:
+            # a p4 finding promoted through exploit validation is present as its
+            # CAND-* record, which is the richer one. A p4 finding p6 never saw
+            # still gets in — that is the #3290 guarantee and it is unaffected.
+            if mid and mid not in seen_ids and mid not in seen_source_ids:
                 records.append(mf)
                 seen_ids.add(mid)
 

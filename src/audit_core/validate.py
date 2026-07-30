@@ -657,6 +657,48 @@ def _check_ton(output_dir: Path) -> tuple[list[ValidationIssue], int, int]:
     return _check_pack(output_dir, TON_DIR, ARTEFACTS, templates_root())
 
 
+def _check_incompleteness_stamps(output_dir: Path) -> list[ValidationIssue]:
+    """Every surviving ``incomplete`` stamp is an error.
+
+    The degrade half of the phase-precondition gate lets a map-building producer
+    run on a partial upstream phase rather than blocking the pipeline — but it
+    records that it did, and any consumer that reads the stamped artifact
+    inherits the stamp. This is the backstop that makes the arrangement honest:
+    a degraded run can be *finished*, but it can never be *reported as clean*.
+
+    Without it the degrade mode would be the silent failure it replaced. (#3301)
+    """
+    from audit_core.phase_inputs import INCOMPLETE_KEY, PHASE_DIRS
+
+    issues: list[ValidationIssue] = []
+    for phase in PHASE_DIRS:
+        d = output_dir / phase
+        if not d.is_dir():
+            continue
+        for path in sorted(d.glob("*.json")):
+            data, err = _load_json(path)
+            if err or not isinstance(data, dict):
+                continue
+            stamp = data.get(INCOMPLETE_KEY)
+            if not stamp:
+                continue
+            missing = list(stamp.get("missingUpstream") or []) if isinstance(stamp, dict) else []
+            inherited = list(stamp.get("inheritedFrom") or []) if isinstance(stamp, dict) else []
+            gaps = ", ".join(missing + inherited) or "unspecified upstream"
+            issues.append(ValidationIssue(
+                severity="error",
+                artefact=f"{phase}/{path.name}",
+                path=INCOMPLETE_KEY,
+                message=(
+                    f"produced on an incomplete upstream phase ({gaps}) — its "
+                    f"absences are UNKNOWN, not clean; re-run the producing "
+                    f"phase(s) and regenerate, or state the gap explicitly in "
+                    f"the report"
+                ),
+            ))
+    return issues
+
+
 def validate_audit_output(output_dir: Path) -> dict:
     """Validate an audit-output directory.
 
@@ -664,7 +706,11 @@ def validate_audit_output(output_dir: Path) -> dict:
     ``artefactsPresent`` and ``artefactsExpected``.
     """
     shape_issues, present, expected = _check_template_shapes(output_dir)
-    issues = shape_issues + _check_invariants(output_dir)
+    issues = (
+        shape_issues
+        + _check_invariants(output_dir)
+        + _check_incompleteness_stamps(output_dir)
+    )
     for pack_check in (
         _check_solana, _check_move, _check_cairo, _check_ink, _check_cosmwasm,
         _check_soroban, _check_cardano, _check_rust_wasm, _check_stylus,

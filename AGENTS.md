@@ -9,7 +9,7 @@ This file provides guidance to agents when working with code in this repository.
 - **Key dependencies**: MCP (Model Context Protocol) for LLM agent integration
 
 ## Non-Obvious Commands
-- Main CLI: `audit-core` or `python -m audit_core.cli` (220 subcommands)
+- Main CLI: `audit-core` or `python -m audit_core.cli` (222 subcommands)
 - MCP server: `audit-core-mcp` or `python -m audit_core.mcp_server` (exposes tools to LLM agents)
 - Install in dev mode: `pip install -e .` (required for MCP server to find local modules)
 - Test single test: `python -m pytest tests/test_scope_recon.py::test_scope_defaults -v`

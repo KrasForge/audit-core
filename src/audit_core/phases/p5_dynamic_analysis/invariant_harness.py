@@ -12,7 +12,7 @@ pranked actor functions drive the in-scope entry points under the fuzzer.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from audit_core.dyn_dedupe import dedupe_dynamic_results
@@ -715,6 +715,120 @@ def ghost_invariants(
     )]
 
 
+_TARGET_CALL_RE = re.compile(r"\btarget\s*\.\s*([A-Za-z_]\w*)\s*\(")
+
+# Getters a well-known base contributes, keyed by a substring of the base name.
+# `_exposes_getter` is scoped to the target's own body (deliberately — see
+# #1803), so an inherited getter looks absent. `invariant_library`'s
+# `_may_inherit_getters` answers the coarser "could *any* base carry token
+# getters", and its `_NON_TOKEN_BASE_RE` excludes anything ending `Upgradeable`
+# — which drops `ERC20Upgradeable`, a base that plainly does supply
+# `totalSupply`/`balanceOf`. Answering per member instead of per contract is what
+# lets `totalSupply` stay encodable on an OZ-upgradeable target while
+# `convertToAssets` is correctly demoted. Ordered longest-first so `ERC4626`
+# is tested before `ERC20` cannot mis-bind. (#3301)
+_BASE_GETTERS: tuple[tuple[str, frozenset[str]], ...] = (
+    ("ERC4626", frozenset({
+        "asset", "totalAssets", "convertToShares", "convertToAssets",
+        "previewDeposit", "previewMint", "previewWithdraw", "previewRedeem",
+        "maxDeposit", "maxMint", "maxWithdraw", "maxRedeem",
+        "totalSupply", "balanceOf", "allowance", "decimals", "name", "symbol",
+    })),
+    ("ERC20", frozenset({
+        "totalSupply", "balanceOf", "allowance", "decimals", "name", "symbol",
+    })),
+    ("ERC721", frozenset({
+        "balanceOf", "ownerOf", "getApproved", "isApprovedForAll",
+        "name", "symbol", "tokenURI",
+    })),
+    ("Ownable", frozenset({"owner"})),
+    ("AccessControl", frozenset({"hasRole", "getRoleAdmin"})),
+    ("Pausable", frozenset({"paused"})),
+)
+
+
+def _members_from_bases(source: str) -> frozenset[str]:
+    """Getters the primary contract's declared bases plausibly supply. (#3301)"""
+    from audit_core.phases.p5_dynamic_analysis.invariant_library import _base_list
+
+    out: set[str] = set()
+    for base in _base_list(source):
+        for marker, members in _BASE_GETTERS:
+            if marker.lower() in base.lower():
+                out |= members
+                break  # longest-first: the first marker that matches wins
+    return frozenset(out)
+
+
+def _uncallable_members(
+    expression: str, source_text: str, target_contract: str,
+) -> list[str]:
+    """Members an *expression* calls on ``target`` that the target does not expose.
+
+    ``invariant_library`` validates its own templates against the target's real
+    getters (`_has_getter` / `_callable_or_inherited`, #1803 / #2315), but a
+    **p2-derived** invariant carries a hard-coded ``expression`` that was never
+    checked against the target at all — ``_is_machine_checked`` accepted any
+    non-empty string. So ``acc-3``'s ERC-4626 expression
+    (``target.convertToAssets(target.totalSupply()) <= target.totalAssets()``)
+    was emitted onto an ``ATokenYieldSource`` that implements none of those, and
+    ``forge build`` failed with *Member "convertToAssets" not found*.
+
+    Because the generated files land inside the target's own ``test`` tree, that
+    broke the build for the **whole repository** — every other test in the
+    workspace, not just this suite — and ``gen_invariants`` still reported
+    ``encodableInvariants: 1``. The true figure was 0. (#3301)
+
+    Empty *source_text* returns no complaints: with nothing to check against,
+    refusing to encode would silently drop every derived property.
+    """
+    if not expression.strip() or not source_text or not target_contract:
+        return []
+    wanted = {m.group(1) for m in _TARGET_CALL_RE.finditer(expression)}
+    if not wanted:
+        return []
+    inherited = _members_from_bases(source_text)
+    # Demote only what is *provably* absent: missing from the target's own body
+    # AND not supplied by a recognised base. The burden is deliberately on
+    # proving absence — base sources are usually in another file, and demoting a
+    # genuinely encodable property would trade one silent wrongness for another.
+    return sorted(
+        n for n in wanted
+        if n not in inherited
+        and not _exposes_getter(source_text, target_contract, n)
+    )
+
+
+def _demote_uncompilable(
+    invariants: list[Invariant], source_text: str, target_contract: str,
+) -> tuple[list[Invariant], list[dict]]:
+    """Strip expressions that would not compile, keeping the prose. (#3301)
+
+    Demoted invariants stay in the suite as non-asserting stubs, exactly as a
+    prose-only invariant does, so the suite still builds and the machine-checked
+    count tells the truth instead of counting a property that never compiled.
+    """
+    kept: list[Invariant] = []
+    demoted: list[dict] = []
+    for inv in invariants:
+        missing = _uncallable_members(inv.expression, source_text, target_contract)
+        if not missing:
+            kept.append(inv)
+            continue
+        demoted.append({
+            "id": inv.id,
+            "missingMembers": missing,
+            "expression": inv.expression,
+            "reason": (
+                f"{target_contract} does not expose {', '.join(missing)}; "
+                f"encoding this would fail `forge build` for the whole repo, so "
+                f"it is recorded as descriptive-only rather than machine-checked"
+            ),
+        })
+        kept.append(replace(inv, expression=""))
+    return kept, demoted
+
+
 def _is_machine_checked(inv: Invariant) -> bool:
     """True when *inv* compiles to a real assertion rather than a stub. (#1308)
 
@@ -1189,6 +1303,13 @@ def write_harness(
             g for g in ghost_invariants(entry_points, source_text, target_contract)
             if g.id not in seen_ids and g.expression.strip() not in seen_exprs
         ]
+    # Demote any invariant whose expression calls a member the target does not
+    # expose, *before* the suite and the coverage split are computed — otherwise
+    # the generated file breaks `forge build` for the whole repo and the reported
+    # machine-checked count is a property that never compiled. (#3301)
+    invariants, demoted = _demote_uncompilable(
+        list(invariants), source_text, target_contract,
+    )
     (repo / "test" / "audit-core").mkdir(parents=True, exist_ok=True)
     # A pre-0.8 target cannot compile forge-std, and these files land inside the
     # target's own `test` tree — so without the shim the generated suite breaks
@@ -1246,6 +1367,12 @@ def write_harness(
         "machineChecked": coverage["machineChecked"],
         "descriptiveOnly": coverage["descriptiveOnly"],
         "invariantCoverage": coverage,
+        # Properties that carried an expression but could not be encoded against
+        # this target. Reported rather than dropped: silently demoting them would
+        # make an un-encodable property indistinguishable from one that was never
+        # derived, and the whole point of the coverage split is that the two are
+        # different. (#3301)
+        "demotedInvariants": demoted,
         "generatedFiles": [_HANDLER_REL, _SUITE_REL],
         "scaffoldPath": _SUITE_REL,
         # `degraded` rather than `generated` when nothing is checkable: the files

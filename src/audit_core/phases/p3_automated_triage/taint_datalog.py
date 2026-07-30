@@ -75,6 +75,44 @@ def taint_flows(
     return flows
 
 
+def _expand_against_graph(
+    facts: list[tuple[Const, ...]] | None, graph_vars: set[str],
+) -> tuple[list[tuple[Const, ...]], set[str]]:
+    """Resolve caller-supplied variable names against the dependency graph.
+
+    ``assign_facts_from_dfg`` qualifies every variable as
+    ``Contract.function:name`` so identically-named locals cannot collide. A
+    caller, though, knows ``amount`` — not
+    ``ATokenYieldSource.supplyTokenTo:amount``. Feeding the bare name straight in
+    produces ``taint("amount")``, which joins with nothing, so the pass returns
+    ``flows: 0`` and the newly-exposed parameter would be as useless as not having
+    it: exactly the "empty reads as clean" failure this is meant to remove.
+
+    So an unqualified name expands to **every** graph variable whose local part
+    matches it (a name may legitimately occur in several functions), while an
+    already-qualified name is used as given. Returns the expanded facts and the
+    names that matched nothing — a typo must not look like a clean result. (#3301)
+    """
+    if not facts:
+        return [], set()
+    out: list[tuple[Const, ...]] = []
+    unmatched: set[str] = set()
+    for row in facts:
+        if not row:
+            continue
+        name = str(row[0])
+        rest = tuple(row[1:])
+        if name in graph_vars:
+            out.append(row)
+            continue
+        matches = [v for v in graph_vars if v.rsplit(":", 1)[-1] == name]
+        if not matches:
+            unmatched.add(name)
+            continue
+        out.extend((m, *rest) for m in sorted(matches))
+    return out, unmatched
+
+
 def run_taint_analysis(
     repo: Path,
     *,
@@ -107,16 +145,99 @@ def run_taint_analysis(
     )
 
     dfg = parse_slither_data_dependency(text)
+    assign = assign_facts_from_dfg(dfg)
+    graph_vars = {str(v) for row in assign for v in row}
+    src_facts, src_unmatched = _expand_against_graph(sources, graph_vars)
+    sink_facts, sink_unmatched = _expand_against_graph(sinks, graph_vars)
     facts = {
-        "assign": assign_facts_from_dfg(dfg),
-        "source": list(sources or []),
-        "sink": list(sinks or []),
+        "assign": assign,
+        "source": src_facts,
+        "sink": sink_facts,
     }
     flows = taint_flows(facts)
     result["ran"] = True
     result["flows"] = [
         {"variable": f.variable, "sink": f.sink, "path": f.path} for f in flows]
+    # A name that matched nothing in the graph is the difference between "no flow
+    # exists" and "you named a variable this analysis never saw". Reporting it
+    # stops a typo from reading as a clean result.
+    if src_unmatched or sink_unmatched:
+        result["unmatchedNames"] = {
+            "sources": sorted(src_unmatched), "sinks": sorted(sink_unmatched),
+        }
     return result
+
+
+DEFAULT_SINK_LABEL = "sensitive"
+
+
+class TaintSpecError(ValueError):
+    """A source/sink specification that cannot be turned into facts."""
+
+
+def normalise_taint_spec(spec: object) -> tuple[
+    list[tuple[Const, ...]], list[tuple[Const, ...]],
+]:
+    """Turn a caller's source/sink spec into ``source(V)`` / ``sink(V, Label)`` facts.
+
+    ``run_taint_scan`` has always accepted *sources* and *sinks*, but **neither
+    the CLI nor the MCP tool exposed them**, so every real invocation ran the
+    Slither dependency graph and then had nothing to join — the pass reported
+    ``flows: 0`` and could not, even in principle, flag anything. Exposing the
+    parameters is the fix; deriving them from the p1 artefacts is deliberately
+    *not*, because ``value-flow.json``/``actors.json`` are site-level while the
+    join needs variable names, and bridging that is an inference pass whose
+    output would read as evidence (see :func:`run_taint_scan`, #3280). (#3301)
+
+    Accepted shapes, so a hand-written file and an inline MCP argument agree:
+
+    .. code-block:: json
+
+        {"sources": ["amount", "recipient"],
+         "sinks": [{"variable": "balances", "label": "state-write"},
+                   ["target", "external-call"],
+                   "owner"]}
+
+    A bare list is read as *sources*. A sink given as a bare name gets
+    :data:`DEFAULT_SINK_LABEL`, because a label is only how the flow is reported —
+    omitting it should not be an error that costs the caller the whole run.
+    """
+    if spec is None:
+        return [], []
+    if isinstance(spec, list):
+        spec = {"sources": spec}
+    if not isinstance(spec, dict):
+        raise TaintSpecError(
+            f"taint spec must be an object or a list of source names, "
+            f"got {type(spec).__name__}"
+        )
+
+    def _name(v: object, what: str) -> str:
+        if not isinstance(v, str) or not v.strip():
+            raise TaintSpecError(f"{what} must be a non-empty string, got {v!r}")
+        return v.strip()
+
+    sources: list[tuple[Const, ...]] = [
+        (_name(s, "source"),) for s in (spec.get("sources") or [])
+    ]
+    sinks: list[tuple[Const, ...]] = []
+    for raw in spec.get("sinks") or []:
+        if isinstance(raw, str):
+            sinks.append((_name(raw, "sink"), DEFAULT_SINK_LABEL))
+        elif isinstance(raw, dict):
+            var = _name(raw.get("variable") or raw.get("var"), "sink variable")
+            label = raw.get("label") or DEFAULT_SINK_LABEL
+            sinks.append((var, _name(label, "sink label")))
+        elif isinstance(raw, list | tuple) and len(raw) in (1, 2):
+            var = _name(raw[0], "sink variable")
+            label = raw[1] if len(raw) == 2 else DEFAULT_SINK_LABEL
+            sinks.append((var, _name(label, "sink label")))
+        else:
+            raise TaintSpecError(
+                f"sink must be a name, [name, label], or "
+                f'{{"variable": ..., "label": ...}}, got {raw!r}'
+            )
+    return sources, sinks
 
 
 def run_taint_scan(
@@ -151,9 +272,44 @@ def run_taint_scan(
     ]
     ran = bool(raw.get("ran"))
     skipped_reason = str(raw.get("skippedReason", ""))
-    undecided = ran and not (sources or sinks)
+    unmatched = raw.get("unmatchedNames") or {}
+    un_src = list(unmatched.get("sources") or [])
+    un_sink = list(unmatched.get("sinks") or [])
+    # Names the caller supplied that the dependency graph never contained. If
+    # *every* name on one side is unmatched the join has nothing to join again,
+    # so the run is as undecided as one with no spec at all — reporting
+    # `status: "run", flowCount: 0` there would recreate the exact ambiguity
+    # this pass is supposed to remove. (#3301)
+    all_src_unmatched = bool(sources) and len(un_src) == len(
+        {str(s[0]) for s in (sources or []) if s})
+    all_sink_unmatched = bool(sinks) and len(un_sink) == len(
+        {str(s[0]) for s in (sinks or []) if s})
+    undecided = ran and (
+        not (sources or sinks) or all_src_unmatched or all_sink_unmatched
+    )
+    unmatched_note = ""
+    if un_src or un_sink:
+        parts = []
+        if un_src:
+            parts.append(f"sources {un_src}")
+        if un_sink:
+            parts.append(f"sinks {un_sink}")
+        unmatched_note = (
+            f"{' and '.join(parts)} matched no variable in the dependency graph "
+            f"(names resolve unqualified against Contract.function:var, so this is "
+            f"a typo or a variable Slither did not see) — those names decided "
+            f"nothing"
+        )
     if not ran:
         note = skipped_reason
+    elif all_src_unmatched or all_sink_unmatched:
+        note = (
+            f"{unmatched_note}. Every supplied "
+            f"{'source' if all_src_unmatched else 'sink'} was unmatched, so the "
+            f"reachability join had nothing to join: this result is UNDECIDED, "
+            f"not clean"
+        )
+        skipped_reason = note
     elif undecided:
         # Without a source/sink pair the reachability join has nothing to join,
         # so this pass cannot produce a flow — ever. Reporting `status: "run"`,
@@ -168,6 +324,10 @@ def run_taint_scan(
         skipped_reason = note
     else:
         note = f"{len(rows)} source→sink flow(s)"
+        if unmatched_note:
+            # A partially-unmatched spec still decided something, but the caller
+            # must know which half of their spec was inert.
+            note = f"{note}; {unmatched_note}"
     return TaintScan(
         status="run" if (ran and not undecided) else "skipped",
         tool=str(raw.get("tool", "")),

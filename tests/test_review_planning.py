@@ -17,6 +17,7 @@ from audit_core.phases.p2_threat_modeling.review_planning import (
     _extract_untested_paths,
     _generate_trace_specs,
     _run_solidity_metrics,
+    _scope_filter_paths,
     run_review_planning,
 )
 
@@ -663,3 +664,102 @@ def test_selector_only_entry_point_is_not_tiered_off_hex_digits() -> None:
     assert entries[0]["entryPoint"] == "0x1feeab12"
     queue = _build_review_queue(entries, [], [])
     assert [(e.priority, e.entryPoint) for e in queue] == [(3, "0x1feeab12")]
+
+
+# ── scope.json bounds the queue to the audited tree (#3301) ────────────────
+
+class TestScopeFilter:
+    """`run_review_planning` never took a scope, so anything in the coverage
+    block became a review target.
+
+    On a real run ``environment.json`` had been generated against a reconstructed
+    dependency workspace, so its ``zeroCoverage`` listed 21 ``node_modules/``
+    files — and 21 of the resulting 76 review-queue entries pointed a reviewer at
+    dependency code that was not in scope, presented identically to the audited
+    contracts. ``surface_sweep`` already filtered itself (#2483) and was
+    unaffected on the same run.
+    """
+
+    ATTACK_SURFACE = {"testCoverage": {"zeroCoverage": [
+        "contracts/PrizePool.sol",
+        "contracts/Ticket.sol",
+        "node_modules/@openzeppelin/contracts/token/ERC20/SafeERC20.sol",
+        "node_modules/@pooltogether/fixed-point/contracts/FixedPoint.sol",
+    ]}}
+    SCOPE = {"inScope": ["contracts/PrizePool.sol", "contracts/Ticket.sol"],
+             "outOfScope": ["node_modules/"]}
+
+    def _queue(self, tmp_path, scope):
+        result = run_review_planning(
+            tmp_path, {}, {}, self.ATTACK_SURFACE, {}, scope=scope, skip_tools=True,
+        )
+        return result, [e.entryPoint for e in result.reviewQueue]
+
+    def test_dependency_paths_are_dropped(self, tmp_path) -> None:
+        _, eps = self._queue(tmp_path, self.SCOPE)
+        assert not [e for e in eps if "node_modules" in e]
+        assert set(eps) == {"contracts/PrizePool.sol", "contracts/Ticket.sol"}
+
+    def test_the_drop_is_recorded_in_notes(self, tmp_path) -> None:
+        """A scoped run must be distinguishable from an unscoped one."""
+        result, _ = self._queue(tmp_path, self.SCOPE)
+        assert "scope.json applied: 2 of 4 untested path(s) in scope, 2 dropped" in (
+            result.notes
+        )
+
+    def test_no_scope_keeps_current_behaviour(self, tmp_path) -> None:
+        """An absent scope must not start silently dropping work."""
+        result, eps = self._queue(tmp_path, None)
+        assert len([e for e in eps if "node_modules" in e]) == 2
+        assert "scope.json applied" not in (result.notes or "")
+
+    def test_an_empty_scope_is_not_treated_as_exclude_everything(
+        self, tmp_path,
+    ) -> None:
+        result, eps = self._queue(tmp_path, {"inScope": [], "outOfScope": []})
+        assert len(eps) == 4
+        assert "scope.json applied" not in (result.notes or "")
+
+    def test_notes_from_the_existing_threat_model_are_not_clobbered(
+        self, tmp_path,
+    ) -> None:
+        """The scope note is appended after the existing-notes restore."""
+        result = run_review_planning(
+            tmp_path, {}, {}, self.ATTACK_SURFACE, {"notes": "prior note"},
+            scope=self.SCOPE, skip_tools=True,
+        )
+        assert "prior note" in result.notes
+        assert "scope.json applied" in result.notes
+
+
+class TestScopeFilterPaths:
+    """Semantics deliberately identical to surface_sweep._scope_filter (#2483)."""
+
+    def test_out_of_scope_wins_over_in_scope(self) -> None:
+        kept, note = _scope_filter_paths(
+            ["contracts/test/Mock.sol"],
+            {"inScope": ["contracts/"], "outOfScope": ["contracts/test/"]},
+        )
+        assert kept == []
+        assert "1 of 1" not in note and "0 of 1" in note
+
+    def test_null_lists_are_tolerated(self) -> None:
+        """An explicit JSON null reaches .get as None, not as an absent key."""
+        kept, note = _scope_filter_paths(
+            ["a.sol"], {"inScope": None, "outOfScope": None},
+        )
+        assert kept == ["a.sol"]
+        assert note == ""
+
+    def test_non_string_entries_are_ignored(self) -> None:
+        kept, _ = _scope_filter_paths(
+            ["contracts/A.sol"], {"inScope": ["contracts/", 42, None, ""]},
+        )
+        assert kept == ["contracts/A.sol"]
+
+    def test_substring_match_not_exact(self) -> None:
+        """Matches on relative-path substrings, as select_sol_sources does."""
+        kept, _ = _scope_filter_paths(
+            ["src/contracts/PrizePool.sol"], {"inScope": ["contracts/PrizePool.sol"]},
+        )
+        assert kept == ["src/contracts/PrizePool.sol"]
