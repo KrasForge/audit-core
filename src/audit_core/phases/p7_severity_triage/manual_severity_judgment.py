@@ -297,11 +297,14 @@ def assign_severity(
 ) -> list[TriagedFinding]:
     """Combine 7A prep, 7B calibration, and 6C findings into triaged findings.
 
-    ``manual_findings`` (the p4 ``findings.json``) supplies the auditor's
-    ``add_finding`` severity as the *prior*: when a finding carries one it seeds
-    ``severity`` and the 7A/7B heuristic is preserved as ``suggestedSeverity``,
-    rather than the heuristic silently overwriting the auditor's grade. Only when
-    no prior exists does the heuristic seed ``severity``. (#1960)
+    ``manual_findings`` (the p4 ``findings.json``) plays two roles. It supplies the
+    auditor's ``add_finding`` severity as the *prior*: when a finding carries one it
+    seeds ``severity`` and the 7A/7B heuristic is preserved as ``suggestedSeverity``,
+    rather than the heuristic silently overwriting the auditor's grade; only when no
+    prior exists does the heuristic seed ``severity`` (#1960). It is also a **record
+    source** in its own right — a finding recorded by ``add_finding`` and never
+    promoted through p6 used to contribute no record at all, so a whole manual review
+    could reach p8 as an empty report (#3290).
     """
     triaged: list[TriagedFinding] = []
 
@@ -342,6 +345,22 @@ def assign_severity(
             if cid and cid not in seen_ids:
                 records.append(cand)
                 seen_ids.add(cid)
+
+    # …and the auditor's own p4 findings store. It used to be consulted *only* as
+    # the ``prior_sev`` lookup above, so a finding recorded by ``add_finding`` and
+    # never promoted through p6 contributed no record at all: triaged-findings.json
+    # came back empty, severity_prep saw 0, and the p8 report shipped with none of
+    # the hand-found bugs. Passing ``--findings`` did not help, because that
+    # argument fed the prior map rather than the record list. A manual finding is
+    # the *most* trustworthy input this phase has — a human confirmed it — so it is
+    # now a first-class record source, deduped by id against p6 so a finding that
+    # did go through exploit validation keeps its richer record. (#3290)
+    for mf in (manual_findings or {}).get("findings") or []:
+        if isinstance(mf, dict):
+            mid = str(mf.get("id") or mf.get("findingId") or "")
+            if mid and mid not in seen_ids:
+                records.append(mf)
+                seen_ids.add(mid)
 
     for vf in records:
         fid = vf.get("id", "") or vf.get("candidateId", "")
@@ -1019,7 +1038,9 @@ def run_manual_severity_judgment(
     ``params`` carries operator-tunable knobs (e.g. ``params["sherlock"]`` for the
     strict-Medium loss-floor thresholds); the documented defaults apply when it
     is absent. ``manual_findings`` (the p4 ``findings.json``) supplies the
-    auditor's ``add_finding`` severity as the prior for each finding. (#1960)
+    auditor's ``add_finding`` severity as the prior for each finding (#1960) and is
+    itself a record source, so manual findings reach the report without needing a
+    p6 promotion (#3290).
     """
     _log("starting manual severity judgment prep")
 

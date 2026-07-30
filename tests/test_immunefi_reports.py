@@ -470,3 +470,65 @@ def test_all_blank_prose_reports_the_missing_authoring_step():
     assert ok is False
     assert len(blockers) == 1
     assert "apply_report_writeups" in blockers[0]
+
+
+# ── #3290: domain vocabulary must not read as a privilege gate ──────────────
+# On an NFT-rental target, prose like "the card owner's deposit" and "only for the
+# current owner" tripped the bare `\bowner\b` pattern, so 6 of 9 genuinely
+# permissionless findings rendered `| Required privilege | owner / admin |` and
+# bug_reports filed them as needs-argument advising "do not submit" — in documents
+# whose own impact paragraph said "permissionless".
+
+from audit_core.phases.p8_reporting.immunefi_reports import (  # noqa: E402
+    _required_privilege,
+)
+
+
+class TestPrivilegeInferenceIgnoresDomainVocabulary:
+    def test_explicit_permissionless_claim_outranks_a_role_noun(self):
+        got = _required_privilege({
+            "impact": "A permissionless, permanent per-card bidding DoS.",
+            "description": "newRental constrains the price only for the CURRENT OWNER.",
+        })
+        assert got.startswith("none — permissionless"), got
+
+    def test_possessive_role_noun_is_not_a_gate(self):
+        """'any card owner's deposit' says who owns the value, not who may call."""
+        got = _required_privilege({
+            "attackScenario": "attacker deposits then calls newRental",
+            "impact": "Anyone confiscates any card owner's entire deposit.",
+        })
+        assert "owner / admin" not in got, got
+
+    def test_benefactive_leadin_is_not_a_gate(self):
+        got = _required_privilege({
+            "description": "The premium is credited only for the current owner.",
+        })
+        assert "owner / admin" not in got, got
+
+    def test_explicit_field_still_authoritative(self):
+        assert _required_privilege(
+            {"requiredPrivilege": "none — permissionless",
+             "description": "onlyOwner gates this"},
+        ) == "none — permissionless"
+
+
+class TestPrivilegeInferenceStillCatchesRealRoles:
+    """The carve-out must not cost genuine trusted-role detection."""
+
+    def test_code_identifier_is_unconditional(self):
+        assert "owner / admin" in _required_privilege(
+            {"description": "Only the owner can call this; onlyOwner gates it."})
+
+    def test_bare_noun_as_actor_is_a_gate(self):
+        assert "minter" in _required_privilege(
+            {"attackScenario": "a minter calls sendTransfer to drain the treasury"})
+
+    def test_compromised_key_wording_is_a_gate(self):
+        assert "owner / admin" in _required_privilege(
+            {"description": "A compromised admin key escapes its bound."})
+
+    def test_negated_permissionless_does_not_claim_permissionless(self):
+        got = _required_privilege(
+            {"impact": "These functions are NOT permissionless on this deployment."})
+        assert "permissionless" not in got or got == "not recorded", got

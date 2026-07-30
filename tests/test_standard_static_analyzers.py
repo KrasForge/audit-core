@@ -3626,3 +3626,31 @@ def test_slitherin_skips_when_plugin_absent(tmp_path, monkeypatch):
     r = ssa.run_slitherin(tmp_path, [], output_dir=tmp_path)
     assert r.status == "skipped"
     assert "slitherin" in (r.error or "").lower()
+
+
+class TestSolhintFlatShapeSummariesAreNotFindings:
+    """solhint 6.x emits per-file summary objects alongside its diagnostics in the
+    flat shape. Treating every non-``messages`` dict as a diagnostic produced
+    completely blank findings — no detector, no description, no file, line 0 — which
+    inflated counts and failed the artefact schema. (#3290)"""
+
+    def test_summary_entries_are_skipped(self):
+        data = [
+            {"filePath": "a.sol", "ruleId": "max-line-length", "severity": "Warning",
+             "message": "Line too long", "line": 42, "column": 1},
+            {"filePath": "a.sol", "errorCount": 0, "warningCount": 1},
+            {"filePath": "b.sol", "errorCount": 0, "warningCount": 0},
+        ]
+        findings = _parse_solhint_json(json.dumps(data))
+        assert len(findings) == 1, [ (f.detector, f.file, f.line) for f in findings ]
+        assert findings[0].line == 42
+
+    def test_no_blank_findings_survive_the_flat_shape(self):
+        data = [{"filePath": f"c{i}.sol", "errorCount": 0, "warningCount": 0} for i in range(21)]
+        assert _parse_solhint_json(json.dumps(data)) == []
+
+    def test_real_diagnostics_are_still_parsed(self):
+        data = [{"filePath": "a.sol", "ruleId": "r", "severity": "Error",
+                 "message": "m", "line": 1, "column": 1}]
+        findings = _parse_solhint_json(json.dumps(data))
+        assert len(findings) == 1 and findings[0].detector == "r"

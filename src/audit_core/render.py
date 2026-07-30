@@ -13,7 +13,22 @@ def render(artifact_name: str, data: dict) -> str:
     Output is passed through the secrets-redaction guard (:mod:`audit_core.redact`)
     so credentials (RPC API keys, private keys, mnemonics, tokens) that leak into
     an artifact never reach the human-readable, outward-facing render.
+
+    *artifact_name* is the artefact's **file name** (``"report.json"``), not its
+    stem. Returning ``""`` for an unregistered name is deliberate and load-bearing
+    — the CLI ``_emit`` and the MCP writer both read it as "this artefact has no
+    renderer, write JSON only" (#3078) — but that same silence turns a *mistyped*
+    key into a caller that writes an empty file over a good one. A name with no
+    extension can never match a renderer (all 89 keys end in ``.json``), so it is
+    always a programming error and is reported as one rather than as absence. (#3290)
     """
+    if "." not in artifact_name:
+        raise ValueError(
+            f"render() takes an artefact file name, not a stem: got "
+            f"{artifact_name!r}, did you mean {artifact_name + '.json'!r}? "
+            "An extensionless name matches no renderer and would silently "
+            "return an empty string."
+        )
     fn = _RENDERERS.get(artifact_name)
     if fn is None:
         return ""

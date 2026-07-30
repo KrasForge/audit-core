@@ -442,3 +442,45 @@ def test_natspec_plain_block_comment_is_not_natspec():
     findings = natspec_findings([("D.sol", PLAIN_BLOCK_COMMENT)])
     assert _detectors(findings) == {f"{BUG_CLASS}-36.6"}
     assert "deposit" in findings[0].description
+
+
+# ── #3290: engagement-level rows still need a schema-valid location ─────────
+
+
+class TestEngagementRowsCarryProvenance:
+    """Rows 36.1-36.4 have no source line, and shipping ``file=""``/``line=0`` made
+    every one of them a schema error — `audit-core validate` reported 22 errors and
+    199 warnings, all from these rows. They now point at the artefact that evidences
+    the claim, which is both valid and the location a reader wants."""
+
+    def test_readiness_rows_point_at_the_intake_artefact(self):
+        from audit_core.phases.p3_automated_triage.process_defect_scan import (
+            readiness_findings,
+        )
+
+        out = readiness_findings({"items": [
+            {"item": "spec/whitepaper", "passed": False},
+        ]})
+        assert out, "an unmet readiness item must still be reported"
+        for f in out:
+            assert f.file, "file must not be empty (schema)"
+            assert f.line >= 1, "line must be >= 1 (schema)"
+            assert "intake" in f.file
+
+    def test_every_emitted_finding_is_schema_locatable(self):
+        from audit_core.phases.p3_automated_triage.process_defect_scan import (
+            conformance_findings,
+            readiness_findings,
+        )
+
+        out = readiness_findings({"items": [
+            {"item": "spec/whitepaper", "passed": False},
+            {"item": "architecture diagram", "passed": False},
+        ]})
+        out += conformance_findings({"items": [
+            {"category": "spec-drift", "status": "drift", "spec": "fees accrue daily"},
+        ]})
+        assert len(out) >= 3
+        assert all(f.file and f.line >= 1 for f in out), [
+            (f.detector, f.file, f.line) for f in out
+        ]
