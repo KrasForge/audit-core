@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 
+import pytest
+
 from audit_core.models import CoverageAnalysis, CoverageBranchEntry
 from audit_core.phases.p1_fingerprinting.forge_coverage import (
     check_adversarial_tests,
@@ -16,6 +18,21 @@ from audit_core.phases.p1_fingerprinting.forge_coverage import (
     records_to_test_coverage,
     run_forge_coverage,
 )
+
+
+@pytest.fixture(autouse=True)
+def _sandbox_present(monkeypatch):
+    """Pin a sandbox backend so the untrusted-build gate is host-independent.
+
+    ``forge coverage`` runs the target's own tests, gated by
+    ``untrusted_build_gate()`` — which refuses when the host has no sandbox
+    backend and ``AUDIT_CORE_ALLOW_UNTRUSTED_BUILD`` is unset (a CI runner).
+    Pinning a backend makes the gate resolve to allowed+isolated regardless of
+    host, so these mocked-``run`` tests behave the same in CI as on a dev box
+    that has bwrap.
+    """
+    monkeypatch.setattr("audit_core.untrusted.sandbox_backend", lambda: "bwrap")
+
 
 # ── sample forge coverage output ────────────────────────────────────────────
 

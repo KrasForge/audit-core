@@ -36,6 +36,22 @@ from audit_core.runner import FORK_ENV
 _ATP = "audit_core.phases.p5_dynamic_analysis.automated_test_prep"
 
 
+@pytest.fixture(autouse=True)
+def _sandbox_present(monkeypatch):
+    """Pin a sandbox backend so the untrusted-build gate is host-independent.
+
+    ``untrusted_build_gate()`` refuses to run the target's build/test scripts
+    when the host has no sandbox backend AND ``AUDIT_CORE_ALLOW_UNTRUSTED_BUILD``
+    is unset — which is a CI runner's state (no ``bwrap``). Without this these
+    build-executing tests pass on a dev box that has bwrap and fail in CI, since
+    the gate short-circuits before the mocked ``run``. Pinning a backend makes
+    the gate resolve to allowed+isolated deterministically; the refusal tests
+    that need the no-sandbox path patch ``sandbox_backend`` to ``""`` locally,
+    which overrides this within their block.
+    """
+    monkeypatch.setattr("audit_core.untrusted.sandbox_backend", lambda: "bwrap")
+
+
 def _completed(stdout="", stderr="", rc=0):
     return subprocess.CompletedProcess([], rc, stdout=stdout, stderr=stderr)
 
