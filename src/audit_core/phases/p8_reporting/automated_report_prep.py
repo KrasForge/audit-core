@@ -642,6 +642,9 @@ def run_automated_report_prep(
     output_dir: Path | None = None,
     report_date: str | None = None,
     manual_findings: dict | None = None,
+    signoff: dict | None = None,
+    intake: dict | None = None,
+    engagement_terms: dict | None = None,
 ) -> ReportPrep:
     """Phase 8A orchestrator — run all automated report prep modules.
 
@@ -716,12 +719,27 @@ def run_automated_report_prep(
     _log("── 8A.5 Submission Order Pre-Sort ──")
     submission_order = presort_submissions(id_mappings, findings)
 
+    # The p0 gates were computed and never consulted again — the intake gate
+    # said "FAIL — do not start" and the pipeline produced a client-shaped
+    # report anyway. A gate nothing enforces trains its reader to ignore it.
+    # (#3322)
+    from audit_core.phases.p8_reporting.engagement_gates import (
+        engagement_provenance,
+    )
+
+    engagement = engagement_provenance(
+        findings, signoff=signoff, intake=intake,
+        engagement_terms=engagement_terms,
+    )
+    _log(engagement["readiness"]["note"])
+
     result = ReportPrep(
         meta=meta,
         findingIds=id_mappings,
         preFilled=pre_filled,
         platformTemplate=platform_template,
         submissionPreSort=submission_order,
+        engagement=engagement,
     )
 
     if output_dir:

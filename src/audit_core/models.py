@@ -4251,6 +4251,11 @@ class ReportPrep(_Artefact):
     preFilled: list[PreFilledFinding] = field(default_factory=list)
     platformTemplate: str = ""
     submissionPreSort: list[str] = field(default_factory=list)
+    #: The p0 engagement gates, carried into the report rather than left in p0:
+    #: which scope this was produced against, whether it was signed, the intake
+    #: and RoE verdicts, and any finding falling outside the signed scope. The
+    #: verdict travels with the report; it never vetoes it. (#3322)
+    engagement: dict = field(default_factory=dict)
 
 
 # ── Phase 8B — Semi-Automated Report Validation ─────────────────────────

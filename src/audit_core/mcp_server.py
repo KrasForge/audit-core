@@ -5120,6 +5120,11 @@ async def report_prep(
     result = run_automated_report_prep(
         r, triaged, scope, fp, tm, tr, vf, output_dir=p8, manual_findings=mf or None,
         report_date=stamped,
+        # The p0 engagement gates, carried into the report rather than left
+        # advisory in p0. (#3322)
+        signoff=_upstream(o, "p0_scoping", "scope-signoff.json"),
+        intake=_upstream(o, "p0_scoping", "intake.json"),
+        engagement_terms=_upstream(o, "p0_scoping", "engagement-terms.json"),
     )
     return await _write_and_return(p8 / "report-prep.json", result.to_dict(), ctx)
 

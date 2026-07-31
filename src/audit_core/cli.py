@@ -5549,6 +5549,13 @@ def _cmd_report_prep(args: argparse.Namespace) -> None:
         test_results, validated_findings, output_dir=p8_dir,
         manual_findings=manual_findings or None,
         report_date=report_date,
+        # The p0 engagement gates, carried into the report rather than left
+        # advisory in p0. (#3322)
+        signoff=_read_json_or_none(output_dir / "p0_scoping" / "scope-signoff.json"),
+        intake=_read_json_or_none(output_dir / "p0_scoping" / "intake.json"),
+        engagement_terms=_read_json_or_none(
+            output_dir / "p0_scoping" / "engagement-terms.json",
+        ),
     )
 
     rp_path = p8_dir / "report-prep.json"
