@@ -6,13 +6,14 @@ focuses on how to *use* audit-core from Claude Code.
 
 ## What this is
 
-`audit-core` is an 11-phase smart-contract security pipeline (scoping →
+`audit-core` is an 11-phase smart-contract security pipeline: scoping →
 fingerprinting → threat-modeling → triage → manual review → dynamic analysis →
-exploit dev → severity → reporting → remediation → monitoring). It wraps 30+
+exploit dev → severity → reporting → remediation → monitoring. It wraps 30+
 external tools and exposes the whole pipeline two ways: a CLI (`audit-core`) and
 an **MCP server** (`audit-core-mcp`, 219 tools) designed to be driven by an
-LLM agent — i.e. Claude Code. The framework itself makes no LLM API calls; *you*
-are the reasoning layer that sequences the tools and interprets the artifacts.
+LLM agent, which is Claude Code. The framework itself makes no LLM API calls.
+*You* are the reasoning layer that sequences the tools and interprets the
+artifacts.
 
 ## Driving an audit from Claude Code
 
@@ -44,11 +45,11 @@ Each per-phase command starts with `set_phase("pN")` so only that phase's tools
 are visible; `/audit` orchestrates the whole sequence.
 
 **Phase skills carry the completeness checklist.** Each phase is also a **Skill**
-(`.claude/skills/p0-scope` … `p10-monitor`) — thin, auto-triggered on phase intent,
-and shipping a **`checklist.md`**: the *exhaustive* list of that phase's tools (MCP
-tools + the external binaries it invokes, with install hints) so you run the full
-applicable surface, not a hand-picked few, and reconcile **run / N/A / skipped** to
-close the phase. Those checklists are **generated** from the live registry by
+(`.claude/skills/p0-scope` … `p10-monitor`): thin, auto-triggered on phase intent,
+and shipping a **`checklist.md`**. That checklist is the *exhaustive* list of the
+phase's tools — MCP tools plus the external binaries it invokes, with install
+hints — so you run the full applicable surface rather than a hand-picked few, and
+reconcile **run / N/A / skipped** to close the phase. Those checklists are **generated** from the live registry by
 `.claude/skills/_generate_phase_checklists.py` (guarded by
 `tests/test_phase_checklists.py`) — never hand-edited; re-run the generator after
 changing the tool surface. **`/audit` and each per-phase `/command` invoke the phase
@@ -64,12 +65,12 @@ specialized scan sub-groups are their own subphase skills — `p3-triage-erc`
 a targeted re-run of one domain (`set_phase("p3-scan:erc")`, …).
 
 **Start every audit from the engagement source.** An audit begins from a
-**bounty competition link** (the contest/bounty page on Cantina / Code4rena /
-Sherlock / Immunefi / CodeHawks), a **GitHub repo link**, or both — so
-`/audit` (and `/scope`) accept `<competition-link>`, `<github-link>`, or
-`<competition-link> <github-link>`. Given only a competition link, fetch the
-page (the `fetch` / web-search MCP servers) to read the in-scope repository and
-clone it; given only a repo link, clone it directly. Record what you have with
+**bounty competition link** — the contest or bounty page on Cantina, Code4rena,
+Sherlock, Immunefi or CodeHawks — from a **GitHub repo link**, or from both. So
+`/audit` and `/scope` accept `<competition-link>`, `<github-link>`, or
+`<competition-link> <github-link>`. Given only a competition link, fetch the page
+through the `fetch` or web-search MCP servers to read the in-scope repository, and
+clone it. Given only a repo link, clone it directly. Record what you have with
 the Phase-0.0 `engagement_source` tool (CLI `engagement-source`) — at least one
 link is required: it detects the platform from the competition URL and writes a
 `source` block into `scope.json`. `scope_recon` preserves that block, and
@@ -177,9 +178,9 @@ slash commands intentionally name only the load-bearing tools.
   Soroban, Stylus, Sway, TON, Cardano, rust_wasm) — fingerprint, detect,
   threat-model, exploit-gen, dynamic, and (where tooling exists) SAST / interface
   parsing / fuzz-gen. Route to a pack when the target is not Solidity.
-- **Graceful degradation is the contract**: every tool no-ops with a
-  `skippedReason` when its binary is absent. A skipped tool is normal, not a
-  failure — surface it, keep going.
+- **Graceful degradation is the contract.** Every tool no-ops with a
+  `skippedReason` when its binary is absent. A skipped tool is normal rather than
+  a failure, so surface it and keep going.
 - **Every reported finding ships with a PoC**: a bug is not reported until it is
   *demonstrated*. An exploitable finding carries a runnable PoC — a Foundry test
   that compiles and whose assertion holds for the right reason (built in Phase 6;
@@ -193,10 +194,10 @@ slash commands intentionally name only the load-bearing tools.
 
 ## Artifacts
 
-All output lands under `audit-output/p{N}_{phase}/` as `.json` (+ rendered
-`.md`). Later phases consume earlier artifacts, so **read the artifact after each
-tool call** before deciding the next step. Default output dir is `audit-output/`
-in the target repo, not the cwd.
+All output lands under `audit-output/p{N}_{phase}/` as `.json`, plus a rendered
+`.md`. Later phases consume earlier artifacts, so **read the artifact after each
+tool call** before you decide the next step. The default output dir is
+`audit-output/` in the target repo, not the cwd.
 
 ## Report prose — the `ste-plain-writing` skill
 
