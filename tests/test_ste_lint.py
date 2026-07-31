@@ -40,12 +40,10 @@ _SOLIDITY_COMMENTS = """
     /// @notice One clearly-labelled test per root cause. Every test asserts BOTH
     ///         the concrete breach AND a measured-impact quantity, so that a
     ///         green run is positive evidence the bug reproduces.
-    // =========================================================================
-    // RC-1  POST-DEPOSIT SHARE PRICING
+    // ==================================================================    // RC-1  POST-DEPOSIT SHARE PRICING
     // supplyTokenTo:211 moves the tokens in, :214 mints afterwards, and
     // _tokenToShares:157 prices against the LIVE inner balance.
-    // =========================================================================
-"""
+    // =================================================================="""
 
 
 class TestSkillIsVendored:
@@ -131,3 +129,37 @@ class TestPossessivesAreNotContractions:
     def test_mixed_line_counts_only_the_contraction(self):
         text = "The protocol's own policy isn't enough.\n"
         assert ste.lint(text)["violations"]["contraction"] == 1
+
+
+class TestAiTellsAreScored:
+    """Upstream tracks the em dash as a marker worth 0 and leaves the rule opt-in.
+
+    That is the gap: a score-driven pass cannot see the single most recognisable
+    machine-writing signal. This copy opts into every optional rule and scores
+    them, so `total` moves when a tell is present.
+    """
+
+    def test_em_dash_counts_toward_the_score(self):
+        clean = ste.lint("The guard compares an absolute balance.\n")["total"]
+        dashed = ste.lint("The guard compares — an absolute balance.\n")["total"]
+        assert dashed > clean
+        assert ste.lint("A — B — C\n")["violations"]["em_dash"] == 2
+
+    def test_en_dash_counts_too(self):
+        assert ste.lint("Range 40–60 percent.\n")["violations"]["em_dash"] == 1
+
+    def test_filler_vocabulary_is_flagged(self):
+        v = ste.lint("Let's dive in and delve into the ever-evolving landscape of it.\n")
+        assert v["violations"]["ai_tell"] >= 3
+
+    def test_empty_closers_are_flagged(self):
+        assert ste.lint("In conclusion, we ship.\n")["violations"]["empty_closer"] == 1
+
+    def test_not_just_but_is_flagged(self):
+        assert ste.lint("It is not just fast, it is reliable.\n")["violations"]["not_just_but"] == 1
+
+    def test_ordinary_technical_prose_stays_clean(self):
+        """Zero false positives on real prose is the detector discipline."""
+        text = ("The detector folds its findings into static-analysis.json. A missing "
+                "binary no-ops with a skippedReason, so the phase keeps going.\n")
+        assert ste.lint(text)["total"] == 0

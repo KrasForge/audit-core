@@ -1,34 +1,37 @@
 ---
 name: ste-plain-writing
-description: Write or rewrite audit-core's human-facing prose with ASD-STE100-inspired plain-language rules and a deterministic linter. Use for audit report narrative, per-finding write-ups, remediation steps, IR runbooks, degradation and skippedReason strings, PR descriptions, and docs — when asked to remove AI slop, make writing plain or less robotic, cut jargon and fluff, use active voice and short sentences, or apply a controlled technical style. Do NOT apply to Solidity or Python source, identifiers, command syntax, or this repo's causal code comments.
+description: Write or rewrite audit-core's human-facing prose with ASD-STE100-inspired plain-language rules and a deterministic linter. Use for audit report narrative, per-finding write-ups, remediation steps, IR runbooks, degradation and skippedReason strings, PR descriptions, and docs. Use it when asked to remove AI slop, make writing plain or less robotic, cut jargon and fluff, use active voice and short sentences, or apply a controlled technical style. Do NOT apply to Solidity or Python source, identifiers, command syntax, or this repo's causal code comments.
 ---
 
 # STE plain writing
 
 Rewrite technical prose with rules adapted from ASD-STE100 Simplified Technical English. Preserve the facts, the caveats, the numbers, the formatting, and the author's voice.
 
-Vendored from [ste-plain-writing](https://github.com/Ryuketsukami/ste-plain-writing) (MIT — see `LICENSE`), distilled from the ASD-STE100 standard (free at asd-ste100.org). The cross-model experiment behind it is at [woosal1337/blog ep01](https://github.com/woosal1337/blog/tree/main/videos/ep01-the-cure-for-ai-slop). This copy adds audit-core scoping and a linter fix — both from measuring it on real audit output.
+Vendored from [ste-plain-writing](https://github.com/Ryuketsukami/ste-plain-writing) (MIT, see `LICENSE`), distilled from the ASD-STE100 standard (free at asd-ste100.org). The cross-model experiment behind it is at [woosal1337/blog ep01](https://github.com/woosal1337/blog/tree/main/videos/ep01-the-cure-for-ai-slop). This copy adds audit-core scoping and two linter fixes, both from measuring it on real audit output.
 
 ## Where this applies in audit-core
 
-**Apply — strict mode.** Text that tells a reader what to do:
+**Apply, strict mode.** Text that tells a reader what to do:
 - `## Recommendation` sections in per-finding reports.
 - Phase-9 remediation steps and Phase-10 IR runbooks (`monitor_scaffold`).
 - `skippedReason`, `coverageLimitation`, `error` and other degradation strings. These are read under pressure by someone deciding whether a phase actually ran.
 
-**Apply — STE-flavored mode.** General audit prose:
+**Apply, STE-flavored mode.** General audit prose:
 - `report.md`, the executive summary, per-finding narrative, PR and issue text, `docs/`.
 
 **Do NOT apply:**
-- **Solidity or Python source, identifiers, command syntax.** Never rewrite a PoC — it is evidence, and editing it invalidates the proof.
-- **This repo's code comments and docstrings.** audit-core's comments carry causal narrative — *"this used to X, which hid Y on engagement Z, so now W (#NNNN)"* — and that is the most valuable thing in the codebase. STE strips exactly that. The upstream rule "do not flatten a known author voice" covers this; treat it as absolute here.
+- **Solidity or Python source, identifiers, command syntax.** Never rewrite a PoC. It is evidence, and editing it invalidates the proof.
+- **This repo's code comments and docstrings.** audit-core's comments carry causal narrative (*"this used to X, which hid Y on engagement Z, so now W (#NNNN)"*), and that is the most valuable thing in the codebase. STE strips exactly that. The upstream rule "do not flatten a known author voice" covers this; treat it as absolute here.
 - **Calibrated uncertainty in a finding.** "A C4 judge could reasonably invalidate this as trusted-admin" is 20+ words with a stacked modal, and it is precisely correct. Never compress a hedge into false confidence.
 
-## Choose a mode
+## Every rule is opted into
 
-- **strict** — procedures, runbooks, error messages, remediation steps. Apply every rule, including the length caps (20 words for an instruction, 25 for a description).
-- **STE-flavored** — everything else. Keep the sentence, paragraph and active-voice discipline. Relax the dictionary lockdown so the text keeps enough range to read naturally.
-- When no mode is given and the text tells a reader what to do, use strict. Otherwise use STE-flavored.
+Upstream leaves some rules optional. **This copy turns all of them on**, including the ones it marks as opt-in. The only thing the two modes still change is the sentence-length cap:
+
+- **strict**: procedures, runbooks, error messages, remediation steps. Length caps apply: 20 words for an instruction, 25 for a description.
+- **STE-flavored**: everything else. Prefer short sentences but vary length where it improves flow. No length cap.
+
+Every other rule below applies in **both** modes: the plain-word list, active voice, one instruction per sentence, no semicolons, and the whole **AI tells** section.
 
 ## Apply the workflow
 
@@ -53,7 +56,37 @@ Vendored from [ste-plain-writing](https://github.com/Ryuketsukami/ste-plain-writ
 - Use active voice when the actor is known. Preserve passive voice when the actor is unknown, irrelevant, or deliberately withheld.
 - Use a verb for an action: `analyze the log`, not `perform an analysis of the log`.
 - Prefer a simple tense to an `-ing` main verb.
-- Remove stacked auxiliaries and modal hedges — but see the caveat rule above. A hedge that carries calibrated uncertainty is content, not padding.
+- Remove stacked auxiliaries and modal hedges, but see the caveat rule above. A hedge that carries calibrated uncertainty is content, not padding.
+
+## Remove the AI tells
+
+STE bans semicolons and says nothing about the rest of this. Upstream names the em dash and then leaves the rule out: *"add 'no em dash' yourself if you want it gone."* This copy adds it, and the linter scores it. **Remove all of these:**
+
+- **Em dashes (`—`, `–`).** The single most recognisable machine-writing signal. See the conversion guide below.
+- **Decorative bold.** Bold that leads a line, a list item, or a table cell is a structural label and stays. Bold applied to an ordinary noun phrase mid-sentence is decoration: delete the markers, keep the words.
+- **Arrows in prose** where a word is meant: `classification → impact category` becomes `classification to an impact category`. Arrows that are genuine **sequence notation** stay: `enabler → pivot → extractor`, `p0 → p10`, `propose → apply`, or a pipeline in a table. Those carry meaning a word does not.
+- **Filler vocabulary:** delve, tapestry, realm, ever-evolving, landscape of, navigating the, testament to, underscores the, at the end of the day, when it comes to, let's dive in, without further ado, unlock/harness the power, elevate your, game changer, deep dive into.
+- **Empty closers:** In conclusion, In summary, To summarize, All in all, In essence, At its core. Delete the sentence or state the actual conclusion.
+- **"Not just X, it's Y"** and "not only … but also". State the thing.
+
+### Converting an em dash
+
+An em dash is doing one of four jobs. Identify which before replacing it.
+
+| the dash is… | replace with | example |
+|---|---|---|
+| a **pair** bracketing an aside | parentheses | `an agent (dash) Claude Code, driving MCP (dash) is the layer` becomes `an agent (Claude Code, driving MCP) is the layer` |
+| introducing a **list or gloss** | colon | `the exploit condition (dash) funds moved, access gained` becomes `the exploit condition: funds moved, access gained` |
+| joining an **independent clause** | full stop | `the tool is normal (dash) surface it and continue` becomes `the tool is normal. Surface it and continue` |
+| an **appositive or connector** | comma | `ranked by impact (dash) built in Phase 2` becomes `ranked by impact, built in Phase 2` |
+
+**Do this by hand.** Three mechanical attempts on this repo each produced a different class of damage, and none was caught by a fact-check that compares numbers, links, headings, code and tables:
+
+1. **Paired dashes processed one at a time.** The opening became a colon and the closing a comma, so `a **phase engine** (dash) the methodology (dash) from **domain packs**` collapsed into two colons in one sentence. Find the pair first.
+2. **Comma before an imperative.** `is normal (dash) surface it` became `is normal, surface it`, a comma splice. An imperative after the dash needs a full stop.
+3. **Pairing across an existing parenthetical**, and joining wrapped lines without re-wrapping. That emitted mismatched parens and 100+ column lines.
+
+A fact-check cannot see any of these. Read the output.
 
 ## Control sentences and structure
 
@@ -68,11 +101,11 @@ Vendored from [ste-plain-writing](https://github.com/Ryuketsukami/ste-plain-writ
 
 ## Do not fragment the prose
 
-**The single most likely way to misuse this skill.** The linter penalises paragraphs over six sentences and sentences over twenty words, so splitting things is the cheapest way to lower the score — and it produces a wall of disconnected two-line paragraphs that reads worse than the original.
+**The single most likely way to misuse this skill.** The linter penalises paragraphs over six sentences and sentences over twenty words, so splitting things is the cheapest way to lower the score. It also produces a wall of disconnected two-line paragraphs that reads worse than the original.
 
 Measured on this repo's own output: a first pass scored −74% but tripled the paragraph count and cut average paragraph length from 72 words to 24. A second pass that kept the short sentences and restored paragraph cohesion scored −49% and read far better. **The lower score was the worse document.**
 
-Six short sentences is about ninety words — an ordinary paragraph. Fragmentation is never required to reach a good score. Keep related sentences together.
+Six short sentences is about ninety words, an ordinary paragraph. Fragmentation is never required to reach a good score. Keep related sentences together.
 
 ## Preserve substance
 
@@ -97,7 +130,12 @@ The score is heuristic violations per 100 words. Compare versions by delta.
 - Deliberate style choices register as violations.
 - Its long-paragraph and long-sentence rules reward fragmentation. See the section above.
 
-This copy strips inlined code before scoring. Upstream does not, which is why an audit finding with an inlined PoC scored 13.85 against a true prose score of 6.00.
+Two local fixes to the upstream linter:
+
+- **Inlined code is stripped before scoring.** Upstream does not strip it, which is why an audit finding with an inlined PoC scored 13.85 against a true prose score of 6.00.
+- **`'s` is only a contraction after a pronoun.** Upstream counted possessives too: 308 reported against 14 real on this corpus, so 95% of that signal was `the user's balance`.
+
+**Em dashes and the AI tells above are scored, not merely reported.** Upstream tracks the em dash as a marker worth 0, so a score-driven pass is blind to it. Turning it on moved this repo's corpus mean from 2.29 to 4.75. The docs were never as clean as the old number said.
 
 ## Check the final text
 
