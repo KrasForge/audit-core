@@ -228,7 +228,7 @@ def test_pipeline_generated_trees_are_excluded_even_when_in_scope():
     """audit-output/ and scribble/ hold the pipeline's own copies of the source.
 
     Both matched an `inScope` entry by substring and were re-scanned as if they
-    were the originals, double-reporting every finding. (#3305)
+    were the originals, double-reporting every finding. (#3306)
     """
     import tempfile
     from pathlib import Path

@@ -1,4 +1,4 @@
-"""Phase 5 — structural invariant families (#3309).
+"""Phase 5 — structural invariant families (#3306).
 
 The shape-keyed :mod:`invariant_library` asks *what protocol is this?* — a
 question with no end, which is why it carries 11 answers and, measured across
@@ -237,7 +237,7 @@ def families_for(facts: StructuralFacts) -> list[FamilyInvariant]:
     # just executed is not expressible as an inline assertion; it needs Scribble's
     # per-function `#if_succeeds` or Certora. Deliberately withheld rather than
     # shipped as a false-positive generator — a family that fires on correct code
-    # is worse than no family. (#3309)
+    # is worse than no family. (#3306)
 
     for f in out:
         object.__setattr__(f, "lowered", {"foundry": lower(f.term, "foundry")})

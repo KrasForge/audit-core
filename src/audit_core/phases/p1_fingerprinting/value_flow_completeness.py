@@ -407,7 +407,7 @@ def run_value_flow_completeness(
     # Using the narrow set for both made the map vacuous on any contract whose
     # value surface is a plain per-holder ledger — Connext's `routerBalances`
     # yielded "0 value node(s)" while being the only thing the contract
-    # custodies. Widening the survey does NOT widen the findings. (#3304)
+    # custodies. Widening the survey does NOT widen the findings. (#3306)
     candidates = [
         (path, text, value_holding_names(text)) for path, text in sources
     ]
@@ -492,7 +492,7 @@ def run_value_flow_completeness(
             # Only the name-filtered subset may raise a sink-with-no-drain
             # finding. The wider survey set above is for the map only, so
             # widening coverage cannot introduce a per-holder-ledger false
-            # positive. (#3304)
+            # positive. (#3306)
             if name not in drain_candidates.get(path, ()):
                 continue
 

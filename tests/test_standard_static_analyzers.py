@@ -154,7 +154,7 @@ class TestBuildFilterPaths:
 
     audit-core writes ``.sol`` into ``audit-output/`` itself (p1 flattened
     copies, p5 scaffolds), so a whole-tree scanner must never be pointed at it
-    regardless of how the engagement was scoped. (#3303)
+    regardless of how the engagement was scoped. (#3306)
     """
 
     @staticmethod
@@ -1332,7 +1332,7 @@ class TestRunStandardStaticAnalyzers:
             )
 
         assert result.runs[0].pathFilters[:2] == ["test/", "mock/"]
-        # ...plus the always-on generated-tree exclusions (#3303)
+        # ...plus the always-on generated-tree exclusions (#3306)
         assert "audit-output/" in result.runs[0].pathFilters
 
     def test_saves_summary(self, tmp_path: Path):
@@ -3693,7 +3693,7 @@ class TestSolhintFlatShapeSummariesAreNotFindings:
         assert len(findings) == 1 and findings[0].detector == "r"
 
 
-# ── #3303: analyzers that failed must not read as clean coverage ───────────
+# ── #3306: analyzers that failed must not read as clean coverage ───────────
 
 
 class TestPragmaSolcVersion:
@@ -3829,7 +3829,7 @@ class TestLibIsOnlyADependencyRootAtTheRepoRoot:
     def test_nested_contracts_lib_is_in_scope(self, tmp_path: Path):
         # The regression: matching "lib" at any depth dropped 3 of the 6
         # in-scope files on Connext NXTP, and because the survivors import them
-        # wake's staged project could not compile at all. (#3303)
+        # wake's staged project could not compile at all. (#3306)
         (tmp_path / "contracts" / "lib").mkdir(parents=True)
         (tmp_path / "contracts" / "lib" / "LibAsset.sol").write_text("contract A {}")
         (tmp_path / "contracts" / "Main.sol").write_text("contract M {}")
@@ -3859,7 +3859,7 @@ class TestLibIsOnlyADependencyRootAtTheRepoRoot:
 
     def test_scribble_instrumented_copy_is_excluded(self, tmp_path: Path):
         # p5's scribble_arm writes an instrumented copy of the target here;
-        # re-scanning it double-counts every finding. (#3303)
+        # re-scanning it double-counts every finding. (#3306)
         (tmp_path / "scribble" / "contracts").mkdir(parents=True)
         (tmp_path / "scribble" / "contracts" / "Main.sol").write_text("contract M {}")
         (tmp_path / "contracts").mkdir()
@@ -3897,7 +3897,7 @@ class TestLibIsOnlyADependencyRootAtTheRepoRoot:
 
 
 class TestNestedLibIsOwnSourceButVendoredIsNot:
-    """`contracts/lib/X.sol` is ours; `contracts/lib/<pkg>/…` is vendored. (#3308)"""
+    """`contracts/lib/X.sol` is ours; `contracts/lib/<pkg>/…` is vendored. (#3306)"""
 
     def test_own_nested_lib_sources_are_kept(self, tmp_path: Path):
         from audit_core.sol_scope import select_sol_sources

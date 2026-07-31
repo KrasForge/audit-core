@@ -280,7 +280,7 @@ def value_holding_names(text: str) -> list[str]:
     sink-with-no-drain template. Conflating the two made ``nodesAnalyzed`` count
     the narrow set, so a contract whose entire value surface is a per-holder
     ledger reported "0 value node(s)" — a vacuous map that read as a clean
-    survey. (#3304)
+    survey. (#3306)
     """
     names: list[str] = []
     seen: set[str] = set()

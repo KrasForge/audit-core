@@ -296,10 +296,10 @@ _INVARIANT_FAMILIES: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
 def _value_holding_state(repo: Path) -> list[str]:
     """The target's own value-holding state-variable names, for template binding.
 
-    Reuses the type-selected survey set (#3304) rather than any protocol-shape
+    Reuses the type-selected survey set (#3306) rather than any protocol-shape
     guess, so it works on a bridge as well as a vault. Returns ``[]`` when
     nothing can be read, which leaves the templates explicitly un-instantiated
-    rather than silently wrong. (#3307)
+    rather than silently wrong. (#3306)
     """
     from audit_core.phases.p3_automated_triage.stuck_value_scan import (
         value_holding_names,
@@ -369,7 +369,7 @@ def run_cross_instance_invariants(
     # (`totalBorrows`, `totalCollateral`, `seizeValue`, `debt`), so on a target
     # with none of those members the artefact named state that does not exist
     # while *looking* instantiated — worse than empty, because a reader cannot
-    # tell a derived property from boilerplate. (#3307)
+    # tell a derived property from boilerplate. (#3306)
     ledgers = _value_holding_state(repo)
     ledger = ledgers[0] if ledgers else ""
 
@@ -381,7 +381,7 @@ def run_cross_instance_invariants(
                 continue
             # Instantiate against the target's own state where we can; otherwise
             # leave the placeholder visible and say so, so no consumer mistakes
-            # an un-bound template for a derived property. (#3307)
+            # an un-bound template for a derived property. (#3306)
             parameterised = "{ledger}" in expr or "{backing}" in expr
             if parameterised and ledger:
                 bound = (expr.replace("{ledger}", ledger)

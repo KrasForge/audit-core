@@ -1921,7 +1921,7 @@ def _augment_with_library(
     for inv in library_invariants(source_text):
         _add(inv)
 
-    # Structural families (#3309). Keyed on what the contract is *made of* — a
+    # Structural families (#3306). Keyed on what the contract is *made of* — a
     # ledger mapping, a caller-growable list, an allowance to a caller-chosen
     # spender — rather than on which of 11 DeFi protocols it resembles. Measured
     # across 102 Code4rena targets, the shape-keyed library alone left 79% of

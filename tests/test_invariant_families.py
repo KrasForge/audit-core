@@ -1,4 +1,4 @@
-"""Structural invariant families (#3309)."""
+"""Structural invariant families (#3306)."""
 from __future__ import annotations
 
 from audit_core.phases.p5_dynamic_analysis.invariant_families import (

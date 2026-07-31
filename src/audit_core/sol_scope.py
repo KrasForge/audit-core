@@ -47,7 +47,7 @@ _ROOT_ONLY_EXCLUDED = frozenset({"lib", "libs"})
 #: instrumented copy under ``scribble/``, both of which then matched an inScope
 #: entry by substring and were re-scanned as if they were the originals —
 #: double-reporting every finding against a path that is not the audited file.
-#: (#3305)
+#: (#3306)
 _GENERATED_SEGMENTS = frozenset({
     "audit-output", "scribble", "forge-doc", "artifacts", "typechain",
     "typechain-types", "coverage", "broadcast",
@@ -69,7 +69,7 @@ def _is_excluded_dir(rel: Path) -> str:
     # the first case and broke the second, pulling OpenZeppelin's governance
     # loops in as target source. Depth past the `lib` segment is the
     # discriminator: a file sitting directly under it is ours, anything deeper
-    # is inside a package. (#3308)
+    # is inside a package. (#3306)
     for i, seg in enumerate(dirs):
         if seg.lower() in _ROOT_ONLY_EXCLUDED and i < len(dirs) - 1:
             return f"{seg}/{dirs[i + 1]}"
@@ -107,7 +107,7 @@ def select_sol_sources(repo: Path, scope: dict | None) -> SolSelection:
         # they were in scope and nothing surfaced the contradiction. (#3301)
         # The pipeline's own output is excluded unconditionally — before the
         # inScope override, which otherwise resurrects the generated copies of
-        # the very files it names. (#3305)
+        # the very files it names. (#3306)
         gen = next(
             (s for s in rel_path.parts[:-1] if s.lower() in _GENERATED_SEGMENTS),
             "",

@@ -505,7 +505,7 @@ def test_conservation_invariant_binds_to_the_targets_own_state(tmp_path):
     `Σ_i instance[i].totalBorrows <= Σ_i instance[i].totalCollateral` for every
     multi-instance target. On a bridge with neither member the artefact named
     state that does not exist while *looking* instantiated — a reader could not
-    tell a derived property from boilerplate. (#3307)
+    tell a derived property from boilerplate. (#3306)
     """
     from audit_core.phases.p2_threat_modeling.world_model import (
         run_cross_instance_invariants,
@@ -526,7 +526,7 @@ def test_conservation_invariant_binds_to_the_targets_own_state(tmp_path):
 
 
 def test_unparameterised_families_are_labelled_schemas_not_bound(tmp_path):
-    """A family with no state placeholder must not claim to be bound. (#3307)"""
+    """A family with no state placeholder must not claim to be bound. (#3306)"""
     from audit_core.phases.p2_threat_modeling.world_model import (
         run_cross_instance_invariants,
     )

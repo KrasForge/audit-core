@@ -167,7 +167,7 @@ def _build_filter_paths(scope: dict) -> list[str]:
     source, double-counting findings and anchoring them to paths that do not
     exist in the repo. Relying on ``scope.outOfScope`` to carry the exclusion
     made that dependent on how the engagement was scoped: a scope.json listing
-    only ``node_modules/`` and ``out/`` left the generated tree in. (#3303)
+    only ``node_modules/`` and ``out/`` left the generated tree in. (#3306)
     """
     out = [p for p in scope.get("outOfScope", []) or [] if p]
     return out + [f"{d}/" for d in sorted(_GENERATED_DIRS) if f"{d}/" not in out]
@@ -190,7 +190,7 @@ def _coverage_verdict(
     ``degraded`` solely off "did ANY tool succeed" meant four dead analyzers
     among 96 runs still reported ``degraded: false``, and the only way to
     notice was to walk ``runs[].status`` by hand. A partial run is degraded
-    coverage, not clean coverage. (#1279, #1027, #2713, #3303)
+    coverage, not clean coverage. (#1279, #1027, #2713, #3306)
     """
     errored = [r for r in runs if r.status == "error"]
     if errored:
@@ -214,7 +214,7 @@ def _generated_exclude_args() -> list[str]:
     reports against ``audit-output/p1_fingerprinting/visualizations/flattened/``
     — the pipeline's own flattened duplicates of the in-scope sources. The
     ``.sol`` selectors (:data:`_GENERATED_DIRS` via :func:`_in_scope_sol_files`)
-    already exclude these; the raw-tree scanners did not. (#3303)
+    already exclude these; the raw-tree scanners did not. (#3306)
     """
     return [arg for d in sorted(_GENERATED_DIRS) for arg in ("--exclude", d)]
 
@@ -651,7 +651,7 @@ def _dependency_remappings(repo: Path) -> list[str]:
     (``node_modules/<pkg>/``, ``lib/<pkg>/``). Every target is absolute so the
     mapping still resolves from a staged project outside the repo. Returns
     ``[]`` for a repo with no dependencies, which is the pre-existing
-    behaviour. (#3303)
+    behaviour. (#3306)
     """
     remaps: list[str] = []
     seen: set[str] = set()
@@ -717,7 +717,7 @@ def _stage_wake_project(repo: Path, sol_files: list[str]) -> Path | None:
     # only as a top-level dependency root. Matching them at any depth dropped
     # the target's own `contracts/lib/*.sol` from the staged project while
     # keeping the files that import them, so the graph could not compile and
-    # wake analysed nothing. (#3303)
+    # wake analysed nothing. (#3306)
     files = [
         f for f in (sol_files or [])
         if f and f.endswith(".sol") and (repo / f).is_file()
@@ -747,7 +747,7 @@ def _stage_wake_project(repo: Path, sol_files: list[str]) -> Path | None:
         # OpenZeppelin — i.e. most of them — wake died with
         # `ParserError: Source "@openzeppelin/..." not found`, exited 2, wrote
         # no SARIF, and the pass recorded zero findings. The staging bounded
-        # memory (its purpose) by making wake analyse nothing. (#3303)
+        # memory (its purpose) by making wake analyse nothing. (#3306)
         remaps.extend(_dependency_remappings(repo))
         cfg = "[compiler.solc]\n"
         if remaps:
@@ -1164,7 +1164,7 @@ def _pragma_solc_version(path: Path) -> str:
     which is the right pick for both an exact pin (``0.8.4``) and a caret or
     range (``^0.8.4``, ``>=0.7.0 <0.9.0`` → the range's own floor is what solc
     would reject, so the highest literal is the safest satisfying choice we can
-    name without a full semver solver). (#3303)
+    name without a full semver solver). (#3306)
     """
     try:
         text = path.read_text(errors="replace")
@@ -1185,7 +1185,7 @@ def _mythril_fatal_error(raw: str) -> str:
     ``myth analyze -o json`` exits **0** while emitting
     ``{"success": false, "error": "..."}`` for a hard compile failure, so the
     exit code alone files a crash as a clean pass — the one failure mode a
-    reader of ``runs[].status`` cannot catch. (#3303)
+    reader of ``runs[].status`` cannot catch. (#3306)
     """
     for chunk in (raw or "").splitlines():
         chunk = chunk.strip()
@@ -1269,7 +1269,7 @@ def run_mythril(
         cmd = ["myth", "analyze", sol, "--execution-timeout", "300",
                "--solver-timeout", "60", "-o", "json"]
         # Pin solc to the source pragma, or mythril compiles with its default
-        # and aborts on any target that is not on that exact version. (#3303)
+        # and aborts on any target that is not on that exact version. (#3306)
         solv = _pragma_solc_version(repo / sol)
         if solv:
             cmd += ["--solv", solv]
@@ -1294,7 +1294,7 @@ def run_mythril(
     # A target mythril could not even compile analysed nothing. Without this the
     # run lands as status "ok" with zero findings — a hard failure filed as a
     # clean pass, which is worse than an error because nothing downstream can
-    # tell it from a genuinely clean contract. (#3303)
+    # tell it from a genuinely clean contract. (#3306)
     if fatal and not all_findings:
         meta["status"] = "error"
         meta["error"] = (
@@ -2067,7 +2067,7 @@ _GENERATED_DIRS = frozenset({
     "typechain", "typechain-types", "coverage", "broadcast",
     # p5's scribble_arm writes an *instrumented copy* of the target here
     # (`scribble/contracts/<Contract>.sol`); re-scanning it double-counts every
-    # finding against a file that is not the audited source. (#3303)
+    # finding against a file that is not the audited source. (#3306)
     "scribble",
 })
 
@@ -2119,7 +2119,7 @@ def _in_scope_sol_files(repo: Path, scope: dict) -> list[str]:
         # in `contracts/lib/` — a common Solidity layout. On Connext NXTP that
         # removed 3 of the 6 in-scope files, and because those 3 are imported by
         # the other 3, wake's staged project then failed to compile at all and
-        # the whole pass recorded zero findings. (#3303)
+        # the whole pass recorded zero findings. (#3306)
         if rel_parts and rel_parts[0] in {"lib", "node_modules"}:
             continue
         # Skip our own output tree and the build/doc dirs. `forge-doc` copies

@@ -71,7 +71,7 @@ _STORAGE_WRITE = re.compile(r"\w+\[[^\]]*\]\s*=(?!=)|\.push\s*\(|\bdelete\s+\w")
 # per-user list — ``activeTransactionBlocks[user].push(x)``, where the character
 # before ``.push`` is ``]`` — attributes growth to the mapping rather than
 # matching nothing. Without this the collection never entered ``growable`` and
-# its loop could not be classified caller-growable. (#3305)
+# its loop could not be classified caller-growable. (#3306)
 _PUSH = re.compile(r"(\w+)\s*(?:\[[^\]]*\]\s*)*\.push\s*\(")
 # An explicit numeric *upper* bound (`i < 100`, `i <= 8`) caps the iteration
 # count. `<`/`<=` only — `> 0` is a decreasing loop's lower bound, not a cap.
@@ -84,7 +84,7 @@ _STATE_ARRAY = re.compile(
 # there is (a per-user list), and matching only the bare ``T[] name;`` spelling
 # missed all of them: on Connext NXTP the unbounded per-user array whose full
 # rewrite costs a measured 3,027 gas *per element* — the mechanism behind a
-# permanent, unrecoverable fund freeze — produced zero hotspots. (#3305)
+# permanent, unrecoverable fund freeze — produced zero hotspots. (#3306)
 _STATE_ARRAY_MAPPING = re.compile(
     r"^\s*mapping\s*\(.*?\[\]\s*\)\s*(?:public|private|internal)?\s*(\w+)\s*;",
     re.MULTILINE | re.DOTALL,
@@ -225,7 +225,7 @@ def _resolve_length_aliases(condition: str, scope: str) -> str:
     class fell through to ``O(n)-bounded``, so the unbounded per-user array that
     permanently bricks a victim's exit was never classified ``O(n)-user`` and
     never reported. One level of substitution is enough for the idiom and keeps
-    this terminating. (#3305)
+    this terminating. (#3306)
     """
     for m in _LEN_ALIAS_RE.finditer(scope):
         local, expr = m.group(1), m.group(2)
@@ -246,7 +246,7 @@ def _growth_class(condition: str, growable: set[str]) -> str:
         # Allow index/key access between the collection and ``.length``:
         # ``activeTransactionBlocks[user].length`` has ``]`` immediately before
         # ``.length``, so a bare ``(\w+)\.length`` matched nothing and every
-        # per-user collection classified as merely bounded. (#3305)
+        # per-user collection classified as merely bounded. (#3306)
         base = re.search(r"(\w+)\s*(?:\[[^\]]*\]\s*)*\.length", condition)
         if base and base.group(1) in growable:
             return "O(n)-user"
@@ -358,7 +358,7 @@ def _scan_file(rel: str, raw_text: str) -> list[GasHotspot]:
         # limit (classic batch-array DoS).
         loop_growable = growable | _enclosing_array_params(text, lm.start())
         # Inline any local that aliases a collection length, so a bound reached
-        # through a local is classified on what it actually tracks. (#3305)
+        # through a local is classified on what it actually tracks. (#3306)
         fn_start = _function_start(text, lm.start())
         growth = _growth_class(
             _resolve_length_aliases(condition, text[fn_start:lm.start()]),
