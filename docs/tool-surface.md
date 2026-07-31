@@ -2,18 +2,18 @@
 
 audit-core exposes one pipeline through two front-ends: a **CLI** (`audit-core`)
 and an **MCP server** (`audit-core-mcp`). They are parallel skins over the same
-phase modules — every MCP tool calls the same orchestrator function as the
-matching CLI subcommand — so a result is identical whichever way you drive it.
-The surface is large by design; **don't enumerate it, pick by phase.**
+phase modules: every MCP tool calls the same orchestrator function as the
+matching CLI subcommand, so a result is identical whichever way you drive it.
+The surface is large by design, so **do not enumerate it — pick by phase.**
 
 | Surface | Handle | Size | Driven by |
 |---|---|---|---|
 | CLI | `audit-core <subcommand>` | **220 core subcommands** (373 with the 11 packs; 500 counting dash-aliases + packs) | humans, CI, `subprocess` |
 | MCP | `mcp__audit-core__<tool>` | **221 tools** | an LLM agent (Claude Code) |
 
-The two headline counts (`220 CLI subcommands`, `221 MCP tools`) are not
-hand-maintained — `tests/test_readme_counts.py` recomputes them by introspecting
-the registered surface and fails CI if the README/AGENTS numbers drift.
+The two headline counts, `220 CLI subcommands` and `221 MCP tools`, are not
+hand-maintained. `tests/test_readme_counts.py` recomputes them by introspecting
+the registered surface, and fails CI if the README or AGENTS numbers drift.
 
 ---
 
@@ -41,8 +41,8 @@ Subcommand families:
 - **Per-phase producers** — one or more subcommands per phase (`scope-recon`,
   `surface-scan`, `trust-boundaries`, `triage-workflow`, `severity-triage`,
   `report-write`, …). Most carry a short alias (`vf` = `value-flow-scan`,
-  `tb` = `trust-boundaries`); aliases point at the same subparser object, so they
-  don't inflate the command count.
+  `tb` = `trust-boundaries`). Aliases point at the same subparser object, so they
+  do not inflate the command count.
 - **Source-level detectors** — the `*-scan` subcommands (§ *Detectors & parity*).
 - **Cross-cutting** — not tied to one phase:
 
@@ -64,12 +64,12 @@ Subcommand families:
 - **Ecosystem packs** — each non-EVM pack registers `<pack>-*` subcommands
   (`solana-fingerprint`, `solana-detect`, `solana-threat-model`,
   `solana-exploit-gen`, `solana-dynamic`, `ton-misti`, `rust-wasm-clippy`, …).
-  Packs are registered by `_register_language_packs` and are excluded from the
-  "192 core" count (`build_parser(include_packs=False)`); with the 11 packs the
+  `_register_language_packs` registers the packs, and they are excluded from the
+  "192 core" count (`build_parser(include_packs=False)`). With the 11 packs the
   surface is **373 subcommands**. See [ecosystem-packs.md](ecosystem-packs.md).
 
-Redaction is a **module** (`audit_core.redact`), not a subcommand — it is applied
-automatically by the renderer and is available to any outward-facing path.
+Redaction is a **module** (`audit_core.redact`), not a subcommand. The renderer
+applies it automatically, and any outward-facing path can use it.
 
 ---
 
@@ -103,9 +103,9 @@ and **the skeleton** (fewer code-reading tokens).
 
 Every tool is tagged into a **group** by the `Phase N` marker in its docstring
 (`mcp_phases.group_for`): one group per phase (`p0`..`p10`), plus a `core` group
-for the always-visible utilities. Phase 3 is the one fat phase — its 67
-source-level `*_scan` producers are split off by vulnerability domain into four
-**`p3-scan:*` sub-groups** so `p3` itself stays a small orchestration set:
+for the always-visible utilities. Phase 3 is the one fat phase. Its 67
+source-level `*_scan` producers split by vulnerability domain into four
+**`p3-scan:*` sub-groups**, so `p3` itself stays a small orchestration set:
 
 | Sub-group | Domain it buckets |
 |---|---|
@@ -127,8 +127,9 @@ set_phase("all")          → restore the full 221-tool surface
 
 Semantics:
 
-- **Opt-in.** With no phase selected the full set is exposed (unchanged behaviour).
-- **Nothing is deleted** — a hidden tool is one `set_phase` away, and the client
+- **Opt-in.** With no phase selected the full set is exposed, which is the
+  unchanged behaviour.
+- **Nothing is deleted.** A hidden tool is one `set_phase` away, and the client
   is notified (`tools/list_changed`).
 - **`core` is always on**, so `set_phase`, `set_verbosity`, `list_tool_groups`,
   `list_artifacts`, `validate`, and the other cross-phase utilities never strand.
@@ -142,9 +143,9 @@ ones. The same gating happens at startup from `--phase` / `AUDIT_CORE_MCP_PHASES
 ### Terse returns — save context
 
 Every tool **writes its artifact to disk and returns a result.** Returning the
-whole artifact each time is expensive over a long run (the same
-`static-analysis.json` is re-returned in full by every scan). In **terse** mode a
-tool instead returns a compact envelope:
+whole artifact each time is expensive over a long run, because every scan
+re-returns the same `static-analysis.json` in full. In **terse** mode a tool
+returns a compact envelope instead:
 
 ```json
 { "summary": { …counts, list-lengths, "_findingsTotal": N… },
@@ -168,31 +169,33 @@ emits `p1_fingerprinting/skeleton.md` (+ `.json`): every contract / interface /
 library / module, its declarations (state, events, errors, structs, enums,
 traits), and every function / modifier **signature with its doc comment** — but
 with each body elided to `{ /* N lines */ }`. That is the whole control surface
-at ~10–20% of the raw-source tokens. Orient on it (what exists, what calls what,
-what to review), then open a specific function's full body from source only when
-you actually review it. A light brace-matcher, no compiler: it covers Solidity
-plus the brace-based packs — Rust (Solana/CosmWasm/ink!/Soroban/Stylus), Cairo,
-Move, Sway, Aiken, and TON (FunC + Tact); other sources pass through unchanged.
+at about 10–20% of the raw-source tokens. Orient on it — what exists, what calls
+what, what to review — then open a specific function's full body from source only
+when you actually review it. It is a light brace-matcher, not a compiler. It
+covers Solidity plus the brace-based packs: Rust (Solana/CosmWasm/ink!/Soroban/Stylus),
+Cairo, Move, Sway, Aiken, and TON (FunC + Tact). Other sources pass through
+unchanged.
 
 ---
 
 ## Graceful degradation
 
-audit-core is offline-first and orchestrates ~40 *optional* external binaries.
-Every tool **no-ops with a `skippedReason`** when its binary is absent (or when
-run with `--skip-tools`) instead of failing — the shared guard is
-`runner.tool_envelope` / `tool_skip_reason`, so the wording is uniform
-(`"slither not found on PATH"`, `"skipped (--skip-tools)"`). A subprocess that
-times out or can't execute is likewise captured (return code 124 / 127) rather
-than aborting the phase.
+audit-core is offline-first and orchestrates about 40 *optional* external
+binaries. Every tool **no-ops with a `skippedReason`** rather than failing when
+its binary is absent, or when you run with `--skip-tools`. The shared guard is
+`runner.tool_envelope` / `tool_skip_reason`, so the wording is uniform:
+`"slither not found on PATH"`, `"skipped (--skip-tools)"`. A subprocess that
+times out or cannot execute is captured the same way, as return code 124 or 127,
+rather than aborting the phase.
 
-A skipped tool is **normal, not a failure** — surface it and keep going. Two
+A skipped tool is **normal, not a failure**, so surface it and keep going. Two
 reports make the environment legible:
 
 - **`audit-core doctor` / MCP `tools_report`** — a ✓/✗ table of installed tools,
   grouped by phase, so you know how much of each phase will actually run.
 - **`run-manifest.json`** — records each optional tool as `present` or
-  `degraded`, so "empty" can always be told apart from "clean but no scanner ran."
+  `degraded`, so you can always tell "empty" apart from "clean, but no scanner
+  ran".
 
 ---
 
@@ -205,17 +208,17 @@ disk, and also exposed by the MCP server as **resources** at `audit://<name>`
 
 - **`list_artifacts`** enumerates every known artifact with its phase,
   description, `audit://` URI, and whether it exists yet.
-- An MCP client reads a resource's contents by its URI (in Claude Code, via the
-  `ReadMcpResource` tool). In terse mode this is the deliberate second step: the
-  tool call returns the digest + URI, you read the resource only when you need the
-  detail.
+- An MCP client reads a resource's contents by its URI, through the
+  `ReadMcpResource` tool in Claude Code. In terse mode this is the deliberate
+  second step: the tool call returns the digest and URI, and you read the
+  resource only when you need the detail.
 
 ---
 
 ## Detectors & the CLI ↔ MCP parity guarantee
 
 The **67 source-level detectors** are the `*_scan` producers that fold their
-findings into `p3_automated_triage/static-analysis.json`; `scan_all` runs 60 of
+findings into `p3_automated_triage/static-analysis.json`. `scan_all` runs 60 of
 them together as a zero-false-positive sweep. See
 [detectors.md](detectors.md) for the family-by-family list.
 
@@ -228,14 +231,15 @@ two guard tests:
 | `mcp_server.py` | `_SCAN_TOOL_SPECS` → `_register_scan_tool` | the `*_scan` MCP tools |
 
 - **`tests/test_cli_mcp_scan_parity.py`** recomputes both sets from the live
-  registries and fails if any `*-scan` subcommand lacks its `*_scan` MCP tool (or
-  vice versa) — CLI names are dash-cased, MCP names snake-cased, normalized before
-  comparison. This is the guard that catches a scan added on one side only.
+  registries and fails if any `*-scan` subcommand lacks its `*_scan` MCP tool, or
+  the reverse. CLI names are dash-cased and MCP names snake-cased, so both are
+  normalized before comparison. This is the guard that catches a scan added on
+  one side only.
 - **`tests/test_readme_counts.py`** holds the README/AGENTS `220 CLI subcommands`
   / `221 MCP tools` headline numbers to the introspected surface.
 
-Because both counters introspect what is actually registered (not source
-literals), table-driven registration can't make the docs understate the surface.
+Because both counters introspect what is actually registered rather than source
+literals, table-driven registration cannot make the docs understate the surface.
 
 ---
 
