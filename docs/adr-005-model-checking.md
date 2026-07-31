@@ -1,6 +1,6 @@
-# ADR-005 — Design-level model-checking track (Quint/TLA+)
+# ADR-005: Design-level model-checking track (Quint/TLA+)
 
-Status: **Accepted** · Relates to: #2081 (epic), #2082–#2089 (children)
+Status: **Accepted** · Relates to: #2081 (epic), #2082 to #2089 (children)
 
 ## Context
 
@@ -17,13 +17,13 @@ model checker over the protocol's state machine settles them.
 | # | Piece |
 |---|---|
 | #2082 | The **seam**: `modelcheck.driver` runs `quint` / Apalache / TLC and parses pass/violation + counterexample, no-op with a reason when absent. One place owns "is the binary present?". |
-| #2083 | Scaffold a Quint model from the p2 state machine — start from the reconstructed machine, not a blank file. |
-| #2084 | Temporal property templates — funds-recoverable, no-permanent-lock, no-deadlock — the liveness code-level detectors cannot express. |
-| #2085 | A multi-actor / tx-ordering **interleaving** model — design-level MEV, whose counterexample is a front-run/sandwich sequence. |
-| #2086 | The model as an **intended-policy oracle** for the spec-conformance lane — a machine-checkable expected-vs-actual for wrong-policy bugs. |
+| #2083 | Scaffold a Quint model from the p2 state machine: start from the reconstructed machine, not a blank file. |
+| #2084 | Temporal property templates that the liveness code-level detectors cannot express: funds-recoverable, no-permanent-lock, no-deadlock. |
+| #2085 | A multi-actor / tx-ordering **interleaving** model, design-level MEV, whose counterexample is a front-run/sandwich sequence. |
+| #2086 | The model as an **intended-policy oracle** for the spec-conformance lane, a machine-checkable expected-vs-actual for wrong-policy bugs. |
 | #2087 | Mine the invariants the model **proves** as high-confidence seeds for `derive_invariants` / SpecIR / p5. |
-| #2088 | A counterexample trace → **PoC seed**: the action sequence becomes a Foundry test skeleton for p6. |
-| #2089 | Model the **upgrade** as a transition and check invariants survive the migration — the semantic dual of `storage_layout_diff`. |
+| #2088 | A counterexample trace turns into a **PoC seed**: the action sequence becomes a Foundry test skeleton for p6. |
+| #2089 | Model the **upgrade** as a transition and check invariants survive the migration, the semantic dual of `storage_layout_diff`. |
 
 ## Design contract
 

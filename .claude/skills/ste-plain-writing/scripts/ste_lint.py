@@ -252,7 +252,11 @@ def lint(text: str) -> dict[str, object]:
     # deliberately leaves the RULE opt-in ("add 'no em dash' yourself if you want
     # it gone"), so it scored ZERO — and a score-driven sweep is blind to the
     # single most recognisable machine-writing signal. It is scored here.
-    violations["em_dash"] = raw.count("\u2014") + raw.count("\u2013")
+    # An en dash between two numbers or two identifiers is a RANGE, which is
+    # correct typography and not an AI tell: "#2044-#2051", "$25k-$100k",
+    # "10-20%", "p0-p10". Only count dashes used as punctuation.
+    dash_text = re.sub(r"(?<=[\w$%])\u2013(?=[\w$#<>])", "", raw)
+    violations["em_dash"] = dash_text.count("\u2014") + dash_text.count("\u2013")
     violations["ai_tell"], _ = count_phrases(text, AI_TELLS)
     violations["empty_closer"], _ = count_phrases(text, EMPTY_CLOSERS)
     violations["not_just_but"] = len(

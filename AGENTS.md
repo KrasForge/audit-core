@@ -35,8 +35,8 @@ This file provides guidance to agents when working with code in this repository.
   record, is a value object and must be `@dataclass(frozen=True, slots=True)`.
   That makes it immutable, which removes aliasing bugs; hashable, which allows
   set-based dedup; and lower-memory, through `slots`. Genuinely mutable
-  **builders and accumulators** — a stateful engine that memoizes, or an artefact
-  assembled field-by-field across a phase — stay a plain `@dataclass` and carry a
+  builders and accumulators (a stateful engine that memoizes, or an artefact
+  assembled field-by-field across a phase) stay a plain `@dataclass` and carry a
   `# mutable builder: <why>` marker, so the mutability is a decision rather than
   an accident. The curated guard in `tests/test_value_object_immutability.py`
   asserts that the migrated value objects stay frozen. Add new ones there.
@@ -52,9 +52,9 @@ This file provides guidance to agents when working with code in this repository.
 - **Fixtures**: pytest fixtures are used sparingly, and tests are mostly self-contained
 
 ## Architecture Notes
-- **Functional core / imperative shell (#2050)**: analysis logic lives in **pure**
-  functions — no subprocess, file, network or clock — that take source text or
-  data and return value objects. The **shell**, a thin `run_*` or `scan_repo`
+- **Functional core / imperative shell (#2050)**: analysis logic lives in pure
+  functions (no subprocess, file, network or clock) that take source text or
+  data and return value objects. The shell, a thin `run_*` or `scan_repo`
   wrapper, does *all* the I/O: it reads files, calls the pure core, and writes the
   artifact. Keeping the two apart is what makes a core trivially unit-testable and
   property-testable (#2049), and what isolates the effectful surface (#2045

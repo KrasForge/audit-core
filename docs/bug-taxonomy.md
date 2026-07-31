@@ -1,13 +1,13 @@
 # Bug taxonomy
 
-The catalogue of **bug classes audit-core covers**, and *how* it covers each across
+The catalogue of bug classes audit-core covers, and *how* it covers each across
 the pipeline. This is the conceptual map; its companions are the concrete surfaces:
 
-- **[detectors.md](detectors.md)** — the 67 Phase-3 `*_scan` detector *shapes* (the
+- **[detectors.md](detectors.md)**, the 67 Phase-3 `*_scan` detector *shapes* (the
   automated half of the coverage below), with severity/confidence per shape.
-- **[phases.md](phases.md)** — the pipeline that produces the coverage (p3 automated
+- **[phases.md](phases.md)**, the pipeline that produces the coverage (p3 automated
   triage, p4 manual review lanes, p5 dynamic/formal, p6 exploit/economic).
-- **[the severity model](severity-model.md)** — how a class instance becomes a rated finding.
+- **[the severity model](severity-model.md)**, how a class instance becomes a rated finding.
 
 ## How coverage works
 
@@ -16,20 +16,20 @@ flagged automatically is also *hunted by hand* and *proven dynamically*:
 
 | Tier | Phase | What it contributes |
 |---|---|---|
-| **Detect** | p3 — automated triage | `*_scan` pattern/structural detectors flag candidate sites (zero-false-positive, `scan_all`) |
-| **Review** | p4 — manual review lane | a human specialist confirms/refutes and finds the logic bugs no detector catches |
-| **Prove** | p5 — dynamic analysis | invariant fuzzing / formal / mutation turns a suspicion into a reproduced violation |
-| **Model** | p6 — exploit dev | PoC + economic model: is it *actually* exploitable and profitable |
+| **Detect** | p3, automated triage | `*_scan` pattern/structural detectors flag candidate sites (zero-false-positive, `scan_all`) |
+| **Review** | p4, manual review lane | a human specialist confirms/refutes and finds the logic bugs no detector catches |
+| **Prove** | p5, dynamic analysis | invariant fuzzing / formal / mutation turns a suspicion into a reproduced violation |
+| **Model** | p6, exploit dev | PoC + economic model: is it *actually* exploitable and profitable |
 
-The **Covered by** column below names the load-bearing entry in each tier that applies
+The Covered by column below names the load-bearing entry in each tier that applies
 (p3 detector in `code`, the p4 review lane, and the p5/p6 technique). A class with no p3
-detector is **review-first** — it lives in manual review and dynamic analysis.
+detector is review-first. It lives in manual review and dynamic analysis.
 
 ## The DASP-10 baseline
 
-Every finding carries a **DASP-10** tag (the classic Decentralized Application Security
+Every finding carries a DASP-10 tag (the classic Decentralized Application Security
 Project top-10). DASP-10 is the *anchor*, but it predates modern DeFi, so audit-core
-extends it: everything DASP folds into **DASP-10 "Unknown Unknowns"** (oracle
+extends it: everything DASP folds into DASP-10 "Unknown Unknowns" (oracle
 manipulation, share-inflation, MEV, cross-chain, account abstraction, ZK, …) is broken
 out into its own families below.
 
@@ -44,7 +44,7 @@ out into its own families below.
 | 7 | Front-Running | [MEV, ordering & slippage](#6-mev-ordering--slippage) |
 | 8 | Time Manipulation | [MEV, ordering & slippage](#6-mev-ordering--slippage) |
 | 9 | Short Addresses | folded into [token integration](#10-token-standard-integration-erc-20-family) |
-| 10 | Unknown Unknowns | families 4–5, 9–21 (the modern DeFi classes) |
+| 10 | Unknown Unknowns | families 4-5, 9-21 (the modern DeFi classes) |
 
 ---
 
@@ -63,7 +63,7 @@ callback.
 
 ## 2. Access control & authorization
 
-*DASP-2.* Who may do what — and the gaps.
+*DASP-2.* Who may do what, and the gaps.
 
 | Bug class | What it is | Covered by |
 |---|---|---|
@@ -86,7 +86,7 @@ callback.
 
 ## 4. Accounting & value math
 
-*DASP-10.* Share/asset bookkeeping — the DeFi heart.
+*DASP-10.* Share/asset bookkeeping, the DeFi heart.
 
 | Bug class | What it is | Covered by |
 |---|---|---|
@@ -251,7 +251,7 @@ callback.
 
 ## 19. Business logic & state machines
 
-*DASP-10 "Unknown Unknowns" — the review-first core.* No generic detector catches these;
+*DASP-10 "Unknown Unknowns", the review-first core.* No generic detector catches these;
 they are found by hand and proven by fuzzing.
 
 | Bug class | What it is | Covered by |
@@ -289,12 +289,12 @@ they are found by hand and proven by fuzzing.
 
 For non-Solidity targets the **ecosystem packs** (Solana, Cairo, Move, CosmWasm, ink!,
 Soroban, Stylus, Sway, TON, Cardano) carry their own language-specific detector families
-(`<pack>-detect`), which bridge into the shared p6–p10 severity/report pipeline. See
+(`<pack>-detect`), which bridge into the shared p6-p10 severity/report pipeline. See
 [ecosystem-packs.md](ecosystem-packs.md).
 
 ## Keeping this current
 
-This taxonomy is a **curated conceptual map**, not a generated file — the authoritative,
+This taxonomy is a curated conceptual map, not a generated file. The authoritative,
 drift-guarded list of the automated detectors is [detectors.md](detectors.md) (its "58
 detectors" count is pinned by `tests/test_readme_counts.py`). When a new `*_scan` detector
 lands (see the `add-detector` skill), add its bug class to the right family here and its

@@ -1,21 +1,21 @@
 # Getting started
 
 `audit-core` is an 11-phase smart-contract security pipeline exposed three ways:
-a **CLI** (`audit-core`, 220 core subcommands), an **MCP server**
+a CLI (`audit-core`, 220 core subcommands), an MCP server
 (`audit-core-mcp`, 219 tools) for driving from an LLM agent, and a ready-made
-**Claude Code** integration. The framework is the tooling and data layer. The
-reasoning layer — you, or an agent — sequences the tools and interprets the
-artifacts, and audit-core itself makes **no** LLM API calls.
+Claude Code integration. The framework is the tooling and data layer. The
+reasoning layer (you, or an agent) sequences the tools and interprets the
+artifacts, and audit-core itself makes no LLM API calls.
 
 ---
 
 ## Prerequisites
 
 - **Python 3.11+** (3.11 / 3.12 / 3.13 are supported).
-- The only hard runtime dependency is **`mcp`** (`>=1.0.0`). Everything else is
+- The only hard runtime dependency is `mcp` (`>=1.0.0`). Everything else is
   optional and degrades gracefully.
 - **Optional external analysis tools** (Slither, Foundry, Echidna, Halmos, …)
-  and **external MCP data sources** (Etherscan, GitHub, …) enrich the run when
+  and external MCP data sources (Etherscan, GitHub, …) enrich the run when
   present, but none is required. See [external-tools.md](external-tools.md).
 
 ---
@@ -66,8 +66,8 @@ nothing breaks. `scripts/install-audit-toolchains.sh` installs the common ones:
 Foundry, Echidna, the economic-sim extras and so on. See
 [external-tools.md](external-tools.md) for the full inventory.
 
-> `audit-core tools` reports **tool availability**. Do not confuse it with
-> `audit-core doctor`, which is a separate **cross-artefact consistency linter**
+> `audit-core tools` reports tool availability. Do not confuse it with
+> `audit-core doctor`, which is a separate cross-artefact consistency linter
 > that checks a *completed run* for contract and id-join integrity.
 
 ### Configure API keys (optional)
@@ -88,7 +88,7 @@ and the pipeline runs regardless. Full table in
 
 ---
 
-## Run an audit — three ways
+## Run an audit: three ways
 
 ### 1. CLI
 
@@ -105,8 +105,8 @@ audit-core validate ./target         # check artifact schemas + cross-phase inte
 audit-core doctor ./target           # cross-artefact consistency linter (exits non-zero on 🔴)
 ```
 
-The later phases — manual review, exploit dev, severity, reporting, remediation
-and monitoring — are agent-driven or human-driven, and the CLI prepares
+The later phases (manual review, exploit dev, severity, reporting, remediation
+and monitoring) are agent-driven or human-driven, and the CLI prepares
 structured artifacts for you to complete. The exhaustive per-phase command
 playbooks are in [phases.md](phases.md).
 
@@ -135,7 +135,7 @@ At runtime, the always-visible control tools do the rest:
 | `list_tool_groups` | Show the phase groups and which are active |
 | `set_verbosity("full")` | Switch off terse returns for the session |
 
-**Terse returns** (`--terse` / `AUDIT_CORE_MCP_TERSE=1`, **on by default** in this
+**Terse returns** (`--terse` / `AUDIT_CORE_MCP_TERSE=1`, on by default in this
 repo's `.mcp.json`): every tool writes its artifact to disk and returns a compact
 digest plus an `audit://<name>` resource URI instead of echoing the full JSON.
 Read the full artifact through that URI only when you need finding-level detail.
@@ -145,12 +145,12 @@ See [tool-surface.md](tool-surface.md).
 
 The repo ships a complete, ready-to-run configuration:
 
-- **`.mcp.json`** wires the `audit-core` server — terse by default, and
-  self-bootstrapping the `mcp` dependency — alongside the external data-source
+- **`.mcp.json`** wires the `audit-core` server (terse by default, and
+  self-bootstrapping the `mcp` dependency) alongside the external data-source
   servers: etherscan, github, evm, blockscout, selectors, fetch, context7 and
   duckduckgo.
-- **`.claude/settings.json`** runs a **SessionStart hook** that makes sure the
-  `mcp` dependency is installed, and **pre-approves the audit tool surface**
+- **`.claude/settings.json`** runs a SessionStart hook that makes sure the
+  `mcp` dependency is installed, and pre-approves the audit tool surface
   (`mcp__audit-core__*`, the data-source servers, and the audit Bash toolchain)
   so a permission prompt does not interrupt a run.
 
@@ -173,13 +173,13 @@ specialist subagent team. The full command and subagent reference is in
 
 The fastest path, in Claude Code:
 
-1. **`/doctor`** — see how much of each phase will actually execute rather than
+1. **`/doctor`**: see how much of each phase will actually execute rather than
    degrade. A missing Slither or Aderyn thins triage. A missing Foundry, Echidna,
    Medusa or Halmos thins dynamic analysis. Nothing breaks; this just sets
    expectations.
-2. **`/audit ./target`** — the orchestrator runs the adaptive pipeline end to
+2. **`/audit ./target`**: the orchestrator runs the adaptive pipeline end to
    end, fanning out to the per-phase specialist subagents and reading each
-   artifact before it decides the next step. Or run a **single phase** first
+   artifact before it decides the next step. Or run a single phase first
    (`/scope ./target`) to get oriented.
 3. Read the artifacts under `audit-output/` (below), or let the subagents
    summarize them back to you.
@@ -197,8 +197,8 @@ audit-core tools               # what would have upgraded the run
 
 ## Where output goes
 
-Everything is written under **`audit-output/`**, one subdirectory per phase. It
-lands **in the target repo by default**, not in the current directory:
+Everything is written under `audit-output/`, one subdirectory per phase. It
+lands in the target repo by default, not in the current directory:
 
 ```
 audit-output/
@@ -225,10 +225,10 @@ full artifact map, covering who produces and consumes what, is in
 ## Common gotchas
 
 1. **`PYTHONPATH` / editable install.** The MCP server must be able to import
-   `audit_core`. Use `pip install -e .`, or put `src/` on `PYTHONPATH` — the
+   `audit_core`. Use `pip install -e .`, or put `src/` on `PYTHONPATH`. The
    shipped `.mcp.json` sets `PYTHONPATH=src`. Without one of these,
    `python -m audit_core.mcp_server` will not find the package.
-2. **Output directory default.** It is `audit-output/` **in the target repo**,
+2. **Output directory default.** It is `audit-output/` in the target repo,
    not your cwd. Pass `--output-dir` (MCP) or the target path (CLI) to move it.
 3. **External MCP auth.** Data-source servers such as Etherscan and GitHub need
    their API keys in the environment (`.env`), and without them they do not
@@ -247,9 +247,9 @@ full artifact map, covering who produces and consumes what, is in
 
 ## See also
 
-- [external-tools.md](external-tools.md) — the wrapped binaries + external MCP data sources
-- [tool-surface.md](tool-surface.md) — the CLI + MCP surfaces, phase gating, terse returns
-- [phases.md](phases.md) — the 11 phases, their tools, and the artifact flow
-- [claude-code.md](claude-code.md) — the slash commands and specialist subagents
-- [ecosystem-packs.md](ecosystem-packs.md) — non-EVM targets (`/pack-audit`)
-- [architecture.md](architecture.md) — the engine + pack model and reasoning-layer boundary
+- [external-tools.md](external-tools.md), the wrapped binaries + external MCP data sources
+- [tool-surface.md](tool-surface.md), the CLI + MCP surfaces, phase gating, terse returns
+- [phases.md](phases.md), the 11 phases, their tools, and the artifact flow
+- [claude-code.md](claude-code.md), the slash commands and specialist subagents
+- [ecosystem-packs.md](ecosystem-packs.md), non-EVM targets (`/pack-audit`)
+- [architecture.md](architecture.md), the engine + pack model and reasoning-layer boundary

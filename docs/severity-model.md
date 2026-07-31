@@ -1,7 +1,7 @@
 # Severity model
 
 Phase 7 calibrates each confirmed finding to a defensible, consistent severity:
-**impact × likelihood**, not gut feel. The machinery lives in
+impact × likelihood, not gut feel. The machinery lives in
 `src/audit_core/phases/p7_severity_triage/`. This page is the rubric it applies
 and the code that enforces it. The framework computes the mechanical suggestion,
 and the auditor owns the accountable grade.
@@ -13,11 +13,11 @@ feed `triaged-findings.json`, which is the input to reporting.
 
 | Sub-phase | Tool | Module | Writes |
 |---|---|---|---|
-| 7A — automated prep | `severity_prep` | `automated_severity_prep.py` | `severity-prep.json` |
-| 7B — semi-automated calibration | `severity_calibration` | `semi_automated_calibration.py` | `severity-calibration.json` |
-| 7C — manual judgment | `severity_triage` | `manual_severity_judgment.py` | `triaged-findings.json` |
+| 7A: automated prep | `severity_prep` | `automated_severity_prep.py` | `severity-prep.json` |
+| 7B: semi-automated calibration | `severity_calibration` | `semi_automated_calibration.py` | `severity-calibration.json` |
+| 7C: manual judgment | `severity_triage` | `manual_severity_judgment.py` | `triaged-findings.json` |
 
-Two **posture-B** tools let a connected agent — you — propose the accountable
+Two posture-B tools let a connected agent (you) propose the accountable
 grade without the framework ever calling an LLM API:
 
 | Tool | Module | What it does |
@@ -33,7 +33,7 @@ orchestrates the whole pass. See [Tools & subagent](#tools--subagent).
 What a successful exploit costs: funds at risk and whose, protocol solvency,
 governance capture, griefing or DoS, or data and soundness. Use the value-flow
 map from fingerprinting to size it concretely. 7A.1 maps a finding's
-**classification** to an impact category and a *typical* severity, which is the
+classification to an impact category and a *typical* severity, which is the
 seed the rest of the pass refines:
 
 | Classification | Impact category | Typical severity |
@@ -59,7 +59,7 @@ because it caps severity downstream, and single-user caps Critical at High.
 
 ## Likelihood
 
-Preconditions, attacker capital, whether the attack is **net-profitable**,
+Preconditions, attacker capital, whether the attack is net-profitable,
 repeatability, and whether a working PoC exists. These are the signals 7A and 7B
 read:
 
@@ -68,8 +68,8 @@ read:
 | **Access level** | actor / trust-level / precondition text → `privileged` \| `permissionless` \| `conditional` | Privileged or conditional lowers likelihood; permissionless raises it |
 | **Economics** | Phase 6 `economics` block (`profitable`, `capitalRequired`, notes) | An explicit "not profitable" verdict genuinely lowers severity; an *absent* economics block does not |
 | **PoC / reproduction** | intrinsic PoC, or a p5 `test-results.json` violation tagged with the finding id | A reproduced exploit is realistic on objective evidence, not prose |
-| **Condition realism** (7B.3) | condition / precondition / assumption text | `likely` \| `unlikely` \| `edge-case` — edge-case conditions push severity down |
-| **Threat-model context** | p2 `threat-model.json` — crosses a high-risk trust boundary / violates an unenforced assumption | Calibrates severity to the unenforced boundary/assumption (`threat_context.py`) |
+| **Condition realism** (7B.3) | condition / precondition / assumption text | `likely` \| `unlikely` \| `edge-case`: edge-case conditions push severity down |
+| **Threat-model context** | p2 `threat-model.json`: crosses a high-risk trust boundary / violates an unenforced assumption | Calibrates severity to the unenforced boundary/assumption (`threat_context.py`) |
 
 > The economics rule is load-bearing and easy to get wrong: weight the Phase-6
 > verdict only when p6 actually assessed the finding. A bare `{"profitable":
@@ -92,7 +92,7 @@ same numbers:
 
 **Impact × likelihood → grade.** The default path seeds from the impact table's
 typical severity, then applies likelihood as a set of *caps*, listed below. One
-platform, **Cantina**, instead grades off an explicit Likelihood × Impact matrix.
+platform, Cantina, instead grades off an explicit Likelihood × Impact matrix.
 That is the closest thing in the codebase to a classic severity grid:
 
 | Impact ↓ / Likelihood → | High | Medium | Low |
@@ -101,8 +101,8 @@ That is the closest thing in the codebase to a classic severity grid:
 | **Medium** | High | Medium | Low |
 | **Low** | Medium | Low | Informational |
 
-Cantina's Impact axis seeds from `typicalSeverity` — Critical and High to high,
-Medium to medium, else low — demoted one band for a single-user, bounded-loss
+Cantina's Impact axis seeds from `typicalSeverity` (Critical and High to high,
+Medium to medium, else low), demoted one band for a single-user, bounded-loss
 scope. Its Likelihood axis reads privileged to low, conditional to medium, and
 permissionless to high, demoted to medium on low confidence.
 
@@ -128,21 +128,21 @@ permissionless to high, demoted to medium on low confidence.
   - straight to Critical when a conditional/privileged issue combines with
     permissionless fund loss;
   - no escalation for a lone finding or an all-Low chain.
-  7C resolves each chain to **one** escalated representative, so a two-Medium
+  7C resolves each chain to one escalated representative, so a two-Medium
   chain surfaces as a single High rather than two (#1185).
-- **Guardrail warnings** (7B.5, `calibrationWarnings` — flags, not auto-downgrades):
-  privileged actor + Critical/High; `rounding` + High (quantify — may be
+- **Guardrail warnings** (7B.5, `calibrationWarnings`, meaning flags not auto-downgrades):
+  privileged actor + Critical/High; `rounding` + High (quantify, may be
   sub-dust); DoS + Critical (check recovery / attacker cost); reentrancy + High
   with no quantified extraction; low confidence + Critical/High; no platform
   calibration; edge-case conditions + Critical/High; design issue + Critical/High;
   and a threat-model boundary/assumption crossing.
-- **Edge-case re-grade** (7C.5): a `design-issue` that is documented **and** warns
+- **Edge-case re-grade** (7C.5): a `design-issue` that is documented and warns
   users becomes `documented-design`; edge-case conditions and warnings are
   attached to the finding for the auditor.
 
 ## Confidence vs severity
 
-Confidence is a **separate axis** from severity. It measures how sure we are
+Confidence is a separate axis from severity. It measures how sure we are
 that the finding is real, and `audit_core.confidence.compute_confidence` computes
 it (#1301). It propagates and compounds across three independent evidence phases,
 and it is a *prior* for severity rather than a substitute:
@@ -153,27 +153,27 @@ and it is a *prior* for severity rather than a substitute:
 | **validation** | 0.40 | p5 reproduced / `dynamicallyConfirmed` = 1.00; a real PoC (file/command) = 0.80; p5 ran but could not reproduce = 0.20; else *unobserved* |
 | **economic** | 0.20 | profitable = 0.90; assessed-and-unprofitable = 0.25; else *unobserved* |
 
-The sub-scores compose through a **weighted geometric mean**, a bounded product
+The sub-scores compose through a weighted geometric mean, a bounded product
 in which a weak phase drags the whole finding down, taken *over the phases
 actually observed*. A missing phase is dropped from the mean rather than scored
 as zero, so a finding is never punished because a phase did not run. Independent
-phases scoring ≥ 0.70 each add a **corroboration bonus** of +0.06 per strong
-phase beyond the first, capped at +0.18, so detector **and** fuzzer **and**
+phases scoring ≥ 0.70 each add a corroboration bonus of +0.06 per strong
+phase beyond the first, capped at +0.18, so detector and fuzzer and
 economics together beat any one alone.
 
-Bands cut the calibrated `[0,1]` value at **HIGH ≥ 0.66** and **MEDIUM ≥ 0.40**,
+Bands cut the calibrated `[0,1]` value at HIGH ≥ 0.66 and MEDIUM ≥ 0.40,
 and everything else is low. The `CalibratedConfidence` record exposes `value`,
-`band`, the three component scores, `overridden`, `flaggedForReview` — set when
+`band`, the three component scores, `overridden`, `flaggedForReview` (set when
 the band is low, so the report routes the finding to review rather than shipping
-it — and a human-readable `rationale`. An **auditor override** wins outright. It
+it), and a human-readable `rationale`. An auditor override wins outright. It
 is a float in `[0,1]`, or a band string where `high`=0.85, `medium`=0.50 and
 `low`=0.25, read from `confidenceOverride` or `auditorConfidence`.
 
 This model deliberately replaced three broken 7A signals: `bool(poc)` was always
 True (#1179), `impactQuantified` fired on any digit (#1190), and test results
 were ignored (#1263). Every consumer prefers the calibrated `band`, and falls
-back to the coarse 7A.3 signal-count auto-score — high at ≥ 3 signals, medium at
-2, low at ≤ 1 — only when the calibrated value is absent.
+back to the coarse 7A.3 signal-count auto-score (high at ≥ 3 signals, medium at
+2, low at ≤ 1) only when the calibrated value is absent.
 
 **One precedence rule, one helper.** 7A.4, 7B.5 and 7C all resolve confidence
 through `resolve_confidence(prep_finding)`. 7A.4 is the site that actually applies
@@ -203,7 +203,7 @@ emits `Low`, and Sherlock emits `invalid`. (#2221)
 and `invalid` (Sherlock) sit *below* Informational..Critical, so the chain math
 gives them no rank at all: they never count toward the "≥ 2 Medium+" escalation
 rule, a chain of only such findings does not escalate, and the no-escalation path
-*holds* the platform's label rather than re-deriving one from a rank — otherwise
+*holds* the platform's label rather than re-deriving one from a rank. Otherwise,
 two findings the rubric graded below the payout bar surfaced as a reported High.
 The same rule makes an absent `chainedSeverity` "no escalation target" instead of
 a Medium, which previously blanked a finding's grade outright. (#2213, #2217)
@@ -212,12 +212,12 @@ a Medium, which previously blanked a finding's grade outright. (#2213, #2217)
 |---|---|---|
 | **Code4rena** (`c4`) | High / Medium / QA | No Critical tier (top is High); no Low tier (sub-Medium → QA); non-direct-loss single-user High → Medium |
 | **CodeHawks** | High / Medium / QA | Mirrors Code4rena (own rubric entry) |
-| **Cantina** | full scale | Likelihood × Impact grid (7.3.4) — bypasses the generic caps and grades straight off the [matrix](#the-ladder), read from `json/severity_rubrics.json` (#2074, wired in #2221) |
-| **Sherlock** | High / Medium / invalid | No Low bucket — sub-Medium is invalid (non-payable); conditional-precondition caps at Medium; low-confidence Medium → invalid; enforces a **loss floor** (below) |
-| **Immunefi** | full scale (impact-first) | Runnable PoC required for Critical/High (no PoC caps at Medium); scaled by funds-at-risk → **payout band** (below) |
+| **Cantina** | full scale | Likelihood × Impact grid (7.3.4): bypasses the generic caps and grades straight off the [matrix](#the-ladder), read from `json/severity_rubrics.json` (#2074, wired in #2221) |
+| **Sherlock** | High / Medium / invalid | No Low bucket: sub-Medium is invalid (non-payable); conditional-precondition caps at Medium; low-confidence Medium → invalid; enforces a loss floor (below) |
+| **Immunefi** | full scale (impact-first) | Runnable PoC required for Critical/High (no PoC caps at Medium); scaled by funds-at-risk → payout band (below) |
 | **Private** | full scale | Map to client rubric; no severity change; informational notes expected |
 
-7C then **applies** the destination label with `_PLATFORM_LABEL_MAP` so the
+7C then applies the destination label with `_PLATFORM_LABEL_MAP` so the
 reported `severity` is the platform's own label (internal grade preserved in
 `platformNotes` for traceability): Code4rena/CodeHawks map `critical→high`,
 `low`/`informational→qa`; Sherlock maps `critical→high`, `low`/`informational→invalid`.
@@ -228,14 +228,14 @@ no override is applied.
 
 Immunefi is impact-first for *severity* but the *payout* scales with funds at
 risk, floored/capped by the program's TVL tier. This annotates the expected
-bounty band and **never changes the severity value**. Defaults (overridable via
+bounty band and never changes the severity value. Defaults (overridable via
 `params["immunefi"]`):
 
-| Severity | % of funds-at-risk | Published band (floor–cap) |
+| Severity | % of funds-at-risk | Published band (floor to cap) |
 |---|---|---|
-| Critical | 10% | $50K – $10M+ |
-| High | 5% | $10K – $50K |
-| Medium | 2% | $1K – $10K |
+| Critical | 10% | $50K to $10M+ |
+| High | 5% | $10K to $50K |
+| Medium | 2% | $1K to $10K |
 | Low | 0% | up to $1K |
 
 The cap is scaled by a TVL tier (`<$1M` → ×0.02, `$1M–$100M` → ×0.20, `>$100M` →
@@ -245,7 +245,7 @@ and emits no band.
 ### Sherlock strict-Medium loss floor (7C, doc 7.3.3)
 
 Sherlock invalidates a correct finding whose loss is too small. A finding must
-clear **both** a relative and an absolute floor to grade Medium; High requires
+clear both a relative and an absolute floor to grade Medium; High requires
 the higher floor (defaults, overridable via `params["sherlock"]`):
 
 | Grade | Relative floor (% of affected funds / TVL) | Absolute floor |
@@ -254,8 +254,8 @@ the higher floor (defaults, overridable via `params["sherlock"]`):
 | High | ≥ 1% | ≥ $10 |
 
 A Medium/High that fails the Medium floor → `invalid`; a High that clears Medium
-but fails the High floor → `medium`. The floor is applied **only when the loss
-magnitude is known** — an unknown magnitude is left untouched, not invalidated
+but fails the High floor → `medium`. The floor is applied only when the loss
+magnitude is known. An unknown magnitude is left untouched, not invalidated
 (#1189).
 
 ## Duplicate likelihood
@@ -272,7 +272,7 @@ triaged-findings.json | report.json> [--engagement <label>]`, or the MCP
 `severity_prep` tool's `prior_findings` / `engagement` parameters (which also
 resolve `<output-dir>/prior/triaged-findings.json` by convention and degrade to
 none when absent). Without an input, `matchSource == "prior-engagement"` and
-`priorEngagementRef` stay unreachable — which is what they were before #2222,
+`priorEngagementRef` stay unreachable, which is what they were before #2222,
 while this page described the feature as live.
 
 ## Tools & subagent
@@ -285,6 +285,6 @@ economic/PoC evidence from earlier phases, and fans out to the
 and prepare dispute material for trusted-admin / out-of-scope claims before
 grading.
 
-**Output** — per finding: severity, confidence, the impact/likelihood reasoning
+**Output.** Per finding: severity, confidence, the impact/likelihood reasoning
 in a sentence or two, and the single biggest factor that would move it up or down
 → `triaged-findings.json`.
