@@ -107,8 +107,12 @@ def test_p3_phase_page_orchestration_table_covers_the_whole_gate() -> None:
     text = _P3_DOC.read_text(encoding="utf-8")
     orchestration = {n for n, g in mcp_server._GROUP_MAP.items() if g == "p3"}
 
-    stated = re.search(r"keeps the \*\*orchestration\*\* group visible \((\d+) tools; "
-                       r"(\d+) counting", text)
+    # The separator between the two counts is prose, not contract: the page has
+    # said "(14 tools; 27 counting …)" and "— 14 tools, or 27 counting …". Both
+    # state the same two numbers, and those numbers are what this guard checks,
+    # so the pattern accepts either rather than pinning the punctuation.
+    stated = re.search(r"keeps the \*\*orchestration\*\* group visible [(\u2014-]\s*"
+                       r"(\d+) tools[;,] (?:or )?(\d+) counting", text)
     assert stated, "the p3 page lost its orchestration/gate tool-count claim"
     assert int(stated.group(1)) == len(orchestration)
     assert int(stated.group(2)) == len(_p3_gate())
