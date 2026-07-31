@@ -1249,6 +1249,18 @@ async def storage_layout_viz(
     fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
     viz = _upstream(o, "p1_fingerprinting", "visualizations.json")
     result = run_storage_layout_viz(r, scope, env, fp, viz, output_dir=p1, skip_tools=skip_tools)
+    # Capture the audited commit's layout as the UPGRADE BASELINE. This module is
+    # documented as "storage layout extraction and upgrade baseline" and never
+    # wrote the second half, so `storage_layout_diff` had nothing to compare
+    # against and was permanently N/A — taking the one mechanical upgrade-safety
+    # check p9 can make with it. (#3312)
+    from audit_core.phases.p1_fingerprinting.storage_layout_viz import (
+        capture_layout_baseline,
+    )
+
+    capture_layout_baseline(
+        r, scope, fp, output_dir=p1, skip_tools=skip_tools,
+    )
     return await _write_and_return(p1 / "visualizations.json", result.to_dict(), ctx)
 
 
@@ -2429,7 +2441,11 @@ async def triage_output(
     _r, o = _resolve(repo, output_dir)
     p3 = o / "p3_automated_triage"
     result = run_triage_output(
-        _upstream(o, "p3_automated_triage", "triage.json"), output_dir=p3)
+        _upstream(o, "p3_automated_triage", "triage.json"),
+        # The declarative ruleset's verdicts drive the queue instead of sitting
+        # beside it as a parallel opinion. (#3315)
+        correlation=_upstream(o, "p3_automated_triage", "correlation.json"),
+        output_dir=p3)
     return await _write_and_return(p3 / "triage.json", result.to_dict(), ctx)
 
 
@@ -2831,7 +2847,11 @@ async def triage_workflow(
     triage_dict = triage_result.to_dict()
 
     # 3.2.4 — Triage output (validate, stats, summary report)
-    triage_result = run_triage_output(triage_dict, output_dir=p3)
+    triage_result = run_triage_output(
+        triage_dict,
+        correlation=_upstream(o, "p3_automated_triage", "correlation.json"),
+        output_dir=p3,
+    )
 
     return await _write_and_return(p3 / "triage.json", triage_result.to_dict(), ctx)
 
@@ -3129,7 +3149,10 @@ async def lifecycle_review(
     r, o = _resolve(repo, output_dir)
     p4 = o / "p4_manual_review"
     atk = _upstream(o, "p1_fingerprinting", "attack-surface.json")
-    result = run_lifecycle_review(atk or None)
+    # Non-enum lifecycles never reach attack-surface.lifecycle, so without this
+    # the lane reports "nothing to review" on a contract that has one. (#3309)
+    sm = _upstream(o, "p2_threat_modeling", "state-machine-analysis.json")
+    result = run_lifecycle_review(atk or None, sm or None)
     return await _write_and_return(p4 / "lifecycle-review.json", result, ctx)
 
 
@@ -3195,6 +3218,19 @@ async def lane_briefing(
         value_flow=_upstream(o, "p1_fingerprinting", "value-flow.json") or None,
         policies=_upstream(o, "p2_threat_modeling", "expected-policies.json") or None,
         recon=_upstream(o, "p1_fingerprinting", "recon.json") or None,
+        # Five producers that computed the right thing and were read by nothing;
+        # the briefing is where each becomes a lane lead. (#3316-#3319, #3324)
+        surface_sweep=_upstream(o, "p4_manual_review", "surface-sweep.json") or None,
+        async_composition=_upstream(
+            o, "p4_manual_review", "async-composition.json",
+        ) or None,
+        known_exploits=_upstream(
+            o, "p1_fingerprinting", "known-exploit-matches.json",
+        ) or None,
+        adversary=_upstream(
+            o, "p2_threat_modeling", "adversary-hypotheses.json",
+        ) or None,
+        taint=_upstream(o, "p3_automated_triage", "taint.json") or None,
         output_dir=p4,
     )
     return await _write_and_return(p4 / "lane-briefing.json", result, ctx)
@@ -3532,6 +3568,22 @@ async def gen_invariants(
         r, gather_sources(r), inv, target, derivation=derivation or None,
         findings=findings or None)
 
+    # Compile the p2 scenarios into SEED SEQUENCES for the campaign. The
+    # fuzzer otherwise explores blind — no notion of the attack shapes p2
+    # just enumerated — and the Critical on the reference run sits at the
+    # end of a three-call sequence a scenario describes exactly. (#3320)
+    from audit_core.phases.p5_dynamic_analysis.scenario_seeds import (
+        run_scenario_seeds,
+    )
+
+    run_scenario_seeds(
+        r,
+        harnesses=_upstream(o, "p2_threat_modeling", "scenario-harnesses.json"),
+        driven_functions=list(manifest.get("functions") or []),
+        target_contract=str(manifest.get("contract") or ""),
+        import_path=str(manifest.get("importPath") or ""),
+        output_dir=p5,
+    )
     tw_path = p5 / "test-workspace.json"
     existing_tw = _upstream(o, "p5_dynamic_analysis", "test-workspace.json")
     tw = fold_into_test_workspace(existing_tw or None, manifest)
@@ -3740,10 +3792,21 @@ async def invariant_discharge(
         run_invariant_discharge,
     )
 
-    _, o = _resolve(repo, output_dir)
+    r, o = _resolve(repo, output_dir)
     p5 = o / "p5_dynamic_analysis"
     derivation = _upstream(o, "p5_dynamic_analysis", "invariant-derivation.json")
-    result = run_invariant_discharge(derivation or None)
+    # A second candidate source: the structural families, keyed on what the
+    # contract is MADE OF rather than which protocol it resembles. The
+    # shape-keyed derivation leaves 79% of real targets with zero candidates, so
+    # z3 sat idle on four out of five audits while reporting "available, ran".
+    # (#3310)
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+
+    _srcs = gather_sources(r)
+    _primary = max(
+        (t for _p, t in _srcs), key=len, default="",
+    ) if _srcs else ""
+    result = run_invariant_discharge(derivation or None, _primary)
     return await _write_and_return(
         p5 / "invariant-discharge.json", result.to_dict(), ctx)
 
@@ -5057,6 +5120,11 @@ async def report_prep(
     result = run_automated_report_prep(
         r, triaged, scope, fp, tm, tr, vf, output_dir=p8, manual_findings=mf or None,
         report_date=stamped,
+        # The p0 engagement gates, carried into the report rather than left
+        # advisory in p0. (#3322)
+        signoff=_upstream(o, "p0_scoping", "scope-signoff.json"),
+        intake=_upstream(o, "p0_scoping", "intake.json"),
+        engagement_terms=_upstream(o, "p0_scoping", "engagement-terms.json"),
     )
     return await _write_and_return(p8 / "report-prep.json", result.to_dict(), ctx)
 
@@ -5293,6 +5361,22 @@ async def remediation_check(
     )
     # merge over any existing file so re-running 9A preserves 9B/9C fields (#1219)
     merged_rem = merge_remediation(existing_rem or None, result.to_dict())
+    # Upgrade safety, mechanically: diff the fix branch's storage layout against
+    # the baseline p1 captured at the audited commit. A storage collision
+    # introduced by a remediation is invisible in the source diff and
+    # catastrophic on deploy, and this is the only check for it that does not
+    # require reading the diff by hand. An immutable target reports
+    # notApplicable; an absent baseline reports skipped — never an empty diff
+    # that reads as "layout unchanged". (#3312)
+    from audit_core.phases.p1_fingerprinting.storage_layout_viz import (
+        diff_against_baseline,
+    )
+
+    merged_rem["storageLayoutDiff"] = diff_against_baseline(
+        r,
+        _upstream(o, "p1_fingerprinting", "storage-layout-baseline.json"),
+        skip_tools=skip_tools,
+    )
     if dep_info_note:
         # "unreadable" must not read as "not supplied". (#2231, #1279)
         notes = str(merged_rem.get("notes") or "").strip()
@@ -5784,6 +5868,22 @@ def _get_resource_root() -> Path:
     return _resource_root or Path(DEFAULT_OUTPUT_DIR)
 
 
+#: Per-artifact read counter. `#3307`'s empirical half: 24 of 25 terminal
+#: artifacts were written, exposed as `audit://`, and consumed by nothing — but
+#: several *were* opened by an agent during a real audit, so "unconsumed by code"
+#: and "never opened" are different claims and only one of them was measurable.
+#: Every resource read routes through `read_artifact`, so counting here yields
+#: per-artifact "was this ever opened, by code or agent, in a real run" data.
+#: It complements #3305's per-tool attribution: that says which tool found a
+#: bug, this says which artifact anyone actually looked at.
+_ARTIFACT_READS: dict[str, int] = {}
+
+
+def artifact_read_log() -> dict[str, int]:
+    """How many times each artifact was read this session, by name. (#3307)"""
+    return dict(sorted(_ARTIFACT_READS.items()))
+
+
 @mcp.resource("audit://{artifact}")
 def read_artifact(artifact: str) -> str:
     """Read an audit artifact JSON file by name (e.g. 'fingerprint.json').
@@ -5798,6 +5898,7 @@ def read_artifact(artifact: str) -> str:
     `.mcp.json` — and 404'd for every target outside it. Fall back to the output
     root the session is actually writing under before giving up. (#2378)
     """
+    _ARTIFACT_READS[artifact] = _ARTIFACT_READS.get(artifact, 0) + 1
     written = _ARTIFACT_PATHS.get(artifact)
     if written is not None and written.exists():
         return written.read_text()

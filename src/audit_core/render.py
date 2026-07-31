@@ -3889,6 +3889,14 @@ def _render_lane_briefing(d: dict) -> str:
               (p.get("statement") or "")[:80]] for p in intent],
         ))
 
+    by_source = summary.get("leadsBySource") or {}
+    if by_source:
+        parts.append(_h3("Leads by source"))
+        parts.append(_table(
+            ["Source", "Leads"],
+            [[k, str(v)] for k, v in sorted(by_source.items())],
+        ))
+
     for entry in _as_list(d.get("laneBriefings")):
         parts.append(_h2(f"Lane: {entry.get('lane', '')}"))
         for lead in _as_list(entry.get("leads")):
@@ -3899,6 +3907,34 @@ def _render_lane_briefing(d: dict) -> str:
                     f"- `{ev.get('file', '')}:{ev.get('line', 0)}` "
                     f"**{ev.get('subject', '')}** — {ev.get('detail', '')}"
                 )
+
+    appendix = _as_list(d.get("priorArtAppendix"))
+    if appendix:
+        parts.append(_h2("Prior art — low confidence (appendix)"))
+        parts.append(
+            "Kept out of the lanes so it cannot crowd the briefing; not "
+            "discarded. Every bridge resembles Nomad if you squint."
+        )
+        parts.append(_table(
+            ["Exploit", "Protocol", "Bug class", "Confidence"],
+            [[m.get("exploit", ""), m.get("protocol", ""), m.get("bugClass", ""),
+              m.get("confidence", "")] for m in appendix],
+        ))
+
+    seeds = _as_list(d.get("profitabilitySeeds"))
+    if seeds:
+        parts.append(_h2("Profitability-ledger seeds"))
+        parts.append(
+            "Quantifiable deviation hypotheses handed to p6 so \"is this "
+            "actually profitable\" is answered by the ledger rather than left "
+            "as prose."
+        )
+        parts.append(_table(
+            ["Id", "Actor", "Strategy", "Est. profit"],
+            [[s.get("id", ""), s.get("actor", ""),
+              (s.get("strategy") or "")[:60], str(s.get("estProfit", ""))]
+             for s in seeds],
+        ))
     return "\n".join(parts)
 
 

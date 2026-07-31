@@ -3310,7 +3310,13 @@ def _cmd_triage_output(args: argparse.Namespace) -> None:
         args.triage, triage_dir / "triage.json", None, "triage.json",
     )
 
-    result = run_triage_output(triage, output_dir=triage_dir)
+    result = run_triage_output(
+        triage,
+        # The declarative ruleset's verdicts drive the queue instead of sitting
+        # beside it as a parallel opinion. (#3315)
+        correlation=_read_json_or_none(triage_dir / "correlation.json"),
+        output_dir=triage_dir,
+    )
 
     triage_path = triage_dir / "triage.json"
     triage_path.parent.mkdir(parents=True, exist_ok=True)
@@ -4005,7 +4011,18 @@ def _cmd_invariant_discharge(args: argparse.Namespace) -> None:
     derivation = _load_json(
         args.derivation, p5_dir / "invariant-derivation.json",
         None, "invariant-derivation.json")
-    result = run_invariant_discharge(derivation or None)
+    # A second candidate source: the structural families, keyed on what the
+    # contract is MADE OF rather than which protocol it resembles. The
+    # shape-keyed derivation leaves 79% of real targets with zero candidates, so
+    # z3 sat idle on four out of five audits while reporting "available, ran".
+    # (#3310)
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+
+    _srcs = gather_sources(repo)
+    _primary = max(
+        (t for _p, t in _srcs), key=len, default="",
+    ) if _srcs else ""
+    result = run_invariant_discharge(derivation or None, _primary)
     _emit(p5_dir / "invariant-discharge.json", result.to_dict(),
           markdown=getattr(args, "markdown", False))
 
@@ -4130,6 +4147,23 @@ def _cmd_gen_invariants(args: argparse.Namespace) -> None:
     manifest = generate_from_repo(
         repo, gather_sources(repo), invariants_data, args.target,
         derivation=derivation, findings=findings)
+
+    # Compile the p2 scenarios into SEED SEQUENCES for the campaign. The
+    # fuzzer otherwise explores blind — no notion of the attack shapes p2
+    # just enumerated — and the Critical on the reference run sits at the
+    # end of a three-call sequence a scenario describes exactly. (#3320)
+    from audit_core.phases.p5_dynamic_analysis.scenario_seeds import (
+        run_scenario_seeds,
+    )
+
+    run_scenario_seeds(
+        repo,
+        harnesses=_read_json_or_none(output_dir / "p2_threat_modeling" / "scenario-harnesses.json"),
+        driven_functions=list(manifest.get("functions") or []),
+        target_contract=str(manifest.get("contract") or ""),
+        import_path=str(manifest.get("importPath") or ""),
+        output_dir=p5_dir,
+    )
 
     tw_path = p5_dir / "test-workspace.json"
     existing_tw = None
@@ -5515,6 +5549,13 @@ def _cmd_report_prep(args: argparse.Namespace) -> None:
         test_results, validated_findings, output_dir=p8_dir,
         manual_findings=manual_findings or None,
         report_date=report_date,
+        # The p0 engagement gates, carried into the report rather than left
+        # advisory in p0. (#3322)
+        signoff=_read_json_or_none(output_dir / "p0_scoping" / "scope-signoff.json"),
+        intake=_read_json_or_none(output_dir / "p0_scoping" / "intake.json"),
+        engagement_terms=_read_json_or_none(
+            output_dir / "p0_scoping" / "engagement-terms.json",
+        ),
     )
 
     rp_path = p8_dir / "report-prep.json"
@@ -5886,7 +5927,10 @@ def _cmd_lifecycle_review(args: argparse.Namespace) -> None:
     atk = _load_json(
         args.attack_surface, p1 / "attack-surface.json", None, "attack-surface.json",
     )
-    result = run_lifecycle_review(atk or None)
+    sm = _read_json_or_none(
+        output_dir / "p2_threat_modeling" / "state-machine-analysis.json",
+    )
+    result = run_lifecycle_review(atk or None, sm)
     out_path = p4 / "lifecycle-review.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
     _emit(out_path, result, markdown=getattr(args, "markdown", False))
@@ -5941,6 +5985,15 @@ def _cmd_lane_briefing(args: argparse.Namespace) -> None:
             None, p2 / "expected-policies.json", None, "expected-policies.json",
         ) or None,
         recon=_load_json(None, p1 / "recon.json", None, "recon.json") or None,
+        # Five producers that computed the right thing and were read by nothing;
+        # the briefing is where each becomes a lane lead. (#3316-#3319, #3324)
+        surface_sweep=_read_json_or_none(p4 / "surface-sweep.json"),
+        async_composition=_read_json_or_none(p4 / "async-composition.json"),
+        known_exploits=_read_json_or_none(p1 / "known-exploit-matches.json"),
+        adversary=_read_json_or_none(p2 / "adversary-hypotheses.json"),
+        taint=_read_json_or_none(
+            output_dir / "p3_automated_triage" / "taint.json",
+        ),
         output_dir=p4,
     )
     _emit(p4 / "lane-briefing.json", result, markdown=getattr(args, "markdown", False))

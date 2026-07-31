@@ -2185,7 +2185,16 @@ def _unique(items: list[str]) -> list[str]:
 
 def _build_value_custody(
     results: list[_FileScanResult],
+    sources: list[tuple[str, str]] | None = None,
 ) -> ValueCustody:
+    """Custody as prose *and* as structure.
+
+    ``sources`` are the ``(rel, text)`` pairs the scan already read; with them the
+    ledgers are extracted with their key paths and credit/debit sites (#3323).
+    Without them only the display strings are emitted, so an older caller keeps
+    working — but the structure is then absent rather than empty, which the
+    ``custodyNote`` says out loud.
+    """
     direct: list[str] = []
     external: list[str] = []
     accounting_only: list[str] = []
@@ -2210,10 +2219,25 @@ def _build_value_custody(
             vars_str = ", ".join(r.accounting_vars)
             accounting_only.append(f"{r.path}: {vars_str}")
 
+    structure: dict = {}
+    if sources is not None:
+        from audit_core.phases.p1_fingerprinting.custody_structure import (
+            extract_custody,
+        )
+
+        structure = extract_custody(sources)
     return ValueCustody(
         direct=_unique(direct),
         external=_unique(external),
         accountingOnly=_unique(accounting_only),
+        ledgers=structure.get("ledgers", []),
+        custodiedAssets=structure.get("custodiedAssets", []),
+        custodyNote=(
+            (structure.get("summary") or {}).get("note", "")
+            if structure else
+            "structured custody not extracted (no sources supplied) — absent, "
+            "not empty"
+        ),
     )
 
 
@@ -2975,8 +2999,18 @@ def run_value_flow_scan(
     # Scan all files
     scan_results = [_scan_file(f, str(f.relative_to(repo))) for f in source_files]
 
+    # The same texts, kept so custody can be emitted as *structure* and not only
+    # as a display string — the ledger names, key paths and credit/debit sites a
+    # consumer actually needs. (#3323)
+    sources: list[tuple[str, str]] = []
+    for f in source_files:
+        try:
+            sources.append((str(f.relative_to(repo)), f.read_text(errors="replace")))
+        except OSError:
+            continue
+
     # Build output components
-    value_custody = _build_value_custody(scan_results)
+    value_custody = _build_value_custody(scan_results, sources)
     fee_extraction = _build_fee_extraction(scan_results)
     accounting_model = _detect_accounting_model(scan_results)
     token_surface = _build_token_surface(scan_results, fingerprint)

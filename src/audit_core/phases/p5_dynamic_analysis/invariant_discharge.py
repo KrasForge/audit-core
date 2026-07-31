@@ -153,6 +153,14 @@ def _parse_side(side: str, env: dict[str, Any]) -> Any:
 
 
 def _to_formula(expr: str, env: dict[str, Any]) -> Any | None:
+    # Strip balanced outer parens first. `_split_top` only sees a comparator at
+    # depth 0, so a fully-parenthesised expression — which is exactly what the
+    # SpecIR lowering emits, `(handler.heldTotal() >= handler.ledgerTotal())` —
+    # had no top-level operator and came back "unparsed". Every structural
+    # family would have arrived at the solver undecidable. (#3310)
+    expr = expr.strip()
+    while expr.startswith("(") and expr.endswith(")") and _balanced(expr[1:-1]):
+        expr = expr[1:-1].strip()
     split = _split_top(expr, _COMPARATORS)
     if split is None:
         return None
@@ -245,14 +253,34 @@ def _has_subtraction(expression: str) -> bool:
     return False
 
 
-def run_invariant_discharge(invariant_derivation: dict | None) -> InvariantDischarge:
+def run_invariant_discharge(
+    invariant_derivation: dict | None,
+    source_text: str = "",
+) -> InvariantDischarge:
     """Statically discharge the machine-checkable derived invariants (#2014).
 
     *invariant_derivation* is an invariant-derivation.json payload (#1986). No-ops
     (status ``skipped``) when z3 is absent.
+
+    **A second candidate source: the structural families.** (#3310) The
+    derivation is keyed on protocol *shape* (``is_erc4626``, ``is_amm``,
+    ``is_lending``, …), so on any target outside those shapes it yields nothing
+    and discharge is vacuous by construction — measured across the 102 Web3Bugs
+    targets, 79% get zero candidates, so z3 sat idle on roughly four out of five
+    real audits with the artifact reporting ``candidatesConsidered: 0`` and the
+    solver reporting ``available, ran``.
+
+    ``source_text`` lets the structural families (:mod:`invariant_families`,
+    keyed on what the contract is *made of*) contribute candidates too: 212
+    machine-checkable invariants across the same corpus, 19% of targets with
+    zero. Discharge is arguably *more* valuable there — a family is generated
+    rather than hand-vetted, so "is this property vacuous?" is exactly the
+    question worth asking before it ships. The shape-keyed derivation stays a
+    supported input; this adds a source rather than replacing one.
     """
     cands = [c for c in (invariant_derivation or {}).get("candidateInvariants") or []
              if isinstance(c, dict)]
+    cands.extend(_family_candidates(source_text))
     checkable = [c for c in cands if c.get("machineCheckable") and c.get("expression")]
     if not HAS_Z3:
         return InvariantDischarge(
@@ -326,3 +354,29 @@ def run_invariant_discharge(invariant_derivation: dict | None) -> InvariantDisch
         unparsed=counts["unparsed"],
         notes=notes,
     )
+
+
+def _family_candidates(source_text: str) -> list[dict]:
+    """Structural-family invariants as discharge candidates. (#3310)
+
+    Each family already carries a SpecIR term lowered to a Foundry expression, so
+    this is a source change rather than new machinery. A family whose backend
+    lowering failed carries no expression and is skipped — it cannot be
+    discharged, and counting it would inflate ``candidatesConsidered`` with
+    something no solver ever saw.
+    """
+    if not source_text:
+        return []
+    from audit_core.phases.p5_dynamic_analysis.invariant_families import derive
+
+    _facts, families = derive(source_text)
+    return [
+        {
+            "id": fam.id,
+            "expression": fam.expression,
+            "machineCheckable": True,
+            "source": "invariant_families",
+            "description": fam.description,
+        }
+        for fam in families if fam.expression
+    ]

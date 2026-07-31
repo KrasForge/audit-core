@@ -1087,9 +1087,26 @@ class ReturnValueAssumption:
 
 @dataclass
 class ValueCustody:
+    """Where the contract holds value.
+
+    ``direct`` / ``external`` / ``accountingOnly`` are display strings for a human
+    reader ("contracts/TransactionManager.sol (bridge custody: relayer)") and are
+    kept unchanged. They are not actionable: they name a file and a guessed role,
+    never the ledger, its key path, or which token.
+
+    ``ledgers`` and ``custodiedAssets`` are that same custody as **structure** —
+    each ledger with its declared type, key path, file:line and the functions
+    that credit and debit it. Added, not substituted: the prose stays for the
+    reader, the structure is what a solvency property, a lane briefing and the
+    economic model can actually consume. (#3323)
+    """
+
     direct: list[str] = field(default_factory=list)
     external: list[str] = field(default_factory=list)
     accountingOnly: list[str] = field(default_factory=list)
+    ledgers: list[dict] = field(default_factory=list)
+    custodiedAssets: list[dict] = field(default_factory=list)
+    custodyNote: str = ""
 
 
 @dataclass
@@ -1490,6 +1507,18 @@ class ErcComplianceMatrix(_Artefact):
     passCount: int = 0
     failCount: int = 0
     warningCount: int = 0
+    #: ``checked`` | ``no-standard-surface`` | ``disagreement`` | ``nothing-scanned``.
+    #: Two producers disagreeing about whether the target implements a standard
+    #: is a signal, not a footnote — it used to be recorded in ``notes`` prose
+    #: and explicitly declined ("not checked here"), which serialises identically
+    #: to a genuine "implements no standards". (#3308)
+    coverage: str = "checked"
+    #: Standards the fingerprint reports that this scan could not localise to any
+    #: scanned file. A non-empty list with ``coverage: "disagreement"`` means the
+    #: two producers do not agree and neither has been believed.
+    fingerprintDisagreement: list[str] = field(default_factory=list)
+    #: Files dropped, and why — so an exclusion is a recorded decision.
+    excludedFiles: dict = field(default_factory=dict)
     notes: str = ""
 
 
@@ -4222,6 +4251,11 @@ class ReportPrep(_Artefact):
     preFilled: list[PreFilledFinding] = field(default_factory=list)
     platformTemplate: str = ""
     submissionPreSort: list[str] = field(default_factory=list)
+    #: The p0 engagement gates, carried into the report rather than left in p0:
+    #: which scope this was produced against, whether it was signed, the intake
+    #: and RoE verdicts, and any finding falling outside the signed scope. The
+    #: verdict travels with the report; it never vetoes it. (#3322)
+    engagement: dict = field(default_factory=dict)
 
 
 # ── Phase 8B — Semi-Automated Report Validation ─────────────────────────
@@ -5696,6 +5730,14 @@ class StateMachineReport(_Artefact):
     diagrams: list[str] = field(default_factory=list)
     totalEnumsFound: int = 0
     totalTransitionsExtracted: int = 0
+    #: Lifecycles encoded WITHOUT a Solidity enum — a sentinel field, a mapping
+    #: commitment, a boolean flag pair. Extraction recognised only the enum
+    #: spelling, so a textbook prepared→fulfilled|cancelled machine reported
+    #: "0 machines" and the whole lifecycle bug class went unexamined. (#3309)
+    nonEnumLifecycles: list[dict] = field(default_factory=list)
+    #: The shapes actually searched, so "none detected" is readable against how
+    #: hard anyone looked.
+    shapesSearched: list[str] = field(default_factory=list)
     notes: str = ""
 
 

@@ -1115,7 +1115,14 @@ def test_fingerprint_standards_not_localised_are_reported(tmp_path):
     )
     assert "ERC-4626" not in result.detectedStandards
     assert "fingerprint reports ERC-4626" in result.notes
-    assert "not checked here" in result.notes
+    # #3308: the disagreement is a first-class verdict, not a footnote that
+    # declines to resolve it ("not checked here"). Two producers disagreeing is
+    # a signal, and `detectedStandards: 0` must not serialise the same way as a
+    # genuine "implements no standards".
+    assert result.coverage == "disagreement"
+    assert result.fingerprintDisagreement == ["ERC-4626"]
+    assert "not checked here" not in result.notes
+    assert "neither has been believed" in result.notes
     # a standard this scan *did* localise is not reported as a gap
     assert "fingerprint reports ERC-20" not in result.notes
 
