@@ -1472,6 +1472,10 @@ def write_harness(
         "demotedInvariants": demoted,
         "generatedFiles": [_HANDLER_REL, _SUITE_REL],
         "scaffoldPath": _SUITE_REL,
+        # The import path the suite was generated against. Emitted so a sibling
+        # generator (the scenario seed suite, #3320) targets the same contract
+        # by the same path instead of re-deriving it and risking a mismatch.
+        "importPath": import_path,
         # `degraded` rather than `generated` when nothing is checkable: the files
         # exist, but the campaign they describe cannot decide any property.
         "status": "degraded" if family_gap else "generated",

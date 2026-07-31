@@ -459,8 +459,12 @@ class TestTwoInstanceScaffoldRegressions:
         # the Σ-conservation property was recorded as a passing invariant-fuzz
         # run without ever being encoded. (#2278)
         code = self._source(tmp_path)
-        assert "two-instance conservation invariant not implemented" in code
-        assert "two-instance replay invariant not implemented" in code
+        # #3321 wires each invariant from the artifact that carries its answer, so
+        # the message now names WHICH input was missing rather than saying "not
+        # implemented". The guarantee under test is unchanged: an invariant that
+        # could not be bound must revert, never pass vacuously.
+        assert "two-instance conservation invariant not bound" in code
+        assert "two-instance replay invariant not bound" in code
         body = code.split("function invariant_conservationAcrossInstances")[1]
         assert "revert(" in body.split("}")[0] or "revert(" in body[:600]
 

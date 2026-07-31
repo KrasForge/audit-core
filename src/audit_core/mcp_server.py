@@ -3568,6 +3568,22 @@ async def gen_invariants(
         r, gather_sources(r), inv, target, derivation=derivation or None,
         findings=findings or None)
 
+    # Compile the p2 scenarios into SEED SEQUENCES for the campaign. The
+    # fuzzer otherwise explores blind — no notion of the attack shapes p2
+    # just enumerated — and the Critical on the reference run sits at the
+    # end of a three-call sequence a scenario describes exactly. (#3320)
+    from audit_core.phases.p5_dynamic_analysis.scenario_seeds import (
+        run_scenario_seeds,
+    )
+
+    run_scenario_seeds(
+        r,
+        harnesses=_upstream(o, "p2_threat_modeling", "scenario-harnesses.json"),
+        driven_functions=list(manifest.get("functions") or []),
+        target_contract=str(manifest.get("contract") or ""),
+        import_path=str(manifest.get("importPath") or ""),
+        output_dir=p5,
+    )
     tw_path = p5 / "test-workspace.json"
     existing_tw = _upstream(o, "p5_dynamic_analysis", "test-workspace.json")
     tw = fold_into_test_workspace(existing_tw or None, manifest)
