@@ -21,6 +21,7 @@ from audit_core.phases.p5_dynamic_analysis.automated_test_prep import (
     parse_cargo_test_output,
     parse_forge_test_json,
     parse_hardhat_coverage,
+    parse_hardhat_spec_output,
     parse_hardhat_test_json,
     parse_invcon_plus_output,
     parse_invsol_output,
@@ -30,6 +31,9 @@ from audit_core.phases.p5_dynamic_analysis.automated_test_prep import (
     run_existing_test_suite,
     run_invariant_discovery,
 )
+from audit_core.runner import FORK_ENV
+
+_ATP = "audit_core.phases.p5_dynamic_analysis.automated_test_prep"
 
 
 def _completed(stdout="", stderr="", rc=0):
@@ -395,6 +399,208 @@ class TestRunDifferentialScaffolds:
 
 
 # ── run_existing_test_suite ──────────────────────────────────────────────
+
+class TestUntrustedSuiteGate:
+    """#3332 — Phase 5 runs the target's own test suite, i.e. the target's own
+    code, which is exactly what Phase 1 gates before building. It never asked,
+    so advancing one phase bypassed that gate entirely."""
+
+    def test_suite_refused_when_the_host_cannot_isolate(self, tmp_path, monkeypatch):
+        (tmp_path / "foundry.toml").touch()
+        monkeypatch.delenv("AUDIT_CORE_ALLOW_UNTRUSTED_BUILD", raising=False)
+        with patch("audit_core.untrusted.sandbox_backend", return_value=""), \
+                patch(f"{_ATP}.which", return_value=True), \
+                patch(f"{_ATP}.run") as mock_run:
+            r = run_existing_test_suite(tmp_path, {})
+        mock_run.assert_not_called()
+        # Empty ≠ clean: 0 passed / 0 failed must carry why it is unknown.
+        assert r.totalTests == 0
+        assert "no sandbox backend" in (r.skippedReason or "")
+
+    def test_suite_runs_isolated_when_it_can(self, tmp_path, monkeypatch):
+        (tmp_path / "foundry.toml").touch()
+        monkeypatch.delenv("AUDIT_CORE_ALLOW_UNTRUSTED_BUILD", raising=False)
+        with patch("audit_core.untrusted.sandbox_backend", return_value="bwrap"), \
+                patch(f"{_ATP}.which", return_value=True), \
+                patch(f"{_ATP}.run", return_value=_completed(stdout="{}")) as mock_run:
+            run_existing_test_suite(tmp_path, {})
+        # The isolation has to be *requested*: run() leaves it to the
+        # AUDIT_CORE_SANDBOX policy otherwise, and that defaults to off.
+        assert mock_run.call_args.kwargs["sandbox"] is True
+
+
+class TestHardhatReporterFallback:
+    """#3333 — `--reporter` is not a `test` task param on Hardhat < ~2.11, so
+    the command dies with HH305 before running a test. The JSON parser then
+    sees nothing and #1123's rule stamps the run "compile-failed": a healthy
+    445-test suite reported as a codebase that does not compile."""
+
+    _HH305 = (
+        "Error HH305: Unrecognized param --reporter\n\n"
+        "For more info go to https://hardhat.org/HH305\n"
+    )
+    _SPEC = "\n  445 passing (25s)\n  1 failing\n  2 pending\n"
+
+    def test_hh305_retries_with_the_default_reporter(self, tmp_path, monkeypatch):
+        (tmp_path / "hardhat.config.js").touch()
+        monkeypatch.setattr("audit_core.untrusted.sandbox_backend", lambda: "bwrap")
+        calls: list[list[str]] = []
+
+        def fake(cmd, cwd, **kwargs):
+            calls.append(list(cmd))
+            if "--reporter" in cmd:
+                return _completed(stdout="", stderr=self._HH305, rc=1)
+            return _completed(stdout=self._SPEC, rc=1)
+
+        with patch(f"{_ATP}.which", return_value=True), \
+                patch(f"{_ATP}.run", side_effect=fake):
+            r = run_existing_test_suite(tmp_path, {})
+
+        assert ["npx", "hardhat", "test"] in calls
+        assert r.status != "compile-failed"
+        assert (r.passed, r.failed, r.skipped) == (445, 1, 2)
+        assert r.totalTests == 448
+
+    def test_a_modern_hardhat_keeps_the_json_reporter(self, tmp_path, monkeypatch):
+        # The fallback must not cost the richer JSON output (failure names, and
+        # a tally that does not depend on scraping mocha's epilogue).
+        (tmp_path / "hardhat.config.js").touch()
+        monkeypatch.setattr("audit_core.untrusted.sandbox_backend", lambda: "bwrap")
+        calls: list[list[str]] = []
+
+        def fake(cmd, cwd, **kwargs):
+            calls.append(list(cmd))
+            return _completed(stdout=HH_TEST_SAMPLE)
+
+        with patch(f"{_ATP}.which", return_value=True), \
+                patch(f"{_ATP}.run", side_effect=fake):
+            r = run_existing_test_suite(tmp_path, {})
+
+        test_calls = [c for c in calls if c[:3] == ["npx", "hardhat", "test"]]
+        assert len(test_calls) == 1          # no retry
+        assert "--reporter" in test_calls[0]
+        assert r.failedTests == ["Vault should not overflow"]
+
+
+class TestParseHardhatSpecOutput:
+    def test_full_epilogue(self):
+        r = parse_hardhat_spec_output("  445 passing (25s)\n  1 failing\n  2 pending\n")
+        assert (r.passed, r.failed, r.skipped, r.totalTests) == (445, 1, 2, 448)
+
+    def test_passing_only(self):
+        r = parse_hardhat_spec_output("\n  12 passing (1s)\n")
+        assert (r.passed, r.failed, r.totalTests) == (12, 0, 12)
+
+    def test_no_epilogue_is_zero_not_a_crash(self):
+        assert parse_hardhat_spec_output("nothing here").totalTests == 0
+        assert parse_hardhat_spec_output("").totalTests == 0
+
+
+class TestForkCredentialPassthrough:
+    """#3333 — `child_env` builds every child's environment by allowlist and
+    names "a fork harness its RPC URL" as the exemplar of a declared need, but
+    no caller ever declared one. Fork suites therefore ran with no endpoint,
+    aborted in `before all`, and were tallied as ordinary failures: a healthy
+    445/446 suite measured as 62/15."""
+
+    def _run_suite(self, tmp_path, monkeypatch, stdout="", rc=0, fork_env=None):
+        (tmp_path / "foundry.toml").touch()
+        monkeypatch.setattr("audit_core.untrusted.sandbox_backend", lambda: "bwrap")
+        # Start from a host with no fork endpoint, so the assertions are about
+        # what this run declares rather than what the CI machine happens to set.
+        for name in FORK_ENV:
+            monkeypatch.delenv(name, raising=False)
+        for name, value in (fork_env or {}).items():
+            monkeypatch.setenv(name, value)
+        captured: dict = {}
+
+        def fake(cmd, cwd, **kwargs):
+            captured.update(kwargs)
+            return _completed(stdout=stdout, rc=rc)
+
+        with patch(f"{_ATP}.which", return_value=True), \
+                patch(f"{_ATP}.run", side_effect=fake):
+            r = run_existing_test_suite(tmp_path, {})
+        return r, captured
+
+    def test_suite_declares_the_fork_endpoint(self, tmp_path, monkeypatch):
+        _, captured = self._run_suite(tmp_path, monkeypatch, stdout="{}")
+        assert "ALCHEMY_KEY" in captured["env_passthrough"]
+        assert "ETH_RPC_URL" in captured["env_passthrough"]
+
+    def test_exposed_credentials_are_recorded_by_name(self, tmp_path, monkeypatch):
+        # Handing a credential to the target's own test code is a real exposure,
+        # so the artifact records it rather than leaving it to be inferred.
+        r, _ = self._run_suite(
+            tmp_path, monkeypatch, stdout="{}",
+            fork_env={"ALCHEMY_KEY": "super-secret-value"},
+        )
+        assert r.credentialsExposed == ["ALCHEMY_KEY"]
+        # …by name only — never the value.
+        assert "super-secret-value" not in json.dumps(r.__dict__)
+
+
+class TestForkSetupFailureIsNotATestFailure:
+    """#3333 — a suite whose fork setup never reached a chain did not *fail*, it
+    never ran. Counting those aborts as failures hands 5B/5C a baseline that
+    understates the suite by an order of magnitude."""
+
+    _FORK_ABORT = json.dumps({
+        "stats": {"tests": 15, "passes": 0, "failures": 15, "pending": 0},
+        "failures": [{
+            "fullTitle": 'Manager - Clean "before all" hook for "Initial state"',
+            "err": {"message": "getaddrinfo ENOTFOUND eth-mainnet.alchemyapi.io"},
+        }],
+    })
+
+    def _suite(self, tmp_path, monkeypatch, stdout):
+        (tmp_path / "hardhat.config.js").touch()
+        monkeypatch.setattr("audit_core.untrusted.sandbox_backend", lambda: "bwrap")
+        for name in FORK_ENV:
+            monkeypatch.delenv(name, raising=False)
+        with patch(f"{_ATP}.which", return_value=True), \
+                patch(f"{_ATP}.run", return_value=_completed(stdout=stdout, rc=1)):
+            return run_existing_test_suite(tmp_path, {})
+
+    def test_fork_aborts_degrade_rather_than_read_as_failures(
+        self, tmp_path, monkeypatch
+    ):
+        r = self._suite(tmp_path, monkeypatch, self._FORK_ABORT)
+        assert r.status == "degraded"
+        assert "UNKNOWN, not failing" in r.skippedReason
+        # …and it says how to fix it, since no endpoint was available at all.
+        assert "ALCHEMY_KEY" in r.skippedReason
+
+    def test_a_real_assertion_failure_stays_a_failure(self, tmp_path, monkeypatch):
+        # The guard must be narrow: if it swallowed ordinary failures it would
+        # become a way to explain away real regressions.
+        real = json.dumps({
+            "stats": {"tests": 3, "passes": 2, "failures": 1, "pending": 0},
+            "failures": [{
+                "fullTitle": "Vault should not overflow",
+                "err": {"message": "expected 100 to equal 99"},
+            }],
+        })
+        r = self._suite(tmp_path, monkeypatch, real)
+        assert r.status == "ok"
+        assert r.failed == 1
+
+    def test_connection_error_outside_setup_stays_a_failure(
+        self, tmp_path, monkeypatch
+    ):
+        # A test that itself asserts on network behaviour can legitimately
+        # produce a connection error; only an abort in the suite's own setup
+        # hook means nothing executed.
+        in_test = json.dumps({
+            "stats": {"tests": 3, "passes": 2, "failures": 1, "pending": 0},
+            "failures": [{
+                "fullTitle": "Oracle handles ECONNREFUSED from the feed",
+                "err": {"message": "ECONNREFUSED"},
+            }],
+        })
+        r = self._suite(tmp_path, monkeypatch, in_test)
+        assert r.status == "ok"
+
 
 class TestRunExistingTestSuite:
     def test_skip_tools(self, tmp_path):

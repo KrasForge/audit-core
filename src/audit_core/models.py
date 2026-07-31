@@ -2750,10 +2750,18 @@ class ExistingSuiteResults:
     # indistinguishable from a genuinely passing empty suite (#2244);
     # "timeout" = the suite compiled and started but exceeded its budget, which
     # was previously mislabelled "compile-failed" (#2327).
+    # "degraded" = the suite ran but its tally is not a verdict — e.g. its fork
+    # setup never reached a chain, so tests aborted in `before all` and were
+    # counted as failures when their state is actually UNKNOWN (#3333).
     status: str = "ok"
     #: Why the suite did not produce a verdict, when ``status`` is not "ok".
     #: Empty for a real run. (#2244)
     skippedReason: str = ""
+    #: Credentials this run handed to the target's own test code (names only,
+    #: never values). Declaring a fork endpoint is a real exposure — the target's
+    #: suite can read it — so it is recorded rather than left to be inferred from
+    #: the code. (#3333)
+    credentialsExposed: list[str] = field(default_factory=list)
 
 
 @dataclass

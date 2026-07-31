@@ -9,7 +9,8 @@
     "failedTests": [],
     "gasReport": {},
     "status": "",
-    "skippedReason": ""
+    "skippedReason": "",
+    "credentialsExposed": []
   },
   "discoveredInvariants": [
     {
