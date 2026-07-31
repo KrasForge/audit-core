@@ -1,6 +1,6 @@
 # CLI reference
 
-The complete `audit-core` command surface — **380 subcommands** (227 core +
+The complete `audit-core` command surface — **383 subcommands** (230 core +
 153 ecosystem-pack). This is the exhaustive lookup companion to the
 [tool surface](tool-surface.md) overview; for what each phase *does* see
 [phases](phases.md), for the source-level detectors see [detectors](detectors.md),
@@ -70,7 +70,7 @@ parallel skins over the same phase modules — a result is identical whichever w
 you drive it. Two guard tests
 (`tests/test_cli_mcp_scan_parity.py`, `tests/test_readme_counts.py`) recompute
 both surfaces from the live registries and fail CI if they drift. The MCP surface
-is **228 tools**; the extra CLI subcommands are the ecosystem-pack commands, which
+is **231 tools**; the extra CLI subcommands are the ecosystem-pack commands, which
 are CLI-only (their sole MCP entry point is `pack_bridge`). See the
 [tool surface](tool-surface.md) for the full parity story.
 
@@ -191,6 +191,7 @@ wrappers + triage orchestration. See [phases › p3](phases.md).
 | `standard-static-analyzers` | `ssa` | Wrapped Slither / Aderyn / Wake / solhint / Mythril / semgrep → `static-analysis.json` |
 | `custom-pattern-matching` | `cpm` | semgrep + custom-slither pattern matching → `static-analysis.json` (`--semgrep-rules-dir`, `--slither-detectors`) |
 | `bytecode-evm-analysis` | `bea` | Bytecode / EVM analysis (heimdall/mythril/panoramix) → `static-analysis.json` |
+| `mythril-analysis` | `myth-analysis` | Mythril symbolic execution → `static-analysis.json` (own pass; `--max-targets`, `--timeout-per-target`) |
 | `reentrancy` | — | Dedicated reentrancy pass (classic / read-only / cross-function) → `static-analysis.json` |
 | `scan-all` | — | Run **every** curated source-level `*-scan` pass in one shot → `static-analysis.json` |
 | `viz-arch-extraction` | `vae` | Visualization & architecture extraction → `visualizations.json` |
@@ -368,6 +369,8 @@ run hygiene. These are where a run usually starts and ends.
 | `tools` | — | Report which optional external tools are installed on `PATH`, grouped by phase (`--json`). MCP: `tools_report` (this is what `/doctor` drives) |
 | `bugbench` | — | Score completed runs against a **real labelled-bug corpus** — L-class recall (as a range), per-tool attribution, false-positive budget → `bugbench.json` |
 | `validate` | `check` | Validate `audit-output` artefacts for schema / cross-phase drift. Run **between phase groups** |
+| `phase-status` | — | What each phase still has open for the **phase-order gate** — expected vs accounted (ran / skipped / degraded / waived), and the names still open (`--phase`). MCP: `phase_status` |
+| `phase-waive` | — | Record a tool as **N/A for this target**, with a reason, so its phase can close honestly (`--phase`, `--tool` repeatable or `*`, `--reason` required). MCP: `phase_waive` |
 | `config` | `cfg` | Show the resolved `.audit-core.toml` config as JSON. MCP: `load_config` |
 | `manifest` | — | (Re)generate the reproducible `run-manifest.json` (`--repo` for commit/branch/submodule capture, `--json`) |
 | `fork-delta` | `fd` | "The bug lives in the diff" — detect the canonical upstream, diff, rank changed hunks → `p1_fingerprinting/fork-delta.json`. MCP: `fork_delta` |

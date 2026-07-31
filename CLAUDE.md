@@ -107,7 +107,7 @@ slash commands intentionally name only the load-bearing tools.
 
 ## Working with the tool surface
 
-- **228 MCP tools + 227 core CLI subcommands** (plus per-ecosystem pack
+- **231 MCP tools + 230 core CLI subcommands** (plus per-ecosystem pack
   subcommands; 370 counting packs). Pick the *phase* by where you are, then within
   that phase run the **full applicable surface** — don't hand-pick a favourite few.
   Every source-level detector is a `*_scan` MCP tool / `*-scan` CLI subcommand
@@ -124,9 +124,30 @@ slash commands intentionally name only the load-bearing tools.
   absent (auto-`skippedReason`). Close each phase by reconciling its surface —
   run / N/A / skipped — so a tool that didn't run is a recorded decision, not an
   oversight. Each lead subagent owns this contract for its phase.
+- **The completeness contract is enforced, not just described — the phase-order
+  gate.** Every tool call (CLI *and* MCP) is recorded in
+  `audit-output/phase-ledger.json`, and **no phase-N tool runs while an earlier
+  phase still has an unaccounted tool**. Accounted means ran, skipped (binary
+  absent), degraded (ran on an incomplete upstream — it counts, and `validate`
+  still refuses to call it clean), or **waived**: recorded N/A for this target
+  *with a reason*. When a call is refused you get the open list and the two ways
+  past it:
+  - `phase_status(repo)` / `audit-core phase-status <repo>` — what each phase
+    still owes;
+  - `phase_waive(repo, phase="p2", tool="<name>|*", reason="...")` /
+    `audit-core phase-waive <repo> --phase p2 --tool <name> --reason "..."` —
+    the honest close-out for a tool this target has no surface for.
+
+  `scan_all` accounts for all 69 p3 detectors in one call. `audit-core run`
+  sweeps p0–p3 and records each step, leaving open exactly the human-input p0
+  producers it never runs (`engagement-source`, `intake`, `engagement-terms`,
+  `scope-signoff`, `build-targets`) — run or waive those before phase 4.
+  Escape hatches, for a deliberate partial run: `--allow-open-phases` (one
+  command) and `AUDIT_CORE_PHASE_GATE=off` (the whole feature). Neither closes a
+  phase, and neither suppresses a degrade stamp.
 - **Phase gating (keep the surface small).** The MCP server tags every tool by
   phase; call **`set_phase("p3")`** (or `p0`..`p10`, `core`, `all`) to narrow the
-  visible set to the phase you're in — p3 drops the 228-tool surface to 28, and the
+  visible set to the phase you're in — p3 drops the 231-tool surface to 31, and the
   69 individual scanners split into `p3-scan:{core,erc,aa,crypto}` sub-groups you
   opt into only for targeted re-runs (`scan_all` stays visible). `list_tool_groups`
   shows the groups; nothing is removed, it's one `set_phase` away. You can also

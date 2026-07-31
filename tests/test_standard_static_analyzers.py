@@ -1264,8 +1264,13 @@ class TestRunStandardStaticAnalyzers:
         assert "aderyn" in tools
         assert "wake" in tools
         assert "solhint" in tools
-        assert "mythril" in tools
         assert "semgrep" in tools
+        # mythril is deliberately NOT here: it is symbolic execution, minutes
+        # per contract against seconds for everything above, so bundling it set
+        # this pass's whole wall-clock and pushed it past the MCP foreground
+        # limit. It is its own registered p3 pass now — see
+        # tests/test_mythril_analysis.py. (#3334)
+        assert "mythril" not in tools
         assert "p/smart-contracts" in result.customRuleSets
 
     def test_notes_from_threat_model(self, tmp_path: Path):

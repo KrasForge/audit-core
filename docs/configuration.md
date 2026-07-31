@@ -247,7 +247,7 @@ Both are covered in depth in [MCP reference](mcp-reference.md); the switches:
 ### Phase gating (keep the surface small)
 
 The server tags every tool by phase. Narrow the visible set to the phase you're
-in — p3 drops the 230-tool surface to 30, and the 69 individual scanners collapse
+in — p3 drops the 231-tool surface to 31, and the 69 individual scanners collapse
 into `p3-scan:{core,erc,aa,crypto}` sub-groups you opt into only for targeted re-runs.
 
 | Mechanism | Where | Example |
@@ -323,7 +323,7 @@ Declared under `[project.scripts]` — installed onto `PATH` by `pip install -e 
 
 | Script | Entry point | What it is |
 |---|---|---|
-| `audit-core` | `audit_core.cli:main` | The CLI (229 core subcommands) |
+| `audit-core` | `audit_core.cli:main` | The CLI (230 core subcommands) |
 | `audit-core-mcp` | `audit_core.mcp_server:main` | The MCP server (219 tools) |
 
 Config for the dev tools also lives in `pyproject.toml`: `[tool.pytest.ini_options]`

@@ -1,6 +1,6 @@
 # MCP tool reference
 
-The exhaustive catalog of the **228 `mcp__audit-core__*` tools** the audit-core
+The exhaustive catalog of the **231 `mcp__audit-core__*` tools** the audit-core
 MCP server registers, grouped by their phase gate. This is the companion to the
 [tool surface](tool-surface.md) overview — that doc explains the model (two
 front-ends, gating, terse returns, the skeleton); this one names every tool.
@@ -45,7 +45,7 @@ utilities, and — because Phase 3 alone owns 69 source-level scanners — four
 | `set_phase("p3")` | Narrow the live registry to Phase 3 orchestration + `core` (the scanners hide) |
 | `set_phase("p3-scan:erc")` | Expose just the ERC-family scanners + `core` |
 | `set_phase("p1,p2")` | Two phases at once (comma/space-separated) |
-| `set_phase("all")` | Restore the full 228-tool surface |
+| `set_phase("all")` | Restore the full 231-tool surface |
 
 The selector accepts a phase (`p0`..`p10`), a sub-group (`p3-scan:core`,
 `p3-scan:erc`, `p3-scan:aa`, `p3-scan:crypto`, or `p3-scan` for all four),
@@ -100,7 +100,7 @@ exposed by the server as **resources** at `audit://<name>` (e.g.
 One subsection per group, in phase order. Every tool below appears exactly once;
 names match the live registry.
 
-### `core` — always on (14)
+### `core` — always on (16)
 
 Cross-phase utilities that survive every `set_phase`.
 
@@ -113,6 +113,8 @@ Cross-phase utilities that survive every `set_phase`.
 | `list_tool_groups` | List the tool groups (audit phases + p3 scanner sub-groups) and which are active |
 | `load_config` | Load the `.audit-core.toml` project config for a repo |
 | `pack_bridge` | Normalise a non-EVM pack's `findings.json` into `validated-findings.json` |
+| `phase_status` | What each phase still has open for the phase-order gate — expected vs accounted (ran / skipped / degraded / waived) and the tools still open |
+| `phase_waive` | Record a tool as not applicable to this target, with a reason, so its phase can close — `tool="*"` waives everything still open in the phase |
 | `review_diff` | PR-native diff review: run the curated detectors over a diff and hunk-anchor findings to changed lines |
 | `run_pipeline` | Run the automated pipeline (phases 0→3) end to end and return a summary |
 | `set_phase` | Narrow the visible MCP tools to an audit phase (or restore the full set) |
@@ -208,7 +210,7 @@ risk-prioritised review lanes that drive the rest of the audit.
 | `message_catalog` | 2 — Typed cross-chain message catalog (srcFn → payload → dstHandler) with delivery semantics |
 | `cross_instance_invariants` | 2 — Cross-instance invariant schemas for a multi-instance (cross-chain) target |
 
-### `p3` — Automated triage (14 + 69 scanners)
+### `p3` — Automated triage (15 + 69 scanners)
 
 `p3_automated_triage/` — run the analyzers, fold their findings into
 `static-analysis.json`, and triage true positives from noise. This subsection
@@ -220,6 +222,7 @@ the four `p3-scan:*` sub-groups below.
 | `standard_static_analyzers` | 3.1 — Standard analyzers + custom patterns + bytecode + visualization |
 | `custom_pattern_matching` | 3.1.2 — Custom pattern matching (Semgrep categories, CodeQL, custom Slither) |
 | `bytecode_evm_analysis` | 3.1.3 — Bytecode / EVM analysis (Heimdall, Mythril bytecode, Panoramix) |
+| `mythril_analysis` | 3.1.5 — Mythril symbolic execution (own pass: minutes/contract, self-caps at 10 targets) |
 | `viz_arch_extraction` | 3.1.4 — Visualization & architecture extraction → `visualizations.json` |
 | `reentrancy` | 3.1.4 — Read-only and cross-function reentrancy |
 | `scan_all` | 3.1.26 — Run every source-level detector pass and merge into `static-analysis.json` |
@@ -407,7 +410,7 @@ call the same orchestrator function, so a result is identical whichever way you
 drive it. The two surfaces are held in lockstep by parity guard tests that
 recompute both registries and fail CI if a `*_scan` MCP tool lacks its `*-scan`
 CLI subcommand (or vice versa), and by the count guards that pin the
-`228 MCP tools` / `227 CLI subcommands` headline numbers. See the
+`231 MCP tools` / `230 CLI subcommands` headline numbers. See the
 [CLI reference](cli-reference.md) for the subcommand twins and their flags, and
 the [tool surface](tool-surface.md) for the registration tables behind the
 guarantee.
