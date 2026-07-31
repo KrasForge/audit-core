@@ -3879,7 +3879,7 @@ def _fold_scan_into_static_analysis(args: argparse.Namespace, findings, tool: st
     )
     sa_path = output_dir / "p3_automated_triage" / "static-analysis.json"
     existing = _read_json_or_none(sa_path)
-    _emit(sa_path, fold_into_static_analysis(existing, findings, tool))
+    _emit(sa_path, fold_into_static_analysis(existing, findings, tool, args.repo.resolve()))
 
 
 def _cmd_process_defect_scan(args: argparse.Namespace) -> None:
@@ -3931,7 +3931,7 @@ def _cmd_scan_all(args: argparse.Namespace) -> None:
     )
     sa_path = output_dir / "p3_automated_triage" / "static-analysis.json"
     existing = _read_json_or_none(sa_path)
-    _emit(sa_path, fold_into_static_analysis(existing, scan_repo(repo)))
+    _emit(sa_path, fold_into_static_analysis(existing, scan_repo(repo), repo))
 
 
 def _cmd_detector_benchmark(args: argparse.Namespace) -> None:

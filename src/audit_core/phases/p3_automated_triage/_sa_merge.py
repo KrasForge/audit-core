@@ -25,9 +25,59 @@ any row the incoming producer does not own is left untouched.
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
-__all__ = ["merge_runs", "merge_into"]
+__all__ = [
+    "merge_runs", "merge_into", "annotate_source_coverage",
+    "annotate_changed_runs", "EMPTY_CORPUS_NOTE",
+]
+
+#: Recorded on every row of a pass that analysed nothing. Phrased as a verdict
+#: because that is the distinction the reader keeps losing: a detector that saw
+#: no files decided *nothing*, and must not be read as having found nothing.
+EMPTY_CORPUS_NOTE = (
+    "analysed 0 in-scope Solidity files — this result is UNDECIDED, not clean. "
+    "No source was enumerated under this repo root (no src/ or contracts/ dir, "
+    "and no nested project root found). Point the tool at the directory that "
+    "holds the contracts, or record the gap explicitly."
+)
+
+
+def annotate_source_coverage(
+    runs: list[dict], repo: Path | None, sources_analysed: int | None = None,
+) -> list[dict]:
+    """Stamp corpus size onto *runs*, and fail loudly when the corpus was empty.
+
+    ``StaticAnalysisRun`` has carried ``analysedTargets`` / ``coverageLimitation``
+    since #3280, but the source-level folds never populated them — so a pass over
+    an empty corpus emitted ``status: "ok"``, ``findings: []``, ``degraded: false``,
+    which is byte-identical to a clean run over the whole target. That is how a
+    container repo root (see ``fork_delta.source_roots``) produced a 60-detector
+    "clean" triage while hiding 255 findings.
+
+    Populating the count is the general defence: any future enumeration bug shows
+    up as ``analysedTargets: 0`` rather than as a pass. (#3341)
+    """
+    if repo is None and sources_analysed is None:
+        return runs
+    if sources_analysed is None:
+        from audit_core.phases.p1_fingerprinting.fork_delta import iter_source_paths
+
+        sources_analysed = len(iter_source_paths(Path(repo)))  # type: ignore[arg-type]
+    for run in runs:
+        run["analysedTargets"] = sources_analysed
+        run["totalTargets"] = sources_analysed
+        if sources_analysed == 0:
+            # `error`, not `ok`: downstream triage and `validate` both treat a
+            # non-ok row as something a human must look at, which is exactly the
+            # handling an undecided pass needs.
+            run["status"] = "error"
+            if not run.get("error"):
+                run["error"] = "no in-scope Solidity enumerated"
+            if not run.get("coverageLimitation"):
+                run["coverageLimitation"] = EMPTY_CORPUS_NOTE
+    return runs
 
 
 def _tool_of(run: Any) -> str:
@@ -103,3 +153,25 @@ def merge_into(existing: dict | None, incoming: dict) -> dict:
             out[key] = value
     out["degraded"] = bool(existing.get("degraded")) or bool(incoming.get("degraded"))
     return out
+
+
+def annotate_changed_runs(
+    before: list[dict], after: list[dict], repo: Path | None,
+) -> list[dict]:
+    """Coverage-stamp only the rows a producer just added or replaced.
+
+    The 69 per-detector modules each carry their own ``fold_into_static_analysis``
+    with the tool name inlined, so there is no single fold to thread *repo*
+    through. Diffing the runs array around the call identifies this producer's
+    rows without touching all 69 — and leaves rows folded from a *different* repo
+    root (a container's sub-projects, merged into one artefact) with the corpus
+    size they were actually produced with. (#3341)
+    """
+    unchanged = {id(r): r for r in before}
+    seen_before = [r for r in before if isinstance(r, dict)]
+    changed = [
+        r for r in after
+        if isinstance(r, dict) and id(r) not in unchanged and r not in seen_before
+    ]
+    annotate_source_coverage(changed, repo)
+    return after

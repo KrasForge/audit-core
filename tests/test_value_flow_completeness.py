@@ -424,14 +424,35 @@ class TestScopeIsHonoured:
 
 
 class TestEmptyIsNotClean:
-    def test_source_outside_src_and_contracts_degrades(self, tmp_path):
-        # `gather_sources` only looks under src/ and contracts/, so a monorepo
-        # laid out as packages/core/contracts/ read no source at all — yet the
-        # artifact still said status "run", findingCount 0 and "no negative-space
-        # gaps found", an affirmative clean verdict for code never opened. (#3194)
+    def test_source_outside_src_and_contracts_is_now_analysed(self, tmp_path):
+        # `gather_sources` used to look only under <repo>/src and <repo>/contracts,
+        # so a monorepo laid out as packages/core/contracts/ read no source at all
+        # — yet the artifact still said status "run", findingCount 0 and "no
+        # negative-space gaps found", an affirmative clean verdict for code never
+        # opened. #3194 made that empty corpus *degrade* instead of reading clean.
+        #
+        # #3341 fixes the cause rather than the symptom: a root with no src/ or
+        # contracts/ now falls back to searching for nested project roots, so this
+        # layout is genuinely covered. The degrade stamp is therefore no longer the
+        # right assertion here — being *analysed* is strictly better than being
+        # honestly skipped. The "empty is not clean" guarantee #3194 established is
+        # still enforced, by the two cases below.
         d = tmp_path / "packages" / "core" / "contracts"
         d.mkdir(parents=True)
         (d / "Vault.sol").write_text(_FEES)
+        r = run_value_flow_completeness(tmp_path)
+        assert r["status"] == "run"
+        assert "UNKNOWN" not in r["notes"]
+        assert r["findings"], "the nested monorepo source must actually be analysed"
+        assert any(
+            "packages/core/contracts/Vault.sol" in str(f.get("file", ""))
+            for f in r["findings"]
+        ), "findings must keep the sub-project path prefix"
+
+    def test_no_solidity_anywhere_still_degrades(self, tmp_path):
+        # The #3194 guarantee, for a root where the fallback also finds nothing:
+        # an empty corpus is UNKNOWN, never an affirmative clean verdict. (#3341)
+        (tmp_path / "docs").mkdir()
         r = run_value_flow_completeness(tmp_path)
         assert r["status"] == "degraded"
         assert "UNKNOWN" in r["notes"]
