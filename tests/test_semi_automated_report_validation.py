@@ -1082,3 +1082,131 @@ def test_genuinely_vague_root_cause_is_still_flagged():
         "poc": "t.sol",
     }])
     assert any(f.category == "vague-root-cause" for f in flags)
+
+
+# ── 8B validates the AUTHORED report, not the blank skeleton (#3274) ─────────
+
+
+_AUTHORED_FINDING = {
+    "id": "H-01",
+    "title": "Vault adaptor guard is a tautology",
+    "rootCause": (
+        "Controller.sol:357 uses `||` where `&&` was intended, so the "
+        "`!VaultAdaptor` guard is a tautology for every uint256 and the "
+        "subsequent unchecked `index - 1` wraps into the Curve branch."
+    ),
+    "attackScenario": (
+        "An unregistered EOA calls distributeStrategyGainLoss(0, loss); the "
+        "guard passes, index underflows, and PnL is rewritten."
+    ),
+    "impact": "Any caller rewrites the protocol PnL snapshot, slashing PWRD.",
+    "recommendation": "Use `&&` and a checked subtraction.",
+    "affectedCode": "contracts/Controller.sol:357",
+    "poc": "forge-test/F001.t.sol",
+}
+
+#: The pre-authoring skeleton 8A emits: ids and titles only, no prose yet.
+_BLANK_PREFILLED = [{
+    "assignedId": "H-01",
+    "title": "Vault adaptor guard is a tautology",
+    "rootCause": "", "attackScenario": "", "impact": "",
+    "recommendation": "", "affectedCode": "", "poc": "",
+}]
+
+
+def test_authored_report_suppresses_the_empty_field_alarm():
+    """8B runs *after* 8C, so a fully authored report must validate clean.
+
+    Without the authored report the checks read 8A's blank skeleton and flag
+    every finding as missing root cause / attack scenario / impact /
+    recommendation regardless of how complete the report is — an alarm that
+    always fires, and therefore one that can never flag a real gap. (#3274)
+    """
+    result = run_semi_automated_report_validation(
+        Path("/tmp/repo"),
+        {"preFilled": _BLANK_PREFILLED},
+        {"findings": []},
+        SAMPLE_SCOPE_C4,
+        authored_report={"findings": [_AUTHORED_FINDING]},
+    )
+    cats = {f.category for f in result.hardeningFlags}
+    assert "vague-root-cause" not in cats, [f.flag for f in result.hardeningFlags]
+    assert "unstated-precondition" not in cats, [f.flag for f in result.hardeningFlags]
+    assert "missing-code-link" not in cats, [f.flag for f in result.hardeningFlags]
+
+
+def test_blank_skeleton_still_flags_when_nothing_was_authored():
+    """The alarm must still fire for a genuinely unauthored report."""
+    result = run_semi_automated_report_validation(
+        Path("/tmp/repo"),
+        {"preFilled": _BLANK_PREFILLED},
+        {"findings": []},
+        SAMPLE_SCOPE_C4,
+    )
+    assert any(f.category == "vague-root-cause" for f in result.hardeningFlags)
+
+
+def test_mcp_report_validation_passes_authored_report():
+    """Source-level drift guard for CLI<->MCP parity.
+
+    The CLI has always loaded report.json and passed ``authored_report``; the
+    MCP tool omitted it, so the same engagement validated clean from the CLI
+    and reported every finding incomplete from the agent. Gating only one
+    entrypoint recreates exactly the correctness-by-entrypoint drift the
+    parity tests exist to prevent. (#3274)
+    """
+    import re
+
+    src = (
+        Path(__file__).resolve().parents[1]
+        / "src" / "audit_core" / "mcp_server.py"
+    ).read_text()
+    body = re.search(
+        r"async def report_validation\(.*?\n(?=@mcp\.tool\(\))",
+        src, re.S,
+    )
+    assert body, "report_validation tool not found in mcp_server.py"
+    assert "authored_report=" in body.group(0), (
+        "MCP report_validation must pass authored_report= like the CLI does, "
+        "or 8B silently validates the blank pre-authoring skeleton"
+    )
+
+
+def test_authored_report_is_layered_over_the_skeleton_not_replacing_it():
+    """8C prose and 8A structured fields must both survive into 8B. (#3274)
+
+    ``apply_report_writeups`` has no ``rootCause`` in its schema, so report.json
+    never carries one; 8A pre-fills it by rejoining the Phase-6C author fields.
+    Returning the authored finding alone dropped it and 8B flagged "Root cause
+    is empty" on a fully authored report.
+    """
+    from audit_core.phases.p8_reporting.semi_automated_report_validation import (
+        _findings_to_validate,
+    )
+
+    prep = {"preFilled": [{
+        "assignedId": "H-01", "rootCause": "from 8A rejoin",
+        "affectedCode": "contracts/Controller.sol:357",
+        "attackScenario": "", "impact": "", "recommendation": "",
+    }]}
+    authored = {"findings": [{
+        "id": "H-01", "impact": "authored impact",
+        "attackScenario": "authored scenario", "recommendation": "authored fix",
+    }]}
+    rows = _findings_to_validate(prep, authored)
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["rootCause"] == "from 8A rejoin"          # 8A field survives
+    assert row["affectedCode"] == "contracts/Controller.sol:357"
+    assert row["impact"] == "authored impact"            # 8C prose wins
+    assert row["assignedId"] == "H-01"
+
+
+def test_empty_authored_field_does_not_blank_a_prefill():
+    from audit_core.phases.p8_reporting.semi_automated_report_validation import (
+        _findings_to_validate,
+    )
+
+    prep = {"preFilled": [{"assignedId": "H-01", "impact": "pre-filled impact"}]}
+    authored = {"findings": [{"id": "H-01", "impact": "   "}]}
+    assert _findings_to_validate(prep, authored)[0]["impact"] == "pre-filled impact"

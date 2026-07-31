@@ -4860,8 +4860,18 @@ async def report_validation(
     triaged = _upstream(o, "p7_severity_triage", "triaged-findings.json")
     scope = _upstream(o, "p0_scoping", "scope.json")
     tm = _upstream(o, "p2_threat_modeling", "threat-model.json")
+    # 8B runs after 8C, so validate the authored report when one exists rather
+    # than the blank pre-authoring skeleton — see _findings_to_validate. (#3274)
+    # The CLI has always passed this; omitting it here made the MCP path fall
+    # back to report-prep's empty preFilled and report EVERY finding as missing
+    # root cause / attack scenario / impact / recommendation no matter how
+    # complete the authored report was — an alarm that always fires, and so one
+    # that can never flag a real gap. (Observed: 168 flags on a fully authored
+    # 73-finding report, 73 of them "Root cause is empty".)
+    authored_report = _upstream(o, "p8_reporting", "report.json")
     result = run_semi_automated_report_validation(
         r, rp, triaged, scope, tm, output_dir=p8,
+        authored_report=authored_report,
     )
     return await _write_and_return(p8 / "report-validation.json", result.to_dict(), ctx)
 
