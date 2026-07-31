@@ -5725,6 +5725,14 @@ class StateMachineReport(_Artefact):
     diagrams: list[str] = field(default_factory=list)
     totalEnumsFound: int = 0
     totalTransitionsExtracted: int = 0
+    #: Lifecycles encoded WITHOUT a Solidity enum — a sentinel field, a mapping
+    #: commitment, a boolean flag pair. Extraction recognised only the enum
+    #: spelling, so a textbook prepared→fulfilled|cancelled machine reported
+    #: "0 machines" and the whole lifecycle bug class went unexamined. (#3309)
+    nonEnumLifecycles: list[dict] = field(default_factory=list)
+    #: The shapes actually searched, so "none detected" is readable against how
+    #: hard anyone looked.
+    shapesSearched: list[str] = field(default_factory=list)
     notes: str = ""
 
 
