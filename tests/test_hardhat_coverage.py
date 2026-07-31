@@ -6,6 +6,8 @@ import json
 import os
 import subprocess
 
+import pytest
+
 import audit_core.phases.p1_fingerprinting.hardhat_coverage as hc
 from audit_core.models import CoverageAnalysis
 from audit_core.phases.p1_fingerprinting.hardhat_coverage import (
@@ -13,6 +15,21 @@ from audit_core.phases.p1_fingerprinting.hardhat_coverage import (
     parse_hardhat_coverage_json,
     run_hardhat_coverage,
 )
+
+
+@pytest.fixture(autouse=True)
+def _sandbox_present(monkeypatch):
+    """Pin a sandbox backend so the untrusted-build gate is host-independent.
+
+    ``hardhat coverage`` runs the target's own tests, gated by
+    ``untrusted_build_gate()`` — which refuses when the host has no sandbox
+    backend and ``AUDIT_CORE_ALLOW_UNTRUSTED_BUILD`` is unset (a CI runner).
+    Pinning a backend makes the gate resolve to allowed+isolated regardless of
+    host; the refusal test patches ``sandbox_backend`` to ``""`` locally, which
+    overrides this within its block.
+    """
+    monkeypatch.setattr("audit_core.untrusted.sandbox_backend", lambda: "bwrap")
+
 
 # ── sample hardhat coverage terminal output ─────────────────────────────────
 
