@@ -4,12 +4,14 @@ The repo ships a complete Claude Code configuration.
 
 ## Setup
 
-- **`.mcp.json`** wires the `audit-core` MCP server (terse by default via
-  `AUDIT_CORE_MCP_TERSE=1`, and self-bootstrapping the `mcp` dependency so it connects on
-  a fresh container) plus the external data-source servers.
-- **`.claude/settings.json`** pre-approves the audit tool surface (`mcp__audit-core__*`,
-  the external MCP servers, and the audit Bash toolchain) so a run isn't interrupted by
-  permission prompts, and a SessionStart hook ensures the dependency is installed.
+- **`.mcp.json`** wires the `audit-core` MCP server, terse by default via
+  `AUDIT_CORE_MCP_TERSE=1`, and self-bootstraps the `mcp` dependency so the
+  server connects on a fresh container. It also wires the external data-source
+  servers.
+- **`.claude/settings.json`** pre-approves the audit tool surface
+  (`mcp__audit-core__*`, the external MCP servers, and the audit Bash toolchain)
+  so a permission prompt does not interrupt a run. A SessionStart hook makes sure
+  the dependency is installed.
 - **`CLAUDE.md`** is the working guide for an agent driving an audit here.
 
 ## Slash commands (18)
@@ -45,12 +47,12 @@ subagent:
 
 ## Subagents (40) — a specialist team per phase
 
-Each phase has a **lead** subagent that fans out (in parallel where independent) to
-**domain specialists** and synthesizes their results. All 40 are scoped to
-least-privilege `tools:` — an analysis/review agent has no external-server, on-chain, or
-file-write access; only the code-authoring agents get `Edit`/`Write`, and only the leads
-get the subagent-spawn (`Agent`) tool to fan out to their specialists (nested subagents
-require Claude Code v2.1.172+).
+Each phase has a **lead** subagent that fans out to **domain specialists**, in
+parallel where they are independent, and synthesizes their results. All 40 are
+scoped to least-privilege `tools:`. An analysis or review agent has no
+external-server, on-chain or file-write access. Only the code-authoring agents
+get `Edit`/`Write`, and only the leads get the subagent-spawn (`Agent`) tool to
+fan out to their specialists. Nested subagents require Claude Code v2.1.172+.
 
 | Phase | Lead → specialists |
 |---|---|
@@ -72,8 +74,9 @@ review lanes keep full reasoning.
 
 ## Token discipline
 
-Fan out to subagents to keep the main thread lean — the specialist teams do the
-reading-heavy work in isolated contexts and return a concise synthesis. Read only the
-specific `audit://<name>` resource you need, not a whole phase's output. Terse returns and
-the skeleton are on by default. Note: restricting a subagent's `tools:` is
-capability-scoping, not a token saving — MCP schemas load on demand.
+Fan out to subagents to keep the main thread lean. The specialist teams do the
+reading-heavy work in isolated contexts and return a concise synthesis. Read only
+the specific `audit://<name>` resource you need, not a whole phase's output.
+Terse returns and the skeleton are on by default. Note that restricting a
+subagent's `tools:` is capability-scoping, not a token saving, because MCP
+schemas load on demand.

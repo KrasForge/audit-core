@@ -1,9 +1,9 @@
 # audit-core documentation
 
-`audit-core` is an 11-phase smart-contract security pipeline that wraps 30+ external
-tools and exposes them via a CLI (220 core subcommands), an MCP server (219 tools),
-and a Claude Code integration. The framework is the tooling/data layer; an LLM agent
-is the reasoning layer that sequences the tools and interprets the artifacts — the
+`audit-core` is an 11-phase smart-contract security pipeline. It wraps 30+ external
+tools and exposes them through a CLI (220 core subcommands), an MCP server (219 tools),
+and a Claude Code integration. The framework is the tooling and data layer. An LLM agent
+is the reasoning layer that sequences the tools and interprets the artifacts, and the
 framework itself makes **no** LLM API calls.
 
 ## Start here
@@ -44,4 +44,4 @@ framework itself makes **no** LLM API calls.
 - **[Troubleshooting](troubleshooting.md)** — problem → cause → fix for install/import, MCP connection, missing tools, empty artifacts, terse output, and packs, plus an FAQ.
 
 The exhaustive per-phase playbooks an agent follows are consolidated in
-[phases.md](phases.md); the Claude Code commands and subagents point there.
+[phases.md](phases.md). The Claude Code commands and subagents point there.

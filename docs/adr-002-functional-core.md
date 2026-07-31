@@ -4,17 +4,19 @@ Status: **Accepted** · Relates to: #2043 (epic), #2044–#2051 (children)
 
 ## Context
 
-audit-core is already ~70% functional: the detectors are pure `find_*` producers
-that take source text and return `@dataclass(frozen=True)` value objects under a
-thin I/O wrapper. The remaining gaps were *conventions left implicit* — the type
-system did not encode them, so nothing stopped a stringly-typed field taking a
-typo, a "skip vs fail vs produce" being confused, a value object being mutated
-under an alias, or an un-redacted string reaching an outward channel.
+audit-core is already about 70% functional: the detectors are pure `find_*`
+producers that take source text and return `@dataclass(frozen=True)` value
+objects under a thin I/O wrapper. The remaining gaps were *conventions left
+implicit*. The type system did not encode them, so nothing stopped a
+stringly-typed field taking a typo, a "skip vs fail vs produce" being confused, a
+value object being mutated under an alias, or an un-redacted string reaching an
+outward channel.
 
-The larger *language*-level bets (a Rust AST + incremental-diff kernel #2052;
-expanding the Datalog/ASP layer #1984/#2061) are tracked separately. This epic
-covered the techniques adoptable inside the **current Python**, incrementally,
-**with no artifact or schema drift** — every change is byte-identical on disk.
+The larger *language*-level bets are tracked separately: a Rust AST and
+incremental-diff kernel (#2052), and expanding the Datalog/ASP layer
+(#1984/#2061). This epic covered the techniques we could adopt inside the
+**current Python**, incrementally, **with no artifact or schema drift** — every
+change is byte-identical on disk.
 
 ## Decisions
 
@@ -33,9 +35,9 @@ covered the techniques adoptable inside the **current Python**, incrementally,
 
 - **No artifact/schema drift.** `StrEnum` serialises to its value, `Outcome`
   serialises to the existing `skippedReason` shape, and `NewType` is a runtime
-  no-op — on-disk JSON, terse-return digests, and schemas stay byte-identical.
-- **Incremental, module-by-module.** Every child landed independently; none
-  required a flag-day. The migrations name their remaining sites so later PRs
+  no-op, so on-disk JSON, terse-return digests and schemas stay byte-identical.
+- **Incremental, module-by-module.** Every child landed independently and none
+  required a flag-day. The migrations name their remaining sites, so later PRs
   continue them mechanically.
 - **Graceful degradation strengthened, not replaced.** The "no-op with a reason,
   never crash" contract is now a named type (`Outcome`) rather than 145
@@ -43,13 +45,13 @@ covered the techniques adoptable inside the **current Python**, incrementally,
 
 ## Consequences
 
-Typos in sum-type fields become type errors; "skip vs fail vs produce" is one
-auditable type; value objects are hashable and alias-safe; a missed redaction on
-an outward path is a compile-time error; the pure cores are property-tested; and
+Typos in sum-type fields become type errors. "Skip vs fail vs produce" is one
+auditable type. Value objects are hashable and alias-safe. A missed redaction on
+an outward path is a compile-time error. The pure cores are property-tested, and
 logic-derived findings show their work. The base install gains no runtime
-dependency (Hypothesis is dev-only).
+dependency, because Hypothesis is dev-only.
 
 ## Out of scope (deferred, tracked separately)
 
-The Rust `audit-core-kernel` (#2052) and any expansion of the Datalog/Soufflé +
+The Rust `audit-core-kernel` (#2052), and any expansion of the Datalog/Soufflé or
 ASP/clingo engines beyond what #2051 consumes (#2061).

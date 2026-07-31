@@ -2,13 +2,13 @@
 
 Status: **shipped** (#2099, children #2100–#2116). Design rationale: [ADR-006](adr-006-semantics-oriented-layer.md).
 
-Every detector audit-core ships is **precision-oriented** — heuristic, low false
+Every detector audit-core ships is **precision-oriented**: heuristic, low in false
 positives, and by construction able to *miss*. This layer is the
-**soundness-oriented** complement: analyses that *over-approximate* and can prove
-the *absence* of a bug class, so a run reports "these sites are provably safe; the
-rest is the manual queue" instead of only "here are N suspicious sites." Each pass
-classifies every site it covers as **proven-safe / violable / unknown**, and the
-`unknown` residue *is* a smaller, sharper manual queue.
+**soundness-oriented** complement. Its analyses *over-approximate* and can prove
+the *absence* of a bug class, so a run reports "these sites are provably safe, and
+the rest is the manual queue" instead of only "here are N suspicious sites". Each
+pass classifies every site it covers as **proven-safe / violable / unknown**, and
+the `unknown` residue *is* a smaller, sharper manual queue.
 
 ## The pieces
 
@@ -55,18 +55,19 @@ bidirectional:
 
 ## Design contract (held across the layer)
 
-- **Pure-Python cores, optional accelerators.** Apron/ELINA, z3, TLC/Apalache, and
-  Halmos/hevm are optional binaries behind graceful degradation; the pure-Python
-  path is the reproducible default and no result depends on which engine is
+- **Pure-Python cores, optional accelerators.** Apron/ELINA, z3, TLC/Apalache and
+  Halmos/hevm are optional binaries behind graceful degradation. The pure-Python
+  path is the reproducible default, and no result depends on which engine is
   installed.
-- **Honest per-site.** Every pass reports proven vs. heuristic per site; a property
-  it can't discharge (a quantifier, a non-interval predicate with no z3, inline
-  assembly) degrades with a recorded reason rather than a false "safe."
-- **Provenance travels.** A synthesized invariant, a lowered monitor, and a solved
-  PoC each cite the property / finding / counterexample they came from.
-- **Incremental is proven-equivalent.** The re-audit seam (D4) re-derives sound and
-  heuristic detectors uniformly, and the D5 gate proves the incremental result
-  equals a full recompute — so incremental can be the PR default.
+- **Honest per-site.** Every pass reports proven vs. heuristic per site. A
+  property it cannot discharge — a quantifier, a non-interval predicate with no
+  z3, inline assembly — degrades with a recorded reason rather than a false
+  "safe".
+- **Provenance travels.** A synthesized invariant, a lowered monitor and a solved
+  PoC each cite the property, finding or counterexample they came from.
+- **Incremental is proven-equivalent.** The re-audit seam (D4) re-derives sound
+  and heuristic detectors uniformly, and the D5 gate proves the incremental
+  result equals a full recompute, so incremental can be the PR default.
 
 See [ADR-006](adr-006-semantics-oriented-layer.md) for the full rationale and the
 per-child breakdown, and [the logic layer](logic-layer.md) / [ADR-004] for the

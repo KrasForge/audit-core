@@ -4,8 +4,8 @@ Status: **Accepted** · Relates to: #2081 (epic), #2082–#2089 (children)
 
 ## Context
 
-The p3/p4 detectors reason about *code*. But a whole class of bugs lives at the
-**design** level and is temporal or interleaving in nature — funds that can get
+The p3 and p4 detectors reason about *code*. But a whole class of bugs lives at
+the **design** level and is temporal or interleaving in nature: funds that can get
 permanently stuck, a paused state that can never be cleared, an invariant that
 holds under one transaction order but breaks under an adversarial one, a
 migration that silently opens an admin-only path. Structural detectors can only
@@ -27,19 +27,20 @@ model checker over the protocol's state machine settles them.
 
 ## Design contract
 
-- **Graceful degradation.** No checker on PATH ⇒ the driver no-ops with a reason;
-  every child produces its spec/scaffold as pure text regardless, so modeling
-  artifacts are always generated and only the *verification* needs the binary.
-- **Bidirectional with the pipeline.** The track consumes p2 (state machine) and
-  produces into p5 (verified invariant seeds), p6 (PoC seeds), p4 (policy oracle,
-  MEV interleavings), and p9 (migration safety) — it is a member of the pipeline,
-  not a side tool.
-- **Counterexamples are first-class.** A violation is never just "false"; it is a
+- **Graceful degradation.** With no checker on PATH the driver no-ops with a
+  reason. Every child still produces its spec or scaffold as pure text, so
+  modeling artifacts are always generated and only the *verification* step needs
+  the binary.
+- **Bidirectional with the pipeline.** The track consumes p2 (the state machine)
+  and produces into p5 (verified invariant seeds), p6 (PoC seeds), p4 (policy
+  oracle, MEV interleavings) and p9 (migration safety). It is a member of the
+  pipeline, not a side tool.
+- **Counterexamples are first-class.** A violation is never just "false". It is a
   concrete trace that becomes a PoC or a policy divergence.
 
 ## Consequences
 
 The temporal and interleaving properties that structural detection can only
 approximate become checkable, and a proven design bug arrives with a runnable
-scaffold — while a machine without a model checker keeps producing every
-modeling artifact and simply skips the verify step.
+scaffold. A machine without a model checker keeps producing every modeling
+artifact and simply skips the verify step.

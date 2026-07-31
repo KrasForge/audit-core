@@ -3,12 +3,12 @@
 _Resolves the investigation child (#1934) of the Phase-3 detector tool-fit
 initiative (#1925)._
 
-Before writing **any** bespoke slither detector, confirm stock `slither` /
-`slitherin` does not already cover the check. Wiring a built-in (compile-gated)
-is cheaper than a plugin and avoids double-emit. **Overriding constraint:** every
-stock / built-in detector runs only when the target *compiles*, so each is
-**additive to — never a replacement for — the Python floor** in
-`src/audit_core/phases/p3_automated_triage/`.
+Before you write **any** bespoke slither detector, confirm that stock `slither`
+or `slitherin` does not already cover the check. Wiring a built-in behind a
+compile gate is cheaper than a plugin, and it avoids a double-emit.
+**Overriding constraint:** every stock and built-in detector runs only when the
+target *compiles*, so each one is **additive to the Python floor** in
+`src/audit_core/phases/p3_automated_triage/`, and never a replacement for it.
 
 ## Findings
 
@@ -23,24 +23,27 @@ stock / built-in detector runs only when the target *compiles*, so each is
 
 ## What this authorizes downstream
 
-- The genuinely-additive bespoke plugins (no stock coverage) that the sibling
-  issues build:
-  - **read-only reentrancy** (#1932) — stock `reentrancy-eth` / `reentrancy-no-eth`
-    already cover the *cross-function* case; only the read-only variant is new.
-  - **unsynced-accumulator** and **callback-auth** dataflow (#1933) — bespoke,
-    no stock/slitherin equivalent.
-- The stock built-ins identified above (`tx-origin`, `controlled-delegatecall`,
-  and — if `slitherin` ships it — the missing-ACL-setter detector) are the cheap
-  wins: wire them into the compile-gated stock-slither pass rather than
-  reimplementing, and let the cross-source dedup pass (#1935) collapse any
-  overlap with the Python floor.
+The genuinely additive bespoke plugins, the ones with no stock coverage, are what
+the sibling issues build:
+
+- **read-only reentrancy** (#1932) — stock `reentrancy-eth` and
+  `reentrancy-no-eth` already cover the *cross-function* case, so only the
+  read-only variant is new.
+- **unsynced-accumulator** and **callback-auth** dataflow (#1933) — bespoke, with
+  no stock or slitherin equivalent.
+
+The stock built-ins identified above are the cheap wins: `tx-origin`,
+`controlled-delegatecall`, and the missing-ACL-setter detector if `slitherin`
+ships it. Wire them into the compile-gated stock-slither pass rather than
+reimplementing them, and let the cross-source dedup pass (#1935) collapse any
+overlap with the Python floor.
 
 ## Net
 
-Three of six candidate checks need **no new code** (stock built-ins:
-`tx-origin`, `controlled-delegatecall`, and `data_dependency` as the future
-taint backend); one (`slitherin` ACL setter) needs a *confirmation* before
-wiring; two (`slippage` cross-file, `storage` uninitialized-pointer) stay Python
-because slither adds little or literally cannot see them. Only the read-only
-reentrancy and the two accumulator/callback dataflow checks justify bespoke
-plugins — which is exactly the scope of #1932 and #1933.
+Three of six candidate checks need **no new code**, because stock built-ins cover
+them: `tx-origin`, `controlled-delegatecall`, and `data_dependency` as the future
+taint backend. One, the `slitherin` ACL setter, needs a *confirmation* before
+wiring. Two stay in Python — `slippage` cross-file and `storage`
+uninitialized-pointer — because slither adds little or literally cannot see them.
+Only the read-only reentrancy check and the two accumulator and callback dataflow
+checks justify bespoke plugins, which is exactly the scope of #1932 and #1933.
