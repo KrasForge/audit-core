@@ -26,9 +26,10 @@ that consumes all of that and turns it into confirmed findings:
 - **Record with evidence.** Nothing lives only in your head: every confirmed bug, every unproven
   lead, and every invariant you couldn't check goes into a typed artifact via the recorder tools.
 
-The framework makes **no LLM API call** here — the 4A/4B tiers pre-compute review scaffolding and
-leave every finding cell blank for you to fill by reading code; the optional finding-proposal
-handshake turns that blank-page work into review-and-confirm without ever auto-confirming anything.
+The framework makes **no LLM API call** here. The 4A and 4B tiers pre-compute review scaffolding
+and leave every finding cell blank for you to fill by reading code. The optional finding-proposal
+handshake turns that blank-page work into review-and-confirm, without ever auto-confirming
+anything.
 
 ## Inputs
 
@@ -101,7 +102,7 @@ confirm/reject judgement and novel-bug discovery stay human.
 
 ## Tools
 
-The p4 MCP tool group (snake_case) mirrors the CLI subcommands (kebab-case); see the
+The p4 MCP tool group (snake_case) mirrors the CLI subcommands (kebab-case). See the
 [MCP reference](../mcp-reference.md) and [CLI reference](../cli-reference.md) for the full surface.
 
 | Tool | What it does |
@@ -146,7 +147,7 @@ corrupt `findings.json` (backing it up to `.corrupt`) rather than silently rebui
 
 ## Subagent team
 
-Delegate the reading-heavy review to the p4 team so the main thread stays lean; see
+Delegate the reading-heavy review to the p4 team so the main thread stays lean. See
 [subagents](../subagents.md) for each brief and its least-privilege tool scope.
 
 | Agent | Role |
@@ -162,10 +163,10 @@ Delegate the reading-heavy review to the p4 team so the main thread stays lean; 
 | `business-logic-reviewer` | Protocol-specific spec-vs-impl gaps, state-machine errors, edge cases |
 | `spec-conformance-reviewer` | Implementation vs the reconstructed intended policy (`p2_threat_modeling/expected-policies.json`) — wrong reward basis, loss allocation, fee routing, access intent |
 
-Each lane specialist is least-privilege — its phase's finding-recorder tools (`add_finding`,
-`add_suspicious_site`, `promote_to_exploit_candidate`, `add_untested_invariant`) plus read/search,
-and nothing else; `spec-conformance-reviewer` additionally holds `business_logic_review`, the
-producer of the per-flow `enforced`/`unenforced` items its lane reads. The bug-hunting lanes
+Each lane specialist is least-privilege. It gets its phase's finding-recorder tools
+(`add_finding`, `add_suspicious_site`, `promote_to_exploit_candidate`,
+`add_untested_invariant`) plus read and search, and nothing else. `spec-conformance-reviewer`
+additionally holds `business_logic_review`, the producer of the per-flow `enforced`/`unenforced` items its lane reads. The bug-hunting lanes
 **keep full reasoning effort** — do not downgrade them to
 the procedural `effort: medium` tier; the depth *is* the value here. The lead recommends `/dynamic`
 (fuzz the untested invariants) or `/exploit` (build PoCs) next.

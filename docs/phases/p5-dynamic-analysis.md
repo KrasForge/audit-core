@@ -10,7 +10,7 @@ being prose and becomes a runnable assertion a fuzzer can try to break.
 ## What it does
 
 Phase 5 exists to close the gap between a *stated* property and a *tested* one. The earlier phases
-produce a list of invariants and untested properties; this phase does three things with them:
+produce a list of invariants and untested properties, and this phase does three things with them:
 
 - **Encodes them as runnable harnesses.** Each invariant becomes a concrete assertion over the
   protocol's real getters, wrapped in a Foundry invariant suite with bounded handlers that drive
@@ -35,7 +35,7 @@ exercised and which tools were absent.
 
 ## Inputs
 
-Phase 5 is invariant-driven; it consumes the properties and evidence the earlier phases produced:
+Phase 5 is invariant-driven. It consumes the properties and evidence the earlier phases produced:
 
 - **Invariants & untested properties** — `p2_threat_modeling/invariants.json` (stated / inferred /
   broken / untested) plus the `untested-invariants.json` recorded during Phase 4 review. These are
@@ -51,9 +51,9 @@ Phase 5 is invariant-driven; it consumes the properties and evidence the earlier
 
 ## Methodology
 
-The ordered approach, from authoring the suite to measuring what it exercised. The harness engineer
-runs **first** (everything downstream drives its output); the drivers then fan out in parallel and
-each degrades gracefully when its binary is absent. See [external tools](../external-tools.md) for
+The ordered approach runs from authoring the suite to measuring what it exercised. The harness
+engineer runs **first**, because everything downstream drives its output. The drivers then fan out
+in parallel, and each degrades gracefully when its binary is absent. See [external tools](../external-tools.md) for
 the binaries behind each step.
 
 1. **Suite prep & baseline** — `test_prep` detects the framework (forge / hardhat / ape), runs the
@@ -89,7 +89,7 @@ the binaries behind each step.
 
 ## Tools
 
-The p5 MCP tool group (snake_case) mirrors the CLI subcommands (kebab-case); see the
+The p5 MCP tool group (snake_case) mirrors the CLI subcommands (kebab-case). See the
 [MCP reference](../mcp-reference.md) and [CLI reference](../cli-reference.md) for the full surface.
 Every formal/robustness tool no-ops with a `skippedReason` when its binary is absent.
 
@@ -134,7 +134,7 @@ The generated suite (`Handler.sol` + `Invariants.t.sol`) lives under `<repo>/tes
 
 ## Subagent team
 
-Delegate the reading- and build-heavy work to the p5 team so the main thread stays lean; see
+Delegate the reading-heavy and build-heavy work to the p5 team so the main thread stays lean. See
 [subagents](../subagents.md) for each brief and its least-privilege tool scope. The lead runs the
 harness engineer first, then fans the drivers out in parallel.
 

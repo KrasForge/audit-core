@@ -111,9 +111,9 @@ present (8B.1).
 
 ## Rendering
 
-`render.py` renders each JSON artifact to Markdown via `render(artifact_name,
-data)`; every output is passed through the **redaction guard** before it is
-returned. `report_write` produces `report.json` and its rendered Markdown.
+`render.py` renders each JSON artifact to Markdown through `render(artifact_name,
+data)`, and it passes every output through the **redaction guard** before returning
+it. `report_write` produces `report.json` and its rendered Markdown.
 
 HTML is a separate, self-contained path (`render_html(artifact_name, data, *,
 theme, view)`) — currently `report.json` is the one artifact with an HTML
@@ -126,9 +126,10 @@ themed, offline HTML report next to `report.json`:
 | `--view` | `full` \| `exec` \| `submission` \| `all` | Audience-tailored view(s) |
 | `--theme` | path to `theme.json` | Branded output (`clientName` / `auditorName` / `primaryColor` / `accentTextColor` / `logo`) |
 
-The three views: **full** (complete technical deliverable), **exec** (condensed —
-impact + recommendation only, no PoC/affected-code/traceability), and
-**submission** (per-platform body, findings sequenced by `submissionOrder`).
+There are three views. **full** is the complete technical deliverable. **exec** is
+condensed to impact and recommendation only, with no PoC, affected code or
+traceability. **submission** is the per-platform body, with findings sequenced by
+`submissionOrder`.
 Severity distribution renders as coloured pills; each finding is a card
 border-coloured by tier (critical `#8b0000` down to informational `#616a6b`). The
 document embeds a print stylesheet, so any browser's "Print → Save as PDF"
@@ -139,8 +140,8 @@ document stays fully offline.
 ## SARIF export for CI
 
 `export_sarif` (CLI `audit-core sarif <output-dir>`) maps findings to **SARIF
-2.1.0** (`findings.sarif`) for GitHub code scanning, VS Code, and CI annotations.
-Source of truth is `static-analysis.json` (findings carry `file:line`);
+2.1.0** (`findings.sarif`) for GitHub code scanning, VS Code and CI annotations.
+The source of truth is `static-analysis.json`, whose findings carry `file:line`.
 `triaged-findings.json` is a location-less fallback used only when the former has
 none (avoids double-counting).
 
@@ -152,9 +153,9 @@ none (avoids double-counting).
 | `driver.name` | `audit-core` |
 
 **Baseline fingerprints.** `result_fingerprint` hashes the identity-bearing parts
-of a result — `ruleId` + physical location (URI + region) + message — with
-SHA-256, independent of `ruleIndex` and presentation, so the same finding
-fingerprints identically across runs. `sarif_baseline_diff` partitions
+of a result — the `ruleId`, the physical location as URI plus region, and the
+message — with SHA-256, independent of `ruleIndex` and presentation, so the same
+finding fingerprints identically across runs. `sarif_baseline_diff` partitions
 current-vs-baseline into `new` / `fixed` / `unchanged`; `write_sarif(dir,
 baseline=…)` (CLI `--baseline OLD.SARIF`) filters the emitted doc to results new
 relative to the baseline and stamps each with `baselineState: "new"`, so a
