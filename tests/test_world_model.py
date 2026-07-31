@@ -496,3 +496,63 @@ class TestTwoInstanceScaffoldRegressions:
         assert res["status"] == "not-scaffolded"
         assert "skip-tools" in res["skippedReason"]
         assert res["scaffoldPath"] == ""
+
+
+def test_conservation_invariant_binds_to_the_targets_own_state(tmp_path):
+    """The families must not ship pre-filled with another protocol's members.
+
+    The regression: `conservation` shipped as
+    `Σ_i instance[i].totalBorrows <= Σ_i instance[i].totalCollateral` for every
+    multi-instance target. On a bridge with neither member the artefact named
+    state that does not exist while *looking* instantiated — a reader could not
+    tell a derived property from boilerplate. (#3307)
+    """
+    from audit_core.phases.p2_threat_modeling.world_model import (
+        run_cross_instance_invariants,
+    )
+    (tmp_path / "contracts").mkdir()
+    (tmp_path / "contracts" / "Bridge.sol").write_text(
+        "contract Bridge {\n"
+        "  mapping(address => mapping(address => uint256)) public routerBalances;\n"
+        "}\n"
+    )
+    dep = {"sameAddressMap": [{"chains": ["ethereum", "polygon"]}]}
+    out = run_cross_instance_invariants(tmp_path, deployment_set=dep)
+    invs = out.get("invariants") or []
+    cons = next(i for i in invs if i["family"] == "conservation")
+    assert "routerBalances" in cons["expression"]
+    assert "totalBorrows" not in cons["expression"]
+    assert "bound to target state" in cons["confidence"]
+
+
+def test_unparameterised_families_are_labelled_schemas_not_bound(tmp_path):
+    """A family with no state placeholder must not claim to be bound. (#3307)"""
+    from audit_core.phases.p2_threat_modeling.world_model import (
+        run_cross_instance_invariants,
+    )
+    (tmp_path / "contracts").mkdir()
+    (tmp_path / "contracts" / "B.sol").write_text(
+        "contract B { mapping(address => uint256) public bal; }\n"
+    )
+    dep = {"sameAddressMap": [{"chains": ["a", "b"]}]}
+    out = run_cross_instance_invariants(tmp_path, deployment_set=dep)
+    for i in out.get("invariants") or []:
+        if "{" not in i["expression"] and i["family"] != "conservation":
+            assert "schema" in i["confidence"]
+
+
+def test_no_value_state_leaves_the_template_explicitly_uninstantiated(tmp_path):
+    """With nothing to bind, say so rather than emit a plausible-looking expr."""
+    from audit_core.phases.p2_threat_modeling.world_model import (
+        run_cross_instance_invariants,
+    )
+    (tmp_path / "contracts").mkdir()
+    (tmp_path / "contracts" / "N.sol").write_text("contract N { uint256 x; }\n")
+    dep = {"sameAddressMap": [{"chains": ["a", "b"]}]}
+    out = run_cross_instance_invariants(tmp_path, deployment_set=dep)
+    cons = next(
+        (i for i in (out.get("invariants") or []) if i["family"] == "conservation"),
+        None,
+    )
+    if cons is not None and "{ledger}" in cons["expression"]:
+        assert "template" in cons["confidence"]

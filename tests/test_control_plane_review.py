@@ -159,3 +159,88 @@ def test_file_order_is_deterministic(tmp_path):
         (tmp_path / "src" / name).write_text("contract X {}\n")
     got = [f.name for f in cps._collect_source_files(tmp_path, tmp_path)]
     assert got == sorted(got)
+
+
+def test_signature_recovery_helpers_are_not_a_fund_movement_power():
+    """`recover\\w*` must not turn ECDSA helpers into an `_rescuer` actor.
+
+    The regression: on a contract with no admin whatsoever, EMERGENCY_PATTERN's
+    `recover\\w*` branch matched the `internal pure` helpers
+    `recoverFulfillSignature` / `recoverCancelSignature` and the prose words
+    `recovered` / `recovering` / `recovers`, fabricating an `_rescuer` holding
+    "emergency fund movement" — which then propagated into the privilege
+    matrix, a trust boundary, and a p2 attack tree. (#3306)
+    """
+    import audit_core.phases.p1_fingerprinting.control_plane_scan as cps
+    res = cps._FileScanResult(
+        path="TransactionManager.sol",
+        emergency_functions=[
+            "recoverfulfillsignature", "recovercancelsignature",
+            "recovered", "recovering", "recovers",
+        ],
+        # what `_scan_file` would collect: the pure helpers are absent, since
+        # they are not state-changing.
+        state_changing_functions=["prepare", "fulfill", "cancel"],
+    )
+    actors = cps._build_actors([res], [])
+    assert not any(
+        "emergency fund movement" in p for a in actors for p in a.powers
+    )
+    assert not any(a.name == "_rescuer" for a in actors)
+
+
+def test_real_rescue_function_still_surfaces_when_declared():
+    """The #2996 behaviour is preserved for a genuine, declared drain path."""
+    import audit_core.phases.p1_fingerprinting.control_plane_scan as cps
+    res = cps._FileScanResult(
+        path="V.sol",
+        emergency_functions=["emergencywithdraw", "rescuetokens"],
+        state_changing_functions=["emergencywithdraw", "rescuetokens", "deposit"],
+    )
+    actors = cps._build_actors([res], [])
+    assert any("emergency fund movement" in p for a in actors for p in a.powers)
+
+
+def test_nested_contracts_lib_is_not_treated_as_a_dependency_root():
+    """`contracts/lib/` is target source; only a top-level `lib/` is vendored.
+
+    Matching `lib` at any depth dropped 3 of Connext NXTP's 6 in-scope files
+    from every consumer of the shared selector. (#3306)
+    """
+    import tempfile
+    from pathlib import Path
+
+    from audit_core.sol_scope import select_sol_sources
+    with tempfile.TemporaryDirectory() as td:
+        repo = Path(td)
+        (repo / "contracts" / "lib").mkdir(parents=True)
+        (repo / "contracts" / "lib" / "LibAsset.sol").write_text("library A {}")
+        (repo / "contracts" / "Main.sol").write_text("contract M {}")
+        (repo / "lib" / "forge-std").mkdir(parents=True)
+        (repo / "lib" / "forge-std" / "Test.sol").write_text("contract T {}")
+        sel = select_sol_sources(repo, {})
+        assert "contracts/lib/LibAsset.sol" in sel.files
+        assert "contracts/Main.sol" in sel.files
+        assert not any(f.startswith("lib/") for f in sel.files)
+
+
+def test_pipeline_generated_trees_are_excluded_even_when_in_scope():
+    """audit-output/ and scribble/ hold the pipeline's own copies of the source.
+
+    Both matched an `inScope` entry by substring and were re-scanned as if they
+    were the originals, double-reporting every finding. (#3305)
+    """
+    import tempfile
+    from pathlib import Path
+
+    from audit_core.sol_scope import select_sol_sources
+    with tempfile.TemporaryDirectory() as td:
+        repo = Path(td)
+        (repo / "contracts").mkdir()
+        (repo / "contracts" / "Main.sol").write_text("contract M {}")
+        for gen in ("audit-output/p1_fingerprinting/flattened", "scribble/contracts"):
+            (repo / gen).mkdir(parents=True)
+            (repo / gen / "Main.sol").write_text("contract M {}")
+        sel = select_sol_sources(repo, {"inScope": ["contracts/Main.sol"]})
+        assert sel.files == ["contracts/Main.sol"]
+        assert any("pipeline-generated" in r for r in sel.excluded.values())

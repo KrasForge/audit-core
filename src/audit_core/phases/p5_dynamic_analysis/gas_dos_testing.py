@@ -67,12 +67,27 @@ _EXTERNAL_CALL = re.compile(
 )
 # A storage-ish write inside a loop: indexed assignment, .push, or delete.
 _STORAGE_WRITE = re.compile(r"\w+\[[^\]]*\]\s*=(?!=)|\.push\s*\(|\bdelete\s+\w")
-_PUSH = re.compile(r"(\w+)\.push\s*\(")
+# The collection is captured *through* any index/key access, so a push into a
+# per-user list — ``activeTransactionBlocks[user].push(x)``, where the character
+# before ``.push`` is ``]`` — attributes growth to the mapping rather than
+# matching nothing. Without this the collection never entered ``growable`` and
+# its loop could not be classified caller-growable. (#3305)
+_PUSH = re.compile(r"(\w+)\s*(?:\[[^\]]*\]\s*)*\.push\s*\(")
 # An explicit numeric *upper* bound (`i < 100`, `i <= 8`) caps the iteration
 # count. `<`/`<=` only — `> 0` is a decreasing loop's lower bound, not a cap.
 _NUMERIC_CAP = re.compile(r"<=?\s*\d+\b")
 _STATE_ARRAY = re.compile(
     r"^\s*[\w.\[\]]+\[\]\s+(?:public|private|internal)?\s*\w+\s*;", re.MULTILINE
+)
+# A mapping whose *value* is a dynamic array — ``mapping(address => uint256[])
+# activeTransactionBlocks;``. This is the commonest caller-growable collection
+# there is (a per-user list), and matching only the bare ``T[] name;`` spelling
+# missed all of them: on Connext NXTP the unbounded per-user array whose full
+# rewrite costs a measured 3,027 gas *per element* — the mechanism behind a
+# permanent, unrecoverable fund freeze — produced zero hotspots. (#3305)
+_STATE_ARRAY_MAPPING = re.compile(
+    r"^\s*mapping\s*\(.*?\[\]\s*\)\s*(?:public|private|internal)?\s*(\w+)\s*;",
+    re.MULTILINE | re.DOTALL,
 )
 _PUBLIC_FN = re.compile(r"\bfunction\s+\w+\s*\([^)]*\)[^{;]*\b(public|external)\b")
 # A dynamic-array parameter (`address[] calldata users`, `uint256[] memory ids`).
@@ -118,6 +133,14 @@ def _enclosing_function(text: str, index: int) -> str:
     for m in _FUNC_RE.finditer(text, 0, index):
         last = m.group(1)
     return last
+
+
+def _function_start(text: str, index: int) -> int:
+    """Offset where the function enclosing *index* begins (0 when none)."""
+    start = 0
+    for m in _FUNC_RE.finditer(text, 0, index):
+        start = m.start()
+    return start
 
 
 def _enclosing_array_params(text: str, index: int) -> set[str]:
@@ -184,6 +207,35 @@ def _loop_body(text: str, after_paren: int) -> tuple[str, int, int] | None:
     return text[j:semi + 1], j, semi + 1
 
 
+#: ``uint256 newLength = someArray.length - 1;`` — a local bound to a collection
+#: length. The loop then reads ``i < newLength + 1``, which mentions no
+#: ``.length`` at all.
+_LEN_ALIAS_RE = re.compile(
+    r"\b(?:u?int\d*)\s+(\w+)\s*=\s*([^;]*?\.length[^;]*);"
+)
+
+
+def _resolve_length_aliases(condition: str, scope: str) -> str:
+    """Inline local ``.length`` aliases into *condition*.
+
+    A loop bound reached through a local reads as constant to a textual
+    classifier: ``removeUserActiveBlocks`` computes
+    ``uint256 newLength = activeTransactionBlocks[user].length - 1;`` and then
+    loops ``i < newLength + 1``. With no ``.length`` in the condition the growth
+    class fell through to ``O(n)-bounded``, so the unbounded per-user array that
+    permanently bricks a victim's exit was never classified ``O(n)-user`` and
+    never reported. One level of substitution is enough for the idiom and keeps
+    this terminating. (#3305)
+    """
+    for m in _LEN_ALIAS_RE.finditer(scope):
+        local, expr = m.group(1), m.group(2)
+        if re.search(rf"\b{re.escape(local)}\b", condition):
+            condition = re.sub(
+                rf"\b{re.escape(local)}\b", f"({expr})", condition,
+            )
+    return condition
+
+
 def _growth_class(condition: str, growable: set[str]) -> str:
     # An explicit numeric upper bound (`i < arr.length && i < 100`) caps the
     # iteration count regardless of any `.length` term — it never scales with
@@ -191,7 +243,11 @@ def _growth_class(condition: str, growable: set[str]) -> str:
     if _NUMERIC_CAP.search(condition):
         return "O(1)"
     if ".length" in condition:
-        base = re.search(r"(\w+)\.length", condition)
+        # Allow index/key access between the collection and ``.length``:
+        # ``activeTransactionBlocks[user].length`` has ``]`` immediately before
+        # ``.length``, so a bare ``(\w+)\.length`` matched nothing and every
+        # per-user collection classified as merely bounded. (#3305)
+        base = re.search(r"(\w+)\s*(?:\[[^\]]*\]\s*)*\.length", condition)
         if base and base.group(1) in growable:
             return "O(n)-user"
         return "O(n)-bounded"
@@ -276,7 +332,7 @@ def _scan_file(rel: str, raw_text: str) -> list[GasHotspot]:
     state_arrays = {
         m.group(0).strip().rstrip(";").split()[-1]
         for m in _STATE_ARRAY.finditer(text)
-    }
+    } | {m.group(1) for m in _STATE_ARRAY_MAPPING.finditer(text)}
     for pm in _PUSH.finditer(text):
         # Externally reachable at the *push site*, not anywhere in the file. (#2307)
         if pm.group(1) in state_arrays and _externally_reachable_at(text, pm.start()):
@@ -301,7 +357,13 @@ def _scan_file(rel: str, raw_text: str) -> list[GasHotspot]:
         # caller can pass a huge array and push an unbounded loop past the gas
         # limit (classic batch-array DoS).
         loop_growable = growable | _enclosing_array_params(text, lm.start())
-        growth = _growth_class(condition, loop_growable)
+        # Inline any local that aliases a collection length, so a bound reached
+        # through a local is classified on what it actually tracks. (#3305)
+        fn_start = _function_start(text, lm.start())
+        growth = _growth_class(
+            _resolve_length_aliases(condition, text[fn_start:lm.start()]),
+            loop_growable,
+        )
         header_snip = text[lm.start():open_idx].strip()[:160]
 
         if _EXTERNAL_CALL.search(body):

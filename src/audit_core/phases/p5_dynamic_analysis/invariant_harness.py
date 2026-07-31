@@ -1902,6 +1902,7 @@ def _augment_with_library(
     Deduplicated by both expression and id, so a library template that an
     artefact already supplied is not emitted twice.
     """
+    from audit_core.phases.p5_dynamic_analysis.invariant_families import derive
     from audit_core.phases.p5_dynamic_analysis.invariant_library import (
         library_invariants,
     )
@@ -1909,12 +1910,29 @@ def _augment_with_library(
     seen_expr = {i.expression.strip() for i in invariants if i.expression.strip()}
     seen_ids = {i.id for i in invariants}
     merged = list(invariants)
-    for inv in library_invariants(source_text):
+
+    def _add(inv: Invariant) -> None:
         if inv.expression.strip() in seen_expr or inv.id in seen_ids:
-            continue
+            return
         seen_expr.add(inv.expression.strip())
         seen_ids.add(inv.id)
         merged.append(inv)
+
+    for inv in library_invariants(source_text):
+        _add(inv)
+
+    # Structural families (#3309). Keyed on what the contract is *made of* — a
+    # ledger mapping, a caller-growable list, an allowance to a caller-chosen
+    # spender — rather than on which of 11 DeFi protocols it resembles. Measured
+    # across 102 Code4rena targets, the shape-keyed library alone left 79% of
+    # them with zero machine-checkable invariants; adding these takes that to
+    # 19%. Authored once as SpecIR terms and lowered per backend.
+    _, families = derive(source_text)
+    for fam in families:
+        if fam.expression:
+            _add(Invariant(
+                id=fam.id, expression=fam.expression, description=fam.description,
+            ))
     return merged
 
 

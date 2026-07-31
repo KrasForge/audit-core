@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from dataclasses import asdict
 from pathlib import Path
 from unittest.mock import patch
@@ -15,10 +16,13 @@ from audit_core.models import (
     StaticAnalysisRun,
 )
 from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
+    _GENERATED_DIRS,
     _RE_EXTERNAL_CALL,
     TOOL_NAMES,
     _build_filter_paths,
     _collect_rs_source_files,
+    _coverage_verdict,
+    _dependency_remappings,
     _detect_dangling_transient,
     _detect_lock_scope,
     _detect_lock_type,
@@ -32,6 +36,7 @@ from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
     _find_shared_state_conflicts,
     _in_scope_rs_files,
     _in_scope_sol_files,
+    _mythril_fatal_error,
     _normalize_severity,
     _parse_4naly3er_md,
     _parse_aderyn_json,
@@ -48,6 +53,7 @@ from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
     _parse_solhint_text,
     _parse_soroban_functions,
     _parse_wake_text,
+    _pragma_solc_version,
     _strip_comments,
     run_aderyn,
     run_cargo_audit,
@@ -144,20 +150,44 @@ class TestStaticAnalysisModels:
 
 
 class TestBuildFilterPaths:
-    def test_empty_scope(self):
-        assert _build_filter_paths({}) == []
+    """The scope's own exclusions, always plus the pipeline's generated trees.
 
-    def test_with_out_of_scope(self):
+    audit-core writes ``.sol`` into ``audit-output/`` itself (p1 flattened
+    copies, p5 scaffolds), so a whole-tree scanner must never be pointed at it
+    regardless of how the engagement was scoped. (#3303)
+    """
+
+    @staticmethod
+    def _generated():
+        return [f"{d}/" for d in sorted(_GENERATED_DIRS)]
+
+    def test_empty_scope_still_excludes_generated_trees(self):
+        assert _build_filter_paths({}) == self._generated()
+
+    def test_with_out_of_scope_keeps_scope_entries_first(self):
         scope = {"outOfScope": ["test/", "lib/"]}
-        assert _build_filter_paths(scope) == ["test/", "lib/"]
+        assert _build_filter_paths(scope) == ["test/", "lib/"] + self._generated()
 
     def test_empty_out_of_scope(self):
         scope = {"outOfScope": []}
-        assert _build_filter_paths(scope) == []
+        assert _build_filter_paths(scope) == self._generated()
 
     def test_filters_empty_strings(self):
         scope = {"outOfScope": ["test/", "", "lib/"]}
-        assert _build_filter_paths(scope) == ["test/", "lib/"]
+        assert _build_filter_paths(scope) == ["test/", "lib/"] + self._generated()
+
+    def test_generated_tree_is_never_duplicated(self):
+        scope = {"outOfScope": ["out/", "custom/"]}
+        got = _build_filter_paths(scope)
+        assert got.count("out/") == 1
+        assert "custom/" in got
+
+    def test_audit_output_is_always_excluded(self):
+        # The regression this guards: a scope.json listing only node_modules/
+        # and out/ left the pipeline's own audit-output/ tree in the scan.
+        assert "audit-output/" in _build_filter_paths(
+            {"outOfScope": ["node_modules/", "out/"]}
+        )
 
 
 # ── in-scope sol files ─────────────────────────────────────────────────────
@@ -1301,7 +1331,9 @@ class TestRunStandardStaticAnalyzers:
                 output_dir=tmp_path,
             )
 
-        assert result.runs[0].pathFilters == ["test/", "mock/"]
+        assert result.runs[0].pathFilters[:2] == ["test/", "mock/"]
+        # ...plus the always-on generated-tree exclusions (#3303)
+        assert "audit-output/" in result.runs[0].pathFilters
 
     def test_saves_summary(self, tmp_path: Path):
         result = run_standard_static_analyzers(
@@ -3509,7 +3541,12 @@ class TestRunSemgrepRust:
         }]})
         with patch(f"{MOD}.run", return_value=_FakeResult(stdout=out)) as m:
             result = run_semgrep_rust(tmp_path, output_dir=tmp_path)
-        assert m.call_args[0][0] == ["semgrep", "--config", "p/rust", "--json", "."]
+        cmd = m.call_args[0][0]
+        assert cmd[:4] == ["semgrep", "--config", "p/rust", "--json"]
+        assert cmd[-1] == "."
+        # The pipeline's own generated trees must be excluded, or semgrep
+        # reports against audit-output/'s flattened copies of the sources.
+        assert "--exclude" in cmd and "audit-output" in cmd
         assert result.tool == "semgrep-rust"
         assert result.status == "ok"
         assert len(result.findings) == 1
@@ -3654,3 +3691,240 @@ class TestSolhintFlatShapeSummariesAreNotFindings:
                  "message": "m", "line": 1, "column": 1}]
         findings = _parse_solhint_json(json.dumps(data))
         assert len(findings) == 1 and findings[0].detector == "r"
+
+
+# ── #3303: analyzers that failed must not read as clean coverage ───────────
+
+
+class TestPragmaSolcVersion:
+    """mythril compiles with its own default solc unless told otherwise."""
+
+    def test_exact_pin(self, tmp_path: Path):
+        f = tmp_path / "A.sol"
+        f.write_text("// SPDX\npragma solidity 0.8.4;\ncontract A {}\n")
+        assert _pragma_solc_version(f) == "0.8.4"
+
+    def test_caret_range(self, tmp_path: Path):
+        f = tmp_path / "A.sol"
+        f.write_text("pragma solidity ^0.8.20;\n")
+        assert _pragma_solc_version(f) == "0.8.20"
+
+    def test_bounded_range_picks_highest_literal(self, tmp_path: Path):
+        f = tmp_path / "A.sol"
+        f.write_text("pragma solidity >=0.7.0 <0.9.0;\n")
+        assert _pragma_solc_version(f) == "0.9.0"
+
+    def test_no_pragma(self, tmp_path: Path):
+        f = tmp_path / "A.sol"
+        f.write_text("contract A {}\n")
+        assert _pragma_solc_version(f) == ""
+
+    def test_unreadable_file_does_not_raise(self, tmp_path: Path):
+        assert _pragma_solc_version(tmp_path / "nope.sol") == ""
+
+
+class TestMythrilFatalError:
+    """`myth analyze -o json` exits 0 while reporting a fatal compile error."""
+
+    def test_success_false_is_detected(self):
+        raw = json.dumps({"success": False, "error": "SolidityVersionMismatch"})
+        assert "SolidityVersionMismatch" in _mythril_fatal_error(raw)
+
+    def test_successful_run_is_not_flagged(self):
+        raw = json.dumps({"success": True, "issues": []})
+        assert _mythril_fatal_error(raw) == ""
+
+    def test_non_json_is_not_flagged(self):
+        assert _mythril_fatal_error("some text") == ""
+        assert _mythril_fatal_error("") == ""
+
+    def test_run_records_error_when_every_target_failed(self, tmp_path: Path):
+        # The regression: mythril exits 0 on a fatal compile error, so keying
+        # status off the exit code filed a crash as a clean pass.
+        (tmp_path / "A.sol").write_text("pragma solidity 0.8.4;\ncontract A {}\n")
+        raw = json.dumps({"success": False, "error": "Solc experienced a fatal error"})
+        with patch(f"{MOD}.run", return_value=_FakeResult(stdout=raw, returncode=0)):
+            r = run_mythril(tmp_path, ["A.sol"], output_dir=tmp_path)
+        assert r.status == "error"
+        assert "UNKNOWN, not clean" in (r.error or "")
+
+    def test_run_passes_solv_from_the_pragma(self, tmp_path: Path):
+        (tmp_path / "A.sol").write_text("pragma solidity 0.8.4;\ncontract A {}\n")
+        with patch(f"{MOD}.run", return_value=_FakeResult(stdout="{}")) as m:
+            run_mythril(tmp_path, ["A.sol"], output_dir=tmp_path)
+        cmd = m.call_args[0][0]
+        assert "--solv" in cmd and cmd[cmd.index("--solv") + 1] == "0.8.4"
+
+
+class TestDependencyRemappings:
+    """Staging wake's isolated project must carry the target's remappings."""
+
+    def test_node_modules_scoped_package(self, tmp_path: Path):
+        pkg = tmp_path / "node_modules" / "@openzeppelin" / "contracts"
+        pkg.mkdir(parents=True)
+        remaps = _dependency_remappings(tmp_path)
+        assert any(r.startswith("@openzeppelin/contracts/=") for r in remaps)
+        assert all(Path(r.split("=", 1)[1]).is_absolute() for r in remaps)
+
+    def test_remappings_txt_is_honoured(self, tmp_path: Path):
+        (tmp_path / "node_modules" / "@openzeppelin").mkdir(parents=True)
+        (tmp_path / "remappings.txt").write_text(
+            "@openzeppelin/=node_modules/@openzeppelin/\n"
+        )
+        remaps = _dependency_remappings(tmp_path)
+        assert any(r.startswith("@openzeppelin/=") for r in remaps)
+
+    def test_remappings_txt_entry_pointing_nowhere_is_dropped(self, tmp_path: Path):
+        (tmp_path / "remappings.txt").write_text("ghost/=does/not/exist/\n")
+        assert _dependency_remappings(tmp_path) == []
+
+    def test_no_dependencies(self, tmp_path: Path):
+        assert _dependency_remappings(tmp_path) == []
+
+    def test_staged_project_carries_the_remappings(self, tmp_path: Path):
+        # The regression: staging only the in-scope sources left every external
+        # import unresolvable, so wake died with a ParserError and found nothing.
+        (tmp_path / "node_modules" / "@openzeppelin" / "contracts").mkdir(parents=True)
+        src = tmp_path / "A.sol"
+        src.write_text('import "@openzeppelin/contracts/X.sol";\n')
+        from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
+            _stage_wake_project,
+        )
+        staged = _stage_wake_project(tmp_path, ["A.sol"])
+        assert staged is not None
+        cfg = (staged / "wake.toml").read_text()
+        assert "@openzeppelin/contracts/=" in cfg
+        shutil.rmtree(staged, ignore_errors=True)
+
+
+class TestDegradedReflectsErroredRuns:
+    """A partial run is degraded coverage, not clean coverage."""
+
+    def test_errored_run_degrades_even_when_others_succeed(self, tmp_path: Path):
+        runs = [
+            StaticAnalysisRun(tool="ok-tool", status="ok"),
+            StaticAnalysisRun(tool="slither", status="error", returnCode=1),
+        ]
+        notes, degraded = _coverage_verdict(runs, "")
+        assert degraded is True
+        assert "DEGRADED COVERAGE" in notes
+        assert "slither" in notes
+
+    def test_all_ok_stays_clean(self, tmp_path: Path):
+        runs = [StaticAnalysisRun(tool="a", status="ok"),
+                StaticAnalysisRun(tool="b", status="ok")]
+        notes, degraded = _coverage_verdict(runs, "")
+        assert degraded is False
+        assert "DEGRADED COVERAGE" not in notes
+
+    def test_skipped_runs_do_not_degrade_on_their_own(self, tmp_path: Path):
+        runs = [StaticAnalysisRun(tool="a", status="ok"),
+                StaticAnalysisRun(tool="b", status="skipped")]
+        assert _coverage_verdict(runs, "")[1] is False
+
+
+class TestLibIsOnlyADependencyRootAtTheRepoRoot:
+    """`contracts/lib/` is target source; `lib/` is a vendored dependency root."""
+
+    def test_nested_contracts_lib_is_in_scope(self, tmp_path: Path):
+        # The regression: matching "lib" at any depth dropped 3 of the 6
+        # in-scope files on Connext NXTP, and because the survivors import them
+        # wake's staged project could not compile at all. (#3303)
+        (tmp_path / "contracts" / "lib").mkdir(parents=True)
+        (tmp_path / "contracts" / "lib" / "LibAsset.sol").write_text("contract A {}")
+        (tmp_path / "contracts" / "Main.sol").write_text("contract M {}")
+        got = _in_scope_sol_files(tmp_path, {})
+        assert "contracts/lib/LibAsset.sol" in got
+        assert "contracts/Main.sol" in got
+
+    def test_root_lib_is_still_excluded(self, tmp_path: Path):
+        (tmp_path / "lib" / "forge-std" / "src").mkdir(parents=True)
+        (tmp_path / "lib" / "forge-std" / "src" / "Test.sol").write_text("contract T {}")
+        (tmp_path / "contracts").mkdir()
+        (tmp_path / "contracts" / "Main.sol").write_text("contract M {}")
+        assert _in_scope_sol_files(tmp_path, {}) == ["contracts/Main.sol"]
+
+    def test_root_node_modules_is_still_excluded(self, tmp_path: Path):
+        (tmp_path / "node_modules" / "@oz").mkdir(parents=True)
+        (tmp_path / "node_modules" / "@oz" / "X.sol").write_text("contract X {}")
+        (tmp_path / "contracts").mkdir()
+        (tmp_path / "contracts" / "Main.sol").write_text("contract M {}")
+        assert _in_scope_sol_files(tmp_path, {}) == ["contracts/Main.sol"]
+
+    def test_tests_are_still_excluded_at_any_depth(self, tmp_path: Path):
+        (tmp_path / "contracts" / "test").mkdir(parents=True)
+        (tmp_path / "contracts" / "test" / "Helper.sol").write_text("contract H {}")
+        (tmp_path / "contracts" / "Main.sol").write_text("contract M {}")
+        assert _in_scope_sol_files(tmp_path, {}) == ["contracts/Main.sol"]
+
+    def test_scribble_instrumented_copy_is_excluded(self, tmp_path: Path):
+        # p5's scribble_arm writes an instrumented copy of the target here;
+        # re-scanning it double-counts every finding. (#3303)
+        (tmp_path / "scribble" / "contracts").mkdir(parents=True)
+        (tmp_path / "scribble" / "contracts" / "Main.sol").write_text("contract M {}")
+        (tmp_path / "contracts").mkdir()
+        (tmp_path / "contracts" / "Main.sol").write_text("contract M {}")
+        assert _in_scope_sol_files(tmp_path, {}) == ["contracts/Main.sol"]
+
+    def test_staging_keeps_nested_lib_sources(self, tmp_path: Path):
+        from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
+            _stage_wake_project,
+        )
+        (tmp_path / "contracts" / "lib").mkdir(parents=True)
+        (tmp_path / "contracts" / "lib" / "LibAsset.sol").write_text("contract A {}")
+        (tmp_path / "contracts" / "Main.sol").write_text("contract M {}")
+        staged = _stage_wake_project(
+            tmp_path, ["contracts/Main.sol", "contracts/lib/LibAsset.sol"]
+        )
+        assert staged is not None
+        assert (staged / "contracts" / "lib" / "LibAsset.sol").is_file()
+        shutil.rmtree(staged, ignore_errors=True)
+
+    def test_staging_still_drops_a_root_lib_dependency(self, tmp_path: Path):
+        from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
+            _stage_wake_project,
+        )
+        (tmp_path / "lib" / "forge-std").mkdir(parents=True)
+        (tmp_path / "lib" / "forge-std" / "Test.sol").write_text("contract T {}")
+        (tmp_path / "contracts").mkdir()
+        (tmp_path / "contracts" / "Main.sol").write_text("contract M {}")
+        staged = _stage_wake_project(
+            tmp_path, ["contracts/Main.sol", "lib/forge-std/Test.sol"]
+        )
+        assert staged is not None
+        assert not (staged / "lib").exists()
+        shutil.rmtree(staged, ignore_errors=True)
+
+
+class TestNestedLibIsOwnSourceButVendoredIsNot:
+    """`contracts/lib/X.sol` is ours; `contracts/lib/<pkg>/…` is vendored. (#3308)"""
+
+    def test_own_nested_lib_sources_are_kept(self, tmp_path: Path):
+        from audit_core.sol_scope import select_sol_sources
+        (tmp_path / "contracts" / "lib").mkdir(parents=True)
+        (tmp_path / "contracts" / "lib" / "LibAsset.sol").write_text("library A {}")
+        (tmp_path / "contracts" / "Main.sol").write_text("contract M {}")
+        assert set(select_sol_sources(tmp_path, {}).files) == {
+            "contracts/lib/LibAsset.sol", "contracts/Main.sol",
+        }
+
+    def test_vendored_package_under_nested_lib_is_dropped(self, tmp_path: Path):
+        # The regression: root-anchoring `lib` un-excluded the target's own
+        # library folder (right) AND pulled OpenZeppelin's governance loops in
+        # as target source (wrong).
+        from audit_core.sol_scope import select_sol_sources
+        oz = tmp_path / "contracts" / "lib" / "openzeppelin-contracts" / "governance"
+        oz.mkdir(parents=True)
+        (oz / "Governor.sol").write_text("contract G {}")
+        (tmp_path / "contracts" / "Main.sol").write_text("contract M {}")
+        sel = select_sol_sources(tmp_path, {})
+        assert sel.files == ["contracts/Main.sol"]
+        assert any("lib/openzeppelin-contracts" in r for r in sel.excluded.values())
+
+    def test_root_lib_package_still_dropped(self, tmp_path: Path):
+        from audit_core.sol_scope import select_sol_sources
+        (tmp_path / "lib" / "forge-std" / "src").mkdir(parents=True)
+        (tmp_path / "lib" / "forge-std" / "src" / "Test.sol").write_text("contract T {}")
+        (tmp_path / "contracts").mkdir()
+        (tmp_path / "contracts" / "Main.sol").write_text("contract M {}")
+        assert select_sol_sources(tmp_path, {}).files == ["contracts/Main.sol"]

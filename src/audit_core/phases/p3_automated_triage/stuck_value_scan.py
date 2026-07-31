@@ -268,8 +268,20 @@ def _decl_line(text: str, contract: _Contract, name: str) -> int:
     return _line_of(text, contract.start)
 
 
-def _candidate_names(text: str) -> list[str]:
-    """Value-holding state-variable names worth checking for a missing drain."""
+def value_holding_names(text: str) -> list[str]:
+    """Every value-holding state variable, selected by **type** alone.
+
+    The whole value surface — including a plain per-holder ledger like
+    ``mapping(address => mapping(address => uint256)) routerBalances`` — with no
+    name heuristic applied. This is the *survey* set: what a value-flow map must
+    cover to describe how much of the contract it examined.
+
+    Distinct from :func:`_candidate_names`, which narrows this by name for the
+    sink-with-no-drain template. Conflating the two made ``nodesAnalyzed`` count
+    the narrow set, so a contract whose entire value surface is a per-holder
+    ledger reported "0 value node(s)" — a vacuous map that read as a clean
+    survey. (#3304)
+    """
     names: list[str] = []
     seen: set[str] = set()
     for rx in (_MAPPING_DECL_RE, _SCALAR_DECL_RE):
@@ -279,11 +291,20 @@ def _candidate_names(text: str) -> list[str]:
                 continue
             if _is_accumulator(name):
                 continue  # rate/index accumulator, not a balance
-            if not _VALUE_NAME_RE.search(name):
-                continue
             seen.add(name)
             names.append(name)
     return names
+
+
+def _candidate_names(text: str) -> list[str]:
+    """Value-holding state-variable names worth checking for a missing drain.
+
+    A strict subset of :func:`value_holding_names`: the name filter keeps a
+    plain per-holder ``balance``/``funds`` out, because such a ledger normally
+    *does* have a withdraw path and flagging it would be noise. Deliberate for
+    this template — see ``_VALUE_NAME_RE``.
+    """
+    return [n for n in value_holding_names(text) if _VALUE_NAME_RE.search(n)]
 
 
 # The credited-but-no-drain decision is delegated to the shared negative-space
