@@ -27,7 +27,7 @@ from audit_core.models import (
     ValueCustody,
     ValueFlow,
 )
-from audit_core.runner import log, run, save_raw, which
+from audit_core.runner import log, run, save_raw, slither_compile_flags, which
 
 PHASE = "1.2.3"
 
@@ -2437,7 +2437,8 @@ def _run_slither_call_graph(repo: Path) -> str | None:
         return None
     _log("slither --print call-graph")
     r = run(
-        ["slither", ".", "--print", "call-graph", "--no-fail"],
+        ["slither", ".", "--print", "call-graph", "--no-fail",
+         *slither_compile_flags(repo)],
         cwd=repo,
         timeout=300,
     )

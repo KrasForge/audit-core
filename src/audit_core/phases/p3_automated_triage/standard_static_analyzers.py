@@ -28,7 +28,14 @@ from audit_core.models import (
     StaticAnalysisRun,
 )
 from audit_core.phases.p3_automated_triage._solparse import strip_noncode
-from audit_core.runner import log, run, save_raw, semgrep_env, which
+from audit_core.runner import (
+    log,
+    run,
+    save_raw,
+    semgrep_env,
+    slither_compile_flags,
+    which,
+)
 
 PHASE = "3.1.1"
 
@@ -151,9 +158,19 @@ def _normalize_severity(tool: str, raw: str) -> str:
 # ── path-filter helpers ────────────────────────────────────────────────────
 
 def _build_filter_paths(scope: dict) -> list[str]:
-    """Build ``--filter-paths`` list from scope.json ``outOfScope``."""
-    out = scope.get("outOfScope", [])
-    return [p for p in out if p] if out else []
+    """Build ``--filter-paths`` list from scope.json ``outOfScope``.
+
+    The pipeline's own generated trees are always appended, whether or not the
+    engagement listed them. audit-core writes ``.sol`` into ``audit-output/``
+    itself — p1's flattened copies, p5's handler and invariant scaffolds — so a
+    whole-tree scanner re-analyses the pipeline's output as if it were target
+    source, double-counting findings and anchoring them to paths that do not
+    exist in the repo. Relying on ``scope.outOfScope`` to carry the exclusion
+    made that dependent on how the engagement was scoped: a scope.json listing
+    only ``node_modules/`` and ``out/`` left the generated tree in. (#3306)
+    """
+    out = [p for p in scope.get("outOfScope", []) or [] if p]
+    return out + [f"{d}/" for d in sorted(_GENERATED_DIRS) if f"{d}/" not in out]
 
 
 def _filter_paths_arg(filters: list[str]) -> list[str]:
@@ -161,6 +178,45 @@ def _filter_paths_arg(filters: list[str]) -> list[str]:
     if not filters:
         return []
     return ["--filter-paths", "|".join(filters)]
+
+
+def _coverage_verdict(
+    runs: list[StaticAnalysisRun], notes: str
+) -> tuple[str, bool]:
+    """Fold errored runs into the artefact's ``notes`` and ``degraded`` flag.
+
+    An analyzer that errored examined nothing, yet its zero findings land in
+    ``static-analysis.json`` indistinguishable from a clean scan. Keying
+    ``degraded`` solely off "did ANY tool succeed" meant four dead analyzers
+    among 96 runs still reported ``degraded: false``, and the only way to
+    notice was to walk ``runs[].status`` by hand. A partial run is degraded
+    coverage, not clean coverage. (#1279, #1027, #2713, #3306)
+    """
+    errored = [r for r in runs if r.status == "error"]
+    if errored:
+        detail = ", ".join(
+            r.tool + (f" (rc={r.returnCode})" if r.returnCode is not None else "")
+            for r in errored[:10]
+        )
+        notes = (notes + "\n" if notes else "") + (
+            f"DEGRADED COVERAGE: {len(errored)} of {len(runs)} analyzer run(s) "
+            f"errored and examined nothing — their zero findings are UNKNOWN, "
+            f"not clean: {detail}" + (" …" if len(errored) > 10 else "")
+        )
+        _log(f"WARNING: {len(errored)} analyzer run(s) errored — {detail}")
+    return notes, bool(errored) or not any(r.status == "ok" for r in runs)
+
+
+def _generated_exclude_args() -> list[str]:
+    """``--exclude`` args keeping a whole-tree scanner out of generated trees.
+
+    semgrep is pointed at ``.`` and walks everything, so without these it
+    reports against ``audit-output/p1_fingerprinting/visualizations/flattened/``
+    — the pipeline's own flattened duplicates of the in-scope sources. The
+    ``.sol`` selectors (:data:`_GENERATED_DIRS` via :func:`_in_scope_sol_files`)
+    already exclude these; the raw-tree scanners did not. (#3306)
+    """
+    return [arg for d in sorted(_GENERATED_DIRS) for arg in ("--exclude", d)]
 
 
 # ── Soroban / Rust path helpers ────────────────────────────────────────────
@@ -378,6 +434,7 @@ def run_slither(
     cmd = ["slither", ".", "--json", "-"]
     cmd += _filter_paths_arg(path_filters)
     cmd += ["--no-fail"]
+    cmd += slither_compile_flags(repo)
 
     _log(f"slither {' '.join(cmd[1:])}")
     result = run(cmd, cwd=repo)
@@ -582,6 +639,67 @@ _WAKE_STAGE_SKIP_PARTS = frozenset({
 })
 
 
+#: Dependency roots a Solidity project conventionally vendors its imports into.
+_DEP_ROOTS = ("node_modules", "lib")
+
+
+def _dependency_remappings(repo: Path) -> list[str]:
+    """The target's import remappings, rewritten against *repo*'s absolute path.
+
+    Reads ``remappings.txt`` when present, otherwise synthesises the
+    conventional ones from whatever dependency roots the repo actually vendors
+    (``node_modules/<pkg>/``, ``lib/<pkg>/``). Every target is absolute so the
+    mapping still resolves from a staged project outside the repo. Returns
+    ``[]`` for a repo with no dependencies, which is the pre-existing
+    behaviour. (#3306)
+    """
+    remaps: list[str] = []
+    seen: set[str] = set()
+
+    txt = repo / "remappings.txt"
+    if txt.is_file():
+        try:
+            lines = txt.read_text(errors="replace").splitlines()
+        except OSError:
+            lines = []
+        for line in lines:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            prefix, _, target = line.partition("=")
+            if not prefix or not target:
+                continue
+            resolved = (repo / target).resolve()
+            if not resolved.exists():
+                continue
+            # `resolve()` never returns a trailing separator, so appending one
+            # yields exactly one.
+            remaps.append(f"{prefix}={resolved}/")
+            seen.add(prefix)
+
+    # Fall back to (and top up with) the conventional vendored layouts.
+    for rootname in _DEP_ROOTS:
+        droot = repo / rootname
+        if not droot.is_dir():
+            continue
+        for pkg in sorted(droot.iterdir()):
+            if not pkg.is_dir():
+                continue
+            names = (
+                [f"{p.name}/" for p in sorted(pkg.iterdir()) if p.is_dir()]
+                if pkg.name.startswith("@") else [f"{pkg.name}/"]
+            )
+            for name in names:
+                prefix = f"{pkg.name}/{name}" if pkg.name.startswith("@") else name
+                if prefix in seen:
+                    continue
+                dest = (pkg / name.rstrip("/")) if pkg.name.startswith("@") else pkg
+                remaps.append(f"{prefix}={dest.resolve()}/")
+                seen.add(prefix)
+
+    return remaps
+
+
 def _stage_wake_project(repo: Path, sol_files: list[str]) -> Path | None:
     """Copy the in-scope ``.sol`` into a throwaway minimal wake project.
 
@@ -595,10 +713,16 @@ def _stage_wake_project(repo: Path, sol_files: list[str]) -> Path | None:
     ``forge-std``, also removes the ParserError that made wake analyse nothing.
     Returns the temp root, or ``None`` when there is nothing to stage. (#3xxx)
     """
+    # Anchor the skip at the repo root: `lib`/`node_modules` mean "vendored"
+    # only as a top-level dependency root. Matching them at any depth dropped
+    # the target's own `contracts/lib/*.sol` from the staged project while
+    # keeping the files that import them, so the graph could not compile and
+    # wake analysed nothing. (#3306)
     files = [
         f for f in (sol_files or [])
         if f and f.endswith(".sol") and (repo / f).is_file()
-        and not (set(Path(f).parts) & _WAKE_STAGE_SKIP_PARTS)
+        and Path(f).parts[:1] != ("lib",)
+        and not (set(Path(f).parts) & (_WAKE_STAGE_SKIP_PARTS - {"lib"}))
     ]
     if not files:
         return None
@@ -617,6 +741,14 @@ def _stage_wake_project(repo: Path, sol_files: list[str]) -> Path | None:
             for f in shim.glob("*.sol"):
                 shutil.copyfile(f, root / "shim" / "hardhat" / f.name)
             remaps.append("hardhat/=shim/hardhat/")
+        # Carry the target's *dependency* remappings too, rewritten to absolute
+        # paths into the original repo. Staging only the in-scope sources left
+        # every external import unresolvable, so on any target that imports
+        # OpenZeppelin — i.e. most of them — wake died with
+        # `ParserError: Source "@openzeppelin/..." not found`, exited 2, wrote
+        # no SARIF, and the pass recorded zero findings. The staging bounded
+        # memory (its purpose) by making wake analyse nothing. (#3306)
+        remaps.extend(_dependency_remappings(repo))
         cfg = "[compiler.solc]\n"
         if remaps:
             cfg += "remappings = [" + ", ".join(f'"{r}"' for r in remaps) + "]\n"
@@ -1018,6 +1150,56 @@ def prioritise_targets(
     return sorted(files, key=_key)
 
 
+_PRAGMA_RE = re.compile(r"pragma\s+solidity\s+([^;]+);")
+_SEMVER_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)")
+
+
+def _pragma_solc_version(path: Path) -> str:
+    """The concrete solc version *path*'s pragma calls for, or ``""``.
+
+    mythril compiles with whatever ``solc`` it finds — 0.8.0 in a stock
+    install — and does not honour the source pragma. On a contract pinning
+    anything else it aborts with ``SolidityVersionMismatch`` before analysing a
+    single instruction. Returns the highest version literal in the pragma,
+    which is the right pick for both an exact pin (``0.8.4``) and a caret or
+    range (``^0.8.4``, ``>=0.7.0 <0.9.0`` → the range's own floor is what solc
+    would reject, so the highest literal is the safest satisfying choice we can
+    name without a full semver solver). (#3306)
+    """
+    try:
+        text = path.read_text(errors="replace")
+    except OSError:
+        return ""
+    m = _PRAGMA_RE.search(text)
+    if not m:
+        return ""
+    versions = _SEMVER_RE.findall(m.group(1))
+    if not versions:
+        return ""
+    return ".".join(max(versions, key=lambda v: tuple(int(x) for x in v)))
+
+
+def _mythril_fatal_error(raw: str) -> str:
+    """mythril's own error string when it reports failure, else ``""``.
+
+    ``myth analyze -o json`` exits **0** while emitting
+    ``{"success": false, "error": "..."}`` for a hard compile failure, so the
+    exit code alone files a crash as a clean pass — the one failure mode a
+    reader of ``runs[].status`` cannot catch. (#3306)
+    """
+    for chunk in (raw or "").splitlines():
+        chunk = chunk.strip()
+        if not chunk.startswith("{"):
+            continue
+        try:
+            data = json.loads(chunk)
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if isinstance(data, dict) and data.get("success") is False:
+            return _as_str(data.get("error"))[:400] or "mythril reported success=false"
+    return ""
+
+
 def run_mythril(
     repo: Path,
     sol_files: list[str],
@@ -1082,10 +1264,16 @@ def run_mythril(
         _log(f"WARNING: mythril capped at {max_targets}/{len(ordered)} files — "
              f"{len(dropped)} files will NOT be analysed")
 
+    fatal: list[str] = []
     for sol in targets:
         cmd = ["myth", "analyze", sol, "--execution-timeout", "300",
                "--solver-timeout", "60", "-o", "json"]
-        _log(f"myth analyze {sol}")
+        # Pin solc to the source pragma, or mythril compiles with its default
+        # and aborts on any target that is not on that exact version. (#3306)
+        solv = _pragma_solc_version(repo / sol)
+        if solv:
+            cmd += ["--solv", solv]
+        _log(f"myth analyze {sol}" + (f" --solv {solv}" if solv else ""))
         result = run(cmd, cwd=repo, timeout=timeout_per_target)
         worst = _worst_result(worst, result)
 
@@ -1093,15 +1281,39 @@ def run_mythril(
         safe_name = Path(sol).stem
         save_raw(output_dir, f"mythril-{safe_name}", combined)
 
+        err = _mythril_fatal_error(result.stdout)
+        if err:
+            _log(f"mythril: {sol} FAILED — {err[:120]}")
+            fatal.append(f"{sol}: {err}")
+
         all_findings.extend(_parse_mythril_json(result.stdout))
 
     _log(f"mythril: {len(all_findings)} findings across {len(targets)} files")
+
+    meta = _run_meta(worst, parsed_ok=bool(all_findings))
+    # A target mythril could not even compile analysed nothing. Without this the
+    # run lands as status "ok" with zero findings — a hard failure filed as a
+    # clean pass, which is worse than an error because nothing downstream can
+    # tell it from a genuinely clean contract. (#3306)
+    if fatal and not all_findings:
+        meta["status"] = "error"
+        meta["error"] = (
+            f"mythril failed on {len(fatal)} of {len(targets)} target(s) and "
+            f"produced no findings — this is UNKNOWN, not clean: "
+            + "; ".join(fatal[:3]) + (" …" if len(fatal) > 3 else "")
+        )
+    elif fatal:
+        limitation = (limitation + " | " if limitation else "") + (
+            f"mythril failed on {len(fatal)} of {len(targets)} target(s); "
+            f"absence of findings in those files is UNKNOWN, not clean: "
+            + "; ".join(f.split(":")[0] for f in fatal[:8])
+        )
 
     return StaticAnalysisRun(
         # myth returns non-zero when it detects issues; a run that produced
         # findings is not a tool failure. A genuine crash exits non-zero with no
         # parseable output and still records as an error (#1654).
-        **_run_meta(worst, parsed_ok=bool(all_findings)),
+        **meta,
         tool="mythril",
         command="myth analyze <contracts>",
         pathFilters=[],
@@ -1147,7 +1359,9 @@ def run_semgrep(
     output_dir: Path | None = None,
 ) -> StaticAnalysisRun:
     """Run ``semgrep --config p/smart-contracts --json`` and parse findings."""
-    cmd = ["semgrep", "--config", "p/smart-contracts", "--json", "."]
+    cmd = ["semgrep", "--config", "p/smart-contracts", "--json"]
+    cmd += _generated_exclude_args()
+    cmd += ["."]
 
     _log("semgrep --config p/smart-contracts")
     result = run(cmd, cwd=repo, env=semgrep_env())
@@ -1449,6 +1663,7 @@ def run_slitherin(
     cmd = ["slither", ".", "--detect", detect_list, "--json", "-"]
     cmd += _filter_paths_arg(path_filters)
     cmd += ["--no-fail"]
+    cmd += slither_compile_flags(repo)
 
     _log(f"slitherin ({len(SLITHERIN_DETECTORS)} detectors)")
     result = run(cmd, cwd=repo)
@@ -1799,7 +2014,9 @@ def run_semgrep_rust(
     output_dir: Path | None = None,
 ) -> StaticAnalysisRun:
     """Run ``semgrep`` with Rust rules and parse findings."""
-    cmd = ["semgrep", "--config", "p/rust", "--json", "."]
+    cmd = ["semgrep", "--config", "p/rust", "--json"]
+    cmd += _generated_exclude_args()
+    cmd += ["."]
 
     _log("semgrep --config p/rust")
     result = run(cmd, cwd=repo, env=semgrep_env())
@@ -1848,6 +2065,10 @@ def _scope_addresses(scope: dict) -> list[str]:
 _GENERATED_DIRS = frozenset({
     "audit-output", "forge-doc", ".git", "cache", "out", "artifacts",
     "typechain", "typechain-types", "coverage", "broadcast",
+    # p5's scribble_arm writes an *instrumented copy* of the target here
+    # (`scribble/contracts/<Contract>.sol`); re-scanning it double-counts every
+    # finding against a file that is not the audited source. (#3306)
+    "scribble",
 })
 
 
@@ -1885,11 +2106,21 @@ def _in_scope_sol_files(repo: Path, scope: dict) -> list[str]:
     sol_files: list[str] = []
     for p in repo.rglob("*.sol"):
         rel = str(p.relative_to(repo))
-        parts = set(p.relative_to(repo).parts)
-        # Skip test/lib/node_modules by whole path *segment*: a substring test
-        # (`"lib/" in rel`) wrongly dropped legitimate sources like
-        # `src/mylib/…` whose name merely contains "lib/".
-        if {"test", "lib", "node_modules"} & parts:
+        rel_parts = p.relative_to(repo).parts
+        parts = set(rel_parts)
+        # Skip tests by whole path *segment*: a substring test (`"lib/" in rel`)
+        # wrongly dropped legitimate sources like `src/mylib/…` whose name
+        # merely contains "lib/".
+        if "test" in parts:
+            continue
+        # `lib/` and `node_modules/` are dependency-root *conventions*, so they
+        # only mean "vendored" at the repo root. Matching them at any depth
+        # silently dropped the target's own sources whenever it kept libraries
+        # in `contracts/lib/` — a common Solidity layout. On Connext NXTP that
+        # removed 3 of the 6 in-scope files, and because those 3 are imported by
+        # the other 3, wake's staged project then failed to compile at all and
+        # the whole pass recorded zero findings. (#3306)
+        if rel_parts and rel_parts[0] in {"lib", "node_modules"}:
             continue
         # Skip our own output tree and the build/doc dirs. `forge-doc` copies
         # each source under `audit-output/p1_fingerprinting/forge-doc/book/…`,
@@ -1945,7 +2176,9 @@ def run_semgrep_custom(
     output_dir: Path | None = None,
 ) -> StaticAnalysisRun:
     """Run ``semgrep`` with a custom rules file and parse findings."""
-    cmd = ["semgrep", "--config", str(rules_path), "--json", "."]
+    cmd = ["semgrep", "--config", str(rules_path), "--json"]
+    cmd += _generated_exclude_args()
+    cmd += ["."]
 
     _log(f"semgrep --config {rules_path.name}")
     result = run(cmd, cwd=repo, env=semgrep_env())
@@ -3074,17 +3307,15 @@ def run_standard_static_analyzers(
     total = sum(len(r.findings) for r in runs)
     _log(f"total: {len(runs)} tools, {total} findings")
 
+    notes, degraded = _coverage_verdict(runs, notes)
+
     result = StaticAnalysis(
         runs=runs,
         customRuleSets=custom_rule_sets,
         reentrancyLockScope=reentrancy_lock_scope,
         sorobanAuthScope=soroban_auth_scope,
         notes=notes,
-        # Degraded when not a single scanner executed successfully — no runs at
-        # all, every run errored out (#1027 status), or every run was skipped for
-        # want of a target (#2713). A clean run (a scanner ran and simply found
-        # nothing) reports status "ok" and keeps degraded=False. (#1279)
-        degraded=not any(r.status == "ok" for r in runs),
+        degraded=degraded,
     )
 
     # ── save summary ────────────────────────────────────────────────────

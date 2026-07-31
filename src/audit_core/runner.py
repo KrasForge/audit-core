@@ -7,7 +7,7 @@ import os
 import shutil
 import subprocess
 import sys
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from functools import lru_cache
 from pathlib import Path
 
@@ -596,6 +596,86 @@ def save_raw(output_dir: Path | None, name: str, content: str | None) -> None:
 def which(name: str) -> bool:
     """Check whether a binary is on PATH."""
     return shutil.which(name) is not None
+
+
+# ── slither / crytic-compile invocation flags (#3302) ───────────────────────
+
+#: Where crytic-compile's framework platforms write and re-read the
+#: standard-json build info they parse: hardhat ``artifacts/build-info``,
+#: foundry ``<out>/build-info`` (``out`` unless ``foundry.toml`` renames it).
+_BUILD_INFO_DIRS = ("artifacts/build-info", "out/build-info")
+
+#: Directories never worth walking when dating a project's Solidity sources.
+_MTIME_SKIP_DIRS = frozenset({
+    "node_modules", ".git", "out", "artifacts", "cache", "target",
+    "audit-output", "forge-out",
+})
+
+#: Set to force a full recompile — drops ``--ignore-compile`` even when the
+#: build artifacts look current. The escape hatch for a build whose freshness
+#: mtimes cannot express (a changed remapping, a bumped solc, a dirty submodule).
+SLITHER_FORCE_COMPILE_VAR = "AUDIT_CORE_SLITHER_FORCE_COMPILE"
+
+
+def _newest_mtime(paths: Iterable[Path]) -> float:
+    """Newest mtime among *paths*, or ``0.0`` when there are none/unreadable."""
+    newest = 0.0
+    for p in paths:
+        try:
+            newest = max(newest, p.stat().st_mtime)
+        except OSError:
+            continue
+    return newest
+
+
+def _build_info_is_current(repo: Path | str) -> bool:
+    """Whether *repo* holds build artifacts at least as new as its sources."""
+    repo = Path(repo)
+    build_info = _newest_mtime(
+        f
+        for d in _BUILD_INFO_DIRS
+        for f in (repo / d).glob("*.json")
+    )
+    if not build_info:
+        return False
+    sources: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(repo):
+        dirnames[:] = [d for d in dirnames if d not in _MTIME_SKIP_DIRS]
+        sources.extend(
+            Path(dirpath) / n for n in filenames if n.endswith(".sol")
+        )
+    # No sources at all is not evidence of a current build.
+    return bool(sources) and _newest_mtime(sources) <= build_info
+
+
+def slither_compile_flags(repo: Path | str) -> list[str]:
+    """Compile-control flags every project-mode ``slither`` invocation must carry.
+
+    ``--skip-clean`` is unconditional. Before compiling, crytic-compile calls
+    the platform's ``clean()`` (``crytic_compile.py``, gated only on
+    ``skip_clean``/``ignore_compile``), and hardhat's implementation runs
+    ``npx hardhat clean`` **and then** ``npx hardhat clean --global`` — which
+    empties the shared ``~/.cache/hardhat-nodejs/compilers`` solc download
+    cache. The immediately following ``compile --force`` must then re-download
+    solc, so offline, rate-limited, or on a pragma with no fetchable build it
+    fails and slither exits having analysed nothing. The run is recorded as an
+    error, but its *zero findings* still flow into ``static-analysis.json`` and
+    read there as coverage. Nothing is bought by the clean: ``--force``
+    rebuilds regardless. Worse, the damage is global rather than per-target —
+    one scan degrades every later run on the host. (#3302)
+
+    ``--ignore-compile`` is added only when the project already holds build
+    artifacts at least as new as its newest ``.sol`` — a pipeline drives
+    slither 13 times across p1/p3/p4, and without this each invocation runs a
+    fresh ``compile --force``. It is deliberately withheld when the artifacts
+    are stale or absent, because analysing an out-of-date build would trade
+    this failure for a quieter one: findings that describe code that is no
+    longer there. Override with ``AUDIT_CORE_SLITHER_FORCE_COMPILE=1``.
+    """
+    flags = ["--skip-clean"]
+    if not _flag(SLITHER_FORCE_COMPILE_VAR) and _build_info_is_current(repo):
+        flags.append("--ignore-compile")
+    return flags
 
 
 #: The standard ``skippedReason`` when a run is suppressed via ``--skip-tools``.

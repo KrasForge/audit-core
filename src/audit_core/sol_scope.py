@@ -26,16 +26,53 @@ from pathlib import Path
 #: Directory names that are never protocol source. Matched as a whole path
 #: segment, case-insensitively — never as a bare substring. (#2318)
 _EXCLUDED_SEGMENTS = frozenset({
-    "test", "tests", "lib", "libs", "node_modules", "mock", "mocks",
+    "test", "tests", "node_modules", "mock", "mocks",
     "script", "scripts", "out", "cache", "forge-std",
+})
+
+#: ``lib`` / ``libs`` mean "vendored dependencies" only as a **top-level**
+#: directory (Foundry's dependency root). Matching them at any depth dropped the
+#: target's own sources whenever it keeps libraries in ``contracts/lib/`` — a
+#: common Solidity layout. On Connext NXTP that is 3 of the 6 in-scope files
+#: (``LibAsset``/``LibERC20``/``LibUtils``), so every consumer of this selector
+#: analysed half the contract and reported no exclusion. The ``scope.inScope``
+#: override (#3301) papered over this only when the auditor had already noticed
+#: and listed them. (#3306)
+_ROOT_ONLY_EXCLUDED = frozenset({"lib", "libs"})
+
+#: Trees the *pipeline itself* writes ``.sol`` into. Unlike the segments above
+#: these are never protocol source under any scoping, so an explicit
+#: ``scope.inScope`` entry must not resurrect them: p1 flattens every in-scope
+#: source under ``audit-output/…/flattened/`` and p5's ``scribble_arm`` writes an
+#: instrumented copy under ``scribble/``, both of which then matched an inScope
+#: entry by substring and were re-scanned as if they were the originals —
+#: double-reporting every finding against a path that is not the audited file.
+#: (#3306)
+_GENERATED_SEGMENTS = frozenset({
+    "audit-output", "scribble", "forge-doc", "artifacts", "typechain",
+    "typechain-types", "coverage", "broadcast",
 })
 
 
 def _is_excluded_dir(rel: Path) -> str:
-    """The excluded path segment that rejects *rel*, or ``""``. (#2318)"""
-    for seg in rel.parts[:-1]:
+    """The excluded path segment that rejects *rel*, or ``""``. (#2318, #3306)"""
+    dirs = rel.parts[:-1]
+    for seg in dirs:
         if seg.lower() in _EXCLUDED_SEGMENTS:
             return seg
+    if dirs and dirs[0].lower() in _ROOT_ONLY_EXCLUDED:
+        return dirs[0]
+    # A *nested* `lib/` is the target's own library folder when it holds sources
+    # directly (`contracts/lib/LibAsset.sol`), but a vendored dependency root
+    # when it holds packages (`contracts/lib/openzeppelin-contracts/contracts/
+    # governance/Governor.sol`). Anchoring `lib` to the repo root alone fixed
+    # the first case and broke the second, pulling OpenZeppelin's governance
+    # loops in as target source. Depth past the `lib` segment is the
+    # discriminator: a file sitting directly under it is ours, anything deeper
+    # is inside a package. (#3306)
+    for i, seg in enumerate(dirs):
+        if seg.lower() in _ROOT_ONLY_EXCLUDED and i < len(dirs) - 1:
+            return f"{seg}/{dirs[i + 1]}"
     return ""
 
 
@@ -68,6 +105,16 @@ def select_sol_sources(repo: Path, scope: dict | None) -> SolSelection:
         # used to win, so those files were dropped from every consumer of this
         # selector — skeleton, scan_all, the p5 scanners — while scope.json said
         # they were in scope and nothing surfaced the contradiction. (#3301)
+        # The pipeline's own output is excluded unconditionally — before the
+        # inScope override, which otherwise resurrects the generated copies of
+        # the very files it names. (#3306)
+        gen = next(
+            (s for s in rel_path.parts[:-1] if s.lower() in _GENERATED_SEGMENTS),
+            "",
+        )
+        if gen:
+            sel.excluded[rel] = f"pipeline-generated tree '{gen}'"
+            continue
         explicit = bool(in_scope) and any(s in rel for s in in_scope)
         seg = "" if explicit else _is_excluded_dir(rel_path)
         if seg:

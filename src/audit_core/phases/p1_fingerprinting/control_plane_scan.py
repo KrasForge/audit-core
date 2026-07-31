@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from audit_core.models import Actor, Actors
-from audit_core.runner import log, run, save_raw, which
+from audit_core.runner import log, run, save_raw, slither_compile_flags, which
 
 PHASE = "1.2.2"
 
@@ -177,6 +177,43 @@ FUNC_HEADER_PATTERN = re.compile(
     r"function\s+(\w+)\s*\([^)]*\)([^{;]*)[{;]",
     re.MULTILINE | re.DOTALL,
 )
+
+#: Signature *recovery*, which `EMERGENCY_PATTERN`'s `recover\w*` branch cannot
+#: tell apart from fund *rescue*. `ECDSA.recover`, `tryRecover`, and any
+#: `recover…Signature` / `recoverSigner` helper are cryptography, not a
+#: privileged drain path. (#3306)
+_SIG_RECOVERY_RE = re.compile(
+    r"ecrecover|tryrecover|recover\w*(?:signature|signer|address)|"
+    r"^recover(?:ed|ing|s)?$",
+    re.IGNORECASE,
+)
+
+
+def _rescue_function_names(scan_results: list[_FileScanResult]) -> list[str]:
+    """Declared, state-changing emergency fund-movement functions.
+
+    ``EMERGENCY_PATTERN`` runs over the whole file — comments, locals, and
+    ``internal pure`` helpers included — which is right for "does this contract
+    have a pause concept" and wrong for "who can move funds in an emergency".
+    Taking it literally invented an ``_rescuer`` actor holding *emergency fund
+    movement* on a contract with no admin whatsoever: the ``recover\\w*`` branch
+    matched the ``internal pure`` ECDSA helpers ``recoverFulfillSignature`` /
+    ``recoverCancelSignature`` plus the bare words ``recovered`` / ``recovering``
+    / ``recovers`` in prose. That fabricated actor then propagated into the
+    privilege matrix, a trust boundary, and a p2 attack tree. (#3306)
+    """
+    declared = {fn for r in scan_results for fn in r.state_changing_functions}
+    return sorted({
+        fn for r in scan_results for fn in r.emergency_functions
+        if "pause" not in fn
+        # Fail OPEN when no declaration evidence was collected at all: with
+        # nothing parsed we cannot tell a real drain path from a comment word,
+        # and silently dropping a genuine admin fund-drain surface is the worse
+        # error for a fingerprinting artefact. Filter only when we actually know
+        # what the file declares. (#3306)
+        and (not declared or fn in declared)
+        and not _SIG_RECOVERY_RE.search(fn)
+    })
 _MODIFIER_TOKEN_PATTERN = re.compile(
     r"\b(?:" + "|".join(re.escape(m) for m in MODIFIER_ACTORS) + r")\b"
 )
@@ -278,6 +315,8 @@ class _FileScanResult:
     setters: list[str] = field(default_factory=list)
     initializers: list[str] = field(default_factory=list)
     emergency_functions: list[str] = field(default_factory=list)
+    #: Declared, non-view/pure function names (lowercased). (#3306)
+    state_changing_functions: list[str] = field(default_factory=list)
     timelock_present: bool = False
     roles_defined: list[str] = field(default_factory=list)
     role_mgmt_present: bool = False
@@ -415,6 +454,17 @@ def _scan_file(path: Path, rel: str) -> _FileScanResult:
         token = m.group(1).lower()
         if token not in result.emergency_functions:
             result.emergency_functions.append(token)
+
+    # State-changing *declared* function names, so the fund-movement claim below
+    # can be scoped to real privileged entry points. EMERGENCY_PATTERN runs over
+    # the whole file — comments, locals, `internal pure` helpers — which is fine
+    # for "does this contract have a pause concept" but not for "who can move
+    # funds in an emergency". (#3306)
+    for fm in FUNC_HEADER_PATTERN.finditer(text):
+        tail = fm.group(2) or ""
+        if re.search(r"\b(view|pure)\b", tail):
+            continue
+        result.state_changing_functions.append(fm.group(1).lower())
 
     # Timelock
     if TIMELOCK_PATTERN.search(text):
@@ -730,10 +780,7 @@ def _build_actors(
     # "pause" — so an admin fund-drain surface (`emergencyWithdraw`,
     # `rescueTokens`, `sweepTokens`) was recorded per-file and then dropped: no
     # actor gained the power and no trust boundary named it. (#2996)
-    rescue_fns = sorted({
-        fn for r in scan_results for fn in r.emergency_functions
-        if "pause" not in fn
-    })
+    rescue_fns = _rescue_function_names(scan_results)
     if rescue_fns:
         holder = next(
             (a for n, a in actor_map.items()
@@ -898,10 +945,7 @@ def _detect_trust_boundaries(
 
     # Emergency fund-movement surface: collected by EMERGENCY_PATTERN but never
     # surfaced by any consumer, so an admin drain path was invisible. (#2996)
-    rescue_fns = sorted({
-        fn for r in scan_results for fn in r.emergency_functions
-        if "pause" not in fn
-    })
+    rescue_fns = _rescue_function_names(scan_results)
     if rescue_fns:
         shown = ", ".join(rescue_fns[:6]) + ("…" if len(rescue_fns) > 6 else "")
         boundaries.append(
@@ -919,7 +963,8 @@ def _run_slither_vars_and_auth(repo: Path) -> str | None:
         return None
     _log("slither --print vars-and-auth")
     r = run(
-        ["slither", ".", "--print", "vars-and-auth", "--no-fail"],
+        ["slither", ".", "--print", "vars-and-auth", "--no-fail",
+         *slither_compile_flags(repo)],
         cwd=repo,
         timeout=300,
     )
@@ -932,7 +977,8 @@ def _run_slither_modifiers(repo: Path) -> str | None:
         return None
     _log("slither --print modifiers")
     r = run(
-        ["slither", ".", "--print", "modifiers", "--no-fail"],
+        ["slither", ".", "--print", "modifiers", "--no-fail",
+         *slither_compile_flags(repo)],
         cwd=repo,
         timeout=300,
     )

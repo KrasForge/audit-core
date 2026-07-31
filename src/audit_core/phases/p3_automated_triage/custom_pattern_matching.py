@@ -25,7 +25,14 @@ from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
     _normalize_severity,
     _run_meta,
 )
-from audit_core.runner import log, run, save_raw, semgrep_env, which
+from audit_core.runner import (
+    log,
+    run,
+    save_raw,
+    semgrep_env,
+    slither_compile_flags,
+    which,
+)
 
 PHASE = "3.1.2"
 
@@ -577,7 +584,8 @@ def run_slither_custom_detector(
     output_dir: Path | None = None,
 ) -> StaticAnalysisRun:
     """Run ``slither . --detect <detector>`` and parse findings."""
-    cmd = ["slither", ".", "--detect", detector_name, "--json", "-", "--no-fail"]
+    cmd = ["slither", ".", "--detect", detector_name, "--json", "-", "--no-fail",
+           *slither_compile_flags(repo)]
 
     _log(f"slither --detect {detector_name}")
     result = run(cmd, cwd=repo)

@@ -53,6 +53,7 @@ from audit_core.phases.p3_automated_triage.stuck_value_scan import (
     _candidate_names,
     _has_egress,
     _has_inflow,
+    value_holding_names,
 )
 from audit_core.runner import log
 
@@ -400,7 +401,19 @@ def run_value_flow_completeness(
     # Candidate value nodes per file, resolved once: the sink loop walks them and
     # the policy-intent binding needs the set of *real* node names so a stray word
     # in a policy sentence cannot suppress a finding (#2960).
-    candidates = [(path, text, _candidate_names(text)) for path, text in sources]
+    # The SURVEY set (type-selected, every value-holding state variable) is what
+    # the map covers and what ``nodesAnalyzed`` counts; the narrower
+    # name-filtered set below is what may raise a sink-with-no-drain *finding*.
+    # Using the narrow set for both made the map vacuous on any contract whose
+    # value surface is a plain per-holder ledger — Connext's `routerBalances`
+    # yielded "0 value node(s)" while being the only thing the contract
+    # custodies. Widening the survey does NOT widen the findings. (#3306)
+    candidates = [
+        (path, text, value_holding_names(text)) for path, text in sources
+    ]
+    drain_candidates = {
+        path: set(_candidate_names(text)) for path, text in sources
+    }
     known_nodes = {n.lower() for _, _, names in candidates for n in names}
 
     suppress = _intentional_sink_nodes(expected_policies, known_nodes)
@@ -475,6 +488,13 @@ def run_value_flow_completeness(
                 engine.add_fact("outflow", (name, "corpus"))
             if name.lower() in suppress:
                 engine.add_fact("intentional_sink", (name,))
+
+            # Only the name-filtered subset may raise a sink-with-no-drain
+            # finding. The wider survey set above is for the map only, so
+            # widening coverage cannot introduce a per-holder-ledger false
+            # positive. (#3306)
+            if name not in drain_candidates.get(path, ()):
+                continue
 
             m = _decl_match(text, name)
             line = _line_of(text, m.start()) if m else 1

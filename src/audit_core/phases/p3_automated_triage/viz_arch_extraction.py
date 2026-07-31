@@ -32,7 +32,7 @@ from audit_core.phases.p1_fingerprinting.source_level_arch_viz import (
     run_surya_graph,
     run_surya_inheritance,
 )
-from audit_core.runner import log, run, save_raw, which
+from audit_core.runner import log, run, save_raw, slither_compile_flags, which
 
 PHASE = "3.1.4"
 
@@ -294,7 +294,7 @@ def run_slither_cfg(
     before = set(repo.glob("*.dot"))
 
     result = run(
-        ["slither", ".", "--print", "cfg"],
+        ["slither", ".", "--print", "cfg", *slither_compile_flags(repo)],
         cwd=repo,
         timeout=300,
     )
@@ -359,7 +359,8 @@ def run_slither_dfg(
         return []
 
     result = run(
-        ["slither", ".", "--print", "data-dependency"],
+        ["slither", ".", "--print", "data-dependency",
+         *slither_compile_flags(repo)],
         cwd=repo,
         timeout=300,
     )
