@@ -11,28 +11,16 @@ persists them to the four Phase 4 output artifacts:
 
 Each function loads the existing artifact (if any), merges the new entry,
 and writes back.  IDs are auto-generated when omitted.
-
-That load → merge → write is run under an exclusive
-:func:`~audit_core.filelock.artifact_lock` on the artifact.  Phase 4 dispatches
-its review lanes **in parallel**, and every lane holds exactly these four
-recorders, so two lanes finishing together would otherwise both read N records,
-each append one, and each write N+1 — one finding silently gone, the file still
-valid JSON, no error anywhere.  The lock also covers id allocation, so two
-concurrent ``add_finding`` calls cannot both mint ``F-007``. (#3300)
 """
 
 from __future__ import annotations
 
-import functools
 import json
 import os
-from collections.abc import Callable
 from dataclasses import asdict, fields
 from pathlib import Path
-from typing import Concatenate, ParamSpec, TypeVar
 
 from audit_core import lineage
-from audit_core.filelock import artifact_lock
 from audit_core.models import (
     Finding,
     ManualFindings,
@@ -45,9 +33,6 @@ from audit_core.models import (
 )
 
 PHASE = "4C"
-
-P = ParamSpec("P")
-T = TypeVar("T")
 
 
 # ── helpers ─────────────────────────────────────────────────────────────
@@ -249,33 +234,6 @@ def _rows_to_models(rows: list, model: type) -> list:
     ]
 
 
-def _under_artifact_lock(
-    filename: str,
-) -> Callable[[Callable[Concatenate[Path, P], T]], Callable[Concatenate[Path, P], T]]:
-    """Run a recorder's whole load → merge → save under an exclusive file lock.
-
-    Applied as a decorator so the critical section is declared next to the
-    function it protects and the bodies below stay a straight-line read-modify-
-    write.  The lock name is derived from the recorder's ``output_dir`` argument
-    and the artifact it owns.
-
-    Lock ordering: :func:`promote_to_exploit_candidate` holds
-    ``exploit-candidates.json`` and then takes ``findings.json`` for its
-    back-annotation.  Nothing takes those two in the opposite order, so the pair
-    cannot deadlock. (#3300)
-    """
-
-    def deco(fn: Callable[Concatenate[Path, P], T]) -> Callable[Concatenate[Path, P], T]:
-        @functools.wraps(fn)
-        def wrapper(output_dir: Path, *args: P.args, **kwargs: P.kwargs) -> T:
-            with artifact_lock(Path(output_dir) / filename):
-                return fn(output_dir, *args, **kwargs)
-
-        return wrapper
-
-    return deco
-
-
 # ── public API ──────────────────────────────────────────────────────────
 
 
@@ -303,7 +261,6 @@ def _overlay(model_cls: type, supplied: dict, *, fid: str, is_new: bool) -> dict
 
 
 
-@_under_artifact_lock("findings.json")
 def add_finding(
     output_dir: Path,
     *,
@@ -402,7 +359,6 @@ def add_finding(
     )
 
 
-@_under_artifact_lock("suspicious-sites.json")
 def add_suspicious_site(
     output_dir: Path,
     *,
@@ -460,26 +416,22 @@ def _record_promotion_on_finding(output_dir: Path, finding_id: str) -> None:
     if not finding_id:
         return
     path = output_dir / "findings.json"
-    # Its own read-modify-write, so its own lock — a concurrent lane's
-    # ``add_finding`` must not be clobbered by this back-annotation. (#3300)
-    with artifact_lock(path):
-        try:
-            raw = _load(path)
-            existing = _load_rows(raw, "findings", path)
-        except (OSError, ValueError):
-            return
-        idx = _match_index(existing, ("id",), (finding_id,))
-        if idx is None:
-            return
-        rows = list(existing)
-        rows[idx] = lineage.append_event(
-            dict(rows[idx]), "p4_manual_review", "promoted",
-            to_state="exploit-candidate",
-        )
-        _save(path, {**raw, "findings": rows, "notes": raw.get("notes", "")})
+    try:
+        raw = _load(path)
+        existing = _load_rows(raw, "findings", path)
+    except (OSError, ValueError):
+        return
+    idx = _match_index(existing, ("id",), (finding_id,))
+    if idx is None:
+        return
+    rows = list(existing)
+    rows[idx] = lineage.append_event(
+        dict(rows[idx]), "p4_manual_review", "promoted",
+        to_state="exploit-candidate",
+    )
+    _save(path, {**raw, "findings": rows, "notes": raw.get("notes", "")})
 
 
-@_under_artifact_lock("exploit-candidates.json")
 def promote_to_exploit_candidate(
     output_dir: Path,
     *,
@@ -525,7 +477,6 @@ def promote_to_exploit_candidate(
     )
 
 
-@_under_artifact_lock("untested-invariants.json")
 def add_untested_invariant(
     output_dir: Path,
     *,
