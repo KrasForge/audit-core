@@ -1,15 +1,15 @@
 # The 11-phase playbook
 
 `audit-core` runs an **11-phase smart-contract security pipeline** (p0 → p10). Every
-phase writes typed JSON artifacts under `audit-output/p{N}_{phase}/`; later phases
-consume the earlier ones, so the pipeline is a data chain, not a set of independent
-tools. This is the consolidated playbook the Claude Code slash commands and subagents
-follow — consult it when you need the exhaustive tool set for a phase (the commands
-name only the load-bearing tools). For the full tool schemas, artifact shapes, subagent
-roster, and configuration knobs this playbook only points at, follow its companion
-references: the [MCP reference](mcp-reference.md), [CLI reference](cli-reference.md),
-[artifacts](artifacts.md), [subagents](subagents.md), [configuration](configuration.md),
-and [glossary](glossary.md).
+phase writes typed JSON artifacts under `audit-output/p{N}_{phase}/`, and later phases
+consume the earlier ones, so the pipeline is a data chain rather than a set of
+independent tools. This is the consolidated playbook that the Claude Code slash commands
+and subagents follow. Consult it when you need the exhaustive tool set for a phase,
+because the commands name only the load-bearing tools. For the full tool schemas,
+artifact shapes, subagent roster and configuration knobs that this playbook only points
+at, follow its companion references: the [MCP reference](mcp-reference.md),
+[CLI reference](cli-reference.md), [artifacts](artifacts.md), [subagents](subagents.md),
+[configuration](configuration.md) and [glossary](glossary.md).
 
 | Phase | Name | Command | Lead subagent | Headline artifact |
 |---|---|---|---|---|
@@ -25,8 +25,8 @@ and [glossary](glossary.md).
 | p9 | Remediation | `/remediate` | `remediation-verifier` | `remediation.json` |
 | p10 | Monitoring | `/monitor` | `monitoring-engineer` | `monitoring.json`, `reaudit-delta.json` |
 
-**Per-phase deep dives.** Each phase has a full companion page — methodology, the
-complete tool/artifact set, subagent team, and gotchas:
+**Per-phase deep dives.** Each phase has a full companion page covering methodology,
+the complete tool and artifact set, the subagent team and the gotchas:
 [p0 Scoping](phases/p0-scoping.md) · [p1 Fingerprinting](phases/p1-fingerprinting.md) ·
 [p2 Threat modeling](phases/p2-threat-modeling.md) · [p3 Automated triage](phases/p3-automated-triage.md) ·
 [p4 Manual review](phases/p4-manual-review.md) · [p5 Dynamic analysis](phases/p5-dynamic-analysis.md) ·
@@ -34,78 +34,81 @@ complete tool/artifact set, subagent team, and gotchas:
 [p8 Reporting](phases/p8-reporting.md) · [p9 Remediation](phases/p9-remediation.md) ·
 [p10 Monitoring](phases/p10-monitoring.md).
 
-The framework makes **no LLM API calls** — the agent (you) is the reasoning layer that
+The framework makes **no LLM API calls**. The agent — you — is the reasoning layer that
 sequences the tools and interprets the artifacts. The surface is large: **221 MCP tools**
-and **220 core CLI subcommands** (373 with the 11 non-EVM packs), including **67
-source-level `*_scan` detectors**. Do not enumerate it — pick by phase.
+and **220 core CLI subcommands**, or 373 with the 11 non-EVM packs, including **67
+source-level `*_scan` detectors**. Do not enumerate it. Pick by phase.
 
 ## Reading conventions
 
-- **MCP vs CLI names.** Tool names below are the MCP names (`mcp__audit-core__<name>`,
-  underscored). Each has a matching CLI subcommand with hyphens: `scan_all` ⇄
-  `audit-core scan-all`, `scope_recon` ⇄ `audit-core scope-recon`.
+- **MCP vs CLI names.** The tool names below are the MCP names
+  (`mcp__audit-core__<name>`, underscored). Each has a matching CLI subcommand with
+  hyphens: `scan_all` ⇄ `audit-core scan-all`, and `scope_recon` ⇄
+  `audit-core scope-recon`.
 - **Phase gating (keep the surface small).** The server tags every tool by phase. Call
-  **`set_phase("pN")`** (`p0`..`p10`, `core`, or `all`) to narrow the visible set to the
-  phase you are in. The `core` group (control + cross-phase utilities) is always on;
-  nothing is ever removed, a hidden tool is one `set_phase` away. `list_tool_groups`
-  shows the groups; you can also start pre-gated with `--phase p3` /
-  `AUDIT_CORE_MCP_PHASES=p3`. **p3 is the one fat phase** — its 67 `*_scan` producers are
-  split into `p3-scan:{core,erc,aa,crypto}` sub-groups you opt into only for a targeted
-  single-scanner re-run; `scan_all` stays visible in plain `p3`. The gating flags, the
+  **`set_phase("pN")`** — `p0`..`p10`, `core`, or `all` — to narrow the visible set to the
+  phase you are in. The `core` group of control and cross-phase utilities is always on.
+  Nothing is ever removed, and a hidden tool is one `set_phase` away. `list_tool_groups`
+  shows the groups, and you can also start pre-gated with `--phase p3` or
+  `AUDIT_CORE_MCP_PHASES=p3`. **p3 is the one fat phase.** Its 67 `*_scan` producers
+  split into `p3-scan:{core,erc,aa,crypto}` sub-groups that you opt into only for a
+  targeted single-scanner re-run, and `scan_all` stays visible in plain `p3`. The gating flags, the
 terse-return env vars, and the `.mcp.json` knobs are catalogued in
 [configuration](configuration.md).
-- **Terse returns (ON by default here).** `.mcp.json` sets `AUDIT_CORE_MCP_TERSE=1`:
-  every tool writes its artifact to disk **and** returns a compact digest (counts + an
-  `audit://<name>` resource URI) instead of echoing the full JSON. Read the full artifact
-  via that resource only when you need finding-level detail. `set_verbosity("full")`
-  switches to inline JSON for the session; `list_artifacts` enumerates what is on disk.
+- **Terse returns (ON by default here).** `.mcp.json` sets `AUDIT_CORE_MCP_TERSE=1`, so
+  every tool writes its artifact to disk **and** returns a compact digest — counts plus an
+  `audit://<name>` resource URI — instead of echoing the full JSON. Read the full artifact
+  through that resource only when you need finding-level detail. `set_verbosity("full")`
+  switches to inline JSON for the session, and `list_artifacts` enumerates what is on disk.
 - **Graceful degradation is the contract.** Every tool no-ops with a `skippedReason` when
-  its external binary is absent. A skipped tool is normal — surface it and keep going;
-  run `/doctor` (`tools_report`) first to set expectations.
+  its external binary is absent. A skipped tool is normal, so surface it and keep going.
+  Run `/doctor` (`tools_report`) first to set expectations.
 - **Run the full applicable surface each phase (completeness).** Within a phase, do **not**
-  cherry-pick the load-bearing tools named by the slash command — run *every* tool the phase
+  cherry-pick the load-bearing tools named by the slash command. Run *every* tool the phase
   exposes that **applies to this target**, then account for the rest. The command names only
-  the load-bearing few; the full set is the phase's tool table below (and `set_phase("pN")` +
-  `list_tool_groups` enumerate it live). "Applies" = the tool's precondition holds for the
-  target — route by what p1 fingerprinting and the p2 threat model found (protocol category,
-  ERCs/token standards, upgrade model, cross-chain/bridge surface, oracle/AMM usage, …). For
-  **p3**, `scan_all` runs every source-level scanner at once — prefer it over hand-picking a
-  handful. A tool is legitimately *not* run only when (a) it is genuinely N/A for the target
-  (record why), or (b) its external binary is absent (it no-ops with a `skippedReason` — the
-  degradation contract, not a choice). **Close each phase by reconciling its surface:** tools
-  run, tools N/A (with reason), tools skipped (missing binary) — so "did not run" is always a
-  recorded decision, never an oversight.
+  the load-bearing few. The full set is the phase's tool table below, and `set_phase("pN")`
+  plus `list_tool_groups` enumerate it live. "Applies" means the tool's precondition holds
+  for the target, so route by what p1 fingerprinting and the p2 threat model found:
+  protocol category, ERCs and token standards, upgrade model, cross-chain and bridge
+  surface, oracle and AMM usage. For **p3**, `scan_all` runs every source-level scanner at
+  once, so prefer it over hand-picking a handful. A tool is legitimately *not* run in only
+  two cases: it is genuinely N/A for the target, in which case record why, or its external
+  binary is absent, in which case it no-ops with a `skippedReason` under the degradation
+  contract rather than by choice. **Close each phase by reconciling its surface** — tools
+  run, tools N/A with a reason, and tools skipped for a missing binary — so that "did not
+  run" is always a recorded decision rather than an oversight.
 - **Every reported finding ships with a PoC.** A bug is not reported until it is
-  *demonstrated*. An exploitable finding carries a **runnable PoC** — a Foundry test that
-  compiles and whose assertion holds *for the right reason* (built in Phase 6; a finding is
-  not "validated" until its PoC reproduces). The only findings that may ship without a
-  runnable exploit are those where one is genuinely N/A — informational, gas/QA, or a pure
-  trusted-admin / centralization / design risk — and each of those still carries a concrete
-  demonstration (a minimal reproducing test or a precise step-by-step scenario) plus a
-  one-line reason a runnable exploit does not apply. **"I couldn't build the PoC" is
-  *unproven*, not a carve-out** — such a finding stays a candidate, not a reported bug.
+  *demonstrated*. An exploitable finding carries a **runnable PoC**: a Foundry test that
+  compiles and whose assertion holds *for the right reason*, built in Phase 6. A finding is
+  not "validated" until its PoC reproduces. The only findings that may ship without a
+  runnable exploit are those where one is genuinely N/A — informational, gas or QA, or a
+  pure trusted-admin, centralization or design risk — and each of those still carries a
+  concrete demonstration, either a minimal reproducing test or a precise step-by-step
+  scenario, plus a one-line reason a runnable exploit does not apply. **"I could not build
+  the PoC" is *unproven*, not a carve-out.** Such a finding stays a candidate rather than a
+  reported bug.
 - **Subagents keep the main thread lean.** Each phase has a **lead** that fans out to
-  **domain specialists** (in parallel where independent) and synthesizes their output in
-  its own isolated context, returning a concise result. The slash commands delegate to
-  the leads; you can also invoke any specialist directly.
-- **Read the skeleton before the source.** p1's `skeleton` emits `skeleton.md` — every
-  contract/module and every function/modifier **signature with the body elided** to
-  `{ /* N lines */ }`, i.e. the whole control surface at ~10–20% of the raw-source
-  tokens. Orient there; open a full body only where it points you.
+  **domain specialists**, in parallel where they are independent, and synthesizes their
+  output in its own isolated context before returning a concise result. The slash commands
+  delegate to the leads, and you can also invoke any specialist directly.
+- **Read the skeleton before the source.** p1's `skeleton` emits `skeleton.md`: every
+  contract and module, and every function and modifier **signature with the body elided**
+  to `{ /* N lines */ }`. That is the whole control surface at about 10–20% of the
+  raw-source tokens. Orient there, and open a full body only where it points you.
 
 ---
 
 ## p0 — Scoping · `p0_scoping/`
 
 **Purpose.** Establish the engagement's ground truth before any analysis: the effective
-in/out-of-scope surface, the upgrade/trust model, provenance integrity, and where effort
-should concentrate. A provenance red flag caps how far the rest of the audit can trust
-the source. This phase also runs a **tool-environment pre-flight** — a *report → install →
-re-verify* loop (`tools_report` + `check_external_server_env`, then
-`scripts/install-audit-toolchains.sh`, then `tools_report` again; for a non-EVM target the
-pack's `<pack>-doctor`) — so the tools every *later* phase needs (static analysis, fuzzing,
-formal/symbolic) are actually installed *before* the audit runs, instead of being discovered
-as a silently-degraded phase later.
+in-scope and out-of-scope surface, the upgrade and trust model, provenance integrity, and
+where effort should concentrate. A provenance red flag caps how far the rest of the audit
+can trust the source. This phase also runs a **tool-environment pre-flight**, a
+*report → install → re-verify* loop: `tools_report` and `check_external_server_env`, then
+`scripts/install-audit-toolchains.sh`, then `tools_report` again, plus the pack's
+`<pack>-doctor` for a non-EVM target. The tools every *later* phase needs — static
+analysis, fuzzing, formal and symbolic — are therefore installed *before* the audit runs,
+rather than discovered as a silently degraded phase later.
 
 **Command:** `/scope` (starts `set_phase("p0")`) · **Lead:** `scope-analyst`
 

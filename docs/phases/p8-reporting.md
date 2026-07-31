@@ -1,9 +1,9 @@
 # Phase 8 — Reporting
 
 **Purpose.** Assemble the client-ready report from the pipeline's confirmed,
-severity-calibrated findings — executive summary, per-finding write-ups, the
-calibrated severity table, and a disclosure plan — then scrub every secret before
-anything leaves the machine. This phase **presents; it does not invent**.
+severity-calibrated findings — the executive summary, the per-finding write-ups, the
+calibrated severity table and a disclosure plan — then scrub every secret before
+anything leaves the machine. This phase **presents. It does not invent.**
 
 **Position:** [p7](p7-severity-triage.md) → **p8 Reporting** → [p9](p9-remediation.md)
 
@@ -55,9 +55,9 @@ See [artifacts](../artifacts.md) for every field these consume.
 
 ## Methodology
 
-The framework makes no LLM call; **you draft the prose**, the tools marshal and validate
-it. `/report` opens with `set_phase("p8")` and follows three sub-phases (8A → 8B → 8C)
-plus two supporting tools.
+The framework makes no LLM call. **You draft the prose**, and the tools marshal and
+validate it. `/report` opens with `set_phase("p8")` and follows three sub-phases,
+8A → 8B → 8C, plus two supporting tools.
 
 ### 1. Prep (8A) — marshal into the report skeleton
 
@@ -70,11 +70,11 @@ template, and pre-sorts the submission order → `report-prep.json`.
 
 ### 2. Author loop — the propose→apply bridge
 
-The authoring-heavy prose is drafted by *you* (posture-B), never by the framework:
-`prepare_report_writeups` emits one task per finding (+ a `summary` task) carrying the
-structured data and the target prose fields; you draft; `apply_report_writeups` folds
-your text back in, **filling only blank prose** (title / impact / description /
-attackScenario / recommendation, exec summary, overview) and never overwriting the
+*You* draft the authoring-heavy prose under posture-B, never the framework.
+`prepare_report_writeups` emits one task per finding, plus a `summary` task, carrying the
+structured data and the target prose fields. You draft. Then `apply_report_writeups` folds
+your text back in, **filling only blank prose** — title, impact, description,
+attackScenario, recommendation, exec summary and overview — and never overwriting the
 auditor. `merge_report` upserts by finding id, so a re-run preserves hand-written prose.
 
 ### 3. Validation (8B) — auditor-triage checks
@@ -100,10 +100,11 @@ the audience; `--theme theme.json` brands it. The document embeds a print styles
 
 ### 5. Coverage + disclosure + SARIF
 
-`coverage_dashboard` merges 7 siloed signals into one per-contract matrix → `coverage.json`;
-`disclosure` builds the responsible-disclosure / embargo plan → `disclosure.json`. For CI,
-`export_sarif` maps findings to **SARIF 2.1.0** — see [reporting › SARIF](../reporting.md#sarif-export-for-ci)
-(cross-cutting; also driven by `/sarif`).
+`coverage_dashboard` merges 7 siloed signals into one per-contract matrix, writing
+`coverage.json`. `disclosure` builds the responsible-disclosure and embargo plan, writing
+`disclosure.json`. For CI, `export_sarif` maps findings to **SARIF 2.1.0**; see
+[reporting › SARIF](../reporting.md#sarif-export-for-ci). It is cross-cutting, and `/sarif`
+also drives it.
 
 ### 6. Redaction — before anything leaves the machine
 
@@ -116,9 +117,9 @@ hand-scans PoCs/logs. See [reporting › redaction](../reporting.md#redaction--b
 
 ## Tools
 
-The p8 gate exposes **7 MCP tools**. Names are the MCP handles; each has a dash-cased
-CLI twin (with an alias). Full schemas in the [MCP reference](../mcp-reference.md) and
-[CLI reference](../cli-reference.md).
+The p8 gate exposes **7 MCP tools**. The names below are the MCP handles, and each has a
+dash-cased CLI twin with an alias. Full schemas are in the
+[MCP reference](../mcp-reference.md) and [CLI reference](../cli-reference.md).
 
 | Tool (MCP) | CLI · alias | What it does |
 |---|---|---|
@@ -130,9 +131,9 @@ CLI twin (with an alias). Full schemas in the [MCP reference](../mcp-reference.m
 | `coverage_dashboard` | `coverage-dashboard` · `covdash` | Per-contract coverage matrix → `coverage.json` |
 | `disclosure` | `disclosure` · `disc` | Responsible-disclosure / embargo plan → `disclosure.json` |
 
-`export_sarif` (`sarif`) is cross-cutting — reachable here for CI export, driven
-standalone by [`/sarif`](../phases.md). **Terse returns are on**
-(`AUDIT_CORE_MCP_TERSE=1`): each tool writes its artifact and returns a digest +
+`export_sarif` (`sarif`) is cross-cutting. It is reachable here for CI export, and
+[`/sarif`](../phases.md) drives it standalone. **Terse returns are on**
+(`AUDIT_CORE_MCP_TERSE=1`), so each tool writes its artifact and returns a digest plus an
 `audit://<name>` resource URI. A missing binary degrades gracefully with a
 `skippedReason`.
 
@@ -151,10 +152,10 @@ load-bearing fields in [artifacts](../artifacts.md).
 
 ## Subagent team
 
-`/report` delegates to **`report-writer`** (lead), which assembles the report from the
-artifacts, then gates it through the redaction/disclosure specialist before anything is
+`/report` delegates to **`report-writer`** as the lead. It assembles the report from the
+artifacts, then gates it through the redaction and disclosure specialist before anything is
 shared outward. See [subagents](../subagents.md) for each brief and least-privilege tool
-scope — both are scoped tight (no external MCP servers, no on-chain/GitHub write).
+scope. Both are scoped tight: no external MCP servers, and no on-chain or GitHub write.
 
 | Agent | Role |
 |---|---|
@@ -169,7 +170,8 @@ Drive it with the slash command (delegates to the lead), or call the tools direc
 /report <path-to-repo>
 ```
 
-Equivalently, step through the load-bearing tools (MCP shown; CLI twins are dash-cased):
+Equivalently, step through the load-bearing tools. The MCP names are shown, and the CLI
+twins are dash-cased:
 
 ```
 set_phase("p8")
@@ -187,7 +189,7 @@ For a branded client deliverable, add rendering flags on the CLI:
 audit-core report-write ./target --html --view all --theme theme.json --markdown
 ```
 
-Report the final severity table and the path to the rendered report; if a fix-branch
+Report the final severity table and the path to the rendered report. If a fix-branch
 exists, recommend [`/remediate`](p9-remediation.md).
 
 ## What good looks like
