@@ -1,11 +1,11 @@
 # Ecosystem packs (non-EVM)
 
-`audit-core`'s 11-phase pipeline is Solidity/EVM-native, but the framework is an
-**engine + packs** design: when the target is not Solidity, an **ecosystem pack**
-supplies the language-specific front half of the audit (fingerprint → threat-model →
-detect → exploit-gen → dynamic/prove) and then hands its findings to the *reused*
-p7 → p10 (severity → report → remediation → monitoring) back half. Route to a pack
-whenever the target is not EVM/Solidity; keep `/audit` for Solidity.
+`audit-core`'s 11-phase pipeline is Solidity and EVM-native, but the framework is an
+**engine + packs** design. When the target is not Solidity, an **ecosystem pack**
+supplies the language-specific front half of the audit — fingerprint, threat-model,
+detect, exploit-gen, dynamic and prove — and then hands its findings to the *reused*
+p7 → p10 back half of severity, report, remediation and monitoring. Route to a pack
+whenever the target is not EVM or Solidity, and keep `/audit` for Solidity.
 
 There are **11 packs**, each self-contained under `src/audit_core/<pack>/` and each
 exposing a family of `<pack>-*` CLI subcommands:
@@ -27,7 +27,7 @@ exposing a family of `<pack>-*` CLI subcommands:
 ## The engine + packs model
 
 Every pack is built from the same seams, so all 11 share a **common verb vocabulary**.
-Learn it once and it transfers across ecosystems:
+Learn it once and it transfers across ecosystems.
 
 | Verb | Phase | What it does |
 |---|---|---|
@@ -43,30 +43,31 @@ Learn it once and it transfers across ecosystems:
 | `<pack>-run`           | 1–6 | One-command pipeline: fingerprint → threat-model → detect → exploit-gen → prove → **bridge** |
 | `<pack>-build`         | —  | Build the target with its native toolchain (`anchor`, `scarb`, `forc`, `aiken`, …) |
 
-On top of that core, each pack registers **wrapped external tools** as their own verbs
-(e.g. `solana-sec3`, `cairo-caracal`, `ton-misti`) and any pack-specific interface
+On top of that core, each pack registers **wrapped external tools** as their own verbs,
+such as `solana-sec3`, `cairo-caracal` and `ton-misti`, plus any pack-specific interface
 parser (`soroban-spec`, `stylus-abi`, `cardano-blueprint`, …). The pack surface is
-**~14 verbs per pack** (~150 across all 11).
+about **14 verbs per pack**, roughly 150 across all 11.
 
 Two invariants hold everywhere:
 
-- **Graceful degradation is the contract.** Every wrapped binary is optional — a missing
-  tool yields a structured `skipped` / `ran:false` result with a reason, never a crash.
-  `<pack>-doctor` tells you up front what will run vs. degrade.
+- **Graceful degradation is the contract.** Every wrapped binary is optional. A missing
+  tool yields a structured `skipped` or `ran:false` result with a reason, never a crash,
+  and `<pack>-doctor` tells you up front what will run and what will degrade.
 - **Findings bridge into the shared pipeline.** Each pack's `detect` writes a flat
-  `<pack>/findings.json`; `pack_bridge` normalises it into the engine's
-  `validated-findings.json` shape so pack findings flow through p7 severity → p8 report →
-  p9 remediation → p10 monitoring **unchanged** (see [below](#how-pack_bridge-feeds-the-shared-pipeline)).
+  `<pack>/findings.json`, and `pack_bridge` normalises it into the engine's
+  `validated-findings.json` shape. Pack findings therefore flow **unchanged** through p7
+  severity, p8 report, p9 remediation and p10 monitoring. See
+  [below](#how-pack_bridge-feeds-the-shared-pipeline).
 
-The framework makes **no LLM API calls** — as with the EVM pipeline, *you* (Claude Code)
+The framework makes **no LLM API calls**. As with the EVM pipeline, *you* — Claude Code —
 sequence the pack verbs and interpret the artefacts.
 
 ## Capability matrix
 
-Rows are the 11 packs; columns are the analysis capabilities beyond `init`/`build`/`doctor`/
-`taxonomy` plumbing. Legend: **✓** real/present · **~** thin (scaffold or stub) · **—** absent.
-Detector counts are the number of registered source detectors (verified against each pack's
-detector registry; equal to its taxonomy size).
+Rows are the 11 packs. Columns are the analysis capabilities beyond the `init`, `build`,
+`doctor` and `taxonomy` plumbing. Legend: **✓** real or present · **~** thin, meaning a
+scaffold or stub · **—** absent. Detector counts are the number of registered source
+detectors, verified against each pack's detector registry and equal to its taxonomy size.
 
 | Pack | Finger­print | Own detectors | External SAST wrapped | Threat model | Exploit-gen | Dynamic | Fuzz-gen | Prove / formal |
 |---|:--:|:--:|---|:--:|:--:|---|:--:|---|
@@ -84,71 +85,72 @@ detector registry; equal to its taxonomy size).
 
 Reading the columns:
 
-- **Fingerprint / threat-model / exploit-gen** are **✓ across the board** — every pack
+- **Fingerprint / threat-model / exploit-gen** are **✓ across the board.** Every pack
   parses its interface artefact, derives a taxonomy-driven threat model, and emits PoC
   scaffolds.
 - **External SAST wrapped** names the *source-level security analyzer* each pack drives.
-  `sec3`/`soteria` (Solana), `caracal`/`amarna` (Cairo), `move-analyzer` (Move),
-  `cosmwasm-check` (CosmWasm), `scout` (ink!/Soroban), `clippy` (Stylus/rust_wasm), and
-  `misti` (TON) inspect the contract source. **† `aiken check`** (Cardano) type-checks and
-  runs the project's own tests — it is not a dedicated security analyzer, just the closest
-  wrappable tool. **Sway has no source-level security analyzer to wrap at all.** Separately,
-  most Rust-family packs also run `cargo-audit` (dependency advisories, not source SAST);
-  TON runs `npm audit` over its Blueprint/TypeScript harness; Cairo/Move/Cardano have no
-  Cargo analogue.
-- **Prove / formal** splits three ways: the Rust-family packs (Solana, CosmWasm, ink!,
-  Soroban, Stylus, rust_wasm) drive **Kani** bounded model checking; **Move** drives the
-  real **Move Prover**; **Cairo** compiles the p2 invariants into snforge property harnesses;
-  **Sway** and **Cardano** emit property-`test` scaffolds (honest substitutes, *not*
-  machine-checked proofs — Sway's is the thinnest, `assert(true)` placeholders); **TON has
-  no prove/formal step at all.**
-- **Sway is the thinnest pack** — no external SAST, no fuzz-gen harness generator, and only a
+  `sec3` and `soteria` (Solana), `caracal` and `amarna` (Cairo), `move-analyzer` (Move),
+  `cosmwasm-check` (CosmWasm), `scout` (ink! and Soroban), `clippy` (Stylus and rust_wasm),
+  and `misti` (TON) all inspect the contract source. **† `aiken check`** (Cardano)
+  type-checks and runs the project's own tests. It is not a dedicated security analyzer,
+  just the closest wrappable tool. **Sway has no source-level security analyzer to wrap at
+  all.** Separately, most Rust-family packs also run `cargo-audit`, which covers dependency
+  advisories rather than source SAST. TON runs `npm audit` over its Blueprint and
+  TypeScript harness, and Cairo, Move and Cardano have no Cargo analogue.
+- **Prove / formal** splits three ways. The Rust-family packs — Solana, CosmWasm, ink!,
+  Soroban, Stylus and rust_wasm — drive **Kani** bounded model checking. **Move** drives the
+  real **Move Prover**, and **Cairo** compiles the p2 invariants into snforge property
+  harnesses. **Sway** and **Cardano** emit property-`test` scaffolds, which are honest
+  substitutes rather than machine-checked proofs; Sway's is the thinnest, at `assert(true)`
+  placeholders. **TON has no prove or formal step at all.**
+- **Sway is the thinnest pack**: no external SAST, no fuzz-gen harness generator, and only a
   stub prover. **TON is the only pack with no prove step.**
 
 ## Per-pack reference
 
 ### solana — Rust + Anchor (Solana)
 
-- **Interface:** Anchor IDL (`idl.py`), consumed by `solana-fingerprint --idl` and by the
-  Trident harness generator; falls back to a source scan when no IDL is present.
-- **Detectors (26):** the richest set — Solana/Anchor-native lanes including missing signer /
-  owner checks, account cosplay, arbitrary CPI, PDA-seed issues, `remaining_accounts` abuse,
-  duplicate mutable accounts, sysvar spoofing, rent revival, and the shared value/accounting
-  lanes.
-- **Wrapped tools:** `solana-sec3` (Sec3 X-ray), `solana-soteria` (Soteria) — two real
-  source-level analyzers; `solana-cargo-audit`; `solana-build` (`anchor build` /
-  `cargo-build-sbf`).
+- **Interface:** the Anchor IDL (`idl.py`), consumed by `solana-fingerprint --idl` and by
+  the Trident harness generator. It falls back to a source scan when no IDL is present.
+- **Detectors (26):** the richest set. The Solana and Anchor-native lanes cover missing
+  signer and owner checks, account cosplay, arbitrary CPI, PDA-seed issues,
+  `remaining_accounts` abuse, duplicate mutable accounts, sysvar spoofing and rent revival,
+  alongside the shared value and accounting lanes.
+- **Wrapped tools:** `solana-sec3` (Sec3 X-ray) and `solana-soteria` (Soteria), which are two
+  real source-level analyzers, plus `solana-cargo-audit` and `solana-build` (`anchor build`
+  or `cargo-build-sbf`).
 - **Dynamic / prove:** `solana-trident-gen` emits a Trident invariant-fuzz harness from the
-  IDL; `solana-dynamic` runs `anchor test` or Trident; `solana-kani` proves the p2 invariants
-  via Kani BMC.
-- **Gaps:** none notable — the flagship pack.
+  IDL, `solana-dynamic` runs `anchor test` or Trident, and `solana-kani` proves the p2
+  invariants through Kani BMC.
+- **Gaps:** none notable. This is the flagship pack.
 
 ### cairo — Cairo 1 / Starknet (also Cairo 0)
 
 - **Interface:** Starknet ABI (`abi.py`), parsed inside `cairo-fingerprint`.
-- **Detectors (23):** felt overflow / field-prime wrap, `l1_handler` auth, L1→L2 message
-  replay, storage-var collision (upgrade), unchecked syscalls, library-call risk, account-
-  abstraction and reentrancy-callback lanes.
-- **Wrapped tools:** `cairo-caracal` (Caracal, Cairo 1/Starknet) and `cairo-amarna` (Amarna,
-  Cairo 0) — two real source analyzers; `cairo-build` (`scarb`). No `cargo-audit` (Cairo is not
-  Rust).
-- **Dynamic / prove:** `cairo-snforge-gen` generates a Starknet-Foundry harness; `cairo-dynamic`
-  runs `snforge`; `cairo-prove` compiles each invariant into an snforge `#[test]`/`#[fuzzer]`
-  property (bounded/property verification, "a formal backend tomorrow").
+- **Detectors (23):** felt overflow and field-prime wrap, `l1_handler` auth, L1→L2 message
+  replay, storage-var collision on upgrade, unchecked syscalls, library-call risk, and the
+  account-abstraction and reentrancy-callback lanes.
+- **Wrapped tools:** `cairo-caracal` (Caracal, Cairo 1 and Starknet) and `cairo-amarna`
+  (Amarna, Cairo 0), which are two real source analyzers, plus `cairo-build` (`scarb`).
+  There is no `cargo-audit`, because Cairo is not Rust.
+- **Dynamic / prove:** `cairo-snforge-gen` generates a Starknet-Foundry harness,
+  `cairo-dynamic` runs `snforge`, and `cairo-prove` compiles each invariant into an snforge
+  `#[test]` or `#[fuzzer]` property. That is bounded property verification, with "a formal
+  backend tomorrow".
 
 ### move — Move (Aptos + Sui)
 
-- **Interface:** none — `move-fingerprint` parses modules/structs/abilities directly (no
-  ABI/IDL artefact).
-- **Detectors (23):** capability leaks, witness/`sui` ownership confusion, generic-type
-  confusion, resource leaks, public-entry exposure, randomness, plus the shared value lanes.
-  Covers both Aptos Move and Sui Move.
-- **Wrapped tools:** `move-analyze` (move-analyzer language-server diagnostics); `move-build`
-  (`aptos` / `sui`).
-- **Dynamic / prove:** `move-fuzz-gen` + `move-fuzz` drive the Move test harness; **two real
-  formal-verification verbs** — `move-prove` (standalone `move prove`) and `move-prover`
-  (`aptos move prove`, invariant-driven harnesses from the p2 model). This is the only pack
-  wrapping a production formal prover rather than BMC.
+- **Interface:** none. `move-fingerprint` parses modules, structs and abilities directly,
+  because there is no ABI or IDL artefact.
+- **Detectors (23):** capability leaks, witness and `sui` ownership confusion, generic-type
+  confusion, resource leaks, public-entry exposure and randomness, plus the shared value
+  lanes. It covers both Aptos Move and Sui Move.
+- **Wrapped tools:** `move-analyze` (move-analyzer language-server diagnostics) and
+  `move-build` (`aptos` or `sui`).
+- **Dynamic / prove:** `move-fuzz-gen` and `move-fuzz` drive the Move test harness, and there
+  are **two real formal-verification verbs**: `move-prove` (standalone `move prove`) and
+  `move-prover` (`aptos move prove`, with invariant-driven harnesses from the p2 model).
+  This is the only pack wrapping a production formal prover rather than BMC.
 
 ### cosmwasm — Rust + CosmWasm (Cosmos SDK)
 
