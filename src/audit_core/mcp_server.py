@@ -5868,6 +5868,22 @@ def _get_resource_root() -> Path:
     return _resource_root or Path(DEFAULT_OUTPUT_DIR)
 
 
+#: Per-artifact read counter. `#3307`'s empirical half: 24 of 25 terminal
+#: artifacts were written, exposed as `audit://`, and consumed by nothing — but
+#: several *were* opened by an agent during a real audit, so "unconsumed by code"
+#: and "never opened" are different claims and only one of them was measurable.
+#: Every resource read routes through `read_artifact`, so counting here yields
+#: per-artifact "was this ever opened, by code or agent, in a real run" data.
+#: It complements #3305's per-tool attribution: that says which tool found a
+#: bug, this says which artifact anyone actually looked at.
+_ARTIFACT_READS: dict[str, int] = {}
+
+
+def artifact_read_log() -> dict[str, int]:
+    """How many times each artifact was read this session, by name. (#3307)"""
+    return dict(sorted(_ARTIFACT_READS.items()))
+
+
 @mcp.resource("audit://{artifact}")
 def read_artifact(artifact: str) -> str:
     """Read an audit artifact JSON file by name (e.g. 'fingerprint.json').
@@ -5882,6 +5898,7 @@ def read_artifact(artifact: str) -> str:
     `.mcp.json` — and 404'd for every target outside it. Fall back to the output
     root the session is actually writing under before giving up. (#2378)
     """
+    _ARTIFACT_READS[artifact] = _ARTIFACT_READS.get(artifact, 0) + 1
     written = _ARTIFACT_PATHS.get(artifact)
     if written is not None and written.exists():
         return written.read_text()

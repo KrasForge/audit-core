@@ -409,6 +409,8 @@ The fold target for every static analyzer and `*_scan` detector run.
 | `degraded` | `bool` | Some analyzer absent |
 
 ### `correlation.json` — `Correlation`
+
+> **Consumed by `triage_output` (#3315).** Its promote/needs-review/blocked verdicts drive the review queue and carry their ground facts onto each finding; a `blocked` verdict suppresses. Where the imperative triage path disagrees, the disagreement is recorded rather than silently resolved.
 Declarative triage promotion (#1987/#2018): static-analysis findings correlated against the threat model by the `correlation` ruleset — promote / needs-review / blocked, each decision carrying the ground facts that drove it (why-provenance).
 
 | Field | Type | Notes |
@@ -419,6 +421,8 @@ Declarative triage promotion (#1987/#2018): static-analysis findings correlated 
 | `findingsAnalyzed` | `int` | Findings flattened from `static-analysis.json` |
 
 ### `taint.json` — `TaintScan`
+
+> **Sources must be BARE names, sinks `Contract.stateVar`** — Slither's data-dependency output uses both forms in one output, and mixing them up matches nothing. With no spec a default is derived from the AST (#3324), so a run is decidable rather than UNDECIDED. Flows route into the p4 lane briefing.
 Inter-procedural taint (#1988/#2018): source→sink reachability from the `taint` ruleset over Slither data-dependency IR. No-ops with a `skippedReason` when Slither is absent.
 
 | Field | Type | Notes |
@@ -508,6 +512,8 @@ rather than as a standalone file.
 | `suspiciousFlows` | `int` | Flagged count |
 
 ### `surface-sweep.json` — `SurfaceSweep`
+
+> **Consumed by `lane_briefing` (#3316).** An entrypoint with more than one consequence is briefed to every lane owning one of its sinks — the under-enumeration gap is the *second* consequence nobody looked at.
 The review-completeness map: every downstream consequence of each attacker-controlled
 or privileged entrypoint, so a single flagship finding doesn't leave the rest of an
 entrypoint's reachable effects unreviewed.

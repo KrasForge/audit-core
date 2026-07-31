@@ -156,6 +156,65 @@ class PhaseInputSpec:
 # from a decorator design that was never adopted, used to imply otherwise. (#3218)
 
 PHASE_INPUTS: dict[str, PhaseInputSpec] = {
+    # ── #3307: consumers declared as each wiring issue lands ──────────────
+    #
+    # Of 25 terminal artifacts exactly ONE was read by another producer. The
+    # rest were written, exposed as `audit://`, and depended on by nothing —
+    # which is why a producer could go vacuous for months with nothing noticing.
+    # The declaration is the fix: once an artifact has a declared consumer the
+    # existing gate guarantees the consumer cannot silently run without it.
+
+    # Phase 4.17 — the lane briefing is the hub for five previously-unconsumed
+    # producers (#3316-#3319, #3324). GATE_DEGRADE: a briefing built from fewer
+    # inputs is thinner but still usable, and the artifact names every source
+    # that contributed nothing.
+    "lane_briefing": PhaseInputSpec(
+        key="lane_briefing",
+        output_phase="p4_manual_review",
+        output_file="lane-briefing.json",
+        cli_handler="_cmd_lane_briefing",
+        mcp_tool="lane_briefing",
+        artifacts=(
+            Artifact("scope", "p0_scoping", "scope.json", produced_by="scope-recon"),
+            Artifact("fingerprint", "p1_fingerprinting", "fingerprint.json",
+                     produced_by="surface-scan"),
+            Artifact("actors", "p1_fingerprinting", "actors.json",
+                     produced_by="control-plane-scan"),
+            Artifact("value_flow", "p1_fingerprinting", "value-flow.json",
+                     produced_by="value-flow-scan"),
+            Artifact("recon", "p1_fingerprinting", "recon.json",
+                     produced_by="doc-recon"),
+            Artifact("known_exploits", "p1_fingerprinting",
+                     "known-exploit-matches.json",
+                     produced_by="known-exploit-matching"),
+            Artifact("policies", "p2_threat_modeling", "expected-policies.json",
+                     produced_by="expected-policies"),
+            Artifact("adversary", "p2_threat_modeling", "adversary-hypotheses.json",
+                     produced_by="adversary-hypotheses"),
+            Artifact("taint", "p3_automated_triage", "taint.json",
+                     produced_by="taint-scan"),
+            Artifact("surface_sweep", "p4_manual_review", "surface-sweep.json",
+                     produced_by="surface-sweep"),
+            Artifact("async_composition", "p4_manual_review",
+                     "async-composition.json", produced_by="async-composition"),
+        ),
+        gate=GATE_DEGRADE,
+    ),
+    # Phase 3.2.4 — triage output. The correlation ruleset's verdicts drive the
+    # queue (#3315); without them the imperative path runs alone, which is the
+    # prior behaviour, so DEGRADE rather than REFUSE.
+    "triage_output": PhaseInputSpec(
+        key="triage_output",
+        output_phase="p3_automated_triage",
+        output_file="triage.json",
+        cli_handler="_cmd_triage_output",
+        mcp_tool="triage_output",
+        artifacts=(
+            Artifact("correlation", "p3_automated_triage", "correlation.json",
+                     produced_by="correlate"),
+        ),
+        gate=GATE_DEGRADE,
+    ),
     # Phase 2.11 — State machine analysis (#1261: MCP-only hypotheses were the
     # symptom of the two entrypoints assembling this input independently).
     "state_machine_analysis": PhaseInputSpec(
