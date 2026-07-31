@@ -125,6 +125,52 @@ class TestReportStructure:
         brief = md.split("### Brief/Intro")[1].split("### Details")[0]
         assert "First para." in brief and "Second para." not in brief
 
+    def test_details_does_not_restate_the_brief_paragraph(self):
+        """Making the sections merely differ was not enough. (#3342)
+
+        `_brief_intro` lifts paragraph one verbatim and Details re-rendered the
+        whole description, so a report opened with the same paragraph twice, back
+        to back. On one engagement that hit all nine High/Medium findings.
+        """
+        md = immunefi_report(_bad(
+            description="First para.\n\nSecond para.\n\nThird para."))
+        brief = md.split("### Brief/Intro")[1].split("### Details")[0]
+        details = md.split("### Details")[1].split("## Impact")[0]
+
+        assert "First para." in brief
+        assert "First para." not in details, (
+            "Details restates the Brief/Intro paragraph verbatim")
+        # ...and nothing is lost: the remaining paragraphs are still there.
+        assert "Second para." in details and "Third para." in details
+        # Each paragraph appears exactly once across the two sections.
+        section = brief + details
+        for para in ("First para.", "Second para.", "Third para."):
+            assert section.count(para) == 1, f"{para!r} rendered more than once"
+
+    def test_single_paragraph_details_stays_self_contained(self):
+        """The single-paragraph case is deliberately NOT de-duplicated.
+
+        There the Brief is one lead *sentence*; dropping it would start Details
+        mid-thought to save a sentence. Self-containment is worth more. (#3342)
+        """
+        desc = ("The fee weights are unconstrained. Nothing checks they sum to "
+                "100. The reconciliation is commented out.")
+        md = immunefi_report(_bad(description=desc))
+        details = md.split("### Details")[1].split("## Impact")[0]
+        assert desc in details
+
+    def test_root_cause_narrative_is_also_de_duplicated(self):
+        """The narrative reaches Details via rootCause just as often. (#3342)"""
+        md = immunefi_report(_bad(
+            description="", rootCause="Lead para.\n\nSupporting para."))
+        brief = md.split("### Brief/Intro")[1].split("### Details")[0]
+        details = md.split("### Details")[1].split("## Impact")[0]
+        assert "Lead para." in brief
+        assert "Lead para." not in details
+        assert "Supporting para." in details
+        # rootCause IS the details here, so it must not be appended a third time.
+        assert "**Root cause**" not in md
+
     def test_report_warns_about_mainnet_testing(self):
         """The guide makes testing on mainnet/public testnet a permanent ban."""
         assert "mainnet fork" in immunefi_report(GOOD)
