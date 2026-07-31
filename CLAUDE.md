@@ -108,12 +108,12 @@ slash commands intentionally name only the load-bearing tools.
 
 ## Working with the tool surface
 
-- **221 MCP tools + 220 core CLI subcommands** (plus per-ecosystem pack
-  subcommands; 370 counting packs). Pick the *phase* by where you are, then within
-  that phase run the **full applicable surface** — do not hand-pick a favourite few.
-  Every source-level detector is a `*_scan` MCP tool / `*-scan` CLI subcommand
-  that folds into `p3_automated_triage/static-analysis.json`; `scan_all` runs
-  them all at once.
+- **221 MCP tools + 220 core CLI subcommands**, plus per-ecosystem pack
+  subcommands, which is 370 counting packs. Pick the *phase* by where you are,
+  then run the **full applicable surface** within that phase rather than
+  hand-picking a favourite few. Every source-level detector is a `*_scan` MCP tool
+  and `*-scan` CLI subcommand that folds into
+  `p3_automated_triage/static-analysis.json`, and `scan_all` runs them all at once.
 - **Completeness contract — run every tool that applies, each phase.** The slash
   commands and the tables above name only the *load-bearing* tools; each phase
   exposes more. Enumerate a phase's full set with `set_phase("pN")` +
@@ -121,10 +121,11 @@ slash commands intentionally name only the load-bearing tools.
   **every tool whose precondition the target meets** — route by protocol category,
   ERCs/token standards, upgrade model, cross-chain/bridge surface, oracle/AMM
   usage (what p1/p2 found). For p3 that means `scan_all`, not a hand-picked subset.
-  A tool is left unrun only if it is genuinely N/A (record why) or its binary is
-  absent (auto-`skippedReason`). Close each phase by reconciling its surface —
-  run / N/A / skipped — so a tool that did not run is a recorded decision, not an
-  oversight. Each lead subagent owns this contract for its phase.
+  A tool is left unrun only if it is genuinely N/A, in which case record why, or
+  if its binary is absent, which sets `skippedReason` automatically. Close each
+  phase by reconciling its surface — run / N/A / skipped — so that a tool which
+  did not run is a recorded decision rather than an oversight. Each lead subagent
+  owns this contract for its phase.
 - **Phase gating (keep the surface small).** The MCP server tags every tool by
   phase; call **`set_phase("p3")`** (or `p0`..`p10`, `core`, `all`) to narrow the
   visible set to the phase you are in — p3 drops the 221-tool surface to 27, and the
@@ -181,10 +182,10 @@ slash commands intentionally name only the load-bearing tools.
 - **Graceful degradation is the contract.** Every tool no-ops with a
   `skippedReason` when its binary is absent. A skipped tool is normal rather than
   a failure, so surface it and keep going.
-- **Every reported finding ships with a PoC**: a bug is not reported until it is
-  *demonstrated*. An exploitable finding carries a runnable PoC — a Foundry test
-  that compiles and whose assertion holds for the right reason (built in Phase 6;
-  a finding is not "validated" until its PoC reproduces). Only findings where a
+- **Every reported finding ships with a PoC.** A bug is not reported until it is
+  *demonstrated*. An exploitable finding carries a runnable PoC: a Foundry test
+  that compiles and whose assertion holds for the right reason, built in Phase 6.
+  A finding is not "validated" until its PoC reproduces. Only findings where a
   runnable exploit is genuinely N/A (informational, gas/QA, pure
   trusted-admin/centralization or design risk) may ship without one — and each
   still carries a concrete demonstration (a minimal reproducing test or a precise
@@ -234,12 +235,13 @@ guard (`audit_core.redact`) first. Never paste secrets into chat or a report.
 
 ## Gotchas
 
-1. The MCP server needs `src/` on `PYTHONPATH` (set in `.mcp.json`) or an
+1. The MCP server needs `src/` on `PYTHONPATH`, set in `.mcp.json`, or an
    editable install (`pip install -e .`).
-2. External data-source MCP servers (Etherscan, GitHub, …) in `.mcp.json` need
-   API keys in the environment; without them they simply do not connect. The full
-   20-server config used in VS Code is in `.vscode/mcp.json`.
-3. Tests mock external tools heavily; real tool runs need the binaries installed
-   (`audit-core tools` / `<pack>-doctor` reports what is available). `audit-core
-   doctor` is a *different* command — the cross-artefact consistency linter over
-   a run's artefacts — and says nothing about which binaries are installed.
+2. External data-source MCP servers such as Etherscan and GitHub, wired in
+   `.mcp.json`, need API keys in the environment. Without them they simply do not
+   connect. The full 20-server config used in VS Code is in `.vscode/mcp.json`.
+3. Tests mock external tools heavily, and real tool runs need the binaries
+   installed. `audit-core tools` and `<pack>-doctor` report what is available.
+   `audit-core doctor` is a *different* command — the cross-artefact consistency
+   linter over a run's artefacts — and it says nothing about which binaries are
+   installed.
