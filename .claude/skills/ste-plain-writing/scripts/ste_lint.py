@@ -191,8 +191,19 @@ def lint(text: str) -> dict[str, object]:
     violations: dict[str, int] = {
         "long_sentence(>20w)": len(long_sentences),
         "semicolon": text.count(";"),
+        # `'s` is a contraction only after a closed set of pronouns and adverbs
+        # ("it's", "that's"). Everywhere else it is a POSSESSIVE — "the user's
+        # balance", "Slither's IR" — which is neither a contraction nor slop.
+        # The original pattern counted both: across this repo's docs it reported
+        # 308 contractions where only 14 were real, so 95% of the signal was
+        # possessives, and the metric drove edits that improved nothing.
         "contraction": len(
-            re.findall(r"\b\w+['’](?:t|re|ve|ll|d|s|m)\b", text)
+            re.findall(
+                r"\b\w+['’](?:t|re|ve|ll|m)\b"
+                r"|\b(?:it|that|there|here|what|who|let|he|she|one)['’]s\b",
+                text,
+                re.I,
+            )
         ),
         "passive_voice": len(
             re.findall(

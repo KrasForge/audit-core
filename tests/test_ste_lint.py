@@ -105,3 +105,29 @@ class TestProseIsStillScored:
         text = _SOLIDITY_COMMENTS + "\nWe utilize a seamless approach.\n"
         v = ste.lint(text)["violations"]
         assert v["banned_word"] > 0 and v["marketing_adjective"] > 0
+
+
+class TestPossessivesAreNotContractions:
+    """`'s` is possessive far more often than it is a contraction.
+
+    The upstream pattern counted both, so across this repo's docs it reported
+    308 contractions where only 14 were real — 95% of the signal was possessives
+    like "the user's balance" and "Slither's IR". A metric that wrong drives
+    edits that improve nothing.
+    """
+
+    def test_possessives_do_not_count(self):
+        text = "The user's balance and Slither's IR and the protocol's policy.\n"
+        assert ste.lint(text)["violations"]["contraction"] == 0
+
+    def test_real_contractions_still_count(self):
+        text = "It's broken and that's why we cannot ship.\n"
+        assert ste.lint(text)["violations"]["contraction"] == 2
+
+    def test_negations_and_verb_forms_still_count(self):
+        text = "We can't, they aren't, you've, we'll, I'm.\n"
+        assert ste.lint(text)["violations"]["contraction"] == 5
+
+    def test_mixed_line_counts_only_the_contraction(self):
+        text = "The protocol's own policy isn't enough.\n"
+        assert ste.lint(text)["violations"]["contraction"] == 1

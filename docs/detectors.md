@@ -1,55 +1,58 @@
 # Detectors
 
 Phase 3 ships **67 source-level detectors**. A detector is a `*_scan.py` module
-that reads the target's source (regex + light structural parsing, **no compiler
-required**) and emits `StaticAnalysisFinding`s that fold into
-`p3_automated_triage/static-analysis.json`. Each is exposed as a CLI subcommand
-(`audit-core <name>-scan <repo>`), an MCP tool (`mcp__audit-core__<name>_scan`),
-and — for the curated set — as one pass inside `scan_all`. Every finding carries
-a `detector` (the *shape*), a `severity`, a `confidence`, a DASP / bug-class tag,
-and a file+line anchor.
+that reads the target's source with regex and light structural parsing, needs
+**no compiler**, and emits `StaticAnalysisFinding`s that fold into
+`p3_automated_triage/static-analysis.json`. Each one is exposed as a CLI
+subcommand (`audit-core <name>-scan <repo>`), as an MCP tool
+(`mcp__audit-core__<name>_scan`), and — for the curated set — as one pass inside
+`scan_all`. Every finding carries a `detector`, which is the *shape*, plus a
+`severity`, a `confidence`, a DASP or bug-class tag, and a file and line anchor.
 
-> This page is the **automated half** of the coverage — the concrete detector
-> shapes. For the conceptual map of every bug *class* audit-core covers (across
-> automated triage, manual review lanes, dynamic/formal, and economic modelling),
-> and how each maps to DASP-10, see the **[bug taxonomy](bug-taxonomy.md)**.
+> This page is the **automated half** of the coverage: the concrete detector
+> shapes. For the conceptual map of every bug *class* audit-core covers — across
+> automated triage, the manual review lanes, dynamic and formal analysis, and
+> economic modelling — and how each maps to DASP-10, see the
+> **[bug taxonomy](bug-taxonomy.md)**.
 
 **Discipline.**
-- **Offline-first** — no paid APIs, no network, no new hard dependencies; a
+- **Offline-first.** No paid APIs, no network and no new hard dependencies, so a
   detector runs on a bare checkout.
-- **Zero-false-positive** — each pass is *sink-anchored* and, where relevant,
+- **Zero-false-positive.** Each pass is *sink-anchored* and, where relevant,
   *fingerprint-gated*, so the deliberately **safe** shape stays quiet. Every
-  detector ships golden good/bad fixtures (`tests/test_evm_precision.py`) that pin
-  both the intended true positive **and** the intended non-flag.
-- **Graceful** — a pass that never sees its surface simply emits nothing.
+  detector ships golden good and bad fixtures (`tests/test_evm_precision.py`) that
+  pin both the intended true positive **and** the intended non-flag.
+- **Graceful.** A pass that never sees its surface simply emits nothing.
 
 **`scan_all`** runs the **59 curated** vulnerability modules together as a single
-zero-false-positive sweep. (`token_signature_scan` is one module that exposes two
-of those passes — `token-scan` and `signature-scan` — so the curated registry
-counts **60 passes** over 59 modules.) The remaining **6 of the 66** stay
-**standalone / opt-in** so the aggregate stays high-signal:
+zero-false-positive sweep. `token_signature_scan` is one module that exposes two
+of those passes, `token-scan` and `signature-scan`, so the curated registry counts
+**60 passes** over 59 modules. The remaining **6 of the 66** stay **standalone and
+opt-in**, which keeps the aggregate high-signal:
 
-- **`vyper-scan`** — `.vy` only (the Solidity source-gatherer skips Vyper), so it
-  gathers its own files and is *not* part of the Solidity `scan_all` aggregate;
+- **`vyper-scan`** — `.vy` only, because the Solidity source-gatherer skips Vyper.
+  It gathers its own files and is *not* part of the Solidity `scan_all` aggregate.
 - **`code-hygiene-scan`** — deliberately all-**LOW** class-34 hygiene, kept out of
-  the critical/high lanes;
-- **`process-defect-scan`** — certification / informational class-36
-  documentation-layer defects;
-- **`pause-coverage-scan`** — a pause-guard *omission*, which needs the protocol's
-  own pause policy to judge, so it is an advisory pass rather than an aggregate one;
+  the critical and high lanes.
+- **`process-defect-scan`** — certification and informational class-36
+  documentation-layer defects.
+- **`pause-coverage-scan`** — a pause-guard *omission*. Judging it needs the
+  protocol's own pause policy, so it is an advisory pass rather than an aggregate
+  one.
 - **`spec-conformance-scan`** — advisory NatSpec-vs-code review seeds for intent
-  divergence, explicitly not folded into the aggregate;
-- **`taint-scan`** — needs Slither's data-dependency IR (an external binary), so it
-  writes its own `taint.json` and degrades with a `skippedReason` when absent.
+  divergence, explicitly not folded into the aggregate.
+- **`taint-scan`** — needs Slither's data-dependency IR, which is an external
+  binary, so it writes its own `taint.json` and degrades with a `skippedReason`
+  when that binary is absent.
 
 Under MCP phase gating (`set_phase("p3")`) the curated scanners bucket into
-`p3-scan:{core, erc, aa, crypto}` sub-groups you opt into for targeted re-runs;
-`scan_all` stays visible.
+`p3-scan:{core, erc, aa, crypto}` sub-groups that you opt into for targeted
+re-runs. `scan_all` stays visible.
 
-> **Notation.** Each shape is written `shape-name` **(S/C)** — first letter
-> severity, second confidence. Severity: **H**igh · **M**edium · **L**ow ·
-> **I**nfo. Confidence: **H**igh · **M**edium · **L**ow. These values are
-> reproduced from the detector registry and are ground truth.
+> **Notation.** Each shape is written `shape-name` **(S/C)**, where the first
+> letter is severity and the second is confidence. Severity is **H**igh,
+> **M**edium, **L**ow or **I**nfo. Confidence is **H**igh, **M**edium or **L**ow.
+> These values are reproduced from the detector registry and are ground truth.
 
 ---
 
