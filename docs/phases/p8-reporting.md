@@ -24,7 +24,7 @@ deliverable a human can act on:
   architecture, trust boundaries, and dependencies from the fingerprint / threat model.
 - **Per-finding write-ups** — title, **severity + confidence**, affected `file:line`, a
   **narrative description**, **impact** (quantified), **root cause**, **attack scenario**,
-  **proof of concept** (or a plain "no PoC — \<what's missing\>"), **concrete
+  **proof of concept** (or a plain "no PoC — \<what is missing\>"), **concrete
   remediation**, CWE/SWC tags, cross-tier corroboration (`mergedFrom`) and the per-finding
   disclosure track. All render in `report.md` / `report.html` (#2199, #2197).
 - **The calibrated severity table** — counts by tier, carried straight from p7 so the
@@ -194,7 +194,7 @@ exists, recommend [`/remediate`](p9-remediation.md).
 
 A **complete, evidence-backed report** where every claim traces to an artifact or cited
 code, each finding carries the eight required fields (with a real inline PoC or a plain
-"no PoC — \<what's missing\>"), remediations are specific and actionable (not "consider
+"no PoC — \<what is missing\>"), remediations are specific and actionable (not "consider
 reviewing"), the **calibrated severity table** matches p7, coverage limitations are stated
 honestly, and the output is **secrets-clean** after the redaction guard. Chained exploits
 that reach a larger impact than any single finding are surfaced as their own narrative.
@@ -206,11 +206,11 @@ that reach a larger impact than any single finding are surfaced as their own nar
   (embedded PoCs, tool logs, quoted source). The renderer applies `audit_core.redact` on
   both the Markdown and HTML paths and the SARIF export routes through it too — but the
   guard is a backstop, **never paste a secret into chat or a report** yourself.
-- **Present, don't invent.** Every claim traces to an artifact or cited code; if a finding
+- **Present, do not invent.** Every claim traces to an artifact or cited code; if a finding
   lacks a PoC, say so plainly rather than overstating it. A `poc` of `"see attached"` /
   `"tbd"` / `"n/a"` counts as *missing*.
 - **Actionable remediations only.** Write specific changes, not "consider reviewing", and
-  don't blindly recommend "add `nonReentrant`" without saying why — 8B flags both.
+  do not blindly recommend "add `nonReentrant`" without saying why — 8B flags both.
 - **Coverage honesty.** Name the phases/tools that degraded or were skipped; an *absence*
   of violations must never read as a clean pass.
 - **A theme `logo` must be a `data:` URI.** Any other URL is dropped so the HTML stays

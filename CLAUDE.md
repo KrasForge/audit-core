@@ -21,7 +21,7 @@ Setup is automatic: a **SessionStart hook** in `.claude/settings.json` ensures t
 `mcp` dependency is installed, and the server command self-bootstraps if not — so
 it connects on a fresh container without a manual `pip install`. `.claude/settings.json`
 also **pre-approves the audit tool surface** (`mcp__audit-core__*`, the external
-data-source MCP servers, and the audit Bash toolchain) so a run isn't interrupted
+data-source MCP servers, and the audit Bash toolchain) so a run is not interrupted
 by permission prompts. Once connected, its tools appear as `mcp__audit-core__*`.
 Then use the slash commands:
 
@@ -53,7 +53,7 @@ close the phase. Those checklists are **generated** from the live registry by
 `tests/test_phase_checklists.py`) — never hand-edited; re-run the generator after
 changing the tool surface. **`/audit` and each per-phase `/command` invoke the phase
 skill at the start of the phase** (via the Skill tool) to load its `checklist.md`, then
-run the phase against that list — that's how the completeness contract is enforced in a
+run the phase against that list — that is how the completeness contract is enforced in a
 run, not just described. The skill delegates execution to the phase lead.
 
 **Phase 3 is split into subphase skills matching the scan gating.** The parent
@@ -109,7 +109,7 @@ slash commands intentionally name only the load-bearing tools.
 
 - **221 MCP tools + 220 core CLI subcommands** (plus per-ecosystem pack
   subcommands; 370 counting packs). Pick the *phase* by where you are, then within
-  that phase run the **full applicable surface** — don't hand-pick a favourite few.
+  that phase run the **full applicable surface** — do not hand-pick a favourite few.
   Every source-level detector is a `*_scan` MCP tool / `*-scan` CLI subcommand
   that folds into `p3_automated_triage/static-analysis.json`; `scan_all` runs
   them all at once.
@@ -122,14 +122,14 @@ slash commands intentionally name only the load-bearing tools.
   usage (what p1/p2 found). For p3 that means `scan_all`, not a hand-picked subset.
   A tool is left unrun only if it is genuinely N/A (record why) or its binary is
   absent (auto-`skippedReason`). Close each phase by reconciling its surface —
-  run / N/A / skipped — so a tool that didn't run is a recorded decision, not an
+  run / N/A / skipped — so a tool that did not run is a recorded decision, not an
   oversight. Each lead subagent owns this contract for its phase.
 - **Phase gating (keep the surface small).** The MCP server tags every tool by
   phase; call **`set_phase("p3")`** (or `p0`..`p10`, `core`, `all`) to narrow the
-  visible set to the phase you're in — p3 drops the 221-tool surface to 27, and the
+  visible set to the phase you are in — p3 drops the 221-tool surface to 27, and the
   67 individual scanners split into `p3-scan:{core,erc,aa,crypto}` sub-groups you
   opt into only for targeted re-runs (`scan_all` stays visible). `list_tool_groups`
-  shows the groups; nothing is removed, it's one `set_phase` away. You can also
+  shows the groups; nothing is removed, it is one `set_phase` away. You can also
   start the server pre-gated with `--phase p3` / `AUDIT_CORE_MCP_PHASES=p3`.
 - **Terse returns (save context) — ON by default in this repo.** Every tool
   writes its artifact to disk *and* returns a result. `.mcp.json` sets
@@ -152,11 +152,11 @@ slash commands intentionally name only the load-bearing tools.
   reading-heavy phase to its lead rather than pulling every artifact into the main
   thread. Read only the specific `audit://<name>` resource you actually need, not
   a whole phase's output. (Procedural specialists run at `effort: medium`; the
-  bug-hunting review lanes keep full reasoning — don't downgrade those.) Each
+  bug-hunting review lanes keep full reasoning — do not downgrade those.) Each
   subagent is **scoped to least-privilege `tools:`** — read/search plus its
   audit-core surface, and nothing else: no external MCP servers, no `Edit`/
   `Write` unless it authors code, no on-chain/GitHub write, the subagent-spawn
-  tool (`Agent`) only on the leads that fan out. That's for safety and focus, **not** tokens — MCP schemas
+  tool (`Agent`) only on the leads that fan out. That is for safety and focus, **not** tokens — MCP schemas
   load on demand, so unused ones were never in the prompt prefix anyway.
   The audit-core half of that grant is coarse on the leads and fine on the
   specialists: a **lead holds the whole `mcp__audit-core` server** (it sequences
@@ -176,18 +176,18 @@ slash commands intentionally name only the load-bearing tools.
   and expose `<pack>-*` subcommands (Solana, Cairo, Move, CosmWasm, ink!,
   Soroban, Stylus, Sway, TON, Cardano, rust_wasm) — fingerprint, detect,
   threat-model, exploit-gen, dynamic, and (where tooling exists) SAST / interface
-  parsing / fuzz-gen. Route to a pack when the target isn't Solidity.
+  parsing / fuzz-gen. Route to a pack when the target is not Solidity.
 - **Graceful degradation is the contract**: every tool no-ops with a
   `skippedReason` when its binary is absent. A skipped tool is normal, not a
   failure — surface it, keep going.
 - **Every reported finding ships with a PoC**: a bug is not reported until it is
   *demonstrated*. An exploitable finding carries a runnable PoC — a Foundry test
   that compiles and whose assertion holds for the right reason (built in Phase 6;
-  a finding isn't "validated" until its PoC reproduces). Only findings where a
+  a finding is not "validated" until its PoC reproduces). Only findings where a
   runnable exploit is genuinely N/A (informational, gas/QA, pure
   trusted-admin/centralization or design risk) may ship without one — and each
   still carries a concrete demonstration (a minimal reproducing test or a precise
-  step-by-step scenario) plus a one-line reason a runnable exploit doesn't apply.
+  step-by-step scenario) plus a one-line reason a runnable exploit does not apply.
   **"I couldn't build the PoC" is *unproven*, not a carve-out** — it stays a
   candidate, not a reported bug.
 
@@ -236,9 +236,9 @@ guard (`audit_core.redact`) first. Never paste secrets into chat or a report.
 1. The MCP server needs `src/` on `PYTHONPATH` (set in `.mcp.json`) or an
    editable install (`pip install -e .`).
 2. External data-source MCP servers (Etherscan, GitHub, …) in `.mcp.json` need
-   API keys in the environment; without them they simply don't connect. The full
+   API keys in the environment; without them they simply do not connect. The full
    20-server config used in VS Code is in `.vscode/mcp.json`.
 3. Tests mock external tools heavily; real tool runs need the binaries installed
-   (`audit-core tools` / `<pack>-doctor` reports what's available). `audit-core
+   (`audit-core tools` / `<pack>-doctor` reports what is available). `audit-core
    doctor` is a *different* command — the cross-artefact consistency linter over
    a run's artefacts — and says nothing about which binaries are installed.

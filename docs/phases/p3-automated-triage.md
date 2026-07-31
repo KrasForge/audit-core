@@ -74,7 +74,7 @@ triage can filter lock-aware false positives) and a `degraded` flag when an anal
 
 1. **Dedup & cluster** by `file :: function :: classification`; collapse one root issue
    reported by N tools into one lead.
-2. **Classify** each finding against the *actual code* — open the `file:line`, don't trust
+2. **Classify** each finding against the *actual code* — open the `file:line`, do not trust
    the label.
 3. **Cross-reference the threat model** — note which invariant each real finding threatens.
 4. **Filter known noise** — gas/style/informational hits and category-benign patterns.
@@ -204,10 +204,10 @@ A **deduped, FP-classified, risk-ordered manual-review queue** where:
 - **A skipped analyzer is normal, not a failure.** Every wrapped tool no-ops with a
   `skippedReason` when its binary is absent (run [`/doctor`](../phases.md) first to set
   expectations); the artifact carries a `degraded` flag. Surface the skip and keep going.
-- **Empty ≠ clean.** A scanner returning no findings can mean it didn't run (missing binary)
-  or didn't apply — not that the code is safe. Check `degraded` / `skippedReason` before
+- **Empty ≠ clean.** A scanner returning no findings can mean it did not run (missing binary)
+  or did not apply — not that the code is safe. Check `degraded` / `skippedReason` before
   reading "0 findings" as an all-clear.
-- **Don't trust the detector label.** Justify every TP/FP classification against the opened
+- **Do not trust the detector label.** Justify every TP/FP classification against the opened
   `file:line`; the label is a lead, not a verdict.
 - **Filter category-benign noise.** The classic case is a "reentrancy" hit on a function
   already inside a lock — `reentrancyLockScope` exists precisely to filter these.
@@ -218,7 +218,7 @@ A **deduped, FP-classified, risk-ordered manual-review queue** where:
   hygiene/advisory signal — or, for `interval_scan`, a soundness proof over
   arithmetic sites rather than a heuristic.
 - **Opt into a `p3-scan:*` sub-group only for a targeted re-run.** For a full pass, `scan_all`
-  already runs the curated set — don't unhide 67 scanners you won't call.
+  already runs the curated set — do not unhide 67 scanners you will not call.
 
 ---
 

@@ -50,7 +50,7 @@ research lineage behind **Doop** (Java points-to analysis) built the EVM toolcha
   (Souffle), powering whole-chain scanning. "The Doop of EVM."
 
 Takeaway: the engine + Datalog-over-EVM approach is a mature, at-scale reality. A
-new project isn't inventing the paradigm — it is **moving it to source level**,
+new project is not inventing the paradigm — it is **moving it to source level**,
 making it **first-class and maintained**, and giving it **CodeQL's ergonomics**
 (a query std-lib + a dataflow framework + in-repo/CI workflow).
 
@@ -63,7 +63,7 @@ curated Solidity standard library, with why-provenance and SARIF output.
 **Non-goals (at least initially):**
 - Not a new Solidity front-end — reuse Slither/solc.
 - Not a bytecode analyzer — that space is well served (Gigahorse et al.).
-- Not a theorem prover / semantics framework — that's the p5 formal lane (Halmos,
+- Not a theorem prover / semantics framework — that is the p5 formal lane (Halmos,
   SMTChecker, KEVM/Kontrol).
 - Not, in the MVP, a new surface *language* — start on Datalog (Souffle), add a
   friendlier surface only if adoption warrants it.

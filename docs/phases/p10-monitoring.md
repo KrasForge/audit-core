@@ -65,7 +65,7 @@ continuous / re-audit loop, and a bug-bounty operating record. Monitors come fro
 - **invariant violations** — the p2 invariants turned into watched properties (capped so the
   live plan stays actionable);
 - **finding live-variants** — a monitor per exploitable report finding (`critical` / `high` /
-  `medium` only — lower/informational findings aren't "a vector to expect a live variant of";
+  `medium` only — lower/informational findings are not "a vector to expect a live variant of";
   capped at 10);
 - **proxy / bytecode changes** — upgrade and implementation-swap watchers.
 

@@ -222,7 +222,7 @@ playbooks.
   does not change context cost. The token lever is fanning out the reading-heavy
   work into isolated contexts that return a concise synthesis.
 - **Effort tiers.** Procedural specialists run at `effort: medium`; the p4
-  bug-hunting review lanes keep full reasoning — don't downgrade those.
+  bug-hunting review lanes keep full reasoning — do not downgrade those.
 - **Nested fan-out** (a lead spawning specialists) requires the `Agent` tool,
   held only by leads. The per-phase `set_phase("pN")` gate keeps each lead's and
   specialist's `mcp__audit-core` surface scoped to the phase in play.

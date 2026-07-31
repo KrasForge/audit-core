@@ -81,7 +81,7 @@ The rendered report follows this order:
 
 Each finding carries: title, **severity + confidence**, affected `file:line`, a
 **narrative description**, **impact**, **root cause**, **attack scenario**,
-**proof of concept** (or "no PoC — \<what's missing\>"), **concrete
+**proof of concept** (or "no PoC — \<what is missing\>"), **concrete
 remediation**, CWE/SWC tags, its cross-tier **corroboration** (`mergedFrom`, when
 two tiers reported the same locus) and its **disclosure track** (when 8.6 matched
 an embargo to it). All of them render in both `report.md` and `report.html`
@@ -104,7 +104,7 @@ present (8B.1).
 - Every claim traces to an artifact or cited code — no unsupported assertions. If
   a finding lacks a PoC, say so plainly rather than overstating it.
 - Write remediations as specific, actionable changes, not "consider reviewing" —
-  and don't blindly recommend "add nonReentrant" without saying why (8B.3 flags
+  and do not blindly recommend "add nonReentrant" without saying why (8B.3 flags
   it).
 - Be honest about coverage: name the phases/tools that were skipped and what that
   leaves unexamined.
@@ -223,7 +223,7 @@ and short hex literals. These are not secrets and must survive into the report.
 
 The mask token is the stable, greppable `[REDACTED]`. Redaction is the *machine*
 backstop — the `disclosure-redaction-reviewer` (below) still hand-scans PoCs,
-appendices, and tool logs for anything the shapes wouldn't catch, and **never**
+appendices, and tool logs for anything the shapes would not catch, and **never**
 paste a secret into chat or a report.
 
 ## Subagents

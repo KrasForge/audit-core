@@ -16,7 +16,7 @@ describes how the phase *runs* and points there for the grading detail.
 
 The framework computes a **mechanical severity suggestion**; the auditor (you) owns the
 **accountable grade**. p7 is where "we found a bug" becomes "this is a High, here is the
-rubric, and here is why it isn't a Critical." Three things happen:
+rubric, and here is why it is not a Critical." Three things happen:
 
 - **Calibrate** — map each finding's impact category and likelihood signals to a grade on
   the canonical ladder (Critical / High / Medium / Low / Informational), applying the caps
@@ -78,7 +78,7 @@ straight off its Likelihood × Impact grid.
 Before grading is finalized, the [`dedup-dispute-analyst`](#subagent-team) specialist
 deduplicates the set, scores duplicate-likelihood, and prepares dispute material for
 **trusted-admin** ("documented admin power, not a trust bug") and **out-of-scope** claims —
-so a platform can't invalidate a correct finding on a technicality.
+so a platform cannot invalidate a correct finding on a technicality.
 
 ### 4. Triaged findings (7C) — `severity_triage`
 
@@ -214,7 +214,7 @@ review rather than silently shipped.
 - **Confidence is a prior, not a substitute.** Use the pipeline's calibrated `band` and
   override only with a written reason; a missing evidence phase is dropped from the mean,
   never scored as zero. And **resolve each chain to one representative** — escalate the
-  chain, don't double-count its constituents.
+  chain, do not double-count its constituents.
 
 ## See also
 

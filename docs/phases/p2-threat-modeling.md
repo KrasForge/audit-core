@@ -86,7 +86,7 @@ trees miss — `collusion`, `sybil`, `principal-agent` — and ranks the candida
 (control-plane, value-flow, oracle, upgradeability, composability, cross-chain,
 MEV/ordering, business-logic) and orders them by risk. This ordered plan **is** what
 `/review` executes — it is the load-bearing output of the phase. `checklist` localises a
-protocol-specific historical-findings checklist to the code so known bug classes aren't
+protocol-specific historical-findings checklist to the code so known bug classes are not
 missed. `threat_outputs` consolidates everything into the final `threat-model.json`.
 
 **Conditional lanes.** If the fingerprint shows bridge / messaging / cross-chain, add

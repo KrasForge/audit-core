@@ -9,7 +9,7 @@ tools.
 
 This page is the authoritative inventory (the source of truth is
 `src/audit_core/tools_report.py`), the graceful-degradation contract, how to
-check what's installed, the installer script, and the external **MCP data
+check what is installed, the installer script, and the external **MCP data
 sources** the driving agent can call alongside the pipeline.
 
 ---
@@ -45,7 +45,7 @@ tool record as an `install` field.
 > command). `audit-core **doctor**` is a *different* command: a cross-artefact
 > **consistency linter** (`audit_core.doctor`) that checks a completed run for
 > producer→consumer contract breaks, broken id-joins, dead output, and
-> degraded-vs-clean ambiguity, exiting non-zero on a 🔴. Don't confuse the two.
+> degraded-vs-clean ambiguity, exiting non-zero on a 🔴. Do not confuse the two.
 > For a non-EVM target also run the pack's `<pack>-doctor` (see
 > [ecosystem-packs.md](ecosystem-packs.md)).
 
@@ -240,7 +240,7 @@ blocked download is reported, not fatal). What each toolchain un-degrades:
 | `nashpy`, `radcad` | 5/6 | pip (`audit-core[sim]`) | Equilibrium mixed-strategy enrichment + radCAD economic sweeps (else pure-Python verdict / scaffold-only) |
 | `circom` + `snarkjs` | 1 | cargo (source) + npm | zk-provenance VK reproduction + ceremony verification (needs **both**) |
 
-Anything the installer doesn't cover (proprietary, licensed, or a niche tool)
+Anything the installer does not cover (proprietary, licensed, or a niche tool)
 carries its own `→ install:` hint in the `tools_report` / `/doctor` output.
 
 The Python enrichment is also installable directly as the optional extra:
@@ -251,7 +251,7 @@ pip install -e ".[sim]"   # nashpy + radcad (pulls numpy/scipy)
 
 **Required network hosts.** Either Foundry acquisition path still needs `solc`
 from `binaries.soliditylang.org` at build *and* run time (svm-rs-builds /
-harness compilation); if that host is blocked, `forge` can't build or run and
+harness compilation); if that host is blocked, `forge` cannot build or run and
 posture-B validation stays degraded regardless. Recent Foundry has an MSRV of
 `rustc >= 1.95` — run `rustup update stable` if a source build rejects an older
 toolchain.
@@ -279,9 +279,9 @@ phases stay fully offline-first and never depend on them.
 | `context7` | `@upstash/context7-mcp` | — | Up-to-date library/framework/SDK docs (OZ, Solmate, LayerZero, …) |
 | `duckduckgo` | `duckduckgo-mcp-server` | — | Web search: exploit history, CVE lookup, protocol intel |
 
-Servers without an env var connect keyless; those with one simply don't connect
+Servers without an env var connect keyless; those with one simply do not connect
 until the key is in the environment. `blockscout` is a remote HTTP server and
-must be authorized in the MCP client (it can't complete OAuth non-interactively).
+must be authorized in the MCP client (it cannot complete OAuth non-interactively).
 
 ### The fuller VS Code set (`.vscode/mcp.json`)
 
@@ -290,7 +290,7 @@ The team-shareable VS Code config pins ~20 servers — the nine above plus
 `gitlab` (`GITLAB_TOKEN`), `goplus` (`GOPLUS_APP_KEY`/`GOPLUS_APP_SECRET`),
 `safe`, `coingecko`, `defillama`, `solodit`, `stellar`, and a local
 `sqlite-kb` knowledge base. Package versions are pinned so a supply-chain change
-doesn't land silently on `npx -y`; machine-specific overrides belong in a
+does not land silently on `npx -y`; machine-specific overrides belong in a
 gitignored `.vscode/mcp.local.json`.
 
 ### The in-code catalogue (`list_external_servers` / `check_external_server_env`)

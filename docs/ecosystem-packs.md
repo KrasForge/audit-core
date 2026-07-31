@@ -1,11 +1,11 @@
 # Ecosystem packs (non-EVM)
 
 `audit-core`'s 11-phase pipeline is Solidity/EVM-native, but the framework is an
-**engine + packs** design: when the target isn't Solidity, an **ecosystem pack**
+**engine + packs** design: when the target is not Solidity, an **ecosystem pack**
 supplies the language-specific front half of the audit (fingerprint → threat-model →
 detect → exploit-gen → dynamic/prove) and then hands its findings to the *reused*
 p7 → p10 (severity → report → remediation → monitoring) back half. Route to a pack
-whenever the target isn't EVM/Solidity; keep `/audit` for Solidity.
+whenever the target is not EVM/Solidity; keep `/audit` for Solidity.
 
 There are **11 packs**, each self-contained under `src/audit_core/<pack>/` and each
 exposing a family of `<pack>-*` CLI subcommands:
@@ -130,7 +130,7 @@ Reading the columns:
   replay, storage-var collision (upgrade), unchecked syscalls, library-call risk, account-
   abstraction and reentrancy-callback lanes.
 - **Wrapped tools:** `cairo-caracal` (Caracal, Cairo 1/Starknet) and `cairo-amarna` (Amarna,
-  Cairo 0) — two real source analyzers; `cairo-build` (`scarb`). No `cargo-audit` (Cairo isn't
+  Cairo 0) — two real source analyzers; `cairo-build` (`scarb`). No `cargo-audit` (Cairo is not
   Rust).
 - **Dynamic / prove:** `cairo-snforge-gen` generates a Starknet-Foundry harness; `cairo-dynamic`
   runs `snforge`; `cairo-prove` compiles each invariant into an snforge `#[test]`/`#[fuzzer]`
@@ -249,7 +249,7 @@ contracts outside those ecosystems.
 ## Running a pack audit
 
 The pack steps are **CLI subcommands** (`audit-core <pack>-<verb> <repo>`), not MCP tools. If
-the `audit-core` console script isn't on `PATH`, use the module form:
+the `audit-core` console script is not on `PATH`, use the module form:
 `PYTHONPATH=src python3 -m audit_core.cli <pack>-<verb> <repo>`.
 
 1. **`<pack>-doctor`** — check which toolchains are installed; sets expectations for what runs

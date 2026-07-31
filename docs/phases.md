@@ -37,7 +37,7 @@ complete tool/artifact set, subagent team, and gotchas:
 The framework makes **no LLM API calls** — the agent (you) is the reasoning layer that
 sequences the tools and interprets the artifacts. The surface is large: **221 MCP tools**
 and **220 core CLI subcommands** (373 with the 11 non-EVM packs), including **67
-source-level `*_scan` detectors**. Don't enumerate it — pick by phase.
+source-level `*_scan` detectors**. Do not enumerate it — pick by phase.
 
 ## Reading conventions
 
@@ -46,7 +46,7 @@ source-level `*_scan` detectors**. Don't enumerate it — pick by phase.
   `audit-core scan-all`, `scope_recon` ⇄ `audit-core scope-recon`.
 - **Phase gating (keep the surface small).** The server tags every tool by phase. Call
   **`set_phase("pN")`** (`p0`..`p10`, `core`, or `all`) to narrow the visible set to the
-  phase you're in. The `core` group (control + cross-phase utilities) is always on;
+  phase you are in. The `core` group (control + cross-phase utilities) is always on;
   nothing is ever removed, a hidden tool is one `set_phase` away. `list_tool_groups`
   shows the groups; you can also start pre-gated with `--phase p3` /
   `AUDIT_CORE_MCP_PHASES=p3`. **p3 is the one fat phase** — its 67 `*_scan` producers are
@@ -58,7 +58,7 @@ terse-return env vars, and the `.mcp.json` knobs are catalogued in
   every tool writes its artifact to disk **and** returns a compact digest (counts + an
   `audit://<name>` resource URI) instead of echoing the full JSON. Read the full artifact
   via that resource only when you need finding-level detail. `set_verbosity("full")`
-  switches to inline JSON for the session; `list_artifacts` enumerates what's on disk.
+  switches to inline JSON for the session; `list_artifacts` enumerates what is on disk.
 - **Graceful degradation is the contract.** Every tool no-ops with a `skippedReason` when
   its external binary is absent. A skipped tool is normal — surface it and keep going;
   run `/doctor` (`tools_report`) first to set expectations.
@@ -73,7 +73,7 @@ terse-return env vars, and the `.mcp.json` knobs are catalogued in
   handful. A tool is legitimately *not* run only when (a) it is genuinely N/A for the target
   (record why), or (b) its external binary is absent (it no-ops with a `skippedReason` — the
   degradation contract, not a choice). **Close each phase by reconciling its surface:** tools
-  run, tools N/A (with reason), tools skipped (missing binary) — so "didn't run" is always a
+  run, tools N/A (with reason), tools skipped (missing binary) — so "did not run" is always a
   recorded decision, never an oversight.
 - **Every reported finding ships with a PoC.** A bug is not reported until it is
   *demonstrated*. An exploitable finding carries a **runnable PoC** — a Foundry test that
@@ -82,7 +82,7 @@ terse-return env vars, and the `.mcp.json` knobs are catalogued in
   runnable exploit are those where one is genuinely N/A — informational, gas/QA, or a pure
   trusted-admin / centralization / design risk — and each of those still carries a concrete
   demonstration (a minimal reproducing test or a precise step-by-step scenario) plus a
-  one-line reason a runnable exploit doesn't apply. **"I couldn't build the PoC" is
+  one-line reason a runnable exploit does not apply. **"I couldn't build the PoC" is
   *unproven*, not a carve-out** — such a finding stays a candidate, not a reported bug.
 - **Subagents keep the main thread lean.** Each phase has a **lead** that fans out to
   **domain specialists** (in parallel where independent) and synthesizes their output in
@@ -111,8 +111,8 @@ as a silently-degraded phase later.
 
 | Tool | What it does |
 |---|---|
-| `tools_report` | **Pre-flight** — ✓/✗ table of the ~60 optional external binaries (Slither, Aderyn, Mythril, Semgrep, Foundry, Echidna, Medusa, Halmos, …) grouped by the phase that invokes each, **with a per-tool install hint for what's missing**, so load-bearing gaps are surfaced (and fixable) before analysis begins |
-| `check_external_server_env` | **Pre-flight** — confirms the external data-source MCP servers (Etherscan, GitHub, …) have their required env vars set (missing-key servers simply won't connect) |
+| `tools_report` | **Pre-flight** — ✓/✗ table of the ~60 optional external binaries (Slither, Aderyn, Mythril, Semgrep, Foundry, Echidna, Medusa, Halmos, …) grouped by the phase that invokes each, **with a per-tool install hint for what is missing**, so load-bearing gaps are surfaced (and fixable) before analysis begins |
+| `check_external_server_env` | **Pre-flight** — confirms the external data-source MCP servers (Etherscan, GitHub, …) have their required env vars set (missing-key servers simply will not connect) |
 | `scripts/install-audit-toolchains.sh` | **Pre-flight** — bundled installer that un-degrades the load-bearing static-analysis / fuzzing / formal toolchains (idempotent + best-effort); `--analysis` for just those, `--pip-only` for the Python tools |
 | `engagement_source` | Bounty competition link + resolved GitHub repo → `scope.json` (`source` block); auto-detects the platform |
 | `scope_recon` | Framework, contracts, dependencies, upgrade model → `scope.json` |
@@ -194,7 +194,7 @@ diffing before a line of source is read top-to-bottom.
 
 **Gotchas.** **Read `skeleton.md` first** — it lists every function/modifier signature
 with bodies elided; open full source only where it points you. Route detectors by
-protocol category, don't run everything blindly. Covers Solidity plus the brace-based
+protocol category, do not run everything blindly. Covers Solidity plus the brace-based
 packs (Rust, Cairo, Move, Sway, Aiken, TON FunC + Tact).
 
 ---
@@ -285,7 +285,7 @@ a function already under a lock) has been filtered out.
 **Gotchas.** Under gating, `set_phase("p3")` keeps the orchestration tools + `scan_all`;
 the individual scanners live in `p3-scan:{core,erc,aa,crypto}` sub-groups — opt into one
 only for a targeted single-scanner re-run. Justify each classification against the actual
-code; don't trust the detector label alone. Filter category-benign noise (e.g. a
+code; do not trust the detector label alone. Filter category-benign noise (e.g. a
 "reentrancy" flag on a function already under a lock).
 
 ---
@@ -331,7 +331,7 @@ generic detector catches — with depth on the high-value lanes and an explicit 
 was not reached.
 
 **Gotchas.** A finding needs a **concrete failure story** (inputs/state → wrong outcome),
-not a vibe — if you can't construct one, record a *suspicious-site* to revisit, not a
+not a vibe — if you cannot construct one, record a *suspicious-site* to revisit, not a
 confirmed finding. Orient on the skeleton; open full bodies only where a lane sends you;
 always cite `file:line`. Prefer depth on high-value lanes over shallow coverage of
 everything — and say what you did **not** get to.
@@ -373,7 +373,7 @@ is catalogued in the [MCP reference](mcp-reference.md) and [CLI reference](cli-r
 deliberately-seeded violation, and turns counterexamples into confirmed findings — plus an
 honest account of which invariants were exercised and which tools were absent.
 
-**Gotchas.** A harness that doesn't compile or trivially passes is **worthless** — verify
+**Gotchas.** A harness that does not compile or trivially passes is **worthless** — verify
 `forge build` succeeds and that a deliberately-seeded violation IS caught before trusting
 a green run. Distinguish a real invariant break from a bad assertion or unrealistic setup.
 Report coverage honestly: which invariants got exercised, which tools were absent.
@@ -472,7 +472,7 @@ reason.
 ## p8 — Reporting · `p8_reporting/`
 
 **Purpose.** Assemble the client-ready report from confirmed, severity-calibrated
-findings — present, don't invent. See [reporting.md](reporting.md).
+findings — present, do not invent. See [reporting.md](reporting.md).
 
 **Command:** `/report` (starts `set_phase("p8")`) · **Lead:** `report-writer`
 
@@ -583,7 +583,7 @@ wired re-audit triggers — the p2 invariants turned into on-chain assertions an
 governance/timelock queue watched, not just executed upgrades.
 
 **Gotchas.** A monitor with **no owner is not a monitor** — assign one before calling it
-active. Turn the p2 invariants into live on-chain assertions; don't invent generic alerts.
+active. Turn the p2 invariants into live on-chain assertions; do not invent generic alerts.
 Watch the governance/timelock **queue**, not just executed upgrades. **Phase 10 is a loop,
 not a terminus** — every upgrade and incident re-enters it; a value-flow or upgrade-model
 change re-enters Phase 0.
@@ -592,15 +592,15 @@ change re-enters Phase 0.
 
 ## Cross-cutting commands
 
-These aren't tied to a single phase.
+These are not tied to a single phase.
 
 | Command | Tool | What it does |
 |---|---|---|
-| `/doctor` | `tools_report` | ✓/✗ table of the ~60 optional external tools (Slither, Aderyn, Mythril, Foundry, Echidna, Medusa, Halmos, Heimdall, sol2uml, semgrep, …), grouped by the phase that invokes each, **with a per-tool `→ install:` hint for what's missing**. **Run first** — it tells you how much of each phase will execute vs. degrade, and how to un-degrade it (`bash scripts/install-audit-toolchains.sh`). Phase 0's pre-flight runs this as a report → install → re-verify loop. |
+| `/doctor` | `tools_report` | ✓/✗ table of the ~60 optional external tools (Slither, Aderyn, Mythril, Foundry, Echidna, Medusa, Halmos, Heimdall, sol2uml, semgrep, …), grouped by the phase that invokes each, **with a per-tool `→ install:` hint for what is missing**. **Run first** — it tells you how much of each phase will execute vs. degrade, and how to un-degrade it (`bash scripts/install-audit-toolchains.sh`). Phase 0's pre-flight runs this as a report → install → re-verify loop. |
 | `/fork-delta` | `fork_delta` | "The bug lives in the diff." Detect the canonical upstream (Uniswap/Compound/Aave/Solmate/OZ/…), diff comment/whitespace-insensitively, classify each changed hunk, rank by risk → `p1_fingerprinting/fork-delta.json` with a `reviewOrder` queue (`file:startLine-endLine`, highest-risk first). |
 | `/review-diff <repo> <base> [head]` | `review_diff` | PR-native diff review: scan only the `.sol` files the diff touched, widened to their **reverse-import closure**, with the curated `scan_all` set. Tags each finding `onChangedLine` (a CI bot can post it inline) or `dependent` (in a caller pulled in by the closure). Filtered to `severity_min`, redacted → `audit-output/review-diff.json`. Ships as a GitHub Action (`.github/workflows/pr-review.yml` + `scripts/pr_review_comment.py`). |
 | `/sarif` | `export_sarif` | Map `triaged-findings.json` / `static-analysis.json` → SARIF 2.1.0 (`ruleId` = detector/DASP category, `level` = severity, `locations` = file+region) → `audit-output/findings.sarif`. Run **after** `/triage` or `/severity`. |
-| `/validate` | `validate` | Check every phase artifact against its schema + verify cross-phase integrity (later phases reference earlier IDs consistently). Run **between phase groups** so a malformed artifact can't poison downstream phases. |
+| `/validate` | `validate` | Check every phase artifact against its schema + verify cross-phase integrity (later phases reference earlier IDs consistently). Run **between phase groups** so a malformed artifact cannot poison downstream phases. |
 | `/pack-audit <ecosystem> <repo>` | pack CLI + `pack_bridge` | Full audit for a **non-EVM** target. |
 
 ### `/pack-audit` — non-EVM ecosystems

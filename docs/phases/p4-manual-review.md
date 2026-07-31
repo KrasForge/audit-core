@@ -18,7 +18,7 @@ that consumes all of that and turns it into confirmed findings:
   navigate; open a full function body from the real source only where a lane sends you.
 - **Verify each invariant by hand.** For every invariant the threat model lists, trace whether the
   code actually preserves it across *every* state-mutating path. A broken invariant is a finding;
-  one you can't test statically becomes an *untested invariant* handed to p5.
+  one you cannot test statically becomes an *untested invariant* handed to p5.
 - **Hunt logic & composition bugs.** Accounting/share math, rounding direction, sequencing, access
   on every value-moving function, reentrancy (classic / read-only / cross-function), callback
   assumptions, oracle manipulability, token weirdness, upgrade/storage safety — the case the happy
@@ -85,8 +85,8 @@ idempotently (an MCP retry or lane re-run upserts in place, never duplicates):
 
 - `add_finding` → `findings.json` (default `status="open"`) — a confirmed bug with `file:line`, the
   invariant/logic it breaks, and `needsPoc` / `needsFuzz` / `needsFormal` routing flags.
-- `add_suspicious_site` → `suspicious-sites.json` — a lead you *can't* yet turn into a concrete
-  failure story. Record it to revisit; don't inflate it into a confirmed finding.
+- `add_suspicious_site` → `suspicious-sites.json` — a lead you *cannot* yet turn into a concrete
+  failure story. Record it to revisit; do not inflate it into a confirmed finding.
 - `promote_to_exploit_candidate` → `exploit-candidates.json` — hand a finding to p6 for PoC work.
 - `add_untested_invariant` → `untested-invariants.json` — a property you couldn't check by hand;
   handed to p5 to make executable.
@@ -207,7 +207,7 @@ artifact via its `audit://<name>` resource only when you need field-level detail
 
 - **Confirmed findings carry a concrete failure story** — inputs/state → wrong outcome, with
   `file:line` evidence and the invariant or spec clause each breaks. Not a generic detector hit: if
-  you can't construct the story, it's a `suspicious-site`, not a finding.
+  you cannot construct the story, it is a `suspicious-site`, not a finding.
 - **The bugs tools miss are surfaced here** — the business-logic, accounting, access-control, and
   composition errors a faithful-but-wrong implementation hides.
 - **Depth on the high-value lanes** — value-moving, privileged, and externally-composed paths read
@@ -216,18 +216,18 @@ artifact via its `audit://<name>` resource only when you need field-level detail
 ## Gotchas
 
 - **A finding needs a concrete failure story**, not a category label. Inputs/state → wrong outcome,
-  reproducible on paper. If you can't build one, `add_suspicious_site` and move on — don't launder a
+  reproducible on paper. If you cannot build one, `add_suspicious_site` and move on — do not launder a
   lead into a confirmed High.
 - **Orient on the skeleton; open full bodies only where a lane sends you.** Reading every contract
   top-to-bottom burns the token budget the pipeline exists to save. Always cite `file:line`.
 - **Proposals never overwrite confirmed work.** `apply_finding_proposals` writes `status="proposed"`
-  and is fill-empty-only — anything you've touched (any other status) is skipped. Proposals raise
+  and is fill-empty-only — anything you have touched (any other status) is skipped. Proposals raise
   recall; they do not auto-confirm.
 - **`suspicious-site` ≠ finding.** Keep them separate: the report and severity phases treat a
   confirmed finding and an unproven lead very differently.
-- **Trusted-by-design vs trust bug.** A privileged admin action is not a finding just because it's
+- **Trusted-by-design vs trust bug.** A privileged admin action is not a finding just because it is
   powerful — check p2's trusted-admin assumptions first, so p7 can dispute bounty claims. And **say
-  what you didn't get to**: a silent "no findings" over unread code is worse than an honest gap note.
+  what you did not get to**: a silent "no findings" over unread code is worse than an honest gap note.
 
 ## See also
 

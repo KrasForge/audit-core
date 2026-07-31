@@ -242,7 +242,7 @@ A **per-finding verdict grounded in the fix diff**, where:
   `remediation.json`), not that every fix passed.
 - **The status set is closed.** Finalized outcomes are **exactly**
   `fixed / partial / mitigated / acknowledged / disputed`; `partial` is the one that covers an
-  incomplete fix. Don't invent a sixth spelling.
+  incomplete fix. Do not invent a sixth spelling.
 
 ---
 

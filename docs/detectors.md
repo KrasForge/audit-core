@@ -70,7 +70,7 @@ assertion read before it settles. A correctly guarded push feed or a TWAP read i
 not flagged.
 
 **`oracle_guard_scan`** — tag `oracle-validation`. The two answer-validations
-`oracle_scan` doesn't cover.
+`oracle_scan` does not cover.
 `unchecked-chainlink-bounds` (M/M) · `missing-sequencer-uptime` (L/L).
 Flags a Chainlink read whose `minAnswer`/`maxAnswer` circuit-breaker bound is
 never checked (a pinned-to-bound price is wrong but not stale), and an L2 read
@@ -149,7 +149,7 @@ deliberately not flagged.
 **`hook_scan`** — tag `univ4-hook`. Uniswap V4 / singleton-AMM hook safety.
 `callback-auth` (H/M) · `unsettled-delta` (H/L) · `permission-mismatch` (M/M) ·
 `hook-reentrancy` (H/L) · `return-delta-unchecked` (M/L).
-Flags an `unlockCallback`/`lockAcquired` that doesn't check the caller is the
+Flags an `unlockCallback`/`lockAcquired` that does not check the caller is the
 `PoolManager`; a flash-accounting callback that opens deltas (`swap`/`modifyLiquidity`)
 but never `settle`/`take`/`sync`/`clear`s them; a declared hook permission with no
 matching hook function; a hook that re-enters the manager from a callback; and an
@@ -240,7 +240,7 @@ rate limit (unbacked supply from one compromised bridge) and a
 `erc3009-missing-validity-window` (M/M).
 Flags an integrator that submits a user's `transferWithAuthorization` (front-runnable
 nonce-consumption griefing — `receiveWithAuthorization` closes it), an implementation
-that doesn't mark the authorization nonce used (replayable), and one that ignores the
+that does not mark the authorization nonce used (replayable), and one that ignores the
 `validAfter`/`validBefore` window.
 
 ## Vaults
@@ -357,8 +357,8 @@ with the account.
 counterparty is an EOA.
 `unsafe-erc721-transfer` (M/M) · `missing-erc1271-support` (L/L).
 Flags an NFT moved with `transferFrom` instead of `safeTransferFrom` (locked in a
-contract that can't receive it) and signature auth via `ecrecover` only, with no
-EIP-1271 `isValidSignature` path (a Safe / AA wallet can't authorize).
+contract that cannot receive it) and signature auth via `ecrecover` only, with no
+EIP-1271 `isValidSignature` path (a Safe / AA wallet cannot authorize).
 
 **`account_sig_scan`** — tag `smart-account-sig`. ERC-6492 / ERC-7739.
 `sig-7739-cross-account-replay` (M/L) · `sig-6492-counterfactual-unsupported` (L/L).
@@ -424,7 +424,7 @@ message authentication (11.13–11.15, 11.22–11.23).
 `layerzero-unverified-peer` (H/M) · `ccip-unverified-source` (H/M) ·
 `wormhole-unverified-emitter` (H/M) · `wormhole-vaa-replay` (H/M) ·
 `hyperlane-unverified-origin` (H/M).
-Flags a receive handler that doesn't verify the message came from a trusted
+Flags a receive handler that does not verify the message came from a trusted
 remote/peer (any chain forges a message) and a blocking receive with no failure
 isolation (one revert bricks the channel); plus the four dominant stacks — LayerZero
 v2 peer binding, Chainlink CCIP source/sender allowlisting, Wormhole VAA emitter +
@@ -506,7 +506,7 @@ Fires only when a Fiat-Shamir proving system (PLONK/Halo2/Nova/Bulletproofs) *an
 challenge/transcript concept are present (Groth16 has no Fiat-Shamir and produces
 nothing). When the transcript is statically reconstructable, flags any public input or
 prover commitment/round message not absorbed before its challenge is squeezed; when it
-can't be reconstructed (opaque transcript object/library), emits a lower-confidence
+cannot be reconstructed (opaque transcript object/library), emits a lower-confidence
 `review-checklist` (absorbed-vs-expected) rather than a silent pass.
 
 ## Governance
@@ -547,7 +547,7 @@ checked); `address(this)` / `immutable` / `new`-constructed targets and
 `eip712-cached-domain-not-rebuilt` (M/M).
 Flags hashing several dynamic values with `abi.encodePacked` (ambiguous packing →
 collisions that defeat signature/Merkle checks); a code-size EOA gate (bypassable from
-a constructor); a `TYPEHASH` whose fields don't match the struct/`abi.encode` data; a
+a constructor); a `TYPEHASH` whose fields do not match the struct/`abi.encode` data; a
 dynamic/array/nested-struct member encoded raw instead of `keccak256`-hashed; and a
 cached `DOMAIN_SEPARATOR` never rebuilt on a `block.chainid` change. The EIP-712 shapes
 map to the `signature-replay` class.
@@ -609,7 +609,7 @@ assuming a fixed block interval.
 to `randomness_scan`, no overlap).
 `unauthenticated-vrf-callback` (H/H) · `unchecked-vrf-request-id` (M/L).
 Flags a hand-rolled `fulfillRandomWords`/`rawFulfillRandomWords`/`fulfillRandomness`
-that is `external`/`public`, doesn't inherit `VRFConsumerBaseV2`/`…V2Plus`, and carries
+that is `external`/`public`, does not inherit `VRFConsumerBaseV2`/`…V2Plus`, and carries
 no `msg.sender == vrfCoordinator` check (anyone supplies attacker-chosen "random" words);
 and a callback that discards its `requestId` (unnamed/unreferenced), so a duplicate/stale
 fulfillment is applied blindly. A correct base-class or coordinator-guarded callback is

@@ -237,7 +237,7 @@ is keyed to skeleton loci with a value-at-risk × complexity rationale.
 
 - **Read `skeleton.md` first.** It lists every signature with bodies elided; open a full
   body only where the map points you. Skipping it wastes code-reading tokens.
-- **Route detectors by category — don't run everything blindly.** `surface_scan` decides
+- **Route detectors by category — do not run everything blindly.** `surface_scan` decides
   which of the value-flow / access / upgrade / lineage lanes to run.
 - **Fork status changes the whole plan.** If `surface_scan`/`similarity_fingerprint` smell
   a fork, run `fork_delta` and hand p4 the diff `reviewOrder` — the bug usually lives in
@@ -245,7 +245,7 @@ is keyed to skeleton loci with a value-at-risk × complexity rationale.
 - **Separate trusted-by-design from trust bug.** Record admin power as a trust *assumption*
   (p7 disputes bounty claims against it later), not as a finding.
 - **Coverage tools degrade quietly.** A missing `forge`/`slither`/sol2uml just yields a
-  `skippedReason`; surface the skip so a thin `graph-analysis.json` isn't mistaken for a
+  `skippedReason`; surface the skip so a thin `graph-analysis.json` is not mistaken for a
   clean bill.
 - **Pack targets.** For non-EVM code, `skeleton` still works (brace-based packs), but route
   the full fingerprint through the ecosystem pack — see [`/pack-audit`](../phases.md).
