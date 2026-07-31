@@ -3195,6 +3195,19 @@ async def lane_briefing(
         value_flow=_upstream(o, "p1_fingerprinting", "value-flow.json") or None,
         policies=_upstream(o, "p2_threat_modeling", "expected-policies.json") or None,
         recon=_upstream(o, "p1_fingerprinting", "recon.json") or None,
+        # Five producers that computed the right thing and were read by nothing;
+        # the briefing is where each becomes a lane lead. (#3316-#3319, #3324)
+        surface_sweep=_upstream(o, "p4_manual_review", "surface-sweep.json") or None,
+        async_composition=_upstream(
+            o, "p4_manual_review", "async-composition.json",
+        ) or None,
+        known_exploits=_upstream(
+            o, "p1_fingerprinting", "known-exploit-matches.json",
+        ) or None,
+        adversary=_upstream(
+            o, "p2_threat_modeling", "adversary-hypotheses.json",
+        ) or None,
+        taint=_upstream(o, "p3_automated_triage", "taint.json") or None,
         output_dir=p4,
     )
     return await _write_and_return(p4 / "lane-briefing.json", result, ctx)

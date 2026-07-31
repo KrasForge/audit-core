@@ -5941,6 +5941,15 @@ def _cmd_lane_briefing(args: argparse.Namespace) -> None:
             None, p2 / "expected-policies.json", None, "expected-policies.json",
         ) or None,
         recon=_load_json(None, p1 / "recon.json", None, "recon.json") or None,
+        # Five producers that computed the right thing and were read by nothing;
+        # the briefing is where each becomes a lane lead. (#3316-#3319, #3324)
+        surface_sweep=_read_json_or_none(p4 / "surface-sweep.json"),
+        async_composition=_read_json_or_none(p4 / "async-composition.json"),
+        known_exploits=_read_json_or_none(p1 / "known-exploit-matches.json"),
+        adversary=_read_json_or_none(p2 / "adversary-hypotheses.json"),
+        taint=_read_json_or_none(
+            output_dir / "p3_automated_triage" / "taint.json",
+        ),
         output_dir=p4,
     )
     _emit(p4 / "lane-briefing.json", result, markdown=getattr(args, "markdown", False))

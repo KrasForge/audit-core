@@ -584,34 +584,89 @@ def build_protocol_model(
 def build_briefing(
     facts: list[StructuralFact],
     protocol_model: dict,
+    *,
+    surface_sweep: dict | None = None,
+    async_composition: dict | None = None,
+    known_exploits: dict | None = None,
+    adversary: dict | None = None,
+    taint: dict | None = None,
 ) -> dict:
-    """The whole ``lane-briefing.json`` payload. Pure."""
+    """The whole ``lane-briefing.json`` payload. Pure.
+
+    The briefing is the hub for five upstream producers that were each computing
+    the right thing and being read by nothing (#3316–#3319, #3324). Their leads
+    are merged into the same per-lane structure as the structural ones and carry
+    the same evidence contract, so a lane cannot tell — and should not need to —
+    whether a lead came from the source walk or from an upstream artifact.
+    """
     lanes = route_leads(facts)
     kinds: dict[str, int] = {}
     for f in facts:
         kinds[f.kind] = kinds.get(f.kind, 0) + 1
 
+    wired = [
+        *surface_sweep_leads(surface_sweep),
+        *async_boundary_leads(async_composition),
+        *adversary_hypothesis_leads(adversary),
+        *taint_flow_leads(taint),
+    ]
+    prior_leads, prior_appendix = known_exploit_leads(known_exploits)
+    wired.extend(prior_leads)
+
+    by_lane = {entry["lane"]: entry for entry in lanes}
+    for lead in wired:
+        lane = lead.pop("lane")
+        entry = by_lane.setdefault(lane, {"lane": lane, "leadCount": 0, "leads": []})
+        entry["leads"].append(lead)
+    for entry in by_lane.values():
+        entry["leadCount"] = len(entry["leads"])
+    lanes = [by_lane[k] for k in sorted(by_lane)]
+
+    sources_used = {
+        "surface-sweep": len(surface_sweep_leads(surface_sweep)),
+        "async-composition": len(async_boundary_leads(async_composition)),
+        "adversary-hypotheses": len(adversary_hypothesis_leads(adversary)),
+        "taint-flows": len(taint_flow_leads(taint)),
+        "known-exploits": len(prior_leads),
+    }
+
     notes: list[str] = []
-    if not facts:
+    if not facts and not wired:
         notes.append(
-            "no structural fact fired — the lanes get the protocol model only. "
-            "This is 'nothing was derived', not 'the target is simple'; check "
-            "that the in-scope sources were found."
+            "no structural fact fired and no upstream artifact contributed — the "
+            "lanes get the protocol model only. This is 'nothing was derived', "
+            "not 'the target is simple'; check that the in-scope sources were "
+            "found and that the p1-p3 producers ran."
         )
     if protocol_model.get("missing"):
         notes.append(
             "protocol model is partial — absent upstream artifact(s): "
             + ", ".join(protocol_model["missing"])
         )
+    absent = [k for k, v in sources_used.items() if v == 0]
+    if absent:
+        notes.append(
+            "contributed no lead: " + ", ".join(sorted(absent))
+            + " — either the producer did not run, or it genuinely found nothing. "
+            "Read its own artifact to tell those apart; the briefing does not "
+            "invent a lead to fill the gap."
+        )
     return {
         "protocolModel": protocol_model,
         "structuralFacts": [asdict(f) for f in facts],
         "laneBriefings": lanes,
+        # Low-confidence prior art, kept out of the lanes so it cannot crowd the
+        # briefing, but not discarded. (#3318)
+        "priorArtAppendix": prior_appendix,
+        # Quantifiable deviation hypotheses for the p6 ledger. (#3319)
+        "profitabilitySeeds": profitability_seeds(adversary),
         "summary": {
             "factCount": len(facts),
             "factKinds": dict(sorted(kinds.items())),
             "lanesBriefed": [entry["lane"] for entry in lanes],
             "leadCount": sum(entry["leadCount"] for entry in lanes),
+            "wiredLeadCount": len(wired),
+            "leadsBySource": sources_used,
             "notes": notes,
         },
     }
@@ -660,6 +715,11 @@ def run_lane_briefing(
     value_flow: dict | None = None,
     policies: dict | None = None,
     recon: dict | None = None,
+    surface_sweep: dict | None = None,
+    async_composition: dict | None = None,
+    known_exploits: dict | None = None,
+    adversary: dict | None = None,
+    taint: dict | None = None,
     output_dir: Path | None = None,
 ) -> dict:
     """Derive the Phase-4 lane briefing and write ``lane-briefing.json``."""
@@ -669,7 +729,11 @@ def run_lane_briefing(
         fingerprint=fingerprint, actors=actors, value_flow=value_flow,
         policies=policies, recon=recon,
     )
-    result = build_briefing(facts, model)
+    result = build_briefing(
+        facts, model,
+        surface_sweep=surface_sweep, async_composition=async_composition,
+        known_exploits=known_exploits, adversary=adversary, taint=taint,
+    )
     _log(
         f"{result['summary']['factCount']} structural fact(s) → "
         f"{result['summary']['leadCount']} lead(s) across "
@@ -707,3 +771,328 @@ def briefing_for_lane(briefing: dict, lane: str) -> dict:
             if not entry.get("leadCount") else ""
         ),
     }
+
+
+# ── upstream artifacts routed into the briefing ─────────────────────────
+#
+# Four producers computed exactly the right thing and nothing read it. Each is
+# routed to the lane that owns its hazard, carrying its own evidence — the same
+# fact-not-prose rule the structural leads follow, so a feed that produced
+# nothing contributes nothing rather than a hedged lead. (#3316–#3319, #3324)
+
+
+#: consequence kind → the lane that owns that sink. A multi-consequence
+#: entrypoint is briefed to *every* owning lane, which is the point: the
+#: under-enumeration gap is one input with a second consequence nobody looked at.
+_CONSEQUENCE_LANE: dict[str, str] = {
+    "external-call": "reentrancy-composition",
+    "delegatecall": "upgradeability",
+    "value-transfer": "accounting",
+    "mint-burn": "accounting",
+    "state-write": "business-logic",
+    "access-check": "access-control",
+    "selfdestruct": "business-logic",
+}
+
+#: async-composition hazard → the lane that owns it.
+_HAZARD_LANE: dict[str, tuple[str, ...]] = {
+    "reentrancy": ("reentrancy-composition",),
+    "stale-read": ("reentrancy-composition",),
+    "ordering": ("cross-chain", "mev-ordering"),
+    "double-claim": ("cross-chain", "mev-ordering"),
+}
+
+#: taint sink label → the lane that owns the sink it reaches.
+_TAINT_SINK_LANE: tuple[tuple[str, str], ...] = (
+    ("value-payout", "accounting"),
+    ("payout", "accounting"),
+    ("ledger", "accounting"),
+    ("balance", "accounting"),
+    ("transfer", "accounting"),
+    ("state-key", "business-logic"),
+    ("approve", "access-control"),
+    ("allowance", "access-control"),
+)
+
+#: A known-exploit bug class → the lane that owns the mechanism.
+_EXPLOIT_LANE: tuple[tuple[str, str], ...] = (
+    ("bridge", "cross-chain"), ("cross-chain", "cross-chain"),
+    ("message", "cross-chain"), ("root", "cross-chain"),
+    ("reentran", "reentrancy-composition"), ("callback", "reentrancy-composition"),
+    ("oracle", "oracle-pricing"), ("price", "oracle-pricing"),
+    ("access", "access-control"), ("privilege", "access-control"),
+    ("rounding", "accounting"), ("accounting", "accounting"),
+    ("upgrade", "upgradeability"), ("proxy", "upgradeability"),
+)
+
+
+def _lane_for(text: str, table: tuple[tuple[str, str], ...], default: str) -> str:
+    low = (text or "").lower()
+    for needle, lane in table:
+        if needle in low:
+            return lane
+    return default
+
+
+def _as_rows(artifact: dict | None, key: str) -> list[dict]:
+    rows = (artifact or {}).get(key)
+    return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
+
+
+def surface_sweep_leads(sweep: dict | None) -> list[dict]:
+    """Per-entrypoint consequence lists as lane leads. (#3316)
+
+    ``surface_sweep`` exists because the pipeline finds *one* consequence of an
+    attacker-controlled input and stops. On the Connext run both Criticals were
+    second consequences of an already-flagged input — ``fulfill``'s ``callTo``
+    gave the double payout *and* the never-revoked allowance — and this artifact
+    named them while nothing read it.
+
+    A multi-consequence entrypoint is routed to every lane owning one of its
+    sinks, so the "enumerate all of them" instruction reaches each of them.
+    """
+    out: list[dict] = []
+    for ep in _as_rows(sweep, "entrypoints"):
+        consequences = [c for c in (ep.get("consequences") or []) if isinstance(c, dict)]
+        if len(consequences) < 2:
+            continue  # a single consequence is not the under-enumeration gap
+        fn = str(ep.get("function") or "")
+        kinds = [str(c.get("kind") or "") for c in consequences]
+        for lane in sorted({_CONSEQUENCE_LANE.get(k, "business-logic") for k in kinds}):
+            out.append({
+                "lane": lane,
+                "leadId": f"L-sweep-{fn}",
+                "question": (
+                    f"`{fn}` has {len(consequences)} distinct consequences — "
+                    f"enumerate ALL of them, not just the first: "
+                    f"{', '.join(sorted(set(kinds)))}."
+                ),
+                "why": (
+                    "one attacker-controlled input with more than one sink is the "
+                    "under-enumeration gap: a flagship finding on the first sink "
+                    "leaves the rest unreviewed"
+                ),
+                "factKind": "surface-sweep",
+                "factIds": [],
+                "evidence": [
+                    {
+                        "file": str(ep.get("file") or ""),
+                        "line": int(c.get("line") or ep.get("line") or 0),
+                        "subject": f"{fn} → {c.get('kind', '')}",
+                        "detail": str(c.get("note") or c.get("snippet") or ""),
+                        "fragment": str(c.get("snippet") or ""),
+                    }
+                    for c in consequences[:8]
+                ],
+            })
+    return out
+
+
+def async_boundary_leads(async_composition: dict | None) -> list[dict]:
+    """Async boundaries routed to the lane that owns their hazard. (#3317)
+
+    Each item already carries the invariant that must hold across the gap and a
+    reviewer prompt; the artifact was simply never read. On Connext the single
+    ordering boundary is the mechanism behind H-02, which a lane re-derived from
+    scratch.
+
+    A boundary whose hazard matches no lane is emitted to business-logic with the
+    hazard named, rather than dropped.
+    """
+    out: list[dict] = []
+    for item in _as_rows(async_composition, "items"):
+        hazard = str(item.get("hazard") or "").strip().lower()
+        lanes = _HAZARD_LANE.get(hazard, ("business-logic",))
+        invariant = str(item.get("invariant") or "")
+        prompt = str(item.get("reviewerPrompt") or "")
+        for lane in lanes:
+            out.append({
+                "lane": lane,
+                "leadId": f"L-async-{item.get('id', '')}-{lane}",
+                "question": prompt or (
+                    f"Check the {hazard or 'composition'} hazard across this "
+                    f"async boundary."
+                ),
+                "why": (
+                    f"async boundary at the {item.get('lifecyclePhase', '')} phase "
+                    f"invites a {hazard or 'composition'} hazard"
+                    + (f"; the invariant that must hold across the gap: {invariant}"
+                       if invariant else "")
+                    + ("" if hazard in _HAZARD_LANE else
+                       " — no lane owns this hazard by name, so it is briefed here "
+                       "rather than dropped")
+                ),
+                "factKind": "async-boundary",
+                "factIds": [str(item.get("id") or "")],
+                "evidence": [{
+                    "file": (list(item.get("files") or []) or [""])[0],
+                    "line": 0,
+                    "subject": str(item.get("site") or ""),
+                    "detail": invariant or prompt,
+                    "fragment": str(item.get("site") or ""),
+                }],
+            })
+    return out
+
+
+def known_exploit_leads(matches: dict | None) -> tuple[list[dict], list[dict]]:
+    """High-confidence prior art as leads; the rest as an appendix. (#3318)
+
+    A match is a *prior* — "this target resembles a protocol that was drained
+    this way; check the specific precondition" — and is only useful if it reaches
+    the person reading the code.
+
+    Confidence gates it, or every bridge is told it looks like Nomad and the
+    briefing fills with noise. Returns ``(leads, appendix)``.
+    """
+    leads: list[dict] = []
+    appendix: list[dict] = []
+    for m in _as_rows(matches, "matches"):
+        confidence = str(m.get("confidence") or "").strip().lower()
+        name = str(m.get("exploitName") or "")
+        bug_class = str(m.get("bugClass") or "")
+        row = {
+            "exploit": name,
+            "protocol": str(m.get("protocol") or ""),
+            "bugClass": bug_class,
+            "confidence": confidence,
+            "reference": str(m.get("reference") or ""),
+        }
+        if confidence != "high":
+            appendix.append(row)
+            continue
+        lane = _lane_for(f"{bug_class} {m.get('pattern', '')}", _EXPLOIT_LANE,
+                         "business-logic")
+        leads.append({
+            "lane": lane,
+            "leadId": f"L-prior-{m.get('matchId', '')}",
+            "question": (
+                f"{name} was drained via {bug_class or 'this mechanism'}. The "
+                f"precondition that made it work: {m.get('pattern', '')}. Verify "
+                f"whether that precondition holds here."
+            ),
+            "why": (
+                f"prior art, not a similarity score: {row['protocol']} lost "
+                f"{m.get('lossUsd', 'funds')} to this mechanism, and this target "
+                f"matched on {m.get('matchedArtifact', 'an artifact')}"
+            ),
+            "factKind": "known-exploit",
+            "factIds": [str(m.get("matchId") or "")],
+            "evidence": [{
+                "file": str(m.get("matchedArtifact") or ""),
+                "line": 0,
+                "subject": name,
+                "detail": str(m.get("matchedDetail") or ""),
+                "fragment": str(m.get("reference") or ""),
+            }],
+        })
+    return leads, appendix
+
+
+def adversary_hypothesis_leads(hypotheses: dict | None) -> list[dict]:
+    """Deviation hypotheses routed to the lane that can check them. (#3319)
+
+    The producer's own docstring says these should "route into manual review
+    (and, where quantifiable, hand off to the profitability ledger)". Neither
+    hand-off existed. Each hypothesis becomes a lead carrying the actor, the
+    deviation and the payoff claim to check.
+    """
+    out: list[dict] = []
+    for h in _as_rows(hypotheses, "hypotheses"):
+        lens = str(h.get("lens") or "")
+        bug_class = str(h.get("bugClass") or "")
+        actors = ", ".join(str(a) for a in (h.get("actors") or [])[:4])
+        lane = "mev-ordering" if "order" in f"{lens}{bug_class}".lower() else (
+            "business-logic"
+        )
+        out.append({
+            "lane": lane,
+            "leadId": f"L-adv-{h.get('id', '')}",
+            "question": (
+                f"Can {actors or 'this actor'} profit by deviating: "
+                f"{h.get('strategy', '')}? Check the payoff claim "
+                f"({h.get('estProfit', 'unquantified')}) and the preconditions."
+            ),
+            "why": (
+                f"{lens or 'adversary'} lens, plausibility "
+                f"{h.get('plausibility', '?')} — decision support, not a verdict: "
+                f"the lane decides whether the deviation is reachable"
+            ),
+            "factKind": "adversary-hypothesis",
+            "factIds": [str(h.get("id") or "")],
+            "evidence": [{
+                "file": str(h.get("reviewRef") or ""),
+                "line": 0,
+                "subject": f"{actors} — {bug_class}",
+                "detail": str(h.get("rationale") or h.get("strategy") or ""),
+                "fragment": ", ".join(
+                    str(p) for p in (h.get("preconditions") or [])[:3]
+                ),
+            }],
+        })
+    return out
+
+
+def taint_flow_leads(taint: dict | None) -> list[dict]:
+    """Attacker-controlled input reaching a sensitive sink. (#3324)
+
+    Each flow carries why-provenance (the ``assign``/``source``/``sink`` facts
+    along the path). A value-payout or ledger sink reached from attacker input
+    goes to the accounting lane; a state-key sink to business-logic. Flows are
+    only emitted when the run was actually decidable — an UNDECIDED taint pass
+    contributes nothing, rather than an empty lead that reads as "checked".
+    """
+    if not (taint or {}).get("ran") or (taint or {}).get("status") != "run":
+        return []
+    out: list[dict] = []
+    for flow in _as_rows(taint, "flows"):
+        sink = str(flow.get("sink") or "")
+        variable = str(flow.get("variable") or "")
+        lane = _lane_for(sink, _TAINT_SINK_LANE, "business-logic")
+        out.append({
+            "lane": lane,
+            "leadId": f"L-taint-{variable}-{sink}".replace(" ", ""),
+            "question": (
+                f"`{variable}` is attacker-influenced and reaches `{sink}`. "
+                f"Follow that path and decide what a chosen value does to it."
+            ),
+            "why": (
+                "an inter-procedural data-dependency path, not regex proximity: "
+                "the source actually reaches the sink"
+            ),
+            "factKind": "taint-flow",
+            "factIds": [],
+            "evidence": [{
+                "file": "", "line": 0,
+                "subject": f"{variable} → {sink}",
+                "detail": " → ".join(str(p) for p in (flow.get("path") or [])[:6]),
+                "fragment": " → ".join(str(p) for p in (flow.get("path") or [])[:3]),
+            }],
+        })
+    return out
+
+
+def profitability_seeds(hypotheses: dict | None) -> list[dict]:
+    """Quantifiable hypotheses as ``profitability_ledger`` rows. (#3319)
+
+    The second hand-off the producer documents and never made: "is this deviation
+    actually profitable" answered with the ledger's cost/profit machinery rather
+    than left as prose. Only hypotheses carrying a profit estimate seed a row —
+    an unquantified one has nothing for the ledger to work with, and inventing a
+    number would be the defect this pipeline keeps fixing.
+    """
+    seeds: list[dict] = []
+    for h in _as_rows(hypotheses, "hypotheses"):
+        profit = h.get("estProfit")
+        if profit in (None, "", 0, "0"):
+            continue
+        seeds.append({
+            "id": f"adv-{h.get('id', '')}",
+            "source": "adversary-hypotheses",
+            "actor": ", ".join(str(a) for a in (h.get("actors") or [])[:2]),
+            "strategy": str(h.get("strategy") or ""),
+            "estProfit": profit,
+            "plausibility": h.get("plausibility", ""),
+            "preconditions": [str(p) for p in (h.get("preconditions") or [])],
+        })
+    return seeds

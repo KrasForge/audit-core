@@ -249,6 +249,7 @@ def run_taint_scan(
     sources: list[tuple[Const, ...]] | None = None,
     sinks: list[tuple[Const, ...]] | None = None,
     skip_tools: bool = False,
+    derive_default: bool = True,
 ) -> TaintScan:
     """Phase 3 — drive the taint analysis and return a serialisable artefact.
 
@@ -266,7 +267,44 @@ def run_taint_scan(
     graph. Mapping one to the other is a real inference pass, not a parameter
     hand-off, so it is left undone rather than approximated into flows that would
     read as evidence. (#3280)
+
+    **A default spec is derived when none is supplied** (``derive_default``, on
+    by default). That objection does not apply to the AST: parameter names are
+    read directly rather than inferred from site-level facts, and the
+    value-holding state is already selected by type. So the common case —
+    entrypoint parameters as bare sources, value state as qualified sinks —
+    makes the run *decidable* instead of UNDECIDED. An explicit spec always
+    wins, and the artefact records which was used. (#3324)
     """
+    derived = ""
+    # Derivation needs a readable tree; without one there is nothing to read
+    # parameter names out of, and the run stays undecided for the existing
+    # reason rather than failing.
+    can_derive = False
+    if derive_default and not sources and not sinks and repo is not None:
+        try:
+            can_derive = Path(repo).is_dir()
+        except TypeError:
+            can_derive = False
+    if can_derive:
+        from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+        from audit_core.phases.p3_automated_triage.taint_default_spec import (
+            derive_default_spec,
+        )
+
+        spec = derive_default_spec(gather_sources(Path(repo)))
+        if spec.decidable:
+            sources = [(n,) for n in spec.sources]
+            sinks = [(n,) for n in spec.sinks]
+            derived = spec.derivedFrom
+        else:
+            derived = (
+                "no default spec could be derived ("
+                f"{len(spec.sources)} source(s), {len(spec.sinks)} sink(s) — the "
+                "join needs both), so this run is undecided for want of a spec, "
+                "not for want of flows"
+            )
+
     raw = run_taint_analysis(
         repo, sources=sources, sinks=sinks, skip_tools=skip_tools)
     rows = [
@@ -297,14 +335,24 @@ def run_taint_scan(
             parts.append(f"sources {un_src}")
         if un_sink:
             parts.append(f"sinks {un_sink}")
+        # The old text named `Contract.function:var`, a third form that does not
+        # work — it cost three attempts on a real run to discover the actual
+        # convention. State both forms and give a correct example. (#3324)
+        from audit_core.phases.p3_automated_triage.taint_default_spec import (
+            SPEC_CONVENTION,
+        )
+
         unmatched_note = (
-            f"{' and '.join(parts)} matched no variable in the dependency graph "
-            f"(names resolve unqualified against Contract.function:var, so this is "
-            f"a typo or a variable Slither did not see) — those names decided "
-            f"nothing"
+            f"{' and '.join(parts)} matched no variable in the dependency graph, "
+            f"so those names decided nothing. {SPEC_CONVENTION}"
         )
     if not ran:
         note = skipped_reason
+    elif derived and not (sources or sinks):
+        # The default derivation itself came up empty: say so, rather than
+        # letting it read as "no spec was supplied".
+        note = derived
+        skipped_reason = derived
     elif all_src_unmatched or all_sink_unmatched:
         note = (
             f"{unmatched_note}. Every supplied "
@@ -320,13 +368,20 @@ def run_taint_scan(
         # decided nothing indistinguishable from one that found nothing, with
         # the disclaimer in a `notes` string the terse digest truncates. Say it
         # in the fields the coverage reconciliation actually reads. (#3280)
+        from audit_core.phases.p3_automated_triage.taint_default_spec import (
+            SPEC_CONVENTION,
+        )
+
         note = ("no sources/sinks supplied — the reachability join has nothing "
-                "to join, so this pass cannot flag a flow. Supply "
-                "attacker-influenced sources and sensitive sinks to decide "
-                "anything; an empty result here is UNDECIDED, not clean")
+                "to join, so this pass cannot flag a flow; an empty result here "
+                "is UNDECIDED, not clean. Pass derive_default=True (CLI: omit "
+                "--source/--sink) to derive one from the AST, or supply a spec: "
+                + SPEC_CONVENTION)
         skipped_reason = note
     else:
         note = f"{len(rows)} source→sink flow(s)"
+        if derived:
+            note = f"{note} (spec derived: {derived})"
         if unmatched_note:
             # A partially-unmatched spec still decided something, but the caller
             # must know which half of their spec was inert.
