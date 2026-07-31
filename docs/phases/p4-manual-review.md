@@ -110,6 +110,8 @@ The p4 MCP tool group (snake_case) mirrors the CLI subcommands (kebab-case); see
 | `review_workspace` | 4B — accounting equations, diff targets, MEV surface, fuzz scaffolds, cross-contract accounting → `review-workspace.json` |
 | `surface_sweep` | 4 — every downstream consequence per attacker-controlled/privileged entrypoint, `multiConsequence`-flagged → `surface-sweep.json` |
 | `business_logic_review` | 4.15 — per-flow spec-conformance (`enforced`/`unenforced`) review lane → `business-logic-review.json` |
+| `lane_briefing` | 4.17 — the derived briefing every lane receives: protocol model (from the p1/p2 artifacts) + per-lane structural leads read out of the source, each carrying the `file:line` and code fragment that produced it. Run it **before** the fan-out; a lane with no lead genuinely has no matching structure → `lane-briefing.json` |
+| `lane_convergence` | 4.16 — run it **after** the lanes return: clusters findings by locus *and* mechanism, then scores each cluster by how many **distinct** lanes reached it. Convergence orders the promotion queue ahead of any one lane's severity guess, and a Critical/High exactly one lane saw is routed to `refutation-reviewer` → `lane-convergence.json` |
 | `lifecycle_review` | 4.6 — ranked lifecycle-state review lane → `lifecycle-review.json` |
 | `async_composition` | 4.8 — ranked async-composition review lane → `async-composition.json` |
 | `add_finding` | Record a confirmed manual finding → `findings.json` |

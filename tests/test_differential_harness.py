@@ -1,0 +1,374 @@
+"""The weird-token differential harness. (#3301)
+
+The end-to-end acceptance criteria need a real Foundry toolchain, so they are
+marked and skipped when ``forge`` is absent; the generation, routing and parsing
+halves are pure and always run.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from audit_core.phases.p5_dynamic_analysis.differential_harness import (
+    BASELINE,
+    TOKEN_MOCKS,
+    Injection,
+    differential_from_repo,
+    find_injection,
+    find_ledger,
+    generate_suite,
+    parse_divergences,
+    run_differential,
+    run_differential_harness,
+    select_dimensions,
+    write_mocks,
+)
+
+UNSAFE = """\
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.13;
+
+interface IERC20 {
+    function transferFrom(address from, address to, uint256 amount) external returns (bool);
+}
+
+contract UnsafeVault {
+    mapping(address => uint256) public credited;
+
+    function deposit(address assetId, uint256 amount) external {
+        require(IERC20(assetId).transferFrom(msg.sender, address(this), amount), "xfer");
+        credited[msg.sender] += amount;
+    }
+}
+"""
+
+SAFE = """\
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.13;
+
+contract SafeVault {
+    mapping(address => uint256) public credited;
+
+    function _balanceOf(address token, address who) private view returns (uint256) {
+        (bool ok, bytes memory data) = token.staticcall(
+            abi.encodeWithSignature("balanceOf(address)", who));
+        require(ok && data.length >= 32, "bal");
+        return abi.decode(data, (uint256));
+    }
+
+    function deposit(address assetId, uint256 amount) external {
+        uint256 before = _balanceOf(assetId, address(this));
+        (bool ok, bytes memory data) = assetId.call(abi.encodeWithSignature(
+            "transferFrom(address,address,uint256)", msg.sender, address(this), amount));
+        require(ok && (data.length == 0 || abi.decode(data, (bool))), "xfer");
+        credited[msg.sender] += _balanceOf(assetId, address(this)) - before;
+    }
+}
+"""
+
+HARDWIRED = """\
+pragma solidity ^0.8.13;
+contract Fixed {
+    function poke(uint256 n) external { total += n; }
+}
+"""
+
+
+class TestMockSet:
+    def test_the_three_missing_dimensions_now_exist(self) -> None:
+        """The set had no no-return/USDT, blocklist or pausable mock — and the
+        first is the dimension the ground truth names most often."""
+        assert {"no-return", "blocklist", "pausable"} <= set(TOKEN_MOCKS)
+
+    def test_a_compliant_baseline_exists(self) -> None:
+        """The oracle is comparison, so the baseline is not optional."""
+        assert BASELINE in TOKEN_MOCKS
+
+    def test_no_mock_imports_forge_std(self) -> None:
+        """These land in the target's own test tree; a pre-0.8.13 target cannot
+        compile forge-std, and a mock that breaks `forge build` for the whole
+        repository is worse than no mock."""
+        for mock in TOKEN_MOCKS.values():
+            assert "forge-std" not in mock.source, mock.dimension
+
+    def test_no_return_mock_really_returns_nothing(self) -> None:
+        src = TOKEN_MOCKS["no-return"].source
+        assert "function transfer(address to, uint256 amount) public {" in src
+        assert "returns (bool)" not in src
+
+    def test_mocks_land_in_the_foundry_test_tree(self, tmp_path: Path) -> None:
+        """Not audit-output/: a mock the compiler never sees proves nothing."""
+        written = write_mocks(tmp_path, ["no-return"])
+        assert all(p.startswith("test/audit-core/mocks/") for p in written)
+        assert (tmp_path / "test/audit-core/mocks/NoReturnToken.sol").is_file()
+        assert (tmp_path / "test/audit-core/mocks/StandardToken.sol").is_file()
+
+
+class TestOracleSoundness:
+    def test_dimensions_without_a_generic_oracle_are_not_auto_driven(self) -> None:
+        """A blocklist/pausable token reverting, or a rebasing balance moving, is
+        the token behaving as designed. Asserting parity on it would fire on
+        correct code — worse than no relation at all."""
+        for dim in ("blocklist", "pausable", "rebasing"):
+            assert TOKEN_MOCKS[dim].oracle == "state-consistency"
+            assert TOKEN_MOCKS[dim].auto_driven is False
+
+    def test_no_return_uses_revert_parity(self) -> None:
+        assert TOKEN_MOCKS["no-return"].oracle == "revert-parity"
+
+    def test_fee_on_transfer_uses_credited_vs_arrived(self) -> None:
+        """Raw balance parity would fire on every correct contract, because the
+        fee token genuinely delivers less."""
+        assert TOKEN_MOCKS["fee-on-transfer"].oracle == "ledger-vs-delta"
+
+    def test_fee_dimension_is_dropped_without_a_ledger(self, tmp_path: Path) -> None:
+        no_ledger = UNSAFE.replace("mapping(address => uint256) public credited;", "")
+        no_ledger = no_ledger.replace("credited[msg.sender] += amount;", "")
+        result = run_differential_harness(
+            tmp_path, target_contract="UnsafeVault", import_path="src/U.sol",
+            source_text=no_ledger, execute=False,
+        )
+        assert "fee-on-transfer" not in result["drivenDimensions"]
+        reasons = {m["dimension"]: m["reason"] for m in result["mockOnlyDimensions"]}
+        assert "ledger" in reasons["fee-on-transfer"]
+
+
+class TestRouting:
+    def test_no_matrix_runs_everything_and_says_it_is_a_fallback(self) -> None:
+        dims, reason = select_dimensions(None)
+        assert set(dims) == set(TOKEN_MOCKS) - {BASELINE}
+        assert "fallback" in reason
+
+    def test_a_vacuous_matrix_is_not_read_as_clean(self) -> None:
+        """`examined: False` means nothing was looked at (#3302) — it must not
+        route to 'no dimension applies'."""
+        dims, reason = select_dimensions({"summary": {"examined": False}})
+        assert dims
+        assert "examined nothing" in reason
+
+    def test_an_all_safe_matrix_indicates_no_run(self) -> None:
+        dims, reason = select_dimensions({"summary": {
+            "examined": True,
+            "unsafeCounts": dict.fromkeys(("noReturnTransfer", "feeOnTransfer", "rebasing", "blocklist", "pausable", "zeroDecimals"), 0),
+            "unknownCounts": dict.fromkeys(("noReturnTransfer", "feeOnTransfer", "rebasing", "blocklist", "pausable", "zeroDecimals"), 0),
+        }})
+        assert dims == []
+        assert "no differential run is indicated" in reason
+
+    def test_an_unsafe_dimension_is_selected(self) -> None:
+        dims, reason = select_dimensions({"summary": {
+            "examined": True,
+            "unsafeCounts": {"noReturnTransfer": 3},
+            "unknownCounts": {},
+        }})
+        assert dims == ["no-return"]
+        assert "noReturnTransfer" in reason
+
+    def test_an_undetermined_dimension_is_selected_too(self) -> None:
+        """`unknown` is 'we could not decide', which is a reason to run the
+        dynamic check, not a reason to skip it."""
+        dims, _ = select_dimensions({"summary": {
+            "examined": True, "unsafeCounts": {},
+            "unknownCounts": {"noReturnTransfer": 2},
+        }})
+        assert dims == ["no-return"]
+
+
+class TestInjection:
+    def test_finds_a_caller_supplied_asset_parameter(self) -> None:
+        inj = find_injection(UNSAFE)
+        assert inj is not None
+        assert inj.kind == "param"
+        assert inj.function == "deposit"
+        assert inj.signature == "deposit(address,uint256)"
+        assert inj.param_index == 0
+
+    def test_finds_a_constructor_token(self) -> None:
+        src = """
+        contract V {
+          constructor(address underlying, uint256 cap) {}
+          function poke() external {}
+        }
+        """
+        inj = find_injection(src)
+        assert inj is not None and inj.kind == "constructor" and inj.ctor_index == 0
+
+    def test_a_hardwired_token_has_no_injection_point(self) -> None:
+        assert find_injection(HARDWIRED) is None
+
+    def test_hardwired_target_is_reported_not_silently_passed(self, tmp_path: Path) -> None:
+        result = run_differential_harness(
+            tmp_path, target_contract="Fixed", import_path="src/F.sol",
+            source_text=HARDWIRED, execute=False,
+        )
+        assert result["generated"] is False
+        assert "hard-wires its token" in result["skippedReason"]
+        assert result["summary"]["verdict"].startswith("not run")
+
+    def test_finds_the_public_ledger(self) -> None:
+        assert find_ledger(UNSAFE) == "credited"
+
+    def test_a_nested_ledger_is_not_offered(self) -> None:
+        """A `holder => asset => amount` getter takes two arguments; generating a
+        one-argument call against it would not compile."""
+        src = "contract V { mapping(address => mapping(address => uint256)) public bal; }"
+        assert find_ledger(src) == ""
+
+
+class TestSuiteGeneration:
+    def _suite(self, dims: list[str], ledger: str = "credited") -> str:
+        return generate_suite(
+            target_contract="UnsafeVault", import_path="src/Unsafe.sol",
+            injection=find_injection(UNSAFE) or Injection(kind="param"),
+            dimensions=dims, source_text=UNSAFE, ledger=ledger,
+        )
+
+    def test_emits_one_test_per_dimension(self) -> None:
+        suite = self._suite(["no-return", "weird-decimals"])
+        assert "testDifferential_no_return" in suite
+        assert "testDifferential_weird_decimals" in suite
+
+    def test_every_driven_dimension_asserts_revert_parity(self) -> None:
+        suite = self._suite(["no-return"])
+        assert "revert-parity in deposit" in suite
+
+    def test_fee_dimension_asserts_credited_vs_arrived_not_balance_parity(self) -> None:
+        suite = self._suite(["fee-on-transfer"])
+        assert "credited-vs-arrived" in suite
+        assert "tb.credited(actor)" in suite
+        assert "balance-parity" not in suite
+
+    def test_suite_imports_the_target_globally_too(self) -> None:
+        """A struct/enum parameter type must be in scope for the synthesised
+        arguments to resolve."""
+        suite = self._suite(["no-return"])
+        assert 'import {UnsafeVault} from "src/Unsafe.sol";' in suite
+        assert 'import "src/Unsafe.sol";' in suite
+
+
+class TestDivergenceParsing:
+    def test_parses_the_tagged_assertion(self) -> None:
+        out = (
+            "[FAIL: assertion failed: AUDITCORE-DIVERGENCE no-return "
+            "revert-parity in deposit] testDifferential_no_return()"
+        )
+        assert parse_divergences(out) == [{
+            "dimension": "no-return", "parity": "revert-parity",
+            "function": "deposit",
+            "note": "the same call to deposit() behaved differently against a "
+                    "no-return token than against the compliant baseline "
+                    "(revert-parity)",
+        }]
+
+    def test_repeated_output_is_deduped(self) -> None:
+        line = "AUDITCORE-DIVERGENCE no-return revert-parity in deposit"
+        assert len(parse_divergences(f"{line}\n{line}\n{line}")) == 1
+
+    def test_clean_output_yields_nothing(self) -> None:
+        assert parse_divergences("Suite result: ok. 3 passed; 0 failed") == []
+
+
+class TestHonestDegradation:
+    def test_absent_suite_is_not_run_not_clean(self, tmp_path: Path) -> None:
+        result = run_differential(tmp_path)
+        assert result["ran"] is False
+        assert result["ok"] is False
+        assert result["skippedReason"]
+
+    def test_skip_tools_is_reported(self, tmp_path: Path) -> None:
+        assert "skip-tools" in run_differential(tmp_path, skip_tools=True)["skippedReason"]
+
+    def test_a_campaign_that_never_ran_never_reports_no_divergence(
+        self, tmp_path: Path,
+    ) -> None:
+        result = run_differential_harness(
+            tmp_path, target_contract="Fixed", import_path="src/F.sol",
+            source_text=HARDWIRED, execute=True,
+        )
+        assert result["summary"]["verdict"] == "not run — result unknown, NOT clean"
+        assert result["summary"]["divergenceCount"] == 0
+
+
+# ── end-to-end, needs Foundry ───────────────────────────────────────────
+
+
+def _foundry_project(tmp_path: Path, name: str, source: str) -> Path:
+    repo = tmp_path / "proj"
+    (repo / "src").mkdir(parents=True, exist_ok=True)
+    (repo / f"src/{name}.sol").write_text(source)
+    (repo / "foundry.toml").write_text(
+        '[profile.default]\nsrc = "src"\nout = "out"\nlibs = ["lib"]\n'
+        'test = "test"\n'
+    )
+    std = Path.home() / ".foundry" / "forge-std-cache"
+    lib = repo / "lib" / "forge-std"
+    lib.parent.mkdir(parents=True, exist_ok=True)
+    if std.is_dir():
+        shutil.copytree(std, lib)
+    else:
+        subprocess.run(
+            ["forge", "install", "foundry-rs/forge-std", "--no-git"],
+            cwd=repo, capture_output=True, timeout=300, check=False,
+        )
+    return repo
+
+
+needs_forge = pytest.mark.skipif(
+    shutil.which("forge") is None, reason="forge not installed",
+)
+
+
+@needs_forge
+def test_unsafe_target_reports_the_usdt_divergence(tmp_path: Path) -> None:
+    """A protocol that requires the bool return breaks on USDT — the exact bug
+    class the ground truth names ("does not work on non-standard compliant
+    tokens like USDT")."""
+    repo = _foundry_project(tmp_path, "Unsafe", UNSAFE)
+    result = differential_from_repo(repo, [("src/Unsafe.sol", UNSAFE)])
+    assert result["campaign"]["ran"] is True, result["campaign"]["skippedReason"]
+    found = {(d["dimension"], d["parity"]) for d in result["divergences"]}
+    assert ("no-return", "revert-parity") in found
+    assert ("fee-on-transfer", "credited-vs-arrived") in found
+
+
+@needs_forge
+def test_safe_target_reports_no_divergence(tmp_path: Path) -> None:
+    """A protocol that tolerates a missing return value and credits the measured
+    balance delta must come back clean — the mocks must not fire on correct
+    code."""
+    repo = _foundry_project(tmp_path, "Safe", SAFE)
+    result = differential_from_repo(repo, [("src/Safe.sol", SAFE)])
+    assert result["campaign"]["ran"] is True, result["campaign"]["skippedReason"]
+    assert result["divergences"] == []
+    assert result["summary"]["verdict"] == "no divergence"
+
+
+@needs_forge
+def test_generated_files_do_not_break_forge_build(tmp_path: Path) -> None:
+    repo = _foundry_project(tmp_path, "Safe", SAFE)
+    differential_from_repo(repo, [("src/Safe.sol", SAFE)], execute=False)
+    proc = subprocess.run(
+        ["forge", "build"], cwd=repo, capture_output=True, text=True,
+        timeout=600, check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+@needs_forge
+def test_writes_the_artifact(tmp_path: Path) -> None:
+    repo = _foundry_project(tmp_path, "Safe", SAFE)
+    out = tmp_path / "out"
+    differential_from_repo(
+        repo, [("src/Safe.sol", SAFE)], execute=False, output_dir=out,
+    )
+    data = json.loads((out / "differential-harness.json").read_text())
+    assert data["generated"] is True
+    assert data["suite"] == "test/audit-core/Differential.t.sol"

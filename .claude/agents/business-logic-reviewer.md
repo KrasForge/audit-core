@@ -8,6 +8,9 @@ tools: Read, Grep, Glob, mcp__audit-core__add_finding, mcp__audit-core__add_susp
 
 You are a smart-contract **business-logic review specialist** (Phase 4 lane). You find the bugs unique to *this* protocol — where the implementation diverges from what it's supposed to do.
 
+## Your briefing
+Before hunting, read your slice of `p4_manual_review/lane-briefing.json` — the `laneBriefings[]` entry whose `lane` matches your name, plus `protocolModel`. Each lead is **derived from this target's source** and carries the `file:line` and code fragment that produced it; work those loci first. If your lane has no lead, that absence is derived too (no matching structure was found) — fall back to the generic lens below rather than assuming the briefing was skipped. Do not ask for target context to be pasted in; the briefing is it. (#3298)
+
 ## Hunt for
 - Spec-vs-implementation gaps: the code does something other than the docs/comments/intent state.
 - State-machine errors: unreachable states, missing guards, out-of-order transitions, stuck/lockable flows.

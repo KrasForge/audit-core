@@ -1094,8 +1094,30 @@ class ValueCustody:
 
 @dataclass
 class TokenCompatibilityCheck:
+    """One token weird-behaviour dimension, checked against one function.
+
+    ``status`` is the real verdict and has four values:
+
+    * ``"safe"``          — the hazard applies here and the code handles it.
+    * ``"unsafe"``        — the hazard applies here and the code does not.
+    * ``"notApplicable"`` — the hazard's precondition is absent (e.g. no inbound
+      token pull, so fee-on-transfer cannot unback anything).
+    * ``"unknown"``       — the function moves value through an indirection this
+      source-level pass cannot follow (a library/helper such as Connext's
+      ``LibAsset.transferAsset`` / ``LibERC20.wrapCall``), so nothing was
+      decided.
+
+    ``safe`` stays a bool for existing consumers and means *affirmatively safe*
+    — it is False for ``unsafe``, ``notApplicable`` **and** ``unknown``. Reading
+    "not safe" as "unsafe" therefore over-reports rather than under-reports;
+    consumers that care about the difference read ``status``. Collapsing
+    ``notApplicable`` and ``unknown`` into ``safe=True`` is what let a function
+    nobody examined render as a clean cell. (#3302)
+    """
+
     safe: bool = False
     pattern: str = ""
+    status: str = "unknown"
 
 
 @dataclass
@@ -1123,6 +1145,14 @@ class TokenCompatibilityEntry:
     blocklist: TokenCompatibilityCheck = field(
         default_factory=TokenCompatibilityCheck
     )
+    # Why this function is in the matrix, and what the scan could see of it:
+    # ``selectedBy`` is "movesValue" (a token/ETH movement was found in the body)
+    # or "name" (a value-moving name with no movement visible here), and
+    # ``indirectCalls`` names the helper/library calls that move the value out of
+    # this pass's reach — the reason a check can come back ``unknown``. Both are
+    # what lets a reader tell an unexamined function from a clean one. (#3302)
+    selectedBy: str = ""
+    indirectCalls: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -3335,6 +3365,15 @@ class ExploitCandidate:
     attackPath: str = ""
     readyForPoc: bool = False
     promoted: bool = False
+    # Independent-lane convergence carried forward from p4 lane-convergence.
+    # ``convergence`` is the number of *distinct* review lanes that reached this
+    # bug; ``needsRefutation`` marks the inverse signal — one lane rated it
+    # Critical/High while every other lane read the same code and walked past,
+    # which is the shape of a false positive and is worth refuting before it
+    # consumes PoC effort. (#3299)
+    convergence: int = 0
+    foundByLanes: list[str] = field(default_factory=list)
+    needsRefutation: bool = False
 
 
 @dataclass

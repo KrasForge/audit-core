@@ -32,6 +32,8 @@ import json
 from dataclasses import asdict
 from pathlib import Path
 
+from audit_core.artifact_io import atomic_write_text
+from audit_core.filelock import artifact_lock
 from audit_core.models import (
     Finding,
     FindingProposalApplyResult,
@@ -172,7 +174,7 @@ def prepare_finding_proposal_tasks(
     if output_dir is not None:
         out = output_dir / "finding-proposal-tasks.json"
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
+        atomic_write_text(out, json.dumps(result.to_dict(), indent=2) + "\n")
     return result.to_dict()
 
 
@@ -268,21 +270,25 @@ def _append_apply_provenance(
     An empty/blank prior is not migrated. (#1924 re-review)
     """
     applied_path = output_dir / "finding-proposals-applied.json"
-    prior_runs: list = []
-    if applied_path.exists():
-        try:
-            prior = json.loads(applied_path.read_text())
-        except (OSError, json.JSONDecodeError):
-            prior = None
-        if isinstance(prior, dict):
-            if isinstance(prior.get("runs"), list):
-                prior_runs = prior["runs"]
-            elif any(prior.get(k) for k in _LEGACY_RUN_FIELDS):
-                prior_runs = [prior]  # migrate a legacy top-level run record
-    this_run = {**result, "proposals": proposals}
-    payload = {**result, "proposals": proposals, "runs": [*prior_runs, this_run]}
-    applied_path.parent.mkdir(parents=True, exist_ok=True)
-    applied_path.write_text(json.dumps(payload, indent=2) + "\n")
+    # Read-modify-write of an accumulating audit trail: two concurrent applies
+    # would each read the same `runs` list and each write it back with only their
+    # own run appended, dropping the other. Serialise the whole span, and replace
+    # atomically so an interrupted write cannot truncate the history. (#3300)
+    with artifact_lock(applied_path):
+        prior_runs: list = []
+        if applied_path.exists():
+            try:
+                prior = json.loads(applied_path.read_text())
+            except (OSError, json.JSONDecodeError):
+                prior = None
+            if isinstance(prior, dict):
+                if isinstance(prior.get("runs"), list):
+                    prior_runs = prior["runs"]
+                elif any(prior.get(k) for k in _LEGACY_RUN_FIELDS):
+                    prior_runs = [prior]  # migrate a legacy top-level run record
+        this_run = {**result, "proposals": proposals}
+        payload = {**result, "proposals": proposals, "runs": [*prior_runs, this_run]}
+        atomic_write_text(applied_path, json.dumps(payload, indent=2) + "\n")
     # Returned so the caller can hand the *accumulated* payload back to its
     # shell. Both entrypoints used to rewrite this path with the bare result,
     # whose model declared neither `runs` nor `proposals`, so the apply history
@@ -313,6 +319,27 @@ def apply_finding_proposals(
     proposals_rows = _normalise_proposals(proposals)
     findings_path = output_dir / "findings.json"
 
+    with artifact_lock(findings_path):
+        return _apply_finding_proposals_locked(
+            proposals_rows, output_dir=output_dir, findings_path=findings_path,
+        )
+
+
+def _apply_finding_proposals_locked(
+    proposals_rows: list[dict],
+    *,
+    output_dir: Path,
+    findings_path: Path,
+) -> dict:
+    """The load → merge → save body of :func:`apply_finding_proposals`.
+
+    Split out so the whole span runs inside one ``artifact_lock`` on
+    ``findings.json`` — the ``_load`` … ``_save`` pair here is the same lost-update
+    shape as the recorders, and an apply racing a lane's ``add_finding`` would
+    drop one of them. ``add_suspicious_site`` (called below) takes its own lock on
+    a *different* artifact, and nothing takes those two in the opposite order.
+    (#3300)
+    """
     raw = _load(findings_path)
     # Work on the raw dicts so unknown per-finding keys survive — never rebuild
     # from the Finding dataclass. (#1924)

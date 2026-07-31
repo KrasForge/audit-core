@@ -112,6 +112,14 @@ class TestRegistry:
             # The sweep's view landed with the renderer registration (#2464,
             # #2484); its body lives in the producing module.
             "surface-sweep.json",
+            # p4 briefing + convergence (#3298, #3299).
+            "lane-briefing.json",
+            "lane-convergence.json",
+            # p5 differential + metamorphic (#3301, #3303).
+            "differential-harness.json",
+            "metamorphic.json",
+            # Real-bug benchmark (#3305).
+            "bugbench.json",
         }
         assert set(_RENDERERS.keys()) == expected
 

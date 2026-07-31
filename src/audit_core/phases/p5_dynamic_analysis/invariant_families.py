@@ -25,6 +25,29 @@ Two constraints the design is built around, both established empirically:
 
 Each family yields the invariant expression *and* the handler accessors it
 needs, so the generated suite is self-contained.
+
+**The family set is closed.** Three families ship, and a fourth is not planned.
+Bucketing the 79 generic-oracle-reachable bugs in the Web3Bugs ground truth by
+observable consequence, ~59 are reachable by a consequence-observing family —
+12% of all 480 bugs. That is the hard ceiling, however many families are written,
+and the residue reads mostly like mislabelled S-class ("sortVaultsByDelta doesn't
+work as expected" is a spec bug, not a generic property). The shipped three cover
+the largest consequence bucket (43% of L) honestly and cheaply.
+
+Two conditions gate any addition, both learned the hard way here:
+
+* **A measured false-positive rate first.** ``fam-no-residual-allowance``
+  initially matched any ``approve`` and fired on 73% of the corpus; narrowed to
+  caller-chosen spenders it fires on 21%. Only the measurement caught that.
+* **Refuse what cannot be expressed.** ``fam-ledger-conserved``
+  (``ledgerTotal() <= old(ledgerTotal())``) asserts the ledger never grows, which
+  any deposit violates. The property actually wanted is guarded, and a guard over
+  the call that just executed is not an inline assertion — so it was withheld
+  entirely rather than shipped as a false-positive generator.
+
+Effort that would go into a fourth family belongs in the **regression net**
+(:mod:`~audit_core.phases.p5_dynamic_analysis.regression_properties`), where the
+property comes from a confirmed finding and needs no taxonomy at all. (#3304)
 """
 
 from __future__ import annotations
@@ -58,6 +81,18 @@ _PER_HOLDER_LIST_RE = re.compile(
 #: family, so the property does not fire on every protocol that ever approves.
 _APPROVE_CALL_RE = re.compile(r"\bapprove\s*\(([^;]*?)\)\s*[;,)]")
 _FUNC_SIG_RE = re.compile(r"\bfunction\s+\w+\s*\(([^)]*)\)")
+
+#: The `assert(<expr>);` shell `specir_lower` wraps a ground term in.
+_ASSERT_WRAPPER = re.compile(r"^assert\(\s*(.*?)\s*\)\s*;$", re.S)
+
+#: A public accessor naming the token this contract custodies, so the solvency
+#: family can read the held balance from the handler instead of referring to a
+#: `token` identifier that exists nowhere in the generated suite.
+_TOKEN_ACCESSOR_RE = re.compile(
+    r"\b(?:IERC20|IERC20Metadata|ERC20|address)\s+public\s+(?:immutable\s+)?"
+    r"(\w*(?:[Tt]oken|[Aa]sset|[Uu]nderlying)\w*)\s*[;=]"
+    r"|\bfunction\s+(asset|token|underlying)\s*\(\s*\)\s*[^{;]*returns",
+)
 _PARAM_NAME_RE = re.compile(r"[\w.\[\]]+\s+(?:calldata|memory|storage\s+)?(\w+)\s*(?:,|$)")
 
 
@@ -69,6 +104,13 @@ class StructuralFacts:
     per_holder_lists: tuple[str, ...] = ()
     grants_allowance: bool = False
     custodies_value: bool = False
+    #: The public accessor naming the custodied token (``token``/``asset``/…), or
+    #: ``""`` when the contract custodies native ETH or exposes none. The
+    #: solvency family needs a *resolvable* held-balance side: an expression
+    #: referring to a bare ``token`` identifier compiles nowhere in the generated
+    #: suite. (#3304)
+    token_accessor: str = ""
+    holds_native: bool = False
 
     @property
     def any(self) -> bool:
@@ -89,10 +131,25 @@ class FamilyInvariant:
     lowered: dict = field(default_factory=dict)
 
     @property
-    def expression(self) -> str:
-        """The Foundry assertion, or ``""`` when the backend cannot express it."""
+    def assertion(self) -> str:
+        """The raw Foundry lowering, ``assert(<expr>);``."""
         lp = self.lowered.get("foundry")
         return lp.code if lp is not None and lp.ok else ""
+
+    @property
+    def expression(self) -> str:
+        """The **boolean expression**, unwrapped from the ``assert(…);`` lowering.
+
+        ``Invariant.expression`` is embedded as ``assertTrue(<expr>, "id")``, so
+        handing it the wrapped statement produced
+        ``assertTrue(assert((a >= b));, "id")`` — a syntax error that broke
+        ``forge build`` for the *whole repository*, since the generated suite
+        lands inside the target's own ``test`` tree. Unwrap here rather than at
+        each call site, so no consumer can get it wrong. (#3304)
+        """
+        code = self.assertion.strip()
+        m = _ASSERT_WRAPPER.match(code)
+        return m.group(1) if m else code
 
 
 def _approves_caller_chosen_spender(source_text: str) -> bool:
@@ -133,11 +190,17 @@ def extract_facts(source_text: str) -> StructuralFacts:
         re.search(r"\b(IERC20|transferFrom|safeTransfer|msg\.value)\b", source_text)
         or "address(this).balance" in source_text
     )
+    tm = _TOKEN_ACCESSOR_RE.search(source_text)
     return StructuralFacts(
         ledgers=ledgers,
         per_holder_lists=lists,
         grants_allowance=_approves_caller_chosen_spender(source_text),
         custodies_value=custodies,
+        token_accessor=(tm.group(1) or tm.group(2)) if tm else "",
+        holds_native=bool(
+            re.search(r"\bmsg\.value\b|\breceive\s*\(\s*\)\s*external", source_text)
+            or "address(this).balance" in source_text
+        ),
     )
 
 
@@ -156,6 +219,79 @@ def _ledger_total_accessor(ledgers: tuple[str, ...]) -> str:
         "  function ledgerTotal() public view returns (uint256 s) {\n"
         "    for (uint256 i = 0; i < actors.length; i++) {\n"
         f"{body}\n"
+        "    }\n"
+        "  }"
+    )
+
+
+def _held_total_accessor(facts: StructuralFacts) -> str:
+    """A handler accessor for what the contract actually holds.
+
+    Resolved through the target's own public accessor when it names a token, and
+    through its ETH balance otherwise — so the expression names only identifiers
+    that exist in the generated suite.
+    """
+    if facts.token_accessor:
+        return (
+            "  /// @notice What the target actually custodies, read through its\n"
+            f"  /// own `{facts.token_accessor}()` accessor.\n"
+            "  function heldTotal() public view returns (uint256) {\n"
+            "    return IERC20Like(address(target."
+            f"{facts.token_accessor}())).balanceOf(address(target));\n"
+            "  }"
+        )
+    return (
+        "  /// @notice What the target actually custodies (native ETH).\n"
+        "  function heldTotal() public view returns (uint256) {\n"
+        "    return address(target).balance;\n"
+        "  }"
+    )
+
+
+#: The minimal interface `_held_total_accessor` needs when it reads an ERC20
+#: balance. Emitted alongside the handler so it does not depend on the target
+#: importing any particular IERC20.
+IERC20_LIKE = (
+    "interface IERC20Like {\n"
+    "    function balanceOf(address) external view returns (uint256);\n"
+    "    function approve(address, uint256) external returns (bool);\n"
+    "}"
+)
+
+
+def fund_actors_accessor(token_accessor: str) -> str:
+    """A handler entry point that gives every actor a token balance + allowance.
+
+    Without it the whole campaign is **vacuous** on any token-custody protocol:
+    the handler pranks an actor with a zero token balance, the target's
+    ``transferFrom`` reverts, the handler swallows it, and the ledger never moves
+    — so every conservation invariant holds trivially and a 0-violation run means
+    nothing at all. That is the same empty-≠-clean failure the rest of the
+    pipeline is held to, hiding inside a green fuzz campaign.
+
+    ``deal`` writes the balance slot directly (forge-std StdCheats), so it works
+    against a token the harness did not deploy. External, not constructor-run, so
+    the suite can wrap it in try/catch: a token whose balance slot ``deal`` cannot
+    find must degrade to the old vacuous-but-building behaviour, not break the
+    build. (#3304)
+    """
+    return (
+        "  /// @notice Give every actor a token balance and an allowance, so the\n"
+        "  /// campaign exercises the value paths instead of bouncing off\n"
+        "  /// zero-balance reverts. Called from the suite's setUp under\n"
+        "  /// try/catch.\n"
+        "  function fundActors() external {\n"
+        f"    address _tok = address(target.{token_accessor}());\n"
+        "    for (uint256 i = 0; i < actors.length; i++) {\n"
+        "      deal(_tok, actors[i], 1e24);\n"
+        "      vm.prank(actors[i]);\n"
+        # Low-level, result ignored: a token that does not implement `approve`
+        # (or returns nothing, USDT-style) must not abort funding for every other
+        # actor. The whole call runs under one try/catch in setUp, so a single
+        # revert here would silently return the campaign to vacuous.
+        "      (bool _ok, ) = _tok.call(abi.encodeWithSignature(\n"
+        "        \"approve(address,uint256)\", address(target), type(uint256).max));\n"
+        "      _ok;\n"
         "    }\n"
         "  }"
     )
@@ -181,17 +317,31 @@ def families_for(facts: StructuralFacts) -> list[FamilyInvariant]:
     # The property that catches a double-payout, a wrong-asset transfer, and a
     # fee-on-transfer shortfall alike: the contract must hold at least what its
     # own ledger says it owes.
-    if facts.ledgers and facts.custodies_value:
+    # Both sides live on the **handler**. The held side used to be
+    # `token.balanceOf(target)`, but `token` is declared nowhere in the generated
+    # suite, so the assertion referred to a free identifier and the file did not
+    # compile — and `_demote_uncompilable` only inspects `target.<member>`, so
+    # nothing caught it. Reading the held balance through a handler accessor keeps
+    # the term ground *and* resolvable. (#3304)
+    if facts.ledgers and facts.custodies_value and (
+        facts.token_accessor or facts.holds_native
+    ):
+        held = (
+            f"the balance of `{facts.token_accessor}`"
+            if facts.token_accessor else "its ETH balance"
+        )
         out.append(FamilyInvariant(
             id="fam-solvency",
             family="conservation",
             description=(
-                "The contract holds at least what its ledger owes: "
-                f"balanceOf(target) >= Σ {facts.ledgers[0]}[holder]."
+                f"The contract holds at least what its ledger owes: {held} "
+                f">= Σ {facts.ledgers[0]}[holder]."
             ),
-            term=ge(get("token", "balanceOf", var("target")),
-                    get("handler", "ledgerTotal")),
-            handler_accessors=(_ledger_total_accessor(facts.ledgers),),
+            term=ge(get("handler", "heldTotal"), get("handler", "ledgerTotal")),
+            handler_accessors=(
+                _held_total_accessor(facts),
+                _ledger_total_accessor(facts.ledgers),
+            ),
             bound_to=facts.ledgers[:1],
         ))
 

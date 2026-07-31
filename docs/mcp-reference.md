@@ -1,6 +1,6 @@
 # MCP tool reference
 
-The exhaustive catalog of the **223 `mcp__audit-core__*` tools** the audit-core
+The exhaustive catalog of the **228 `mcp__audit-core__*` tools** the audit-core
 MCP server registers, grouped by their phase gate. This is the companion to the
 [tool surface](tool-surface.md) overview — that doc explains the model (two
 front-ends, gating, terse returns, the skeleton); this one names every tool.
@@ -45,7 +45,7 @@ utilities, and — because Phase 3 alone owns 69 source-level scanners — four
 | `set_phase("p3")` | Narrow the live registry to Phase 3 orchestration + `core` (the scanners hide) |
 | `set_phase("p3-scan:erc")` | Expose just the ERC-family scanners + `core` |
 | `set_phase("p1,p2")` | Two phases at once (comma/space-separated) |
-| `set_phase("all")` | Restore the full 223-tool surface |
+| `set_phase("all")` | Restore the full 228-tool surface |
 
 The selector accepts a phase (`p0`..`p10`), a sub-group (`p3-scan:core`,
 `p3-scan:erc`, `p3-scan:aa`, `p3-scan:crypto`, or `p3-scan` for all four),
@@ -100,7 +100,7 @@ exposed by the server as **resources** at `audit://<name>` (e.g.
 One subsection per group, in phase order. Every tool below appears exactly once;
 names match the live registry.
 
-### `core` — always on (13)
+### `core` — always on (14)
 
 Cross-phase utilities that survive every `set_phase`.
 
@@ -118,6 +118,7 @@ Cross-phase utilities that survive every `set_phase`.
 | `set_phase` | Narrow the visible MCP tools to an audit phase (or restore the full set) |
 | `set_verbosity` | Set how much each tool returns — `full` or `terse` |
 | `tools_report` | Report which optional external tools are installed on PATH |
+| `bugbench` | Score completed runs against a corpus of **real labelled bugs**: L-class recall, per-tool attribution, false-positive budget. Recall is reported as a range; weak matches go to an adjudication queue rather than being counted (#3305) |
 | `validate` | Validate `audit-output` artifacts for schema and cross-phase drift |
 
 ### `p0` — Scoping (12)
@@ -265,7 +266,7 @@ prompt. The emitted shapes, severities, and per-detector logic live in
 `fiat_shamir_scan`, `hook_scan`, `intent_scan`, `precompile_crypto_scan`,
 `process_defect_scan`, `restaking_scan`, `transient_scan`, `vyper_scan`.
 
-### `p4` — Manual review (12)
+### `p4` — Manual review (14)
 
 `p4_manual_review/` — the human-in-the-loop lanes and the finding-recording
 tools. The `prepare_*` / `apply_*` pair implements the propose-then-commit flow:
@@ -279,6 +280,8 @@ tools. The `prepare_*` / `apply_*` pair implements the propose-then-commit flow:
 | `lifecycle_review` | 4.6 — Lifecycle-state review lane |
 | `async_composition` | 4.8 — Async-composition review lane |
 | `business_logic_review` | 4.15 — Business-logic / spec-conformance review lane |
+| `lane_briefing` | 4.17 — Derive the protocol model + per-lane structural leads each review lane receives (#3298) |
+| `lane_convergence` | 4.16 — Rank findings by how many *independent* lanes reached them; route singleton highs to refutation (#3299) |
 | `prepare_finding_proposals` | 4C — Prepare finding-proposal tasks from the review work-queue (prepare step) |
 | `apply_finding_proposals` | 4C — Apply your proposed findings into `findings.json` (apply step) |
 | `add_finding` | 4C — Record a manual-review finding → `findings.json` |
@@ -287,7 +290,7 @@ tools. The `prepare_*` / `apply_*` pair implements the propose-then-commit flow:
 | `promote_to_exploit_candidate` | 4C — Promote a finding to exploit candidate → `exploit-candidates.json` |
 | `surface_sweep` | 4 — Enumerate every downstream consequence of each attacker-controlled / privileged entrypoint |
 
-### `p5` — Dynamic analysis (16)
+### `p5` — Dynamic analysis (18)
 
 `p5_dynamic_analysis/` — turn invariants into runnable fuzz/formal/mutation
 harnesses and drive them. The `5B` cluster wraps the formal/symbolic tools; each
@@ -311,6 +314,8 @@ no-ops with a `skippedReason` when its binary is absent.
 | `mutation_test` | 5.10 — Mutation testing: measure test-suite adequacy |
 | `gas_dos_test` | 5.11 — Dynamic gas & DoS testing |
 | `two_instance_harness` | 5 — Scaffold the two-instance adversarial cross-chain harness |
+| `differential_harness` | 5B.5 — Weird-token **differential** harness: run the same sequence against a compliant and a non-compliant ERC20 and report divergence. The oracle is comparison, not assertion, so it reaches a class structural invariants cannot (#3301) |
+| `metamorphic` | 5B.6 — Metamorphic relations (split-equivalence: one op of size N ≡ N ops of size 1). **Opt-in** — off until its false-positive rate is measured by execution across the corpus (#3303) |
 
 ### `p6` — Exploit development (13)
 
@@ -402,7 +407,7 @@ call the same orchestrator function, so a result is identical whichever way you
 drive it. The two surfaces are held in lockstep by parity guard tests that
 recompute both registries and fail CI if a `*_scan` MCP tool lacks its `*-scan`
 CLI subcommand (or vice versa), and by the count guards that pin the
-`223 MCP tools` / `222 CLI subcommands` headline numbers. See the
+`228 MCP tools` / `227 CLI subcommands` headline numbers. See the
 [CLI reference](cli-reference.md) for the subcommand twins and their flags, and
 the [tool surface](tool-surface.md) for the registration tables behind the
 guarantee.

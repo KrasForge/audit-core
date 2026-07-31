@@ -3162,6 +3162,75 @@ async def business_logic_review(
     return await _write_and_return(p4 / "business-logic-review.json", result, ctx)
 
 
+@mcp.tool()
+async def lane_briefing(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 4.17 — Derive the briefing every review lane receives.
+
+    Assembles the protocol model from the existing p1/p2 artifacts and reads the
+    structural facts out of the source — value ledgers, caller-growable
+    collections, asset-id pairs reaching one transfer helper,
+    attacker-controlled external-call targets, allowances granted around an
+    external call, try/catch blocks that pay out on more than one path — then
+    routes a per-lane lead from each fact, carrying the file:line and source
+    fragment that produced it.
+
+    Run it BEFORE dispatching the lanes; hand each specialist its slice
+    (`briefing_for_lane`). A lane with no fact gets no lead rather than hedged
+    prose about state the target lacks. Writes
+    p4_manual_review/lane-briefing.json.
+    """
+    from audit_core.phases.p4_manual_review.lane_briefing import run_lane_briefing
+
+    r, o = _resolve(repo, output_dir)
+    p4 = o / "p4_manual_review"
+    result = run_lane_briefing(
+        r,
+        scope=_upstream(o, "p0_scoping", "scope.json") or None,
+        fingerprint=_upstream(o, "p1_fingerprinting", "fingerprint.json") or None,
+        actors=_upstream(o, "p1_fingerprinting", "actors.json") or None,
+        value_flow=_upstream(o, "p1_fingerprinting", "value-flow.json") or None,
+        policies=_upstream(o, "p2_threat_modeling", "expected-policies.json") or None,
+        recon=_upstream(o, "p1_fingerprinting", "recon.json") or None,
+        output_dir=p4,
+    )
+    return await _write_and_return(p4 / "lane-briefing.json", result, ctx)
+
+
+@mcp.tool()
+async def lane_convergence(
+    repo: str,
+    output_dir: str | None = None,
+    lanes_dispatched: int = 0,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 4.16 — Rank findings by independent-lane convergence.
+
+    Clusters the recorded findings by locus (file + resolved function + line
+    neighbourhood) *and* mechanism, then scores each cluster by how many
+    **distinct** review lanes reached it independently. Convergence ranks the
+    promotion queue ahead of any single lane's severity guess; a Critical/High
+    found by exactly one lane while the others walked past the same code is
+    routed to the refutation lane instead of straight to PoC work. Back-annotates
+    findings.json with convergence/foundByLanes and writes
+    p4_manual_review/lane-convergence.json.
+
+    Run it after the lanes finish. ``lanes_dispatched`` is the denominator of
+    "5 of 7"; leave it 0 to use the number of distinct lanes that recorded.
+    """
+    from audit_core.phases.p4_manual_review.lane_convergence import (
+        run_lane_convergence,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p4 = o / "p4_manual_review"
+    result = run_lane_convergence(p4, repo=r, lanes_dispatched=lanes_dispatched)
+    return await _write_and_return(p4 / "lane-convergence.json", result, ctx)
+
+
 # ── Phase 4C Tools (Human-in-the-Loop Findings Collection) ────────────
 
 
@@ -3455,8 +3524,13 @@ async def gen_invariants(
     p5 = o / "p5_dynamic_analysis"
     inv = _upstream(o, "p2_threat_modeling", "invariants.json")
     derivation = _upstream(o, "p5_dynamic_analysis", "invariant-derivation.json")
+    # A regression property per confirmed p4 finding rides in the same suite:
+    # the durable role of generic invariant generation is a regression net, not
+    # discovery. (#3304)
+    findings = _upstream(o, "p4_manual_review", "findings.json")
     manifest = generate_from_repo(
-        r, gather_sources(r), inv, target, derivation=derivation or None)
+        r, gather_sources(r), inv, target, derivation=derivation or None,
+        findings=findings or None)
 
     tw_path = p5 / "test-workspace.json"
     existing_tw = _upstream(o, "p5_dynamic_analysis", "test-workspace.json")
@@ -3469,6 +3543,150 @@ async def gen_invariants(
         tr = fold_into_test_results(existing_tr or None, result)
         return await _write_and_return(p5 / "test-results.json", tr, ctx)
     return manifest
+
+
+@mcp.tool()
+async def bugbench(
+    ground_truth: str,
+    runs: str,
+    targets: str = "",
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Score completed runs against a corpus of REAL labelled bugs.
+
+    The only measurement of detection quality that is not a tautology.
+    `detector_benchmark` scores against 51 synthetic snippets written to match
+    the detectors and returns a perfect score; this scores against labelled bugs
+    from real contests.
+
+    Reports **L-class recall** (the honest denominator for the automated surface
+    — S-class bugs need a semantic spec and are out of its reach by
+    construction), **per-tool attribution** (which tool surfaced each hit, i.e.
+    whether a tool earns its runtime), and the **false-positive budget** (emitted
+    findings matching no labelled bug).
+
+    Recall is reported as a RANGE: only locus/symbol matches are scored, and
+    weak mechanism-only matches go to an adjudication queue rather than being
+    counted. A corpus target with no run is reported as *not scored*, never as
+    0% recall.
+
+    `ground_truth` is a directory of <target>.json files; `runs` is a directory
+    holding one audit-output tree per target, named after the target.
+    """
+    from audit_core.bugbench import run_bugbench
+
+    gt = Path(ground_truth).expanduser().resolve()
+    runs_root = Path(runs).expanduser().resolve()
+    run_map = {p.name: p for p in sorted(runs_root.iterdir()) if p.is_dir()}
+    if targets:
+        wanted = {t.strip() for t in targets.split(",") if t.strip()}
+        run_map = {k: v for k, v in run_map.items() if k in wanted}
+    out = Path(output_dir).expanduser().resolve() if output_dir else runs_root
+    result = run_bugbench(gt, run_map)
+    return await _write_and_return(out / "bugbench.json", result, ctx)
+
+
+@mcp.tool()
+async def metamorphic(
+    repo: str,
+    output_dir: str | None = None,
+    target: str | None = None,
+    enable: bool = False,
+    run_forge: bool = False,
+    skip_tools: bool = False,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 5B.6 — Metamorphic relations (split-equivalence).
+
+    A second oracle that needs no property stated in advance: transform the input
+    sequence in a way that should not change the outcome, and assert it doesn't.
+    Shipped first is **split-equivalence** — one op of size N must credit the same
+    as N ops of size 1 — which catches rounding that favours one path, per-call
+    fee math, and precision loss.
+
+    The precondition is enforced, not assumed: a numeric amount parameter that
+    flows to a ledger write, with the two legitimate exceptions (a minimum on the
+    amount, a tiered fee/rate) detected and the relation refused on those
+    functions with the reason recorded.
+
+    **`enable` defaults to False.** The relation's false-positive rate has not
+    been measured by execution across the corpus, and a relation that fires on
+    correct code is worse than no relation. With it off the relations are still
+    derived and reported so you can read what would be asserted. Writes
+    p5_dynamic_analysis/metamorphic.json.
+    """
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+    from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
+        _concrete_contracts,
+        extract_entry_points,
+    )
+    from audit_core.phases.p5_dynamic_analysis.metamorphic import (
+        run_metamorphic_harness,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    best: tuple[str, str, str] = ("", "", "")
+    best_count = -1
+    for path, text in gather_sources(r):
+        for contract in _concrete_contracts(text):
+            if target and contract != target:
+                continue
+            eps = extract_entry_points(text, contract)
+            n = sum(1 for e in eps if e.mutability not in ("view", "pure"))
+            if n > best_count:
+                best_count, best = n, (path, contract, text)
+    path, contract, text = best
+    result = run_metamorphic_harness(
+        r, target_contract=contract, import_path=path, source_text=text,
+        enabled=enable, execute=run_forge, skip_tools=skip_tools,
+    )
+    return await _write_and_return(
+        o / "p5_dynamic_analysis" / "metamorphic.json", result, ctx,
+    )
+
+
+@mcp.tool()
+async def differential_harness(
+    repo: str,
+    output_dir: str | None = None,
+    target: str | None = None,
+    run_forge: bool = True,
+    skip_tools: bool = False,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 5B.5 — Weird-token DIFFERENTIAL harness (the comparison oracle).
+
+    Runs the same call sequence against a compliant ERC20 and a non-compliant one
+    (USDT-style no-return, fee-on-transfer, 0-decimals, …) and reports any
+    divergence. This reaches a bug class structural invariants provably cannot —
+    the contract is not violating a property, it is behaving *differently* — and
+    needs no property stated in advance.
+
+    Mocks are written into the Foundry test tree (test/audit-core/mocks/) so they
+    are compiled and executed, not inert artifacts. Which dimensions run is routed
+    from the token-compatibility matrix in composability.json; a dimension with no
+    sound generic oracle (blocklist / pausable / rebasing, whose divergence IS the
+    token's designed behaviour) gets a mock for hand-written tests but is not
+    auto-asserted, and says so. A suite that did not execute is reported as
+    "not run", never as "no divergence". Writes
+    p5_dynamic_analysis/differential-harness.json.
+    """
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+    from audit_core.phases.p5_dynamic_analysis.differential_harness import (
+        differential_from_repo,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p5 = o / "p5_dynamic_analysis"
+    composability = _upstream(o, "p1_fingerprinting", "composability.json") or {}
+    token_compat = composability.get("tokenCompatibilityMatrix")
+    result = differential_from_repo(
+        r, gather_sources(r),
+        token_compat=token_compat if isinstance(token_compat, dict) else None,
+        target_name=target, execute=run_forge, skip_tools=skip_tools,
+    )
+    return await _write_and_return(p5 / "differential-harness.json", result, ctx)
 
 
 @mcp.tool()

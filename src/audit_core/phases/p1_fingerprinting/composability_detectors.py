@@ -224,31 +224,89 @@ def run_token_compatibility_matrix(
 
     _log(f"analysed {len(entries)} value-moving functions")
 
-    checks = [
-        "feeOnTransfer", "rebasing", "erc777Callback",
-        "zeroDecimals", "noReturnTransfer", "pausable", "blocklist",
-    ]
-    unsafe_counts: dict[str, int] = {}
-    for check in checks:
-        unsafe_counts[check] = sum(
-            1 for e in entries if not getattr(e, check).safe
-        )
-
     emitted = entries[:_ENTRY_CAP]
     data = {
         "tokenCompatibilityMatrix": [asdict(e) for e in emitted],
         "summary": {
             "functionsAnalysed": len(entries),
-            "unsafeCounts": unsafe_counts,
-            "fullyCompatible": sum(
-                1 for e in entries
-                if all(getattr(e, c).safe for c in checks)
-            ),
+            **_token_compat_summary(entries),
             "returned": len(emitted),
             "truncated": len(entries) > _ENTRY_CAP,
         },
     }
     return data
+
+
+_TOKEN_COMPAT_CHECKS = (
+    "feeOnTransfer", "rebasing", "erc777Callback",
+    "zeroDecimals", "noReturnTransfer", "pausable", "blocklist",
+)
+
+
+def _status_of(entry: object, check: str) -> str:
+    """The four-state verdict for one dimension, tolerating a legacy row.
+
+    A ``TokenCompatibilityEntry`` produced before #3302 (or reconstructed from an
+    older artifact) carries only ``safe``; map it to the two states that bool
+    could express so a mixed-vintage artifact still totals correctly.
+    """
+    cell = getattr(entry, check, None)
+    status = getattr(cell, "status", "") or ""
+    if status:
+        return str(status)
+    return "safe" if getattr(cell, "safe", False) else "unsafe"
+
+
+def _token_compat_summary(entries: list) -> dict:
+    """Counts that keep *unexamined* distinguishable from *clean*. (#3302)
+
+    ``unsafeCounts`` alone made the two indistinguishable in both directions: a
+    dimension nobody could decide and a dimension genuinely handled both landed
+    at zero, and the empty-matrix case ("no function was examined") produced the
+    exact same all-zero block as a fully token-safe protocol. Each dimension now
+    reports its four states separately, and ``examined`` / ``coverage`` state
+    plainly whether anything was looked at at all.
+    """
+    unsafe: dict[str, int] = {}
+    unknown: dict[str, int] = {}
+    not_applicable: dict[str, int] = {}
+    safe: dict[str, int] = {}
+    for check in _TOKEN_COMPAT_CHECKS:
+        statuses = [_status_of(e, check) for e in entries]
+        safe[check] = statuses.count("safe")
+        unsafe[check] = statuses.count("unsafe")
+        unknown[check] = statuses.count("unknown")
+        not_applicable[check] = statuses.count("notApplicable")
+
+    def _all(entry: object, *wanted: str) -> bool:
+        return all(_status_of(entry, c) in wanted for c in _TOKEN_COMPAT_CHECKS)
+
+    fully_compatible = sum(1 for e in entries if _all(e, "safe", "notApplicable"))
+    undetermined = sum(
+        1 for e in entries
+        if any(_status_of(e, c) == "unknown" for c in _TOKEN_COMPAT_CHECKS)
+    )
+    return {
+        "unsafeCounts": unsafe,
+        "unknownCounts": unknown,
+        "notApplicableCounts": not_applicable,
+        "safeCounts": safe,
+        "fullyCompatible": fully_compatible,
+        # Functions with at least one dimension the scan could not decide —
+        # value leaving through a library/helper it cannot follow.
+        "undetermined": undetermined,
+        "examined": bool(entries),
+        "coverage": (
+            "no value-moving function was found in the in-scope sources — this "
+            "is 'nothing was examined', NOT 'no token-compatibility risk'"
+            if not entries
+            else f"{len(entries)} value-moving function(s) examined; "
+                 f"{undetermined} carry at least one undetermined dimension"
+        ),
+        "selectedByName": sum(
+            1 for e in entries if getattr(e, "selectedBy", "") == "name"
+        ),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -533,11 +591,19 @@ def run_composability_scan(
             # token-safe protocol must report zero, not every analysed
             # function. (functionsAnalysed and fullyCompatible are both
             # computed over the full, non-truncated set.) (#945)
+            # A function is "fully compatible" when every dimension is safe or
+            # not applicable; one whose value leaves through an unfollowable
+            # helper is neither compatible nor a confirmed gap, so it lands here
+            # and is broken out as `tokenCompatibilityUndetermined`. (#3302)
             "tokenCompatibilityGaps": max(
                 0,
                 tcm["summary"].get("functionsAnalysed", 0)
                 - tcm["summary"].get("fullyCompatible", 0),
             ),
+            "tokenCompatibilityUndetermined": tcm["summary"].get("undetermined", 0),
+            # False means no value-moving function was found at all — read it as
+            # "nothing was examined", never as "no token risk". (#3302)
+            "tokenCompatibilityExamined": tcm["summary"].get("examined", False),
             "readOnlyReentrancy": ror["summary"].get("total", 0),
             "permit2Usage": permit2["summary"].get("total", 0),
             "integrationHazards": integrations["summary"].get("total", 0),
@@ -776,11 +842,19 @@ def find_token_compatibility_gaps(
     Dangerous properties are those with direct exploit history:
     ``feeOnTransfer``, ``rebasing``, ``erc777Callback``.
 
+    A property counts as dangerous only when its verdict is affirmatively
+    ``unsafe``. A dimension the scan could not decide (``unknown`` — the value
+    left through a library/helper) is reported under ``undeterminedProperties``
+    instead, so "we found a bug here" stays distinct from "we could not look".
+    Pre-#3302 rows carry no ``status``; their ``safe=False`` is read as
+    ``unsafe``, which is how the bool always behaved.
+
     Each entry::
 
         {
             "function": str, "file": str,
             "dangerousProperties": [str],
+            "undeterminedProperties": [str],
             "inCustody": bool
         }
     """
@@ -799,11 +873,19 @@ def find_token_compatibility_gaps(
     results: list[dict] = []
     for entry in matrix:
         dangerous: list[str] = []
+        undetermined: list[str] = []
         for prop in _DANGEROUS:
             prop_data = entry.get(prop, {})
-            if isinstance(prop_data, dict) and not prop_data.get("safe", True):
+            if not isinstance(prop_data, dict):
+                continue
+            status = prop_data.get("status") or (
+                "safe" if prop_data.get("safe", True) else "unsafe"
+            )
+            if status == "unsafe":
                 dangerous.append(prop)
-        if not dangerous:
+            elif status == "unknown":
+                undetermined.append(prop)
+        if not dangerous and not undetermined:
             continue
         f = entry.get("file", "")
         in_custody = any(_same_file(f, c) for c in custody_files)
@@ -811,6 +893,7 @@ def find_token_compatibility_gaps(
             "function": entry.get("function", ""),
             "file": f,
             "dangerousProperties": dangerous,
+            "undeterminedProperties": undetermined,
             "inCustody": in_custody,
         })
 

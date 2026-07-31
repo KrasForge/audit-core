@@ -578,8 +578,36 @@ def generate_handler(
     an invariant). Value-flow handlers (the deposit / withdraw families) bump a
     public ghost accumulator on success, so conservation invariants have a
     protocol-untracked running total to reference (doc 5.3 §3.2).
+
+    The **structural families' accessors** (``heldTotal`` / ``ledgerTotal`` /
+    ``maxListLen``) are emitted here too. They were not, so every family
+    invariant called a handler member that did not exist and the suite could not
+    build — the aggregate is what makes those properties *ground*, so without it
+    the family is not merely unchecked, it is unbuildable. (#3304)
     """
+    from audit_core.phases.p5_dynamic_analysis.invariant_families import (
+        IERC20_LIKE,
+        derive,
+        fund_actors_accessor,
+    )
+
     state_changing = _driven_entry_points(entry_points)
+    facts, families = derive(source_text or "")
+    accessors: list[str] = []
+    seen_accessors: set[str] = set()
+    for fam in families:
+        for acc in fam.handler_accessors:
+            key = acc.strip()
+            if key and key not in seen_accessors:
+                seen_accessors.add(key)
+                accessors.append(acc)
+    # `deal` is forge-std StdCheats; the pre-0.8 shim does not carry it, so a
+    # target that needs the shim keeps the un-funded behaviour rather than a
+    # suite that will not compile.
+    if facts.token_accessor and not needs_shim(_compatible_pragma(source_text)):
+        accessors.append(fund_actors_accessor(facts.token_accessor))
+    needs_ierc20 = any("IERC20Like" in a for a in accessors)
+
     lines = [
         "// SPDX-License-Identifier: UNLICENSED",
         f"pragma solidity {_compatible_pragma(source_text)};",
@@ -592,6 +620,7 @@ def generate_handler(
         f'import {{{target_contract}}} from "{import_path}";',
         f'import "{import_path}";',
         "",
+        *([IERC20_LIKE, ""] if needs_ierc20 else []),
         "contract Handler is Test {",
         f"    {target_contract} internal target;",
         "    address[] internal actors;",
@@ -630,6 +659,9 @@ def generate_handler(
             nested=nested,
             converter=_share_converter(source_text, target_contract),
         )
+    for acc in accessors:
+        lines.append("")
+        lines.append(acc)
     lines.append("}")
     return "\n".join(lines) + "\n"
 
@@ -978,7 +1010,20 @@ def generate_invariants(
         *_deploy_target(target_contract, constructor_params),
         "        handler = new Handler(target);",
     ]
-    lines += _setup_wiring(handlers, deal_eth)
+    # Mirrors `generate_handler`'s condition exactly: `fundActors` exists on the
+    # handler only when the target names a token and the pre-0.8 shim is not in
+    # play, and calling a member that does not exist is a compile error.
+    from audit_core.phases.p5_dynamic_analysis.invariant_families import (
+        extract_facts,
+    )
+
+    lines += _setup_wiring(
+        handlers, deal_eth,
+        fund_tokens=bool(
+            extract_facts(source_text or "").token_accessor
+            and not needs_shim(_compatible_pragma(source_text))
+        ),
+    )
     lines.append("    }")
 
     seen: set[str] = set()
@@ -1029,9 +1074,21 @@ def _deploy_target(
     ]
 
 
-def _setup_wiring(handlers: list[str], deal_eth: str) -> list[str]:
-    """Realistic fuzz setup: fund actors and restrict the fuzzed selectors."""
+def _setup_wiring(
+    handlers: list[str], deal_eth: str, *, fund_tokens: bool = False,
+) -> list[str]:
+    """Realistic fuzz setup: fund actors and restrict the fuzzed selectors.
+
+    ``fund_tokens`` also gives every actor a balance of the target's own token
+    plus an allowance. Without it the campaign is vacuous on any token-custody
+    protocol — the actors hold nothing, every value path reverts and is swallowed,
+    and 0 violations means "nothing was exercised", not "nothing is broken". The
+    call is wrapped in try/catch so a token whose balance slot ``deal`` cannot
+    find degrades to the old behaviour rather than failing setUp. (#3304)
+    """
     lines = [f"        vm.deal(address({a}), {deal_eth});" for a in _ACTORS]
+    if fund_tokens:
+        lines.append("        try handler.fundActors() {} catch {}")
     if handlers:
         lines.append(f"        bytes4[] memory selectors = new bytes4[]({len(handlers)});")
         for i, name in enumerate(handlers):
@@ -1151,11 +1208,28 @@ def _to_violations(failures: list[dict]) -> list[dict]:
             "tool": "forge",
             "counterexample": f["reason"],
             "severity": "high",
-            "findingId": "",
+            # A regression property is named `reg_<findingId>_<family>` (the
+            # Solidity identifier form of `reg-F-002-fam-solvency`), so a break
+            # can be pointed back at the confirmed finding it regressed instead
+            # of arriving as an anonymous high. That link is the whole value of
+            # the regression net — without it a re-break reads as a new bug.
+            # (#3304)
+            "findingId": _regressed_finding_id(f["name"]),
         }
         for f in failures
         if not _is_unimplemented(f)
     ]
+
+
+#: `invariant_reg_F_002_fam_solvency` → `F-002`. Keyed on the id shape the
+#: regression producer mints, so an ordinary invariant never matches.
+_REGRESSION_NAME_RE = re.compile(r"^invariant_reg_([A-Za-z]+)_(\d+)_fam_")
+
+
+def _regressed_finding_id(name: str) -> str:
+    """The finding id a regression property was derived from, or ``""``."""
+    m = _REGRESSION_NAME_RE.match(name)
+    return f"{m.group(1)}-{m.group(2)}" if m else ""
 
 
 def _to_unimplemented_runs(failures: list[dict]) -> list[dict]:
@@ -1349,14 +1423,37 @@ def write_harness(
         "encodableInvariants": encodable,
         "derivedInvariants": derived,
         "familyGapSuspected": family_gap,
+        # Reframed from "a template is missing" to "the remainder is out of reach
+        # of ANY generic generator". Under-coverage here is the expected steady
+        # state, not a failure: of 480 labelled real bugs, 62% are S-class (need a
+        # high-level semantic spec) and ~12% overall are reachable by a
+        # consequence-observing family at all. Reading it as a defect trains the
+        # reader to ignore it — and the one thing that must not be ignored is the
+        # `encodable == 0` case, which really does assert nothing. (#3304)
         "familyGapReason": (
             f"only {encodable} of {derived} derived invariant(s) could be encoded as "
-            f"a checkable assertion — no protocol-type template in invariant_library "
-            f"matched {target_contract}, so the generated suite asserts "
+            f"a checkable assertion, so the generated suite asserts "
             f"{'NOTHING' if encodable == 0 else 'almost nothing'}. An absence of "
-            f"violations from it is unverified, not clean. Add a template family for "
-            f"this target's shape (see #3268), or encode the properties by hand."
+            f"violations from it is unverified, not clean. The remainder is not a "
+            f"missing template: a property that needs a high-level semantic spec "
+            f"is out of reach of any generic generator, and belongs to the review "
+            f"lanes. What this suite CAN carry for those is a regression property "
+            f"per confirmed finding (see regression_properties, #3304)."
         ) if family_gap else "",
+        # What the suite is *for*, stated in the manifest so a reader is not left
+        # to infer it from a coverage number. (#3304)
+        "role": (
+            "regression net + structural net: a property per confirmed finding, "
+            "plus the structural families the target's own shape supports. NOT a "
+            "discovery tool — generic invariant generation reaches ~12% of real "
+            "bugs by construction."
+        ),
+        "coverageAgainstReachable": (
+            f"{encodable} of {derived} derived properties are machine-checked. "
+            f"State this against what a generic oracle can REACH, not against the "
+            f"bug count: the remaining properties (and the S-class bugs they would "
+            f"not have caught anyway) are the review lanes' job."
+        ),
         # The functions actually driven — mirrors the handler's filter so the
         # manifest doesn't advertise entry points the suite skipped as
         # un-constructable (out-of-scope struct params). (#1963)
@@ -1969,6 +2066,7 @@ def generate_from_repo(
     target_name: str | None = None,
     seed_library: bool = True,
     derivation: dict | None = None,
+    findings: dict | None = None,
 ) -> dict:
     """Pick a target, extract its entry points and invariants, write the suite.
 
@@ -2022,10 +2120,51 @@ def generate_from_repo(
         invariants = _augment_with_library(invariants, text)
     if derivation:
         invariants = _augment_with_derivation(invariants, derivation, contract)
+    # The regression net: a property per CONFIRMED finding, folded in ahead of the
+    # write so it is asserted and counted like any other invariant. This is the
+    # path that did not exist — there was no way to get from a finding to a
+    # property, which is the one role where property-based testing genuinely earns
+    # its keep. (#3304)
+    invariants, regression_report = _augment_with_regression(
+        invariants, findings, text,
+    )
     ctor = _constructor_params(text, contract)
-    return write_harness(
+    manifest = write_harness(
         repo, contract, path, eps, invariants, constructor_params=ctor,
         source_text=text, seed_ghosts=seed_library)
+    manifest["regressionNet"] = regression_report
+    return manifest
+
+
+def _augment_with_regression(
+    invariants: list[Invariant],
+    findings: dict | None,
+    source_text: str,
+) -> tuple[list[Invariant], dict]:
+    """Fold a regression property per confirmed finding into the suite. (#3304)
+
+    Returns the augmented invariant list and the regression-net report. With no
+    findings this is a no-op with an empty report — the regression net is only
+    meaningful once Phase 4 has confirmed something.
+    """
+    from audit_core.phases.p5_dynamic_analysis.regression_properties import (
+        build_report,
+        regression_properties,
+    )
+
+    rows = (findings or {}).get("findings")
+    rows = [f for f in rows if isinstance(f, dict)] if isinstance(rows, list) else []
+    props, unmapped = regression_properties(rows, source_text)
+    report = build_report(props, unmapped)
+
+    seen = {inv.id for inv in invariants}
+    out = list(invariants)
+    for prop in props:
+        if prop.id in seen or not prop.expression:
+            continue
+        seen.add(prop.id)
+        out.append(Invariant(prop.id, prop.expression, prop.description))
+    return out, report
 
 
 def fold_into_test_results(existing: dict | None, result: dict) -> dict:
