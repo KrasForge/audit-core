@@ -110,7 +110,13 @@ def test_binaries_gotcha_names_the_tool_availability_command() -> None:
 
     text = _flat(_CLAUDE_MD)
     start = text.index("real tool runs need the binaries installed")
-    segment = text[start:text.index("reports what's available", start)]
+    # End the segment where the `audit-core doctor` contrast begins. The gotcha
+    # deliberately names `doctor` in the *next* sentence, to say it is NOT the
+    # availability report, so the segment must stop before it or this guard
+    # flags the very sentence that exists to prevent the confusion. Anchoring on
+    # that contrast is also stabler than the old trailing prose phrase, which
+    # this doc has already reworded once. (#2954)
+    segment = text[start:text.index("`audit-core doctor`", start)]
     named = re.findall(r"`audit-core ([a-z-]+)`", segment)
     assert named, "the binaries gotcha no longer names an `audit-core <cmd>`"
 

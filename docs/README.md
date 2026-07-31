@@ -1,9 +1,9 @@
 # audit-core documentation
 
-`audit-core` is an 11-phase smart-contract security pipeline that wraps 30+ external
-tools and exposes them via a CLI (220 core subcommands), an MCP server (219 tools),
-and a Claude Code integration. The framework is the tooling/data layer; an LLM agent
-is the reasoning layer that sequences the tools and interprets the artifacts — the
+`audit-core` is an 11-phase smart-contract security pipeline. It wraps 30+ external
+tools and exposes them through a CLI (220 core subcommands), an MCP server (219 tools),
+and a Claude Code integration. The framework is the tooling and data layer. An LLM agent
+is the reasoning layer that sequences the tools and interprets the artifacts, and the
 framework itself makes **no** LLM API calls.
 
 ## Start here
@@ -22,7 +22,7 @@ framework itself makes **no** LLM API calls.
 | [MCP reference](mcp-reference.md) | Every `mcp__audit-core__*` tool, grouped by its phase gate, with the gating/terse knobs |
 | [Artifacts](artifacts.md) | The typed JSON artifacts each phase writes under `audit-output/pN_*/`, field by field |
 | [Detectors](detectors.md) | The 67 source-level `*_scan` passes, grouped by bug family, with their emitted shapes and severities |
-| [Bug taxonomy](bug-taxonomy.md) | The bug *classes* audit-core covers, grouped into 21 families (anchored on DASP-10), each mapped to how it's caught across the pipeline — detector → review lane → dynamic/formal → economic |
+| [Bug taxonomy](bug-taxonomy.md) | The bug *classes* audit-core covers, grouped into 21 families (anchored on DASP-10), each mapped to how it is caught across the pipeline — detector → review lane → dynamic/formal → economic |
 | [External tools](external-tools.md) | The 30+ optional binaries the pipeline orchestrates, by phase, and the graceful-degradation contract |
 | [Severity model](severity-model.md) | The impact × likelihood calibration ladder, confidence model, and platform rubrics |
 | [Validation benchmark](validation-benchmark.md) | The 4-target contest validation, why calibration (not detection) is the recall bottleneck, and the regression fixtures |
@@ -44,4 +44,4 @@ framework itself makes **no** LLM API calls.
 - **[Troubleshooting](troubleshooting.md)** — problem → cause → fix for install/import, MCP connection, missing tools, empty artifacts, terse output, and packs, plus an FAQ.
 
 The exhaustive per-phase playbooks an agent follows are consolidated in
-[phases.md](phases.md); the Claude Code commands and subagents point there.
+[phases.md](phases.md). The Claude Code commands and subagents point there.

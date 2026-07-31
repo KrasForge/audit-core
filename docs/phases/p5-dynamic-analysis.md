@@ -10,12 +10,12 @@ being prose and becomes a runnable assertion a fuzzer can try to break.
 ## What it does
 
 Phase 5 exists to close the gap between a *stated* property and a *tested* one. The earlier phases
-produce a list of invariants and untested properties; this phase does three things with them:
+produce a list of invariants and untested properties, and this phase does three things with them:
 
 - **Encodes them as runnable harnesses.** Each invariant becomes a concrete assertion over the
   protocol's real getters, wrapped in a Foundry invariant suite with bounded handlers that drive
   the in-scope entry points. The suite must `forge build` and target the right contracts/selectors —
-  a harness that doesn't compile proves nothing.
+  a harness that does not compile proves nothing.
 - **Drives the fuzzers and provers.** The **baseline property-fuzzing campaign is Foundry's own
   built-in invariant fuzzer** — `forge test` over the generated `invariant_*` suite is stateful
   property fuzzing (the same engine class as Echidna/Medusa) and needs only `forge`, so it runs
@@ -25,7 +25,7 @@ produce a list of invariants and untested properties; this phase does three thin
   hammer the encoded properties looking for a breaking sequence or a proof. Echidna/Medusa/Halmos
   being absent is **not** "no property-fuzzing campaign" — the Foundry baseline still runs.
 - **Measures how much the tests actually exercise.** Coverage and mutation analysis answer the
-  question a green run can't: did the suite *reach* the code, or is "all tests pass" hiding an
+  question a green run cannot: did the suite *reach* the code, or is "all tests pass" hiding an
   unaudited, merely-untested path? A surviving mutant or a coverage hole means "green" ≠
   "unaudited-but-passing."
 
@@ -35,7 +35,7 @@ exercised and which tools were absent.
 
 ## Inputs
 
-Phase 5 is invariant-driven; it consumes the properties and evidence the earlier phases produced:
+Phase 5 is invariant-driven. It consumes the properties and evidence the earlier phases produced:
 
 - **Invariants & untested properties** — `p2_threat_modeling/invariants.json` (stated / inferred /
   broken / untested) plus the `untested-invariants.json` recorded during Phase 4 review. These are
@@ -51,9 +51,9 @@ Phase 5 is invariant-driven; it consumes the properties and evidence the earlier
 
 ## Methodology
 
-The ordered approach, from authoring the suite to measuring what it exercised. The harness engineer
-runs **first** (everything downstream drives its output); the drivers then fan out in parallel and
-each degrades gracefully when its binary is absent. See [external tools](../external-tools.md) for
+The ordered approach runs from authoring the suite to measuring what it exercised. The harness
+engineer runs **first**, because everything downstream drives its output. The drivers then fan out
+in parallel, and each degrades gracefully when its binary is absent. See [external tools](../external-tools.md) for
 the binaries behind each step.
 
 1. **Suite prep & baseline** — `test_prep` detects the framework (forge / hardhat / ape), runs the
@@ -75,7 +75,7 @@ the binaries behind each step.
    (spec-annotation → runtime assertions), and `formal_verify` (runs the available EVM formal tools
    and merges one verdict). A proof *closes* a property; a counterexample *breaks* it.
 6. **Mutation testing** — `mutation_test` seeds faults (via `vertigo` / `vertigo-rs`, `gambit`, or
-   `universalmutator`) and re-runs the suite; a **surviving mutant** is a fault the tests didn't
+   `universalmutator`) and re-runs the suite; a **surviving mutant** is a fault the tests did not
    catch — a direct measure of suite adequacy (`mutationScore`).
 7. **Gas & DoS** — `gas_dos_test` finds unbounded-loop / griefing hotspots, scaling curves, and gas
    regressions against a block gas limit.
@@ -89,7 +89,7 @@ the binaries behind each step.
 
 ## Tools
 
-The p5 MCP tool group (snake_case) mirrors the CLI subcommands (kebab-case); see the
+The p5 MCP tool group (snake_case) mirrors the CLI subcommands (kebab-case). See the
 [MCP reference](../mcp-reference.md) and [CLI reference](../cli-reference.md) for the full surface.
 Every formal/robustness tool no-ops with a `skippedReason` when its binary is absent.
 
@@ -134,7 +134,7 @@ The generated suite (`Handler.sol` + `Invariants.t.sol`) lives under `<repo>/tes
 
 ## Subagent team
 
-Delegate the reading- and build-heavy work to the p5 team so the main thread stays lean; see
+Delegate the reading-heavy and build-heavy work to the p5 team so the main thread stays lean. See
 [subagents](../subagents.md) for each brief and its least-privilege tool scope. The lead runs the
 harness engineer first, then fans the drivers out in parallel.
 
@@ -209,7 +209,7 @@ when you need violation-level detail. Carry confirmed issues into exploit develo
 - **Green ≠ safe.** All-tests-pass with low coverage or surviving mutants means the code is
   *untested*, not *audited*. Report the coverage delta and mutation score, not just the pass/fail.
 - **Needs real binaries.** Fuzzers and provers (Echidna, Medusa, Halmos, Certora, Scribble, the
-  SMTChecker, the mutation engines) each no-op with a `skippedReason` when absent — that's normal,
+  SMTChecker, the mutation engines) each no-op with a `skippedReason` when absent — that is normal,
   but surface it: a "skipped Halmos" is not a "proven property." Run `/doctor` (`tools_report`) first
   to set expectations.
 - **Campaigns are long-running.** Fuzz depth, mutation runs, and fork replays cost wall-clock time;

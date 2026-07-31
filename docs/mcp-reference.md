@@ -176,7 +176,7 @@ and which code to read first. The heaviest phase for orientation tooling.
 | `erc_compliance` | ERC compliance matrix |
 | `fork_delta` | Identify forks of canonical upstreams and diff the delta |
 | `skeleton` | Signature-level source skeleton: every contract/interface/module with bodies elided |
-| `value_flow_completeness` | 1.2.4 — Negative-space value-flow analysis: what should move but can't |
+| `value_flow_completeness` | 1.2.4 — Negative-space value-flow analysis: what should move but cannot |
 
 ### `p2` — Threat modeling (21)
 
@@ -408,5 +408,5 @@ guarantee.
 
 Combined with phase gating and terse returns, the parity means the whole
 pipeline is one deterministic tool surface an agent can sequence at a fraction of
-the naive token cost — narrow to the phase you're in, read the digest, and open
+the naive token cost — narrow to the phase you are in, read the digest, and open
 the `audit://` resource only when a finding needs the full artifact.

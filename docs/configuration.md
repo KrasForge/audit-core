@@ -9,7 +9,7 @@ MCP data sources see [external tools](external-tools.md), and for the full
 treatment of the MCP server's runtime behaviour see [MCP reference](mcp-reference.md).
 
 The framework is offline-first: **nothing here is required**. Missing keys mean
-an external data-source server simply doesn't connect; missing binaries mean a
+an external data-source server simply does not connect; missing binaries mean a
 wrapped tool no-ops. The pipeline runs regardless.
 
 ---
@@ -85,7 +85,7 @@ once). It defines the `audit-core` server plus eight external data-source server
 ```
 
 - **Self-bootstrapping** — the `bash -c` prelude installs the `mcp` dependency
-  (tries an editable install of this repo, then a bare `mcp>=1.0.0`) if it isn't
+  (tries an editable install of this repo, then a bare `mcp>=1.0.0`) if it is not
   importable, so a fresh container connects with no manual `pip install`.
 - Launches `python3 -m audit_core.mcp_server` with `--output-dir audit-output`
   and `PYTHONPATH=src`, terse returns on.
@@ -103,10 +103,10 @@ once). It defines the `audit-core` server plus eight external data-source server
 | `etherscan` | `npx -y mcp-etherscan-server@1.1.2` | `ETHERSCAN_API_KEY` |
 | `github` | `npx -y @modelcontextprotocol/server-github@2025.4.8` | `GITHUB_TOKEN` → `GITHUB_PERSONAL_ACCESS_TOKEN` |
 
-Package versions are pinned so a supply-chain change doesn't land silently on
-`npx -y`. **A server whose key is absent from the environment simply doesn't
+Package versions are pinned so a supply-chain change does not land silently on
+`npx -y`. **A server whose key is absent from the environment simply does not
 connect** — no error, the pipeline continues. `blockscout` is a remote HTTP
-server and must be authorized interactively in the MCP client (it can't complete
+server and must be authorized interactively in the MCP client (it cannot complete
 OAuth non-interactively).
 
 ---
@@ -150,13 +150,13 @@ cd "$CLAUDE_PROJECT_DIR" && { PYTHONPATH=src python3 -c 'import mcp, audit_core'
 ```
 
 This is the belt-and-suspenders companion to the `.mcp.json` server prelude: if
-the import check passes it's a no-op; otherwise it self-bootstraps (editable
+the import check passes it is a no-op; otherwise it self-bootstraps (editable
 install first, then a bare `mcp>=1.0.0`).
 
 ### Pre-approved permission surface
 
 `permissions.allow` pre-authorizes the whole audit tool surface so a multi-phase
-run isn't interrupted by permission prompts (`deny` is empty). Three groups:
+run is not interrupted by permission prompts (`deny` is empty). Three groups:
 
 1. **audit-core MCP tools** — `mcp__audit-core__*` (all 195 pipeline tools).
 2. **External data-source servers** — `mcp__fetch__*`, `mcp__selectors__*`,
@@ -194,7 +194,7 @@ Both are covered in depth in [MCP reference](mcp-reference.md); the switches:
 
 ### Phase gating (keep the surface small)
 
-The server tags every tool by phase. Narrow the visible set to the phase you're
+The server tags every tool by phase. Narrow the visible set to the phase you are
 in — p3 drops the 221-tool surface to 27, and the 67 individual scanners collapse
 into `p3-scan:{core,erc,aa,crypto}` sub-groups you opt into only for targeted re-runs.
 
@@ -261,7 +261,7 @@ pip install -e ".[sim]"   # economic-simulation enrichment
 | `sim` | `nashpy>=0.0.35`, `radcad>=0.8.0` | Import-guarded economic-sim paths (Phase 5D equilibrium solver, Phase 6D radCAD sweeps); kept out of base deps since `nashpy` pulls numpy/scipy |
 
 Without `sim`, the equilibrium solver falls back to its pure-Python path and the
-radCAD runner stays scaffold-only — the run doesn't fail. The installer script
+radCAD runner stays scaffold-only — the run does not fail. The installer script
 (`scripts/install-audit-toolchains.sh`) also un-degrades these; see
 [external tools](external-tools.md).
 

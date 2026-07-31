@@ -116,7 +116,7 @@ Rules of engagement: NDA, disclosure, safe harbor, testing permissions, infra ac
 | Field | Type | Notes |
 |---|---|---|
 | `nda` / `disclosure` / `safeHarbor` | `NdaTerms` / `DisclosureTerms` / `SafeHarborTerms` | Legal terms |
-| `testing` / `infraAccess` | `TestingPermissions` / `InfraAccess` | What's authorised |
+| `testing` / `infraAccess` | `TestingPermissions` / `InfraAccess` | What is authorised |
 | `signedBeforeTechnicalWork` / `roeGate` | `bool` / `str` | Gate before work starts |
 | `blockingGaps` | `list[str]` | Missing sign-offs |
 
@@ -509,7 +509,7 @@ rather than as a standalone file.
 
 ### `surface-sweep.json` — `SurfaceSweep`
 The review-completeness map: every downstream consequence of each attacker-controlled
-or privileged entrypoint, so a single flagship finding doesn't leave the rest of an
+or privileged entrypoint, so a single flagship finding does not leave the rest of an
 entrypoint's reachable effects unreviewed.
 
 | Field | Type | Notes |
@@ -624,7 +624,7 @@ Foundry-style PoC scaffolds with `// TODO` fill-ins + economics templates.
 |---|---|---|
 | `candidates` | `list[ExploitCandidate]` | Scaffolded PoCs |
 | `privilegePreScreen` | `PrivilegePreScreen` | Trusted-admin pre-filter |
-| `coverageLimitations` | `list[str]` | What wasn't attempted |
+| `coverageLimitations` | `list[str]` | What was not attempted |
 
 ### `exploit-validation.json` — `ExploitValidation`
 Red-team checklists, compilation results, incentive screens per PoC.
@@ -731,7 +731,7 @@ Impact × likelihood, chain severity, condition annotation, payout bands.
 ## p8 — Reporting · `p8_reporting/`
 
 Assemble the client-ready report from confirmed, severity-calibrated findings — present,
-don't invent. See [reporting](reporting.md).
+do not invent. See [reporting](reporting.md).
 
 ### `report.json` — `Report`
 The final report: executive summary, per-finding write-ups, traceability. Rendered to

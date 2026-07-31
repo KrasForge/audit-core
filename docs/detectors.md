@@ -1,55 +1,58 @@
 # Detectors
 
 Phase 3 ships **67 source-level detectors**. A detector is a `*_scan.py` module
-that reads the target's source (regex + light structural parsing, **no compiler
-required**) and emits `StaticAnalysisFinding`s that fold into
-`p3_automated_triage/static-analysis.json`. Each is exposed as a CLI subcommand
-(`audit-core <name>-scan <repo>`), an MCP tool (`mcp__audit-core__<name>_scan`),
-and — for the curated set — as one pass inside `scan_all`. Every finding carries
-a `detector` (the *shape*), a `severity`, a `confidence`, a DASP / bug-class tag,
-and a file+line anchor.
+that reads the target's source with regex and light structural parsing, needs
+**no compiler**, and emits `StaticAnalysisFinding`s that fold into
+`p3_automated_triage/static-analysis.json`. Each one is exposed as a CLI
+subcommand (`audit-core <name>-scan <repo>`), as an MCP tool
+(`mcp__audit-core__<name>_scan`), and — for the curated set — as one pass inside
+`scan_all`. Every finding carries a `detector`, which is the *shape*, plus a
+`severity`, a `confidence`, a DASP or bug-class tag, and a file and line anchor.
 
-> This page is the **automated half** of the coverage — the concrete detector
-> shapes. For the conceptual map of every bug *class* audit-core covers (across
-> automated triage, manual review lanes, dynamic/formal, and economic modelling),
-> and how each maps to DASP-10, see the **[bug taxonomy](bug-taxonomy.md)**.
+> This page is the **automated half** of the coverage: the concrete detector
+> shapes. For the conceptual map of every bug *class* audit-core covers — across
+> automated triage, the manual review lanes, dynamic and formal analysis, and
+> economic modelling — and how each maps to DASP-10, see the
+> **[bug taxonomy](bug-taxonomy.md)**.
 
 **Discipline.**
-- **Offline-first** — no paid APIs, no network, no new hard dependencies; a
+- **Offline-first.** No paid APIs, no network and no new hard dependencies, so a
   detector runs on a bare checkout.
-- **Zero-false-positive** — each pass is *sink-anchored* and, where relevant,
+- **Zero-false-positive.** Each pass is *sink-anchored* and, where relevant,
   *fingerprint-gated*, so the deliberately **safe** shape stays quiet. Every
-  detector ships golden good/bad fixtures (`tests/test_evm_precision.py`) that pin
-  both the intended true positive **and** the intended non-flag.
-- **Graceful** — a pass that never sees its surface simply emits nothing.
+  detector ships golden good and bad fixtures (`tests/test_evm_precision.py`) that
+  pin both the intended true positive **and** the intended non-flag.
+- **Graceful.** A pass that never sees its surface simply emits nothing.
 
 **`scan_all`** runs the **59 curated** vulnerability modules together as a single
-zero-false-positive sweep. (`token_signature_scan` is one module that exposes two
-of those passes — `token-scan` and `signature-scan` — so the curated registry
-counts **60 passes** over 59 modules.) The remaining **6 of the 66** stay
-**standalone / opt-in** so the aggregate stays high-signal:
+zero-false-positive sweep. `token_signature_scan` is one module that exposes two
+of those passes, `token-scan` and `signature-scan`, so the curated registry counts
+**60 passes** over 59 modules. The remaining **6 of the 66** stay **standalone and
+opt-in**, which keeps the aggregate high-signal:
 
-- **`vyper-scan`** — `.vy` only (the Solidity source-gatherer skips Vyper), so it
-  gathers its own files and is *not* part of the Solidity `scan_all` aggregate;
+- **`vyper-scan`** — `.vy` only, because the Solidity source-gatherer skips Vyper.
+  It gathers its own files and is *not* part of the Solidity `scan_all` aggregate.
 - **`code-hygiene-scan`** — deliberately all-**LOW** class-34 hygiene, kept out of
-  the critical/high lanes;
-- **`process-defect-scan`** — certification / informational class-36
-  documentation-layer defects;
-- **`pause-coverage-scan`** — a pause-guard *omission*, which needs the protocol's
-  own pause policy to judge, so it is an advisory pass rather than an aggregate one;
+  the critical and high lanes.
+- **`process-defect-scan`** — certification and informational class-36
+  documentation-layer defects.
+- **`pause-coverage-scan`** — a pause-guard *omission*. Judging it needs the
+  protocol's own pause policy, so it is an advisory pass rather than an aggregate
+  one.
 - **`spec-conformance-scan`** — advisory NatSpec-vs-code review seeds for intent
-  divergence, explicitly not folded into the aggregate;
-- **`taint-scan`** — needs Slither's data-dependency IR (an external binary), so it
-  writes its own `taint.json` and degrades with a `skippedReason` when absent.
+  divergence, explicitly not folded into the aggregate.
+- **`taint-scan`** — needs Slither's data-dependency IR, which is an external
+  binary, so it writes its own `taint.json` and degrades with a `skippedReason`
+  when that binary is absent.
 
 Under MCP phase gating (`set_phase("p3")`) the curated scanners bucket into
-`p3-scan:{core, erc, aa, crypto}` sub-groups you opt into for targeted re-runs;
-`scan_all` stays visible.
+`p3-scan:{core, erc, aa, crypto}` sub-groups that you opt into for targeted
+re-runs. `scan_all` stays visible.
 
-> **Notation.** Each shape is written `shape-name` **(S/C)** — first letter
-> severity, second confidence. Severity: **H**igh · **M**edium · **L**ow ·
-> **I**nfo. Confidence: **H**igh · **M**edium · **L**ow. These values are
-> reproduced from the detector registry and are ground truth.
+> **Notation.** Each shape is written `shape-name` **(S/C)**, where the first
+> letter is severity and the second is confidence. Severity is **H**igh,
+> **M**edium, **L**ow or **I**nfo. Confidence is **H**igh, **M**edium or **L**ow.
+> These values are reproduced from the detector registry and are ground truth.
 
 ---
 
@@ -70,7 +73,7 @@ assertion read before it settles. A correctly guarded push feed or a TWAP read i
 not flagged.
 
 **`oracle_guard_scan`** — tag `oracle-validation`. The two answer-validations
-`oracle_scan` doesn't cover.
+`oracle_scan` does not cover.
 `unchecked-chainlink-bounds` (M/M) · `missing-sequencer-uptime` (L/L).
 Flags a Chainlink read whose `minAnswer`/`maxAnswer` circuit-breaker bound is
 never checked (a pinned-to-bound price is wrong but not stale), and an L2 read
@@ -149,7 +152,7 @@ deliberately not flagged.
 **`hook_scan`** — tag `univ4-hook`. Uniswap V4 / singleton-AMM hook safety.
 `callback-auth` (H/M) · `unsettled-delta` (H/L) · `permission-mismatch` (M/M) ·
 `hook-reentrancy` (H/L) · `return-delta-unchecked` (M/L).
-Flags an `unlockCallback`/`lockAcquired` that doesn't check the caller is the
+Flags an `unlockCallback`/`lockAcquired` that does not check the caller is the
 `PoolManager`; a flash-accounting callback that opens deltas (`swap`/`modifyLiquidity`)
 but never `settle`/`take`/`sync`/`clear`s them; a declared hook permission with no
 matching hook function; a hook that re-enters the manager from a callback; and an
@@ -240,7 +243,7 @@ rate limit (unbacked supply from one compromised bridge) and a
 `erc3009-missing-validity-window` (M/M).
 Flags an integrator that submits a user's `transferWithAuthorization` (front-runnable
 nonce-consumption griefing — `receiveWithAuthorization` closes it), an implementation
-that doesn't mark the authorization nonce used (replayable), and one that ignores the
+that does not mark the authorization nonce used (replayable), and one that ignores the
 `validAfter`/`validBefore` window.
 
 ## Vaults
@@ -357,8 +360,8 @@ with the account.
 counterparty is an EOA.
 `unsafe-erc721-transfer` (M/M) · `missing-erc1271-support` (L/L).
 Flags an NFT moved with `transferFrom` instead of `safeTransferFrom` (locked in a
-contract that can't receive it) and signature auth via `ecrecover` only, with no
-EIP-1271 `isValidSignature` path (a Safe / AA wallet can't authorize).
+contract that cannot receive it) and signature auth via `ecrecover` only, with no
+EIP-1271 `isValidSignature` path (a Safe / AA wallet cannot authorize).
 
 **`account_sig_scan`** — tag `smart-account-sig`. ERC-6492 / ERC-7739.
 `sig-7739-cross-account-replay` (M/L) · `sig-6492-counterfactual-unsupported` (L/L).
@@ -424,7 +427,7 @@ message authentication (11.13–11.15, 11.22–11.23).
 `layerzero-unverified-peer` (H/M) · `ccip-unverified-source` (H/M) ·
 `wormhole-unverified-emitter` (H/M) · `wormhole-vaa-replay` (H/M) ·
 `hyperlane-unverified-origin` (H/M).
-Flags a receive handler that doesn't verify the message came from a trusted
+Flags a receive handler that does not verify the message came from a trusted
 remote/peer (any chain forges a message) and a blocking receive with no failure
 isolation (one revert bricks the channel); plus the four dominant stacks — LayerZero
 v2 peer binding, Chainlink CCIP source/sender allowlisting, Wormhole VAA emitter +
@@ -506,7 +509,7 @@ Fires only when a Fiat-Shamir proving system (PLONK/Halo2/Nova/Bulletproofs) *an
 challenge/transcript concept are present (Groth16 has no Fiat-Shamir and produces
 nothing). When the transcript is statically reconstructable, flags any public input or
 prover commitment/round message not absorbed before its challenge is squeezed; when it
-can't be reconstructed (opaque transcript object/library), emits a lower-confidence
+cannot be reconstructed (opaque transcript object/library), emits a lower-confidence
 `review-checklist` (absorbed-vs-expected) rather than a silent pass.
 
 ## Governance
@@ -547,7 +550,7 @@ checked); `address(this)` / `immutable` / `new`-constructed targets and
 `eip712-cached-domain-not-rebuilt` (M/M).
 Flags hashing several dynamic values with `abi.encodePacked` (ambiguous packing →
 collisions that defeat signature/Merkle checks); a code-size EOA gate (bypassable from
-a constructor); a `TYPEHASH` whose fields don't match the struct/`abi.encode` data; a
+a constructor); a `TYPEHASH` whose fields do not match the struct/`abi.encode` data; a
 dynamic/array/nested-struct member encoded raw instead of `keccak256`-hashed; and a
 cached `DOMAIN_SEPARATOR` never rebuilt on a `block.chainid` change. The EIP-712 shapes
 map to the `signature-replay` class.
@@ -609,7 +612,7 @@ assuming a fixed block interval.
 to `randomness_scan`, no overlap).
 `unauthenticated-vrf-callback` (H/H) · `unchecked-vrf-request-id` (M/L).
 Flags a hand-rolled `fulfillRandomWords`/`rawFulfillRandomWords`/`fulfillRandomness`
-that is `external`/`public`, doesn't inherit `VRFConsumerBaseV2`/`…V2Plus`, and carries
+that is `external`/`public`, does not inherit `VRFConsumerBaseV2`/`…V2Plus`, and carries
 no `msg.sender == vrfCoordinator` check (anyone supplies attacker-chosen "random" words);
 and a callback that discards its `requestId` (unnamed/unreferenced), so a duplicate/stale
 fulfillment is applied blindly. A correct base-class or coordinator-guarded callback is

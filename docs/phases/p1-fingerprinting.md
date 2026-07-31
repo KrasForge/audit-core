@@ -6,8 +6,8 @@ flow, dependencies, architecture, lineage — and emit the signature-level sourc
 
 **Position:** [p0](p0-scoping.md) → **p1 Fingerprinting** → [p2](p2-threat-modeling.md)
 
-This is the deep-dive companion to the [`## p1` section of the playbook](../phases.md); it
-expands the tool surface, methodology, artifacts, and subagent team. p1 is the **heaviest
+This is the deep-dive companion to the [`## p1` section of the playbook](../phases.md). It
+expands the tool surface, the methodology, the artifacts and the subagent team. p1 is the **heaviest
 phase for orientation tooling** — 30 MCP tools — because everything downstream (the threat
 model, the review lanes, the exploit work) is only as good as the map produced here.
 
@@ -45,8 +45,8 @@ See [artifacts](../artifacts.md) for every field these consume.
 
 ## Methodology
 
-The engine is deterministic scanners; **you are the reasoning layer** that routes them by
-what the code is and synthesizes the artifacts. `/fingerprint` opens with `set_phase("p1")`
+The engine is a set of deterministic scanners. **You are the reasoning layer** that routes
+them by what the code is, and that synthesizes the artifacts. `/fingerprint` opens with `set_phase("p1")`
 and follows this order.
 
 ### 1. Environment + skeleton (do these first)
@@ -120,8 +120,8 @@ pinned by the descriptor's `version`. This is the only p1 stage that touches the
 | `AUDIT_CORE_OFFLINE=1` | Disable fetching. A base with no vendored snapshot then reports `snapshotAvailable: false` and contributes no hunks, exactly as before. |
 | `AUDIT_CORE_FORKBASE_CACHE` | Override the cache directory (default `$XDG_CACHE_HOME/audit-core/forkbases`). |
 
-Fetching degrades gracefully — no network, no `git`, an unreachable host or a bad ref all
-leave the identification intact and the diff empty; the phase never fails on it. The
+Fetching degrades gracefully. No network, no `git`, an unreachable host or a bad ref all
+leave the identification intact and the diff empty, and the phase never fails on it. The
 artefact's `upstreams` block records the **resolved commit** for every base actually
 fetched, so a live resolution still yields a reproducible run.
 
@@ -140,7 +140,7 @@ the registry, coverage picks the generation a fork actually derives from.
 
 ## Tools
 
-The p1 gate exposes **31 MCP tools**. Names are the MCP handles; each has a
+The p1 gate exposes **31 MCP tools**. The names below are the MCP handles, and each has a
 dash-cased CLI twin (`value_flow_scan` ⇄ `audit-core value-flow-scan`, alias `vf`).
 p1 is a large group but not the largest — `p3-scan:core` alone has 36 tools and the
 p3 family totals 80, which is why p3 is described everywhere else as the one fat
@@ -157,10 +157,10 @@ the `*_scan` detector internals in [detectors](../detectors.md).
 | Lineage | `fork_delta`, `zk_provenance` |
 | Negative space | `value_flow_completeness` — sinks with no drain, locks never cleared |
 
-**Terse returns are on** (`AUDIT_CORE_MCP_TERSE=1`): each tool writes its artifact and
-returns a digest + `audit://<name>` resource URI — read the full JSON only when you need
-detail. Every tool degrades gracefully with a `skippedReason` when a binary (sol2uml,
-Heimdall, forge, …) is absent; note the skip and keep going.
+**Terse returns are on** (`AUDIT_CORE_MCP_TERSE=1`), so each tool writes its artifact and
+returns a digest plus an `audit://<name>` resource URI. Read the full JSON only when you
+need detail. Every tool degrades gracefully with a `skippedReason` when a binary such as
+sol2uml, Heimdall or forge is absent. Note the skip and keep going.
 
 ## Outputs
 
@@ -237,7 +237,7 @@ is keyed to skeleton loci with a value-at-risk × complexity rationale.
 
 - **Read `skeleton.md` first.** It lists every signature with bodies elided; open a full
   body only where the map points you. Skipping it wastes code-reading tokens.
-- **Route detectors by category — don't run everything blindly.** `surface_scan` decides
+- **Route detectors by category — do not run everything blindly.** `surface_scan` decides
   which of the value-flow / access / upgrade / lineage lanes to run.
 - **Fork status changes the whole plan.** If `surface_scan`/`similarity_fingerprint` smell
   a fork, run `fork_delta` and hand p4 the diff `reviewOrder` — the bug usually lives in
@@ -245,7 +245,7 @@ is keyed to skeleton loci with a value-at-risk × complexity rationale.
 - **Separate trusted-by-design from trust bug.** Record admin power as a trust *assumption*
   (p7 disputes bounty claims against it later), not as a finding.
 - **Coverage tools degrade quietly.** A missing `forge`/`slither`/sol2uml just yields a
-  `skippedReason`; surface the skip so a thin `graph-analysis.json` isn't mistaken for a
+  `skippedReason`; surface the skip so a thin `graph-analysis.json` is not mistaken for a
   clean bill.
 - **Pack targets.** For non-EVM code, `skeleton` still works (brace-based packs), but route
   the full fingerprint through the ecosystem pack — see [`/pack-audit`](../phases.md).

@@ -81,7 +81,7 @@ The rendered report follows this order:
 
 Each finding carries: title, **severity + confidence**, affected `file:line`, a
 **narrative description**, **impact**, **root cause**, **attack scenario**,
-**proof of concept** (or "no PoC — \<what's missing\>"), **concrete
+**proof of concept** (or "no PoC — \<what is missing\>"), **concrete
 remediation**, CWE/SWC tags, its cross-tier **corroboration** (`mergedFrom`, when
 two tiers reported the same locus) and its **disclosure track** (when 8.6 matched
 an embargo to it). All of them render in both `report.md` and `report.html`
@@ -104,16 +104,16 @@ present (8B.1).
 - Every claim traces to an artifact or cited code — no unsupported assertions. If
   a finding lacks a PoC, say so plainly rather than overstating it.
 - Write remediations as specific, actionable changes, not "consider reviewing" —
-  and don't blindly recommend "add nonReentrant" without saying why (8B.3 flags
+  and do not blindly recommend "add nonReentrant" without saying why (8B.3 flags
   it).
 - Be honest about coverage: name the phases/tools that were skipped and what that
   leaves unexamined.
 
 ## Rendering
 
-`render.py` renders each JSON artifact to Markdown via `render(artifact_name,
-data)`; every output is passed through the **redaction guard** before it is
-returned. `report_write` produces `report.json` and its rendered Markdown.
+`render.py` renders each JSON artifact to Markdown through `render(artifact_name,
+data)`, and it passes every output through the **redaction guard** before returning
+it. `report_write` produces `report.json` and its rendered Markdown.
 
 HTML is a separate, self-contained path (`render_html(artifact_name, data, *,
 theme, view)`) — currently `report.json` is the one artifact with an HTML
@@ -126,9 +126,10 @@ themed, offline HTML report next to `report.json`:
 | `--view` | `full` \| `exec` \| `submission` \| `all` | Audience-tailored view(s) |
 | `--theme` | path to `theme.json` | Branded output (`clientName` / `auditorName` / `primaryColor` / `accentTextColor` / `logo`) |
 
-The three views: **full** (complete technical deliverable), **exec** (condensed —
-impact + recommendation only, no PoC/affected-code/traceability), and
-**submission** (per-platform body, findings sequenced by `submissionOrder`).
+There are three views. **full** is the complete technical deliverable. **exec** is
+condensed to impact and recommendation only, with no PoC, affected code or
+traceability. **submission** is the per-platform body, with findings sequenced by
+`submissionOrder`.
 Severity distribution renders as coloured pills; each finding is a card
 border-coloured by tier (critical `#8b0000` down to informational `#616a6b`). The
 document embeds a print stylesheet, so any browser's "Print → Save as PDF"
@@ -139,8 +140,8 @@ document stays fully offline.
 ## SARIF export for CI
 
 `export_sarif` (CLI `audit-core sarif <output-dir>`) maps findings to **SARIF
-2.1.0** (`findings.sarif`) for GitHub code scanning, VS Code, and CI annotations.
-Source of truth is `static-analysis.json` (findings carry `file:line`);
+2.1.0** (`findings.sarif`) for GitHub code scanning, VS Code and CI annotations.
+The source of truth is `static-analysis.json`, whose findings carry `file:line`.
 `triaged-findings.json` is a location-less fallback used only when the former has
 none (avoids double-counting).
 
@@ -152,9 +153,9 @@ none (avoids double-counting).
 | `driver.name` | `audit-core` |
 
 **Baseline fingerprints.** `result_fingerprint` hashes the identity-bearing parts
-of a result — `ruleId` + physical location (URI + region) + message — with
-SHA-256, independent of `ruleIndex` and presentation, so the same finding
-fingerprints identically across runs. `sarif_baseline_diff` partitions
+of a result — the `ruleId`, the physical location as URI plus region, and the
+message — with SHA-256, independent of `ruleIndex` and presentation, so the same
+finding fingerprints identically across runs. `sarif_baseline_diff` partitions
 current-vs-baseline into `new` / `fixed` / `unchanged`; `write_sarif(dir,
 baseline=…)` (CLI `--baseline OLD.SARIF`) filters the emitted doc to results new
 relative to the baseline and stamps each with `baselineState: "new"`, so a
@@ -223,7 +224,7 @@ and short hex literals. These are not secrets and must survive into the report.
 
 The mask token is the stable, greppable `[REDACTED]`. Redaction is the *machine*
 backstop — the `disclosure-redaction-reviewer` (below) still hand-scans PoCs,
-appendices, and tool logs for anything the shapes wouldn't catch, and **never**
+appendices, and tool logs for anything the shapes would not catch, and **never**
 paste a secret into chat or a report.
 
 ## Subagents

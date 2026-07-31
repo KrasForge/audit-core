@@ -24,7 +24,7 @@ as skeptical of a fix as you were of the original.
 4. **Close each finding** — assign a per-finding status, register what is knowingly left open,
    and sign off with the verified commit range and a fix-review letter.
 
-The framework runs the diff/rescan tooling; **you** decide whether a fix truly closes a
+The framework runs the diff and rescan tooling. **You** decide whether a fix truly closes a
 finding. A green regression suite and a dead PoC are inputs to that judgment, not the
 judgment itself.
 
@@ -111,8 +111,9 @@ clobbered).
 
 ## Tools
 
-`set_phase("p9")` narrows the surface to the five p9 tools. Full schemas:
-[MCP reference › p9](../mcp-reference.md); CLI names/aliases: [CLI reference › p9](../cli-reference.md).
+`set_phase("p9")` narrows the surface to the five p9 tools. Full schemas are in the
+[MCP reference › p9](../mcp-reference.md), and the CLI names and aliases in the
+[CLI reference › p9](../cli-reference.md).
 
 | Tool | CLI (alias) | Tier | What it does |
 |---|---|---|---|
@@ -200,10 +201,10 @@ nested shape. The file is read from
 `audit-output/p9_remediation/status-overrides.json` by default, so the flag is
 only needed to point elsewhere.
 
-Terse returns are on by default: each tool writes its artifact and returns a compact digest
-(counts + an `audit://<name>` resource URI); read the full `remediation.json` via that
-resource only when you need per-finding detail. If the target is deploying, hand off to
-[`/monitor`](p10-monitoring.md).
+Terse returns are on by default, so each tool writes its artifact and returns a compact
+digest: counts plus an `audit://<name>` resource URI. Read the full `remediation.json`
+through that resource only when you need per-finding detail. If the target is deploying,
+hand off to [`/monitor`](p10-monitoring.md).
 
 ---
 
@@ -242,7 +243,7 @@ A **per-finding verdict grounded in the fix diff**, where:
   `remediation.json`), not that every fix passed.
 - **The status set is closed.** Finalized outcomes are **exactly**
   `fixed / partial / mitigated / acknowledged / disputed`; `partial` is the one that covers an
-  incomplete fix. Don't invent a sixth spelling.
+  incomplete fix. Do not invent a sixth spelling.
 
 ---
 

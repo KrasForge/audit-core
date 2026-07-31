@@ -10,8 +10,8 @@ review lanes** that drive Phase 4. This is the phase that turns "what the system
 
 ## What it does
 
-Phase 2 is the audit's reasoning pivot. Phase 1 answered *what exists, who can act, where
-value moves*; Phase 2 answers *where the assumptions are, which properties must hold, and
+Phase 2 is the audit's reasoning pivot. Phase 1 answered *what exists, who can act and where
+value moves*. Phase 2 answers *where the assumptions are, which properties must hold, and
 which scenarios most plausibly yield a critical*. It produces four durable outputs:
 
 - **Trust boundaries** — every seam where control or data crosses from less-trusted to
@@ -86,7 +86,7 @@ trees miss — `collusion`, `sybil`, `principal-agent` — and ranks the candida
 (control-plane, value-flow, oracle, upgradeability, composability, cross-chain,
 MEV/ordering, business-logic) and orders them by risk. This ordered plan **is** what
 `/review` executes — it is the load-bearing output of the phase. `checklist` localises a
-protocol-specific historical-findings checklist to the code so known bug classes aren't
+protocol-specific historical-findings checklist to the code so known bug classes are not
 missed. `threat_outputs` consolidates everything into the final `threat-model.json`.
 
 **Conditional lanes.** If the fingerprint shows bridge / messaging / cross-chain, add
@@ -118,7 +118,7 @@ the [CLI reference](../cli-reference.md) p2 section for aliases and flags). Most
 | **Conditional — state machines** | `state_machine_analysis`, then `scenario_harness_generator` for test scenarios |
 
 Under [phase gating](../phases.md), `set_phase("p2")` narrows the visible surface to this
-set. The load-bearing tools are the eleven named individually; the conditional lanes run
+set. The load-bearing tools are the eleven named individually, and the conditional lanes run
 only when the fingerprint warrants them. The count and the table are the *whole* gate —
 they previously stated 17 and omitted `attack_scenarios`, `expected_policies`,
 `message_catalog` and `cross_instance_invariants`, so a reader treating the table as
@@ -142,9 +142,9 @@ full field-level schema of every file.
 | **Conditional lanes** | `CrossChainCodeScanReport`, `MessageLifecycleReport`, `VmSemanticDiffReport`, `ConfigInteractionReport`, `OAppIntegrationReport`, `AssumptionLivenessReport`, `MessageCatalog`, `CrossInstanceInvariants`, `StateMachineReport`, `ScenarioHarnessReport` | Cross-chain / state-machine outputs — schema per file in [artifacts](../artifacts.md) |
 
 **Downstream consumers.** Phase 3 cross-references its static-analyzer survivors against
-`threat-model.json`; Phase 4 executes `reviewQueue` and diffs the code against
-`expected-policies.json`; Phase 5 makes the invariants Phase 4 recorded as untested
-executable; Phase 7 uses the recorded trusted-admin assumptions to dispute bounty claims.
+`threat-model.json`. Phase 4 executes `reviewQueue` and diffs the code against
+`expected-policies.json`. Phase 5 makes executable the invariants Phase 4 recorded as
+untested. Phase 7 uses the recorded trusted-admin assumptions to dispute bounty claims.
 See [the playbook](../phases.md).
 
 ## Subagent team

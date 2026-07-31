@@ -2,42 +2,43 @@
 
 The exhaustive catalog of the 40 subagents in `.claude/agents/` and the 18 slash
 commands in `.claude/commands/`. This is the companion reference to the
-per-phase overview in [Claude Code](claude-code.md#subagents-40--a-specialist-team-per-phase);
-read that first for the shape, then use this file for the full roster, roles, and
-tool scoping. For what each phase *does* see [phases](phases.md); for the tools
-the agents call see the [tool surface](tool-surface.md).
+per-phase overview in [Claude Code](claude-code.md#subagents-40--a-specialist-team-per-phase).
+Read that first for the shape, then use this file for the full roster, the roles
+and the tool scoping. For what each phase *does*, see [phases](phases.md). For
+the tools the agents call, see the [tool surface](tool-surface.md).
 
 ## The lead → specialist model
 
-`audit-core`'s reasoning layer is not the framework — it is these agents. Each of
+`audit-core`'s reasoning layer is not the framework. It is these agents. Each of
 the 11 pipeline phases (**p0…p10**) has a **lead** subagent that:
 
-1. is invoked by the phase's slash command (which first calls `set_phase("pN")`
-   to narrow the visible tool surface to that phase),
-2. **fans out** to its **domain specialists** — in parallel where their work is
-   independent — each running in its own isolated context, and
+1. is invoked by the phase's slash command, which first calls `set_phase("pN")`
+   to narrow the visible tool surface to that phase,
+2. **fans out** to its **domain specialists**, in parallel where their work is
+   independent, each running in its own isolated context, and
 3. **synthesizes** their concise returns into the phase artifact under
    `audit-output/pN_*/`.
 
-Only the **leads** hold the subagent-spawn tool (`Agent`); that is what lets them
-fan out. **Specialists are least-privilege**: their phase's `audit-core` tools
-plus read/search (`Read`/`Grep`/`Glob`, sometimes `Bash`), and nothing else — no
-external MCP servers, no on-chain or GitHub write, and no `Edit`/`Write` unless
-the agent authors code (the p5/p6 harness/PoC builders). You can invoke any
-specialist directly, not only through its lead.
+Only the **leads** hold the subagent-spawn tool (`Agent`), and that is what lets
+them fan out. **Specialists are least-privilege.** Each gets its phase's
+`audit-core` tools plus read and search (`Read`/`Grep`/`Glob`, and sometimes
+`Bash`), and nothing else: no external MCP servers, no on-chain or GitHub write,
+and no `Edit`/`Write` unless the agent authors code, as the p5 and p6 harness and
+PoC builders do. You can invoke any specialist directly, not only through its
+lead.
 
-**Reading the tables.** Every agent has `Read`/`Grep`/`Glob` (read + search);
-the *Key tools* column lists what each adds on top — `Agent` = fans out to
-specialists, `mcp__audit-core` = the phase's full tool surface after
-`set_phase`, and named `mcp__audit-core__*` tools where a specialist is scoped to
-a specific few. `Bash` is called out where present. **Leads** are marked ★.
+**Reading the tables.** Every agent has `Read`/`Grep`/`Glob` for read and search.
+The *Key tools* column lists what each adds on top: `Agent` means it fans out to
+specialists, `mcp__audit-core` means the phase's full tool surface after
+`set_phase`, and a named `mcp__audit-core__*` tool means the specialist is scoped
+to a specific few. `Bash` is called out where present, and **leads** are marked ★.
 
 ---
 
 ## p0 — Scoping
 
-Establish engagement ground truth (in/out-of-scope surface, upgrade/trust model,
-provenance) before any analysis. Command: `/scope`.
+Establish engagement ground truth — the in-scope and out-of-scope surface, the
+upgrade and trust model, and provenance — before any analysis. Command: `/scope`.
 
 | Agent | Role | Key tools |
 |---|---|---|
@@ -46,8 +47,8 @@ provenance) before any analysis. Command: `/scope`.
 
 ## p1 — Fingerprinting
 
-Synthesize recon into a risk-oriented system map (framework, ERCs, actors, value
-flow, dependencies, source skeleton). Command: `/fingerprint`.
+Synthesize the recon into a risk-oriented system map covering framework, ERCs,
+actors, value flow, dependencies and the source skeleton. Command: `/fingerprint`.
 
 | Agent | Role | Key tools |
 |---|---|---|
@@ -168,21 +169,21 @@ Post-deployment monitor set, IR runbook, continuous re-audit triggers. Command:
 
 ## Cross-cutting
 
-None — all 40 subagents map to a phase (p0–p10). The cross-cutting *slash
+None. All 40 subagents map to a phase (p0–p10). The cross-cutting *slash
 commands* below call `audit-core` tools directly rather than a dedicated
-specialist, except `/pack-audit`, which reuses the p7–p10 leads (`severity-analyst`,
-`report-writer`) after bridging a non-EVM pack's findings.
+specialist. The exception is `/pack-audit`, which reuses the p7–p10 leads
+`severity-analyst` and `report-writer` after bridging a non-EVM pack's findings.
 
 ---
 
 ## Slash commands (18)
 
-Twelve **per-phase** commands (one per phase, plus the `/audit` orchestrator) and
-six **cross-cutting** commands. Each per-phase command opens with `set_phase("pN")`
-to narrow the tool surface, then delegates to that phase's lead subagent; `/audit`
-orchestrates the whole p0→p10 sequence, delegating to each lead in turn and making
-adaptive decisions between phases. See [phases](phases.md) for the per-phase
-playbooks.
+Twelve **per-phase** commands — one per phase, plus the `/audit` orchestrator —
+and six **cross-cutting** commands. Each per-phase command opens with
+`set_phase("pN")` to narrow the tool surface, then delegates to that phase's lead
+subagent. `/audit` orchestrates the whole p0→p10 sequence, delegating to each lead
+in turn and making adaptive decisions between phases. See [phases](phases.md) for
+the per-phase playbooks.
 
 ### Per-phase (12)
 
@@ -218,11 +219,11 @@ playbooks.
 
 - **Least-privilege is capability-scoping, not a token optimization.** MCP tool
   schemas load on demand, so an unused tool was never in a subagent's prompt
-  prefix. Restricting `tools:` bounds what an agent *can do* (safety, focus) — it
-  does not change context cost. The token lever is fanning out the reading-heavy
-  work into isolated contexts that return a concise synthesis.
-- **Effort tiers.** Procedural specialists run at `effort: medium`; the p4
-  bug-hunting review lanes keep full reasoning — don't downgrade those.
-- **Nested fan-out** (a lead spawning specialists) requires the `Agent` tool,
-  held only by leads. The per-phase `set_phase("pN")` gate keeps each lead's and
-  specialist's `mcp__audit-core` surface scoped to the phase in play.
+  prefix. Restricting `tools:` bounds what an agent *can do*, which buys safety
+  and focus, but it does not change context cost. The token lever is fanning out
+  the reading-heavy work into isolated contexts that return a concise synthesis.
+- **Effort tiers.** Procedural specialists run at `effort: medium`. The p4
+  bug-hunting review lanes keep full reasoning, so do not downgrade those.
+- **Nested fan-out**, where a lead spawns specialists, requires the `Agent` tool,
+  which only leads hold. The per-phase `set_phase("pN")` gate keeps each lead's
+  and specialist's `mcp__audit-core` surface scoped to the phase in play.

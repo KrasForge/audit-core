@@ -28,7 +28,7 @@ commands (`init`, `doctor`, `tools`, `validate`, `sarif`, `manifest`,
 `detector-benchmark`) take an output directory instead of a target.
 
 Most commands carry a short alias (`vf` = `value-flow-scan`, `tb` =
-`trust-boundaries`). Aliases point at the same subparser, so they don't inflate
+`trust-boundaries`). Aliases point at the same subparser, so they do not inflate
 the count; both forms work identically.
 
 ## Global conventions
@@ -440,7 +440,7 @@ reconciled against the live registry; never infer a sub-group from this section.
 
 The **153 non-EVM commands** belong to 11 self-contained packs, each registering
 `<pack>-<verb>` subcommands (CLI-only — their bridge into the shared pipeline is
-the MCP `pack_bridge`). Route to a pack when the target isn't Solidity; see
+the MCP `pack_bridge`). Route to a pack when the target is not Solidity; see
 [ecosystem packs](ecosystem-packs.md).
 
 | Pack | Prefix | Target |

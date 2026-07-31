@@ -22,7 +22,7 @@ tools and interprets the artifacts. audit-core exposes the whole pipeline three 
 
 Every external tool is **optional**: a subcommand no-ops with a `skippedReason` when its
 binary is absent, so the pipeline runs on a bare machine and gets richer as you install
-tools. Run `audit-core doctor` to see what's available.
+tools. Run `audit-core doctor` to see what is available.
 
 ## Highlights
 

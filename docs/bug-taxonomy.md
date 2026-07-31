@@ -70,9 +70,9 @@ callback.
 | Missing / incorrect auth | A privileged action lacks (or mis-checks) its guard | `access_scan` · access-control lane |
 | Unprotected initializer | `initialize()` callable by anyone | `access_scan`, `proxy_scan` · access-control lane |
 | `tx.origin` authentication | Auth on `tx.origin` is phishable | `access_scan` |
-| Privilege escalation / role confusion | A role reaches a capability it shouldn't | p1 `control_plane_scan` · access-control lane |
+| Privilege escalation / role confusion | A role reaches a capability it should not | p1 `control_plane_scan` · access-control lane |
 | Unprotected `selfdestruct` / `delegatecall` | Anyone can destroy or hijack the contract | `selfdestruct_scan`, `proxy_scan` |
-| Unauthenticated flash-loan / pool callback | Callback doesn't verify the lender/pool caller | `callback_auth_scan` |
+| Unauthenticated flash-loan / pool callback | Callback does not verify the lender/pool caller | `callback_auth_scan` |
 
 ## 3. Arithmetic & precision
 
@@ -258,7 +258,7 @@ they are found by hand and proven by fuzzing.
 |---|---|---|
 | Spec-vs-implementation gap | Code diverges from intended behaviour | business-logic lane, p4 `business_logic_review` |
 | State-machine error | Illegal transition / stuck state | p2 `state_machine_analysis`, p4 `lifecycle_review` |
-| Broken protocol invariant | An always-true property that isn't | p2 `spec_reconstruction` (invariants) · p5 invariant fuzz / formal |
+| Broken protocol invariant | An always-true property that is not | p2 `spec_reconstruction` (invariants) · p5 invariant fuzz / formal |
 | Composition / integration bug | Two correct pieces unsafe together | p4 `async_composition`, p1 `composability_scan` |
 
 ## 20. Supply chain, provenance & compiler
@@ -269,7 +269,7 @@ they are found by hand and proven by fuzzing.
 |---|---|---|
 | Floating / outdated pragma | Unpinned or known-buggy solc | `pragma_scan` · p0 `sbom` |
 | Dependency CVE / unpinned dep | Vulnerable or unpinned import | p0 `sbom`, p1 `dependency_scan` |
-| Provenance / bytecode mismatch | Source doesn't match the deployed/claimed commit | p0 `provenance_check` |
+| Provenance / bytecode mismatch | Source does not match the deployed/claimed commit | p0 `provenance_check` |
 | ERC-2771 context spoofing | Trusted-forwarder `_msgSender()` spoofable | `erc2771_scan` |
 
 ## 21. Code hygiene & informational

@@ -25,7 +25,7 @@ they read the triaged queue this phase emits.
    flag on a function already inside a lock) is filtered out with a rationale, not silently
    dropped.
 
-The framework runs the tools; **you** are the reasoning layer that separates the true
+The framework runs the tools. **You** are the reasoning layer that separates the true
 positives from the noise. A detector label alone is never trusted — the triage step opens
 the cited `file:line` and reads it.
 
@@ -40,8 +40,8 @@ the cited `file:line` and reads it.
 | [p2](p2-threat-modeling.md) | `threat-model.json`, `invariants.json` | Cross-reference a hit against catalogued invariants + risk clusters to rank it |
 | — | the in-scope source | The scanners' actual input (gathered once, fed to every pass) |
 
-Phase 3 **consumes** `p1_fingerprinting/*.json` and `p2_threat_modeling/*.json`; a hit that
-breaks a catalogued invariant or lands in a high-risk cluster outranks an isolated lint.
+Phase 3 **consumes** `p1_fingerprinting/*.json` and `p2_threat_modeling/*.json`. A hit that
+breaks a catalogued invariant, or lands in a high-risk cluster, outranks an isolated lint.
 
 ---
 
@@ -74,7 +74,7 @@ triage can filter lock-aware false positives) and a `degraded` flag when an anal
 
 1. **Dedup & cluster** by `file :: function :: classification`; collapse one root issue
    reported by N tools into one lead.
-2. **Classify** each finding against the *actual code* — open the `file:line`, don't trust
+2. **Classify** each finding against the *actual code* — open the `file:line`, do not trust
    the label.
 3. **Cross-reference the threat model** — note which invariant each real finding threatens.
 4. **Filter known noise** — gas/style/informational hits and category-benign patterns.
@@ -87,10 +87,10 @@ its severities, and its per-detector logic.
 
 ## Tools
 
-`set_phase("p3")` keeps the **orchestration** group visible (14 tools; 27 counting the
-always-on `core` utilities) and hides the 67 scanners; `scan_all` deliberately lives in
-`p3` (not `p3-scan`), so it stays visible and still runs every curated pass. Full schemas:
-[MCP reference › p3](../mcp-reference.md); CLI names:
+`set_phase("p3")` keeps the **orchestration** group visible — 14 tools, or 27 counting the
+always-on `core` utilities — and hides the 67 scanners. `scan_all` deliberately lives in
+`p3` rather than `p3-scan`, so it stays visible and still runs every curated pass. Full
+schemas are in the [MCP reference › p3](../mcp-reference.md), and the CLI names in
 [CLI reference › p3](../cli-reference.md).
 
 | Orchestration tool | What it does |
@@ -122,9 +122,9 @@ flagged a specific risk area) — otherwise `scan_all` covers them:
 | `p3-scan:aa` | 7 | `set_phase("p3-scan:aa")` | Account abstraction & smart accounts (`aa_scan`, `eip7702_scan`, `safe_module_scan`, …) |
 | `p3-scan:crypto` | 11 | `set_phase("p3-scan:crypto")` | Precompiles / ZK / hooks / cross-chain / restaking (`bridge_scan`, `restaking_scan`, `precompile_crypto_scan`, …) |
 
-`set_phase("p3-scan")` exposes all four at once; `list_tool_groups` prints every group with
-its count. The 67 scanner handles are enumerated in [MCP reference](../mcp-reference.md); what
-each one **finds** is documented in [detectors](../detectors.md) — this doc does not
+`set_phase("p3-scan")` exposes all four at once, and `list_tool_groups` prints every group
+with its count. The [MCP reference](../mcp-reference.md) enumerates the 67 scanner handles,
+and [detectors](../detectors.md) documents what each one **finds**. This doc does not
 re-describe them.
 
 ---
@@ -204,10 +204,10 @@ A **deduped, FP-classified, risk-ordered manual-review queue** where:
 - **A skipped analyzer is normal, not a failure.** Every wrapped tool no-ops with a
   `skippedReason` when its binary is absent (run [`/doctor`](../phases.md) first to set
   expectations); the artifact carries a `degraded` flag. Surface the skip and keep going.
-- **Empty ≠ clean.** A scanner returning no findings can mean it didn't run (missing binary)
-  or didn't apply — not that the code is safe. Check `degraded` / `skippedReason` before
+- **Empty ≠ clean.** A scanner returning no findings can mean it did not run (missing binary)
+  or did not apply — not that the code is safe. Check `degraded` / `skippedReason` before
   reading "0 findings" as an all-clear.
-- **Don't trust the detector label.** Justify every TP/FP classification against the opened
+- **Do not trust the detector label.** Justify every TP/FP classification against the opened
   `file:line`; the label is a lead, not a verdict.
 - **Filter category-benign noise.** The classic case is a "reentrancy" hit on a function
   already inside a lock — `reentrancyLockScope` exists precisely to filter these.
@@ -218,7 +218,7 @@ A **deduped, FP-classified, risk-ordered manual-review queue** where:
   hygiene/advisory signal — or, for `interval_scan`, a soundness proof over
   arithmetic sites rather than a heuristic.
 - **Opt into a `p3-scan:*` sub-group only for a targeted re-run.** For a full pass, `scan_all`
-  already runs the curated set — don't unhide 67 scanners you won't call.
+  already runs the curated set — do not unhide 67 scanners you will not call.
 
 ---
 

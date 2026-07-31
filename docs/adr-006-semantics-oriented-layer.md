@@ -6,8 +6,8 @@ Status: **Accepted** · Relates to: #2099 (epic), #2100–#2116 (children), #210
 
 Every detector audit-core ships is **precision-oriented**: heuristic, tuned for
 low false positives, and by construction able to *miss*. "Here are N suspicious
-sites" never says anything about the sites it didn't flag. This track adds the
-**soundness-oriented** complement — analyses that *over-approximate* and can
+sites" never says anything about the sites it did not flag. This track adds the
+**soundness-oriented** complement, with analyses that *over-approximate* and can
 therefore prove *absence* of a bug class, turning "N suspicious sites" into "these
 M sites are provably safe; the rest is the manual queue." It is the sibling of the
 functional-core (ADR-002), Rust-kernel (ADR-003), and language-oriented (ADR-004)
