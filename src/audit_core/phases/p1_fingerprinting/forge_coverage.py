@@ -16,7 +16,8 @@ import re
 from pathlib import Path
 
 from audit_core.models import CoverageAnalysis, CoverageBranchEntry, SuiteCoverage
-from audit_core.runner import log, run, save_raw, which
+from audit_core.runner import SANDBOX_VAR, log, run, save_raw, which
+from audit_core.untrusted import BuildGate, untrusted_build_gate
 
 PHASE = "1.5.1"
 
@@ -61,21 +62,27 @@ _ENV_ALLOWLIST = frozenset({
 
 
 @contextlib.contextmanager
-def _scrubbed_environ():
+def _scrubbed_environ(gate: BuildGate | None = None):
     """Temporarily restrict ``os.environ`` to :data:`_ENV_ALLOWLIST`.
 
     Wrapped around the ``forge coverage`` invocations so the untrusted repo's
     build/test code (which can shell out via ``vm.ffi``) never sees the parent
-    environment's secrets. Because ``runner.run`` merges ``os.environ`` into the
-    child env, narrowing ``os.environ`` for the duration of the run is what
-    actually scrubs what forge inherits. The full environment is restored on
-    exit, including if the run raises. (#1827)
+    environment's secrets. Narrowing ``os.environ`` for the duration of the run
+    is belt-and-braces for the runner's own child-env allowlist (#2878); the
+    full environment is restored on exit, including if the run raises. (#1827)
+
+    When *gate* resolved to an isolated run this also raises the runner's
+    sandbox policy for the duration, so the coverage run — which compiles and
+    executes the target's whole suite — is confined rather than merely
+    secret-free. (#3332)
     """
     saved = dict(os.environ)
     try:
         for key in list(os.environ):
             if key not in _ENV_ALLOWLIST:
                 del os.environ[key]
+        if gate is not None and gate.isolated:
+            os.environ[SANDBOX_VAR] = "require"
         yield
     finally:
         os.environ.clear()
@@ -519,7 +526,12 @@ def run_forge_coverage(
     # was about. Recorded in the raw analysis text below.
     degraded: str | None = None
 
-    if not skip_tools and which("forge"):
+    # `forge coverage` compiles and runs the target's own suite, so it takes the
+    # same untrusted-code gate as the Phase-1 build. This runner never asked,
+    # which is half of how the gate was bypassable by phase. (#3332)
+    gate = untrusted_build_gate()
+
+    if not skip_tools and which("forge") and gate.allowed:
         # Primary: LCOV structured output
         _log("running forge coverage --report lcov")
         lcov_path = repo / "lcov.info"
@@ -536,7 +548,7 @@ def run_forge_coverage(
         # forge compiles + runs the untrusted repo suite (which can shell out
         # via vm.ffi), so run it under a scrubbed environment that hides the
         # parent process's secrets. (#1827)
-        with _scrubbed_environ():
+        with _scrubbed_environ(gate):
             lcov_result = run(
                 ["forge", "coverage", "--report", "lcov"],
                 cwd=repo,
@@ -566,7 +578,7 @@ def run_forge_coverage(
         # Fallback: summary table (regex-based)
         if not records:
             _log("running forge coverage --report summary (fallback)")
-            with _scrubbed_environ():
+            with _scrubbed_environ(gate):
                 result = run(
                     ["forge", "coverage", "--report", "summary"],
                     cwd=repo,
@@ -593,9 +605,15 @@ def run_forge_coverage(
     elif skip_tools:
         degraded = "forge not run (--skip-tools)"
         _log("skipping forge (--skip-tools)")
-    else:
+    elif not which("forge"):
         degraded = "forge not found on PATH"
         _log("forge not found on PATH")
+    else:
+        # forge is installed and not skipped — the gate is why nothing ran, and
+        # saying "not found on PATH" here would send the operator to install a
+        # tool they already have. (#3332)
+        degraded = gate.reason
+        _log(gate.reason)
 
     # Classify coverage
     zero_cov = classify_zero_coverage(records)
