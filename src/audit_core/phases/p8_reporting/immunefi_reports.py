@@ -263,6 +263,29 @@ def _brief_intro(details: str) -> str:
     return details[: match.end()].strip() if match else details
 
 
+def _details_body(details: str, brief: str) -> str:
+    """The Details text with the Brief/Intro not restated verbatim at its head.
+
+    Making the two sections merely *differ* was not enough. For a multi-paragraph
+    description ``_brief_intro`` lifts paragraph one verbatim, and Details then
+    re-rendered the whole description — so every report opened with the same
+    100-plus words twice, back to back. On one engagement that hit all nine
+    High/Medium findings, and it is most of the redundancy a reader sees. (#3342)
+
+    Only the multi-paragraph case is de-duplicated. When the description is a
+    single paragraph the Brief is one lead *sentence*, and dropping it would
+    start Details mid-thought for a one-sentence saving — the self-containment
+    the section is meant to have is worth more than that. A single-sentence
+    description keeps coinciding with its Brief, as before: there is genuinely
+    nothing shorter to say.
+    """
+    details = (details or "").strip()
+    paragraphs = [p.strip() for p in details.split("\n\n") if p.strip()]
+    if len(paragraphs) >= 2 and brief and paragraphs[0] == brief.strip():
+        return "\n\n".join(paragraphs[1:])
+    return details
+
+
 def immunefi_report(finding: dict, *, meta: dict | None = None,
                     repo: Path | None = None) -> str:
     """One finding as an Immunefi-structured markdown submission."""
@@ -295,10 +318,11 @@ def immunefi_report(finding: dict, *, meta: dict | None = None,
     root_cause = _text(finding.get("rootCause"))
     details = description or root_cause
     brief = _brief_intro(details)
+    body = _details_body(details, brief)
     out.append("## Bug Description\n")
     out.append("### Brief/Intro\n\n"
                + (brief or "*no summary recorded*") + "\n")
-    out.append("### Details\n\n" + (details or "*no details recorded*") + "\n")
+    out.append("### Details\n\n" + (body or "*no details recorded*") + "\n")
     if root_cause and root_cause != details:
         out.append("**Root cause**\n\n" + root_cause + "\n")
     if _text(finding.get("affectedCode")):
