@@ -1,0 +1,107 @@
+"""The vendored STE linter must not score code as English prose.
+
+`.claude/skills/ste-plain-writing/` is vendored from
+https://github.com/Ryuketsukami/ste-plain-writing (MIT). The one local change is
+in ``strip_code``, and it exists because audit-core's per-finding reports inline
+the Phase-6 Solidity PoC.
+
+Upstream ``strip_code`` removes only ``` fences and backtick spans. Everything
+else — an indented block, a ``///`` natspec line, a ``//`` comment — was counted
+as prose. On a real finding that made 73 of 127 "violations" Solidity comment
+lines, so the file scored 13.85 where its true prose score was 6.00. A linter
+that mismeasures the artefact by 2x is worse than none, because the number
+invites tuning against it.
+
+These tests pin the fix. They do not re-test upstream's detector set.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+from pathlib import Path
+
+_LINT = (Path(__file__).resolve().parents[1]
+         / ".claude" / "skills" / "ste-plain-writing" / "scripts" / "ste_lint.py")
+
+
+def _load():
+    spec = importlib.util.spec_from_file_location("ste_lint", _LINT)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+ste = _load()
+
+_PROSE = "The guard is wrong. It compares an absolute balance, not the delta.\n"
+
+_SOLIDITY_COMMENTS = """
+    /// @notice One clearly-labelled test per root cause. Every test asserts BOTH
+    ///         the concrete breach AND a measured-impact quantity, so that a
+    ///         green run is positive evidence the bug reproduces.
+    // =========================================================================
+    // RC-1  POST-DEPOSIT SHARE PRICING
+    // supplyTokenTo:211 moves the tokens in, :214 mints afterwards, and
+    // _tokenToShares:157 prices against the LIVE inner balance.
+    // =========================================================================
+"""
+
+
+class TestSkillIsVendored:
+    def test_linter_and_licence_are_present(self):
+        assert _LINT.is_file()
+        assert (_LINT.parents[1] / "LICENSE").is_file(), "MIT licence must ship"
+        assert (_LINT.parents[1] / "SKILL.md").is_file()
+
+
+class TestCodeIsNotScoredAsProse:
+    """The local change. Each case scored as prose upstream."""
+
+    def test_inlined_solidity_comments_do_not_score(self):
+        clean = ste.lint(_PROSE)
+        with_code = ste.lint(_PROSE + _SOLIDITY_COMMENTS)
+        assert with_code["total"] == clean["total"], (
+            "Solidity comment lines were counted as prose violations")
+
+    def test_indented_code_block_does_not_score(self):
+        indented = "\n    if (a) { revert(); }  // it is important to note this\n"
+        assert ste.lint(_PROSE + indented)["total"] == ste.lint(_PROSE)["total"]
+
+    def test_block_comment_does_not_score(self):
+        block = "\n/* Additionally, we utilize a comprehensive approach. */\n"
+        assert ste.lint(_PROSE + block)["total"] == ste.lint(_PROSE)["total"]
+
+    def test_fenced_and_inline_code_still_stripped(self):
+        """Upstream behaviour must survive the change."""
+        fenced = "\n```solidity\nfunction f() { utilize(); }\n```\n"
+        assert ste.lint(_PROSE + fenced)["total"] == ste.lint(_PROSE)["total"]
+        assert ste.lint(_PROSE + "\nUse `utilize_this` here.\n")["total"] == \
+            ste.lint(_PROSE)["total"]
+
+    def test_code_does_not_inflate_the_paragraph_count(self):
+        """The specific 73-of-127 failure: code read as long paragraphs."""
+        with_code = ste.lint(_PROSE + _SOLIDITY_COMMENTS)
+        assert with_code["violations"]["long_paragraph(>6s)"] == 0
+
+
+class TestProseIsStillScored:
+    """The fix must not blind the linter to real prose."""
+
+    def test_real_violations_are_still_reported(self):
+        text = ("It is important to note that the system was designed to "
+                "facilitate a comprehensive and seamless experience; "
+                "additionally, we utilize a robust approach.\n")
+        v = ste.lint(text)["violations"]
+        assert v["banned_word"] > 0
+        assert v["marketing_adjective"] > 0
+        assert v["semicolon"] > 0
+
+    def test_a_clean_sentence_scores_zero(self):
+        assert ste.lint("The guard compares an absolute balance.\n")["total"] == 0
+
+    def test_prose_after_a_code_block_is_still_scored(self):
+        """Stripping must not swallow the text that follows it."""
+        text = _SOLIDITY_COMMENTS + "\nWe utilize a seamless approach.\n"
+        v = ste.lint(text)["violations"]
+        assert v["banned_word"] > 0 and v["marketing_adjective"] > 0

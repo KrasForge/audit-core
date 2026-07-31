@@ -29,7 +29,15 @@ binaries.
    stub. For a finding where a runnable exploit is genuinely N/A, put its concrete
    demonstration in `poc` (no `*.sol` path) with the one-line N/A reason. Then reconcile the
    `findings/` set against the p7 High/Medium list and confirm **none is missing**.
-4. Delegate to the **`report-writer`** lead; `/report` drives this flow.
+4. **Write the prose with the [`ste-plain-writing`](../ste-plain-writing/SKILL.md) skill.**
+   Invoke it once the write-ups exist, and apply it to the report narrative and per-finding
+   text (STE-flavored mode) and to every `## Recommendation` section (strict mode — those are
+   procedures). It never touches the inlined PoC: that is evidence, and editing it invalidates
+   the proof. Read that skill's **Preserve substance** and **Do not fragment the prose**
+   sections before rewriting anything — a rewrite that drops a number, a `file:line`, a caveat
+   or a template section is a regression, and chasing the linter's score produces a wall of
+   two-line paragraphs that reads worse than the original.
+5. Delegate to the **`report-writer`** lead; `/report` drives this flow.
 
 ## Completeness
 

@@ -190,6 +190,33 @@ All output lands under `audit-output/p{N}_{phase}/` as `.json` (+ rendered
 tool call** before deciding the next step. Default output dir is `audit-output/`
 in the target repo, not the cwd.
 
+## Report prose — the `ste-plain-writing` skill
+
+Report narrative is written with the **`ste-plain-writing`** skill
+(`.claude/skills/ste-plain-writing/`), vendored from
+[Ryuketsukami/ste-plain-writing](https://github.com/Ryuketsukami/ste-plain-writing)
+(MIT) with audit-core scoping and a linter fix. Phase 8 invokes it; the
+`report-writer` lead owns applying it.
+
+- **Strict mode** for procedures — `## Recommendation` sections, p9 remediation
+  steps, p10 IR runbooks, and the `skippedReason` / `coverageLimitation` /
+  `error` strings someone reads under pressure to decide whether a phase ran.
+- **STE-flavored mode** for `report.md`, per-finding narrative, PR text, `docs/`.
+- **Never** for Solidity or Python source, identifiers, command syntax, or
+  **this repo's code comments** — audit-core's causal comment style ("this used
+  to X, which hid Y, so now W (#NNNN)") is the most valuable thing in the
+  codebase, and STE strips exactly that.
+- **Never** compress a calibrated hedge. "A C4 judge could reasonably invalidate
+  this as trusted-admin" is long *and* correct.
+- Lint with
+  `python3 .claude/skills/ste-plain-writing/scripts/ste_lint.py <file>`, but the
+  score is a **diagnostic, never a target**: it penalises long paragraphs and
+  long sentences, so fragmenting is the cheapest way to lower it. Measured on
+  this repo's own reports, the draft that scored −74% tripled the paragraph
+  count and read worse than the one that scored −49%. The vendored copy strips
+  inlined code before scoring; upstream does not, which made a finding with an
+  inlined PoC score 13.85 against a true prose score of 6.00.
+
 ## Before sharing anything outward
 
 Reports and disclosure packages can carry private RPC URLs, API keys, or seed
