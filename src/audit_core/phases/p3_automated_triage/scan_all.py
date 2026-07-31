@@ -171,6 +171,7 @@ def scan_repo(repo: Path) -> list[tuple[str, list[StaticAnalysisFinding]]]:
 def fold_into_static_analysis(
     existing: dict | None,
     results: list[tuple[str, list[StaticAnalysisFinding]]],
+    repo: Path | None = None,
 ) -> dict:
     """Fold one run per pass into a static-analysis artefact dict.
 
@@ -179,6 +180,8 @@ def fold_into_static_analysis(
     from an overwrite by re-running the aggregate inflated the array (74 → 85 → 90)
     and double-counted those detectors' findings downstream. (#3290)
     """
+    from ._sa_merge import annotate_source_coverage
+
     data = dict(existing) if existing else StaticAnalysis().to_dict()
     incoming = [
         asdict(StaticAnalysisRun(
@@ -186,5 +189,5 @@ def fold_into_static_analysis(
             pathFilters=[], findings=findings))
         for tool, findings in results
     ]
-    data["runs"] = merge_runs(data.get("runs"), incoming)
+    data["runs"] = merge_runs(data.get("runs"), annotate_source_coverage(incoming, repo))
     return data

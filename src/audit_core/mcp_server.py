@@ -2709,11 +2709,19 @@ def _register_scan_tool(name: str, module: str, doc: str) -> None:
         ctx: Context | None = None,
     ) -> dict:
         import importlib
+
+        from audit_core.phases.p3_automated_triage._sa_merge import (
+            annotate_changed_runs,
+        )
         mod = importlib.import_module(module)
         r, o = _resolve(repo, output_dir)
         sa_path = o / "p3_automated_triage" / "static-analysis.json"
         existing = json.loads(sa_path.read_text()) if sa_path.is_file() else None
+        before = list((existing or {}).get("runs") or [])
         data = mod.fold_into_static_analysis(existing, mod.scan_repo(r))
+        # Stamp analysedTargets on this producer's rows so a zero-source pass is
+        # recorded as UNDECIDED rather than rendering as a clean run. (#3341)
+        data["runs"] = annotate_changed_runs(before, data.get("runs") or [], r)
         return await _write_and_return(sa_path, data, ctx)
 
     _scan_tool.__name__ = name
