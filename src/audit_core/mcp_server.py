@@ -309,6 +309,20 @@ async def _write_and_return(path: Path, data: dict, ctx: Context | None = None) 
     return await _return_persisted(path, data, ctx)
 
 
+def _stamped(key: str, output_dir: Path, data: dict) -> dict:
+    """*data* plus the ``incomplete`` stamp when *key*'s required inputs are unmet.
+
+    The MCP counterpart of the CLI's ``_stamped``. ``_gate_phase`` above covers
+    ``GATE_REFUSE``; this is the ``GATE_DEGRADE`` half, which was declared and
+    never wired — no producer wrote the key, so ``validate``'s backstop could
+    not fire and a producer that ran on an entirely absent upstream still
+    validated clean. (#3301)
+    """
+    from audit_core.phase_inputs import degrade_stamp
+
+    return {**data, **degrade_stamp(key, output_dir, reader=_load_json_file)}
+
+
 #: artifact filename → the path the tool that produced it wrote to, this session.
 _ARTIFACT_PATHS: dict[str, Path] = {}
 
@@ -1793,7 +1807,8 @@ async def review_planning(
     )
     out = tm.copy()
     out.update(result.to_dict())
-    return await _write_and_return(p2 / "threat-model.json", out, ctx)
+    return await _write_and_return(
+        p2 / "threat-model.json", _stamped("review_planning", o, out), ctx)
 
 
 @mcp.tool()
@@ -1932,7 +1947,8 @@ async def state_machine_analysis(
     ga = _upstream(o, "p1_fingerprinting", "graph-analysis.json")
     result = run_state_machine_analysis(r, graph_analysis=ga, output_dir=p2)
     return await _write_and_return(
-        p2 / "state-machine-analysis.json", result.to_dict(), ctx,
+        p2 / "state-machine-analysis.json",
+        _stamped("state_machine_analysis", o, result.to_dict()), ctx,
     )
 
 
@@ -2353,6 +2369,49 @@ async def bytecode_evm_analysis(
 
 
 @mcp.tool()
+async def mythril_analysis(
+    repo: str,
+    output_dir: str | None = None,
+    skip_tools: bool = False,
+    max_targets: int = 10,
+    timeout_per_target: int = 600,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 3.1.5 — Mythril symbolic execution folded into static-analysis.json.
+
+    Split out of ``standard_static_analyzers`` because it is minutes-per-contract
+    symbolic execution against seconds for every other analyzer there, so it set
+    that pass's wall-clock on its own and pushed it past the 120s foreground
+    limit — delaying the cheap, high-signal analyzers triage keys off. Run it
+    deliberately, and expect it to take a while: it is offloaded to a thread so
+    the server stays responsive meanwhile (#3282), and it self-caps at
+    *max_targets* files, recording the ones it did not reach as UNKNOWN rather
+    than clean. (#3334)
+    """
+    from audit_core.phases.p3_automated_triage.mythril_analysis import (
+        run_mythril_analysis,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p3 = o / "p3_automated_triage"
+    result = await asyncio.to_thread(
+        run_mythril_analysis,
+        r,
+        _upstream(o, "p0_scoping", "scope.json"),
+        _upstream(o, "p1_fingerprinting", "fingerprint.json"),
+        _upstream(o, "p1_fingerprinting", "attack-surface.json"),
+        _upstream(o, "p2_threat_modeling", "threat-model.json"),
+        output_dir=p3,
+        skip_tools=skip_tools,
+        max_targets=max_targets,
+        timeout_per_target=timeout_per_target,
+    )
+    sa = p3 / "static-analysis.json"
+    return await _write_and_return(
+        sa, _merge_static_analysis(_load_json_file(sa), result.to_dict()), ctx)
+
+
+@mcp.tool()
 async def viz_arch_extraction(
     repo: str,
     output_dir: str | None = None,
@@ -2446,7 +2505,8 @@ async def triage_output(
         # beside it as a parallel opinion. (#3315)
         correlation=_upstream(o, "p3_automated_triage", "correlation.json"),
         output_dir=p3)
-    return await _write_and_return(p3 / "triage.json", result.to_dict(), ctx)
+    return await _write_and_return(
+        p3 / "triage.json", _stamped("triage_output", o, result.to_dict()), ctx)
 
 
 # ── uniform Phase-3.1 scan producers (table-driven) ─────────────────────────
@@ -3099,7 +3159,9 @@ async def review_workspace(
         environment=arts["environment"],
         scope=arts["scope"],
     )
-    return await _write_and_return(p4 / "review-workspace.json", result.to_dict(), ctx)
+    return await _write_and_return(
+        p4 / "review-workspace.json",
+        _stamped("review_workspace", o, result.to_dict()), ctx)
 
 
 @mcp.tool()
@@ -3233,7 +3295,8 @@ async def lane_briefing(
         taint=_upstream(o, "p3_automated_triage", "taint.json") or None,
         output_dir=p4,
     )
-    return await _write_and_return(p4 / "lane-briefing.json", result, ctx)
+    return await _write_and_return(
+        p4 / "lane-briefing.json", _stamped("lane_briefing", o, result), ctx)
 
 
 @mcp.tool()
@@ -5381,7 +5444,9 @@ async def remediation_check(
         # "unreadable" must not read as "not supplied". (#2231, #1279)
         notes = str(merged_rem.get("notes") or "").strip()
         merged_rem["notes"] = f"{notes}; {dep_info_note}".lstrip("; ")
-    return await _write_and_return(p9 / "remediation.json", merged_rem, ctx)
+    return await _write_and_return(
+        p9 / "remediation.json",
+        _stamped("remediation_check", o, merged_rem), ctx)
 
 
 # ── Phase 10 Tool ──────────────────────────────────────────────────────
@@ -5417,7 +5482,9 @@ async def monitoring_setup(
         fingerprint=_upstream(o, "p1_fingerprinting", "fingerprint.json"),
         output_dir=p10,
     )
-    return await _write_and_return(p10 / "monitoring.json", result.to_dict(), ctx)
+    return await _write_and_return(
+        p10 / "monitoring.json",
+        _stamped("monitoring_setup", o, result.to_dict()), ctx)
 
 
 @mcp.tool()
@@ -5461,7 +5528,8 @@ async def remediation_review(
         output_dir=p9, skip_tools=skip_tools,
     )
     return await _write_and_return(
-        p9 / "remediation-review.json", result.to_dict(), ctx,
+        p9 / "remediation-review.json",
+        _stamped("remediation_review", o, result.to_dict()), ctx,
     )
 
 
@@ -5507,7 +5575,9 @@ async def remediation_finalize(
         rootcause_verdicts=rootcause_verdicts or None,
         output_dir=p9,
     )
-    return await _write_and_return(p9 / "remediation.json", result.to_dict(), ctx)
+    return await _write_and_return(
+        p9 / "remediation.json",
+        _stamped("remediation_finalize", o, result.to_dict()), ctx)
 
 
 @mcp.tool()
@@ -6775,6 +6845,61 @@ def tools_report() -> dict:
 
 
 @mcp.tool()
+def phase_status(repo: str, output_dir: str | None = None, phase: str = "") -> dict:
+    """What each pipeline phase still has open before the next one may run.
+
+    The phase-order gate refuses a tool while an earlier phase has unaccounted
+    tools; this is how you see what those are. Each entry reports the phase's
+    expected tool count, how many are accounted for (ran / skipped / degraded /
+    waived), and the names still open. Read it when a call is refused, and at
+    the end of a phase to reconcile the surface before moving on.
+    """
+    from audit_core.phase_closure import closure, gate_enabled, ledger_path
+
+    _r, o = _resolve(repo, output_dir)
+    reports = [r.to_dict() for r in closure(o)]
+    if phase:
+        reports = [r for r in reports if r["phase"] == phase]
+        if not reports:
+            return {"error": f"unknown phase: {phase}"}
+    return {
+        "gateEnabled": gate_enabled(),
+        "ledger": str(ledger_path(o)),
+        "phases": reports,
+    }
+
+
+@mcp.tool()
+def phase_waive(
+    repo: str,
+    phase: str,
+    tool: str,
+    reason: str,
+    output_dir: str | None = None,
+) -> dict:
+    """Record a tool as not applicable to this target, so its phase can close.
+
+    The completeness contract says an unrun tool must be a decision, not an
+    oversight — this is where the decision is recorded. *tool* is a name, a
+    comma-separated list, or ``"*"`` for everything still open in *phase*.
+    *reason* is required and is kept in the ledger beside the waiver.
+
+    Use it for a tool the target genuinely has no surface for. A tool you simply
+    have not run yet is not a waiver; run it.
+    """
+    from audit_core.phase_closure import record_waiver
+
+    _r, o = _resolve(repo, output_dir)
+    names = tuple(t.strip() for t in tool.split(",") if t.strip())
+    if not names:
+        return {"error": "tool needs at least one name"}
+    try:
+        return record_waiver(o, phase, names, reason, via="mcp")
+    except ValueError as exc:
+        return {"error": str(exc)}
+
+
+@mcp.tool()
 def list_tool_groups() -> dict:
     """List the MCP tool groups (audit phases + p3 scanner sub-groups) and which
     are active.
@@ -6979,6 +7104,65 @@ def _groups_exposing(name: str) -> list[str]:
     return [*out, "all"]
 
 
+def _gate_output_root(arguments: dict) -> Path | None:
+    """The audit-output root a tool call will write under, or ``None``.
+
+    Resolved from the call's own arguments with the same rule the tools use, so
+    the gate reads the ledger the tool is about to write to. A call with no
+    resolvable repo is left alone — it will fail on its own terms, and a
+    bookkeeping check must not be the thing that reports it.
+    """
+    repo = arguments.get("repo")
+    if not isinstance(repo, str) or not repo:
+        return None
+    try:
+        return _resolve(repo, arguments.get("output_dir"))[1]
+    except (RepoNotFound, OSError, ValueError):
+        return None
+
+
+def _phase_order_gate(name: str, arguments: dict):
+    """The phase-order decision for one tool call, or ``None`` to allow it."""
+    from audit_core.phase_closure import check_phase_order
+
+    output_dir = _gate_output_root(arguments)
+    if output_dir is None:
+        return None
+    return check_phase_order(name, output_dir)
+
+
+def _record_phase_run(name: str, arguments: dict, result: object = None) -> None:
+    """Record a completed tool call in the phase ledger.
+
+    Reached only after the tool returned: a call that raises records nothing, so
+    a phase cannot be closed by a tool that failed. ``skipped`` (the binary was
+    absent) and ``degraded`` (it ran on an unmet upstream) both still *account*
+    for the tool — the distinction is kept for the operator reading
+    ``phase_status``, not for the gate.
+    """
+    from audit_core.phase_closure import canonical_tool, record_run
+    from audit_core.phase_inputs import PHASE_INPUTS, check_preconditions
+
+    key = canonical_tool(name)
+    if key is None:
+        return
+    output_dir = _gate_output_root(arguments)
+    if output_dir is None:
+        return
+    status = "ran"
+    if isinstance(result, dict) and str(result.get("skippedReason") or "").strip():
+        status = "skipped"
+    spec = next((s for s in PHASE_INPUTS.values() if s.mcp_tool == key), None)
+    if spec is not None and not check_preconditions(
+        spec.key, output_dir, reader=_load_json_file,
+    ).ok():
+        status = "degraded"
+    try:
+        record_run(output_dir, key, via="mcp", status=status)
+    except OSError:
+        pass
+
+
 def _install_gated_call_diagnostic() -> None:
     """Make a *gated-out* tool call say so instead of "Unknown tool".
 
@@ -7024,6 +7208,16 @@ def _install_gated_call_diagnostic() -> None:
             return await original(
                 name, arguments, context=context, convert_result=convert_result)
 
+        # ── phase-order gate ────────────────────────────────────────────
+        # Sequencing, not visibility: `set_phase` narrows what an agent *sees*
+        # and is voluntary, so nothing stopped a p4 tool from running on a p3
+        # that never finished. This refuses that call and says what is open.
+        # Dispatch is the right seam — it covers all 214 phase tools, where the
+        # declared-input gate covers the eleven that declare inputs. (#3301)
+        gate = _phase_order_gate(name, arguments)
+        if gate is not None:
+            raise ToolError(gate.message())
+
         if tm.get_tool(name) is not None:
             # Advertised in the live registry, so it must be callable. Refusing a
             # tool that `tools/list` offers would be incoherent, and checking the
@@ -7032,8 +7226,10 @@ def _install_gated_call_diagnostic() -> None:
             # narrow phase over a full registry, and a perfectly visible tool
             # started erroring. The registry is the authority on visibility; the
             # phase only decides what to do when a tool is *absent* from it.
-            return await original(
+            result = await original(
                 name, arguments, context=context, convert_result=convert_result)
+            _record_phase_run(name, arguments, result)
+            return result
 
         # Absent from the live registry: either this session's phase excludes it
         # (a real gating refusal) or another session narrowed the shared registry
@@ -7047,9 +7243,11 @@ def _install_gated_call_diagnostic() -> None:
         if name in permitted:
             # Dispatch from the snapshot so cross-session interference cannot
             # deny a call this session is entitled to make.
-            return await _ALL_TOOLS[name].run(
+            result = await _ALL_TOOLS[name].run(
                 arguments, context=context, convert_result=convert_result,
             )
+            _record_phase_run(name, arguments, result)
+            return result
         selectors = " / ".join(f"set_phase({g!r})" for g in _groups_exposing(name))
         active = sorted(groups) if groups else "all"
         raise ToolError(

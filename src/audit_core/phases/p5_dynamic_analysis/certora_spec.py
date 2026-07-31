@@ -36,7 +36,7 @@ from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
     extract_entry_points,
     invariants_from_artefacts,
 )
-from audit_core.runner import run, save_raw
+from audit_core.runner import PROVER_ENV, run, save_raw
 
 _SPEC_REL_DIR = "certora/specs"
 _CONF_REL_DIR = "certora"
@@ -695,7 +695,16 @@ def run_certora(
     # Record run start so a stale .certora_internal report left by a previous
     # invocation isn't mis-attributed to this run (#1813).
     run_start = time.time()
-    proc = run(["certoraRun", manifest["confPath"]], cwd=repo, timeout=timeout)
+    # The gate above proves CERTORAKEY is in *our* environment; without
+    # declaring it the child never saw it, so the precondition passed and the
+    # prover then failed to authenticate — a "ran and proved nothing" that is
+    # indistinguishable from a genuine inconclusive result. (#3333)
+    proc = run(
+        ["certoraRun", manifest["confPath"]],
+        cwd=repo,
+        timeout=timeout,
+        env_passthrough=PROVER_ENV,
+    )
     out = (proc.stdout or "") + "\n" + (proc.stderr or "")
     # certoraRun's console output carries the report URL and the rule verdicts;
     # `output_dir` existed purely for interface parity, so the only copy was

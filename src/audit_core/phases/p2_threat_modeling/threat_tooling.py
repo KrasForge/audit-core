@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import importlib.util
 import json
-import os
 import re
 import sys
 from pathlib import Path
@@ -38,6 +37,7 @@ from audit_core.models import (
     ThreatModel,
 )
 from audit_core.runner import log, run, save_raw, which
+from audit_core.untrusted import untrusted_build_gate
 
 PHASE = "2.1.4"
 
@@ -168,14 +168,9 @@ def run_threagile(
 # same way: explicit operator consent, and only for a file that shows positive
 # evidence of being a pytm model. (#2486)
 
-def _target_scripts_allowed() -> bool:
-    """Whether the operator explicitly opted into executing target-supplied
-    scripts. Off by default; enabled via ``AUDIT_CORE_ALLOW_UNTRUSTED_BUILD``
-    (ideally inside a container/VM/unprivileged sandbox) — the same consent
-    Phase 1's untrusted build requires."""
-    return os.environ.get(
-        "AUDIT_CORE_ALLOW_UNTRUSTED_BUILD", ""
-    ).strip().lower() in ("1", "true", "on", "yes", "allow")
+# The decision itself lives in audit_core.untrusted — this used to be an
+# independent second copy of the same env-var read, which is how the two
+# drifted from the phases that never asked at all. (#3332)
 
 
 def _pytm_installed() -> bool:
@@ -233,26 +228,25 @@ def run_pytm(
         _log("no pytm model script found, skipping")
         return None
 
-    if not _target_scripts_allowed():
+    gate = untrusted_build_gate()
+    if not gate.allowed:
         # Record *why* nothing ran: a model exists, so a silent None here would
         # read as "the target has no threat-model-as-code". (#2486)
-        reason = (
-            f"pytm model {model_file.name} NOT executed — running "
-            "target-supplied scripts is DISABLED (default): it is arbitrary "
-            "code execution on this host. Set "
-            "AUDIT_CORE_ALLOW_UNTRUSTED_BUILD=1 to opt in, ideally inside a "
-            "container/VM/unprivileged sandbox."
-        )
+        reason = f"pytm model {model_file.name} NOT executed — {gate.reason}"
         save_raw(output_dir, "pytm", reason)
         _log(reason)
         return None
 
     # The pytm probe above describes *this* interpreter's import path, so run
     # the model with it rather than with whatever ``python3`` resolves to.
+    # ``network=False``: a threat-model script has no reason to dial out, and
+    # this is the one untrusted-code path where cutting egress costs nothing.
     result = run(
         [sys.executable or "python3", str(model_file), "--dfd"],
         cwd=repo,
         timeout=120,
+        sandbox=gate.sandbox,
+        network=False,
     )
     save_raw(output_dir, "pytm", result.stdout + result.stderr)
 

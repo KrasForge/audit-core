@@ -68,6 +68,58 @@ or exported before launching `audit-core-mcp`):
 
 ---
 
+## Running the target's own code (the untrusted-build gate)
+
+Several tools build or test the audit target: Phase 1 `environment_setup` and the
+coverage runners, Phase 2 `run_pytm`, Phase 5 `test_results`. All of them execute
+**the target's** code — `forge test`/`vm.ffi`, `npm` postinstall,
+`hardhat.config.js`, `build.rs` — so they share one policy, in
+`audit_core.untrusted`.
+
+**The gate is about isolation, not permission.** Where this host can confine the
+target's code, it runs confined and nothing prompts you. Consent is required only
+for the case that actually needs a human: running that code with nothing between
+it and your host.
+
+| Host | `AUDIT_CORE_ALLOW_UNTRUSTED_BUILD` | Result |
+|---|---|---|
+| `bwrap` / `sandbox-exec` installed | unset | **runs, isolated** (bwrap profile, egress kept only where a tool needs it) |
+| no sandbox backend | unset | **refused** — the artifact records why, and `buildSuccess=false` / `0 tests` are stamped UNKNOWN, not clean |
+| no sandbox backend | `1` | runs **unisolated**; the artifact says so explicitly |
+| either | `0` / `off` / `never` | refused unconditionally |
+
+Install `bubblewrap` to get the isolated path on Linux. Either way the child gets
+an allowlisted, secret-free environment (`runner.child_env`), a process-group kill
+boundary, and resource caps.
+
+### Fork endpoints and prover keys
+
+`child_env` builds every child's environment by allowlist, so a credential reaches
+only the tool that *declares* it. Two are declared:
+
+| Constant | Variables | Declared by |
+|---|---|---|
+| `runner.FORK_ENV` | `ALCHEMY_KEY`, `ALCHEMY_API_KEY`, `INFURA_*`, `ETH_RPC_URL`, `MAINNET_RPC_URL`, `FORK_URL`, `FORK_RPC_URL`, `FOUNDRY_ETH_RPC_URL`, `ARCHIVE_NODE_URL`, `QUICKNODE_URL` | the p1/p5 suite + coverage runners |
+| `runner.PROVER_ENV` | `CERTORAKEY` | `certora_spec` |
+
+Set whichever your target's fork tests read. Without one, a fork-based suite aborts
+in `before all` — Phase 5 detects that and marks the run `degraded` rather than
+counting the aborts as test failures, and `existingSuiteResults.credentialsExposed`
+records (by name, never value) what the target's own test code was handed.
+
+`AUDIT_CORE_ENV_PASSTHROUGH=A,B` widens the allowlist for a run;
+`AUDIT_CORE_ENV_INHERIT=1` restores full inheritance as a last resort.
+
+> **Why it works this way.** The gate used to ask for consent and then run the
+> build with full ambient authority anyway, because `AUDIT_CORE_SANDBOX` defaults
+> to `off` and no build call site requested isolation. Refusing without an opt-in
+> also pushed operators to run the same build *by hand outside the framework* —
+> no env allowlist, no kill boundary, no caps, no sandbox — so the gate moved the
+> untrusted build from the more-controlled path to the less-controlled one. And
+> only two phases ever consulted it, so advancing to Phase 5 bypassed it entirely.
+
+---
+
 ## `.mcp.json` — the shipped Claude Code config
 
 The portable, team-shareable wiring Claude Code loads on first run (approve it
@@ -195,7 +247,7 @@ Both are covered in depth in [MCP reference](mcp-reference.md); the switches:
 ### Phase gating (keep the surface small)
 
 The server tags every tool by phase. Narrow the visible set to the phase you're
-in — p3 drops the 228-tool surface to 28, and the 69 individual scanners collapse
+in — p3 drops the 231-tool surface to 31, and the 69 individual scanners collapse
 into `p3-scan:{core,erc,aa,crypto}` sub-groups you opt into only for targeted re-runs.
 
 | Mechanism | Where | Example |
@@ -271,7 +323,7 @@ Declared under `[project.scripts]` — installed onto `PATH` by `pip install -e 
 
 | Script | Entry point | What it is |
 |---|---|---|
-| `audit-core` | `audit_core.cli:main` | The CLI (227 core subcommands) |
+| `audit-core` | `audit_core.cli:main` | The CLI (230 core subcommands) |
 | `audit-core-mcp` | `audit_core.mcp_server:main` | The MCP server (219 tools) |
 
 Config for the dev tools also lives in `pyproject.toml`: `[tool.pytest.ini_options]`

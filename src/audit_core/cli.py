@@ -257,6 +257,142 @@ def _gate_phase(key: str, output_dir: Path, args: argparse.Namespace) -> None:
         sys.exit(f"{exc}\n\n(override: --allow-incomplete-upstream)")
 
 
+def _gate_output_dir(args: argparse.Namespace) -> Path | None:
+    """The audit-output root this invocation will write under, or ``None``.
+
+    Mirrors what every phase handler computes for itself. ``None`` for the
+    commands that take no repo (``init``, ``config``) — there is no run to
+    sequence, so the phase gate has nothing to say about them.
+    """
+    out = getattr(args, "output_dir", None)
+    if out:
+        return Path(out).resolve()
+    repo = getattr(args, "repo", None)
+    if repo is None:
+        return None
+    try:
+        return Path(repo).resolve() / DEFAULT_OUTPUT_DIR
+    except OSError:
+        return None
+
+
+def _gate_phase_order(args: argparse.Namespace) -> Path | None:
+    """Refuse a phase-N command while an earlier phase is still open.
+
+    The coarse sequencing gate (see :mod:`audit_core.phase_closure`), applied
+    once at dispatch so it covers every subcommand rather than the eleven that
+    happen to declare their inputs. Returns the output root so the caller can
+    record the run afterwards.
+    """
+    from audit_core.phase_closure import check_phase_order
+
+    output_dir = _gate_output_dir(args)
+    if output_dir is None:
+        return None
+    if getattr(args, "allow_open_phases", False):
+        return output_dir
+    report = check_phase_order(getattr(args, "command", "") or "", output_dir)
+    if report is not None:
+        sys.exit(report.message(cli=True))
+    return output_dir
+
+
+def _record_phase_run(args: argparse.Namespace, output_dir: Path | None) -> None:
+    """Record the completed command in the phase ledger.
+
+    Called only after the handler returns normally: a command that exits
+    non-zero records nothing, so a failure can never close a phase.
+    """
+    from audit_core.phase_closure import canonical_tool, record_run
+    from audit_core.phase_inputs import PHASE_INPUTS, check_preconditions
+
+    if output_dir is None:
+        return
+    command = getattr(args, "command", "") or ""
+    key = canonical_tool(command)
+    if key is None:
+        return
+    # A producer that ran on an unmet upstream is recorded as such: it counts as
+    # accounted for — the phase moves on — but the ledger says degraded, and its
+    # artifact carries the stamp `validate` refuses to call clean.
+    status = "ran"
+    spec = next((s for s in PHASE_INPUTS.values() if s.mcp_tool == key), None)
+    if spec is not None and not check_preconditions(
+        spec.key, output_dir, reader=lambda p: _load_json(None, p, None, p.name),
+    ).ok():
+        status = "degraded"
+    try:
+        record_run(output_dir, key, via="cli", status=status)
+    except OSError:
+        pass
+
+
+def _cmd_phase_status(args: argparse.Namespace) -> None:
+    from audit_core.phase_closure import closure, gate_enabled
+
+    output_dir = _gate_output_dir(args)
+    if output_dir is None:
+        sys.exit("error: cannot resolve the audit output directory")
+    reports = [r.to_dict() for r in closure(output_dir)]
+    if args.phase:
+        reports = [r for r in reports if r["phase"] == args.phase]
+        if not reports:
+            sys.exit(f"error: unknown phase: {args.phase}")
+    print(json.dumps({
+        "gateEnabled": gate_enabled(),
+        "ledger": str(output_dir / "phase-ledger.json"),
+        "phases": reports,
+    }, indent=2))
+
+
+def _cmd_phase_waive(args: argparse.Namespace) -> None:
+    from audit_core.phase_closure import record_waiver
+
+    output_dir = _gate_output_dir(args)
+    if output_dir is None:
+        sys.exit("error: cannot resolve the audit output directory")
+    tools = tuple(
+        t.strip() for raw in args.tool for t in str(raw).split(",") if t.strip()
+    )
+    if not tools:
+        sys.exit("error: --tool needs at least one tool name")
+    try:
+        result = record_waiver(
+            output_dir, args.phase, tools, args.reason, via="cli",
+        )
+    except ValueError as exc:
+        sys.exit(f"error: {exc}")
+    print(json.dumps(result, indent=2))
+
+
+def _stamped(
+    key: str,
+    output_dir: Path,
+    data: dict,
+    *,
+    overrides: dict[str, Path | None] | None = None,
+) -> dict:
+    """*data* plus the ``incomplete`` stamp when *key*'s required inputs are unmet.
+
+    The CLI half of the degrade gate. ``_gate_phase`` stops a ``GATE_REFUSE``
+    phase outright; a ``GATE_DEGRADE`` phase runs and records that it ran short,
+    which is only true if the producer actually writes the stamp — it did not,
+    so ``validate`` was checking for a key nothing ever wrote. Wrap the dict at
+    the ``_emit`` call site, not around the inputs, so a producer that loads its
+    upstream ad hoc is covered without rewiring how it reads. (#3301)
+    """
+    from audit_core.phase_inputs import degrade_stamp
+
+    return {
+        **data,
+        **degrade_stamp(
+            key, output_dir,
+            reader=lambda p: _load_json(None, p, None, p.name),
+            overrides=overrides,
+        ),
+    }
+
+
 def _cmd_init(args: argparse.Namespace) -> None:
     from audit_core.init import init_output
 
@@ -2587,7 +2723,16 @@ def _cmd_review_planning(args: argparse.Namespace) -> None:
     tm_path = tm_dir / "threat-model.json"
     tm_path.parent.mkdir(parents=True, exist_ok=True)
     out = _merge_threat_model(existing_tm, result.to_dict())
-    _emit(tm_path, out, markdown=getattr(args, "markdown", False))
+    # The explicit `--<input>` flags are passed to the stamp as overrides too,
+    # so a run that supplied an input from a non-default path is not stamped for
+    # a file that was never meant to be there.
+    _emit(tm_path, _stamped("review_planning", output_dir, out, overrides={
+        "fingerprint": args.fingerprint,
+        "actors": args.actors,
+        "attack_surface": args.attack_surface,
+        "existing_tm": args.threat_model,
+        "scope": getattr(args, "scope", None),
+    }), markdown=getattr(args, "markdown", False))
 
 
 def _cmd_spec_reconstruction(args: argparse.Namespace) -> None:
@@ -3222,7 +3367,9 @@ def _cmd_state_machine_analysis(args: argparse.Namespace) -> None:
 
     out_path = tm_dir / "state-machine-analysis.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    _emit(out_path, result.to_dict(), markdown=_want_markdown(args))
+    _emit(out_path,
+          _stamped("state_machine_analysis", output_dir, result.to_dict()),
+          markdown=_want_markdown(args))
 
 
 def _cmd_cross_chain_code_scan(args: argparse.Namespace) -> None:
@@ -3295,6 +3442,63 @@ def _cmd_bytecode_evm_analysis(args: argparse.Namespace) -> None:
     _emit(sa_path, merged, markdown=getattr(args, "markdown", False))
 
 
+def _cmd_mythril_analysis(args: argparse.Namespace) -> None:
+    from audit_core.phases.p3_automated_triage.mythril_analysis import (
+        run_mythril_analysis,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    fp_dir = output_dir / "p1_fingerprinting"
+    triage_dir = output_dir / "p3_automated_triage"
+
+    scope = _load_json(
+        args.scope, output_dir / "p0_scoping" / "scope.json", repo / "scope.json",
+        "scope.json",
+    )
+    fingerprint = _load_json(
+        args.fingerprint, fp_dir / "fingerprint.json", None, "fingerprint.json",
+    )
+    attack_surface = _load_json(
+        args.attack_surface, fp_dir / "attack-surface.json", None, "attack-surface.json",
+    )
+    threat_model = _load_json(
+        args.threat_model,
+        output_dir / "p2_threat_modeling" / "threat-model.json",
+        None,
+        "threat-model.json",
+    )
+
+    result = run_mythril_analysis(
+        repo, scope, fingerprint, attack_surface, threat_model,
+        output_dir=triage_dir,
+        skip_tools=args.skip_tools,
+        max_targets=args.max_targets,
+        timeout_per_target=args.timeout_per_target,
+    )
+
+    # Merge into existing static-analysis.json if present, mirroring the sibling
+    # sub-steps: this pass contributes one run, it does not own the artifact.
+    sa_path = triage_dir / "static-analysis.json"
+    sa_path.parent.mkdir(parents=True, exist_ok=True)
+    existing: dict = {}
+    if sa_path.is_file():
+        try:
+            existing = json.loads(sa_path.read_text())
+        except (json.JSONDecodeError, OSError):
+            pass
+    merged = existing.copy()
+    merged["runs"] = existing.get("runs", []) + result.to_dict()["runs"]
+    if result.notes:
+        prev_notes = merged.get("notes", "")
+        merged["notes"] = (
+            f"{prev_notes}; {result.notes}".strip("; ") if prev_notes else result.notes
+        )
+    _emit(sa_path, merged, markdown=getattr(args, "markdown", False))
+
+
 def _cmd_triage_output(args: argparse.Namespace) -> None:
     from audit_core.phases.p3_automated_triage.triage_output import (
         run_triage_output,
@@ -3320,7 +3524,9 @@ def _cmd_triage_output(args: argparse.Namespace) -> None:
 
     triage_path = triage_dir / "triage.json"
     triage_path.parent.mkdir(parents=True, exist_ok=True)
-    _emit(triage_path, result.to_dict(), markdown=getattr(args, "markdown", False))
+    _emit(triage_path,
+          _stamped("triage_output", output_dir, result.to_dict()),
+          markdown=getattr(args, "markdown", False))
 
 
 def _cmd_fp_classification(args: argparse.Namespace) -> None:
@@ -5996,7 +6202,9 @@ def _cmd_lane_briefing(args: argparse.Namespace) -> None:
         ),
         output_dir=p4,
     )
-    _emit(p4 / "lane-briefing.json", result, markdown=getattr(args, "markdown", False))
+    _emit(p4 / "lane-briefing.json",
+          _stamped("lane_briefing", output_dir, result),
+          markdown=getattr(args, "markdown", False))
 
 
 def _cmd_lane_convergence(args: argparse.Namespace) -> None:
@@ -6081,7 +6289,10 @@ def _cmd_review_workspace(args: argparse.Namespace) -> None:
 
     out_path = p4 / "review-workspace.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    _emit(out_path, result.to_dict(), markdown=getattr(args, "markdown", False))
+    _emit(out_path,
+          _stamped("review_workspace", output_dir, result.to_dict(),
+                   overrides=overrides),
+          markdown=getattr(args, "markdown", False))
 
 
 # ── Phase 4C — Manual Findings Collection (Human-in-the-Loop) ───────────
@@ -6282,7 +6493,8 @@ def _cmd_remediation_check(args: argparse.Namespace) -> None:
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     merged_rem = merge_remediation(existing_rem or None, result.to_dict())
-    _emit(out_path, merged_rem, markdown=getattr(args, "markdown", False))
+    _emit(out_path, _stamped("remediation_check", output_dir, merged_rem),
+          markdown=getattr(args, "markdown", False))
 
 
 def _cmd_monitoring_setup(args: argparse.Namespace) -> None:
@@ -6340,7 +6552,8 @@ def _cmd_monitoring_setup(args: argparse.Namespace) -> None:
 
     out_path = p10_dir / "monitoring.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    _emit(out_path, result.to_dict(), markdown=getattr(args, "markdown", False))
+    _emit(out_path, _stamped("monitoring_setup", output_dir, result.to_dict()),
+          markdown=getattr(args, "markdown", False))
 
 
 def _cmd_remediation_review(args: argparse.Namespace) -> None:
@@ -6384,7 +6597,8 @@ def _cmd_remediation_review(args: argparse.Namespace) -> None:
 
     out_path = p9_dir / "remediation-review.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    _emit(out_path, result.to_dict(), markdown=getattr(args, "markdown", False))
+    _emit(out_path, _stamped("remediation_review", output_dir, result.to_dict()),
+          markdown=getattr(args, "markdown", False))
 
 
 def _cmd_remediation_finalize(args: argparse.Namespace) -> None:
@@ -6436,7 +6650,8 @@ def _cmd_remediation_finalize(args: argparse.Namespace) -> None:
 
     out_path = p9_dir / "remediation.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    _emit(out_path, result.to_dict(), markdown=getattr(args, "markdown", False))
+    _emit(out_path, _stamped("remediation_finalize", output_dir, result.to_dict()),
+          markdown=getattr(args, "markdown", False))
 
 
 def _cmd_monitor_scaffold(args: argparse.Namespace) -> None:
@@ -6793,6 +7008,14 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         "--config", type=Path, default=None, dest="config_path",
         help=f"Config file path (default: ./{CONFIG_NAME} if present)",
     )
+    parser.add_argument(
+        "--allow-open-phases", action="store_true",
+        help=(
+            "Run this command even though an earlier phase still has unaccounted "
+            "tools (see `audit-core phase-status`). One-shot override of the "
+            "phase-order gate; the phase stays open for the next command."
+        ),
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
     # ── init ────────────────────────────────────────────────────────────
@@ -6840,6 +7063,45 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         "--json", action="store_true", help="Emit JSON instead of a report"
     )
     p_doctor.set_defaults(func=_cmd_doctor)
+
+    p_pstatus = sub.add_parser(
+        "phase-status",
+        help="Show what each phase still has open for the phase-order gate "
+             "(run / skipped / degraded / waived vs unaccounted)",
+    )
+    p_pstatus.add_argument("repo", type=Path, help="Path to the target repository")
+    p_pstatus.add_argument(
+        "--phase", default="", help="Limit the report to one phase (p0..p10)",
+    )
+    p_pstatus.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_pstatus.set_defaults(func=_cmd_phase_status)
+
+    p_pwaive = sub.add_parser(
+        "phase-waive",
+        help="Record a phase's tool as not applicable to this target, with a "
+             "reason, so the phase can close honestly",
+    )
+    p_pwaive.add_argument("repo", type=Path, help="Path to the target repository")
+    p_pwaive.add_argument(
+        "--phase", required=True, help="Phase the tool belongs to (p0..p10)",
+    )
+    p_pwaive.add_argument(
+        "--tool", action="append", default=[], required=True, metavar="NAME",
+        help='Tool to waive; repeatable, comma-separated, or "*" for everything '
+             "still open in the phase",
+    )
+    p_pwaive.add_argument(
+        "--reason", required=True,
+        help="Why the tool does not apply to this target (recorded in the ledger)",
+    )
+    p_pwaive.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_pwaive.set_defaults(func=_cmd_phase_waive)
 
     p_tools = sub.add_parser(
         "tools",
@@ -8287,6 +8549,39 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help="Skip external tools (heimdall, mythril, panoramix)",
     )
     p_bea.set_defaults(func=_cmd_bytecode_evm_analysis)
+
+    # ── 3.1.5 mythril-analysis ─────────────────────────────────────────
+    p_myth = sub.add_parser(
+        "mythril-analysis",
+        aliases=["myth-analysis"],
+        help="Phase 3.1.5 — mythril symbolic execution → static-analysis.json",
+    )
+    p_myth.add_argument("repo", type=Path, help="Path to the target repository")
+    p_myth.add_argument("--scope", type=Path, default=None)
+    p_myth.add_argument("--fingerprint", type=Path, default=None)
+    p_myth.add_argument(
+        "--attack-surface", type=Path, default=None, dest="attack_surface",
+    )
+    p_myth.add_argument(
+        "--threat-model", type=Path, default=None, dest="threat_model",
+    )
+    p_myth.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_myth.add_argument(
+        "--skip-tools", action="store_true", help="Skip mythril",
+    )
+    p_myth.add_argument(
+        "--max-targets", type=int, default=10, dest="max_targets",
+        help="Contracts to analyse before capping (default: 10). Files beyond "
+             "the cap are recorded as UNKNOWN, not clean.",
+    )
+    p_myth.add_argument(
+        "--timeout-per-target", type=int, default=600, dest="timeout_per_target",
+        help="Seconds allowed per contract (default: 600)",
+    )
+    p_myth.set_defaults(func=_cmd_mythril_analysis)
 
     # ── 3.1.4 viz-arch-extraction ──────────────────────────────────────
     p_vae = sub.add_parser(
@@ -10345,7 +10640,12 @@ def main() -> None:
     # help text false. Either spelling now enables it. (#2981)
     if getattr(args, "markdown_local", False):
         args.markdown = True
+    # Sequencing gate before the work, ledger entry after it: a command that
+    # raises or exits non-zero never records, so a failed run leaves its phase
+    # open. (#3301)
+    gate_output = _gate_phase_order(args)
     args.func(args)
+    _record_phase_run(args, gate_output)
 
 
 if __name__ == "__main__":

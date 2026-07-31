@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import subprocess
 from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 from audit_core.models import Environment
 from audit_core.phases.p1_fingerprinting.environment_setup import (
@@ -14,6 +16,20 @@ from audit_core.phases.p1_fingerprinting.environment_setup import (
 def _write(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content)
+
+
+# The untrusted-build gate now resolves off whether this host can isolate the
+# target's code (#3332), so a test that wants either branch has to say which
+# host it is testing on instead of inheriting the CI machine's. Patched at
+# `untrusted`, where the gate reads it.
+def _no_sandbox():
+    """A host with no bwrap/sandbox-exec — the gate's refuse-without-consent path."""
+    return patch("audit_core.untrusted.sandbox_backend", return_value="")
+
+
+def _with_sandbox(backend: str = "bwrap"):
+    """A host that can confine the target's code — the gate's run-isolated path."""
+    return patch("audit_core.untrusted.sandbox_backend", return_value=backend)
 
 
 def test_detect_foundry(tmp_path: Path) -> None:
@@ -231,8 +247,6 @@ soroban-sdk = "21.0.0"
 # ── #1800: untrusted-build safety ───────────────────────────────────────────
 
 import os  # noqa: E402
-import subprocess  # noqa: E402
-from unittest.mock import MagicMock, patch  # noqa: E402
 
 _ES = "audit_core.phases.p1_fingerprinting.environment_setup"
 
@@ -242,7 +256,7 @@ def _fake_run(responses: dict):
 
     calls: list[list[str]] = []
 
-    def fake_run(cmd, cwd, timeout=600, env=None):
+    def fake_run(cmd, cwd, timeout=600, env=None, **_kw):
         calls.append(list(cmd))
         key = " ".join(cmd)
         for prefix, (rc, out, err) in responses.items():
@@ -254,18 +268,83 @@ def _fake_run(responses: dict):
     return fake_run
 
 
-def test_untrusted_build_disabled_by_default(tmp_path: Path) -> None:
-    # #1800 HIGH: with no explicit opt-in, no build/test tool is executed and a
-    # warning note is recorded — the target's code never runs on the host.
+def test_untrusted_build_refused_when_the_host_cannot_isolate(tmp_path: Path) -> None:
+    # #1800/#3332 HIGH: with no sandbox backend and no explicit opt-in, no
+    # build/test tool is executed — the target's code never runs on the host —
+    # and the note says so rather than leaving buildSuccess=False to read as
+    # "this target does not compile".
     (tmp_path / "foundry.toml").write_text("[profile.default]")
     mock_run = MagicMock()
     with patch.dict(
         "os.environ", {"AUDIT_CORE_ALLOW_UNTRUSTED_BUILD": ""}
-    ), patch(f"{_ES}.which", return_value=True), patch(f"{_ES}.run", mock_run):
+    ), _no_sandbox(), patch(f"{_ES}.which", return_value=True), \
+            patch(f"{_ES}.run", mock_run):
+        env = run_environment_setup(tmp_path, {}, {})
+    assert mock_run.call_count == 0
+    assert "NOT ATTEMPTED" in env.notes
+    assert "no sandbox backend" in env.notes
+    assert env.buildSuccess is False
+
+
+def test_untrusted_build_runs_isolated_without_a_prompt(tmp_path: Path) -> None:
+    # #3332 HIGH: the gate is about isolation, not permission. On a host that
+    # CAN confine the target's code, the build runs with no opt-in — because
+    # refusing here is what pushed operators to run the same build by hand
+    # outside the framework, with no sandbox, no env allowlist and no caps.
+    (tmp_path / "foundry.toml").write_text("[profile.default]")
+    mock_run = MagicMock(
+        return_value=subprocess.CompletedProcess([], 0, stdout="", stderr="")
+    )
+    with patch.dict(
+        "os.environ", {"AUDIT_CORE_ALLOW_UNTRUSTED_BUILD": ""}
+    ), _with_sandbox("bwrap"), patch(f"{_ES}.which", return_value=True), \
+            patch(f"{_ES}.run", mock_run):
+        env = run_environment_setup(
+            tmp_path, {}, {}, skip_tests=True, skip_coverage=True
+        )
+    assert mock_run.call_count > 0
+    assert "ISOLATED under bwrap" in env.notes
+
+
+def test_isolated_build_actually_requests_the_sandbox(tmp_path: Path) -> None:
+    # #3332 HIGH: the pre-fix gate asked for consent and then ran the build with
+    # the auditor's full ambient authority anyway, because AUDIT_CORE_SANDBOX
+    # defaults to `off` and no build call site requested isolation. Consent
+    # without isolation is a prompt, not a boundary — so assert the policy the
+    # build steps actually run under, not merely that a note was written.
+    (tmp_path / "foundry.toml").write_text("[profile.default]")
+    seen: dict[str, object] = {}
+
+    def spy_run(cmd, cwd, timeout=600, env=None, **_kw):
+        import os as _os
+        seen["policy"] = _os.environ.get("AUDIT_CORE_SANDBOX")
+        return subprocess.CompletedProcess(cmd, 0, stdout="{}", stderr="")
+
+    with patch.dict("os.environ", {"AUDIT_CORE_ALLOW_UNTRUSTED_BUILD": ""}), \
+            _no_sandbox(), \
+            _with_sandbox("bwrap"), patch(f"{_ES}.which", return_value=True), \
+            patch(f"{_ES}.run", spy_run):
+        run_environment_setup(
+            tmp_path, {}, {}, skip_tests=True, skip_coverage=True
+        )
+
+    # `require`, not `auto`: the gate already established a backend exists, so a
+    # backend that disappears mid-run must refuse rather than silently run bare.
+    assert seen["policy"] == "require"
+
+
+def test_explicit_opt_out_refuses_even_with_a_sandbox(tmp_path: Path) -> None:
+    # #3332: an operator who wants the pre-fix default back sets the var to a
+    # false-y value, and then the target's code never runs, backend or not.
+    (tmp_path / "foundry.toml").write_text("[profile.default]")
+    mock_run = MagicMock()
+    with patch.dict(
+        "os.environ", {"AUDIT_CORE_ALLOW_UNTRUSTED_BUILD": "never"}
+    ), _with_sandbox("bwrap"), patch(f"{_ES}.which", return_value=True), \
+            patch(f"{_ES}.run", mock_run):
         env = run_environment_setup(tmp_path, {}, {})
     assert mock_run.call_count == 0
     assert "DISABLED" in env.notes
-    assert env.buildSuccess is False
 
 
 def test_untrusted_build_scrubs_env_and_disables_ffi(tmp_path: Path) -> None:
@@ -275,7 +354,7 @@ def test_untrusted_build_scrubs_env_and_disables_ffi(tmp_path: Path) -> None:
     (tmp_path / "foundry.toml").write_text("[profile.default]\nffi = true")
     seen: dict[str, object] = {}
 
-    def spy_run(cmd, cwd, timeout=600, env=None):
+    def spy_run(cmd, cwd, timeout=600, env=None, **_kw):
         import os as _os
         seen["secret"] = _os.environ.get("MY_SECRET_TOKEN")
         seen["ffi"] = _os.environ.get("FOUNDRY_FFI")
@@ -505,6 +584,7 @@ def test_push0_risk_fires_without_the_untrusted_build(tmp_path: Path) -> None:
     _write(tmp_path / "contracts" / "V.sol",
            "pragma solidity ^0.8.24;\ncontract V {}\n")
     with patch.dict("os.environ", {"AUDIT_CORE_ALLOW_UNTRUSTED_BUILD": ""}), \
+            _no_sandbox(), \
             patch(f"{_ES}.which", return_value=True), patch(f"{_ES}.run", MagicMock()):
         env = run_environment_setup(
             tmp_path, {"chains": [{"name": "zkSync Era"}]}, {})
@@ -519,6 +599,7 @@ def test_push0_risk_from_pragmas_alone(tmp_path: Path) -> None:
     _write(tmp_path / "src" / "V.sol",
            "pragma solidity 0.8.26;\ncontract V {}\n")
     with patch.dict("os.environ", {"AUDIT_CORE_ALLOW_UNTRUSTED_BUILD": ""}), \
+            _no_sandbox(), \
             patch(f"{_ES}.which", return_value=True), patch(f"{_ES}.run", MagicMock()):
         env = run_environment_setup(tmp_path, {"chains": ["polygon-zkevm"]}, {})
     assert "0.8.26" in env.compilerVersions
@@ -534,6 +615,7 @@ def test_explicit_nulls_in_scope_do_not_crash(tmp_path: Path) -> None:
                   {"target": {}, "chains": None, "inScope": None},
                   {"target": None, "chains": None, "inScope": None}):
         with patch.dict("os.environ", {"AUDIT_CORE_ALLOW_UNTRUSTED_BUILD": ""}), \
+            _no_sandbox(), \
                 patch(f"{_ES}.which", return_value=True), \
                 patch(f"{_ES}.run", MagicMock()):
             env = run_environment_setup(tmp_path, scope, {"submodules": None})
@@ -864,7 +946,7 @@ def test_npx_discovery_does_not_mutate_the_process_path(tmp_path: Path) -> None:
     (tmp_path / "hardhat.config.js").write_text("module.exports = {}")
     seen: list[dict | None] = []
 
-    def spy_run(cmd, cwd, timeout=600, env=None):
+    def spy_run(cmd, cwd, timeout=600, env=None, **_kw):
         seen.append(env)
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
@@ -896,6 +978,7 @@ def test_not_attempted_build_does_not_read_as_a_failed_build(
     (tmp_path / "foundry.toml").write_text("[profile.default]")
     mock_run = MagicMock()
     with patch.dict("os.environ", {"AUDIT_CORE_ALLOW_UNTRUSTED_BUILD": ""}), \
+            _no_sandbox(), \
             patch(f"{_ES}.which", return_value=True), patch(f"{_ES}.run", mock_run):
         env = run_environment_setup(tmp_path, {}, {})
     assert mock_run.call_count == 0
@@ -929,7 +1012,10 @@ class TestBuildStatusTriState:
         monkeypatch.delenv("AUDIT_CORE_ALLOW_UNTRUSTED_BUILD", raising=False)
         (tmp_path / "foundry.toml").write_text("[profile.default]\n")
         (tmp_path / "src").mkdir()
-        env = run_environment_setup(tmp_path, {}, {}, output_dir=tmp_path / "out")
+        with _no_sandbox():
+            env = run_environment_setup(
+                tmp_path, {}, {}, output_dir=tmp_path / "out"
+            )
         assert env.buildStatus == "not-attempted"
         assert env.buildSuccess is False
 

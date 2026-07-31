@@ -1,0 +1,187 @@
+"""Tests for Phase 3.1.5 — Mythril as its own pass (#3334).
+
+Mythril used to run inside ``standard_static_analyzers``. It is symbolic
+execution — minutes per contract against seconds for every other analyzer in
+that pass, and self-capped at 10 targets because it cannot cover a codebase — so
+it set the whole pass's wall-clock and pushed it past the MCP 120s foreground
+limit, delaying the cheap high-signal analyzers triage actually keys off.
+
+These tests pin the two halves of that split: the bundled pass must no longer
+invoke mythril, and the standalone pass must invoke it over the *same* targets
+it would have had before, so the split changed *when* it runs and never *what*
+it looks at.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from unittest.mock import patch
+
+from audit_core.models import StaticAnalysisRun
+from audit_core.phases.p3_automated_triage.mythril_analysis import (
+    run_mythril_analysis,
+)
+
+_MOD = "audit_core.phases.p3_automated_triage.mythril_analysis"
+_SSA = "audit_core.phases.p3_automated_triage.standard_static_analyzers"
+
+
+def _project(tmp_path: Path) -> Path:
+    (tmp_path / "contracts").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "contracts" / "Vault.sol").write_text(
+        "pragma solidity 0.7.6;\ncontract Vault { function f() external {} }\n"
+    )
+    (tmp_path / "hardhat.config.js").write_text("module.exports = {}")
+    return tmp_path
+
+
+def _run(**kwargs) -> StaticAnalysisRun:
+    return StaticAnalysisRun(tool="mythril", command="myth analyze", findings=[])
+
+
+# ── the bundled pass no longer pays for it ─────────────────────────────────
+
+
+def test_standard_analyzers_no_longer_invoke_mythril(tmp_path):
+    # The point of the split: the fast pass must not wait on the slow tool.
+    from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
+        run_standard_static_analyzers,
+    )
+
+    repo = _project(tmp_path)
+    with patch(f"{_SSA}.which", return_value=True), \
+            patch(f"{_SSA}.run_mythril") as mock_myth, \
+            patch(f"{_SSA}.run_slither", side_effect=lambda *a, **k: _run()), \
+            patch(f"{_SSA}.run_aderyn", side_effect=lambda *a, **k: _run()), \
+            patch(f"{_SSA}.run_wake", side_effect=lambda *a, **k: _run()), \
+            patch(f"{_SSA}.run_solhint", side_effect=lambda *a, **k: _run()):
+        run_standard_static_analyzers(
+            repo, {}, {}, {}, {}, output_dir=tmp_path / "out",
+        )
+    mock_myth.assert_not_called()
+
+
+# ── the standalone pass still runs it, over the same targets ───────────────
+
+
+def test_standalone_pass_invokes_mythril(tmp_path):
+    repo = _project(tmp_path)
+    with patch(f"{_MOD}.which", return_value=True), \
+            patch(f"{_MOD}.run_mythril", side_effect=lambda *a, **k: _run()) as m:
+        result = run_mythril_analysis(
+            repo, {}, {}, {}, {}, output_dir=tmp_path / "out",
+        )
+    m.assert_called_once()
+    assert [r.tool for r in result.runs] == ["mythril"]
+
+
+def test_source_targets_match_the_pre_split_selection(tmp_path):
+    # Same target set as the bundled pass used: in-scope .sol rebased onto the
+    # detected Solidity project root. A split that quietly narrowed coverage
+    # would be a silent loss, not a speedup.
+    repo = _project(tmp_path)
+    seen: dict = {}
+
+    def spy(root, sol_files, **kwargs):
+        seen["root"] = root
+        seen["files"] = list(sol_files)
+        seen["addresses"] = kwargs.get("addresses")
+        return _run()
+
+    with patch(f"{_MOD}.which", return_value=True), \
+            patch(f"{_MOD}.run_mythril", side_effect=spy):
+        run_mythril_analysis(repo, {}, {}, {}, {}, output_dir=tmp_path / "out")
+
+    assert any("Vault.sol" in f for f in seen["files"]), seen["files"]
+    assert seen["addresses"] == []
+
+
+def test_falls_back_to_scope_addresses_when_no_sources(tmp_path):
+    # Bytecode-only target: the pre-split call passed scope addresses whenever
+    # there were no in-scope sources, and that has to survive the move.
+    repo = tmp_path
+    (repo / "contracts").mkdir(exist_ok=True)
+    scope = {"chains": [{"name": "ethereum", "addresses": ["0x" + "ab" * 20]}]}
+    seen: dict = {}
+
+    def spy(root, sol_files, **kwargs):
+        seen["addresses"] = kwargs.get("addresses")
+        return _run()
+
+    with patch(f"{_MOD}.which", return_value=True), \
+            patch(f"{_MOD}.run_mythril", side_effect=spy):
+        run_mythril_analysis(repo, scope, {}, {}, {}, output_dir=tmp_path / "out")
+
+    assert seen["addresses"] == ["0x" + "ab" * 20]
+
+
+# ── degradation contract ───────────────────────────────────────────────────
+
+
+def test_absent_binary_degrades_without_a_run(tmp_path):
+    repo = _project(tmp_path)
+    with patch(f"{_MOD}.which", return_value=False), \
+            patch(f"{_MOD}.run_mythril") as m:
+        result = run_mythril_analysis(
+            repo, {}, {}, {}, {}, output_dir=tmp_path / "out",
+        )
+    m.assert_not_called()
+    assert result.runs == []
+
+
+def test_skip_tools_suppresses_the_run(tmp_path):
+    repo = _project(tmp_path)
+    with patch(f"{_MOD}.which", return_value=True), \
+            patch(f"{_MOD}.run_mythril") as m:
+        result = run_mythril_analysis(
+            repo, {}, {}, {}, {}, output_dir=tmp_path / "out", skip_tools=True,
+        )
+    m.assert_not_called()
+    assert result.runs == []
+
+
+def test_caps_are_forwarded(tmp_path):
+    # The cap is what makes mythril tractable, and it is what makes an empty
+    # result UNKNOWN rather than clean — so it has to be reachable from both
+    # entrypoints, not hardcoded.
+    repo = _project(tmp_path)
+    seen: dict = {}
+
+    def spy(root, sol_files, **kwargs):
+        seen.update(kwargs)
+        return _run()
+
+    with patch(f"{_MOD}.which", return_value=True), \
+            patch(f"{_MOD}.run_mythril", side_effect=spy):
+        run_mythril_analysis(
+            repo, {}, {}, {}, {}, output_dir=tmp_path / "out",
+            max_targets=3, timeout_per_target=42,
+        )
+    assert seen["max_targets"] == 3
+    assert seen["timeout_per_target"] == 42
+
+
+# ── CLI ⇄ MCP parity ───────────────────────────────────────────────────────
+
+
+def test_cli_subcommand_registered():
+    from audit_core.cli import build_parser
+
+    parser = build_parser(include_packs=False)
+    choices = next(
+        a.choices for a in parser._actions if getattr(a, "choices", None)
+    )
+    assert "mythril-analysis" in choices
+
+
+def test_mcp_tool_is_in_phase_p3():
+    # It must stay a registered p3 tool: the ledger still has to demand it be
+    # run / skipped / degraded / waived, or splitting it out would turn a slow
+    # tool into a silently-absent one.
+    import inspect
+
+    from audit_core.mcp_phases import group_for
+    from audit_core.mcp_server import mythril_analysis
+
+    fn = getattr(mythril_analysis, "fn", mythril_analysis)
+    assert group_for("mythril_analysis", inspect.getdoc(fn) or "") == "p3"

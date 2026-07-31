@@ -127,7 +127,7 @@ def test_all_tools_registered() -> None:
         "assumption_liveness_analysis",
         "scenario_harness_generator",
         "standard_static_analyzers", "custom_pattern_matching",
-        "bytecode_evm_analysis", "viz_arch_extraction",
+        "bytecode_evm_analysis", "mythril_analysis", "viz_arch_extraction",
         "rounding_scan", "reentrancy",
         "oracle_scan", "arithmetic_scan", "interval_scan", "access_scan", "proxy_scan",
         # Registered in #3301 — sound-analysis passes that had no CLI subcommand
@@ -212,6 +212,9 @@ def test_all_tools_registered() -> None:
         "tools_report",
         # phase-gating control tools (audit_core.mcp_phases)
         "list_tool_groups", "set_phase", "set_verbosity",
+        # phase-order gate (audit_core.phase_closure) — core, so a blocked
+        # phase can always be diagnosed and closed out from inside it.
+        "phase_status", "phase_waive",
     ]
     for name in expected:
         assert name in tools, f"missing tool: {name}"

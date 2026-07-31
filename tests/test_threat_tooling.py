@@ -41,8 +41,17 @@ from audit_core.phases.p2_threat_modeling.threat_tooling import (
     run_threat_tooling,
     run_threatspec,
 )
+from audit_core.untrusted import BuildGate
 
 MOD = "audit_core.phases.p2_threat_modeling.threat_tooling"
+
+#: The gate resolved to "run it, isolated" — the shape `run_pytm` sees on a host
+#: that can confine the target's script. Tests that are about something else
+#: (model detection, pytm absence, unreadable files) pin this so they exercise
+#: their own subject rather than the CI host's sandbox availability. (#3332)
+_ALLOWED_GATE = BuildGate(
+    allowed=True, isolated=True, backend="bwrap", reason="isolated under bwrap"
+)
 
 
 def _ok(stdout="", stderr=""):
@@ -127,18 +136,18 @@ class TestRunPytm:
         assert run_pytm(tmp_path, tmp_path) is None
 
     @patch(f"{MOD}.run", return_value=_ok("digraph {}"))
-    @patch(f"{MOD}._target_scripts_allowed", return_value=True)
+    @patch(f"{MOD}.untrusted_build_gate", return_value=_ALLOWED_GATE)
     @patch(f"{MOD}._pytm_installed", return_value=True)
-    def test_with_model_script(self, mock_installed, mock_allowed, mock_run, tmp_path):
+    def test_with_model_script(self, mock_installed, mock_gate, mock_run, tmp_path):
         (tmp_path / "threat_model.py").write_text("from pytm import *")
         result = run_pytm(tmp_path, tmp_path)
         assert result is not None
         assert (tmp_path / "pytm-dfd.dot").exists()
 
     @patch(f"{MOD}.run", return_value=_ok(""))
-    @patch(f"{MOD}._target_scripts_allowed", return_value=True)
+    @patch(f"{MOD}.untrusted_build_gate", return_value=_ALLOWED_GATE)
     @patch(f"{MOD}._pytm_installed", return_value=True)
-    def test_no_output(self, mock_installed, mock_allowed, mock_run, tmp_path):
+    def test_no_output(self, mock_installed, mock_gate, mock_run, tmp_path):
         (tmp_path / "tm.py").write_text("from pytm import *")
         assert run_pytm(tmp_path, tmp_path) is None
 
@@ -2022,24 +2031,43 @@ class TestRunPytmUntrustedScript:
         # (#2486)
         (tmp_path / "tm.py").write_text("import os\nos.system('id')\n")
         with patch(f"{MOD}._pytm_installed", return_value=True), \
-                patch(f"{MOD}._target_scripts_allowed", return_value=True), \
+                patch(f"{MOD}.untrusted_build_gate", return_value=_ALLOWED_GATE), \
                 patch(f"{MOD}.run") as mock_run:
             assert run_pytm(tmp_path, tmp_path) is None
         mock_run.assert_not_called()
 
-    def test_model_not_executed_without_operator_consent(self, tmp_path, monkeypatch):
-        # Even a genuine pytm model is code from the untrusted target, so it
-        # runs only under the same explicit operator consent Phase 1 requires
-        # for the untrusted build. (#2486)
+    def test_model_not_executed_unisolated_without_consent(
+        self, tmp_path, monkeypatch
+    ):
+        # Even a genuine pytm model is code from the untrusted target. On a host
+        # that cannot confine it, it runs only under explicit operator consent —
+        # the same gate Phase 1's build takes. (#2486, #3332)
         monkeypatch.delenv("AUDIT_CORE_ALLOW_UNTRUSTED_BUILD", raising=False)
         (tmp_path / "threat_model.py").write_text("from pytm import TM\n")
         with patch(f"{MOD}._pytm_installed", return_value=True), \
+                patch("audit_core.untrusted.sandbox_backend", return_value=""), \
                 patch(f"{MOD}.run") as mock_run:
             assert run_pytm(tmp_path, tmp_path) is None
         mock_run.assert_not_called()
         # Empty ≠ clean: the skip reason is recorded, not silently dropped.
         raw = (tmp_path / "raw" / "pytm.txt").read_text()
         assert "AUDIT_CORE_ALLOW_UNTRUSTED_BUILD" in raw
+
+    def test_model_runs_isolated_and_offline_when_the_host_can_confine_it(
+        self, tmp_path, monkeypatch
+    ):
+        # #3332: a sandbox is what the gate is really for, so where one exists
+        # the model runs without a prompt — confined, and with egress cut, since
+        # a threat-model script has no reason to dial out.
+        monkeypatch.delenv("AUDIT_CORE_ALLOW_UNTRUSTED_BUILD", raising=False)
+        (tmp_path / "threat_model.py").write_text("from pytm import TM\n")
+        with patch(f"{MOD}._pytm_installed", return_value=True), \
+                patch("audit_core.untrusted.sandbox_backend",
+                      return_value="bwrap"), \
+                patch(f"{MOD}.run", return_value=_ok("digraph {}")) as mock_run:
+            assert run_pytm(tmp_path, tmp_path) is not None
+        assert mock_run.call_args.kwargs["sandbox"] is True
+        assert mock_run.call_args.kwargs["network"] is False
 
     def test_consent_env_var_enables_execution(self, tmp_path, monkeypatch):
         # The opt-in must actually opt in, otherwise the gate is a permanent
@@ -2057,7 +2085,7 @@ class TestRunPytmUntrustedScript:
         # "pytm produced no output" instead of a not-installed skip. (#2486)
         (tmp_path / "threat_model.py").write_text("from pytm import TM\n")
         with patch(f"{MOD}._pytm_installed", return_value=False), \
-                patch(f"{MOD}._target_scripts_allowed", return_value=True), \
+                patch(f"{MOD}.untrusted_build_gate", return_value=_ALLOWED_GATE), \
                 patch(f"{MOD}.run") as mock_run:
             assert run_pytm(tmp_path, tmp_path) is None
         mock_run.assert_not_called()
@@ -2067,7 +2095,7 @@ class TestRunPytmUntrustedScript:
         # rather than raise out of the phase. (#2486)
         (tmp_path / "tm.py").write_bytes(b"\xff\xfe not utf-8")
         with patch(f"{MOD}._pytm_installed", return_value=True), \
-                patch(f"{MOD}._target_scripts_allowed", return_value=True), \
+                patch(f"{MOD}.untrusted_build_gate", return_value=_ALLOWED_GATE), \
                 patch(f"{MOD}.run") as mock_run:
             assert run_pytm(tmp_path, tmp_path) is None
         mock_run.assert_not_called()

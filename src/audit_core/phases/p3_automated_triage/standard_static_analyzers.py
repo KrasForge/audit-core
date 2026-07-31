@@ -3243,12 +3243,16 @@ def run_standard_static_analyzers(
             _log("solhint not found — skipping")
 
         # Layer 3: research / specialized
-        if which("myth"):
-            addr_targets = _scope_addresses(scope) if not sol_files else []
-            runs.append(run_mythril(
-                sol_root, sol_files_rooted, addresses=addr_targets, output_dir=output_dir))
-        else:
-            _log("mythril not found — skipping")
+        #
+        # mythril is NOT run here. It is symbolic execution — minutes per
+        # contract against seconds for everything above, and self-capped at 10
+        # targets because it cannot cover a codebase — so bundling it made this
+        # whole pass as slow as its slowest member and pushed it past the MCP
+        # foreground limit, delaying the fast analyzers triage actually keys
+        # off. It is its own registered p3 pass now: `mythril_analysis` /
+        # `audit-core mythril-analysis`, folding into the same
+        # static-analysis.json. Still ledger-tracked, so it cannot silently sit
+        # out — only deliberately deferred. (#3334)
 
         # Layer 2: competition / specialised
         if which("4naly3er"):

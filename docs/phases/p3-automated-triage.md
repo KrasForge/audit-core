@@ -87,7 +87,7 @@ its severities, and its per-detector logic.
 
 ## Tools
 
-`set_phase("p3")` keeps the **orchestration** group visible (14 tools; 28 counting the
+`set_phase("p3")` keeps the **orchestration** group visible (15 tools; 31 counting the
 always-on `core` utilities) and hides the 69 scanners; `scan_all` deliberately lives in
 `p3` (not `p3-scan`), so it stays visible and still runs every curated pass. Full schemas:
 [MCP reference › p3](../mcp-reference.md); CLI names:
@@ -98,6 +98,7 @@ always-on `core` utilities) and hides the 69 scanners; `scan_all` deliberately l
 | `standard_static_analyzers` | Wrapped Slither / Aderyn / Wake / solhint / Mythril / semgrep → `static-analysis.json` |
 | `custom_pattern_matching` | Semgrep categories / CodeQL / custom Slither detectors → `static-analysis.json` |
 | `bytecode_evm_analysis` | Bytecode / EVM analysis (Heimdall, Mythril bytecode, Panoramix) |
+| `mythril_analysis` | Mythril symbolic execution — its own pass, not part of `standard_static_analyzers`: minutes per contract, self-caps at 10 targets |
 | `viz_arch_extraction` | Visualization & architecture extraction → `visualizations.json` |
 | `scan_all` | Run every curated source-level `*_scan` pass in one shot |
 | `reentrancy` | Dedicated reentrancy pass (classic / read-only / cross-function) |
