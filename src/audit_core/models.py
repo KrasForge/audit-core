@@ -1087,9 +1087,26 @@ class ReturnValueAssumption:
 
 @dataclass
 class ValueCustody:
+    """Where the contract holds value.
+
+    ``direct`` / ``external`` / ``accountingOnly`` are display strings for a human
+    reader ("contracts/TransactionManager.sol (bridge custody: relayer)") and are
+    kept unchanged. They are not actionable: they name a file and a guessed role,
+    never the ledger, its key path, or which token.
+
+    ``ledgers`` and ``custodiedAssets`` are that same custody as **structure** —
+    each ledger with its declared type, key path, file:line and the functions
+    that credit and debit it. Added, not substituted: the prose stays for the
+    reader, the structure is what a solvency property, a lane briefing and the
+    economic model can actually consume. (#3323)
+    """
+
     direct: list[str] = field(default_factory=list)
     external: list[str] = field(default_factory=list)
     accountingOnly: list[str] = field(default_factory=list)
+    ledgers: list[dict] = field(default_factory=list)
+    custodiedAssets: list[dict] = field(default_factory=list)
+    custodyNote: str = ""
 
 
 @dataclass

@@ -182,6 +182,45 @@ def _approves_caller_chosen_spender(source_text: str) -> bool:
     return False
 
 
+def facts_from_custody(custody: dict, source_text: str = "") -> StructuralFacts:
+    """Build the facts from ``value-flow.json``'s **structured** custody. (#3323)
+
+    The families re-derived value-holding state from source because custody was a
+    display string with no ledger name in it. Now that ``valueCustody.ledgers``
+    carries the name, type and credit/debit sites, consume it — one producer owns
+    the extraction and the family binds to the same ledger the rest of the
+    pipeline is talking about.
+
+    ``source_text`` still supplies the facts custody does not model (the
+    caller-chosen approval, the per-holder list). An empty or structure-less
+    custody block falls back to :func:`extract_facts` entirely, so a run against
+    an older artifact is unchanged rather than silently factless.
+    """
+    ledgers = (custody or {}).get("ledgers")
+    if not isinstance(ledgers, list) or not ledgers:
+        return extract_facts(source_text)
+
+    names = tuple(
+        str(x.get("name"))
+        for x in ledgers
+        if isinstance(x, dict) and x.get("name")
+        # Only a *keyed* ledger aggregates over holders; a scalar total is not a
+        # per-holder claim and summing it over the actor set would be nonsense.
+        and x.get("keyPath")
+    )
+    assets = (custody or {}).get("custodiedAssets") or []
+    kinds = {a.get("kind") for a in assets if isinstance(a, dict)}
+    base = extract_facts(source_text)
+    return StructuralFacts(
+        ledgers=names or base.ledgers,
+        per_holder_lists=base.per_holder_lists,
+        grants_allowance=base.grants_allowance,
+        custodies_value=bool(kinds) or base.custodies_value,
+        token_accessor=base.token_accessor,
+        holds_native=("native" in kinds) or base.holds_native,
+    )
+
+
 def extract_facts(source_text: str) -> StructuralFacts:
     """Read the structural facts a family can key on out of *source_text*."""
     ledgers = tuple(dict.fromkeys(_LEDGER_RE.findall(source_text)))
