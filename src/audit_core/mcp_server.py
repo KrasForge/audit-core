@@ -1249,6 +1249,18 @@ async def storage_layout_viz(
     fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
     viz = _upstream(o, "p1_fingerprinting", "visualizations.json")
     result = run_storage_layout_viz(r, scope, env, fp, viz, output_dir=p1, skip_tools=skip_tools)
+    # Capture the audited commit's layout as the UPGRADE BASELINE. This module is
+    # documented as "storage layout extraction and upgrade baseline" and never
+    # wrote the second half, so `storage_layout_diff` had nothing to compare
+    # against and was permanently N/A — taking the one mechanical upgrade-safety
+    # check p9 can make with it. (#3312)
+    from audit_core.phases.p1_fingerprinting.storage_layout_viz import (
+        capture_layout_baseline,
+    )
+
+    capture_layout_baseline(
+        r, scope, fp, output_dir=p1, skip_tools=skip_tools,
+    )
     return await _write_and_return(p1 / "visualizations.json", result.to_dict(), ctx)
 
 
@@ -5306,6 +5318,22 @@ async def remediation_check(
     )
     # merge over any existing file so re-running 9A preserves 9B/9C fields (#1219)
     merged_rem = merge_remediation(existing_rem or None, result.to_dict())
+    # Upgrade safety, mechanically: diff the fix branch's storage layout against
+    # the baseline p1 captured at the audited commit. A storage collision
+    # introduced by a remediation is invisible in the source diff and
+    # catastrophic on deploy, and this is the only check for it that does not
+    # require reading the diff by hand. An immutable target reports
+    # notApplicable; an absent baseline reports skipped — never an empty diff
+    # that reads as "layout unchanged". (#3312)
+    from audit_core.phases.p1_fingerprinting.storage_layout_viz import (
+        diff_against_baseline,
+    )
+
+    merged_rem["storageLayoutDiff"] = diff_against_baseline(
+        r,
+        _upstream(o, "p1_fingerprinting", "storage-layout-baseline.json"),
+        skip_tools=skip_tools,
+    )
     if dep_info_note:
         # "unreadable" must not read as "not supplied". (#2231, #1279)
         notes = str(merged_rem.get("notes") or "").strip()

@@ -1010,10 +1010,8 @@ def run_erc_compliance(
             source_root = candidate
             break
 
-    in_scope = _scope_paths(scope, "inScope")
-    out_scope = _scope_paths(scope, "outOfScope")
-
-    # Collect Solidity files (skip test/script/lib)
+    # Collect Solidity files (scope + test/mock exclusions are the shared
+    # selector's job now — see below)
     sol_files: list[Path] = []
     excluded = 0
     out_of_scope = 0
@@ -1022,21 +1020,24 @@ def run_erc_compliance(
     # `checks`/`ercConformance` in different orders — a spurious diff in the
     # compared artefact and in any downstream reaudit-delta/report diff. Sort,
     # as the sibling p1 modules do. (#3237)
-    for sol in sorted(source_root.rglob("*.sol")):
-        rel = str(sol.relative_to(repo))
-        parts = sol.relative_to(repo).parts
-        if any(p in ("test", "tests", "mock", "mocks", "script", "scripts",
-                      "lib", "node_modules") for p in parts):
+    # Use the SHARED selector rather than a private test/mock heuristic. The
+    # private one matched `lib` at any depth, so `contracts/lib/*.sol` — the
+    # target's OWN libraries, and on Connext where the ERC-20 handling actually
+    # lives (`LibERC20.wrapCall` is a hand-rolled SafeERC20) — was dropped as
+    # "test/mock/script". That is the same nested-`lib` misclassification #3306
+    # fixed for `sol_scope`; this producer simply had its own copy. (#3308)
+    from audit_core.sol_scope import select_sol_sources
+
+    selection = select_sol_sources(repo, scope if isinstance(scope, dict) else None)
+    kept = {str(repo / rel) for rel in selection.files}
+    for reason in selection.excluded.values():
+        if "scope" in reason:
+            out_of_scope += 1
+        else:
             excluded += 1
-            continue
-        # Honour the engagement's declared scope. Counted separately from the
-        # test/mock exclusions so "out of scope" never reads as "no ERC
-        # surface". (#3235)
-        if in_scope and not any(s in rel for s in in_scope):
-            out_of_scope += 1
-            continue
-        if out_scope and any(s in rel for s in out_scope):
-            out_of_scope += 1
+
+    for sol in sorted(source_root.rglob("*.sol")):
+        if str(sol) not in kept:
             continue
         # A bare `Test` *prefix* is not a test-file convention: it dropped
         # in-scope production contracts — `TestnetUSDC.sol`, `TestableVault.sol`
@@ -1062,7 +1063,14 @@ def run_erc_compliance(
         if reasons:
             note += " (" + ", ".join(reasons) + ")"
         _log(note)
-        result = ErcComplianceMatrix(notes=note)
+        # `coverage` must be set on this path too: an early return with the
+        # default "checked" says the scan looked and found no standards, which
+        # is the opposite of what happened. (#3308)
+        result = ErcComplianceMatrix(
+            coverage="nothing-scanned",
+            excludedFiles=dict(sorted(selection.excluded.items())[:200]),
+            notes=note,
+        )
         _write_artefact(output_dir, result)                       # (#3239)
         return result
 
@@ -1117,12 +1125,28 @@ def run_erc_compliance(
     )
     if unlocalised:
         notes += (
-            "; fingerprint reports " + ", ".join(unlocalised)
+            "; DISAGREEMENT — fingerprint reports " + ", ".join(unlocalised)
             + " but no scanned file was identified as implementing "
-            + ("them" if len(unlocalised) > 1 else "it") + " — not checked here"
+            + ("them" if len(unlocalised) > 1 else "it")
+            + ". Two producers disagree about whether this target implements the "
+            "standard; neither has been believed. See coverage/"
+            "fingerprintDisagreement"
         )
     notes += ("; docCoverage (doc↔code drift, 1B.3) deferred pending doc/NatSpec "
               "parsing — see #916")
+
+    # A fingerprint/scanner disagreement is a first-class verdict, not prose.
+    # `detectedStandards: 0` covered three different situations — nothing was
+    # scanned, nothing implements a standard, and "the fingerprint says ERC-20
+    # but I could not find it" — and serialised them identically. (#3308)
+    if not sol_files:
+        coverage = "nothing-scanned"
+    elif unlocalised:
+        coverage = "disagreement"
+    elif all_standards:
+        coverage = "checked"
+    else:
+        coverage = "no-standard-surface"
 
     result = ErcComplianceMatrix(
         detectedStandards=sorted(all_standards),
@@ -1131,6 +1155,9 @@ def run_erc_compliance(
         passCount=pass_count,
         failCount=fail_count,
         warningCount=warn_count,
+        coverage=coverage,
+        fingerprintDisagreement=list(unlocalised),
+        excludedFiles=dict(sorted(selection.excluded.items())[:200]),
         notes=notes,
     )
 

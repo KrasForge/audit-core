@@ -585,6 +585,20 @@ def run_composability_scan(
         "ercComplianceDiff": erc_diff,
         "reentrancyLockScope": lock_scope,
         "correlations": correlations,
+        # Per-sub-scan outcome, so `0` stops meaning three different things and
+        # a checklist reconciliation can consume the field instead of inferring
+        # a verdict from a count. (#3311)
+        "outcomes": composability_outcomes(
+            sources,
+            permit2_count=permit2["summary"].get("total", 0),
+            ro_reentrancy_count=ror["summary"].get("total", 0),
+            integration_count=integrations["summary"].get("total", 0),
+            erc_diff_count=len(erc_diff),
+            integration_deps=len(
+                (attack_surface or {}).get("dependencies") or [],
+            ),
+            fingerprint_ercs=len((fingerprint or {}).get("ercsDetected") or []),
+        ),
         "summary": {
             "returnValueAssumptions": rva["summary"].get("total", 0),
             # Only functions with ≥1 unsafe check are gaps; a fully
@@ -1002,3 +1016,112 @@ def score_ro_reentrancy_exposure(
 
     results.sort(key=lambda e: _RISK_ORDER.get(e["riskScore"], 9))
     return results
+
+
+# ── precondition outcomes: notApplicable ≠ clean ≠ findings (#3311) ──────
+#
+# Three composability sub-scans reported `0` on Connext. Those zeros were very
+# likely correct — the target has no Permit2 integration and no public view
+# deriving a value from balances. But the artifact could not distinguish that
+# from "examined and found nothing wrong", and neither from "failed to look",
+# which is the failure mode behind four silently-dead analyzers.
+#
+# A reviewer reconciling the phase checklist sees `0` and records the tool as
+# *run, clean*. The honest record is *not applicable — no such surface*.
+
+#: A Permit2 integration: the canonical address, the interface, or a
+#: signature-transfer selector.
+_PERMIT2_PRECONDITION = re.compile(
+    r"\bIPermit2\b|\bpermit2\b|\bpermitTransferFrom\b|\bAllowanceTransfer\b"
+    r"|0x000000000022D473030F116dDEE9F6B43aC78BA3",
+    re.IGNORECASE,
+)
+#: The read-only-reentrancy precondition: a view function deriving a value from
+#: a balance or a reserve — without one there is no stale read to make.
+_RO_REENTRANCY_PRECONDITION = re.compile(
+    r"\bfunction\s+\w+\s*\([^)]*\)[^{;]*\bview\b[^{;]*\{[^}]*"
+    r"(?:balanceOf|address\(this\)\.balance|getReserves|totalSupply|"
+    r"get_virtual_price|totalAssets)",
+    re.DOTALL,
+)
+
+
+def _precondition_present(sources: list[tuple[str, str]], rx: re.Pattern) -> bool:
+    return any(rx.search(text) for _rel, text in sources)
+
+
+def scan_outcome(
+    *,
+    precondition: bool,
+    finding_count: int,
+    reason: str,
+) -> dict:
+    """The three distinguishable outcomes of a precondition-gated sub-scan.
+
+    ``notApplicable`` — the precondition is absent, so there was nothing to
+    examine and a zero is not a verdict. ``clean`` — the surface exists, was
+    examined, and nothing was found. ``findings`` — the surface exists and
+    something was found. An integer alone collapses the first two, which is how
+    "we did not look" comes to read as "we looked and it was fine". (#3311)
+    """
+    if not precondition:
+        return {
+            "outcome": "notApplicable",
+            "reason": reason,
+            "count": 0,
+            "examined": False,
+        }
+    return {
+        "outcome": "findings" if finding_count else "clean",
+        "reason": "",
+        "count": finding_count,
+        "examined": True,
+    }
+
+
+def composability_outcomes(
+    sources: list[tuple[str, str]],
+    *,
+    permit2_count: int,
+    ro_reentrancy_count: int,
+    integration_count: int,
+    erc_diff_count: int,
+    integration_deps: int,
+    fingerprint_ercs: int,
+) -> dict:
+    """Per-sub-scan outcome, so a checklist can consume the field directly.
+
+    The precondition each scan needs is already computable — a Permit2
+    import/selector, a balance-derived view, a versioned dependency, a detected
+    standard — so this is a presentational fix over facts the pipeline has.
+    """
+    return {
+        "permit2Usage": scan_outcome(
+            precondition=_precondition_present(sources, _PERMIT2_PRECONDITION),
+            finding_count=permit2_count,
+            reason="no Permit2 import, interface or signature-transfer selector "
+                   "in the in-scope sources — there is no Permit2 surface to "
+                   "examine",
+        ),
+        "readOnlyReentrancy": scan_outcome(
+            precondition=_precondition_present(
+                sources, _RO_REENTRANCY_PRECONDITION,
+            ),
+            finding_count=ro_reentrancy_count,
+            reason="no public view derives a value from a balance/reserve — "
+                   "without one there is no stale read for a read-only "
+                   "reentrancy to exploit",
+        ),
+        "integrationHazards": scan_outcome(
+            precondition=integration_deps > 0,
+            finding_count=integration_count,
+            reason="no versioned external dependency was identified, so there "
+                   "is no integration to check a version hazard against",
+        ),
+        "ercComplianceDiff": scan_outcome(
+            precondition=fingerprint_ercs > 0,
+            finding_count=erc_diff_count,
+            reason="no ERC/token standard was detected on this target, so there "
+                   "is no declared standard to diff the implementation against",
+        ),
+    }

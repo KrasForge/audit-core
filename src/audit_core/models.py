@@ -1507,6 +1507,18 @@ class ErcComplianceMatrix(_Artefact):
     passCount: int = 0
     failCount: int = 0
     warningCount: int = 0
+    #: ``checked`` | ``no-standard-surface`` | ``disagreement`` | ``nothing-scanned``.
+    #: Two producers disagreeing about whether the target implements a standard
+    #: is a signal, not a footnote — it used to be recorded in ``notes`` prose
+    #: and explicitly declined ("not checked here"), which serialises identically
+    #: to a genuine "implements no standards". (#3308)
+    coverage: str = "checked"
+    #: Standards the fingerprint reports that this scan could not localise to any
+    #: scanned file. A non-empty list with ``coverage: "disagreement"`` means the
+    #: two producers do not agree and neither has been believed.
+    fingerprintDisagreement: list[str] = field(default_factory=list)
+    #: Files dropped, and why — so an exclusion is a recorded decision.
+    excludedFiles: dict = field(default_factory=dict)
     notes: str = ""
 
 
