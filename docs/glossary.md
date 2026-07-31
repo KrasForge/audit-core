@@ -1,8 +1,8 @@
 # Glossary
 
-Definitions of the terms audit-core uses — both the **framework** vocabulary (how
-the pipeline is built and driven) and the **smart-contract security** concepts the
-pipeline reasons about. Terms are defined *as this project uses them*; each links to
+Definitions of the terms audit-core uses: both the **framework** vocabulary, meaning
+how the pipeline is built and driven, and the **smart-contract security** concepts the
+pipeline reasons about. Terms are defined *as this project uses them*, and each links to
 the doc that treats it in depth. Alphabetical.
 
 ---
@@ -10,15 +10,15 @@ the doc that treats it in depth. Alphabetical.
 ### Access control / privilege escalation
 
 Who is authorized to call a privileged function, and the bugs that let an
-unauthorized caller reach one (missing/incorrect check, unprotected initializer,
-`tx.origin` auth, role confusion). The mechanical shapes are caught by
-`access_scan`; the hand-review lane is `access-control-reviewer`. See
+unauthorized caller reach one: a missing or incorrect check, an unprotected initializer,
+`tx.origin` auth, or role confusion. `access_scan` catches the mechanical shapes, and
+`access-control-reviewer` is the hand-review lane. See
 [detectors](detectors.md) and the p4 lane in [phases](phases.md).
 
 ### Account abstraction (ERC-4337) / paymaster
 
 Smart-contract wallets whose `UserOperation`s are validated on-chain via an
-`EntryPoint` rather than by an EOA signature; a **paymaster** is the contract that
+`EntryPoint` rather than by an EOA signature. A **paymaster** is the contract that
 sponsors a UserOp's gas. audit-core's `aa_scan` suite flags entry points not
 restricted to the `EntryPoint`, paymasters sponsoring with no spend limit, and
 validation reading banned env state. See [detectors](detectors.md).
@@ -37,8 +37,8 @@ See **L2 / address aliasing / sequencer**.
 
 ### Artifact / `_Artefact`
 
-A typed JSON file a phase writes under `audit-output/p{N}_{phase}/` (plus an
-optional rendered `.md`); later phases consume earlier artifacts, making the pipeline
+A typed JSON file a phase writes under `audit-output/p{N}_{phase}/`, plus an
+optional rendered `.md`. Later phases consume earlier artifacts, which makes the pipeline
 a data chain. Every top-level artifact is a `models.py` dataclass inheriting the
 `_Artefact` mixin (British spelling in code — `ScopeArtefact`, `_Artefact.to_dict()`),
 schema-checked through `artifact_io.py`. See [artifacts](artifacts.md) and
@@ -53,9 +53,9 @@ preconditions, ranked by plausibility × impact — built in Phase 2 by
 
 ### `audit://` resource
 
-The MCP resource URI a tool returns (e.g. `audit://static-analysis.json`) instead of
-echoing an artifact's full JSON; read the resource only when you need finding-level
-detail. `_ARTIFACT_MAP` maps each name to its phase directory and file;
+The MCP resource URI a tool returns, such as `audit://static-analysis.json`, instead of
+echoing an artifact's full JSON. Read the resource only when you need finding-level
+detail. `_ARTIFACT_MAP` maps each name to its phase directory and file, and
 `list_artifacts` enumerates them. See [tool-surface](tool-surface.md) and
 [artifacts](artifacts.md).
 
