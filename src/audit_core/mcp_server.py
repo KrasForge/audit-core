@@ -2441,7 +2441,11 @@ async def triage_output(
     _r, o = _resolve(repo, output_dir)
     p3 = o / "p3_automated_triage"
     result = run_triage_output(
-        _upstream(o, "p3_automated_triage", "triage.json"), output_dir=p3)
+        _upstream(o, "p3_automated_triage", "triage.json"),
+        # The declarative ruleset's verdicts drive the queue instead of sitting
+        # beside it as a parallel opinion. (#3315)
+        correlation=_upstream(o, "p3_automated_triage", "correlation.json"),
+        output_dir=p3)
     return await _write_and_return(p3 / "triage.json", result.to_dict(), ctx)
 
 
@@ -2843,7 +2847,11 @@ async def triage_workflow(
     triage_dict = triage_result.to_dict()
 
     # 3.2.4 — Triage output (validate, stats, summary report)
-    triage_result = run_triage_output(triage_dict, output_dir=p3)
+    triage_result = run_triage_output(
+        triage_dict,
+        correlation=_upstream(o, "p3_automated_triage", "correlation.json"),
+        output_dir=p3,
+    )
 
     return await _write_and_return(p3 / "triage.json", triage_result.to_dict(), ctx)
 
@@ -3768,10 +3776,21 @@ async def invariant_discharge(
         run_invariant_discharge,
     )
 
-    _, o = _resolve(repo, output_dir)
+    r, o = _resolve(repo, output_dir)
     p5 = o / "p5_dynamic_analysis"
     derivation = _upstream(o, "p5_dynamic_analysis", "invariant-derivation.json")
-    result = run_invariant_discharge(derivation or None)
+    # A second candidate source: the structural families, keyed on what the
+    # contract is MADE OF rather than which protocol it resembles. The
+    # shape-keyed derivation leaves 79% of real targets with zero candidates, so
+    # z3 sat idle on four out of five audits while reporting "available, ran".
+    # (#3310)
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+
+    _srcs = gather_sources(r)
+    _primary = max(
+        (t for _p, t in _srcs), key=len, default="",
+    ) if _srcs else ""
+    result = run_invariant_discharge(derivation or None, _primary)
     return await _write_and_return(
         p5 / "invariant-discharge.json", result.to_dict(), ctx)
 

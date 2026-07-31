@@ -3310,7 +3310,13 @@ def _cmd_triage_output(args: argparse.Namespace) -> None:
         args.triage, triage_dir / "triage.json", None, "triage.json",
     )
 
-    result = run_triage_output(triage, output_dir=triage_dir)
+    result = run_triage_output(
+        triage,
+        # The declarative ruleset's verdicts drive the queue instead of sitting
+        # beside it as a parallel opinion. (#3315)
+        correlation=_read_json_or_none(triage_dir / "correlation.json"),
+        output_dir=triage_dir,
+    )
 
     triage_path = triage_dir / "triage.json"
     triage_path.parent.mkdir(parents=True, exist_ok=True)
@@ -4005,7 +4011,18 @@ def _cmd_invariant_discharge(args: argparse.Namespace) -> None:
     derivation = _load_json(
         args.derivation, p5_dir / "invariant-derivation.json",
         None, "invariant-derivation.json")
-    result = run_invariant_discharge(derivation or None)
+    # A second candidate source: the structural families, keyed on what the
+    # contract is MADE OF rather than which protocol it resembles. The
+    # shape-keyed derivation leaves 79% of real targets with zero candidates, so
+    # z3 sat idle on four out of five audits while reporting "available, ran".
+    # (#3310)
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+
+    _srcs = gather_sources(repo)
+    _primary = max(
+        (t for _p, t in _srcs), key=len, default="",
+    ) if _srcs else ""
+    result = run_invariant_discharge(derivation or None, _primary)
     _emit(p5_dir / "invariant-discharge.json", result.to_dict(),
           markdown=getattr(args, "markdown", False))
 
