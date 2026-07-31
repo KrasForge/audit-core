@@ -35,8 +35,8 @@ complete tool/artifact set, subagent team, and gotchas:
 [p10 Monitoring](phases/p10-monitoring.md).
 
 The framework makes **no LLM API calls** — the agent (you) is the reasoning layer that
-sequences the tools and interprets the artifacts. The surface is large: **223 MCP tools**
-and **222 core CLI subcommands** (373 with the 11 non-EVM packs), including **69
+sequences the tools and interprets the artifacts. The surface is large: **228 MCP tools**
+and **227 core CLI subcommands** (373 with the 11 non-EVM packs), including **69
 source-level `*_scan` detectors**. Don't enumerate it — pick by phase.
 
 ## Reading conventions
@@ -303,6 +303,8 @@ hand, hunt business-logic and composition bugs, and record findings with evidenc
 | `review_workspace` | Accounting equations, cross-contract accounting, MEV surface, fuzz scaffolds → `review-workspace.json` |
 | `surface_sweep` | Every downstream consequence per attacker-controlled/privileged entrypoint — the enumerate-them-all completeness map → `surface-sweep.json` |
 | `business_logic_review` · `lifecycle_review` · `async_composition` | Per-lane checklists, invariants to verify, and the specific loci to inspect |
+| `lane_briefing` | The briefing every lane receives: protocol model + per-lane structural leads derived from this target's source, each with its `file:line` evidence. Run it **before** dispatching the lanes → `lane-briefing.json` |
+| `lane_convergence` | After the lanes return: cluster findings by locus + mechanism and rank by how many *independent* lanes reached each one. Convergence orders promotion ahead of any single lane's severity guess; a Critical/High only one lane saw goes to refutation → `lane-convergence.json` |
 | `add_finding` · `add_suspicious_site` · `promote_to_exploit_candidate` · `add_untested_invariant` | The finding recorders — nothing lives only in your head |
 | `prepare_finding_proposals` / `apply_finding_proposals` | The propose→apply bridge for finding write-ups |
 

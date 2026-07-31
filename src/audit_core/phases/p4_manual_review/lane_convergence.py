@@ -1,0 +1,533 @@
+"""Phase 4D — independent-lane convergence over the recorded findings. (#3299)
+
+Phase 4 dispatches its review lanes in parallel over the same source, each with a
+different lens and no shared scratchpad. On the Connext NXTP run that produced a
+near-perfect severity signal for free:
+
+===================================================  =========  ===============
+finding                                              lanes      verdict
+===================================================  =========  ===============
+``cancel()`` pays relayer fee in receivingAssetId    5 of 7     Critical, PoC
+``fulfill()`` pays ``toSend`` 2–3×                   5 of 7     Critical, PoC
+``activeTransactionBlocks`` unbounded growth         4 of 7     High, PoC
+``MIN_TIMEOUT`` expiry ordering                      3 of 7     High
+signature scope / domain separation                  3 of 7     Medium
+various                                              1 of 7     Low / info
+===================================================  =========  ===============
+
+Everything ≥3 lanes survived verification; nothing found by a single lane rose
+above Medium. That signal was being discarded — findings were recorded flat and
+ranked by each lane's own severity guess.
+
+**Convergence counts distinct lanes, never findings.** One lane recording the
+same bug five times is one lane's opinion, and counting rows would manufacture a
+convergence of 5 out of a single perspective.
+
+Clustering is by **locus**, not by title text: the lanes describe the same bug in
+different words ("pays the relayer fee in the wrong asset" / "cancel refunds
+using receivingAssetId on the sending chain" / "asset-id confusion in cancel"),
+so any text-similarity key splits them. But locus alone is too coarse in the
+other direction — on that same run ``fulfill()`` hosted *two* separate bugs, the
+double payout (C-02) and the dangling allowance (M-02), related but separately
+fixable and correctly reported as two findings. So a locus group is split again
+by **mechanism**: a small curated vocabulary of what-goes-wrong terms, matched
+against title/description/hypothesis. "paid twice / double payout" and
+"allowance not reset" share no mechanism term and stay apart; five wordings of
+the wrong-asset drain all carry ``wrong-asset``.
+
+The inverse reading matters as much as the ranking: a finding one lane rates
+Critical that six other lanes walked past has the shape of a false positive, and
+is routed to the refutation lane before it consumes PoC effort.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from audit_core.artifact_io import atomic_write_text
+from audit_core.filelock import artifact_lock
+from audit_core.runner import log
+
+PHASE = "4D"
+
+#: Findings within this many lines of each other, in the same file and (when
+#: resolvable) the same function, are the same locus. Lanes cite the statement
+#: they happened to be reading, so exact-line agreement is not the norm; the
+#: window is deliberately narrow enough that two bugs at opposite ends of a long
+#: function do not merge on line proximity alone.
+LINE_WINDOW = 25
+
+#: Canonical mechanism → the surface forms lanes actually write. Curated, not
+#: open-vocabulary: an open bag-of-words drifts back into title matching, which
+#: is the thing this must not do. Each key names *what goes wrong*, so two lanes
+#: describing one bug converge and two bugs in one function do not.
+MECHANISM_VOCAB: dict[str, tuple[str, ...]] = {
+    "wrong-asset": (
+        "wrong asset", "wrong token", "asset id", "assetid", "asset confusion",
+        "receivingasset", "sendingasset", "mismatched asset", "wrong chain",
+    ),
+    "double-spend": (
+        "double", "twice", "two times", "2x", "3x", "duplicate payout",
+        "paid again", "re-paid", "repaid twice", "multiple payouts",
+    ),
+    "dangling-allowance": (
+        "allowance", "approval", "approve", "not reset", "residual approval",
+        "leftover approval", "infinite approval",
+    ),
+    "reentrancy": (
+        "reentran", "callback", "re-enter", "cei", "checks-effects",
+    ),
+    "unbounded-growth": (
+        "unbounded", "grows without", "never pruned", "array growth",
+        "gas limit", "out of gas", "dos", "griefing",
+    ),
+    "access-control": (
+        "access control", "missing check", "unauthorized", "unauthorised",
+        "permission", "only owner", "onlyowner", "role", "privilege",
+    ),
+    "rounding": (
+        "rounding", "precision", "truncat", "dust", "off by one", "off-by-one",
+        "integer division",
+    ),
+    "oracle": (
+        "oracle", "price feed", "stale price", "twap", "spot price",
+        "manipulat",
+    ),
+    "replay": (
+        "replay", "nonce", "signature scope", "domain separator", "not bound",
+        "malleab", "cross-chain replay",
+    ),
+    "timing": (
+        "expiry", "deadline", "timeout", "timestamp", "ordering", "sequence",
+        "front-run", "frontrun", "sandwich",
+    ),
+    "initialisation": (
+        "uninitialized", "uninitialised", "initializer", "not initialized",
+        "constructor",
+    ),
+    "storage-layout": (
+        "storage layout", "slot collision", "storage collision", "gap",
+        "delegatecall",
+    ),
+    "accounting": (
+        "accounting", "balance", "ledger", "supply", "solvency", "underflow",
+        "overflow", "insolvent",
+    ),
+}
+
+#: Severities that a *single* lane is not enough to promote on.
+_HIGH_SEVERITIES = frozenset({"critical", "high"})
+
+_SEVERITY_ORDER = {
+    "critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4,
+    "informational": 4, "": 5,
+}
+
+
+def _log(msg: str) -> None:
+    log(PHASE, msg)
+
+
+# ── pure core ───────────────────────────────────────────────────────────
+
+
+_INTRAWORD_HYPHEN = re.compile(r"(?<=\w)-(?=\w)")
+
+
+def _normalise(text: str) -> str:
+    """Lowercase and fold intra-word hyphens.
+
+    "Re-entrancy" is how audit reports usually spell it and "reentrancy" is how
+    code does; without folding, two lanes describing the same bug — or a labelled
+    bug and the finding that caught it — miss each other on spelling alone. Both
+    the text and the vocabulary are folded, so a hyphenated vocabulary form
+    ("off-by-one", "front-run") still matches.
+    """
+    return _INTRAWORD_HYPHEN.sub("", text.lower())
+
+
+def mechanism_signature(*texts: str) -> frozenset[str]:
+    """Canonical mechanism terms present in ``texts``.
+
+    Pure. An empty signature means "no mechanism term recognised", which is
+    treated as *compatible with anything* downstream — the honest default, since
+    an unrecognised wording is not evidence that two findings differ.
+    """
+    blob = _normalise(" ".join(t for t in texts if t))
+    if not blob:
+        return frozenset()
+    found = {
+        mech
+        for mech, forms in MECHANISM_VOCAB.items()
+        if any(_normalise(form) in blob for form in forms)
+    }
+    return frozenset(found)
+
+
+def _norm_file(path: str) -> str:
+    """Normalise a finding's file for locus comparison.
+
+    Lanes cite the same file with different prefixes (``contracts/X.sol`` vs
+    ``./contracts/X.sol`` vs an absolute path), so compare on the tail.
+    """
+    p = str(path or "").replace("\\", "/").lstrip("./")
+    return p.rsplit("/", 2)[-1] if p else ""
+
+
+def _as_int(v: object) -> int:
+    try:
+        return int(str(v).strip())
+    except (TypeError, ValueError):
+        return 0
+
+
+def _sev_key(sev: str) -> int:
+    return _SEVERITY_ORDER.get(str(sev or "").strip().lower(), 5)
+
+
+@dataclass(frozen=True, slots=True)
+class _Row:
+    """One recorded finding, reduced to what clustering needs."""
+
+    id: str
+    lane: str
+    severity: str
+    title: str
+    file: str
+    line: int
+    mechanisms: frozenset[str]
+
+
+@dataclass  # mutable builder: grown one row at a time in `cluster_findings`
+class _Cluster:
+    file: str
+    rows: list[_Row] = field(default_factory=list)
+    mechanisms: frozenset[str] = frozenset()
+
+    def accepts(self, row: _Row, *, function_of: dict[str, str] | None) -> bool:
+        """Whether ``row`` is the same bug as this cluster.
+
+        Same file, plus either the same resolved function or a line within
+        :data:`LINE_WINDOW` of the cluster's span — and a *compatible* mechanism.
+        Two findings in one function whose mechanisms are both recognised and
+        disjoint are two bugs (the ``fulfill()`` double-payout / dangling-allowance
+        pair), and must not merge.
+        """
+        if row.file != self.file:
+            return False
+        near = any(abs(row.line - r.line) <= LINE_WINDOW for r in self.rows)
+        same_fn = False
+        if function_of is not None:
+            fn = function_of.get(row.id, "")
+            same_fn = bool(fn) and any(
+                function_of.get(r.id, "") == fn for r in self.rows
+            )
+        if not (near or same_fn):
+            return False
+        if self.mechanisms and row.mechanisms:
+            return bool(self.mechanisms & row.mechanisms)
+        return True
+
+    def add(self, row: _Row) -> None:
+        self.rows.append(row)
+        self.mechanisms = self.mechanisms | row.mechanisms
+
+
+def _row_of(entry: dict) -> _Row:
+    return _Row(
+        id=str(entry.get("id") or ""),
+        lane=str(entry.get("lane") or "").strip(),
+        severity=str(entry.get("severity") or ""),
+        title=str(entry.get("title") or ""),
+        file=_norm_file(str(entry.get("file") or "")),
+        line=_as_int(entry.get("line")),
+        mechanisms=mechanism_signature(
+            str(entry.get("title") or ""),
+            str(entry.get("description") or ""),
+            str(entry.get("hypothesis") or ""),
+        ),
+    )
+
+
+def cluster_findings(
+    findings: list[dict],
+    *,
+    function_of: dict[str, str] | None = None,
+) -> list[dict]:
+    """Cluster recorded findings by locus-and-mechanism. Pure.
+
+    ``function_of`` maps finding id → enclosing function name when the caller
+    could resolve it from source; without it, locus falls back to file plus line
+    neighbourhood. Returns one dict per cluster, ranked by convergence (distinct
+    lanes) then severity.
+    """
+    rows = [_row_of(f) for f in findings if isinstance(f, dict)]
+    # Group deterministically: file, then line, then id — so the same input
+    # always yields the same clusters and the same representative.
+    rows.sort(key=lambda r: (r.file, r.line, r.id))
+
+    clusters: list[_Cluster] = []
+    for row in rows:
+        for c in clusters:
+            if c.accepts(row, function_of=function_of):
+                c.add(row)
+                break
+        else:
+            new = _Cluster(file=row.file)
+            new.add(row)
+            clusters.append(new)
+
+    out: list[dict] = []
+    for i, c in enumerate(
+        sorted(
+            clusters,
+            key=lambda c: (
+                -len({r.lane for r in c.rows if r.lane}),
+                min(_sev_key(r.severity) for r in c.rows),
+                c.file,
+                min(r.line for r in c.rows),
+            ),
+        ),
+        start=1,
+    ):
+        lanes = sorted({r.lane for r in c.rows if r.lane})
+        top = min(c.rows, key=lambda r: (_sev_key(r.severity), r.line))
+        singleton_high = len(lanes) <= 1 and _sev_key(top.severity) <= 1
+        out.append({
+            "clusterId": f"LC-{i:03d}",
+            "file": c.file,
+            "lineSpan": [min(r.line for r in c.rows), max(r.line for r in c.rows)],
+            "function": (
+                (function_of or {}).get(top.id, "") if function_of else ""
+            ),
+            "findingIds": [r.id for r in c.rows],
+            "foundByLanes": lanes,
+            # Distinct lanes, not rows — one lane recording a bug five times is
+            # one perspective, not five.
+            "convergence": len(lanes),
+            "representative": top.id,
+            "title": top.title,
+            "topSeverity": top.severity,
+            "mechanisms": sorted(c.mechanisms),
+            "refutationRecommended": singleton_high,
+            "reason": (
+                "single lane rated this Critical/High while every other lane "
+                "walked past the same code — refute before spending PoC effort"
+                if singleton_high
+                else f"{len(lanes)} independent lane(s) reached this locus"
+            ),
+        })
+    return out
+
+
+def build_convergence(
+    findings: list[dict],
+    *,
+    function_of: dict[str, str] | None = None,
+    lanes_dispatched: int = 0,
+) -> dict:
+    """The full ``lane-convergence.json`` payload. Pure.
+
+    ``lanes_dispatched`` is how many lanes actually ran; without it the
+    denominator of "5 of 7" is unknown and the artifact says so rather than
+    implying agreement it cannot measure.
+    """
+    clusters = cluster_findings(findings, function_of=function_of)
+    lanes_seen = sorted({
+        str(f.get("lane") or "").strip()
+        for f in findings
+        if isinstance(f, dict) and str(f.get("lane") or "").strip()
+    })
+    denominator = lanes_dispatched or len(lanes_seen)
+
+    queue = [
+        {
+            "rank": i,
+            "clusterId": c["clusterId"],
+            "findingIds": c["findingIds"],
+            "convergence": c["convergence"],
+            "severity": c["topSeverity"],
+            "title": c["title"],
+            "action": (
+                "refute" if c["refutationRecommended"]
+                else "promote" if c["convergence"] >= 2
+                else "review"
+            ),
+        }
+        for i, c in enumerate(clusters, start=1)
+    ]
+    refutation_queue = [c for c in clusters if c["refutationRecommended"]]
+
+    # Convergence is only a signal when the lanes were independent. One lane, or
+    # findings recorded with no lane attribution, cannot agree with anything, and
+    # saying "convergence 1" without that caveat reads as a verdict rather than
+    # as an absent measurement.
+    independent = len(lanes_seen) >= 2
+    unattributed = sum(
+        1 for f in findings
+        if isinstance(f, dict) and not str(f.get("lane") or "").strip()
+    )
+    notes: list[str] = []
+    if not independent:
+        notes.append(
+            f"only {len(lanes_seen)} lane(s) attributed — convergence is not a "
+            "signal here; it measures agreement between independent lanes"
+        )
+    if unattributed:
+        notes.append(
+            f"{unattributed} finding(s) carry no lane, so they can neither "
+            "converge nor be counted as a dissenting lane"
+        )
+
+    return {
+        "clusters": clusters,
+        "queue": queue,
+        "refutationQueue": refutation_queue,
+        "summary": {
+            "findings": len([f for f in findings if isinstance(f, dict)]),
+            "clusters": len(clusters),
+            "lanes": lanes_seen,
+            "lanesDispatched": denominator,
+            "maxConvergence": max((c["convergence"] for c in clusters), default=0),
+            "converged": sum(1 for c in clusters if c["convergence"] >= 3),
+            "singletonHighSeverity": len(refutation_queue),
+            "unattributedFindings": unattributed,
+            "independentLanes": independent,
+            "notes": notes,
+        },
+    }
+
+
+# ── source-locus resolution (imperative shell) ──────────────────────────
+
+_FUNC_DECL = re.compile(r"\bfunction\s+(\w+)\s*\(")
+
+
+def resolve_functions(repo: Path | None, findings: list[dict]) -> dict[str, str]:
+    """Map finding id → enclosing function name, read from the target source.
+
+    Best-effort: an absent repo, an unreadable file or a line past EOF simply
+    leaves that finding out of the map, and clustering falls back to line
+    neighbourhood. Never raises — a source-resolution miss must not lose a lane's
+    convergence signal.
+    """
+    if repo is None:
+        return {}
+    cache: dict[str, list[tuple[int, str]]] = {}
+    out: dict[str, str] = {}
+    for f in findings:
+        if not isinstance(f, dict):
+            continue
+        rel = str(f.get("file") or "").replace("\\", "/")
+        line = _as_int(f.get("line"))
+        if not rel or line <= 0:
+            continue
+        if rel not in cache:
+            path = (repo / rel.lstrip("./"))
+            decls: list[tuple[int, str]] = []
+            if path.is_file():
+                try:
+                    text = path.read_text(errors="replace")
+                except OSError:
+                    text = ""
+                for i, src_line in enumerate(text.splitlines(), start=1):
+                    m = _FUNC_DECL.search(src_line)
+                    if m:
+                        decls.append((i, m.group(1)))
+            cache[rel] = decls
+        decls = cache[rel]
+        # The last declaration at or before the cited line.
+        name = ""
+        for decl_line, decl_name in decls:
+            if decl_line <= line:
+                name = decl_name
+            else:
+                break
+        if name:
+            out[str(f.get("id") or "")] = name
+    return out
+
+
+def run_lane_convergence(
+    output_dir: Path,
+    *,
+    repo: Path | None = None,
+    lanes_dispatched: int = 0,
+    annotate: bool = True,
+) -> dict:
+    """Score the recorded Phase-4 findings by independent-lane convergence.
+
+    Reads ``findings.json``, writes ``lane-convergence.json``, and (unless
+    ``annotate`` is False) back-annotates each finding row with ``convergence`` /
+    ``foundByLanes`` / ``clusterId`` so downstream consumers — the p6 promotion
+    order, the p7 severity prior — see it without re-deriving the clustering.
+    """
+    findings_path = output_dir / "findings.json"
+    raw: dict = {}
+    if findings_path.is_file():
+        try:
+            loaded = json.loads(findings_path.read_text(errors="replace"))
+            raw = loaded if isinstance(loaded, dict) else {}
+        except (OSError, ValueError):
+            raw = {}
+    rows = raw.get("findings")
+    findings = [f for f in rows if isinstance(f, dict)] if isinstance(rows, list) else []
+
+    result = build_convergence(
+        findings,
+        function_of=resolve_functions(repo, findings),
+        lanes_dispatched=lanes_dispatched,
+    )
+    _log(
+        f"{result['summary']['findings']} finding(s) → "
+        f"{result['summary']['clusters']} cluster(s); "
+        f"max convergence {result['summary']['maxConvergence']}, "
+        f"{result['summary']['singletonHighSeverity']} routed to refutation"
+    )
+
+    if annotate and findings:
+        _annotate_findings(findings_path, result)
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(
+        output_dir / "lane-convergence.json", json.dumps(result, indent=2) + "\n",
+    )
+    return result
+
+
+def _annotate_findings(findings_path: Path, result: dict) -> None:
+    """Write ``convergence`` / ``foundByLanes`` / ``clusterId`` onto each row.
+
+    Re-reads under the same lock the recorders use: a lane still writing when
+    this runs would otherwise be clobbered by an annotation computed from a
+    stale snapshot. Annotation is additive — every other key on the row,
+    including the #1292 lineage trail, is preserved. (#3300)
+    """
+    by_id: dict[str, dict] = {}
+    for c in result["clusters"]:
+        for fid in c["findingIds"]:
+            by_id[fid] = {
+                "clusterId": c["clusterId"],
+                "convergence": c["convergence"],
+                "foundByLanes": c["foundByLanes"],
+                "refutationRecommended": c["refutationRecommended"],
+            }
+    with artifact_lock(findings_path):
+        try:
+            raw = json.loads(findings_path.read_text(errors="replace"))
+        except (OSError, ValueError):
+            return
+        if not isinstance(raw, dict) or not isinstance(raw.get("findings"), list):
+            return
+        rows = [
+            {**r, **by_id[str(r.get("id") or "")]}
+            if isinstance(r, dict) and str(r.get("id") or "") in by_id
+            else r
+            for r in raw["findings"]
+        ]
+        atomic_write_text(
+            findings_path, json.dumps({**raw, "findings": rows}, indent=2) + "\n",
+        )

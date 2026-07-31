@@ -1,6 +1,6 @@
 # CLI reference
 
-The complete `audit-core` command surface — **375 subcommands** (222 core +
+The complete `audit-core` command surface — **380 subcommands** (227 core +
 153 ecosystem-pack). This is the exhaustive lookup companion to the
 [tool surface](tool-surface.md) overview; for what each phase *does* see
 [phases](phases.md), for the source-level detectors see [detectors](detectors.md),
@@ -70,7 +70,7 @@ parallel skins over the same phase modules — a result is identical whichever w
 you drive it. Two guard tests
 (`tests/test_cli_mcp_scan_parity.py`, `tests/test_readme_counts.py`) recompute
 both surfaces from the live registries and fail CI if they drift. The MCP surface
-is **223 tools**; the extra CLI subcommands are the ecosystem-pack commands, which
+is **228 tools**; the extra CLI subcommands are the ecosystem-pack commands, which
 are CLI-only (their sole MCP entry point is `pack_bridge`). See the
 [tool surface](tool-surface.md) for the full parity story.
 
@@ -215,6 +215,8 @@ record findings with evidence. See [phases › p4](phases.md).
 | `review-prep` | `rwp` | Transfer sites, auth surface, dependency CVEs, upgrade-safety & gas checks → `review-prep.json` |
 | `review-workspace` | `rws` | Accounting equations, cross-contract accounting, MEV surface, fuzz scaffolds → `review-workspace.json` |
 | `business-logic-review` | `blr` | Business-logic / spec-conformance review lane → `business-logic-review.json` |
+| `lane-briefing` | `lbrief` | Derive the protocol model + per-lane structural leads every review lane receives → `lane-briefing.json` |
+| `lane-convergence` | `lconv` | Rank findings by independent-lane convergence; flag singleton highs for refutation → `lane-convergence.json` |
 | `lifecycle-review` | `lcr` | Lifecycle-state review lane → `lifecycle-review.json` |
 | `async-composition` | `ac` | Async-composition review lane → `async-composition.json` |
 | `add-finding` | `adf` | Record a manual finding → `findings.json` (`--title`/`--severity`/`--description` required) |
@@ -255,6 +257,8 @@ counterexamples. See [phases › p5](phases.md).
 | `fork-test` | `ft` | Mainnet-fork test harness + scenarios → `fork-testing.json` (`--rpc-url`, `--fork-block`) |
 | `incentive-sim` | — | Incentive / agent-strategy simulation → `incentive-simulation.json` (`--params`) |
 | `two-instance-harness` | `2ih` | Scaffold a two-instance adversarial cross-chain harness (2 instances + a controllable relayer) → `two-instance-harness.json` |
+| `differential-harness` | `diffh` | Weird-token **differential** harness — same sequence vs a compliant and a non-compliant ERC20; a divergence is the finding (`--run` to execute) → `differential-harness.json` |
+| `metamorphic` | `meta` | Metamorphic relations (split-equivalence). **Opt-in** via `--enable`: off until its false-positive rate is measured across the corpus → `metamorphic.json` |
 
 ---
 
@@ -362,6 +366,7 @@ run hygiene. These are where a run usually starts and ends.
 | `run` | `all` | Run the automated pipeline (phases **0→3**) end to end (`--from`/`--to`/`--only`, `--skip-tools`, `--keep-going`). MCP: `run_pipeline` |
 | `doctor` | — | Cross-artefact **consistency linter** — contract, id-join, dead-output, degraded-vs-clean checks across a run (exits non-zero on 🔴). Distinct from `tools` |
 | `tools` | — | Report which optional external tools are installed on `PATH`, grouped by phase (`--json`). MCP: `tools_report` (this is what `/doctor` drives) |
+| `bugbench` | — | Score completed runs against a **real labelled-bug corpus** — L-class recall (as a range), per-tool attribution, false-positive budget → `bugbench.json` |
 | `validate` | `check` | Validate `audit-output` artefacts for schema / cross-phase drift. Run **between phase groups** |
 | `config` | `cfg` | Show the resolved `.audit-core.toml` config as JSON. MCP: `load_config` |
 | `manifest` | — | (Re)generate the reproducible `run-manifest.json` (`--repo` for commit/branch/submodule capture, `--json`) |

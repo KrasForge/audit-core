@@ -4010,6 +4010,92 @@ def _cmd_invariant_discharge(args: argparse.Namespace) -> None:
           markdown=getattr(args, "markdown", False))
 
 
+def _cmd_bugbench(args: argparse.Namespace) -> None:
+    from audit_core.bugbench import run_bugbench
+
+    gt: Path = args.ground_truth.resolve()
+    if not gt.is_dir():
+        sys.exit(f"error: {gt} is not a directory")
+    runs_root: Path = args.runs.resolve()
+    if not runs_root.is_dir():
+        sys.exit(f"error: {runs_root} is not a directory")
+    # One subdirectory per corpus target, each an audit-output tree. A target
+    # with no directory is reported as *not scored*, never as 0% recall.
+    runs = {p.name: p for p in sorted(runs_root.iterdir()) if p.is_dir()}
+    if args.targets:
+        wanted = {t.strip() for t in args.targets.split(",") if t.strip()}
+        runs = {k: v for k, v in runs.items() if k in wanted}
+    out_dir = args.output_dir.resolve() if args.output_dir else runs_root
+    result = run_bugbench(gt, runs)
+    _emit(out_dir / "bugbench.json", result,
+          markdown=getattr(args, "markdown", False))
+
+
+def _cmd_metamorphic(args: argparse.Namespace) -> None:
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+    from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
+        _concrete_contracts,
+        extract_entry_points,
+    )
+    from audit_core.phases.p5_dynamic_analysis.metamorphic import (
+        run_metamorphic_harness,
+    )
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    best: tuple[str, str, str] | None = None
+    best_count = -1
+    for path, text in gather_sources(repo):
+        for contract in _concrete_contracts(text):
+            if args.target and contract != args.target:
+                continue
+            eps = extract_entry_points(text, contract)
+            n = sum(1 for e in eps if e.mutability not in ("view", "pure"))
+            if n > best_count:
+                best_count, best = n, (path, contract, text)
+    path, contract, text = best or ("", "", "")
+    result = run_metamorphic_harness(
+        repo, target_contract=contract, import_path=path, source_text=text,
+        enabled=args.enable, execute=args.run, skip_tools=args.skip_tools,
+    )
+    _emit(output_dir / "p5_dynamic_analysis" / "metamorphic.json", result,
+          markdown=getattr(args, "markdown", False))
+
+
+def _cmd_differential_harness(args: argparse.Namespace) -> None:
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+    from audit_core.phases.p5_dynamic_analysis.differential_harness import (
+        differential_from_repo,
+    )
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p5_dir = output_dir / "p5_dynamic_analysis"
+    # composability.json carries the token-compatibility matrix that routes which
+    # weird-token dimensions apply; without it every dimension runs. (#3302)
+    composability = _read_json_or_none(
+        output_dir / "p1_fingerprinting" / "composability.json",
+    )
+    token_compat = (composability or {}).get("tokenCompatibilityMatrix")
+    result = differential_from_repo(
+        repo, gather_sources(repo),
+        token_compat=token_compat if isinstance(token_compat, dict) else None,
+        target_name=args.target,
+        execute=args.run,
+        skip_tools=args.skip_tools,
+    )
+    _emit(p5_dir / "differential-harness.json", result,
+          markdown=getattr(args, "markdown", False))
+
+
 def _cmd_gen_invariants(args: argparse.Namespace) -> None:
     from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
     from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
@@ -4034,9 +4120,16 @@ def _cmd_gen_invariants(args: argparse.Namespace) -> None:
         "invariants.json",
     )
     derivation = _read_json_or_none(p5_dir / "invariant-derivation.json")
+    # The regression net: a property per confirmed Phase-4 finding, folded into
+    # the same suite. This is the role generic invariant generation actually
+    # earns its keep in — the property comes from the finding, not a protocol
+    # guess. (#3304)
+    findings = _read_json_or_none(
+        output_dir / "p4_manual_review" / "findings.json",
+    )
     manifest = generate_from_repo(
         repo, gather_sources(repo), invariants_data, args.target,
-        derivation=derivation)
+        derivation=derivation, findings=findings)
 
     tw_path = p5_dir / "test-workspace.json"
     existing_tw = None
@@ -5823,6 +5916,51 @@ def _cmd_business_logic_review(args: argparse.Namespace) -> None:
     out_path = p4 / "business-logic-review.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
     _emit(out_path, result, markdown=getattr(args, "markdown", False))
+
+
+def _cmd_lane_briefing(args: argparse.Namespace) -> None:
+    from audit_core.phases.p4_manual_review.lane_briefing import run_lane_briefing
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p0 = output_dir / "p0_scoping"
+    p1 = output_dir / "p1_fingerprinting"
+    p2 = output_dir / "p2_threat_modeling"
+    p4 = output_dir / "p4_manual_review"
+    result = run_lane_briefing(
+        repo,
+        scope=_load_json(args.scope, p0 / "scope.json", None, "scope.json") or None,
+        fingerprint=_load_json(None, p1 / "fingerprint.json", None, "fingerprint.json")
+        or None,
+        actors=_load_json(None, p1 / "actors.json", None, "actors.json") or None,
+        value_flow=_load_json(None, p1 / "value-flow.json", None, "value-flow.json")
+        or None,
+        policies=_load_json(
+            None, p2 / "expected-policies.json", None, "expected-policies.json",
+        ) or None,
+        recon=_load_json(None, p1 / "recon.json", None, "recon.json") or None,
+        output_dir=p4,
+    )
+    _emit(p4 / "lane-briefing.json", result, markdown=getattr(args, "markdown", False))
+
+
+def _cmd_lane_convergence(args: argparse.Namespace) -> None:
+    from audit_core.phases.p4_manual_review.lane_convergence import (
+        run_lane_convergence,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p4 = output_dir / "p4_manual_review"
+    result = run_lane_convergence(
+        p4, repo=repo, lanes_dispatched=getattr(args, "lanes", 0) or 0,
+    )
+    _emit(p4 / "lane-convergence.json", result,
+          markdown=getattr(args, "markdown", False))
 
 
 def _cmd_review_workspace(args: argparse.Namespace) -> None:
@@ -8452,6 +8590,86 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_gi.set_defaults(func=_cmd_gen_invariants)
 
+    # ── 5B.5 differential-harness (weird-token differential, #3301) ───
+    p_dh = sub.add_parser(
+        "differential-harness",
+        aliases=["diffh"],
+        help="Phase 5B.5 — generate + run the weird-token differential harness "
+             "(same sequence vs a compliant and a non-compliant token) → "
+             "differential-harness.json",
+    )
+    p_dh.add_argument("repo", type=Path, help="Path to the target repository")
+    p_dh.add_argument("--target", type=str, default=None, help="Target contract name")
+    p_dh.add_argument(
+        "--run", action="store_true",
+        help="Run the suite with forge test and ingest divergences",
+    )
+    p_dh.add_argument("--skip-tools", action="store_true", help="Do not invoke forge")
+    p_dh.add_argument("--markdown", dest="markdown_local", action="store_true", help="Also write a Markdown sibling")
+    p_dh.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_dh.set_defaults(func=_cmd_differential_harness)
+
+    # ── 5B.6 metamorphic (split-equivalence, #3303) ───────────────────
+    p_mm = sub.add_parser(
+        "metamorphic",
+        aliases=["meta"],
+        help="Phase 5B.6 — derive metamorphic relations (split-equivalence: one "
+             "op of size N ≡ N ops of size 1) → metamorphic.json",
+    )
+    p_mm.add_argument("repo", type=Path, help="Path to the target repository")
+    p_mm.add_argument("--target", type=str, default=None, help="Target contract name")
+    p_mm.add_argument(
+        "--enable", action="store_true",
+        help="Actually generate and assert the relation. OFF by default: its "
+             "false-positive rate has not been measured by execution across the "
+             "corpus yet, and a relation that fires on correct code is worse "
+             "than no relation. Without this the relations are derived and "
+             "reported but nothing is asserted.",
+    )
+    p_mm.add_argument(
+        "--run", action="store_true",
+        help="Run the generated suite with forge test (implies --enable's suite)",
+    )
+    p_mm.add_argument("--skip-tools", action="store_true", help="Do not invoke forge")
+    p_mm.add_argument("--markdown", dest="markdown_local", action="store_true", help="Also write a Markdown sibling")
+    p_mm.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_mm.set_defaults(func=_cmd_metamorphic)
+
+    # ── bugbench (real labelled bugs, #3305) ─────────────────────────
+    p_bb = sub.add_parser(
+        "bugbench",
+        help="Score completed runs against a real labelled-bug corpus "
+             "(L-class recall, per-tool attribution, FP budget) → bugbench.json",
+    )
+    p_bb.add_argument(
+        "ground_truth", type=Path,
+        help="Directory of <target>.json ground-truth files "
+             "(e.g. ~/audit-targets/web3bugs/ground_truth)",
+    )
+    p_bb.add_argument(
+        "runs", type=Path,
+        help="Directory holding one audit-output tree per corpus target, named "
+             "after the target",
+    )
+    p_bb.add_argument(
+        "--targets", type=str, default="",
+        help="Comma-separated subset of target names to score (default: all "
+             "runs present). Targets with no run are reported as NOT SCORED, "
+             "never as 0%% recall.",
+    )
+    p_bb.add_argument("--markdown", dest="markdown_local", action="store_true", help="Also write a Markdown sibling")
+    p_bb.add_argument(
+        "--output-dir", type=Path, default=None,
+        help="Where to write bugbench.json (default: the runs directory)",
+    )
+    p_bb.set_defaults(func=_cmd_bugbench)
+
     # ── 5 two-instance-harness (cross-chain world model, #1977) ───────
     p_2ih = sub.add_parser(
         "two-instance-harness",
@@ -9593,6 +9811,42 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_blr.set_defaults(func=_cmd_business_logic_review)
+
+    # ── 4.17 lane-briefing ───────────────────────────────────────────
+    p_lb = sub.add_parser(
+        "lane-briefing",
+        aliases=["lbrief"],
+        help="Phase 4.17 — derive the per-lane review briefing (protocol model "
+             "+ structural leads) → lane-briefing.json",
+    )
+    p_lb.add_argument("repo", type=Path, help="Path to the target repository")
+    p_lb.add_argument("--scope", type=Path, default=None)
+    p_lb.add_argument("--markdown", dest="markdown_local", action="store_true", help="Also write a Markdown sibling")
+    p_lb.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_lb.set_defaults(func=_cmd_lane_briefing)
+
+    # ── 4.16 lane-convergence ────────────────────────────────────────
+    p_lc = sub.add_parser(
+        "lane-convergence",
+        aliases=["lconv"],
+        help="Phase 4.16 — rank findings by independent-lane convergence → "
+             "lane-convergence.json",
+    )
+    p_lc.add_argument("repo", type=Path, help="Path to the target repository")
+    p_lc.add_argument(
+        "--lanes", type=int, default=0,
+        help="How many review lanes were dispatched (the denominator of "
+             "'5 of 7'); defaults to the number of distinct lanes seen",
+    )
+    p_lc.add_argument("--markdown", dest="markdown_local", action="store_true", help="Also write a Markdown sibling")
+    p_lc.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_lc.set_defaults(func=_cmd_lane_convergence)
 
     # ── 4C add-finding ───────────────────────────────────────────────
     p_af = sub.add_parser(

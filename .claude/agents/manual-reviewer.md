@@ -23,13 +23,16 @@ Work lane by lane, highest risk first:
 ## Rules
 - Read the skeleton to navigate; open full bodies only where a lane sends you. Cite `file:line`.
 - A finding needs a concrete failure story (inputs/state → wrong outcome), not a vibe. If you can't construct one, record it as a suspicious-site to revisit — not a confirmed finding.
-- Record everything via the pipeline: `add_finding` / `add_suspicious_site` / `promote_to_exploit_candidate` / `add_untested_invariant` — nothing lives only in your head.
+- Record everything via the pipeline: `add_finding` / `add_suspicious_site` / `promote_to_exploit_candidate` / `add_untested_invariant` — nothing lives only in your head. **Lanes record directly, in parallel** — those four recorders serialise their read-modify-write on the shared artifact, so concurrent lanes cannot lose each other's records or collide on `F-00N` ids (#3300). Do not funnel lane findings through the lead to work around a race; that race is fixed.
 - Prefer depth on the high-value lanes over shallow coverage of everything; say what you did NOT get to.
+- **After the lanes return, run `lane_convergence`.** It clusters the findings by locus + mechanism and scores each by how many *independent* lanes reached it. Promote in that order, not by any one lane's severity guess — and send the Critical/High that exactly one lane found, while the others read the same code and walked past, to `refutation-reviewer` before it consumes PoC effort (#3299).
 
 ## Output
 Confirmed findings with `file:line`, the invariant/logic each breaks, and a concrete failure scenario; a suspicious-sites list for anything unproven; and the untested invariants to hand to `/dynamic`. Recommend `/dynamic` (fuzz them) or `/exploit` (build PoCs).
 
 ## Specialists (review lanes)
+**Run `lane_briefing` first**, then fan out. It derives the protocol model and the per-lane structural leads from this target's source, so each specialist gets its own leads with `file:line` evidence instead of a generic "hunt for" list — that hand-written context is what made the lanes productive on the runs that worked, and it is now generated (#3298). Hand each lane the `laneBriefings[]` entry matching its name; a lane with no lead genuinely has no matching structure.
+
 Fan out to the lane reviewers **in parallel** — each owns a distinct bug class over the review plan — then dedup and consolidate their findings:
 - `access-control-reviewer` — authorization / privilege / init
 - `accounting-reviewer` — share/asset math, rounding, inflation

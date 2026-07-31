@@ -89,6 +89,7 @@ def test_write_and_return(tmp_path: Path) -> None:
 def test_all_tools_registered() -> None:
     tools = list(mcp._tool_manager._tools.keys())
     expected = [
+        "bugbench",
         "validate", "export_sarif", "review_diff", "load_config", "run_pipeline",
         "engagement_source",
         "scope_recon", "provenance_check", "target_profile",
@@ -163,6 +164,8 @@ def test_all_tools_registered() -> None:
         "promote_to_exploit_candidate", "add_untested_invariant",
         "test_prep", "test_workspace", "derive_invariants", "invariant_discharge",
         "gen_invariants",
+        "differential_harness",
+        "metamorphic",
         "two_instance_harness",
         "halmos_check",
         "certora_prep",
@@ -176,6 +179,8 @@ def test_all_tools_registered() -> None:
         "async_composition",
         "lifecycle_review",
         "business_logic_review",
+        "lane_briefing",
+        "lane_convergence",
         "test_results",
         "exploit_prep", "exploit_validation", "validated_findings",
         "economic_modeling", "exploit_chains", "optimal_exploit_chains",

@@ -3845,6 +3845,303 @@ def _render_lifecycle_review(d: dict) -> str:
     return "\n".join(parts)
 
 
+def _render_lane_briefing(d: dict) -> str:
+    """Render lane-briefing.json — the derived per-lane review briefing.
+
+    Every lead is printed with its evidence (`file:line` + the source fragment
+    that produced it), because a lead without evidence is prose, and prose that
+    names state the target lacks is the failure this producer exists to avoid.
+    (#3298)
+    """
+    model = d.get("protocolModel") or {}
+    summary = d.get("summary") or {}
+    parts: list[str] = [_h1("Review-Lane Briefing")]
+    parts.append(
+        f"**Structural facts:** {summary.get('factCount', 0)} | "
+        f"**Leads:** {summary.get('leadCount', 0)} | "
+        f"**Lanes briefed:** {len(_as_list(summary.get('lanesBriefed')))}"
+    )
+    for note in _as_list(summary.get("notes")):
+        parts.append(f"> ⚠️ {note}")
+
+    parts.append(_h2("Protocol model"))
+    rows = [
+        [k, ", ".join(str(x) for x in v[:6]) if isinstance(v, list) else str(v)]
+        for k, v in model.items()
+        if k not in {"actors", "statedIntent", "specDrift"} and v
+    ]
+    if rows:
+        parts.append(_table(["Field", "Value"], rows))
+    actors = _as_list(model.get("actors"))
+    if actors:
+        parts.append(_h3("Actors"))
+        parts.append(_table(
+            ["Actor", "Trust", "Powers"],
+            [[a.get("name", ""), a.get("trustLevel", ""),
+              ", ".join(_as_list(a.get("powers"))[:4])] for a in actors],
+        ))
+    intent = _as_list(model.get("statedIntent"))
+    if intent:
+        parts.append(_h3("Stated intent (the authors' own words)"))
+        parts.append(_table(
+            ["Function", "Locus", "Statement"],
+            [[p.get("function", ""), p.get("locus", ""),
+              (p.get("statement") or "")[:80]] for p in intent],
+        ))
+
+    for entry in _as_list(d.get("laneBriefings")):
+        parts.append(_h2(f"Lane: {entry.get('lane', '')}"))
+        for lead in _as_list(entry.get("leads")):
+            parts.append(f"**{lead.get('leadId', '')}** — {lead.get('question', '')}")
+            parts.append(f"*Why:* {lead.get('why', '')}")
+            for ev in _as_list(lead.get("evidence"))[:6]:
+                parts.append(
+                    f"- `{ev.get('file', '')}:{ev.get('line', 0)}` "
+                    f"**{ev.get('subject', '')}** — {ev.get('detail', '')}"
+                )
+    return "\n".join(parts)
+
+
+def _render_lane_convergence(d: dict) -> str:
+    """Render lane-convergence.json — the independent-lane agreement ranking.
+
+    The caveats are rendered as prominently as the ranking: a convergence column
+    read without "only one lane was attributed" is a number that looks like a
+    verdict and measures nothing. (#3299)
+    """
+    clusters = _as_list(d.get("clusters"))
+    summary = d.get("summary") or {}
+    parts: list[str] = [_h1("Review-Lane Convergence")]
+    parts.append(
+        f"**Findings:** {summary.get('findings', 0)} | "
+        f"**Clusters:** {summary.get('clusters', 0)} | "
+        f"**Lanes:** {len(_as_list(summary.get('lanes')))}"
+        f" of {summary.get('lanesDispatched', 0)} | "
+        f"**Max convergence:** {summary.get('maxConvergence', 0)} | "
+        f"**≥3 lanes:** {summary.get('converged', 0)}"
+    )
+    for note in _as_list(summary.get("notes")):
+        parts.append(f"> ⚠️ {note}")
+    if clusters:
+        parts.append(_h2("Ranked by independent-lane convergence"))
+        parts.append(_table(
+            ["Cluster", "Lanes", "Severity", "File:line", "Mechanism", "Title"],
+            [[
+                c.get("clusterId", ""),
+                f"{c.get('convergence', 0)} ({', '.join(_as_list(c.get('foundByLanes'))[:4])})",
+                c.get("topSeverity", ""),
+                f"{c.get('file', '')}:{(_as_list(c.get('lineSpan')) or [0])[0]}",
+                ", ".join(_as_list(c.get("mechanisms"))[:3]),
+                (c.get("title") or "")[:60],
+            ] for c in clusters],
+        ))
+    refute = _as_list(d.get("refutationQueue"))
+    if refute:
+        parts.append(_h2(f"Route to refutation first ({len(refute)})"))
+        parts.append(
+            "A Critical/High that exactly one lane reached, while the others read "
+            "the same code and walked past, has the shape of a false positive."
+        )
+        for c in refute:
+            parts.append(
+                f"- **{c.get('clusterId', '')}** {c.get('file', '')} — "
+                f"{(c.get('title') or '')[:80]} "
+                f"(lane: {', '.join(_as_list(c.get('foundByLanes')))})"
+            )
+    return "\n".join(parts)
+
+
+def _render_differential_harness(d: dict) -> str:
+    """Render differential-harness.json — the weird-token comparison campaign.
+
+    The verdict line is the load-bearing part: "not run" and "no divergence" must
+    never look the same, which is the whole reason the campaign records both.
+    (#3301)
+    """
+    summary = d.get("summary") or {}
+    parts: list[str] = [_h1("Weird-Token Differential Harness")]
+    parts.append(f"**Verdict:** {summary.get('verdict', 'unknown')}")
+    parts.append(
+        f"**Dimensions selected:** {summary.get('dimensionCount', 0)} | "
+        f"**Auto-driven:** {summary.get('drivenCount', 0)} | "
+        f"**Mock-only:** {summary.get('mockOnlyCount', 0)} | "
+        f"**Divergences:** {summary.get('divergenceCount', 0)}"
+    )
+    if d.get("routing"):
+        parts.append(f"*Routing:* {d['routing']}")
+    if d.get("skippedReason"):
+        parts.append(f"> ⚠️ {d['skippedReason']}")
+    campaign = d.get("campaign") or {}
+    if campaign.get("skippedReason"):
+        parts.append(f"> ⚠️ campaign: {campaign['skippedReason']}")
+
+    divergences = _as_list(d.get("divergences"))
+    if divergences:
+        parts.append(_h2(f"Divergences ({len(divergences)})"))
+        parts.append(_table(
+            ["Dimension", "Oracle", "Function", "What differed"],
+            [[x.get("dimension", ""), x.get("parity", ""),
+              x.get("function", ""), x.get("note", "")] for x in divergences],
+        ))
+    mock_only = _as_list(d.get("mockOnlyDimensions"))
+    if mock_only:
+        parts.append(_h2("Written but not auto-driven"))
+        parts.append(
+            "A mock here was generated for hand-authored tests. Nothing asserts "
+            "on it, so this dimension is **not checked** — not clean."
+        )
+        parts.append(_table(
+            ["Dimension", "Mock", "Why not driven"],
+            [[x.get("dimension", ""), x.get("mock", ""), x.get("reason", "")]
+             for x in mock_only],
+        ))
+    if d.get("mocks"):
+        parts.append(_h2("Generated files"))
+        for m in _as_list(d.get("mocks")):
+            parts.append(f"- `{m}`")
+        if d.get("suite"):
+            parts.append(f"- `{d['suite']}`")
+    return "\n".join(parts)
+
+
+def _render_metamorphic(d: dict) -> str:
+    """Render metamorphic.json — the derived relations and what was refused.
+
+    The rejections are rendered, not hidden: "we refused this function because it
+    has a minimum" is the evidence that the relation is not firing on correct
+    code, and it is what a reader needs before enabling it. (#3303)
+    """
+    summary = d.get("summary") or {}
+    parts: list[str] = [_h1("Metamorphic Relations")]
+    parts.append(
+        f"**Verdict:** {summary.get('verdict', 'not run')} | "
+        f"**Relations:** {summary.get('relationCount', 0)} | "
+        f"**Refused:** {summary.get('rejectedCount', 0)} | "
+        f"**Violations:** {summary.get('violationCount', 0)}"
+    )
+    if not d.get("enabled", False):
+        parts.append(
+            "> ⚠️ **Opt-in.** These relations were derived but nothing was "
+            "asserted: the false-positive rate has not been measured by "
+            "execution across the corpus. Enable explicitly to run them."
+        )
+    if d.get("skippedReason"):
+        parts.append(f"> {d['skippedReason']}")
+    for note in _as_list(summary.get("notes")):
+        parts.append(f"- {note}")
+
+    relations = _as_list(d.get("relations"))
+    if relations:
+        parts.append(_h2("Derived relations"))
+        for r in relations:
+            parts.append(f"**{r.get('id', '')}** — `{r.get('signature', '')}`")
+            parts.append(f"- {r.get('description', '')}")
+            parts.append(f"- *Precondition:* {r.get('precondition', '')}")
+            parts.append(f"- *SpecIR:* `{r.get('term', '')}`")
+            if r.get("expression"):
+                parts.append(f"- *Lowered:* `{r['expression']}`")
+    rejected = _as_list(d.get("rejected"))
+    if rejected:
+        parts.append(_h2("Refused (legitimately non-equivalent)"))
+        parts.append(_table(
+            ["Function", "Why", "Evidence"],
+            [[x.get("function", ""), x.get("reason", ""), x.get("evidence", "")]
+             for x in rejected],
+        ))
+    violations = _as_list(d.get("violations"))
+    if violations:
+        parts.append(_h2(f"Violations ({len(violations)})"))
+        parts.append(_table(
+            ["Relation", "Function", "What differed"],
+            [[x.get("relation", ""), x.get("function", ""), x.get("note", "")]
+             for x in violations],
+        ))
+    not_impl = _as_list(d.get("notImplemented"))
+    if not_impl:
+        parts.append(_h2("Not implemented yet"))
+        parts.append(
+            "One relation at a time, each gated on its own measured "
+            "false-positive rate: " + ", ".join(str(x) for x in not_impl)
+        )
+    return "\n".join(parts)
+
+
+def _render_bugbench(d: dict) -> str:
+    """Render bugbench.json — the score against real labelled bugs.
+
+    Recall is printed as a range whenever anything awaits adjudication, and the
+    not-scored count sits next to it. A single confident percentage here would be
+    the next number that means nothing. (#3305)
+    """
+    s = d.get("summary") or {}
+    parts: list[str] = [_h1("Real-Bug Benchmark")]
+    lower, upper = s.get("lClassRecallLowerPct", 0), s.get("lClassRecallUpperPct", 0)
+    recall = f"{lower}%" if lower == upper else f"{lower}% – {upper}%"
+    parts.append(
+        f"**L-class recall:** {recall} "
+        f"({s.get('lClassHit', 0)} confirmed"
+        + (f", {s.get('lClassPendingAdjudication', 0)} pending adjudication"
+           if s.get("lClassPendingAdjudication") else "")
+        + f" of {s.get('lClassTotal', 0)})"
+    )
+    parts.append(
+        f"**Targets scored:** {s.get('targets', 0)} of "
+        f"{s.get('corpusTargets', 0)} | "
+        f"**Findings:** {s.get('findingsTotal', 0)} | "
+        f"**Unmatched (FP budget):** {s.get('unmatchedFindings', 0)} "
+        f"({s.get('falsePositiveBudgetPct', 0)}%)"
+    )
+    for note in _as_list(s.get("notes")):
+        parts.append(f"> ⚠️ {note}")
+
+    attribution = s.get("attribution") or {}
+    if attribution:
+        parts.append(_h2("Per-tool attribution"))
+        parts.append(
+            "Which tool surfaced each matched bug — the number that decides "
+            "whether a tool earns its runtime."
+        )
+        parts.append(_table(
+            ["Tool / lane", "Bugs surfaced"],
+            [[k, str(v)] for k, v in attribution.items()],
+        ))
+
+    queue = [
+        m for score in _as_list(d.get("scores"))
+        for m in _as_list(score.get("adjudicationQueue"))
+    ]
+    if queue:
+        parts.append(_h2(f"Awaiting human adjudication ({len(queue)})"))
+        parts.append(
+            "Mechanism-class overlap only. **Not scored** — a weak match counted "
+            "silently is how a benchmark starts reporting confident nonsense."
+        )
+        parts.append(_table(
+            ["Bug", "Finding", "Tool", "Evidence"],
+            [[m.get("bugId", ""), m.get("findingId", ""), m.get("tool", ""),
+              m.get("evidence", "")] for m in queue[:40]],
+        ))
+
+    misses = [
+        b for score in _as_list(d.get("scores"))
+        for b in _as_list(score.get("unmatchedBugs"))
+        if b.get("category") == "L"
+    ]
+    if misses:
+        parts.append(_h2(f"L-class bugs nothing matched ({len(misses)})"))
+        parts.append(_table(
+            ["Bug", "Description"],
+            [[b.get("bugId", ""), b.get("description", "")] for b in misses[:40]],
+        ))
+    if d.get("notScored"):
+        parts.append(_h2("Not scored"))
+        parts.append(
+            "Unmeasured, not missed: "
+            + ", ".join(str(x) for x in _as_list(d.get("notScored"))[:30])
+        )
+    return "\n".join(parts)
+
+
 def _render_business_logic_review(d: dict) -> str:
     items = _as_list(d.get("items"))  # null items is legal, not a crash (#2466)
     parts: list[str] = [_h1("Business-Logic / Spec-Conformance Review")]
@@ -4777,6 +5074,11 @@ _RENDERERS: dict[str, Callable[[dict], str]] = {
     "lifecycle-review.json": _render_lifecycle_review,
     "surface-sweep.json": _render_surface_sweep,
     "business-logic-review.json": _render_business_logic_review,
+    "lane-briefing.json": _render_lane_briefing,
+    "lane-convergence.json": _render_lane_convergence,
+    "differential-harness.json": _render_differential_harness,
+    "metamorphic.json": _render_metamorphic,
+    "bugbench.json": _render_bugbench,
     "findings.json": _render_findings,
     "suspicious-sites.json": _render_suspicious_sites,
     "exploit-candidates.json": _render_exploit_candidates,

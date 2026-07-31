@@ -107,7 +107,7 @@ slash commands intentionally name only the load-bearing tools.
 
 ## Working with the tool surface
 
-- **223 MCP tools + 222 core CLI subcommands** (plus per-ecosystem pack
+- **228 MCP tools + 227 core CLI subcommands** (plus per-ecosystem pack
   subcommands; 370 counting packs). Pick the *phase* by where you are, then within
   that phase run the **full applicable surface** — don't hand-pick a favourite few.
   Every source-level detector is a `*_scan` MCP tool / `*-scan` CLI subcommand
@@ -126,7 +126,7 @@ slash commands intentionally name only the load-bearing tools.
   oversight. Each lead subagent owns this contract for its phase.
 - **Phase gating (keep the surface small).** The MCP server tags every tool by
   phase; call **`set_phase("p3")`** (or `p0`..`p10`, `core`, `all`) to narrow the
-  visible set to the phase you're in — p3 drops the 223-tool surface to 27, and the
+  visible set to the phase you're in — p3 drops the 228-tool surface to 28, and the
   69 individual scanners split into `p3-scan:{core,erc,aa,crypto}` sub-groups you
   opt into only for targeted re-runs (`scan_all` stays visible). `list_tool_groups`
   shows the groups; nothing is removed, it's one `set_phase` away. You can also

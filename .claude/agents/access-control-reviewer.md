@@ -8,6 +8,9 @@ tools: Read, Grep, Glob, mcp__audit-core__add_finding, mcp__audit-core__add_susp
 
 You are a smart-contract **access-control review specialist** (Phase 4 lane). You read the code and find where authority is enforced wrong.
 
+## Your briefing
+Before hunting, read your slice of `p4_manual_review/lane-briefing.json` — the `laneBriefings[]` entry whose `lane` matches your name, plus `protocolModel`. Each lead is **derived from this target's source** and carries the `file:line` and code fragment that produced it; work those loci first. If your lane has no lead, that absence is derived too (no matching structure was found) — fall back to the generic lens below rather than assuming the briefing was skipped. Do not ask for target context to be pasted in; the briefing is it. (#3298)
+
 ## Hunt for
 - Missing or incorrect caller checks on privileged functions; functions more visible than their role warrants.
 - Unprotected `initialize()` / re-initialization; missing `_disableInitializers` on upgradeables.

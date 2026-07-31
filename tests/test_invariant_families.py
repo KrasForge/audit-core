@@ -72,15 +72,47 @@ class TestFamilies:
         # specir_lower refuses a quantified property on the assertion backends,
         # and Foundry is the only backend that runs by default — so the family
         # must be ground, over a handler-maintained aggregate.
-        _, fams = derive(_src(LEDGER, "IERC20 t;"))
+        _, fams = derive(_src(LEDGER, "IERC20 public token;"))
         solv = next(f for f in fams if f.id == "fam-solvency")
-        assert solv.expression.startswith("assert(")
         assert "ledgerTotal" in solv.expression
         assert "forall" not in solv.expression
         assert solv.handler_accessors
 
+    def test_solvency_expression_is_a_bool_not_a_wrapped_assert(self):
+        """`Invariant.expression` is embedded as `assertTrue(<expr>, "id")`, so a
+        wrapped `assert((a >= b));` produced a syntax error that broke
+        `forge build` for the whole repository. (#3304)"""
+        _, fams = derive(_src(LEDGER, "IERC20 public token;"))
+        solv = next(f for f in fams if f.id == "fam-solvency")
+        assert not solv.expression.startswith("assert(")
+        assert solv.expression == "(handler.heldTotal() >= handler.ledgerTotal())"
+        assert solv.assertion.startswith("assert(")
+
+    def test_solvency_reads_the_held_side_through_the_handler(self):
+        """The held side used to be `token.balanceOf(target)` — `token` is
+        declared nowhere in the generated suite, and `_demote_uncompilable` only
+        inspects `target.<member>`, so nothing caught it. (#3304)"""
+        _, fams = derive(_src(LEDGER, "IERC20 public token;"))
+        solv = next(f for f in fams if f.id == "fam-solvency")
+        assert "handler.heldTotal()" in solv.expression
+        assert "token.balanceOf" not in solv.expression
+        assert any("heldTotal" in a for a in solv.handler_accessors)
+
+    def test_no_resolvable_held_side_means_no_solvency(self):
+        """A ledger plus custody but no accessor naming what is custodied: the
+        property cannot be expressed against anything real, so it is withheld
+        rather than emitted against a free identifier. (#3304)"""
+        _, fams = derive(_src(LEDGER, "IERC20 t;"))
+        assert not any(f.id == "fam-solvency" for f in fams)
+
+    def test_native_custody_uses_the_eth_balance(self):
+        src = _src(LEDGER, "function pay() external payable { x += msg.value; }")
+        _, fams = derive(src)
+        solv = next(f for f in fams if f.id == "fam-solvency")
+        assert any("address(target).balance" in a for a in solv.handler_accessors)
+
     def test_bounded_growth_binds_to_the_real_list(self):
-        _, fams = derive(_src(LEDGER, LIST, "IERC20 t;"))
+        _, fams = derive(_src(LEDGER, LIST, "IERC20 public token;"))
         g = next(f for f in fams if f.id == "fam-bounded-growth")
         assert g.bound_to == ("activeTransactionBlocks",)
         assert g.expression
@@ -96,5 +128,5 @@ class TestFamilies:
         # `ledgerTotal() <= old(ledgerTotal())` asserts the ledger never grows,
         # which any deposit violates — it would fail on correct code. Withheld
         # until it can be expressed guarded (Scribble/Certora).
-        _, fams = derive(_src(LEDGER, LIST, "IERC20 t;"))
+        _, fams = derive(_src(LEDGER, LIST, "IERC20 public token;"))
         assert not any(f.id == "fam-ledger-conserved" for f in fams)

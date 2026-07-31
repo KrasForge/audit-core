@@ -10,6 +10,16 @@ ve-token voting-power decay / bias-drift / lock-conservation set) instead of
 review-me stubs. Each template is gated on the getters actually present in the
 target's source so the emitted Solidity expression compiles and runs under the
 fuzzer.
+
+**Status: one contributor among several, not the primary path.** Measured across
+the 102 Web3Bugs targets this library emits 25 invariants in total — 3 of them
+non-trivial — and leaves 79% of targets with no machine-checkable property at
+all. It is kept because it costs nothing and genuinely covers ERC-4626 / veToken
+where it fires; it is not the answer to coverage. The structural families
+(:mod:`invariant_families`, keyed on what a contract is *made of* rather than
+which protocol it resembles) and the regression net
+(:mod:`regression_properties`, where the property comes from a confirmed finding)
+carry that load. (#3304)
 """
 
 from __future__ import annotations
