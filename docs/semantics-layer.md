@@ -1,23 +1,23 @@
 # The semantics-oriented (sound-analysis) layer
 
-Status: **shipped** (#2099, children #2100–#2116). Design rationale: [ADR-006](adr-006-semantics-oriented-layer.md).
+Status: **shipped** (#2099, children #2100-#2116). Design rationale: [ADR-006](adr-006-semantics-oriented-layer.md).
 
-Every detector audit-core ships is **precision-oriented** — heuristic, low false
+Every detector audit-core ships is **precision-oriented**: heuristic, low in false
 positives, and by construction able to *miss*. This layer is the
-**soundness-oriented** complement: analyses that *over-approximate* and can prove
-the *absence* of a bug class, so a run reports "these sites are provably safe; the
-rest is the manual queue" instead of only "here are N suspicious sites." Each pass
-classifies every site it covers as **proven-safe / violable / unknown**, and the
-`unknown` residue *is* a smaller, sharper manual queue.
+**soundness-oriented** complement. Its analyses *over-approximate* and can prove
+the *absence* of a bug class, so a run reports "these sites are provably safe, and
+the rest is the manual queue" instead of only "here are N suspicious sites". Each
+pass classifies every site it covers as proven-safe / violable / unknown, and
+the `unknown` residue *is* a smaller, sharper manual queue.
 
 ## The pieces
 
 | Module | Track | Role |
 |---|---|---|
 | `logic/absint/engine.py`, `sign.py` | F1 | The abstract-interpretation engine core: a CFG fixpoint with widening over pluggable abstract domains. |
-| `logic/absint/interval.py` | F2 | A sound wrapped-interval domain with checked arithmetic + `prove_no_overflow` — `arithmetic_scan`'s heuristic becomes a proof for the sites it covers. |
+| `logic/absint/interval.py` | F2 | A sound wrapped-interval domain with checked arithmetic + `prove_no_overflow`. `arithmetic_scan`'s heuristic becomes a proof for the sites it covers. |
 | `logic/absint/invariant_synth.py` | F3 | Synthesizes conservation / ordering / bound / monotonicity invariants from reachable-state samples; `run_invariant_derivation(..., state_samples=…)` folds them in as `derive_invariants` candidates (#3079). |
-| `logic/typed_ir.py` | G1 | The typed-IR substrate over SlithIR — effect / linear / refinement layers on one `TypedFunction`. |
+| `logic/typed_ir.py` | G1 | The typed-IR substrate over SlithIR: effect / linear / refinement layers on one `TypedFunction`. |
 | `phases/p3_automated_triage/conservation_scan.py` | G2 | Linear/affine asset-conservation checking. |
 | `phases/p3_automated_triage/effect_scan.py` | G3 | Reentrancy as a *typing rule* (extcall-before-write), not a pattern. |
 | `logic/refinement.py` | G4 | Refinement types discharged by interval reasoning (F2), falling to z3 (#2014), degrading with a reason when z3 is absent. |
@@ -27,46 +27,47 @@ classifies every site it covers as **proven-safe / violable / unknown**, and the
 | `monitor_compile.py` | I2 | Lowers a pattern to a Forta / Defender / Tenderly config, under graceful degradation. |
 | `invariant_monitor.py` | I3 | Lowers a p2 / F3 / G4 invariant `P` to a per-block monitor firing on `¬P`. |
 | `exploit_monitor.py` | I4 | Lowers a p6 PoC / H2 counterexample sequence to a correlated CEP detection pattern. |
-| `symbolic_poc.py` | J1 | Directed symbolic PoC-input synthesis — Halmos solves `!bug_condition` for the triggering calldata; seeds p6. |
-| `concolic.py` | J2 | Concolic coverage extension — on a plateau, solves each blocking branch (interval fragment, else halmos/hevm) into a fuzz seed. |
+| `symbolic_poc.py` | J1 | Directed symbolic PoC-input synthesis. Halmos solves `!bug_condition` for the triggering calldata; seeds p6. |
+| `concolic.py` | J2 | Concolic coverage extension: on a plateau, solves each blocking branch (interval fragment, else halmos/hevm) into a fuzz seed. |
 | `reaudit_seam.py` | D4 | The incremental re-audit seam: diff → invalidated facts → invalidated derivations → finding delta; the sound passes re-derive through it. |
 | `reaudit_equivalence.py` | D5 | The reproducibility gate: the incremental delta equals a from-scratch recompute, set-for-set. |
 
 ## How it wires into the pipeline
 
-The layer is a **member** of the pipeline, not a side tool, and the flow is
+The layer is a member of the pipeline, not a side tool, and the flow is
 bidirectional:
 
 - **p3/p4 ← F/G**: `interval_scan` (F2), `conservation_scan` (G2), `effect_scan`
   (G3), and `refinement_check` (G4) are sound passes whose `proven-safe` verdicts
   shrink the triage/review queue.
 - **p2/p5 ← F3/G4**: synthesized and refinement-checked invariants fold into
-  `derive_invariants` through its seed seam — `run_invariant_derivation(...,
+  `derive_invariants` through its seed seam; `run_invariant_derivation(...,
   state_samples=…, seeds=…)` ranks them beside the Datalog candidates, each
   citing the pass that produced it, and never as `machineCheckable` (a
   synthesized predicate is over analysis variables, not Solidity). **Planned:**
   the CLI/MCP `derive_invariants` entry points do not pass samples or seeds yet,
-  so an out-of-the-box run still derives from the syntactic path alone — the seam
+  so an out-of-the-box run still derives from the syntactic path alone; the seam
   is reachable from the library API only (#3079).
 - **p6 ← H2/J1**: a model-check counterexample or a solved symbolic witness becomes
   a runnable PoC scaffold.
 - **p10 ← I-group**: p2 invariants (I3) and p6/H exploit scenarios (I4) lower to
-  compiled runtime monitors — the audited property becomes the production watcher.
+  compiled runtime monitors. The audited property becomes the production watcher.
 
 ## Design contract (held across the layer)
 
-- **Pure-Python cores, optional accelerators.** Apron/ELINA, z3, TLC/Apalache, and
-  Halmos/hevm are optional binaries behind graceful degradation; the pure-Python
-  path is the reproducible default and no result depends on which engine is
+- **Pure-Python cores, optional accelerators.** Apron/ELINA, z3, TLC/Apalache and
+  Halmos/hevm are optional binaries behind graceful degradation. The pure-Python
+  path is the reproducible default, and no result depends on which engine is
   installed.
-- **Honest per-site.** Every pass reports proven vs. heuristic per site; a property
-  it can't discharge (a quantifier, a non-interval predicate with no z3, inline
-  assembly) degrades with a recorded reason rather than a false "safe."
-- **Provenance travels.** A synthesized invariant, a lowered monitor, and a solved
-  PoC each cite the property / finding / counterexample they came from.
-- **Incremental is proven-equivalent.** The re-audit seam (D4) re-derives sound and
-  heuristic detectors uniformly, and the D5 gate proves the incremental result
-  equals a full recompute — so incremental can be the PR default.
+- **Honest per-site.** Every pass reports proven vs. heuristic per site. A
+  property it cannot discharge (a quantifier, a non-interval predicate with no
+  z3, inline assembly) degrades with a recorded reason rather than a false
+  "safe".
+- **Provenance travels.** A synthesized invariant, a lowered monitor and a solved
+  PoC each cite the property, finding or counterexample they came from.
+- **Incremental is proven-equivalent.** The re-audit seam (D4) re-derives sound
+  and heuristic detectors uniformly, and the D5 gate proves the incremental
+  result equals a full recompute, so incremental can be the PR default.
 
 See [ADR-006](adr-006-semantics-oriented-layer.md) for the full rationale and the
 per-child breakdown, and [the logic layer](logic-layer.md) / [ADR-004] for the

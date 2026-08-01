@@ -40,12 +40,10 @@ _SOLIDITY_COMMENTS = """
     /// @notice One clearly-labelled test per root cause. Every test asserts BOTH
     ///         the concrete breach AND a measured-impact quantity, so that a
     ///         green run is positive evidence the bug reproduces.
-    // =========================================================================
-    // RC-1  POST-DEPOSIT SHARE PRICING
+    // ==================================================================    // RC-1  POST-DEPOSIT SHARE PRICING
     // supplyTokenTo:211 moves the tokens in, :214 mints afterwards, and
     // _tokenToShares:157 prices against the LIVE inner balance.
-    // =========================================================================
-"""
+    // =================================================================="""
 
 
 class TestSkillIsVendored:
@@ -105,3 +103,79 @@ class TestProseIsStillScored:
         text = _SOLIDITY_COMMENTS + "\nWe utilize a seamless approach.\n"
         v = ste.lint(text)["violations"]
         assert v["banned_word"] > 0 and v["marketing_adjective"] > 0
+
+
+class TestPossessivesAreNotContractions:
+    """`'s` is possessive far more often than it is a contraction.
+
+    The upstream pattern counted both, so across this repo's docs it reported
+    308 contractions where only 14 were real — 95% of the signal was possessives
+    like "the user's balance" and "Slither's IR". A metric that wrong drives
+    edits that improve nothing.
+    """
+
+    def test_possessives_do_not_count(self):
+        text = "The user's balance and Slither's IR and the protocol's policy.\n"
+        assert ste.lint(text)["violations"]["contraction"] == 0
+
+    def test_real_contractions_still_count(self):
+        text = "It's broken and that's why we cannot ship.\n"
+        assert ste.lint(text)["violations"]["contraction"] == 2
+
+    def test_negations_and_verb_forms_still_count(self):
+        text = "We can't, they aren't, you've, we'll, I'm.\n"
+        assert ste.lint(text)["violations"]["contraction"] == 5
+
+    def test_mixed_line_counts_only_the_contraction(self):
+        text = "The protocol's own policy isn't enough.\n"
+        assert ste.lint(text)["violations"]["contraction"] == 1
+
+
+class TestAiTellsAreScored:
+    """Upstream tracks the em dash as a marker worth 0 and leaves the rule opt-in.
+
+    That is the gap: a score-driven pass cannot see the single most recognisable
+    machine-writing signal. This copy opts into every optional rule and scores
+    them, so `total` moves when a tell is present.
+    """
+
+    def test_em_dash_counts_toward_the_score(self):
+        clean = ste.lint("The guard compares an absolute balance.\n")["total"]
+        dashed = ste.lint("The guard compares — an absolute balance.\n")["total"]
+        assert dashed > clean
+        assert ste.lint("A — B — C\n")["violations"]["em_dash"] == 2
+
+    def test_en_dash_as_punctuation_counts(self):
+        """An en dash doing a dash's job counts. A numeric RANGE does not, and
+        this test originally asserted the opposite: "40-60 percent" is correct
+        typography, and counting it made every range look like slop."""
+        assert ste.lint("The guard – an aside – holds.\n")["violations"]["em_dash"] == 2
+        assert ste.lint("Range 40–60 percent.\n")["violations"]["em_dash"] == 0
+
+    def test_filler_vocabulary_is_flagged(self):
+        v = ste.lint("Let's dive in and delve into the ever-evolving landscape of it.\n")
+        assert v["violations"]["ai_tell"] >= 3
+
+    def test_empty_closers_are_flagged(self):
+        assert ste.lint("In conclusion, we ship.\n")["violations"]["empty_closer"] == 1
+
+    def test_not_just_but_is_flagged(self):
+        assert ste.lint("It is not just fast, it is reliable.\n")["violations"]["not_just_but"] == 1
+
+    def test_ordinary_technical_prose_stays_clean(self):
+        """Zero false positives on real prose is the detector discipline."""
+        text = ("The detector folds its findings into static-analysis.json. A missing "
+                "binary no-ops with a skippedReason, so the phase keeps going.\n")
+        assert ste.lint(text)["total"] == 0
+
+    def test_en_dash_ranges_are_not_counted(self):
+        """"#2044–#2051", "$25k–$100k", "10–20%" are correct typography.
+
+        An en dash between two numbers or identifiers is a range, not an AI tell.
+        Counting it made every money range and issue range look like slop.
+        """
+        text = "Issues #2044–#2051 and $25k–$100k over 10–20% of p0–p10.\n"
+        assert ste.lint(text)["violations"]["em_dash"] == 0
+
+    def test_en_dash_as_punctuation_still_counts(self):
+        assert ste.lint("The guard – an aside – holds.\n")["violations"]["em_dash"] == 2

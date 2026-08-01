@@ -124,6 +124,24 @@ MODAL_HEDGE = [
     "as mentioned",
     "as noted above",
 ]
+# --- AI tells -------------------------------------------------------------
+# Every optional rule is opted into here. Upstream leaves the em-dash rule out
+# ("add 'no em dash' yourself if you want it gone") and scores it as a marker
+# worth 0, so a score-driven pass cannot see the single most recognisable
+# machine-writing signal. These lists close that gap.
+AI_TELLS = [
+    "delve", "delves", "delving", "tapestry", "realm", "realms",
+    "ever-evolving", "ever-changing", "landscape of", "navigating the",
+    "testament to", "underscores the", "underscoring",
+    "at the end of the day", "when it comes to", "in today's world",
+    "let's dive in", "without further ado", "unlock the power",
+    "harness the power", "elevate your", "game changer", "deep dive into",
+]
+EMPTY_CLOSERS = [
+    "in conclusion", "in summary", "to summarize", "all in all",
+    "in essence", "at its core",
+]
+
 BE = r"(?:am|is|are|was|were|be|been|being)"
 IRREGULAR_PARTICIPLE = (
     r"(?:done|made|sent|read|built|kept|held|set|put|run|written|shown|given|"
@@ -191,8 +209,19 @@ def lint(text: str) -> dict[str, object]:
     violations: dict[str, int] = {
         "long_sentence(>20w)": len(long_sentences),
         "semicolon": text.count(";"),
+        # `'s` is a contraction only after a closed set of pronouns and adverbs
+        # ("it's", "that's"). Everywhere else it is a POSSESSIVE ("the user's
+        # balance", "Slither's IR"), which is neither a contraction nor slop.
+        # The original pattern counted both: across this repo's docs it reported
+        # 308 contractions where only 14 were real, so 95% of the signal was
+        # possessives and the metric drove edits that improved nothing.
         "contraction": len(
-            re.findall(r"\b\w+['’](?:t|re|ve|ll|d|s|m)\b", text)
+            re.findall(
+                r"\b\w+['’](?:t|re|ve|ll|m)\b"
+                r"|\b(?:it|that|there|here|what|who|let|he|she|one)['’]s\b",
+                text,
+                re.I,
+            )
         ),
         "passive_voice": len(
             re.findall(
@@ -217,6 +246,25 @@ def lint(text: str) -> dict[str, object]:
     paragraphs = [p for p in re.split(r"\n\s*\n", raw) if p.strip()]
     violations["long_paragraph(>6s)"] = sum(
         1 for paragraph in paragraphs if len(sentences(strip_code(paragraph))) > 6
+    )
+    # --- AI tells -----------------------------------------------------------
+    # The em dash is the headline one. Upstream tracks it as a slop marker but
+    # deliberately leaves the RULE opt-in ("add 'no em dash' yourself if you want
+    # it gone"), so it scored ZERO — and a score-driven sweep is blind to the
+    # single most recognisable machine-writing signal. It is scored here.
+    # An en dash between two numbers or two identifiers is a RANGE, which is
+    # correct typography and not an AI tell: "#2044-#2051", "$25k-$100k",
+    # "10-20%", "p0-p10". Only count dashes used as punctuation.
+    dash_text = re.sub(r"(?<=[\w$%])\u2013(?=[\w$#<>])", "", raw)
+    violations["em_dash"] = dash_text.count("\u2014") + dash_text.count("\u2013")
+    violations["ai_tell"], _ = count_phrases(text, AI_TELLS)
+    violations["empty_closer"], _ = count_phrases(text, EMPTY_CLOSERS)
+    violations["not_just_but"] = len(
+        re.findall(
+            r"\bnot (?:just|only)\b[^.!?\n]{0,60}?\b(?:but|it's|it is)\b",
+            text,
+            re.I,
+        )
     )
     total = sum(violations.values())
     longest_sentence = max(

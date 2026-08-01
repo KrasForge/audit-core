@@ -39,7 +39,8 @@ def test_p2_doc_tool_count_and_table_cover_the_whole_gate() -> None:
     tools = _p2_gated_tools()
     text = _P2_DOC.read_text(encoding="utf-8")
 
-    stated = re.search(r"The p2 surface is \*\*(\d+) tools\*\*", text)
+    # The bold is prose; the NUMBER is the claim this guard checks.
+    stated = re.search(r"The p2 surface is (?:\*\*)?(\d+) tools(?:\*\*)?", text)
     assert stated, "the p2 doc lost its 'The p2 surface is **N tools**' claim"
     assert int(stated.group(1)) == len(tools), (
         f"docs/phases/p2-threat-modeling.md states {stated.group(1)} p2 tools but "
@@ -58,7 +59,7 @@ def test_mcp_reference_p2_heading_count_matches_the_gate() -> None:
     # the live registry rather than to a literal that drifts. (#2541)
     tools = _p2_gated_tools()
     heading = re.search(
-        r"^### `p2` — Threat modeling \((\d+)\)$",
+        r"^### `p2`[ ]?[—:] Threat modeling \((\d+)\)$",
         _MCP_REF.read_text(encoding="utf-8"),
         re.M,
     )

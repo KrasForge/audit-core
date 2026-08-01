@@ -20,6 +20,19 @@ Any single phase can also be run on its own via its command: `/scope` (0), `/fin
 
 ## How to run
 
+**Delegate to the phase leads by default — invoking `/audit` *is* the request to
+use subagents.** Every phase below that names a lead (`scope-analyst`,
+`fingerprint-analyst`, `threat-modeler`, `triage-analyst`, `manual-reviewer`,
+`dynamic-analyst`, `exploit-dev`, `severity-analyst`, `report-writer`,
+`remediation-verifier`) is delegated to it unless the user says otherwise; the
+leads fan out to their own specialists. Do not silently run a phase inline
+because some ambient rule discourages spawning agents — this command is the
+standing authorisation. Running solo is a *narrowing of the audit* and is the
+user's call, not yours: if you cannot delegate, say so before starting the phase
+rather than quietly covering fewer review lanes. Phase 4 is the one that matters
+most — `manual-reviewer` dispatches nine review lanes, and a solo pass reliably
+covers three or four of them.
+
 Execute phases 0→9 in order. **Before each phase, call `set_phase("pN")`** (e.g. `set_phase("p1")`) to keep only that phase's tools visible; in triage, `set_phase("p3")` gives the orchestration tools (`scan_all` runs every scanner), and `set_phase("p3-scan:core")` etc. exposes individual scanners only if you need a targeted re-run. **After each tool call, read the resulting JSON artifact under `audit-output/<phase>/` and summarise the key findings before proceeding.** Adapt the pipeline to what you discover — route later tools by protocol category, upgrade model, ERCs detected, and risk-cluster distribution. Every tool degrades gracefully when an external binary is missing; note skipped tools, don't stop.
 
 **Run the full applicable surface each phase — and use the phase skills to do it.** At the **start of every phase, invoke that phase's skill** with the Skill tool — `p0-scope`, `p1-fingerprint`, `p2-threat-model`, `p3-triage` (+ the `p3-triage-erc` / `p3-triage-aa` / `p3-triage-crypto` subphase skills where their surface applies), `p4-review`, `p5-dynamic`, `p6-exploit`, `p7-severity`, `p8-report`, `p9-remediate`. Each skill loads that phase's **`checklist.md`**: the *exhaustive*, generated list of the phase's MCP tools **and** external binaries (with install hints). **That checklist is the surface you run against** — the bullets below name only the *load-bearing* tools; the checklist is the full set (`set_phase("pN")` + `list_tool_groups` and the phase's `docs/phases.md` table corroborate it). Run **every tool on it that applies to this target**, routing by what fingerprinting and the threat model found (protocol category, ERCs/token standards, upgrade model, cross-chain/bridge surface, oracle/AMM usage). In **p3**, use `scan_all` to run every source-level scanner rather than hand-picking. A tool is legitimately left unrun only if it is genuinely N/A for the target (record why) or its binary is absent (it no-ops with a `skippedReason`). **Close each phase by reconciling its checklist** — tools run, tools N/A (with reason), tools skipped (missing binary) — so a tool that didn't run is always a recorded decision, never an oversight. When you delegate a phase to its lead subagent, the lead owns this same contract and the same checklist for its phase.
