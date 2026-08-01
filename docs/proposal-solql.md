@@ -44,7 +44,7 @@ research lineage behind Doop (Java points-to analysis) built the EVM toolchain:
 
 - **Securify** (ETH Zurich / ChainSecurity, CCS 2018), semantic facts + declarative
   compliance/violation patterns over EVM. Effectively "CodeQL-lite for EVM."
-- **Vandal** (UNSW, 2018), bytecode → IR → Souffle/Datalog security analyses.
+- **Vandal** (UNSW, 2018), bytecode, then IR, then Souffle/Datalog security analyses.
 - **MadMax** (OOPSLA 2018), Datalog gas-vulnerability queries run over *all of Ethereum*.
 - **Gigahorse** (ICSE 2019), a bytecode decompiler + Datalog analysis framework
   (Souffle), powering whole-chain scanning. "The Doop of EVM."
@@ -105,7 +105,7 @@ SARIF output.
 | Component | Status |
 |---|---|
 | **Query engine** (recursion, stratified negation, aggregates) | **Have**: pure-Python engine (#1985) + planned Souffle backend (#2009) |
-| **Language front-end / extractor** | **Reuse (free)**: Slither/solc → SlithIR (SSA), CFG, call graph, data-dependency |
+| **Language front-end / extractor** | **Reuse (free)**: Slither/solc produces SlithIR (SSA), CFG, call graph, data-dependency |
 | **Semantic fact schema** (the relational IR) | **Build**: partially seeded by the shared fact layer (#2015) and the Slither taint adapter (#1988); needs a unified, documented schema |
 | **Query standard library** (reusable Solidity abstractions) | **Build**: new, sizable, but incremental |
 | **Global taint / dataflow framework** | **Build: the hard, expensive part.** #1988 (Slither-IR taint) is a seed, not a framework |
@@ -208,7 +208,7 @@ existing logic layer already produces.
 
 - **M0, Schema spec.** Freeze the base relation set above against SlithIR's actual
   API; document it; write a golden extractor test on a small fixture.
-- **M1, Extractor.** SlithIR → facts. Emit the base relations for a real target;
+- **M1, Extractor.** SlithIR to facts. Emit the base relations for a real target;
   validate counts/shape.
 - **M2, Std-lib + parity port.** Author the derived-predicate std-lib; port 3 to 4
   existing audit-core detectors (e.g. reentrancy, unchecked-transfer, an
@@ -256,7 +256,7 @@ Pursue Tier 1 evolutionarily inside audit-core (M0 to M2): a SlithIR-derived
 semantic fact schema behind the existing fact-layer seam, a small Solidity
 predicate std-lib, and 3 to 4 detectors ported to declarative queries to prove
 parity. That is a few months on top of what already exists, it directly upgrades
-the pipeline's soundness (heuristic → semantic facts), and it is the honest
+the pipeline's soundness (heuristic to semantic facts), and it is the honest
 minimum that demonstrates whether a full SolQL is worth the dataflow-framework
 investment (Tier 2). Treat the standalone "SolQL" and the CodeQL-parity dataflow
 library as a *second* decision, taken only after the MVP lands.

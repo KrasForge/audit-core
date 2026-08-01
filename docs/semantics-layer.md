@@ -21,15 +21,15 @@ the `unknown` residue *is* a smaller, sharper manual queue.
 | `phases/p3_automated_triage/conservation_scan.py` | G2 | Linear/affine asset-conservation checking. |
 | `phases/p3_automated_triage/effect_scan.py` | G3 | Reentrancy as a *typing rule* (extcall-before-write), not a pattern. |
 | `logic/refinement.py` | G4 | Refinement types discharged by interval reasoning (F2), falling to z3 (#2014), degrading with a reason when z3 is absent. |
-| `modelcheck/model_extract.py` | H1 | Protocol → TLA⁺ / Alloy transition-system model with a parameterized adversary in `Next`. |
-| `modelcheck/model_check.py` | H2 | Temporal-property library + checker runner (TLC / Apalache / Quint), counterexample → structured p6 scenario. |
+| `modelcheck/model_extract.py` | H1 | Protocol maps to a TLA⁺ / Alloy transition-system model with a parameterized adversary in `Next`. |
+| `modelcheck/model_check.py` | H2 | Temporal-property library + checker runner (TLC / Apalache / Quint), counterexample becomes a structured p6 scenario. |
 | `monitor_dsl.py` | I1 | The CEP event-pattern IR (sequence / window / correlation / aggregate) + a pure-Python parser. |
 | `monitor_compile.py` | I2 | Lowers a pattern to a Forta / Defender / Tenderly config, under graceful degradation. |
 | `invariant_monitor.py` | I3 | Lowers a p2 / F3 / G4 invariant `P` to a per-block monitor firing on `¬P`. |
 | `exploit_monitor.py` | I4 | Lowers a p6 PoC / H2 counterexample sequence to a correlated CEP detection pattern. |
 | `symbolic_poc.py` | J1 | Directed symbolic PoC-input synthesis. Halmos solves `!bug_condition` for the triggering calldata; seeds p6. |
 | `concolic.py` | J2 | Concolic coverage extension: on a plateau, solves each blocking branch (interval fragment, else halmos/hevm) into a fuzz seed. |
-| `reaudit_seam.py` | D4 | The incremental re-audit seam: diff → invalidated facts → invalidated derivations → finding delta; the sound passes re-derive through it. |
+| `reaudit_seam.py` | D4 | The incremental re-audit seam: diff, then invalidated facts, then invalidated derivations, then finding delta; the sound passes re-derive through it. |
 | `reaudit_equivalence.py` | D5 | The reproducibility gate: the incremental delta equals a from-scratch recompute, set-for-set. |
 
 ## How it wires into the pipeline
@@ -37,10 +37,10 @@ the `unknown` residue *is* a smaller, sharper manual queue.
 The layer is a member of the pipeline, not a side tool, and the flow is
 bidirectional:
 
-- **p3/p4 ← F/G**: `interval_scan` (F2), `conservation_scan` (G2), `effect_scan`
+- **F/G feeds p3/p4**: `interval_scan` (F2), `conservation_scan` (G2), `effect_scan`
   (G3), and `refinement_check` (G4) are sound passes whose `proven-safe` verdicts
   shrink the triage/review queue.
-- **p2/p5 ← F3/G4**: synthesized and refinement-checked invariants fold into
+- **F3/G4 feeds p2/p5**: synthesized and refinement-checked invariants fold into
   `derive_invariants` through its seed seam; `run_invariant_derivation(...,
   state_samples=…, seeds=…)` ranks them beside the Datalog candidates, each
   citing the pass that produced it, and never as `machineCheckable` (a
@@ -48,9 +48,9 @@ bidirectional:
   the CLI/MCP `derive_invariants` entry points do not pass samples or seeds yet,
   so an out-of-the-box run still derives from the syntactic path alone; the seam
   is reachable from the library API only (#3079).
-- **p6 ← H2/J1**: a model-check counterexample or a solved symbolic witness becomes
+- **H2/J1 feeds p6**: a model-check counterexample or a solved symbolic witness becomes
   a runnable PoC scaffold.
-- **p10 ← I-group**: p2 invariants (I3) and p6/H exploit scenarios (I4) lower to
+- **I-group feeds p10**: p2 invariants (I3) and p6/H exploit scenarios (I4) lower to
   compiled runtime monitors. The audited property becomes the production watcher.
 
 ## Design contract (held across the layer)

@@ -4,7 +4,7 @@
 flow, dependencies, architecture, lineage) and emit the signature-level source
 `skeleton`, so the audit is oriented *before* anyone reads a contract top-to-bottom.
 
-**Position:** [p0](p0-scoping.md) → **p1 Fingerprinting** → [p2](p2-threat-modeling.md)
+**Position:** after [p0](p0-scoping.md), before [p2](p2-threat-modeling.md)
 
 This is the deep-dive companion to the [`## p1` section of the playbook](../phases.md). It
 expands the tool surface, the methodology, the artifacts and the subagent team. p1 is the
@@ -70,7 +70,7 @@ into `fingerprint.json`. Route the rest by what it finds rather than running eve
 
 | If `surface_scan` shows… | Run |
 |---|---|
-| access / privilege | `control_plane_scan` → `actors.json` |
+| access / privilege | `control_plane_scan`, writes `actors.json` |
 | value-moving | `value_flow_scan`, `token_compatibility_matrix`, `read_only_reentrancy`, `composability_scan` (+ `permit2_scan`, `integration_packs_scan` when relevant) |
 | upgradeable | `storage_layout_viz` (+ `storage_layout_diff` for an upgrade), `erc_compliance` |
 | deps / coverage | `dependency_scan`, `test_scan`, `forge_coverage` / `hardhat_coverage` |
@@ -141,7 +141,7 @@ the registry, coverage picks the generation a fork actually derives from.
 ## Tools
 
 The p1 gate exposes **31 MCP tools**. The names below are the MCP handles, and each has a
-dash-cased CLI twin (`value_flow_scan` ⇄ `audit-core value-flow-scan`, alias `vf`).
+dash-cased CLI twin (`value_flow_scan` maps to `audit-core value-flow-scan`, alias `vf`).
 p1 is a large group but not the largest. `p3-scan:core` alone has 36 tools and the
 p3 family totals 80, which is why p3 is described everywhere else as the one fat
 phase. (#2715, #2720, #2980) Full schemas in the [MCP reference](../mcp-reference.md) and [CLI reference](../cli-reference.md);
@@ -180,7 +180,7 @@ load-bearing fields in [artifacts](../artifacts.md).
 | `recon.json` | `Recon` | Prior audits, related exploits, spec drift, git-history hotspots |
 | `storage-layout-diff.json` | `StorageLayoutDiffReport` | Upgrade-safety storage-slot diff (`__gap`, collisions, `safe` verdict) |
 | `fork-delta.json` | *(element)* | Fork base + risk-ranked `reviewOrder` of changed hunks |
-| `zk-provenance.json` | `ZkProvenance` | Circuit ↔ verifying-key provenance (regenerate-and-match) |
+| `zk-provenance.json` | `ZkProvenance` | Circuit-to-verifying-key provenance (regenerate-and-match) |
 | `skeleton.md` (+ `.json`) | — | Signature-level source map, bodies elided, read first |
 | composability outputs | — | `composability.json`, `composability-assumptions.json`, `token-compatibility.json`, `permit2-usage.json`, `integration-hazards.json`, `read-only-reentrancy.json` |
 
@@ -220,7 +220,7 @@ dependency_scan(repo=…); test_scan(repo=…); forge_coverage(repo=…)
 graph_analysis(repo=…); similarity_fingerprint(repo=…); fork_delta(repo=…)
 ```
 
-The fully-automated CLI path is `audit-core run` (`run_pipeline`), which sweeps p0→p3.
+The fully-automated CLI path is `audit-core run` (`run_pipeline`), which sweeps p0 to p3.
 **Read `skeleton.md` first** for the token-cheap source map, then read each
 `audit://<name>` resource you actually need.
 

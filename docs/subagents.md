@@ -7,7 +7,7 @@ Read that first for the shape, then use this file for the full roster, the roles
 and the tool scoping. For what each phase *does*, see [phases](phases.md). For
 the tools the agents call, see the [tool surface](tool-surface.md).
 
-## The lead → specialist model
+## The lead-to-specialist model
 
 `audit-core`'s reasoning layer is not the framework. It is these agents. Each of
 the 11 pipeline phases (p0…p10) has a lead subagent that:
@@ -78,7 +78,7 @@ threat model, order the review queue. Command: `/triage`.
 | Agent | Role | Key tools |
 |---|---|---|
 | ★ `triage-analyst` | Lead: filters `static-analysis.json` true-positives from noise after the analyzers/`*-scan` producers run | `Agent`, `mcp__audit-core`, `Bash` |
-| `threat-xref-prioritizer` | Cross-reference the survivors against the threat model → risk-ordered manual-review queue | read/search |
+| `threat-xref-prioritizer` | Cross-reference the survivors against the threat model into a risk-ordered manual-review queue | read/search |
 
 ## p4: Manual review
 
@@ -109,19 +109,19 @@ counterexamples. Command: `/dynamic`.
 | Agent | Role | Key tools |
 |---|---|---|
 | ★ `dynamic-analyst` | Lead: harness engineer runs first, then fans out the drivers in parallel; triages counterexamples into findings | `Agent`, `mcp__audit-core`, `Bash`, `Edit`, `Write` |
-| `invariant-harness-engineer` | Derived invariants → compiling, runnable Foundry invariant suite with realistic handlers and adversarial mocks | `gen_invariants`, `Bash`, `Edit`, `Write` |
+| `invariant-harness-engineer` | Derived invariants become a compiling, runnable Foundry invariant suite with realistic handlers and adversarial mocks | `gen_invariants`, `Bash`, `Edit`, `Write` |
 | `fuzzing-engineer` | Echidna/Medusa/Foundry invariant campaigns; tune, triage counterexamples | `test_workspace`, `test_results`, `Bash` |
 | `formal-verifier` | Halmos/SMTChecker/Certora/Scribble on critical properties; interpret proofs/counterexamples | `halmos_check`, `smtcheck`, `certora_prep`, `scribble_arm`, `formal_verify`, `Bash` |
 | `mutation-coverage-analyst` | Mutation testing, coverage gaps, gas-DoS, fork testing, so "green" ≠ "unaudited-but-passing" | `mutation_test`, `gas_dos_test`, `fork_test`, `coverage_analysis`, `Bash` |
 
 ## p6: Exploit development
 
-Confirmed findings → compiling PoCs, multi-step chains, and a profitability
+Confirmed findings become compiling PoCs, multi-step chains, and a profitability
 verdict. Command: `/exploit`.
 
 | Agent | Role | Key tools |
 |---|---|---|
-| ★ `exploit-dev` | Lead: completes scaffolds, composes chains, runs the economic model → validated-findings set | `Agent`, `mcp__audit-core`, `Bash`, `Edit`, `Write` |
+| ★ `exploit-dev` | Lead: completes scaffolds, composes chains, runs the economic model, producing the validated-findings set | `Agent`, `mcp__audit-core`, `Bash`, `Edit`, `Write` |
 | `poc-author` | Complete the scaffolds into compiling, running PoCs that demonstrate each exploit condition | `exploit_prep`, `exploit_validation`, `Bash`, `Edit`, `Write` |
 | `exploit-chain-composer` | Combine findings into multi-step chains reaching larger impact than any single finding | `exploit_chains`, `Bash` |
 | `economic-viability-modeler` | Whether the attack is net-profitable: attacker capital, flash-loan availability, gas/MEV cost, net profit | `economic_modeling`, `economic_attack_paths`, `profitability_ledger` |
@@ -181,7 +181,7 @@ specialist. The exception is `/pack-audit`, which reuses the p7 to p10 leads
 Twelve per-phase commands (one per phase, plus the `/audit` orchestrator)
 and six cross-cutting commands. Each per-phase command opens with
 `set_phase("pN")` to narrow the tool surface, then delegates to that phase's lead
-subagent. `/audit` orchestrates the whole p0→p10 sequence, delegating to each lead
+subagent. `/audit` orchestrates the whole p0-to-p10 sequence, delegating to each lead
 in turn and making adaptive decisions between phases. See [phases](phases.md) for
 the per-phase playbooks.
 
@@ -189,7 +189,7 @@ the per-phase playbooks.
 
 | Command | Phase | Delegates to |
 |---|---|---|
-| `/audit <repo>` | 0 to 10 | Orchestrates all phases → every lead in sequence (adaptive) |
+| `/audit <repo>` | 0 to 10 | Orchestrates all phases: every lead in sequence (adaptive) |
 | `/scope <repo>` | 0 | `scope-analyst` |
 | `/fingerprint <repo>` | 1 | `fingerprint-analyst` |
 | `/threat-model <repo>` | 2 | `threat-modeler` |
@@ -206,11 +206,11 @@ the per-phase playbooks.
 
 | Command | Phase | What it delegates to |
 |---|---|---|
-| `/pack-audit <ecosystem> <repo>` | non-EVM | Pack `<pack>-*` CLI → `pack_bridge` → reused p7 to p10 (`severity-analyst`, `report-writer`); see [ecosystem-packs.md](ecosystem-packs.md) |
+| `/pack-audit <ecosystem> <repo>` | non-EVM | Pack `<pack>-*` CLI, then `pack_bridge`, then reused p7 to p10 (`severity-analyst`, `report-writer`); see [ecosystem-packs.md](ecosystem-packs.md) |
 | `/doctor` | — | `tools_report` (installed-tool ✓/✗ table by phase) |
 | `/fork-delta <repo>` | p1 | `fork_delta` (fork-base detection + modified-code ranking) |
 | `/review-diff <repo> <base> [head]` | — | `review_diff` (curated detectors over a diff's changed Solidity + reverse-import closure, hunk-anchored) |
-| `/sarif <repo>` | — | `export_sarif` (findings → SARIF 2.1.0) |
+| `/sarif <repo>` | — | `export_sarif` (findings to SARIF 2.1.0) |
 | `/validate <repo>` | — | `validate` (artifact schemas + cross-phase integrity) |
 
 ---

@@ -296,7 +296,7 @@ gitignored `.vscode/mcp.local.json`.
 ### The in-code catalogue (`list_external_servers` / `check_external_server_env`)
 
 audit-core also ships a curated 6-tier catalogue of ~50 complementary servers
-(essential → niche/conditional), introspectable from the agent without leaving
+(essential to niche/conditional), introspectable from the agent without leaving
 the session:
 
 ```text

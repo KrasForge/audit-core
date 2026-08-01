@@ -10,7 +10,7 @@ patterns to alarm on if they recur. **Phase 10 is a loop, not a terminus.** Ever
 and incident re-enters it, and a value-flow or upgrade-model change re-enters
 [Phase 0](../phases.md).
 
-**Position:** [p9](p9-remediation.md) → **p10 Monitoring** (end of pipeline)
+**Position:** after [p9](p9-remediation.md); **p10 Monitoring** is the end of the pipeline
 
 ---
 
@@ -106,7 +106,7 @@ human-owned fields the earlier tiers leave empty:
 
 Running orthogonally, `reaudit_delta` buckets findings against a `--baseline` as
 `new` / `changed` / `still-open` / `newly-fixed`, scoped to the git diff and its
-reverse-dependency closure → `reaudit-delta.json`.
+reverse-dependency closure, writing `reaudit-delta.json`.
 
 ---
 
@@ -118,10 +118,10 @@ reverse-dependency closure → `reaudit-delta.json`.
 
 | Tool | Tier | What it does |
 |---|---|---|
-| `monitoring_setup` | 10A | Derive the operated monitor set (coverage, owners, on-call, thresholds) from `remediation.json` → `monitoring.json` |
+| `monitoring_setup` | 10A | Derive the operated monitor set (coverage, owners, on-call, thresholds) from `remediation.json` into `monitoring.json` |
 | `monitor_scaffold` | 10B | Emit runnable Forta / OZ Defender / Tenderly / CI scaffolds + the IR runbook under `scaffolds/` |
-| `monitor_finalize` | 10C | Populate ownership, IR, bounty, thresholds; IR-readiness sign-off → finalizes `monitoring.json` |
-| `reaudit_delta` | — | Diff-aware re-audit: bucket findings vs a baseline; classify each change → no-op / targeted diff-audit / full re-scope → `reaudit-delta.json` |
+| `monitor_finalize` | 10C | Populate ownership, IR, bounty, thresholds; IR-readiness sign-off, then finalizes `monitoring.json` |
+| `reaudit_delta` | — | Diff-aware re-audit: bucket findings vs a baseline; classify each change as no-op, targeted diff-audit, or full re-scope, writing `reaudit-delta.json` |
 
 The CLI mirrors these one-to-one: `monitoring-setup`/`ms`, `monitor-scaffold`/`mscaf`,
 `monitor-finalize`/`mfin` and `reaudit-delta`/`rd`. `monitor-derive`/`md-mon` exposes the
@@ -146,7 +146,7 @@ The emitted scaffolds:
 |---|---|---|
 | Forta detector stubs | 10B.1 | value-movement / oracle-deviation agents |
 | OZ Defender Sentinel | 10B.2 | privileged-action config + autotask; EIP-1967 upgrade Sentinel |
-| Runtime invariant watchers | 10B.3 | p2 invariants → live assertions (ties to p5 harness) |
+| Runtime invariant watchers | 10B.3 | p2 invariants to live assertions (ties to p5 harness) |
 | Tenderly alert rules | 10B.4 | threshold / failed-tx JSON |
 | Re-audit CI workflow | 10B.5 | GitHub Action running the diff-aware re-audit |
 
@@ -171,8 +171,8 @@ response side, and `reaudit-trigger-analyst` arms the loop.
 ## Running it
 
 - **Slash command:** `/monitor <repo>`, which starts `set_phase("p10")`, asks for the
-  deployed addresses + chains, then runs the 10A → 10B → 10C sequence and `reaudit_delta`.
-- **CLI:** `audit-core monitoring-setup <repo>` → `monitor-scaffold` → `monitor-finalize`,
+  deployed addresses + chains, then runs the 10A, 10B, 10C sequence and `reaudit_delta`.
+- **CLI:** `audit-core monitoring-setup <repo>`, then `monitor-scaffold`, then `monitor-finalize`,
   with `audit-core reaudit-delta --baseline <ref>` for the re-audit loop.
 
 ```bash
@@ -234,5 +234,5 @@ only when you need monitor-level detail.
 - [The playbook › p10](../phases.md), the consolidated per-phase tool table.
 - [MCP reference › p10](../mcp-reference.md) · [CLI reference › p10](../cli-reference.md), full tool/subcommand surface.
 - [Artifacts › p10](../artifacts.md), the `Monitoring` schema + `reaudit-delta.json`.
-- [Subagents › p10](../subagents.md), the `monitoring-engineer` → `ir-runbook-engineer` / `reaudit-trigger-analyst` team.
+- [Subagents › p10](../subagents.md), the `monitoring-engineer` lead fanning out to `ir-runbook-engineer` / `reaudit-trigger-analyst`.
 - Neighbour: [Phase 9, Remediation](p9-remediation.md) (Phase 10 is the last phase, with no next).

@@ -259,8 +259,8 @@ where ERC-4626 requires rounding up. Scoped to ERC-4626-like files.
 `pending-claimable-accounting` (M/L) · `price-at-claim` (M/M).
 Flags a claim that pays from `claimableDepositRequest`/`claimableRedeemRequest`
 without zeroing it (double-claim); a request/claim taking a `controller`/`owner`
-operand with no caller-is-owner/`isOperator` check; a fulfil that moves value
-pending→claimable without decrementing pending; and a claim priced at the *live*
+operand with no caller-is-owner/`isOperator` check; a fulfil that moves value from
+pending to claimable without decrementing pending; and a claim priced at the *live*
 rate instead of a rate fixed at request time. Separate from `vault_scan`.
 
 ## Reward & interest accounting
@@ -313,7 +313,7 @@ into triage with DASP tags).
 `unsafe-approve` (M/M) · `erc777-reentrancy` (M/L) · `hardcoded-decimals` (L/L).
 Flags a raw `ecrecover` auth (no zero-address / malleability handling), a
 `DOMAIN_SEPARATOR` cached without chain-id rebuild, an unchecked token transfer, a
-fee-on-transfer assumption gap, an `approve` race (non-zero→non-zero), an ERC-777
+fee-on-transfer assumption gap, an `approve` race (non-zero to non-zero), an ERC-777
 receiver-hook reentrancy surface, and a hardcoded `decimals`.
 
 **`checkpoint_scan`**: tag `governance-attack`. Vote-checkpoint accounting.
@@ -351,10 +351,10 @@ registry; and an ERC-7674 transient approval left live across an external call.
 `unguarded-module-install` (H/M) · `missing-module-type-check` (H/L) ·
 `validator-selector-bypass` (H/L) · `unnamespaced-module-storage` (M/L).
 Flags an `installModule`/`installValidation` with no owner/`onlyEntryPointOrSelf`
-gate; an install that never checks the module type/interface (validator↔executor
-confusion); selector routing that dispatches without verifying a registered validation
-module; and a module writing fixed (non-ERC-7201-namespaced) storage that collides
-with the account.
+gate; an install that never checks the module type/interface (confusion between
+validator and executor); selector routing that dispatches without verifying a
+registered validation module; and a module writing fixed (non-ERC-7201-namespaced)
+storage that collides with the account.
 
 **`account_compat_scan`**: tag `account-compatibility`. One root bug: assuming the
 counterparty is an EOA.
@@ -457,7 +457,7 @@ token, so ordinary L1 Solidity is untouched.
 Flags a `completeQueuedWithdrawal` that pays without marking the withdrawal processed
 (double-complete); an LST/LRT exchange rate (`totalUnderlying`/`totalShares`) with no
 donation/inflation mitigation; a `slash` dividing with no explicit rounding; an
-`undelegate`/share-removal converting shares→underlying with raw division; and a
+`undelegate`/share-removal converting shares to underlying with raw division; and a
 dependent protocol valuing LST collateral off a live rate (`stEthPerToken`/
 `getPooledEthByShares`/`getRate`) with no depeg guard. Separate from `vault_scan` /
 `async_vault_scan`.

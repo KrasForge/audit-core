@@ -91,7 +91,7 @@ if should_run:
 
 Normalize the tool's output into the artefact's finding shape and merge it. Do not invent a clean run when the binary is missing: leave the `skippedReason` so `RunProvenance` and `completeness` stay honest. Curated Semgrep rules live in `semgrep-rules/solidity/<category>/*.yaml`, and custom Slither detectors in `slither-plugin/slither_audit_core/detectors/`, registered through the `slither_analyzer.plugin` entry point. Both are packaged as wheel artifacts. See [external tools](external-tools.md) for the per-phase tool inventory, and `doctor` or `tools_report` for availability reporting.
 
-## Adding an MCP tool / CLI subcommand (keep CLI ↔ MCP parity)
+## Adding an MCP tool / CLI subcommand (keep CLI and MCP parity)
 
 Every capability should be reachable both ways. For non-scan tools:
 
@@ -103,7 +103,7 @@ Every capability should be reachable both ways. For non-scan tools:
 
 Non-EVM targets live self-contained under `src/audit_core/<pack>/`. The existing packs are `solana`, `cairo`, `move_lang`, `cosmwasm`, `ink`, `soroban`, `stylus`, `sway`, `ton` and `cardano`, plus the generic `rust_wasm`. A pack's `cli.py` exposes a single `register(subparsers)` that adds its `<pack>-*` subcommands: `<pack>-init`, `-fingerprint`, `-detect`, `-threat-model`, `-exploit-gen`, `-dynamic`, and where tooling exists `-sast` and `-doctor`. Wire it into the core parser by importing that `register` in `cli._register_language_packs`. Packs are gated behind `include_packs=True`, so the core count stays isolable.
 
-Each pack emits a flat `<pack>/findings.json` (records of `detector`, `category`, `severity`, `confidence`, `message`, `file` and `line`) and then stops. `pack_bridge.bridge_findings` is a pure function that folds any pack's findings into a `validated-findings.json`-compatible dict, so pack findings flow unchanged through the reused p7→p10 pipeline of severity → report → remediation → monitoring. Templates ship as wheel artifacts (`src/audit_core/<pack>/templates/**/*.json` in `pyproject.toml`). The full layout and per-pack tool matrix is in [ecosystem packs](ecosystem-packs.md).
+Each pack emits a flat `<pack>/findings.json` (records of `detector`, `category`, `severity`, `confidence`, `message`, `file` and `line`) and then stops. `pack_bridge.bridge_findings` is a pure function that folds any pack's findings into a `validated-findings.json`-compatible dict, so pack findings flow unchanged through the reused p7 to p10 pipeline of severity, report, remediation, monitoring. Templates ship as wheel artifacts (`src/audit_core/<pack>/templates/**/*.json` in `pyproject.toml`). The full layout and per-pack tool matrix is in [ecosystem packs](ecosystem-packs.md).
 
 ## Adding a subagent / slash command
 
@@ -128,5 +128,5 @@ See [artifacts](artifacts.md) for the full artefact catalog and the consume/prod
 - [ ] `ruff check .` and `mypy` clean (both are blocking in CI).
 - [ ] `audit-core validate` passes for any artefact/model change.
 - [ ] **Graceful degradation preserved**: no new path crashes on a missing binary, on `None`, or on malformed input, and every skip carries a `skippedReason`.
-- [ ] **CLI ↔ MCP parity**: a new capability is reachable both ways, the names match, and inputs resolve through `phase_inputs`.
+- [ ] **CLI and MCP parity**: a new capability is reachable both ways, the names match, and inputs resolve through `phase_inputs`.
 - [ ] Docs updated, this file and the relevant reference doc: [detectors](detectors.md), [external tools](external-tools.md), [ecosystem packs](ecosystem-packs.md), [tool surface](tool-surface.md), [MCP reference](mcp-reference.md).

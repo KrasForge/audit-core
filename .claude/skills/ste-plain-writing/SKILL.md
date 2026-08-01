@@ -64,7 +64,13 @@ STE bans semicolons and says nothing about the rest of this. Upstream names the 
 
 - **Em dashes (`—`, `–`).** The single most recognisable machine-writing signal. See the conversion guide below.
 - **Decorative bold.** Bold that leads a line, a list item, or a table cell is a structural label and stays. Bold applied to an ordinary noun phrase mid-sentence is decoration: delete the markers, keep the words.
-- **Arrows in prose** where a word is meant: `classification → impact category` becomes `classification to an impact category`. Arrows that are genuine **sequence notation** stay: `enabler → pivot → extractor`, `p0 → p10`, `propose → apply`, or a pipeline in a table. Those carry meaning a word does not.
+- **Arrow glyphs** (`→ ← ↔ ⇄ ⇒ ⇔ ↦`) anywhere outside code. They are typographic shorthand, not English. Replace every one with words. An earlier version of this skill said "genuine sequence notation may stay"; that carve-out is withdrawn, because in practice it kept 623 arrows in this repo's docs. Arrows inside a fenced block, an inline span or an indented block are real notation and are neither scored nor touched: an ASCII pipeline diagram stays exactly as drawn.
+
+  | shape | convert to | example |
+  |---|---|---|
+  | pair mapping | "to", "maps to", "becomes" | "Immunefi TVL to payout band" |
+  | writes or produces | "writes", "produces", "into" | "`ScopeArtefact` writes `scope.json`" |
+  | multi-step chain | "then", or a comma list | "scoping, then fingerprinting, then triage" |
 - **Filler vocabulary:** delve, tapestry, realm, ever-evolving, landscape of, navigating the, testament to, underscores the, at the end of the day, when it comes to, let's dive in, without further ado, unlock/harness the power, elevate your, game changer, deep dive into.
 - **Empty closers:** In conclusion, In summary, To summarize, All in all, In essence, At its core. Delete the sentence or state the actual conclusion.
 - **"Not just X, it's Y"** and "not only … but also". State the thing.

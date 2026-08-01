@@ -179,3 +179,17 @@ class TestAiTellsAreScored:
 
     def test_en_dash_as_punctuation_still_counts(self):
         assert ste.lint("The guard – an aside – holds.\n")["violations"]["em_dash"] == 2
+
+    def test_arrows_are_scored(self):
+        """`->` is a typographic shorthand, not English.
+
+        "A -> B" reads as machine notation wherever a word would do: "A to B",
+        "A writes B", "A, then B". All arrow glyphs count.
+        """
+        assert ste.lint("scoping → fingerprinting → triage\n")["violations"]["arrow"] == 2
+        assert ste.lint("A ⇄ B, C ↔ D, E ⇒ F, G ← H\n")["violations"]["arrow"] == 4
+
+    def test_arrows_inside_code_are_not_scored(self):
+        """A pipeline diagram in a code fence or inline span is real notation."""
+        assert ste.lint("Use `a → b` inline.\n")["violations"]["arrow"] == 0
+        assert ste.lint("```\na → b\n```\n")["violations"]["arrow"] == 0

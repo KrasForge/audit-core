@@ -1,6 +1,6 @@
 # Architecture
 
-audit-core is an 11-phase smart-contract security pipeline (p0 scoping →
+audit-core is an 11-phase smart-contract security pipeline (p0 scoping to
 p10 monitoring). It wraps 30+ external tools and exposes them two ways, as a CLI
 and as an MCP server, over one shared set of phase modules. This document covers
 the reasoning-layer boundary, the engine and packs split, the two front-ends, the
@@ -21,7 +21,7 @@ separation is deliberate and load-bearing:
   it well. Phase gating, terse returns and the source skeleton (see
   [tool-surface.md](tool-surface.md)) all exist to keep the agent lean.
 - Anything a model *should* decide (severity calibration, root-cause verdicts,
-  report prose) is staged as a **prepare → apply** pair. A `*_prep` or
+  report prose) is staged as a **prepare-then-apply** pair. A `*_prep` or
   `prepare_*` tool emits a task list, the agent fills it in, and an `apply_*`
   tool folds the decisions back with an audit trail. The framework never guesses
   those. It scaffolds the decision and records the answer.
@@ -36,7 +36,7 @@ ecosystem-agnostic, and only the domain layer changes:
 
 - **Reused by every ecosystem:** scope & provenance, the threat-model flow,
   triage mechanics (confidence, correlation, dedup), manual-review support,
-  severity → report → remediation → monitoring, `validate`, `render`, `run`, and
+  severity, report, remediation, monitoring, `validate`, `render`, `run`, and
   the CLI/MCP surface.
 - **Provided per ecosystem (the pack):** source/artifact fingerprinting, tool
   integrations, the vulnerability taxonomy, dynamic analysis, and the detectors.
@@ -90,14 +90,14 @@ Engine core (`src/audit_core/`):
 | `cli.py` | The argparse front-end (`build_parser`, `_SCAN_SPECS`, `_register_language_packs`); 230 core subcommands |
 | `mcp_server.py` | The FastMCP front-end; 219 tools, `audit://` resources, phase gating, terse returns, `_SCAN_TOOL_SPECS` |
 | `mcp_phases.py` | Tags each tool into a group (`p0`..`p10`, `core`, `p3-scan:*`) and computes the visible set for `set_phase` |
-| `phase_inputs.py` | Declarative producer→consumer contract per phase; the single input resolver both front-ends use |
+| `phase_inputs.py` | Declarative producer-to-consumer contract per phase; the single input resolver both front-ends use |
 | `phases/p0_scoping … p10_monitoring` | The 11 phase packages: the actual `run_*` analysis orchestrators |
 | `models.py` | The typed artifact data model: ~436 dataclasses, one per artifact plus its elements |
 | `artifact_io.py` | Typed, schema-checked load/dump of artifacts through their dataclasses |
 | `render.py` | Renders each JSON artifact to human-readable Markdown (via the redaction guard) |
 | `validate.py` | Schema + cross-phase integrity of a run's artifacts against the golden templates |
-| `doctor.py` | Cross-artifact *consistency* linter (producer→consumer joins, empty≠clean) |
-| `run_pipeline.py` | The automated 0→3 sweep (`audit-core run`), validating between phase groups |
+| `doctor.py` | Cross-artifact *consistency* linter (producer-to-consumer joins, empty≠clean) |
+| `run_pipeline.py` | The automated 0-to-3 sweep (`audit-core run`), validating between phase groups |
 | `runner.py` | Subprocess helpers + the shared graceful-degradation guard (`skippedReason`) |
 | `manifest.py` | Reproducible `run-manifest.json` (version, commit, tool presence, artifacts, seeds) |
 | `tools_report.py` / `doctor` | External-tool availability, grouped by phase |
@@ -112,7 +112,7 @@ Cross-cutting finding services:
 |---|---|
 | `dedup.py` | Cross-tier finding merge by code-locus fingerprint (file :: function :: classification) |
 | `confidence.py` | Calibrated per-finding confidence that propagates/compounds across detection, exploit, and test evidence |
-| `lineage.py` | Per-finding traceability trail of every p3→p10 transition (`{phase, event, from, to, reason}`) |
+| `lineage.py` | Per-finding traceability trail of every p3-to-p10 transition (`{phase, event, from, to, reason}`) |
 | `known_issues.py` | Historical-corpus "have we seen this before?" duplicate scoring |
 | `exploit_chaining.py` | Shared enabler/pivot/extractor vocabulary for composing findings into multi-step chains |
 | `reaudit_delta.py` | Incremental re-audit: import reverse-dependency closure + a new/changed/open/fixed findings delta |
@@ -138,11 +138,11 @@ Concretely: `p1_fingerprinting/surface_scan` reads `p0_scoping/scope.json` and
 `p1_fingerprinting/environment.json` and writes `fingerprint.json`. Every
 detector folds into `p3_automated_triage/static-analysis.json`. The pack bridge
 feeds `p6_exploit_development/validated-findings.json`, so pack findings flow
-through the same severity → report → remediation → monitoring tail as EVM ones.
+through the same severity, report, remediation, monitoring tail as EVM ones.
 
 Because all state is on disk, the pipeline is resumable and inspectable: run
 one phase, read its artifact, decide what to run next. `audit-core run` automates
-the deterministic 0→3 sweep in dependency order and runs `validate` between phase
+the deterministic 0-to-3 sweep in dependency order and runs `validate` between phase
 groups, so a malformed artifact cannot silently poison downstream. Phases 4 to 9 are
 manual or agent-driven and stay out of the default sweep. Two linters guard a
 run. `validate` checks that each artifact keeps its template *shape* and that
@@ -152,8 +152,8 @@ cross-phase id-joins resolve. `doctor` checks that a run is internally
 ## The data model
 
 `models.py` defines the artifact schema as ~436 dataclasses. Every top-level
-artifact has a class (`ScopeArtefact` → `scope.json`, `Fingerprint` →
-`fingerprint.json`, `StaticAnalysis` → `static-analysis.json`, plus `Invariants`,
+artifact has a class (`ScopeArtefact` writes `scope.json`, `Fingerprint` writes
+`fingerprint.json`, `StaticAnalysis` writes `static-analysis.json`, plus `Invariants`,
 `Triage`, `ValidatedFindings`, `Remediation` and `Monitoring`) and its nested
 elements are their own dataclasses (`Actor`, `InvariantEntry`,
 `StaticAnalysisFinding`, `StaticAnalysisRun`, …). Artifact classes inherit the
@@ -181,7 +181,7 @@ checks a run against, and the scaffolding that `init` writes.
 Findings are the spine of the model. A `StaticAnalysisFinding` carries a
 normalized `severity` (Critical/High/Medium/Low/Informational) alongside the
 tool's `rawSeverity`, plus `detector`, `file`, `line` and `confidence`. As a
-finding moves p3→p10 it is deduped by locus (`dedup.py`), re-scored
+finding moves p3 to p10 it is deduped by locus (`dedup.py`), re-scored
 (`confidence.py`), traced (`lineage.py`), possibly chained
 (`exploit_chaining.py`), and finally severity-calibrated, written up, and (on a
 fix branch) remediation-checked. Each transition is a typed artifact, so every

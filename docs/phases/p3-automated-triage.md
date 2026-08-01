@@ -8,7 +8,7 @@ risk-ordered manual-review queue. It is the one *fat* phase (its scanner surface
 every other phase's), and the whole point is that a human never reads raw detector output:
 they read the triaged queue this phase emits.
 
-**Position:** [p2](p2-threat-modeling.md) → **p3 Automated triage** → [p4](p4-manual-review.md)
+**Position:** after [p2](p2-threat-modeling.md), before [p4](p4-manual-review.md)
 
 ---
 
@@ -69,8 +69,8 @@ breaks a catalogued invariant, or lands in a high-risk cluster, outranks an isol
 `findings`) to `static-analysis.json`, which also carries a `reentrancyLockScope` block (so
 triage can filter lock-aware false positives) and a `degraded` flag when an analyzer was absent.
 
-**TP/FP triage** (`triage_workflow`, or its CLI stages `cross-referencing` → `fp-classification`
-→ `triage-output`):
+**TP/FP triage** (`triage_workflow`, or its CLI stages `cross-referencing`, then
+`fp-classification`, then `triage-output`):
 
 1. **Dedup & cluster** by `file :: function :: classification`; collapse one root issue
    reported by N tools into one lead.
@@ -95,20 +95,20 @@ schemas are in the [MCP reference › p3](../mcp-reference.md), and the CLI name
 
 | Orchestration tool | What it does |
 |---|---|
-| `standard_static_analyzers` | Wrapped Slither / Aderyn / Wake / solhint / Mythril / semgrep → `static-analysis.json` |
-| `custom_pattern_matching` | Semgrep categories / CodeQL / custom Slither detectors → `static-analysis.json` |
+| `standard_static_analyzers` | Wrapped Slither / Aderyn / Wake / solhint / Mythril / semgrep, folds into `static-analysis.json` |
+| `custom_pattern_matching` | Semgrep categories / CodeQL / custom Slither detectors, folds into `static-analysis.json` |
 | `bytecode_evm_analysis` | Bytecode / EVM analysis (Heimdall, Mythril bytecode, Panoramix) |
-| `mythril_analysis` | Mythril symbolic execution — its own pass, not part of `standard_static_analyzers`: minutes per contract, self-caps at 10 targets |
-| `viz_arch_extraction` | Visualization & architecture extraction → `visualizations.json` |
+| `mythril_analysis` | Mythril symbolic execution: its own pass, not part of `standard_static_analyzers`. Minutes per contract, self-caps at 10 targets |
+| `viz_arch_extraction` | Visualization & architecture extraction, writes `visualizations.json` |
 | `scan_all` | Run every curated source-level `*_scan` pass in one shot |
 | `reentrancy` | Dedicated reentrancy pass (classic / read-only / cross-function) |
-| `triage_workflow` | Full triage: dedup → cross-ref → FP-classify → `triage.json` (+ `triage-summary.md`) |
-| `cross_referencing` | Cross-reference findings against the threat model → enriched `triage.json` |
-| `fp_classification` | False-positive classification → enriched `triage.json` |
-| `triage_output` | Final risk-ordered manual-review queue → `triage.json` |
-| `correlate` | Declarative promotion: findings ⋈ threat model (promote / needs-review / blocked) → `correlation.json` |
-| `known_exploit_matching` | Match loci against a known-exploit corpus → `known-exploit-matches.json` |
-| `coverage_analysis` | Line / branch / function coverage gaps over the in-scope surface → `coverage-analysis.json` |
+| `triage_workflow` | Full triage: dedup, cross-ref, FP-classify; writes `triage.json` (+ `triage-summary.md`) |
+| `cross_referencing` | Cross-reference findings against the threat model, writes enriched `triage.json` |
+| `fp_classification` | False-positive classification, writes enriched `triage.json` |
+| `triage_output` | Final risk-ordered manual-review queue, writes `triage.json` |
+| `correlate` | Declarative promotion: findings ⋈ threat model (promote / needs-review / blocked), writes `correlation.json` |
+| `known_exploit_matching` | Match loci against a known-exploit corpus, writes `known-exploit-matches.json` |
+| `coverage_analysis` | Line / branch / function coverage gaps over the in-scope surface, writes `coverage-analysis.json` |
 | `detector_benchmark` | Precision / recall of every source-level detector over the labeled corpus |
 
 **The `p3-scan:*` scanner sub-groups (69).** Because Phase 3 alone owns the scanner
@@ -155,7 +155,7 @@ output never floods the main thread. See [subagents › p3](../subagents.md).
 | Agent | Role |
 |---|---|
 | ★ `triage-analyst` (lead) | Dedup + cluster by locus, TP/FP-classify against the actual code (opens each cited `file:line`), filter known noise |
-| `threat-xref-prioritizer` | Cross-reference the survivors against the threat model → the risk-ordered manual-review queue |
+| `threat-xref-prioritizer` | Cross-reference the survivors against the threat model, producing the risk-ordered manual-review queue |
 
 The lead does not re-run tools. It turns the already-folded `static-analysis.json` into
 a trustworthy queue, then hands the survivors to `threat-xref-prioritizer` for the final
@@ -196,7 +196,7 @@ A deduped, FP-classified, risk-ordered manual-review queue where:
 - each real finding names the invariant / risk cluster it threatens;
 - category-benign noise (a reentrancy flag under an existing lock, gas/style/informational
   lint) is dismissed with a stated reason, not dropped;
-- survivors are ranked by breaks-invariant → severity → exploitability → confidence.
+- survivors are ranked by breaks-invariant, then severity, then exploitability, then confidence.
 
 ---
 
@@ -230,5 +230,5 @@ A deduped, FP-classified, risk-ordered manual-review queue where:
 - [Detectors](../detectors.md), what every `*_scan` producer finds, by bug family.
 - [MCP reference › p3](../mcp-reference.md) · [CLI reference › p3](../cli-reference.md), full tool/subcommand surface.
 - [Artifacts › p3](../artifacts.md), `StaticAnalysis` / `Triage` / `KnownExploitReport` schemas.
-- [Subagents › p3](../subagents.md), the `triage-analyst` → `threat-xref-prioritizer` team; [external tools](../external-tools.md), wrapped analyzers + graceful degradation.
+- [Subagents › p3](../subagents.md), the `triage-analyst` / `threat-xref-prioritizer` team; [external tools](../external-tools.md), wrapped analyzers + graceful degradation.
 - Neighbours: [Phase 2 - Threat modeling](p2-threat-modeling.md) · [Phase 4 - Manual review](p4-manual-review.md).

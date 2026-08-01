@@ -65,7 +65,7 @@ read:
 
 | Signal | Where it comes from | Effect |
 |---|---|---|
-| **Access level** | actor / trust-level / precondition text → `privileged` \| `permissionless` \| `conditional` | Privileged or conditional lowers likelihood; permissionless raises it |
+| **Access level** | actor / trust-level / precondition text maps to `privileged` \| `permissionless` \| `conditional` | Privileged or conditional lowers likelihood; permissionless raises it |
 | **Economics** | Phase 6 `economics` block (`profitable`, `capitalRequired`, notes) | An explicit "not profitable" verdict genuinely lowers severity; an *absent* economics block does not |
 | **PoC / reproduction** | intrinsic PoC, or a p5 `test-results.json` violation tagged with the finding id | A reproduced exploit is realistic on objective evidence, not prose |
 | **Condition realism** (7B.3) | condition / precondition / assumption text | `likely` \| `unlikely` \| `edge-case`: edge-case conditions push severity down |
@@ -90,12 +90,12 @@ same numbers:
 | Low | 1 |
 | Informational | 0 |
 
-**Impact × likelihood → grade.** The default path seeds from the impact table's
+**Impact × likelihood determines the grade.** The default path seeds from the impact table's
 typical severity, then applies likelihood as a set of *caps*, listed below. One
 platform, Cantina, instead grades off an explicit Likelihood × Impact matrix.
 That is the closest thing in the codebase to a classic severity grid:
 
-| Impact ↓ / Likelihood → | High | Medium | Low |
+| Impact (rows) / Likelihood (columns) | High | Medium | Low |
 |---|---|---|---|
 | **High** | Critical | High | Medium |
 | **Medium** | High | Medium | Low |
@@ -115,7 +115,7 @@ permissionless to high, demoted to medium on low confidence.
   - low confidence caps Critical/High at Medium;
   - privileged access caps Critical/High at Medium;
   - single-user scope caps Critical at High.
-- **No PoC, lone detector → not High.** Say what evidence would raise it.
+- **No PoC, lone detector means not High.** Say what evidence would raise it.
 - **Never inflate an unknown** into Medium or High. When uncertain, assign the
   lower band and list what would confirm the higher one.
 - **Trusted-by-design vs trust bug.** Distinguish documented admin power from an
@@ -210,11 +210,11 @@ a Medium, which previously blanked a finding's grade outright. (#2213, #2217)
 
 | Platform | Tier set | Rubric behaviour |
 |---|---|---|
-| **Code4rena** (`c4`) | High / Medium / QA | No Critical tier (top is High); no Low tier (sub-Medium → QA); non-direct-loss single-user High → Medium |
+| **Code4rena** (`c4`) | High / Medium / QA | No Critical tier (top is High); no Low tier (sub-Medium becomes QA); non-direct-loss single-user High becomes Medium |
 | **CodeHawks** | High / Medium / QA | Mirrors Code4rena (own rubric entry) |
 | **Cantina** | full scale | Likelihood × Impact grid (7.3.4): bypasses the generic caps and grades straight off the [matrix](#the-ladder), read from `json/severity_rubrics.json` (#2074, wired in #2221) |
-| **Sherlock** | High / Medium / invalid | No Low bucket: sub-Medium is invalid (non-payable); conditional-precondition caps at Medium; low-confidence Medium → invalid; enforces a loss floor (below) |
-| **Immunefi** | full scale (impact-first) | Runnable PoC required for Critical/High (no PoC caps at Medium); scaled by funds-at-risk → payout band (below) |
+| **Sherlock** | High / Medium / invalid | No Low bucket: sub-Medium is invalid (non-payable); conditional-precondition caps at Medium; low-confidence Medium becomes invalid; enforces a loss floor (below) |
+| **Immunefi** | full scale (impact-first) | Runnable PoC required for Critical/High (no PoC caps at Medium); scaled by funds-at-risk to a payout band (below) |
 | **Private** | full scale | Map to client rubric; no severity change; informational notes expected |
 
 7C then applies the destination label with `_PLATFORM_LABEL_MAP` so the
@@ -224,7 +224,7 @@ reported `severity` is the platform's own label (internal grade preserved in
 On an unresolved scope-vs-rubric platform conflict the difference is recorded but
 no override is applied.
 
-### Immunefi TVL → payout band (7B.7)
+### Immunefi TVL to payout band (7B.7)
 
 Immunefi is impact-first for *severity* but the *payout* scales with funds at
 risk, floored/capped by the program's TVL tier. This annotates the expected
@@ -238,9 +238,9 @@ bounty band and never changes the severity value. Defaults (overridable via
 | Medium | 2% | $1K to $10K |
 | Low | 0% | up to $1K |
 
-The cap is scaled by a TVL tier (`<$1M` → ×0.02, `$1M–$100M` → ×0.20, `>$100M` →
-×1.0). When no funds-at-risk magnitude is known anywhere, it degrades gracefully
-and emits no band.
+The cap is scaled by a TVL tier (`<$1M` maps to ×0.02, `$1M–$100M` maps to
+×0.20, `>$100M` maps to ×1.0). When no funds-at-risk magnitude is known
+anywhere, it degrades gracefully and emits no band.
 
 ### Sherlock strict-Medium loss floor (7C, doc 7.3.3)
 
@@ -253,10 +253,10 @@ the higher floor (defaults, overridable via `params["sherlock"]`):
 | Medium | ≥ 0.01% | ≥ $10 |
 | High | ≥ 1% | ≥ $10 |
 
-A Medium/High that fails the Medium floor → `invalid`; a High that clears Medium
-but fails the High floor → `medium`. The floor is applied only when the loss
-magnitude is known. An unknown magnitude is left untouched, not invalidated
-(#1189).
+A Medium/High that fails the Medium floor becomes `invalid`; a High that clears
+Medium but fails the High floor becomes `medium`. The floor is applied only
+when the loss magnitude is known. An unknown magnitude is left untouched, not
+invalidated (#1189).
 
 ## Duplicate likelihood
 
@@ -286,5 +286,5 @@ and prepare dispute material for trusted-admin / out-of-scope claims before
 grading.
 
 **Output.** Per finding: severity, confidence, the impact/likelihood reasoning
-in a sentence or two, and the single biggest factor that would move it up or down
-→ `triaged-findings.json`.
+in a sentence or two, and the single biggest factor that would move it up or
+down, written to `triaged-findings.json`.

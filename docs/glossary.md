@@ -66,7 +66,7 @@ message came from a **trusted remote/peer** (any chain forges one) or letting a 
 message be **replayed**. `bridge_scan` covers the generic receiver plus LayerZero,
 CCIP, Wormhole (VAA emitter + replay), and Hyperlane. See [detectors](detectors.md).
 
-### CLI ↔ MCP parity
+### CLI and MCP parity
 
 The guarantee that every MCP tool (`mcp__audit-core__<name>`) and its matching CLI
 subcommand (`audit-core <name>`) call the *same* phase orchestrator and produce the
@@ -116,9 +116,9 @@ report; it does not move severity. See [severity model](severity-model.md).
 ### Ecosystem pack
 
 A self-contained non-EVM domain layer under `src/audit_core/<pack>/` that supplies the
-language-specific front half of an audit (fingerprint → threat-model → detect →
-exploit-gen → dynamic/prove) via `<pack>-*` CLI subcommands, then bridges into the
-reused p7–p10 pipeline. There are 11 (Solana, Cairo, Move, CosmWasm, ink!,
+language-specific front half of an audit (fingerprint, threat-model, detect,
+exploit-gen, dynamic/prove) via `<pack>-*` CLI subcommands, then bridges into
+the reused p7–p10 pipeline. There are 11 (Solana, Cairo, Move, CosmWasm, ink!,
 Soroban, Stylus, Sway, TON, Cardano, plus generic `rust_wasm`). See
 [ecosystem packs](ecosystem-packs.md).
 
@@ -249,8 +249,9 @@ See **Access control / privilege escalation**.
 
 Whether the audited source can be trusted as ground truth: commit integrity,
 submodule/dependency pinning, build reproducibility, and deployed-bytecode match,
-checked in Phase 0 (`provenance_check` → `provenance.json`). A provenance red flag is a
-finding in its own right and caps how far the rest of the audit can trust the source.
+checked in Phase 0 (`provenance_check` writes `provenance.json`). A provenance red
+flag is a finding in its own right and caps how far the rest of the audit can trust
+the source.
 See the p0 playbook in [phases](phases.md).
 
 ### Proxy / upgradeability / storage-layout collision / delegatecall
@@ -416,7 +417,7 @@ See **Proxy / upgradeability / storage-layout collision / delegatecall**.
 ### Value flow
 
 The map of where value enters, rests, and leaves the system (custody, token handling,
-fees, and the MEV/slippage surface), built in Phase 1 (`value_flow_scan` →
+fees, and the MEV/slippage surface), built in Phase 1 (`value_flow_scan` writes
 `value-flow.json`, the `value-flow-analyst` specialist). It is used downstream to size
 a finding's impact concretely. See the p1 playbook in [phases](phases.md).
 </content>

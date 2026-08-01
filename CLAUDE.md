@@ -6,9 +6,9 @@ focuses on how to *use* audit-core from Claude Code.
 
 ## What this is
 
-`audit-core` is an 11-phase smart-contract security pipeline: scoping →
-fingerprinting → threat-modeling → triage → manual review → dynamic analysis →
-exploit dev → severity → reporting → remediation → monitoring. It wraps 30+
+`audit-core` is an 11-phase smart-contract security pipeline: scoping,
+fingerprinting, threat-modeling, triage, manual review, dynamic analysis,
+exploit dev, severity, reporting, remediation, monitoring. It wraps 30+
 external tools and exposes the whole pipeline two ways: a CLI (`audit-core`) and
 an MCP server (`audit-core-mcp`, 219 tools) designed to be driven by an
 LLM agent, which is Claude Code. The framework itself makes no LLM API calls.
@@ -81,7 +81,7 @@ target was found travels with the audit.
 
 | Command | What it does |
 |---|---|
-| `/pack-audit <ecosystem> <repo>` | Full audit for a **non-EVM** target (Solana, Cairo, Move, CosmWasm, ink!, Soroban, Stylus, Sway, TON, Cardano) via the pack `<pack>-*` CLI → `pack_bridge` → reused p7-p10 pipeline |
+| `/pack-audit <ecosystem> <repo>` | Full audit for a **non-EVM** target (Solana, Cairo, Move, CosmWasm, ink!, Soroban, Stylus, Sway, TON, Cardano) via the pack `<pack>-*` CLI, then `pack_bridge`, then the reused p7-p10 pipeline |
 | `/doctor` | ✓/✗ table of installed external tools, grouped by phase (`tools_report`); run first |
 | `/fork-delta <repo>` | "The bug lives in the diff": detect the fork base and rank the modified code (`fork_delta`) |
 | `/review-diff <repo> <base> [head]` | PR-native diff review: run the curated detectors over a diff's changed Solidity (+ reverse-import closure), hunk-anchor findings to changed lines (`review_diff`); ships a `pr-review` GitHub Action that posts them as inline PR comments |

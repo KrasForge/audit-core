@@ -54,19 +54,19 @@ external-server, on-chain or file-write access. Only the code-authoring agents
 get `Edit`/`Write`, and only the leads get the subagent-spawn (`Agent`) tool to
 fan out to their specialists. Nested subagents require Claude Code v2.1.172+.
 
-| Phase | Lead → specialists |
+| Phase | Lead to specialists |
 |---|---|
-| 0 | `scope-analyst` → provenance-analyst |
-| 1 | `fingerprint-analyst` → value-flow / access-model / dependency / fork-lineage |
-| 2 | `threat-modeler` → trust-boundary-mapper / invariant-deriver / attack-tree-builder |
-| 3 | `triage-analyst` → threat-xref-prioritizer |
-| 4 | `manual-reviewer` → **8 review lanes**: access-control, accounting, oracle-pricing, reentrancy-composition, upgradeability, cross-chain, mev-ordering, business-logic |
-| 5 | `dynamic-analyst` → invariant-harness-engineer / fuzzing-engineer / formal-verifier / mutation-coverage-analyst |
-| 6 | `exploit-dev` → poc-author / exploit-chain-composer / economic-viability-modeler |
-| 7 | `severity-analyst` → dedup-dispute-analyst |
-| 8 | `report-writer` → disclosure-redaction-reviewer |
-| 9 | `remediation-verifier` → regression-upgrade-safety-reviewer |
-| 10 | `monitoring-engineer` → ir-runbook-engineer / reaudit-trigger-analyst |
+| 0 | `scope-analyst` to provenance-analyst |
+| 1 | `fingerprint-analyst` to value-flow / access-model / dependency / fork-lineage |
+| 2 | `threat-modeler` to trust-boundary-mapper / invariant-deriver / attack-tree-builder |
+| 3 | `triage-analyst` to threat-xref-prioritizer |
+| 4 | `manual-reviewer` to **8 review lanes**: access-control, accounting, oracle-pricing, reentrancy-composition, upgradeability, cross-chain, mev-ordering, business-logic |
+| 5 | `dynamic-analyst` to invariant-harness-engineer / fuzzing-engineer / formal-verifier / mutation-coverage-analyst |
+| 6 | `exploit-dev` to poc-author / exploit-chain-composer / economic-viability-modeler |
+| 7 | `severity-analyst` to dedup-dispute-analyst |
+| 8 | `report-writer` to disclosure-redaction-reviewer |
+| 9 | `remediation-verifier` to regression-upgrade-safety-reviewer |
+| 10 | `monitoring-engineer` to ir-runbook-engineer / reaudit-trigger-analyst |
 
 The per-phase commands and subagents follow the consolidated playbook in
 [phases.md](phases.md). Procedural specialists run at `effort: medium`; the bug-hunting

@@ -21,7 +21,7 @@ capability, so a machine without the compiled wheel keeps working.
 | # | Piece | Fallback |
 |---|---|---|
 | #2053 | `audit-core-kernel` Rust crate + PyO3/maturin embedding as `audit_core._kernel`, driven by the `audit_core.kernel` shim; `doctor`/`tools_report` report native-vs-fallback | regex / `_solparse` lexer |
-| #2054 | `audit_core.frontend`: a typed AST (`SourceUnit`→`ContractNode`→`FunctionNode`/`StateVarNode`) + normalized IR (`to_dict`) | pure-Python structural parser |
+| #2054 | `audit_core.frontend`: a typed AST (`SourceUnit` containing `ContractNode` containing `FunctionNode`/`StateVarNode`) + normalized IR (`to_dict`) | pure-Python structural parser |
 | #2055 | `logic/fact_extraction`: Datalog taint facts from the AST, lighting up `taint.dl` without Slither | AST-based extractor is itself the fallback |
 | #2056 | Precision-critical passes migrated to run over the lexed IR (comment/string-stripped), not raw text (exemplar: `pragma_scan`) | same code path, kernel-accelerated lexing |
 | #2057 | `audit_core.incremental`: salsa-style memoize-by-input-hash, recompute only the dirty file subset | pure-Python content-hash memo |

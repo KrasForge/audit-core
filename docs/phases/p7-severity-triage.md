@@ -5,7 +5,7 @@ likelihood, grounded in the economic and PoC evidence gathered upstream) and
 prepare the dedup and dispute material a platform submission will be judged against. p7
 does not hunt bugs. It grades and defends the ones already confirmed.
 
-**Position:** [p6](p6-exploit-development.md) → **p7 Severity triage** → [p8](p8-reporting.md)
+**Position:** after [p6](p6-exploit-development.md), before [p8](p8-reporting.md)
 
 This is the detailed companion to the [`## p7` section of the playbook](../phases.md). The
 rubric itself (the impact × likelihood ladder, the confidence axis, the caps and every
@@ -53,8 +53,9 @@ confidence prior. See [artifacts](../artifacts.md) for every field these consume
 ## Methodology
 
 `/severity` opens with `set_phase("p7")` and runs three sub-phases, each a tool and CLI
-subcommand, with a propose → apply bridge for the accountable grade. The rubric detail for
-every step is in the [severity model](../severity-model.md). This is the sequence.
+subcommand, with a propose-then-apply bridge for the accountable grade. The rubric
+detail for every step is in the [severity model](../severity-model.md). This is the
+sequence.
 
 ### 1. Severity prep (7A): `severity_prep`
 
@@ -90,7 +91,7 @@ chain surfaces as a single High rather than two, applies the platform label map,
 re-grades edge cases. The output is `triaged-findings.json`, the input to
 [reporting](p8-reporting.md).
 
-### 5. The severity-decision loop: `prepare_severity_decisions` → `apply_severity_decisions`
+### 5. The severity-decision loop: `prepare_severity_decisions`, then `apply_severity_decisions`
 
 > **`severity_triage` must run first.** `apply_severity_decisions` matches proposals
 > against the finding records that `severity_triage` writes into `triaged-findings.json`.
@@ -115,11 +116,11 @@ dash-cased CLI twin, with the alias in parentheses. Full schemas are in the
 
 | Tool | CLI (alias) | What it does |
 |---|---|---|
-| `severity_prep` | `severity-prep` (`sp`) | 7A: impact pre-fill, calibrated confidence, platform-rubric lookup, duplicate-likelihood → `severity-prep.json` |
-| `severity_calibration` | `severity-calibration` (`sc`) | 7B: impact × likelihood, chain detection/severity, condition annotation, design-vs-impl, payout bands → `severity-calibration.json` (`--params`) |
+| `severity_prep` | `severity-prep` (`sp`) | 7A: impact pre-fill, calibrated confidence, platform-rubric lookup, duplicate-likelihood into `severity-prep.json` |
+| `severity_calibration` | `severity-calibration` (`sc`) | 7B: impact × likelihood, chain detection/severity, condition annotation, design-vs-impl, payout bands into `severity-calibration.json` (`--params`) |
 | `prepare_severity_decisions` | `severity-decisions-prepare` (`sdp`) | Prepare one severity-decision task per finding (7A/7B signals), no LLM call |
 | `apply_severity_decisions` | `severity-decisions-apply` (`sda`) | Apply proposed `finalSeverity` / justification into `triaged-findings.json` (never clobbers an auditor grade) |
-| `severity_triage` | `severity-triage` (`st`) | 7C: merge the calibrated severities → `triaged-findings.json` (`--params`) |
+| `severity_triage` | `severity-triage` (`st`) | 7C: merge the calibrated severities into `triaged-findings.json` (`--params`) |
 
 `--params` (7B and 7C) overrides the platform defaults. The Immunefi payout percentages
 and TVL tiers, and the Sherlock loss floors, are tunable through `params["immunefi"]` and
@@ -186,12 +187,12 @@ by calibrated severity (with the rationale for anything borderline) and recommen
 ## What good looks like
 
 Every finding carries a calibrated, evidence-backed severity with the rubric stated:
-same impact × likelihood ⇒ same grade; PoC-backed Highs; an explicit lowering **only** on a
-proven "not profitable" verdict (an *absent* economics block is not evidence either way); a
-duplicate-likelihood band per finding; and disputed trusted-admin / out-of-scope claims
-documented with the assumption they rest on. The confidence axis is reported *separately*
-from severity (how sure, not how bad) and any low-confidence finding is flagged for
-review rather than silently shipped.
+same impact × likelihood gives the same grade; PoC-backed Highs; an explicit lowering
+**only** on a proven "not profitable" verdict (an *absent* economics block is not
+evidence either way); a duplicate-likelihood band per finding; and disputed
+trusted-admin / out-of-scope claims documented with the assumption they rest on. The
+confidence axis is reported *separately* from severity (how sure, not how bad) and any
+low-confidence finding is flagged for review rather than silently shipped.
 
 ## Gotchas
 
@@ -207,7 +208,7 @@ review rather than silently shipped.
   `impactFloor`, so a corroborated value-at-risk is not capped away for lack of an authored
   PoC. Only the lowering direction had a mechanism before #2225.
 - **Platform rubrics differ: grade to the destination.** Code4rena/CodeHawks have no
-  Critical tier (top is High) and no Low (sub-Medium → QA); Sherlock has no Low
+  Critical tier (top is High) and no Low (sub-Medium becomes QA); Sherlock has no Low
   bucket (sub-Medium is *invalid*) and enforces a strict-Medium loss floor, invalidating a
   correct finding whose loss is below the relative/absolute floor, *but only when the
   loss magnitude is known*; Immunefi requires a runnable PoC for Critical/High and

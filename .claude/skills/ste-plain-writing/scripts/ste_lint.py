@@ -257,6 +257,10 @@ def lint(text: str) -> dict[str, object]:
     # "10-20%", "p0-p10". Only count dashes used as punctuation.
     dash_text = re.sub(r"(?<=[\w$%])\u2013(?=[\w$#<>])", "", raw)
     violations["em_dash"] = dash_text.count("\u2014") + dash_text.count("\u2013")
+    # Arrows are a typographic shorthand, not English. "A -> B" reads as machine
+    # notation wherever a word would do: "A to B", "A writes B", "A, then B".
+    # Kept out of code fences and inline spans, where a pipeline diagram is real.
+    violations["arrow"] = len(re.findall(r"[\u2190-\u21d2\u21c4]", text))
     violations["ai_tell"], _ = count_phrases(text, AI_TELLS)
     violations["empty_closer"], _ = count_phrases(text, EMPTY_CLOSERS)
     violations["not_just_but"] = len(

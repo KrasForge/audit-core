@@ -1,13 +1,13 @@
 # Troubleshooting
 
-Problem → cause → fix for the failure modes you actually hit running `audit-core`
+Problem, cause, then fix for the failure modes you actually hit running `audit-core`
 (install/import, the MCP server, external data sources, skipped tools, missing
 artifacts, terse output, non-EVM packs, and redaction), plus a short FAQ. This
 complements the *Common gotchas* list in
 [getting started](getting-started.md#common-gotchas); the entries here go deeper
 and add the ones that only show up mid-run.
 
-Every entry is **Symptom** (what you see) → **Cause** → **Fix** (concrete
+Every entry gives the **Symptom** (what you see), the **Cause**, then the **Fix** (concrete
 commands). Start with the quick index, then jump to the section.
 
 ## Quick index
@@ -271,7 +271,7 @@ runs, the degraded result becomes a real one, no reconfiguration.
 > **Do not confuse `tools` with `doctor`.** `audit-core tools` (CLI) /
 > `tools_report` (MCP) / `/doctor` (slash) report **external-tool availability**.
 > `audit-core doctor` (CLI) is a *different* command: a **cross-artefact
-> consistency linter** that checks a *completed run* for producer→consumer
+> consistency linter** that checks a *completed run* for producer-to-consumer
 > breaks and exits non-zero on a 🔴. If you want "what is installed", you want
 > `audit-core tools`. Full contract: [external tools](external-tools.md).
 

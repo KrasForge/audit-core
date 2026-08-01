@@ -7,7 +7,7 @@ regressions or new bugs, and is safe to deploy. Then it closes every finding wit
 per-finding status. Governing rule: **treat the fix diff as fresh, unaudited code**, and be
 as skeptical of a fix as you were of the original.
 
-**Position:** [p8](p8-reporting.md) → **p9 Remediation** → [p10](p10-monitoring.md)
+**Position:** after [p8](p8-reporting.md), before [p10](p10-monitoring.md)
 
 ---
 
@@ -47,8 +47,8 @@ back-fills each locus from the upstream finding of the same id to stay locus-pre
 
 ## Methodology
 
-The phase runs in three tiers (**9A → 9B → 9C**) from fully automated proposals, through
-tool-assisted diff review, to a human sign-off.
+The phase runs in three tiers (**9A, then 9B, then 9C**) from fully automated proposals,
+through tool-assisted diff review, to a human sign-off.
 
 ### 9A: Automated fix-verdict proposals (`remediation_check`)
 
@@ -93,9 +93,9 @@ The human sign-off that turns proposals + review into terminal state:
   that feeds a [p8](p8-reporting.md) report addendum.
 
 Rewrites `remediation.json` with `statuses`, `residualRisks`, `review`, and `signoff`
-populated. The propose→apply pair `prepare_rootcause_verdicts` / `apply_rootcause_verdicts`
-records your fix-review verdicts into a durable `rootcause-verdicts.json` overlay (never
-clobbered).
+populated. The propose-then-apply pair `prepare_rootcause_verdicts` /
+`apply_rootcause_verdicts` records your fix-review verdicts into a durable
+`rootcause-verdicts.json` overlay (never clobbered).
 
 **The status vocabulary** (`RemediationStatus.status`, from `models.py`):
 
@@ -117,9 +117,9 @@ clobbered).
 
 | Tool | CLI (alias) | Tier | What it does |
 |---|---|---|---|
-| `remediation_check` | `remediation-check` (`rc`) | 9A | Diff fix-branch vs baseline (`--fix-branch` / `--base-branch`), verify each root cause, deployment + operational readiness, detect regressions → `remediation.json` |
-| `remediation_review` | `remediation-review` (`rr`) | 9B | Semi-automated fix-diff review: classify fixes, regression risk, incomplete fixes, diff-scoped rescan → `remediation-review.json` |
-| `remediation_finalize` | `remediation-finalize` (`rfin`) | 9C | Per-finding status, residual risk, sign-off → terminal `remediation.json` (`--status-overrides`) |
+| `remediation_check` | `remediation-check` (`rc`) | 9A | Diff fix-branch vs baseline (`--fix-branch` / `--base-branch`), verify each root cause, deployment + operational readiness, detect regressions, writes `remediation.json` |
+| `remediation_review` | `remediation-review` (`rr`) | 9B | Semi-automated fix-diff review: classify fixes, regression risk, incomplete fixes, diff-scoped rescan, writes `remediation-review.json` |
+| `remediation_finalize` | `remediation-finalize` (`rfin`) | 9C | Per-finding status, residual risk, sign-off, writes terminal `remediation.json` (`--status-overrides`) |
 | `prepare_rootcause_verdicts` | `rootcause-verdicts-prepare` (`rvp`) | 9 | Prepare fix-review tasks (diff + root cause + PoC result); no LLM call |
 | `apply_rootcause_verdicts` | `rootcause-verdicts-apply` (`rcva`) | 9 | Apply your fix-review verdicts into the durable `rootcause-verdicts.json` overlay |
 
@@ -164,8 +164,8 @@ read of the diff, then finalises. Neither agent trusts a dead PoC as proof on it
 ## Running it
 
 - **Slash command:** `/remediate <repo> [fix-branch]`, starts `set_phase("p9")`, runs the
-  9A→9B→9C chain, delegates to `remediation-verifier`, reads `remediation.json`.
-- **CLI:** `remediation-check` → `remediation-review` → `remediation-finalize`.
+  9A-then-9B-then-9C chain, delegates to `remediation-verifier`, reads `remediation.json`.
+- **CLI:** `remediation-check`, then `remediation-review`, then `remediation-finalize`.
 
 ```bash
 # Phase 9, MCP-driven (inside a Claude Code session)
@@ -252,5 +252,5 @@ A **per-finding verdict grounded in the fix diff**, where:
 - [The playbook › p9](../phases.md). The consolidated per-phase tool table.
 - [MCP reference › p9](../mcp-reference.md) · [CLI reference › p9](../cli-reference.md). Full tool/subcommand surface.
 - [Artifacts › p9](../artifacts.md). `Remediation` / `RemediationReview` / `FixDiffReview` / `RemediationStatus` schemas.
-- [Subagents › p9](../subagents.md). The `remediation-verifier` → `regression-upgrade-safety-reviewer` team.
+- [Subagents › p9](../subagents.md). The `remediation-verifier` and `regression-upgrade-safety-reviewer` team.
 - Neighbours: [Phase 8, Reporting](p8-reporting.md) · [Phase 10, Monitoring](p10-monitoring.md).

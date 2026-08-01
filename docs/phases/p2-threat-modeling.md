@@ -6,7 +6,7 @@ hold, decompose high-value objectives into attack trees, and emit the **risk-pri
 review lanes** that drive Phase 4. This is the phase that turns "what the system is" into
 "what to attack first."
 
-**Position:** [p1](p1-fingerprinting.md) → **p2 Threat modeling** → [p3](p3-automated-triage.md)
+**Position:** after [p1](p1-fingerprinting.md), before [p3](p3-automated-triage.md)
 
 ## What it does
 
@@ -35,11 +35,11 @@ Consumes `audit-output/p1_fingerprinting/*.json`, the risk-oriented system map:
 
 | Artifact | What p2 reads it for |
 |---|---|
-| `fingerprint.json` | Framework, ERCs, protocol category → which lanes and checklist apply |
-| `actors.json` | Roles/privileges → the privilege matrix and privilege-escalation boundaries |
-| `value-flow.json` | Custody, fees, MEV surface → value-conservation & economic invariants |
-| `attack-surface.json` | External calls, callbacks, oracle reads → trust-boundary seeds |
-| `skeleton.md` | Signature-level control surface → orient without re-reading full source |
+| `fingerprint.json` | Framework, ERCs, protocol category: which lanes and checklist apply |
+| `actors.json` | Roles/privileges: the privilege matrix and privilege-escalation boundaries |
+| `value-flow.json` | Custody, fees, MEV surface: value-conservation & economic invariants |
+| `attack-surface.json` | External calls, callbacks, oracle reads: trust-boundary seeds |
+| `skeleton.md` | Signature-level control surface: orient without re-reading full source |
 
 If `p1_fingerprinting/` is empty, run [`/fingerprint`](p1-fingerprinting.md) first. p2 has
 nothing to reason from otherwise.
@@ -103,18 +103,18 @@ the [CLI reference](../cli-reference.md) p2 section for aliases and flags). Most
 
 | Tool (MCP / CLI) | What it does |
 |---|---|
-| `trust_boundaries` · `tb` | External call sites, privilege-escalation paths, oracle deps, inline assembly → `threat-model.json` |
-| `boundary_analysis` · `ba` | Cross-boundary trust paths and where validation is missing → `threat-model.json` |
-| `environment_audit` · `ea` | Deployment config, compiler/optimizer settings, infra assumptions → `threat-model.json` |
-| `threat_tooling` · `tt` | Risk clusters, attack hypotheses, attack trees → `threat-model.json` |
-| `attack_scenarios` · `ascn` | Minimal attack-tree cut sets enumerated via clingo → `attack-scenarios.json` |
-| `adversary_hypotheses` · `adv-hyp` | Ranked adversary hypotheses (collusion / sybil / principal-agent), `--top-k` → `adversary-hypotheses.json` |
-| `spec_reconstruction` · `sr` | Invariants bucketed by domain, with a machine-checkable `expression` where one exists → `invariants.json` (+ `threat-model.json`) |
-| `expected_policies` · `exp-pol` | The *intended* policy reconstructed from NatSpec/docs into checkable expectations: feeds the p4 spec-conformance lane → `expected-policies.json` |
-| `review_planning` · `rp` | Review lanes + risk-ordered sequencing: **the plan `/review` executes** → `threat-model.json` |
-| `checklist` · `cl` | Protocol-specific historical-findings checklist → `checklist.json` |
+| `trust_boundaries` · `tb` | External call sites, privilege-escalation paths, oracle deps, inline assembly; writes `threat-model.json` |
+| `boundary_analysis` · `ba` | Cross-boundary trust paths and where validation is missing; writes `threat-model.json` |
+| `environment_audit` · `ea` | Deployment config, compiler/optimizer settings, infra assumptions; writes `threat-model.json` |
+| `threat_tooling` · `tt` | Risk clusters, attack hypotheses, attack trees; writes `threat-model.json` |
+| `attack_scenarios` · `ascn` | Minimal attack-tree cut sets enumerated via clingo; writes `attack-scenarios.json` |
+| `adversary_hypotheses` · `adv-hyp` | Ranked adversary hypotheses (collusion / sybil / principal-agent), `--top-k`; writes `adversary-hypotheses.json` |
+| `spec_reconstruction` · `sr` | Invariants bucketed by domain, with a machine-checkable `expression` where one exists; writes `invariants.json` (+ `threat-model.json`) |
+| `expected_policies` · `exp-pol` | The *intended* policy reconstructed from NatSpec/docs into checkable expectations: feeds the p4 spec-conformance lane; writes `expected-policies.json` |
+| `review_planning` · `rp` | Review lanes + risk-ordered sequencing: **the plan `/review` executes**; writes `threat-model.json` |
+| `checklist` · `cl` | Protocol-specific historical-findings checklist; writes `checklist.json` |
 | `threat_outputs` · `to` | Consolidate everything into the final `threat-model.json` |
-| **Conditional: cross-chain** | `cross_chain_code_scan`, `message_lifecycle_analysis`, `vm_semantic_diff`, `config_interaction_analysis`, `oapp_integration_misuse_analysis`, `assumption_liveness_analysis`, then the world model `message_catalog` → `cross_instance_invariants` |
+| **Conditional: cross-chain** | `cross_chain_code_scan`, `message_lifecycle_analysis`, `vm_semantic_diff`, `config_interaction_analysis`, `oapp_integration_misuse_analysis`, `assumption_liveness_analysis`, then the world model `message_catalog`, feeding into `cross_instance_invariants` |
 | **Conditional: state machines** | `state_machine_analysis`, then `scenario_harness_generator` for test scenarios |
 
 Under [phase gating](../phases.md), `set_phase("p2")` narrows the visible surface to this
@@ -182,13 +182,14 @@ PYTHONPATH=src python3 -m audit_core.cli adversary-hypotheses ./target --top-k 1
 PYTHONPATH=src python3 -m audit_core.cli threat-outputs ./target         # consolidate
 ```
 
-Or drive it tool-by-tool over MCP after `set_phase("p2")`: `trust_boundaries` →
-`boundary_analysis` → `environment_audit` → `threat_tooling` → `attack_scenarios` →
-`spec_reconstruction` → `expected_policies` → `review_planning` → `checklist` →
-(conditional lanes, incl. `message_catalog` → `cross_instance_invariants` on a
-multi-instance target) → `threat_outputs`. Terse returns are
-on by default. Read the full `audit://threat-model` / `audit://invariants` resource only
-when you need entry-level detail; `list_artifacts` enumerates what landed on disk.
+Or drive it tool-by-tool over MCP after `set_phase("p2")`: `trust_boundaries`, then
+`boundary_analysis`, then `environment_audit`, then `threat_tooling`, then
+`attack_scenarios`, then `spec_reconstruction`, then `expected_policies`, then
+`review_planning`, then `checklist`, then (conditional lanes, incl. `message_catalog`
+feeding into `cross_instance_invariants` on a multi-instance target), then
+`threat_outputs`. Terse returns are on by default. Read the full `audit://threat-model` /
+`audit://invariants` resource only when you need entry-level detail; `list_artifacts`
+enumerates what landed on disk.
 
 ## What good looks like
 
@@ -197,9 +198,9 @@ when you need entry-level detail; `list_artifacts` enumerates what landed on dis
   `mint(dst) ⇒ matching burn(src)` for a bridge (`lifecycle`);
   `onlyRole(PAUSER) can call pause()` (`authorization`). Bad: "the protocol should
   remain solvent". That is a goal, not a property a fuzzer or human can test.
-- **Attack-tree leaves that name loci.** *Objective: drain vault* → *manipulate share
-  price* → *inflate `totalAssets` via a donated ERC-20 balance before first deposit* →
-  leaf: `deposit()` reads `token.balanceOf(this)` with no virtual-shares offset
+- **Attack-tree leaves that name loci.** *Objective: drain vault*, then *manipulate share
+  price*, then *inflate `totalAssets` via a donated ERC-20 balance before first deposit*,
+  then leaf: `deposit()` reads `token.balanceOf(this)` with no virtual-shares offset
   (`Vault.sol:L#`). Each leaf points at code Phase 4 can open directly.
 - **A risk-ordered review queue.** Lanes sequenced by risk (e.g. oracle-pricing and
   accounting ahead of code-hygiene for a lending protocol) with a rationale per lane. This

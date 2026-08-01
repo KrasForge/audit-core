@@ -4,7 +4,7 @@ Establish the engagement's ground truth *before* any analysis: the effective in-
 out-of-scope surface, the upgrade and trust model, provenance integrity, and where effort should
 concentrate.
 
-**Position:** entry point → **p0 Scoping** → [p1](p1-fingerprinting.md)
+**Position:** entry point, before [p1](p1-fingerprinting.md)
 
 ## What it does
 
@@ -12,8 +12,8 @@ Phase 0 answers four questions that decide whether every later phase is aimed at
 It starts with a tool-environment pre-flight that confirms the pipeline can actually run what
 those phases will ask of it:
 
-- **Is the tooling properly installed, for every phase and not just this one?** A *report →
-  install → re-verify* loop makes sure the tools the *later* phases need are present before analysis
+- **Is the tooling properly installed, for every phase and not just this one?** A *report, install,
+  re-verify* loop makes sure the tools the *later* phases need are present before analysis
   begins. `tools_report` probes the ~60 optional external binaries (Slither, Aderyn, Mythril,
   Semgrep, Foundry, Echidna, Medusa, Halmos, Heimdall, …), groups them by the phase that invokes
   each, and prints a per-tool install hint for what is missing. `check_external_server_env` confirms
@@ -54,7 +54,7 @@ itself, rather than prior artifacts.
 
 The ordered approach, from repository facts outward to the signed engagement boundary:
 
-0. **Tool-environment pre-flight (report → install → re-verify)**: before any scoping judgement,
+0. **Tool-environment pre-flight (report, install, re-verify)**: before any scoping judgement,
    make sure the tools every *later* phase needs are installed, not just the Phase-0 ones.
    1. **Report**: `tools_report` returns a ✓/✗ table of the ~60 optional external binaries,
       grouped by the phase that invokes each, with a one-line **install hint for every missing
@@ -122,17 +122,17 @@ The p0 MCP tool group (snake_case) mirrors the CLI subcommands (kebab-case). See
 | `tools_report` | **Pre-flight**: ✓/✗ table of the ~60 optional external binaries, grouped by the phase that invokes each, with a per-tool install hint for what is missing; surfaces (and makes fixable) load-bearing gaps before analysis begins |
 | `check_external_server_env` | **Pre-flight**: confirms the external data-source MCP servers (Etherscan, GitHub, …) have their required env vars set |
 | `scripts/install-audit-toolchains.sh` | **Pre-flight**: bundled installer that un-degrades the load-bearing static-analysis / fuzzing / formal toolchains (idempotent + best-effort) |
-| `engagement_source` | Record the bounty competition link + resolved GitHub repo → `scope.json` (`source` block); auto-detects the platform |
+| `engagement_source` | Record the bounty competition link + resolved GitHub repo, writes `scope.json` (`source` block); auto-detects the platform |
 | `scope_recon` | Auto-populate `scope.json` from the repo: framework, contracts, deps, upgrade model; diff-aware scoping |
-| `provenance_check` | Verify commit integrity, submodule pinning, vendored-dep modification, build compile → `provenance.json` |
-| `target_profile` | Detect protocol type, map attacker objectives, pre-fill in/out-of-scope selection → `target-profile.json` |
-| `effort_estimate` | nSLOC × complexity staffing model → `effort-estimate.json` |
-| `deployment_set` | Enumerate proxies / factories / instances (optional on-chain probe) → `deployment-set.json` |
-| `sbom` | Lockfile & remapping ingestion, dependency pins, advisory matching → `sbom.json` |
-| `engagement_terms` | Rules-of-engagement capture + RoE gate → `engagement-terms.json` |
-| `intake` | Kickoff questionnaire + documentation-readiness gate → `intake.json` |
-| `scope_conflicts` | Out-of-scope conflict detection + dependency-scope reconciliation → `scope-conflicts.json` |
-| `scope_signoff` | Client scope sign-off record → `scope-signoff.json` |
+| `provenance_check` | Verify commit integrity, submodule pinning, vendored-dep modification, build compile; writes `provenance.json` |
+| `target_profile` | Detect protocol type, map attacker objectives, pre-fill in/out-of-scope selection; writes `target-profile.json` |
+| `effort_estimate` | nSLOC × complexity staffing model; writes `effort-estimate.json` |
+| `deployment_set` | Enumerate proxies / factories / instances (optional on-chain probe); writes `deployment-set.json` |
+| `sbom` | Lockfile & remapping ingestion, dependency pins, advisory matching; writes `sbom.json` |
+| `engagement_terms` | Rules-of-engagement capture + RoE gate; writes `engagement-terms.json` |
+| `intake` | Kickoff questionnaire + documentation-readiness gate; writes `intake.json` |
+| `scope_conflicts` | Out-of-scope conflict detection + dependency-scope reconciliation; writes `scope-conflicts.json` |
+| `scope_signoff` | Client scope sign-off record; writes `scope-signoff.json` |
 
 CLI aliases: `es`, `s0`, `pc`, `tpr`, `ee`, `dset`, `sb`, `roe`, `ik`, `scc`, `sso`;
 `multi-target` (`targets`) rolls up a multi-target engagement.
@@ -151,7 +151,7 @@ renderer, so no `.md` is written for them. Read the JSON directly. See
 | `target-profile.json` | `TargetProfile` | Protocol type, priority attacker objectives, selection rationale, where to dig |
 | `effort-estimate.json` | `EffortEstimate` | nSLOC-driven hour/coverage budget, per-segment breakdown, staffing model, coverage gate |
 | `sbom.json` | `Sbom` | Lockfiles, remappings, pinned deps, solc posture + known bugs, unpinned deps, matched advisories |
-| `deployment-set.json` | `DeploymentSet` | Per-chain deployments, proxy↔impl pairs, factory children, unresolved addresses |
+| `deployment-set.json` | `DeploymentSet` | Per-chain deployments, proxy-implementation pairs, factory children, unresolved addresses |
 | `engagement-terms.json` | `EngagementTerms` | NDA / disclosure / safe-harbor / testing / infra terms + RoE gate, blocking gaps |
 | `intake.json` | `Intake` | Kickoff questionnaire answers + documentation-readiness score |
 | `scope-conflicts.json` | `ScopeConflicts` | In-scope code that trusts out-of-scope components; dependency reconciliation; boundary suggestions |
@@ -214,7 +214,7 @@ when you need field-level detail.
 
 ## What good looks like
 
-- A **verified and installed tool environment.** The report → install → re-verify loop runs up
+- A **verified and installed tool environment.** The report, install, re-verify loop runs up
   front, the load-bearing later-phase toolchains are actually installed (Slither, Aderyn, Mythril
   and Semgrep for triage, Foundry, Echidna and Medusa for fuzzing, Halmos for formal), and every
   residual gap or unset data-source API key is surfaced with the phase it thins. Fixed before the

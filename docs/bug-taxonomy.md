@@ -196,7 +196,7 @@ callback.
 |---|---|---|
 | Untrusted remote / replay | Trusted-remote misconfig, message replay | `bridge_scan` · cross-chain lane |
 | Unhandled failed message | Blocking `receive`, no failure path | `bridge_scan`, p2 `message_lifecycle_analysis` · cross-chain lane |
-| L2 address aliasing | L1→L2 `msg.sender` alias not applied | `l2_scan` · cross-chain lane |
+| L2 address aliasing | L1-to-L2 `msg.sender` alias not applied | `l2_scan` · cross-chain lane |
 | Cross-domain sender unvalidated | OP-Stack `xDomainMessageSender` not bound to the messenger | `l2_scan` |
 | Retryable-ticket / L2 timing | Unsafe retryable value, `block.number` as L1 clock | `l2_scan` |
 

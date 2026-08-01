@@ -17,8 +17,8 @@ ADR-004 explicitly parks.
 Three paradigms over-approximate, plus two runtime/witness extensions that thread
 off them rather than adding a fourth:
 
-- **F. Abstract interpretation**: a fixpoint over abstract domains → sound
-  arithmetic/bounds analysis and *synthesized* invariants.
+- **F. Abstract interpretation**: a fixpoint over abstract domains, yielding
+  sound arithmetic/bounds analysis and *synthesized* invariants.
 - **G. A typed IR over SlithIR**: linear (conservation), effect (CEI/reentrancy),
   and refinement (value invariants) type layers on one substrate.
 - **H. Temporal logic / model checking**: the protocol as an adversarial
@@ -27,7 +27,7 @@ off them rather than adding a fourth:
 - **I. Runtime monitoring (CEP)**, the *online* face of H: a temporal property
   either model-checked offline (H2) or synthesized into a runtime monitor.
 - **J. Symbolic witness-finding**, the solver *dual* of G4: the same z3, solving
-  for a triggering witness instead of proving absence, at the p5→p6 PoC bridge.
+  for a triggering witness instead of proving absence, at the p5-to-p6 PoC bridge.
 
 ## What landed
 
@@ -52,7 +52,7 @@ off them rather than adding a fourth:
 
 | # | Piece |
 |---|---|
-| #2102 | **H1**: `model_extract`, a protocol → TLA⁺ / Alloy transition-system model with a parameterized adversary (oracle move, flash loan, injection) baked into `Next`. |
+| #2102 | **H1**: `model_extract`, a protocol becomes a TLA⁺ / Alloy transition-system model with a parameterized adversary (oracle move, flash loan, injection) baked into `Next`. |
 | #2108 | **H2**: `model_check`, a temporal-property library (safety / liveness / pause-reachability / ordering) + a checker runner through the one degradation seam (TLC / Apalache / Quint), turning each counterexample into a structured p6 exploit scenario. |
 
 ### I: Runtime monitoring (CEP), the runtime face of H
@@ -61,10 +61,10 @@ off them rather than adding a fourth:
 |---|---|
 | #2110 | **I1**: the monitoring DSL / event-pattern IR, a CEP algebra (sequence / window / correlation / aggregate) over typed on-chain events, with a pure-Python parser (`monitor_dsl.py`). |
 | #2114 | **I2**: `monitor_compile` lowers a pattern to a Forta / Defender / Tenderly config; multi-event patterns emit a stateful-handler skeleton; generating never needs credentials (`monitor_compile.py`). |
-| #2115 | **I3**: invariant → runtime-monitor lowering, a p2 / F3 / G4 invariant `P` becomes a per-block monitor firing on `¬P`, with provenance (`invariant_monitor.py`). |
-| #2116 | **I4**: exploit-scenario → detection-pattern lowering, a p6 PoC / H2 counterexample sequence becomes a correlated CEP pattern watching the attack's signature (`exploit_monitor.py`). |
+| #2115 | **I3**: invariant-to-runtime-monitor lowering, a p2 / F3 / G4 invariant `P` becomes a per-block monitor firing on `¬P`, with provenance (`invariant_monitor.py`). |
+| #2116 | **I4**: exploit-scenario-to-detection-pattern lowering, a p6 PoC / H2 counterexample sequence becomes a correlated CEP pattern watching the attack's signature (`exploit_monitor.py`). |
 
-### J: Symbolic witness-finding, the solver dual of G4, at the p5→p6 bridge
+### J: Symbolic witness-finding, the solver dual of G4, at the p5-to-p6 bridge
 
 | # | Piece |
 |---|---|
@@ -75,7 +75,7 @@ off them rather than adding a fourth:
 
 | # | Piece |
 |---|---|
-| #2109 | **D4**: the re-audit seam, source diff → invalidated facts (#2057) → invalidated derivations (#2077) → finding delta; the sound passes re-derive through the same seam (`reaudit_seam.py`). |
+| #2109 | **D4**: the re-audit seam, source diff, then invalidated facts (#2057), then invalidated derivations (#2077), then finding delta; the sound passes re-derive through the same seam (`reaudit_seam.py`). |
 | #2113 | **D5**: the incremental ≡ from-scratch equivalence gate proves the incremental delta equals a full recompute, set-for-set, over a corpus of diffs (`reaudit_equivalence.py`). |
 
 ## Design contract

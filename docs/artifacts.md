@@ -105,7 +105,7 @@ The deployed address set: chains, proxy/impl pairs, factories, enumerated childr
 | Field | Type | Notes |
 |---|---|---|
 | `chains` | `list[DeploymentChain]` | Per-chain deployments |
-| `proxyImplementationPairs` | `list[ProxyImplPair]` | Proxy↔impl |
+| `proxyImplementationPairs` | `list[ProxyImplPair]` | Proxy linked to impl |
 | `factories` / `enumeratedChildren` | `list[…]` | Factory-spawned instances |
 | `unresolved` | `list[str]` | Address gaps |
 | `onchainProbed` | `bool` | Live-probe flag |
@@ -290,7 +290,7 @@ Upgrade-safety storage-slot diff between two commits.
 | `safe` | `bool` | Upgrade-safe verdict |
 
 ### `zk-provenance.json`: `ZkProvenance`
-ZK circuit ↔ verifying-key provenance (regenerate-and-match).
+ZK circuit-to-verifying-key provenance (regenerate-and-match).
 
 | Field | Type | Notes |
 |---|---|---|
@@ -385,7 +385,7 @@ top-level `_Artefact` class; see [phases](phases.md)).
 | `config-interactions.json` | `ConfigInteractionReport` | `surfaces`, `nodes`/`edges`, `resolutionTraces`, `suspiciousTransitions` |
 | `oapp-integration-misuse.json` | `OAppIntegrationReport` | `surfaces`, `scenarios`, `hostileProfiles`, `assumptions` |
 | `assumption-liveness.json` | `AssumptionLivenessReport` | `ledger` (`AssumptionLedgerRow`), `scenarios`, `riskSummary` |
-| `message-catalog.json` | `MessageCatalog` | `edges` (`MessageEdge`: `srcContract`/`srcFunction` → `payloadShape` → `dstContract`/`dstHandler`, with `ordered`/`replayProtected`/`peerAuthenticated`/`failable`), `sendSites`, `receiveSites`, `crossInstanceSends` (#1977) |
+| `message-catalog.json` | `MessageCatalog` | `edges` (`MessageEdge`: `srcContract`/`srcFunction` to `payloadShape` to `dstContract`/`dstHandler`, with `ordered`/`replayProtected`/`peerAuthenticated`/`failable`), `sendSites`, `receiveSites`, `crossInstanceSends` (#1977) |
 | `cross-instance-invariants.json` | `CrossInstanceInvariants` | `invariants` (`CrossInstanceInvariant`: `family` conservation/valuation/ordering/round-trip/liveness, `expression`, `scope`, `relatedMessages`, `tested`), `instanceCount`, built from `message-catalog.json` + `deployment-set.json` (#1977) |
 | `state-machine-analysis.json` | `StateMachineReport` | `machines`, `risks`, `diagrams`, enum/transition tallies |
 | `scenario-harnesses.json` | `ScenarioHarnessReport` | `scenarios` (`HarnessScenario`), `validationErrors`, `summary` |
@@ -423,7 +423,7 @@ Inter-procedural taint (#1988/#2018): source-to-sink reachability from the `tain
 
 | Field | Type | Notes |
 |---|---|---|
-| `flows` | `list[TaintFlowRow]` | Tainted value → sink, with the fact path |
+| `flows` | `list[TaintFlowRow]` | Tainted value to sink, with the fact path |
 | `ran` | `bool` | False when Slither absent / `--skip-tools` |
 | `skippedReason` | `str` | Degradation reason when not run |
 | `flowCount` | `int` | Number of flagged flows |
@@ -502,7 +502,7 @@ rather than as a standalone file.
 | Field | Type | Notes |
 |---|---|---|
 | `flows` | `list[CrossContractAccountingFlow]` | Inter-contract value flows |
-| `invariantLinks` | `list[CrossContractInvariantLink]` | Flow↔invariant links |
+| `invariantLinks` | `list[CrossContractInvariantLink]` | Flow-to-invariant links |
 | `callbackHazards` | `list[CallbackAccountingHazard]` | Callback accounting risk |
 | `feePropagationRisks` / `roundingPropagationRisks` / `crossChainMessageRisks` | `list[str]` | Propagation hazards |
 | `suspiciousFlows` | `int` | Flagged count |
@@ -739,12 +739,12 @@ The final report: executive summary, per-finding write-ups, traceability. Render
 
 | Field | Type | Notes |
 |---|---|---|
-| `meta` | `ReportMeta` | Client, scope, dates. `coverageLimitations` carries the #1279 degradation notes through 8A→8C, so a degraded run cannot render as a clean pass (#2194) |
+| `meta` | `ReportMeta` | Client, scope, dates. `coverageLimitations` carries the #1279 degradation notes through 8A to 8C, so a degraded run cannot render as a clean pass (#2194) |
 | `executiveSummary` / `systemOverview` | `str` | Prose sections |
 | `findings` | `list[ReportFinding]` | Per-finding write-ups. Carries `description` (the narrative body, #1664), `cwe`/`swc` taxonomy tags (8A.6, #1208) and `mergedFrom`, the cross-tier merge provenance naming which tiers corroborated the finding (#1305, #2197). All four are rendered in `report.md` / `report.html` (#2199) |
 | `informationals` | `list[str]` | Items deliberately not in the numbered finding set: the p6 *discarded* candidates, each with its discard reason. An informational-severity finding keeps its `I-` id and stays in `findings`, so nothing is listed twice (#2198) |
 | `submissionOrder` | `list[str]` | Platform submission sort |
-| `traceability` | `list[TraceLink]` | Claim → artifact/code |
+| `traceability` | `list[TraceLink]` | Claim to artifact/code |
 | `chainedExploits` / `tokenCompatibility` | `list[dict]` / `dict` | Cross-refs |
 | `provenance` | `RunProvenance` | Degradation stamp (below) |
 
@@ -763,7 +763,7 @@ Marshalled findings + scope into the report skeleton with assigned IDs.
 | Field | Type | Notes |
 |---|---|---|
 | `meta` | `ReportMeta` | Report header (incl. `coverageLimitations`) |
-| `findingIds` | `list[FindingIdMapping]` | Cross-phase id → report id |
+| `findingIds` | `list[FindingIdMapping]` | Cross-phase id to report id |
 | `preFilled` | `list[PreFilledFinding]` | Pre-populated write-ups (incl. `description` and `mergedFrom`) |
 | `platformTemplate` | `str` | Target platform format |
 | `submissionPreSort` | `list[str]` | Draft submission order, each entry carrying its 8A.5 flags (`low-confidence-review`, `low-value-pattern`, `possible-duplicate:<id>`). `build_submission_order` strips the flags for `report.json.submissionOrder`, so `report-prep.md` is where they are read (#2200) |
@@ -852,9 +852,9 @@ The operated monitor set, incident response, continuous audit, and bug-bounty pl
 | `incidentResponse` | `IncidentResponse` | IR runbook |
 | `continuousAudit` | `ContinuousAudit` | Re-audit cadence/triggers |
 | `bugBounty` | `BugBounty` | Bounty program + SLA |
-| `invariantCoverage` | `InvariantCoverageMatrix` | Invariant → live-assertion map |
+| `invariantCoverage` | `InvariantCoverageMatrix` | Invariant to live-assertion map |
 | `scaffolds` | `list[MonitorScaffold]` | Forta/Defender/Tenderly/CI stubs |
-| `findingTraceability` | `list[TraceLink]` | Finding → monitor |
+| `findingTraceability` | `list[TraceLink]` | Finding to monitor |
 | `status` | `str` | Finalisation state |
 
 *Note: `reaudit-delta.json` (`reaudit_delta`) classifies each on-chain change into a
@@ -879,7 +879,7 @@ which tools ran vs. were skipped so a consumer can judge how complete a run is.
 
 ### `FindingIdentity`
 Canonical, phase-spanning identity for one finding: carries every id-space a finding
-travels through so a cross-phase consumer can join p4 → p6 → p7 records.
+travels through so a cross-phase consumer can join p4, p6, and p7 records.
 
 | Field | Type | Notes |
 |---|---|---|
@@ -888,21 +888,21 @@ travels through so a cross-phase consumer can join p4 → p6 → p7 records.
 
 ---
 
-## Agent author→apply loop helpers
+## Agent author-then-apply loop helpers
 
-Several phases use a propose → apply bridge so a connected agent drafts prose/decisions
+Several phases use a propose-then-apply bridge so a connected agent drafts prose/decisions
 into `*-tasks.json`, and an apply step folds the agent's answers back into the phase's
 canonical artifact with an audit-trail record. Each family has a `*Task` (one unit),
 `*Tasks` (the batch, with `taskCount` + `schemaHint`), and `*ApplyResult` (`applied` /
 `skipped` / `appliedCount`) class. See [phases](phases.md) and [reporting](reporting.md).
 
-| Family | Phase | Classes | Files (tasks → applied) |
+| Family | Phase | Classes | Files (tasks, then applied) |
 |---|---|---|---|
-| Finding proposals | p4 | `FindingProposalTask` · `FindingProposalTasks` · `FindingProposalApplyResult` | `finding-proposal-tasks.json` → `finding-proposals-applied.json` |
-| Author fields | p6 | `AuthorFieldTask` · `AuthorFieldTasks` · `AuthorFieldApplyResult` | `author-field-tasks.json` → `author-field-proposals.json` |
-| Severity decisions | p7 | `SeverityDecisionTask` · `SeverityDecisionTasks` · `SeverityDecisionApplyResult` | `severity-decision-tasks.json` → `severity-decisions-applied.json` |
-| Report write-ups | p8 | `ReportWriteupTask` · `ReportWriteupTasks` · `ReportWriteupApplyResult` | `report-writeup-tasks.json` → `report-writeups-applied.json` |
-| Root-cause verdicts | p9 | `RootCauseVerdictTask` · `RootCauseVerdictTasks` · `RootCauseVerdictApplyResult` | `rootcause-verdict-tasks.json` → `rootcause-verdicts.json` |
+| Finding proposals | p4 | `FindingProposalTask` · `FindingProposalTasks` · `FindingProposalApplyResult` | `finding-proposal-tasks.json`, then `finding-proposals-applied.json` |
+| Author fields | p6 | `AuthorFieldTask` · `AuthorFieldTasks` · `AuthorFieldApplyResult` | `author-field-tasks.json`, then `author-field-proposals.json` |
+| Severity decisions | p7 | `SeverityDecisionTask` · `SeverityDecisionTasks` · `SeverityDecisionApplyResult` | `severity-decision-tasks.json`, then `severity-decisions-applied.json` |
+| Report write-ups | p8 | `ReportWriteupTask` · `ReportWriteupTasks` · `ReportWriteupApplyResult` | `report-writeup-tasks.json`, then `report-writeups-applied.json` |
+| Root-cause verdicts | p9 | `RootCauseVerdictTask` · `RootCauseVerdictTasks` · `RootCauseVerdictApplyResult` | `rootcause-verdict-tasks.json`, then `rootcause-verdicts.json` |
 
 ---
 

@@ -48,7 +48,7 @@ Subcommand families:
 
   | Subcommand | What it does |
   |---|---|
-  | `run` | Automated 0→3 sweep in dependency order (`run_pipeline.py`), validating between phase groups |
+  | `run` | Automated 0-to-3 sweep in dependency order (`run_pipeline.py`), validating between phase groups |
   | `doctor` | Cross-artifact consistency linter (`doctor.py`) |
   | `tools` | External-tool availability, grouped by phase (`tools_report.py`) |
   | `validate` | Artifact schema + cross-phase integrity (`validate.py`) |
@@ -204,7 +204,7 @@ reports make the environment legible:
 Artifacts are plain JSON under `audit-output/p{N}_{phase}/`, readable directly on
 disk, and also exposed by the MCP server as resources at `audit://<name>`
 (e.g. `audit://fingerprint.json`, `audit://static-analysis.json`). The
-`_ARTIFACT_MAP` in `mcp_server.py` maps each name → its phase directory and file.
+`_ARTIFACT_MAP` in `mcp_server.py` maps each name to its phase directory and file.
 
 - **`list_artifacts`** enumerates every known artifact with its phase,
   description, `audit://` URI, and whether it exists yet.
@@ -215,7 +215,7 @@ disk, and also exposed by the MCP server as resources at `audit://<name>`
 
 ---
 
-## Detectors & the CLI ↔ MCP parity guarantee
+## Detectors & the CLI/MCP parity guarantee
 
 The 67 source-level detectors are the `*_scan` producers that fold their
 findings into `p3_automated_triage/static-analysis.json`. `scan_all` runs 60 of
@@ -227,8 +227,8 @@ two guard tests:
 
 | Where | Table | Registers |
 |---|---|---|
-| `cli.py` | `_SCAN_SPECS` → `_register_scan_subcommands` | the `*-scan` CLI subcommands |
-| `mcp_server.py` | `_SCAN_TOOL_SPECS` → `_register_scan_tool` | the `*_scan` MCP tools |
+| `cli.py` | `_SCAN_SPECS` feeds `_register_scan_subcommands` | the `*-scan` CLI subcommands |
+| `mcp_server.py` | `_SCAN_TOOL_SPECS` feeds `_register_scan_tool` | the `*_scan` MCP tools |
 
 - **`tests/test_cli_mcp_scan_parity.py`** recomputes both sets from the live
   registries and fails if any `*-scan` subcommand lacks its `*_scan` MCP tool, or

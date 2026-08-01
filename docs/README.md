@@ -22,7 +22,7 @@ framework itself makes no LLM API calls.
 | [MCP reference](mcp-reference.md) | Every `mcp__audit-core__*` tool, grouped by its phase gate, with the gating/terse knobs |
 | [Artifacts](artifacts.md) | The typed JSON artifacts each phase writes under `audit-output/pN_*/`, field by field |
 | [Detectors](detectors.md) | The 67 source-level `*_scan` passes, grouped by bug family, with their emitted shapes and severities |
-| [Bug taxonomy](bug-taxonomy.md) | The bug *classes* audit-core covers, grouped into 21 families (anchored on DASP-10), each mapped to how it is caught across the pipeline: detector → review lane → dynamic/formal → economic |
+| [Bug taxonomy](bug-taxonomy.md) | The bug *classes* audit-core covers, grouped into 21 families (anchored on DASP-10), each mapped to how it is caught across the pipeline: detector, review lane, dynamic/formal, economic |
 | [External tools](external-tools.md) | The 30+ optional binaries the pipeline orchestrates, by phase, and the graceful-degradation contract |
 | [Severity model](severity-model.md) | The impact × likelihood calibration ladder, confidence model, and platform rubrics |
 | [Validation benchmark](validation-benchmark.md) | The 4-target contest validation, why calibration (not detection) is the recall bottleneck, and the regression fixtures |
@@ -41,7 +41,7 @@ framework itself makes no LLM API calls.
 ## Contributing & help
 
 - **[Contributing](contributing.md)**. Dev setup, the test/ruff gate, the graceful-degradation contract, and how to add a detector, external tool, MCP tool, ecosystem pack, or subagent.
-- **[Troubleshooting](troubleshooting.md)**. Problem → cause → fix for install/import, MCP connection, missing tools, empty artifacts, terse output, and packs, plus an FAQ.
+- **[Troubleshooting](troubleshooting.md)**. Problem, cause, fix for install/import, MCP connection, missing tools, empty artifacts, terse output, and packs, plus an FAQ.
 
 The exhaustive per-phase playbooks an agent follows are consolidated in
 [phases.md](phases.md). The Claude Code commands and subagents point there.
