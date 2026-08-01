@@ -1,8 +1,9 @@
 """Phase 2.10 — Scenario Harness Generator.
 
 Reads prior threat-modeling artifacts (assumption-liveness, oapp-integration,
-config-interactions, message-lifecycle, vm-semantic-diff) and generates
-concrete test harness scenarios that can be used in dynamic analysis.
+config-interactions, message-lifecycle, vm-semantic-diff, state-machine,
+attack trees + their ASP cut sets) and generates concrete test harness
+scenarios that can be used in dynamic analysis.
 """
 from __future__ import annotations
 
@@ -83,6 +84,12 @@ _OAPP_MARKERS = (
     "protocolConsequence", "oappConsequence", "recommendedHarness",
 )
 _CONFIG_MARKERS = ("failureMode", "affectedModules", "invariantTest", "hypothesis")
+# attack-scenarios.json (the ASP cut-set enumeration) is a *fourth* producer
+# under the shared "scenarios" key. Its rows carry none of the markers above,
+# so every cut set used to fall through to the liveness generator and become a
+# harness titled "Harness: unknown" with id "H-unknown" — the same id for all
+# of them, since AttackScenario has no `id` field. (#3292)
+_ATTACK_SCENARIO_MARKERS = ("treeId", "rootGoal", "leaves")
 
 
 def _has_any_key(sc: dict, keys: tuple[str, ...]) -> bool:
@@ -109,7 +116,9 @@ def _gen_from_liveness_scenarios(
             # oapp-integration-misuse and config-interaction reports also
             # serialise under "scenarios"; route those to their own
             # generators instead of mislabeling them here. (#1809)
-            if _has_any_key(sc, _OAPP_MARKERS) or _has_any_key(sc, _CONFIG_MARKERS):
+            if (_has_any_key(sc, _OAPP_MARKERS)
+                    or _has_any_key(sc, _CONFIG_MARKERS)
+                    or _has_any_key(sc, _ATTACK_SCENARIO_MARKERS)):
                 continue
             sid = sc.get("id", "unknown")
             title = sc.get("title", sid)
@@ -442,6 +451,182 @@ def _gen_from_state_machine(
                 framework=inp.framework,
             ))
             idx += 1
+    return harnesses
+
+
+# ── Attack trees → harnesses ─────────────────────────────────────────────
+# The attack tree is p2's statement of *what an attacker is trying to achieve*
+# and which conjunctions of preconditions get them there — the one artifact
+# that names an end-to-end objective rather than a local smell. Nothing
+# consumed it, so the whole decomposition stopped at the threat model and p5
+# never received a single goal-directed harness. (#3292)
+
+
+def _slug(value: str) -> str:
+    """Compact an attack-tree goal into an id fragment."""
+    keep = [c.lower() if c.isalnum() else "-" for c in value]
+    return "".join(keep).strip("-")[:40] or "goal"
+
+
+def _covered_tree_ids(artifacts: list[dict]) -> set[str]:
+    """Tree ids for which this run has ASP cut sets.
+
+    A cut set is a strictly better harness than a root→leaf path: it carries
+    the AND-conjunction that a path walk flattens away. So the tree generator
+    only covers the trees clingo did *not* reach — absent solver, or a tree
+    over ``attack_tree_asp``'s leaf cap (its ``truncated`` list).
+    """
+    covered: set[str] = set()
+    for art in artifacts:
+        rows = art.get("scenarios")
+        if not isinstance(rows, list):
+            continue
+        truncated = art.get("truncated")
+        skipped = {str(t) for t in truncated} if isinstance(truncated, list) else set()
+        for row in rows:
+            if not isinstance(row, dict) or not _has_any_key(row, _ATTACK_SCENARIO_MARKERS):
+                continue
+            tid = str(row.get("treeId") or "")
+            if tid and tid not in skipped:
+                covered.add(tid)
+    return covered
+
+
+@_register
+def _gen_from_attack_scenarios(
+    artifacts: list[dict],
+    inp: ScenarioHarnessInput,
+) -> list[HarnessScenario]:
+    """Generate one harness per minimal attack-scenario cut set (#3292).
+
+    Each cut set is a minimal conjunction of leaf preconditions that achieves
+    a root goal, so it maps onto a harness directly: establish every leaf but
+    the last, fire the last, assert the root goal is *not* reached.
+    """
+    harnesses: list[HarnessScenario] = []
+    idx = 0
+    for art in artifacts:
+        rows = art.get("scenarios")
+        if not isinstance(rows, list):
+            continue
+        for row in rows:
+            if not isinstance(row, dict) or not _has_any_key(row, _ATTACK_SCENARIO_MARKERS):
+                continue
+            leaves = [str(x) for x in row.get("leaves") or [] if str(x).strip()]
+            if not leaves:
+                continue
+            tree_id = str(row.get("treeId") or "tree")
+            root = str(row.get("rootGoal") or tree_id)
+            # `plausibility` is the weakest leaf's feasibility — the cut set's
+            # own difficulty rating — so it is the severity signal here.
+            severity = _norm_severity(row.get("plausibility")) or "medium"
+
+            setup = [f"Deploy {inp.protocol} contracts in test environment"
+                     if inp.protocol else "Deploy protocol contracts in test environment"]
+            if inp.framework:
+                setup.append(f"Initialize {inp.framework} test harness")
+            # Everything up to the last leaf is state the attacker must reach
+            # before the final move; the last leaf is the move itself.
+            setup.extend(f"Establish precondition: {leaf}" for leaf in leaves[:-1])
+
+            harnesses.append(HarnessScenario(
+                id=f"H-atk-{idx}",
+                title=f"Harness: attack path — {root} ({len(leaves)}-step)",
+                category="attack-path",
+                severity=severity,
+                setupSteps=setup,
+                actionSteps=[f"Execute: {leaves[-1]}"],
+                assertionSteps=[
+                    f"Assert the attacker goal is NOT achieved: {root}",
+                    "Assert the step above reverts, or leaves protocol"
+                    " accounting and authorization unchanged",
+                ],
+                preConditions=leaves,
+                sourcePhase="attack-tree-asp",
+                sourceArtifact=f"{tree_id}#{idx}",
+                framework=inp.framework,
+            ))
+            idx += 1
+    return harnesses
+
+
+def _unmitigated_paths(
+    node: dict,
+    trail: tuple[str, ...] = (),
+) -> list[tuple[tuple[str, ...], dict]]:
+    """Walk an ``AttackTreeNode`` to every unmitigated leaf, carrying its path."""
+    if not isinstance(node, dict):
+        return []
+    goal = str(node.get("goal") or "")
+    # A leaf the trust-boundary pass already matched to a defense is not a
+    # harness — asserting a mitigation you can point at is p4's job, not p5's.
+    if node.get("mitigated"):
+        return []
+    here = trail + (goal,) if goal else trail
+    children = node.get("children")
+    if not isinstance(children, list) or not children:
+        return [(here, node)] if goal else []
+    paths: list[tuple[tuple[str, ...], dict]] = []
+    for child in children:
+        paths.extend(_unmitigated_paths(child, here))
+    return paths
+
+
+@_register
+def _gen_from_attack_trees(
+    artifacts: list[dict],
+    inp: ScenarioHarnessInput,
+) -> list[HarnessScenario]:
+    """Generate harnesses from attack trees the cut-set solver did not cover.
+
+    The fallback for a run without clingo (``attack_tree_asp`` no-ops) or for a
+    tree it declared ``truncated`` — one harness per unmitigated root→leaf
+    path, which loses the AND/OR structure but still hands p5 a goal.
+    """
+    covered = _covered_tree_ids(artifacts)
+    harnesses: list[HarnessScenario] = []
+    idx = 0
+    for art in artifacts:
+        trees = art.get("attackTrees")
+        if not isinstance(trees, list):
+            continue
+        for tree in trees:
+            if not isinstance(tree, dict):
+                continue
+            tree_id = str(tree.get("id") or "tree")
+            if tree_id in covered:
+                continue
+            root_node = tree.get("root")
+            if not isinstance(root_node, dict):
+                continue
+            root_goal = str(root_node.get("goal") or tree_id)
+            for path, leaf in _unmitigated_paths(root_node):
+                goal = str(leaf.get("goal") or "")
+                severity = _norm_severity(leaf.get("feasibility")) or "medium"
+                setup = [f"Deploy {inp.protocol} contracts in test environment"
+                         if inp.protocol
+                         else "Deploy protocol contracts in test environment"]
+                # path[0] is the root goal, path[-1] is this leaf; the middle
+                # is the sub-goal chain the attacker works through.
+                setup.extend(f"Reach sub-goal: {step}" for step in path[1:-1])
+                desc = str(leaf.get("description") or "")
+                harnesses.append(HarnessScenario(
+                    id=f"H-tree-{_slug(tree_id)}-{idx}",
+                    title=f"Harness: {root_goal} — {goal[:60]}",
+                    category="attack-path",
+                    severity=severity,
+                    setupSteps=setup,
+                    actionSteps=[f"Attempt: {goal}"] + ([desc] if desc else []),
+                    assertionSteps=[
+                        f"Assert the attacker goal is NOT achieved: {root_goal}",
+                        f"Assert the protocol prevents or detects: {goal}",
+                    ],
+                    preConditions=list(path[1:-1]),
+                    sourcePhase="attack-tree",
+                    sourceArtifact=f"{tree_id}/{_slug(goal)}",
+                    framework=inp.framework,
+                ))
+                idx += 1
     return harnesses
 
 

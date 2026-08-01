@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from audit_core.artifact_io import atomic_write_text
 from audit_core.models import (
     ReportWriteupApplyResult,
     ReportWriteupTask,
@@ -124,7 +125,7 @@ def prepare_report_writeup_tasks(
     if output_dir is not None:
         out = output_dir / "report-writeup-tasks.json"
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
+        atomic_write_text(out, json.dumps(result.to_dict(), indent=2) + "\n")
     return result.to_dict()
 
 
@@ -237,10 +238,12 @@ def apply_report_writeups(
             relativized = relativize_paths(report, roots)
             if isinstance(relativized, dict):
                 report = relativized
-        (output_dir / "report.json").write_text(
+        atomic_write_text(
+            output_dir / "report.json",
             json.dumps(report, indent=2) + "\n"
         )
-        (output_dir / "report-writeups-applied.json").write_text(
+        atomic_write_text(
+            output_dir / "report-writeups-applied.json",
             json.dumps({**result.to_dict(), "proposals": props}, indent=2) + "\n"
         )
     return {"report": report, "apply": result.to_dict()}

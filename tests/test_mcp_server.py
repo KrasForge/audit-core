@@ -89,6 +89,7 @@ def test_write_and_return(tmp_path: Path) -> None:
 def test_all_tools_registered() -> None:
     tools = list(mcp._tool_manager._tools.keys())
     expected = [
+        "bugbench",
         "validate", "export_sarif", "review_diff", "load_config", "run_pipeline",
         "engagement_source",
         "scope_recon", "provenance_check", "target_profile",
@@ -126,9 +127,12 @@ def test_all_tools_registered() -> None:
         "assumption_liveness_analysis",
         "scenario_harness_generator",
         "standard_static_analyzers", "custom_pattern_matching",
-        "bytecode_evm_analysis", "viz_arch_extraction",
+        "bytecode_evm_analysis", "mythril_analysis", "viz_arch_extraction",
         "rounding_scan", "reentrancy",
         "oracle_scan", "arithmetic_scan", "interval_scan", "access_scan", "proxy_scan",
+        # Registered in #3301 — sound-analysis passes that had no CLI subcommand
+        # and no MCP tool, so they were unreachable rather than opt-in.
+        "conservation_scan", "effect_scan",
         "dos_scan", "mev_scan", "slippage_scan", "lowlevel_scan", "randomness_scan",
         "vrf_scan", "vault_scan",
         "governance_scan", "bridge_scan", "gas_scan", "validation_scan", "nft_scan",
@@ -160,6 +164,8 @@ def test_all_tools_registered() -> None:
         "promote_to_exploit_candidate", "add_untested_invariant",
         "test_prep", "test_workspace", "derive_invariants", "invariant_discharge",
         "gen_invariants",
+        "differential_harness",
+        "metamorphic",
         "two_instance_harness",
         "halmos_check",
         "certora_prep",
@@ -173,6 +179,8 @@ def test_all_tools_registered() -> None:
         "async_composition",
         "lifecycle_review",
         "business_logic_review",
+        "lane_briefing",
+        "lane_convergence",
         "test_results",
         "exploit_prep", "exploit_validation", "validated_findings",
         "economic_modeling", "exploit_chains", "optimal_exploit_chains",
@@ -204,6 +212,9 @@ def test_all_tools_registered() -> None:
         "tools_report",
         # phase-gating control tools (audit_core.mcp_phases)
         "list_tool_groups", "set_phase", "set_verbosity",
+        # phase-order gate (audit_core.phase_closure) — core, so a blocked
+        # phase can always be diagnosed and closed out from inside it.
+        "phase_status", "phase_waive",
     ]
     for name in expected:
         assert name in tools, f"missing tool: {name}"
@@ -648,6 +659,13 @@ def test_severity_calibration_tool(tmp_path: Path) -> None:
 
 
 def test_severity_triage_tool(tmp_path: Path) -> None:
+    """Phase 7C refuses an unfinished upstream rather than returning an empty table.
+
+    This asserted ``"findings" in data`` against a bare tmp_path, i.e. it pinned
+    the behaviour where severity triage ran on a phase 6 that never happened and
+    reported a clean, empty severity table. It is now a refusal naming each
+    missing artifact and the command that produces it. (#3301)
+    """
     loop = asyncio.new_event_loop()
     result = loop.run_until_complete(
         mcp.call_tool("severity_triage", {
@@ -657,7 +675,9 @@ def test_severity_triage_tool(tmp_path: Path) -> None:
     loop.close()
     data = json.loads(result[0].text)
     assert isinstance(data, dict)
-    assert "findings" in data
+    assert data["error"] == "unmet preconditions for severity_triage"
+    assert "p6_exploit_development/validated-findings.json" in data["missingUpstream"]
+    assert "findings" not in data
 
 
 def test_report_prep_tool(tmp_path: Path) -> None:

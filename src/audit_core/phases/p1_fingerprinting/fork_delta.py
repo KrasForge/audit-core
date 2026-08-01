@@ -1090,19 +1090,81 @@ def _base_path(match: ForkMatch) -> str:
 
 _SKIP_DIRS = {"lib", "node_modules", "out", ".git", "test", "tests", "mocks"}
 
+#: Never descend into these while *searching for* a nested source root. They are
+#: either build output or the pipeline's own artefacts, and several of them
+#: (``node_modules``, ``lib``) contain thousands of dependency ``contracts/``
+#: dirs that would swamp the corpus if one were mistaken for the target's.
+_ROOT_SEARCH_SKIP = _SKIP_DIRS | {
+    "audit-output", "artifacts", "cache", "coverage", "broadcast", "build",
+    "typechain", "typechain-types", "forge-out", "scribble", "forge-doc",
+}
 
-def gather_sources(repo: Path) -> list[tuple[str, str]]:
-    """Read the in-scope Solidity sources of a repo as ``(relpath, text)``.
+#: How deep to look for a nested ``src``/``contracts`` when the repo root has
+#: neither. Three levels covers the shapes seen in practice — a container of
+#: sibling projects (``<repo>/<project>/contracts``), a yarn/pnpm workspace
+#: (``<repo>/packages/<pkg>/contracts``), and one level of nesting beyond that.
+_MAX_ROOT_SEARCH_DEPTH = 3
 
-    Scans ``src/`` and ``contracts/`` and skips vendored libraries and test
-    directories, so the analysis matches the audited code rather than the
-    upstream libraries it depends on.
+
+def _nested_source_roots(
+    repo: Path, max_depth: int = _MAX_ROOT_SEARCH_DEPTH,
+) -> list[Path]:
+    """``src``/``contracts`` dirs below *repo*, for a root that has neither.
+
+    Depth-limited and pruned by :data:`_ROOT_SEARCH_SKIP`; a directory that
+    *is* a source root is not descended into, so a project's own
+    ``contracts/lib`` cannot register as a second root.
     """
-    out: list[tuple[str, str]] = []
-    for d in ("src", "contracts"):
-        base = repo / d
-        if not base.is_dir():
-            continue
+    roots: list[Path] = []
+
+    def walk(directory: Path, depth: int) -> None:
+        if depth > max_depth:
+            return
+        try:
+            entries = sorted(p for p in directory.iterdir() if p.is_dir())
+        except OSError:
+            return
+        for p in entries:
+            if p.name.startswith(".") or p.name in _ROOT_SEARCH_SKIP:
+                continue
+            if p.name in ("src", "contracts"):
+                roots.append(p)
+                continue
+            walk(p, depth + 1)
+
+    walk(repo, 1)
+    return roots
+
+
+def source_roots(repo: Path) -> list[Path]:
+    """The directories :func:`gather_sources` enumerates Solidity from.
+
+    ``<repo>/src`` and ``<repo>/contracts`` when either exists — the shape of a
+    single-project repo, and the only shape this ever handled. A **container**
+    root has neither: sibling projects (``code/<project>/contracts``) or a
+    workspace (``packages/<pkg>/contracts``). That returned an empty corpus, so
+    all ~71 p3 detectors reported ``status: "ok"`` with zero findings — a
+    vacuous pass indistinguishable from clean code. On one engagement that hid
+    255 findings across two sibling Hardhat projects. The fallback fires only
+    when the fast path finds nothing, so it can add coverage but never change
+    an existing single-project result. (#3341)
+    """
+    direct = [repo / d for d in ("src", "contracts") if (repo / d).is_dir()]
+    return direct or _nested_source_roots(repo)
+
+
+def iter_source_paths(repo: Path, scope: dict | None = None) -> list[Path]:
+    """Relative paths of the in-scope Solidity under *repo*, deterministically ordered.
+
+    Split out of :func:`gather_sources` so a caller can size the corpus without
+    reading every file — which is what lets a producer record ``analysedTargets``
+    and refuse to render a zero-source run as clean. (#3341)
+    """
+    repo = Path(repo)
+    in_scope = _scope_in_scope_entries(repo, scope)
+    seen: set[Path] = set()
+    out: list[Path] = []
+    for base in source_roots(repo):
         for p in sorted(base.rglob("*.sol")):
             # Only consider path components INSIDE the repo — testing the full
             # absolute ``p.parts`` let a parent dir named lib/out/test/mocks (e.g.
@@ -1118,12 +1180,73 @@ def gather_sources(repo: Path) -> list[tuple[str, str]]:
                 rel = p.relative_to(repo)
             except ValueError:
                 rel = p
-            if _SKIP_DIRS & set(rel.parts):
+            rel_posix = rel.as_posix()
+            explicit = any(rel_posix.startswith(s) for s in in_scope)
+            if not explicit and _SKIP_DIRS & set(rel.parts):
                 continue
-            try:
-                out.append((str(rel), p.read_text(errors="replace")))
-            except OSError:
-                continue
+            if rel not in seen:
+                seen.add(rel)
+                out.append(rel)
+    # A path the auditor named in scope is in scope wherever it lives. The
+    # #3301 override could only ever rescue a file this loop already visited,
+    # so an inScope entry outside src/contracts stayed invisible — scope.json
+    # said one thing and every detector silently scanned another. (#3341)
+    for entry in in_scope:
+        candidate = repo / entry
+        rel = Path(entry)
+        if candidate.is_file() and candidate.suffix == ".sol" and rel not in seen:
+            seen.add(rel)
+            out.append(rel)
+    return out
+
+
+def _scope_in_scope_entries(repo: Path, scope: dict | None) -> list[str]:
+    """``scope.inScope`` for *repo*, auto-loaded from p0 output when not passed.
+
+    ``gather_sources`` is the shared source enumerator behind ~185 call sites
+    across p1/p2/p3 — every ``*_scan`` detector reaches the corpus through it —
+    and it takes no scope argument, so it could only ever apply the
+    ``_SKIP_DIRS`` heuristic. Auto-discovering the engagement scope here is what
+    makes the docstring's "in-scope Solidity sources" true. (#3301)
+    """
+    if scope is None:
+        candidate = Path(repo) / "audit-output" / "p0_scoping" / "scope.json"
+        try:
+            scope = json.loads(candidate.read_text())
+        except (OSError, ValueError):
+            return []
+    if not isinstance(scope, dict):
+        return []
+    return [s for s in (scope.get("inScope") or []) if isinstance(s, str)]
+
+
+def gather_sources(
+    repo: Path, scope: dict | None = None,
+) -> list[tuple[str, str]]:
+    """Read the in-scope Solidity sources of a repo as ``(relpath, text)``.
+
+    Scans ``src/`` and ``contracts/`` and skips vendored libraries and test
+    directories, so the analysis matches the audited code rather than the
+    upstream libraries it depends on.
+
+    A path named outright in ``scope.inScope`` overrides ``_SKIP_DIRS``: real
+    protocol source does live under a directory literally called ``lib`` —
+    Tracer's ``contracts/lib/Lib*.sol`` math libraries carry most of that
+    codebase's value logic — and the heuristic used to win unconditionally, so
+    every p3 detector silently scanned zero of those files while scope.json
+    listed them as in scope and no artifact recorded the contradiction. (#3301)
+
+    When the root is a *container* of nested projects it falls back to
+    :func:`source_roots`' search, keeping every path relative to *repo* so the
+    sub-project prefix survives into the artefacts. (#3341)
+    """
+    repo = Path(repo)
+    out: list[tuple[str, str]] = []
+    for rel in iter_source_paths(repo, scope):
+        try:
+            out.append((str(rel), (repo / rel).read_text(errors="replace")))
+        except OSError:
+            continue
     return out
 
 

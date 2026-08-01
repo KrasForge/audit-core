@@ -125,6 +125,52 @@ class TestReportStructure:
         brief = md.split("### Brief/Intro")[1].split("### Details")[0]
         assert "First para." in brief and "Second para." not in brief
 
+    def test_details_does_not_restate_the_brief_paragraph(self):
+        """Making the sections merely differ was not enough. (#3342)
+
+        `_brief_intro` lifts paragraph one verbatim and Details re-rendered the
+        whole description, so a report opened with the same paragraph twice, back
+        to back. On one engagement that hit all nine High/Medium findings.
+        """
+        md = immunefi_report(_bad(
+            description="First para.\n\nSecond para.\n\nThird para."))
+        brief = md.split("### Brief/Intro")[1].split("### Details")[0]
+        details = md.split("### Details")[1].split("## Impact")[0]
+
+        assert "First para." in brief
+        assert "First para." not in details, (
+            "Details restates the Brief/Intro paragraph verbatim")
+        # ...and nothing is lost: the remaining paragraphs are still there.
+        assert "Second para." in details and "Third para." in details
+        # Each paragraph appears exactly once across the two sections.
+        section = brief + details
+        for para in ("First para.", "Second para.", "Third para."):
+            assert section.count(para) == 1, f"{para!r} rendered more than once"
+
+    def test_single_paragraph_details_stays_self_contained(self):
+        """The single-paragraph case is deliberately NOT de-duplicated.
+
+        There the Brief is one lead *sentence*; dropping it would start Details
+        mid-thought to save a sentence. Self-containment is worth more. (#3342)
+        """
+        desc = ("The fee weights are unconstrained. Nothing checks they sum to "
+                "100. The reconciliation is commented out.")
+        md = immunefi_report(_bad(description=desc))
+        details = md.split("### Details")[1].split("## Impact")[0]
+        assert desc in details
+
+    def test_root_cause_narrative_is_also_de_duplicated(self):
+        """The narrative reaches Details via rootCause just as often. (#3342)"""
+        md = immunefi_report(_bad(
+            description="", rootCause="Lead para.\n\nSupporting para."))
+        brief = md.split("### Brief/Intro")[1].split("### Details")[0]
+        details = md.split("### Details")[1].split("## Impact")[0]
+        assert "Lead para." in brief
+        assert "Lead para." not in details
+        assert "Supporting para." in details
+        # rootCause IS the details here, so it must not be appended a third time.
+        assert "**Root cause**" not in md
+
     def test_report_warns_about_mainnet_testing(self):
         """The guide makes testing on mainnet/public testnet a permanent ban."""
         assert "mainnet fork" in immunefi_report(GOOD)
@@ -470,3 +516,65 @@ def test_all_blank_prose_reports_the_missing_authoring_step():
     assert ok is False
     assert len(blockers) == 1
     assert "apply_report_writeups" in blockers[0]
+
+
+# ── #3290: domain vocabulary must not read as a privilege gate ──────────────
+# On an NFT-rental target, prose like "the card owner's deposit" and "only for the
+# current owner" tripped the bare `\bowner\b` pattern, so 6 of 9 genuinely
+# permissionless findings rendered `| Required privilege | owner / admin |` and
+# bug_reports filed them as needs-argument advising "do not submit" — in documents
+# whose own impact paragraph said "permissionless".
+
+from audit_core.phases.p8_reporting.immunefi_reports import (  # noqa: E402
+    _required_privilege,
+)
+
+
+class TestPrivilegeInferenceIgnoresDomainVocabulary:
+    def test_explicit_permissionless_claim_outranks_a_role_noun(self):
+        got = _required_privilege({
+            "impact": "A permissionless, permanent per-card bidding DoS.",
+            "description": "newRental constrains the price only for the CURRENT OWNER.",
+        })
+        assert got.startswith("none — permissionless"), got
+
+    def test_possessive_role_noun_is_not_a_gate(self):
+        """'any card owner's deposit' says who owns the value, not who may call."""
+        got = _required_privilege({
+            "attackScenario": "attacker deposits then calls newRental",
+            "impact": "Anyone confiscates any card owner's entire deposit.",
+        })
+        assert "owner / admin" not in got, got
+
+    def test_benefactive_leadin_is_not_a_gate(self):
+        got = _required_privilege({
+            "description": "The premium is credited only for the current owner.",
+        })
+        assert "owner / admin" not in got, got
+
+    def test_explicit_field_still_authoritative(self):
+        assert _required_privilege(
+            {"requiredPrivilege": "none — permissionless",
+             "description": "onlyOwner gates this"},
+        ) == "none — permissionless"
+
+
+class TestPrivilegeInferenceStillCatchesRealRoles:
+    """The carve-out must not cost genuine trusted-role detection."""
+
+    def test_code_identifier_is_unconditional(self):
+        assert "owner / admin" in _required_privilege(
+            {"description": "Only the owner can call this; onlyOwner gates it."})
+
+    def test_bare_noun_as_actor_is_a_gate(self):
+        assert "minter" in _required_privilege(
+            {"attackScenario": "a minter calls sendTransfer to drain the treasury"})
+
+    def test_compromised_key_wording_is_a_gate(self):
+        assert "owner / admin" in _required_privilege(
+            {"description": "A compromised admin key escapes its bound."})
+
+    def test_negated_permissionless_does_not_claim_permissionless(self):
+        got = _required_privilege(
+            {"impact": "These functions are NOT permissionless on this deployment."})
+        assert "permissionless" not in got or got == "not recorded", got

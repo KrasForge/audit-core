@@ -31,12 +31,28 @@ from ._solparse import line_of as _line_of
 from ._solparse import strip_noncode
 
 # A state variable whose name marks it as holding *recoverable, credited* value.
-# Deliberately narrow — a bare "balance" is too broad (balances are almost always
-# transferable) — so an accrual / ownership qualifier is required.
+# Deliberately narrow on the generic words — a bare ``balance`` is too broad
+# (balances are almost always transferable) — so a generic root only counts when
+# it carries an accrual / aggregation / ownership qualifier.
+#
+# The narrow list alone gave a **false clean** on a protocol that is entirely
+# value flow: Reality Cards' custody variables are ``marketPot``,
+# ``totalMarketPots`` and ``marketBalance``, none of which matched, so the pass
+# reported "0 value node(s)" with no ``skippedReason`` and the negative-space
+# class went unchecked. ``pot`` / ``pool`` / ``escrowed stake`` are as much a
+# credited sink as ``reward``, and a *qualified* ``balance`` (``marketBalance``,
+# ``totalBalance``, ``pendingBalance``) is a protocol-held aggregate rather than
+# a per-holder transferable balance. (#3290)
 _VALUE_NAME_RE = re.compile(
+    # unambiguous value roots — a match anywhere in the name is enough
     r"reward|fee|accru|owed|pending|unclaimed|escrow|payout|refund|earned"
     r"|redeemable|withdrawable|claimable|dividend|revenue|proceeds|deposits?\b"
-    r"|reserve",
+    r"|reserve|\bpot\b|pots?\b|premium|bounty|tribute|surplus|donation"
+    # generic roots that only count when qualified as an aggregate/protocol-held
+    # amount, so a plain per-holder ``balance``/``funds`` stays out
+    r"|(?:total|market|protocol|pending|locked|unallocated|undistributed|residual"
+    r"|accrued|escrowed|stuck|orphan\w*|leftover)"
+    r"[_A-Z]?\w*?(?:balance|funds?|amount|value|stake|collateral|principal|credit)",
     re.IGNORECASE,
 )
 
@@ -49,21 +65,41 @@ _ACCUMULATOR_RE = re.compile(
     re.IGNORECASE,
 )
 
-# A ``mapping( ... => uintN )[)…] [visibility] NAME ;`` declaration — mappings are
-# always state variables, so no local-vs-state disambiguation is needed. The
-# value type must be a uint (it holds value). Nested mappings are allowed (the
-# inner ``=> uint`` matches; trailing ``)`` are consumed before the name).
+# ``\brate\b`` above cannot see a camelCase hump: in ``rewardRate`` the ``R`` is
+# preceded by a word character, so the accumulator exclusion never fired and the
+# rate was treated as a drainable balance purely because ``reward`` matched the
+# value-name list. Case-sensitive by necessity — the hump *is* the signal — so it
+# is a separate pattern rather than another branch of the ignore-case one. (#3290)
+_ACCUMULATOR_CAMEL_RE = re.compile(r"[a-z0-9](?:Rate|Index|PerShare|PerToken|PerSec)\b")
+
+
+def _is_accumulator(name: str) -> bool:
+    """True when *name* is a monotonic rate/index accumulator, not a balance."""
+    return bool(_ACCUMULATOR_RE.search(name) or _ACCUMULATOR_CAMEL_RE.search(name))
+
+# Modifiers that may sit between the type/visibility and the variable name, in
+# any order and any combination: ``uint256 public override totalDeposits;``,
+# ``uint256 internal immutable cap;``, ``mapping(...) public override marketPot;``.
+# Omitting ``override`` made both declaration regexes miss every state variable
+# on a contract that implements an interface — which is most of them, and was
+# half of the Reality Cards false clean. (#3290)
+_DECL_MODIFIERS = r"(?:(?:override|immutable|constant|transient)\s+)*"
+_VISIBILITY = r"(?:public|private|internal|external)"
+
+# A ``mapping( ... => uintN )[)…] [visibility] [modifiers] NAME ;`` declaration —
+# mappings are always state variables, so no local-vs-state disambiguation is
+# needed. The value type must be a uint (it holds value). Nested mappings are
+# allowed (the inner ``=> uint`` matches; trailing ``)`` are consumed first).
 _MAPPING_DECL_RE = re.compile(
     r"\bmapping\s*\([^;{}]*?=>\s*uint\d*\s*\)[\s)]*"
-    r"(?:public|private|internal|external)?\s*(\w+)\s*;",
+    rf"(?:{_VISIBILITY}\s+)?{_DECL_MODIFIERS}(\w+)\s*;",
 )
 
-# A scalar ``uintN <visibility> NAME ;`` state variable. The explicit visibility
-# keyword is what distinguishes a state variable from a local (locals never carry
-# one), keeping the pass off in-function temporaries.
+# A scalar ``uintN <visibility> [modifiers] NAME ;`` state variable. The explicit
+# visibility keyword is what distinguishes a state variable from a local (locals
+# never carry one), keeping the pass off in-function temporaries.
 _SCALAR_DECL_RE = re.compile(
-    r"\buint\d*\s+(?:public|private|internal)\s+(?:immutable\s+|constant\s+)?"
-    r"(\w+)\s*(?:=[^;]*)?;",
+    rf"\buint\d*\s+{_VISIBILITY}\s+{_DECL_MODIFIERS}(\w+)\s*(?:=[^;]*)?;",
 )
 
 # Tokens that mean value is leaving via this variable — its presence in a
@@ -232,8 +268,20 @@ def _decl_line(text: str, contract: _Contract, name: str) -> int:
     return _line_of(text, contract.start)
 
 
-def _candidate_names(text: str) -> list[str]:
-    """Value-holding state-variable names worth checking for a missing drain."""
+def value_holding_names(text: str) -> list[str]:
+    """Every value-holding state variable, selected by **type** alone.
+
+    The whole value surface — including a plain per-holder ledger like
+    ``mapping(address => mapping(address => uint256)) routerBalances`` — with no
+    name heuristic applied. This is the *survey* set: what a value-flow map must
+    cover to describe how much of the contract it examined.
+
+    Distinct from :func:`_candidate_names`, which narrows this by name for the
+    sink-with-no-drain template. Conflating the two made ``nodesAnalyzed`` count
+    the narrow set, so a contract whose entire value surface is a per-holder
+    ledger reported "0 value node(s)" — a vacuous map that read as a clean
+    survey. (#3306)
+    """
     names: list[str] = []
     seen: set[str] = set()
     for rx in (_MAPPING_DECL_RE, _SCALAR_DECL_RE):
@@ -241,13 +289,22 @@ def _candidate_names(text: str) -> list[str]:
             name = m.group(1)
             if name in seen:
                 continue
-            if _ACCUMULATOR_RE.search(name):
+            if _is_accumulator(name):
                 continue  # rate/index accumulator, not a balance
-            if not _VALUE_NAME_RE.search(name):
-                continue
             seen.add(name)
             names.append(name)
     return names
+
+
+def _candidate_names(text: str) -> list[str]:
+    """Value-holding state-variable names worth checking for a missing drain.
+
+    A strict subset of :func:`value_holding_names`: the name filter keeps a
+    plain per-holder ``balance``/``funds`` out, because such a ledger normally
+    *does* have a withdraw path and flagging it would be noise. Deliberate for
+    this template — see ``_VALUE_NAME_RE``.
+    """
+    return [n for n in value_holding_names(text) if _VALUE_NAME_RE.search(n)]
 
 
 # The credited-but-no-drain decision is delegated to the shared negative-space

@@ -203,7 +203,7 @@ Where value enters, rests, and leaves; token surface and MEV exposure.
 | `mevExposure` | `MevExposure` | MEV surface |
 | `roundingStrategy` | `RoundingStrategy` | Rounding direction |
 | `oracleRisks` | `OracleRisks` | Price dependencies |
-| `tokenCompatibilityMatrix` | `list[TokenCompatibilityEntry]` | Weird-token tolerance |
+| `tokenCompatibilityMatrix` | `list[TokenCompatibilityEntry]` | Weird-token tolerance. Each check carries a four-state `status` (`safe` / `unsafe` / `notApplicable` / `unknown`) alongside the legacy `safe` bool, so a dimension nobody could decide is distinguishable from one that is genuinely handled (#3302) |
 
 *(+5 more; see `models.py`)*
 
@@ -622,7 +622,7 @@ Foundry-style PoC scaffolds with `// TODO` fill-ins + economics templates.
 
 | Field | Type | Notes |
 |---|---|---|
-| `candidates` | `list[ExploitCandidate]` | Scaffolded PoCs |
+| `candidates` | `list[ExploitCandidate]` | Scaffolded PoCs. Carries `convergence` / `foundByLanes` / `needsRefutation` from the p4 lane-convergence pass, which orders promotion (#3299) |
 | `privilegePreScreen` | `PrivilegePreScreen` | Trusted-admin pre-filter |
 | `coverageLimitations` | `list[str]` | What was not attempted |
 

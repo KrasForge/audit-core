@@ -40,6 +40,12 @@ from ._solparse import strip_noncode
 # Canonical taxonomy bug-class ID (reserved in bug-class-taxonomy.md).
 BUG_CLASS = "process-defect"
 
+# Provenance for the engagement-level rows, which have no source line. Pointing a
+# finding at the artefact that evidences it keeps every row schema-valid (non-empty
+# ``file``, ``line >= 1``) and answers "where did this claim come from?". (#3290)
+_INTAKE_PROVENANCE = "audit-output/p0_scoping/intake.json"
+_BLR_PROVENANCE = "audit-output/p4_manual_review/business-logic-review.json"
+
 
 def _finding(
     row: str,
@@ -54,6 +60,14 @@ def _finding(
     The ``detector`` carries the canonical bug-class ID plus the row it evidences
     (``process-defect-36.1``); the ``[process-defect]`` description tag mirrors the
     other source-level scans so downstream triage groups the class.
+
+    Rows 36.1–36.4 are *engagement-level* facts ("no spec was provided") with no
+    source line, and they used to ship ``file=""``/``line=0``. That failed the
+    artefact schema — ``audit-core validate`` reported 22 errors and 199 warnings,
+    all of them these rows — and told an auditor nothing about where the claim came
+    from. They now point at the **artefact that evidences them** (the p0 intake
+    gate, the 4.15 business-logic review), which both satisfies the schema and is
+    the location a reader actually wants. (#3290)
     """
     return StaticAnalysisFinding(
         detector=f"{BUG_CLASS}-{row}",
@@ -102,7 +116,10 @@ def readiness_findings(readiness: object) -> list[StaticAnalysisFinding]:
         row = _READINESS_ROWS.get(name)
         if row is None or item.get("passed"):
             continue
-        out.append(_finding(row[0], row[1]))
+        out.append(_finding(
+            row[0], row[1],
+            file=_INTAKE_PROVENANCE, line=1,
+        ))
     return out
 
 
@@ -149,7 +166,10 @@ def conformance_findings(
             if spec else
             "documentation and implementation diverge — resolve the spec-vs-code gap"
         )
-        out.append(_finding("36.4", detail, severity="low"))
+        out.append(_finding(
+            "36.4", detail, severity="low",
+            file=_BLR_PROVENANCE, line=1,
+        ))
     return out
 
 

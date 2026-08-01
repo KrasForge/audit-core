@@ -8,8 +8,8 @@ The surface is large by design, so **do not enumerate it. Pick by phase.**
 
 | Surface | Handle | Size | Driven by |
 |---|---|---|---|
-| CLI | `audit-core <subcommand>` | **220 core subcommands** (373 with the 11 packs; 500 counting dash-aliases + packs) | humans, CI, `subprocess` |
-| MCP | `mcp__audit-core__<tool>` | **221 tools** | an LLM agent (Claude Code) |
+| CLI | `audit-core <subcommand>` | **230 core subcommands** (383 with the 11 packs; 500 counting dash-aliases + packs) | humans, CI, `subprocess` |
+| MCP | `mcp__audit-core__<tool>` | **231 tools** | an LLM agent (Claude Code) |
 
 The two headline counts, `220 CLI subcommands` and `221 MCP tools`, are not
 hand-maintained. `tests/test_readme_counts.py` recomputes them by introspecting
@@ -119,10 +119,10 @@ The selector is comma/space-separated and accepts a phase (`p0`..`p10`), a
 sub-group (`p3-scan:erc`, or `p3-scan` for all four), `core`, or `all` to ungate:
 
 ```text
-set_phase("p3")           → p3 orchestration + core  (the 67 scanners hide)
+set_phase("p3")           → p3 orchestration + core  (the 69 scanners hide)
 set_phase("p3-scan:erc")  → just the ERC-family scanners + core
 set_phase("p1,p2")        → two phases at once
-set_phase("all")          → restore the full 221-tool surface
+set_phase("all")          → restore the full 231-tool surface
 ```
 
 Semantics:

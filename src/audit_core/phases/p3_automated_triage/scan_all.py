@@ -20,6 +20,8 @@ from audit_core.models import (
     StaticAnalysisRun,
 )
 
+from ._sa_merge import merge_runs
+
 _logger = logging.getLogger(__name__)
 
 _BASE = "audit_core.phases.p3_automated_triage."
@@ -169,13 +171,23 @@ def scan_repo(repo: Path) -> list[tuple[str, list[StaticAnalysisFinding]]]:
 def fold_into_static_analysis(
     existing: dict | None,
     results: list[tuple[str, list[StaticAnalysisFinding]]],
+    repo: Path | None = None,
 ) -> dict:
-    """Append one run per pass to a static-analysis artefact dict."""
+    """Fold one run per pass into a static-analysis artefact dict.
+
+    Rows are keyed by ``tool`` and *replaced*, not appended: the previous
+    append-only behaviour stacked a duplicate row on every re-run, so recovering
+    from an overwrite by re-running the aggregate inflated the array (74 → 85 → 90)
+    and double-counted those detectors' findings downstream. (#3290)
+    """
+    from ._sa_merge import annotate_source_coverage
+
     data = dict(existing) if existing else StaticAnalysis().to_dict()
-    runs = list(data.get("runs") or [])
-    for tool, findings in results:
-        runs.append(asdict(StaticAnalysisRun(
+    incoming = [
+        asdict(StaticAnalysisRun(
             tool=tool, command=f"audit-core {tool}",
-            pathFilters=[], findings=findings)))
-    data["runs"] = runs
+            pathFilters=[], findings=findings))
+        for tool, findings in results
+    ]
+    data["runs"] = merge_runs(data.get("runs"), annotate_source_coverage(incoming, repo))
     return data

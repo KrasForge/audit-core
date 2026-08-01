@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from audit_core.artifact_io import atomic_write_text
 from audit_core.models import (
     RootCauseVerdictApplyResult,
     RootCauseVerdictTask,
@@ -124,7 +125,7 @@ def prepare_rootcause_verdict_tasks(
     if output_dir is not None:
         out = output_dir / "rootcause-verdict-tasks.json"
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
+        atomic_write_text(out, json.dumps(result.to_dict(), indent=2) + "\n")
     return result.to_dict()
 
 
@@ -263,11 +264,12 @@ def apply_rootcause_verdicts(
         notes=notes,
     ).to_dict()
     output_dir.mkdir(parents=True, exist_ok=True)
-    overlay_path.write_text(json.dumps(overlay, indent=2) + "\n")
+    atomic_write_text(overlay_path, json.dumps(overlay, indent=2) + "\n")
     # Audit trail: persist this run's raw input proposals alongside the applied
     # result, matching the sibling apply passes (author/findings/severity/report)
     # so a rejected/invalid verdict's original content stays recoverable.
-    (output_dir / "rootcause-verdicts-applied.json").write_text(
+    atomic_write_text(
+        output_dir / "rootcause-verdicts-applied.json",
         json.dumps({**overlay, "proposals": props}, indent=2) + "\n"
     )
     return overlay

@@ -1,6 +1,6 @@
 # MCP tool reference
 
-The exhaustive catalog of the **221 `mcp__audit-core__*` tools** the audit-core
+The exhaustive catalog of the **231 `mcp__audit-core__*` tools** the audit-core
 MCP server registers, grouped by their phase gate. This is the companion to the
 [tool surface](tool-surface.md) overview. That doc explains the model (two
 front-ends, gating, terse returns, the skeleton); this one names every tool.
@@ -45,7 +45,7 @@ utilities, and (because Phase 3 alone owns 67 source-level scanners) four
 | `set_phase("p3")` | Narrow the live registry to Phase 3 orchestration + `core` (the scanners hide) |
 | `set_phase("p3-scan:erc")` | Expose just the ERC-family scanners + `core` |
 | `set_phase("p1,p2")` | Two phases at once (comma/space-separated) |
-| `set_phase("all")` | Restore the full 221-tool surface |
+| `set_phase("all")` | Restore the full 231-tool surface |
 
 The selector accepts a phase (`p0`..`p10`), a sub-group (`p3-scan:core`,
 `p3-scan:erc`, `p3-scan:aa`, `p3-scan:crypto`, or `p3-scan` for all four),
@@ -113,11 +113,14 @@ Cross-phase utilities that survive every `set_phase`.
 | `list_tool_groups` | List the tool groups (audit phases + p3 scanner sub-groups) and which are active |
 | `load_config` | Load the `.audit-core.toml` project config for a repo |
 | `pack_bridge` | Normalise a non-EVM pack's `findings.json` into `validated-findings.json` |
+| `phase_status` | What each phase still has open for the phase-order gate — expected vs accounted (ran / skipped / degraded / waived) and the tools still open |
+| `phase_waive` | Record a tool as not applicable to this target, with a reason, so its phase can close — `tool="*"` waives everything still open in the phase |
 | `review_diff` | PR-native diff review: run the curated detectors over a diff and hunk-anchor findings to changed lines |
 | `run_pipeline` | Run the automated pipeline (phases 0→3) end to end and return a summary |
 | `set_phase` | Narrow the visible MCP tools to an audit phase (or restore the full set) |
 | `set_verbosity` | Set how much each tool returns: `full` or `terse` |
 | `tools_report` | Report which optional external tools are installed on PATH |
+| `bugbench` | Score completed runs against a corpus of **real labelled bugs**: L-class recall, per-tool attribution, false-positive budget. Recall is reported as a range; weak matches go to an adjudication queue rather than being counted (#3305) |
 | `validate` | Validate `audit-output` artifacts for schema and cross-phase drift |
 
 ### `p0`: Scoping (12)
@@ -231,7 +234,7 @@ the four `p3-scan:*` sub-groups below.
 | `coverage_analysis` | 3.3: Line / branch / function coverage gaps |
 | `detector_benchmark` | 3.4: Precision / recall of every source-level detector over the built-in labeled corpus |
 
-#### The `p3-scan:*` scanner sub-groups (67)
+#### The `p3-scan:*` scanner sub-groups (69)
 
 Each scanner is a `*_scan` producer that folds into `static-analysis.json`;
 `scan_all` runs 60 of them at once. They are bucketed by domain so you can opt into
@@ -242,7 +245,8 @@ prompt. The emitted shapes, severities, and per-detector logic live in
 **`p3-scan:core`** (37) covers general Solidity vuln classes:
 `access_scan`, `accrual_scan`, `arithmetic_scan`, `array_length_scan`,
 `balance_scan`, `bridge_scan`, `callback_auth_scan`, `codeless_call_scan`,
-`context_hazard_scan`, `dos_scan`, `emergency_scan`, `encoding_scan`,
+`conservation_scan`, `context_hazard_scan`, `dos_scan`, `effect_scan`,
+`emergency_scan`, `encoding_scan`,
 `ethvalue_scan`, `gas_scan`, `gasparam_scan`, `governance_scan`,
 `identifier_scan`, `interval_scan`, `l2_scan`, `lowlevel_scan`, `mev_scan`,
 `oracle_guard_scan`, `oracle_scan`, `pause_coverage_scan`, `pragma_scan`,
@@ -401,7 +405,7 @@ both call the same orchestrator function, so a result is identical whichever
 way you drive it. The two surfaces are held in lockstep by parity guard tests that
 recompute both registries and fail CI if a `*_scan` MCP tool lacks its `*-scan`
 CLI subcommand (or vice versa), and by the count guards that pin the
-`221 MCP tools` / `220 CLI subcommands` headline numbers. See the
+`231 MCP tools` / `230 CLI subcommands` headline numbers. See the
 [CLI reference](cli-reference.md) for the subcommand twins and their flags, and
 the [tool surface](tool-surface.md) for the registration tables behind the
 guarantee.

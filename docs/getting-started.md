@@ -31,7 +31,7 @@ This installs the two console scripts declared in `pyproject.toml`:
 
 | Script | Entry point | What it is |
 |---|---|---|
-| `audit-core` | `audit_core.cli:main` | The CLI (220 subcommands) |
+| `audit-core` | `audit_core.cli:main` | The CLI (230 subcommands) |
 | `audit-core-mcp` | `audit_core.mcp_server:main` | The MCP server (219 tools) |
 
 **Optional extras:**

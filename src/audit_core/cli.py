@@ -221,6 +221,178 @@ def _load_required_json(path: Path, label: str) -> object:
         sys.exit(f"error: cannot read {label}: {exc}")
 
 
+def _gate_phase(key: str, output_dir: Path, args: argparse.Namespace) -> None:
+    """Enforce *key*'s declared preconditions before the phase does any work.
+
+    ``_load_required_json`` guards one path; this guards a whole *phase
+    boundary*. A ``GATE_REFUSE`` phase turns findings into the numbers or prose a
+    human acts on, so running it against an upstream phase that never finished
+    produces an authoritative-looking wrong answer. Exits 2 with the list of
+    gaps and the command that produces each. (#3301)
+
+    ``--allow-incomplete-upstream`` downgrades the refusal to a warning for the
+    deliberate partial run; it does not suppress the degrade stamp, so the result
+    still cannot be reported as clean.
+    """
+    from audit_core.phase_inputs import UnmetPreconditions, check_preconditions
+
+    report = check_preconditions(
+        key, output_dir, reader=lambda p: _load_json(None, p, None, p.name),
+    )
+    if report.ok():
+        return
+    if getattr(args, "allow_incomplete_upstream", False):
+        print(report.message(), file=sys.stderr)
+        print(
+            "warning: --allow-incomplete-upstream given; continuing on an "
+            "incomplete upstream phase",
+            file=sys.stderr,
+        )
+        return
+    try:
+        from audit_core.phase_inputs import enforce_preconditions
+
+        enforce_preconditions(report)
+    except UnmetPreconditions as exc:
+        sys.exit(f"{exc}\n\n(override: --allow-incomplete-upstream)")
+
+
+def _gate_output_dir(args: argparse.Namespace) -> Path | None:
+    """The audit-output root this invocation will write under, or ``None``.
+
+    Mirrors what every phase handler computes for itself. ``None`` for the
+    commands that take no repo (``init``, ``config``) — there is no run to
+    sequence, so the phase gate has nothing to say about them.
+    """
+    out = getattr(args, "output_dir", None)
+    if out:
+        return Path(out).resolve()
+    repo = getattr(args, "repo", None)
+    if repo is None:
+        return None
+    try:
+        return Path(repo).resolve() / DEFAULT_OUTPUT_DIR
+    except OSError:
+        return None
+
+
+def _gate_phase_order(args: argparse.Namespace) -> Path | None:
+    """Refuse a phase-N command while an earlier phase is still open.
+
+    The coarse sequencing gate (see :mod:`audit_core.phase_closure`), applied
+    once at dispatch so it covers every subcommand rather than the eleven that
+    happen to declare their inputs. Returns the output root so the caller can
+    record the run afterwards.
+    """
+    from audit_core.phase_closure import check_phase_order
+
+    output_dir = _gate_output_dir(args)
+    if output_dir is None:
+        return None
+    if getattr(args, "allow_open_phases", False):
+        return output_dir
+    report = check_phase_order(getattr(args, "command", "") or "", output_dir)
+    if report is not None:
+        sys.exit(report.message(cli=True))
+    return output_dir
+
+
+def _record_phase_run(args: argparse.Namespace, output_dir: Path | None) -> None:
+    """Record the completed command in the phase ledger.
+
+    Called only after the handler returns normally: a command that exits
+    non-zero records nothing, so a failure can never close a phase.
+    """
+    from audit_core.phase_closure import canonical_tool, record_run
+    from audit_core.phase_inputs import PHASE_INPUTS, check_preconditions
+
+    if output_dir is None:
+        return
+    command = getattr(args, "command", "") or ""
+    key = canonical_tool(command)
+    if key is None:
+        return
+    # A producer that ran on an unmet upstream is recorded as such: it counts as
+    # accounted for — the phase moves on — but the ledger says degraded, and its
+    # artifact carries the stamp `validate` refuses to call clean.
+    status = "ran"
+    spec = next((s for s in PHASE_INPUTS.values() if s.mcp_tool == key), None)
+    if spec is not None and not check_preconditions(
+        spec.key, output_dir, reader=lambda p: _load_json(None, p, None, p.name),
+    ).ok():
+        status = "degraded"
+    try:
+        record_run(output_dir, key, via="cli", status=status)
+    except OSError:
+        pass
+
+
+def _cmd_phase_status(args: argparse.Namespace) -> None:
+    from audit_core.phase_closure import closure, gate_enabled
+
+    output_dir = _gate_output_dir(args)
+    if output_dir is None:
+        sys.exit("error: cannot resolve the audit output directory")
+    reports = [r.to_dict() for r in closure(output_dir)]
+    if args.phase:
+        reports = [r for r in reports if r["phase"] == args.phase]
+        if not reports:
+            sys.exit(f"error: unknown phase: {args.phase}")
+    print(json.dumps({
+        "gateEnabled": gate_enabled(),
+        "ledger": str(output_dir / "phase-ledger.json"),
+        "phases": reports,
+    }, indent=2))
+
+
+def _cmd_phase_waive(args: argparse.Namespace) -> None:
+    from audit_core.phase_closure import record_waiver
+
+    output_dir = _gate_output_dir(args)
+    if output_dir is None:
+        sys.exit("error: cannot resolve the audit output directory")
+    tools = tuple(
+        t.strip() for raw in args.tool for t in str(raw).split(",") if t.strip()
+    )
+    if not tools:
+        sys.exit("error: --tool needs at least one tool name")
+    try:
+        result = record_waiver(
+            output_dir, args.phase, tools, args.reason, via="cli",
+        )
+    except ValueError as exc:
+        sys.exit(f"error: {exc}")
+    print(json.dumps(result, indent=2))
+
+
+def _stamped(
+    key: str,
+    output_dir: Path,
+    data: dict,
+    *,
+    overrides: dict[str, Path | None] | None = None,
+) -> dict:
+    """*data* plus the ``incomplete`` stamp when *key*'s required inputs are unmet.
+
+    The CLI half of the degrade gate. ``_gate_phase`` stops a ``GATE_REFUSE``
+    phase outright; a ``GATE_DEGRADE`` phase runs and records that it ran short,
+    which is only true if the producer actually writes the stamp — it did not,
+    so ``validate`` was checking for a key nothing ever wrote. Wrap the dict at
+    the ``_emit`` call site, not around the inputs, so a producer that loads its
+    upstream ad hoc is covered without rewiring how it reads. (#3301)
+    """
+    from audit_core.phase_inputs import degrade_stamp
+
+    return {
+        **data,
+        **degrade_stamp(
+            key, output_dir,
+            reader=lambda p: _load_json(None, p, None, p.name),
+            overrides=overrides,
+        ),
+    }
+
+
 def _cmd_init(args: argparse.Namespace) -> None:
     from audit_core.init import init_output
 
@@ -2536,9 +2708,14 @@ def _cmd_review_planning(args: argparse.Namespace) -> None:
     existing_tm = _load_json(
         args.threat_model, tm_dir / "threat-model.json", None, "threat-model.json",
     )
+    scope = _load_json(
+        getattr(args, "scope", None), output_dir / "p0_scoping" / "scope.json",
+        repo / "scope.json", "scope.json",
+    )
 
     result = run_review_planning(
         repo, fingerprint, actors, attack_surface, existing_tm,
+        scope=scope,
         output_dir=tm_dir,
         skip_tools=args.skip_tools,
     )
@@ -2546,7 +2723,16 @@ def _cmd_review_planning(args: argparse.Namespace) -> None:
     tm_path = tm_dir / "threat-model.json"
     tm_path.parent.mkdir(parents=True, exist_ok=True)
     out = _merge_threat_model(existing_tm, result.to_dict())
-    _emit(tm_path, out, markdown=getattr(args, "markdown", False))
+    # The explicit `--<input>` flags are passed to the stamp as overrides too,
+    # so a run that supplied an input from a non-default path is not stamped for
+    # a file that was never meant to be there.
+    _emit(tm_path, _stamped("review_planning", output_dir, out, overrides={
+        "fingerprint": args.fingerprint,
+        "actors": args.actors,
+        "attack_surface": args.attack_surface,
+        "existing_tm": args.threat_model,
+        "scope": getattr(args, "scope", None),
+    }), markdown=getattr(args, "markdown", False))
 
 
 def _cmd_spec_reconstruction(args: argparse.Namespace) -> None:
@@ -3181,7 +3367,9 @@ def _cmd_state_machine_analysis(args: argparse.Namespace) -> None:
 
     out_path = tm_dir / "state-machine-analysis.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    _emit(out_path, result.to_dict(), markdown=_want_markdown(args))
+    _emit(out_path,
+          _stamped("state_machine_analysis", output_dir, result.to_dict()),
+          markdown=_want_markdown(args))
 
 
 def _cmd_cross_chain_code_scan(args: argparse.Namespace) -> None:
@@ -3254,6 +3442,63 @@ def _cmd_bytecode_evm_analysis(args: argparse.Namespace) -> None:
     _emit(sa_path, merged, markdown=getattr(args, "markdown", False))
 
 
+def _cmd_mythril_analysis(args: argparse.Namespace) -> None:
+    from audit_core.phases.p3_automated_triage.mythril_analysis import (
+        run_mythril_analysis,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    fp_dir = output_dir / "p1_fingerprinting"
+    triage_dir = output_dir / "p3_automated_triage"
+
+    scope = _load_json(
+        args.scope, output_dir / "p0_scoping" / "scope.json", repo / "scope.json",
+        "scope.json",
+    )
+    fingerprint = _load_json(
+        args.fingerprint, fp_dir / "fingerprint.json", None, "fingerprint.json",
+    )
+    attack_surface = _load_json(
+        args.attack_surface, fp_dir / "attack-surface.json", None, "attack-surface.json",
+    )
+    threat_model = _load_json(
+        args.threat_model,
+        output_dir / "p2_threat_modeling" / "threat-model.json",
+        None,
+        "threat-model.json",
+    )
+
+    result = run_mythril_analysis(
+        repo, scope, fingerprint, attack_surface, threat_model,
+        output_dir=triage_dir,
+        skip_tools=args.skip_tools,
+        max_targets=args.max_targets,
+        timeout_per_target=args.timeout_per_target,
+    )
+
+    # Merge into existing static-analysis.json if present, mirroring the sibling
+    # sub-steps: this pass contributes one run, it does not own the artifact.
+    sa_path = triage_dir / "static-analysis.json"
+    sa_path.parent.mkdir(parents=True, exist_ok=True)
+    existing: dict = {}
+    if sa_path.is_file():
+        try:
+            existing = json.loads(sa_path.read_text())
+        except (json.JSONDecodeError, OSError):
+            pass
+    merged = existing.copy()
+    merged["runs"] = existing.get("runs", []) + result.to_dict()["runs"]
+    if result.notes:
+        prev_notes = merged.get("notes", "")
+        merged["notes"] = (
+            f"{prev_notes}; {result.notes}".strip("; ") if prev_notes else result.notes
+        )
+    _emit(sa_path, merged, markdown=getattr(args, "markdown", False))
+
+
 def _cmd_triage_output(args: argparse.Namespace) -> None:
     from audit_core.phases.p3_automated_triage.triage_output import (
         run_triage_output,
@@ -3269,11 +3514,19 @@ def _cmd_triage_output(args: argparse.Namespace) -> None:
         args.triage, triage_dir / "triage.json", None, "triage.json",
     )
 
-    result = run_triage_output(triage, output_dir=triage_dir)
+    result = run_triage_output(
+        triage,
+        # The declarative ruleset's verdicts drive the queue instead of sitting
+        # beside it as a parallel opinion. (#3315)
+        correlation=_read_json_or_none(triage_dir / "correlation.json"),
+        output_dir=triage_dir,
+    )
 
     triage_path = triage_dir / "triage.json"
     triage_path.parent.mkdir(parents=True, exist_ok=True)
-    _emit(triage_path, result.to_dict(), markdown=getattr(args, "markdown", False))
+    _emit(triage_path,
+          _stamped("triage_output", output_dir, result.to_dict()),
+          markdown=getattr(args, "markdown", False))
 
 
 def _cmd_fp_classification(args: argparse.Namespace) -> None:
@@ -3438,7 +3691,27 @@ def _cmd_taint_scan(args: argparse.Namespace) -> None:
         args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
     )
     triage_dir = output_dir / "p3_automated_triage"
-    result = run_taint_scan(repo, skip_tools=getattr(args, "skip_tools", False))
+    # Sources/sinks were accepted by run_taint_scan from the start but exposed by
+    # neither entrypoint, so every real run had nothing to join and could not flag
+    # a flow even in principle. (#3301)
+    from audit_core.phases.p3_automated_triage.taint_datalog import (
+        TaintSpecError,
+        normalise_taint_spec,
+    )
+
+    spec: object = None
+    if getattr(args, "taint_spec", None):
+        spec = _load_required_json(args.taint_spec, "taint spec")
+    elif getattr(args, "source", None) or getattr(args, "sink", None):
+        spec = {"sources": list(args.source or []), "sinks": list(args.sink or [])}
+    try:
+        sources, sinks = normalise_taint_spec(spec)
+    except TaintSpecError as exc:
+        sys.exit(f"error: {exc}")
+    result = run_taint_scan(
+        repo, sources=sources or None, sinks=sinks or None,
+        skip_tools=getattr(args, "skip_tools", False),
+    )
     _emit(triage_dir / "taint.json", result.to_dict(),
           markdown=getattr(args, "markdown", False))
 
@@ -3508,7 +3781,17 @@ def _cmd_standard_static_analyzers(args: argparse.Namespace) -> None:
 
     sa_path = triage_dir / "static-analysis.json"
     sa_path.parent.mkdir(parents=True, exist_ok=True)
-    _emit(sa_path, result.to_dict(), markdown=getattr(args, "markdown", False))
+    # Merge rather than overwrite: the source-level ``*_scan`` detectors fold their
+    # rows into this same artefact, and writing ``result.to_dict()`` wholesale threw
+    # away all 65 of them whenever the analyzers ran after ``scan_all``. (#3290)
+    from audit_core.phases.p3_automated_triage._sa_merge import merge_into
+
+    existing = _load_json(None, sa_path, None, "static-analysis.json") if sa_path.exists() else None
+    _emit(
+        sa_path,
+        merge_into(existing, result.to_dict()),
+        markdown=getattr(args, "markdown", False),
+    )
 
 
 def _cmd_custom_pattern_matching(args: argparse.Namespace) -> None:
@@ -3596,7 +3879,7 @@ def _fold_scan_into_static_analysis(args: argparse.Namespace, findings, tool: st
     )
     sa_path = output_dir / "p3_automated_triage" / "static-analysis.json"
     existing = _read_json_or_none(sa_path)
-    _emit(sa_path, fold_into_static_analysis(existing, findings, tool))
+    _emit(sa_path, fold_into_static_analysis(existing, findings, tool, args.repo.resolve()))
 
 
 def _cmd_process_defect_scan(args: argparse.Namespace) -> None:
@@ -3648,7 +3931,7 @@ def _cmd_scan_all(args: argparse.Namespace) -> None:
     )
     sa_path = output_dir / "p3_automated_triage" / "static-analysis.json"
     existing = _read_json_or_none(sa_path)
-    _emit(sa_path, fold_into_static_analysis(existing, scan_repo(repo)))
+    _emit(sa_path, fold_into_static_analysis(existing, scan_repo(repo), repo))
 
 
 def _cmd_detector_benchmark(args: argparse.Namespace) -> None:
@@ -3934,8 +4217,105 @@ def _cmd_invariant_discharge(args: argparse.Namespace) -> None:
     derivation = _load_json(
         args.derivation, p5_dir / "invariant-derivation.json",
         None, "invariant-derivation.json")
-    result = run_invariant_discharge(derivation or None)
+    # A second candidate source: the structural families, keyed on what the
+    # contract is MADE OF rather than which protocol it resembles. The
+    # shape-keyed derivation leaves 79% of real targets with zero candidates, so
+    # z3 sat idle on four out of five audits while reporting "available, ran".
+    # (#3310)
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+
+    _srcs = gather_sources(repo)
+    _primary = max(
+        (t for _p, t in _srcs), key=len, default="",
+    ) if _srcs else ""
+    result = run_invariant_discharge(derivation or None, _primary)
     _emit(p5_dir / "invariant-discharge.json", result.to_dict(),
+          markdown=getattr(args, "markdown", False))
+
+
+def _cmd_bugbench(args: argparse.Namespace) -> None:
+    from audit_core.bugbench import run_bugbench
+
+    gt: Path = args.ground_truth.resolve()
+    if not gt.is_dir():
+        sys.exit(f"error: {gt} is not a directory")
+    runs_root: Path = args.runs.resolve()
+    if not runs_root.is_dir():
+        sys.exit(f"error: {runs_root} is not a directory")
+    # One subdirectory per corpus target, each an audit-output tree. A target
+    # with no directory is reported as *not scored*, never as 0% recall.
+    runs = {p.name: p for p in sorted(runs_root.iterdir()) if p.is_dir()}
+    if args.targets:
+        wanted = {t.strip() for t in args.targets.split(",") if t.strip()}
+        runs = {k: v for k, v in runs.items() if k in wanted}
+    out_dir = args.output_dir.resolve() if args.output_dir else runs_root
+    result = run_bugbench(gt, runs)
+    _emit(out_dir / "bugbench.json", result,
+          markdown=getattr(args, "markdown", False))
+
+
+def _cmd_metamorphic(args: argparse.Namespace) -> None:
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+    from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
+        _concrete_contracts,
+        extract_entry_points,
+    )
+    from audit_core.phases.p5_dynamic_analysis.metamorphic import (
+        run_metamorphic_harness,
+    )
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    best: tuple[str, str, str] | None = None
+    best_count = -1
+    for path, text in gather_sources(repo):
+        for contract in _concrete_contracts(text):
+            if args.target and contract != args.target:
+                continue
+            eps = extract_entry_points(text, contract)
+            n = sum(1 for e in eps if e.mutability not in ("view", "pure"))
+            if n > best_count:
+                best_count, best = n, (path, contract, text)
+    path, contract, text = best or ("", "", "")
+    result = run_metamorphic_harness(
+        repo, target_contract=contract, import_path=path, source_text=text,
+        enabled=args.enable, execute=args.run, skip_tools=args.skip_tools,
+    )
+    _emit(output_dir / "p5_dynamic_analysis" / "metamorphic.json", result,
+          markdown=getattr(args, "markdown", False))
+
+
+def _cmd_differential_harness(args: argparse.Namespace) -> None:
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+    from audit_core.phases.p5_dynamic_analysis.differential_harness import (
+        differential_from_repo,
+    )
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p5_dir = output_dir / "p5_dynamic_analysis"
+    # composability.json carries the token-compatibility matrix that routes which
+    # weird-token dimensions apply; without it every dimension runs. (#3302)
+    composability = _read_json_or_none(
+        output_dir / "p1_fingerprinting" / "composability.json",
+    )
+    token_compat = (composability or {}).get("tokenCompatibilityMatrix")
+    result = differential_from_repo(
+        repo, gather_sources(repo),
+        token_compat=token_compat if isinstance(token_compat, dict) else None,
+        target_name=args.target,
+        execute=args.run,
+        skip_tools=args.skip_tools,
+    )
+    _emit(p5_dir / "differential-harness.json", result,
           markdown=getattr(args, "markdown", False))
 
 
@@ -3963,9 +4343,33 @@ def _cmd_gen_invariants(args: argparse.Namespace) -> None:
         "invariants.json",
     )
     derivation = _read_json_or_none(p5_dir / "invariant-derivation.json")
+    # The regression net: a property per confirmed Phase-4 finding, folded into
+    # the same suite. This is the role generic invariant generation actually
+    # earns its keep in — the property comes from the finding, not a protocol
+    # guess. (#3304)
+    findings = _read_json_or_none(
+        output_dir / "p4_manual_review" / "findings.json",
+    )
     manifest = generate_from_repo(
         repo, gather_sources(repo), invariants_data, args.target,
-        derivation=derivation)
+        derivation=derivation, findings=findings)
+
+    # Compile the p2 scenarios into SEED SEQUENCES for the campaign. The
+    # fuzzer otherwise explores blind — no notion of the attack shapes p2
+    # just enumerated — and the Critical on the reference run sits at the
+    # end of a three-call sequence a scenario describes exactly. (#3320)
+    from audit_core.phases.p5_dynamic_analysis.scenario_seeds import (
+        run_scenario_seeds,
+    )
+
+    run_scenario_seeds(
+        repo,
+        harnesses=_read_json_or_none(output_dir / "p2_threat_modeling" / "scenario-harnesses.json"),
+        driven_functions=list(manifest.get("functions") or []),
+        target_contract=str(manifest.get("contract") or ""),
+        import_path=str(manifest.get("importPath") or ""),
+        output_dir=p5_dir,
+    )
 
     tw_path = p5_dir / "test-workspace.json"
     existing_tw = None
@@ -4831,9 +5235,7 @@ def _cmd_author_fields_apply(args: argparse.Namespace) -> None:
         args.validated_findings, p6_dir / "validated-findings.json",
         None, "validated-findings.json",
     )
-    proposals = _load_json(
-        args.proposals, None, None, "author-field proposals",
-    )
+    proposals = _load_required_json(args.proposals, "author-field proposals")
     result = apply_author_field_proposals(
         validated or {}, proposals or [], output_dir=p6_dir,
     )
@@ -4918,9 +5320,10 @@ def _cmd_severity_decisions_apply(args: argparse.Namespace) -> None:
         args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
     )
     p7_dir = output_dir / "p7_severity_triage"
+    _gate_phase("severity_decisions_apply", output_dir, args)
     triaged = _load_json(args.triaged_findings, p7_dir / "triaged-findings.json",
                          None, "triaged-findings.json")
-    proposals = _load_json(args.proposals, None, None, "severity proposals")
+    proposals = _load_required_json(args.proposals, "severity proposals")
     result = apply_severity_decisions(triaged or {}, proposals or [], output_dir=p7_dir)
     _emit(p7_dir / "severity-decisions-applied.json", result["apply"],
           markdown=getattr(args, "markdown", False))
@@ -4959,7 +5362,7 @@ def _cmd_refutations_apply(args: argparse.Namespace) -> None:
         args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
     )
     p6_dir = output_dir / "p6_exploit_development"
-    proposals = _load_json(args.proposals, None, None, "refutation proposals")
+    proposals = _load_required_json(args.proposals, "refutation proposals")
     result = apply_refutation_verdicts(proposals or [], output_dir=p6_dir)
     _emit(p6_dir / "refutations.json", result,
           markdown=getattr(args, "markdown", False))
@@ -5011,7 +5414,7 @@ def _cmd_report_writeups_apply(args: argparse.Namespace) -> None:
     )
     p8_dir = output_dir / "p8_reporting"
     report = _load_json(args.report, p8_dir / "report.json", None, "report.json")
-    proposals = _load_json(args.proposals, None, None, "report writeups")
+    proposals = _load_required_json(args.proposals, "report writeups")
     result = apply_report_writeups(
         report or {}, proposals or [], output_dir=p8_dir, repo=repo,
     )
@@ -5054,7 +5457,7 @@ def _cmd_rootcause_verdicts_apply(args: argparse.Namespace) -> None:
         args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
     )
     p9_dir = output_dir / "p9_remediation"
-    proposals = _load_json(args.proposals, None, None, "rootcause verdicts")
+    proposals = _load_required_json(args.proposals, "rootcause verdicts")
     result = apply_rootcause_verdicts(proposals or [], output_dir=p9_dir)
     _emit(p9_dir / "rootcause-verdicts.json", result,
           markdown=getattr(args, "markdown", False))
@@ -5243,6 +5646,8 @@ def _cmd_severity_triage(args: argparse.Namespace) -> None:
     p6_dir = output_dir / "p6_exploit_development"
     p7_dir = output_dir / "p7_severity_triage"
 
+    _gate_phase("severity_triage", output_dir, args)
+
     severity_prep = _load_json(
         args.severity_prep, p7_dir / "severity-prep.json",
         None, "severity-prep.json",
@@ -5350,6 +5755,13 @@ def _cmd_report_prep(args: argparse.Namespace) -> None:
         test_results, validated_findings, output_dir=p8_dir,
         manual_findings=manual_findings or None,
         report_date=report_date,
+        # The p0 engagement gates, carried into the report rather than left
+        # advisory in p0. (#3322)
+        signoff=_read_json_or_none(output_dir / "p0_scoping" / "scope-signoff.json"),
+        intake=_read_json_or_none(output_dir / "p0_scoping" / "intake.json"),
+        engagement_terms=_read_json_or_none(
+            output_dir / "p0_scoping" / "engagement-terms.json",
+        ),
     )
 
     rp_path = p8_dir / "report-prep.json"
@@ -5721,7 +6133,10 @@ def _cmd_lifecycle_review(args: argparse.Namespace) -> None:
     atk = _load_json(
         args.attack_surface, p1 / "attack-surface.json", None, "attack-surface.json",
     )
-    result = run_lifecycle_review(atk or None)
+    sm = _read_json_or_none(
+        output_dir / "p2_threat_modeling" / "state-machine-analysis.json",
+    )
+    result = run_lifecycle_review(atk or None, sm)
     out_path = p4 / "lifecycle-review.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
     _emit(out_path, result, markdown=getattr(args, "markdown", False))
@@ -5751,6 +6166,62 @@ def _cmd_business_logic_review(args: argparse.Namespace) -> None:
     out_path = p4 / "business-logic-review.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
     _emit(out_path, result, markdown=getattr(args, "markdown", False))
+
+
+def _cmd_lane_briefing(args: argparse.Namespace) -> None:
+    from audit_core.phases.p4_manual_review.lane_briefing import run_lane_briefing
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p0 = output_dir / "p0_scoping"
+    p1 = output_dir / "p1_fingerprinting"
+    p2 = output_dir / "p2_threat_modeling"
+    p4 = output_dir / "p4_manual_review"
+    result = run_lane_briefing(
+        repo,
+        scope=_load_json(args.scope, p0 / "scope.json", None, "scope.json") or None,
+        fingerprint=_load_json(None, p1 / "fingerprint.json", None, "fingerprint.json")
+        or None,
+        actors=_load_json(None, p1 / "actors.json", None, "actors.json") or None,
+        value_flow=_load_json(None, p1 / "value-flow.json", None, "value-flow.json")
+        or None,
+        policies=_load_json(
+            None, p2 / "expected-policies.json", None, "expected-policies.json",
+        ) or None,
+        recon=_load_json(None, p1 / "recon.json", None, "recon.json") or None,
+        # Five producers that computed the right thing and were read by nothing;
+        # the briefing is where each becomes a lane lead. (#3316-#3319, #3324)
+        surface_sweep=_read_json_or_none(p4 / "surface-sweep.json"),
+        async_composition=_read_json_or_none(p4 / "async-composition.json"),
+        known_exploits=_read_json_or_none(p1 / "known-exploit-matches.json"),
+        adversary=_read_json_or_none(p2 / "adversary-hypotheses.json"),
+        taint=_read_json_or_none(
+            output_dir / "p3_automated_triage" / "taint.json",
+        ),
+        output_dir=p4,
+    )
+    _emit(p4 / "lane-briefing.json",
+          _stamped("lane_briefing", output_dir, result),
+          markdown=getattr(args, "markdown", False))
+
+
+def _cmd_lane_convergence(args: argparse.Namespace) -> None:
+    from audit_core.phases.p4_manual_review.lane_convergence import (
+        run_lane_convergence,
+    )
+
+    repo: Path = args.repo.resolve()
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p4 = output_dir / "p4_manual_review"
+    result = run_lane_convergence(
+        p4, repo=repo, lanes_dispatched=getattr(args, "lanes", 0) or 0,
+    )
+    _emit(p4 / "lane-convergence.json", result,
+          markdown=getattr(args, "markdown", False))
 
 
 def _cmd_review_workspace(args: argparse.Namespace) -> None:
@@ -5818,7 +6289,10 @@ def _cmd_review_workspace(args: argparse.Namespace) -> None:
 
     out_path = p4 / "review-workspace.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    _emit(out_path, result.to_dict(), markdown=getattr(args, "markdown", False))
+    _emit(out_path,
+          _stamped("review_workspace", output_dir, result.to_dict(),
+                   overrides=overrides),
+          markdown=getattr(args, "markdown", False))
 
 
 # ── Phase 4C — Manual Findings Collection (Human-in-the-Loop) ───────────
@@ -6019,7 +6493,8 @@ def _cmd_remediation_check(args: argparse.Namespace) -> None:
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     merged_rem = merge_remediation(existing_rem or None, result.to_dict())
-    _emit(out_path, merged_rem, markdown=getattr(args, "markdown", False))
+    _emit(out_path, _stamped("remediation_check", output_dir, merged_rem),
+          markdown=getattr(args, "markdown", False))
 
 
 def _cmd_monitoring_setup(args: argparse.Namespace) -> None:
@@ -6077,7 +6552,8 @@ def _cmd_monitoring_setup(args: argparse.Namespace) -> None:
 
     out_path = p10_dir / "monitoring.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    _emit(out_path, result.to_dict(), markdown=getattr(args, "markdown", False))
+    _emit(out_path, _stamped("monitoring_setup", output_dir, result.to_dict()),
+          markdown=getattr(args, "markdown", False))
 
 
 def _cmd_remediation_review(args: argparse.Namespace) -> None:
@@ -6121,7 +6597,8 @@ def _cmd_remediation_review(args: argparse.Namespace) -> None:
 
     out_path = p9_dir / "remediation-review.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    _emit(out_path, result.to_dict(), markdown=getattr(args, "markdown", False))
+    _emit(out_path, _stamped("remediation_review", output_dir, result.to_dict()),
+          markdown=getattr(args, "markdown", False))
 
 
 def _cmd_remediation_finalize(args: argparse.Namespace) -> None:
@@ -6173,7 +6650,8 @@ def _cmd_remediation_finalize(args: argparse.Namespace) -> None:
 
     out_path = p9_dir / "remediation.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    _emit(out_path, result.to_dict(), markdown=getattr(args, "markdown", False))
+    _emit(out_path, _stamped("remediation_finalize", output_dir, result.to_dict()),
+          markdown=getattr(args, "markdown", False))
 
 
 def _cmd_monitor_scaffold(args: argparse.Namespace) -> None:
@@ -6472,6 +6950,10 @@ _SCAN_SPECS: tuple[tuple[str, tuple[str, ...], str, str, str], ...] = (
      'audit_core.phases.p3_automated_triage.vyper_scan', 'vyper-scan'),
     ('interval-scan', (), 'Phase 3.1.60 — interval-domain abstract interpretation: proven-violable silent (pre-0.8/unchecked) arithmetic wraparound → static-analysis.json',
      'audit_core.phases.p3_automated_triage.interval_scan', 'interval-scan'),
+    ('conservation-scan', (), 'Phase 3.1.61 — asset-conservation: value credited (mint / balance increase) with no matching debit or inflow → static-analysis.json',
+     'audit_core.phases.p3_automated_triage.conservation_scan', 'conservation-scan'),
+    ('effect-scan', (), 'Phase 3.1.62 — effect ordering (CEI): state written after an external call → static-analysis.json',
+     'audit_core.phases.p3_automated_triage.effect_scan', 'effect-scan'),
     ('xerc20-scan', (), 'Phase 3.1.44 — ERC-7281 (xERC20) / ERC-7802 crosschain-token safety → static-analysis.json',
      'audit_core.phases.p3_automated_triage.xerc20_scan', 'xerc20-scan'),
 )
@@ -6526,6 +7008,14 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         "--config", type=Path, default=None, dest="config_path",
         help=f"Config file path (default: ./{CONFIG_NAME} if present)",
     )
+    parser.add_argument(
+        "--allow-open-phases", action="store_true",
+        help=(
+            "Run this command even though an earlier phase still has unaccounted "
+            "tools (see `audit-core phase-status`). One-shot override of the "
+            "phase-order gate; the phase stays open for the next command."
+        ),
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
     # ── init ────────────────────────────────────────────────────────────
@@ -6573,6 +7063,45 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         "--json", action="store_true", help="Emit JSON instead of a report"
     )
     p_doctor.set_defaults(func=_cmd_doctor)
+
+    p_pstatus = sub.add_parser(
+        "phase-status",
+        help="Show what each phase still has open for the phase-order gate "
+             "(run / skipped / degraded / waived vs unaccounted)",
+    )
+    p_pstatus.add_argument("repo", type=Path, help="Path to the target repository")
+    p_pstatus.add_argument(
+        "--phase", default="", help="Limit the report to one phase (p0..p10)",
+    )
+    p_pstatus.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_pstatus.set_defaults(func=_cmd_phase_status)
+
+    p_pwaive = sub.add_parser(
+        "phase-waive",
+        help="Record a phase's tool as not applicable to this target, with a "
+             "reason, so the phase can close honestly",
+    )
+    p_pwaive.add_argument("repo", type=Path, help="Path to the target repository")
+    p_pwaive.add_argument(
+        "--phase", required=True, help="Phase the tool belongs to (p0..p10)",
+    )
+    p_pwaive.add_argument(
+        "--tool", action="append", default=[], required=True, metavar="NAME",
+        help='Tool to waive; repeatable, comma-separated, or "*" for everything '
+             "still open in the phase",
+    )
+    p_pwaive.add_argument(
+        "--reason", required=True,
+        help="Why the tool does not apply to this target (recorded in the ledger)",
+    )
+    p_pwaive.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_pwaive.set_defaults(func=_cmd_phase_waive)
 
     p_tools = sub.add_parser(
         "tools",
@@ -7666,6 +8195,7 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_rp.add_argument("--actors", type=Path, default=None)
     p_rp.add_argument("--attack-surface", type=Path, default=None, dest="attack_surface")
     p_rp.add_argument("--threat-model", type=Path, default=None, dest="threat_model")
+    p_rp.add_argument("--scope", type=Path, default=None)
     p_rp.add_argument(
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
@@ -8020,6 +8550,39 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_bea.set_defaults(func=_cmd_bytecode_evm_analysis)
 
+    # ── 3.1.5 mythril-analysis ─────────────────────────────────────────
+    p_myth = sub.add_parser(
+        "mythril-analysis",
+        aliases=["myth-analysis"],
+        help="Phase 3.1.5 — mythril symbolic execution → static-analysis.json",
+    )
+    p_myth.add_argument("repo", type=Path, help="Path to the target repository")
+    p_myth.add_argument("--scope", type=Path, default=None)
+    p_myth.add_argument("--fingerprint", type=Path, default=None)
+    p_myth.add_argument(
+        "--attack-surface", type=Path, default=None, dest="attack_surface",
+    )
+    p_myth.add_argument(
+        "--threat-model", type=Path, default=None, dest="threat_model",
+    )
+    p_myth.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_myth.add_argument(
+        "--skip-tools", action="store_true", help="Skip mythril",
+    )
+    p_myth.add_argument(
+        "--max-targets", type=int, default=10, dest="max_targets",
+        help="Contracts to analyse before capping (default: 10). Files beyond "
+             "the cap are recorded as UNKNOWN, not clean.",
+    )
+    p_myth.add_argument(
+        "--timeout-per-target", type=int, default=600, dest="timeout_per_target",
+        help="Seconds allowed per contract (default: 600)",
+    )
+    p_myth.set_defaults(func=_cmd_mythril_analysis)
+
     # ── 3.1.4 viz-arch-extraction ──────────────────────────────────────
     p_vae = sub.add_parser(
         "viz-arch-extraction",
@@ -8086,6 +8649,23 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_taint.add_argument(
         "--skip-tools", action="store_true", dest="skip_tools",
         help="Skip Slither (no-ops with a skippedReason)",
+    )
+    p_taint.add_argument(
+        "--taint-spec", type=Path, default=None, dest="taint_spec",
+        help='JSON file naming the attacker-influenced sources and sensitive '
+             'sinks: {"sources": ["amount"], "sinks": [{"variable": "balances", '
+             '"label": "state-write"}]}. Without sources/sinks the reachability '
+             "join has nothing to join and the pass reports UNDECIDED, not clean",
+    )
+    p_taint.add_argument(
+        "--source", action="append", default=None, metavar="VAR",
+        help="an attacker-influenced variable (repeatable; alternative to "
+             "--taint-spec for a quick check)",
+    )
+    p_taint.add_argument(
+        "--sink", action="append", default=None, metavar="VAR",
+        help="a security-sensitive variable (repeatable). Use --taint-spec to "
+             "give a sink a label",
     )
     p_taint.add_argument(
         "--output-dir", type=Path, default=None,
@@ -8357,6 +8937,86 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_gi.set_defaults(func=_cmd_gen_invariants)
+
+    # ── 5B.5 differential-harness (weird-token differential, #3301) ───
+    p_dh = sub.add_parser(
+        "differential-harness",
+        aliases=["diffh"],
+        help="Phase 5B.5 — generate + run the weird-token differential harness "
+             "(same sequence vs a compliant and a non-compliant token) → "
+             "differential-harness.json",
+    )
+    p_dh.add_argument("repo", type=Path, help="Path to the target repository")
+    p_dh.add_argument("--target", type=str, default=None, help="Target contract name")
+    p_dh.add_argument(
+        "--run", action="store_true",
+        help="Run the suite with forge test and ingest divergences",
+    )
+    p_dh.add_argument("--skip-tools", action="store_true", help="Do not invoke forge")
+    p_dh.add_argument("--markdown", dest="markdown_local", action="store_true", help="Also write a Markdown sibling")
+    p_dh.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_dh.set_defaults(func=_cmd_differential_harness)
+
+    # ── 5B.6 metamorphic (split-equivalence, #3303) ───────────────────
+    p_mm = sub.add_parser(
+        "metamorphic",
+        aliases=["meta"],
+        help="Phase 5B.6 — derive metamorphic relations (split-equivalence: one "
+             "op of size N ≡ N ops of size 1) → metamorphic.json",
+    )
+    p_mm.add_argument("repo", type=Path, help="Path to the target repository")
+    p_mm.add_argument("--target", type=str, default=None, help="Target contract name")
+    p_mm.add_argument(
+        "--enable", action="store_true",
+        help="Actually generate and assert the relation. OFF by default: its "
+             "false-positive rate has not been measured by execution across the "
+             "corpus yet, and a relation that fires on correct code is worse "
+             "than no relation. Without this the relations are derived and "
+             "reported but nothing is asserted.",
+    )
+    p_mm.add_argument(
+        "--run", action="store_true",
+        help="Run the generated suite with forge test (implies --enable's suite)",
+    )
+    p_mm.add_argument("--skip-tools", action="store_true", help="Do not invoke forge")
+    p_mm.add_argument("--markdown", dest="markdown_local", action="store_true", help="Also write a Markdown sibling")
+    p_mm.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_mm.set_defaults(func=_cmd_metamorphic)
+
+    # ── bugbench (real labelled bugs, #3305) ─────────────────────────
+    p_bb = sub.add_parser(
+        "bugbench",
+        help="Score completed runs against a real labelled-bug corpus "
+             "(L-class recall, per-tool attribution, FP budget) → bugbench.json",
+    )
+    p_bb.add_argument(
+        "ground_truth", type=Path,
+        help="Directory of <target>.json ground-truth files "
+             "(e.g. ~/audit-targets/web3bugs/ground_truth)",
+    )
+    p_bb.add_argument(
+        "runs", type=Path,
+        help="Directory holding one audit-output tree per corpus target, named "
+             "after the target",
+    )
+    p_bb.add_argument(
+        "--targets", type=str, default="",
+        help="Comma-separated subset of target names to score (default: all "
+             "runs present). Targets with no run are reported as NOT SCORED, "
+             "never as 0%% recall.",
+    )
+    p_bb.add_argument("--markdown", dest="markdown_local", action="store_true", help="Also write a Markdown sibling")
+    p_bb.add_argument(
+        "--output-dir", type=Path, default=None,
+        help="Where to write bugbench.json (default: the runs directory)",
+    )
+    p_bb.set_defaults(func=_cmd_bugbench)
 
     # ── 5 two-instance-harness (cross-chain world model, #1977) ───────
     p_2ih = sub.add_parser(
@@ -9005,6 +9665,11 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_sda.add_argument("--triaged-findings", type=Path, default=None,
                        dest="triaged_findings")
     p_sda.add_argument("--markdown", dest="markdown_local", action="store_true")
+    p_sda.add_argument(
+        "--allow-incomplete-upstream", action="store_true",
+        dest="allow_incomplete_upstream",
+        help="downgrade the phase-precondition refusal to a warning and run against an incomplete upstream phase (the result stays marked incomplete)",
+    )
     p_sda.add_argument("--output-dir", type=Path, default=None,
                        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})")
     p_sda.set_defaults(func=_cmd_severity_decisions_apply)
@@ -9178,6 +9843,11 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_st.add_argument("--threat-model", type=Path, default=None, dest="threat_model")
     p_st.add_argument("--scope", type=Path, default=None)
     p_st.add_argument("--findings", type=Path, default=None, dest="findings")
+    p_st.add_argument(
+        "--allow-incomplete-upstream", action="store_true",
+        dest="allow_incomplete_upstream",
+        help="downgrade the phase-precondition refusal to a warning and run against an incomplete upstream phase (the result stays marked incomplete)",
+    )
     p_st.add_argument(
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
@@ -9489,6 +10159,42 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
     p_blr.set_defaults(func=_cmd_business_logic_review)
+
+    # ── 4.17 lane-briefing ───────────────────────────────────────────
+    p_lb = sub.add_parser(
+        "lane-briefing",
+        aliases=["lbrief"],
+        help="Phase 4.17 — derive the per-lane review briefing (protocol model "
+             "+ structural leads) → lane-briefing.json",
+    )
+    p_lb.add_argument("repo", type=Path, help="Path to the target repository")
+    p_lb.add_argument("--scope", type=Path, default=None)
+    p_lb.add_argument("--markdown", dest="markdown_local", action="store_true", help="Also write a Markdown sibling")
+    p_lb.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_lb.set_defaults(func=_cmd_lane_briefing)
+
+    # ── 4.16 lane-convergence ────────────────────────────────────────
+    p_lc = sub.add_parser(
+        "lane-convergence",
+        aliases=["lconv"],
+        help="Phase 4.16 — rank findings by independent-lane convergence → "
+             "lane-convergence.json",
+    )
+    p_lc.add_argument("repo", type=Path, help="Path to the target repository")
+    p_lc.add_argument(
+        "--lanes", type=int, default=0,
+        help="How many review lanes were dispatched (the denominator of "
+             "'5 of 7'); defaults to the number of distinct lanes seen",
+    )
+    p_lc.add_argument("--markdown", dest="markdown_local", action="store_true", help="Also write a Markdown sibling")
+    p_lc.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_lc.set_defaults(func=_cmd_lane_convergence)
 
     # ── 4C add-finding ───────────────────────────────────────────────
     p_af = sub.add_parser(
@@ -9934,7 +10640,12 @@ def main() -> None:
     # help text false. Either spelling now enables it. (#2981)
     if getattr(args, "markdown_local", False):
         args.markdown = True
+    # Sequencing gate before the work, ledger entry after it: a command that
+    # raises or exits non-zero never records, so a failed run leaves its phase
+    # open. (#3301)
+    gate_output = _gate_phase_order(args)
     args.func(args)
+    _record_phase_run(args, gate_output)
 
 
 if __name__ == "__main__":

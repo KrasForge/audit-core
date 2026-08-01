@@ -43,7 +43,11 @@ def test_lifecycle_ranks_high_first_and_ids():
 def test_lifecycle_empty_is_quiet():
     res = run_lifecycle_review({"lifecycle": []})
     assert res["items"] == []
-    assert "nothing to review" in res["notes"]
+    # #3309: "nothing to review here" read as a verdict on the contract when it
+    # was a verdict on the extractor — only the enum encoding was ever
+    # considered. The note now says which shapes were searched.
+    assert "none detected" in res["notes"]
+    assert "only one encoding was considered" in res["notes"]
 
 
 def test_lifecycle_none_safe():

@@ -297,11 +297,14 @@ def assign_severity(
 ) -> list[TriagedFinding]:
     """Combine 7A prep, 7B calibration, and 6C findings into triaged findings.
 
-    ``manual_findings`` (the p4 ``findings.json``) supplies the auditor's
-    ``add_finding`` severity as the *prior*: when a finding carries one it seeds
-    ``severity`` and the 7A/7B heuristic is preserved as ``suggestedSeverity``,
-    rather than the heuristic silently overwriting the auditor's grade. Only when
-    no prior exists does the heuristic seed ``severity``. (#1960)
+    ``manual_findings`` (the p4 ``findings.json``) plays two roles. It supplies the
+    auditor's ``add_finding`` severity as the *prior*: when a finding carries one it
+    seeds ``severity`` and the 7A/7B heuristic is preserved as ``suggestedSeverity``,
+    rather than the heuristic silently overwriting the auditor's grade; only when no
+    prior exists does the heuristic seed ``severity`` (#1960). It is also a **record
+    source** in its own right — a finding recorded by ``add_finding`` and never
+    promoted through p6 used to contribute no record at all, so a whole manual review
+    could reach p8 as an empty report (#3290).
     """
     triaged: list[TriagedFinding] = []
 
@@ -332,16 +335,51 @@ def assign_severity(
     # findings[] must still reach triaged-findings.json (deduped by id).
     records: list[dict] = []
     seen_ids: set[str] = set()
+    # p6 re-IDs every p4 finding as ``CAND-NNN`` but *preserves the original* as
+    # ``sourceId``. Deduping on ``id`` alone therefore kept both copies of the
+    # same bug: on a real run 52 findings became 93 records (52 F-* + 38 CAND-* +
+    # 3 DYN-*) and report.json published "High 25 / Medium 39" against a true
+    # 13/21. The key was always available — it just was not used. Track the
+    # source ids the p6 records already represent and skip the p4 originals they
+    # stand for, while keeping a p4 finding that p6 never saw. (#3301)
+    seen_source_ids: set[str] = set()
+
+    def _remember(rec: dict, rid: str) -> None:
+        seen_ids.add(rid)
+        src = str(rec.get("sourceId") or "").strip()
+        if src:
+            seen_source_ids.add(src)
+
     for vf in validated_findings.get("findings") or []:
         if isinstance(vf, dict):
             records.append(vf)
-            seen_ids.add(vf.get("id", ""))
+            _remember(vf, vf.get("id", ""))
     for cand in validated_findings.get("candidates") or []:
         if isinstance(cand, dict):
             cid = cand.get("id", "") or cand.get("candidateId", "")
             if cid and cid not in seen_ids:
                 records.append(cand)
-                seen_ids.add(cid)
+                _remember(cand, cid)
+
+    # …and the auditor's own p4 findings store. It used to be consulted *only* as
+    # the ``prior_sev`` lookup above, so a finding recorded by ``add_finding`` and
+    # never promoted through p6 contributed no record at all: triaged-findings.json
+    # came back empty, severity_prep saw 0, and the p8 report shipped with none of
+    # the hand-found bugs. Passing ``--findings`` did not help, because that
+    # argument fed the prior map rather than the record list. A manual finding is
+    # the *most* trustworthy input this phase has — a human confirmed it — so it is
+    # now a first-class record source, deduped by id against p6 so a finding that
+    # did go through exploit validation keeps its richer record. (#3290)
+    for mf in (manual_findings or {}).get("findings") or []:
+        if isinstance(mf, dict):
+            mid = str(mf.get("id") or mf.get("findingId") or "")
+            # ``mid in seen_source_ids`` is the p6-already-represents-this test:
+            # a p4 finding promoted through exploit validation is present as its
+            # CAND-* record, which is the richer one. A p4 finding p6 never saw
+            # still gets in — that is the #3290 guarantee and it is unaffected.
+            if mid and mid not in seen_ids and mid not in seen_source_ids:
+                records.append(mf)
+                seen_ids.add(mid)
 
     for vf in records:
         fid = vf.get("id", "") or vf.get("candidateId", "")
@@ -1019,7 +1057,9 @@ def run_manual_severity_judgment(
     ``params`` carries operator-tunable knobs (e.g. ``params["sherlock"]`` for the
     strict-Medium loss-floor thresholds); the documented defaults apply when it
     is absent. ``manual_findings`` (the p4 ``findings.json``) supplies the
-    auditor's ``add_finding`` severity as the prior for each finding. (#1960)
+    auditor's ``add_finding`` severity as the prior for each finding (#1960) and is
+    itself a record source, so manual findings reach the report without needing a
+    p6 promotion (#3290).
     """
     _log("starting manual severity judgment prep")
 

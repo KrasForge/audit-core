@@ -77,6 +77,7 @@ from audit_core.models import (
     SeverityCalibration,
     SeverityDecisionTasks,
     SeverityPrep,
+    StateMachineReport,
     StaticAnalysis,
     StorageLayoutDiffReport,
     SuitePrep,
@@ -185,7 +186,10 @@ _TEMPLATE_MODEL_MAP: dict[tuple[str, str], type] = {
     ("p2_threat_modeling", "message-lifecycle.json"): MessageLifecycleReport,
     ("p2_threat_modeling", "oapp-integration-misuse.json"): OAppIntegrationReport,
     ("p2_threat_modeling", "scenario-harnesses.json"): ScenarioHarnessReport,
-    ("p2_threat_modeling", "state-machine-analysis.json"): ThreatModel,
+    # The producer writes StateMachineReport, not ThreatModel — the map said
+    # otherwise, so the committed template documented a different model's
+    # shape entirely and nothing noticed. (#3309)
+    ("p2_threat_modeling", "state-machine-analysis.json"): StateMachineReport,
     ("p2_threat_modeling", "vm-semantic-diff.json"): VmSemanticDiffReport,
     ("p3_automated_triage", "taint.json"): TaintScan,
     ("p4_manual_review", "finding-proposal-tasks.json"): FindingProposalTasks,

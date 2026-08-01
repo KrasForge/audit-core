@@ -2,7 +2,10 @@
   "valueCustody": {
     "direct": [],
     "external": [],
-    "accountingOnly": []
+    "accountingOnly": [],
+    "ledgers": [],
+    "custodiedAssets": [],
+    "custodyNote": ""
   },
   "feeExtractionPoints": [],
   "accountingModel": "",

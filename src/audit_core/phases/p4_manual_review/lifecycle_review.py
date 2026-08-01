@@ -181,14 +181,24 @@ def _pick_invariant(hazard: str, state: str, candidates: list[str]) -> str:
     return _DEFAULT_INVARIANT.get(hazard, _DEFAULT_INVARIANT["transition-guard"])
 
 
-def run_lifecycle_review(attack_surface: dict | None) -> dict:
+def run_lifecycle_review(
+    attack_surface: dict | None,
+    state_machines: dict | None = None,
+) -> dict:
     """Build the lifecycle-state review lane from ``attack-surface.json``.
+
+    ``state_machines`` is ``state-machine-analysis.json``. Its ``nonEnumLifecycles``
+    are folded in, because a lifecycle encoded in a sentinel field or a mapping
+    commitment never reaches ``attack-surface.lifecycle`` — which is why this lane
+    reported "nothing to review here" on a contract with a textbook
+    prepared → fulfilled|cancelled machine. (#3309)
 
     Returns a ``LifecycleReview`` payload.
     """
     if not isinstance(attack_surface, dict):
         attack_surface = {}
-    states = _as_list(attack_surface.get("lifecycle"))
+    states = list(_as_list(attack_surface.get("lifecycle")))
+    states.extend(_states_from_shapes(state_machines))
     upstream_inv = [
         i for i in _as_list(attack_surface.get("invariants")) if isinstance(i, str)
     ]
@@ -229,10 +239,42 @@ def run_lifecycle_review(attack_surface: dict | None) -> dict:
             f"hazards: {', '.join(sorted({x.hazard for x in items}))}"
         )
     else:
-        notes = "no lifecycle states in the attack surface; nothing to review here"
+        searched = ", ".join(
+            str(x) for x in ((state_machines or {}).get("shapesSearched") or [])
+        )
+        notes = (
+            "no lifecycle states found"
+            + (f" in any of the shapes searched ({searched})" if searched else
+               " in the attack surface")
+            + " — 'none detected', not 'only one encoding was considered'"
+        )
 
     # Count reviewed states, not raw entries — skipped non-dict / nameless
     # entries must not inflate the count past the number actually reviewed.
     # (#1921; entry/exit-less states are now reviewed rather than skipped, #2370)
     result = LifecycleReview(items=items, stateCount=len(items), notes=notes)
     return result.to_dict()
+
+
+def _states_from_shapes(state_machines: dict | None) -> list[dict]:
+    """Non-enum lifecycles as reviewable states. (#3309)
+
+    Each shape already names the functions that gate entry and the ones that
+    complete — exactly the entry/exit pair this lane classifies — so the mapping
+    is direct rather than a re-derivation.
+    """
+    rows = (state_machines or {}).get("nonEnumLifecycles")
+    if not isinstance(rows, list):
+        return []
+    out: list[dict] = []
+    for row in rows:
+        if not isinstance(row, dict) or not row.get("stateVariable"):
+            continue
+        out.append({
+            "state": f"{row.get('stateVariable')} ({row.get('shape', '')})",
+            "entryFunctions": list(row.get("entryGuards") or []),
+            "exitFunctions": list(row.get("completingWrites") or []),
+            "terminal": False,
+            "note": row.get("note", ""),
+        })
+    return out

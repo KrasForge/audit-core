@@ -105,7 +105,7 @@ def run_slither_printers(
         anywhere downstream and cost a full ~300 s Slither invocation per audit.
     """
 
-    from audit_core.runner import run, which
+    from audit_core.runner import run, slither_compile_flags, which
     from audit_core.runner import save_raw as _save
 
     result_data: dict = {"unguarded_writes": [], "high_complexity": []}
@@ -117,7 +117,8 @@ def run_slither_printers(
     import json as _json
 
     # ── vars-and-auth ───────────────────────────────────────────────
-    cmd_va = ["slither", ".", "--print", "vars-and-auth", "--json", "-"]
+    cmd_va = ["slither", ".", "--print", "vars-and-auth", "--json", "-",
+              *slither_compile_flags(repo)]
     _log("slither --print vars-and-auth")
     res = run(cmd_va, cwd=repo, timeout=300)
     combined = (res.stdout or "") + "\n" + (res.stderr or "")

@@ -24,6 +24,7 @@ from audit_core.models import (
     StaticAnalysisRun,
 )
 
+from ._sa_merge import merge_runs
 from ._solparse import line_of as _line_of
 from ._solparse import strip_noncode
 
@@ -500,7 +501,6 @@ def fold_into_static_analysis(
     the existing triage and severity pipeline like any other static-analysis run.
     """
     data = dict(existing) if existing else StaticAnalysis().to_dict()
-    runs = list(data.get("runs") or [])
-    runs.append(asdict(build_run(findings)))
-    data["runs"] = runs
+    # Replace this tool's row rather than appending a duplicate on a re-run. (#3290)
+    data["runs"] = merge_runs(data.get("runs"), [asdict(build_run(findings))])
     return data

@@ -1,0 +1,177 @@
+"""Shared merge semantics for ``static-analysis.json``'s ``runs`` array. (#3290)
+
+Every Phase-3 producer folds its rows into one shared artefact, so the merge rule
+is a cross-cutting concern rather than each producer's private business. Two
+failure modes motivated pulling it out:
+
+**Wholesale overwrite.** ``standard_static_analyzers`` built a fresh
+:class:`StaticAnalysis` from only its own runs and the CLI wrote it with
+``_emit(path, result.to_dict())``. Run after ``scan_all`` — the order the p3 skill
+documents is analyzers *first*, but nothing enforced it — that discarded all 65
+source-level detector rows silently, and the artefact then read as though only the
+wrapped analyzers had ever run. Coverage loss with no error and no ``skippedReason``
+is the worst shape a triage artefact can take.
+
+**Append-only duplication.** Both fold helpers did ``runs.append(...)``
+unconditionally, so re-running a producer stacked a second row for the same tool
+instead of refreshing it. A re-run to recover from the overwrite above grew the
+array 74 → 85 → 90 with duplicate ``stuck-value-scan`` / ``code-hygiene-scan``
+rows, double-counting their findings in every downstream tally.
+
+:func:`merge_runs` fixes both: rows are keyed by ``tool`` and replaced in place
+(preserving original ordering, so a re-run does not reshuffle the artefact), and
+any row the incoming producer does not own is left untouched.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+__all__ = [
+    "merge_runs", "merge_into", "annotate_source_coverage",
+    "annotate_changed_runs", "EMPTY_CORPUS_NOTE",
+]
+
+#: Recorded on every row of a pass that analysed nothing. Phrased as a verdict
+#: because that is the distinction the reader keeps losing: a detector that saw
+#: no files decided *nothing*, and must not be read as having found nothing.
+EMPTY_CORPUS_NOTE = (
+    "analysed 0 in-scope Solidity files — this result is UNDECIDED, not clean. "
+    "No source was enumerated under this repo root (no src/ or contracts/ dir, "
+    "and no nested project root found). Point the tool at the directory that "
+    "holds the contracts, or record the gap explicitly."
+)
+
+
+def annotate_source_coverage(
+    runs: list[dict], repo: Path | None, sources_analysed: int | None = None,
+) -> list[dict]:
+    """Stamp corpus size onto *runs*, and fail loudly when the corpus was empty.
+
+    ``StaticAnalysisRun`` has carried ``analysedTargets`` / ``coverageLimitation``
+    since #3280, but the source-level folds never populated them — so a pass over
+    an empty corpus emitted ``status: "ok"``, ``findings: []``, ``degraded: false``,
+    which is byte-identical to a clean run over the whole target. That is how a
+    container repo root (see ``fork_delta.source_roots``) produced a 60-detector
+    "clean" triage while hiding 255 findings.
+
+    Populating the count is the general defence: any future enumeration bug shows
+    up as ``analysedTargets: 0`` rather than as a pass. (#3341)
+    """
+    if repo is None and sources_analysed is None:
+        return runs
+    if sources_analysed is None:
+        from audit_core.phases.p1_fingerprinting.fork_delta import iter_source_paths
+
+        sources_analysed = len(iter_source_paths(Path(repo)))  # type: ignore[arg-type]
+    for run in runs:
+        run["analysedTargets"] = sources_analysed
+        run["totalTargets"] = sources_analysed
+        if sources_analysed == 0:
+            # `error`, not `ok`: downstream triage and `validate` both treat a
+            # non-ok row as something a human must look at, which is exactly the
+            # handling an undecided pass needs.
+            run["status"] = "error"
+            if not run.get("error"):
+                run["error"] = "no in-scope Solidity enumerated"
+            if not run.get("coverageLimitation"):
+                run["coverageLimitation"] = EMPTY_CORPUS_NOTE
+    return runs
+
+
+def _tool_of(run: Any) -> str:
+    """The ``tool`` key of a run, whether it is a dict or a dataclass-ish object."""
+    if isinstance(run, dict):
+        return str(run.get("tool") or "")
+    return str(getattr(run, "tool", "") or "")
+
+
+def merge_runs(
+    existing: list[dict] | None, incoming: list[dict] | None,
+) -> list[dict]:
+    """Return *existing* with *incoming* folded in, replacing rows by ``tool``.
+
+    A tool already present keeps its position and gets the new row's contents; a
+    tool not present is appended in *incoming* order. Rows in *existing* that
+    *incoming* does not mention survive untouched — that is what stops one
+    producer from erasing another's coverage.
+
+    An incoming row with a blank ``tool`` cannot be keyed, so it is appended
+    rather than dropped: losing a finding is worse than an unkeyed duplicate.
+    """
+    # Collapse duplicates already present in *existing* as well. An artefact
+    # written before this helper existed can carry several rows for one tool (the
+    # append-only fold stacked them), and keying only the first occurrence would
+    # leave the stale copies in place to be double-counted forever. The last
+    # occurrence wins — it is the most recent run — but it takes the earliest
+    # position so the artefact's row order stays stable across merges.
+    merged: list[dict] = []
+    index: dict[str, int] = {}
+    for run in existing or []:
+        row = dict(run)
+        tool = _tool_of(row)
+        if tool and tool in index:
+            merged[index[tool]] = row
+            continue
+        if tool:
+            index[tool] = len(merged)
+        merged.append(row)
+
+    for run in incoming or []:
+        row = dict(run)
+        tool = _tool_of(row)
+        if tool and tool in index:
+            merged[index[tool]] = row
+        else:
+            if tool:
+                index[tool] = len(merged)
+            merged.append(row)
+    return merged
+
+
+def merge_into(existing: dict | None, incoming: dict) -> dict:
+    """Fold an *incoming* static-analysis doc into *existing*, preserving coverage.
+
+    ``runs`` merges by tool via :func:`merge_runs`. Every other key is taken from
+    *incoming* when it carries a truthy value, so a producer that computed a
+    field (``notes``, ``reentrancyLockScope``) updates it while a producer that
+    left it empty does not blank out what another one found.
+
+    ``degraded`` is the exception and is OR-ed: the artefact is degraded if *any*
+    contributing producer degraded, because a later clean producer does not
+    restore the coverage an earlier failed one lost.
+    """
+    if not existing:
+        return dict(incoming)
+    out = dict(existing)
+    out["runs"] = merge_runs(existing.get("runs"), incoming.get("runs"))
+    for key, value in incoming.items():
+        if key in ("runs", "degraded"):
+            continue
+        if value or key not in out:
+            out[key] = value
+    out["degraded"] = bool(existing.get("degraded")) or bool(incoming.get("degraded"))
+    return out
+
+
+def annotate_changed_runs(
+    before: list[dict], after: list[dict], repo: Path | None,
+) -> list[dict]:
+    """Coverage-stamp only the rows a producer just added or replaced.
+
+    The 69 per-detector modules each carry their own ``fold_into_static_analysis``
+    with the tool name inlined, so there is no single fold to thread *repo*
+    through. Diffing the runs array around the call identifies this producer's
+    rows without touching all 69 — and leaves rows folded from a *different* repo
+    root (a container's sub-projects, merged into one artefact) with the corpus
+    size they were actually produced with. (#3341)
+    """
+    unchanged = {id(r): r for r in before}
+    seen_before = [r for r in before if isinstance(r, dict)]
+    changed = [
+        r for r in after
+        if isinstance(r, dict) and id(r) not in unchanged and r not in seen_before
+    ]
+    annotate_source_coverage(changed, repo)
+    return after

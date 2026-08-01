@@ -12,7 +12,7 @@ pranked actor functions drive the in-scope entry points under the fuzzer.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from audit_core.dyn_dedupe import dedupe_dynamic_results
@@ -578,8 +578,36 @@ def generate_handler(
     an invariant). Value-flow handlers (the deposit / withdraw families) bump a
     public ghost accumulator on success, so conservation invariants have a
     protocol-untracked running total to reference (doc 5.3 §3.2).
+
+    The **structural families' accessors** (``heldTotal`` / ``ledgerTotal`` /
+    ``maxListLen``) are emitted here too. They were not, so every family
+    invariant called a handler member that did not exist and the suite could not
+    build — the aggregate is what makes those properties *ground*, so without it
+    the family is not merely unchecked, it is unbuildable. (#3304)
     """
+    from audit_core.phases.p5_dynamic_analysis.invariant_families import (
+        IERC20_LIKE,
+        derive,
+        fund_actors_accessor,
+    )
+
     state_changing = _driven_entry_points(entry_points)
+    facts, families = derive(source_text or "")
+    accessors: list[str] = []
+    seen_accessors: set[str] = set()
+    for fam in families:
+        for acc in fam.handler_accessors:
+            key = acc.strip()
+            if key and key not in seen_accessors:
+                seen_accessors.add(key)
+                accessors.append(acc)
+    # `deal` is forge-std StdCheats; the pre-0.8 shim does not carry it, so a
+    # target that needs the shim keeps the un-funded behaviour rather than a
+    # suite that will not compile.
+    if facts.token_accessor and not needs_shim(_compatible_pragma(source_text)):
+        accessors.append(fund_actors_accessor(facts.token_accessor))
+    needs_ierc20 = any("IERC20Like" in a for a in accessors)
+
     lines = [
         "// SPDX-License-Identifier: UNLICENSED",
         f"pragma solidity {_compatible_pragma(source_text)};",
@@ -592,6 +620,7 @@ def generate_handler(
         f'import {{{target_contract}}} from "{import_path}";',
         f'import "{import_path}";',
         "",
+        *([IERC20_LIKE, ""] if needs_ierc20 else []),
         "contract Handler is Test {",
         f"    {target_contract} internal target;",
         "    address[] internal actors;",
@@ -630,6 +659,9 @@ def generate_handler(
             nested=nested,
             converter=_share_converter(source_text, target_contract),
         )
+    for acc in accessors:
+        lines.append("")
+        lines.append(acc)
     lines.append("}")
     return "\n".join(lines) + "\n"
 
@@ -713,6 +745,120 @@ def ghost_invariants(
         "(a legitimate fee or donation sink that moves assets out of "
         f"{total}() will also trip it; triage the counterexample's trace)",
     )]
+
+
+_TARGET_CALL_RE = re.compile(r"\btarget\s*\.\s*([A-Za-z_]\w*)\s*\(")
+
+# Getters a well-known base contributes, keyed by a substring of the base name.
+# `_exposes_getter` is scoped to the target's own body (deliberately — see
+# #1803), so an inherited getter looks absent. `invariant_library`'s
+# `_may_inherit_getters` answers the coarser "could *any* base carry token
+# getters", and its `_NON_TOKEN_BASE_RE` excludes anything ending `Upgradeable`
+# — which drops `ERC20Upgradeable`, a base that plainly does supply
+# `totalSupply`/`balanceOf`. Answering per member instead of per contract is what
+# lets `totalSupply` stay encodable on an OZ-upgradeable target while
+# `convertToAssets` is correctly demoted. Ordered longest-first so `ERC4626`
+# is tested before `ERC20` cannot mis-bind. (#3301)
+_BASE_GETTERS: tuple[tuple[str, frozenset[str]], ...] = (
+    ("ERC4626", frozenset({
+        "asset", "totalAssets", "convertToShares", "convertToAssets",
+        "previewDeposit", "previewMint", "previewWithdraw", "previewRedeem",
+        "maxDeposit", "maxMint", "maxWithdraw", "maxRedeem",
+        "totalSupply", "balanceOf", "allowance", "decimals", "name", "symbol",
+    })),
+    ("ERC20", frozenset({
+        "totalSupply", "balanceOf", "allowance", "decimals", "name", "symbol",
+    })),
+    ("ERC721", frozenset({
+        "balanceOf", "ownerOf", "getApproved", "isApprovedForAll",
+        "name", "symbol", "tokenURI",
+    })),
+    ("Ownable", frozenset({"owner"})),
+    ("AccessControl", frozenset({"hasRole", "getRoleAdmin"})),
+    ("Pausable", frozenset({"paused"})),
+)
+
+
+def _members_from_bases(source: str) -> frozenset[str]:
+    """Getters the primary contract's declared bases plausibly supply. (#3301)"""
+    from audit_core.phases.p5_dynamic_analysis.invariant_library import _base_list
+
+    out: set[str] = set()
+    for base in _base_list(source):
+        for marker, members in _BASE_GETTERS:
+            if marker.lower() in base.lower():
+                out |= members
+                break  # longest-first: the first marker that matches wins
+    return frozenset(out)
+
+
+def _uncallable_members(
+    expression: str, source_text: str, target_contract: str,
+) -> list[str]:
+    """Members an *expression* calls on ``target`` that the target does not expose.
+
+    ``invariant_library`` validates its own templates against the target's real
+    getters (`_has_getter` / `_callable_or_inherited`, #1803 / #2315), but a
+    **p2-derived** invariant carries a hard-coded ``expression`` that was never
+    checked against the target at all — ``_is_machine_checked`` accepted any
+    non-empty string. So ``acc-3``'s ERC-4626 expression
+    (``target.convertToAssets(target.totalSupply()) <= target.totalAssets()``)
+    was emitted onto an ``ATokenYieldSource`` that implements none of those, and
+    ``forge build`` failed with *Member "convertToAssets" not found*.
+
+    Because the generated files land inside the target's own ``test`` tree, that
+    broke the build for the **whole repository** — every other test in the
+    workspace, not just this suite — and ``gen_invariants`` still reported
+    ``encodableInvariants: 1``. The true figure was 0. (#3301)
+
+    Empty *source_text* returns no complaints: with nothing to check against,
+    refusing to encode would silently drop every derived property.
+    """
+    if not expression.strip() or not source_text or not target_contract:
+        return []
+    wanted = {m.group(1) for m in _TARGET_CALL_RE.finditer(expression)}
+    if not wanted:
+        return []
+    inherited = _members_from_bases(source_text)
+    # Demote only what is *provably* absent: missing from the target's own body
+    # AND not supplied by a recognised base. The burden is deliberately on
+    # proving absence — base sources are usually in another file, and demoting a
+    # genuinely encodable property would trade one silent wrongness for another.
+    return sorted(
+        n for n in wanted
+        if n not in inherited
+        and not _exposes_getter(source_text, target_contract, n)
+    )
+
+
+def _demote_uncompilable(
+    invariants: list[Invariant], source_text: str, target_contract: str,
+) -> tuple[list[Invariant], list[dict]]:
+    """Strip expressions that would not compile, keeping the prose. (#3301)
+
+    Demoted invariants stay in the suite as non-asserting stubs, exactly as a
+    prose-only invariant does, so the suite still builds and the machine-checked
+    count tells the truth instead of counting a property that never compiled.
+    """
+    kept: list[Invariant] = []
+    demoted: list[dict] = []
+    for inv in invariants:
+        missing = _uncallable_members(inv.expression, source_text, target_contract)
+        if not missing:
+            kept.append(inv)
+            continue
+        demoted.append({
+            "id": inv.id,
+            "missingMembers": missing,
+            "expression": inv.expression,
+            "reason": (
+                f"{target_contract} does not expose {', '.join(missing)}; "
+                f"encoding this would fail `forge build` for the whole repo, so "
+                f"it is recorded as descriptive-only rather than machine-checked"
+            ),
+        })
+        kept.append(replace(inv, expression=""))
+    return kept, demoted
 
 
 def _is_machine_checked(inv: Invariant) -> bool:
@@ -864,7 +1010,20 @@ def generate_invariants(
         *_deploy_target(target_contract, constructor_params),
         "        handler = new Handler(target);",
     ]
-    lines += _setup_wiring(handlers, deal_eth)
+    # Mirrors `generate_handler`'s condition exactly: `fundActors` exists on the
+    # handler only when the target names a token and the pre-0.8 shim is not in
+    # play, and calling a member that does not exist is a compile error.
+    from audit_core.phases.p5_dynamic_analysis.invariant_families import (
+        extract_facts,
+    )
+
+    lines += _setup_wiring(
+        handlers, deal_eth,
+        fund_tokens=bool(
+            extract_facts(source_text or "").token_accessor
+            and not needs_shim(_compatible_pragma(source_text))
+        ),
+    )
     lines.append("    }")
 
     seen: set[str] = set()
@@ -915,9 +1074,21 @@ def _deploy_target(
     ]
 
 
-def _setup_wiring(handlers: list[str], deal_eth: str) -> list[str]:
-    """Realistic fuzz setup: fund actors and restrict the fuzzed selectors."""
+def _setup_wiring(
+    handlers: list[str], deal_eth: str, *, fund_tokens: bool = False,
+) -> list[str]:
+    """Realistic fuzz setup: fund actors and restrict the fuzzed selectors.
+
+    ``fund_tokens`` also gives every actor a balance of the target's own token
+    plus an allowance. Without it the campaign is vacuous on any token-custody
+    protocol — the actors hold nothing, every value path reverts and is swallowed,
+    and 0 violations means "nothing was exercised", not "nothing is broken". The
+    call is wrapped in try/catch so a token whose balance slot ``deal`` cannot
+    find degrades to the old behaviour rather than failing setUp. (#3304)
+    """
     lines = [f"        vm.deal(address({a}), {deal_eth});" for a in _ACTORS]
+    if fund_tokens:
+        lines.append("        try handler.fundActors() {} catch {}")
     if handlers:
         lines.append(f"        bytes4[] memory selectors = new bytes4[]({len(handlers)});")
         for i, name in enumerate(handlers):
@@ -1037,11 +1208,28 @@ def _to_violations(failures: list[dict]) -> list[dict]:
             "tool": "forge",
             "counterexample": f["reason"],
             "severity": "high",
-            "findingId": "",
+            # A regression property is named `reg_<findingId>_<family>` (the
+            # Solidity identifier form of `reg-F-002-fam-solvency`), so a break
+            # can be pointed back at the confirmed finding it regressed instead
+            # of arriving as an anonymous high. That link is the whole value of
+            # the regression net — without it a re-break reads as a new bug.
+            # (#3304)
+            "findingId": _regressed_finding_id(f["name"]),
         }
         for f in failures
         if not _is_unimplemented(f)
     ]
+
+
+#: `invariant_reg_F_002_fam_solvency` → `F-002`. Keyed on the id shape the
+#: regression producer mints, so an ordinary invariant never matches.
+_REGRESSION_NAME_RE = re.compile(r"^invariant_reg_([A-Za-z]+)_(\d+)_fam_")
+
+
+def _regressed_finding_id(name: str) -> str:
+    """The finding id a regression property was derived from, or ``""``."""
+    m = _REGRESSION_NAME_RE.match(name)
+    return f"{m.group(1)}-{m.group(2)}" if m else ""
 
 
 def _to_unimplemented_runs(failures: list[dict]) -> list[dict]:
@@ -1189,6 +1377,13 @@ def write_harness(
             g for g in ghost_invariants(entry_points, source_text, target_contract)
             if g.id not in seen_ids and g.expression.strip() not in seen_exprs
         ]
+    # Demote any invariant whose expression calls a member the target does not
+    # expose, *before* the suite and the coverage split are computed — otherwise
+    # the generated file breaks `forge build` for the whole repo and the reported
+    # machine-checked count is a property that never compiled. (#3301)
+    invariants, demoted = _demote_uncompilable(
+        list(invariants), source_text, target_contract,
+    )
     (repo / "test" / "audit-core").mkdir(parents=True, exist_ok=True)
     # A pre-0.8 target cannot compile forge-std, and these files land inside the
     # target's own `test` tree — so without the shim the generated suite breaks
@@ -1228,14 +1423,37 @@ def write_harness(
         "encodableInvariants": encodable,
         "derivedInvariants": derived,
         "familyGapSuspected": family_gap,
+        # Reframed from "a template is missing" to "the remainder is out of reach
+        # of ANY generic generator". Under-coverage here is the expected steady
+        # state, not a failure: of 480 labelled real bugs, 62% are S-class (need a
+        # high-level semantic spec) and ~12% overall are reachable by a
+        # consequence-observing family at all. Reading it as a defect trains the
+        # reader to ignore it — and the one thing that must not be ignored is the
+        # `encodable == 0` case, which really does assert nothing. (#3304)
         "familyGapReason": (
             f"only {encodable} of {derived} derived invariant(s) could be encoded as "
-            f"a checkable assertion — no protocol-type template in invariant_library "
-            f"matched {target_contract}, so the generated suite asserts "
+            f"a checkable assertion, so the generated suite asserts "
             f"{'NOTHING' if encodable == 0 else 'almost nothing'}. An absence of "
-            f"violations from it is unverified, not clean. Add a template family for "
-            f"this target's shape (see #3268), or encode the properties by hand."
+            f"violations from it is unverified, not clean. The remainder is not a "
+            f"missing template: a property that needs a high-level semantic spec "
+            f"is out of reach of any generic generator, and belongs to the review "
+            f"lanes. What this suite CAN carry for those is a regression property "
+            f"per confirmed finding (see regression_properties, #3304)."
         ) if family_gap else "",
+        # What the suite is *for*, stated in the manifest so a reader is not left
+        # to infer it from a coverage number. (#3304)
+        "role": (
+            "regression net + structural net: a property per confirmed finding, "
+            "plus the structural families the target's own shape supports. NOT a "
+            "discovery tool — generic invariant generation reaches ~12% of real "
+            "bugs by construction."
+        ),
+        "coverageAgainstReachable": (
+            f"{encodable} of {derived} derived properties are machine-checked. "
+            f"State this against what a generic oracle can REACH, not against the "
+            f"bug count: the remaining properties (and the S-class bugs they would "
+            f"not have caught anyway) are the review lanes' job."
+        ),
         # The functions actually driven — mirrors the handler's filter so the
         # manifest doesn't advertise entry points the suite skipped as
         # un-constructable (out-of-scope struct params). (#1963)
@@ -1246,8 +1464,18 @@ def write_harness(
         "machineChecked": coverage["machineChecked"],
         "descriptiveOnly": coverage["descriptiveOnly"],
         "invariantCoverage": coverage,
+        # Properties that carried an expression but could not be encoded against
+        # this target. Reported rather than dropped: silently demoting them would
+        # make an un-encodable property indistinguishable from one that was never
+        # derived, and the whole point of the coverage split is that the two are
+        # different. (#3301)
+        "demotedInvariants": demoted,
         "generatedFiles": [_HANDLER_REL, _SUITE_REL],
         "scaffoldPath": _SUITE_REL,
+        # The import path the suite was generated against. Emitted so a sibling
+        # generator (the scenario seed suite, #3320) targets the same contract
+        # by the same path instead of re-deriving it and risking a mismatch.
+        "importPath": import_path,
         # `degraded` rather than `generated` when nothing is checkable: the files
         # exist, but the campaign they describe cannot decide any property.
         "status": "degraded" if family_gap else "generated",
@@ -1775,6 +2003,7 @@ def _augment_with_library(
     Deduplicated by both expression and id, so a library template that an
     artefact already supplied is not emitted twice.
     """
+    from audit_core.phases.p5_dynamic_analysis.invariant_families import derive
     from audit_core.phases.p5_dynamic_analysis.invariant_library import (
         library_invariants,
     )
@@ -1782,12 +2011,29 @@ def _augment_with_library(
     seen_expr = {i.expression.strip() for i in invariants if i.expression.strip()}
     seen_ids = {i.id for i in invariants}
     merged = list(invariants)
-    for inv in library_invariants(source_text):
+
+    def _add(inv: Invariant) -> None:
         if inv.expression.strip() in seen_expr or inv.id in seen_ids:
-            continue
+            return
         seen_expr.add(inv.expression.strip())
         seen_ids.add(inv.id)
         merged.append(inv)
+
+    for inv in library_invariants(source_text):
+        _add(inv)
+
+    # Structural families (#3306). Keyed on what the contract is *made of* — a
+    # ledger mapping, a caller-growable list, an allowance to a caller-chosen
+    # spender — rather than on which of 11 DeFi protocols it resembles. Measured
+    # across 102 Code4rena targets, the shape-keyed library alone left 79% of
+    # them with zero machine-checkable invariants; adding these takes that to
+    # 19%. Authored once as SpecIR terms and lowered per backend.
+    _, families = derive(source_text)
+    for fam in families:
+        if fam.expression:
+            _add(Invariant(
+                id=fam.id, expression=fam.expression, description=fam.description,
+            ))
     return merged
 
 
@@ -1824,6 +2070,7 @@ def generate_from_repo(
     target_name: str | None = None,
     seed_library: bool = True,
     derivation: dict | None = None,
+    findings: dict | None = None,
 ) -> dict:
     """Pick a target, extract its entry points and invariants, write the suite.
 
@@ -1877,10 +2124,51 @@ def generate_from_repo(
         invariants = _augment_with_library(invariants, text)
     if derivation:
         invariants = _augment_with_derivation(invariants, derivation, contract)
+    # The regression net: a property per CONFIRMED finding, folded in ahead of the
+    # write so it is asserted and counted like any other invariant. This is the
+    # path that did not exist — there was no way to get from a finding to a
+    # property, which is the one role where property-based testing genuinely earns
+    # its keep. (#3304)
+    invariants, regression_report = _augment_with_regression(
+        invariants, findings, text,
+    )
     ctor = _constructor_params(text, contract)
-    return write_harness(
+    manifest = write_harness(
         repo, contract, path, eps, invariants, constructor_params=ctor,
         source_text=text, seed_ghosts=seed_library)
+    manifest["regressionNet"] = regression_report
+    return manifest
+
+
+def _augment_with_regression(
+    invariants: list[Invariant],
+    findings: dict | None,
+    source_text: str,
+) -> tuple[list[Invariant], dict]:
+    """Fold a regression property per confirmed finding into the suite. (#3304)
+
+    Returns the augmented invariant list and the regression-net report. With no
+    findings this is a no-op with an empty report — the regression net is only
+    meaningful once Phase 4 has confirmed something.
+    """
+    from audit_core.phases.p5_dynamic_analysis.regression_properties import (
+        build_report,
+        regression_properties,
+    )
+
+    rows = (findings or {}).get("findings")
+    rows = [f for f in rows if isinstance(f, dict)] if isinstance(rows, list) else []
+    props, unmapped = regression_properties(rows, source_text)
+    report = build_report(props, unmapped)
+
+    seen = {inv.id for inv in invariants}
+    out = list(invariants)
+    for prop in props:
+        if prop.id in seen or not prop.expression:
+            continue
+        seen.add(prop.id)
+        out.append(Invariant(prop.id, prop.expression, prop.description))
+    return out, report
 
 
 def fold_into_test_results(existing: dict | None, result: dict) -> dict:

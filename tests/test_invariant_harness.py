@@ -849,3 +849,110 @@ class TestFamilyGapMinorityThreshold:
         m = _write(tmp_path, [Invariant("a", "", "no expression")])
         assert m["familyGapSuspected"] is True
         assert "NOTHING" in m["familyGapReason"]
+
+
+# ── a derived expression must compile against the target (#3301) ───────────
+
+class TestDemoteUncompilableInvariants:
+    """`_is_machine_checked` accepted any non-empty expression string.
+
+    `invariant_library` validates its own templates against the target's real
+    getters (#1803 / #2315), but a **p2-derived** invariant carries a hard-coded
+    expression that was never checked against the target at all. So `acc-3`'s
+    ERC-4626 expression was emitted onto an `ATokenYieldSource` implementing none
+    of it, and `forge build` failed with *Member "convertToAssets" not found*.
+    Because the generated files land inside the target's own `test` tree, that
+    broke the build for the whole repository — and `gen_invariants` still
+    reported `encodableInvariants: 1` when the true figure was 0.
+    """
+
+    ATOKEN_SRC = (
+        "pragma solidity 0.6.12;\n"
+        "contract ATokenYieldSource is ERC20Upgradeable, IProtocolYieldSource, "
+        "AssetManager, ReentrancyGuardUpgradeable {\n"
+        "  function supplyTokenTo(uint256 a, address to) external {}\n"
+        "}\n"
+    )
+    ACC3 = "target.convertToAssets(target.totalSupply()) <= target.totalAssets()"
+
+    def _write(self, tmp_path, invariants):
+        return write_harness(
+            tmp_path, "ATokenYieldSource", "contracts/X.sol", [], invariants,
+            source_text=self.ATOKEN_SRC, seed_ghosts=False,
+        )
+
+    def test_uncompilable_expression_is_demoted_not_asserted(self, tmp_path) -> None:
+        m = self._write(tmp_path, [Invariant("acc-3", self.ACC3, "share solvency")])
+
+        assert m["encodableInvariants"] == 0
+        assert m["machineChecked"] == []
+        assert m["descriptiveOnly"] == ["acc-3"]
+        suite = (tmp_path / "test" / "audit-core" / "Invariants.t.sol").read_text()
+        assert "assertTrue(target.convertToAssets" not in suite
+
+    def test_the_demotion_is_reported_not_silent(self, tmp_path) -> None:
+        """A demoted property must stay distinguishable from a never-derived one."""
+        m = self._write(tmp_path, [Invariant("acc-3", self.ACC3, "share solvency")])
+
+        [dm] = m["demotedInvariants"]
+        assert dm["id"] == "acc-3"
+        assert dm["missingMembers"] == ["convertToAssets", "totalAssets"]
+        assert dm["expression"] == self.ACC3
+        assert "does not expose" in dm["reason"]
+
+    def test_an_inherited_getter_stays_encodable(self, tmp_path) -> None:
+        """`totalSupply`/`balanceOf` come from ERC20Upgradeable and must survive.
+
+        `_exposes_getter` is body-scoped so they look absent, and
+        `invariant_library._NON_TOKEN_BASE_RE` excludes anything ending
+        `Upgradeable` — so a per-*contract* inheritance check would demote a
+        genuinely encodable property, trading one silent wrongness for another.
+        """
+        m = self._write(tmp_path, [
+            Invariant("erc20-supply",
+                      "target.balanceOf(address(0)) <= target.totalSupply()",
+                      "inherited from ERC20Upgradeable"),
+        ])
+        assert m["machineChecked"] == ["erc20-supply"]
+        assert m["demotedInvariants"] == []
+        suite = (tmp_path / "test" / "audit-core" / "Invariants.t.sol").read_text()
+        assert "assertTrue(target.balanceOf(address(0)) <= target.totalSupply()" in suite
+
+    def test_mixed_set_keeps_the_good_one(self, tmp_path) -> None:
+        m = self._write(tmp_path, [
+            Invariant("acc-3", self.ACC3, "share solvency"),
+            Invariant("erc20-supply",
+                      "target.balanceOf(address(0)) <= target.totalSupply()", "ok"),
+        ])
+        assert m["encodableInvariants"] == 1
+        assert m["machineChecked"] == ["erc20-supply"]
+        assert [d["id"] for d in m["demotedInvariants"]] == ["acc-3"]
+
+    def test_prose_only_invariants_are_untouched(self, tmp_path) -> None:
+        m = self._write(tmp_path, [Invariant("acc-1", "", "prose only")])
+        assert m["demotedInvariants"] == []
+        assert m["descriptiveOnly"] == ["acc-1"]
+
+    def test_absent_source_text_demotes_nothing(self, tmp_path) -> None:
+        """With nothing to check against, refusing to encode would drop everything."""
+        m = write_harness(
+            tmp_path, "Whatever", "contracts/X.sol", [],
+            [Invariant("acc-3", self.ACC3, "share solvency")],
+            source_text="", seed_ghosts=False,
+        )
+        assert m["demotedInvariants"] == []
+        assert m["machineChecked"] == ["acc-3"]
+
+    def test_a_real_erc4626_target_keeps_its_expression(self, tmp_path) -> None:
+        """The common `contract MyVault is ERC4626` shape must still encode."""
+        src = ("pragma solidity 0.8.20;\n"
+               "contract MyVault is ERC4626 {\n"
+               "  function deposit(uint256 a, address to) external {}\n"
+               "}\n")
+        m = write_harness(
+            tmp_path, "MyVault", "contracts/V.sol", [],
+            [Invariant("acc-3", self.ACC3, "share solvency")],
+            source_text=src, seed_ghosts=False,
+        )
+        assert m["machineChecked"] == ["acc-3"]
+        assert m["demotedInvariants"] == []

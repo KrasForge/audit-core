@@ -16,6 +16,7 @@ Pass ``fingerprint={"framework": "soroban"}`` to activate Soroban paths.
 from __future__ import annotations
 
 import json
+import os
 import re
 import textwrap
 from pathlib import Path
@@ -30,7 +31,15 @@ from audit_core.phases.p1_fingerprinting.forge_coverage import (
     parse_forge_coverage,
     records_to_test_coverage,
 )
-from audit_core.runner import log, run, save_raw, which
+from audit_core.runner import (
+    FORK_ENV,
+    exposed_credentials,
+    log,
+    run,
+    save_raw,
+    which,
+)
+from audit_core.untrusted import untrusted_build_gate
 
 PHASE = "5A"
 
@@ -223,6 +232,45 @@ def parse_hardhat_test_json(raw: str) -> ExistingSuiteResults:
     return results
 
 
+#: Hardhat rejecting the JSON reporter outright. `--reporter` is not a `test`
+#: task param on Hardhat < ~2.11, so the command dies with HH305 before running
+#: a single test — and the JSON parser then sees no tests, which #1123's
+#: non-zero-exit-with-no-tests rule stamps "compile-failed". A healthy 445-test
+#: suite is reported as a codebase that does not compile. (#3333)
+_HARDHAT_NO_REPORTER_RE = re.compile(
+    r"HH305|[Uu]nrecognized param\s+--reporter", re.IGNORECASE
+)
+
+#: mocha's default (spec) reporter epilogue: "445 passing (25s)", "1 failing",
+#: "2 pending". Each is optional and they appear on separate lines.
+_MOCHA_PASSING_RE = re.compile(r"^\s*(\d+)\s+passing\b", re.MULTILINE)
+_MOCHA_FAILING_RE = re.compile(r"^\s*(\d+)\s+failing\b", re.MULTILINE)
+_MOCHA_PENDING_RE = re.compile(r"^\s*(\d+)\s+pending\b", re.MULTILINE)
+
+
+def parse_hardhat_spec_output(raw: str) -> ExistingSuiteResults:
+    """Parse mocha's default (spec) reporter epilogue. (#3333)
+
+    The fallback for a Hardhat too old to accept ``--reporter json``. Only the
+    tallies are recoverable this way — mocha's spec output interleaves failure
+    text with the tree, so ``failedTests`` stays empty rather than being filled
+    with guesses.
+    """
+    results = ExistingSuiteResults(framework="hardhat")
+    if not raw or not raw.strip():
+        return results
+
+    def _count(pattern: re.Pattern) -> int:
+        m = pattern.search(raw)
+        return int(m.group(1)) if m else 0
+
+    results.passed = _count(_MOCHA_PASSING_RE)
+    results.failed = _count(_MOCHA_FAILING_RE)
+    results.skipped = _count(_MOCHA_PENDING_RE)
+    results.totalTests = results.passed + results.failed + results.skipped
+    return results
+
+
 def parse_ape_test_json(raw: str) -> ExistingSuiteResults:
     """Parse ``ape test`` output (line-based, not JSON)."""
     results = ExistingSuiteResults(framework="ape")
@@ -364,11 +412,22 @@ def _collect_coverage(
     framework) is unavailable this degrades to a flagged, empty dict
     (``{"collected": False}``) carrying no numeric coverage — so 5B can tell
     "no data" from a genuine 0% — and never crashes. (#1122)
+
+    Measuring coverage means *executing the target's suite*, so it takes the
+    same untrusted-code gate as running it outright. (#3332)
     """
+    gate = untrusted_build_gate()
+    if not gate.allowed:
+        return {
+            "tool": f"{framework or 'unknown'} coverage",
+            "collected": False,
+            "skippedReason": gate.reason,
+        }
+
     if framework == "foundry" and which("forge"):
         cmd = ["forge", "coverage", "--report", "summary"]
         _log(f"running: {' '.join(cmd)}")
-        result = run(cmd, cwd=repo)
+        result = run(cmd, cwd=repo, sandbox=gate.sandbox, env_passthrough=FORK_ENV)
         combined = (result.stdout or "") + "\n" + (result.stderr or "")
         save_raw(output_dir, "forge-coverage", combined)
         records = parse_forge_coverage(result.stdout or "")
@@ -403,7 +462,7 @@ def _collect_coverage(
     if framework == "hardhat" and which("npx"):
         cmd = ["npx", "hardhat", "coverage"]
         _log(f"running: {' '.join(cmd)}")
-        result = run(cmd, cwd=repo)
+        result = run(cmd, cwd=repo, sandbox=gate.sandbox, env_passthrough=FORK_ENV)
         combined = (result.stdout or "") + "\n" + (result.stderr or "")
         save_raw(output_dir, "hardhat-coverage", combined)
         summary = parse_hardhat_coverage(combined)
@@ -481,11 +540,20 @@ def run_existing_test_suite(
             "project's own suite was not run",
         )
 
+    # Running the target's own suite is running the target's own code, exactly
+    # what Phase 1 gates before building. This phase never asked, so advancing
+    # one phase silently bypassed that gate. Ask the same question, the same
+    # way, and isolate the answer. (#3332)
+    gate = untrusted_build_gate()
+    if not gate.allowed:
+        return _not_run(framework, gate.reason)
+
     results: ExistingSuiteResults | None = None
     if framework == "foundry" and which("forge"):
         cmd = ["forge", "test", "--json"]
         _log(f"running: {' '.join(cmd)}")
-        result = run(cmd, cwd=repo, timeout=_SUITE_TIMEOUT)
+        result = run(cmd, cwd=repo, timeout=_SUITE_TIMEOUT, sandbox=gate.sandbox,
+                     env_passthrough=FORK_ENV)
         combined = (result.stdout or "") + "\n" + (result.stderr or "")
         save_raw(output_dir, "forge-test", combined)
         results = parse_forge_test_json(result.stdout or "")
@@ -493,15 +561,30 @@ def run_existing_test_suite(
     elif framework == "hardhat" and which("npx"):
         cmd = ["npx", "hardhat", "test", "--reporter", "json"]
         _log(f"running: {' '.join(cmd)}")
-        result = run(cmd, cwd=repo, timeout=_SUITE_TIMEOUT)
+        result = run(cmd, cwd=repo, timeout=_SUITE_TIMEOUT, sandbox=gate.sandbox,
+                     env_passthrough=FORK_ENV)
         combined = (result.stdout or "") + "\n" + (result.stderr or "")
-        save_raw(output_dir, "hardhat-test", combined)
-        results = parse_hardhat_test_json(result.stdout or "")
+        # Hardhat < ~2.11 has no `--reporter` param on the `test` task and dies
+        # with HH305 before running anything. Retry with the default reporter
+        # rather than letting "0 tests parsed" become "compile-failed". (#3333)
+        if _HARDHAT_NO_REPORTER_RE.search(combined):
+            cmd = ["npx", "hardhat", "test"]
+            _log("hardhat rejected --reporter json (HH305); retrying: "
+                 f"{' '.join(cmd)}")
+            result = run(cmd, cwd=repo, timeout=_SUITE_TIMEOUT,
+                         sandbox=gate.sandbox, env_passthrough=FORK_ENV)
+            combined = (result.stdout or "") + "\n" + (result.stderr or "")
+            save_raw(output_dir, "hardhat-test", combined)
+            results = parse_hardhat_spec_output(combined)
+        else:
+            save_raw(output_dir, "hardhat-test", combined)
+            results = parse_hardhat_test_json(result.stdout or "")
 
     elif framework == "ape" and which("ape"):
         cmd = ["ape", "test", "-q"]
         _log(f"running: {' '.join(cmd)}")
-        result = run(cmd, cwd=repo, timeout=_SUITE_TIMEOUT)
+        result = run(cmd, cwd=repo, timeout=_SUITE_TIMEOUT, sandbox=gate.sandbox,
+                     env_passthrough=FORK_ENV)
         combined = (result.stdout or "") + "\n" + (result.stderr or "")
         save_raw(output_dir, "ape-test", combined)
         results = parse_ape_test_json(combined)
@@ -514,7 +597,8 @@ def run_existing_test_suite(
         # (false negative into 5B/5C). (#1793)
         cmd = ["cargo", "test", "--all"]
         _log(f"running: {' '.join(cmd)}")
-        result = run(cmd, cwd=repo, timeout=_SUITE_TIMEOUT)
+        result = run(cmd, cwd=repo, timeout=_SUITE_TIMEOUT, sandbox=gate.sandbox,
+                     env_passthrough=FORK_ENV)
         combined = (result.stdout or "") + "\n" + (result.stderr or "")
         save_raw(output_dir, "cargo-test", combined)
         results = parse_cargo_test_output(combined)
@@ -552,9 +636,79 @@ def run_existing_test_suite(
         )
         _log(f"suite tool exited {result.returncode} with no parsed tests → compile-failed")
 
+    # A suite whose fork setup could not reach a chain did not *fail* — it never
+    # ran. Those errors surface in `before all`/`setUp` and get tallied as
+    # ordinary failures, so a healthy suite is measured as broken and 5B/5C
+    # inherit a baseline that understates it by an order of magnitude. Same
+    # "empty ≠ clean" discipline, applied to "failed ≠ broken". (#3333)
+    fork_reason = _fork_setup_failure(combined, results)
+    if fork_reason:
+        results.status = "degraded"
+        results.skippedReason = fork_reason
+        _log(fork_reason)
+
+    # What the target's own test code was actually handed. Names only.
+    results.credentialsExposed = exposed_credentials(FORK_ENV)
+    if results.credentialsExposed:
+        _log(f"fork credentials exposed to the target's suite: "
+             f"{', '.join(results.credentialsExposed)}")
+
     # Coverage report (doc 5A.1): zero-coverage entries feed 5B's gap agg.
     results.coverage = _collect_coverage(repo, framework, output_dir=output_dir)
     return results
+
+
+#: A fork/RPC endpoint that could not be reached, rather than an assertion that
+#: failed. Deliberately narrow — these are connection-level errors from the
+#: harness's own setup, not anything a contract under test can produce. (#3333)
+_FORK_FAILURE_RE = re.compile(
+    r"getaddrinfo\s+E(?:NOTFOUND|AI_AGAIN)"
+    r"|ECONNREFUSED"
+    r"|could not (?:instantiate |connect to )?fork"
+    r"|failed to get latest block"
+    r"|invalid (?:JSON-RPC response|url)"
+    r"|missing (?:rpc|fork) url"
+    r"|/v2/undefined"
+    r"|\bENOTFOUND\b",
+    re.IGNORECASE,
+)
+
+#: The setup hooks a fork is established in. A connection error inside one of
+#: these aborts every test in the suite without executing any of them.
+#: The quotes around mocha's hook name are tolerated rather than required: the
+#: JSON reporter escapes them (``\"before all\" hook``), so a pattern anchored
+#: on a bare ``"`` matched the human-readable output and never the machine
+#: -readable one this phase actually parses.
+_SETUP_HOOK_RE = re.compile(
+    r"before\s+(?:all|each)\W{0,3}hook|setUp\(\)|beforeAll", re.IGNORECASE
+)
+
+
+def _fork_setup_failure(combined: str, results: ExistingSuiteResults) -> str:
+    """Why the tally is unknown when the suite's fork setup never connected.
+
+    Returns "" when this looks like a genuine test run — an ordinary failing
+    assertion must stay a failure, or this becomes a way to explain away real
+    regressions.
+    """
+    if not results.failed:
+        return ""
+    if not _FORK_FAILURE_RE.search(combined):
+        return ""
+    if not _SETUP_HOOK_RE.search(combined):
+        return ""
+    missing = [n for n in FORK_ENV if not os.environ.get(n)]
+    hint = (
+        f" No fork endpoint was available to the suite (none of {', '.join(FORK_ENV)} "
+        f"set); declare one so the harness can reach a chain."
+        if len(missing) == len(FORK_ENV)
+        else " The configured fork endpoint did not answer."
+    )
+    return (
+        f"{results.failed} test(s) aborted in the suite's own fork setup, not on "
+        f"an assertion — their pass/fail state is UNKNOWN, not failing, and this "
+        f"tally understates the suite.{hint}"
+    )
 
 
 # ── 5A.2  Automated Invariant Discovery ─────────────────────────────────

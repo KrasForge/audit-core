@@ -191,6 +191,7 @@ wrappers + triage orchestration. See [phases › p3](phases.md).
 | `standard-static-analyzers` | `ssa` | Wrapped Slither / Aderyn / Wake / solhint / Mythril / semgrep → `static-analysis.json` |
 | `custom-pattern-matching` | `cpm` | semgrep + custom-slither pattern matching → `static-analysis.json` (`--semgrep-rules-dir`, `--slither-detectors`) |
 | `bytecode-evm-analysis` | `bea` | Bytecode / EVM analysis (heimdall/mythril/panoramix) → `static-analysis.json` |
+| `mythril-analysis` | `myth-analysis` | Mythril symbolic execution → `static-analysis.json` (own pass; `--max-targets`, `--timeout-per-target`) |
 | `reentrancy` | — | Dedicated reentrancy pass (classic / read-only / cross-function) → `static-analysis.json` |
 | `scan-all` | — | Run every curated source-level `*-scan` pass in one shot → `static-analysis.json` |
 | `viz-arch-extraction` | `vae` | Visualization & architecture extraction → `visualizations.json` |
@@ -215,6 +216,8 @@ record findings with evidence. See [phases › p4](phases.md).
 | `review-prep` | `rwp` | Transfer sites, auth surface, dependency CVEs, upgrade-safety & gas checks → `review-prep.json` |
 | `review-workspace` | `rws` | Accounting equations, cross-contract accounting, MEV surface, fuzz scaffolds → `review-workspace.json` |
 | `business-logic-review` | `blr` | Business-logic / spec-conformance review lane → `business-logic-review.json` |
+| `lane-briefing` | `lbrief` | Derive the protocol model + per-lane structural leads every review lane receives → `lane-briefing.json` |
+| `lane-convergence` | `lconv` | Rank findings by independent-lane convergence; flag singleton highs for refutation → `lane-convergence.json` |
 | `lifecycle-review` | `lcr` | Lifecycle-state review lane → `lifecycle-review.json` |
 | `async-composition` | `ac` | Async-composition review lane → `async-composition.json` |
 | `add-finding` | `adf` | Record a manual finding → `findings.json` (`--title`/`--severity`/`--description` required) |
@@ -255,6 +258,8 @@ counterexamples. See [phases › p5](phases.md).
 | `fork-test` | `ft` | Mainnet-fork test harness + scenarios → `fork-testing.json` (`--rpc-url`, `--fork-block`) |
 | `incentive-sim` | — | Incentive / agent-strategy simulation → `incentive-simulation.json` (`--params`) |
 | `two-instance-harness` | `2ih` | Scaffold a two-instance adversarial cross-chain harness (2 instances + a controllable relayer) → `two-instance-harness.json` |
+| `differential-harness` | `diffh` | Weird-token **differential** harness — same sequence vs a compliant and a non-compliant ERC20; a divergence is the finding (`--run` to execute) → `differential-harness.json` |
+| `metamorphic` | `meta` | Metamorphic relations (split-equivalence). **Opt-in** via `--enable`: off until its false-positive rate is measured across the corpus → `metamorphic.json` |
 
 ---
 
@@ -379,7 +384,7 @@ run hygiene. These are where a run usually starts and ends.
 The 67 source-level detectors are the `*-scan` producers that fold
 their findings into `p3_automated_triage/static-analysis.json`. **`scan-all` runs
 60 of them** in one zero-false-positive sweep; run an individual one only for a
-targeted re-run. Seven standalone passes (`code-hygiene-scan`,
+targeted re-run. Nine standalone passes (`code-hygiene-scan`,
 `process-defect-scan`, `vyper-scan`, `pause-coverage-scan`,
 `spec-conformance-scan`, `taint-scan`, `interval-scan`) are kept out of the
 curated aggregate so `scan-all` stays zero-FP. Under MCP phase gating they split into four

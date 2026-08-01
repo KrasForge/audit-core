@@ -109,13 +109,13 @@ slash commands intentionally name only the load-bearing tools.
 
 ## Working with the tool surface
 
-- **221 MCP tools + 220 core CLI subcommands**, plus per-ecosystem pack
-  subcommands, which is 370 counting packs. Pick the *phase* by where you are,
-  then run the full applicable surface within that phase rather than
-  hand-picking a favourite few. Every source-level detector is a `*_scan` MCP tool
-  and `*-scan` CLI subcommand that folds into
-  `p3_automated_triage/static-analysis.json`, and `scan_all` runs them all at once.
-- **Completeness contract: run every tool that applies, each phase.** The slash
+- **231 MCP tools + 230 core CLI subcommands** (plus per-ecosystem pack
+  subcommands; 370 counting packs). Pick the *phase* by where you are, then within
+  that phase run the **full applicable surface** — don't hand-pick a favourite few.
+  Every source-level detector is a `*_scan` MCP tool / `*-scan` CLI subcommand
+  that folds into `p3_automated_triage/static-analysis.json`; `scan_all` runs
+  them all at once.
+- **Completeness contract — run every tool that applies, each phase.** The slash
   commands and the tables above name only the *load-bearing* tools; each phase
   exposes more. Enumerate a phase's full set with `set_phase("pN")` +
   `list_tool_groups` (and the phase's tool table in `docs/phases.md`) and run

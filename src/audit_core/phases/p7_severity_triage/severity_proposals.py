@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from audit_core.artifact_io import atomic_write_text
 from audit_core.models import (
     SeverityDecisionApplyResult,
     SeverityDecisionTask,
@@ -120,7 +121,7 @@ def prepare_severity_decision_tasks(
     if output_dir is not None:
         out = output_dir / "severity-decision-tasks.json"
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(json.dumps(result.to_dict(), indent=2) + "\n")
+        atomic_write_text(out, json.dumps(result.to_dict(), indent=2) + "\n")
     return result.to_dict()
 
 
@@ -215,10 +216,12 @@ def apply_severity_decisions(
     )
     if output_dir is not None:
         output_dir.mkdir(parents=True, exist_ok=True)
-        (output_dir / "triaged-findings.json").write_text(
+        atomic_write_text(
+            output_dir / "triaged-findings.json",
             json.dumps(triaged_findings, indent=2) + "\n"
         )
-        (output_dir / "severity-decisions-applied.json").write_text(
+        atomic_write_text(
+            output_dir / "severity-decisions-applied.json",
             json.dumps({**result.to_dict(), "proposals": props}, indent=2) + "\n"
         )
     return {"triagedFindings": triaged_findings, "apply": result.to_dict()}

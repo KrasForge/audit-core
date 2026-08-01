@@ -22,7 +22,14 @@ from audit_core.models import (
     VisualizationEntry,
     Visualizations,
 )
-from audit_core.runner import log, run, save_raw, tool_skip_reason, which
+from audit_core.runner import (
+    log,
+    run,
+    save_raw,
+    slither_compile_flags,
+    tool_skip_reason,
+    which,
+)
 
 PHASE = "1.7.1"
 
@@ -395,7 +402,7 @@ def _run_slither_dot_printer(
 
     before = set(repo.glob("*.dot"))
     result = run(
-        ["slither", ".", "--print", printer],
+        ["slither", ".", "--print", printer, *slither_compile_flags(repo)],
         cwd=repo,
         timeout=300,
     )

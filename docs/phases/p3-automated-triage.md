@@ -98,6 +98,7 @@ schemas are in the [MCP reference › p3](../mcp-reference.md), and the CLI name
 | `standard_static_analyzers` | Wrapped Slither / Aderyn / Wake / solhint / Mythril / semgrep → `static-analysis.json` |
 | `custom_pattern_matching` | Semgrep categories / CodeQL / custom Slither detectors → `static-analysis.json` |
 | `bytecode_evm_analysis` | Bytecode / EVM analysis (Heimdall, Mythril bytecode, Panoramix) |
+| `mythril_analysis` | Mythril symbolic execution — its own pass, not part of `standard_static_analyzers`: minutes per contract, self-caps at 10 targets |
 | `viz_arch_extraction` | Visualization & architecture extraction → `visualizations.json` |
 | `scan_all` | Run every curated source-level `*_scan` pass in one shot |
 | `reentrancy` | Dedicated reentrancy pass (classic / read-only / cross-function) |
@@ -110,14 +111,14 @@ schemas are in the [MCP reference › p3](../mcp-reference.md), and the CLI name
 | `coverage_analysis` | Line / branch / function coverage gaps over the in-scope surface → `coverage-analysis.json` |
 | `detector_benchmark` | Precision / recall of every source-level detector over the labeled corpus |
 
-**The `p3-scan:*` scanner sub-groups (67).** Because Phase 3 alone owns the scanner
+**The `p3-scan:*` scanner sub-groups (69).** Because Phase 3 alone owns the scanner
 surface, the individual `*_scan` producers are gated into four domain sub-groups. You opt
 into one only for a targeted single-scanner re-run (e.g. after fingerprinting
 flagged a specific risk area). Otherwise `scan_all` covers them:
 
 | Sub-group | Count | Selector | Domain |
 |---|---|---|---|
-| `p3-scan:core` | 37 | `set_phase("p3-scan:core")` | General Solidity vuln classes (`access_scan`, `arithmetic_scan`, `oracle_scan`, `proxy_scan`, `mev_scan`, `dos_scan`, …) |
+| `p3-scan:core` | 39 | `set_phase("p3-scan:core")` | General Solidity vuln classes (`access_scan`, `arithmetic_scan`, `oracle_scan`, `proxy_scan`, `mev_scan`, `dos_scan`, …) |
 | `p3-scan:erc` | 12 | `set_phase("p3-scan:erc")` | Token / vault / permit / signature standards (`erc20_scan`, `vault_scan`, `permit_scan`, …) |
 | `p3-scan:aa` | 7 | `set_phase("p3-scan:aa")` | Account abstraction & smart accounts (`aa_scan`, `eip7702_scan`, `safe_module_scan`, …) |
 | `p3-scan:crypto` | 11 | `set_phase("p3-scan:crypto")` | Precompiles / ZK / hooks / cross-chain / restaking (`bridge_scan`, `restaking_scan`, `precompile_crypto_scan`, …) |
@@ -213,7 +214,8 @@ A deduped, FP-classified, risk-ordered manual-review queue where:
   already inside a lock. `reentrancyLockScope` exists precisely to filter these.
 - **`scan_all` ≠ the whole scanner surface.** It runs 60 of the 67; seven passes
   (`vyper_scan`, `code_hygiene_scan`, `process_defect_scan`, `pause_coverage_scan`,
-  `spec_conformance_scan`, `taint_scan`, `interval_scan`) are held out to keep the
+  `spec_conformance_scan`, `taint_scan`, `interval_scan`, `conservation_scan`,
+  `effect_scan`) are held out to keep the
   aggregate zero-FP; run them as opt-in standalone passes when you actually want
   hygiene/advisory signal, or, for `interval_scan`, a soundness proof over
   arithmetic sites rather than a heuristic.

@@ -307,3 +307,81 @@ def test_scan_repo_folds_into_static_analysis(tmp_path):
     data = fold_into_static_analysis(None, scan_repo(tmp_path))
     assert data["runs"], "the scan_repo path must reach static-analysis.json"
     assert data["runs"][-1]["findings"]
+
+
+# ── #3290: the Reality Cards false clean ────────────────────────────────────
+# `value_flow_completeness` reported "0 value node(s)" and stuck_value_scan
+# returned 0 findings with NO skippedReason on a protocol that is *entirely*
+# value flow, so the negative-space class went unchecked and the zero read as
+# clean. Two independent causes, both guarded here.
+
+# Real declarations from RCTreasury. Every one carries `override` (the contract
+# implements IRCTreasury), which both declaration regexes used to reject.
+OVERRIDE_DECLS = """\
+contract RCTreasury is IRCTreasury {
+    uint256 public override totalDeposits;
+    mapping(address => uint256) public override marketPot;
+    uint256 public override totalMarketPots;
+    uint256 public marketBalance;
+
+    function payRent(uint256 _amount) external override {
+        marketPot[msg.sender] += _amount;
+        totalMarketPots += _amount;
+    }
+}
+"""
+
+
+class TestOverrideModifierIsParsed:
+    """`override` between visibility and name must not hide a state variable."""
+
+    def test_override_declarations_are_candidates(self):
+        from audit_core.phases.p3_automated_triage.stuck_value_scan import _candidate_names
+
+        names = _candidate_names(OVERRIDE_DECLS)
+        for expected in ("totalDeposits", "marketPot", "totalMarketPots"):
+            assert expected in names, f"{expected} hidden by `override` (#3290)"
+
+    def test_other_post_visibility_modifiers_still_parse(self):
+        from audit_core.phases.p3_automated_triage.stuck_value_scan import _SCALAR_DECL_RE
+
+        for decl, name in (
+            ("uint256 public override pendingFees;", "pendingFees"),
+            ("uint256 internal immutable feeCap;", "feeCap"),
+            ("uint256 private constant MAX_FEE = 1;", "MAX_FEE"),
+            ("uint256 public override immutable lockedFunds;", "lockedFunds"),
+        ):
+            m = _SCALAR_DECL_RE.search(decl)
+            assert m and m.group(1) == name, decl
+
+
+class TestAggregateValueNamesAreRecognised:
+    """`pot` / qualified `balance` are credited sinks; a bare balance is not."""
+
+    def test_protocol_held_aggregates_match(self):
+        from audit_core.phases.p3_automated_triage.stuck_value_scan import _VALUE_NAME_RE
+
+        for name in (
+            "marketPot", "totalMarketPots", "marketBalance", "totalFunds",
+            "pendingBalance", "lockedCollateral", "undistributedRewards",
+        ):
+            assert _VALUE_NAME_RE.search(name), f"{name} should be a value node (#3290)"
+
+    def test_per_holder_balances_stay_out(self):
+        """A plain transferable balance is not a stuck-value candidate — keeping
+        these out is what stops the detector becoming noise."""
+        from audit_core.phases.p3_automated_triage.stuck_value_scan import _VALUE_NAME_RE
+
+        for name in ("balanceOf", "userBalance", "balances", "_balance", "funds", "amount"):
+            assert not _VALUE_NAME_RE.search(name), f"{name} must not be flagged"
+
+    def test_rate_accumulators_still_excluded(self):
+        from audit_core.phases.p3_automated_triage.stuck_value_scan import _candidate_names
+
+        src = """\
+contract MC {
+    uint256 public accRewardPerShare;
+    uint256 public rewardRate;
+}
+"""
+        assert _candidate_names(src) == [], "accumulators are monotonic by design"

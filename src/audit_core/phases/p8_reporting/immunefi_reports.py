@@ -263,6 +263,29 @@ def _brief_intro(details: str) -> str:
     return details[: match.end()].strip() if match else details
 
 
+def _details_body(details: str, brief: str) -> str:
+    """The Details text with the Brief/Intro not restated verbatim at its head.
+
+    Making the two sections merely *differ* was not enough. For a multi-paragraph
+    description ``_brief_intro`` lifts paragraph one verbatim, and Details then
+    re-rendered the whole description — so every report opened with the same
+    100-plus words twice, back to back. On one engagement that hit all nine
+    High/Medium findings, and it is most of the redundancy a reader sees. (#3342)
+
+    Only the multi-paragraph case is de-duplicated. When the description is a
+    single paragraph the Brief is one lead *sentence*, and dropping it would
+    start Details mid-thought for a one-sentence saving — the self-containment
+    the section is meant to have is worth more than that. A single-sentence
+    description keeps coinciding with its Brief, as before: there is genuinely
+    nothing shorter to say.
+    """
+    details = (details or "").strip()
+    paragraphs = [p.strip() for p in details.split("\n\n") if p.strip()]
+    if len(paragraphs) >= 2 and brief and paragraphs[0] == brief.strip():
+        return "\n\n".join(paragraphs[1:])
+    return details
+
+
 def immunefi_report(finding: dict, *, meta: dict | None = None,
                     repo: Path | None = None) -> str:
     """One finding as an Immunefi-structured markdown submission."""
@@ -295,10 +318,11 @@ def immunefi_report(finding: dict, *, meta: dict | None = None,
     root_cause = _text(finding.get("rootCause"))
     details = description or root_cause
     brief = _brief_intro(details)
+    body = _details_body(details, brief)
     out.append("## Bug Description\n")
     out.append("### Brief/Intro\n\n"
                + (brief or "*no summary recorded*") + "\n")
-    out.append("### Details\n\n" + (details or "*no details recorded*") + "\n")
+    out.append("### Details\n\n" + (body or "*no details recorded*") + "\n")
     if root_cause and root_cause != details:
         out.append("**Root cause**\n\n" + root_cause + "\n")
     if _text(finding.get("affectedCode")):
@@ -467,17 +491,78 @@ def _scope_and_preconditions(finding: dict) -> str:
 
 
 #: Phrases in a scenario/impact that name a privilege an attacker could use.
+#:
+#: Each entry is ``(label, identifier_rx, bare_noun_rx)``. *identifier_rx* holds the
+#: code-shaped forms (``onlyOwner``, ``PAUSER_ROLE``, ``Ownable``) which can only
+#: mean the access-control construct, so they match anywhere. *bare_noun_rx* holds
+#: the plain English role nouns, which are ambiguous: in a protocol where the role
+#: word is also *domain vocabulary* a bare match says nothing about authorisation.
+#:
+#: That ambiguity was a live mis-report. On an NFT-rental target, prose like "the
+#: card owner's entire deposit" and "constrains the price only for the current
+#: owner" tripped ``\bowner\b``, so **6 of 9 genuinely permissionless findings**
+#: rendered ``| Required privilege | owner / admin |`` and ``bug_reports`` filed
+#: them as ``needsArgument`` advising *"Most programmes exclude trusted-role abuse
+#: outright … or do not submit"* — telling the auditor to withhold real bugs, in
+#: documents whose own impact paragraph said "permissionless". A bare noun now
+#: counts only near an authorisation cue. (#3290)
 _PRIVILEGE_PATTERNS = (
-    ("risk manager / timelock", r"riskManagerTimelock|risk[- ]manager"),
-    ("operator (mechanic or security council)", r"\boperator\b|mechanic"),
-    ("accounting agent", r"accounting agent|isAccountingAuthorized"),
-    ("minter", r"\bminter\b|MinterRole|onlyMinter"),
-    ("pauser", r"\bpauser\b|PAUSER_ROLE"),
-    ("guardian", r"\bguardian\b"),
-    ("keeper", r"\bkeeper\b"),
-    ("owner / admin", r"\bowner\b|onlyOwner|\badmin\b|DEFAULT_ADMIN|Ownable"),
-    ("governance / admin", r"\bgovernance\b|\bDAO\b"),
+    ("risk manager / timelock", r"riskManagerTimelock", r"risk[- ]manager"),
+    ("operator (mechanic or security council)", r"", r"\boperator\b|mechanic"),
+    ("accounting agent", r"isAccountingAuthorized", r"accounting agent"),
+    ("minter", r"MinterRole|onlyMinter|MINTER_ROLE", r"\bminter\b"),
+    ("pauser", r"PAUSER_ROLE|onlyPauser", r"\bpauser\b"),
+    ("guardian", r"onlyGuardian|GUARDIAN_ROLE", r"\bguardian\b"),
+    ("keeper", r"onlyKeeper|KEEPER_ROLE", r"\bkeeper\b"),
+    ("owner / admin", r"onlyOwner|DEFAULT_ADMIN|Ownable|onlyAdmin|ADMIN_ROLE",
+     r"\bowner\b|\badmin\b"),
+    ("governance / admin", r"onlyGovernance|GOVERNOR_ROLE|onlyGovernor",
+     r"\bgovernance\b|\bDAO\b"),
 )
+
+#: Constructions in which a role noun names *some other party* rather than gating
+#: the caller. Gating stays the default — a false "requires privilege" only asks
+#: the auditor for an escalation argument, whereas wrongly reading a trusted-role
+#: bug as permissionless is the more dangerous error — so only these specific
+#: third-party shapes are carved out:
+#:
+#: * a possessive (``the card owner's deposit``, ``owners' balances``) — the role
+#:   is who the value belongs to, not who must call;
+#: * a benefactive/partitive lead-in (``only for the current owner``, ``any of the
+#:   owners``, ``each owner``) — the role is the affected party.
+#:
+#: These are the two shapes that made 6 of 9 permissionless Reality Cards findings
+#: render as ``owner / admin``. (#3290)
+_THIRD_PARTY_POSSESSIVE_RE = re.compile(r"^\s*(?:'s\b|s'|’s\b)", re.IGNORECASE)
+#: Only genuine prepositions/quantifiers count as a third-party lead-in. A bare
+#: article must NOT: "a minter calls sendTransfer" names the *actor*, so treating
+#: "a" as third-party wording suppressed a real trusted-role detection.
+_THIRD_PARTY_LEADIN_RE = re.compile(
+    r"(?:\bfor|\bof|\bto|\bany|\bevery|\beach|\bwhose|\bbelonging to)\s+"
+    r"(?:the\s+|a\s+|current\s+|card\s+|token\s+|original\s+|incumbent\s+)*$",
+    re.IGNORECASE,
+)
+
+
+def _bare_noun_is_gating(haystack: str, bare_rx: str) -> bool:
+    """True when a bare role noun in *haystack* gates the caller.
+
+    Gating is the default. An occurrence is discounted only when it sits in a
+    third-party construction; the noun counts as gating as soon as *one*
+    occurrence is not discounted, because a finding may mention the role
+    innocuously ("the card owner's deposit") before stating the real gate.
+    """
+    if not bare_rx:
+        return False
+    for m in re.finditer(bare_rx, haystack, re.IGNORECASE):
+        after = haystack[m.end():m.end() + 4]
+        before = haystack[max(0, m.start() - 40):m.start()]
+        if _THIRD_PARTY_POSSESSIVE_RE.match(after):
+            continue
+        if _THIRD_PARTY_LEADIN_RE.search(before):
+            continue
+        return True
+    return False
 
 
 def _required_privilege(finding: dict) -> str:
@@ -504,19 +589,34 @@ def _required_privilege(finding: dict) -> str:
         _text(finding.get("description")), _text(finding.get("rootCause"))))
     if not haystack:
         return "not recorded"
-    found = [label for label, pattern in reversed(_PRIVILEGE_PATTERNS)
-             if re.search(pattern, haystack, re.IGNORECASE)]
+    # An UNNEGATED explicit permissionless claim outranks the noun heuristic. It
+    # used to be checked only *after* the role scan, so a bare domain-vocabulary
+    # "owner" silently beat the finding's own statement that the attack needs no
+    # privilege. A statement about the required privilege is better evidence than
+    # a keyword hit, so consult it first. (#3290)
+    def _claims_permissionless() -> bool:
+        for m in re.finditer(r"permissionless|unprivileged", haystack, re.IGNORECASE):
+            before = haystack[max(0, m.start() - 24):m.start()].lower()
+            if not re.search(r"\bnot\b|n't|\bnever\b|\bno longer\b", before):
+                return True
+        return False
+
+    # A code-shaped identifier is unambiguous; a bare role noun counts only when an
+    # authorisation cue binds it to the caller.
+    found = [
+        label
+        for label, ident_rx, bare_rx in reversed(_PRIVILEGE_PATTERNS)
+        if (ident_rx and re.search(ident_rx, haystack))
+        or _bare_noun_is_gating(haystack, bare_rx)
+    ]
+    if found and _claims_permissionless():
+        # Both signals fired. The finding's own words win, but the roles are
+        # surfaced so a triager can see what the prose brushed against.
+        return "none — permissionless (prose also mentions: " + ", ".join(found) + ")"
     if found:
         return " or ".join(found)
-    # Only claim "permissionless" on an UNNEGATED statement. A scenario that
-    # says "they are NOT permissionless on this deployment" contains the word,
-    # and matching it through the negation would put a false permissionless
-    # claim in front of a triager — the most damaging error this file could
-    # make. When in doubt, understate.
-    for m in re.finditer(r"permissionless|unprivileged", haystack, re.IGNORECASE):
-        before = haystack[max(0, m.start() - 24):m.start()].lower()
-        if not re.search(r"\bnot\b|n't|\bnever\b|\bno longer\b", before):
-            return "none — permissionless"
+    if _claims_permissionless():
+        return "none — permissionless"
     return "not recorded"
 
 

@@ -224,31 +224,89 @@ def run_token_compatibility_matrix(
 
     _log(f"analysed {len(entries)} value-moving functions")
 
-    checks = [
-        "feeOnTransfer", "rebasing", "erc777Callback",
-        "zeroDecimals", "noReturnTransfer", "pausable", "blocklist",
-    ]
-    unsafe_counts: dict[str, int] = {}
-    for check in checks:
-        unsafe_counts[check] = sum(
-            1 for e in entries if not getattr(e, check).safe
-        )
-
     emitted = entries[:_ENTRY_CAP]
     data = {
         "tokenCompatibilityMatrix": [asdict(e) for e in emitted],
         "summary": {
             "functionsAnalysed": len(entries),
-            "unsafeCounts": unsafe_counts,
-            "fullyCompatible": sum(
-                1 for e in entries
-                if all(getattr(e, c).safe for c in checks)
-            ),
+            **_token_compat_summary(entries),
             "returned": len(emitted),
             "truncated": len(entries) > _ENTRY_CAP,
         },
     }
     return data
+
+
+_TOKEN_COMPAT_CHECKS = (
+    "feeOnTransfer", "rebasing", "erc777Callback",
+    "zeroDecimals", "noReturnTransfer", "pausable", "blocklist",
+)
+
+
+def _status_of(entry: object, check: str) -> str:
+    """The four-state verdict for one dimension, tolerating a legacy row.
+
+    A ``TokenCompatibilityEntry`` produced before #3302 (or reconstructed from an
+    older artifact) carries only ``safe``; map it to the two states that bool
+    could express so a mixed-vintage artifact still totals correctly.
+    """
+    cell = getattr(entry, check, None)
+    status = getattr(cell, "status", "") or ""
+    if status:
+        return str(status)
+    return "safe" if getattr(cell, "safe", False) else "unsafe"
+
+
+def _token_compat_summary(entries: list) -> dict:
+    """Counts that keep *unexamined* distinguishable from *clean*. (#3302)
+
+    ``unsafeCounts`` alone made the two indistinguishable in both directions: a
+    dimension nobody could decide and a dimension genuinely handled both landed
+    at zero, and the empty-matrix case ("no function was examined") produced the
+    exact same all-zero block as a fully token-safe protocol. Each dimension now
+    reports its four states separately, and ``examined`` / ``coverage`` state
+    plainly whether anything was looked at at all.
+    """
+    unsafe: dict[str, int] = {}
+    unknown: dict[str, int] = {}
+    not_applicable: dict[str, int] = {}
+    safe: dict[str, int] = {}
+    for check in _TOKEN_COMPAT_CHECKS:
+        statuses = [_status_of(e, check) for e in entries]
+        safe[check] = statuses.count("safe")
+        unsafe[check] = statuses.count("unsafe")
+        unknown[check] = statuses.count("unknown")
+        not_applicable[check] = statuses.count("notApplicable")
+
+    def _all(entry: object, *wanted: str) -> bool:
+        return all(_status_of(entry, c) in wanted for c in _TOKEN_COMPAT_CHECKS)
+
+    fully_compatible = sum(1 for e in entries if _all(e, "safe", "notApplicable"))
+    undetermined = sum(
+        1 for e in entries
+        if any(_status_of(e, c) == "unknown" for c in _TOKEN_COMPAT_CHECKS)
+    )
+    return {
+        "unsafeCounts": unsafe,
+        "unknownCounts": unknown,
+        "notApplicableCounts": not_applicable,
+        "safeCounts": safe,
+        "fullyCompatible": fully_compatible,
+        # Functions with at least one dimension the scan could not decide —
+        # value leaving through a library/helper it cannot follow.
+        "undetermined": undetermined,
+        "examined": bool(entries),
+        "coverage": (
+            "no value-moving function was found in the in-scope sources — this "
+            "is 'nothing was examined', NOT 'no token-compatibility risk'"
+            if not entries
+            else f"{len(entries)} value-moving function(s) examined; "
+                 f"{undetermined} carry at least one undetermined dimension"
+        ),
+        "selectedByName": sum(
+            1 for e in entries if getattr(e, "selectedBy", "") == "name"
+        ),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -527,17 +585,39 @@ def run_composability_scan(
         "ercComplianceDiff": erc_diff,
         "reentrancyLockScope": lock_scope,
         "correlations": correlations,
+        # Per-sub-scan outcome, so `0` stops meaning three different things and
+        # a checklist reconciliation can consume the field instead of inferring
+        # a verdict from a count. (#3311)
+        "outcomes": composability_outcomes(
+            sources,
+            permit2_count=permit2["summary"].get("total", 0),
+            ro_reentrancy_count=ror["summary"].get("total", 0),
+            integration_count=integrations["summary"].get("total", 0),
+            erc_diff_count=len(erc_diff),
+            integration_deps=len(
+                (attack_surface or {}).get("dependencies") or [],
+            ),
+            fingerprint_ercs=len((fingerprint or {}).get("ercsDetected") or []),
+        ),
         "summary": {
             "returnValueAssumptions": rva["summary"].get("total", 0),
             # Only functions with ≥1 unsafe check are gaps; a fully
             # token-safe protocol must report zero, not every analysed
             # function. (functionsAnalysed and fullyCompatible are both
             # computed over the full, non-truncated set.) (#945)
+            # A function is "fully compatible" when every dimension is safe or
+            # not applicable; one whose value leaves through an unfollowable
+            # helper is neither compatible nor a confirmed gap, so it lands here
+            # and is broken out as `tokenCompatibilityUndetermined`. (#3302)
             "tokenCompatibilityGaps": max(
                 0,
                 tcm["summary"].get("functionsAnalysed", 0)
                 - tcm["summary"].get("fullyCompatible", 0),
             ),
+            "tokenCompatibilityUndetermined": tcm["summary"].get("undetermined", 0),
+            # False means no value-moving function was found at all — read it as
+            # "nothing was examined", never as "no token risk". (#3302)
+            "tokenCompatibilityExamined": tcm["summary"].get("examined", False),
             "readOnlyReentrancy": ror["summary"].get("total", 0),
             "permit2Usage": permit2["summary"].get("total", 0),
             "integrationHazards": integrations["summary"].get("total", 0),
@@ -776,11 +856,19 @@ def find_token_compatibility_gaps(
     Dangerous properties are those with direct exploit history:
     ``feeOnTransfer``, ``rebasing``, ``erc777Callback``.
 
+    A property counts as dangerous only when its verdict is affirmatively
+    ``unsafe``. A dimension the scan could not decide (``unknown`` — the value
+    left through a library/helper) is reported under ``undeterminedProperties``
+    instead, so "we found a bug here" stays distinct from "we could not look".
+    Pre-#3302 rows carry no ``status``; their ``safe=False`` is read as
+    ``unsafe``, which is how the bool always behaved.
+
     Each entry::
 
         {
             "function": str, "file": str,
             "dangerousProperties": [str],
+            "undeterminedProperties": [str],
             "inCustody": bool
         }
     """
@@ -799,11 +887,19 @@ def find_token_compatibility_gaps(
     results: list[dict] = []
     for entry in matrix:
         dangerous: list[str] = []
+        undetermined: list[str] = []
         for prop in _DANGEROUS:
             prop_data = entry.get(prop, {})
-            if isinstance(prop_data, dict) and not prop_data.get("safe", True):
+            if not isinstance(prop_data, dict):
+                continue
+            status = prop_data.get("status") or (
+                "safe" if prop_data.get("safe", True) else "unsafe"
+            )
+            if status == "unsafe":
                 dangerous.append(prop)
-        if not dangerous:
+            elif status == "unknown":
+                undetermined.append(prop)
+        if not dangerous and not undetermined:
             continue
         f = entry.get("file", "")
         in_custody = any(_same_file(f, c) for c in custody_files)
@@ -811,6 +907,7 @@ def find_token_compatibility_gaps(
             "function": entry.get("function", ""),
             "file": f,
             "dangerousProperties": dangerous,
+            "undeterminedProperties": undetermined,
             "inCustody": in_custody,
         })
 
@@ -919,3 +1016,112 @@ def score_ro_reentrancy_exposure(
 
     results.sort(key=lambda e: _RISK_ORDER.get(e["riskScore"], 9))
     return results
+
+
+# ── precondition outcomes: notApplicable ≠ clean ≠ findings (#3311) ──────
+#
+# Three composability sub-scans reported `0` on Connext. Those zeros were very
+# likely correct — the target has no Permit2 integration and no public view
+# deriving a value from balances. But the artifact could not distinguish that
+# from "examined and found nothing wrong", and neither from "failed to look",
+# which is the failure mode behind four silently-dead analyzers.
+#
+# A reviewer reconciling the phase checklist sees `0` and records the tool as
+# *run, clean*. The honest record is *not applicable — no such surface*.
+
+#: A Permit2 integration: the canonical address, the interface, or a
+#: signature-transfer selector.
+_PERMIT2_PRECONDITION = re.compile(
+    r"\bIPermit2\b|\bpermit2\b|\bpermitTransferFrom\b|\bAllowanceTransfer\b"
+    r"|0x000000000022D473030F116dDEE9F6B43aC78BA3",
+    re.IGNORECASE,
+)
+#: The read-only-reentrancy precondition: a view function deriving a value from
+#: a balance or a reserve — without one there is no stale read to make.
+_RO_REENTRANCY_PRECONDITION = re.compile(
+    r"\bfunction\s+\w+\s*\([^)]*\)[^{;]*\bview\b[^{;]*\{[^}]*"
+    r"(?:balanceOf|address\(this\)\.balance|getReserves|totalSupply|"
+    r"get_virtual_price|totalAssets)",
+    re.DOTALL,
+)
+
+
+def _precondition_present(sources: list[tuple[str, str]], rx: re.Pattern) -> bool:
+    return any(rx.search(text) for _rel, text in sources)
+
+
+def scan_outcome(
+    *,
+    precondition: bool,
+    finding_count: int,
+    reason: str,
+) -> dict:
+    """The three distinguishable outcomes of a precondition-gated sub-scan.
+
+    ``notApplicable`` — the precondition is absent, so there was nothing to
+    examine and a zero is not a verdict. ``clean`` — the surface exists, was
+    examined, and nothing was found. ``findings`` — the surface exists and
+    something was found. An integer alone collapses the first two, which is how
+    "we did not look" comes to read as "we looked and it was fine". (#3311)
+    """
+    if not precondition:
+        return {
+            "outcome": "notApplicable",
+            "reason": reason,
+            "count": 0,
+            "examined": False,
+        }
+    return {
+        "outcome": "findings" if finding_count else "clean",
+        "reason": "",
+        "count": finding_count,
+        "examined": True,
+    }
+
+
+def composability_outcomes(
+    sources: list[tuple[str, str]],
+    *,
+    permit2_count: int,
+    ro_reentrancy_count: int,
+    integration_count: int,
+    erc_diff_count: int,
+    integration_deps: int,
+    fingerprint_ercs: int,
+) -> dict:
+    """Per-sub-scan outcome, so a checklist can consume the field directly.
+
+    The precondition each scan needs is already computable — a Permit2
+    import/selector, a balance-derived view, a versioned dependency, a detected
+    standard — so this is a presentational fix over facts the pipeline has.
+    """
+    return {
+        "permit2Usage": scan_outcome(
+            precondition=_precondition_present(sources, _PERMIT2_PRECONDITION),
+            finding_count=permit2_count,
+            reason="no Permit2 import, interface or signature-transfer selector "
+                   "in the in-scope sources — there is no Permit2 surface to "
+                   "examine",
+        ),
+        "readOnlyReentrancy": scan_outcome(
+            precondition=_precondition_present(
+                sources, _RO_REENTRANCY_PRECONDITION,
+            ),
+            finding_count=ro_reentrancy_count,
+            reason="no public view derives a value from a balance/reserve — "
+                   "without one there is no stale read for a read-only "
+                   "reentrancy to exploit",
+        ),
+        "integrationHazards": scan_outcome(
+            precondition=integration_deps > 0,
+            finding_count=integration_count,
+            reason="no versioned external dependency was identified, so there "
+                   "is no integration to check a version hazard against",
+        ),
+        "ercComplianceDiff": scan_outcome(
+            precondition=fingerprint_ercs > 0,
+            finding_count=erc_diff_count,
+            reason="no ERC/token standard was detected on this target, so there "
+                   "is no declared standard to diff the implementation against",
+        ),
+    }

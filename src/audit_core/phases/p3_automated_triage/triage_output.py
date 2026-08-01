@@ -348,6 +348,7 @@ def build_review_queue_additions(triage: Triage) -> list[dict]:
 def run_triage_output(
     triage: dict,
     *,
+    correlation: dict | None = None,
     output_dir: Path | None = None,
 ) -> Triage:
     """Phase 3.2.4 — triage output.
@@ -355,9 +356,18 @@ def run_triage_output(
     Validates, computes stats, generates the human-readable summary
     report, and produces the final ``triage.json``.
 
+    ``correlation`` is ``correlation.json``. Its verdicts drive the queue rather
+    than sitting beside it as a parallel opinion: each finding carries the
+    decision and its ground facts, a ``blocked`` verdict suppresses, and any
+    disagreement with the imperative path is recorded. (#3315)
+
     Returns the validated :class:`Triage`.
     """
     _log("starting triage output")
+    triage = apply_correlation(triage, correlation)
+    applied = triage.get("correlationApplied")
+    if isinstance(applied, dict):
+        _log(applied.get("note", ""))
 
     # ── validate ────────────────────────────────────────────────────────
     warnings = validate_triage(triage)
@@ -662,3 +672,137 @@ def run_phase3_synthesis(
     save_raw(output_dir, "phase3-synthesis-summary", _synthesis_digest(result))
 
     return result
+
+
+# ── correlation verdicts drive the queue (#3315) ────────────────────────
+#
+# `correlate` runs a declarative Datalog ruleset over the p3 findings plus the
+# p2 threat model and produces a promote / needs-review / blocked verdict per
+# finding WITH why-provenance. On the Connext run it analysed 435 findings and
+# nothing read the result, while `triage_workflow` computed its own verdicts by
+# an imperative path over the same findings.
+#
+# So the pipeline had two triage engines producing different numbers, and the one
+# with explainable provenance was the one thrown away. The `blocked` verdict —
+# the only mechanism that can actively suppress a finding — had no effect at all.
+
+_CORRELATION_KEYS = ("promoted", "needsReview", "blocked")
+
+
+def _correlation_index(correlation: dict | None) -> dict[tuple[str, str, int], dict]:
+    """``(detector, file, line)`` → the correlation verdict for that finding.
+
+    Keyed on the locus rather than on an id, because the two engines number
+    findings independently — the whole reason their counts could diverge without
+    anything noticing.
+    """
+    index: dict[tuple[str, str, int], dict] = {}
+    for key in _CORRELATION_KEYS:
+        for row in _as_list((correlation or {}).get(key)):
+            if not isinstance(row, dict):
+                continue
+            index[(
+                str(row.get("detector") or ""),
+                str(row.get("file") or ""),
+                _as_int(row.get("line", 0)),
+            )] = {
+                "decision": str(row.get("decision") or key),
+                "why": [str(w) for w in (row.get("why") or [])],
+            }
+    return index
+
+
+def _as_int(value: object) -> int:
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return 0
+
+
+def apply_correlation(triage: dict, correlation: dict | None) -> dict:
+    """Fold the correlation verdicts into the triage payload. Pure. (#3315)
+
+    Three effects, in the order the issue asks for them:
+
+    1. every finding carries its verdict **and its provenance**, so a queue
+       position is explainable rather than asserted;
+    2. a ``blocked`` verdict **suppresses** — the finding moves to ``dismissed``
+       with the ground facts as the dismissal reason, instead of being computed
+       and ignored;
+    3. where the imperative path and the ruleset disagree, the disagreement is
+       **recorded**. The docstring already claims the two share their detector
+       sets "so the two stay in lock-step"; a real run showed they do not, and
+       silently preferring one would hide that again.
+    """
+    index = _correlation_index(correlation)
+    if not index:
+        return dict(triage)
+
+    out = dict(triage)
+    disagreements: list[dict] = []
+    blocked_rows: list[dict] = []
+
+    def _key(row: dict) -> tuple[str, str, int]:
+        return (
+            str(row.get("detector") or ""),
+            str(row.get("file") or ""),
+            _as_int(row.get("line", 0)),
+        )
+
+    for bucket, imperative in (("confirmedLeads", "promote"),
+                               ("suspicious", "needs-review")):
+        kept: list[dict] = []
+        for row in _as_list(triage.get(bucket)):
+            if not isinstance(row, dict):
+                kept.append(row)
+                continue
+            verdict = index.get(_key(row))
+            if verdict is None:
+                kept.append(row)
+                continue
+            enriched = {
+                **row,
+                "correlationDecision": verdict["decision"],
+                "correlationWhy": verdict["why"],
+            }
+            if verdict["decision"] == "blocked":
+                blocked_rows.append({
+                    "detector": row.get("detector", ""),
+                    "file": row.get("file", ""),
+                    "line": _as_int(row.get("line", 0)),
+                    "dismissalReason": (
+                        "blocked by the correlation ruleset: "
+                        + ("; ".join(verdict["why"]) or "no ground facts recorded")
+                    ),
+                })
+                continue
+            if verdict["decision"] != imperative:
+                disagreements.append({
+                    "detector": row.get("detector", ""),
+                    "file": row.get("file", ""),
+                    "line": _as_int(row.get("line", 0)),
+                    "imperative": imperative,
+                    "ruleset": verdict["decision"],
+                    "why": verdict["why"],
+                })
+            kept.append(enriched)
+        out[bucket] = kept
+
+    if blocked_rows:
+        out["dismissed"] = [*_as_list(triage.get("dismissed")), *blocked_rows]
+
+    out["correlationApplied"] = {
+        "verdictsAvailable": len(index),
+        "blockedSuppressed": len(blocked_rows),
+        "disagreements": disagreements,
+        "note": (
+            f"{len(index)} correlation verdict(s) applied; "
+            f"{len(blocked_rows)} finding(s) suppressed by a `blocked` verdict; "
+            + (f"{len(disagreements)} disagreement(s) between the imperative "
+               f"triage path and the ruleset — recorded, not silently resolved"
+               if disagreements else
+               "the imperative path and the ruleset agree on every matched "
+               "finding")
+        ),
+    }
+    return out

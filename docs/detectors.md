@@ -709,9 +709,12 @@ vulnerabilities).
   run them explicitly: `audit-core vyper-scan <repo>`,
   `audit-core code-hygiene-scan <repo>`, `audit-core process-defect-scan <repo>`,
   `audit-core pause-coverage-scan <repo>`, `audit-core spec-conformance-scan <repo>`,
-  `audit-core taint-scan <repo>` (or the matching MCP tools).
+  `audit-core taint-scan <repo>`, `audit-core interval-scan <repo>`,
+  `audit-core conservation-scan <repo>`, `audit-core effect-scan <repo>`
+  (or the matching MCP tools). Note `taint-scan` needs sources/sinks to decide
+  anything — an empty result from it is UNDECIDED, not clean.
 - **Phase gating (keep the surface small):** `set_phase("p3")` narrows the visible
-  MCP surface to the p3 triage tools and collapses the 67 individual scanners into
+  MCP surface to the p3 triage tools and collapses the 69 individual scanners into
   opt-in sub-groups **`p3-scan:{core, erc, aa, crypto}`** for targeted re-runs;
   `scan_all` stays visible. `list_tool_groups` shows the groups. Start pre-gated with
   `--phase p3` / `AUDIT_CORE_MCP_PHASES=p3`.

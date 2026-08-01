@@ -198,7 +198,7 @@ The categories and phase wiring below are exactly those in
 | cargo-contract (ink!) | `cargo-contract` | 1 | ink! contract build tooling |
 | cosmwasm-check | `cosmwasm-check` | 1 | Validate CosmWasm Wasm artifacts |
 
-**Source-level detectors are not in this table.** The 67 `*_scan` passes that
+**Source-level detectors are not in this table.** The 69 `*_scan` passes that
 fold into `p3_automated_triage/static-analysis.json` are pure-Python and always
 run. They are documented in [detectors.md](detectors.md), not here.
 

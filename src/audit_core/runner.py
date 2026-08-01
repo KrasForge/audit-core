@@ -7,7 +7,7 @@ import os
 import shutil
 import subprocess
 import sys
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from functools import lru_cache
 from pathlib import Path
 
@@ -78,6 +78,39 @@ _ENV_KEEP_PREFIX = ("LC_",)
 #: restore the pre-#2878 inherit-everything behaviour.
 ENV_PASSTHROUGH_VAR = "AUDIT_CORE_ENV_PASSTHROUGH"
 ENV_INHERIT_VAR = "AUDIT_CORE_ENV_INHERIT"
+
+#: The fork-RPC endpoint a test harness needs to reach a live chain. #2878 built
+#: the allowlist and named "a fork harness its RPC URL" as the exemplar of a
+#: declared need — but no caller ever declared one, so every fork-based suite ran
+#: without its endpoint. The failure is quiet and expensive: the fork tests error
+#: in `before all`, get tallied as ordinary *failures*, and a suite that is
+#: perfectly healthy reads as broken (445/446 passing measured as 62/15). (#3333)
+#:
+#: These are credentials — an RPC URL usually embeds an API key — so handing them
+#: to the target's own test code is a real exposure, not a formality. It is scoped
+#: (only runners that declare it), and :func:`exposed_credentials` exists so the
+#: phase can record what the target's code was actually given.
+FORK_ENV: tuple[str, ...] = (
+    "ALCHEMY_KEY", "ALCHEMY_API_KEY",
+    "INFURA_KEY", "INFURA_API_KEY", "INFURA_PROJECT_ID",
+    "ETH_RPC_URL", "MAINNET_RPC_URL", "FORK_URL", "FORK_RPC_URL",
+    "FOUNDRY_ETH_RPC_URL", "ARCHIVE_NODE_URL", "QUICKNODE_URL",
+)
+
+#: The Certora prover's API key. `certora_spec` gates its run on this being
+#: present in ``os.environ`` and then never passed it to the child, so the
+#: precondition passed and the prover failed to authenticate anyway. (#3333)
+PROVER_ENV: tuple[str, ...] = ("CERTORAKEY",)
+
+
+def exposed_credentials(names: Sequence[str]) -> list[str]:
+    """Which of *names* are actually set, i.e. really reach the child. (#3333)
+
+    Declaring a passthrough is a decision to hand a credential to a tool; the
+    phase records the ones that existed so the artifact says what the target's
+    code was given rather than leaving it to be inferred from the code.
+    """
+    return [n for n in names if os.environ.get(n)]
 
 
 def child_env(
@@ -176,6 +209,21 @@ def sandbox_backend() -> str:
     return ""
 
 
+def sandboxed_argv(
+    cmd: list[str], cwd: Path, *, network: bool = True
+) -> tuple[list[str], str]:
+    """Public wrapper of :func:`_sandboxed_argv` for callers that spawn locally.
+
+    A few phase helpers spawn ``subprocess.run`` directly rather than through
+    :func:`run` — hardhat coverage does, to replace (not merge) the child
+    environment. They still execute the untrusted target's code and so still
+    need the isolation boundary; without this they had no way to reach it and
+    silently ran bare. Returns ``(argv, backend)`` with *backend* ``"none"``
+    when this host cannot isolate. (#3332)
+    """
+    return _sandboxed_argv(cmd, cwd, sandbox=True, network=network)
+
+
 def _sandboxed_argv(
     cmd: list[str], cwd: Path, *, sandbox: bool | None, network: bool
 ) -> tuple[list[str], str]:
@@ -210,7 +258,17 @@ def _bwrap_argv(cmd: list[str], cwd: Path, *, network: bool) -> list[str]:
     like ``~/.foundry``, ``~/.cargo``, ``~/.svm`` live there) and ``$TMPDIR``
     stay writable. ``--unshare-net`` is applied only for tools that declared
     they have no reason to dial out, so a hostile build cannot exfiltrate.
+
+    Every path is resolved to an absolute one first. bwrap interprets a relative
+    bind destination against the *new* root, so a caller passing ``Path(".")``
+    for *cwd* — legal everywhere else in this module, since ``subprocess`` takes
+    it verbatim — produced ``--bind . .``, which mounted the target repo over
+    ``/``. The whole system tree then disappeared and every tool died with
+    ``execvp <tool>: No such file or directory``: an isolation profile that
+    silently made the sandbox look broken, which is the surest way to get
+    operators to turn it off. (#3333)
     """
+    root = Path(cwd).resolve()
     argv = [
         "bwrap", "--die-with-parent", "--new-session",
         "--unshare-pid", "--unshare-ipc", "--unshare-uts",
@@ -218,12 +276,20 @@ def _bwrap_argv(cmd: list[str], cwd: Path, *, network: bool) -> list[str]:
         "--dev", "/dev", "--proc", "/proc",
         "--bind", "/tmp", "/tmp",
     ]
-    for path in (os.environ.get("HOME", ""), os.environ.get("TMPDIR", ""), str(cwd)):
-        if path and Path(path).is_dir():
-            argv += ["--bind", path, path]
+    seen: set[str] = {"/tmp"}
+    for raw in (os.environ.get("HOME", ""), os.environ.get("TMPDIR", ""), str(root)):
+        if not raw:
+            continue
+        path = str(Path(raw).resolve())
+        # A duplicate --bind of the same source is not merely redundant: the
+        # second mount stacks on the first, and $TMPDIR is very often /tmp.
+        if path in seen or not Path(path).is_dir():
+            continue
+        seen.add(path)
+        argv += ["--bind", path, path]
     if not network:
         argv.append("--unshare-net")
-    argv += ["--chdir", str(cwd)]
+    argv += ["--chdir", str(root)]
     return argv + list(cmd)
 
 
@@ -596,6 +662,86 @@ def save_raw(output_dir: Path | None, name: str, content: str | None) -> None:
 def which(name: str) -> bool:
     """Check whether a binary is on PATH."""
     return shutil.which(name) is not None
+
+
+# ── slither / crytic-compile invocation flags (#3302) ───────────────────────
+
+#: Where crytic-compile's framework platforms write and re-read the
+#: standard-json build info they parse: hardhat ``artifacts/build-info``,
+#: foundry ``<out>/build-info`` (``out`` unless ``foundry.toml`` renames it).
+_BUILD_INFO_DIRS = ("artifacts/build-info", "out/build-info")
+
+#: Directories never worth walking when dating a project's Solidity sources.
+_MTIME_SKIP_DIRS = frozenset({
+    "node_modules", ".git", "out", "artifacts", "cache", "target",
+    "audit-output", "forge-out",
+})
+
+#: Set to force a full recompile — drops ``--ignore-compile`` even when the
+#: build artifacts look current. The escape hatch for a build whose freshness
+#: mtimes cannot express (a changed remapping, a bumped solc, a dirty submodule).
+SLITHER_FORCE_COMPILE_VAR = "AUDIT_CORE_SLITHER_FORCE_COMPILE"
+
+
+def _newest_mtime(paths: Iterable[Path]) -> float:
+    """Newest mtime among *paths*, or ``0.0`` when there are none/unreadable."""
+    newest = 0.0
+    for p in paths:
+        try:
+            newest = max(newest, p.stat().st_mtime)
+        except OSError:
+            continue
+    return newest
+
+
+def _build_info_is_current(repo: Path | str) -> bool:
+    """Whether *repo* holds build artifacts at least as new as its sources."""
+    repo = Path(repo)
+    build_info = _newest_mtime(
+        f
+        for d in _BUILD_INFO_DIRS
+        for f in (repo / d).glob("*.json")
+    )
+    if not build_info:
+        return False
+    sources: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(repo):
+        dirnames[:] = [d for d in dirnames if d not in _MTIME_SKIP_DIRS]
+        sources.extend(
+            Path(dirpath) / n for n in filenames if n.endswith(".sol")
+        )
+    # No sources at all is not evidence of a current build.
+    return bool(sources) and _newest_mtime(sources) <= build_info
+
+
+def slither_compile_flags(repo: Path | str) -> list[str]:
+    """Compile-control flags every project-mode ``slither`` invocation must carry.
+
+    ``--skip-clean`` is unconditional. Before compiling, crytic-compile calls
+    the platform's ``clean()`` (``crytic_compile.py``, gated only on
+    ``skip_clean``/``ignore_compile``), and hardhat's implementation runs
+    ``npx hardhat clean`` **and then** ``npx hardhat clean --global`` — which
+    empties the shared ``~/.cache/hardhat-nodejs/compilers`` solc download
+    cache. The immediately following ``compile --force`` must then re-download
+    solc, so offline, rate-limited, or on a pragma with no fetchable build it
+    fails and slither exits having analysed nothing. The run is recorded as an
+    error, but its *zero findings* still flow into ``static-analysis.json`` and
+    read there as coverage. Nothing is bought by the clean: ``--force``
+    rebuilds regardless. Worse, the damage is global rather than per-target —
+    one scan degrades every later run on the host. (#3302)
+
+    ``--ignore-compile`` is added only when the project already holds build
+    artifacts at least as new as its newest ``.sol`` — a pipeline drives
+    slither 13 times across p1/p3/p4, and without this each invocation runs a
+    fresh ``compile --force``. It is deliberately withheld when the artifacts
+    are stale or absent, because analysing an out-of-date build would trade
+    this failure for a quieter one: findings that describe code that is no
+    longer there. Override with ``AUDIT_CORE_SLITHER_FORCE_COMPILE=1``.
+    """
+    flags = ["--skip-clean"]
+    if not _flag(SLITHER_FORCE_COMPILE_VAR) and _build_info_is_current(repo):
+        flags.append("--ignore-compile")
+    return flags
 
 
 #: The standard ``skippedReason`` when a run is suppressed via ``--skip-tools``.

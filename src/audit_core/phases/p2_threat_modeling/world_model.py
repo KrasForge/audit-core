@@ -255,7 +255,7 @@ _INVARIANT_FAMILIES: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
         "conservation",
         "No value is created or destroyed across instances: the sum of a "
         "value-bearing quantity across all chains stays within its solvency bound.",
-        "Σ_i instance[i].totalBorrows <= Σ_i instance[i].totalCollateral",
+        "Σ_i instance[i].{ledger} <= Σ_i instance[i].{backing}",
         ("H-3", "H-6", "H-20", "H-21", "H-23"),
     ),
     (
@@ -263,7 +263,7 @@ _INVARIANT_FAMILIES: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
         "Each instance values assets with the RIGHT chain's rate / token / "
         "decimals — a cross-chain op must not price with the local exchange rate "
         "or decimals when the value originated on another chain.",
-        "seizeValue(chainA) == seizeValue_using(rate[chainA], decimals[chainA])",
+        "value(op, chainA) == value_using(rate[chainA], decimals[chainA])",
         ("H-4", "H-5", "H-11", "H-14", "H-19", "H-22"),
     ),
     (
@@ -279,7 +279,8 @@ _INVARIANT_FAMILIES: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
         "A message and its acknowledgement mirror: a repay/withdraw on the "
         "destination reflects exactly on the source instance's books, with no "
         "drift after a full round trip.",
-        "afterRoundTrip(instance[src].debt) == beforeRoundTrip(instance[src].debt) - repaid",
+        "afterRoundTrip(instance[src].{ledger}) == "
+        "beforeRoundTrip(instance[src].{ledger}) - applied",
         ("H-16", "H-18", "H-24"),
     ),
     (
@@ -290,6 +291,36 @@ _INVARIANT_FAMILIES: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
         ("H-8",),
     ),
 )
+
+
+def _value_holding_state(repo: Path) -> list[str]:
+    """The target's own value-holding state-variable names, for template binding.
+
+    Reuses the type-selected survey set (#3306) rather than any protocol-shape
+    guess, so it works on a bridge as well as a vault. Returns ``[]`` when
+    nothing can be read, which leaves the templates explicitly un-instantiated
+    rather than silently wrong. (#3306)
+    """
+    from audit_core.phases.p3_automated_triage.stuck_value_scan import (
+        value_holding_names,
+    )
+    from audit_core.sol_scope import in_scope_sol_files
+
+    root = Path(repo)  # callers pass either a Path or a str
+    names: list[str] = []
+    try:
+        rels = in_scope_sol_files(root, None)
+    except OSError:
+        return []
+    for rel in rels:
+        try:
+            text = (root / rel).read_text(errors="replace")
+        except OSError:
+            continue
+        for n in value_holding_names(text):
+            if n not in names:
+                names.append(n)
+    return names
 
 
 def _instance_count(deployment_set: dict | None, message_catalog: dict | None) -> int:
@@ -333,23 +364,49 @@ def run_cross_instance_invariants(
         for c in (g.get("chains") or [])
     })
 
+    # Bind the ``<ledger>`` placeholder to the target's real value-holding state.
+    # The families used to ship pre-filled with another protocol's identifiers
+    # (`totalBorrows`, `totalCollateral`, `seizeValue`, `debt`), so on a target
+    # with none of those members the artefact named state that does not exist
+    # while *looking* instantiated — worse than empty, because a reader cannot
+    # tell a derived property from boilerplate. (#3306)
+    ledgers = _value_holding_state(repo)
+    ledger = ledgers[0] if ledgers else ""
+
     invariants: list[CrossInstanceInvariant] = []
     if n >= 2:
         for idx, (family, desc, expr, covers) in enumerate(_INVARIANT_FAMILIES, 1):
             # message-liveness only applies when there is a message surface.
             if family in ("message-liveness", "round-trip-mirror") and not msg_ids:
                 continue
+            # Instantiate against the target's own state where we can; otherwise
+            # leave the placeholder visible and say so, so no consumer mistakes
+            # an un-bound template for a derived property. (#3306)
+            parameterised = "{ledger}" in expr or "{backing}" in expr
+            if parameterised and ledger:
+                bound = (expr.replace("{ledger}", ledger)
+                             .replace("{backing}", f"backingOf({ledger})"))
+                conf = f"bound to target state: {ledger}"
+            elif parameterised:
+                bound = expr
+                conf = ("template — no value-holding state found to bind; "
+                        "instantiate before checking")
+            else:
+                # Not parameterised by state at all: a structural schema the p5
+                # two-instance harness must still be wired to concrete calls.
+                bound = expr
+                conf = "schema — not parameterised by state; wire in the harness"
             invariants.append(CrossInstanceInvariant(
                 id=f"XI-{idx:03d}",
                 family=family,
                 description=desc,
-                expression=expr,
+                expression=bound,
                 scope=scope_chains,
                 relatedMessages=msg_ids if family in (
                     "ordering-atomicity", "round-trip-mirror", "message-liveness",
                 ) else [],
                 coversExamples=list(covers),
-                confidence="",
+                confidence=conf,
                 tested=False,
             ))
 

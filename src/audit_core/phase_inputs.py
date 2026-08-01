@@ -62,6 +62,37 @@ def phase_output_dir(output_dir: Path, phase: str) -> Path:
     return audit_root(output_dir) / phase
 
 
+# ── Gate modes ──────────────────────────────────────────────────────────────
+#
+# Declaring a phase's inputs stopped short of declaring what to do when one is
+# *absent*. ``load_phase_artifacts`` handed the reader a non-existent path, got
+# ``{}`` back, and the phase ran on nothing — so a phase-N+1 producer would
+# happily consume a phase N that had never finished. Observed on a real run:
+# ``review_workspace`` recorded ``upstream artifact absent: phase3_synthesis``
+# in its own notes and carried on, and ``review_planning`` ingested a
+# wrong-repo ``environment.json`` so 21 of 76 review-queue entries pointed at
+# dependency code that was not in scope. Both were silent. (#3301)
+#
+# Two modes, because the phases genuinely differ:
+#
+# GATE_REFUSE  — the consumer turns findings into numbers or prose a human will
+#                act on (severity, report, bug reports, the *-apply steps).
+#                A wrong number is worse than no number, so an unmet required
+#                input is a hard error naming the command that produces it.
+# GATE_DEGRADE — the consumer builds a *map* (review prep, surface sweep,
+#                threat lanes). A partial map is still useful, so it runs, but
+#                stamps ``incomplete`` into its own artifact and any consumer
+#                that reads it inherits the stamp. ``validate`` fails on a
+#                surviving stamp, so a degraded run can never be reported as
+#                clean.
+GATE_REFUSE = "refuse"
+GATE_DEGRADE = "degrade"
+GATE_MODES: frozenset[str] = frozenset({GATE_REFUSE, GATE_DEGRADE})
+
+# Key under which a producer records that it ran on an incomplete upstream.
+INCOMPLETE_KEY = "incomplete"
+
+
 @dataclass(frozen=True)
 class Artifact:
     """One upstream artifact a phase consumes.
@@ -69,11 +100,23 @@ class Artifact:
     ``param`` is the keyword argument the phase's ``run_*`` function receives,
     ``phase_dir`` is the upstream phase directory it is written to, and
     ``filename`` is the JSON artifact's file name within that directory.
+
+    ``required`` marks the input as load-bearing: absent, it trips the owning
+    spec's gate. Inputs default to optional so declaring one costs nothing and
+    existing specs keep their current behaviour until reviewed.
+
+    ``produced_by`` is the ``audit-core`` subcommand that writes the artifact.
+    It exists so an unmet precondition can tell the operator what to run rather
+    than only what is missing — the difference between the ``bug_reports``
+    diagnostic that named ``prepare_report_writeups`` (actionable) and
+    ``review_workspace``'s bare ``upstream artifact absent`` (not).
     """
 
     param: str
     phase_dir: str
     filename: str
+    required: bool = False
+    produced_by: str = ""
 
 
 @dataclass(frozen=True)
@@ -87,6 +130,7 @@ class PhaseInputSpec:
     mcp_tool: str
     artifacts: tuple[Artifact, ...]
     scalar_args: tuple[str, ...] = field(default_factory=tuple)
+    gate: str = GATE_DEGRADE
 
     def params(self) -> tuple[str, ...]:
         """The ordered set of artifact keyword arguments this phase receives."""
@@ -95,6 +139,10 @@ class PhaseInputSpec:
     def filenames(self) -> tuple[str, ...]:
         """The upstream artifact file names this phase consumes."""
         return tuple(a.filename for a in self.artifacts)
+
+    def required_artifacts(self) -> tuple[Artifact, ...]:
+        """The subset of inputs whose absence trips :attr:`gate`."""
+        return tuple(a for a in self.artifacts if a.required)
 
 
 # ── The spec ────────────────────────────────────────────────────────────────
@@ -108,6 +156,73 @@ class PhaseInputSpec:
 # from a decorator design that was never adopted, used to imply otherwise. (#3218)
 
 PHASE_INPUTS: dict[str, PhaseInputSpec] = {
+    # ── #3307: consumers declared as each wiring issue lands ──────────────
+    #
+    # Of 25 terminal artifacts exactly ONE was read by another producer. The
+    # rest were written, exposed as `audit://`, and depended on by nothing —
+    # which is why a producer could go vacuous for months with nothing noticing.
+    # The declaration is the fix: once an artifact has a declared consumer the
+    # existing gate guarantees the consumer cannot silently run without it.
+
+    # Phase 4.17 — the lane briefing is the hub for five previously-unconsumed
+    # producers (#3316-#3319, #3324). GATE_DEGRADE: a briefing built from fewer
+    # inputs is thinner but still usable, and the artifact names every source
+    # that contributed nothing.
+    "lane_briefing": PhaseInputSpec(
+        key="lane_briefing",
+        output_phase="p4_manual_review",
+        output_file="lane-briefing.json",
+        cli_handler="_cmd_lane_briefing",
+        mcp_tool="lane_briefing",
+        # Every input is required. Each is written unconditionally by its
+        # producer — a tool with nothing to say still writes an artifact saying
+        # so — therefore an *absent* input means the producer never ran, which
+        # is a real gap in the upstream phase and not a target that happens to
+        # have no such surface. That distinction is the whole point of the
+        # stamp: absences must read as UNKNOWN, not as clean.
+        artifacts=(
+            Artifact("scope", "p0_scoping", "scope.json",
+                     required=True, produced_by="scope-recon"),
+            Artifact("fingerprint", "p1_fingerprinting", "fingerprint.json",
+                     required=True, produced_by="surface-scan"),
+            Artifact("actors", "p1_fingerprinting", "actors.json",
+                     required=True, produced_by="control-plane-scan"),
+            Artifact("value_flow", "p1_fingerprinting", "value-flow.json",
+                     required=True, produced_by="value-flow-scan"),
+            Artifact("recon", "p1_fingerprinting", "recon.json",
+                     required=True, produced_by="doc-recon"),
+            Artifact("known_exploits", "p1_fingerprinting",
+                     "known-exploit-matches.json",
+                     required=True, produced_by="known-exploits"),
+            Artifact("policies", "p2_threat_modeling", "expected-policies.json",
+                     required=True, produced_by="expected-policies"),
+            Artifact("adversary", "p2_threat_modeling", "adversary-hypotheses.json",
+                     required=True, produced_by="adversary-hypotheses"),
+            Artifact("taint", "p3_automated_triage", "taint.json",
+                     required=True, produced_by="taint-scan"),
+            Artifact("surface_sweep", "p4_manual_review", "surface-sweep.json",
+                     required=True, produced_by="surface-sweep"),
+            Artifact("async_composition", "p4_manual_review",
+                     "async-composition.json", required=True,
+                     produced_by="async-composition"),
+        ),
+        gate=GATE_DEGRADE,
+    ),
+    # Phase 3.2.4 — triage output. The correlation ruleset's verdicts drive the
+    # queue (#3315); without them the imperative path runs alone, which is the
+    # prior behaviour, so DEGRADE rather than REFUSE.
+    "triage_output": PhaseInputSpec(
+        key="triage_output",
+        output_phase="p3_automated_triage",
+        output_file="triage.json",
+        cli_handler="_cmd_triage_output",
+        mcp_tool="triage_output",
+        artifacts=(
+            Artifact("correlation", "p3_automated_triage", "correlation.json",
+                     required=True, produced_by="correlate"),
+        ),
+        gate=GATE_DEGRADE,
+    ),
     # Phase 2.11 — State machine analysis (#1261: MCP-only hypotheses were the
     # symptom of the two entrypoints assembling this input independently).
     "state_machine_analysis": PhaseInputSpec(
@@ -117,8 +232,36 @@ PHASE_INPUTS: dict[str, PhaseInputSpec] = {
         cli_handler="_cmd_state_machine_analysis",
         mcp_tool="state_machine_analysis",
         artifacts=(
-            Artifact("graph_analysis", "p1_fingerprinting", "graph-analysis.json"),
+            Artifact("graph_analysis", "p1_fingerprinting", "graph-analysis.json",
+                     required=True, produced_by="graph-analysis"),
         ),
+    ),
+    # Phase 2.2 — Review planning. GATE_DEGRADE: a partial review queue is still
+    # a useful map. Declared here so the parity test holds both entrypoints to
+    # passing `scope.json`, which neither did — so nothing bounded the queue to
+    # the audited tree and dependency files became review targets. (#3301)
+    "review_planning": PhaseInputSpec(
+        key="review_planning",
+        output_phase="p2_threat_modeling",
+        output_file="threat-model.json",
+        cli_handler="_cmd_review_planning",
+        mcp_tool="review_planning",
+        artifacts=(
+            Artifact("fingerprint", "p1_fingerprinting", "fingerprint.json",
+                     required=True, produced_by="surface-scan"),
+            Artifact("actors", "p1_fingerprinting", "actors.json",
+                     required=True, produced_by="control-plane-scan"),
+            Artifact("attack_surface", "p1_fingerprinting", "attack-surface.json",
+                     required=True, produced_by="fingerprinting-questions"),
+            Artifact("existing_tm", "p2_threat_modeling", "threat-model.json",
+                     required=True, produced_by="threat-tooling"),
+            # The load-bearing one for this finding: without it the queue is
+            # unbounded by the engagement's file lists.
+            Artifact("scope", "p0_scoping", "scope.json",
+                     required=True, produced_by="scope-recon"),
+        ),
+        scalar_args=("skip_tools",),
+        gate=GATE_DEGRADE,
     ),
     # Phase 4B — Semi-automated review (#1259: the Soroban review path is driven
     # by fingerprint.json, which the CLI used to drop).
@@ -129,24 +272,100 @@ PHASE_INPUTS: dict[str, PhaseInputSpec] = {
         cli_handler="_cmd_review_workspace",
         mcp_tool="review_workspace",
         artifacts=(
-            Artifact("review_prep", "p4_manual_review", "review-prep.json"),
-            Artifact("value_flow", "p1_fingerprinting", "value-flow.json"),
-            Artifact("invariants", "p2_threat_modeling", "invariants.json"),
+            Artifact("review_prep", "p4_manual_review", "review-prep.json",
+                     required=True, produced_by="review-prep"),
+            Artifact("value_flow", "p1_fingerprinting", "value-flow.json",
+                     required=True, produced_by="value-flow-scan"),
+            Artifact("invariants", "p2_threat_modeling", "invariants.json",
+                     required=True, produced_by="spec-reconstruction"),
             Artifact("provenance", "p0_scoping", "provenance.json"),
             Artifact("target_profile", "p0_scoping", "target-profile.json"),
-            Artifact("threat_model", "p2_threat_modeling", "threat-model.json"),
+            Artifact("threat_model", "p2_threat_modeling", "threat-model.json",
+                     required=True, produced_by="threat-outputs"),
             Artifact("attack_surface", "p1_fingerprinting", "attack-surface.json"),
-            Artifact("triage", "p3_automated_triage", "triage.json"),
+            # The two p3 inputs are what a phase-4 producer has no business
+            # guessing at: `triage.json` is the true-positive-filtered set and
+            # `phase3-synthesis.json` the risk-ordered queue. On the run that
+            # motivated this, both were absent — the detectors had run but the
+            # triage step never had — and review_workspace recorded
+            # "upstream artifact absent: phase3_synthesis" and carried on. (#3301)
+            Artifact("triage", "p3_automated_triage", "triage.json",
+                     required=True, produced_by="triage-output"),
             Artifact("actors", "p1_fingerprinting", "actors.json"),
-            Artifact("coverage_analysis", "p3_automated_triage", "coverage-analysis.json"),
+            Artifact("coverage_analysis", "p3_automated_triage", "coverage-analysis.json",
+                     required=True, produced_by="coverage-analysis"),
             Artifact("graph_analysis", "p1_fingerprinting", "graph-analysis.json"),
-            Artifact("fingerprint", "p1_fingerprinting", "fingerprint.json"),
+            Artifact("fingerprint", "p1_fingerprinting", "fingerprint.json",
+                     required=True, produced_by="surface-scan"),
             Artifact("code_scan", "p2_threat_modeling", "cross-chain-code-scan.json"),
-            Artifact("phase3_synthesis", "p3_automated_triage", "phase3-synthesis.json"),
+            Artifact("phase3_synthesis", "p3_automated_triage", "phase3-synthesis.json",
+                     required=True, produced_by="triage-output"),
             Artifact("environment", "p1_fingerprinting", "environment.json"),
-            Artifact("scope", "p0_scoping", "scope.json"),
+            # scope.json is required because it is the only thing that bounds a
+            # producer to the audited tree. review_planning omitted this filter
+            # and ingested a reconstructed workspace's node_modules paths into
+            # the review queue (21 of 76 entries). surface_sweep, which does
+            # apply it, was unaffected. (#3301)
+            Artifact("scope", "p0_scoping", "scope.json",
+                     required=True, produced_by="scope-recon"),
         ),
         scalar_args=("skip_tools",),
+        gate=GATE_DEGRADE,
+    ),
+    # Phase 7C — Severity triage. GATE_REFUSE: this is where findings become the
+    # numbers a client acts on, so running it on a partial phase 6 produces a
+    # severity table that looks authoritative and is not. validated-findings.json
+    # is the specific p6→p7 promotion gate — without it the phase sees zero
+    # findings and reports a clean severity table rather than an error.
+    "severity_triage": PhaseInputSpec(
+        key="severity_triage",
+        output_phase="p7_severity_triage",
+        output_file="triaged-findings.json",
+        cli_handler="_cmd_severity_triage",
+        mcp_tool="severity_triage",
+        artifacts=(
+            Artifact("severity_prep", "p7_severity_triage", "severity-prep.json",
+                     required=True, produced_by="severity-prep"),
+            Artifact("severity_calibration", "p7_severity_triage",
+                     "severity-calibration.json",
+                     required=True, produced_by="severity-calibration"),
+            Artifact("validated_findings", "p6_exploit_development",
+                     "validated-findings.json",
+                     required=True, produced_by="validated-findings"),
+            Artifact("threat_model", "p2_threat_modeling", "threat-model.json",
+                     required=True, produced_by="threat-outputs"),
+            # Optional, deliberately: the manual set is already represented in
+            # validated-findings.json (p6 derives CAND-* from F-*), so a run whose
+            # findings all arrived through the p6 validation path is narrower but
+            # not wrong. Requiring it would reject that legitimate flow.
+            Artifact("manual_findings", "p4_manual_review", "findings.json"),
+            Artifact("scope", "p0_scoping", "scope.json",
+                     required=True, produced_by="scope-recon"),
+            # Its own prior output, merged into on a re-run — absence is the
+            # normal first-run state, so never required.
+            Artifact("existing_triaged", "p7_severity_triage",
+                     "triaged-findings.json"),
+        ),
+        gate=GATE_REFUSE,
+    ),
+    # Phase 7D — Apply the auditor's severity decisions. GATE_REFUSE: apply
+    # matches proposals against the records severity_triage writes, so running it
+    # first returned "applied 0, skipped 0" — a success-shaped no-op that
+    # discarded 38 hand-written decisions with no error. The targeted diagnostic
+    # inside the phase only fires when the record set is empty, which a malformed
+    # proposals payload also produces, so it could not distinguish the two. (#3301)
+    "severity_decisions_apply": PhaseInputSpec(
+        key="severity_decisions_apply",
+        output_phase="p7_severity_triage",
+        output_file="severity-decisions-applied.json",
+        cli_handler="_cmd_severity_decisions_apply",
+        mcp_tool="apply_severity_decisions",
+        artifacts=(
+            Artifact("triaged_findings", "p7_severity_triage",
+                     "triaged-findings.json",
+                     required=True, produced_by="severity-triage"),
+        ),
+        gate=GATE_REFUSE,
     ),
     # Phase 9A — Remediation verification (#1260: validated-findings.json carries
     # the PoCs re-executed by verify_fixes; the MCP path used to skip it).
@@ -157,11 +376,19 @@ PHASE_INPUTS: dict[str, PhaseInputSpec] = {
         cli_handler="_cmd_remediation_check",
         mcp_tool="remediation_check",
         artifacts=(
-            Artifact("report", "p8_reporting", "report.json"),
-            Artifact("findings", "p4_manual_review", "findings.json"),
-            Artifact("test_results", "p5_dynamic_analysis", "test-results.json"),
-            Artifact("triage_results", "p7_severity_triage", "triaged-findings.json"),
-            Artifact("validated_findings", "p6_exploit_development", "validated-findings.json"),
+            Artifact("report", "p8_reporting", "report.json",
+                     required=True, produced_by="report-write"),
+            Artifact("findings", "p4_manual_review", "findings.json",
+                     required=True, produced_by="add-finding"),
+            Artifact("test_results", "p5_dynamic_analysis", "test-results.json",
+                     required=True, produced_by="test-results"),
+            Artifact("triage_results", "p7_severity_triage", "triaged-findings.json",
+                     required=True, produced_by="severity-triage"),
+            Artifact("validated_findings", "p6_exploit_development",
+                     "validated-findings.json",
+                     required=True, produced_by="validated-findings"),
+            # Its own prior output, merged into on a re-run — absence is the
+            # normal first-run state, so never required.
             Artifact("existing_remediation", "p9_remediation", "remediation.json"),
         ),
         scalar_args=("fix_branch", "base_branch", "skip_tools"),
@@ -178,10 +405,14 @@ PHASE_INPUTS: dict[str, PhaseInputSpec] = {
         cli_handler="_cmd_remediation_review",
         mcp_tool="remediation_review",
         artifacts=(
-            Artifact("remediation", "p9_remediation", "remediation.json"),
-            Artifact("findings", "p4_manual_review", "findings.json"),
-            Artifact("triage", "p7_severity_triage", "triaged-findings.json"),
-            Artifact("scope", "p0_scoping", "scope.json"),
+            Artifact("remediation", "p9_remediation", "remediation.json",
+                     required=True, produced_by="remediation-check"),
+            Artifact("findings", "p4_manual_review", "findings.json",
+                     required=True, produced_by="add-finding"),
+            Artifact("triage", "p7_severity_triage", "triaged-findings.json",
+                     required=True, produced_by="severity-triage"),
+            Artifact("scope", "p0_scoping", "scope.json",
+                     required=True, produced_by="scope-recon"),
         ),
         scalar_args=("skip_tools",),
     ),
@@ -195,10 +426,17 @@ PHASE_INPUTS: dict[str, PhaseInputSpec] = {
         cli_handler="_cmd_remediation_finalize",
         mcp_tool="remediation_finalize",
         artifacts=(
-            Artifact("remediation", "p9_remediation", "remediation.json"),
-            Artifact("review", "p9_remediation", "remediation-review.json"),
-            Artifact("findings", "p4_manual_review", "findings.json"),
-            Artifact("scope", "p0_scoping", "scope.json"),
+            Artifact("remediation", "p9_remediation", "remediation.json",
+                     required=True, produced_by="remediation-check"),
+            Artifact("review", "p9_remediation", "remediation-review.json",
+                     required=True, produced_by="remediation-review"),
+            Artifact("findings", "p4_manual_review", "findings.json",
+                     required=True, produced_by="add-finding"),
+            Artifact("scope", "p0_scoping", "scope.json",
+                     required=True, produced_by="scope-recon"),
+            # Auditor-authored levers, not phase output: absent is the normal
+            # state on a run where the auditor overrode nothing, so requiring
+            # them would stamp every honest run incomplete.
             Artifact("status_overrides", "p9_remediation", "status-overrides.json"),
             Artifact("rootcause_verdicts", "p9_remediation", "rootcause-verdicts.json"),
         ),
@@ -212,17 +450,207 @@ PHASE_INPUTS: dict[str, PhaseInputSpec] = {
         cli_handler="_cmd_monitoring_setup",
         mcp_tool="monitoring_setup",
         artifacts=(
-            Artifact("remediation", "p9_remediation", "remediation.json"),
-            Artifact("report", "p8_reporting", "report.json"),
-            Artifact("actors", "p1_fingerprinting", "actors.json"),
-            Artifact("value_flow", "p1_fingerprinting", "value-flow.json"),
-            Artifact("invariants", "p2_threat_modeling", "invariants.json"),
-            Artifact("recon", "p1_fingerprinting", "recon.json"),
-            Artifact("scope", "p0_scoping", "scope.json"),
-            Artifact("fingerprint", "p1_fingerprinting", "fingerprint.json"),
+            Artifact("remediation", "p9_remediation", "remediation.json",
+                     required=True, produced_by="remediation-finalize"),
+            Artifact("report", "p8_reporting", "report.json",
+                     required=True, produced_by="report-write"),
+            Artifact("actors", "p1_fingerprinting", "actors.json",
+                     required=True, produced_by="control-plane-scan"),
+            Artifact("value_flow", "p1_fingerprinting", "value-flow.json",
+                     required=True, produced_by="value-flow-scan"),
+            Artifact("invariants", "p2_threat_modeling", "invariants.json",
+                     required=True, produced_by="spec-reconstruction"),
+            Artifact("recon", "p1_fingerprinting", "recon.json",
+                     required=True, produced_by="doc-recon"),
+            Artifact("scope", "p0_scoping", "scope.json",
+                     required=True, produced_by="scope-recon"),
+            Artifact("fingerprint", "p1_fingerprinting", "fingerprint.json",
+                     required=True, produced_by="surface-scan"),
         ),
     ),
 }
+
+
+# ── Preconditions ───────────────────────────────────────────────────────────
+
+
+class UnmetPreconditions(RuntimeError):
+    """A ``GATE_REFUSE`` phase was invoked before its upstream phase finished.
+
+    Carries the :class:`PreconditionReport` so an entrypoint can render it its
+    own way (the CLI exits with the message, the MCP tool returns it as a dict)
+    without re-deriving what was missing.
+    """
+
+    def __init__(self, report: PreconditionReport) -> None:
+        super().__init__(report.message())
+        self.report = report
+
+
+@dataclass(frozen=True)
+class Precondition:
+    """One unmet input: what is missing, and what produces it."""
+
+    param: str
+    phase_dir: str
+    filename: str
+    produced_by: str
+    #: ``missing`` — the file is absent or unreadable.
+    #: ``incomplete`` — it exists but was itself produced on a degraded run.
+    reason: str
+
+    def path(self) -> str:
+        return f"{self.phase_dir}/{self.filename}"
+
+
+@dataclass(frozen=True)
+class PreconditionReport:
+    """The result of checking one phase's declared inputs against disk."""
+
+    key: str
+    gate: str
+    unmet: tuple[Precondition, ...] = ()
+
+    def ok(self) -> bool:
+        """True when every required input is present and itself complete."""
+        return not self.unmet
+
+    def missing(self) -> tuple[Precondition, ...]:
+        return tuple(p for p in self.unmet if p.reason == "missing")
+
+    def inherited(self) -> tuple[Precondition, ...]:
+        return tuple(p for p in self.unmet if p.reason == "incomplete")
+
+    def stamp(self) -> dict:
+        """The ``incomplete`` block a ``GATE_DEGRADE`` producer embeds.
+
+        Empty dict when the preconditions are met, so a caller can write
+        ``artifact.update(report.stamp())`` unconditionally and a clean run
+        carries no stamp at all.
+        """
+        if self.ok():
+            return {}
+        return {
+            INCOMPLETE_KEY: {
+                "phase": self.key,
+                "missingUpstream": [p.path() for p in self.missing()],
+                "inheritedFrom": [p.path() for p in self.inherited()],
+                "producedBy": {
+                    p.path(): p.produced_by for p in self.unmet if p.produced_by
+                },
+                "notes": (
+                    "this artifact was produced on an incomplete upstream phase; "
+                    "its absences are UNKNOWN, not clean"
+                ),
+            }
+        }
+
+    def message(self) -> str:
+        """Actionable multi-line text naming each gap and its producing command."""
+        if self.ok():
+            return f"preconditions for {self.key} are met"
+        lines = [f"error: unmet preconditions for {self.key}", ""]
+        for p in self.unmet:
+            label = "MISSING " if p.reason == "missing" else "INCOMPLETE"
+            lines.append(f"  {label}  {p.path()}")
+            if p.produced_by:
+                lines.append(f"            produced by: audit-core {p.produced_by} <repo>")
+        phases = sorted({p.phase_dir for p in self.unmet})
+        # The wording has to follow the gate: a degrading producer is not
+        # refusing anything, and saying so would send the operator hunting for a
+        # failure that did not happen.
+        outcome = (
+            f"refusing to run {self.key} against a partial result"
+            if self.gate == GATE_REFUSE else
+            f"{self.key} ran anyway and stamped its artifact incomplete"
+        )
+        lines += ["", f"upstream phase(s) not complete: {', '.join(phases)}; {outcome}."]
+        return "\n".join(lines)
+
+
+def artifact_incompleteness(data: object) -> bool:
+    """True when *data* carries an :data:`INCOMPLETE_KEY` stamp.
+
+    Propagation is what makes the degrade mode honest: a map built on a partial
+    phase 3 is itself partial, and so is anything built on that map.
+    """
+    return bool(isinstance(data, Mapping) and data.get(INCOMPLETE_KEY))
+
+
+def check_preconditions(
+    key: str,
+    output_dir: Path,
+    *,
+    reader: Callable[[Path], object] | None = None,
+    overrides: Mapping[str, Path | None] | None = None,
+) -> PreconditionReport:
+    """Check *key*'s **required** inputs against disk under *output_dir*.
+
+    *reader* is optional: without it only file existence is checked, which is
+    all a cheap pre-flight needs. Supplied, it is also used to detect an
+    upstream artifact that exists but carries its own ``incomplete`` stamp, so
+    incompleteness propagates down the pipeline instead of stopping at the first
+    degraded producer.
+    """
+    spec = get_spec(key)
+    ov = overrides or {}
+    unmet: list[Precondition] = []
+    for art in spec.required_artifacts():
+        explicit = ov.get(art.param)
+        path = (
+            explicit if explicit is not None
+            else output_dir / art.phase_dir / art.filename
+        )
+        reason = ""
+        if not path.is_file():
+            reason = "missing"
+        elif reader is not None:
+            try:
+                if artifact_incompleteness(reader(path)):
+                    reason = "incomplete"
+            except Exception:  # noqa: BLE001 — an unreadable input is a missing one
+                reason = "missing"
+        if reason:
+            unmet.append(Precondition(
+                param=art.param, phase_dir=art.phase_dir, filename=art.filename,
+                produced_by=art.produced_by, reason=reason,
+            ))
+    return PreconditionReport(key=key, gate=spec.gate, unmet=tuple(unmet))
+
+
+def enforce_preconditions(report: PreconditionReport) -> PreconditionReport:
+    """Raise :class:`UnmetPreconditions` for a ``GATE_REFUSE`` phase, else pass through.
+
+    Central so both entrypoints get identical behaviour — the same reason
+    ``load_phase_artifacts`` exists.
+    """
+    if report.gate == GATE_REFUSE and not report.ok():
+        raise UnmetPreconditions(report)
+    return report
+
+
+def degrade_stamp(
+    key: str,
+    output_dir: Path,
+    *,
+    reader: Callable[[Path], object] | None = None,
+    overrides: Mapping[str, Path | None] | None = None,
+) -> dict:
+    """The ``incomplete`` block *key*'s producer must embed, or ``{}`` when clean.
+
+    The degrade half of the gate was declared but never wired: no producer
+    embedded a stamp, so ``validate``'s :func:`_check_incompleteness_stamps`
+    backstop searched for a key nothing wrote and a producer that ran on a
+    wholly absent upstream still validated clean. Every ``GATE_DEGRADE``
+    producer now merges this into its artifact, which is what makes the
+    arrangement honest — a degraded run can be *finished*, never *clean*.
+
+    Callers merge it unconditionally (``artifact.update(degrade_stamp(...))``);
+    a met precondition contributes nothing.
+    """
+    return check_preconditions(
+        key, output_dir, reader=reader, overrides=overrides,
+    ).stamp()
 
 
 def get_spec(key: str) -> PhaseInputSpec:
@@ -253,6 +681,7 @@ def load_phase_artifacts(
     *,
     reader: Callable[[Path], dict],
     overrides: Mapping[str, Path | None] | None = None,
+    enforce: bool = True,
 ) -> dict[str, dict]:
     """Load every declared artifact for *key* into a ``param -> dict`` mapping.
 
@@ -260,12 +689,53 @@ def load_phase_artifacts(
     is the entrypoint's own JSON loader (the CLI warns on a parse error, the MCP
     is silent), and *overrides* supplies explicit per-param paths — e.g. the
     CLI's ``--review-prep`` flag — that take precedence over the default path.
+
+    With *enforce* (the default), a :data:`GATE_REFUSE` phase whose required
+    inputs are unmet raises :class:`UnmetPreconditions` **before** any artifact
+    is read, so it cannot produce a number from a phase that never finished. A
+    :data:`GATE_DEGRADE` phase always loads; call :func:`check_preconditions`
+    and embed :meth:`PreconditionReport.stamp` in the output artifact.
+
+    *enforce* is a deliberate escape hatch for callers that want the inputs
+    without the gate (``--allow-incomplete-upstream``, and the precondition
+    tests themselves). It is not a way to silence a gap: the degrade stamp and
+    ``validate``'s check on it are independent of this flag.
     """
     spec = get_spec(key)
     ov = overrides or {}
+    if enforce:
+        enforce_preconditions(
+            check_preconditions(key, output_dir, reader=reader, overrides=ov)
+        )
     out: dict[str, dict] = {}
     for art in spec.artifacts:
         explicit = ov.get(art.param)
         path = explicit if explicit is not None else output_dir / art.phase_dir / art.filename
         out[art.param] = reader(path)
     return out
+
+
+def load_phase_artifacts_gated(
+    key: str,
+    output_dir: Path,
+    *,
+    reader: Callable[[Path], dict],
+    overrides: Mapping[str, Path | None] | None = None,
+) -> tuple[dict[str, dict], PreconditionReport]:
+    """:func:`load_phase_artifacts` plus the report, for ``GATE_DEGRADE`` producers.
+
+    Returns ``(artifacts, report)`` for a producer that loads its inputs through
+    the declared spec and wants the stamp in the same call. Most degrading
+    producers assemble their upstream ad hoc and instead call
+    :func:`degrade_stamp` at the write site — that is the wiring
+    ``tests/test_degrade_stamp.py`` holds every ``GATE_DEGRADE`` spec to. The
+    docstring here used to claim the parity test asserted this function was the
+    one in use; nothing called it, and no such test existed — which is precisely
+    how the degrade half stayed unwired.
+    """
+    report = check_preconditions(key, output_dir, reader=reader, overrides=overrides)
+    enforce_preconditions(report)
+    artifacts = load_phase_artifacts(
+        key, output_dir, reader=reader, overrides=overrides, enforce=False,
+    )
+    return artifacts, report

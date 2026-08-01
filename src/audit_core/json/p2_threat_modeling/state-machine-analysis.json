@@ -1,18 +1,43 @@
 {
-  "protocol": "",
-  "date": "",
-  "auditor": "",
-  "trustBoundaries": [],
-  "environmentAssumptions": [],
-  "riskClusters": [],
-  "topBugClasses": [],
-  "reviewQueue": [],
-  "traceSpecs": [],
-  "flowSpecs": [],
-  "specDriftFindings": [],
-  "privilegeMatrix": [],
-  "hypotheses": [],
-  "attackTrees": [],
-  "externalStateDependencies": [],
+  "machines": [
+    {
+      "enumName": "",
+      "enumMembers": [],
+      "stateVariable": "",
+      "contract": "",
+      "file": "",
+      "transitions": [
+        {
+          "fromState": "",
+          "toState": "",
+          "function": "",
+          "guard": "",
+          "modifierGuard": "",
+          "accessRole": "",
+          "file": "",
+          "line": 0
+        }
+      ],
+      "entryState": "",
+      "terminalStates": [],
+      "unreachableStates": []
+    }
+  ],
+  "risks": [
+    {
+      "category": "",
+      "severity": "",
+      "contract": "",
+      "function": "",
+      "fromState": "",
+      "toState": "",
+      "description": ""
+    }
+  ],
+  "diagrams": [],
+  "totalEnumsFound": 0,
+  "totalTransitionsExtracted": 0,
+  "nonEnumLifecycles": [],
+  "shapesSearched": [],
   "notes": ""
 }

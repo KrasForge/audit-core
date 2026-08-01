@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import asdict, dataclass
+from pathlib import Path
 
 from audit_core.frontend import parse_sources
 from audit_core.kernel import strip_noncode
@@ -173,6 +174,22 @@ def scan_findings(sources: list[tuple[str, str]]) -> list[StaticAnalysisFinding]
         ))
     return out
 
+
+def scan_repo(repo: Path) -> list[StaticAnalysisFinding]:
+    """Gather the repo's Solidity and run :func:`scan_findings` over it.
+
+    The uniform CLI (`_SCAN_SPECS`) and MCP (`_SCAN_TOOL_SPECS`) registration
+    tables both call ``scan_repo``. This module only ever exposed
+    ``scan_findings(sources)``, so it could not be registered in either — and
+    with no entrypoint it was unreachable from a CLI or an agent-driven audit
+    even though ``build_run`` already advertised ``command="audit-core
+    conservation-scan"``. The p3-triage skill's own checklist listed seven opt-in standalone
+    passes while ``scan_all`` excludes nine, so the two omitted detectors were
+    invisible from both directions. (#3301)
+    """
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+
+    return scan_findings(gather_sources(Path(repo)))
 
 def build_run(findings: list[StaticAnalysisFinding]) -> StaticAnalysisRun:
     return StaticAnalysisRun(tool="conservation-scan",

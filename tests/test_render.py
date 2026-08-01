@@ -112,6 +112,14 @@ class TestRegistry:
             # The sweep's view landed with the renderer registration (#2464,
             # #2484); its body lives in the producing module.
             "surface-sweep.json",
+            # p4 briefing + convergence (#3298, #3299).
+            "lane-briefing.json",
+            "lane-convergence.json",
+            # p5 differential + metamorphic (#3301, #3303).
+            "differential-harness.json",
+            "metamorphic.json",
+            # Real-bug benchmark (#3305).
+            "bugbench.json",
         }
         assert set(_RENDERERS.keys()) == expected
 
@@ -1371,3 +1379,32 @@ class TestVmSemanticDiffHarnesses:
         ]})
         row = next(ln for ln in md.splitlines() if ln.startswith("| HARNESS-X-0"))
         assert "None" not in row
+
+
+# ── #3290: an extensionless artefact name is a caller bug, not absence ──────
+
+
+class TestRenderRejectsAStem:
+    """``render()`` returning "" for an unregistered name is load-bearing (#3078):
+    the CLI ``_emit`` and the MCP writer read it as "JSON only, no renderer". But
+    that silence also turned a *mistyped* key into an empty file written over a
+    good one — ``render("report", d)`` returned "" and truncated an 88 KB report.
+    All 89 registered keys end in ``.json``, so a stem can never match."""
+
+    def test_stem_raises_with_the_intended_name(self):
+        import pytest
+
+        from audit_core import render as render_mod
+
+        with pytest.raises(ValueError, match=r"report\.json"):
+            render_mod.render("report", {})
+
+    def test_unregistered_but_well_formed_name_still_returns_empty(self):
+        from audit_core import render as render_mod
+
+        assert render_mod.render("no-such-artefact.json", {}) == ""
+
+    def test_every_registered_key_has_an_extension(self):
+        from audit_core import render as render_mod
+
+        assert [k for k in render_mod._RENDERERS if "." not in k] == []

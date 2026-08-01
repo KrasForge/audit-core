@@ -20,7 +20,7 @@ from audit_core.models import (
     StorageSlotDiff,
     Visualizations,
 )
-from audit_core.runner import log, run, save_raw, which
+from audit_core.runner import log, run, save_raw, slither_compile_flags, which
 
 PHASE = "1.7.2"
 
@@ -542,7 +542,8 @@ def run_slither_storage_order(
         return None
 
     result = run(
-        ["slither", ".", "--print", "variable-order"],
+        ["slither", ".", "--print", "variable-order",
+         *slither_compile_flags(repo)],
         cwd=repo,
         timeout=300,
     )
@@ -1642,3 +1643,198 @@ def run_storage_layout_viz(
 
     _log("done")
     return result
+
+
+# ── the upgrade baseline that never existed (#3312) ─────────────────────
+#
+# `storage-layout-diff.json` needs two layouts to compare and nothing in the
+# pipeline ever wrote the first one, so it was permanently N/A. The consequence
+# lands in p9: remediation verification is supposed to check a fix is
+# upgrade-safe, and the one *mechanical* check available — did the storage layout
+# shift — was unavailable for want of a pre-fix baseline.
+#
+# That is the class that is easiest to miss in review: a storage collision
+# introduced by a remediation is invisible in the source diff and catastrophic on
+# deploy.
+
+BASELINE_FILENAME = "storage-layout-baseline.json"
+
+
+def capture_layout_baseline(
+    repo: Path,
+    scope: dict | None = None,
+    fingerprint: dict | None = None,
+    *,
+    output_dir: Path | None = None,
+    skip_tools: bool = False,
+) -> dict:
+    """Extract and persist the audited commit's storage layout. (#3312)
+
+    Runs ``forge inspect <Contract> storageLayout`` per in-scope contract. The
+    result is the **audited-commit baseline** a later fix-branch run diffs
+    against.
+
+    Three honest outcomes, never a silent empty:
+
+    * ``notApplicable`` — the target is immutable, so a layout shift is not a
+      defect and there is nothing to baseline. Connext, for instance.
+    * ``skipped`` — ``forge`` is absent or the extraction produced nothing.
+    * ``captured`` — a real baseline, with the contracts it covers.
+    """
+    repo = Path(repo)
+    scope = scope or {}
+    fingerprint = fingerprint or {}
+    result: dict = {
+        "status": "skipped", "contracts": [], "layouts": {},
+        "commit": "", "reason": "", "tool": "forge inspect storageLayout",
+    }
+
+    if not _is_upgradeable(fingerprint):
+        result["status"] = "notApplicable"
+        result["reason"] = (
+            "the target is not upgradeable (upgradeModel "
+            f"{fingerprint.get('upgradeModel') or 'absent'!r}), so a storage "
+            "layout shift is not a defect and no baseline is needed — this is "
+            "'does not apply', not 'could not run'"
+        )
+        _write_baseline(output_dir, result)
+        return result
+
+    if skip_tools:
+        result["reason"] = "skipped (--skip-tools)"
+        _write_baseline(output_dir, result)
+        return result
+    if not which("forge"):
+        result["reason"] = (
+            "forge not found on PATH — no baseline captured, so a later "
+            "upgrade-safety diff will have nothing to compare against"
+        )
+        _write_baseline(output_dir, result)
+        return result
+
+    names = _scope_contract_names(scope, repo)
+    layouts: dict[str, dict] = {}
+    failed: list[str] = []
+    for name in names[:60]:
+        proc = run(
+            ["forge", "inspect", name, "storageLayout", "--json"],
+            cwd=repo, timeout=180,
+        )
+        raw = (proc.stdout or "").strip()
+        if proc.returncode != 0 or not raw:
+            failed.append(name)
+            continue
+        try:
+            layouts[name] = json.loads(raw)
+        except ValueError:
+            failed.append(name)
+
+    result["contracts"] = sorted(layouts)
+    result["layouts"] = layouts
+    result["commit"] = _git_commit(repo)
+    if layouts:
+        result["status"] = "captured"
+        result["reason"] = (
+            f"baseline captured for {len(layouts)} contract(s) at "
+            f"{result['commit'] or 'an unrecorded commit'}"
+            + (f"; {len(failed)} contract(s) could not be inspected: "
+               f"{', '.join(failed[:6])}" if failed else "")
+        )
+    else:
+        result["reason"] = (
+            "forge inspect produced no layout for any in-scope contract"
+            + (f" ({len(failed)} attempted)" if failed else " (none attempted)")
+            + " — no baseline, so a later upgrade-safety diff cannot run"
+        )
+    _write_baseline(output_dir, result)
+    return result
+
+
+def _git_commit(repo: Path) -> str:
+    """The audited commit, so the baseline says what it is a baseline *of*."""
+    proc = run(["git", "rev-parse", "HEAD"], cwd=repo, timeout=30)
+    return (proc.stdout or "").strip() if proc.returncode == 0 else ""
+
+
+def _write_baseline(output_dir: Path | None, payload: dict) -> None:
+    if output_dir is None:
+        return
+    from audit_core.artifact_io import atomic_write_text
+
+    Path(output_dir).mkdir(parents=True, exist_ok=True)
+    atomic_write_text(
+        Path(output_dir) / BASELINE_FILENAME, json.dumps(payload, indent=2) + "\n",
+    )
+
+
+def diff_against_baseline(
+    repo: Path,
+    baseline: dict | None,
+    *,
+    skip_tools: bool = False,
+) -> dict:
+    """Diff the working tree's layout against the audited baseline. (#3312)
+
+    This is what p9 calls on a fix branch. A baseline that was ``notApplicable``
+    stays not-applicable — an immutable target's layout may shift freely — and an
+    absent baseline is reported as such rather than as an empty (clean-looking)
+    diff.
+    """
+    status = (baseline or {}).get("status")
+    if status == "notApplicable":
+        return {
+            "status": "notApplicable",
+            "reason": (baseline or {}).get("reason", ""),
+            "diffs": {},
+        }
+    layouts = (baseline or {}).get("layouts")
+    if not isinstance(layouts, dict) or not layouts:
+        return {
+            "status": "skipped",
+            "reason": (
+                "no storage-layout baseline was captured at the audited commit, "
+                "so there is nothing to diff against — an absent diff here is "
+                "'not checked', not 'layout unchanged'"
+            ),
+            "diffs": {},
+        }
+    if skip_tools or not which("forge"):
+        return {
+            "status": "skipped",
+            "reason": "forge unavailable — cannot extract the head layout",
+            "diffs": {},
+        }
+
+    repo = Path(repo)
+    diffs: dict[str, dict] = {}
+    breaking = 0
+    for name, base_layout in layouts.items():
+        proc = run(
+            ["forge", "inspect", name, "storageLayout", "--json"],
+            cwd=repo, timeout=180,
+        )
+        raw = (proc.stdout or "").strip()
+        if proc.returncode != 0 or not raw:
+            continue
+        try:
+            head_layout = json.loads(raw)
+        except ValueError:
+            continue
+        report = diff_storage_layouts(
+            base_layout, head_layout,
+            str((baseline or {}).get("commit") or ""), _git_commit(repo),
+        )
+        row = report.to_dict()
+        diffs[name] = row
+        if row.get("breakingChanges") or row.get("isBreaking"):
+            breaking += 1
+
+    return {
+        "status": "run",
+        "reason": (
+            f"diffed {len(diffs)} contract(s) against the audited baseline; "
+            f"{breaking} with a breaking layout change"
+        ),
+        "breakingCount": breaking,
+        "diffs": diffs,
+    }

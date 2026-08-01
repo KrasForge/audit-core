@@ -261,3 +261,46 @@ def test_no_unused_private_helper_in_phase_inputs() -> None:
     referenced = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
     unused = sorted(private - referenced)
     assert not unused, f"unused private helper(s) in phase_inputs: {unused}"
+
+
+# ── #3307: the umbrella — consumers declared, reads instrumented ────────────
+
+
+def test_the_newly_wired_artifacts_have_a_declared_consumer() -> None:
+    """Of 25 terminal artifacts exactly one was read by another producer.
+
+    A declared consumer is what makes the existing gate apply, and what turns a
+    vacuous producer from ignorable into visible. These are the artifacts this
+    round of wiring gave a consumer to.
+    """
+    declared = {
+        fn for spec in PHASE_INPUTS.values() for fn in spec.filenames()
+    }
+    for artifact in (
+        "surface-sweep.json",            # #3316
+        "async-composition.json",        # #3317
+        "known-exploit-matches.json",    # #3318
+        "adversary-hypotheses.json",     # #3319
+        "taint.json",                    # #3324
+        "correlation.json",              # #3315
+    ):
+        assert artifact in declared, f"{artifact} still has no declared consumer"
+
+
+def test_artifact_reads_are_counted() -> None:
+    """"unconsumed by code" and "never opened by anyone" are different claims,
+    and only one of them was measurable. Every `audit://` read routes through
+    `read_artifact`, so counting there yields the second."""
+    from audit_core.mcp_server import artifact_read_log, read_artifact
+
+    before = artifact_read_log().get("fingerprint.json", 0)
+    read_artifact("fingerprint.json")
+    assert artifact_read_log()["fingerprint.json"] == before + 1
+
+
+def test_the_read_log_is_a_copy() -> None:
+    from audit_core.mcp_server import artifact_read_log
+
+    log = artifact_read_log()
+    log["injected.json"] = 99
+    assert "injected.json" not in artifact_read_log()

@@ -1087,15 +1087,54 @@ class ReturnValueAssumption:
 
 @dataclass
 class ValueCustody:
+    """Where the contract holds value.
+
+    ``direct`` / ``external`` / ``accountingOnly`` are display strings for a human
+    reader ("contracts/TransactionManager.sol (bridge custody: relayer)") and are
+    kept unchanged. They are not actionable: they name a file and a guessed role,
+    never the ledger, its key path, or which token.
+
+    ``ledgers`` and ``custodiedAssets`` are that same custody as **structure** —
+    each ledger with its declared type, key path, file:line and the functions
+    that credit and debit it. Added, not substituted: the prose stays for the
+    reader, the structure is what a solvency property, a lane briefing and the
+    economic model can actually consume. (#3323)
+    """
+
     direct: list[str] = field(default_factory=list)
     external: list[str] = field(default_factory=list)
     accountingOnly: list[str] = field(default_factory=list)
+    ledgers: list[dict] = field(default_factory=list)
+    custodiedAssets: list[dict] = field(default_factory=list)
+    custodyNote: str = ""
 
 
 @dataclass
 class TokenCompatibilityCheck:
+    """One token weird-behaviour dimension, checked against one function.
+
+    ``status`` is the real verdict and has four values:
+
+    * ``"safe"``          — the hazard applies here and the code handles it.
+    * ``"unsafe"``        — the hazard applies here and the code does not.
+    * ``"notApplicable"`` — the hazard's precondition is absent (e.g. no inbound
+      token pull, so fee-on-transfer cannot unback anything).
+    * ``"unknown"``       — the function moves value through an indirection this
+      source-level pass cannot follow (a library/helper such as Connext's
+      ``LibAsset.transferAsset`` / ``LibERC20.wrapCall``), so nothing was
+      decided.
+
+    ``safe`` stays a bool for existing consumers and means *affirmatively safe*
+    — it is False for ``unsafe``, ``notApplicable`` **and** ``unknown``. Reading
+    "not safe" as "unsafe" therefore over-reports rather than under-reports;
+    consumers that care about the difference read ``status``. Collapsing
+    ``notApplicable`` and ``unknown`` into ``safe=True`` is what let a function
+    nobody examined render as a clean cell. (#3302)
+    """
+
     safe: bool = False
     pattern: str = ""
+    status: str = "unknown"
 
 
 @dataclass
@@ -1123,6 +1162,14 @@ class TokenCompatibilityEntry:
     blocklist: TokenCompatibilityCheck = field(
         default_factory=TokenCompatibilityCheck
     )
+    # Why this function is in the matrix, and what the scan could see of it:
+    # ``selectedBy`` is "movesValue" (a token/ETH movement was found in the body)
+    # or "name" (a value-moving name with no movement visible here), and
+    # ``indirectCalls`` names the helper/library calls that move the value out of
+    # this pass's reach — the reason a check can come back ``unknown``. Both are
+    # what lets a reader tell an unexamined function from a clean one. (#3302)
+    selectedBy: str = ""
+    indirectCalls: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -1460,6 +1507,18 @@ class ErcComplianceMatrix(_Artefact):
     passCount: int = 0
     failCount: int = 0
     warningCount: int = 0
+    #: ``checked`` | ``no-standard-surface`` | ``disagreement`` | ``nothing-scanned``.
+    #: Two producers disagreeing about whether the target implements a standard
+    #: is a signal, not a footnote — it used to be recorded in ``notes`` prose
+    #: and explicitly declined ("not checked here"), which serialises identically
+    #: to a genuine "implements no standards". (#3308)
+    coverage: str = "checked"
+    #: Standards the fingerprint reports that this scan could not localise to any
+    #: scanned file. A non-empty list with ``coverage: "disagreement"`` means the
+    #: two producers do not agree and neither has been believed.
+    fingerprintDisagreement: list[str] = field(default_factory=list)
+    #: Files dropped, and why — so an exclusion is a recorded decision.
+    excludedFiles: dict = field(default_factory=dict)
     notes: str = ""
 
 
@@ -2691,10 +2750,18 @@ class ExistingSuiteResults:
     # indistinguishable from a genuinely passing empty suite (#2244);
     # "timeout" = the suite compiled and started but exceeded its budget, which
     # was previously mislabelled "compile-failed" (#2327).
+    # "degraded" = the suite ran but its tally is not a verdict — e.g. its fork
+    # setup never reached a chain, so tests aborted in `before all` and were
+    # counted as failures when their state is actually UNKNOWN (#3333).
     status: str = "ok"
     #: Why the suite did not produce a verdict, when ``status`` is not "ok".
     #: Empty for a real run. (#2244)
     skippedReason: str = ""
+    #: Credentials this run handed to the target's own test code (names only,
+    #: never values). Declaring a fork endpoint is a real exposure — the target's
+    #: suite can read it — so it is recorded rather than left to be inferred from
+    #: the code. (#3333)
+    credentialsExposed: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -3335,6 +3402,15 @@ class ExploitCandidate:
     attackPath: str = ""
     readyForPoc: bool = False
     promoted: bool = False
+    # Independent-lane convergence carried forward from p4 lane-convergence.
+    # ``convergence`` is the number of *distinct* review lanes that reached this
+    # bug; ``needsRefutation`` marks the inverse signal — one lane rated it
+    # Critical/High while every other lane read the same code and walked past,
+    # which is the shape of a false positive and is worth refuting before it
+    # consumes PoC effort. (#3299)
+    convergence: int = 0
+    foundByLanes: list[str] = field(default_factory=list)
+    needsRefutation: bool = False
 
 
 @dataclass
@@ -4183,6 +4259,11 @@ class ReportPrep(_Artefact):
     preFilled: list[PreFilledFinding] = field(default_factory=list)
     platformTemplate: str = ""
     submissionPreSort: list[str] = field(default_factory=list)
+    #: The p0 engagement gates, carried into the report rather than left in p0:
+    #: which scope this was produced against, whether it was signed, the intake
+    #: and RoE verdicts, and any finding falling outside the signed scope. The
+    #: verdict travels with the report; it never vetoes it. (#3322)
+    engagement: dict = field(default_factory=dict)
 
 
 # ── Phase 8B — Semi-Automated Report Validation ─────────────────────────
@@ -5657,6 +5738,14 @@ class StateMachineReport(_Artefact):
     diagrams: list[str] = field(default_factory=list)
     totalEnumsFound: int = 0
     totalTransitionsExtracted: int = 0
+    #: Lifecycles encoded WITHOUT a Solidity enum — a sentinel field, a mapping
+    #: commitment, a boolean flag pair. Extraction recognised only the enum
+    #: spelling, so a textbook prepared→fulfilled|cancelled machine reported
+    #: "0 machines" and the whole lifecycle bug class went unexamined. (#3309)
+    nonEnumLifecycles: list[dict] = field(default_factory=list)
+    #: The shapes actually searched, so "none detected" is readable against how
+    #: hard anyone looked.
+    shapesSearched: list[str] = field(default_factory=list)
     notes: str = ""
 
 

@@ -266,6 +266,38 @@ def _attack_scenarios(validated_findings: dict | None) -> dict[str, str]:
     return out
 
 
+def _root_causes(validated_findings: dict | None) -> dict[str, str]:
+    """Map each finding id → the p6-authored root cause. (#3274)
+
+    Phase 6C is where ``rootCause`` is actually written — it is one of the six
+    author fields ``prepare_author_fields`` / ``apply_author_field_proposals``
+    exist to fill, and they write it to ``validated-findings.json``. Nothing
+    carried it forward, so 8A read only p7's triaged finding (which has no
+    ``rootCause``), every pre-filled write-up was emitted with an empty root
+    cause, and 8B.1 then flagged *every* finding "Root cause is empty" no
+    matter how thoroughly 6C had been run. Same rejoin shape as
+    ``_attack_scenarios`` / ``_poc_texts``: keyed by the validated finding's id
+    AND its sourceId back-ref.
+    """
+    out: dict[str, str] = {}
+    for vf in (validated_findings or {}).get("findings") or []:
+        if not isinstance(vf, dict):
+            continue
+        root = str(vf.get("rootCause") or "").strip()
+        if not root:
+            continue
+        for key in (vf.get("id"), vf.get("sourceId")):
+            if _is_identity(key):
+                out.setdefault(str(key), root)
+    return out
+
+
+def _path_like(value: object) -> str:
+    """*value* as a source path when it looks like one, else "". (#3274)"""
+    text = str(value or "").strip()
+    return text if text.endswith(".sol") or text.endswith(".vy") else ""
+
+
 def _is_identity(key: object) -> bool:
     """Whether *key* can serve as a finding identity for a rejoin. (#3274)
 
@@ -335,6 +367,7 @@ def prefill_finding_templates(
     source_locations: dict[str, str] | None = None,
     attack_scenarios: dict[str, str] | None = None,
     poc_texts: dict[str, str] | None = None,
+    root_causes: dict[str, str] | None = None,
 ) -> list[PreFilledFinding]:
     """8A.3 — Pre-populate report template fields from triaged findings.
 
@@ -343,11 +376,14 @@ def prefill_finding_templates(
     source rather than the PoC scaffold path (#1967). ``attack_scenarios`` maps a
     finding id → a real exploit narrative for "Attack Scenario", replacing the
     templated threat-model strings that were non-sequiturs on most findings
-    (#1966).
+    (#1966). ``root_causes`` maps a finding id → the root cause Phase 6C
+    authored into ``validated-findings.json``, which nothing previously carried
+    forward, so every write-up was pre-filled with an empty root cause (#3274).
     """
     source_locations = source_locations or {}
     attack_scenarios = attack_scenarios or {}
     poc_texts = poc_texts or {}
+    root_causes = root_causes or {}
     # Build id → assigned mapping
     id_to_assigned: dict[str, FindingIdMapping] = {}
     for m in id_mappings:
@@ -421,8 +457,21 @@ def prefill_finding_templates(
             severity=sev,
             confidence=confidence,
             # Source location (file:line), NOT the PoC scaffold path. (#1967)
-            affectedCode=f.get("affectedCode") or src_loc,
-            rootCause=f.get("rootCause", ""),
+            # Last resort, a ``sourceId`` that is a contract path: findings
+            # promoted from a suspicious site carry the contract they were found
+            # in there. ``_is_identity`` rightly refuses that as an *identity*
+            # (many findings share one path, so a rejoin keyed on it collides),
+            # but it is a perfectly good *location*, and dropping it emitted
+            # "No affected code reference" for a finding whose file was known
+            # all along. (#3274)
+            affectedCode=f.get("affectedCode") or src_loc or _path_like(
+                f.get("sourceId")),
+            rootCause=(
+                f.get("rootCause")
+                or root_causes.get(f.get("sourceId", ""))
+                or root_causes.get(fid)
+                or ""
+            ),
             attackScenario=scenario,
             impact=f.get("impact", ""),
             # The finding's narrative body. 8A never populated it, so
@@ -593,6 +642,9 @@ def run_automated_report_prep(
     output_dir: Path | None = None,
     report_date: str | None = None,
     manual_findings: dict | None = None,
+    signoff: dict | None = None,
+    intake: dict | None = None,
+    engagement_terms: dict | None = None,
 ) -> ReportPrep:
     """Phase 8A orchestrator — run all automated report prep modules.
 
@@ -653,8 +705,10 @@ def run_automated_report_prep(
     source_locations = _source_locations(manual_findings)
     attack_scenarios = _attack_scenarios(validated_findings)
     poc_texts = _poc_texts(validated_findings)
+    root_causes = _root_causes(validated_findings)
     pre_filled = prefill_finding_templates(
         findings, id_mappings, source_locations, attack_scenarios, poc_texts,
+        root_causes,
     )
 
     # 8A.4
@@ -665,12 +719,27 @@ def run_automated_report_prep(
     _log("── 8A.5 Submission Order Pre-Sort ──")
     submission_order = presort_submissions(id_mappings, findings)
 
+    # The p0 gates were computed and never consulted again — the intake gate
+    # said "FAIL — do not start" and the pipeline produced a client-shaped
+    # report anyway. A gate nothing enforces trains its reader to ignore it.
+    # (#3322)
+    from audit_core.phases.p8_reporting.engagement_gates import (
+        engagement_provenance,
+    )
+
+    engagement = engagement_provenance(
+        findings, signoff=signoff, intake=intake,
+        engagement_terms=engagement_terms,
+    )
+    _log(engagement["readiness"]["note"])
+
     result = ReportPrep(
         meta=meta,
         findingIds=id_mappings,
         preFilled=pre_filled,
         platformTemplate=platform_template,
         submissionPreSort=submission_order,
+        engagement=engagement,
     )
 
     if output_dir:

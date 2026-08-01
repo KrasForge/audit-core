@@ -27,7 +27,7 @@ from audit_core.models import (
     ValueCustody,
     ValueFlow,
 )
-from audit_core.runner import log, run, save_raw, which
+from audit_core.runner import log, run, save_raw, slither_compile_flags, which
 
 PHASE = "1.2.3"
 
@@ -811,12 +811,128 @@ _FUNC_DECL_PATTERN = re.compile(
     r"[^{;]*\{",
 )
 
-# Value-moving function name set (aligned with VALUE_MOVE_PATTERN)
+# Value-moving function name set (aligned with VALUE_MOVE_PATTERN).
+# Kept only as a *secondary* signal — see `_scan_token_compatibility`. As the
+# sole selector it made the whole matrix vacuous on any protocol that does not
+# name its functions after this list. (#3302)
 _VALUE_MOVE_NAMES = {
     "deposit", "withdraw", "mint", "redeem", "swap", "borrow", "repay",
     "liquidate", "claim", "harvest", "report", "settle", "stake", "unstake",
     "wrap", "unwrap",
 }
+
+# Direct ERC20 movement on a token handle: `tok.transferFrom(...)`,
+# `tok.safeTransfer(...)`, `IERC20(t).approve(...)`.
+_ERC20_MOVE_PATTERN = re.compile(
+    r"\.(transfer|transferFrom|safeTransfer|safeTransferFrom"
+    r"|approve|safeApprove|forceApprove|increaseAllowance)\s*\(",
+)
+# Inbound pull specifically — the precondition for fee-on-transfer/rebasing to
+# unback a ledger. `transferFrom(x, address(this), amt)` and helpers named for it.
+_ERC20_PULL_PATTERN = re.compile(
+    r"\.(transferFrom|safeTransferFrom)\s*\("
+    r"|\b\w*[Tt]ransfer(?:From|In)\w*\s*\(",
+)
+# Native ETH movement.
+_NATIVE_MOVE_PATTERN = re.compile(
+    r"\.call\s*\{\s*value\s*:"
+    r"|\.(send|transfer)\s*\(\s*\w[^;)]*\)\s*;"
+    r"|payable\s*\([^)]*\)\s*\.\s*(send|transfer)\s*\(",
+)
+# A helper / library call whose *name* says it moves value:
+# `LibAsset.transferAsset(...)`, `LibERC20.wrapCall(...)`, `_safeTransferOut(...)`,
+# `TokenHandler.safeTransferIn(...)`. This is the indirection that makes a
+# dimension `unknown` rather than clean.
+_INDIRECT_MOVE_PATTERN = re.compile(
+    r"\b((?:\w+\s*\.\s*)?_?\w*(?:[Tt]ransfer|[Aa]pprove|[Ss]weep|[Pp]ayout"
+    r"|[Dd]isburse|[Rr]efund|[Ss]ettle)\w*)\s*\(",
+)
+# Names that contain "transfer"/"approve" but move no value. Without this,
+# every `transferOwnership` call would enrol its function in the matrix.
+_NOT_A_VALUE_MOVE = frozenset({
+    "transferOwnership", "acceptOwnership", "_transferOwnership",
+    "renounceOwnership", "_checkOwner",
+})
+# A name reached via `emit` is an event, not a call — matched against the few
+# characters immediately preceding the candidate, not the whole prefix, so the
+# scan stays linear in the body length.
+_EMIT_PREFIX_PATTERN = re.compile(r"\bemit\s+$")
+
+
+@dataclass(frozen=True, slots=True)
+class _ValueMovement:
+    """What kind of value movement a function body performs. (#3302)
+
+    ``direct_erc20`` / ``native`` are movements this pass can read; ``indirect``
+    names helper calls that move the value somewhere it cannot. That split is
+    what separates an *unsafe* verdict (the hazard is here and unhandled) from an
+    *unknown* one (the hazard is behind a library call).
+    """
+
+    direct_erc20: bool = False
+    native: bool = False
+    pulls_in: bool = False
+    sends_out: bool = False
+    indirect: tuple[str, ...] = ()
+
+    @property
+    def any(self) -> bool:
+        return self.direct_erc20 or self.native or bool(self.indirect)
+
+
+def _value_movement(body: str) -> _ValueMovement:
+    """Classify the value movement in one function body. Pure. (#3302)"""
+    direct = bool(_ERC20_MOVE_PATTERN.search(body))
+    native = bool(_NATIVE_MOVE_PATTERN.search(body))
+    pulls = bool(_ERC20_PULL_PATTERN.search(body))
+
+    indirect: list[str] = []
+    for m in _INDIRECT_MOVE_PATTERN.finditer(body):
+        name = re.sub(r"\s+", "", m.group(1))
+        bare = name.rsplit(".", 1)[-1]
+        if bare in _NOT_A_VALUE_MOVE:
+            continue
+        # `emit OwnershipTransferred(...)` / `emit Transfer(...)` is a log, not a
+        # movement — and every value-moving function emits one, so counting it
+        # would make the "moves value" predicate true for anything that logs.
+        if _EMIT_PREFIX_PATTERN.search(body[max(0, m.start() - 12):m.start()]):
+            continue
+        # A bare `.transfer(`/`.approve(` hit is already counted as direct; only
+        # record calls that are genuinely a helper, i.e. carry extra name.
+        if bare in {
+            "transfer", "transferFrom", "safeTransfer", "safeTransferFrom",
+            "approve", "safeApprove", "forceApprove",
+        }:
+            continue
+        if name not in indirect:
+            indirect.append(name)
+
+    # `sends_out` = value leaves the contract. A raw `.transfer(`/`.safeTransfer(`
+    # (2-arg, recipient-first) or a native send; a pull alone does not.
+    sends_out = native or bool(
+        re.search(r"\.(transfer|safeTransfer)\s*\(", body)
+    )
+    return _ValueMovement(
+        direct_erc20=direct,
+        native=native,
+        pulls_in=pulls,
+        sends_out=sends_out,
+        indirect=tuple(indirect[:8]),
+    )
+
+
+def _check(status: str, pattern: str) -> TokenCompatibilityCheck:
+    """Build a check verdict. ``safe`` means *affirmatively safe* only. (#3302)"""
+    return TokenCompatibilityCheck(
+        safe=status == "safe", pattern=pattern, status=status,
+    )
+
+
+def _indirect_note(indirect: tuple[str, ...]) -> str:
+    """Why a dimension came back ``unknown``: name the calls that hid it."""
+    if not indirect:
+        return "value moves through an indirection this pass cannot follow"
+    return "decided inside: " + ", ".join(indirect[:3])
 
 # ERC-777 / reentrancy guard patterns
 _NONREENTRANT_PATTERN = re.compile(
@@ -869,16 +985,37 @@ def _extract_brace_block(text: str, start: int) -> str:
 def _scan_token_compatibility(
     text: str, rel_path: str,
 ) -> list[TokenCompatibilityEntry]:
-    """Scan source for value-moving functions and check 7 token behaviors."""
+    """Scan source for value-moving functions and check 7 token behaviours.
+
+    Function selection is **behavioural**, not a name allowlist. It used to be
+    ``func_name in _VALUE_MOVE_NAMES`` — sixteen hard-coded names — which is why
+    Connext NXTP, a contract whose entire purpose is custodying arbitrary ERC20s,
+    reported ``functionsAnalysed: 0``: its value-moving functions are called
+    ``addLiquidity`` / ``prepare`` / ``fulfill`` / ``cancel``, and every unsafe
+    count was therefore zero *by construction* while two real token-compatibility
+    bugs sat in those functions. Zero functions analysed reads downstream as "no
+    token-compatibility risk"; it means "nothing was examined". (#3302)
+
+    A function now enters the matrix when its body actually moves value — an
+    ERC20 call, a helper/library call whose name says transfer/approve/send, or a
+    native-ETH send — with the old name set kept as a secondary signal so a
+    ``deposit`` that delegates everything is still surfaced (as ``unknown``,
+    not as clean).
+
+    Each dimension returns a four-state verdict rather than a bool: ``safe``,
+    ``unsafe``, ``notApplicable`` (the hazard's precondition is absent here) and
+    ``unknown`` (the value leaves through an indirection this source-level pass
+    cannot follow). The old code had no way to say either of the last two, so a
+    function with no inbound pull scored "fee-on-transfer safe" and one that
+    moved everything through ``LibAsset.transferAsset`` scored safe on every
+    dimension.
+    """
     entries: list[TokenCompatibilityEntry] = []
     # Blank (not delete) comments to avoid false positives — see #2927.
     cleaned = _blank_comments(text)
 
     for m in _FUNC_DECL_PATTERN.finditer(cleaned):
         func_name = m.group(1)
-        # Only consider value-moving functions (exact or prefix match for flash*)
-        if func_name not in _VALUE_MOVE_NAMES and not func_name.startswith("flash"):
-            continue
 
         # Extract function body
         brace_pos = m.end() - 1
@@ -886,66 +1023,113 @@ def _scan_token_compatibility(
         if not body:
             continue
 
+        moves = _value_movement(body)
+        by_name = (
+            func_name in _VALUE_MOVE_NAMES or func_name.startswith("flash")
+        )
+        if not moves.any and not by_name:
+            continue
+
         # Include qualifiers line for modifier detection
         qualifiers_text = m.group(0)
+        # Value that leaves through a helper is value this pass cannot follow:
+        # the checks below read *this* body, so they can only report `unknown`
+        # for the dimensions the indirection hides.
+        opaque = bool(moves.indirect) and not moves.direct_erc20
 
         # ── 1. feeOnTransfer ──────────────────────────────────────────
-        # Check both single-line pattern and multi-line balanceBefore/After
-        fee_safe = bool(FEE_ON_TRANSFER_PATTERN.search(body))
-        if not fee_safe:
-            # balanceBefore + balanceAfter may span multiple lines
-            fee_safe = bool(
-                re.search(r"\bbalanceBefore\b", body)
-                and re.search(r"\bbalanceAfter\b", body)
-            )
+        # Precondition: the function pulls tokens IN (transferFrom / a helper
+        # that does). Without an inbound pull there is no ledger to unback, so
+        # the dimension is not applicable rather than "safe" — the distinction
+        # the old boolean could not draw.
+        fee_measured = bool(FEE_ON_TRANSFER_PATTERN.search(body)) or bool(
+            re.search(r"\bbalanceBefore\b", body)
+            and re.search(r"\bbalanceAfter\b", body)
+        )
         fee_pattern = ""
-        if fee_safe:
+        if fee_measured:
             fm = FEE_ON_TRANSFER_PATTERN.search(body)
-            if fm:
-                fee_pattern = fm.group(0)[:80]
-            else:
-                fee_pattern = "balanceBefore/balanceAfter"
+            fee_pattern = fm.group(0)[:80] if fm else "balanceBefore/balanceAfter"
+        if fee_measured:
+            fee_status = "safe"
+        elif moves.pulls_in:
+            # Credits the nominal amount with no balance delta — exactly the
+            # Connext M-01 shape (`addLiquidity` / sending-side `prepare`).
+            fee_status = "unsafe"
+        elif opaque:
+            fee_status = "unknown"
+            fee_pattern = _indirect_note(moves.indirect)
+        else:
+            fee_status = "notApplicable"
 
         # ── 2. rebasing ───────────────────────────────────────────────
-        rebasing_safe = bool(
+        rebasing_handled = bool(
             _WRAP_NON_REBASING_PATTERN.search(body)
             or (REBASING_PATTERN.search(body)
                 and re.search(r"\bscaledBalance\b|\bshares\b", body, re.IGNORECASE))
         )
         rebasing_pattern = ""
-        if rebasing_safe:
+        if rebasing_handled:
             rm = _WRAP_NON_REBASING_PATTERN.search(body) or REBASING_PATTERN.search(body)
             rebasing_pattern = rm.group(0)[:80] if rm else ""
+            rebasing_status = "safe"
+        elif moves.pulls_in or moves.sends_out:
+            rebasing_status = "unsafe"
+        elif opaque:
+            rebasing_status = "unknown"
+            rebasing_pattern = _indirect_note(moves.indirect)
+        else:
+            rebasing_status = "notApplicable"
 
         # ── 3. erc777Callback (reentrancy guard) ─────────────────────
-        erc777_safe = bool(_NONREENTRANT_PATTERN.search(qualifiers_text + " " + body))
-        erc777_pattern = ""
-        if erc777_safe:
-            em = _NONREENTRANT_PATTERN.search(qualifiers_text + " " + body)
-            erc777_pattern = em.group(0)[:80] if em else ""
+        # A guard is decidable from this body + its modifiers either way, so
+        # this dimension is never `unknown`: the hazard is that the token hands
+        # control to a receiver during any movement.
+        em = _NONREENTRANT_PATTERN.search(qualifiers_text + " " + body)
+        erc777_pattern = em.group(0)[:80] if em else ""
+        if em:
+            erc777_status = "safe"
+        elif moves.any:
+            erc777_status = "unsafe"
+        else:
+            erc777_status = "notApplicable"
 
         # ── 4. zeroDecimals (no hardcoded decimals) ──────────────────
         has_hardcoded = bool(HARDCODED_DECIMAL_PATTERN.search(body))
         has_decimals_call = bool(DECIMALS_CALL_PATTERN.search(body))
-        zero_safe = has_decimals_call or not has_hardcoded
         zero_pattern = ""
         if has_decimals_call:
             zero_pattern = ".decimals()"
+            zero_status = "safe"
         elif has_hardcoded:
             hm = HARDCODED_DECIMAL_PATTERN.search(body)
             zero_pattern = f"hardcoded: {hm.group(0)}" if hm else ""
+            zero_status = "unsafe"
+        else:
+            # No decimal scaling in this function at all — the dimension does
+            # not apply, which is not the same claim as "handles 0-decimals".
+            zero_status = "notApplicable"
 
         # ── 5. noReturnTransfer (SafeERC20 usage) ────────────────────
         has_transfer = bool(TOKEN_TRANSFER_PATTERN.search(body))
         has_safe_wrapper = bool(_SAFE_WRAPPER_PATTERN.search(body))
-        no_return_safe = has_safe_wrapper or not has_transfer
         no_return_pattern = ""
         if has_safe_wrapper:
             sm = _SAFE_WRAPPER_PATTERN.search(body)
             no_return_pattern = sm.group(0)[:80] if sm else ""
+            no_return_status = "safe"
         elif has_transfer:
             tm = TOKEN_TRANSFER_PATTERN.search(body)
             no_return_pattern = f"raw: {tm.group(0)}" if tm else ""
+            no_return_status = "unsafe"
+        elif opaque:
+            # The Connext M-03 shape: the transfer happens inside a hand-rolled
+            # wrapper (`LibERC20.wrapCall`), so whether the return value is
+            # honoured is decided there, not here.
+            no_return_status = "unknown"
+            no_return_pattern = _indirect_note(moves.indirect)
+        else:
+            no_return_status = "notApplicable"
 
         # ── 6. pausable-token safety ─────────────────────────────────
         # A protocol's *own* whenNotPaused modifier gates its own pause; it does
@@ -953,43 +1137,47 @@ def _scan_token_compatibility(
         # blocklist/pause). Only explicit failure handling (try/catch around the
         # transfer) makes the code safe against token-side pause griefing. (#906)
         has_try_catch = bool(TRANSFER_TRY_CATCH_PATTERN.search(body))
-        pausable_safe = has_try_catch
         pausable_pattern = "try-catch" if has_try_catch else ""
+        if has_try_catch:
+            pausable_status = "safe"
+        elif moves.sends_out:
+            pausable_status = "unsafe"
+        elif opaque:
+            pausable_status = "unknown"
+            pausable_pattern = _indirect_note(moves.indirect)
+        else:
+            pausable_status = "notApplicable"
 
         # ── 7. blocklist (try-catch or alternative recipient) ────────
         has_blocklist_check = bool(BLOCKLIST_PATTERN.search(body))
-        blocklist_safe = has_try_catch or has_blocklist_check
         blocklist_pattern = ""
         if has_blocklist_check:
             bm = BLOCKLIST_PATTERN.search(body)
             blocklist_pattern = bm.group(0)[:80] if bm else ""
+            blocklist_status = "safe"
         elif has_try_catch:
             blocklist_pattern = "try-catch"
+            blocklist_status = "safe"
+        elif moves.sends_out:
+            blocklist_status = "unsafe"
+        elif opaque:
+            blocklist_status = "unknown"
+            blocklist_pattern = _indirect_note(moves.indirect)
+        else:
+            blocklist_status = "notApplicable"
 
         entries.append(TokenCompatibilityEntry(
             function=func_name,
             file=rel_path,
-            feeOnTransfer=TokenCompatibilityCheck(
-                safe=fee_safe, pattern=fee_pattern,
-            ),
-            rebasing=TokenCompatibilityCheck(
-                safe=rebasing_safe, pattern=rebasing_pattern,
-            ),
-            erc777Callback=TokenCompatibilityCheck(
-                safe=erc777_safe, pattern=erc777_pattern,
-            ),
-            zeroDecimals=TokenCompatibilityCheck(
-                safe=zero_safe, pattern=zero_pattern,
-            ),
-            noReturnTransfer=TokenCompatibilityCheck(
-                safe=no_return_safe, pattern=no_return_pattern,
-            ),
-            pausable=TokenCompatibilityCheck(
-                safe=pausable_safe, pattern=pausable_pattern,
-            ),
-            blocklist=TokenCompatibilityCheck(
-                safe=blocklist_safe, pattern=blocklist_pattern,
-            ),
+            feeOnTransfer=_check(fee_status, fee_pattern),
+            rebasing=_check(rebasing_status, rebasing_pattern),
+            erc777Callback=_check(erc777_status, erc777_pattern),
+            zeroDecimals=_check(zero_status, zero_pattern),
+            noReturnTransfer=_check(no_return_status, no_return_pattern),
+            pausable=_check(pausable_status, pausable_pattern),
+            blocklist=_check(blocklist_status, blocklist_pattern),
+            selectedBy="movesValue" if moves.any else "name",
+            indirectCalls=list(moves.indirect),
         ))
 
     return entries
@@ -1015,8 +1203,11 @@ def _token_compatibility_key(
         entry.zeroDecimals, entry.noReturnTransfer, entry.pausable,
         entry.blocklist,
     )
+    # ``status``, not ``safe``: two overloads that differ only in *why* they are
+    # not safe — one `unsafe`, one `unknown` — are different rows, and folding
+    # them on the bool would drop the one that says "nobody examined this". (#3302)
     return (entry.file, entry.function) + tuple(
-        f"{c.safe}:{c.pattern}" for c in checks
+        f"{c.status}:{c.pattern}" for c in checks
     )
 
 
@@ -1994,7 +2185,16 @@ def _unique(items: list[str]) -> list[str]:
 
 def _build_value_custody(
     results: list[_FileScanResult],
+    sources: list[tuple[str, str]] | None = None,
 ) -> ValueCustody:
+    """Custody as prose *and* as structure.
+
+    ``sources`` are the ``(rel, text)`` pairs the scan already read; with them the
+    ledgers are extracted with their key paths and credit/debit sites (#3323).
+    Without them only the display strings are emitted, so an older caller keeps
+    working — but the structure is then absent rather than empty, which the
+    ``custodyNote`` says out loud.
+    """
     direct: list[str] = []
     external: list[str] = []
     accounting_only: list[str] = []
@@ -2019,10 +2219,25 @@ def _build_value_custody(
             vars_str = ", ".join(r.accounting_vars)
             accounting_only.append(f"{r.path}: {vars_str}")
 
+    structure: dict = {}
+    if sources is not None:
+        from audit_core.phases.p1_fingerprinting.custody_structure import (
+            extract_custody,
+        )
+
+        structure = extract_custody(sources)
     return ValueCustody(
         direct=_unique(direct),
         external=_unique(external),
         accountingOnly=_unique(accounting_only),
+        ledgers=structure.get("ledgers", []),
+        custodiedAssets=structure.get("custodiedAssets", []),
+        custodyNote=(
+            (structure.get("summary") or {}).get("note", "")
+            if structure else
+            "structured custody not extracted (no sources supplied) — absent, "
+            "not empty"
+        ),
     )
 
 
@@ -2437,7 +2652,8 @@ def _run_slither_call_graph(repo: Path) -> str | None:
         return None
     _log("slither --print call-graph")
     r = run(
-        ["slither", ".", "--print", "call-graph", "--no-fail"],
+        ["slither", ".", "--print", "call-graph", "--no-fail",
+         *slither_compile_flags(repo)],
         cwd=repo,
         timeout=300,
     )
@@ -2783,8 +2999,18 @@ def run_value_flow_scan(
     # Scan all files
     scan_results = [_scan_file(f, str(f.relative_to(repo))) for f in source_files]
 
+    # The same texts, kept so custody can be emitted as *structure* and not only
+    # as a display string — the ledger names, key paths and credit/debit sites a
+    # consumer actually needs. (#3323)
+    sources: list[tuple[str, str]] = []
+    for f in source_files:
+        try:
+            sources.append((str(f.relative_to(repo)), f.read_text(errors="replace")))
+        except OSError:
+            continue
+
     # Build output components
-    value_custody = _build_value_custody(scan_results)
+    value_custody = _build_value_custody(scan_results, sources)
     fee_extraction = _build_fee_extraction(scan_results)
     accounting_model = _detect_accounting_model(scan_results)
     token_surface = _build_token_surface(scan_results, fingerprint)

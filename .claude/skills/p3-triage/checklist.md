@@ -6,7 +6,7 @@ Call `set_phase("p3")` first. **Run every tool below whose precondition the targ
 
 > **p3 is the one fat phase.** `scan_all` runs *every* `*_scan` detector in one shot — across the **core** scanners below **and** the three specialized subphase skills (`p3-triage-erc`, `p3-triage-aa`, `p3-triage-crypto`). **Default to `scan_all`.** This checklist lists the orchestration tools + the `p3-scan:core` detectors; the specialized domains are gated into `p3-scan:{erc,aa,crypto}` and detailed in their subphase skills. Drop into a single group only for a targeted re-run.
 
-## MCP tools (51)
+## MCP tools (54)
 
 - [ ] `access_scan` — Phase 3.1.9 — Access control (unprotected init, tx.origin auth, unguarded setters).
 - [ ] `accrual_scan` — Phase 3.1.53 — Stale reward/interest accumulator ("sync before mutate").
@@ -17,6 +17,7 @@ Call `set_phase("p3")` first. **Run every tool below whose precondition the targ
 - [ ] `bytecode_evm_analysis` — Phase 3.1.3 — Bytecode / EVM analysis (Heimdall, Mythril bytecode, Panoramix) folded into static-analysis.json.
 - [ ] `callback_auth_scan` — Phase 3.1.54 — Receiver-side flash-loan / DEX pool callback authentication.
 - [ ] `codeless_call_scan` — Phase 3.1.57 — Call to a codeless address ("phantom function").
+- [ ] `conservation_scan` — Phase 3.1.61 — Asset conservation: value credited (mint / balance increase) with no matching debit or inflow, i.e.
 - [ ] `context_hazard_scan` — Phase 3.1.34 — Latent context hazards (immutable in upgradeable, tx.gasprice-dependent logic).
 - [ ] `correlate` — Phase 3 — Correlate static-analysis findings against the threat model, declaratively.
 - [ ] `coverage_analysis` — Phase 3.3 — Coverage analysis: line/branch/function coverage gaps.
@@ -24,6 +25,7 @@ Call `set_phase("p3")` first. **Run every tool below whose precondition the targ
 - [ ] `custom_pattern_matching` — Phase 3.1.2 — Custom pattern matching (Semgrep categories, CodeQL, custom Slither detectors) folded into static-analysis.json.
 - [ ] `detector_benchmark` — Phase 3.4 — Precision / recall of every source-level detector over the built-in labeled corpus.
 - [ ] `dos_scan` — Phase 3.1.11 — Denial of service (unbounded state-array loops, calls in loops).
+- [ ] `effect_scan` — Phase 3.1.62 — Effect ordering (CEI): state written after an external call.
 - [ ] `emergency_scan` — Phase 3.1.21 — Emergency stop / pausability (pause without unpause, unprotected pause).
 - [ ] `encoding_scan` — Phase 3.1.25 — Encoding / assembly safety (encodePacked collision, code-size EOA gate).
 - [ ] `ethvalue_scan` — Phase 3.1.23 — ETH value accounting (msg.value in loop, locked ether).
@@ -37,6 +39,7 @@ Call `set_phase("p3")` first. **Run every tool below whose precondition the targ
 - [ ] `l2_scan` — Phase 3.1.52 — L2 / rollup execution semantics that generic bridge/oracle passes miss.
 - [ ] `lowlevel_scan` — Phase 3.1.13 — Low-level call safety (unchecked returns, caller-controlled targets).
 - [ ] `mev_scan` — Phase 3.1.12 — MEV / ordering (zero minimum-out swaps, block.timestamp deadlines).
+- [ ] `mythril_analysis` — Phase 3.1.5 — Mythril symbolic execution folded into static-analysis.json.
 - [ ] `oracle_guard_scan` — Phase 3.1.31 — Oracle answer validation (chainlink min/max bounds, L2 sequencer uptime).
 - [ ] `oracle_scan` — Phase 3.1.7 — Oracle safety (stale Chainlink answer, spot-price manipulation).
 - [ ] `pause_coverage_scan` — Phase 3.1.56 — Pause coverage.

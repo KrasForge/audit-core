@@ -27,6 +27,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from audit_core.kernel import strip_noncode
 from audit_core.models import (
     StateMachine,
     StateMachineReport,
@@ -79,6 +80,8 @@ _RE_STATE_ENUM = re.compile(
 )
 
 # contract Foo { ...
+_RE_STRUCT = re.compile(r"\bstruct\s+(\w+)", re.MULTILINE)
+
 _RE_CONTRACT = re.compile(
     r"\b(?:contract|abstract\s+contract|library)\s+(\w+)",
     re.MULTILINE,
@@ -267,6 +270,29 @@ def _discover_enums(
 # ── Pass 2: State variable discovery ───────────────────────────────────────
 
 
+def _code_only(source_text: str) -> str:
+    """Source with comment text blanked, offsets and line numbers preserved."""
+    return strip_noncode(source_text, strings=False)
+
+
+def _struct_body_spans(text: str) -> list[tuple[int, int]]:
+    """Brace-enclosed spans of every ``struct`` declaration.
+
+    A struct field is a member of a value record, not contract state:
+    ``struct MintLocalVars { Error err; MathError mathErr; ... }`` declares
+    working variables for one call, and treating them as state variables invents
+    a state machine per struct occurrence.
+    """
+    spans: list[tuple[int, int]] = []
+    for m in _RE_STRUCT.finditer(text):
+        brace = text.find("{", m.end() - 1)
+        if brace == -1:
+            continue
+        body_start = brace + 1
+        spans.append((body_start, body_start + len(_modifier_body(text, body_start))))
+    return spans
+
+
 def _discover_state_vars(
     files: list[Path], repo: Path, enum_names: set[str],
 ) -> list[dict]:
@@ -278,13 +304,19 @@ def _discover_state_vars(
         except OSError:
             continue
         rel = str(fpath.relative_to(repo))
+        # Comments blanked first (offsets preserved, so line numbers survive):
+        # `_RE_CONTRACT` reads `contract\s+(\w+)`, which matched the NatSpec
+        # "@param seizerToken The contract seizing the collateral" and attributed
+        # every following declaration to a contract named `seizing`. Same class
+        # as the fork-delta fix in #2854.
+        text = _code_only(text)
 
         contracts_pos = [(m.start(), m.group(1)) for m in _RE_CONTRACT.finditer(text)]
+        struct_bodies = _struct_body_spans(text)
 
-        # Function spans — an *initialized* enum-typed declaration that sits
-        # inside a function body is a local (e.g. `Status s = Status.Active;`),
-        # not a contract state variable, and must not be discovered as one. The
-        # non-initialized form keeps its historical match-anywhere behavior.
+        # Function spans — an enum-typed declaration inside a function body is a
+        # local (`Status s = Status.Active;`, or the bare `MathError mathErr;`),
+        # not a contract state variable.
         # True function BODY spans (brace-enclosed), not [func.start, next_func.start):
         # the latter also covers code declared *between* a function's closing brace
         # and the next function, so an initialized state var declared after a
@@ -304,8 +336,18 @@ def _discover_state_vars(
             type_name = m.group(1)
             var_name = m.group(2)
             if type_name in enum_names:
-                has_init = m.group(3) is not None
-                if has_init and any(s <= m.start() < e for s, e in func_bodies):
+                # Locals were skipped only when *initialized*, so Compound's
+                # `Error err; MathError mathErr;` — declared bare inside a
+                # function or a `*LocalVars` struct — were discovered as state
+                # variables. That produced 55 phantom "state machines" over the
+                # error-code enums, every one with zero transitions (the
+                # transition pass correctly rejects the same locals), and 318
+                # false `unused-state` risks: one per enum member per phantom.
+                # A local is a local whether or not it has an initializer, and a
+                # struct field is not contract state. (#3279 follow-up)
+                if any(s <= m.start() < e for s, e in func_bodies):
+                    continue
+                if any(s <= m.start() < e for s, e in struct_bodies):
                     continue
                 enclosing = ""
                 for cpos, cname in contracts_pos:
@@ -1026,9 +1068,23 @@ def run_state_machine_analysis(
     enums = _discover_enums(files, repo)
     _log(f"pass 1: discovered {len(enums)} state enums")
 
+    # A lifecycle need not be spelled with an enum. Extract the non-enum shapes
+    # in parallel, so an enum-less contract with a textbook lifecycle is no
+    # longer reported as having no machine at all. (#3309)
+    non_enum = _extract_non_enum_lifecycles(files, repo)
+
     if not enums:
-        _log("no state enums found — returning empty report")
-        return StateMachineReport(notes="No state enums found in source")
+        from audit_core.phases.p2_threat_modeling.lifecycle_shapes import (
+            lifecycle_report,
+        )
+
+        shapes_only = lifecycle_report(non_enum, enums_found=0)
+        _log(shapes_only["summary"]["note"])
+        return StateMachineReport(
+            nonEnumLifecycles=shapes_only["nonEnumLifecycles"],
+            shapesSearched=shapes_only["shapesSearched"],
+            notes=shapes_only["summary"]["note"],
+        )
 
     enum_names = {e["name"] for e in enums}
 
@@ -1091,13 +1147,23 @@ def run_state_machine_analysis(
     save_raw(output_dir, "state-machine-analysis", "\n".join(raw_parts))
 
     total_transitions = sum(len(sm.transitions) for sm in machines)
+    from audit_core.phases.p2_threat_modeling.lifecycle_shapes import (
+        lifecycle_report,
+    )
+
+    shapes = lifecycle_report(non_enum, enums_found=len(enums))
     report = StateMachineReport(
         machines=machines,
         risks=risks,
         diagrams=diagrams,
         totalEnumsFound=len(enums),
         totalTransitionsExtracted=total_transitions,
-        notes=f"Extracted {len(machines)} machines with {total_transitions} transitions and {len(risks)} risks",
+        nonEnumLifecycles=shapes["nonEnumLifecycles"],
+        shapesSearched=shapes["shapesSearched"],
+        notes=(
+            f"Extracted {len(machines)} machines with {total_transitions} "
+            f"transitions and {len(risks)} risks; {shapes['summary']['note']}"
+        ),
     )
 
     _log("done")
@@ -1189,3 +1255,23 @@ def correlate_state_machine_risks_with_triage(
         )
     )
     return results
+
+
+def _extract_non_enum_lifecycles(files: list, repo: Path) -> list:
+    """Lifecycles encoded without an enum, across the collected sources. (#3309)"""
+    from audit_core.phases.p2_threat_modeling.lifecycle_shapes import (
+        find_lifecycle_shapes,
+    )
+
+    out: list = []
+    for f in files:
+        try:
+            text = Path(f).read_text(errors="replace")
+        except OSError:
+            continue
+        try:
+            rel = str(Path(f).relative_to(repo))
+        except ValueError:
+            rel = str(f)
+        out.extend(find_lifecycle_shapes(text, rel))
+    return out
