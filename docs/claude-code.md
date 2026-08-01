@@ -16,12 +16,12 @@ The repo ships a complete Claude Code configuration.
 
 ## Slash commands (18)
 
-**Per-phase (12)** — each opens with `set_phase("pN")` and delegates to that phase's lead
+**Per-phase (12).** Each opens with `set_phase("pN")` and delegates to that phase's lead
 subagent:
 
 | Command | Phase |
 |---|---|
-| `/audit` | 0–10 — full adaptive pipeline (orchestrates all phases) |
+| `/audit` | 0 to 10: full adaptive pipeline (orchestrates all phases) |
 | `/scope` | 0 |
 | `/fingerprint` | 1 |
 | `/threat-model` | 2 |
@@ -47,7 +47,7 @@ subagent:
 
 ## Subagents (40) — a specialist team per phase
 
-Each phase has a **lead** subagent that fans out to **domain specialists**, in
+Each phase has a lead subagent that fans out to domain specialists, in
 parallel where they are independent, and synthesizes their results. All 40 are
 scoped to least-privilege `tools:`. An analysis or review agent has no
 external-server, on-chain or file-write access. Only the code-authoring agents

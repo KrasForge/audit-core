@@ -111,8 +111,9 @@ def test_p3_phase_page_orchestration_table_covers_the_whole_gate() -> None:
     # said "(14 tools; 27 counting …)" and "— 14 tools, or 27 counting …". Both
     # state the same two numbers, and those numbers are what this guard checks,
     # so the pattern accepts either rather than pinning the punctuation.
-    stated = re.search(r"keeps the \*\*orchestration\*\* group visible [(\u2014-]\s*"
-                       r"(\d+) tools[;,] (?:or )?(\d+) counting", text)
+    # Bold and the separator are both prose here; the two COUNTS are the claim.
+    stated = re.search(r"keeps the (?:\*\*)?orchestration(?:\*\*)? group visible "
+                       r"[(\u2014-]?\s*(\d+) tools[;,] (?:or )?(\d+) counting", text)
     assert stated, "the p3 page lost its orchestration/gate tool-count claim"
     assert int(stated.group(1)) == len(orchestration)
     assert int(stated.group(2)) == len(_p3_gate())
@@ -166,7 +167,7 @@ def test_mcp_reference_p3_header_states_the_live_scanner_total() -> None:
     text = _MCP_REF.read_text(encoding="utf-8")
     orchestration = sum(1 for g in mcp_server._GROUP_MAP.values() if g == "p3")
 
-    header = re.search(r"### `p3` — Automated triage \((\d+) \+ (\d+) scanners\)", text)
+    header = re.search(r"### `p3`[ ]?[—:] Automated triage \((\d+) \+ (\d+) scanners\)", text)
     assert header, "docs/mcp-reference.md lost its `p3` section header"
     assert int(header.group(1)) == orchestration
     assert int(header.group(2)) == len(_p3_scanners())

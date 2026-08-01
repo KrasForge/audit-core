@@ -1,16 +1,16 @@
 # External tools
 
-`audit-core` orchestrates 60+ industry analysis tools but **bundles none of
-them**. Every wrapped binary is optional: the framework is offline-first and
+`audit-core` orchestrates 60+ industry analysis tools but bundles none of
+them. Every wrapped binary is optional: the framework is offline-first and
 its own phases never require an external tool to be present. When a tool is
 missing the wrapping subcommand no-ops with a `skippedReason` and the run keeps
-going — so audit-core works on a bare machine and gets richer as you install
+going, so audit-core works on a bare machine and gets richer as you install
 tools.
 
 This page is the authoritative inventory (the source of truth is
 `src/audit_core/tools_report.py`), the graceful-degradation contract, how to
-check what is installed, the installer script, and the external **MCP data
-sources** the driving agent can call alongside the pipeline.
+check what is installed, the installer script, and the external MCP data
+sources the driving agent can call alongside the pipeline.
 
 ---
 
@@ -30,21 +30,21 @@ audit-core tools --json   # structured: {tools[], phaseSummary[], available, tot
 ```
 
 The report groups every tool by category, shows the binary probed on `PATH`,
-the phases that invoke it, and — **for every *missing* tool** — a one-line
+the phases that invoke it, and (for every *missing* tool) a one-line
 `→ install:` hint (empty only for proprietary / license-gated / manual-download
-tools). It then repeats the ✓/✗ marks **grouped by the phase that invokes
-each** — the view the Phase-0 pre-flight reconciles against — and closes with a
+tools). It then repeats the ✓/✗ marks grouped by the phase that invokes
+each (the view the Phase-0 pre-flight reconciles against) and closes with a
 grand total (`Total: X/71 external tools installed`). The install hint is what
 makes the
 Phase-0 pre-flight *actionable*: it tells you how to un-degrade each gap, not
 just that it exists. In the `--json` / MCP payload the same hint rides each
 tool record as an `install` field.
 
-> **Naming gotcha — `tools` vs `doctor`.** The external-tool availability report
+> **Naming gotcha: `tools` vs `doctor`.** The external-tool availability report
 > is `audit-core **tools**` (CLI) / `tools_report` (MCP) / `/doctor` (slash
 > command). `audit-core **doctor**` is a *different* command: a cross-artefact
-> **consistency linter** (`audit_core.doctor`) that checks a completed run for
-> producer→consumer contract breaks, broken id-joins, dead output, and
+> consistency linter (`audit_core.doctor`) that checks a completed run for
+> producer-to-consumer contract breaks, broken id-joins, dead output, and
 > degraded-vs-clean ambiguity, exiting non-zero on a 🔴. Do not confuse the two.
 > For a non-EVM target also run the pack's `<pack>-doctor` (see
 > [ecosystem-packs.md](ecosystem-packs.md)).
@@ -57,7 +57,7 @@ Every external-tool path is import- and `PATH`-guarded in code (via
 `audit_core.runner.which`). The contract:
 
 1. **A missing binary is normal, not a failure.** The tool no-ops and returns a
-   `skippedReason` naming what was absent. Surface it, keep going.
+   `skippedReason` naming what was absent. Surface it and keep going.
 2. **"Skipped" must never read as "clean."** Artefacts that can be empty for
    either reason carry a `degraded` flag. An empty payload with `degraded=false`
    is a genuine clean pass; a skipped tool sets `degraded=true`. `audit-core
@@ -66,12 +66,12 @@ Every external-tool path is import- and `PATH`-guarded in code (via
    artefacts are `p3_automated_triage/static-analysis.json`,
    `p3_automated_triage/triage.json`, `p5_dynamic_analysis/test-results.json`,
    and `p9_remediation/remediation-review.json`.
-3. **Installing a tool upgrades a gated path in place** — no reconfiguration.
+3. **Installing a tool upgrades a gated path in place:** no reconfiguration.
    A degraded ("unknown" / scaffold-only) result becomes a real run the next
    time the phase runs.
 
-Phases **7 (severity)**, **8 (reporting)** and **10 (monitoring)** invoke no
-external binaries — they are pure reasoning/reporting phases and never degrade.
+Phases 7 (severity), 8 (reporting) and 10 (monitoring) invoke no
+external binaries. They are pure reasoning/reporting phases and never degrade.
 
 ---
 
@@ -123,7 +123,7 @@ The categories and phase wiring below are exactly those in
 
 | Tool | Binary | Phases | Role |
 |---|---|---|---|
-| Foundry (forge) | `forge` | 0, 1, 3, 5, 6 | Compile / test / invariant-fuzz / fork harness — the runtime backbone |
+| Foundry (forge) | `forge` | 0, 1, 3, 5, 6 | Compile / test / invariant-fuzz / fork harness, the runtime backbone |
 | Echidna | `echidna` | 2, 5 | Property-based fuzzer |
 | Medusa | `medusa` | 2, 5 | Parallelized, coverage-guided fuzzer |
 | fuzz-utils | `fuzz-utils` | 5 | Generate Foundry unit tests from fuzzer corpora |
@@ -142,7 +142,7 @@ The categories and phase wiring below are exactly those in
 | Certora | `certoraRun` | 5 | Commercial formal verification (CVL specs) |
 | Kontrol | `kontrol` | 2 | K/KEVM symbolic testing of Foundry tests |
 | Kani | `kani` | 5 | Rust model checker (CBMC-backed) for Rust/Wasm packs |
-| Scribble | `scribble` | 2 | Spec-annotation → runtime-assertion instrumentation |
+| Scribble | `scribble` | 2 | Spec-annotation to runtime-assertion instrumentation |
 | solc SMTChecker | `solc` | 3, 5 | solc's built-in SMT-based model checker |
 
 ### Metrics (4)
@@ -158,7 +158,7 @@ The categories and phase wiring below are exactly those in
 
 | Tool | Binary | Phases | Role |
 |---|---|---|---|
-| Threagile | `threagile` | 2 | Agile threat modeling (YAML model → risk set) |
+| Threagile | `threagile` | 2 | Agile threat modeling (YAML model to risk set) |
 | Threatspec | `threatspec` | 2 | Code-annotation-driven threat modeling |
 | STRIDE-GPT | `stride-gpt` | 2 | STRIDE threat-model generation |
 | Horus | `horus` | 2 | Attack / threat analysis |
@@ -179,7 +179,7 @@ The categories and phase wiring below are exactly those in
 | osv-scanner | `osv-scanner` | 4 | OSV vulnerability scan of dependencies |
 | Diffyscan | `diffyscan` | 1 | Compare deployed bytecode against source / verified code |
 
-### Toolchain — EVM + non-EVM packs (14)
+### Toolchain: EVM + non-EVM packs (14)
 
 | Tool | Binary | Phases | Role |
 |---|---|---|---|
@@ -200,14 +200,14 @@ The categories and phase wiring below are exactly those in
 
 **Source-level detectors are not in this table.** The 67 `*_scan` passes that
 fold into `p3_automated_triage/static-analysis.json` are pure-Python and always
-run — they are documented in [detectors.md](detectors.md), not here.
+run. They are documented in [detectors.md](detectors.md), not here.
 
 ---
 
 ## Installing the toolchains
 
 The pipeline runs without any of these, but the bundled installer un-degrades
-the most load-bearing gated paths — the static-analysis, fuzzing, formal,
+the most load-bearing gated paths, the static-analysis, fuzzing, formal,
 bytecode, and visualization toolchains the *later* phases need, which is exactly
 what the Phase-0 pre-flight installs:
 
@@ -217,7 +217,7 @@ bash scripts/install-audit-toolchains.sh --analysis # static + fuzzing + formal 
 bash scripts/install-audit-toolchains.sh --pip-only # just the Python (pip) static/formal/sim tools
 ```
 
-It is **idempotent** (skips anything already on `PATH`) and **best-effort** (a
+It is idempotent (skips anything already on `PATH`) and best-effort (a
 blocked download is reported, not fatal). What each toolchain un-degrades:
 
 | Toolchain | Phase | Acquired via | Un-degrades |
@@ -229,7 +229,7 @@ blocked download is reported, not fatal). What each toolchain un-degrades:
 | `solhint` | 3 | npm (`solhint`) | Solidity security/style lint |
 | `aderyn` | 3 | cargo (`aderyn`) | Rust-based AST static analysis |
 | `halmos` | 2/5 | pipx/pip (`halmos`) | Symbolic formal-verification harnesses |
-| Foundry (`forge`/`anvil`/`cast`) | 1/3/5/6 | `foundryup`, else cargo source build | Compile / invariant-fuzz / fork harness — the runtime backbone (+ posture-B fork-validation) |
+| Foundry (`forge`/`anvil`/`cast`) | 1/3/5/6 | `foundryup`, else cargo source build | Compile / invariant-fuzz / fork harness, the runtime backbone (+ posture-B fork-validation) |
 | `echidna` | 2/5 | GitHub release binary | Property / economic harness fuzzing |
 | `medusa` | 2/5 | `go install`, else release | Coverage-guided invariant fuzzing |
 | `panoramix`, `ethpector`, `evm-cfg-builder`, `erever` | 1/3 | pipx/pip | Bytecode decompile / CFG / selector+ABI recovery for verified-source-less targets |
@@ -253,16 +253,16 @@ pip install -e ".[sim]"   # nashpy + radcad (pulls numpy/scipy)
 from `binaries.soliditylang.org` at build *and* run time (svm-rs-builds /
 harness compilation); if that host is blocked, `forge` cannot build or run and
 posture-B validation stays degraded regardless. Recent Foundry has an MSRV of
-`rustc >= 1.95` — run `rustup update stable` if a source build rejects an older
+`rustc >= 1.95`. Run `rustup update stable` if a source build rejects an older
 toolchain.
 
 ---
 
 ## External MCP data sources
 
-When audit-core runs as an MCP server, the **driving agent** (e.g. Claude Code)
+When audit-core runs as an MCP server, the driving agent (e.g. Claude Code)
 can call other MCP servers directly for on-chain data, web search, verified
-source, and knowledge lookup. These complement the pipeline — audit-core's own
+source, and knowledge lookup. These complement the pipeline. Audit-core's own
 phases stay fully offline-first and never depend on them.
 
 ### Wired in this repo's `.mcp.json` (the default Claude Code config)
@@ -271,7 +271,7 @@ phases stay fully offline-first and never depend on them.
 |---|---|---|---|
 | `audit-core` | (this repo) | `PYTHONPATH=src`, `AUDIT_CORE_MCP_TERSE=1` | The pipeline itself (205 tools) |
 | `etherscan` | `mcp-etherscan-server` | `ETHERSCAN_API_KEY` | Verified source, ABI, deployment tx, compiler settings |
-| `github` | `@modelcontextprotocol/server-github` | `GITHUB_TOKEN` → `GITHUB_PERSONAL_ACCESS_TOKEN` | PR diffs, commit history, CI status, file contents |
+| `github` | `@modelcontextprotocol/server-github` | `GITHUB_TOKEN` mapped to `GITHUB_PERSONAL_ACCESS_TOKEN` | PR diffs, commit history, CI status, file contents |
 | `evm` | `@mcpdotdirect/evm-mcp-server` | — (RPC URL) | Direct EVM RPC: `eth_getCode`, storage reads, traces |
 | `blockscout` | hosted HTTP (`mcp.blockscout.com/mcp`) | OAuth authorize in client | Explorer verification, bytecode-DB similarity, L2/alt-L1 coverage |
 | `selectors` | `sourcify-4byte-mcp` | — | 4-byte / selector + event-topic decode |
@@ -285,7 +285,7 @@ must be authorized in the MCP client (it cannot complete OAuth non-interactively
 
 ### The fuller VS Code set (`.vscode/mcp.json`)
 
-The team-shareable VS Code config pins ~20 servers — the nine above plus
+The team-shareable VS Code config pins ~20 servers: the nine above plus
 `starknet`, `solana` (`SOLANA_RPC_URL`), `alchemy` (`ALCHEMY_API_KEY`),
 `gitlab` (`GITLAB_TOKEN`), `goplus` (`GOPLUS_APP_KEY`/`GOPLUS_APP_SECRET`),
 `safe`, `coingecko`, `defillama`, `solodit`, `stellar`, and a local
@@ -313,12 +313,12 @@ screening; `depsdev` per-dependency advisories + OpenSSF Scorecard over the
 SBOM), and ecosystem-specific RPC (`stellar`, `safe`, `chainlink`).
 
 **Convention: a provider whose API is a plain REST GET is `"routing": "fetch"`,
-not a package** — the agent hits its endpoints through the always-wired `fetch`
+not a package.** The agent hits its endpoints through the always-wired `fetch`
 server, so there is nothing to install. That covers `openchain`, `defillama`,
 `coingecko`, `depsdev`, `chainlink`, `pyth`, the cross-chain scanners
 (`layerzeroscan`, `wormholescan`, `axelarscan`, `l2beat`), and the
 verification / explorer / multisig / non-EVM-REST providers `sourcify`,
-`blockscout`, `safe`, `goplus`, `aptos`, and `cosmos` — 18 of the ~50 in all. A
+`blockscout`, `safe`, `goplus`, `aptos`, and `cosmos`: 18 of the ~50 in all. A
 dedicated package is reserved for what genuinely needs one: JSON-RPC nodes
 (`evm`, `alchemy`, `solana`, `starknet`, `sui`), GraphQL (`thegraph`, `forta`,
 `tally`), signed / JWT auth (`flashbots`, `defender`), stateful or trace-rich
@@ -326,7 +326,7 @@ APIs (`dune`, `tenderly`, `phalcon`, `dedaub`), scrape-structured sources
 (`ddg`, `rekt`, `immunefi`, `solodit`), the local `sqlite-kb`, and the official
 typed servers (`github`, `gitlab`, `context7`). A few fetch-routed providers
 (`blockscout`, `safe`, `goplus`) also keep an optional richer package in
-`.vscode/mcp.json` for higher rate limits — the registry recommends the
+`.vscode/mcp.json` for higher rate limits. The registry recommends the
 zero-install path; the package is there if you want it.
 
 `list_external_servers` is **phase-gated the same way the internal tools are**:
@@ -337,7 +337,7 @@ Cross-cutting servers are always shown, mirroring the always-on `core` group.
 
 ### Env / API keys
 
-Copy `.env.example` → `.env` and fill what you need
+Copy `.env.example` to `.env` and fill what you need
 (`cp .env.example .env`, then `set -a && source .env && set +a`). The keys the
 wired servers read:
 
@@ -356,15 +356,15 @@ wired servers read:
 
 > **Before sharing anything outward:** reports and disclosure packages can carry
 > private RPC URLs, API keys, or seed mnemonics pulled from artifacts. Run
-> outward-facing output through the redaction guard (`audit_core.redact`) first —
-> see [reporting.md](reporting.md).
+> outward-facing output through the redaction guard (`audit_core.redact`) first.
+> See [reporting.md](reporting.md).
 
 ---
 
 ## See also
 
-- [getting-started.md](getting-started.md) — install and run the three ways
-- [detectors.md](detectors.md) — the 67 source-level `*_scan` passes (60 in `scan_all`, 7 opt-in)
-- [tool-surface.md](tool-surface.md) — the CLI + MCP surfaces and phase gating
-- [ecosystem-packs.md](ecosystem-packs.md) — non-EVM packs and their `<pack>-doctor`
-- [phases.md](phases.md) — per-phase tool playbooks
+- [getting-started.md](getting-started.md), install and run the three ways
+- [detectors.md](detectors.md), the 67 source-level `*_scan` passes (60 in `scan_all`, 7 opt-in)
+- [tool-surface.md](tool-surface.md), the CLI + MCP surfaces and phase gating
+- [ecosystem-packs.md](ecosystem-packs.md), non-EVM packs and their `<pack>-doctor`
+- [phases.md](phases.md), per-phase tool playbooks

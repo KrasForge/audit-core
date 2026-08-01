@@ -1,11 +1,11 @@
-# Phase 3 — Automated triage
+# Phase 3: Automated triage
 
 Deep-dive companion to the [`## p3` section of the playbook](../phases.md). Phase 3 is
 the pipeline's **noise-to-signal gate**: run every wrapped static analyzer plus the
 curated source-level `*_scan` producers, fold the raw hits into one
 `static-analysis.json`, then dedup / cross-reference / false-positive-classify them into a
-risk-ordered manual-review queue. It is the one *fat* phase — its scanner surface dwarfs
-every other phase's — and the whole point is that a human never reads raw detector output:
+risk-ordered manual-review queue. It is the one *fat* phase (its scanner surface dwarfs
+every other phase's), and the whole point is that a human never reads raw detector output:
 they read the triaged queue this phase emits.
 
 **Position:** [p2](p2-threat-modeling.md) → **p3 Automated triage** → [p4](p4-manual-review.md)
@@ -14,19 +14,19 @@ they read the triaged queue this phase emits.
 
 ## What it does
 
-1. **Sweep** — run the wrapped external analyzers (`standard_static_analyzers`) and the
+1. **Sweep.** Run the wrapped external analyzers (`standard_static_analyzers`) and the
    source-level detector passes (`scan_all`, or targeted `*_scan` re-runs). Every pass
    folds one named `StaticAnalysisRun` into a single `static-analysis.json`.
-2. **Triage** — deduplicate hits by locus, cluster the same root issue reported by several
+2. **Triage.** Deduplicate hits by locus, cluster the same root issue reported by several
    tools, classify each as true positive / false positive / needs-manual-confirmation, and
    cross-reference survivors against the p2 threat model.
-3. **Prioritise** — emit `triage.json`: the deduped, FP-classified, risk-ordered queue that
+3. **Prioritise.** Emit `triage.json`: the deduped, FP-classified, risk-ordered queue that
    [Phase 4](p4-manual-review.md) actually reads. Category-benign noise (e.g. a reentrancy
    flag on a function already inside a lock) is filtered out with a rationale, not silently
    dropped.
 
-The framework runs the tools. **You** are the reasoning layer that separates the true
-positives from the noise. A detector label alone is never trusted — the triage step opens
+The framework runs the tools. You are the reasoning layer that separates the true
+positives from the noise. A detector label alone is never trusted. The triage step opens
 the cited `file:line` and reads it.
 
 ---
@@ -40,7 +40,7 @@ the cited `file:line` and reads it.
 | [p2](p2-threat-modeling.md) | `threat-model.json`, `invariants.json` | Cross-reference a hit against catalogued invariants + risk clusters to rank it |
 | — | the in-scope source | The scanners' actual input (gathered once, fed to every pass) |
 
-Phase 3 **consumes** `p1_fingerprinting/*.json` and `p2_threat_modeling/*.json`. A hit that
+Phase 3 consumes `p1_fingerprinting/*.json` and `p2_threat_modeling/*.json`. A hit that
 breaks a catalogued invariant, or lands in a high-risk cluster, outranks an isolated lint.
 
 ---
@@ -49,18 +49,18 @@ breaks a catalogued invariant, or lands in a high-risk cluster, outranks an isol
 
 **The analyzer sweep.** Two producers cover the surface:
 
-- **`scan_all`** runs every *curated* source-level detector pass in one shot — the sources
+- **`scan_all`** runs every *curated* source-level detector pass in one shot. The sources
   are gathered once and fed to each pass's uniform findings entry point. The curated set is
-  a deliberately **zero-false-positive** vulnerability sweep. Four passes with a `scan_findings`
-  entry point are held **out** of the aggregate on purpose, kept as opt-in standalone runs so
+  a deliberately zero-false-positive vulnerability sweep. Four passes with a `scan_findings`
+  entry point are held out of the aggregate on purpose, kept as opt-in standalone runs so
   the aggregate stays zero-FP:
   `vyper_scan` (scans `.vy` sources the Solidity gatherer never collects),
-  `code_hygiene_scan` and `process_defect_scan` (informational hygiene — magic numbers,
-  evaluation order, missing NatSpec — that fire on clean idiomatic code),
+  `code_hygiene_scan` and `process_defect_scan` (informational hygiene: magic numbers,
+  evaluation order, missing NatSpec, which fire on clean idiomatic code),
   and `pause_coverage_scan` (advisory: an un-paused permissionless value path is often a
   deliberate design, indistinguishable at the source level from a forgotten guard).
-- **`standard_static_analyzers`** wraps the external analyzers — Slither / Aderyn / Wake /
-  solhint / Mythril / semgrep — and folds their findings into the same `static-analysis.json`.
+- **`standard_static_analyzers`** wraps the external analyzers (Slither / Aderyn / Wake /
+  solhint / Mythril / semgrep) and folds their findings into the same `static-analysis.json`.
   A dedicated `reentrancy` pass adds classic / read-only / cross-function reentrancy graph
   analysis (run separately from `scan_all`). See [external tools](../external-tools.md) for
   what each binary contributes and how it degrades when absent.
@@ -74,10 +74,10 @@ triage can filter lock-aware false positives) and a `degraded` flag when an anal
 
 1. **Dedup & cluster** by `file :: function :: classification`; collapse one root issue
    reported by N tools into one lead.
-2. **Classify** each finding against the *actual code* — open the `file:line`, do not trust
+2. **Classify** each finding against the *actual code*. Open the `file:line`; do not trust
    the label.
-3. **Cross-reference the threat model** — note which invariant each real finding threatens.
-4. **Filter known noise** — gas/style/informational hits and category-benign patterns.
+3. **Cross-reference the threat model.** Note which invariant each real finding threatens.
+4. **Filter known noise:** gas/style/informational hits and category-benign patterns.
 5. **Rank** survivors by (breaks-invariant, severity, exploitability, confidence).
 
 See [detectors](../detectors.md) for the family-by-family account of what each scanner emits,
@@ -87,8 +87,8 @@ its severities, and its per-detector logic.
 
 ## Tools
 
-`set_phase("p3")` keeps the **orchestration** group visible — 14 tools, or 27 counting the
-always-on `core` utilities — and hides the 67 scanners. `scan_all` deliberately lives in
+`set_phase("p3")` keeps the orchestration group visible (14 tools, or 27 counting the
+always-on `core` utilities) and hides the 67 scanners. `scan_all` deliberately lives in
 `p3` rather than `p3-scan`, so it stays visible and still runs every curated pass. Full
 schemas are in the [MCP reference › p3](../mcp-reference.md), and the CLI names in
 [CLI reference › p3](../cli-reference.md).
@@ -112,8 +112,8 @@ schemas are in the [MCP reference › p3](../mcp-reference.md), and the CLI name
 
 **The `p3-scan:*` scanner sub-groups (67).** Because Phase 3 alone owns the scanner
 surface, the individual `*_scan` producers are gated into four domain sub-groups. You opt
-into **one** only for a **targeted single-scanner re-run** (e.g. after fingerprinting
-flagged a specific risk area) — otherwise `scan_all` covers them:
+into one only for a targeted single-scanner re-run (e.g. after fingerprinting
+flagged a specific risk area). Otherwise `scan_all` covers them:
 
 | Sub-group | Count | Selector | Domain |
 |---|---|---|---|
@@ -141,7 +141,7 @@ All under `audit-output/p3_automated_triage/` (`.json` + rendered `.md`). Field-
 | `known-exploit-matches.json` | `KnownExploitReport` | `matches`, `patternsChecked`, `highConfidenceCount` |
 | `coverage-analysis.json` | `CoverageAnalysis` (element) | Coverage gaps over the in-scope surface (nested type, not a top-level artifact) |
 
-`triage.json` is the phase's headline output — the queue [Phase 4](p4-manual-review.md)
+`triage.json` is the phase's headline output, the queue [Phase 4](p4-manual-review.md)
 executes. Nothing is silently dropped: dismissed hits carry a `DismissedItem` rationale.
 
 ---
@@ -156,7 +156,7 @@ output never floods the main thread. See [subagents › p3](../subagents.md).
 | ★ `triage-analyst` (lead) | Dedup + cluster by locus, TP/FP-classify against the actual code (opens each cited `file:line`), filter known noise |
 | `threat-xref-prioritizer` | Cross-reference the survivors against the threat model → the risk-ordered manual-review queue |
 
-The lead does **not** re-run tools — it turns the already-folded `static-analysis.json` into
+The lead does not re-run tools. It turns the already-folded `static-analysis.json` into
 a trustworthy queue, then hands the survivors to `threat-xref-prioritizer` for the final
 risk ordering.
 
@@ -164,7 +164,7 @@ risk ordering.
 
 ## Running it
 
-- **Slash command:** `/triage <repo>` — starts `set_phase("p3")`, runs the analyzers, reads
+- **Slash command:** `/triage <repo>` starts `set_phase("p3")`, runs the analyzers, reads
   `static-analysis.json`, delegates to `triage-analyst`.
 - **CLI:** `audit-core scan-all <repo>` for a single sweep, or `audit-core run <repo>`
   (`run_pipeline`) to run the fully-automated phases 0–3 unattended.
@@ -188,13 +188,13 @@ that resource only when you need finding-level detail.
 
 ## What good looks like
 
-A **deduped, FP-classified, risk-ordered manual-review queue** where:
+A deduped, FP-classified, risk-ordered manual-review queue where:
 
 - every survivor cites a real `file:line` verified against the actual code, and one root
   issue reported by several tools is collapsed to a single lead;
 - each real finding names the invariant / risk cluster it threatens;
 - category-benign noise (a reentrancy flag under an existing lock, gas/style/informational
-  lint) is dismissed **with a stated reason**, not dropped;
+  lint) is dismissed with a stated reason, not dropped;
 - survivors are ranked by breaks-invariant → severity → exploitability → confidence.
 
 ---
@@ -205,28 +205,28 @@ A **deduped, FP-classified, risk-ordered manual-review queue** where:
   `skippedReason` when its binary is absent (run [`/doctor`](../phases.md) first to set
   expectations); the artifact carries a `degraded` flag. Surface the skip and keep going.
 - **Empty ≠ clean.** A scanner returning no findings can mean it did not run (missing binary)
-  or did not apply — not that the code is safe. Check `degraded` / `skippedReason` before
+  or did not apply, not that the code is safe. Check `degraded` / `skippedReason` before
   reading "0 findings" as an all-clear.
 - **Do not trust the detector label.** Justify every TP/FP classification against the opened
   `file:line`; the label is a lead, not a verdict.
 - **Filter category-benign noise.** The classic case is a "reentrancy" hit on a function
-  already inside a lock — `reentrancyLockScope` exists precisely to filter these.
+  already inside a lock. `reentrancyLockScope` exists precisely to filter these.
 - **`scan_all` ≠ the whole scanner surface.** It runs 60 of the 67; seven passes
   (`vyper_scan`, `code_hygiene_scan`, `process_defect_scan`, `pause_coverage_scan`,
   `spec_conformance_scan`, `taint_scan`, `interval_scan`) are held out to keep the
   aggregate zero-FP; run them as opt-in standalone passes when you actually want
-  hygiene/advisory signal — or, for `interval_scan`, a soundness proof over
+  hygiene/advisory signal, or, for `interval_scan`, a soundness proof over
   arithmetic sites rather than a heuristic.
 - **Opt into a `p3-scan:*` sub-group only for a targeted re-run.** For a full pass, `scan_all`
-  already runs the curated set — do not unhide 67 scanners you will not call.
+  already runs the curated set. Do not unhide 67 scanners you will not call.
 
 ---
 
 ## See also
 
-- [The playbook › p3](../phases.md) — the consolidated per-phase tool table.
-- [Detectors](../detectors.md) — what every `*_scan` producer finds, by bug family.
-- [MCP reference › p3](../mcp-reference.md) · [CLI reference › p3](../cli-reference.md) — full tool/subcommand surface.
-- [Artifacts › p3](../artifacts.md) — `StaticAnalysis` / `Triage` / `KnownExploitReport` schemas.
-- [Subagents › p3](../subagents.md) — the `triage-analyst` → `threat-xref-prioritizer` team; [external tools](../external-tools.md) — wrapped analyzers + graceful degradation.
-- Neighbours: [Phase 2 — Threat modeling](p2-threat-modeling.md) · [Phase 4 — Manual review](p4-manual-review.md).
+- [The playbook › p3](../phases.md), the consolidated per-phase tool table.
+- [Detectors](../detectors.md), what every `*_scan` producer finds, by bug family.
+- [MCP reference › p3](../mcp-reference.md) · [CLI reference › p3](../cli-reference.md), full tool/subcommand surface.
+- [Artifacts › p3](../artifacts.md), `StaticAnalysis` / `Triage` / `KnownExploitReport` schemas.
+- [Subagents › p3](../subagents.md), the `triage-analyst` → `threat-xref-prioritizer` team; [external tools](../external-tools.md), wrapped analyzers + graceful degradation.
+- Neighbours: [Phase 2 - Threat modeling](p2-threat-modeling.md) · [Phase 4 - Manual review](p4-manual-review.md).

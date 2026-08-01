@@ -1,10 +1,10 @@
 # Contributing
 
-How to set up, test and extend `audit-core` without breaking the pipeline's core guarantees. This expands on [`AGENTS.md`](../AGENTS.md), which covers build, test and style, with the recipes for adding each kind of surface — a source detector, an external-tool wrapper, an MCP tool, an ecosystem pack, a subagent — and the one house rule they all share. For the *shape* of what you are adding, see [architecture](architecture.md), [detectors](detectors.md), [external tools](external-tools.md), [ecosystem packs](ecosystem-packs.md), [tool surface](tool-surface.md), [artifacts](artifacts.md), and the [MCP reference](mcp-reference.md).
+How to set up, test and extend `audit-core` without breaking the pipeline's core guarantees. This expands on [`AGENTS.md`](../AGENTS.md), which covers build, test and style, with the recipes for adding each kind of surface (a source detector, an external-tool wrapper, an MCP tool, an ecosystem pack, a subagent) and the one house rule they all share. For the *shape* of what you are adding, see [architecture](architecture.md), [detectors](detectors.md), [external tools](external-tools.md), [ecosystem packs](ecosystem-packs.md), [tool surface](tool-surface.md), [artifacts](artifacts.md), and the [MCP reference](mcp-reference.md).
 
 ## Dev setup
 
-Python **3.11+** (`requires-python = ">=3.11"`). CI runs 3.11, 3.12 and 3.13. Version 3.11 is load-bearing, because its f-string and syntax rules are the strictest.
+Python 3.11+ (`requires-python = ">=3.11"`). CI runs 3.11, 3.12 and 3.13. Version 3.11 is load-bearing, because its f-string and syntax rules are the strictest.
 
 ```bash
 git clone https://github.com/KrasForge/audit-core && cd audit-core
@@ -14,21 +14,21 @@ pip install -e ".[dev]"        # pytest, pytest-cov, ruff, mypy, pyyaml
 
 The `[dev]` extra is the only one you need to run the suite. `[sim]` (`nashpy`, `radcad`) is optional and import-guarded: without it the economic-simulation paths fall back to their pure-Python branch. Skip it unless you touch `incentive_sim` or `economic_modeling`.
 
-**`PYTHONPATH` / editable install.** The package lives under `src/`, so `import audit_core` needs either the editable install above **or** `PYTHONPATH=src` on the process. The editable install wires the two console scripts, `audit-core` and `audit-core-mcp`. The MCP server started from `.mcp.json` relies on `PYTHONPATH=src` instead. See [Gotchas in CLAUDE.md](../CLAUDE.md) and the [MCP reference](mcp-reference.md).
+**`PYTHONPATH` / editable install.** The package lives under `src/`, so `import audit_core` needs either the editable install above or `PYTHONPATH=src` on the process. The editable install wires the two console scripts, `audit-core` and `audit-core-mcp`. The MCP server started from `.mcp.json` relies on `PYTHONPATH=src` instead. See [Gotchas in CLAUDE.md](../CLAUDE.md) and the [MCP reference](mcp-reference.md).
 
 ## Running the checks
 
-Everything runs offline. The test suite **mocks every external binary** (`unittest.mock.patch`), so a bare checkout with no Slither, Foundry or anything else installed still goes fully green.
+Everything runs offline. The test suite mocks every external binary (`unittest.mock.patch`), so a bare checkout with no Slither, Foundry or anything else installed still goes fully green.
 
 | Check | Command | Notes |
 |---|---|---|
 | Full suite | `python -m pytest -q -p no:cacheprovider` | `-p no:cacheprovider` keeps the tree clean of `.pytest_cache`; CI runs `pytest -q` (and `pytest -q --cov` on 3.11, enforcing the `fail_under = 85` floor) |
 | One test | `python -m pytest tests/test_scope_recon.py::test_scope_defaults -v` | test files mirror source (`test_<module>.py`); detectors add `*_golden.py` fixtures + `test_*_fixtures.py` |
-| Lint | `ruff check .` | selection is fixed in `pyproject.toml`: `--select E,W,F,I,B,C4,UP --ignore E501`; `tests/*` additionally ignore `E402` (they import mid-file after `sys.path` tweaks). Line length 100, but `E501` is **not** enforced |
+| Lint | `ruff check .` | selection is fixed in `pyproject.toml`: `--select E,W,F,I,B,C4,UP --ignore E501`; `tests/*` additionally ignore `E402` (they import mid-file after `sys.path` tweaks). Line length 100, but `E501` is not enforced |
 | Types | `mypy` | `files = ["src/audit_core"]`, `ignore_missing_imports = true` (optional third-party tools ship no stubs) |
 | Parse-check | `python -m compileall -q src tests` | fails fast on interpreter-specific syntax errors CI would otherwise only hit at import time |
 
-CI (`.github/workflows/ci.yml`) treats **ruff and mypy as blocking**. The tree currently reports zero for both, so a new violation fails the build.
+CI (`.github/workflows/ci.yml`) treats ruff and mypy as blocking. The tree currently reports zero for both, so a new violation fails the build.
 
 ## The graceful-degradation contract (house rule)
 
@@ -57,23 +57,23 @@ The contract in one line: **empty ≠ clean.** An artefact records what actually
 
 ## Adding a source-level detector (`*_scan`)
 
-A detector is a compiler-free static pass under `src/audit_core/phases/p3_automated_triage/<name>_scan.py`. Keep it **sink-anchored and, where relevant, fingerprint-gated** so the deliberately-safe shape stays quiet. Zero false positives is the detector discipline; see [detectors](detectors.md). There are five wiring points, all table-driven:
+A detector is a compiler-free static pass under `src/audit_core/phases/p3_automated_triage/<name>_scan.py`. Keep it sink-anchored and, where relevant, fingerprint-gated so the deliberately-safe shape stays quiet. Zero false positives is the detector discipline; see [detectors](detectors.md). There are five wiring points, all table-driven:
 
 1. **Module.** Reuse `._solparse` (`strip_noncode`, `line_of`) and `p1_fingerprinting.fork_delta.gather_sources`. Expose the uniform public API the two entrypoints call:
-   - `scan_findings(sources: list[tuple[str, str]]) -> list[StaticAnalysisFinding]` — the pure core over `(path, text)` pairs (this is also what golden tests drive and what `scan_all` calls).
-   - `scan_repo(repo: Path) -> list[StaticAnalysisFinding]` — `return scan_findings(gather_sources(Path(repo)))`.
-   - `fold_into_static_analysis(existing: dict | None, findings) -> dict` — append a `StaticAnalysisRun` to `runs` (guarded coerce, per the house rule above).
+   - `scan_findings(sources: list[tuple[str, str]]) -> list[StaticAnalysisFinding]`, the pure core over `(path, text)` pairs (this is also what golden tests drive and what `scan_all` calls).
+   - `scan_repo(repo: Path) -> list[StaticAnalysisFinding]`: `return scan_findings(gather_sources(Path(repo)))`.
+   - `fold_into_static_analysis(existing: dict | None, findings) -> dict`: append a `StaticAnalysisRun` to `runs` (guarded coerce, per the house rule above).
    Emit `StaticAnalysisFinding(detector, severity, file, line, description, confidence)` with a DASP / bug-class tag in the description.
 
 2. **CLI subcommand.** Add one row to `_SCAN_SPECS` in `cli.py`: `('<name>-scan', (aliases), helptext, 'audit_core.phases.p3_automated_triage.<name>_scan', '<name>-scan')`. `_register_scan_subcommands` builds the parser (`repo` + `--output-dir`) and the fold handler from that row, so no hand-written subcommand is needed.
 
-3. **MCP tool.** Add one row to `_SCAN_TOOL_SPECS` in `mcp_server.py`: `('<name>_scan', 'audit_core.phases.p3_automated_triage.<name>_scan', doc)`. The `_register_scan_tool` loop generates the `@mcp.tool()` coroutine. **The docstring must start with `Phase 3…`**, because that is how the next step tags it.
+3. **MCP tool.** Add one row to `_SCAN_TOOL_SPECS` in `mcp_server.py`: `('<name>_scan', 'audit_core.phases.p3_automated_triage.<name>_scan', doc)`. The `_register_scan_tool` loop generates the `@mcp.tool()` coroutine. The docstring must start with `Phase 3…`, because that is how the next step tags it.
 
 4. **Phase group.** `mcp_phases.group_for` reads the `Phase N` in the docstring. A `p3` tool whose name ends in `_scan` is bucketed into `p3-scan:{aa,erc,crypto,core}` by keyword match in `_P3_SCAN_DOMAINS`. Add your keyword there if it belongs to `aa`, `erc` or `crypto`; otherwise it falls to `core` automatically. This keeps the phase-3 surface small under `set_phase("p3")`. See [tool surface](tool-surface.md).
 
 5. **`scan_all` (if curated).** To fold into the one-shot sweep, add `("<name>-scan", "<name>_scan", "scan_findings")` to the registry in `scan_all.py`. Standalone opt-in detectors such as `vyper-scan` and `code-hygiene-scan` deliberately stay out.
 
-**Regression test (required).** Ship golden good and bad fixtures: `tests/<name>_golden.py`, a `GOLDEN` dict of `{scenario: {"bad": src, "good": src}}`, plus `tests/test_<name>_fixtures.py` asserting that **every `bad` flags ≥ 1 and every `good` is quiet**, and that findings land in `static-analysis.json` through `fold_into_static_analysis(None, scan_findings(...))`. `tests/test_cli_mcp_scan_parity.py` independently fails CI if the CLI row and the MCP row do not both exist; it requires ≥ 50 on each side.
+**Regression test (required).** Ship golden good and bad fixtures: `tests/<name>_golden.py`, a `GOLDEN` dict of `{scenario: {"bad": src, "good": src}}`, plus `tests/test_<name>_fixtures.py` asserting that every `bad` flags ≥ 1 and every `good` is quiet, and that findings land in `static-analysis.json` through `fold_into_static_analysis(None, scan_findings(...))`. `tests/test_cli_mcp_scan_parity.py` independently fails CI if the CLI row and the MCP row do not both exist; it requires ≥ 50 on each side.
 
 ## Adding an external-tool wrapper
 
@@ -89,28 +89,28 @@ if should_run:
 # env already carries {tool, ran:False, ok:False, skippedReason:"…"} when absent
 ```
 
-Normalize the tool's output into the artefact's finding shape and merge it. Do **not** invent a clean run when the binary is missing: leave the `skippedReason` so `RunProvenance` and `completeness` stay honest. Curated Semgrep rules live in `semgrep-rules/solidity/<category>/*.yaml`, and custom Slither detectors in `slither-plugin/slither_audit_core/detectors/`, registered through the `slither_analyzer.plugin` entry point. Both are packaged as wheel artifacts. See [external tools](external-tools.md) for the per-phase tool inventory, and `doctor` or `tools_report` for availability reporting.
+Normalize the tool's output into the artefact's finding shape and merge it. Do not invent a clean run when the binary is missing: leave the `skippedReason` so `RunProvenance` and `completeness` stay honest. Curated Semgrep rules live in `semgrep-rules/solidity/<category>/*.yaml`, and custom Slither detectors in `slither-plugin/slither_audit_core/detectors/`, registered through the `slither_analyzer.plugin` entry point. Both are packaged as wheel artifacts. See [external tools](external-tools.md) for the per-phase tool inventory, and `doctor` or `tools_report` for availability reporting.
 
 ## Adding an MCP tool / CLI subcommand (keep CLI ↔ MCP parity)
 
 Every capability should be reachable both ways. For non-scan tools:
 
 - **CLI:** add a `sub.add_parser(...)` in `build_parser`, or in a table it drives, with a `_cmd_*` handler set through `p.set_defaults(func=...)`. `build_parser(include_packs=False)` must still count your subcommand, because the README/AGENTS capability-count guard introspects the parser rather than the source.
-- **MCP:** add an `@mcp.tool()` coroutine in `mcp_server.py`. Tag its phase by opening the docstring with `Phase N …`; `mcp_phases.group_for` reads it, and no match falls to `core`, which is always visible. Write the artefact **and** return through the shared `_write_and_return` helper, so terse mode returns a digest and an `audit://<name>` URI.
+- **MCP:** add an `@mcp.tool()` coroutine in `mcp_server.py`. Tag its phase by opening the docstring with `Phase N …`; `mcp_phases.group_for` reads it, and no match falls to `core`, which is always visible. Write the artefact and return through the shared `_write_and_return` helper, so terse mode returns a digest and an `audit://<name>` URI.
 - **Parity:** resolve upstream inputs through `phase_inputs.load_phase_artifacts` so the CLI handler and MCP tool consume the *same* artifact set. `tests/test_phase_inputs.py` asserts they do not drift, and `test_cli_mcp_scan_parity.py` covers the `*-scan` family specifically. Match names exactly: CLI dash-case to MCP snake_case. See the [MCP reference](mcp-reference.md).
 
 ## Adding an ecosystem pack
 
 Non-EVM targets live self-contained under `src/audit_core/<pack>/`. The existing packs are `solana`, `cairo`, `move_lang`, `cosmwasm`, `ink`, `soroban`, `stylus`, `sway`, `ton` and `cardano`, plus the generic `rust_wasm`. A pack's `cli.py` exposes a single `register(subparsers)` that adds its `<pack>-*` subcommands: `<pack>-init`, `-fingerprint`, `-detect`, `-threat-model`, `-exploit-gen`, `-dynamic`, and where tooling exists `-sast` and `-doctor`. Wire it into the core parser by importing that `register` in `cli._register_language_packs`. Packs are gated behind `include_packs=True`, so the core count stays isolable.
 
-Each pack emits a flat `<pack>/findings.json` — records of `detector`, `category`, `severity`, `confidence`, `message`, `file` and `line` — and then stops. `pack_bridge.bridge_findings` is a pure function that folds any pack's findings into a `validated-findings.json`-compatible dict, so pack findings flow unchanged through the **reused** p7→p10 pipeline of severity → report → remediation → monitoring. Templates ship as wheel artifacts (`src/audit_core/<pack>/templates/**/*.json` in `pyproject.toml`). The full layout and per-pack tool matrix is in [ecosystem packs](ecosystem-packs.md).
+Each pack emits a flat `<pack>/findings.json` (records of `detector`, `category`, `severity`, `confidence`, `message`, `file` and `line`) and then stops. `pack_bridge.bridge_findings` is a pure function that folds any pack's findings into a `validated-findings.json`-compatible dict, so pack findings flow unchanged through the reused p7→p10 pipeline of severity → report → remediation → monitoring. Templates ship as wheel artifacts (`src/audit_core/<pack>/templates/**/*.json` in `pyproject.toml`). The full layout and per-pack tool matrix is in [ecosystem packs](ecosystem-packs.md).
 
 ## Adding a subagent / slash command
 
 Both are markdown with YAML frontmatter, driven by the Claude Code integration ([Claude Code](claude-code.md)).
 
-- **Subagent** — `.claude/agents/<name>.md`. The frontmatter carries `name`, a one-line `description` in the form "Phase N … Use to …", and a **least-privilege `tools:`** list. Grant only what the agent needs: read and search (`Read, Grep, Glob`) plus its phase's `mcp__audit-core__*` tools. Add `Bash`, `Edit` or `Write` only if it authors or runs code, and the `Agent` spawn tool only on a lead that fans out to specialists. No external MCP servers, and no on-chain or GitHub write. The body states the hunt, the method and the output.
-- **Slash command** — `.claude/commands/<name>.md`. The frontmatter carries `description` and `argument-hint`, and the body is the procedure, referencing `$ARGUMENTS`. Per-phase commands start with `set_phase("pN")` to narrow the visible tool set. Keep them pointing at the load-bearing tools, and defer the exhaustive lists to [phases.md](phases.md).
+- **Subagent**, `.claude/agents/<name>.md`. The frontmatter carries `name`, a one-line `description` in the form "Phase N … Use to …", and a least-privilege `tools:` list. Grant only what the agent needs: read and search (`Read, Grep, Glob`) plus its phase's `mcp__audit-core__*` tools. Add `Bash`, `Edit` or `Write` only if it authors or runs code, and the `Agent` spawn tool only on a lead that fans out to specialists. No external MCP servers, and no on-chain or GitHub write. The body states the hunt, the method and the output.
+- **Slash command**, `.claude/commands/<name>.md`. The frontmatter carries `description` and `argument-hint`, and the body is the procedure, referencing `$ARGUMENTS`. Per-phase commands start with `set_phase("pN")` to narrow the visible tool set. Keep them pointing at the load-bearing tools, and defer the exhaustive lists to [phases.md](phases.md).
 
 ## Artifacts & models
 
@@ -127,6 +127,6 @@ See [artifacts](artifacts.md) for the full artefact catalog and the consume/prod
 - [ ] `python -m pytest -q -p no:cacheprovider` green (new detectors/tools ship golden good/bad fixtures; parity + `test_init` pass).
 - [ ] `ruff check .` and `mypy` clean (both are blocking in CI).
 - [ ] `audit-core validate` passes for any artefact/model change.
-- [ ] **Graceful degradation preserved** — no new path crashes on a missing binary, on `None`, or on malformed input, and every skip carries a `skippedReason`.
-- [ ] **CLI ↔ MCP parity** — a new capability is reachable both ways, the names match, and inputs resolve through `phase_inputs`.
-- [ ] Docs updated — this file and the relevant reference doc: [detectors](detectors.md), [external tools](external-tools.md), [ecosystem packs](ecosystem-packs.md), [tool surface](tool-surface.md), [MCP reference](mcp-reference.md).
+- [ ] **Graceful degradation preserved**: no new path crashes on a missing binary, on `None`, or on malformed input, and every skip carries a `skippedReason`.
+- [ ] **CLI ↔ MCP parity**: a new capability is reachable both ways, the names match, and inputs resolve through `phase_inputs`.
+- [ ] Docs updated, this file and the relevant reference doc: [detectors](detectors.md), [external tools](external-tools.md), [ecosystem packs](ecosystem-packs.md), [tool surface](tool-surface.md), [MCP reference](mcp-reference.md).

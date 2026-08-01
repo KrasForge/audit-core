@@ -17,7 +17,7 @@ machine-checkable proof.
 | `logic/datalog.py` | The engine: facts, Horn rules, stratified negation, semi-naive fixpoint, safety checks, comparison built-ins, why-provenance. Pure-Python, dependency-free. |
 | `logic/rules/*.dl` | The rulesets as editable data: `taint`, `correlation`, `negative_space`, `invariant_derivation`, `graph`, `statemachine`. |
 | `logic/provenance.py` | Three views of a proof: `leaf_facts` (base premises), `rule_chain` (rules that fired), `proof_tree` (full nested), `explain` (human-readable). |
-| `logic/fact_extraction.py` | Extract taint facts from the frontend AST (#2055) — lights up `taint.dl` with no external toolchain. |
+| `logic/fact_extraction.py` | Extract taint facts from the frontend AST (#2055). Lights up `taint.dl` with no external toolchain. |
 | `logic/souffle.py` | Optional Soufflé backend (#2009): same least model, binary when present, pure-Python fallback otherwise. |
 | `logic/asp/*.lp` | ASP (clingo) search/optimization programs: exploit-chain, economic-portfolio, attack-tree. |
 
@@ -42,9 +42,9 @@ machine-checkable proof.
 
 ## Beyond Datalog
 
-The search and optimization capabilities — optimal exploit chains, economic
-portfolio, attack-tree enumeration — use **clingo/ASP**, and derived-invariant
-discharge uses **z3 Fixedpoint/CHC**. Both are optional (`pip install
+The search and optimization capabilities (optimal exploit chains, economic
+portfolio, attack-tree enumeration) use clingo/ASP, and derived-invariant
+discharge uses z3 Fixedpoint/CHC. Both are optional (`pip install
 audit-core[solvers]`) and both are import-guarded, so the base install stays
 dependency-light. See ADR-001 for why these are *capabilities* rather than
 Datalog backends.

@@ -1,6 +1,6 @@
 # CLI reference
 
-The complete `audit-core` command surface — **373 subcommands** (220 core +
+The complete `audit-core` command surface: 373 subcommands (220 core +
 153 ecosystem-pack). This is the exhaustive lookup companion to the
 [tool surface](tool-surface.md) overview; for what each phase *does* see
 [phases](phases.md), for the source-level detectors see [detectors](detectors.md),
@@ -10,7 +10,7 @@ and for the non-EVM packs see [ecosystem packs](ecosystem-packs.md).
 
 `audit-core` is a single `argparse` parser (`cli.py::build_parser`) exposed as the
 `audit-core` console script (equivalently `python -m audit_core.cli`). The server
-and CLI both need `src/` importable — an editable install (`pip install -e .`)
+and CLI both need `src/` importable. An editable install (`pip install -e .`)
 puts the script on `PATH`, or run from the repo with `PYTHONPATH=src`:
 
 ```bash
@@ -21,7 +21,7 @@ audit-core <command> ./target [--output-dir DIR] [--skip-tools] [flags…]
 PYTHONPATH=src python3 -m audit_core.cli <command> ./target [flags…]
 ```
 
-Almost every command takes a **positional target** (`<repo>` for EVM commands,
+Almost every command takes a positional target (`<repo>` for EVM commands,
 `<program>`/`<contract>`/`<package>` for packs) and writes typed JSON (+ an
 optional rendered `.md`) under the output directory. A handful of lifecycle
 commands (`init`, `doctor`, `tools`, `validate`, `sarif`, `manifest`,
@@ -41,16 +41,16 @@ the count; both forms work identically.
 | `--skip-tools` | tool-wrapping commands | Skip external-binary invocations; still emit the artifact with a `skippedReason` |
 | `--markdown` / `--md` | pre-command (global) or per-command | Also write a human-readable `.md` beside each JSON artifact |
 | `--config PATH` | pre-command (global) | Load `.audit-core.toml` defaults (default: `./.audit-core.toml` if present) |
-| `--scope`, `--fingerprint`, `--threat-model`, `--actors`, `--value-flow`, `--attack-surface`, `--triage`, `--validated-findings`, … | producers | Input-override flags — point a command at a specific upstream artifact instead of its phase-default path |
+| `--scope`, `--fingerprint`, `--threat-model`, `--actors`, `--value-flow`, `--attack-surface`, `--triage`, `--validated-findings`, … | producers | Input-override flags: point a command at a specific upstream artifact instead of its phase-default path |
 | `--input PATH` | cross-chain / analysis commands | Supply all inputs from one JSON file (overrides individual args) |
 | `--format {json-only,both}` / `--skip-markdown` | cross-chain / analysis commands | Control JSON-only vs JSON+Markdown output |
 | `--strict` | cross-chain / analysis commands | Exit non-zero on validation errors (for CI gating) |
 | `--rpc` / `--rpc-url` | on-chain-aware commands | RPC endpoint for optional `cast` probing; offline if omitted |
 
-`--skip-tools` is the load-bearing one: **graceful degradation is the contract**
-— a command whose external binary is absent no-ops with a `skippedReason` rather
+`--skip-tools` is the load-bearing one: graceful degradation is the contract.
+A command whose external binary is absent no-ops with a `skippedReason` rather
 than failing, so a run on a bare container still produces every artifact. A
-skipped tool is normal, not an error — surface it and keep going.
+skipped tool is normal, not an error. Surface it and keep going.
 
 ### Where output lands
 
@@ -63,23 +63,23 @@ per-phase producer/consumer chain.
 
 ### CLI ↔ MCP parity
 
-Every core subcommand mirrors an **MCP tool** of the same name (dash-cased CLI ⇄
+Every core subcommand mirrors an MCP tool of the same name (dash-cased CLI ⇄
 snake-cased MCP): `scope-recon` ⇄ `mcp__audit-core__scope_recon`, `scan-all` ⇄
 `scan_all`, `value-flow-scan` ⇄ `value_flow_scan`. The two front-ends are
-parallel skins over the same phase modules — a result is identical whichever way
+parallel skins over the same phase modules. A result is identical whichever way
 you drive it. Two guard tests
 (`tests/test_cli_mcp_scan_parity.py`, `tests/test_readme_counts.py`) recompute
 both surfaces from the live registries and fail CI if they drift. The MCP surface
-is **221 tools**; the extra CLI subcommands are the ecosystem-pack commands, which
+is 221 tools; the extra CLI subcommands are the ecosystem-pack commands, which
 are CLI-only (their sole MCP entry point is `pack_bridge`). See the
 [tool surface](tool-surface.md) for the full parity story.
 
-Names below are given as the **descriptive form** with the short alias in the
+Names below are given as the descriptive form with the short alias in the
 `Aliases` column; the descriptive form is what the mirroring MCP tool is named.
 
 ---
 
-## p0 — Scoping · `p0_scoping/`
+## p0: Scoping · `p0_scoping/`
 
 Establish engagement ground truth: effective scope, upgrade/trust model,
 provenance integrity, staffing. See [phases › p0](phases.md).
@@ -97,20 +97,20 @@ provenance integrity, staffing. See [phases › p0](phases.md).
 | `intake` | `ik` | Kickoff questionnaire + readiness gate → `intake.json` (blocks on unsigned terms) |
 | `scope-conflicts` | `scc` | Semi-automated scope reconciliation → `scope-conflicts.json` |
 | `scope-signoff` | `sso` | Client scope sign-off record → `scope-signoff.json` |
-| `targets` | `multi-target` | Fold per-target scopes into a roll-up → `targets.json` (repeat `--scope` per target). CLI-only — no MCP twin |
+| `targets` | `multi-target` | Fold per-target scopes into a roll-up → `targets.json` (repeat `--scope` per target). CLI-only, no MCP twin |
 
 ---
 
-## p1 — Fingerprinting · `p1_fingerprinting/`
+## p1: Fingerprinting · `p1_fingerprinting/`
 
-Build the risk-oriented map — framework, ERCs, actors, value flow, dependencies,
-architecture, lineage — plus the signature-level `skeleton`. See
+Build the risk-oriented map (framework, ERCs, actors, value flow, dependencies,
+architecture, lineage) plus the signature-level `skeleton`. See
 [phases › p1](phases.md).
 
 | Command | Aliases | What it does |
 |---|---|---|
 | `environment-setup` | `env` | Build, test, coverage bootstrap → `environment.json` (`--skip-tests`, `--skip-coverage`) |
-| `skeleton` | — | Signature-level source skeleton, function bodies elided → `skeleton.md` (+ `.json`). **Read this before the source** |
+| `skeleton` | — | Signature-level source skeleton, function bodies elided → `skeleton.md` (+ `.json`). Read this before the source |
 | `surface-scan` | `ss` | Line counts, ERCs, protocol category → `fingerprint.json` |
 | `control-plane-scan` | `cp` | Actors, access control → `actors.json` |
 | `value-flow-scan` | `vf` | Value custody, fees, MEV surface → `value-flow.json` |
@@ -146,7 +146,7 @@ architecture, lineage — plus the signature-level `skeleton`. See
 
 ---
 
-## p2 — Threat modeling · `p2_threat_modeling/`
+## p2: Threat modeling · `p2_threat_modeling/`
 
 Reason from the fingerprint to *how the system breaks*: trust boundaries,
 invariants, attack trees, review lanes. Most p2 producers fold into a shared
@@ -160,7 +160,7 @@ invariants, attack trees, review lanes. Most p2 producers fold into a shared
 | `environment-audit` | `ea` | Deployment config, compiler/optimizer, infra assumptions → `threat-model.json` |
 | `threat-tooling` | `tt` | Run threat-modeling tools (threagile/pytm/…) → `threat-model.json` |
 | `adversary-hypotheses` | `adv-hyp` | Ranked adversary-hypothesis elicitation → `adversary-hypotheses.json` (`--top-k`) |
-| `review-planning` | `rp` | Review lanes + risk-ordered sequencing (**the plan `/review` executes**) → `threat-model.json` |
+| `review-planning` | `rp` | Review lanes + risk-ordered sequencing (the plan `/review` executes) → `threat-model.json` |
 | `spec-reconstruction` | `sr` | Invariants bucketed accounting/authorization/lifecycle/economic, with a machine-checkable `expression` where one exists → `threat-model.json` + `invariants.json` |
 | `threat-outputs` | `to` | Consolidate everything into the final `threat-model.json` |
 | `checklist` | `cl` | Protocol-specific historical-findings checklist → `checklist.json` |
@@ -178,7 +178,7 @@ invariants, attack trees, review lanes. Most p2 producers fold into a shared
 
 ---
 
-## p3 — Automated triage · `p3_automated_triage/`
+## p3: Automated triage · `p3_automated_triage/`
 
 Run the wrapped analyzers + the source-level detectors, fold everything into
 `static-analysis.json`, then dedup / cross-reference / FP-classify into a
@@ -192,7 +192,7 @@ wrappers + triage orchestration. See [phases › p3](phases.md).
 | `custom-pattern-matching` | `cpm` | semgrep + custom-slither pattern matching → `static-analysis.json` (`--semgrep-rules-dir`, `--slither-detectors`) |
 | `bytecode-evm-analysis` | `bea` | Bytecode / EVM analysis (heimdall/mythril/panoramix) → `static-analysis.json` |
 | `reentrancy` | — | Dedicated reentrancy pass (classic / read-only / cross-function) → `static-analysis.json` |
-| `scan-all` | — | Run **every** curated source-level `*-scan` pass in one shot → `static-analysis.json` |
+| `scan-all` | — | Run every curated source-level `*-scan` pass in one shot → `static-analysis.json` |
 | `viz-arch-extraction` | `vae` | Visualization & architecture extraction → `visualizations.json` |
 | `coverage-analysis` | `cov` | Test-coverage gaps over the in-scope surface → `coverage-analysis.json` |
 | `triage-workflow` | `tw` | Dedup, cluster, FP-classify → `triage.json` |
@@ -205,7 +205,7 @@ wrappers + triage orchestration. See [phases › p3](phases.md).
 
 ---
 
-## p4 — Manual review · `p4_manual_review/`
+## p4: Manual review · `p4_manual_review/`
 
 The core auditing work: read the prioritised loci, verify invariants by hand,
 record findings with evidence. See [phases › p4](phases.md).
@@ -232,19 +232,19 @@ same pattern recurs in p6/p7/p8/p9.
 
 ---
 
-## p5 — Dynamic analysis · `p5_dynamic_analysis/`
+## p5: Dynamic analysis · `p5_dynamic_analysis/`
 
-Make the invariants executable — author harnesses, drive fuzzers/provers, triage
+Make the invariants executable: author harnesses, drive fuzzers/provers, triage
 counterexamples. See [phases › p5](phases.md).
 
 | Command | Aliases | What it does |
 |---|---|---|
 | `test-prep` | `tp` | Automated test prep (forge/hardhat/ape detection) → `test-prep.json` |
-| `test-workspace` | `twk` | Semi-automated testing — echidna/medusa fuzz scaffolds → `test-workspace.json` |
+| `test-workspace` | `twk` | Semi-automated testing: echidna/medusa fuzz scaffolds → `test-workspace.json` |
 | `test-results` | `tr` | Ingest dynamic-analysis results → `test-results.json` (`--scan-dir` repeatable). Also runs the generated suite under Foundry's built-in invariant fuzzer (`forge test`) as the baseline property-fuzzing campaign when the target is a Foundry project; `--skip-tools` collects only pre-existing result files |
 | `derive-invariants` | — | Derive ranked candidate invariants + harness skeletons from the taxonomy rules → `invariant-derivation.json` |
 | `invariant-discharge` | `idis` | Statically discharge the derived invariants with z3 → `invariant-discharge.json` |
-| `gen-invariants` | — | Generate a **runnable** Foundry invariant suite (`--run` to execute + ingest violations) |
+| `gen-invariants` | — | Generate a runnable Foundry invariant suite (`--run` to execute + ingest violations) |
 | `halmos-check` | — | Generate + run Halmos symbolic property tests |
 | `smtcheck` | — | Run solc's built-in SMTChecker (CHC/BMC) (`--engine`, `--timeout`) |
 | `certora-prep` | — | Scaffold + run Certora CVL prover verification |
@@ -258,7 +258,7 @@ counterexamples. See [phases › p5](phases.md).
 
 ---
 
-## p6 — Exploit development · `p6_exploit_development/`
+## p6: Exploit development · `p6_exploit_development/`
 
 Turn confirmed findings into compiling PoCs and judge economic viability. See
 [phases › p6](phases.md).
@@ -269,21 +269,21 @@ Turn confirmed findings into compiling PoCs and judge economic viability. See
 | `exploit-validation` | `ev` | Red-team checklists, compilation, incentive screens → `exploit-validation.json` |
 | `exploit-chains` | `xc` | Compose multi-step exploit chains → `exploit-chains.json` (`--framework`) |
 | `optimal-exploit-chains` | `oxc` | Impact-optimal exploit-chain composition via clingo ASP → `optimal-exploit-chains.json` |
-| `economic-modeling` | `em` | 6D — profitability, liquidation cascades, governance cost, MEV, token emission → `economic-modeling.json` |
+| `economic-modeling` | `em` | 6D: profitability, liquidation cascades, governance cost, MEV, token emission → `economic-modeling.json` |
 | `economic-paths` | `eap` | Search profitable multi-step economic attack paths (sized) → `economic-attack-paths.json` |
 | `profitability-ledger` | `pl` | Attack-cost vs attack-profit ledger → `profitability-ledger.json` (`--safety-factor`, `--rpc`) |
 | `economic-optimum` | `eo` | Optimal attack portfolio under a capital budget via clingo → `economic-optimum.json` (`--capital-usd`) |
 | `validated-findings` | `vfi` | Promote candidates that survive validation → `validated-findings.json` |
 | `author-fields-prepare` | `afp` | Prepare author-field drafting tasks → `author-field-tasks.json` (no LLM call) |
 | `author-fields-apply` | `afa` | Apply agent-drafted author fields into `validated-findings.json` (fill-empty-only) |
-| `refutations-prepare` | `refp` | Prepare self-refutation tasks — safe/benign/downgraded/discarded conclusions to falsify → `refutation-tasks.json` (no LLM call) |
+| `refutations-prepare` | `refp` | Prepare self-refutation tasks: safe/benign/downgraded/discarded conclusions to falsify → `refutation-tasks.json` (no LLM call) |
 | `refutations-apply` | `refa` | Apply refutation verdicts (which conclusions were falsified → re-open) into the durable `refutations.json` overlay |
 
 ---
 
-## p7 — Severity triage · `p7_severity_triage/`
+## p7: Severity triage · `p7_severity_triage/`
 
-Calibrate each confirmed finding to a defensible severity — impact × likelihood.
+Calibrate each confirmed finding to a defensible severity: impact × likelihood.
 See [phases › p7](phases.md) and the [severity model](severity-model.md).
 
 | Command | Aliases | What it does |
@@ -296,7 +296,7 @@ See [phases › p7](phases.md) and the [severity model](severity-model.md).
 
 ---
 
-## p8 — Reporting · `p8_reporting/`
+## p8: Reporting · `p8_reporting/`
 
 Assemble the client-ready report from calibrated findings. See
 [phases › p8](phases.md) and [reporting](reporting.md).
@@ -313,12 +313,12 @@ Assemble the client-ready report from calibrated findings. See
 | `disclosure` | `disc` | Disclosure & embargo plan → `disclosure.json` (`--platform`, `--report-date`, `--vendor-ack-days`, `--fix-days`) |
 
 Reports can carry private RPC URLs, API keys, or seed mnemonics pulled from
-artifacts — the renderer applies the `audit_core.redact` guard on the Markdown
+artifacts. The renderer applies the `audit_core.redact` guard on the Markdown
 and HTML paths, but never paste secrets into chat.
 
 ---
 
-## p9 — Remediation · `p9_remediation/`
+## p9: Remediation · `p9_remediation/`
 
 Verify that fixes on a fix-branch resolve each finding's root cause, regress
 nothing, and stay upgrade-safe. See [phases › p9](phases.md).
@@ -333,7 +333,7 @@ nothing, and stay upgrade-safe. See [phases › p9](phases.md).
 
 ---
 
-## p10 — Monitoring · `p10_monitoring/`
+## p10: Monitoring · `p10_monitoring/`
 
 Turn the audit's knowledge into live defenses for a deployed target. See
 [phases › p10](phases.md).
@@ -352,22 +352,22 @@ Turn the audit's knowledge into live defenses for a deployed target. See
 
 ## Cross-cutting / lifecycle
 
-Not tied to one phase — bootstrapping, orchestration, diff review, export, and
+Not tied to one phase: bootstrapping, orchestration, diff review, export, and
 run hygiene. These are where a run usually starts and ends.
 
 | Command | Aliases | What it does |
 |---|---|---|
 | `init` | — | Scaffold a blank `audit-output/` tree of JSON templates (`--force`) |
 | `init-address` | `ia` | Bootstrap a working directory from an on-chain contract address (`--address`, `--chain-id`, `--platform`, `--engagement-type`) |
-| `run` | `all` | Run the automated pipeline (phases **0→3**) end to end (`--from`/`--to`/`--only`, `--skip-tools`, `--keep-going`). MCP: `run_pipeline` |
-| `doctor` | — | Cross-artefact **consistency linter** — contract, id-join, dead-output, degraded-vs-clean checks across a run (exits non-zero on 🔴). Distinct from `tools` |
+| `run` | `all` | Run the automated pipeline (phases 0→3) end to end (`--from`/`--to`/`--only`, `--skip-tools`, `--keep-going`). MCP: `run_pipeline` |
+| `doctor` | — | Cross-artefact consistency linter: contract, id-join, dead-output, degraded-vs-clean checks across a run (exits non-zero on 🔴). Distinct from `tools` |
 | `tools` | — | Report which optional external tools are installed on `PATH`, grouped by phase (`--json`). MCP: `tools_report` (this is what `/doctor` drives) |
-| `validate` | `check` | Validate `audit-output` artefacts for schema / cross-phase drift. Run **between phase groups** |
+| `validate` | `check` | Validate `audit-output` artefacts for schema / cross-phase drift. Run between phase groups |
 | `config` | `cfg` | Show the resolved `.audit-core.toml` config as JSON. MCP: `load_config` |
 | `manifest` | — | (Re)generate the reproducible `run-manifest.json` (`--repo` for commit/branch/submodule capture, `--json`) |
-| `fork-delta` | `fd` | "The bug lives in the diff" — detect the canonical upstream, diff, rank changed hunks → `p1_fingerprinting/fork-delta.json`. MCP: `fork_delta` |
+| `fork-delta` | `fd` | "The bug lives in the diff": detect the canonical upstream, diff, rank changed hunks → `p1_fingerprinting/fork-delta.json`. MCP: `fork_delta` |
 | `review-diff` | — | PR-native diff review over changed Solidity + reverse-import closure, hunk-anchored findings (`<base>` required, `<head>` optional; `--no-dependents`, `--severity-min`, `--comments`, `--json`). MCP: `review_diff` |
-| `reaudit-delta` | `rd` | Diff-aware re-audit — bucket findings vs a baseline as new/changed/still-open/newly-fixed → `reaudit-delta.json` (`--baseline` required, `--since`/`--until`). MCP: `reaudit_delta` |
+| `reaudit-delta` | `rd` | Diff-aware re-audit: bucket findings vs a baseline as new/changed/still-open/newly-fixed → `reaudit-delta.json` (`--baseline` required, `--since`/`--until`). MCP: `reaudit_delta` |
 | `sarif` | — | Export findings as SARIF 2.1.0 → `<output>/findings.sarif` (`--baseline` for new-only). MCP: `export_sarif` |
 | `pack-bridge` | `pb` | Fold a non-EVM pack's `findings.json` into `validated-findings.json` for p7 (`<pack>` + `--program`). MCP: `pack_bridge` |
 | `detector-benchmark` | — | Precision / recall of every source-level detector over the labeled corpus → `detector-benchmark.json` (meta/QA; takes only `--output-dir`) |
@@ -376,22 +376,22 @@ run hygiene. These are where a run usually starts and ends.
 
 ## Source-level detectors (`*-scan`)
 
-The **67 source-level detectors** are the `*-scan` producers that fold
+The 67 source-level detectors are the `*-scan` producers that fold
 their findings into `p3_automated_triage/static-analysis.json`. **`scan-all` runs
 60 of them** in one zero-false-positive sweep; run an individual one only for a
 targeted re-run. Seven standalone passes (`code-hygiene-scan`,
 `process-defect-scan`, `vyper-scan`, `pause-coverage-scan`,
-`spec-conformance-scan`, `taint-scan`, `interval-scan`) are kept **out** of the
+`spec-conformance-scan`, `taint-scan`, `interval-scan`) are kept out of the
 curated aggregate so `scan-all` stays zero-FP. Under MCP phase gating they split into four
 `p3-scan:{core,erc,aa,crypto}` sub-groups (see [tool surface](tool-surface.md)).
 
 Each takes `<repo>` and `--output-dir` (no other flags). See
 [detectors](detectors.md) for the family-by-family list of what each finds.
 
-The grouping below is **by theme**, which is not the same partition as the MCP
-`p3-scan:*` phase gates — several detectors sit in a different sub-group from the
+The grouping below is by theme, which is not the same partition as the MCP
+`p3-scan:*` phase gates. Several detectors sit in a different sub-group from the
 theme they read under. For gating membership use the generated per-group lists in
-the [MCP reference](mcp-reference.md#the-p3-scan-scanner-sub-groups-63), which are
+the [MCP reference](mcp-reference.md#the-p3-scan-scanner-sub-groups-67), which are
 reconciled against the live registry; never infer a sub-group from this section.
 
 **Access, arithmetic & validation:**
@@ -438,8 +438,8 @@ reconciled against the live registry; never infer a sub-group from this section.
 
 ## Ecosystem-pack commands (`<pack>-*`)
 
-The **153 non-EVM commands** belong to 11 self-contained packs, each registering
-`<pack>-<verb>` subcommands (CLI-only — their bridge into the shared pipeline is
+The 153 non-EVM commands belong to 11 self-contained packs, each registering
+`<pack>-<verb>` subcommands (CLI-only: their bridge into the shared pipeline is
 the MCP `pack_bridge`). Route to a pack when the target is not Solidity; see
 [ecosystem packs](ecosystem-packs.md).
 

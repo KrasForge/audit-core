@@ -145,8 +145,12 @@ class TestAiTellsAreScored:
         assert dashed > clean
         assert ste.lint("A — B — C\n")["violations"]["em_dash"] == 2
 
-    def test_en_dash_counts_too(self):
-        assert ste.lint("Range 40–60 percent.\n")["violations"]["em_dash"] == 1
+    def test_en_dash_as_punctuation_counts(self):
+        """An en dash doing a dash's job counts. A numeric RANGE does not, and
+        this test originally asserted the opposite: "40-60 percent" is correct
+        typography, and counting it made every range look like slop."""
+        assert ste.lint("The guard – an aside – holds.\n")["violations"]["em_dash"] == 2
+        assert ste.lint("Range 40–60 percent.\n")["violations"]["em_dash"] == 0
 
     def test_filler_vocabulary_is_flagged(self):
         v = ste.lint("Let's dive in and delve into the ever-evolving landscape of it.\n")
@@ -163,3 +167,15 @@ class TestAiTellsAreScored:
         text = ("The detector folds its findings into static-analysis.json. A missing "
                 "binary no-ops with a skippedReason, so the phase keeps going.\n")
         assert ste.lint(text)["total"] == 0
+
+    def test_en_dash_ranges_are_not_counted(self):
+        """"#2044–#2051", "$25k–$100k", "10–20%" are correct typography.
+
+        An en dash between two numbers or identifiers is a range, not an AI tell.
+        Counting it made every money range and issue range look like slop.
+        """
+        text = "Issues #2044–#2051 and $25k–$100k over 10–20% of p0–p10.\n"
+        assert ste.lint(text)["violations"]["em_dash"] == 0
+
+    def test_en_dash_as_punctuation_still_counts(self):
+        assert ste.lint("The guard – an aside – holds.\n")["violations"]["em_dash"] == 2

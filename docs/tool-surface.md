@@ -1,10 +1,10 @@
 # Tool surface
 
-audit-core exposes one pipeline through two front-ends: a **CLI** (`audit-core`)
-and an **MCP server** (`audit-core-mcp`). They are parallel skins over the same
+audit-core exposes one pipeline through two front-ends: a CLI (`audit-core`)
+and an MCP server (`audit-core-mcp`). They are parallel skins over the same
 phase modules: every MCP tool calls the same orchestrator function as the
 matching CLI subcommand, so a result is identical whichever way you drive it.
-The surface is large by design, so **do not enumerate it — pick by phase.**
+The surface is large by design, so **do not enumerate it. Pick by phase.**
 
 | Surface | Handle | Size | Driven by |
 |---|---|---|---|
@@ -38,13 +38,13 @@ Common flags:
 
 Subcommand families:
 
-- **Per-phase producers** — one or more subcommands per phase (`scope-recon`,
+- **Per-phase producers**, one or more subcommands per phase (`scope-recon`,
   `surface-scan`, `trust-boundaries`, `triage-workflow`, `severity-triage`,
   `report-write`, …). Most carry a short alias (`vf` = `value-flow-scan`,
   `tb` = `trust-boundaries`). Aliases point at the same subparser object, so they
   do not inflate the command count.
-- **Source-level detectors** — the `*-scan` subcommands (§ *Detectors & parity*).
-- **Cross-cutting** — not tied to one phase:
+- **Source-level detectors**, the `*-scan` subcommands (§ *Detectors & parity*).
+- **Cross-cutting**, not tied to one phase:
 
   | Subcommand | What it does |
   |---|---|
@@ -57,18 +57,18 @@ Subcommand families:
   | `fork-delta` | Detect the fork base and rank the modified code (`lineage.py`) |
   | `review-diff` | PR-native diff review, hunk-anchored findings (`review_diff.py`) |
   | `reaudit-delta` | Incremental re-audit scoped to what changed (`reaudit_delta.py`) |
-  | `pack-bridge` | Fold a non-EVM pack's findings into the shared p7–p10 pipeline (`pack_bridge.py`) |
+  | `pack-bridge` | Fold a non-EVM pack's findings into the shared p7-p10 pipeline (`pack_bridge.py`) |
   | `skeleton` | Signature-level source skeleton (§ *The skeleton*) |
   | `init` | Scaffold a blank audit-output tree |
 
-- **Ecosystem packs** — each non-EVM pack registers `<pack>-*` subcommands
+- **Ecosystem packs**: each non-EVM pack registers `<pack>-*` subcommands
   (`solana-fingerprint`, `solana-detect`, `solana-threat-model`,
   `solana-exploit-gen`, `solana-dynamic`, `ton-misti`, `rust-wasm-clippy`, …).
   `_register_language_packs` registers the packs, and they are excluded from the
   "192 core" count (`build_parser(include_packs=False)`). With the 11 packs the
-  surface is **373 subcommands**. See [ecosystem-packs.md](ecosystem-packs.md).
+  surface is 373 subcommands. See [ecosystem-packs.md](ecosystem-packs.md).
 
-Redaction is a **module** (`audit_core.redact`), not a subcommand. The renderer
+Redaction is a module (`audit_core.redact`), not a subcommand. The renderer
 applies it automatically, and any outward-facing path can use it.
 
 ---
@@ -76,7 +76,7 @@ applies it automatically, and any outward-facing path can use it.
 ## The MCP server
 
 `audit-core-mcp` (or `python -m audit_core.mcp_server`) is a FastMCP server that
-registers **221 tools** named `mcp__audit-core__*`, one per CLI subcommand,
+registers 221 tools named `mcp__audit-core__*`, one per CLI subcommand,
 calling the same orchestrator functions. Start it with an output dir and,
 optionally, pre-gated / pre-terse:
 
@@ -95,13 +95,13 @@ Startup selectors (also settable per session, see below):
 The server needs `src/` on `PYTHONPATH` (set in `.mcp.json`) or an editable
 install (`pip install -e .`).
 
-Three controls keep an agent-driven, multi-phase run efficient: **phase gating**
-(fewer tools in the prompt), **terse returns** (less artifact JSON echoed back),
-and **the skeleton** (fewer code-reading tokens).
+Three controls keep an agent-driven, multi-phase run efficient: phase gating
+(fewer tools in the prompt), terse returns (less artifact JSON echoed back),
+and the skeleton (fewer code-reading tokens).
 
-### Phase gating — keep the surface small
+### Phase gating: keep the surface small
 
-Every tool is tagged into a **group** by the `Phase N` marker in its docstring
+Every tool is tagged into a group by the `Phase N` marker in its docstring
 (`mcp_phases.group_for`): one group per phase (`p0`..`p10`), plus a `core` group
 for the always-visible utilities. Phase 3 is the one fat phase. Its 67
 source-level `*_scan` producers split by vulnerability domain into four
@@ -114,7 +114,7 @@ source-level `*_scan` producers split by vulnerability domain into four
 | `p3-scan:aa` | Account-abstraction & smart accounts (4337, 6900/7579, 7702, Safe modules, …) |
 | `p3-scan:crypto` | Precompiles / ZK / cross-chain / hooks / restaking / intents |
 
-Call **`set_phase(<selector>)`** to narrow the live tool registry to a phase.
+Call `set_phase(<selector>)` to narrow the live tool registry to a phase.
 The selector is comma/space-separated and accepts a phase (`p0`..`p10`), a
 sub-group (`p3-scan:erc`, or `p3-scan` for all four), `core`, or `all` to ungate:
 
@@ -140,11 +140,11 @@ Semantics:
 ones. The same gating happens at startup from `--phase` / `AUDIT_CORE_MCP_PHASES`
 (`mcp_phases.parse_phase_selector`).
 
-### Terse returns — save context
+### Terse returns: save context
 
 Every tool **writes its artifact to disk and returns a result.** Returning the
 whole artifact each time is expensive over a long run, because every scan
-re-returns the same `static-analysis.json` in full. In **terse** mode a tool
+re-returns the same `static-analysis.json` in full. In terse mode a tool
 returns a compact envelope instead:
 
 ```json
@@ -162,15 +162,15 @@ detail.**
 - **`AUDIT_CORE_MCP_TERSE=1`** (set in this repo's `.mcp.json`) / `--terse` starts
   terse. Default is `full` (unchanged behaviour) when nothing sets it.
 
-### The skeleton — save code-reading tokens
+### The skeleton: save code-reading tokens
 
-The Phase-1 **`skeleton`** tool (CLI `skeleton`, MCP `mcp__audit-core__skeleton`)
+The Phase-1 `skeleton` tool (CLI `skeleton`, MCP `mcp__audit-core__skeleton`)
 emits `p1_fingerprinting/skeleton.md` (+ `.json`): every contract / interface /
 library / module, its declarations (state, events, errors, structs, enums,
-traits), and every function / modifier **signature with its doc comment** — but
+traits), and every function / modifier signature with its doc comment, but
 with each body elided to `{ /* N lines */ }`. That is the whole control surface
-at about 10–20% of the raw-source tokens. Orient on it — what exists, what calls
-what, what to review — then open a specific function's full body from source only
+at about 10-20% of the raw-source tokens. Orient on it (what exists, what calls
+what, what to review), then open a specific function's full body from source only
 when you actually review it. It is a light brace-matcher, not a compiler. It
 covers Solidity plus the brace-based packs: Rust (Solana/CosmWasm/ink!/Soroban/Stylus),
 Cairo, Move, Sway, Aiken, and TON (FunC + Tact). Other sources pass through
@@ -181,19 +181,19 @@ unchanged.
 ## Graceful degradation
 
 audit-core is offline-first and orchestrates about 40 *optional* external
-binaries. Every tool **no-ops with a `skippedReason`** rather than failing when
+binaries. Every tool no-ops with a `skippedReason` rather than failing when
 its binary is absent, or when you run with `--skip-tools`. The shared guard is
 `runner.tool_envelope` / `tool_skip_reason`, so the wording is uniform:
 `"slither not found on PATH"`, `"skipped (--skip-tools)"`. A subprocess that
 times out or cannot execute is captured the same way, as return code 124 or 127,
 rather than aborting the phase.
 
-A skipped tool is **normal, not a failure**, so surface it and keep going. Two
+A skipped tool is normal, not a failure, so surface it and keep going. Two
 reports make the environment legible:
 
-- **`audit-core doctor` / MCP `tools_report`** — a ✓/✗ table of installed tools,
+- **`audit-core doctor` / MCP `tools_report`**, a ✓/✗ table of installed tools,
   grouped by phase, so you know how much of each phase will actually run.
-- **`run-manifest.json`** — records each optional tool as `present` or
+- **`run-manifest.json`**, records each optional tool as `present` or
   `degraded`, so you can always tell "empty" apart from "clean, but no scanner
   ran".
 
@@ -202,7 +202,7 @@ reports make the environment legible:
 ## Reading artifacts
 
 Artifacts are plain JSON under `audit-output/p{N}_{phase}/`, readable directly on
-disk, and also exposed by the MCP server as **resources** at `audit://<name>`
+disk, and also exposed by the MCP server as resources at `audit://<name>`
 (e.g. `audit://fingerprint.json`, `audit://static-analysis.json`). The
 `_ARTIFACT_MAP` in `mcp_server.py` maps each name → its phase directory and file.
 
@@ -217,7 +217,7 @@ disk, and also exposed by the MCP server as **resources** at `audit://<name>`
 
 ## Detectors & the CLI ↔ MCP parity guarantee
 
-The **67 source-level detectors** are the `*_scan` producers that fold their
+The 67 source-level detectors are the `*_scan` producers that fold their
 findings into `p3_automated_triage/static-analysis.json`. `scan_all` runs 60 of
 them together as a zero-false-positive sweep. See
 [detectors.md](detectors.md) for the family-by-family list.

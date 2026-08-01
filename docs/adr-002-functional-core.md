@@ -1,4 +1,4 @@
-# ADR-002 — Functional-programming techniques across the Python core
+# ADR-002: Functional-programming techniques across the Python core
 
 Status: **Accepted** · Relates to: #2043 (epic), #2044–#2051 (children)
 
@@ -15,20 +15,20 @@ outward channel.
 The larger *language*-level bets are tracked separately: a Rust AST and
 incremental-diff kernel (#2052), and expanding the Datalog/ASP layer
 (#1984/#2061). This epic covered the techniques we could adopt inside the
-**current Python**, incrementally, **with no artifact or schema drift** — every
+current Python, incrementally, with no artifact or schema drift. Every
 change is byte-identical on disk.
 
 ## Decisions
 
 | # | Technique | What landed |
 |---|---|---|
-| #2044 | **Algebraic data types** | `StrEnum` ADTs for the highest-traffic sum-type fields — `rounding_scan` (`Op`/`Direction`/`Credits`), `reentrancy_pass` (`ReentrancyKind`). `StrEnum` serialises to its value, so JSON is unchanged. |
-| #2045 | **Outcome/Result type** | `audit_core.outcome` — `Produced | Skipped | Failed` names the `skippedReason` contract once; `as_artifact` serialises back to the existing dict shape. |
+| #2044 | **Algebraic data types** | `StrEnum` ADTs for the highest-traffic sum-type fields: `rounding_scan` (`Op`/`Direction`/`Credits`), `reentrancy_pass` (`ReentrancyKind`). `StrEnum` serialises to its value, so JSON is unchanged. |
+| #2045 | **Outcome/Result type** | `audit_core.outcome`: `Produced | Skipped | Failed` names the `skippedReason` contract once; `as_artifact` serialises back to the existing dict shape. |
 | #2046 | **Enforced immutability** | Value-object dataclasses are `frozen=True, slots=True`; mutable builders carry a `# mutable builder` marker; a guard test pins the migrated set. |
 | #2047 | **Exhaustiveness & totality** | `assert_never` at the ADT `match` sites; stricter mypy (`strict_equality`, `no_implicit_optional`, `warn_redundant_casts` globally; `disallow_untyped_defs` + `warn_unreachable` per-module on the migrated cores). |
-| #2048 | **Effect-typed redaction** | `Redacted` / `RedactedMapping` newtypes — only constructible via `redact()` / `redact_mapping()`; the SARIF and report writers accept only a redacted value, so a missed `redact()` is a *type* error. |
-| #2049 | **Property-based tests** | Hypothesis over the pure cores — `strip_noncode` length/newline preservation, `line_of` offset math, ADT round-trips, metamorphic detector tests. |
-| #2050 | **Functional core / imperative shell** | The convention documented in AGENTS.md with `rounding_scan` as the reference exemplar, and a purity guard test (patch `open`/`subprocess` → core still works). |
+| #2048 | **Effect-typed redaction** | `Redacted` / `RedactedMapping` newtypes, only constructible via `redact()` / `redact_mapping()`; the SARIF and report writers accept only a redacted value, so a missed `redact()` is a *type* error. |
+| #2049 | **Property-based tests** | Hypothesis over the pure cores: `strip_noncode` length/newline preservation, `line_of` offset math, ADT round-trips, metamorphic detector tests. |
+| #2050 | **Functional core / imperative shell** | The convention documented in AGENTS.md with `rounding_scan` as the reference exemplar, and a purity guard test (patch `open`/`subprocess`, and the core still works). |
 | #2051 | **Why-provenance on findings** | The Datalog proof tree (rules + base facts) threaded onto logic-derived findings and into the p8 report / p7 dispute lane. |
 
 ## Design constraints (held for every child)
