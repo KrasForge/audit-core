@@ -10,7 +10,7 @@ low false positives, and by construction able to *miss*. "Here are N suspicious
 sites" never says anything about the sites it did not flag. This track adds the
 soundness-oriented complement, with analyses that *over-approximate* and can
 therefore prove *absence* of a bug class, turning "N suspicious sites" into "these
-M sites are provably safe; the rest is the manual queue." It is the sibling of the
+M sites are provably safe. The rest is the manual queue." It is the sibling of the
 functional-core (ADR-002), Rust-kernel (ADR-003), and language-oriented (ADR-004)
 tracks, and it addresses, from the *analysis* side, the fact-soundness ceiling
 ADR-004 explicitly parks.
@@ -37,7 +37,7 @@ off them rather than adding a fourth:
 | # | Piece |
 |---|---|
 | #2100 | **F1**: the pure-Python AI engine core, a CFG fixpoint with a widening operator over pluggable abstract domains (`engine.py`, `sign.py`). |
-| #2103 | **F2**: `interval_scan`, a sound wrapped-interval domain with checked add/sub/mul and `prove_no_overflow`; upgrades the `arithmetic_scan` heuristic to a proof for the sites it covers (`absint/interval.py`). |
+| #2103 | **F2**: `interval_scan`, a sound wrapped-interval domain with checked add/sub/mul and `prove_no_overflow`. It upgrades the `arithmetic_scan` heuristic to a proof for the sites it covers (`absint/interval.py`). |
 | #2104 | **F3**: `invariant_synthesis`, a relational-domain synthesizer that mines conservation / ordering / bound / monotonicity invariants from reachable-state samples, emitted as seeds for `derive_invariants` / SpecIR / p5 (`absint/invariant_synth.py`). |
 
 ### G: Typed IR (linear / effect / refinement)
@@ -61,7 +61,7 @@ off them rather than adding a fourth:
 | # | Piece |
 |---|---|
 | #2110 | **I1**: the monitoring DSL / event-pattern IR, a CEP algebra (sequence / window / correlation / aggregate) over typed on-chain events, with a pure-Python parser (`monitor_dsl.py`). |
-| #2114 | **I2**: `monitor_compile` lowers a pattern to a Forta / Defender / Tenderly config; multi-event patterns emit a stateful-handler skeleton; generating never needs credentials (`monitor_compile.py`). |
+| #2114 | **I2**: `monitor_compile` lowers a pattern to a Forta / Defender / Tenderly config. Multi-event patterns emit a stateful-handler skeleton. Generating never needs credentials (`monitor_compile.py`). |
 | #2115 | **I3**: invariant-to-runtime-monitor lowering, a p2 / F3 / G4 invariant `P` becomes a per-block monitor firing on `¬P`, with provenance (`invariant_monitor.py`). |
 | #2116 | **I4**: exploit-scenario-to-detection-pattern lowering, a p6 PoC / H2 counterexample sequence becomes a correlated CEP pattern watching the attack's signature (`exploit_monitor.py`). |
 
@@ -69,31 +69,31 @@ off them rather than adding a fourth:
 
 | # | Piece |
 |---|---|
-| #2111 | **J1**: directed symbolic PoC-input synthesis asserts `!bug_condition` in a Halmos `check_`, so the counterexample *is* the triggering calldata; seeds the p6 scaffold (`symbolic_poc.py`). |
+| #2111 | **J1**: directed symbolic PoC-input synthesis asserts `!bug_condition` in a Halmos `check_`, so the counterexample *is* the triggering calldata that seeds the p6 scaffold (`symbolic_poc.py`). |
 | #2112 | **J2**: concolic coverage extension, on a coverage plateau, it solves each blocking branch's constraint (pure-Python interval fragment, else halmos/hevm) and injects the witness as a fuzz seed (`concolic.py`). |
 
 ### Cross-layer incremental seam (shared with ADR-004's D-track)
 
 | # | Piece |
 |---|---|
-| #2109 | **D4**: the re-audit seam, source diff, then invalidated facts (#2057), then invalidated derivations (#2077), then finding delta; the sound passes re-derive through the same seam (`reaudit_seam.py`). |
+| #2109 | **D4**: the re-audit seam, source diff, then invalidated facts (#2057), then invalidated derivations (#2077), then finding delta. The sound passes re-derive through the same seam (`reaudit_seam.py`). |
 | #2113 | **D5**: the incremental ≡ from-scratch equivalence gate proves the incremental delta equals a full recompute, set-for-set, over a corpus of diffs (`reaudit_equivalence.py`). |
 
 ## Design contract
 
 - **Host language stays Python.** Engine cores are pure-Python and
-  reproducible-by-default (the `logic/datalog.py` model); heavy solvers (Apron/ELINA,
+  reproducible-by-default (the `logic/datalog.py` model). Heavy solvers (Apron/ELINA,
   z3, TLC/Apalache, Halmos/hevm) are optional accelerators behind graceful
   degradation, gated so results never depend on which optional engine is installed.
 - **Soundness is bounded by the IR**, the same SlithIR ceiling as SolQL (inline
-  assembly, dynamic dispatch); each pass is honest about proven vs. heuristic per
-  site, classifying `proven-safe / violable / unknown`; the `unknown` set *is* the
+  assembly, dynamic dispatch). Each pass is honest about proven vs. heuristic per
+  site, classifying `proven-safe / violable / unknown`. The `unknown` set *is* the
   manual-review queue.
 - **Additive to the LLM-judgment layers, not a replacement**, the same boundary
   ADR-001 draws.
 - **Bidirectional with the pipeline.** F3-synthesized and G4-checked invariants feed
-  the same p2 invariant list / p5 harness that ADR-004's `SpecIR` lowers; H
-  counterexamples become p6 scenarios; the I-group lowers p2 invariants and p6/H
+  the same p2 invariant list / p5 harness that ADR-004's `SpecIR` lowers. H
+  counterexamples become p6 scenarios. The I-group lowers p2 invariants and p6/H
   scenarios into p10 monitors. Every produced object cites the property it came
   from.
 

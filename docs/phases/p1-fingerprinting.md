@@ -101,7 +101,7 @@ collision/shadowing), `abi_fingerprint`, `structural_fingerprint` (AST), and
 `fingerprint.json`. `fingerprinting_questions` runs the 20 attack-surface questions
 into `attack-surface.json`. The viz tools (`source_level_arch_viz`, `storage_layout_viz`,
 `bytecode_arch_viz`) render call/inheritance/sequence graphs and storage maps into
-`visualizations.json`; `graph_analysis` parses those into structured facts (call graph,
+`visualizations.json`. `graph_analysis` parses those into structured facts (call graph,
 CFG/DFG, tainted value flows, read-only-reentrancy sites) into `graph-analysis.json`.
 `fork_delta` detects a canonical upstream (Uniswap/Compound/Aave/Solmate/OZ/…) and ranks
 the modified hunks: the bug usually lives in the diff (route to
@@ -144,8 +144,9 @@ The p1 gate exposes **31 MCP tools**. The names below are the MCP handles, and e
 dash-cased CLI twin (`value_flow_scan` maps to `audit-core value-flow-scan`, alias `vf`).
 p1 is a large group but not the largest. `p3-scan:core` alone has 36 tools and the
 p3 family totals 80, which is why p3 is described everywhere else as the one fat
-phase. (#2715, #2720, #2980) Full schemas in the [MCP reference](../mcp-reference.md) and [CLI reference](../cli-reference.md);
-the `*_scan` detector internals in [detectors](../detectors.md).
+phase. (#2715, #2720, #2980) Full schemas in the [MCP reference](../mcp-reference.md) and
+[CLI reference](../cli-reference.md). The `*_scan` detector internals are in
+[detectors](../detectors.md).
 
 | Theme | Tools |
 |---|---|
@@ -181,8 +182,8 @@ load-bearing fields in [artifacts](../artifacts.md).
 | `storage-layout-diff.json` | `StorageLayoutDiffReport` | Upgrade-safety storage-slot diff (`__gap`, collisions, `safe` verdict) |
 | `fork-delta.json` | *(element)* | Fork base + risk-ranked `reviewOrder` of changed hunks |
 | `zk-provenance.json` | `ZkProvenance` | Circuit-to-verifying-key provenance (regenerate-and-match) |
-| `skeleton.md` (+ `.json`) | — | Signature-level source map, bodies elided, read first |
-| composability outputs | — | `composability.json`, `composability-assumptions.json`, `token-compatibility.json`, `permit2-usage.json`, `integration-hazards.json`, `read-only-reentrancy.json` |
+| `skeleton.md` (+ `.json`) | none | Signature-level source map, bodies elided, read first |
+| composability outputs | none | `composability.json`, `composability-assumptions.json`, `token-compatibility.json`, `permit2-usage.json`, `integration-hazards.json`, `read-only-reentrancy.json` |
 
 ## Subagent team
 
@@ -192,10 +193,10 @@ for each brief and least-privilege tool scope.
 
 | Agent | Role |
 |---|---|
-| ★ `fingerprint-analyst` | Lead: fuses recon into "what it is, who can do what, where value moves, what to read first"; produces the ranked reading order |
-| `value-flow-analyst` | Custody, token handling, fees, MEV/slippage surface; the token weirdness the system must tolerate |
-| `access-model-analyst` | Roles, privileges, trusted computing base; which privileged paths touch value/upgrades |
-| `dependency-analyst` | External deps + the protocols/versions composed with; version-specific integration hazards |
+| ★ `fingerprint-analyst` | Lead: fuses recon into "what it is, who can do what, where value moves, what to read first". Produces the ranked reading order |
+| `value-flow-analyst` | Custody, token handling, fees, MEV/slippage surface, the token weirdness the system must tolerate |
+| `access-model-analyst` | Roles, privileges, trusted computing base, which privileged paths touch value/upgrades |
+| `dependency-analyst` | External deps + the protocols/versions composed with, version-specific integration hazards |
 | `fork-lineage-analyst` | Detect the canonical upstream and rank the modified code: "the bug lives in the diff" (`fork_delta`, `similarity_fingerprint`, `surface_scan`) |
 
 ## Running it
@@ -206,7 +207,7 @@ Drive it with the slash command (delegates to the lead), or call the tools direc
 /fingerprint <path-to-repo>
 ```
 
-Equivalently, step through the load-bearing tools (MCP shown; CLI twins are dash-cased):
+Equivalently, step through the load-bearing tools (MCP shown, CLI twins are dash-cased):
 
 ```
 set_phase("p1")
@@ -230,12 +231,12 @@ A risk-oriented map where every value-moving path, privileged actor, and externa
 dependency is named and the review-worthy contracts are ranked, surfacing the token
 weirdness the system must tolerate, read-only-reentrancy exposure, any claimed-but-broken
 ERC conformance, and any fork lineage worth diffing before a line of source is read
-top-to-bottom. The actor and value maps are concrete, not generic; the reading order
+top-to-bottom. The actor and value maps are concrete, not generic. The reading order
 is keyed to skeleton loci with a value-at-risk × complexity rationale.
 
 ## Gotchas
 
-- **Read `skeleton.md` first.** It lists every signature with bodies elided; open a full
+- **Read `skeleton.md` first.** It lists every signature with bodies elided. Open a full
   body only where the map points you. Skipping it wastes code-reading tokens.
 - **Route detectors by category. Do not run everything blindly.** `surface_scan` decides
   which of the value-flow / access / upgrade / lineage lanes to run.
@@ -245,10 +246,10 @@ is keyed to skeleton loci with a value-at-risk × complexity rationale.
 - **Separate trusted-by-design from trust bug.** Record admin power as a trust *assumption*
   (p7 disputes bounty claims against it later), not as a finding.
 - **Coverage tools degrade quietly.** A missing `forge`/`slither`/sol2uml just yields a
-  `skippedReason`; surface the skip so a thin `graph-analysis.json` is not mistaken for a
+  `skippedReason`. Surface the skip so a thin `graph-analysis.json` is not mistaken for a
   clean bill.
 - **Pack targets.** For non-EVM code, `skeleton` still works (brace-based packs), but route
-  the full fingerprint through the ecosystem pack; see [`/pack-audit`](../phases.md).
+  the full fingerprint through the ecosystem pack. See [`/pack-audit`](../phases.md).
 
 ## See also
 

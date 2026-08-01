@@ -99,17 +99,17 @@ Every formal/robustness tool no-ops with a `skippedReason` when its binary is ab
 | Tool | CLI alias | What it does |
 |---|---|---|
 | `test_prep` | `tp` | Existing-suite analysis, invariant discovery, differential scaffolds, writes `test-prep.json` |
-| `gen_invariants` | — | Emit a runnable Foundry invariant suite under `<repo>/test/audit-core/` (`--run` to execute + ingest) |
+| `gen_invariants` | none | Emit a runnable Foundry invariant suite under `<repo>/test/audit-core/` (`--run` to execute + ingest) |
 | `test_workspace` | `twk` | Handler scaffolds, fuzz campaigns, adversarial mocks, writes `test-workspace.json` |
-| `halmos_check` | — | Generate + run Halmos symbolic property tests |
-| `smtcheck` | — | Run solc's built-in SMTChecker (CHC / BMC) (`--engine`, `--timeout`) |
-| `certora_prep` | — | Scaffold a Certora CVL spec + conf and run the prover |
-| `scribble_arm` | — | Derive Scribble annotations + run `scribble --arm` |
-| `formal_verify` | — | Run the available EVM formal tools and merge one verdict (`--tools`, `--engine`) |
+| `halmos_check` | none | Generate + run Halmos symbolic property tests |
+| `smtcheck` | none | Run solc's built-in SMTChecker (CHC / BMC) (`--engine`, `--timeout`) |
+| `certora_prep` | none | Scaffold a Certora CVL spec + conf and run the prover |
+| `scribble_arm` | none | Derive Scribble annotations + run `scribble --arm` |
+| `formal_verify` | none | Run the available EVM formal tools and merge one verdict (`--tools`, `--engine`) |
 | `mutation_test` | `mt` | Mutation testing (test-suite adequacy), writes `mutation-results.json` (`--max-per-file`) |
 | `gas_dos_test` | `gdt` | Dynamic gas & DoS testing, writes `gas-dos.json` (`--block-gas-limit`, `--gas-regression-tolerance`) |
 | `fork_test` | `ft` | Mainnet-fork harness + scenarios, writes `fork-testing.json` (`--rpc-url`, `--fork-block`) |
-| `incentive_sim` | — | Incentive / agent-strategy simulation, writes `incentive-simulation.json` (`--params`) |
+| `incentive_sim` | none | Incentive / agent-strategy simulation, writes `incentive-simulation.json` (`--params`) |
 | `test_results` | `tr` | Aggregate all lanes, writes `test-results.json` (`--scan-dir`, repeatable) |
 
 ## Outputs
@@ -124,7 +124,7 @@ All artifacts land under `audit-output/p5_dynamic_analysis/` as `.json` (+ rende
 | `gas-dos.json` | `GasDosResults` | `hotspots`, `scalingResults`, `gasRegression`, `blockGasLimit` |
 | `fork-testing.json` | `ForkTesting` | `boundAddresses`, `scenarios` (`ForkScenario`), `rpcRequired`, harness path |
 | `incentive-simulation.json` | `IncentiveSimResults` | `strategies` (`IncentiveStrategy`), `protocolType`, `templatesEvaluated` |
-| `formal-verification.json` | — | Merged verdict from the available formal/symbolic tools (`formal_verify`) |
+| `formal-verification.json` | none | Merged verdict from the available formal/symbolic tools (`formal_verify`) |
 
 Suite prep & workspace (the intermediate artifacts the drivers consume):
 

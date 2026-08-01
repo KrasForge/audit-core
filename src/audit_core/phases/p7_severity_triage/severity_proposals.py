@@ -176,7 +176,7 @@ def apply_severity_decisions(
     # obvious. (#1959)
     no_records = not by_id
     empty_reason = (
-        "triaged-findings.json has no finding records — run severity_triage (7C) "
+        "triaged-findings.json has no finding records: run severity_triage (7C) "
         "before apply_severity_decisions"
     )
 

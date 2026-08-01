@@ -45,7 +45,7 @@ subagent:
 | `/sarif` | Export findings as SARIF 2.1.0 for GitHub code scanning / CI |
 | `/validate` | Check artifact schemas + cross-phase integrity |
 
-## Subagents (40) — a specialist team per phase
+## Subagents (40): a specialist team per phase
 
 Each phase has a lead subagent that fans out to domain specialists, in
 parallel where they are independent, and synthesizes their results. All 40 are

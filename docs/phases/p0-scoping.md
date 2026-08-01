@@ -119,27 +119,27 @@ The p0 MCP tool group (snake_case) mirrors the CLI subcommands (kebab-case). See
 
 | Tool | What it does |
 |---|---|
-| `tools_report` | **Pre-flight**: ✓/✗ table of the ~60 optional external binaries, grouped by the phase that invokes each, with a per-tool install hint for what is missing; surfaces (and makes fixable) load-bearing gaps before analysis begins |
+| `tools_report` | **Pre-flight**: ✓/✗ table of the ~60 optional external binaries, grouped by the phase that invokes each, with a per-tool install hint for what is missing, and surfaces (and makes fixable) load-bearing gaps before analysis begins |
 | `check_external_server_env` | **Pre-flight**: confirms the external data-source MCP servers (Etherscan, GitHub, …) have their required env vars set |
 | `scripts/install-audit-toolchains.sh` | **Pre-flight**: bundled installer that un-degrades the load-bearing static-analysis / fuzzing / formal toolchains (idempotent + best-effort) |
-| `engagement_source` | Record the bounty competition link + resolved GitHub repo, writes `scope.json` (`source` block); auto-detects the platform |
-| `scope_recon` | Auto-populate `scope.json` from the repo: framework, contracts, deps, upgrade model; diff-aware scoping |
-| `provenance_check` | Verify commit integrity, submodule pinning, vendored-dep modification, build compile; writes `provenance.json` |
-| `target_profile` | Detect protocol type, map attacker objectives, pre-fill in/out-of-scope selection; writes `target-profile.json` |
-| `effort_estimate` | nSLOC × complexity staffing model; writes `effort-estimate.json` |
-| `deployment_set` | Enumerate proxies / factories / instances (optional on-chain probe); writes `deployment-set.json` |
-| `sbom` | Lockfile & remapping ingestion, dependency pins, advisory matching; writes `sbom.json` |
-| `engagement_terms` | Rules-of-engagement capture + RoE gate; writes `engagement-terms.json` |
-| `intake` | Kickoff questionnaire + documentation-readiness gate; writes `intake.json` |
-| `scope_conflicts` | Out-of-scope conflict detection + dependency-scope reconciliation; writes `scope-conflicts.json` |
-| `scope_signoff` | Client scope sign-off record; writes `scope-signoff.json` |
+| `engagement_source` | Record the bounty competition link + resolved GitHub repo, writes `scope.json` (`source` block). Auto-detects the platform |
+| `scope_recon` | Auto-populate `scope.json` from the repo: framework, contracts, deps, upgrade model, with diff-aware scoping |
+| `provenance_check` | Verify commit integrity, submodule pinning, vendored-dep modification, build compile. Writes `provenance.json` |
+| `target_profile` | Detect protocol type, map attacker objectives, pre-fill in/out-of-scope selection. Writes `target-profile.json` |
+| `effort_estimate` | nSLOC × complexity staffing model. Writes `effort-estimate.json` |
+| `deployment_set` | Enumerate proxies / factories / instances (optional on-chain probe). Writes `deployment-set.json` |
+| `sbom` | Lockfile & remapping ingestion, dependency pins, advisory matching. Writes `sbom.json` |
+| `engagement_terms` | Rules-of-engagement capture + RoE gate. Writes `engagement-terms.json` |
+| `intake` | Kickoff questionnaire + documentation-readiness gate. Writes `intake.json` |
+| `scope_conflicts` | Out-of-scope conflict detection + dependency-scope reconciliation. Writes `scope-conflicts.json` |
+| `scope_signoff` | Client scope sign-off record. Writes `scope-signoff.json` |
 
-CLI aliases: `es`, `s0`, `pc`, `tpr`, `ee`, `dset`, `sb`, `roe`, `ik`, `scc`, `sso`;
+CLI aliases: `es`, `s0`, `pc`, `tpr`, `ee`, `dset`, `sb`, `roe`, `ik`, `scc`, `sso`.
 `multi-target` (`targets`) rolls up a multi-target engagement.
 
 ## Outputs
 
-All artifacts land under `audit-output/p0_scoping/` as `.json`; most also get a
+All artifacts land under `audit-output/p0_scoping/` as `.json`. Most also get a
 rendered `.md` sibling. `scope-conflicts.json` and `scope-signoff.json` have no
 renderer, so no `.md` is written for them. Read the JSON directly. See
 [artifacts](../artifacts.md) for the full schema of every file. (#2941)
@@ -154,13 +154,13 @@ renderer, so no `.md` is written for them. Read the JSON directly. See
 | `deployment-set.json` | `DeploymentSet` | Per-chain deployments, proxy-implementation pairs, factory children, unresolved addresses |
 | `engagement-terms.json` | `EngagementTerms` | NDA / disclosure / safe-harbor / testing / infra terms + RoE gate, blocking gaps |
 | `intake.json` | `Intake` | Kickoff questionnaire answers + documentation-readiness score |
-| `scope-conflicts.json` | `ScopeConflicts` | In-scope code that trusts out-of-scope components; dependency reconciliation; boundary suggestions |
+| `scope-conflicts.json` | `ScopeConflicts` | In-scope code that trusts out-of-scope components, dependency reconciliation, boundary suggestions |
 | `scope-signoff.json` | `ScopeSignoff` | Frozen agreed in-scope set, out-of-scope acknowledgements, signatories, gate flag |
 | `targets.json` | `TargetsArtefact` | Multi-target / monorepo roll-up with cross-target risk view |
 
 ## Subagent team
 
-Delegate the reading-heavy work to the p0 team so the main thread stays lean; see
+Delegate the reading-heavy work to the p0 team so the main thread stays lean. See
 [subagents](../subagents.md) for each brief and its least-privilege tool scope.
 
 | Agent | Role |
@@ -169,7 +169,7 @@ Delegate the reading-heavy work to the p0 team so the main thread stays lean; se
 | `provenance-analyst` | Commit integrity, dependency pinning, build reproducibility, deployed-bytecode match: how far the source can be trusted |
 
 The lead coordinates, fans out provenance to `provenance-analyst`, and synthesizes a single scope
-verdict; it recommends `/fingerprint` next.
+verdict. It recommends `/fingerprint` next.
 
 ## Running it
 
@@ -197,7 +197,7 @@ audit-core target-profile ./target-protocol
 set_phase("p0")
 tools_report()                 # pre-flight (report): what's installed + install hints for gaps
 check_external_server_env()    # pre-flight (report): which data-source MCP servers have API keys
-# pre-flight (install): un-degrade the later-phase toolchains, then re-verify —
+# pre-flight (install): un-degrade the later-phase toolchains, then re-verify:
 #   bash scripts/install-audit-toolchains.sh   (or --analysis / --pip-only)
 tools_report()                 # pre-flight (re-verify): what's now installed vs. still degraded
 engagement_source(repo="./target-protocol",

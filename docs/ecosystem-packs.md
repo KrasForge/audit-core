@@ -31,17 +31,17 @@ Learn it once and it transfers across ecosystems.
 
 | Verb | Phase | What it does |
 |---|---|---|
-| `<pack>-doctor`        | —  | Report which pack toolchains are installed on `PATH` (run first) |
-| `<pack>-init`          | —  | Scaffold the pack's `audit-output/<pack>/` artefact tree |
+| `<pack>-doctor`        | none | Report which pack toolchains are installed on `PATH` (run first) |
+| `<pack>-init`          | none | Scaffold the pack's `audit-output/<pack>/` artefact tree |
 | `<pack>-fingerprint`   | p1 | Parse the interface (IDL/ABI/schema/spec/…), entry points, program identifiers, writes `fingerprint.json` |
 | `<pack>-threat-model`  | p2 | Pack vuln taxonomy + actors, trust boundaries, invariants, writes `threat-model.json` |
 | `<pack>-detect`        | p3/p4 | Run the pack's own source detectors, writes `findings.json` |
 | `<pack>-exploit-gen`   | p6 | Emit PoC/exploit scaffolds for the flagged findings, writes `exploit-prep.json` |
 | `<pack>-<dynamic>`     | p5 | Run the pack's dynamic layer (fuzz / scenario / sandbox tests) |
 | `<pack>-<prove>`       | p5 | Discharge the p2 invariants (Kani BMC, Move Prover, or property harnesses) |
-| `<pack>-taxonomy`      | —  | List the pack's vulnerability taxonomy |
+| `<pack>-taxonomy`      | none | List the pack's vulnerability taxonomy |
 | `<pack>-run`           | 1–6 | One-command pipeline: fingerprint, then threat-model, then detect, then exploit-gen, then prove, then bridge |
-| `<pack>-build`         | —  | Build the target with its native toolchain (`anchor`, `scarb`, `forc`, `aiken`, …) |
+| `<pack>-build`         | none | Build the target with its native toolchain (`anchor`, `scarb`, `forc`, `aiken`, …) |
 
 On top of that core, each pack registers wrapped external tools as their own verbs,
 such as `solana-sec3`, `cairo-caracal` and `ton-misti`, plus any pack-specific interface
@@ -65,8 +65,7 @@ sequence the pack verbs and interpret the artefacts.
 ## Capability matrix
 
 Rows are the 11 packs. Columns are the analysis capabilities beyond the `init`, `build`,
-`doctor` and `taxonomy` plumbing. Legend: **✓** real or present; **~** thin, meaning a
-scaffold or stub; **—** absent. Detector counts are the number of registered source
+`doctor` and `taxonomy` plumbing. Legend: **✓** real or present, **~** thin (a scaffold or stub), **none** absent. Detector counts are the number of registered source
 detectors, verified against each pack's detector registry and equal to its taxonomy size.
 
 | Pack | Finger­print | Own detectors | External SAST wrapped | Threat model | Exploit-gen | Dynamic | Fuzz-gen | Prove / formal |
@@ -78,8 +77,8 @@ detectors, verified against each pack's detector registry and equal to its taxon
 | **ink**      | ✓ (metadata)  | **24** | `scout` (cargo-scout-audit) | ✓ | ✓ | `ink-drink` (drink!) | `drink-gen` | ✓ Kani (BMC) |
 | **soroban**  | ✓ (spec)      | **24** | `scout` | ✓ | ✓ | `soroban-dynamic` (cargo test/fuzz) | `fuzz-gen` | ✓ Kani (BMC) |
 | **stylus**   | ✓ (ABI)       | **24** | `clippy` | ✓ | ✓ | `stylus-dynamic` (cargo test) | `fuzz-gen` | ✓ Kani (BMC) |
-| **sway**     | ✓ (ABI)       | **24** | **— none** | ✓ | ✓ | `sway-dynamic` (forc test) | **— none** | ~ stub (property `#[test]`) |
-| **ton**      | ✓ (ABI)       | **24** | `misti` | ✓ | ✓ | `ton-dynamic` (@ton/sandbox) | `sandbox-gen` | **— absent** |
+| **sway**     | ✓ (ABI)       | **24** | **none** | ✓ | ✓ | `sway-dynamic` (forc test) | **none** | ~ stub (property `#[test]`) |
+| **ton**      | ✓ (ABI)       | **24** | `misti` | ✓ | ✓ | `ton-dynamic` (@ton/sandbox) | `sandbox-gen` | **absent** |
 | **cardano**  | ✓ (blueprint) | **23** | `aiken check` † | ✓ | ✓ | `cardano-dynamic` (aiken test) | `fuzz-gen` | ~ `cardano-prove` (aiken test scaffold) |
 | **rust_wasm**| ✓ (crates)    | **22** | `clippy` | ✓ | ✓ | `rust-wasm-dynamic` (cargo test) | `fuzz-gen` | ✓ Kani (BMC) |
 

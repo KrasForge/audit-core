@@ -96,7 +96,7 @@ re-grades edge cases. The output is `triaged-findings.json`, the input to
 > **`severity_triage` must run first.** `apply_severity_decisions` matches proposals
 > against the finding records that `severity_triage` writes into `triaged-findings.json`.
 > Run it before them and every proposal is skipped, because the file holds no records yet.
-> The tool says so: `"triaged-findings.json has no finding records — run severity_triage
+> The tool says so: `"triaged-findings.json has no finding records: run severity_triage
 > (7C) before apply_severity_decisions"`. It also *writes* `triaged-findings.json` itself,
 > so running it first leaves a records-less file that the subsequent `severity_triage`
 > merges over. (#1959)

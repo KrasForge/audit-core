@@ -122,7 +122,7 @@ themed, offline HTML report next to `report.json`:
 
 | Flag | Values | Effect |
 |---|---|---|
-| `--html` | — | Also write a self-contained `report.html` |
+| `--html` | none | Also write a self-contained `report.html` |
 | `--view` | `full` \| `exec` \| `submission` \| `all` | Audience-tailored view(s) |
 | `--theme` | path to `theme.json` | Branded output (`clientName` / `auditorName` / `primaryColor` / `accentTextColor` / `logo`) |
 
@@ -172,7 +172,7 @@ The SARIF document is the most outward-facing artifact emitted (CI uploads it
 straight to GitHub), so `findings_to_sarif` runs the whole document through
 `redact_obj` before returning it, mirroring the render layer.
 
-## Redaction — before anything leaves the machine
+## Redaction: before anything leaves the machine
 
 Reports, SARIF, and disclosure packages can carry private RPC URLs, API keys, or
 seed mnemonics pulled from artifacts (embedded PoCs, tool logs, quoted source).

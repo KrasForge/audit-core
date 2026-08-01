@@ -155,7 +155,7 @@ def strip_code(text: str) -> str:
     text = re.sub(r"`[^`]*`", " ", text)
     # Indented code blocks (4-space / tab), which markdown also renders as code.
     text = re.sub(r"(?m)^(?: {4}|\t).*$", " ", text)
-    # Source-comment lines that survive when code is inlined without a fence —
+    # Source-comment lines that survive when code is inlined without a fence:
     # `///` natspec, `//`, and `/* */`. Without this an inlined Solidity PoC is
     # scored as English prose: on one audit finding that was 73 of 127
     # "violations", i.e. 57% of the score was code.
@@ -250,12 +250,16 @@ def lint(text: str) -> dict[str, object]:
     # --- AI tells -----------------------------------------------------------
     # The em dash is the headline one. Upstream tracks it as a slop marker but
     # deliberately leaves the RULE opt-in ("add 'no em dash' yourself if you want
-    # it gone"), so it scored ZERO — and a score-driven sweep is blind to the
+    # it gone"), so it scored ZERO, and a score-driven sweep is blind to the
     # single most recognisable machine-writing signal. It is scored here.
     # An en dash between two numbers or two identifiers is a RANGE, which is
     # correct typography and not an AI tell: "#2044-#2051", "$25k-$100k",
     # "10-20%", "p0-p10". Only count dashes used as punctuation.
-    dash_text = re.sub(r"(?<=[\w$%])\u2013(?=[\w$#<>])", "", raw)
+    # Measured on the code-stripped text, like `arrow` and `middle_dot` below.
+    # Scoring `raw` charged prose for dashes inside a fence, where an ASCII
+    # diagram or a shell comment is the author's, not the rewriter's, to change.
+    # The raw count still reports separately as `em_dash(slop-marker)`.
+    dash_text = re.sub(r"(?<=[\w$%])\u2013(?=[\w$#<>])", "", text)
     violations["em_dash"] = dash_text.count("\u2014") + dash_text.count("\u2013")
     # Arrows are a typographic shorthand, not English. "A -> B" reads as machine
     # notation wherever a word would do: "A to B", "A writes B", "A, then B".
@@ -284,7 +288,7 @@ def lint(text: str) -> dict[str, object]:
         "violations": violations,
         "total": total,
         "total_per100w": round(total * 100.0 / words, 2),
-        "em_dash(slop-marker)": raw.count("—") + raw.count("–"),
+        "em_dash(slop-marker)": raw.count("\u2014") + raw.count("\u2013"),
         "longest_sentence_words": longest_sentence,
         "sample_marketing": list(dict.fromkeys(marketing_hits))[:6],
         "sample_banned": list(dict.fromkeys(banned_hits))[:6],

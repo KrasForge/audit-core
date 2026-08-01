@@ -16,7 +16,7 @@ the `unknown` residue *is* a smaller, sharper manual queue.
 |---|---|---|
 | `logic/absint/engine.py`, `sign.py` | F1 | The abstract-interpretation engine core: a CFG fixpoint with widening over pluggable abstract domains. |
 | `logic/absint/interval.py` | F2 | A sound wrapped-interval domain with checked arithmetic + `prove_no_overflow`. `arithmetic_scan`'s heuristic becomes a proof for the sites it covers. |
-| `logic/absint/invariant_synth.py` | F3 | Synthesizes conservation / ordering / bound / monotonicity invariants from reachable-state samples; `run_invariant_derivation(..., state_samples=…)` folds them in as `derive_invariants` candidates (#3079). |
+| `logic/absint/invariant_synth.py` | F3 | Synthesizes conservation / ordering / bound / monotonicity invariants from reachable-state samples. `run_invariant_derivation(..., state_samples=…)` folds them in as `derive_invariants` candidates (#3079). |
 | `logic/typed_ir.py` | G1 | The typed-IR substrate over SlithIR: effect / linear / refinement layers on one `TypedFunction`. |
 | `phases/p3_automated_triage/conservation_scan.py` | G2 | Linear/affine asset-conservation checking. |
 | `phases/p3_automated_triage/effect_scan.py` | G3 | Reentrancy as a *typing rule* (extcall-before-write), not a pattern. |
@@ -27,9 +27,9 @@ the `unknown` residue *is* a smaller, sharper manual queue.
 | `monitor_compile.py` | I2 | Lowers a pattern to a Forta / Defender / Tenderly config, under graceful degradation. |
 | `invariant_monitor.py` | I3 | Lowers a p2 / F3 / G4 invariant `P` to a per-block monitor firing on `¬P`. |
 | `exploit_monitor.py` | I4 | Lowers a p6 PoC / H2 counterexample sequence to a correlated CEP detection pattern. |
-| `symbolic_poc.py` | J1 | Directed symbolic PoC-input synthesis. Halmos solves `!bug_condition` for the triggering calldata; seeds p6. |
+| `symbolic_poc.py` | J1 | Directed symbolic PoC-input synthesis. Halmos solves `!bug_condition` for the triggering calldata, then seeds p6. |
 | `concolic.py` | J2 | Concolic coverage extension: on a plateau, solves each blocking branch (interval fragment, else halmos/hevm) into a fuzz seed. |
-| `reaudit_seam.py` | D4 | The incremental re-audit seam: diff, then invalidated facts, then invalidated derivations, then finding delta; the sound passes re-derive through it. |
+| `reaudit_seam.py` | D4 | The incremental re-audit seam: diff, then invalidated facts, then invalidated derivations, then finding delta. The sound passes re-derive through it. |
 | `reaudit_equivalence.py` | D5 | The reproducibility gate: the incremental delta equals a from-scratch recompute, set-for-set. |
 
 ## How it wires into the pipeline
@@ -41,12 +41,12 @@ bidirectional:
   (G3), and `refinement_check` (G4) are sound passes whose `proven-safe` verdicts
   shrink the triage/review queue.
 - **F3/G4 feeds p2/p5**: synthesized and refinement-checked invariants fold into
-  `derive_invariants` through its seed seam; `run_invariant_derivation(...,
+  `derive_invariants` through its seed seam. `run_invariant_derivation(...,
   state_samples=…, seeds=…)` ranks them beside the Datalog candidates, each
   citing the pass that produced it, and never as `machineCheckable` (a
   synthesized predicate is over analysis variables, not Solidity). **Planned:**
   the CLI/MCP `derive_invariants` entry points do not pass samples or seeds yet,
-  so an out-of-the-box run still derives from the syntactic path alone; the seam
+  so an out-of-the-box run still derives from the syntactic path alone. The seam
   is reachable from the library API only (#3079).
 - **H2/J1 feeds p6**: a model-check counterexample or a solved symbolic witness becomes
   a runnable PoC scaffold.

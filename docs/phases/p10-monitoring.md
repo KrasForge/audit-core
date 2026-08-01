@@ -10,7 +10,7 @@ patterns to alarm on if they recur. **Phase 10 is a loop, not a terminus.** Ever
 and incident re-enters it, and a value-flow or upgrade-model change re-enters
 [Phase 0](../phases.md).
 
-**Position:** after [p9](p9-remediation.md); **p10 Monitoring** is the end of the pipeline
+**Position:** after [p9](p9-remediation.md). **p10 Monitoring** is the end of the pipeline
 
 ---
 
@@ -43,9 +43,9 @@ audit.
 |---|---|---|
 | [p9](p9-remediation.md) | `remediation.json` | Deployed baseline + coverage source: which findings are fixed, which residual risks to watch |
 | [p2](p2-threat-modeling.md) | `threat-model.json`, `invariants.json` | Trust boundaries + the invariants to turn into live on-chain assertions |
-| [p1](../phases.md) | `actors.json`, `value-flow.json`, `fingerprint.json` | Privileged roles to watch; where value moves; contract surface |
-| [p8](p8-reporting.md) | `report.json` | Findings worth a live-variant monitor; deployment addresses for Sentinel configs |
-| — | deployed addresses + chains | The live targets to point monitors at (ask the user) |
+| [p1](../phases.md) | `actors.json`, `value-flow.json`, `fingerprint.json` | Privileged roles to watch, where value moves, contract surface |
+| [p8](p8-reporting.md) | `report.json` | Findings worth a live-variant monitor, deployment addresses for Sentinel configs |
+| none | deployed addresses + chains | The live targets to point monitors at (ask the user) |
 
 Phase 10 consumes `p9_remediation/remediation.json` as the terminal baseline and pulls
 context from p1, p2 and p8. Deployed addresses and chains are not in any artifact, so
@@ -66,13 +66,13 @@ and derives an auditor-owned `monitoring.json` holding the alert `Monitor` set, 
 skeleton, the continuous re-audit loop and a bug-bounty operating record. Monitors come
 from:
 
-- **privileged actions**, one per privileged/admin/trusted/owner actor in the actor model;
-- **value movements & oracle deviations**, from the value-flow and pricing surface;
+- **privileged actions**, one per privileged/admin/trusted/owner actor in the actor model.
+- **value movements & oracle deviations**, from the value-flow and pricing surface.
 - **invariant violations**, the p2 invariants turned into watched properties (capped so the
-  live plan stays actionable);
+  live plan stays actionable).
 - **finding live-variants**, a monitor per exploitable report finding (`critical` / `high` /
   `medium` only, since lower/informational findings are not "a vector to expect a live variant
-  of"; capped at 10);
+  of", capped at 10).
 - **proxy / bytecode changes**, upgrade and implementation-swap watchers.
 
 **10B: semi-automated scaffolding** (`semi_automated_monitoring.py`, `PHASE = "10B"`).
@@ -82,7 +82,7 @@ Turns each abstract monitor into a real, runnable artefact under
 | Sub-step | Emits |
 |---|---|
 | 10B.1 | **Forta** detector stubs: value-movement / oracle-deviation agents |
-| 10B.2 | **OZ Defender Sentinel**: privileged-action config JSON + autotask; plus an EIP-1967 upgrade Sentinel matching `Upgraded(address)` / `AdminChanged(address,address)` |
+| 10B.2 | **OZ Defender Sentinel**: privileged-action config JSON + autotask, plus an EIP-1967 upgrade Sentinel matching `Upgraded(address)` / `AdminChanged(address,address)` |
 | 10B.3 | **Runtime invariant watchers**: from the p2 invariants, tied back to the p5 harness |
 | 10B.4 | **Tenderly** alert rules: threshold / failed-tx JSON |
 | 10B.5 | **Re-audit CI workflow**: a GitHub Action running the diff-aware re-audit |
@@ -96,12 +96,12 @@ and bounty submission-triage all belong to 10C.
 human-owned fields the earlier tiers leave empty:
 
 - **10C.1 ownership**, `owner` / on-call / runbook links per monitor (a monitor with no
-  owner is not active);
-- **10C.2 incident response**, pause-drill date, escalation tree, war-room channel;
+  owner is not active).
+- **10C.2 incident response**, pause-drill date, escalation tree, war-room channel.
 - **10C.3 bug bounty**, scope + payout tiers, with the disclosed `report.json` findings
   seeded as a `known-reported` out-of-scope dedup baseline (defaults: `critical` `$100k+`,
-  `high` `$25k–$100k`; SLA `acknowledge 24h` / `validate 72h` / `payout 30d`);
-- **10C.4 threshold calibration**, replace generic `> X%` placeholders with real values;
+  `high` `$25k–$100k`, SLA `acknowledge 24h` / `validate 72h` / `payout 30d`).
+- **10C.4 threshold calibration**, replace generic `> X%` placeholders with real values.
 - plus the re-audit sign-off that flips `status` to `monitoring-active`.
 
 Running orthogonally, `reaudit_delta` buckets findings against a `--baseline` as
@@ -120,8 +120,8 @@ reverse-dependency closure, writing `reaudit-delta.json`.
 |---|---|---|
 | `monitoring_setup` | 10A | Derive the operated monitor set (coverage, owners, on-call, thresholds) from `remediation.json` into `monitoring.json` |
 | `monitor_scaffold` | 10B | Emit runnable Forta / OZ Defender / Tenderly / CI scaffolds + the IR runbook under `scaffolds/` |
-| `monitor_finalize` | 10C | Populate ownership, IR, bounty, thresholds; IR-readiness sign-off, then finalizes `monitoring.json` |
-| `reaudit_delta` | — | Diff-aware re-audit: bucket findings vs a baseline; classify each change as no-op, targeted diff-audit, or full re-scope, writing `reaudit-delta.json` |
+| `monitor_finalize` | 10C | Populate ownership, IR, bounty, thresholds. IR-readiness sign-off, then finalizes `monitoring.json` |
+| `reaudit_delta` | none | Diff-aware re-audit: bucket findings vs a baseline. Classify each change as no-op, targeted diff-audit, or full re-scope, writing `reaudit-delta.json` |
 
 The CLI mirrors these one-to-one: `monitoring-setup`/`ms`, `monitor-scaffold`/`mscaf`,
 `monitor-finalize`/`mfin` and `reaudit-delta`/`rd`. `monitor-derive`/`md-mon` exposes the
@@ -145,7 +145,7 @@ The emitted scaffolds:
 | Scaffold | Tier | Target |
 |---|---|---|
 | Forta detector stubs | 10B.1 | value-movement / oracle-deviation agents |
-| OZ Defender Sentinel | 10B.2 | privileged-action config + autotask; EIP-1967 upgrade Sentinel |
+| OZ Defender Sentinel | 10B.2 | privileged-action config + autotask, EIP-1967 upgrade Sentinel |
 | Runtime invariant watchers | 10B.3 | p2 invariants to live assertions (ties to p5 harness) |
 | Tenderly alert rules | 10B.4 | threshold / failed-tx JSON |
 | Re-audit CI workflow | 10B.5 | GitHub Action running the diff-aware re-audit |
@@ -161,7 +161,7 @@ design happens off the main thread. See [subagents › p10](../subagents.md).
 |---|---|
 | ★ `monitoring-engineer` (lead) | Design the monitor set, fan out, consolidate into `monitoring.json` |
 | `ir-runbook-engineer` | IR runbook: pause drill, escalation tree, war-room procedure, pre-simulated on-chain responses |
-| `reaudit-trigger-analyst` | Continuous diff-detection against the audited baseline; classify each on-chain change into a re-scope decision |
+| `reaudit-trigger-analyst` | Continuous diff-detection against the audited baseline. Classify each on-chain change into a re-scope decision |
 
 The lead derives the monitors and owns the final artifact. `ir-runbook-engineer` builds the
 response side, and `reaudit-trigger-analyst` arms the loop.
@@ -198,13 +198,13 @@ only when you need monitor-level detail.
 ## What good looks like
 
 - Every monitor has a named owner and an on-call path, since a monitor with no owner is
-  not one;
-- the p2 invariants are live on-chain assertions, not generic "large transfer" alerts;
-- the IR runbook is **exercised**: a rehearsed pause drill with a measured time-to-pause, a
-  concrete escalation tree, and pre-simulated pause/rescue/hotfix/freeze responses;
-- the governance/timelock queue is watched, not just executed upgrades, so a malicious
-  proposal is caught while still queued;
-- re-audit triggers are armed against the audited baseline, each on-chain change routed to
+  not one.
+- The p2 invariants are live on-chain assertions, not generic "large transfer" alerts.
+- The IR runbook is **exercised**: a rehearsed pause drill with a measured time-to-pause, a
+  concrete escalation tree, and pre-simulated pause/rescue/hotfix/freeze responses.
+- The governance/timelock queue is watched, not just executed upgrades, so a malicious
+  proposal is caught while still queued.
+- Re-audit triggers are armed against the audited baseline, each on-chain change routed to
   no-op / targeted diff-audit / full re-scope.
 
 ---
@@ -218,12 +218,12 @@ only when you need monitor-level detail.
 - **Monitors are placeholders until addresses are known.** Without the deployed addresses the
   Sentinel configs carry a `0xYOUR_CONTRACT` placeholder. Solicit the real addresses/chains
   before calling the monitor set active.
-- **Payout tiers scale with TVL.** The `$100k+` / `$25k–$100k` defaults are a starting rubric;
-  the real numbers track the live deployment's value-at-risk, and the platform is the
+- **Payout tiers scale with TVL.** The `$100k+` / `$25k–$100k` defaults are a starting rubric.
+  The real numbers track the live deployment's value-at-risk, and the platform is the
   operator's to name (asserting one invents a program the protocol may not run).
 - **A monitor with no owner is not a monitor.** Assign one in 10C before flipping `status` to
   `monitoring-active`.
-- **Phase 10 is a loop, not a terminus.** Every upgrade and incident re-enters it; a
+- **Phase 10 is a loop, not a terminus.** Every upgrade and incident re-enters it. A
   value-flow or upgrade-model change re-enters [Phase 0](../phases.md). `reaudit_delta` exists
   to make that routing explicit.
 

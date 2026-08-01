@@ -180,6 +180,21 @@ class TestAiTellsAreScored:
     def test_en_dash_as_punctuation_still_counts(self):
         assert ste.lint("The guard – an aside – holds.\n")["violations"]["em_dash"] == 2
 
+    def test_em_dash_inside_code_is_not_scored_but_is_still_reported(self):
+        """Scored on the code-stripped text, like `arrow` and `middle_dot`.
+
+        Scoring the raw text charged prose for a dash inside a fence, where an
+        ASCII diagram or a shell comment is the author's to change, not the
+        rewriter's. The raw count still reports as the slop marker, so a sweep
+        can find those dashes without the score demanding they be edited.
+        """
+        text = "The guard holds.\n\n```bash\n# BEFORE — it crashes\nrun\n```\n"
+        result = ste.lint(text)
+        assert result["violations"]["em_dash"] == 0
+        assert result["em_dash(slop-marker)"] == 1
+        # Prose outside the fence is still scored.
+        assert ste.lint("A — B\n" + text)["violations"]["em_dash"] == 1
+
     def test_arrows_are_scored(self):
         """`->` is a typographic shorthand, not English.
 

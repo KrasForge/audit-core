@@ -88,7 +88,7 @@ Startup selectors (also settable per session, see below):
 
 | Startup | Env var | Effect |
 |---|---|---|
-| `--output-dir DIR` | — | Root for artifact resources (`audit://…`) |
+| `--output-dir DIR` | none | Root for artifact resources (`audit://…`) |
 | `--phase p3` | `AUDIT_CORE_MCP_PHASES=p3` | Pre-gate the visible tool set to a phase |
 | `--terse` | `AUDIT_CORE_MCP_TERSE=1` | Start in terse-return mode |
 

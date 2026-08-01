@@ -2,7 +2,7 @@
 
 The exhaustive catalog of the 40 subagents in `.claude/agents/` and the 18 slash
 commands in `.claude/commands/`. This is the companion reference to the
-per-phase overview in [Claude Code](claude-code.md#subagents-40--a-specialist-team-per-phase).
+per-phase overview in [Claude Code](claude-code.md#subagents-40-a-specialist-team-per-phase).
 Read that first for the shape, then use this file for the full roster, the roles
 and the tool scoping. For what each phase *does*, see [phases](phases.md). For
 the tools the agents call, see the [tool surface](tool-surface.md).
@@ -207,11 +207,11 @@ the per-phase playbooks.
 | Command | Phase | What it delegates to |
 |---|---|---|
 | `/pack-audit <ecosystem> <repo>` | non-EVM | Pack `<pack>-*` CLI, then `pack_bridge`, then reused p7 to p10 (`severity-analyst`, `report-writer`); see [ecosystem-packs.md](ecosystem-packs.md) |
-| `/doctor` | — | `tools_report` (installed-tool ✓/✗ table by phase) |
+| `/doctor` | none | `tools_report` (installed-tool ✓/✗ table by phase) |
 | `/fork-delta <repo>` | p1 | `fork_delta` (fork-base detection + modified-code ranking) |
-| `/review-diff <repo> <base> [head]` | — | `review_diff` (curated detectors over a diff's changed Solidity + reverse-import closure, hunk-anchored) |
-| `/sarif <repo>` | — | `export_sarif` (findings to SARIF 2.1.0) |
-| `/validate <repo>` | — | `validate` (artifact schemas + cross-phase integrity) |
+| `/review-diff <repo> <base> [head]` | none | `review_diff` (curated detectors over a diff's changed Solidity + reverse-import closure, hunk-anchored) |
+| `/sarif <repo>` | none | `export_sarif` (findings to SARIF 2.1.0) |
+| `/validate <repo>` | none | `validate` (artifact schemas + cross-phase integrity) |
 
 ---
 

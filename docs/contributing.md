@@ -39,12 +39,12 @@ The load-bearing invariant of the whole framework is that **a tool never aborts 
 2. **Every consumer coerces and guards its input.** Nothing crashes on `None`, a non-`dict`, a non-iterable, or otherwise malformed upstream JSON. Fold and merge helpers coerce before they index, and internal helpers are private, `_`-prefixed, such as `_infer_direction`, `_function_spans` and `_match_brace`. The `fold_into_static_analysis` pattern is the canonical example: a detector's findings must fold in whether or not `static-analysis.json` already exists:
 
 ```python
-# BEFORE — crashes on a first run (existing is None) or a malformed artefact
+# BEFORE: crashes on a first run (existing is None) or a malformed artefact
 def fold_into_static_analysis(existing, findings):
     existing["runs"].append(asdict(build_run(findings)))   # TypeError / KeyError
     return existing
 
-# AFTER — coerce, then guard every access
+# AFTER: coerce, then guard every access
 def fold_into_static_analysis(existing: dict | None, findings) -> dict:
     data = dict(existing) if existing else StaticAnalysis().to_dict()
     runs = list(data.get("runs") or [])          # None / missing → []

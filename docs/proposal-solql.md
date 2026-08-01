@@ -76,7 +76,7 @@ SARIF output.
       │
       ▼
  ┌─────────────────────┐   REUSE (free): Slither/solc already give a real
- │ Front-end / extractor│   semantic IR — AST, SSA (SlithIR), CFG, call graph,
+ │ Front-end / extractor│   semantic IR: AST, SSA (SlithIR), CFG, call graph,
  │  (Slither / SlithIR) │   data-dependency. The part CodeQL builds per language.
  └─────────┬───────────┘
            ▼
@@ -92,7 +92,7 @@ SARIF output.
            ▼
  ┌─────────────────────┐   BUILD: a curated library of Solidity predicates
  │ Query standard library│  (external_call, storage_write, reachable, calls, …)
- │  + dataflow framework │   and — the moat — a reusable interprocedural
+ │  + dataflow framework │   and the moat: a reusable interprocedural
  └─────────┬───────────┘   taint/dataflow framework (sources/sinks/sanitizers/steps).
            ▼
  ┌─────────────────────┐   HAVE: provenance (#1989), SARIF export, MCP/CLI packaging,

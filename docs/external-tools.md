@@ -272,12 +272,12 @@ phases stay fully offline-first and never depend on them.
 | `audit-core` | (this repo) | `PYTHONPATH=src`, `AUDIT_CORE_MCP_TERSE=1` | The pipeline itself (205 tools) |
 | `etherscan` | `mcp-etherscan-server` | `ETHERSCAN_API_KEY` | Verified source, ABI, deployment tx, compiler settings |
 | `github` | `@modelcontextprotocol/server-github` | `GITHUB_TOKEN` mapped to `GITHUB_PERSONAL_ACCESS_TOKEN` | PR diffs, commit history, CI status, file contents |
-| `evm` | `@mcpdotdirect/evm-mcp-server` | — (RPC URL) | Direct EVM RPC: `eth_getCode`, storage reads, traces |
+| `evm` | `@mcpdotdirect/evm-mcp-server` | none (RPC URL) | Direct EVM RPC: `eth_getCode`, storage reads, traces |
 | `blockscout` | hosted HTTP (`mcp.blockscout.com/mcp`) | OAuth authorize in client | Explorer verification, bytecode-DB similarity, L2/alt-L1 coverage |
-| `selectors` | `sourcify-4byte-mcp` | — | 4-byte / selector + event-topic decode |
-| `fetch` | `mcp-server-fetch` (uvx) | — | Web-page fetch: audit reports, whitepapers, docs |
-| `context7` | `@upstash/context7-mcp` | — | Up-to-date library/framework/SDK docs (OZ, Solmate, LayerZero, …) |
-| `duckduckgo` | `duckduckgo-mcp-server` | — | Web search: exploit history, CVE lookup, protocol intel |
+| `selectors` | `sourcify-4byte-mcp` | none | 4-byte / selector + event-topic decode |
+| `fetch` | `mcp-server-fetch` (uvx) | none | Web-page fetch: audit reports, whitepapers, docs |
+| `context7` | `@upstash/context7-mcp` | none | Up-to-date library/framework/SDK docs (OZ, Solmate, LayerZero, …) |
+| `duckduckgo` | `duckduckgo-mcp-server` | none | Web search: exploit history, CVE lookup, protocol intel |
 
 Servers without an env var connect keyless; those with one simply do not connect
 until the key is in the environment. `blockscout` is a remote HTTP server and

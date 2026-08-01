@@ -35,10 +35,10 @@ the cited `file:line` and reads it.
 
 | From | Artifact | Used for |
 |---|---|---|
-| [p1](../phases.md) | `fingerprint.json`, `actors.json`, `value-flow.json`, `attack-surface.json` | Route scanners by protocol category / ERCs; know which loci move value |
+| [p1](../phases.md) | `fingerprint.json`, `actors.json`, `value-flow.json`, `attack-surface.json` | Route scanners by protocol category / ERCs. Know which loci move value |
 | [p1](../phases.md) | `skeleton.md` | Orient on the control surface before opening a cited body |
 | [p2](p2-threat-modeling.md) | `threat-model.json`, `invariants.json` | Cross-reference a hit against catalogued invariants + risk clusters to rank it |
-| — | the in-scope source | The scanners' actual input (gathered once, fed to every pass) |
+| none | the in-scope source | The scanners' actual input (gathered once, fed to every pass) |
 
 Phase 3 consumes `p1_fingerprinting/*.json` and `p2_threat_modeling/*.json`. A hit that
 breaks a catalogued invariant, or lands in a high-risk cluster, outranks an isolated lint.
@@ -72,9 +72,9 @@ triage can filter lock-aware false positives) and a `degraded` flag when an anal
 **TP/FP triage** (`triage_workflow`, or its CLI stages `cross-referencing`, then
 `fp-classification`, then `triage-output`):
 
-1. **Dedup & cluster** by `file :: function :: classification`; collapse one root issue
+1. **Dedup & cluster** by `file :: function :: classification`. Collapse one root issue
    reported by N tools into one lead.
-2. **Classify** each finding against the *actual code*. Open the `file:line`; do not trust
+2. **Classify** each finding against the *actual code*. Open the `file:line`. Do not trust
    the label.
 3. **Cross-reference the threat model.** Note which invariant each real finding threatens.
 4. **Filter known noise:** gas/style/informational hits and category-benign patterns.
@@ -102,7 +102,7 @@ schemas are in the [MCP reference › p3](../mcp-reference.md), and the CLI name
 | `viz_arch_extraction` | Visualization & architecture extraction, writes `visualizations.json` |
 | `scan_all` | Run every curated source-level `*_scan` pass in one shot |
 | `reentrancy` | Dedicated reentrancy pass (classic / read-only / cross-function) |
-| `triage_workflow` | Full triage: dedup, cross-ref, FP-classify; writes `triage.json` (+ `triage-summary.md`) |
+| `triage_workflow` | Full triage: dedup, cross-ref, FP-classify. Writes `triage.json` (+ `triage-summary.md`) |
 | `cross_referencing` | Cross-reference findings against the threat model, writes enriched `triage.json` |
 | `fp_classification` | False-positive classification, writes enriched `triage.json` |
 | `triage_output` | Final risk-ordered manual-review queue, writes `triage.json` |
@@ -191,12 +191,12 @@ that resource only when you need finding-level detail.
 
 A deduped, FP-classified, risk-ordered manual-review queue where:
 
-- every survivor cites a real `file:line` verified against the actual code, and one root
-  issue reported by several tools is collapsed to a single lead;
-- each real finding names the invariant / risk cluster it threatens;
-- category-benign noise (a reentrancy flag under an existing lock, gas/style/informational
-  lint) is dismissed with a stated reason, not dropped;
-- survivors are ranked by breaks-invariant, then severity, then exploitability, then confidence.
+- Every survivor cites a real `file:line` verified against the actual code, and one root
+  issue reported by several tools is collapsed to a single lead.
+- Each real finding names the invariant / risk cluster it threatens.
+- Category-benign noise (a reentrancy flag under an existing lock, gas/style/informational
+  lint) is dismissed with a stated reason, not dropped.
+- Survivors are ranked by breaks-invariant, then severity, then exploitability, then confidence.
 
 ---
 
@@ -204,19 +204,19 @@ A deduped, FP-classified, risk-ordered manual-review queue where:
 
 - **A skipped analyzer is normal, not a failure.** Every wrapped tool no-ops with a
   `skippedReason` when its binary is absent (run [`/doctor`](../phases.md) first to set
-  expectations); the artifact carries a `degraded` flag. Surface the skip and keep going.
+  expectations). The artifact carries a `degraded` flag. Surface the skip and keep going.
 - **Empty ≠ clean.** A scanner returning no findings can mean it did not run (missing binary)
   or did not apply, not that the code is safe. Check `degraded` / `skippedReason` before
   reading "0 findings" as an all-clear.
 - **Do not trust the detector label.** Justify every TP/FP classification against the opened
-  `file:line`; the label is a lead, not a verdict.
+  `file:line`. The label is a lead, not a verdict.
 - **Filter category-benign noise.** The classic case is a "reentrancy" hit on a function
   already inside a lock. `reentrancyLockScope` exists precisely to filter these.
-- **`scan_all` ≠ the whole scanner surface.** It runs 60 of the 67; seven passes
+- **`scan_all` ≠ the whole scanner surface.** It runs 60 of the 67. Seven passes
   (`vyper_scan`, `code_hygiene_scan`, `process_defect_scan`, `pause_coverage_scan`,
   `spec_conformance_scan`, `taint_scan`, `interval_scan`, `conservation_scan`,
   `effect_scan`) are held out to keep the
-  aggregate zero-FP; run them as opt-in standalone passes when you actually want
+  aggregate zero-FP. Run them as opt-in standalone passes when you actually want
   hygiene/advisory signal, or, for `interval_scan`, a soundness proof over
   arithmetic sites rather than a heuristic.
 - **Opt into a `p3-scan:*` sub-group only for a targeted re-run.** For a full pass, `scan_all`
@@ -230,5 +230,6 @@ A deduped, FP-classified, risk-ordered manual-review queue where:
 - [Detectors](../detectors.md), what every `*_scan` producer finds, by bug family.
 - [MCP reference › p3](../mcp-reference.md), [CLI reference › p3](../cli-reference.md), full tool/subcommand surface.
 - [Artifacts › p3](../artifacts.md), `StaticAnalysis` / `Triage` / `KnownExploitReport` schemas.
-- [Subagents › p3](../subagents.md), the `triage-analyst` / `threat-xref-prioritizer` team; [external tools](../external-tools.md), wrapped analyzers + graceful degradation.
+- [Subagents › p3](../subagents.md), the `triage-analyst` / `threat-xref-prioritizer` team.
+- [External tools](../external-tools.md), wrapped analyzers + graceful degradation.
 - Neighbours: [Phase 2 - Threat modeling](p2-threat-modeling.md), [Phase 4 - Manual review](p4-manual-review.md).

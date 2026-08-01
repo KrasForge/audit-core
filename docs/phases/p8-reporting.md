@@ -116,7 +116,7 @@ Both render paths (Markdown, HTML) and the SARIF export route through the
 URLs with embedded keys, webhooks, `key=value` secrets, bearer/JWT/cloud tokens, 64-hex
 private keys, and BIP-39 mnemonics as `[REDACTED]`, while leaving EVM addresses and
 selectors intact. It is the *machine* backstop; the `disclosure-redaction-reviewer` still
-hand-scans PoCs/logs. See [reporting › redaction](../reporting.md#redaction--before-anything-leaves-the-machine).
+hand-scans PoCs/logs. See [reporting › redaction](../reporting.md#redaction-before-anything-leaves-the-machine).
 
 ## Tools
 

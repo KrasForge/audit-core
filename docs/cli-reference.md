@@ -110,7 +110,7 @@ architecture, lineage) plus the signature-level `skeleton`. See
 | Command | Aliases | What it does |
 |---|---|---|
 | `environment-setup` | `env` | Build, test, coverage bootstrap, writes `environment.json` (`--skip-tests`, `--skip-coverage`) |
-| `skeleton` | — | Signature-level source skeleton, function bodies elided, writes `skeleton.md` (+ `.json`). Read this before the source |
+| `skeleton` | none | Signature-level source skeleton, function bodies elided, writes `skeleton.md` (+ `.json`). Read this before the source |
 | `surface-scan` | `ss` | Line counts, ERCs, protocol category, writes `fingerprint.json` |
 | `control-plane-scan` | `cp` | Actors, access control, writes `actors.json` |
 | `value-flow-scan` | `vf` | Value custody, fees, MEV surface, writes `value-flow.json` |
@@ -192,14 +192,14 @@ wrappers + triage orchestration. See [phases › p3](phases.md).
 | `custom-pattern-matching` | `cpm` | semgrep + custom-slither pattern matching, writes `static-analysis.json` (`--semgrep-rules-dir`, `--slither-detectors`) |
 | `bytecode-evm-analysis` | `bea` | Bytecode / EVM analysis (heimdall/mythril/panoramix), writes `static-analysis.json` |
 | `mythril-analysis` | `myth-analysis` | Mythril symbolic execution, writes `static-analysis.json` (own pass; `--max-targets`, `--timeout-per-target`) |
-| `reentrancy` | — | Dedicated reentrancy pass (classic / read-only / cross-function), writes `static-analysis.json` |
-| `scan-all` | — | Run every curated source-level `*-scan` pass in one shot, writes `static-analysis.json` |
+| `reentrancy` | none | Dedicated reentrancy pass (classic / read-only / cross-function), writes `static-analysis.json` |
+| `scan-all` | none | Run every curated source-level `*-scan` pass in one shot, writes `static-analysis.json` |
 | `viz-arch-extraction` | `vae` | Visualization & architecture extraction, writes `visualizations.json` |
 | `coverage-analysis` | `cov` | Test-coverage gaps over the in-scope surface, writes `coverage-analysis.json` |
 | `triage-workflow` | `tw` | Dedup, cluster, FP-classify, writes `triage.json` |
-| `correlate` | — | Declarative triage promotion: findings ⋈ threat model (promote/needs-review/blocked with provenance), writes `correlation.json` |
+| `correlate` | none | Declarative triage promotion: findings ⋈ threat model (promote/needs-review/blocked with provenance), writes `correlation.json` |
 | `known-exploits` | `kem` | Match artifacts against known historical DeFi exploits (Euler, Curve, Nomad, Wormhole, …), writes `known-exploit-matches.json` |
-| `taint-scan` | — | Inter-procedural taint (source to sink) over Slither data-dependency IR, writes `taint.json` |
+| `taint-scan` | none | Inter-procedural taint (source to sink) over Slither data-dependency IR, writes `taint.json` |
 | `cross-referencing` | `xref` | Cross-reference findings vs threat model / custom rules, writes an enriched `triage.json` |
 | `fp-classification` | `fpc` | False-positive classification, writes an enriched `triage.json` |
 | `triage-output` | `tout` | Finalize, writes `triage.json` + summary |
@@ -245,18 +245,18 @@ counterexamples. See [phases › p5](phases.md).
 | `test-prep` | `tp` | Automated test prep (forge/hardhat/ape detection), writes `test-prep.json` |
 | `test-workspace` | `twk` | Semi-automated testing: echidna/medusa fuzz scaffolds, writes `test-workspace.json` |
 | `test-results` | `tr` | Ingest dynamic-analysis results, writes `test-results.json` (`--scan-dir` repeatable). Also runs the generated suite under Foundry's built-in invariant fuzzer (`forge test`) as the baseline property-fuzzing campaign when the target is a Foundry project; `--skip-tools` collects only pre-existing result files |
-| `derive-invariants` | — | Derive ranked candidate invariants + harness skeletons from the taxonomy rules, writes `invariant-derivation.json` |
+| `derive-invariants` | none | Derive ranked candidate invariants + harness skeletons from the taxonomy rules, writes `invariant-derivation.json` |
 | `invariant-discharge` | `idis` | Statically discharge the derived invariants with z3, writes `invariant-discharge.json` |
-| `gen-invariants` | — | Generate a runnable Foundry invariant suite (`--run` to execute + ingest violations) |
-| `halmos-check` | — | Generate + run Halmos symbolic property tests |
-| `smtcheck` | — | Run solc's built-in SMTChecker (CHC/BMC) (`--engine`, `--timeout`) |
-| `certora-prep` | — | Scaffold + run Certora CVL prover verification |
-| `scribble-arm` | — | Derive Scribble annotations + run `scribble --arm` |
-| `formal-verify` | — | Run the available EVM formal tools and merge one verdict (`--tools`, `--engine`) |
+| `gen-invariants` | none | Generate a runnable Foundry invariant suite (`--run` to execute + ingest violations) |
+| `halmos-check` | none | Generate + run Halmos symbolic property tests |
+| `smtcheck` | none | Run solc's built-in SMTChecker (CHC/BMC) (`--engine`, `--timeout`) |
+| `certora-prep` | none | Scaffold + run Certora CVL prover verification |
+| `scribble-arm` | none | Derive Scribble annotations + run `scribble --arm` |
+| `formal-verify` | none | Run the available EVM formal tools and merge one verdict (`--tools`, `--engine`) |
 | `mutation-test` | `mt` | Mutation testing (test-suite adequacy), writes `mutation-results.json` (`--max-per-file`) |
 | `gas-dos-test` | `gdt` | Dynamic gas & DoS testing, writes `gas-dos.json` (`--block-gas-limit`, `--gas-regression-tolerance`) |
 | `fork-test` | `ft` | Mainnet-fork test harness + scenarios, writes `fork-testing.json` (`--rpc-url`, `--fork-block`) |
-| `incentive-sim` | — | Incentive / agent-strategy simulation, writes `incentive-simulation.json` (`--params`) |
+| `incentive-sim` | none | Incentive / agent-strategy simulation, writes `incentive-simulation.json` (`--params`) |
 | `two-instance-harness` | `2ih` | Scaffold a two-instance adversarial cross-chain harness (2 instances + a controllable relayer), writes `two-instance-harness.json` |
 | `differential-harness` | `diffh` | Weird-token **differential** harness: the same sequence against a compliant and a non-compliant ERC20, and a divergence is the finding (`--run` to execute), writes `differential-harness.json` |
 | `metamorphic` | `meta` | Metamorphic relations (split-equivalence). **Opt-in** via `--enable`: off until its false-positive rate is measured across the corpus, writes `metamorphic.json` |
@@ -362,20 +362,20 @@ run hygiene. These are where a run usually starts and ends.
 
 | Command | Aliases | What it does |
 |---|---|---|
-| `init` | — | Scaffold a blank `audit-output/` tree of JSON templates (`--force`) |
+| `init` | none | Scaffold a blank `audit-output/` tree of JSON templates (`--force`) |
 | `init-address` | `ia` | Bootstrap a working directory from an on-chain contract address (`--address`, `--chain-id`, `--platform`, `--engagement-type`) |
 | `run` | `all` | Run the automated pipeline (phases 0 to 3) end to end (`--from`/`--to`/`--only`, `--skip-tools`, `--keep-going`). MCP: `run_pipeline` |
-| `doctor` | — | Cross-artefact consistency linter: contract, id-join, dead-output, degraded-vs-clean checks across a run (exits non-zero on 🔴). Distinct from `tools` |
-| `tools` | — | Report which optional external tools are installed on `PATH`, grouped by phase (`--json`). MCP: `tools_report` (this is what `/doctor` drives) |
+| `doctor` | none | Cross-artefact consistency linter: contract, id-join, dead-output, degraded-vs-clean checks across a run (exits non-zero on 🔴). Distinct from `tools` |
+| `tools` | none | Report which optional external tools are installed on `PATH`, grouped by phase (`--json`). MCP: `tools_report` (this is what `/doctor` drives) |
 | `validate` | `check` | Validate `audit-output` artefacts for schema / cross-phase drift. Run between phase groups |
 | `config` | `cfg` | Show the resolved `.audit-core.toml` config as JSON. MCP: `load_config` |
-| `manifest` | — | (Re)generate the reproducible `run-manifest.json` (`--repo` for commit/branch/submodule capture, `--json`) |
+| `manifest` | none | (Re)generate the reproducible `run-manifest.json` (`--repo` for commit/branch/submodule capture, `--json`) |
 | `fork-delta` | `fd` | "The bug lives in the diff": detect the canonical upstream, diff, rank changed hunks, writes `p1_fingerprinting/fork-delta.json`. MCP: `fork_delta` |
-| `review-diff` | — | PR-native diff review over changed Solidity + reverse-import closure, hunk-anchored findings (`<base>` required, `<head>` optional; `--no-dependents`, `--severity-min`, `--comments`, `--json`). MCP: `review_diff` |
+| `review-diff` | none | PR-native diff review over changed Solidity + reverse-import closure, hunk-anchored findings (`<base>` required, `<head>` optional; `--no-dependents`, `--severity-min`, `--comments`, `--json`). MCP: `review_diff` |
 | `reaudit-delta` | `rd` | Diff-aware re-audit: bucket findings vs a baseline as new/changed/still-open/newly-fixed, writes `reaudit-delta.json` (`--baseline` required, `--since`/`--until`). MCP: `reaudit_delta` |
-| `sarif` | — | Export findings as SARIF 2.1.0, writes `<output>/findings.sarif` (`--baseline` for new-only). MCP: `export_sarif` |
+| `sarif` | none | Export findings as SARIF 2.1.0, writes `<output>/findings.sarif` (`--baseline` for new-only). MCP: `export_sarif` |
 | `pack-bridge` | `pb` | Fold a non-EVM pack's `findings.json` into `validated-findings.json` for p7 (`<pack>` + `--program`). MCP: `pack_bridge` |
-| `detector-benchmark` | — | Precision / recall of every source-level detector over the labeled corpus, writes `detector-benchmark.json` (meta/QA; takes only `--output-dir`) |
+| `detector-benchmark` | none | Precision / recall of every source-level detector over the labeled corpus, writes `detector-benchmark.json` (meta/QA; takes only `--output-dir`) |
 
 ---
 
