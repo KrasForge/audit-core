@@ -113,8 +113,8 @@ Cross-phase utilities that survive every `set_phase`.
 | `list_tool_groups` | List the tool groups (audit phases + p3 scanner sub-groups) and which are active |
 | `load_config` | Load the `.audit-core.toml` project config for a repo |
 | `pack_bridge` | Normalise a non-EVM pack's `findings.json` into `validated-findings.json` |
-| `phase_status` | What each phase still has open for the phase-order gate — expected vs accounted (ran / skipped / degraded / waived) and the tools still open |
-| `phase_waive` | Record a tool as not applicable to this target, with a reason, so its phase can close — `tool="*"` waives everything still open in the phase |
+| `phase_status` | What each phase still has open for the phase-order gate: expected vs accounted (ran / skipped / degraded / waived) and the tools still open |
+| `phase_waive` | Record a tool as not applicable to this target, with a reason, so its phase can close. `tool="*"` waives everything still open in the phase |
 | `review_diff` | PR-native diff review: run the curated detectors over a diff and hunk-anchor findings to changed lines |
 | `run_pipeline` | Run the automated pipeline (phases 0 to 3) end to end and return a summary |
 | `set_phase` | Narrow the visible MCP tools to an audit phase (or restore the full set) |

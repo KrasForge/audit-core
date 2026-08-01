@@ -712,7 +712,7 @@ vulnerabilities).
   `audit-core taint-scan <repo>`, `audit-core interval-scan <repo>`,
   `audit-core conservation-scan <repo>`, `audit-core effect-scan <repo>`
   (or the matching MCP tools). Note `taint-scan` needs sources/sinks to decide
-  anything — an empty result from it is UNDECIDED, not clean.
+  anything. An empty result from it is UNDECIDED, not clean.
 - **Phase gating (keep the surface small):** `set_phase("p3")` narrows the visible
   MCP surface to the p3 triage tools and collapses the 69 individual scanners into
   opt-in sub-groups **`p3-scan:{core, erc, aa, crypto}`** for targeted re-runs;

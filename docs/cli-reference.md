@@ -396,7 +396,7 @@ Each takes `<repo>` and `--output-dir` (no other flags). See
 The grouping below is by theme, which is not the same partition as the MCP
 `p3-scan:*` phase gates. Several detectors sit in a different sub-group from the
 theme they read under. For gating membership use the generated per-group lists in
-the [MCP reference](mcp-reference.md#the-p3-scan-scanner-sub-groups-67), which are
+the [MCP reference](mcp-reference.md#the-p3-scan-scanner-sub-groups-69), which are
 reconciled against the live registry; never infer a sub-group from this section.
 
 **Access, arithmetic & validation:**
