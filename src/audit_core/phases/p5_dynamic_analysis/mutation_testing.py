@@ -476,7 +476,7 @@ def run_mutation_testing(
         )
         if partial:
             notes += (
-                f" — PARTIAL: only {scored} of {total} planned mutant(s) carry a "
+                f". PARTIAL: only {scored} of {total} planned mutant(s) carry a "
                 f"verdict; the {total - scored} unverdicted one(s) count as "
                 f"not-killed, so the score is a lower bound on adequacy"
             )
@@ -492,7 +492,7 @@ def run_mutation_testing(
             notes += (
                 f" `{' '.join(cmd)}` exited {engine_rc}"
                 + (f": {engine_error}" if engine_error else "")
-                + " — audit-core does not pass the engine a target or output "
+                + ". audit-core does not pass the engine a target or output "
                 "path; run it yourself and drop the verdicts in."
             )
     else:
@@ -557,7 +557,7 @@ def summarize_for_test_results(result: dict | None) -> dict | None:
         # artefact keeps; this stays a short verdict rather than duplicating it.
         "notRunReason": (
             "" if status == "run" else
-            f"{total} mutant(s) enumerated, none executed — mutation adequacy is "
+            f"{total} mutant(s) enumerated, none executed: mutation adequacy is "
             f"unmeasured, not zero; see notes for the engine's own error"
         ),
         "mutationScore": result.get("mutationScore"),

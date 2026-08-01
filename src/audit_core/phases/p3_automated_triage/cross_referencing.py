@@ -111,7 +111,7 @@ def run_slither_printers(
     result_data: dict = {"unguarded_writes": [], "high_complexity": []}
 
     if not which("slither"):
-        _log("slither not found — skipping printer enrichment")
+        _log("slither not found, skipping printer enrichment")
         return result_data
 
     import json as _json
@@ -235,7 +235,7 @@ def scan_soroban_unguarded_writes(
     result_data: dict = {"unguarded_writes": [], "high_complexity": []}
     rs_files = _in_scope_rs_files(repo, scope)
     if not rs_files:
-        _log("no in-scope .rs files — skipping Soroban enrichment")
+        _log("no in-scope .rs files, skipping Soroban enrichment")
         return result_data
 
     for rel in rs_files:
@@ -773,7 +773,7 @@ class CrossRefResult:
         if self.is_critical:
             parts.append("affects critical function on review queue")
         if self.in_zero_coverage:
-            parts.append("in zero-coverage area — can't dismiss")
+            parts.append("in zero-coverage area, can't dismiss")
         if self.custom_rule_reason:
             parts.append(f"custom rule: {self.custom_rule_reason}")
         if self.hypothesis_match:
@@ -1059,8 +1059,8 @@ def run_cross_referencing(
         high_signal_reason = ""
         if s.detector in _HIGH_SIGNAL_DETECTORS:
             high_signal_reason = (
-                f"high-signal detector '{s.detector}' — "
-                "near-zero FP rate in DeFi; warrants manual review"
+                f"high-signal detector '{s.detector}': "
+                "near-zero FP rate in DeFi. Warrants manual review"
             )
 
         if xref.should_promote or in_unguarded or high_signal_reason:
@@ -1100,7 +1100,7 @@ def run_cross_referencing(
             # Enrich reason with zero-coverage note if applicable
             reason = s.reason
             if xref.in_zero_coverage and "zero-coverage" not in reason:
-                reason += " — in zero-coverage area"
+                reason += ", in zero-coverage area"
             # ``replace`` rather than a field-by-field rebuild, so ``llmReasoning``
             # / ``tool`` (and any field added later) survive. (#2755)
             remaining_suspicious.append(replace(
@@ -1112,7 +1112,7 @@ def run_cross_referencing(
             ))
 
     _log(
-        f"promoted {promoted_count} suspicious → confirmed"
+        f"promoted {promoted_count} suspicious to confirmed"
         + (f", dismissed {len(newly_dismissed)} via custom rules"
            if newly_dismissed else "")
     )
@@ -1178,7 +1178,7 @@ def run_cross_referencing(
     # ── build result ────────────────────────────────────────────────────
     notes = existing_notes
     if promoted_count:
-        addendum = f"Phase 3.2.2 promoted {promoted_count} suspicious → confirmed."
+        addendum = f"Phase 3.2.2 promoted {promoted_count} suspicious to confirmed."
         notes = f"{notes}; {addendum}" if notes else addendum
 
     result = Triage(
@@ -1250,7 +1250,7 @@ def _build_summary(
     promoted_count: int,
 ) -> list[str]:
     lines = [
-        "=== Phase 3.2.2 — Cross-Referencing ===",
+        "=== Phase 3.2.2: Cross-Referencing ===",
         "",
         f"Confirmed leads: {len(confirmed)}",
         f"  (promoted from suspicious: {promoted_count})",
@@ -1261,15 +1261,15 @@ def _build_summary(
         "--- Confirmed Leads ---",
     ]
     for c in confirmed:
-        lines.append(f"  [{c.detector}] {c.file}:{c.line} — {c.reason}")
+        lines.append(f"  [{c.detector}] {c.file}:{c.line}: {c.reason}")
     lines.append("")
     lines.append("--- Suspicious ---")
     for s in suspicious:
-        lines.append(f"  [{s.detector}] {s.file}:{s.line} — {s.reason}")
+        lines.append(f"  [{s.detector}] {s.file}:{s.line}: {s.reason}")
     lines.append("")
     lines.append("--- Extra Review Targets ---")
     for e in extra:
-        lines.append(f"  {e.file} — {e.reason}")
+        lines.append(f"  {e.file}: {e.reason}")
     lines.append("")
     return lines
 

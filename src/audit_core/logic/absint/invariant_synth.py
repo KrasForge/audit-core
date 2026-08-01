@@ -59,7 +59,7 @@ from audit_core.logic.absint.zone import ZoneDomain, format_bound
 _MIN_DISTINCT_STATES = 2
 
 _UNDERSAMPLED = (
-    "fewer than {n} distinct observed states — every pair sums to a constant and "
+    "fewer than {n} distinct observed states: every pair sums to a constant and "
     "every variable is constant in a single state, so anything mined here would be "
     "an artifact of the sample set rather than a property of the protocol")
 
@@ -255,7 +255,7 @@ class MinedInvariants:
         return (
             f"mined {len(self.invariants)} candidate(s) from {self.distinctStates} "
             f"distinct state(s) of {self.samples} sample(s); each held on the observed "
-            "states only — discharge them before asserting any in a harness")
+            "states only, so discharge them before asserting any in a harness")
 
     def to_dict(self) -> dict:
         out = {

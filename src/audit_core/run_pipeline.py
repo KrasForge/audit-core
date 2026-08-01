@@ -212,14 +212,14 @@ def _validation_record(output_dir: Path, after_phase: int) -> dict:
 def format_summary(summary: dict) -> str:
     """Human-readable run summary."""
     lines: list[str] = []
-    lines.append(f"Pipeline run — {summary['repo']}")
+    lines.append(f"Pipeline run: {summary['repo']}")
     lines.append(f"Output: {summary['outputDir']}")
     lines.append("")
     for s in summary["steps"]:
         mark = "✓" if s["ok"] else "✗"
         line = f"  {mark} [p{s['phase']}] {s['command']}"
         if not s["ok"]:
-            line += f"  — {s['error'].splitlines()[-1] if s['error'] else 'failed'}"
+            line += f": {s['error'].splitlines()[-1] if s['error'] else 'failed'}"
         lines.append(line)
     lines.append("")
     for v in summary["validations"]:

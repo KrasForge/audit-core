@@ -120,7 +120,7 @@ def untrusted_build_gate() -> BuildGate:
             isolated=False,
             backend="",
             reason=(
-                f"the target's build/test scripts ran UNISOLATED — no sandbox "
+                f"the target's build/test scripts ran UNISOLATED: no sandbox "
                 f"backend (bwrap/sandbox-exec) on this host and {ALLOW_VAR} is "
                 f"set. They executed with this host's ambient authority "
                 f"(filesystem, network), limited only by the runner's "
@@ -137,7 +137,7 @@ def untrusted_build_gate() -> BuildGate:
             f"backend on this host, so running them would be arbitrary code "
             f"execution with your ambient authority. Install bubblewrap "
             f"(`bwrap`) to run them isolated, or set {ALLOW_VAR}=1 to run them "
-            f"unisolated anyway — ideally inside a container/VM."
+            f"unisolated anyway, ideally inside a container/VM."
         ),
     )
 
@@ -160,4 +160,4 @@ def build_gate_note(
         f"the false/zero {subject} values below mean no tool was ever invoked, "
         f"NOT that the target failed; they are UNKNOWN, not clean."
     )
-    return f"{subject.upper()} NOT ATTEMPTED — {detail} {gate.reason}\n"
+    return f"{subject.upper()} NOT ATTEMPTED: {detail} {gate.reason}\n"

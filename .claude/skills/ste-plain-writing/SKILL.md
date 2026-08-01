@@ -18,9 +18,10 @@ Vendored from [ste-plain-writing](https://github.com/Ryuketsukami/ste-plain-writ
 
 **Apply, STE-flavored mode.** General audit prose:
 - `report.md`, the executive summary, per-finding narrative, PR and issue text, `docs/`.
+- **The comments inside a PoC.** Phase 8 inlines the PoC file *verbatim* into the submission (`immunefi_reports.py`), so a triager reads every comment the PoC author wrote. Those comments were the one report-facing surface with no linter at all, because the default mode strips them before scoring. Lint them on their own: `ste_lint.py --comments path/to/Exploit.t.sol`. The two scores are not comparable, and the comment score must never be folded into a document's score, which is the exact mismeasurement `strip_code` was added to fix. PoC comments carry `file:line` references and mechanism claims that are as load-bearing as anything in the finding text, so the fact-preservation rules below apply in full.
 
 **Do NOT apply:**
-- **Solidity or Python source, identifiers, command syntax.** Never rewrite a PoC. It is evidence, and editing it invalidates the proof.
+- **Solidity or Python source, identifiers, command syntax.** Never rewrite PoC *code*. It is evidence, and editing it invalidates the proof. This is a rule about code: change the code and it no longer proves the same thing. A comment does not compile and does not affect the assertion, so the comments are in scope (above) and the code is not.
 - **This repo's code comments and docstrings.** audit-core's comments carry causal narrative (*"this used to X, which hid Y on engagement Z, so now W (#NNNN)"*), and that is the most valuable thing in the codebase. STE strips exactly that. The upstream rule "do not flatten a known author voice" covers this; treat it as absolute here.
 - **Calibrated uncertainty in a finding.** "A C4 judge could reasonably invalidate this as trusted-admin" is 20+ words with a stacked modal, and it is precisely correct. Never compress a hedge into false confidence.
 

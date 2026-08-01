@@ -284,7 +284,7 @@ def discharge_affine(
     terms, constant = parsed
     if not writes_by_function:
         return False, (
-            "no transition model — every relation is vacuously preserved when "
+            "no transition model: every relation is vacuously preserved when "
             "nothing can change, so nothing is proven")
     variables = sorted({v for s in state_samples for v in s} | set(terms))
     if not variables:
@@ -297,7 +297,7 @@ def discharge_affine(
         for s in state_samples
     ])
     if hull.is_empty:
-        return False, "no samples — the hull is bottom, which entails nothing"
+        return False, "no samples: the hull is bottom, which entails nothing"
     if not dom.entails(hull, terms, constant):
         return False, "the observed states do not entail the relation"
 
@@ -417,6 +417,6 @@ def discharge_and_render(
             f"filter and {len(affine_verdicts)} to the Karr affine domain, "
             f"{unrenderable} withheld as unrenderable; {len(promoted)} "
             f"proven and promoted to harness assertions. A non-promoted seed "
-            f"remains a review/fuzz target — it is not a refuted property unless "
+            f"remains a review/fuzz target. It is not a refuted property unless "
             f"its verdict says so."),
     }

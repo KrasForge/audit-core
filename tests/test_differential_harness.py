@@ -293,7 +293,7 @@ class TestHonestDegradation:
             tmp_path, target_contract="Fixed", import_path="src/F.sol",
             source_text=HARDWIRED, execute=True,
         )
-        assert result["summary"]["verdict"] == "not run — result unknown, NOT clean"
+        assert result["summary"]["verdict"] == "not run: result unknown, NOT clean"
         assert result["summary"]["divergenceCount"] == 0
 
 

@@ -463,11 +463,11 @@ def _resolve_lock_versions(
         return [], []
     data, ok = _load_json_file(lock)
     if not ok:
-        return [], ["package-lock.json is present but could not be parsed — "
-                    "declared ranges are UNRESOLVED, not pinned."]
+        return [], ["package-lock.json is present but could not be parsed. "
+                    "Declared ranges are UNRESOLVED, not pinned."]
     if not isinstance(data, dict):
         # a non-object lockfile is malformed — leave declared pins as-is
-        return [], ["package-lock.json is not a JSON object — declared ranges "
+        return [], ["package-lock.json is not a JSON object. Declared ranges "
                     "are UNRESOLVED, not pinned."]
     packages = data.get("packages")
     if not isinstance(packages, dict):
@@ -611,8 +611,8 @@ def _resolve_alt_lockfiles(
     notes: list[str] = []
     for lockfile in lockfiles:
         if lockfile == "bun.lockb":
-            notes.append("bun.lockb is a binary lockfile — its pins were not "
-                         "read; run `bun install --yarn` for a text lock.")
+            notes.append("bun.lockb is a binary lockfile, so its pins were not "
+                         "read. Run `bun install --yarn` for a text lock.")
             continue
         spec = _ALT_LOCK_PARSERS.get(lockfile)
         if spec is None:
@@ -625,7 +625,7 @@ def _resolve_alt_lockfiles(
         resolved = parser(text) if text else {}
         if not resolved:
             notes.append(f"{lockfile} present but no versions could be read "
-                         "from it — declared ranges are UNRESOLVED.")
+                         "from it. Declared ranges are UNRESOLVED.")
             continue
         transitive.extend(_apply_resolved(direct, resolved, source))
     return transitive, notes
@@ -1021,7 +1021,7 @@ def run_sbom(
         sbom.unpinned.append(UnpinnedDep(
             name="(repository)", declared="",
             reason="no-lockfile", source="repo"))
-        notes.append("No lockfile present — dependencies float and the build "
+        notes.append("No lockfile present, so dependencies float and the build "
                      "is non-reproducible.")
 
     sbom.remappings = parse_remappings(repo)
@@ -1037,7 +1037,7 @@ def run_sbom(
     notes.extend(lock_notes)
     notes.extend(alt_notes)
     if any(u.reason == _UNPARSEABLE_MANIFEST for u in npm_unpinned):
-        notes.append("package.json is present but could not be parsed — the "
+        notes.append("package.json is present but could not be parsed. The "
                      "direct-dependency list is UNKNOWN, not empty.")
 
     sub_pins, sub_unpinned = parse_submodules(repo, output_dir=output_dir)
@@ -1074,10 +1074,10 @@ def run_sbom(
                         "opcode: " + ", ".join(pre_shanghai))
             else:
                 severity = "low"
-                note = ("target chain unconfirmed — verify PUSH0 support or "
+                note = ("target chain unconfirmed: verify PUSH0 support or "
                         "pin evmVersion=paris")
             advisory = (
-                f"PUSH0 emitted by default (solc {sbom.compiler} >= 0.8.20) — "
+                f"PUSH0 emitted by default (solc {sbom.compiler} >= 0.8.20). It "
                 "breaks chains without the Shanghai opcode (set evmVersion=paris)"
             )
             sbom.compilerKnownBugs.append(advisory)

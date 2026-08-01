@@ -300,7 +300,7 @@ def parse_ape_test_json(raw: str) -> ExistingSuiteResults:
     if errors:
         results.status = "errored"
         results.skippedReason = (
-            f"{errors} pytest collection/fixture error(s) — those tests never "
+            f"{errors} pytest collection/fixture error(s). Those tests never "
             "executed, so the suite result is incomplete"
         )
         results.failedTests.append(f"<{errors} collection/fixture error(s)>")
@@ -444,7 +444,7 @@ def _collect_coverage(
                 "collected": False,
                 "skippedReason": (
                     f"forge coverage exited {result.returncode} with no parseable "
-                    "summary table — coverage is unmeasured, not 0%"
+                    "summary table, so coverage is unmeasured, not 0%"
                 ),
             }
         cov = records_to_test_coverage(records)[0]
@@ -530,13 +530,13 @@ def run_existing_test_suite(
     if not framework:
         return _not_run(
             framework,
-            "no supported test framework detected — the project's own suite was "
-            "not run, so 0 passed / 0 failed is unknown, not clean",
+            "no supported test framework detected, so the project's own suite "
+            "was not run and 0 passed / 0 failed is unknown, not clean",
         )
     if framework not in _SUPPORTED_SUITE_FRAMEWORKS:
         return _not_run(
             framework,
-            f"framework '{framework}' has no audit-core suite runner — the "
+            f"framework '{framework}' has no audit-core suite runner, so the "
             "project's own suite was not run",
         )
 
@@ -607,7 +607,7 @@ def run_existing_test_suite(
         _log(f"framework {framework} detected but tool not on PATH")
         return _not_run(
             framework,
-            f"{_SUPPORTED_SUITE_FRAMEWORKS[framework]} not found on PATH — the "
+            f"{_SUPPORTED_SUITE_FRAMEWORKS[framework]} not found on PATH, so the "
             "project's own suite was not run",
         )
 
@@ -627,14 +627,14 @@ def run_existing_test_suite(
             f"the suite exceeded its {_SUITE_TIMEOUT}s budget and was killed; "
             "partial output is not a verdict (raise the timeout to complete it)"
         )
-        _log(f"suite tool timed out after {_SUITE_TIMEOUT}s → timeout")
+        _log(f"suite tool timed out after {_SUITE_TIMEOUT}s, status timeout")
     elif result.returncode != 0 and results.totalTests == 0:
         results.status = "compile-failed"
         results.skippedReason = (
             f"the suite tool exited {result.returncode} and produced no parseable "
             "tests; 0 failed is not a clean baseline"
         )
-        _log(f"suite tool exited {result.returncode} with no parsed tests → compile-failed")
+        _log(f"suite tool exited {result.returncode} with no parsed tests, status compile-failed")
 
     # A suite whose fork setup could not reach a chain did not *fail* — it never
     # ran. Those errors surface in `before all`/`setUp` and get tallied as
@@ -706,7 +706,7 @@ def _fork_setup_failure(combined: str, results: ExistingSuiteResults) -> str:
     )
     return (
         f"{results.failed} test(s) aborted in the suite's own fork setup, not on "
-        f"an assertion — their pass/fail state is UNKNOWN, not failing, and this "
+        f"an assertion. Their pass/fail state is UNKNOWN, not failing, and this "
         f"tally understates the suite.{hint}"
     )
 
@@ -1150,7 +1150,7 @@ _BOA_FORK_SCAFFOLD = textwrap.dedent("""\
     import boa
 
     # Fork the network at the latest block.
-    # NB: `boa.fork(url)`, NOT `boa.set_network_env(url)` — the latter puts boa in
+    # NB: `boa.fork(url)`, NOT `boa.set_network_env(url)`. The latter puts boa in
     # LIVE-network mode, where a property test that calls a state-changing method
     # attempts a real transaction (raising for the missing EOA, or broadcasting
     # one if an account is configured) instead of simulating against forked

@@ -719,7 +719,7 @@ def run_custom_pattern_matching(
     notes = "; ".join(note_parts) if note_parts else "no custom categories activated"
 
     if skip_tools:
-        _log("skip_tools=True — skipping all external tools")
+        _log("skip_tools=True, skipping all external tools")
         return StaticAnalysis(
             runs=runs,
             customRuleSets=custom_rule_sets,
@@ -738,7 +738,7 @@ def run_custom_pattern_matching(
         rules_dir = Path(DEFAULT_SEMGREP_RULES_DIR)
 
     if not rules_dir.is_dir():
-        _log(f"semgrep rules directory not found: {rules_dir} — custom semgrep rules will be skipped")
+        _log(f"semgrep rules directory not found: {rules_dir}, custom semgrep rules will be skipped")
 
     # ── semgrep custom rules per category ───────────────────────────────
     if which("semgrep"):
@@ -750,9 +750,9 @@ def run_custom_pattern_matching(
                     run_semgrep_category(repo, cat, rules_dir, output_dir=output_dir)
                 )
             else:
-                _log(f"semgrep rules dir not found: {config_path} — skipping {cat}")
+                _log(f"semgrep rules dir not found: {config_path}, skipping {cat}")
     else:
-        _log("semgrep not found — skipping custom semgrep rules")
+        _log("semgrep not found, skipping custom semgrep rules")
 
     # ── custom slither detectors ────────────────────────────────────────
     detectors = list(custom_slither_detectors or [])
@@ -767,7 +767,7 @@ def run_custom_pattern_matching(
     else:
         needed = {d for a in activated for d in CATEGORY_SLITHER_DETECTORS.get(a["category"], [])}
         if needed:
-            _log(f"slither-audit-core plugin not installed — skipping: {', '.join(needed)}")
+            _log(f"slither-audit-core plugin not installed, skipping: {', '.join(needed)}")
 
     if detectors and which("slither"):
         for det in detectors:
@@ -775,14 +775,14 @@ def run_custom_pattern_matching(
                 run_slither_custom_detector(repo, det, output_dir=output_dir)
             )
     elif detectors:
-        _log("slither not found — skipping custom detectors")
+        _log("slither not found, skipping custom detectors")
 
     # ── CodeQL SARIF analysis ───────────────────────────────────────────
     if which("codeql"):
         runs.append(run_codeql(repo, output_dir=output_dir))
         custom_rule_sets.append("codeql/solidity")
     else:
-        _log("codeql not found — skipping")
+        _log("codeql not found, skipping")
 
     total = sum(len(r.findings) for r in runs)
     _log(f"total: {len(runs)} custom runs, {total} findings")
@@ -795,7 +795,7 @@ def run_custom_pattern_matching(
 
     # ── save summary ────────────────────────────────────────────────────
     summary_lines = [
-        "=== Phase 3.1.2 — Custom Pattern Matching ===",
+        "=== Phase 3.1.2: Custom Pattern Matching ===",
         "",
         f"Activated categories: {len(activated)}",
     ]

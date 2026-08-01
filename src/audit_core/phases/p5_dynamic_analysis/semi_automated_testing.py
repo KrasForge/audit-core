@@ -564,8 +564,8 @@ def run_handler_scaffolding(
         for tool in ("fuzz-utils", "slither-prop"):
             if which(tool):
                 _log(
-                    f"{tool} is installed but not integrated by audit-core — "
-                    f"run it by hand for additional harness/property generation"
+                    f"{tool} is installed but not integrated by audit-core. "
+                    f"Run it by hand for additional harness/property generation"
                 )
 
     _log(f"generated {len(scaffolds)} handler scaffolds")
@@ -706,7 +706,7 @@ def run_invariant_harness_generation(
     _log("generating Foundry invariant harnesses")
 
     if _resolve_is_soroban(fingerprint, environment, scope):
-        _log("skipping — Soroban repos use proptest, not Foundry invariants")
+        _log("skipping: Soroban repos use proptest, not Foundry invariants")
         return []
 
     harness_paths: list[str] = []
@@ -961,7 +961,7 @@ def configure_fuzz_campaigns(
                 skippedReason=reason,
             )
         )
-        _log(f"no fuzz campaign configured — {reason}")
+        _log(f"no fuzz campaign configured: {reason}")
 
     _log(f"configured {len(campaigns)} fuzz campaigns")
     return campaigns
@@ -1060,7 +1060,7 @@ _MOCK_TEMPLATES: dict[str, str] = {
             }}
 
             function transfer(address to, uint256 amount) external returns (bool) {{
-                require(totalPooledEther > 0, "RebasingToken: not funded — mint first");
+                require(totalPooledEther > 0, "RebasingToken: not funded, mint first");
                 uint256 sharesToTransfer = amount * totalShares / totalPooledEther;
                 shares[msg.sender] -= sharesToTransfer;
                 shares[to] += sharesToTransfer;
@@ -1168,7 +1168,7 @@ _MOCK_TEMPLATES: dict[str, str] = {
 
             /// Report a price last updated *_staleness* seconds ago.
             /// `block.timestamp - _staleness` underflows (Panic 0x11) whenever
-            /// the staleness exceeds the current timestamp — and Foundry's
+            /// the staleness exceeds the current timestamp, and Foundry's
             /// default block_timestamp is 1, so `stalePrice(2000e8, 2 hours)`
             /// reverted at the mock instead of exercising the protocol's
             /// staleness check (a reviewer could even read that revert as the
@@ -1250,7 +1250,7 @@ _SOROBAN_MOCK_TEMPLATES: dict[str, str] = {
             /// `initialize` only wrote TotalSupply and never credited a balance,
             /// and nothing else created one, so `balance()` was 0 for every
             /// address and `transfer`'s `assert!(from_bal >= amount)` panicked
-            /// for any non-zero amount — the adversarial fee-on-transfer path
+            /// for any non-zero amount. The adversarial fee-on-transfer path
             /// the mock exists to exercise was unreachable. Credit the admin.
             /// (#2328)
             pub fn initialize(env: Env, admin: Address, initial_supply: i128) {{

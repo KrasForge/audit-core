@@ -529,8 +529,8 @@ def _zero_work_lever(scope: dict, est: EffortEstimate) -> str:
     if est.nslocTotal > 0:
         return (
             f"gate would PASS on 0 review-days although the model counted "
-            f"{est.nslocTotal} nSLOC ({est.nslocSource}) — the size and effort "
-            f"axes contradict each other; cannot gate coverage"
+            f"{est.nslocTotal} nSLOC ({est.nslocSource}). The size and effort "
+            f"axes contradict each other, so coverage cannot be gated"
         )
     in_scope = scope.get("inScope")
     entries = in_scope if isinstance(in_scope, list) else []
@@ -539,16 +539,16 @@ def _zero_work_lever(scope: dict, est: EffortEstimate) -> str:
         if declared:
             return (
                 f"pre-scan resolved no reviewable code although scope declares "
-                f"{len(declared)} in-scope path(s) — cannot gate coverage; "
-                f"resolve the scope paths or run Phase 1 first"
+                f"{len(declared)} in-scope path(s). Cannot gate coverage. "
+                f"Resolve the scope paths or run Phase 1 first"
             )
         return (
             f"scope.inScope holds {len(entries)} entry/entries but none is a "
-            f"path string — cannot gate coverage; fix the scope table"
+            f"path string. Cannot gate coverage. Fix the scope table"
         )
     return (
         "no inScope declared and the fallback glob found no source under "
-        f"{'/'.join(_SOURCE_DIRS)} — cannot gate coverage; point the scope at "
+        f"{'/'.join(_SOURCE_DIRS)}. Cannot gate coverage. Point the scope at "
         "the real source root or run Phase 1 first"
     )
 
@@ -557,7 +557,7 @@ def _render_summary(est: EffortEstimate) -> str:
     """A human-readable digest for ``raw/`` — deliberately *not* the JSON
     artefact (the caller owns the canonical ``effort-estimate.json`` write)."""
     lines = [
-        "Phase 0.5 — effort estimate (nSLOC × complexity)",
+        "Phase 0.5: effort estimate (nSLOC × complexity)",
         "",
         f"nSLOC total               : {est.nslocTotal} ({est.nslocSource})",
         f"baseline nSLOC/auditor-day: {est.baselineNslocPerDay}",
@@ -633,7 +633,7 @@ def run_effort_estimate(
     # rather than the negative one the caller passed (#3037).
     if overhead < 0:
         est.levers.append(
-            f"overhead {overhead} is negative — clamped to 0.0; overhead is "
+            f"overhead {overhead} is negative, so it is clamped to 0.0. Overhead is "
             f"additive slack on review time, so it cannot reduce auditor-days"
         )
         overhead = 0.0
@@ -653,7 +653,7 @@ def run_effort_estimate(
         if prescan_nsloc and abs(fp_nsloc - prescan_nsloc) / fp_nsloc > 0.25:
             est.levers.append(
                 f"pre-scan nSLOC ({prescan_nsloc}) diverges >25% from Phase 1 "
-                f"count ({fp_nsloc}) — re-open the scope conversation"
+                f"count ({fp_nsloc}). Re-open the scope conversation"
             )
     else:
         est.nslocTotal = prescan_nsloc
@@ -685,9 +685,9 @@ def run_effort_estimate(
             # engagement with a self-contradictory false PASS (#1745).
             est.reviewDaysTotal = round(fp_nsloc / BASELINE_NSLOC_PER_DAY, 2)
             est.levers.append(
-                f"degraded estimate: pre-scan resolved no in-scope files — "
-                f"review-days derived flat from the Phase 1 nSLOC ({fp_nsloc}) "
-                f"at ×1.0 complexity; resolve the scope paths for a per-segment "
+                f"degraded estimate: pre-scan resolved no in-scope files. "
+                f"Review-days derived flat from the Phase 1 nSLOC ({fp_nsloc}) "
+                f"at ×1.0 complexity. Resolve the scope paths for a per-segment "
                 f"model"
             )
 
@@ -720,7 +720,7 @@ def run_effort_estimate(
         # zero-work case above sets "unknown" while a window exists and carries
         # its own explanatory lever, so don't mislabel it here).
         est.levers.append(
-            "no engagement window — set engagement.startDate/endDate to gate")
+            "no engagement window: set engagement.startDate/endDate to gate")
     elif est.coverageGate == "fail":
         shortfall = round(est.calendarDaysNeeded - est.usableCapacityDays, 2)
         fit = est.calendarDaysNeeded / max(0.01, est.usableCapacityDays)

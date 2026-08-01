@@ -389,20 +389,20 @@ def aggregate(target_scores: list[dict]) -> dict:
     if l_pending:
         notes.append(
             f"{l_pending} L-class bug(s) have only a weak (mechanism-class) match "
-            f"and are NOT scored. L-class recall is a RANGE — "
+            f"and are NOT scored. L-class recall is a RANGE: "
             f"{_pct(l_hit, l_total)}% confirmed to "
             f"{_pct(l_hit + l_pending, l_total)}% if every pending match is "
             f"adjudicated as a hit. Report the range, not a point."
         )
     if not target_scores:
-        notes.append("no targets scored — this is 'not measured', not '0% recall'")
+        notes.append("no targets scored. This is 'not measured', not '0% recall'")
     notes.append(
         "L-class is the honest denominator for the automated surface: S-class "
         "(62% of the corpus) needs a high-level semantic spec and is out of its "
         "reach by construction. Scoring against all bugs would hide that."
     )
     notes.append(
-        "an unmatched finding is not automatically a false positive — it may be a "
+        "an unmatched finding is not automatically a false positive. It may be a "
         "real bug the contest never labelled. The budget is a ceiling on noise, "
         "not a count of errors."
     )
@@ -504,7 +504,7 @@ def run_bugbench(
         summary["notes"].insert(
             0,
             f"{len(not_run)} of {len(corpus)} corpus target(s) were not run and "
-            f"are excluded from every figure above — those are unmeasured, not "
+            f"are excluded from every figure above. Those are unmeasured, not "
             f"missed",
         )
     result = {

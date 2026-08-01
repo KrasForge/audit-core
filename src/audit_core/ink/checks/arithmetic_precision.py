@@ -42,7 +42,7 @@ class ArithmeticPrecision:
                     confidence=0.4,
                     message=(
                         f"message '{m.group('name')}' narrows an integer with a "
-                        f"'{cast.group().strip()}' cast; value may truncate — use try_from"
+                        f"'{cast.group().strip()}' cast; value may truncate. Use try_from"
                     ),
                     file=sf.path,
                     line=text.count("\n", 0, m.start()) + 1,

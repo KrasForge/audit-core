@@ -582,8 +582,8 @@ def register(sub: argparse._SubParsersAction) -> None:
     p_run = sub.add_parser(
         "rust-wasm-run",
         help=(
-            "One-command pipeline: init → threat-model → detect → exploit-gen → "
-            "kani → bridge, writing all artefacts under rust_wasm/"
+            "One-command pipeline: init, threat-model, detect, exploit-gen, "
+            "kani, then bridge, writing all artefacts under rust_wasm/"
         ),
     )
     p_run.add_argument(

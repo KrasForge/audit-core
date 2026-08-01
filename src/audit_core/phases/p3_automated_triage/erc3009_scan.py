@@ -179,7 +179,7 @@ def find_erc3009_issues(sources: list[tuple[str, str]]) -> list[Erc3009Issue]:
                     "erc3009-transferwithauth-frontrunnable", path,
                     line + body.count("\n", 0, mc.start()),
                     "transferWithAuthorization(...)",
-                    f"{name} submits a user's `transferWithAuthorization` — anyone "
+                    f"{name} submits a user's `transferWithAuthorization`. Anyone "
                     "can relay that signed authorization, so an attacker front-runs "
                     "it, consumes the nonce, and this call reverts (griefing DoS). "
                     "Use `receiveWithAuthorization` (it requires msg.sender == the "
@@ -209,7 +209,7 @@ def find_erc3009_issues(sources: list[tuple[str, str]]) -> list[Erc3009Issue]:
                     "erc3009-auth-not-consumed", path, line, f"function {name}",
                     f"{name} does not mark the authorization nonce used "
                     "(no authorizationState / nonce consumption); the signed "
-                    "authorization can be replayed — record and reject a used "
+                    "authorization can be replayed. Record and reject a used "
                     "(authorizer, nonce) before transferring"))
 
             # 3. Implementation never enforces the validity window.
@@ -219,7 +219,7 @@ def find_erc3009_issues(sources: list[tuple[str, str]]) -> list[Erc3009Issue]:
                     f"function {name}",
                     f"{name} never checks the `validAfter` / `validBefore` window "
                     "(no block.timestamp comparison); the authorization is valid "
-                    "outside its intended window — require "
+                    "outside its intended window. Require "
                     "validAfter < block.timestamp < validBefore"))
     return issues
 

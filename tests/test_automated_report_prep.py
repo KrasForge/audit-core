@@ -369,7 +369,7 @@ class TestPrefillFindingTemplates:
             {"id": "CAND-002", "redTeamReason": "drains via rounding"},
         ]}
         m = _attack_scenarios(vf)
-        assert "sign(op) → frontrun → withdraw()" in m["CAND-001"]
+        assert "sign(op), then frontrun, then withdraw()" in m["CAND-001"]
         assert m["F-2"] == m["CAND-001"]          # keyed by sourceId too
         assert m["CAND-002"] == "drains via rounding"
 

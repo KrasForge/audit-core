@@ -68,13 +68,13 @@ def run_mythril_analysis(
     runs: list[StaticAnalysisRun] = []
 
     if skip_tools:
-        _log("skip_tools=True — skipping mythril")
+        _log("skip_tools=True, skipping mythril")
         return StaticAnalysis(runs=runs, notes=notes)
 
     if not which("myth"):
         # Absent binary is the graceful-degradation path, not a failure — but it
         # must still be visible, or "no mythril findings" reads as "clean".
-        _log("mythril not found — skipping")
+        _log("mythril not found, skipping")
         return StaticAnalysis(runs=runs, notes=notes)
 
     sol_files = _in_scope_sol_files(repo, scope)

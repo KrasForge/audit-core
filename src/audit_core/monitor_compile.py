@@ -133,8 +133,8 @@ def _handler_skeleton(pattern: EventPattern) -> str:
     keys = _correlation_keys(pattern)
     window = _window_dict(pattern)
     lines = [
-        "// Stateful handler — the backends above trigger on the constituent events;",
-        "// this correlates them into the pattern and raises the alert.",
+        "// Stateful handler: the backends above trigger on the constituent events.",
+        "// This correlates them into the pattern and raises the alert.",
         f"// pattern: {pattern.body}",
         "const seen = new Map(); // key -> matched event steps",
         "",
@@ -188,7 +188,7 @@ def compile_forta(pattern: EventPattern, *, chain_ids: tuple[int, ...] = (1,)) -
     handler = ""
     if is_temporal(pattern):
         handler = _handler_skeleton(pattern)
-        notes.append("multi-event pattern → correlate in handleTransaction/handleBlock")
+        notes.append("multi-event pattern, correlate in handleTransaction/handleBlock")
     return CompiledMonitor("forta", pattern.name, config, handler,
                            _creds_present("forta"), tuple(notes))
 
@@ -222,7 +222,8 @@ def compile_defender(
     if is_temporal(pattern):
         config["autotaskCondition"] = True
         handler = _handler_skeleton(pattern)
-        notes.append("sequence/correlation not natively expressible → autotaskCondition handler")
+        notes.append("sequence/correlation not natively expressible, use an "
+                     "autotaskCondition handler")
     if pattern.provenance:
         config["metadata"] = {k: str(v) for k, v in pattern.provenance.items()}
     return CompiledMonitor("defender", pattern.name, config, handler,

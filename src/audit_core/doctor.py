@@ -165,7 +165,7 @@ def _check_contracts(run_dir: Path) -> list[DoctorFinding]:
                     findings.append(DoctorFinding(
                         RED, "contract", rel,
                         f"top-level key {key!r} is not in the golden schema "
-                        f"(undeclared output — no consumer contract covers it)",
+                        f"(undeclared output: no consumer contract covers it)",
                     ))
     return findings
 
@@ -236,7 +236,7 @@ def _check_joins(run_dir: Path) -> list[DoctorFinding]:
                     RED, "id-join", join.consumer,
                     f"{join.name}: {len(refs)} reference(s) via {join.ref_field!r} "
                     f"resolve to none of the {len(producer_ids)} "
-                    f"{join.producer} id(s) (0% hit rate — broken join)",
+                    f"{join.producer} id(s) (0% hit rate: broken join)",
                 ))
                 continue  # a fully-broken join subsumes the dead-output check
 
@@ -272,7 +272,7 @@ def _check_degraded(run_dir: Path) -> list[DoctorFinding]:
             findings.append(DoctorFinding(
                 YELLOW, "degraded", rel,
                 "artefact is empty but degraded=false: cannot tell a clean pass "
-                "from a skipped tool — set degraded=true when a tool did not run",
+                "from a skipped tool. Set degraded=true when a tool did not run",
             ))
     return findings
 

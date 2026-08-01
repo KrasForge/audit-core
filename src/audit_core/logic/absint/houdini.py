@@ -59,9 +59,9 @@ VIOLATED = "violated"
 UNDECIDED = "undecided"
 
 _NO_TRANSITIONS = (
-    "no transition abstraction supplied — inductiveness was never checked")
+    "no transition abstraction supplied, so inductiveness was never checked")
 _UNPARSED = (
-    "not expressible in the interval domain — the domain's inability to read a "
+    "not expressible in the interval domain. The domain's inability to read a "
     "candidate says nothing about its truth")
 
 # Longest-first: `<=` must win over `<` at the same index.
@@ -304,7 +304,7 @@ class HoudiniResult:
             f"{len(self.refuted)} refuted with an abstract counterexample, "
             f"{len(self.unknown)} unknown (the fuzz queue)")
         if not self.initiation_checked:
-            note += ("; initiation not checked (no initial state supplied) — "
+            note += ("; initiation not checked (no initial state supplied), so "
                      "'proven' means inductive, not established from deployment")
         if self.degraded:
             note += (f"; {len(self.degraded)} transition abstraction(s) could not be "
@@ -449,7 +449,7 @@ def houdini(
             fixed[k] = Verdict(
                 id=c.id, expression=c.expression,
                 verdict=REFUTED if outcome == VIOLATED else UNKNOWN,
-                reason=("the initial state violates the candidate — it is not an "
+                reason=("the initial state violates the candidate. It is not an "
                         "invariant of this protocol at all" if outcome == VIOLATED
                         else "the candidate cannot be established in the initial "
                              "state, so it cannot be assumed"),
@@ -481,7 +481,7 @@ def houdini(
             verdicts.append(Verdict(
                 id=c.id, expression=c.expression, verdict=PROVEN,
                 reason=(f"inductive relative to the {len(live)} mutually inductive "
-                        "survivor(s) — no harness needed")))
+                        "survivor(s), so no harness needed")))
         else:
             verdicts.append(_diagnose(c, trans, final_pre, dom))
     return HoudiniResult(

@@ -248,7 +248,7 @@ def _cmd_stylus_abi(args: argparse.Namespace) -> None:
     else:
         payload = {
             "functions": [], "events": [], "errors": [],
-            "note": "no Ethereum ABI JSON found — run "
+            "note": "no Ethereum ABI JSON found: run "
                     "`cargo stylus export-abi --json > abi.json` first",
         }
 

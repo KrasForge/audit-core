@@ -182,7 +182,7 @@ def _generate_escalation_paths(
     for s in stealers:
         if not s.timelocked:
             hypotheses.append(Hypothesis(
-                hypothesis=f"Compromised {s.actor} calls {s.function}() to extract value — no timelock delay",
+                hypothesis=f"Compromised {s.actor} calls {s.function}() to extract value, with no timelock delay",
                 riskCluster="privilege-escalation",
                 testStrategy="verify timelock enforcement + multisig requirement",
             ))
@@ -192,7 +192,7 @@ def _generate_escalation_paths(
         for s in stealers:
             if f.actor == s.actor and f.function != s.function:
                 hypotheses.append(Hypothesis(
-                    hypothesis=f"{f.actor} calls {f.function}() then {s.function}() — freeze-then-drain",
+                    hypothesis=f"{f.actor} calls {f.function}() then {s.function}(): freeze-then-drain",
                     riskCluster="privilege-escalation",
                     testStrategy="check if pause blocks admin extraction or only user actions",
                 ))
@@ -203,7 +203,7 @@ def _generate_escalation_paths(
         for b in brickers:
             if s.actor == b.actor and s.function != b.function:
                 hypotheses.append(Hypothesis(
-                    hypothesis=f"{s.actor} calls {s.function}() then {b.function}() — drain then destroy evidence",
+                    hypothesis=f"{s.actor} calls {s.function}() then {b.function}(): drain then destroy evidence",
                     riskCluster="privilege-escalation",
                     testStrategy="verify brick function cannot be called after value extraction",
                 ))
@@ -227,7 +227,7 @@ def _generate_escalation_paths(
                 continue
             seen_combo.add(pair)
             hypotheses.append(Hypothesis(
-                hypothesis=f"Compromised {other} plus {tl.actor}'s timelocked {tl.function}() (once the delay lapses) combine — multi-actor combo yields effective admin access",
+                hypothesis=f"Compromised {other} plus {tl.actor}'s timelocked {tl.function}() (once the delay lapses) combine: multi-actor combo yields effective admin access",
                 riskCluster="privilege-escalation",
                 testStrategy="verify timelock delay + actor separation cannot be jointly defeated by a compromised instant actor front-running an expiring timelocked power",
             ))
@@ -243,7 +243,7 @@ def _generate_escalation_paths(
         fn_norm = _power_function(pm.function).lower().replace(" ", "").replace("_", "")
         if any(kw in fn_norm for kw in _cascade_params):
             hypotheses.append(Hypothesis(
-                hypothesis=f"{pm.actor} calls {pm.function}() to manipulate the price/oracle feed → mispriced positions → liquidation cascade → protocol insolvency — parameter cascading",
+                hypothesis=f"{pm.actor} calls {pm.function}() to manipulate the price/oracle feed, which gives mispriced positions, then a liquidation cascade, then protocol insolvency: parameter cascading",
                 riskCluster="privilege-escalation",
                 testStrategy="fork-simulate an adversarial oracle/price update; measure liquidation cascade depth and solvency impact",
             ))
@@ -418,7 +418,7 @@ def run_threat_outputs(
             result.hypotheses = merged
 
     lines = [
-        "=== Phase 2.4 — Threat Modeling Outputs ===",
+        "=== Phase 2.4: Threat Modeling Outputs ===",
         "",
         f"Privilege matrix entries: {len(privilege_matrix)}",
         f"Hypotheses: {len(hypotheses)}",

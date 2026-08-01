@@ -300,7 +300,7 @@ def run_taint_scan(
         else:
             derived = (
                 "no default spec could be derived ("
-                f"{len(spec.sources)} source(s), {len(spec.sinks)} sink(s) — the "
+                f"{len(spec.sources)} source(s), {len(spec.sinks)} sink(s): the "
                 "join needs both), so this run is undecided for want of a spec, "
                 "not for want of flows"
             )
@@ -372,14 +372,14 @@ def run_taint_scan(
             SPEC_CONVENTION,
         )
 
-        note = ("no sources/sinks supplied — the reachability join has nothing "
-                "to join, so this pass cannot flag a flow; an empty result here "
+        note = ("no sources/sinks supplied, so the reachability join has nothing "
+                "to join and this pass cannot flag a flow. An empty result here "
                 "is UNDECIDED, not clean. Pass derive_default=True (CLI: omit "
                 "--source/--sink) to derive one from the AST, or supply a spec: "
                 + SPEC_CONVENTION)
         skipped_reason = note
     else:
-        note = f"{len(rows)} source→sink flow(s)"
+        note = f"{len(rows)} source-to-sink flow(s)"
         if derived:
             note = f"{note} (spec derived: {derived})"
         if unmatched_note:

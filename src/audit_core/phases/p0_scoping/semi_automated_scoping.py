@@ -348,13 +348,13 @@ def detect_scope_conflicts(
             # The models carry no depth field, so the chain marker rides on
             # ``note`` — a directly-referenced conflict must stay
             # distinguishable from one reached through excluded code. (#2967)
-            notes.append(f"transitive (depth {depth}) — reached via out-of-scope code")
+            notes.append(f"transitive (depth {depth}), reached via out-of-scope code")
         if not exists:
             suggestion = "referenced file not found; verify path or exclude"
         elif depth == 1:
-            suggestion = "add to in-scope — imported by in-scope code"
+            suggestion = "add to in-scope: imported by in-scope code"
         else:
-            suggestion = "add to in-scope — pulled in transitively by out-of-scope code"
+            suggestion = "add to in-scope: pulled in transitively by out-of-scope code"
         conflict = ScopeConflict(
             referencedFile=target,
             referencedBy=sorted(set(importers)),
@@ -418,16 +418,16 @@ def _dep_recommendation(referenced: bool, current: str) -> tuple[str, str]:
         return "exclude", "not imported by any in-scope file"
     if current == "out-of-scope":
         return "include", (
-            "imported by in-scope code but currently out of scope — "
-            "include it or justify the exclusion"
+            "imported by in-scope code but currently out of scope. "
+            "Include it or justify the exclusion"
         )
     if current == "in-scope":
         return "review", (
-            "imported by in-scope code and already in scope — confirm the "
+            "imported by in-scope code and already in scope. Confirm the "
             "vendored copy is meant to be audited"
         )
     return "review", (
-        "imported by in-scope code — confirm whether the vendored copy "
+        "imported by in-scope code. Confirm whether the vendored copy "
         "is in or out of audit scope"
     )
 
@@ -508,7 +508,7 @@ def _render_summary(result: ScopeConflicts) -> str:
     """A human-readable digest for ``raw/`` — deliberately *not* the JSON
     artefact (the caller owns the canonical ``scope-conflicts.json`` write)."""
     lines = [
-        "Phase 0B — semi-automated scope reconciliation",
+        "Phase 0B: semi-automated scope reconciliation",
         "",
         f"out-of-scope references   : {len(result.outOfScopeReferenced)}",
     ]

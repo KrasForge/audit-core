@@ -564,7 +564,7 @@ def run_smtchecker(
     # findings list is not proof — bail instead of reporting every target proven.
     if _has_solc_error(stdout_or_out):
         result["skippedReason"] = (
-            "solc reported a compile error (SMTChecker did not run — likely "
+            "solc reported a compile error (SMTChecker did not run, likely "
             "missing remappings/dependencies); no properties proven"
         )
         return result
@@ -590,7 +590,7 @@ def run_smtchecker(
         result["skippedReason"] = (
             "solc ran but emitted no SMTChecker verdicts (no warning and no "
             "proved-safe diagnostic); nothing was discharged, so this is not a "
-            "clean result — enable modelChecker.showProvedSafe and confirm the "
+            "clean result. Enable modelChecker.showProvedSafe and confirm the "
             "compiler ships an SMT solver"
         )
     return result

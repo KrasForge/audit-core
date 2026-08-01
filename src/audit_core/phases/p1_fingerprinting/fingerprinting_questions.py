@@ -1633,7 +1633,7 @@ def build_lifecycle(scans: list[_FileScan]) -> list[LifecycleState]:
     init_files = [s.path for s in scans if s.has_init]
     if init_files:
         states.append(LifecycleState(
-            state="Uninitialized → Initialized",
+            state="Uninitialized -> Initialized",
             entryFunctions=["initialize()"],
             files=_unique(init_files),
         ))
@@ -1770,9 +1770,9 @@ def derive_invariants(
     accounting = value_flow.get("accountingModel") or ""
     if "4626" in accounting or "vault" in accounting.lower():
         invs.append(
-            "total_supply == 0 ↔ total_assets == 0 "
+            "total_supply == 0 iff total_assets == 0 "
             "(shares exist iff assets exist)" if is_soroban
-            else "totalSupply == 0 ↔ totalAssets == 0 "
+            else "totalSupply == 0 iff totalAssets == 0 "
             "(shares exist iff assets exist)"
         )
 
@@ -2093,7 +2093,7 @@ def detect_gaps(
 
     # Q10: unusual patterns
     if not fingerprint.get("unusualPatterns"):
-        gaps.append("Q10: no unusual patterns flagged — look harder")
+        gaps.append("Q10: no unusual patterns flagged, so look harder")
 
     # Q11: token surface
     ts = value_flow.get("tokenSurface") or {}
@@ -2107,7 +2107,7 @@ def detect_gaps(
         and not mev.get("frontrunTargets")
         and not mev.get("backrunTargets")
     ):
-        gaps.append("Q12: no MEV exposure identified — verify if correct")
+        gaps.append("Q12: no MEV exposure identified, so verify that is correct")
 
     # Q15 (liveness / off-chain-actor deps) is scan-derived — like Q5/Q13/Q14/
     # Q16–Q18/Q20 it is answered from source, not gap-checked here.
@@ -2384,7 +2384,7 @@ def run_fingerprinting_questions(
 
     # Save raw summary
     lines: list[str] = [
-        "=== Phase 1.4 — Fingerprinting Questions Summary ===",
+        "=== Phase 1.4: Fingerprinting Questions Summary ===",
         f"Questions answered: {result.questionsAnswered}/20",
         "",
         "--- Q4: Dependencies ---",
@@ -2403,7 +2403,7 @@ def run_fingerprinting_questions(
         *[f"  {td.pattern}: {', '.join(td.files)}" for td in timing_deps],
         "",
         "--- Q15: Liveness / Off-chain-actor Dependencies ---",
-        *[f"  {ld.actor}: {', '.join(ld.files)} — {ld.impact}" for ld in liveness_deps],
+        *[f"  {ld.actor}: {', '.join(ld.files)}. {ld.impact}" for ld in liveness_deps],
         "",
         "--- Q16: Invariants ---",
         *[f"  - {inv}" for inv in invariants],
@@ -2421,7 +2421,7 @@ def run_fingerprinting_questions(
         ],
         "",
         "--- Gaps ---",
-        *([f"  {g}" for g in gaps] if gaps else ["  None — all questions answered"]),
+        *([f"  {g}" for g in gaps] if gaps else ["  None, all questions answered"]),
     ]
     save_raw(output_dir, "fingerprinting-questions", "\n".join(lines))
 

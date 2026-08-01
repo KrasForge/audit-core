@@ -54,20 +54,20 @@ PHASE = "4C-proposals"
 # The Finding fields an agent should return per proposed finding.
 _SCHEMA_HINT: dict[str, str] = {
     "kind": '"finding" (default) or "suspicious-site"',
-    "title": "string — concise finding title",
-    "file": "string — path to the affected file",
-    "line": "int — affected line",
-    "severity": "string — Critical | High | Medium | Low | Info (optional)",
-    "description": "string — the bug, grounded in the source",
-    "hypothesis": "string — the attack hypothesis to prove",
-    "riskCluster": "string — the risk cluster this belongs to",
-    "attackObjective": "int — the attack-checklist objective, if applicable",
-    "lane": "string — the review lane",
-    "needsPoc": "bool — needs a Phase-6 PoC",
-    "needsFuzz": "bool — needs Phase-5 fuzzing",
-    "needsFormal": "bool — needs formal verification",
-    "function": "string — (suspicious-site only) affected function",
-    "reason": "string — (suspicious-site only) why it is suspicious",
+    "title": "string: concise finding title",
+    "file": "string: path to the affected file",
+    "line": "int: affected line",
+    "severity": "string: Critical | High | Medium | Low | Info (optional)",
+    "description": "string: the bug, grounded in the source",
+    "hypothesis": "string: the attack hypothesis to prove",
+    "riskCluster": "string: the risk cluster this belongs to",
+    "attackObjective": "int: the attack-checklist objective, if applicable",
+    "lane": "string: the review lane",
+    "needsPoc": "bool: needs a Phase-6 PoC",
+    "needsFuzz": "bool: needs Phase-5 fuzzing",
+    "needsFormal": "bool: needs formal verification",
+    "function": "string: (suspicious-site only) affected function",
+    "reason": "string: (suspicious-site only) why it is suspicious",
 }
 
 _INSTRUCTIONS = (
@@ -76,7 +76,7 @@ _INSTRUCTIONS = (
     "bug, return a proposed finding matching the schema; if it is only a "
     "not-yet-confirmed lead, return it as kind=\"suspicious-site\"; if the code "
     "is safe on this axis, return nothing for it. Ground every claim in the "
-    "source — do not fabricate. These are proposals the auditor will confirm or "
+    "source. Do not fabricate. These are proposals the auditor will confirm or "
     "reject; they are written with status=\"proposed\"."
 )
 
@@ -163,7 +163,7 @@ def prepare_finding_proposal_tasks(
             note += f" (capped at {max_tasks}; raise --max-tasks for more)"
     else:
         note = (
-            "no review leads or relevant attack-checklist cells found — run 4A "
+            "no review leads or relevant attack-checklist cells found: run 4A "
             "review-prep and 4B review-workspace first"
         )
     _log(note)

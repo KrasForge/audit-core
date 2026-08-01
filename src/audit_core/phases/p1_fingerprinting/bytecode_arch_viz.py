@@ -614,7 +614,7 @@ def run_bytecode_arch_viz(
                     # Every tool below takes a FILE; handing them a bare address
                     # is an input error, not an empty result. (#2761)
                     msg = (f"no bytecode for {addr}: no local .bin/.hex and "
-                           f"`cast code` unavailable or returned none — the "
+                           f"`cast code` unavailable or returned none. The "
                            f"tools take a file, so this address was skipped")
                     _log(msg)
                     notes.append(msg)
@@ -657,11 +657,11 @@ def run_bytecode_arch_viz(
                 }
     elif skip_tools:
         _log("skip-tools: all external tools skipped")
-        notes.append("skip-tools: no bytecode tool ran — cfgs/decompilations "
+        notes.append("skip-tools: no bytecode tool ran, so cfgs/decompilations "
                      "are UNKNOWN, not empty")
     else:
         _log("no addresses to analyse")
-        notes.append("no on-chain addresses in scope.json — nothing to analyse")
+        notes.append("no on-chain addresses in scope.json: nothing to analyse")
 
     labels_file = _write_cfg_labels(viz_dir, label_index)
     if labels_file:
@@ -696,7 +696,7 @@ def run_bytecode_arch_viz(
     # Raw summary
     labelled_selectors = sum(len(v["selectors"]) for v in label_index.values())
     lines = [
-        "=== Phase 1.7.3 — Bytecode-Side Architecture Visualization ===",
+        "=== Phase 1.7.3: Bytecode-Side Architecture Visualization ===",
         "",
         f"Addresses analysed: {len(addresses)}",
         f"Proxy pattern: {proxy_pattern or '(none)'}",
@@ -709,7 +709,7 @@ def run_bytecode_arch_viz(
     for label, items in sections:
         lines.append(f"--- {label} ---")
         for e in items:
-            lines.append(f"  [{e.tool}] {e.address} → {e.path} ({e.format})")
+            lines.append(f"  [{e.tool}] {e.address}: {e.path} ({e.format})")
         if not items:
             lines.append("  (none)")
         lines.append("")

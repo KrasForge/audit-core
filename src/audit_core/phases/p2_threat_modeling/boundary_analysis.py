@@ -272,7 +272,7 @@ _BOUNDARY_RISK_PATTERNS: list[tuple[list[str], str, str, str]] = [
     (
         ["transient", "tstore", "tload"],
         "Transient storage misuse",
-        "Transient state persists within tx but not across — reentrancy via transient slots",
+        "Transient state persists within tx but not across: reentrancy via transient slots",
         "transient-storage-misuse",
     ),
     (
@@ -316,9 +316,9 @@ def _clusters_from_value_flow(value_flow: dict) -> list[RiskCluster]:
     if custody.get("external"):
         clusters.append(RiskCluster(
             name="External value custody",
-            description="Protocol holds value in external positions — insolvency if external protocol fails",
+            description="Protocol holds value in external positions: insolvency if external protocol fails",
             risks=["external position becomes insolvent", "external protocol pauses withdrawals"],
-            relatedBoundaries=["Strategy / vault ↔ external position"],
+            relatedBoundaries=["Strategy / vault to external position"],
         ))
 
     mev = value_flow.get("mevExposure", {})
@@ -328,7 +328,7 @@ def _clusters_from_value_flow(value_flow: dict) -> list[RiskCluster]:
             name="MEV extraction surface",
             description="Identified MEV targets at boundary crossings",
             risks=[f"MEV target: {t}" for t in targets[:10]],
-            relatedBoundaries=["Protocol ↔ external DEX"],
+            relatedBoundaries=["Protocol to external DEX"],
         ))
 
     if value_flow.get("feeExtractionPoints"):
@@ -336,7 +336,7 @@ def _clusters_from_value_flow(value_flow: dict) -> list[RiskCluster]:
             name="Fee extraction boundary",
             description="Fee collection points that cross trust boundaries",
             risks=["fees can exceed principal", "fee accounting diverges from actual"],
-            relatedBoundaries=["User ↔ protocol accounting"],
+            relatedBoundaries=["User to protocol accounting"],
         ))
 
     # The value-flow risk lists carry the real detector evidence (they were
@@ -354,10 +354,10 @@ def _clusters_from_value_flow(value_flow: dict) -> list[RiskCluster]:
         clusters.append(RiskCluster(
             name="Oracle price manipulation",
             description="Oracle reads without robust validation (TWAP window, "
-                        "staleness, decimals, round completeness) — price-"
+                        "staleness, decimals, round completeness): price-"
                         "manipulation surface",
             risks=oracle_signals,
-            relatedBoundaries=["Protocol ↔ price oracle"],
+            relatedBoundaries=["Protocol to price oracle"],
         ))
 
     tokens = value_flow.get("tokenSurface") or {}
@@ -375,7 +375,7 @@ def _clusters_from_value_flow(value_flow: dict) -> list[RiskCluster]:
                         "flash-mint tokens break naive transfer & accounting "
                         "assumptions",
             risks=token_signals,
-            relatedBoundaries=["Protocol ↔ external token"],
+            relatedBoundaries=["Protocol to external token"],
         ))
 
     mev_timing = [k for k in ("uselessDeadlines", "blockStuffingRisks") if mev.get(k)]
@@ -385,7 +385,7 @@ def _clusters_from_value_flow(value_flow: dict) -> list[RiskCluster]:
             description="Ineffective deadlines (block.timestamp / uint max) and "
                         "block-stuffing surfaces give no MEV/timing protection",
             risks=mev_timing,
-            relatedBoundaries=["User ↔ protocol swap"],
+            relatedBoundaries=["User to protocol swap"],
         ))
 
     return clusters
@@ -583,7 +583,7 @@ def run_boundary_analysis(
             swc_note = f" [{swc[0]}: {swc[1]}]" if swc else ""
 
             clusters.append(RiskCluster(
-                name=f"{b_name} — {cluster_name}",
+                name=f"{b_name}: {cluster_name}",
                 description=f"{desc}{swc_note}",
                 risks=[cluster_name],
                 relatedBoundaries=[b_name],
@@ -596,7 +596,7 @@ def run_boundary_analysis(
         exploit_matches = _match_defihacklabs(_boundary_text(boundary))
         for exploit_cat, evidence in exploit_matches:
             clusters.append(RiskCluster(
-                name=f"{b_name} — known exploit pattern: {exploit_cat}",
+                name=f"{b_name}, known exploit pattern: {exploit_cat}",
                 description=evidence,
                 risks=[exploit_cat],
                 relatedBoundaries=[b_name],
@@ -653,7 +653,7 @@ def run_boundary_analysis(
                 setattr(result, key, val)
 
     lines = [
-        "=== Phase 2.1.2 — Boundary Analysis ===",
+        "=== Phase 2.1.2: Boundary Analysis ===",
         "",
         f"Boundaries analysed: {len(boundaries)}",
         f"Risk clusters: {len(clusters)}",

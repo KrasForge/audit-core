@@ -271,7 +271,7 @@ def run_mythril_bytecode(
     all_findings: list[StaticAnalysisFinding] = []
     targets = bytecodes[:max_targets]
     if len(bytecodes) > max_targets:
-        _log(f"WARNING: mythril-bytecode capped at {max_targets}/{len(bytecodes)} targets — {len(bytecodes) - max_targets} bytecodes will NOT be analysed")
+        _log(f"WARNING: mythril-bytecode capped at {max_targets}/{len(bytecodes)} targets. {len(bytecodes) - max_targets} bytecodes will NOT be analysed")
 
     for target in targets:
         label = target["label"]
@@ -525,7 +525,7 @@ def _parse_evm_cfg_output(raw: str, label: str) -> list[StaticAnalysisFinding]:
             file=label,
             line=0,
             description=(
-                f"Unreachable basic block at CFG offset {block} — "
+                f"Unreachable basic block at CFG offset {block}: "
                 f"dead code in bytecode{detail}"
             ),
             confidence="Medium",
@@ -586,7 +586,7 @@ def _parse_ethersolve_output(raw: str, label: str) -> list[StaticAnalysisFinding
             file=label,
             line=0,
             description=(
-                f"Unresolved jump at CFG block offset {block} — target could "
+                f"Unresolved jump at CFG block offset {block}: target could "
                 f"not be resolved (no successor edge){detail}"
             ),
             confidence="Low",
@@ -765,8 +765,8 @@ def _parse_whatsabi_output(raw: str, label: str) -> list[StaticAnalysisFinding]:
             file=label,
             line=0,
             description=(
-                f"{unresolved} unresolved function selector(s) in {label} — "
-                "may indicate custom or obfuscated functions"
+                f"{unresolved} unresolved function selector(s) in {label}. "
+                "May indicate custom or obfuscated functions"
             ),
             confidence="Medium",
         ))
@@ -943,8 +943,8 @@ def _parse_evmole_output(raw: str, label: str) -> list[StaticAnalysisFinding]:
             file=label,
             line=0,
             description=(
-                f"{payable_count} payable function(s) detected — "
-                "review ETH handling logic"
+                f"{payable_count} payable function(s) detected. "
+                "Review ETH handling logic"
             ),
             confidence="High",
         ))
@@ -1040,7 +1040,7 @@ def _parse_ethpector_output(raw: str, label: str) -> list[StaticAnalysisFinding]
         })
         desc = f"{len(delegatecalls)} delegatecall site(s) reached in {label}"
         if targets:
-            desc += " — target(s): " + ", ".join(targets[:4])
+            desc += ". Target(s): " + ", ".join(targets[:4])
         findings.append(StaticAnalysisFinding(
             detector="ethpector-delegatecall",
             severity="Medium",
@@ -1273,7 +1273,7 @@ def run_opcode_frequency_analysis(
                 line=0,
                 description=(
                     f"High SSTORE density: {sstore_count}/{total} "
-                    f"({sstore_count / total:.1%}) — potential gas bomb or DoS vector"
+                    f"({sstore_count / total:.1%}). Potential gas bomb or DoS vector"
                 ),
                 confidence="Medium",
             ))
@@ -1288,7 +1288,7 @@ def run_opcode_frequency_analysis(
                 line=0,
                 description=(
                     f"High gas-heavy opcode ratio: {gas_heavy}/{total} "
-                    f"({gas_heavy / total:.1%}) — review for gas optimisation"
+                    f"({gas_heavy / total:.1%}). Review for gas optimisation"
                 ),
                 confidence="Medium",
             ))
@@ -1307,8 +1307,8 @@ def run_opcode_frequency_analysis(
                 file=label,
                 line=0,
                 description=(
-                    f"{ext_calls} external call opcodes — "
-                    "large interaction surface, review for reentrancy "
+                    f"{ext_calls} external call opcodes. "
+                    "Large interaction surface, review for reentrancy "
                     "and callback safety"
                 ),
                 confidence="Medium",
@@ -1322,8 +1322,8 @@ def run_opcode_frequency_analysis(
                 file=label,
                 line=0,
                 description=(
-                    f"Low opcode entropy ({entropy:.2f}) — "
-                    "may indicate minimal proxy, packed contract, or stub"
+                    f"Low opcode entropy ({entropy:.2f}). "
+                    "May indicate minimal proxy, packed contract, or stub"
                 ),
                 confidence="Medium",
             ))
@@ -1465,8 +1465,8 @@ def run_bytecode_similarity(
                 file=label,
                 line=0,
                 description=(
-                    f"Very small bytecode ({size}B) — "
-                    "likely proxy, stub, or library"
+                    f"Very small bytecode ({size}B), "
+                    "likely a proxy, stub, or library"
                 ),
                 confidence="Medium",
             ))
@@ -1545,8 +1545,8 @@ def run_create2_metamorphic_scan(
                 file=label,
                 line=0,
                 description=(
-                    "CREATE2 + SELFDESTRUCT in same contract — "
-                    "metamorphic pattern: contract can be destroyed and "
+                    "CREATE2 + SELFDESTRUCT in same contract. "
+                    "Metamorphic pattern: contract can be destroyed and "
                     "redeployed with different code at the same address"
                 ),
                 confidence="High",
@@ -1560,7 +1560,7 @@ def run_create2_metamorphic_scan(
                 file=label,
                 line=0,
                 description=(
-                    "DELEGATECALL + SELFDESTRUCT — destructible proxy pattern: "
+                    "DELEGATECALL + SELFDESTRUCT. Destructible proxy pattern: "
                     "implementation can trigger selfdestruct on the proxy"
                 ),
                 confidence="Medium",
@@ -1574,7 +1574,7 @@ def run_create2_metamorphic_scan(
                 file=label,
                 line=0,
                 description=(
-                    "CREATE + SELFDESTRUCT — factory may deploy "
+                    "CREATE + SELFDESTRUCT. Factory may deploy "
                     "self-destructing contracts, review for griefing "
                     "or fund-locking risks"
                 ),
@@ -1589,7 +1589,7 @@ def run_create2_metamorphic_scan(
                 file=label,
                 line=0,
                 description=(
-                    "CREATE2 usage detected — deterministic deployment; "
+                    "CREATE2 usage detected. Deterministic deployment; "
                     "verify salt is not user-controllable for address "
                     "prediction attacks"
                 ),
@@ -1604,7 +1604,7 @@ def run_create2_metamorphic_scan(
                 file=label,
                 line=0,
                 description=(
-                    "SELFDESTRUCT opcode present — contract can be "
+                    "SELFDESTRUCT opcode present. Contract can be "
                     "permanently destroyed; verify access control on "
                     "destruction path"
                 ),
@@ -1619,8 +1619,8 @@ def run_create2_metamorphic_scan(
                 file=label,
                 line=0,
                 description=(
-                    "CALLCODE opcode present (deprecated) — "
-                    "should use DELEGATECALL instead; callcode retains "
+                    "CALLCODE opcode present (deprecated). "
+                    "Should use DELEGATECALL instead; callcode retains "
                     "msg.sender of the caller which may cause "
                     "authorisation confusion"
                 ),
@@ -1910,8 +1910,8 @@ def run_dispatcher_topology_analysis(
                 file=label,
                 line=0,
                 description=(
-                    "CALLER check appears before first JUMPDEST — "
-                    "possible global auth gate applied to all dispatched calls; "
+                    "CALLER check appears before first JUMPDEST. "
+                    "Possible global auth gate applied to all dispatched calls; "
                     "verify it is intentional and not bypassable via fallback"
                 ),
                 confidence="Low",
@@ -2003,7 +2003,7 @@ def run_transient_storage_analysis(
                 line=0,
                 description=(
                     f"TSTORE ({tstore_count}) and external CALL ({call_count}) "
-                    "coexist — if TSTORE is used as a reentrancy guard, "
+                    "coexist. If TSTORE is used as a reentrancy guard, "
                     "a callback during the external call window can read the "
                     "transient slot before it is cleared, bypassing the guard"
                 ),
@@ -2018,8 +2018,8 @@ def run_transient_storage_analysis(
                 file=label,
                 line=0,
                 description=(
-                    f"TSTORE ({tstore_count}) without any TLOAD — "
-                    "transient slot written but never read in this bytecode; "
+                    f"TSTORE ({tstore_count}) without any TLOAD. "
+                    "Transient slot written but never read in this bytecode; "
                     "check whether a downstream contract or callback reads it "
                     "or if this is dead code"
                 ),
@@ -2034,8 +2034,8 @@ def run_transient_storage_analysis(
                 file=label,
                 line=0,
                 description=(
-                    f"TLOAD ({tload_count}) without any TSTORE in same bytecode — "
-                    "relying on another contract or prior call to initialise "
+                    f"TLOAD ({tload_count}) without any TSTORE in same bytecode. "
+                    "Relying on another contract or prior call to initialise "
                     "the transient slot; incorrect ordering can yield "
                     "stale or zero values"
                 ),
@@ -2050,8 +2050,8 @@ def run_transient_storage_analysis(
                 file=label,
                 line=0,
                 description=(
-                    "TSTORE and CALLVALUE both present — "
-                    "transient write may occur in a payable function or "
+                    "TSTORE and CALLVALUE both present. "
+                    "Transient write may occur in a payable function or "
                     "receive(); state set here persists across the tx and "
                     "may be observable by a subsequent callback"
                 ),
@@ -2254,7 +2254,7 @@ def run_jumpdest_dead_code_analysis(
                     f"reachability incomplete: {unresolved} dynamic jump(s) "
                     "unresolved (stack-passed targets), so "
                     f"{len(unreachable_jds)} JUMPDEST(s) could not be proven "
-                    "reachable — not necessarily dead code"
+                    "reachable, which is not necessarily dead code"
                 ),
                 confidence="Low",
             ))
@@ -2268,7 +2268,7 @@ def run_jumpdest_dead_code_analysis(
                 line=0,
                 description=(
                     f"{len(unreachable_jds)} unreachable JUMPDEST(s) detected "
-                    "(reachability complete — no unresolved jumps) — may indicate "
+                    "(reachability complete, no unresolved jumps). May indicate "
                     "dead code, inline assembly backdoor, or obfuscated entry "
                     f"point. PCs: {pcs_str}"
                     + (" …" if len(unreachable_jds) > 20 else "")
@@ -2446,7 +2446,7 @@ def run_bytecode_upgrade_diff(
 
         safe_name = re.sub(r"[^a-zA-Z0-9_-]", "_", pair_label)
         summary_lines = [
-            f"upgrade diff: {old_t['label']} → {new_t['label']}",
+            f"upgrade diff: {old_t['label']} to {new_t['label']}",
             f"  added selectors:   {sorted(added_sels)}",
             f"  removed selectors: {sorted(removed_sels)}",
             f"  new storage slots: {sorted(new_storage_slots)}",
@@ -2461,7 +2461,7 @@ def run_bytecode_upgrade_diff(
             file=pair_label,
             line=0,
             description=(
-                f"Upgrade diff {old_t['label']} → {new_t['label']}: "
+                f"Upgrade diff {old_t['label']} to {new_t['label']}: "
                 f"+{len(added_sels)}/−{len(removed_sels)} selectors, "
                 f"{len(new_storage_slots)} new storage slots, "
                 f"{net_new_calls:+d} call sites"
@@ -2502,8 +2502,8 @@ def run_bytecode_upgrade_diff(
                 file=pair_label,
                 line=0,
                 description=(
-                    f"{len(new_storage_slots)} new SSTORE target slot(s) in upgrade — "
-                    "verify no collision with proxy or existing layout: "
+                    f"{len(new_storage_slots)} new SSTORE target slot(s) in upgrade. "
+                    "Verify no collision with proxy or existing layout: "
                     + ", ".join(sorted(new_storage_slots)[:5])
                 ),
                 confidence="Medium",
@@ -2517,7 +2517,7 @@ def run_bytecode_upgrade_diff(
                 line=0,
                 description=(
                     f"{net_new_calls} new external CALL/DELEGATECALL/STATICCALL "
-                    "site(s) introduced in upgrade — review for new trust assumptions"
+                    "site(s) introduced in upgrade. Review for new trust assumptions"
                 ),
                 confidence="Medium",
             ))
@@ -2530,8 +2530,8 @@ def run_bytecode_upgrade_diff(
                     file=pair_label,
                     line=0,
                     description=(
-                        f"Upgrade introduced {name} opcode — "
-                        "was not present in previous implementation"
+                        f"Upgrade introduced {name} opcode. "
+                        "It was not present in previous implementation"
                     ),
                     confidence="High",
                 ))
@@ -2826,7 +2826,7 @@ def run_function_gas_analysis(
             f"function-gas-{safe_label}",
             "\n".join(
                 f"  {sel}: {gas:,} gas"
-                f"{' (LOWER BOUND — walk incomplete)' if sel in incomplete else ' (worst-case)'}"
+                f"{' (LOWER BOUND, walk incomplete)' if sel in incomplete else ' (worst-case)'}"
                 for sel, gas in sorted(results_per_fn, key=lambda x: -x[1])
             ) or "(no entry points)",
         )
@@ -2847,7 +2847,7 @@ def run_function_gas_analysis(
                 f"worst-case {max_gas:,} gas (selector {max_sel})"
                 # "empty ≠ clean": a truncated walk must not read as a cheap
                 # function. Say so, and drop the confidence accordingly. (#2784)
-                + (f" — LOWER BOUND for {len(incomplete)} function(s) whose walk "
+                + (f". LOWER BOUND for {len(incomplete)} function(s) whose walk "
                    f"hit an unresolved stack-passed jump: "
                    + ", ".join(incomplete[:5]) if incomplete else "")
             ),
@@ -2885,8 +2885,8 @@ def run_function_gas_analysis(
                     file=label,
                     line=0,
                     description=(
-                        f"High SLOAD density ({sload_count} SLOADs, {jumpi_count} branches) — "
-                        "possible SLOAD inside loop; cache storage reads in memory"
+                        f"High SLOAD density ({sload_count} SLOADs, {jumpi_count} branches). "
+                        "Possible SLOAD inside loop; cache storage reads in memory"
                     ),
                     confidence="Low",
                 ))
@@ -2951,36 +2951,36 @@ def run_bytecode_evm_analysis(
     runs: list[StaticAnalysisRun] = []
 
     if skip_tools:
-        _log("skip_tools=True — skipping all external tools")
+        _log("skip_tools=True, so all external tools are skipped")
         return StaticAnalysis(runs=runs, notes=notes)
 
     if not bytecodes:
-        _log("no bytecode targets found — nothing to analyze")
+        _log("no bytecode targets found, so there is nothing to analyze")
         return StaticAnalysis(runs=runs, notes=notes)
 
     # ── Heimdall-rs ─────────────────────────────────────────────────────
     if which("heimdall"):
         runs.append(run_heimdall(bytecodes, repo, output_dir=output_dir))
     else:
-        _log("heimdall not found — skipping")
+        _log("heimdall not found, skipping")
 
     # ── Mythril bytecode mode ───────────────────────────────────────────
     if which("myth"):
         runs.append(run_mythril_bytecode(bytecodes, repo, output_dir=output_dir))
     else:
-        _log("mythril not found — skipping")
+        _log("mythril not found, skipping")
 
     # ── Panoramix ───────────────────────────────────────────────────────
     if which("panoramix"):
         runs.append(run_panoramix(bytecodes, repo, output_dir=output_dir))
     else:
-        _log("panoramix not found — skipping")
+        _log("panoramix not found, skipping")
 
     # ── EVM CFG Builder ─────────────────────────────────────────────────
     if which("evm-cfg-builder"):
         runs.append(run_evm_cfg_builder(bytecodes, repo, output_dir=output_dir))
     else:
-        _log("evm-cfg-builder not found — skipping")
+        _log("evm-cfg-builder not found, skipping")
 
     # ── EtherSolve (Java JAR, driven via `java -jar`) ───────────────────
     ethersolve_jar = _resolve_ethersolve_jar()
@@ -2991,7 +2991,7 @@ def run_bytecode_evm_analysis(
     else:
         # Unavailable (no java or no JAR) → skip entirely. A skipped tool records
         # no run at all, which is distinct from a clean 0-finding scan. (#1038)
-        _log("ethersolve unavailable (needs java + $ETHERSOLVE_JAR) — skipping")
+        _log("ethersolve unavailable (needs java + $ETHERSOLVE_JAR), skipping")
 
     # ── WhatsABI (npm install + node shim) ──────────────────────────────
     # run_whatsabi drives `npm install` + a `node` shim (WhatsABI has no CLI
@@ -2999,19 +2999,19 @@ def run_bytecode_evm_analysis(
     if which("npm") and which("node"):
         runs.append(run_whatsabi(bytecodes, repo, output_dir=output_dir))
     else:
-        _log("npm+node not found — skipping whatsabi")
+        _log("npm+node not found, skipping whatsabi")
 
     # ── EVMole ──────────────────────────────────────────────────────────
     if which("evmole"):
         runs.append(run_evmole(bytecodes, repo, output_dir=output_dir))
     else:
-        _log("evmole not found — skipping")
+        _log("evmole not found, skipping")
 
     # ── Ethpector ───────────────────────────────────────────────────────
     if which("ethpector"):
         runs.append(run_ethpector(bytecodes, repo, output_dir=output_dir))
     else:
-        _log("ethpector not found — skipping")
+        _log("ethpector not found, skipping")
 
     # ── Opcode Frequency (built-in) ────────────────────────────────────
     runs.append(run_opcode_frequency_analysis(
@@ -3060,7 +3060,7 @@ def run_bytecode_evm_analysis(
 
     # ── save summary ────────────────────────────────────────────────────
     summary_lines = [
-        "=== Phase 3.1.3 — Bytecode / EVM Analysis ===",
+        "=== Phase 3.1.3: Bytecode / EVM Analysis ===",
         "",
         f"Bytecode targets: {len(bytecodes)}",
         f"Tools run: {len(runs)}",

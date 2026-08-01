@@ -110,7 +110,7 @@ def _note_failure(env: Environment, label: str, rc: int, stderr: str) -> None:
         return
     first = next((ln.strip() for ln in stderr.splitlines() if ln.strip()), "")
     env.notes += (
-        f"{label} exited {rc} — its tallies are UNKNOWN, not zero"
+        f"{label} exited {rc}. Its tallies are UNKNOWN, not zero"
         + (f" ({redact(_bound(first))[:200]})" if first else "") + ".\n"
     )
 
@@ -251,7 +251,7 @@ def _foundry_install(env: Environment, repo: Path, output_dir: Path | None) -> N
     save_raw(output_dir, "forge-install", redact(_combine(r)))
     if r.returncode != 0:
         env.notes += (
-            f"forge install exited {r.returncode} — the build below ran without "
+            f"forge install exited {r.returncode}. The build below ran without "
             "(all) dependencies; compile errors may not be the target's.\n"
         )
 
@@ -384,7 +384,7 @@ def _hardhat_install(
     save_raw(output_dir, f"{mgr}-install", redact(_combine(r)))
     if r.returncode != 0:
         env.notes += (
-            f"{mgr} install exited {r.returncode} — the build below ran without "
+            f"{mgr} install exited {r.returncode}. The build below ran without "
             "(all) dependencies; compile errors may not be the target's.\n"
         )
 
@@ -740,7 +740,7 @@ def _soroban_coverage(env: Environment, repo: Path) -> str:
     ws = _find_soroban_workspace(repo)
 
     if not which("cargo-tarpaulin"):
-        _log("cargo-tarpaulin not found — skipping Soroban coverage")
+        _log("cargo-tarpaulin not found, skipping Soroban coverage")
         env.notes += (
             "cargo-tarpaulin not found. Install: cargo install cargo-tarpaulin\n"
         )

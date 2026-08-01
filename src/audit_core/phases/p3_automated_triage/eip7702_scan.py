@@ -193,7 +193,7 @@ def find_eip7702_issues(sources: list[tuple[str, str]]) -> list[Eip7702Issue]:
                         f"{name} (ERC-7914) pulls native ETH from a 7702-delegated "
                         "EOA without decrementing a per-spender native allowance; a "
                         "standing / unbounded allowance lets the spender drain the "
-                        "account's entire ETH balance across calls — decrement and "
+                        "account's entire ETH balance across calls. Decrement and "
                         "bound the native allowance"))
 
         if not is_delegation:
@@ -224,7 +224,7 @@ def find_eip7702_issues(sources: list[tuple[str, str]]) -> list[Eip7702Issue]:
                 "delegation target writes fixed (non-namespaced) storage "
                 "slots; re-delegating the EOA to a different implementation "
                 "reuses the same slots, so leftover state from a prior delegate "
-                "collides — use ERC-7201 namespaced storage"))
+                "collides. Use ERC-7201 namespaced storage"))
     return issues
 
 

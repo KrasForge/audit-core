@@ -164,6 +164,45 @@ def strip_code(text: str) -> str:
     return text
 
 
+def extract_comments(text: str, hash_comments: bool = True) -> str:
+    """The inverse of ``strip_code``: keep ONLY the comment prose.
+
+    ``strip_code`` exists so an inlined PoC is not scored as English. That is
+    right for the *code* and wrong for the *comments*, because p8 inlines the
+    PoC file verbatim into the submission (``immunefi_reports.py``), so every
+    comment a PoC author writes is read by a triager. Those comments were the
+    one report-facing surface with no linter at all.
+
+    Rewriting them is also safe in a way rewriting the PoC is not. "Never
+    rewrite a PoC, it is evidence" is a rule about code: edit the code and the
+    proof no longer proves the same thing. A comment does not compile and does
+    not affect the assertion.
+
+    Use this as a SEPARATE lens. Never fold the result back into a document's
+    score, which is the exact mismeasurement ``strip_code`` was added to fix.
+
+    Set ``hash_comments=False`` for markdown, where ``#`` starts a heading and
+    not a comment. A report that embeds a PoC in a fence still wants the ``//``
+    lines out of that fence, so the two rules are separable.
+    """
+    out: list[str] = []
+    # Block comments, natspec included.
+    for body in re.findall(r"/\*+(.*?)\*/", text, flags=re.S):
+        out.append(re.sub(r"(?m)^\s*\*+\s?", "", body))
+    # Line comments. `(?<!:)` keeps a URL ("https://…") from reading as one.
+    out.extend(re.findall(r"(?m)^\s*/{2,4}\s?(.*)$", text))
+    out.extend(re.findall(r"(?m)(?<=\S)[ \t]+(?<!:)/{2,4}\s?(.*)$", text))
+    if hash_comments:
+        out.extend(re.findall(r"(?m)^\s*#\s?(.*)$", text))
+    # SPDX and pragma lines are machine directives that happen to sit in a
+    # comment. Every Solidity file has one, so counting them just adds a fixed
+    # offset to every score.
+    return "\n".join(
+        line for line in out
+        if line.strip() and not line.lstrip().startswith(("SPDX-License-Identifier", "spell-checker"))
+    )
+
+
 def sentences(text: str) -> list[str]:
     output: list[str] = []
     for line in text.splitlines():
@@ -296,8 +335,21 @@ def lint(text: str) -> dict[str, object]:
 
 
 def main(arguments: list[str]) -> int:
+    # `--comments` scores ONLY the comment prose in the file. Use it on a PoC:
+    # p8 inlines the PoC verbatim into the submission, so its comments are read
+    # by a triager, and they are the one report-facing text the default mode
+    # deliberately throws away. The two numbers are not comparable, and the
+    # comment score must never be folded into a document's score.
+    comments_only = "--comments" in arguments
+    arguments = [a for a in arguments if a != "--comments"]
+
+    def measure(text: str, path: str = "") -> dict[str, object]:
+        if not comments_only:
+            return lint(text)
+        return lint(extract_comments(text, hash_comments=not path.endswith(".md")))
+
     if not arguments:
-        print(json.dumps(lint(sys.stdin.read()), indent=2))
+        print(json.dumps(measure(sys.stdin.read()), indent=2))
         return 0
 
     paths: list[str] = []
@@ -309,7 +361,7 @@ def main(arguments: list[str]) -> int:
 
     for path in paths:
         with open(path, encoding="utf-8") as handle:
-            result = lint(handle.read())
+            result = measure(handle.read(), path)
         print(
             f"{os.path.basename(path):32} "
             f"words={result['words']:4d} "

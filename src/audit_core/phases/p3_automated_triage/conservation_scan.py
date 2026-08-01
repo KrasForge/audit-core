@@ -156,7 +156,7 @@ def find_conservation_issues(sources: list[tuple[str, str]]) -> list[Conservatio
                     out.append(ConservationIssue(
                         contract.name, fn.name, fn.line, "inflation",
                         "credits value (mint / balance increase) with no matching debit "
-                        "or inflow — value is duplicated off the conservation law",
+                        "or inflow, so value is duplicated off the conservation law",
                     ))
     return out
 

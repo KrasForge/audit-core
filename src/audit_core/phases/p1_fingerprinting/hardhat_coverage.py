@@ -480,11 +480,11 @@ def run_hardhat_coverage(
         notes.append(f"NOTE: {degraded}.")
     if not records:
         notes.append(
-            "NOTE: no coverage data parsed — coverage is UNKNOWN here, not clean.",
+            "NOTE: no coverage data parsed. Coverage is UNKNOWN here, not clean.",
         )
 
     lines = [
-        "=== Phase 1.5.2 — Hardhat Coverage Analysis ===",
+        "=== Phase 1.5.2: Hardhat Coverage Analysis ===",
         "",
         *([*notes, ""] if notes else []),
         f"Contracts scanned: {len(records)}",
@@ -514,7 +514,7 @@ def run_hardhat_coverage(
             f"  {r['file']}: line={r['line']}% stmt={r['statement']}% "
             f"branch={r['branch']}% func={r['function']}%"
             for r in records
-        ] or ["  (none — hardhat not available or failed)"]),
+        ] or ["  (none: hardhat not available or failed)"]),
     ]
     save_raw(output_dir, "hardhat-coverage-analysis", "\n".join(lines))
 

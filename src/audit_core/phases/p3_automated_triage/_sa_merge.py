@@ -37,7 +37,7 @@ __all__ = [
 #: because that is the distinction the reader keeps losing: a detector that saw
 #: no files decided *nothing*, and must not be read as having found nothing.
 EMPTY_CORPUS_NOTE = (
-    "analysed 0 in-scope Solidity files — this result is UNDECIDED, not clean. "
+    "analysed 0 in-scope Solidity files. This result is UNDECIDED, not clean. "
     "No source was enumerated under this repo root (no src/ or contracts/ dir, "
     "and no nested project root found). Point the tool at the directory that "
     "holds the contracts, or record the gap explicitly."

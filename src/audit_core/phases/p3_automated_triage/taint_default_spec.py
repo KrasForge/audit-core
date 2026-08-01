@@ -178,7 +178,7 @@ def derive_default_spec(sources: list[tuple[str, str]]) -> DefaultSpec:
         derivedFrom=(
             f"{len(params)} entrypoint parameter(s) as bare-name sources and "
             f"{len(sinks)} value-holding state variable(s) as Contract.qualified "
-            f"sinks, read from the AST — not inferred from the site-level p1 "
+            f"sinks, read from the AST, not inferred from the site-level p1 "
             f"artefacts (#3280's objection does not apply to parameter names)"
         ),
     )
@@ -190,7 +190,7 @@ SPEC_CONVENTION = (
     "Slither's data-dependency output uses TWO naming forms: function "
     "parameters and locals appear BARE (`amount`), state variables appear "
     "QUALIFIED (`TransactionManager.routerBalances`). So sources must be bare "
-    "and sinks must be `Contract.stateVar` — e.g. "
+    "and sinks must be `Contract.stateVar`, e.g. "
     '{"sources": ["amount"], "sinks": ["TransactionManager.routerBalances"]}. '
     "Mixing the forms up matches nothing. There is no `Contract.function:var` "
     "form."

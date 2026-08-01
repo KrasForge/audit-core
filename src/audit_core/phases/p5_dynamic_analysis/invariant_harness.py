@@ -741,7 +741,7 @@ def ghost_invariants(
         f"{handler}.{_GHOST_DEPOSITS}() <= {instance}.{total}() "
         f"+ {handler}.{_GHOST_WITHDRAWALS}()",
         "everything the handler deposited is still held by the protocol or was "
-        "withdrawn — a credit granted without the assets arriving breaks it "
+        "withdrawn. A credit granted without the assets arriving breaks it "
         "(a legitimate fee or donation sink that moves assets out of "
         f"{total}() will also trip it; triage the counterexample's trace)",
     )]
@@ -1068,7 +1068,7 @@ def _deploy_target(
     args = ", ".join(_ctor_default_value(t) for t in constructor_params)
     return [
         f"        // TODO: {target_contract} has a {len(constructor_params)}-arg "
-        "constructor — type-default arguments are used below; replace with "
+        "constructor. Type-default arguments are used below; replace with "
         "realistic values.",
         f"        target = new {target_contract}({args});",
     ]
@@ -1239,7 +1239,7 @@ def _to_unimplemented_runs(failures: list[dict]) -> list[dict]:
             "method": _METHOD, "tool": "forge", "target": "Invariants",
             "property": f["name"], "result": "unimplemented",
             "counterexample": "", "duration": "", "coverage": "",
-            "notes": "invariant stub not encoded — not a violation",
+            "notes": "invariant stub not encoded, not a violation",
         }
         for f in failures
         if _is_unimplemented(f)
@@ -1277,7 +1277,7 @@ def run_invariants(
     # phantom high-severity "violation" from an unbuildable scaffold. (#1308)
     if proc.returncode != 0 and not failures and not _tests_executed(text):
         result["skippedReason"] = (
-            "forge build/setup failed — invariant suite not executed")
+            "forge build/setup failed, invariant suite not executed")
         return result
     # The "tests actually ran" guard was applied only on a NON-ZERO exit, so a
     # `forge test` that exits 0 without executing anything — nothing matched
@@ -1290,9 +1290,9 @@ def run_invariants(
     # (#2261, #1279)
     if not failures and not _tests_executed(text):
         result["skippedReason"] = (
-            "forge executed no tests (nothing matched the invariant suite path) "
-            "— campaign not run; an absence of violations here is unverified, "
-            "not a clean result")
+            "forge executed no tests (nothing matched the invariant suite path). "
+            "The campaign was not run, and an absence of violations here is "
+            "unverified, not a clean result")
         return result
     result["ran"] = True
     violations = _to_violations(failures)
@@ -1445,7 +1445,7 @@ def write_harness(
         "role": (
             "regression net + structural net: a property per confirmed finding, "
             "plus the structural families the target's own shape supports. NOT a "
-            "discovery tool — generic invariant generation reaches ~12% of real "
+            "discovery tool: generic invariant generation reaches ~12% of real "
             "bugs by construction."
         ),
         "coverageAgainstReachable": (

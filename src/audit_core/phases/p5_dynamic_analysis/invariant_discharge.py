@@ -329,8 +329,8 @@ def run_invariant_discharge(
             preservation=preservation,
             note=(
                 "tautology only over unbounded reals: the abstraction has no "
-                "uint256 wraparound, so this is a real underflow property — "
-                "keep it for the fuzz lane"
+                "uint256 wraparound, so this is a real underflow property. "
+                "Keep it for the fuzz lane"
                 if subtractive else ""
             ),
         ))

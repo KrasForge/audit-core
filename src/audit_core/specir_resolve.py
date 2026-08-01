@@ -107,4 +107,4 @@ def check_emittable(term: Term, sources: list[tuple[str, str]]) -> tuple[bool, s
     result = resolve_against_sources(term, sources)
     if result.ok:
         return True, ""
-    return False, f"{pretty(term)} — {result.reason()}"
+    return False, f"{pretty(term)}: {result.reason()}"

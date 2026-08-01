@@ -222,7 +222,7 @@ def generate_annotations(
                 "expr": "",
                 "text": (
                     f"// TODO: Scribble annotation for '{inv.id}' references "
-                    f"'{bad_member}', a public state variable — in-contract it is "
+                    f"'{bad_member}', a public state variable. In-contract it is "
                     f"not callable, so rewrite the expression to read it directly "
                     f"(e.g. {bad_member} or {bad_member}[key])."
                 ),

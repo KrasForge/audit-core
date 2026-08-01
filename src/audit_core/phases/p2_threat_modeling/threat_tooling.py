@@ -219,7 +219,7 @@ def run_pytm(
         if not c.is_file():
             continue
         if not _is_pytm_model(c):
-            _log(f"{c.name} does not import pytm — not executing it")
+            _log(f"{c.name} does not import pytm, so it is not executed")
             continue
         model_file = c
         break
@@ -232,7 +232,7 @@ def run_pytm(
     if not gate.allowed:
         # Record *why* nothing ran: a model exists, so a silent None here would
         # read as "the target has no threat-model-as-code". (#2486)
-        reason = f"pytm model {model_file.name} NOT executed — {gate.reason}"
+        reason = f"pytm model {model_file.name} NOT executed: {gate.reason}"
         save_raw(output_dir, "pytm", reason)
         _log(reason)
         return None
@@ -554,7 +554,7 @@ _STRIDE_MATRIX: list[tuple[str, str, str, str, tuple[str, ...]]] = [
         "spoofing",
         "spoofing / auth-bypass",
         "signature-replay",
-        "Boundary trusts an identity it never verifies — tx.origin auth, "
+        "Boundary trusts an identity it never verifies: tx.origin auth, "
         "unbound ecrecover, replayable signatures, or a forged callback source",
         (
             "auth", "tx.origin", "signature", "signed", "ecrecover", "permit",
@@ -568,7 +568,7 @@ _STRIDE_MATRIX: list[tuple[str, str, str, str, tuple[str, ...]]] = [
         "tampering",
         "tampering / unprotected-setter",
         "price-manipulation",
-        "State or parameters that should be fixed can be moved — unprotected "
+        "State or parameters that should be fixed can be moved: unprotected "
         "setters, donation/price skew, delegatecall storage collision, or "
         "unvalidated oracle input",
         (
@@ -583,7 +583,7 @@ _STRIDE_MATRIX: list[tuple[str, str, str, str, tuple[str, ...]]] = [
         "repudiation",
         "repudiation / missing-events",
         "missing-events",
-        "Privileged or state-changing action may not be attributable — missing "
+        "Privileged or state-changing action may not be attributable: missing "
         "or under-parameterised events blind off-chain monitoring",
         (
             "event", "emit", "log", "admin", "owner", "privileged", "upgrade",
@@ -595,7 +595,7 @@ _STRIDE_MATRIX: list[tuple[str, str, str, str, tuple[str, ...]]] = [
         "information-disclosure",
         "info-disclosure / on-chain-secret",
         "on-chain-secret",
-        "Design relies on secrecy of on-chain data — private vars, a weak "
+        "Design relies on secrecy of on-chain data: private vars, a weak "
         "commit-reveal, or sealed bids exposed in the mempool",
         (
             "private", "secret", "commit", "reveal", "auction", "sealed",
@@ -607,7 +607,7 @@ _STRIDE_MATRIX: list[tuple[str, str, str, str, tuple[str, ...]]] = [
         "denial-of-service",
         "dos / griefing",
         "unbounded-loop",
-        "A cheap action makes an expensive-to-others function unusable — "
+        "A cheap action makes an expensive-to-others function unusable: "
         "unbounded loops, reverting push payments, or storage-slot exhaustion",
         (
             "loop", "batch", "queue", "unbounded", "gas", "grief", "push",
@@ -620,7 +620,7 @@ _STRIDE_MATRIX: list[tuple[str, str, str, str, tuple[str, ...]]] = [
         "elevation-of-privilege",
         "eop / privilege-escalation",
         "access-control",
-        "An unprivileged actor gains privileged capability — delegatecall to "
+        "An unprivileged actor gains privileged capability: delegatecall to "
         "attacker logic, a reinit/unprotected initializer, or role escalation",
         (
             "delegatecall", "initialize", "initializer", "proxy",
@@ -678,7 +678,7 @@ def run_stride_matrix(
             if not any(kw in text for kw in keywords):
                 continue  # empty cell — a defensible N/A for this boundary
             clusters.append(RiskCluster(
-                name=f"{b_name} — {label}",
+                name=f"{b_name}: {label}",
                 description=f"{framing} [{category}]",
                 risks=[category],
                 relatedBoundaries=[b_name],
@@ -1157,7 +1157,7 @@ _register("governance", "governance-takeover", _or("Governance takeover", [
 
 # Lending
 _register("lending", "lending-exploit", _or("Exploit lending protocol", [
-    _leaf("Oracle manipulation → bad liquidation price", feasibility="high"),
+    _leaf("Oracle manipulation gives a bad liquidation price", feasibility="high"),
     _leaf("Bad debt accumulation via dust positions", feasibility="medium"),
     _leaf("Interest rate manipulation via flash loan utilization spike", feasibility="medium"),
     _leaf("Liquidation bonus exceeds collateral (underwater position)", feasibility="medium"),
@@ -1181,7 +1181,7 @@ _register("soroban-auth", "soroban-auth-bypass", _or("Bypass Soroban authorizati
     _leaf("Impersonate admin via unchecked Address parameter", feasibility="high"),
     _leaf("Bypass multi-sig by calling sub-invocations directly", feasibility="medium"),
     _leaf("Auth context not verified for cross-contract calls", feasibility="medium"),
-    _leaf("Stale admin after transfer — no two-step handover", feasibility="medium"),
+    _leaf("Stale admin after transfer, with no two-step handover", feasibility="medium"),
 ]))
 
 # Soroban cross-contract invocation
@@ -1210,7 +1210,7 @@ _register("soroban-storage", "soroban-ttl-exploit", _or(
 _register("soroban-upgrade", "soroban-wasm-upgrade-exploit", _or(
     "Exploit WASM upgrade mechanism", [
         _leaf("Upgrade function callable without admin auth", feasibility="high"),
-        _leaf("No event emitted on upgrade — silent takeover", feasibility="medium"),
+        _leaf("No event emitted on upgrade, so takeover is silent", feasibility="medium"),
         _leaf("Storage layout incompatibility after upgrade", feasibility="high"),
         _leaf("Race between upgrade and pending transactions", feasibility="medium"),
         _leaf("Malicious WASM deployed via compromised build pipeline", feasibility="low"),
@@ -1237,7 +1237,7 @@ _register("soroban-resource", "soroban-resource-exhaustion", _or(
 # "Protocol ↔ EIP-712 / Permit — known exploit pattern: bridge-exploit" got a
 # full bridge attack tree. Keep the boundary half (real evidence), drop the
 # label half. (#3292)
-_PATTERN_LABEL = " — known exploit pattern:"
+_PATTERN_LABEL = ", known exploit pattern:"
 
 
 def _cluster_evidence(name: object) -> str:
@@ -1854,7 +1854,7 @@ def run_threat_tooling(
     # Summary
     active_tools = [k for k, v in tool_outputs.items() if v]
     lines = [
-        "=== Phase 2.1.4 — Threat Modeling Tooling ===",
+        "=== Phase 2.1.4: Threat Modeling Tooling ===",
         "",
         f"New risk clusters from tools: {len(new_clusters)}",
         f"STRIDE matrix clusters: {len(stride_matrix_clusters)}",

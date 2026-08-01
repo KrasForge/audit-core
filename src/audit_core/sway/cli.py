@@ -181,7 +181,7 @@ def _cmd_sway_abi(args: argparse.Namespace) -> None:
     else:
         payload = {
             "program_type": "", "functions": [], "configurables": [],
-            "note": "no forc ABI (out/*/<name>-abi.json) found — run `forc build` first",
+            "note": "no forc ABI (out/*/<name>-abi.json) found: run `forc build` first",
         }
 
     output_dir = args.output_dir or (program / _DEFAULT_OUTPUT_DIR)
@@ -448,7 +448,7 @@ def register(sub: argparse._SubParsersAction) -> None:
         "sway-prove",
         help=(
             "Generate Sway #[test] invariant property-harnesses from the p2 threat "
-            "model (the pragmatic prover substitute — no formal prover for Sway)"
+            "model (the pragmatic prover substitute, as Sway has no formal prover)"
         ),
     )
     p_prove.add_argument(

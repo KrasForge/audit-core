@@ -88,20 +88,20 @@ _TYPE_CLASSIFIERS: tuple[tuple[str, Callable[[str], bool]], ...] = (
 # machine-checkable template whose library expression was not bound on this target.
 _DESCRIPTIONS: dict[str, str] = {
     "vault_inflation_first_depositor": (
-        "no virtual-shares / decimals-offset defence — a first depositor can "
+        "no virtual-shares / decimals-offset defence: a first depositor can "
         "donate to inflate the share price and steal later deposits; fuzz a "
         "deposit-after-donation sequence and assert no depositor loses value"),
     "share_price_monotone": (
-        "the vault takes a fee-on-transfer asset — assert the share price does not "
+        "the vault takes a fee-on-transfer asset: assert the share price does not "
         "decrease across a deposit/withdraw that receives fewer tokens than sent"),
     "oracle_price_bounds": (
-        "a consumed price must be bounded and fresh — assert staleness, min/max, "
+        "a consumed price must be bounded and fresh: assert staleness, min/max, "
         "and non-zero on every oracle read"),
     "upgrade_storage_layout_stable": (
-        "an upgradeable contract — assert the storage layout is append-only across "
+        "an upgradeable contract: assert the storage layout is append-only across "
         "the upgrade (no slot collision / gap exhaustion)"),
     "cross_chain_value_conservation": (
-        "value crosses a domain boundary — assert Σ(value) is conserved across "
+        "value crosses a domain boundary: assert Σ(value) is conserved across "
         "instances and no message replays (drive with the two-instance relay "
         "harness, #1977)"),
     "restaking_exchange_rate_positive":

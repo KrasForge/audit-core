@@ -44,13 +44,13 @@ _FINDING_FIELDS = ("title", "impact", "description", "attackScenario",
 _SUMMARY_FIELDS = ("executiveSummary", "systemOverview")
 
 _SCHEMA_HINT: dict[str, str] = {
-    "title": "string — concise finding title",
-    "impact": "string — concrete, quantified where possible",
-    "description": "string — 1-2 paragraph narrative of the vulnerability",
-    "attackScenario": "string — the step-by-step exploit path",
-    "recommendation": "string — the concrete fix",
-    "executiveSummary": "string — (summary task) narrative of the engagement",
-    "systemOverview": "string — (summary task) what the system does + trust model",
+    "title": "string: concise finding title",
+    "impact": "string: concrete, quantified where possible",
+    "description": "string: 1-2 paragraph narrative of the vulnerability",
+    "attackScenario": "string: the step-by-step exploit path",
+    "recommendation": "string: the concrete fix",
+    "executiveSummary": "string: (summary task) narrative of the engagement",
+    "systemOverview": "string: (summary task) what the system does + trust model",
 }
 
 _INSTRUCTIONS = (
@@ -116,7 +116,7 @@ def prepare_report_writeup_tasks(
 
     note = (
         f"{len(tasks)} report-writeup task(s) prepared for the connected agent"
-        if tasks else "no report-prep findings — run 8A report-prep first"
+        if tasks else "no report-prep findings. Run 8A report-prep first"
     )
     _log(note)
     result = ReportWriteupTasks(

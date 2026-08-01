@@ -105,6 +105,59 @@ class TestProseIsStillScored:
         assert v["banned_word"] > 0 and v["marketing_adjective"] > 0
 
 
+class TestCommentsLens:
+    """The inverse of `strip_code`, for PoC comments.
+
+    p8 inlines the PoC verbatim into the submission, so its comments are read by
+    a triager. The default mode strips them, which left the one report-facing
+    surface with no linter at all. Measured on a real PoC
+    (`PoCB_PoolDesync.t.sol`): default mode sees 13 words, the comments lens
+    sees 359.
+    """
+
+    _POC = (
+        "// SPDX-License-Identifier: UNLICENSED\n"
+        "pragma solidity 0.8.20;\n"
+        "/// @notice We utilize a comprehensive approach to demonstrate the bug.\n"
+        "contract E {\n"
+        '    string url = "https://example.com/not-a-comment";\n'
+        "    function t() public {  // Additionally, the guard is seamless.\n"
+        "        target.call();\n"
+        "    }\n"
+        "}\n"
+    )
+
+    def test_comment_prose_is_scored(self):
+        v = ste.lint(ste.extract_comments(self._POC))["violations"]
+        assert v["banned_word"] > 0, "comment prose must be scored"
+        assert v["marketing_adjective"] > 0
+
+    def test_code_is_not_scored(self):
+        text = ste.extract_comments(self._POC)
+        assert "pragma solidity" not in text
+        assert "target.call()" not in text
+
+    def test_a_url_is_not_read_as_a_comment(self):
+        """`https://` contains `//`. Counting it would score every link."""
+        assert "example.com" not in ste.extract_comments(self._POC)
+
+    def test_spdx_is_excluded(self):
+        """Every Solidity file has one, so it is a fixed offset, not prose."""
+        assert "UNLICENSED" not in ste.extract_comments(self._POC)
+
+    def test_markdown_headings_are_not_comments(self):
+        """`#` starts a heading in markdown and a comment in Python."""
+        md = "# A Heading\n\nSome prose.\n"
+        assert ste.extract_comments(md, hash_comments=False).strip() == ""
+        assert "A Heading" in ste.extract_comments(md, hash_comments=True)
+
+    def test_the_lens_finds_glyphs_the_default_mode_hides(self):
+        """The reason this exists: a dash in a PoC comment ships to a triager."""
+        poc = "contract E {\n    // The guard fires — the pool desyncs.\n}\n"
+        assert ste.lint(poc)["violations"]["em_dash"] == 0
+        assert ste.lint(ste.extract_comments(poc))["violations"]["em_dash"] == 1
+
+
 class TestPossessivesAreNotContractions:
     """`'s` is possessive far more often than it is a contraction.
 

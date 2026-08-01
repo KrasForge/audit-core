@@ -406,7 +406,7 @@ def _run_cloc(source_root: Path, lang: str = "Solidity") -> dict | None:
 def _run_slither_summary(repo: Path) -> str | None:
     """Run slither --print human-summary, return stdout."""
     if not which("slither"):
-        _log("slither not found — skipping")
+        _log("slither not found, skipping")
         return None
     _log("slither --print human-summary")
     r = run(
@@ -423,10 +423,10 @@ def _run_slither_summary(repo: Path) -> str | None:
 def _run_sol2uml(source_root: Path, output_dir: Path) -> str | None:
     """Generate UML class diagram. Returns output path or None."""
     if not which("sol2uml"):
-        _log("sol2uml not found — skipping")
+        _log("sol2uml not found, skipping")
         return None
     out_file = output_dir / "fingerprint-class.svg"
-    _log(f"sol2uml class → {out_file}")
+    _log(f"sol2uml class writes {out_file}")
     r = run(
         ["sol2uml", "class", str(source_root), "-o", str(out_file)],
         cwd=source_root,
@@ -461,7 +461,7 @@ def _run_forge_doc(repo: Path, output_dir: Path) -> str | None:
 def _run_solidity_metrics(source_root: Path, output_dir: Path) -> dict | None:
     """Run ``solidity-metrics`` and return parsed JSON, or None."""
     if not which("solidity-metrics"):
-        _log("solidity-metrics not found — skipping")
+        _log("solidity-metrics not found, skipping")
         return None
     _log("solidity-metrics")
     sol_files = list(source_root.rglob("*.sol"))

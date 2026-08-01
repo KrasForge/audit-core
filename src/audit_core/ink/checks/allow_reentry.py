@@ -35,8 +35,8 @@ class AllowReentryFlag:
                     severity="high",
                     confidence=0.6,
                     message=(
-                        "cross-contract call enables ALLOW_REENTRY; reentrancy is "
-                        "re-opened — guard state or drop the flag"
+                        "cross-contract call enables ALLOW_REENTRY, which re-opens "
+                        "reentrancy. Guard state or drop the flag"
                     ),
                     file=sf.path,
                     line=sf.text.count("\n", 0, m.start()) + 1,

@@ -392,7 +392,7 @@ def families_for(facts: StructuralFacts) -> list[FamilyInvariant]:
             id="fam-bounded-growth",
             family="liveness",
             description=(
-                f"No holder's `{name}` list grows without bound — an exit path "
+                f"No holder's `{name}` list grows without bound: an exit path "
                 "that iterates it must stay under the block gas limit."
             ),
             term=le(get("handler", "maxListLen"), lit(256)),

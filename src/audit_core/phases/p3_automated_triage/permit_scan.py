@@ -177,7 +177,7 @@ def find_permit_issues(sources: list[tuple[str, str]]) -> list[PermitIssue]:
                         line + body.count("\n", 0, mc.start()),
                         "permit(...)",
                         f"{name} submits a user's EIP-2612 `permit` and then acts "
-                        "on it in the same call, with no try/catch — anyone can "
+                        "on it in the same call, with no try/catch. Anyone can "
                         "relay that signed permit, so an attacker front-runs it, "
                         "consumes the nonce, and this permit reverts, failing the "
                         "whole tx (griefing DoS). Wrap the permit in try/catch or "
@@ -196,7 +196,7 @@ def find_permit_issues(sources: list[tuple[str, str]]) -> list[PermitIssue]:
                     f"function {name}",
                     f"{name} does not consume the Permit2 unordered nonce "
                     "(no nonceBitmap / _useUnorderedNonce); the signed "
-                    "SignatureTransfer can be replayed — flip the nonce bit "
+                    "SignatureTransfer can be replayed. Flip the nonce bit "
                     "before transferring, and enforce the signed "
                     "spender/amount/deadline"))
 
@@ -207,7 +207,7 @@ def find_permit_issues(sources: list[tuple[str, str]]) -> list[PermitIssue]:
                     f"function {name}",
                     f"{name} never binds the `witness` into the signed digest; "
                     "the signature authorizes an action the signer never agreed "
-                    "to — hash the witness (with its witnessTypeString) into the "
+                    "to. Hash the witness (with its witnessTypeString) into the "
                     "EIP-712 struct hash that is verified"))
 
             # 9.11 — AllowanceTransfer permit ignores expiration → a standing,
@@ -222,8 +222,8 @@ def find_permit_issues(sources: list[tuple[str, str]]) -> list[PermitIssue]:
                     "permit2-allowance-expiration-ignored", path, line,
                     f"function {name}",
                     f"{name} sets a Permit2 allowance without honouring the signed "
-                    "`expiration`; the time-boxed allowance becomes a standing one "
-                    "— store and enforce PermitDetails.expiration (and consume the "
+                    "`expiration`; the time-boxed allowance becomes a standing one. "
+                    "Store and enforce PermitDetails.expiration (and consume the "
                     "ordered nonce)"))
     return issues
 

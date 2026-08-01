@@ -433,7 +433,7 @@ def _cached_domain_issue(path: str, text: str) -> EncodingIssue | None:
             "DOMAIN_SEPARATOR is computed once and cached (immutable / in the "
             "constructor) with no `block.chainid`-change rebuild path; after a "
             "chain fork the contract verifies against the wrong domain and a "
-            "pre-fork signature replays — rebuild the separator when "
+            "pre-fork signature replays. Rebuild the separator when "
             "`block.chainid` differs from the cached chain id (signature-replay)"))
 
 

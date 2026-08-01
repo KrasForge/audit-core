@@ -297,7 +297,7 @@ def _token_compat_summary(entries: list) -> dict:
         "undetermined": undetermined,
         "examined": bool(entries),
         "coverage": (
-            "no value-moving function was found in the in-scope sources — this "
+            "no value-moving function was found in the in-scope sources. This "
             "is 'nothing was examined', NOT 'no token-compatibility risk'"
             if not entries
             else f"{len(entries)} value-moving function(s) examined; "
@@ -1100,7 +1100,7 @@ def composability_outcomes(
             precondition=_precondition_present(sources, _PERMIT2_PRECONDITION),
             finding_count=permit2_count,
             reason="no Permit2 import, interface or signature-transfer selector "
-                   "in the in-scope sources — there is no Permit2 surface to "
+                   "in the in-scope sources, so there is no Permit2 surface to "
                    "examine",
         ),
         "readOnlyReentrancy": scan_outcome(
@@ -1108,8 +1108,8 @@ def composability_outcomes(
                 sources, _RO_REENTRANCY_PRECONDITION,
             ),
             finding_count=ro_reentrancy_count,
-            reason="no public view derives a value from a balance/reserve — "
-                   "without one there is no stale read for a read-only "
+            reason="no public view derives a value from a balance/reserve. "
+                   "Without one there is no stale read for a read-only "
                    "reentrancy to exploit",
         ),
         "integrationHazards": scan_outcome(

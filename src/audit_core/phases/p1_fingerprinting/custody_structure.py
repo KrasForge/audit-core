@@ -257,7 +257,7 @@ def extract_custody(sources: list[tuple[str, str]]) -> dict:
             # A ledger nothing writes is a finding, not a reason to hide the row.
             "unwrittenLedgers": unwritten,
             "note": (
-                "no value-holding state variable was found — this is 'nothing "
+                "no value-holding state variable was found. This is 'nothing "
                 "was located', not 'this contract holds no value'"
                 if not ledgers else
                 f"{len(ledgers)} ledger(s) located with their credit/debit sites"

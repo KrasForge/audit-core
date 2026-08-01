@@ -141,9 +141,9 @@ def run_message_catalog(
         isinstance(p, dict) and p.get("pattern") == "retry" for p in patterns
     )
     retry_note = (
-        "retry/recovery path detected — a failed message can be re-driven locally"
+        "retry/recovery path detected: a failed message can be re-driven locally"
         if has_retry else
-        "no retry/recovery path detected — a failed message may wedge the channel"
+        "no retry/recovery path detected: a failed message may wedge the channel"
     )
 
     # Best-effort payload shape: the nearest encode site (same file as the send).
@@ -215,7 +215,7 @@ def run_message_catalog(
                 peerAuthenticated=peer_auth,
                 failable=failable,
                 notes=(
-                    "no local receive handler — delivered to a remote instance; "
+                    "no local receive handler: delivered to a remote instance; "
                     + retry_note
                 ),
             ))
@@ -261,7 +261,7 @@ _INVARIANT_FAMILIES: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
     (
         "valuation-coherence",
         "Each instance values assets with the RIGHT chain's rate / token / "
-        "decimals — a cross-chain op must not price with the local exchange rate "
+        "decimals. A cross-chain op must not price with the local exchange rate "
         "or decimals when the value originated on another chain.",
         "value(op, chainA) == value_using(rate[chainA], decimals[chainA])",
         ("H-4", "H-5", "H-11", "H-14", "H-19", "H-22"),
@@ -389,13 +389,13 @@ def run_cross_instance_invariants(
                 conf = f"bound to target state: {ledger}"
             elif parameterised:
                 bound = expr
-                conf = ("template — no value-holding state found to bind; "
+                conf = ("template: no value-holding state found to bind; "
                         "instantiate before checking")
             else:
                 # Not parameterised by state at all: a structural schema the p5
                 # two-instance harness must still be wired to concrete calls.
                 bound = expr
-                conf = "schema — not parameterised by state; wire in the harness"
+                conf = "schema: not parameterised by state; wire in the harness"
             invariants.append(CrossInstanceInvariant(
                 id=f"XI-{idx:03d}",
                 family=family,
@@ -413,7 +413,7 @@ def run_cross_instance_invariants(
     note = (
         f"{len(invariants)} cross-instance invariant(s) across {n} instance(s)"
         if invariants else
-        f"target spans {n} instance(s) — no cross-instance invariants "
+        f"target spans {n} instance(s): no cross-instance invariants "
         f"(single-instance or no multi-chain surface detected)"
     )
     _log(note)

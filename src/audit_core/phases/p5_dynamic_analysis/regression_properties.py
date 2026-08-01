@@ -160,7 +160,7 @@ def regression_properties(
             unmapped.append(Unmapped(
                 findingId=fid, findingTitle=title, mechanisms=mechanisms,
                 reason=no_oracle or (
-                    "no recognised consequence class — this reads as an S-class "
+                    "no recognised consequence class: this reads as an S-class "
                     "bug (needs a high-level semantic spec), which no generic "
                     "oracle reaches"
                 ),
@@ -174,7 +174,7 @@ def regression_properties(
                 reason=(
                     f"{family_id} is the right consequence class, but this target "
                     f"has no structure to anchor it to (no ledger / list / "
-                    f"caller-chosen approval found) — emitting it against nothing "
+                    f"caller-chosen approval found). Emitting it against nothing "
                     f"would produce a property that cannot fail for the right "
                     f"reason"
                 ),
@@ -248,7 +248,7 @@ def build_report(
             "unmappedCount": len(unmapped),
             "note": (
                 "a regression property comes from a CONFIRMED finding, not from a "
-                "protocol guess — this is where property-based testing earns its "
+                "protocol guess. This is where property-based testing earns its "
                 "keep. An unmapped finding is the expected case, not a defect: "
                 "62% of real bugs need a high-level semantic spec that no generic "
                 "oracle reaches."

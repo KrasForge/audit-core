@@ -207,7 +207,7 @@ def _cmd_soroban_spec(args: argparse.Namespace) -> None:
         payload = {
             "functions": [],
             "udts": [],
-            "note": "no contractspecv0 section found — build the contract "
+            "note": "no contractspecv0 section found. Build the contract "
                     "(cargo build --target wasm32-unknown-unknown --release) first",
         }
 
@@ -602,8 +602,8 @@ def register(sub: argparse._SubParsersAction) -> None:
 
     p_run = sub.add_parser(
         "soroban-run",
-        help="Run the whole Soroban pack pipeline (init → fingerprint → "
-             "threat-model → detect → exploit-gen → kani → bridge) with one command",
+        help="Run the whole Soroban pack pipeline (init, fingerprint, "
+             "threat-model, detect, exploit-gen, kani, bridge) with one command",
     )
     p_run.add_argument("program", type=Path, help="Path to the Soroban contract / workspace")
     p_run.add_argument(

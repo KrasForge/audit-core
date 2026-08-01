@@ -869,8 +869,8 @@ def _analyze_backward_transitions(machines: list[StateMachine]) -> list[StateMac
                         toState=t.toState,
                         description=(
                             f"Function {t.function} transitions backward from "
-                            f"{t.fromState} (#{from_idx}) to {t.toState} (#{to_idx}) — "
-                            f"may allow re-entry into earlier lifecycle phase"
+                            f"{t.fromState} (#{from_idx}) to {t.toState} (#{to_idx}), "
+                            f"which may allow re-entry into earlier lifecycle phase"
                         ),
                     ))
     return risks
@@ -924,7 +924,7 @@ def _analyze_temporal_ordering(
                     toState=t.toState,
                     description=(
                         f"Function {t.function} uses block.timestamp during "
-                        f"state transition — timing manipulation risk"
+                        f"state transition: timing manipulation risk"
                     ),
                 ))
     return risks
@@ -954,7 +954,7 @@ def _analyze_cross_contract_coupling(
                     toState=t.toState,
                     description=(
                         f"Function {t.function} makes external call(s) during "
-                        f"state transition from {t.fromState or '*'} → {t.toState}"
+                        f"state transition from {t.fromState or '*'} to {t.toState}"
                     ),
                 ))
     return risks
@@ -1061,7 +1061,7 @@ def run_state_machine_analysis(
     _log(f"collected {len(files)} source files")
 
     if not files:
-        _log("no source files found — returning empty report")
+        _log("no source files found, returning empty report")
         return StateMachineReport(notes="No .sol source files found")
 
     # Pass 1: Enum discovery
@@ -1139,7 +1139,7 @@ def run_state_machine_analysis(
         raw_parts.append(f"Unreachable: {', '.join(sm.unreachableStates)}")
         raw_parts.append(f"Transitions: {len(sm.transitions)}")
         for t in sm.transitions:
-            raw_parts.append(f"  {t.fromState or '*'} → {t.toState} via {t.function}")
+            raw_parts.append(f"  {t.fromState or '*'} to {t.toState} via {t.function}")
         raw_parts.append("")
     raw_parts.append("=== Risks ===")
     for r in risks:

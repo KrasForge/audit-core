@@ -65,7 +65,7 @@ def _render_summary(signoff: ScopeSignoff, missing: list[str]) -> str:
         return value or "(unspecified)"
 
     lines = [
-        "Phase 0C — manual scoping sign-off",
+        "Phase 0C: manual scoping sign-off",
         "",
         f"client   : {_field(signoff.client)}",
         f"auditor  : {_field(signoff.auditor)}",
@@ -75,7 +75,7 @@ def _render_summary(signoff: ScopeSignoff, missing: list[str]) -> str:
     ]
     if missing:
         # Name the blanks so an unsigned record explains itself. (#3123)
-        lines.append(f"  unsigned — missing: {', '.join(missing)}")
+        lines.append(f"  unsigned, missing: {', '.join(missing)}")
     lines += [
         "",
         f"agreed in-scope           : {len(signoff.agreedInScope)}",

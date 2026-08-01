@@ -246,7 +246,7 @@ def compute_chain_severity(
     base_sev = _finding_severity(base_finding)
 
     if not chained_findings:
-        return base_sev, f"{base_id}: standalone finding — no chain escalation"
+        return base_sev, f"{base_id}: standalone finding, no chain escalation"
 
     constituents = [base_finding, *chained_findings]
     ids = [f.get("id") or f.get("candidateId") or "?" for f in constituents]
@@ -258,7 +258,7 @@ def compute_chain_severity(
     if _ladder_rank(base_sev) is None:
         return base_sev, (
             f"chain [{id_list}]: '{base_sev}' is a platform label below the "
-            f"reporting bar — held, not re-graded by chain escalation"
+            f"reporting bar: held, not re-graded by chain escalation"
         )
 
     ranks = [
@@ -271,7 +271,7 @@ def compute_chain_severity(
     # All-Low / informational chains do not escalate.
     if max_rank <= 1:
         return max_sev, (
-            f"chain [{id_list}]: constituents are Low/informational — no escalation"
+            f"chain [{id_list}]: constituents are Low/informational, no escalation"
         )
 
     # Chain turns a conditional/privileged issue into permissionless fund loss.
@@ -279,7 +279,7 @@ def compute_chain_severity(
             and any(_is_permissionless_loss(f) for f in constituents)):
         return "Critical", (
             f"chain [{id_list}]: a conditional/privileged issue combines with "
-            f"permissionless fund loss — escalated to Critical"
+            f"permissionless fund loss, escalated to Critical"
         )
 
     # An off-ladder platform label is not "Medium+" — it is below the reporting
@@ -295,11 +295,11 @@ def compute_chain_severity(
         new_sev = _RANK_TO_SEVERITY.get(new_rank, "Critical")
         return new_sev, (
             f"chain [{id_list}]: {len(medium_plus)} Medium+ findings touch shared "
-            f"state/funds — escalated {max_sev}→{new_sev}"
+            f"state/funds, escalated {max_sev} to {new_sev}"
         )
 
     return max_sev, (
-        f"chain [{id_list}]: no escalation criteria met — severity held at {max_sev}"
+        f"chain [{id_list}]: no escalation criteria met. Severity held at {max_sev}"
     )
 
 
@@ -678,19 +678,19 @@ def check_calibration_mistakes(
         # Privileged actor + Critical severity
         if access == "privileged" and sev in ("Critical", "High"):
             warnings.append(
-                "Check if actor is trusted in threat model — may be Informational"
+                "Check if actor is trusted in threat model: may be Informational"
             )
 
         # "Rounding" in title + High/Critical
         if "rounding" in title_lower and sev in ("Critical", "High"):
             warnings.append(
-                "Quantify rounding impact — may be Low if sub-dust"
+                "Quantify rounding impact: may be Low if sub-dust"
             )
 
         # "DoS" + Critical
         if cls == "dos" and sev == "Critical":
             warnings.append(
-                "Check recovery path and attacker cost — likely Medium"
+                "Check recovery path and attacker cost: likely Medium"
             )
 
         # "Reentrancy" + High without quantified impact. Use the shared 7A
@@ -703,7 +703,7 @@ def check_calibration_mistakes(
             has_numbers = bool(_NUMERIC_PATTERN.search(impact_text))
             if not has_numbers:
                 warnings.append(
-                    "Reentrancy without quantified value extraction — verify severity"
+                    "Reentrancy without quantified value extraction: verify severity"
                 )
 
         # Low confidence + High/Critical severity
@@ -723,13 +723,13 @@ def check_calibration_mistakes(
         if (cf.conditionAnnotation.conditionRealism == "edge-case"
                 and sev in ("Critical", "High")):
             warnings.append(
-                "Edge-case conditions — consider downgrading severity"
+                "Edge-case conditions: consider downgrading severity"
             )
 
         # Design issue flagged but severity still High/Critical
         if cf.designVsImpl.isDesignIssue and sev in ("Critical", "High"):
             warnings.append(
-                "Design issue flagged — if documented and users warned, may be Informational"
+                "Design issue flagged: if documented and users warned, may be Informational"
             )
 
         # Threat model: a finding that crosses a high-risk trust boundary or
@@ -740,7 +740,7 @@ def check_calibration_mistakes(
         if threat_sig.crosses_boundary or threat_sig.violates_assumption:
             warnings.append(
                 "Threat model: " + "; ".join(threat_sig.reasons)
-                + " — calibrate severity to the unenforced boundary/assumption"
+                + ". Calibrate severity to the unenforced boundary/assumption"
             )
 
         cf.calibrationWarnings = warnings
@@ -792,7 +792,7 @@ _IMMUNEFI_SEVERITY_BANDS: dict[str, tuple[float, float]] = {
 # the published range, so its cap is scaled down.
 _IMMUNEFI_TVL_TIERS: list[tuple[float, float, str]] = [
     (1_000_000.0, 0.02, "TVL<$1M"),
-    (100_000_000.0, 0.20, "$1M–$100M"),
+    (100_000_000.0, 0.20, "$1M-$100M"),
     (float("inf"), 1.0, ">$100M"),
 ]
 
@@ -1087,7 +1087,7 @@ def run_semi_automated_calibration(
         or scope.get("platform") or ""
     ).lower().strip()
     if platform == "immunefi":
-        _log("── 7B.7 Immunefi TVL→Payout Bands ──")
+        _log("── 7B.7 Immunefi TVL to Payout Bands ──")
         annotate_immunefi_payout(
             calibration_findings, findings, scope, params=params,
         )

@@ -100,7 +100,7 @@ human-owned fields the earlier tiers leave empty:
 - **10C.2 incident response**, pause-drill date, escalation tree, war-room channel.
 - **10C.3 bug bounty**, scope + payout tiers, with the disclosed `report.json` findings
   seeded as a `known-reported` out-of-scope dedup baseline (defaults: `critical` `$100k+`,
-  `high` `$25k–$100k`, SLA `acknowledge 24h` / `validate 72h` / `payout 30d`).
+  `high` `$25k-$100k`, SLA `acknowledge 24h` / `validate 72h` / `payout 30d`).
 - **10C.4 threshold calibration**, replace generic `> X%` placeholders with real values.
 - plus the re-audit sign-off that flips `status` to `monitoring-active`.
 
@@ -218,7 +218,7 @@ only when you need monitor-level detail.
 - **Monitors are placeholders until addresses are known.** Without the deployed addresses the
   Sentinel configs carry a `0xYOUR_CONTRACT` placeholder. Solicit the real addresses/chains
   before calling the monitor set active.
-- **Payout tiers scale with TVL.** The `$100k+` / `$25k–$100k` defaults are a starting rubric.
+- **Payout tiers scale with TVL.** The `$100k+` / `$25k-$100k` defaults are a starting rubric.
   The real numbers track the live deployment's value-at-risk, and the platform is the
   operator's to name (asserting one invents a program the protocol may not run).
 - **A monitor with no owner is not a monitor.** Assign one in 10C before flipping `status` to

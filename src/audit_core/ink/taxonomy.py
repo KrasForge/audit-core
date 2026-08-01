@@ -143,7 +143,7 @@ _CATEGORIES: tuple[Category, ...] = (
     ),
     Category(
         "mev-ordering",
-        "MEV / ordering — slippage & deadline",
+        "MEV / ordering / slippage & deadline",
         "medium",
         "A swap message has no min-output/slippage bound or deadline and can be "
         "sandwiched.",

@@ -52,9 +52,9 @@ _CONTRACT_RE = re.compile(r"\b(?:contract|library|abstract\s+contract)\s+(\w+)")
 # (kind, regex) fires per matching statement in the body.
 _CONSEQUENCES: tuple[tuple[str, re.Pattern[str], str], ...] = (
     ("delegatecall", re.compile(r"\.delegatecall\s*\("),
-     "delegatecall — executes external code in this contract's context"),
+     "delegatecall: executes external code in this contract's context"),
     ("selfdestruct", re.compile(r"\bselfdestruct\s*\(|\bsuicide\s*\("),
-     "selfdestruct — can destroy the contract"),
+     "selfdestruct: can destroy the contract"),
     ("value-transfer", re.compile(
         r"\.transfer\s*\(|\.transferFrom\s*\(|\.send\s*\(|\bsafeTransfer\b"
         r"|\bsafeTransferFrom\b|\bsendValue\b|\.call\s*\{\s*value"),
@@ -71,7 +71,7 @@ _CONSEQUENCES: tuple[tuple[str, re.Pattern[str], str], ...] = (
     # sank in the ranking. (#2405)
     ("external-call", re.compile(
         r"\b[A-Z]\w*\s*\((?:[^()]|\([^()]*\))*\)\s*\.\s*\w+\s*\("),
-     "typed external call — hands control to another contract"),
+     "typed external call: hands control to another contract"),
 )
 
 # A receiver-qualified call, ``router.swap(...)`` / ``strategies[i].harvest()``.
@@ -302,7 +302,7 @@ def _consequences(
     for m in _QUALIFIED_CALL_RE.finditer(body):
         if m.group(1) in contract_typed:
             _emit("external-call", m.start(),
-                  "typed external call — hands control to another contract")
+                  "typed external call: hands control to another contract")
     for m in _CRITICAL_WRITE_RE.finditer(body):
         _emit("state-write", m.start(),
               f"writes critical state '{m.group(1)}'")
@@ -311,7 +311,7 @@ def _consequences(
     # (#2482)
     for m in _ACCESS_CHECK_RE.finditer(body):
         _emit(_GUARD_KIND, m.start(),
-              "access check — gates the consequences below it")
+              "access check: gates the consequences below it")
     # Emitted kind-by-kind, so report them in body order: a reviewer walks the
     # body top-to-bottom, and a guard has to read before what it gates. (#2482)
     out.sort(key=lambda c: c.line)
@@ -343,7 +343,7 @@ def _modifier_guards(text: str, fn: _Func) -> list[SurfaceConsequence]:
         seen.add(line)
         out.append(SurfaceConsequence(
             kind=_GUARD_KIND, line=line, snippet=m.group(0).strip(),
-            note="access modifier — gates every consequence below it",
+            note="access modifier: gates every consequence below it",
         ))
     return out
 
@@ -463,7 +463,7 @@ def run_surface_sweep(
     multi = sum(1 for e in entrypoints if e.multiConsequence)
     note = (
         f"{len(entrypoints)} entrypoint(s) with security-relevant consequences; "
-        f"{multi} have >1 distinct consequence — enumerate ALL of each, not just "
+        f"{multi} have >1 distinct consequence: enumerate ALL of each, not just "
         f"the first (the under-enumeration gap #1968)"
         if entrypoints else
         "no external/public entrypoints with security-relevant consequences found"
@@ -548,7 +548,7 @@ def render_markdown(d: dict) -> str:
     d = d or {}
     eps = [e for e in (d.get("entrypoints") or []) if isinstance(e, dict)]
     eps.sort(key=_rank)
-    parts: list[str] = ["# Surface Sweep — Entrypoint Consequences\n"]
+    parts: list[str] = ["# Surface Sweep: Entrypoint Consequences\n"]
     parts.append(
         f"**Entrypoints:** {d.get('entrypointCount', len(eps))} | "
         f"**Multi-consequence:** {d.get('multiConsequenceCount', 0)} | "
@@ -581,7 +581,7 @@ def render_markdown(d: dict) -> str:
         parts.append("_None._\n")
     for e in eps:
         cons = [c for c in (e.get("consequences") or []) if isinstance(c, dict)]
-        flag = (" — **multi-consequence: enumerate ALL of these**"
+        flag = (", **multi-consequence: enumerate ALL of these**"
                 if e.get("multiConsequence") else "")
         parts.append(
             f"\n### `{e.get('contract', '')}.{e.get('function', '')}` "
@@ -589,8 +589,8 @@ def render_markdown(d: dict) -> str:
         )
         for c in cons:
             parts.append(
-                f"- **{c.get('kind', '')}** L{c.get('line', 0)} — "
-                f"`{c.get('snippet', '')}` — {c.get('note', '')}"
+                f"- **{c.get('kind', '')}** L{c.get('line', 0)}: "
+                f"`{c.get('snippet', '')}`, {c.get('note', '')}"
             )
     if d.get("notes"):
         parts.append(f"\n---\n**Notes:** {d['notes']}\n")

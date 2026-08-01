@@ -57,7 +57,7 @@ _PIPELINE_LABELS: dict[str, tuple[str, str, str, str]] = {
     "withdrawal-queue": (
         "double-claim", "claim", "high",
         "a queued withdrawal is claimable exactly once, for the amount priced "
-        "at request time — it cannot be re-claimed or re-priced on claim",
+        "at request time, and it cannot be re-claimed or re-priced on claim",
     ),
     # Anchored on the inbound handlers the group matches (lzReceive /
     # ccipReceive / receiveMessage / relayMessage): an untrusted relayer
@@ -84,7 +84,7 @@ _PIPELINE_LABELS: dict[str, tuple[str, str, str, str]] = {
     # Time, not a message, is the async gap here.
     "vesting-cliff": (
         "double-claim", "claim", "medium",
-        "released never exceeds vested and only ever increases — nothing is "
+        "released never exceeds vested and only ever increases. Nothing is "
         "releasable before the cliff and no amount is released twice",
     ),
     # transferOwnership → acceptOwnership: an offer left open across blocks.
@@ -97,7 +97,7 @@ _PIPELINE_LABELS: dict[str, tuple[str, str, str, str]] = {
 
 _DEFAULT_INVARIANT = {
     "reentrancy": (
-        "no state read or written mid-callback is stale — checks-effects-"
+        "no state read or written mid-callback is stale, and checks-effects-"
         "interactions holds across the async gap"
     ),
     "double-claim": (
