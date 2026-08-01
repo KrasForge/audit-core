@@ -124,15 +124,15 @@ The p8 gate exposes 7 MCP tools. The names below are the MCP handles, and each h
 dash-cased CLI twin with an alias. Full schemas are in the
 [MCP reference](../mcp-reference.md) and [CLI reference](../cli-reference.md).
 
-| Tool (MCP) | CLI · alias | What it does |
+| Tool (MCP) | CLI, alias | What it does |
 |---|---|---|
-| `report_prep` | `report-prep` · `rep` | 8A: dedup, meta, finding IDs, template pre-fill, writes `report-prep.json` |
-| `report_validation` | `report-validation` · `rv` | 8B: hardening / completeness / packaging / compliance / dispute checks, writes `report-validation.json` |
-| `prepare_report_writeups` | `report-writeups-prepare` · `rwup` | 8C: one authoring task per finding (+ summary), no LLM call |
-| `apply_report_writeups` | `report-writeups-apply` · `rwa` | 8C: fold your drafted prose back in (fill-blank-only) |
-| `report_write` | `report-write` · `rw` | 8C: exec summary, polished findings, render `report.json` + `.md` (+ `--html`/`--view`/`--theme`) |
-| `coverage_dashboard` | `coverage-dashboard` · `covdash` | Per-contract coverage matrix, writes `coverage.json` |
-| `disclosure` | `disclosure` · `disc` | Responsible-disclosure / embargo plan, writes `disclosure.json` |
+| `report_prep` | `report-prep`, `rep` | 8A: dedup, meta, finding IDs, template pre-fill, writes `report-prep.json` |
+| `report_validation` | `report-validation`, `rv` | 8B: hardening / completeness / packaging / compliance / dispute checks, writes `report-validation.json` |
+| `prepare_report_writeups` | `report-writeups-prepare`, `rwup` | 8C: one authoring task per finding (+ summary), no LLM call |
+| `apply_report_writeups` | `report-writeups-apply`, `rwa` | 8C: fold your drafted prose back in (fill-blank-only) |
+| `report_write` | `report-write`, `rw` | 8C: exec summary, polished findings, render `report.json` + `.md` (+ `--html`/`--view`/`--theme`) |
+| `coverage_dashboard` | `coverage-dashboard`, `covdash` | Per-contract coverage matrix, writes `coverage.json` |
+| `disclosure` | `disclosure`, `disc` | Responsible-disclosure / embargo plan, writes `disclosure.json` |
 
 `export_sarif` (`sarif`) is cross-cutting. It is reachable here for CI export, and
 [`/sarif`](../phases.md) drives it standalone. Terse returns are on
@@ -223,7 +223,7 @@ that reach a larger impact than any single finding are surfaced as their own nar
 
 ## See also
 
-- [The playbook (`## p8`)](../phases.md) · [Phase 7](p7-severity-triage.md) · [Phase 9](p9-remediation.md)
+- [The playbook (`## p8`)](../phases.md), [Phase 7](p7-severity-triage.md), [Phase 9](p9-remediation.md)
 - [Reporting (assembly / rendering / SARIF / redaction)](../reporting.md) (the depth reference for this phase)
-- [MCP reference (`p8` group)](../mcp-reference.md) · [CLI reference (`p8`)](../cli-reference.md)
-- [Artifacts (`p8`)](../artifacts.md) · [Subagents (p8 team)](../subagents.md)
+- [MCP reference (`p8` group)](../mcp-reference.md), [CLI reference (`p8`)](../cli-reference.md)
+- [Artifacts (`p8`)](../artifacts.md), [Subagents (p8 team)](../subagents.md)

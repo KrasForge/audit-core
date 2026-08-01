@@ -252,6 +252,6 @@ when you need field-level detail.
 
 - [Phase 1: Fingerprinting](p1-fingerprinting.md), the next phase, which consumes `p0_scoping/*.json`
 - [The playbook](../phases.md), the p0 section and the full 11-phase overview
-- [MCP reference](../mcp-reference.md) · [CLI reference](../cli-reference.md), the complete p0 tool surface
+- [MCP reference](../mcp-reference.md), [CLI reference](../cli-reference.md), the complete p0 tool surface
 - [Artifacts](../artifacts.md), schemas for every file this phase reads and writes
 - [Subagents](../subagents.md), the `scope-analyst` / `provenance-analyst` briefs and tool scopes

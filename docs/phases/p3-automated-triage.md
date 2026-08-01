@@ -228,7 +228,7 @@ A deduped, FP-classified, risk-ordered manual-review queue where:
 
 - [The playbook › p3](../phases.md), the consolidated per-phase tool table.
 - [Detectors](../detectors.md), what every `*_scan` producer finds, by bug family.
-- [MCP reference › p3](../mcp-reference.md) · [CLI reference › p3](../cli-reference.md), full tool/subcommand surface.
+- [MCP reference › p3](../mcp-reference.md), [CLI reference › p3](../cli-reference.md), full tool/subcommand surface.
 - [Artifacts › p3](../artifacts.md), `StaticAnalysis` / `Triage` / `KnownExploitReport` schemas.
 - [Subagents › p3](../subagents.md), the `triage-analyst` / `threat-xref-prioritizer` team; [external tools](../external-tools.md), wrapped analyzers + graceful degradation.
-- Neighbours: [Phase 2 - Threat modeling](p2-threat-modeling.md) · [Phase 4 - Manual review](p4-manual-review.md).
+- Neighbours: [Phase 2 - Threat modeling](p2-threat-modeling.md), [Phase 4 - Manual review](p4-manual-review.md).

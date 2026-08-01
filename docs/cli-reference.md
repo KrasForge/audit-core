@@ -79,7 +79,7 @@ Names below are given as the descriptive form with the short alias in the
 
 ---
 
-## p0: Scoping · `p0_scoping/`
+## p0: Scoping (`p0_scoping/`)
 
 Establish engagement ground truth: effective scope, upgrade/trust model,
 provenance integrity, staffing. See [phases › p0](phases.md).
@@ -101,7 +101,7 @@ provenance integrity, staffing. See [phases › p0](phases.md).
 
 ---
 
-## p1: Fingerprinting · `p1_fingerprinting/`
+## p1: Fingerprinting (`p1_fingerprinting/`)
 
 Build the risk-oriented map (framework, ERCs, actors, value flow, dependencies,
 architecture, lineage) plus the signature-level `skeleton`. See
@@ -146,7 +146,7 @@ architecture, lineage) plus the signature-level `skeleton`. See
 
 ---
 
-## p2: Threat modeling · `p2_threat_modeling/`
+## p2: Threat modeling (`p2_threat_modeling/`)
 
 Reason from the fingerprint to *how the system breaks*: trust boundaries,
 invariants, attack trees, review lanes. Most p2 producers fold into a shared
@@ -178,7 +178,7 @@ invariants, attack trees, review lanes. Most p2 producers fold into a shared
 
 ---
 
-## p3: Automated triage · `p3_automated_triage/`
+## p3: Automated triage (`p3_automated_triage/`)
 
 Run the wrapped analyzers + the source-level detectors, fold everything into
 `static-analysis.json`, then dedup / cross-reference / FP-classify into a
@@ -206,7 +206,7 @@ wrappers + triage orchestration. See [phases › p3](phases.md).
 
 ---
 
-## p4: Manual review · `p4_manual_review/`
+## p4: Manual review (`p4_manual_review/`)
 
 The core auditing work: read the prioritised loci, verify invariants by hand,
 record findings with evidence. See [phases › p4](phases.md).
@@ -235,7 +235,7 @@ same pattern recurs in p6/p7/p8/p9.
 
 ---
 
-## p5: Dynamic analysis · `p5_dynamic_analysis/`
+## p5: Dynamic analysis (`p5_dynamic_analysis/`)
 
 Make the invariants executable: author harnesses, drive fuzzers/provers, triage
 counterexamples. See [phases › p5](phases.md).
@@ -263,7 +263,7 @@ counterexamples. See [phases › p5](phases.md).
 
 ---
 
-## p6: Exploit development · `p6_exploit_development/`
+## p6: Exploit development (`p6_exploit_development/`)
 
 Turn confirmed findings into compiling PoCs and judge economic viability. See
 [phases › p6](phases.md).
@@ -286,7 +286,7 @@ Turn confirmed findings into compiling PoCs and judge economic viability. See
 
 ---
 
-## p7: Severity triage · `p7_severity_triage/`
+## p7: Severity triage (`p7_severity_triage/`)
 
 Calibrate each confirmed finding to a defensible severity: impact × likelihood.
 See [phases › p7](phases.md) and the [severity model](severity-model.md).
@@ -301,7 +301,7 @@ See [phases › p7](phases.md) and the [severity model](severity-model.md).
 
 ---
 
-## p8: Reporting · `p8_reporting/`
+## p8: Reporting (`p8_reporting/`)
 
 Assemble the client-ready report from calibrated findings. See
 [phases › p8](phases.md) and [reporting](reporting.md).
@@ -323,7 +323,7 @@ and HTML paths, but never paste secrets into chat.
 
 ---
 
-## p9: Remediation · `p9_remediation/`
+## p9: Remediation (`p9_remediation/`)
 
 Verify that fixes on a fix-branch resolve each finding's root cause, regress
 nothing, and stay upgrade-safe. See [phases › p9](phases.md).
@@ -338,7 +338,7 @@ nothing, and stay upgrade-safe. See [phases › p9](phases.md).
 
 ---
 
-## p10: Monitoring · `p10_monitoring/`
+## p10: Monitoring (`p10_monitoring/`)
 
 Turn the audit's knowledge into live defenses for a deployed target. See
 [phases › p10](phases.md).
@@ -400,41 +400,41 @@ the [MCP reference](mcp-reference.md#the-p3-scan-scanner-sub-groups-67), which a
 reconciled against the live registry; never infer a sub-group from this section.
 
 **Access, arithmetic & validation:**
-`access-scan` · `arithmetic-scan` · `rounding-scan` · `array-length-scan` ·
-`validation-scan` · `identifier-scan` · `code-hygiene-scan` · `process-defect-scan`
+`access-scan`, `arithmetic-scan`, `rounding-scan`, `array-length-scan`,
+`validation-scan`, `identifier-scan`, `code-hygiene-scan`, `process-defect-scan`
 
 **Reentrancy, calls & DoS:**
-`lowlevel-scan` · `callback-auth-scan` · `codeless-call-scan` · `dos-scan` ·
-`gas-scan` · `gasparam-scan` · `emergency-scan` · `pause-coverage-scan`
+`lowlevel-scan`, `callback-auth-scan`, `codeless-call-scan`, `dos-scan`,
+`gas-scan`, `gasparam-scan`, `emergency-scan`, `pause-coverage-scan`
 
 **Oracle, MEV & value accounting:**
-`oracle-scan` · `oracle-guard-scan` · `mev-scan` · `slippage-scan` ·
-`balance-scan` · `ethvalue-scan` · `accrual-scan` · `attested-settlement-scan` ·
+`oracle-scan`, `oracle-guard-scan`, `mev-scan`, `slippage-scan`,
+`balance-scan`, `ethvalue-scan`, `accrual-scan`, `attested-settlement-scan`,
 `stuck-value-scan`
 
 **Storage, EVM semantics & compiler:**
-`storage-scan` · `encoding-scan` · `transient-scan` · `selfdestruct-scan` ·
-`context-hazard-scan` · `pragma-scan` · `unicode-scan` · `randomness-scan` ·
-`vrf-scan` · `signature-scan` · `vyper-scan`
+`storage-scan`, `encoding-scan`, `transient-scan`, `selfdestruct-scan`,
+`context-hazard-scan`, `pragma-scan`, `unicode-scan`, `randomness-scan`,
+`vrf-scan`, `signature-scan`, `vyper-scan`
 
 **Upgradeability & governance:**
-`proxy-scan` · `checkpoint-scan` · `governance-scan`
+`proxy-scan`, `checkpoint-scan`, `governance-scan`
 
 **Spec conformance (advisory, not in `scan_all`):**
 `spec-conformance-scan`
 
 **Token / vault / permit standards:**
-`erc20-scan` · `erc3009-scan` · `token-scan` · `token-standard-scan` ·
-`nft-scan` · `vault-scan` · `async-vault-scan` · `permit-scan` · `xerc20-scan`
+`erc20-scan`, `erc3009-scan`, `token-scan`, `token-standard-scan`,
+`nft-scan`, `vault-scan`, `async-vault-scan`, `permit-scan`, `xerc20-scan`
 
 **Account abstraction & smart accounts:**
-`aa-scan` · `aa-ext-scan` · `account-compat-scan` · `account-sig-scan` ·
-`eip7702-scan` · `modular-account-scan` · `safe-module-scan` · `tba-scan` ·
+`aa-scan`, `aa-ext-scan`, `account-compat-scan`, `account-sig-scan`,
+`eip7702-scan`, `modular-account-scan`, `safe-module-scan`, `tba-scan`,
 `erc2771-scan`
 
 **Cross-chain, ZK & precompiles:**
-`bridge-scan` · `l2-scan` · `intent-scan` · `hook-scan` · `restaking-scan` ·
-`precompile-crypto-scan` · `fiat-shamir-scan`
+`bridge-scan`, `l2-scan`, `intent-scan`, `hook-scan`, `restaking-scan`,
+`precompile-crypto-scan`, `fiat-shamir-scan`
 
 **Inter-procedural taint:**
 `taint-scan`

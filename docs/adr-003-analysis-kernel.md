@@ -1,6 +1,6 @@
 # ADR-003: Rust analysis kernel (audit-core-kernel)
 
-Status: **Accepted** · Relates to: #2052 (epic), #2053-#2058 (children)
+Status: **Accepted**. Relates to: #2052 (epic), #2053-#2058 (children)
 
 ## Context
 

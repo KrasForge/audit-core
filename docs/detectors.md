@@ -60,10 +60,10 @@ re-runs. `scan_all` stays visible.
 
 **`oracle_scan`**. The deep price-manipulation pass: Chainlink *push*, Pyth /
 RedStone / API3 *pull*, and UMA *optimistic* feeds.
-`stale-oracle` (H/M) · `spot-price` (H/M) · `pull-oracle-unsafe-read` (H/M) ·
-`pull-oracle-confidence-ignored` (M/M) · `pull-oracle-nonatomic-update` (M/L) ·
-`pull-oracle-update-fee-griefing` (M/M) · `pull-oracle-expo-mishandled` (H/M) ·
-`pull-oracle-publisher-trust-unbounded` (M/L) · `optimistic-oracle-unsettled-read` (M/L).
+`stale-oracle` (H/M), `spot-price` (H/M), `pull-oracle-unsafe-read` (H/M),
+`pull-oracle-confidence-ignored` (M/M), `pull-oracle-nonatomic-update` (M/L),
+`pull-oracle-update-fee-griefing` (M/M), `pull-oracle-expo-mishandled` (H/M),
+`pull-oracle-publisher-trust-unbounded` (M/L), `optimistic-oracle-unsettled-read` (M/L).
 Flags a Chainlink answer consumed with no staleness/validity check; a price
 derived from live AMM reserves or a pool balance (flash-loan manipulable); a Pyth
 `getPriceUnsafe` or an unchecked confidence band / age bound; an `updatePriceFeeds`
@@ -74,7 +74,7 @@ not flagged.
 
 **`oracle_guard_scan`**: tag `oracle-validation`. The two answer-validations
 `oracle_scan` does not cover.
-`unchecked-chainlink-bounds` (M/M) · `missing-sequencer-uptime` (L/L).
+`unchecked-chainlink-bounds` (M/M), `missing-sequencer-uptime` (L/L).
 Flags a Chainlink read whose `minAnswer`/`maxAnswer` circuit-breaker bound is
 never checked (a pinned-to-bound price is wrong but not stale), and an L2 read
 with no sequencer-uptime feed. File-scoped: a read is flagged only when the guard
@@ -91,8 +91,8 @@ omits this shape; the module emits it. See below.)*
 
 **`rounding_scan`**: the rounding-direction analyzer (locates every rounding site
 and infers floor/ceil/unknown).
-`div-before-mul` (M/H) · `unchecked-sub-after-div` (M/L) ·
-`first-depositor-inflation` (H/M) · `round-trip-conversion` (M/L).
+`div-before-mul` (M/H), `unchecked-sub-after-div` (M/L),
+`first-depositor-inflation` (H/M), `round-trip-conversion` (M/L).
 Flags precision loss that benefits the caller: division ordered before
 multiplication, an unchecked subtraction after a division, a share-price inflation
 site (first-depositor), and a lossy round-trip conversion.
@@ -100,13 +100,13 @@ site (first-depositor), and a lossy round-trip conversion.
 ## Access control & privilege
 
 **`access_scan`**: three high-frequency privilege bugs.
-`unprotected-initializer` (H/M) · `tx-origin-auth` (M/H) · `unprotected-setter` (H/M).
+`unprotected-initializer` (H/M), `tx-origin-auth` (M/H), `unprotected-setter` (H/M).
 Flags an initializer anyone can call, `tx.origin` used for authorization
 (phishing-vulnerable), and an externally reachable function that writes privileged
 state with no caller check.
 
 **`emergency_scan`**: tag `emergency-stop`. Two pause-mechanism bugs.
-`pause-without-unpause` (M/M) · `unprotected-pause` (H/M).
+`pause-without-unpause` (M/M), `unprotected-pause` (H/M).
 Flags a contract that can be paused but never unpaused (funds freeze forever) and
 a pause entry point with no authorization (anyone griefs the protocol to a halt).
 
@@ -124,22 +124,22 @@ forgotten guard, so it is a standalone pass, not folded into the zero-false-posi
 ## Upgradeability & proxy
 
 **`proxy_scan`**: tag `proxy-safety`. The proxy bug class.
-`missing-disable-initializers` (H/M) · `arbitrary-delegatecall` (H/M) ·
-`missing-storage-gap` (M/L) · `unprotected-upgrade-authorization` (H/M).
+`missing-disable-initializers` (H/M), `arbitrary-delegatecall` (H/M),
+`missing-storage-gap` (M/L), `unprotected-upgrade-authorization` (H/M).
 Flags an implementation left initializable, a `delegatecall` to a
 caller-controlled target (code/storage takeover), a missing storage gap, and an
 unprotected upgrade-authorization (`_authorizeUpgrade` with no gate).
 
 **`context_hazard_scan`**: tag `deployment-context`. Correct in isolation, wrong
 in a runtime context.
-`immutable-in-upgradeable` (M/L) · `tx-gasprice-dependence` (L/L).
+`immutable-in-upgradeable` (M/L), `tx-gasprice-dependence` (L/L).
 Flags an `immutable` used behind a proxy (baked into the implementation's bytecode,
 never set in the proxy's context) and logic keyed on `tx.gasprice` (sender-chosen,
 EIP-1559-decoupled, gameable).
 
 **`selfdestruct_scan`**: tag `selfdestruct-semantics` (EIP-6780). Reliance on a
 removal that no longer happens.
-`selfdestruct-removal-reliance` (M/M) · `selfdestruct-redeploy-reliance` (M/L) ·
+`selfdestruct-removal-reliance` (M/M), `selfdestruct-redeploy-reliance` (M/L),
 `deprecated-selfdestruct` (L/M).
 Flags a `selfdestruct`/`suicide` reachable **outside a constructor** that relies on
 the account being deleted (kill-switch, storage wipe, or CREATE2 metamorphic
@@ -150,8 +150,8 @@ deliberately not flagged.
 ## Reentrancy & hooks
 
 **`hook_scan`**: tag `univ4-hook`. Uniswap V4 / singleton-AMM hook safety.
-`callback-auth` (H/M) · `unsettled-delta` (H/L) · `permission-mismatch` (M/M) ·
-`hook-reentrancy` (H/L) · `return-delta-unchecked` (M/L).
+`callback-auth` (H/M), `unsettled-delta` (H/L), `permission-mismatch` (M/M),
+`hook-reentrancy` (H/L), `return-delta-unchecked` (M/L).
 Flags an `unlockCallback`/`lockAcquired` that does not check the caller is the
 `PoolManager`; a flash-accounting callback that opens deltas (`swap`/`modifyLiquidity`)
 but never `settle`/`take`/`sync`/`clear`s them; a declared hook permission with no
@@ -166,7 +166,7 @@ suite below).*
 ## Denial of service & gas
 
 **`dos_scan`**: two availability bugs.
-`unbounded-loop` (H/M) · `call-in-loop` (H/M).
+`unbounded-loop` (H/M), `call-in-loop` (H/M).
 Flags a loop bound by a user-growable state array (iteration cost climbs to a gas
 brick) and an external transfer/call inside a loop (one reverting recipient bricks
 the batch).
@@ -181,13 +181,13 @@ governance-`execute` entry points. Generalises `nft_scan`'s ERC-1155-specific
 `erc1155-length-mismatch`; the ERC-1155 `*batch*` ids/amounts case is left to `nft_scan`.
 
 **`gas_scan`**: tag `gas-griefing`. Two gas-shaped bugs.
-`fixed-gas-stipend` (M/M) · `unbounded-returndata-copy` (L/L).
+`fixed-gas-stipend` (M/M), `unbounded-returndata-copy` (L/L).
 Flags an ETH send through the fixed 2300-gas stipend (`transfer`/`send`), broken
 for many contract recipients after gas repricings, and a low-level call whose
 returned bytes are copied into memory (callee-inflatable grief).
 
 **`gasparam_scan`**: tag `gas-parameter`. Gas leaking into correctness.
-`hardcoded-call-gas` (M/M) · `gasleft-branch` (L/M).
+`hardcoded-call-gas` (M/M), `gasleft-branch` (L/M).
 Flags a low-level call forwarding a hardcoded gas literal (`call{gas: 100000}` /
 `.gas(100000)`) and a `gasleft()` reading that gates control flow
 (caller-controlled, interacts with the 63/64 rule).
@@ -195,7 +195,7 @@ Flags a low-level call forwarding a hardcoded gas literal (`call{gas: 100000}` /
 ## MEV & ordering
 
 **`mev_scan`**: tag `mev-ordering`. The *literal*-bound ordering bugs.
-`missing-slippage` (H/M) · `unprotected-deadline` (M/M).
+`missing-slippage` (H/M), `unprotected-deadline` (M/M).
 Flags a swap that accepts any output (no/zero slippage bound) and a deadline set to
 `block.timestamp` (no protection: the proposer picks the timestamp).
 
@@ -215,16 +215,16 @@ assignment; **known blind spot:** tuple-destructured spot reads
 ## Tokens (ERC-20 family)
 
 **`erc20_scan`**: tag `erc20-safety`. The single most common token-integration bug.
-`unchecked-erc20-transfer` (M/M) · `unchecked-erc20-approve` (L/M).
+`unchecked-erc20-transfer` (M/M), `unchecked-erc20-approve` (L/M).
 Flags a bare `transfer`/`transferFrom`/`approve` whose boolean return is discarded
 (a non-standard token returning `false` fails silently). The `require`-wrapped,
 result-assigned, and `SafeERC20` forms are safe; ETH sends
 (`payable(x).transfer(amount)`) are structurally excluded.
 
 **`token_standard_scan`**: tag `token-standard`. ERC-6909 / ERC-2981 / ERC-4907.
-`erc6909-operator-only-auth` (H/M) · `erc6909-allowance-not-spent` (H/M) ·
-`erc2981-royalty-unbounded` (M/L) · `erc2981-royalty-payout-unbounded` (M/M) ·
-`erc4907-userof-ignores-expiry` (H/M) · `erc4907-setuser-no-owner-gate` (H/M).
+`erc6909-operator-only-auth` (H/M), `erc6909-allowance-not-spent` (H/M),
+`erc2981-royalty-unbounded` (M/L), `erc2981-royalty-payout-unbounded` (M/M),
+`erc4907-userof-ignores-expiry` (H/M), `erc4907-setuser-no-owner-gate` (H/M).
 Flags an ERC-6909 `transferFrom` authorized solely on the over-broad `setOperator`
 grant, or one that reads a per-id `allowance` but never spends it; an ERC-2981
 `royaltyInfo` amount not bounded by `salePrice`, and a caller paying the returned
@@ -233,13 +233,13 @@ enforced transfer); an ERC-4907 `userOf` that ignores `expires`, and a `setUser`
 with no owner/approved gate. Does not touch `nft_scan` or the ERC-20 passes.
 
 **`xerc20_scan`**: tag `xerc20-crosschain`. ERC-7281 (xERC20) / ERC-7802.
-`xerc20-mint-no-rate-limit` (H/M) · `erc7802-crosschain-unauthorized` (H/H).
+`xerc20-mint-no-rate-limit` (H/M), `erc7802-crosschain-unauthorized` (H/H).
 Flags an xERC20 `mint`/`burn` a bridge can reach without consuming its per-bridge
 rate limit (unbacked supply from one compromised bridge) and a
 `crosschainMint`/`crosschainBurn` with no caller authorization.
 
 **`erc3009_scan`**: tag `erc3009`. `transferWithAuthorization` (USDC/Circle family).
-`erc3009-transferwithauth-frontrunnable` (M/M) · `erc3009-auth-not-consumed` (H/M) ·
+`erc3009-transferwithauth-frontrunnable` (M/M), `erc3009-auth-not-consumed` (H/M),
 `erc3009-missing-validity-window` (M/M).
 Flags an integrator that submits a user's `transferWithAuthorization` (front-runnable
 nonce-consumption griefing: `receiveWithAuthorization` closes it), an implementation
@@ -249,14 +249,14 @@ that does not mark the authorization nonce used (replayable), and one that ignor
 ## Vaults
 
 **`vault_scan`**: tag `erc4626-vault`. ERC-4626 share-accounting.
-`inflation-attack` (H/M) · `preview-rounding` (M/L).
+`inflation-attack` (H/M), `preview-rounding` (M/L).
 Flags a custom share price (`totalSupply`/`totalAssets`) with no donation mitigation
 (first-depositor inflation) and a `previewMint`/`previewWithdraw` that rounds down
 where ERC-4626 requires rounding up. Scoped to ERC-4626-like files.
 
 **`async_vault_scan`**: tag `erc7540-async-vault`. ERC-7540 request/fulfil/claim.
-`double-claim` (H/M) · `unauthorized-controller` (H/M) ·
-`pending-claimable-accounting` (M/L) · `price-at-claim` (M/M).
+`double-claim` (H/M), `unauthorized-controller` (H/M),
+`pending-claimable-accounting` (M/L), `price-at-claim` (M/M).
 Flags a claim that pays from `claimableDepositRequest`/`claimableRedeemRequest`
 without zeroing it (double-claim); a request/claim taking a `controller`/`owner`
 operand with no caller-is-owner/`isOperator` check; a fulfil that moves value from
@@ -267,7 +267,7 @@ rate instead of a rate fixed at request time. Separate from `vault_scan`.
 
 **`accrual_scan`**: tag `reward-accounting`. The stale "sync before mutate"
 accumulator class.
-`unsynced-reward-accrual` (H/M) · `unsynced-interest-accrual` (H/L).
+`unsynced-reward-accrual` (H/M), `unsynced-interest-accrual` (H/L).
 Flags a MasterChef / Synthetix `stake`/`deposit`/`withdraw`/`unstake` that mutates
 the staked balance **without** `updatePool`/`updateReward`/`massUpdatePools` first
 (rewards price against a stale `accRewardPerShare`/`rewardPerToken`), and a
@@ -295,8 +295,8 @@ an intent signal, findings are emitted low-confidence: "confirm recoverability".
 ## Signatures & permits
 
 **`permit_scan`**: tag `permit`. Permit2 + EIP-2612 (relayable bearer signatures).
-`permit2-sigtransfer-nonce-not-consumed` (H/M) · `permit2-witness-unbound` (H/M) ·
-`permit2-allowance-expiration-ignored` (M/M) · `permit-frontrun-dos` (M/M).
+`permit2-sigtransfer-nonce-not-consumed` (H/M), `permit2-witness-unbound` (H/M),
+`permit2-allowance-expiration-ignored` (M/M), `permit-frontrun-dos` (M/M).
 Flags a Permit2 `ISignatureTransfer` (`permitTransferFrom`/`permitWitnessTransferFrom`)
 that never consumes its unordered nonce (replayable); a `permitWitnessTransferFrom`
 that never binds the `witness` into the signed digest; an `IAllowanceTransfer`
@@ -308,16 +308,16 @@ from a missing deadline, class 9.4). Distinct from `erc3009_scan`.
 **`token_signature_scan`**: one module exposing **two** curated passes,
 `signature-scan` and `token-scan` (folds unsafe-token + signature-replay findings
 into triage with DASP tags).
-*signature-scan:* `unchecked-ecrecover` (H/H) · `cached-domain-separator` (M/M).
-*token-scan:* `unchecked-transfer` (M/H) · `fee-on-transfer` (M/M) ·
-`unsafe-approve` (M/M) · `erc777-reentrancy` (M/L) · `hardcoded-decimals` (L/L).
+*signature-scan:* `unchecked-ecrecover` (H/H), `cached-domain-separator` (M/M).
+*token-scan:* `unchecked-transfer` (M/H), `fee-on-transfer` (M/M),
+`unsafe-approve` (M/M), `erc777-reentrancy` (M/L), `hardcoded-decimals` (L/L).
 Flags a raw `ecrecover` auth (no zero-address / malleability handling), a
 `DOMAIN_SEPARATOR` cached without chain-id rebuild, an unchecked token transfer, a
 fee-on-transfer assumption gap, an `approve` race (non-zero to non-zero), an ERC-777
 receiver-hook reentrancy surface, and a hardcoded `decimals`.
 
 **`checkpoint_scan`**: tag `governance-attack`. Vote-checkpoint accounting.
-`checkpoint-binary-search-offbyone` (H/M) · `delegation-not-moved-on-transfer` (H/M).
+`checkpoint-binary-search-offbyone` (H/M), `delegation-not-moved-on-transfer` (H/M).
 Flags a hand-rolled checkpoint binary search whose boundary comparator / empty-history
 default diverges from OZ `Checkpoints` (reads voting power from the wrong block at a
 boundary) and an ERC20Votes-style token overriding `_afterTokenTransfer`/`_update`
@@ -327,10 +327,10 @@ checkpoints). The OZ reference implementations stay quiet.
 ## Account abstraction
 
 **`aa_scan`**: tag `erc4337-aa`. The deep ERC-4337 account/paymaster suite.
-`missing-entrypoint-check` (H/M) · `paymaster-drain` (H/L) ·
-`validation-storage-access` (M/M) · `initcode-frontrun` (M/L) ·
-`aggregator-unchecked` (M/L) · `aggregator-not-pinned` (H/L) ·
-`aggregate-batch-unverified` (M/L) · `aggregate-verify-missing` (H/L).
+`missing-entrypoint-check` (H/M), `paymaster-drain` (H/L),
+`validation-storage-access` (M/M), `initcode-frontrun` (M/L),
+`aggregator-unchecked` (M/L), `aggregator-not-pinned` (H/L),
+`aggregate-batch-unverified` (M/L), `aggregate-verify-missing` (H/L).
 Flags an entry point (`validateUserOp`/`validatePaymasterUserOp`/`execute`/`postOp`)
 not restricted to the `EntryPoint`; a paymaster sponsoring with no spend limit/allowlist;
 validation reading banned env state (`block.timestamp`/`number`/`blockhash`/`gasleft`,
@@ -341,15 +341,15 @@ missing or skips per-UserOp verification. Scoped to 4337 files; the lighter
 `erc_compliance` check is untouched.
 
 **`aa_ext_scan`**: tag `aa-ext`. Three newer smart-account / approval EIPs.
-`erc7710-delegation-no-caveat` (M/L) · `erc7484-module-no-attestation` (M/L) ·
+`erc7710-delegation-no-caveat` (M/L), `erc7484-module-no-attestation` (M/L),
 `erc7674-transient-approval-live-callout` (L/L).
 Flags an ERC-7710/7715 `redeemDelegation` that executes without running the delegation
 caveats; an ERC-7484 account that installs a module without querying the attestation
 registry; and an ERC-7674 transient approval left live across an external call.
 
 **`modular_account_scan`**: tag `erc6900-7579-modular`. Plug-in module takeover.
-`unguarded-module-install` (H/M) · `missing-module-type-check` (H/L) ·
-`validator-selector-bypass` (H/L) · `unnamespaced-module-storage` (M/L).
+`unguarded-module-install` (H/M), `missing-module-type-check` (H/L),
+`validator-selector-bypass` (H/L), `unnamespaced-module-storage` (M/L).
 Flags an `installModule`/`installValidation` with no owner/`onlyEntryPointOrSelf`
 gate; an install that never checks the module type/interface (confusion between
 validator and executor); selector routing that dispatches without verifying a
@@ -358,13 +358,13 @@ storage that collides with the account.
 
 **`account_compat_scan`**: tag `account-compatibility`. One root bug: assuming the
 counterparty is an EOA.
-`unsafe-erc721-transfer` (M/M) · `missing-erc1271-support` (L/L).
+`unsafe-erc721-transfer` (M/M), `missing-erc1271-support` (L/L).
 Flags an NFT moved with `transferFrom` instead of `safeTransferFrom` (locked in a
 contract that cannot receive it) and signature auth via `ecrecover` only, with no
 EIP-1271 `isValidSignature` path (a Safe / AA wallet cannot authorize).
 
 **`account_sig_scan`**: tag `smart-account-sig`. ERC-6492 / ERC-7739.
-`sig-7739-cross-account-replay` (M/L) · `sig-6492-counterfactual-unsupported` (L/L).
+`sig-7739-cross-account-replay` (M/L), `sig-6492-counterfactual-unsupported` (L/L).
 Flags an ERC-1271 `isValidSignature` that recovers over the raw hash with no
 account-domain binding (same digest valid on every account sharing the signer:
 the `TypedDataSign`/`PersonalSign` rehash rebinds it) and an external
@@ -372,8 +372,8 @@ contract-signature check with no ERC-6492 (`0x6492…`) counterfactual support.
 
 **`safe_module_scan`**: tag `access-control-bypass`. Safe module / transaction-guard
 reachability (2.12 to 2.13).
-`safe-module-unguarded` (H/M) · `safe-enablemodule-unguarded` (H/M) ·
-`safe-guard-delegatecall-bypass` (M/M) · `safe-guard-brick` (M/M).
+`safe-module-unguarded` (H/M), `safe-enablemodule-unguarded` (H/M),
+`safe-guard-delegatecall-bypass` (M/M), `safe-guard-brick` (M/M).
 Flags a module routing `execTransactionFromModule` for any caller (a universal spend
 key that bypasses the threshold) and an `enableModule` reachable off a non-owner /
 non-self path; and a guard that inspects only the outer `execTransaction` and never
@@ -382,8 +382,8 @@ revert unconditionally (bricks the Safe, since guard removal also routes through
 A correctly gated module / operation-aware conditionally-reverting guard stays quiet.
 
 **`eip7702_scan`**: tag `eip7702`. Delegated-EOA safety.
-`broken-eoa-check` (M/M) · `unprotected-delegation-init` (H/M) ·
-`redelegation-storage-collision` (M/L) · `erc7914-standing-native-allowance` (H/L).
+`broken-eoa-check` (M/M), `unprotected-delegation-init` (H/M),
+`redelegation-storage-collision` (M/L), `erc7914-standing-native-allowance` (H/L).
 Flags EOA-detection idioms broken by 7702 (`tx.origin == msg.sender`,
 `extcodesize == 0`, `code.length == 0`, `isContract`); a delegated account's
 `initialize` with no caller check (front-runnable claim); a re-delegation target that
@@ -394,7 +394,7 @@ ERC-7914 standing native-token allowance. Scoped to 7702 / classic-EOA-idiom fil
 
 **`erc2771_scan`**: tag `access-control-bypass`. Trusted-forwarder context spoofing
 (2.11).
-`erc2771-mixed-identity` (H/M) · `erc2771-mutable-forwarder` (H/M) ·
+`erc2771-mixed-identity` (H/M), `erc2771-mutable-forwarder` (H/M),
 `erc2771-msgsender-no-length-guard` (M/M).
 Flags a contract that reads `_msgSender()` in one place but authorizes with raw
 `msg.sender` in the same path (identity confusion); a trusted-forwarder address that
@@ -405,13 +405,13 @@ bytes without the `msg.data.length >= 20` guard.
 ## NFTs & token-bound accounts
 
 **`nft_scan`**: tag `nft-safety`. Two NFT-specific bugs.
-`erc721-safemint-reentrancy` (H/M) · `erc1155-length-mismatch` (M/M).
+`erc721-safemint-reentrancy` (H/M), `erc1155-length-mismatch` (M/M).
 Flags an ERC-721 safe-mint/transfer whose `onERC721Received` hook runs before state
 is settled (reentrancy) and an ERC-1155 batch trusting unchecked parallel arrays
 (a length mismatch desyncs accounting).
 
 **`tba_scan`**: tag `erc6551-tba`. Token-bound accounts (owner follows the NFT).
-`tba-execute-unauthorized` (H/M) · `tba-cached-owner` (H/L) ·
+`tba-execute-unauthorized` (H/M), `tba-cached-owner` (H/L),
 `tba-signer-no-owner-check` (H/L).
 Flags an `execute`/`executeCall` that moves value without gating on the current token
 owner/signer; an `owner()` from a cached address instead of the live
@@ -423,9 +423,9 @@ current owner.
 
 **`bridge_scan`**: tag `cross-chain`. Generic cross-chain receivers + per-provider
 message authentication (11.13 to 11.15, 11.22 to 11.23).
-`untrusted-remote` (H/M) · `blocking-receive` (M/L) ·
-`layerzero-unverified-peer` (H/M) · `ccip-unverified-source` (H/M) ·
-`wormhole-unverified-emitter` (H/M) · `wormhole-vaa-replay` (H/M) ·
+`untrusted-remote` (H/M), `blocking-receive` (M/L),
+`layerzero-unverified-peer` (H/M), `ccip-unverified-source` (H/M),
+`wormhole-unverified-emitter` (H/M), `wormhole-vaa-replay` (H/M),
 `hyperlane-unverified-origin` (H/M).
 Flags a receive handler that does not verify the message came from a trusted
 remote/peer (any chain forges a message) and a blocking receive with no failure
@@ -439,8 +439,8 @@ stays quiet. *(Companion: the p2 `cross_chain_code_scan`.)*
 
 **`l2_scan`**: tag `l2-semantics`. Rollup execution-layer primitives generic
 detectors miss.
-`l2-alias-check-missing` (H/M) · `l2-xdomain-sender-unvalidated` (H/M) ·
-`l2-retryable-unsafe` (M/M) · `l2-block-number-timing` (L/L).
+`l2-alias-check-missing` (H/M), `l2-xdomain-sender-unvalidated` (H/M),
+`l2-retryable-unsafe` (M/M), `l2-block-number-timing` (L/L).
 Flags an Arbitrum L2 contract authenticating an L1 counterpart against raw
 `msg.sender` with no `applyL1ToL2Alias`/`AddressAliasHelper` un-aliasing; an OP-Stack
 contract reading `xDomainMessageSender()` without first requiring
@@ -452,8 +452,8 @@ token, so ordinary L1 Solidity is untouched.
 ## Restaking & intents
 
 **`restaking_scan`**: tag `restaking-lst-lrt`. EigenLayer-style restaking + LST/LRT.
-`withdrawal-queue-accounting` (H/M) · `exchange-rate-donation` (H/M) ·
-`slashing-accounting` (M/L) · `delegation-share-math` (M/L) · `collateral-depeg` (M/M).
+`withdrawal-queue-accounting` (H/M), `exchange-rate-donation` (H/M),
+`slashing-accounting` (M/L), `delegation-share-math` (M/L), `collateral-depeg` (M/M).
 Flags a `completeQueuedWithdrawal` that pays without marking the withdrawal processed
 (double-complete); an LST/LRT exchange rate (`totalUnderlying`/`totalShares`) with no
 donation/inflation mitigation; a `slash` dividing with no explicit rounding; an
@@ -463,8 +463,8 @@ dependent protocol valuing LST collateral off a live rate (`stEthPerToken`/
 `async_vault_scan`.
 
 **`intent_scan`**: tag `erc7683-intent`. Cross-chain intent settlement.
-`unvalidated-filler-data` (H/M) · `unbound-settlement-oracle` (H/M) ·
-`missing-deadline-enforcement` (M/M) · `filler-controlled-repayment` (H/L).
+`unvalidated-filler-data` (H/M), `unbound-settlement-oracle` (H/M),
+`missing-deadline-enforcement` (M/M), `filler-controlled-repayment` (H/L).
 Flags a `fill` consuming filler-supplied `originData`/`fillerData` without validating
 it against the resolved order; settlement trusting a cross-chain oracle/attestation
 with no source/replay binding (`nonce`/`orderId`/`chainId`/consumed-order map); a
@@ -473,8 +473,8 @@ taken straight from filler input.
 
 **`attested_settlement_scan`**: tag `attested-settlement`. Off-chain-attested
 reward settlement (Merkle distributors).
-`attested-root-swappable-no-timelock` (H/M) · `attested-claim-redirect` (H/M) ·
-`attested-claim-replayable-nullifier` (H/M) · `attested-sweep-no-deadline` (M/M).
+`attested-root-swappable-no-timelock` (H/M), `attested-claim-redirect` (H/M),
+`attested-claim-replayable-nullifier` (H/M), `attested-sweep-no-deadline` (M/M).
 Flags a `setMerkleRoot`/`updateRoot` that swaps the live root with no timelock
 (retroactive dilution/redirection of accrued balances); a `claim` paying `msg.sender`
 or an arbitrary `to` instead of the proof-committed `account`; a claim that marks only
@@ -487,10 +487,10 @@ sweep) stays quiet.
 
 **`precompile_crypto_scan`**: tag `precompile-crypto`. The mechanical
 missing-guard half of the advanced-crypto rows (the soundness half stays manual 4.19).
-`bn254-unchecked-precompile-success` (H/M) · `bn254-pairing-not-enforced` (H/M) ·
-`bn254-point-not-validated` (M/M) · `verifyproof-return-ignored` (H/M) ·
-`bls-subgroup-check-missing` (H/M) · `p256-signature-not-validated` (M/M) ·
-`webauthn-challenge-not-bound` (H/M) · `zk-proof-no-nullifier` (H/M) ·
+`bn254-unchecked-precompile-success` (H/M), `bn254-pairing-not-enforced` (H/M),
+`bn254-point-not-validated` (M/M), `verifyproof-return-ignored` (H/M),
+`bls-subgroup-check-missing` (H/M), `p256-signature-not-validated` (M/M),
+`webauthn-challenge-not-bound` (H/M), `zk-proof-no-nullifier` (H/M),
 `zk-input-not-context-bound` (M/M).
 Flags (when the precompile/verifier surface is present and the guard absent) a
 BN254 `ecPairing`/`ecMul`/`ecAdd` (0x06 to 0x08) call with unchecked `success`; a pairing
@@ -504,7 +504,7 @@ Correctly guarded verifiers stay quiet.
 
 **`fiat_shamir_scan`**: tag `fiat-shamir`. Transcript completeness (16.7, "Frozen
 Heart").
-`fiat-shamir-incomplete-transcript` (H/M) · `fiat-shamir-review-checklist` (M/L).
+`fiat-shamir-incomplete-transcript` (H/M), `fiat-shamir-review-checklist` (M/L).
 Fires only when a Fiat-Shamir proving system (PLONK/Halo2/Nova/Bulletproofs) *and* a
 challenge/transcript concept are present (Groth16 has no Fiat-Shamir and produces
 nothing). When the transcript is statically reconstructable, flags any public input or
@@ -515,7 +515,7 @@ cannot be reconstructed (opaque transcript object/library), emits a lower-confid
 ## Governance
 
 **`governance_scan`**: tag `governance`. Two cheap high-impact governance bugs.
-`live-balance-voting` (H/M) · `proposal-double-execution` (H/L).
+`live-balance-voting` (H/M), `proposal-double-execution` (H/L).
 Flags voting weight read from a live `balanceOf` instead of a past snapshot
 (flash-loan-vote-repay in one tx) and an `execute` path that runs a proposal's actions
 without marking it executed (runs twice). Scoped to governance-like files.
@@ -524,8 +524,8 @@ without marking it executed (runs twice). Scoped to governance-like files.
 
 **`lowlevel_scan`**: raw-call safety plus the aggregator/swap-router class (31) and
 payable-multicall value reuse (13.7).
-`unchecked-call` (M/H) · `arbitrary-call` (H/M) · `router-approval-arbitrary-call` (H/M) ·
-`router-permissionless-sweep` (M/M) · `payable-multicall-value-reuse` (H/M).
+`unchecked-call` (M/H), `arbitrary-call` (H/M), `router-approval-arbitrary-call` (H/M),
+`router-permissionless-sweep` (M/M), `payable-multicall-value-reuse` (H/M).
 Flags a `.call`/`.delegatecall`/`.staticcall`/`.send` whose success bool is discarded;
 a `.call`/`.staticcall` to a caller-controlled target; a router that makes an arbitrary
 external call while holding standing approvals (crafted calldata moves a third party's
@@ -545,8 +545,8 @@ checked); `address(this)` / `immutable` / `new`-constructed targets and
 
 **`encoding_scan`**: tag `encoding-safety`. Assembly/encoding + EIP-712 struct-hashing
 (9.13 to 9.15).
-`encodepacked-collision` (M/M) · `extcodesize-eoa-check` (M/M) ·
-`eip712-typehash-struct-mismatch` (H/M) · `eip712-dynamic-member-unhashed` (H/M) ·
+`encodepacked-collision` (M/M), `extcodesize-eoa-check` (M/M),
+`eip712-typehash-struct-mismatch` (H/M), `eip712-dynamic-member-unhashed` (H/M),
 `eip712-cached-domain-not-rebuilt` (M/M).
 Flags hashing several dynamic values with `abi.encodePacked` (ambiguous packing leads to
 collisions that defeat signature/Merkle checks); a code-size EOA gate (bypassable from
@@ -557,7 +557,7 @@ map to the `signature-replay` class.
 
 **`transient_scan`**: tag `transient-storage`. EIP-1153 `TSTORE`/`TLOAD` failure modes
 (13.13 to 13.14).
-`transient-lock-not-cleared` (H/M) · `transient-lock-cleared-on-partial-exit` (H/M) ·
+`transient-lock-not-cleared` (H/M), `transient-lock-cleared-on-partial-exit` (H/M),
 `transient-approval-survives-tx` (H/M).
 Flags a `tstore(slot, 1)` reentrancy/flash-accounting lock never zeroed (stays set for
 the rest of the tx, later checks bricked or bypassable); a lock set and cleared but with
@@ -569,33 +569,33 @@ opcodes.
 ## ETH value & balance
 
 **`ethvalue_scan`**: tag `eth-accounting`. ETH value handling.
-`msgvalue-in-loop` (H/M) · `locked-ether` (M/L).
+`msgvalue-in-loop` (H/M), `locked-ether` (M/L).
 Flags `msg.value` read inside a loop (a payable batch/multicall reuses the value each
 iteration, one deposit credited many times) and locked ether (accepts ETH with no
 egress path).
 
 **`balance_scan`**: tag `balance-safety`. Balance-assumption / forced-ether.
-`self-balance-accounting` (M/M) · `strict-balance-equality` (M/L).
+`self-balance-accounting` (M/M), `strict-balance-equality` (M/L).
 Flags accounting/arithmetic on `address(this).balance` and a strict `==`/`!=` against a
 live balance, both broken by a forced `selfdestruct` send or a token donation.
 
 ## Storage & memory
 
 **`storage_scan`**: tag `storage-safety`. Two storage footguns.
-`delete-mapping-noop` (M/M) · `uninitialized-storage-pointer` (M/L).
+`delete-mapping-noop` (M/M), `uninitialized-storage-pointer` (M/L).
 Flags deleting a whole mapping (a silent no-op that leaves every entry) and an
 uninitialized struct-typed storage local (aliases slot zero, corrupts state).
 
 ## Compiler & pragma
 
 **`pragma_scan`**: tag `compiler-safety`. Solidity build configuration.
-`floating-pragma` (L/H) · `outdated-pragma` (M/H).
+`floating-pragma` (L/H), `outdated-pragma` (M/H).
 Flags a floating pragma (compiles under an unintended compiler) and a pre-0.8 pragma
 (no built-in overflow checks).
 
 **`vyper_scan`**: *standalone*, tag `compiler-safety`. The Vyper sibling of
 `pragma_scan` (`.vy` only, not in `scan_all`).
-`vyper-known-bad-version` (M/H) · `vyper-floating-version` (L/H).
+`vyper-known-bad-version` (M/H), `vyper-floating-version` (L/H).
 Flags a Vyper contract pinned to a known advisory range (the `@nonreentrant`
 reentrancy-lock miscompilation family 0.2.15 / 0.2.16 / 0.3.0, the July-2023
 Curve/Vyper drains) and a floating/unpinned Vyper version pragma.
@@ -603,14 +603,14 @@ Curve/Vyper drains) and a floating/unpinned Vyper version pragma.
 ## Randomness
 
 **`randomness_scan`**: tag `randomness-time`. Block-derived entropy and time.
-`weak-randomness` (H/M) · `block-number-as-clock` (M/L).
+`weak-randomness` (H/M), `block-number-as-clock` (M/L).
 Flags a "random" value derived from `block.prevrandao`/`blockhash`/`keccak256` of
 block data (or a modulo of it, predictable/biasable) and `block.number` arithmetic
 assuming a fixed block interval.
 
 **`vrf_scan`**: tag `vrf-randomness`. Chainlink VRF integration misuse (complementary
 to `randomness_scan`, no overlap).
-`unauthenticated-vrf-callback` (H/H) · `unchecked-vrf-request-id` (M/L).
+`unauthenticated-vrf-callback` (H/H), `unchecked-vrf-request-id` (M/L).
 Flags a hand-rolled `fulfillRandomWords`/`rawFulfillRandomWords`/`fulfillRandomness`
 that is `external`/`public`, does not inherit `VRFConsumerBaseV2`/`…V2Plus`, and carries
 no `msg.sender == vrfCoordinator` check (anyone supplies attacker-chosen "random" words);
@@ -621,7 +621,7 @@ not flagged.
 ## Source integrity
 
 **`unicode_scan`**: tag `unicode-safety`. Trojan Source / invisible bytes.
-`bidi-control-character` (H/H) · `invisible-character` (M/M).
+`bidi-control-character` (H/H), `invisible-character` (M/M).
 Flags bidirectional control characters (CVE-2021-42574, an override such as U+202E
 reorders how a line renders vs. how the compiler reads it, even hidden in a comment or
 string) and invisible/zero-width characters (zero-width space in an identifier, no-break
@@ -629,7 +629,7 @@ space, BOM in the body). Only the specific dangerous code points fire; ordinary 
 UI text is left alone.
 
 **`identifier_scan`**: tag `identifier-safety`. Names that deceive the reader.
-`state-variable-shadowing` (M/L) · `confusable-homoglyph` (M/L).
+`state-variable-shadowing` (M/L), `confusable-homoglyph` (M/L).
 Flags a function/constructor parameter shadowing a state variable (`owner = owner`
 self-assigns, the slot never changes, a low-confidence prompt where the compiler warning
 was ignored) and Latin mixed with Cyrillic/Greek letters in string literals/comments
@@ -638,7 +638,7 @@ was ignored) and Latin mixed with Cyrillic/Greek letters in string literals/comm
 ## Input & code hygiene
 
 **`validation_scan`**: tag `input-validation`. Two cheap omissions.
-`missing-zero-address-check` (M/M) · `unbounded-approval` (L/L).
+`missing-zero-address-check` (M/M), `unbounded-approval` (L/L).
 Flags a setter/constructor storing an address argument with no zero-address guard and an
 unbounded `type(uint256).max` approval.
 

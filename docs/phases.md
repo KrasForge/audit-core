@@ -27,11 +27,11 @@ at, follow its companion references: the [MCP reference](mcp-reference.md),
 
 **Per-phase deep dives.** Each phase has a full companion page covering methodology,
 the complete tool and artifact set, the subagent team and the gotchas:
-[p0 Scoping](phases/p0-scoping.md) · [p1 Fingerprinting](phases/p1-fingerprinting.md) ·
-[p2 Threat modeling](phases/p2-threat-modeling.md) · [p3 Automated triage](phases/p3-automated-triage.md) ·
-[p4 Manual review](phases/p4-manual-review.md) · [p5 Dynamic analysis](phases/p5-dynamic-analysis.md) ·
-[p6 Exploit development](phases/p6-exploit-development.md) · [p7 Severity triage](phases/p7-severity-triage.md) ·
-[p8 Reporting](phases/p8-reporting.md) · [p9 Remediation](phases/p9-remediation.md) ·
+[p0 Scoping](phases/p0-scoping.md), [p1 Fingerprinting](phases/p1-fingerprinting.md),
+[p2 Threat modeling](phases/p2-threat-modeling.md), [p3 Automated triage](phases/p3-automated-triage.md),
+[p4 Manual review](phases/p4-manual-review.md), [p5 Dynamic analysis](phases/p5-dynamic-analysis.md),
+[p6 Exploit development](phases/p6-exploit-development.md), [p7 Severity triage](phases/p7-severity-triage.md),
+[p8 Reporting](phases/p8-reporting.md), [p9 Remediation](phases/p9-remediation.md),
 [p10 Monitoring](phases/p10-monitoring.md).
 
 The framework makes no LLM API calls. The agent (you) is the reasoning layer that
@@ -98,7 +98,7 @@ terse-return env vars, and the `.mcp.json` knobs are catalogued in
 
 ---
 
-## p0: Scoping · `p0_scoping/`
+## p0: Scoping (`p0_scoping/`)
 
 **Purpose.** Establish the engagement's ground truth before any analysis: the effective
 in-scope and out-of-scope surface, the upgrade and trust model, provenance integrity, and
@@ -110,7 +110,7 @@ can trust the source. This phase also runs a **tool-environment pre-flight**, a
 analysis, fuzzing, formal and symbolic) are therefore installed *before* the audit runs,
 rather than discovered as a silently degraded phase later.
 
-**Command:** `/scope` (starts `set_phase("p0")`) · **Lead:** `scope-analyst`
+**Command:** `/scope` (starts `set_phase("p0")`). **Lead:** `scope-analyst`
 
 | Tool | What it does |
 |---|---|
@@ -121,8 +121,8 @@ rather than discovered as a silently degraded phase later.
 | `scope_recon` | Framework, contracts, dependencies, upgrade model, writes `scope.json` |
 | `provenance_check` | Commit integrity, submodule pinning, build reproducibility, deployed-bytecode match, writes `provenance.json` |
 | `target_profile` | Protocol type, attacker objectives, in/out-of-scope selection, writes `target-profile.json` |
-| `effort_estimate` · `sbom` · `deployment_set` | (formal engagement) hour budget, SBOM, deployed address set |
-| `engagement_terms` · `intake` · `scope_conflicts` · `scope_signoff` | Rules of engagement, intake readiness, conflict/sign-off gate |
+| `effort_estimate`, `sbom`, `deployment_set` | (formal engagement) hour budget, SBOM, deployed address set |
+| `engagement_terms`, `intake`, `scope_conflicts`, `scope_signoff` | Rules of engagement, intake readiness, conflict/sign-off gate |
 
 **Consumes:** the repo itself (build files, deploy scripts, submodules, vendored `lib/`).
 **Produces:** `scope.json`, `provenance.json`, `target-profile.json`, and (optional)
@@ -150,13 +150,13 @@ component. Flag any in-scope file that is really a modified fork; route it to
 
 ---
 
-## p1: Fingerprinting · `p1_fingerprinting/`
+## p1: Fingerprinting (`p1_fingerprinting/`)
 
 **Purpose.** Build a risk-oriented map of the system (framework, ERCs, actors, value
 flow, dependencies, architecture, lineage) plus the signature-level source `skeleton`.
 Orient the audit here before anyone reads a contract top-to-bottom.
 
-**Command:** `/fingerprint` (starts `set_phase("p1")`) · **Lead:** `fingerprint-analyst`
+**Command:** `/fingerprint` (starts `set_phase("p1")`). **Lead:** `fingerprint-analyst`
 
 | Group | Tools |
 |---|---|
@@ -202,12 +202,12 @@ packs (Rust, Cairo, Move, Sway, Aiken, TON FunC + Tact).
 
 ---
 
-## p2: Threat modeling · `p2_threat_modeling/`
+## p2: Threat modeling (`p2_threat_modeling/`)
 
 **Purpose.** Reason from the fingerprint to *how the system breaks*: trust boundaries,
 protocol invariants, attack trees, and the risk-prioritised review lanes that drive p4.
 
-**Command:** `/threat-model` (starts `set_phase("p2")`) · **Lead:** `threat-modeler`
+**Command:** `/threat-model` (starts `set_phase("p2")`). **Lead:** `threat-modeler`
 
 | Tool | What it does |
 |---|---|
@@ -249,13 +249,13 @@ p7 can dispute bounty claims later.
 
 ---
 
-## p3: Automated triage · `p3_automated_triage/`
+## p3: Automated triage (`p3_automated_triage/`)
 
 **Purpose.** Run the wrapped static analyzers + the 67 source-level `*_scan`
 detectors, fold everything into `static-analysis.json`, then dedup / cross-reference /
 FP-classify into a risk-ordered manual-review queue.
 
-**Command:** `/triage` (starts `set_phase("p3")`) · **Lead:** `triage-analyst`
+**Command:** `/triage` (starts `set_phase("p3")`). **Lead:** `triage-analyst`
 
 | Tool | What it does |
 |---|---|
@@ -293,20 +293,20 @@ code; do not trust the detector label alone. Filter category-benign noise (e.g. 
 
 ---
 
-## p4: Manual review · `p4_manual_review/`
+## p4: Manual review (`p4_manual_review/`)
 
 **Purpose.** The core auditing work: read the prioritised loci, verify each invariant by
 hand, hunt business-logic and composition bugs, and record findings with evidence.
 
-**Command:** `/review` (starts `set_phase("p4")`) · **Lead:** `manual-reviewer`
+**Command:** `/review` (starts `set_phase("p4")`). **Lead:** `manual-reviewer`
 
 | Tool | What it does |
 |---|---|
 | `review_prep` | Transfer sites, auth surface, dependency CVEs, upgrade-safety & gas checks, writes `review-prep.json` |
 | `review_workspace` | Accounting equations, cross-contract accounting, MEV surface, fuzz scaffolds, writes `review-workspace.json` |
 | `surface_sweep` | Every downstream consequence per attacker-controlled/privileged entrypoint: the enumerate-them-all completeness map, writes `surface-sweep.json` |
-| `business_logic_review` · `lifecycle_review` · `async_composition` | Per-lane checklists, invariants to verify, and the specific loci to inspect |
-| `add_finding` · `add_suspicious_site` · `promote_to_exploit_candidate` · `add_untested_invariant` | The finding recorders: nothing lives only in your head |
+| `business_logic_review`, `lifecycle_review`, `async_composition` | Per-lane checklists, invariants to verify, and the specific loci to inspect |
+| `add_finding`, `add_suspicious_site`, `promote_to_exploit_candidate`, `add_untested_invariant` | The finding recorders: nothing lives only in your head |
 | `prepare_finding_proposals` / `apply_finding_proposals` | The propose-then-apply bridge for finding write-ups |
 
 **Consumes:** the review lanes from `p2_threat_modeling/threat-model.json` (built by
@@ -341,12 +341,12 @@ everything, and say what you did not get to.
 
 ---
 
-## p5: Dynamic analysis · `p5_dynamic_analysis/`
+## p5: Dynamic analysis (`p5_dynamic_analysis/`)
 
 **Purpose.** Make the invariants *executable*: author harnesses that compile and run,
 drive the fuzzers/provers, and triage counterexamples into confirmed findings.
 
-**Command:** `/dynamic` (starts `set_phase("p5")`) · **Lead:** `dynamic-analyst`
+**Command:** `/dynamic` (starts `set_phase("p5")`). **Lead:** `dynamic-analyst`
 
 | Group | Tools |
 |---|---|
@@ -387,20 +387,20 @@ The missing tools degrade only the *enhancement* campaigns.
 
 ---
 
-## p6: Exploit development · `p6_exploit_development/`
+## p6: Exploit development (`p6_exploit_development/`)
 
 **Purpose.** Turn confirmed/dynamically-confirmed findings into compiling, running PoCs
 and judge economic viability: separate "theoretically possible" from "actually worth
 doing."
 
-**Command:** `/exploit` (starts `set_phase("p6")`) · **Lead:** `exploit-dev`
+**Command:** `/exploit` (starts `set_phase("p6")`). **Lead:** `exploit-dev`
 
 | Tool | What it does |
 |---|---|
 | `exploit_prep` | Foundry-style PoC scaffolds with `// TODO` fill-ins (setup, attack call, assertion) + economics templates, writes `exploit-prep.json` |
 | `exploit_chains` | Compose multi-step chains where findings combine into a larger impact, writes `exploit-chains.json` |
 | `exploit_validation` | Red-team checklists, compilation, incentive screens against each PoC, writes `exploit-validation.json` |
-| `economic_modeling` · `economic_attack_paths` · `profitability_ledger` | Attacker capital, flash-loan availability, gas/MEV cost, net profit; liquidation cascades; governance-attack cost. All three have CLI twins (`economic-modeling` gained one in #2208, closing the last p6 dual-surface gap) |
+| `economic_modeling`, `economic_attack_paths`, `profitability_ledger` | Attacker capital, flash-loan availability, gas/MEV cost, net profit; liquidation cascades; governance-attack cost. All three have CLI twins (`economic-modeling` gained one in #2208, closing the last p6 dual-surface gap) |
 | `validated_findings` | Promote the candidates that survive validation into `validated-findings.json` |
 | `prepare_author_fields` / `apply_author_fields` | The propose-then-apply bridge for author-supplied fields |
 
@@ -432,13 +432,13 @@ economics block is not evidence either way. Never claim on-chain execution.
 
 ---
 
-## p7: Severity triage · `p7_severity_triage/`
+## p7: Severity triage (`p7_severity_triage/`)
 
 **Purpose.** Calibrate each confirmed finding to a defensible, consistent severity:
 impact × likelihood, using the earlier phases' economic/PoC evidence. See
 [severity-model.md](severity-model.md).
 
-**Command:** `/severity` (starts `set_phase("p7")`) · **Lead:** `severity-analyst`
+**Command:** `/severity` (starts `set_phase("p7")`). **Lead:** `severity-analyst`
 
 | Tool | What it does |
 |---|---|
@@ -472,12 +472,12 @@ reason.
 
 ---
 
-## p8: Reporting · `p8_reporting/`
+## p8: Reporting (`p8_reporting/`)
 
 **Purpose.** Assemble the client-ready report from confirmed, severity-calibrated
 findings: present, do not invent. See [reporting.md](reporting.md).
 
-**Command:** `/report` (starts `set_phase("p8")`) · **Lead:** `report-writer`
+**Command:** `/report` (starts `set_phase("p8")`). **Lead:** `report-writer`
 
 | Tool | What it does |
 |---|---|
@@ -514,13 +514,13 @@ chat.
 
 ---
 
-## p9: Remediation · `p9_remediation/`
+## p9: Remediation (`p9_remediation/`)
 
 **Purpose.** Verify that fixes on a fix-branch resolve each finding's **root cause** (not
 just the symptom), introduce no regressions, and are upgrade-safe: treat the fix diff as
 fresh, unaudited code.
 
-**Command:** `/remediate` (starts `set_phase("p9")`) · **Lead:** `remediation-verifier`
+**Command:** `/remediate` (starts `set_phase("p9")`). **Lead:** `remediation-verifier`
 
 | Tool | What it does |
 |---|---|
@@ -553,12 +553,12 @@ diff evidence.
 
 ---
 
-## p10: Monitoring · `p10_monitoring/`
+## p10: Monitoring (`p10_monitoring/`)
 
 **Purpose.** Turn the audit's knowledge into live defenses for a **deployed** target:
 post-deployment monitors, the incident-response runbook, and continuous re-audit triggers.
 
-**Command:** `/monitor` (starts `set_phase("p10")`) · **Lead:** `monitoring-engineer`
+**Command:** `/monitor` (starts `set_phase("p10")`). **Lead:** `monitoring-engineer`
 
 | Tool | What it does |
 |---|---|

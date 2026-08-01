@@ -1,6 +1,7 @@
 # ADR-006: Semantics-oriented layer (sound analysis: abstract interpretation, typed IR, model checking)
 
-Status: **Accepted** · Relates to: #2099 (epic), #2100–#2116 (children), #2109/#2113 (incremental seam)
+Status: **Accepted**. Relates to: #2099 (epic), #2100–#2116 (children), #2109/#2113 (incremental
+seam)
 
 ## Context
 

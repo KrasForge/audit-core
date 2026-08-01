@@ -1,6 +1,6 @@
 # Proposal / RFC: SolQL, a source-level code-query layer for Solidity
 
-Status: Draft / RFC (for discussion, not an accepted decision) · Date: 2026-07-22
+Status: Draft / RFC (for discussion, not an accepted decision). Date: 2026-07-22
 Relates to: the logic-programming layer (#1984 epic, #1997 wave 2). This is the
 question "how far does that layer go, and is the terminus a CodeQL-for-Solidity?"
 

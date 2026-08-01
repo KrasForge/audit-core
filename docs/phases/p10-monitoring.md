@@ -232,7 +232,8 @@ only when you need monitor-level detail.
 ## See also
 
 - [The playbook › p10](../phases.md), the consolidated per-phase tool table.
-- [MCP reference › p10](../mcp-reference.md) · [CLI reference › p10](../cli-reference.md), full tool/subcommand surface.
+- [MCP reference › p10](../mcp-reference.md), [CLI reference › p10](../cli-reference.md), full
+  tool/subcommand surface.
 - [Artifacts › p10](../artifacts.md), the `Monitoring` schema + `reaudit-delta.json`.
 - [Subagents › p10](../subagents.md), the `monitoring-engineer` lead fanning out to `ir-runbook-engineer` / `reaudit-trigger-analyst`.
 - Neighbour: [Phase 9, Remediation](p9-remediation.md) (Phase 10 is the last phase, with no next).

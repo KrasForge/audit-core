@@ -250,7 +250,7 @@ A **per-finding verdict grounded in the fix diff**, where:
 ## See also
 
 - [The playbook › p9](../phases.md). The consolidated per-phase tool table.
-- [MCP reference › p9](../mcp-reference.md) · [CLI reference › p9](../cli-reference.md). Full tool/subcommand surface.
+- [MCP reference › p9](../mcp-reference.md), [CLI reference › p9](../cli-reference.md). Full tool/subcommand surface.
 - [Artifacts › p9](../artifacts.md). `Remediation` / `RemediationReview` / `FixDiffReview` / `RemediationStatus` schemas.
 - [Subagents › p9](../subagents.md). The `remediation-verifier` and `regression-upgrade-safety-reviewer` team.
-- Neighbours: [Phase 8, Reporting](p8-reporting.md) · [Phase 10, Monitoring](p10-monitoring.md).
+- Neighbours: [Phase 8, Reporting](p8-reporting.md); [Phase 10, Monitoring](p10-monitoring.md).

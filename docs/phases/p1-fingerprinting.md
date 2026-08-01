@@ -252,6 +252,6 @@ is keyed to skeleton loci with a value-at-risk × complexity rationale.
 
 ## See also
 
-- [The playbook (`## p1`)](../phases.md) · [Phase 0](p0-scoping.md) · [Phase 2](p2-threat-modeling.md)
-- [MCP reference (`p1` group)](../mcp-reference.md) · [CLI reference (`p1`)](../cli-reference.md)
-- [Artifacts (`p1`)](../artifacts.md) · [Detectors](../detectors.md) · [Subagents (p1 team)](../subagents.md)
+- [The playbook (`## p1`)](../phases.md), [Phase 0](p0-scoping.md), [Phase 2](p2-threat-modeling.md)
+- [MCP reference (`p1` group)](../mcp-reference.md), [CLI reference (`p1`)](../cli-reference.md)
+- [Artifacts (`p1`)](../artifacts.md), [Detectors](../detectors.md), [Subagents (p1 team)](../subagents.md)

@@ -1,6 +1,6 @@
 # ADR-001: Datalog engine choice for the logic-programming layer
 
-Status: **Accepted** · Relates to: #1984 (epic), #1985 (engine), #1997 (wave 2, #2019)
+Status: **Accepted**. Relates to: #1984 (epic), #1985 (engine), #1997 (wave 2, #2019)
 
 ## Context
 

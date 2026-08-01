@@ -65,8 +65,8 @@ sequence the pack verbs and interpret the artefacts.
 ## Capability matrix
 
 Rows are the 11 packs. Columns are the analysis capabilities beyond the `init`, `build`,
-`doctor` and `taxonomy` plumbing. Legend: **✓** real or present · **~** thin, meaning a
-scaffold or stub · **—** absent. Detector counts are the number of registered source
+`doctor` and `taxonomy` plumbing. Legend: **✓** real or present; **~** thin, meaning a
+scaffold or stub; **—** absent. Detector counts are the number of registered source
 detectors, verified against each pack's detector registry and equal to its taxonomy size.
 
 | Pack | Finger­print | Own detectors | External SAST wrapped | Threat model | Exploit-gen | Dynamic | Fuzz-gen | Prove / formal |

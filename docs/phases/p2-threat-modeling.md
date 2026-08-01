@@ -103,17 +103,17 @@ the [CLI reference](../cli-reference.md) p2 section for aliases and flags). Most
 
 | Tool (MCP / CLI) | What it does |
 |---|---|
-| `trust_boundaries` · `tb` | External call sites, privilege-escalation paths, oracle deps, inline assembly; writes `threat-model.json` |
-| `boundary_analysis` · `ba` | Cross-boundary trust paths and where validation is missing; writes `threat-model.json` |
-| `environment_audit` · `ea` | Deployment config, compiler/optimizer settings, infra assumptions; writes `threat-model.json` |
-| `threat_tooling` · `tt` | Risk clusters, attack hypotheses, attack trees; writes `threat-model.json` |
-| `attack_scenarios` · `ascn` | Minimal attack-tree cut sets enumerated via clingo; writes `attack-scenarios.json` |
-| `adversary_hypotheses` · `adv-hyp` | Ranked adversary hypotheses (collusion / sybil / principal-agent), `--top-k`; writes `adversary-hypotheses.json` |
-| `spec_reconstruction` · `sr` | Invariants bucketed by domain, with a machine-checkable `expression` where one exists; writes `invariants.json` (+ `threat-model.json`) |
-| `expected_policies` · `exp-pol` | The *intended* policy reconstructed from NatSpec/docs into checkable expectations: feeds the p4 spec-conformance lane; writes `expected-policies.json` |
-| `review_planning` · `rp` | Review lanes + risk-ordered sequencing: **the plan `/review` executes**; writes `threat-model.json` |
-| `checklist` · `cl` | Protocol-specific historical-findings checklist; writes `checklist.json` |
-| `threat_outputs` · `to` | Consolidate everything into the final `threat-model.json` |
+| `trust_boundaries`, `tb` | External call sites, privilege-escalation paths, oracle deps, inline assembly; writes `threat-model.json` |
+| `boundary_analysis`, `ba` | Cross-boundary trust paths and where validation is missing; writes `threat-model.json` |
+| `environment_audit`, `ea` | Deployment config, compiler/optimizer settings, infra assumptions; writes `threat-model.json` |
+| `threat_tooling`, `tt` | Risk clusters, attack hypotheses, attack trees; writes `threat-model.json` |
+| `attack_scenarios`, `ascn` | Minimal attack-tree cut sets enumerated via clingo; writes `attack-scenarios.json` |
+| `adversary_hypotheses`, `adv-hyp` | Ranked adversary hypotheses (collusion / sybil / principal-agent), `--top-k`; writes `adversary-hypotheses.json` |
+| `spec_reconstruction`, `sr` | Invariants bucketed by domain, with a machine-checkable `expression` where one exists; writes `invariants.json` (+ `threat-model.json`) |
+| `expected_policies`, `exp-pol` | The *intended* policy reconstructed from NatSpec/docs into checkable expectations: feeds the p4 spec-conformance lane; writes `expected-policies.json` |
+| `review_planning`, `rp` | Review lanes + risk-ordered sequencing: **the plan `/review` executes**; writes `threat-model.json` |
+| `checklist`, `cl` | Protocol-specific historical-findings checklist; writes `checklist.json` |
+| `threat_outputs`, `to` | Consolidate everything into the final `threat-model.json` |
 | **Conditional: cross-chain** | `cross_chain_code_scan`, `message_lifecycle_analysis`, `vm_semantic_diff`, `config_interaction_analysis`, `oapp_integration_misuse_analysis`, `assumption_liveness_analysis`, then the world model `message_catalog`, feeding into `cross_instance_invariants` |
 | **Conditional: state machines** | `state_machine_analysis`, then `scenario_harness_generator` for test scenarios |
 
@@ -238,7 +238,7 @@ enumerates what landed on disk.
 
 - [Phase 1 fingerprinting](p1-fingerprinting.md), the input map this phase reasons from
 - [Phase 3 automated triage](p3-automated-triage.md), which cross-references analyzer survivors against this threat model
-- [The 11-phase playbook](../phases.md) · [MCP reference](../mcp-reference.md) · [CLI reference](../cli-reference.md)
+- [The 11-phase playbook](../phases.md), [MCP reference](../mcp-reference.md), [CLI reference](../cli-reference.md)
 - [Artifacts](../artifacts.md), field-level schema of every p2 output
 - [Subagents](../subagents.md), the `threat-modeler` team and tool scoping
 - [Severity model](../severity-model.md), which consumes the recorded trusted-admin assumptions

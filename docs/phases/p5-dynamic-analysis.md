@@ -222,10 +222,10 @@ when you need violation-level detail. Carry confirmed issues into exploit develo
 
 ## See also
 
-- [Phase 4 · Manual review](p4-manual-review.md), the prior phase; supplies findings, suspicious sites, and untested invariants
-- [Phase 6 · Exploit development](p6-exploit-development.md), the next phase; consumes `test-results.json`
+- [Phase 4, Manual review](p4-manual-review.md), the prior phase; supplies findings, suspicious sites, and untested invariants
+- [Phase 6, Exploit development](p6-exploit-development.md), the next phase; consumes `test-results.json`
 - [The playbook](../phases.md), the p5 section and the full 11-phase overview
-- [MCP reference](../mcp-reference.md) · [CLI reference](../cli-reference.md), the complete p5 tool surface
+- [MCP reference](../mcp-reference.md), [CLI reference](../cli-reference.md), the complete p5 tool surface
 - [Artifacts](../artifacts.md), schemas for every file this phase reads and writes
 - [Subagents](../subagents.md), the `dynamic-analyst` team briefs and tool scopes
 - [External tools](../external-tools.md), Foundry, Echidna, Medusa, Halmos, Certora, Scribble, SMTChecker, and the mutation engines

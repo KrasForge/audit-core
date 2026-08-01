@@ -1,6 +1,6 @@
 # ADR-002: Functional-programming techniques across the Python core
 
-Status: **Accepted** · Relates to: #2043 (epic), #2044–#2051 (children)
+Status: **Accepted**. Relates to: #2043 (epic), #2044–#2051 (children)
 
 ## Context
 

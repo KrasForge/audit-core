@@ -193,3 +193,11 @@ class TestAiTellsAreScored:
         """A pipeline diagram in a code fence or inline span is real notation."""
         assert ste.lint("Use `a → b` inline.\n")["violations"]["arrow"] == 0
         assert ste.lint("```\na → b\n```\n")["violations"]["arrow"] == 0
+
+    def test_middle_dots_are_scored(self):
+        """`·` is a typographic separator standing in for real punctuation."""
+        assert ste.lint("Status: Accepted · Relates to: #1984\n")["violations"]["middle_dot"] == 1
+        assert ste.lint("A · B · C\n")["violations"]["middle_dot"] == 2
+
+    def test_middle_dots_inside_code_are_not_scored(self):
+        assert ste.lint("Use `a · b` inline.\n")["violations"]["middle_dot"] == 0

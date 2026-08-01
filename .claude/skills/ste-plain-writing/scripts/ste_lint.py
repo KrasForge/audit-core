@@ -261,6 +261,10 @@ def lint(text: str) -> dict[str, object]:
     # notation wherever a word would do: "A to B", "A writes B", "A, then B".
     # Kept out of code fences and inline spans, where a pipeline diagram is real.
     violations["arrow"] = len(re.findall(r"[\u2190-\u21d2\u21c4]", text))
+    # The middle dot is the same family: a typographic separator standing in for
+    # a comma or a full stop ("Status: Accepted . Relates to: #1984"). Use the
+    # punctuation the sentence actually wants.
+    violations["middle_dot"] = text.count("\u00b7")
     violations["ai_tell"], _ = count_phrases(text, AI_TELLS)
     violations["empty_closer"], _ = count_phrases(text, EMPTY_CLOSERS)
     violations["not_just_but"] = len(

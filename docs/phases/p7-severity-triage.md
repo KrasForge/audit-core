@@ -222,6 +222,7 @@ low-confidence finding is flagged for review rather than silently shipped.
 
 ## See also
 
-- [The playbook, `## p7`](../phases.md) · [Severity model](../severity-model.md) (the rubric) · [Phase 6](p6-exploit-development.md) · [Phase 8](p8-reporting.md)
-- [MCP reference, `p7` group](../mcp-reference.md) · [CLI reference, `p7`](../cli-reference.md)
-- [Artifacts, `p7`](../artifacts.md) · [Subagents, p7 team](../subagents.md)
+- [The playbook, `## p7`](../phases.md), [Severity model](../severity-model.md) (the rubric),
+  [Phase 6](p6-exploit-development.md), [Phase 8](p8-reporting.md)
+- [MCP reference, `p7` group](../mcp-reference.md), [CLI reference, `p7`](../cli-reference.md)
+- [Artifacts, `p7`](../artifacts.md), [Subagents, p7 team](../subagents.md)

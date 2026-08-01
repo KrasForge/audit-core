@@ -28,7 +28,7 @@ and the [phases](phases.md) playbook.
 
 ---
 
-## p0: Scoping · `p0_scoping/`
+## p0: Scoping (`p0_scoping/`)
 
 Engagement ground truth before analysis: effective scope, upgrade/trust model, provenance
 integrity, effort concentration.
@@ -159,7 +159,7 @@ Multi-target engagement roll-up (several repos under one engagement).
 
 ---
 
-## p1: Fingerprinting · `p1_fingerprinting/`
+## p1: Fingerprinting (`p1_fingerprinting/`)
 
 Risk-oriented map of the system: framework, ERCs, actors, value flow, dependencies,
 architecture, lineage. Read it before you read a contract top-to-bottom.
@@ -301,7 +301,7 @@ ZK circuit-to-verifying-key provenance (regenerate-and-match).
 
 ---
 
-## p2: Threat modeling · `p2_threat_modeling/`
+## p2: Threat modeling (`p2_threat_modeling/`)
 
 From the fingerprint to *how the system breaks*: trust boundaries, invariants, attack
 trees, and the review lanes that drive p4. Several artifacts are conditional cross-chain /
@@ -392,7 +392,7 @@ top-level `_Artefact` class; see [phases](phases.md)).
 
 ---
 
-## p3: Automated triage · `p3_automated_triage/`
+## p3: Automated triage (`p3_automated_triage/`)
 
 Run the wrapped analyzers + the source-level `*_scan` detectors, fold into
 `static-analysis.json`, then dedup/cross-reference/FP-classify into a review queue.
@@ -458,7 +458,7 @@ and adds `happyPathOnly`, `zeroCoverageFunctions`, `reviewTargets`, `mutationSco
 
 ---
 
-## p4: Manual review · `p4_manual_review/`
+## p4: Manual review (`p4_manual_review/`)
 
 The core auditing work: read prioritised loci, verify invariants by hand, hunt
 business-logic/composition bugs, record findings with evidence.
@@ -538,7 +538,7 @@ entrypoint's reachable effects unreviewed.
 
 ---
 
-## p5: Dynamic analysis · `p5_dynamic_analysis/`
+## p5: Dynamic analysis (`p5_dynamic_analysis/`)
 
 Make the invariants executable: author harnesses that compile and run, drive the
 fuzzers/provers, triage counterexamples into findings.
@@ -604,7 +604,7 @@ Handler scaffolds, fuzz campaigns, adversarial mocks, triaged invariants.
 
 ---
 
-## p6: Exploit development · `p6_exploit_development/`
+## p6: Exploit development (`p6_exploit_development/`)
 
 Turn confirmed findings into compiling, running PoCs and judge economic viability:
 separate "theoretically possible" from "actually worth doing."
@@ -699,7 +699,7 @@ Attack-cost vs attack-profit margin per trust assumption.
 
 ---
 
-## p7: Severity triage · `p7_severity_triage/`
+## p7: Severity triage (`p7_severity_triage/`)
 
 Calibrate each confirmed finding to a defensible, consistent severity (impact ×
 likelihood) using the earlier phases' economic/PoC evidence. See
@@ -728,7 +728,7 @@ Impact × likelihood, chain severity, condition annotation, payout bands.
 
 ---
 
-## p8: Reporting · `p8_reporting/`
+## p8: Reporting (`p8_reporting/`)
 
 Assemble the client-ready report from confirmed, severity-calibrated findings. Present,
 do not invent. See [reporting](reporting.md).
@@ -806,7 +806,7 @@ Responsible-disclosure / embargo plan and the public-release gate.
 
 ---
 
-## p9: Remediation · `p9_remediation/`
+## p9: Remediation (`p9_remediation/`)
 
 Verify that fixes on a fix-branch resolve each finding's root cause, introduce no
 regressions, and are upgrade-safe. Treat the fix diff as fresh, unaudited code.
@@ -838,7 +838,7 @@ Per-finding fix-diff adequacy review (also embedded in `Remediation.review`).
 
 ---
 
-## p10: Monitoring · `p10_monitoring/`
+## p10: Monitoring (`p10_monitoring/`)
 
 Turn the audit's knowledge into live defenses for a deployed target: monitors, IR runbook,
 continuous re-audit triggers.
@@ -898,11 +898,11 @@ canonical artifact with an audit-trail record. Each family has a `*Task` (one un
 
 | Family | Phase | Classes | Files (tasks, then applied) |
 |---|---|---|---|
-| Finding proposals | p4 | `FindingProposalTask` · `FindingProposalTasks` · `FindingProposalApplyResult` | `finding-proposal-tasks.json`, then `finding-proposals-applied.json` |
-| Author fields | p6 | `AuthorFieldTask` · `AuthorFieldTasks` · `AuthorFieldApplyResult` | `author-field-tasks.json`, then `author-field-proposals.json` |
-| Severity decisions | p7 | `SeverityDecisionTask` · `SeverityDecisionTasks` · `SeverityDecisionApplyResult` | `severity-decision-tasks.json`, then `severity-decisions-applied.json` |
-| Report write-ups | p8 | `ReportWriteupTask` · `ReportWriteupTasks` · `ReportWriteupApplyResult` | `report-writeup-tasks.json`, then `report-writeups-applied.json` |
-| Root-cause verdicts | p9 | `RootCauseVerdictTask` · `RootCauseVerdictTasks` · `RootCauseVerdictApplyResult` | `rootcause-verdict-tasks.json`, then `rootcause-verdicts.json` |
+| Finding proposals | p4 | `FindingProposalTask`, `FindingProposalTasks`, `FindingProposalApplyResult` | `finding-proposal-tasks.json`, then `finding-proposals-applied.json` |
+| Author fields | p6 | `AuthorFieldTask`, `AuthorFieldTasks`, `AuthorFieldApplyResult` | `author-field-tasks.json`, then `author-field-proposals.json` |
+| Severity decisions | p7 | `SeverityDecisionTask`, `SeverityDecisionTasks`, `SeverityDecisionApplyResult` | `severity-decision-tasks.json`, then `severity-decisions-applied.json` |
+| Report write-ups | p8 | `ReportWriteupTask`, `ReportWriteupTasks`, `ReportWriteupApplyResult` | `report-writeup-tasks.json`, then `report-writeups-applied.json` |
+| Root-cause verdicts | p9 | `RootCauseVerdictTask`, `RootCauseVerdictTasks`, `RootCauseVerdictApplyResult` | `rootcause-verdict-tasks.json`, then `rootcause-verdicts.json` |
 
 ---
 

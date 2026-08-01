@@ -71,6 +71,7 @@ STE bans semicolons and says nothing about the rest of this. Upstream names the 
   | pair mapping | "to", "maps to", "becomes" | "Immunefi TVL to payout band" |
   | writes or produces | "writes", "produces", "into" | "`ScopeArtefact` writes `scope.json`" |
   | multi-step chain | "then", or a comma list | "scoping, then fingerprinting, then triage" |
+- **The middle dot** (`·`) used as a separator. Same family as the arrow: it stands in for punctuation the sentence should just use. `Status: **Accepted** · Relates to: #1984` becomes `Status: **Accepted**. Relates to: #1984`. A list of classes or links takes commas, and a heading takes parentheses. Check first whether a given glyph is *data* rather than a separator: in this repo the `| — |` table cell means "absent" and stays, while every `·` was a separator and went.
 - **Filler vocabulary:** delve, tapestry, realm, ever-evolving, landscape of, navigating the, testament to, underscores the, at the end of the day, when it comes to, let's dive in, without further ado, unlock/harness the power, elevate your, game changer, deep dive into.
 - **Empty closers:** In conclusion, In summary, To summarize, All in all, In essence, At its core. Delete the sentence or state the actual conclusion.
 - **"Not just X, it's Y"** and "not only … but also". State the thing.

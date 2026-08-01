@@ -236,6 +236,6 @@ artifact via its `audit://<name>` resource only when you need field-level detail
 - [Phase 3: Automated triage](p3-automated-triage.md), the prior phase; produces the triaged review queue
 - [Phase 5: Dynamic analysis](p5-dynamic-analysis.md), consumes the untested invariants and fuzz scaffolds
 - [The playbook](../phases.md), the p4 section and the full 11-phase overview
-- [MCP reference](../mcp-reference.md) · [CLI reference](../cli-reference.md), the complete p4 tool surface
+- [MCP reference](../mcp-reference.md), [CLI reference](../cli-reference.md), the complete p4 tool surface
 - [Artifacts](../artifacts.md), schemas for every file this phase reads and writes
 - [Subagents](../subagents.md), the `manual-reviewer` lead and the nine review-lane specialists
