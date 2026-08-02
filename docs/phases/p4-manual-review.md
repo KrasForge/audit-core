@@ -111,6 +111,8 @@ The p4 MCP tool group (snake_case) mirrors the CLI subcommands (kebab-case). See
 | `review_prep` | 4A: transfer sites, auth surface, dependency CVEs, upgrade-safety & gas checks, writes `review-prep.json` |
 | `review_workspace` | 4B: accounting equations, diff targets, MEV surface, fuzz scaffolds, cross-contract accounting, writes `review-workspace.json` |
 | `surface_sweep` | 4: every downstream consequence per attacker-controlled/privileged entrypoint, `multiConsequence`-flagged, writes `surface-sweep.json` |
+| `lane_briefing` | 4: each lane's slice of the target, every lead carrying the `file:line` that produced it, writes `lane-briefing.json`. A lane with no lead means no matching structure was found, not a skipped briefing |
+| `lane_convergence` | 4: clusters findings several lanes reached independently, writes `lane-convergence.json`, so agreement is visible instead of arriving as duplicates |
 | `business_logic_review` | 4.15: per-flow spec-conformance (`enforced`/`unenforced`) review lane, writes `business-logic-review.json` |
 | `lifecycle_review` | 4.6: ranked lifecycle-state review lane, writes `lifecycle-review.json` |
 | `async_composition` | 4.8: ranked async-composition review lane, writes `async-composition.json` |

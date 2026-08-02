@@ -1,6 +1,6 @@
 # MCP tool reference
 
-The exhaustive catalog of the **231 `mcp__audit-core__*` tools** the audit-core
+The exhaustive catalog of the **232 `mcp__audit-core__*` tools** the audit-core
 MCP server registers, grouped by their phase gate. This is the companion to the
 [tool surface](tool-surface.md) overview. That doc explains the model (two
 front-ends, gating, terse returns, the skeleton); this one names every tool.
@@ -36,7 +36,7 @@ whole surface and are documented in full in the [tool surface](tool-surface.md).
 
 Every tool is tagged into a group by the `Phase N` marker in its docstring:
 one group per phase (`p0`..`p10`), an always-on `core` group of cross-phase
-utilities, and (because Phase 3 alone owns 67 source-level scanners) four
+utilities, and (because Phase 3 alone owns 69 source-level scanners) four
 **`p3-scan:*` sub-groups** that bucket those scanners by vulnerability domain so
 `p3` itself stays a small orchestration set.
 
@@ -45,7 +45,7 @@ utilities, and (because Phase 3 alone owns 67 source-level scanners) four
 | `set_phase("p3")` | Narrow the live registry to Phase 3 orchestration + `core` (the scanners hide) |
 | `set_phase("p3-scan:erc")` | Expose just the ERC-family scanners + `core` |
 | `set_phase("p1,p2")` | Two phases at once (comma/space-separated) |
-| `set_phase("all")` | Restore the full 231-tool surface |
+| `set_phase("all")` | Restore the full 232-tool surface |
 
 The selector accepts a phase (`p0`..`p10`), a sub-group (`p3-scan:core`,
 `p3-scan:erc`, `p3-scan:aa`, `p3-scan:crypto`, or `p3-scan` for all four),
@@ -100,7 +100,7 @@ exposed by the server as resources at `audit://<name>` (e.g.
 One subsection per group, in phase order. Every tool below appears exactly once;
 names match the live registry.
 
-### `core`: always on (13)
+### `core`: always on (16)
 
 Cross-phase utilities that survive every `set_phase`.
 
@@ -210,16 +210,17 @@ risk-prioritised review lanes that drive the rest of the audit.
 | `message_catalog` | 2: Typed cross-chain message catalog (srcFn to payload to dstHandler) with delivery semantics |
 | `cross_instance_invariants` | 2: Cross-instance invariant schemas for a multi-instance (cross-chain) target |
 
-### `p3`: Automated triage (14 + 67 scanners)
+### `p3`: Automated triage (15 + 69 scanners)
 
 `p3_automated_triage/`: run the analyzers, fold their findings into
 `static-analysis.json`, and triage true positives from noise. This subsection
-lists the orchestration tools; the 67 source-level scanner tools are gated into
+lists the orchestration tools; the 69 source-level scanner tools are gated into
 the four `p3-scan:*` sub-groups below.
 
 | Tool | What it does |
 |---|---|
 | `standard_static_analyzers` | 3.1: Standard analyzers + custom patterns + bytecode + visualization |
+| `mythril_analysis` | 3.1: Mythril symbolic execution as its own opt-in pass -- it dominates p3 wall-clock, so it is split out of `standard_static_analyzers` rather than pushing that tool past the MCP timeout |
 | `custom_pattern_matching` | 3.1.2: Custom pattern matching (Semgrep categories, CodeQL, custom Slither) |
 | `bytecode_evm_analysis` | 3.1.3: Bytecode / EVM analysis (Heimdall, Mythril bytecode, Panoramix) |
 | `viz_arch_extraction` | 3.1.4: Visualization & architecture extraction, writes `visualizations.json` |
@@ -242,7 +243,7 @@ a targeted re-run (`set_phase("p3-scan:aa")`) without the other 59 in the
 prompt. The emitted shapes, severities, and per-detector logic live in
 [detectors](detectors.md). The names below are the handles.
 
-**`p3-scan:core`** (37) covers general Solidity vuln classes:
+**`p3-scan:core`** (39) covers general Solidity vuln classes:
 `access_scan`, `accrual_scan`, `arithmetic_scan`, `array_length_scan`,
 `balance_scan`, `bridge_scan`, `callback_auth_scan`, `codeless_call_scan`,
 `conservation_scan`, `context_hazard_scan`, `dos_scan`, `effect_scan`,
@@ -268,7 +269,7 @@ prompt. The emitted shapes, severities, and per-detector logic live in
 `fiat_shamir_scan`, `hook_scan`, `intent_scan`, `precompile_crypto_scan`,
 `process_defect_scan`, `restaking_scan`, `transient_scan`, `vyper_scan`.
 
-### `p4`: Manual review (12)
+### `p4`: Manual review (14)
 
 `p4_manual_review/`: the human-in-the-loop lanes and the finding-recording
 tools. The `prepare_*` / `apply_*` pair implements the propose-then-commit flow:
@@ -289,8 +290,10 @@ tools. The `prepare_*` / `apply_*` pair implements the propose-then-commit flow:
 | `add_untested_invariant` | 4C: Record an untested invariant, writes `untested-invariants.json` |
 | `promote_to_exploit_candidate` | 4C: Promote a finding to exploit candidate, writes `exploit-candidates.json` |
 | `surface_sweep` | 4: Enumerate every downstream consequence of each attacker-controlled / privileged entrypoint |
+| `lane_briefing` | 4: Per-lane briefing derived from this target's source, with the `file:line` that produced each lead |
+| `lane_convergence` | 4: Cluster findings that several lanes reached independently, so convergence is visible |
 
-### `p5`: Dynamic analysis (16)
+### `p5`: Dynamic analysis (19)
 
 `p5_dynamic_analysis/`: turn invariants into runnable fuzz/formal/mutation
 harnesses and drive them. The `5B` cluster wraps the formal/symbolic tools; each
@@ -315,6 +318,8 @@ no-ops with a `skippedReason` when its binary is absent.
 | `mutation_test` | 5.10: Mutation testing: measure test-suite adequacy |
 | `gas_dos_test` | 5.11: Dynamic gas & DoS testing |
 | `two_instance_harness` | 5: Scaffold the two-instance adversarial cross-chain harness |
+| `differential_harness` | 5B.5: Weird-token differential harness: same call against baseline vs fee-on-transfer/rebasing/blocklist mocks |
+| `metamorphic` | 5B.6: Metamorphic (split-equivalence) relations: f(a+b) vs f(a);f(b) |
 
 ### `p6`: Exploit development (13)
 
@@ -406,7 +411,7 @@ both call the same orchestrator function, so a result is identical whichever
 way you drive it. The two surfaces are held in lockstep by parity guard tests that
 recompute both registries and fail CI if a `*_scan` MCP tool lacks its `*-scan`
 CLI subcommand (or vice versa), and by the count guards that pin the
-`231 MCP tools` / `230 CLI subcommands` headline numbers. See the
+`232 MCP tools` / `231 CLI subcommands` headline numbers. See the
 [CLI reference](cli-reference.md) for the subcommand twins and their flags, and
 the [tool surface](tool-surface.md) for the registration tables behind the
 guarantee.

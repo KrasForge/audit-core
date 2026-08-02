@@ -1,6 +1,6 @@
 # CLI reference
 
-The complete `audit-core` command surface: 373 subcommands (220 core +
+The complete `audit-core` command surface: 231 subcommands (231 core +
 153 ecosystem-pack). This is the exhaustive lookup companion to the
 [tool surface](tool-surface.md) overview; for what each phase *does* see
 [phases](phases.md), for the source-level detectors see [detectors](detectors.md),
@@ -377,12 +377,15 @@ run hygiene. These are where a run usually starts and ends.
 | `sarif` | none | Export findings as SARIF 2.1.0, writes `<output>/findings.sarif` (`--baseline` for new-only). MCP: `export_sarif` |
 | `pack-bridge` | `pb` | Fold a non-EVM pack's `findings.json` into `validated-findings.json` for p7 (`<pack>` + `--program`). MCP: `pack_bridge` |
 | `detector-benchmark` | none | Precision / recall of every source-level detector over the labeled corpus, writes `detector-benchmark.json` (meta/QA; takes only `--output-dir`) |
+| `bugbench` | none | Score completed runs against a corpus of REAL labelled bugs: L-class recall, per-tool attribution, false-positive budget (`<ground-truth>` + `<runs>`, `--targets`). MCP: `bugbench` |
+| `phase-status` | none | What each phase still has open before the next may run: expected vs accounted (ran / skipped / degraded / waived) and the tools still open. MCP: `phase_status` |
+| `phase-waive` | none | Record a phase's tool as N/A for this target, with a reason (`--phase`, `--tool`, `--reason`; `--tool "*"` waives everything still open). MCP: `phase_waive` |
 
 ---
 
 ## Source-level detectors (`*-scan`)
 
-The 67 source-level detectors are the `*-scan` producers that fold
+The 69 source-level detectors are the `*-scan` producers that fold
 their findings into `p3_automated_triage/static-analysis.json`. **`scan-all` runs
 60 of them** in one zero-false-positive sweep; run an individual one only for a
 targeted re-run. Nine standalone passes (`code-hygiene-scan`,
@@ -411,7 +414,7 @@ reconciled against the live registry; never infer a sub-group from this section.
 **Oracle, MEV & value accounting:**
 `oracle-scan`, `oracle-guard-scan`, `mev-scan`, `slippage-scan`,
 `balance-scan`, `ethvalue-scan`, `accrual-scan`, `attested-settlement-scan`,
-`stuck-value-scan`
+`stuck-value-scan`, `conservation-scan`, `effect-scan`
 
 **Storage, EVM semantics & compiler:**
 `storage-scan`, `encoding-scan`, `transient-scan`, `selfdestruct-scan`,

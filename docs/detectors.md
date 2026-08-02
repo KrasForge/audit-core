@@ -1,6 +1,6 @@
 # Detectors
 
-Phase 3 ships **67 source-level detectors**. A detector is a `*_scan.py` module
+Phase 3 ships **69 source-level detectors**. A detector is a `*_scan.py` module
 that reads the target's source with regex and light structural parsing, needs
 **no compiler**, and emits `StaticAnalysisFinding`s that fold into
 `p3_automated_triage/static-analysis.json`. Each one is exposed as a CLI

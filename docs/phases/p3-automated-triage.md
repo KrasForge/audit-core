@@ -87,8 +87,8 @@ its severities, and its per-detector logic.
 
 ## Tools
 
-`set_phase("p3")` keeps the orchestration group visible (14 tools, or 27 counting the
-always-on `core` utilities) and hides the 67 scanners. `scan_all` deliberately lives in
+`set_phase("p3")` keeps the orchestration group visible (15 tools, or 31 counting the
+always-on `core` utilities) and hides the 69 scanners. `scan_all` deliberately lives in
 `p3` rather than `p3-scan`, so it stays visible and still runs every curated pass. Full
 schemas are in the [MCP reference › p3](../mcp-reference.md), and the CLI names in
 [CLI reference › p3](../cli-reference.md).
@@ -124,7 +124,7 @@ flagged a specific risk area). Otherwise `scan_all` covers them:
 | `p3-scan:crypto` | 11 | `set_phase("p3-scan:crypto")` | Precompiles / ZK / hooks / cross-chain / restaking (`bridge_scan`, `restaking_scan`, `precompile_crypto_scan`, …) |
 
 `set_phase("p3-scan")` exposes all four at once, and `list_tool_groups` prints every group
-with its count. The [MCP reference](../mcp-reference.md) enumerates the 67 scanner handles,
+with its count. The [MCP reference](../mcp-reference.md) enumerates the 69 scanner handles,
 and [detectors](../detectors.md) documents what each one **finds**. This doc does not
 re-describe them.
 
@@ -220,7 +220,7 @@ A deduped, FP-classified, risk-ordered manual-review queue where:
   hygiene/advisory signal, or, for `interval_scan`, a soundness proof over
   arithmetic sites rather than a heuristic.
 - **Opt into a `p3-scan:*` sub-group only for a targeted re-run.** For a full pass, `scan_all`
-  already runs the curated set. Do not unhide 67 scanners you will not call.
+  already runs the curated set. Do not unhide 69 scanners you will not call.
 
 ---
 
