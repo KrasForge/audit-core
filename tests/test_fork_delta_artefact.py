@@ -49,7 +49,15 @@ def test_run_fork_delta_reports_fork_and_hunks():
 def test_no_match_yields_empty_artefact():
     src = "contract C { function foo() external {} function bar() external {} }"
     art = run_fork_delta([("src/C.sol", src)])
-    assert art == {"forks": [], "reviewOrder": [], "upstreams": {}}
+    assert art["forks"] == []
+    assert art["reviewOrder"] == []
+    assert art["upstreams"] == {}
+    # "0 forks" against a CURATED registry is a corpus miss or original code,
+    # never a verified "not a fork" — so the artefact has to say which question
+    # was actually asked, and over how much. (#3311)
+    assert art["candidatesConsidered"] == 1
+    assert art["upstreamsChecked"] > 0
+    assert "UNKNOWN, not clean" in art["coverageLimitation"]
 
 
 def test_identified_fork_without_snapshot_has_no_hunks():

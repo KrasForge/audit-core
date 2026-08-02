@@ -1551,6 +1551,7 @@ def _cmd_metadata_fingerprint(args: argparse.Namespace) -> None:
     from dataclasses import asdict
 
     from audit_core.phases.p1_fingerprinting.metadata_fingerprint import (
+        record_fingerprint_coverage,
         run_metadata_fingerprint,
     )
 
@@ -1594,6 +1595,9 @@ def _cmd_metadata_fingerprint(args: argparse.Namespace) -> None:
         except (json.JSONDecodeError, OSError):
             pass
     fp_data["metadataFingerprints"] = [asdict(f) for f in fps]
+    record_fingerprint_coverage(
+        fp_data, "metadataFingerprints", fps, scope,
+    )
     fp_path.parent.mkdir(parents=True, exist_ok=True)
     _emit(fp_path, fp_data, markdown=getattr(args, "markdown", False))
 
@@ -1601,6 +1605,9 @@ def _cmd_metadata_fingerprint(args: argparse.Namespace) -> None:
 def _cmd_selector_fingerprint(args: argparse.Namespace) -> None:
     from dataclasses import asdict
 
+    from audit_core.phases.p1_fingerprinting.metadata_fingerprint import (
+        record_fingerprint_coverage,
+    )
     from audit_core.phases.p1_fingerprinting.selector_fingerprint import (
         run_selector_fingerprint,
         scan_erc_compliance_diff,
@@ -1654,6 +1661,9 @@ def _cmd_selector_fingerprint(args: argparse.Namespace) -> None:
         except (json.JSONDecodeError, OSError):
             pass
     fp_data["selectorFingerprints"] = [asdict(f) for f in sfs]
+    record_fingerprint_coverage(
+        fp_data, "selectorFingerprints", sfs, scope,
+    )
     fp_data["ercComplianceDiff"] = [
         asdict(d) for d in scan_erc_compliance_diff(repo, fp_data)
     ]
@@ -1666,6 +1676,9 @@ def _cmd_abi_fingerprint(args: argparse.Namespace) -> None:
 
     from audit_core.phases.p1_fingerprinting.abi_fingerprint import (
         run_abi_fingerprint,
+    )
+    from audit_core.phases.p1_fingerprinting.metadata_fingerprint import (
+        record_fingerprint_coverage,
     )
 
     repo = args.repo.resolve()
@@ -1716,6 +1729,9 @@ def _cmd_abi_fingerprint(args: argparse.Namespace) -> None:
         except (json.JSONDecodeError, OSError):
             pass
     fp_data["abiFingerprints"] = [asdict(f) for f in afs]
+    record_fingerprint_coverage(
+        fp_data, "abiFingerprints", afs, scope,
+    )
     fp_path.parent.mkdir(parents=True, exist_ok=True)
     _emit(fp_path, fp_data, markdown=getattr(args, "markdown", False))
 
@@ -1723,6 +1739,9 @@ def _cmd_abi_fingerprint(args: argparse.Namespace) -> None:
 def _cmd_structural_fingerprint(args: argparse.Namespace) -> None:
     from dataclasses import asdict
 
+    from audit_core.phases.p1_fingerprinting.metadata_fingerprint import (
+        record_fingerprint_coverage,
+    )
     from audit_core.phases.p1_fingerprinting.structural_fingerprint import (
         run_structural_fingerprint,
     )
@@ -1775,6 +1794,9 @@ def _cmd_structural_fingerprint(args: argparse.Namespace) -> None:
         except (json.JSONDecodeError, OSError):
             pass
     fp_data["structuralFingerprints"] = [asdict(f) for f in sfs]
+    record_fingerprint_coverage(
+        fp_data, "structuralFingerprints", sfs, scope,
+    )
     fp_path.parent.mkdir(parents=True, exist_ok=True)
     _emit(fp_path, fp_data, markdown=getattr(args, "markdown", False))
 
@@ -1782,6 +1804,9 @@ def _cmd_structural_fingerprint(args: argparse.Namespace) -> None:
 def _cmd_similarity_fingerprint(args: argparse.Namespace) -> None:
     from dataclasses import asdict
 
+    from audit_core.phases.p1_fingerprinting.metadata_fingerprint import (
+        record_fingerprint_coverage,
+    )
     from audit_core.phases.p1_fingerprinting.similarity_fingerprint import (
         run_similarity_fingerprint,
     )
@@ -1833,6 +1858,9 @@ def _cmd_similarity_fingerprint(args: argparse.Namespace) -> None:
         except (json.JSONDecodeError, OSError):
             pass
     fp_data["similarityFingerprints"] = [asdict(f) for f in sfs]
+    record_fingerprint_coverage(
+        fp_data, "similarityFingerprints", sfs, scope,
+    )
     fp_path.parent.mkdir(parents=True, exist_ok=True)
     _emit(fp_path, fp_data, markdown=getattr(args, "markdown", False))
 

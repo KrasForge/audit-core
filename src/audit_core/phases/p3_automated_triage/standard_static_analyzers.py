@@ -40,6 +40,7 @@ from audit_core.runner import (
     semgrep_env,
     slither_compile_flags,
     slither_detector_exclusions,
+    slither_plugin_detectors,
     which,
 )
 
@@ -1222,6 +1223,58 @@ def _mythril_fatal_error(raw: str) -> str:
     return ""
 
 
+def _mythril_solc_settings(repo: Path, workdir: Path) -> Path | None:
+    """Write mythril a solc standard-json ``settings`` file, or ``None``.
+
+    ``myth analyze`` shells out to solc with no import remappings of its own, so
+    on any target whose sources import a dependency every file died at
+    ``ParserError: Source "@openzeppelin/contracts/..." not found`` and the
+    analyzer reported zero findings for a reason that had nothing to do with the
+    code. ``--solc-json`` takes the ``settings`` object of solc's standard-json
+    input, and ``remappings`` is a key of it.
+
+    This is a *separate* failure from the compiler-version one (#3306/#3311):
+    staging a solc binary into py-solc-x fixes version resolution and gets the
+    run as far as the parser, where it then dies for want of remappings. Both
+    fixes are needed on a Foundry or Hardhat project.
+
+    Sources are unioned widest-first: the project's own ``remappings.txt``, then
+    ``forge remappings`` (which resolves foundry.toml's ``remappings`` key, the
+    one place a Foundry project may declare them and a bare file does not), then
+    the vendored ``node_modules`` / ``lib`` layouts. First writer wins per
+    prefix, so an explicit declaration always beats a synthesised one. (#3311)
+    """
+    lines: list[str] = []
+    existing = repo / "remappings.txt"
+    if existing.is_file():
+        lines += existing.read_text(encoding="utf-8", errors="replace").splitlines()
+    # Only shell out on a project that could actually declare remappings in
+    # foundry.toml; elsewhere `forge remappings` costs a subprocess to say
+    # nothing the vendored-layout scan does not already cover.
+    if (repo / "foundry.toml").is_file() and which("forge"):
+        proc = run(["forge", "remappings"], cwd=repo, timeout=120)
+        if proc.returncode == 0:
+            lines += (proc.stdout or "").splitlines()
+
+    remaps: list[str] = []
+    seen: set[str] = set()
+    for entry in [*_absolutise_remappings(repo, lines), *_dependency_remappings(repo)]:
+        prefix = entry.split("=", 1)[0]
+        if prefix in seen:
+            continue
+        seen.add(prefix)
+        remaps.append(entry)
+    if not remaps:
+        return None
+
+    # A real file, not a process substitution: mythril seeks the handle, and
+    # `<(...)` is not seekable, which fails as a JSONDecodeError that reads like
+    # malformed content rather than an unreadable stream.
+    path = workdir / "solc-settings.json"
+    path.write_text(json.dumps({"remappings": remaps}), encoding="utf-8")
+    return path
+
+
 def run_mythril(
     repo: Path,
     sol_files: list[str],
@@ -1288,9 +1341,40 @@ def run_mythril(
 
     fatal: list[str] = []
     solc_notes: list[str] = []
+    with tempfile.TemporaryDirectory(prefix="audit-core-myth-") as tmp:
+        settings = _mythril_solc_settings(repo, Path(tmp))
+        worst, all_findings, fatal, solc_notes = _run_mythril_targets(
+            repo, targets, settings,
+            output_dir=output_dir, timeout_per_target=timeout_per_target,
+        )
+
+    return _mythril_result(
+        worst, all_findings, fatal, solc_notes,
+        targets=targets, ordered=ordered, limitation=limitation,
+    )
+
+
+def _run_mythril_targets(
+    repo: Path,
+    targets: list[str],
+    settings: Path | None,
+    *,
+    output_dir: Path | None,
+    timeout_per_target: int,
+) -> tuple[object, list[StaticAnalysisFinding], list[str], list[str]]:
+    """Analyse each target, returning ``(worst, findings, fatal, solc_notes)``."""
+    all_findings: list[StaticAnalysisFinding] = []
+    worst = None
+    fatal: list[str] = []
+    solc_notes: list[str] = []
     for sol in targets:
         cmd = ["myth", "analyze", sol, "--execution-timeout", "300",
                "--solver-timeout", "60", "-o", "json"]
+        # Without the project's remappings solc cannot resolve a single
+        # dependency import, so every target dies at ParserError before any
+        # analysis happens. (#3311)
+        if settings is not None:
+            cmd += ["--solc-json", str(settings)]
         # Pin solc to the source pragma, or mythril compiles with its default
         # and aborts on any target that is not on that exact version. (#3306)
         #
@@ -1329,6 +1413,20 @@ def run_mythril(
 
         all_findings.extend(_parse_mythril_json(result.stdout))
 
+    return worst, all_findings, fatal, solc_notes
+
+
+def _mythril_result(
+    worst: object,
+    all_findings: list[StaticAnalysisFinding],
+    fatal: list[str],
+    solc_notes: list[str],
+    *,
+    targets: list[str],
+    ordered: list[str],
+    limitation: str,
+) -> StaticAnalysisRun:
+    """Fold the per-target outcomes into one :class:`StaticAnalysisRun`."""
     _log(f"mythril: {len(all_findings)} findings across {len(targets)} files")
 
     meta = _run_meta(worst, parsed_ok=bool(all_findings), raw_name="mythril-*")
@@ -1757,8 +1855,15 @@ def run_pyrometer(
 
 # ── slitherin (extra slither detectors) ────────────────────────────────────
 
-#: Pessimistic Security slitherin detector names
-SLITHERIN_DETECTORS = (
+#: Pessimistic Security slitherin detector names this used to request.
+#:
+#: Kept only as documentation of the old behaviour: it is no longer sent to
+#: slither. Four of these six names no longer exist upstream —
+#: ``pess-readonly-reentrancy`` split into ``pess-balancer-…``/``pess-curve-…``,
+#: ``pess-double-entry-token`` gained an ``-alert`` suffix, and
+#: ``pess-reentrancy-via-modifier`` / ``pess-msg-value-loop`` were dropped. See
+#: :func:`slitherin_detectors` for what runs now.
+LEGACY_SLITHERIN_DETECTORS = (
     "pess-reentrancy-via-modifier",
     "pess-msg-value-loop",
     "pess-double-entry-token",
@@ -1766,6 +1871,28 @@ SLITHERIN_DETECTORS = (
     "pess-arbitrary-call",
     "pess-readonly-reentrancy",
 )
+
+
+def slitherin_detectors() -> tuple[str, ...]:
+    """The slitherin detectors installed on this host.
+
+    Enumerated from slither's own registry rather than hardcoded. A hardcoded
+    wishlist fails *closed and silently*: slither validates every ``--detect``
+    name before it compiles anything, so a single name the installed plugin no
+    longer knows aborts the whole invocation with
+    ``ValueError: <name> is not a detector``. The run then records zero findings
+    and ``analysedTargets: null``, which is indistinguishable from a clean
+    codebase. On a real audit that cost the single highest-value automated
+    finding on the target (``pess-ecrecover`` on a hand-rolled ``ecrecover``
+    quorum check) — and ``pess-ecrecover`` was not even in the wishlist, so
+    curating the list by hand had narrowed the run twice over.
+
+    Running the installed set instead also matches the phase-3 contract: run the
+    full applicable detector surface, not a hand-picked few. The isolation this
+    buys is unchanged — a crash inside one plugin detector still degrades only
+    this run, never the builtin slither pass. (#3311)
+    """
+    return slither_plugin_detectors()
 
 
 def run_slitherin(
@@ -1795,26 +1922,85 @@ def run_slitherin(
             pathFilters=path_filters,
             findings=[],
         )
-    detect_list = ",".join(SLITHERIN_DETECTORS)
-    cmd = ["slither", ".", "--detect", detect_list]
-    cmd += _filter_paths_arg(path_filters)
-    cmd += ["--no-fail"]
-    cmd += slither_compile_flags(repo)
+    detectors = slitherin_detectors()
+    # The plugin is importable but slither's registry named none of its
+    # detectors, so there is no valid --detect list to send. Guessing one is how
+    # this failed before: an unknown name aborts slither before it compiles
+    # anything, and the empty result reads as a clean codebase. Skip loudly
+    # instead. (#3311)
+    if not detectors:
+        _log("slitherin installed but no pess-* detectors enumerated, skipping")
+        return StaticAnalysisRun(
+            returnCode=None,
+            status="skipped",
+            error="slitherin is installed but `slither --list-detectors-json` "
+                  "named no pess-* detectors, so no detector list could be "
+                  "built. This is UNKNOWN, not clean.",
+            tool="slitherin",
+            command="slither --detect <slitherin detectors>",
+            pathFilters=path_filters,
+            findings=[],
+        )
+    def _slitherin_cmd(names: tuple[str, ...]) -> list[str]:
+        cmd = ["slither", ".", "--detect", ",".join(names)]
+        cmd += _filter_paths_arg(path_filters)
+        cmd += ["--no-fail"]
+        cmd += slither_compile_flags(repo)
+        return cmd
 
-    _log(f"slitherin ({len(SLITHERIN_DETECTORS)} detectors)")
+    cmd = _slitherin_cmd(detectors)
+    _log(f"slitherin ({len(detectors)} detectors)")
     result, raw_json = run_slither_json(
         cmd, repo, output_dir=output_dir, raw_name="slitherin",
     )
-
     findings = _parse_slither_json(raw_json)
+
+    # slither runs every requested detector inside one loop, so an exception in
+    # one of them propagates out and discards the results of all the others —
+    # the run exits non-zero having reported nothing, which is indistinguishable
+    # from a clean codebase. slitherin's ``pess-nft-approve-warning`` does
+    # exactly this (``TypeError: 'LibraryCall' object is not subscriptable``).
+    # Re-run detector by detector so a crash costs only the detector that
+    # crashed, and name the casualties. (#3311)
+    crashed: list[str] = []
+    if result.returncode not in (0, None) and not findings:
+        _log("slitherin aborted as a batch, isolating detectors one at a time")
+        for name in detectors:
+            one_result, one_json = run_slither_json(
+                _slitherin_cmd((name,)),
+                repo,
+                output_dir=output_dir,
+                raw_name=f"slitherin-{name}",
+            )
+            one_findings = _parse_slither_json(one_json)
+            if one_result.returncode not in (0, None) and not one_findings:
+                crashed.append(name)
+                continue
+            findings.extend(one_findings)
+            result = one_result
+        _log(
+            f"slitherin isolation: {len(detectors) - len(crashed)} of "
+            f"{len(detectors)} detectors ran, {len(crashed)} crashed"
+        )
+
+    meta = _run_meta(result, parsed_ok=bool(findings), raw_name="slitherin")
+    # A partial run is not a clean run. Name the detectors that examined
+    # nothing, so the zero they contributed is never read as an absence of bugs.
+    coverage_limitation = (
+        f"{len(crashed)} of {len(detectors)} slitherin detector(s) crashed and "
+        f"examined nothing, so their zero findings are UNKNOWN, not clean: "
+        f"{', '.join(crashed)}"
+    ) if crashed else ""
+
     _log(f"slitherin: {len(findings)} findings")
 
     return StaticAnalysisRun(
-        **_run_meta(result, parsed_ok=bool(findings), raw_name="slitherin"),
+        **meta,
         tool="slitherin",
         command=" ".join(cmd),
         pathFilters=path_filters,
         findings=findings,
+        coverageLimitation=coverage_limitation,
     )
 
 

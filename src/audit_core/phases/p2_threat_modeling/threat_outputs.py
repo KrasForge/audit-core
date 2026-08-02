@@ -9,6 +9,8 @@ and generates the privilege matrix and hypotheses.
 
 from __future__ import annotations
 
+import contextlib
+import json
 import re
 from pathlib import Path
 
@@ -78,6 +80,80 @@ def _power_function(power: str) -> str:
     unflagged rather than inheriting the path's words. (#2500)
     """
     return _POWER_ANNOTATION_RE.sub("", power).strip()
+
+
+def substance_tally(threat_model: dict, invariants: dict | None = None) -> dict:
+    """What Phase 2 decided, not what it emitted.
+
+    Phase 5 closes on a property tally — asserted / unimplemented / decided —
+    and that discipline is why its result can be trusted. Phase 2 closed on a
+    tool tally, so a run that emitted 53 trust boundaries, 121 hypotheses and 2
+    attack trees read as substantial work when **0** boundaries carried a stated
+    assumption, the hypotheses were leaf restatements, and the only tree derived
+    from the target had been dropped for being too large. Counting the same
+    facts by substance makes that visible at a glance. (#3313)
+    """
+    boundaries = [b for b in (threat_model.get("trustBoundaries") or [])
+                  if isinstance(b, dict)]
+    with_assumption = [
+        b for b in boundaries
+        if (b.get("assumptions") or []) or str(b.get("validation") or "").strip()
+    ]
+    trees = [t for t in (threat_model.get("attackTrees") or [])
+             if isinstance(t, dict)]
+    target_trees = [
+        t for t in trees
+        if str(t.get("id") or "") in ("boundary-derived", "cross-cutting")
+    ]
+    inv_entries = [
+        i for group in (invariants or {}).values() if isinstance(group, list)
+        for i in group if isinstance(i, dict)
+    ]
+    with_expression = [i for i in inv_entries if str(i.get("expression") or "").strip()]
+
+    return {
+        "trustBoundaries": len(boundaries),
+        "trustBoundariesWithAssumption": len(with_assumption),
+        "attackTrees": len(trees),
+        "attackTreesDerivedFromTarget": len(target_trees),
+        "invariants": len(inv_entries),
+        "invariantsWithExpression": len(with_expression),
+        "privilegeMatrixEntries": len(threat_model.get("privilegeMatrix") or []),
+        "expectedPolicies": len(threat_model.get("expectedPolicies") or []),
+        "notes": (
+            "Counts of substance, not of output. A boundary with no assumption "
+            "was enumerated, not analysed; an attack tree with no target "
+            "derivation describes the protocol class, not this contract; an "
+            "invariant with no expression cannot be checked by Phase 5."
+        ),
+    }
+
+
+def privilege_matrix_gap(actors: dict, entries: list) -> str:
+    """Why an empty privilege matrix is a gap rather than a result, or ``""``.
+
+    The matrix is how a reader sees who can move value, so an empty one is the
+    quietest way for Phase 2 to lose its main output. It came out empty for a
+    contract that is itself a weighted multisig, because every actor arrived
+    with no powers. Anything the scan DID find about authorisation contradicts
+    "nobody holds a privilege", so say so. (#3313)
+    """
+    if entries:
+        return ""
+    n_actors = len(actors.get("actors") or [])
+    auth_model = str(actors.get("authModel") or "")
+    missing_auth = len(actors.get("missingAuthFunctions") or [])
+    boundaries = len(actors.get("trustBoundaries") or [])
+    if not (n_actors or auth_model or missing_auth or boundaries):
+        return ""
+    return (
+        f"privilege matrix is EMPTY although the control-plane scan found "
+        f"{n_actors} actor(s), {boundaries} trust boundary/ies and "
+        f"{missing_auth} function(s) with no auth check"
+        + (f" under auth model '{auth_model}'" if auth_model else "")
+        + ". No actor carries a recorded power, so nothing could be tabulated. "
+        "This is UNKNOWN, not 'no privileged actors'"
+    )
 
 
 def _build_privilege_matrix(actors: dict) -> list[PrivilegeMatrixEntry]:
@@ -340,6 +416,7 @@ def run_threat_outputs(
     output_dir: Path | None = None,
     value_flow: dict | None = None,
     state_machine: dict | None = None,
+    invariants: dict | None = None,
 ) -> ThreatModel:
     """Phase 2.4 — threat modeling outputs.
 
@@ -377,9 +454,14 @@ def run_threat_outputs(
 
     _log(f"hypotheses: {len(hypotheses)}")
 
+    matrix_gap = privilege_matrix_gap(actors, privilege_matrix)
+    if matrix_gap:
+        _log(f"WARNING: {matrix_gap}")
+
     result = ThreatModel(
         privilegeMatrix=privilege_matrix,
         hypotheses=hypotheses,
+        notes=matrix_gap,
     )
 
     # Preserve all existing fields. NOTE: "hypotheses" is deliberately NOT in
@@ -416,6 +498,26 @@ def run_threat_outputs(
                     seen.add(text)
                     merged.append(h)
             result.hypotheses = merged
+
+    # Computed AFTER the merge, so it counts the final artefact rather than the
+    # freshly-generated slice of it. (#3313)
+    if invariants is None:
+        # Read the sibling artefact when the caller did not pass it, so the
+        # tally is complete however the phase was driven.
+        inv_path = (output_dir or Path(repo) / "audit-output"
+                    / "p2_threat_modeling") / "invariants.json"
+        with contextlib.suppress(OSError, ValueError):
+            invariants = json.loads(inv_path.read_text(errors="replace"))
+    result.substance = substance_tally(result.to_dict(), invariants)
+    s = result.substance
+    _log(
+        f"substance: {s['trustBoundariesWithAssumption']}/{s['trustBoundaries']} "
+        f"boundaries carry an assumption, "
+        f"{s['attackTreesDerivedFromTarget']}/{s['attackTrees']} attack trees "
+        f"derive from this target, "
+        f"{s['invariantsWithExpression']}/{s['invariants']} invariants carry an "
+        f"expression"
+    )
 
     lines = [
         "=== Phase 2.4: Threat Modeling Outputs ===",

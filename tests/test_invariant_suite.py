@@ -276,3 +276,70 @@ class TestEmittedSolidityActuallyCompiles:
             tmp_path, _art([CHECKABLE]), test_dir=tmp_path / "t")
         assert result.buildVerified is True
         assert result.status == "generated"
+
+
+# ── protocol notation is rebound, not rejected (#3313) ─────────────────────
+
+_MEMBERS = ["state_lastValsetNonce", "state_lastBatchNonces", "state_gravityId"]
+
+
+class TestRebindExpression:
+    def test_bare_state_var_becomes_a_target_getter(self):
+        from audit_core.phases.p5_dynamic_analysis.invariant_suite import (
+            rebind_expression,
+        )
+        out = rebind_expression("state_lastValsetNonce > 0", _MEMBERS)
+        assert out == "target.state_lastValsetNonce() > 0"
+
+    def test_mapping_index_becomes_a_call_argument(self):
+        from audit_core.phases.p5_dynamic_analysis.invariant_suite import (
+            rebind_expression,
+        )
+        out = rebind_expression("state_lastBatchNonces[t] > 0", _MEMBERS)
+        assert out == "target.state_lastBatchNonces(t) > 0"
+
+    def test_unknown_identifiers_are_left_alone(self):
+        from audit_core.phases.p5_dynamic_analysis.invariant_suite import (
+            rebind_expression,
+        )
+        out = rebind_expression("someLocalVar > 0", _MEMBERS)
+        assert out == "someLocalVar > 0"
+
+
+class TestSkipReasonsAreActionable:
+    """"Does not call through target" read as an authoring mistake even when the
+    expression was well-formed protocol notation, or named something the fixture
+    structurally cannot supply. (#3313)"""
+
+    def _reason(self, expr, members=_MEMBERS):
+        from audit_core.phases.p5_dynamic_analysis.invariant_suite import encodable
+        _props, skipped = encodable([{"id": "X", "expression": expr}], members)
+        return skipped[0]["reason"] if skipped else ""
+
+    def test_pre_state_snapshot_is_named_as_the_blocker(self):
+        assert "pre-state snapshot" in self._reason(
+            "state_lastValsetNonce > pre_state_lastValsetNonce")
+
+    def test_event_counting_is_named_as_the_blocker(self):
+        assert "event-log oracle" in self._reason("count(Transfer) == 1")
+
+    def test_quantifier_is_named_as_the_blocker(self):
+        assert "enumerate" in self._reason("forall i: dests[i] != address(0)")
+
+    def test_a_private_helper_call_does_not_become_a_broken_build(self):
+        # Rebinding bound `target` correctly but left a private function in
+        # place; encoding that stops the whole suite compiling.
+        reason = self._reason(
+            "makeCheckpoint(v, state_gravityId) == state_lastValsetNonce")
+        assert "makeCheckpoint" in reason and "would not compile" in reason
+
+
+class TestRebindUnblocksEncoding:
+    def test_a_translatable_invariant_is_encoded_instead_of_skipped(self):
+        from audit_core.phases.p5_dynamic_analysis.invariant_suite import encodable
+        entry = [{"id": "INV-27", "expression": "state_gravityId != bytes32(0)"}]
+        # Without the member list the rebinder is a no-op: previous behaviour.
+        assert encodable(entry)[0] == []
+        props, _ = encodable(entry, _MEMBERS)
+        assert len(props) == 1
+        assert props[0].expression == "target.state_gravityId() != bytes32(0)"

@@ -1044,6 +1044,7 @@ async def metadata_fingerprint(
 ) -> dict:
     """Phase 1.3.1 — Compiler metadata fingerprinting per contract."""
     from audit_core.phases.p1_fingerprinting.metadata_fingerprint import (
+        record_fingerprint_coverage,
         run_metadata_fingerprint,
     )
 
@@ -1054,6 +1055,9 @@ async def metadata_fingerprint(
     result = run_metadata_fingerprint(r, scope, env, output_dir=p1, skip_tools=skip_tools)
     existing_fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
     existing_fp["metadataFingerprints"] = [asdict(f) for f in result]
+    record_fingerprint_coverage(
+        existing_fp, "metadataFingerprints", result, scope,
+    )
     return await _write_and_return(p1 / "fingerprint.json", existing_fp, ctx)
 
 
@@ -1065,6 +1069,9 @@ async def selector_fingerprint(
     ctx: Context | None = None,
 ) -> dict:
     """Phase 1.3.2 — Function selector collision & shadow detection."""
+    from audit_core.phases.p1_fingerprinting.metadata_fingerprint import (
+        record_fingerprint_coverage,
+    )
     from audit_core.phases.p1_fingerprinting.selector_fingerprint import (
         run_selector_fingerprint,
         scan_erc_compliance_diff,
@@ -1078,6 +1085,9 @@ async def selector_fingerprint(
     result = run_selector_fingerprint(r, scope, fp, env, output_dir=p1, skip_tools=skip_tools)
     existing_fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
     existing_fp["selectorFingerprints"] = [asdict(f) for f in result]
+    record_fingerprint_coverage(
+        existing_fp, "selectorFingerprints", result, scope,
+    )
     existing_fp["ercComplianceDiff"] = [
         asdict(d) for d in scan_erc_compliance_diff(r, existing_fp)
     ]
@@ -1095,6 +1105,9 @@ async def abi_fingerprint(
     from audit_core.phases.p1_fingerprinting.abi_fingerprint import (
         run_abi_fingerprint,
     )
+    from audit_core.phases.p1_fingerprinting.metadata_fingerprint import (
+        record_fingerprint_coverage,
+    )
 
     r, o = _resolve(repo, output_dir)
     p1 = o / "p1_fingerprinting"
@@ -1104,6 +1117,9 @@ async def abi_fingerprint(
     result = run_abi_fingerprint(r, scope, fp, env, output_dir=p1, skip_tools=skip_tools)
     existing_fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
     existing_fp["abiFingerprints"] = [asdict(f) for f in result]
+    record_fingerprint_coverage(
+        existing_fp, "abiFingerprints", result, scope,
+    )
     return await _write_and_return(p1 / "fingerprint.json", existing_fp, ctx)
 
 
@@ -1115,6 +1131,9 @@ async def structural_fingerprint(
     ctx: Context | None = None,
 ) -> dict:
     """Phase 1.3.4 — AST structural fingerprinting for code similarity."""
+    from audit_core.phases.p1_fingerprinting.metadata_fingerprint import (
+        record_fingerprint_coverage,
+    )
     from audit_core.phases.p1_fingerprinting.structural_fingerprint import (
         run_structural_fingerprint,
     )
@@ -1127,6 +1146,9 @@ async def structural_fingerprint(
     result = run_structural_fingerprint(r, scope, fp, env, output_dir=p1, skip_tools=skip_tools)
     existing_fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
     existing_fp["structuralFingerprints"] = [asdict(f) for f in result]
+    record_fingerprint_coverage(
+        existing_fp, "structuralFingerprints", result, scope,
+    )
     return await _write_and_return(p1 / "fingerprint.json", existing_fp, ctx)
 
 
@@ -1138,6 +1160,9 @@ async def similarity_fingerprint(
     ctx: Context | None = None,
 ) -> dict:
     """Phase 1.3.5 — Cross-contract similarity detection."""
+    from audit_core.phases.p1_fingerprinting.metadata_fingerprint import (
+        record_fingerprint_coverage,
+    )
     from audit_core.phases.p1_fingerprinting.similarity_fingerprint import (
         run_similarity_fingerprint,
     )
@@ -1150,6 +1175,9 @@ async def similarity_fingerprint(
     result = run_similarity_fingerprint(r, scope, fp, env, output_dir=p1, skip_tools=skip_tools)
     existing_fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
     existing_fp["similarityFingerprints"] = [asdict(f) for f in result]
+    record_fingerprint_coverage(
+        existing_fp, "similarityFingerprints", result, scope,
+    )
     return await _write_and_return(p1 / "fingerprint.json", existing_fp, ctx)
 
 
@@ -2008,7 +2036,7 @@ async def config_interaction_analysis(
     protocol: str = "",
     source_chain: str = "",
     dest_chain: str = "",
-    eras: str = "",
+    eras: str | list[str] = "",
     output_dir: str | None = None,
     ctx: Context | None = None,
 ) -> dict:
@@ -2024,7 +2052,13 @@ async def config_interaction_analysis(
 
     r, o = _resolve(repo, output_dir)
     p2 = o / "p2_threat_modeling"
-    era_list = [e.strip() for e in eras.split(",") if e.strip()] if eras else []
+    # A list passes through untouched. Splitting on "," mangled every era label
+    # that contains one ("v2, post-migration" became two eras), and an era name
+    # is free text the caller chooses. (#3313)
+    if isinstance(eras, list):
+        era_list = [str(e).strip() for e in eras if str(e).strip()]
+    else:
+        era_list = [e.strip() for e in eras.split(",") if e.strip()] if eras else []
 
     # Auto-scan the repo for config surfaces
     ga = _upstream(o, "p1_fingerprinting", "graph-analysis.json")

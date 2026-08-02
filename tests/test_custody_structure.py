@@ -169,3 +169,51 @@ class TestFamiliesConsumeIt:
     def test_a_structure_less_custody_block_falls_back(self) -> None:
         legacy = {"direct": ["contracts/TransactionManager.sol (bridge custody)"]}
         assert facts_from_custody(legacy, CONNEXT).ledgers == ("routerBalances",)
+
+
+# ── a uint mapping is not automatically a value ledger (#3311) ─────────────
+
+_BRIDGE = """
+contract Bridge {
+    mapping(address => uint256) public state_lastBatchNonces;
+    mapping(address => uint256) public balances;
+    uint256 public feeBps;
+
+    function submitBatch(address token, uint256 nonce) external {
+        require(state_lastBatchNonces[token] < nonce, "nonce");
+        state_lastBatchNonces[token] = nonce;
+    }
+
+    function deposit(uint256 a) external { balances[msg.sender] += a; }
+    function withdraw(uint256 a) external { balances[msg.sender] -= a; }
+    function setFee(uint256 b) external { feeBps = b; }
+}
+"""
+
+
+class TestLedgerClassification:
+    def test_replay_nonce_is_not_a_value_ledger(self):
+        """Type selection cannot tell accounting from any other uint mapping.
+        Calling both "ledger" pointed a bridge's value-flow map at its two replay
+        nonces while `valueCustody.direct` sat empty."""
+        led = {x.name: x for x in find_ledgers(_BRIDGE, "src/Bridge.sol")}
+        assert led["balances"].classification == "value-ledger"
+        assert led["state_lastBatchNonces"].classification != "value-ledger"
+        assert led["feeBps"].classification != "value-ledger"
+
+    def test_credited_and_debited_is_what_makes_it_accounting(self):
+        led = {x.name: x for x in find_ledgers(_BRIDGE, "src/Bridge.sol")}
+        bal = led["balances"]
+        assert bal.creditSites and bal.debitSites
+        # A config knob is written but never accumulated.
+        assert led["feeBps"].classification == "counter-or-config"
+
+    def test_summary_separates_candidates_from_confirmed_accounting(self):
+        r = extract_custody([("src/Bridge.sol", _BRIDGE)])
+        s = r["summary"]
+        assert s["ledgerCount"] == 3          # type-selected candidates
+        assert s["valueLedgerCount"] == 1      # credited AND debited
+        assert s["valueLedgers"] == ["balances"]
+        assert "state_lastBatchNonces" in s["counterOrConfig"]
+        # Every row still carries its classification for downstream filtering.
+        assert all("classification" in x for x in r["ledgers"])

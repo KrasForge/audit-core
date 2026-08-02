@@ -536,6 +536,76 @@ ERROR_FALLBACK = re.compile(
     r"\b(fallback|receive)\s*\(",
     re.MULTILINE,
 )
+
+# How a Solidity contract actually reaches another contract. Counting only the
+# low-level primitives plus bare `.transfer(`/`.send(` missed the entire modern
+# idiom: a bridge custodying every deposited asset, whose six SafeERC20 payouts
+# and one `Address.functionCall` are the whole attack surface, was ranked
+# "612 lines, 0 external calls" and therefore medium priority. SafeERC20 and
+# OpenZeppelin's Address helpers are wrappers, but the call they make is as
+# external as any other. (#3311)
+_EXTERNAL_CALL_METHODS = re.compile(
+    r"\.\s*(?:"
+    r"call|delegatecall|staticcall|transfer|send"
+    r"|safeTransferFrom|safeTransfer|safeApprove"
+    r"|safeIncreaseAllowance|safeDecreaseAllowance"
+    r"|functionCallWithValue|functionStaticCall|functionDelegateCall"
+    r"|functionCall|sendValue"
+    r")\s*[({]",
+    re.MULTILINE,
+)
+# `IERC20(token).balanceOf(...)` — an interface-typed call through a cast. The
+# cast is what makes it external, so the method name does not have to be known.
+_EXTERNAL_CALL_CAST = re.compile(
+    r"\b(?!(?:if|for|while|return|require|revert|assert|emit)\b)"
+    r"[A-Z]\w*\s*\(\s*[^;{}]*?\)\s*\.\s*\w+\s*\(",
+    re.MULTILINE,
+)
+
+
+#: A Solidity function declared `external` or `public`, i.e. one an attacker can
+#: reach directly. Visibility may sit anywhere in the modifier list, so the name
+#: is captured first and the visibility matched across the rest of the header.
+_ENTRY_FUNCTION = re.compile(
+    r"\bfunction\s+(\w+)\s*\([^)]*\)\s*([^{;]*)",
+    re.MULTILINE | re.DOTALL,
+)
+
+
+def entry_functions(text: str) -> list[str]:
+    """Externally reachable function names in Solidity *text*, in source order.
+
+    A file-level attack-surface ranking still has to name its entry points: with
+    only a path, the Phase-2 flow-spec matcher had nothing to bind a call chain
+    to. Names carry `()` to match the `entryFunctions` convention (#1766). (#3311)
+    """
+    out: list[str] = []
+    for m in _ENTRY_FUNCTION.finditer(text):
+        name, header = m.group(1), m.group(2)
+        if not re.search(r"\b(external|public)\b", header):
+            continue
+        entry = f"{name}()"
+        if entry not in out:
+            out.append(entry)
+    return out
+
+
+def count_external_calls(text: str) -> int:
+    """Number of external-call sites in Solidity *text*.
+
+    Counts each site once: the two patterns overlap on
+    ``IERC20(t).safeTransfer(...)``, which is one call, not two. Deduplicating on
+    the position of the ``.`` keeps the count a usable complexity signal rather
+    than an inflated one. (#3311)
+    """
+    sites: set[int] = set()
+    for m in _EXTERNAL_CALL_METHODS.finditer(text):
+        sites.add(m.start())
+    for m in _EXTERNAL_CALL_CAST.finditer(text):
+        # Anchor on the dot so a cast-then-call lands on the same site as the
+        # method-name match for the same expression.
+        sites.add(text.rindex(".", m.start(), m.end()))
+    return len(sites)
 # Q17 — evidence that the file is meant to hold or receive ETH at all.  The
 # "external calls but no receive()" issue is only meaningful for such a file:
 # external_calls counts `.transfer(`/`.send(` too, so *every* contract that calls
@@ -683,6 +753,9 @@ GOV_CROSS_CHAIN_VOTE = re.compile(r"crossChainVote|voteAggregator|aggregateVotes
 @dataclass
 class _FileScan:
     path: str = ""
+    #: Externally reachable function names in this file, so a file-level ranking
+    #: can still hand consumers the entry points. (#3311)
+    entry_functions: list[str] = field(default_factory=list)
     # Q5
     async_withdrawal: list[str] = field(default_factory=list)
     async_bridge: list[str] = field(default_factory=list)
@@ -1024,9 +1097,8 @@ def scan_text(text: str, rel: str) -> _FileScan:
     result.proxy_has_upgradeable = bool(PROXY_UPGRADEABLE.search(text))
 
     # Complexity for Q20
-    result.external_calls = len(
-        re.findall(r"\.(call|delegatecall|staticcall|transfer|send)\s*[\({]", text)
-    )
+    result.external_calls = count_external_calls(text)
+    result.entry_functions = entry_functions(text)
 
     return result
 
@@ -1960,6 +2032,7 @@ def build_attack_surface_summary(
                 rationale=(
                     f"{s.line_count} lines, {s.external_calls} external calls"
                 ),
+                entryFunctions=list(s.entry_functions),
             ))
 
     # Files with error-handling concerns.  Candidates already carried by the

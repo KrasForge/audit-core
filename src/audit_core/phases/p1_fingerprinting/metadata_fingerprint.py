@@ -619,3 +619,51 @@ def run_metadata_fingerprint(
 
     _log(f"done: {len(results)} fingerprint entries")
     return results
+
+
+# ── bytecode-tier coverage (#3311) ─────────────────────────────────────────
+
+#: The five Phase-1 fingerprint producers that need deployed bytecode.
+BYTECODE_FINGERPRINT_FIELDS = (
+    "metadataFingerprints",
+    "selectorFingerprints",
+    "abiFingerprints",
+    "structuralFingerprints",
+    "similarityFingerprints",
+)
+
+
+def record_fingerprint_coverage(
+    fingerprint: dict, field: str, results: list, scope: dict,
+) -> dict:
+    """Stamp *why* a bytecode-tier fingerprint list came back empty.
+
+    An empty list is byte-identical to "analysed the bytecode and found nothing
+    to report", so on a source-only engagement a whole tier of Phase 1 read as
+    covered when it never had an input: five producers wrote ``[]`` and the
+    artifact offered no way to tell that apart from a clean survey.
+
+    Writes ``fingerprint.fingerprintCoverage[field]`` when the list is empty, and
+    clears the key when it is not, so a later re-run against a scope that *does*
+    declare an address does not leave a stale excuse behind. Mutates and returns
+    *fingerprint*.
+    """
+    coverage = fingerprint.get("fingerprintCoverage")
+    if not isinstance(coverage, dict):
+        coverage = {}
+    if results:
+        coverage.pop(field, None)
+    else:
+        chains = scope.get("chains") or []
+        addressed = any(
+            isinstance(c, dict) and (c.get("addresses") or c.get("address"))
+            for c in chains
+        )
+        coverage[field] = (
+            "ran against the declared on-chain target(s) and recovered nothing"
+            if addressed else
+            "no deployed bytecode in scope (scope.chains[] declares no address), "
+            "so this producer had no input. Empty is UNKNOWN, not clean"
+        )
+    fingerprint["fingerprintCoverage"] = coverage
+    return fingerprint

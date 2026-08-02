@@ -560,3 +560,58 @@ def test_no_value_state_leaves_the_template_explicitly_uninstantiated(tmp_path):
     )
     if cons is not None and "{ledger}" in cons["expression"]:
         assert "template" in cons["confidence"]
+
+
+# ── a bespoke bridge is still a bridge (#3313) ─────────────────────────────
+
+_BESPOKE_BRIDGE = """
+pragma solidity ^0.6.6;
+contract Gravity {
+    uint256 public state_lastEventNonce;
+    event SendToCosmosEvent(address _token, address _sender, uint256 _amount,
+                            uint256 _eventNonce);
+    function sendToCosmos(address t, uint256 a) public {
+        state_lastEventNonce = state_lastEventNonce + 1;
+        emit SendToCosmosEvent(t, msg.sender, a, state_lastEventNonce);
+    }
+    function submitBatch(uint256 _batchNonce) public {}
+}
+"""
+
+
+class TestVendorNeutralMessageDetection:
+    def test_an_event_carrying_a_nonce_is_a_send_site(self, tmp_path):
+        """Every send pattern was a vendor's (LayerZero, CCIP, Hyperlane), so a
+        bridge with its own message format matched none and the catalogue read
+        as "this target sends no cross-chain messages"."""
+        from audit_core.phases.p2_threat_modeling.cross_chain_code_scan import (
+            scan_cross_chain_code,
+        )
+        (tmp_path / "contracts").mkdir()
+        (tmp_path / "contracts" / "Gravity.sol").write_text(_BESPOKE_BRIDGE)
+        hits = scan_cross_chain_code(tmp_path).to_dict()["messagePatterns"]
+        kinds = {h["pattern"] for h in hits}
+        assert "send" in kinds
+        assert "receive" in kinds  # submitBatch
+
+    def test_zero_edges_on_a_bridge_is_flagged_as_a_detector_gap(self, tmp_path):
+        from audit_core.phases.p2_threat_modeling.world_model import (
+            run_message_catalog,
+        )
+        (tmp_path / "contracts").mkdir()
+        (tmp_path / "contracts" / "Plain.sol").write_text(
+            "contract Plain { function f() external {} }")
+        r = run_message_catalog(tmp_path, fingerprint={"category": "bridge-messaging"})
+        assert r["edges"] == [] or r["edges"] == 0
+        assert "detector gap" in r["notes"]
+        assert "UNKNOWN, not clean" in r["notes"]
+
+    def test_zero_edges_on_a_non_bridge_stays_quiet(self, tmp_path):
+        from audit_core.phases.p2_threat_modeling.world_model import (
+            run_message_catalog,
+        )
+        (tmp_path / "contracts").mkdir()
+        (tmp_path / "contracts" / "Plain.sol").write_text(
+            "contract Plain { function f() external {} }")
+        r = run_message_catalog(tmp_path, fingerprint={"category": "vault-erc4626"})
+        assert "detector gap" not in r["notes"]

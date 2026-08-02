@@ -1134,6 +1134,57 @@ class TestRunMythril:
         result_run = run_mythril(tmp_path, [], output_dir=tmp_path)
         assert result_run.findings == []
 
+    def test_passes_project_remappings_via_solc_json(self, tmp_path: Path):
+        """myth shells out to solc with no remappings of its own, so without
+        these every target dies at `ParserError: Source "@openzeppelin/..." not
+        found` and the run reports a degraded zero. (#3311)"""
+        dep = tmp_path / "node_modules" / "@openzeppelin" / "contracts"
+        dep.mkdir(parents=True)
+        (tmp_path / "src").mkdir()
+        (tmp_path / "src" / "A.sol").write_text("pragma solidity ^0.8.0;\n")
+        seen: list[list[str]] = []
+        captured: dict = {}
+
+        def fake_run(cmd, *args, **kwargs):
+            seen.append(list(cmd))
+            # Read the settings file while the run still owns its temp dir: it
+            # is deleted on the way out, which is what we want in production.
+            if "--solc-json" in cmd:
+                captured.update(json.loads(
+                    Path(cmd[cmd.index("--solc-json") + 1]).read_text()
+                ))
+            return _FakeResult(stdout=json.dumps({"issues": []}))
+
+        with patch(f"{MOD}.run", side_effect=fake_run):
+            run_mythril(tmp_path, ["src/A.sol"], output_dir=tmp_path)
+
+        cmd = next(c for c in seen if c[:2] == ["myth", "analyze"])
+        assert "--solc-json" in cmd
+        remapped = dict(
+            entry.split("=", 1) for entry in captured["remappings"]
+        )
+        assert "@openzeppelin/contracts/" in remapped
+        # The target must be absolute: solc resolves it against its own cwd, not
+        # against wherever the settings file happens to live.
+        assert remapped["@openzeppelin/contracts/"].startswith(str(tmp_path))
+
+    def test_no_dependencies_means_no_solc_json(self, tmp_path: Path):
+        """A repo that vendors nothing needs no remappings, and passing an empty
+        list would be noise rather than a fix."""
+        (tmp_path / "src").mkdir()
+        (tmp_path / "src" / "A.sol").write_text("pragma solidity ^0.8.0;\n")
+        seen: list[list[str]] = []
+
+        def fake_run(cmd, *args, **kwargs):
+            seen.append(list(cmd))
+            return _FakeResult(stdout=json.dumps({"issues": []}))
+
+        with patch(f"{MOD}.run", side_effect=fake_run):
+            run_mythril(tmp_path, ["src/A.sol"], output_dir=tmp_path)
+
+        cmd = next(c for c in seen if c[:2] == ["myth", "analyze"])
+        assert "--solc-json" not in cmd
+
 
 class TestRunSemgrep:
     def test_with_findings(self, tmp_path: Path):

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 # ── helpers ────────────────────────────────────────────────────────────────
@@ -36,7 +37,7 @@ def _slither_writing(report: str, *, rc: int = 0):
     return _run
 
 from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
-    SLITHERIN_DETECTORS,
+    LEGACY_SLITHERIN_DETECTORS,
     TOOL_NAMES,
     _parse_4naly3er_md,
     _parse_c4udit_text,
@@ -209,22 +210,80 @@ class TestRunPyrometer:
 
 
 class TestSlitherin:
-    def test_detectors_defined(self):
-        assert len(SLITHERIN_DETECTORS) >= 6
-
     def test_run(self, tmp_path: Path):
         slither_out = json.dumps({
             "results": {"detectors": [
-                {"check": "pess-reentrancy-via-modifier", "impact": "High",
+                {"check": "pess-ecrecover", "impact": "High",
                  "confidence": "Medium", "description": "d", "elements": []}
             ]}
         })
         with patch(f"{_RUNNER_MOD}.run", _slither_writing(slither_out)), \
-             patch(f"{SSA}._slitherin_available", return_value=True):
+             patch(f"{SSA}._slitherin_available", return_value=True), \
+             patch(f"{SSA}.slitherin_detectors",
+                   return_value=("pess-ecrecover", "pess-arbitrary-call")):
             result = run_slitherin(tmp_path, [], output_dir=tmp_path)
         assert result.tool == "slitherin"
         assert len(result.findings) == 1
-        assert result.findings[0].detector == "pess-reentrancy-via-modifier"
+        assert result.findings[0].detector == "pess-ecrecover"
+
+    def test_detect_list_comes_from_the_installed_registry(self, tmp_path: Path):
+        """The --detect list must be what slither actually knows.
+
+        A hardcoded wishlist goes stale: slither validates every --detect name
+        *before* compiling, so one renamed detector aborts the whole run and the
+        empty result reads as a clean codebase. (#3311)"""
+        with patch(f"{_RUNNER_MOD}.run", _slither_writing('{"results":{}}')), \
+             patch(f"{SSA}._slitherin_available", return_value=True), \
+             patch(f"{SSA}.slitherin_detectors",
+                   return_value=("pess-ecrecover", "pess-magic-number")):
+            result = run_slitherin(tmp_path, [], output_dir=tmp_path)
+        assert "--detect pess-ecrecover,pess-magic-number" in result.command
+        for stale in LEGACY_SLITHERIN_DETECTORS:
+            assert stale not in result.command
+
+    def test_empty_registry_skips_rather_than_guessing(self, tmp_path: Path):
+        """No enumerable detectors means skip, never a guessed list."""
+        with patch(f"{SSA}._slitherin_available", return_value=True), \
+             patch(f"{SSA}.slitherin_detectors", return_value=()):
+            result = run_slitherin(tmp_path, [], output_dir=tmp_path)
+        assert result.status == "skipped"
+        assert result.findings == []
+        # The skip must not read as a clean result.
+        assert "UNKNOWN, not clean" in (result.error or "")
+
+    def test_one_crashing_detector_does_not_zero_the_run(self, tmp_path: Path):
+        """slither runs all requested detectors in one loop, so an exception in
+        one discards every other detector's results and the run reports nothing.
+        Isolation must keep the survivors and name the casualty. (#3311)"""
+        good = json.dumps({"results": {"detectors": [
+            {"check": "pess-ecrecover", "impact": "High", "confidence": "Medium",
+             "description": "unchecked ecrecover", "elements": []}
+        ]}})
+
+        def fake(cmd, repo, *, output_dir, raw_name, timeout=600):
+            requested = cmd[cmd.index("--detect") + 1].split(",")
+            crashed = SimpleNamespace(returncode=1, stdout="", stderr="TypeError")
+            if "pess-nft-approve-warning" in requested:
+                return crashed, ""
+            if requested == ["pess-ecrecover"]:
+                return SimpleNamespace(returncode=0, stdout="", stderr=""), good
+            return SimpleNamespace(returncode=0, stdout="", stderr=""), \
+                '{"results":{"detectors":[]}}'
+
+        with patch(f"{SSA}._slitherin_available", return_value=True), \
+             patch(f"{SSA}.slitherin_detectors",
+                   return_value=("pess-ecrecover", "pess-nft-approve-warning",
+                                 "pess-magic-number")), \
+             patch(f"{SSA}.run_slither_json", side_effect=fake):
+            result = run_slitherin(tmp_path, [], output_dir=tmp_path)
+
+        # The survivor's finding is kept rather than discarded with the crash.
+        assert [f.detector for f in result.findings] == ["pess-ecrecover"]
+        assert result.status == "ok"
+        # ...and the partial coverage is stated, not passed off as clean.
+        assert "pess-nft-approve-warning" in result.coverageLimitation
+        assert "UNKNOWN, not clean" in result.coverageLimitation
+        assert "pess-ecrecover" not in result.coverageLimitation
 
 
 class TestToolNames:
