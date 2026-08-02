@@ -129,6 +129,24 @@ def _upstream(output_dir: Path, phase_dir: str, name: str) -> dict:
     return _load_json_file(output_dir / phase_dir / name)
 
 
+def _formal_invariants(output_dir: Path) -> dict:
+    """The invariant set a formal tool should verify.
+
+    Prefers p5 ``invariants-consolidated.json`` over p2 ``invariants.json``. The
+    MCP counterpart of the CLI's ``_load_formal_invariants``, and the same fix:
+    every formal tool read the p2 artefact, where ``expression`` is empty by
+    construction because no p2 tool can write one — so halmos_check,
+    certora_prep, scribble_arm and formal_verify each submitted nothing to a
+    solver and reported success, while the consolidated artefact next door
+    carried real expressions. (#3348)
+    """
+    consolidated = _upstream(
+        output_dir, "p5_dynamic_analysis", "invariants-consolidated.json")
+    if consolidated:
+        return consolidated
+    return _upstream(output_dir, "p2_threat_modeling", "invariants.json")
+
+
 def _gate_phase(key: str, output_dir: Path) -> dict | None:
     """Enforce *key*'s declared phase preconditions; return an error dict or None.
 
@@ -2391,10 +2409,18 @@ async def bytecode_evm_analysis(
     repo: str,
     output_dir: str | None = None,
     skip_tools: bool = False,
+    budget_seconds: float = 900,
+    decompilers: bool | None = None,
     ctx: Context | None = None,
 ) -> dict:
     """Phase 3.1.3 — Bytecode / EVM analysis (Heimdall, Mythril bytecode,
-    Panoramix) folded into static-analysis.json."""
+    Panoramix) folded into static-analysis.json.
+
+    ``budget_seconds`` bounds the whole pass; tools that do not fit are recorded
+    as skipped and the completed runs are kept. ``decompilers`` forces the
+    expensive decompiler set on or off — by default they are held back when the
+    audit has Solidity source, where they re-derive a weaker view of code that is
+    already readable and cost most of this pass's wall-clock. (#3348)"""
     from audit_core.phases.p3_automated_triage.bytecode_evm_analysis import (
         run_bytecode_evm_analysis,
     )
@@ -2407,6 +2433,8 @@ async def bytecode_evm_analysis(
         _upstream(o, "p1_fingerprinting", "fingerprint.json"),
         _upstream(o, "p1_fingerprinting", "attack-surface.json"),
         output_dir=p3, skip_tools=skip_tools,
+        budget_seconds=budget_seconds,
+        include_decompilers=decompilers,
     )
     sa = p3 / "static-analysis.json"
     return await _write_and_return(
@@ -4006,7 +4034,7 @@ async def halmos_check(
 
     r, o = _resolve(repo, output_dir)
     p5 = o / "p5_dynamic_analysis"
-    inv = _upstream(o, "p2_threat_modeling", "invariants.json")
+    inv = _formal_invariants(o)
     result = run_halmos(
         r, invariants_data=inv or None, target_name=target,
         # Raw halmos output under `raw/`, so "inspect the halmos output" is
@@ -4041,7 +4069,7 @@ async def certora_prep(
 
     r, o = _resolve(repo, output_dir)
     p5 = o / "p5_dynamic_analysis"
-    inv = _upstream(o, "p2_threat_modeling", "invariants.json")
+    inv = _formal_invariants(o)
     fp = _upstream(o, "p1_fingerprinting", "fingerprint.json")
     result = run_certora(
         r, invariants_data=inv or None, fingerprint=fp or None,
@@ -4080,7 +4108,7 @@ async def scribble_arm(
 
     r, o = _resolve(repo, output_dir)
     p5 = o / "p5_dynamic_analysis"
-    inv = _upstream(o, "p2_threat_modeling", "invariants.json")
+    inv = _formal_invariants(o)
     result = run_scribble(
         r, invariants_data=inv or None, target_name=target, skip_tools=skip_tools,
     )
@@ -4156,7 +4184,7 @@ async def formal_verify(
 
     r, o = _resolve(repo, output_dir)
     p5 = o / "p5_dynamic_analysis"
-    inv = _upstream(o, "p2_threat_modeling", "invariants.json")
+    inv = _formal_invariants(o)
     tool_list = (
         [t.strip() for t in tools.split(",") if t.strip()] if tools else None
     )
@@ -4177,6 +4205,8 @@ async def mutation_test(
     output_dir: str | None = None,
     max_per_file: int = 40,
     skip_tools: bool = False,
+    max_mutants: int = 100,
+    campaign: bool = True,
     ctx: Context | None = None,
 ) -> dict:
     """Phase 5.10 — Mutation testing: measure test-suite adequacy.
@@ -4189,6 +4219,13 @@ async def mutation_test(
     (from a mutation-verdicts.json interchange file) into a mutation score;
     surviving mutants are concrete test-adequacy gaps. Degrades gracefully with
     no engine (status "planned"). Writes p5_dynamic_analysis/mutation-results.json.
+
+    On a Foundry target ``campaign`` (default on) executes the mutants against
+    the target's own suite — patch a line, `forge test`, read the verdict off
+    the exit code, restore — which is what produces a real mutation score. It
+    gates on the unmutated suite being green first, because against a red suite
+    every mutant reads as killed. ``max_mutants`` caps it (0 = the full plan);
+    each mutant is a full test run, so the default samples. (#3348)
     """
     from audit_core.phases.p5_dynamic_analysis.mutation_testing import (
         fold_into_test_results,
@@ -4204,6 +4241,8 @@ async def mutation_test(
         output_dir=o,
         skip_tools=skip_tools,
         max_per_file=max_per_file,
+        max_mutants=max_mutants,
+        run_campaign=campaign,
     )
     await _write_and_return(p5 / "mutation-results.json", result, ctx)
     existing_tr = _upstream(o, "p5_dynamic_analysis", "test-results.json")
@@ -6984,21 +7023,38 @@ def phase_waive(
 
 
 @mcp.tool()
-def list_tool_groups() -> dict:
+def list_tool_groups(ctx: Context | None = None) -> dict:
     """List the MCP tool groups (audit phases + p3 scanner sub-groups) and which
     are active.
 
     Tools are grouped by audit phase (``p0``..``p10``), plus ``core`` utilities;
     phase 3's ~54 source-level scanners are split into ``p3-scan:*`` sub-groups.
     Use ``set_phase`` to narrow the visible tool set to the phase you are working
-    in (``scan_all`` in ``p3`` still runs every scanner). Returns each group with
-    its tool count and the currently active groups (``all`` = ungated)."""
+    in (``scan_all`` in ``p3`` still runs every scanner).
+
+    ``activeGroups`` is **this session's** phase — what its calls are judged
+    against. It used to report the shared ``tools/list`` state instead, so an
+    operator debugging a phase problem was shown whichever phase another session
+    had selected last and had no way to see their own. ``advertisedGroups`` is
+    that shared listing, reported separately and only when the two disagree.
+    (#3348)"""
     summ = mcp_phases.groups_summary(_GROUP_MAP)
-    return {
-        "activeGroups": sorted(_active_groups) if _active_groups else "all",
+    mine = _groups_for_session(_session_key(ctx))
+    out: dict[str, object] = {
+        "activeGroups": sorted(mine) if mine else "all",
         "alwaysOn": sorted(mcp_phases.ALWAYS_ON_GROUPS),
         "groups": {g: {"count": len(names), "tools": names} for g, names in sorted(summ.items())},
     }
+    if sorted(mine or ()) != sorted(_active_groups or ()):
+        out["advertisedGroups"] = (
+            sorted(_active_groups) if _active_groups else "all"
+        )
+        out["note"] = (
+            "another session narrowed the shared tools/list registry. Your calls "
+            "are judged against activeGroups, so a tool missing from the listing "
+            "is still callable if it is in your phase"
+        )
+    return out
 
 
 @mcp.tool()
@@ -7031,9 +7087,12 @@ async def set_phase(phase: str, ctx: Context | None = None) -> dict:
     prev_groups = _groups_for_session(key)
     previous = sorted(prev_groups) if prev_groups else None
     _active_groups_by_session[key] = requested
-    # The process default also moves, because `tools/list` is served from a single
-    # registry FastMCP does not partition per session. Enforcement is per-session
-    # (see `_install_gated_call_diagnostic`); the *listing* is last-writer-wins.
+    # The *listing* moves, because `tools/list` is served from a single registry
+    # FastMCP does not partition per session, so this is last-writer-wins by
+    # construction. What must NOT move is the startup default `_default_groups`:
+    # it is what a session that never called `set_phase` is enforced against, and
+    # moving it here is what let one shell's phase refuse another shell's calls.
+    # Enforcement reads `_groups_for_session`, never this. (#3301, #3348)
     _active_groups = requested
     _apply_gating()
     if ctx is not None:
@@ -7086,7 +7145,26 @@ def set_verbosity(mode: str) -> dict:
 # the control tools above) is registered. All gating filters from this snapshot.
 _ALL_TOOLS: dict = dict(mcp._tool_manager._tools)
 _GROUP_MAP: dict[str, str] = mcp_phases.build_group_map(_ALL_TOOLS)
+#: What ``tools/list`` currently advertises. FastMCP serves the listing from one
+#: ``mcp._tool_manager._tools`` dict it does not partition per session, so this
+#: is unavoidably last-writer-wins. It is a **listing** state and nothing else:
+#: enforcement must never read it (see :func:`_groups_for_session`).
 _active_groups: set[str] | None = None
+
+#: The phase a session that has never called ``set_phase`` is held to. Set once
+#: at startup from ``--phase`` / ``AUDIT_CORE_MCP_PHASES`` and never moved
+#: afterwards.
+#:
+#: This used to be ``_active_groups`` itself, which ``set_phase`` overwrites on
+#: every call — so "the process default" silently became "whatever phase the
+#: last session selected". A fresh session inherited it and had its calls
+#: enforced against a *foreign* phase: with one shell's audit finishing at p9,
+#: another shell working in p3 had every p3 call refused, and the operator's
+#: only way forward was to abandon the MCP surface for the CLI mid-audit. The
+#: #3301 note below claimed cross-session interference could no longer make a
+#: permitted call fail; that held only for a session that had itself called
+#: ``set_phase``. (#3348)
+_default_groups: set[str] | None = None
 
 # Per-session phase state (#3301).
 #
@@ -7124,10 +7202,18 @@ def _session_key(context: object | None) -> str:
 
 
 def _groups_for_session(key: str) -> set[str] | None:
-    """The phase groups active for *key*, falling back to the process default."""
+    """The phase groups *key* is enforced against.
+
+    Falls back to the **startup** default, never to ``_active_groups`` — that is
+    the shared listing state, which every ``set_phase`` overwrites, so falling
+    back to it made a fresh session inherit another session's phase and refused
+    calls it was entitled to make. Narrowing is opt-in per session: a session
+    that has not chosen a phase is held only to what the operator configured at
+    startup, which is usually nothing. (#3348)
+    """
     if key in _active_groups_by_session:
         return _active_groups_by_session[key]
-    return _active_groups
+    return _default_groups
 
 
 def _known_groups() -> set[str]:
@@ -7361,7 +7447,7 @@ def main() -> None:
     import sys
 
     # Allow --output-dir to set the resource root
-    global _resource_root, _active_groups, _terse
+    global _resource_root, _active_groups, _default_groups, _terse
     args = sys.argv[1:]
     phase_selector = os.environ.get("AUDIT_CORE_MCP_PHASES")
     if os.environ.get("AUDIT_CORE_MCP_TERSE", "").strip().lower() in ("1", "true", "on", "terse"):
@@ -7388,6 +7474,10 @@ def main() -> None:
             file=sys.stderr,
         )
         _active_groups = _active_groups or None
+    # The operator's startup choice is the one thing a session that never calls
+    # `set_phase` should be held to, so it is captured separately here and left
+    # alone for the life of the process. (#3348)
+    _default_groups = _active_groups
     _apply_gating()
 
     mcp.run()
