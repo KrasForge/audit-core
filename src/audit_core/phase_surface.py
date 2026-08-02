@@ -192,7 +192,7 @@ TOOLS: tuple[tuple[str, str, str], ...] = (
     ("similarity_fingerprint", "similarity-fingerprint", "p1"),
     ("skeleton", "skeleton", "p1"),
     ("slippage_scan", "slippage-scan", "p3"),
-    ("smtcheck", "smtcheck", "p5"),
+    ("smtcheck", "smtcheck", "p3"),
     ("source_level_arch_viz", "source-level-arch-viz", "p1"),
     ("spec_conformance_scan", "spec-conformance-scan", "p3"),
     ("spec_reconstruction", "spec-reconstruction", "p2"),

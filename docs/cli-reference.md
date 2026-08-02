@@ -193,6 +193,7 @@ wrappers + triage orchestration. See [phases › p3](phases.md).
 | `bytecode-evm-analysis` | `bea` | Bytecode / EVM analysis (heimdall/mythril/panoramix), writes `static-analysis.json` |
 | `mythril-analysis` | `myth-analysis` | Mythril symbolic execution, writes `static-analysis.json` (own pass; `--max-targets`, `--timeout-per-target`) |
 | `reentrancy` | none | Dedicated reentrancy pass (classic / read-only / cross-function), writes `static-analysis.json` |
+| `smtcheck` | none | solc's built-in SMTChecker (CHC/BMC) over the sources; folds per-line overflow / underflow / divByZero / out-of-bounds / reachable-assert rows into `static-analysis.json` (`--engine`, `--timeout`) |
 | `scan-all` | none | Run every curated source-level `*-scan` pass in one shot, writes `static-analysis.json` |
 | `viz-arch-extraction` | `vae` | Visualization & architecture extraction, writes `visualizations.json` |
 | `coverage-analysis` | `cov` | Test-coverage gaps over the in-scope surface, writes `coverage-analysis.json` |
@@ -250,7 +251,6 @@ counterexamples. See [phases › p5](phases.md).
 | `invariant-discharge` | `idis` | Statically discharge the derived invariants with z3, writes `invariant-discharge.json` |
 | `invariant-suite` | none | Compile the consolidated invariants into fuzz (foundry/echidna) + formal (halmos) harnesses, writes `invariant-suite.json` |
 | `halmos-check` | none | Generate + run Halmos symbolic property tests |
-| `smtcheck` | none | Run solc's built-in SMTChecker (CHC/BMC) (`--engine`, `--timeout`) |
 | `certora-prep` | none | Scaffold + run Certora CVL prover verification |
 | `scribble-arm` | none | Derive Scribble annotations + run `scribble --arm` |
 | `formal-verify` | none | Run the available EVM formal tools and merge one verdict (`--tools`, `--engine`) |

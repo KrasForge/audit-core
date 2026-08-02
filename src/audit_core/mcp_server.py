@@ -2290,7 +2290,18 @@ async def standard_static_analyzers(
     )
     await _write_and_return(p3 / "visualizations.json", viz.to_dict(), ctx)
 
-    return await _write_and_return(p3 / "static-analysis.json", result.to_dict(), ctx)
+    # Merge rather than overwrite. #3290 made exactly this fix on the CLI
+    # handler and stopped there, so the MCP path -- the one CLAUDE.md tells you
+    # to drive an audit with -- still threw away every foreign row: run
+    # `scan_all` (65 detector rows) or `smtcheck` first and this wrote them out
+    # of existence, leaving an artefact that looks like a clean analyzer sweep.
+    # `merge_runs` keys by tool, so this producer's own rows still replace their
+    # previous versions. (#3313)
+    from audit_core.phases.p3_automated_triage._sa_merge import merge_into
+
+    existing_sa = _upstream(o, "p3_automated_triage", "static-analysis.json")
+    merged = merge_into(existing_sa or None, result.to_dict())
+    return await _write_and_return(p3 / "static-analysis.json", merged, ctx)
 
 
 # ── individually-addressable Phase-3 sub-steps ──────────────────────────────
@@ -4053,29 +4064,37 @@ async def smtcheck(
     skip_tools: bool = False,
     ctx: Context | None = None,
 ) -> dict:
-    """Phase 5B — Run solc's built-in SMTChecker (CHC/BMC) over the sources.
+    """Phase 3.1.6: Run solc's built-in SMTChecker (CHC/BMC) over the sources.
 
     Gathers the in-scope Solidity sources, feeds them to solc via Standard-JSON
     with the model checker enabled for the chosen engine (chc or bmc) over the
     built-in safety targets (assert, overflow, underflow, divByZero, outOfBounds,
-    ...), then folds SMTChecker warnings into violations and every warning-free
-    target into provenProperties in test-results.json. No external dependency is
-    needed. Degrades gracefully (available: false) when solc is absent, was built
-    without an SMT solver (no z3), or skip_tools is set.
+    ...), then folds each warning into a static-analysis finding in
+    p3_automated_triage/static-analysis.json. No external dependency is needed
+    beyond solc itself. Degrades gracefully (available: false) when no installed
+    solc satisfies the target pragma and the model checker's own 0.8.4 minimum,
+    when solc was built without an SMT solver (no z3), or when skip_tools is set.
+
+    It sits in triage rather than dynamic analysis because what it produces is
+    triage: per-line overflow / underflow / divByZero / out-of-bounds /
+    unreachable-assert diagnostics over the source, the same shape the other p3
+    detectors emit, and useful for prioritising manual review rather than two
+    phases after it. (#3313)
     """
     from audit_core.phases.p5_dynamic_analysis.smtchecker import (
-        fold_into_test_results,
+        fold_into_static_analysis,
         run_smtchecker,
     )
 
     r, o = _resolve(repo, output_dir)
-    p5 = o / "p5_dynamic_analysis"
-    result = run_smtchecker(
-        r, output_dir=p5, engine=engine, timeout=timeout, skip_tools=skip_tools,
+    p3 = o / "p3_automated_triage"
+    result = await asyncio.to_thread(
+        run_smtchecker,
+        r, output_dir=p3, engine=engine, timeout=timeout, skip_tools=skip_tools,
     )
-    existing_tr = _upstream(o, "p5_dynamic_analysis", "test-results.json")
-    tr = fold_into_test_results(existing_tr or None, result)
-    return await _write_and_return(p5 / "test-results.json", tr, ctx)
+    existing = _upstream(o, "p3_automated_triage", "static-analysis.json")
+    sa = fold_into_static_analysis(existing or None, result)
+    return await _write_and_return(p3 / "static-analysis.json", sa, ctx)
 
 
 @mcp.tool()

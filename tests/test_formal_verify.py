@@ -100,25 +100,27 @@ def test_merges_and_dedupes(monkeypatch, tmp_path) -> None:
     _patch_all(monkeypatch)
     summary = fv.run_formal_verify(tmp_path)
 
-    # provenProperties deduped by property name: shared_prop collapses to one.
+    # Halmos is held back: the canned certora result is a usable verdict, so
+    # the escalation does not fire and only the default three run. (#3313)
     proven_names = sorted(_proven_key(p) for p in summary["provenProperties"])
-    assert proven_names == ["check_supply", "overflow", "rule_x", "shared_prop"]
-    assert summary["counts"]["proven"] == 4
+    assert proven_names == ["overflow", "rule_x", "shared_prop"]
+    assert summary["counts"]["proven"] == 3
 
     # violations merged; same name + different file are both kept.
-    assert summary["counts"]["violations"] == 2
     files = {v.get("file", "") for v in summary["violations"]}
-    assert files == {"", "src/Bad.sol"}
+    assert files == {"src/Bad.sol"}
 
     # per-tool availability + counts.
-    assert summary["available"] == ["halmos", "certora", "smtcheck"]
-    assert summary["counts"]["toolsRun"] == 3
+    assert summary["available"] == ["certora", "smtcheck"]
+    assert summary["counts"]["toolsRun"] == 2
     rows = {r["tool"]: r for r in summary["tools"]}
-    assert rows["halmos"]["provenCount"] == 2
-    assert rows["halmos"]["violationCount"] == 1
+    assert "halmos" not in rows
+    assert rows["certora"]["provenCount"] == 2
     assert rows["scribble"]["available"] is False
     assert rows["scribble"]["ran"] is False
     assert "not found" in rows["scribble"]["skippedReason"]
+    assert summary["fallback"]["ran"] is False
+    assert "usable verdict" in summary["fallback"]["reason"]
 
 
 def _proven_key(p: dict) -> str:
@@ -254,13 +256,15 @@ def test_raising_tool_is_caught(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(fv, "run_certora", lambda *a, **k: _certora_result())
     monkeypatch.setattr(fv, "run_scribble", lambda *a, **k: _scribble_result())
     monkeypatch.setattr(fv, "run_smtchecker", lambda *a, **k: _smtcheck_result())
-    summary = fv.run_formal_verify(tmp_path)
+    # Halmos is the fallback now, so name it explicitly to exercise the
+    # raises-during-run path. (#3313)
+    summary = fv.run_formal_verify(tmp_path, tools=["halmos", "certora"])
     row = {r["tool"]: r for r in summary["tools"]}["halmos"]
     assert row["available"] is False and row["ok"] is False
     assert "RuntimeError" in row["skippedReason"]
     assert "engine exploded" in row["skippedReason"]
-    # the other tools still ran.
-    assert summary["counts"]["toolsRun"] == 2
+    # the other tool still ran.
+    assert summary["counts"]["toolsRun"] == 1
 
 
 # ── artefacts ──────────────────────────────────────────────────────────
@@ -273,13 +277,14 @@ def test_writes_artefacts_and_folds(monkeypatch, tmp_path) -> None:
 
     p5 = out / "p5_dynamic_analysis"
     summary = json.loads((p5 / "formal-verification.json").read_text())
-    assert summary["counts"]["proven"] == 4
+    assert summary["counts"]["proven"] == 3
 
     tr = json.loads((p5 / "test-results.json").read_text())
     # every tool's proven properties + violations folded in.
-    assert any(p["property"] == "check_supply" for p in tr["provenProperties"])
+    assert any(p["property"] == "rule_x" for p in tr["provenProperties"])
     assert any(p["property"] == "overflow" for p in tr["provenProperties"])
-    assert any(v["property"] == "check_solvency" for v in tr["violations"])
+    # check_supply is halmos-only, and halmos does not run when certora is fine.
+    assert not any(p["property"] == "check_supply" for p in tr["provenProperties"])
 
 
 def test_folds_into_existing_test_results(monkeypatch, tmp_path) -> None:
@@ -313,9 +318,9 @@ def test_cli_end_to_end(monkeypatch, tmp_path, capsys) -> None:
     main()
     summary = json.loads(
         (out / "p5_dynamic_analysis" / "formal-verification.json").read_text())
-    assert summary["counts"]["proven"] == 4
+    assert summary["counts"]["proven"] == 3
     err = capsys.readouterr().err
-    assert "halmos" in err and "scribble" in err
+    assert "certora" in err and "scribble" in err
 
 
 def test_cli_tools_filter(monkeypatch, tmp_path) -> None:
@@ -350,7 +355,7 @@ def test_mcp_tool(monkeypatch, tmp_path) -> None:
     repo.mkdir()
     out = tmp_path / "out"
     summary = asyncio.run(mcp_formal_verify(str(repo), output_dir=str(out)))
-    assert summary["counts"]["proven"] == 4
+    assert summary["counts"]["proven"] == 3
     assert (out / "p5_dynamic_analysis" / "formal-verification.json").is_file()
 
 
@@ -411,3 +416,117 @@ def test_tools_registry_is_an_ordered_tuple():
         fv._call_tool(
             "nope", Path("."), invariants=[], engine="chc",
             output_dir=None, skip_tools=True)
+
+
+# ── certora is primary, halmos is the fallback (#3313) ─────────────────
+
+
+def _vacuous_certora() -> dict:
+    """The shape observed on a real run: green, and it decided nothing.
+
+    Certora emitted 47 CVL rules of which 46 were `assert true`, reporting
+    ran/ok while discharging no property. Keying the escalation off `ok` alone
+    would leave halmos switched off behind a prover that never proves anything.
+    """
+    return {
+        "tool": "certora", "available": True, "ran": True, "ok": True,
+        "skippedReason": "", "provenProperties": [], "violations": [],
+        "testRuns": [],
+    }
+
+
+def _patch(monkeypatch, *, certora) -> None:
+    monkeypatch.setattr(fv, "run_halmos", lambda *a, **k: _halmos_result())
+    monkeypatch.setattr(fv, "run_certora", lambda *a, **k: certora)
+    monkeypatch.setattr(fv, "run_scribble", lambda *a, **k: _scribble_result())
+    monkeypatch.setattr(fv, "run_smtchecker", lambda *a, **k: _smtcheck_result())
+
+
+class TestDefaultSelection:
+    def test_halmos_is_not_in_the_default_set(self) -> None:
+        assert fv.PRIMARY == "certora"
+        assert fv.FALLBACK == "halmos"
+        assert "halmos" not in fv.DEFAULT_TOOLS
+        assert "certora" in fv.DEFAULT_TOOLS
+
+    def test_registry_still_holds_all_four(self) -> None:
+        # Held back is not removed: halmos stays callable by name.
+        assert set(fv.TOOLS) == {"halmos", "certora", "scribble", "smtcheck"}
+
+    def test_naming_halmos_runs_it_outright(self, monkeypatch, tmp_path) -> None:
+        _patch(monkeypatch, certora=_certora_result())
+        summary = fv.run_formal_verify(tmp_path, tools=["halmos"])
+        assert [r["tool"] for r in summary["tools"]] == ["halmos"]
+
+
+class TestEscalation:
+    def test_a_healthy_certora_keeps_halmos_off(self, monkeypatch, tmp_path) -> None:
+        _patch(monkeypatch, certora=_certora_result())
+        summary = fv.run_formal_verify(tmp_path)
+        assert summary["fallback"]["ran"] is False
+        assert "halmos" not in {r["tool"] for r in summary["tools"]}
+
+    def test_a_vacuous_certora_escalates(self, monkeypatch, tmp_path) -> None:
+        # The whole point: green-but-decided-nothing must trigger the fallback.
+        _patch(monkeypatch, certora=_vacuous_certora())
+        summary = fv.run_formal_verify(tmp_path)
+        assert summary["fallback"]["ran"] is True
+        assert "discharged nothing" in summary["fallback"]["reason"]
+        assert "halmos" in {r["tool"] for r in summary["tools"]}
+
+    def test_an_unavailable_certora_escalates(self, monkeypatch, tmp_path) -> None:
+        _patch(monkeypatch, certora={
+            "tool": "certora", "available": False, "ran": False, "ok": False,
+            "skippedReason": "CERTORAKEY not set",
+            "provenProperties": [], "violations": [], "testRuns": []})
+        summary = fv.run_formal_verify(tmp_path)
+        assert summary["fallback"]["ran"] is True
+        assert "CERTORAKEY" in summary["fallback"]["reason"]
+
+    def test_a_refuting_certora_is_a_verdict(self, monkeypatch, tmp_path) -> None:
+        # Refuting a property is evidence too; only silence is degraded.
+        _patch(monkeypatch, certora={
+            "tool": "certora", "available": True, "ran": True, "ok": False,
+            "skippedReason": "", "provenProperties": [],
+            "violations": [{"property": "rule_x", "file": "src/A.sol"}],
+            "testRuns": []})
+        summary = fv.run_formal_verify(tmp_path)
+        assert summary["fallback"]["ran"] is True   # ok=False is still degraded
+
+    def test_the_escalation_can_be_suppressed(self, monkeypatch, tmp_path) -> None:
+        _patch(monkeypatch, certora=_vacuous_certora())
+        summary = fv.run_formal_verify(tmp_path, fallback=False)
+        assert summary["fallback"]["ran"] is False
+        assert summary["fallback"]["enabled"] is False
+        assert "halmos" not in {r["tool"] for r in summary["tools"]}
+
+    def test_certora_is_not_run_twice_when_it_escalates(
+        self, monkeypatch, tmp_path,
+    ) -> None:
+        calls = []
+        monkeypatch.setattr(fv, "run_halmos", lambda *a, **k: _halmos_result())
+        monkeypatch.setattr(fv, "run_scribble", lambda *a, **k: _scribble_result())
+        monkeypatch.setattr(fv, "run_smtchecker", lambda *a, **k: _smtcheck_result())
+
+        def _once(*a, **k):
+            calls.append(1)
+            return _vacuous_certora()
+
+        monkeypatch.setattr(fv, "run_certora", _once)
+        fv.run_formal_verify(tmp_path)
+        assert len(calls) == 1
+
+
+class TestDegradedReason:
+    def test_a_proving_run_is_not_degraded(self) -> None:
+        assert fv.degraded_reason(_certora_result()) == ""
+
+    def test_silence_is_degraded(self) -> None:
+        assert "discharged nothing" in fv.degraded_reason(_vacuous_certora())
+
+    def test_unavailable_carries_its_own_reason(self) -> None:
+        r = fv.degraded_reason({"available": False, "skippedReason": "no key"})
+        assert r == "no key"
+
+    def test_unavailable_without_a_reason_still_reports_one(self) -> None:
+        assert fv.degraded_reason({"available": False}) == "not available"

@@ -2,10 +2,17 @@
   "tools": [],
   "provenProperties": [],
   "violations": [],
-  "available": false,
+  "available": [],
   "counts": {
     "proven": 0,
     "violations": 0,
     "toolsRun": 0
+  },
+  "primary": "",
+  "fallback": {
+    "tool": "",
+    "enabled": false,
+    "ran": false,
+    "reason": ""
   }
 }

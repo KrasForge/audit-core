@@ -111,7 +111,7 @@ counterexamples. Command: `/dynamic`.
 | ★ `dynamic-analyst` | Lead: harness engineer runs first, then fans out the drivers in parallel; triages counterexamples into findings | `Agent`, `mcp__audit-core`, `Bash`, `Edit`, `Write` |
 | `invariant-harness-engineer` | Derived invariants become a compiling, runnable Foundry invariant suite with realistic handlers and adversarial mocks | `gen_invariants`, `Bash`, `Edit`, `Write` |
 | `fuzzing-engineer` | Echidna/Medusa/Foundry invariant campaigns; tune, triage counterexamples | `test_workspace`, `test_results`, `Bash` |
-| `formal-verifier` | Halmos/SMTChecker/Certora/Scribble on critical properties; interpret proofs/counterexamples | `halmos_check`, `smtcheck`, `certora_prep`, `scribble_arm`, `formal_verify`, `Bash` |
+| `formal-verifier` | Halmos/SMTChecker/Certora/Scribble on critical properties; interpret proofs/counterexamples | `halmos_check`, `certora_prep`, `scribble_arm`, `formal_verify`, `smtcheck` (p3-gated, for a targeted re-run), `Bash` |
 | `mutation-coverage-analyst` | Mutation testing, coverage gaps, gas-DoS, fork testing, so "green" ≠ "unaudited-but-passing" | `mutation_test`, `gas_dos_test`, `fork_test`, `coverage_analysis`, `Bash` |
 
 ## p6: Exploit development

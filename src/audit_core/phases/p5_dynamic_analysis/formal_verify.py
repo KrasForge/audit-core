@@ -54,6 +54,19 @@ from audit_core.phases.p5_dynamic_analysis.smtchecker import run_smtchecker
 # works. (#2336)
 TOOLS: tuple[str, ...] = ("halmos", "certora", "scribble", "smtcheck")
 
+#: The prover the pipeline leads with. Certora reasons over CVL rules written
+#: against the protocol's own spec, so it is the one engine whose verdict is
+#: about the intended policy rather than about the bytecode alone.
+PRIMARY = "certora"
+
+#: Held back and run only when :data:`PRIMARY` could not deliver a verdict.
+#: Halmos duplicates a large part of Certora's coverage at a much higher
+#: wall-clock cost, so running both by default buys little and slows every run.
+FALLBACK = "halmos"
+
+#: What a bare ``run_formal_verify`` selects: everything except the fallback.
+DEFAULT_TOOLS: tuple[str, ...] = tuple(t for t in TOOLS if t != FALLBACK)
+
 # name -> the module global holding its ``fold_into_test_results``.
 _FOLDERS: dict[str, Callable[[dict | None, dict], dict]] = {
     "halmos": _fold_halmos,
@@ -157,10 +170,40 @@ def _dedupe_violations(items: list[dict]) -> list[dict]:
     return out
 
 
+def degraded_reason(result: dict) -> str:
+    """Why *result* is not a usable verdict, or ``""`` when it is one.
+
+    "Did the process exit 0" is the wrong question for a prover. On the
+    reference target Certora reported ``ran: true`` while emitting 47 CVL rules
+    of which **46 were `assert true`** -- a green run that discharged nothing.
+    Keying the fallback off ``ok`` alone would leave Halmos switched off
+    forever behind a prover that never proves anything, which is the failure
+    this whole lane keeps repeating: a flag nobody checked the substance of.
+
+    So a run is degraded when it did not happen *or* when it decided nothing:
+    an engine that proves no property and refutes none has produced no
+    evidence, whatever its exit code. (#3313)
+    """
+    if not result.get("available"):
+        return str(result.get("skippedReason") or "not available")
+    if not result.get("ran"):
+        return str(result.get("skippedReason") or "did not run")
+    if not result.get("ok"):
+        return str(result.get("skippedReason") or "reported a failure")
+    if not (result.get("provenProperties") or result.get("violations")):
+        return ("ran but discharged nothing: no property proven and none "
+                "refuted, so it is not evidence")
+    return ""
+
+
 def _select_tools(tools: list[str] | None) -> list[str]:
-    """Resolve the requested tool-name filter against the registry (in order)."""
+    """Resolve the requested tool-name filter against the registry (in order).
+
+    ``None`` selects :data:`DEFAULT_TOOLS` -- every engine except the fallback,
+    which :func:`run_formal_verify` adds only if the primary degrades.
+    """
     if tools is None:
-        return list(TOOLS)
+        return list(DEFAULT_TOOLS)
     wanted = {t.strip().lower() for t in tools if t and t.strip()}
     return [name for name in TOOLS if name in wanted]
 
@@ -174,13 +217,21 @@ def run_formal_verify(
     engine: str = "chc",
     output_dir: Path | None = None,
     skip_tools: bool = False,
+    fallback: bool = True,
 ) -> dict:
     """Run the selected EVM formal tools and merge their results into one verdict.
 
     Loads the shared invariants once (from *invariants*, else *invariants_data*,
-    else an empty set) and passes them to each selected tool -- the default is all
-    four; *tools* is a case-insensitive name filter (``halmos``, ``certora``,
-    ``scribble``, ``smtcheck``). smtcheck receives *engine* instead of invariants.
+    else an empty set) and passes them to each selected tool. The default is
+    :data:`DEFAULT_TOOLS` -- certora, scribble and smtcheck. **Halmos is held
+    back**: it duplicates much of Certora's coverage at a far higher wall-clock
+    cost, so it joins the run only when the primary (:data:`PRIMARY`, certora)
+    produced no usable verdict, as judged by :func:`degraded_reason` -- which
+    counts "ran but discharged nothing" as degraded, not just a non-zero exit.
+    Pass ``fallback=False`` to suppress the escalation, or name halmos in
+    *tools* to run it outright. *tools* is a case-insensitive name filter
+    (``halmos``, ``certora``, ``scribble``, ``smtcheck``); smtcheck receives
+    *engine* instead of invariants.
     Each tool's result is folded into ``test-results.json`` via that tool's own
     ``fold_into_test_results`` and a merged ``formal-verification.json`` summary is
     written under ``<output_dir>/p5_dynamic_analysis/`` (when *output_dir* is set).
@@ -211,19 +262,34 @@ def run_formal_verify(
     available: list[str] = []
     results: list[tuple[str, dict]] = []
 
-    for name in selected:
+    def _run_one(name: str) -> dict:
         try:
-            result = _call_tool(
+            return _call_tool(
                 name, repo,
                 invariants=invs, engine=engine,
                 output_dir=p5_dir, skip_tools=skip_tools,
             )
         except Exception as exc:  # a broken engine must not fail the whole run
-            result = {
+            return {
                 "tool": name, "available": False, "ran": False, "ok": False,
                 "skippedReason": f"{type(exc).__name__}: {exc}",
                 "violations": [], "provenProperties": [], "testRuns": [],
             }
+
+    # Escalate to the fallback only when the primary produced no verdict, so a
+    # healthy Certora run keeps Halmos (and its wall-clock) out of the run.
+    escalation = ""
+    if (fallback and PRIMARY in selected and FALLBACK not in selected):
+        primary_result = _run_one(PRIMARY)
+        escalation = degraded_reason(primary_result)
+        _prerun = {PRIMARY: primary_result}
+        if escalation:
+            selected = [*selected, FALLBACK]
+    else:
+        _prerun = {}
+
+    for name in selected:
+        result = _prerun.get(name) or _run_one(name)
         results.append((name, result))
 
         proven = list(result.get("provenProperties") or [])
@@ -245,6 +311,19 @@ def run_formal_verify(
     proven_merged = _dedupe_proven(all_proven)
     violations_merged = _dedupe_violations(all_violations)
     summary: dict = {
+        # Which prover led, and why the fallback did or did not join it. Without
+        # this the reader cannot tell "Halmos was not needed" from "Halmos was
+        # never wired in", which are opposite facts about the run.
+        "primary": PRIMARY,
+        "fallback": {
+            "tool": FALLBACK,
+            "enabled": bool(fallback),
+            "ran": FALLBACK in selected,
+            "reason": escalation or (
+                "" if not fallback
+                else f"{PRIMARY} produced a usable verdict"
+                if PRIMARY in selected else f"{PRIMARY} was not selected"),
+        },
         "tools": tool_rows,
         "provenProperties": proven_merged,
         "violations": violations_merged,

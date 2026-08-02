@@ -4521,7 +4521,7 @@ def _cmd_scribble_arm(args: argparse.Namespace) -> None:
 
 def _cmd_smtcheck(args: argparse.Namespace) -> None:
     from audit_core.phases.p5_dynamic_analysis.smtchecker import (
-        fold_into_test_results,
+        fold_into_static_analysis,
         run_smtchecker,
     )
 
@@ -4531,24 +4531,24 @@ def _cmd_smtcheck(args: argparse.Namespace) -> None:
     output_dir = (
         args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
     )
-    p5_dir = output_dir / "p5_dynamic_analysis"
+    p3_dir = output_dir / "p3_automated_triage"
 
     result = run_smtchecker(
         repo,
-        output_dir=p5_dir,
+        output_dir=p3_dir,
         engine=args.engine,
         timeout=args.timeout,
         skip_tools=args.skip_tools,
     )
 
-    tr_path = p5_dir / "test-results.json"
-    existing_tr = None
-    if tr_path.is_file():
+    sa_path = p3_dir / "static-analysis.json"
+    existing = None
+    if sa_path.is_file():
         try:
-            existing_tr = json.loads(tr_path.read_text())
+            existing = json.loads(sa_path.read_text())
         except (json.JSONDecodeError, OSError):
-            existing_tr = None
-    _emit(tr_path, fold_into_test_results(existing_tr, result))
+            existing = None
+    _emit(sa_path, fold_into_static_analysis(existing, result))
 
 
 def _cmd_formal_verify(args: argparse.Namespace) -> None:
@@ -9114,10 +9114,10 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_sa.set_defaults(func=_cmd_scribble_arm)
 
-    # ── 5B smtcheck ──────────────────────────────────────────────────
+    # ── 3.1.6 smtcheck ───────────────────────────────────────────────
     p_smt = sub.add_parser(
         "smtcheck",
-        help="Phase 5B: run solc's built-in SMTChecker (CHC/BMC) over the sources",
+        help="Phase 3.1.6: run solc's built-in SMTChecker (CHC/BMC) over the sources",
     )
     p_smt.add_argument("repo", type=Path, help="Path to the target repository")
     p_smt.add_argument(

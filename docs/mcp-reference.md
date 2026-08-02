@@ -210,7 +210,7 @@ risk-prioritised review lanes that drive the rest of the audit.
 | `message_catalog` | 2: Typed cross-chain message catalog (srcFn to payload to dstHandler) with delivery semantics |
 | `cross_instance_invariants` | 2: Cross-instance invariant schemas for a multi-instance (cross-chain) target |
 
-### `p3`: Automated triage (15 + 69 scanners)
+### `p3`: Automated triage (16 + 69 scanners)
 
 `p3_automated_triage/`: run the analyzers, fold their findings into
 `static-analysis.json`, and triage true positives from noise. This subsection
@@ -225,6 +225,7 @@ the four `p3-scan:*` sub-groups below.
 | `bytecode_evm_analysis` | 3.1.3: Bytecode / EVM analysis (Heimdall, Mythril bytecode, Panoramix) |
 | `viz_arch_extraction` | 3.1.4: Visualization & architecture extraction, writes `visualizations.json` |
 | `reentrancy` | 3.1.4: Read-only and cross-function reentrancy |
+| `smtcheck` | 3.1.6: solc's built-in SMTChecker (CHC / BMC) over the sources; folds per-line overflow / underflow / divByZero / out-of-bounds / reachable-assert rows into `static-analysis.json` |
 | `scan_all` | 3.1.26: Run every source-level detector pass and merge into `static-analysis.json` |
 | `triage_workflow` | 3.2: Full triage pipeline: workflow, then cross-ref, then FP classification, then output |
 | `cross_referencing` | 3.2.2: Cross-reference findings against the threat model, writes enriched `triage.json` |
@@ -293,7 +294,7 @@ tools. The `prepare_*` / `apply_*` pair implements the propose-then-commit flow:
 | `lane_briefing` | 4: Per-lane briefing derived from this target's source, with the `file:line` that produced each lead |
 | `lane_convergence` | 4: Cluster findings that several lanes reached independently, so convergence is visible |
 
-### `p5`: Dynamic analysis (19)
+### `p5`: Dynamic analysis (18)
 
 `p5_dynamic_analysis/`: turn invariants into runnable fuzz/formal/mutation
 harnesses and drive them. The `5B` cluster wraps the formal/symbolic tools; each
@@ -308,7 +309,6 @@ no-ops with a `skippedReason` when its binary is absent.
 | `invariant_discharge` | 5: Statically discharge the derived invariants with z3 (tautology/contradiction/contingent + CHC preservation) |
 | `invariant_suite` | 5B: Compile the consolidated invariants into fuzz (foundry/echidna) + formal (halmos) harnesses, asserting only what is machine-checkable (`invariant-suite.json`) |
 | `halmos_check` | 5B: Generate and run Halmos symbolic property tests |
-| `smtcheck` | 5B: Run solc's built-in SMTChecker (CHC / BMC) over the sources |
 | `certora_prep` | 5B: Scaffold a Certora CVL spec + conf and run the prover |
 | `scribble_arm` | 5B: Derive Scribble annotations and run `scribble --arm` |
 | `formal_verify` | 5B: Run the available EVM formal tools and merge one verdict |

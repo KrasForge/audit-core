@@ -13,7 +13,7 @@ Run Phase 5 dynamic analysis on the target using the **audit-core** MCP tools, d
 3. `test_workspace` — handler scaffolds, fuzz campaigns, and adversarial mocks (fee-on-transfer, rebasing, callback, weird-decimal tokens).
 4. Run **all three** technique families (not one) — each tool no-ops with a `skippedReason` when its binary is absent, so a family is only skipped when its whole toolchain is missing (which the Phase-0 pre-flight should have installed):
    - **fuzzing** → the generated suite runs under **Foundry's built-in invariant fuzzer** (`forge test`) as the always-available **baseline** property-fuzzing campaign — it needs only `forge`, none of echidna/medusa/halmos. `echidna` / `medusa` layer on the same handler set for deeper campaigns *when their binaries are present*.
-   - **symbolic / formal** → `halmos_check`, `smtcheck`, `certora_prep`, `scribble_arm`, `formal_verify`
+   - **symbolic / formal** → `halmos_check`, `certora_prep`, `scribble_arm`, `formal_verify` (which still drives the SMTChecker engine; the standalone `smtcheck` tool is p3)
    - **robustness** → `mutation_test`, `gas_dos_test`, `fork_test`, `incentive_sim`
 5. `test_results` — **runs the baseline Foundry invariant campaign** (when the target is a Foundry project and `forge` is on PATH) and aggregates invariant violations, coverage delta, and dynamically-confirmed findings.
 

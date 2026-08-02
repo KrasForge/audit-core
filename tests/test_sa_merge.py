@@ -116,3 +116,46 @@ class TestPreExistingDuplicatesAreCollapsed:
         existing = [{"tool": "s", "findings": [1, 2]}, {"tool": "s", "findings": [1, 2]}]
         merged = merge_runs(existing, [])
         assert sum(len(r["findings"]) for r in merged) == 2
+
+
+# ── #3313: the #3290 fix landed on the CLI only ──────────────────────────────
+
+
+class TestMcpEntrypointMergesToo:
+    """The MCP path is the one CLAUDE.md drives an audit with, and it clobbered.
+
+    ``_cmd_standard_static_analyzers`` merged (#3290); the ``standard_static_analyzers``
+    MCP tool kept writing ``result.to_dict()`` wholesale. Run ``scan_all`` or
+    ``smtcheck`` first and every one of their rows was written out of existence,
+    leaving an artefact shaped exactly like a clean analyzer sweep.
+    """
+
+    def test_a_foreign_row_survives_the_analyzer_sweep(self, tmp_path):
+        import asyncio
+        import json
+
+        from audit_core.mcp_server import standard_static_analyzers
+
+        repo = tmp_path / "repo"
+        (repo / "contracts").mkdir(parents=True)
+        (repo / "contracts" / "A.sol").write_text(
+            "// SPDX-License-Identifier: MIT\npragma solidity ^0.8.20;\n"
+            "contract A { uint256 public x; }\n"
+        )
+        out = tmp_path / "out"
+        sa_path = out / "p3_automated_triage" / "static-analysis.json"
+        sa_path.parent.mkdir(parents=True)
+        sa_path.write_text(json.dumps({
+            "runs": [{"tool": "smtchecker", "command": "solc", "pathFilters": [],
+                      "findings": [{"detector": "overflow", "severity": "high",
+                                    "file": "contracts/A.sol", "line": 3,
+                                    "description": "overflow"}],
+                      "status": "ok", "error": ""}],
+        }))
+
+        asyncio.run(standard_static_analyzers(str(repo), str(out), skip_tools=True))
+
+        after = json.loads(sa_path.read_text())
+        rows = {r["tool"]: r for r in after["runs"]}
+        assert "smtchecker" in rows, "the analyzer sweep erased a foreign row"
+        assert len(rows["smtchecker"]["findings"]) == 1

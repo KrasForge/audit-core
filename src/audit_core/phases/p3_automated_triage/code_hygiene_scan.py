@@ -366,6 +366,15 @@ def normalize_findings(
     for run in runs:
         if run.tool == _TAG:
             continue
+        # The `smtcheck` pass now folds into this same artefact (#3313), and its
+        # rows already carry an earned severity: high when solc printed a
+        # counterexample, medium otherwise. Normalizing them would re-emit each
+        # one as a LOW class-34.8 row at the same file:line, so one defect would
+        # appear twice at two different severities. `_row_for`'s SMTChecker
+        # branch stays: it still catches assert-shaped findings from the tools
+        # that have no stable detector id (slither, solhint).
+        if run.tool == "smtchecker":
+            continue
         for f in run.findings:
             row = _row_for(f)
             if row is None:

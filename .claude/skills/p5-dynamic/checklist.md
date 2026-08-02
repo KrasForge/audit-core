@@ -4,7 +4,7 @@
 
 Call `set_phase("p5")` first. **Run every tool below whose precondition the target meets** — route by what p1 fingerprinting and the p2 threat model found (protocol category, ERCs, upgrade model, cross-chain/bridge surface, oracle/AMM usage). A tool is left unrun only when it is genuinely **N/A** for the target (record why) or its external binary is **absent** (it no-ops with a `skippedReason`). Close the phase by reconciling **run / N/A / skipped**. Lead: `dynamic-analyst` · command: `/dynamic`.
 
-## MCP tools (19)
+## MCP tools (18)
 
 - [ ] `certora_prep` — Phase 5B — Scaffold a Certora CVL spec + conf and run the prover.
 - [ ] `consolidate_invariants` — Phase 5 — Merge every invariant the earlier phases stated into one ranked set.
@@ -20,7 +20,6 @@ Call `set_phase("p5")` first. **Run every tool below whose precondition the targ
 - [ ] `metamorphic` — Phase 5B.6 — Metamorphic relations (split-equivalence).
 - [ ] `mutation_test` — Phase 5.10 — Mutation testing: measure test-suite adequacy.
 - [ ] `scribble_arm` — Phase 5B — Derive Scribble annotations and run scribble --arm.
-- [ ] `smtcheck` — Phase 5B — Run solc's built-in SMTChecker (CHC/BMC) over the sources.
 - [ ] `test_prep` — Phase 5A — Test prep: existing suite analysis, invariant discovery, differential scaffolds.
 - [ ] `test_results` — Phase 5C — Manual dynamic analysis: collect and aggregate test results from all lanes.
 - [ ] `test_workspace` — Phase 5B — Test workspace: handler scaffolds, fuzz campaigns, adversarial mocks.
@@ -49,7 +48,7 @@ From `tools_report` / the Phase-0 pre-flight. A missing binary degrades graceful
 - [ ] `scribble` (Scribble) — install: `npm install -g eth-scribble`
 - [ ] `slither-prop` (slither-prop) — install: `pipx install slither-analyzer`
 - [ ] `snforge` (snforge (Starknet)) — install: `curl -L https://raw.githubusercontent.com/foundry-rs/starknet-foundry/master/scripts/install.sh | sh && snfoundryup`
-- [ ] `solc` (solc SMTChecker) — install: `pipx install solc-select && solc-select install 0.8.26 && solc-select use 0.8.26`
+- [ ] `solc` (solc SMTChecker) — install: `pipx install solc-select && solc-select install <the version the target's pragma pins>`
 - [ ] `trace2inv` (Trace2Inv)
 - [ ] `vertigo` (Vertigo) — install: `pipx install eth-vertigo`
 - [ ] `vertigo-rs` (Vertigo-rs) — install: `pipx install git+https://github.com/RareSkills/vertigo-rs`

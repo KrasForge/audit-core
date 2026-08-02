@@ -80,6 +80,20 @@ COVERAGE_CRITICAL: dict[str, str] = {
     "scan_all": "p3_automated_triage/static-analysis.json",
 }
 
+#: Tools whose failure evidence is their **own run row**, not the artefact-level
+#: ``degraded`` flag: ``{tool: (artefact, runs[].tool)}``.
+#:
+#: :data:`COVERAGE_CRITICAL` reads one boolean for the whole file, which is right
+#: for the aggregate analyzer passes but wrong for a single detector sharing the
+#: artefact: ``degraded: true`` set by a failing slither would mark an unrelated
+#: tool ERRORED, and a tool that recorded its own failure only in its row would
+#: still close as ``ran``. ``smtcheck`` is the second kind: it folds one row into
+#: ``static-analysis.json`` carrying its own ``status``/``error`` and
+#: deliberately never sets the shared ``degraded`` flag. (#3313)
+RUN_SCOPED: dict[str, tuple[str, str]] = {
+    "smtcheck": ("p3_automated_triage/static-analysis.json", "smtchecker"),
+}
+
 
 def status_after_run(tool: str, output_dir: Path, default: str = "ran") -> str:
     """The ledger status for a completed *tool*, read from what it wrote.
@@ -99,7 +113,8 @@ def status_after_run(tool: str, output_dir: Path, default: str = "ran") -> str:
     the MCP one sees a digest rather than the artefact. (#3311)
     """
     key = canonical_tool(tool)
-    relative = COVERAGE_CRITICAL.get(key or "")
+    scoped = RUN_SCOPED.get(key or "")
+    relative = scoped[0] if scoped else COVERAGE_CRITICAL.get(key or "")
     if relative is None:
         return default
     try:
@@ -107,7 +122,16 @@ def status_after_run(tool: str, output_dir: Path, default: str = "ran") -> str:
         body = json.loads(raw)
     except (OSError, ValueError):
         return default
-    if isinstance(body, dict) and body.get("degraded") is True:
+    if not isinstance(body, dict):
+        return default
+    if scoped:
+        for run in body.get("runs") or []:
+            if not isinstance(run, dict) or run.get("tool") != scoped[1]:
+                continue
+            if str(run.get("status") or "") == "error" or run.get("error"):
+                return ERRORED
+        return default
+    if body.get("degraded") is True:
         return ERRORED
     return default
 
