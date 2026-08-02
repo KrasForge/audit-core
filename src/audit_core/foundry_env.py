@@ -42,19 +42,16 @@ _PRAGMA_SCAN_LIMIT = 200
 def compatible_pragma(source_text: str) -> str:
     """The pragma constraint *source_text* declares, or :data:`DEFAULT_PRAGMA`.
 
-    Adopting the target's own constraint is what lets a generated file share a
-    compilation unit with it. Hardcoding ``^0.8.13`` gave an empty version
-    constraint against a target pinned below that (``pragma solidity 0.8.10;``,
-    the Aave/Uniswap-style exact pin) — "Source file requires different compiler
-    version" — and the campaign never ran on any pre-0.8.13 target. (#2298)
+    Delegates to p5's ``_compatible_pragma`` rather than restating it: that is
+    the reader every generated harness has always used, and a second
+    implementation here would be the exact duplication this module exists to
+    remove.
     """
-    from audit_core.phases.p5_dynamic_analysis.invariant_harness import _blank_sol
+    from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
+        _compatible_pragma,
+    )
 
-    m = PRAGMA_RE.search(_blank_sol(source_text or ""))
-    if not m:
-        return DEFAULT_PRAGMA
-    declared = " ".join(m.group(1).split())
-    return declared or DEFAULT_PRAGMA
+    return _compatible_pragma(source_text)
 
 
 def target_pragma(repo: Path | None) -> str:
@@ -101,23 +98,3 @@ def forge_std_available(repo: Path | None) -> bool:
             except OSError:
                 pass
     return False
-
-
-def can_import_forge_std(repo: Path | None, pragma: str = "") -> bool:
-    """Whether a generated file may ``import "forge-std/Test.sol"``.
-
-    Two independent conditions, and both must hold. forge-std has to *resolve*
-    (:func:`forge_std_available`), and the pragma the generated file will carry
-    has to be one forge-std can compile under — it requires ``>=0.8``, so a repo
-    that inherited a ``forge-std`` remapping from a template while its sources
-    pin 0.6.12 passes the first test and fails the second.
-
-    The pragma half is :func:`~audit_core.phases.p5_dynamic_analysis.harness_shim.needs_shim`,
-    which already encodes the conservative reading of an open-ended constraint;
-    it is not reimplemented here.
-    """
-    from audit_core.phases.p5_dynamic_analysis.harness_shim import needs_shim
-
-    if not forge_std_available(repo):
-        return False
-    return not needs_shim(pragma or target_pragma(repo))
