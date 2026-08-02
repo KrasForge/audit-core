@@ -512,6 +512,19 @@ def run_scribble(
         result["testRuns"] = [_arm_test_run(contract, False, False, {})]
         return result
 
+    # No annotation was armed, so the instrumented source asserts nothing and a
+    # green scribble run would say only that unmodified code still compiles.
+    # (#3348)
+    if manifest["count"] == 0:
+        result["skippedReason"] = (
+            f"0 of {len(invs)} invariant(s) armed an annotation (none carried a "
+            f"machine-checkable expression), so the instrumented source asserts "
+            f"nothing. This is UNDECIDED, not verified. Run "
+            f"`audit-core consolidate-invariants <repo>` first"
+        )
+        result["testRuns"] = [_arm_test_run(contract, False, False, {})]
+        return result
+
     result["available"] = True
     proc = run(["scribble", "--arm", rel], cwd=repo, timeout=timeout)
     out = (proc.stdout or "") + "\n" + (proc.stderr or "")

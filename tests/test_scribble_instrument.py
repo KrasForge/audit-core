@@ -288,7 +288,14 @@ class TestRun:
 
         monkeypatch.setattr(si.shutil, "which", lambda name: "/usr/bin/scribble")
         monkeypatch.setattr(si, "run", lambda *a, **k: _Proc())
-        res = si.run_scribble(repo)
+        res = si.run_scribble(
+            repo,
+            # Without an armable invariant the instrumented source asserts
+            # nothing, which is now reported as deciding nothing. This test
+            # is about the arm-error path. (#3348)
+            invariants=[Invariant("solvency", "totalAssets() >= 0",
+                                  "solvent")],
+        )
         assert res["ran"] is True and res["ok"] is False
 
     def test_no_target_degrades(self, tmp_path):

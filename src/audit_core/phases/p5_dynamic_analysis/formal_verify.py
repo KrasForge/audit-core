@@ -335,6 +335,24 @@ def run_formal_verify(
         },
     }
 
+    # "0 proven, 0 violations" from a prover reads as a clean sheet, and a clean
+    # sheet from a prover reads as proof. Say which of the two it actually is.
+    # Keyed on the tools' own verdicts rather than on the input list, because a
+    # tool can synthesise checkable properties the input never carried. (#3348)
+    if proven_merged or violations_merged:
+        summary["skippedReason"] = ""
+    else:
+        checkable = len([i for i in invs if str(i.expression or "").strip()])
+        reasons = sorted({
+            row["skippedReason"] for row in tool_rows if row["skippedReason"]
+        })
+        summary["skippedReason"] = (
+            f"no tool returned a verdict, so NO property was decided: this is "
+            f"UNDECIDED, not verified. {checkable} of {len(invs)} invariant(s) "
+            f"carried a machine-checkable expression"
+            + (f". Reasons: {'; '.join(reasons)}" if reasons else "")
+        )
+
     if p5_dir is not None:
         _fold_all(p5_dir, results)
         _write_summary(p5_dir, summary)

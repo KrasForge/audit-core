@@ -620,6 +620,20 @@ def run_halmos(
         result["skippedReason"] = "halmos not found on PATH"
         return result
 
+    # No machine-checked invariant AND no driven entry point means the harness
+    # holds only `todo_*` stubs the symbolic run never matches, so `--function
+    # check_` would return zero verdicts and read as a clean symbolic lane.
+    # (#3348)
+    if not manifest["machineChecked"] and not manifest["functions"]:
+        result["skippedReason"] = (
+            f"the harness carries no `check_` property: 0 of {len(invs)} "
+            f"invariant(s) were machine-checkable and no entry point was "
+            f"driveable, so halmos would return zero verdicts. This is "
+            f"UNDECIDED, not verified. Run "
+            f"`audit-core consolidate-invariants <repo>` first"
+        )
+        return result
+
     result["available"] = True
     proc = run(
         ["halmos", "--function", "check_", "--match-contract", "HalmosChecks"],

@@ -853,6 +853,19 @@ def run_certora(
         result["skippedReason"] = "CERTORAKEY not set in environment"
         return result
 
+    # Every CVL block was emitted commented out, so the spec carries no live
+    # rule and the prover would discharge nothing while reporting success. The
+    # scaffold above is still written for hand-completion. (#3348)
+    if count_encoded_invariants(invs) == 0:
+        result["skippedReason"] = (
+            f"{len(invs)} invariant(s) reached the spec and NONE carried a "
+            f"machine-checkable expression, so every CVL block is commented out "
+            f"and there is no rule to discharge. This is UNDECIDED, not verified. "
+            f"Run `audit-core consolidate-invariants <repo>` to pick up the "
+            f"p4/p5/p6 expressions, or author `expression` on the p2 entries"
+        )
+        return result
+
     result["available"] = True
     # Record run start so a stale .certora_internal report left by a previous
     # invocation isn't mis-attributed to this run (#1813).
