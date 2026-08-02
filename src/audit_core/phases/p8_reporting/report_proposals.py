@@ -228,6 +228,7 @@ def apply_report_writeups(
     _log(notes)
     result = ReportWriteupApplyResult(
         applied=applied, skipped=skipped, appliedCount=len(applied), notes=notes,
+        proposals=props,
     )
     if output_dir is not None:
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -244,6 +245,6 @@ def apply_report_writeups(
         )
         atomic_write_text(
             output_dir / "report-writeups-applied.json",
-            json.dumps({**result.to_dict(), "proposals": props}, indent=2) + "\n"
+            json.dumps(result.to_dict(), indent=2) + "\n"
         )
     return {"report": report, "apply": result.to_dict()}

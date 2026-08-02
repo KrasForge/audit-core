@@ -20,7 +20,6 @@ from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
     _default_value,
     _primary_contract,
     extract_entry_points,
-    generate_from_repo,
     generate_handler,
     generate_invariants,
     ghost_invariants,
@@ -637,32 +636,6 @@ def test_state_changing_fn_with_reviewish_modifier_not_dropped():
     h = generate_handler("C", "src/C.sol", extract_entry_points(src, "C"))
     assert "function h_act(" in h  # not dropped from the fuzz set
     assert "h_realView" not in h  # the real view stays excluded
-
-
-def test_generate_from_repo_end_to_end(tmp_path):
-    # End-to-end: the pick-target path selects the concrete contract, scopes +
-    # dedups its entry points, and deploys a constructor-arg target with a TODO
-    # marker — the composition of the #1801 fixes. (#1801)
-    src = """
-    interface IVault { function deposit(uint256 a) external; }
-    contract Vault is IVault {
-        constructor(address admin) {}
-        function deposit(uint256 a) external {}
-    }
-    """
-    manifest = generate_from_repo(tmp_path, [("src/Vault.sol", src)])
-    assert manifest["contract"] == "Vault"
-    suite = (tmp_path / "test" / "audit-core" / "Invariants.t.sol").read_text()
-    # concrete contract deployed (not the interface), with the constructor arg
-    # supplied (setUp-valid `address(this)`, not the handler-scoped `actor`) and
-    # TODO-flagged. (#1819)
-    assert "target = new Vault(address(this));" in suite
-    assert "1-arg constructor" in suite
-    # setUp references only in-scope identifiers — no undeclared `actor`.
-    assert re.search(r"\bactor\b", _setup_body(suite)) is None
-    handler = (tmp_path / "test" / "audit-core" / "Handler.sol").read_text()
-    # deposit is driven exactly once (interface duplicate deduped).
-    assert handler.count("function h_deposit(") == 1
 
 
 # ── struct qualification + phantom-violation filtering ─────────────────────

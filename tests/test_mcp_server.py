@@ -162,8 +162,9 @@ def test_all_tools_registered() -> None:
         "review_prep", "surface_sweep", "review_workspace",
         "add_finding", "add_suspicious_site",
         "promote_to_exploit_candidate", "add_untested_invariant",
-        "test_prep", "test_workspace", "derive_invariants", "invariant_discharge",
-        "gen_invariants",
+        "test_prep", "test_workspace", "derive_invariants", "consolidate_invariants",
+        "invariant_suite", "invariant_discharge",
+
         "differential_harness",
         "metamorphic",
         "two_instance_harness",
@@ -256,7 +257,7 @@ def test_artifact_map_completeness() -> None:
     assert "incentive-simulation.json" in _ARTIFACT_MAP
     assert "adversary-hypotheses.json" in _ARTIFACT_MAP
     assert "skeleton.json" in _ARTIFACT_MAP
-    assert len(_ARTIFACT_MAP) == 107
+    assert len(_ARTIFACT_MAP) == 111
 
 
 def test_read_artifact_unknown() -> None:
@@ -856,7 +857,7 @@ def test_list_artifacts_tool(tmp_path: Path) -> None:
         loop.close()
         data = json.loads(result[0].text)
         assert "artifacts" in data
-        assert len(data["artifacts"]) == 107
+        assert len(data["artifacts"]) == 111
         # All should show exists=False on empty dir
         assert all(a["exists"] is False for a in data["artifacts"])
         # Check structure

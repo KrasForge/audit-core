@@ -2202,6 +2202,21 @@ class _FakeRes:
     def __init__(self, stdout):
         self.stdout = stdout
         self.stderr = ""
+        self.returncode = 0
+
+
+def _printer_writing(payload):
+    """A ``run`` stand-in that writes the printer report to its ``--json`` target.
+
+    slither's report goes to a file now, not stdout: ``--json -`` made it fold
+    its own diagnostics into the JSON payload, so a crash before that payload
+    existed left both streams empty. (#3311)
+    """
+    def _run(cmd, cwd=None, timeout=600, **kwargs):
+        if "--json" in cmd:
+            Path(cmd[cmd.index("--json") + 1]).write_text(payload)
+        return _FakeRes("")
+    return _run
 
 
 def _printer_payload(elements):
@@ -2232,7 +2247,7 @@ class TestRunSlitherPrinters:
     def _run(self, monkeypatch, payload, tmp_path):
         import audit_core.runner as _runner
         monkeypatch.setattr(_runner, "which", lambda _n: "/usr/bin/slither")
-        monkeypatch.setattr(_runner, "run", lambda *a, **k: _FakeRes(payload))
+        monkeypatch.setattr(_runner, "run", _printer_writing(payload))
         monkeypatch.setattr(_runner, "save_raw", lambda *a, **k: None)
         return run_slither_printers(tmp_path, output_dir=tmp_path)
 

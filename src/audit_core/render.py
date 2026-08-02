@@ -1603,6 +1603,91 @@ def _render_invariants(d: dict) -> str:
     return "\n".join(parts)
 
 
+def _render_consolidated_invariants(d: dict) -> str:
+    items = d.get("invariants", [])
+    cov = d.get("coverage", {}) or {}
+    parts: list[str] = [_h1("Consolidated Invariants (5B)")]
+    parts.append(
+        f"**Total:** {cov.get('total', 0)} from {d.get('totalCandidates', 0)} "
+        f"candidate(s) | **Machine-checkable (claimed):** "
+        f"{cov.get('machineCheckableClaimed', 0)} "
+        f"| **Proven violable:** {cov.get('provenViolable', 0)} "
+        f"| **Regression-ready:** {cov.get('regressionReady', 0)}"
+    )
+    if d.get("notes"):
+        parts.append(f"\n> {d['notes']}")
+
+    by_ev = d.get("byEvidence", {}) or {}
+    if by_ev:
+        parts.append(_h2("By evidence"))
+        parts.append(_table(
+            ["Evidence", "Count"],
+            [[k, str(v)] for k, v in sorted(by_ev.items(), key=lambda x: -x[1])],
+        ))
+
+    if items:
+        parts.append(_h2(f"Invariants ({len(items)})"))
+        parts.append(_table(
+            ["ID", "Evidence", "Category", "Description", "Expression", "Witness"],
+            [[i.get("id", ""), i.get("evidence", ""), i.get("category", ""),
+              i.get("description", "")[:160], i.get("expression", "") or "none",
+              i.get("witness", "") or "none"] for i in items],
+        ))
+
+    excluded = d.get("excluded", [])
+    if excluded:
+        parts.append(_h2("Not adopted"))
+        parts.append(_table(
+            ["Artifact", "Entries", "Reason"],
+            [[e.get("artifact", ""), str(e.get("count", 0)), e.get("reason", "")]
+             for e in excluded],
+        ))
+
+    return "\n".join(parts)
+
+
+def _render_invariant_suite(d: dict) -> str:
+    parts: list[str] = [_h1("Invariant Suite (5B)")]
+    parts.append(
+        f"**Status:** {d.get('status', '')} | "
+        f"**Verified:** {d.get('verifiedProperties', 0)} "
+        f"(encoded {d.get('encoded', 0)} of {d.get('consolidatedTotal', 0)}) "
+        f"| **Regression properties:** {d.get('regressionProperties', 0)}"
+        + (f" | **Test dir:** `{d['testDir']}`" if d.get("testDir") else "")
+    )
+    if d.get("notes"):
+        parts.append(f"\n> {d['notes']}")
+
+    files = d.get("files", [])
+    if files:
+        parts.append(_h2("Harnesses"))
+        parts.append(_table(
+            ["File", "Engine", "Properties"],
+            [[f.get("path", ""), f.get("engine", ""), str(f.get("properties", 0))]
+             for f in files],
+        ))
+
+    props = d.get("properties", [])
+    if props:
+        parts.append(_h2(f"Encoded properties ({len(props)})"))
+        parts.append(_table(
+            ["ID", "Function", "Evidence", "Witness"],
+            [[p.get("id", ""), p.get("function", ""), p.get("evidence", ""),
+              p.get("witness", "") or "none"] for p in props],
+        ))
+
+    skipped = d.get("skipped", [])
+    if skipped:
+        parts.append(_h2(f"Not encoded ({len(skipped)})"))
+        parts.append(_table(
+            ["ID", "Evidence", "Reason"],
+            [[s.get("id", ""), s.get("evidence", ""), s.get("reason", "")]
+             for s in skipped[:60]],
+        ))
+
+    return "\n".join(parts)
+
+
 def _render_adversary_hypotheses(d: dict) -> str:
     hyps = d.get("hypotheses", [])
     parts: list[str] = [_h1("Adversary-Hypothesis Elicitation (2.1.7)")]
@@ -5091,6 +5176,8 @@ _RENDERERS: dict[str, Callable[[dict], str]] = {
     "attack-scenarios.json": _render_attack_scenarios,
     "checklist.json": _render_checklist,
     "invariants.json": _render_invariants,
+    "invariants-consolidated.json": _render_consolidated_invariants,
+    "invariant-suite.json": _render_invariant_suite,
     "adversary-hypotheses.json": _render_adversary_hypotheses,
     "vm-semantic-diff.json": _render_vm_semantic_diff,
     "message-lifecycle.json": _render_message_lifecycle,

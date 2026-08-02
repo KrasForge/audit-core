@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from collections.abc import Iterable, Sequence
 from functools import lru_cache
 from pathlib import Path
@@ -667,9 +669,17 @@ def which(name: str) -> bool:
 # ── slither / crytic-compile invocation flags (#3302) ───────────────────────
 
 #: Where crytic-compile's framework platforms write and re-read the
-#: standard-json build info they parse: hardhat ``artifacts/build-info``,
-#: foundry ``<out>/build-info`` (``out`` unless ``foundry.toml`` renames it).
-_BUILD_INFO_DIRS = ("artifacts/build-info", "out/build-info")
+#: standard-json build info they parse, paired with the ``--compile-force-
+#: framework`` name of the platform that owns each: hardhat
+#: ``artifacts/build-info``, foundry ``<out>/build-info`` (``out`` unless
+#: ``foundry.toml`` renames it).
+_BUILD_INFO_PLATFORMS = (
+    ("artifacts/build-info", "hardhat"),
+    ("out/build-info", "foundry"),
+)
+
+#: Kept for callers that only need the directories.
+_BUILD_INFO_DIRS = tuple(d for d, _ in _BUILD_INFO_PLATFORMS)
 
 #: Directories never worth walking when dating a project's Solidity sources.
 _MTIME_SKIP_DIRS = frozenset({
@@ -694,24 +704,100 @@ def _newest_mtime(paths: Iterable[Path]) -> float:
     return newest
 
 
-def _build_info_is_current(repo: Path | str) -> bool:
-    """Whether *repo* holds build artifacts at least as new as its sources."""
-    repo = Path(repo)
-    build_info = _newest_mtime(
-        f
-        for d in _BUILD_INFO_DIRS
-        for f in (repo / d).glob("*.json")
-    )
-    if not build_info:
-        return False
+def _newest_sol_mtime(repo: Path) -> float:
+    """Newest ``.sol`` mtime under *repo*, or ``0.0`` when there are none."""
     sources: list[Path] = []
     for dirpath, dirnames, filenames in os.walk(repo):
         dirnames[:] = [d for d in dirnames if d not in _MTIME_SKIP_DIRS]
         sources.extend(
             Path(dirpath) / n for n in filenames if n.endswith(".sol")
         )
+    return _newest_mtime(sources) if sources else 0.0
+
+
+#: A build-info file at least this big must carry an ``input``/``output``
+#: payload — a metadata stub cannot reach it — so it is accepted without being
+#: parsed. Reading a 46 MB standard-json blob to check three keys is not worth
+#: it when the pipeline drives slither 13 times per run.
+_BUILD_INFO_LARGE_BYTES = 1_000_000
+
+#: What crytic-compile reads out of a build-info file (``hardhat.py``): the
+#: compiler version, the standard-json input, and the output — the last either
+#: inline or, in the v3 layout, from a sibling ``<id>.output.json``.
+_BUILD_INFO_REQUIRED_KEYS = ("input", "solcVersion")
+
+
+def _build_info_file_usable(path: Path) -> bool:
+    """Whether crytic-compile can parse one build-info file.
+
+    ``forge`` writes two shapes into ``out/build-info``: a full standard-json
+    record, and a small metadata stub holding only ``id``/``language``/
+    ``source_id_to_path`` for a cached or incremental build. crytic-compile
+    iterates over **every** non-``.output.json`` file in the directory and
+    indexes each one's ``output``/``input``/``solcVersion``, so a single stub
+    aborts the whole parse — and it aborts it with a ``FileNotFoundError`` for
+    the ``.output.json`` it falls back to, which reads like a missing file
+    rather than an unusable one. (#3311)
+    """
+    if path.with_suffix(".output.json").is_file():
+        return True  # v3 layout: the output lives beside the input
+    try:
+        if path.stat().st_size >= _BUILD_INFO_LARGE_BYTES:
+            return True
+        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(data, dict) and "output" in data and all(
+        k in data for k in _BUILD_INFO_REQUIRED_KEYS
+    )
+
+
+def _build_info_files(directory: Path) -> list[Path]:
+    """The build-info files crytic-compile would try to parse in *directory*."""
+    return [
+        p for p in directory.glob("*.json")
+        if not p.name.endswith(".output.json")
+    ]
+
+
+def current_build_info_platform(repo: Path | str) -> str | None:
+    """The crytic-compile platform whose build info is current, or ``None``.
+
+    Returns the ``--compile-force-framework`` name of the platform holding
+    build artifacts that are both **parseable** and at least as new as *repo*'s
+    newest ``.sol``. When several qualify the newest wins, because that is the
+    build a fresh compile would have produced.
+
+    Which platform this is matters as much as whether one exists. crytic-compile
+    picks a framework by *marker file* and fixed priority (foundry over hardhat
+    over truffle), not by which one actually has parseable artifacts — so a repo
+    carrying several markers gets a framework chosen for it, and with
+    ``--ignore-compile`` slither then reads that framework's build directory.
+    Add a ``foundry.toml`` to a hardhat project whose ``artifacts/build-info``
+    is the only real build (which is what the p5/p6 Foundry harness does to its
+    own target) and slither dies on the missing ``out/build-info/*.output.json``.
+    Pinning the framework to the artifacts we validated keeps the freshness
+    check and the compile path talking about the same build. (#3311)
+    """
+    repo = Path(repo)
+    newest_src = _newest_sol_mtime(repo)
     # No sources at all is not evidence of a current build.
-    return bool(sources) and _newest_mtime(sources) <= build_info
+    if not newest_src:
+        return None
+    best: tuple[float, str] | None = None
+    for directory, platform in _BUILD_INFO_PLATFORMS:
+        files = _build_info_files(repo / directory)
+        if not files or not all(_build_info_file_usable(f) for f in files):
+            continue
+        stamp = _newest_mtime(files)
+        if stamp and newest_src <= stamp and (best is None or stamp > best[0]):
+            best = (stamp, platform)
+    return best[1] if best else None
+
+
+def _build_info_is_current(repo: Path | str) -> bool:
+    """Whether *repo* holds build artifacts at least as new as its sources."""
+    return current_build_info_platform(repo) is not None
 
 
 def slither_compile_flags(repo: Path | str) -> list[str]:
@@ -737,11 +823,319 @@ def slither_compile_flags(repo: Path | str) -> list[str]:
     are stale or absent, because analysing an out-of-date build would trade
     this failure for a quieter one: findings that describe code that is no
     longer there. Override with ``AUDIT_CORE_SLITHER_FORCE_COMPILE=1``.
+
+    ``--compile-force-framework`` rides along with ``--ignore-compile``, naming
+    the platform whose build info was just validated. Skipping the compile means
+    trusting *some* framework's build directory, and letting crytic-compile pick
+    that framework by marker-file priority while we picked the artifacts by
+    mtime let the two disagree — see :func:`current_build_info_platform`. (#3311)
     """
     flags = ["--skip-clean"]
-    if not _flag(SLITHER_FORCE_COMPILE_VAR) and _build_info_is_current(repo):
-        flags.append("--ignore-compile")
+    if _flag(SLITHER_FORCE_COMPILE_VAR):
+        return flags
+    platform = current_build_info_platform(repo)
+    if platform:
+        flags += ["--ignore-compile", "--compile-force-framework", platform]
     return flags
+
+
+# ── where a generated harness has to live (#3313) ───────────────────────────
+
+#: Subdirectory of the project's Foundry test root that audit-core writes into.
+AUDIT_CORE_TEST_SUBDIR = "audit-core"
+
+
+def foundry_test_dir(repo: Path | str) -> Path:
+    """The directory ``forge test`` actually collects from, under *repo*.
+
+    Six p5 producers hardcoded ``test/``, which is wrong whenever
+    ``foundry.toml`` says otherwise — and wrong in a way that hides: the harness
+    still *compiles* (``forge build`` reaches every source), so a build check
+    passes while ``forge test`` never collects it. The symptom was known and
+    guarded (#2261 records "forge executed no tests (nothing matched the
+    invariant suite path)" instead of a false pass) but the cause was not fixed.
+    The reference target sets ``test = "test-foundry"``.
+
+    Keyed on the active profile like :func:`_foundry_evm_version`, so a
+    ``[profile.ci]`` block cannot answer for ``default``.
+    """
+    repo = Path(repo)
+    toml = repo / "foundry.toml"
+    if not toml.is_file():
+        return repo / "test"
+    try:
+        import tomllib
+
+        data = tomllib.loads(toml.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError, ImportError):
+        return repo / "test"
+    profile = os.environ.get("FOUNDRY_PROFILE", "").strip() or "default"
+    profiles = data.get("profile") if isinstance(data, dict) else None
+    if isinstance(profiles, dict):
+        for name in (profile, "default"):
+            section = profiles.get(name)
+            if isinstance(section, dict) and isinstance(section.get("test"), str):
+                return repo / section["test"]
+    return repo / "test"
+
+
+def audit_core_test_dir(repo: Path | str) -> Path:
+    """Where audit-core writes generated harnesses for *repo*."""
+    return foundry_test_dir(repo) / AUDIT_CORE_TEST_SUBDIR
+
+
+def audit_core_test_rel(repo: Path | str, *parts: str) -> str:
+    """A repo-relative POSIX path under the generated-harness directory.
+
+    Producers record this in their manifests and pass it to
+    ``forge test --match-path``, so it has to agree with where the file was
+    actually written.
+    """
+    root = Path(audit_core_test_dir(repo))
+    rel = root.relative_to(Path(repo)) if root.is_absolute() else root
+    return "/".join((rel.as_posix(), *parts)) if parts else rel.as_posix()
+
+
+# ── isolating third-party slither detectors (#3311) ─────────────────────────
+
+#: Name prefixes of slither detectors that come from a *plugin* rather than
+#: slither itself. slitherin (``pess-``) is the one audit-core installs; each
+#: gets its own dedicated run, so the general run does not need them.
+SLITHER_PLUGIN_PREFIXES = ("pess-",)
+
+
+@lru_cache(maxsize=1)
+def slither_plugin_detectors() -> tuple[str, ...]:
+    """Third-party slither detector names registered on this host.
+
+    Enumerated from ``slither --list-detectors-json`` rather than hardcoded, so
+    the set tracks whatever version of the plugin is installed. Any failure to
+    list yields ``()``: excluding nothing is the safe default, since the cost is
+    the pre-existing behaviour rather than a silently narrowed run.
+    """
+    if not which("slither"):
+        return ()
+    # Listing detectors needs no project, so run it somewhere neutral rather
+    # than in a target whose config could influence the load.
+    proc = run(["slither", "--list-detectors-json"], cwd=Path.home(), timeout=120)
+    if proc.returncode != 0:
+        return ()
+    try:
+        listed = json.loads(proc.stdout or "")
+    except ValueError:
+        return ()
+    if not isinstance(listed, list):
+        return ()
+    return tuple(sorted({
+        name
+        for entry in listed
+        if isinstance(entry, dict)
+        and isinstance(name := entry.get("check"), str)
+        and name.startswith(SLITHER_PLUGIN_PREFIXES)
+    }))
+
+
+def slither_detector_exclusions() -> list[str]:
+    """``--exclude`` args keeping plugin detectors out of a general slither run.
+
+    slither loads plugin detectors through entry points, so merely having
+    slitherin installed makes a bare ``slither .`` run them — and an exception
+    inside **one** third-party detector propagates out of the detector loop and
+    aborts the entire analysis. The 101 builtin detectors that already ran
+    produce nothing, slither exits non-zero, and the phase records zero
+    findings for a codebase it did in fact analyse. Observed with slitherin's
+    ``pess-nft-approve-warning`` raising ``TypeError: 'LibraryCall' object is
+    not subscriptable`` on a healthy target, which cost a whole run's worth of
+    slither coverage.
+
+    The plugin detectors are not lost: :func:`run_slitherin` runs them under
+    their own record, where a crash degrades that run alone. (#3311)
+    """
+    plugins = slither_plugin_detectors()
+    return ["--exclude", ",".join(plugins)] if plugins else []
+
+
+def run_slither_json(
+    cmd: list[str],
+    repo: Path,
+    *,
+    output_dir: Path | None,
+    raw_name: str,
+    timeout: int = 600,
+) -> tuple[subprocess.CompletedProcess, str]:
+    """Run a slither command that emits JSON, returning ``(result, json_text)``.
+
+    *cmd* must not already carry ``--json``: this appends it, pointed at a
+    temporary file rather than at ``-``.
+
+    ``--json -`` cost a whole analyzer's coverage and left nothing to debug it
+    with. Writing the report to stdout makes slither treat stdout as a data
+    channel, so it routes its own diagnostics into the JSON document it is
+    assembling — and when it dies *before* that document exists (a
+    crytic-compile failure, a detector raising), the process exits non-zero with
+    **both streams empty**. The wrapper stored ``error: ""`` and ``save_raw``
+    wrote a 1-byte file holding just the newline joining two empty strings.
+
+    With the report in a file, stderr stays a diagnostic channel and the
+    traceback survives into the artefact and the raw capture. The raw capture
+    keeps stdout, stderr *and* the JSON, so a parse regression can still be
+    diagnosed after the fact. (#3311)
+    """
+    with tempfile.TemporaryDirectory(prefix="audit-core-slither-") as tmp:
+        report = Path(tmp) / "slither.json"
+        result = run(cmd + ["--json", str(report)], cwd=repo, timeout=timeout)
+        try:
+            raw_json = report.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            raw_json = ""
+    save_raw(output_dir, raw_name, "\n".join((
+        result.stdout or "",
+        "--- stderr ---",
+        result.stderr or "",
+        "--- json ---",
+        raw_json,
+    )))
+    return result, raw_json
+
+
+# ── diagnosing a failed run that said nothing (#3311) ───────────────────────
+
+#: Return codes :func:`run` synthesises, mapped to what each one means. A tool
+#: never emits these itself, so they explain a failure no stream can.
+_SYNTHETIC_RC = {
+    124: "timed out and was killed",
+    127: "not found on PATH, or present but not executable",
+    SANDBOX_REFUSED_RC: "refused to run unsandboxed",
+}
+
+
+def describe_process_failure(
+    result: object, *, raw_name: str = "", tail: int = 200
+) -> str:
+    """A non-empty explanation of why a process failed.
+
+    A failed run must never be recorded with an empty diagnostic. Reading the
+    reason straight off ``stderr`` assumed a failing tool always says something
+    there, and slither under ``--json -`` does not: it routes its diagnostics
+    into the JSON payload it is building, so a crash before that payload exists
+    exits non-zero with **both streams empty**. The wrapper stored ``error: ""``,
+    ``save_raw`` wrote a 1-byte file holding just the newline joining two empty
+    strings, and a dead analyzer's zero findings flowed into
+    ``static-analysis.json`` with nothing at all to explain them. Recovering the
+    cause afterwards was impossible — the evidence was destroyed at write time.
+
+    Prefer stderr, fall back to stdout, and when a tool says nothing on either,
+    say so explicitly and name what *is* known: the return code, its meaning
+    when :func:`run` synthesised it, any kill or skip reason the runner stamped
+    on, and where the raw capture landed. (#3311)
+    """
+    for stream in ("stderr", "stdout"):
+        text = (getattr(result, stream, "") or "").strip()
+        if text:
+            return text[:tail]
+
+    rc = getattr(result, "returncode", None)
+    parts: list[str] = []
+    if rc is None:
+        parts.append("the tool never ran")
+    else:
+        parts.append(f"exited {rc}")
+        meaning = _SYNTHETIC_RC.get(rc)
+        if meaning:
+            parts.append(meaning)
+        elif rc < 0:
+            parts.append(f"killed by signal {-rc}")
+    for attr, label in (("skip_reason", "reason"), ("sandbox", "sandbox")):
+        value = getattr(result, attr, None)
+        if value and value != "none":
+            parts.append(f"{label}={value}")
+    where = f"; raw capture: {RAW_DIR_NAME}/{raw_name}.txt" if raw_name else ""
+    return (
+        "no diagnostic: the tool wrote nothing to stdout or stderr ("
+        + ", ".join(parts) + ")" + where
+    )
+
+
+# ── resolving solc without the network (#3311) ──────────────────────────────
+
+#: py-solc-x (mythril's compiler manager) reads this for its binary directory.
+SOLCX_BINARY_PATH_VAR = "SOLCX_BINARY_PATH"
+
+#: The retired solc mirror. ``py-solc-x`` and Hardhat 2.1.x still point here,
+#: and it no longer resolves, so any download attempt fails with a DNS error
+#: rather than a 404 — which surfaces as a confusing ``ConnectionError`` deep in
+#: urllib3 rather than "solc is missing".
+DEAD_SOLC_HOST = "solc-bin.ethereum.org"
+
+
+def _solcx_dir() -> Path:
+    """py-solc-x's binary directory, honouring its env override."""
+    override = os.environ.get(SOLCX_BINARY_PATH_VAR, "").strip()
+    return Path(override) if override else Path.home() / ".solcx"
+
+
+def local_solc_binary(version: str) -> Path | None:
+    """An already-installed ``solc`` *version* on this host, or ``None``.
+
+    Searches every cache the toolchains on a normal audit box populate:
+    py-solc-x, solc-select, and Hardhat's compiler downloads. *version* is a
+    bare ``0.8.7``-style string.
+    """
+    if not version:
+        return None
+    home = Path.home()
+    candidates = [
+        _solcx_dir() / f"solc-v{version}",
+        home / ".solc-select" / "artifacts" / f"solc-{version}" / f"solc-{version}",
+    ]
+    for cache in ("compilers-v2", "compilers"):
+        # Hardhat stamps the commit hash into the filename, so glob for it.
+        candidates.extend(sorted(
+            (home / ".cache" / "hardhat-nodejs" / cache / "linux-amd64").glob(
+                f"solc-linux-amd64-v{version}+commit.*"
+            )
+        ))
+    for path in candidates:
+        if path.is_file() and os.access(path, os.X_OK):
+            return path
+    return None
+
+
+def ensure_solcx_version(version: str) -> tuple[Path | None, str]:
+    """Make *version* available to py-solc-x from a local copy.
+
+    Returns ``(solcx_dir, "")`` when py-solc-x can now compile with *version*
+    offline, or ``(None, reason)`` when no local copy exists.
+
+    mythril pins the compiler to the source pragma and, when py-solc-x has no
+    matching binary, *downloads* one from :data:`DEAD_SOLC_HOST` — a host that
+    no longer resolves. Every target then dies in urllib3 with a name-resolution
+    error, and a whole analyzer reports zero findings for a reason that has
+    nothing to do with the code. The binary is usually already on the box under
+    a different manager's cache: link it into py-solc-x's directory instead of
+    reaching for the network. (#3311)
+    """
+    if not version:
+        return None, "no pragma version to resolve"
+    target_dir = _solcx_dir()
+    installed = target_dir / f"solc-v{version}"
+    if installed.is_file() and os.access(installed, os.X_OK):
+        return target_dir, ""
+    local = local_solc_binary(version)
+    if local is None:
+        return None, (
+            f"solc {version} is not installed locally and {DEAD_SOLC_HOST} no "
+            f"longer resolves (fix: solc-select install {version})"
+        )
+    try:
+        target_dir.mkdir(parents=True, exist_ok=True)
+        # Copy rather than symlink: py-solc-x stats the path and some versions
+        # reject a link, and a copy survives the source cache being cleaned.
+        shutil.copy2(local, installed)
+        installed.chmod(0o755)
+    except OSError as exc:
+        return None, f"could not stage solc {version} into {target_dir}: {exc}"
+    return target_dir, ""
 
 
 #: The standard ``skippedReason`` when a run is suppressed via ``--skip-tools``.

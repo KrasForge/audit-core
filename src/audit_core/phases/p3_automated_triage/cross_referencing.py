@@ -105,8 +105,11 @@ def run_slither_printers(
         anywhere downstream and cost a full ~300 s Slither invocation per audit.
     """
 
-    from audit_core.runner import run, slither_compile_flags, which
-    from audit_core.runner import save_raw as _save
+    from audit_core.runner import (
+        run_slither_json,
+        slither_compile_flags,
+        which,
+    )
 
     result_data: dict = {"unguarded_writes": [], "high_complexity": []}
 
@@ -117,15 +120,19 @@ def run_slither_printers(
     import json as _json
 
     # ── vars-and-auth ───────────────────────────────────────────────
-    cmd_va = ["slither", ".", "--print", "vars-and-auth", "--json", "-",
+    cmd_va = ["slither", ".", "--print", "vars-and-auth",
               *slither_compile_flags(repo)]
     _log("slither --print vars-and-auth")
-    res = run(cmd_va, cwd=repo, timeout=300)
-    combined = (res.stdout or "") + "\n" + (res.stderr or "")
-    _save(output_dir, "slither-vars-and-auth", combined)
+    # Report to a file, not to stdout: under ``--json -`` slither folds its own
+    # diagnostics into the JSON document, so a crash before that document
+    # exists leaves both streams empty and nothing to debug. (#3311)
+    res, raw_json = run_slither_json(
+        cmd_va, repo,
+        output_dir=output_dir, raw_name="slither-vars-and-auth", timeout=300,
+    )
 
     try:
-        data = _json.loads(res.stdout or "{}")
+        data = _json.loads(raw_json or "{}")
     except (_json.JSONDecodeError, TypeError):
         data = {}
 

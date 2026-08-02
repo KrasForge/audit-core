@@ -1,6 +1,6 @@
 # CLI reference
 
-The complete `audit-core` command surface: 373 subcommands (220 core +
+The complete `audit-core` command surface: 231 subcommands (231 core +
 153 ecosystem-pack). This is the exhaustive lookup companion to the
 [tool surface](tool-surface.md) overview; for what each phase *does* see
 [phases](phases.md), for the source-level detectors see [detectors](detectors.md),
@@ -246,8 +246,9 @@ counterexamples. See [phases › p5](phases.md).
 | `test-workspace` | `twk` | Semi-automated testing: echidna/medusa fuzz scaffolds, writes `test-workspace.json` |
 | `test-results` | `tr` | Ingest dynamic-analysis results, writes `test-results.json` (`--scan-dir` repeatable). Also runs the generated suite under Foundry's built-in invariant fuzzer (`forge test`) as the baseline property-fuzzing campaign when the target is a Foundry project; `--skip-tools` collects only pre-existing result files |
 | `derive-invariants` | none | Derive ranked candidate invariants + harness skeletons from the taxonomy rules, writes `invariant-derivation.json` |
+| `consolidate-invariants` | none | Merge the invariants stated across p1/p2/p4/p6 into one evidence-ranked set, writes `invariants-consolidated.json` |
 | `invariant-discharge` | `idis` | Statically discharge the derived invariants with z3, writes `invariant-discharge.json` |
-| `gen-invariants` | none | Generate a runnable Foundry invariant suite (`--run` to execute + ingest violations) |
+| `invariant-suite` | none | Compile the consolidated invariants into fuzz (foundry/echidna) + formal (halmos) harnesses, writes `invariant-suite.json` |
 | `halmos-check` | none | Generate + run Halmos symbolic property tests |
 | `smtcheck` | none | Run solc's built-in SMTChecker (CHC/BMC) (`--engine`, `--timeout`) |
 | `certora-prep` | none | Scaffold + run Certora CVL prover verification |
@@ -376,12 +377,15 @@ run hygiene. These are where a run usually starts and ends.
 | `sarif` | none | Export findings as SARIF 2.1.0, writes `<output>/findings.sarif` (`--baseline` for new-only). MCP: `export_sarif` |
 | `pack-bridge` | `pb` | Fold a non-EVM pack's `findings.json` into `validated-findings.json` for p7 (`<pack>` + `--program`). MCP: `pack_bridge` |
 | `detector-benchmark` | none | Precision / recall of every source-level detector over the labeled corpus, writes `detector-benchmark.json` (meta/QA; takes only `--output-dir`) |
+| `bugbench` | none | Score completed runs against a corpus of REAL labelled bugs: L-class recall, per-tool attribution, false-positive budget (`<ground-truth>` + `<runs>`, `--targets`). MCP: `bugbench` |
+| `phase-status` | none | What each phase still has open before the next may run: expected vs accounted (ran / skipped / degraded / waived) and the tools still open. MCP: `phase_status` |
+| `phase-waive` | none | Record a phase's tool as N/A for this target, with a reason (`--phase`, `--tool`, `--reason`; `--tool "*"` waives everything still open). MCP: `phase_waive` |
 
 ---
 
 ## Source-level detectors (`*-scan`)
 
-The 67 source-level detectors are the `*-scan` producers that fold
+The 69 source-level detectors are the `*-scan` producers that fold
 their findings into `p3_automated_triage/static-analysis.json`. **`scan-all` runs
 60 of them** in one zero-false-positive sweep; run an individual one only for a
 targeted re-run. Nine standalone passes (`code-hygiene-scan`,
@@ -410,7 +414,7 @@ reconciled against the live registry; never infer a sub-group from this section.
 **Oracle, MEV & value accounting:**
 `oracle-scan`, `oracle-guard-scan`, `mev-scan`, `slippage-scan`,
 `balance-scan`, `ethvalue-scan`, `accrual-scan`, `attested-settlement-scan`,
-`stuck-value-scan`
+`stuck-value-scan`, `conservation-scan`, `effect-scan`
 
 **Storage, EVM semantics & compiler:**
 `storage-scan`, `encoding-scan`, `transient-scan`, `selfdestruct-scan`,

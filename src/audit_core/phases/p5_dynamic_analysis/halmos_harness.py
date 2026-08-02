@@ -36,7 +36,12 @@ from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
     invariant_coverage,
     invariants_from_artefacts,
 )
-from audit_core.runner import run, save_raw
+from audit_core.runner import (
+    audit_core_test_dir,
+    audit_core_test_rel,
+    run,
+    save_raw,
+)
 
 _UINT_RE = re.compile(r"^uint(\d*)$")
 # Signed integers had no symbolic branch at all, so an `int256 delta` parameter
@@ -302,10 +307,10 @@ _HALMOS_INCONCLUSIVE_RE = re.compile(
     r"\[(?P<verdict>ERROR|TIMEOUT|UNKNOWN)\]\s*(?P<name>\w+)")
 _CEX_RE = re.compile(r"Counterexample:\s*(?P<model>.*)")
 _ANY_VERDICT_RE = re.compile(r"\[(?:PASS|FAIL|ERROR|TIMEOUT|UNKNOWN)\]\s*\w+")
-_CHECK_REL = "test/audit-core/HalmosChecks.t.sol"
+_CHECK_NAME = "HalmosChecks.t.sol"
 #: Where the harness is parked when ``halmos-cheatcodes`` is not resolvable —
 #: not a ``.sol`` path, so ``forge build`` never tries to compile it. (#2268)
-_CHECK_PARKED_REL = _CHECK_REL + ".disabled"
+_CHECK_PARKED_NAME = _CHECK_NAME + ".disabled"
 _INCONCLUSIVE = "inconclusive"
 
 
@@ -516,15 +521,17 @@ def write_halmos_harness(
     via ``status`` and ``blockedReason``. (#2268)
     """
     repo = Path(repo)
-    (repo / "test" / "audit-core").mkdir(parents=True, exist_ok=True)
+    harness_dir = audit_core_test_dir(repo)
+    harness_dir.mkdir(parents=True, exist_ok=True)
     source = generate_halmos_tests(
         invariants, entry_points, contract, import_path,
         constructor_params=constructor_params, source_text=source_text)
     compilable = _halmos_cheatcodes_available(repo)
-    rel = _CHECK_REL if compilable else _CHECK_PARKED_REL
-    stale = repo / (_CHECK_PARKED_REL if compilable else _CHECK_REL)
+    name = _CHECK_NAME if compilable else _CHECK_PARKED_NAME
+    rel = audit_core_test_rel(repo, name)
+    stale = harness_dir / (_CHECK_PARKED_NAME if compilable else _CHECK_NAME)
     stale.unlink(missing_ok=True)
-    (repo / rel).write_text(source)
+    (harness_dir / name).write_text(source)
     coverage = invariant_coverage(invariants)
     manifest = {
         "contract": contract,
@@ -541,7 +548,8 @@ def write_halmos_harness(
         "status": "generated" if compilable else "parked",
         "blockedReason": "" if compilable else (
             "halmos-cheatcodes not resolvable in this repo; harness parked at "
-            f"{_CHECK_PARKED_REL} so it cannot break `forge build` "
+            f"{audit_core_test_rel(repo, _CHECK_PARKED_NAME)} so it cannot break "
+            "`forge build` "
             "(fix: forge install a16z/halmos-cheatcodes)"),
     }
     return manifest

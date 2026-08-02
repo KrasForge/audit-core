@@ -13,7 +13,7 @@ and the [phases](phases.md) playbook.
 - Each artifact is a typed dataclass in `src/audit_core/models.py` that inherits the shared
   `_Artefact` mixin (uniform `to_dict()` via `dataclasses.asdict`). Nested elements
   (`Actor`, `InvariantEntry`, `Finding`, …) are their own dataclasses. This reference
-  covers the 113 top-level `_Artefact` classes. Open `models.py` for element schemas.
+  covers the 115 top-level `_Artefact` classes. Open `models.py` for element schemas.
 - Every field carries a default, so a producer can emit a partial artifact and a consumer
   still deserialises through the dataclass (`artifact_io.load_artifact`). `validate` checks
   each artifact against its golden template shape and verifies cross-phase id-joins resolve
@@ -571,6 +571,28 @@ Taxonomy to invariant/harness derivation (#1986): ranked candidate invariants, e
 | `candidateInvariants` | `list[DerivedInvariant]` | Ranked, machine-checkable ones carry a compiling expression |
 | `candidateHarnesses` | `list[DerivedHarness]` | Foundry invariant-fuzz / Echidna / two-instance-relay |
 | `factSources` | `list[str]` | Which inputs contributed facts (source / fingerprint / value-flow) |
+
+### `invariants-consolidated.json`: `ConsolidatedInvariants`
+The single merge point for every invariant the earlier phases stated (#3312). The pipeline states them in four artefacts across three phases and nothing merged them, so `gen_invariants` read `p2 invariants.json` alone and ignored the two best-evidenced sources: the properties a review lane recorded by hand as untested, and the ones a passing PoC already proved violable. Entries are ranked by how the property is *known*, not by which artefact carried it.
+
+| Field | Type | Notes |
+|---|---|---|
+| `invariants` | `list[ConsolidatedInvariant]` | Ranked `proven-violable` > `hand-recorded` > `source-derived` > `policy`; each carries its `sources` provenance and, when proven, the PoC `witness` |
+| `coverage` | `dict` | `total` / `machineCheckable` / `descriptiveOnly` / `provenViolable` / `regressionReady` |
+| `byEvidence` / `bySource` | `dict` | Tier and originating-artefact tallies |
+| `excluded` | `list[dict]` | Upstream artefacts deliberately not adopted, with the reason |
+| `notes` | `str` | Fires when the machine-checkable entries are a strict minority: a harness can then assert (almost) nothing, so a clean fuzz run is UNKNOWN, not clean |
+
+### `invariant-suite.json`: `InvariantSuite`
+What the consolidated invariants compiled into (#3313). Replaces `gen_invariants`, which emitted one unimplemented stub per derived property and encoded 0 of 2705 across ten engagements. A harness function is written only for an entry carrying a machine-checkable `expression`; when nothing is encodable, **no Solidity is written at all**, because a suite of unimplemented bodies reads as coverage while asserting nothing.
+
+| Field | Type | Notes |
+|---|---|---|
+| `status` | `str` | `generated` / `no-encodable-properties` / `unbound-target` |
+| `encoded` / `consolidatedTotal` | `int` | Properties asserted vs available |
+| `files` | `list[InvariantSuiteFile]` | Per engine: foundry + echidna (fuzz), halmos (formal), regression |
+| `regressionProperties` | `int` | Proven-violable entries, emitted as a fix-branch gate and expected to FAIL on the audited commit |
+| `skipped` | `list[dict]` | Every entry that earned no function, with the reason |
 
 ### `invariant-discharge.json`: `InvariantDischarge`
 Static discharge of the #1986-derived invariants with z3 (#2014): abstracts each opaque call term as a fresh non-negative real and proves/refutes the decidable fragment. No-ops (`status: skipped`) when z3 is absent.

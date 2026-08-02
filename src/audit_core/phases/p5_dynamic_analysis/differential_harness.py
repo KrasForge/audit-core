@@ -51,13 +51,19 @@ from audit_core.phases.p5_dynamic_analysis.harness_shim import (
     needs_shim,
     shim_source,
 )
-from audit_core.runner import log, run, which
+from audit_core.runner import (
+    audit_core_test_dir,
+    audit_core_test_rel,
+    log,
+    run,
+    which,
+)
 
 PHASE = "5B.5"
 
-_MOCK_DIR_REL = "test/audit-core/mocks"
-_SUITE_REL = "test/audit-core/Differential.t.sol"
-_HARNESS_GLOB = "test/audit-core/*"
+#: Retired: the harness path follows foundry.toml's `test` key now. (#3313)
+_MOCK_SUBDIR = "mocks"
+_SUITE_NAME = "Differential.t.sol"
 
 #: Marker the generated assertions carry, so a divergence is recoverable from
 #: ``forge test`` output without depending on Foundry's failure formatting.
@@ -736,13 +742,13 @@ def write_mocks(repo: Path, dimensions: list[str]) -> list[str]:
     paths.
     """
     repo = Path(repo)
-    out = repo / _MOCK_DIR_REL
+    out = audit_core_test_dir(repo) / _MOCK_SUBDIR
     out.mkdir(parents=True, exist_ok=True)
     written: list[str] = []
     for dim in [BASELINE, *dimensions]:
         mock = TOKEN_MOCKS[dim]
         (out / mock.filename).write_text(mock.source)
-        written.append(f"{_MOCK_DIR_REL}/{mock.filename}")
+        written.append(audit_core_test_rel(repo, _MOCK_SUBDIR, mock.filename))
     return written
 
 
@@ -807,13 +813,13 @@ def run_differential(
     if not which("forge"):
         result["skippedReason"] = "forge not found on PATH"
         return result
-    if not (repo / _SUITE_REL).is_file():
+    if not (audit_core_test_dir(repo) / _SUITE_NAME).is_file():
         result["skippedReason"] = "no differential suite generated"
         return result
 
     proc = run(
         ["forge", "test", "--match-contract", "DifferentialTest",
-         "--match-path", _HARNESS_GLOB],
+         "--match-path", audit_core_test_rel(repo, "*")],
         cwd=repo, timeout=timeout,
     )
     text = (proc.stdout or "") + "\n" + (proc.stderr or "")
@@ -845,7 +851,7 @@ def differential_from_repo(
 ) -> dict:
     """Pick a target the same way the invariant suite does, then diff it.
 
-    Selection is shared with ``gen_invariants`` on purpose: the two harnesses
+    Selection is shared with the invariant harness on purpose: the two harnesses
     should be talking about the same contract, and a second, subtly different
     target-picker is how two artifacts end up describing different things.
     """
@@ -948,17 +954,16 @@ def run_differential_harness(
         else:
             manifest.mocks = write_mocks(repo, dimensions)
             pragma = _pragma_for(source_text)
-            (repo / "test" / "audit-core").mkdir(parents=True, exist_ok=True)
+            harness_dir = audit_core_test_dir(repo)
+            harness_dir.mkdir(parents=True, exist_ok=True)
             if needs_shim(pragma):
-                (repo / "test" / "audit-core" / SHIM_FILENAME).write_text(
-                    shim_source(pragma),
-                )
-            (repo / _SUITE_REL).write_text(generate_suite(
+                (harness_dir / SHIM_FILENAME).write_text(shim_source(pragma))
+            (harness_dir / _SUITE_NAME).write_text(generate_suite(
                 target_contract=target_contract, import_path=import_path,
                 injection=injection, dimensions=driven,
                 source_text=source_text, ledger=ledger,
             ))
-            manifest.suite = _SUITE_REL
+            manifest.suite = audit_core_test_rel(repo, _SUITE_NAME)
             manifest.generated = True
             _log(
                 f"generated differential suite over {len(driven)} driven "

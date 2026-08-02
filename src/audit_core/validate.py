@@ -55,8 +55,18 @@ def _untemplated_artefacts(templates: Path) -> dict[str, set[str]]:
     except Exception:  # pragma: no cover - optional MCP dependency
         return {}
     out: dict[str, set[str]] = {}
-    for filename, value in _ARTIFACT_MAP.items():
-        phase = value[0] if isinstance(value, (tuple, list)) else value
+    for name, value in _ARTIFACT_MAP.items():
+        if isinstance(value, (tuple, list)):
+            phase = value[0]
+            # A third element is the REAL filename: the key is a `audit://`
+            # alias that disambiguates two artefacts sharing a name across
+            # phases (`p3-visualizations.json` -> `visualizations.json`).
+            # Keying off the alias looked for a template and an output file
+            # under a name nothing ever writes, so the artefact was reported
+            # untemplated while its real template sat beside it. (#3313)
+            filename = value[2] if len(value) > 2 else name
+        else:
+            phase, filename = value, name
         if not (templates / phase / filename).is_file():
             out.setdefault(phase, set()).add(filename)
     return out

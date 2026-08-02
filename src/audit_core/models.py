@@ -989,6 +989,13 @@ class Actor:
     name: str = ""
     trustLevel: str = ""
     powers: list[str] = field(default_factory=list)
+    #: power -> the modifier or role check that enforces it, e.g.
+    #: ``"setTokenURI (contracts/X.sol)" -> "onlyRole(DEFAULT_ADMIN_ROLE)"``.
+    #: The extractor knows this (it is how the power was attributed to the
+    #: actor) and used to discard it, which left p2 emitting the prose "Only
+    #: default-admin can setTokenURI" with no handle on *how* that is enforced
+    #: — so the property could never be checked mechanically. (#3313)
+    enforcedBy: dict = field(default_factory=dict)
     instant: bool = False
     timelocked: bool = False
     timelockDelay: str = ""
@@ -2273,6 +2280,109 @@ class Invariants(_Artefact):
     authorization: list[InvariantEntry] = field(default_factory=list)
     lifecycle: list[InvariantEntry] = field(default_factory=list)
     economic: list[InvariantEntry] = field(default_factory=list)
+    #: Set when the per-actor power cap truncated the authorization set. An
+    #: uncapped-looking list that silently dropped 41 of 68 powers reads as the
+    #: complete set; mythril's target cap already records its own limit this
+    #: way. (#3313)
+    coverageLimitation: str = ""
+
+
+# ── invariants-consolidated.json ────────────────────────────────────────────
+# The pipeline states the protocol's invariants in four artefacts across three
+# phases and nothing merged them, so p5 read one of the four and threw away the
+# two best-evidenced. This is the single merge point. (#3312)
+
+
+@dataclass
+class ConsolidatedInvariant:
+    """One invariant, merged across every artefact that stated it."""
+
+    id: str = ""
+    description: str = ""
+    category: str = ""
+    #: A boolean expression over the deployed ``target``. Empty until somebody
+    #: authors one; that emptiness is the reason p5 asserts nothing, so it is
+    #: reported rather than inferred (see ``coverage.machineCheckable``).
+    expression: str = ""
+    expressionLang: str = "solidity"
+    #: How the property is known: ``proven-violable`` | ``hand-recorded`` |
+    #: ``source-derived`` | ``policy``. Ranked, and a merge keeps the best.
+    evidence: str = ""
+    #: Every artefact that stated this property: ``{artifact, id, evidence}``.
+    sources: list[dict] = field(default_factory=list)
+    #: Structured operands the upstream artefact carried, e.g. p2's
+    #: ``["factory", "unPauseMarket (contracts/RCTreasury.sol)"]`` for an
+    #: authorisation property. Dropping these forced downstream to regex the
+    #: prose instead, which misfires ("the intended holders" read as a role).
+    related: list[str] = field(default_factory=list)
+    #: Ghost-accessor implementations a finding-derived expression needs on the
+    #: handler. Carried so the suite can emit them rather than reference
+    #: accessors nothing defines.
+    handlerAccessors: list[str] = field(default_factory=list)
+    sourceCount: int = 0
+    locus: str = ""
+    #: The PoC that demonstrates the violation, for ``proven-violable`` entries.
+    #: A ready-made regression test — the fix must make this one pass.
+    witness: str = ""
+    machineCheckable: bool = False
+
+
+@dataclass
+class ConsolidatedInvariants(_Artefact):
+    invariants: list[ConsolidatedInvariant] = field(default_factory=list)
+    totalCandidates: int = 0
+    deduped: int = 0
+    byEvidence: dict = field(default_factory=dict)
+    bySource: dict = field(default_factory=dict)
+    coverage: dict = field(default_factory=dict)
+    #: Upstream artefacts deliberately not adopted, with the reason. Padding the
+    #: count with environmental assumptions would repeat the failure this
+    #: artefact exists to expose.
+    excluded: list[dict] = field(default_factory=list)
+    notes: str = ""
+
+
+# ── invariant-suite.json ────────────────────────────────────────────────────
+# What the consolidated invariants compiled into. Replaces gen_invariants,
+# which emitted one unimplemented stub per property and encoded 0 of 2705
+# across ten engagements. (#3313)
+
+
+@dataclass
+class InvariantSuiteFile:
+    path: str = ""
+    engine: str = ""          # foundry | echidna | halmos | regression
+    properties: int = 0
+
+
+@dataclass
+class InvariantSuite(_Artefact):
+    #: ``generated`` or ``no-encodable-properties``. The second writes no
+    #: Solidity at all: a harness of unimplemented bodies reads as coverage
+    #: while asserting nothing, which is the failure this replaces.
+    status: str = ""
+    consolidatedTotal: int = 0
+    encoded: int = 0
+    #: Every entry that earned no harness function, with the reason.
+    skipped: list[dict] = field(default_factory=list)
+    files: list[InvariantSuiteFile] = field(default_factory=list)
+    properties: list[dict] = field(default_factory=list)
+    #: Properties a PoC already proved false — emitted as a fix-branch gate,
+    #: and expected to FAIL on the audited commit.
+    regressionProperties: int = 0
+    #: Properties that were encoded AND whose harness compiled. This is the
+    #: number to quote: `encoded` alone is a claim, and `machineCheckable`
+    #: upstream is only "a template produced a string" — #3301 recorded
+    #: `encodableInvariants: 1` when the true figure was 0.
+    verifiedProperties: int = 0
+    targetType: str = ""
+    testDir: str = ""
+    #: True when `forge build` was run against the emitted harness and passed.
+    #: The generator compiles what it wrote because the files land in the
+    #: target's own test tree, where a build error breaks every other test.
+    buildVerified: bool = False
+    buildError: str = ""
+    notes: str = ""
 
 
 # ── expected-policies.json ──────────────────────────────────────────────────
@@ -2916,8 +3026,8 @@ class DynamicAnalysisResults(_Artefact):
 # (logic/rules/invariant_derivation.dl) over facts extracted from the source and
 # the p1 artefacts. Each derived candidate carries the preconditions that fired
 # (why-provenance, #1989), a taxonomy family, and a severity weight; the ranked
-# list feeds gen_invariants so the machine-checkable ones become runnable
-# assertions instead of a review-me stub.
+# list feeds consolidate_invariants, and from there invariant_suite, so the
+# machine-checkable ones become runnable assertions instead of a review-me stub.
 
 
 @dataclass
@@ -3825,6 +3935,13 @@ class AuthorFieldApplyResult(_Artefact):
     skipped: list = field(default_factory=list)
     appliedCount: int = 0
     notes: str = ""
+    #: The proposals this apply step consumed, keyed by finding id. The
+    #: orchestrator wrote these into the artefact for provenance ("proposed !=
+    #: confirmed stays auditable") and both entrypoint shells then rewrote the
+    #: same path from `result.to_dict()` without them, so the artefact's shape
+    #: depended on which entrypoint ran. Carrying the field on the model makes
+    #: one shape true everywhere. (#3313)
+    proposals: dict = field(default_factory=dict)
 
 
 # ── Phase 7C — Severity-decision proposals (MCP prepare/apply, posture B) ──
@@ -3856,6 +3973,13 @@ class SeverityDecisionApplyResult(_Artefact):
     skipped: list = field(default_factory=list)
     appliedCount: int = 0
     notes: str = ""
+    #: The proposals this apply step consumed, keyed by finding id. The
+    #: orchestrator wrote these into the artefact for provenance ("proposed !=
+    #: confirmed stays auditable") and both entrypoint shells then rewrote the
+    #: same path from `result.to_dict()` without them, so the artefact's shape
+    #: depended on which entrypoint ran. Carrying the field on the model makes
+    #: one shape true everywhere. (#3313)
+    proposals: dict = field(default_factory=dict)
 
 
 # ── Phase 8C — Report-writeup proposals (MCP prepare/apply, posture B) ─────
@@ -3888,6 +4012,13 @@ class ReportWriteupApplyResult(_Artefact):
     skipped: list = field(default_factory=list)
     appliedCount: int = 0
     notes: str = ""
+    #: The proposals this apply step consumed, keyed by finding id. The
+    #: orchestrator wrote these into the artefact for provenance ("proposed !=
+    #: confirmed stays auditable") and both entrypoint shells then rewrote the
+    #: same path from `result.to_dict()` without them, so the artefact's shape
+    #: depended on which entrypoint ran. Carrying the field on the model makes
+    #: one shape true everywhere. (#3313)
+    proposals: dict = field(default_factory=dict)
 
 
 # ── Phase 9 — Root-cause fix-verdict proposals (MCP prepare/apply, posture B) ─

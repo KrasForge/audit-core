@@ -364,7 +364,7 @@ wired servers read:
 ## See also
 
 - [getting-started.md](getting-started.md), install and run the three ways
-- [detectors.md](detectors.md), the 67 source-level `*_scan` passes (60 in `scan_all`, 7 opt-in)
+- [detectors.md](detectors.md), the 69 source-level `*_scan` passes (60 in `scan_all`, 7 opt-in)
 - [tool-surface.md](tool-surface.md), the CLI + MCP surfaces and phase gating
 - [ecosystem-packs.md](ecosystem-packs.md), non-EVM packs and their `<pack>-doctor`
 - [phases.md](phases.md), per-phase tool playbooks

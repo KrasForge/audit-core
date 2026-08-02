@@ -19,6 +19,21 @@ def _completed(stdout="", stderr="", rc=0):
 # ============================================================================
 
 SSA = "audit_core.phases.p3_automated_triage.standard_static_analyzers"
+_RUNNER_MOD = "audit_core.runner"
+
+
+def _slither_writing(report: str, *, rc: int = 0):
+    """A ``run`` stand-in writing slither's report to its ``--json`` target.
+
+    The report is no longer read from stdout: ``--json -`` made slither fold its
+    diagnostics into the JSON payload, so a crash before that payload existed
+    left both streams empty and nothing to debug. (#3311)
+    """
+    def _run(cmd, cwd=None, timeout=600, **kwargs):
+        if "--json" in cmd:
+            Path(cmd[cmd.index("--json") + 1]).write_text(report)
+        return _completed(rc=rc)
+    return _run
 
 from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
     SLITHERIN_DETECTORS,
@@ -204,7 +219,7 @@ class TestSlitherin:
                  "confidence": "Medium", "description": "d", "elements": []}
             ]}
         })
-        with patch(f"{SSA}.run", return_value=_completed(stdout=slither_out)), \
+        with patch(f"{_RUNNER_MOD}.run", _slither_writing(slither_out)), \
              patch(f"{SSA}._slitherin_available", return_value=True):
             result = run_slitherin(tmp_path, [], output_dir=tmp_path)
         assert result.tool == "slitherin"
@@ -341,6 +356,7 @@ class TestParseSarif:
 
 
 class TestRunCodeql:
+    @patch(f"{CPM}._codeql_languages", lambda: frozenset({"solidity"}))
     def test_success(self, tmp_path: Path):
         sarif_path = tmp_path / "codeql-results.sarif"
         sarif_path.write_text(SARIF_SAMPLE)
@@ -359,12 +375,14 @@ class TestRunCodeql:
         assert len(result.findings) == 2
         assert call_count[0] == 2  # create + analyze
 
+    @patch(f"{CPM}._codeql_languages", lambda: frozenset({"solidity"}))
     def test_create_fails(self, tmp_path: Path):
         with patch(f"{CPM}.which", return_value=True), \
              patch(f"{CPM}.run", return_value=_completed(rc=1)):
             result = run_codeql(tmp_path, output_dir=tmp_path)
         assert result.findings == []
 
+    @patch(f"{CPM}._codeql_languages", lambda: frozenset({"solidity"}))
     def test_analyze_fails_not_recorded_clean(self, tmp_path: Path):
         # #1028: a failed analyze (e.g. no queries) must not record a clean run.
         sarif_path = tmp_path / "codeql-results.sarif"
@@ -378,6 +396,7 @@ class TestRunCodeql:
             result = run_codeql(tmp_path, output_dir=tmp_path)
         assert result.findings == []
 
+    @patch(f"{CPM}._codeql_languages", lambda: frozenset({"solidity"}))
     def test_analyze_passes_query_pack(self, tmp_path: Path):
         # #1028: the analyze invocation must pass a query pack, else CodeQL runs
         # no queries and always returns 0 findings.
@@ -630,12 +649,13 @@ class TestRunSlitherPrinters:
 
         call_count = [0]
 
-        def fake_run(cmd, **kwargs):
+        def fake_run(cmd, cwd=None, timeout=600, **kwargs):
             nonlocal call_count
             call_count[0] += 1
-            if "vars-and-auth" in cmd:
-                return _completed(stdout=va_output)
-            return _completed(stdout=hs_output)
+            payload = va_output if "vars-and-auth" in cmd else hs_output
+            if "--json" in cmd:
+                Path(cmd[cmd.index("--json") + 1]).write_text(payload)
+            return _completed()
 
         with patch(f"{_RUNNER}.which", return_value=True), \
              patch(f"{_RUNNER}.run", side_effect=fake_run):

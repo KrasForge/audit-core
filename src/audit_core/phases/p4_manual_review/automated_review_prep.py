@@ -38,6 +38,7 @@ from audit_core.review_routing import lane_routing_block
 from audit_core.runner import (
     log,
     run,
+    run_slither_json,
     save_raw,
     slither_compile_flags,
     tool_skip_reason,
@@ -902,16 +903,21 @@ def _auth_rs(repo: Path) -> list[AuthEntry]:
 
 def _auth_slither(repo: Path, dirs: list[Path]) -> list[AuthEntry]:
     """Use ``slither . --print vars-and-auth`` for precise extraction."""
-    result = run(
-        ["slither", ".", "--print", "vars-and-auth", "--json", "-",
+    # The report goes to a file rather than to stdout: ``--json -`` makes
+    # slither route its diagnostics into the JSON payload, so a run that dies
+    # before emitting it leaves nothing on either stream. (#3311)
+    result, raw_json = run_slither_json(
+        ["slither", ".", "--print", "vars-and-auth",
          *slither_compile_flags(repo)],
-        cwd=repo,
+        repo,
+        output_dir=None,
+        raw_name="slither-vars-and-auth",
         timeout=120,
     )
-    if result.returncode != 0 or not result.stdout:
+    if result.returncode != 0 or not raw_json:
         return []
     try:
-        data = json.loads(result.stdout)
+        data = json.loads(raw_json)
     except json.JSONDecodeError:
         return []
 

@@ -4,18 +4,19 @@
 
 Call `set_phase("p5")` first. **Run every tool below whose precondition the target meets** — route by what p1 fingerprinting and the p2 threat model found (protocol category, ERCs, upgrade model, cross-chain/bridge surface, oracle/AMM usage). A tool is left unrun only when it is genuinely **N/A** for the target (record why) or its external binary is **absent** (it no-ops with a `skippedReason`). Close the phase by reconciling **run / N/A / skipped**. Lead: `dynamic-analyst` · command: `/dynamic`.
 
-## MCP tools (18)
+## MCP tools (19)
 
 - [ ] `certora_prep` — Phase 5B — Scaffold a Certora CVL spec + conf and run the prover.
+- [ ] `consolidate_invariants` — Phase 5 — Merge every invariant the earlier phases stated into one ranked set.
 - [ ] `derive_invariants` — Phase 5 — Derive ranked candidate invariants + harness skeletons from the taxonomy.
 - [ ] `differential_harness` — Phase 5B.5 — Weird-token DIFFERENTIAL harness (the comparison oracle).
 - [ ] `fork_test` — Phase 5.2 — Fork testing.
 - [ ] `formal_verify` — Phase 5B — Run the available EVM formal tools and merge one verdict.
 - [ ] `gas_dos_test` — Phase 5.11 — Dynamic gas & DoS testing.
-- [ ] `gen_invariants` — Phase 5B — Generate a runnable Foundry invariant suite for the protocol.
 - [ ] `halmos_check` — Phase 5B — Generate and run Halmos symbolic property tests for the protocol.
 - [ ] `incentive_sim` — Phase 5D — incentive / agent-strategy simulation (bug class 22).
 - [ ] `invariant_discharge` — Phase 5 — Statically discharge the #1986-derived invariants with z3.
+- [ ] `invariant_suite` — Phase 5B — Compile the consolidated invariants into fuzz + formal harnesses.
 - [ ] `metamorphic` — Phase 5B.6 — Metamorphic relations (split-equivalence).
 - [ ] `mutation_test` — Phase 5.10 — Mutation testing: measure test-suite adequacy.
 - [ ] `scribble_arm` — Phase 5B — Derive Scribble annotations and run scribble --arm.

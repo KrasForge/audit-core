@@ -1,7 +1,7 @@
 # audit-core documentation
 
 `audit-core` is an 11-phase smart-contract security pipeline. It wraps 30+ external
-tools and exposes them through a CLI (220 core subcommands), an MCP server (219 tools),
+tools and exposes them through a CLI (231 core subcommands), an MCP server (219 tools),
 and a Claude Code integration. The framework is the tooling and data layer. An LLM agent
 is the reasoning layer that sequences the tools and interprets the artifacts, and the
 framework itself makes no LLM API calls.
@@ -17,11 +17,11 @@ framework itself makes no LLM API calls.
 | Doc | What it covers |
 |---|---|
 | [The 11 phases](phases.md) | Every phase (p0–p10): purpose, inputs/outputs, key tools, the artifacts it consumes/writes, and its subagent team, with a **deep-dive page per phase** under [`phases/`](phases/p0-scoping.md) |
-| [Tool surface](tool-surface.md) | The CLI (220 core subcommands) and MCP (219 tools) surfaces; phase gating, terse returns, and the source skeleton |
+| [Tool surface](tool-surface.md) | The CLI (231 core subcommands) and MCP (219 tools) surfaces; phase gating, terse returns, and the source skeleton |
 | [CLI reference](cli-reference.md) | Every `audit-core` subcommand (core + pack), grouped by phase, with args and examples |
 | [MCP reference](mcp-reference.md) | Every `mcp__audit-core__*` tool, grouped by its phase gate, with the gating/terse knobs |
 | [Artifacts](artifacts.md) | The typed JSON artifacts each phase writes under `audit-output/pN_*/`, field by field |
-| [Detectors](detectors.md) | The 67 source-level `*_scan` passes, grouped by bug family, with their emitted shapes and severities |
+| [Detectors](detectors.md) | The 69 source-level `*_scan` passes, grouped by bug family, with their emitted shapes and severities |
 | [Bug taxonomy](bug-taxonomy.md) | The bug *classes* audit-core covers, grouped into 21 families (anchored on DASP-10), each mapped to how it is caught across the pipeline: detector, review lane, dynamic/formal, economic |
 | [External tools](external-tools.md) | The 30+ optional binaries the pipeline orchestrates, by phase, and the graceful-degradation contract |
 | [Severity model](severity-model.md) | The impact × likelihood calibration ladder, confidence model, and platform rubrics |

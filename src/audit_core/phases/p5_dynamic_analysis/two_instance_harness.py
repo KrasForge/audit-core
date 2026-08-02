@@ -12,7 +12,7 @@ This generates that scaffold to disk — a Foundry ``.t.sol`` under
 asserting the cross-instance invariants (#1977) — with the protocol-specific
 wiring left as clearly-marked ``TODO`` hooks (the target's deploy + message
 codec cannot be inferred deterministically). Following the same on-disk pattern
-as ``gen_invariants``, it returns a manifest recording what was written and what
+as ``invariant_suite``, it returns a manifest recording what was written and what
 still needs wiring, so "scaffolded" is never mistaken for "verified". (#1977)
 """
 

@@ -487,10 +487,15 @@ def test_auth_slither_gates_view_getters(tmp_path: Path) -> None:
         ]}}]},
     })
 
-    def fake_run(cmd, cwd, timeout=0, env=None):
-        return CompletedProcess(cmd, returncode=0, stdout=slither_json, stderr="")
+    # slither's report goes to the file named by --json, not to stdout: under
+    # `--json -` it folded its own diagnostics into the payload, so a crash
+    # before the payload existed left both streams empty. (#3311)
+    def fake_run(cmd, cwd=None, timeout=0, env=None, **kwargs):
+        if "--json" in cmd:
+            Path(cmd[cmd.index("--json") + 1]).write_text(slither_json)
+        return CompletedProcess(cmd, returncode=0, stdout="", stderr="")
 
-    with patch(f"{_MOD}.run", side_effect=fake_run):
+    with patch("audit_core.runner.run", side_effect=fake_run):
         entries = _auth_slither(tmp_path, [tmp_path])
     by_func = {e.function: e for e in entries}
     assert "getBalance" not in by_func            # view getter not flooded

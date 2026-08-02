@@ -1,0 +1,11 @@
+{
+  "tools": [],
+  "provenProperties": [],
+  "violations": [],
+  "available": false,
+  "counts": {
+    "proven": 0,
+    "violations": 0,
+    "toolsRun": 0
+  }
+}

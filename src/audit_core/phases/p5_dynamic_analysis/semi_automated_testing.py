@@ -679,8 +679,9 @@ def _harness_coverage(harness_paths: list[str], triaged: list) -> dict:
             f"emits `revert(\"... not implemented\")` for every invariant and has "
             f"no assertion branch, so this suite cannot decide any property. An "
             f"absence of violations from it is UNVERIFIED, not clean. Complete "
-            f"the assertions by hand, or use gen_invariants (5B) whose template "
-            f"encodes the recognised protocol families."
+            f"the assertions by hand, or run consolidate_invariants then "
+            f"invariant_suite (5B), which emits a harness function only for a "
+            f"property that actually asserts something."
         ),
         "status": "scaffold-only",
     }
