@@ -4520,6 +4520,7 @@ def _cmd_halmos_check(args: argparse.Namespace) -> None:
         repo,
         invariants_data=invariants_data or None,
         target_name=args.target,
+        respect_primary=not getattr(args, "force", False),
         # Persist the raw halmos output under `raw/`; the skippedReason tells the
         # auditor to inspect it, which was impossible while nothing was saved.
         # (#2340)
@@ -9194,6 +9195,13 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_hc.add_argument("--invariants", type=Path, default=None)
     p_hc.add_argument("--target", type=str, default=None, help="Target contract name")
     p_hc.add_argument("--skip-tools", action="store_true", help="Do not invoke halmos")
+    p_hc.add_argument(
+        "--force", action="store_true",
+        help="Run halmos even when Certora already delivered a verdict. Halmos "
+             "is the FALLBACK prover: it duplicates much of Certora's coverage "
+             "at a much higher wall-clock cost, so it is held back and runs "
+             "automatically when Certora degrades",
+    )
     p_hc.add_argument(
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",

@@ -565,6 +565,7 @@ def run_halmos(
     output_dir: Path | None = None,
     skip_tools: bool = False,
     timeout: int = 1800,
+    respect_primary: bool = True,
 ) -> dict:
     """Generate the symbolic harness and run ``halmos`` over it.
 
@@ -574,10 +575,39 @@ def run_halmos(
     ``violations`` and proved functions into ``provenProperties``. The harness is
     always written; the run degrades gracefully (``available: false``) when the
     binary is absent or *skip_tools* is set.
+
+    Halmos is the *fallback* prover: it duplicates much of Certora's coverage at
+    a far higher wall-clock cost, so ``run_formal_verify`` holds it back until
+    Certora fails to deliver a verdict. With *respect_primary* set (the default)
+    this tool applies that same policy when it is invoked directly — which it
+    routinely is, because it is a standalone MCP/CLI tool AND an expected p5
+    tool in the phase ledger, so the completeness contract asks an agent to run
+    it. The skip is recorded, which accounts for the tool and lets the phase
+    close on a decision rather than on a wasted campaign. Pass
+    ``respect_primary=False`` to run it regardless. (#3348)
     """
     from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
 
     repo = Path(repo)
+    if respect_primary and not skip_tools:
+        from audit_core.phases.p5_dynamic_analysis.formal_verify import (
+            PRIMARY,
+            primary_verdict_reason,
+        )
+        # "" means the primary DID deliver, so the fallback is not needed.
+        if not primary_verdict_reason(output_dir):
+            return {
+                "tool": "halmos", "available": False, "ran": False, "ok": False,
+                "skippedReason": (
+                    f"{PRIMARY} already delivered a usable verdict, and halmos is "
+                    f"the fallback: it duplicates much of that coverage at a much "
+                    f"higher wall-clock cost. It runs automatically when "
+                    f"{PRIMARY} degrades. Pass respect_primary=False to run it "
+                    f"anyway"
+                ),
+                "contract": "", "generatedFiles": [],
+                "violations": [], "provenProperties": [], "testRuns": [],
+            }
     result: dict = {
         "tool": "halmos", "available": False, "ran": False, "ok": False,
         "skippedReason": "", "contract": "", "generatedFiles": [],

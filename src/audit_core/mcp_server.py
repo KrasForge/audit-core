@@ -4018,6 +4018,7 @@ async def halmos_check(
     output_dir: str | None = None,
     target: str | None = None,
     skip_tools: bool = False,
+    force: bool = False,
     ctx: Context | None = None,
 ) -> dict:
     """Phase 5B — Generate and run Halmos symbolic property tests for the protocol.
@@ -4026,6 +4027,13 @@ async def halmos_check(
     symbolic input) under test/audit-core/, runs halmos, and folds any
     counterexamples into violations and proved functions into provenProperties in
     test-results.json. Degrades gracefully when halmos is absent.
+
+    Halmos is the FALLBACK prover. It duplicates much of Certora's coverage at a
+    much higher wall-clock cost, so it is held back until Certora fails to
+    deliver a verdict, and `formal_verify` escalates to it automatically when
+    that happens. Calling this directly while Certora has already delivered
+    returns a recorded skip rather than burning the campaign; pass force=True to
+    override. (#3348)
     """
     from audit_core.phases.p5_dynamic_analysis.halmos_harness import (
         fold_into_test_results,
@@ -4040,6 +4048,7 @@ async def halmos_check(
         # Raw halmos output under `raw/`, so "inspect the halmos output" is
         # actionable. (#2340)
         output_dir=p5, skip_tools=skip_tools,
+        respect_primary=not force,
     )
     existing_tr = _upstream(o, "p5_dynamic_analysis", "test-results.json")
     tr = fold_into_test_results(existing_tr or None, result)
