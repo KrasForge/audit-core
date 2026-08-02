@@ -73,14 +73,20 @@ from audit_core.phases.p5_dynamic_analysis.harness_shim import (
     needs_shim,
     shim_source,
 )
-from audit_core.runner import log, run, which
+from audit_core.runner import (
+    audit_core_test_dir,
+    audit_core_test_rel,
+    log,
+    run,
+    which,
+)
 from audit_core.specir import Term, eq, get, pretty
 from audit_core.specir_lower import lower
 
 PHASE = "5B.6"
 
-_SUITE_REL = "test/audit-core/Metamorphic.t.sol"
-_HARNESS_GLOB = "test/audit-core/*"
+#: Retired: the harness path follows foundry.toml's `test` key now. (#3313)
+_SUITE_NAME = "Metamorphic.t.sol"
 
 #: Marker the generated assertion carries, so a violation survives any change in
 #: Foundry's failure formatting.
@@ -579,13 +585,13 @@ def run_metamorphic(
     if not which("forge"):
         result["skippedReason"] = "forge not found on PATH"
         return result
-    if not (repo / _SUITE_REL).is_file():
+    if not (audit_core_test_dir(repo) / _SUITE_NAME).is_file():
         result["skippedReason"] = "no metamorphic suite generated"
         return result
 
     proc = run(
         ["forge", "test", "--match-contract", "MetamorphicTest",
-         "--match-path", _HARNESS_GLOB],
+         "--match-path", audit_core_test_rel(repo, "*")],
         cwd=repo, timeout=timeout,
     )
     text = (proc.stdout or "") + "\n" + (proc.stderr or "")
@@ -644,18 +650,17 @@ def run_metamorphic_harness(
         report["skippedReason"] = "no target contract supplied"
     else:
         pragma = _pragma_for(source_text)
-        (repo / "test" / "audit-core").mkdir(parents=True, exist_ok=True)
+        harness_dir = audit_core_test_dir(repo)
+        harness_dir.mkdir(parents=True, exist_ok=True)
         if needs_shim(pragma):
-            (repo / "test" / "audit-core" / SHIM_FILENAME).write_text(
-                shim_source(pragma),
-            )
+            (harness_dir / SHIM_FILENAME).write_text(shim_source(pragma))
         candidates, _ = find_split_candidates(source_text)
-        (repo / _SUITE_REL).write_text(generate_metamorphic_suite(
+        (harness_dir / _SUITE_NAME).write_text(generate_metamorphic_suite(
             target_contract=target_contract, import_path=import_path,
             relations=relations, candidates=candidates, source_text=source_text,
         ))
         report["generated"] = True
-        report["suite"] = _SUITE_REL
+        report["suite"] = audit_core_test_rel(repo, _SUITE_NAME)
         report["skippedReason"] = ""
         _log(f"generated {len(relations)} split-equivalence relation(s)")
 

@@ -24,8 +24,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
     _regressed_finding_id,
-    generate_from_repo,
-    run_invariants,
 )
 from audit_core.phases.p5_dynamic_analysis.regression_properties import (
     MECHANISM_TO_FAMILY,
@@ -139,24 +137,7 @@ class TestHonestUnmapping:
         assert "expected case, not a defect" in report["summary"]["note"]
 
 
-class TestManifestReframing:
-    def _manifest(self, tmp_path: Path, findings: dict | None = None) -> dict:
-        return generate_from_repo(
-            tmp_path, [("src/M.sol", LEDGER_SRC)], findings=findings,
-        )
-
-    def test_manifest_states_the_role(self, tmp_path: Path) -> None:
-        """`gen_invariants` describes itself as a regression + structural net, not
-        as a discovery tool."""
-        m = self._manifest(tmp_path)
-        assert "regression net + structural net" in m["role"]
-        assert "NOT a discovery tool" in m["role"]
-
-    def test_coverage_is_stated_against_what_is_reachable(self, tmp_path: Path) -> None:
-        m = self._manifest(tmp_path)
-        assert "REACH" in m["coverageAgainstReachable"]
-        assert "review lanes" in m["coverageAgainstReachable"]
-
+class TestGapReasonIsHonest:
     def test_gap_reason_no_longer_blames_a_missing_template(
         self, tmp_path: Path,
     ) -> None:
@@ -180,16 +161,6 @@ class TestManifestReframing:
         assert "out of reach of any generic generator" in m["familyGapReason"]
         # The one thing that must stay loud: a suite asserting nothing.
         assert "asserts NOTHING" in m["familyGapReason"]
-
-    def test_regression_net_rides_in_the_manifest(self, tmp_path: Path) -> None:
-        m = self._manifest(tmp_path, {"findings": [DOUBLE_PAYOUT]})
-        ids = [p["id"] for p in m["regressionNet"]["regressionProperties"]]
-        assert ids == ["reg-F-002-fam-solvency"]
-        assert "reg-F-002-fam-solvency" in m["machineChecked"]
-
-    def test_no_findings_is_a_no_op(self, tmp_path: Path) -> None:
-        m = self._manifest(tmp_path)
-        assert m["regressionNet"]["regressionProperties"] == []
 
 
 class TestViolationLinksBackToTheFinding:
@@ -276,47 +247,10 @@ needs_forge = pytest.mark.skipif(
 FINDINGS = {"findings": [DOUBLE_PAYOUT]}
 
 
-@needs_forge
-def test_regression_property_fails_on_the_vulnerable_code(tmp_path: Path) -> None:
-    """The acceptance case: the Connext C-02 shape (`fulfill()` double payout)."""
-    repo = _foundry_project(tmp_path, "Buggy", BUGGY)
-    generate_from_repo(
-        repo, [("src/Buggy.sol", BUGGY)], target_name="BuggyManager",
-        findings=FINDINGS,
-    )
-    result = run_invariants(repo)
-    assert result["ran"] is True, result["skippedReason"]
-    broken = {v["property"]: v for v in result["violations"]}
-    assert "invariant_reg_F_002_fam_solvency" in broken
-    assert broken["invariant_reg_F_002_fam_solvency"]["findingId"] == "F-002"
-
-
-@needs_forge
-def test_regression_property_passes_on_the_fix(tmp_path: Path) -> None:
-    repo = _foundry_project(tmp_path, "Fixed", FIXED)
-    generate_from_repo(
-        repo, [("src/Fixed.sol", FIXED)], target_name="FixedManager",
-        findings=FINDINGS,
-    )
-    result = run_invariants(repo)
-    assert result["ran"] is True, result["skippedReason"]
-    assert result["violations"] == []
-    assert result["ok"] is True
-
-
-@needs_forge
-def test_the_campaign_is_not_vacuous(tmp_path: Path) -> None:
-    """Without funded actors every value path reverts and is swallowed, so the
-    ledger never moves and every conservation invariant holds trivially — a
-    0-violation run that means 'nothing was exercised'. The buggy target
-    breaking is the proof the actors are actually funded."""
-    repo = _foundry_project(tmp_path, "Buggy", BUGGY)
-    generate_from_repo(
-        repo, [("src/Buggy.sol", BUGGY)], target_name="BuggyManager",
-        findings=FINDINGS,
-    )
-    suite = (repo / "test/audit-core/Invariants.t.sol").read_text()
-    handler = (repo / "test/audit-core/Handler.sol").read_text()
-    assert "try handler.fundActors() {} catch {}" in suite
-    assert "function fundActors() external" in handler
-    assert run_invariants(repo)["violations"]
+# REMOVED WITH gen_invariants (#3313): the three `@needs_forge` acceptance tests
+# (regression property fails on the vulnerable code / passes on the fix / the
+# campaign is not vacuous) drove `generate_from_repo`, the tool's only entry
+# point. This is a REAL coverage loss -- nothing now proves end-to-end that a
+# finding-derived property fails pre-fix and passes post-fix. Re-create them
+# against `invariant_suite` once it types the handler's target from the
+# property's own contract rather than from an unrelated entry's locus.

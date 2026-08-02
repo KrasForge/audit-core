@@ -3605,67 +3605,34 @@ async def test_workspace(
 
 
 @mcp.tool()
-async def gen_invariants(
+async def invariant_suite(
     repo: str,
     output_dir: str | None = None,
-    target: str | None = None,
-    run_forge: bool = False,
-    skip_tools: bool = False,
+    target_type: str = "",
+    pragma: str = "^0.8.0",
     ctx: Context | None = None,
 ) -> dict:
-    """Phase 5B — Generate a runnable Foundry invariant suite for the protocol.
+    """Phase 5B — Compile the consolidated invariants into fuzz + formal harnesses.
 
-    Writes Handler.sol and Invariants.t.sol under test/audit-core/ and records
-    them in test-workspace.json. With run_forge, runs the suite and folds any
-    violations into test-results.json.
+    Replaces gen_invariants, which emitted one unimplemented stub per derived
+    property and encoded 0 of 2705 across ten engagements. Reads
+    invariants-consolidated.json and writes a harness function ONLY for entries
+    carrying a machine-checkable expression, across foundry + echidna (fuzzing)
+    and halmos (formal). Properties a PoC already proved violable are emitted
+    separately as a fix-branch regression gate. When nothing is encodable it
+    writes no Solidity at all and says so, because a suite of unimplemented
+    bodies reads as coverage while asserting nothing. (#3313)
     """
-    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
-    from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
-        fold_into_test_results,
-        fold_into_test_workspace,
-        generate_from_repo,
-        run_invariants,
+    from audit_core.phases.p5_dynamic_analysis.invariant_suite import (
+        run_invariant_suite,
     )
 
     r, o = _resolve(repo, output_dir)
     p5 = o / "p5_dynamic_analysis"
-    inv = _upstream(o, "p2_threat_modeling", "invariants.json")
-    derivation = _upstream(o, "p5_dynamic_analysis", "invariant-derivation.json")
-    # A regression property per confirmed p4 finding rides in the same suite:
-    # the durable role of generic invariant generation is a regression net, not
-    # discovery. (#3304)
-    findings = _upstream(o, "p4_manual_review", "findings.json")
-    manifest = generate_from_repo(
-        r, gather_sources(r), inv, target, derivation=derivation or None,
-        findings=findings or None)
-
-    # Compile the p2 scenarios into SEED SEQUENCES for the campaign. The
-    # fuzzer otherwise explores blind — no notion of the attack shapes p2
-    # just enumerated — and the Critical on the reference run sits at the
-    # end of a three-call sequence a scenario describes exactly. (#3320)
-    from audit_core.phases.p5_dynamic_analysis.scenario_seeds import (
-        run_scenario_seeds,
-    )
-
-    run_scenario_seeds(
-        r,
-        harnesses=_upstream(o, "p2_threat_modeling", "scenario-harnesses.json"),
-        driven_functions=list(manifest.get("functions") or []),
-        target_contract=str(manifest.get("contract") or ""),
-        import_path=str(manifest.get("importPath") or ""),
-        output_dir=p5,
-    )
-    tw_path = p5 / "test-workspace.json"
-    existing_tw = _upstream(o, "p5_dynamic_analysis", "test-workspace.json")
-    tw = fold_into_test_workspace(existing_tw or None, manifest)
-    await _write_and_return(tw_path, tw, ctx)
-
-    if run_forge:
-        result = run_invariants(r, skip_tools=skip_tools)
-        existing_tr = _upstream(o, "p5_dynamic_analysis", "test-results.json")
-        tr = fold_into_test_results(existing_tr or None, result)
-        return await _write_and_return(p5 / "test-results.json", tr, ctx)
-    return manifest
+    consolidated = _upstream(o, "p5_dynamic_analysis", "invariants-consolidated.json")
+    result = run_invariant_suite(
+        r, consolidated, target_type=target_type, pragma=pragma, output_dir=p5)
+    return await _write_and_return(p5 / "invariant-suite.json", result.to_dict(), ctx)
 
 
 @mcp.tool()
@@ -3826,8 +3793,8 @@ async def derive_invariants(
     invariant-derivation.json — each candidate carrying its taxonomy family, a
     severity weight, the preconditions that fired (why-provenance), and a compiling
     Solidity expression where the invariant_library binds one. The machine-checkable
-    candidates feed gen_invariants so they become runnable assertions instead of
-    review-me stubs. (#1986)
+    candidates feed consolidate_invariants, and from there invariant_suite, so a
+    declaratively-derived invariant becomes a runnable assertion. (#1986, #3313)
     """
     from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
     from audit_core.phases.p5_dynamic_analysis.invariant_derivation import (
@@ -3841,6 +3808,58 @@ async def derive_invariants(
     result = run_invariant_derivation(r, gather_sources(r), fingerprint, value_flow)
     return await _write_and_return(
         p5 / "invariant-derivation.json", result.to_dict(), ctx)
+
+
+@mcp.tool()
+async def consolidate_invariants(
+    repo: str,
+    output_dir: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Phase 5 — Merge every invariant the earlier phases stated into one ranked set.
+
+    The pipeline states the protocol's invariants in four artefacts across three
+    phases and nothing merged them: gen_invariants read p2 invariants.json alone
+    and ignored the two best-evidenced sources — the properties a review lane
+    recorded by hand as untested (p4 untested-invariants.json) and the ones a
+    passing PoC already proved violable (invariantViolated on the p6 validated
+    findings). Writes invariants-consolidated.json, ranked by how each property
+    is known (proven-violable > hand-recorded > source-derived > policy), each
+    entry carrying its provenance, and reports how many are machine-checkable —
+    which is what says whether the fuzz lane can assert anything at all. (#3312)
+    """
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+    from audit_core.phases.p5_dynamic_analysis.invariant_consolidation import (
+        run_consolidate_invariants,
+    )
+
+    r, o = _resolve(repo, output_dir)
+    p5 = o / "p5_dynamic_analysis"
+    sources = {
+        "invariants": _upstream(o, "p2_threat_modeling", "invariants.json"),
+        "expected_policies": _upstream(
+            o, "p2_threat_modeling", "expected-policies.json"),
+        "assumption_liveness": _upstream(
+            o, "p2_threat_modeling", "assumption-liveness.json"),
+        "composability_assumptions": _upstream(
+            o, "p1_fingerprinting", "composability-assumptions.json"),
+        "untested_invariants": _upstream(
+            o, "p4_manual_review", "untested-invariants.json"),
+        "invariant_derivation": _upstream(
+            o, "p5_dynamic_analysis", "invariant-derivation.json"),
+        # p6 runs after p5, so this is empty on a first pass and populated on a
+        # re-run — which is exactly when the proven-violable set is wanted, as a
+        # regression suite for the fix.
+        "validated_findings": _upstream(
+            o, "p6_exploit_development", "validated-findings.json"),
+        # Confirmed findings become properties that carry an expression; the
+        # source text is what the structural family is instantiated against.
+        "findings": _upstream(o, "p4_manual_review", "findings.json"),
+        "source_text": "\n".join(t for _p, t in gather_sources(r)),
+    }
+    result = run_consolidate_invariants(r, sources, output_dir=p5)
+    return await _write_and_return(
+        p5 / "invariants-consolidated.json", result.to_dict(), ctx)
 
 
 @mcp.tool()
@@ -5847,9 +5866,11 @@ _ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
     "attack-scenarios.json": ("p2_threat_modeling", "Concrete attacker scenarios"),
     "checklist.json": ("p2_threat_modeling", "Protocol-specific review checklist"),
     "correlation.json": ("p2_threat_modeling", "Findings correlated against the threat model"),
-    "formal-verification.json": ("p2_threat_modeling", "Formal-verification plan / results"),
+    "formal-verification.json": ("p5_dynamic_analysis", "Formal-verification plan / results"),
     "taint.json": ("p3_automated_triage", "Inter-procedural taint (source to sink)"),
     "invariant-derivation.json": ("p5_dynamic_analysis", "Derived checkable invariants"),
+    "invariants-consolidated.json": ("p5_dynamic_analysis", "Every invariant the earlier phases stated, merged and ranked by evidence"),
+    "invariant-suite.json": ("p5_dynamic_analysis", "What the consolidated invariants compiled into: fuzz + formal harnesses, verified"),
     "invariant-discharge.json": ("p5_dynamic_analysis", "Which invariants were discharged, and how"),
     "optimal-exploit-chains.json": ("p6_exploit_development", "Highest-impact exploit chains"),
     "economic-optimum.json": ("p6_exploit_development", "Profit-maximising attack parameters"),
@@ -5911,6 +5932,7 @@ _ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
     "author-field-tasks.json": ("p6_exploit_development", "6C author-field drafting tasks for a connected agent (MCP prepare step)"),
     "author-field-proposals.json": ("p6_exploit_development", "6C author-field proposals applied to validated-findings (MCP apply step, audit trail)"),
     "refutation-tasks.json": ("p6_exploit_development", "Self-refutation tasks: safe/benign conclusions for a connected agent to falsify (MCP prepare step)"),
+    "refutations-applied.json": ("p6_exploit_development", "6D refutation verdicts applied, with this run's raw input proposals (audit trail)"),
     "refutations.json": ("p6_exploit_development", "Refutation verdicts: which safe/benign conclusions were falsified, then re-opened (MCP apply step, durable overlay)"),
     "finding-proposal-tasks.json": ("p4_manual_review", "4C finding-proposal tasks from the review work-queue for a connected agent (MCP prepare step)"),
     "finding-proposals-applied.json": ("p4_manual_review", "4C finding proposals applied to findings.json as status=proposed (MCP apply step, audit trail)"),
@@ -5919,6 +5941,7 @@ _ARTIFACT_MAP: dict[str, tuple[str, ...]] = {
     "report-writeup-tasks.json": ("p8_reporting", "8C report-writeup tasks (per-finding prose + summary) for a connected agent (MCP prepare step)"),
     "report-writeups-applied.json": ("p8_reporting", "8C report prose applied to report.json, fill-blank-only (MCP apply step, audit trail)"),
     "rootcause-verdict-tasks.json": ("p9_remediation", "9 fix-review tasks (diff + rootCause + PoC result) for a connected agent (MCP prepare step)"),
+    "rootcause-verdicts-applied.json": ("p9_remediation", "9C root-cause verdicts applied, with this run's raw input proposals (audit trail)"),
     "rootcause-verdicts.json": ("p9_remediation", "9 root-cause fix verdicts overlay (fixed-root-cause/symptom-only/new-issue) from the connected agent (MCP apply step)"),
     "severity-prep.json": ("p7_severity_triage", "Severity prep: impact, confidence, rubrics"),
     "severity-calibration.json": ("p7_severity_triage", "Severity calibration: chains, conditions"),
@@ -7148,7 +7171,7 @@ def _record_phase_run(name: str, arguments: dict, result: object = None) -> None
     for the tool — the distinction is kept for the operator reading
     ``phase_status``, not for the gate.
     """
-    from audit_core.phase_closure import canonical_tool, record_run
+    from audit_core.phase_closure import canonical_tool, record_run, status_after_run
     from audit_core.phase_inputs import PHASE_INPUTS, check_preconditions
 
     key = canonical_tool(name)
@@ -7157,11 +7180,15 @@ def _record_phase_run(name: str, arguments: dict, result: object = None) -> None
     output_dir = _gate_output_root(arguments)
     if output_dir is None:
         return
-    status = "ran"
-    if isinstance(result, dict) and str(result.get("skippedReason") or "").strip():
+    # An analyzer whose own runs failed does not account for the tool: the phase
+    # stays open until it is re-run or the gap is waived. (#3311)
+    status = status_after_run(key, output_dir)
+    if status == "ran" and isinstance(result, dict) and str(
+        result.get("skippedReason") or ""
+    ).strip():
         status = "skipped"
     spec = next((s for s in PHASE_INPUTS.values() if s.mcp_tool == key), None)
-    if spec is not None and not check_preconditions(
+    if status == "ran" and spec is not None and not check_preconditions(
         spec.key, output_dir, reader=_load_json_file,
     ).ok():
         status = "degraded"

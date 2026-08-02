@@ -120,6 +120,10 @@ class TestRegistry:
             "metamorphic.json",
             # Real-bug benchmark (#3305).
             "bugbench.json",
+            # p5 cross-phase invariant consolidation (#3312) and the suite it
+            # compiles into (#3313).
+            "invariants-consolidated.json",
+            "invariant-suite.json",
         }
         assert set(_RENDERERS.keys()) == expected
 

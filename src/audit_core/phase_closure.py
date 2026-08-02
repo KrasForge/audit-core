@@ -61,6 +61,56 @@ PHASES: tuple[str, ...] = tuple(d.split("_", 1)[0] for d in PHASE_DIRS)
 #: exception can never close a phase.
 ACCOUNTED: frozenset[str] = frozenset({"ran", "skipped", "degraded", "waived"})
 
+#: Deliberately **not** in :data:`ACCOUNTED`. A producer whose own analyzers
+#: failed leaves the phase open until it is re-run or the gap is waived.
+ERRORED = "errored"
+
+#: Producers whose artefact-level ``degraded`` flag means *their own* analyzer
+#: surface partly failed, rather than an upstream artefact being thin. Only for
+#: these does ``degraded`` block: elsewhere the flag is a normal, expected state
+#: (``sim_harness`` is structurally degraded on every target, ``zk_provenance``
+#: whenever there are no circuits), and gating on it would refuse to let any
+#: audit proceed.
+#: Each maps to the artefact whose ``degraded`` flag reports its coverage. They
+#: all fold into the one static-analysis artefact.
+COVERAGE_CRITICAL: dict[str, str] = {
+    "standard_static_analyzers": "p3_automated_triage/static-analysis.json",
+    "custom_pattern_matching": "p3_automated_triage/static-analysis.json",
+    "mythril_analysis": "p3_automated_triage/static-analysis.json",
+    "scan_all": "p3_automated_triage/static-analysis.json",
+}
+
+
+def status_after_run(tool: str, output_dir: Path, default: str = "ran") -> str:
+    """The ledger status for a completed *tool*, read from what it wrote.
+
+    A static analyzer that exits non-zero examines nothing, yet its zero
+    findings land in ``static-analysis.json`` shaped exactly like a clean scan.
+    The artefact said so — ``degraded: true``, with the dead tools named in
+    ``notes`` — but nothing acted on it: the run was recorded ``ran``, the phase
+    closed, and manual review proceeded over a codebase six of its analyzers had
+    never successfully read. Recording it as :data:`ERRORED` leaves the phase
+    open, so the operator either re-runs the analyzer or waives the gap on the
+    record — exactly what the phase-order gate already requires of a tool that
+    never ran at all.
+
+    Read from disk rather than from the tool's return value so both entrypoints
+    agree: the CLI recorder never sees a result, and under ``AUDIT_CORE_MCP_TERSE``
+    the MCP one sees a digest rather than the artefact. (#3311)
+    """
+    key = canonical_tool(tool)
+    relative = COVERAGE_CRITICAL.get(key or "")
+    if relative is None:
+        return default
+    try:
+        raw = (Path(output_dir) / relative).read_text(encoding="utf-8", errors="replace")
+        body = json.loads(raw)
+    except (OSError, ValueError):
+        return default
+    if isinstance(body, dict) and body.get("degraded") is True:
+        return ERRORED
+    return default
+
 _ENV = "AUDIT_CORE_PHASE_GATE"
 
 #: Waiver wildcard: close out every remaining tool of a phase in one decision.

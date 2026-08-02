@@ -246,8 +246,9 @@ counterexamples. See [phases › p5](phases.md).
 | `test-workspace` | `twk` | Semi-automated testing: echidna/medusa fuzz scaffolds, writes `test-workspace.json` |
 | `test-results` | `tr` | Ingest dynamic-analysis results, writes `test-results.json` (`--scan-dir` repeatable). Also runs the generated suite under Foundry's built-in invariant fuzzer (`forge test`) as the baseline property-fuzzing campaign when the target is a Foundry project; `--skip-tools` collects only pre-existing result files |
 | `derive-invariants` | none | Derive ranked candidate invariants + harness skeletons from the taxonomy rules, writes `invariant-derivation.json` |
+| `consolidate-invariants` | none | Merge the invariants stated across p1/p2/p4/p6 into one evidence-ranked set, writes `invariants-consolidated.json` |
 | `invariant-discharge` | `idis` | Statically discharge the derived invariants with z3, writes `invariant-discharge.json` |
-| `gen-invariants` | none | Generate a runnable Foundry invariant suite (`--run` to execute + ingest violations) |
+| `invariant-suite` | none | Compile the consolidated invariants into fuzz (foundry/echidna) + formal (halmos) harnesses, writes `invariant-suite.json` |
 | `halmos-check` | none | Generate + run Halmos symbolic property tests |
 | `smtcheck` | none | Run solc's built-in SMTChecker (CHC/BMC) (`--engine`, `--timeout`) |
 | `certora-prep` | none | Scaffold + run Certora CVL prover verification |

@@ -8,8 +8,8 @@ The surface is large by design, so **do not enumerate it. Pick by phase.**
 
 | Surface | Handle | Size | Driven by |
 |---|---|---|---|
-| CLI | `audit-core <subcommand>` | **230 core subcommands** (383 with the 11 packs; 500 counting dash-aliases + packs) | humans, CI, `subprocess` |
-| MCP | `mcp__audit-core__<tool>` | **231 tools** | an LLM agent (Claude Code) |
+| CLI | `audit-core <subcommand>` | **231 core subcommands** (383 with the 11 packs; 500 counting dash-aliases + packs) | humans, CI, `subprocess` |
+| MCP | `mcp__audit-core__<tool>` | **232 tools** | an LLM agent (Claude Code) |
 
 The two headline counts, `220 CLI subcommands` and `221 MCP tools`, are not
 hand-maintained. `tests/test_readme_counts.py` recomputes them by introspecting

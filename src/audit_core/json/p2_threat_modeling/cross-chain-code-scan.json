@@ -1,0 +1,50 @@
+{
+  "messagePatterns": [
+    {
+      "file": "",
+      "line": 0,
+      "pattern": "",
+      "snippet": "",
+      "contract": "",
+      "function": ""
+    }
+  ],
+  "configSurfaces": [
+    {
+      "file": "",
+      "line": 0,
+      "name": "",
+      "setter": "",
+      "setterRole": "",
+      "hasGracePeriod": false,
+      "hasDefault": false,
+      "hasOverride": false,
+      "snippet": ""
+    }
+  ],
+  "oappFeatures": [
+    {
+      "feature": "",
+      "file": "",
+      "line": 0,
+      "snippet": "",
+      "confidence": ""
+    }
+  ],
+  "bugCandidates": [
+    {
+      "id": "",
+      "category": "",
+      "severity": "",
+      "file": "",
+      "line": 0,
+      "contract": "",
+      "function": "",
+      "snippet": "",
+      "description": "",
+      "hypothesis": ""
+    }
+  ],
+  "totalFilesScanned": 0,
+  "notes": ""
+}

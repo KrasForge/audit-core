@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import tempfile
+from collections.abc import Iterable
 from pathlib import Path
 
 from audit_core.models import (
@@ -29,11 +30,16 @@ from audit_core.models import (
 )
 from audit_core.phases.p3_automated_triage._solparse import strip_noncode
 from audit_core.runner import (
+    SOLCX_BINARY_PATH_VAR,
+    describe_process_failure,
+    ensure_solcx_version,
     log,
     run,
+    run_slither_json,
     save_raw,
     semgrep_env,
     slither_compile_flags,
+    slither_detector_exclusions,
     which,
 )
 
@@ -314,6 +320,7 @@ def _run_meta(
     *,
     success_returncodes: tuple[int, ...] = (0,),
     parsed_ok: bool = False,
+    raw_name: str = "",
 ) -> dict:
     """returnCode / status / error for a :class:`StaticAnalysisRun`, derived from a
     process result. A non-zero exit means the tool errored (e.g. a project that
@@ -326,7 +333,14 @@ def _run_meta(
     ``parsed_ok=True`` when the run produced parseable findings (a non-zero exit
     then reflects issues-found, not a tool failure), and/or ``success_returncodes``
     to whitelist a tool's known "issues found" exit code. A genuine crash still
-    exits non-zero *without* usable output, so it stays an error."""
+    exits non-zero *without* usable output, so it stays an error.
+
+    A failed run always carries a non-empty ``error``. Reading it straight off
+    ``stderr`` assumed a failing tool always says something there; one that says
+    nothing on either stream was filed with ``error: ""``, so a dead analyzer's
+    zero findings entered the artefact with nothing at all to explain them.
+    :func:`~audit_core.runner.describe_process_failure` always yields a reason —
+    pass *raw_name* so it can point at the raw capture. (#3311)"""
     rc = getattr(result, "returncode", None)
     failed = (
         rc is not None
@@ -336,7 +350,9 @@ def _run_meta(
     return {
         "returnCode": rc,
         "status": "error" if failed else "ok",
-        "error": (getattr(result, "stderr", "") or "").strip()[:200] if failed else "",
+        "error": (
+            describe_process_failure(result, raw_name=raw_name) if failed else ""
+        ),
     }
 
 
@@ -412,41 +428,47 @@ def run_slither(
         commands: list[str] = []
         worst = None
         for address in addresses:
-            cmd = ["slither", address, "--json", "-", "--no-fail"]
+            cmd = ["slither", address, "--no-fail"]
+            cmd += slither_detector_exclusions()
             if api_key:
                 cmd += ["--etherscan-apikey", api_key]
             _log(f"slither (etherscan) {address}")
-            result = run(cmd, cwd=repo)
+            result, raw_json = run_slither_json(
+                cmd, repo,
+                output_dir=output_dir, raw_name=f"slither-{address[:10]}",
+            )
             worst = _worst_result(worst, result)
-            combined = (result.stdout or "") + "\n" + (result.stderr or "")
-            save_raw(output_dir, f"slither-{address[:10]}", combined)
-            all_findings.extend(_parse_slither_json(result.stdout))
+            all_findings.extend(_parse_slither_json(raw_json))
             commands.append(" ".join(cmd[:3] + ["..."]))
         _log(f"slither (etherscan): {len(all_findings)} findings")
         return StaticAnalysisRun(
-            **_run_meta(worst),
+            **_run_meta(worst, raw_name="slither-address"),
             tool="slither",
             command="; ".join(commands) or "slither <address>",
             pathFilters=path_filters,
             findings=all_findings,
         )
 
-    cmd = ["slither", ".", "--json", "-"]
+    cmd = ["slither", "."]
     cmd += _filter_paths_arg(path_filters)
     cmd += ["--no-fail"]
     cmd += slither_compile_flags(repo)
+    # Keep third-party detectors out of the general run: one of them raising
+    # aborts slither's whole detector loop, and the builtin coverage that
+    # already ran is reported as zero findings. run_slitherin covers them under
+    # a record of their own. (#3311)
+    cmd += slither_detector_exclusions()
 
     _log(f"slither {' '.join(cmd[1:])}")
-    result = run(cmd, cwd=repo)
+    result, raw_json = run_slither_json(
+        cmd, repo, output_dir=output_dir, raw_name="slither-full",
+    )
 
-    combined = (result.stdout or "") + "\n" + (result.stderr or "")
-    save_raw(output_dir, "slither-full", combined)
-
-    findings = _parse_slither_json(result.stdout)
+    findings = _parse_slither_json(raw_json)
     _log(f"slither: {len(findings)} findings")
 
     return StaticAnalysisRun(
-        **_run_meta(result, parsed_ok=bool(findings)),
+        **_run_meta(result, parsed_ok=bool(findings), raw_name="slither-full"),
         tool="slither",
         command=" ".join(cmd),
         pathFilters=path_filters,
@@ -1265,16 +1287,35 @@ def run_mythril(
              f"{len(dropped)} files will NOT be analysed")
 
     fatal: list[str] = []
+    solc_notes: list[str] = []
     for sol in targets:
         cmd = ["myth", "analyze", sol, "--execution-timeout", "300",
                "--solver-timeout", "60", "-o", "json"]
         # Pin solc to the source pragma, or mythril compiles with its default
         # and aborts on any target that is not on that exact version. (#3306)
+        #
+        # Pinning alone is not enough: when py-solc-x has no binary for the
+        # pinned version it *downloads* one, from a mirror that no longer
+        # resolves. Every target then died in urllib3 with a name-resolution
+        # error and the analyzer reported zero findings for a reason that had
+        # nothing to do with the code. Stage a locally installed solc into
+        # py-solc-x's directory first, and only pin when one is available; a
+        # version this host does not have degrades to mythril's default
+        # compiler with the reason recorded, which is a narrower loss than
+        # failing every target. (#3311)
         solv = _pragma_solc_version(repo / sol)
+        env = None
         if solv:
-            cmd += ["--solv", solv]
-        _log(f"myth analyze {sol}" + (f" --solv {solv}" if solv else ""))
-        result = run(cmd, cwd=repo, timeout=timeout_per_target)
+            solcx_dir, why = ensure_solcx_version(solv)
+            if solcx_dir is not None:
+                cmd += ["--solv", solv]
+                env = {SOLCX_BINARY_PATH_VAR: str(solcx_dir)}
+            else:
+                if why not in solc_notes:
+                    solc_notes.append(why)
+                _log(f"mythril: not pinning solc {solv} for {sol}: {why}")
+        _log(f"myth analyze {sol}" + (f" --solv {solv}" if env else ""))
+        result = run(cmd, cwd=repo, timeout=timeout_per_target, env=env)
         worst = _worst_result(worst, result)
 
         combined = (result.stdout or "") + "\n" + (result.stderr or "")
@@ -1290,7 +1331,12 @@ def run_mythril(
 
     _log(f"mythril: {len(all_findings)} findings across {len(targets)} files")
 
-    meta = _run_meta(worst, parsed_ok=bool(all_findings))
+    meta = _run_meta(worst, parsed_ok=bool(all_findings), raw_name="mythril-*")
+    if solc_notes:
+        limitation = (limitation + " | " if limitation else "") + (
+            "compiler not pinned to the source pragma on some targets: "
+            + "; ".join(solc_notes[:3])
+        )
     # A target mythril could not even compile analysed nothing. Without this the
     # run lands as status "ok" with zero findings — a hard failure filed as a
     # clean pass, which is worse than an error because nothing downstream can
@@ -1569,13 +1615,81 @@ def _parse_pyrometer_text(raw: str) -> list[StaticAnalysisFinding]:
     return findings
 
 
+#: A non-relative Solidity import — ``@openzeppelin/…``, ``solmate/…`` — i.e.
+#: one that only resolves through a remapping.
+_BARE_IMPORT_RE = re.compile(
+    r"""^\s*import\s+[^;]*?["'](?P<path>[^"'.][^"']*)["']""",
+    re.MULTILINE,
+)
+
+
+def _has_bare_imports(repo: Path, sol_files: list[str]) -> bool:
+    """Whether any of *sol_files* imports through a remapping prefix."""
+    for rel in sol_files:
+        try:
+            text = (repo / rel).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if _BARE_IMPORT_RE.search(text):
+            return True
+    return False
+
+
+def _absolutise_remappings(repo: Path, lines: Iterable[str]) -> list[str]:
+    """Rewrite ``prefix=target`` remappings so *target* is an absolute path.
+
+    pyrometer resolves a remapping's target relative to **the remappings file's
+    own directory**, not the project root, so handing it a file written
+    anywhere but the repo root silently pointed every dependency at a path that
+    does not exist. Absolute targets make the file's location irrelevant, which
+    is what lets it live in a temporary directory instead of being written into
+    the target repo. The trailing slash is load-bearing (``@openzeppelin/`` is a
+    directory prefix), and both ``Path`` and ``normpath`` strip it. (#3311)
+    """
+    out: list[str] = []
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        prefix, target = line.split("=", 1)
+        if not target:
+            continue
+        slash = "/" if target.endswith("/") else ""
+        absolute = os.path.normpath(os.path.join(str(repo), target)) + slash
+        out.append(f"{prefix}={absolute}")
+    return out
+
+
+def _pyrometer_remappings(repo: Path, workdir: Path) -> Path | None:
+    """Write an absolute-path remappings file for pyrometer, or ``None``.
+
+    Prefers the project's own ``remappings.txt``, then ``forge remappings``,
+    which resolves foundry.toml's ``remappings`` key and the ``node_modules`` /
+    ``lib`` layouts a bare file does not spell out.
+    """
+    sources: list[str] = []
+    existing = repo / "remappings.txt"
+    if existing.is_file():
+        sources = existing.read_text(encoding="utf-8", errors="replace").splitlines()
+    elif which("forge"):
+        proc = run(["forge", "remappings"], cwd=repo, timeout=120)
+        if proc.returncode == 0:
+            sources = (proc.stdout or "").splitlines()
+    mapped = _absolutise_remappings(repo, sources)
+    if not mapped:
+        return None
+    path = workdir / "remappings.txt"
+    path.write_text("\n".join(mapped) + "\n", encoding="utf-8")
+    return path
+
+
 def run_pyrometer(
     repo: Path,
     sol_files: list[str],
     *,
     output_dir: Path | None = None,
 ) -> StaticAnalysisRun:
-    """Run ``pyrometer analyze`` on contracts and parse findings."""
+    """Run ``pyrometer`` on contracts and parse findings."""
     all_findings: list[StaticAnalysisFinding] = []
     worst = None
     targets = sol_files[:20]
@@ -1589,31 +1703,53 @@ def run_pyrometer(
     # one made `analyze` bind to <PATH> and the real file land as an extra
     # positional, so every invocation died with "unexpected argument ... found"
     # and the tool contributed nothing while still being counted as a run.
-    remappings = repo / "remappings.txt"
-    for sol in targets:
-        cmd = ["pyrometer"]
-        if remappings.is_file():
-            cmd += ["-r", "remappings.txt"]
-        cmd.append(sol)
-        _log(f"pyrometer {sol}")
-        # pyrometer does whole-program range analysis and is genuinely slow on
-        # a real contract; 120s killed it mid-analysis on every file once the
-        # argv bug above was fixed and it actually started working.
-        result = run(cmd, cwd=repo, timeout=600)
-        worst = _worst_result(worst, result)
+    with tempfile.TemporaryDirectory(prefix="audit-core-pyrometer-") as tmp:
+        remappings = _pyrometer_remappings(repo, Path(tmp))
+        # pyrometer has no dependency resolution of its own: an unmapped
+        # `@openzeppelin/…` import is looked up beside the importing file and
+        # the process *panics* on the miss, taking every target with it. That
+        # is a missing input, not a defect in the code under analysis, so say
+        # so rather than filing 20 crashed runs as a failed analyzer. (#3311)
+        if remappings is None and _has_bare_imports(repo, targets):
+            _log("pyrometer: no remappings for non-relative imports, skipping")
+            return StaticAnalysisRun(
+                returnCode=None,
+                status="skipped",
+                error="sources import through remapping prefixes (e.g. "
+                      "@openzeppelin/) but no remappings could be resolved, and "
+                      "pyrometer panics on an unresolvable import (fix: add "
+                      "remappings.txt, or install foundry so `forge remappings` "
+                      "can derive them)",
+                tool="pyrometer",
+                command="pyrometer -r <remappings> <contracts>",
+                pathFilters=[],
+                findings=[],
+            )
 
-        combined = (result.stdout or "") + "\n" + (result.stderr or "")
-        safe_name = Path(sol).stem
-        save_raw(output_dir, f"pyrometer-{safe_name}", combined)
+        for sol in targets:
+            cmd = ["pyrometer"]
+            if remappings is not None:
+                cmd += ["-r", str(remappings)]
+            cmd.append(sol)
+            _log(f"pyrometer {sol}")
+            # pyrometer does whole-program range analysis and is genuinely slow
+            # on a real contract; 120s killed it mid-analysis on every file once
+            # the argv bug above was fixed and it actually started working.
+            result = run(cmd, cwd=repo, timeout=600)
+            worst = _worst_result(worst, result)
 
-        all_findings.extend(_parse_pyrometer_text(combined))
+            combined = (result.stdout or "") + "\n" + (result.stderr or "")
+            safe_name = Path(sol).stem
+            save_raw(output_dir, f"pyrometer-{safe_name}", combined)
+
+            all_findings.extend(_parse_pyrometer_text(combined))
 
     _log(f"pyrometer: {len(all_findings)} findings across {len(targets)} files")
 
     return StaticAnalysisRun(
-        **_run_meta(worst),
+        **_run_meta(worst, raw_name="pyrometer-*"),
         tool="pyrometer",
-        command="pyrometer analyze <contracts>",
+        command="pyrometer -r <remappings> <contracts>",
         pathFilters=[],
         findings=all_findings,
     )
@@ -1660,22 +1796,21 @@ def run_slitherin(
             findings=[],
         )
     detect_list = ",".join(SLITHERIN_DETECTORS)
-    cmd = ["slither", ".", "--detect", detect_list, "--json", "-"]
+    cmd = ["slither", ".", "--detect", detect_list]
     cmd += _filter_paths_arg(path_filters)
     cmd += ["--no-fail"]
     cmd += slither_compile_flags(repo)
 
     _log(f"slitherin ({len(SLITHERIN_DETECTORS)} detectors)")
-    result = run(cmd, cwd=repo)
+    result, raw_json = run_slither_json(
+        cmd, repo, output_dir=output_dir, raw_name="slitherin",
+    )
 
-    combined = (result.stdout or "") + "\n" + (result.stderr or "")
-    save_raw(output_dir, "slitherin", combined)
-
-    findings = _parse_slither_json(result.stdout)
+    findings = _parse_slither_json(raw_json)
     _log(f"slitherin: {len(findings)} findings")
 
     return StaticAnalysisRun(
-        **_run_meta(result, parsed_ok=bool(findings)),
+        **_run_meta(result, parsed_ok=bool(findings), raw_name="slitherin"),
         tool="slitherin",
         command=" ".join(cmd),
         pathFilters=path_filters,

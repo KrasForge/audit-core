@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from audit_core.phases.p5_dynamic_analysis.invariant_derivation import (
+    extract_facts,
     run_invariant_derivation,
 )
 from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
@@ -447,3 +448,55 @@ class TestSeedPromotion:
         assert d["machineCheckableCount"] > 0
         assert d["machineCheckableCount"] + d["descriptiveCount"] == len(
             d["candidateInvariants"])
+
+
+class TestDerivationTargetsRealContracts:
+    """Deriving from the wrong contract poisons everything downstream: the one
+    candidate types the harness, and the suite then cannot compile against the
+    protocol's own accessors. (#3313)"""
+
+    IFACE = "pragma solidity 0.8.7;\ninterface IERC20Dai {\n" \
+            "    function totalSupply() external view returns (uint256);\n" \
+            "    function balanceOf(address a) external view returns (uint256);\n}\n"
+    REAL = "pragma solidity 0.8.7;\ncontract RCTreasury {\n" \
+           "    mapping(address => uint256) public deposits;\n" \
+           "    function deposit(uint256 a) external {}\n}\n"
+
+    def test_an_interface_only_file_is_not_a_target(self):
+        # It trips is_erc20 on its declarations and has no state to hold an
+        # invariant; `_primary_contract` falls back to it when a file has no
+        # concrete contract, which made it the sole derivation target.
+        _facts, _srcs, contracts = extract_facts(
+            [("contracts/interfaces/IERC20Dai.sol", self.IFACE)])
+        assert contracts == []
+
+    def test_a_contract_matching_no_shape_is_still_analysed(self):
+        # The shape classifier LABELS a contract; using it as an admission
+        # filter dropped every contract of any protocol outside the ten known
+        # shapes before a single structural fact was extracted.
+        _facts, _srcs, contracts = extract_facts(
+            [("contracts/RCTreasury.sol", self.REAL)])
+        assert contracts == ["RCTreasury"]
+
+    def test_the_real_contract_wins_over_the_interface(self):
+        _facts, _srcs, contracts = extract_facts([
+            ("contracts/interfaces/IERC20Dai.sol", self.IFACE),
+            ("contracts/RCTreasury.sol", self.REAL),
+        ])
+        assert contracts == ["RCTreasury"]
+
+    def test_mockups_directory_is_skipped(self):
+        # `mock|mocks` did not match `mockups/`, so five mock contracts entered
+        # the derivation as protocol contracts.
+        _facts, _srcs, contracts = extract_facts([
+            ("contracts/mockups/DaiMockup.sol",
+             "pragma solidity 0.8.7;\ncontract DaiMockup { function f() external {} }"),
+        ])
+        assert contracts == []
+
+    def test_truffle_migrations_is_skipped(self):
+        _facts, _srcs, contracts = extract_facts([
+            ("contracts/Migrations.sol",
+             "pragma solidity 0.8.7;\ncontract Migrations { uint256 public last; }"),
+        ])
+        assert contracts == []

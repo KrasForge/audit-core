@@ -303,7 +303,7 @@ def _record_phase_run(args: argparse.Namespace, output_dir: Path | None) -> None
     Called only after the handler returns normally: a command that exits
     non-zero records nothing, so a failure can never close a phase.
     """
-    from audit_core.phase_closure import canonical_tool, record_run
+    from audit_core.phase_closure import canonical_tool, record_run, status_after_run
     from audit_core.phase_inputs import PHASE_INPUTS, check_preconditions
 
     if output_dir is None:
@@ -315,9 +315,12 @@ def _record_phase_run(args: argparse.Namespace, output_dir: Path | None) -> None
     # A producer that ran on an unmet upstream is recorded as such: it counts as
     # accounted for — the phase moves on — but the ledger says degraded, and its
     # artifact carries the stamp `validate` refuses to call clean.
-    status = "ran"
+    #
+    # An analyzer whose *own* runs failed is stricter: it does not account for
+    # the tool at all, so the phase stays open until it is re-run or waived.
+    status = status_after_run(key, output_dir)
     spec = next((s for s in PHASE_INPUTS.values() if s.mcp_tool == key), None)
-    if spec is not None and not check_preconditions(
+    if status == "ran" and spec is not None and not check_preconditions(
         spec.key, output_dir, reader=lambda p: _load_json(None, p, None, p.name),
     ).ok():
         status = "degraded"
@@ -4204,6 +4207,56 @@ def _cmd_derive_invariants(args: argparse.Namespace) -> None:
     _emit(p5_dir / "invariant-derivation.json", result.to_dict(), markdown=True)
 
 
+def _cmd_consolidate_invariants(args: argparse.Namespace) -> None:
+    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
+    from audit_core.phases.p5_dynamic_analysis.invariant_consolidation import (
+        run_consolidate_invariants,
+    )
+
+    repo: Path = args.repo.resolve()
+    if not repo.is_dir():
+        sys.exit(f"error: {repo} is not a directory")
+    output_dir = (
+        args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
+    )
+    p5_dir = output_dir / "p5_dynamic_analysis"
+    p2 = output_dir / "p2_threat_modeling"
+    sources = {
+        "invariants": _load_json(
+            args.invariants, p2 / "invariants.json", None, "invariants.json"),
+        "expected_policies": _load_json(
+            args.expected_policies, p2 / "expected-policies.json", None,
+            "expected-policies.json"),
+        "assumption_liveness": _load_json(
+            None, p2 / "assumption-liveness.json", None,
+            "assumption-liveness.json"),
+        "composability_assumptions": _load_json(
+            None, output_dir / "p1_fingerprinting" / "composability-assumptions.json",
+            None, "composability-assumptions.json"),
+        "untested_invariants": _load_json(
+            args.untested_invariants,
+            output_dir / "p4_manual_review" / "untested-invariants.json", None,
+            "untested-invariants.json"),
+        "invariant_derivation": _load_json(
+            None, p5_dir / "invariant-derivation.json", None,
+            "invariant-derivation.json"),
+        # Empty on a first pass (p6 runs later) and populated on a re-run, which
+        # is when the proven-violable set matters — as a regression suite.
+        "validated_findings": _load_json(
+            args.validated_findings,
+            output_dir / "p6_exploit_development" / "validated-findings.json",
+            None, "validated-findings.json"),
+        # Confirmed findings become properties that carry an expression; the
+        # source text is what the structural family is instantiated against.
+        "findings": _load_json(
+            None, output_dir / "p4_manual_review" / "findings.json", None,
+            "findings.json"),
+        "source_text": "\n".join(t for _p, t in gather_sources(repo)),
+    }
+    result = run_consolidate_invariants(repo, sources, output_dir=p5_dir)
+    _emit(p5_dir / "invariants-consolidated.json", result.to_dict(), markdown=True)
+
+
 def _cmd_invariant_discharge(args: argparse.Namespace) -> None:
     from audit_core.phases.p5_dynamic_analysis.invariant_discharge import (
         run_invariant_discharge,
@@ -4319,13 +4372,9 @@ def _cmd_differential_harness(args: argparse.Namespace) -> None:
           markdown=getattr(args, "markdown", False))
 
 
-def _cmd_gen_invariants(args: argparse.Namespace) -> None:
-    from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
-    from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
-        fold_into_test_results,
-        fold_into_test_workspace,
-        generate_from_repo,
-        run_invariants,
+def _cmd_invariant_suite(args: argparse.Namespace) -> None:
+    from audit_core.phases.p5_dynamic_analysis.invariant_suite import (
+        run_invariant_suite,
     )
 
     repo: Path = args.repo.resolve()
@@ -4335,61 +4384,14 @@ def _cmd_gen_invariants(args: argparse.Namespace) -> None:
         args.output_dir.resolve() if args.output_dir else repo / DEFAULT_OUTPUT_DIR
     )
     p5_dir = output_dir / "p5_dynamic_analysis"
-
-    invariants_data = _load_json(
-        args.invariants,
-        output_dir / "p2_threat_modeling" / "invariants.json",
-        None,
-        "invariants.json",
-    )
-    derivation = _read_json_or_none(p5_dir / "invariant-derivation.json")
-    # The regression net: a property per confirmed Phase-4 finding, folded into
-    # the same suite. This is the role generic invariant generation actually
-    # earns its keep in — the property comes from the finding, not a protocol
-    # guess. (#3304)
-    findings = _read_json_or_none(
-        output_dir / "p4_manual_review" / "findings.json",
-    )
-    manifest = generate_from_repo(
-        repo, gather_sources(repo), invariants_data, args.target,
-        derivation=derivation, findings=findings)
-
-    # Compile the p2 scenarios into SEED SEQUENCES for the campaign. The
-    # fuzzer otherwise explores blind — no notion of the attack shapes p2
-    # just enumerated — and the Critical on the reference run sits at the
-    # end of a three-call sequence a scenario describes exactly. (#3320)
-    from audit_core.phases.p5_dynamic_analysis.scenario_seeds import (
-        run_scenario_seeds,
-    )
-
-    run_scenario_seeds(
-        repo,
-        harnesses=_read_json_or_none(output_dir / "p2_threat_modeling" / "scenario-harnesses.json"),
-        driven_functions=list(manifest.get("functions") or []),
-        target_contract=str(manifest.get("contract") or ""),
-        import_path=str(manifest.get("importPath") or ""),
+    consolidated = _load_json(
+        args.consolidated, p5_dir / "invariants-consolidated.json", None,
+        "invariants-consolidated.json")
+    result = run_invariant_suite(
+        repo, consolidated, target_type=args.target_type, pragma=args.pragma,
         output_dir=p5_dir,
-    )
-
-    tw_path = p5_dir / "test-workspace.json"
-    existing_tw = None
-    if tw_path.is_file():
-        try:
-            existing_tw = json.loads(tw_path.read_text())
-        except (json.JSONDecodeError, OSError):
-            existing_tw = None
-    _emit(tw_path, fold_into_test_workspace(existing_tw, manifest))
-
-    if args.run:
-        result = run_invariants(repo, skip_tools=args.skip_tools)
-        tr_path = p5_dir / "test-results.json"
-        existing_tr = None
-        if tr_path.is_file():
-            try:
-                existing_tr = json.loads(tr_path.read_text())
-            except (json.JSONDecodeError, OSError):
-                existing_tr = None
-        _emit(tr_path, fold_into_test_results(existing_tr, result))
+        test_dir=args.test_dir.resolve() if args.test_dir else None)
+    _emit(p5_dir / "invariant-suite.json", result.to_dict(), markdown=True)
 
 
 def _cmd_halmos_check(args: argparse.Namespace) -> None:
@@ -8900,6 +8902,30 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_di.set_defaults(func=_cmd_derive_invariants)
 
+    # ── 5 consolidate-invariants (merge every phase's invariants, #3312) ──
+    p_ci = sub.add_parser(
+        "consolidate-invariants",
+        help="Phase 5: merge the invariants stated across p1/p2/p4/p6 into one "
+             "set ranked by evidence",
+    )
+    p_ci.add_argument("repo", type=Path, help="Path to the target repository")
+    p_ci.add_argument("--invariants", type=Path, default=None,
+                      help="Path to invariants.json (default: <output>/p2_threat_modeling)")
+    p_ci.add_argument("--expected-policies", type=Path, default=None,
+                      dest="expected_policies",
+                      help="Path to expected-policies.json (default: <output>/p2_threat_modeling)")
+    p_ci.add_argument("--untested-invariants", type=Path, default=None,
+                      dest="untested_invariants",
+                      help="Path to untested-invariants.json (default: <output>/p4_manual_review)")
+    p_ci.add_argument("--validated-findings", type=Path, default=None,
+                      dest="validated_findings",
+                      help="Path to validated-findings.json (default: <output>/p6_exploit_development)")
+    p_ci.add_argument(
+        "--output-dir", type=Path, default=None,
+        help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
+    )
+    p_ci.set_defaults(func=_cmd_consolidate_invariants)
+
     # ── 5 invariant-discharge (z3 CHC/SMT discharge, #2014) ──────────────
     p_id = sub.add_parser(
         "invariant-discharge",
@@ -8919,24 +8945,27 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     )
     p_id.set_defaults(func=_cmd_invariant_discharge)
 
-    # ── 5B gen-invariants ────────────────────────────────────────────
-    p_gi = sub.add_parser(
-        "gen-invariants",
-        help="Phase 5B: generate a runnable Foundry invariant suite",
+    # ── 5B invariant-suite (consolidated invariants → fuzz + FV, #3313) ──
+    p_is = sub.add_parser(
+        "invariant-suite",
+        help="Phase 5B: compile the consolidated invariants into fuzz "
+             "(foundry/echidna) and formal (halmos) harnesses",
     )
-    p_gi.add_argument("repo", type=Path, help="Path to the target repository")
-    p_gi.add_argument("--invariants", type=Path, default=None)
-    p_gi.add_argument("--target", type=str, default=None, help="Target contract name")
-    p_gi.add_argument(
-        "--run", action="store_true",
-        help="Run the suite with forge test and ingest violations",
-    )
-    p_gi.add_argument("--skip-tools", action="store_true", help="Do not invoke forge")
-    p_gi.add_argument(
+    p_is.add_argument("repo", type=Path, help="Path to the target repository")
+    p_is.add_argument("--consolidated", type=Path, default=None,
+                      help="Path to invariants-consolidated.json "
+                           "(default: <output>/p5_dynamic_analysis)")
+    p_is.add_argument("--target-type", type=str, default="", dest="target_type",
+                      help="Solidity type of the contract under test")
+    p_is.add_argument("--pragma", type=str, default="^0.8.0",
+                      help="pragma for the emitted harnesses")
+    p_is.add_argument("--test-dir", type=Path, default=None, dest="test_dir",
+                      help="Where to write harnesses (default: <repo>/test/audit-core)")
+    p_is.add_argument(
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
-    p_gi.set_defaults(func=_cmd_gen_invariants)
+    p_is.set_defaults(func=_cmd_invariant_suite)
 
     # ── 5B.5 differential-harness (weird-token differential, #3301) ───
     p_dh = sub.add_parser(

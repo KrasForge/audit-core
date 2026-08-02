@@ -17,11 +17,14 @@ from audit_core.models import (
     AsyncCompositionReview,
     AttackScenarios,
     AttackSurface,
+    AuthorFieldApplyResult,
     AuthorFieldTasks,
     BusinessLogicReview,
     ConfigInteractionReport,
+    ConsolidatedInvariants,
     Correlation,
     CoverageDashboard,
+    CrossChainCodeScanReport,
     CrossInstanceInvariants,
     DeploymentSet,
     DisclosurePlan,
@@ -37,6 +40,7 @@ from audit_core.models import (
     ExploitChains,
     ExploitPrep,
     ExploitValidation,
+    FindingProposalApplyResult,
     FindingProposalTasks,
     Fingerprint,
     ForkTesting,
@@ -47,6 +51,7 @@ from audit_core.models import (
     InvariantDerivation,
     InvariantDischarge,
     Invariants,
+    InvariantSuite,
     KnownExploitReport,
     LifecycleReview,
     MessageCatalog,
@@ -58,12 +63,14 @@ from audit_core.models import (
     ProfitabilityLedger,
     Provenance,
     Recon,
+    RefutationApplyResult,
     RefutationTasks,
     Remediation,
     RemediationReview,
     Report,
     ReportPrep,
     ReportValidation,
+    ReportWriteupApplyResult,
     ReportWriteupTasks,
     ReviewPrep,
     ReviewWorkspace,
@@ -75,6 +82,7 @@ from audit_core.models import (
     ScopeConflicts,
     ScopeSignoff,
     SeverityCalibration,
+    SeverityDecisionApplyResult,
     SeverityDecisionTasks,
     SeverityPrep,
     StateMachineReport,
@@ -194,7 +202,15 @@ _TEMPLATE_MODEL_MAP: dict[tuple[str, str], type] = {
     ("p3_automated_triage", "taint.json"): TaintScan,
     ("p4_manual_review", "finding-proposal-tasks.json"): FindingProposalTasks,
     ("p4_manual_review", "surface-sweep.json"): SurfaceSweep,
+    ("p2_threat_modeling", "cross-chain-code-scan.json"): CrossChainCodeScanReport,
+    ("p4_manual_review", "finding-proposals-applied.json"): FindingProposalApplyResult,
     ("p5_dynamic_analysis", "invariant-derivation.json"): InvariantDerivation,
+    ("p6_exploit_development", "author-field-proposals.json"): AuthorFieldApplyResult,
+    ("p6_exploit_development", "refutations.json"): RefutationApplyResult,
+    ("p7_severity_triage", "severity-decisions-applied.json"): SeverityDecisionApplyResult,
+    ("p8_reporting", "report-writeups-applied.json"): ReportWriteupApplyResult,
+    ("p5_dynamic_analysis", "invariants-consolidated.json"): ConsolidatedInvariants,
+    ("p5_dynamic_analysis", "invariant-suite.json"): InvariantSuite,
     ("p5_dynamic_analysis", "invariant-discharge.json"): InvariantDischarge,
     ("p5_dynamic_analysis", "two-instance-harness.json"): TwoInstanceHarness,
     ("p6_exploit_development", "author-field-tasks.json"): AuthorFieldTasks,
@@ -209,6 +225,28 @@ _TEMPLATE_MODEL_MAP: dict[tuple[str, str], type] = {
 
 # Templates without a backing model (human-populated P4C, schemaless P3 cov)
 _NO_MODEL = {
+    # Artefacts whose on-disk shape is not exactly some model's `to_dict()`,
+    # so there is no dataclass to contract-check them against. Two reasons:
+    #
+    #   * the producer returns a plain dict (the p1/p2 entries below);
+    #   * the producer returns a model but *persists* it alongside extra
+    #     bookkeeping the model does not carry -- the p4 recorders write the
+    #     model's fields plus a monotonic id high-water mark
+    #     (`nextFindingSeq` / `nextInvariantSeq`) so a hand-deleted id is
+    #     retired rather than reissued (#2428).
+    #
+    # Their templates document the real persisted shape, which is what
+    # `validate` checks. (#3313)
+    ("p6_exploit_development", "refutations-applied.json"),
+    ("p9_remediation", "rootcause-verdicts-applied.json"),
+    ("p1_fingerprinting", "composability.json"),
+    ("p1_fingerprinting", "composability-assumptions.json"),
+    ("p1_fingerprinting", "integration-hazards.json"),
+    ("p1_fingerprinting", "permit2-usage.json"),
+    ("p1_fingerprinting", "read-only-reentrancy.json"),
+    ("p1_fingerprinting", "skeleton.json"),
+    ("p1_fingerprinting", "token-compatibility.json"),
+    ("p5_dynamic_analysis", "formal-verification.json"),
     ("p1_fingerprinting", "fork-delta.json"),
     ("p2_threat_modeling", "checklist.json"),
     ("p3_automated_triage", "coverage-analysis.json"),
@@ -445,25 +483,11 @@ def test_template_documents_every_model_field(
 # posture-B artefacts specifically — those now ship templates and are absent
 # from this list. (#2238)
 _TEMPLATE_BACKLOG: set[tuple[str, str]] = {
-    # Declared in `_ARTIFACT_MAP` so their `audit://` URI resolves and
-    # `list_artifacts` lists them (#2638, #2733). They were always written
-    # without a golden template — being reachable does not create the template
-    # retroactively, it just makes the existing gap visible.
-    ("p1_fingerprinting", "composability.json"),
-    ("p1_fingerprinting", "composability-assumptions.json"),
-    ("p1_fingerprinting", "integration-hazards.json"),
-    ("p1_fingerprinting", "permit2-usage.json"),
-    ("p1_fingerprinting", "read-only-reentrancy.json"),
-    ("p1_fingerprinting", "token-compatibility.json"),
-    ("p2_threat_modeling", "formal-verification.json"),
-    ("p6_exploit_development", "author-field-proposals.json"),
-    ("p2_threat_modeling", "cross-chain-code-scan.json"),
-    ("p4_manual_review", "finding-proposals-applied.json"),
-    ("p3_automated_triage", "p3-visualizations.json"),
-    ("p6_exploit_development", "refutations.json"),
-    ("p8_reporting", "report-writeups-applied.json"),
-    ("p7_severity_triage", "severity-decisions-applied.json"),
-    ("p1_fingerprinting", "skeleton.json"),
+    # Empty, and it must stay that way: `test_every_declared_artefact_has_a_template`
+    # fails on a new gap, and `test_template_backlog_is_accurate` fails if an
+    # entry here acquires a template. The 15 that used to sit here were
+    # generated from their models (`artifact_io.blank_exemplar`) where one
+    # exists, and from the producer's real top-level shape where it does not.
 }
 
 
@@ -479,8 +503,16 @@ def test_every_declared_artefact_has_a_template() -> None:
 
     root = _templates_root()
     missing: list[str] = []
-    for filename, value in sorted(_ARTIFACT_MAP.items()):
-        phase = value[0] if isinstance(value, (tuple, list)) else value
+    for name, value in sorted(_ARTIFACT_MAP.items()):
+        if isinstance(value, (tuple, list)):
+            phase = value[0]
+            # A third element is the real filename; the key is an `audit://`
+            # alias disambiguating two artefacts that share a name across
+            # phases. Keying off the alias demanded a template for a file
+            # nothing writes. (#3313)
+            filename = value[2] if len(value) > 2 else name
+        else:
+            phase, filename = value, name
         if (phase, filename) in _TEMPLATE_BACKLOG:
             continue
         if not (root / phase / filename).is_file():

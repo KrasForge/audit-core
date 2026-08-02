@@ -213,6 +213,7 @@ def apply_severity_decisions(
     _log(notes)
     result = SeverityDecisionApplyResult(
         applied=applied, skipped=skipped, appliedCount=len(applied), notes=notes,
+        proposals=props,
     )
     if output_dir is not None:
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -222,6 +223,6 @@ def apply_severity_decisions(
         )
         atomic_write_text(
             output_dir / "severity-decisions-applied.json",
-            json.dumps({**result.to_dict(), "proposals": props}, indent=2) + "\n"
+            json.dumps(result.to_dict(), indent=2) + "\n"
         )
     return {"triagedFindings": triaged_findings, "apply": result.to_dict()}

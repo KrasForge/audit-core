@@ -693,6 +693,7 @@ def _build_actors(
                 power = f"{func_name} ({res.path})"
                 if power not in actor_map[actor_name].powers:
                     actor_map[actor_name].powers.append(power)
+                actor_map[actor_name].enforcedBy[power] = mod
         # Seed an actor for every declared custom modifier even if no function
         # could be tied to it, so the role is still visible in the actor map.
         for mod in sorted(declared_custom):
@@ -718,6 +719,7 @@ def _build_actors(
             power = f"{func_name} ({res.path})"
             if power not in actor_map[actor_name].powers:
                 actor_map[actor_name].powers.append(power)
+            actor_map[actor_name].enforcedBy[power] = f"onlyRole({role_const})"
             role_handled.add((func_name, res.path))
 
     # Assign powers from guarded functions
@@ -731,6 +733,7 @@ def _build_actors(
                 power = f"{func_name} ({res.path})"
                 if power not in actor_map[actor_name].powers:
                     actor_map[actor_name].powers.append(power)
+                actor_map[actor_name].enforcedBy[power] = mod
 
         # NOTE: setters are NOT bulk-attributed to a file's first modifier actor
         # (#899) — a guarded setter is already credited via guarded_functions

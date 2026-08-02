@@ -405,7 +405,7 @@ def discharged_seeds(
 ) -> list[dict]:
     """Mined candidates that survived the K8 Houdini filter, each with its verdict.
 
-    This is the gate the mined pool must pass before ``gen_invariants`` turns any
+    This is the gate the mined pool must pass before ``invariant_suite`` turns any
     of it into an assertion. A refuted candidate is dropped here: the abstract
     post-image escapes it, so seeding it would put a predicate the code
     contradicts into a harness as a check that fails for the wrong reason.

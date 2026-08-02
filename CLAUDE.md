@@ -109,7 +109,7 @@ slash commands intentionally name only the load-bearing tools.
 
 ## Working with the tool surface
 
-- **231 MCP tools + 230 core CLI subcommands**, plus per-ecosystem pack
+- **232 MCP tools + 231 core CLI subcommands**, plus per-ecosystem pack
   subcommands, which is 370 counting packs. Pick the *phase* by where you are,
   then run the full applicable surface within that phase rather than
   hand-picking a favourite few. Every source-level detector is a `*_scan` MCP tool

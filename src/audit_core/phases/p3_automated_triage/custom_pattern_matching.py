@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+from functools import lru_cache
 from pathlib import Path
 
 from audit_core.models import (
@@ -28,6 +29,7 @@ from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
 from audit_core.runner import (
     log,
     run,
+    run_slither_json,
     save_raw,
     semgrep_env,
     slither_compile_flags,
@@ -584,23 +586,23 @@ def run_slither_custom_detector(
     output_dir: Path | None = None,
 ) -> StaticAnalysisRun:
     """Run ``slither . --detect <detector>`` and parse findings."""
-    cmd = ["slither", ".", "--detect", detector_name, "--json", "-", "--no-fail",
+    cmd = ["slither", ".", "--detect", detector_name, "--no-fail",
            *slither_compile_flags(repo)]
 
     _log(f"slither --detect {detector_name}")
-    result = run(cmd, cwd=repo)
+    raw_name = f"slither-custom-{detector_name}"
+    result, raw_json = run_slither_json(
+        cmd, repo, output_dir=output_dir, raw_name=raw_name,
+    )
 
-    combined = (result.stdout or "") + "\n" + (result.stderr or "")
-    save_raw(output_dir, f"slither-custom-{detector_name}", combined)
-
-    findings = _parse_slither_json(result.stdout)
+    findings = _parse_slither_json(raw_json)
     _log(f"slither/{detector_name}: {len(findings)} findings")
 
     return StaticAnalysisRun(
         # Same as the semgrep wrapper: a target that will not compile exits
         # non-zero with no JSON, and that must not be recorded as a clean run.
         # (#2580, #2599)
-        **_run_meta(result, parsed_ok=bool(findings)),
+        **_run_meta(result, parsed_ok=bool(findings), raw_name=raw_name),
         tool=f"slither-custom/{detector_name}",
         command=" ".join(cmd),
         pathFilters=[],
@@ -613,6 +615,22 @@ def run_slither_custom_detector(
 # ── CodeQL ────────────────────────────────────────────────────────────────
 
 
+@lru_cache(maxsize=1)
+def _codeql_languages() -> frozenset[str]:
+    """Extractor languages this host's CodeQL can build a database for."""
+    if not which("codeql"):
+        return frozenset()
+    proc = run(["codeql", "resolve", "languages"], cwd=Path.home(), timeout=120)
+    if proc.returncode != 0:
+        return frozenset()
+    # Each line is "<language> (<path>)".
+    return frozenset(
+        line.split(None, 1)[0]
+        for line in (proc.stdout or "").splitlines()
+        if line.strip()
+    )
+
+
 def run_codeql(
     repo: Path,
     *,
@@ -622,6 +640,26 @@ def run_codeql(
     """Run CodeQL analysis and parse SARIF output."""
     db_dir = repo / "codeql-db"
     sarif_path = repo / "codeql-results.sarif"
+
+    # CodeQL ships no Solidity extractor, and there is no supported one to
+    # install — ``database create --language=solidity`` therefore always fails
+    # with "There's no CodeQL extractor named 'solidity' installed". Recording
+    # that as an *error* put a permanently inapplicable tool in the same bucket
+    # as an analyzer that broke on this target, inflating the failure count the
+    # coverage verdict reports and sending the reader after a fix that does not
+    # exist. Absent capability is a skip, not a failure. (#3311)
+    if "solidity" not in _codeql_languages():
+        _log("codeql has no solidity extractor, skipping")
+        return StaticAnalysisRun(
+            returnCode=None,
+            status="skipped",
+            error="CodeQL has no Solidity extractor (no supported one exists), "
+                  "so it cannot analyse this target",
+            tool="codeql",
+            command="codeql database create --language=solidity",
+            pathFilters=[],
+            findings=[],
+        )
 
     # Create database
     _log("codeql database create")

@@ -872,6 +872,24 @@ def _populate_invariant_expressions(invariants: Invariants) -> Invariants:
 
 # ── invariant extraction ───────────────────────────────────────────────────
 
+#: Authorization invariants emitted per actor. The old bare ``powers[:3]``
+#: dropped 41 of 68 powers on the reference target -- the `owner` actor has 23
+#: and contributed 3 -- with nothing recorded, so `invariants.json` read as the
+#: complete set. Raised to cover a realistic privileged role, and whatever it
+#: still truncates is now reported in ``coverageLimitation``. (#3313)
+MAX_POWERS_PER_ACTOR = 25
+
+
+def _contract_of(custody_entry: str) -> str:
+    """The contract name from a value-flow custody entry.
+
+    Entries read ``"contracts/RCOrderbook.sol (bridge custody: nonce++)"``, so
+    the path and any parenthetical note are stripped down to ``RCOrderbook``.
+    """
+    head = custody_entry.split("(")[0].strip()
+    return Path(head).stem or head
+
+
 def _extract_invariants(
     fingerprint: dict,
     value_flow: dict,
@@ -972,31 +990,62 @@ def _extract_invariants(
             ),
         ])
 
+    # Name the custodian this target actually has. The description used to be a
+    # fixed string over `user_claims` and `token`, neither of which is a symbol
+    # in any target — so the one accounting invariant p2 emitted was the same
+    # sentence on every engagement and bound to nothing. (#3313)
     custody = value_flow.get("valueCustody", {})
-    if custody.get("direct"):
+    direct = [d for d in (custody.get("direct") or []) if isinstance(d, str)]
+    if direct:
+        holders = ", ".join(_contract_of(d) for d in direct[:3])
         accounting.append(InvariantEntry(
             id="acc-custody",
-            description="sum(user_claims) <= token.balanceOf(protocol)",
+            description=(
+                f"The value {holders} custodies is always at least the sum of "
+                f"the claims its ledgers record against it"),
             category="accounting",
-            related=["solvency"],
+            related=["solvency", *[_contract_of(d) for d in direct[:3]]],
         ))
 
     # Authorization invariants. The id must fold in the power, not just the
     # actor name — an actor with N powers yields N distinct invariants, and
     # downstream consumers (invariant_harness id-dedup, Scribble/Certora/Halmos
     # id lists) key by id, so a name-only id would collapse them into one.
+    truncated: list[str] = []
     for actor in actors.get("actors", []):
         name = actor.get("name") or ""
         powers = actor.get("powers", [])
+        enforced = actor.get("enforcedBy") or {}
         name_slug = name.lower().replace(" ", "-")
-        for power in powers[:3]:
+        if len(powers) > MAX_POWERS_PER_ACTOR:
+            truncated.append(f"{name} ({len(powers)} powers)")
+        for power in powers[:MAX_POWERS_PER_ACTOR]:
             power_slug = str(power).lower().replace(" ", "-")
+            # The enforcing modifier is what makes the property checkable: with
+            # it the invariant is "a caller without <modifier> must revert",
+            # which is a negative test a generator can write. Without it the
+            # entry is prose naming a role and a function and nothing more.
+            # A power is normally a string, but some producers emit a
+            # structured one; an unhashable dict cannot index `enforcedBy`.
+            guard = str(enforced.get(power) or "") if isinstance(power, str) else ""
+            related = [name, power] + ([guard] if guard else [])
             authorization.append(InvariantEntry(
                 id=f"auth-{name_slug}-{power_slug}",
-                description=f"Only {name} can {power}",
+                description=(
+                    f"Only {name} can {power}"
+                    + (f", enforced by {guard}" if guard else "")),
                 category="authorization",
-                related=[name, power],
+                related=related,
             ))
+    if truncated:
+        coverage_limitation = (
+            f"authorization invariants are capped at {MAX_POWERS_PER_ACTOR} per "
+            f"actor; {len(truncated)} actor(s) exceeded it and their remaining "
+            f"powers have NO invariant: " + ", ".join(truncated[:8])
+            + (" …" if len(truncated) > 8 else "")
+        )
+    else:
+        coverage_limitation = ""
 
     upgrade_model = (fingerprint.get("upgradeModel") or "").lower()
     if upgrade_model and upgrade_model != "none":
@@ -1099,6 +1148,7 @@ def _extract_invariants(
         authorization=authorization,
         lifecycle=lifecycle,
         economic=economic,
+        coverageLimitation=coverage_limitation,
     )
 # ── orchestrator ────────────────────────────────────────────────────────────
 

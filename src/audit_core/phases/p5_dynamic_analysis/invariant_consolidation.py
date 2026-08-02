@@ -1,0 +1,571 @@
+"""Phase 5B — consolidate every invariant the earlier phases already stated.
+
+By the time phase 5 runs, the pipeline has stated the protocol's invariants four
+separate times in four artefacts, and nothing merged them. ``gen_invariants``
+read exactly one (``p2_threat_modeling/invariants.json``) and ignored the two
+richest sources: the properties a *reviewer* recorded by hand as untested
+(``p4_manual_review/untested-invariants.json``) and the ones a *passing PoC*
+already proved violable (``invariantViolated`` on the p6 validated findings).
+Measured over one engagement that is 46 read against 216 available, with the 34
+best-evidenced of them thrown away.
+
+This module is the single merge point. It normalises each source into one entry
+shape, dedups, and ranks what survives by **how the property is known**, not by
+which artefact it came from.
+
+The dedup pass is a guard, not the point. Measured across the four sources on a
+real engagement, cross-source overlap was **zero** even at a loose 0.5 Jaccard
+threshold: the artefacts state genuinely different properties rather than
+restating each other, so consolidation is addition (46 → 133), not compaction.
+The pass stays because re-running a phase re-emits its entries, and because two
+sources agreeing about one property is exactly the case worth merging when it
+does occur.
+
+The evidence tiers:
+
+``proven-violable``  a p6 finding whose PoC reproduces. The property does not
+                     hold; the witness is a runnable test. This is a regression
+                     suite that already exists.
+``hand-recorded``    a review lane wrote it down *and* flagged that nothing
+                     tests it. Human-stated, unverified: the highest-value
+                     target for a harness.
+``source-derived``   extracted from the code by p2/p5 (modifiers, roles,
+                     lifecycle). Accurate but mechanical.
+
+Three upstream artefacts are deliberately **not** adopted, and say so in
+``excluded`` rather than silently inflating the count: ``assumption-liveness``
+holds environmental assumptions ("Polygon reorgs and cheap gas enable spam"),
+``composability-assumptions`` holds unchecked-return-value defects, and
+``expected-policies`` is a **phase-4** artefact — a spec-conformance worklist of
+natspec/doc prose whose every entry carries a ``checkHint`` addressed to a
+person, consumed by ``spec-conformance-reviewer`` for exactly that job.
+
+None is a protocol state predicate. Adopting the 52 policies alongside 26
+reviewer-authored invariants was the same mistake this module exists to fix,
+committed inside the fix: volume standing in for checkability, and it diluted
+the very ranking the tiers exist to provide. An artefact having useful content
+is not a reason to consolidate it *here* — the question is whether it states a
+property a harness could assert.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+
+from audit_core.models import (
+    ConsolidatedInvariant,
+    ConsolidatedInvariants,
+)
+
+PHASE = "5B"
+
+#: Evidence tiers, strongest first. The rank is what survives a merge: an entry
+#: seen in several artefacts keeps the best evidence any of them offered.
+EVIDENCE_RANK: dict[str, int] = {
+    "proven-violable": 4,
+    "hand-recorded": 3,
+    "source-derived": 2,
+}
+
+#: Upstream artefacts that carry statements which are not protocol invariants.
+#: Recorded with a reason so "why is my assumption not in here" has an answer.
+NOT_INVARIANT_SOURCES: tuple[tuple[str, str, str], ...] = (
+    (
+        "p2_threat_modeling/assumption-liveness.json",
+        "ledger",
+        "environmental/liveness assumptions about operators, chains and "
+        "dependencies, not state predicates over the target",
+    ),
+    (
+        "p1_fingerprinting/composability-assumptions.json",
+        "returnValueAssumptions",
+        "unchecked external-call return values, which are defects to report "
+        "rather than properties to assert",
+    ),
+    (
+        "p2_threat_modeling/expected-policies.json",
+        "policies",
+        "a phase-4 spec-conformance worklist, not a phase-5 invariant source: "
+        "the statements are natspec/doc prose (25 natspec, 26 doc, 1 code TODO "
+        "on the reference target) and every one carries a checkHint addressed "
+        "to a human -- \"open setCardLimit() and confirm its implementation "
+        "realises this stated policy\". spec-conformance-reviewer consumes it "
+        "for exactly that",
+    ),
+)
+
+#: The per-finding prefix `regression_properties` prepends to a family text.
+#: A finding title can itself contain parentheses ("fulfill() pays toSend
+#: twice"), so match lazily up to the real "):" terminator rather than to the
+#: first close-paren.
+_REGRESSION_PREFIX_RE = re.compile(r"^Regression net for [\w.-]+ \(.*?\):\s*")
+
+_PUNCT_RE = re.compile(r"[^a-z0-9 ]+")
+_WS_RE = re.compile(r"\s+")
+
+
+def dedup_key(description: str, category: str = "") -> str:
+    """A normalised key for matching the same property across artefacts.
+
+    Deliberately coarse: the same authorisation property is phrased "Only
+    default-admin can setTokenURI (contracts/…)" by p2 and "setTokenURI must
+    revert for a non-admin caller" by a p4 lane. Matching on lowercased
+    alphanumerics collapses punctuation, path suffixes and casing, which is
+    what makes the cross-source merge find anything at all. Over-merging is the
+    safer failure here: two properties that collapse into one still get
+    asserted, while a duplicate pair gets harnessed twice and read as coverage.
+    """
+    text = _PUNCT_RE.sub(" ", (description or "").lower())
+    text = _WS_RE.sub(" ", text).strip()
+    return f"{(category or '').strip().lower()}|{text}" if text else ""
+
+
+@dataclass(frozen=True, slots=True)
+class Candidate:
+    """One invariant statement as a single upstream artefact stated it."""
+
+    description: str
+    category: str = ""
+    expression: str = ""
+    evidence: str = "source-derived"
+    artifact: str = ""
+    source_id: str = ""
+    locus: str = ""
+    witness: str = ""
+    related: tuple[str, ...] = ()
+    handler_accessors: tuple[str, ...] = ()
+
+
+def _text(value: object) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _entries(data: object, key: str) -> list[dict]:
+    """The list at *key*, or ``[]`` — never raises on a shape it did not expect."""
+    if not isinstance(data, dict):
+        return []
+    got = data.get(key)
+    return [e for e in got if isinstance(e, dict)] if isinstance(got, list) else []
+
+
+def from_p2_invariants(data: object) -> list[Candidate]:
+    """p2 ``invariants.json`` — family-keyed lists, so there is no ``invariants`` key."""
+    out: list[Candidate] = []
+    if not isinstance(data, dict):
+        return out
+    for family in ("accounting", "authorization", "lifecycle", "economic"):
+        for e in _entries(data, family):
+            desc = _text(e.get("description"))
+            if not desc:
+                continue
+            out.append(Candidate(
+                description=desc,
+                category=_text(e.get("category")) or family,
+                expression=_text(e.get("expression")),
+                evidence="source-derived",
+                artifact="p2_threat_modeling/invariants.json",
+                source_id=_text(e.get("id")),
+                related=tuple(
+                    r for r in (e.get("related") or []) if isinstance(r, str)),
+            ))
+    return out
+
+
+def from_p4_untested(data: object) -> list[Candidate]:
+    """p4 ``untested-invariants.json`` — recorded by a review lane, by hand."""
+    return [
+        Candidate(
+            description=_text(e.get("description")),
+            category=_text(e.get("category")),
+            evidence="hand-recorded",
+            artifact="p4_manual_review/untested-invariants.json",
+            source_id=_text(e.get("id")),
+            locus=_text(e.get("source")),
+        )
+        for e in _entries(data, "invariants")
+        if _text(e.get("description"))
+    ]
+
+
+def from_p5_derivation(data: object) -> list[Candidate]:
+    """p5 ``invariant-derivation.json`` — the one source that carries expressions."""
+    return [
+        Candidate(
+            description=_text(e.get("description")) or _text(e.get("id")),
+            category=_text(e.get("family")),
+            expression=_text(e.get("expression")),
+            evidence="source-derived",
+            artifact="p5_dynamic_analysis/invariant-derivation.json",
+            source_id=_text(e.get("id")),
+            locus=_text(e.get("contract")),
+        )
+        for e in _entries(data, "candidateInvariants")
+        if _text(e.get("description")) or _text(e.get("id"))
+    ]
+
+
+def from_p6_violated(data: object) -> list[Candidate]:
+    """p6 validated findings — ``invariantViolated`` with a PoC that reproduces.
+
+    The strongest evidence in the pipeline and previously unused by p5: the
+    property is known false and a runnable test demonstrates it. Phase order is
+    why it was missed — p6 runs after p5 — so these only appear on a re-run,
+    which is exactly when they are wanted (a regression suite for the fix).
+    """
+    out: list[Candidate] = []
+    for f in _entries(data, "findings"):
+        statement = _text(f.get("invariantViolated"))
+        if not statement:
+            continue
+        poc = f.get("poc")
+        out.append(Candidate(
+            description=statement,
+            category=_text(f.get("classification")),
+            evidence="proven-violable",
+            artifact="p6_exploit_development/validated-findings.json",
+            source_id=_text(f.get("id")),
+            witness=_text(poc.get("file")) if isinstance(poc, dict) else "",
+        ))
+    return out
+
+
+#: A member call on ``target`` inside an expression or a ghost accessor.
+_TARGET_MEMBER_RE = re.compile(r"\btarget\s*\.\s*([A-Za-z_]\w*)\s*\(")
+
+#: How the target declares something an accessor may actually *call*. Only an
+#: externally reachable declaration counts.
+#:
+#: The first cut also accepted a bare ``{name};``, which matched
+#: ``mapping(address => uint256) timeHeld;`` **inside a struct** — a private
+#: field with no getter — so the property bound to a member that cannot be
+#: called at all, and the harness failed with a wrong-argument-count error one
+#: layer further down. Visibility is what makes a member callable, so require
+#: it. (#3313)
+_DECLARED_RE = (
+    r"function\s+{name}\s*\([^)]*\)[^;{{]*\b(?:public|external)\b",  # function
+    r"\bpublic\b[^;()]*\b{name}\s*[;=]",           # public state variable
+    r"mapping\s*\(.*?\)\s*public\s+{name}\s*[;=]",  # public mapping getter
+)
+
+
+def unbound_members(text: str, source_text: str) -> list[str]:
+    """Members *text* calls on ``target`` that the sources never declare.
+
+    ``regression_properties`` instantiates a structural family against the
+    concatenated repo source and hands back ghost accessors, but nothing checked
+    that the members those accessors call actually exist. On the reference target
+    the ``fam-bounded-growth`` accessor calls ``target.getLeaderboardLength()``,
+    which is declared **nowhere in the protocol** — so the property was reported
+    ``machineCheckable`` and could not compile under any target typing.
+
+    This is the same guard ``invariant_harness._uncallable_members`` applies to
+    p2-derived expressions (#3301, after an ERC-4626 expression was emitted onto
+    a contract implementing none of it and broke ``forge build`` for the whole
+    repository). It was never applied to the regression path.
+
+    Deliberately conservative, matching that precedent: demote only what is
+    **provably absent** from every source. A member on a different-but-real
+    contract still binds once the harness targets it, and demoting a genuinely
+    checkable property would trade one silent wrongness for another. (#3313)
+    """
+    if not source_text:
+        return []
+    missing = []
+    for name in sorted(set(_TARGET_MEMBER_RE.findall(text))):
+        pattern = "|".join(p.format(name=re.escape(name)) for p in _DECLARED_RE)
+        if not re.search(pattern, source_text, re.DOTALL):
+            missing.append(name)
+            continue
+        # Existing is not the same as callable *as written*. On the reference
+        # target `timeHeld` binds through IRCMarket, which declares it with two
+        # parameters, while the generated accessor calls it with one — so the
+        # property passed an existence check and then failed the build with
+        # "Wrong argument count for function call: 1 arguments given but
+        # expected 2". A call whose arity cannot match is not machine-checkable.
+        want = declared_arity(source_text, name)
+        got = call_arity(text, name)
+        if want is not None and got is not None and want != got:
+            missing.append(f"{name} (called with {got} arg(s), declared {want})")
+    return missing
+
+
+def _args_at_depth_zero(argstring: str) -> int:
+    """Argument count for a call's parenthesised body."""
+    body = argstring.strip()
+    if not body:
+        return 0
+    depth = 0
+    count = 1
+    for ch in body:
+        if ch in "([":
+            depth += 1
+        elif ch in ")]":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            count += 1
+    return count
+
+
+def call_arity(text: str, member: str) -> int | None:
+    """How many arguments *text* passes to ``target.<member>(…)``."""
+    m = re.search(
+        rf"\btarget\s*\.\s*{re.escape(member)}\s*\(", text)
+    if not m:
+        return None
+    depth, start = 1, m.end()
+    for i in range(start, len(text)):
+        if text[i] == "(":
+            depth += 1
+        elif text[i] == ")":
+            depth -= 1
+            if depth == 0:
+                return _args_at_depth_zero(text[start:i])
+    return None
+
+
+def declared_arity(source_text: str, member: str) -> int | None:
+    """Parameters *member* is declared with, or ``None`` when undeterminable.
+
+    A public mapping's generated getter takes one argument per key, so
+    ``mapping(uint256 => mapping(address => uint256)) public timeHeld`` is a
+    two-argument getter.
+    """
+    fn = re.search(
+        rf"function\s+{re.escape(member)}\s*\(([^)]*)\)", source_text)
+    if fn:
+        return _args_at_depth_zero(fn.group(1))
+    # No `;` may fall between the mapping and its name, or the pattern spans
+    # two declarations: `mapping(...) public routerBalances; IERC20 public
+    # token;` then reported `token` as a one-key getter and demoted a property
+    # that binds perfectly well.
+    mp = re.search(
+        rf"(mapping\s*\([^;]*?)\bpublic\s+{re.escape(member)}\s*[;=]",
+        source_text)
+    if mp:
+        return mp.group(1).count("mapping")
+    return None
+
+
+def from_regression_properties(
+    findings: object, source_text: str,
+) -> list[Candidate]:
+    """Confirmed p4 findings turned into properties that carry an *expression*.
+
+    The one route in the pipeline that produces machine-checkable properties at
+    any scale. Every other source states invariants as prose, so 983 p2
+    invariants across 18 targets yielded 2 expressions; this maps a finding's
+    mechanism onto a structural family already shipped in ``invariant_families``
+    and instantiates it against the target, which is exactly what makes the
+    property fail pre-fix and pass post-fix.
+
+    It reached nothing before: the only caller was ``gen_invariants``, whose
+    removal orphaned it. Wiring it here is what takes the reference target from
+    1 encodable property to 3, and each of the three comes from a real finding
+    rather than a generic token bound. (#3304, #3313)
+    """
+    from audit_core.phases.p5_dynamic_analysis.regression_properties import (
+        regression_properties,
+    )
+
+    rows = findings.get("findings") if isinstance(findings, dict) else None
+    rows = [f for f in rows if isinstance(f, dict)] if isinstance(rows, list) else []
+    if not rows:
+        return []
+    props, _unmapped = regression_properties(rows, source_text)
+    out: list[Candidate] = []
+    for p in props:
+        # An expression whose accessors call members the target never declares
+        # is not machine-checkable, whatever the family says. Keep the property
+        # as prose so the reviewer still sees it; drop the claim.
+        probe = p.expression + "\n" + "\n".join(p.handler_accessors)
+        missing = unbound_members(probe, source_text)
+        out.append(Candidate(
+            # Strip the per-finding prefix before it reaches the dedup key.
+            # `regression_properties` prepends "Regression net for F-003 (…): "
+            # to the family's own text, which made 40 findings that all map to
+            # one solvency property look like 40 distinct invariants: the
+            # descriptions differed only by the finding id. The ids are not
+            # lost — every merged entry lists them in `sources`. (#3313)
+            description=_REGRESSION_PREFIX_RE.sub(
+                "", p.description or p.findingTitle).strip(),
+            category=p.family,
+            expression="" if missing else p.expression,
+            # A property derived from a *confirmed* finding is as well-evidenced
+            # as the pipeline gets: the finding is the witness.
+            evidence="proven-violable",
+            artifact="p4_manual_review/findings.json",
+            source_id=p.findingId,
+            witness=p.provenance,
+            handler_accessors=() if missing else tuple(p.handler_accessors),
+        ))
+    return out
+
+
+def _merge(into: ConsolidatedInvariant, cand: Candidate) -> None:
+    """Fold *cand* into an entry that already matched its key."""
+    into.sources.append({
+        "artifact": cand.artifact, "id": cand.source_id, "evidence": cand.evidence,
+    })
+    if EVIDENCE_RANK.get(cand.evidence, 0) > EVIDENCE_RANK.get(into.evidence, 0):
+        into.evidence = cand.evidence
+        # The better-evidenced phrasing is the one worth reading.
+        into.description = cand.description
+    # A single expression anywhere makes the property machine-checkable, and a
+    # later source must never blank one an earlier source supplied.
+    if cand.expression and not into.expression:
+        into.expression = cand.expression
+    if cand.locus and not into.locus:
+        into.locus = cand.locus
+    if cand.witness and not into.witness:
+        into.witness = cand.witness
+    if cand.category and not into.category:
+        into.category = cand.category
+    if cand.related and not into.related:
+        into.related = list(cand.related)
+    for accessor in cand.handler_accessors:
+        if accessor not in into.handlerAccessors:
+            into.handlerAccessors.append(accessor)
+
+
+def consolidate(candidates: list[Candidate]) -> list[ConsolidatedInvariant]:
+    """Dedup *candidates* across artefacts and rank by evidence, then category."""
+    merged: dict[str, ConsolidatedInvariant] = {}
+    order: list[str] = []
+    for cand in candidates:
+        key = dedup_key(cand.description, cand.category)
+        if not key:
+            continue
+        existing = merged.get(key)
+        if existing is None:
+            entry = ConsolidatedInvariant(
+                id="",
+                description=cand.description,
+                category=cand.category,
+                expression=cand.expression,
+                evidence=cand.evidence,
+                locus=cand.locus,
+                witness=cand.witness,
+                related=list(cand.related),
+                handlerAccessors=list(cand.handler_accessors),
+                sources=[{
+                    "artifact": cand.artifact, "id": cand.source_id,
+                    "evidence": cand.evidence,
+                }],
+            )
+            merged[key] = entry
+            order.append(key)
+        else:
+            _merge(existing, cand)
+
+    entries = [merged[k] for k in order]
+    entries.sort(key=lambda e: (
+        -EVIDENCE_RANK.get(e.evidence, 0), e.category, e.description[:80],
+    ))
+    for i, entry in enumerate(entries, start=1):
+        entry.id = f"INV-{i:03d}"
+        entry.machineCheckable = bool(entry.expression)
+        entry.sourceCount = len(entry.sources)
+    return entries
+
+
+def build(sources: Mapping[str, object]) -> ConsolidatedInvariants:
+    """The pure core: upstream artefact dicts in, one consolidated artefact out."""
+    candidates: list[Candidate] = []
+    # First: the only source that yields expressions at any scale.
+    candidates += from_regression_properties(
+        sources.get("findings"), str(sources.get("source_text") or ""))
+    candidates += from_p6_violated(sources.get("validated_findings"))
+    candidates += from_p4_untested(sources.get("untested_invariants"))
+    candidates += from_p2_invariants(sources.get("invariants"))
+    candidates += from_p5_derivation(sources.get("invariant_derivation"))
+
+    entries = consolidate(candidates)
+
+    by_evidence: dict[str, int] = {}
+    for entry in entries:
+        by_evidence[entry.evidence] = by_evidence.get(entry.evidence, 0) + 1
+    by_source: dict[str, int] = {}
+    for cand in candidates:
+        by_source[cand.artifact] = by_source.get(cand.artifact, 0) + 1
+
+    excluded = [
+        {"artifact": artifact, "key": key, "reason": reason,
+         "count": len(_entries(sources.get(_SOURCE_OF.get(artifact, ""), {}), key))}
+        for artifact, key, reason in NOT_INVARIANT_SOURCES
+    ]
+
+    checkable = sum(1 for e in entries if e.machineCheckable)
+    proven = by_evidence.get("proven-violable", 0)
+    notes = ""
+    # Flag a strict *minority*, not only zero — matching the precedent in
+    # `invariant_harness._family_gap`. Requiring checkable == 0 let a single
+    # trivial expression (1 of 133 on the reference run) mask a lane that
+    # asserts nothing in practice.
+    if entries and checkable * 2 < len(entries):
+        notes = (
+            f"only {checkable} of {len(entries)} consolidated invariant(s) "
+            f"CLAIM a machine-checkable expression (verified by invariant_suite), "
+            f"so a generated harness can "
+            f"assert {'NOTHING' if not checkable else 'almost nothing'}. An "
+            f"absence of fuzz violations is UNKNOWN, not clean. Author "
+            f"`expression` on the best-evidenced entries first: the {proven} "
+            f"proven-violable one(s) already have a PoC witness to encode "
+            f"against, then the {by_evidence.get('hand-recorded', 0)} "
+            f"hand-recorded one(s) a reviewer flagged as untested."
+        )
+
+    return ConsolidatedInvariants(
+        invariants=entries,
+        totalCandidates=len(candidates),
+        deduped=len(candidates) - len(entries),
+        byEvidence=by_evidence,
+        bySource=by_source,
+        coverage={
+            "total": len(entries),
+            # CLAIMED, not verified: an expression exists. Whether it binds and
+            # compiles against this target is decided by invariant_suite, which
+            # reports `verifiedProperties`. Conflating the two is how #3301
+            # reported 1 encodable when the truth was 0.
+            "machineCheckableClaimed": checkable,
+            "descriptiveOnly": len(entries) - checkable,
+            "provenViolable": proven,
+            "regressionReady": sum(1 for e in entries if e.witness),
+        },
+        excluded=excluded,
+        notes=notes,
+    )
+
+
+#: Which loader key holds each not-adopted artefact, for the ``excluded`` count.
+_SOURCE_OF: dict[str, str] = {
+    "p2_threat_modeling/assumption-liveness.json": "assumption_liveness",
+    "p1_fingerprinting/composability-assumptions.json": "composability_assumptions",
+    "p2_threat_modeling/expected-policies.json": "expected_policies",
+}
+
+
+def run_consolidate_invariants(
+    repo: Path,
+    sources: Mapping[str, object],
+    *,
+    output_dir: Path | None = None,
+) -> ConsolidatedInvariants:
+    """Shell: build the artefact from already-loaded upstream dicts.
+
+    *repo* is accepted for signature parity with the other p5 orchestrators; the
+    consolidation is a pure function of the upstream artefacts.
+    """
+    from audit_core.runner import log
+
+    result = build(sources)
+    log(PHASE, (
+        f"consolidated {result.coverage['total']} invariant(s) from "
+        f"{result.totalCandidates} candidate(s) across {len(result.bySource)} "
+        f"artefact(s); {result.coverage['machineCheckableClaimed']} claiming a "
+        f"machine-checkable expression, "
+        f"{result.coverage['provenViolable']} proven violable"
+    ))
+    return result

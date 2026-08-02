@@ -37,7 +37,13 @@ import math
 import re
 from pathlib import Path
 
-from audit_core.runner import log, run, which
+from audit_core.runner import (
+    audit_core_test_dir,
+    audit_core_test_rel,
+    log,
+    run,
+    which,
+)
 
 PHASE = "incentive-sim"
 
@@ -157,7 +163,8 @@ _GENERIC_BODY = """\
     }}"""
 
 #: Where a runnable harness must live for Foundry to compile it. (#2276)
-_HARNESS_REL_DIR = "test/audit-core/sim-harnesses"
+#: Subdirectory under the generated-harness root. (#3313)
+_HARNESS_SUBDIR = "sim-harnesses"
 
 #: Revert/skip reason marking a harness whose payoffs still come from the
 #: abstract engine rather than the target. (#2275)
@@ -284,12 +291,15 @@ def _write_sim_harness(
     # the audit output dir was NEVER discovered: posture B's
     # `forge test --match-path <path>` matched nothing and `forkValidation` was
     # structurally always "unknown" with degraded=True, whatever the target.
-    # Write into the repo's `test/audit-core/` like `gen_invariants` and
-    # `two_instance_harness` already do. (#2276)
-    harness_dir = Path(repo) / _HARNESS_REL_DIR
+    # Write into the repo's `test/audit-core/` like `two_instance_harness`
+    # already does. (#2276)
+    # The root follows foundry.toml's `test` key: hardcoding `test/` wrote the
+    # harness where `forge test` never collects it, so `--match-path` matched
+    # nothing and the campaign silently ran zero tests. (#2261, #3313)
+    harness_dir = audit_core_test_dir(repo) / _HARNESS_SUBDIR
     harness_dir.mkdir(parents=True, exist_ok=True)
     harness_file = harness_dir / f"{_safe_filename(sid)}.t.sol"
-    rel_path = f"{_HARNESS_REL_DIR}/{harness_file.name}"
+    rel_path = audit_core_test_rel(repo, _HARNESS_SUBDIR, harness_file.name)
 
     honest = _scaled(strategy.get("honestPayoff"))
     adversarial = _scaled(strategy.get("adversarialPayoff"))

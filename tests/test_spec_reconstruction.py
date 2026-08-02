@@ -17,6 +17,7 @@ from audit_core.models import (
 from audit_core.phases.p2_threat_modeling.spec_reconstruction import (
     _FLOW_SPECS,
     _SOROBAN_FLOW_SPECS,
+    MAX_POWERS_PER_ACTOR,
     _check_bulloak_spec_coverage,
     _check_scribble_spec_coverage,
     _detect_soroban_spec_drift,
@@ -1227,3 +1228,71 @@ def test_scribble_drift_still_reported_when_the_tool_ran() -> None:
         ["V.sol: /// #if_succeeds deposit"], specs, "scribble not installed",
     )
     assert [f.expected for f in skipped] == ["Scribble annotation for flow 'withdraw'"]
+
+
+class TestAuthorizationDerivationIsCompleteAndCheckable:
+    """`powers[:3]` dropped 41 of 68 powers on the reference target -- the
+    `owner` actor has 23 and contributed 3 -- with nothing recorded, so
+    invariants.json read as the complete set. (#3313)"""
+
+    def _actors(self, n_powers, enforced=None):
+        return {"actors": [{
+            "name": "owner",
+            "powers": [f"setThing{i} (contracts/X.sol)" for i in range(n_powers)],
+            "enforcedBy": enforced or {},
+        }]}
+
+    def _inv(self, actors):
+        return _extract_invariants({}, {}, actors, {}, {})
+
+    def test_every_power_under_the_cap_becomes_an_invariant(self):
+        inv = self._inv(self._actors(10))
+        assert len(inv.authorization) == 10
+        assert inv.coverageLimitation == ""
+
+    def test_more_powers_than_the_old_cap_are_no_longer_dropped(self):
+        # The exact reference-target shape: 23 powers on one actor.
+        assert len(self._inv(self._actors(23)).authorization) == 23
+
+    def test_truncation_is_recorded_not_silent(self):
+        inv = self._inv(self._actors(MAX_POWERS_PER_ACTOR + 5))
+        assert len(inv.authorization) == MAX_POWERS_PER_ACTOR
+        assert "NO invariant" in inv.coverageLimitation
+        assert "owner" in inv.coverageLimitation
+
+    def test_the_enforcing_modifier_rides_along(self):
+        power = "setThing0 (contracts/X.sol)"
+        inv = self._inv(self._actors(1, {power: "onlyRole(ADMIN_ROLE)"}))
+        entry = inv.authorization[0]
+        assert "enforced by onlyRole(ADMIN_ROLE)" in entry.description
+        assert "onlyRole(ADMIN_ROLE)" in entry.related
+
+    def test_a_power_with_no_known_enforcer_stays_prose(self):
+        entry = self._inv(self._actors(1)).authorization[0]
+        assert "enforced by" not in entry.description
+        assert len(entry.related) == 2
+
+    def test_a_structured_power_does_not_crash_the_lookup(self):
+        actors = {"actors": [{"name": "owner", "powers": [{"fn": "x"}],
+                              "enforcedBy": {}}]}
+        assert len(self._inv(actors).authorization) == 1
+
+
+class TestCustodyInvariantNamesTheTarget:
+    """The accounting entry was a fixed string over `user_claims` and `token`,
+    neither of which is a symbol in any target. (#3313)"""
+
+    def test_it_names_the_real_custodian(self):
+        vf = {"valueCustody": {"direct": [
+            "contracts/RCOrderbook.sol (bridge custody: nonce++)",
+            "contracts/RCTreasury.sol"]}}
+        inv = _extract_invariants({}, vf, {"actors": []}, {}, {})
+        entry = next(i for i in inv.accounting if i.id == "acc-custody")
+        assert "RCOrderbook" in entry.description
+        assert "RCTreasury" in entry.description
+        assert "user_claims" not in entry.description
+        assert "RCTreasury" in entry.related
+
+    def test_no_custody_means_no_entry(self):
+        inv = _extract_invariants({}, {"valueCustody": {}}, {"actors": []}, {}, {})
+        assert not [i for i in inv.accounting if i.id == "acc-custody"]

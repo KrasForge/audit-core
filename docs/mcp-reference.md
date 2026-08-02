@@ -301,8 +301,9 @@ no-ops with a `skippedReason` when its binary is absent.
 | `test_prep` | 5A: Existing-suite analysis, invariant discovery, differential scaffolds |
 | `test_workspace` | 5B: Handler scaffolds, fuzz campaigns, adversarial mocks |
 | `derive_invariants` | 5: Derive ranked candidate invariants + harness skeletons from the taxonomy rules (`invariant-derivation.json`) |
+| `consolidate_invariants` | 5: Merge the invariants stated across p1/p2/p4/p6 into one evidence-ranked set (`invariants-consolidated.json`) |
 | `invariant_discharge` | 5: Statically discharge the derived invariants with z3 (tautology/contradiction/contingent + CHC preservation) |
-| `gen_invariants` | 5B: Generate a runnable Foundry invariant suite for the protocol |
+| `invariant_suite` | 5B: Compile the consolidated invariants into fuzz (foundry/echidna) + formal (halmos) harnesses, asserting only what is machine-checkable (`invariant-suite.json`) |
 | `halmos_check` | 5B: Generate and run Halmos symbolic property tests |
 | `smtcheck` | 5B: Run solc's built-in SMTChecker (CHC / BMC) over the sources |
 | `certora_prep` | 5B: Scaffold a Certora CVL spec + conf and run the prover |

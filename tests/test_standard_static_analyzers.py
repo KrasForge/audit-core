@@ -893,6 +893,20 @@ class _FakeResult:
         self.returncode = returncode
 
 
+def _slither_writing(report: str, *, stderr: str = "", returncode: int = 0):
+    """A ``run`` stand-in that writes slither's report to its ``--json`` target.
+
+    The report is no longer read from stdout: ``--json -`` made slither route
+    its own diagnostics into the JSON payload, so a crash before that payload
+    existed left both streams empty and nothing to debug. (#3311)
+    """
+    def _run(cmd, cwd=None, timeout=600, **kwargs):
+        if "--json" in cmd:
+            Path(cmd[cmd.index("--json") + 1]).write_text(report)
+        return _FakeResult(stderr=stderr, returncode=returncode)
+    return _run
+
+
 class TestRunSlither:
     def test_with_findings(self, tmp_path: Path):
         slither_out = json.dumps({
@@ -908,8 +922,7 @@ class TestRunSlither:
                 ]
             }
         })
-        with patch("audit_core.phases.p3_automated_triage.standard_static_analyzers.run") as m:
-            m.return_value = _FakeResult(stdout=slither_out)
+        with patch("audit_core.runner.run", _slither_writing(slither_out)):
             result = run_slither(tmp_path, ["test/"], output_dir=tmp_path)
 
         assert result.tool == "slither"
@@ -919,8 +932,7 @@ class TestRunSlither:
 
     def test_no_findings(self, tmp_path: Path):
         out = json.dumps({"results": {"detectors": []}})
-        with patch("audit_core.phases.p3_automated_triage.standard_static_analyzers.run") as m:
-            m.return_value = _FakeResult(stdout=out)
+        with patch("audit_core.runner.run", _slither_writing(out)):
             result = run_slither(tmp_path, [], output_dir=tmp_path)
 
         assert result.findings == []
@@ -930,7 +942,7 @@ class TestRunSlither:
     def test_tool_failure_recorded_not_clean(self, tmp_path: Path):
         # #1027: a non-zero exit (e.g. a project that will not compile) is
         # recorded as an error, distinct from a clean 0-finding run.
-        with patch("audit_core.phases.p3_automated_triage.standard_static_analyzers.run") as m:
+        with patch("audit_core.runner.run") as m:
             m.return_value = _FakeResult(
                 stdout="", stderr="Error: compilation failed", returncode=1)
             result = run_slither(tmp_path, [], output_dir=tmp_path)
@@ -941,8 +953,7 @@ class TestRunSlither:
         assert "compilation failed" in result.error
 
     def test_bad_output(self, tmp_path: Path):
-        with patch("audit_core.phases.p3_automated_triage.standard_static_analyzers.run") as m:
-            m.return_value = _FakeResult(stdout="not json", stderr="error")
+        with patch("audit_core.runner.run", _slither_writing("not json", stderr="error")):
             result = run_slither(tmp_path, [], output_dir=tmp_path)
 
         assert result.findings == []
@@ -1185,8 +1196,7 @@ class TestRunStandardStaticAnalyzers:
 
         with patch("audit_core.phases.p3_automated_triage.standard_static_analyzers.which",
                     side_effect=fake_which), \
-             patch("audit_core.phases.p3_automated_triage.standard_static_analyzers.run") as m:
-            m.return_value = _FakeResult(stdout=slither_out)
+             patch("audit_core.runner.run", _slither_writing(slither_out)):
             result = run_standard_static_analyzers(
                 tmp_path, {}, {}, {}, {},
                 output_dir=tmp_path,
@@ -1214,8 +1224,7 @@ class TestRunStandardStaticAnalyzers:
 
         with patch("audit_core.phases.p3_automated_triage.standard_static_analyzers.which",
                     side_effect=fake_which), \
-             patch("audit_core.phases.p3_automated_triage.standard_static_analyzers.run") as m:
-            m.return_value = _FakeResult(stdout=slither_out)
+             patch("audit_core.runner.run", _slither_writing(slither_out)):
             result = run_standard_static_analyzers(
                 tmp_path, {}, {}, {}, {}, output_dir=tmp_path,
             )
@@ -1329,8 +1338,7 @@ class TestRunStandardStaticAnalyzers:
 
         with patch("audit_core.phases.p3_automated_triage.standard_static_analyzers.which",
                     side_effect=fake_which), \
-             patch("audit_core.phases.p3_automated_triage.standard_static_analyzers.run") as m:
-            m.return_value = _FakeResult(stdout=slither_out)
+             patch("audit_core.runner.run", _slither_writing(slither_out)):
             result = run_standard_static_analyzers(
                 tmp_path, scope, {}, {}, {},
                 output_dir=tmp_path,
@@ -3755,10 +3763,27 @@ class TestMythrilFatalError:
 
     def test_run_passes_solv_from_the_pragma(self, tmp_path: Path):
         (tmp_path / "A.sol").write_text("pragma solidity 0.8.4;\ncontract A {}\n")
-        with patch(f"{MOD}.run", return_value=_FakeResult(stdout="{}")) as m:
+        solcx = tmp_path / "solcx"
+        solcx.mkdir()
+        with patch(f"{MOD}.run", return_value=_FakeResult(stdout="{}")) as m, \
+             patch(f"{MOD}.ensure_solcx_version", return_value=(solcx, "")):
             run_mythril(tmp_path, ["A.sol"], output_dir=tmp_path)
         cmd = m.call_args[0][0]
         assert "--solv" in cmd and cmd[cmd.index("--solv") + 1] == "0.8.4"
+        # py-solc-x is pointed at the staged directory rather than left to
+        # download the compiler from a mirror that no longer resolves. (#3311)
+        assert m.call_args.kwargs["env"]["SOLCX_BINARY_PATH"] == str(solcx)
+
+    def test_solv_is_withheld_when_no_local_solc_exists(self, tmp_path: Path):
+        # Pinning a version py-solc-x does not have makes it *download* one,
+        # and every target then dies in urllib3 on a dead host. Falling back to
+        # mythril's default compiler is a narrower loss, and it is recorded.
+        (tmp_path / "A.sol").write_text("pragma solidity 0.8.4;\ncontract A {}\n")
+        with patch(f"{MOD}.run", return_value=_FakeResult(stdout="{}")) as m, \
+             patch(f"{MOD}.ensure_solcx_version", return_value=(None, "no local solc")):
+            r = run_mythril(tmp_path, ["A.sol"], output_dir=tmp_path)
+        assert "--solv" not in m.call_args[0][0]
+        assert "no local solc" in (r.coverageLimitation or "")
 
 
 class TestDependencyRemappings:
