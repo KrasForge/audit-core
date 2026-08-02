@@ -115,6 +115,25 @@ def _repo(tmp_path: Path) -> Path:
     return repo
 
 
+def _fake_solc(monkeypatch, options=None):
+    """Pretend selection found a solc accepting the full model-checker option set.
+
+    ``select_solc`` probes real binaries now (#3313), so patching
+    ``shutil.which`` alone no longer reaches the code under test -- and worse,
+    on a box that *has* compilers installed it silently succeeds through the
+    real host state, which is why six of these passed locally and failed on CI.
+    Every test that drives a run through a patched ``_run_solc`` must go through
+    this seam.
+    """
+    monkeypatch.setattr(
+        smt, "select_solc",
+        lambda repo, sources: (
+            Path("/usr/bin/solc"), (0, 8, 30),
+            dict(smt._FULL_OPTIONS if options is None else options), "",
+        ),
+    )
+
+
 # ── parsing ────────────────────────────────────────────────────────────
 
 
@@ -218,7 +237,7 @@ class TestRun:
             stdout = NO_SMT_TEXT
             stderr = ""
 
-        monkeypatch.setattr(smt.shutil, "which", lambda name: "/usr/bin/solc")
+        _fake_solc(monkeypatch)
         monkeypatch.setattr(smt, "_run_solc", lambda *a, **k: _Proc())
         res = smt.run_smtchecker(_repo(tmp_path))
         assert res["available"] is False
@@ -230,7 +249,7 @@ class TestRun:
             stdout = FAIL_JSON
             stderr = ""
 
-        monkeypatch.setattr(smt.shutil, "which", lambda name: "/usr/bin/solc")
+        _fake_solc(monkeypatch)
         monkeypatch.setattr(smt, "_run_solc", lambda *a, **k: _Proc())
         res = smt.run_smtchecker(_repo(tmp_path))
         assert res["available"] is True and res["ran"] is True
@@ -249,7 +268,7 @@ class TestRun:
             stdout = CLEAN_JSON
             stderr = ""
 
-        monkeypatch.setattr(smt.shutil, "which", lambda name: "/usr/bin/solc")
+        _fake_solc(monkeypatch)
         monkeypatch.setattr(smt, "_run_solc", lambda *a, **k: _Proc())
         res = smt.run_smtchecker(_repo(tmp_path), engine="bmc")
         assert res["ok"] is True and res["violations"] == []
@@ -273,7 +292,7 @@ class TestRun:
             stdout = err_json
             stderr = ""
 
-        monkeypatch.setattr(smt.shutil, "which", lambda name: "/usr/bin/solc")
+        _fake_solc(monkeypatch)
         monkeypatch.setattr(smt, "_run_solc", lambda *a, **k: _Proc())
         res = smt.run_smtchecker(_repo(tmp_path))
         assert res["ran"] is False
@@ -368,7 +387,7 @@ class TestProvenSafe:
             stdout = json.dumps({"errors": []})
             stderr = ""
 
-        monkeypatch.setattr(smt.shutil, "which", lambda name: "/usr/bin/solc")
+        _fake_solc(monkeypatch)
         monkeypatch.setattr(smt, "_run_solc", lambda *a, **k: _Proc())
         res = smt.run_smtchecker(_repo(tmp_path))
         # ...and `ok` is False too: with neither a warning nor a proved-safe
@@ -408,21 +427,6 @@ def test_fold_into_test_results_appends():
 
 
 # ── CLI / MCP end-to-end ───────────────────────────────────────────────
-
-
-def _fake_solc(monkeypatch, options=None):
-    """Pretend selection found a solc accepting the full model-checker option set.
-
-    ``select_solc`` probes real binaries now (#3313), so patching
-    ``shutil.which`` alone no longer reaches the code under test.
-    """
-    monkeypatch.setattr(
-        smt, "select_solc",
-        lambda repo, sources: (
-            Path("/usr/bin/solc"), (0, 8, 30),
-            dict(smt._FULL_OPTIONS if options is None else options), "",
-        ),
-    )
 
 
 def test_cli_folds_into_test_results(tmp_path, monkeypatch):
@@ -539,7 +543,7 @@ class TestProofNoteCitesThePositiveSignal2343:
             )
             stderr = ""
 
-        monkeypatch.setattr(smt.shutil, "which", lambda name: "/usr/bin/solc")
+        _fake_solc(monkeypatch)
         monkeypatch.setattr(smt, "_run_solc", lambda *a, **k: _Proc())
         res = smt.run_smtchecker(_repo(tmp_path))
         notes = {r["notes"] for r in res["testRuns"] if r["result"] == "pass"}
