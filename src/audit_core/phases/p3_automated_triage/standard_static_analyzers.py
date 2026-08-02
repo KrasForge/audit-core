@@ -13,9 +13,11 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import tempfile
 from collections.abc import Iterable
 from pathlib import Path
+from typing import Any, cast
 
 from audit_core.models import (
     CrossContractGap,
@@ -34,6 +36,7 @@ from audit_core.runner import (
     describe_process_failure,
     ensure_solcx_version,
     log,
+    result_skip_reason,
     run,
     run_slither_json,
     save_raw,
@@ -343,10 +346,30 @@ def _run_meta(
     :func:`~audit_core.runner.describe_process_failure` always yields a reason —
     pass *raw_name* so it can point at the raw capture. (#3311)"""
     rc = getattr(result, "returncode", None)
+
+    # A child that died by signal, timed out, or could not be executed decided
+    # NOTHING, and that verdict does not depend on whether some partial output
+    # happened to parse. `parsed_ok` exists for tools that exit non-zero *because
+    # they found issues* — a solhint that lints cleanly and exits 1. It must not
+    # launder an OOM kill into a clean run, which is exactly what happened when a
+    # memory cap killed solhint and semgrep and both were filed as `0 findings`
+    # with nothing to explain them. `runner.run` has stamped the signal since
+    # #2887; reading it here is what makes the artefact say so. (#3348)
+    # ``result`` is typed ``object`` because callers pass process-shaped stand-ins
+    # as well as real ``CompletedProcess``. ``result_skip_reason`` is pure
+    # ``getattr`` with defaults, so it is safe on both.
+    skipped_reason = (
+        result_skip_reason(cast("subprocess.CompletedProcess[Any]", result))
+        if result is not None else ""
+    )
+
     failed = (
         rc is not None
         and rc not in success_returncodes
-        and not parsed_ok
+        # `parsed_ok` exempts a tool that exits non-zero *because it found
+        # issues*. It must not exempt one that never finished: a signal death or
+        # a timeout decided nothing whatever partial output happened to parse.
+        and not (parsed_ok and not skipped_reason)
     )
     return {
         "returnCode": rc,
@@ -354,6 +377,7 @@ def _run_meta(
         "error": (
             describe_process_failure(result, raw_name=raw_name) if failed else ""
         ),
+        "skippedReason": skipped_reason,
     }
 
 

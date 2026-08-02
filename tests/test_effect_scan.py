@@ -141,3 +141,30 @@ class TestFindings:
         findings = scan_findings([("Pool.sol", BAD)])
         data = fold_into_static_analysis(None, findings)
         assert data["runs"][-1]["tool"] == "effect-scan"
+
+
+def test_findings_carry_their_source_file():
+    """A finding with no ``file`` is unroutable. (#3348)
+
+    Every effect-scan finding shipped with ``file: ""``, so the locus survived
+    only inside the description prose: `validate` errored on it, the cross-tier
+    dedup could not key it, and the p8 per-finding renderer had nothing to
+    anchor. ``SourceUnit.path`` carried it all along.
+    """
+    src = """
+    pragma solidity 0.8.0;
+    contract Vault {
+        mapping(address => uint256) public balance;
+        function withdraw(uint256 amt) external {
+            (bool ok, ) = msg.sender.call{value: amt}("");
+            require(ok);
+            balance[msg.sender] -= amt;
+        }
+    }
+    """
+    findings = scan_findings([("contracts/Vault.sol", src)])
+    assert findings, "expected a CEI violation on this fixture"
+    for f in findings:
+        assert f.file == "contracts/Vault.sol", (
+            f"finding must name its source file, got {f.file!r}"
+        )

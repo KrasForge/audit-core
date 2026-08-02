@@ -280,3 +280,141 @@ def test_cosmetic_block_todo_stays_quiet():
     # Widening the prefix must not widen the *scope*: a block-comment TODO with
     # no requirement word is still cosmetic and must not be seeded. (#2736)
     assert _shapes(GOOD_COSMETIC_TODO_BLOCK) == []
+
+
+# ── shapes 3 & 4: a documented precondition the code does not enforce ────────
+
+_MISO_SHAPE = """
+pragma solidity 0.6.12;
+
+contract DutchAuction {
+    struct MarketStatus { uint128 commitmentsTotal; bool finalized; }
+    MarketStatus public marketStatus;
+    address payable public wallet;
+
+    /// @notice Event for updating auction wallet. Needs to be before auction starts.
+    event AuctionWalletUpdated(address wallet);
+
+    /**
+     * @notice Admin can set start and end time through this function.
+     */
+    function setAuctionTime(uint256 _startTime, uint256 _endTime) external {
+        require(hasAdminRole(msg.sender));
+        require(marketStatus.commitmentsTotal == 0, "already started");
+        emit AuctionTimeUpdated(_startTime, _endTime);
+    }
+
+    /**
+     * @notice Admin can set start and min price through this function.
+     */
+    function setAuctionPrice(uint256 _startPrice, uint256 _minimumPrice) external {
+        require(hasAdminRole(msg.sender));
+        require(marketStatus.commitmentsTotal == 0, "already started");
+        emit AuctionPriceUpdated(_startPrice, _minimumPrice);
+    }
+
+    /**
+     * @notice Admin can set the auction wallet through this function.
+     */
+    function setAuctionWallet(address payable _wallet) external {
+        require(hasAdminRole(msg.sender));
+        require(_wallet != address(0), "zero address");
+        wallet = _wallet;
+        emit AuctionWalletUpdated(_wallet);
+    }
+}
+"""
+
+
+class TestSiblingGuardAsymmetry:
+    """The siblings ARE the spec. (#3348)
+
+    On Sushi MISO `setAuctionTime` and `setAuctionPrice` both enforce
+    `require(marketStatus.commitmentsTotal == 0)` while `setAuctionWallet` — the
+    one that redirects the entire raise after bidders have committed — does not.
+    Every detector in the p3 sweep walked past it.
+    """
+
+    def _shapes(self, src, name="DutchAuction.sol"):
+        from audit_core.phases.p3_automated_triage.spec_conformance_scan import (
+            find_spec_conformance_issues,
+        )
+        return [
+            i for i in find_spec_conformance_issues([(name, src)])
+            if i.shape == "sibling-guard-asymmetry"
+        ]
+
+    def test_catches_the_odd_sibling_out(self):
+        issues = self._shapes(_MISO_SHAPE)
+        assert len(issues) == 1
+        assert issues[0].snippet == "setAuctionWallet"
+        assert "commitmentsTotal == 0" in issues[0].rationale
+        assert "setAuctionPrice" in issues[0].rationale
+
+    def test_auth_guards_are_not_a_policy(self):
+        """`require(hasAdminRole(msg.sender))` is shared by all three and is
+        access control, not a state precondition — it must not be reported."""
+        for issue in self._shapes(_MISO_SHAPE):
+            assert "msg.sender" not in issue.rationale
+
+    def test_uniform_family_is_silent(self):
+        src = _MISO_SHAPE.replace(
+            '        require(_wallet != address(0), "zero address");',
+            '        require(_wallet != address(0), "zero address");\n'
+            '        require(marketStatus.commitmentsTotal == 0, "already started");',
+        )
+        assert self._shapes(src) == []
+
+    def test_family_below_threshold_is_silent(self):
+        """Two functions are not evidence of a policy."""
+        src = _MISO_SHAPE.replace("function setAuctionPrice", "function unrelated")
+        assert self._shapes(src) == []
+
+
+class TestNatspecPreconditionUnenforced:
+    def _shapes(self, src, name="DutchAuction.sol"):
+        from audit_core.phases.p3_automated_triage.spec_conformance_scan import (
+            find_spec_conformance_issues,
+        )
+        return [
+            i for i in find_spec_conformance_issues([(name, src)])
+            if i.shape == "natspec-precondition-unenforced"
+        ]
+
+    def test_event_doc_states_the_precondition(self):
+        """MISO states the rule on the EVENT, not on the setter."""
+        issues = self._shapes(_MISO_SHAPE)
+        assert [i.snippet for i in issues] == ["setAuctionWallet"]
+        assert "before auction starts" in issues[0].rationale
+
+    def test_a_state_guard_discharges_it(self):
+        src = _MISO_SHAPE.replace(
+            '        require(_wallet != address(0), "zero address");',
+            '        require(marketStatus.commitmentsTotal == 0, "already started");',
+        )
+        assert self._shapes(src) == []
+
+    def test_block_timestamp_counts_as_enforcement(self):
+        """`require(block.timestamp <= deadline)` in a permit is real temporal
+        enforcement even though `deadline` is a parameter."""
+        src = """
+        pragma solidity 0.6.12;
+        contract T {
+            /// @notice The signature must be used before it expires.
+            function permit(uint256 deadline) external {
+                require(block.timestamp <= deadline, "expired");
+            }
+        }
+        """
+        assert self._shapes(src, "T.sol") == []
+
+    def test_view_functions_are_ignored(self):
+        src = """
+        pragma solidity 0.6.12;
+        contract T {
+            uint256 public total;
+            /// @notice Must be called after the auction ends.
+            function peek() external view returns (uint256) { return total; }
+        }
+        """
+        assert self._shapes(src, "T.sol") == []

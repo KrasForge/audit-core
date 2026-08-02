@@ -4009,3 +4009,67 @@ class TestNestedLibIsOwnSourceButVendoredIsNot:
         (tmp_path / "contracts").mkdir()
         (tmp_path / "contracts" / "Main.sol").write_text("contract M {}")
         assert select_sol_sources(tmp_path, {}).files == ["contracts/Main.sol"]
+
+
+class TestSignalDeathIsNotACleanRun:
+    """A killed analyzer must never fold as a clean zero. (#3348)
+
+    Under a memory cap solhint died on a node WASM OOM and semgrep segfaulted.
+    Both were recorded as `0 findings` with nothing to explain them, which reads
+    exactly like a clean scan; re-running them uncapped recovered 4,633
+    findings. `runner.run` has stamped the signal since #2887 — `_run_meta` just
+    never read it.
+    """
+
+    def test_oom_kill_records_a_reason(self):
+        from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
+            _run_meta,
+        )
+        killed = _FakeResult(stdout="", stderr="", returncode=-9)
+        killed.skipped_reason = "killed by signal 9 under the 8192 MiB memory ceiling"
+        meta = _run_meta(killed)
+        assert meta["skippedReason"], "an OOM kill must record why nothing was decided"
+        assert meta["status"] != "ok", "a killed run is not a clean run"
+
+    def test_segfault_records_a_reason(self):
+        from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
+            _run_meta,
+        )
+        crashed = _FakeResult(stdout="", stderr="", returncode=-11)
+        crashed.skipped_reason = "killed by signal 11"
+        meta = _run_meta(crashed)
+        assert meta["skippedReason"]
+        assert meta["status"] != "ok"
+
+    def test_partial_output_does_not_launder_a_kill(self):
+        """`parsed_ok` exempts issues-found exit codes, NOT a death mid-run."""
+        from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
+            _run_meta,
+        )
+        killed = _FakeResult(stdout='[{"a":1}]', stderr="", returncode=-9)
+        killed.skipped_reason = "killed by signal 9"
+        meta = _run_meta(killed, parsed_ok=True)
+        assert meta["status"] != "ok", (
+            "partial output from a killed tool must not read as a completed run"
+        )
+        assert meta["skippedReason"]
+
+    def test_clean_run_records_no_reason(self):
+        """The guard must not make an ordinary zero look degraded."""
+        from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
+            _run_meta,
+        )
+        meta = _run_meta(_FakeResult(stdout="[]", stderr="", returncode=0))
+        assert meta["skippedReason"] == ""
+        assert meta["status"] == "ok"
+
+    def test_issues_found_exit_code_still_ok(self):
+        """solhint exits non-zero *because* it found issues — still a real run."""
+        from audit_core.phases.p3_automated_triage.standard_static_analyzers import (
+            _run_meta,
+        )
+        meta = _run_meta(
+            _FakeResult(stdout='[{"a":1}]', stderr="", returncode=1), parsed_ok=True,
+        )
+        assert meta["status"] == "ok"
+        assert meta["skippedReason"] == ""
