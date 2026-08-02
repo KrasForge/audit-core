@@ -54,6 +54,75 @@ def _load_json(
     return {}
 
 
+#: Families `invariants-consolidated.json` and p2 `invariants.json` keep their
+#: entries under. The consolidated artefact uses a flat `invariants` list; p2
+#: uses one list per family.
+_INVARIANT_BUCKETS = (
+    "invariants", "accounting", "authorization", "lifecycle", "economic",
+)
+
+
+def _expression_count(data: dict) -> tuple[int, int]:
+    """``(entries, entries carrying a non-empty expression)`` in *data*."""
+    total = expressed = 0
+    for bucket in _INVARIANT_BUCKETS:
+        for entry in data.get(bucket) or []:
+            if not isinstance(entry, dict):
+                continue
+            total += 1
+            if str(entry.get("expression") or "").strip():
+                expressed += 1
+    return total, expressed
+
+
+def _load_formal_invariants(
+    explicit: Path | None, output_dir: Path, tool: str,
+) -> dict:
+    """The invariant set a formal tool should verify.
+
+    Prefers p5 ``invariants-consolidated.json`` over p2 ``invariants.json``.
+    Every formal command read the p2 artefact directly, and p2 has no tool that
+    can *write* an ``expression`` — so certora_prep, scribble_arm, formal_verify
+    and halmos_check each loaded a set where the field is empty by construction,
+    submitted nothing to a solver, and reported success. Meanwhile
+    ``consolidate_invariants`` had already merged p2 + p4-untested + p5-derived +
+    p6-violated into an artefact carrying real expressions (28 of 84 on the run
+    that exposed this), and only ``invariant_suite`` was reading it.
+
+    ``invariants_from_artefacts`` already accepts the consolidated artefact's
+    flat ``invariants`` list alongside p2's family buckets, so no parsing changes.
+
+    Falls back to p2 when consolidation has not run, and says which it used and
+    how many entries carry an expression — a formal lane fed 0 expressions
+    decides nothing, and that has to be visible before the solver reports a
+    clean sheet. (#3348)
+    """
+    consolidated = output_dir / "p5_dynamic_analysis" / "invariants-consolidated.json"
+    p2 = output_dir / "p2_threat_modeling" / "invariants.json"
+    data = _load_json(explicit, consolidated, p2, "invariants")
+    if not data:
+        return data
+
+    source = explicit or (consolidated if consolidated.exists() else p2)
+    total, expressed = _expression_count(data)
+    if expressed:
+        print(
+            f"[{tool}] {expressed}/{total} invariant(s) carry a machine-checkable "
+            f"expression, from {source.name}",
+            file=sys.stderr,
+        )
+    else:
+        print(
+            f"warning: [{tool}] {source.name} holds {total} invariant(s) and NONE "
+            f"carries an expression, so nothing can be submitted to a solver. "
+            f"Run `audit-core consolidate-invariants <repo>` first, or author "
+            f"`expression` on the entries. A clean result here would mean "
+            f"'nothing was checked', not 'nothing is wrong'.",
+            file=sys.stderr,
+        )
+    return data
+
+
 def _load_fix_set(explicit: Path | None, p4_dir: Path, p7_dir: Path) -> dict:
     """The Phase-9 fix set: p4 findings.json, else p7 triaged-findings.json.
 
@@ -3449,10 +3518,18 @@ def _cmd_bytecode_evm_analysis(args: argparse.Namespace) -> None:
         args.attack_surface, fp_dir / "attack-surface.json", None, "attack-surface.json",
     )
 
+    from audit_core.phases.p3_automated_triage.bytecode_evm_analysis import (
+        DEFAULT_BUDGET_SECONDS,
+    )
     result = run_bytecode_evm_analysis(
         repo, scope, fingerprint, attack_surface,
         output_dir=triage_dir,
         skip_tools=args.skip_tools,
+        budget_seconds=(
+            args.budget_seconds if args.budget_seconds is not None
+            else DEFAULT_BUDGET_SECONDS
+        ),
+        include_decompilers=args.decompilers,
     )
 
     # Merge into existing static-analysis.json if present
@@ -4436,11 +4513,8 @@ def _cmd_halmos_check(args: argparse.Namespace) -> None:
     )
     p5_dir = output_dir / "p5_dynamic_analysis"
 
-    invariants_data = _load_json(
-        args.invariants,
-        output_dir / "p2_threat_modeling" / "invariants.json",
-        None,
-        "invariants.json",
+    invariants_data = _load_formal_invariants(
+        args.invariants, output_dir, "halmos-check",
     )
     result = run_halmos(
         repo,
@@ -4477,11 +4551,8 @@ def _cmd_certora_prep(args: argparse.Namespace) -> None:
     )
     p5_dir = output_dir / "p5_dynamic_analysis"
 
-    invariants_data = _load_json(
-        args.invariants,
-        output_dir / "p2_threat_modeling" / "invariants.json",
-        None,
-        "invariants.json",
+    invariants_data = _load_formal_invariants(
+        args.invariants, output_dir, "certora-prep",
     )
     fingerprint = _load_json(
         getattr(args, "fingerprint", None),
@@ -4524,11 +4595,8 @@ def _cmd_scribble_arm(args: argparse.Namespace) -> None:
     )
     p5_dir = output_dir / "p5_dynamic_analysis"
 
-    invariants_data = _load_json(
-        args.invariants,
-        output_dir / "p2_threat_modeling" / "invariants.json",
-        None,
-        "invariants.json",
+    invariants_data = _load_formal_invariants(
+        args.invariants, output_dir, "scribble-arm",
     )
     result = run_scribble(
         repo,
@@ -4593,11 +4661,8 @@ def _cmd_formal_verify(args: argparse.Namespace) -> None:
         [t.strip() for t in args.tools.split(",") if t.strip()]
         if args.tools else None
     )
-    invariants_data = _load_json(
-        args.invariants,
-        output_dir / "p2_threat_modeling" / "invariants.json",
-        None,
-        "invariants.json",
+    invariants_data = _load_formal_invariants(
+        args.invariants, output_dir, "formal-verify",
     )
     summary = run_formal_verify(
         repo,
@@ -4653,12 +4718,20 @@ def _cmd_mutation_test(args: argparse.Namespace) -> None:
     scope = _load_json(
         args.scope, output_dir / "p0_scoping" / "scope.json", None, "scope.json",
     )
+    from audit_core.phases.p5_dynamic_analysis.mutation_testing import (
+        DEFAULT_MAX_MUTANTS,
+    )
     result = run_mutation_testing(
         repo,
         scope=scope or None,
         output_dir=output_dir,
         skip_tools=args.skip_tools,
         max_per_file=args.max_per_file,
+        max_mutants=(
+            args.max_mutants if args.max_mutants is not None
+            else DEFAULT_MAX_MUTANTS
+        ),
+        run_campaign=args.campaign,
     )
     p5_dir = output_dir / "p5_dynamic_analysis"
     p5_dir.mkdir(parents=True, exist_ok=True)
@@ -8571,6 +8644,24 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_bea.add_argument("--fingerprint", type=Path, default=None)
     p_bea.add_argument("--attack-surface", type=Path, default=None, dest="attack_surface")
     p_bea.add_argument(
+        "--budget-seconds", type=float, default=None, dest="budget_seconds",
+        help="Wall-clock ceiling for the whole pass. Tools that do not fit are "
+             "recorded as skipped and the completed runs are kept "
+             "(default: 900)",
+    )
+    p_bea.add_argument(
+        "--decompilers", dest="decompilers", action="store_true", default=None,
+        help="Force the decompilers (heimdall / mythril / panoramix / ethpector "
+             "/ ethersolve / evm-cfg-builder) to run. They are held back by "
+             "default when the audit has Solidity source, where they re-derive a "
+             "weaker view of code that is already readable and cost most of this "
+             "pass's wall-clock",
+    )
+    p_bea.add_argument(
+        "--no-decompilers", dest="decompilers", action="store_false",
+        help="Never run the decompilers, even on a bytecode-only target",
+    )
+    p_bea.add_argument(
         "--output-dir", type=Path, default=None,
         help=f"Audit output directory (default: <repo>/{DEFAULT_OUTPUT_DIR})",
     )
@@ -9202,6 +9293,18 @@ def build_parser(*, include_packs: bool = True) -> argparse.ArgumentParser:
     p_mt.add_argument(
         "--skip-tools", action="store_true",
         help="Do not invoke a mutation engine; emit the static plan only",
+    )
+    p_mt.add_argument(
+        "--max-mutants", type=int, default=None, dest="max_mutants",
+        help="How many mutants to execute against the Foundry suite. Each is a "
+             "full `forge test`, so the default samples; 0 runs the whole plan "
+             "(default: 100)",
+    )
+    p_mt.add_argument(
+        "--no-campaign", dest="campaign", action="store_false", default=True,
+        help="Only plan the mutants. By default the mutants are executed "
+             "against the target's Foundry suite, which is what produces a real "
+             "mutation score; the pass otherwise only ever plans",
     )
     p_mt.add_argument(
         "--markdown", dest="markdown_local", action="store_true", help="Also write a Markdown sibling",
