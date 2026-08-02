@@ -2172,8 +2172,14 @@ class TestBudgetAndDecompilerGating:
     def test_source_available_holds_back_decompilers(self, tmp_path):
         from audit_core.phases.p3_automated_triage import bytecode_evm_analysis as b
         repo = self._repo(tmp_path)
-        with patch.object(b, "_collect_bytecodes",
-                          return_value=self._FAKE_BYTECODES):
+        # Pretend every binary resolves. A tool that is genuinely absent is
+        # reported as unavailable *before* the held-back branch is reached — the
+        # more actionable of the two reasons — so without this the test asserts
+        # on which binaries the machine happens to have rather than on the
+        # gating logic, and passes locally while failing on CI.
+        with patch.object(b, "which", lambda name: f"/usr/bin/{name}"), \
+                patch.object(b, "_collect_bytecodes",
+                             return_value=self._FAKE_BYTECODES):
             res = b.run_bytecode_evm_analysis(
                 repo, {"inScope": ["contracts/V.sol"]}, {}, {},
                 budget_seconds=60,
