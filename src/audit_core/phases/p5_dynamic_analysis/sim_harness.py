@@ -37,6 +37,13 @@ import math
 import re
 from pathlib import Path
 
+from audit_core.foundry_env import target_pragma
+from audit_core.phases.p5_dynamic_analysis.harness_shim import (
+    SHIM_FILENAME,
+    needs_shim,
+    shim_source,
+    test_import,
+)
 from audit_core.runner import (
     audit_core_test_dir,
     audit_core_test_rel,
@@ -216,9 +223,9 @@ _HARNESS_TEMPLATE = """\
 //
 // Run:  forge test --match-path {rel_path} -vvv
 //   (or drive with echidna once the target wiring below is completed)
-pragma solidity ^0.8.0;
+pragma solidity {pragma};
 
-import {{Test}} from "forge-std/Test.sol";
+{test_import}
 // TODO: import and deploy the real target ({target}).
 // import {{Target}} from "../../../src/{target}.sol";
 
@@ -314,13 +321,24 @@ def _write_sim_harness(
 
     body = _WIRED_FLAG_DECL + "\n" + _guard_unwired(body)
 
+    # These land in the target's OWN test tree, so a pragma the target cannot
+    # compile does not merely skip this harness — it breaks `forge build` for
+    # the whole repository, taking the target's suite, the p5 property suite and
+    # every hand-written PoC with it. The template hardcoded `^0.8.0` and a
+    # forge-std import; on a 0.6.12 target that wrote five uncompilable files
+    # into the workspace and left them there. Adopt the target's own pragma and
+    # the shim that already exists for exactly this. (#3278, #3348)
+    pragma = target_pragma(repo)
     content = _HARNESS_TEMPLATE.format(
         sid=sid, bug_class=bug_class, target=target_ref, rel_path=rel_path,
         contract=_contract_name(sid), body=body,
+        pragma=pragma, test_import=test_import(pragma),
         honest_raw=strategy.get("honestPayoff"),
         adversarial_raw=strategy.get("adversarialPayoff"),
         delta_raw=strategy.get("profitDelta"),
     )
+    if needs_shim(pragma):
+        (harness_dir / SHIM_FILENAME).write_text(shim_source(pragma))
     harness_file.write_text(content)
     log(PHASE, f"wrote sim-harness scaffold: {harness_file}")
     return rel_path

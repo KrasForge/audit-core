@@ -162,6 +162,77 @@ contract Test is StdInvariant {{
             revert("assertEq failed");
         }}
     }}
+
+    // forge-std's assertions all carry a message-bearing overload, and the
+    // generators emit them: `differential_harness` wrote
+    // `assertEq(a, b, "msg")` against a shim that declared only the two-argument
+    // forms, so the harness did not compile. It reported
+    // `generated: true, divergences: 0` anyway, then broke `forge build` for
+    // every other test in the workspace. A shim that stands in for forge-std has
+    // to cover the surface the generators actually emit. (#3348)
+    function assertEq(uint256 a, uint256 b, string memory err) internal {{
+        if (a != b) {{
+            emit log(err);
+            emit log_named_uint("  expected", b);
+            emit log_named_uint("    actual", a);
+            revert(err);
+        }}
+    }}
+
+    function assertEq(address a, address b, string memory err) internal {{
+        if (a != b) {{
+            emit log(err);
+            emit log_named_address("  expected", b);
+            emit log_named_address("    actual", a);
+            revert(err);
+        }}
+    }}
+
+    function assertEq(bool a, bool b, string memory err) internal {{
+        if (a != b) {{
+            emit log(err);
+            revert(err);
+        }}
+    }}
+
+    function assertGt(uint256 a, uint256 b, string memory err) internal {{
+        if (a <= b) {{
+            emit log(err);
+            emit log_named_uint("  expected >", b);
+            emit log_named_uint("      actual", a);
+            revert(err);
+        }}
+    }}
+
+    function assertLt(uint256 a, uint256 b, string memory err) internal {{
+        if (a >= b) {{
+            emit log(err);
+            emit log_named_uint("  expected <", b);
+            emit log_named_uint("      actual", a);
+            revert(err);
+        }}
+    }}
+
+    function assertGe(uint256 a, uint256 b, string memory err) internal {{
+        if (a < b) {{
+            emit log(err);
+            revert(err);
+        }}
+    }}
+
+    function assertLe(uint256 a, uint256 b, string memory err) internal {{
+        if (a > b) {{
+            emit log(err);
+            revert(err);
+        }}
+    }}
+
+    function assertFalse(bool condition, string memory err) internal {{
+        if (condition) {{
+            emit log(err);
+            revert(err);
+        }}
+    }}
 }}
 """
 
