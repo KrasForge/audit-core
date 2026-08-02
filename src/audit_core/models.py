@@ -2417,6 +2417,14 @@ class InvariantSuite(_Artefact):
     #: target's own test tree, where a build error breaks every other test.
     buildVerified: bool = False
     buildError: str = ""
+    #: Properties that encoded into real assertion bodies and were then thrown
+    #: away because the harness did not compile. Non-zero means the phase LOST
+    #: checkable properties — the loudest number in this artefact, and the one
+    #: that has to be read as a failure rather than as a status. On a 0.6.12
+    #: target this silently sat at 24 while `status: "compile-failed"` read as
+    #: routine: the properties were sound and a hardcoded forge-std import was
+    #: the only thing wrong. (#3348)
+    lostProperties: int = 0
     notes: str = ""
 
 
@@ -2488,8 +2496,18 @@ class StaticAnalysisRun:
     # code means the tool errored (e.g. a project that will not compile), which is
     # distinct from a clean run that simply found nothing. (#1027)
     returnCode: int | None = None
-    status: str = "ok"     # ok | error
+    status: str = "ok"     # ok | error | skipped
     error: str = ""        # short failure detail when status == error
+    #: Why the run decided nothing — a timeout, an unrunnable binary, or a
+    #: signal death (an OOM kill or a segfault). Empty means the tool ran to
+    #: completion, so zero findings is a real zero.
+    #:
+    #: Without this a killed analyzer was indistinguishable from a clean scan.
+    #: Under a memory cap, solhint died on a node WASM OOM and semgrep
+    #: segfaulted; both were folded as `0 findings` with no reason recorded, and
+    #: re-running them uncapped recovered 4,633 findings. `runner.run` has
+    #: stamped the signal since #2887 — the analyzers just never read it. (#3348)
+    skippedReason: str = ""
     # What the run did NOT cover, when it analysed less than the in-scope set.
     # Mythril self-caps at a target count and logged the truncation to stderr
     # only, so the artefact recorded "mythril → 0 findings" for a pass that saw a
@@ -2499,6 +2517,20 @@ class StaticAnalysisRun:
     coverageLimitation: str = ""
     analysedTargets: int | None = None
     totalTargets: int | None = None
+
+    def __post_init__(self) -> None:
+        """A skipped run always states why, without every call site repeating it.
+
+        Six producers built a ``status="skipped"`` run with a good explanation in
+        ``error`` and nothing in ``skippedReason`` — so a reader looking for the
+        field the rest of the pipeline uses found it empty and read the run as an
+        unexplained zero. CodeQL was the clearest case: it correctly reports that
+        no Solidity extractor exists, and that reason was invisible under the
+        name anyone would grep for. Mirroring it here makes the invariant hold
+        for future producers too. (#3348)
+        """
+        if self.status == "skipped" and not self.skippedReason:
+            self.skippedReason = self.error
 
 
 @dataclass
@@ -4353,11 +4385,26 @@ class TriagedFinding:
     # carries the CAND-### chain forward, so joins against
     # validated-findings.json must use ``id``, not ``sourceId``. (#2218)
     sourceId: str = ""
+    #: What this record actually IS. Everything reaching p7 is re-keyed into the
+    #: positional ``CAND-NNN`` namespace, which erases the distinction between a
+    #: defect and the bookkeeping that travelled with it: one run produced 148
+    #: records of which only 105 were findings — 17 were p5 property-violation
+    #: rows and 26 were p6 scaffold artefacts keyed to a *file path* rather than
+    #: to a bug. Counted naively that publishes ~1.4x the real finding count, and
+    #: renders test-harness paths as gradeable findings.
+    #:
+    #: Only ``finding`` may be counted, graded or reported. (#3348)
+    recordKind: str = "finding"   # finding | property-violation | scaffold-artifact
 
 
 @dataclass
 class TriagedFindings(_Artefact):
     findings: list[TriagedFinding] = field(default_factory=list)
+
+    @property
+    def realFindings(self) -> list[TriagedFinding]:
+        """The subset that is actually a defect — the only countable set."""
+        return [f for f in self.findings if f.recordKind == "finding"]
 
 
 # ── Phase 8A — Automated Report Prep ─────────────────────────────────────
