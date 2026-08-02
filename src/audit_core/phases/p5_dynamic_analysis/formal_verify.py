@@ -59,13 +59,23 @@ TOOLS: tuple[str, ...] = ("halmos", "certora", "scribble", "smtcheck")
 #: about the intended policy rather than about the bytecode alone.
 PRIMARY = "certora"
 
-#: Held back and run only when :data:`PRIMARY` could not deliver a verdict.
-#: Halmos duplicates a large part of Certora's coverage at a much higher
-#: wall-clock cost, so running both by default buys little and slows every run.
-FALLBACK = "halmos"
+#: Where the merged formal summary lives, relative to the audit-output root.
+_P5_DIR = "p5_dynamic_analysis"
 
-#: What a bare ``run_formal_verify`` selects: everything except the fallback.
-DEFAULT_TOOLS: tuple[str, ...] = tuple(t for t in TOOLS if t != FALLBACK)
+#: Held back and run only when :data:`PRIMARY` could not deliver a verdict.
+#: Both re-derive, by a weaker route, what a discharged CVL rule already
+#: establishes: Halmos duplicates a large part of Certora's coverage at a much
+#: higher wall-clock cost, and SMTChecker answers a bounded-model question about
+#: the source rather than about the intended policy. Running either alongside a
+#: healthy Certora buys little and dilutes the verdict, so a *usable* Certora
+#: result switches both off. (#3348)
+FALLBACKS: tuple[str, ...] = ("halmos", "smtcheck")
+
+#: Kept as the historical single-name alias; :data:`FALLBACKS` is authoritative.
+FALLBACK = FALLBACKS[0]
+
+#: What a bare ``run_formal_verify`` selects: everything except the fallbacks.
+DEFAULT_TOOLS: tuple[str, ...] = tuple(t for t in TOOLS if t not in FALLBACKS)
 
 # name -> the module global holding its ``fold_into_test_results``.
 _FOLDERS: dict[str, Callable[[dict | None, dict], dict]] = {
@@ -109,8 +119,10 @@ def _call_tool(
             repo, invariants=invariants, output_dir=output_dir, skip_tools=skip_tools,
         )
     if name == "smtcheck":
+        # Same reasoning as halmos above: this module already made the call.
         return run_smtchecker(
             repo, output_dir=output_dir, engine=engine, skip_tools=skip_tools,
+            respect_primary=False,
         )
     # Unreachable for a name in TOOLS; a new entry added there without a branch
     # here fails loudly rather than being silently skipped. (#2336)
@@ -192,10 +204,25 @@ def primary_verdict_reason(p5_dir: Path | None) -> str:
     """
     if p5_dir is None:
         return f"{PRIMARY} has not run"
-    path = Path(p5_dir) / "formal-verification.json"
-    try:
-        summary = json.loads(path.read_text())
-    except (OSError, json.JSONDecodeError, ValueError):
+    # Callers hand this whatever output dir their own tool writes to, and that
+    # is not always p5: `smtcheck` is a *p3* tool, so it passes
+    # `p3_automated_triage`. Resolving only the literal path made the gate a
+    # silent no-op there — it would never find the summary, always read "has not
+    # run", and always escalate. Try the phase dir, its sibling, and the
+    # audit-output root. (#3348)
+    base = Path(p5_dir)
+    candidates = (
+        base / "formal-verification.json",
+        base.parent / _P5_DIR / "formal-verification.json",
+        base / _P5_DIR / "formal-verification.json",
+    )
+    for path in candidates:
+        try:
+            summary = json.loads(path.read_text())
+            break
+        except (OSError, json.JSONDecodeError, ValueError):
+            continue
+    else:
         return f"{PRIMARY} has not run"
     row = next(
         (r for r in (summary.get("tools") or [])
@@ -321,15 +348,16 @@ def run_formal_verify(
                 "violations": [], "provenProperties": [], "testRuns": [],
             }
 
-    # Escalate to the fallback only when the primary produced no verdict, so a
-    # healthy Certora run keeps Halmos (and its wall-clock) out of the run.
+    # Escalate to the fallbacks only when the primary produced no verdict, so a
+    # healthy Certora run keeps both of them (and their wall-clock) out.
     escalation = ""
-    if (fallback and PRIMARY in selected and FALLBACK not in selected):
+    missing = [f for f in FALLBACKS if f not in selected]
+    if fallback and PRIMARY in selected and missing:
         primary_result = _run_one(PRIMARY)
         escalation = degraded_reason(primary_result)
         _prerun = {PRIMARY: primary_result}
         if escalation:
-            selected = [*selected, FALLBACK]
+            selected = [*selected, *missing]
     else:
         _prerun = {}
 
@@ -361,9 +389,15 @@ def run_formal_verify(
         # never wired in", which are opposite facts about the run.
         "primary": PRIMARY,
         "fallback": {
+            # `tool` and the boolean `ran` are the published shape and stay
+            # exactly as they were; widening them to lists when SMTChecker
+            # joined the fallback set would have broken every consumer for no
+            # gain. The per-tool detail is additive. (#3348)
             "tool": FALLBACK,
+            "tools": list(FALLBACKS),
             "enabled": bool(fallback),
-            "ran": FALLBACK in selected,
+            "ran": any(f in selected for f in FALLBACKS),
+            "ranTools": [f for f in FALLBACKS if f in selected],
             "reason": escalation or (
                 "" if not fallback
                 else f"{PRIMARY} produced a usable verdict"

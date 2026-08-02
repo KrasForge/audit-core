@@ -4133,6 +4133,7 @@ async def smtcheck(
     engine: str = "chc",
     timeout: int = 0,
     skip_tools: bool = False,
+    force: bool = False,
     ctx: Context | None = None,
 ) -> dict:
     """Phase 3.1.6: Run solc's built-in SMTChecker (CHC/BMC) over the sources.
@@ -4162,6 +4163,7 @@ async def smtcheck(
     result = await asyncio.to_thread(
         run_smtchecker,
         r, output_dir=p3, engine=engine, timeout=timeout, skip_tools=skip_tools,
+        respect_primary=not force,
     )
     existing = _upstream(o, "p3_automated_triage", "static-analysis.json")
     sa = fold_into_static_analysis(existing or None, result)

@@ -857,6 +857,7 @@ def run_smtchecker(
     engine: str = "chc",
     timeout: int = 0,
     skip_tools: bool = False,
+    respect_primary: bool = True,
 ) -> dict:
     """Run solc's SMTChecker over the in-scope sources and fold the result.
 
@@ -870,6 +871,30 @@ def run_smtchecker(
     *output_dir* is accepted for interface parity with the other p5 tools; the
     Standard-JSON payload is not persisted.
     """
+
+    if respect_primary and not skip_tools:
+        from audit_core.phases.p5_dynamic_analysis.formal_verify import (
+            PRIMARY,
+            primary_verdict_reason,
+        )
+        # "" means the primary DID deliver, so no fallback is needed. SMTChecker
+        # answers a bounded-model question about the source; a discharged CVL
+        # rule is a statement about the intended policy, and re-deriving a weaker
+        # form of it alongside dilutes the verdict. (#3348)
+        if not primary_verdict_reason(output_dir):
+            return {
+                "tool": "smtchecker", "available": False, "ran": False,
+                "ok": False,
+                "skippedReason": (
+                    f"{PRIMARY} already delivered a usable verdict, and "
+                    f"SMTChecker is a fallback: it reasons about the source "
+                    f"under a bounded model rather than about the intended "
+                    f"policy. It runs automatically when {PRIMARY} degrades. "
+                    f"Pass respect_primary=False to run it anyway"
+                ),
+                "engine": engine, "violations": [], "provenProperties": [],
+                "testRuns": [],
+            }
     from audit_core.phases.p1_fingerprinting.fork_delta import gather_sources
 
     repo = Path(repo)
