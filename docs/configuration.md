@@ -195,7 +195,7 @@ Both are covered in depth in [MCP reference](mcp-reference.md); the switches:
 ### Phase gating (keep the surface small)
 
 The server tags every tool by phase. Narrow the visible set to the phase you are
-in. p3 drops the 232-tool surface to 31, and the 69 individual scanners collapse
+in. p3 drops the 232-tool surface to 32, and the 69 individual scanners collapse
 into `p3-scan:{core,erc,aa,crypto}` sub-groups you opt into only for targeted re-runs.
 
 | Mechanism | Where | Example |

@@ -73,10 +73,12 @@ the binaries behind each step.
    `test-results.json`. Echidna / Medusa layer on deeper campaigns over the same handlers when
    present. Tune run length/depth, then minimise and triage each counterexample.
 5. **Formal / symbolic**, `halmos_check` (bounded symbolic proof over Foundry tests),
-   `smtcheck` (solc's built-in CHC/BMC model checker), `certora_prep` (CVL spec + prover),
+   `certora_prep` (CVL spec + prover),
    `scribble_arm` (spec-annotation to runtime assertions), and `formal_verify` (runs the
-   available EVM formal tools and merges one verdict). A proof *closes* a property; a
-   counterexample *breaks* it.
+   available EVM formal tools and merges one verdict, SMTChecker among them). A proof
+   *closes* a property; a counterexample *breaks* it. The standalone `smtcheck` tool moved
+   to [Phase 3](p3-automated-triage.md): what it emits is per-line triage, not a property
+   discharge.
 6. **Mutation testing**, `mutation_test` seeds faults (via `vertigo` / `vertigo-rs`, `gambit`, or
    `universalmutator`) and re-runs the suite; a surviving mutant is a fault the tests did not
    catch, a direct measure of suite adequacy (`mutationScore`).
@@ -102,7 +104,6 @@ Every formal/robustness tool no-ops with a `skippedReason` when its binary is ab
 | `gen_invariants` | none | Emit a runnable Foundry invariant suite under `<repo>/test/audit-core/` (`--run` to execute + ingest) |
 | `test_workspace` | `twk` | Handler scaffolds, fuzz campaigns, adversarial mocks, writes `test-workspace.json` |
 | `halmos_check` | none | Generate + run Halmos symbolic property tests |
-| `smtcheck` | none | Run solc's built-in SMTChecker (CHC / BMC) (`--engine`, `--timeout`) |
 | `certora_prep` | none | Scaffold a Certora CVL spec + conf and run the prover |
 | `scribble_arm` | none | Derive Scribble annotations + run `scribble --arm` |
 | `formal_verify` | none | Run the available EVM formal tools and merge one verdict (`--tools`, `--engine`) |

@@ -204,7 +204,10 @@ class TestRun:
         assert res["skippedReason"] == "no in-scope Solidity sources found"
 
     def test_missing_solc_degrades(self, tmp_path, monkeypatch):
+        import audit_core.runner as _runner
+
         monkeypatch.setattr(smt.shutil, "which", lambda name: None)
+        monkeypatch.setattr(_runner, "installed_solc_versions", lambda: [])
         res = smt.run_smtchecker(_repo(tmp_path))
         assert res["available"] is False
         assert res["skippedReason"] == "solc not found on PATH"
@@ -407,6 +410,21 @@ def test_fold_into_test_results_appends():
 # ── CLI / MCP end-to-end ───────────────────────────────────────────────
 
 
+def _fake_solc(monkeypatch, options=None):
+    """Pretend selection found a solc accepting the full model-checker option set.
+
+    ``select_solc`` probes real binaries now (#3313), so patching
+    ``shutil.which`` alone no longer reaches the code under test.
+    """
+    monkeypatch.setattr(
+        smt, "select_solc",
+        lambda repo, sources: (
+            Path("/usr/bin/solc"), (0, 8, 30),
+            dict(smt._FULL_OPTIONS if options is None else options), "",
+        ),
+    )
+
+
 def test_cli_folds_into_test_results(tmp_path, monkeypatch):
     repo = _repo(tmp_path)
     out = tmp_path / "out"
@@ -416,7 +434,7 @@ def test_cli_folds_into_test_results(tmp_path, monkeypatch):
         stdout = FAIL_JSON
         stderr = ""
 
-    monkeypatch.setattr(smt.shutil, "which", lambda name: "/usr/bin/solc")
+    _fake_solc(monkeypatch)
     monkeypatch.setattr(smt, "_run_solc", lambda *a, **k: _Proc())
     monkeypatch.setattr(
         sys, "argv",
@@ -424,9 +442,10 @@ def test_cli_folds_into_test_results(tmp_path, monkeypatch):
          "--engine", "chc", "--output-dir", str(out)],
     )
     main()
-    tr = json.loads((out / "p5_dynamic_analysis" / "test-results.json").read_text())
-    assert any(v["property"] == "assert" for v in tr["violations"])
-    assert any(p["property"] == "overflow" for p in tr["provenProperties"])
+    sa = json.loads(
+        (out / "p3_automated_triage" / "static-analysis.json").read_text())
+    run = next(r for r in sa["runs"] if r["tool"] == "smtchecker")
+    assert any(f["detector"] == "assert" for f in run["findings"])
 
 
 def test_cli_skip_tools(tmp_path, monkeypatch):
@@ -438,8 +457,12 @@ def test_cli_skip_tools(tmp_path, monkeypatch):
          "--output-dir", str(out), "--skip-tools"],
     )
     main()
-    tr = json.loads((out / "p5_dynamic_analysis" / "test-results.json").read_text())
-    assert tr["violations"] == []
+    sa = json.loads(
+        (out / "p3_automated_triage" / "static-analysis.json").read_text())
+    run = next(r for r in sa["runs"] if r["tool"] == "smtchecker")
+    assert run["findings"] == []
+    assert run["status"] == "error"
+    assert "skip" in run["error"].lower()
 
 
 def test_mcp_tool_folds_results(tmp_path, monkeypatch):
@@ -453,10 +476,16 @@ def test_mcp_tool_folds_results(tmp_path, monkeypatch):
         stdout = CLEAN_JSON
         stderr = ""
 
-    monkeypatch.setattr(smt.shutil, "which", lambda name: "/usr/bin/solc")
+    _fake_solc(monkeypatch)
     monkeypatch.setattr(smt, "_run_solc", lambda *a, **k: _Proc())
-    tr = asyncio.run(smtcheck(str(repo), str(out)))
-    assert any(p["property"] == "assert" for p in tr["provenProperties"])
+    asyncio.run(smtcheck(str(repo), str(out)))
+    sa = json.loads(
+        (out / "p3_automated_triage" / "static-analysis.json").read_text())
+    run = next(r for r in sa["runs"] if r["tool"] == "smtchecker")
+    # A clean SMTChecker pass folds an `ok` row with no findings: the proven
+    # properties live in the run's status, not in p5 test-results any more.
+    assert run["status"] == "ok"
+    assert run["findings"] == []
 
 
 # ── Phase 5 review: smtchecker regressions ───────────────────────────────
@@ -517,3 +546,161 @@ class TestProofNoteCitesThePositiveSignal2343:
         assert notes
         assert all("no SMTChecker warning" not in n for n in notes)
         assert all("showProvedSafe" in n for n in notes)
+
+
+# ── #3313: p3 move, compiler selection, option probe ─────────────────────
+
+
+class TestCompilerSelection3313:
+    """`shutil.which("solc")` alone made every run on this box a JSONError."""
+
+    def test_pragma_matcher_covers_the_forms_contracts_use(self):
+        assert smt.pragma_allows("0.8.7", (0, 8, 7))
+        assert not smt.pragma_allows("0.8.7", (0, 8, 30))
+        assert smt.pragma_allows("^0.8.0", (0, 8, 30))
+        assert not smt.pragma_allows("^0.8.0", (0, 9, 0))
+        assert smt.pragma_allows(">=0.7.0 <0.9.0", (0, 8, 30))
+        assert not smt.pragma_allows(">=0.7.0 <0.9.0", (0, 9, 1))
+        assert smt.pragma_allows("~0.8.4", (0, 8, 30))
+        assert smt.pragma_allows("^0.6.0 || ^0.8.0", (0, 8, 30))
+        assert not smt.pragma_allows("^0.6.0 || ^0.8.0", (0, 7, 6))
+        # An unmodelled spec must not silently exclude every compiler.
+        assert smt.pragma_allows("", (0, 8, 30))
+
+    def test_every_source_pragma_must_admit_the_choice(self, tmp_path):
+        # One file pinned to 0.8.7 rules out 0.8.30 for the whole compile unit;
+        # reading only the first source picked 0.8.30 and every narrower file
+        # then failed with "requires different compiler version".
+        specs = ["^0.8.0", ">=0.7.5", "0.8.7"]
+        assert smt._allowed_by_all(specs, (0, 8, 7))
+        assert not smt._allowed_by_all(specs, (0, 8, 30))
+
+    def test_no_usable_compiler_names_the_pragma_and_a_fix(
+        self, tmp_path, monkeypatch,
+    ):
+        import audit_core.runner as _runner
+
+        repo = _repo(tmp_path)
+        for path in repo.rglob("*.sol"):
+            path.write_text("pragma solidity 0.8.99;\ncontract A {}\n")
+        monkeypatch.setattr(_runner, "installed_solc_versions", lambda: [(0, 8, 7)])
+        monkeypatch.setattr(smt.shutil, "which", lambda name: None)
+        binary, _ver, options, reason = smt.select_solc(
+            repo, [(str(p.relative_to(repo)), p.read_text()) for p in repo.rglob("*.sol")],
+        )
+        assert binary is None and options == {}
+        assert "0.8.99" in reason
+        assert "solc-select install 0.8.99" in reason
+
+
+class TestOptionProbe3313:
+    """An unknown modelChecker key is a JSONError that kills the whole input."""
+
+    @staticmethod
+    def _proc(payload):
+        class _P:
+            returncode = 0
+            stdout = json.dumps(payload)
+            stderr = ""
+        return _P()
+
+    def test_probe_drops_only_the_rejected_key(self, monkeypatch):
+        seen: list[dict] = []
+
+        def _fake_run(cmd, **kw):
+            body = json.loads(kw["input"])
+            options = body["settings"]["modelChecker"]
+            seen.append(dict(options))
+            if "showProvedSafe" in options:
+                return self._proc({"errors": [
+                    {"type": "JSONError",
+                     "message": 'Unknown key "showProvedSafe"'}]})
+            return self._proc({"errors": []})
+
+        monkeypatch.setattr(smt.subprocess, "run", _fake_run)
+        options, reason = smt.probe_model_checker("/usr/bin/solc")
+        assert reason == ""
+        assert options == {"showUnproved": True}
+        assert len(seen) == 2
+
+    def test_probe_gives_up_when_the_core_interface_is_rejected(self, monkeypatch):
+        # A compiler that rejects `targets` predates the interface entirely;
+        # dropping audit-core's own optional keys can never rescue it.
+        monkeypatch.setattr(
+            smt.subprocess, "run",
+            lambda cmd, **kw: self._proc({"errors": [
+                {"type": "JSONError", "message": 'Unknown key "targets"'}]}),
+        )
+        options, reason = smt.probe_model_checker("/usr/bin/solc")
+        assert options is None
+        assert "targets" in reason
+
+    def test_standard_json_carries_only_the_probed_options(self):
+        sj = smt.build_standard_json(
+            [("A.sol", "contract A {}")], "chc", ["assert"], 0,
+            options={"showUnproved": True},
+        )
+        mc = sj["settings"]["modelChecker"]
+        assert mc["showUnproved"] is True
+        assert "showProvedSafe" not in mc
+
+
+class TestP3Fold3313:
+    """The run row is what p3 reads; empty must never look like clean."""
+
+    def test_counterexample_earns_the_higher_severity(self):
+        run = smt.build_run({
+            "engine": "chc", "skippedReason": "",
+            "findings": [
+                {"target": "underflow", "file": "A.sol", "line": 9,
+                 "message": "Underflow happens here", "counterexample": "a = 0",
+                 "code": "3944", "engine": "chc"},
+                {"target": "overflow", "file": "A.sol", "line": 11,
+                 "message": "Overflow may happen", "code": "4984",
+                 "engine": "chc"},
+            ],
+        })
+        by_detector = {f.detector: f for f in run.findings}
+        assert by_detector["underflow"].severity == "high"
+        assert by_detector["overflow"].severity == "medium"
+        assert run.status == "ok"
+
+    def test_locationless_rows_are_dropped_and_declared(self):
+        run = smt.build_run({
+            "engine": "chc", "skippedReason": "",
+            "findings": [
+                {"target": "assert", "file": "", "line": 0, "message": "x"},
+                {"target": "assert", "file": "A.sol", "line": 3, "message": "y"},
+            ],
+        })
+        assert len(run.findings) == 1
+        assert "1 SMTChecker diagnostic" in run.coverageLimitation
+
+    def test_a_skipped_reason_becomes_an_error_row(self):
+        run = smt.build_run({
+            "engine": "chc", "findings": [],
+            "skippedReason": "solc not found on PATH",
+        })
+        assert run.status == "error"
+        assert run.error == "solc not found on PATH"
+
+    def test_fold_never_sets_the_shared_degraded_flag(self):
+        # `merge_into` ORs `degraded` across producers, and
+        # `phase_closure.status_after_run` keys four aggregate analyzers off it,
+        # so one failed SMTChecker run would mark all four ERRORED.
+        out = smt.fold_into_static_analysis(
+            None, {"engine": "chc", "findings": [], "skippedReason": "boom"},
+        )
+        assert out.get("degraded") is not True
+
+    def test_rerun_replaces_its_own_row(self):
+        first = smt.fold_into_static_analysis(
+            None, {"engine": "chc", "skippedReason": "", "findings": [
+                {"target": "assert", "file": "A.sol", "line": 1, "message": "a"}]},
+        )
+        second = smt.fold_into_static_analysis(
+            first, {"engine": "chc", "skippedReason": "", "findings": [
+                {"target": "assert", "file": "A.sol", "line": 2, "message": "b"}]},
+        )
+        rows = [r for r in second["runs"] if r["tool"] == "smtchecker"]
+        assert len(rows) == 1

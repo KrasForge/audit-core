@@ -363,8 +363,19 @@ def test_normalization_dedupes_same_site():
 def test_normalization_smtchecker_assert_routed_to_348():
     findings = normalize_findings(_wrapped_runs())
     asserts = [f for f in findings if f.detector == "code-hygiene-reachable-assert"]
-    # slither assert-state-change (line 20) and SMTChecker assertion (line 30)
-    assert {f.line for f in asserts} == {20, 30}
+    # slither's assert-state-change (line 20) still routes: it has no stable
+    # detector id for this shape. The `smtchecker` run (line 30) does not, since
+    # #3313 moved `smtcheck` into p3 and its rows now arrive already classified
+    # -- high with a counterexample, medium without. Re-normalizing them would
+    # publish the same defect twice at two severities.
+    assert {f.line for f in asserts} == {20}
+
+
+def test_normalization_skips_the_smtchecker_run():
+    # #3313: the producer owns its own severity; the hygiene pass must not
+    # shadow it with a LOW duplicate at the same file:line.
+    findings = normalize_findings(_wrapped_runs())
+    assert all(f.line != 30 for f in findings)
 
 
 def test_normalization_ignores_unrelated_detectors():

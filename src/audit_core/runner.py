@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -1099,6 +1100,36 @@ def local_solc_binary(version: str) -> Path | None:
         if path.is_file() and os.access(path, os.X_OK):
             return path
     return None
+
+
+def installed_solc_versions() -> list[tuple[int, int, int]]:
+    """Every ``solc`` version cached on this host, newest first.
+
+    The companion enumerator to :func:`local_solc_binary`, which can only answer
+    "is *this* version here". A caller resolving a *range* pragma (``^0.8.0``)
+    needs the set to choose from: the exact literal in the pragma is frequently
+    a version nobody installed, while a satisfying one sits in solc-select.
+    (#3313)
+    """
+    home = Path.home()
+    found: set[tuple[int, int, int]] = set()
+
+    def _add(text: str) -> None:
+        m = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", text)
+        if m:
+            found.add((int(m.group(1)), int(m.group(2)), int(m.group(3))))
+
+    for path in _solcx_dir().glob("solc-v*"):
+        if path.is_file():
+            _add(path.name[len("solc-v"):])
+    for path in (home / ".solc-select" / "artifacts").glob("solc-*"):
+        if path.is_dir():
+            _add(path.name[len("solc-"):])
+    for cache in ("compilers-v2", "compilers"):
+        base = home / ".cache" / "hardhat-nodejs" / cache / "linux-amd64"
+        for path in base.glob("solc-linux-amd64-v*+commit.*"):
+            _add(path.name.split("+", 1)[0][len("solc-linux-amd64-v"):])
+    return sorted(found, reverse=True)
 
 
 def ensure_solcx_version(version: str) -> tuple[Path | None, str]:

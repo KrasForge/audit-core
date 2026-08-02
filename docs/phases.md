@@ -262,6 +262,7 @@ FP-classify into a risk-ordered manual-review queue.
 | Tool | What it does |
 |---|---|
 | `standard_static_analyzers` | Wrapped Slither / Aderyn / Mythril / semgrep / …, folds into `static-analysis.json` |
+| `smtcheck` | solc's built-in SMTChecker (CHC/BMC): per-line overflow / underflow / divByZero / out-of-bounds / reachable-assert, folds into `static-analysis.json`. Needs no external binary beyond a solc the target pragma admits |
 | `scan_all` | Runs every curated zero-false-positive `*_scan` producer in one shot |
 | `reentrancy` | Dedicated reentrancy pass (classic / read-only / cross-function) |
 | `known_exploit_matching` | Match loci against a known-exploit corpus, writes `known-exploit-matches.json` |
@@ -356,7 +357,7 @@ drive the fuzzers/provers, and triage counterexamples into confirmed findings.
 |---|---|
 | Prep / workspace | `test_prep`, `test_workspace`, `test_results` |
 | Invariant suite | `gen_invariants` (emits a runnable Foundry invariant suite under `<repo>/test/audit-core/`, seeded from the protocol's real actors/functions/invariants) |
-| Symbolic / formal | `halmos_check`, `smtcheck`, `certora_prep`, `scribble_arm`, `formal_verify` |
+| Symbolic / formal | `halmos_check`, `certora_prep`, `scribble_arm`, `formal_verify` (`smtcheck` moved to p3: what it emits is per-line triage, not a property discharge) |
 | Robustness | `mutation_test`, `gas_dos_test`, `fork_test`, `incentive_sim` |
 | Fuzzing | **baseline: Foundry's built-in invariant fuzzer** (`test_results` runs `forge test` over the generated suite, needs only `forge`, no echidna/medusa/halmos). Echidna / medusa layer on deeper campaigns via `test_workspace` when present |
 

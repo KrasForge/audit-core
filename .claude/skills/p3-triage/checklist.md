@@ -6,7 +6,7 @@ Call `set_phase("p3")` first. **Run every tool below whose precondition the targ
 
 > **p3 is the one fat phase.** `scan_all` runs *every* `*_scan` detector in one shot — across the **core** scanners below **and** the three specialized subphase skills (`p3-triage-erc`, `p3-triage-aa`, `p3-triage-crypto`). **Default to `scan_all`.** This checklist lists the orchestration tools + the `p3-scan:core` detectors; the specialized domains are gated into `p3-scan:{erc,aa,crypto}` and detailed in their subphase skills. Drop into a single group only for a targeted re-run.
 
-## MCP tools (54)
+## MCP tools (55)
 
 - [ ] `access_scan` — Phase 3.1.9: Access control (unprotected init, tx.origin auth, unguarded setters).
 - [ ] `accrual_scan` — Phase 3.1.53: Stale reward/interest accumulator ("sync before mutate").
@@ -51,6 +51,7 @@ Call `set_phase("p3")` first. **Run every tool below whose precondition the targ
 - [ ] `scan_all` — Phase 3.1.26: Run every source-level detector pass and merge into static-analysis.json.
 - [ ] `selfdestruct_scan` — Phase 3.1.51: EIP-6780 SELFDESTRUCT semantics.
 - [ ] `slippage_scan` — Phase 3.1.12a: spoofable slippage bound (non-zero minimum-out computed in-tx from a manipulable spot/preview read such as getAmountsOut / slot0 / previewRedeem / convertToAssets, instead of a caller parameter or oracle/TWAP).
+- [ ] `smtcheck` — Phase 3.1.6: Run solc's built-in SMTChecker (CHC/BMC) over the sources.
 - [ ] `spec_conformance_scan` — Phase 3.1.59.
 - [ ] `standard_static_analyzers` — Phase 3.1 — Static analysis: standard analyzers + custom patterns + bytecode + visualization.
 - [ ] `storage_scan` — Phase 3.1.24: Storage / memory safety (delete-mapping no-op, uninitialized pointer).
@@ -89,7 +90,7 @@ From `tools_report` / the Phase-0 pre-flight. A missing binary degrades graceful
 - [ ] `pyrometer` (Pyrometer) — install: `cargo install --git https://github.com/nascentxyz/pyrometer`
 - [ ] `semgrep` (Semgrep) — install: `pipx install semgrep   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `slither` (Slither) — install: `pipx install slither-analyzer   (or bash scripts/install-audit-toolchains.sh)`
-- [ ] `solc` (solc SMTChecker) — install: `pipx install solc-select && solc-select install 0.8.26 && solc-select use 0.8.26`
+- [ ] `solc` (solc SMTChecker) — install: `pipx install solc-select && solc-select install <the version the target's pragma pins>`
 - [ ] `solhint` (Solhint) — install: `npm install -g solhint   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `surya` (Surya) — install: `npm install -g surya   (or bash scripts/install-audit-toolchains.sh)`
 - [ ] `wake` (Wake) — install: `pipx install eth-wake   (or bash scripts/install-audit-toolchains.sh)`

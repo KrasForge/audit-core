@@ -87,7 +87,7 @@ its severities, and its per-detector logic.
 
 ## Tools
 
-`set_phase("p3")` keeps the orchestration group visible (15 tools, or 31 counting the
+`set_phase("p3")` keeps the orchestration group visible (16 tools, or 32 counting the
 always-on `core` utilities) and hides the 69 scanners. `scan_all` deliberately lives in
 `p3` rather than `p3-scan`, so it stays visible and still runs every curated pass. Full
 schemas are in the [MCP reference › p3](../mcp-reference.md), and the CLI names in
@@ -99,6 +99,7 @@ schemas are in the [MCP reference › p3](../mcp-reference.md), and the CLI name
 | `custom_pattern_matching` | Semgrep categories / CodeQL / custom Slither detectors, folds into `static-analysis.json` |
 | `bytecode_evm_analysis` | Bytecode / EVM analysis (Heimdall, Mythril bytecode, Panoramix) |
 | `mythril_analysis` | Mythril symbolic execution: its own pass, not part of `standard_static_analyzers`. Minutes per contract, self-caps at 10 targets |
+| `smtcheck` | solc's built-in SMTChecker (CHC/BMC): per-line overflow / underflow / divByZero / out-of-bounds / reachable-assert. Picks the newest cached solc the target pragmas all admit, probes which model-checker options that binary accepts, and folds one run row into `static-analysis.json` |
 | `viz_arch_extraction` | Visualization & architecture extraction, writes `visualizations.json` |
 | `scan_all` | Run every curated source-level `*_scan` pass in one shot |
 | `reentrancy` | Dedicated reentrancy pass (classic / read-only / cross-function) |

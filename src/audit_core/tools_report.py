@@ -181,8 +181,13 @@ TOOLS: list[ToolSpec] = [
     # completeness contract never prompted the auditor to install it. (#2325)
     ToolSpec("Scribble", "scribble", "Formal verification", ("p2", "p5"),
              install="npm install -g eth-scribble"),
+    # `solc-select use` is deliberately absent: since #3313 `smtcheck` picks the
+    # newest *cached* compiler the target's own pragmas admit and ignores which
+    # one PATH points at, so what matters is that the pinned version is
+    # installed, not that it is selected. One pinned 0.8.26 does not cover a
+    # `pragma solidity 0.8.7` target.
     ToolSpec("solc SMTChecker", "solc", "Formal verification", ("p3", "p5"),
-             install="pipx install solc-select && solc-select install 0.8.26 && solc-select use 0.8.26"),
+             install="pipx install solc-select && solc-select install <the version the target's pragma pins>"),
     # ── Metrics ──────────────────────────────────────────────────────────
     ToolSpec("tokei", "tokei", "Metrics", ("p1",),
              install="cargo install tokei"),
