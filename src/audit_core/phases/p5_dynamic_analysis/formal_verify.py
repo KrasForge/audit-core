@@ -92,8 +92,13 @@ def _call_tool(
     ``run_*`` is honoured.
     """
     if name == "halmos":
+        # This module IS the Certora-first policy: reaching here means it has
+        # already decided the fallback is warranted, and re-deciding from the
+        # *stored* summary would consult a previous run's verdict and could
+        # block the very escalation we are performing. (#3348)
         return run_halmos(
-            repo, invariants=invariants, output_dir=output_dir, skip_tools=skip_tools,
+            repo, invariants=invariants, output_dir=output_dir,
+            skip_tools=skip_tools, respect_primary=False,
         )
     if name == "certora":
         return run_certora(
@@ -168,6 +173,46 @@ def _dedupe_violations(items: list[dict]) -> list[dict]:
             seen.add(key)
         out.append(item)
     return out
+
+
+def primary_verdict_reason(p5_dir: Path | None) -> str:
+    """Why :data:`PRIMARY`'s *stored* verdict is unusable, or ``""`` when it is.
+
+    ``run_formal_verify`` holds :data:`FALLBACK` back until the primary prover
+    fails to deliver, but ``halmos_check`` is also exposed as a standalone tool
+    and is an *expected* p5 tool in the phase ledger — so the completeness
+    contract pushed an agent to run Halmos directly, and the Certora-first
+    policy was defeated by the surface rather than by a decision. Reading the
+    stored verdict here lets the tool apply the same policy however it is
+    invoked. (#3348)
+
+    Reconstructs the substance test :func:`degraded_reason` applies, from the
+    trimmed per-tool row ``formal-verification.json`` carries. An absent file
+    means the primary has not run, which is itself a reason to escalate.
+    """
+    if p5_dir is None:
+        return f"{PRIMARY} has not run"
+    path = Path(p5_dir) / "formal-verification.json"
+    try:
+        summary = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError, ValueError):
+        return f"{PRIMARY} has not run"
+    row = next(
+        (r for r in (summary.get("tools") or [])
+         if isinstance(r, dict) and r.get("tool") == PRIMARY),
+        None,
+    )
+    if row is None:
+        return f"{PRIMARY} has not run"
+    return degraded_reason({
+        "available": row.get("available"),
+        "ran": row.get("ran"),
+        "ok": row.get("ok"),
+        "skippedReason": row.get("skippedReason"),
+        # degraded_reason only asks whether either is non-empty.
+        "provenProperties": [None] * int(row.get("provenCount") or 0),
+        "violations": [None] * int(row.get("violationCount") or 0),
+    })
 
 
 def degraded_reason(result: dict) -> str:
@@ -334,6 +379,24 @@ def run_formal_verify(
             "toolsRun": sum(1 for row in tool_rows if row["ran"]),
         },
     }
+
+    # "0 proven, 0 violations" from a prover reads as a clean sheet, and a clean
+    # sheet from a prover reads as proof. Say which of the two it actually is.
+    # Keyed on the tools' own verdicts rather than on the input list, because a
+    # tool can synthesise checkable properties the input never carried. (#3348)
+    if proven_merged or violations_merged:
+        summary["skippedReason"] = ""
+    else:
+        checkable = len([i for i in invs if str(i.expression or "").strip()])
+        reasons = sorted({
+            row["skippedReason"] for row in tool_rows if row["skippedReason"]
+        })
+        summary["skippedReason"] = (
+            f"no tool returned a verdict, so NO property was decided: this is "
+            f"UNDECIDED, not verified. {checkable} of {len(invs)} invariant(s) "
+            f"carried a machine-checkable expression"
+            + (f". Reasons: {'; '.join(reasons)}" if reasons else "")
+        )
 
     if p5_dir is not None:
         _fold_all(p5_dir, results)

@@ -530,3 +530,192 @@ class TestDegradedReason:
 
     def test_unavailable_without_a_reason_still_reports_one(self) -> None:
         assert fv.degraded_reason({"available": False}) == "not available"
+
+
+class TestFormalLaneReadsConsolidatedInvariants:
+    """The formal tools must read the artefact that carries expressions. (#3348)
+
+    Every formal command loaded `p2_threat_modeling/invariants.json`, where
+    `expression` is empty by construction because no p2 tool can write one. So
+    certora_prep, scribble_arm, formal_verify and halmos_check each submitted
+    nothing to a solver and reported success, while
+    `p5_dynamic_analysis/invariants-consolidated.json` — merging p2 + p4-untested
+    + p5-derived + p6-violated — sat next to them carrying real expressions.
+    Only invariant_suite was reading it.
+    """
+
+    def _dirs(self, tmp_path):
+        p2 = tmp_path / "p2_threat_modeling"
+        p5 = tmp_path / "p5_dynamic_analysis"
+        p2.mkdir(parents=True)
+        p5.mkdir(parents=True)
+        return p2, p5
+
+    def test_prefers_consolidated_over_p2(self, tmp_path):
+        from audit_core.cli import _load_formal_invariants
+        p2, p5 = self._dirs(tmp_path)
+        (p2 / "invariants.json").write_text(json.dumps(
+            {"accounting": [{"id": "A-1", "description": "prose", "expression": ""}]}))
+        (p5 / "invariants-consolidated.json").write_text(json.dumps(
+            {"invariants": [{"id": "INV-001", "description": "solvency",
+                             "expression": "totalAssets() >= 0"}]}))
+        data = _load_formal_invariants(None, tmp_path, "certora-prep")
+        assert data.get("invariants"), "must read the consolidated artefact"
+        assert data["invariants"][0]["expression"] == "totalAssets() >= 0"
+
+    def test_falls_back_to_p2_when_not_consolidated(self, tmp_path):
+        from audit_core.cli import _load_formal_invariants
+        p2, _ = self._dirs(tmp_path)
+        (p2 / "invariants.json").write_text(json.dumps(
+            {"accounting": [{"id": "A-1", "description": "prose", "expression": ""}]}))
+        data = _load_formal_invariants(None, tmp_path, "certora-prep")
+        assert data.get("accounting"), "must still degrade to the p2 artefact"
+
+    def test_consolidated_shape_parses_into_invariants(self, tmp_path):
+        """The flat list parses, and protocol notation is rebound onto `target`.
+
+        p2 authors against the contract's own vocabulary so the threat model
+        stays readable, but `_looks_checkable` requires a `target.` member
+        access — so every such expression was blanked and the formal lane got
+        nothing even when p2 had authored it. (#3348)
+        """
+        from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
+            invariants_from_artefacts,
+        )
+        invs = invariants_from_artefacts(
+            {"invariants": [{"id": "INV-001", "description": "solvency",
+                             "expression": "totalAssets() >= 0"}]})
+        assert [i.expression for i in invs] == ["target.totalAssets() >= 0"]
+
+    def test_protocol_notation_survives_the_gate(self):
+        """The custody idiom p2 actually writes must reach a solver."""
+        from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
+            invariants_from_artefacts,
+        )
+        invs = invariants_from_artefacts({"invariants": [
+            {"id": "I-18", "description": "custody covers the ledger",
+             "expression": "totalTokensCommitted() <= address(this).balance"}]})
+        assert invs[0].expression == (
+            "target.totalTokensCommitted() <= address(target).balance")
+
+    def test_already_qualified_is_untouched(self):
+        from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
+            invariants_from_artefacts,
+        )
+        invs = invariants_from_artefacts({"invariants": [
+            {"id": "I-1", "description": "d",
+             "expression": "target.totalAssets() >= target.totalDebt()"}]})
+        assert invs[0].expression == "target.totalAssets() >= target.totalDebt()"
+
+    def test_prose_is_still_rejected(self):
+        """Rebinding must not turn a sentence into a ParserError."""
+        from audit_core.phases.p5_dynamic_analysis.invariant_harness import (
+            invariants_from_artefacts,
+        )
+        invs = invariants_from_artefacts({"invariants": [
+            {"id": "I-2", "description": "d",
+             "expression": "Only the admin can upgrade the target, see docs 4."}]})
+        assert invs[0].expression == ""
+
+    def test_empty_expressions_are_reported_not_passed(self, tmp_path):
+        """A formal summary with no verdict must say UNDECIDED, not clean."""
+        from audit_core.phases.p5_dynamic_analysis.formal_verify import (
+            run_formal_verify,
+        )
+        repo = tmp_path / "repo"
+        (repo / "src").mkdir(parents=True)
+        (repo / "src" / "V.sol").write_text(
+            "pragma solidity 0.8.0;\ncontract V { uint256 public x; }\n")
+        summary = run_formal_verify(
+            repo, invariants_data={"accounting": [
+                {"id": "A-1", "description": "prose only", "expression": ""}]},
+            tools=("certora",), skip_tools=True, output_dir=None,
+        )
+        assert summary["counts"]["proven"] == 0
+        assert "UNDECIDED" in summary["skippedReason"], (
+            "0 proven / 0 violations from a prover must not read as a clean sheet"
+        )
+
+
+class TestHalmosIsHeldBackUntilCertoraDegrades:
+    """The fallback policy has to hold however halmos is invoked. (#3348)
+
+    run_formal_verify already leads with Certora and escalates to Halmos only
+    when it fails to deliver. But halmos_check is ALSO a standalone MCP/CLI
+    tool and an *expected* p5 tool in the phase ledger, so the completeness
+    contract asked an agent to run it directly — and the policy was defeated by
+    the surface rather than by a decision. Halmos duplicates much of Certora's
+    coverage at a far higher wall-clock cost.
+    """
+
+    def _p5(self, tmp_path, **row):
+        p5 = tmp_path / "p5_dynamic_analysis"
+        p5.mkdir(exist_ok=True)
+        base = {"tool": "certora", "available": True, "ran": True, "ok": True,
+                "skippedReason": "", "provenCount": 3, "violationCount": 0}
+        base.update(row)
+        (p5 / "formal-verification.json").write_text(json.dumps({"tools": [base]}))
+        return p5
+
+    def _repo(self, tmp_path):
+        repo = tmp_path / "repo"
+        (repo / "src").mkdir(parents=True)
+        (repo / "src" / "V.sol").write_text(
+            "pragma solidity 0.8.0;\ncontract V { uint256 public x; }\n")
+        return repo
+
+    def test_a_usable_certora_verdict_holds_halmos_back(self, tmp_path):
+        from audit_core.phases.p5_dynamic_analysis.halmos_harness import run_halmos
+        res = run_halmos(self._repo(tmp_path),
+                         output_dir=self._p5(tmp_path))
+        assert res["ran"] is False
+        assert "fallback" in res["skippedReason"]
+        assert "certora already delivered" in res["skippedReason"]
+
+    def test_a_certora_run_that_discharged_nothing_escalates(self, tmp_path):
+        """Exit code 0 is not a verdict — 46 of 47 `assert true` rules once
+        passed. A prover that proves nothing must not switch the fallback off."""
+        from audit_core.phases.p5_dynamic_analysis.formal_verify import (
+            primary_verdict_reason,
+        )
+        p5 = self._p5(tmp_path, provenCount=0, violationCount=0)
+        assert "discharged nothing" in primary_verdict_reason(p5)
+
+    def test_an_unavailable_certora_escalates(self, tmp_path):
+        from audit_core.phases.p5_dynamic_analysis.formal_verify import (
+            primary_verdict_reason,
+        )
+        p5 = self._p5(tmp_path, available=False, ran=False, ok=False,
+                      skippedReason="CERTORAKEY not set", provenCount=0)
+        assert primary_verdict_reason(p5) == "CERTORAKEY not set"
+
+    def test_certora_never_having_run_escalates(self, tmp_path):
+        from audit_core.phases.p5_dynamic_analysis.formal_verify import (
+            primary_verdict_reason,
+        )
+        assert primary_verdict_reason(tmp_path) == "certora has not run"
+        assert primary_verdict_reason(None) == "certora has not run"
+
+    def test_respect_primary_false_overrides(self, tmp_path):
+        from audit_core.phases.p5_dynamic_analysis.halmos_harness import run_halmos
+        res = run_halmos(self._repo(tmp_path), output_dir=self._p5(tmp_path),
+                         respect_primary=False)
+        assert "certora already delivered" not in (res.get("skippedReason") or "")
+
+    def test_formal_verify_escalation_is_not_blocked_by_a_stale_summary(
+            self, tmp_path, monkeypatch):
+        """run_formal_verify IS the policy; re-deciding from the stored summary
+        would consult a PREVIOUS run and could block the very escalation it is
+        performing."""
+        from audit_core.phases.p5_dynamic_analysis import formal_verify as fv
+        seen = {}
+
+        def _fake_halmos(repo, **kw):
+            seen.update(kw)
+            return {"tool": "halmos", "available": True, "ran": True, "ok": True,
+                    "violations": [], "provenProperties": [], "testRuns": []}
+
+        monkeypatch.setattr(fv, "run_halmos", _fake_halmos)
+        fv._call_tool("halmos", self._repo(tmp_path), invariants=[],
+                      engine="z3", output_dir=self._p5(tmp_path), skip_tools=False)
+        assert seen.get("respect_primary") is False

@@ -422,7 +422,18 @@ class TestRun:
         monkeypatch.setattr(cs.shutil, "which", lambda name: "/usr/bin/certoraRun")
         monkeypatch.setenv("CERTORAKEY", "secret")
         monkeypatch.setattr(cs, "run", lambda *a, **k: _Proc())
-        res = cs.run_certora(repo)
+        res = cs.run_certora(
+            repo,
+            # A real run reaches the prover with at least one encodable
+            # invariant; without one the spec holds no live rule and the
+            # run is now correctly reported as deciding nothing. These
+            # tests are about verdict folding. (#3348)
+            invariants=[
+                Invariant("solvency", "totalAssets() >= 0", "solvent"),
+                Invariant("no_free_withdraw", "totalAssets() >= 0",
+                          "no free withdraw"),
+            ],
+        )
         assert res["available"] is True and res["ran"] is True and res["ok"] is False
         assert res["violations"][0]["property"] == "no_free_withdraw"
         assert res["violations"][0]["tool"] == "certora"
@@ -440,7 +451,15 @@ class TestRun:
         monkeypatch.setattr(cs.shutil, "which", lambda name: "/usr/bin/certoraRun")
         monkeypatch.setenv("CERTORAKEY", "secret")
         monkeypatch.setattr(cs, "run", lambda *a, **k: _Proc())
-        res = cs.run_certora(repo)
+        res = cs.run_certora(
+            repo,
+            # A real run reaches the prover with at least one encodable
+            # invariant; without one the spec holds no live rule and the
+            # run is now correctly reported as deciding nothing. These
+            # tests are about verdict folding. (#3348)
+            invariants=[Invariant("solvency", "totalAssets() >= 0",
+                                  "solvent")],
+        )
         assert res["ok"] is True and res["violations"] == []
         assert res["provenProperties"][0]["property"] == "solvency"
         assert res["provenProperties"][0]["tool"] == "certora"
@@ -462,7 +481,15 @@ class TestRun:
         monkeypatch.setattr(cs.shutil, "which", lambda name: "/usr/bin/certoraRun")
         monkeypatch.setenv("CERTORAKEY", "secret")
         monkeypatch.setattr(cs, "run", lambda *a, **k: _Proc())
-        res = cs.run_certora(repo)
+        res = cs.run_certora(
+            repo,
+            # A real run reaches the prover with at least one encodable
+            # invariant; without one the spec holds no live rule and the
+            # run is now correctly reported as deciding nothing. These
+            # tests are about verdict folding. (#3348)
+            invariants=[Invariant("solvency", "totalAssets() >= 0",
+                                  "solvent")],
+        )
         assert res["ran"] is True
         assert res["ok"] is False
         assert res["violations"] == []

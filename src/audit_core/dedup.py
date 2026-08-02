@@ -92,18 +92,28 @@ def _split_affected(finding: dict) -> tuple[str, str]:
 
 
 def _raw_file(finding: dict) -> str:
-    """The finding's best available file path, unnormalized.
+    """The finding's best available *source* path, unnormalized.
 
-    Falls back to parsing ``affectedCode`` / ``location`` and then the PoC file
-    when there is no explicit ``file`` field.
+    Falls back to parsing ``affectedCode`` / ``location`` when there is no
+    explicit ``file`` field. Both name a location in the audited code.
+
+    It used to fall back once more, to ``poc.file`` — and that is not a code
+    locus at all. A PoC path records how the *exploits* were organised, and
+    several findings deliberately share one test file, so p6 grouping several
+    bugs into ``Exploit_DutchMisc.t.sol`` made them one locus. p7 writes records
+    without ``file``, so on a real run every one of them took this fallback and
+    p8's ``report_prep`` collapsed 80 findings to 64, silently dropping three
+    Highs and five Mediums. ``_split_by_file`` cannot rescue it either: the
+    records genuinely do share that path.
+
+    A finding with no source locus now yields ``""``, which
+    :func:`merge_findings_by_locus` already treats as unmergeable — the correct
+    outcome, since a locus-less finding is exactly one we cannot prove is a
+    duplicate of anything. (#3348)
     """
     raw = _get(finding, "file")
     if not raw:
         raw, _ = _split_affected(finding)
-    if not raw:
-        poc = finding.get("poc")
-        if isinstance(poc, dict):
-            raw = str(poc.get("file") or "").strip()
     return raw or ""
 
 

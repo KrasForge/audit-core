@@ -45,6 +45,15 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from audit_core.models import InvariantSuite, InvariantSuiteFile
+from audit_core.phases.p5_dynamic_analysis.harness_shim import (
+    SHIM_FILENAME as TEST_SHIM_FILE,
+)
+from audit_core.phases.p5_dynamic_analysis.harness_shim import (
+    invariant_base_import,
+    needs_shim,
+    shim_source,
+    test_import,
+)
 from audit_core.phases.p5_dynamic_analysis.invariant_harness import _contract_body
 from audit_core.runner import audit_core_test_dir
 
@@ -470,15 +479,26 @@ def render_foundry(
         f"    }}"
         for p in props
     )
-    # forge-std gained StdInvariant late; a vendored copy that predates it has
-    # no such file, and importing it fails the build outright. Without it the
-    # properties still assert — only the fuzzer's target registration is
-    # unavailable, so say so rather than emitting an import that cannot resolve.
-    inherit = f"{'StdInvariant' if std_invariant else SHIM_CONTRACT}, Test"
-    std_import = (
-        'import "forge-std/StdInvariant.sol";\n' if std_invariant
-        else f'import "./{SHIM_FILE}";\n'
-    )
+    # Two independent reasons the real forge-std may be unusable, and they
+    # compose. (1) A vendored copy predating StdInvariant has no such file.
+    # (2) forge-std requires >=0.8, so on a pre-0.8 target NOTHING from it can
+    # be imported — including Test.sol, which every one of these renderers used
+    # to import unconditionally. That second case is why a fully-encoded suite
+    # was silently discarded on a 0.6.12 target: 24 properties encoded, then
+    # `{"status": "compile-failed", "files": 0}` and the file deleted. The
+    # pre-0.8 shim in harness_shim already reproduces the slice of forge-std
+    # these harnesses use, and carries StdInvariant itself. (#3278, #3348)
+    if needs_shim(pragma):
+        inherit = "Test"                       # the shim's Test carries StdInvariant
+        std_import = ""
+        test_import_line = f'{invariant_base_import(pragma)}\n'
+    else:
+        inherit = f"{'StdInvariant' if std_invariant else SHIM_CONTRACT}, Test"
+        std_import = (
+            'import "forge-std/StdInvariant.sol";\n' if std_invariant
+            else f'import "./{SHIM_FILE}";\n'
+        )
+        test_import_line = 'import "forge-std/Test.sol";\n'
     register = "        targetContract(address(target));\n"
     handler_decl, handler_hook, handler_bind, handler_import = _handler_parts(props)
     return f"""// SPDX-License-Identifier: MIT
@@ -486,8 +506,7 @@ def render_foundry(
 // re-run `audit-core invariant-suite <repo>` after editing the invariants.
 pragma solidity {pragma};
 
-import "forge-std/Test.sol";
-{std_import}{handler_import}{_import_line(target_import)}
+{test_import_line}{std_import}{handler_import}{_import_line(target_import)}
 /// @notice Consolidated invariants, asserted against a fixture you already have.
 /// @dev Bind it by implementing the one hook, e.g.
 ///        contract MyInvariants is ConsolidatedInvariants {{
@@ -564,7 +583,7 @@ def render_halmos(
 // Run: halmos --contract HalmosConsolidated
 pragma solidity {pragma};
 
-import "forge-std/Test.sol";
+{test_import(pragma)}
 {handler_import}{_import_line(target_import)}
 /// @notice Halmos symbolic checks over the consolidated invariants.
 abstract contract HalmosConsolidated is Test {{
@@ -598,7 +617,7 @@ def render_regression(props: Sequence[Property], pragma: str) -> str:
 // branch has to pass, not a campaign looking for something new.
 pragma solidity {pragma};
 
-import "forge-std/Test.sol";
+{test_import(pragma)}
 {handler_import}
 abstract contract RegressionInvariants is Test {{
 {handler_decl}{handler_hook}
@@ -859,7 +878,11 @@ def build(
         "HalmosConsolidated.t.sol": render_halmos(
             props, target, pragma, target_import=target_import),
     }
-    if not std_invariant:
+    if needs_shim(pragma):
+        # The pre-0.8 shim supplies Test *and* StdInvariant, so the
+        # StdInvariant-only shim would be a duplicate declaration.
+        sources[TEST_SHIM_FILE] = shim_source(pragma)
+    elif not std_invariant:
         sources[SHIM_FILE] = render_std_invariant_shim(pragma)
     if any("handler." in p.expression for p in props):
         sources[HANDLER_FILE] = render_handler(
@@ -997,12 +1020,24 @@ def run_invariant_suite(
             result.testDir = ""
             result.files = []
             result.buildError = error
-            result.notes = (
-                f"the generated harness did not compile and was removed rather "
-                f"than left in the target's test tree, where a build error "
-                f"breaks every other test in the workspace: {error}"
+            # Encoding N properties and then shipping none is a LOSS, not a
+            # status. It read as routine for exactly as long as the count lived
+            # only in `encoded`, so state it in its own field and say the number
+            # out loud in the note and the log. (#3348)
+            result.lostProperties = result.encoded
+            lost = (
+                f"{result.encoded} property/properties encoded into real "
+                f"assertions and were LOST. " if result.encoded else ""
             )
-            log(PHASE, f"harness removed, did not compile: {error}")
+            result.notes = (
+                f"{lost}The generated harness did not compile and was removed "
+                f"rather than left in the target's test tree, where a build "
+                f"error breaks every other test in the workspace. This is a "
+                f"generator failure, not a verdict about the target: nothing "
+                f"was checked. Build error: {error}"
+            )
+            log(PHASE, f"LOST {result.encoded} encoded property/properties: "
+                       f"harness removed, did not compile: {error}")
             return result
         result.buildVerified = True
 

@@ -1676,3 +1676,74 @@ class TestManualFindingsAreARecordSource:
             validated_findings={"findings": [], "candidates": []},
             manual_findings=None,
         ) == []
+
+
+class TestRecordKindSeparatesFindingsFromBookkeeping:
+    """Only a defect may be counted as a finding. (#3348)
+
+    Everything reaching p7 is re-keyed into the positional CAND-NNN namespace,
+    which erases provenance. One run produced 148 records of which only 105 were
+    findings: 17 were p5 property-violation rows and 26 were p6 scaffold
+    artefacts keyed to a file path. Counted naively that publishes ~1.4x the
+    real total and grades harness paths as bugs.
+    """
+
+    def test_ordinary_finding(self):
+        from audit_core.phases.p7_severity_triage.manual_severity_judgment import (
+            _record_kind,
+        )
+        assert _record_kind(
+            {"id": "CAND-001", "sourceId": "F-008",
+             "title": "Permissionless finalize mints LP against a seeded pair"}
+        ) == "finding"
+
+    def test_p5_property_row(self):
+        from audit_core.phases.p7_severity_triage.manual_severity_judgment import (
+            _record_kind,
+        )
+        assert _record_kind(
+            {"id": "CAND-110", "sourceId": "DYN-004", "title": "I-18 violated"}
+        ) == "property-violation"
+
+    def test_p6_scaffold_artifact(self):
+        from audit_core.phases.p7_severity_triage.manual_severity_judgment import (
+            _record_kind,
+        )
+        assert _record_kind(
+            {"id": "CAND-130", "sourceId": "", "title": "Exploit_CAND_012.t.sol"}
+        ) == "scaffold-artifact"
+
+    def test_prose_title_mentioning_a_file_is_still_a_finding(self):
+        """A real title is prose; it must not be misread as an artefact path."""
+        from audit_core.phases.p7_severity_triage.manual_severity_judgment import (
+            _record_kind,
+        )
+        assert _record_kind(
+            {"id": "CAND-002", "sourceId": "F-019",
+             "title": "Fee-on-transfer freezes finalize in DutchAuction.sol"}
+        ) == "finding"
+
+    def test_unclassifiable_defaults_to_finding(self):
+        """Over-reporting a row is recoverable; losing a real finding is not."""
+        from audit_core.phases.p7_severity_triage.manual_severity_judgment import (
+            _record_kind,
+        )
+        assert _record_kind({"id": "CAND-077"}) == "finding"
+
+    def test_explicit_kind_is_respected(self):
+        from audit_core.phases.p7_severity_triage.manual_severity_judgment import (
+            _record_kind,
+        )
+        assert _record_kind(
+            {"id": "CAND-003", "recordKind": "property-violation"}
+        ) == "property-violation"
+
+    def test_real_findings_property_filters(self):
+        from audit_core.models import TriagedFinding, TriagedFindings
+        tf = TriagedFindings(findings=[
+            TriagedFinding(id="CAND-001", recordKind="finding"),
+            TriagedFinding(id="CAND-110", recordKind="property-violation"),
+            TriagedFinding(id="CAND-130", recordKind="scaffold-artifact"),
+        ])
+        assert len(tf.findings) == 3
+        assert [f.id for f in tf.realFindings] == ["CAND-001"]

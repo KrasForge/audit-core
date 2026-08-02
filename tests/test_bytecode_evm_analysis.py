@@ -2146,3 +2146,89 @@ class TestBytecodeSeverityCaseFolding:
         assert _sev_rank("") == 0
         assert _sev_rank(None) == 0
         assert _sev_rank("wat") == 0
+
+
+class TestBudgetAndDecompilerGating:
+    """A bounded pass that keeps what it finished. (#3348)
+
+    Per-target and per-tool timeouts existed but nothing bounded the *pass*, so
+    ~225 decompiles ran until an external 40-minute cap killed the tool — and
+    because runs were only folded at the end, every completed decompile went
+    with it. On a source-available target that whole cost bought a weaker view
+    of code that was already readable.
+    """
+
+    def _repo(self, tmp_path):
+        repo = tmp_path / "repo"
+        (repo / "contracts").mkdir(parents=True)
+        (repo / "contracts" / "V.sol").write_text(
+            "pragma solidity 0.8.0;\ncontract V { uint256 public x; }\n")
+        return repo
+
+    #: One collected target, so the pass gets past its "nothing to analyse"
+    #: early return and into the staging loop this test is about.
+    _FAKE_BYTECODES = [{"label": "V", "bytecode": "0x6080604052348015"}]
+
+    def test_source_available_holds_back_decompilers(self, tmp_path):
+        from audit_core.phases.p3_automated_triage import bytecode_evm_analysis as b
+        repo = self._repo(tmp_path)
+        # Pretend every binary resolves. A tool that is genuinely absent is
+        # reported as unavailable *before* the held-back branch is reached — the
+        # more actionable of the two reasons — so without this the test asserts
+        # on which binaries the machine happens to have rather than on the
+        # gating logic, and passes locally while failing on CI.
+        with patch.object(b, "which", lambda name: f"/usr/bin/{name}"), \
+                patch.object(b, "_collect_bytecodes",
+                             return_value=self._FAKE_BYTECODES):
+            res = b.run_bytecode_evm_analysis(
+                repo, {"inScope": ["contracts/V.sol"]}, {}, {},
+                budget_seconds=60,
+            )
+        held = {r.tool: r for r in res.runs if r.tool in b._DECOMPILER_TOOLS}
+        assert held, "expected at least one decompiler stage to be recorded"
+        for tool, run in held.items():
+            assert run.status == "skipped", f"{tool} should be held back"
+            assert run.skippedReason, f"{tool} must say why it was held back"
+            assert "source" in run.skippedReason
+
+    def test_env_override_forces_decompilers_on(self, tmp_path, monkeypatch):
+        from audit_core.phases.p3_automated_triage.bytecode_evm_analysis import (
+            _source_is_available,
+        )
+        monkeypatch.setenv("AUDIT_CORE_BYTECODE_DECOMPILERS", "1")
+        repo = self._repo(tmp_path)
+        # The gate itself still reports source as present; the override is what
+        # decides, so the two facts stay separable.
+        assert _source_is_available(repo, {"inScope": ["contracts/V.sol"]})
+
+    def test_exhausted_budget_keeps_completed_runs(self, tmp_path):
+        """The loss was discarding finished work, not the timeout itself."""
+        from audit_core.phases.p3_automated_triage import bytecode_evm_analysis as b
+        repo = self._repo(tmp_path)
+        # A zero budget means every stage is out of budget from the start.
+        with patch.object(b, "_collect_bytecodes",
+                          return_value=self._FAKE_BYTECODES):
+            res = b.run_bytecode_evm_analysis(
+                repo, {"inScope": ["contracts/V.sol"]}, {}, {},
+                budget_seconds=0,
+            )
+        skipped = [r for r in res.runs if r.status == "skipped"]
+        assert skipped, "out-of-budget tools must be recorded, not omitted"
+        budget_skips = [r for r in skipped if "budget" in (r.skippedReason or "")]
+        assert budget_skips, "the budget must be named as the reason"
+        assert any(
+            "partial" in (r.coverageLimitation or "") for r in res.runs
+        ), "a truncated pass must record its coverage limitation"
+
+    def test_source_detection(self, tmp_path):
+        from audit_core.phases.p3_automated_triage.bytecode_evm_analysis import (
+            _source_is_available,
+        )
+        repo = self._repo(tmp_path)
+        assert _source_is_available(repo, {"inScope": ["contracts/V.sol"]})
+        assert _source_is_available(repo, {})          # falls back to rglob
+        bare = tmp_path / "bare"
+        bare.mkdir()
+        assert not _source_is_available(bare, {}), (
+            "a bytecode-only target must still get the decompilers"
+        )

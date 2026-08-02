@@ -100,6 +100,77 @@ def test_mcp_wiring(tmp_path) -> None:
 # executed coverage. `_flatten` and `_minimal` are pure Python and the
 # truncation path returns before `_enumerate` is ever reached, so all three are
 # testable without the solver — only the cut-set enumeration itself needs it.
+#
+# Three later tests (#3313) crossed that line: they force `HAS_CLINGO = True`
+# and then call through to `clingo.Control()`, which raises `NameError` on any
+# runner without the extra. Setting the flag does not make the library exist,
+# so CI went red on all three interpreters. They are about decomposition,
+# origin labelling and the notes — not about solving — so they substitute the
+# reference enumerator below and keep running everywhere. (#3348)
+
+
+def _enumerate_without_clingo(facts: str) -> list[frozenset[int]]:
+    """A pure-Python enumerator for the fact language ``_flatten`` emits.
+
+    Not a stub that returns a canned answer: the language is small and total
+    (``leaf/1``, ``or_node/1``, ``and_node/1``, ``child/2``, ``root/1``) so this
+    computes the same achieve-sets the ASP program does — an OR node is the
+    union of its children's sets, an AND node their cross-product union, and a
+    node that emitted no fact is unsatisfiable and blocks its branch, which is
+    how ``_flatten`` encodes a mitigated/DEFENSE subtree.
+    ``test_the_reference_enumerator_matches_clingo`` pins the equivalence
+    wherever the real solver is installed.
+    """
+    leaves: set[int] = set()
+    or_nodes: set[int] = set()
+    and_nodes: set[int] = set()
+    children: dict[int, list[int]] = {}
+    root: int | None = None
+    for raw in facts.splitlines():
+        line = raw.strip().rstrip(".")
+        for name, sink in (("leaf", leaves), ("or_node", or_nodes),
+                           ("and_node", and_nodes)):
+            if line.startswith(f"{name}("):
+                sink.add(int(line[len(name) + 1:-1]))
+                break
+        else:
+            if line.startswith("child("):
+                parent, child = line[len("child("):-1].split(",")
+                children.setdefault(int(parent), []).append(int(child))
+            elif line.startswith("root("):
+                root = int(line[len("root("):-1])
+
+    def achieve(node: int) -> list[frozenset[int]]:
+        if node in leaves:
+            return [frozenset({node})]
+        kids = children.get(node, [])
+        if node in or_nodes:
+            return [s for k in kids for s in achieve(k)]
+        if node in and_nodes:
+            combos: list[frozenset[int]] = [frozenset()]
+            for k in kids:
+                ksets = achieve(k)
+                if not ksets:          # a blocked branch makes the AND unsatisfiable
+                    return []
+                combos = [c | s for c in combos for s in ksets]
+            return combos
+        return []                      # emitted no fact → unsatisfiable
+
+    return [] if root is None else achieve(root)
+
+
+@pytest.mark.skipif(not ata.HAS_CLINGO, reason="clingo not installed")
+def test_the_reference_enumerator_matches_clingo() -> None:
+    """The double is only trustworthy if it agrees with the solver it replaces."""
+    for tree in (_TM["attackTrees"][0]["root"],
+                 {"goal": "g", "type": "AND", "children": [
+                     {"goal": "a", "type": "OR", "children": [
+                         {"goal": "a1", "type": "LEAF"},
+                         {"goal": "a2", "type": "LEAF"}]},
+                     {"goal": "b", "type": "LEAF"}]}):
+        facts = "\n".join(_flatten(tree)[0])
+        assert (sorted(map(sorted, _minimal(_enumerate_without_clingo(facts))))
+                == sorted(map(sorted, _minimal(ata._enumerate(facts)))))
 
 
 def test_flatten_or_tree_emits_or_node() -> None:
@@ -173,6 +244,7 @@ def test_oversized_or_tree_is_decomposed_not_dropped(
     # away the only tree derived from the target while keeping a generic
     # template's results. (#2507, #3313)
     monkeypatch.setattr(ata, "HAS_CLINGO", True)
+    monkeypatch.setattr(ata, "_enumerate", _enumerate_without_clingo)
     leaves = [{"goal": f"leaf-{i}", "type": "LEAF", "feasibility": "high"}
               for i in range(ata._MAX_LEAVES + 1)]
     tm = {"attackTrees": [{"id": "boundary-derived", "root": {
@@ -208,6 +280,7 @@ def test_scenarios_record_whether_they_describe_this_target(
     Reporting both without distinction let five flash-loan-governance scenarios
     stand as the analysis of a Cosmos bridge. (#3313)"""
     monkeypatch.setattr(ata, "HAS_CLINGO", True)
+    monkeypatch.setattr(ata, "_enumerate", _enumerate_without_clingo)
     leaf = {"goal": "l", "type": "LEAF", "feasibility": "high"}
     tm = {"attackTrees": [
         {"id": "governance-takeover", "protocolType": "governance",
@@ -224,6 +297,7 @@ def test_scenarios_record_whether_they_describe_this_target(
 
 def test_an_all_template_run_says_so(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(ata, "HAS_CLINGO", True)
+    monkeypatch.setattr(ata, "_enumerate", _enumerate_without_clingo)
     leaf = {"goal": "l", "type": "LEAF", "feasibility": "high"}
     tm = {"attackTrees": [
         {"id": "governance-takeover", "protocolType": "governance",

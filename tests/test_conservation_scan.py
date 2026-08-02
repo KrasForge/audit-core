@@ -172,3 +172,18 @@ class TestWithheldSources:
         }
         """
         assert find_conservation_issues([("Receiver.sol", src)]) == []
+
+
+def test_findings_carry_their_source_file():
+    """A finding with no ``file`` is unroutable. (#3348)
+
+    Every conservation finding shipped with ``file: ""``, so the locus survived
+    only in the description prose: `validate` errored on it, the cross-tier
+    dedup could not key it, and the p8 renderer had nothing to anchor.
+    """
+    findings = scan_findings([("contracts/Token.sol", INFLATE)])
+    assert findings, "expected an inflation finding on this fixture"
+    for f in findings:
+        assert f.file == "contracts/Token.sol", (
+            f"finding must name its source file, got {f.file!r}"
+        )

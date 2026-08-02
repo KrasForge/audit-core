@@ -682,7 +682,6 @@ class Invariant:
     expression: str = ""   # a Solidity bool expression, e.g. "t.a() >= t.b()"
     description: str = ""
 
-
 def ghost_invariants(
     entry_points: list[EntryPoint],
     source_text: str,
@@ -1906,6 +1905,44 @@ _TARGET_MEMBER_RE = re.compile(r"\btarget\s*\.\s*[A-Za-z_]")
 _EXPR_ONLY_RE = re.compile(r"^[A-Za-z0-9_\s.,()\[\]+\-*/%<>=!&|^~'\"]+$")
 
 
+#: Names that may appear as a bare call in a rebound expression: Solidity
+#: builtins, casts, and the receivers a generated harness already binds. Kept in
+#: step with ``invariant_suite._CALLABLE_WITHOUT_TARGET``.
+_CALLABLE_WITHOUT_TARGET = frozenset({
+    "address", "uint256", "uint128", "uint64", "uint32", "uint8", "int256",
+    "bool", "bytes32", "bytes", "string", "keccak256", "sha256", "ecrecover",
+    "abi", "require", "assert", "type", "IERC20", "IERC721", "IERC1155",
+    "payable", "new", "target", "handler", "this",
+})
+_BARE_CALL_RE = re.compile(r"(?<![.\w])([A-Za-z_]\w*)\s*\(")
+
+
+def _qualify_bare_calls(expr: str) -> str:
+    """Qualify bare member calls in *expr* as calls through ``target``.
+
+    p2 authors an invariant against the contract's own vocabulary
+    (``totalTokensCommitted() <= address(this).balance``) because the threat
+    model has to stay readable. The generated harness binds one receiver, so the
+    assertion has to read ``target.totalTokensCommitted()``. Without this
+    translation every protocol-notation expression failed ``_looks_checkable``
+    and the formal lane got nothing to verify.
+
+    Conservative: only a bare ``name(`` that is not a Solidity builtin, cast or
+    already-bound receiver is qualified, and ``address(this)`` is rewritten to
+    ``address(target)`` so the custody idiom survives. The caller re-gates the
+    result, so a bad rewrite degrades to "not checkable" rather than to a
+    ParserError that would take the whole suite down. (#3348)
+    """
+    if not expr:
+        return expr
+    out = re.sub(r"\baddress\s*\(\s*this\s*\)", "address(target)", expr)
+    return _BARE_CALL_RE.sub(
+        lambda m: (m.group(0) if m.group(1) in _CALLABLE_WITHOUT_TARGET
+                   else f"target.{m.group(0)}"),
+        out,
+    )
+
+
 def _looks_checkable(text: str) -> bool:
     """True when *text* is a Solidity boolean expression the suite can assert.
 
@@ -1981,8 +2018,18 @@ def invariants_from_artefacts(data: dict) -> list[Invariant]:
                 # this field and was asserted verbatim — a ParserError that kills
                 # the whole suite while coverage still counts it. p5 asserts
                 # nothing it has not itself judged compilable. (#2243)
+                # p2 writes expressions in the protocol's OWN vocabulary — bare
+                # member names, `commitmentsTotal <= address(this).balance` —
+                # because the threat model has to stay readable by a human.
+                # `_looks_checkable` demands a `target.` member access, so every
+                # such expression was blanked here and the formal lane received
+                # zero checkable properties even when p2 had authored them.
+                # `invariant_suite` solved this with `rebind_expression`; the
+                # same translation belongs on this path, which is the one the
+                # Certora/Scribble/Halmos generators read. (#3313, #3348)
                 if str(expr).strip() and not _looks_checkable(str(expr)):
-                    expr = ""
+                    rebound = _qualify_bare_calls(str(expr))
+                    expr = rebound if _looks_checkable(rebound) else ""
                 desc = (entry.get("description") or entry.get("property")
                         or entry.get("statement") or "")
                 # p2's InvariantEntry has no expression/solidity/check field: the

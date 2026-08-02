@@ -16,6 +16,7 @@ import os
 import re
 import shutil
 import tempfile
+import time
 from collections import Counter, defaultdict
 from math import log2
 from pathlib import Path
@@ -2927,6 +2928,37 @@ def _build_notes(
     return "; ".join(parts)
 
 
+#: Wall-clock ceiling for the whole pass, in seconds. Per-target and per-tool
+#: timeouts existed, but nothing bounded the *pass*, so ~225 decompiles ran until
+#: an external 40-minute cap killed the tool — and because runs are only folded
+#: at the end, every completed decompile went with it. (#3348)
+DEFAULT_BUDGET_SECONDS = 900
+
+#: The decompilers. Each re-derives, from bytecode, what the source already
+#: states outright, and together they are almost the entire wall-clock cost of
+#: this pass. On a source-available target they are supplementary; on a
+#: bytecode-only target they are the whole audit.
+_DECOMPILER_TOOLS = frozenset({
+    "heimdall", "mythril-bytecode", "panoramix", "ethpector", "ethersolve",
+    "evm-cfg-builder",
+})
+
+
+def _source_is_available(repo: Path, scope: dict) -> bool:
+    """Whether the audit has real Solidity source for the target.
+
+    When it does, the decompilers recover a strictly weaker view of code that is
+    already readable, so spending most of p3's wall-clock on them buys little.
+    """
+    in_scope = [
+        str(p) for p in (scope.get("inScope") or [])
+        if str(p).strip().endswith(".sol")
+    ]
+    if in_scope:
+        return True
+    return any(repo.rglob("*.sol"))
+
+
 def run_bytecode_evm_analysis(
     repo: Path,
     scope: dict,
@@ -2935,12 +2967,23 @@ def run_bytecode_evm_analysis(
     *,
     output_dir: Path | None = None,
     skip_tools: bool = False,
+    budget_seconds: float = DEFAULT_BUDGET_SECONDS,
+    include_decompilers: bool | None = None,
 ) -> StaticAnalysis:
     """Phase 3.1.3 — run bytecode / EVM analysis tools.
 
     Executes Heimdall, Mythril (bytecode mode), and Panoramix
     on collected bytecodes. Returns a :class:`StaticAnalysis` with
     runs and findings.
+
+    *budget_seconds* bounds the whole pass. When it is exhausted the remaining
+    tools are recorded as skipped **with the runs completed so far kept** —
+    discarding 225 finished decompiles because the 226th did not fit was the
+    actual loss, not the timeout.
+
+    *include_decompilers* forces the expensive decompiler set on or off; the
+    default decides from whether the audit has source. Set
+    ``AUDIT_CORE_BYTECODE_DECOMPILERS=1`` to force them on. (#3348)
     """
     _log("starting bytecode / EVM analysis")
 
@@ -2958,105 +3001,122 @@ def run_bytecode_evm_analysis(
         _log("no bytecode targets found, so there is nothing to analyze")
         return StaticAnalysis(runs=runs, notes=notes)
 
-    # ── Heimdall-rs ─────────────────────────────────────────────────────
-    if which("heimdall"):
-        runs.append(run_heimdall(bytecodes, repo, output_dir=output_dir))
-    else:
-        _log("heimdall not found, skipping")
+    if include_decompilers is None:
+        if os.environ.get("AUDIT_CORE_BYTECODE_DECOMPILERS") == "1":
+            include_decompilers = True
+        else:
+            include_decompilers = not _source_is_available(repo, scope)
+    decompiler_reason = (
+        "" if include_decompilers else
+        "the audit has Solidity source, so the decompilers would re-derive a "
+        "weaker view of code that is already readable. They are the bulk of "
+        "this pass's wall-clock. Set AUDIT_CORE_BYTECODE_DECOMPILERS=1 to run "
+        "them anyway"
+    )
+    if decompiler_reason:
+        _log(f"decompilers held back: {decompiler_reason}")
 
-    # ── Mythril bytecode mode ───────────────────────────────────────────
-    if which("myth"):
-        runs.append(run_mythril_bytecode(bytecodes, repo, output_dir=output_dir))
-    else:
-        _log("mythril not found, skipping")
+    deadline = time.monotonic() + max(float(budget_seconds), 0.0)
+    exhausted: list[str] = []
 
-    # ── Panoramix ───────────────────────────────────────────────────────
-    if which("panoramix"):
-        runs.append(run_panoramix(bytecodes, repo, output_dir=output_dir))
-    else:
-        _log("panoramix not found, skipping")
+    def _stage(tool: str, available: bool, fn, unavailable: str = "") -> None:
+        """Run one tool unless it is unavailable, gated out, or out of budget.
 
-    # ── EVM CFG Builder ─────────────────────────────────────────────────
-    if which("evm-cfg-builder"):
-        runs.append(run_evm_cfg_builder(bytecodes, repo, output_dir=output_dir))
-    else:
-        _log("evm-cfg-builder not found, skipping")
+        Every outcome is *recorded*: a tool that did not run for a reason the
+        reader can act on is a decision, and a silent absence is not.
+        """
+        if not available:
+            _log(f"{tool} unavailable, skipping: {unavailable}")
+            return
+        if tool in _DECOMPILER_TOOLS and not include_decompilers:
+            runs.append(StaticAnalysisRun(
+                tool=tool, command="", pathFilters=[], findings=[],
+                returnCode=None, status="skipped", error=decompiler_reason,
+            ))
+            return
+        if time.monotonic() >= deadline:
+            exhausted.append(tool)
+            runs.append(StaticAnalysisRun(
+                tool=tool, command="", pathFilters=[], findings=[],
+                returnCode=None, status="skipped",
+                error=f"the {budget_seconds:g}s budget for this pass was "
+                      f"exhausted before {tool} ran, so it analysed nothing",
+            ))
+            return
+        runs.append(fn())
 
-    # ── EtherSolve (Java JAR, driven via `java -jar`) ───────────────────
     ethersolve_jar = _resolve_ethersolve_jar()
-    if which("java") and ethersolve_jar:
-        runs.append(run_ethersolve(
-            bytecodes, repo, ethersolve_jar, output_dir=output_dir,
-        ))
-    else:
-        # Unavailable (no java or no JAR) → skip entirely. A skipped tool records
-        # no run at all, which is distinct from a clean 0-finding scan. (#1038)
-        _log("ethersolve unavailable (needs java + $ETHERSOLVE_JAR), skipping")
 
-    # ── WhatsABI (npm install + node shim) ──────────────────────────────
+    _stage("heimdall", bool(which("heimdall")),
+           lambda: run_heimdall(bytecodes, repo, output_dir=output_dir),
+           "heimdall not found")
+    _stage("mythril-bytecode", bool(which("myth")),
+           lambda: run_mythril_bytecode(bytecodes, repo, output_dir=output_dir),
+           "mythril not found")
+    _stage("panoramix", bool(which("panoramix")),
+           lambda: run_panoramix(bytecodes, repo, output_dir=output_dir),
+           "panoramix not found")
+    _stage("evm-cfg-builder", bool(which("evm-cfg-builder")),
+           lambda: run_evm_cfg_builder(bytecodes, repo, output_dir=output_dir),
+           "evm-cfg-builder not found")
+    # Unavailable (no java or no JAR) → skip entirely. A skipped tool records
+    # no run at all, which is distinct from a clean 0-finding scan. (#1038)
+    # ``or ""`` only satisfies the type checker: the availability flag already
+    # proves the jar is non-empty, so the lambda never runs with the fallback.
+    _stage("ethersolve", bool(which("java") and ethersolve_jar),
+           lambda: run_ethersolve(
+               bytecodes, repo, ethersolve_jar or "", output_dir=output_dir),
+           "ethersolve needs java + $ETHERSOLVE_JAR")
     # run_whatsabi drives `npm install` + a `node` shim (WhatsABI has no CLI
     # bin), so gate on those binaries — not `npx`, which the runner never uses.
-    if which("npm") and which("node"):
-        runs.append(run_whatsabi(bytecodes, repo, output_dir=output_dir))
-    else:
-        _log("npm+node not found, skipping whatsabi")
+    _stage("whatsabi", bool(which("npm") and which("node")),
+           lambda: run_whatsabi(bytecodes, repo, output_dir=output_dir),
+           "npm+node not found")
+    _stage("evmole", bool(which("evmole")),
+           lambda: run_evmole(bytecodes, repo, output_dir=output_dir),
+           "evmole not found")
+    _stage("ethpector", bool(which("ethpector")),
+           lambda: run_ethpector(bytecodes, repo, output_dir=output_dir),
+           "ethpector not found")
 
-    # ── EVMole ──────────────────────────────────────────────────────────
-    if which("evmole"):
-        runs.append(run_evmole(bytecodes, repo, output_dir=output_dir))
-    else:
-        _log("evmole not found, skipping")
-
-    # ── Ethpector ───────────────────────────────────────────────────────
-    if which("ethpector"):
-        runs.append(run_ethpector(bytecodes, repo, output_dir=output_dir))
-    else:
-        _log("ethpector not found, skipping")
-
-    # ── Opcode Frequency (built-in) ────────────────────────────────────
-    runs.append(run_opcode_frequency_analysis(
-        bytecodes, repo, output_dir=output_dir,
-    ))
-
-    # ── Bytecode Similarity (built-in) ─────────────────────────────────
-    runs.append(run_bytecode_similarity(
-        bytecodes, repo, output_dir=output_dir,
-    ))
-
-    # ── CREATE2 / Metamorphic Scan (built-in) ──────────────────────────
-    runs.append(run_create2_metamorphic_scan(
-        bytecodes, repo, output_dir=output_dir,
-    ))
-
-    # ── Dispatcher Topology (built-in) ────────────────────────────────
-    runs.append(run_dispatcher_topology_analysis(
-        bytecodes, repo, output_dir=output_dir,
-    ))
-
-    # ── Transient Storage / EIP-1153 (built-in) ───────────────────────
-    runs.append(run_transient_storage_analysis(
-        bytecodes, repo, output_dir=output_dir,
-    ))
-
-    # ── JUMPDEST Dead-Code (built-in) ──────────────────────────────────
-    runs.append(run_jumpdest_dead_code_analysis(
-        bytecodes, repo, output_dir=output_dir,
-    ))
-
-    # ── Bytecode Upgrade Diff (built-in) ──────────────────────────────
-    runs.append(run_bytecode_upgrade_diff(
-        bytecodes, repo, output_dir=output_dir,
-    ))
-
-    # ── Per-Function Gas Path (built-in) ──────────────────────────────
-    runs.append(run_function_gas_analysis(
-        bytecodes, repo, output_dir=output_dir,
-    ))
+    # The built-ins are pure in-process analysis over bytecode already collected
+    # — cheap next to a decompile — so they run whatever the source situation,
+    # and only the budget can hold them back.
+    for name, fn in (
+        ("opcode-frequency", run_opcode_frequency_analysis),
+        ("bytecode-similarity", run_bytecode_similarity),
+        ("create2-metamorphic", run_create2_metamorphic_scan),
+        ("dispatcher-topology", run_dispatcher_topology_analysis),
+        ("transient-storage", run_transient_storage_analysis),
+        ("jumpdest-dead-code", run_jumpdest_dead_code_analysis),
+        ("bytecode-upgrade-diff", run_bytecode_upgrade_diff),
+        ("function-gas-path", run_function_gas_analysis),
+    ):
+        _stage(
+            name, True,
+            lambda fn=fn: fn(bytecodes, repo, output_dir=output_dir),
+        )
 
     total = sum(len(r.findings) for r in runs)
     _log(f"total: {len(runs)} tools, {total} findings")
 
     result = StaticAnalysis(runs=runs, notes=notes)
+
+    # A pass that ran out of budget still analysed everything up to that point,
+    # and those runs are folded above rather than thrown away. Say what was left
+    # undone so the coverage is a recorded decision, not an apparent zero.
+    if exhausted:
+        limitation = (
+            f"the {budget_seconds:g}s budget was exhausted after "
+            f"{len(runs) - len(exhausted)} tool(s); "
+            f"{', '.join(exhausted)} did not run. Results above are partial: "
+            f"raise budget_seconds to complete the pass"
+        )
+        _log(limitation)
+        for run in runs:
+            if run.tool in exhausted:
+                run.coverageLimitation = limitation
+        result.notes = (result.notes + "\n" + limitation).strip()
 
     # ── save summary ────────────────────────────────────────────────────
     summary_lines = [
