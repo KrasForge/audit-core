@@ -193,6 +193,10 @@ def test_pattern_label_is_not_protocol_evidence():
     }]
     assert "bridge" not in _detect_protocol_types({}, [], clusters)
 
-    # Real evidence in the boundary half of the name still counts.
-    real = [{"name": "L1 bridge to L2 inbox, known exploit pattern: reentrancy"}]
+    # Real evidence in the boundary half of the name still counts, given two
+    # distinct witnesses (#3313).
+    real = [
+        {"name": "L1 bridge to L2 inbox, known exploit pattern: reentrancy"},
+        {"name": "bridge relayer to inbox, known exploit pattern: replay"},
+    ]
     assert "bridge" in _detect_protocol_types({}, [], real)

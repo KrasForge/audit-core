@@ -368,12 +368,24 @@ def _boundaries_from_soroban_patterns(
 
 
 def _boundaries_from_attack_surface(attack_surface: dict) -> list[TrustBoundary]:
-    """Extract boundaries from dependencies and async boundaries."""
+    """Extract boundaries from dependencies and async boundaries.
+
+    Only dependencies with evidence of runtime use become boundaries: see
+    :func:`_is_runtime_dependency`.
+    """
     results: list[TrustBoundary] = []
 
     for dep in attack_surface.get("dependencies", []) or []:
         dep_name = dep.get("name", "")
         dep_type = dep.get("type", "")
+        # A build-time devDependency is not a runtime trust boundary. Emitting
+        # one per npm package turned 8 real boundaries into 53, and every
+        # consumer inherited the noise: the attack-tree enumeration produced 45
+        # scenarios named "Exploit boundary: Protocol to eslint". Only a
+        # dependency whose code the contracts actually import can carry data
+        # across a trust boundary at runtime. (#3313)
+        if dep_name and not _is_runtime_dependency(dep):
+            continue
         if dep_name:
             results.append(TrustBoundary(
                 name=f"Protocol to {dep_name}",
@@ -398,6 +410,24 @@ def _boundaries_from_attack_surface(attack_surface: dict) -> list[TrustBoundary]
 # Ranking used to pick the strictest riskLevel when two boundaries collide on
 # name; an unknown/empty level ranks below every real one so it never wins.
 _RISK_RANK: dict[str, int] = {"low": 1, "medium": 2, "high": 3, "critical": 4}
+
+
+def _is_runtime_dependency(dep: dict) -> bool:
+    """Whether *dep* can carry data across a trust boundary at runtime.
+
+    An ``npm`` row comes straight from ``package.json`` and is mostly build
+    tooling: eslint, prettier, husky, mocha, typescript. Emitting a boundary per
+    package turned 8 real boundaries into 53 and every consumer inherited the
+    noise, most visibly as 45 attack scenarios named "Exploit boundary: Protocol
+    to eslint". A package the contracts never import cannot be crossed at
+    runtime, so require **evidence of use** — the files that reference it, or
+    the bug families it contributes. Dependencies discovered from the source
+    itself (a signature scheme, a security mixin) carry that evidence already
+    and are unaffected. (#3313)
+    """
+    if str(dep.get("type") or "") != "npm":
+        return True
+    return bool(dep.get("files")) or bool(dep.get("bugFamilies"))
 
 
 def _merge_text(existing: str, addition: str) -> str:

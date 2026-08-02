@@ -68,6 +68,20 @@ def _is_local_handler(send: dict, recv: dict) -> bool:
     return bool(sf) and sf == rf
 
 
+#: Fingerprint categories whose whole purpose is moving messages across a
+#: trust domain. Zero message edges on one of these is a detector gap.
+_CROSS_CHAIN_CATEGORIES = ("bridge", "cross-chain", "messaging", "omnichain")
+
+
+def _is_cross_chain_target(fingerprint: dict | None) -> bool:
+    """Whether the fingerprint says this target is a bridge / messaging system."""
+    fp = fingerprint or {}
+    blob = " ".join(
+        str(fp.get(k) or "") for k in ("category", "protocolCategory", "protocol")
+    ).lower()
+    return any(c in blob for c in _CROSS_CHAIN_CATEGORIES)
+
+
 def run_message_catalog(
     repo: Path,
     *,
@@ -228,6 +242,17 @@ def run_message_catalog(
         f"peerAuth={peer_auth} retryPath={has_retry}"
         if edges else "no cross-chain message patterns found"
     )
+    # A bridge with no message edges is a contradiction, not a finding. The
+    # detectors key on vendor SDK names, so a protocol with its own message
+    # format matched nothing and the catalogue read as "this target sends no
+    # cross-chain messages" for a contract that does nothing else. (#3313)
+    if not edges and _is_cross_chain_target(fingerprint):
+        note += (
+            ". WARNING: the fingerprint classifies this target as cross-chain, "
+            "so zero message edges is a detector gap, not a property of the "
+            "code. Its message format is not one the pattern set recognises. "
+            "UNKNOWN, not clean"
+        )
     _log(note)
     result = MessageCatalog(
         status="run",

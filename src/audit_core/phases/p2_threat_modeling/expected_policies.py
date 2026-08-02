@@ -291,14 +291,31 @@ def run_expected_policies(
         p.id = f"EP-{idx:03d}"
 
     value_affecting = sum(1 for p in deduped if p.valueAffecting)
-    note = (
-        f"{len(deduped)} expected polic(y/ies) reconstructed "
-        f"({value_affecting} value-affecting). Diff each against the code in the "
-        f"p4 spec-conformance lane"
-        if deduped else
-        "no expected policies reconstructed (no policy-bearing NatSpec, docs, or "
-        "requirement comments found)"
-    )
+    if deduped:
+        note = (
+            f"{len(deduped)} expected polic(y/ies) reconstructed "
+            f"({value_affecting} value-affecting). Diff each against the code in "
+            f"the p4 spec-conformance lane"
+        )
+    else:
+        # Name what was searched. "No policy-bearing docs found" is an
+        # authoritative-sounding claim that a reader cannot check, and it was
+        # wrong on a target whose specification sat one directory above the
+        # audited sub-project. A falsifiable statement invites the correction.
+        # (#3313)
+        from audit_core.phases.p1_fingerprinting.doc_recon import (
+            _doc_files,
+            doc_roots,
+        )
+        roots = ", ".join(str(p) for p in doc_roots(Path(repo)))
+        n_docs = len(_doc_files(Path(repo)))
+        note = (
+            f"no expected policies reconstructed. Searched {n_docs} document(s) "
+            f"under: {roots}, plus NatSpec and requirement comments in scope. "
+            f"If the protocol's specification lives outside those roots, the p4 "
+            f"spec-conformance lane has nothing to diff against and its result "
+            f"is UNKNOWN, not clean"
+        )
     _log(note)
     result = ExpectedPolicies(
         status="run",

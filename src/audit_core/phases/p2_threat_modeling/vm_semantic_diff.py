@@ -77,9 +77,31 @@ def register_framework_profile(name: str, profile: ChainSemanticProfile) -> None
     _FRAMEWORK_PROFILES[name.lower()] = profile
 
 
+#: What an auditor calls a chain, mapped to the VM profile that models it. The
+#: registry is keyed by VM ("evm", "cosmwasm"), but a threat model names the
+#: CHAIN ("ethereum", "cosmos"), so the obvious input was rejected and the lane
+#: had to be driven with a name nobody would guess. An unknown framework returns
+#: None and the diff silently has nothing to compare. (#3313)
+_FRAMEWORK_ALIASES: dict[str, str] = {
+    "ethereum": "evm", "eth": "evm", "mainnet": "evm", "l1": "evm",
+    "arbitrum": "evm", "optimism": "evm", "base": "evm", "polygon": "evm",
+    "bsc": "evm", "avalanche": "evm", "solidity": "evm",
+    "cosmos": "cosmwasm", "cosmos-sdk": "cosmwasm", "cosmossdk": "cosmwasm",
+    "tendermint": "cosmwasm", "wasm": "cosmwasm",
+    "stellar": "soroban",
+    "svm": "solana",
+}
+
+
+def resolve_framework_name(name: str) -> str:
+    """Normalise a chain or VM name to a registered profile key."""
+    key = (name or "").strip().lower()
+    return _FRAMEWORK_ALIASES.get(key, key)
+
+
 def get_framework_profile(name: str) -> ChainSemanticProfile | None:
     """Return a registered profile or ``None``."""
-    return _FRAMEWORK_PROFILES.get(name.lower())
+    return _FRAMEWORK_PROFILES.get(resolve_framework_name(name))
 
 
 def list_framework_profiles() -> list[str]:

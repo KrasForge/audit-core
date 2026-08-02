@@ -45,6 +45,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from audit_core.models import InvariantSuite, InvariantSuiteFile
+from audit_core.phases.p5_dynamic_analysis.invariant_harness import _contract_body
 from audit_core.runner import audit_core_test_dir
 
 PHASE = "5B"
@@ -64,6 +65,112 @@ _TARGET_CALL_RE = re.compile(r"\b(?:target|handler)\s*\.")
 #: identifier" inside the target's own test tree, so it is skipped instead.
 BOUND_RECEIVERS = frozenset({"target", "handler"})
 _RECEIVER_RE = re.compile(r"\b([A-Za-z_]\w*)\s*\.")
+
+
+#: Notation Phase 2 writes that names something the fixture cannot supply. Each
+#: maps to the reason a reader needs in order to act on the skip. Ordered most
+#: to least specific so the reported reason is the useful one.
+_UNSUPPORTED_NOTATION: tuple[tuple[str, str], ...] = (
+    ("pre_", "references a pre-state snapshot (pre_X), which needs a "
+             "before/after hook the stateless fixture does not provide"),
+    ("count(", "counts emitted events; the fixture has no event-log oracle"),
+    ("sumWhere(", "sums a filtered array; needs a handler-side accumulator"),
+    ("sum(", "sums over an array argument, which is call-local, not state"),
+    ("forall", "quantifies over a domain the fixture cannot enumerate"),
+    ("exists", "quantifies over a domain the fixture cannot enumerate"),
+)
+
+#: A bare identifier, so a rebind can find the ones that name a target member.
+_BARE_IDENT_RE = re.compile(r"(?<![.\w])([A-Za-z_]\w*)")
+#: Words that look like identifiers but are Solidity syntax, never members.
+_NOT_A_MEMBER = frozenset({
+    "address", "uint", "uint256", "int", "int256", "bool", "bytes", "bytes32",
+    "true", "false", "this", "msg", "block", "tx", "type", "new", "return",
+    "if", "else", "for", "while", "require", "assert", "revert", "emit",
+    "target", "handler", "keccak256", "abi", "IERC20", "IERC721",
+})
+
+
+def rebind_expression(expr: str, members: Sequence[str]) -> str:
+    """Qualify bare references to *members* as calls through ``target``.
+
+    Phase 2 writes invariants in protocol notation, against the contract's own
+    vocabulary: ``state_lastValsetNonce > pre_state_lastValsetNonce``. The
+    harness binds exactly one receiver, ``target``, so an expression that names
+    a member bare cannot compile and was skipped — 32 expressions, 0 encodable,
+    with a reason ("does not call through target") that reads as the author's
+    mistake rather than a missing translation step.
+
+    Rebinding belongs here rather than in Phase 2 because the threat model
+    should stay readable by a human: ``state_lastValsetNonce`` is the name in
+    the source, and ``target.state_lastValsetNonce()`` is an artefact of this
+    harness. A public state variable's getter is a function, so a bare name
+    becomes a call and a mapping index becomes an argument. (#3313)
+    """
+    known = {m for m in members if m and m not in _NOT_A_MEMBER}
+    if not known:
+        return expr
+
+    # Mapping index first: `state_lastBatchNonces[t]` -> `target.state_…(t)`.
+    def _index(m: re.Match[str]) -> str:
+        return f"target.{m.group(1)}({m.group(2)})"
+
+    out = re.sub(
+        r"(?<![.\w])(" + "|".join(sorted(map(re.escape, known), key=len, reverse=True))
+        + r")\s*\[([^\[\]]*)\]",
+        lambda m: _index(m) if m.group(1) in known else m.group(0),
+        expr,
+    )
+
+    # Then bare names, including ones already followed by a call.
+    def _bare(m: re.Match[str]) -> str:
+        name = m.group(1)
+        if name not in known:
+            return name
+        rest = out[m.end():m.end() + 1]
+        return f"target.{name}" if rest == "(" else f"target.{name}()"
+
+    return _BARE_IDENT_RE.sub(_bare, out)
+
+
+def unsupported_notation(expr: str) -> str:
+    """Why *expr* cannot be encoded regardless of rebinding, or ``""``."""
+    for token, reason in _UNSUPPORTED_NOTATION:
+        if token in expr:
+            return reason
+    return ""
+
+
+#: Calls that are legal in a rebound expression without naming a target member:
+#: Solidity builtins, casts, and the interfaces the harness already imports.
+_CALLABLE_WITHOUT_TARGET = frozenset({
+    "address", "uint256", "uint128", "uint64", "uint32", "uint8", "int256",
+    "bool", "bytes32", "bytes", "string", "keccak256", "sha256", "ecrecover",
+    "abi", "require", "assert", "type", "IERC20", "IERC721", "IERC1155",
+    "payable", "new",
+})
+_UNQUALIFIED_CALL_RE = re.compile(r"(?<![.\w])([A-Za-z_]\w*)\s*\(")
+
+
+def unbindable_calls(expr: str, members: Sequence[str]) -> list[str]:
+    """Calls in a rebound *expr* that no receiver can satisfy.
+
+    A rebind that leaves ``makeCheckpoint(...)`` — a **private** helper — or an
+    invented ``snapshot(...)`` in place produces an expression that binds
+    ``target`` correctly and then fails to compile. Encoding that is worse than
+    skipping it: the suite stops building, so every other property goes with it.
+    Only members the target actually exposes, plus Solidity's own builtins and
+    casts, may appear as a bare call. (#3313)
+    """
+    known = set(members) | _CALLABLE_WITHOUT_TARGET
+    out: list[str] = []
+    for m in _UNQUALIFIED_CALL_RE.finditer(expr):
+        name = m.group(1)
+        # A qualified call (`target.foo(`) is excluded by the lookbehind on `.`.
+        if name in known or name in out:
+            continue
+        out.append(name)
+    return out
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,11 +196,18 @@ def function_name(invariant_id: str, description: str) -> str:
     return base or "inv"
 
 
-def encodable(entries: Sequence[Mapping]) -> tuple[list[Property], list[dict]]:
+def encodable(
+    entries: Sequence[Mapping], members: Sequence[str] = (),
+) -> tuple[list[Property], list[dict]]:
     """Split consolidated entries into encodable properties and skipped ones.
 
     The skip list carries a reason per entry. Silence here is what let a lane
     that asserted nothing look like a lane that found nothing.
+
+    *members* are the target contract's public members. When supplied, an
+    expression written in the protocol's own vocabulary is rebound onto the
+    harness receiver first (see :func:`rebind_expression`), so a translatable
+    invariant is encoded instead of skipped. (#3313)
     """
     props: list[Property] = []
     skipped: list[dict] = []
@@ -113,13 +227,39 @@ def encodable(entries: Sequence[Mapping]) -> tuple[list[Property], list[dict]]:
             })
             continue
         if not _TARGET_CALL_RE.search(expr):
-            skipped.append({
-                "id": inv_id,
-                "reason": "expression does not call through `target` or "
-                          "`handler`, so it cannot bind to the fixture",
-                "evidence": str(e.get("evidence") or ""),
-            })
-            continue
+            # Say WHY it cannot be encoded. "Does not call through target" reads
+            # as an authoring mistake even when the expression is perfectly
+            # well-formed protocol notation that simply needs translating, or
+            # names something the fixture structurally cannot supply. (#3313)
+            blocker = unsupported_notation(expr)
+            if blocker:
+                skipped.append({
+                    "id": inv_id,
+                    "reason": f"not encodable as written: {blocker}",
+                    "evidence": str(e.get("evidence") or ""),
+                })
+                continue
+            rebound = rebind_expression(expr, members)
+            if _TARGET_CALL_RE.search(rebound):
+                loose = unbindable_calls(rebound, members)
+                if loose:
+                    skipped.append({
+                        "id": inv_id,
+                        "reason": f"calls {', '.join(loose)}, which the target "
+                                  f"does not expose publicly, so the rebound "
+                                  f"expression would not compile",
+                        "evidence": str(e.get("evidence") or ""),
+                    })
+                    continue
+                expr = rebound
+            else:
+                skipped.append({
+                    "id": inv_id,
+                    "reason": "expression names no member of the target "
+                              "contract, so it cannot bind to the fixture",
+                    "evidence": str(e.get("evidence") or ""),
+                })
+                continue
         unbound = sorted(
             set(_RECEIVER_RE.findall(expr)) - BOUND_RECEIVERS - {"address"})
         if unbound:
@@ -564,6 +704,43 @@ _MEMBER_DECL = (
 )
 
 
+#: A public/external declaration whose NAME is what an invariant would call.
+_PUBLIC_MEMBER_RE = (
+    re.compile(r"function\s+(\w+)\s*\([^)]*\)[^{;]*\b(?:public|external)\b"),
+    re.compile(r"\bmapping\s*\([^;]*?\)\s*public\s+(?:constant\s+|immutable\s+)?(\w+)"),
+    re.compile(
+        r"^[ \t]*[A-Za-z_]\w*(?:\s*\[\s*\])?\s+public\s+"
+        r"(?:constant\s+|immutable\s+)?(\w+)\s*[;=]",
+        re.MULTILINE,
+    ),
+)
+
+
+def public_members(repo: Path, contract: str) -> list[str]:
+    """Public member names of *contract*, for rebinding protocol notation.
+
+    Returns ``[]`` when the contract cannot be located, which leaves the
+    rebinder a no-op and the previous skip behaviour intact. (#3313)
+    """
+    if not contract:
+        return []
+    source = find_type_source(repo, contract)
+    if source is None:
+        return []
+    try:
+        text = source.read_text(errors="replace")
+    except OSError:
+        return []
+    body = _contract_body(text, contract) or text
+    out: list[str] = []
+    for rx in _PUBLIC_MEMBER_RE:
+        for m in rx.finditer(body):
+            name = m.group(1)
+            if name not in out:
+                out.append(name)
+    return out
+
+
 def find_member_owner(repo: Path, member: str) -> str:
     """The contract declaring *member*, or ``""``.
 
@@ -622,15 +799,19 @@ def build(
     pragma: str = "^0.8.0",
     target_import: str = "",
     std_invariant: bool = True,
+    members: Sequence[str] = (),
 ) -> tuple[InvariantSuite, dict[str, str]]:
     """Pure core: consolidated invariants in, artefact + ``{filename: source}`` out.
 
     Returns no sources at all when nothing is encodable — the caller then writes
     no Solidity, which is the whole point.
+
+    *members* are the target contract's public members, used to rebind protocol
+    notation onto the harness receiver (see :func:`rebind_expression`).
     """
     raw = consolidated.get("invariants") if isinstance(consolidated, Mapping) else None
     entries = [e for e in raw if isinstance(e, Mapping)] if isinstance(raw, list) else []
-    props, skipped = encodable(entries)
+    props, skipped = encodable(entries, members)
 
     if not props:
         return InvariantSuite(
@@ -788,6 +969,7 @@ def run_invariant_suite(
     result, sources = build(
         consolidated, target_type=inferred, pragma=pragma,
         target_import=target_import, std_invariant=has_std_invariant(repo),
+        members=public_members(repo, inferred),
     )
     if not sources:
         log(PHASE, "no encodable properties, so no harness was written")

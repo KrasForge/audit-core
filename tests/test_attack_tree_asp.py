@@ -165,22 +165,72 @@ def test_minimal_drops_supersets_and_empty_sets() -> None:
     assert {frozenset({1}), frozenset({2, 3})} == set(got)
 
 
-def test_oversized_tree_is_truncated_not_reported_clean(
+def test_oversized_or_tree_is_decomposed_not_dropped(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # A tree above _MAX_LEAVES returns before the solver runs, so an empty
-    # `scenarios` must be explained by `truncated` — otherwise "too big to
-    # enumerate" reads to an auditor as "no attack scenarios". (#2507)
+    # An OR root is a disjunction, so each branch can be enumerated on its own
+    # and the cut sets are identical. Dropping the whole tree at the cap threw
+    # away the only tree derived from the target while keeping a generic
+    # template's results. (#2507, #3313)
+    monkeypatch.setattr(ata, "HAS_CLINGO", True)
+    leaves = [{"goal": f"leaf-{i}", "type": "LEAF", "feasibility": "high"}
+              for i in range(ata._MAX_LEAVES + 1)]
+    tm = {"attackTrees": [{"id": "boundary-derived", "root": {
+        "goal": "g", "type": "OR", "children": leaves}}]}
+    d = run_attack_tree_enumeration(tm).to_dict()
+    assert d["status"] == "run"
+    assert d["truncated"] == []
+    assert len(d["scenarios"]) == ata._MAX_LEAVES + 1
+    # Every scenario still names the whole tree's objective.
+    assert {s["rootGoal"] for s in d["scenarios"]} == {"g"}
+
+
+def test_unsplittable_and_subtree_is_still_reported_as_truncated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An AND node's cut sets span its branches, so it cannot be decomposed.
+    That case must stay visible rather than silently yielding no scenarios."""
     monkeypatch.setattr(ata, "HAS_CLINGO", True)
     leaves = [{"goal": f"leaf-{i}", "type": "LEAF", "feasibility": "high"}
               for i in range(ata._MAX_LEAVES + 1)]
     tm = {"attackTrees": [{"id": "BIG", "root": {
-        "goal": "g", "type": "OR", "children": leaves}}]}
+        "goal": "g", "type": "AND", "children": leaves}}]}
     d = run_attack_tree_enumeration(tm).to_dict()
-    assert d["status"] == "run"
-    assert d["scenarios"] == []
     assert d["truncated"] == ["BIG"]
-    assert f"> {ata._MAX_LEAVES} leaves" in d["notes"]
+    assert d["scenarios"] == []
+    assert "cannot be decomposed" in d["notes"]
+
+
+def test_scenarios_record_whether_they_describe_this_target(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A template scenario describes the protocol class, not this contract.
+    Reporting both without distinction let five flash-loan-governance scenarios
+    stand as the analysis of a Cosmos bridge. (#3313)"""
+    monkeypatch.setattr(ata, "HAS_CLINGO", True)
+    leaf = {"goal": "l", "type": "LEAF", "feasibility": "high"}
+    tm = {"attackTrees": [
+        {"id": "governance-takeover", "protocolType": "governance",
+         "root": {"goal": "g", "type": "OR", "children": [leaf]}},
+        {"id": "boundary-derived",
+         "root": {"goal": "b", "type": "OR", "children": [leaf]}},
+    ]}
+    d = run_attack_tree_enumeration(tm).to_dict()
+    origins = {s["treeId"]: s["derivedFrom"] for s in d["scenarios"]}
+    assert origins == {"governance-takeover": "template",
+                       "boundary-derived": "target"}
+    assert "1 derived from this target" in d["notes"]
+
+
+def test_an_all_template_run_says_so(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ata, "HAS_CLINGO", True)
+    leaf = {"goal": "l", "type": "LEAF", "feasibility": "high"}
+    tm = {"attackTrees": [
+        {"id": "governance-takeover", "protocolType": "governance",
+         "root": {"goal": "g", "type": "OR", "children": [leaf]}},
+    ]}
+    d = run_attack_tree_enumeration(tm).to_dict()
+    assert "every scenario comes from a protocol template" in d["notes"]
 
 
 def test_no_attack_trees_is_distinguishable_from_no_scenarios(

@@ -1247,6 +1247,19 @@ def _cluster_evidence(name: object) -> str:
     return name.partition(_PATTERN_LABEL)[0]
 
 
+def _origin_key(text: object) -> str:
+    """The evidence a boundary/cluster label rests on, normalised for dedup.
+
+    A risk cluster is named ``"<boundary>: <what it exposes>"``, so several
+    clusters derived from one boundary share a prefix. Keeping the first two
+    colon-separated segments collapses them onto their origin while keeping two
+    genuinely different boundaries apart. (#3313)
+    """
+    if not isinstance(text, str):
+        return ""
+    return ": ".join(p.strip() for p in text.split(":")[:2]).lower().strip()
+
+
 def _detect_protocol_types(
     fingerprint: dict,
     trust_boundaries: list[dict],
@@ -1295,19 +1308,36 @@ def _detect_protocol_types(
     if upgrade and upgrade != "none":
         types.add("upgradeable")
 
-    # From trust boundaries / risk clusters
-    all_text = " ".join(
-        b.get("name", "") for b in trust_boundaries if isinstance(b, dict)
-    ) + " " + " ".join(
-        _cluster_evidence(c.get("name", "")) for c in risk_clusters
+    # From trust boundaries / risk clusters. Each entry is counted separately:
+    # a whole protocol template rests on this, and one label mentioning a word
+    # is not evidence that the protocol IS that type. A single async boundary
+    # called "governance-proposal" instantiated the governance-takeover tree for
+    # a Cosmos bridge, which then produced five flash-loan-governance attack
+    # scenarios as the analysis of a contract with no token, no proposals and no
+    # timelock. Corroboration across two distinct entries is the cheapest guard
+    # that keeps a one-off mention from asserting a protocol class. (#3313)
+    # Deduplicated by ORIGIN, because risk clusters are derived FROM trust
+    # boundaries: one async boundary named "governance-proposal" produced seven
+    # clusters, and counting those as seven witnesses is counting one fact seven
+    # times. `_origin_key` collapses a cluster back onto the boundary it came
+    # from, so corroboration means two genuinely independent mentions.
+    entries = {
+        _origin_key(b.get("name", "")) for b in trust_boundaries
+        if isinstance(b, dict)
+    } | {
+        _origin_key(_cluster_evidence(c.get("name", ""))) for c in risk_clusters
         if isinstance(c, dict)
-    )
-    lower_text = all_text.lower()
-    if "governance" in lower_text and "governance" not in types:
+    }
+    entries.discard("")
+
+    def _corroborated(keyword: str) -> bool:
+        return sum(1 for e in entries if keyword in e) >= 2
+
+    if _corroborated("governance") and "governance" not in types:
         types.add("governance")
-    if "oracle" in lower_text and not types & {"lending", "dex"}:
+    if _corroborated("oracle") and not types & {"lending", "dex"}:
         types.add("lending")
-    if "bridge" in lower_text:
+    if _corroborated("bridge"):
         types.add("bridge")
 
     # From framework — Soroban-specific types

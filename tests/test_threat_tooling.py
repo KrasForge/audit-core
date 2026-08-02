@@ -743,11 +743,32 @@ class TestDetectProtocolTypes:
         assert "vault" in types
 
     def test_governance_from_boundaries(self):
-        types = _detect_protocol_types({}, [{"name": "governance boundary"}], [])
+        # Two DISTINCT boundaries: one mention is not evidence of a protocol
+        # class. A lone "governance-proposal" async boundary used to instantiate
+        # the whole governance-takeover tree for a Cosmos bridge. (#3313)
+        types = _detect_protocol_types(
+            {}, [{"name": "governance boundary"},
+                 {"name": "governance timelock queue"}], [])
         assert "governance" in types
 
+    def test_one_mention_does_not_instantiate_a_protocol_template(self):
+        types = _detect_protocol_types({}, [{"name": "governance boundary"}], [])
+        assert "governance" not in types
+
+    def test_clusters_derived_from_one_boundary_are_one_witness(self):
+        """Risk clusters are derived FROM boundaries, so counting them as
+        independent witnesses counts one fact many times. (#3313)"""
+        clusters = [
+            {"name": "Async boundary: governance-proposal: attack surface"},
+            {"name": "Async boundary: governance-proposal: tampering"},
+            {"name": "Async boundary: governance-proposal: temporal"},
+        ]
+        assert "governance" not in _detect_protocol_types({}, [], clusters)
+
     def test_bridge_from_risk_clusters(self):
-        types = _detect_protocol_types({}, [], [{"name": "bridge relay risk"}])
+        types = _detect_protocol_types(
+            {}, [], [{"name": "bridge relay risk"},
+                     {"name": "bridge inbox trust"}])
         assert "bridge" in types
 
     def test_multiple_types(self):
@@ -1922,13 +1943,15 @@ class TestStrideSetKeywordOvermatch:
 class TestNonDictBoundaryRobustness:
     def test_detect_protocol_types_ignores_non_dict_boundary(self):
         types = _detect_protocol_types(
-            {}, ["not a dict", {"name": "bridge relay"}], []
+            {}, ["not a dict", {"name": "bridge relay"},
+                 {"name": "bridge inbox"}], []
         )
         assert "bridge" in types
 
     def test_detect_protocol_types_ignores_non_dict_cluster(self):
         types = _detect_protocol_types(
-            {}, [], ["str cluster", {"name": "bridge relay risk"}]
+            {}, [], ["str cluster", {"name": "bridge relay risk"},
+                     {"name": "bridge inbox risk"}]
         )
         assert "bridge" in types
 

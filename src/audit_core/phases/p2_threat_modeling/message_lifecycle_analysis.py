@@ -878,16 +878,24 @@ def analyze_message_lifecycle(
     states = list(inp.states) if inp.states else []
     transitions = list(inp.transitions) if inp.transitions else []
 
+    # Where the lifecycle came from decides what the edge cases are evidence
+    # ABOUT. Falling back to the default states silently made every edge case a
+    # statement about the tool's own template rather than about this contract:
+    # 11 verify/commit/clear scenarios were reported for a bridge that has no
+    # such states. (#3313)
+    lifecycle_source = "target" if (states and transitions) else ""
     if not states or not transitions:
         protocol = (inp.channel.protocol or "").strip().lower()
         registered = get_protocol_lifecycle(protocol) if protocol else None
         if registered is not None:
             _log(f"using registered lifecycle for protocol '{protocol}'")
+            lifecycle_source = "registered-protocol"
             if not states:
                 states = list(registered[0])
             if not transitions:
                 transitions = list(registered[1])
         else:
+            lifecycle_source = "default-template"
             if not states:
                 states = list(_DEFAULT_STATES)
             if not transitions:
@@ -915,9 +923,17 @@ def analyze_message_lifecycle(
         hits = gen(inp, states, transitions, state_idx, surfaces)
         for ec in hits:
             ec.id = f"MLA-{idx:03d}"
+            ec.derivedFrom = (
+                "target" if lifecycle_source == "target" else "template")
             edge_cases.append(ec)
             idx += 1
 
+    if lifecycle_source != "target" and edge_cases:
+        _log(
+            f"WARNING: no lifecycle states were extracted from the target, so "
+            f"all {len(edge_cases)} edge case(s) describe the "
+            f"{lifecycle_source} lifecycle, not this contract"
+        )
     _log(f"identified {len(edge_cases)} edge case(s)")
 
     risk_summary = _compute_risk_summary(edge_cases)
